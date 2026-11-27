@@ -459,3 +459,26 @@ def test_narrow_decimals_views_and_numeric_dictionaries_keep_their_type():
     ticks = aura.read(raw, as_float=False)["d128"]
     assert ticks[0] == 125 and ticks[2] == -700 and np.ma.is_masked(ticks[1])
     assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))).cast(t.schema), t)
+
+
+def test_row_dicts_keep_every_key_and_big_python_ints():
+    rows = [{"ts": 1, "px": 10.5}, {"ts": 2, "px": 11.5, "venue": "X"}, {"ts": 3, "venue": "Y"}]
+    got = aura.read(aura.write_bytes(rows))
+    assert list(got) == ["ts", "px", "venue"]
+    assert got["venue"][0] is None or np.ma.is_masked(got["venue"][0])
+    assert got["venue"][1:].tolist() == ["X", "Y"] and np.ma.is_masked(got["px"][2])
+    big = aura.read(aura.write_bytes({"id": [2**63, 5, 2**64 - 1]}))["id"]
+    assert big.dtype == np.uint64 and big.tolist() == [2**63, 5, 2**64 - 1]
+    for bad in ([2**64, 5], [-1, 2**63]):
+        with pytest.raises(aura.AuraTypeError, match="'id'.*64-bit"):
+            aura.write_bytes({"id": bad})
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="pyarrow without the uuid type")
+def test_uuid_objects_round_trip():
+    import uuid
+    us = [uuid.UUID(int=i * 7919 + 1) for i in range(100)] + [None]
+    raw = aura.write_bytes({"u": us})
+    got = aura.read(raw, as_arrow=True)["u"]
+    assert got.type == pa.uuid() and got.to_pylist() == us
+    assert aura.info(raw)["columns"][0]["storage"] == "bytes16"

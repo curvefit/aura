@@ -158,6 +158,8 @@ def arrow_type(logical: str) -> Any:
 
 def outer_type(s: str) -> Any:
     """Arrow type for an `outer` type string."""
+    if s == "uuid":
+        return pa.uuid()
     if s == "string_view":
         return pa.string_view()
     if s == "binary_view":
@@ -234,6 +236,15 @@ def _from_arrow(name: str, col: Any) -> Column:
     if isinstance(col, pa.ChunkedArray):
         col = col.combine_chunks() if col.num_chunks != 1 else col.chunk(0)
     t = col.type
+    if isinstance(t, pa.BaseExtensionType):
+        if t.extension_name == "arrow.uuid":  # uuid.UUID objects: their 16 bytes, read back as UUIDs with Arrow
+            inner = _from_arrow(name, col.storage)
+            inner.outer = "uuid"
+            return inner
+        raise AuraTypeError(
+            f"column {name!r} has the Arrow extension type {t.extension_name!r}; store its storage array "
+            f"({t.storage_type}) instead"
+        )
     nulls = None
     if col.null_count:
         nulls = np.asarray(pc.is_null(col).to_numpy(zero_copy_only=False), dtype=np.bool_)
@@ -402,6 +413,14 @@ def normalize(name: str, col: Any) -> Column:
         if pa is not None:
             try:
                 return _from_arrow(name, pa.array(col))
+            except OverflowError:
+                ints = [v for v in col if v is not None]
+                if ints and all(type(v) is int for v in ints) and 0 <= min(ints) and max(ints) < 2**64:
+                    return _from_arrow(name, pa.array(col, type=pa.uint64()))
+                raise AuraTypeError(
+                    f"column {name!r} holds an integer outside the 64-bit range (int64, or uint64 when no value "
+                    "is negative); store such numbers as text"
+                ) from None
             except (pa.ArrowInvalid, pa.ArrowTypeError) as e:
                 raise AuraTypeError(
                     f"column {name!r}: could not infer one type for the list ({e}); "
@@ -437,9 +456,12 @@ def table_columns(data: Any) -> dict[str, Any]:
     if isinstance(data, np.ndarray) and data.dtype.names:
         return {n: data[n] for n in data.dtype.names}
     if isinstance(data, (list, tuple)) and data and isinstance(data[0], dict):
-        if pa is not None:
-            return table_columns(pa.Table.from_pylist(list(data)))
-        keys = list(data[0].keys())
+        # every key of every row, in first-seen order; a row without a key has a null there
+        keys: dict[Any, None] = {}
+        for i, row in enumerate(data):
+            if not isinstance(row, dict):
+                raise AuraTypeError(f"row {i} is a {type(row).__name__}, not a dict; every row must be a dict")
+            keys.update(dict.fromkeys(row))
         return {k: [row.get(k) for row in data] for k in keys}
     raise AuraTypeError(
         f"cannot write a {type(data).__module__}.{type(data).__name__}; pass a dict of arrays, "
