@@ -167,7 +167,7 @@ fn test_flat_presets_and_dirty_candles() {
         cts.push(1_700_000_000_000i64 + (i as i64) * 60_000 + jitter);
         let o = 100_000 + rng.range_i64(-500, 500);
         let c = o + rng.range_i64(-200, 200);
-        // Intentional broken high/low invariants every 29 bars!
+        // Intentional broken high/low invariants every 29 bars
         let (h, l) = if i % 29 == 0 {
             (o.min(c) - 50, o.max(c) + 50)
         } else {
@@ -297,7 +297,7 @@ fn test_boundary_block_sizes_and_i64_wrapping() {
 #[test]
 fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
     let mut rng = Rng(0xfeed_face_cafe_beef);
-    let m_rows = 420usize; // With block_size = 50 -> 9 blocks!
+    let m_rows = 420usize; // With block_size = 50 -> 9 blocks
 
     let mut ts_vec = Vec::with_capacity(m_rows);
     let mut snap_vec = Vec::with_capacity(m_rows);
@@ -341,7 +341,7 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
             bid_cnts.push(nb as i64);
             ask_cnts.push(na as i64);
             for d in 0..nb {
-                // Include a >300 tick deep tail level to exercise air-pocket fallback!
+                // Include a >300 tick deep tail level to exercise air-pocket fallback
                 let p = if d == nb - 1 {
                     mid - 400
                 } else {
@@ -383,7 +383,7 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
                 let prv = *prev_bids.get(&p).unwrap_or(&0);
                 let roll = rng.next_u64() % 10;
                 let nq = if roll < 3 {
-                    0 // WIPE (frequently wipes BBO!)
+                    0 // WIPE (frequently wipes the best level)
                 } else if roll == 3 && prv > 0 {
                     prv // UNDO
                 } else if roll == 4 && cur > 0 {
@@ -514,7 +514,7 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
     assert_eq!(got.groups()[0].counts(), &bid_cnts[..]);
     assert_eq!(got.groups()[1].counts(), &ask_cnts[..]);
 
-    // 2. Full Top-10 materialized book across 4 threads (tests parallel independent block seeds!)
+    // 2. Full Top-10 materialized book across 4 threads (blocks are decoded independently in parallel)
     let d10 = f.query().threads(4).depth(10).unwrap();
     assert_eq!(d10.rows, m_rows);
     for i in 0..(m_rows * 10) {
@@ -553,7 +553,7 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
         );
     }
 
-    // 3. Mid-day random seek into block 4..7 without reading blocks 0..3!
+    // 3. Mid-day random seek into block 4..7 without reading blocks 0..3
     let t_start = ts_vec[220];
     let t_end = ts_vec[360];
     let mid_d10 = read(&path)
@@ -593,7 +593,7 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
 
 #[test]
 fn test_corrupt_and_crc_tamper_rejection() {
-    // Also regression-test high decimal exponents (10^10..10^18) and n=3000 unique values!
+    // Also regression-test high decimal exponents (10^10..10^18) and n=3000 unique values
     let n_dec = 3_000usize;
     let mut big_dec = Vec::with_capacity(n_dec);
     for i in 0..n_dec {
@@ -640,7 +640,7 @@ fn test_corrupt_and_crc_tamper_rejection() {
     bad_tr[len - 1] ^= 0x55;
     assert!(File::from_bytes(bad_tr).is_err());
 
-    // 4. Corrupt mid-file compressed block payload (caught by per-block CRC32!)
+    // 4. Corrupt mid-file compressed block payload (caught by per-block CRC32)
     let f_ok = File::from_bytes(orig.clone()).unwrap();
     let bi0 = f_ok.block_info(0).unwrap();
     let mut bad_blk = orig.clone();

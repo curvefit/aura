@@ -56,9 +56,9 @@ fn main() -> aura::Result<()> {
     while let Some(blk) = sc.next_block()? {
         total_rows += blk.parent_rows();
     }
-    println!("Scanned {} rows zero-alloc!", total_rows);
+    println!("Scanned {total_rows} rows block by block");
 
-    // 2-axis L2 Order Book quick example
+    // 2-axis L2 order book
     let book_schema = Schema::book(2, 0)?;
     let mut w = Writer::create_memory(&book_schema)?;
     let book_batch = Batch::new_grouped(

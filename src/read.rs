@@ -38,15 +38,26 @@ pub struct BlockInfo {
 /// Largest `k` accepted by [`ReadBuilder::depth`].
 pub const MAX_DEPTH: usize = 64;
 
-/// Materialized Top-K L2 Order Book snapshot view.
+/// Top-k order book after every message, from [`ReadBuilder::depth`].
+///
+/// The level arrays are row-major with `depth` entries per message: level `l` (0 = best) after message
+/// `m` is at index `m * depth + l`. Prices are `f64` (ticks / 10^scale); a level the book does not have
+/// is `NaN` in the price arrays and `0.0` in the quantity arrays.
 #[derive(Debug, Clone)]
 pub struct DepthBook {
+    /// Number of messages.
     pub rows: usize,
+    /// Levels per side (`k`).
     pub depth: usize,
+    /// Time of each message (0 when the file has no time column).
     pub ts: Vec<i64>,
+    /// Bid prices, best (highest) first.
     pub bid_px: Vec<f64>,
+    /// Bid quantities.
     pub bid_qty: Vec<f64>,
+    /// Ask prices, best (lowest) first.
     pub ask_px: Vec<f64>,
+    /// Ask quantities.
     pub ask_qty: Vec<f64>,
 }
 
@@ -59,10 +70,12 @@ pub struct StrDict<'a> {
 }
 
 impl<'a> StrDict<'a> {
+    /// Number of entries.
     pub fn len(&self) -> usize {
         self.offsets.len() - 1
     }
 
+    /// Whether the dictionary has no entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -85,6 +98,7 @@ impl<'a> StrDict<'a> {
         self.bytes
     }
 
+    /// The entries in id order.
     pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
         let (offsets, bytes) = (self.offsets, self.bytes);
         offsets
@@ -107,7 +121,9 @@ impl<'a> StrDict<'a> {
     }
 }
 
-/// Opened `.aura` file (mmap-backed or borrowed memory).
+/// An opened `.aura` file, memory-mapped from disk ([`File::open`]) or held in memory
+/// ([`File::from_bytes`]). Header and footer CRCs are checked at open; reads go through
+/// [`File::query`]. A `File` can be shared between threads.
 pub struct File {
     pub(crate) ptr: *mut ffi::AuraFile,
     _owned_bytes: Option<Vec<u8>>,
@@ -127,6 +143,7 @@ unsafe impl Send for File {}
 unsafe impl Sync for File {}
 
 impl File {
+    /// Open and memory-map the file at `path`, checking its header and footer.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         check_openable(path)?;
@@ -142,6 +159,7 @@ impl File {
         })
     }
 
+    /// Open a file held in memory, checking its header and footer CRCs.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
         Self::from_bytes_opts(bytes, true)
     }
@@ -187,19 +205,23 @@ impl File {
         Ok(StrDict { offsets, bytes })
     }
 
+    /// The file's schema (with the predictors the writer chose).
     pub fn schema(&self) -> Schema {
         let raw = unsafe { *ffi::aura_file_schema(self.ptr) };
         Schema { raw }
     }
 
+    /// Number of blocks.
     pub fn num_blocks(&self) -> usize {
         unsafe { ffi::aura_file_num_blocks(self.ptr) as usize }
     }
 
+    /// Number of parent rows.
     pub fn parent_rows(&self) -> usize {
         unsafe { ffi::aura_file_parent_rows(self.ptr) as usize }
     }
 
+    /// Number of child rows (0 for a flat file).
     pub fn child_rows(&self) -> usize {
         unsafe { ffi::aura_file_child_rows(self.ptr) as usize }
     }
@@ -225,6 +247,8 @@ impl File {
         })
     }
 
+    /// User metadata written with [`Writer::set_metadata`](crate::Writer::set_metadata). For a key set
+    /// twice, the later value.
     pub fn metadata(&self) -> HashMap<String, Vec<u8>> {
         let mut map = HashMap::new();
         let n = unsafe { ffi::aura_file_meta_count(self.ptr) };
@@ -265,6 +289,7 @@ impl File {
         range
     }
 
+    /// Start a read of this file.
     pub fn query(&self) -> ReadBuilder<'_> {
         ReadBuilder {
             file: Some(self),
@@ -287,7 +312,8 @@ impl Drop for File {
     }
 }
 
-/// Ergonomic query builder returned by `aura::read(path)` or `file.query()`.
+/// A read of a file, configured with chained calls and run with [`ReadBuilder::finish`] (columns) or
+/// [`ReadBuilder::depth`] (order-book view). Returned by [`read`] and [`File::query`].
 pub struct ReadBuilder<'a> {
     file: Option<&'a File>,
     path: Option<std::path::PathBuf>,
@@ -299,6 +325,7 @@ pub struct ReadBuilder<'a> {
     verify_crc: bool,
 }
 
+/// Start a read of the file at `path`; the file is opened when the read runs.
 pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
     ReadBuilder {
         file: None,
@@ -313,11 +340,16 @@ pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
 }
 
 impl<'a> ReadBuilder<'a> {
+    /// Read only these columns, in this order (default: all, in file order). An unknown or repeated
+    /// name makes the read fail.
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.cols = Some(cols.iter().map(|s| (*s).to_string()).collect());
         self
     }
 
+    /// Read only the rows whose time column value lies in `range` (for example `t0..t1` or `t0..=t1`).
+    /// Blocks outside the range are skipped without decoding. The read fails if the file has no time
+    /// column (see [`Schema::time_column`]).
     pub fn range(mut self, range: impl RangeBounds<i64>) -> Self {
         self.start_ts = match range.start_bound() {
             Bound::Included(&t) => Some(t),
@@ -332,6 +364,8 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
+    /// Return fixed-point integer columns (scale > 0) as `Column::Float64` with values
+    /// `ticks as f64 / 10^scale` instead of `Column::Fixed64` ticks (default `false`).
     pub fn floats(mut self, yes: bool) -> Self {
         self.as_float = yes;
         self
@@ -344,6 +378,7 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
+    /// Check each block's CRC32 before decoding it (default `true`).
     pub fn verify_crc(mut self, yes: bool) -> Self {
         self.verify_crc = yes;
         self
@@ -365,7 +400,9 @@ impl<'a> ReadBuilder<'a> {
         Ok(ts)
     }
 
-    /// Materialize a dense Top-K L2 Order Book snapshot (`depth = 1` for BBO, `depth = 10` for Top-10).
+    /// Rebuild the top-`k` order book after every message (`k = 1` gives best bid and offer). `k` must be
+    /// in `1..=`[`MAX_DEPTH`] and the file must be an order book ([`Schema::is_order_book`]); a
+    /// [`range`](ReadBuilder::range) selects the messages.
     pub fn depth(self, k: usize) -> Result<DepthBook> {
         let owned;
         let f = match self.file {
@@ -481,6 +518,7 @@ impl<'a> ReadBuilder<'a> {
         })
     }
 
+    /// Run the read and return the selected rows and columns.
     pub fn finish(self) -> Result<Batch> {
         let owned;
         let f = match self.file {

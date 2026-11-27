@@ -1,20 +1,71 @@
-//! **Aura** — Causal-DAG and seeded-state columnar event format for sequential & market data.
+//! **Aura** is a columnar file format for sequential event data such as trades, quotes, candles and L2
+//! order books. Each column is predicted from earlier rows and earlier columns (a causal predictor
+//! graph) and only the residuals are entropy coded; order-book quantities are predicted from a seeded
+//! book state. This crate wraps the C core (`csrc/aura.c`) and adds a command-line tool, `aura`.
 //!
-//! ### Quick Start
-//! ```no_run
-//! use aura::{Batch, Column, read, write};
+//! # Quick start
 //!
-//! let batch = Batch::new(vec![
-//!     ("ts",    Column::Int64(vec![1000, 1004, 1008])),
-//!     ("side",  Column::Bool(vec![false, true, false])),
-//!     ("price", Column::Fixed64 { values: vec![500_000, 499_975, 500_025], scale: 2 }),
-//!     ("qty",   Column::Fixed64 { values: vec![10, 25, 15], scale: 0 }),
-//! ]).unwrap();
-//!
-//! write("trades.aura", &batch).unwrap();
-//! let loaded = read("trades.aura").columns(&["ts", "price"]).finish().unwrap();
 //! ```
+//! use aura::{read, write, Batch, Column};
+//!
+//! # fn main() -> aura::Result<()> {
+//! let batch = Batch::new(vec![
+//!     ("ts", Column::Int64(vec![1000, 1004, 1008])),
+//!     ("side", Column::Bool(vec![false, true, false])),
+//!     // fixed point: 5000.00, 4999.75, 5000.25
+//!     ("price", Column::Fixed64 { values: vec![500_000, 499_975, 500_025], scale: 2 }),
+//!     ("qty", Column::Fixed64 { values: vec![10, 25, 15], scale: 0 }),
+//! ])?;
+//!
+//! let path = std::env::temp_dir().join("aura_doc_quickstart.aura");
+//! write(&path, &batch)?;
+//!
+//! // Read two columns of the rows with ts in 1004..=1008, prices as f64
+//! let got = read(&path).columns(&["ts", "price"]).range(1004..=1008).floats(true).finish()?;
+//! assert_eq!(got.parent_rows(), 2);
+//! assert_eq!(got.column("price").unwrap().as_f64().unwrap(), &[4999.75, 5000.25]);
+//! # std::fs::remove_file(&path).ok();
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Concepts
+//!
+//! - **Schema** ([`Schema`], [`Col`]): column names, kinds, decimal scales, nullability, the time column
+//!   and, for 2-axis tables, child groups. [`write()`] infers one from the batch; presets such as
+//!   [`Schema::trades`] and [`Schema::book`] pick good predictors by hand.
+//! - **Batch** ([`Batch`], [`Column`]): the rows of one write or the result of one read. Columns are
+//!   matched to the schema by name. Null masks are attached with [`Batch::with_nulls`] and need a
+//!   nullable schema column ([`Col::nullable`]).
+//! - **Scales**: integers can be fixed point ([`Column::Fixed64`], value = ticks / 10^scale). Floats are
+//!   stored either as raw IEEE bits ([`RAW_FLOAT_SCALE`], [`Column::raw_f64`]) or as decimal fixed point
+//!   ([`Column::decimal_f64`]); decimal storage refuses values that are not exact at the scale unless
+//!   [`Writer::set_float_rounding`] allows rounding.
+//! - **Blocks**: a file is a sequence of independently decodable blocks (about 65,536 parent rows each,
+//!   [`Schema::with_block_size`]) with a directory that records each block's time range, so
+//!   [`ReadBuilder::range`] skips blocks outside the range. Each [`Writer::write_batch`] call ends a
+//!   block.
+//! - **Time column**: the column [`ReadBuilder::range`] filters on. By default the first
+//!   [`Col::timestamp`] column, or a parent integer column named like a time (`ts`, `time`, ...);
+//!   choose it with [`Schema::with_time_column`] or [`WriteOptions::time_column`].
+//! - **Order books**: a 2-axis table whose parent rows are messages and whose child rows are price
+//!   levels in groups (`bids`, `asks`); [`ReadBuilder::depth`] rebuilds the top-k book after every
+//!   message.
+//!
+//! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through
+//! [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string
+//! columns, and for order books.
+//!
+//! # Building
+//!
+//! The C core is compiled by `build.rs` with the `cc` crate (`CC`, `CFLAGS` and cross-compilation
+//! settings are honoured). On x86-64 it uses AVX2, BMI2 and PCLMUL; set `AURA_NO_SIMD=1` at build time
+//! for CPUs without them. Only x86_64 and aarch64 targets are supported.
 
+#![warn(missing_docs)]
+
+/// Raw bindings to the C API in `csrc/aura.h`. Not covered by semver; the safe API does not need it.
+#[doc(hidden)]
 pub mod ffi;
 
 mod batch;

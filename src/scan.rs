@@ -173,8 +173,8 @@ impl File {
         let schema = self.schema();
         let nslots = schema.num_slots();
         let mut float_mask = ffi::AuraMask::default();
-        for i in 0..nslots {
-            if schema.raw.slots[i].phys_kind == ffi::AURA_KIND_FLOAT64 {
+        for (i, sl) in schema.raw.slots[..nslots].iter().enumerate() {
+            if sl.phys_kind == ffi::AURA_KIND_FLOAT64 {
                 float_mask.set(i);
             }
         }

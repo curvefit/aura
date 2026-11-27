@@ -597,12 +597,12 @@ pub fn write(path: impl AsRef<Path>, batch: &Batch) -> Result<()> {
     write_with(path, batch, &WriteOptions::default())
 }
 
-/// Write `batch` to an in-memory `Vec<u8>`, like [`write`].
+/// Write `batch` to an in-memory `Vec<u8>`, like [`write()`].
 pub fn write_to_vec(batch: &Batch) -> Result<Vec<u8>> {
     write_to_vec_with(batch, &WriteOptions::default())
 }
 
-/// [`write`] with options.
+/// [`write()`] with options.
 pub fn write_with(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) -> Result<()> {
     let schema = opts.schema_for(batch)?;
     let mut w = Writer::create(path, &schema)?;
