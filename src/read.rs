@@ -508,8 +508,9 @@ impl<'a> ReadBuilder<'a> {
                 &mut cr,
             )
         })?;
-        let p_rows = pr as usize;
-        let c_rows = cr as usize;
+        let corrupt = || Error::from_code(ffi::AURA_ERR_CORRUPT);
+        let p_rows = usize::try_from(pr).map_err(|_| corrupt())?;
+        let c_rows = usize::try_from(cr).map_err(|_| corrupt())?;
 
         /* Allocate output buffers only for columns in decode_mask */
         let mut i64_bufs: Vec<Option<Vec<i64>>> = (0..nslots).map(|_| None).collect();
@@ -532,7 +533,7 @@ impl<'a> ReadBuilder<'a> {
             let sl = &schema.raw.slots[i];
             let n = if sl.axis == 0 { p_rows } else { c_rows };
             if (sl.slot_flags & ffi::AURA_SF_NULLABLE) != 0 {
-                let mut nb = vec![0u8; n];
+                let mut nb = try_vec(n, 0u8)?;
                 c_outs[i].nulls = nb.as_mut_ptr();
                 null_bufs[i] = Some(nb);
             }
@@ -548,29 +549,29 @@ impl<'a> ReadBuilder<'a> {
             match sl.phys_kind {
                 ffi::AURA_KIND_INT64 | ffi::AURA_KIND_FLOAT64 => {
                     if want_f64 {
-                        let mut v = vec![0.0f64; n];
+                        let mut v = try_vec(n, 0.0f64)?;
                         c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                         c_outs[i].out_is_f64 = 1;
                         f64_bufs[i] = Some(v);
                     } else {
-                        let mut v = vec![0i64; n];
+                        let mut v = try_vec(n, 0i64)?;
                         c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                         c_outs[i].out_is_f64 = 0;
                         i64_bufs[i] = Some(v);
                     }
                 }
                 ffi::AURA_KIND_BOOL => {
-                    let mut v = vec![0u8; n];
+                    let mut v = try_vec(n, 0u8)?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     u8_bufs[i] = Some(v);
                 }
                 ffi::AURA_KIND_BYTES16 => {
-                    let mut v = vec![[0u8; 16]; n];
+                    let mut v = try_vec(n, [0u8; 16])?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     b16_bufs[i] = Some(v);
                 }
                 ffi::AURA_KIND_STR => {
-                    let mut v = vec![0i32; n];
+                    let mut v = try_vec(n, 0i32)?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     i32_bufs[i] = Some(v);
                 }
@@ -579,7 +580,9 @@ impl<'a> ReadBuilder<'a> {
         }
 
         let ng = schema.num_groups();
-        let mut g_vecs: Vec<Vec<i64>> = (0..ng).map(|_| vec![0i64; p_rows]).collect();
+        let mut g_vecs: Vec<Vec<i64>> = (0..ng)
+            .map(|_| try_vec(p_rows, 0i64))
+            .collect::<Result<_>>()?;
         let mut g_ptrs: Vec<*mut i64> = g_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
         let gp = if g_ptrs.is_empty() {
             ptr::null_mut()
@@ -599,6 +602,19 @@ impl<'a> ReadBuilder<'a> {
                 self.verify_crc as c_int,
             )
         })?;
+
+        /* Group counts come from the file: each must be non-negative and together they must cover the
+        child rows exactly, or the per-row filtering below would index out of range */
+        let mut child_total: u64 = 0;
+        for gv in &g_vecs {
+            for &c in gv {
+                let c = u64::try_from(c).map_err(|_| corrupt())?;
+                child_total = child_total.checked_add(c).ok_or_else(corrupt)?;
+            }
+        }
+        if ng > 0 && child_total != c_rows as u64 {
+            return Err(corrupt());
+        }
 
         /* Exact row-level timestamp filtering if start_ts / end_ts specified */
         let mut p_keep: Option<Vec<bool>> = None;
