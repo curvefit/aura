@@ -20,7 +20,12 @@ pub enum Column {
     /// 64-bit floats.
     ///
     /// `scale` is the storage format: [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE) keeps the raw IEEE-754
-    /// bits; a decimal scale `s` in `0..=18` stores `round(x * 10^s)` as an integer.
+    /// bits; a decimal scale `s` in `0..=18` stores `round(x * 10^s)` as an integer, which is lossless
+    /// only for values with at most `s` decimals. The writer checks that every value is exact at `s` and
+    /// returns an error naming the column, row and value otherwise, unless rounding was enabled with
+    /// [`Writer::set_float_rounding`](crate::Writer::set_float_rounding). Reading gives back
+    /// `ticks as f64 / 10^s`, the nearest double to the stored decimal. Build columns with
+    /// [`Column::raw_f64`] or [`Column::decimal_f64`].
     Float64 {
         /// The values.
         values: Vec<f64>,
@@ -50,6 +55,22 @@ pub enum Column {
 }
 
 impl Column {
+    /// Float column stored as raw IEEE-754 bits ([`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE)): every
+    /// value, including NaN payloads, infinities and `-0.0`, round-trips bit for bit.
+    pub fn raw_f64(values: Vec<f64>) -> Self {
+        Column::Float64 {
+            values,
+            scale: crate::RAW_FLOAT_SCALE,
+        }
+    }
+
+    /// Float column stored as decimal fixed point with `scale` decimals (`0..=18`). Smaller than raw
+    /// storage when the values have few decimals; every value must be exact at that scale unless the
+    /// writer rounds (see [`Writer::set_float_rounding`](crate::Writer::set_float_rounding)).
+    pub fn decimal_f64(values: Vec<f64>, scale: u8) -> Self {
+        Column::Float64 { values, scale }
+    }
+
     /// Number of rows.
     pub fn len(&self) -> usize {
         match self {

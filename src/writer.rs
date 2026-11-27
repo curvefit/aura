@@ -4,13 +4,14 @@ use std::path::Path;
 use std::ptr;
 
 use crate::batch::{Batch, BatchColumn, Column};
-use crate::error::{check, Error, Result};
+use crate::error::{check, Error, ErrorKind, Result};
 use crate::ffi;
 use crate::schema::{fixed_name, Axis, Schema};
 
 /// Streaming writer for `.aura` files or in-memory buffers.
 pub struct Writer {
     ptr: *mut ffi::AuraWriter,
+    round_floats: bool,
 }
 
 unsafe impl Send for Writer {}
@@ -30,13 +31,31 @@ impl Writer {
             ));
         }
         check(rc)?;
-        Ok(Self { ptr })
+        Ok(Self {
+            ptr,
+            round_floats: false,
+        })
     }
 
     pub fn create_memory(schema: &Schema) -> Result<Self> {
         let mut ptr = ptr::null_mut();
         check(unsafe { ffi::aura_writer_open_buf(&mut ptr, &schema.raw) })?;
-        Ok(Self { ptr })
+        Ok(Self {
+            ptr,
+            round_floats: false,
+        })
+    }
+
+    /// Whether float columns with a decimal scale may round values that are not exact at that scale
+    /// (default `false`).
+    ///
+    /// With rounding off, writing a value `x` to a `Column::Float64` with decimal scale `s` is an error
+    /// unless `round(x * 10^s) / 10^s` gives back exactly `x` (so NaN, infinities and `-0.0` are errors
+    /// too). With rounding on, finite values are rounded to `s` decimals; NaN, infinities and values with
+    /// `|x| * 10^s > 2^53` are still errors. Raw floats ([`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE)) are
+    /// never rounded.
+    pub fn set_float_rounding(&mut self, round: bool) {
+        self.round_floats = round;
     }
 
     pub fn set_metadata(&mut self, key: &str, value: &[u8]) -> Result<()> {
@@ -210,6 +229,11 @@ impl Writer {
                     )));
                 }
             }
+            if let Column::Float64 { values, scale } = bc.data() {
+                if *scale != crate::RAW_FLOAT_SCALE {
+                    check_float_column(name, values, bc.nulls(), *scale, self.round_floats)?;
+                }
+            }
             if let Column::Str { ids, dict } = bc.data() {
                 /* Rows the core skips (omitted by a zero condition) are checked by the core itself */
                 if sl.slot_flags & ffi::AURA_SF_OMIT_WHEN_ZERO == 0 {
@@ -373,4 +397,56 @@ fn expected_variant(sl: &ffi::AuraSlot) -> String {
         ffi::AURA_KIND_STR => "Column::Str".into(),
         k => format!("an unknown kind {k}"),
     }
+}
+
+/// Largest tick magnitude the core converts exactly (2^53).
+const TICK_LIMIT: f64 = 9_007_199_254_740_992.0;
+
+/// Check that every non-null value of a decimal float column can be stored at `scale`: exactly, or
+/// (with `round`) after rounding to `scale` decimals.
+fn check_float_column(
+    name: &str,
+    values: &[f64],
+    nulls: Option<&[u8]>,
+    scale: u8,
+    round: bool,
+) -> Result<()> {
+    let is_null = |r: usize| nulls.is_some_and(|n| n[r] != 0);
+    if round {
+        let p10 = 10f64.powi(i32::from(scale));
+        for (r, &x) in values.iter().enumerate() {
+            let t = x * p10;
+            if !is_null(r) && !(-TICK_LIMIT..=TICK_LIMIT).contains(&t) {
+                return Err(Error::new(
+                    ErrorKind::OutOfRange,
+                    format!(
+                        "column '{name}' row {r}: {x:?} cannot be stored with {scale} decimals \
+                         (only finite values with |x| * 10^{scale} <= 2^53); store the column as \
+                         raw floats (Col::float_raw, Column::raw_f64)"
+                    ),
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let first = unsafe {
+        ffi::aura_f64_first_inexact(
+            values.as_ptr(),
+            nulls.map_or(ptr::null(), |n| n.as_ptr()),
+            values.len() as i64,
+            scale,
+        )
+    };
+    if let Ok(r) = usize::try_from(first) {
+        let x = values[r];
+        return Err(Error::new(
+            ErrorKind::OutOfRange,
+            format!(
+                "column '{name}' row {r}: {x:?} is not exactly representable with {scale} decimals; \
+                 store the column as raw floats (Col::float_raw, Column::raw_f64), use a larger \
+                 scale, or allow rounding with Writer::set_float_rounding"
+            ),
+        ));
+    }
+    Ok(())
 }
