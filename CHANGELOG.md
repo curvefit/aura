@@ -14,6 +14,9 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   against the next level already resting in the book, which makes repeated snapshots of the same levels
   almost free.
 - Lead prices are reset at every block, so a block never depends on the one before it.
+- New lane mode `L_RLE` (6): a lane of long runs (at most one run per three items) is stored as a lane of
+  run values and a lane of run lengths, when that is smaller than `L_CDE`. Run lanes do not nest. The 26
+  sample files: 53.00 MB -> 52.98 MB (funding -5.1%, NYSE trades -0.4%), all exact.
 - New predictor `FLOAT_EXPR` (15): a computed float is predicted as one of 12 elementary expressions of
   one or two earlier columns (ratio, share, difference, percentage change, ...) and stored as its exact
   distance in ULPs under an order-preserving map of the bits, bit for bit for every value. New slot flag

@@ -516,3 +516,16 @@ def test_float32_columns_keep_decimals_only_where_they_are_short():
     assert np.array_equal(got["ratio"].to_numpy().view(np.uint32), ratios.view(np.uint32))
     assert np.array_equal(got["price"].to_numpy(), prices)
     assert by["ratio"]["compressed_bytes"] < n * 4.2
+
+
+def test_held_values_with_null_stretches_are_stored_as_runs() -> None:
+    """A state held for tens to hundreds of rows (and nulls that come in stretches) costs about its runs."""
+    g = rng(3)
+    lens = g.integers(20, 200, 2_500)
+    v = np.repeat(g.integers(-10**12, 10**12, len(lens)), lens)[:N]
+    m = np.repeat(g.random(len(lens)) < 0.1, lens)[:N]
+    tbl = pa.table({"x": pa.array(v, mask=m)})
+    b = aura.write_bytes(tbl)
+    assert_tables_identical(aura.read(b, as_arrow=True), tbl)
+    runs = int(np.count_nonzero(np.diff(v) != 0)) + 1
+    assert aura.info(b)["columns"][0]["compressed_bytes"] < 12 * runs

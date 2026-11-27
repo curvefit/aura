@@ -643,6 +643,7 @@ mode is chosen by the writer; a reader must accept every mode the context allows
 | 3 | `L_BYTES16` | only in `BYTES16` payloads, 6.5 |
 | 4 | `L_PACK64` | reserved: never written, refused by the reader |
 | 5 | `L_CDE` | 6.3 |
+| 6 | `L_RLE` | 6.8; never inside another lane |
 
 ### 6.2 `L_SPARSE`
 
@@ -849,6 +850,24 @@ At the end `p` must equal `blen` and `x` must equal `2^23`. (Encoder: state star
 encoded from last to first; before each one, while `x >= f << 16`, emit the low byte of `x` to the front
 and shift right by 8; then `x = ((x / f) << 15) + (x % f) + C[s]`; finally the state is prepended as
 4 bytes.)
+
+### 6.8 `L_RLE`: runs
+
+```text
+uv  R                    1 ..= n
+lane run_value[R]        6.1, with the lane's specials (n_spec); no contexts
+lane run_len_m1[R]       6.1, no specials, no contexts; each >= 0
+```
+
+Both inner lanes are complete integer lanes (`uv byte_len`, mode, body) of `R` items, and must use modes 0
+to 5: a reader refuses `L_RLE` inside `L_RLE`. Run `j` repeats `run_value[j]` (a normal value or a
+special) `run_len_m1[j] + 1` times; the runs fill the `n` items in order, so with `pos` items filled before
+run `j`, `run_len_m1[j] < n - pos`, and after the last run `pos == n`. The outer lane's contexts, if any,
+are not used.
+
+The writer considers `L_RLE` when `n >= 32` and the lane has `R <= n / 3` runs (an item and its
+predecessor are in one run when both carry the same special, or both are normal with the same value), and
+writes it only when it is strictly smaller than the `L_CDE` encoding of the same items.
 
 ---
 

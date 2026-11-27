@@ -475,3 +475,46 @@ def test_directory_child_rows_beyond_what_a_writer_produces_are_corrupt():
         def big(b, e, cr=cr):
             return {**e, "cr": cr} if b is c["blocks"][0] else e
         assert capi.open_rc(capi.build(c, override=big)) == ERR_CORRUPT
+
+
+# ------------------------------------------------------------------------------------------ run-length lanes
+
+def _lane(payload):
+    return capi.enc_uv(len(payload)) + payload
+
+
+def _const(v):
+    return _lane(bytes([1, 0]) + capi.enc_uv(capi.zz(v)))
+
+
+def _rle(r, values, lens, tail=b""):
+    return _lane(bytes([6]) + capi.enc_uv(r) + values + lens + tail)
+
+
+def _read_with_lane(lane, n=100):
+    c = capi.parse(_flat(np.arange(n) * 7), 0)
+    c["blocks"][0]["bytes"] = bytearray(capi.enc_uv(n) + lane)
+    f = File(capi.build(c))
+    assert f.rc == 0
+    rc, res = f.read({0: (np.int64, n, False)})
+    f.close()
+    return rc, res[0][0][:n] if rc == 0 else None
+
+
+def test_run_lane_expands_its_runs():
+    rc, got = _read_with_lane(_rle(2, _const(-5), _const(49)))
+    assert rc == 0 and got.tolist() == [-5] * 100
+
+
+@pytest.mark.parametrize("lane", [
+    _rle(2, _const(-5), _const(50)),                      # runs longer than the lane
+    _rle(2, _const(-5), _const(48)),                      # runs shorter than the lane
+    _rle(2, _const(-5), _const(-1)),                      # a negative run length
+    _rle(0, _lane(bytes([0])), _lane(bytes([0]))),        # no runs
+    _rle(101, _const(1), _const(0)),                      # more runs than items
+    _rle(2, _const(-5), _const(49), tail=b"\0"),          # bytes left over
+    _rle(2, _rle(2, _const(1), _const(0)), _const(49)),   # a run lane inside a run lane
+])
+def test_malformed_run_lanes_are_corrupt(lane):
+    rc, _ = _read_with_lane(lane)
+    assert rc == ERR_CORRUPT

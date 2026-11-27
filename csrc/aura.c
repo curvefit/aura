@@ -48,7 +48,8 @@ enum {
     L_SPARSE  = 2,
     L_BYTES16 = 3,
     L_PACK64  = 4,
-    L_CDE     = 5
+    L_CDE     = 5,
+    L_RLE     = 6  /* runs: a value lane and a length lane, each of modes 0..5 (6.8) */
 };
 
 enum {
@@ -1154,7 +1155,7 @@ static int dec_rans_static(BufR *r, uint16_t *sym, int64_t n, int S) {
 
 /* =========================================================================
    6. Universal Lane Encoder & Decoder
-      Modes: L_EMPTY, L_CONST, L_SPARSE, L_BYTES16, L_PACK64, L_CDE (with Sub2 + Hot/Cold VPSHUFB)
+      Modes: L_EMPTY, L_CONST, L_SPARSE, L_BYTES16, L_PACK64, L_CDE (with Sub2 + Hot/Cold VPSHUFB), L_RLE
    ========================================================================= */
 
 /* Escape class with 2 sub-MSB mantissa bits (CF_SUB2) and optional 10^e (CF_DECIMAL):
@@ -1331,8 +1332,60 @@ static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
    - vals[0..n): residual values (ignored when spec[i] != 0)
    - spec[0..n): NULL if no special sentinels; else 0 = normal, 1..n_spec = special code 0..n_spec-1
    - ext[0..n): optional structural context 0..nctx-1 */
+/* level: LANE_TOP may also try the modes made of sub-lanes (L_RLE), LANE_SUB writes modes 0..5 only (a
+   sub-lane, so hostile files cannot nest lanes), LANE_CDE skips straight to L_CDE (the constant and sparse
+   checks already failed). */
+enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
+static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level);
+
+/* Items i and j are the same: the same special code, or both normal with the same value */
+static inline int lane_item_eq(const int64_t *vals, const uint8_t *spec, int64_t i, int64_t j) {
+    uint8_t a = spec ? spec[i] : 0, b = spec ? spec[j] : 0;
+    return a == b && (a || vals[i] == vals[j]);
+}
+
+/* L_RLE body into w (framed like any lane): uv R, the R run values (with the lane's specials), the R run
+   lengths minus one. Neither sub-lane has contexts: a context belongs to a row, not to a run. */
+static int enc_lane_rle(BufW *w, const int64_t *vals, const uint8_t *spec, int n_spec, int64_t n, int64_t R,
+                        int allow_copy, int profile) {
+    int64_t *rv = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    int64_t *rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    uint8_t *rs = spec ? (uint8_t *)malloc((size_t)R) : NULL;
+    BufW lw = {0};
+    int rc = -1;
+    if (!rv || !rl || (spec && !rs)) goto out;
+    int64_t j = -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (i == 0 || !lane_item_eq(vals, spec, i, i - 1)) {
+            j++;
+            rv[j] = (spec && spec[i]) ? 0 : vals[i];
+            if (rs) rs[j] = spec[i];
+            rl[j] = 0;
+        } else {
+            rl[j]++;
+        }
+    }
+    if (j + 1 != R) goto out;
+    bw_u8(&lw, L_RLE);
+    bw_uv(&lw, (uint64_t)R);
+    if (enc_lane_base(&lw, rv, rs, n_spec, NULL, 1, R, allow_copy, profile, LANE_SUB) < 0 ||
+        enc_lane_base(&lw, rl, NULL, 0, NULL, 1, R, 0, profile, LANE_SUB) < 0 || lw.err) goto out;
+    bw_uv(w, (uint64_t)lw.len);
+    bw_bytes(w, lw.data, lw.len);
+    rc = w->err ? -1 : 0;
+out:
+    free(rv); free(rl); free(rs); free(lw.data);
+    return rc;
+}
+
 static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
                         const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile) {
+    return enc_lane_base(out_w, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_TOP);
+}
+
+static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level) {
     BufW lw = {0};
     int rc = -1;
 
@@ -1343,7 +1396,7 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
     }
 
     /* Check constant lane (only when no mixed special/normal values) */
-    {
+    if (level != LANE_CDE) {
         uint8_t sp0 = spec ? spec[0] : 0;
         int64_t v0  = sp0 ? 0 : vals[0];
         int all_same = 1;
@@ -1363,7 +1416,7 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
     }
 
     /* Check L_SPARSE when >= 98.5% of rows match per-context mode (and no specials) */
-    if (!spec && n >= 64) {
+    if (level != LANE_CDE && !spec && n >= 64) {
         int nc = (ext && nctx > 1 && nctx <= 8) ? nctx : 1;
         int64_t def[8] = {0};
         int64_t step = n > 2048 ? (n + 2047) / 2048 : 1;
@@ -1407,6 +1460,24 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
             }
         }
         hht_free(&hh);
+    }
+
+    /* Long runs (R * 3 <= n): L_RLE when it is strictly smaller than L_CDE, which keeps the lane's contexts */
+    if (level == LANE_TOP && n >= 32) {
+        int64_t R = 1;
+        for (int64_t i = 1; i < n; i++) R += !lane_item_eq(vals, spec, i, i - 1);
+        if (R * 3 <= n) {
+            BufW cw = {0}, rw = {0};
+            if (enc_lane_base(&cw, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_CDE) < 0 || cw.err) {
+                free(cw.data);
+                return -1;
+            }
+            int ok = enc_lane_rle(&rw, vals, spec, n_spec, n, R, allow_copy, profile) == 0 && !rw.err;
+            const BufW *pick = (ok && rw.len < cw.len) ? &rw : &cw;
+            bw_bytes(out_w, pick->data, pick->len);
+            free(cw.data); free(rw.data);
+            return out_w->err ? -1 : 0;
+        }
     }
 
     /* Prepare L_CDE:
@@ -1716,10 +1787,50 @@ static inline uint64_t rb_bits_safe(const uint8_t *rb, uint64_t raw_len, const u
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
    Sets *out_is_const = 1 if lane was L_CONST (allowing SIMD ramp fast path on OP_STEP!). */
+static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         uint16_t *sym_scratch, int64_t sym_cap,
+                         uint16_t *csym_scratch, int64_t csym_cap, int sub);
+
+/* L_RLE body (6.8) after the mode byte: run values and run lengths, expanded into vals / spec */
+static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec, int64_t n) {
+    uint64_t R = br_uv(r);
+    if (r->err || R < 1 || R > (uint64_t)n) return -1;
+    int64_t *rv = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    int64_t *rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    uint8_t *rs = spec ? (uint8_t *)malloc((size_t)R) : NULL;
+    int rc = -1;
+    if (!rv || !rl || (spec && !rs)) goto out;
+    if (dec_lane_base(r, rv, rs, n_spec, NULL, 1, (int64_t)R, NULL, NULL, 0, NULL, 0, 1) < 0 ||
+        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL, NULL, 0, NULL, 0, 1) < 0) goto out;
+    int64_t pos = 0;
+    for (uint64_t j = 0; j < R; j++) {
+        if (rl[j] < 0 || rl[j] >= n - pos) goto out;
+        int64_t end = pos + rl[j] + 1;
+        uint8_t sp = rs ? rs[j] : 0;
+        int64_t v = sp ? 0 : rv[j];
+        for (int64_t i = pos; i < end; i++) vals[i] = v;
+        if (spec) memset(spec + pos, sp, (size_t)(end - pos));
+        pos = end;
+    }
+    rc = (pos == n && r->p == r->end) ? 0 : -1;
+out:
+    free(rv); free(rl); free(rs);
+    return rc;
+}
+
 static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
                            const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
                            uint16_t *sym_scratch, int64_t sym_cap,
                            uint16_t *csym_scratch, int64_t csym_cap) {
+    return dec_lane_base(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, sym_scratch, sym_cap,
+                         csym_scratch, csym_cap, 0);
+}
+
+static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         uint16_t *sym_scratch, int64_t sym_cap,
+                         uint16_t *csym_scratch, int64_t csym_cap, int sub) {
     if (out_is_const) *out_is_const = 0;
     uint64_t lane_len = br_uv(outer_r);
     if (outer_r->err || lane_len > (uint64_t)(outer_r->end - outer_r->p)) return -1;
@@ -1776,6 +1887,8 @@ static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restr
         }
         return (r.p == r.end) ? 0 : -1;
     }
+
+    if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n);
 
     if (mode != L_CDE) return -1;
 
