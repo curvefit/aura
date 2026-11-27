@@ -133,7 +133,7 @@ fn main() {
             );
         }
         "bench" => {
-            let threads: i32 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let threads: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1);
             let f = aura::File::open(path).expect("failed to open .aura file");
             let pr = f.parent_rows().max(1);
             let reps = if pr > 10_000_000 { 5 } else { 20 };

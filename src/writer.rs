@@ -18,6 +18,13 @@ struct Target {
     dest: PathBuf,
 }
 
+/// Most metadata entries per file.
+pub const MAX_METADATA: usize = ffi::AURA_MAX_META;
+/// Longest metadata key, in bytes.
+pub const MAX_METADATA_KEY: usize = 4096;
+/// Largest metadata value, in bytes (64 MiB).
+pub const MAX_METADATA_VALUE: usize = 1 << 26;
+
 /// Largest block size the format accepts.
 const MAX_BLOCK_ROWS: u32 = 1 << 24;
 
@@ -30,6 +37,8 @@ pub struct Writer {
     ptr: *mut ffi::AuraWriter,
     round_floats: bool,
     target: Option<Target>,
+    meta_count: usize,
+    started: bool,
 }
 
 unsafe impl Send for Writer {}
@@ -88,6 +97,8 @@ impl Writer {
         let mut w = Self {
             ptr: ptr::null_mut(),
             round_floats: false,
+            meta_count: 0,
+            started: false,
             target: Some(Target {
                 tmp,
                 dest: dest.to_path_buf(),
@@ -114,6 +125,8 @@ impl Writer {
             ptr,
             round_floats: false,
             target: None,
+            meta_count: 0,
+            started: false,
         })
     }
 
@@ -139,11 +152,47 @@ impl Writer {
         self.round_floats = round;
     }
 
+    /// Add a user metadata entry (read back with [`File::metadata`](crate::File::metadata)).
+    ///
+    /// Metadata lives in the file header, so it must be set before the first
+    /// [`Writer::write_batch`]. Limits: at most [`MAX_METADATA`] entries per file, keys of 1 to
+    /// [`MAX_METADATA_KEY`] bytes without NUL, values of at most [`MAX_METADATA_VALUE`] bytes. Setting a
+    /// key twice stores both entries; readers see the later value.
     pub fn set_metadata(&mut self, key: &str, value: &[u8]) -> Result<()> {
-        let ckey = CString::new(key).map_err(|_| Error::custom("invalid metadata key"))?;
+        if self.started {
+            return Err(Error::custom(
+                "metadata must be set before the first write_batch (it is part of the file header)",
+            ));
+        }
+        if self.meta_count >= MAX_METADATA {
+            return Err(Error::custom(format!(
+                "too many metadata entries (max {MAX_METADATA})"
+            )));
+        }
+        if key.is_empty() || key.len() > MAX_METADATA_KEY {
+            return Err(Error::custom(format!(
+                "metadata key must be 1 to {MAX_METADATA_KEY} bytes, got {}",
+                key.len()
+            )));
+        }
+        if value.len() > MAX_METADATA_VALUE {
+            return Err(Error::custom(format!(
+                "metadata value for '{key}' is {} bytes (max {MAX_METADATA_VALUE})",
+                value.len()
+            )));
+        }
+        let ckey = CString::new(key)
+            .map_err(|_| Error::custom(format!("metadata key {key:?} contains a NUL byte")))?;
         check(unsafe {
-            ffi::aura_writer_set_meta(self.ptr, ckey.as_ptr(), value.as_ptr(), value.len() as u32)
-        })
+            ffi::aura_writer_set_meta(
+                self.ptr,
+                ckey.as_ptr(),
+                value.as_ptr(),
+                value.len() as u32, /* <= MAX_METADATA_VALUE */
+            )
+        })?;
+        self.meta_count += 1;
+        Ok(())
     }
 
     /// Intern `strings` into the dictionary of string column `slot_idx` and return their file-wide ids.
@@ -348,6 +397,9 @@ impl Writer {
     /// least one block, so write batches of thousands of rows rather than a few rows each.
     pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
         let cols = self.match_batch(batch)?;
+        if batch.parent_rows() > 0 {
+            self.started = true;
+        }
 
         /* Intern each string column's batch-local dictionary and rewrite its ids to file-wide ids */
         let mut str_ids: Vec<Option<Vec<i32>>> = vec![None; cols.len()];

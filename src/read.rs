@@ -12,6 +12,29 @@ use crate::schema::{Axis, Schema};
 use crate::util::unknown_column;
 use crate::util::{check_openable, open_error, path_cstring, try_vec};
 
+/// Directory entry of one block, from [`File::block_info`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockInfo {
+    /// Byte offset of the block in the file.
+    pub offset: u64,
+    /// Length of the block in bytes.
+    pub len: u64,
+    /// Parent rows in the block.
+    pub parent_rows: u64,
+    /// Child rows in the block.
+    pub child_rows: u64,
+    /// Index of the block's first parent row in the file.
+    pub first_parent_row: u64,
+    /// Index of the block's first child row in the file.
+    pub first_child_row: u64,
+    /// Smallest time-column value in the block (0 when the file has no time column).
+    pub min_ts: i64,
+    /// Largest time-column value in the block (0 when the file has no time column).
+    pub max_ts: i64,
+    /// CRC32 of the block's bytes.
+    pub crc32: u32,
+}
+
 /// Largest `k` accepted by [`ReadBuilder::depth`].
 pub const MAX_DEPTH: usize = 64;
 
@@ -181,13 +204,25 @@ impl File {
         unsafe { ffi::aura_file_child_rows(self.ptr) as usize }
     }
 
-    pub fn block_info(&self, idx: usize) -> Option<ffi::AuraBlockInfo> {
-        let p = unsafe { ffi::aura_file_block_info(self.ptr, idx as i64) };
+    /// Directory entry of block `idx`, or `None` if out of range.
+    pub fn block_info(&self, idx: usize) -> Option<BlockInfo> {
+        let idx = i64::try_from(idx).ok()?;
+        let p = unsafe { ffi::aura_file_block_info(self.ptr, idx) };
         if p.is_null() {
-            None
-        } else {
-            Some(unsafe { *p })
+            return None;
         }
+        let b = unsafe { *p };
+        Some(BlockInfo {
+            offset: b.offset,
+            len: b.len,
+            parent_rows: u64::try_from(b.parent_rows).ok()?,
+            child_rows: u64::try_from(b.child_rows).ok()?,
+            first_parent_row: u64::try_from(b.parent_row0).ok()?,
+            first_child_row: u64::try_from(b.child_row0).ok()?,
+            min_ts: b.min_ts,
+            max_ts: b.max_ts,
+            crc32: b.crc32,
+        })
     }
 
     pub fn metadata(&self) -> HashMap<String, Vec<u8>> {
@@ -219,7 +254,7 @@ impl File {
         let mut range: Option<(i64, i64)> = None;
         for b in 0..self.num_blocks() {
             let bi = self.block_info(b)?;
-            if bi.parent_rows <= 0 {
+            if bi.parent_rows == 0 {
                 continue;
             }
             range = Some(match range {
@@ -260,7 +295,7 @@ pub struct ReadBuilder<'a> {
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     as_float: bool,
-    threads: i32,
+    threads: usize,
     verify_crc: bool,
 }
 
@@ -302,7 +337,9 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    pub fn threads(mut self, n: i32) -> Self {
+    /// Decoder threads: 0 (the default) uses one per CPU; the core uses at most 64 and never more than
+    /// there are blocks to decode.
+    pub fn threads(mut self, n: usize) -> Self {
         self.threads = n;
         self
     }
@@ -386,7 +423,7 @@ impl<'a> ReadBuilder<'a> {
                 bid_qty.as_mut_ptr() as *mut c_void,
                 ask_px.as_mut_ptr() as *mut c_void,
                 ask_qty.as_mut_ptr() as *mut c_void,
-                self.threads,
+                self.threads.min(64) as i32,
                 self.verify_crc as c_int,
             )
         })?;
@@ -597,7 +634,7 @@ impl<'a> ReadBuilder<'a> {
                 &decode_mask,
                 c_outs.as_mut_ptr(),
                 gp,
-                self.threads,
+                self.threads.min(64) as i32,
                 self.verify_crc as c_int,
             )
         })?;
