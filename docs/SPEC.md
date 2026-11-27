@@ -1037,13 +1037,18 @@ Container:
 - header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4;
 - dictionary records as in 8.4;
 - directory: `num_blocks <= directory_bytes / 9` (`/ 10` with groups); for each entry
-  `parent_rows <= block_target`, `child_rows <= 2^32`, no overflow of the running row totals,
+  `parent_rows <= block_target`; `child_rows <= max(4 * block_target, 262144)` when `parent_rows > 1`,
+  `child_rows <= 2^26` (`AURA_MAX_MSG_LEVELS`) when `parent_rows == 1`, and `child_rows == 0` when
+  `parent_rows == 0` (these are the blocks the reference writer can produce: it closes a block before a
+  message that would take it over the level budget, and refuses a message with more than 2^26 levels);
+  no overflow of the running row totals,
   `offset >= 16 + header_len`, `offset + byte_len <= dict_offset`; the directory consumed exactly.
 
 Block (when decoded):
 
 - with verification, `block_crc32` (`AURA_ERR_CRC`);
-- stored `P` and `C` equal the directory values; group counts non-negative and summing to `C`;
+- stored `P` and `C` equal the directory values; group counts non-negative and summing to `C` (checked
+  whenever the counts are decoded, also when no child column is requested);
 - every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
   `ladder_mode <= 1`); null-lane items 0 or 1; seed counts `<= 2^24`;

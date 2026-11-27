@@ -3947,9 +3947,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             ws->gc_cap = gneed;
         }
 
+        int gc_decoded = 0;
         for (int g = 0; g < s->num_groups; g++) {
             int want_gc = (out_group_counts && out_group_counts[g] != NULL);
             if (any_child_exec || want_gc) {
+                gc_decoded = 1;
                 gc_local[g] = want_gc ? (out_group_counts[g] + p_row0) : ws->gc_buf[g];
                 if (DEC_LANE(&r, gc_local[g], NULL, 0, NULL, 1, n_parent, NULL) < 0) goto fail;
             } else {
@@ -3957,12 +3959,15 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
         }
 
-        if (any_child_exec) {
+        if (gc_decoded) {
+            /* Counts handed to the caller are trusted to add up to the block's child rows (callers repeat
+               message values by them), so check them whenever they are decoded, not only for child columns */
             int64_t sum_c = 0;
             for (int64_t m = 0; m < n_parent; m++)
                 for (int g = 0; g < s->num_groups; g++) {
-                    if (gc_local[g][m] < 0) goto fail;
-                    sum_c += gc_local[g][m];
+                    int64_t c = gc_local[g] ? gc_local[g][m] : 0;
+                    if (c < 0 || c > n_child - sum_c) goto fail;
+                    sum_c += c;
                 }
             if (sum_c != n_child) goto fail;
         }
@@ -5151,14 +5156,18 @@ int aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_ro
             if (child_rows != 0) return AURA_ERR_ARGS;
         } else {
             if (!group_counts) return AURA_ERR_ARGS;
+            for (int g = 0; g < cs->num_groups; g++)
+                if (!group_counts[g]) return AURA_ERR_ARGS;
             int64_t sum = 0;
-            for (int g = 0; g < cs->num_groups; g++) {
-                const int64_t *gc = group_counts[g];
-                if (!gc) return AURA_ERR_ARGS;
-                for (int64_t m = 0; m < parent_rows; m++) {
-                    if (gc[m] < 0 || gc[m] > child_rows - sum) return AURA_ERR_ARGS;
-                    sum += gc[m];
+            for (int64_t m = 0; m < parent_rows; m++) {
+                int64_t msg = 0;
+                for (int g = 0; g < cs->num_groups; g++) {
+                    int64_t c = group_counts[g][m];
+                    if (c < 0 || c > child_rows - sum) return AURA_ERR_ARGS;
+                    sum += c;
+                    msg += c;
                 }
+                if (msg > AURA_MAX_MSG_LEVELS) return AURA_ERR_ARGS; /* a block cannot hold such a message */
             }
             if (sum != child_rows) return AURA_ERR_ARGS;
         }
@@ -5488,9 +5497,13 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         bi->crc32       = br_u32le(&ir);
         bi->parent_row0 = p_acc;
         bi->child_row0  = c_acc;
-        /* Blocks lie in [data0, dict_off); written blocks never exceed block_target parent rows */
+        /* Blocks lie in [data0, dict_off); written blocks never exceed block_target parent rows, nor the
+           writer's level budget (one message may exceed it on its own, up to AURA_MAX_MSG_LEVELS) */
+        int64_t c_cap = 4 * (int64_t)f->schema.block_target > 262144 ? 4 * (int64_t)f->schema.block_target : 262144;
+        if (bi->parent_rows <= 1) c_cap = AURA_MAX_MSG_LEVELS;
         if (ir.err || bi->parent_rows < 0 || bi->child_rows < 0 ||
-            (uint64_t)bi->parent_rows > f->schema.block_target || bi->child_rows > (1LL << 32) ||
+            (uint64_t)bi->parent_rows > f->schema.block_target || bi->child_rows > c_cap ||
+            (bi->parent_rows == 0 && bi->child_rows != 0) ||
             bi->parent_rows > INT64_MAX - p_acc || bi->child_rows > INT64_MAX - c_acc ||
             bi->offset < data0 || bi->len > dict_off || bi->offset > dict_off - bi->len)
             return AURA_ERR_CORRUPT;

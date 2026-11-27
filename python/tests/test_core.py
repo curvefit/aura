@@ -461,3 +461,17 @@ def test_header_with_unknown_flags_unresolved_plan_or_absurd_block_size_is_refus
         else:
             hits += 1
     assert hits >= 1
+
+
+def test_directory_child_rows_beyond_what_a_writer_produces_are_corrupt():
+    S = schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
+                dict(name="q", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=1, ts_slot=0, block_target=64)
+    n = 200
+    rc, data, _ = write(S, [(n, 2 * n, [np.ones(n, np.int64)] * 2,
+                             [i64(np.arange(n)), i64(np.tile([100, 101], n)), i64(np.ones(2 * n))])])
+    assert rc == 0 and capi.open_rc(data) == 0
+    c = capi.parse(data, 2)
+    for cr in (1 << 31, 262145):              # 64-message blocks may hold at most max(4 * 64, 262144) levels
+        def big(b, e, cr=cr):
+            return {**e, "cr": cr} if b is c["blocks"][0] else e
+        assert capi.open_rc(capi.build(c, override=big)) == ERR_CORRUPT
