@@ -223,3 +223,68 @@ fn depth_prices_divide_exactly() {
         );
     }
 }
+
+#[test]
+fn exceptions_keep_values_off_the_decimal_grid() {
+    // 1-decimal prices; a few values miss the grid by one ULP, others are not decimals at all
+    let mut v: Vec<f64> = (0..5000)
+        .map(|i| (966_700 + (i * 7) % 900) as f64 / 10.0)
+        .collect();
+    for &(r, x) in &[
+        (3usize, 96676.70000000001),
+        (700, -0.0),
+        (1500, f64::INFINITY),
+        (2500, f64::from_bits(0x7ff8_dead_beef_0001)),
+        (4999, 1e300),
+    ] {
+        v[r] = x;
+    }
+    let (scale, miss) = aura::plan_f64_scale(&v);
+    assert_eq!((scale, miss), (1, 5));
+    let schema = Schema::new([
+        Col::timestamp("ts"),
+        Col::float("px", scale).with_exceptions(),
+    ])
+    .unwrap();
+    assert!(schema.column(1).unwrap().exceptions);
+    let b = Batch::new(vec![
+        ("ts", Column::Int64((0..v.len() as i64).collect())),
+        ("px", Column::decimal_f64(v.clone(), scale)),
+    ])
+    .unwrap();
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&b).unwrap();
+    let bytes = w.finish_into_vec().unwrap();
+    let f = File::from_bytes(bytes.clone()).unwrap();
+    for floats in [false, true] {
+        let got = f.query().floats(floats).finish().unwrap();
+        let a: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+        let g: Vec<u64> = got
+            .column("px")
+            .unwrap()
+            .as_f64()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        assert_eq!(a, g);
+    }
+    // the same prices as raw doubles take far more room
+    let raw = aura::write_to_vec(
+        &Batch::new(vec![
+            ("ts", Column::Int64((0..v.len() as i64).collect())),
+            ("px", Column::raw_f64(v.clone())),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        bytes.len() * 2 < raw.len(),
+        "{} vs {}",
+        bytes.len(),
+        raw.len()
+    );
+    // exceptions are for decimal float columns only
+    assert!(Schema::new([Col::int("n").with_exceptions()]).is_err());
+    assert!(Schema::new([Col::float_raw("x").with_exceptions()]).is_err());
+}

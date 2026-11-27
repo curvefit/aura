@@ -84,7 +84,9 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - Batch columns are matched to the schema by name and validated before anything is written.
 - Errors have kinds, carry the file path and the OS error, and the command-line tool prints a message
   and exits with status 1 instead of panicking.
-- Float values that are not exact at their decimal scale are refused unless rounding is switched on.
+- Float values that are not exact at their decimal scale are refused unless rounding is switched on,
+  or the column opts into exceptions with `Col::with_exceptions` (scale from `aura::plan_f64_scale`);
+  `ColumnInfo::exceptions` and the CLI's decimals column (`2+exc`) show it.
 - `range()` on a file without a time column is an error; the time column can be chosen explicitly.
 - The writer writes to a temporary file and renames it on finish. `finish` on an in-memory writer is an
   error (it used to drop the bytes); use `finish_into_vec`.

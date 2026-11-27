@@ -276,6 +276,7 @@ fn info(path: &Path) -> CliResult {
     ));
     for (i, c) in cols.iter().enumerate() {
         let decimals = match (c.kind, c.decimals) {
+            (_, Some(d)) if c.exceptions => format!("{d}+exc"),
             (_, Some(d)) => d.to_string(),
             (Kind::Float64, None) => "raw".to_string(),
             _ => "-".to_string(),

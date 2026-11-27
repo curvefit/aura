@@ -360,7 +360,9 @@ impl Writer {
                 }
             }
             if let Column::Float64 { values, scale } = bc.data() {
-                if *scale != crate::RAW_FLOAT_SCALE {
+                // with exceptions every value is kept bit for bit, so there is nothing to refuse
+                if *scale != crate::RAW_FLOAT_SCALE && sl.slot_flags & ffi::AURA_SF_EXCEPTIONS == 0
+                {
                     check_float_column(name, values, bc.nulls(), *scale, self.round_floats)?;
                 }
             }

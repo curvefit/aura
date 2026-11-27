@@ -22,6 +22,7 @@ pub const AURA_SF_NULLABLE: u8 = 0x02;
 pub const AURA_SF_OMIT_WHEN_ZERO: u8 = 0x04;
 pub const AURA_SF_SHIFT_M1: u8 = 0x08;
 pub const AURA_SF_SNAP_CLEAR: u8 = 0x10;
+pub const AURA_SF_EXCEPTIONS: u8 = 0x20;
 
 pub const AURA_OP_RAW: u8 = 0;
 pub const AURA_OP_STEP: u8 = 1;
@@ -312,6 +313,12 @@ extern "C" {
     pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
     pub fn aura_f32_decimal_scale(x: *const f32, nulls: *const u8, n: i64) -> u8;
     pub fn aura_f64_first_inexact(x: *const f64, nulls: *const u8, n: i64, scale: u8) -> i64;
+    pub fn aura_f64_plan_scale(
+        x: *const f64,
+        nulls: *const u8,
+        n: i64,
+        out_exceptions: *mut i64,
+    ) -> u8;
 
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;

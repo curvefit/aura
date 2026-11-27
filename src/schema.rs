@@ -201,6 +201,28 @@ impl Col {
         Self::base(name, ffi::AURA_KIND_FLOAT64, decimals, 0)
     }
 
+    /// Keep values that are not exact at this float column's decimal scale as exceptions instead of
+    /// refusing them: the column is stored as ticks, and each value off the grid (a rounding artefact such
+    /// as `100.85000000000001`, a value with more decimals, `-0.0`, an infinity, NaN) is kept bit for bit
+    /// in its block. Reading such a column always gives doubles. Pick the scale with [`plan_f64_scale`].
+    ///
+    /// ```
+    /// use aura::{Batch, Col, Column, File, Schema, Writer};
+    /// let mut px: Vec<f64> = (0..32).map(|i| (966_700 + i) as f64 / 10.0).collect();
+    /// px[3] = 96676.70000000001; // a median interpolated one ULP above 96676.7
+    /// let (scale, off_grid) = aura::plan_f64_scale(&px);
+    /// assert_eq!((scale, off_grid), (1, 1));
+    /// let schema = Schema::new([Col::float("px", scale).with_exceptions()]).unwrap();
+    /// let mut w = Writer::create_memory(&schema).unwrap();
+    /// w.write_batch(&Batch::new(vec![("px", Column::decimal_f64(px.clone(), scale))]).unwrap()).unwrap();
+    /// let got = File::from_bytes(w.finish_into_vec().unwrap()).unwrap().query().finish().unwrap();
+    /// assert_eq!(got.column("px").unwrap().as_f64().unwrap(), &px[..]);
+    /// ```
+    pub fn with_exceptions(mut self) -> Self {
+        self.flags |= ffi::AURA_SF_EXCEPTIONS;
+        self
+    }
+
     /// Float stored as raw IEEE-754 bits ([`RAW_FLOAT_SCALE`]); every value round-trips bit for bit.
     pub fn float_raw(name: &str) -> Self {
         Self::base(name, ffi::AURA_KIND_FLOAT64, RAW_FLOAT_SCALE, 0)
@@ -267,6 +289,23 @@ pub(crate) fn fixed_name(buf: &[c_char]) -> &str {
         .unwrap_or("")
 }
 
+/// Decimal scale for a float column whose schema column uses [`Col::with_exceptions`], and how many
+/// values miss it: the scale (`0..=18`, or [`RAW_FLOAT_SCALE`]) with the smallest estimated size when the
+/// few values off its grid are stored as exceptions. When the count is 0 the values are exact at that
+/// scale and the column needs no exceptions. NaN counts as a value off the grid.
+pub fn plan_f64_scale(values: &[f64]) -> (u8, usize) {
+    let mut miss = 0i64;
+    let s = unsafe {
+        ffi::aura_f64_plan_scale(
+            values.as_ptr(),
+            std::ptr::null(),
+            values.len() as i64,
+            &mut miss,
+        )
+    };
+    (s, miss.max(0) as usize)
+}
+
 /// Description of one column of a [`Schema`], as returned by [`Schema::column`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
@@ -281,6 +320,8 @@ pub struct ColumnInfo {
     pub decimals: Option<u8>,
     /// Whether the column accepts nulls.
     pub nullable: bool,
+    /// Whether values off the decimal grid are kept as exceptions ([`Col::with_exceptions`]).
+    pub exceptions: bool,
     /// Predictor name (`auto` until the writer has planned it).
     pub predictor: &'static str,
     /// Context mode name (`auto` until the writer has planned it).
@@ -381,6 +422,12 @@ impl Schema {
                     } else {
                         ""
                     }
+                )));
+            }
+            if c.flags & ffi::AURA_SF_EXCEPTIONS != 0 && (kind != Kind::Float64 || raw_float) {
+                return Err(Error::schema(format!(
+                    "column '{}': exceptions apply only to float columns stored with decimals",
+                    c.name
                 )));
             }
         }
@@ -704,6 +751,7 @@ impl Schema {
             },
             decimals,
             nullable: sl.slot_flags & ffi::AURA_SF_NULLABLE != 0,
+            exceptions: sl.slot_flags & ffi::AURA_SF_EXCEPTIONS != 0,
             predictor: op_name(sl.pred_op),
             context: ctx_name(sl.ctx_mode),
         })
