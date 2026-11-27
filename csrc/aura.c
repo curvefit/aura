@@ -594,11 +594,17 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
         if (cnt[pad] == 0) pad = 0;
     }
 
-    int tl = fixed_tl ? fixed_tl : IL_LMAX;
+    int tl_cap = IL_LMAX;
+    if (!fixed_tl) {
+        if (nct > 4) tl_cap = 10;
+        else if (nct > 1 && S > 4) tl_cap = 11;
+        else if (S > 16) tl_cap = 11;
+    }
+    int tl = fixed_tl ? fixed_tl : tl_cap;
     if (!fixed_tl) {
         uint32_t qt[256];
         double best = -1.0;
-        for (int L2 = IL_LMAX; L2 >= IL_LMIN; L2--) {
+        for (int L2 = tl_cap; L2 >= IL_LMIN; L2--) {
             double bt = 0.0;
             int fits = 1;
             for (int c = 0; c < nct; c++) {
@@ -887,15 +893,23 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
     }
 #endif
 
-    /* General gather-free L1 table path (unrolled scalar loads + branchless renorm; works on all CPUs & wide nctx) */
-    uint32_t *T = (uint32_t *)malloc(sizeof(uint32_t) * ((size_t)nct << tl));
+    /* General gather-free L1 table path (stack-allocated when <= 32 KB for 100% L1D residency & zero malloc!) */
+    size_t t_entries = (size_t)nct << tl;
+    uint32_t T_stk[8192];
+    uint32_t *T = (t_entries <= 8192) ? T_stk : (uint32_t *)malloc(sizeof(uint32_t) * t_entries);
     if (!T) return -1;
     for (int c = 0; c < nct; c++) {
         uint32_t *Tc = T + ((size_t)c << tl);
-        memset(Tc, 0, sizeof(uint32_t) << tl);
-        for (int s = 0; s < S; s++)
-            for (uint32_t k = 0; k < F[c * S + s]; k++)
-                Tc[C[c * S + s] + k] = ((uint32_t)s << 24) | ((F[c * S + s] - 1) << tl) | k;
+        int any_sym = 0;
+        for (int s = 0; s < S; s++) {
+            uint32_t fs = F[c * S + s];
+            if (!fs) continue;
+            any_sym = 1;
+            uint32_t cs = C[c * S + s];
+            uint32_t base = ((uint32_t)s << 24) | ((fs - 1) << tl);
+            for (uint32_t k = 0; k < fs; k++) Tc[cs + k] = base | k;
+        }
+        if (!any_sym) memset(Tc, 0, sizeof(uint32_t) << tl);
     }
 
 #ifdef AURA_HAS_AVX2
@@ -935,7 +949,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 p[v] += 2 * __builtin_popcount((unsigned)m);
             } else if (m) {
                 int need = 2 * __builtin_popcount((unsigned)m);
-                if (pend[v] - p[v] < need) { free(T); return -1; }
+                if (pend[v] - p[v] < need) { if (T != T_stk) free(T); return -1; }
                 uint8_t tmp[16] = {0};
                 memcpy(tmp, p[v], (size_t)(pend[v] - p[v] < 16 ? pend[v] - p[v] : 16));
                 __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
@@ -958,7 +972,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 x = (((e >> tl) & mask) + 1) * (x >> tl) + (e & mask);
                 sym[row] = (uint16_t)(e >> 24);
                 if (x < (1u << 16)) {
-                    if (pend[v] - q < 2) { free(T); return -1; }
+                    if (pend[v] - q < 2) { if (T != T_stk) free(T); return -1; }
                     x = (x << 16) | (uint32_t)q[0] | ((uint32_t)q[1] << 8);
                     q += 2;
                 }
@@ -968,7 +982,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         }
     }
 #endif
-    free(T);
+    if (T != T_stk) free(T);
     return 0;
 }
 
@@ -1113,8 +1127,8 @@ static int dec_rans_static(BufR *r, uint16_t *sym, int64_t n, int S) {
      bit  7     : sign (0=pos, 1=neg; always 0 when CF_UNSIGNED)
      bits 8..9  : mant2 (0..3, sub-MSB bits for bl >= 2)
      bits 10..14: dec_exp e (0..18)
-   Total possible classes = 19 * 4 * 128 = 9728; at most E <= 256 ever appear in a block! */
-#define MAX_ECLS (19 * 4 * 130)
+   Total possible classes = 19 * 1024 = 19456 < 20480! */
+#define MAX_ECLS 20480
 
 static inline uint16_t cde_class(int64_t x, int is_unsigned, int use_dec, uint64_t *out_raw, int *out_nbits) {
     uint64_t u = is_unsigned ? (uint64_t)x : uabs64(x);
@@ -1316,12 +1330,13 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
     if (!spec && n >= 64) {
         int nc = (ext && nctx > 1 && nctx <= 8) ? nctx : 1;
         int64_t def[8] = {0};
+        int64_t step = n > 2048 ? (n + 2047) / 2048 : 1;
+        int64_t max_samp = n / step + 4;
         HistHT hh = {0};
-        if (hht_reserve(&hh, n < 2048 ? n : 2048) == 0) {
+        if (hht_reserve(&hh, max_samp) == 0) {
             for (int c = 0; c < nc; c++) {
                 hht_clear(&hh);
                 int64_t best_v = 0; uint32_t best_c = 0;
-                int64_t step = n > 4096 ? n / 2048 : 1;
                 for (int64_t i = 0; i < n; i += step) {
                     if ((nc > 1 ? ext[i] : 0) != c) continue;
                     HistEnt *e = hht_insert(&hh, zz(vals[i]));
@@ -1478,16 +1493,29 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
         e->sym = (uint32_t)(S_pre + j);
     }
 
-    /* Collect escape classes actually used by rows j >= K */
+    /* Collect escape classes actually used by rows j >= K (if decimal exponents fragment >192 classes, disable use_dec!) */
     int16_t *cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
     if (!cls_map) goto out;
     memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
-    uint16_t clist[256];
+    uint16_t clist[520];
     int E = 0;
     for (int64_t j = K; j < U; j++) {
         uint16_t c = cand[j].cls;
         if (cls_map[c] < 0) {
-            if (E >= 256 - S_pre - K) { free(cls_map); goto out; }
+            if (use_dec && E >= 192) {
+                /* Re-classify without decimal exponent splitting -> guaranteed E <= 507! */
+                use_dec = 0;
+                for (int64_t m = K; m < U; m++) {
+                    uint64_t rb; int nb;
+                    cand[m].cls = cde_class(cand[m].x, is_unsigned, 0, &rb, &nb);
+                    cand[m].nbits = (uint8_t)nb;
+                }
+                memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+                E = 0;
+                j = K - 1;
+                continue;
+            }
+            if (E >= 512 || S_pre + K + E >= CDE_SMAX) { free(cls_map); goto out; }
             cls_map[c] = (int16_t)E;
             clist[E++] = c;
         }
@@ -1712,9 +1740,9 @@ static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restr
         if (dict[j] < -32768 || dict[j] > 32767) dict_fits_i16 = 0;
     }
     uint64_t E = br_uv(&r);
-    if (r.err || E > 256) return -1;
-    uint16_t clist[256];
-    uint8_t  c_nbits[256];
+    if (r.err || E > 512) return -1;
+    uint16_t clist[520];
+    uint8_t  c_nbits[520];
     for (uint64_t e = 0; e < E; e++) {
         if (r.end - r.p < 2) return -1;
         clist[e] = rd16le(r.p);

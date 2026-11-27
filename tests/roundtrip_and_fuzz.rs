@@ -463,6 +463,23 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
 
 #[test]
 fn test_corrupt_and_crc_tamper_rejection() {
+    // Also regression-test high decimal exponents (10^10..10^18) and n=3000 unique values!
+    let n_dec = 3_000usize;
+    let mut big_dec = Vec::with_capacity(n_dec);
+    for i in 0..n_dec {
+        let exp = (i % 19) as u32;
+        let base = ((i as i64 % 7) + 1) * if i % 2 == 0 { 1 } else { -1 };
+        big_dec.push(base.wrapping_mul(10i64.wrapping_pow(exp)));
+    }
+    let dec_batch = Batch::new(vec![
+        ("ts", Column::Int64((0..n_dec as i64).collect())),
+        ("big_qty", Column::Int64(big_dec.clone())),
+    ])
+    .unwrap();
+    let dec_bytes = write_to_vec(&dec_batch).unwrap();
+    let dec_got = File::from_bytes(dec_bytes).unwrap().query().finish().unwrap();
+    assert_eq!(dec_got.column("big_qty").unwrap().as_i64().unwrap(), &big_dec[..]);
+
     let batch = Batch::new(vec![
         ("ts", Column::Int64((0..300).map(|x| x * 10).collect())),
         ("val", Column::Int64((0..300).map(|x| x * x).collect())),
