@@ -1,0 +1,681 @@
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::ops::{Bound, RangeBounds};
+use std::os::raw::{c_int, c_void};
+use std::path::Path;
+use std::ptr;
+
+use crate::batch::{Batch, Column};
+use crate::error::{check, Error, Result};
+use crate::ffi;
+use crate::schema::{Axis, Schema};
+
+/// Materialized Top-K L2 Order Book snapshot view.
+#[derive(Debug, Clone)]
+pub struct DepthBook {
+    pub rows: usize,
+    pub depth: usize,
+    pub ts: Vec<i64>,
+    pub bid_px: Vec<f64>,
+    pub bid_qty: Vec<f64>,
+    pub ask_px: Vec<f64>,
+    pub ask_qty: Vec<f64>,
+}
+
+/// Borrowed view of one string column's dictionary in Arrow layout: entry `i` is
+/// `bytes()[offsets()[i] as usize..offsets()[i + 1] as usize]`. Entries are arbitrary bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct StrDict<'a> {
+    offsets: &'a [i64],
+    bytes: &'a [u8],
+}
+
+impl<'a> StrDict<'a> {
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Entry `id`, or `None` if out of range.
+    pub fn get(&self, id: usize) -> Option<&'a [u8]> {
+        if id >= self.len() {
+            return None;
+        }
+        Some(&self.bytes[self.offsets[id] as usize..self.offsets[id + 1] as usize])
+    }
+
+    /// `len() + 1` offsets into [`StrDict::bytes`], starting at 0.
+    pub fn offsets(&self) -> &'a [i64] {
+        self.offsets
+    }
+
+    /// All entries concatenated.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let (offsets, bytes) = (self.offsets, self.bytes);
+        offsets
+            .windows(2)
+            .map(move |w| &bytes[w[0] as usize..w[1] as usize])
+    }
+
+    /// The entries as UTF-8 strings; an entry that is not valid UTF-8 is an error.
+    pub fn to_strings(&self) -> Result<Vec<String>> {
+        self.iter()
+            .enumerate()
+            .map(|(i, b)| {
+                std::str::from_utf8(b).map(str::to_owned).map_err(|e| {
+                    Error::custom(format!(
+                        "string dictionary entry {i} is not valid UTF-8 ({e})"
+                    ))
+                })
+            })
+            .collect()
+    }
+}
+
+/// Opened `.aura` file (mmap-backed or borrowed memory).
+pub struct File {
+    pub(crate) ptr: *mut ffi::AuraFile,
+    _owned_bytes: Option<Vec<u8>>,
+}
+
+unsafe impl Send for File {}
+unsafe impl Sync for File {}
+
+impl File {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let cpath = CString::new(path.as_ref().to_string_lossy().as_bytes())
+            .map_err(|_| Error::custom("invalid path"))?;
+        let mut ptr = ptr::null_mut();
+        check(unsafe { ffi::aura_file_open_path(&mut ptr, cpath.as_ptr(), 1) })?;
+        Ok(Self {
+            ptr,
+            _owned_bytes: None,
+        })
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes_opts(bytes, true)
+    }
+
+    /// Like [`File::from_bytes`], choosing whether the header and footer CRC32s are checked at open.
+    /// (Block CRCs are chosen per read with [`ReadBuilder::verify_crc`]; a string dictionary's own CRC32 is
+    /// always checked when it is first decoded.)
+    pub fn from_bytes_opts(bytes: Vec<u8>, verify_crc: bool) -> Result<Self> {
+        let mut ptr = ptr::null_mut();
+        check(unsafe {
+            ffi::aura_file_open_mem(
+                &mut ptr,
+                bytes.as_ptr(),
+                bytes.len() as i64,
+                verify_crc as c_int,
+            )
+        })?;
+        Ok(Self {
+            ptr,
+            _owned_bytes: Some(bytes),
+        })
+    }
+
+    /// Raw dictionary of string column `slot_idx` (decoded on first use, shared by later calls and threads).
+    pub fn str_dict(&self, slot_idx: usize) -> Result<StrDict<'_>> {
+        if slot_idx >= ffi::AURA_MAX_SLOTS {
+            return Err(Error::from_code(ffi::AURA_ERR_ARGS));
+        }
+        let mut count = 0i64;
+        let mut offs: *const i64 = ptr::null();
+        let mut bytes: *const u8 = ptr::null();
+        check(unsafe {
+            ffi::aura_file_str_dict(self.ptr, slot_idx as u32, &mut count, &mut offs, &mut bytes)
+        })?;
+        if count < 0 || offs.is_null() || bytes.is_null() {
+            return Err(Error::from_code(ffi::AURA_ERR_CORRUPT));
+        }
+        /* The core guarantees offsets[0] == 0, non-decreasing offsets and offsets[count] bytes behind `bytes`;
+        both buffers live until aura_file_close, i.e. until this File is dropped. */
+        let offsets = unsafe { std::slice::from_raw_parts(offs, count as usize + 1) };
+        let nbytes = offsets[count as usize] as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, nbytes) };
+        Ok(StrDict { offsets, bytes })
+    }
+
+    pub fn schema(&self) -> Schema {
+        let raw = unsafe { *ffi::aura_file_schema(self.ptr) };
+        Schema { raw }
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        unsafe { ffi::aura_file_num_blocks(self.ptr) as usize }
+    }
+
+    pub fn parent_rows(&self) -> usize {
+        unsafe { ffi::aura_file_parent_rows(self.ptr) as usize }
+    }
+
+    pub fn child_rows(&self) -> usize {
+        unsafe { ffi::aura_file_child_rows(self.ptr) as usize }
+    }
+
+    pub fn block_info(&self, idx: usize) -> Option<ffi::AuraBlockInfo> {
+        let p = unsafe { ffi::aura_file_block_info(self.ptr, idx as i64) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { *p })
+        }
+    }
+
+    pub fn metadata(&self) -> HashMap<String, Vec<u8>> {
+        let mut map = HashMap::new();
+        let n = unsafe { ffi::aura_file_meta_count(self.ptr) };
+        for i in 0..n {
+            unsafe {
+                let kp = ffi::aura_file_meta_key(self.ptr, i);
+                let mut vlen: u32 = 0;
+                let vp = ffi::aura_file_meta_val(self.ptr, i, &mut vlen);
+                if !kp.is_null() {
+                    let k = CStr::from_ptr(kp).to_string_lossy().into_owned();
+                    let v = if vp.is_null() || vlen == 0 {
+                        Vec::new()
+                    } else {
+                        std::slice::from_raw_parts(vp, vlen as usize).to_vec()
+                    };
+                    map.insert(k, v);
+                }
+            }
+        }
+        map
+    }
+
+    pub fn query(&self) -> ReadBuilder<'_> {
+        ReadBuilder {
+            file: Some(self),
+            path: None,
+            cols: None,
+            start_ts: None,
+            end_ts: None,
+            as_float: false,
+            threads: 0,
+            verify_crc: true,
+        }
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::aura_file_close(self.ptr) };
+        }
+    }
+}
+
+/// Ergonomic query builder returned by `aura::read(path)` or `file.query()`.
+pub struct ReadBuilder<'a> {
+    file: Option<&'a File>,
+    path: Option<std::path::PathBuf>,
+    cols: Option<Vec<String>>,
+    start_ts: Option<i64>,
+    end_ts: Option<i64>,
+    as_float: bool,
+    threads: i32,
+    verify_crc: bool,
+}
+
+pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
+    ReadBuilder {
+        file: None,
+        path: Some(path.as_ref().to_path_buf()),
+        cols: None,
+        start_ts: None,
+        end_ts: None,
+        as_float: false,
+        threads: 0,
+        verify_crc: true,
+    }
+}
+
+impl<'a> ReadBuilder<'a> {
+    pub fn columns(mut self, cols: &[&str]) -> Self {
+        self.cols = Some(cols.iter().map(|s| (*s).to_string()).collect());
+        self
+    }
+
+    pub fn range(mut self, range: impl RangeBounds<i64>) -> Self {
+        self.start_ts = match range.start_bound() {
+            Bound::Included(&t) => Some(t),
+            Bound::Excluded(&t) => Some(t.saturating_add(1)),
+            Bound::Unbounded => None,
+        };
+        self.end_ts = match range.end_bound() {
+            Bound::Included(&t) => Some(t),
+            Bound::Excluded(&t) => Some(t.saturating_sub(1)),
+            Bound::Unbounded => None,
+        };
+        self
+    }
+
+    pub fn floats(mut self, yes: bool) -> Self {
+        self.as_float = yes;
+        self
+    }
+
+    pub fn threads(mut self, n: i32) -> Self {
+        self.threads = n;
+        self
+    }
+
+    pub fn verify_crc(mut self, yes: bool) -> Self {
+        self.verify_crc = yes;
+        self
+    }
+
+    /// Materialize a dense Top-K L2 Order Book snapshot (`depth = 1` for BBO, `depth = 10` for Top-10).
+    pub fn depth(self, k: usize) -> Result<DepthBook> {
+        let owned;
+        let f = match self.file {
+            Some(f) => f,
+            None => {
+                owned = File::open(self.path.as_ref().unwrap())?;
+                &owned
+            }
+        };
+        let (mut b0, mut b1, mut pr, mut cr) = (0i64, 0i64, 0i64, 0i64);
+        check(unsafe {
+            ffi::aura_file_select_blocks(
+                f.ptr,
+                self.start_ts.is_some() as c_int,
+                self.start_ts.unwrap_or(0),
+                self.end_ts.is_some() as c_int,
+                self.end_ts.unwrap_or(0),
+                &mut b0,
+                &mut b1,
+                &mut pr,
+                &mut cr,
+            )
+        })?;
+        let rows = pr as usize;
+        let mut ts = vec![0i64; rows];
+        let mut bid_px = vec![0.0f64; rows * k];
+        let mut bid_qty = vec![0.0f64; rows * k];
+        let mut ask_px = vec![0.0f64; rows * k];
+        let mut ask_qty = vec![0.0f64; rows * k];
+        check(unsafe {
+            ffi::aura_file_read_depth(
+                f.ptr,
+                b0,
+                b1,
+                k as i32,
+                1,
+                ts.as_mut_ptr(),
+                bid_px.as_mut_ptr() as *mut c_void,
+                bid_qty.as_mut_ptr() as *mut c_void,
+                ask_px.as_mut_ptr() as *mut c_void,
+                ask_qty.as_mut_ptr() as *mut c_void,
+                self.threads,
+                self.verify_crc as c_int,
+            )
+        })?;
+
+        /* Exact row-level timestamp trim if start_ts / end_ts specified */
+        if self.start_ts.is_some() || self.end_ts.is_some() {
+            let mut keep = Vec::new();
+            for (i, &t) in ts.iter().enumerate() {
+                if let Some(lo) = self.start_ts {
+                    if t < lo {
+                        continue;
+                    }
+                }
+                if let Some(hi) = self.end_ts {
+                    if t > hi {
+                        continue;
+                    }
+                }
+                keep.push(i);
+            }
+            if keep.len() < rows {
+                let nr = keep.len();
+                let mut nts = Vec::with_capacity(nr);
+                let mut nbp = Vec::with_capacity(nr * k);
+                let mut nbq = Vec::with_capacity(nr * k);
+                let mut nap = Vec::with_capacity(nr * k);
+                let mut naq = Vec::with_capacity(nr * k);
+                for i in keep {
+                    nts.push(ts[i]);
+                    nbp.extend_from_slice(&bid_px[i * k..(i + 1) * k]);
+                    nbq.extend_from_slice(&bid_qty[i * k..(i + 1) * k]);
+                    nap.extend_from_slice(&ask_px[i * k..(i + 1) * k]);
+                    naq.extend_from_slice(&ask_qty[i * k..(i + 1) * k]);
+                }
+                return Ok(DepthBook {
+                    rows: nr,
+                    depth: k,
+                    ts: nts,
+                    bid_px: nbp,
+                    bid_qty: nbq,
+                    ask_px: nap,
+                    ask_qty: naq,
+                });
+            }
+        }
+
+        Ok(DepthBook {
+            rows,
+            depth: k,
+            ts,
+            bid_px,
+            bid_qty,
+            ask_px,
+            ask_qty,
+        })
+    }
+
+    pub fn finish(self) -> Result<Batch> {
+        let owned;
+        let f = match self.file {
+            Some(f) => f,
+            None => {
+                owned = File::open(self.path.as_ref().unwrap())?;
+                &owned
+            }
+        };
+        let schema = f.schema();
+        let nslots = schema.num_slots();
+
+        let mut want_mask = ffi::AuraMask::default();
+        let mut order: Vec<usize> = Vec::new();
+        if let Some(ref names) = self.cols {
+            for nm in names {
+                let mut found = None;
+                for i in 0..nslots {
+                    if schema.slot_name(i) == nm {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let idx = found.ok_or_else(|| Error::custom(format!("unknown column: {nm}")))?;
+                want_mask.set(idx);
+                order.push(idx);
+            }
+        } else {
+            for i in 0..nslots {
+                want_mask.set(i);
+                order.push(i);
+            }
+        }
+
+        /* If row-level timestamp filtering is active, ensure ts_slot is also decoded */
+        let need_ts_filter = self.start_ts.is_some() || self.end_ts.is_some();
+        let ts_idx = if schema.raw.ts_slot >= 0 {
+            Some(schema.raw.ts_slot as usize)
+        } else {
+            None
+        };
+        let mut decode_mask = want_mask;
+        if need_ts_filter {
+            if let Some(ti) = ts_idx {
+                decode_mask.set(ti);
+            }
+        }
+
+        let (mut b0, mut b1, mut pr, mut cr) = (0i64, 0i64, 0i64, 0i64);
+        check(unsafe {
+            ffi::aura_file_select_blocks(
+                f.ptr,
+                self.start_ts.is_some() as c_int,
+                self.start_ts.unwrap_or(0),
+                self.end_ts.is_some() as c_int,
+                self.end_ts.unwrap_or(0),
+                &mut b0,
+                &mut b1,
+                &mut pr,
+                &mut cr,
+            )
+        })?;
+        let p_rows = pr as usize;
+        let c_rows = cr as usize;
+
+        /* Allocate output buffers only for columns in decode_mask */
+        let mut i64_bufs: Vec<Option<Vec<i64>>> = (0..nslots).map(|_| None).collect();
+        let mut f64_bufs: Vec<Option<Vec<f64>>> = (0..nslots).map(|_| None).collect();
+        let mut u8_bufs: Vec<Option<Vec<u8>>> = (0..nslots).map(|_| None).collect();
+        let mut b16_bufs: Vec<Option<Vec<[u8; 16]>>> = (0..nslots).map(|_| None).collect();
+        let mut i32_bufs: Vec<Option<Vec<i32>>> = (0..nslots).map(|_| None).collect();
+        let mut null_bufs: Vec<Option<Vec<u8>>> = (0..nslots).map(|_| None).collect();
+
+        let mut c_outs = [ffi::AuraColOut {
+            data: ptr::null_mut(),
+            nulls: ptr::null_mut(),
+            out_is_f64: 0,
+        }; ffi::AURA_MAX_SLOTS];
+
+        for i in 0..nslots {
+            if !decode_mask.has(i) {
+                continue;
+            }
+            let sl = &schema.raw.slots[i];
+            let n = if sl.axis == 0 { p_rows } else { c_rows };
+            if (sl.slot_flags & ffi::AURA_SF_NULLABLE) != 0 {
+                let mut nb = vec![0u8; n];
+                c_outs[i].nulls = nb.as_mut_ptr();
+                null_bufs[i] = Some(nb);
+            }
+            let want_f64 = sl.phys_kind == ffi::AURA_KIND_FLOAT64
+                || (self.as_float && sl.phys_kind == ffi::AURA_KIND_INT64 && sl.scale > 0);
+            /* Keep ts_slot as i64 if only decoded for filtering */
+            let want_f64 = if Some(i) == ts_idx && !want_mask.has(i) {
+                false
+            } else {
+                want_f64
+            };
+
+            match sl.phys_kind {
+                ffi::AURA_KIND_INT64 | ffi::AURA_KIND_FLOAT64 => {
+                    if want_f64 {
+                        let mut v = vec![0.0f64; n];
+                        c_outs[i].data = v.as_mut_ptr() as *mut c_void;
+                        c_outs[i].out_is_f64 = 1;
+                        f64_bufs[i] = Some(v);
+                    } else {
+                        let mut v = vec![0i64; n];
+                        c_outs[i].data = v.as_mut_ptr() as *mut c_void;
+                        c_outs[i].out_is_f64 = 0;
+                        i64_bufs[i] = Some(v);
+                    }
+                }
+                ffi::AURA_KIND_BOOL => {
+                    let mut v = vec![0u8; n];
+                    c_outs[i].data = v.as_mut_ptr() as *mut c_void;
+                    u8_bufs[i] = Some(v);
+                }
+                ffi::AURA_KIND_BYTES16 => {
+                    let mut v = vec![[0u8; 16]; n];
+                    c_outs[i].data = v.as_mut_ptr() as *mut c_void;
+                    b16_bufs[i] = Some(v);
+                }
+                ffi::AURA_KIND_STR => {
+                    let mut v = vec![0i32; n];
+                    c_outs[i].data = v.as_mut_ptr() as *mut c_void;
+                    i32_bufs[i] = Some(v);
+                }
+                _ => {}
+            }
+        }
+
+        let ng = schema.num_groups();
+        let mut g_vecs: Vec<Vec<i64>> = (0..ng).map(|_| vec![0i64; p_rows]).collect();
+        let mut g_ptrs: Vec<*mut i64> = g_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
+        let gp = if g_ptrs.is_empty() {
+            ptr::null_mut()
+        } else {
+            g_ptrs.as_mut_ptr()
+        };
+
+        check(unsafe {
+            ffi::aura_file_read_blocks(
+                f.ptr,
+                b0,
+                b1,
+                &decode_mask,
+                c_outs.as_mut_ptr(),
+                gp,
+                self.threads,
+                self.verify_crc as c_int,
+            )
+        })?;
+
+        /* Exact row-level timestamp filtering if start_ts / end_ts specified */
+        let mut p_keep: Option<Vec<bool>> = None;
+        let mut c_keep: Option<Vec<bool>> = None;
+        let mut out_p_rows = p_rows;
+        let mut out_c_rows = c_rows;
+
+        if need_ts_filter && p_rows > 0 {
+            if let Some(ti) = ts_idx {
+                let mut pm = vec![true; p_rows];
+                let mut kept_p = 0usize;
+                if let Some(ref tv) = i64_bufs[ti] {
+                    for (r, &t) in tv.iter().enumerate() {
+                        if let Some(lo) = self.start_ts {
+                            if t < lo {
+                                pm[r] = false;
+                            }
+                        }
+                        if let Some(hi) = self.end_ts {
+                            if t > hi {
+                                pm[r] = false;
+                            }
+                        }
+                        if pm[r] {
+                            kept_p += 1;
+                        }
+                    }
+                } else if let Some(ref tv) = f64_bufs[ti] {
+                    let scale = schema.raw.slots[ti].scale;
+                    let mul = 10f64.powi(scale as i32);
+                    for (r, &tf) in tv.iter().enumerate() {
+                        let t = (tf * mul).round() as i64;
+                        if let Some(lo) = self.start_ts {
+                            if t < lo {
+                                pm[r] = false;
+                            }
+                        }
+                        if let Some(hi) = self.end_ts {
+                            if t > hi {
+                                pm[r] = false;
+                            }
+                        }
+                        if pm[r] {
+                            kept_p += 1;
+                        }
+                    }
+                }
+                if kept_p < p_rows {
+                    out_p_rows = kept_p;
+                    if ng > 0 && c_rows > 0 {
+                        let mut cm = Vec::with_capacity(c_rows);
+                        let mut kept_c = 0usize;
+                        for r in 0..p_rows {
+                            let msg_c: usize = g_vecs.iter().map(|gv| gv[r] as usize).sum();
+                            if pm[r] {
+                                kept_c += msg_c;
+                            }
+                            cm.extend(std::iter::repeat(pm[r]).take(msg_c));
+                        }
+                        out_c_rows = kept_c;
+                        c_keep = Some(cm);
+                    }
+                    for gv in &mut g_vecs {
+                        let mut idx = 0usize;
+                        gv.retain(|_| {
+                            let k = pm[idx];
+                            idx += 1;
+                            k
+                        });
+                    }
+                    p_keep = Some(pm);
+                }
+            }
+        }
+
+        fn filter_vec<T>(v: Vec<T>, keep: &Option<Vec<bool>>) -> Vec<T> {
+            match keep {
+                Some(m) => v
+                    .into_iter()
+                    .zip(m.iter())
+                    .filter_map(|(x, &k)| if k { Some(x) } else { None })
+                    .collect(),
+                None => v,
+            }
+        }
+
+        let mut columns = Vec::with_capacity(order.len());
+        for idx in order {
+            let sl = &schema.raw.slots[idx];
+            let axis = if sl.axis == 0 {
+                Axis::Parent
+            } else {
+                Axis::Child
+            };
+            let mask_ref = if sl.axis == 0 { &p_keep } else { &c_keep };
+            let name = schema.slot_name(idx).to_string();
+            let col = if let Some(v) = f64_bufs[idx].take() {
+                Column::Float64 {
+                    values: filter_vec(v, mask_ref),
+                    scale: sl.scale,
+                }
+            } else if let Some(v) = i64_bufs[idx].take() {
+                let fv = filter_vec(v, mask_ref);
+                if sl.scale > 0 {
+                    Column::Fixed64 {
+                        values: fv,
+                        scale: sl.scale,
+                    }
+                } else {
+                    Column::Int64(fv)
+                }
+            } else if let Some(v) = u8_bufs[idx].take() {
+                let fv = filter_vec(v, mask_ref);
+                Column::Bool(fv.into_iter().map(|b| b != 0).collect())
+            } else if let Some(v) = b16_bufs[idx].take() {
+                Column::Bytes16(filter_vec(v, mask_ref))
+            } else if let Some(ids) = i32_bufs[idx].take() {
+                let dict = f
+                    .str_dict(idx)?
+                    .to_strings()
+                    .map_err(|e| Error::custom(format!("column '{name}': {}", e.message)))?;
+                Column::Str {
+                    ids: filter_vec(ids, mask_ref),
+                    dict,
+                }
+            } else {
+                return Err(Error::custom("missing decoded buffer"));
+            };
+            let nb = null_bufs[idx].take().map(|n| filter_vec(n, mask_ref));
+            columns.push((name, axis, col, nb));
+        }
+
+        let groups = (0..ng)
+            .map(|g| {
+                let gname = unsafe {
+                    CStr::from_ptr(schema.raw.group_names[g].as_ptr())
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                (gname, schema.raw.group_dirs[g], g_vecs[g].clone())
+            })
+            .collect();
+
+        Ok(Batch {
+            parent_rows: out_p_rows,
+            child_rows: out_c_rows,
+            groups,
+            columns,
+        })
+    }
+}
