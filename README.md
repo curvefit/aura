@@ -184,18 +184,18 @@ level and at level 19. Sizes are in bytes.
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Futures trades, one day | 1,959,946 | 8 | 4,593,445 | 12,403,332 | 11,614,193 | 37% |
 | Spot trades, one day | 2,190,208 | 6 | 11,624,577 | 23,426,759 | 21,674,984 | 50% |
-| US equity trades, one day | 748,242 | 12 | 4,929,074 | 10,420,220 | 8,817,430 | 47% |
-| US equity quotes, one day | 4,908,146 | 11 | 35,869,923 | 72,661,031 | 56,818,589 | 49% |
+| US equity trades, one day | 748,242 | 12 | 4,749,288 | 10,420,220 | 8,817,430 | 46% |
+| US equity quotes, one day | 4,908,146 | 11 | 35,768,332 | 72,661,031 | 56,818,589 | 49% |
 | Futures quotes, one day | 1,210,001 | 8 | 4,592,854 | 13,594,289 | 13,240,793 | 34% |
 | Spot best bid and offer, one day | 713,858 | 5 | 4,395,834 | 8,835,987 | 7,715,540 | 50% |
 | Derivatives ticker, one day | 118,524 | 11 | 725,794 | 2,752,367 | 2,082,941 | 26% |
-| Five-minute metric bars, 19 files | 169,632 | 3 to 37 | 5,947,325 | 11,269,256 | 10,680,870 | 53% |
+| Five-minute metric bars, 19 files | 169,632 | 3 to 37 | 5,895,391 | 11,269,256 | 10,680,870 | 52% |
 | Order-book updates (`write_book`) | 3,943,331 | 6 | 11,216,242 | 32,215,116 | 28,769,539 | 35% |
 | Top-20 book snapshots, wide table | 140,676 | 83 | 4,068,664 | 16,627,444 | 14,604,555 | 24% |
 | Top-25 book snapshots, wide table | 1,429,796 | 104 | 16,435,483 | 88,261,672 | 77,656,707 | 19% |
-| **Total** | 17,532,360 | | **104,399,215** | 292,467,473 | 253,676,141 | **36%** |
+| **Total** | 17,532,360 | | **104,065,904** | 292,467,473 | 253,676,141 | **36%** |
 
-The inputs are public market-data samples. The order-book updates file is also 13,821,389 bytes with
+The inputs are public market-data samples. The order-book updates file is also 13,380,300 bytes with
 plain `aura.write`; the two snapshot tables were written with plain `aura.write`, which stores them as
 order books on its own. The script that produced the table
 writes each file once, so the numbers are exact and repeatable; we do not quote speeds here because the
