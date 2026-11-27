@@ -1795,12 +1795,13 @@ static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restr
     uint64_t K = br_uv(&r);
     if (r.err || g == 0 || g > (uint64_t)INT64_MAX || K > 256) return -1;
     int64_t dict[256];
-    int dict_fits_i16 = 1;
+    int dict_fits_i16 = 1; /* read by the AVX2 gather path only */
     for (uint64_t j = 0; j < K; j++) {
         int64_t dx = is_unsigned ? (int64_t)br_uv(&r) : br_sv(&r);
         dict[j] = (int64_t)((uint64_t)dx * g);
         if (dict[j] < -32768 || dict[j] > 32767) dict_fits_i16 = 0;
     }
+    (void)dict_fits_i16;
     uint64_t E = br_uv(&r);
     if (r.err || E > 512) return -1;
     uint16_t clist[520];
@@ -2057,6 +2058,7 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
 static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
                              uint8_t scale, int out_is_f64, void *dst_base, uint8_t *dst_nulls_base,
                              int64_t dst_offset, int use_nt) {
+    (void)use_nt; /* streaming stores exist only in the AVX2 build */
     if (dst_nulls_base && nulls) memcpy(dst_nulls_base + dst_offset, nulls, (size_t)n);
     else if (dst_nulls_base) memset(dst_nulls_base + dst_offset, 0, (size_t)n);
     if (!dst_base || n <= 0) return;
