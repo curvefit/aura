@@ -2066,17 +2066,33 @@ def _unfold_wide(meta: dict[str, Any], want: Sequence[str], px: np.ndarray | Non
     for j, names in enumerate(lv):
         col_of[names["px"]] = ("px", j)
         col_of[names["qt"]] = ("qt", j)
+    counts_by_key = {"px": 0, "qt": 0}
+    for nm in want:
+        counts_by_key[col_of[nm][0]] += 1
+    transposed: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+    for key, (g, absent) in grids.items():
+        if counts_by_key[key] > 4 and n > 0:
+            transposed[key] = (
+                np.ascontiguousarray(g.T),
+                np.ascontiguousarray(absent.T) if absent is not None else None,
+            )
     as_null = meta.get("missing") == "null"
     for nm in want:
         key, j = col_of[nm]
-        g, absent = grids[key]
-        v = np.ascontiguousarray(g[:, j])
+        if key in transposed:
+            gt, at = transposed[key]
+            v = gt[j]
+            absent_j = at[j] if at is not None else None
+        else:
+            g, absent = grids[key]
+            v = np.ascontiguousarray(g[:, j])
+            absent_j = absent[:, j] if absent is not None else None
         # a missing level is a null, or a NaN; integer ticks (as_float=False) have no NaN, so they get a mask
-        mask = absent[:, j] if (absent is not None and (as_null or g.dtype.kind != "f")) else None
+        mask = absent_j if (absent_j is not None and (as_null or v.dtype.kind != "f")) else None
         if mask is not None and not mask.any():
             mask = None
         if as_arrow:
-            out[nm] = pa.array(v, mask=mask) if mask is not None else pa.array(v)
+            out[nm] = pa.Array.from_buffers(pa.from_numpy_dtype(v.dtype), len(v), [_validity(mask), pa.py_buffer(v)])
         else:
             out[nm] = np.ma.MaskedArray(v, mask=mask) if mask is not None else v
     return out
@@ -2971,28 +2987,37 @@ def read(
                 raise ValueError("depth= returns its own arrays and cannot be combined with columns=, nested= or as_arrow=")
             return _read_depth(f, int(depth), b0.value, b1.value, p_rows, t_lo, t_hi, as_float, threads, verify_crc)
 
-        if f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2 and not nested:
-            return _read_wide(source, f.book, columns, start, end, as_arrow, as_float, threads, verify_crc)
-
+        wide_book = f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2 and not nested
         flat_book = f.book is not None and f.book.get("layout") == "flat" and f.ngroups == 2 and not nested
         side_name = f.book["side"] if flat_book else None  # type: ignore[index]
-        if flat_book:
-            natural = [n for n in f.book["order"] if n == side_name or n in f.names]  # type: ignore[index]
-        else:
-            natural = [f.names[i] for i in f.column_order()]
-
-        if columns is not None:
-            req = list(columns)
-            known = set(natural)
-            for nm in req:
-                if nm not in known:
-                    raise KeyError(f"no column named {nm!r}; available: {natural}")
-            if len(set(req)) != len(req):
-                raise ValueError("`columns` lists a name twice")
-        else:
-            req = natural
         name_to_idx = {nm: i for i, nm in enumerate(f.names)}
-        want = [name_to_idx[nm] for nm in req if nm != side_name]
+        wide_msg: list[str] = []
+        wide_lvl: list[str] = []
+        wide_need: list[str] = []
+        if wide_book:
+            req, wide_msg, wide_lvl = _wide_request(f.book, columns)  # type: ignore[arg-type]
+            if wide_lvl:
+                levels = f.book["bids"] + f.book["asks"]  # type: ignore[index]
+                wide_need = [f.book[k] for k, tag in (("price", "px"), ("qty", "qt"))  # type: ignore[index]
+                             if any(d[tag] in wide_lvl for d in levels)]
+            want = [name_to_idx[nm] for nm in wide_msg + wide_need]
+        else:
+            if flat_book:
+                natural = [n for n in f.book["order"] if n == side_name or n in f.names]  # type: ignore[index]
+            else:
+                natural = [f.names[i] for i in f.column_order()]
+
+            if columns is not None:
+                req = list(columns)
+                known = set(natural)
+                for nm in req:
+                    if nm not in known:
+                        raise KeyError(f"no column named {nm!r}; available: {natural}")
+                if len(set(req)) != len(req):
+                    raise ValueError("`columns` lists a name twice")
+            else:
+                req = natural
+            want = [name_to_idx[nm] for nm in req if nm != side_name]
         decode = set(want)
         filtering = (t_lo is not None or t_hi is not None) and f.ts_idx is not None
         if filtering:
@@ -3054,6 +3079,33 @@ def read(
                 if f.ngroups > 0:
                     c_mask = np.repeat(pm, sum(group_arrs)) if c_rows > 0 else np.zeros(0, np.bool_)
                     group_arrs = [ga[pm] for ga in group_arrs]
+
+        if wide_book:
+            parts: dict[str, Any] = {}
+            for nm in wide_msg:
+                i = name_to_idx[nm]
+                arr = bufs[i]
+                nb = nullbufs.get(i)
+                if p_mask is not None:
+                    arr = arr[p_mask]
+                    nb = nb[p_mask] if nb is not None else None
+                parts[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
+            if wide_lvl:
+                lvl_raw: dict[str, np.ndarray] = {}
+                for nm in wide_need:
+                    i = name_to_idx[nm]
+                    arr = bufs[i]
+                    nb = nullbufs.get(i)
+                    if c_mask is not None:
+                        arr = arr[c_mask]
+                        nb = nb[c_mask] if nb is not None else None
+                    lvl_raw[nm] = np.asarray(_finish_numpy(f, i, arr, nb, as_float))
+                parts.update(_unfold_wide(
+                    f.book, wide_lvl, lvl_raw.get(f.book["price"]), lvl_raw.get(f.book["qty"]),  # type: ignore[arg-type, index]
+                    group_arrs[0], group_arrs[1], as_arrow,
+                ))
+            result = {nm: parts[nm] for nm in req}
+            return (pa.table(result) if result else pa.table({})) if as_arrow else result
 
         result: dict[str, Any] = {}
         per_row: np.ndarray | None = None
@@ -3143,27 +3195,6 @@ def _wide_request(meta: dict[str, Any], columns: Iterable[str] | None) -> tuple[
 
 def _wide_level_names(meta: dict[str, Any]) -> set[str]:
     return {d[k] for d in meta["bids"] + meta["asks"] for k in ("px", "qt")}
-
-
-def _read_wide(source: Any, meta: dict[str, Any], columns: Iterable[str] | None, start: Any, end: Any,
-               as_arrow: bool, as_float: bool, threads: int, verify_crc: bool) -> Any:
-    """Read a wide snapshot table that was stored as an order book: message columns as they are, level
-    columns rebuilt from the stored level rows."""
-    req, msg, lvl = _wide_request(meta, columns)
-    common = dict(start=start, end=end, as_float=as_float, threads=threads, verify_crc=verify_crc, nested=True)
-    parts: dict[str, Any] = {}
-    if msg or not lvl:
-        got = read(source, columns=msg, as_arrow=as_arrow, **common)
-        parts.update({nm: got[nm] for nm in msg})
-    if lvl:
-        levels = meta["bids"] + meta["asks"]
-        need = [meta[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
-        inner = read(source, columns=need, as_arrow=False, _counts=True, **common)
-        parts.update(_unfold_wide(meta, lvl, inner.get(meta["price"]), inner.get(meta["qty"]),
-                                  np.asarray(inner["_bids_count"]), np.asarray(inner["_asks_count"]), as_arrow))
-    if as_arrow:
-        return pa.table({nm: parts[nm] for nm in req}) if req else pa.table({})
-    return {nm: parts[nm] for nm in req}
 
 
 def read_table(source: Any, **kwargs: Any) -> Any:
@@ -3328,15 +3359,17 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, a
                             raw[i] = (arr[m], nb[m] if nb is not None else None)
                         counts = [ga[pm] for ga in counts]
                 out: dict[str, Any] = {}
+                msg_set = set(msg) if wide is not None else set()
                 for nm, i in zip(req, want):
                     arr, nb = raw[i]
-                    out[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
+                    if wide is not None and nm not in msg_set:
+                        out[nm] = np.asarray(_finish_numpy(f, i, arr, nb, as_float))
+                    else:
+                        out[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
                 if wide is not None:
-                    def plain(x: Any) -> Any:
-                        return None if x is None else (x.to_numpy(zero_copy_only=False) if as_arrow else np.asarray(x))
                     parts = {nm: out[nm] for nm in msg}
                     if lvl:
-                        parts.update(_unfold_wide(wide, lvl, plain(out.get(wide["price"])), plain(out.get(wide["qty"])),
+                        parts.update(_unfold_wide(wide, lvl, out.get(wide["price"]), out.get(wide["qty"]),
                                                   counts[0], counts[1], as_arrow))
                     final = {nm: parts[nm] for nm in final_req}
                     yield pa.RecordBatch.from_arrays(list(final.values()), names=list(final.keys())) if as_arrow else final

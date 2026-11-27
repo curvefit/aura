@@ -583,3 +583,17 @@ def test_depth_arguments_are_checked(tmp_path):
     for kw in (dict(columns=["ts"]), dict(nested=True), dict(as_arrow=True)):
         with pytest.raises(ValueError):
             aura.read(p, depth=2, **kw)
+
+
+@pytest.mark.parametrize("missing", [None, "nan", "null"])
+def test_deep_wide_snapshots_unfold_contiguous_and_single_pass(missing):
+    t = wide_snapshots(n=1500, depth=25, seed=31, missing=missing)
+    raw = aura.write_bytes(t, block_size=512)
+    assert aura.info(raw)["book_layout"] == "wide"
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    got_np = aura.read(raw)
+    for k, v in got_np.items():
+        data = v.data if isinstance(v, np.ma.MaskedArray) else v
+        assert data.flags.c_contiguous, k
+    assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
+
