@@ -61,7 +61,7 @@ fn dropped_or_failed_writer_leaves_the_existing_file_alone() {
     assert_eq!(std::fs::read(&path).unwrap(), good);
     assert_eq!(dir_entries(&d), ["data.aura"]);
 
-    // finish fails: the core rejects a FLIP predictor on an integer column when it writes the header
+    // a schema the core refuses (FLIP predictor on an integer column) fails when the writer is created
     let bad_schema = Schema::new([
         Col::timestamp("ts"),
         Col {
@@ -71,8 +71,7 @@ fn dropped_or_failed_writer_leaves_the_existing_file_alone() {
         },
     ])
     .unwrap();
-    let w = Writer::create(&path, &bad_schema).unwrap();
-    assert!(w.finish().is_err());
+    assert!(Writer::create(&path, &bad_schema).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), good);
     assert_eq!(dir_entries(&d), ["data.aura"]);
 
