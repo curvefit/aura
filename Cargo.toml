@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "aura"
 path = "src/bin/aura.rs"
 
+[build-dependencies]
+cc = "1.2"
+
 [dependencies]
 arrow = { version = "54", default-features = false, optional = true }
 parquet = { version = "54", features = ["zstd"], optional = true }

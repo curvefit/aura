@@ -1,53 +1,53 @@
+//! Builds the C core (`csrc/aura.c`) into a static library with the `cc` crate, so `CC`, `CFLAGS`,
+//! `AR`, `TARGET` and their per-target variants (`CC_<target>`, `CFLAGS_<target>`, ...) are honoured
+//! and cross-compilation uses the target's compiler.
+//!
+//! On x86-64 the core is compiled with `-mavx2 -mbmi2 -mpopcnt -mpclmul` (AVX2, Haswell or newer).
+//! Set `AURA_NO_SIMD=1` to build the portable scalar code paths instead, for example for older x86-64
+//! CPUs. Files written by either build are byte-identical.
+
 use std::env;
-use std::path::PathBuf;
-use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/aura.h");
     println!("cargo:rerun-if-changed=csrc/aura.c");
+    println!("cargo:rerun-if-env-changed=AURA_NO_SIMD");
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let obj_path = out_dir.join("aura.o");
-    let lib_path = out_dir.join("libaura_core.a");
-
-    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-
-    let mut cmd = Command::new(&cc);
-    cmd.arg("-O3")
-        .arg("-std=c11")
-        .arg("-fPIC")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Icsrc");
-
-    if target_arch == "x86_64" {
-        cmd.arg("-mavx2")
-            .arg("-mbmi2")
-            .arg("-mpopcnt")
-            .arg("-mpclmul");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if arch != "x86_64" && arch != "aarch64" {
+        panic!(
+            "aura: unsupported target architecture '{arch}'; the C core is built and tested only on \
+             x86_64 and aarch64"
+        );
     }
+    let no_simd = matches!(
+        env::var("AURA_NO_SIMD").as_deref(),
+        Ok(v) if !v.is_empty() && v != "0"
+    );
 
-    let status = cmd
-        .arg("-c")
-        .arg("csrc/aura.c")
-        .arg("-o")
-        .arg(&obj_path)
-        .status()
-        .expect("failed to invoke C compiler");
-    assert!(status.success(), "csrc/aura.c compilation failed");
+    let mut build = cc::Build::new();
+    build
+        .file("csrc/aura.c")
+        .include("csrc")
+        .std("c11")
+        .opt_level(3)
+        .warnings(true)
+        .extra_warnings(true);
 
-    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());
-    let ar_status = Command::new(&ar)
-        .arg("rcs")
-        .arg(&lib_path)
-        .arg(&obj_path)
-        .status()
-        .expect("failed to invoke ar");
-    assert!(ar_status.success(), "archiving libaura_core.a failed");
+    if arch == "x86_64" && !no_simd {
+        if build.get_compiler().is_like_msvc() {
+            build.flag("/arch:AVX2");
+        } else {
+            for flag in ["-mavx2", "-mbmi2", "-mpopcnt", "-mpclmul"] {
+                build.flag(flag);
+            }
+        }
+    }
+    build.compile("aura_core");
 
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=aura_core");
-    println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=m");
+    let family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
+    if family.split(',').any(|f| f == "unix") {
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=m");
+    }
 }
