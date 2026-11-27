@@ -74,9 +74,9 @@ with aura.Writer("stream.aura") as w:
 ```
 
 Batches can be any size; the writer gathers rows into full blocks and decides how to store each column
-from the first block's worth of rows (65,536 by default). If a double column later has values with more
-decimal places than those rows had, they are kept exactly as exceptions; a float32 column refuses them
-with a message. Declare the columns to fix their storage up front:
+from the first block's worth of rows (65,536 by default). If a float or double column later has values
+with more decimal places than those rows had, they are kept exactly as exceptions. Declare the columns
+to fix their storage up front:
 
 ```python
 import aura

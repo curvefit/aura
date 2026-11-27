@@ -365,6 +365,10 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_f64_first_inexact.restype = c_int64
     lib.aura_f32_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
     lib.aura_f32_first_inexact.restype = c_int64
+    lib.aura_f64_round_scale.argtypes = [c_void_p, c_void_p, c_int64, c_uint32]
+    lib.aura_f64_round_scale.restype = c_uint8
+    lib.aura_f32_round_scale.argtypes = [c_void_p, c_void_p, c_int64, c_uint32]
+    lib.aura_f32_round_scale.restype = c_uint8
     lib.aura_f64_plan_scale.argtypes = [c_void_p, c_void_p, c_int64, POINTER(c_int64)]
     lib.aura_f64_plan_scale.restype = c_uint8
     lib.aura_f64_count_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]

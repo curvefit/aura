@@ -478,15 +478,19 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0, exceptions: boo
         # (AURA_SF_EXCEPTIONS) instead of storing the whole column as raw bits or at a finer scale.
         planner = _plan_scale if (b == "double" and exceptions) else \
             (lambda a, sk: (_f32_scale(a, sk, _probe_scale(a, sk), b), 0))
-        if b == "double" and exceptions and (nan is None or canon):
-            p.exact_scale = _probe_scale(arr, col.nulls if nan is None else (nan if col.nulls is None else nan | col.nulls))
         if nan is None:
             scale, miss = planner(arr, col.nulls)
+            if b == "double" and exceptions:
+                p.exact_scale = scale if miss == 0 else _probe_scale(arr, col.nulls)
+            if scale != 255 and miss == 0:
+                p.verified_arr = arr
             # A streamed column may meet its first NaN in a later batch: keep a way to store it.
             p.nan_mark = streaming and scale != 255
         elif canon:
             skip = nan if col.nulls is None else (nan | col.nulls)
             scale, miss = planner(arr, skip)
+            if b == "double" and exceptions:
+                p.exact_scale = scale if miss == 0 else _probe_scale(arr, skip)
             if scale != 255:
                 # NaN as a null costs one bit-lane and predicts through the gap; it needs the null lane to
                 # itself, so with real nulls present (or possible later) NaN gets the reserved value instead.
@@ -496,8 +500,8 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0, exceptions: boo
             p.kind, p.scale = AURA_KIND_FLOAT64, scale
             if p.nan_null:
                 p.flags |= AURA_SF_NULLABLE
-            # A streamed double may meet values off the grid in a later batch: keep them as exceptions too.
-            if b == "double" and exceptions and (miss or streaming):
+            # A streamed float or double may meet values off the grid in a later batch: keep them as exceptions too.
+            if b in ("float", "double") and exceptions and (miss or streaming):
                 p.flags |= AURA_SF_EXCEPTIONS
         elif b == "double":
             p.kind, p.scale = AURA_KIND_FLOAT64, 255
@@ -554,6 +558,7 @@ def _harmonize_scales(cols: Sequence[Column], plans: list[Plan], streaming: bool
             miss[k] = m
         for k in ks:
             p = plans[k]
+            p.verified_arr = None
             p.flags &= ~AURA_SF_EXCEPTIONS
             p.scale = target if miss else exact
             if (miss and miss[k]) or streaming:
@@ -923,21 +928,42 @@ def _physical(col: Column, plan: Plan, *, lossy: bool, inferred: bool) -> tuple[
             buf = bits.astype(np.int64)
         elif kind == "f":
             # Fixed-point: every value must survive ticks = round(x * 10^scale), x' = ticks / 10^scale exactly.
+            was_verified = (plan.verified_arr is v)
+            plan.verified_arr = None
             lib = load_lib()
-            nan, canon = _float_nan_mask(arr, nulls)
-            skip = nulls if nan is None else (nan if nulls is None else (nulls | nan))
-            sk8 = np.ascontiguousarray(skip, dtype=np.uint8) if skip is not None else None
-            if not lossy and not plan.flags & AURA_SF_EXCEPTIONS:
-                if arr.dtype == np.float32:
-                    a32 = np.ascontiguousarray(arr)
-                    bad = lib.aura_f32_first_inexact(a32.ctypes.data_as(c_void_p), _u8_ptr(sk8), len(a32), plan.scale)
-                else:
-                    a64 = np.ascontiguousarray(arr, dtype=np.float64)
-                    bad = lib.aura_f64_first_inexact(a64.ctypes.data_as(c_void_p), _u8_ptr(sk8), len(a64), plan.scale)
-                if bad >= 0:
-                    raise _inexact_error(name, arr, int(bad), plan.scale, inferred)
+            if was_verified:
+                nan, canon = None, True
+                skip = nulls
+            else:
+                nan, canon = _float_nan_mask(arr, nulls)
+                skip = nulls if nan is None else (nan if nulls is None else (nulls | nan))
+                sk8 = np.ascontiguousarray(skip, dtype=np.uint8) if skip is not None else None
+                if not lossy and not plan.flags & AURA_SF_EXCEPTIONS:
+                    if arr.dtype == np.float32:
+                        a32 = np.ascontiguousarray(arr)
+                        bad = lib.aura_f32_first_inexact(a32.ctypes.data_as(c_void_p), _u8_ptr(sk8), len(a32), plan.scale)
+                    else:
+                        a64 = np.ascontiguousarray(arr, dtype=np.float64)
+                        bad = lib.aura_f64_first_inexact(a64.ctypes.data_as(c_void_p), _u8_ptr(sk8), len(a64), plan.scale)
+                    if bad >= 0:
+                        raise _inexact_error(name, arr, int(bad), plan.scale, inferred)
             buf = np.ascontiguousarray(arr, dtype=np.float64)
             is_f64 = 1
+            if arr.dtype == np.float32 and (plan.flags & AURA_SF_EXCEPTIONS):
+                # Snap on-grid float32 values to exact float64 ticks/10^scale so enc_exceptions only records
+                # values that are genuinely off the float32 decimal grid (or -0.0 / inf / NaN).
+                p10 = np.float64(10 ** int(plan.scale))
+                with np.errstate(invalid="ignore", over="ignore"):
+                    scaled = buf * p10
+                    ticks = np.rint(scaled)
+                    back = ticks / p10
+                    on_grid = np.isfinite(scaled) & (np.abs(scaled) <= 4503599627370496.0) & (
+                        back.astype(np.float32).view(np.uint32) == arr.view(np.uint32)
+                    )
+                if skip is not None:
+                    on_grid &= ~np.asarray(skip, dtype=np.bool_)
+                if on_grid.any():
+                    buf = np.where(on_grid, back, buf)
             mark = _nan_mark(plan.scale) if plan.nan_mark else None
             if mark is not None and (buf == mark).any():
                 raise AuraTypeError(
@@ -945,9 +971,15 @@ def _physical(col: Column, plan: Plan, *, lossy: bool, inferred: bool) -> tuple[
                     "declare the column as 'float' to store raw doubles"
                 )
             if nan is not None:
+                if arr.dtype == np.float32 and (plan.flags & AURA_SF_EXCEPTIONS):
+                    if (buf[nan].astype(np.float32).view(np.uint32) != arr[nan].view(np.uint32)).any():
+                        raise AuraTypeError(
+                            f"column {name!r} holds a signaling NaN payload that a decimal column cannot keep; "
+                            "declare the column as 'float32' raw bits via Schema"
+                        )
                 if plan.nan_null:
                     nulls = skip  # one-shot write of a column without nulls: NaN rides the null lane
-                elif mark is not None:
+                elif mark is not None and (canon or not (plan.flags & AURA_SF_EXCEPTIONS)):
                     if not canon:
                         raise AuraTypeError(
                             f"column {name!r} holds a NaN with a payload, which a decimal column cannot keep; "
@@ -1022,10 +1054,9 @@ class Writer:
     The file's column types come from the first batch (or from ``schema``); later batches must have the
     same columns and types, and may add new string values and nulls freely. Without a ``schema``, how
     each column is stored (the decimal places of a float column, for example) is decided from the first
-    ``block_size`` rows, however they were split into batches. A later batch whose doubles need more
-    decimals than those rows did, or whose decimals no longer fit 64 bits, is stored exactly (the extra
-    values become exceptions); float32 columns refuse it, and declaring the column, e.g.
-    ``schema=aura.Schema({"ts": "timestamp", "price": "float"})``, avoids that. Text that was all integers,
+    ``block_size`` rows, however they were split into batches. A later batch whose floats or doubles need
+    more decimals than those rows did, or whose decimals no longer fit 64 bits, is stored exactly (the
+    extra values become exceptions). Text that was all integers,
     UUIDs or one layout of digits (clock times) in those rows is stored as numbers; a later batch with other
     text in such a column is refused, and declaring it as ``"string"`` avoids that. Data is written to a
     temporary file and renamed into place by :meth:`finish`, so a crash never leaves a half-written file
@@ -1656,8 +1687,21 @@ def _split_book(
     return parent, [("bids", -1, n_bid), ("asks", 1, n_ask)], child, meta
 
 
+def _near_decimal_scale(arr: np.ndarray, max_ulps: int = 4) -> int:
+    """Smallest scale s <= 18 where every finite value is within `max_ulps` ULPs of an integer tick / 10^s
+    (such as `ticks * 0.01`, which lands 1 ULP off `ticks / 100.0`), or 255 when no decimal grid fits."""
+    v = np.asarray(arr)
+    if v.dtype not in (np.float32, np.float64) or v.size == 0:
+        return 255
+    lib = load_lib()
+    a = np.ascontiguousarray(v)
+    fn = lib.aura_f64_round_scale if a.dtype == np.float64 else lib.aura_f32_round_scale
+    return int(fn(a.ctypes.data_as(c_void_p), None, len(a), max_ulps))
+
+
 def _book_schema(parent: list[Column], child: list[Column], ts: str | None, price: str, qty: str,
-                 snapshot: str | None, block_size: int, profile: str, nullable_ts: bool = False) -> tuple[Any, list[Plan], list[Column]]:
+                 snapshot: str | None, block_size: int, profile: str, nullable_ts: bool = False,
+                 lossy: bool = False) -> tuple[Any, list[Plan], list[Column]]:
     """Two-level schema for an order book: message columns, then price (ladder) and quantity (resting state)."""
     lib = load_lib()
     raw = AuraSchemaC()
@@ -1699,11 +1743,31 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
         p = _plan_column(by[nm], streaming=False, exceptions=False)
         if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or p.scale == 255 or p.flags & AURA_SF_NULLABLE \
                 or p.nan_null or p.nan_mark or p.bits:
-            raise AuraTypeError(
-                f"{nm!r} must be a non-null integer or exact decimal column to build an order book "
-                f"(it is {by[nm].logical} with values that are not exact decimals, or it has nulls/NaN). "
-                "Store this table with aura.write() instead."
-            )
+            near_s = 255
+            if by[nm].nulls is None and isinstance(v, np.ndarray) and v.dtype in (np.float32, np.float64):
+                near_s = _near_decimal_scale(v)
+            if lossy and near_s != 255:
+                p.kind = AURA_KIND_FLOAT64
+                p.scale = near_s
+                p.flags = 0
+                p.bits = False
+            elif near_s != 255:
+                a_c = np.ascontiguousarray(v)
+                fn_bad = lib.aura_f32_first_inexact if v.dtype == np.float32 else lib.aura_f64_first_inexact
+                bad = int(fn_bad(a_c.ctypes.data_as(c_void_p), None, len(a_c), near_s))
+                row_info = f"{v[bad]!r} at row {bad} is off the {near_s}-decimal grid by floating-point rounding; " \
+                    if bad >= 0 else ""
+                raise AuraTypeError(
+                    f"{nm!r} must be a non-null integer or exact decimal column to build an order book "
+                    f"({row_info}round with np.round(..., {near_s}), pass lossy=True, or store this table "
+                    "with aura.write() instead)."
+                )
+            else:
+                raise AuraTypeError(
+                    f"{nm!r} must be a non-null integer or exact decimal column to build an order book "
+                    f"(it is {by[nm].logical} with values that are not exact decimals, or it has nulls/NaN). "
+                    "Store this table with aura.write() instead."
+                )
         if nm == price:
             px_idx = _add_slot(raw, nm, p.kind, 1, p.scale, p.flags, AURA_OP_LADDER, 0xFF, 0xFF, AURA_CTX_DEPTH8)
             raw.slots[px_idx].unit_domain = 2
@@ -1773,7 +1837,7 @@ def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, pric
         parent = parent + [Column(clear, "bool", first, None)]
         meta["clear"] = clear
 
-    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile)
+    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile, lossy=lossy)
     w = Writer(path, Schema(_raw=raw), metadata=metadata, lossy=lossy)
     w._inferred = True
     w._streaming = False
@@ -1947,7 +2011,7 @@ def _write_wide_book(path: Any, data: Any, *, ts: Any, metadata: Any, block_size
     tname = msg_cols[ti].name if ti >= 0 else None
     try:
         raw, plans, child = _book_schema(parent, child, tname, meta["price"], meta["qty"], meta["snapshot"],
-                                         block_size, profile, nullable_ts=True)
+                                         block_size, profile, nullable_ts=True, lossy=lossy)
     except AuraTypeError:
         return NotImplemented  # e.g. prices that are not exact decimals: keep the table as plain columns
     meta["ts"] = tname

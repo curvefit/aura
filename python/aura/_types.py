@@ -505,6 +505,7 @@ class Plan:
     template: Any = None     # fixed-layout digit strings ("09:30:00.123") stored as int64: see _template_strings
     bits: bool = False       # float16/float32 IEEE bit pattern stored in an integer lane
     exact_scale: int | None = None  # planner only: smallest decimal scale every value fits (255: none)
+    verified_arr: Any = None        # planner only: first-batch values already verified exact at `scale`
 
     def meta(self) -> dict[str, Any]:
         d: dict[str, Any] = {"name": self.name, "type": self.logical}

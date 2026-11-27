@@ -186,6 +186,14 @@ def test_book_errors() -> None:
         aura.write_book(None, {**flat, "qty": np.where(flat["qty"] > 0, -flat["qty"], 0.0)})
     with pytest.raises(aura.AuraTypeError, match="exact decimal"):
         aura.write_book(None, {**flat, "price": flat["price"] * math.pi})
+    with pytest.raises(aura.AuraTypeError, match="exact decimal"):
+        aura.write_book(None, {**flat, "price": flat["price"] * math.pi}, lossy=True)
+    # Classic `ticks * 0.01` lands 1 ULP off `ticks / 100.0`: refused with a scale-specific hint unless lossy=True
+    ticks_px = (np.arange(len(flat["price"]), dtype=np.float64) % 50 + 10_000) * 0.01
+    with pytest.raises(aura.AuraTypeError, match=r"exact decimal.*np\.round\(\.\.\., 2\).*lossy=True"):
+        aura.write_book(None, {**flat, "price": ticks_px})
+    b_lossy = aura.write_book(None, {**flat, "price": ticks_px}, lossy=True)
+    assert aura.read(b_lossy)["price"].tolist() == np.round(ticks_px, 2).tolist()
     b = aura.write_book(None, flat)
     for bad in (0, 65, -1):
         with pytest.raises(ValueError, match="between 1 and 64"):

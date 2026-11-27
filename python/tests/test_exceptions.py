@@ -71,6 +71,34 @@ def test_streamed_double_columns_take_later_values_off_the_grid() -> None:
     assert bits(got[1024:][[0, 2, 3, 4]]) == bits(later[[0, 2, 3, 4]]) and np.isnan(got[1025])
 
 
+def test_streamed_float32_columns_take_later_values_off_the_grid() -> None:
+    import pyarrow as pa
+
+    w = aura.Writer(None, block_size=1024)
+    first = np.round(np.arange(1024) * 0.2, 1).astype(np.float32)  # 1-decimal float32 (e.g. 100.2f != 1002/10 in f64)
+    w.write({"x": first})
+    later = np.array([100.125, -0.0, np.inf, -np.inf, np.nan, 2.4], dtype=np.float32)
+    w.write({"x": later})
+    raw = w.finish()
+    col = aura.info(raw)["columns"][0]
+    assert col["type"] == "float" and col["decimals"] == 1 and col["exceptions"]
+    assert col["compressed_bytes"] < 1024  # on-grid batch-0 float32 values do not trigger exceptions
+
+    got = aura.read(raw)["x"]
+    assert got.dtype == np.float32
+    assert got[:1024].view(np.uint32).tolist() == first.view(np.uint32).tolist()
+    idx = [0, 1, 2, 3, 5]
+    assert got[1024:][idx].view(np.uint32).tolist() == later[idx].view(np.uint32).tolist()
+    assert np.isnan(got[1028])
+
+    tbl = aura.read(raw, as_arrow=True)
+    assert tbl.schema.field("x").type == pa.float32()
+    arr = tbl["x"].combine_chunks().to_numpy(zero_copy_only=False)
+    assert arr[:1024].view(np.uint32).tolist() == first.view(np.uint32).tolist()
+    assert arr[1024:][idx].view(np.uint32).tolist() == later[idx].view(np.uint32).tolist()
+    assert np.isnan(arr[1028])
+
+
 def test_the_time_column_never_has_exceptions() -> None:
     t = prices(4096)
     b = aura.write_bytes({"t": t, "v": np.arange(4096)}, ts="t")
