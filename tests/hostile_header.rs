@@ -88,6 +88,16 @@ fn exercise(bytes: Vec<u8>) -> bool {
     for i in 0..s.num_slots() {
         let _ = f.str_dict(i);
     }
+    if let Ok(mut sc) = f.into_scanner() {
+        let n = sc.schema().num_slots();
+        while let Ok(Some(blk)) = sc.next_block() {
+            for i in 0..n {
+                let _ = (blk.i64_slice(i), blk.f64_slice(i), blk.nulls(i));
+                let _ = (blk.u8_slice(i), blk.str_ids(i), blk.bytes16_slice(i));
+            }
+            let _ = blk.group_counts(0);
+        }
+    }
     true
 }
 
