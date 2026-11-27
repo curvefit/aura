@@ -27,7 +27,7 @@ mod writer;
 
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
-pub use read::{read, DepthBook, File, ReadBuilder, StrDict};
+pub use read::{read, DepthBook, File, ReadBuilder, StrDict, MAX_DEPTH};
 pub use scan::{scan, ScanBlock, Scanner};
 pub use schema::{
     Axis, Col, ColumnInfo, Kind, Profile, Schema, MAX_COLUMNS, MAX_GROUPS, MAX_NAME_LEN, MAX_SCALE,

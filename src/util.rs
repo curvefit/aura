@@ -47,3 +47,16 @@ pub(crate) fn unknown_column(schema: &Schema, name: &str) -> Error {
         schema.column_names().join(", ")
     ))
 }
+
+/// `Vec` of `n` copies of `v`, or an out-of-memory error instead of an abort when the allocation fails.
+pub(crate) fn try_vec<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| {
+        Error::new(
+            crate::ErrorKind::OutOfMemory,
+            format!("cannot allocate {n} values"),
+        )
+    })?;
+    out.resize(n, v);
+    Ok(out)
+}

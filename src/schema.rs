@@ -642,6 +642,18 @@ impl Schema {
         self.time_slot().map(|i| self.slot_name(i))
     }
 
+    /// Whether this is an L2 order-book schema that [`ReadBuilder::depth`](crate::ReadBuilder::depth) can
+    /// read: child groups, a child ladder price column, a child state quantity column and
+    /// group-and-price keying (as [`Schema::book`] builds it).
+    pub fn is_order_book(&self) -> bool {
+        let slots = &self.raw.slots[..self.num_slots()];
+        let child_op = |op| slots.iter().any(|s| s.axis == 1 && s.pred_op == op);
+        self.num_groups() > 0
+            && self.raw.key_mode == ffi::AURA_KEY_GROUP_PRICE
+            && child_op(ffi::AURA_OP_LADDER)
+            && child_op(ffi::AURA_OP_STATE)
+    }
+
     /// Number of columns.
     pub fn num_slots(&self) -> usize {
         (self.raw.num_slots as usize).min(MAX_COLUMNS)

@@ -10,7 +10,10 @@ use crate::error::{check, Error, Result};
 use crate::ffi;
 use crate::schema::{Axis, Schema};
 use crate::util::unknown_column;
-use crate::util::{check_openable, open_error};
+use crate::util::{check_openable, open_error, try_vec};
+
+/// Largest `k` accepted by [`ReadBuilder::depth`].
+pub const MAX_DEPTH: usize = 64;
 
 /// Materialized Top-K L2 Order Book snapshot view.
 #[derive(Debug, Clone)]
@@ -336,7 +339,19 @@ impl<'a> ReadBuilder<'a> {
                 &owned
             }
         };
-        self.time_slot(&f.schema())?;
+        if !(1..=MAX_DEPTH).contains(&k) {
+            return Err(Error::custom(format!(
+                "depth must be between 1 and {MAX_DEPTH}, got {k}"
+            )));
+        }
+        let schema = f.schema();
+        if !schema.is_order_book() {
+            return Err(Error::custom(
+                "depth() needs an order-book file (child groups, a ladder price column and a state \
+                 quantity column, as written with Schema::book)",
+            ));
+        }
+        self.time_slot(&schema)?;
         let (mut b0, mut b1, mut pr, mut cr) = (0i64, 0i64, 0i64, 0i64);
         check(unsafe {
             ffi::aura_file_select_blocks(
@@ -351,18 +366,21 @@ impl<'a> ReadBuilder<'a> {
                 &mut cr,
             )
         })?;
-        let rows = pr as usize;
-        let mut ts = vec![0i64; rows];
-        let mut bid_px = vec![0.0f64; rows * k];
-        let mut bid_qty = vec![0.0f64; rows * k];
-        let mut ask_px = vec![0.0f64; rows * k];
-        let mut ask_qty = vec![0.0f64; rows * k];
+        let rows = usize::try_from(pr).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT))?;
+        let cells = rows.checked_mul(k).ok_or_else(|| {
+            Error::custom(format!("depth view of {rows} rows x {k} is too large"))
+        })?;
+        let mut ts = try_vec(rows, 0i64)?;
+        let mut bid_px = try_vec(cells, 0.0f64)?;
+        let mut bid_qty = try_vec(cells, 0.0f64)?;
+        let mut ask_px = try_vec(cells, 0.0f64)?;
+        let mut ask_qty = try_vec(cells, 0.0f64)?;
         check(unsafe {
             ffi::aura_file_read_depth(
                 f.ptr,
                 b0,
                 b1,
-                k as i32,
+                k as i32, /* k <= MAX_DEPTH */
                 1,
                 ts.as_mut_ptr(),
                 bid_px.as_mut_ptr() as *mut c_void,
