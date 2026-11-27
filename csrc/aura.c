@@ -2784,6 +2784,38 @@ int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n,
     return miss;
 }
 
+int aura_template_format(const int64_t *v, int64_t n, const uint8_t *lit, int32_t width, const int32_t *pos,
+                         int32_t ndig, uint8_t *out) {
+    if (n < 0 || width < 1 || width > 64 || ndig < 0 || ndig > width || (n && (!v || !lit || !out)) || (ndig && !pos))
+        return -1;
+    for (int k = 0; k < ndig; k++)
+        if (pos[k] < 0 || pos[k] >= width) return -1;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t *o = out + i * (int64_t)width;
+        memcpy(o, lit, (size_t)width);
+        int64_t x = v[i];
+        int k = ndig - 1;
+        if (x >= 0) {
+            uint64_t u = (uint64_t)x;
+            for (; k >= 1; k -= 2) {
+                unsigned d = (unsigned)(u % 100);
+                u /= 100;
+                o[pos[k]] = (uint8_t)('0' + d % 10);
+                o[pos[k - 1]] = (uint8_t)('0' + d / 10);
+            }
+            if (k == 0) o[pos[0]] = (uint8_t)('0' + u % 10);
+        } else {
+            for (; k >= 0; k--) {
+                int64_t q = x / 10, r = x % 10;
+                if (r < 0) { r += 10; q -= 1; }
+                o[pos[k]] = (uint8_t)('0' + r);
+                x = q;
+            }
+        }
+    }
+    return 0;
+}
+
 void aura_schema_init(AuraSchema *s) {
     memset(s, 0, sizeof(*s));
     s->block_target = AURA_DEFAULT_BLOCK;

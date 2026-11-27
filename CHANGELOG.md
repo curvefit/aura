@@ -67,6 +67,10 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Python
 
+- Digit-template string columns (clock times such as `09:30:00.123456789`, zero-padded ids) are formatted
+  back in the core (`aura_template_format`) instead of with one NumPy pass per digit: NYSE quotes read in
+  0.27 s instead of 0.79 s (tparquet: 0.44 s), NYSE trades in 44 ms (tparquet: 61 ms).
+
 - Without a schema, message columns are stored in an order found from the data, and read back in the
   caller's order (`aura:types`): the time column, then booleans, strings, 16-byte ids and integer codes of a
   few values, then integers and decimals (a column lying between others of its series, an open or a close,

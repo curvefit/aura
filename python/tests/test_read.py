@@ -359,3 +359,24 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
     old[4] = 1
     with pytest.raises(aura.AuraError, match="version 1.*reads version 2"):
         aura.read(bytes(old))
+
+
+def test_digit_templates_format_like_floor_division() -> None:
+    """Clock-time and zero-padded id columns are formatted back in the core; any stored integer (negative
+    ones from a damaged file included) and any layout give what Python's floor division gives."""
+    from aura import _template_format
+
+    def reference(vals, layout):
+        out = np.tile(np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8), (len(vals), 1))
+        v = np.array(vals, dtype=np.int64)
+        for pos in reversed(layout["digits"]):
+            out[:, pos] = 0x30 + (v % 10)
+            v //= 10
+        return out
+
+    g = np.random.default_rng(0)
+    clock = {"lit": b"09:30:00.000000000".hex(), "digits": [0, 1, 3, 4, 6, 7] + list(range(9, 18))}
+    for vals in (g.integers(0, 10**15, 5_000), g.integers(-2**63, 2**63 - 1, 5_000, dtype=np.int64),
+                 np.array([0, -1, -10, -11, 2**63 - 1, -2**63], dtype=np.int64)):
+        for layout in (clock, {"lit": "41424344", "digits": [1, 1, 3]}, {"lit": "4142434445", "digits": [0, 1, 2, 3, 4]}):
+            assert np.array_equal(_template_format(vals, layout), reference(vals, layout))

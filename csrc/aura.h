@@ -238,6 +238,11 @@ int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, 
 uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions);
 /* Number of non-null values that are not exact at `scale` (0..18), or -1 for bad arguments */
 int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+/* Fixed-layout digit strings (the Python binding's "tmpl" columns, docs/SPEC.md 9.1): row i of out (width
+   bytes, 1..64) is lit with the decimal digits of v[i] written into positions pos[ndig - 1], pos[ndig - 2],
+   ... (least significant first), digits by floor division as in Python. 0, or -1 for bad arguments. */
+int aura_template_format(const int64_t *v, int64_t n, const uint8_t *lit, int32_t width, const int32_t *pos,
+                         int32_t ndig, uint8_t *out);
 
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);

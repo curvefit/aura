@@ -683,7 +683,13 @@ def _template_strings(col: Column) -> tuple[np.ndarray, dict[str, Any]] | None:
 def _template_format(vals: np.ndarray, layout: dict[str, Any]) -> np.ndarray:
     """Inverse of _template_strings: (n, width) bytes."""
     lit = np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8)
-    out = np.tile(lit, (len(vals), 1))
+    v = np.ascontiguousarray(vals, dtype=np.int64)
+    pos = np.ascontiguousarray(layout["digits"], dtype=np.int32)
+    out = np.empty((len(v), len(lit)), dtype=np.uint8)
+    if load_lib().aura_template_format(v.ctypes.data, len(v), lit.ctypes.data, len(lit), pos.ctypes.data,
+                                       len(pos), out.ctypes.data) == 0:
+        return out
+    out = np.tile(lit, (len(vals), 1))  # a layout the core does not take (no width): as before, or IndexError
     v = np.array(vals, dtype=np.int64)
     for pos in reversed(layout["digits"]):
         out[:, pos] = 0x30 + (v % 10)
