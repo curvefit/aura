@@ -82,6 +82,41 @@ def test_direct_key_state_column_can_be_read_alone():
     assert both[2].tolist() == qty.tolist() and alone[2].tolist() == qty.tolist()
 
 
+def test_second_state_column_of_a_direct_key_book_can_be_read_alone():
+    rng = np.random.default_rng(31)
+    m = 5000
+    S = schema([dict(name="ts", kind=0), dict(name="order_id", kind=0, axis=1, op=RAW),
+                dict(name="qty", kind=0, axis=1, op=STATE, ra=1), dict(name="flags", kind=0, axis=1, op=STATE, ra=1)],
+               num_groups=1, key_mode=C.AURA_KEY_DIRECT, block_target=512)
+    oid = rng.integers(1, 40, m)
+    qty, flg = rng.integers(0, 6, m), rng.integers(0, 3, m)
+    rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(oid), i64(qty), i64(flg)])])
+    assert rc == 0
+    both, _ = read_i64(data, {2: m, 3: m})
+    second, _ = read_i64(data, {3: m})
+    first, _ = read_i64(data, {2: m})
+    assert both[2].tolist() == qty.tolist() and both[3].tolist() == flg.tolist()
+    assert second[3].tolist() == flg.tolist() and first[2].tolist() == qty.tolist()
+
+
+def test_eight_state_columns_round_trip():
+    rng = np.random.default_rng(32)
+    n = 600
+    S = schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER)]
+               + [dict(name=f"q{k}", kind=0, axis=1, op=STATE, ra=1) for k in range(8)], num_groups=2, key_mode=1)
+    px = np.empty(2 * n, np.int64)
+    px[0::2], px[1::2] = 100 - rng.integers(0, 6, n), 101 + rng.integers(0, 6, n)
+    qs = [rng.integers(0, 5, 2 * n) for _ in range(8)]
+    rc, data, _ = write(S, [(n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.arange(n)), i64(px)] + [i64(q) for q in qs])])
+    assert rc == 0
+    got, _ = read_i64(data, {i: 2 * n for i in range(1, 10)})
+    assert got[1].tolist() == px.tolist()
+    for k in range(8):
+        assert got[2 + k].tolist() == qs[k].tolist(), k
+    last, _ = read_i64(data, {9: 2 * n})
+    assert last[9].tolist() == qs[7].tolist()
+
+
 # ---------------------------------------------------------------------------------------------- omit when zero
 
 def test_omit_when_zero_planned_from_a_sample_stays_exact():
@@ -205,6 +240,22 @@ def _schema_cases():
         "snapshot flag on a level column": (
             schema([dict(name="ts", kind=0), dict(name="s", kind=C.AURA_KIND_BOOL, axis=1, flags=SNAP)], num_groups=1),
             (n, 1, one, [i64(np.arange(n)), (np.zeros(1, np.uint8), None, False)])),
+        "column between the price ladder and the quantity": (
+            schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
+                    dict(name="twice", kind=0, axis=1, op=DIFF, ra=1), dict(name="q", kind=0, axis=1, op=STATE, ra=1)],
+                   num_groups=2, key_mode=1),
+            (n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.arange(n)), i64(np.tile([100, 101], n)),
+                                                     i64(np.tile([100, 101], n)), i64(np.ones(2 * n))])),
+        "two price ladders": (
+            schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
+                    dict(name="px2", kind=0, axis=1, op=LADDER)], num_groups=2, key_mode=1),
+            (n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.arange(n)), i64(np.tile([100, 101], n)),
+                                                     i64(np.tile([100, 101], n))])),
+        "nine quantity columns on one book": (
+            schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER)]
+                   + [dict(name=f"q{k}", kind=0, axis=1, op=STATE, ra=1) for k in range(9)], num_groups=2, key_mode=1),
+            (n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.arange(n)), i64(np.tile([100, 101], n))]
+             + [i64(np.ones(2 * n))] * 9)),
         "unknown column flag": (
             schema([dict(name="v", kind=0, flags=0x40)]), (n, 0, None, [i64(np.arange(n))])),
         "unknown context mode": (
@@ -339,3 +390,74 @@ def test_header_pointing_the_time_column_outside_the_schema_is_refused():
                 hits += 1
             f.close()
     assert hits > 0
+
+
+def test_writer_refuses_metadata_the_reader_would_refuse():
+    S = schema([dict(name="v", kind=0)])
+    w = capi.c_void_p()
+    assert L.aura_writer_open_buf(capi.byref(w), capi.byref(S)) == 0
+    val = (capi.c_uint8 * 4)(1, 2, 3, 4)
+    assert L.aura_writer_set_meta(w, b"k" * 4097, val, 4) == ERR_ARGS
+    assert L.aura_writer_set_meta(w, b"k", None, 4) == ERR_ARGS
+    assert L.aura_writer_set_meta(w, b"k" * 4096, val, 4) == 0
+    v = np.arange(5, dtype=np.int64)
+    cin = (C.AuraColInC * 255)()
+    cin[0].data = v.ctypes.data
+    assert L.aura_writer_write_batch(w, 5, 0, None, cin) == 0
+    assert L.aura_writer_finish(w) == 0
+    n = capi.c_int64()
+    data = capi.ctypes.string_at(L.aura_writer_buf_data(w, capi.byref(n)), n.value)
+    L.aura_writer_close(w)
+    assert capi.open_rc(data) == 0
+
+
+def test_file_without_a_time_column_has_an_empty_time_index():
+    S = schema([dict(name="v", kind=0)], block_target=100)
+    rc, data, _ = write(S, [(50, 0, None, [i64(np.arange(50))]) for _ in range(7)])     # 350 rows in batches of 50
+    assert rc == 0
+    blocks = capi.parse(data, 0)["blocks"]
+    assert [b["pr"] for b in blocks] == [100, 100, 100, 50]
+    assert all(b["min_ts"] == 0 and b["span"] == 0 for b in blocks)
+    f = File(data)
+    b0, b1 = capi.c_int64(), capi.c_int64()
+    assert L.aura_file_select_blocks(f.f, 1, 10, 0, 0, capi.byref(b0), capi.byref(b1), None, None) == ERR_ARGS
+    assert L.aura_file_select_blocks(f.f, 0, 0, 0, 0, capi.byref(b0), capi.byref(b1), None, None) == 0
+    assert (b0.value, b1.value) == (0, 4)
+    f.close()
+
+
+def test_header_with_unknown_flags_unresolved_plan_or_absurd_block_size_is_refused():
+    S = schema([dict(name="ts", kind=0, op=STEP), dict(name="v", kind=0, op=DIFF, ra=0)], ts_slot=0)
+    rc, data, final = write(S, [(100, 0, None, [i64(np.arange(100)), i64(np.arange(100) + 3)])])
+    assert rc == 0 and capi.open_rc(data) == 0
+    c = capi.parse(data, 0)
+
+    c["prefix"][5] |= 0x80                                           # a flag bit nobody defined
+    assert capi.open_rc(capi.build(c)) != 0
+    c["prefix"][5] &= 0x7F
+    assert capi.open_rc(capi.build(c)) == 0
+
+    h = bytes(c["header"])
+    bt, p = capi.uv(h, 0)
+    assert bt == 65536
+    for huge in ((1 << 32) + 65536, (1 << 24) + 1, 0):               # would wrap to a valid size if truncated
+        c["header"] = bytearray(capi.enc_uv(huge) + h[p:])
+        assert capi.open_rc(capi.build(c)) == ERR_CORRUPT, huge
+    c["header"] = bytearray(h)
+
+    # the predictor byte of the last column: DIFF (5) -> AUTO (255) must not open
+    hits = 0
+    for q in range(len(h)):
+        if h[q] != DIFF:
+            continue
+        hb = bytearray(h)
+        hb[q] = AUTO
+        c["header"] = hb
+        f = File(capi.build(c))
+        if f.rc == 0:
+            sch = L.aura_file_schema(f.f).contents
+            assert all(sch.slots[i].pred_op != AUTO and sch.slots[i].ctx_mode != AUTO for i in range(sch.num_slots))
+            f.close()
+        else:
+            hits += 1
+    assert hits >= 1

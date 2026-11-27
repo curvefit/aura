@@ -1,4 +1,4 @@
-/* Aura (.aura v1) Unified Core Engine
+/* Aura (.aura, format version 2) core
    - Two-axis relational model (Parent + optional Child groups)
    - Causal Column DAG (256-bit deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
@@ -2750,6 +2750,24 @@ static int validate_schema(const AuraSchema *s) {
         }
 #undef AURA_REF_OK
     }
+    /* Book columns: one LADDER slot, at most MAX_STATE_COLS STATE slots, and nothing between the first and the
+       last of them. The book is replayed once, at the last of these slots, so a column in between could not
+       read the prices or quantities it would be predicted from. */
+    {
+        int first_book = -1, last_book = -1, n_ladder = 0, n_state = 0;
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            uint8_t op = s->slots[i].pred_op;
+            if (op != AURA_OP_LADDER && op != AURA_OP_STATE) continue;
+            if (op == AURA_OP_LADDER) n_ladder++; else n_state++;
+            if (first_book < 0) first_book = (int)i;
+            last_book = (int)i;
+        }
+        if (n_ladder > 1 || n_state > MAX_STATE_COLS) return AURA_ERR_SCHEMA;
+        for (int i = first_book; i >= 0 && i <= last_book; i++) {
+            uint8_t op = s->slots[i].pred_op;
+            if (op != AURA_OP_LADDER && op != AURA_OP_STATE) return AURA_ERR_SCHEMA;
+        }
+    }
     if (s->ts_slot >= 0) {
         if ((uint32_t)s->ts_slot >= s->num_slots) return AURA_ERR_SCHEMA;
         const AuraSlot *ts = &s->slots[s->ts_slot];
@@ -2786,16 +2804,23 @@ static void compute_deps_masks(const AuraSchema *s, AuraMask deps[AURA_MAX_SLOTS
         }
         deps[i] = m;
     }
-    /* If OP_LADDER uses live BBO from primary_state_slot, couple their deps_masks symmetrically */
-    if (ladder_slot >= 0 && primary_state_slot >= 0 && s->key_mode == AURA_KEY_GROUP_PRICE) {
-        AuraMask joint = deps[ladder_slot];
-        mask_or(&joint, &deps[primary_state_slot]);
-        AuraMask pair = {{0}};
-        mask_set(&pair, (uint32_t)ladder_slot);
-        mask_set(&pair, (uint32_t)primary_state_slot);
-        /* Propagate transitively to any slot depending on either (including the two themselves) */
+    /* The STATE columns share one keyed table (an entry is made, emptied and evicted for all of them at once),
+       so none of them can be replayed without the others. With price keys the LADDER slot reads the best
+       prices kept in that table and joins the set. */
+    if (primary_state_slot >= 0) {
+        AuraMask set = {{0}}, joint = {{0}};
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (s->slots[i].pred_op != AURA_OP_STATE) continue;
+            mask_set(&set, i);
+            mask_or(&joint, &deps[i]);
+        }
+        if (ladder_slot >= 0 && s->key_mode == AURA_KEY_GROUP_PRICE) {
+            mask_set(&set, (uint32_t)ladder_slot);
+            mask_or(&joint, &deps[ladder_slot]);
+        }
+        /* Propagate to every slot that depends on a member (including the members themselves) */
         for (uint32_t i = 0; i < s->num_slots; i++)
-            if (mask_any_and(&deps[i], &pair)) mask_or(&deps[i], &joint);
+            if (mask_any_and(&deps[i], &set)) mask_or(&deps[i], &joint);
     }
 }
 
@@ -3377,7 +3402,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
         *out_min_ts = mn; *out_max_ts = mx;
     } else {
-        *out_min_ts = p_off; *out_max_ts = p_off + n_parent - 1;
+        *out_min_ts = 0; *out_max_ts = 0; /* no time column: the directory carries no range */
     }
 
     /* Child axis header: child_rows, group count lanes, BookHT seed, initial group prices */
@@ -4812,6 +4837,7 @@ int aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema) {
 
 int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len) {
     if (!w || !key || w->header_written || w->nmeta >= AURA_MAX_META) return AURA_ERR_ARGS;
+    if (strlen(key) > 4096 || len > (1u << 26) || (len && !val)) return AURA_ERR_ARGS; /* the reader's limits */
     uint32_t idx = w->nmeta;
     w->meta[idx].key = strdup(key);
     w->meta[idx].val = len ? (uint8_t *)malloc(len) : NULL;
@@ -5290,6 +5316,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     const uint8_t *p = f->data;
     if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
     if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
+    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META)) return AURA_ERR_VERSION; /* a feature this reader lacks */
     uint16_t nslots = rd16le(p + 6);
     uint32_t hlen   = rd32le(p + 8);
     uint32_t hcrc   = rd32le(p + 12);
@@ -5322,7 +5349,9 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     BufR hr = {p + 16, p + 16 + hlen, 0};
     aura_schema_init(&f->schema);
     f->schema.num_slots    = nslots;
-    f->schema.block_target = (uint32_t)br_uv(&hr);
+    { uint64_t bt = br_uv(&hr);
+      if (hr.err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
+      f->schema.block_target = (uint32_t)bt; }
     f->schema.num_groups   = br_u8(&hr);
     if (hr.err || f->schema.num_groups > AURA_MAX_GROUPS) return AURA_ERR_CORRUPT;
     for (int g = 0; g < f->schema.num_groups; g++) {
@@ -5379,6 +5408,9 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
     if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
     if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
+    for (uint32_t i = 0; i < nslots; i++) /* a file stores the plan the writer chose, never "choose for me" */
+        if (f->schema.slots[i].pred_op == AURA_OP_AUTO || f->schema.slots[i].ctx_mode == AURA_CTX_AUTO)
+            return AURA_ERR_CORRUPT;
     compute_deps_masks(&f->schema, f->deps_mask);
 
     /* Locate the dictionary records (one per STR slot, slot order); bodies are decoded on first use */
@@ -5565,6 +5597,7 @@ int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
                             int64_t *out_b0, int64_t *out_b1,
                             int64_t *out_parent_rows, int64_t *out_child_rows) {
     if (!f || !out_b0 || !out_b1) return AURA_ERR_ARGS;
+    if ((has_start || has_end) && f->schema.ts_slot < 0) return AURA_ERR_ARGS; /* nothing to select on */
     int64_t b0 = 0, b1 = f->nblocks;
     if (has_start || has_end) {
         b0 = f->nblocks;

@@ -191,7 +191,7 @@ void aura_schema_init(AuraSchema *s);
 int  aura_schema_add_slot(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
                           uint8_t scale, uint8_t slot_flags, uint8_t pred_op,
                           uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_slot);
-/* Run <0.3 ms AUTO discovery on a sample batch and lock winning predictors/contexts into s */
+/* Resolve every AUTO predictor and context of s by trying the candidates on a sample batch */
 int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
 
