@@ -226,8 +226,11 @@ int  aura_writer_intern(AuraWriter *w, uint32_t slot_idx, const uint8_t *bytes, 
    the input was sliced. The arrays are copied or coded before the call returns. Because rows may be coded
    during a later call, a value that cannot be stored (AURA_ERR_OVERFLOW) can be reported by a later
    write_batch or by finish; after such an error the writer only returns that error.
-   AURA_ERR_ARGS: group counts negative or not adding up to child_rows, child rows in a 1-axis schema, or a
-   null on a slot without AURA_SF_NULLABLE. AURA_ERR_SCHEMA problems are reported when the writer is opened. */
+   AURA_ERR_ARGS: group counts negative or not adding up to child_rows, child rows in a 1-axis schema, a
+   null on a slot without AURA_SF_NULLABLE, or, in a book keyed by price (AURA_KEY_GROUP_PRICE), a LADDER
+   price of INT64_MIN (the depth view's mark for a missing level) or a negative value in the first STATE
+   column (the quantity; a level whose quantity is 0 is not resting). AURA_ERR_SCHEMA problems are reported
+   when the writer is opened. */
 /* Rejects (AURA_ERR_ARGS, nothing written) a batch whose STR column holds an id outside [0, dictionary size)
    on a row that is neither NULL nor omitted (AURA_SF_OMIT_WHEN_ZERO with a zero condition). */
 int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,

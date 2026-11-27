@@ -5169,6 +5169,29 @@ int aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_ro
             if (!cols[i].nulls || (sl->slot_flags & AURA_SF_NULLABLE) || n <= 0) continue;
             if (memchr_nonzero(cols[i].nulls, n)) return AURA_ERR_ARGS;
         }
+        /* A price-keyed book: the depth view marks a missing level with INT64_MIN, and a level whose
+           quantity (the first STATE column) is not positive is not resting. Refuse a price of INT64_MIN
+           and a negative quantity instead of storing values that the depth view would misread. */
+        if (cs->key_mode == AURA_KEY_GROUP_PRICE && cs->num_groups > 0 && child_rows > 0) {
+            int seen_state = 0;
+            for (uint32_t i = 0; i < cs->num_slots; i++) {
+                const AuraSlot *sl = &cs->slots[i];
+                if (sl->axis != 1 || !cols[i].data) continue;
+                int is_px = sl->pred_op == AURA_OP_LADDER;
+                int is_qty = sl->pred_op == AURA_OP_STATE && !seen_state;
+                if (sl->pred_op == AURA_OP_STATE) seen_state = 1;
+                if (!is_px && !is_qty) continue;
+                if (cols[i].input_is_f64) {
+                    const double *v = (const double *)cols[i].data;
+                    if (is_qty)
+                        for (int64_t r = 0; r < child_rows; r++) if (v[r] < 0) return AURA_ERR_ARGS;
+                } else {
+                    const int64_t *v = (const int64_t *)cols[i].data;
+                    for (int64_t r = 0; r < child_rows; r++)
+                        if (is_px ? v[r] == INT64_MIN : v[r] < 0) return AURA_ERR_ARGS;
+                }
+            }
+        }
     }
 
     if (w->failed) return w->failed;

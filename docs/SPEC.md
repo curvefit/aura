@@ -868,6 +868,10 @@ prices first) and of group 1 (lowest prices first): price = key, quantity = `cur
 Missing levels are price `INT64_MIN` and quantity 0, or NaN and 0.0 when floats are requested; float
 output divides prices by `10^scale` of `L` and quantities by `10^scale` of `ST[0]`.
 
+So that this view is never ambiguous, the reference writer (`aura_writer_write_batch`) refuses, in a
+schema with `key_mode == GROUP_PRICE`, a `LADDER` value of `INT64_MIN` and a negative value in the first
+`STATE` slot (`AURA_ERR_ARGS`). The file format itself does not forbid them.
+
 ---
 
 ## 8. String dictionaries
