@@ -1,206 +1,1050 @@
-# Aura Binary Format Specification (`.aura` v1)
+# Aura File Format Specification (format version 2)
 
-Aura is a two-axis, causal-DAG and seeded-state columnar event format designed for sequential and hierarchical time-series data (trades, quotes, OHLCV bars, L2/L3 order books, and custom event schemas).
+This document describes the bytes of an `.aura` file as written and read by the reference implementation
+in `csrc/aura.c` (`AURA_VERSION 2` in `csrc/aura.h`). It is meant to be precise enough to write an
+independent reader. Names in `code` are the constant and function names used in `csrc/aura.c`, so each
+statement can be checked against the source.
 
-It separates **user ergonomics** (`write`, `read`, `scan`, plain-English column types, or zero-configuration `AUTO` discovery) from a compact physical representation co-designed around `VPSHUFB` (`_mm256_shuffle_epi8` / NEON `vtbl`), `VPCLMULQDQ`, and `TZCNT`/`BZHI`.
-
----
-
-## 1. Design Principles
-
-1. **Two Relational Axes (`Parent` and optional `Child`):**
-   - **1-Axis (`Parent` only):** Flat event/bar tables (trades, quotes, OHLCV bars, metrics).
-   - **2-Axis (`Parent -> Child` groups):** Hierarchical events where each parent row owns `n_g` child items in group `g` (e.g., 1 book message -> `n_bid` bids + `n_ask` asks, or 1 packet -> `k` order actions).
-2. **Causal Column DAG (`deps_mask`):**
-   - Each slot declares a total integer transform (`int64 -> int64` wrapping modulo $2^{64}$) referencing only earlier slots (`ref_a`, `ref_b`, `ctx_slot`, `cond_slot`).
-   - Transitive dependencies fit in a single `uint64_t deps_mask` per slot. Projecting any subset of columns ORs their `deps_mask` bits in $O(1)$ and skips all other lanes via byte length.
-3. **Seeded Block-Local Keyed State (`HT`):**
-   - Every block (~65,536 rows/items) is 100% self-contained and parallelizable across CPU cores.
-   - Stateful slots (`OP_STATE`) seed a per-block open-addressed hash table `HT[key -> (curr, prev)]` at block start (~2–4 KB compressed), eliminating block-boundary cold misses and enabling 1–3 ms point-in-time random access with materialized `depth=K` snapshots.
-4. **Strict Two-Phase Decoupling Inside L2 Cache:**
-   - **Phase 1 (Stateless SIMD Lane Unpack):** Residual lanes decode independently using `VPSHUFB` `15+1` hot/cold 32-way ANS (`L_SHUF32`), 64-item SIMD bitpacking (`L_PACK64`), `L_CONST`, `L_SPARSE`, or `L_BYTES16`.
-   - **Phase 2 (Causal & Stateful Replay):** Residuals are reconstructed into caller buffers, views (`depth=K`), or reusable L2-resident `scan` batches.
+Sections 1 to 8 and 10 define the core format. Section 9 describes metadata conventions that the Python
+binding writes on top of it; the core neither reads nor checks them.
 
 ---
 
-## 2. Container Layout
+## 1. Overview and data model
+
+### 1.1 Slots and kinds
+
+A file stores a table of up to 255 columns, called *slots*, numbered `0 .. num_slots - 1`. Slot index
+`0xFF` means "no slot" wherever a slot reference is stored. Each slot has a physical kind:
+
+| Code | Kind | Row value | Notes |
+|---:|---|---|---|
+| 0 | `AURA_KIND_INT64` | `int64` | Optional decimal scale `k`: the logical value is `v * 10^-k`. |
+| 1 | `AURA_KIND_FLOAT64` | `int64` | Scale `0..18`: fixed-point ticks, value `= ticks / 10^k`. Scale `255`: the raw IEEE-754 bit pattern of a double, stored as `int64`. |
+| 2 | `AURA_KIND_BOOL` | `0` or `1` | |
+| 3 | `AURA_KIND_BYTES16` | 16 bytes | Fixed 16-byte value (for example a UUID). Not an integer; only `RAW` is allowed. |
+| 4 | `AURA_KIND_STR` | `int32` id | Index into the slot's string dictionary (section 8). Stored in lanes as an integer. |
+
+Every kind except `BYTES16` is handled as a sequence of `int64` values by the predictors and lane coders.
+All arithmetic on these values wraps modulo 2^64 (two's complement), as in `wadd` and `wdiff`.
+
+When the writer is given doubles for a scaled slot, it converts each one with `f64_to_ticks`:
+`ticks = llround(x * 10^scale)`, accepted only when `|x * 10^scale| <= 2^53`; NaN, infinity and larger
+values are refused (`AURA_ERR_OVERFLOW`) unless the row is null. The reader returns `ticks / 10^scale` as
+a correctly rounded division. Choosing a scale at which the values are exact is the caller's job
+(`aura_f64_decimal_scale` and `aura_f64_first_inexact` exist for that).
+
+### 1.2 Two axes and groups
+
+Every slot lives on one of two axes:
+
+- Axis 0, the *parent* axis: one row per message (a trade, a bar, an order-book message).
+- Axis 1, the *child* axis: rows owned by parent rows. It exists only when `num_groups >= 1`.
+
+Each parent row `m` owns `count[g][m] >= 0` child rows in each group `g = 0 .. num_groups - 1`
+(`num_groups <= 8`). Child rows are ordered message by message and, inside a message, group by group:
+all group-0 rows of message 0, then all group-1 rows of message 0, ..., then message 1, and so on. Inside a
+group the rows keep the order the writer was given. Each group has a name and a direction (`-1`, `0`,
+`+1`) used by the `LADDER` predictor.
+
+### 1.3 The time slot
+
+The header names at most one *time slot* (`ts_slot`): a parent-axis slot of kind `INT64` or `FLOAT64`.
+The block directory stores the minimum and maximum of its stored values for every block, which lets a
+reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test).
+
+### 1.4 Blocks
+
+Rows are stored in blocks. A block holds a run of consecutive parent rows together with all of their
+child rows. Every block decodes on its own: predictor state, the order-book state and the ladder lead
+prices all start fresh at each block, from values stored in the block itself.
+
+The reference writer gathers rows into blocks so that block boundaries do not depend on how the input
+was split into batches (`writer_emit`, `stage_append`, `writer_flush_stage`). A block is closed when it
+holds `block_target` parent rows, or, in a schema with groups, when adding the next message would bring
+the block's child rows above `max(4 * block_target, 262144)` (a block always takes at least one message).
+The last block holds what is left. A batch whose input representation differs from the staged rows
+(`int64` input versus `double` input for any slot) also closes the open block early. So every block has
+`1 ..= block_target` parent rows, and blocks other than the last can be shorter than `block_target`.
+
+---
+
+## 2. Primitive encodings
+
+### 2.1 Fixed-width integers
+
+All fixed-width integers (`u16`, `u32`, `u64`) are little-endian. `u8` is one byte. Where a byte holds a
+signed value (group direction) it is two's complement.
+
+### 2.2 Varints
+
+- `uv`: unsigned LEB128. Seven value bits per byte, least significant group first, bit 7 set on every
+  byte except the last. Writers emit the shortest form (`bw_uv`). The reference reader (`br_uv`) accepts
+  up to 10 bytes and ignores bits above bit 63; more than 10 bytes is an error.
+- `sv`: signed, as `uv` of the zigzag value: `zz(x) = (x << 1) ^ (x >> 63)` (arithmetic shift),
+  inverse `unzz(u) = (u >> 1) ^ -(u & 1)`.
+
+### 2.3 Bit streams
+
+Where bits are packed (lane escape bits, `L_BYTES16` packed rows) the stream is little-endian and
+least-significant-bit first: bit `j` of the stream is bit `j % 8` of byte `j / 8`. A value of `nb` bits
+occupies the next `nb` stream bits, its least significant bit first. The stream is padded with zero bits
+to a whole byte.
+
+### 2.4 CRC-32
+
+All checksums are CRC-32 as in zlib (`aura_crc32`): reflected polynomial `0xEDB88320` (normal form
+`0x04C11DB7`), initial value `0xFFFFFFFF`, final XOR `0xFFFFFFFF`. The check value of the ASCII string
+`123456789` is `0xCBF43926`. The file has these checksums:
+
+| Checksum | Stored in | Covers |
+|---|---|---|
+| `header_crc32` | prefix bytes 12..15 | prefix bytes 0..11, then the `header_len` header bytes |
+| `block_crc32` | block directory entry | the block's `byte_len` bytes |
+| `rec_crc32` | end of each dictionary record | the record from `count` through the end of `body` |
+| `footer_crc32` | trailer | `[dict_offset, file_len - 32)`: dictionary section, then block directory |
+
+The reference reader checks `header_crc32` and `footer_crc32` at open, and each `block_crc32` when the
+block is read, only when the caller asks for verification (`verify_crc`). It always checks a dictionary
+record's `rec_crc32` when it decodes that record.
+
+---
+
+## 3. Container layout
 
 ```text
-+-----------------------------------------------------------------------+
-| Prefix (16 B): "AURA" | ver=1 | flags | num_slots(u16)                |
-|                header_len(u32) | header_crc32(u32)                    |
-+-----------------------------------------------------------------------+
-| Header (header_len B):                                                |
-|   block_target(uv) | num_groups(u8) | groups[]                        |
-|   ts_slot(u8) | key_mode(u8) | meta_count(uv) | meta_kv[]             |
-|   Slot Descriptors [0 .. num_slots - 1]                               |
-+-----------------------------------------------------------------------+
-| Block 0 | Block 1 | ... | Block B - 1                                 |
-+-----------------------------------------------------------------------+ <- dict_offset
-| Dictionary Section: one record per STR slot, in slot order            |  \
-+-----------------------------------------------------------------------+   | footer
-| Block Directory (at index_offset): one entry per block                |  /  (footer_crc32)
-+-----------------------------------------------------------------------+ <- index_offset + len
-| Trailer (32 B): index_offset(u64) | dict_offset(u64) | num_blocks(u32)|
-|                 footer_crc32(u32) | reserved(u32) = 0 | "AIX1"(4 B)   |
-+-----------------------------------------------------------------------+
+offset 0                 prefix (16 bytes)
+offset 16                header (header_len bytes)
+offset 16 + header_len   block 0, block 1, ..., block B-1
+dict_offset              dictionary section: one record per STR slot, in slot order
+index_offset             block directory: one entry per block
+file_len - 32            trailer (32 bytes)
 ```
 
-All multi-byte fixed fields are little-endian. Variable-length unsigned integers (`uv`) use LEB128; signed integers (`sv`) use zigzag + LEB128: `zz(x) = (x << 1) ^ (x >> 63)`. A *lane* is the length-prefixed integer lane of section 4 (`uv byte_len` + payload); its item count is never stored in the lane, the reader always knows it from context.
+The header is written before the first block and never rewritten. Everything known only at the end (the
+dictionaries and the block directory) follows the blocks and is written by `aura_writer_finish`. The
+smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 
-The header is written before the first block and is never rewritten, so a writer can stream. Everything that is only known at the end (string dictionaries, block directory) sits in the footer, written by `finish`.
+### 3.1 Prefix (16 bytes)
 
-### 2.1 Prefix and Header
-
-| Offset | Field | Type | Description |
+| Offset | Field | Type | Meaning |
 |---:|---|---|---|
-| 0 | magic | 4 B | `"AURA"` |
-| 4 | version | `u8` | `1` |
-| 5 | flags | `u8` | `0x01` = has child axis (`num_groups > 0`), `0x02` = has metadata |
+| 0 | magic | 4 bytes | `"AURA"` |
+| 4 | version | `u8` | `2` (`AURA_VERSION`) |
+| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here. |
 | 6 | `num_slots` | `u16` | `1 ..= 255` |
-| 8 | `header_len` | `u32` | Byte length of the header that follows the prefix |
-| 12 | `header_crc32` | `u32` | CRC-32 (zlib) of prefix bytes `0..12` followed by the `header_len` header bytes |
+| 8 | `header_len` | `u32` | Length of the header that follows |
+| 12 | `header_crc32` | `u32` | See 2.4 |
 
-The header, in order:
-- `block_target` (`uv`): maximum parent rows per block (default 65,536). No block holds more parent rows.
-- `num_groups` (`u8`, `0 ..= 8`), then per group: name (`uv` length `< 64` + bytes) and direction (`u8`, two's complement `i8`: `-1` descending, `+1` ascending, `0` unordered).
-- `ts_slot` (`u8`): slot index of the primary timestamp, `0xFF` if none.
-- `key_mode` (`u8`): `AURA_KEY_*`.
-- `meta_count` (`uv`, `<= 32`), then per entry: key (`uv` length `<= 4096` + bytes) and value (`uv` length `<= 2^26` + bytes).
-- `num_slots` slot descriptors (section 3).
+### 3.2 Header
 
-The header holds no string data: STR dictionaries live in the dictionary section (2.2).
+The header fields, in order:
 
-### 2.2 Dictionary Section
-
-`[dict_offset, index_offset)` holds one record per STR slot, in slot order, and nothing else (it is empty, `dict_offset == index_offset`, when the schema has no STR slot). A record:
-
-| Field | Type | Description |
+| Field | Type | Meaning |
 |---|---|---|
-| `count` | `uv` | Number of entries; dictionary ids are `0 .. count - 1` |
-| `total_bytes` | `uv` | Sum of the entry lengths |
-| `body_len` | `uv` | Byte length of `body` |
-| `body` | `body_len` B | Chunks (below) |
-| `rec_crc32` | `u32` | CRC-32 of the record from `count` through the end of `body` |
+| `block_target` | `uv` | Maximum parent rows per block, `1 ..= 2^24` (default 65536) |
+| `num_groups` | `u8` | `0 ..= 8` |
+| groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes), direction (`u8`, read as `int8`) |
+| `ts_slot` | `u8` | Time slot index, or `0xFF` for none |
+| `key_mode` | `u8` | `AURA_KEY_NONE` = 0, `AURA_KEY_GROUP_PRICE` = 1, `AURA_KEY_DIRECT` = 2 (section 7) |
+| `meta_count` | `uv` | `0 ..= 32` |
+| metadata | | `meta_count` times: key (`uv` length `0 ..= 4096`, then the bytes), value (`uv` length `0 ..= 2^26`, then the bytes) |
+| slots | | `num_slots` slot descriptors (3.3) |
 
-Entries are arbitrary byte strings (NUL bytes and the empty string included; UTF-8 by convention, not enforced), stored in id order, which is first-seen interning order. They are split into chunks of at most 65,536 entries; the writer also ends a chunk once its suffix bytes reach 1 MiB, so each chunk declares its size. A chunk:
+The header must be consumed exactly. Metadata keys and values are arbitrary bytes to the core. The
+reference reader keeps a key as a NUL-terminated string, so a key should not contain a NUL byte. Keys are
+not required to be unique. The header holds no string-dictionary data and no encoder profile.
 
-| Field | Type | Description |
+### 3.3 Slot descriptor
+
+| Field | Type | Meaning |
 |---|---|---|
-| `n` | `uv` | Entries in this chunk, `1 ..= 65536` |
-| `byte_mode` | `u8` | `0` = raw suffix bytes, `1` = suffix bytes as deltas (below) |
-| `prefix_len` | lane of `n` | `P[j]`: bytes entry `j` shares with entry `j - 1` |
-| `len_delta` | lane of `n` | `D[j] = len(j) - len(j - 1)` |
-| `suffix_bytes` | lane of `S` | Bytes `P[j] .. len(j) - 1` of every entry, entry after entry; `S = sum(len(j) - P[j])` |
+| `name` | `uv` length `1 ..= 63`, then the bytes | Column name |
+| `phys_kind` | `u8` | 1.1 |
+| `axis` | `u8` | `0` parent, `1` child |
+| `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
+| `slot_flags` | `u8` | 5.3 |
+| `pred_op` | `u8` | Predictor, `0 ..= 11` (5.1) |
+| `ref_a` | `u8` | Reference slot A, or `0xFF` |
+| `ref_b` | `u8` | Reference slot B, or `0xFF` |
+| `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
+| `ctx_slot` | `u8` | Context source slot, or `0xFF` |
+| `cond_slot` | `u8` | Condition slot for `OMIT_WHEN_ZERO`, or `0xFF` |
 
-Inside a chunk, entry `-1` is the empty string, so the first entry has `P[0] = 0` and `D[0] = len(0)`. Entry `j` is the first `P[j]` bytes of entry `j - 1` followed by its suffix bytes. With `byte_mode = 0`, suffix byte `q` of entry `j` is stored as its value (`0 ..= 255`). With `byte_mode = 1`, it is stored as `e_j[q] - (q < len(j - 1) ? e_{j-1}[q] : 0)`, so incrementing ids such as `ord_000123` cost about one constant item. The writer codes both byte lanes and keeps the smaller one. All three lanes use the integer lane codec of section 4 (no contexts, no sentinels).
+The `AuraSlot` struct also has `unit_domain`; it is a writer-side planning hint and is not stored.
 
-A reader rejects (`AURA_ERR_CORRUPT`) a record unless, at open:
-- `count <= 2^31 - 1`, `count <= 65536 * floor(body_len / 8)` (a chunk takes at least 8 bytes), and `count == 0` implies `total_bytes == 0` and `body_len == 0`;
-- `total_bytes + 8 * count <= 2^26 + 4096 * body_len`. This bounds the reader's memory for a record (a writer refuses, with `AURA_ERR_OVERFLOW`, a dictionary that breaks it; that needs a > 64 MiB dictionary compressing more than ~4000x);
+### 3.4 Schema rules (`validate_schema`)
 
-and, when the record is decoded:
-- `rec_crc32` matches. This CRC is checked whether or not `verify_crc` was requested at open, because the record is decoded lazily, at most once per open file;
-- every chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1`, every `len(j) >= 0`, `P[j] <= min(len(j - 1), len(j))`, the entry lengths never exceed `total_bytes` and add up to it exactly, every decoded byte is in `0 ..= 255`, and the chunks consume `body` exactly.
+The writer checks these rules when it is opened (`writer_init_common`) and again before it writes the
+header. The reader checks the same rules on the header it parsed and refuses the file
+(`AURA_ERR_CORRUPT`) if one fails. Slot `i` below is the slot being checked. `REF_OK(r)` means: `r` is
+not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES16`.
 
-The decoded dictionary is exposed in Arrow layout: `int64 offsets[count + 1]` (`offsets[0] = 0`) and the concatenated bytes.
+1. `1 <= num_slots <= 255`, `num_groups <= 8`.
+2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 11` or
+   `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x1F`.
+3. `ref_a`, `ref_b`, `ctx_slot` and `cond_slot` are each `0xFF` or less than `i`. A slot only refers to
+   earlier slots, so slots can be decoded in index order.
+4. `NULLABLE` is not allowed on a `LADDER` or `STATE` slot.
+5. A child slot requires `num_groups >= 1`. (Groups without child slots are allowed.)
+6. `key_mode <= 2`. The writer also requires `profile <= 2`. `1 <= block_target <= 2^24`.
+7. At most one slot has `SNAP_CLEAR`. That slot is on the parent axis, has kind `BOOL` or `INT64`, and
+   comes before the first child slot.
+8. `REF_OK(ref_a)` for `SIGNED_STEP`, `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` and `STATE`.
+   `REF_OK(ref_b)` for `CLAMP_HI`, `CLAMP_LO` and `PRODUCT`.
+9. `LADDER` and `STATE` slots are on the child axis, and `num_groups >= 1`.
+10. A `BYTES16` slot has `pred_op` `RAW` (or AUTO before planning).
+11. A `FLIP` slot has kind `BOOL`.
+12. If `ctx_mode` is not `NONE`, AUTO or `DEPTH8` and `ctx_slot != 0xFF`, then `REF_OK(ctx_slot)`.
+13. If `ctx_mode` is `DT_FLIP4` and `ref_a != 0xFF`, then `REF_OK(ref_a)`.
+14. An `OMIT_WHEN_ZERO` slot has `REF_OK(cond_slot)`, `pred_op` `RAW` or `DIFF` (or AUTO before
+    planning), and a kind other than `BYTES16`.
+15. If there is a time slot, it is a valid slot index, on the parent axis, of kind `INT64` or `FLOAT64`.
+16. At most one `LADDER` slot and at most 8 `STATE` slots (`MAX_STATE_COLS`). The `LADDER` and `STATE`
+    slots are contiguous: every slot between the first and the last of them is itself `LADDER` or
+    `STATE`. The book is replayed once, at the last of these slots (7.2), so a slot in between could not
+    read the values it would refer to.
 
-STR ids in blocks (`int32` per row) are validated against `count`: a row that is neither NULL nor omitted (`OMIT_WHEN_ZERO` with a zero or NULL condition) must hold an id in `[0, count)`; a NULL or omitted row carries a forward-filled (or `0`) value in `[0, max(count, 1))`. An all-NULL column has `count = 0`.
+A written file never contains the AUTO value `255` (5.4). The reader refuses a header in which any
+`pred_op` or `ctx_mode` is AUTO (`AURA_ERR_CORRUPT`).
 
-### 2.3 Block Directory
+`aura_writer_set_meta` applies the reader's metadata limits of 3.2 (key at most 4096 bytes, value at most
+2^26 bytes, at most 32 entries) and returns `AURA_ERR_ARGS` beyond them.
 
-`[index_offset, file_len - 32)`, one entry per block. Offsets and timestamps are delta-coded against the previous entry (both start at `0`):
+### 3.5 Block framing
 
-| Field | Type | Description |
+A block is the byte range `[offset, offset + byte_len)` given by its directory entry. Its content is
+defined in section 4. There is no separator or length inside the file around a block; the directory is
+the only index. The reference writer stores the blocks back to back, in order, from `16 + header_len` to
+`dict_offset`; the reference reader only requires each block to lie inside that range.
+
+### 3.6 Dictionary section
+
+`[dict_offset, index_offset)` holds one dictionary record for each `STR` slot, in slot order, and nothing
+else. It is empty when the schema has no `STR` slot. The record format is in section 8.
+
+### 3.7 Block directory
+
+`[index_offset, file_len - 32)` holds `num_blocks` entries. Offsets and minimum timestamps are delta-coded
+against the previous entry; both start from 0.
+
+| Field | Type | Meaning |
 |---|---|---|
-| `offset_delta` | `uv` | `offset(b) - offset(b - 1)`; `offset(-1) = 0` |
+| `offset_delta` | `uv` | `offset(b) - offset(b-1)`, with `offset(-1) = 0` |
 | `byte_len` | `uv` | Block length in bytes |
-| `parent_rows` | `uv` | `<= block_target` |
-| `child_rows` | `uv` | Only when `num_groups > 0` |
-| `min_ts_delta` | `sv` | `min_ts(b) - min_ts(b - 1)` (wrapping); `min_ts(-1) = 0` |
-| `ts_span` | `uv` | `max_ts(b) - min_ts(b)` |
+| `parent_rows` | `uv` | Parent rows in the block, `<= block_target` |
+| `child_rows` | `uv` | Child rows in the block; present only when `num_groups > 0` |
+| `min_ts_delta` | `sv` | `min_ts(b) - min_ts(b-1)` (wrapping), with `min_ts(-1) = 0` |
+| `ts_span` | `uv` | `max_ts(b) - min_ts(b)` (wrapping) |
 | `block_crc32` | `u32` | CRC-32 of the block bytes |
 
-Every block must lie in `[16 + header_len, dict_offset)`, and the entries must consume the directory exactly.
+With a time slot, `min_ts` and `max_ts` are the smallest and largest stored values of that slot in the
+block (a null row counts with its stored forward-filled value, 4.4). Without a time slot both are 0, and
+`aura_file_select_blocks` refuses a time bound (`AURA_ERR_ARGS`).
 
-### 2.4 Trailer (32 B)
+Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
+before it.
 
-| Offset from trailer | Field | Type | Description |
+### 3.8 Trailer (32 bytes)
+
+| Offset in trailer | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | `index_offset` | `u64` | Absolute offset of the block directory |
-| 8 | `dict_offset` | `u64` | Absolute offset of the dictionary section (= start of the footer) |
-| 16 | `num_blocks` | `u32` | Directory entries |
-| 20 | `footer_crc32` | `u32` | CRC-32 of `[dict_offset, file_len - 32)`: dictionary section then block directory |
-| 24 | reserved | `u32` | Must be `0` |
-| 28 | magic | 4 B | `"AIX1"` |
+| 8 | `dict_offset` | `u64` | Absolute offset of the dictionary section (start of the footer) |
+| 16 | `num_blocks` | `u32` | Number of directory entries |
+| 20 | `footer_crc32` | `u32` | See 2.4 |
+| 24 | reserved | `u32` | `0` |
+| 28 | magic | 4 bytes | `"AIX1"` |
 
-A reader requires `16 + header_len <= dict_offset <= index_offset <= file_len - 32`, so a file is at least 48 bytes. With CRC verification, `header_crc32` and `footer_crc32` are checked at open; block CRCs are checked when blocks are read.
+### 3.9 Worked example
+
+A file with one `INT64` slot `v` (`STEP`, no metadata, no time slot) and the rows 5, 6, 7 is 82 bytes:
+
+```text
+00  41 55 52 41 02 00 01 00 13 00 00 00 96 5f 88 2f   "AURA", version 2, flags 0, 1 slot, header_len 19, header CRC
+10  80 80 04                                          block_target = 65536
+13  00 ff 00 00                                       0 groups, ts_slot none, key_mode 0, 0 metadata entries
+17  01 76 00 00 00 00 01 ff ff 00 ff ff               slot "v": INT64, axis 0, scale 0, flags 0, STEP, refs none
+23  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
+                                                      lane of 3 bytes: L_CONST, special 0, sv(1)
+29  23 06 03 00 00 59 6f 9f 80                        directory: offset 35, len 6, 3 rows, min_ts 0, span 0
+                                                      (no time slot), block CRC
+32  29 00 00 00 00 00 00 00 29 00 00 00 00 00 00 00   trailer: index_offset 41, dict_offset 41
+42  01 00 00 00 12 60 1d 44 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
+```
 
 ---
 
-## 3. Slot Descriptor
+## 4. Block body
 
-Each slot in `0 .. num_slots - 1` (`num_slots <= 255`) is encoded in the Header:
+### 4.1 Notation
 
-| Field | Type | Description |
+- `P` = parent rows of the block, `C` = child rows; `n(i)` = `P` for a parent slot, `C` for a child slot.
+- `L` = the first slot with `pred_op == LADDER`, if any.
+- `ST[0..S-1]` = the first 8 slots with `pred_op == STATE`, in slot order; `S` is their number. They are
+  the *state columns*; `ST[0]` is the primary one.
+- `SN` = the slot with `SNAP_CLEAR`, if any.
+- A *lane* is an integer lane (section 6): `uv byte_len` followed by `byte_len` payload bytes. Its item
+  count is never stored; the reader always knows it from context.
+
+### 4.2 Layout
+
+The sections appear in exactly this order (`encode_block`, `decode_block`):
+
+```text
+block :=
+  uv P                                         (must equal the directory's parent_rows)
+  if P == 0: end of block                      (the reference writer never writes an empty block)
+  if num_groups > 0:
+      uv C                                     (must equal the directory's child_rows)
+      for g in 0 .. num_groups-1:
+          lane count[g][0..P)                  (P items, no contexts)
+      if S > 0:
+          book_seed                            (7.4)
+      if L exists and C > 0:
+          sv init_px[g] for g in 0 .. num_groups-1
+  if num_groups > 0 and L exists and S > 0 and key_mode == GROUP_PRICE and C > 0:
+      u8 ladder_mode                           (0 or 1, 7.5)
+  for each slot i in index order, skipping BYTES16 slots and slots with n(i) == 0:
+      if slot i has OMIT_WHEN_ZERO:
+          u8 omit_flags                        (4.5)
+      seed values of slot i                    (4.3)
+  for each slot i in index order:
+      payload of slot i                        (4.4)
+```
+
+The block must be consumed exactly. The group counts must be non-negative and add up to `C`.
+`init_px[g]` is the first price of group `g` in this block, or 0 if group `g` has no rows in the block;
+it is used by `LADDER` (7.5).
+
+### 4.3 Seeds
+
+| `pred_op` | Seed bytes |
+|---|---|
+| `STEP`, `SIGNED_STEP`, `DIFF_PREV` | `sv x[0]` |
+| `FLIP` | `u8 x[0]` (0 or 1) |
+| `GRID` | `sv x[0]`, then `sv x[1]` if `n(i) >= 2` |
+| others | none |
+
+`x[k]` is the stored value of row `k` of the slot inside the block, after null filling (4.4).
+
+### 4.4 Slot payloads and nulls
+
+| Slot | Payload |
+|---|---|
+| `BYTES16` | `uv byte_len`, then: `u8 has_null_lane` if the slot is `NULLABLE`; an integer lane of `n` 0/1 null flags if `has_null_lane == 1`; the `BYTES16` lane (6.5). The `uv byte_len` covers all of it. |
+| `L` (`LADDER`) | one lane of `n` ladder residuals, with contexts (7.5) |
+| `ST[k]` (`STATE`) | one lane of `n` items with 3 special codes, with contexts (7.3) |
+| `OMIT_WHEN_ZERO` | one lane of the present rows only, 1 special code (null), no contexts (4.5) |
+| any other slot | the null lane if the slot has one (below), then the value lane (5.1) |
+
+Each non-`BYTES16` slot thus has exactly one lane, or two when it has a null lane. A lane is present even
+when it has no items (it is then `L_EMPTY`). A reader that does not need a slot skips its lane(s) using
+the length prefixes.
+
+How nulls are stored depends on the predictor (`slot_null_lane`):
+
+- `NULLABLE` and `pred_op` one of `STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF_PREV`, `CLAMP_HI`,
+  `CLAMP_LO`, `PRODUCT` (and not `OMIT_WHEN_ZERO`): a separate *null lane* of `n` items, each 0 (valid) or
+  1 (null), comes right before the value lane. It has no contexts.
+- `RAW` and `DIFF` (not `OMIT_WHEN_ZERO`): nulls are in-band. The value lane is coded with one special
+  code (6.1); a row with special code 1 is null. The reference reader accepts the special code in any
+  `RAW` or `DIFF` lane and ignores it when the slot is not `NULLABLE`.
+- `OMIT_WHEN_ZERO`: in-band, special code 1 in the omit lane (4.5).
+- `BYTES16`: the null lane inside the payload, as above.
+- `LADDER` and `STATE` cannot be `NULLABLE`.
+
+Under a null, the stored value is defined so that the column is a well-defined reference and context for
+later slots: for a slot without `OMIT_WHEN_ZERO` it is the last non-null value earlier in the block, or 0
+if there is none (forward fill, `null_fill`). The predictor of the slot itself runs over these filled
+values. For an `OMIT_WHEN_ZERO` slot, a null row has stored value 0.
+
+### 4.5 `OMIT_WHEN_ZERO` and the omit flag byte
+
+An `OMIT_WHEN_ZERO` slot stores only the rows where its condition holds. Row `k` is *absent* when the
+condition slot `cond_slot` is null at row `k` or its stored value is 0; otherwise it is *present*.
+
+`omit_flags` is one byte per block for each such slot (with rows in the block):
+
+| Bit | Meaning |
+|---|---|
+| 0 | `SHIFT_M1` is active: present values are stored minus one. Allowed only if the slot has `SHIFT_M1`. |
+| 1 | Dense: this block breaks the omit rule, so the lane holds every row, not only the present ones. |
+
+Valid values are 0, 1 and 2. The writer sets bit 1 when some absent row has a non-zero value or is null
+(the rule is checked on the data of every block; `STR` slots never become dense, because ids on absent
+rows are ignored). It sets bit 0 when the slot has `SHIFT_M1`, the block is not dense, and every present
+non-null value is at least 1.
+
+The lane has one item per present row (every row when dense), in row order, coded with one special code.
+Item decoding, for each row `k` that the lane covers:
+
+- special code 1: the row is null, stored value 0;
+- else, with `pred_op == DIFF`: `x[k] = x_ref_a[k] + r` (bit 0 of `omit_flags` is then not applied);
+- else, with bit 0 set: `x[k] = r + 1`;
+- else: `x[k] = r`.
+
+Rows the lane does not cover have stored value 0 and are not null.
+
+---
+
+## 5. Predictors, contexts and slot flags
+
+### 5.1 Predictors (`pred_op`)
+
+`x[k]` is the stored value of row `k` of the slot within the block, `a[k]` and `b[k]` are those of `ref_a`
+and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals `r` in order; the
+*items* column gives their number for a slot with `n` rows.
+
+| Code | Name | Items | Residual (writer) | Reconstruction (reader) |
+|---:|---|---|---|---|
+| 0 | `RAW` | `n` | `r[k] = x[k]` | `x[k] = r[k]` |
+| 1 | `STEP` | `n-1` | `r[k-1] = x[k] - x[k-1]`, `k >= 1` | `x[0]` = seed; `x[k] = x[k-1] + r[k-1]` |
+| 2 | `GRID` | `n-2` | `r[k-2] = (x[k] - x[k-1]) - (x[k-1] - x[k-2])`, `k >= 2` | `x[0], x[1]` = seeds; `d = x[1] - x[0]`; for `k >= 2`: `d += r[k-2]`, `x[k] = x[k-1] + d` |
+| 3 | `SIGNED_STEP` | `n-1` | `t = x[k] - x[k-1]`; `r[k-1] = (a[k] != 0) ? -t : t` | `x[k] = x[k-1] + ((a[k] != 0) ? -r[k-1] : r[k-1])` |
+| 4 | `FLIP` | `n-1` | `r[k-1] = (x[k] != 0) XOR (x[k-1] != 0)` | `x[0]` = seed; `x[k] = x[k-1] XOR (r[k-1] AND 1)` |
+| 5 | `DIFF` | `n` | `r[k] = x[k] - a[k]` | `x[k] = a[k] + r[k]` |
+| 6 | `DIFF_PREV` | `n-1` | `r[k-1] = x[k] - a[k-1]`, `k >= 1` | `x[0]` = seed; `x[k] = a[k-1] + r[k-1]` |
+| 7 | `CLAMP_HI` | `n` | `r[k] = x[k] - max(a[k], b[k])` | `x[k] = max(a[k], b[k]) + r[k]` |
+| 8 | `CLAMP_LO` | `n` | `r[k] = min(a[k], b[k]) - x[k]` | `x[k] = min(a[k], b[k]) - r[k]` |
+| 9 | `PRODUCT` | `n` | `r[k] = x[k] - prod(a[k], b[k])` | `x[k] = prod(a[k], b[k]) + r[k]` |
+| 10 | `LADDER` | `n` | section 7.5 | section 7.5 |
+| 11 | `STATE` | `n` | section 7.3 | section 7.3 |
+
+Item counts are never negative: `n-1` and `n-2` mean `max(n-1, 0)` and `max(n-2, 0)`. `max` and `min`
+compare signed `int64` values. Seeded predictors restart at every block from the seeds of 4.3.
+
+`prod(a, b)` is `eval_product_pred(a, b, shift)` with `shift = scale(ref_a) + scale(ref_b) - scale(slot)`,
+using the stored `scale` bytes:
+
+1. Compute `p = a * b` exactly (128-bit).
+2. If `shift > 0`: if `shift > 19` the prediction is 0. Otherwise divide by `10^shift`, rounding half away
+   from zero: `p = (p >= 0) ? (p + h) / D : (p - h) / D` with `D = 10^shift`, `h = D / 2`, and `/`
+   truncating toward zero.
+3. If `shift < 0`: if `-shift > 19` the prediction is 0. Otherwise multiply by `10^-shift`; if that
+   overflows a signed 128-bit integer the prediction is 0.
+4. If `p < INT64_MIN / 2` or `p > INT64_MAX / 2` (C integer division), the prediction is 0. Otherwise it
+   is `p`.
+
+### 5.2 Context modes (`ctx_mode`)
+
+A context mode splits a lane's items into a small number of classes, and the lane coder may keep separate
+statistics per class (6.6). Contexts depend only on values the reader has already decoded, so they can
+always be rebuilt before the lane is decoded.
+
+The context of lane item `j` is computed from row `idx = j + seeded`, where `seeded` is 1 for `STEP`,
+`SIGNED_STEP`, `FLIP` and `DIFF_PREV`, 2 for `GRID` and 0 otherwise. `c[k]` is the stored value of
+`ctx_slot` at row `k` (after null filling). `build_slot_ctx` defines the modes:
+
+| Code | Name | Classes | Context of item `j` |
+|---:|---|---:|---|
+| 0 | `NONE` | 1 | 0 |
+| 1 | `ZERO2` | 2 | `idx > 0` ? `(c[idx] - c[idx-1]) != 0` : `c[0] != 0` |
+| 2 | `DT6` | 6 | `dt_class(idx > 0 ? c[idx] - c[idx-1] : 0)` |
+| 3 | `DT_FLIP4` | 4 | `2 * (idx > 0 and c[idx] == c[idx-1]) + (idx > 0 and ((a[idx] != 0) XOR (a[idx-1] != 0)))`, with `a` = `ref_a` |
+| 4 | `SIGN3` | 3 | `c[idx] < 0` -> 0, `c[idx] == 0` -> 1, `c[idx] > 0` -> 2 |
+| 5 | `DEPTH8` | 8 | child slots only: `4 * snap(m) + depth_bucket(q)` for child row `j` (see below) |
+| 6 | `PRICE_PATH5` | 5 | price path code of row `idx` (see below) |
+
+`dt_class(d)`: 0 if `d == 0`; 1 if `d == 1`; 2 if `2 <= d <= 3`; 3 if `4 <= d <= 15`; 4 if
+`16 <= d <= 127`; 5 otherwise (including negative `d`). Differences wrap.
+
+`DEPTH8`: walk the child rows of the block in order; child row number `j` belongs to message `m`, group
+`g`, and is the `q`-th row (from 0) of that group in that message. `snap(m)` is 1 when the `SNAP_CLEAR`
+slot exists and its value at row `m` is non-zero, else 0. `depth_bucket(q)` is 0 for `q == 0`, 1 for
+`1..2`, 2 for `3..7`, 3 for `q >= 8`. Unlike the other modes, `DEPTH8` uses child row `j` itself for lane
+item `j` (no `seeded` shift). On a parent slot `DEPTH8` gives one class.
+
+`PRICE_PATH5`: over the rows of the block, the code of row 0 is 4. Keep `last`, starting at 4. For row
+`k >= 1`: if `c[k] > c[k-1]`, set `last = 0` and the code is 0; if `c[k] < c[k-1]`, set `last = 2` and the
+code is 2; otherwise the code is `last + 1` if `last < 4`, else 4. So the codes mean up, flat after up,
+down, flat after down, and no move yet (`td_step`).
+
+A lane gets one class (no contexts) when its mode needs `ctx_slot` and `ctx_slot == 0xFF`, when
+`DT_FLIP4` has `ref_a == 0xFF`, or when the lane has no items. Group-count lanes, null lanes, omit lanes,
+book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
+
+### 5.3 Slot flags (`slot_flags`)
+
+| Bit | Name | Effect |
 |---|---|---|
-| `name` | `uv` + UTF-8 | Column name (`1 ..= 63` bytes) |
-| `phys_kind` | `u8` | `0=INT64`, `1=FLOAT64`, `2=BOOL`, `3=BYTES16`, `4=STR` (an `int32` dictionary id per row; the dictionary is the slot's record in the dictionary section, 2.2) |
-| `axis` | `u8` | `0=Parent`, `1=Child` |
-| `scale` | `u8` | Decimal scale $k \in [0, 18]$ ($10^{-k}$), or `255` for raw IEEE-754 bits |
-| `slot_flags` | `u8` | `0x01=UNSIGNED`, `0x02=NULLABLE`, `0x04=OMIT_WHEN_ZERO`, `0x08=SHIFT_M1`, `0x10=SNAP_CLEAR` |
-| `pred_op` | `u8` | Causal predictor opcode (`0..11`, below) |
-| `ref_a` | `u8` | Reference slot A (`0xFF` if none; must be `< slot_idx`) |
-| `ref_b` | `u8` | Reference slot B (`0xFF` if none; must be `< slot_idx`) |
-| `ctx_mode` | `u8` | Structural context rule (`0..6`, below) |
-| `ctx_slot` | `u8` | Context source slot (`0xFF` if none; must be `< slot_idx`) |
-| `cond_slot` | `u8` | Condition slot for `OMIT_WHEN_ZERO` (`0xFF` if none; must be `< slot_idx`) |
+| `0x01` | `AURA_SF_UNSIGNED` | A hint that values are non-negative. The core does not use it for coding (lanes decide signedness from the data, `CF_UNSIGNED`). |
+| `0x02` | `AURA_SF_NULLABLE` | The slot may hold nulls (4.4). Without it, the writer refuses null rows. |
+| `0x04` | `AURA_SF_OMIT_WHEN_ZERO` | Store only rows whose condition slot is non-zero and not null (4.5). |
+| `0x08` | `AURA_SF_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
+| `0x10` | `AURA_SF_SNAP_CLEAR` | Marks the snapshot slot: a non-zero value starts a book snapshot (7.6) and feeds `DEPTH8`. |
 
-### 3.1 Predictor Opcodes (`pred_op`)
+### 5.4 AUTO planning
 
-All arithmetic uses 64-bit two's-complement wrapping (`wdiff(a, b) = (int64_t)((uint64_t)a - (uint64_t)b)`), guaranteeing lossless `int64 -> int64` invertibility on dirty inputs.
+`pred_op == 255` (`AURA_OP_AUTO`) and `ctx_mode == 255` (`AURA_CTX_AUTO`) are requests to the writer. The
+writer resolves them once, with `aura_plan_auto`, when it codes the first block, on a sample taken from the
+first rows (at most 4096 parent rows and their child rows). With no rows at all, AUTO becomes `RAW` and
+`NONE` at `aura_writer_finish`. The writer stores the resolved plan in the header, so the file holds only
+concrete values and a reader never plans anything. Planning may also set `ref_a`, `ref_b`, `ctx_slot`, `cond_slot`, the flags
+`OMIT_WHEN_ZERO` and `SHIFT_M1`, `key_mode`, and the time slot (when it was left as `AURA_TS_AUTO`).
 
-| Code | Name | Definition | Seeded? |
-|---:|---|---|---|
-| `0` | `RAW` | $r_i = x_i$ | No |
-| `1` | `STEP` | $r_i = x_i - x_{i-1}$ | Row 0 |
-| `2` | `GRID` | $r_i = x_i - 2x_{i-1} + x_{i-2}$ | Rows 0, 1 |
-| `3` | `SIGNED_STEP` | $r_i = (x_i - x_{i-1}) \cdot (1 - 2s_i)$ where $s_i = (\text{ref\_a}_i \ne 0)$ | Row 0 |
-| `4` | `FLIP` | $r_i = x_i \oplus x_{i-1}$ (`BOOL` $0/1$) | Row 0 |
-| `5` | `DIFF` | $r_i = x_i - \text{ref\_a}_i$ | No |
-| `6` | `DIFF_PREV` | $r_i = x_i - \text{ref\_a}_{i-1}$ ($i \ge 1$) | Row 0 |
-| `7` | `CLAMP_HI` | $r_i = x_i - \max(\text{ref\_a}_i, \text{ref\_b}_i)$ | No |
-| `8` | `CLAMP_LO` | $r_i = \min(\text{ref\_a}_i, \text{ref\_b}_i) - x_i$ | No |
-| `9` | `PRODUCT` | $r_i = x_i - \text{round}(\text{ref\_a}_i \cdot \text{ref\_b}_i / 10^{\Delta s})$ | No |
-| `10` | `LADDER` | Group-ordered child price steps anchored to live BBO (if `STATE` active) or previous lead price; intra-group steps coded as $\text{dir}_g \cdot (p_k - p_{k-1}) - 1$ | Per-group lead |
-| `11` | `STATE` | Transition against `HT[key -> (curr, prev)]`: `0`=wipe (`x=0`), `1`=undo (`x=prev`), `2`=same (`x=curr`), `3+zz(x-curr)`=delta | Block `HT` seed |
-
-### 3.2 Structural Context Modes (`ctx_mode`)
-
-Contexts depend strictly on already-decoded parent/structural lanes, keeping entropy decoding 100% decoupled from stateful replay:
-- `0` (`NONE`): 1 context.
-- `1` (`ZERO2`): 2 contexts (`ctx_slot` step/residual `== 0` vs `!= 0`).
-- `2` (`DT6`): 6 contexts from `dt = ctx_slot[i] - ctx_slot[i-1]`: `{0}`, `{1}`, `{2..3}`, `{4..15}`, `{16..127}`, `{other}`.
-- `3` (`DT_FLIP4`): 4 contexts: `2 * (dt == 0) + (ref_a[i] ^ ref_a[i-1])`.
-- `4` (`SIGN3`): 3 contexts: `ctx_slot` residual `< 0`, `== 0`, `> 0`.
-- `5` (`DEPTH8`): 8 child contexts: `4 * is_snapshot + depth_bucket(rank_in_group)` (`0`, `1..2`, `3..7`, `8+`).
-- `6` (`PRICE_PATH5`): 5 contexts from price-path direction (`up`, `zero_up`, `down`, `zero_down`, `init`).
+The planner scores candidate predictors on a sample by an order-0 cost estimate (`score_residuals`) and
+uses column-name hints (`infer_domain`: words such as `ts`, `price`, `qty`, `seq`, `count`). These
+heuristics are writer behaviour, not part of the format; any plan that satisfies 3.4 is valid.
 
 ---
 
-## 4. Block & Lane Encoding
+## 6. Lane encodings
 
-Each block stores:
-1. `parent_rows (uv)`, plus for 2-axis schemas `child_rows (uv)`, per-group count lanes `counts[g][0..M)`, and optional `HT` resting state seed (`K_seed` sorted keys + initial value lanes per `OP_STATE` slot).
-2. Scalar row-0 (and row-1 for `GRID`) seeds for seeded Axis-0 slots.
-3. One length-prefixed lane (`uv byte_len` + payload) per slot.
+### 6.1 Integer lane framing and special codes
 
-### Lane Payload Modes
-- `0` (`L_EMPTY`): 0 items.
-- `1` (`L_CONST`): `sv value` (all items equal `value`; `0` for `GRID` constant-step timestamps or exact `PRODUCT` columns).
-- `2` (`L_SPARSE`): `u8 nctx`, `sv default[nctx]`, `uv n_exc`, delta-coded exception indices + `sv` values.
-- `3` (`L_BYTES16`): Fixed 16-byte items (`mode 0` raw `16*n` bytes; `mode 1` 16B constant bitmask + 16B template + packed variable bits).
-- `4` (`L_PACK64`): 64-value bit-packed mini-blocks (`sv min_val`, `uv gcd`, 1 width byte per 64 items + packed bits) for high-entropy numeric lanes.
-- `5` (`L_CDE`): Dictionary + Escape + Copy + `VPSHUFB` 32-way ANS:
-  - Per-lane flags: `CF_UNSIGNED`, `CF_SENTINEL` (reserves `n_special` codes `0..S_sp-1` before `unzz`/GCD/$10^e$), `CF_DECIMAL` ($10^e$ factor), `CF_SUB2` (2 sub-MSB mantissa bits in escape class), `CF_COPY` (recent distance copies).
-  - Symbol stream uses **`CODER_SHUF32`** (`<= 15` hot symbols + `1` cold escape symbol decoded via register `VPSHUFB` binary/parallel lookup + `VPERMD` branchless renormalization) with automatic fallback to `CODER_IL32` when `nctx * S > 16` and multi-context tables apply.
+An integer lane (`enc_lane_int`, `dec_lane_int_ex`) is:
+
+```text
+uv byte_len
+payload (byte_len bytes): u8 mode, then the mode's body
+```
+
+The body must use the payload exactly. A lane decodes to `n` items. Each item is either a normal `int64`
+value or, when the lane is allowed `n_spec` special codes, one of the specials `1 .. n_spec` (with value
+0). Which slots allow specials, and how many, is fixed by the context of the lane (sections 4 and 7). The
+mode is chosen by the writer; a reader must accept every mode the context allows.
+
+| Mode | Name | Body |
+|---:|---|---|
+| 0 | `L_EMPTY` | empty; only valid when `n == 0` (and `n == 0` requires this mode) |
+| 1 | `L_CONST` | `u8 sp`; if `sp == 0`, `sv v`. All `n` items are the value `v` (`sp == 0`) or the special `sp` (`1 <= sp <= n_spec`) |
+| 2 | `L_SPARSE` | 6.2 |
+| 3 | `L_BYTES16` | only in `BYTES16` payloads, 6.5 |
+| 4 | `L_PACK64` | reserved: never written, refused by the reader |
+| 5 | `L_CDE` | 6.3 |
+
+### 6.2 `L_SPARSE`
+
+```text
+u8 nc                    1 ..= 8
+sv default[nc]
+uv n_exc                 <= n
+n_exc times: uv gap, sv value
+```
+
+Every item starts as `default[ctx[i]]` (or `default[0]` when `nc == 1`; when `nc > 1` the lane must have
+contexts and every `ctx[i] < nc`). Exceptions follow in increasing row order: exception `e` is at row
+`prev + 1 + gap` (with `prev = -1` before the first), which must be `< n`, and replaces that item with
+`value`. `L_SPARSE` carries no special codes. The writer uses it when fewer than 1 in 64 items differ from
+the most common value of their context, with `nc` equal to the lane's context count when that is 2..8.
+
+### 6.3 `L_CDE` (dictionary, escape, copy)
+
+```text
+u8  cflags
+u8  nsp                  only if cflags & CF_SENTINEL; 1 ..= n_spec
+uv  g                    1 ..= 2^63 - 1, common divisor
+uv  K                    dictionary entries, <= 256 (the writer uses <= 128)
+K x (uv if CF_UNSIGNED else sv) dict_value
+uv  E                    escape classes, <= 512
+E x u16 class
+u8  coder                6.4
+coder body
+uv  raw_len              must equal the bytes left in the lane
+raw_len bytes            escape bit stream (2.3)
+```
+
+`cflags`:
+
+| Bit | Name | Meaning |
+|---|---|---|
+| `0x01` | `CF_UNSIGNED` | Dictionary values are `uv`; escape classes must have sign bit 0; values are reconstructed as unsigned. |
+| `0x02` | `CF_SENTINEL` | `nsp` special codes occupy the first symbols. |
+| `0x04` | `CF_DECIMAL` | Informational: the writer stripped trailing decimal zeros into escape classes. The reader does not consult it (the exponent is always read from the class). |
+| `0x08` | `CF_SUB2` | Informational: classes carry two mantissa bits. The reference writer always sets it; the reader does not consult it. |
+| `0x10` | `CF_COPY` | Eight copy symbols follow the special codes. |
+
+Symbols `0 .. S_tot - 1`, with `S_pre = nsp + (CF_COPY ? 8 : 0)` and `S_tot = S_pre + K + E`
+(`1 <= S_tot <= 1024`, `CDE_SMAX`), mean:
+
+| Symbol `s` | Item `i` |
+|---|---|
+| `s < nsp` | special code `s + 1` |
+| `nsp <= s < S_pre` | copy: the same value as item `i - d`, `d = s - nsp + 1` (`1..8`, `d <= i` required) |
+| `S_pre <= s < S_pre + K` | normal value `dict_value[s - S_pre] * g` (wrapping) |
+| `S_pre + K <= s` | escape with class `class[s - S_pre - K]` |
+
+An escape class (`cde_class`, `cde_unclass`) is a `u16`:
+
+| Bits | Field |
+|---|---|
+| 0..6 | `bl`, bit length `0 ..= 64` |
+| 7 | sign (0 positive, 1 negative) |
+| 8..9 | `mant`, the two bits below the leading 1 |
+| 10..14 | `e`, decimal exponent `0 ..= 18` |
+| 15 | unused, written as 0 |
+
+To decode an escape, read `nb = max(bl - 3, 0)` bits `raw` from the escape bit stream (items in order)
+and form `u`: 0 if `bl == 0`; 1 if `bl == 1`; `2 | mant` if `bl == 2`; `((4 | mant) << nb) | raw` if
+`bl >= 3`. The magnitude is `m = (u * 10^e * g) mod 2^64`. The value is `m` reinterpreted as `int64` when
+`CF_UNSIGNED` is set, otherwise `m` or `-m` (wrapping) by the sign bit. A class with `bl > 64`, `e > 18`,
+or a sign bit under `CF_UNSIGNED` is invalid. After all items, `ceil(bits_read / 8)` must equal `raw_len`.
+
+Writer side (for reference): `g` is the GCD of the absolute normal values (1 if any is `INT64_MIN` or
+there are none); dictionary values and escapes code `x / g`. Dictionary entries are ordered by descending
+frequency. With `CF_DECIMAL` the writer divides an escape's `u` by 10 while it is a multiple of 10 (at
+most 18 times) and records the count in `e`. `CF_COPY` is considered only for lanes without specials, at
+least 128 items, and profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent
+earlier equal value, if within 8.
+
+### 6.4 Symbol coders
+
+The `coder` byte selects how the `n` symbols are stored:
+
+| Value | Name | Body |
+|---:|---|---|
+| 0 | `CODER_SHUF32` | hot/cold split, below |
+| 1 | `CODER_IL32` | one interleaved rANS stream over `S_tot` symbols (6.6), with the lane's contexts; requires `S_tot <= 256` |
+| 2 | `CODER_STATIC` | one byte-wise rANS stream over `S_tot` symbols (6.7), no contexts |
+| 3 | (single symbol) | no body; valid only when `S_tot == 1`: every symbol is 0 |
+
+`CODER_SHUF32` body:
+
+```text
+u8  H                    1 ..= 15, H < S_tot
+IL32 stream over H + 1 symbols, with the lane's contexts (6.6)
+uv  ncold                <= n
+if ncold > 0:
+    u8 cold_coder        3 (only if S_tot - H == 1), 1 (IL32, no contexts) or 2 (static)
+    cold stream of ncold symbols over S_tot - H symbols
+```
+
+In the hot stream, symbol `H` means "cold". The cold stream lists, in item order, `s - H` for every item
+whose symbol `s >= H`. The number of hot symbols equal to `H` must be exactly `ncold`.
+
+The reference writer uses `CODER_SHUF32` when `n >= 64`, `S_tot > 16`, the lane has at most 4 contexts,
+and at most a quarter of the items fall outside the `H` hottest symbols (`H = 15` with one context, 3 with
+2..4 contexts). Its hot stream always uses table log 11 (`SHUF_TL`). It uses `CODER_IL32` when
+`n >= 64`, `S_tot <= 256` and the lane has at most 64 contexts, and `CODER_STATIC` otherwise. These
+choices are not part of the format.
+
+### 6.5 `L_BYTES16`
+
+Inside a `BYTES16` payload (4.4), after the optional null lane, the values are coded as (`enc_lane_bytes16`,
+`dec_lane_bytes16`):
+
+```text
+u8 tag                   0 (L_EMPTY, only for n == 0) or 3 (L_BYTES16, only for n > 0)
+u8 mode                  0 = raw, 1 = masked
+mode 0: 16 * n bytes, the values in row order
+mode 1: u64 mask_lo, u64 mask_hi, u64 tmpl_lo, u64 tmpl_hi,
+        then ceil(n * F / 8) bytes of packed bits, F = popcount(~mask_lo) + popcount(~mask_hi)
+```
+
+A 16-byte value is read as two little-endian words: `lo` = bytes 0..7, `hi` = bytes 8..15. In mode 1 a
+set mask bit means that bit is the same in every row; `tmpl` holds those bits (and zeros elsewhere). For
+each row, in order, the bit stream (2.3) holds `popcount(~mask_lo)` bits for `lo`, then
+`popcount(~mask_hi)` bits for `hi`; they are deposited into the clear mask positions from the lowest bit
+position upward (as `_pdep_u64`) and ORed with `tmpl`. The `BYTES16` payload must be consumed exactly.
+
+The writer picks mode 0 when fewer than 6 bits are shared or the masked form would not be smaller.
+
+### 6.6 `CODER_IL32`: 32-way interleaved rANS
+
+Used by `enc_rans_il32` and `dec_rans_il32`. Parameters: alphabet size `S` (`1..256`), context count
+`nct` (the lane's context count if it has more than one, else 1; at most 64).
+
+Stream layout:
+
+```text
+u8  tl                    table log, 9 ..= 12; total frequency T = 2^tl
+nct frequency tables      one per context c = 0 .. nct-1 (format below), each summing to T or unused
+32 x u32 X[0..31]         final encoder states
+4 x uv nw[0..3]           word counts of the four word streams
+4 word streams            stream q: nw[q] little-endian u16 words
+```
+
+Frequency table (`write_freq_table`, `read_freq_table`), for `S` symbols:
+
+| First byte | Meaning | Rest |
+|---:|---|---|
+| 0 | context unused | nothing; all frequencies 0 |
+| 1 | dense | `S` times `uv f[s]` (each `<= T`) |
+| 2 | sparse | `uv nz` (`1 ..= S`), then `nz` times `uv gap`, `uv f` (`1 <= f <= T`); symbol = previous symbol + 1 + gap, starting from -1, `< S` |
+
+A used table's frequencies must sum to exactly `T`. Cumulative frequencies are `C[s] = f[0] + ... + f[s-1]`.
+Every context that occurs in the lane must have a used table; context 0 must be used when `n` is not a
+multiple of 32.
+
+Decoding: let `n2 = ceil(n / 32) * 32`. Items `n .. n2-1` are padding: they use context 0 and their
+symbols are discarded. State `k` (0..31) handles rows `k, k + 32, k + 64, ...`, and draws its words from
+stream `k / 8` (integer division). Process rows in groups of 32, and inside a group states `k = 0..31` in
+order:
+
+```text
+for base in 0, 32, 64, ... < n2:
+    for k in 0 .. 31:
+        row  = base + k
+        c    = (nct > 1 and row < n) ? ctx[row] : 0
+        slot = X[k] & (T - 1)
+        s    = the symbol with C_c[s] <= slot < C_c[s] + f_c[s]
+        X[k] = f_c[s] * (X[k] >> tl) + slot - C_c[s]
+        if X[k] < 2^16:
+            X[k] = (X[k] << 16) | next u16 word of stream k / 8
+        symbol[row] = s
+```
+
+At the end every word stream must be consumed exactly and every `X[k]` must equal `2^16`.
+
+Encoding (for reference): states start at `2^16`; rows are encoded from `n2 - 1` down to 0, padding rows
+with the most frequent symbol of context 0. Before encoding symbol `s` with frequency `f` into state
+`x`: if `x >= f << (32 - tl)`, emit the low 16 bits of `x` to the front of stream `k / 8` and shift `x`
+right by 16. Then `x = ((x / f) << tl) + (x % f) + C[s]`. Frequencies are counts scaled to `T` by
+`quantize_freqs` (every symbol that occurs gets at least 1).
+
+### 6.7 `CODER_STATIC`: byte-wise rANS
+
+Used by `enc_rans_static` and `dec_rans_static`, for `S <= 1024` symbols and no contexts:
+
+```text
+frequency table          as in 6.6, with T = 2^15 (STATIC_L = 15); must be used (not 0)
+uv  blen                 >= 4
+blen bytes:              u32 initial state x, then renormalisation bytes
+```
+
+Decoding:
+
+```text
+x = first 4 bytes (little-endian); p = 4
+repeat n times:
+    slot = x & 0x7FFF
+    s    = the symbol with C[s] <= slot < C[s] + f[s]
+    x    = f[s] * (x >> 15) + slot - C[s]
+    while x < 2^23: x = (x << 8) | byte[p]; p += 1
+    output s
+```
+
+At the end `p` must equal `blen` and `x` must equal `2^23`. (Encoder: state starts at `2^23`; symbols are
+encoded from last to first; before each one, while `x >= f << 16`, emit the low byte of `x` to the front
+and shift right by 8; then `x = ((x / f) << 15) + (x % f) + C[s]`; finally the state is prepended as
+4 bytes.)
+
+---
+
+## 7. Order-book state
+
+### 7.1 The book (`BookHT`)
+
+Slots with `STATE` (and `LADDER`) are decoded by replaying a keyed state table, the *book*. It maps a key
+`(group, key)` to an entry with, for each state column `sc = 0 .. S-1`, a current value `curr[sc]` and a
+previous value `prev[sc]`. An entry that has never been touched has all values 0. An entry *rests* while
+`curr[0] > 0` (the primary state column). The book exists per block: it starts empty, is filled from the
+block's seed (7.4), and is updated message by message.
+
+`key_mode` decides the key:
+
+| `key_mode` | Key of child row | Groups in the key space |
+|---|---|---|
+| `AURA_KEY_GROUP_PRICE` (1) | `(g, v)`: the row's group `g` and value `v` of slot `ref_a` of `ST[0]` | one key space per group |
+| `AURA_KEY_DIRECT` (2) or `AURA_KEY_NONE` (0) | `(0, v)` | all groups share one key space |
+
+All state columns use the key slot of `ST[0]`; the `ref_a` of the other `STATE` slots is not used for
+keying. Under `AURA_KEY_GROUP_PRICE`, groups 0 and 1 are the two sides of a book: group 0 is the bid
+side (best = highest resting key), group 1 the ask side (best = lowest resting key). Only these two
+groups have a best price and the 256-tick window below.
+
+### 7.2 Replay order
+
+For each block, after the lanes of `L` and all `ST[k]` are decoded, the replay walks the messages
+`m = 0 .. P-1`:
+
+1. If `SN` exists and its value at `m` is non-zero, the message is a snapshot (7.6): advance the snapshot
+   generation.
+2. For each group `g = 0 .. num_groups-1` with `count[g][m] > 0`:
+   1. If `L` exists, rebuild the prices of this group's rows (7.5), using the book as it is now.
+   2. If `S > 0`, apply the state transitions of this group's rows, in row order (7.3).
+3. If the message is a snapshot and `S > 0`, remove the stale levels (7.6).
+
+The book a later group or message sees includes every earlier update. The writer predicts from the true
+values, so a reader must finish this replay before it uses the values of `L` or `ST[k]` as references or
+contexts. The reference reader runs the replay when it reaches the last of these slots; rule 16 of 3.4
+guarantees that no other slot sits between them.
+
+All `STATE` slots share the book's entries (an entry is created, emptied and evicted for all of them
+together), so decoding any one of them requires decoding all of them, and with `KEY_GROUP_PRICE` the
+`LADDER` slot as well (`compute_deps_masks`).
+
+### 7.3 `STATE` transitions
+
+The `STATE` lane of `ST[sc]` has 3 special codes. For a child row with key entry `e`, true value `v`,
+`cur = e.curr[sc]` and `prv = e.prev[sc]`, the writer emits:
+
+| Case (checked in this order) | Item | Book update |
+|---|---|---|
+| `v == 0` | special 1, wipe | `prev = cur`, `curr = 0` |
+| `v == cur` | special 3, same | none |
+| `prv != 0` and `v == prv` | special 2, undo | `prev = cur`, `curr = v` |
+| otherwise | normal value `v - cur` (delta) | `prev = cur`, `curr = v` |
+
+The reader reconstructs `v` as 0 (special 1), `prv` (special 2), `cur` (special 3) or `cur + r` (normal
+`r`), and updates the entry the same way: for every item except special 3, `prev = cur` and `curr = v`.
+All state columns of a row are updated before the next row. A row whose entry is touched during a
+snapshot message is marked with the current snapshot generation.
+
+### 7.4 Block seed
+
+At the start of each block that has state columns, the writer stores the resting entries of its book
+(`bht_write_seed`); the reader starts from an empty book and loads them (`bht_read_seed`). Their `prev`
+values start at 0. Only resting entries are stored, so a block decodes without any earlier block.
+
+```text
+for g in 0 .. G-1         (G = num_groups if key_mode == GROUP_PRICE, else 1)
+    uv cnt                 resting entries of group g, <= 2^24
+    if cnt > 0:
+        sv key[0]
+        lane gap[0 .. cnt-2]       (cnt - 1 items; L_EMPTY when cnt == 1)
+        for sc in 0 .. S-1:
+            lane curr_sc[0 .. cnt-1]
+```
+
+`key[j] = key[j-1] + gap[j-1] + 1` (wrapping). The writer sorts the keys in ascending signed order, so
+the gaps are non-negative. Entry `j` gets `curr[sc] = curr_sc[j]`. These lanes have no contexts and no
+special codes.
+
+### 7.5 `LADDER` prices
+
+`LADDER` codes the price (key) column of a book. For group `g`, let `dir = group direction`, and if that
+is 0, `dir = -1` for group 0 when `num_groups >= 2`, else `+1`. A negative `dir` means prices fall along
+the group's rows (bids), a positive one that they rise (asks). Each block keeps a *lead price* per group,
+unset at the start of every block.
+
+For message `m` and group `g` with rows `p[0..cnt-1]` and residuals `r[0..cnt-1]`:
+
+First row:
+
+- If `S > 0`, `key_mode == GROUP_PRICE`, `g < 2` and side `g` has a resting level, with `B` = the best
+  price of side `g` in the book before this group's updates: `r[0] = B - p[0]` for `g == 0`,
+  `r[0] = p[0] - B` for `g == 1`.
+- Else, if the lead price `Q` of group `g` is set: `r[0] = Q - p[0]` if `dir < 0`, else `p[0] - Q`.
+- Else: `r[0] = p[0] - init_px[g]` (from the block header, 4.2).
+
+Then the lead price of group `g` becomes `p[0]`.
+
+Later rows `k >= 1` depend on `ladder_mode` (one byte per block, present only under the condition in 4.2;
+otherwise mode 0):
+
+- Mode 0 (gap): `r[k] = (p[k-1] - p[k]) - 1` if `dir < 0`, else `(p[k] - p[k-1]) - 1`.
+- Mode 1 (walk): `r[k] = gap_residual - (next_gap(g, p[k-1]) - 1)`, where `gap_residual` is the mode 0
+  residual. For `g >= 2`, `next_gap` is 1, so mode 1 equals mode 0.
+
+The reader inverts this: `p[k] = p[k-1] - (r[k] + G)` if `dir < 0`, else `p[k-1] + (r[k] + G)`, with
+`G = 1` in mode 0 and `G = next_gap(g, p[k-1])` in mode 1. All arithmetic wraps.
+
+`next_gap(g, p)` (`bht_next_gap`) is the distance from price `p`, moving away from the best price, to the
+next resting level of side `g` inside the 256-tick window, or 1 if there is none. It uses the book before
+this group's updates in this message:
+
+1. If side `g` has no resting level, return 1.
+2. Let `B` be the best price and `d = B - p` for `g == 0` or `d = p - B` for `g == 1`, computed exactly
+   and saturated to the `int64` range. If `d >= 255` or `d < -2^40`, return 1.
+3. Let `D` be the smallest `delta` with `max(0, d + 1) <= delta <= 255` such that a level rests at
+   `B - delta` (`g == 0`) or `B + delta` (`g == 1`), wrapping. If there is one, return `D - d`; otherwise
+   return 1.
+
+So a message that lists the levels already resting, in book order, gets residual 0 for each of them in
+mode 1. The writer computes both residual sets and keeps the cheaper one by an estimate; that choice is
+not part of the format.
+
+The reference implementation tracks the best price and the window with a 256-bit occupancy bitmap per
+side (`bbo_bits`, `bht_update_bbo`, `bht_rebuild_side_bbo`). The bitmap always equals the set of resting
+levels within 0..255 ticks of the best price, so the definition above is exact; an independent reader may
+compute it any way it likes.
+
+### 7.6 Snapshots (`SNAP_CLEAR`)
+
+A message whose `SNAP_CLEAR` slot value is non-zero replaces the book. After all of its rows are applied
+(7.2, step 3), every entry that rests and was not touched by a row of this message, in any group, is
+cleared: for every state column, `prev = curr` and `curr = 0`. This happens also in blocks with no child
+rows, so an empty snapshot message empties the book. Entries that do not rest (`curr[0] <= 0`) are left
+as they are.
+
+### 7.7 Depth view
+
+`aura_file_read_depth` derives a per-message view from the replay; it is not stored in the file. It needs
+a `LADDER` slot, a `STATE` slot and `key_mode == GROUP_PRICE`. After each parent message (including its
+snapshot clearing), for `depth` in `1..64`, it outputs the `depth` best resting levels of group 0 (highest
+prices first) and of group 1 (lowest prices first): price = key, quantity = `curr[0]` of `ST[0]`.
+Missing levels are price `INT64_MIN` and quantity 0, or NaN and 0.0 when floats are requested; float
+output divides prices by `10^scale` of `L` and quantities by `10^scale` of `ST[0]`.
+
+---
+
+## 8. String dictionaries
+
+### 8.1 Interning
+
+Each `STR` slot has its own dictionary of byte strings. Strings are arbitrary bytes (NUL bytes and the
+empty string included; UTF-8 by convention, not checked). The writer assigns ids densely in first-seen
+order (`aura_writer_intern`): an equal string gets its existing id. At most `INT32_MAX` entries. Rows store
+the id as an integer in the slot's lanes.
+
+On every row that is neither null nor absent (`OMIT_WHEN_ZERO` with a null or zero condition) the id must
+be in `[0, count)`. A null or absent row stores a filled value (4.4) that must be in `[0, max(count, 1))`.
+Both writer and reader check this. A slot whose rows are all null can have `count = 0`.
+
+### 8.2 Record format
+
+One record per `STR` slot, in slot order, in the dictionary section (3.6):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `count` | `uv` | Entries; ids are `0 .. count-1` |
+| `total_bytes` | `uv` | Sum of the entry lengths |
+| `body_len` | `uv` | Length of `body` |
+| `body` | `body_len` bytes | Chunks (8.3) |
+| `rec_crc32` | `u32` | CRC-32 of the record from `count` through the end of `body` |
+
+### 8.3 Chunks and front coding
+
+The entries, in id order, are split into chunks (`wdict_encode`, `rdict_decode`). The writer starts a new
+chunk after 65,536 entries (`DICT_CHUNK_MAX`) or once the chunk's suffix bytes reach 1 MiB
+(`DICT_CHUNK_BYTES`). A chunk:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `n` | `uv` | Entries in the chunk, `1 ..= 65536` and no more than are left |
+| `byte_mode` | `u8` | `0` raw suffix bytes, `1` suffix bytes as differences |
+| `prefix_len` | lane of `n` items | `P[j]`: bytes entry `j` shares with entry `j-1` |
+| `len_delta` | lane of `n` items | `D[j] = len(j) - len(j-1)` |
+| `suffix_bytes` | lane of `sum(len(j) - P[j])` items | the bytes `P[j] .. len(j)-1` of each entry, entry after entry |
+
+Inside a chunk, entry `-1` is the empty string, so `P[0] = 0` and `D[0] = len(0)`. Entry `j` is the
+first `P[j]` bytes of entry `j-1` followed by its suffix bytes. With `byte_mode = 0`, suffix byte `q` of
+entry `j` is stored as its value. With `byte_mode = 1`, it is stored as
+`e_j[q] - (q < len(j-1) ? e_{j-1}[q] : 0)`. The writer codes the suffix lane both ways and keeps the
+shorter. All three lanes are integer lanes (section 6) without contexts or special codes; the writer does
+not use copy symbols in them.
+
+### 8.4 Compression bound and validation
+
+At open the reader requires, for each record (`parse_aura_container`):
+
+- `body_len` fits in the section, and the record and its CRC lie inside the section;
+- `count <= 2^31 - 1` and `count <= floor(body_len / 8) * 65536` (a chunk takes at least 8 bytes,
+  `DICT_MIN_CHUNK`);
+- `total_bytes + 8 * count <= 2^26 + 4096 * body_len` (`DICT_SLACK`, `DICT_RATIO`), which bounds the memory
+  a record can make the reader allocate; the writer refuses (`AURA_ERR_OVERFLOW`) a dictionary that breaks
+  it;
+- `count == 0` implies `total_bytes == 0` and `body_len == 0`;
+- the records consume the section exactly.
+
+When it decodes a record (lazily, on first use), the reader requires that `rec_crc32` matches; that every
+chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1`; that every length is `>= 0`, every
+`P[j] <= min(len(j-1), len(j))`, the lengths never exceed what is left of `total_bytes` and add up to it
+exactly; that every decoded byte is in `0..255`; and that the chunks consume `body` exactly.
+
+The decoded dictionary is exposed in Arrow layout: `int64 offsets[count + 1]` with `offsets[0] = 0`, and
+the concatenated bytes (`aura_file_str_dict`).
+
+---
+
+## 9. Metadata conventions of the Python binding
+
+This section is a convention layered on the core format. The core stores metadata as opaque key/value
+pairs (3.2); the Python binding (`python/aura`) writes and reads the keys below. The Rust binding and the
+C API do not write them. A reader that ignores them still decodes every value; it only loses the logical
+types listed here. User metadata keys may not start with `aura:`, and a file holds at most 32 entries in
+total.
+
+### 9.1 `aura:types`
+
+UTF-8 JSON (`encode_types` in `python/aura/_types.py`):
+
+```json
+{"version": 1, "columns": [{"name": "ts", "type": "timestamp[ms]"}, {"name": "px", "type": "double", "nan": "mark"}]}
+```
+
+`columns` lists every column in the order the caller wrote them, which can differ from slot order (an
+order-book file stores message columns first). The binding uses this order to return columns as written
+(`column_order`). Each entry:
+
+| Field | Value | Meaning |
+|---|---|---|
+| `name` | string | Slot name |
+| `type` | string | Arrow-style logical type, for example `int32`, `uint64`, `float`, `double`, `halffloat`, `timestamp[ns, tz=UTC]`, `duration[us]`, `date32[day]`, `decimal128(18, 4)`, `string`, `binary`, `fixed_size_binary[16]`, `dictionary<values=string, indices=int32, ordered=0>`, `null` |
+| `nan` | `"null"` | NaN of a decimal float column is stored as a null (the slot is `NULLABLE` and the column has no real nulls); nulls are read back as NaN. |
+| `nan` | `"mark"` | NaN of a decimal float column is stored as the reserved tick value `-9007199254740000` (`_NAN_TICKS`, the double `-9007199254740000 / 10^scale`), read back as NaN. A real value equal to it is refused at write time. |
+| `int` | `true` | Canonical base-10 integer strings (no leading zeros, no `+`, no `-0`) stored in an `INT64` slot and formatted back on read. |
+| `tmpl` | `{"lit": hex, "digits": [positions]}` | Fixed-width strings that differ only in digit positions (clock times, zero-padded ids) stored in an `INT64` slot as the number formed by the digits at `digits` (at most 18). To read, start from the bytes `lit` (hex of the first dictionary entry) and write the decimal digits of the value into the positions, last position = least significant digit. |
+| `uuid` | `"lower"`, `"upper"`, `"hex-lower"`, `"hex-upper"` | UUID text stored as 16 bytes in a `BYTES16` slot; the form gives the spelling (dashed 36 characters, or 32 hex digits) and the letter case. |
+| `outer` | string | Arrow type to cast the column back to on read, when `type` is its plain stored equivalent: `string_view`, `binary_view`, or a dictionary type whose values are numbers (stored decoded). |
+| `bits` | `true` | The IEEE-754 bit pattern of a `float` (32-bit) or `halffloat` value stored as an unsigned integer in an `INT64` slot. |
+
+When a slot has no entry, the binding assumes the default type of its kind: `int64`, `double`, `bool`,
+`fixed_size_binary[16]` or `string`.
+
+### 9.2 `aura:book`
+
+UTF-8 JSON, written when the binding stores a table as an order book (`write_book`, `group_by=`, or the
+automatic folding of wide snapshot tables). Such files have two groups, `bids` (direction -1) and `asks`
+(direction +1), `key_mode = AURA_KEY_GROUP_PRICE`, a child price slot with `LADDER` and `DEPTH8`, and a
+child quantity slot with `STATE`, `ref_a` = the price slot and `DEPTH8`.
+
+Layout `"flat"`: a table of per-level updates, one row per level.
+
+| Field | Meaning |
+|---|---|
+| `version` | `1` |
+| `layout` | `"flat"` |
+| `side` | Name of the original side column (not stored as a slot; rebuilt from the groups) |
+| `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask |
+| `order` | All original column names, in the original order |
+| `message` | Columns stored once per message (parent slots) |
+| `price`, `qty` | Names of the price and quantity columns |
+| `snapshot` | Name of the snapshot column, or `null` |
+| `ts` | Name of the time column |
+
+A new message starts wherever a message column changes or the side goes from ask back to bid; the rows of
+a message are bids then asks, so the flat row order can be rebuilt exactly.
+
+Layout `"wide"`: a table with one row per snapshot and one price and one quantity column per level.
+
+| Field | Meaning |
+|---|---|
+| `version` | `1` |
+| `layout` | `"wide"` |
+| `order` | All original column names, in the original order |
+| `bids`, `asks` | Lists, best level first, of `{"px": price column name, "qt": quantity column name}` |
+| `price`, `qty` | Names given to the child price and quantity slots |
+| `snapshot` | Name of the added parent `BOOL` snapshot slot (true on every row) |
+| `missing` | `null`, `"null"` or `"nan"`: how absent deep levels were marked in the original table |
+| `ts` | Name of the time column, or `null` |
+
+A file with two groups and no `aura:book` key is read as a nested (message plus level) table.
+
+---
+
+## 10. Versioning, compatibility and reader validation
+
+The version byte is 2. A reader refuses any other value with `AURA_ERR_VERSION`; in particular version 1
+files are not readable by this implementation. The reader accepts exactly one version, and refuses a
+prefix flags byte with a bit other than `0x01` and `0x02` set (`AURA_ERR_VERSION`).
+
+A reader must reject (`AURA_ERR_CORRUPT` unless stated) a file that breaks any of the following. The
+reference reader checks all of them.
+
+Container:
+
+- file length at least 48; magic `"AURA"`; version 2 (`AURA_ERR_VERSION`); `1 <= num_slots <= 255`;
+  `16 + header_len + 32 <= file_len`;
+- trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
+- with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
+- header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4;
+- dictionary records as in 8.4;
+- directory: `num_blocks <= directory_bytes / 9` (`/ 10` with groups); for each entry
+  `parent_rows <= block_target`, `child_rows <= 2^32`, no overflow of the running row totals,
+  `offset >= 16 + header_len`, `offset + byte_len <= dict_offset`; the directory consumed exactly.
+
+Block (when decoded):
+
+- with verification, `block_crc32` (`AURA_ERR_CRC`);
+- stored `P` and `C` equal the directory values; group counts non-negative and summing to `C`;
+- every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
+  bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
+  `ladder_mode <= 1`); null-lane items 0 or 1; seed counts `<= 2^24`;
+- the block consumed exactly;
+- `STR` ids in range (8.1).
+
+The reference reader does not check that the two defined prefix flag bits agree with the header, the
+order and contiguity of blocks, or `parent_rows >= 1`. Other readers should not depend on any of them.
