@@ -1114,7 +1114,8 @@ UTF-8 JSON (`encode_types` in `python/aura/_types.py`):
 ```
 
 `columns` lists every column in the order the caller wrote them, which can differ from slot order (an
-order-book file stores message columns first). The binding uses this order to return columns as written
+order-book file stores message columns first; a file written without a schema orders its message columns
+from the data, `_slot_order`, so that predictors find their references earlier). The binding uses this order to return columns as written
 (`column_order`). Each entry:
 
 | Field | Value | Meaning |

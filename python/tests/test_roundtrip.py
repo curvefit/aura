@@ -529,3 +529,24 @@ def test_held_values_with_null_stretches_are_stored_as_runs() -> None:
     assert_tables_identical(aura.read(b, as_arrow=True), tbl)
     runs = int(np.count_nonzero(np.diff(v) != 0)) + 1
     assert aura.info(b)["columns"][0]["compressed_bytes"] < 12 * runs
+
+
+@pytest.mark.parametrize("order", [["ts", "high", "low", "open", "close", "side"],
+                                   ["side", "close", "open", "low", "high", "ts"]])
+def test_column_order_does_not_change_what_is_found(order: list[str]) -> None:
+    """Slots are ordered from the data (time, flags and keys, series before their bounds), so a high and a
+    low are coded against the open and close whatever order the caller gave; the caller's order comes back."""
+    g = rng(1)
+    n = 50_000
+    close = 5_000_000 + np.cumsum(g.integers(-40, 41, n))
+    open_ = np.r_[close[0], close[:-1]]
+    cols = {"ts": 1_700_000_000_000 + np.arange(n) * 60_000, "open": open_, "close": close,
+            "high": np.maximum(open_, close) + g.integers(0, 30, n),
+            "low": np.minimum(open_, close) - g.integers(0, 30, n),
+            "side": g.choice(np.array(["buy", "sell"]), n)}
+    t = {k: cols[k] for k in order}
+    b = aura.write_bytes(t)
+    got = aura.read(b)
+    assert list(got) == order and all(np.array_equal(got[k], t[k]) for k in order)
+    info = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert info["high"]["predictor"] == "clamp_hi" and info["low"]["predictor"] == "clamp_lo"

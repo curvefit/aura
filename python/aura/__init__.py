@@ -721,6 +721,59 @@ def _pick_ts(plans: list[Plan], ts: str | None | bool) -> int:
     return -1
 
 
+def _slot_order(cols: list[Column], plans: list[Plan], ts: str | None | bool) -> list[int]:
+    """Physical order of the message columns of an inferred file, from the data alone; the caller's order
+    is kept in ``aura:types``. A predictor refers only to earlier slots, so: the time column; booleans,
+    strings, 16-byte ids and integer codes of a few values (the flags and keys other columns are predicted
+    under); integers and decimals, a column that lies between others of its series (an open, a close)
+    before one that bounds them (a high, a low), otherwise in the caller's order; raw floats last, so a
+    computed float can refer to every exact column. Two columns are of one series when they stay within 1/16 of each other on 3/4 of
+    the sample: a quantity is below its price and its notional, but bounds neither."""
+    n = len(plans)
+    ti = _pick_ts(plans, ts)
+
+    def tier(i: int) -> int:
+        p = plans[i]
+        if i == ti:
+            return 0
+        if p.kind in (AURA_KIND_BOOL, AURA_KIND_STR, AURA_KIND_BYTES16):
+            return 1
+        return 3 if p.bits or p.scale == 255 else 2
+
+    tiers = [tier(i) for i in range(n)]
+    samples: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for i in range(n):
+        c = cols[i]
+        if tiers[i] != 2 or c.hi is not None or isinstance(c.values, tuple) or len(c) == 0:
+            continue
+        v = np.asarray(c.values)
+        if v.dtype.kind not in "iuf":
+            continue
+        idx = np.unique(np.linspace(0, len(v) - 1, min(len(v), 256)).astype(np.int64))
+        sv = v[idx].astype(np.float64)
+        ok = np.isfinite(sv)
+        if c.nulls is not None:
+            ok &= ~c.nulls[idx]
+        if np.count_nonzero(ok) >= 8 and v.dtype.kind in "iu" and len(np.unique(sv[ok])) <= 8:
+            tiers[i] = 1  # an integer code (a side, a venue, a condition)
+            continue
+        samples[i] = (sv, ok)
+    dom = [0] * n  # how many other columns of its series this one bounds or is bounded by, on the sample
+    for i, (si, oi) in samples.items():
+        for j, (sj, oj) in samples.items():
+            if i == j or plans[i].scale != plans[j].scale:
+                continue
+            both = oi & oj
+            m = np.count_nonzero(both)
+            if m < 8:
+                continue
+            a, b = si[both], sj[both]
+            near = np.abs(a - b) * 16 <= np.maximum(np.abs(a), np.abs(b))
+            if np.count_nonzero(near) * 4 >= m * 3 and ((a >= b).all() or (a <= b).all()):
+                dom[i] += 1
+    return sorted(range(n), key=lambda i: (tiers[i], dom[i], i))
+
+
 # ======================================================================================================
 # Physical conversion of one batch
 # ======================================================================================================
@@ -970,6 +1023,8 @@ class Writer:
     def _open(self, pcols: list[Column], ccols: list[Column], groups: Sequence[tuple[str, int, Any]] | None) -> None:
         streaming = self._streaming
         if self._schema is None:
+            if self._order is None:
+                self._order = [c.name for c in pcols] + [c.name for c in ccols]
             raw = AuraSchemaC()
             self._lib.aura_schema_init(byref(raw))
             raw.block_target = self._block_size
@@ -997,6 +1052,10 @@ class Writer:
                                 p.kind, p.template = AURA_KIND_INT64, tm[1]
                     aplans.append(p)
                 _harmonize_scales(cols, aplans, streaming)
+                if axis == 0:
+                    order = _slot_order(cols, aplans, self._ts)
+                    cols, aplans = [cols[i] for i in order], [aplans[i] for i in order]
+                    pcols = cols
                 for col, p in zip(cols, aplans):
                     fl = p.flags
                     if axis == 0 and p.kind == AURA_KIND_BOOL and col.name.lower() in ("is_snapshot", "snapshot") and groups:

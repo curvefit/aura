@@ -67,6 +67,12 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Python
 
+- Without a schema, message columns are stored in an order found from the data, and read back in the
+  caller's order (`aura:types`): the time column, then booleans, strings, 16-byte ids and integer codes of a
+  few values, then integers and decimals (a column lying between others of its series, an open or a close,
+  before the ones that bound it, a high or a low), then raw floats. Predictors refer only to earlier
+  columns, so what they find no longer depends on how the caller ordered the table: an OHLC table written
+  high-first is 7% smaller. The 26 sample files: 52.98 MB -> 52.82 MB, all exact.
 - A float32 column whose values need 8 or more significant decimal digits (computed ratios) is stored as
   its 32-bit pattern instead of as decimal ticks; on the sample metric files that is 14% smaller.
 - Double columns choose their scale by size and keep values off the grid as exceptions. A median column
