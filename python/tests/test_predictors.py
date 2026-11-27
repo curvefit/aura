@@ -53,10 +53,13 @@ def test_interleaved_series_are_predicted_per_key() -> None:
     assert values(b) < 1.5 * values(grouped)
 
 
-@pytest.mark.parametrize("key_type", ["int", "str"])
+@pytest.mark.parametrize("key_type", ["int", "str", "wide"])
 def test_key_predictors_with_nulls(key_type: str) -> None:
+    """Short key ranges (string ids, small codes) index a flat table, wide ones a hash table: same result."""
     t = tape(7)
     key = t["sym"] if key_type == "str" else np.char.lstrip(t["sym"], "S").astype(np.int64)
+    if key_type == "wide":
+        key = key * 1_000_003 - 7_000_000_000
     rng = np.random.default_rng(1)
     vnull = rng.random(N) < 0.02
     knull = rng.random(N) < 0.01

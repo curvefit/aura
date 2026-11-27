@@ -2997,25 +2997,75 @@ static KeyEnt *kht_get(KeyHT *h, int64_t key, int *fresh) {
     return &h->t[q];
 }
 
+/* Keys of a block that fit a short range (dictionary ids of a string column, small integer codes) index a
+   flat array from the smallest one instead of the hash table: one load a row, no probing. The array is no
+   larger than a hash table of the block would be, so the choice changes speed only, never the result. */
+#define KEY_DIRECT_SPAN 65536
+static KeyEnt *key_direct(const int64_t *key, int64_t n, int64_t *base) {
+    if (n <= 0) return NULL;
+    int64_t lo = key[0], hi = key[0];
+    for (int64_t t = 1; t < n; t++) {
+        lo = key[t] < lo ? key[t] : lo;
+        hi = key[t] > hi ? key[t] : hi;
+    }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
+    if (span == 0 || span > KEY_DIRECT_SPAN || span > 2 * (uint64_t)n + 256) return NULL;
+    *base = lo;
+    return (KeyEnt *)calloc((size_t)span, sizeof(KeyEnt));
+}
+
+static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *x, int64_t t, int64_t *r,
+                               uint8_t *spc) {
+    if (fresh) e->curr = t ? x[t - 1] : 0;
+    int64_t v = x[t];
+    if (op == AURA_OP_KEY_STEP) {
+        r[t] = wdiff(v, e->curr);
+        e->curr = v;
+        return;
+    }
+    if (v == 0) { spc[t] = 1; r[t] = 0; e->prev = e->curr; e->curr = 0; }           /* wipe */
+    else if (v == e->curr) { spc[t] = 3; r[t] = 0; }                                /* same */
+    else if (e->prev != 0 && v == e->prev) { spc[t] = 2; r[t] = 0; e->prev = e->curr; e->curr = v; } /* undo */
+    else { spc[t] = 0; r[t] = wdiff(v, e->curr); e->prev = e->curr; e->curr = v; }  /* delta */
+}
+
+static inline void key_rebuild_row(uint8_t op, KeyEnt *e, int fresh, int64_t *x, int64_t t, const int64_t *r,
+                                   const uint8_t *spc) {
+    if (fresh) e->curr = t ? x[t - 1] : 0;
+    if (op == AURA_OP_KEY_STEP) {
+        x[t] = wadd(e->curr, r[t]);
+        e->curr = x[t];
+        return;
+    }
+    switch (spc[t]) {
+    case 1: x[t] = 0; e->prev = e->curr; e->curr = 0; break;
+    case 3: x[t] = e->curr; break;
+    case 2: x[t] = e->prev; e->prev = e->curr; e->curr = x[t]; break;
+    default: x[t] = wadd(e->curr, r[t]); e->prev = e->curr; e->curr = x[t]; break;
+    }
+}
+
 /* Writer side of KEY_STEP / KEY_STATE over rows [0, n): residuals in r, special codes in spc (KEY_STATE).
    A key met for the first time in the block starts from the previous row's value (0 on row 0). */
 static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64_t n, int64_t *r, uint8_t *spc) {
+    int64_t base = 0;
+    KeyEnt *dir = key_direct(key, n, &base);
+    if (dir) {
+        for (int64_t t = 0; t < n; t++) {
+            KeyEnt *e = &dir[(uint64_t)key[t] - (uint64_t)base];
+            int fresh = !e->used;
+            e->used = 1;
+            key_res_row(op, e, fresh, x, t, r, spc);
+        }
+        free(dir);
+        return 0;
+    }
     KeyHT h = {0};
     for (int64_t t = 0; t < n; t++) {
         int fresh;
         KeyEnt *e = kht_get(&h, key[t], &fresh);
         if (!e) { kht_free(&h); return -1; }
-        if (fresh) e->curr = t ? x[t - 1] : 0;
-        int64_t v = x[t];
-        if (op == AURA_OP_KEY_STEP) {
-            r[t] = wdiff(v, e->curr);
-            e->curr = v;
-            continue;
-        }
-        if (v == 0) { spc[t] = 1; r[t] = 0; e->prev = e->curr; e->curr = 0; }           /* wipe */
-        else if (v == e->curr) { spc[t] = 3; r[t] = 0; }                                /* same */
-        else if (e->prev != 0 && v == e->prev) { spc[t] = 2; r[t] = 0; e->prev = e->curr; e->curr = v; } /* undo */
-        else { spc[t] = 0; r[t] = wdiff(v, e->curr); e->prev = e->curr; e->curr = v; }  /* delta */
+        key_res_row(op, e, fresh, x, t, r, spc);
     }
     kht_free(&h);
     return 0;
@@ -3023,23 +3073,24 @@ static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64
 
 /* Reader side: rebuild x[0, n) from residuals r and special codes spc */
 static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, const int64_t *r, const uint8_t *spc) {
+    int64_t base = 0;
+    KeyEnt *dir = key_direct(key, n, &base);
+    if (dir) {
+        for (int64_t t = 0; t < n; t++) {
+            KeyEnt *e = &dir[(uint64_t)key[t] - (uint64_t)base];
+            int fresh = !e->used;
+            e->used = 1;
+            key_rebuild_row(op, e, fresh, x, t, r, spc);
+        }
+        free(dir);
+        return 0;
+    }
     KeyHT h = {0};
     for (int64_t t = 0; t < n; t++) {
         int fresh;
         KeyEnt *e = kht_get(&h, key[t], &fresh);
         if (!e) { kht_free(&h); return -2; }
-        if (fresh) e->curr = t ? x[t - 1] : 0;
-        if (op == AURA_OP_KEY_STEP) {
-            x[t] = wadd(e->curr, r[t]);
-            e->curr = x[t];
-            continue;
-        }
-        switch (spc[t]) {
-        case 1: x[t] = 0; e->prev = e->curr; e->curr = 0; break;
-        case 3: x[t] = e->curr; break;
-        case 2: x[t] = e->prev; e->prev = e->curr; e->curr = x[t]; break;
-        default: x[t] = wadd(e->curr, r[t]); e->prev = e->curr; e->curr = x[t]; break;
-        }
+        key_rebuild_row(op, e, fresh, x, t, r, spc);
     }
     kht_free(&h);
     return 0;
