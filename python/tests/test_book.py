@@ -429,3 +429,34 @@ def test_tables_that_only_look_like_snapshots_are_stored_as_they_are():
     # an ordinary quotes table is not a book either
     q = pa.table({"ts": [1, 2, 3], "bid_px": [1.0, 1.1, 1.2], "ask_px": [1.2, 1.3, 1.4], "bid_qty": [1, 2, 3], "ask_qty": [3, 2, 1]})
     assert not aura.info(aura.write_bytes(q))["order_book"]
+
+
+def test_scan_of_book_blocks_without_levels():
+    n = 3000
+    cols = {"ts": np.arange(n) + 10**12}
+    for sd in ("bid", "ask"):
+        for i in range(2):
+            cols[f"{sd}_{i}_price"] = np.full(n, np.nan)
+            cols[f"{sd}_{i}_size"] = np.full(n, np.nan)
+    t = pa.table(cols)
+    raw = aura.write_bytes(t, block_size=1024)
+    assert aura.info(raw)["book_layout"] == "wide" and aura.info(raw)["levels"] == 0
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
+    assert sum(len(b["ts"]) for b in aura.scan(raw)) == n
+
+
+def test_wide_snapshots_keep_a_nullable_time_column():
+    t = wide_snapshots(n=4000, depth=3, seed=12)
+    ts = t["timestamp"].to_pylist()
+    ts[17] = None
+    t = t.set_column(0, "timestamp", pa.array(ts, pa.int64()))
+    for fold in (True, False):
+        raw = aura.write_bytes(t, fold=fold)
+        assert aura.info(raw)["time_column"] == "timestamp"
+        assert aura.info(raw)["order_book"] is fold
+        assert_tables_identical(aura.read(raw, as_arrow=True), t)
+        lo, hi = ts[1000], ts[1200]
+        got = aura.read(raw, start=lo, end=hi, as_arrow=True)
+        assert_tables_identical(got, t.slice(1000, 201))
+        assert sum(b.num_rows for b in aura.scan(raw, start=lo, end=hi, as_arrow=True)) == 201

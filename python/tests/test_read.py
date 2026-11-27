@@ -246,3 +246,34 @@ def test_small_batches_fill_whole_blocks():
         assert info["blocks"] == -(-sub.num_rows // 65_536), (step, info["blocks"])
         if step != 7:
             assert len(raw) < len(whole) * 1.10, (step, len(raw), len(whole))
+
+
+def test_scan_time_window_matches_read():
+    n = 200_000
+    ts = 1_700_000_000_000 + np.cumsum(np.random.default_rng(4).integers(0, 5, n))
+    t = {"ts": ts, "v": np.arange(n), "s": np.array(["a", "b", "c"], dtype=object)[np.arange(n) % 3]}
+    raw = aura.write_bytes(t)
+    for lo, hi in ((int(ts[70_000]), int(ts[140_010])), (None, int(ts[5])), (int(ts[-3]), None), (int(ts[-1]) + 1, None)):
+        want = aura.read(raw, start=lo, end=hi)
+        parts = list(aura.scan(raw, start=lo, end=hi, columns=["v", "s"]))
+        got_v = np.concatenate([p["v"] for p in parts]) if parts else np.zeros(0, np.int64)
+        assert np.array_equal(got_v, want["v"])
+        assert all(len(p["v"]) > 0 and list(p) == ["v", "s"] for p in parts)
+    assert len(list(aura.scan(raw, start=int(ts[70_000]), end=int(ts[70_100])))) == 1   # other blocks are skipped
+
+
+def test_scan_reports_bad_arguments_before_the_first_block(tmp_path):
+    p = tmp_path / "a.aura"
+    aura.write(p, {"ts": np.arange(10) + 10**12, "v": np.arange(10)})
+    with pytest.raises(FileNotFoundError):
+        aura.scan(tmp_path / "missing.aura")
+    with pytest.raises(KeyError):
+        aura.scan(p, columns=["nope"])
+    with pytest.raises(KeyError):
+        aura.read(p, columns=["nope"])
+    with pytest.raises(ValueError):
+        aura.read(p, threads=1.5)
+    nots = tmp_path / "b.aura"
+    aura.write(nots, {"v": np.arange(10)}, ts=False)
+    with pytest.raises(aura.AuraError):
+        aura.scan(nots, start=3)

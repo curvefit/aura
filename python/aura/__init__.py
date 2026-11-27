@@ -2377,23 +2377,8 @@ def read(
         # Row-exact time filter (the block index only narrows to whole blocks)
         p_mask = c_mask = None
         if filtering and p_rows > 0:
-            ti = f.ts_idx
-            tv = bufs[ti]  # type: ignore[index]
-            sl = f.sc.slots[ti]  # type: ignore[index]
-            lo, hi = t_lo, t_hi
-            if tv.dtype == np.float64:  # compare a float time column in its own domain
-                conv = (lambda x: float(np.int64(x).view(np.float64))) if sl.scale == 255 else \
-                    (lambda x: x / 10 ** int(sl.scale))
-                lo = None if lo is None else conv(lo)  # type: ignore[assignment]
-                hi = None if hi is None else conv(hi)  # type: ignore[assignment]
-            pm = np.ones(p_rows, dtype=np.bool_)
-            if lo is not None:
-                pm &= tv >= lo
-            if hi is not None:
-                pm &= tv <= hi
-            if ti in nullbufs:
-                pm &= nullbufs[ti] == 0
-            if not pm.all():
+            pm = _time_mask(f, bufs[f.ts_idx], nullbufs.get(f.ts_idx), t_lo, t_hi)  # type: ignore[index, arg-type]
+            if pm is not None:
                 p_mask = pm
                 if f.ngroups > 0:
                     c_mask = np.repeat(pm, sum(group_arrs)) if c_rows > 0 else np.zeros(0, np.bool_)
@@ -2439,6 +2424,34 @@ def read(
                     )
             return pa.table(result) if result else pa.table({})
         return result
+
+
+def _time_mask(f: _File, tv: np.ndarray, tnull: np.ndarray | None, t_lo: int | None, t_hi: int | None) \
+        -> np.ndarray | None:
+    """Rows whose time is inside [t_lo, t_hi] (bounds in the stored integer domain); None when all are."""
+    sl = f.sc.slots[f.ts_idx]  # type: ignore[index]
+    lo: Any = t_lo
+    hi: Any = t_hi
+    if tv.dtype == np.float64:  # compare a float time column in its own domain
+        conv = (lambda x: float(np.int64(x).view(np.float64))) if sl.scale == 255 else \
+            (lambda x: x / 10 ** int(sl.scale))
+        lo = None if lo is None else conv(lo)
+        hi = None if hi is None else conv(hi)
+    pm = np.ones(len(tv), dtype=np.bool_)
+    if lo is not None:
+        pm &= tv >= lo
+    if hi is not None:
+        pm &= tv <= hi
+    if tnull is not None:
+        pm &= tnull == 0
+    return None if pm.all() else pm
+
+
+def _c_view(ptr: Any, ct: Any, shape: tuple[int, ...]) -> np.ndarray:
+    """A copy of `shape` items of C type `ct` at `ptr`; empty when there are none (the pointer may be NULL)."""
+    if shape[0] == 0 or not ptr:
+        return np.zeros(shape, dtype=np.dtype(ct))
+    return np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=shape).copy()
 
 
 def _wide_request(meta: dict[str, Any], columns: Iterable[str] | None) -> tuple[list[str], list[str], list[str]]:
@@ -2538,6 +2551,8 @@ def scan(
     source: str | os.PathLike[str] | bytes | bytearray | memoryview,
     *,
     columns: Iterable[str] | None = None,
+    start: Any = None,
+    end: Any = None,
     as_arrow: bool = False,
     as_float: bool = True,
     verify_crc: bool = True,
@@ -2545,74 +2560,115 @@ def scan(
     """Iterate over a file one block at a time (about 65,536 rows) in bounded memory.
 
     Yields ``{name: numpy array}`` (or a ``pyarrow.RecordBatch`` with ``as_arrow=True``) per block, with
-    the same dtypes ``aura.read`` returns. Arrays are fresh copies and safe to keep. For files written
-    with ``write_book`` the message and level columns of a block have different lengths and
-    ``_bids_count`` / ``_asks_count`` say how many levels belong to each message.
+    the same dtypes ``aura.read`` returns. Arrays are fresh copies and safe to keep. ``columns``,
+    ``start`` and ``end`` mean what they mean for :func:`read`; blocks outside the time range are skipped
+    without being decoded. A missing file or an unknown column name is reported by this call, before the
+    first block is asked for.
+
+    For files written with ``write_book`` the message and level columns of a block have different lengths
+    and ``_bids_count`` / ``_asks_count`` say how many levels belong to each message.
     """
     if as_arrow and pa is None:
         raise ImportError("as_arrow=True needs pyarrow (pip install pyarrow)")
     if columns is not None and isinstance(columns, (str, bytes)):
         columns = [columns]  # type: ignore[list-item]
+    cols = list(columns) if columns is not None else None
+    with _File(source, verify_crc) as f:  # fail now, not at the first next()
+        _scan_request(f, cols)
+        f.bound(start, "start")
+        f.bound(end, "end")
+    return _scan_blocks(source, cols, start, end, as_arrow, as_float, verify_crc)
+
+
+def _scan_request(f: _File, columns: list[str] | None) -> tuple[dict[str, Any] | None, list[str], list[str], list[str], list[str]]:
+    """(wide-book metadata or None, stored columns to decode, output names, message names, level names)."""
+    natural = [f.names[i] for i in f.column_order()]
+    wide = f.book if (f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2) else None
+    if wide is not None:
+        # a wide snapshot table stored as an order book: decode its level rows, yield the wide columns
+        final_req, msg, lvl = _wide_request(wide, columns)
+        levels = wide["bids"] + wide["asks"]
+        req = msg + [wide[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
+        return wide, req, final_req, msg, lvl
+    req = list(columns) if columns is not None else natural
+    for nm in req:
+        if nm not in natural:
+            raise KeyError(f"no column named {nm!r}; available: {natural}")
+    if len(set(req)) != len(req):
+        raise ValueError("`columns` lists a name twice")
+    return None, req, req, [], []
+
+
+def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, as_arrow: bool, as_float: bool,
+                 verify_crc: bool) -> Iterator[Any]:
     f = _File(source, verify_crc)
     try:
-        natural = [f.names[i] for i in f.column_order()]
-        wide = f.book if (f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2) else None
-        if wide is not None:
-            # a wide snapshot table stored as an order book: decode its level rows, yield the wide columns
-            final_req, msg, lvl = _wide_request(wide, columns)
-            levels = wide["bids"] + wide["asks"]
-            req = msg + [wide[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
-        else:
-            req = list(columns) if columns is not None else natural
-        for nm in req:
-            if nm not in natural:
-                raise KeyError(f"no column named {nm!r}; available: {natural}")
+        wide, req, final_req, msg, lvl = _scan_request(f, columns)
+        t_lo, t_hi = f.bound(start, "start"), f.bound(end, "end")
+        filtering = t_lo is not None or t_hi is not None
+        b0, b1, pr_, cr_ = c_int64(), c_int64(), c_int64(), c_int64()
+        _check(f.lib.aura_file_select_blocks(
+            f.ptr, int(t_lo is not None), int(t_lo or 0), int(t_hi is not None), int(t_hi or 0),
+            byref(b0), byref(b1), byref(pr_), byref(cr_)))
         name_to_idx = {nm: i for i, nm in enumerate(f.names)}
         want = [name_to_idx[nm] for nm in req]
-        fmask = AuraMaskC.of(i for i in want if _slot_out_f64(f, i, as_float))
-        wmask = AuraMaskC.of(want)
+        decode = sorted(set(want) | ({f.ts_idx} if filtering else set()))  # type: ignore[arg-type]
+        fmask = AuraMaskC.of(i for i in decode if _slot_out_f64(f, i, as_float))
+        wmask = AuraMaskC.of(decode)
         bbuf = f.lib.aura_block_buf_create(byref(f.sc), byref(fmask))
         if not bbuf:
             raise MemoryError("could not allocate a scan buffer")
         try:
-            for b in range(int(f.lib.aura_file_num_blocks(f.ptr))):
+            for b in range(int(b0.value), int(b1.value)):
                 _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask), bbuf, int(verify_crc)), "scan failed")
                 bc = bbuf.contents
                 pr, cr = int(bc.parent_rows), int(bc.child_rows)
-                out: dict[str, Any] = {}
-                for nm, i in zip(req, want):
+                raw: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
+                for i in decode:
                     sl = f.sc.slots[i]
                     nr = pr if sl.axis == 0 else cr
                     kind = int(sl.phys_kind)
                     ptr = bc.cols[i]
                     if kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
-                        ct = ctypes.c_double if bc.col_is_f64[i] else ctypes.c_int64
-                        arr = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=(nr,)).copy()
+                        arr = _c_view(ptr, ctypes.c_double if bc.col_is_f64[i] else ctypes.c_int64, (nr,))
                     elif kind == AURA_KIND_BOOL:
-                        arr = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(c_uint8)), shape=(nr,)).astype(np.bool_)
+                        arr = _c_view(ptr, c_uint8, (nr,)).astype(np.bool_)
                     elif kind == AURA_KIND_BYTES16:
-                        arr = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(c_uint8)), shape=(nr, 16)).copy()
+                        arr = _c_view(ptr, c_uint8, (nr, 16))
                     else:
-                        arr = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ctypes.c_int32)), shape=(nr,)).copy()
+                        arr = _c_view(ptr, ctypes.c_int32, (nr,))
                     nb = None
                     if sl.slot_flags & AURA_SF_NULLABLE and bc.nulls[i]:
-                        nb = np.ctypeslib.as_array(bc.nulls[i], shape=(nr,)).copy()
+                        nb = _c_view(bc.nulls[i], c_uint8, (nr,))
+                    raw[i] = (arr, nb)
+                counts = [_c_view(bc.group_counts[g], c_int64, (pr,)) for g in range(f.ngroups)]
+                if filtering:
+                    pm = _time_mask(f, raw[f.ts_idx][0], raw[f.ts_idx][1], t_lo, t_hi)  # type: ignore[index]
+                    if pm is not None:
+                        if not pm.any():
+                            continue
+                        cm = np.repeat(pm, sum(counts)) if f.ngroups > 0 else None
+                        for i, (arr, nb) in raw.items():
+                            m = pm if f.sc.slots[i].axis == 0 else cm
+                            raw[i] = (arr[m], nb[m] if nb is not None else None)
+                        counts = [ga[pm] for ga in counts]
+                out: dict[str, Any] = {}
+                for nm, i in zip(req, want):
+                    arr, nb = raw[i]
                     out[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
-                if f.ngroups > 0:
-                    for g in range(f.ngroups):
-                        gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
-                        ga = np.ctypeslib.as_array(bc.group_counts[g], shape=(pr,)).copy()
-                        out[f"_{gn}_count"] = pa.array(ga) if as_arrow else ga
                 if wide is not None:
                     def plain(x: Any) -> Any:
                         return None if x is None else (x.to_numpy(zero_copy_only=False) if as_arrow else np.asarray(x))
                     parts = {nm: out[nm] for nm in msg}
                     if lvl:
                         parts.update(_unfold_wide(wide, lvl, plain(out.get(wide["price"])), plain(out.get(wide["qty"])),
-                                                  plain(out["_bids_count"]), plain(out["_asks_count"]), as_arrow))
+                                                  counts[0], counts[1], as_arrow))
                     final = {nm: parts[nm] for nm in final_req}
                     yield pa.RecordBatch.from_arrays(list(final.values()), names=list(final.keys())) if as_arrow else final
                     continue
+                for g in range(f.ngroups):
+                    gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
+                    out[f"_{gn}_count"] = pa.array(counts[g]) if as_arrow else counts[g]
                 if as_arrow and f.ngroups == 0:
                     yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
                 else:
