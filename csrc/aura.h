@@ -11,6 +11,8 @@ extern "C" {
 #define AURA_VERSION          1
 #define AURA_MAX_SLOTS      255  /* slot indices 0..254; 0xFF means "no slot" */
 #define AURA_MASK_WORDS       4
+#define AURA_TS_AUTO        (-1)
+#define AURA_TS_NONE        (-2)
 #define AURA_MAX_GROUPS       8
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
@@ -116,7 +118,9 @@ typedef struct {
     uint32_t num_slots;
     uint32_t block_target; /* Default 65536 */
     uint8_t  num_groups;   /* 0 for 1-axis, >= 1 for 2-axis */
-    int16_t  ts_slot;      /* -1 if none, else slot index of primary timestamp */
+    int16_t  ts_slot;      /* Slot index of the time column that time-range reads filter on, AURA_TS_AUTO
+                              (writer picks an integer column named like a time) or AURA_TS_NONE. A file
+                              that was read back reports -1 when it has none. */
     uint8_t  key_mode;     /* AURA_KEY_* */
     uint8_t  profile;      /* AURA_PROFILE_* */
     char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
@@ -197,10 +201,12 @@ int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
    - aura_f64_decimal_scale / aura_f32_decimal_scale: smallest such s in 0..18 over the non-null values,
      or 255 when no scale is exact (store the raw IEEE bits instead). The f32 variant checks
      (float)((double)ticks / 10^s) == x, i.e. exactness after narrowing back to float.
-   - aura_f64_first_inexact: index of the first non-null value that is NOT exact at `scale`, or -1. */
+   - aura_f64_first_inexact / aura_f32_first_inexact: index of the first non-null value that is NOT
+     exact at `scale`, or -1 when the whole column is. */
 uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n);
 uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n);
 int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, uint8_t scale);
 
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);

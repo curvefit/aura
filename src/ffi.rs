@@ -4,6 +4,8 @@ use std::os::raw::{c_char, c_int, c_void};
 
 pub const AURA_MAX_SLOTS: usize = 255;
 pub const AURA_MASK_WORDS: usize = 4;
+pub const AURA_TS_AUTO: i16 = -1;
+pub const AURA_TS_NONE: i16 = -2;
 pub const AURA_MAX_GROUPS: usize = 8;
 pub const AURA_MAX_NAME: usize = 64;
 pub const AURA_DEFAULT_BLOCK: u32 = 65536;

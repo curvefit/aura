@@ -166,7 +166,7 @@ const char *aura_strerror(int err) {
         case AURA_ERR_CRC:      return "CRC32 checksum mismatch";
         case AURA_ERR_VERSION:  return "unsupported aura version";
         case AURA_ERR_SCHEMA:   return "invalid aura schema";
-        case AURA_ERR_OVERFLOW: return "integer overflow";
+        case AURA_ERR_OVERFLOW: return "value out of range for the column";
         default:                return "unknown error";
     }
 }
@@ -2611,6 +2611,14 @@ uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n) 
     return (uint8_t)s;
 }
 
+int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, uint8_t scale) {
+    if (!x || scale > 18) return 0;
+    double p10 = P10D[scale];
+    for (int64_t i = 0; i < n; i++)
+        if (!(nulls && nulls[i]) && !f32_ticks_exact(x[i], p10)) return i;
+    return -1;
+}
+
 int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale) {
     if (!x || scale > 18) return 0;
     double p10 = P10D[scale];
@@ -2745,30 +2753,38 @@ static int ctx_count_for_mode(uint8_t ctx_mode) {
     }
 }
 
-/* Convert input column slice to int64 ticks for sample/block processing */
-static void extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t offset, int64_t n, int64_t *out) {
-    if (!in || !in->data || n <= 0) { memset(out, 0, sizeof(int64_t) * (size_t)(n > 0 ? n : 0)); return; }
+/* Convert input column slice to int64 ticks for sample/block processing.
+   Returns 0, or -1 when a non-null double cannot be expressed as fixed-point ticks at the slot's scale
+   (NaN, infinity, or beyond +-2^53 ticks). Rounding to the declared scale is the caller's choice; storing
+   0 in place of NaN is not, so such input is refused. */
+static int extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t offset, int64_t n, int64_t *out) {
+    if (!in || !in->data || n <= 0) { memset(out, 0, sizeof(int64_t) * (size_t)(n > 0 ? n : 0)); return 0; }
     if (sl->phys_kind == AURA_KIND_BOOL) {
         const uint8_t *b = (const uint8_t *)in->data + offset;
         for (int64_t i = 0; i < n; i++) out[i] = b[i] ? 1 : 0;
-        return;
+        return 0;
     }
     if (sl->phys_kind == AURA_KIND_STR) {
         const int32_t *s = (const int32_t *)in->data + offset;
         for (int64_t i = 0; i < n; i++) out[i] = s[i];
-        return;
+        return 0;
     }
     if (in->input_is_f64) {
         const double *d = (const double *)in->data + offset;
         if (sl->scale == 255) {
             memcpy(out, d, sizeof(int64_t) * (size_t)n);
         } else {
+            const uint8_t *nl = (in->nulls && (sl->slot_flags & AURA_SF_NULLABLE)) ? in->nulls + offset : NULL;
             double mul = P10D[sl->scale];
-            for (int64_t i = 0; i < n; i++) (void)f64_to_ticks(d[i], mul, &out[i]);
+            int bad = 0;
+            for (int64_t i = 0; i < n; i++)
+                if (!f64_to_ticks(d[i], mul, &out[i]) && !(nl && nl[i])) bad = 1;
+            if (bad) return -1;
         }
     } else {
         memcpy(out, (const int64_t *)in->data + offset, sizeof(int64_t) * (size_t)n);
     }
+    return 0;
 }
 
 /* Score order-0 bit cost (entropy + escape bits) of residual array r[0..n) in <20 us! */
@@ -2794,24 +2810,61 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
     return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)(ht->nslots < 64 ? ht->nslots : 64);
 }
 
-/* Infer semantic domain from column name when unit_domain == 0 */
+/* Column-name hints for the planner. The name is split into lower-case words at '_', other punctuation,
+   digits and camelCase boundaries ("bidPx_1" -> "bid", "px"), and whole words are matched, so "points" is
+   not a time column and "width" is not an id. A hint only orders the planner's candidates; it never
+   changes what can be stored. */
+static int name_words(const char *name, char words[8][AURA_MAX_NAME]) {
+    int nw = 0; size_t len = 0;
+    for (size_t i = 0; name[i] && nw < 8; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int up = c >= 'A' && c <= 'Z', lo = c >= 'a' && c <= 'z';
+        if (!up && !lo) { if (len) { words[nw++][len] = 0; len = 0; } continue; }
+        unsigned char prev = i ? (unsigned char)name[i - 1] : 0, next = (unsigned char)name[i + 1];
+        int brk = up && ((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z' && next >= 'a' && next <= 'z'));
+        if (brk && len) { words[nw++][len] = 0; len = 0; if (nw == 8) break; }
+        words[nw][len++] = (char)(up ? c + 32 : c);
+    }
+    if (len && nw < 8) words[nw++][len] = 0;
+    return nw;
+}
+
+static int word_in(const char *w, const char *const *list) {
+    for (; *list; list++) if (!strcmp(w, *list)) return 1;
+    return 0;
+}
+
+static int word_ends(const char *w, const char *suffix) {
+    size_t a = strlen(w), b = strlen(suffix);
+    return a > b && !strcmp(w + a - b, suffix);
+}
+
 static uint8_t infer_domain(const AuraSlot *sl) {
+    static const char *const W_TIME[]  = {"ts", "time", "timestamp", "datetime", "date", NULL};
+    static const char *const W_PRICE[] = {"px", "price", "open", "high", "low", "close", "bid", "ask", "vwap", "mid", NULL};
+    static const char *const W_QTY[]   = {"sz", "qty", "vol", "volume", "size", "amount", "quantity", "notional",
+                                          "turnover", NULL};
+    static const char *const W_SEQ[]   = {"seq", "sequence", "id", "idx", "index", "nonce", NULL};
+    static const char *const W_COUNT[] = {"cnt", "count", "trades", "orders", "num", NULL};
     if (sl->unit_domain) return sl->unit_domain;
     if (sl->phys_kind == AURA_KIND_BOOL || sl->phys_kind == AURA_KIND_BYTES16 || sl->phys_kind == AURA_KIND_STR)
         return 0;
-    char low[AURA_MAX_NAME];
-    size_t n = strlen(sl->name);
-    for (size_t i = 0; i <= n; i++) low[i] = (sl->name[i] >= 'A' && sl->name[i] <= 'Z') ? (char)(sl->name[i] + 32) : sl->name[i];
-    if (strstr(low, "ts") || strstr(low, "time")) return 1;
-    if (strstr(low, "px") || strstr(low, "price") || !strcmp(low, "open") || !strcmp(low, "high") ||
-        !strcmp(low, "low") || !strcmp(low, "close") || strstr(low, "bid") || strstr(low, "ask")) {
-        if (strstr(low, "sz") || strstr(low, "qty") || strstr(low, "vol") || strstr(low, "size")) return 3;
-        return 2;
+    char words[8][AURA_MAX_NAME];
+    int nw = name_words(sl->name, words);
+    int t = 0, p = 0, q = 0, sq = 0, c = 0;
+    for (int i = 0; i < nw; i++) {
+        const char *w = words[i];
+        t  |= word_in(w, W_TIME) || word_ends(w, "time") || word_ends(w, "timestamp");
+        p  |= word_in(w, W_PRICE) || word_ends(w, "price") || word_ends(w, "px");
+        q  |= word_in(w, W_QTY) || word_ends(w, "qty") || word_ends(w, "size") || word_ends(w, "volume");
+        sq |= word_in(w, W_SEQ);
+        c  |= word_in(w, W_COUNT);
     }
-    if (strstr(low, "qty") || strstr(low, "size") || strstr(low, "vol") || strstr(low, "quote") || strstr(low, "notional") || strstr(low, "turnover"))
-        return 3;
-    if (strstr(low, "seq") || strstr(low, "id") || strstr(low, "idx")) return 4;
-    if (strstr(low, "cnt") || strstr(low, "count") || strstr(low, "trades")) return 5;
+    if (t) return 1;
+    if (q) return 3;   /* "bid_size" is a quantity, not a price */
+    if (p) return 2;
+    if (sq) return 4;
+    if (c) return 5;
     return 0;
 }
 
@@ -2838,7 +2891,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
     for (uint32_t i = 0; i < s->num_slots; i++) {
         AuraSlot *sl = &s->slots[i];
         dom[i] = infer_domain(sl);
-        if (s->ts_slot < 0 && sl->axis == 0 && dom[i] == 1 &&
+        if (s->ts_slot == AURA_TS_AUTO && sl->axis == 0 && dom[i] == 1 &&
             (sl->phys_kind == AURA_KIND_INT64 || sl->phys_kind == AURA_KIND_FLOAT64))
             s->ts_slot = (int16_t)i;
         int64_t n = (sl->axis == 0) ? mp : mc;
@@ -2848,7 +2901,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                 for (uint32_t k = 0; k < i; k++) free(sample[k]);
                 free(cand_r); hht_free(&ht); return AURA_ERR_NOMEM;
             }
-            extract_col_i64(sl, &cols[i], 0, n, sample[i]);
+            (void)extract_col_i64(sl, &cols[i], 0, n, sample[i]); /* the planner only samples; the encoder validates */
             if ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls) null_fill(sample[i], cols[i].nulls, n, 1);
         }
     }
@@ -3232,7 +3285,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         if (sl->phys_kind != AURA_KIND_BYTES16 && n > 0) {
             col_i64[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
             if (!col_i64[i]) goto fail;
-            extract_col_i64(sl, &cols[i], off, n, col_i64[i]);
+            if (extract_col_i64(sl, &cols[i], off, n, col_i64[i]) < 0) { rc = AURA_ERR_OVERFLOW; goto fail; }
             if ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls)
                 null_fill(col_i64[i], cols[i].nulls + off, n, !(sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO));
         }
