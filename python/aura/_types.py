@@ -531,6 +531,8 @@ def decode_types(raw: bytes | None) -> dict[str, dict[str, Any]]:
         return {}
     try:
         doc = json.loads(raw.decode("utf-8"))
-        return {c["name"]: c for c in doc.get("columns", []) if isinstance(c, dict) and "name" in c}
+        cols = doc.get("columns", []) if isinstance(doc, dict) else []
+        return {c["name"]: c for c in (cols if isinstance(cols, list) else [])
+                if isinstance(c, dict) and isinstance(c.get("name"), str)}
     except (ValueError, KeyError, AttributeError, UnicodeDecodeError):
         return {}

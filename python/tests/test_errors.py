@@ -129,3 +129,64 @@ def test_integers_given_for_a_float_column_are_values(tmp_path):
     assert aura.read(p)["a"].tolist() == [125, 250]
     with pytest.raises(aura.AuraTypeError, match="too large for 17 decimal places"):
         aura.write(p, {"x": np.array([0.5])}, schema=aura.Schema({"x": "float(17)"}))
+
+
+
+
+
+def _rewrite_meta(data: bytes, key: str, fn) -> bytes:
+    """Apply fn to one JSON metadata value of a file and rebuild it with valid offsets and CRCs."""
+    import json
+
+    import capi
+    c = capi.parse(data, aura.info(data)["blocks"] and (2 if aura.info(data)["order_book"] else 0))
+    h = bytes(c["header"])
+    kb = key.encode()
+    at = h.index(kb) + len(kb)
+    vlen, p = capi.uv(h, at)
+    new = json.dumps(fn(json.loads(h[p:p + vlen])), separators=(",", ":")).encode()
+    c["header"] = bytearray(h[:at] + capi.enc_uv(len(new)) + new + h[p + vlen:])
+    return capi.build(c)
+
+
+def test_damaged_type_and_book_metadata_is_reported_as_damage():
+    t = pa.table({"id": [str(10_000 + i) for i in range(500)],
+                  "clock": [f"09:30:{i % 60:02d}.{i:03d}" for i in range(500)],
+                  "f": [0.5 * i for i in range(500)]})
+    good = aura.write_bytes(t)
+    assert aura.read(_rewrite_meta(good, "aura:types", lambda d: d))["id"][0] == "10000"  # the editor is neutral
+
+    def edit(name, **fields):
+        def fn(doc):
+            col = next(c for c in doc["columns"] if c["name"] == name)
+            for k, v in fields.items():
+                if isinstance(v, dict) and isinstance(col.get(k), dict):
+                    col[k].update(v)
+                else:
+                    col[k] = v
+            return doc
+        return fn
+
+    edits = [
+        edit("f", type="timestamp[zz]"),                 # a type that does not parse
+        edit("clock", tmpl={"digits": [0, 99]}),         # digit positions outside the layout
+        edit("f", nan="sometimes"),                      # unknown NaN mode
+        edit("id", uuid="lower"),                        # UUID text on an integer slot, and two storage flags
+        edit("f", type="string"),                        # text on a float slot
+    ]
+    # a description that names no stored column is ignored
+    odd = _rewrite_meta(good, "aura:types", lambda d: {**d, "columns": d["columns"] + [{"name": {"x": 1}, "type": "int64"}]})
+    assert aura.read(odd, as_arrow=True).equals(t)
+    for fn in edits:
+        bad = _rewrite_meta(good, "aura:types", fn)
+        for call in (aura.info, aura.read, lambda b: list(aura.scan(b))):
+            with pytest.raises(aura.AuraError, match="damaged"):
+                call(bad)
+
+    book = aura.write_book(None, {"ts": np.repeat(np.arange(50), 2), "side": np.array(["bid", "ask"] * 50, dtype=object),
+                                  "price": np.tile([99.0, 101.0], 50), "qty": np.ones(100)})
+    for fn in (lambda d: {**d, "side_meta": {"type": "int8", "bid": 0, "ask": 1000}},
+               lambda d: {**d, "layout": "sideways"},
+               lambda d: {**d, "order": 5}):
+        with pytest.raises(aura.AuraError, match="damaged"):
+            aura.read(_rewrite_meta(book, "aura:book", fn))

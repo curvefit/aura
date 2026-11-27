@@ -543,7 +543,7 @@ def _uuid_strings(col: Column) -> tuple[np.ndarray, str] | None:
 def _uuid_format(raw: np.ndarray, form: str) -> np.ndarray:
     """Inverse of _uuid_strings: (n, 16) bytes -> (n, 32 or 36) text bytes."""
     if form not in _UUID_FORMS:
-        raise AuraFormatError(f"unknown UUID spelling {form!r} in the file's type metadata")
+        raise AuraError(f"unknown UUID spelling {form!r} in the file's type metadata")
     digits = np.frombuffer(b"0123456789ABCDEF" if form.endswith("upper") else b"0123456789abcdef", dtype=np.uint8)
     raw = np.asarray(raw).reshape(-1, 16)
     hx = np.empty((len(raw), 32), dtype=np.uint8)
@@ -1703,6 +1703,8 @@ def _unfold_wide(meta: dict[str, Any], want: Sequence[str], px: np.ndarray | Non
     lv = meta["bids"] + meta["asks"]
     db, d = len(meta["bids"]), len(meta["bids"]) + len(meta["asks"])
     n = len(nb)
+    if n and (nb.max() > db or na.max() > d - db):
+        raise AuraError("the file is damaged: a snapshot holds more levels than its table has columns")
     full = bool((nb == db).all() and (na == d - db).all())
     where = None
     if not full:
@@ -1996,6 +1998,130 @@ def _guess_int_unit(sample: int) -> str:
     return "ns"
 
 
+_TEXT_BASES = T._STRINGY | {"dictionary", "fixed_size_binary", "null"}
+
+
+def _check_metadata(f: _File) -> None:
+    """Refuse type and order-book metadata (the JSON this binding stores in the header) that does not fit
+    the file's columns. The core's checks cover the stored columns; these keep a damaged or hand-edited
+    header from reaching the code that rebuilds Arrow types, text and books from that metadata."""
+
+    def bad(key: str, why: str) -> None:
+        raise AuraError(f"the file's {key} metadata is damaged: {why}")
+
+    kinds = {f.names[i]: (int(f.sc.slots[i].phys_kind), int(f.sc.slots[i].scale), int(f.sc.slots[i].axis))
+             for i in range(f.nslots)}
+    raw_types = f.meta.get(T.META_TYPES)
+    if raw_types is not None and not f.types:
+        try:
+            doc = json.loads(raw_types.decode("utf-8"))
+            ok = isinstance(doc, dict) and isinstance(doc.get("columns"), list) and not doc["columns"]
+        except (ValueError, UnicodeDecodeError):
+            ok = False
+        if not ok:
+            bad(T.META_TYPES, "not a list of column descriptions")
+    for nm, e in f.types.items():
+        key = f"{T.META_TYPES} ({nm!r})"
+        if not isinstance(nm, str) or not isinstance(e, dict) or not isinstance(e.get("type"), str):
+            bad(key, "a column description needs a name and a type")
+        lg = e["type"]
+        try:
+            T.arrow_type(lg) if pa is not None else T.numpy_dtype(lg)
+        except Exception:
+            bad(key, f"unknown type {lg!r}")
+        if nm not in kinds:
+            continue  # a description of a column the file does not store is never used
+        kind, scale, _axis = kinds[nm]
+        b = T.base_type(lg)
+        text = b in _TEXT_BASES
+        flags = {k for k in ("int", "tmpl", "uuid", "bits") if e.get(k)}
+        if len(flags) > 1:
+            bad(key, f"more than one storage flag {sorted(flags)}")
+        if "nan" in e and (e["nan"] not in ("null", "mark") or b not in ("double", "float", "halffloat")
+                           or scale == 255):
+            bad(key, f"NaN mode {e['nan']!r} does not fit a {lg} column stored with scale {scale}")
+        if "outer" in e and not isinstance(e["outer"], str):
+            bad(key, "the outer type is not a string")
+        if flags & {"int", "tmpl"} and not (kind == AURA_KIND_INT64 and text):
+            bad(key, "text stored as integers needs a text column in an integer slot")
+        if "tmpl" in flags:
+            t = e["tmpl"]
+            try:
+                lit = bytes.fromhex(t["lit"])
+                digits = t["digits"]
+                good = (isinstance(digits, list) and 0 < len(digits) <= 18 and 0 < len(lit) <= 64
+                        and all(type(d) is int and 0 <= d < len(lit) for d in digits)
+                        and digits == sorted(set(digits)))
+            except (TypeError, KeyError, ValueError, AttributeError):
+                good = False
+            if not good:
+                bad(key, "the digit-string layout is invalid")
+        if "uuid" in flags and (e["uuid"] not in _UUID_FORMS or kind != AURA_KIND_BYTES16 or not text):
+            bad(key, "UUID text needs a text column in a 16-byte slot and a known spelling")
+        if "bits" in flags and (kind != AURA_KIND_INT64 or b not in ("float", "halffloat")):
+            bad(key, "float bits need a float32/float16 column in an integer slot")
+        if not flags:
+            want = {AURA_KIND_STR: text, AURA_KIND_BOOL: b in ("bool", "null"),
+                    AURA_KIND_BYTES16: lg == "fixed_size_binary[16]",
+                    AURA_KIND_INT64: not text and b not in ("bool",),
+                    AURA_KIND_FLOAT64: b in ("double", "float", "halffloat") or b in T._INT_TYPES}.get(kind, False)
+            if not want:
+                bad(key, f"type {lg} does not fit the stored {_KIND_NAMES.get(kind, kind)} column")
+        if b == "decimal" and (kind != AURA_KIND_INT64 or T.decimal_params(lg)[2] != scale):
+            bad(key, f"{lg} does not match the stored scale {scale}")
+
+    if f.book is None:
+        if T.META_BOOK in f.meta:
+            bad(T.META_BOOK, "not valid JSON")
+        return
+    bk = f.book
+    names = set(f.names)
+
+    def strlist(v: Any) -> bool:
+        return isinstance(v, list) and all(isinstance(x, str) for x in v) and len(set(v)) == len(v)
+
+    if not isinstance(bk, dict) or bk.get("layout") not in ("flat", "wide") or f.ngroups != 2:
+        bad(T.META_BOOK, "unknown layout, or the file is not a two-sided book")
+    if not strlist(bk.get("order")):
+        bad(T.META_BOOK, "the column order is missing")
+    need = ("price", "qty") if bk["layout"] == "wide" else ()
+    for k in ("price", "qty", "clear"):
+        if (k in need or bk.get(k) is not None) and not (isinstance(bk.get(k), str) and bk[k] in names):
+            bad(T.META_BOOK, f"its {k} column is not a stored column")
+    if bk["layout"] == "flat":
+        sm = bk.get("side_meta")
+        if not isinstance(bk.get("side"), str) or bk["side"] in names or not strlist(bk.get("message")) \
+                or not isinstance(sm, dict) or not isinstance(sm.get("type"), str):
+            bad(T.META_BOOK, "side column description missing")
+        sb = T.base_type(sm["type"])
+        vals = (sm.get("bid"), sm.get("ask"))
+        if sb == "bool":
+            good = all(isinstance(v, bool) for v in vals)
+        elif sb in T._INT_TYPES:
+            info = np.iinfo(np.dtype(sb))
+            good = all(type(v) is int and info.min <= v <= info.max for v in vals)
+        else:
+            good = sb in _TEXT_BASES and all(isinstance(v, str) for v in vals)
+        if not good or vals[0] == vals[1]:
+            bad(T.META_BOOK, "the side values do not fit the side column's type")
+        if not all(n in names or n == bk["side"] for n in bk["order"]):
+            bad(T.META_BOOK, "the column order names columns the file does not store")
+    else:
+        sides = (bk.get("bids"), bk.get("asks"))
+        good = all(isinstance(v, list) and 0 < len(v) <= 4096 and all(
+            isinstance(d, dict) and isinstance(d.get("px"), str) and isinstance(d.get("qt"), str) for d in v)
+            for v in sides)
+        if not good:
+            bad(T.META_BOOK, "the level columns are not described")
+        levels = [d[k] for v in sides for d in v for k in ("px", "qt")]
+        snap = bk.get("snapshot")
+        msg = [n for n in f.names if kinds[n][2] == 0 and n != snap]
+        if len(set(levels)) != len(levels) or set(levels) & names or not isinstance(snap, str) \
+                or snap not in names or sorted(bk["order"]) != sorted(msg + levels) \
+                or bk.get("missing") not in (None, "nan", "null"):
+            bad(T.META_BOOK, "the level columns do not match the stored columns")
+
+
 def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
     """Why the core refused to open a file that starts like an Aura file."""
     if rc == -6:  # AURA_ERR_VERSION
@@ -2077,6 +2203,11 @@ class _File:
             except ValueError:
                 self.book = None
         self.ts_idx = int(self.sc.ts_slot) if self.sc.ts_slot >= 0 else None
+        try:
+            _check_metadata(self)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         if self.ptr:
