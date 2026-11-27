@@ -2447,8 +2447,11 @@ def read(
                columns and the ones they are predicted from are decoded.
     start,end: inclusive time range on the file's time column. Accepts an integer in the column's own
                unit, an ISO 8601 string (``"2026-01-07T14:30:00Z"``; no zone means UTC), a ``datetime``,
-               a ``date`` or a ``numpy.datetime64``. For a plain integer time column the unit (s, ms, us
-               or ns) is recognised from the magnitude of the stored values.
+               a ``date`` or a ``numpy.datetime64``. A ``date`` (or ``"YYYY-MM-DD"``) is midnight UTC as
+               ``start`` and the end of that day as ``end``; a time between two ticks of the column is
+               rounded toward the range. For a plain integer time column the unit (s, ms, us or ns) is
+               guessed from the size of the stored values, which is reliable for dates after 1973. Rows
+               whose time is null are never in a range.
     depth:     for order-book files, return the top ``depth`` (1..64) resting levels after every message
                instead of the update rows: the time column (under its own name; absent when the file
                has none) and ``bid_px``, ``bid_qty``, ``ask_px``, ``ask_qty`` as ``(messages, depth)``

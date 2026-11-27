@@ -73,13 +73,33 @@ with aura.Writer("stream.aura") as w:
         w.write({"ts": list(range(start, start + 1000)), "v": [1.5] * 1000})
 ```
 
-Batches can be any size; the writer gathers rows into full blocks. The file appears under its name only
-when the writer finishes, so a crash never leaves a half-written file under that name (a hidden
-temporary file next to it may remain).
+Batches can be any size; the writer gathers rows into full blocks and decides how to store each column
+from the first block's worth of rows (65,536 by default). If a float column later needs more decimal
+places than those rows had, the write is refused with a message; declare the column to avoid that:
 
-**Supported column types:** all integer widths, float16/32/64, bool, text, bytes, 16-byte ids, timestamps
-(any unit and time zone), dates, times, durations and decimals that fit 64 bits; nulls in every type. Up
-to 255 columns. Nested columns (lists, structs) are refused with a message that says so.
+```python
+import aura
+
+schema = aura.Schema({"ts": "timestamp", "price": "float", "qty": "float(4)", "venue": "str?"})
+with aura.Writer("declared.aura", schema) as w:     # "float": raw doubles; "float(4)": 4 decimals; "?": nullable
+    w.write({"ts": [1, 2], "price": [1.5, 2.123456789], "qty": [1.0, 0.0001], "venue": ["X", None]})
+```
+
+`help(aura.Schema)` lists the type words; `aura.trades()`, `aura.quotes()`, `aura.candles()` and
+`aura.book()` are ready-made schemas. The file appears under its name only when the writer finishes, so a
+crash never leaves a half-written file under that name (a hidden temporary file next to it may remain).
+
+**Supported column types:** all integer widths, float16/32/64, bool, text, bytes, 16-byte ids (Arrow
+`fixed_size_binary(16)`, `uuid.UUID` objects, or UUID text), timestamps (any unit and time zone), dates,
+times, durations and decimals that fit 64 bits; nulls in every type. Up to 255 columns with names of at
+most 63 bytes. Nested columns (lists, structs) are refused with a message that says so.
+
+**Time ranges.** `start=` and `end=` are inclusive and filter on the file's time column: the first
+timestamp column, else an integer column named like `ts`/`time`/`timestamp` (choose with `ts=`). They take
+integers in the column's own unit, ISO 8601 strings (no zone means UTC), `datetime`, `numpy.datetime64` or
+`date`; a `date` (or `"2025-06-01"`) as `end=` means the end of that day. For a plain integer time column
+the unit is guessed from the size of its values, which is reliable for dates after 1973; near 1970 give
+integer bounds. Rows whose time is null are never in a range.
 
 ### Order books
 
@@ -101,6 +121,12 @@ same = aura.read("book.aura")                    # the update rows, exactly as w
 top = aura.read("book.aura", depth=5, start=int(updates["ts"][40_000]))
 print(top["bid_px"].shape)                       # (messages, 5): best five bids after every message
 ```
+
+`depth=` returns the time column (under its own name) and `bid_px`, `bid_qty`, `ask_px`, `ask_qty`, best
+level first. A *message* is a run of rows with the same time in which bids come before asks; a row that
+goes from ask back to bid starts a new one. Rows with a true `is_snapshot` column replace the book: the
+first snapshot message at a given time clears it and the rest of that snapshot adds to it, so a snapshot
+may list its levels in any order.
 
 A table of book *snapshots* with one price and one quantity column per level (`bid_0_price`,
 `bid_0_size`, ... or `bids[0].price`, `bids[0].amount`, ...) needs nothing special: `aura.write` recognises
@@ -157,8 +183,8 @@ level and at level 19. Sizes are in bytes.
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Futures trades, one day | 1,959,946 | 8 | 4,593,445 | 12,403,332 | 11,614,193 | 37% |
 | Spot trades, one day | 2,190,208 | 6 | 11,624,577 | 23,426,759 | 21,674,984 | 50% |
-| US equity trades, one day | 748,242 | 12 | 4,929,120 | 10,420,220 | 8,817,430 | 47% |
-| US equity quotes, one day | 4,908,146 | 11 | 35,870,222 | 72,661,031 | 56,818,589 | 49% |
+| US equity trades, one day | 748,242 | 12 | 4,929,074 | 10,420,220 | 8,817,430 | 47% |
+| US equity quotes, one day | 4,908,146 | 11 | 35,869,923 | 72,661,031 | 56,818,589 | 49% |
 | Futures quotes, one day | 1,210,001 | 8 | 4,592,854 | 13,594,289 | 13,240,793 | 34% |
 | Spot best bid and offer, one day | 713,858 | 5 | 4,395,834 | 8,835,987 | 7,715,540 | 50% |
 | Derivatives ticker, one day | 118,524 | 11 | 725,794 | 2,752,367 | 2,082,941 | 26% |
@@ -166,7 +192,7 @@ level and at level 19. Sizes are in bytes.
 | Order-book updates (`write_book`) | 3,943,331 | 6 | 11,216,242 | 32,215,116 | 28,769,539 | 35% |
 | Top-20 book snapshots, wide table | 140,676 | 83 | 4,068,664 | 16,627,444 | 14,604,555 | 24% |
 | Top-25 book snapshots, wide table | 1,429,796 | 104 | 16,435,483 | 88,261,672 | 77,656,707 | 19% |
-| **Total** | 17,532,360 | | **105,389,780** | 292,467,473 | 253,676,141 | **36%** |
+| **Total** | 17,532,360 | | **105,389,435** | 292,467,473 | 253,676,141 | **36%** |
 
 The inputs are public market-data samples. The order-book updates file is also 13,821,389 bytes with
 plain `aura.write`; the two snapshot tables were written with plain `aura.write`, which stores them as

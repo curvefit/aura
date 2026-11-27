@@ -50,6 +50,16 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - decimal32, decimal64, string views and dictionary-encoded numeric columns keep their Arrow type. A
   NumPy read of a decimal column returns exact `decimal.Decimal` objects.
 - Integers written into a `float` or `float(d)` column of an explicit schema are values, not ticks.
+- A streaming `Writer` without a schema plans each column from the first block of rows rather than the
+  first batch, so a small or empty first batch no longer fixes a float column's decimal places.
+- Order books: a snapshot spread over several messages (bids and asks interleaved, or asks first)
+  replaces the book once; `depth=` handles float time columns and files without a time column; values an
+  order book cannot hold (uint64 at 2^63 and above, -0.0, negative quantities) are refused clearly.
+- Lists of row dicts keep keys that first appear in later rows; Python ints of 2^63 and more are stored
+  as uint64; `uuid.UUID` objects are stored as 16 bytes.
+- `start=` rounds up and `end=` down between ticks; `end=<date>` means the end of that day.
+- Clear errors for truncated, damaged and other-version files, metadata values that are not text or
+  bytes, and a directory given as the output path.
 - `Writer` writes to a temporary file and renames it on finish.
 
 ### Rust
