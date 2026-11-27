@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          1
+#define AURA_VERSION          2
 #define AURA_MAX_SLOTS      255  /* slot indices 0..254; 0xFF means "no slot" */
 #define AURA_MASK_WORDS       4
 #define AURA_TS_AUTO        (-1)
