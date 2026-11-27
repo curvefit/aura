@@ -395,6 +395,34 @@ def test_fixed_layout_digit_strings():
     assert by["clock"]["type"] == "string" and by["id"]["type"] == "large_string"
 
 
+def test_uuid_text_is_stored_as_16_bytes():
+    import uuid
+    g = np.random.default_rng(8)
+    n = 20_000
+    us = [str(uuid.UUID(bytes=g.bytes(16))) for _ in range(n)]
+    t = pa.table({
+        "lower": us,
+        "upper": pa.array([u.upper() for u in us], pa.large_string()),
+        "hex": [u.replace("-", "") for u in us],
+        "with_nulls": [None if i % 5 == 0 else u for i, u in enumerate(us)],
+        "mixed_case": [u.upper() if i % 2 else u for i, u in enumerate(us)],            # stays text
+        "not_hex": [u[:-1] + "g" if i == 77 else u for i, u in enumerate(us)],          # stays text
+        "repeated": [us[i % 50] for i in range(n)],                                      # few values: dictionary
+    })
+    raw = aura.write_bytes(t)
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    got = aura.read(raw)
+    assert got["lower"].tolist() == us and got["hex"][3] == us[3].replace("-", "")
+    by = {c["name"]: c for c in aura.info(raw)["columns"]}
+    for nm in ("lower", "upper", "hex", "with_nulls"):
+        assert by[nm]["storage"] == "bytes16", nm
+        assert by[nm]["compressed_bytes"] < n * 16.2, nm
+    for nm in ("mixed_case", "not_hex", "repeated"):
+        assert by[nm]["storage"] == "str", nm
+    assert by["mixed_case"]["compressed_bytes"] > n * 17
+    assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
+
+
 def test_text_stored_as_numbers_is_never_the_time_column():
     n = 5000
     t = pa.table({"time": [f"09:{i // 60 % 60:02d}:{i % 60:02d}.{i:06d}" for i in range(n)],

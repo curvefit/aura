@@ -456,6 +456,7 @@ class Plan:
     nan_null: bool = False   # float NaN is stored as a null (and restored as NaN)
     nan_mark: bool = False   # float NaN is stored as a reserved tick value (see _nan_mark)
     int_string: bool = False  # canonical base-10 integer strings stored as int64
+    uuid: str | None = None  # UUID text stored as 16 bytes: "lower"/"upper" (dashed), "hex-lower"/"hex-upper"
     template: Any = None     # fixed-layout digit strings ("09:30:00.123") stored as int64: see _template_strings
     bits: bool = False       # float16/float32 IEEE bit pattern stored in an integer lane
 
@@ -469,6 +470,8 @@ class Plan:
             d["int"] = True
         if self.template is not None:
             d["tmpl"] = self.template
+        if self.uuid is not None:
+            d["uuid"] = self.uuid
         if self.bits:
             d["bits"] = True
         return d

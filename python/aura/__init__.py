@@ -498,6 +498,69 @@ def _int_strings(col: Column) -> np.ndarray | None:
     return np.asarray(ints)[ids]
 
 
+_HEX_VAL = np.full(256, 255, dtype=np.uint8)
+_HEX_VAL[0x30:0x3A] = np.arange(10)
+_HEX_VAL[0x61:0x67] = np.arange(10, 16)
+_HEX_VAL[0x41:0x47] = np.arange(10, 16)
+_UUID_DASHES = (8, 13, 18, 23)
+_UUID_FORMS = ("lower", "upper", "hex-lower", "hex-upper")
+
+
+def _uuid_strings(col: Column) -> tuple[np.ndarray, str] | None:
+    """UUID text ("123e4567-e89b-12d3-a456-426614174000", or the same 32 hex digits without dashes) as
+    16 bytes per value. All values must use one spelling (letters all lower or all upper case), so that
+    formatting the bytes gives the text back exactly. Returns (flat uint8 array of 16 bytes per row, form).
+    """
+    if col.logical not in ("string", "large_string"):
+        return None
+    ids, offs, data = col.values
+    n_dict = len(offs) - 1
+    if n_dict < 2 or len(ids) == 0 or n_dict * 4 < len(ids):
+        return None
+    lens = np.diff(offs)
+    width = int(lens[0])
+    if width not in (32, 36) or (lens != width).any():
+        return None
+    grid = np.asarray(data[int(offs[0]):int(offs[0]) + n_dict * width]).reshape(n_dict, width)
+    if width == 36:
+        if (grid[:, _UUID_DASHES] != 0x2D).any():
+            return None
+        grid = np.delete(grid, _UUID_DASHES, axis=1)
+    nib = _HEX_VAL[grid]
+    if (nib == 255).any():
+        return None
+    lower, upper = bool((grid >= 0x61).any()), bool(((grid >= 0x41) & (grid <= 0x46)).any())
+    if lower and upper:
+        return None
+    raw = ((nib[:, 0::2] << 4) | nib[:, 1::2]).astype(np.uint8)
+    form = ("upper" if upper else "lower") if width == 36 else ("hex-upper" if upper else "hex-lower")
+    return np.ascontiguousarray(raw[ids]).reshape(-1), form
+
+
+def _uuid_format(raw: np.ndarray, form: str) -> np.ndarray:
+    """Inverse of _uuid_strings: (n, 16) bytes -> (n, 32 or 36) text bytes."""
+    if form not in _UUID_FORMS:
+        raise AuraFormatError(f"unknown UUID spelling {form!r} in the file's type metadata")
+    digits = np.frombuffer(b"0123456789ABCDEF" if form.endswith("upper") else b"0123456789abcdef", dtype=np.uint8)
+    raw = np.asarray(raw).reshape(-1, 16)
+    hx = np.empty((len(raw), 32), dtype=np.uint8)
+    hx[:, 0::2] = digits[raw >> 4]
+    hx[:, 1::2] = digits[raw & 15]
+    if form.startswith("hex"):
+        return hx
+    out = np.full((len(raw), 36), 0x2D, dtype=np.uint8)
+    out[:, 0:8], out[:, 9:13], out[:, 14:18], out[:, 19:23], out[:, 24:36] = \
+        hx[:, 0:8], hx[:, 8:12], hx[:, 12:16], hx[:, 16:20], hx[:, 20:32]
+    return out
+
+
+def _fixed_text(raw: np.ndarray, valid: Any = None) -> Any:
+    """(n, width) text bytes as an Arrow large_string array."""
+    n, width = raw.shape
+    offs = np.arange(n + 1, dtype=np.int64) * width
+    return pa.Array.from_buffers(pa.large_string(), n, [valid, pa.py_buffer(offs), pa.py_buffer(np.ascontiguousarray(raw))])
+
+
 def _template_strings(col: Column) -> tuple[np.ndarray, dict[str, Any]] | None:
     """Strings that all share one layout and differ only in digits: clock times, dates, zero-padded ids.
 
@@ -779,6 +842,8 @@ class Writer:
                     if not streaming and p.kind == AURA_KIND_STR:
                         if _int_strings(col) is not None:
                             p.kind, p.int_string = AURA_KIND_INT64, True
+                        elif (uu := _uuid_strings(col)) is not None:
+                            p.kind, p.uuid = AURA_KIND_BYTES16, uu[1]
                         else:
                             tm = _template_strings(col)
                             if tm is not None:
@@ -931,7 +996,14 @@ class Writer:
                 buf, n8 = self._intern(i, plan, col)
                 is_f64 = 0
             else:
-                if plan.int_string or plan.template is not None:
+                if plan.uuid is not None:
+                    uu = _uuid_strings(col) if isinstance(col.values, tuple) else None
+                    if uu is None or uu[1] != plan.uuid:
+                        raise AuraTypeError(f"column {plan.name!r}: the values no longer fit the layout it was planned with")
+                    col = Column(col.name, "fixed_size_binary[16]", uu[0], col.nulls)
+                    plan_use = Plan(plan.name, "fixed_size_binary[16]", AURA_KIND_BYTES16, 0, plan.flags)
+                    buf, is_f64, n8 = _physical(col, plan_use, lossy=self._lossy, inferred=True)
+                elif plan.int_string or plan.template is not None:
                     ints = None
                     if isinstance(col.values, tuple):
                         if plan.int_string:
@@ -1982,8 +2054,12 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
         if n_dict == 0:
             ids = np.full(len(arr), 0, dtype=np.int64)
         return vals[ids]
-    if kind == AURA_KIND_BYTES16:
-        out: Any = arr
+    if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
+        raw = _uuid_format(arr, f.types[f.names[i]]["uuid"])
+        out: Any = np.char.decode(raw.view(f"S{raw.shape[1]}").ravel(), "ascii").astype(object) if pa is None else \
+            _fixed_text(raw).to_numpy(zero_copy_only=False)
+    elif kind == AURA_KIND_BYTES16:
+        out = arr
     elif kind == AURA_KIND_BOOL:
         if b == "null":
             return np.ma.masked_all(len(arr), dtype=np.bool_)
@@ -1996,9 +2072,7 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
         if pa is None:
             out = np.char.decode(raw.view(f"S{raw.shape[1]}").ravel(), "utf-8").astype(object)
         else:
-            offs = np.arange(len(arr) + 1, dtype=np.int64) * raw.shape[1]
-            out = pa.Array.from_buffers(pa.large_string(), len(arr), [None, pa.py_buffer(offs), pa.py_buffer(raw)]) \
-                .to_numpy(zero_copy_only=False)
+            out = _fixed_text(raw).to_numpy(zero_copy_only=False)
     elif arr.dtype == np.int64 and sl.scale > 0 and not _slot_out_f64(f, i, as_float):
         out = arr  # raw ticks requested (as_float=False), or an integer column declared with decimals
         if b in T._INT_TYPES and b != "int64":
@@ -2063,6 +2137,9 @@ def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> A
         out = d.take(idx)
         target = T.arrow_type(lg)
         return out.cast(target) if out.type != target else out
+    if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
+        out = _fixed_text(_uuid_format(arr, f.types[f.names[i]]["uuid"]), valid)
+        return out.cast(T.arrow_type(lg)) if lg != "large_string" else out
     if kind == AURA_KIND_BYTES16:
         return pa.Array.from_buffers(pa.binary(16), n, [valid, pa.py_buffer(np.ascontiguousarray(arr))])
     if kind == AURA_KIND_BOOL:
@@ -2071,10 +2148,7 @@ def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> A
         out = prim(arr, pa.int64()).cast(pa.string())
         return out.cast(T.arrow_type(lg)) if lg != "string" else out
     if f.flag(i, "tmpl"):
-        raw = _template_format(arr, f.types[f.names[i]]["tmpl"])
-        width = raw.shape[1]
-        offs = np.arange(n + 1, dtype=np.int64) * width
-        out = pa.Array.from_buffers(pa.large_string(), n, [valid, pa.py_buffer(offs), pa.py_buffer(raw)])
+        out = _fixed_text(_template_format(arr, f.types[f.names[i]]["tmpl"]), valid)
         return out.cast(T.arrow_type(lg)) if lg != "large_string" else out
     if b == "decimal":
         bits, _prec, _scale = T.decimal_params(lg)
