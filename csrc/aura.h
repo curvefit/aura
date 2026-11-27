@@ -30,7 +30,7 @@ enum {
     AURA_KIND_FLOAT64 = 1,  /* Scaled fixed-point int64 (scale 0..18) or raw IEEE bits (scale=255) */
     AURA_KIND_BOOL    = 2,  /* uint8 0/1 */
     AURA_KIND_BYTES16 = 3,  /* 16-byte UUID / fixed binary ID */
-    AURA_KIND_STR     = 4   /* Dictionary-coded UTF-8 string */
+    AURA_KIND_STR     = 4   /* Dictionary-coded byte string (any bytes; UTF-8 by convention) */
 };
 
 /* Slot flags */
@@ -144,7 +144,7 @@ typedef struct {
    - INT64 / scaled FLOAT64: data points to int64_t[N] (or double[N] if input_is_f64 != 0)
    - BOOL: data points to uint8_t[N]
    - BYTES16: data points to uint8_t[16 * N]
-   - STR: data points to int32_t[N] dictionary indices (or offsets+utf8 via string table)
+   - STR: data points to int32_t[N] dictionary ids returned by aura_writer_intern (on a NULL row the id is ignored)
    - nulls: optional uint8_t[N] where 1 = NULL, 0 = valid (NULL pointer if non-null) */
 typedef struct {
     const void    *data;
@@ -212,9 +212,21 @@ int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, 
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
 int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
-int  aura_writer_set_str_dict(AuraWriter *w, uint32_t slot_idx, const char *const *strs, uint32_t count);
+/* Intern `count` byte strings into the dictionary of STR slot `slot_idx`. String i is bytes[offsets[i] .. offsets[i+1]).
+   out_ids[i] receives its dictionary id: the existing id if an equal string was interned before, else the next free id
+   (ids are dense, assigned in first-seen order). Any bytes are allowed, including NUL and the empty string.
+   May be called any number of times, before or between batches, until aura_writer_finish. The dictionaries are
+   written at finish. Errors: AURA_ERR_ARGS (not a STR slot, offsets negative or decreasing, writer finished),
+   AURA_ERR_OVERFLOW (more than INT32_MAX distinct strings), AURA_ERR_NOMEM. On an error, strings before the
+   offending one may already be interned. */
+int  aura_writer_intern(AuraWriter *w, uint32_t slot_idx, const uint8_t *bytes, const int64_t *offsets,
+                        int64_t count, int32_t *out_ids);
+/* Rejects (AURA_ERR_ARGS, nothing written) a batch whose STR column holds an id outside [0, dictionary size)
+   on a row that is neither NULL nor omitted (AURA_SF_OMIT_WHEN_ZERO with a zero condition). */
 int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                              const int64_t *const *group_counts, const AuraColIn *cols);
+/* Writes the string dictionaries, the block directory and the trailer. AURA_ERR_OVERFLOW if a dictionary breaks
+   the decoder's memory bound (docs/SPEC.md section 2.2; needs a > 64 MiB dictionary compressing > ~4000x). */
 int  aura_writer_finish(AuraWriter *w);
 /* For in-memory buffer writers: retrieve owned bytes (valid until aura_writer_close) */
 const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);
@@ -234,9 +246,18 @@ const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
 /* out = want plus every slot the wanted slots are predicted from (what the decoder must execute) */
 void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want, AuraMask *out);
 
-/* String dictionary inspection */
-uint32_t    aura_file_str_count(const AuraFile *f, uint32_t slot_idx);
-const char *aura_file_str_get(const AuraFile *f, uint32_t slot_idx, uint32_t str_id, uint32_t *out_len);
+/* String dictionaries.
+   aura_file_str_count: number of entries of STR slot `slot_idx` (0 for other slots); read from the dictionary
+   section header at open, never decodes. */
+uint32_t aura_file_str_count(const AuraFile *f, uint32_t slot_idx);
+/* Whole dictionary of STR slot `slot_idx`; pointers stay valid until aura_file_close.
+   *out_offsets -> int64_t[count + 1] (out_offsets[0] == 0), *out_bytes -> concatenated entry bytes.
+   Entry i is (*out_bytes)[(*out_offsets)[i] .. (*out_offsets)[i+1]) and is not NUL-terminated.
+   The dictionary is decoded on first use (thread-safe; later calls are a lookup) and its record CRC32 is always
+   checked, whatever verify_crc was at open. Errors: AURA_ERR_ARGS (not a STR slot), AURA_ERR_CORRUPT,
+   AURA_ERR_CRC, AURA_ERR_NOMEM; an error is sticky for that slot. */
+int aura_file_str_dict(const AuraFile *f, uint32_t slot_idx, int64_t *out_count,
+                       const int64_t **out_offsets, const uint8_t **out_bytes);
 
 /* Metadata inspection */
 uint32_t       aura_file_meta_count(const AuraFile *f);
