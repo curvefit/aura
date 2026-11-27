@@ -182,7 +182,7 @@ not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES
 
 1. `1 <= num_slots <= 255`, `num_groups <= 8`.
 2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 11` or
-   `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x1F`.
+   `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x3F`.
 3. `ref_a`, `ref_b`, `ctx_slot` and `cond_slot` are each `0xFF` or less than `i`. A slot only refers to
    earlier slots, so slots can be decoded in index order.
 4. `NULLABLE` is not allowed on a `LADDER` or `STATE` slot.
@@ -204,6 +204,9 @@ not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES
     slots are contiguous: every slot between the first and the last of them is itself `LADDER` or
     `STATE`. The book is replayed once, at the last of these slots (7.2), so a slot in between could not
     read the values it would refer to.
+17. An `EXCEPTIONS` slot has kind `FLOAT64` and `scale <= 18`, no `OMIT_WHEN_ZERO`, a `pred_op` other
+    than `LADDER` and `STATE`, and is not the time slot. These all read the slot's ticks, which do not
+    carry the exceptions (4.6).
 
 A written file never contains the AUTO value `255` (5.4). The reader refuses a header in which any
 `pred_op` or `ctx_mode` is AUTO (`AURA_ERR_CORRUPT`).
@@ -336,10 +339,10 @@ it is used by `LADDER` (7.5).
 | `L` (`LADDER`) | one lane of `n` ladder residuals, with contexts (7.5) |
 | `ST[k]` (`STATE`) | one lane of `n` items with 3 special codes, with contexts (7.3) |
 | `OMIT_WHEN_ZERO` | one lane of the present rows only, 1 special code (null), no contexts (4.5) |
-| any other slot | the null lane if the slot has one (below), then the value lane (5.1) |
+| any other slot | the null lane if the slot has one (below), then the value lane (5.1), then the exception section if the slot has `EXCEPTIONS` (4.6) |
 
-Each non-`BYTES16` slot thus has exactly one lane, or two when it has a null lane. A lane is present even
-when it has no items (it is then `L_EMPTY`). A reader that does not need a slot skips its lane(s) using
+Each non-`BYTES16` slot thus has exactly one lane, or two when it has a null lane (plus the exception
+section of 4.6). A lane is present even when it has no items (it is then `L_EMPTY`). A reader that does not need a slot skips its lane(s) using
 the length prefixes.
 
 How nulls are stored depends on the predictor (`slot_null_lane`):
@@ -385,6 +388,39 @@ Item decoding, for each row `k` that the lane covers:
 - else: `x[k] = r`.
 
 Rows the lane does not cover have stored value 0 and are not null.
+
+### 4.6 Exceptions (`EXCEPTIONS`)
+
+A `FLOAT64` slot with a decimal scale stores integer ticks, and a reader turns tick `t` into the double
+`grid(t) = (double)t / 10^scale` (one correctly rounded IEEE-754 division). Most columns of computed
+prices are exact on such a grid except for a few values: an average that lands one ULP off `x.x5`, a
+sub-penny print in a penny column, a `-0.0`, an infinity. With the `EXCEPTIONS` flag those values are kept
+bit for bit as exceptions instead of forcing the whole column to raw bits or a finer scale.
+
+The exception section follows the slot's value lane in every block (also when the block has no rows):
+
+```text
+uv m                     exceptions in this block, <= n (the slot's rows in the block)
+if m > 0:
+    lane gap[0 .. m-1]   row of exception e = row(e-1) + 1 + gap[e], with row(-1) = -1
+    lane delta[0 .. m-1] bits(value) = bits(grid(x[row])) + delta (wrapping uint64 addition)
+```
+
+Both lanes have no contexts and no special codes. Every gap is non-negative and every row is less than
+`n`, so rows rise strictly. No exception is on a null row. The stored ticks `x[k]` are what predictors,
+contexts and references see, exactly as without the flag; the exceptions only change the doubles a
+reader hands out. A slot with `EXCEPTIONS` can therefore only be read as doubles: the reference reader
+returns `AURA_ERR_ARGS` when a caller asks for its raw ticks.
+
+Writer side (for reference): with `EXCEPTIONS`, a value whose `grid(llround(v * 10^scale))` is not `v`
+bit for bit becomes an exception; its tick is the nearest one, or the previous row's tick when `v` has
+no tick (NaN, an infinity, or beyond 2^53 ticks), so the tick column stays smooth for the predictor. A
+writer may set the flag on any qualifying slot; a block without exceptions costs one byte (`m = 0`).
+`aura_f64_plan_scale` is how the reference bindings choose the scale: the one with the smallest
+estimated size when at most 1 value in 16 misses the grid and the saving is at least 2%, never finer than
+the smallest scale that fits every value. The Python binding keeps one scale for double columns that fit
+the same scale exactly, so predictors across columns (ask from bid) keep working, and turns the flag on
+for every decimal double column of a streamed file, so later batches may hold values off the grid.
 
 ---
 
@@ -473,6 +509,7 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 | `0x04` | `AURA_SF_OMIT_WHEN_ZERO` | Store only rows whose condition slot is non-zero and not null (4.5). |
 | `0x08` | `AURA_SF_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
 | `0x10` | `AURA_SF_SNAP_CLEAR` | Marks the snapshot slot: a non-zero value starts a book snapshot (7.6) and feeds `DEPTH8`. |
+| `0x20` | `AURA_SF_EXCEPTIONS` | A decimal `FLOAT64` slot keeps values off its grid bit for bit as per-block exceptions (4.6). |
 
 ### 5.4 AUTO planning
 
@@ -1058,6 +1095,7 @@ Block (when decoded):
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
   `ladder_mode <= 1`); null-lane items 0 or 1; book seed counts `<= 2^24` each and together at most the
   child rows of the earlier blocks (7.4);
+- exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null;
 - the block consumed exactly;
 - `STR` ids in range (8.1).
 

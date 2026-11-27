@@ -41,7 +41,10 @@ enum {
     AURA_SF_NULLABLE       = 0x02, /* Out-of-band NULL via sentinel */
     AURA_SF_OMIT_WHEN_ZERO = 0x04, /* Present only when cond_slot != 0 */
     AURA_SF_SHIFT_M1       = 0x08, /* Store v - 1 >= 0 when present */
-    AURA_SF_SNAP_CLEAR     = 0x10  /* Parent flag != 0 triggers snapshot eviction on HT */
+    AURA_SF_SNAP_CLEAR     = 0x10, /* Parent flag != 0 triggers snapshot eviction on HT */
+    AURA_SF_EXCEPTIONS     = 0x20  /* FLOAT64 at a decimal scale: values off the grid (binary rounding
+                                      noise, extra decimals, -0.0, +-inf, NaN) are kept bit for bit as
+                                      per-block exceptions; such a slot is read only as doubles */
 };
 
 /* Causal predictor opcodes */
@@ -209,6 +212,15 @@ uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n)
 uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n);
 int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
 int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+
+/* Scale for a double column whose slot may carry AURA_SF_EXCEPTIONS: the decimal scale (0..18), or 255
+   for raw bits, with the smallest estimated size when the few values that miss the grid are stored as
+   exceptions. Never larger than aura_f64_decimal_scale of the same data. Estimated on the first 65536
+   rows. *out_exceptions (optional) receives how many of the n non-null values miss the returned scale;
+   0 means the column is exact there and needs no exceptions. */
+uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions);
+/* Number of non-null values that are not exact at `scale` (0..18), or -1 for bad arguments */
+int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
 
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);

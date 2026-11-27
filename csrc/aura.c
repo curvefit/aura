@@ -2661,6 +2661,15 @@ int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n,
     return -1;
 }
 
+int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale) {
+    if (!x || scale > 18) return -1;
+    double p10 = P10D[scale];
+    int64_t miss = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (!(nulls && nulls[i]) && !f64_ticks_exact(x[i], p10)) miss++;
+    return miss;
+}
+
 void aura_schema_init(AuraSchema *s) {
     memset(s, 0, sizeof(*s));
     s->block_target = AURA_DEFAULT_BLOCK;
@@ -2709,7 +2718,12 @@ static int validate_schema(const AuraSchema *s) {
         if ((sl->slot_flags & AURA_SF_NULLABLE) && (sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE))
             return AURA_ERR_SCHEMA;
         if (sl->slot_flags & ~(AURA_SF_UNSIGNED | AURA_SF_NULLABLE | AURA_SF_OMIT_WHEN_ZERO | AURA_SF_SHIFT_M1 |
-                               AURA_SF_SNAP_CLEAR))
+                               AURA_SF_SNAP_CLEAR | AURA_SF_EXCEPTIONS))
+            return AURA_ERR_SCHEMA;
+        /* Exceptions patch the doubles of a decimal float column; a book, omit or time column reads ticks */
+        if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
+            (sl->phys_kind != AURA_KIND_FLOAT64 || sl->scale > 18 || (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) ||
+             sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE || s->ts_slot == (int16_t)i))
             return AURA_ERR_SCHEMA;
         if (sl->ctx_mode > AURA_CTX_PRICE_PATH5 && sl->ctx_mode != AURA_CTX_AUTO) return AURA_ERR_SCHEMA;
     }
@@ -2882,9 +2896,13 @@ static int extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t offs
         } else {
             const uint8_t *nl = (in->nulls && (sl->slot_flags & AURA_SF_NULLABLE)) ? in->nulls + offset : NULL;
             double mul = P10D[sl->scale];
-            int bad = 0;
-            for (int64_t i = 0; i < n; i++)
-                if (!f64_to_ticks(d[i], mul, &out[i]) && !(nl && nl[i])) bad = 1;
+            int bad = 0, exc = (sl->slot_flags & AURA_SF_EXCEPTIONS) != 0;
+            int64_t prev = 0;
+            for (int64_t i = 0; i < n; i++) {
+                if (f64_to_ticks(d[i], mul, &out[i])) prev = out[i];
+                else if (exc) out[i] = prev; /* NaN, inf, out of range: an exception on the previous tick */
+                else if (!(nl && nl[i])) bad = 1;
+            }
             if (bad) return -1;
         }
     } else {
@@ -2914,6 +2932,95 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
         }
     }
     return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)(ht->nslots < 64 ? ht->nslots : 64);
+}
+
+/* ---- Decimal scale with exceptions (aura_f64_plan_scale) ---------------------------------------------
+   A column whose values almost all sit on a decimal grid used to fall back to raw bits (or a needlessly
+   fine scale) because of a handful of values that do not: an average of two prices that lands one ULP off
+   x.x5, a few sub-penny prints, a -0.0. With AURA_SF_EXCEPTIONS those values are stored as exceptions and
+   the rest as ticks; this picks the scale by estimated size instead of "the smallest scale that fits all". */
+#define PLAN_SCALE_SAMPLE 65536
+
+/* Estimated bits of an integer lane: the cheaper of the values and their steps, after dividing out the
+   common factor that L_CDE divides out (6.3). */
+static double plan_lane_bits(HistHT *ht, const int64_t *x, int64_t n, int64_t *tmp) {
+    double best = 0.0;
+    for (int pass = 0; pass < 2; pass++) {
+        int64_t m = pass ? n - 1 : n;
+        if (m <= 0) continue;
+        uint64_t g = 0;
+        for (int64_t k = 0; k < m; k++) {
+            tmp[k] = pass ? wdiff(x[k + 1], x[k]) : x[k];
+            if (g != 1) g = gcd64(g, uabs64(tmp[k]));
+        }
+        if (g > 1 && g <= (uint64_t)INT64_MAX)
+            for (int64_t k = 0; k < m; k++) tmp[k] /= (int64_t)g;
+        double c = score_residuals(ht, tmp, m);
+        if (pass == 0 || c < best) best = c;
+    }
+    return best;
+}
+
+uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions) {
+    if (out_exceptions) *out_exceptions = 0;
+    if (!x || n <= 0) return 0;
+    uint8_t exact = aura_f64_decimal_scale(x, nulls, n);
+    if (exact == 0) return 0;
+    int64_t cap = n < PLAN_SCALE_SAMPLE ? n : PLAN_SCALE_SAMPLE, m = 0, valid = 0;
+    double  *v   = (double *)malloc(sizeof(double) * (size_t)cap);
+    int64_t *t   = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
+    int64_t *tmp = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
+    HistHT ht = {0};
+    uint8_t best_s = exact;
+    double best = 0.0;
+    int have = 0;
+    int smax = (exact == 255) ? 18 : (int)exact - 1; /* a scale finer than the exact one never helps */
+    if (!v || !t || !tmp || hht_reserve(&ht, cap) < 0) goto done;
+    for (int64_t k = 0; k < n && m < cap; k++)
+        if (!(nulls && nulls[k])) v[m++] = x[k];
+    if (m < 2) goto done;
+
+    for (int s = 0; s <= smax; s++) {
+        double p10 = P10D[s], exbits = 0.0;
+        int64_t ex = 0, prev = 0, k;
+        for (k = 0; k < m; k++) {
+            int64_t tk;
+            if (f64_to_ticks(v[k], p10, &tk)) prev = tk; else tk = prev;
+            t[k] = tk;
+            double back = (double)tk / p10;
+            if (memcmp(&back, &v[k], sizeof(double)) != 0) {
+                if (++ex * 16 > m) break; /* exceptions are for the rare value off the grid */
+                uint64_t a, b;
+                memcpy(&a, &v[k], 8);
+                memcpy(&b, &back, 8);
+                exbits += (double)bitlen64(zz((int64_t)(a - b)));
+            }
+        }
+        if (k < m) continue;
+        double c = plan_lane_bits(&ht, t, m, tmp) + exbits +
+                   (double)ex * (2.0 + (ex ? log2((double)m / (double)ex) : 0.0));
+        if (!have || c < best) { best = c; best_s = (uint8_t)s; have = 1; }
+    }
+    if (have) {
+        /* the option without exceptions: the exact scale, or raw bits */
+        if (exact == 255) memcpy(t, v, sizeof(int64_t) * (size_t)m);
+        else for (int64_t k = 0; k < m; k++) (void)f64_to_ticks(v[k], P10D[exact], &t[k]);
+        if (best > plan_lane_bits(&ht, t, m, tmp) * 0.98) best_s = exact; /* must save at least 2% */
+    }
+    if (best_s != exact) {
+        int64_t miss = 0;
+        for (int64_t k = 0; k < n; k++) {
+            if (nulls && nulls[k]) continue;
+            valid++;
+            if (!f64_ticks_exact(x[k], P10D[best_s])) miss++;
+        }
+        if (miss * 16 > valid) best_s = exact; /* the rows after the sample do not fit the grid */
+        else if (out_exceptions) *out_exceptions = miss;
+    }
+done:
+    free(v); free(t); free(tmp);
+    hht_free(&ht);
+    return best_s;
 }
 
 /* Column-name hints for the planner. The name is split into lower-case words at '_', other punctuation,
@@ -2997,7 +3104,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
     for (uint32_t i = 0; i < s->num_slots; i++) {
         AuraSlot *sl = &s->slots[i];
         dom[i] = infer_domain(sl);
-        if (s->ts_slot == AURA_TS_AUTO && sl->axis == 0 && dom[i] == 1 &&
+        if (s->ts_slot == AURA_TS_AUTO && sl->axis == 0 && dom[i] == 1 && !(sl->slot_flags & AURA_SF_EXCEPTIONS) &&
             (sl->phys_kind == AURA_KIND_INT64 || sl->phys_kind == AURA_KIND_FLOAT64))
             s->ts_slot = (int16_t)i;
         int64_t n = (sl->axis == 0) ? mp : mc;
@@ -3060,8 +3167,9 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
             continue;
         }
 
-        /* Axis 1 (Child) discovery: LADDER on price, STATE / OMIT_WHEN_ZERO / DIFF on quantities & counts */
-        if (sl->axis == 1) {
+        /* Axis 1 (Child) discovery: LADDER on price, STATE / OMIT_WHEN_ZERO / DIFF on quantities & counts.
+           A column with exceptions is never a book or omit column (validate_schema). */
+        if (sl->axis == 1 && !(sl->slot_flags & AURA_SF_EXCEPTIONS)) {
             int nullable_child = (sl->slot_flags & AURA_SF_NULLABLE) != 0;
             if (dom[i] == 2 && child_px_idx < 0 && s->num_groups > 0 && group_counts && !nullable_child) {
                 sl->pred_op  = AURA_OP_LADDER;
@@ -3343,6 +3451,47 @@ static inline int dom_allow_copy(const AuraSlot *sl) {
 }
 
 /* Encode one self-contained block (advancing writer's persistent BookHT state if 2-axis OP_STATE is used) */
+/* The exception section that ends the payload of an AURA_SF_EXCEPTIONS slot (docs/SPEC.md 4.6): the rows
+   whose double is not bit for bit (double)tick / 10^scale, the value every reader computes from the tick.
+     uv m; if m > 0: lane of m row gaps (row = previous row + 1 + gap, starting from -1),
+                     lane of m deltas (bits(value) - bits(grid value), wrapping)
+   The tick lane keeps the nearest tick (the previous one for NaN or inf), so predictors stay smooth. */
+static int enc_exceptions(BufW *out, const AuraSlot *sl, const AuraColIn *in, int64_t off, int64_t n,
+                          const int64_t *ticks, const uint8_t *nulls, int profile) {
+    int64_t m = 0;
+    int64_t *gap = NULL, *dlt = NULL;
+    const double *d = (in && in->data && in->input_is_f64) ? (const double *)in->data + off : NULL;
+    double p10 = P10D[sl->scale <= 18 ? sl->scale : 0];
+    for (int64_t k = 0; d && k < n; k++) {
+        double back = (double)ticks[k] / p10;
+        if (!(nulls && nulls[k]) && memcmp(&back, &d[k], sizeof(double)) != 0) m++;
+    }
+    bw_uv(out, (uint64_t)m);
+    if (m == 0) return out->err ? -1 : 0;
+    gap = (int64_t *)malloc(sizeof(int64_t) * (size_t)m);
+    dlt = (int64_t *)malloc(sizeof(int64_t) * (size_t)m);
+    int rc = -1;
+    if (gap && dlt) {
+        int64_t j = 0, prev = -1;
+        for (int64_t k = 0; k < n; k++) {
+            double back = (double)ticks[k] / p10;
+            if ((nulls && nulls[k]) || memcmp(&back, &d[k], sizeof(double)) == 0) continue;
+            uint64_t a, b;
+            memcpy(&a, &d[k], 8);
+            memcpy(&b, &back, 8);
+            gap[j] = k - prev - 1;
+            dlt[j] = (int64_t)(a - b);
+            prev = k;
+            j++;
+        }
+        if (enc_lane_int(out, gap, NULL, 0, NULL, 1, m, 0, profile) == 0 &&
+            enc_lane_int(out, dlt, NULL, 0, NULL, 1, m, 0, profile) == 0) rc = 0;
+    }
+    free(gap);
+    free(dlt);
+    return rc;
+}
+
 static int encode_block(const AuraSchema *s, BookHT *bht,
                         int64_t n_parent, int64_t n_child,
                         const int64_t *const *group_counts,
@@ -3763,6 +3912,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         int allow_cp = (op == AURA_OP_RAW && dom_allow_copy(sl));
         if (enc_lane_int(out_block, res_buf, has_null ? spc_buf : NULL, has_null ? 1 : 0,
                          nctx > 1 ? ctx_buf : NULL, nctx, lane_n, allow_cp, s->profile) < 0) goto fail;
+        if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
+            enc_exceptions(out_block, sl, &cols[i], off, n, xv, in_nulls, s->profile) < 0) goto fail;
     }
 
     rc = out_block->err ? out_block->err : AURA_OK;
@@ -3811,6 +3962,9 @@ typedef struct {
     int64_t   col_cap[AURA_MAX_SLOTS];
     uint8_t  *null_buf[AURA_MAX_SLOTS];
     int64_t   null_cap[AURA_MAX_SLOTS];
+    int64_t  *exc_buf[AURA_MAX_SLOTS]; /* exceptions of the block being decoded: rows, then deltas */
+    int64_t   exc_cap[AURA_MAX_SLOTS];
+    int64_t   exc_n[AURA_MAX_SLOTS];
     int64_t  *slot_bytes; /* when set: add the stored size of every skipped slot ([num_slots] = block overhead) */
 } WorkerScratch;
 
@@ -3822,7 +3976,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->ladder_res);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(ws->state_res[sc]); free(ws->state_spc[sc]); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
-    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); }
+    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
 }
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
@@ -3881,6 +4035,49 @@ static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t slot, int64_t n) {
 #define DEC_LANE(r_ptr, vals, spc, nsp, ctxp, nct, len, pconst) \
     dec_lane_int_ex((r_ptr), (vals), (spc), (nsp), (ctxp), (nct), (len), (pconst), \
                     ws->sym_buf, ws->sym_cap, ws->csym_buf, ws->sym_cap)
+
+/* Exception section of slot i (enc_exceptions): rows are checked to rise, stay inside the block and avoid
+   null rows; they are kept in ws until the slot is emitted. skip_only: validate the count and step over. */
+static int dec_exceptions(BufR *r, WorkerScratch *ws, uint32_t i, int64_t n, const uint8_t *nulls, int skip_only) {
+    uint64_t m = br_uv(r);
+    if (r->err || m > (uint64_t)n) return -1;
+    ws->exc_n[i] = 0;
+    if (m == 0) return 0;
+    if (skip_only) return (skip_lane(r) < 0 || skip_lane(r) < 0) ? -1 : 0;
+    if (ws->exc_cap[i] < 2 * (int64_t)m) {
+        int64_t *p = (int64_t *)realloc(ws->exc_buf[i], sizeof(int64_t) * 2 * (size_t)m);
+        if (!p) return -2;
+        ws->exc_buf[i] = p;
+        ws->exc_cap[i] = 2 * (int64_t)m;
+    }
+    int64_t *rows = ws->exc_buf[i], *dlt = rows + m;
+    if (DEC_LANE(r, rows, NULL, 0, NULL, 1, (int64_t)m, NULL) < 0) return -1;
+    if (DEC_LANE(r, dlt, NULL, 0, NULL, 1, (int64_t)m, NULL) < 0) return -1;
+    int64_t prev = -1;
+    for (uint64_t j = 0; j < m; j++) {
+        if (rows[j] < 0 || rows[j] >= n - 1 - prev) return -1;
+        prev += 1 + rows[j];
+        rows[j] = prev;
+        if (nulls && nulls[prev]) return -1;
+    }
+    ws->exc_n[i] = (int64_t)m;
+    return 0;
+}
+
+/* Overwrite the exception rows of an emitted double column: grid value of the tick plus the stored delta */
+static void apply_exceptions(const WorkerScratch *ws, uint32_t i, const int64_t *ticks, uint8_t scale,
+                             double *dst) {
+    int64_t m = ws->exc_n[i];
+    const int64_t *rows = ws->exc_buf[i], *dlt = rows + m;
+    double p10 = P10D[scale <= 18 ? scale : 0];
+    for (int64_t j = 0; j < m; j++) {
+        double g = (double)ticks[rows[j]] / p10;
+        uint64_t u;
+        memcpy(&u, &g, 8);
+        u += (uint64_t)dlt[j];
+        memcpy(&dst[rows[j]], &u, 8);
+    }
+}
 
 /* str_counts[i]: dictionary size of STR slot i (ids on emitted rows are validated against it) */
 static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws,
@@ -4045,6 +4242,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (i == 0 && ws->slot_bytes) ws->slot_bytes[s->num_slots] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
             if (slot_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_slot && skip_lane(&r) < 0) goto fail;
+            if ((sl->slot_flags & AURA_SF_EXCEPTIONS) && dec_exceptions(&r, ws, i, n, NULL, 1) < 0) goto fail;
             if (ws->slot_bytes) ws->slot_bytes[i] += r.p - lane0;
             continue;
         }
@@ -4245,6 +4443,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 for (int64_t k = 0; k < n; k++)
                     xv[k] = wadd(eval_product_pred(va[k], vb[k], shift), res_buf[k]);
             }
+            if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
+                int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0);
+                if (erc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+                if (erc < 0) goto fail;
+            }
         }
 
         /* Execute fused L2-cache replay once all needed OP_LADDER + OP_STATE lanes are unpacked! */
@@ -4398,8 +4601,12 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     else memset(out_cols[i].nulls + off, 0, (size_t)n);
                 }
             } else {
+                int exc = (sl->slot_flags & AURA_SF_EXCEPTIONS) != 0;
+                /* ticks cannot hold the exceptions: such a slot is only ever handed out as doubles */
+                if (exc && !out_cols[i].out_is_f64) { rc = AURA_ERR_ARGS; goto fail; }
                 emit_numeric_col(col_i64[i], col_null[i], n, sl->scale, out_cols[i].out_is_f64,
                                  out_cols[i].data, out_cols[i].nulls, off, use_nt);
+                if (exc && ws->exc_n[i] > 0) apply_exceptions(ws, i, col_i64[i], sl->scale, (double *)out_cols[i].data + off);
             }
         }
     }

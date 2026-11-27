@@ -14,6 +14,10 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   against the next level already resting in the book, which makes repeated snapshots of the same levels
   almost free.
 - Lead prices are reset at every block, so a block never depends on the one before it.
+- New slot flag `EXCEPTIONS` (`0x20`): a decimal float column keeps the few values that miss its grid
+  (an average one ULP off `x.x5`, a sub-penny print, `-0.0`, an infinity) bit for bit as per-block
+  exceptions, instead of falling back to raw bits or a finer scale for the whole column. Such a column
+  is always read as doubles.
 
 ### Core
 
@@ -31,6 +35,8 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - The build without AVX2 compiles without warnings.
 - In a price-keyed order book the writer refuses a price of `INT64_MIN` (the depth view's mark for a
   missing level) and a negative quantity, which the depth view would misread.
+- `aura_f64_plan_scale` picks a double column's scale by estimated size when values off the grid can be
+  exceptions; `aura_f64_count_inexact` counts the values that miss a scale.
 - A block's book seed may hold at most as many levels as there are child rows in earlier blocks. A 3 KB
   damaged file could claim 2^24 levels and take 4 GB before it was refused; it is now refused at once.
 
