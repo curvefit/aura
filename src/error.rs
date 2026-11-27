@@ -36,7 +36,7 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    fn from_code(code: c_int) -> Self {
+    pub(crate) fn from_code(code: c_int) -> Self {
         match code {
             ffi::AURA_ERR_ARGS => ErrorKind::InvalidArgument,
             ffi::AURA_ERR_NOMEM => ErrorKind::OutOfMemory,

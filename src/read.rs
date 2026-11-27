@@ -169,14 +169,20 @@ impl File {
     /// always checked when it is first decoded.)
     pub fn from_bytes_opts(bytes: Vec<u8>, verify_crc: bool) -> Result<Self> {
         let mut ptr = ptr::null_mut();
-        check(unsafe {
+        let rc = unsafe {
             ffi::aura_file_open_mem(
                 &mut ptr,
                 bytes.as_ptr(),
                 bytes.len() as i64,
                 verify_crc as c_int,
             )
-        })?;
+        };
+        if rc == ffi::AURA_ERR_CORRUPT {
+            let tail = &bytes[bytes.len().saturating_sub(4)..];
+            let why = crate::util::corrupt_reason(&bytes, tail, bytes.len() as u64);
+            return Err(Error::new(crate::ErrorKind::from_code(rc), why));
+        }
+        check(rc)?;
         Ok(Self {
             ptr,
             _owned_bytes: Some(bytes),

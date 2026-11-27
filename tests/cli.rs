@@ -150,7 +150,7 @@ fn user_errors_exit_1_with_a_message_and_no_panic() {
         (vec!["info", s(&missing)], "No such file or directory"),
         (vec!["verify", s(&missing)], "No such file or directory"),
         (vec!["info", s(&d)], "is a directory"),
-        (vec!["info", s(&text)], "corrupt"),
+        (vec!["info", s(&text)], "not an Aura file"),
         (
             vec!["info", s(&good), "extra"],
             "unexpected argument 'extra'",

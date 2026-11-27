@@ -226,3 +226,19 @@ fn column_bytes_add_up() {
     assert_eq!(read(&p).finish().unwrap().parent_rows(), n as usize);
     std::fs::remove_file(&p).ok();
 }
+
+#[test]
+fn unreadable_bytes_say_why() {
+    let batch = Batch::new(vec![("v", Column::Int64((0..1000).collect()))]).unwrap();
+    let good = write_to_vec(&batch).unwrap();
+    let cases: [(Vec<u8>, &str); 3] = [
+        (Vec::new(), "empty"),
+        (b"just some text, not a table".to_vec(), "not an Aura file"),
+        (good[..good.len() / 2].to_vec(), "truncated"),
+    ];
+    for (bytes, want) in cases {
+        let e = File::from_bytes(bytes).unwrap_err();
+        assert!(e.to_string().contains(want), "{e}");
+        assert_eq!(e.kind(), aura::ErrorKind::Corrupt);
+    }
+}

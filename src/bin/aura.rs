@@ -322,7 +322,10 @@ fn verify(path: &Path) -> CliResult {
 
 fn bench(path: &Path, threads: usize) -> CliResult {
     let f = File::open(path)?;
-    let pr = f.parent_rows().max(1);
+    if f.parent_rows() == 0 {
+        return print_out("nothing to time: the file has no rows");
+    }
+    let pr = f.parent_rows();
     let reps = if pr > 10_000_000 { 5 } else { 20 };
 
     let _ = f.query().threads(threads).verify_crc(false).finish()?;
