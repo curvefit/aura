@@ -2388,6 +2388,22 @@ static inline int64_t sdist(int64_t a, int64_t b) {
     return d > INT64_MAX ? INT64_MAX : (d < INT64_MIN ? INT64_MIN : (int64_t)d);
 }
 
+/* Ladder walk: ticks from `px_prev`, moving away from the best price of side g, to the next resting level.
+   Returns 1 (the neighbouring tick) when the side is empty or no level rests within the 256-tick window.
+   A message that lists the levels it already has, in order, then costs nothing for its prices. */
+static inline int64_t bht_next_gap(const BookHT *b, int g, int64_t px_prev) {
+    if (!b->has_best[g]) return 1;
+    int64_t d = (g == 0) ? sdist(b->best_px[0], px_prev) : sdist(px_prev, b->best_px[1]);
+    if (d >= 255 || d < -(1LL << 40)) return 1;
+    int from = d < 0 ? 0 : (int)d + 1;
+    for (int w = from >> 6; w < 4; w++) {
+        uint64_t m = b->bbo_bits[g][w];
+        if (w == (from >> 6)) m &= ~0ULL << (from & 63);
+        if (m) return (int64_t)((w << 6) + __builtin_ctzll(m)) - d;
+    }
+    return 1;
+}
+
 /* Incremental O(1) TZCNT BBO update after setting primary resting size `new_qty` at `(g, px)` */
 static inline void bht_update_bbo(BookHT *b, int g, int64_t px, int64_t new_qty) {
     if (g < 0 || g > 1) return;
@@ -3328,7 +3344,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     uint8_t *spc_buf = (uint8_t *)malloc((size_t)max_rows);
     uint8_t *ctx_buf = (uint8_t *)malloc((size_t)max_rows);
     int64_t *gc_local[AURA_MAX_GROUPS] = {0};
-    int64_t *ladder_res = NULL;
+    int64_t *ladder_res = NULL, *ladder_walk = NULL;
+    int ladder_mode = 0; /* 0: gap to the previous level minus one tick; 1: gap minus the walk prediction */
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
     int rc = AURA_ERR_NOMEM;
@@ -3400,10 +3417,16 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     }
 
     /* Pre-compute coupled OP_LADDER & OP_STATE residuals in one pass over messages! */
+    int ladder_can_walk = s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 &&
+                          s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0;
     if (s->num_groups > 0 && (ladder_slot >= 0 || n_state_cols > 0) && n_child > 0) {
         if (ladder_slot >= 0) {
             ladder_res = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
             if (!ladder_res) goto fail;
+            if (ladder_can_walk) {
+                ladder_walk = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
+                if (!ladder_walk) goto fail;
+            }
         }
         for (int sc = 0; sc < n_state_cols; sc++) {
             state_res[sc] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
@@ -3439,6 +3462,15 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                         ladder_res[pos + k] = (dir < 0)
                             ? wdiff(wdiff(px[k - 1], px[k]), 1)
                             : wdiff(wdiff(px[k], px[k - 1]), 1);
+                    }
+                    if (ladder_walk) {
+                        /* Same gaps against the next resting level instead of the next tick. The book is
+                           the one before this side's updates, exactly as the reader has it at this point. */
+                        ladder_walk[pos] = r0;
+                        for (int64_t k = 1; k < cnt; k++) {
+                            int64_t pg = (g < 2) ? bht_next_gap(bht, g, px[k - 1]) : 1;
+                            ladder_walk[pos + k] = wdiff(wadd(ladder_res[pos + k], 1), pg);
+                        }
                     }
                 }
 
@@ -3502,6 +3534,22 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
             }
         }
+    }
+
+    if (ladder_can_walk) {
+        /* Keep whichever residual set is cheaper for this block; one byte tells the reader which */
+        uint64_t cost_gap = 0, cost_walk = 0;
+        for (int64_t k = 0; k < n_child; k++) {
+            uint64_t a = (uint64_t)(ladder_res[k] < 0 ? ~ladder_res[k] : ladder_res[k]);
+            uint64_t b = (uint64_t)(ladder_walk[k] < 0 ? ~ladder_walk[k] : ladder_walk[k]);
+            cost_gap  += a ? (uint64_t)(66 - __builtin_clzll(a)) : (ladder_res[k] != 0);
+            cost_walk += b ? (uint64_t)(66 - __builtin_clzll(b)) : (ladder_walk[k] != 0);
+        }
+        if (cost_walk < cost_gap) {
+            ladder_mode = 1;
+            int64_t *t = ladder_res; ladder_res = ladder_walk; ladder_walk = t;
+        }
+        bw_u8(out_block, (uint8_t)ladder_mode);
     }
 
     /* Write scalar seeds + per-block slot flags.
@@ -3690,6 +3738,7 @@ fail:
     for (uint32_t i = 0; i < s->num_slots; i++) free(col_i64[i]);
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc_local[g]);
     free(ladder_res);
+    free(ladder_walk);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
     free(res_buf); free(spc_buf); free(ctx_buf);
     return rc;
@@ -3841,6 +3890,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     uint8_t *spc_buf = ws->spc_buf;
     uint8_t *ctx_buf = ws->ctx_buf;
     int64_t *ladder_res = NULL;
+    int ladder_mode = 0;
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
     int rc = AURA_ERR_CORRUPT;
@@ -3904,6 +3954,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             for (int g = 0; g < s->num_groups; g++) init_px[g] = br_sv(&r);
             if (r.err) goto fail;
         }
+    }
+
+    if (s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
+        ladder_mode = br_u8(&r);
+        if (r.err || ladder_mode > 1) goto fail;
     }
 
     /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
@@ -4190,9 +4245,10 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                             bht->prev_lead_px[g] = px[0];
                             bht->has_lead_px[g]  = 1;
                             for (int64_t k = 1; k < cnt; k++) {
+                                int64_t pg = (ladder_mode && g < 2) ? bht_next_gap(bht, g, px[k - 1]) : 1;
                                 px[k] = (dir < 0)
-                                    ? wdiff(px[k - 1], wadd(ladder_res[pos + k], 1))
-                                    : wadd(px[k - 1], wadd(ladder_res[pos + k], 1));
+                                    ? wdiff(px[k - 1], wadd(ladder_res[pos + k], pg))
+                                    : wadd(px[k - 1], wadd(ladder_res[pos + k], pg));
                             }
                         }
 
