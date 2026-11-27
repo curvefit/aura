@@ -592,6 +592,56 @@ impl Schema {
         Ok(s)
     }
 
+    /// Name the time column that [`ReadBuilder::range`](crate::ReadBuilder::range) filters on and the
+    /// block index records. It must be a parent `Int64` column (or a decimal `Float64` column, filtered
+    /// in ticks).
+    ///
+    /// By default the first [`Col::timestamp`] column is the time column; a schema without one (for
+    /// example from [`Batch::infer_schema`](crate::Batch::infer_schema)) lets the writer pick the first
+    /// parent integer column named like a time (`ts`, `time`, `timestamp`, `date`, `*_time`, ...).
+    pub fn with_time_column(mut self, name: &str) -> Result<Self> {
+        let idx = self
+            .slot_index(name)
+            .ok_or_else(|| Error::schema(format!("time column '{name}' is not in the schema")))?;
+        let sl = &self.raw.slots[idx];
+        let ok = sl.axis == 0
+            && (sl.phys_kind == ffi::AURA_KIND_INT64
+                || (sl.phys_kind == ffi::AURA_KIND_FLOAT64 && sl.scale != RAW_FLOAT_SCALE));
+        if !ok {
+            return Err(Error::schema(format!(
+                "time column '{name}' must be a parent Int64 column (or a decimal Float64 column)"
+            )));
+        }
+        self.raw.ts_slot = idx as i16;
+        Ok(self)
+    }
+
+    /// Write the file without a time column: no column is picked automatically, and
+    /// [`ReadBuilder::range`](crate::ReadBuilder::range) on the file is an error.
+    pub fn without_time_column(mut self) -> Self {
+        self.raw.ts_slot = ffi::AURA_TS_NONE;
+        self
+    }
+
+    /// Restore the default: the writer picks the time column from the column names.
+    pub fn with_auto_time_column(mut self) -> Self {
+        self.raw.ts_slot = ffi::AURA_TS_AUTO;
+        self
+    }
+
+    /// The time column's position, if the schema has one (always `None` for an automatic choice that
+    /// the writer has not made yet).
+    pub fn time_slot(&self) -> Option<usize> {
+        usize::try_from(self.raw.ts_slot)
+            .ok()
+            .filter(|&i| i < self.num_slots())
+    }
+
+    /// The time column's name, if the schema has one.
+    pub fn time_column(&self) -> Option<&str> {
+        self.time_slot().map(|i| self.slot_name(i))
+    }
+
     /// Number of columns.
     pub fn num_slots(&self) -> usize {
         (self.raw.num_slots as usize).min(MAX_COLUMNS)

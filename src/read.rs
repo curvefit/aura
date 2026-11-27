@@ -210,6 +210,24 @@ impl File {
         map
     }
 
+    /// Smallest and largest value of the time column over all blocks, or `None` when the file has no
+    /// time column or no rows.
+    pub fn time_range(&self) -> Option<(i64, i64)> {
+        self.schema().time_slot()?;
+        let mut range: Option<(i64, i64)> = None;
+        for b in 0..self.num_blocks() {
+            let bi = self.block_info(b)?;
+            if bi.parent_rows <= 0 {
+                continue;
+            }
+            range = Some(match range {
+                None => (bi.min_ts, bi.max_ts),
+                Some((lo, hi)) => (lo.min(bi.min_ts), hi.max(bi.max_ts)),
+            });
+        }
+        range
+    }
+
     pub fn query(&self) -> ReadBuilder<'_> {
         ReadBuilder {
             file: Some(self),
@@ -292,6 +310,22 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
+    fn has_range(&self) -> bool {
+        self.start_ts.is_some() || self.end_ts.is_some()
+    }
+
+    /// The file's time column, or an error when a range was requested and the file has none.
+    fn time_slot(&self, schema: &Schema) -> Result<Option<usize>> {
+        let ts = schema.time_slot();
+        if ts.is_none() && self.has_range() {
+            return Err(Error::custom(
+                "range() needs a time column and this file has none (name one when writing with \
+                 Schema::with_time_column or WriteOptions::time_column)",
+            ));
+        }
+        Ok(ts)
+    }
+
     /// Materialize a dense Top-K L2 Order Book snapshot (`depth = 1` for BBO, `depth = 10` for Top-10).
     pub fn depth(self, k: usize) -> Result<DepthBook> {
         let owned;
@@ -302,6 +336,7 @@ impl<'a> ReadBuilder<'a> {
                 &owned
             }
         };
+        self.time_slot(&f.schema())?;
         let (mut b0, mut b1, mut pr, mut cr) = (0i64, 0i64, 0i64, 0i64);
         check(unsafe {
             ffi::aura_file_select_blocks(
@@ -432,12 +467,8 @@ impl<'a> ReadBuilder<'a> {
         }
 
         /* If row-level timestamp filtering is active, ensure ts_slot is also decoded */
-        let need_ts_filter = self.start_ts.is_some() || self.end_ts.is_some();
-        let ts_idx = if schema.raw.ts_slot >= 0 {
-            Some(schema.raw.ts_slot as usize)
-        } else {
-            None
-        };
+        let need_ts_filter = self.has_range();
+        let ts_idx = self.time_slot(&schema)?;
         let mut decode_mask = want_mask;
         if need_ts_filter {
             if let Some(ti) = ts_idx {

@@ -6,7 +6,7 @@ use std::ptr;
 use crate::batch::{Batch, BatchColumn, Column};
 use crate::error::{check, Error, ErrorKind, Result};
 use crate::ffi;
-use crate::schema::{fixed_name, Axis, Schema};
+use crate::schema::{fixed_name, Axis, Profile, Schema};
 
 /// Streaming writer for `.aura` files or in-memory buffers.
 pub struct Writer {
@@ -360,18 +360,105 @@ impl Drop for Writer {
     }
 }
 
-/// Write a `Batch` to a file path with zero-configuration `AUTO` discovery.
+/// Time column choice of [`WriteOptions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TimeColumn {
+    /// The writer picks the first parent integer column named like a time (the default).
+    #[default]
+    Auto,
+    /// This column is the time column.
+    Named(String),
+    /// The file has no time column.
+    None,
+}
+
+/// Options for [`write_with`] and [`write_to_vec_with`], which infer the schema from the batch.
+#[derive(Debug, Clone, Default)]
+pub struct WriteOptions {
+    time_column: TimeColumn,
+    round_floats: bool,
+    block_size: Option<u32>,
+    profile: Option<Profile>,
+}
+
+impl WriteOptions {
+    /// Default options: automatic time column, no float rounding, default block size and profile.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Use column `name` as the time column (see [`Schema::with_time_column`]).
+    pub fn time_column(mut self, name: &str) -> Self {
+        self.time_column = TimeColumn::Named(name.to_string());
+        self
+    }
+
+    /// Write the file without a time column (see [`Schema::without_time_column`]).
+    pub fn no_time_column(mut self) -> Self {
+        self.time_column = TimeColumn::None;
+        self
+    }
+
+    /// Allow rounding of decimal float columns (see [`Writer::set_float_rounding`]).
+    pub fn round_floats(mut self, yes: bool) -> Self {
+        self.round_floats = yes;
+        self
+    }
+
+    /// Target parent rows per block (see [`Schema::with_block_size`]).
+    pub fn block_size(mut self, rows: u32) -> Self {
+        self.block_size = Some(rows);
+        self
+    }
+
+    /// Encoder profile (see [`Schema::with_profile`]).
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    fn schema_for(&self, batch: &Batch) -> Result<Schema> {
+        let mut s = batch.infer_schema()?;
+        s = match &self.time_column {
+            TimeColumn::Auto => s,
+            TimeColumn::Named(n) => s.with_time_column(n)?,
+            TimeColumn::None => s.without_time_column(),
+        };
+        if let Some(b) = self.block_size {
+            s = s.with_block_size(b);
+        }
+        if let Some(p) = self.profile {
+            s = s.with_profile(p);
+        }
+        Ok(s)
+    }
+}
+
+/// Write `batch` to a file with a schema inferred from it ([`Batch::infer_schema`]) and automatic
+/// predictor and time-column choice.
 pub fn write(path: impl AsRef<Path>, batch: &Batch) -> Result<()> {
-    let schema = batch.infer_schema()?;
+    write_with(path, batch, &WriteOptions::default())
+}
+
+/// Write `batch` to an in-memory `Vec<u8>`, like [`write`].
+pub fn write_to_vec(batch: &Batch) -> Result<Vec<u8>> {
+    write_to_vec_with(batch, &WriteOptions::default())
+}
+
+/// [`write`] with options.
+pub fn write_with(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) -> Result<()> {
+    let schema = opts.schema_for(batch)?;
     let mut w = Writer::create(path, &schema)?;
+    w.set_float_rounding(opts.round_floats);
     w.write_batch(batch)?;
     w.finish()
 }
 
-/// Write a `Batch` to an in-memory `Vec<u8>` with zero-configuration `AUTO` discovery.
-pub fn write_to_vec(batch: &Batch) -> Result<Vec<u8>> {
-    let schema = batch.infer_schema()?;
+/// [`write_to_vec`] with options.
+pub fn write_to_vec_with(batch: &Batch, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let schema = opts.schema_for(batch)?;
     let mut w = Writer::create_memory(&schema)?;
+    w.set_float_rounding(opts.round_floats);
     w.write_batch(batch)?;
     w.finish_into_vec()
 }

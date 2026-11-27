@@ -33,4 +33,6 @@ pub use schema::{
     Axis, Col, ColumnInfo, Kind, Profile, Schema, MAX_COLUMNS, MAX_GROUPS, MAX_NAME_LEN, MAX_SCALE,
     RAW_FLOAT_SCALE,
 };
-pub use writer::{write, write_to_vec, Writer};
+pub use writer::{
+    write, write_to_vec, write_to_vec_with, write_with, TimeColumn, WriteOptions, Writer,
+};
