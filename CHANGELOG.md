@@ -14,6 +14,11 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   against the next level already resting in the book, which makes repeated snapshots of the same levels
   almost free.
 - Lead prices are reset at every block, so a block never depends on the one before it.
+- New lane mode `L_SPLIT` (7): a lane of IEEE bit patterns (float32 patterns of an `F32` slot, raw
+  doubles) is stored as a lane of the sign and exponent bits plus the 23 or 52 mantissa bits packed raw,
+  when that is smaller than `L_CDE`. The coder's size classes saw a float pattern as one 30-bit number and
+  kept most of its exponent as raw bits; now the exponent is entropy coded and only the mantissa, which is
+  close to random in computed statistics, is stored as is.
 - New lane mode `L_RLE` (6): a lane of long runs (at most one run per three items) is stored as a lane of
   run values and a lane of run lengths, when that is smaller than `L_CDE`. Run lanes do not nest. The 26
   sample files: 53.00 MB -> 52.98 MB (funding -5.1%, NYSE trades -0.4%), all exact.

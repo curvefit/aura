@@ -644,6 +644,7 @@ mode is chosen by the writer; a reader must accept every mode the context allows
 | 4 | `L_PACK64` | reserved: never written, refused by the reader |
 | 5 | `L_CDE` | 6.3 |
 | 6 | `L_RLE` | 6.8; never inside another lane |
+| 7 | `L_SPLIT` | 6.9; never inside another lane |
 
 ### 6.2 `L_SPARSE`
 
@@ -868,6 +869,23 @@ are not used.
 The writer considers `L_RLE` when `n >= 32` and the lane has `R <= n / 3` runs (an item and its
 predecessor are in one run when both carry the same special, or both are normal with the same value), and
 writes it only when it is strictly smaller than the `L_CDE` encoding of the same items.
+
+### 6.9 `L_SPLIT`: IEEE bit patterns
+
+```text
+u8  B                    23 or 52
+lane hi[n]               6.1, no specials, the outer lane's contexts; each hi < 2^(64 - B)
+ceil(n * B / 8) bytes    the low B bits of every item, LSB-first (item i at bit i * B)
+```
+
+Item `i` is `(hi[i] << B) | low_i` as a 64-bit pattern. The inner lane uses modes 0 to 5, the low bits
+fill the rest of the payload exactly, and the lane carries no specials (a reader that passes specials gets
+all zero). Bit patterns of floats (a float32 column's `F32` slot, raw doubles) have a sign and exponent
+worth a few bits and a mantissa that is close to random: this codes the first and stores the second as is.
+
+The writer considers `L_SPLIT` for a lane of `n >= 64` items without specials when the OR of all items
+has bit length 30 to 32 and no item is negative (`B = 23`, float32 patterns), or bit length 61 to 64
+(`B = 52`), and writes it only when it is strictly smaller than both `L_CDE` and, if considered, `L_RLE`.
 
 ---
 

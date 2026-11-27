@@ -550,3 +550,17 @@ def test_column_order_does_not_change_what_is_found(order: list[str]) -> None:
     assert list(got) == order and all(np.array_equal(got[k], t[k]) for k in order)
     info = {c["name"]: c for c in aura.info(b)["columns"]}
     assert info["high"]["predictor"] == "clamp_hi" and info["low"]["predictor"] == "clamp_lo"
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_noisy_floats_store_sign_and_exponent_apart(dtype: type) -> None:
+    """Computed statistics with full mantissas: the sign and exponent are coded, the mantissa kept raw."""
+    g = rng(5)
+    lvl = np.cumsum(g.normal(0, 0.05, N))
+    x = (np.exp(lvl + g.normal(0, 0.6, N)) * 3e-11 * np.where(g.random(N) < 0.2, -1, 1)).astype(dtype)
+    x[7], x[11] = np.inf, -0.0
+    tbl = pa.table({"x": x})
+    b = aura.write_bytes(tbl)
+    assert_tables_identical(aura.read(b, as_arrow=True), tbl)
+    mant = 23 if dtype == np.float32 else 52
+    assert aura.info(b)["columns"][0]["compressed_bytes"] < N * (mant + 5) / 8

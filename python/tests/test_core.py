@@ -518,3 +518,27 @@ def test_run_lane_expands_its_runs():
 def test_malformed_run_lanes_are_corrupt(lane):
     rc, _ = _read_with_lane(lane)
     assert rc == ERR_CORRUPT
+
+
+def _split(B, hi_lane, low: bytes, n=100):
+    return _lane(bytes([7, B]) + hi_lane + low)
+
+
+def test_split_lane_joins_top_and_low_bits():
+    low = bytes((7 * k + 1) & 0xFF for k in range((100 * 23 + 7) // 8))
+    rc, got = _read_with_lane(_split(23, _const(0x7F), low))
+    bits = int.from_bytes(low, "little")
+    assert rc == 0 and got.tolist() == [(0x7F << 23) | ((bits >> (23 * i)) & ((1 << 23) - 1)) for i in range(100)]
+
+
+@pytest.mark.parametrize("lane", [
+    _split(24, _const(1), bytes((100 * 24 + 7) // 8)),                  # a width other than 23 or 52
+    _split(23, _const(1), bytes((100 * 23 + 7) // 8 - 1)),              # low bits short by a byte
+    _split(23, _const(1), bytes((100 * 23 + 7) // 8 + 1)),              # a byte left over
+    _split(52, _const(1 << 12), bytes((100 * 52 + 7) // 8)),            # top bits wider than 64 - B
+    _split(23, _rle(2, _const(1), _const(49)), bytes((100 * 23 + 7) // 8)),  # a run lane inside
+    _split(23, _split(23, _const(1), bytes((100 * 23 + 7) // 8)), b""),       # a split lane inside
+])
+def test_malformed_split_lanes_are_corrupt(lane):
+    rc, _ = _read_with_lane(lane)
+    assert rc == ERR_CORRUPT

@@ -49,7 +49,8 @@ enum {
     L_BYTES16 = 3,
     L_PACK64  = 4,
     L_CDE     = 5,
-    L_RLE     = 6  /* runs: a value lane and a length lane, each of modes 0..5 (6.8) */
+    L_RLE     = 6, /* runs: a value lane and a length lane, each of modes 0..5 (6.8) */
+    L_SPLIT   = 7  /* IEEE bit patterns: a lane of the top bits, the low B bits packed raw (6.9) */
 };
 
 enum {
@@ -1155,7 +1156,7 @@ static int dec_rans_static(BufR *r, uint16_t *sym, int64_t n, int S) {
 
 /* =========================================================================
    6. Universal Lane Encoder & Decoder
-      Modes: L_EMPTY, L_CONST, L_SPARSE, L_BYTES16, L_PACK64, L_CDE (with Sub2 + Hot/Cold VPSHUFB), L_RLE
+      Modes: L_EMPTY, L_CONST, L_SPARSE, L_BYTES16, L_PACK64, L_CDE (with Sub2 + Hot/Cold VPSHUFB), L_RLE, L_SPLIT
    ========================================================================= */
 
 /* Escape class with 2 sub-MSB mantissa bits (CF_SUB2) and optional 10^e (CF_DECIMAL):
@@ -1332,7 +1333,7 @@ static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
    - vals[0..n): residual values (ignored when spec[i] != 0)
    - spec[0..n): NULL if no special sentinels; else 0 = normal, 1..n_spec = special code 0..n_spec-1
    - ext[0..n): optional structural context 0..nctx-1 */
-/* level: LANE_TOP may also try the modes made of sub-lanes (L_RLE), LANE_SUB writes modes 0..5 only (a
+/* level: LANE_TOP may also try the modes made of sub-lanes (L_RLE, L_SPLIT), LANE_SUB writes modes 0..5 only (a
    sub-lane, so hostile files cannot nest lanes), LANE_CDE skips straight to L_CDE (the constant and sparse
    checks already failed). */
 enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
@@ -1376,6 +1377,43 @@ static int enc_lane_rle(BufW *w, const int64_t *vals, const uint8_t *spec, int n
     rc = w->err ? -1 : 0;
 out:
     free(rv); free(rl); free(rs); free(lw.data);
+    return rc;
+}
+
+/* Mantissa width B of the lane if its items look like IEEE bit patterns: float32 patterns (stored unsigned)
+   reach bit 29 or above, float64 patterns bit 60 or above; 0 otherwise */
+static int split_bits(const int64_t *vals, int64_t n) {
+    uint64_t any = 0;
+    int neg = 0;
+    for (int64_t i = 0; i < n; i++) { any |= (uint64_t)vals[i]; neg |= vals[i] < 0; }
+    int bl = bitlen64(any);
+    if (!neg && bl >= 30 && bl <= 32) return 23;
+    if (bl >= 61) return 52;
+    return 0;
+}
+
+/* L_SPLIT body into w (framed like any lane): u8 B, a lane of the items shifted right by B (sign and
+   exponent, with the lane's contexts), then the low B bits of every item packed LSB-first */
+static int enc_lane_split(BufW *w, const int64_t *vals, const uint8_t *ext, int nctx, int64_t n, int B,
+                          int allow_copy, int profile) {
+    int64_t *hi = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    BufW lw = {0};
+    int rc = -1;
+    if (!hi) return -1;
+    for (int64_t i = 0; i < n; i++) hi[i] = (int64_t)((uint64_t)vals[i] >> B);
+    bw_u8(&lw, L_SPLIT);
+    bw_u8(&lw, (uint8_t)B);
+    if (enc_lane_base(&lw, hi, NULL, 0, ext, nctx, n, allow_copy, profile, LANE_SUB) < 0) goto out;
+    uint64_t mask = (1ULL << B) - 1;
+    BitW bits = {&lw, 0, 0};
+    for (int64_t i = 0; i < n; i++) bitw_put(&bits, (uint64_t)vals[i] & mask, B);
+    bitw_flush(&bits);
+    if (lw.err) goto out;
+    bw_uv(w, (uint64_t)lw.len);
+    bw_bytes(w, lw.data, lw.len);
+    rc = w->err ? -1 : 0;
+out:
+    free(hi); free(lw.data);
     return rc;
 }
 
@@ -1462,20 +1500,25 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
         hht_free(&hh);
     }
 
-    /* Long runs (R * 3 <= n): L_RLE when it is strictly smaller than L_CDE, which keeps the lane's contexts */
+    /* Long runs (R * 3 <= n) may be smaller as L_RLE, IEEE bit patterns as L_SPLIT: each is written only
+       when strictly smaller than L_CDE, which keeps the lane's contexts for every item */
     if (level == LANE_TOP && n >= 32) {
         int64_t R = 1;
         for (int64_t i = 1; i < n; i++) R += !lane_item_eq(vals, spec, i, i - 1);
-        if (R * 3 <= n) {
-            BufW cw = {0}, rw = {0};
+        int B = (!spec && n >= 64) ? split_bits(vals, n) : 0;
+        if (R * 3 <= n || B) {
+            BufW cw = {0}, rw = {0}, sw = {0};
             if (enc_lane_base(&cw, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_CDE) < 0 || cw.err) {
                 free(cw.data);
                 return -1;
             }
-            int ok = enc_lane_rle(&rw, vals, spec, n_spec, n, R, allow_copy, profile) == 0 && !rw.err;
-            const BufW *pick = (ok && rw.len < cw.len) ? &rw : &cw;
+            const BufW *pick = &cw;
+            if (R * 3 <= n && enc_lane_rle(&rw, vals, spec, n_spec, n, R, allow_copy, profile) == 0 && !rw.err &&
+                rw.len < pick->len) pick = &rw;
+            if (B && enc_lane_split(&sw, vals, ext, nctx, n, B, allow_copy, profile) == 0 && !sw.err &&
+                sw.len < pick->len) pick = &sw;
             bw_bytes(out_w, pick->data, pick->len);
-            free(cw.data); free(rw.data);
+            free(cw.data); free(rw.data); free(sw.data);
             return out_w->err ? -1 : 0;
         }
     }
@@ -1819,6 +1862,34 @@ out:
     return rc;
 }
 
+/* L_SPLIT body (6.9) after the mode byte: the top-bits lane, then exactly ceil(n * B / 8) bytes of low bits */
+static int dec_lane_split(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, const uint8_t *ext, int nctx,
+                          int64_t n) {
+    int B = br_u8(r);
+    if (r->err || (B != 23 && B != 52)) return -1;
+    if (dec_lane_base(r, vals, NULL, 0, ext, nctx, n, NULL, NULL, 0, NULL, 0, 1) < 0) return -1;
+    uint64_t len = (uint64_t)(r->end - r->p);
+    if (len != ((uint64_t)n * (uint64_t)B + 7) / 8) return -1;
+    const uint8_t *rb = r->p;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t h = (uint64_t)vals[i];
+        if (h >> (64 - B)) return -1;
+        int64_t bpos = i * B;
+        uint64_t byte = (uint64_t)(bpos >> 3), lo;
+        if (byte + 8 <= len) {
+            lo = rb_bits(rb, bpos, B);
+        } else {
+            uint8_t tail[16] = {0};
+            memcpy(tail, rb + byte, (size_t)(len - byte));
+            lo = rb_bits(tail, bpos & 7, B);
+        }
+        vals[i] = (int64_t)((h << B) | lo);
+    }
+    if (spec) memset(spec, 0, (size_t)n);
+    r->p = r->end;
+    return 0;
+}
+
 static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
                            const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
                            uint16_t *sym_scratch, int64_t sym_cap,
@@ -1889,6 +1960,7 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     }
 
     if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n);
+    if (mode == L_SPLIT) return sub ? -1 : dec_lane_split(&r, vals, spec, ext, nctx, n);
 
     if (mode != L_CDE) return -1;
 
