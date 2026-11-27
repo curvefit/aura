@@ -1,4 +1,4 @@
-"""Low-level ctypes bindings and automatic C11/AVX2 shared library builder for Aura."""
+"""ctypes bindings to the C core, and the loader that finds or builds its shared library."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import hashlib
 import os
 import platform
 import subprocess
-import tempfile
 from ctypes import (
     POINTER,
     Structure,
@@ -27,6 +26,8 @@ from pathlib import Path
 
 AURA_MAX_SLOTS = 255
 AURA_MASK_WORDS = 4
+AURA_TS_AUTO = -1
+AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
@@ -166,44 +167,88 @@ class AuraBlockBufC(Structure):
 _LIB: ctypes.CDLL | None = None
 
 
-def _find_csrc() -> Path:
+def _find_csrc() -> Path | None:
     here = Path(__file__).resolve().parent
-    for cand in [here / "csrc", here.parent.parent / "csrc"]:
+    for cand in (here / "csrc", here.parent.parent / "csrc"):
         if (cand / "aura.c").is_file() and (cand / "aura.h").is_file():
             return cand
-    raise RuntimeError("Could not locate csrc/aura.c and csrc/aura.h")
+    return None
+
+
+def _cache_dir() -> Path:
+    """Private per-user directory for a library built from a source checkout."""
+    env = os.environ.get("AURA_CACHE")
+    if env:
+        d = Path(env)
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        d = Path(base) / "aura"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = d.stat()
+    if hasattr(os, "getuid") and (st.st_uid != os.getuid() or st.st_mode & 0o022):
+        raise RuntimeError(
+            f"aura: refusing to load a native library from {d}: the directory must be owned by you and "
+            "not writable by others (fix its permissions or set AURA_CACHE to a private directory)"
+        )
+    return d
+
+
+def _build_from_source(csrc: Path) -> Path:
+    arch = platform.machine().lower()
+    if arch not in ("x86_64", "amd64"):
+        raise RuntimeError(f"aura: unsupported CPU architecture {arch!r}; the codec core needs x86-64 with AVX2")
+    h_bytes = (csrc / "aura.h").read_bytes()
+    c_bytes = (csrc / "aura.c").read_bytes()
+    digest = hashlib.sha256(h_bytes + b"\0" + c_bytes + arch.encode()).hexdigest()[:16]
+    cache_dir = _cache_dir()
+    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    so_path = cache_dir / f"libaura_{digest}{ext}"
+    if so_path.is_file():
+        return so_path
+    cc = os.environ.get("CC", "cc")
+    cmd = [cc, "-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}", "-mavx2", "-mbmi2", "-mpopcnt", "-mpclmul",
+           str(csrc / "aura.c"), "-o", "", "-lpthread", "-lm"]
+    tmp_so = cache_dir / f".tmp_{os.getpid()}_{so_path.name}"
+    cmd[cmd.index("")] = str(tmp_so)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"aura: cannot build the native library: C compiler {cc!r} not found. Install gcc or clang "
+            "(or set CC), or install a prebuilt package with `pip install .` from the repository root, "
+            "or set AURA_LIB=/path/to/libaura.so."
+        ) from None
+    if res.returncode != 0:
+        raise RuntimeError(f"aura: compiling the C core failed ({' '.join(cmd)}):\n{res.stderr}")
+    os.replace(tmp_so, so_path)
+    return so_path
+
+
+def _locate_lib() -> Path:
+    """AURA_LIB, else the library built at install time, else build once from a source checkout."""
+    env_lib = os.environ.get("AURA_LIB")
+    if env_lib:
+        if not os.path.isfile(env_lib):
+            raise RuntimeError(f"aura: AURA_LIB is set to {env_lib!r}, which does not exist")
+        return Path(env_lib)
+    here = Path(__file__).resolve().parent
+    built = sorted(here.glob("_libaura*.so")) + sorted(here.glob("_libaura*.dylib"))
+    if built:
+        return built[0]
+    csrc = _find_csrc()
+    if csrc is None:
+        raise RuntimeError(
+            "aura: the native library is missing from this installation. Reinstall with `pip install .` "
+            "from the repository root (needs a C compiler), or set AURA_LIB=/path/to/libaura.so."
+        )
+    return _build_from_source(csrc)
 
 
 def load_lib() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
         return _LIB
-
-    env_lib = os.environ.get("AURA_LIB")
-    if env_lib and os.path.isfile(env_lib):
-        so_path = Path(env_lib)
-    else:
-        csrc = _find_csrc()
-        h_bytes = (csrc / "aura.h").read_bytes()
-        c_bytes = (csrc / "aura.c").read_bytes()
-        arch = platform.machine().lower()
-        digest = hashlib.sha256(h_bytes + b"\0" + c_bytes + arch.encode()).hexdigest()[:16]
-        cache_dir = Path(os.environ.get("AURA_CACHE", Path(tempfile.gettempdir()) / f"aura_cache_{os.getuid()}"))
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        ext = ".dylib" if platform.system() == "Darwin" else ".so"
-        so_path = cache_dir / f"libaura_{digest}{ext}"
-
-        if not so_path.is_file():
-            cc = os.environ.get("CC", "cc")
-            flags = ["-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}"]
-            if arch in ("x86_64", "amd64"):
-                flags += ["-mavx2", "-mbmi2", "-mpopcnt", "-mpclmul"]
-            tmp_so = cache_dir / f".tmp_{os.getpid()}_{so_path.name}"
-            cmd = [cc, *flags, str(csrc / "aura.c"), "-o", str(tmp_so), "-lpthread", "-lm"]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0:
-                raise RuntimeError(f"Failed to compile Aura C core:\n{res.stderr}")
-            os.replace(tmp_so, so_path)
+    so_path = _locate_lib()
 
     lib = ctypes.CDLL(str(so_path))
 
@@ -222,8 +267,9 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_writer_open_buf.restype = c_int
     lib.aura_writer_set_meta.argtypes = [c_void_p, c_char_p, POINTER(c_uint8), c_uint32]
     lib.aura_writer_set_meta.restype = c_int
-    lib.aura_writer_set_str_dict.argtypes = [c_void_p, c_uint32, POINTER(c_char_p), c_uint32]
-    lib.aura_writer_set_str_dict.restype = c_int
+    if hasattr(lib, "aura_writer_intern"):
+        lib.aura_writer_intern.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_int64, c_void_p]
+        lib.aura_writer_intern.restype = c_int
     lib.aura_writer_write_batch.argtypes = [
         c_void_p, c_int64, c_int64, POINTER(POINTER(c_int64)), POINTER(AuraColInC),
     ]
@@ -255,8 +301,11 @@ def load_lib() -> ctypes.CDLL:
 
     lib.aura_file_str_count.argtypes = [c_void_p, c_uint32]
     lib.aura_file_str_count.restype = c_uint32
-    lib.aura_file_str_get.argtypes = [c_void_p, c_uint32, c_uint32, POINTER(c_uint32)]
-    lib.aura_file_str_get.restype = c_char_p
+    if hasattr(lib, "aura_file_str_dict"):
+        lib.aura_file_str_dict.argtypes = [
+            c_void_p, c_uint32, POINTER(c_int64), POINTER(POINTER(c_int64)), POINTER(POINTER(c_uint8)),
+        ]
+        lib.aura_file_str_dict.restype = c_int
 
     lib.aura_file_meta_count.argtypes = [c_void_p]
     lib.aura_file_meta_count.restype = c_uint32
@@ -276,6 +325,9 @@ def load_lib() -> ctypes.CDLL:
         POINTER(AuraColOutC), POINTER(POINTER(c_int64)), c_int32, c_int,
     ]
     lib.aura_file_read_blocks.restype = c_int
+
+    lib.aura_file_deps_mask.argtypes = [c_void_p, POINTER(AuraMaskC), POINTER(AuraMaskC)]
+    lib.aura_file_deps_mask.restype = None
 
     lib.aura_file_read_depth.argtypes = [
         c_void_p, c_int64, c_int64, c_int32, c_int,
@@ -298,6 +350,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_f32_decimal_scale.restype = c_uint8
     lib.aura_f64_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
     lib.aura_f64_first_inexact.restype = c_int64
+    lib.aura_f32_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
+    lib.aura_f32_first_inexact.restype = c_int64
 
     lib.aura_strerror.argtypes = [c_int]
     lib.aura_strerror.restype = c_char_p
