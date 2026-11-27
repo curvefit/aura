@@ -44,6 +44,7 @@ AURA_SF_OMIT_WHEN_ZERO = 0x04
 AURA_SF_SHIFT_M1 = 0x08
 AURA_SF_SNAP_CLEAR = 0x10
 AURA_SF_EXCEPTIONS = 0x20
+AURA_SF_F32 = 0x40
 
 AURA_OP_RAW = 0
 AURA_OP_STEP = 1
@@ -60,6 +61,7 @@ AURA_OP_STATE = 11
 AURA_OP_KEY_STEP = 12
 AURA_OP_KEY_STATE = 13
 AURA_OP_DELTA_DIFF = 14
+AURA_OP_FLOAT_EXPR = 15
 AURA_OP_AUTO = 255
 
 AURA_CTX_NONE = 0
@@ -94,7 +96,8 @@ class AuraSlotC(Structure):
         ("ctx_slot", c_uint8),
         ("cond_slot", c_uint8),
         ("unit_domain", c_uint8),
-        ("_pad", c_uint8 * 5),
+        ("pred_param", c_uint8),
+        ("_pad", c_uint8 * 4),
     ]
 
 

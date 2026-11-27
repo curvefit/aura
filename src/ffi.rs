@@ -23,6 +23,7 @@ pub const AURA_SF_OMIT_WHEN_ZERO: u8 = 0x04;
 pub const AURA_SF_SHIFT_M1: u8 = 0x08;
 pub const AURA_SF_SNAP_CLEAR: u8 = 0x10;
 pub const AURA_SF_EXCEPTIONS: u8 = 0x20;
+pub const AURA_SF_F32: u8 = 0x40;
 
 pub const AURA_OP_RAW: u8 = 0;
 pub const AURA_OP_STEP: u8 = 1;
@@ -39,6 +40,7 @@ pub const AURA_OP_STATE: u8 = 11;
 pub const AURA_OP_KEY_STEP: u8 = 12;
 pub const AURA_OP_KEY_STATE: u8 = 13;
 pub const AURA_OP_DELTA_DIFF: u8 = 14;
+pub const AURA_OP_FLOAT_EXPR: u8 = 15;
 pub const AURA_OP_AUTO: u8 = 255;
 
 pub const AURA_CTX_NONE: u8 = 0;
@@ -83,7 +85,8 @@ pub struct AuraSlot {
     pub ctx_slot: u8,
     pub cond_slot: u8,
     pub unit_domain: u8,
-    pub _pad: [u8; 5],
+    pub pred_param: u8,
+    pub _pad: [u8; 4],
 }
 
 #[repr(C)]

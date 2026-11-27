@@ -42,10 +42,12 @@ enum {
     AURA_SF_OMIT_WHEN_ZERO = 0x04, /* Present only when cond_slot != 0 */
     AURA_SF_SHIFT_M1       = 0x08, /* Store v - 1 >= 0 when present */
     AURA_SF_SNAP_CLEAR     = 0x10, /* Parent flag != 0 triggers snapshot eviction on HT */
-    AURA_SF_EXCEPTIONS     = 0x20  /* Per-block exceptions for the rare value the slot's lane cannot hold.
+    AURA_SF_EXCEPTIONS     = 0x20, /* Per-block exceptions for the rare value the slot's lane cannot hold.
                                       FLOAT64 at a decimal scale: values off the grid (binary rounding
                                       noise, extra decimals, -0.0, +-inf, NaN), read only as doubles.
                                       INT64: 128-bit values beyond int64 (see AuraColIn.hi / AuraColOut.hi) */
+    AURA_SF_F32            = 0x40  /* INT64 slot holding float32 bit patterns (unsigned 32-bit values); predictors
+                                      that read values as numbers (FLOAT_EXPR) treat them as float32 */
 };
 
 /* Causal predictor opcodes */
@@ -65,6 +67,7 @@ enum {
     AURA_OP_KEY_STEP    = 12,  /* x from the last value of the same key (ref_a) earlier in the block */
     AURA_OP_KEY_STATE   = 13,  /* STATE transitions per key (ref_a), kept per block */
     AURA_OP_DELTA_DIFF  = 14,  /* the step of x from the step of ref_a */
+    AURA_OP_FLOAT_EXPR  = 15,  /* a float as an elementary expression of ref_a (and ref_b), coded in ULPs */
     AURA_OP_AUTO        = 255
 };
 
@@ -120,7 +123,8 @@ typedef struct {
     uint8_t ctx_slot;      /* 0xFF if none */
     uint8_t cond_slot;     /* 0xFF if none (for AURA_SF_OMIT_WHEN_ZERO) */
     uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
-    uint8_t _pad[5];
+    uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block */
+    uint8_t _pad[4];
 } AuraSlot;
 
 typedef struct {

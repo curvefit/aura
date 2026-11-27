@@ -257,7 +257,7 @@ def _schema_cases():
             (n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.arange(n)), i64(np.tile([100, 101], n))]
              + [i64(np.ones(2 * n))] * 9)),
         "unknown column flag": (
-            schema([dict(name="v", kind=0, flags=0x40)]), (n, 0, None, [i64(np.arange(n))])),
+            schema([dict(name="v", kind=0, flags=0x80)]), (n, 0, None, [i64(np.arange(n))])),
         "unknown context mode": (
             schema([dict(name="v", kind=0, op=RAW, cm=77)]), (n, 0, None, [i64(np.arange(n))])),
     }

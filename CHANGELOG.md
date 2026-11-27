@@ -14,6 +14,11 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   against the next level already resting in the book, which makes repeated snapshots of the same levels
   almost free.
 - Lead prices are reset at every block, so a block never depends on the one before it.
+- New predictor `FLOAT_EXPR` (15): a computed float is predicted as one of 12 elementary expressions of
+  one or two earlier columns (ratio, share, difference, percentage change, ...) and stored as its exact
+  distance in ULPs under an order-preserving map of the bits, bit for bit for every value. New slot flag
+  `F32` (`0x40`) marks float32 bit patterns so the core can read them as numbers. The 19 metric files:
+  5.73 MB -> 4.52 MB (flow -51%, derivative price -55%, trade size -39%), all exact.
 - New predictors `KEY_STEP` (12), `KEY_STATE` (13) and `DELTA_DIFF` (14). The keyed ones predict a value
   from the last row of the same key (any column: a symbol, an id) within the block, so a table that
   interleaves hundreds of instruments is coded per instrument; `DELTA_DIFF` predicts a column's step from

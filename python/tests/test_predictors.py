@@ -98,3 +98,35 @@ def test_damaged_key_lanes_are_refused_or_caught() -> None:
             seen.add("refused")
         b[pos] = orig
     assert "refused" in seen
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_computed_float_columns_are_coded_in_ulps(dtype: type) -> None:
+    """Ratios, shares and percentage changes of other columns, including divisions by zero (inf, NaN), -0.0
+    and nulls: stored as their distance in ULPs from the expression, bit for bit."""
+    rng = np.random.default_rng(4)
+    n = 20_000
+    buy = rng.integers(0, 5_000, n).astype(np.float64)
+    sell = rng.integers(0, 5_000, n).astype(np.float64)
+    sell[::97] = 0.0  # buy / 0 -> inf, 0 / 0 -> NaN
+    buy[::389] = 0.0
+    with np.errstate(all="ignore"):
+        ratio = (buy / sell).astype(dtype)
+        share = (buy / (buy + sell)).astype(dtype)
+        pct = ((buy - np.roll(buy, 1)) / np.roll(buy, 1) * 100.0).astype(dtype)
+    share[5] = -0.0
+    nulls = rng.random(n) < 0.01
+    tbl = pa.table({"buy": buy, "sell": sell, "ratio": ratio, "share": pa.array(share, mask=nulls), "pct": pct})
+    b = aura.write_bytes(tbl)
+    got = aura.read(b, as_arrow=True)
+    for name in ("ratio", "share", "pct"):
+        x, y = tbl[name].combine_chunks(), got[name].combine_chunks()
+        assert x.is_null().equals(y.is_null())
+        bits = np.uint32 if dtype == np.float32 else np.uint64
+        xv = x.fill_null(0).to_numpy(zero_copy_only=False).view(bits)
+        yv = y.fill_null(0).to_numpy(zero_copy_only=False).view(bits)
+        assert np.array_equal(xv, yv), name
+    cols = {c["name"]: c for c in aura.info(b)["columns"]}
+    for name in ("ratio", "share"):
+        assert cols[name]["predictor"] == "float_expr", (name, cols[name])
+        assert cols[name]["compressed_bytes"] < n // 4  # a couple of bits a row instead of 32 or 64

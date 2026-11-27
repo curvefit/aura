@@ -164,7 +164,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `axis` | `u8` | `0` parent, `1` child |
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
 | `slot_flags` | `u8` | 5.3 |
-| `pred_op` | `u8` | Predictor, `0 ..= 14` (5.1) |
+| `pred_op` | `u8` | Predictor, `0 ..= 15` (5.1) |
 | `ref_a` | `u8` | Reference slot A, or `0xFF` |
 | `ref_b` | `u8` | Reference slot B, or `0xFF` |
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
@@ -181,8 +181,8 @@ header. The reader checks the same rules on the header it parsed and refuses the
 not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES16`.
 
 1. `1 <= num_slots <= 255`, `num_groups <= 8`.
-2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 14` or
-   `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x3F`.
+2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 15` or
+   `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x7F`; `F32` only on `INT64`.
 3. `ref_a`, `ref_b`, `ctx_slot` and `cond_slot` are each `0xFF` or less than `i`. A slot only refers to
    earlier slots, so slots can be decoded in index order.
 4. `NULLABLE` is not allowed on a `LADDER` or `STATE` slot.
@@ -191,7 +191,8 @@ not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES
 7. At most one slot has `SNAP_CLEAR`. That slot is on the parent axis, has kind `BOOL` or `INT64`, and
    comes before the first child slot.
 8. `REF_OK(ref_a)` for `SIGNED_STEP`, `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT`, `STATE`,
-   `KEY_STEP`, `KEY_STATE` and `DELTA_DIFF`.
+   `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF` and `FLOAT_EXPR`; `REF_OK(ref_b)` for `FLOAT_EXPR` when `ref_b` is
+   set. A `FLOAT_EXPR` slot is a `FLOAT64` with `scale == 255` or an `INT64` with `F32`.
    `REF_OK(ref_b)` for `CLAMP_HI`, `CLAMP_LO` and `PRODUCT`.
 9. `LADDER` and `STATE` slots are on the child axis, and `num_groups >= 1`.
 10. A `BYTES16` slot has `pred_op` `RAW` (or AUTO before planning).
@@ -331,7 +332,8 @@ it is used by `LADDER` (7.5).
 | others | none |
 
 After them, a slot whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` or
-`DELTA_DIFF` stores `sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1).
+`DELTA_DIFF` stores `sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1). A `FLOAT_EXPR` slot
+stores `u8 e`, its expression for this block, `e <= 11`, and `e <= 3` when `ref_b == 0xFF` (5.1).
 
 `x[k]` is the stored value of row `k` of the slot inside the block, after null filling (4.4).
 
@@ -352,7 +354,7 @@ the length prefixes.
 How nulls are stored depends on the predictor (`slot_null_lane`):
 
 - `NULLABLE` and `pred_op` one of `STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF_PREV`, `CLAMP_HI`,
-  `CLAMP_LO`, `PRODUCT`, `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF` (and not `OMIT_WHEN_ZERO`): a separate
+  `CLAMP_LO`, `PRODUCT`, `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF`, `FLOAT_EXPR` (and not `OMIT_WHEN_ZERO`): a separate
   *null lane* of `n` items, each 0 (valid) or
   1 (null), comes right before the value lane. It has no contexts.
 - `RAW` and `DIFF` (not `OMIT_WHEN_ZERO`): nulls are in-band. The value lane is coded with one special
@@ -471,6 +473,7 @@ and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals
 | 12 | `KEY_STEP` | `n` | `r[k] = x[k] - last(a[k])` | `x[k] = last(a[k]) + r[k]` |
 | 13 | `KEY_STATE` | `n` | per key, as `STATE` (below) | per key, as `STATE` (below) |
 | 14 | `DELTA_DIFF` | `n-1` | `r[k-1] = (x[k] - x[k-1]) - (S(a[k]) - S(a[k-1]))`, `k >= 1` | `x[0]` = seed; `x[k] = x[k-1] + S(a[k]) - S(a[k-1]) + r[k-1]` |
+| 15 | `FLOAT_EXPR` | `n` | `r[k] = ord(x[k]) - ord(pred_e(k))` | `x[k] = unord(ord(pred_e(k)) + r[k])` |
 
 Item counts are never negative: `n-1` and `n-2` mean `max(n-1, 0)` and `max(n-2, 0)`. `max` and `min`
 compare signed `int64` values. Seeded predictors restart at every block from the seeds of 4.3.
@@ -492,6 +495,27 @@ compared as 64-bit values, so any column can be one (a string column's ids, an i
 `DELTA_DIFF` predicts the step of `x` from the step of `ref_a`: a receive time from the exchange time it
 follows, so the residual is the change in latency rather than the latency itself. It carries the reference
 shift below.
+
+**Float expressions.** `FLOAT_EXPR` predicts a computed float (a ratio of two volumes, a share, a
+percentage change) from the columns it was computed from, and stores the distance in ULPs. The slot is a
+raw double (`FLOAT64`, `scale == 255`) or float32 bit patterns (`INT64` with `F32`: unsigned 32-bit values).
+Each reference value is read as a double: raw double bits, float32 bits widened, or `ticks / 10^scale`.
+With `a`, `b` the values of `ref_a`, `ref_b` on row `k` and `ap` the value of `ref_a` on row `k-1` (NaN on
+row 0), the block's expression `e` gives, evaluated in IEEE double in exactly this order:
+
+| `e` | Expression | `e` | Expression | `e` | Expression |
+|---:|---|---:|---|---:|---|
+| 0 | `a` | 4 | `a + b` | 8 | `a / b` |
+| 1 | `(a - ap) / ap` | 5 | `a - b` | 9 | `b / a` |
+| 2 | `((a - ap) / ap) * 100.0` | 6 | `0.5 * (a + b)` | 10 | `a / (a + b)` |
+| 3 | `((a - ap) / ap) * 10000.0` | 7 | `a * b` | 11 | `(a - b) / (a + b)` |
+
+A NaN result is replaced by `+0.0`, so the prediction does not depend on a platform's NaN. For an `F32`
+slot the result is then rounded to float. `ord` maps the bit pattern `u` of the target width to an integer
+in numeric order: `ord(u) = ~u` if the sign bit is set, else `u` with the sign bit set (`unord` is the
+inverse); for `F32` the ordinals are 32-bit and the residual is their difference as a 64-bit integer. The
+mapping is a bijection on all bit patterns, so every value, `-0.0`, infinities and NaN payloads included,
+comes back exactly.
 
 **Reference shift.** Related columns are often related up to a power of ten: a notional is price times size
 at whatever tick sizes the source used, one timestamp is in milliseconds and another in microseconds. Each
@@ -565,6 +589,7 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 | `0x08` | `AURA_SF_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
 | `0x10` | `AURA_SF_SNAP_CLEAR` | Marks the snapshot slot: a non-zero value starts a book snapshot (7.6) and feeds `DEPTH8`. |
 | `0x20` | `AURA_SF_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` slot keeps values off its grid bit for bit; an `INT64` slot keeps 128-bit values beyond `int64`. |
+| `0x40` | `AURA_SF_F32` | An `INT64` slot of float32 bit patterns (unsigned 32-bit values; the writer refuses others). `FLOAT_EXPR` reads them as float32. |
 
 ### 5.4 AUTO planning
 
@@ -580,7 +605,9 @@ whatever the column is called: its own history (`RAW`, `STEP`, `GRID`; `FLIP` fo
 column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNED_STEP` against a column
 holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
 with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, and `KEY_STATE` for the two
-best keys), `CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
+best keys), `FLOAT_EXPR` for raw float targets with every expression over every earlier number column
+or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (64 at most),
+`CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
 earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
 order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
 and the six best others whose estimate is within 15% of the best, and a candidate replaces the current
@@ -1159,7 +1186,8 @@ Block (when decoded):
   whenever the counts are decoded, also when no child column is requested);
 - every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
-  `ladder_mode <= 1`, reference shifts within `-18 ..= 18`); null-lane items 0 or 1; book seed counts `<= 2^24` each and together at most the
+  `ladder_mode <= 1`, reference shifts within `-18 ..= 18`, `FLOAT_EXPR` expressions as in 4.3); null-lane
+  items 0 or 1; book seed counts `<= 2^24` each and together at most the
   child rows of the earlier blocks (7.4);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
   third lane exactly for `INT64` slots;

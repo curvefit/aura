@@ -67,6 +67,7 @@ from ._core import (
     AURA_SF_NULLABLE,
     AURA_SF_SNAP_CLEAR,
     AURA_SF_EXCEPTIONS,
+    AURA_SF_F32,
     AURA_SF_UNSIGNED,
     AURA_TS_NONE,
     AuraColInC,
@@ -106,7 +107,7 @@ _PROFILES = {"fast": AURA_PROFILE_FAST, "default": AURA_PROFILE_DEFAULT, "small"
 _OP_NAMES = {
     0: "raw", 1: "step", 2: "grid", 3: "signed_step", 4: "flip", 5: "diff", 6: "diff_prev",
     7: "clamp_hi", 8: "clamp_lo", 9: "product", 10: "ladder", 11: "state", 12: "key_step", 13: "key_state",
-    14: "delta_diff", 255: "auto",
+    14: "delta_diff", 15: "float_expr", 255: "auto",
 }
 _CTX_NAMES = {0: "none", 1: "zero2", 2: "dt6", 3: "dt_flip4", 4: "sign3", 5: "depth8", 6: "price_path5", 255: "auto"}
 _KIND_NAMES = {0: "int64", 1: "float64", 2: "bool", 3: "bytes16", 4: "str"}
@@ -501,7 +502,7 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0, exceptions: boo
         elif b == "double":
             p.kind, p.scale = AURA_KIND_FLOAT64, 255
         else:
-            p.flags |= AURA_SF_UNSIGNED  # float32 bit pattern in an int64 lane
+            p.flags |= AURA_SF_UNSIGNED | AURA_SF_F32  # float32 bit pattern in an int64 lane
             p.bits = True
     elif b in ("timestamp", "date32", "date64"):
         p.domain = 1
