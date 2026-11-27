@@ -362,3 +362,34 @@ def test_random_tables() -> None:
                 arr = pa.compute.if_else(m, pa.nulls(n, arr.type), arr)
             cols[f"c{c}"] = arr
         roundtrip(pa.table(cols), block_size=int(r.choice([64, 1000, 65_536])))
+
+
+def test_fixed_layout_digit_strings():
+    """Clock times, dates and padded ids are stored as integers and formatted back byte for byte."""
+    g = np.random.default_rng(21)
+    n = 30_000
+    ns = np.sort(g.integers(0, 86_400 * 10**9, n))
+    clock = [f"{x // 3_600_000_000_000:02d}:{x // 60_000_000_000 % 60:02d}:{x // 10**9 % 60:02d}.{x % 10**9:09d}" for x in ns.tolist()]
+    dates = [f"2025-{m:02d}-{d:02d}" for m, d in zip(g.integers(1, 13, n).tolist(), g.integers(1, 29, n).tolist())]
+    ids = [f"ORD-{x:010d}-X" for x in g.permutation(n).tolist()]
+    wide = [f"{x:018d}{y:04d}" for x, y in zip(g.integers(0, 10**17, n).tolist(), g.integers(0, 10**4, n).tolist())]  # 22 digits
+    hexy = [f"{x:08x}" for x in g.integers(0, 2**32, n).tolist()]     # letters vary: stays a dictionary
+    t = pa.table({
+        "clock": clock,
+        "date": dates,                       # few distinct values: stays a dictionary
+        "id": pa.array(ids, pa.large_string()),
+        "wide": wide,
+        "hex": hexy,
+        "clock_null": pa.array([None if i % 7 == 0 else c for i, c in enumerate(clock)]),
+        "utf8": [f"é{x:06d}€" for x in g.permutation(n).tolist()],
+    })
+    raw = aura.write_bytes(t)
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    got = aura.read(raw)
+    assert got["clock"].tolist() == clock and got["id"].tolist() == ids and got["utf8"].tolist() == t["utf8"].to_pylist()
+    assert got["clock_null"][0] is None or np.ma.is_masked(got["clock_null"][0])
+    by = {c["name"]: c for c in aura.info(raw)["columns"]}
+    assert by["clock"]["storage"] == "int64" and by["id"]["storage"] == "int64" and by["utf8"]["storage"] == "int64"
+    assert by["date"]["storage"] == "str" and by["hex"]["storage"] == "str" and by["wide"]["storage"] == "str"
+    assert by["clock"]["compressed_bytes"] < n * 5       # a sorted clock column: a few bytes per row
+    assert by["clock"]["type"] == "string" and by["id"]["type"] == "large_string"

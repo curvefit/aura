@@ -498,6 +498,51 @@ def _int_strings(col: Column) -> np.ndarray | None:
     return np.asarray(ints)[ids]
 
 
+def _template_strings(col: Column) -> tuple[np.ndarray, dict[str, Any]] | None:
+    """Strings that all share one layout and differ only in digits: clock times, dates, zero-padded ids.
+
+    "09:30:00.733235874" and its neighbours have the same length, the same bytes at the punctuation and
+    digits everywhere else. Such a column is stored as the integer formed by its varying digits (here
+    93000733235874, which the step predictor likes) plus the layout, and formatted back on read. Returns
+    (integers, layout) or None; at most 18 varying digits, and only for columns of mostly distinct values,
+    where a dictionary would hold nearly every row.
+    """
+    if col.logical not in ("string", "large_string"):
+        return None
+    ids, offs, data = col.values
+    n_dict = len(offs) - 1
+    if n_dict < 2 or len(ids) == 0 or n_dict * 4 < len(ids):
+        return None
+    lens = np.diff(offs)
+    width = int(lens[0])
+    if width < 1 or width > 64 or (lens != width).any():
+        return None
+    grid = np.asarray(data[int(offs[0]):int(offs[0]) + n_dict * width]).reshape(n_dict, width)
+    lo, hi = grid.min(axis=0), grid.max(axis=0)
+    varying = lo != hi
+    if (lo == 0).any() or ((lo[varying] < 0x30) | (hi[varying] > 0x39)).any():
+        return None  # something other than a digit changes between rows
+    digits = np.nonzero(varying)[0]
+    if len(digits) == 0 or len(digits) > 18:
+        return None
+    vals = np.zeros(n_dict, dtype=np.int64)
+    for pos in digits:
+        vals = vals * 10 + (grid[:, pos].astype(np.int64) - 0x30)
+    layout = {"lit": bytes(grid[0]).hex(), "digits": [int(x) for x in digits]}
+    return vals[ids], layout
+
+
+def _template_format(vals: np.ndarray, layout: dict[str, Any]) -> np.ndarray:
+    """Inverse of _template_strings: (n, width) bytes."""
+    lit = np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8)
+    out = np.tile(lit, (len(vals), 1))
+    v = np.array(vals, dtype=np.int64)
+    for pos in reversed(layout["digits"]):
+        out[:, pos] = 0x30 + (v % 10)
+        v //= 10
+    return out
+
+
 def _is_ts_candidate(plan: Plan) -> bool:
     return plan.kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64) and T.base_type(plan.logical) not in (
         "halffloat", "float", "decimal", "duration", "time32", "time64")
@@ -731,9 +776,12 @@ class Writer:
                 for col in cols:
                     p = _plan_column(col, streaming=streaming, axis=axis)
                     if not streaming and p.kind == AURA_KIND_STR:
-                        ints = _int_strings(col)
-                        if ints is not None:
+                        if _int_strings(col) is not None:
                             p.kind, p.int_string = AURA_KIND_INT64, True
+                        else:
+                            tm = _template_strings(col)
+                            if tm is not None:
+                                p.kind, p.template = AURA_KIND_INT64, tm[1]
                     fl = p.flags
                     if axis == 0 and p.kind == AURA_KIND_BOOL and col.name.lower() in ("is_snapshot", "snapshot") and groups:
                         fl |= AURA_SF_SNAP_CLEAR
@@ -882,10 +930,16 @@ class Writer:
                 buf, n8 = self._intern(i, plan, col)
                 is_f64 = 0
             else:
-                if plan.int_string:
-                    ints = _int_strings(col) if isinstance(col.values, tuple) else None
+                if plan.int_string or plan.template is not None:
+                    ints = None
+                    if isinstance(col.values, tuple):
+                        if plan.int_string:
+                            ints = _int_strings(col)
+                        else:
+                            tm = _template_strings(col)
+                            ints = tm[0] if tm is not None and tm[1] == plan.template else None
                     if ints is None:
-                        raise AuraTypeError(f"column {plan.name!r}: not every value is a canonical integer string")
+                        raise AuraTypeError(f"column {plan.name!r}: the values no longer fit the layout it was planned with")
                     col = Column(col.name, "int64", ints, col.nulls)
                     plan_use = Plan(plan.name, "int64", AURA_KIND_INT64, 0, plan.flags)
                     buf, is_f64, n8 = _physical(col, plan_use, lossy=self._lossy, inferred=True)
@@ -1936,6 +1990,14 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
     elif f.flag(i, "int"):
         out = arr.astype(str).astype(object) if pa is None else \
             pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
+    elif f.flag(i, "tmpl"):
+        raw = _template_format(arr, f.types[f.names[i]]["tmpl"])
+        if pa is None:
+            out = np.char.decode(raw.view(f"S{raw.shape[1]}").ravel(), "utf-8").astype(object)
+        else:
+            offs = np.arange(len(arr) + 1, dtype=np.int64) * raw.shape[1]
+            out = pa.Array.from_buffers(pa.large_string(), len(arr), [None, pa.py_buffer(offs), pa.py_buffer(raw)]) \
+                .to_numpy(zero_copy_only=False)
     elif arr.dtype == np.int64 and sl.scale > 0 and not _slot_out_f64(f, i, as_float):
         out = arr  # raw ticks requested (as_float=False), or an integer column declared with decimals
         if b in T._INT_TYPES and b != "int64":
@@ -2007,6 +2069,12 @@ def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> A
     if f.flag(i, "int"):
         out = prim(arr, pa.int64()).cast(pa.string())
         return out.cast(T.arrow_type(lg)) if lg != "string" else out
+    if f.flag(i, "tmpl"):
+        raw = _template_format(arr, f.types[f.names[i]]["tmpl"])
+        width = raw.shape[1]
+        offs = np.arange(n + 1, dtype=np.int64) * width
+        out = pa.Array.from_buffers(pa.large_string(), n, [valid, pa.py_buffer(offs), pa.py_buffer(raw)])
+        return out.cast(T.arrow_type(lg)) if lg != "large_string" else out
     if b == "decimal":
         bits, _prec, _scale = T.decimal_params(lg)
         words = bits // 64
