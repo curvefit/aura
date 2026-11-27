@@ -77,6 +77,14 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Python
 
+- The streaming `Writer` also stores integer, UUID and digit-template text (ids, clock times) as numbers,
+  judged on every batch held before the plan (`block_size` rows), not just the first one. Later batches
+  are converted against the chosen layout instead of being judged again, so a batch whose hour or minute
+  digits happen not to change, or whose UUIDs have no letters, still fits; one with other text is refused
+  with a message naming the schema to declare. A template now takes every position that is a digit in all
+  values when they fit 18 digits, not only the ones that change. The conversion done while planning is
+  reused instead of being computed again for the write.
+
 - Digit-template string columns (clock times such as `09:30:00.123456789`, zero-padded ids) are formatted
   back in the core (`aura_template_format`) instead of with one NumPy pass per digit: NYSE quotes read in
   0.27 s instead of 0.79 s (tparquet: 0.44 s), NYSE trades in 44 ms (tparquet: 61 ms).

@@ -560,13 +560,14 @@ def _harmonize_scales(cols: Sequence[Column], plans: list[Plan], streaming: bool
                 p.flags |= AURA_SF_EXCEPTIONS
 
 
-def _int_strings(col: Column) -> np.ndarray | None:
-    """If every value is a canonical base-10 int64 string ("0", "-17", "6360532016"), return the ints."""
+def _int_strings(col: Column, gate: bool = True) -> np.ndarray | None:
+    """If every value is a canonical base-10 int64 string ("0", "-17", "6360532016"), return the ints.
+    ``gate``: only for columns of mostly distinct values (planning); a batch of a planned column skips it."""
     if pa is None or col.logical not in ("string", "large_string"):
         return None
     ids, offs, data = col.values
     n_dict = len(offs) - 1
-    if n_dict == 0 or len(ids) == 0 or n_dict * 4 < len(ids):
+    if n_dict == 0 or len(ids) == 0 or (gate and n_dict * 4 < len(ids)):
         return None  # empty, or low cardinality: the dictionary is already the right encoding
     lens = np.diff(offs)
     if lens.min() < 1 or lens.max() > 20:
@@ -591,20 +592,22 @@ _UUID_DASHES = (8, 13, 18, 23)
 _UUID_FORMS = ("lower", "upper", "hex-lower", "hex-upper")
 
 
-def _uuid_strings(col: Column) -> tuple[np.ndarray, str] | None:
+def _uuid_strings(col: Column, form: str | None = None) -> tuple[np.ndarray, str] | None:
     """UUID text ("123e4567-e89b-12d3-a456-426614174000", or the same 32 hex digits without dashes) as
     16 bytes per value. All values must use one spelling (letters all lower or all upper case), so that
     formatting the bytes gives the text back exactly. Returns (flat uint8 array of 16 bytes per row, form).
+    With ``form`` (a batch of a column planned with that spelling) any number of values is taken, and
+    values without letters fit either case.
     """
     if col.logical not in ("string", "large_string"):
         return None
     ids, offs, data = col.values
     n_dict = len(offs) - 1
-    if n_dict < 2 or len(ids) == 0 or n_dict * 4 < len(ids):
+    if n_dict < 1 or len(ids) == 0 or (form is None and (n_dict < 2 or n_dict * 4 < len(ids))):
         return None
     lens = np.diff(offs)
     width = int(lens[0])
-    if width not in (32, 36) or (lens != width).any():
+    if width not in (32, 36) or (lens != width).any() or (form is not None and width != (32 if form.startswith("hex") else 36)):
         return None
     grid = np.asarray(data[int(offs[0]):int(offs[0]) + n_dict * width]).reshape(n_dict, width)
     if width == 36:
@@ -618,8 +621,10 @@ def _uuid_strings(col: Column) -> tuple[np.ndarray, str] | None:
     if lower and upper:
         return None
     raw = ((nib[:, 0::2] << 4) | nib[:, 1::2]).astype(np.uint8)
-    form = ("upper" if upper else "lower") if width == 36 else ("hex-upper" if upper else "hex-lower")
-    return np.ascontiguousarray(raw[ids]).reshape(-1), form
+    found = ("upper" if upper else "lower") if width == 36 else ("hex-upper" if upper else "hex-lower")
+    if form is not None and found != form and (lower or upper):
+        return None
+    return np.ascontiguousarray(raw[ids]).reshape(-1), form or found
 
 
 def _uuid_format(raw: np.ndarray, form: str) -> np.ndarray:
@@ -670,14 +675,65 @@ def _template_strings(col: Column) -> tuple[np.ndarray, dict[str, Any]] | None:
     varying = lo != hi
     if (lo == 0).any() or ((lo[varying] < 0x30) | (hi[varying] > 0x39)).any():
         return None  # something other than a digit changes between rows
-    digits = np.nonzero(varying)[0]
-    if len(digits) == 0 or len(digits) > 18:
+    if not varying.any():
+        return None
+    # every position that is a digit in all values, when they fit 18 digits: a clock time whose hour did
+    # not change in the rows seen still takes the next hour (later batches of a streamed file); else only
+    # the positions that change
+    all_digit = (lo >= 0x30) & (hi <= 0x39)
+    digits = np.nonzero(all_digit if np.count_nonzero(all_digit) <= 18 else varying)[0]
+    if len(digits) > 18:
         return None
     vals = np.zeros(n_dict, dtype=np.int64)
     for pos in digits:
         vals = vals * 10 + (grid[:, pos].astype(np.int64) - 0x30)
     layout = {"lit": bytes(grid[0]).hex(), "digits": [int(x) for x in digits]}
     return vals[ids], layout
+
+
+def _template_values(col: Column, layout: dict[str, Any]) -> np.ndarray | None:
+    """The integers of a batch of a column planned with ``layout`` (see _template_strings), or None when a
+    value does not fit it: another length, other bytes at the fixed positions, or a non-digit."""
+    if col.logical not in ("string", "large_string"):
+        return None
+    ids, offs, data = col.values
+    lit = np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8)
+    digits = np.asarray(layout["digits"], dtype=np.int64)
+    n_dict, width = len(offs) - 1, len(lit)
+    if len(ids) == 0 or n_dict < 1 or width < 1 or (np.diff(offs) != width).any():
+        return None
+    grid = np.asarray(data[int(offs[0]):int(offs[0]) + n_dict * width]).reshape(n_dict, width)
+    fixed = np.ones(width, dtype=np.bool_)
+    fixed[digits] = False
+    if (grid[:, fixed] != lit[fixed]).any():
+        return None
+    dg = grid[:, digits]
+    if ((dg < 0x30) | (dg > 0x39)).any():
+        return None
+    vals = np.zeros(n_dict, dtype=np.int64)
+    for k in range(len(digits)):
+        vals = vals * 10 + (dg[:, k].astype(np.int64) - 0x30)
+    return vals[ids]
+
+
+def _concat_text(cols: list[Column]) -> Column:
+    """Batches of one text column as one Column (each batch's dictionary appended, ids moved along)."""
+    if len(cols) == 1:
+        return cols[0]
+    ids, offs, data, nulls = [], [np.zeros(1, np.int64)], [], []
+    n_dict = n_data = 0
+    for c in cols:
+        i, o, d = c.values
+        ids.append(i.astype(np.int64) + n_dict)
+        offs.append(o[1:] + n_data)
+        data.append(d)
+        nulls.append(np.asarray(c.nulls, np.bool_) if c.nulls is not None else np.zeros(len(c), np.bool_))
+        n_dict += len(o) - 1
+        n_data += len(d)
+    any_null = any(c.nulls is not None for c in cols)
+    return Column(cols[0].name, cols[0].logical,
+                  (np.concatenate(ids).astype(np.int32), np.concatenate(offs), np.concatenate(data)),
+                  np.concatenate(nulls) if any_null else None, cols[0].outer)
 
 
 def _template_format(vals: np.ndarray, layout: dict[str, Any]) -> np.ndarray:
@@ -969,7 +1025,9 @@ class Writer:
     ``block_size`` rows, however they were split into batches. A later batch whose doubles need more
     decimals than those rows did, or whose decimals no longer fit 64 bits, is stored exactly (the extra
     values become exceptions); float32 columns refuse it, and declaring the column, e.g.
-    ``schema=aura.Schema({"ts": "timestamp", "price": "float"})``, avoids that. Data is written to a
+    ``schema=aura.Schema({"ts": "timestamp", "price": "float"})``, avoids that. Text that was all integers,
+    UUIDs or one layout of digits (clock times) in those rows is stored as numbers; a later batch with other
+    text in such a column is refused, and declaring it as ``"string"`` avoids that. Data is written to a
     temporary file and renamed into place by :meth:`finish`, so a crash never leaves a half-written file
     under the target name. Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
     """
@@ -1017,6 +1075,8 @@ class Writer:
         # column plan - decimal places above all - comes from that many rows, not from the first batch.
         self._pending: list[tuple[Any, ...]] = []
         self._pending_rows = 0
+        self._pending_text: dict[str, list[Column]] = {}  # text columns of the held batches, for planning
+        self._converted: dict[int, tuple[Column, Any]] = {}  # values converted while planning, by batch column
         if self._path is not None:
             d = os.path.dirname(self._path) or "."
             if not os.path.isdir(d):
@@ -1047,15 +1107,8 @@ class Writer:
                 aplans: list[Plan] = []
                 for col in cols:
                     p = _plan_column(col, streaming=streaming, axis=axis)
-                    if not streaming and p.kind == AURA_KIND_STR:
-                        if _int_strings(col) is not None:
-                            p.kind, p.int_string = AURA_KIND_INT64, True
-                        elif (uu := _uuid_strings(col)) is not None:
-                            p.kind, p.uuid = AURA_KIND_BYTES16, uu[1]
-                        else:
-                            tm = _template_strings(col)
-                            if tm is not None:
-                                p.kind, p.template = AURA_KIND_INT64, tm[1]
+                    if p.kind == AURA_KIND_STR:
+                        self._plan_text(col, p)
                     aplans.append(p)
                 _harmonize_scales(cols, aplans, streaming)
                 if axis == 0:
@@ -1135,6 +1188,46 @@ class Writer:
         for k, vb in meta.items():
             arr = (c_uint8 * len(vb)).from_buffer_copy(vb) if vb else None
             _check(self._lib.aura_writer_set_meta(self._ptr, k.encode("utf-8"), arr, len(vb)), f"metadata key {k!r}")
+
+    def _plan_text(self, col: Column, p: Plan) -> None:
+        """Integer, UUID or digit-template text, judged on every batch held before the plan is made (a
+        streaming file) or on the whole column. The batches' converted values are kept for _emit."""
+        batches = self._pending_text.get(col.name) or [col]
+        if not isinstance(col.values, tuple) or any(not isinstance(b.values, tuple) for b in batches):
+            return
+        whole = _concat_text(batches)
+        if _int_strings(whole) is not None:
+            conv = [_int_strings(b, gate=False) for b in batches]
+            if all(c is not None for c in conv):
+                p.kind, p.int_string = AURA_KIND_INT64, True
+                self._converted.update((id(b), (b, c)) for b, c in zip(batches, conv))
+            return
+        if (uu := _uuid_strings(whole)) is not None:
+            conv = [_uuid_strings(b, form=uu[1]) for b in batches]
+            if all(c is not None for c in conv):
+                p.kind, p.uuid = AURA_KIND_BYTES16, uu[1]
+                self._converted.update((id(b), (b, c[0])) for b, c in zip(batches, conv))
+            return
+        tm = _template_strings(whole)
+        if tm is not None:
+            conv = [_template_values(b, tm[1]) for b in batches]
+            if all(c is not None for c in conv):
+                p.kind, p.template = AURA_KIND_INT64, tm[1]
+                self._converted.update((id(b), (b, c)) for b, c in zip(batches, conv))
+
+    def _text_values(self, col: Column, plan: Plan) -> np.ndarray | None:
+        """The stored values of a batch of an integer, UUID or template text column, or None if it does not fit."""
+        hit = self._converted.pop(id(col), None)
+        if hit is not None and hit[0] is col:
+            return hit[1]
+        if not isinstance(col.values, tuple):
+            return None
+        if plan.int_string:
+            return _int_strings(col, gate=False)
+        if plan.uuid is not None:
+            uu = _uuid_strings(col, form=plan.uuid)
+            return None if uu is None else uu[0]
+        return _template_values(col, plan.template)
 
     # -- writing ----------------------------------------------------------------------------------
 
@@ -1218,9 +1311,15 @@ class Writer:
                 out.append(_concat_columns(same))
             return out
 
-        self._open(merged(first_p, 0), merged(first_c, 1), first_groups)
+        self._pending_text = {c.name: [next(x for x in b[w] if x.name == c.name) for b in pending]
+                              for w, cols0 in ((0, first_p), (1, first_c)) for c in cols0 if isinstance(c.values, tuple)}
+        try:
+            self._open(merged(first_p, 0), merged(first_c, 1), first_groups)
+        finally:
+            self._pending_text = {}
         for b in pending:
             self._emit(*b[:6])
+        self._converted.clear()
 
     def _emit(self, pcols: list[Column], ccols: list[Column], groups: Any, garrs: list[np.ndarray],
               p_rows: int, c_rows: int) -> None:
@@ -1254,23 +1353,21 @@ class Writer:
                 buf, n8 = self._intern(i, plan, col)
                 is_f64 = 0
             else:
+                if plan.uuid is not None or plan.int_string or plan.template is not None:
+                    conv = self._text_values(col, plan)
+                    if conv is None:
+                        what = ("UUIDs" if plan.uuid is not None else "integers" if plan.int_string
+                                else "one fixed layout of digits")
+                        raise AuraTypeError(
+                            f"column {plan.name!r}: the file stores this text column as {what}, found in the rows "
+                            "it was planned from, and this batch has a value that is not; declare it, e.g. "
+                            f"schema=aura.Schema({{..., {plan.name!r}: 'string'}}), to keep any text")
                 if plan.uuid is not None:
-                    uu = _uuid_strings(col) if isinstance(col.values, tuple) else None
-                    if uu is None or uu[1] != plan.uuid:
-                        raise AuraTypeError(f"column {plan.name!r}: the values no longer fit the layout it was planned with")
-                    col = Column(col.name, "fixed_size_binary[16]", uu[0], col.nulls)
+                    col = Column(col.name, "fixed_size_binary[16]", conv, col.nulls)
                     plan_use = Plan(plan.name, "fixed_size_binary[16]", AURA_KIND_BYTES16, 0, plan.flags)
                     buf, is_f64, n8 = _physical(col, plan_use, lossy=self._lossy, inferred=True)
                 elif plan.int_string or plan.template is not None:
-                    ints = None
-                    if isinstance(col.values, tuple):
-                        if plan.int_string:
-                            ints = _int_strings(col)
-                        else:
-                            tm = _template_strings(col)
-                            ints = tm[0] if tm is not None and tm[1] == plan.template else None
-                    if ints is None:
-                        raise AuraTypeError(f"column {plan.name!r}: the values no longer fit the layout it was planned with")
+                    ints = conv
                     col = Column(col.name, "int64", ints, col.nulls)
                     plan_use = Plan(plan.name, "int64", AURA_KIND_INT64, 0, plan.flags)
                     buf, is_f64, n8 = _physical(col, plan_use, lossy=self._lossy, inferred=True)

@@ -380,3 +380,38 @@ def test_digit_templates_format_like_floor_division() -> None:
                  np.array([0, -1, -10, -11, 2**63 - 1, -2**63], dtype=np.int64)):
         for layout in (clock, {"lit": "41424344", "digits": [1, 1, 3]}, {"lit": "4142434445", "digits": [0, 1, 2, 3, 4]}):
             assert np.array_equal(_template_format(vals, layout), reference(vals, layout))
+
+
+def _stream(batches, **kw):
+    w = aura.Writer(None, **kw)
+    for b in batches:
+        w.write(b)
+    return w.finish()
+
+
+def test_streamed_text_of_integers_uuids_and_clock_times_is_stored_as_numbers() -> None:
+    """A streaming Writer judges text columns on every batch held before the plan (not the first batch
+    alone), and converts later batches against the layout it chose."""
+    g = np.random.default_rng(4)
+    n, step = 30_000, 1_000
+    ids = np.array([str(x) for x in 6_000_000_000 + np.cumsum(g.integers(1, 50, n))])
+    hex32 = [g.bytes(16).hex() for _ in range(n)]
+    uu = np.array([f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}" for h in hex32])
+    uu[25_000:26_000] = [f"{k:08d}-0000-0000-0000-{k:012d}" for k in range(1000)]  # no letters at all
+    ns = 9 * 3600 * 10**9 + np.cumsum(g.integers(1, 10**6, n))
+    clock = np.array([f"{t // 3600 // 10**9:02d}:{t // 60 // 10**9 % 60:02d}:{t // 10**9 % 60:02d}.{t % 10**9:09d}" for t in ns])
+    clock[20_000:] = [f"09:59:{k % 60:02d}.{k:09d}" for k in range(n - 20_000)]  # the hour stays put here
+    t = {"id": ids, "uuid": uu, "clock": clock}
+    b = _stream([{k: v[i:i + step] for k, v in t.items()} for i in range(0, n, step)], block_size=8192)
+    got = aura.read(b)
+    assert all(got[k].tolist() == v.tolist() for k, v in t.items())
+    storage = {c["name"]: c["storage"] for c in aura.info(b)["columns"]}
+    assert storage == {"id": "int64", "uuid": "bytes16", "clock": "int64"}, storage
+
+
+def test_streamed_batch_that_breaks_the_text_layout_is_refused_clearly() -> None:
+    w = aura.Writer(None, block_size=4096)
+    w.write({"id": np.array([str(x) for x in range(10_000, 15_000)])})
+    with pytest.raises(aura.AuraTypeError, match="declare it"):
+        w.write({"id": np.array(["A7"] * 10)})
+    w.close()
