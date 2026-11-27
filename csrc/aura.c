@@ -2125,6 +2125,8 @@ typedef struct {
     uint8_t  used;
     uint16_t _pad;
     uint32_t gen;
+    uint32_t live_pos;  /* 1 + index in BookHT.live while the level rests (curr[0] > 0), else 0 */
+    uint32_t _pad2;
     int64_t  curr[MAX_STATE_COLS];
     int64_t  prev[MAX_STATE_COLS];
 } BookEnt;
@@ -2133,9 +2135,12 @@ typedef struct {
     BookEnt  *t;
     uint64_t  cap;
     uint64_t  mask;
-    uint32_t *slots;
+    uint32_t *slots;    /* table index of every entry ever inserted (dead ones keep `prev` for the block) */
     int64_t   nslots;
     int64_t   slotcap;
+    uint32_t *live;     /* table index of every resting level; all whole-book passes walk this, so their
+                           cost follows the size of the book rather than every price ever seen */
+    int64_t   nlive;
     uint32_t  gen;
     /* Live BBO + 256-tick occupancy bitmap for group 0 (bids, descending) & group 1 (asks, ascending) */
     uint8_t   has_best[2];
@@ -2161,12 +2166,15 @@ static int bht_init(BookHT *b, int64_t est_keys) {
     int64_t scap = (int64_t)cap;
     if (b->slotcap < scap) {
         free(b->slots);
+        free(b->live);
         b->slots = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)scap);
-        if (!b->slots) { b->slotcap = 0; return -1; }
+        b->live  = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)scap);
+        if (!b->slots || !b->live) { free(b->slots); free(b->live); b->slots = b->live = NULL; b->slotcap = 0; return -1; }
         b->slotcap = scap;
     }
     b->mask = b->cap - 1;
     b->nslots = 0;
+    b->nlive = 0;
     b->gen = 1;
     memset(b->has_best, 0, sizeof(b->has_best));
     memset(b->best_px, 0, sizeof(b->best_px));
@@ -2181,6 +2189,7 @@ static void bht_reset(BookHT *b) {
         b->t[b->slots[i]].used = 0;
     }
     b->nslots = 0;
+    b->nlive = 0;
     b->gen = 1;
     memset(b->has_best, 0, sizeof(b->has_best));
     memset(b->best_px, 0, sizeof(b->best_px));
@@ -2192,6 +2201,7 @@ static void bht_reset(BookHT *b) {
 static void bht_free(BookHT *b) {
     free(b->t);
     free(b->slots);
+    free(b->live);
     memset(b, 0, sizeof(*b));
 }
 
@@ -2199,24 +2209,51 @@ static int bht_grow(BookHT *b) {
     uint64_t ncap = b->cap * 2;
     BookEnt *nt = (BookEnt *)calloc((size_t)ncap, sizeof(BookEnt));
     uint32_t *ns = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)ncap);
-    if (!nt || !ns) { free(nt); free(ns); return -1; }
+    uint32_t *nl = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)ncap);
+    if (!nt || !ns || !nl) { free(nt); free(ns); free(nl); return -1; }
     uint64_t nmask = ncap - 1;
-    int64_t cnt = 0;
+    int64_t cnt = 0, live = 0;
     for (int64_t i = 0; i < b->nslots; i++) {
         BookEnt old = b->t[b->slots[i]];
         if (!old.used) continue;
-        /* Drop dead wiped entries with prev==0 during grow to keep table tiny! */
         uint64_t idx = book_hash(old.group, old.key) & nmask;
         while (nt[idx].used) idx = (idx + 1) & nmask;
         nt[idx] = old;
         ns[cnt++] = (uint32_t)idx;
+        if (old.live_pos) { nl[live] = (uint32_t)idx; nt[idx].live_pos = (uint32_t)(++live); }
     }
     free(b->t);
     free(b->slots);
-    b->t = nt; b->slots = ns;
+    free(b->live);
+    b->t = nt; b->slots = ns; b->live = nl;
     b->cap = ncap; b->slotcap = (int64_t)ncap;
-    b->mask = nmask; b->nslots = cnt;
+    b->mask = nmask; b->nslots = cnt; b->nlive = live;
     return 0;
+}
+
+/* Call after an entry's primary value changed: keeps the list of resting levels in step with it. */
+static inline void bht_sync_live(BookHT *b, BookEnt *e) {
+    if (e->curr[0] > 0) {
+        if (!e->live_pos) {
+            b->live[b->nlive] = (uint32_t)(e - b->t);
+            e->live_pos = (uint32_t)(++b->nlive);
+        }
+    } else if (e->live_pos) {
+        uint32_t pos = e->live_pos - 1, last = b->live[--b->nlive];
+        b->live[pos] = last;
+        b->t[last].live_pos = pos + 1;
+        e->live_pos = 0;
+    }
+}
+
+/* A snapshot message replaces the book: every resting level it did not mention is removed. */
+static void bht_evict_stale(BookHT *b, int n_state_cols) {
+    for (int64_t i = b->nlive - 1; i >= 0; i--) {   /* backwards: removal swaps in an already-visited entry */
+        BookEnt *e = &b->t[b->live[i]];
+        if (e->gen == b->gen) continue;
+        for (int sc = 0; sc < n_state_cols; sc++) { e->prev[sc] = e->curr[sc]; e->curr[sc] = 0; }
+        bht_sync_live(b, e);
+    }
 }
 
 static inline BookEnt *bht_find(const BookHT *b, uint8_t grp, int64_t key) {
@@ -2249,6 +2286,28 @@ static inline BookEnt *bht_get_or_insert(BookHT *b, uint8_t grp, int64_t key) {
     }
 }
 
+/* Block boundary in the writer: a reader starts every block from the seed alone (resting levels, no
+   history), so the writer drops everything else too. Removing dead entries here is what keeps a day of
+   snapshots from dragging every price ever seen through each later pass. */
+static int bht_compact(BookHT *b, int n_state_cols) {
+    int64_t n = b->nlive;
+    BookEnt *keep = (BookEnt *)malloc(sizeof(BookEnt) * (size_t)(n ? n : 1));
+    if (!keep) return -1;
+    for (int64_t i = 0; i < n; i++) keep[i] = b->t[b->live[i]];
+    for (int64_t i = 0; i < b->nslots; i++) b->t[b->slots[i]].used = 0;
+    b->nslots = 0;
+    b->nlive = 0;
+    for (int64_t i = 0; i < n; i++) {
+        BookEnt *e = bht_get_or_insert(b, keep[i].group, keep[i].key);
+        if (!e) { free(keep); return -1; }
+        for (int sc = 0; sc < n_state_cols; sc++) e->curr[sc] = keep[i].curr[sc];
+        e->gen = keep[i].gen;
+        bht_sync_live(b, e);
+    }
+    free(keep);
+    return 0;
+}
+
 /* Shift 256-bit mask left by sh (1..255): bit d moves to d + sh */
 static inline void bbo_shl256(uint64_t m[4], int sh) {
     int w = sh >> 6, b = sh & 63;
@@ -2275,9 +2334,9 @@ static inline void bbo_shr256(uint64_t m[4], int sh) {
 static void bht_rebuild_side_bbo(BookHT *b, int g) {
     int found = 0;
     int64_t best = 0;
-    for (int64_t i = 0; i < b->nslots; i++) {
-        const BookEnt *e = &b->t[b->slots[i]];
-        if (!e->used || e->group != (uint8_t)g || e->curr[0] <= 0) continue;
+    for (int64_t i = 0; i < b->nlive; i++) {
+        const BookEnt *e = &b->t[b->live[i]];
+        if (e->group != (uint8_t)g) continue;
         if (!found || (g == 0 ? e->key > best : e->key < best)) {
             best = e->key;
             found = 1;
@@ -2287,11 +2346,11 @@ static void bht_rebuild_side_bbo(BookHT *b, int g) {
     b->best_px[g]  = best;
     memset(b->bbo_bits[g], 0, 32);
     if (!found) return;
-    for (int64_t i = 0; i < b->nslots; i++) {
-        const BookEnt *e = &b->t[b->slots[i]];
-        if (!e->used || e->group != (uint8_t)g || e->curr[0] <= 0) continue;
-        int64_t d = (g == 0) ? (best - e->key) : (e->key - best);
-        if (d >= 0 && d < 256) b->bbo_bits[g][d >> 6] |= 1ULL << (d & 63);
+    for (int64_t i = 0; i < b->nlive; i++) {
+        const BookEnt *e = &b->t[b->live[i]];
+        if (e->group != (uint8_t)g) continue;
+        uint64_t d = (g == 0) ? (uint64_t)best - (uint64_t)e->key : (uint64_t)e->key - (uint64_t)best;
+        if (d < 256) b->bbo_bits[g][d >> 6] |= 1ULL << (d & 63);
     }
 }
 
@@ -2365,19 +2424,17 @@ static int cmp_seed_key(const void *a, const void *b) {
 static int bht_write_seed(BufW *w, const BookHT *b, int n_groups, int n_state_cols, int profile) {
     for (int g = 0; g < n_groups; g++) {
         int64_t cnt = 0;
-        for (int64_t i = 0; i < b->nslots; i++) {
-            const BookEnt *e = &b->t[b->slots[i]];
-            if (e->used && e->group == (uint8_t)g && e->curr[0] > 0) cnt++;
-        }
+        for (int64_t i = 0; i < b->nlive; i++)
+            if (b->t[b->live[i]].group == (uint8_t)g) cnt++;
         bw_uv(w, (uint64_t)cnt);
         if (cnt == 0) continue;
         SeedItem *items = (SeedItem *)malloc(sizeof(SeedItem) * (size_t)cnt);
         int64_t  *col   = (int64_t *)malloc(sizeof(int64_t) * (size_t)cnt);
         if (!items || !col) { free(items); free(col); return -1; }
         int64_t k = 0;
-        for (int64_t i = 0; i < b->nslots; i++) {
-            const BookEnt *e = &b->t[b->slots[i]];
-            if (e->used && e->group == (uint8_t)g && e->curr[0] > 0) {
+        for (int64_t i = 0; i < b->nlive; i++) {
+            const BookEnt *e = &b->t[b->live[i]];
+            if (e->group == (uint8_t)g) {
                 items[k].key = e->key;
                 for (int sc = 0; sc < n_state_cols; sc++) items[k].vals[sc] = e->curr[sc];
                 k++;
@@ -2440,6 +2497,7 @@ static int bht_read_seed(BufR *r, BookHT *b, int n_groups, int n_state_cols, int
                 e->curr[sc] = vals[(size_t)sc * cnt + j];
                 e->prev[sc] = 0;
             }
+            bht_sync_live(b, e);
         }
         if (g < 2) bht_rebuild_side_bbo(b, g);
         free(keys);
@@ -2469,21 +2527,27 @@ static void bht_extract_top_k(const BookHT *b, int g, int depth, int64_t *out_px
         }
         /* Rare fallback if top-K extends beyond 256 ticks from best_px */
         if (got < depth) {
-            int64_t bound_px = (g == 0) ? (b->best_px[g] - 256) : (b->best_px[g] + 256);
-            while (got < depth) {
-                int found = 0;
-                int64_t best = 0, bqty = 0;
-                for (int64_t i = 0; i < b->nslots; i++) {
-                    const BookEnt *e = &b->t[b->slots[i]];
-                    if (!e->used || e->group != (uint8_t)g || e->curr[0] <= 0) continue;
-                    if (g == 0 ? (e->key > bound_px) : (e->key < bound_px)) continue;
-                    if (!found || (g == 0 ? e->key > best : e->key < best)) {
-                        best = e->key; bqty = e->curr[0]; found = 1;
-                    }
+            /* One pass over the resting levels, keeping the best (depth - got) that lie beyond the window
+               in a small sorted buffer. Distances are unsigned so prices near the int64 limits are safe. */
+            int base = got;
+            for (int64_t i = 0; i < b->nlive; i++) {
+                const BookEnt *e = &b->t[b->live[i]];
+                if (e->group != (uint8_t)g) continue;
+                uint64_t d = (g == 0) ? (uint64_t)b->best_px[g] - (uint64_t)e->key
+                                      : (uint64_t)e->key - (uint64_t)b->best_px[g];
+                if (d < 256) continue; /* inside the window: already emitted above */
+                int j = got;
+                if (got == depth) {
+                    int64_t worst = out_px[depth - 1];
+                    if (g == 0 ? e->key <= worst : e->key >= worst) continue;
+                    j = depth - 1;
+                } else {
+                    got++;
                 }
-                if (!found) break;
-                out_px[got] = best; out_qty[got] = bqty; got++;
-                bound_px = (g == 0) ? (best - 1) : (best + 1);
+                while (j > base && (g == 0 ? out_px[j - 1] < e->key : out_px[j - 1] > e->key)) {
+                    out_px[j] = out_px[j - 1]; out_qty[j] = out_qty[j - 1]; j--;
+                }
+                out_px[j] = e->key; out_qty[j] = e->curr[0];
             }
         }
     }
@@ -3177,14 +3241,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
             if (bht_write_seed(out_block, bht, seed_groups, n_state_cols, s->profile) < 0) goto fail;
             /* Normalize BookHT at block boundary so encoder state matches decoder's bht_read_seed! */
-            for (int64_t bi = 0; bi < bht->nslots; bi++) {
-                BookEnt *be = &bht->t[bht->slots[bi]];
-                if (!be->used) continue;
-                for (int sc = 0; sc < n_state_cols; sc++) {
-                    be->prev[sc] = 0;
-                    if (be->curr[0] <= 0) be->curr[sc] = 0;
-                }
-            }
+            if (bht_compact(bht, n_state_cols) < 0) goto fail;
             if (s->key_mode == AURA_KEY_GROUP_PRICE) {
                 if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
                 if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
@@ -3283,6 +3340,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                                 e->curr[sc] = v;
                             }
                         }
+                        bht_sync_live(bht, e);
                         if (s->key_mode == AURA_KEY_GROUP_PRICE && g < 2)
                             bht_update_bbo(bht, g, keys[k], e->curr[0]);
                     }
@@ -3290,19 +3348,23 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 pos += cnt;
             }
             if (is_snap && n_state_cols > 0) {
-                for (int64_t i = 0; i < bht->nslots; i++) {
-                    BookEnt *e = &bht->t[bht->slots[i]];
-                    if (e->used && e->curr[0] > 0 && e->gen != bht->gen) {
-                        for (int sc = 0; sc < n_state_cols; sc++) {
-                            e->prev[sc] = e->curr[sc];
-                            e->curr[sc] = 0;
-                        }
-                    }
-                }
+                bht_evict_stale(bht, n_state_cols);
                 if (s->key_mode == AURA_KEY_GROUP_PRICE) {
                     if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
                     if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
                 }
+            }
+        }
+    } else if (s->num_groups > 0 && n_state_cols > 0 && snap_slot >= 0 && col_i64[snap_slot]) {
+        /* A block whose messages carry no levels at all can still hold snapshots, and an empty snapshot
+           clears the book. Skipping it would hand stale levels to the next block's seed. */
+        for (int64_t m = 0; m < n_parent; m++) {
+            if (col_i64[snap_slot][m] == 0) continue;
+            bht->gen++;
+            bht_evict_stale(bht, n_state_cols);
+            if (s->key_mode == AURA_KEY_GROUP_PRICE) {
+                if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
+                if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
             }
         }
     }
@@ -3852,8 +3914,8 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                 if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
             } else if (op == AURA_OP_STEP) {
                 if (n > 1 && DEC_LANE(&r, xv + 1, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
-                else if (n == 1 && skip_lane(&r) < 0) goto fail;
-                simd_prefix_sum_i64(xv, n, seed0[i], is_const);
+                else if (n <= 1 && skip_lane(&r) < 0) goto fail; /* the encoder writes a lane even for 0 rows */
+                if (n > 0) simd_prefix_sum_i64(xv, n, seed0[i], is_const);
             } else if (op == AURA_OP_GRID) {
                 if (n > 2 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 2, &is_const) < 0) goto fail;
                 else if (n <= 2 && skip_lane(&r) < 0) goto fail;
@@ -3873,8 +3935,8 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                 }
             } else if (op == AURA_OP_SIGNED_STEP) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
-                else if (n == 1 && skip_lane(&r) < 0) goto fail;
-                xv[0] = seed0[i];
+                else if (n <= 1 && skip_lane(&r) < 0) goto fail;
+                if (n > 0) xv[0] = seed0[i];
                 const int64_t *restrict sd = col_i64[sl->ref_a];
                 int64_t acc = seed0[i];
                 for (int64_t k = 1; k < n; k++) {
@@ -3885,8 +3947,10 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                 }
             } else if (op == AURA_OP_FLIP) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
-                else if (n == 1 && skip_lane(&r) < 0) goto fail;
-                if (is_const && n > 1 && res_buf[0] == 0) {
+                else if (n <= 1 && skip_lane(&r) < 0) goto fail;
+                if (n == 0) {
+                    /* nothing to produce */
+                } else if (is_const && n > 1 && res_buf[0] == 0) {
                     int64_t v0 = seed0[i] & 1;
                     for (int64_t k = 0; k < n; k++) xv[k] = v0;
                 } else {
@@ -3902,8 +3966,8 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                 if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
             } else if (op == AURA_OP_DIFF_PREV) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
-                else if (n == 1 && skip_lane(&r) < 0) goto fail;
-                xv[0] = seed0[i];
+                else if (n <= 1 && skip_lane(&r) < 0) goto fail;
+                if (n > 0) xv[0] = seed0[i];
                 const int64_t *restrict va = col_i64[sl->ref_a];
                 for (int64_t k = 1; k < n; k++) xv[k] = wadd(va[k - 1], res_buf[k - 1]);
             } else if (op == AURA_OP_CLAMP_HI) {
@@ -3991,6 +4055,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                                     if (spc != 3) { e->prev[sc] = cur; e->curr[sc] = nv; }
                                     col_i64[sidx][pos + k] = nv;
                                 }
+                                bht_sync_live(bht, e);
                                 if (s->key_mode == AURA_KEY_GROUP_PRICE && g < 2)
                                     bht_update_bbo(bht, g, keys[k], e->curr[0]);
                             }
@@ -3999,15 +4064,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                     }
                 }
                 if (is_snap && n_state_cols > 0) {
-                    for (int64_t idx = 0; idx < bht->nslots; idx++) {
-                        BookEnt *e = &bht->t[bht->slots[idx]];
-                        if (e->used && e->curr[0] > 0 && e->gen != bht->gen) {
-                            for (int sc = 0; sc < n_state_cols; sc++) {
-                                e->prev[sc] = e->curr[sc];
-                                e->curr[sc] = 0;
-                            }
-                        }
-                    }
+                    bht_evict_stale(bht, n_state_cols);
                     if (s->key_mode == AURA_KEY_GROUP_PRICE) {
                         if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
                         if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
