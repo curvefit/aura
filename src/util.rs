@@ -1,9 +1,28 @@
+use std::ffi::CString;
 use std::io;
 use std::path::Path;
 
 use crate::error::Error;
 use crate::ffi;
 use crate::schema::Schema;
+
+/// `path` as a C string for the core's `fopen`/`open`: the path's bytes unchanged on unix (non-UTF-8
+/// names included), the UTF-8 text elsewhere.
+pub(crate) fn path_cstring(path: &Path) -> Result<CString, Error> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path
+        .to_str()
+        .ok_or_else(|| Error::custom(format!("path '{}' is not valid Unicode", path.display())))?
+        .as_bytes()
+        .to_vec();
+    CString::new(bytes)
+        .map_err(|_| Error::custom(format!("path '{}' contains a NUL byte", path.display())))
+}
 
 /// The error for a failed open of `path` by the C core: for `AURA_ERR_IO` the operating-system error
 /// (found again by opening the file from Rust), otherwise the core's error with the path attached.

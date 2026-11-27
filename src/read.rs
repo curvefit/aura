@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::ops::{Bound, RangeBounds};
 use std::os::raw::{c_int, c_void};
 use std::path::Path;
@@ -10,7 +10,7 @@ use crate::error::{check, Error, Result};
 use crate::ffi;
 use crate::schema::{Axis, Schema};
 use crate::util::unknown_column;
-use crate::util::{check_openable, open_error, try_vec};
+use crate::util::{check_openable, open_error, path_cstring, try_vec};
 
 /// Largest `k` accepted by [`ReadBuilder::depth`].
 pub const MAX_DEPTH: usize = 64;
@@ -107,8 +107,7 @@ impl File {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         check_openable(path)?;
-        let cpath = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| Error::custom("invalid path"))?;
+        let cpath = path_cstring(path)?;
         let mut ptr = ptr::null_mut();
         let rc = unsafe { ffi::aura_file_open_path(&mut ptr, cpath.as_ptr(), 1) };
         if rc != ffi::AURA_OK {

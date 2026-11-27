@@ -7,6 +7,7 @@ use crate::batch::{Batch, BatchColumn, Column};
 use crate::error::{check, Error, ErrorKind, Result};
 use crate::ffi;
 use crate::schema::{fixed_name, Axis, Profile, Schema};
+use crate::util::path_cstring;
 
 /// Streaming writer for `.aura` files or in-memory buffers.
 pub struct Writer {
@@ -19,8 +20,7 @@ unsafe impl Send for Writer {}
 impl Writer {
     pub fn create(path: impl AsRef<Path>, schema: &Schema) -> Result<Self> {
         let path = path.as_ref();
-        let cpath = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| Error::custom("invalid path"))?;
+        let cpath = path_cstring(path)?;
         let mut ptr = ptr::null_mut();
         let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &schema.raw) };
         if rc == ffi::AURA_ERR_IO {
