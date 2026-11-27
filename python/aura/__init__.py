@@ -118,6 +118,8 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
+AURA_VERSION = 2  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+
 _ERR_HINTS = {
     -1: "invalid argument",
     -2: "out of memory",
@@ -1936,14 +1938,20 @@ def write_bytes(
 # ======================================================================================================
 
 _EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
+_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_FRAC = re.compile(r"^(.*?[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
 
 
-def _to_epoch(val: Any, unit: str) -> int:
-    """datetime / ISO string / numpy datetime64 / date -> integer count of `unit` since the Unix epoch."""
+def _to_epoch(val: Any, unit: str, ceil: bool = False) -> int:
+    """datetime / ISO string / numpy datetime64 / date -> integer count of `unit` since the Unix epoch.
+
+    A time between two ticks of `unit` gives the tick before it, or with `ceil` the tick after it (so that
+    a start bound never admits a row that is earlier than the bound)."""
     per_s = T._UNIT_SECONDS[unit]
     if isinstance(val, np.datetime64):
-        return int(val.astype(f"datetime64[{unit}]").astype(np.int64))
+        ns64 = int(val.astype("datetime64[ns]").astype(np.int64))
+        div = 10**9 // per_s
+        return -((-ns64) // div) if ceil else ns64 // div
     extra_ns = 0
     if isinstance(val, str):
         s = val.strip()
@@ -1973,7 +1981,8 @@ def _to_epoch(val: Any, unit: str) -> int:
     delta = val - _EPOCH
     secs = delta.days * 86400 + delta.seconds
     ns = secs * 10**9 + delta.microseconds * 1000 + extra_ns
-    return ns // (10**9 // per_s)
+    div = 10**9 // per_s
+    return -((-ns) // div) if ceil else ns // div
 
 
 def _guess_int_unit(sample: int) -> str:
@@ -1985,6 +1994,24 @@ def _guess_int_unit(sample: int) -> str:
     if a < 10**17:
         return "us"
     return "ns"
+
+
+def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
+    """Why the core refused to open a file that starts like an Aura file."""
+    if rc == -6:  # AURA_ERR_VERSION
+        v = head[4] if len(head) > 4 else None
+        if v is not None and v != AURA_VERSION:
+            hint = (" Version 1 files (written before November 2026) cannot be read by this release; write the "
+                    "data again from its source." if v == 1 else " Read it with the release that wrote it.")
+            return f"cannot read {what}: it is Aura format version {v}, this release reads version {AURA_VERSION}.{hint}"
+        return f"cannot read {what}: it uses a format feature this release does not know (prefix flags {head[5]:#04x})"
+    if rc == -4:  # AURA_ERR_CORRUPT
+        if tail != b"AIX1":
+            return f"cannot read {what}: it is truncated or its end is damaged (no 'AIX1' trailer)"
+        return f"cannot read {what}: it is damaged (its header, block directory or dictionaries do not check out)"
+    if rc == -5:  # AURA_ERR_CRC
+        return f"cannot read {what}: checksum mismatch, the file is damaged"
+    return f"cannot read {what}: {_ERR_HINTS.get(rc) or rc}"
 
 
 class _File:
@@ -2000,8 +2027,10 @@ class _File:
                 raise AuraError("the buffer is not an Aura file (it does not start with the magic bytes 'AURA')")
             self._keep = buf
             self.nbytes = int(buf.size)
-            _check(self.lib.aura_file_open_mem(byref(self.ptr), buf.ctypes.data_as(POINTER(c_uint8)), buf.size,
-                                               int(verify_crc)), "cannot read buffer")
+            rc = self.lib.aura_file_open_mem(byref(self.ptr), buf.ctypes.data_as(POINTER(c_uint8)), buf.size,
+                                             int(verify_crc))
+            if rc != 0:
+                raise AuraError(_open_failure(rc, bytes(buf[:16]), bytes(buf[-4:]), "the buffer"))
         else:
             try:
                 path = os.fspath(source)
@@ -2023,8 +2052,13 @@ class _File:
                 if low.endswith((".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json")):
                     hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)"
                 raise AuraError(f"{path!r} is not an Aura file{hint}" if size else f"{path!r} is empty, not an Aura file")
-            _check(self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc)),
-                   f"cannot read {path!r}")
+            rc = self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc))
+            if rc != 0:
+                with open(path, "rb") as fh:
+                    head = fh.read(16)
+                    fh.seek(-4, os.SEEK_END)
+                    tail = fh.read(4)
+                raise AuraError(_open_failure(rc, head, tail, repr(path)))
         self.sc = self.lib.aura_file_schema(self.ptr).contents
         self.nslots = int(self.sc.num_slots)
         self.names = [_slot_name(self.sc.slots[i]) for i in range(self.nslots)]
@@ -2114,13 +2148,23 @@ class _File:
         if isinstance(val, (int, np.integer)):
             return int(val)
         if isinstance(val, (float, np.floating)):
+            if not np.isfinite(val):
+                raise ValueError(f"{what}={val!r} is not a time")
             if sl.phys_kind == AURA_KIND_FLOAT64 and sl.scale == 255:
                 return int(np.float64(val).view(np.int64))
             return int(round(float(val) * 10 ** int(sl.scale)))
+        if isinstance(val, str) and _DATE_ONLY.match(val.strip()):
+            val = _dt.date.fromisoformat(val.strip())
+        if isinstance(val, _dt.date) and not isinstance(val, _dt.datetime) and what == "end":
+            # a day as the end of a range means the whole day: up to the last tick before the next midnight
+            nxt = val + _dt.timedelta(days=1)
+            unit = self.ts_unit()
+            return (_to_epoch(nxt, "s") // 86400 if unit == "D" else _to_epoch(nxt, unit)) - 1
         unit = self.ts_unit()
         if unit == "D":
-            return _to_epoch(val, "s") // 86400
-        return _to_epoch(val, unit)
+            secs = _to_epoch(val, "s", ceil=what == "start")
+            return -((-secs) // 86400) if what == "start" else secs // 86400
+        return _to_epoch(val, unit, ceil=what == "start")
 
     # -- dictionary strings -------------------------------------------------------------------------
 
@@ -2893,6 +2937,11 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
             lo = min(lib.aura_file_block_info(f.ptr, b).contents.min_ts for b in range(nblocks))
             hi = max(lib.aura_file_block_info(f.ptr, b).contents.max_ts for b in range(nblocks))
             time_range = (int(lo), int(hi))
+            tsl = f.sc.slots[f.ts_idx]
+            if tsl.phys_kind == AURA_KIND_FLOAT64:  # stored ticks (or bits) -> the column's own values
+                conv = (lambda x: float(np.int64(x).view(np.float64))) if tsl.scale == 255 else \
+                    (lambda x: x / 10 ** int(tsl.scale))
+                time_range = (conv(time_range[0]), conv(time_range[1]))
         flat_book = f.book is not None and f.book.get("layout") == "flat"
         stored = cols
         if f.book is not None and f.book.get("layout") in ("flat", "wide") and f.ngroups == 2:

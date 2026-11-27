@@ -321,3 +321,37 @@ def test_metadata_values_must_be_text_or_bytes_and_directories_are_refused(tmp_p
         aura.write(tmp_path / "outdir", {"a": [1, 2, 3]})
     assert sorted(x.name for x in tmp_path.iterdir()) == ["m.aura", "outdir"]
 
+
+def test_time_bounds_round_toward_the_range_and_days_cover_the_day() -> None:
+    T = 1_748_736_000_000_000   # 2025-06-01T00:00:00Z in us
+    raw = aura.write_bytes({"ts": np.array([T, T + 1, T + 2]), "v": [1, 2, 3]})
+    assert (aura.read(raw, start="2025-06-01T00:00:00.0000009Z")["ts"] - T).tolist() == [1, 2]
+    assert (aura.read(raw, end="2025-06-01T00:00:00.0000019Z")["ts"] - T).tolist() == [0, 1]
+    assert (aura.read(raw, start=np.datetime64(T * 1000 + 1, "ns"))["ts"] - T).tolist() == [1, 2]
+    base = 1_748_736_000_000   # ms
+    day = aura.write_bytes({"ts": base + np.arange(-60_000, 86_400_000 + 60_000, 60_000)})
+    import datetime as dt
+    d = dt.date(2025, 6, 1)
+    for start, end in ((d, d), ("2025-06-01", "2025-06-01")):
+        got = aura.read(day, start=start, end=end)["ts"]
+        assert len(got) == 1440 and got[0] == base and got[-1] == base + 86_340_000
+    with pytest.raises(ValueError, match="start=nan"):
+        aura.read(raw, start=float("nan"))
+    f = aura.write_bytes({"price": [1.5, 2.5, 3.5], "q": [1, 2, 3]}, ts="price")
+    assert aura.info(f)["time_range"] == (1.5, 3.5)
+
+
+def test_unreadable_files_say_why(tmp_path: Path) -> None:
+    good = aura.write_bytes({"v": np.arange(1000)})
+    cases = {"truncated": good[: len(good) // 2], "damaged": good[:20] + b"\xff" * 8 + good[28:]}
+    for name, data in cases.items():
+        p = tmp_path / f"{name}.aura"
+        p.write_bytes(data)
+        with pytest.raises(aura.AuraError, match=name):
+            aura.read(p)
+        with pytest.raises(aura.AuraError, match=name):
+            aura.read(data, verify_crc=False)
+    old = bytearray(good)
+    old[4] = 1
+    with pytest.raises(aura.AuraError, match="version 1.*reads version 2"):
+        aura.read(bytes(old))
