@@ -112,3 +112,20 @@ def test_garbage_after_valid_prefix_never_crashes() -> None:
                 aura.read(bytes(bad), verify_crc=verify)
             except (aura.AuraError, MemoryError):
                 pass
+
+
+def test_integers_given_for_a_float_column_are_values(tmp_path):
+    p = tmp_path / "f.aura"
+    for spec in ("float(2)", "float"):
+        with aura.Writer(p, aura.Schema({"a": spec})) as w:
+            w.write({"a": np.array([1, 2, 300])})
+        assert aura.read(p)["a"].tolist() == [1.0, 2.0, 300.0]
+    with pytest.raises(aura.AuraTypeError, match="not exactly representable"):
+        with aura.Writer(p, aura.Schema({"a": "float"})) as w:
+            w.write({"a": np.array([2**53 + 1])})
+    # price(d) columns hold ticks: integers go in and come out as they are
+    with aura.Writer(p, aura.Schema({"a": "price(2)"})) as w:
+        w.write({"a": np.array([125, 250])})
+    assert aura.read(p)["a"].tolist() == [125, 250]
+    with pytest.raises(aura.AuraTypeError, match="too large for 17 decimal places"):
+        aura.write(p, {"x": np.array([0.5])}, schema=aura.Schema({"x": "float(17)"}))

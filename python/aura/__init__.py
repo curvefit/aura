@@ -700,6 +700,21 @@ def _physical(col: Column, plan: Plan, *, lossy: bool, inferred: bool) -> tuple[
         if isinstance(v, tuple):
             raise AuraTypeError(f"column {name!r}: the file stores this column as a number, got {col.logical}")
         kind = arr.dtype.kind
+        if kind in "iu" and plan.kind == AURA_KIND_FLOAT64 and not plan.bits:
+            # integers given for a float column are values (3 means 3.0), and must be exact doubles
+            fl = arr.astype(np.float64)
+            if not lossy:
+                with np.errstate(invalid="ignore"):
+                    back = fl.astype(arr.dtype)
+                wrong = (back != arr) | (np.abs(fl) >= 2.0 ** 63)
+                if nulls is not None:
+                    wrong &= ~np.asarray(nulls, dtype=np.bool_)
+                if wrong.any():
+                    r = int(np.flatnonzero(wrong)[0])
+                    raise AuraTypeError(
+                        f"column {name!r}: integer {int(arr[r])} at row {r} is not exactly representable as a "
+                        "double; declare the column as 'int', or pass lossy=True to round")
+            arr, kind = fl, "f"
         if kind == "f" and plan.kind == AURA_KIND_FLOAT64 and plan.scale == 255:
             buf = np.ascontiguousarray(arr, dtype=np.float64).view(np.int64)
         elif kind == "f" and plan.bits:
@@ -1275,7 +1290,7 @@ def _split_book(
 
 
 def _book_schema(parent: list[Column], child: list[Column], ts: str | None, price: str, qty: str,
-                 snapshot: str | None, block_size: int, profile: str) -> tuple[Any, list[Plan], list[Column]]:
+                 snapshot: str | None, block_size: int, profile: str, nullable_ts: bool = False) -> tuple[Any, list[Plan], list[Column]]:
     """Two-level schema for an order book: message columns, then price (ladder) and quantity (resting state)."""
     lib = load_lib()
     raw = AuraSchemaC()
@@ -1293,7 +1308,7 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
         fl = p.flags | (AURA_SF_SNAP_CLEAR if col.name == snapshot else 0)
         if ts is not None and col.name == ts:
             idx = _add_slot(raw, col.name, p.kind, 0, p.scale, fl, AURA_OP_STEP, 0xFF, 0xFF, AURA_CTX_NONE)
-            if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or fl & AURA_SF_NULLABLE:
+            if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or (fl & AURA_SF_NULLABLE and not nullable_ts):
                 raise AuraTypeError(f"time column {ts!r} must be a non-null number or timestamp, is {col.logical}")
             raw.ts_slot = idx
             raw.slots[idx].unit_domain = 1
@@ -1540,11 +1555,11 @@ def _write_wide_book(path: Any, data: Any, *, ts: Any, metadata: Any, block_size
     if tname is not None:
         tcol = next(c for c in parent if c.name == tname)
         tplan = _plan_column(tcol, streaming=False)
-        if tplan.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or tplan.flags & AURA_SF_NULLABLE:
+        if tplan.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or not _is_ts_candidate(tplan):
             tname = None
     try:
         raw, plans, child = _book_schema(parent, child, tname, meta["price"], meta["qty"], meta["snapshot"],
-                                         block_size, profile)
+                                         block_size, profile, nullable_ts=True)
     except AuraTypeError:
         return NotImplemented  # e.g. prices that are not exact decimals: keep the table as plain columns
     meta["ts"] = tname
@@ -2277,6 +2292,8 @@ def read(
         raise ImportError("as_arrow=True needs pyarrow (pip install pyarrow)")
     if columns is not None and isinstance(columns, (str, bytes)):
         columns = [columns]  # type: ignore[list-item]
+    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 0:
+        raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
     with _File(source, verify_crc) as f:
         lib = f.lib
         t_lo = f.bound(start, "start")
