@@ -2,7 +2,8 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const AURA_MAX_SLOTS: usize = 64;
+pub const AURA_MAX_SLOTS: usize = 255;
+pub const AURA_MASK_WORDS: usize = 4;
 pub const AURA_MAX_GROUPS: usize = 8;
 pub const AURA_MAX_NAME: usize = 64;
 pub const AURA_DEFAULT_BLOCK: u32 = 65536;
@@ -76,7 +77,7 @@ pub struct AuraSchema {
     pub num_slots: u32,
     pub block_target: u32,
     pub num_groups: u8,
-    pub ts_slot: i8,
+    pub ts_slot: i16,
     pub key_mode: u8,
     pub profile: u8,
     pub group_names: [[c_char; AURA_MAX_NAME]; AURA_MAX_GROUPS],
@@ -124,6 +125,30 @@ pub struct AuraBlockBuf {
     pub cols: [*mut c_void; AURA_MAX_SLOTS],
     pub nulls: [*mut u8; AURA_MAX_SLOTS],
     pub col_is_f64: [u8; AURA_MAX_SLOTS],
+}
+
+/// Set of slots: bit `i` of `w[i / 64]` selects slot `i`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuraMask {
+    pub w: [u64; AURA_MASK_WORDS],
+}
+
+impl AuraMask {
+    /// Mask with the first `n` slots set.
+    pub fn first(n: usize) -> Self {
+        let mut m = Self::default();
+        for i in 0..n {
+            m.set(i);
+        }
+        m
+    }
+    pub fn set(&mut self, i: usize) {
+        self.w[i >> 6] |= 1u64 << (i & 63);
+    }
+    pub fn has(&self, i: usize) -> bool {
+        (self.w[i >> 6] >> (i & 63)) & 1 == 1
+    }
 }
 
 pub enum AuraWriter {}
@@ -200,7 +225,7 @@ extern "C" {
     pub fn aura_file_parent_rows(f: *const AuraFile) -> i64;
     pub fn aura_file_child_rows(f: *const AuraFile) -> i64;
     pub fn aura_file_block_info(f: *const AuraFile, block_idx: i64) -> *const AuraBlockInfo;
-    pub fn aura_file_deps_mask(f: *const AuraFile, want_slots_mask: u64) -> u64;
+    pub fn aura_file_deps_mask(f: *const AuraFile, want: *const AuraMask, out: *mut AuraMask);
 
     pub fn aura_file_str_count(f: *const AuraFile, slot_idx: u32) -> u32;
     pub fn aura_file_str_get(
@@ -230,7 +255,7 @@ extern "C" {
         f: *const AuraFile,
         b0: i64,
         b1: i64,
-        want_mask: u64,
+        want_mask: *const AuraMask,
         out_cols: *mut AuraColOut,
         out_group_counts: *mut *mut i64,
         nthreads: i32,
@@ -252,15 +277,22 @@ extern "C" {
         verify_crc: c_int,
     ) -> c_int;
 
-    pub fn aura_block_buf_create(s: *const AuraSchema, float_mask: u64) -> *mut AuraBlockBuf;
+    pub fn aura_block_buf_create(
+        s: *const AuraSchema,
+        float_mask: *const AuraMask,
+    ) -> *mut AuraBlockBuf;
     pub fn aura_block_buf_destroy(b: *mut AuraBlockBuf);
     pub fn aura_file_scan_block(
         f: *const AuraFile,
         block_idx: i64,
-        want_mask: u64,
+        want_mask: *const AuraMask,
         buf: *mut AuraBlockBuf,
         verify_crc: c_int,
     ) -> c_int;
+
+    pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
+    pub fn aura_f32_decimal_scale(x: *const f32, nulls: *const u8, n: i64) -> u8;
+    pub fn aura_f64_first_inexact(x: *const f64, nulls: *const u8, n: i64, scale: u8) -> i64;
 
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;

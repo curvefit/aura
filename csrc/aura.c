@@ -1,6 +1,6 @@
 /* Aura (.aura v1) Unified Core Engine
    - Two-axis relational model (Parent + optional Child groups)
-   - Causal Column DAG (uint64_t deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
+   - Causal Column DAG (256-bit deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
    - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL intrinsics)
 */
@@ -78,12 +78,48 @@ static const double P10D[23] = {
     1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
+static inline int mask_has(const AuraMask *m, uint32_t i) { return (int)((m->w[i >> 6] >> (i & 63)) & 1ULL); }
+static inline void mask_set(AuraMask *m, uint32_t i) { m->w[i >> 6] |= 1ULL << (i & 63); }
+static inline void mask_or(AuraMask *d, const AuraMask *a) { for (int k = 0; k < AURA_MASK_WORDS; k++) d->w[k] |= a->w[k]; }
+static inline int mask_any_and(const AuraMask *a, const AuraMask *b) {
+    for (int k = 0; k < AURA_MASK_WORDS; k++) if (a->w[k] & b->w[k]) return 1;
+    return 0;
+}
+static inline int mask_count(const AuraMask *m) {
+    int c = 0;
+    for (int k = 0; k < AURA_MASK_WORDS; k++) c += __builtin_popcountll(m->w[k]);
+    return c;
+}
+
 static inline int64_t wadd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t wdiff(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline uint64_t zz(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
 static inline int64_t unzz(uint64_t u) { return (int64_t)(u >> 1) ^ -(int64_t)(u & 1); }
 static inline uint64_t uabs64(int64_t x) { return x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x; }
 static inline int bitlen64(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
+
+/* Decimal fixed-point conversion. The encoder and the exactness probes below share these two helpers so
+   they can never disagree. Ticks are accepted only while |ticks| <= 2^53: every such integer is an exact
+   double, so (double)ticks / 10^scale is a single correctly-rounded IEEE division on every platform. */
+#define AURA_TICK_LIMIT 9007199254740992.0
+static inline int f64_to_ticks(double d, double p10, int64_t *out) {
+    double r = d * p10;
+    if (!(r >= -AURA_TICK_LIMIT && r <= AURA_TICK_LIMIT)) { *out = 0; return 0; } /* NaN, inf, out of range */
+    *out = (int64_t)llround(r);
+    return 1;
+}
+static inline int f64_ticks_exact(double d, double p10) {
+    int64_t t;
+    if (!f64_to_ticks(d, p10, &t)) return 0;
+    double back = (double)t / p10;
+    return memcmp(&back, &d, sizeof(double)) == 0; /* bit compare: rejects -0.0 */
+}
+static inline int f32_ticks_exact(float f, double p10) {
+    int64_t t;
+    if (!f64_to_ticks((double)f, p10, &t)) return 0;
+    float back = (float)((double)t / p10);
+    return memcmp(&back, &f, sizeof(float)) == 0;
+}
 
 static uint64_t gcd64(uint64_t a, uint64_t b) {
     if (!a) return b;
@@ -2021,14 +2057,15 @@ static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restric
         return;
     }
 
-    double p10     = (scale <= 22) ? P10D[scale] : pow(10.0, (double)scale);
-    double inv_p10 = 1.0 / p10;
+    /* True division, not multiplication by a reciprocal: t / 10^s is correctly rounded, t * (1 / 10^s)
+       is off by one ULP for roughly a third of decimal values. */
+    double p10 = P10D[scale <= 22 ? scale : 0];
     int64_t i = 0;
 #ifdef AURA_HAS_AVX2
     /* IEEE-754 bias-magic int52 -> double: valid for |x| < 2^51 */
     const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
     const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
-    const __m256d vinv    = _mm256_set1_pd(inv_p10);
+    const __m256d vp10    = _mm256_set1_pd(p10);
     const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
     const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
     int aligned_nt = use_nt && (((uintptr_t)dst & 31u) == 0) && !nulls;
@@ -2038,7 +2075,7 @@ static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restric
         __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi64(vx, lim), _mm256_cmpgt_epi64(nlim, vx));
         if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
             __m256d vd = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx, magic_i)), magic_d);
-            vd = _mm256_mul_pd(vd, vinv);
+            vd = _mm256_div_pd(vd, vp10);
             if (aligned_nt) _mm256_stream_pd(dst + i, vd);
             else _mm256_storeu_pd(dst + i, vd);
         } else {
@@ -2058,6 +2095,29 @@ static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restric
    ========================================================================= */
 
 #define MAX_STATE_COLS 8
+
+/* Null handling for nullable slots (BYTES16 carries its own null lane; LADDER/STATE reject NULLABLE):
+   - Both sides forward-fill the value under a null (0 before the first valid row of a block), so a
+     nullable column is a well-defined reference/context for later columns.
+   - RAW and DIFF mark nulls in-band with a special symbol in the value lane.
+   - Every other predictor stores a separate 0/1 null lane immediately before its value lane and predicts
+     over the forward-filled values, so e.g. STEP costs nothing extra on a null row. */
+static inline int slot_null_lane(const AuraSlot *sl) {
+    if (!(sl->slot_flags & AURA_SF_NULLABLE) || (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO)) return 0;
+    if (sl->phys_kind == AURA_KIND_BYTES16) return 0;
+    switch (sl->pred_op) {
+        case AURA_OP_STEP: case AURA_OP_GRID: case AURA_OP_SIGNED_STEP: case AURA_OP_FLIP:
+        case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
+            return 1;
+        default:
+            return 0;
+    }
+}
+static inline void null_fill(int64_t *x, const uint8_t *nl, int64_t n, int forward) {
+    int64_t last = 0;
+    if (forward) { for (int64_t k = 0; k < n; k++) { if (nl[k]) x[k] = last; else last = x[k]; } }
+    else         { for (int64_t k = 0; k < n; k++) if (nl[k]) x[k] = 0; }
+}
 
 typedef struct {
     int64_t  key;
@@ -2437,6 +2497,40 @@ static void bht_extract_top_k(const BookHT *b, int g, int depth, int64_t *out_px
    9. Schema Initialization, DAG Dependency Mask & <0.3ms AUTO Discovery
    ========================================================================= */
 
+/* ---- Exact decimal-scale probes (used by bindings to choose a lossless fixed-point scale) ---- */
+
+uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n) {
+    if (!x || n <= 0) return 0;
+    int s = 0;
+    for (int64_t i = 0; i < n;) {
+        if ((nulls && nulls[i]) || f64_ticks_exact(x[i], P10D[s])) { i++; continue; }
+        do { s++; } while (s <= 18 && !f64_ticks_exact(x[i], P10D[s]));
+        if (s > 18) return 255;
+        i = 0; /* every earlier value must also hold at the larger scale */
+    }
+    return (uint8_t)s;
+}
+
+uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n) {
+    if (!x || n <= 0) return 0;
+    int s = 0;
+    for (int64_t i = 0; i < n;) {
+        if ((nulls && nulls[i]) || f32_ticks_exact(x[i], P10D[s])) { i++; continue; }
+        do { s++; } while (s <= 18 && !f32_ticks_exact(x[i], P10D[s]));
+        if (s > 18) return 255;
+        i = 0;
+    }
+    return (uint8_t)s;
+}
+
+int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale) {
+    if (!x || scale > 18) return 0;
+    double p10 = P10D[scale];
+    for (int64_t i = 0; i < n; i++)
+        if (!(nulls && nulls[i]) && !f64_ticks_exact(x[i], p10)) return i;
+    return -1;
+}
+
 void aura_schema_init(AuraSchema *s) {
     memset(s, 0, sizeof(*s));
     s->block_target = AURA_DEFAULT_BLOCK;
@@ -2482,12 +2576,20 @@ static int validate_schema(const AuraSchema *s) {
         if (sl->ref_b != 0xFF && sl->ref_b >= i) return AURA_ERR_SCHEMA;
         if (sl->ctx_slot != 0xFF && sl->ctx_slot >= i) return AURA_ERR_SCHEMA;
         if (sl->cond_slot != 0xFF && sl->cond_slot >= i) return AURA_ERR_SCHEMA;
+        if ((sl->slot_flags & AURA_SF_NULLABLE) && (sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE))
+            return AURA_ERR_SCHEMA;
     }
     if (has_child && s->num_groups == 0) return AURA_ERR_SCHEMA;
+    if (s->ts_slot >= 0) {
+        if ((uint32_t)s->ts_slot >= s->num_slots) return AURA_ERR_SCHEMA;
+        const AuraSlot *ts = &s->slots[s->ts_slot];
+        if (ts->axis != 0 || (ts->phys_kind != AURA_KIND_INT64 && ts->phys_kind != AURA_KIND_FLOAT64))
+            return AURA_ERR_SCHEMA;
+    }
     return AURA_OK;
 }
 
-static void compute_deps_masks(const AuraSchema *s, uint64_t deps[AURA_MAX_SLOTS]) {
+static void compute_deps_masks(const AuraSchema *s, AuraMask deps[AURA_MAX_SLOTS]) {
     int ladder_slot = -1, primary_state_slot = -1, snap_slot = -1;
     for (uint32_t i = 0; i < s->num_slots; i++) {
         const AuraSlot *sl = &s->slots[i];
@@ -2498,30 +2600,31 @@ static void compute_deps_masks(const AuraSchema *s, uint64_t deps[AURA_MAX_SLOTS
 
     for (uint32_t i = 0; i < s->num_slots; i++) {
         const AuraSlot *sl = &s->slots[i];
-        uint64_t m = 1ULL << i;
-        if (sl->ref_a != 0xFF && sl->ref_a < i) m |= deps[sl->ref_a];
-        if (sl->ref_b != 0xFF && sl->ref_b < i) m |= deps[sl->ref_b];
-        if (sl->ctx_slot != 0xFF && sl->ctx_slot < i) m |= deps[sl->ctx_slot];
+        AuraMask m = {{0}};
+        mask_set(&m, i);
+        if (sl->ref_a != 0xFF && sl->ref_a < i) mask_or(&m, &deps[sl->ref_a]);
+        if (sl->ref_b != 0xFF && sl->ref_b < i) mask_or(&m, &deps[sl->ref_b]);
+        if (sl->ctx_slot != 0xFF && sl->ctx_slot < i) mask_or(&m, &deps[sl->ctx_slot]);
         if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot != 0xFF && sl->cond_slot < i)
-            m |= deps[sl->cond_slot];
+            mask_or(&m, &deps[sl->cond_slot]);
         if (sl->pred_op == AURA_OP_LADDER && snap_slot >= 0 && (uint32_t)snap_slot < i)
-            m |= deps[snap_slot];
+            mask_or(&m, &deps[snap_slot]);
         if (sl->pred_op == AURA_OP_STATE) {
-            if (ladder_slot >= 0 && (uint32_t)ladder_slot < i) m |= deps[ladder_slot];
-            if (snap_slot >= 0 && (uint32_t)snap_slot < i) m |= deps[snap_slot];
+            if (ladder_slot >= 0 && (uint32_t)ladder_slot < i) mask_or(&m, &deps[ladder_slot]);
+            if (snap_slot >= 0 && (uint32_t)snap_slot < i) mask_or(&m, &deps[snap_slot]);
         }
         deps[i] = m;
     }
     /* If OP_LADDER uses live BBO from primary_state_slot, couple their deps_masks symmetrically */
     if (ladder_slot >= 0 && primary_state_slot >= 0 && s->key_mode == AURA_KEY_GROUP_PRICE) {
-        uint64_t joint = deps[ladder_slot] | deps[primary_state_slot];
-        deps[ladder_slot] = joint;
-        deps[primary_state_slot] = joint;
-        /* Propagate transitively to any later slot depending on either */
-        for (uint32_t i = 0; i < s->num_slots; i++) {
-            if (deps[i] & ((1ULL << ladder_slot) | (1ULL << primary_state_slot)))
-                deps[i] |= joint;
-        }
+        AuraMask joint = deps[ladder_slot];
+        mask_or(&joint, &deps[primary_state_slot]);
+        AuraMask pair = {{0}};
+        mask_set(&pair, (uint32_t)ladder_slot);
+        mask_set(&pair, (uint32_t)primary_state_slot);
+        /* Propagate transitively to any slot depending on either (including the two themselves) */
+        for (uint32_t i = 0; i < s->num_slots; i++)
+            if (mask_any_and(&deps[i], &pair)) mask_or(&deps[i], &joint);
     }
 }
 
@@ -2572,8 +2675,8 @@ static void extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t off
         if (sl->scale == 255) {
             memcpy(out, d, sizeof(int64_t) * (size_t)n);
         } else {
-            double mul = (sl->scale <= 22) ? P10D[sl->scale] : pow(10.0, (double)sl->scale);
-            for (int64_t i = 0; i < n; i++) out[i] = isnan(d[i]) ? 0 : llround(d[i] * mul);
+            double mul = P10D[sl->scale];
+            for (int64_t i = 0; i < n; i++) (void)f64_to_ticks(d[i], mul, &out[i]);
         }
     } else {
         memcpy(out, (const int64_t *)in->data + offset, sizeof(int64_t) * (size_t)n);
@@ -2649,7 +2752,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
         dom[i] = infer_domain(sl);
         if (s->ts_slot < 0 && sl->axis == 0 && dom[i] == 1 &&
             (sl->phys_kind == AURA_KIND_INT64 || sl->phys_kind == AURA_KIND_FLOAT64))
-            s->ts_slot = (int8_t)i;
+            s->ts_slot = (int16_t)i;
         int64_t n = (sl->axis == 0) ? mp : mc;
         if (sl->phys_kind != AURA_KIND_BYTES16 && n > 0) {
             sample[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
@@ -2658,6 +2761,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                 free(cand_r); hht_free(&ht); return AURA_ERR_NOMEM;
             }
             extract_col_i64(sl, &cols[i], 0, n, sample[i]);
+            if ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls) null_fill(sample[i], cols[i].nulls, n, 1);
         }
     }
 
@@ -2692,13 +2796,8 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
 
         const int64_t *x = sample[i];
 
-        /* Boolean slots: test RAW vs FLIP (nullable BOOL uses RAW for in-band CF_SENTINEL) */
+        /* Boolean slots: test RAW vs FLIP */
         if (sl->phys_kind == AURA_KIND_BOOL) {
-            if (sl->slot_flags & AURA_SF_NULLABLE) {
-                sl->pred_op = AURA_OP_RAW;
-                if (sl->ctx_mode == AURA_CTX_AUTO) sl->ctx_mode = AURA_CTX_NONE;
-                continue;
-            }
             double c_raw = score_residuals(&ht, x, n);
             for (int64_t k = 1; k < n; k++) cand_r[k - 1] = (x[k] != 0) ^ (x[k - 1] != 0);
             double c_flip = score_residuals(&ht, cand_r, n - 1);
@@ -2716,7 +2815,8 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
 
         /* Axis 1 (Child) discovery: LADDER on price, STATE / OMIT_WHEN_ZERO / DIFF on quantities & counts */
         if (sl->axis == 1) {
-            if (dom[i] == 2 && child_px_idx < 0 && s->num_groups > 0 && group_counts) {
+            int nullable_child = (sl->slot_flags & AURA_SF_NULLABLE) != 0;
+            if (dom[i] == 2 && child_px_idx < 0 && s->num_groups > 0 && group_counts && !nullable_child) {
                 sl->pred_op  = AURA_OP_LADDER;
                 sl->ctx_mode = AURA_CTX_DEPTH8;
                 child_px_idx = (int)i;
@@ -2758,7 +2858,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                         continue;
                     }
                 }
-                if (dom[i] == 3 && primary_child_qty < 0) {
+                if (dom[i] == 3 && primary_child_qty < 0 && !nullable_child) {
                     sl->pred_op  = AURA_OP_STATE;
                     sl->ref_a    = (uint8_t)child_px_idx;
                     sl->ctx_mode = AURA_CTX_DEPTH8;
@@ -2769,15 +2869,14 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
             }
         }
 
-        /* Axis 0 (or generic numeric) candidate scoring via HistHT + xlog2 */
-        int is_nullable = (sl->slot_flags & AURA_SF_NULLABLE) != 0;
+        /* Axis 0 (or generic numeric) candidate scoring via HistHT + xlog2.
+           Nullable columns are scored on their forward-filled sample (see slot_null_lane). */
         double best_score = score_residuals(&ht, x, n);
         uint8_t best_op = AURA_OP_RAW, best_a = 0xFF, best_b = 0xFF;
         uint8_t best_cm = AURA_CTX_NONE, best_cs = 0xFF;
 
-        /* Test STEP, GRID, SIGNED_STEP only on non-nullable slots (null sentinels live in-band on RAW/DIFF) */
         double sc_step = best_score;
-        if (!is_nullable) {
+        {
             for (int64_t k = 1; k < n; k++) cand_r[k - 1] = wdiff(x[k], x[k - 1]);
             sc_step = score_residuals(&ht, cand_r, n - 1);
             if (sc_step < best_score * 0.97) {
@@ -2796,7 +2895,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
             }
 
             /* Test SIGNED_STEP against earlier BOOL slot */
-            if (side_idx >= 0 && side_idx < (int)i && !(s->slots[side_idx].slot_flags & AURA_SF_NULLABLE) &&
+            if (side_idx >= 0 && side_idx < (int)i &&
                 sl->axis == 0 && (dom[i] == 2 || dom[i] == 0)) {
                 const int64_t *sd = sample[side_idx];
                 for (int64_t k = 1; k < n; k++) {
@@ -2817,14 +2916,19 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
         }
 
         /* Test compatible earlier non-nullable columns on the same axis & scale/domain */
+        /* Reference candidates come from the nearest earlier slots so the search stays linear in the
+           number of columns on wide tables (related columns are almost always adjacent). */
+        uint32_t ref_lo = i > 24 ? i - 24 : 0;
+        uint32_t prod_lo = i > 12 ? i - 12 : 0;
         int compat_slots[8], ncompat = 0;
-        for (uint32_t a = 0; a < i; a++) {
+        for (uint32_t a = ref_lo; a < i; a++) {
             const AuraSlot *sa = &s->slots[a];
-            if (sa->axis != sl->axis || !sample[a] || (sa->slot_flags & AURA_SF_NULLABLE)) continue;
+            if (sa->axis != sl->axis || !sample[a]) continue;
             if (sa->phys_kind != AURA_KIND_INT64 && sa->phys_kind != AURA_KIND_FLOAT64) continue;
             if (sa->scale != sl->scale) continue;
             if (dom[i] != 0 && dom[a] != 0 && dom[i] != dom[a]) continue;
-            if (!is_nullable && ncompat < 8) compat_slots[ncompat++] = (int)a;
+            if (ncompat == 8) { memmove(compat_slots, compat_slots + 1, sizeof(int) * 7); ncompat = 7; } /* keep nearest 8 */
+            compat_slots[ncompat++] = (int)a;
 
             const int64_t *va = sample[a];
             for (int64_t k = 0; k < n; k++) cand_r[k] = wdiff(x[k], va[k]);
@@ -2834,7 +2938,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                 best_cm = AURA_CTX_NONE; best_cs = 0xFF;
             }
 
-            if (!is_nullable) {
+            {
                 for (int64_t k = 1; k < n; k++) cand_r[k - 1] = wdiff(x[k], va[k - 1]);
                 double sc_dp = score_residuals(&ht, cand_r, n - 1);
                 if (sc_dp < best_score * 0.95) {
@@ -2871,12 +2975,12 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
         }
 
         /* Test PRODUCT (e.g., quote_qty = price * qty) */
-        if (!is_nullable && sl->scale != 255 && (dom[i] == 3 || dom[i] == 0)) {
-            for (uint32_t a = 0; a < i; a++) {
-                if (s->slots[a].axis != sl->axis || !sample[a] || s->slots[a].scale == 255 || (s->slots[a].slot_flags & AURA_SF_NULLABLE)) continue;
+        if (sl->scale != 255 && (dom[i] == 3 || dom[i] == 0)) {
+            for (uint32_t a = prod_lo; a < i; a++) {
+                if (s->slots[a].axis != sl->axis || !sample[a] || s->slots[a].scale == 255) continue;
                 if (dom[a] != 2 && dom[a] != 0) continue;
-                for (uint32_t b = 0; b < i; b++) {
-                    if (b == a || s->slots[b].axis != sl->axis || !sample[b] || s->slots[b].scale == 255 || (s->slots[b].slot_flags & AURA_SF_NULLABLE)) continue;
+                for (uint32_t b = prod_lo; b < i; b++) {
+                    if (b == a || s->slots[b].axis != sl->axis || !sample[b] || s->slots[b].scale == 255) continue;
                     if (dom[b] != 3 && dom[b] != 0) continue;
                     int shift = (int)s->slots[a].scale + (int)s->slots[b].scale - (int)sl->scale;
                     if (shift < -18 || shift > 18) continue;
@@ -3041,6 +3145,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             col_i64[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
             if (!col_i64[i]) goto fail;
             extract_col_i64(sl, &cols[i], off, n, col_i64[i]);
+            if ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls)
+                null_fill(col_i64[i], cols[i].nulls + off, n, !(sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO));
         }
     }
 
@@ -3214,7 +3320,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             int ok = 1;
             const int64_t *cv = col_i64[sl->cond_slot];
             int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
-            const uint8_t *cn = cols[sl->cond_slot].nulls ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+            const uint8_t *cn = (cols[sl->cond_slot].nulls && (s->slots[sl->cond_slot].slot_flags & AURA_SF_NULLABLE))
+                              ? (cols[sl->cond_slot].nulls + off_c) : NULL;
             for (int64_t k = 0; k < n; k++) {
                 if ((!cn || !cn[k]) && cv[k] != 0 && col_i64[i][k] < 1) { ok = 0; break; }
             }
@@ -3238,7 +3345,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         const AuraSlot *sl = &s->slots[i];
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_off : c_off;
-        const uint8_t *in_nulls = cols[i].nulls ? (cols[i].nulls + off) : NULL;
+        /* A null mask is honoured only on slots declared NULLABLE (the decoder has no null lane otherwise) */
+        const uint8_t *in_nulls = (cols[i].nulls && (sl->slot_flags & AURA_SF_NULLABLE)) ? (cols[i].nulls + off) : NULL;
 
         if (sl->phys_kind == AURA_KIND_BYTES16) {
             BufW b16w = {0};
@@ -3274,7 +3382,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
             const int64_t *cv = col_i64[sl->cond_slot];
             int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
-            const uint8_t *cn = cols[sl->cond_slot].nulls ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+            const uint8_t *cn = (cols[sl->cond_slot].nulls && (s->slots[sl->cond_slot].slot_flags & AURA_SF_NULLABLE))
+                              ? (cols[sl->cond_slot].nulls + off_c) : NULL;
             const int64_t *xv = col_i64[i];
             int64_t act = 0;
             int has_null = 0;
@@ -3305,6 +3414,11 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         int64_t lane_n = n;
         int has_null = 0;
         uint8_t op = sl->pred_op;
+
+        if (slot_null_lane(sl)) {
+            for (int64_t k = 0; k < n; k++) res_buf[k] = (in_nulls && in_nulls[k]) ? 1 : 0;
+            if (enc_lane_int(out_block, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) goto fail;
+        }
 
         if (op == AURA_OP_RAW) {
             for (int64_t k = 0; k < n; k++) {
@@ -3481,7 +3595,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                         const uint8_t *buf, int64_t len,
                         int64_t exp_parent, int64_t exp_child,
                         int64_t p_row0, int64_t c_row0,
-                        uint64_t exec_mask, uint64_t want_mask,
+                        const AuraMask *exec_mask, const AuraMask *want_mask,
                         AuraColOut *out_cols, int64_t **out_group_counts,
                         const DepthSink *dsink, int use_nt) {
     BookHT *bht = &ws->bht;
@@ -3531,7 +3645,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
 
         int any_child_exec = (dsink != NULL);
         for (uint32_t i = 0; i < s->num_slots; i++)
-            if (s->slots[i].axis == 1 && (exec_mask & (1ULL << i))) any_child_exec = 1;
+            if (s->slots[i].axis == 1 && mask_has(exec_mask, (uint32_t)i)) any_child_exec = 1;
 
         if (any_child_exec && ws->gc_cap < n_parent) {
             int64_t gneed = n_parent < 65536 ? 65536 : n_parent;
@@ -3564,8 +3678,8 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
         }
 
         need_child_replay = (dsink != NULL) ||
-                            (ladder_slot >= 0 && (exec_mask & (1ULL << ladder_slot))) ||
-                            (n_state_cols > 0 && (exec_mask & (1ULL << state_slots[0])));
+                            (ladder_slot >= 0 && mask_has(exec_mask, (uint32_t)ladder_slot)) ||
+                            (n_state_cols > 0 && mask_has(exec_mask, (uint32_t)state_slots[0]));
 
         if (n_state_cols > 0) {
             int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
@@ -3608,7 +3722,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
     int child_replayed = 0;
     int last_needed_state = -1;
     for (int sc = 0; sc < n_state_cols; sc++)
-        if (exec_mask & (1ULL << state_slots[sc])) last_needed_state = state_slots[sc];
+        if (mask_has(exec_mask, (uint32_t)state_slots[sc])) last_needed_state = state_slots[sc];
     int replay_trigger_slot = last_needed_state > ladder_slot ? last_needed_state : ladder_slot;
 
     for (uint32_t i = 0; i < s->num_slots; i++) {
@@ -3616,8 +3730,9 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
 
-        if (!(exec_mask & (1ULL << i))) {
+        if (!mask_has(exec_mask, i)) {
             if (skip_lane(&r) < 0) goto fail;
+            if (slot_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_slot && skip_lane(&r) < 0) goto fail;
             continue;
         }
 
@@ -3631,14 +3746,14 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                 if (sub.err || hn > 1) goto fail;
                 if (hn) {
                     if (DEC_LANE(&sub, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
-                    if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].nulls) {
+                    if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].nulls) {
                         for (int64_t k = 0; k < n; k++) out_cols[i].nulls[off + k] = (uint8_t)(res_buf[k] != 0);
                     }
-                } else if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].nulls) {
+                } else if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].nulls) {
                     memset(out_cols[i].nulls + off, 0, (size_t)n);
                 }
             }
-            if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].data) {
+            if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data) {
                 uint8_t *dst16 = (uint8_t *)out_cols[i].data + 16 * off;
                 if (dec_lane_bytes16(&sub, dst16, n) < 0 || sub.p != sub.end) goto fail;
             }
@@ -3646,7 +3761,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
         }
 
         /* Zero-copy direct decode into caller's int64 buffer when eligible! */
-        if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].data &&
+        if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data &&
             !out_cols[i].out_is_f64 && sl->phys_kind == AURA_KIND_INT64 && !use_nt && n > 0) {
             col_i64[i] = (int64_t *)out_cols[i].data + off;
             col_direct[i] = 1;
@@ -3724,9 +3839,17 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
             int64_t *xv = col_i64[i];
             int is_const = 0;
 
+            if (slot_null_lane(sl)) {
+                if (DEC_LANE(&r, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
+                for (int64_t k = 0; k < n; k++) {
+                    if ((uint64_t)res_buf[k] > 1) goto fail;
+                    col_null[i][k] = (uint8_t)res_buf[k];
+                }
+            }
+
             if (op == AURA_OP_RAW) {
                 if (DEC_LANE(&r, xv, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                if (col_null[i]) for (int64_t k = 0; k < n; k++) col_null[i][k] = spc_buf[k];
+                if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
             } else if (op == AURA_OP_STEP) {
                 if (n > 1 && DEC_LANE(&r, xv + 1, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
                 else if (n == 1 && skip_lane(&r) < 0) goto fail;
@@ -3776,7 +3899,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                 if (DEC_LANE(&r, res_buf, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
                 const int64_t *restrict va = col_i64[sl->ref_a];
                 for (int64_t k = 0; k < n; k++) xv[k] = wadd(va[k], res_buf[k]);
-                if (col_null[i]) for (int64_t k = 0; k < n; k++) col_null[i][k] = spc_buf[k];
+                if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
             } else if (op == AURA_OP_DIFF_PREV) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
                 else if (n == 1 && skip_lane(&r) < 0) goto fail;
@@ -3811,8 +3934,8 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
             child_replayed = 1;
             int px_scale  = (ladder_slot >= 0) ? s->slots[ladder_slot].scale : 0;
             int qty_scale = (n_state_cols > 0) ? s->slots[state_slots[0]].scale : 0;
-            double inv_px = 1.0 / ((px_scale <= 22) ? P10D[px_scale] : pow(10.0, px_scale));
-            double inv_qt = 1.0 / ((qty_scale <= 22) ? P10D[qty_scale] : pow(10.0, qty_scale));
+            double p10_px = P10D[px_scale <= 22 ? px_scale : 0];
+            double p10_qt = P10D[qty_scale <= 22 ? qty_scale : 0];
             int32_t dk = dsink ? dsink->depth_k : 0;
             int64_t top_bpx[64], top_bqt[64], top_apx[64], top_aqt[64];
 
@@ -3901,10 +4024,10 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
                         double *obp = (double *)dsink->bid_px + base, *obq = (double *)dsink->bid_qty + base;
                         double *oap = (double *)dsink->ask_px + base, *oaq = (double *)dsink->ask_qty + base;
                         for (int32_t d = 0; d < dcap; d++) {
-                            obp[d] = (top_bpx[d] == INT64_MIN) ? NAN : ((double)top_bpx[d] * inv_px);
-                            obq[d] = (double)top_bqt[d] * inv_qt;
-                            oap[d] = (top_apx[d] == INT64_MIN) ? NAN : ((double)top_apx[d] * inv_px);
-                            oaq[d] = (double)top_aqt[d] * inv_qt;
+                            obp[d] = (top_bpx[d] == INT64_MIN) ? NAN : ((double)top_bpx[d] / p10_px);
+                            obq[d] = (double)top_bqt[d] / p10_qt;
+                            oap[d] = (top_apx[d] == INT64_MIN) ? NAN : ((double)top_apx[d] / p10_px);
+                            oaq[d] = (double)top_aqt[d] / p10_qt;
                         }
                     } else {
                         memcpy((int64_t *)dsink->bid_px + base, top_bpx, sizeof(int64_t) * (size_t)dcap);
@@ -3922,7 +4045,7 @@ static int decode_block(const AuraSchema *s, WorkerScratch *ws,
     /* Emit requested columns into caller buffers */
     if (out_cols) {
         for (uint32_t i = 0; i < s->num_slots; i++) {
-            if (!(want_mask & (1ULL << i))) continue;
+            if (!mask_has(want_mask, (uint32_t)i)) continue;
             const AuraSlot *sl = &s->slots[i];
             if (sl->phys_kind == AURA_KIND_BYTES16 || !out_cols[i].data) continue;
             int64_t n   = (sl->axis == 0) ? n_parent : n_child;
@@ -4001,7 +4124,7 @@ struct AuraFile {
     int64_t        len;
     int            is_mmap;
     AuraSchema     schema;
-    uint64_t       deps_mask[AURA_MAX_SLOTS];
+    AuraMask       deps_mask[AURA_MAX_SLOTS];
     AuraBlockInfo *blocks;
     int64_t        nblocks;
     int64_t        tot_parent;
@@ -4034,7 +4157,7 @@ static int writer_write_header(AuraWriter *w) {
         bw_str(&hw, w->schema.group_names[g]);
         bw_u8(&hw, (uint8_t)w->schema.group_dirs[g]);
     }
-    bw_u8(&hw, (uint8_t)w->schema.ts_slot);
+    bw_u8(&hw, w->schema.ts_slot < 0 ? 0xFF : (uint8_t)w->schema.ts_slot);
     bw_u8(&hw, w->schema.key_mode);
     bw_uv(&hw, w->nmeta);
     for (uint32_t m = 0; m < w->nmeta; m++) {
@@ -4327,7 +4450,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         hr.p += gl;
         f->schema.group_dirs[g] = (int8_t)br_u8(&hr);
     }
-    f->schema.ts_slot  = (int8_t)br_u8(&hr);
+    { uint8_t tsb = br_u8(&hr); f->schema.ts_slot = (tsb == 0xFF) ? -1 : (int16_t)tsb; }
     f->schema.key_mode = br_u8(&hr);
     uint64_t nmeta     = br_uv(&hr);
     if (hr.err || nmeta > AURA_MAX_META) return AURA_ERR_CORRUPT;
@@ -4486,12 +4609,12 @@ const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t b) {
     return (f && b >= 0 && b < f->nblocks) ? &f->blocks[b] : NULL;
 }
 
-uint64_t aura_file_deps_mask(const AuraFile *f, uint64_t want_mask) {
-    if (!f) return 0;
-    uint64_t m = 0;
+void aura_file_deps_mask(const AuraFile *f, const AuraMask *want_mask, AuraMask *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!f || !want_mask) return;
     for (uint32_t i = 0; i < f->schema.num_slots; i++)
-        if (want_mask & (1ULL << i)) m |= f->deps_mask[i];
-    return m;
+        if (mask_has(want_mask, i)) mask_or(out, &f->deps_mask[i]);
 }
 
 uint32_t aura_file_str_count(const AuraFile *f, uint32_t slot_idx) {
@@ -4570,8 +4693,8 @@ typedef struct {
     const AuraFile  *file;
     int64_t          b0, b1;
     int64_t          base_p0, base_c0;
-    uint64_t         exec_mask;
-    uint64_t         want_mask;
+    AuraMask         exec_mask;
+    AuraMask         want_mask;
     AuraColOut      *out_cols;
     int64_t        **out_gc;
     const DepthSink *dsink;
@@ -4604,7 +4727,7 @@ static void *read_worker(void *arg) {
         int rc = decode_block(&f->schema, ws, bptr, (int64_t)bi->len,
                               bi->parent_rows, bi->child_rows,
                               bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
-                              J->exec_mask, J->want_mask, J->out_cols, J->out_gc,
+                              &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
                               J->dsink, J->use_nt);
         if (rc != AURA_OK) {
             int z = 0;
@@ -4707,15 +4830,16 @@ static int run_read_job(ReadJob *J, int32_t nthreads) {
 }
 
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
-                          uint64_t want_mask, AuraColOut *out_cols,
+                          const AuraMask *want_mask, AuraColOut *out_cols,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
-    if (!f || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    if (!f || !want_mask || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
     if (b0 == b1) return AURA_OK;
 
-    uint64_t exec_mask = aura_file_deps_mask(f, want_mask);
+    AuraMask exec_mask;
+    aura_file_deps_mask(f, want_mask, &exec_mask);
     int64_t tot_p = 0, tot_c = 0;
     for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
-    int n_out_cols = __builtin_popcountll(want_mask);
+    int n_out_cols = mask_count(want_mask);
     int use_nt = ((tot_p + tot_c) * 8LL * (n_out_cols ? n_out_cols : 1)) >= NT_THRESH;
 
     ReadJob J = {
@@ -4725,7 +4849,7 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
         .base_p0    = f->blocks[b0].parent_row0,
         .base_c0    = f->blocks[b0].child_row0,
         .exec_mask  = exec_mask,
-        .want_mask  = want_mask,
+        .want_mask  = *want_mask,
         .out_cols   = out_cols,
         .out_gc     = out_group_counts,
         .dsink      = NULL,
@@ -4746,20 +4870,14 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
     if (!out_bid_px || !out_bid_qty || !out_ask_px || !out_ask_qty) return AURA_ERR_ARGS;
     if (b0 == b1) return AURA_OK;
 
-    uint64_t want = 0;
+    /* Needs the ladder (price) slot, the primary state (quantity) slot and optionally the timestamp */
+    AuraMask want = {{0}}, exec = {{0}}, none = {{0}};
     for (uint32_t i = 0; i < f->schema.num_slots; i++) {
-        if (f->schema.slots[i].pred_op == AURA_OP_LADDER ||
-            f->schema.slots[i].pred_op == AURA_OP_STATE) {
-            want |= (1ULL << i);
-            break;
-        }
+        if (f->schema.slots[i].pred_op == AURA_OP_LADDER) mask_set(&want, i);
+        if (f->schema.slots[i].pred_op == AURA_OP_STATE) { mask_set(&want, i); break; }
     }
-    /* Ensure both ladder_slot and primary state_slot are included */
-    for (uint32_t i = 0; i < f->schema.num_slots; i++) {
-        if (f->schema.slots[i].pred_op == AURA_OP_LADDER) want |= (1ULL << i);
-        if (f->schema.slots[i].pred_op == AURA_OP_STATE) { want |= (1ULL << i); break; }
-    }
-    if (out_ts && f->schema.ts_slot >= 0) want |= (1ULL << f->schema.ts_slot);
+    if (out_ts && f->schema.ts_slot >= 0) mask_set(&want, (uint32_t)f->schema.ts_slot);
+    aura_file_deps_mask(f, &want, &exec);
 
     DepthSink ds = {
         .depth_k  = depth,
@@ -4776,8 +4894,8 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
         .b1         = b1,
         .base_p0    = f->blocks[b0].parent_row0,
         .base_c0    = f->blocks[b0].child_row0,
-        .exec_mask  = aura_file_deps_mask(f, want),
-        .want_mask  = 0,
+        .exec_mask  = exec,
+        .want_mask  = none,
         .out_cols   = NULL,
         .out_gc     = NULL,
         .dsink      = &ds,
@@ -4793,12 +4911,12 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
    12. Zero-Allocation L2-Resident Block Scanner (AuraBlockBuf)
    ========================================================================= */
 
-AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, uint64_t float_mask) {
+AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask) {
     if (!s) return NULL;
     AuraBlockBuf *b = (AuraBlockBuf *)calloc(1, sizeof(AuraBlockBuf));
     if (!b) return NULL;
     for (uint32_t i = 0; i < s->num_slots; i++)
-        b->col_is_f64[i] = (uint8_t)((float_mask >> i) & 1ULL);
+        b->col_is_f64[i] = (uint8_t)(float_mask ? mask_has(float_mask, i) : 0);
     return b;
 }
 
@@ -4847,9 +4965,9 @@ static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, in
     return AURA_OK;
 }
 
-int aura_file_scan_block(const AuraFile *f, int64_t block_idx, uint64_t want_mask,
+int aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *want_mask,
                          AuraBlockBuf *buf, int verify_crc) {
-    if (!f || !buf || block_idx < 0 || block_idx >= f->nblocks) return AURA_ERR_ARGS;
+    if (!f || !buf || !want_mask || block_idx < 0 || block_idx >= f->nblocks) return AURA_ERR_ARGS;
     const AuraBlockInfo *bi = &f->blocks[block_idx];
     int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
     if (rc != AURA_OK) return rc;
@@ -4865,11 +4983,13 @@ int aura_file_scan_block(const AuraFile *f, int64_t block_idx, uint64_t want_mas
         outs[i].out_is_f64 = buf->col_is_f64[i];
     }
 
+    AuraMask exec_mask;
+    aura_file_deps_mask(f, want_mask, &exec_mask);
     WorkerScratch *ws = tls_ws_take();
     if (!ws) return AURA_ERR_NOMEM;
     rc = decode_block(&f->schema, ws, bptr, (int64_t)bi->len,
                       bi->parent_rows, bi->child_rows, 0, 0,
-                      aura_file_deps_mask(f, want_mask), want_mask,
+                      &exec_mask, want_mask,
                       outs, buf->group_counts, NULL, 0);
     tls_ws_give(ws);
     if (rc == AURA_OK) {

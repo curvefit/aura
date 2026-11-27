@@ -15,6 +15,7 @@ from ctypes import (
     c_char_p,
     c_int,
     c_int8,
+    c_int16,
     c_int32,
     c_int64,
     c_uint8,
@@ -24,7 +25,8 @@ from ctypes import (
 )
 from pathlib import Path
 
-AURA_MAX_SLOTS = 64
+AURA_MAX_SLOTS = 255
+AURA_MASK_WORDS = 4
 AURA_MAX_GROUPS = 8
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
@@ -96,13 +98,26 @@ class AuraSchemaC(Structure):
         ("num_slots", c_uint32),
         ("block_target", c_uint32),
         ("num_groups", c_uint8),
-        ("ts_slot", c_int8),
+        ("ts_slot", c_int16),
         ("key_mode", c_uint8),
         ("profile", c_uint8),
         ("group_names", (c_char * AURA_MAX_NAME) * AURA_MAX_GROUPS),
         ("group_dirs", c_int8 * AURA_MAX_GROUPS),
         ("slots", AuraSlotC * AURA_MAX_SLOTS),
     ]
+
+
+class AuraMaskC(Structure):
+    """Set of slots: bit i of w[i // 64] selects slot i."""
+
+    _fields_ = [("w", c_uint64 * AURA_MASK_WORDS)]
+
+    @classmethod
+    def of(cls, slots) -> "AuraMaskC":
+        m = cls()
+        for i in slots:
+            m.w[i >> 6] |= 1 << (i & 63)
+        return m
 
 
 class AuraBlockInfoC(Structure):
@@ -257,7 +272,7 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_select_blocks.restype = c_int
 
     lib.aura_file_read_blocks.argtypes = [
-        c_void_p, c_int64, c_int64, c_uint64,
+        c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
         POINTER(AuraColOutC), POINTER(POINTER(c_int64)), c_int32, c_int,
     ]
     lib.aura_file_read_blocks.restype = c_int
@@ -268,14 +283,21 @@ def load_lib() -> ctypes.CDLL:
     ]
     lib.aura_file_read_depth.restype = c_int
 
-    lib.aura_block_buf_create.argtypes = [POINTER(AuraSchemaC), c_uint64]
+    lib.aura_block_buf_create.argtypes = [POINTER(AuraSchemaC), POINTER(AuraMaskC)]
     lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)
     lib.aura_block_buf_destroy.argtypes = [POINTER(AuraBlockBufC)]
     lib.aura_block_buf_destroy.restype = None
     lib.aura_file_scan_block.argtypes = [
-        c_void_p, c_int64, c_uint64, POINTER(AuraBlockBufC), c_int,
+        c_void_p, c_int64, POINTER(AuraMaskC), POINTER(AuraBlockBufC), c_int,
     ]
     lib.aura_file_scan_block.restype = c_int
+
+    lib.aura_f64_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
+    lib.aura_f64_decimal_scale.restype = c_uint8
+    lib.aura_f32_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
+    lib.aura_f32_decimal_scale.restype = c_uint8
+    lib.aura_f64_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
+    lib.aura_f64_first_inexact.restype = c_int64
 
     lib.aura_strerror.argtypes = [c_int]
     lib.aura_strerror.restype = c_char_p

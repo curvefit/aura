@@ -54,6 +54,7 @@ from ._core import (
     AURA_SF_UNSIGNED,
     AuraColInC,
     AuraColOutC,
+    AuraMaskC,
     AuraSchemaC,
     load_lib,
 )
@@ -877,7 +878,9 @@ def read(
 
         if p_rows > 0:
             _check(lib.aura_file_read_blocks(
-                fptr, b0.value, b1.value, decode_mask, outs_c, gp, int(threads), int(verify_crc),
+                fptr, b0.value, b1.value,
+                byref(AuraMaskC.of(i for i in range(nslots) if decode_mask >> i & 1)),
+                outs_c, gp, int(threads), int(verify_crc),
             ))
 
         # Exact row-level timestamp filtering if start/end given on 1-axis (or 2-axis parent+child!)
@@ -981,7 +984,9 @@ def scan(
         if sl.phys_kind == AURA_KIND_FLOAT64 or (as_float and sl.phys_kind == AURA_KIND_INT64 and sl.scale > 0):
             fmask |= 1 << i
 
-    bbuf = lib.aura_block_buf_create(byref(sc), fmask)
+    fmask_c = AuraMaskC.of(i for i in range(nslots) if fmask >> i & 1)
+    want_c = AuraMaskC.of(order)
+    bbuf = lib.aura_block_buf_create(byref(sc), byref(fmask_c))
     if not bbuf:
         lib.aura_file_close(fptr)
         raise MemoryError("aura_block_buf_create failed")
@@ -989,7 +994,7 @@ def scan(
     try:
         nblocks = int(lib.aura_file_num_blocks(fptr))
         for b in range(nblocks):
-            _check(lib.aura_file_scan_block(fptr, b, want_mask, bbuf, int(verify_crc)))
+            _check(lib.aura_file_scan_block(fptr, b, byref(want_c), bbuf, int(verify_crc)))
             bc = bbuf.contents
             pr, cr = int(bc.parent_rows), int(bc.child_rows)
             views: dict[str, np.ndarray] = {}

@@ -238,7 +238,7 @@ impl Schema {
             raw.slots[u].cond_slot = c.cond_slot.unwrap_or(0xFF);
             raw.slots[u].unit_domain = c.domain;
             if raw.ts_slot < 0 && c.axis == Axis::Parent && c.domain == 1 {
-                raw.ts_slot = idx as i8;
+                raw.ts_slot = idx as i16;
             }
         }
         Ok(Self { raw })
@@ -1037,7 +1037,7 @@ impl<'a> ReadBuilder<'a> {
         let schema = f.schema();
         let nslots = schema.num_slots();
 
-        let mut want_mask: u64 = 0;
+        let mut want_mask = ffi::AuraMask::default();
         let mut order: Vec<usize> = Vec::new();
         if let Some(ref names) = self.cols {
             for nm in names {
@@ -1049,12 +1049,12 @@ impl<'a> ReadBuilder<'a> {
                     }
                 }
                 let idx = found.ok_or_else(|| Error::custom(format!("unknown column: {nm}")))?;
-                want_mask |= 1u64 << idx;
+                want_mask.set(idx);
                 order.push(idx);
             }
         } else {
             for i in 0..nslots {
-                want_mask |= 1u64 << i;
+                want_mask.set(i);
                 order.push(i);
             }
         }
@@ -1069,7 +1069,7 @@ impl<'a> ReadBuilder<'a> {
         let mut decode_mask = want_mask;
         if need_ts_filter {
             if let Some(ti) = ts_idx {
-                decode_mask |= 1u64 << ti;
+                decode_mask.set(ti);
             }
         }
 
@@ -1105,7 +1105,7 @@ impl<'a> ReadBuilder<'a> {
         }; ffi::AURA_MAX_SLOTS];
 
         for i in 0..nslots {
-            if (decode_mask & (1u64 << i)) == 0 {
+            if !decode_mask.has(i) {
                 continue;
             }
             let sl = &schema.raw.slots[i];
@@ -1118,7 +1118,7 @@ impl<'a> ReadBuilder<'a> {
             let want_f64 = sl.phys_kind == ffi::AURA_KIND_FLOAT64
                 || (self.as_float && sl.phys_kind == ffi::AURA_KIND_INT64 && sl.scale > 0);
             /* Keep ts_slot as i64 if only decoded for filtering */
-            let want_f64 = if Some(i) == ts_idx && (want_mask & (1u64 << i)) == 0 {
+            let want_f64 = if Some(i) == ts_idx && !want_mask.has(i) {
                 false
             } else {
                 want_f64
@@ -1171,7 +1171,7 @@ impl<'a> ReadBuilder<'a> {
                 f.ptr,
                 b0,
                 b1,
-                decode_mask,
+                &decode_mask,
                 c_outs.as_mut_ptr(),
                 gp,
                 self.threads,
@@ -1338,7 +1338,7 @@ impl<'a> ReadBuilder<'a> {
 pub struct Scanner {
     file: File,
     buf: *mut ffi::AuraBlockBuf,
-    want_mask: u64,
+    want_mask: ffi::AuraMask,
     cur_block: i64,
     end_block: i64,
     verify_crc: bool,
@@ -1425,12 +1425,8 @@ pub fn scan(path: impl AsRef<Path>) -> Result<Scanner> {
     let file = File::open(path)?;
     let schema = file.schema();
     let nslots = schema.num_slots();
-    let want_mask = if nslots == 64 {
-        u64::MAX
-    } else {
-        (1u64 << nslots) - 1
-    };
-    let buf = unsafe { ffi::aura_block_buf_create(&schema.raw, 0) };
+    let want_mask = ffi::AuraMask::first(nslots);
+    let buf = unsafe { ffi::aura_block_buf_create(&schema.raw, ptr::null()) };
     if buf.is_null() {
         return Err(Error::custom("failed to allocate scan buffer"));
     }
@@ -1448,7 +1444,7 @@ pub fn scan(path: impl AsRef<Path>) -> Result<Scanner> {
 impl Scanner {
     pub fn with_columns(mut self, cols: &[&str]) -> Result<Self> {
         let schema = self.file.schema();
-        let mut m = 0u64;
+        let mut m = ffi::AuraMask::default();
         for &c in cols {
             let mut found = None;
             for i in 0..schema.num_slots() {
@@ -1458,7 +1454,7 @@ impl Scanner {
                 }
             }
             let idx = found.ok_or_else(|| Error::custom(format!("unknown column: {c}")))?;
-            m |= 1u64 << idx;
+            m.set(idx);
         }
         self.want_mask = m;
         Ok(self)
@@ -1479,7 +1475,7 @@ impl Scanner {
             ffi::aura_file_scan_block(
                 self.file.ptr,
                 b,
-                self.want_mask,
+                &self.want_mask,
                 self.buf,
                 self.verify_crc as c_int,
             )

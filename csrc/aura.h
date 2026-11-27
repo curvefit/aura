@@ -9,7 +9,8 @@ extern "C" {
 #endif
 
 #define AURA_VERSION          1
-#define AURA_MAX_SLOTS       64
+#define AURA_MAX_SLOTS      255  /* slot indices 0..254; 0xFF means "no slot" */
+#define AURA_MASK_WORDS       4
 #define AURA_MAX_GROUPS       8
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
@@ -115,7 +116,7 @@ typedef struct {
     uint32_t num_slots;
     uint32_t block_target; /* Default 65536 */
     uint8_t  num_groups;   /* 0 for 1-axis, >= 1 for 2-axis */
-    int8_t   ts_slot;      /* -1 if none, else slot index of primary timestamp */
+    int16_t  ts_slot;      /* -1 if none, else slot index of primary timestamp */
     uint8_t  key_mode;     /* AURA_KEY_* */
     uint8_t  profile;      /* AURA_PROFILE_* */
     char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
@@ -161,6 +162,11 @@ typedef struct {
     uint8_t  out_is_f64;
 } AuraColOut;
 
+/* Set of slots: bit i of w[i / 64] selects slot i */
+typedef struct {
+    uint64_t w[AURA_MASK_WORDS];
+} AuraMask;
+
 typedef struct AuraWriter AuraWriter;
 typedef struct AuraFile   AuraFile;
 
@@ -185,6 +191,17 @@ int  aura_schema_add_slot(AuraSchema *s, const char *name, uint8_t phys_kind, ui
 int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
 
+/* Exact decimal-scale probes for float columns.
+   A float column can be stored as fixed-point ticks at scale s only if every value survives
+   ticks = llround(x * 10^s), x' = (double)ticks / 10^s bit for bit (so NaN, +-inf and -0.0 never qualify).
+   - aura_f64_decimal_scale / aura_f32_decimal_scale: smallest such s in 0..18 over the non-null values,
+     or 255 when no scale is exact (store the raw IEEE bits instead). The f32 variant checks
+     (float)((double)ticks / 10^s) == x, i.e. exactness after narrowing back to float.
+   - aura_f64_first_inexact: index of the first non-null value that is NOT exact at `scale`, or -1. */
+uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n);
+uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n);
+int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
@@ -208,7 +225,8 @@ int64_t              aura_file_num_blocks(const AuraFile *f);
 int64_t              aura_file_parent_rows(const AuraFile *f);
 int64_t              aura_file_child_rows(const AuraFile *f);
 const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
-uint64_t             aura_file_deps_mask(const AuraFile *f, uint64_t want_slots_mask);
+/* out = want plus every slot the wanted slots are predicted from (what the decoder must execute) */
+void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want, AuraMask *out);
 
 /* String dictionary inspection */
 uint32_t    aura_file_str_count(const AuraFile *f, uint32_t slot_idx);
@@ -228,7 +246,7 @@ int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
 
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
-                          uint64_t want_mask, AuraColOut *out_cols,
+                          const AuraMask *want_mask, AuraColOut *out_cols,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc);
 
 /* Materialized L2 Order Book Top-K View (depth >= 1, e.g. 1=BBO, 10=Top-10):
@@ -244,9 +262,9 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
                          int32_t nthreads, int verify_crc);
 
 /* Zero-allocation L2-resident block scan */
-AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, uint64_t float_mask);
+AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);
 void          aura_block_buf_destroy(AuraBlockBuf *b);
-int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, uint64_t want_mask,
+int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *want_mask,
                                    AuraBlockBuf *buf, int verify_crc);
 
 /* Utility: CRC32 (zlib-compatible, PCLMUL accelerated) & error string */
