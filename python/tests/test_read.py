@@ -1,0 +1,220 @@
+"""Time-range reads, block scans and streaming writes."""
+
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+import aura
+from conftest import assert_arrays_identical, assert_tables_identical
+
+N = 50_000
+T0 = dt.datetime(2026, 1, 7, 14, 30, tzinfo=dt.timezone.utc)
+STEP = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
+
+
+def make(unit: str, typed: bool, n: int = N) -> tuple[bytes, np.ndarray]:
+    """n rows, one every 100 ms (1 s for unit 's') from T0."""
+    base = int(T0.timestamp()) * STEP[unit]
+    ts = base + np.arange(n, dtype=np.int64) * (STEP[unit] // 10 or 1)
+    col = pa.array(ts, type=pa.timestamp(unit, tz="UTC")) if typed else pa.array(ts)
+    return aura.write_bytes(pa.table({"ts": col, "x": np.arange(n)}), block_size=4096), ts
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("typed", [True, False])
+def test_time_window_in_every_unit(unit: str, typed: bool) -> None:
+    b, ts = make(unit, typed)
+    lo, hi = 12_345, 23_456
+    want = np.arange(lo, hi + 1)
+    got = aura.read(b, start=int(ts[lo]), end=int(ts[hi]))
+    assert_arrays_identical(got["x"], want)
+    # The same instants as datetime, numpy datetime64 and ISO text must select the same rows
+    as_np = [np.datetime64(int(ts[i]), unit) for i in (lo, hi)]
+    assert_arrays_identical(aura.read(b, start=as_np[0], end=as_np[1])["x"], want)
+    iso = [str(np.datetime_as_string(v)) + "Z" for v in as_np]
+    assert_arrays_identical(aura.read(b, start=iso[0], end=iso[1])["x"], want)
+    if unit in ("s", "ms", "us"):
+        as_dt = [dt.datetime.fromtimestamp(int(ts[i]) // STEP[unit], dt.timezone.utc)
+                 + dt.timedelta(microseconds=(int(ts[i]) % STEP[unit]) * 10**6 // STEP[unit]) for i in (lo, hi)]
+        assert_arrays_identical(aura.read(b, start=as_dt[0], end=as_dt[1])["x"], want)
+
+
+def test_window_edges() -> None:
+    b, ts = make("ms", True)
+    assert_arrays_identical(aura.read(b, start=int(ts[100]))["x"], np.arange(100, N))
+    assert_arrays_identical(aura.read(b, end=int(ts[100]))["x"], np.arange(0, 101))
+    assert len(aura.read(b, start=int(ts[-1]) + 1)["x"]) == 0
+    assert len(aura.read(b, end=int(ts[0]) - 1)["x"]) == 0
+    assert len(aura.read(b, start=int(ts[500]), end=int(ts[400]))["x"]) == 0
+    assert_arrays_identical(aura.read(b, start=int(ts[7]), end=int(ts[7]))["x"], np.array([7]))
+    assert_arrays_identical(aura.read(b, start="2026-01-07", end="2026-01-07T14:30:01")["x"], np.arange(0, 11))
+    assert_arrays_identical(aura.read(b, start=dt.date(2026, 1, 8))["x"], np.arange(0, 0))
+    # a column that is not the time column can still be read alone with a window
+    assert_arrays_identical(aura.read(b, columns=["x"], start=int(ts[10]), end=int(ts[12]))["x"], np.arange(10, 13))
+
+
+def test_window_with_duplicate_and_unsorted_times() -> None:
+    r = np.random.default_rng(0)
+    ts = np.sort(r.integers(0, 5000, N)) + 1_700_000_000_000
+    b = aura.write_bytes({"ts": ts, "x": np.arange(N)}, block_size=1000)
+    lo, hi = int(ts[20_000]), int(ts[30_000])
+    assert_arrays_identical(aura.read(b, start=lo, end=hi)["x"], np.flatnonzero((ts >= lo) & (ts <= hi)))
+    shuffled = r.permutation(ts)
+    b = aura.write_bytes({"ts": shuffled, "x": np.arange(N)}, block_size=1000)
+    assert_arrays_identical(aura.read(b, start=lo, end=hi)["x"], np.flatnonzero((shuffled >= lo) & (shuffled <= hi)))
+
+
+def test_time_column_choice() -> None:
+    t = 1_700_000_000_000 + np.arange(100)
+    assert aura.info(aura.write_bytes({"a": np.arange(100), "event_time": t}))["time_column"] == "event_time"
+    assert aura.info(aura.write_bytes({"a": np.arange(100), "when": t}))["time_column"] is None
+    assert aura.info(aura.write_bytes({"a": np.arange(100), "when": t}, ts="when"))["time_column"] == "when"
+    assert aura.info(aura.write_bytes({"ts": t, "a": np.arange(100)}, ts=False))["time_column"] is None
+    typed = pa.table({"id": np.arange(100), "created": pa.array(t, type=pa.timestamp("ms"))})
+    assert aura.info(aura.write_bytes(typed))["time_column"] == "created"
+    with pytest.raises(aura.AuraError, match="no time column"):
+        aura.read(aura.write_bytes({"a": np.arange(100)}), start=5)
+    with pytest.raises(ValueError, match="no such column"):
+        aura.write_bytes({"a": np.arange(3)}, ts="nope")
+    with pytest.raises(ValueError, match="cannot parse 'yesterday'"):
+        aura.read(aura.write_bytes({"ts": t}), start="yesterday")
+
+
+def test_scan_blocks_are_independent_copies() -> None:
+    r = np.random.default_rng(1)
+    tbl = pa.table({"ts": np.arange(N) + 1_700_000_000_000, "px": np.round(r.normal(9, 1, N), 2),
+                    "sym": pa.array(r.choice(["ES", "NQ"], N)), "f": r.normal(0, 1, N).astype(np.float32)})
+    b = aura.write_bytes(tbl, block_size=8192)
+    blocks = list(aura.scan(b))  # keeping every block must be safe
+    assert len(blocks) == 7 and sum(len(x["ts"]) for x in blocks) == N
+    for name in tbl.column_names:
+        joined = np.concatenate([x[name] for x in blocks])
+        assert_arrays_identical(joined, aura.read(b)[name], name)
+    batches = list(aura.scan(b, columns=["sym", "px"], as_arrow=True))
+    assert_tables_identical(pa.Table.from_batches(batches), tbl.select(["sym", "px"]))
+    with pytest.raises(KeyError, match="available"):
+        next(aura.scan(b, columns=["prcie"]))
+
+
+def test_as_float_false_returns_integer_ticks() -> None:
+    px = np.round(np.random.default_rng(2).normal(100, 1, 1000), 2)
+    b = aura.write_bytes({"px": px})
+    ticks = aura.read(b, as_float=False)["px"]
+    assert ticks.dtype == np.int64
+    assert_arrays_identical(ticks / 100, px)
+
+
+# ------------------------------------------------------------------------------------------------ Writer
+
+def batches(n_batches: int, rows: int, seed: int = 0) -> list[pa.Table]:
+    r = np.random.default_rng(seed)
+    out, t = [], 1_700_000_000_000
+    for k in range(n_batches):
+        ts = t + np.cumsum(r.integers(1, 20, rows))
+        t = int(ts[-1]) if rows else t
+        out.append(pa.table({
+            "ts": pa.array(ts, type=pa.timestamp("ms")),
+            "px": np.round(r.normal(100, 1, rows), 2),
+            "sym": pa.array(r.choice([f"S{k}", f"S{k + 1}", "ALL"], rows)),
+            "id": pa.array([f"id-{k}-{i}" for i in range(rows)]),
+            "note": pa.array([None if (i + k) % 3 else "x" for i in range(rows)], type=pa.string()),
+            "qty": pa.array(r.integers(1, 100, rows).astype(np.int32)),
+        }))
+    return out
+
+
+@pytest.mark.parametrize("rows", [1, 777, 70_000])
+def test_writer_appends_batches(tmp_path: Path, rows: int) -> None:
+    parts = batches(6, rows)
+    p = tmp_path / "s.aura"
+    with aura.Writer(p) as w:
+        for part in parts:
+            w.write(part)
+        assert w.rows == 6 * rows
+    assert_tables_identical(aura.read(p, as_arrow=True), pa.concat_tables(parts))
+    assert not list(tmp_path.glob("*.tmp*"))
+
+
+def test_writer_later_batches_may_introduce_nulls_nan_and_new_strings() -> None:
+    first = pa.table({"a": pa.array([1, 2, 3]), "f": pa.array([1.5, 2.25, 3.0]), "s": pa.array(["x", "y", "x"])})
+    second = pa.table({"a": pa.array([None, 5, None]), "f": pa.array([float("nan"), None, 0.5]),
+                       "s": pa.array([None, "brand new", "x"])})
+    w = aura.Writer(None)
+    w.write(first)
+    w.write(second)
+    w.write(first.slice(0, 0))
+    raw = w.finish()
+    assert_tables_identical(aura.read(raw, as_arrow=True), pa.concat_tables([first, second]))
+    assert aura.info(raw)["columns"][1]["decimals"] == 2  # still stored as a decimal, NaN and nulls intact
+    f = aura.read(raw)["f"]
+    assert isinstance(f, np.ma.MaskedArray) and np.isnan(f.data[3]) and f.mask.tolist() == [0, 0, 0, 0, 1, 0]
+
+
+def test_writer_rejects_inconsistent_batches(tmp_path: Path) -> None:
+    p = tmp_path / "bad.aura"
+    with pytest.raises(aura.AuraTypeError, match="same columns"):
+        with aura.Writer(p) as w:
+            w.write({"a": np.arange(3)})
+            w.write({"b": np.arange(3)})
+    assert not p.exists() and not list(tmp_path.iterdir())  # nothing half-written is left behind
+    with pytest.raises(aura.AuraTypeError, match="same column types"):
+        with aura.Writer(None) as w:
+            w.write({"a": np.arange(3, dtype=np.int32)})
+            w.write({"a": np.arange(3, dtype=np.float64)})
+    with pytest.raises(aura.AuraTypeError, match="cannot be stored exactly"):
+        with aura.Writer(None) as w:
+            w.write({"p": np.array([1.25, 2.5])})
+            w.write({"p": np.array([1.123456789])})
+    w = aura.Writer(None)
+    with pytest.raises(aura.AuraError, match="nothing was written"):
+        w.finish()
+
+
+def test_writer_with_explicit_schema_and_presets() -> None:
+    r = np.random.default_rng(3)
+    n = 5000
+    ts = 1_767_225_600_000 + np.arange(n) * 60_000
+    o = np.round(100 + np.cumsum(r.integers(-5, 6, n)) * 0.25, 2)
+    c = np.round(o + r.integers(-4, 5, n) * 0.25, 2)
+    data = {"ts": ts, "open": o, "close": c, "high": np.maximum(o, c) + 0.25, "low": np.minimum(o, c) - 0.25,
+            "volume": r.integers(1, 1000, n).astype(np.float64)}
+    b = aura.write_bytes(data, schema=aura.candles(2, 0), block_size=512)
+    got = aura.read(b, start="2026-01-01T02:00:00Z", end="2026-01-01T05:00:00Z")
+    assert len(got["ts"]) == 181
+    for k in data:
+        assert_arrays_identical(got[k], data[k][120:301], k)
+    bad = dict(data, open=data["open"].copy())
+    bad["open"][17] = 100.123  # not a 2-decimal price
+    with pytest.raises(aura.AuraTypeError, match=r"'open'.*row 17.*2 decimal places"):
+        aura.write_bytes(bad, schema=aura.candles(2, 0))
+    lossy = aura.read(aura.write_bytes(bad, schema=aura.candles(2, 0), lossy=True))
+    assert lossy["open"][17] == 100.12
+
+    tr = {"ts": ts, "side": r.random(n) < 0.5, "price": o, "qty": np.round(r.integers(1, 9999, n) / 10_000, 4)}
+    got = aura.read(aura.write_bytes(tr, schema=aura.trades(2, 4)))
+    for k in tr:
+        assert_arrays_identical(got[k], tr[k], k)
+    nan_px = np.array([1.5, np.nan, 2.5, np.nan])
+    assert_arrays_identical(aura.read(aura.write_bytes({"p": nan_px}, schema=aura.Schema({"p": "price(1)"})))["p"], nan_px)
+    custom = aura.Schema({"ts": "timestamp", "px": "price(3)?", "tag": "str", "raw": "float"})
+    d = {"ts": ts, "px": pa.array(np.round(o, 3), mask=r.random(n) < 0.1), "tag": pa.array(r.choice(["a", "b"], n)),
+         "raw": r.normal(0, 1, n)}
+    got = aura.read(aura.write_bytes(d, schema=custom), as_arrow=True)
+    assert got["px"].equals(pa.chunked_array([d["px"]])) and got["tag"].to_pylist() == d["tag"].to_pylist()
+    assert_arrays_identical(got["raw"].to_numpy(), d["raw"])
+
+
+def test_write_replaces_file_atomically(tmp_path: Path) -> None:
+    p = tmp_path / "a.aura"
+    aura.write(p, {"a": np.arange(5)})
+    with pytest.raises(aura.AuraTypeError):
+        aura.write(p, {"a": np.arange(5), "b": np.arange(4)})
+    assert aura.read(p)["a"].tolist() == [0, 1, 2, 3, 4]  # the failed write left the old file intact
+    aura.write(p, {"a": np.arange(2)})
+    assert aura.read(p)["a"].tolist() == [0, 1]
+    assert [x.name for x in tmp_path.iterdir()] == ["a.aura"]
