@@ -29,6 +29,8 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   state columns can be read one at a time; the writer applies the reader's metadata limits; the reader
   refuses unknown prefix flags, an out-of-range block size and an unresolved plan.
 - The build without AVX2 compiles without warnings.
+- In a price-keyed order book the writer refuses a price of `INT64_MIN` (the depth view's mark for a
+  missing level) and a negative quantity, which the depth view would misread.
 
 ### Python
 
@@ -57,7 +59,16 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   and exits with status 1 instead of panicking.
 - Float values that are not exact at their decimal scale are refused unless rounding is switched on.
 - `range()` on a file without a time column is an error; the time column can be chosen explicitly.
-- The writer writes to a temporary file and renames it on finish.
+- The writer writes to a temporary file and renames it on finish. `finish` on an in-memory writer is an
+  error (it used to drop the bytes); use `finish_into_vec`.
+- `Column::Binary` writes byte strings, and a dictionary column with an entry that is not valid UTF-8
+  (a Python binary column) reads as `Column::Binary` instead of failing the whole read.
+  `Column::bytes_at` reads either kind. `Column` is `#[non_exhaustive]`.
+- `range()` with an excluded bound at `i64::MIN` or `i64::MAX` selects nothing; rows with a null time
+  are never in a range.
+- A batch shaped like an order book (groups `bids`, `asks`; child `price` then `qty`) gets the book plan
+  from `write()`, so `depth()` works on it.
+- `File::column_bytes` gives the stored size of every column; `aura info` prints them.
 - The scanner returns only the requested columns and exposes null masks and group counts.
 - The C core is compiled with the `cc` crate; `AURA_NO_SIMD=1` builds without AVX2.
 - The unused `parquet-io` feature and its dependencies are gone.

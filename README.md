@@ -25,7 +25,8 @@ Aura is not on PyPI or crates.io yet. Build it from a clone:
 git clone https://github.com/curvefit/aura && cd aura
 
 pip install .            # Python package `aura` (NumPy required; pyarrow, pandas, polars optional)
-cargo build --release    # Rust crate and the `aura` command-line tool
+cargo build --release    # Rust crate and the `aura` command-line tool (target/release/aura)
+cargo install --path .   # optional: put `aura` on your PATH
 ```
 
 Requirements: a C11 compiler (gcc or clang). The Python package needs an x86-64 CPU with AVX2 (any Intel
@@ -73,7 +74,8 @@ with aura.Writer("stream.aura") as w:
 ```
 
 Batches can be any size; the writer gathers rows into full blocks. The file appears under its name only
-when the writer finishes, so a crash never leaves a half-written file behind.
+when the writer finishes, so a crash never leaves a half-written file under that name (a hidden
+temporary file next to it may remain).
 
 **Supported column types:** all integer widths, float16/32/64, bool, text, bytes, 16-byte ids, timestamps
 (any unit and time zone), dates, times, durations and decimals that fit 64 bits; nulls in every type. Up
@@ -132,12 +134,14 @@ fn main() -> aura::Result<()> {
 
 The Python binding stores type information (time zones, decimal precision, column order, text stored as
 numbers) as JSON in the file's metadata. The Rust crate reads the stored columns and exposes that
-metadata as it is; it does not interpret it.
+metadata as it is; it does not interpret it (the keys are described in
+[section 9 of the specification](docs/SPEC.md#9-metadata-conventions-of-the-python-binding)). A dictionary
+column reads as `Column::Str`, or as `Column::Binary` when an entry is not valid UTF-8.
 
 ### Command line
 
 ```bash
-aura info trades.aura              # columns, rows, blocks, time range, sizes, metadata keys
+aura info trades.aura              # columns, rows, blocks, time range, bytes per column, metadata keys
 aura verify trades.aura            # check every checksum and decode every block
 aura head trades.aura -n 5         # first rows as tab-separated text
 aura bench trades.aura --threads 8 # time a full read and a block scan
@@ -187,7 +191,8 @@ order to exploit, expect it to be close to Parquet rather than far ahead.
   through a per-column dictionary.
 - **Entropy coding.** Residuals are coded with an interleaved ANS coder whose tables fit in vector
   registers, with bit-packing and sparse layouts where those are smaller.
-- **Independent blocks.** A file is a sequence of blocks of 65,536 rows. Each one decodes on its own, has
+- **Independent blocks.** A file is a sequence of blocks of 65,536 rows (in an order book, 65,536
+  messages or fewer when their levels pass 262,144 rows). Each one decodes on its own, has
   a CRC, and is listed in a directory with its time range, which is what makes time-range reads and
   multi-threaded decoding possible.
 - **Order-book state.** A book file has two kinds of rows, messages and price levels. The codec tracks
@@ -198,7 +203,8 @@ The full format is described in [docs/SPEC.md](docs/SPEC.md).
 
 ## Limits
 
-- At most 255 columns; no nested types; decimals and integers must fit 64 bits (uint64 is supported).
+- At most 255 columns; no nested types; decimals and integers must fit 64 bits (uint64 is supported in
+  Python; the Rust crate sees it as int64 with the same bits).
 - Files are written once. To add rows, write a new file.
 - One time column per file is indexed for range reads.
 - Version 1 files (written before November 2026) are not readable by this version.
