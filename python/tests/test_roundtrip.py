@@ -393,3 +393,14 @@ def test_fixed_layout_digit_strings():
     assert by["date"]["storage"] == "str" and by["hex"]["storage"] == "str" and by["wide"]["storage"] == "str"
     assert by["clock"]["compressed_bytes"] < n * 5       # a sorted clock column: a few bytes per row
     assert by["clock"]["type"] == "string" and by["id"]["type"] == "large_string"
+
+
+def test_text_stored_as_numbers_is_never_the_time_column():
+    n = 5000
+    t = pa.table({"time": [f"09:{i // 60 % 60:02d}:{i % 60:02d}.{i:06d}" for i in range(n)],
+                  "timestamp": [str(1_700_000_000_000 + i) for i in range(n)], "v": list(range(n))})
+    raw = aura.write_bytes(t)
+    assert aura.info(raw)["time_column"] is None
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    with pytest.raises(aura.AuraTypeError):
+        aura.write_bytes(t, ts="time")

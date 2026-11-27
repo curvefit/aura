@@ -544,8 +544,9 @@ def _template_format(vals: np.ndarray, layout: dict[str, Any]) -> np.ndarray:
 
 
 def _is_ts_candidate(plan: Plan) -> bool:
+    # text stored as integers (numeric ids, clock strings) is not a time axis
     return plan.kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64) and T.base_type(plan.logical) not in (
-        "halffloat", "float", "decimal", "duration", "time32", "time64")
+        "halffloat", "float", "decimal", "duration", "time32", "time64", "string", "large_string")
 
 
 def _pick_ts(plans: list[Plan], ts: str | None | bool) -> int:
@@ -555,7 +556,7 @@ def _pick_ts(plans: list[Plan], ts: str | None | bool) -> int:
     if isinstance(ts, str):
         for i, p in enumerate(plans):
             if p.name == ts:
-                if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
+                if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or p.int_string or p.template is not None:
                     raise AuraTypeError(f"ts={ts!r}: the time column must be numeric or a timestamp, not {p.logical}")
                 return i
         raise ValueError(f"ts={ts!r}: no such column; available: {[p.name for p in plans]}")
