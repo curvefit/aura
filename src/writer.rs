@@ -3,10 +3,10 @@ use std::os::raw::c_void;
 use std::path::Path;
 use std::ptr;
 
-use crate::batch::{Batch, Column};
+use crate::batch::{Batch, BatchColumn, Column};
 use crate::error::{check, Error, Result};
 use crate::ffi;
-use crate::schema::Schema;
+use crate::schema::{fixed_name, Axis, Schema};
 
 /// Streaming writer for `.aura` files or in-memory buffers.
 pub struct Writer {
@@ -70,66 +70,231 @@ impl Writer {
         Ok(ids)
     }
 
-    /// Write one batch. String columns are interned first (see [`Column::Str`]); interned strings stay in
-    /// the file's dictionary even if the batch itself is then rejected.
+    /// The writer's current schema (the core fills in automatic predictor choices at the first batch).
+    fn raw_schema(&self) -> &ffi::AuraSchema {
+        unsafe { &*ffi::aura_writer_schema(self.ptr) }
+    }
+
+    /// Match the batch's columns to the schema's slots by name and check each one against its slot:
+    /// axis, kind, scale, row count, null mask and string ids. Returns the columns in slot order.
+    fn match_batch<'b>(&self, batch: &'b Batch) -> Result<Vec<&'b BatchColumn>> {
+        let s = self.raw_schema();
+        let nslots = (s.num_slots as usize).min(ffi::AURA_MAX_SLOTS);
+        let names: Vec<&str> = (0..nslots).map(|i| fixed_name(&s.slots[i].name)).collect();
+
+        let mut by_slot: Vec<Option<&BatchColumn>> = vec![None; nslots];
+        for bc in batch.columns() {
+            let idx = names.iter().position(|n| *n == bc.name()).ok_or_else(|| {
+                Error::custom(format!(
+                    "batch column '{}' is not in the schema (schema columns: {})",
+                    bc.name(),
+                    names.join(", ")
+                ))
+            })?;
+            if by_slot[idx].is_some() {
+                return Err(Error::custom(format!(
+                    "batch has column '{}' twice",
+                    bc.name()
+                )));
+            }
+            by_slot[idx] = Some(bc);
+        }
+        let missing: Vec<&str> = (0..nslots)
+            .filter(|&i| by_slot[i].is_none())
+            .map(|i| names[i])
+            .collect();
+        if !missing.is_empty() {
+            return Err(Error::custom(format!(
+                "batch is missing schema column{} {}",
+                if missing.len() > 1 { "s" } else { "" },
+                missing
+                    .iter()
+                    .map(|n| format!("'{n}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+
+        /* Child groups: same names in the same order as the schema */
+        let ngroups = (s.num_groups as usize).min(ffi::AURA_MAX_GROUPS);
+        let schema_groups: Vec<&str> = (0..ngroups)
+            .map(|g| fixed_name(&s.group_names[g]))
+            .collect();
+        let batch_groups: Vec<&str> = batch.groups().iter().map(|g| g.name()).collect();
+        if schema_groups != batch_groups {
+            return Err(Error::custom(format!(
+                "batch groups [{}] do not match the schema groups [{}]",
+                batch_groups.join(", "),
+                schema_groups.join(", ")
+            )));
+        }
+        let mut child_sum: usize = 0;
+        for g in batch.groups() {
+            if g.counts().len() != batch.parent_rows() {
+                return Err(Error::custom(format!(
+                    "group '{}' has {} counts, the batch has {} parent rows",
+                    g.name(),
+                    g.counts().len(),
+                    batch.parent_rows()
+                )));
+            }
+            for &c in g.counts() {
+                let c = usize::try_from(c).map_err(|_| {
+                    Error::custom(format!("group '{}': negative count {c}", g.name()))
+                })?;
+                child_sum = child_sum
+                    .checked_add(c)
+                    .ok_or_else(|| Error::custom("group counts overflow"))?;
+            }
+        }
+        if child_sum != batch.child_rows() {
+            return Err(Error::custom(format!(
+                "group counts add up to {child_sum}, the batch has {} child rows",
+                batch.child_rows()
+            )));
+        }
+
+        let mut out = Vec::with_capacity(nslots);
+        for (i, bc) in by_slot.into_iter().enumerate() {
+            let bc = bc.expect("every slot matched above");
+            let sl = &s.slots[i];
+            let name = names[i];
+            let axis = if sl.axis == 0 {
+                Axis::Parent
+            } else {
+                Axis::Child
+            };
+            if bc.axis() != axis {
+                return Err(Error::custom(format!(
+                    "column '{name}' is a {} column in the schema but a {} column in the batch",
+                    axis_word(axis),
+                    axis_word(bc.axis())
+                )));
+            }
+            let rows = batch.rows(axis);
+            if bc.data().len() != rows {
+                return Err(Error::custom(format!(
+                    "column '{name}' has {} rows, the batch has {rows} {} rows",
+                    bc.data().len(),
+                    axis_word(axis)
+                )));
+            }
+            let kind_ok = match (sl.phys_kind, bc.data()) {
+                (ffi::AURA_KIND_INT64, Column::Int64(_)) => sl.scale == 0,
+                (ffi::AURA_KIND_INT64, Column::Fixed64 { scale, .. }) => *scale == sl.scale,
+                (ffi::AURA_KIND_FLOAT64, Column::Float64 { scale, .. }) => *scale == sl.scale,
+                (ffi::AURA_KIND_BOOL, Column::Bool(_)) => true,
+                (ffi::AURA_KIND_BYTES16, Column::Bytes16(_)) => true,
+                (ffi::AURA_KIND_STR, Column::Str { .. }) => true,
+                _ => false,
+            };
+            if !kind_ok {
+                return Err(Error::custom(format!(
+                    "column '{name}': the schema expects {}, the batch has {}",
+                    expected_variant(sl),
+                    bc.data().variant_name()
+                )));
+            }
+            let nullable = sl.slot_flags & ffi::AURA_SF_NULLABLE != 0;
+            if let Some(n) = bc.nulls() {
+                if !nullable {
+                    return Err(Error::custom(format!(
+                        "column '{name}' has a null mask but is not nullable in the schema \
+                         (use Col::nullable)"
+                    )));
+                }
+                if n.len() != rows {
+                    return Err(Error::custom(format!(
+                        "null mask of column '{name}' has {} entries, the column has {rows} rows",
+                        n.len()
+                    )));
+                }
+            }
+            if let Column::Str { ids, dict } = bc.data() {
+                /* Rows the core skips (omitted by a zero condition) are checked by the core itself */
+                if sl.slot_flags & ffi::AURA_SF_OMIT_WHEN_ZERO == 0 {
+                    for (r, &id) in ids.iter().enumerate() {
+                        if bc.is_null(r) {
+                            continue;
+                        }
+                        if usize::try_from(id).map_or(true, |u| u >= dict.len()) {
+                            return Err(Error::custom(format!(
+                                "column '{name}' row {r}: string id {id} is outside the batch \
+                                 dictionary ({} entries)",
+                                dict.len()
+                            )));
+                        }
+                    }
+                }
+            }
+            out.push(bc);
+        }
+        Ok(out)
+    }
+
+    /// Write one batch.
+    ///
+    /// Batch columns are matched to schema columns by name, in any order; a missing, extra or duplicate
+    /// name is an error, and so is a column whose axis, kind, scale or row count differs from the schema,
+    /// a null mask on a column that is not nullable, or a string id outside its batch dictionary. Nothing
+    /// is written when a check fails.
+    ///
+    /// String columns are interned into the file's dictionaries (see [`Column::Str`]). Each call ends at
+    /// least one block, so write batches of thousands of rows rather than a few rows each.
     pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
+        let cols = self.match_batch(batch)?;
+
         /* Intern each string column's batch-local dictionary and rewrite its ids to file-wide ids */
-        let mut str_ids: Vec<Option<Vec<i32>>> = vec![None; batch.columns.len()];
-        for (idx, (_, _, col, _)) in batch.columns.iter().enumerate() {
-            if let Column::Str { ids, dict } = col {
+        let mut str_ids: Vec<Option<Vec<i32>>> = vec![None; cols.len()];
+        for (idx, bc) in cols.iter().enumerate() {
+            if let Column::Str { ids, dict } = bc.data() {
                 let map = self.intern(idx, dict)?;
                 let identity = map.iter().enumerate().all(|(i, &g)| g as usize == i);
-                let in_range = ids.iter().all(|&id| (id as u32 as usize) < map.len());
-                if !(identity && in_range) {
-                    /* -1 marks an id outside the batch dictionary: the core rejects it on a non-null row */
+                if !identity {
+                    /* Ids on null or omitted rows are ignored by the core; map them to 0 */
                     let remapped = ids
                         .iter()
-                        .map(|&id| map.get(id as u32 as usize).copied().unwrap_or(-1))
+                        .map(|&id| {
+                            usize::try_from(id)
+                                .ok()
+                                .and_then(|u| map.get(u).copied())
+                                .unwrap_or(0)
+                        })
                         .collect();
                     str_ids[idx] = Some(remapped);
                 }
             }
         }
 
-        let mut bool_scratch: Vec<Vec<u8>> = Vec::new();
-        let mut cin: Vec<ffi::AuraColIn> = Vec::with_capacity(batch.columns.len());
-        for (idx, (_, _, col, nulls)) in batch.columns.iter().enumerate() {
-            let nptr = nulls.as_ref().map(|n| n.as_ptr()).unwrap_or(ptr::null());
-            match col {
-                Column::Int64(v) | Column::Fixed64 { values: v, .. } => cin.push(ffi::AuraColIn {
-                    data: v.as_ptr() as *const c_void,
-                    nulls: nptr,
-                    input_is_f64: 0,
-                }),
-                Column::Float64 { values, .. } => cin.push(ffi::AuraColIn {
-                    data: values.as_ptr() as *const c_void,
-                    nulls: nptr,
-                    input_is_f64: 1,
-                }),
-                Column::Bool(v) => {
-                    let bytes: Vec<u8> = v.iter().map(|&b| b as u8).collect();
-                    bool_scratch.push(bytes);
-                    let bptr = bool_scratch.last().unwrap().as_ptr();
-                    cin.push(ffi::AuraColIn {
-                        data: bptr as *const c_void,
-                        nulls: nptr,
-                        input_is_f64: 0,
-                    });
-                }
-                Column::Bytes16(v) => cin.push(ffi::AuraColIn {
-                    data: v.as_ptr() as *const c_void,
-                    nulls: nptr,
-                    input_is_f64: 0,
-                }),
-                Column::Str { ids, .. } => cin.push(ffi::AuraColIn {
-                    data: str_ids[idx].as_ref().unwrap_or(ids).as_ptr() as *const c_void,
-                    nulls: nptr,
-                    input_is_f64: 0,
-                }),
+        let mut bool_scratch: Vec<Vec<u8>> = vec![Vec::new(); cols.len()];
+        for (idx, bc) in cols.iter().enumerate() {
+            if let Column::Bool(v) = bc.data() {
+                bool_scratch[idx] = v.iter().map(|&b| b as u8).collect();
             }
         }
+        let mut cin: Vec<ffi::AuraColIn> = Vec::with_capacity(cols.len());
+        for (idx, bc) in cols.iter().enumerate() {
+            let nulls = bc.nulls().map_or(ptr::null(), |n| n.as_ptr());
+            let (data, input_is_f64) = match bc.data() {
+                Column::Int64(v) | Column::Fixed64 { values: v, .. } => {
+                    (v.as_ptr() as *const c_void, 0)
+                }
+                Column::Float64 { values, .. } => (values.as_ptr() as *const c_void, 1),
+                Column::Bool(_) => (bool_scratch[idx].as_ptr() as *const c_void, 0),
+                Column::Bytes16(v) => (v.as_ptr() as *const c_void, 0),
+                Column::Str { ids, .. } => (
+                    str_ids[idx].as_ref().unwrap_or(ids).as_ptr() as *const c_void,
+                    0,
+                ),
+            };
+            cin.push(ffi::AuraColIn {
+                data,
+                nulls,
+                input_is_f64,
+            });
+        }
 
-        let g_ptrs: Vec<*const i64> = batch.groups.iter().map(|(_, _, v)| v.as_ptr()).collect();
+        let g_ptrs: Vec<*const i64> = batch.groups().iter().map(|g| g.counts().as_ptr()).collect();
         let gp = if g_ptrs.is_empty() {
             ptr::null()
         } else {
@@ -139,8 +304,8 @@ impl Writer {
         check(unsafe {
             ffi::aura_writer_write_batch(
                 self.ptr,
-                batch.parent_rows as i64,
-                batch.child_rows as i64,
+                batch.parent_rows() as i64,
+                batch.child_rows() as i64,
                 gp,
                 cin.as_ptr(),
             )
@@ -185,4 +350,27 @@ pub fn write_to_vec(batch: &Batch) -> Result<Vec<u8>> {
     let mut w = Writer::create_memory(&schema)?;
     w.write_batch(batch)?;
     w.finish_into_vec()
+}
+
+fn axis_word(a: Axis) -> &'static str {
+    match a {
+        Axis::Parent => "parent",
+        Axis::Child => "child",
+    }
+}
+
+/// The `Column` variant a slot accepts, for messages.
+fn expected_variant(sl: &ffi::AuraSlot) -> String {
+    match sl.phys_kind {
+        ffi::AURA_KIND_INT64 if sl.scale == 0 => "Column::Int64".into(),
+        ffi::AURA_KIND_INT64 => format!("Column::Fixed64 with scale {}", sl.scale),
+        ffi::AURA_KIND_FLOAT64 if sl.scale == crate::RAW_FLOAT_SCALE => {
+            "Column::Float64 with raw storage (scale RAW_FLOAT_SCALE)".into()
+        }
+        ffi::AURA_KIND_FLOAT64 => format!("Column::Float64 with scale {}", sl.scale),
+        ffi::AURA_KIND_BOOL => "Column::Bool".into(),
+        ffi::AURA_KIND_BYTES16 => "Column::Bytes16".into(),
+        ffi::AURA_KIND_STR => "Column::Str".into(),
+        k => format!("an unknown kind {k}"),
+    }
 }

@@ -693,11 +693,6 @@ impl<'a> ReadBuilder<'a> {
             })
             .collect();
 
-        Ok(Batch {
-            parent_rows: out_p_rows,
-            child_rows: out_c_rows,
-            groups,
-            columns,
-        })
+        Ok(Batch::from_parts(out_p_rows, out_c_rows, groups, columns))
     }
 }

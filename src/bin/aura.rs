@@ -127,8 +127,8 @@ fn main() {
                 .expect("verification failed");
             println!(
                 "OK: verified {} parent rows, {} child rows in {:.2} ms",
-                batch.parent_rows,
-                batch.child_rows,
+                batch.parent_rows(),
+                batch.child_rows(),
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -154,7 +154,7 @@ fn main() {
                     .verify_crc(false)
                     .finish()
                     .unwrap();
-                std::hint::black_box(b.parent_rows);
+                std::hint::black_box(b.parent_rows());
                 best_mat = best_mat.min(t0.elapsed().as_secs_f64());
             }
 

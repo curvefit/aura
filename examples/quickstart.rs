@@ -47,7 +47,7 @@ fn main() -> aura::Result<()> {
         .finish()?;
     println!(
         "Wrote & read {} rows ({} bytes on disk)",
-        projected.parent_rows,
+        projected.parent_rows(),
         std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
     );
 

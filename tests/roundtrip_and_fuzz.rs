@@ -97,12 +97,14 @@ fn test_flat_presets_and_dirty_candles() {
         ),
     ])
     .unwrap();
-    batch.columns.push((
-        "opt_tag".to_string(),
-        Axis::Parent,
-        Column::Int64(nullable_tag.clone()),
-        Some(null_mask.clone()),
-    ));
+    batch
+        .push_column(
+            "opt_tag".to_string(),
+            Axis::Parent,
+            Column::Int64(nullable_tag.clone()),
+            Some(null_mask.clone()),
+        )
+        .unwrap();
 
     let bytes = write_to_vec(&batch).unwrap();
     let f = File::from_bytes(bytes).unwrap();
@@ -122,9 +124,9 @@ fn test_flat_presets_and_dirty_candles() {
         &Column::Str { ids: str_ids, dict }
     );
 
-    let (_, _, ref opt_col, ref got_nulls) = got.columns[6];
-    let got_nulls = got_nulls.as_ref().unwrap();
-    assert_eq!(got_nulls, &null_mask);
+    let opt_col = got.columns()[6].data();
+    let got_nulls = got.columns()[6].nulls().unwrap();
+    assert_eq!(got_nulls, &null_mask[..]);
     let got_opt = opt_col.as_i64().unwrap();
     for i in 0..n {
         if null_mask[i] == 0 {
@@ -142,7 +144,7 @@ fn test_flat_presets_and_dirty_candles() {
         .finish()
         .unwrap();
     let exp_indices: Vec<usize> = (0..n).filter(|&i| ts[i] >= t_lo && ts[i] <= t_hi).collect();
-    assert_eq!(proj.parent_rows, exp_indices.len());
+    assert_eq!(proj.parent_rows(), exp_indices.len());
     let proj_px = proj.column("price").unwrap().as_i64().unwrap();
     let proj_ts = proj.column("ts").unwrap().as_i64().unwrap();
     for (k, &orig_idx) in exp_indices.iter().enumerate() {
@@ -500,8 +502,8 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
 
     // 1. Full 2-axis roundtrip across 8 threads
     let got = f.query().threads(4).finish().unwrap();
-    assert_eq!(got.parent_rows, m_rows);
-    assert_eq!(got.child_rows, px_vec.len());
+    assert_eq!(got.parent_rows(), m_rows);
+    assert_eq!(got.child_rows(), px_vec.len());
     assert_eq!(got.column("ts").unwrap().as_i64().unwrap(), &ts_vec[..]);
     assert_eq!(
         got.column("is_snapshot").unwrap().as_bool().unwrap(),
@@ -509,8 +511,8 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
     );
     assert_eq!(got.column("price").unwrap().as_i64().unwrap(), &px_vec[..]);
     assert_eq!(got.column("qty").unwrap().as_i64().unwrap(), &qty_vec[..]);
-    assert_eq!(got.groups[0].2, bid_cnts);
-    assert_eq!(got.groups[1].2, ask_cnts);
+    assert_eq!(got.groups()[0].counts(), &bid_cnts[..]);
+    assert_eq!(got.groups()[1].counts(), &ask_cnts[..]);
 
     // 2. Full Top-10 materialized book across 4 threads (tests parallel independent block seeds!)
     let d10 = f.query().threads(4).depth(10).unwrap();
@@ -733,8 +735,8 @@ fn test_adversarial_random_schema_fuzz() {
         let got = f.query().threads(2).finish().unwrap();
 
         for (c, (name, orig_col)) in cols.iter().enumerate() {
-            let got_col = &got.columns[c].2;
-            assert_eq!(&got.columns[c].0, name);
+            let got_col = got.columns()[c].data();
+            assert_eq!(got.columns()[c].name(), name);
             match (orig_col, got_col) {
                 (Column::Float64 { values: a, .. }, Column::Float64 { values: b, .. }) => {
                     assert_eq!(a.len(), b.len());

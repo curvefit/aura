@@ -25,7 +25,7 @@ mod schema;
 mod util;
 mod writer;
 
-pub use batch::{Batch, Column};
+pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
 pub use read::{read, DepthBook, File, ReadBuilder, StrDict};
 pub use scan::{scan, ScanBlock, Scanner};

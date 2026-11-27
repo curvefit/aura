@@ -1,37 +1,56 @@
+use std::collections::HashSet;
+
 use crate::error::{Error, Result};
 use crate::ffi;
 use crate::schema::{Axis, Col, Schema};
 
-/// Column data container for in-memory reading and writing.
+/// The values of one column.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Column {
+    /// Plain 64-bit integers (scale 0).
     Int64(Vec<i64>),
+    /// Fixed-point integers: the value of row `r` is `values[r] / 10^scale` (`scale` in `0..=18`).
+    /// Prices and quantities are usually stored this way, as integer ticks.
     Fixed64 {
+        /// Values in ticks of `10^-scale`.
         values: Vec<i64>,
+        /// Number of decimal places.
         scale: u8,
     },
+    /// 64-bit floats.
+    ///
+    /// `scale` is the storage format: [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE) keeps the raw IEEE-754
+    /// bits; a decimal scale `s` in `0..=18` stores `round(x * 10^s)` as an integer.
     Float64 {
+        /// The values.
         values: Vec<f64>,
+        /// [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE) or a decimal scale `0..=18`.
         scale: u8,
     },
+    /// Booleans.
     Bool(Vec<bool>),
+    /// 16-byte values such as UUIDs.
     Bytes16(Vec<[u8; 16]>),
     /// Dictionary-coded strings: row `r` is `dict[ids[r]]`.
     ///
-    /// - Writing: `dict` is local to the batch. [`Writer::write_batch`] interns it into the file's dictionary
-    ///   (equal strings share one entry across batches, new strings may appear in any batch) and rewrites
-    ///   `ids` accordingly; an id outside `0..dict.len()` on a non-null row is an error. Strings may hold
-    ///   any UTF-8, including NUL and the empty string.
+    /// - Writing: `dict` is local to the batch. [`Writer::write_batch`](crate::Writer::write_batch)
+    ///   interns it into the file's dictionary (equal strings share one entry across batches, new strings
+    ///   may appear in any batch) and rewrites `ids` accordingly; an id outside `0..dict.len()` on a
+    ///   non-null row is an error. Strings may hold any UTF-8, including NUL and the empty string.
     /// - Reading: `dict` is the file's whole dictionary (all batches, first-seen order) and `ids` index it,
     ///   so `ids` usually differ from the ones written. An entry that is not valid UTF-8 (possible in files
-    ///   written through the C API) is reported as an error; use [`File::str_dict`] for the raw bytes.
+    ///   written through the C API) is reported as an error; use [`File::str_dict`](crate::File::str_dict)
+    ///   for the raw bytes.
     Str {
+        /// Per-row index into `dict`.
         ids: Vec<i32>,
+        /// The distinct strings.
         dict: Vec<String>,
     },
 }
 
 impl Column {
+    /// Number of rows.
     pub fn len(&self) -> usize {
         match self {
             Column::Int64(v) => v.len(),
@@ -43,10 +62,12 @@ impl Column {
         }
     }
 
+    /// Whether the column has no rows.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Integer values of an `Int64` or `Fixed64` column (ticks for `Fixed64`).
     pub fn as_i64(&self) -> Option<&[i64]> {
         match self {
             Column::Int64(v) | Column::Fixed64 { values: v, .. } => Some(v),
@@ -54,6 +75,7 @@ impl Column {
         }
     }
 
+    /// Values of a `Float64` column.
     pub fn as_f64(&self) -> Option<&[f64]> {
         match self {
             Column::Float64 { values, .. } => Some(values),
@@ -61,6 +83,7 @@ impl Column {
         }
     }
 
+    /// Values of a `Bool` column.
     pub fn as_bool(&self) -> Option<&[bool]> {
         match self {
             Column::Bool(v) => Some(v),
@@ -68,38 +91,158 @@ impl Column {
         }
     }
 
+    /// Values of a `Bytes16` column.
     pub fn as_bytes16(&self) -> Option<&[[u8; 16]]> {
         match self {
             Column::Bytes16(v) => Some(v),
             _ => None,
         }
     }
+
+    /// String of row `r` of a `Str` column, or `None` for other kinds, out-of-range rows and ids.
+    pub fn str_at(&self, r: usize) -> Option<&str> {
+        match self {
+            Column::Str { ids, dict } => {
+                let id = usize::try_from(*ids.get(r)?).ok()?;
+                dict.get(id).map(String::as_str)
+            }
+            _ => None,
+        }
+    }
+
+    /// Short name of the variant, for messages.
+    pub(crate) fn variant_name(&self) -> String {
+        match self {
+            Column::Int64(_) => "Column::Int64".into(),
+            Column::Fixed64 { scale, .. } => format!("Column::Fixed64 with scale {scale}"),
+            Column::Float64 { scale, .. } if *scale == crate::RAW_FLOAT_SCALE => {
+                "Column::Float64 with raw storage".into()
+            }
+            Column::Float64 { scale, .. } => format!("Column::Float64 with scale {scale}"),
+            Column::Bool(_) => "Column::Bool".into(),
+            Column::Bytes16(_) => "Column::Bytes16".into(),
+            Column::Str { .. } => "Column::Str".into(),
+        }
+    }
 }
 
-/// A 1-axis or 2-axis batch of named columns.
-#[derive(Debug, Clone)]
+/// One named column of a [`Batch`]: its axis, values and optional null mask.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchColumn {
+    name: String,
+    axis: Axis,
+    data: Column,
+    nulls: Option<Vec<u8>>,
+}
+
+impl BatchColumn {
+    /// Column name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Parent or child axis.
+    pub fn axis(&self) -> Axis {
+        self.axis
+    }
+
+    /// The values. On a null row the value is meaningless (reads return 0, `false`, zero bytes or the
+    /// previous string).
+    pub fn data(&self) -> &Column {
+        &self.data
+    }
+
+    /// Per-row null mask (non-zero = null), if the column has one. Masks read from a file hold 0 or 1.
+    pub fn nulls(&self) -> Option<&[u8]> {
+        self.nulls.as_deref()
+    }
+
+    /// Whether row `r` is null.
+    pub fn is_null(&self, r: usize) -> bool {
+        self.nulls
+            .as_ref()
+            .is_some_and(|n| n.get(r).is_some_and(|&b| b != 0))
+    }
+
+    /// Name, axis, values and null mask.
+    pub fn into_parts(self) -> (String, Axis, Column, Option<Vec<u8>>) {
+        (self.name, self.axis, self.data, self.nulls)
+    }
+}
+
+/// One child group of a 2-axis [`Batch`]: its name, direction and per-parent-row counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    name: String,
+    direction: i8,
+    counts: Vec<i64>,
+}
+
+impl Group {
+    /// Group name (for example `bids`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// -1 descending (bids), +1 ascending (asks), 0 unordered.
+    pub fn direction(&self) -> i8 {
+        self.direction
+    }
+
+    /// Number of child rows of this group in each parent row.
+    pub fn counts(&self) -> &[i64] {
+        &self.counts
+    }
+}
+
+/// A table of named columns: flat (parent rows only) or 2-axis (parent rows that each own a run of child
+/// rows, split into groups).
+///
+/// The constructors check that every column has the right number of rows, that names are unique and
+/// that group counts are non-negative and add up to the child row count; a `Batch` cannot be changed
+/// into an inconsistent state afterwards.
+///
+/// In a 2-axis batch the child rows of parent row `m` come in group order: first
+/// `groups()[0].counts()[m]` rows of group 0, then the rows of group 1, and so on.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
-    pub parent_rows: usize,
-    pub child_rows: usize,
-    pub groups: Vec<(String, i8, Vec<i64>)>,
-    pub columns: Vec<(String, Axis, Column, Option<Vec<u8>>)>,
+    parent_rows: usize,
+    child_rows: usize,
+    groups: Vec<Group>,
+    columns: Vec<BatchColumn>,
+}
+
+fn check_unique(columns: &[BatchColumn], name: &str) -> Result<()> {
+    if columns.iter().any(|c| c.name == name) {
+        return Err(Error::custom(format!("duplicate column name '{name}'")));
+    }
+    Ok(())
 }
 
 impl Batch {
-    /// Construct a flat (1-axis) batch from `(name, Column)` pairs.
+    /// Flat (1-axis) batch from `(name, Column)` pairs. All columns must have the same length and unique
+    /// names.
     pub fn new(cols: impl IntoIterator<Item = (impl Into<String>, Column)>) -> Result<Self> {
-        let mut columns = Vec::new();
+        let mut columns: Vec<BatchColumn> = Vec::new();
         let mut nrows: Option<usize> = None;
         for (name, col) in cols {
+            let name = name.into();
+            check_unique(&columns, &name)?;
             let n = col.len();
-            if let Some(exp) = nrows {
-                if n != exp {
-                    return Err(Error::custom("column row count mismatch"));
+            match nrows {
+                Some(exp) if n != exp => {
+                    return Err(Error::custom(format!(
+                        "column '{name}' has {n} rows, the columns before it have {exp}"
+                    )))
                 }
-            } else {
-                nrows = Some(n);
+                _ => nrows = Some(n),
             }
-            columns.push((name.into(), Axis::Parent, col, None));
+            columns.push(BatchColumn {
+                name,
+                axis: Axis::Parent,
+                data: col,
+                nulls: None,
+            });
         }
         Ok(Self {
             parent_rows: nrows.unwrap_or(0),
@@ -109,63 +252,242 @@ impl Batch {
         })
     }
 
-    /// Construct a 2-axis (`Parent -> Child`) batch (e.g. L2 Order Book messages + level items).
+    /// 2-axis (parent/child) batch, for example order-book messages and their price levels.
+    ///
+    /// `groups` are `(name, direction, counts)`: `counts[m]` is the number of child rows of that group in
+    /// parent row `m`. Each counts vector must have one entry per parent row, counts must be
+    /// non-negative, and every child column must have as many rows as all counts together.
     pub fn new_grouped(
         parent_cols: impl IntoIterator<Item = (impl Into<String>, Column)>,
         groups: impl IntoIterator<Item = (impl Into<String>, i8, Vec<i64>)>,
         child_cols: impl IntoIterator<Item = (impl Into<String>, Column)>,
     ) -> Result<Self> {
-        let mut columns = Vec::new();
-        let mut p_rows: Option<usize> = None;
-        for (name, col) in parent_cols {
-            if let Some(exp) = p_rows {
-                if col.len() != exp {
-                    return Err(Error::custom("parent column row count mismatch"));
-                }
-            } else {
-                p_rows = Some(col.len());
-            }
-            columns.push((name.into(), Axis::Parent, col, None));
-        }
-        let grp_vec: Vec<(String, i8, Vec<i64>)> = groups
+        let mut b = Self::new(parent_cols)?;
+        let groups: Vec<Group> = groups
             .into_iter()
-            .map(|(n, d, v)| (n.into(), d, v))
+            .map(|(n, d, v)| Group {
+                name: n.into(),
+                direction: d,
+                counts: v,
+            })
             .collect();
-        let pr = p_rows.unwrap_or_else(|| grp_vec.first().map(|g| g.2.len()).unwrap_or(0));
-        let mut sum_c = 0usize;
-        for g in &grp_vec {
-            if g.2.len() != pr {
-                return Err(Error::custom("group count length mismatch"));
+        if groups.is_empty() {
+            return Err(Error::custom("a grouped batch needs at least one group"));
+        }
+        if b.columns.is_empty() {
+            b.parent_rows = groups[0].counts.len();
+        }
+        let pr = b.parent_rows;
+        let mut seen = HashSet::new();
+        let mut sum_c: usize = 0;
+        for g in &groups {
+            if !seen.insert(g.name.as_str()) {
+                return Err(Error::custom(format!("duplicate group name '{}'", g.name)));
             }
-            sum_c += g.2.iter().map(|&x| x as usize).sum::<usize>();
+            if g.counts.len() != pr {
+                return Err(Error::custom(format!(
+                    "group '{}' has {} counts, the batch has {pr} parent rows",
+                    g.name,
+                    g.counts.len()
+                )));
+            }
+            for (r, &c) in g.counts.iter().enumerate() {
+                let c = usize::try_from(c).map_err(|_| {
+                    Error::custom(format!(
+                        "group '{}' parent row {r}: negative count {c}",
+                        g.name
+                    ))
+                })?;
+                sum_c = sum_c
+                    .checked_add(c)
+                    .ok_or_else(|| Error::custom("group counts overflow"))?;
+            }
         }
         for (name, col) in child_cols {
+            let name = name.into();
+            check_unique(&b.columns, &name)?;
             if col.len() != sum_c {
-                return Err(Error::custom("child column row count mismatch"));
+                return Err(Error::custom(format!(
+                    "child column '{name}' has {} rows, the group counts add up to {sum_c}",
+                    col.len()
+                )));
             }
-            columns.push((name.into(), Axis::Child, col, None));
+            b.columns.push(BatchColumn {
+                name,
+                axis: Axis::Child,
+                data: col,
+                nulls: None,
+            });
         }
-        Ok(Self {
-            parent_rows: pr,
-            child_rows: sum_c,
-            groups: grp_vec,
-            columns,
-        })
+        b.child_rows = sum_c;
+        b.groups = groups;
+        Ok(b)
     }
 
+    /// Assemble a batch the reader decoded; the reader has checked the lengths.
+    pub(crate) fn from_parts(
+        parent_rows: usize,
+        child_rows: usize,
+        groups: Vec<(String, i8, Vec<i64>)>,
+        columns: Vec<(String, Axis, Column, Option<Vec<u8>>)>,
+    ) -> Self {
+        Self {
+            parent_rows,
+            child_rows,
+            groups: groups
+                .into_iter()
+                .map(|(name, direction, counts)| Group {
+                    name,
+                    direction,
+                    counts,
+                })
+                .collect(),
+            columns: columns
+                .into_iter()
+                .map(|(name, axis, data, nulls)| BatchColumn {
+                    name,
+                    axis,
+                    data,
+                    nulls,
+                })
+                .collect(),
+        }
+    }
+
+    /// Add a column. `nulls`, if given, is a per-row mask where non-zero marks a null row; the schema
+    /// column must then be nullable ([`Col::nullable`]).
+    pub fn push_column(
+        &mut self,
+        name: impl Into<String>,
+        axis: Axis,
+        data: Column,
+        nulls: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let name = name.into();
+        check_unique(&self.columns, &name)?;
+        if axis == Axis::Child && self.groups.is_empty() {
+            return Err(Error::custom(format!(
+                "child column '{name}' needs a grouped batch (Batch::new_grouped)"
+            )));
+        }
+        if axis == Axis::Parent && self.columns.is_empty() && self.groups.is_empty() {
+            self.parent_rows = data.len();
+        }
+        let rows = self.rows(axis);
+        if data.len() != rows {
+            return Err(Error::custom(format!(
+                "column '{name}' has {} rows, the batch has {rows}",
+                data.len()
+            )));
+        }
+        if let Some(n) = &nulls {
+            if n.len() != rows {
+                return Err(Error::custom(format!(
+                    "null mask of column '{name}' has {} entries, the column has {rows} rows",
+                    n.len()
+                )));
+            }
+        }
+        self.columns.push(BatchColumn {
+            name,
+            axis,
+            data,
+            nulls,
+        });
+        Ok(())
+    }
+
+    /// Give column `name` a null mask (non-zero = null) with one entry per row of the column.
+    pub fn set_nulls(&mut self, name: &str, nulls: Vec<u8>) -> Result<()> {
+        let rows = self.parent_rows;
+        let child_rows = self.child_rows;
+        let c = self
+            .columns
+            .iter_mut()
+            .find(|c| c.name == name)
+            .ok_or_else(|| Error::custom(format!("the batch has no column '{name}'")))?;
+        let n = if c.axis == Axis::Parent {
+            rows
+        } else {
+            child_rows
+        };
+        if nulls.len() != n {
+            return Err(Error::custom(format!(
+                "null mask of column '{name}' has {} entries, the column has {n} rows",
+                nulls.len()
+            )));
+        }
+        c.nulls = Some(nulls);
+        Ok(())
+    }
+
+    /// [`Batch::set_nulls`] for chaining: `Batch::new(...)?.with_nulls("qty", mask)?`.
+    pub fn with_nulls(mut self, name: &str, nulls: Vec<u8>) -> Result<Self> {
+        self.set_nulls(name, nulls)?;
+        Ok(self)
+    }
+
+    /// Number of parent rows.
+    pub fn parent_rows(&self) -> usize {
+        self.parent_rows
+    }
+
+    /// Number of child rows (0 for a flat batch).
+    pub fn child_rows(&self) -> usize {
+        self.child_rows
+    }
+
+    pub(crate) fn rows(&self, axis: Axis) -> usize {
+        match axis {
+            Axis::Parent => self.parent_rows,
+            Axis::Child => self.child_rows,
+        }
+    }
+
+    /// The columns, in order.
+    pub fn columns(&self) -> &[BatchColumn] {
+        &self.columns
+    }
+
+    /// The column named `name`.
+    pub fn get(&self, name: &str) -> Option<&BatchColumn> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// Values of the column named `name`.
     pub fn column(&self, name: &str) -> Option<&Column> {
-        self.columns
-            .iter()
-            .find(|(n, _, _, _)| n == name)
-            .map(|(_, _, c, _)| c)
+        self.get(name).map(|c| &c.data)
     }
 
+    /// Null mask of the column named `name`, if it has one.
+    pub fn nulls(&self, name: &str) -> Option<&[u8]> {
+        self.get(name).and_then(|c| c.nulls())
+    }
+
+    /// Column names, in order.
+    pub fn column_names(&self) -> Vec<&str> {
+        self.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// The child groups (empty for a flat batch).
+    pub fn groups(&self) -> &[Group] {
+        &self.groups
+    }
+
+    /// The columns, consumed.
+    pub fn into_columns(self) -> Vec<BatchColumn> {
+        self.columns
+    }
+
+    /// Schema that matches this batch: one column per batch column with the batch's kind, scale, axis
+    /// and nullability (a column with a null mask becomes nullable), the batch's groups, and automatic
+    /// predictor and time-column choice.
     pub fn infer_schema(&self) -> Result<Schema> {
         let cols: Vec<Col> = self
             .columns
             .iter()
-            .map(|(name, axis, col, nulls)| {
-                let (pk, sc) = match col {
+            .map(|c| {
+                let (pk, sc) = match &c.data {
                     Column::Int64(_) => (ffi::AURA_KIND_INT64, 0),
                     Column::Fixed64 { scale, .. } => (ffi::AURA_KIND_INT64, *scale),
                     Column::Float64 { scale, .. } => (ffi::AURA_KIND_FLOAT64, *scale),
@@ -173,12 +495,12 @@ impl Batch {
                     Column::Bytes16(_) => (ffi::AURA_KIND_BYTES16, 0),
                     Column::Str { .. } => (ffi::AURA_KIND_STR, 0),
                 };
-                let mut c = Col::base(name, pk, sc, 0);
-                c.axis = *axis;
-                if nulls.is_some() {
-                    c.flags |= ffi::AURA_SF_NULLABLE;
+                let mut col = Col::base(&c.name, pk, sc, 0);
+                col.axis = c.axis;
+                if c.nulls.is_some() {
+                    col.flags |= ffi::AURA_SF_NULLABLE;
                 }
-                c
+                col
             })
             .collect();
         let mut s = Schema::new(cols)?;
@@ -186,7 +508,7 @@ impl Batch {
             let gspec: Vec<(&str, i8)> = self
                 .groups
                 .iter()
-                .map(|(n, d, _)| (n.as_str(), *d))
+                .map(|g| (g.name.as_str(), g.direction))
                 .collect();
             s = s.with_groups(&gspec)?;
         }

@@ -114,7 +114,7 @@ fn record(count: u64, total: u64, body: &[u8]) -> Vec<u8> {
 }
 
 /// Rows of a string column resolved through its dictionary (None on null rows)
-fn resolve(col: &Column, nulls: Option<&Vec<u8>>) -> Vec<Option<String>> {
+fn resolve(col: &Column, nulls: Option<&[u8]>) -> Vec<Option<String>> {
     match col {
         Column::Str { ids, dict } => ids
             .iter()
@@ -151,9 +151,9 @@ fn sym_schema() -> Schema {
     Schema::new([Col::timestamp("ts"), Col::string("sym")]).unwrap()
 }
 
-fn get<'a>(b: &'a Batch, name: &str) -> (&'a Column, Option<&'a Vec<u8>>) {
-    let c = b.columns.iter().find(|c| c.0 == name).unwrap();
-    (&c.2, c.3.as_ref())
+fn get<'a>(b: &'a Batch, name: &str) -> (&'a Column, Option<&'a [u8]>) {
+    let c = b.get(name).unwrap();
+    (c.data(), c.nulls())
 }
 
 /// Small file used by the corruption tests: ts, a string column and an int column, 3 blocks
@@ -415,24 +415,26 @@ fn nullable_and_all_null_string_columns() {
         })
         .collect();
     let mut b = Batch::new(vec![("ts", Column::Int64((0..n as i64).collect()))]).unwrap();
-    b.columns.push((
-        "some".into(),
+    b.push_column(
+        "some",
         Axis::Parent,
         Column::Str {
             ids: some_ids.clone(),
             dict: dict.clone(),
         },
         Some(some_nulls.clone()),
-    ));
-    b.columns.push((
-        "none".into(),
+    )
+    .unwrap();
+    b.push_column(
+        "none",
         Axis::Parent,
         Column::Str {
             ids: vec![-3; n],
             dict: vec![],
         },
         Some(vec![1; n]),
-    ));
+    )
+    .unwrap();
     let mut w = Writer::create_memory(&schema).unwrap();
     w.write_batch(&b).unwrap();
     let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
@@ -465,24 +467,26 @@ fn nullable_and_all_null_string_columns() {
     // an id outside the batch dictionary on a non-null row is rejected
     let mut w = Writer::create_memory(&schema).unwrap();
     let mut bad = Batch::new(vec![("ts", Column::Int64(vec![1, 2]))]).unwrap();
-    bad.columns.push((
-        "some".into(),
+    bad.push_column(
+        "some",
         Axis::Parent,
         Column::Str {
             ids: vec![0, 1],
             dict: vec!["x".into()],
         },
         Some(vec![0, 0]),
-    ));
-    bad.columns.push((
-        "none".into(),
+    )
+    .unwrap();
+    bad.push_column(
+        "none",
         Axis::Parent,
         Column::Str {
             ids: vec![0, 0],
             dict: vec![],
         },
         Some(vec![1, 1]),
-    ));
+    )
+    .unwrap();
     assert_eq!(w.write_batch(&bad).unwrap_err().code(), ffi::AURA_ERR_ARGS);
 }
 
@@ -505,7 +509,7 @@ fn projection_skips_string_column_and_its_dictionary() {
     let proj = f.query().columns(&["ts", "v"]).finish().unwrap();
     assert_eq!(get(&proj, "ts").0, get(&full, "ts").0);
     assert_eq!(get(&proj, "v").0, get(&full, "v").0);
-    assert_eq!(proj.columns.len(), 2);
+    assert_eq!(proj.columns().len(), 2);
     let err = f.query().columns(&["sym"]).finish().unwrap_err();
     assert_eq!(err.code(), ffi::AURA_ERR_CRC);
     assert_eq!(f.str_dict(1).unwrap_err().code(), ffi::AURA_ERR_CRC); // sticky
@@ -724,11 +728,13 @@ fn every_footer_byte_flip_is_rejected_or_harmless() {
                 match read_all(b, verify) {
                     Ok(got) => {
                         assert_eq!(
-                            got.parent_rows, good.parent_rows,
+                            got.parent_rows(),
+                            good.parent_rows(),
                             "byte {pos} mask {mask:#x} verify {verify}"
                         );
                         assert_eq!(
-                            got.columns, good.columns,
+                            got.columns(),
+                            good.columns(),
                             "byte {pos} mask {mask:#x} verify {verify}"
                         );
                         ok += 1;
