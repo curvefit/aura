@@ -220,7 +220,8 @@ impl Schema {
             s
         };
         for c in cols {
-            let cname = CString::new(c.name.as_str()).map_err(|_| Error::custom("invalid column name"))?;
+            let cname =
+                CString::new(c.name.as_str()).map_err(|_| Error::custom("invalid column name"))?;
             let idx = unsafe {
                 ffi::aura_schema_add_slot(
                     &mut raw,
@@ -441,8 +442,14 @@ impl Schema {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Column {
     Int64(Vec<i64>),
-    Fixed64 { values: Vec<i64>, scale: u8 },
-    Float64 { values: Vec<f64>, scale: u8 },
+    Fixed64 {
+        values: Vec<i64>,
+        scale: u8,
+    },
+    Float64 {
+        values: Vec<f64>,
+        scale: u8,
+    },
     Bool(Vec<bool>),
     Bytes16(Vec<[u8; 16]>),
     /// Dictionary-coded strings: row `r` is `dict[ids[r]]`.
@@ -454,7 +461,10 @@ pub enum Column {
     /// - Reading: `dict` is the file's whole dictionary (all batches, first-seen order) and `ids` index it,
     ///   so `ids` usually differ from the ones written. An entry that is not valid UTF-8 (possible in files
     ///   written through the C API) is reported as an error; use [`File::str_dict`] for the raw bytes.
-    Str { ids: Vec<i32>, dict: Vec<String> },
+    Str {
+        ids: Vec<i32>,
+        dict: Vec<String>,
+    },
 }
 
 impl Column {
@@ -850,7 +860,9 @@ impl<'a> StrDict<'a> {
             .enumerate()
             .map(|(i, b)| {
                 std::str::from_utf8(b).map(str::to_owned).map_err(|e| {
-                    Error::custom(format!("string dictionary entry {i} is not valid UTF-8 ({e})"))
+                    Error::custom(format!(
+                        "string dictionary entry {i} is not valid UTF-8 ({e})"
+                    ))
                 })
             })
             .collect()
@@ -916,7 +928,7 @@ impl File {
             return Err(Error::from_code(ffi::AURA_ERR_CORRUPT));
         }
         /* The core guarantees offsets[0] == 0, non-decreasing offsets and offsets[count] bytes behind `bytes`;
-           both buffers live until aura_file_close, i.e. until this File is dropped. */
+        both buffers live until aura_file_close, i.e. until this File is dropped. */
         let offsets = unsafe { std::slice::from_raw_parts(offs, count as usize + 1) };
         let nbytes = offsets[count as usize] as usize;
         let bytes = unsafe { std::slice::from_raw_parts(bytes, nbytes) };
@@ -1395,7 +1407,11 @@ impl<'a> ReadBuilder<'a> {
         let mut columns = Vec::with_capacity(order.len());
         for idx in order {
             let sl = &schema.raw.slots[idx];
-            let axis = if sl.axis == 0 { Axis::Parent } else { Axis::Child };
+            let axis = if sl.axis == 0 {
+                Axis::Parent
+            } else {
+                Axis::Child
+            };
             let mask_ref = if sl.axis == 0 { &p_keep } else { &c_keep };
             let name = schema.slot_name(idx).to_string();
             let col = if let Some(v) = f64_bufs[idx].take() {

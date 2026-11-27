@@ -162,11 +162,16 @@ fn small_file() -> Vec<u8> {
         .unwrap()
         .with_block_size(16);
     let names = ["ESZ6", "NQZ6", "", "BTC\0PERP", "größe"];
-    let rows: Vec<&str> = (0..40).map(|i| names[(i * 7 + i / 3) % names.len()]).collect();
+    let rows: Vec<&str> = (0..40)
+        .map(|i| names[(i * 7 + i / 3) % names.len()])
+        .collect();
     let batch = Batch::new(vec![
         ("ts", Column::Int64((0..40).map(|i| 1000 + i * 3).collect())),
         ("sym", str_col(&rows)),
-        ("v", Column::Int64((0..40).map(|i| (i * i) % 17 - 8).collect())),
+        (
+            "v",
+            Column::Int64((0..40).map(|i| (i * i) % 17 - 8).collect()),
+        ),
     ])
     .unwrap();
     let mut w = Writer::create_memory(&schema).unwrap();
@@ -190,7 +195,13 @@ fn streaming_batches_add_new_strings() {
     let mut expect: Vec<Option<String>> = Vec::new();
     let mut t = 0i64;
     for rows in &batches {
-        let ts: Vec<i64> = rows.iter().map(|_| { t += 5; t }).collect();
+        let ts: Vec<i64> = rows
+            .iter()
+            .map(|_| {
+                t += 5;
+                t
+            })
+            .collect();
         // batch-local dictionary in a different order from the file dictionary
         let mut col = str_col(rows);
         if let Column::Str { ids, dict } = &mut col {
@@ -211,16 +222,33 @@ fn streaming_batches_add_new_strings() {
     assert_eq!(resolve(col, nulls), expect);
     // file dictionary: first-seen order of the (reversed) batch dictionaries across batches
     if let Column::Str { dict, .. } = col {
-        assert_eq!(dict, &["MSFT", "AAPL", "NVDA", "TSLA", "GOOG", "AMZN", "META"]);
+        assert_eq!(
+            dict,
+            &["MSFT", "AAPL", "NVDA", "TSLA", "GOOG", "AMZN", "META"]
+        );
     }
 }
 
 #[test]
 fn nul_empty_and_utf8_strings() {
     let vals = [
-        "", "a", "a\0", "\0", "\0\0", "a\0b", "日本語", "größe", "🎉 emoji", "tab\tnl\n", "a", "", "\u{10FFFF}",
+        "",
+        "a",
+        "a\0",
+        "\0",
+        "\0\0",
+        "a\0b",
+        "日本語",
+        "größe",
+        "🎉 emoji",
+        "tab\tnl\n",
+        "a",
+        "",
+        "\u{10FFFF}",
     ];
-    let rows: Vec<&str> = (0..500).map(|i| vals[(i * 31 + i / 7) % vals.len()]).collect();
+    let rows: Vec<&str> = (0..500)
+        .map(|i| vals[(i * 31 + i / 7) % vals.len()])
+        .collect();
     let b = Batch::new(vec![
         ("ts", Column::Int64((0..500).collect())),
         ("s", str_col(&rows)),
@@ -243,14 +271,27 @@ fn nul_empty_and_utf8_strings() {
 #[test]
 fn three_megabyte_strings() {
     let mut rng = Rng(7);
-    let random: String = (0..3 << 20).map(|_| (b' ' + (rng.next_u64() % 95) as u8) as char).collect();
+    let random: String = (0..3 << 20)
+        .map(|_| (b' ' + (rng.next_u64() % 95) as u8) as char)
+        .collect();
     let repeated = "x".repeat(3 << 20);
     for big in [&random, &repeated] {
         let rows = vec!["small", big.as_str(), "small", big.as_str()];
-        let b = Batch::new(vec![("ts", Column::Int64(vec![1, 2, 3, 4])), ("s", str_col(&rows))]).unwrap();
+        let b = Batch::new(vec![
+            ("ts", Column::Int64(vec![1, 2, 3, 4])),
+            ("s", str_col(&rows)),
+        ])
+        .unwrap();
         let bytes = aura::write_to_vec(&b).unwrap();
         let sec = dict_section(&bytes).len();
-        eprintln!("3 MiB string ({}): dictionary section {sec} bytes", if big == &random { "random printable" } else { "one repeated byte" });
+        eprintln!(
+            "3 MiB string ({}): dictionary section {sec} bytes",
+            if big == &random {
+                "random printable"
+            } else {
+                "one repeated byte"
+            }
+        );
         let got = File::from_bytes(bytes).unwrap().query().finish().unwrap();
         let (col, nulls) = get(&got, "s");
         let exp: Vec<Option<String>> = rows.iter().map(|s| Some(s.to_string())).collect();
@@ -263,7 +304,13 @@ fn one_distinct_value() {
     let n = 200_000usize;
     let b = Batch::new(vec![
         ("ts", Column::Int64((0..n as i64).collect())),
-        ("s", Column::Str { ids: vec![0; n], dict: vec!["ONLY".to_string()] }),
+        (
+            "s",
+            Column::Str {
+                ids: vec![0; n],
+                dict: vec!["ONLY".to_string()],
+            },
+        ),
     ])
     .unwrap();
     let bytes = aura::write_to_vec(&b).unwrap();
@@ -271,7 +318,13 @@ fn one_distinct_value() {
     let f = File::from_bytes(bytes).unwrap();
     assert!(f.num_blocks() >= 3);
     let got = f.query().finish().unwrap();
-    assert_eq!(get(&got, "s").0, &Column::Str { ids: vec![0; n], dict: vec!["ONLY".to_string()] });
+    assert_eq!(
+        get(&got, "s").0,
+        &Column::Str {
+            ids: vec![0; n],
+            dict: vec!["ONLY".to_string()]
+        }
+    );
 }
 
 /// 300k distinct strings streamed in 3 batches (several blocks); returns dictionary bytes per entry
@@ -282,8 +335,17 @@ fn distinct_roundtrip(make: impl Fn(usize) -> String) -> f64 {
     for (k, part) in all.chunks(100_000).enumerate() {
         let row0 = (k * 100_000) as i64;
         let b = Batch::new(vec![
-            ("ts", Column::Int64((row0..row0 + part.len() as i64).collect())),
-            ("sym", Column::Str { ids: (0..part.len() as i32).collect(), dict: part.to_vec() }),
+            (
+                "ts",
+                Column::Int64((row0..row0 + part.len() as i64).collect()),
+            ),
+            (
+                "sym",
+                Column::Str {
+                    ids: (0..part.len() as i32).collect(),
+                    dict: part.to_vec(),
+                },
+            ),
         ])
         .unwrap();
         w.write_batch(&b).unwrap();
@@ -302,7 +364,10 @@ fn distinct_roundtrip(make: impl Fn(usize) -> String) -> f64 {
         _ => unreachable!(),
     }
     let per = sec as f64 / n as f64;
-    eprintln!("{n} distinct: dictionary section {sec} bytes = {per:.3} B/entry (raw {:.2} B/entry)", raw as f64 / n as f64);
+    eprintln!(
+        "{n} distinct: dictionary section {sec} bytes = {per:.3} B/entry (raw {:.2} B/entry)",
+        raw as f64 / n as f64
+    );
     per
 }
 
@@ -332,13 +397,42 @@ fn nullable_and_all_null_string_columns() {
     ])
     .unwrap()
     .with_block_size(300);
-    let dict: Vec<String> = ["red", "green", "", "blue"].iter().map(|s| s.to_string()).collect();
-    let some_nulls: Vec<u8> = (0..n).map(|i| (i % 3 == 0 || (100..140).contains(&i)) as u8).collect();
+    let dict: Vec<String> = ["red", "green", "", "blue"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let some_nulls: Vec<u8> = (0..n)
+        .map(|i| (i % 3 == 0 || (100..140).contains(&i)) as u8)
+        .collect();
     // ids on null rows are ignored, even out of range
-    let some_ids: Vec<i32> = (0..n).map(|i| if some_nulls[i] != 0 { 999 } else { (i % 4) as i32 }).collect();
+    let some_ids: Vec<i32> = (0..n)
+        .map(|i| {
+            if some_nulls[i] != 0 {
+                999
+            } else {
+                (i % 4) as i32
+            }
+        })
+        .collect();
     let mut b = Batch::new(vec![("ts", Column::Int64((0..n as i64).collect()))]).unwrap();
-    b.columns.push(("some".into(), Axis::Parent, Column::Str { ids: some_ids.clone(), dict: dict.clone() }, Some(some_nulls.clone())));
-    b.columns.push(("none".into(), Axis::Parent, Column::Str { ids: vec![-3; n], dict: vec![] }, Some(vec![1; n])));
+    b.columns.push((
+        "some".into(),
+        Axis::Parent,
+        Column::Str {
+            ids: some_ids.clone(),
+            dict: dict.clone(),
+        },
+        Some(some_nulls.clone()),
+    ));
+    b.columns.push((
+        "none".into(),
+        Axis::Parent,
+        Column::Str {
+            ids: vec![-3; n],
+            dict: vec![],
+        },
+        Some(vec![1; n]),
+    ));
     let mut w = Writer::create_memory(&schema).unwrap();
     w.write_batch(&b).unwrap();
     let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
@@ -347,7 +441,13 @@ fn nullable_and_all_null_string_columns() {
     let (col, nulls) = get(&got, "some");
     assert_eq!(nulls.unwrap(), &some_nulls);
     let exp: Vec<Option<String>> = (0..n)
-        .map(|i| if some_nulls[i] != 0 { None } else { Some(dict[i % 4].clone()) })
+        .map(|i| {
+            if some_nulls[i] != 0 {
+                None
+            } else {
+                Some(dict[i % 4].clone())
+            }
+        })
         .collect();
     assert_eq!(resolve(col, nulls), exp);
 
@@ -365,15 +465,35 @@ fn nullable_and_all_null_string_columns() {
     // an id outside the batch dictionary on a non-null row is rejected
     let mut w = Writer::create_memory(&schema).unwrap();
     let mut bad = Batch::new(vec![("ts", Column::Int64(vec![1, 2]))]).unwrap();
-    bad.columns.push(("some".into(), Axis::Parent, Column::Str { ids: vec![0, 1], dict: vec!["x".into()] }, Some(vec![0, 0])));
-    bad.columns.push(("none".into(), Axis::Parent, Column::Str { ids: vec![0, 0], dict: vec![] }, Some(vec![1, 1])));
+    bad.columns.push((
+        "some".into(),
+        Axis::Parent,
+        Column::Str {
+            ids: vec![0, 1],
+            dict: vec!["x".into()],
+        },
+        Some(vec![0, 0]),
+    ));
+    bad.columns.push((
+        "none".into(),
+        Axis::Parent,
+        Column::Str {
+            ids: vec![0, 0],
+            dict: vec![],
+        },
+        Some(vec![1, 1]),
+    ));
     assert_eq!(w.write_batch(&bad).unwrap_err().code(), ffi::AURA_ERR_ARGS);
 }
 
 #[test]
 fn projection_skips_string_column_and_its_dictionary() {
     let bytes = small_file();
-    let full = File::from_bytes(bytes.clone()).unwrap().query().finish().unwrap();
+    let full = File::from_bytes(bytes.clone())
+        .unwrap()
+        .query()
+        .finish()
+        .unwrap();
 
     // Break the dictionary record's own CRC (footer CRC still valid): the file opens, columns that do not
     // need the dictionary read fine, the string column reports the CRC error.
@@ -393,7 +513,10 @@ fn projection_skips_string_column_and_its_dictionary() {
     // the count comes from the record header and needs no decode
     unsafe {
         let mut fp = ptr::null_mut();
-        assert_eq!(ffi::aura_file_open_mem(&mut fp, broken.as_ptr(), broken.len() as i64, 1), 0);
+        assert_eq!(
+            ffi::aura_file_open_mem(&mut fp, broken.as_ptr(), broken.len() as i64, 1),
+            0
+        );
         assert_eq!(ffi::aura_file_str_count(fp, 1), 5);
         assert_eq!(ffi::aura_file_str_count(fp, 0), 0);
         ffi::aura_file_close(fp);
@@ -405,16 +528,23 @@ fn two_string_columns() {
     let n = 5000usize;
     let a: Vec<String> = (0..n).map(|i| format!("acct-{}", i % 377)).collect();
     let c: Vec<String> = (0..n).map(|i| format!("venue/{}", (i * 13) % 11)).collect();
-    let schema = Schema::new([Col::string("acct"), Col::timestamp("ts"), Col::string("venue")])
-        .unwrap()
-        .with_block_size(1024);
+    let schema = Schema::new([
+        Col::string("acct"),
+        Col::timestamp("ts"),
+        Col::string("venue"),
+    ])
+    .unwrap()
+    .with_block_size(1024);
     let mut w = Writer::create_memory(&schema).unwrap();
     for start in (0..n).step_by(1250) {
         let ra: Vec<&str> = a[start..start + 1250].iter().map(|s| s.as_str()).collect();
         let rc: Vec<&str> = c[start..start + 1250].iter().map(|s| s.as_str()).collect();
         let b = Batch::new(vec![
             ("acct", str_col(&ra)),
-            ("ts", Column::Int64((start as i64..(start + 1250) as i64).collect())),
+            (
+                "ts",
+                Column::Int64((start as i64..(start + 1250) as i64).collect()),
+            ),
             ("venue", str_col(&rc)),
         ])
         .unwrap();
@@ -427,8 +557,14 @@ fn two_string_columns() {
     let got = f.query().finish().unwrap();
     let (ca, na) = get(&got, "acct");
     let (cc, nc) = get(&got, "venue");
-    assert_eq!(resolve(ca, na), a.iter().cloned().map(Some).collect::<Vec<_>>());
-    assert_eq!(resolve(cc, nc), c.iter().cloned().map(Some).collect::<Vec<_>>());
+    assert_eq!(
+        resolve(ca, na),
+        a.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        resolve(cc, nc),
+        c.iter().cloned().map(Some).collect::<Vec<_>>()
+    );
     let only_venue = f.query().columns(&["venue"]).finish().unwrap();
     assert_eq!(get(&only_venue, "venue").0, cc);
 }
@@ -436,10 +572,18 @@ fn two_string_columns() {
 #[test]
 fn concurrent_reads_share_one_decode() {
     let n = 120_000usize;
-    let all: Vec<String> = (0..n).map(|i| format!("id-{:x}-{}", i * 2654435761 % 1000003, i % 7)).collect();
+    let all: Vec<String> = (0..n)
+        .map(|i| format!("id-{:x}-{}", i * 2654435761 % 1000003, i % 7))
+        .collect();
     let b = Batch::new(vec![
         ("ts", Column::Int64((0..n as i64).collect())),
-        ("sym", Column::Str { ids: (0..n as i32).rev().collect(), dict: all.clone() }),
+        (
+            "sym",
+            Column::Str {
+                ids: (0..n as i32).rev().collect(),
+                dict: all.clone(),
+            },
+        ),
     ])
     .unwrap();
     let f = File::from_bytes(aura::write_to_vec(&b).unwrap()).unwrap();
@@ -469,7 +613,10 @@ fn concurrent_reads_share_one_decode() {
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    assert!(ptrs.windows(2).all(|w| w[0] == w[1]), "every thread sees the same decoded buffer");
+    assert!(
+        ptrs.windows(2).all(|w| w[0] == w[1]),
+        "every thread sees the same decoded buffer"
+    );
 }
 
 #[test]
@@ -481,28 +628,60 @@ fn non_utf8_dictionary_is_an_error_not_a_panic() {
         let data = [0xffu8, 0xfe, b'o', b'k', 0xc3];
         let offs = [0i64, 2, 4, 5];
         let mut ids = [0i32; 3];
-        assert_eq!(ffi::aura_writer_intern(w, 1, data.as_ptr(), offs.as_ptr(), 3, ids.as_mut_ptr()), 0);
+        assert_eq!(
+            ffi::aura_writer_intern(w, 1, data.as_ptr(), offs.as_ptr(), 3, ids.as_mut_ptr()),
+            0
+        );
         assert_eq!(ids, [0, 1, 2]);
         // same strings again (plus one new) keep their ids
         let data2 = [b'o', b'k', b'n', b'e', b'w', 0xff, 0xfe];
         let offs2 = [0i64, 2, 5, 7];
         let mut ids2 = [0i32; 3];
-        assert_eq!(ffi::aura_writer_intern(w, 1, data2.as_ptr(), offs2.as_ptr(), 3, ids2.as_mut_ptr()), 0);
+        assert_eq!(
+            ffi::aura_writer_intern(w, 1, data2.as_ptr(), offs2.as_ptr(), 3, ids2.as_mut_ptr()),
+            0
+        );
         assert_eq!(ids2, [1, 3, 0]);
         // argument errors: not a string slot, decreasing offsets
-        assert_eq!(ffi::aura_writer_intern(w, 0, data.as_ptr(), offs.as_ptr(), 3, ids.as_mut_ptr()), ffi::AURA_ERR_ARGS);
+        assert_eq!(
+            ffi::aura_writer_intern(w, 0, data.as_ptr(), offs.as_ptr(), 3, ids.as_mut_ptr()),
+            ffi::AURA_ERR_ARGS
+        );
         let bad_offs = [0i64, 3, 2, 5];
-        assert_eq!(ffi::aura_writer_intern(w, 1, data.as_ptr(), bad_offs.as_ptr(), 3, ids.as_mut_ptr()), ffi::AURA_ERR_ARGS);
+        assert_eq!(
+            ffi::aura_writer_intern(w, 1, data.as_ptr(), bad_offs.as_ptr(), 3, ids.as_mut_ptr()),
+            ffi::AURA_ERR_ARGS
+        );
         let ts = [10i64, 20, 30, 40, 50];
         let rid = [0i32, 1, 2, 3, 0];
         let cols = [
-            ffi::AuraColIn { data: ts.as_ptr() as *const _, nulls: ptr::null(), input_is_f64: 0 },
-            ffi::AuraColIn { data: rid.as_ptr() as *const _, nulls: ptr::null(), input_is_f64: 0 },
+            ffi::AuraColIn {
+                data: ts.as_ptr() as *const _,
+                nulls: ptr::null(),
+                input_is_f64: 0,
+            },
+            ffi::AuraColIn {
+                data: rid.as_ptr() as *const _,
+                nulls: ptr::null(),
+                input_is_f64: 0,
+            },
         ];
         let too_big = [0i32, 1, 2, 4, 0];
-        let bad_cols = [cols[0], ffi::AuraColIn { data: too_big.as_ptr() as *const _, ..cols[1] }];
-        assert_eq!(ffi::aura_writer_write_batch(w, 5, 0, ptr::null(), bad_cols.as_ptr()), ffi::AURA_ERR_ARGS);
-        assert_eq!(ffi::aura_writer_write_batch(w, 5, 0, ptr::null(), cols.as_ptr()), 0);
+        let bad_cols = [
+            cols[0],
+            ffi::AuraColIn {
+                data: too_big.as_ptr() as *const _,
+                ..cols[1]
+            },
+        ];
+        assert_eq!(
+            ffi::aura_writer_write_batch(w, 5, 0, ptr::null(), bad_cols.as_ptr()),
+            ffi::AURA_ERR_ARGS
+        );
+        assert_eq!(
+            ffi::aura_writer_write_batch(w, 5, 0, ptr::null(), cols.as_ptr()),
+            0
+        );
         assert_eq!(ffi::aura_writer_finish(w), 0);
         let mut len = 0i64;
         let p = ffi::aura_writer_buf_data(w, &mut len);
@@ -517,7 +696,10 @@ fn non_utf8_dictionary_is_an_error_not_a_panic() {
     let entries: Vec<&[u8]> = d.iter().collect();
     assert_eq!(entries, vec![&[0xff, 0xfe][..], b"ok", &[0xc3][..], b"new"]);
     let ts_only = f.query().columns(&["ts"]).finish().unwrap();
-    assert_eq!(ts_only.column("ts").unwrap().as_i64().unwrap(), &[10, 20, 30, 40, 50]);
+    assert_eq!(
+        ts_only.column("ts").unwrap().as_i64().unwrap(),
+        &[10, 20, 30, 40, 50]
+    );
 }
 
 /* ---------- corruption ---------- */
@@ -541,8 +723,14 @@ fn every_footer_byte_flip_is_rejected_or_harmless() {
                 b[pos] ^= mask;
                 match read_all(b, verify) {
                     Ok(got) => {
-                        assert_eq!(got.parent_rows, good.parent_rows, "byte {pos} mask {mask:#x} verify {verify}");
-                        assert_eq!(got.columns, good.columns, "byte {pos} mask {mask:#x} verify {verify}");
+                        assert_eq!(
+                            got.parent_rows, good.parent_rows,
+                            "byte {pos} mask {mask:#x} verify {verify}"
+                        );
+                        assert_eq!(
+                            got.columns, good.columns,
+                            "byte {pos} mask {mask:#x} verify {verify}"
+                        );
                         ok += 1;
                     }
                     Err(_) => err += 1,
@@ -551,7 +739,10 @@ fn every_footer_byte_flip_is_rejected_or_harmless() {
         }
         eprintln!("footer flips (verify_crc={verify}): {} bytes x 3 masks: {ok} ok-identical, {err} rejected", orig.len() - dict_off);
         if verify {
-            assert_eq!(ok, 0, "with CRC verification every footer flip must be rejected");
+            assert_eq!(
+                ok, 0,
+                "with CRC verification every footer flip must be rejected"
+            );
         }
     }
 }
@@ -560,9 +751,15 @@ fn every_footer_byte_flip_is_rejected_or_harmless() {
 fn hostile_dictionary_records_with_valid_crcs() {
     // Every byte of a real dictionary record mutated, both CRCs recomputed: must decode or fail cleanly.
     for file in [small_file(), {
-        let rows: Vec<String> = (0..300).map(|i| format!("sym{:03}/{}", (i * 37) % 300, i % 3)).collect();
+        let rows: Vec<String> = (0..300)
+            .map(|i| format!("sym{:03}/{}", (i * 37) % 300, i % 3))
+            .collect();
         let r: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
-        let b = Batch::new(vec![("ts", Column::Int64((0..300).collect())), ("s", str_col(&r))]).unwrap();
+        let b = Batch::new(vec![
+            ("ts", Column::Int64((0..300).collect())),
+            ("s", str_col(&r)),
+        ])
+        .unwrap();
         aura::write_to_vec(&b).unwrap()
     }] {
         let sec = dict_section(&file);
@@ -588,7 +785,11 @@ fn hostile_dictionary_records_with_valid_crcs() {
                                 ok += 1;
                             }
                             Err(e) => {
-                                assert!(e.code() == ffi::AURA_ERR_CORRUPT || e.code() == ffi::AURA_ERR_NOMEM, "{e}");
+                                assert!(
+                                    e.code() == ffi::AURA_ERR_CORRUPT
+                                        || e.code() == ffi::AURA_ERR_NOMEM,
+                                    "{e}"
+                                );
                                 err += 1;
                             }
                         }
@@ -597,14 +798,19 @@ fn hostile_dictionary_records_with_valid_crcs() {
                 }
             }
         }
-        eprintln!("hostile record mutations ({} B record): {ok} decoded, {err} rejected", sec.len());
+        eprintln!(
+            "hostile record mutations ({} B record): {ok} decoded, {err} rejected",
+            sec.len()
+        );
     }
 }
 
 fn file_str_slot(file: &[u8]) -> usize {
     let f = File::from_bytes(file.to_vec()).unwrap();
     let s = f.schema();
-    (0..s.num_slots()).find(|&i| s.raw().slots[i].phys_kind == ffi::AURA_KIND_STR).unwrap()
+    (0..s.num_slots())
+        .find(|&i| s.raw().slots[i].phys_kind == ffi::AURA_KIND_STR)
+        .unwrap()
 }
 
 #[test]
@@ -612,7 +818,13 @@ fn handcrafted_hostile_records() {
     // A file with 2 strings "aa", "ab" (ids 0, 1); its dictionary record is swapped for hostile ones.
     let b = Batch::new(vec![
         ("ts", Column::Int64(vec![1, 2, 3])),
-        ("sym", Column::Str { ids: vec![0, 1, 0], dict: vec!["aa".into(), "ab".into()] }),
+        (
+            "sym",
+            Column::Str {
+                ids: vec![0, 1, 0],
+                dict: vec!["aa".into(), "ab".into()],
+            },
+        ),
     ])
     .unwrap();
     let file = aura::write_to_vec(&b).unwrap();
@@ -625,19 +837,41 @@ fn handcrafted_hostile_records() {
         c.extend(bytes);
         c
     };
-    let chunk = |n: u64, pre: Vec<u8>, dlen: Vec<u8>, bytes: Vec<u8>| chunk_m(n, 0, pre, dlen, bytes);
+    let chunk =
+        |n: u64, pre: Vec<u8>, dlen: Vec<u8>, bytes: Vec<u8>| chunk_m(n, 0, pre, dlen, bytes);
     let a = b'a' as i64;
     let expect = vec![Some("aa".into()), Some("ab".into()), Some("aa".into())];
     // A valid hand-built record: "aa" then "ab" = prefix [0,1], len_delta [2,0], raw suffix bytes "aab"
-    let valid = chunk(2, lane_sparse(0, &[(1, 1)]), lane_sparse(2, &[(1, 0)]), lane_sparse(a, &[(2, b'b' as i64)]));
+    let valid = chunk(
+        2,
+        lane_sparse(0, &[(1, 1)]),
+        lane_sparse(2, &[(1, 0)]),
+        lane_sparse(a, &[(2, b'b' as i64)]),
+    );
     let f = File::from_bytes(replace_dict_section(&file, &record(2, 4, &valid))).unwrap();
-    assert_eq!(resolve(get(&f.query().finish().unwrap(), "sym").0, None), expect);
+    assert_eq!(
+        resolve(get(&f.query().finish().unwrap(), "sym").0, None),
+        expect
+    );
     // Same in delta mode: "ab"[1] is coded as 'b' - "aa"[1] = 1
-    let valid_delta = chunk_m(2, 1, lane_sparse(0, &[(1, 1)]), lane_sparse(2, &[(1, 0)]), lane_sparse(a, &[(2, 1)]));
+    let valid_delta = chunk_m(
+        2,
+        1,
+        lane_sparse(0, &[(1, 1)]),
+        lane_sparse(2, &[(1, 0)]),
+        lane_sparse(a, &[(2, 1)]),
+    );
     let f = File::from_bytes(replace_dict_section(&file, &record(2, 4, &valid_delta))).unwrap();
-    assert_eq!(resolve(get(&f.query().finish().unwrap(), "sym").0, None), expect);
+    assert_eq!(
+        resolve(get(&f.query().finish().unwrap(), "sym").0, None),
+        expect
+    );
 
-    let open_err = |rec: Vec<u8>| File::from_bytes(replace_dict_section(&file, &rec)).err().map(|e| e.code());
+    let open_err = |rec: Vec<u8>| {
+        File::from_bytes(replace_dict_section(&file, &rec))
+            .err()
+            .map(|e| e.code())
+    };
     let decode_err = |rec: Vec<u8>| {
         let f = File::from_bytes(replace_dict_section(&file, &rec)).unwrap();
         let e = f.str_dict(1).unwrap_err().code();
@@ -648,26 +882,133 @@ fn handcrafted_hostile_records() {
     let corrupt = Some(ffi::AURA_ERR_CORRUPT);
 
     // first entry of a chunk must have prefix 0
-    assert_eq!(decode_err(record(2, 4, &chunk(2, lane_const(1), lane_const(1), lane_const(a)))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk(2, lane_const(1), lane_const(1), lane_const(a))
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // prefix longer than the previous entry ("aa" then a 5-byte entry sharing 5 bytes)
-    assert_eq!(decode_err(record(2, 7, &chunk(2, lane_sparse(0, &[(1, 5)]), lane_sparse(2, &[(1, 3)]), lane_const(a)))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            7,
+            &chunk(
+                2,
+                lane_sparse(0, &[(1, 5)]),
+                lane_sparse(2, &[(1, 3)]),
+                lane_const(a)
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // prefix longer than the entry itself ("aa" then a 1-byte entry sharing 2 bytes)
-    assert_eq!(decode_err(record(2, 3, &chunk(2, lane_sparse(0, &[(1, 2)]), lane_sparse(2, &[(1, -1)]), lane_const(a)))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            3,
+            &chunk(
+                2,
+                lane_sparse(0, &[(1, 2)]),
+                lane_sparse(2, &[(1, -1)]),
+                lane_const(a)
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // lengths do not add up to total_bytes (too few / too many)
     assert_eq!(decode_err(record(2, 5, &valid)), ffi::AURA_ERR_CORRUPT);
     assert_eq!(decode_err(record(2, 3, &valid)), ffi::AURA_ERR_CORRUPT);
     // negative entry length ("aa" then length 2 - 3)
-    assert_eq!(decode_err(record(2, 4, &chunk(2, lane_const(0), lane_sparse(2, &[(1, -3)]), lane_const(a)))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk(2, lane_const(0), lane_sparse(2, &[(1, -3)]), lane_const(a))
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // huge length delta
-    assert_eq!(decode_err(record(2, 4, &chunk(2, lane_const(0), lane_sparse(2, &[(1, i64::MAX)]), lane_const(a)))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk(
+                2,
+                lane_const(0),
+                lane_sparse(2, &[(1, i64::MAX)]),
+                lane_const(a)
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // byte value outside 0..=255, raw and after adding the delta-mode prediction ('a' + 200)
-    assert_eq!(decode_err(record(2, 4, &chunk(2, lane_sparse(0, &[(1, 1)]), lane_sparse(2, &[(1, 0)]), lane_const(300)))), ffi::AURA_ERR_CORRUPT);
-    assert_eq!(decode_err(record(2, 4, &chunk_m(2, 1, lane_sparse(0, &[(1, 1)]), lane_sparse(2, &[(1, 0)]), lane_sparse(a, &[(2, 200)])))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk(
+                2,
+                lane_sparse(0, &[(1, 1)]),
+                lane_sparse(2, &[(1, 0)]),
+                lane_const(300)
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk_m(
+                2,
+                1,
+                lane_sparse(0, &[(1, 1)]),
+                lane_sparse(2, &[(1, 0)]),
+                lane_sparse(a, &[(2, 200)])
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // unknown byte mode
-    assert_eq!(decode_err(record(2, 4, &chunk_m(2, 2, lane_sparse(0, &[(1, 1)]), lane_sparse(2, &[(1, 0)]), lane_sparse(a, &[(2, 1)])))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk_m(
+                2,
+                2,
+                lane_sparse(0, &[(1, 1)]),
+                lane_sparse(2, &[(1, 0)]),
+                lane_sparse(a, &[(2, 1)])
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // chunk with 0 entries, chunk with more entries than remain
-    assert_eq!(decode_err(record(2, 4, &chunk(0, lane_empty(), lane_empty(), lane_empty()))), ffi::AURA_ERR_CORRUPT);
-    assert_eq!(decode_err(record(2, 6, &chunk(3, lane_const(0), lane_sparse(2, &[(1, 0), (2, 0)]), lane_const(a)))), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        decode_err(record(
+            2,
+            4,
+            &chunk(0, lane_empty(), lane_empty(), lane_empty())
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
+    assert_eq!(
+        decode_err(record(
+            2,
+            6,
+            &chunk(
+                3,
+                lane_const(0),
+                lane_sparse(2, &[(1, 0), (2, 0)]),
+                lane_const(a)
+            )
+        )),
+        ffi::AURA_ERR_CORRUPT
+    );
     // trailing bytes after the last chunk
     let mut trailing = valid.clone();
     trailing.push(0);
@@ -687,6 +1028,9 @@ fn handcrafted_hostile_records() {
     let one = chunk(1, lane_const(0), lane_const(2), lane_const(a)); // "aa"
     let f = File::from_bytes(replace_dict_section(&file, &record(1, 2, &one))).unwrap();
     assert_eq!(f.str_dict(1).unwrap().len(), 1);
-    assert_eq!(f.query().finish().unwrap_err().code(), ffi::AURA_ERR_CORRUPT);
+    assert_eq!(
+        f.query().finish().unwrap_err().code(),
+        ffi::AURA_ERR_CORRUPT
+    );
     assert!(f.query().columns(&["ts"]).finish().is_ok());
 }

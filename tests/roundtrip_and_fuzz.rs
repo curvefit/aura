@@ -1,5 +1,5 @@
+use aura::{read, scan, write_to_vec, Axis, Batch, Col, Column, File, Profile, Schema, Writer};
 use std::collections::BTreeMap;
-use aura::{Axis, Batch, Col, Column, File, Profile, Schema, Writer, read, scan, write_to_vec};
 
 struct Rng(u64);
 impl Rng {
@@ -28,14 +28,22 @@ fn test_flat_presets_and_dirty_candles() {
     let mut qty = Vec::with_capacity(n);
     let mut uuids = Vec::with_capacity(n);
     let mut str_ids = Vec::with_capacity(n);
-    let dict = vec!["ESZ6".to_string(), "NQZ6".to_string(), "BTC-PERP".to_string()];
+    let dict = vec![
+        "ESZ6".to_string(),
+        "NQZ6".to_string(),
+        "BTC-PERP".to_string(),
+    ];
 
     let mut t = 1_700_000_000_000i64;
     let mut p = 585_000i64;
     for i in 0..n {
         t += rng.range_i64(0, 12);
         let s = (rng.next_u64() & 1) != 0;
-        p += if s { -25 * rng.range_i64(0, 3) } else { 25 * rng.range_i64(0, 3) };
+        p += if s {
+            -25 * rng.range_i64(0, 3)
+        } else {
+            25 * rng.range_i64(0, 3)
+        };
         let q = rng.range_i64(1, 200);
         ts.push(t);
         side.push(s);
@@ -65,10 +73,28 @@ fn test_flat_presets_and_dirty_candles() {
     let mut batch = Batch::new(vec![
         ("ts", Column::Int64(ts.clone())),
         ("side", Column::Bool(side.clone())),
-        ("price", Column::Fixed64 { values: px.clone(), scale: 2 }),
-        ("qty", Column::Fixed64 { values: qty.clone(), scale: 0 }),
+        (
+            "price",
+            Column::Fixed64 {
+                values: px.clone(),
+                scale: 2,
+            },
+        ),
+        (
+            "qty",
+            Column::Fixed64 {
+                values: qty.clone(),
+                scale: 0,
+            },
+        ),
         ("trade_id", Column::Bytes16(uuids.clone())),
-        ("symbol", Column::Str { ids: str_ids.clone(), dict: dict.clone() }),
+        (
+            "symbol",
+            Column::Str {
+                ids: str_ids.clone(),
+                dict: dict.clone(),
+            },
+        ),
     ])
     .unwrap();
     batch.columns.push((
@@ -87,8 +113,14 @@ fn test_flat_presets_and_dirty_candles() {
     assert_eq!(got.column("side").unwrap().as_bool().unwrap(), &side[..]);
     assert_eq!(got.column("price").unwrap().as_i64().unwrap(), &px[..]);
     assert_eq!(got.column("qty").unwrap().as_i64().unwrap(), &qty[..]);
-    assert_eq!(got.column("trade_id").unwrap().as_bytes16().unwrap(), &uuids[..]);
-    assert_eq!(got.column("symbol").unwrap(), &Column::Str { ids: str_ids, dict });
+    assert_eq!(
+        got.column("trade_id").unwrap().as_bytes16().unwrap(),
+        &uuids[..]
+    );
+    assert_eq!(
+        got.column("symbol").unwrap(),
+        &Column::Str { ids: str_ids, dict }
+    );
 
     let (_, _, ref opt_col, ref got_nulls) = got.columns[6];
     let got_nulls = got_nulls.as_ref().unwrap();
@@ -103,7 +135,12 @@ fn test_flat_presets_and_dirty_candles() {
     // Column projection & timestamp range slice
     let t_lo = ts[1000];
     let t_hi = ts[2500];
-    let proj = f.query().columns(&["price", "ts"]).range(t_lo..=t_hi).finish().unwrap();
+    let proj = f
+        .query()
+        .columns(&["price", "ts"])
+        .range(t_lo..=t_hi)
+        .finish()
+        .unwrap();
     let exp_indices: Vec<usize> = (0..n).filter(|&i| ts[i] >= t_lo && ts[i] <= t_hi).collect();
     assert_eq!(proj.parent_rows, exp_indices.len());
     let proj_px = proj.column("price").unwrap().as_i64().unwrap();
@@ -132,7 +169,10 @@ fn test_flat_presets_and_dirty_candles() {
         let (h, l) = if i % 29 == 0 {
             (o.min(c) - 50, o.max(c) + 50)
         } else {
-            (o.max(c) + rng.range_i64(0, 150), o.min(c) - rng.range_i64(0, 150))
+            (
+                o.max(c) + rng.range_i64(0, 150),
+                o.min(c) - rng.range_i64(0, 150),
+            )
         };
         open.push(o);
         close.push(c);
@@ -142,11 +182,41 @@ fn test_flat_presets_and_dirty_candles() {
     }
     let cbatch = Batch::new(vec![
         ("ts", Column::Int64(cts.clone())),
-        ("open", Column::Fixed64 { values: open.clone(), scale: 2 }),
-        ("close", Column::Fixed64 { values: close.clone(), scale: 2 }),
-        ("high", Column::Fixed64 { values: high.clone(), scale: 2 }),
-        ("low", Column::Fixed64 { values: low.clone(), scale: 2 }),
-        ("volume", Column::Fixed64 { values: vol.clone(), scale: 4 }),
+        (
+            "open",
+            Column::Fixed64 {
+                values: open.clone(),
+                scale: 2,
+            },
+        ),
+        (
+            "close",
+            Column::Fixed64 {
+                values: close.clone(),
+                scale: 2,
+            },
+        ),
+        (
+            "high",
+            Column::Fixed64 {
+                values: high.clone(),
+                scale: 2,
+            },
+        ),
+        (
+            "low",
+            Column::Fixed64 {
+                values: low.clone(),
+                scale: 2,
+            },
+        ),
+        (
+            "volume",
+            Column::Fixed64 {
+                values: vol.clone(),
+                scale: 4,
+            },
+        ),
     ])
     .unwrap();
     let mut cw = Writer::create_memory(&candle_schema).unwrap();
@@ -178,7 +248,9 @@ fn test_boundary_block_sizes_and_i64_wrapping() {
         ];
         let v_ext: Vec<i64> = (0..n).map(|i| extremes[i % extremes.len()]).collect();
         let v_const: Vec<i64> = vec![42; n];
-        let v_sparse: Vec<i64> = (0..n).map(|i| if i % 120 == 7 { 9999 } else { 0 }).collect();
+        let v_sparse: Vec<i64> = (0..n)
+            .map(|i| if i % 120 == 7 { 9999 } else { 0 })
+            .collect();
         let v_bool: Vec<bool> = (0..n).map(|i| (i * 7) % 5 == 0).collect();
 
         let schema = Schema::new([
@@ -205,9 +277,18 @@ fn test_boundary_block_sizes_and_i64_wrapping() {
         assert_eq!(f.parent_rows(), n);
         let got = f.query().threads(4).finish().unwrap();
         assert_eq!(got.column("ts").unwrap().as_i64().unwrap(), &v_ext[..]);
-        assert_eq!(got.column("const_col").unwrap().as_i64().unwrap(), &v_const[..]);
-        assert_eq!(got.column("sparse_col").unwrap().as_i64().unwrap(), &v_sparse[..]);
-        assert_eq!(got.column("flag_col").unwrap().as_bool().unwrap(), &v_bool[..]);
+        assert_eq!(
+            got.column("const_col").unwrap().as_i64().unwrap(),
+            &v_const[..]
+        );
+        assert_eq!(
+            got.column("sparse_col").unwrap().as_i64().unwrap(),
+            &v_sparse[..]
+        );
+        assert_eq!(
+            got.column("flag_col").unwrap().as_bool().unwrap(),
+            &v_bool[..]
+        );
     }
 }
 
@@ -259,14 +340,22 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
             ask_cnts.push(na as i64);
             for d in 0..nb {
                 // Include a >300 tick deep tail level to exercise air-pocket fallback!
-                let p = if d == nb - 1 { mid - 400 } else { mid - 1 - (d as i64) * 2 };
+                let p = if d == nb - 1 {
+                    mid - 400
+                } else {
+                    mid - 1 - (d as i64) * 2
+                };
                 let q = rng.range_i64(10, 500);
                 px_vec.push(p);
                 qty_vec.push(q);
                 ref_bids.insert(p, q);
             }
             for d in 0..na {
-                let p = if d == na - 1 { mid + 400 } else { mid + 1 + (d as i64) * 2 };
+                let p = if d == na - 1 {
+                    mid + 400
+                } else {
+                    mid + 1 + (d as i64) * 2
+                };
                 let q = rng.range_i64(10, 500);
                 px_vec.push(p);
                 qty_vec.push(q);
@@ -381,8 +470,20 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
             ("asks", 1, ask_cnts.clone()),
         ],
         vec![
-            ("price", Column::Fixed64 { values: px_vec.clone(), scale: 2 }),
-            ("qty", Column::Fixed64 { values: qty_vec.clone(), scale: 0 }),
+            (
+                "price",
+                Column::Fixed64 {
+                    values: px_vec.clone(),
+                    scale: 2,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: qty_vec.clone(),
+                    scale: 0,
+                },
+            ),
         ],
     )
     .unwrap();
@@ -402,7 +503,10 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
     assert_eq!(got.parent_rows, m_rows);
     assert_eq!(got.child_rows, px_vec.len());
     assert_eq!(got.column("ts").unwrap().as_i64().unwrap(), &ts_vec[..]);
-    assert_eq!(got.column("is_snapshot").unwrap().as_bool().unwrap(), &snap_vec[..]);
+    assert_eq!(
+        got.column("is_snapshot").unwrap().as_bool().unwrap(),
+        &snap_vec[..]
+    );
     assert_eq!(got.column("price").unwrap().as_i64().unwrap(), &px_vec[..]);
     assert_eq!(got.column("qty").unwrap().as_i64().unwrap(), &qty_vec[..]);
     assert_eq!(got.groups[0].2, bid_cnts);
@@ -413,24 +517,48 @@ fn test_orderbook_seeded_blocks_and_depth_k_against_btreemap() {
     assert_eq!(d10.rows, m_rows);
     for i in 0..(m_rows * 10) {
         if exp_top10_bp[i].is_nan() {
-            assert!(d10.bid_px[i].is_nan(), "idx {i}: expected NaN bid_px, got {}", d10.bid_px[i]);
+            assert!(
+                d10.bid_px[i].is_nan(),
+                "idx {i}: expected NaN bid_px, got {}",
+                d10.bid_px[i]
+            );
         } else {
-            assert!((d10.bid_px[i] - exp_top10_bp[i]).abs() < 1e-9, "idx {i} bid_px mismatch");
+            assert!(
+                (d10.bid_px[i] - exp_top10_bp[i]).abs() < 1e-9,
+                "idx {i} bid_px mismatch"
+            );
         }
-        assert!((d10.bid_qty[i] - exp_top10_bq[i]).abs() < 1e-9, "idx {i} bid_qty mismatch");
+        assert!(
+            (d10.bid_qty[i] - exp_top10_bq[i]).abs() < 1e-9,
+            "idx {i} bid_qty mismatch"
+        );
 
         if exp_top10_ap[i].is_nan() {
-            assert!(d10.ask_px[i].is_nan(), "idx {i}: expected NaN ask_px, got {}", d10.ask_px[i]);
+            assert!(
+                d10.ask_px[i].is_nan(),
+                "idx {i}: expected NaN ask_px, got {}",
+                d10.ask_px[i]
+            );
         } else {
-            assert!((d10.ask_px[i] - exp_top10_ap[i]).abs() < 1e-9, "idx {i} ask_px mismatch");
+            assert!(
+                (d10.ask_px[i] - exp_top10_ap[i]).abs() < 1e-9,
+                "idx {i} ask_px mismatch"
+            );
         }
-        assert!((d10.ask_qty[i] - exp_top10_aq[i]).abs() < 1e-9, "idx {i} ask_qty mismatch");
+        assert!(
+            (d10.ask_qty[i] - exp_top10_aq[i]).abs() < 1e-9,
+            "idx {i} ask_qty mismatch"
+        );
     }
 
     // 3. Mid-day random seek into block 4..7 without reading blocks 0..3!
     let t_start = ts_vec[220];
     let t_end = ts_vec[360];
-    let mid_d10 = read(&path).range(t_start..=t_end).threads(2).depth(10).unwrap();
+    let mid_d10 = read(&path)
+        .range(t_start..=t_end)
+        .threads(2)
+        .depth(10)
+        .unwrap();
     assert_eq!(mid_d10.rows, 360 - 220 + 1);
     for m in 220..=360 {
         let local_m = m - 220;
@@ -477,8 +605,15 @@ fn test_corrupt_and_crc_tamper_rejection() {
     ])
     .unwrap();
     let dec_bytes = write_to_vec(&dec_batch).unwrap();
-    let dec_got = File::from_bytes(dec_bytes).unwrap().query().finish().unwrap();
-    assert_eq!(dec_got.column("big_qty").unwrap().as_i64().unwrap(), &big_dec[..]);
+    let dec_got = File::from_bytes(dec_bytes)
+        .unwrap()
+        .query()
+        .finish()
+        .unwrap();
+    assert_eq!(
+        dec_got.column("big_qty").unwrap().as_i64().unwrap(),
+        &big_dec[..]
+    );
 
     let batch = Batch::new(vec![
         ("ts", Column::Int64((0..300).map(|x| x * 10).collect())),
@@ -542,7 +677,9 @@ fn test_adversarial_random_schema_fuzz() {
                 }
                 1 => {
                     let scale = rng.range_i64(1, 6) as u8;
-                    let v: Vec<i64> = (0..nrows).map(|_| rng.range_i64(-1_000_000, 1_000_000)).collect();
+                    let v: Vec<i64> = (0..nrows)
+                        .map(|_| rng.range_i64(-1_000_000, 1_000_000))
+                        .collect();
                     cols.push((name, Column::Fixed64 { values: v, scale }));
                 }
                 2 => {
@@ -555,7 +692,13 @@ fn test_adversarial_random_schema_fuzz() {
                             }
                         })
                         .collect();
-                    cols.push((name, Column::Float64 { values: v, scale: 255 }));
+                    cols.push((
+                        name,
+                        Column::Float64 {
+                            values: v,
+                            scale: 255,
+                        },
+                    ));
                 }
                 3 => {
                     let v: Vec<bool> = (0..nrows).map(|_| (rng.next_u64() & 3) == 0).collect();
@@ -576,7 +719,11 @@ fn test_adversarial_random_schema_fuzz() {
         }
 
         let batch = Batch::new(cols.clone()).unwrap();
-        let schema = batch.infer_schema().unwrap().with_block_size(blk_sz).with_profile(profile);
+        let schema = batch
+            .infer_schema()
+            .unwrap()
+            .with_block_size(blk_sz)
+            .with_profile(profile);
         let mut w = Writer::create_memory(&schema).unwrap();
         w.write_batch(&batch).unwrap();
         let bytes = w.finish_into_vec().unwrap();

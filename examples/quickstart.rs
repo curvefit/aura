@@ -1,4 +1,4 @@
-use aura::{Batch, Column, Schema, Writer, read, scan, write};
+use aura::{read, scan, write, Batch, Column, Schema, Writer};
 
 fn main() -> aura::Result<()> {
     let n = 100_000usize;
@@ -22,14 +22,29 @@ fn main() -> aura::Result<()> {
     let batch = Batch::new(vec![
         ("ts", Column::Int64(ts)),
         ("side", Column::Bool(side)),
-        ("price", Column::Fixed64 { values: price, scale: 2 }),
-        ("qty", Column::Fixed64 { values: qty, scale: 1 }),
+        (
+            "price",
+            Column::Fixed64 {
+                values: price,
+                scale: 2,
+            },
+        ),
+        (
+            "qty",
+            Column::Fixed64 {
+                values: qty,
+                scale: 1,
+            },
+        ),
     ])?;
 
     let path = std::env::temp_dir().join("aura_quickstart.aura");
     write(&path, &batch)?;
 
-    let projected = read(&path).columns(&["ts", "price"]).floats(true).finish()?;
+    let projected = read(&path)
+        .columns(&["ts", "price"])
+        .floats(true)
+        .finish()?;
     println!(
         "Wrote & read {} rows ({} bytes on disk)",
         projected.parent_rows,
@@ -51,13 +66,22 @@ fn main() -> aura::Result<()> {
             ("ts", Column::Int64(vec![1000, 1005])),
             ("is_snapshot", Column::Bool(vec![true, false])),
         ],
+        vec![("bids", -1, vec![2, 1]), ("asks", 1, vec![2, 1])],
         vec![
-            ("bids", -1, vec![2, 1]),
-            ("asks", 1, vec![2, 1]),
-        ],
-        vec![
-            ("price", Column::Fixed64 { values: vec![10_000, 9_995, 10_005, 10_010, 10_000, 10_005], scale: 2 }),
-            ("qty", Column::Fixed64 { values: vec![50, 30, 40, 60, 0, 25], scale: 0 }),
+            (
+                "price",
+                Column::Fixed64 {
+                    values: vec![10_000, 9_995, 10_005, 10_010, 10_000, 10_005],
+                    scale: 2,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: vec![50, 30, 40, 60, 0, 25],
+                    scale: 0,
+                },
+            ),
         ],
     )?;
     w.write_batch(&book_batch)?;

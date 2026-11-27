@@ -70,20 +70,35 @@ fn main() {
             let pr = file.parent_rows();
             let cr = file.child_rows();
             println!("File:        {path}");
-            println!("Size:        {} bytes ({:.3} MB)", meta.len(), meta.len() as f64 / 1e6);
+            println!(
+                "Size:        {} bytes ({:.3} MB)",
+                meta.len(),
+                meta.len() as f64 / 1e6
+            );
             println!(
                 "Rows:        {} parent{}{}",
                 pr,
-                if cr > 0 { format!(", {cr} child") } else { String::new() },
+                if cr > 0 {
+                    format!(", {cr} child")
+                } else {
+                    String::new()
+                },
                 if pr > 0 {
                     format!(" ({:.3} B/parent row)", meta.len() as f64 / pr as f64)
                 } else {
                     String::new()
                 }
             );
-            println!("Blocks:      {} (target {})", file.num_blocks(), raw.block_target);
+            println!(
+                "Blocks:      {} (target {})",
+                file.num_blocks(),
+                raw.block_target
+            );
             println!("\nSlots ({}):", schema.num_slots());
-            println!("  {:>2}  {:<18} {:<6} {:<8} {:>5}  {:<12} {:<12} {:<10}", "#", "name", "axis", "kind", "scale", "predictor", "refs", "context");
+            println!(
+                "  {:>2}  {:<18} {:<6} {:<8} {:>5}  {:<12} {:<12} {:<10}",
+                "#", "name", "axis", "kind", "scale", "predictor", "refs", "context"
+            );
             for i in 0..schema.num_slots() {
                 let sl = &raw.slots[i];
                 let refs = match (sl.ref_a, sl.ref_b) {
@@ -106,7 +121,10 @@ fn main() {
         }
         "verify" => {
             let t0 = Instant::now();
-            let batch = aura::read(path).verify_crc(true).finish().expect("verification failed");
+            let batch = aura::read(path)
+                .verify_crc(true)
+                .finish()
+                .expect("verification failed");
             println!(
                 "OK: verified {} parent rows, {} child rows in {:.2} ms",
                 batch.parent_rows,
@@ -121,11 +139,21 @@ fn main() {
             let reps = if pr > 10_000_000 { 5 } else { 20 };
 
             /* Warmup */
-            let _ = f.query().threads(threads).verify_crc(false).finish().unwrap();
+            let _ = f
+                .query()
+                .threads(threads)
+                .verify_crc(false)
+                .finish()
+                .unwrap();
             let mut best_mat = f64::MAX;
             for _ in 0..reps {
                 let t0 = Instant::now();
-                let b = f.query().threads(threads).verify_crc(false).finish().unwrap();
+                let b = f
+                    .query()
+                    .threads(threads)
+                    .verify_crc(false)
+                    .finish()
+                    .unwrap();
                 std::hint::black_box(b.parent_rows);
                 best_mat = best_mat.min(t0.elapsed().as_secs_f64());
             }
