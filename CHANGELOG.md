@@ -14,6 +14,11 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   against the next level already resting in the book, which makes repeated snapshots of the same levels
   almost free.
 - Lead prices are reset at every block, so a block never depends on the one before it.
+- New predictors `KEY_STEP` (12), `KEY_STATE` (13) and `DELTA_DIFF` (14). The keyed ones predict a value
+  from the last row of the same key (any column: a symbol, an id) within the block, so a table that
+  interleaves hundreds of instruments is coded per instrument; `DELTA_DIFF` predicts a column's step from
+  another column's step (a receive time from the exchange time it follows). NYSE quotes 34.4 MB -> 20.9 MB,
+  NYSE trades 4.47 MB -> 3.12 MB, the 26 sample files 69.97 MB -> 54.19 MB, all exact.
 - Every predictor that combines reference columns (`DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`,
   `PRODUCT`) carries a per-block decimal shift: references are moved into the column's units by a power
   of ten first. Notionals stored as integer ticks (`quote_qty = price * qty / 10^k`), timestamps in

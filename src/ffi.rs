@@ -36,6 +36,9 @@ pub const AURA_OP_CLAMP_LO: u8 = 8;
 pub const AURA_OP_PRODUCT: u8 = 9;
 pub const AURA_OP_LADDER: u8 = 10;
 pub const AURA_OP_STATE: u8 = 11;
+pub const AURA_OP_KEY_STEP: u8 = 12;
+pub const AURA_OP_KEY_STATE: u8 = 13;
+pub const AURA_OP_DELTA_DIFF: u8 = 14;
 pub const AURA_OP_AUTO: u8 = 255;
 
 pub const AURA_CTX_NONE: u8 = 0;

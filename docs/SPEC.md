@@ -164,7 +164,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `axis` | `u8` | `0` parent, `1` child |
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
 | `slot_flags` | `u8` | 5.3 |
-| `pred_op` | `u8` | Predictor, `0 ..= 11` (5.1) |
+| `pred_op` | `u8` | Predictor, `0 ..= 14` (5.1) |
 | `ref_a` | `u8` | Reference slot A, or `0xFF` |
 | `ref_b` | `u8` | Reference slot B, or `0xFF` |
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
@@ -181,7 +181,7 @@ header. The reader checks the same rules on the header it parsed and refuses the
 not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES16`.
 
 1. `1 <= num_slots <= 255`, `num_groups <= 8`.
-2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 11` or
+2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 14` or
    `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x3F`.
 3. `ref_a`, `ref_b`, `ctx_slot` and `cond_slot` are each `0xFF` or less than `i`. A slot only refers to
    earlier slots, so slots can be decoded in index order.
@@ -190,7 +190,8 @@ not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES
 6. `key_mode <= 2`. The writer also requires `profile <= 2`. `1 <= block_target <= 2^24`.
 7. At most one slot has `SNAP_CLEAR`. That slot is on the parent axis, has kind `BOOL` or `INT64`, and
    comes before the first child slot.
-8. `REF_OK(ref_a)` for `SIGNED_STEP`, `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` and `STATE`.
+8. `REF_OK(ref_a)` for `SIGNED_STEP`, `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT`, `STATE`,
+   `KEY_STEP`, `KEY_STATE` and `DELTA_DIFF`.
    `REF_OK(ref_b)` for `CLAMP_HI`, `CLAMP_LO` and `PRODUCT`.
 9. `LADDER` and `STATE` slots are on the child axis, and `num_groups >= 1`.
 10. A `BYTES16` slot has `pred_op` `RAW` (or AUTO before planning).
@@ -324,13 +325,13 @@ it is used by `LADDER` (7.5).
 
 | `pred_op` | Seed bytes |
 |---|---|
-| `STEP`, `SIGNED_STEP`, `DIFF_PREV` | `sv x[0]` |
+| `STEP`, `SIGNED_STEP`, `DIFF_PREV`, `DELTA_DIFF` | `sv x[0]` |
 | `FLIP` | `u8 x[0]` (0 or 1) |
 | `GRID` | `sv x[0]`, then `sv x[1]` if `n(i) >= 2` |
 | others | none |
 
-After them, a slot whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO` or `PRODUCT` stores
-`sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1).
+After them, a slot whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` or
+`DELTA_DIFF` stores `sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1).
 
 `x[k]` is the stored value of row `k` of the slot inside the block, after null filling (4.4).
 
@@ -351,7 +352,8 @@ the length prefixes.
 How nulls are stored depends on the predictor (`slot_null_lane`):
 
 - `NULLABLE` and `pred_op` one of `STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF_PREV`, `CLAMP_HI`,
-  `CLAMP_LO`, `PRODUCT` (and not `OMIT_WHEN_ZERO`): a separate *null lane* of `n` items, each 0 (valid) or
+  `CLAMP_LO`, `PRODUCT`, `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF` (and not `OMIT_WHEN_ZERO`): a separate
+  *null lane* of `n` items, each 0 (valid) or
   1 (null), comes right before the value lane. It has no contexts.
 - `RAW` and `DIFF` (not `OMIT_WHEN_ZERO`): nulls are in-band. The value lane is coded with one special
   code (6.1); a row with special code 1 is null. The reference reader accepts the special code in any
@@ -466,9 +468,30 @@ and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals
 | 9 | `PRODUCT` | `n` | `r[k] = x[k] - prod(a[k], b[k])` | `x[k] = prod(a[k], b[k]) + r[k]` |
 | 10 | `LADDER` | `n` | section 7.5 | section 7.5 |
 | 11 | `STATE` | `n` | section 7.3 | section 7.3 |
+| 12 | `KEY_STEP` | `n` | `r[k] = x[k] - last(a[k])` | `x[k] = last(a[k]) + r[k]` |
+| 13 | `KEY_STATE` | `n` | per key, as `STATE` (below) | per key, as `STATE` (below) |
+| 14 | `DELTA_DIFF` | `n-1` | `r[k-1] = (x[k] - x[k-1]) - (S(a[k]) - S(a[k-1]))`, `k >= 1` | `x[0]` = seed; `x[k] = x[k-1] + S(a[k]) - S(a[k-1]) + r[k-1]` |
 
 Item counts are never negative: `n-1` and `n-2` mean `max(n-1, 0)` and `max(n-2, 0)`. `max` and `min`
 compare signed `int64` values. Seeded predictors restart at every block from the seeds of 4.3.
+
+**Keyed predictors.** `KEY_STEP` and `KEY_STATE` treat `ref_a` as a key: rows that share a key form one
+series, so a table that interleaves many instruments is predicted from each instrument's own last row
+rather than from the previous row of the table. Within a block, in row order, each key `a[k]` keeps `curr`
+(its last value) and `prev` (the one before). The first time a key occurs in the block its `curr` is the
+previous row's value `x[k-1]` (0 on row 0) and its `prev` is 0; nothing is carried between blocks. Keys are
+compared as 64-bit values, so any column can be one (a string column's ids, an integer, a flag).
+
+- `KEY_STEP`: `last(a[k])` is that key's `curr`; after the row, `curr = x[k]`.
+- `KEY_STATE`: the lane has three special codes with the meanings of 7.3: code 1 (wipe) means
+  `x[k] = 0`, then `prev = curr`, `curr = 0`; code 3 (same) means `x[k] = curr`; code 2 (undo) means
+  `x[k] = prev`, then `prev = curr`, `curr = x[k]`; a normal item `r` means `x[k] = curr + r`, then
+  `prev = curr`, `curr = x[k]`. The writer uses wipe for every value 0, same for a value equal to `curr`,
+  undo for a non-zero `prev` equal to the value, and a delta otherwise.
+
+`DELTA_DIFF` predicts the step of `x` from the step of `ref_a`: a receive time from the exchange time it
+follows, so the residual is the change in latency rather than the latency itself. It carries the reference
+shift below.
 
 **Reference shift.** Related columns are often related up to a power of ten: a notional is price times size
 at whatever tick sizes the source used, one timestamp is in milliseconds and another in microseconds. Each
@@ -501,7 +524,7 @@ statistics per class (6.6). Contexts depend only on values the reader has alread
 always be rebuilt before the lane is decoded.
 
 The context of lane item `j` is computed from row `idx = j + seeded`, where `seeded` is 1 for `STEP`,
-`SIGNED_STEP`, `FLIP` and `DIFF_PREV`, 2 for `GRID` and 0 otherwise. `c[k]` is the stored value of
+`SIGNED_STEP`, `FLIP`, `DIFF_PREV` and `DELTA_DIFF`, 2 for `GRID` and 0 otherwise. `c[k]` is the stored value of
 `ctx_slot` at row `k` (after null filling). `build_slot_ctx` defines the modes:
 
 | Code | Name | Classes | Context of item `j` |
@@ -554,12 +577,14 @@ concrete values and a reader never plans anything. Planning may also set `ref_a`
 
 The reference planner (`plan_slot_unified`) gives every column the same candidates and the same rule,
 whatever the column is called: its own history (`RAW`, `STEP`, `GRID`; `FLIP` for booleans), every earlier
-column on its axis as a reference (`DIFF`, `DIFF_PREV`, and `SIGNED_STEP` against a column holding only 0
-and 1), `CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
+column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNED_STEP` against a column
+holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
+with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, and `KEY_STATE` for the two
+best keys), `CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
 earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
 order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
-and the six best others, and a candidate replaces the current choice only when it is at least 1% smaller,
-simpler predictors first. Contexts are then searched the same way: every mode against every earlier
+and the six best others whose estimate is within 15% of the best, and a candidate replaces the current
+choice only when it is at least 1% smaller, simpler predictors first. Contexts are then searched the same way: every mode against every earlier
 column, ranked by the estimate per context class, the six best priced by the coder. Column names are
 used only to pick the time slot when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of

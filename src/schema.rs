@@ -343,6 +343,9 @@ pub(crate) fn op_name(op: u8) -> &'static str {
         ffi::AURA_OP_PRODUCT => "product",
         ffi::AURA_OP_LADDER => "ladder",
         ffi::AURA_OP_STATE => "state",
+        ffi::AURA_OP_KEY_STEP => "key_step",
+        ffi::AURA_OP_KEY_STATE => "key_state",
+        ffi::AURA_OP_DELTA_DIFF => "delta_diff",
         ffi::AURA_OP_AUTO => "auto",
         _ => "unknown",
     }

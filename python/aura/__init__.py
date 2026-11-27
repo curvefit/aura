@@ -105,7 +105,8 @@ _PROFILES = {"fast": AURA_PROFILE_FAST, "default": AURA_PROFILE_DEFAULT, "small"
 
 _OP_NAMES = {
     0: "raw", 1: "step", 2: "grid", 3: "signed_step", 4: "flip", 5: "diff", 6: "diff_prev",
-    7: "clamp_hi", 8: "clamp_lo", 9: "product", 10: "ladder", 11: "state", 255: "auto",
+    7: "clamp_hi", 8: "clamp_lo", 9: "product", 10: "ladder", 11: "state", 12: "key_step", 13: "key_state",
+    14: "delta_diff", 255: "auto",
 }
 _CTX_NAMES = {0: "none", 1: "zero2", 2: "dt6", 3: "dt_flip4", 4: "sign3", 5: "depth8", 6: "price_path5", 255: "auto"}
 _KIND_NAMES = {0: "int64", 1: "float64", 2: "bool", 3: "bytes16", 4: "str"}

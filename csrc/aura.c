@@ -2138,6 +2138,7 @@ static inline int slot_null_lane(const AuraSlot *sl) {
     switch (sl->pred_op) {
         case AURA_OP_STEP: case AURA_OP_GRID: case AURA_OP_SIGNED_STEP: case AURA_OP_FLIP:
         case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
+        case AURA_OP_KEY_STEP: case AURA_OP_KEY_STATE: case AURA_OP_DELTA_DIFF:
             return 1;
         default:
             return 0;
@@ -2710,7 +2711,7 @@ static int validate_schema(const AuraSchema *s) {
         if (sl->axis > 1) return AURA_ERR_SCHEMA;
         if (sl->axis == 1) has_child = 1;
         if (sl->scale > 18 && sl->scale != 255) return AURA_ERR_SCHEMA;
-        if (sl->pred_op > AURA_OP_STATE && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
+        if (sl->pred_op > AURA_OP_DELTA_DIFF && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
         if (sl->ref_a != 0xFF && sl->ref_a >= i) return AURA_ERR_SCHEMA;
         if (sl->ref_b != 0xFF && sl->ref_b >= i) return AURA_ERR_SCHEMA;
         if (sl->ctx_slot != 0xFF && sl->ctx_slot >= i) return AURA_ERR_SCHEMA;
@@ -2754,7 +2755,8 @@ static int validate_schema(const AuraSchema *s) {
         uint8_t op = sl->pred_op, cm = sl->ctx_mode;
 #define AURA_REF_OK(r) ((r) != 0xFF && s->slots[(r)].axis == sl->axis && s->slots[(r)].phys_kind != AURA_KIND_BYTES16)
         int need_a = (op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF || op == AURA_OP_DIFF_PREV ||
-                      op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT || op == AURA_OP_STATE);
+                      op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT || op == AURA_OP_STATE ||
+                      op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE || op == AURA_OP_DELTA_DIFF);
         int need_b = (op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT);
         if (need_a && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
         if (need_b && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
@@ -2873,7 +2875,7 @@ static inline int64_t eval_product_pred(int64_t a, int64_t b, int shift) {
 
 static inline int op_has_ref_shift(uint8_t op) {
     return op == AURA_OP_DIFF || op == AURA_OP_DIFF_PREV || op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO ||
-           op == AURA_OP_PRODUCT;
+           op == AURA_OP_PRODUCT || op == AURA_OP_DELTA_DIFF;
 }
 
 static inline int64_t scale10(int64_t v, int k) {
@@ -2900,17 +2902,27 @@ static inline int dec_digits(uint64_t u) {
     return d;
 }
 
-/* Writer: the shift for this block, by the summed bit length of the residuals on up to 4096 rows. The
+/* What a reference predictor predicts on row t, and the prediction with shift k: the value itself, or for
+   DELTA_DIFF the step of the value from the step of the reference */
+static inline int64_t shift_target(uint8_t op, const int64_t *x, int64_t t) {
+    return op == AURA_OP_DELTA_DIFF ? wdiff(x[t], x[t - 1]) : x[t];
+}
+static inline int64_t shift_pred(uint8_t op, int k, int shift0, const int64_t *va, const int64_t *vb, int64_t t) {
+    if (op == AURA_OP_DELTA_DIFF) return wdiff(scale10(va[t], k), scale10(va[t - 1], k));
+    return ref_pred(op, k, shift0, va, vb, t);
+}
+
+/* Writer: the shift for this block, by the summed bit length of the residuals on up to 1024 rows. The
    candidates are 0 and the typical digit-count gap between value and prediction, +-1. */
 static int choose_ref_shift(uint8_t op, int shift0, const int64_t *x, const int64_t *va, const int64_t *vb, int64_t n) {
-    int64_t t0 = (op == AURA_OP_DIFF_PREV) ? 1 : 0;
+    int64_t t0 = (op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF) ? 1 : 0;
     if (n - t0 <= 0) return 0;
-    int64_t step = (n - t0) / 4096 + 1;
+    int64_t step = (n - t0) / 1024 + 1;
     int hist[41] = {0}, cnt = 0;
     for (int64_t t = t0; t < n; t += step) {
-        int64_t p = ref_pred(op, 0, shift0, va, vb, t);
-        if (x[t] == 0 || p == 0) continue;
-        int d = dec_digits(uabs64(x[t])) - dec_digits(uabs64(p));
+        int64_t y = shift_target(op, x, t), p = shift_pred(op, 0, shift0, va, vb, t);
+        if (y == 0 || p == 0) continue;
+        int d = dec_digits(uabs64(y)) - dec_digits(uabs64(p));
         hist[d + 20]++;
         cnt++;
     }
@@ -2932,15 +2944,98 @@ static int choose_ref_shift(uint8_t op, int shift0, const int64_t *x, const int6
         uint64_t cost = 0;
         int64_t rows = 0, near = 0;
         for (int64_t t = t0; t < n; t += step) {
-            uint64_t d = uabs64(wdiff(x[t], ref_pred(op, cand[c], shift0, va, vb, t)));
+            int64_t y = shift_target(op, x, t);
+            uint64_t d = uabs64(wdiff(y, shift_pred(op, cand[c], shift0, va, vb, t)));
             cost += (uint64_t)bitlen64(d) + 1;
-            near += d <= uabs64(x[t]) / 16;
+            near += d <= uabs64(y) / 16;
             rows++;
         }
         if (c > 0 && near * 4 < rows * 3) continue;
         if (cost < best_cost) { best_cost = cost; best = cand[c]; }
     }
     return best;
+}
+
+/* ---- Per-key state (KEY_STEP, KEY_STATE; docs/SPEC.md 5.1) ----------------------------------------------
+   Interleaved series (many symbols in one table) are predicted from the same key's last row, not from the
+   previous row of the table. The table lives for one block, so blocks still decode on their own. */
+typedef struct { int64_t key, curr, prev; uint8_t used; } KeyEnt;
+typedef struct { KeyEnt *t; uint64_t cap, n; } KeyHT;
+
+static void kht_free(KeyHT *h) { free(h->t); h->t = NULL; h->cap = h->n = 0; }
+
+static int kht_grow(KeyHT *h) {
+    uint64_t ncap = h->cap ? h->cap * 2 : 256;
+    KeyEnt *nt = (KeyEnt *)calloc((size_t)ncap, sizeof(KeyEnt));
+    if (!nt) return -1;
+    for (uint64_t j = 0; j < h->cap; j++) {
+        if (!h->t[j].used) continue;
+        uint64_t q = hmix64((uint64_t)h->t[j].key) & (ncap - 1);
+        while (nt[q].used) q = (q + 1) & (ncap - 1);
+        nt[q] = h->t[j];
+    }
+    free(h->t);
+    h->t = nt;
+    h->cap = ncap;
+    return 0;
+}
+
+/* The entry of key (*fresh = 1 when it was just made, with curr and prev 0), or NULL without memory */
+static KeyEnt *kht_get(KeyHT *h, int64_t key, int *fresh) {
+    if ((h->n + 1) * 2 > h->cap && kht_grow(h) < 0) return NULL;
+    uint64_t q = hmix64((uint64_t)key) & (h->cap - 1);
+    while (h->t[q].used && h->t[q].key != key) q = (q + 1) & (h->cap - 1);
+    *fresh = !h->t[q].used;
+    if (*fresh) { h->t[q].used = 1; h->t[q].key = key; h->t[q].curr = h->t[q].prev = 0; h->n++; }
+    return &h->t[q];
+}
+
+/* Writer side of KEY_STEP / KEY_STATE over rows [0, n): residuals in r, special codes in spc (KEY_STATE).
+   A key met for the first time in the block starts from the previous row's value (0 on row 0). */
+static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64_t n, int64_t *r, uint8_t *spc) {
+    KeyHT h = {0};
+    for (int64_t t = 0; t < n; t++) {
+        int fresh;
+        KeyEnt *e = kht_get(&h, key[t], &fresh);
+        if (!e) { kht_free(&h); return -1; }
+        if (fresh) e->curr = t ? x[t - 1] : 0;
+        int64_t v = x[t];
+        if (op == AURA_OP_KEY_STEP) {
+            r[t] = wdiff(v, e->curr);
+            e->curr = v;
+            continue;
+        }
+        if (v == 0) { spc[t] = 1; r[t] = 0; e->prev = e->curr; e->curr = 0; }           /* wipe */
+        else if (v == e->curr) { spc[t] = 3; r[t] = 0; }                                /* same */
+        else if (e->prev != 0 && v == e->prev) { spc[t] = 2; r[t] = 0; e->prev = e->curr; e->curr = v; } /* undo */
+        else { spc[t] = 0; r[t] = wdiff(v, e->curr); e->prev = e->curr; e->curr = v; }  /* delta */
+    }
+    kht_free(&h);
+    return 0;
+}
+
+/* Reader side: rebuild x[0, n) from residuals r and special codes spc */
+static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, const int64_t *r, const uint8_t *spc) {
+    KeyHT h = {0};
+    for (int64_t t = 0; t < n; t++) {
+        int fresh;
+        KeyEnt *e = kht_get(&h, key[t], &fresh);
+        if (!e) { kht_free(&h); return -2; }
+        if (fresh) e->curr = t ? x[t - 1] : 0;
+        if (op == AURA_OP_KEY_STEP) {
+            x[t] = wadd(e->curr, r[t]);
+            e->curr = x[t];
+            continue;
+        }
+        switch (spc[t]) {
+        case 1: x[t] = 0; e->prev = e->curr; e->curr = 0; break;
+        case 3: x[t] = e->curr; break;
+        case 2: x[t] = e->prev; e->prev = e->curr; e->curr = x[t]; break;
+        default: x[t] = wadd(e->curr, r[t]); e->prev = e->curr; e->curr = x[t]; break;
+        }
+    }
+    kht_free(&h);
+    return 0;
 }
 
 static int ctx_count_for_mode(uint8_t ctx_mode) {
@@ -3200,17 +3295,18 @@ static int plan_rank(uint8_t op) {
     case AURA_OP_RAW: return 0;
     case AURA_OP_STEP: case AURA_OP_FLIP: return 1;
     case AURA_OP_GRID: return 2;
-    case AURA_OP_DIFF: return 3;
-    case AURA_OP_DIFF_PREV: return 4;
+    case AURA_OP_DIFF: case AURA_OP_KEY_STEP: return 3;
+    case AURA_OP_DIFF_PREV: case AURA_OP_DELTA_DIFF: case AURA_OP_KEY_STATE: return 4;
     case AURA_OP_SIGNED_STEP: return 5;
     case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: return 6;
     default: return 7; /* PRODUCT */
     }
 }
 
-/* Residuals of predictor (op, a, b) for slot i on the sample, exactly as encode_block forms them */
+/* Residuals of predictor (op, a, b) for slot i on the sample, exactly as encode_block forms them; KEY_STATE
+   also fills its special codes into spc */
 static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint8_t a, uint8_t b,
-                              int64_t *const *sample, int64_t n, int64_t *r) {
+                              int64_t *const *sample, int64_t n, int64_t *r, uint8_t *spc) {
     const int64_t *x = sample[i];
     const int64_t *va = (a != 0xFF) ? sample[a] : NULL, *vb = (b != 0xFF) ? sample[b] : NULL;
     switch (op) {
@@ -3226,17 +3322,23 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint8
     case AURA_OP_GRID:
         for (int64_t k = 2; k < n; k++) r[k - 2] = wdiff(wdiff(x[k], x[k - 1]), wdiff(x[k - 1], x[k - 2]));
         return n - 2;
-    case AURA_OP_DIFF: case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT: {
+    case AURA_OP_DIFF: case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
+    case AURA_OP_DELTA_DIFF: {
         /* the reference shift the writer would pick on this sample (choose_ref_shift) */
         int shift0 = (op == AURA_OP_PRODUCT)
             ? (int)s->slots[a].scale + (int)s->slots[b].scale - (int)s->slots[i].scale : 0;
-        int k = choose_ref_shift(op, shift0, x, va, vb, n), t0 = (op == AURA_OP_DIFF_PREV) ? 1 : 0;
+        int k = choose_ref_shift(op, shift0, x, va, vb, n);
+        int t0 = (op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF) ? 1 : 0;
         for (int64_t t = t0; t < n; t++) {
-            int64_t p = ref_pred(op, k, shift0, va, vb, t);
-            r[t - t0] = (op == AURA_OP_CLAMP_LO) ? wdiff(p, x[t]) : wdiff(x[t], p);
+            int64_t p = shift_pred(op, k, shift0, va, vb, t), y = shift_target(op, x, t);
+            r[t - t0] = (op == AURA_OP_CLAMP_LO) ? wdiff(p, y) : wdiff(y, p);
         }
         return n - t0;
     }
+    case AURA_OP_KEY_STEP: case AURA_OP_KEY_STATE:
+        memset(spc, 0, (size_t)n);
+        if (key_residuals(op, x, va, n, r, spc) < 0) memcpy(r, x, sizeof(int64_t) * (size_t)n); /* priced as RAW */
+        return n;
     case AURA_OP_SIGNED_STEP:
         for (int64_t k = 1; k < n; k++) {
             int64_t d = wdiff(x[k], x[k - 1]);
@@ -3248,11 +3350,14 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint8
     }
 }
 
-/* Bytes the real lane coder spends on r (with contexts when given) */
-static int64_t plan_lane_bytes(const int64_t *r, int64_t m, const uint8_t *ctx, int nctx, int profile) {
+/* Bytes the real lane coder spends on r (with contexts when given). Pricing on fewer rows or in the fast
+   profile was tried and misjudges columns that matter: on NYSE quotes a per-symbol counter looked cheaper
+   raw than stepped on 1024 rows and then cost twice as much over the day. */
+static int64_t plan_lane_bytes(const int64_t *r, const uint8_t *spc, int nsp, int64_t m, const uint8_t *ctx, int nctx,
+                               int profile) {
     BufW w = {0};
     int64_t len = INT64_MAX;
-    if (enc_lane_int(&w, r, NULL, 0, nctx > 1 ? ctx : NULL, nctx, m, 1, profile) == 0 && !w.err) len = w.len;
+    if (enc_lane_int(&w, r, nsp ? spc : NULL, nsp, nctx > 1 ? ctx : NULL, nctx, m, 1, profile) == 0 && !w.err) len = w.len;
     free(w.data);
     return len;
 }
@@ -3269,6 +3374,13 @@ static double plan_ctx_proxy(HistHT *ht, const int64_t *r, int64_t m, const uint
     for (int c = 0; c < nctx; c++)
         if (start[c + 1] > start[c]) bits += score_residuals(ht, tmp + start[c], start[c + 1] - start[c]);
     return bits;
+}
+
+/* The order-0 estimate of a lane; special codes (KEY_STATE) count as symbols of their own */
+static double plan_proxy(HistHT *ht, const int64_t *r, const uint8_t *spc, int64_t m, int64_t *tmp) {
+    if (!spc) return score_residuals(ht, r, m);
+    for (int64_t t = 0; t < m; t++) tmp[t] = spc[t] ? (int64_t)(0x7FFFFFFFFFFFFF00ULL + spc[t]) : r[t];
+    return score_residuals(ht, tmp, m);
 }
 
 static int plan_cmp_proxy(const void *p, const void *q) {
@@ -3289,17 +3401,25 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
     int64_t n = (sl->axis == 0) ? mp : mc;
     const int64_t *x = sample[i];
     int is_bool = sl->phys_kind == AURA_KIND_BOOL;
-    int64_t cap = 8 + 3 * (int64_t)i + PLAN_REFS * PLAN_REFS + (int64_t)i * ((int64_t)i + 1) / 2;
+    int64_t cap = 16 + 5 * (int64_t)i + PLAN_REFS * PLAN_REFS + (int64_t)i * ((int64_t)i + 1) / 2;
     PlanCand *c = (PlanCand *)malloc(sizeof(PlanCand) * (size_t)cap);
-    if (!c) return AURA_ERR_NOMEM;
+    uint8_t *spc = (uint8_t *)malloc((size_t)(n > 0 ? n : 1));
+    int64_t *tmp = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n > 0 ? n : 1));
+    PlanCand *cc = (PlanCand *)malloc(sizeof(PlanCand) * (6 * (size_t)(i + 1) + 1));
+    int rc = AURA_ERR_NOMEM;
+    if (!c || !spc || !tmp || !cc) goto done;
     int64_t nc = 0;
 #define PLAN_ADD(OP, A, B) do { \
-        int64_t m_ = plan_residuals(s, i, (OP), (A), (B), sample, n, r); \
-        c[nc].proxy = score_residuals(ht, r, m_); c[nc].bytes = -1; \
+        int64_t m_ = plan_residuals(s, i, (OP), (A), (B), sample, n, r, spc); \
+        c[nc].proxy = plan_proxy(ht, r, (OP) == AURA_OP_KEY_STATE ? spc : NULL, m_, tmp); c[nc].bytes = -1; \
         c[nc].op = (OP); c[nc].a = (A); c[nc].b = (B); nc++; \
     } while (0)
 #define PLAN_REF_OK(A) ((A) < i && sample[(A)] && s->slots[(A)].axis == sl->axis && \
                         s->slots[(A)].phys_kind != AURA_KIND_BYTES16)
+/* a value reference: dictionary ids are labels in first-seen order, so a number column never takes one as a
+   value to subtract, clamp or multiply (as a flag, a key, a context or between two string columns it may) */
+#define PLAN_VALUE_REF_OK(A) (PLAN_REF_OK(A) && (sl->phys_kind == AURA_KIND_STR || \
+                              s->slots[(A)].phys_kind != AURA_KIND_STR))
 
     PLAN_ADD(AURA_OP_RAW, 0xFF, 0xFF);
     if (is_bool) {
@@ -3310,24 +3430,45 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
         int64_t n_own = nc;
         for (uint32_t a = 0; a < i; a++) {
             if (!PLAN_REF_OK(a)) continue;
-            PLAN_ADD(AURA_OP_DIFF, (uint8_t)a, 0xFF);
-            PLAN_ADD(AURA_OP_DIFF_PREV, (uint8_t)a, 0xFF);
+            if (PLAN_VALUE_REF_OK(a)) {
+                PLAN_ADD(AURA_OP_DIFF, (uint8_t)a, 0xFF);
+                PLAN_ADD(AURA_OP_DIFF_PREV, (uint8_t)a, 0xFF);
+                if (s->slots[a].phys_kind != AURA_KIND_BOOL) PLAN_ADD(AURA_OP_DELTA_DIFF, (uint8_t)a, 0xFF);
+            }
             int flag = 1;
             for (int64_t k = 0; k < n && flag; k++) flag = (uint64_t)sample[a][k] <= 1;
             if (flag) PLAN_ADD(AURA_OP_SIGNED_STEP, (uint8_t)a, 0xFF);
+        }
+        /* Keys: any earlier column with between 2 and n/2 distinct values on the sample, by value only. The
+           two keys whose KEY_STEP estimate is best are also tried with KEY_STATE. */
+        int64_t key_lo = nc;
+        for (uint32_t a = 0; a < i; a++) {
+            if (!PLAN_REF_OK(a)) continue;
+            hht_clear(ht);
+            int64_t distinct = 0;
+            for (int64_t k = 0; k < n && distinct * 2 <= n; k++) {
+                HistEnt *e = hht_insert(ht, (uint64_t)sample[a][k]);
+                if (e->cnt++ == 0) distinct++;
+            }
+            hht_clear(ht);
+            if (distinct >= 2 && distinct * 2 <= n) PLAN_ADD(AURA_OP_KEY_STEP, (uint8_t)a, 0xFF);
+        }
+        if (nc > key_lo) {
+            qsort(c + key_lo, (size_t)(nc - key_lo), sizeof(PlanCand), plan_cmp_proxy);
+            int64_t key_hi = nc;
+            for (int64_t k = key_lo; k < key_hi && k < key_lo + 2; k++) PLAN_ADD(AURA_OP_KEY_STATE, c[k].a, 0xFF);
         }
         /* the references that predict the value best, for the pair predictors */
         int refs[PLAN_REFS], nref = 0;
         {
             int64_t m0 = nc;
-            PlanCand *tmp = (PlanCand *)malloc(sizeof(PlanCand) * (size_t)(m0 - n_own + 1));
-            if (tmp) {
-                int64_t t = 0;
-                for (int64_t k = n_own; k < m0; k++) if (c[k].op == AURA_OP_DIFF) tmp[t++] = c[k];
-                qsort(tmp, (size_t)t, sizeof(PlanCand), plan_cmp_proxy);
-                for (int64_t k = 0; k < t && nref < PLAN_REFS; k++) refs[nref++] = tmp[k].a;
-                free(tmp);
-            }
+            PlanCand *srt = (PlanCand *)malloc(sizeof(PlanCand) * (size_t)(m0 - n_own + 1));
+            if (!srt) goto done;
+            int64_t t = 0;
+            for (int64_t k = n_own; k < m0; k++) if (c[k].op == AURA_OP_DIFF) srt[t++] = c[k];
+            qsort(srt, (size_t)t, sizeof(PlanCand), plan_cmp_proxy);
+            for (int64_t k = 0; k < t && nref < PLAN_REFS; k++) refs[nref++] = srt[k].a;
+            free(srt);
         }
         for (int p = 0; p < nref; p++)
             for (int q = p + 1; q < nref; q++) {
@@ -3358,69 +3499,81 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
     }
 #undef PLAN_ADD
 
-    /* Price the own-history candidates and the best of the rest with the real coder */
-    int64_t n_base = is_bool ? 2 : (n >= 3 ? 3 : 2);
-    if (nc > n_base) qsort(c + n_base, (size_t)(nc - n_base), sizeof(PlanCand), plan_cmp_proxy);
-    int64_t npriced = nc < n_base + PLAN_TOPK ? nc : n_base + PLAN_TOPK;
-    for (int64_t k = 0; k < npriced; k++) {
-        int64_t m = plan_residuals(s, i, c[k].op, c[k].a, c[k].b, sample, n, r);
-        c[k].bytes = plan_lane_bytes(r, m, NULL, 1, s->profile);
-    }
-    qsort(c, (size_t)npriced, sizeof(PlanCand), plan_cmp_rank);
-    PlanCand best = c[0];
-    for (int64_t k = 1; k < npriced; k++)
-        if ((double)c[k].bytes < (double)best.bytes * 0.99) best = c[k];
-    free(c);
+    /* Price the own-history candidates and the best of the rest with the real coder, skipping any whose
+       estimate is more than 15% above the best estimate */
+    {
+        int64_t n_base = is_bool ? 2 : (n >= 3 ? 3 : 2);
+        if (nc > n_base) qsort(c + n_base, (size_t)(nc - n_base), sizeof(PlanCand), plan_cmp_proxy);
+        int64_t npriced = nc < n_base + PLAN_TOPK ? nc : n_base + PLAN_TOPK;
+        double best_proxy = c[0].proxy;
+        for (int64_t k = 1; k < npriced; k++) if (c[k].proxy < best_proxy) best_proxy = c[k].proxy;
+        int64_t kept = 0;
+        for (int64_t k = 0; k < npriced; k++) {
+            if (c[k].proxy > best_proxy * 1.15 + 64.0) continue;
+            int64_t m = plan_residuals(s, i, c[k].op, c[k].a, c[k].b, sample, n, r, spc);
+            int ks = c[k].op == AURA_OP_KEY_STATE;
+            c[k].bytes = plan_lane_bytes(r, spc, ks ? 3 : 0, m, NULL, 1, s->profile);
+            c[kept++] = c[k];
+        }
+        qsort(c, (size_t)kept, sizeof(PlanCand), plan_cmp_rank);
+        PlanCand best = c[0];
+        for (int64_t k = 1; k < kept; k++)
+            if ((double)c[k].bytes < (double)best.bytes * 0.99) best = c[k];
+        sl->pred_op = best.op;
+        sl->ref_a = best.a;
+        sl->ref_b = best.b;
+        rc = AURA_OK;
+        if (sl->ctx_mode != AURA_CTX_AUTO) goto done;
 
-    sl->pred_op = best.op;
-    sl->ref_a = best.a;
-    sl->ref_b = best.b;
-    if (sl->ctx_mode != AURA_CTX_AUTO) return AURA_OK;
-
-    /* Contexts for the winner: every mode against every earlier column on the axis, ranked by the
-       per-context estimate; the best few are priced with the real coder like the predictors were */
-    int64_t m = plan_residuals(s, i, best.op, best.a, best.b, sample, n, r);
-    int64_t best_bytes = best.bytes;
-    uint8_t best_cm = AURA_CTX_NONE, best_cs = 0xFF;
-    static const uint8_t modes[] = {AURA_CTX_ZERO2, AURA_CTX_DT6, AURA_CTX_SIGN3, AURA_CTX_PRICE_PATH5,
-                                    AURA_CTX_DT_FLIP4, AURA_CTX_DEPTH8};
-    int64_t *tmp = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m > 0 ? m : 1));
-    PlanCand *cc = (PlanCand *)malloc(sizeof(PlanCand) * (sizeof(modes) * (size_t)(i + 1) + 1));
-    if (!tmp || !cc) { free(tmp); free(cc); return AURA_ERR_NOMEM; }
-    int64_t ncc = 0;
-    double base = score_residuals(ht, r, m);
-    for (size_t mi = 0; mi < sizeof(modes); mi++) {
-        uint8_t cm = modes[mi];
-        if (cm == AURA_CTX_DEPTH8 && (sl->axis != 1 || s->num_groups == 0 || !group_counts)) continue;
-        if (cm == AURA_CTX_DT_FLIP4 && best.op != AURA_OP_SIGNED_STEP) continue;
-        for (uint32_t cs = 0; cs < i; cs++) {
-            if (cm == AURA_CTX_DEPTH8 && cs > 0) break; /* DEPTH8 reads no context column */
-            if (cm != AURA_CTX_DEPTH8 && !PLAN_REF_OK(cs)) continue;
-            sl->ctx_mode = cm;
-            sl->ctx_slot = (cm == AURA_CTX_DEPTH8) ? 0xFF : (uint8_t)cs;
+        /* Contexts for the winner: every mode against every earlier column on the axis, ranked by the
+           per-context estimate; the best few are priced with the real coder like the predictors were */
+        int kst = best.op == AURA_OP_KEY_STATE;
+        int64_t m = plan_residuals(s, i, best.op, best.a, best.b, sample, n, r, spc);
+        int64_t best_bytes = best.bytes;
+        uint8_t best_cm = AURA_CTX_NONE, best_cs = 0xFF;
+        static const uint8_t modes[] = {AURA_CTX_ZERO2, AURA_CTX_DT6, AURA_CTX_SIGN3, AURA_CTX_PRICE_PATH5,
+                                        AURA_CTX_DT_FLIP4, AURA_CTX_DEPTH8};
+        /* the estimates see special codes as symbols of their own; pricing gets them as codes */
+        int64_t *rp = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m > 0 ? m : 1));
+        if (!rp) { rc = AURA_ERR_NOMEM; goto done; }
+        for (int64_t t = 0; t < m; t++) rp[t] = (kst && spc[t]) ? (int64_t)(0x7FFFFFFFFFFFFF00ULL + spc[t]) : r[t];
+        int64_t ncc = 0;
+        double base = score_residuals(ht, rp, m);
+        for (size_t mi = 0; mi < sizeof(modes); mi++) {
+            uint8_t cm = modes[mi];
+            if (cm == AURA_CTX_DEPTH8 && (sl->axis != 1 || s->num_groups == 0 || !group_counts)) continue;
+            if (cm == AURA_CTX_DT_FLIP4 && best.op != AURA_OP_SIGNED_STEP) continue;
+            for (uint32_t cs = 0; cs < i; cs++) {
+                if (cm == AURA_CTX_DEPTH8 && cs > 0) break; /* DEPTH8 reads no context column */
+                if (cm != AURA_CTX_DEPTH8 && !PLAN_REF_OK(cs)) continue;
+                sl->ctx_mode = cm;
+                sl->ctx_slot = (cm == AURA_CTX_DEPTH8) ? 0xFF : (uint8_t)cs;
+                int nctx = 1;
+                build_slot_ctx(s, i, mp, mc, sample, group_counts, snap_slot, ctx, &nctx);
+                if (nctx <= 1) continue;
+                double px = plan_ctx_proxy(ht, rp, m, ctx, nctx, tmp);
+                if (px >= base) continue; /* no better than one context even before pricing */
+                cc[ncc].proxy = px; cc[ncc].op = cm; cc[ncc].a = sl->ctx_slot; cc[ncc].b = 0xFF; ncc++;
+            }
+        }
+        free(rp);
+        qsort(cc, (size_t)ncc, sizeof(PlanCand), plan_cmp_proxy);
+        for (int64_t k = 0; k < ncc && k < PLAN_CTX_TOPK && cc[k].proxy <= cc[0].proxy * 1.15 + 64.0; k++) {
+            sl->ctx_mode = cc[k].op;
+            sl->ctx_slot = cc[k].a;
             int nctx = 1;
             build_slot_ctx(s, i, mp, mc, sample, group_counts, snap_slot, ctx, &nctx);
-            if (nctx <= 1) continue;
-            double px = plan_ctx_proxy(ht, r, m, ctx, nctx, tmp);
-            if (px >= base) continue; /* no better than one context even before pricing */
-            cc[ncc].proxy = px; cc[ncc].op = cm; cc[ncc].a = sl->ctx_slot; cc[ncc].b = 0xFF; ncc++;
+            int64_t bb = plan_lane_bytes(r, spc, kst ? 3 : 0, m, ctx, nctx, s->profile);
+            if ((double)bb < (double)best_bytes * 0.99) { best_bytes = bb; best_cm = cc[k].op; best_cs = cc[k].a; }
         }
+        sl->ctx_mode = best_cm;
+        sl->ctx_slot = best_cs;
     }
-    qsort(cc, (size_t)ncc, sizeof(PlanCand), plan_cmp_proxy);
-    for (int64_t k = 0; k < ncc && k < PLAN_CTX_TOPK; k++) {
-        sl->ctx_mode = cc[k].op;
-        sl->ctx_slot = cc[k].a;
-        int nctx = 1;
-        build_slot_ctx(s, i, mp, mc, sample, group_counts, snap_slot, ctx, &nctx);
-        int64_t b = plan_lane_bytes(r, m, ctx, nctx, s->profile);
-        if ((double)b < (double)best_bytes * 0.99) { best_bytes = b; best_cm = cc[k].op; best_cs = cc[k].a; }
-    }
-    free(tmp);
-    free(cc);
 #undef PLAN_REF_OK
-    sl->ctx_mode = best_cm;
-    sl->ctx_slot = best_cs;
-    return AURA_OK;
+#undef PLAN_VALUE_REF_OK
+done:
+    free(c); free(spc); free(tmp); free(cc);
+    return rc;
 }
 
 int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
@@ -3599,7 +3752,8 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
     }
     const int64_t *cv = col_i64[sl->ctx_slot];
     int seeded = (sl->pred_op == AURA_OP_STEP || sl->pred_op == AURA_OP_SIGNED_STEP ||
-                  sl->pred_op == AURA_OP_FLIP || sl->pred_op == AURA_OP_DIFF_PREV) ? 1
+                  sl->pred_op == AURA_OP_FLIP || sl->pred_op == AURA_OP_DIFF_PREV ||
+                  sl->pred_op == AURA_OP_DELTA_DIFF) ? 1
                : (sl->pred_op == AURA_OP_GRID ? 2 : 0);
     int64_t mlen = n - seeded;
     if (mlen <= 0) { *out_nctx = 1; return; }
@@ -3989,7 +4143,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
 
         uint8_t op = sl->pred_op;
-        if (op == AURA_OP_STEP || op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF_PREV) {
+        if (op == AURA_OP_STEP || op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF) {
             bw_sv(out_block, col_i64[i][0]);
         } else if (op == AURA_OP_FLIP) {
             bw_u8(out_block, (uint8_t)(col_i64[i][0] != 0));
@@ -4135,10 +4289,22 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             int shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale;
             for (int64_t k = 0; k < n; k++)
                 res_buf[k] = wdiff(xv[k], eval_product_pred(va[k], vb[k], shift - ref_shift[i]));
+        } else if (op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE) {
+            memset(spc_buf, 0, (size_t)n);
+            if (key_residuals(op, xv, col_i64[sl->ref_a], n, res_buf, spc_buf) < 0) goto fail;
+        } else if (op == AURA_OP_DELTA_DIFF) {
+            lane_n = n > 0 ? n - 1 : 0;
+            const int64_t *va = col_i64[sl->ref_a];
+            int ks = ref_shift[i];
+            for (int64_t k = 1; k < n; k++)
+                res_buf[k - 1] = wdiff(wdiff(xv[k], xv[k - 1]), wdiff(scale10(va[k], ks), scale10(va[k - 1], ks)));
         }
 
         int allow_cp = 1; /* the lane coder keeps copy symbols only where they are cheaper */
-        if (enc_lane_int(out_block, res_buf, has_null ? spc_buf : NULL, has_null ? 1 : 0,
+        const uint8_t *lane_spc = has_null ? spc_buf : NULL;
+        int lane_nsp = has_null ? 1 : 0;
+        if (op == AURA_OP_KEY_STATE) { lane_spc = spc_buf; lane_nsp = 3; } /* wipe, undo, same (as STATE) */
+        if (enc_lane_int(out_block, res_buf, lane_spc, lane_nsp,
                          nctx > 1 ? ctx_buf : NULL, nctx, lane_n, allow_cp, s->profile) < 0) goto fail;
         if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
             enc_exceptions(out_block, sl, &cols[i], off, n, xv, in_nulls, s->profile) < 0) goto fail;
@@ -4473,7 +4639,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
 
         uint8_t op = sl->pred_op;
-        if (op == AURA_OP_STEP || op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF_PREV) {
+        if (op == AURA_OP_STEP || op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF) {
             seed0[i] = br_sv(&r);
         } else if (op == AURA_OP_FLIP) {
             seed0[i] = br_u8(&r);
@@ -4709,6 +4875,21 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 int shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale;
                 for (int64_t k = 0; k < n; k++)
                     xv[k] = wadd(eval_product_pred(va[k], vb[k], shift - ref_shift[i]), res_buf[k]);
+            } else if (op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE) {
+                int kst = op == AURA_OP_KEY_STATE;
+                if (kst) memset(spc_buf, 0, (size_t)(n ? n : 1));
+                if (DEC_LANE(&r, res_buf, kst ? spc_buf : NULL, kst ? 3 : 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0)
+                    goto fail;
+                int krc = key_rebuild(op, xv, col_i64[sl->ref_a], n, res_buf, spc_buf);
+                if (krc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+            } else if (op == AURA_OP_DELTA_DIFF) {
+                if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
+                else if (n <= 1 && skip_lane(&r) < 0) goto fail;
+                if (n > 0) xv[0] = seed0[i];
+                const int64_t *restrict va = col_i64[sl->ref_a];
+                int ks = ref_shift[i];
+                for (int64_t k = 1; k < n; k++)
+                    xv[k] = wadd(wadd(xv[k - 1], wdiff(scale10(va[k], ks), scale10(va[k - 1], ks))), res_buf[k - 1]);
             }
             if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
                 int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64);

@@ -62,6 +62,9 @@ enum {
     AURA_OP_PRODUCT     = 9,
     AURA_OP_LADDER      = 10,
     AURA_OP_STATE       = 11,
+    AURA_OP_KEY_STEP    = 12,  /* x from the last value of the same key (ref_a) earlier in the block */
+    AURA_OP_KEY_STATE   = 13,  /* STATE transitions per key (ref_a), kept per block */
+    AURA_OP_DELTA_DIFF  = 14,  /* the step of x from the step of ref_a */
     AURA_OP_AUTO        = 255
 };
 
