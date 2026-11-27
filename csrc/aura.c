@@ -2863,6 +2863,86 @@ static inline int64_t eval_product_pred(int64_t a, int64_t b, int shift) {
     return (int64_t)prod;
 }
 
+/* ---- Reference shift (docs/SPEC.md 5.1) ------------------------------------------------------------------
+   Columns are related up to a power of ten more often than not: a notional is price * size at whatever tick
+   sizes the venue uses, one timestamp is in ms and the next in us, a bid has 2 decimals and the ask 4. Every
+   predictor that combines reference values therefore moves them into the slot's units by a per-block decimal
+   shift k first: the reference is multiplied by 10^k (k > 0, wrapping) or divided by 10^-k with rounding half
+   away from zero (k < 0); a PRODUCT shifts its single rounding instead. k = 0 is the plain predictor. */
+#define AURA_MAX_REF_SHIFT 18
+
+static inline int op_has_ref_shift(uint8_t op) {
+    return op == AURA_OP_DIFF || op == AURA_OP_DIFF_PREV || op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO ||
+           op == AURA_OP_PRODUCT;
+}
+
+static inline int64_t scale10(int64_t v, int k) {
+    if (k == 0) return v;
+    if (k > 0) return (int64_t)((uint64_t)v * P10U[k]);
+    uint64_t d = P10U[-k], h = d / 2;
+    return v >= 0 ? (int64_t)(((uint64_t)v + h) / d) : (int64_t)(0ULL - ((uabs64(v) + h) / d));
+}
+
+/* The prediction of row t of a reference predictor (CLAMP_LO stores prediction - x, the others x - prediction) */
+static inline int64_t ref_pred(uint8_t op, int k, int shift0, const int64_t *va, const int64_t *vb, int64_t t) {
+    switch (op) {
+    case AURA_OP_DIFF:      return scale10(va[t], k);
+    case AURA_OP_DIFF_PREV: return scale10(va[t - 1], k);
+    case AURA_OP_CLAMP_HI:  return scale10(va[t] > vb[t] ? va[t] : vb[t], k);
+    case AURA_OP_CLAMP_LO:  return scale10(va[t] < vb[t] ? va[t] : vb[t], k);
+    default:                return eval_product_pred(va[t], vb[t], shift0 - k);
+    }
+}
+
+static inline int dec_digits(uint64_t u) {
+    int d = 1;
+    while (d < 20 && u >= P10U[d]) d++;
+    return d;
+}
+
+/* Writer: the shift for this block, by the summed bit length of the residuals on up to 4096 rows. The
+   candidates are 0 and the typical digit-count gap between value and prediction, +-1. */
+static int choose_ref_shift(uint8_t op, int shift0, const int64_t *x, const int64_t *va, const int64_t *vb, int64_t n) {
+    int64_t t0 = (op == AURA_OP_DIFF_PREV) ? 1 : 0;
+    if (n - t0 <= 0) return 0;
+    int64_t step = (n - t0) / 4096 + 1;
+    int hist[41] = {0}, cnt = 0;
+    for (int64_t t = t0; t < n; t += step) {
+        int64_t p = ref_pred(op, 0, shift0, va, vb, t);
+        if (x[t] == 0 || p == 0) continue;
+        int d = dec_digits(uabs64(x[t])) - dec_digits(uabs64(p));
+        hist[d + 20]++;
+        cnt++;
+    }
+    int cand[4] = {0, 0, 0, 0}, nc = 1;
+    if (cnt > 0) {
+        int mode = 0;
+        for (int d = 1; d < 41; d++) if (hist[d] > hist[mode]) mode = d;
+        for (int dk = -1; dk <= 1; dk++) {
+            int k = mode - 20 + dk;
+            if (k != 0 && k >= -AURA_MAX_REF_SHIFT && k <= AURA_MAX_REF_SHIFT) cand[nc++] = k;
+        }
+    }
+    /* A unit change preserves a relation tightly (price * qty -> notional, ms -> us): a shift counts only if
+       the shifted reference lands within 1/16 of the value on 3 rows in 4, as for the PRODUCT screen. Scaled
+       far enough, any column matches another's magnitude, which on its own is only an offset. */
+    int best = 0;
+    uint64_t best_cost = UINT64_MAX;
+    for (int c = 0; c < nc; c++) {
+        uint64_t cost = 0;
+        int64_t rows = 0, near = 0;
+        for (int64_t t = t0; t < n; t += step) {
+            uint64_t d = uabs64(wdiff(x[t], ref_pred(op, cand[c], shift0, va, vb, t)));
+            cost += (uint64_t)bitlen64(d) + 1;
+            near += d <= uabs64(x[t]) / 16;
+            rows++;
+        }
+        if (c > 0 && near * 4 < rows * 3) continue;
+        if (cost < best_cost) { best_cost = cost; best = cand[c]; }
+    }
+    return best;
+}
+
 static int ctx_count_for_mode(uint8_t ctx_mode) {
     switch (ctx_mode) {
         case AURA_CTX_ZERO2:       return 2;
@@ -3146,29 +3226,25 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint8
     case AURA_OP_GRID:
         for (int64_t k = 2; k < n; k++) r[k - 2] = wdiff(wdiff(x[k], x[k - 1]), wdiff(x[k - 1], x[k - 2]));
         return n - 2;
-    case AURA_OP_DIFF:
-        for (int64_t k = 0; k < n; k++) r[k] = wdiff(x[k], va[k]);
-        return n;
-    case AURA_OP_DIFF_PREV:
-        for (int64_t k = 1; k < n; k++) r[k - 1] = wdiff(x[k], va[k - 1]);
-        return n - 1;
+    case AURA_OP_DIFF: case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT: {
+        /* the reference shift the writer would pick on this sample (choose_ref_shift) */
+        int shift0 = (op == AURA_OP_PRODUCT)
+            ? (int)s->slots[a].scale + (int)s->slots[b].scale - (int)s->slots[i].scale : 0;
+        int k = choose_ref_shift(op, shift0, x, va, vb, n), t0 = (op == AURA_OP_DIFF_PREV) ? 1 : 0;
+        for (int64_t t = t0; t < n; t++) {
+            int64_t p = ref_pred(op, k, shift0, va, vb, t);
+            r[t - t0] = (op == AURA_OP_CLAMP_LO) ? wdiff(p, x[t]) : wdiff(x[t], p);
+        }
+        return n - t0;
+    }
     case AURA_OP_SIGNED_STEP:
         for (int64_t k = 1; k < n; k++) {
             int64_t d = wdiff(x[k], x[k - 1]);
             r[k - 1] = va[k] ? (int64_t)(0ULL - (uint64_t)d) : d;
         }
         return n - 1;
-    case AURA_OP_CLAMP_HI:
-        for (int64_t k = 0; k < n; k++) r[k] = wdiff(x[k], va[k] > vb[k] ? va[k] : vb[k]);
-        return n;
-    case AURA_OP_CLAMP_LO:
-        for (int64_t k = 0; k < n; k++) r[k] = wdiff(va[k] < vb[k] ? va[k] : vb[k], x[k]);
-        return n;
-    default: { /* PRODUCT */
-        int shift = (int)s->slots[a].scale + (int)s->slots[b].scale - (int)s->slots[i].scale;
-        for (int64_t k = 0; k < n; k++) r[k] = wdiff(x[k], eval_product_pred(va[k], vb[k], shift));
-        return n;
-    }
+    default:
+        return 0;
     }
 }
 
@@ -3268,9 +3344,11 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
                     if (!PLAN_REF_OK(b) || s->slots[b].scale == 255 || s->slots[b].phys_kind == AURA_KIND_STR) continue;
                     int shift = (int)s->slots[a].scale + (int)s->slots[b].scale - (int)sl->scale;
                     if (shift < -18 || shift > 18) continue;
+                    /* in the value's own units: the decimal shift that best relates the product to it */
+                    int ks = choose_ref_shift(AURA_OP_PRODUCT, shift, x, sample[a], sample[b], ns);
                     int64_t near = 0;
                     for (int64_t k = 0; k < ns; k++) {
-                        uint64_t d = uabs64(wdiff(x[k], eval_product_pred(sample[a][k], sample[b][k], shift)));
+                        uint64_t d = uabs64(wdiff(x[k], eval_product_pred(sample[a][k], sample[b][k], shift - ks)));
                         if (d <= uabs64(x[k]) / 16) near++;
                     }
                     if (near * 4 >= ns * 3) PLAN_ADD(AURA_OP_PRODUCT, (uint8_t)a, (uint8_t)b);
@@ -3881,6 +3959,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
        on every present row), bit 1 = dense, i.e. this block breaks the "zero and not null wherever the condition
        is zero" rule, so every row is stored. The rule is a property of the data, checked here for every block. */
     uint8_t shift_active[AURA_MAX_SLOTS] = {0}, omit_dense[AURA_MAX_SLOTS] = {0};
+    int8_t  ref_shift[AURA_MAX_SLOTS] = {0}; /* per-block decimal shift of the references */
     for (uint32_t i = 0; i < s->num_slots; i++) {
         const AuraSlot *sl = &s->slots[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
@@ -3917,6 +3996,13 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         } else if (op == AURA_OP_GRID) {
             bw_sv(out_block, col_i64[i][0]);
             if (n >= 2) bw_sv(out_block, col_i64[i][1]);
+        }
+        if (op_has_ref_shift(op)) {
+            int shift0 = (op == AURA_OP_PRODUCT)
+                ? (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale : 0;
+            ref_shift[i] = (int8_t)choose_ref_shift(op, shift0, col_i64[i], col_i64[sl->ref_a],
+                                                   sl->ref_b != 0xFF ? col_i64[sl->ref_b] : NULL, n);
+            bw_sv(out_block, ref_shift[i]);
         }
     }
 
@@ -3977,7 +4063,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                     spc_buf[act] = 0;
                     int64_t val = xv[k];
                     if (sl->pred_op == AURA_OP_DIFF && sl->ref_a < i && col_i64[sl->ref_a])
-                        val = wdiff(val, col_i64[sl->ref_a][k]);
+                        val = wdiff(val, scale10(col_i64[sl->ref_a][k], ref_shift[i]));
                     else if (shift_active[i])
                         val -= 1;
                     res_buf[act] = val;
@@ -4026,29 +4112,29 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             const int64_t *va = col_i64[sl->ref_a];
             for (int64_t k = 0; k < n; k++) {
                 if (in_nulls && in_nulls[k]) { spc_buf[k] = 1; res_buf[k] = 0; has_null = 1; }
-                else { spc_buf[k] = 0; res_buf[k] = wdiff(xv[k], va[k]); }
+                else { spc_buf[k] = 0; res_buf[k] = wdiff(xv[k], scale10(va[k], ref_shift[i])); }
             }
         } else if (op == AURA_OP_DIFF_PREV) {
             lane_n = n > 0 ? n - 1 : 0;
             const int64_t *va = col_i64[sl->ref_a];
-            for (int64_t k = 1; k < n; k++) res_buf[k - 1] = wdiff(xv[k], va[k - 1]);
+            for (int64_t k = 1; k < n; k++) res_buf[k - 1] = wdiff(xv[k], scale10(va[k - 1], ref_shift[i]));
         } else if (op == AURA_OP_CLAMP_HI) {
             const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
             for (int64_t k = 0; k < n; k++) {
-                int64_t hi = va[k] > vb[k] ? va[k] : vb[k];
+                int64_t hi = scale10(va[k] > vb[k] ? va[k] : vb[k], ref_shift[i]);
                 res_buf[k] = wdiff(xv[k], hi);
             }
         } else if (op == AURA_OP_CLAMP_LO) {
             const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
             for (int64_t k = 0; k < n; k++) {
-                int64_t lo = va[k] < vb[k] ? va[k] : vb[k];
+                int64_t lo = scale10(va[k] < vb[k] ? va[k] : vb[k], ref_shift[i]);
                 res_buf[k] = wdiff(lo, xv[k]);
             }
         } else if (op == AURA_OP_PRODUCT) {
             const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
             int shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale;
             for (int64_t k = 0; k < n; k++)
-                res_buf[k] = wdiff(xv[k], eval_product_pred(va[k], vb[k], shift));
+                res_buf[k] = wdiff(xv[k], eval_product_pred(va[k], vb[k], shift - ref_shift[i]));
         }
 
         int allow_cp = 1; /* the lane coder keeps copy symbols only where they are cheaper */
@@ -4372,6 +4458,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
     uint8_t shift_active[AURA_MAX_SLOTS] = {0}, omit_dense[AURA_MAX_SLOTS] = {0};
+    int8_t  ref_shift[AURA_MAX_SLOTS] = {0};
     int64_t seed0[AURA_MAX_SLOTS] = {0}, seed1[AURA_MAX_SLOTS] = {0};
     for (uint32_t i = 0; i < s->num_slots; i++) {
         const AuraSlot *sl = &s->slots[i];
@@ -4394,6 +4481,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         } else if (op == AURA_OP_GRID) {
             seed0[i] = br_sv(&r);
             if (n >= 2) seed1[i] = br_sv(&r);
+        }
+        if (op_has_ref_shift(op)) {
+            int64_t k = br_sv(&r);
+            if (k < -AURA_MAX_REF_SHIFT || k > AURA_MAX_REF_SHIFT) goto fail;
+            ref_shift[i] = (int8_t)k;
         }
         if (r.err) goto fail;
     }
@@ -4514,7 +4606,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     } else {
                         int64_t val = res_buf[p];
                         if (sl->pred_op == AURA_OP_DIFF && sl->ref_a < i && col_i64[sl->ref_a])
-                            val = wadd(col_i64[sl->ref_a][k], val);
+                            val = wadd(scale10(col_i64[sl->ref_a][k], ref_shift[i]), val);
                         else if (shift_active[i])
                             val = wadd(val, 1);
                         xv[k] = val;
@@ -4589,26 +4681,26 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             } else if (op == AURA_OP_DIFF) {
                 if (DEC_LANE(&r, res_buf, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
                 const int64_t *restrict va = col_i64[sl->ref_a];
-                for (int64_t k = 0; k < n; k++) xv[k] = wadd(va[k], res_buf[k]);
+                for (int64_t k = 0; k < n; k++) xv[k] = wadd(scale10(va[k], ref_shift[i]), res_buf[k]);
                 if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
             } else if (op == AURA_OP_DIFF_PREV) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
                 else if (n <= 1 && skip_lane(&r) < 0) goto fail;
                 if (n > 0) xv[0] = seed0[i];
                 const int64_t *restrict va = col_i64[sl->ref_a];
-                for (int64_t k = 1; k < n; k++) xv[k] = wadd(va[k - 1], res_buf[k - 1]);
+                for (int64_t k = 1; k < n; k++) xv[k] = wadd(scale10(va[k - 1], ref_shift[i]), res_buf[k - 1]);
             } else if (op == AURA_OP_CLAMP_HI) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
                 const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
                 for (int64_t k = 0; k < n; k++) {
-                    int64_t hi = va[k] > vb[k] ? va[k] : vb[k];
+                    int64_t hi = scale10(va[k] > vb[k] ? va[k] : vb[k], ref_shift[i]);
                     xv[k] = wadd(hi, res_buf[k]);
                 }
             } else if (op == AURA_OP_CLAMP_LO) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
                 const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
                 for (int64_t k = 0; k < n; k++) {
-                    int64_t lo = va[k] < vb[k] ? va[k] : vb[k];
+                    int64_t lo = scale10(va[k] < vb[k] ? va[k] : vb[k], ref_shift[i]);
                     xv[k] = wdiff(lo, res_buf[k]);
                 }
             } else if (op == AURA_OP_PRODUCT) {
@@ -4616,7 +4708,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
                 int shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale;
                 for (int64_t k = 0; k < n; k++)
-                    xv[k] = wadd(eval_product_pred(va[k], vb[k], shift), res_buf[k]);
+                    xv[k] = wadd(eval_product_pred(va[k], vb[k], shift - ref_shift[i]), res_buf[k]);
             }
             if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
                 int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64);

@@ -329,6 +329,9 @@ it is used by `LADDER` (7.5).
 | `GRID` | `sv x[0]`, then `sv x[1]` if `n(i) >= 2` |
 | others | none |
 
+After them, a slot whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO` or `PRODUCT` stores
+`sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1).
+
 `x[k]` is the stored value of row `k` of the slot inside the block, after null filling (4.4).
 
 ### 4.4 Slot payloads and nulls
@@ -383,7 +386,7 @@ The lane has one item per present row (every row when dense), in row order, code
 Item decoding, for each row `k` that the lane covers:
 
 - special code 1: the row is null, stored value 0;
-- else, with `pred_op == DIFF`: `x[k] = x_ref_a[k] + r` (bit 0 of `omit_flags` is then not applied);
+- else, with `pred_op == DIFF`: `x[k] = S(x_ref_a[k]) + r` (5.1; bit 0 of `omit_flags` is then not applied);
 - else, with bit 0 set: `x[k] = r + 1`;
 - else: `x[k] = r`.
 
@@ -456,10 +459,10 @@ and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals
 | 2 | `GRID` | `n-2` | `r[k-2] = (x[k] - x[k-1]) - (x[k-1] - x[k-2])`, `k >= 2` | `x[0], x[1]` = seeds; `d = x[1] - x[0]`; for `k >= 2`: `d += r[k-2]`, `x[k] = x[k-1] + d` |
 | 3 | `SIGNED_STEP` | `n-1` | `t = x[k] - x[k-1]`; `r[k-1] = (a[k] != 0) ? -t : t` | `x[k] = x[k-1] + ((a[k] != 0) ? -r[k-1] : r[k-1])` |
 | 4 | `FLIP` | `n-1` | `r[k-1] = (x[k] != 0) XOR (x[k-1] != 0)` | `x[0]` = seed; `x[k] = x[k-1] XOR (r[k-1] AND 1)` |
-| 5 | `DIFF` | `n` | `r[k] = x[k] - a[k]` | `x[k] = a[k] + r[k]` |
-| 6 | `DIFF_PREV` | `n-1` | `r[k-1] = x[k] - a[k-1]`, `k >= 1` | `x[0]` = seed; `x[k] = a[k-1] + r[k-1]` |
-| 7 | `CLAMP_HI` | `n` | `r[k] = x[k] - max(a[k], b[k])` | `x[k] = max(a[k], b[k]) + r[k]` |
-| 8 | `CLAMP_LO` | `n` | `r[k] = min(a[k], b[k]) - x[k]` | `x[k] = min(a[k], b[k]) - r[k]` |
+| 5 | `DIFF` | `n` | `r[k] = x[k] - S(a[k])` | `x[k] = S(a[k]) + r[k]` |
+| 6 | `DIFF_PREV` | `n-1` | `r[k-1] = x[k] - S(a[k-1])`, `k >= 1` | `x[0]` = seed; `x[k] = S(a[k-1]) + r[k-1]` |
+| 7 | `CLAMP_HI` | `n` | `r[k] = x[k] - S(max(a[k], b[k]))` | `x[k] = S(max(a[k], b[k])) + r[k]` |
+| 8 | `CLAMP_LO` | `n` | `r[k] = S(min(a[k], b[k])) - x[k]` | `x[k] = S(min(a[k], b[k])) - r[k]` |
 | 9 | `PRODUCT` | `n` | `r[k] = x[k] - prod(a[k], b[k])` | `x[k] = prod(a[k], b[k]) + r[k]` |
 | 10 | `LADDER` | `n` | section 7.5 | section 7.5 |
 | 11 | `STATE` | `n` | section 7.3 | section 7.3 |
@@ -467,8 +470,20 @@ and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals
 Item counts are never negative: `n-1` and `n-2` mean `max(n-1, 0)` and `max(n-2, 0)`. `max` and `min`
 compare signed `int64` values. Seeded predictors restart at every block from the seeds of 4.3.
 
-`prod(a, b)` is `eval_product_pred(a, b, shift)` with `shift = scale(ref_a) + scale(ref_b) - scale(slot)`,
-using the stored `scale` bytes:
+**Reference shift.** Related columns are often related up to a power of ten: a notional is price times size
+at whatever tick sizes the source used, one timestamp is in milliseconds and another in microseconds. Each
+block therefore stores, for these five predictors, a decimal shift `k` (4.3) that moves the references into
+the slot's units. `S(v)` is `v * 10^k` (wrapping) when `k > 0`, `v` when `k == 0`, and, when `k < 0`, `v`
+divided by `D = 10^-k` rounding half away from zero: `(v + D/2) / D` for `v >= 0` and
+`-((|v| + D/2) / D)` otherwise, in unsigned 64-bit arithmetic on `|v|`. The writer chooses `k` per block
+(`choose_ref_shift`: the typical gap in decimal digits between value and prediction, +-1, or 0, whichever
+gives the smallest residuals, where a nonzero `k` must bring the prediction within 1/16 of the value on 3
+rows in 4: a unit change keeps a relation tight, while any column scaled far enough matches another's
+magnitude); `k = 0` is the plain predictor.
+
+`prod(a, b)` is `eval_product_pred(a, b, shift)` with
+`shift = scale(ref_a) + scale(ref_b) - scale(slot) - k`, using the stored `scale` bytes and the block's
+reference shift `k`:
 
 1. Compute `p = a * b` exactly (128-bit).
 2. If `shift > 0`: if `shift > 19` the prediction is 0. Otherwise divide by `10^shift`, rounding half away
@@ -1119,7 +1134,7 @@ Block (when decoded):
   whenever the counts are decoded, also when no child column is requested);
 - every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
-  `ladder_mode <= 1`); null-lane items 0 or 1; book seed counts `<= 2^24` each and together at most the
+  `ladder_mode <= 1`, reference shifts within `-18 ..= 18`); null-lane items 0 or 1; book seed counts `<= 2^24` each and together at most the
   child rows of the earlier blocks (7.4);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
   third lane exactly for `INT64` slots;

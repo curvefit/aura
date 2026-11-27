@@ -207,8 +207,9 @@ order to exploit, expect it to be close to Parquet rather than far ahead.
 ## How it works
 
 - **Prediction before coding.** Each column is predicted from its own earlier rows and, where it helps,
-  from columns to its left (a close from its open, an ask from its bid, a quantity from the quantity
-  resting at that price). Only the difference from the prediction is stored. The writer tries the same
+  from columns to its left (a close from its open, an ask from its bid, a notional from price times size,
+  a quantity from the quantity resting at that price), up to a power of ten, so tick sizes and time units
+  need not be declared. Only the difference from the prediction is stored. The writer tries the same
   candidates on every column, whatever it is called, prices them with the real coder on the first block,
   and records its choice in the file header, so a reader needs no guessing.
 - **Exact decimals.** A float column whose values are short decimals (prices, sizes) is stored as

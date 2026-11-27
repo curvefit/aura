@@ -119,3 +119,22 @@ def test_damaged_wide_decimal_exceptions_are_refused() -> None:
             seen.add("refused")
         b[pos] = orig
     assert "refused" in seen
+
+
+def test_relations_up_to_a_power_of_ten_are_found() -> None:
+    """Integer ticks at different tick sizes: the notional is price * qty / 10^3, the receive time is in
+    microseconds against an exchange time in milliseconds. Nobody declares the units."""
+    rng = np.random.default_rng(3)
+    n = 50_000
+    price = 25_000_000 + np.cumsum(rng.integers(-50, 51, n))          # 2 decimals
+    qty = rng.integers(1, 200_000, n)                                   # 3 decimals
+    quote = (price * qty + 500) // 1000                                 # 2 decimals, rounded half up
+    ts_ms = 1_700_000_000_000 + np.cumsum(rng.integers(0, 40, n))
+    recv_us = ts_ms * 1000 + rng.integers(200, 900, n)
+    t = {"ts_ms": ts_ms, "recv_us": recv_us, "price": price, "qty": qty, "quote": quote}
+    b = aura.write_bytes(t)
+    got = aura.read(b)
+    assert all(got[k].tolist() == v.tolist() for k, v in t.items())
+    cols = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert cols["quote"]["predictor"] == "product" and cols["quote"]["compressed_bytes"] < 200
+    assert cols["recv_us"]["refers_to"] == ["ts_ms"] and cols["recv_us"]["compressed_bytes"] < 1.3 * n

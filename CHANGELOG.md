@@ -14,6 +14,10 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   against the next level already resting in the book, which makes repeated snapshots of the same levels
   almost free.
 - Lead prices are reset at every block, so a block never depends on the one before it.
+- Every predictor that combines reference columns (`DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`,
+  `PRODUCT`) carries a per-block decimal shift: references are moved into the column's units by a power
+  of ten first. Notionals stored as integer ticks (`quote_qty = price * qty / 10^k`), timestamps in
+  different units and prices at different decimals now relate without anyone declaring scales.
 - New slot flag `EXCEPTIONS` (`0x20`): a decimal float column keeps the few values that miss its grid
   (an average one ULP off `x.x5`, a sub-penny print, `-0.0`, an infinity) bit for bit as per-block
   exceptions, instead of falling back to raw bits or a finer scale for the whole column. Such a column
