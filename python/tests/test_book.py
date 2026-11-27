@@ -312,3 +312,120 @@ def test_snapshot_feeds_stay_fast() -> None:
     top = aura.read(b, depth=1)
     assert top["bid_px"][-1, 0] == (mid[-1] - 1) / 100 and top["ask_px"][-1, 0] == (mid[-1] + 1) / 100
     assert took < 20, f"writing {msgs} snapshots took {took:.1f} s"
+
+
+# ----------------------------------------------------------------------------------- wide snapshot tables
+
+def wide_snapshots(n=3000, depth=5, seed=0, style="bid_{i}_price", missing=None, ints=False):
+    """A table with one row per snapshot and price/size columns per level, plus the book it describes."""
+    g = np.random.default_rng(seed)
+    mid = 10_000 + np.cumsum(g.integers(-2, 3, n))
+    cols = {"timestamp": 1_700_000_000_000 + np.cumsum(g.integers(1, 40, n)), "seq": np.arange(n) * 3}
+    names = {
+        "bid_{i}_price": lambda sd, i, k: f"{sd}_{i}_{'price' if k == 'px' else 'size'}",
+        "bids[{i}].price": lambda sd, i, k: f"{sd}s[{i}].{'price' if k == 'px' else 'amount'}",
+        "bid_px_{i}": lambda sd, i, k: f"{sd}_{'px' if k == 'px' else 'qty'}_{i + 1}",
+        "bp{i}": lambda sd, i, k: f"{sd[0]}{'p' if k == 'px' else 'v'}{i + 1}",
+    }[style]
+    have = np.full((2, n), depth)
+    if missing:
+        have = g.integers(0, depth + 1, (2, n))
+        have[:, : n // 2] = depth
+    for i in range(depth):
+        for s_i, sd in enumerate(("bid", "ask")):
+            gap = np.cumsum(g.integers(1, 4, n) * 0 + 1) * 0 + (i * 2 + g.integers(0, 2, n))
+            px = (mid - 1 - gap) if sd == "bid" else (mid + 1 + gap)
+            qt = g.integers(0, 50, n) * 5
+            if ints:
+                pxc, qtc = px.astype(np.int64), qt.astype(np.int64)
+            else:
+                pxc, qtc = np.round(px * 0.01, 2), np.round(qt * 0.1, 1)
+            gone = have[s_i] <= i
+            if missing == "nan":
+                pxc = np.where(gone, np.nan, pxc)
+                qtc = np.where(gone, np.nan, qtc)
+            elif missing == "null":
+                typ = pa.int64() if ints else pa.float64()
+                pxc = pa.array(pxc, type=typ, mask=gone)
+                qtc = pa.array(qtc, type=typ, mask=gone)
+            cols[names(sd, i, "px")] = pxc
+            cols[names(sd, i, "qt")] = qtc
+    return pa.table(cols)
+
+
+@pytest.mark.parametrize("style", ["bid_{i}_price", "bids[{i}].price", "bid_px_{i}", "bp{i}"])
+def test_wide_snapshot_tables_are_stored_as_a_book_and_come_back_identical(style):
+    t = wide_snapshots(style=style)
+    raw = aura.write_bytes(t)
+    info = aura.info(raw)
+    assert info["order_book"] and info["book_layout"] == "wide" and info["rows"] == t.num_rows
+    assert info["levels"] == t.num_rows * 10
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    plain = aura.write_bytes(t, fold=False)
+    assert not aura.info(plain)["order_book"]
+    assert_tables_identical(aura.read(plain, as_arrow=True), t)
+    got = aura.read(raw)
+    for nm in t.column_names:
+        assert_arrays_identical(got[nm], t[nm].to_numpy(), nm)
+
+
+@pytest.mark.parametrize("missing,ints", [("nan", False), ("null", False), ("null", True), (None, True)])
+def test_wide_snapshots_with_short_books(missing, ints):
+    t = wide_snapshots(n=2000, depth=6, seed=3, missing=missing, ints=ints)
+    raw = aura.write_bytes(t)
+    assert aura.info(raw)["book_layout"] == "wide"
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    assert sum(b.num_rows for b in aura.scan(raw, as_arrow=True)) == t.num_rows
+
+
+def test_wide_snapshot_projection_time_window_scan_and_depth():
+    t = wide_snapshots(n=150_000, depth=4, seed=5)
+    raw = aura.write_bytes(t)
+    assert aura.info(raw)["blocks"] >= 3
+    ts = t["timestamp"].to_numpy()
+    lo, hi = int(ts[70_000]), int(ts[70_050])
+    win = t.slice(70_000, 51)
+    assert_tables_identical(aura.read(raw, start=lo, end=hi, as_arrow=True), win)
+    cols = ["ask_2_size", "timestamp", "bid_0_price"]
+    assert_tables_identical(aura.read(raw, columns=cols, start=lo, end=hi, as_arrow=True), win.select(cols))
+    assert_tables_identical(aura.read(raw, columns=["seq"], as_arrow=True), t.select(["seq"]))
+    assert_tables_identical(aura.read(raw, columns=["bid_3_size"], as_arrow=True), t.select(["bid_3_size"]))
+    assert aura.read(raw, columns=[]) == {}
+    with pytest.raises(KeyError):
+        aura.read(raw, columns=["price"])
+    assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
+    parts = list(aura.scan(raw, columns=["bid_1_price", "seq"]))
+    assert np.array_equal(np.concatenate([p["bid_1_price"] for p in parts]), t["bid_1_price"].to_numpy())
+    assert list(parts[0]) == ["bid_1_price", "seq"]
+
+    top = aura.read(raw, depth=4, start=lo, end=hi)
+    live = np.stack([win[f"bid_{i}_size"].to_numpy() for i in range(4)], 1) > 0
+    want_px = np.stack([win[f"bid_{i}_price"].to_numpy() for i in range(4)], 1)
+    for r in range(len(win)):  # the depth view lists resting levels best first, skipping zero sizes
+        px = np.unique(want_px[r][live[r]])[::-1]
+        assert np.allclose(top["bid_px"][r][: len(px)], px), r
+
+
+def test_tables_that_only_look_like_snapshots_are_stored_as_they_are():
+    base = wide_snapshots(n=500, depth=3, seed=9)
+    cases = {}
+    d = base.to_pydict()
+    d["bid_1_price"][7] = float("nan")                       # a hole above a present level
+    cases["hole"] = pa.table(d)
+    d = base.to_pydict()
+    d["ask_0_size"][3] = -1.0                                # negative quantity
+    cases["negative"] = pa.table(d)
+    d = base.to_pydict()
+    d["bid_0_price"][11] = 1 / 3                             # not an exact decimal
+    cases["inexact"] = pa.table(d)
+    cases["no quantity for a level"] = base.drop_columns(["ask_2_size"])
+    cases["one side"] = base.select([n for n in base.column_names if not n.startswith("ask")])
+    cases["float32 levels"] = base.set_column(base.column_names.index("bid_0_price"), "bid_0_price",
+                                              base["bid_0_price"].cast(pa.float32()))
+    for what, t in cases.items():
+        raw = aura.write_bytes(t)
+        assert not aura.info(raw)["order_book"], what
+        assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    # an ordinary quotes table is not a book either
+    q = pa.table({"ts": [1, 2, 3], "bid_px": [1.0, 1.1, 1.2], "ask_px": [1.2, 1.3, 1.4], "bid_qty": [1, 2, 3], "ask_qty": [3, 2, 1]})
+    assert not aura.info(aura.write_bytes(q))["order_book"]

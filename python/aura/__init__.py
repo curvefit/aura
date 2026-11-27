@@ -1136,44 +1136,15 @@ def _split_book(
     return parent, [("bids", -1, n_bid), ("asks", 1, n_ask)], child, meta
 
 
-def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, price: str | None, qty: str | None,
-                 snapshot: str | None | bool, message_columns: Sequence[str], side_values: tuple[Any, Any] | None,
-                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str, lossy: bool) -> Any:
-    raw_cols = T.table_columns(data)
-    names = list(raw_cols)
-    cols = {n: T.normalize(n, c) for n, c in raw_cols.items()}
-    lens = {len(c) for c in cols.values()}
-    if len(lens) > 1:
-        raise AuraTypeError("columns have different lengths")
-    ts = ts or _first_name(names, ("ts", "timestamp", "time", "ts_event", "event_time", "exchange_ts", "origin_time"))
-    side = side or _first_name(names, ("side", "is_bid", "side_is_bid", "is_buy", "is_ask", "bid_ask"))
-    price = price or _first_name(names, ("price", "px"))
-    qty = qty or _first_name(names, ("qty", "size", "amount", "quantity", "volume", "sz"))
-    if snapshot is None:
-        snapshot = _first_name(names, ("is_snapshot", "snapshot"))
-    elif snapshot is False:
-        snapshot = None
-    missing = [w for w, v in (("ts", ts), ("side", side), ("price", price), ("qty", qty)) if v is None]
-    if missing:
-        raise ValueError(
-            f"could not find the {'/'.join(missing)} column(s) by name among {names}; "
-            f"pass {', '.join(m + '=...' for m in missing)}"
-        )
-    assert ts and side and price and qty
-    if snapshot and T.base_type(cols[snapshot].logical) != "bool":
-        raise AuraTypeError(f"snapshot column {snapshot!r} must be boolean, is {cols[snapshot].logical}")
-    for k in message_columns:
-        if k in (price, qty, side):
-            raise ValueError(f"message_columns: {k!r} is the {'side' if k == side else 'price/quantity'} column")
-    parent, groups, child, meta = _split_book(cols, ts, side, snapshot, list(message_columns), side_values,
-                                              level_only=(price, qty))
-    meta.update({"price": price, "qty": qty, "snapshot": snapshot, "ts": ts})
-
+def _book_schema(parent: list[Column], child: list[Column], ts: str | None, price: str, qty: str,
+                 snapshot: str | None, block_size: int, profile: str) -> tuple[Any, list[Plan], list[Column]]:
+    """Two-level schema for an order book: message columns, then price (ladder) and quantity (resting state)."""
     lib = load_lib()
     raw = AuraSchemaC()
     lib.aura_schema_init(byref(raw))
     raw.block_target = _check_block_size(block_size)
     raw.profile = _profile_code(profile)
+    raw.ts_slot = AURA_TS_NONE
     raw.num_groups = 2
     raw.group_names[0].value, raw.group_names[1].value = b"bids", b"asks"
     raw.group_dirs[0], raw.group_dirs[1] = -1, 1
@@ -1182,7 +1153,7 @@ def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, pric
     for col in parent:
         p = _plan_column(col, streaming=False)
         fl = p.flags | (AURA_SF_SNAP_CLEAR if col.name == snapshot else 0)
-        if col.name == ts:
+        if ts is not None and col.name == ts:
             idx = _add_slot(raw, col.name, p.kind, 0, p.scale, fl, AURA_OP_STEP, 0xFF, 0xFF, AURA_CTX_NONE)
             if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or fl & AURA_SF_NULLABLE:
                 raise AuraTypeError(f"time column {ts!r} must be a non-null number or timestamp, is {col.logical}")
@@ -1216,14 +1187,291 @@ def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, pric
         p = _plan_column(col, streaming=False)
         _add_slot(raw, col.name, p.kind, 1, p.scale, p.flags)
         plans.append(p)
+    return raw, plans, [by[price], by[qty]] + rest
 
+
+
+def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, price: str | None, qty: str | None,
+                 snapshot: str | None | bool, message_columns: Sequence[str], side_values: tuple[Any, Any] | None,
+                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str, lossy: bool) -> Any:
+    raw_cols = T.table_columns(data)
+    names = list(raw_cols)
+    cols = {n: T.normalize(n, c) for n, c in raw_cols.items()}
+    lens = {len(c) for c in cols.values()}
+    if len(lens) > 1:
+        raise AuraTypeError("columns have different lengths")
+    ts = ts or _first_name(names, ("ts", "timestamp", "time", "ts_event", "event_time", "exchange_ts", "origin_time"))
+    side = side or _first_name(names, ("side", "is_bid", "side_is_bid", "is_buy", "is_ask", "bid_ask"))
+    price = price or _first_name(names, ("price", "px"))
+    qty = qty or _first_name(names, ("qty", "size", "amount", "quantity", "volume", "sz"))
+    if snapshot is None:
+        snapshot = _first_name(names, ("is_snapshot", "snapshot"))
+    elif snapshot is False:
+        snapshot = None
+    missing = [w for w, v in (("ts", ts), ("side", side), ("price", price), ("qty", qty)) if v is None]
+    if missing:
+        raise ValueError(
+            f"could not find the {'/'.join(missing)} column(s) by name among {names}; "
+            f"pass {', '.join(m + '=...' for m in missing)}"
+        )
+    assert ts and side and price and qty
+    if snapshot and T.base_type(cols[snapshot].logical) != "bool":
+        raise AuraTypeError(f"snapshot column {snapshot!r} must be boolean, is {cols[snapshot].logical}")
+    for k in message_columns:
+        if k in (price, qty, side):
+            raise ValueError(f"message_columns: {k!r} is the {'side' if k == side else 'price/quantity'} column")
+    parent, groups, child, meta = _split_book(cols, ts, side, snapshot, list(message_columns), side_values,
+                                              level_only=(price, qty))
+    meta.update({"price": price, "qty": qty, "snapshot": snapshot, "ts": ts})
+
+    raw, plans, child = _book_schema(parent, child, ts, price, qty, snapshot, block_size, profile)
     w = Writer(path, Schema(_raw=raw), metadata=metadata, lossy=lossy)
     w._inferred = True
     w._streaming = False
     w._preset_plans = plans
     w._extra_meta[T.META_BOOK] = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     w._order = names
-    return w, parent, groups, [by[price], by[qty]] + rest
+    return w, parent, groups, child
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Wide snapshot tables: one row per snapshot, one price and one quantity column per level and side
+# ----------------------------------------------------------------------------------------------------------
+
+_PX_WORDS = ("price", "px", "p")
+_QT_WORDS = ("size", "qty", "amount", "quantity", "volume", "vol", "sz", "q", "s", "v")
+_WIDE_PATTERNS = (
+    # bid_0_price, bids[0].price, bid0px, ask.3.size
+    re.compile(r"^(?P<side>bid|ask|b|a)s?[\[._]?(?P<idx>\d+)[\]._]*(?P<what>[a-z]+)$"),
+    # bid_price_0, bid_px1, ask_size_03, bp1 / av1
+    re.compile(r"^(?P<side>bid|ask|b|a)s?[._]?(?P<what>[a-z]+?)[._]?(?P<idx>\d+)$"),
+)
+
+
+def _wide_layout(names: Sequence[str]) -> dict[str, Any] | None:
+    """Recognise a per-level snapshot layout from the column names alone.
+
+    Returns the level columns of each side in depth order, or None. Every level of both sides must have
+    one price and one quantity column, the level numbers must be consecutive, and one naming pattern
+    must cover all of them; anything less regular is not treated as a book.
+    """
+    for pat in _WIDE_PATTERNS:
+        found: dict[tuple[int, int], dict[str, str]] = {}
+        ok = True
+        for nm in names:
+            m = pat.match(nm.lower())
+            if not m:
+                continue
+            what = m.group("what")
+            kind = "px" if what in _PX_WORDS else "qt" if what in _QT_WORDS else None
+            if kind is None:
+                continue
+            key = (0 if m.group("side").startswith("b") else 1, int(m.group("idx")))
+            if kind in found.setdefault(key, {}):
+                ok = False
+                break
+            found[key][kind] = nm
+        if not ok or not found:
+            continue
+        sides = []
+        for sd in (0, 1):
+            idx = sorted(i for (g, i) in found if g == sd)
+            if len(idx) < 2 or idx != list(range(idx[0], idx[0] + len(idx))):
+                break
+            lv = [found[(sd, i)] for i in idx]
+            if any("px" not in d or "qt" not in d for d in lv):
+                break
+            sides.append(lv)
+        if len(sides) == 2:
+            return {"bids": sides[0], "asks": sides[1]}
+    return None
+
+
+def _unique_name(base: str, taken: Iterable[str]) -> str:
+    taken = set(taken)
+    name = base
+    k = 2
+    while name in taken:
+        name = f"{base}_{k}"
+        k += 1
+    return name
+
+
+def _fold_wide(cols: dict[str, Column], layout: dict[str, Any]) \
+        -> tuple[list[Column], list[tuple[str, int, np.ndarray]], list[Column], dict[str, Any]] | None:
+    """Wide snapshot columns -> message columns, level counts and (price, quantity) level columns.
+
+    Returns None when the table cannot be rebuilt exactly from that form; the caller then stores it as it is.
+    A level may be missing (NaN, or null) only together in price and quantity and only at the deep end of
+    its side, which is how feeds pad a book that has fewer levels than the table has columns.
+    """
+    lv = layout["bids"] + layout["asks"]
+    db = len(layout["bids"])
+    pxn, qtn = [d["px"] for d in lv], [d["qt"] for d in lv]
+    kinds = []
+    for group in (pxn, qtn):
+        logical = {cols[n].logical for n in group}
+        if len(logical) != 1 or next(iter(logical)) not in ("double", "int64"):
+            return None
+        kinds.append(next(iter(logical)))
+    n = len(cols[pxn[0]].values)
+    if n == 0:
+        return None
+    has_null = any(cols[x].nulls is not None and cols[x].nulls.any() for x in pxn + qtn)
+
+    def stack(group: list[str], logical: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+        v = np.stack([np.asarray(cols[x].values) for x in group], axis=1)
+        nl = None
+        if has_null:
+            nl = np.stack([cols[x].nulls if cols[x].nulls is not None else np.zeros(n, np.bool_) for x in group],
+                          axis=1).astype(np.bool_)
+        nan = np.isnan(v) if logical == "double" else None
+        if nan is not None and nl is not None:
+            nan &= ~nl
+        return v, nl, (nan if nan is not None and nan.any() else None)
+
+    P, pnull, pnan = stack(pxn, kinds[0])
+    Q, qnull, qnan = stack(qtn, kinds[1])
+    missing_kind = None
+    miss = None
+    if has_null:
+        if pnan is not None or qnan is not None or not np.array_equal(pnull, qnull):
+            return None
+        missing_kind, miss = "null", pnull
+    elif pnan is not None or qnan is not None:
+        if pnan is None or qnan is None or not np.array_equal(pnan, qnan):
+            return None
+        canon = np.float64("nan").view(np.uint64)
+        if (P.view(np.uint64)[pnan] != canon).any() or (Q.view(np.uint64)[pnan] != canon).any():
+            return None
+        missing_kind, miss = "nan", pnan
+    if miss is not None:
+        for blk in (miss[:, :db], miss[:, db:]):
+            if (blk[:, 1:] < blk[:, :-1]).any():   # a present level below a missing one
+                return None
+        nb = (db - miss[:, :db].sum(axis=1)).astype(np.int64)
+        na = (len(lv) - db - miss[:, db:].sum(axis=1)).astype(np.int64)
+        px, qt = P[~miss], Q[~miss]
+    else:
+        nb = np.full(n, db, np.int64)
+        na = np.full(n, len(lv) - db, np.int64)
+        px, qt = P.reshape(-1), Q.reshape(-1)
+    if (qt < 0).any():
+        return None
+
+    level_names = set(pxn + qtn)
+    parent = [c for nm, c in cols.items() if nm not in level_names]
+    taken = [c.name for c in parent]
+    price = _unique_name("price", taken)
+    qty = _unique_name("qty", taken + [price])
+    snap = _unique_name("is_snapshot", taken + [price, qty])
+    parent.append(Column(snap, "bool", np.ones(n, np.bool_), None))
+    child = [Column(price, kinds[0], np.ascontiguousarray(px), None), Column(qty, kinds[1], np.ascontiguousarray(qt), None)]
+    meta = {"version": 1, "layout": "wide", "order": list(cols), "bids": layout["bids"], "asks": layout["asks"],
+            "price": price, "qty": qty, "snapshot": snap, "missing": missing_kind}
+    return parent, [("bids", -1, nb), ("asks", 1, na)], child, meta
+
+
+def _write_wide_book(path: Any, data: Any, *, ts: Any, metadata: Any, block_size: int, profile: str,
+                     lossy: bool) -> Any:
+    """Store a wide snapshot table as an order book. Returns NotImplemented when the table is not one."""
+    try:
+        raw_cols = T.table_columns(data)
+    except Exception:
+        return NotImplemented
+    names = list(raw_cols)
+    layout = _wide_layout(names)
+    if layout is None:
+        return NotImplemented
+    cols = {nm: T.normalize(nm, c) for nm, c in raw_cols.items()}
+    if len({len(c.values[0]) if isinstance(c.values, tuple) else len(c.values) for c in cols.values()}) > 1:
+        return NotImplemented  # the plain writer reports unequal lengths
+    folded = _fold_wide(cols, layout)
+    if folded is None:
+        return NotImplemented
+    parent, groups, child, meta = folded
+    msg_names = [c.name for c in parent if c.name != meta["snapshot"]]
+    if ts is False:
+        tname = None
+    elif isinstance(ts, str):
+        if ts not in msg_names:
+            return NotImplemented
+        tname = ts
+    else:
+        tname = _first_name(msg_names, ("ts", "timestamp", "time", "ts_event", "event_time", "exchange_ts", "origin_time"))
+    if tname is not None:
+        tcol = next(c for c in parent if c.name == tname)
+        tplan = _plan_column(tcol, streaming=False)
+        if tplan.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or tplan.flags & AURA_SF_NULLABLE:
+            tname = None
+    try:
+        raw, plans, child = _book_schema(parent, child, tname, meta["price"], meta["qty"], meta["snapshot"],
+                                         block_size, profile)
+    except AuraTypeError:
+        return NotImplemented  # e.g. prices that are not exact decimals: keep the table as plain columns
+    meta["ts"] = tname
+    w = Writer(path, Schema(_raw=raw), metadata=metadata, lossy=lossy)
+    w._inferred = True
+    w._streaming = False
+    w._preset_plans = plans
+    w._extra_meta[T.META_BOOK] = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    w._order = [c.name for c in parent] + [c.name for c in child]
+    try:
+        w.write({c.name: c for c in parent}, groups=groups, child={c.name: c for c in child})
+        return w.finish()
+    except BaseException:
+        w.close()
+        raise
+
+
+def _unfold_wide(meta: dict[str, Any], want: Sequence[str], px: np.ndarray | None, qt: np.ndarray | None,
+                 nb: np.ndarray, na: np.ndarray, as_arrow: bool) -> dict[str, Any]:
+    """Level columns of a wide snapshot table from the stored level rows (bids then asks per message)."""
+    lv = meta["bids"] + meta["asks"]
+    db, d = len(meta["bids"]), len(meta["bids"]) + len(meta["asks"])
+    n = len(nb)
+    full = bool((nb == db).all() and (na == d - db).all())
+    where = None
+    if not full:
+        # position of every stored level inside its message's row of d slots
+        tot = nb + na
+        start = np.cumsum(tot) - tot
+        within = np.arange(int(tot.sum()), dtype=np.int64) - np.repeat(start, tot)
+        slot = within + np.repeat(db - nb, tot) * (within >= np.repeat(nb, tot))
+        where = (np.repeat(np.arange(n, dtype=np.int64), tot), slot)
+    out: dict[str, Any] = {}
+    grids: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+    for key, flat in (("px", px), ("qt", qt)):
+        if flat is None:
+            continue
+        if full:
+            grids[key] = (flat.reshape(n, d), None)
+        else:
+            if flat.dtype.kind == "f":
+                g = np.full((n, d), np.nan, dtype=flat.dtype)
+            else:
+                g = np.zeros((n, d), dtype=flat.dtype)
+            g[where] = flat
+            absent = np.ones((n, d), np.bool_)
+            absent[where] = False
+            grids[key] = (g, absent)
+    col_of = {}
+    for j, names in enumerate(lv):
+        col_of[names["px"]] = ("px", j)
+        col_of[names["qt"]] = ("qt", j)
+    as_null = meta.get("missing") == "null"
+    for nm in want:
+        key, j = col_of[nm]
+        g, absent = grids[key]
+        v = np.ascontiguousarray(g[:, j])
+        mask = absent[:, j] if (absent is not None and as_null) else None
+        if mask is not None and not mask.any():
+            mask = None
+        if as_arrow:
+            out[nm] = pa.array(v, mask=mask) if mask is not None else pa.array(v)
+        else:
+            out[nm] = np.ma.MaskedArray(v, mask=mask) if mask is not None else v
+    return out
 
 
 def _write_book_impl(path: Any, data: Any, **kw: Any) -> bytes | None:
@@ -1283,7 +1531,13 @@ def write_book(
 # ======================================================================================================
 
 def _write_impl(path: Any, data: Any, *, schema: Schema | None, ts: Any, metadata: Any, block_size: int,
-                profile: str, lossy: bool, groups: Any, child_data: Any, group_by: Any) -> bytes | None:
+                profile: str, lossy: bool, groups: Any, child_data: Any, group_by: Any,
+                fold: bool = True) -> bytes | None:
+    if fold and schema is None and groups is None and child_data is None and group_by is None:
+        out = _write_wide_book(path, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile,
+                               lossy=lossy)
+        if out is not NotImplemented:
+            return out
     if group_by is not None:
         pkeys, side_col = group_by
         pk = [pkeys] if isinstance(pkeys, str) else list(pkeys)
@@ -1335,6 +1589,7 @@ def write(
     groups: Sequence[tuple[str, int, Any]] | None = None,
     child_data: Any = None,
     group_by: tuple[Iterable[str] | str, str] | None = None,
+    fold: bool = True,
 ) -> None:
     """Write a table to ``path``. No configuration is needed.
 
@@ -1360,12 +1615,16 @@ def write(
                  time-range reads cheaper and files slightly larger.
     profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort.
     lossy:       allow rounding floats to the decimals declared in ``schema``.
+    fold:        a table of order-book snapshots with one price and one quantity column per level
+                 (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...) is stored
+                 as an order book, which is usually much smaller; ``aura.read`` still returns the same
+                 table, and ``depth=K`` reads work on it. ``False`` stores the columns as they are.
 
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
     """
     _write_impl(path, data, schema=schema, ts=ts, metadata=metadata, block_size=block_size, profile=profile,
-                lossy=lossy, groups=groups, child_data=child_data, group_by=group_by)
+                lossy=lossy, groups=groups, child_data=child_data, group_by=group_by, fold=fold)
 
 
 def write_bytes(
@@ -1380,10 +1639,12 @@ def write_bytes(
     groups: Sequence[tuple[str, int, Any]] | None = None,
     child_data: Any = None,
     group_by: tuple[Iterable[str] | str, str] | None = None,
+    fold: bool = True,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
     out = _write_impl(None, data, schema=schema, ts=ts, metadata=metadata, block_size=block_size,
-                      profile=profile, lossy=lossy, groups=groups, child_data=child_data, group_by=group_by)
+                      profile=profile, lossy=lossy, groups=groups, child_data=child_data, group_by=group_by,
+                      fold=fold)
     assert out is not None
     return out
 
@@ -1456,6 +1717,7 @@ class _File:
             if buf.size < 16 or bytes(buf[:4]) != b"AURA":
                 raise AuraError("the buffer is not an Aura file (it does not start with the magic bytes 'AURA')")
             self._keep = buf
+            self.nbytes = int(buf.size)
             _check(self.lib.aura_file_open_mem(byref(self.ptr), buf.ctypes.data_as(POINTER(c_uint8)), buf.size,
                                                int(verify_crc)), "cannot read buffer")
         else:
@@ -1470,6 +1732,7 @@ class _File:
             if os.path.isdir(path):
                 raise IsADirectoryError(f"{path!r} is a directory, not an Aura file")
             size = os.path.getsize(path)
+            self.nbytes = int(size)
             with open(path, "rb") as fh:
                 magic = fh.read(4)
             if size < 16 or magic != b"AURA":
@@ -1805,6 +2068,7 @@ def read(
     nested: bool = False,
     threads: int = 0,
     verify_crc: bool = True,
+    _counts: bool = False,
 ) -> Any:
     """Read an Aura file (a path, or the bytes of a file).
 
@@ -1848,6 +2112,9 @@ def read(
 
         if depth is not None:
             return _read_depth(f, int(depth), b0.value, b1.value, p_rows, t_lo, t_hi, as_float, threads, verify_crc)
+
+        if f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2 and not nested:
+            return _read_wide(source, f.book, columns, start, end, as_arrow, as_float, threads, verify_crc)
 
         flat_book = f.book is not None and f.book.get("layout") == "flat" and f.ngroups == 2 and not nested
         side_name = f.book["side"] if flat_book else None  # type: ignore[index]
@@ -1963,7 +2230,7 @@ def read(
                 nb = np.repeat(nb, per_row) if nb is not None else None
             result[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
 
-        if f.ngroups > 0 and not flat_book and columns is None:
+        if f.ngroups > 0 and not flat_book and (columns is None or _counts):
             for g in range(f.ngroups):
                 gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
                 result[f"_{gn}_count"] = pa.array(group_arrs[g]) if as_arrow else group_arrs[g]
@@ -1978,6 +2245,47 @@ def read(
                     )
             return pa.table(result) if result else pa.table({})
         return result
+
+
+def _wide_request(meta: dict[str, Any], columns: Iterable[str] | None) -> tuple[list[str], list[str], list[str]]:
+    """Requested names (in output order) split into message columns and level columns of a wide book."""
+    natural = list(meta["order"])
+    if columns is None:
+        req = natural
+    else:
+        req = list(columns)
+        for nm in req:
+            if nm not in natural:
+                raise KeyError(f"no column named {nm!r}; available: {natural}")
+        if len(set(req)) != len(req):
+            raise ValueError("`columns` lists a name twice")
+    levels = _wide_level_names(meta)
+    return req, [nm for nm in req if nm not in levels], [nm for nm in req if nm in levels]
+
+
+def _wide_level_names(meta: dict[str, Any]) -> set[str]:
+    return {d[k] for d in meta["bids"] + meta["asks"] for k in ("px", "qt")}
+
+
+def _read_wide(source: Any, meta: dict[str, Any], columns: Iterable[str] | None, start: Any, end: Any,
+               as_arrow: bool, as_float: bool, threads: int, verify_crc: bool) -> Any:
+    """Read a wide snapshot table that was stored as an order book: message columns as they are, level
+    columns rebuilt from the stored level rows."""
+    req, msg, lvl = _wide_request(meta, columns)
+    common = dict(start=start, end=end, as_float=as_float, threads=threads, verify_crc=verify_crc, nested=True)
+    parts: dict[str, Any] = {}
+    if msg or not lvl:
+        got = read(source, columns=msg, as_arrow=as_arrow, **common)
+        parts.update({nm: got[nm] for nm in msg})
+    if lvl:
+        levels = meta["bids"] + meta["asks"]
+        need = [meta[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
+        inner = read(source, columns=need, as_arrow=False, _counts=True, **common)
+        parts.update(_unfold_wide(meta, lvl, inner.get(meta["price"]), inner.get(meta["qty"]),
+                                  np.asarray(inner["_bids_count"]), np.asarray(inner["_asks_count"]), as_arrow))
+    if as_arrow:
+        return pa.table({nm: parts[nm] for nm in req}) if req else pa.table({})
+    return {nm: parts[nm] for nm in req}
 
 
 def read_table(source: Any, **kwargs: Any) -> Any:
@@ -2039,9 +2347,9 @@ def scan(
     """Iterate over a file one block at a time (about 65,536 rows) in bounded memory.
 
     Yields ``{name: numpy array}`` (or a ``pyarrow.RecordBatch`` with ``as_arrow=True``) per block, with
-    the same dtypes ``aura.read`` returns. Arrays are fresh copies and safe to keep. For order-book files
-    the message and level columns of a block have different lengths and ``_bids_count`` / ``_asks_count``
-    say how many levels belong to each message.
+    the same dtypes ``aura.read`` returns. Arrays are fresh copies and safe to keep. For files written
+    with ``write_book`` the message and level columns of a block have different lengths and
+    ``_bids_count`` / ``_asks_count`` say how many levels belong to each message.
     """
     if as_arrow and pa is None:
         raise ImportError("as_arrow=True needs pyarrow (pip install pyarrow)")
@@ -2050,7 +2358,14 @@ def scan(
     f = _File(source, verify_crc)
     try:
         natural = [f.names[i] for i in f.column_order()]
-        req = list(columns) if columns is not None else natural
+        wide = f.book if (f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2) else None
+        if wide is not None:
+            # a wide snapshot table stored as an order book: decode its level rows, yield the wide columns
+            final_req, msg, lvl = _wide_request(wide, columns)
+            levels = wide["bids"] + wide["asks"]
+            req = msg + [wide[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
+        else:
+            req = list(columns) if columns is not None else natural
         for nm in req:
             if nm not in natural:
                 raise KeyError(f"no column named {nm!r}; available: {natural}")
@@ -2090,6 +2405,16 @@ def scan(
                         gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
                         ga = np.ctypeslib.as_array(bc.group_counts[g], shape=(pr,)).copy()
                         out[f"_{gn}_count"] = pa.array(ga) if as_arrow else ga
+                if wide is not None:
+                    def plain(x: Any) -> Any:
+                        return None if x is None else (x.to_numpy(zero_copy_only=False) if as_arrow else np.asarray(x))
+                    parts = {nm: out[nm] for nm in msg}
+                    if lvl:
+                        parts.update(_unfold_wide(wide, lvl, plain(out.get(wide["price"])), plain(out.get(wide["qty"])),
+                                                  plain(out["_bids_count"]), plain(out["_asks_count"]), as_arrow))
+                    final = {nm: parts[nm] for nm in final_req}
+                    yield pa.RecordBatch.from_arrays(list(final.values()), names=list(final.keys())) if as_arrow else final
+                    continue
                 if as_arrow and f.ngroups == 0:
                     yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
                 else:
@@ -2104,12 +2429,16 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
     """Describe a file without decoding it.
 
     Returns ``rows``, ``columns`` (name, original ``type``, physical ``storage``, ``decimals``,
-    ``nullable``, chosen ``predictor`` and what it ``refers_to``), ``blocks``, ``block_size``,
-    the time column and its ``time_range``, user ``metadata`` and, for order books, ``levels``.
+    ``nullable``, chosen ``predictor``, what it ``refers_to`` and its ``compressed_bytes``), ``blocks``,
+    ``block_size``, the time column and its ``time_range``, user ``metadata`` and, for order books,
+    ``levels``. ``file_bytes`` is the whole file; ``overhead_bytes`` is the part that belongs to no
+    column (header, block directory, row counts, order-book seeds).
     """
     with _File(source, True) as f:
         lib = f.lib
         cols = []
+        sizes = (c_int64 * (f.nslots + 1))()
+        _check(lib.aura_file_slot_bytes(f.ptr, sizes), "info")
         for i in f.column_order():
             sl = f.sc.slots[i]
             refs = [f.names[r] for r in (sl.ref_a, sl.ref_b) if r != 0xFF and r < f.nslots]
@@ -2124,6 +2453,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
                 "predictor": _OP_NAMES.get(int(sl.pred_op), str(sl.pred_op)),
                 "refers_to": refs,
                 "context": _CTX_NAMES.get(int(sl.ctx_mode), str(sl.ctx_mode)),
+                "compressed_bytes": int(sizes[i]),
             })
         nblocks = int(lib.aura_file_num_blocks(f.ptr))
         parent_rows = int(lib.aura_file_parent_rows(f.ptr))
@@ -2143,10 +2473,13 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
             "time_range": time_range,
             "metadata": {k: v for k, v in f.meta.items() if not k.startswith("aura:")},
             "order_book": f.ngroups > 0,
+            "file_bytes": int(f.nbytes),
         }
+        out["overhead_bytes"] = out["file_bytes"] - sum(int(sizes[i]) for i in range(f.nslots))
         if f.ngroups > 0:
             out["messages"] = parent_rows
             out["levels"] = child_rows
+            out["book_layout"] = (f.book or {}).get("layout", "nested")
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = parent_rows, child_rows, nblocks
         return out
