@@ -31,6 +31,8 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - The build without AVX2 compiles without warnings.
 - In a price-keyed order book the writer refuses a price of `INT64_MIN` (the depth view's mark for a
   missing level) and a negative quantity, which the depth view would misread.
+- A block's book seed may hold at most as many levels as there are child rows in earlier blocks. A 3 KB
+  damaged file could claim 2^24 levels and take 4 GB before it was refused; it is now refused at once.
 
 ### Python
 

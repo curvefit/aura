@@ -2511,12 +2511,18 @@ static int bht_write_seed(BufW *w, const BookHT *b, int n_groups, int n_state_co
     return w->err ? -1 : 0;
 }
 
-/* Read block-start BookHT snapshot seed and populate BookHT + BBO bitsets */
-static int bht_read_seed(BufR *r, BookHT *b, int n_groups, int n_state_cols, int skip_only) {
+/* Read block-start BookHT snapshot seed and populate BookHT + BBO bitsets.
+   Every resting level was set by a child row of an earlier block, so the seed holds at most
+   `child_before` levels in all; a larger count is damage (and would cost memory out of all proportion
+   to the bytes that claim it). */
+static int bht_read_seed(BufR *r, BookHT *b, int n_groups, int n_state_cols, int skip_only, int64_t child_before) {
     if (!skip_only) bht_reset(b);
+    uint64_t total = 0;
     for (int g = 0; g < n_groups; g++) {
         uint64_t cnt = br_uv(r);
         if (r->err || cnt > (1ULL << 24)) return -1;
+        total += cnt;
+        if (child_before < 0 || total > (uint64_t)child_before) return -1;
         if (cnt == 0) continue;
         int64_t k0 = br_sv(r);
         if (r->err) return -1;
@@ -3879,7 +3885,7 @@ static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t slot, int64_t n) {
 /* str_counts[i]: dictionary size of STR slot i (ids on emitted rows are validated against it) */
 static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws,
                         const uint8_t *buf, int64_t len,
-                        int64_t exp_parent, int64_t exp_child,
+                        int64_t exp_parent, int64_t exp_child, int64_t child_before,
                         int64_t p_row0, int64_t c_row0,
                         const AuraMask *exec_mask, const AuraMask *want_mask,
                         AuraColOut *out_cols, int64_t **out_group_counts,
@@ -3978,7 +3984,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
         if (n_state_cols > 0) {
             int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
-            if (bht_read_seed(&r, bht, seed_groups, n_state_cols, !need_child_replay) < 0) goto fail;
+            if (bht_read_seed(&r, bht, seed_groups, n_state_cols, !need_child_replay, child_before) < 0) goto fail;
         }
         memset(bht->prev_lead_px, 0, sizeof(bht->prev_lead_px));
         memset(bht->has_lead_px, 0, sizeof(bht->has_lead_px));
@@ -5718,7 +5724,7 @@ static void *read_worker(void *arg) {
             break;
         }
         int rc = decode_block(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
-                              bi->parent_rows, bi->child_rows,
+                              bi->parent_rows, bi->child_rows, bi->child_row0,
                               bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
                               &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
                               J->dsink, J->use_nt);
@@ -5978,7 +5984,7 @@ int aura_file_slot_bytes(const AuraFile *f, int64_t *out) {
     for (int64_t b = 0; b < f->nblocks && rc == AURA_OK; b++) {
         const AuraBlockInfo *bi = &f->blocks[b];
         rc = decode_block(&f->schema, f->str_count, ws, f->data + bi->offset, (int64_t)bi->len,
-                          bi->parent_rows, bi->child_rows, 0, 0, &none, &none, NULL, NULL, NULL, 0);
+                          bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0, &none, &none, NULL, NULL, NULL, 0);
     }
     ws->slot_bytes = NULL;
     tls_ws_give(ws);
@@ -6010,7 +6016,7 @@ int aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *w
     WorkerScratch *ws = tls_ws_take();
     if (!ws) return AURA_ERR_NOMEM;
     rc = decode_block(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
-                      bi->parent_rows, bi->child_rows, 0, 0,
+                      bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
                       &exec_mask, want_mask,
                       outs, buf->group_counts, NULL, 0);
     tls_ws_give(ws);

@@ -802,6 +802,11 @@ for g in 0 .. G-1         (G = num_groups if key_mode == GROUP_PRICE, else 1)
 the gaps are non-negative. Entry `j` gets `curr[sc] = curr_sc[j]`. These lanes have no contexts and no
 special codes.
 
+Every resting entry was set by a child row of an earlier block, so the counts of all groups together are
+at most the number of child rows before the block (its `child_row0`, 3.7); the first block's seed is
+empty. The reader refuses a larger count, which would otherwise let a few bytes of `L_CONST` lanes claim
+millions of entries.
+
 ### 7.5 `LADDER` prices
 
 `LADDER` codes the price (key) column of a book. For group `g`, let `dir = group direction`, and if that
@@ -1051,7 +1056,8 @@ Block (when decoded):
   whenever the counts are decoded, also when no child column is requested);
 - every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
-  `ladder_mode <= 1`); null-lane items 0 or 1; seed counts `<= 2^24`;
+  `ladder_mode <= 1`); null-lane items 0 or 1; book seed counts `<= 2^24` each and together at most the
+  child rows of the earlier blocks (7.4);
 - the block consumed exactly;
 - `STR` ids in range (8.1).
 
