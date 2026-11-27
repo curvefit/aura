@@ -329,11 +329,21 @@ fn bench(path: &Path, threads: usize) -> CliResult {
     let pr = f.parent_rows();
     let reps = if pr > 10_000_000 { 5 } else { 20 };
 
-    let _ = f.query().threads(threads).verify_crc(false).finish()?;
+    let _ = f
+        .query()
+        .raw_columns(true)
+        .threads(threads)
+        .verify_crc(false)
+        .finish()?;
     let mut best_mat = f64::MAX;
     for _ in 0..reps {
         let t0 = Instant::now();
-        let b = f.query().threads(threads).verify_crc(false).finish()?;
+        let b = f
+            .query()
+            .raw_columns(true)
+            .threads(threads)
+            .verify_crc(false)
+            .finish()?;
         std::hint::black_box(b.parent_rows());
         best_mat = best_mat.min(t0.elapsed().as_secs_f64());
     }
@@ -412,24 +422,88 @@ fn uuid(b: &[u8; 16]) -> String {
 fn cell(
     blk: &aura::ScanBlock<'_>,
     schema: &Schema,
+    py: Option<&aura::py_types::PyTypes>,
     dicts: &[Vec<String>],
     slot: usize,
     r: usize,
 ) -> String {
+    let ps = py.and_then(|p| p.slot(slot));
     if blk.nulls(slot).is_some_and(|n| n[r] != 0) {
+        if ps.is_some_and(|s| s.nan == Some(aura::py_types::NanMode::Null)) {
+            return "NaN".to_string();
+        }
         return "\\N".to_string();
     }
     let Some(c) = schema.column(slot) else {
         return String::new();
     };
+    if let Some(s) = ps {
+        if let Some(ref enc) = s.encoding {
+            match enc {
+                aura::py_types::PyEncoding::IntString => {
+                    return blk
+                        .i64_slice(slot)
+                        .map(|v| v[r].to_string())
+                        .unwrap_or_default();
+                }
+                aura::py_types::PyEncoding::Template(tmpl) => {
+                    return blk
+                        .i64_slice(slot)
+                        .and_then(|v| aura::py_types::format_template_one(v[r], tmpl).ok())
+                        .map(|t| escape(t.as_bytes()))
+                        .unwrap_or_default();
+                }
+                aura::py_types::PyEncoding::Uuid(form) => {
+                    return blk
+                        .bytes16_slice(slot)
+                        .map(|v| aura::py_types::format_uuid(&v[r], *form))
+                        .unwrap_or_default();
+                }
+                aura::py_types::PyEncoding::Float32Bits => {
+                    return blk
+                        .i64_slice(slot)
+                        .map(|v| format!("{}", f32::from_bits(v[r] as u32)))
+                        .unwrap_or_default();
+                }
+                aura::py_types::PyEncoding::Float16Bits => {
+                    return blk
+                        .i64_slice(slot)
+                        .map(|v| format!("{}", aura::py_types::f16_to_f64(v[r] as u16)))
+                        .unwrap_or_default();
+                }
+            }
+        }
+    }
     match c.kind {
         Kind::Int64 => blk
             .i64_slice(slot)
-            .map(|v| fixed(v[r], c.decimals.unwrap_or(0)))
+            .map(|v| {
+                let dec = c.decimals.unwrap_or(0);
+                if dec == 0 && ps.is_some_and(|s| s.is_uint64) {
+                    (v[r] as u64).to_string()
+                } else {
+                    fixed(v[r], dec)
+                }
+            })
             .unwrap_or_default(),
         Kind::Float64 => blk
             .f64_slice(slot)
-            .map(|v| format!("{}", v[r]))
+            .map(|v| {
+                let mut fv = v[r];
+                if let Some(s) = ps {
+                    if s.nan == Some(aura::py_types::NanMode::Mark) {
+                        if let Some(dec) = c.decimals {
+                            if fv == aura::py_types::nan_mark(dec) {
+                                fv = f64::NAN;
+                            }
+                        }
+                    }
+                    if s.is_float32 {
+                        return format!("{}", fv as f32);
+                    }
+                }
+                format!("{fv}")
+            })
             .unwrap_or_default(),
         Kind::Bool => blk
             .u8_slice(slot)
@@ -450,6 +524,7 @@ fn cell(
 fn head(path: &Path, n: usize) -> CliResult {
     let mut sc = aura::scan(path)?;
     let schema = sc.schema().clone();
+    let py = aura::py_types::PyTypes::from_file(sc.file(), &schema)?;
     let nslots = schema.num_slots();
     let mut dicts: Vec<Vec<String>> = vec![Vec::new(); nslots];
     for (i, d) in dicts.iter_mut().enumerate() {
@@ -457,10 +532,18 @@ fn head(path: &Path, n: usize) -> CliResult {
             *d = sc.file().str_dict(i)?.iter().map(escape).collect();
         }
     }
-    let parent: Vec<usize> = (0..nslots)
+    let ordered = py.as_ref().map_or_else(
+        || (0..nslots).collect::<Vec<usize>>(),
+        |p| p.column_order(&schema),
+    );
+    let parent: Vec<usize> = ordered
+        .iter()
+        .copied()
         .filter(|&i| schema.column(i).is_some_and(|c| c.axis == Axis::Parent))
         .collect();
-    let child: Vec<usize> = (0..nslots)
+    let child: Vec<usize> = ordered
+        .iter()
+        .copied()
         .filter(|&i| schema.column(i).is_some_and(|c| c.axis == Axis::Child))
         .collect();
     let groups = schema.group_names();
@@ -490,7 +573,7 @@ fn head(path: &Path, n: usize) -> CliResult {
                 }
                 let pvals: Vec<String> = parent
                     .iter()
-                    .map(|&i| cell(&blk, &schema, &dicts, i, m))
+                    .map(|&i| cell(&blk, &schema, py.as_ref(), &dicts, i, m))
                     .collect();
                 if !grouped {
                     emit(pvals)?;
@@ -508,7 +591,9 @@ fn head(path: &Path, n: usize) -> CliResult {
                             let mut row = pvals.clone();
                             row.push((*gname).to_string());
                             row.extend(
-                                child.iter().map(|&i| cell(&blk, &schema, &dicts, i, c_pos)),
+                                child
+                                    .iter()
+                                    .map(|&i| cell(&blk, &schema, py.as_ref(), &dicts, i, c_pos)),
                             );
                             emit(row)?;
                             printed += 1;

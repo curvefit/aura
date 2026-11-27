@@ -56,11 +56,13 @@
 //!   [`Schema::book`] (or a batch that [`Batch::infer_schema`] recognises as a book). Prices cannot be
 //!   `i64::MIN` and quantities cannot be negative.
 //! - **Types the Python binding adds**: Python stores its own type details (time zones, unsigned and
-//!   narrow types, decimals, text stored as numbers) as JSON metadata, described in section 9 of
-//!   `docs/SPEC.md`. This crate returns the stored columns and leaves that metadata to the caller
-//!   ([`File::metadata`]): a Python `uint64` column reads as `Int64` with the same bits, a `float32`
-//!   column as its stored form, and a text column that Python stored as numbers (integer strings, clock
-//!   strings, UUIDs) as the stored `Int64` or `Bytes16` values.
+//!   narrow types, decimals, column order, text stored as numbers) as JSON metadata (`aura:types`),
+//!   described in section 9 of `docs/SPEC.md`. By default [`ReadBuilder`] and `aura head` interpret
+//!   `aura:types`: columns are returned in the order written, text columns stored as numbers (integer
+//!   strings, clock templates, UUIDs) come back as [`Column::Str`], `float32`/`float16` bit lanes as
+//!   [`Column::Float64`], and decimal float NaN markers as `f64::NAN` (a Python `uint64` column still
+//!   reads as [`Column::Int64`] with the same bits, and `aura head` prints it unsigned). Pass
+//!   [`ReadBuilder::raw_columns`] to skip `aura:types` and read the underlying slots directly.
 //!
 //! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through
 //! [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string
@@ -77,6 +79,9 @@
 /// Raw bindings to the C API in `csrc/aura.h`. Not covered by semver; the safe API does not need it.
 #[doc(hidden)]
 pub mod ffi;
+/// Internal `aura:types` metadata helpers shared with the `aura` CLI.
+#[doc(hidden)]
+pub mod py_types;
 
 mod batch;
 mod error;

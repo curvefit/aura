@@ -215,10 +215,10 @@ fn depth_prices_divide_exactly() {
     let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
     let d = f.query().depth(1).unwrap();
     // the best bid of message m is the highest price seen so far
-    for m in 0..n {
+    for (m, &tick) in ticks.iter().enumerate() {
         assert_eq!(
             d.bid_px[m].to_bits(),
-            (ticks[m] as f64 / 100.0).to_bits(),
+            (tick as f64 / 100.0).to_bits(),
             "message {m}"
         );
     }

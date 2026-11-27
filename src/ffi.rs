@@ -330,6 +330,15 @@ extern "C" {
         n: i64,
         out_exceptions: *mut i64,
     ) -> u8;
+    pub fn aura_template_format(
+        v: *const i64,
+        n: i64,
+        lit: *const u8,
+        width: i32,
+        pos: *const i32,
+        ndig: i32,
+        out: *mut u8,
+    ) -> c_int;
 
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;

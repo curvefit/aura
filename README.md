@@ -160,10 +160,12 @@ fn main() -> aura::Result<()> {
 (`cargo run --release --example order_book`). `cargo doc --open` shows the full API.
 
 The Python binding stores type information (time zones, decimal precision, column order, text stored as
-numbers) as JSON in the file's metadata. The Rust crate reads the stored columns and exposes that
-metadata as it is; it does not interpret it (the keys are described in
-[section 9 of the specification](docs/SPEC.md#9-metadata-conventions-of-the-python-binding)). A dictionary
-column reads as `Column::Str`, or as `Column::Binary` when an entry is not valid UTF-8.
+numbers) as JSON in the file's metadata (`aura:types`,
+[section 9 of the specification](docs/SPEC.md#9-metadata-conventions-of-the-python-binding)). By default
+the Rust crate and `aura head` interpret `aura:types`: columns are returned in the order written, text
+stored as numbers (integer strings, clock templates, UUIDs) comes back as `Column::Str`, `float32` and
+`float16` bit lanes as `Column::Float64`, and decimal NaN markers as `f64::NAN`. Pass
+`.raw_columns(true)` on `ReadBuilder` to read the underlying physical slots directly.
 
 ### Command line
 

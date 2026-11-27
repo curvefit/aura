@@ -321,6 +321,7 @@ impl File {
             start_ts: None,
             end_ts: None,
             as_float: false,
+            raw_columns: false,
             threads: 0,
             verify_crc: true,
         }
@@ -344,6 +345,7 @@ pub struct ReadBuilder<'a> {
     start_ts: Option<i64>,
     end_ts: Option<i64>,
     as_float: bool,
+    raw_columns: bool,
     threads: usize,
     verify_crc: bool,
 }
@@ -357,6 +359,7 @@ pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
         start_ts: None,
         end_ts: None,
         as_float: false,
+        raw_columns: false,
         threads: 0,
         verify_crc: true,
     }
@@ -403,6 +406,13 @@ impl<'a> ReadBuilder<'a> {
     /// `ticks as f64 / 10^scale` instead of `Column::Fixed64` ticks (default `false`).
     pub fn floats(mut self, yes: bool) -> Self {
         self.as_float = yes;
+        self
+    }
+
+    /// Skip `aura:types` metadata interpretation and return the raw stored columns in schema slot order
+    /// (default `false`).
+    pub fn raw_columns(mut self, yes: bool) -> Self {
+        self.raw_columns = yes;
         self
     }
 
@@ -565,6 +575,11 @@ impl<'a> ReadBuilder<'a> {
         };
         let schema = f.schema();
         let nslots = schema.num_slots();
+        let py_types = if self.raw_columns {
+            None
+        } else {
+            crate::py_types::PyTypes::from_file(f, &schema)?
+        };
 
         let mut want_mask = ffi::AuraMask::default();
         let mut order: Vec<usize> = Vec::new();
@@ -585,6 +600,11 @@ impl<'a> ReadBuilder<'a> {
                 let idx = found.ok_or_else(|| unknown_column(&schema, nm))?;
                 want_mask.set(idx);
                 order.push(idx);
+            }
+        } else if let Some(ref pt) = py_types {
+            order = pt.column_order(&schema);
+            for &i in &order {
+                want_mask.set(i);
             }
         } else {
             for i in 0..nslots {
@@ -862,7 +882,12 @@ impl<'a> ReadBuilder<'a> {
             } else {
                 return Err(Error::custom("missing decoded buffer"));
             };
-            let nb = null_bufs[idx].take().map(|n| filter_vec(n, mask_ref));
+            let mut nb = null_bufs[idx].take().map(|n| filter_vec(n, mask_ref));
+            let col = if let Some(ref pt) = py_types {
+                pt.convert_column(idx, sl.scale, col, &mut nb)?
+            } else {
+                col
+            };
             columns.push((name, axis, col, nb));
         }
 
