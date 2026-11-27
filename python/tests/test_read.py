@@ -415,3 +415,114 @@ def test_streamed_batch_that_breaks_the_text_layout_is_refused_clearly() -> None
     with pytest.raises(aura.AuraTypeError, match="declare it"):
         w.write({"id": np.array(["A7"] * 10)})
     w.close()
+
+
+def test_where_filters_blocks_and_rows_across_types() -> None:
+    rng = np.random.default_rng(29)
+    n = 12_000
+    ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * 10
+    # Clustered symbols across 12 blocks (block_size=1000) so non-adjacent block runs are exercised
+    syms = np.array([f"COIN_{i // 1000:03d}" for i in range(n)], dtype=object)
+    syms[3500:3510] = "COIN_001"  # non-contiguous hit in block 3 as well as block 1
+    note = np.where(np.arange(n) % 5 == 0, None, np.where(np.arange(n) % 2 == 0, "even", "odd"))
+    px = np.round(100.0 + (np.arange(n) % 25) * 0.25, 2)
+    f32 = (np.arange(n) % 10 * 0.2).astype(np.float32)
+    u64 = np.uint64(2**63) + np.arange(n, dtype=np.uint64)
+    id_str = np.array([str(50_000 + i) for i in range(n)])
+    clock = np.array([f"09:{(i // 60) % 60:02d}:{i % 60:02d}.{i % 1000:03d}" for i in range(n)])
+    hex32 = [rng.bytes(16).hex() for _ in range(n)]
+    uu = np.array([f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}" for h in hex32])
+    flag = (np.arange(n) % 3) == 0
+
+    tbl = pa.table({
+        "ts": pa.array(ts, type=pa.timestamp("ms", tz="UTC")),
+        "sym": pa.array(syms, type=pa.string()),
+        "note": pa.array(note, type=pa.string()),
+        "px": pa.array(px),
+        "f32": pa.array(f32),
+        "u64": pa.array(u64),
+        "id_str": pa.array(id_str),
+        "clock": pa.array(clock),
+        "uu": pa.array(uu),
+        "flag": pa.array(flag),
+    })
+    raw = aura.write_bytes(tbl, block_size=1000)
+
+    # 1. Clustered + non-contiguous block run match, projected columns, combined with time range
+    want_idx = np.flatnonzero((syms == "COIN_001") & (ts >= ts[1200]) & (ts <= ts[3600]))
+    got = aura.read_table(raw, columns=["ts", "px"], where={"sym": "COIN_001"},
+                          start=int(ts[1200]), end=int(ts[3600]))
+    assert_tables_identical(got, tbl.select(["ts", "px"]).take(want_idx))
+    scan_batches = list(aura.scan(raw, columns=["ts", "px"], where={"sym": "COIN_001"},
+                                  start=int(ts[1200]), end=int(ts[3600]), as_arrow=True))
+    assert_tables_identical(pa.Table.from_batches(scan_batches), got)
+
+    # 2. Multi-value membership + boolean + float32
+    m2 = np.isin(syms, ["COIN_000", "COIN_005", "COIN_011"]) & flag & (f32 == np.float32(0.4))
+    got2 = aura.read_table(raw, where={"sym": ["COIN_000", "COIN_005", "COIN_011"], "flag": True, "f32": 0.4})
+    assert_tables_identical(got2, tbl.take(np.flatnonzero(m2)))
+
+    # 3. Dictionary miss and empty target list return 0 rows with intact schema
+    for miss_where in ({"sym": "NO_SUCH_SYMBOL"}, {"sym": []}, {"px": None}):
+        empty_tbl = aura.read_table(raw, where=miss_where)
+        assert empty_tbl.num_rows == 0 and empty_tbl.schema.equals(tbl.schema)
+        assert list(aura.scan(raw, where=miss_where)) == []
+
+    # 4. Null matching: non-null never matches nulls; None matches nulls; [None, "even"] matches both
+    assert_tables_identical(aura.read_table(raw, where={"note": "even"}),
+                            tbl.take(np.flatnonzero(note == "even")))
+    assert_tables_identical(aura.read_table(raw, where={"note": None}),
+                            tbl.take(np.flatnonzero(note == None)))  # noqa: E711
+    assert_tables_identical(aura.read_table(raw, where={"note": [None, "odd"]}),
+                            tbl.take(np.flatnonzero((note == None) | (note == "odd"))))  # noqa: E711
+
+    # 5. Numeric-stored text (int, clock template, UUID) + uint64
+    assert aura.read(raw, columns=["px"], where={"id_str": "50042"})["px"].tolist() == [px[42]]
+    assert aura.read(raw, columns=["px"], where={"id_str": "0050042"})["px"].tolist() == []
+    assert aura.read(raw, columns=["id_str"], where={"clock": clock[777]})["id_str"].tolist() == ["50777"]
+    assert aura.read(raw, columns=["id_str"], where={"uu": uu[999]})["id_str"].tolist() == ["50999"]
+    assert aura.read(raw, columns=["id_str"], where={"u64": int(u64[2500])})["id_str"].tolist() == ["52500"]
+
+
+def test_where_on_books_and_bad_arguments() -> None:
+    book = aura.write_book(
+        None,
+        {
+            "ts": np.array([10, 10, 20, 20, 30, 30], dtype=np.int64),
+            "sym": np.array(["BTC", "BTC", "ETH", "ETH", "BTC", "BTC"], dtype=object),
+            "side": np.array(["bid", "ask"] * 3, dtype=object),
+            "price": np.array([99.0, 101.0, 19.5, 20.5, 99.5, 100.5]),
+            "qty": np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        },
+        message_columns=["sym"],
+    )
+    got = aura.read(book, where={"sym": "BTC", "side": "bid"})
+    assert got["ts"].tolist() == [10, 30] and got["price"].tolist() == [99.0, 99.5]
+
+    wide = aura.write_bytes({
+        "ts": np.array([1, 2, 3], dtype=np.int64),
+        "sym": np.array(["A", "B", "A"], dtype=object),
+        "bid_0_price": np.array([9.5, 19.5, 9.5]),
+        "bid_0_size": np.array([1.0, 2.0, 3.0]),
+        "bid_1_price": np.array([9.0, 19.0, 9.0]),
+        "bid_1_size": np.array([1.0, 1.0, 1.0]),
+        "ask_0_price": np.array([10.5, 20.5, 10.5]),
+        "ask_0_size": np.array([1.0, 1.0, 2.0]),
+        "ask_1_price": np.array([11.0, 21.0, 11.0]),
+        "ask_1_size": np.array([1.0, 1.0, 1.0]),
+    })
+    assert aura.info(wide)["book_layout"] == "wide"
+    gw = aura.read(wide, where={"sym": "A", "ask_0_size": 2.0})
+    assert gw["ts"].tolist() == [3] and gw["bid_0_size"].tolist() == [3.0]
+
+    with pytest.raises(KeyError, match="available"):
+        aura.read(wide, where={"nope": 1})
+    with pytest.raises(KeyError, match="available"):
+        aura.scan(wide, where={"nope": 1})
+    with pytest.raises(TypeError, match="mapping"):
+        aura.read(wide, where=[("sym", "A")])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="expected str"):
+        aura.read(wide, where={"sym": 123})
+    with pytest.raises(ValueError, match="depth="):
+        aura.read(book, depth=1, where={"sym": "BTC"})
+

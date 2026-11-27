@@ -51,11 +51,11 @@ aura.write("ticks.aura", table)                 # dict of arrays, Arrow table, p
 back = aura.read("ticks.aura")                  # {"ts": array, "symbol": array, ...}
 assert all(np.array_equal(back[k], table[k]) for k in table)
 
-# Only two columns, only one minute of the day (inclusive bounds on the time column)
-part = aura.read("ticks.aura", columns=["ts", "price"],
+# Only two columns, only one minute of the day, only ES rows (inclusive bounds on the time column)
+part = aura.read("ticks.aura", columns=["ts", "price"], where={"symbol": "ES"},
                  start="2023-11-14T22:14:00Z", end="2023-11-14T22:15:00Z")
 
-# One block (65,536 rows) at a time, in bounded memory (scan takes columns=, start=, end= too)
+# One block (65,536 rows) at a time, in bounded memory (scan takes columns=, start=, end=, where= too)
 total = sum(int(block["qty"].sum()) for block in aura.scan("ticks.aura", columns=["qty"]))
 
 # What is in the file: columns, types, encodings, compressed bytes per column, time range
