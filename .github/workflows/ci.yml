@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cc }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: cargo run --release --example quickstart
+
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ".[dev]"
+      # Run from outside the checkout so the installed package (with its compiled core) is what gets tested
+      - run: |
+          cp -r python/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP" && python -m pytest -q tests
+
+  sanitizers:
+    name: C core under ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Build the core with sanitizers
+        run: |
+          gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+              -fno-omit-frame-pointer -mavx2 -mbmi2 -mpopcnt -mpclmul -Icsrc csrc/aura.c \
+              -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
+      - name: Run the test suite against it
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          PYTHONMALLOC: malloc
+        run: |
+          export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          PYTHONPATH=python python -m pytest -q -x python/tests
