@@ -290,6 +290,9 @@ def load_lib() -> ctypes.CDLL:
 
     lib.aura_file_schema.argtypes = [c_void_p]
     lib.aura_file_schema.restype = POINTER(AuraSchemaC)
+    if hasattr(lib, "aura_file_slot_bytes"):
+        lib.aura_file_slot_bytes.argtypes = [c_void_p, POINTER(c_int64)]
+        lib.aura_file_slot_bytes.restype = c_int
     lib.aura_file_num_blocks.argtypes = [c_void_p]
     lib.aura_file_num_blocks.restype = c_int64
     lib.aura_file_parent_rows.argtypes = [c_void_p]

@@ -3729,6 +3729,7 @@ typedef struct {
     int64_t   col_cap[AURA_MAX_SLOTS];
     uint8_t  *null_buf[AURA_MAX_SLOTS];
     int64_t   null_cap[AURA_MAX_SLOTS];
+    int64_t  *slot_bytes; /* when set: add the stored size of every skipped slot ([num_slots] = block overhead) */
 } WorkerScratch;
 
 static void ws_free(WorkerScratch *ws) {
@@ -3947,8 +3948,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
 
         if (!mask_has(exec_mask, i)) {
+            const uint8_t *lane0 = r.p;
+            if (i == 0 && ws->slot_bytes) ws->slot_bytes[s->num_slots] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
             if (slot_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_slot && skip_lane(&r) < 0) goto fail;
+            if (ws->slot_bytes) ws->slot_bytes[i] += r.p - lane0;
             continue;
         }
 
@@ -5832,6 +5836,27 @@ static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, in
         }
         b->cap_child = ncap;
     }
+    return AURA_OK;
+}
+
+int aura_file_slot_bytes(const AuraFile *f, int64_t *out) {
+    if (!f || !out) return AURA_ERR_ARGS;
+    uint32_t ns = f->schema.num_slots;
+    memset(out, 0, sizeof(int64_t) * (ns + 1));
+    WorkerScratch *ws = tls_ws_take();
+    if (!ws) return AURA_ERR_NOMEM;
+    AuraMask none = {{0}};
+    int rc = AURA_OK;
+    ws->slot_bytes = out;
+    for (int64_t b = 0; b < f->nblocks && rc == AURA_OK; b++) {
+        const AuraBlockInfo *bi = &f->blocks[b];
+        rc = decode_block(&f->schema, f->str_count, ws, f->data + bi->offset, (int64_t)bi->len,
+                          bi->parent_rows, bi->child_rows, 0, 0, &none, &none, NULL, NULL, NULL, 0);
+    }
+    ws->slot_bytes = NULL;
+    tls_ws_give(ws);
+    if (rc != AURA_OK) return rc;
+    for (uint32_t i = 0; i < ns; i++) out[i] += (int64_t)f->dicts[i].rec_len;
     return AURA_OK;
 }
 

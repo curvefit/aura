@@ -257,6 +257,12 @@ void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want
    aura_file_str_count: number of entries of STR slot `slot_idx` (0 for other slots); read from the dictionary
    section header at open, never decodes. */
 uint32_t aura_file_str_count(const AuraFile *f, uint32_t slot_idx);
+/* Stored (compressed) size of every slot, summed over all blocks, without decoding values.
+   out -> int64_t[num_slots + 1]: out[i] = bytes of slot i's lanes (plus its dictionary record for a STR
+   slot); out[num_slots] = block overhead that belongs to no single slot (row and group counts, seeds,
+   order-book seeds). Header, directory and trailer are not included. */
+int aura_file_slot_bytes(const AuraFile *f, int64_t *out);
+
 /* Whole dictionary of STR slot `slot_idx`; pointers stay valid until aura_file_close.
    *out_offsets -> int64_t[count + 1] (out_offsets[0] == 0), *out_bytes -> concatenated entry bytes.
    Entry i is (*out_bytes)[(*out_offsets)[i] .. (*out_offsets)[i+1]) and is not NUL-terminated.
