@@ -17,10 +17,19 @@ unsafe impl Send for Writer {}
 
 impl Writer {
     pub fn create(path: impl AsRef<Path>, schema: &Schema) -> Result<Self> {
-        let cpath = CString::new(path.as_ref().to_string_lossy().as_bytes())
+        let path = path.as_ref();
+        let cpath = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| Error::custom("invalid path"))?;
         let mut ptr = ptr::null_mut();
-        check(unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &schema.raw) })?;
+        let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &schema.raw) };
+        if rc == ffi::AURA_ERR_IO {
+            return Err(Error::io(
+                "cannot create",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        check(rc)?;
         Ok(Self { ptr })
     }
 

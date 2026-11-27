@@ -5,6 +5,7 @@ use std::ptr;
 use crate::error::{check, Error, Result};
 use crate::ffi;
 use crate::read::File;
+use crate::util::unknown_column;
 
 /// Zero-allocation L2-resident block scanner (`for blk in aura::scan("trades.aura")?`).
 pub struct Scanner {
@@ -125,7 +126,7 @@ impl Scanner {
                     break;
                 }
             }
-            let idx = found.ok_or_else(|| Error::custom(format!("unknown column: {c}")))?;
+            let idx = found.ok_or_else(|| unknown_column(&schema, c))?;
             m.set(idx);
         }
         self.want_mask = m;

@@ -1,36 +1,120 @@
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
 use crate::error::{Error, Result};
 use crate::ffi;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Most columns a schema can have.
+pub const MAX_COLUMNS: usize = ffi::AURA_MAX_SLOTS;
+/// Longest column or group name, in bytes.
+pub const MAX_NAME_LEN: usize = ffi::AURA_MAX_NAME - 1;
+/// Most child groups (for example `bids` and `asks`) a 2-axis schema can have.
+pub const MAX_GROUPS: usize = ffi::AURA_MAX_GROUPS;
+/// Largest decimal scale of a fixed-point column.
+pub const MAX_SCALE: u8 = 18;
+/// The scale of a float column stored as raw IEEE-754 bits instead of decimal fixed point.
+///
+/// Raw storage keeps every `f64` bit for bit (NaN payloads, `-0.0`, infinities, subnormals). A decimal
+/// scale `s` in `0..=18` stores `round(x * 10^s)` as an integer, which compresses much better but only
+/// holds values with at most `s` decimals; see [`Column::Float64`](crate::Column::Float64).
+pub const RAW_FLOAT_SCALE: u8 = 255;
+
+/// Which axis of a 2-axis (parent/child) table a column belongs to.
+///
+/// A flat table has only parent columns. In an order book, each parent row is one message (`ts`,
+/// `is_snapshot`) and owns a run of child rows (price levels), split into groups such as `bids` and
+/// `asks` by per-message group counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Axis {
+    /// One value per parent row (message, trade, candle).
     Parent = 0,
+    /// One value per child row (order-book level).
     Child = 1,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Encoder effort profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Profile {
+    /// Fastest writing, larger files.
     Fast = 0,
+    /// The default balance of speed and size.
     Default = 1,
+    /// Smallest files, slower writing.
     Small = 2,
 }
 
-/// Plain-English column definition for streaming or custom schemas.
+/// Physical value kind of a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// 64-bit integers, optionally fixed point with a decimal scale.
+    Int64,
+    /// 64-bit floats, stored as decimal fixed point or as raw IEEE bits ([`RAW_FLOAT_SCALE`]).
+    Float64,
+    /// Booleans.
+    Bool,
+    /// 16-byte values such as UUIDs.
+    Bytes16,
+    /// Dictionary-coded byte strings.
+    Str,
+}
+
+impl Kind {
+    pub(crate) fn from_raw(k: u8) -> Option<Self> {
+        match k {
+            ffi::AURA_KIND_INT64 => Some(Kind::Int64),
+            ffi::AURA_KIND_FLOAT64 => Some(Kind::Float64),
+            ffi::AURA_KIND_BOOL => Some(Kind::Bool),
+            ffi::AURA_KIND_BYTES16 => Some(Kind::Bytes16),
+            ffi::AURA_KIND_STR => Some(Kind::Str),
+            _ => None,
+        }
+    }
+
+    /// Lower-case name of the kind (`int64`, `float64`, `bool`, `bytes16`, `str`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Int64 => "int64",
+            Kind::Float64 => "float64",
+            Kind::Bool => "bool",
+            Kind::Bytes16 => "bytes16",
+            Kind::Str => "str",
+        }
+    }
+}
+
+/// Column definition for [`Schema::new`].
+///
+/// Use the constructors ([`Col::timestamp`], [`Col::price`], [`Col::string`], ...) and the modifiers
+/// [`Col::nullable`] and [`Col::child`]. The public fields expose the encoder's predictor settings for
+/// hand-tuned schemas; the defaults (`AURA_OP_AUTO`, `AURA_CTX_AUTO`) let the writer choose them from the
+/// first batch, which is what most users want. Slot indices in `ref_a`, `ref_b`, `ctx_slot` and
+/// `cond_slot` are positions in the column list and must point at an earlier column.
 #[derive(Debug, Clone)]
 pub struct Col {
+    /// Column name: 1 to 63 bytes, no NUL, unique in the schema.
     pub name: String,
+    /// Parent or child axis.
     pub axis: Axis,
+    /// Physical kind (`ffi::AURA_KIND_*`).
     pub phys_kind: u8,
+    /// Decimal scale: `0..=18`, or [`RAW_FLOAT_SCALE`] for raw floats.
     pub scale: u8,
+    /// Slot flags (`ffi::AURA_SF_*`), for example nullable.
     pub flags: u8,
+    /// Predictor (`ffi::AURA_OP_*`); `AURA_OP_AUTO` lets the writer choose.
     pub pred_op: u8,
+    /// First reference column of the predictor.
     pub ref_a: Option<u8>,
+    /// Second reference column of the predictor.
     pub ref_b: Option<u8>,
+    /// Context mode (`ffi::AURA_CTX_*`); `AURA_CTX_AUTO` lets the writer choose.
     pub ctx_mode: u8,
+    /// Column the context is computed from.
     pub ctx_slot: Option<u8>,
+    /// Condition column of `AURA_SF_OMIT_WHEN_ZERO`.
     pub cond_slot: Option<u8>,
+    /// Domain hint for automatic planning: 0 generic, 1 time, 2 price, 3 quantity, 4 sequence, 5 count.
     pub domain: u8,
 }
 
@@ -52,6 +136,8 @@ impl Col {
         }
     }
 
+    /// Integer timestamp that mostly increases (delta coded). The first parent timestamp column of a
+    /// schema becomes its time column (see [`Schema::with_time_column`]).
     pub fn timestamp(name: &str) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, 0, 1);
         c.pred_op = ffi::AURA_OP_STEP;
@@ -59,6 +145,7 @@ impl Col {
         c
     }
 
+    /// Integer timestamp on a fixed grid, such as candle open times (second differences).
     pub fn grid_timestamp(name: &str) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, 0, 1);
         c.pred_op = ffi::AURA_OP_GRID;
@@ -66,48 +153,60 @@ impl Col {
         c
     }
 
+    /// Boolean trade side (buy/sell).
     pub fn side(name: &str) -> Self {
         Self::base(name, ffi::AURA_KIND_BOOL, 0, 0)
     }
 
+    /// Boolean flag.
     pub fn flag(name: &str) -> Self {
         Self::base(name, ffi::AURA_KIND_BOOL, 0, 0)
     }
 
+    /// Fixed-point price with `decimals` decimal places (write it as [`Column::Fixed64`](crate::Column::Fixed64)
+    /// ticks with the same scale).
     pub fn price(name: &str, decimals: u8) -> Self {
         Self::base(name, ffi::AURA_KIND_INT64, decimals, 2)
     }
 
+    /// Non-negative fixed-point quantity with `decimals` decimal places.
     pub fn qty(name: &str, decimals: u8) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, decimals, 3);
         c.flags |= ffi::AURA_SF_UNSIGNED;
         c
     }
 
+    /// Non-negative integer count.
     pub fn count(name: &str) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, 0, 5);
         c.flags |= ffi::AURA_SF_UNSIGNED;
         c
     }
 
+    /// Sequence number that mostly increases by one.
     pub fn seq(name: &str) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, 0, 4);
         c.pred_op = ffi::AURA_OP_STEP;
         c
     }
 
+    /// Plain 64-bit integer.
     pub fn int(name: &str) -> Self {
         Self::base(name, ffi::AURA_KIND_INT64, 0, 0)
     }
 
+    /// Float stored as decimal fixed point with `decimals` places (`0..=18`). Writing a value that is not
+    /// exact at that scale is an error unless rounding is enabled (see [`Writer::set_float_rounding`](crate::Writer::set_float_rounding)).
     pub fn float(name: &str, decimals: u8) -> Self {
         Self::base(name, ffi::AURA_KIND_FLOAT64, decimals, 0)
     }
 
+    /// Float stored as raw IEEE-754 bits ([`RAW_FLOAT_SCALE`]); every value round-trips bit for bit.
     pub fn float_raw(name: &str) -> Self {
-        Self::base(name, ffi::AURA_KIND_FLOAT64, 255, 0)
+        Self::base(name, ffi::AURA_KIND_FLOAT64, RAW_FLOAT_SCALE, 0)
     }
 
+    /// 16-byte value such as a UUID.
     pub fn uuid(name: &str) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_BYTES16, 0, 0);
         c.pred_op = ffi::AURA_OP_RAW;
@@ -115,42 +214,184 @@ impl Col {
         c
     }
 
+    /// Dictionary-coded string.
     pub fn string(name: &str) -> Self {
         Self::base(name, ffi::AURA_KIND_STR, 0, 0)
     }
 
+    /// Move the column to the child axis.
     pub fn child(mut self) -> Self {
         self.axis = Axis::Child;
         self
     }
 
+    /// Allow nulls: a batch may then give the column a null mask (see [`Batch::with_nulls`](crate::Batch::with_nulls)).
     pub fn nullable(mut self) -> Self {
         self.flags |= ffi::AURA_SF_NULLABLE;
         self
     }
 
+    /// Mark a parent boolean column as the order-book snapshot flag: a row with the flag set replaces the
+    /// book instead of updating it.
     pub fn snapshot_flag(mut self) -> Self {
         self.flags |= ffi::AURA_SF_SNAP_CLEAR;
         self
     }
 }
 
-/// Logical & physical schema (can be built from presets, custom `Col`s, or inferred automatically).
+/// Name validity shared by columns and groups.
+fn check_name(what: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::schema(format!("{what} name is empty")));
+    }
+    if name.as_bytes().contains(&0) {
+        return Err(Error::schema(format!(
+            "{what} name {name:?} contains a NUL byte"
+        )));
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(Error::schema(format!(
+            "{what} name '{name}' is {} bytes long (max {MAX_NAME_LEN})",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Bounded read of a NUL-terminated name stored in a fixed array.
+pub(crate) fn fixed_name(buf: &[c_char]) -> &str {
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
+    CStr::from_bytes_until_nul(bytes)
+        .ok()
+        .and_then(|c| c.to_str().ok())
+        .unwrap_or("")
+}
+
+/// Description of one column of a [`Schema`], as returned by [`Schema::column`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    /// Column name.
+    pub name: String,
+    /// Physical kind.
+    pub kind: Kind,
+    /// Parent or child axis.
+    pub axis: Axis,
+    /// Decimal scale: `Some(0..=18)` for integers and decimal floats, `None` for raw floats and for
+    /// kinds without a scale.
+    pub decimals: Option<u8>,
+    /// Whether the column accepts nulls.
+    pub nullable: bool,
+    /// Predictor name (`auto` until the writer has planned it).
+    pub predictor: &'static str,
+    /// Context mode name (`auto` until the writer has planned it).
+    pub context: &'static str,
+}
+
+/// Name of a predictor opcode (`ffi::AURA_OP_*`).
+pub(crate) fn op_name(op: u8) -> &'static str {
+    match op {
+        ffi::AURA_OP_RAW => "raw",
+        ffi::AURA_OP_STEP => "step",
+        ffi::AURA_OP_GRID => "grid",
+        ffi::AURA_OP_SIGNED_STEP => "signed_step",
+        ffi::AURA_OP_FLIP => "flip",
+        ffi::AURA_OP_DIFF => "diff",
+        ffi::AURA_OP_DIFF_PREV => "diff_prev",
+        ffi::AURA_OP_CLAMP_HI => "clamp_hi",
+        ffi::AURA_OP_CLAMP_LO => "clamp_lo",
+        ffi::AURA_OP_PRODUCT => "product",
+        ffi::AURA_OP_LADDER => "ladder",
+        ffi::AURA_OP_STATE => "state",
+        ffi::AURA_OP_AUTO => "auto",
+        _ => "unknown",
+    }
+}
+
+/// Name of a context mode (`ffi::AURA_CTX_*`).
+pub(crate) fn ctx_name(c: u8) -> &'static str {
+    match c {
+        ffi::AURA_CTX_NONE => "none",
+        ffi::AURA_CTX_ZERO2 => "zero2",
+        ffi::AURA_CTX_DT6 => "dt6",
+        ffi::AURA_CTX_DT_FLIP4 => "dt_flip4",
+        ffi::AURA_CTX_SIGN3 => "sign3",
+        ffi::AURA_CTX_DEPTH8 => "depth8",
+        ffi::AURA_CTX_PRICE_PATH5 => "price_path5",
+        ffi::AURA_CTX_AUTO => "auto",
+        _ => "unknown",
+    }
+}
+
+/// Column layout of a file: names, kinds, axes, scales, child groups, time column and encoder settings.
+///
+/// Build one from presets ([`Schema::trades`], [`Schema::book`], ...), from [`Col`] definitions with
+/// [`Schema::new`], or from a batch with [`Batch::infer_schema`](crate::Batch::infer_schema). An opened
+/// file reports its schema through [`File::schema`](crate::File::schema).
 #[derive(Clone)]
 pub struct Schema {
     pub(crate) raw: ffi::AuraSchema,
 }
 
+impl std::fmt::Debug for Schema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Schema")
+            .field("columns", &self.columns())
+            .field("groups", &self.group_names())
+            .finish()
+    }
+}
+
 impl Schema {
+    /// Schema from column definitions, in file order.
+    ///
+    /// Errors (all [`ErrorKind::Schema`](crate::ErrorKind::Schema)): no columns, more than
+    /// [`MAX_COLUMNS`], an empty, too long (over [`MAX_NAME_LEN`] bytes), NUL-containing or duplicate
+    /// name, an unknown kind, or a scale above [`MAX_SCALE`] (other than [`RAW_FLOAT_SCALE`] on a float).
     pub fn new(cols: impl IntoIterator<Item = Col>) -> Result<Self> {
+        let cols: Vec<Col> = cols.into_iter().collect();
+        if cols.is_empty() {
+            return Err(Error::schema("a schema needs at least one column"));
+        }
+        if cols.len() > MAX_COLUMNS {
+            return Err(Error::schema(format!(
+                "too many columns: {} (max {MAX_COLUMNS})",
+                cols.len()
+            )));
+        }
+        let mut seen = HashSet::new();
+        for c in &cols {
+            check_name("column", &c.name)?;
+            if !seen.insert(c.name.as_str()) {
+                return Err(Error::schema(format!("duplicate column name '{}'", c.name)));
+            }
+            let kind = Kind::from_raw(c.phys_kind).ok_or_else(|| {
+                Error::schema(format!(
+                    "column '{}': unknown physical kind {}",
+                    c.name, c.phys_kind
+                ))
+            })?;
+            let raw_float = kind == Kind::Float64 && c.scale == RAW_FLOAT_SCALE;
+            if c.scale > MAX_SCALE && !raw_float {
+                return Err(Error::schema(format!(
+                    "column '{}': scale {} is out of range (0..={MAX_SCALE}{})",
+                    c.name,
+                    c.scale,
+                    if kind == Kind::Float64 {
+                        ", or RAW_FLOAT_SCALE for raw floats"
+                    } else {
+                        ""
+                    }
+                )));
+            }
+        }
+
         let mut raw = unsafe {
             let mut s = std::mem::zeroed::<ffi::AuraSchema>();
             ffi::aura_schema_init(&mut s);
             s
         };
-        for c in cols {
-            let cname =
-                CString::new(c.name.as_str()).map_err(|_| Error::custom("invalid column name"))?;
+        for c in &cols {
+            let cname = CString::new(c.name.as_str()).expect("checked for NUL above");
             let idx = unsafe {
                 ffi::aura_schema_add_slot(
                     &mut raw,
@@ -166,30 +407,44 @@ impl Schema {
                     c.ctx_slot.unwrap_or(0xFF),
                 )
             };
-            if idx < 0 {
-                return Err(Error::from_code(idx));
-            }
-            let u = idx as usize;
+            let u = usize::try_from(idx)
+                .map_err(|_| Error::from_code(idx).context(format!("column '{}'", c.name)))?;
             raw.slots[u].cond_slot = c.cond_slot.unwrap_or(0xFF);
             raw.slots[u].unit_domain = c.domain;
             if raw.ts_slot < 0 && c.axis == Axis::Parent && c.domain == 1 {
-                raw.ts_slot = idx as i16;
+                raw.ts_slot = u as i16;
             }
         }
         Ok(Self { raw })
     }
 
+    /// Make this a 2-axis schema with child groups `(name, direction)`, for example
+    /// `[("bids", -1), ("asks", 1)]`. Direction -1 means levels descend (bids), +1 ascend (asks), 0
+    /// unordered. At most [`MAX_GROUPS`] groups with unique names.
     pub fn with_groups(mut self, groups: &[(&str, i8)]) -> Result<Self> {
-        if groups.len() > ffi::AURA_MAX_GROUPS {
-            return Err(Error::custom("too many child groups"));
+        if groups.len() > MAX_GROUPS {
+            return Err(Error::schema(format!(
+                "too many child groups: {} (max {MAX_GROUPS})",
+                groups.len()
+            )));
         }
+        let mut seen = HashSet::new();
+        for (name, dir) in groups {
+            check_name("group", name)?;
+            if !seen.insert(*name) {
+                return Err(Error::schema(format!("duplicate group name '{name}'")));
+            }
+            if !(-1..=1).contains(dir) {
+                return Err(Error::schema(format!(
+                    "group '{name}': direction {dir} is not -1, 0 or 1"
+                )));
+            }
+        }
+        self.raw.group_names = [[0; ffi::AURA_MAX_NAME]; ffi::AURA_MAX_GROUPS];
+        self.raw.group_dirs = [0; ffi::AURA_MAX_GROUPS];
         self.raw.num_groups = groups.len() as u8;
         for (i, (name, dir)) in groups.iter().enumerate() {
-            let bytes = name.as_bytes();
-            if bytes.is_empty() || bytes.len() >= ffi::AURA_MAX_NAME {
-                return Err(Error::custom("invalid group name"));
-            }
-            for (j, &b) in bytes.iter().enumerate() {
+            for (j, &b) in name.as_bytes().iter().enumerate() {
                 self.raw.group_names[i][j] = b as c_char;
             }
             self.raw.group_dirs[i] = *dir;
@@ -197,19 +452,23 @@ impl Schema {
         Ok(self)
     }
 
+    /// Target number of parent rows per block (default 65,536; 0 means the default). Smaller blocks make
+    /// time-range reads finer grained and files slightly larger. Each [`Writer::write_batch`](crate::Writer::write_batch)
+    /// call ends a block, so many tiny batches give many tiny blocks.
     pub fn with_block_size(mut self, rows: u32) -> Self {
         self.raw.block_target = rows;
         self
     }
 
+    /// Encoder effort profile.
     pub fn with_profile(mut self, profile: Profile) -> Self {
         self.raw.profile = profile as u8;
         self
     }
 
-    /// Standard Trades preset (`ts`, `side`, `price`, `qty`, optional `seq`).
+    /// Trades preset: `ts`, `side`, `price`, `qty` and, with `with_seq`, `seq`.
     pub fn trades(price_decimals: u8, qty_decimals: u8, with_seq: bool) -> Result<Self> {
-        let mut s = Self::new([
+        let mut cols = vec![
             Col::timestamp("ts"),
             Col {
                 pred_op: ffi::AURA_OP_FLIP,
@@ -229,30 +488,18 @@ impl Schema {
                 ctx_mode: ffi::AURA_CTX_NONE,
                 ..Col::qty("qty", qty_decimals)
             },
-        ])?;
+        ];
         if with_seq {
-            let c = CString::new("seq").unwrap();
-            let idx = unsafe {
-                ffi::aura_schema_add_slot(
-                    &mut s.raw,
-                    c.as_ptr(),
-                    ffi::AURA_KIND_INT64,
-                    0,
-                    0,
-                    0,
-                    ffi::AURA_OP_STEP,
-                    0xFF,
-                    0xFF,
-                    ffi::AURA_CTX_DT6,
-                    0,
-                )
-            };
-            s.raw.slots[idx as usize].unit_domain = 4;
+            cols.push(Col {
+                ctx_mode: ffi::AURA_CTX_DT6,
+                ctx_slot: Some(0),
+                ..Col::seq("seq")
+            });
         }
-        Ok(s)
+        Self::new(cols)
     }
 
-    /// Standard OHLCV Candles preset (`ts`, `open`, `close`, `high`, `low`, `volume`).
+    /// OHLCV candles preset: `ts`, `open`, `close`, `high`, `low`, `volume`.
     pub fn candles(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
         Self::new([
             Col::grid_timestamp("ts"),
@@ -289,7 +536,7 @@ impl Schema {
         ])
     }
 
-    /// Standard Top-of-Book Quotes (BBO) preset (`ts`, `bid_px`, `ask_px`, `bid_qty`, `ask_qty`).
+    /// Top-of-book quotes preset: `ts`, `bid_px`, `ask_px`, `bid_qty`, `ask_qty`.
     pub fn quotes(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
         Self::new([
             Col::timestamp("ts"),
@@ -317,7 +564,9 @@ impl Schema {
         ])
     }
 
-    /// Standard 2-Axis L2 Order Book preset (`ts`, `is_snapshot`, child `bids`/`asks`: `price`, `qty`).
+    /// 2-axis L2 order-book preset: parent `ts`, `is_snapshot`; child groups `bids` (descending) and
+    /// `asks` (ascending) with child columns `price`, `qty`. Read it back with
+    /// [`ReadBuilder::depth`](crate::ReadBuilder::depth).
     pub fn book(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
         let mut s = Self::new([
             Col::timestamp("ts"),
@@ -343,25 +592,82 @@ impl Schema {
         Ok(s)
     }
 
+    /// Number of columns.
     pub fn num_slots(&self) -> usize {
-        self.raw.num_slots as usize
+        (self.raw.num_slots as usize).min(MAX_COLUMNS)
     }
 
+    /// Number of child groups (0 for a flat schema).
     pub fn num_groups(&self) -> usize {
-        self.raw.num_groups as usize
+        (self.raw.num_groups as usize).min(MAX_GROUPS)
     }
 
+    /// Name of column `idx`, or `""` if `idx` is out of range.
     pub fn slot_name(&self, idx: usize) -> &str {
         if idx >= self.num_slots() {
             return "";
         }
-        unsafe {
-            CStr::from_ptr(self.raw.slots[idx].name.as_ptr())
-                .to_str()
-                .unwrap_or("")
-        }
+        fixed_name(&self.raw.slots[idx].name)
     }
 
+    /// Position of the column named `name`.
+    pub fn slot_index(&self, name: &str) -> Option<usize> {
+        (0..self.num_slots()).find(|&i| self.slot_name(i) == name)
+    }
+
+    /// Column names in file order.
+    pub fn column_names(&self) -> Vec<&str> {
+        (0..self.num_slots()).map(|i| self.slot_name(i)).collect()
+    }
+
+    /// Description of column `idx`, or `None` if out of range.
+    pub fn column(&self, idx: usize) -> Option<ColumnInfo> {
+        if idx >= self.num_slots() {
+            return None;
+        }
+        let sl = &self.raw.slots[idx];
+        let kind = Kind::from_raw(sl.phys_kind)?;
+        let decimals = match kind {
+            Kind::Int64 => Some(sl.scale),
+            Kind::Float64 if sl.scale != RAW_FLOAT_SCALE => Some(sl.scale),
+            _ => None,
+        };
+        Some(ColumnInfo {
+            name: self.slot_name(idx).to_string(),
+            kind,
+            axis: if sl.axis == 0 {
+                Axis::Parent
+            } else {
+                Axis::Child
+            },
+            decimals,
+            nullable: sl.slot_flags & ffi::AURA_SF_NULLABLE != 0,
+            predictor: op_name(sl.pred_op),
+            context: ctx_name(sl.ctx_mode),
+        })
+    }
+
+    /// Descriptions of all columns, in file order.
+    pub fn columns(&self) -> Vec<ColumnInfo> {
+        (0..self.num_slots())
+            .filter_map(|i| self.column(i))
+            .collect()
+    }
+
+    /// Child group names, in order.
+    pub fn group_names(&self) -> Vec<&str> {
+        (0..self.num_groups())
+            .map(|g| fixed_name(&self.raw.group_names[g]))
+            .collect()
+    }
+
+    /// Direction of child group `g` (-1 descending, +1 ascending, 0 unordered).
+    pub fn group_direction(&self, g: usize) -> Option<i8> {
+        (g < self.num_groups()).then(|| self.raw.group_dirs[g])
+    }
+
+    /// The raw C schema. Not covered by semver.
+    #[doc(hidden)]
     pub fn raw(&self) -> &ffi::AuraSchema {
         &self.raw
     }

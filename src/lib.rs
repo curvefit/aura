@@ -22,11 +22,15 @@ mod error;
 mod read;
 mod scan;
 mod schema;
+mod util;
 mod writer;
 
 pub use batch::{Batch, Column};
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
 pub use read::{read, DepthBook, File, ReadBuilder, StrDict};
 pub use scan::{scan, ScanBlock, Scanner};
-pub use schema::{Axis, Col, Profile, Schema};
+pub use schema::{
+    Axis, Col, ColumnInfo, Kind, Profile, Schema, MAX_COLUMNS, MAX_GROUPS, MAX_NAME_LEN, MAX_SCALE,
+    RAW_FLOAT_SCALE,
+};
 pub use writer::{write, write_to_vec, Writer};

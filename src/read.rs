@@ -9,6 +9,8 @@ use crate::batch::{Batch, Column};
 use crate::error::{check, Error, Result};
 use crate::ffi;
 use crate::schema::{Axis, Schema};
+use crate::util::unknown_column;
+use crate::util::{check_openable, open_error};
 
 /// Materialized Top-K L2 Order Book snapshot view.
 #[derive(Debug, Clone)]
@@ -85,15 +87,30 @@ pub struct File {
     _owned_bytes: Option<Vec<u8>>,
 }
 
+impl std::fmt::Debug for File {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("File")
+            .field("parent_rows", &self.parent_rows())
+            .field("child_rows", &self.child_rows())
+            .field("num_blocks", &self.num_blocks())
+            .finish_non_exhaustive()
+    }
+}
+
 unsafe impl Send for File {}
 unsafe impl Sync for File {}
 
 impl File {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let cpath = CString::new(path.as_ref().to_string_lossy().as_bytes())
+        let path = path.as_ref();
+        check_openable(path)?;
+        let cpath = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| Error::custom("invalid path"))?;
         let mut ptr = ptr::null_mut();
-        check(unsafe { ffi::aura_file_open_path(&mut ptr, cpath.as_ptr(), 1) })?;
+        let rc = unsafe { ffi::aura_file_open_path(&mut ptr, cpath.as_ptr(), 1) };
+        if rc != ffi::AURA_OK {
+            return Err(open_error(rc, path));
+        }
         Ok(Self {
             ptr,
             _owned_bytes: None,
@@ -390,7 +407,12 @@ impl<'a> ReadBuilder<'a> {
         let mut want_mask = ffi::AuraMask::default();
         let mut order: Vec<usize> = Vec::new();
         if let Some(ref names) = self.cols {
-            for nm in names {
+            for (k, nm) in names.iter().enumerate() {
+                if names[..k].contains(nm) {
+                    return Err(Error::custom(format!(
+                        "column '{nm}' is requested more than once"
+                    )));
+                }
                 let mut found = None;
                 for i in 0..nslots {
                     if schema.slot_name(i) == nm {
@@ -398,7 +420,7 @@ impl<'a> ReadBuilder<'a> {
                         break;
                     }
                 }
-                let idx = found.ok_or_else(|| Error::custom(format!("unknown column: {nm}")))?;
+                let idx = found.ok_or_else(|| unknown_column(&schema, nm))?;
                 want_mask.set(idx);
                 order.push(idx);
             }
