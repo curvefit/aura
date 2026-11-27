@@ -31,35 +31,121 @@ It separates **user ergonomics** (`write`, `read`, `scan`, plain-English column 
 |                header_len(u32) | header_crc32(u32)                    |
 +-----------------------------------------------------------------------+
 | Header (header_len B):                                                |
-|   block_target(uv) | num_groups(u8) | group_names[]                   |
-|   ts_slot(i8) | key_mode(u8) | meta_count(uv) | meta_kv[]             |
+|   block_target(uv) | num_groups(u8) | groups[]                        |
+|   ts_slot(u8) | key_mode(u8) | meta_count(uv) | meta_kv[]             |
 |   Slot Descriptors [0 .. num_slots - 1]                               |
-|   Per-slot String Dictionaries (for STR slots)                        |
 +-----------------------------------------------------------------------+
 | Block 0 | Block 1 | ... | Block B - 1                                 |
-+-----------------------------------------------------------------------+
-| Block Directory (at index_offset):                                    |
-|   Per block: offset_delta(uv), byte_len(uv), parent_rows(uv),         |
-|              child_rows(uv if 2-axis), min_ts(sv), ts_span(uv),       |
-|              block_crc32(u32)                                         |
-+-----------------------------------------------------------------------+
-| Trailer (20 B): index_offset(u64) | num_blocks(u32)                   |
-|                 index_crc32(u32) | "AIX1"(4 B)                        |
++-----------------------------------------------------------------------+ <- dict_offset
+| Dictionary Section: one record per STR slot, in slot order            |  \
++-----------------------------------------------------------------------+   | footer
+| Block Directory (at index_offset): one entry per block                |  /  (footer_crc32)
++-----------------------------------------------------------------------+ <- index_offset + len
+| Trailer (32 B): index_offset(u64) | dict_offset(u64) | num_blocks(u32)|
+|                 footer_crc32(u32) | reserved(u32) = 0 | "AIX1"(4 B)   |
 +-----------------------------------------------------------------------+
 ```
 
-All multi-byte fixed fields are little-endian. Variable-length unsigned integers (`uv`) use LEB128; signed integers (`sv`) use zigzag + LEB128: `zz(x) = (x << 1) ^ (x >> 63)`.
+All multi-byte fixed fields are little-endian. Variable-length unsigned integers (`uv`) use LEB128; signed integers (`sv`) use zigzag + LEB128: `zz(x) = (x << 1) ^ (x >> 63)`. A *lane* is the length-prefixed integer lane of section 4 (`uv byte_len` + payload); its item count is never stored in the lane, the reader always knows it from context.
+
+The header is written before the first block and is never rewritten, so a writer can stream. Everything that is only known at the end (string dictionaries, block directory) sits in the footer, written by `finish`.
+
+### 2.1 Prefix and Header
+
+| Offset | Field | Type | Description |
+|---:|---|---|---|
+| 0 | magic | 4 B | `"AURA"` |
+| 4 | version | `u8` | `1` |
+| 5 | flags | `u8` | `0x01` = has child axis (`num_groups > 0`), `0x02` = has metadata |
+| 6 | `num_slots` | `u16` | `1 ..= 255` |
+| 8 | `header_len` | `u32` | Byte length of the header that follows the prefix |
+| 12 | `header_crc32` | `u32` | CRC-32 (zlib) of prefix bytes `0..12` followed by the `header_len` header bytes |
+
+The header, in order:
+- `block_target` (`uv`): maximum parent rows per block (default 65,536). No block holds more parent rows.
+- `num_groups` (`u8`, `0 ..= 8`), then per group: name (`uv` length `< 64` + bytes) and direction (`u8`, two's complement `i8`: `-1` descending, `+1` ascending, `0` unordered).
+- `ts_slot` (`u8`): slot index of the primary timestamp, `0xFF` if none.
+- `key_mode` (`u8`): `AURA_KEY_*`.
+- `meta_count` (`uv`, `<= 32`), then per entry: key (`uv` length `<= 4096` + bytes) and value (`uv` length `<= 2^26` + bytes).
+- `num_slots` slot descriptors (section 3).
+
+The header holds no string data: STR dictionaries live in the dictionary section (2.2).
+
+### 2.2 Dictionary Section
+
+`[dict_offset, index_offset)` holds one record per STR slot, in slot order, and nothing else (it is empty, `dict_offset == index_offset`, when the schema has no STR slot). A record:
+
+| Field | Type | Description |
+|---|---|---|
+| `count` | `uv` | Number of entries; dictionary ids are `0 .. count - 1` |
+| `total_bytes` | `uv` | Sum of the entry lengths |
+| `body_len` | `uv` | Byte length of `body` |
+| `body` | `body_len` B | Chunks (below) |
+| `rec_crc32` | `u32` | CRC-32 of the record from `count` through the end of `body` |
+
+Entries are arbitrary byte strings (NUL bytes and the empty string included; UTF-8 by convention, not enforced), stored in id order, which is first-seen interning order. They are split into chunks of at most 65,536 entries; the writer also ends a chunk once its suffix bytes reach 1 MiB, so each chunk declares its size. A chunk:
+
+| Field | Type | Description |
+|---|---|---|
+| `n` | `uv` | Entries in this chunk, `1 ..= 65536` |
+| `byte_mode` | `u8` | `0` = raw suffix bytes, `1` = suffix bytes as deltas (below) |
+| `prefix_len` | lane of `n` | `P[j]`: bytes entry `j` shares with entry `j - 1` |
+| `len_delta` | lane of `n` | `D[j] = len(j) - len(j - 1)` |
+| `suffix_bytes` | lane of `S` | Bytes `P[j] .. len(j) - 1` of every entry, entry after entry; `S = sum(len(j) - P[j])` |
+
+Inside a chunk, entry `-1` is the empty string, so the first entry has `P[0] = 0` and `D[0] = len(0)`. Entry `j` is the first `P[j]` bytes of entry `j - 1` followed by its suffix bytes. With `byte_mode = 0`, suffix byte `q` of entry `j` is stored as its value (`0 ..= 255`). With `byte_mode = 1`, it is stored as `e_j[q] - (q < len(j - 1) ? e_{j-1}[q] : 0)`, so incrementing ids such as `ord_000123` cost about one constant item. The writer codes both byte lanes and keeps the smaller one. All three lanes use the integer lane codec of section 4 (no contexts, no sentinels).
+
+A reader rejects (`AURA_ERR_CORRUPT`) a record unless, at open:
+- `count <= 2^31 - 1`, `count <= 65536 * floor(body_len / 8)` (a chunk takes at least 8 bytes), and `count == 0` implies `total_bytes == 0` and `body_len == 0`;
+- `total_bytes + 8 * count <= 2^26 + 4096 * body_len`. This bounds the reader's memory for a record (a writer refuses, with `AURA_ERR_OVERFLOW`, a dictionary that breaks it; that needs a > 64 MiB dictionary compressing more than ~4000x);
+
+and, when the record is decoded:
+- `rec_crc32` matches. This CRC is checked whether or not `verify_crc` was requested at open, because the record is decoded lazily, at most once per open file;
+- every chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1`, every `len(j) >= 0`, `P[j] <= min(len(j - 1), len(j))`, the entry lengths never exceed `total_bytes` and add up to it exactly, every decoded byte is in `0 ..= 255`, and the chunks consume `body` exactly.
+
+The decoded dictionary is exposed in Arrow layout: `int64 offsets[count + 1]` (`offsets[0] = 0`) and the concatenated bytes.
+
+STR ids in blocks (`int32` per row) are validated against `count`: a row that is neither NULL nor omitted (`OMIT_WHEN_ZERO` with a zero or NULL condition) must hold an id in `[0, count)`; a NULL or omitted row carries a forward-filled (or `0`) value in `[0, max(count, 1))`. An all-NULL column has `count = 0`.
+
+### 2.3 Block Directory
+
+`[index_offset, file_len - 32)`, one entry per block. Offsets and timestamps are delta-coded against the previous entry (both start at `0`):
+
+| Field | Type | Description |
+|---|---|---|
+| `offset_delta` | `uv` | `offset(b) - offset(b - 1)`; `offset(-1) = 0` |
+| `byte_len` | `uv` | Block length in bytes |
+| `parent_rows` | `uv` | `<= block_target` |
+| `child_rows` | `uv` | Only when `num_groups > 0` |
+| `min_ts_delta` | `sv` | `min_ts(b) - min_ts(b - 1)` (wrapping); `min_ts(-1) = 0` |
+| `ts_span` | `uv` | `max_ts(b) - min_ts(b)` |
+| `block_crc32` | `u32` | CRC-32 of the block bytes |
+
+Every block must lie in `[16 + header_len, dict_offset)`, and the entries must consume the directory exactly.
+
+### 2.4 Trailer (32 B)
+
+| Offset from trailer | Field | Type | Description |
+|---:|---|---|---|
+| 0 | `index_offset` | `u64` | Absolute offset of the block directory |
+| 8 | `dict_offset` | `u64` | Absolute offset of the dictionary section (= start of the footer) |
+| 16 | `num_blocks` | `u32` | Directory entries |
+| 20 | `footer_crc32` | `u32` | CRC-32 of `[dict_offset, file_len - 32)`: dictionary section then block directory |
+| 24 | reserved | `u32` | Must be `0` |
+| 28 | magic | 4 B | `"AIX1"` |
+
+A reader requires `16 + header_len <= dict_offset <= index_offset <= file_len - 32`, so a file is at least 48 bytes. With CRC verification, `header_crc32` and `footer_crc32` are checked at open; block CRCs are checked when blocks are read.
 
 ---
 
 ## 3. Slot Descriptor
 
-Each slot in `0 .. num_slots - 1` (`num_slots <= 64`) is encoded in the Header:
+Each slot in `0 .. num_slots - 1` (`num_slots <= 255`) is encoded in the Header:
 
 | Field | Type | Description |
 |---|---|---|
-| `name` | `uv` + UTF-8 | Column name |
-| `phys_kind` | `u8` | `0=INT64`, `1=FLOAT64`, `2=BOOL`, `3=BYTES16`, `4=STR` |
+| `name` | `uv` + UTF-8 | Column name (`1 ..= 63` bytes) |
+| `phys_kind` | `u8` | `0=INT64`, `1=FLOAT64`, `2=BOOL`, `3=BYTES16`, `4=STR` (an `int32` dictionary id per row; the dictionary is the slot's record in the dictionary section, 2.2) |
 | `axis` | `u8` | `0=Parent`, `1=Child` |
 | `scale` | `u8` | Decimal scale $k \in [0, 18]$ ($10^{-k}$), or `255` for raw IEEE-754 bits |
 | `slot_flags` | `u8` | `0x01=UNSIGNED`, `0x02=NULLABLE`, `0x04=OMIT_WHEN_ZERO`, `0x08=SHIFT_M1`, `0x10=SNAP_CLEAR` |
