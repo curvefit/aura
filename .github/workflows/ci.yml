@@ -31,6 +31,11 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release
       - run: cargo run --release --example quickstart
+      - name: Tests without AVX2 (portable code path)
+        if: matrix.cc == 'gcc'
+        env:
+          AURA_NO_SIMD: "1"
+        run: cargo test --release
 
   python:
     name: Python ${{ matrix.python }}
@@ -51,8 +56,16 @@ jobs:
           cd "$RUNNER_TEMP" && python -m pytest -q tests
 
   sanitizers:
-    name: C core under ASan + UBSan
+    name: C core under ASan + UBSan (${{ matrix.build }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: avx2
+            flags: "-mavx2 -mbmi2 -mpopcnt -mpclmul"
+          - build: portable
+            flags: ""
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -62,7 +75,7 @@ jobs:
       - name: Build the core with sanitizers
         run: |
           gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-              -fno-omit-frame-pointer -mavx2 -mbmi2 -mpopcnt -mpclmul -Icsrc csrc/aura.c \
+              -fno-omit-frame-pointer ${{ matrix.flags }} -Icsrc csrc/aura.c \
               -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
       - name: Run the test suite against it
         env:

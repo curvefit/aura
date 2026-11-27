@@ -20,11 +20,14 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - Fixed every memory-safety and undefined-behaviour finding from a fuzzing pass over the reader and the
   writer: out-of-bounds reads on damaged files, signed overflow in the predictors and the book state,
   unchecked row and child counts, and missing schema checks. The test suite runs under AddressSanitizer
-  and UndefinedBehaviorSanitizer in CI, for the AVX2 build.
+  and UndefinedBehaviorSanitizer in CI, for the AVX2 and the portable build.
 - The writer validates the schema when it is opened and reports exactly what is wrong.
 - Small batches are gathered into full blocks, so the file no longer depends on batch size.
 - Book state costs time and memory in proportion to the live levels, not to every level ever seen.
 - `aura_file_slot_bytes` reports the stored size of every column.
+- A book schema is limited to one price ladder and eight state columns with nothing between them;
+  state columns can be read one at a time; the writer applies the reader's metadata limits; the reader
+  refuses unknown prefix flags, an out-of-range block size and an unresolved plan.
 - The build without AVX2 compiles without warnings.
 
 ### Python
@@ -40,6 +43,11 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - A wide table of book snapshots (`bid_0_price`, `bid_0_size`, ...) is stored as an order book
   automatically and read back as the same wide table (`fold=False` turns this off).
 - `info()` reports compressed bytes per column, file size and overhead.
+- `scan()` takes `start=` and `end=`, reports a missing file or column at once, and no longer fails on
+  book blocks without level rows.
+- decimal32, decimal64, string views and dictionary-encoded numeric columns keep their Arrow type. A
+  NumPy read of a decimal column returns exact `decimal.Decimal` objects.
+- Integers written into a `float` or `float(d)` column of an explicit schema are values, not ticks.
 - `Writer` writes to a temporary file and renames it on finish.
 
 ### Rust

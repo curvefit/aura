@@ -54,7 +54,7 @@ assert all(np.array_equal(back[k], table[k]) for k in table)
 part = aura.read("ticks.aura", columns=["ts", "price"],
                  start="2023-11-14T22:14:00Z", end="2023-11-14T22:15:00Z")
 
-# One block (65,536 rows) at a time, in bounded memory
+# One block (65,536 rows) at a time, in bounded memory (scan takes columns=, start=, end= too)
 total = sum(int(block["qty"].sum()) for block in aura.scan("ticks.aura", columns=["qty"]))
 
 # What is in the file: columns, types, encodings, compressed bytes per column, time range
@@ -158,7 +158,7 @@ level and at level 19. Sizes are in bytes.
 | Futures quotes, one day | 1,210,001 | 8 | 4,592,854 | 13,594,289 | 13,240,793 | 34% |
 | Spot best bid and offer, one day | 713,858 | 5 | 4,395,834 | 8,835,987 | 7,715,540 | 50% |
 | Derivatives ticker, one day | 118,524 | 11 | 725,794 | 2,752,367 | 2,082,941 | 26% |
-| Five-minute metric bars, 19 files | 169,632 | 3 to 15 | 6,937,545 | 11,269,256 | 10,680,870 | 62% |
+| Five-minute metric bars, 19 files | 169,632 | 3 to 37 | 6,937,545 | 11,269,256 | 10,680,870 | 62% |
 | Order-book updates (`write_book`) | 3,943,331 | 6 | 11,216,242 | 32,215,116 | 28,769,539 | 35% |
 | Top-20 book snapshots, wide table | 140,676 | 83 | 4,068,664 | 16,627,444 | 14,604,555 | 24% |
 | Top-25 book snapshots, wide table | 1,429,796 | 104 | 16,435,483 | 88,261,672 | 77,656,707 | 19% |
@@ -210,8 +210,8 @@ pip install -e ".[dev]" && python -m pytest python/tests    # Python tests (they
 cargo test --release                                        # Rust tests
 ```
 
-CI also runs the Python tests against a build of the core with AddressSanitizer and
-UndefinedBehaviorSanitizer. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug or send a
+CI also runs the Python tests against builds of the core with AddressSanitizer and
+UndefinedBehaviorSanitizer, with and without AVX2. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug or send a
 change, and [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## License
