@@ -809,7 +809,11 @@ def read(
 
         outs_c = (AuraColOutC * AURA_MAX_SLOTS)()
         arrays: dict[int, np.ndarray] = {}
+        pa_bufs: dict[int, Any] = {}
         null_arrays: dict[int, np.ndarray] = {}
+        pa_mod = None
+        if as_arrow:
+            import pyarrow as pa_mod
 
         for i in range(nslots):
             if not (decode_mask & (1 << i)):
@@ -827,6 +831,24 @@ def read(
             ) and not (i == ts_idx and not (want_mask & (1 << i)))
             if not as_float and sl.phys_kind == AURA_KIND_FLOAT64 and sl.scale != 255:
                 use_f64 = False
+
+            if pa_mod is not None and p_rows > 0:
+                if sl.phys_kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
+                    dt = np.dtype(np.float64 if use_f64 else np.int64)
+                    outs_c[i].out_is_f64 = int(use_f64)
+                    pbuf = pa_mod.allocate_buffer(nrows * 8)
+                    pa_bufs[i] = pbuf
+                    arr = np.frombuffer(pbuf, dtype=dt, count=nrows)
+                    arrays[i] = arr
+                    outs_c[i].data = c_void_p(pbuf.address)
+                    continue
+                if sl.phys_kind == AURA_KIND_BOOL:
+                    pbuf = pa_mod.allocate_buffer(nrows)
+                    pa_bufs[i] = pbuf
+                    arr = np.frombuffer(pbuf, dtype=np.bool_, count=nrows)
+                    arrays[i] = arr
+                    outs_c[i].data = c_void_p(pbuf.address)
+                    continue
 
             if sl.phys_kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
                 arr = np.empty(nrows, dtype=np.float64 if use_f64 else np.int64)
@@ -904,18 +926,24 @@ def read(
 
         if ng > 0 and not as_arrow:
             for g in range(ng):
-                gn = sc.group_names[g].decode("utf-8", errors="replace")
+                gn = sc.group_names[g].value.decode("utf-8", errors="replace")
                 result[f"_{gn}_count"] = group_arrs[g]
 
         if as_arrow:
             import pyarrow as pa
             pa_cols = {}
-            for nm, (arr, nb) in result.items():
-                mask = (nb != 0) if (nb is not None and np.any(nb)) else None
-                if arr.ndim == 2 and arr.shape[1] == 16 and arr.dtype == np.uint8:
+            for idx in order:
+                nm = slot_names[idx]
+                arr, nb = result[nm]
+                has_nulls = nb is not None and np.any(nb)
+                if not has_nulls and p_mask is None and idx in pa_bufs and arr.dtype in (np.int64, np.float64):
+                    pa_t = pa.float64() if arr.dtype == np.float64 else pa.int64()
+                    pa_cols[nm] = pa.Array.from_buffers(pa_t, len(arr), [None, pa_bufs[idx]])
+                elif arr.ndim == 2 and arr.shape[1] == 16 and arr.dtype == np.uint8:
                     buf = pa.py_buffer(np.ascontiguousarray(arr))
                     pa_cols[nm] = pa.FixedSizeBinaryArray.from_buffers(pa.binary(16), len(arr), [None, buf])
                 else:
+                    mask = (nb != 0) if has_nulls else None
                     pa_cols[nm] = pa.array(arr, mask=mask)
             return pa.table(pa_cols)
 
