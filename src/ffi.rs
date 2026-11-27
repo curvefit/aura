@@ -1,0 +1,267 @@
+#![allow(non_camel_case_types, dead_code)]
+
+use std::os::raw::{c_char, c_int, c_void};
+
+pub const AURA_MAX_SLOTS: usize = 64;
+pub const AURA_MAX_GROUPS: usize = 8;
+pub const AURA_MAX_NAME: usize = 64;
+pub const AURA_DEFAULT_BLOCK: u32 = 65536;
+
+pub const AURA_KIND_INT64: u8 = 0;
+pub const AURA_KIND_FLOAT64: u8 = 1;
+pub const AURA_KIND_BOOL: u8 = 2;
+pub const AURA_KIND_BYTES16: u8 = 3;
+pub const AURA_KIND_STR: u8 = 4;
+
+pub const AURA_SF_UNSIGNED: u8 = 0x01;
+pub const AURA_SF_NULLABLE: u8 = 0x02;
+pub const AURA_SF_OMIT_WHEN_ZERO: u8 = 0x04;
+pub const AURA_SF_SHIFT_M1: u8 = 0x08;
+pub const AURA_SF_SNAP_CLEAR: u8 = 0x10;
+
+pub const AURA_OP_RAW: u8 = 0;
+pub const AURA_OP_STEP: u8 = 1;
+pub const AURA_OP_GRID: u8 = 2;
+pub const AURA_OP_SIGNED_STEP: u8 = 3;
+pub const AURA_OP_FLIP: u8 = 4;
+pub const AURA_OP_DIFF: u8 = 5;
+pub const AURA_OP_DIFF_PREV: u8 = 6;
+pub const AURA_OP_CLAMP_HI: u8 = 7;
+pub const AURA_OP_CLAMP_LO: u8 = 8;
+pub const AURA_OP_PRODUCT: u8 = 9;
+pub const AURA_OP_LADDER: u8 = 10;
+pub const AURA_OP_STATE: u8 = 11;
+pub const AURA_OP_AUTO: u8 = 255;
+
+pub const AURA_CTX_NONE: u8 = 0;
+pub const AURA_CTX_ZERO2: u8 = 1;
+pub const AURA_CTX_DT6: u8 = 2;
+pub const AURA_CTX_DT_FLIP4: u8 = 3;
+pub const AURA_CTX_SIGN3: u8 = 4;
+pub const AURA_CTX_DEPTH8: u8 = 5;
+pub const AURA_CTX_PRICE_PATH5: u8 = 6;
+pub const AURA_CTX_AUTO: u8 = 255;
+
+pub const AURA_KEY_NONE: u8 = 0;
+pub const AURA_KEY_GROUP_PRICE: u8 = 1;
+pub const AURA_KEY_DIRECT: u8 = 2;
+
+pub const AURA_PROFILE_FAST: u8 = 0;
+pub const AURA_PROFILE_DEFAULT: u8 = 1;
+pub const AURA_PROFILE_SMALL: u8 = 2;
+
+pub const AURA_OK: c_int = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraSlot {
+    pub name: [c_char; AURA_MAX_NAME],
+    pub phys_kind: u8,
+    pub axis: u8,
+    pub scale: u8,
+    pub slot_flags: u8,
+    pub pred_op: u8,
+    pub ref_a: u8,
+    pub ref_b: u8,
+    pub ctx_mode: u8,
+    pub ctx_slot: u8,
+    pub cond_slot: u8,
+    pub unit_domain: u8,
+    pub _pad: [u8; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraSchema {
+    pub num_slots: u32,
+    pub block_target: u32,
+    pub num_groups: u8,
+    pub ts_slot: i8,
+    pub key_mode: u8,
+    pub profile: u8,
+    pub group_names: [[c_char; AURA_MAX_NAME]; AURA_MAX_GROUPS],
+    pub group_dirs: [i8; AURA_MAX_GROUPS],
+    pub slots: [AuraSlot; AURA_MAX_SLOTS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AuraBlockInfo {
+    pub offset: u64,
+    pub len: u64,
+    pub parent_rows: i64,
+    pub child_rows: i64,
+    pub parent_row0: i64,
+    pub child_row0: i64,
+    pub min_ts: i64,
+    pub max_ts: i64,
+    pub crc32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraColIn {
+    pub data: *const c_void,
+    pub nulls: *const u8,
+    pub input_is_f64: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraColOut {
+    pub data: *mut c_void,
+    pub nulls: *mut u8,
+    pub out_is_f64: u8,
+}
+
+#[repr(C)]
+pub struct AuraBlockBuf {
+    pub parent_rows: i64,
+    pub child_rows: i64,
+    pub cap_parent: i64,
+    pub cap_child: i64,
+    pub group_counts: [*mut i64; AURA_MAX_GROUPS],
+    pub cols: [*mut c_void; AURA_MAX_SLOTS],
+    pub nulls: [*mut u8; AURA_MAX_SLOTS],
+    pub col_is_f64: [u8; AURA_MAX_SLOTS],
+}
+
+pub enum AuraWriter {}
+pub enum AuraFile {}
+
+extern "C" {
+    pub fn aura_schema_init(s: *mut AuraSchema);
+    pub fn aura_schema_add_slot(
+        s: *mut AuraSchema,
+        name: *const c_char,
+        phys_kind: u8,
+        axis: u8,
+        scale: u8,
+        slot_flags: u8,
+        pred_op: u8,
+        ref_a: u8,
+        ref_b: u8,
+        ctx_mode: u8,
+        ctx_slot: u8,
+    ) -> c_int;
+    pub fn aura_plan_auto(
+        s: *mut AuraSchema,
+        parent_rows: i64,
+        child_rows: i64,
+        group_counts: *const *const i64,
+        cols: *const AuraColIn,
+    ) -> c_int;
+
+    pub fn aura_writer_open_file(
+        out: *mut *mut AuraWriter,
+        path: *const c_char,
+        schema: *const AuraSchema,
+    ) -> c_int;
+    pub fn aura_writer_open_buf(out: *mut *mut AuraWriter, schema: *const AuraSchema) -> c_int;
+    pub fn aura_writer_set_meta(
+        w: *mut AuraWriter,
+        key: *const c_char,
+        val: *const u8,
+        len: u32,
+    ) -> c_int;
+    pub fn aura_writer_set_str_dict(
+        w: *mut AuraWriter,
+        slot_idx: u32,
+        strs: *const *const c_char,
+        count: u32,
+    ) -> c_int;
+    pub fn aura_writer_write_batch(
+        w: *mut AuraWriter,
+        parent_rows: i64,
+        child_rows: i64,
+        group_counts: *const *const i64,
+        cols: *const AuraColIn,
+    ) -> c_int;
+    pub fn aura_writer_finish(w: *mut AuraWriter) -> c_int;
+    pub fn aura_writer_buf_data(w: *const AuraWriter, out_len: *mut i64) -> *const u8;
+    pub fn aura_writer_schema(w: *const AuraWriter) -> *const AuraSchema;
+    pub fn aura_writer_close(w: *mut AuraWriter);
+
+    pub fn aura_file_open_path(
+        out: *mut *mut AuraFile,
+        path: *const c_char,
+        verify_crc: c_int,
+    ) -> c_int;
+    pub fn aura_file_open_mem(
+        out: *mut *mut AuraFile,
+        data: *const u8,
+        len: i64,
+        verify_crc: c_int,
+    ) -> c_int;
+    pub fn aura_file_close(f: *mut AuraFile);
+
+    pub fn aura_file_schema(f: *const AuraFile) -> *const AuraSchema;
+    pub fn aura_file_num_blocks(f: *const AuraFile) -> i64;
+    pub fn aura_file_parent_rows(f: *const AuraFile) -> i64;
+    pub fn aura_file_child_rows(f: *const AuraFile) -> i64;
+    pub fn aura_file_block_info(f: *const AuraFile, block_idx: i64) -> *const AuraBlockInfo;
+    pub fn aura_file_deps_mask(f: *const AuraFile, want_slots_mask: u64) -> u64;
+
+    pub fn aura_file_str_count(f: *const AuraFile, slot_idx: u32) -> u32;
+    pub fn aura_file_str_get(
+        f: *const AuraFile,
+        slot_idx: u32,
+        str_id: u32,
+        out_len: *mut u32,
+    ) -> *const c_char;
+
+    pub fn aura_file_meta_count(f: *const AuraFile) -> u32;
+    pub fn aura_file_meta_key(f: *const AuraFile, idx: u32) -> *const c_char;
+    pub fn aura_file_meta_val(f: *const AuraFile, idx: u32, out_len: *mut u32) -> *const u8;
+
+    pub fn aura_file_select_blocks(
+        f: *const AuraFile,
+        has_start: c_int,
+        start_ts: i64,
+        has_end: c_int,
+        end_ts: i64,
+        out_b0: *mut i64,
+        out_b1: *mut i64,
+        out_parent_rows: *mut i64,
+        out_child_rows: *mut i64,
+    ) -> c_int;
+
+    pub fn aura_file_read_blocks(
+        f: *const AuraFile,
+        b0: i64,
+        b1: i64,
+        want_mask: u64,
+        out_cols: *mut AuraColOut,
+        out_group_counts: *mut *mut i64,
+        nthreads: i32,
+        verify_crc: c_int,
+    ) -> c_int;
+
+    pub fn aura_file_read_depth(
+        f: *const AuraFile,
+        b0: i64,
+        b1: i64,
+        depth: i32,
+        as_float: c_int,
+        out_ts: *mut i64,
+        out_bid_px: *mut c_void,
+        out_bid_qty: *mut c_void,
+        out_ask_px: *mut c_void,
+        out_ask_qty: *mut c_void,
+        nthreads: i32,
+        verify_crc: c_int,
+    ) -> c_int;
+
+    pub fn aura_block_buf_create(s: *const AuraSchema, float_mask: u64) -> *mut AuraBlockBuf;
+    pub fn aura_block_buf_destroy(b: *mut AuraBlockBuf);
+    pub fn aura_file_scan_block(
+        f: *const AuraFile,
+        block_idx: i64,
+        want_mask: u64,
+        buf: *mut AuraBlockBuf,
+        verify_crc: c_int,
+    ) -> c_int;
+
+    pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
+    pub fn aura_strerror(err: c_int) -> *const c_char;
+}
