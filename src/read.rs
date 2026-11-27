@@ -216,6 +216,23 @@ impl File {
         unsafe { ffi::aura_file_num_blocks(self.ptr) as usize }
     }
 
+    /// Stored (compressed) bytes of each column, in schema order, with a string column's dictionary
+    /// included, and the bytes inside blocks that belong to no column (row counts, group counts,
+    /// order-book seeds). Found without decoding any values. The rest of the file is header, block
+    /// directory and trailer: file size minus the sum of both.
+    pub fn column_bytes(&self) -> Result<(Vec<u64>, u64)> {
+        let n = self.schema().num_slots();
+        let mut out = vec![0i64; n + 1];
+        check(unsafe { ffi::aura_file_slot_bytes(self.ptr, out.as_mut_ptr()) })?;
+        let to_u = |v: i64| u64::try_from(v).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT));
+        let overhead = to_u(out[n])?;
+        let cols = out[..n]
+            .iter()
+            .map(|&v| to_u(v))
+            .collect::<Result<Vec<u64>>>()?;
+        Ok((cols, overhead))
+    }
+
     /// Number of parent rows.
     pub fn parent_rows(&self) -> usize {
         unsafe { ffi::aura_file_parent_rows(self.ptr) as usize }
@@ -348,19 +365,31 @@ impl<'a> ReadBuilder<'a> {
     }
 
     /// Read only the rows whose time column value lies in `range` (for example `t0..t1` or `t0..=t1`).
-    /// Blocks outside the range are skipped without decoding. The read fails if the file has no time
-    /// column (see [`Schema::time_column`]).
+    /// Blocks outside the range are skipped without decoding. Rows whose time is null are never in a
+    /// range. The read fails if the file has no time column (see [`Schema::time_column`]).
     pub fn range(mut self, range: impl RangeBounds<i64>) -> Self {
+        /* An excluded bound at the end of the i64 line leaves nothing: encode that as lo > hi */
+        let mut empty = false;
         self.start_ts = match range.start_bound() {
             Bound::Included(&t) => Some(t),
-            Bound::Excluded(&t) => Some(t.saturating_add(1)),
+            Bound::Excluded(&t) => t.checked_add(1).or_else(|| {
+                empty = true;
+                None
+            }),
             Bound::Unbounded => None,
         };
         self.end_ts = match range.end_bound() {
             Bound::Included(&t) => Some(t),
-            Bound::Excluded(&t) => Some(t.saturating_sub(1)),
+            Bound::Excluded(&t) => t.checked_sub(1).or_else(|| {
+                empty = true;
+                None
+            }),
             Bound::Unbounded => None,
         };
+        if empty {
+            self.start_ts = Some(i64::MAX);
+            self.end_ts = Some(i64::MIN);
+        }
         self
     }
 
@@ -736,6 +765,14 @@ impl<'a> ReadBuilder<'a> {
                         }
                     }
                 }
+                if let Some(ref nb) = null_bufs[ti] {
+                    for (r, &is_null) in nb.iter().enumerate() {
+                        if is_null != 0 && pm[r] {
+                            pm[r] = false;
+                            kept_p -= 1;
+                        }
+                    }
+                }
                 if kept_p < p_rows {
                     out_p_rows = kept_p;
                     if ng > 0 && c_rows > 0 {
@@ -806,13 +843,14 @@ impl<'a> ReadBuilder<'a> {
             } else if let Some(v) = b16_bufs[idx].take() {
                 Column::Bytes16(filter_vec(v, mask_ref))
             } else if let Some(ids) = i32_bufs[idx].take() {
-                let dict = f
-                    .str_dict(idx)?
-                    .to_strings()
-                    .map_err(|e| Error::custom(format!("column '{name}': {}", e.message)))?;
-                Column::Str {
-                    ids: filter_vec(ids, mask_ref),
-                    dict,
+                let sd = f.str_dict(idx)?;
+                let ids = filter_vec(ids, mask_ref);
+                match sd.to_strings() {
+                    Ok(dict) => Column::Str { ids, dict },
+                    Err(_) => Column::Binary {
+                        ids,
+                        dict: sd.iter().map(<[u8]>::to_vec).collect(),
+                    },
                 }
             } else {
                 return Err(Error::custom("missing decoded buffer"));

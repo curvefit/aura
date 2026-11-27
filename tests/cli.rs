@@ -224,6 +224,8 @@ fn info_shows_columns_time_range_size_and_metadata() {
     assert!(out.contains("Time column:  ts, range 1000 .. 1005"));
     assert!(out.contains("Metadata:     source, venue"));
     assert!(out.contains("Columns (7):"));
+    assert!(out.contains("Other bytes:  "));
+    assert!(out.contains("share"));
     for h in [
         "name",
         "kind",

@@ -237,6 +237,7 @@ extern "C" {
 
     pub fn aura_file_schema(f: *const AuraFile) -> *const AuraSchema;
     pub fn aura_file_num_blocks(f: *const AuraFile) -> i64;
+    pub fn aura_file_slot_bytes(f: *const AuraFile, out: *mut i64) -> c_int;
     pub fn aura_file_parent_rows(f: *const AuraFile) -> i64;
     pub fn aura_file_child_rows(f: *const AuraFile) -> i64;
     pub fn aura_file_block_info(f: *const AuraFile, block_idx: i64) -> *const AuraBlockInfo;

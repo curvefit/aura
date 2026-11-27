@@ -252,13 +252,27 @@ fn info(path: &Path) -> CliResult {
             keys.join(", ")
         }
     ));
+    let (col_bytes, _) = file.column_bytes()?;
+    let other = size.saturating_sub(col_bytes.iter().sum::<u64>());
+    line(format!(
+        "Other bytes:  {other} (header, block directory, row counts, book seeds)"
+    ));
     line(String::new());
     line(format!("Columns ({}):", schema.num_slots()));
     let cols = schema.columns();
     let w = cols.iter().map(|c| c.name.len()).max().unwrap_or(4).max(4);
     line(format!(
-        "  {:>3}  {:<w$}  {:<7}  {:>8}  {:<8}  {:<11}  {:<11}  {}",
-        "#", "name", "kind", "decimals", "nullable", "predictor", "context", "axis"
+        "  {:>3}  {:<w$}  {:<7}  {:>8}  {:<8}  {:<11}  {:<11}  {:<6}  {:>12}  {:>6}",
+        "#",
+        "name",
+        "kind",
+        "decimals",
+        "nullable",
+        "predictor",
+        "context",
+        "axis",
+        "bytes",
+        "share"
     ));
     for (i, c) in cols.iter().enumerate() {
         let decimals = match (c.kind, c.decimals) {
@@ -266,8 +280,14 @@ fn info(path: &Path) -> CliResult {
             (Kind::Float64, None) => "raw".to_string(),
             _ => "-".to_string(),
         };
+        let bytes = col_bytes.get(i).copied().unwrap_or(0);
+        let share = if size > 0 {
+            format!("{:.1}%", 100.0 * bytes as f64 / size as f64)
+        } else {
+            "-".to_string()
+        };
         line(format!(
-            "  {:>3}  {:<w$}  {:<7}  {:>8}  {:<8}  {:<11}  {:<11}  {}",
+            "  {:>3}  {:<w$}  {:<7}  {:>8}  {:<8}  {:<11}  {:<11}  {:<6}  {:>12}  {:>6}",
             i,
             c.name,
             c.kind.name(),
@@ -275,7 +295,9 @@ fn info(path: &Path) -> CliResult {
             if c.nullable { "yes" } else { "no" },
             c.predictor,
             c.context,
-            axis_name(c.axis)
+            axis_name(c.axis),
+            bytes,
+            share
         ));
     }
     print_out(o.trim_end())

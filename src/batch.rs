@@ -5,7 +5,10 @@ use crate::ffi;
 use crate::schema::{Axis, Col, Schema};
 
 /// The values of one column.
+///
+/// New kinds may be added in later versions, so a `match` on a `Column` needs a wildcard arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Column {
     /// Plain 64-bit integers (scale 0).
     Int64(Vec<i64>),
@@ -43,14 +46,23 @@ pub enum Column {
     ///   may appear in any batch) and rewrites `ids` accordingly; an id outside `0..dict.len()` on a
     ///   non-null row is an error. Strings may hold any UTF-8, including NUL and the empty string.
     /// - Reading: `dict` is the file's whole dictionary (all batches, first-seen order) and `ids` index it,
-    ///   so `ids` usually differ from the ones written. An entry that is not valid UTF-8 (possible in files
-    ///   written through the C API) is reported as an error; use [`File::str_dict`](crate::File::str_dict)
-    ///   for the raw bytes.
+    ///   so `ids` usually differ from the ones written. A dictionary column is read as `Str` when every
+    ///   entry is valid UTF-8 and as [`Column::Binary`] otherwise (for example a binary column written by
+    ///   the Python binding); [`Column::bytes_at`] reads either.
     Str {
         /// Per-row index into `dict`.
         ids: Vec<i32>,
         /// The distinct strings.
         dict: Vec<String>,
+    },
+    /// Dictionary-coded byte strings: row `r` is `dict[ids[r]]`. Stored exactly like [`Column::Str`]
+    /// (the file does not distinguish the two); write it for values that are not text. On read a
+    /// dictionary column comes back as `Binary` only when some entry is not valid UTF-8.
+    Binary {
+        /// Per-row index into `dict`.
+        ids: Vec<i32>,
+        /// The distinct byte strings.
+        dict: Vec<Vec<u8>>,
     },
 }
 
@@ -79,7 +91,7 @@ impl Column {
             Column::Float64 { values, .. } => values.len(),
             Column::Bool(v) => v.len(),
             Column::Bytes16(v) => v.len(),
-            Column::Str { ids, .. } => ids.len(),
+            Column::Str { ids, .. } | Column::Binary { ids, .. } => ids.len(),
         }
     }
 
@@ -131,6 +143,21 @@ impl Column {
         }
     }
 
+    /// Bytes of row `r` of a `Str` or `Binary` column, or `None` for other kinds, out-of-range rows and ids.
+    pub fn bytes_at(&self, r: usize) -> Option<&[u8]> {
+        match self {
+            Column::Str { ids, dict } => {
+                let id = usize::try_from(*ids.get(r)?).ok()?;
+                dict.get(id).map(String::as_bytes)
+            }
+            Column::Binary { ids, dict } => {
+                let id = usize::try_from(*ids.get(r)?).ok()?;
+                dict.get(id).map(Vec::as_slice)
+            }
+            _ => None,
+        }
+    }
+
     /// Short name of the variant, for messages.
     pub(crate) fn variant_name(&self) -> String {
         match self {
@@ -143,6 +170,7 @@ impl Column {
             Column::Bool(_) => "Column::Bool".into(),
             Column::Bytes16(_) => "Column::Bytes16".into(),
             Column::Str { .. } => "Column::Str".into(),
+            Column::Binary { .. } => "Column::Binary".into(),
         }
     }
 }
@@ -241,6 +269,40 @@ fn check_unique(columns: &[BatchColumn], name: &str) -> Result<()> {
 }
 
 impl Batch {
+    /// (price, quantity, snapshot flag) column indexes when the batch has the shape `infer_schema`
+    /// turns into an order book.
+    fn book_columns(&self) -> Option<(usize, usize, Option<usize>)> {
+        let names: Vec<&str> = self.groups.iter().map(|g| g.name.as_str()).collect();
+        if names != ["bids", "asks"] {
+            return None;
+        }
+        let numeric = |c: &BatchColumn| {
+            c.axis == Axis::Child
+                && c.nulls.is_none()
+                && match &c.data {
+                    Column::Int64(_) | Column::Fixed64 { .. } => true,
+                    Column::Float64 { scale, .. } => *scale != crate::RAW_FLOAT_SCALE,
+                    _ => false,
+                }
+        };
+        let px = self
+            .columns
+            .iter()
+            .position(|c| matches!(c.name.as_str(), "price" | "px") && numeric(c))?;
+        let qt = px + 1;
+        let qc = self.columns.get(qt)?;
+        if !matches!(qc.name.as_str(), "qty" | "size" | "amount" | "quantity") || !numeric(qc) {
+            return None;
+        }
+        let first_child = self.columns.iter().position(|c| c.axis == Axis::Child)?;
+        let snap = self.columns.iter().position(|c| {
+            matches!(c.name.as_str(), "is_snapshot" | "snapshot")
+                && c.axis == Axis::Parent
+                && matches!(c.data, Column::Bool(_))
+        });
+        Some((px, qt, snap.filter(|&i| i < first_child)))
+    }
+
     /// Flat (1-axis) batch from `(name, Column)` pairs. All columns must have the same length and unique
     /// names.
     pub fn new(cols: impl IntoIterator<Item = (impl Into<String>, Column)>) -> Result<Self> {
@@ -503,8 +565,15 @@ impl Batch {
     /// Schema that matches this batch: one column per batch column with the batch's kind, scale, axis
     /// and nullability (a column with a null mask becomes nullable), the batch's groups, and automatic
     /// predictor and time-column choice.
+    ///
+    /// A batch shaped like an order book gets the order-book plan of [`Schema::book`], so that
+    /// [`ReadBuilder::depth`](crate::ReadBuilder::depth) works on the file: two groups named `bids` and
+    /// `asks` (in that order), and a child price column (`price` or `px`) directly followed by a child
+    /// quantity column (`qty`, `size`, `amount` or `quantity`), both integer, fixed-point or decimal
+    /// floats without nulls. A parent boolean column `is_snapshot` (or `snapshot`) placed before the
+    /// child columns becomes the snapshot flag.
     pub fn infer_schema(&self) -> Result<Schema> {
-        let cols: Vec<Col> = self
+        let mut cols: Vec<Col> = self
             .columns
             .iter()
             .map(|c| {
@@ -514,7 +583,7 @@ impl Batch {
                     Column::Float64 { scale, .. } => (ffi::AURA_KIND_FLOAT64, *scale),
                     Column::Bool(_) => (ffi::AURA_KIND_BOOL, 0),
                     Column::Bytes16(_) => (ffi::AURA_KIND_BYTES16, 0),
-                    Column::Str { .. } => (ffi::AURA_KIND_STR, 0),
+                    Column::Str { .. } | Column::Binary { .. } => (ffi::AURA_KIND_STR, 0),
                 };
                 let mut col = Col::base(&c.name, pk, sc, 0);
                 col.axis = c.axis;
@@ -524,7 +593,21 @@ impl Batch {
                 col
             })
             .collect();
+        let book = self.book_columns();
+        if let Some((px, qt, snap)) = book {
+            cols[px].pred_op = ffi::AURA_OP_LADDER;
+            cols[px].ctx_mode = ffi::AURA_CTX_DEPTH8;
+            cols[qt].pred_op = ffi::AURA_OP_STATE;
+            cols[qt].ref_a = Some(px as u8); // px < 255: a schema has at most 255 columns
+            cols[qt].ctx_mode = ffi::AURA_CTX_DEPTH8;
+            if let Some(sn) = snap {
+                cols[sn].flags |= ffi::AURA_SF_SNAP_CLEAR;
+            }
+        }
         let mut s = Schema::new(cols)?;
+        if book.is_some() {
+            s.raw.key_mode = ffi::AURA_KEY_GROUP_PRICE;
+        }
         if !self.groups.is_empty() {
             let gspec: Vec<(&str, i8)> = self
                 .groups

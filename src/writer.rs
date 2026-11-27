@@ -196,13 +196,13 @@ impl Writer {
     }
 
     /// Intern `strings` into the dictionary of string column `slot_idx` and return their file-wide ids.
-    fn intern(&mut self, slot_idx: usize, strings: &[String]) -> Result<Vec<i32>> {
-        let total: usize = strings.iter().map(|s| s.len()).sum();
+    fn intern<S: AsRef<[u8]>>(&mut self, slot_idx: usize, strings: &[S]) -> Result<Vec<i32>> {
+        let total: usize = strings.iter().map(|s| s.as_ref().len()).sum();
         let mut bytes = Vec::with_capacity(total);
         let mut offsets = Vec::with_capacity(strings.len() + 1);
         offsets.push(0i64);
         for s in strings {
-            bytes.extend_from_slice(s.as_bytes());
+            bytes.extend_from_slice(s.as_ref());
             offsets.push(bytes.len() as i64);
         }
         let mut ids = vec![0i32; strings.len()];
@@ -334,7 +334,7 @@ impl Writer {
                 (ffi::AURA_KIND_FLOAT64, Column::Float64 { scale, .. }) => *scale == sl.scale,
                 (ffi::AURA_KIND_BOOL, Column::Bool(_)) => true,
                 (ffi::AURA_KIND_BYTES16, Column::Bytes16(_)) => true,
-                (ffi::AURA_KIND_STR, Column::Str { .. }) => true,
+                (ffi::AURA_KIND_STR, Column::Str { .. } | Column::Binary { .. }) => true,
                 _ => false,
             };
             if !kind_ok {
@@ -364,18 +364,46 @@ impl Writer {
                     check_float_column(name, values, bc.nulls(), *scale, self.round_floats)?;
                 }
             }
-            if let Column::Str { ids, dict } = bc.data() {
+            if s.key_mode == ffi::AURA_KEY_GROUP_PRICE && sl.axis == 1 {
+                let first_state =
+                    (0..nslots).find(|&j| s.slots[j].pred_op == ffi::AURA_OP_STATE) == Some(i);
+                let bad = match (sl.pred_op, bc.data()) {
+                    (ffi::AURA_OP_LADDER, d) => d
+                        .as_i64()
+                        .and_then(|v| v.iter().position(|&x| x == i64::MIN))
+                        .map(|r| (r, "i64::MIN, which marks a missing level in depth views")),
+                    (ffi::AURA_OP_STATE, Column::Float64 { values, .. }) if first_state => values
+                        .iter()
+                        .position(|&x| x < 0.0)
+                        .map(|r| (r, "a negative quantity")),
+                    (ffi::AURA_OP_STATE, d) if first_state => d
+                        .as_i64()
+                        .and_then(|v| v.iter().position(|&x| x < 0))
+                        .map(|r| (r, "a negative quantity")),
+                    _ => None,
+                };
+                if let Some((r, what)) = bad {
+                    return Err(Error::custom(format!(
+                        "column '{name}' row {r}: an order book cannot hold {what}"
+                    )));
+                }
+            }
+            let dict_ids = match bc.data() {
+                Column::Str { ids, dict } => Some((ids, dict.len())),
+                Column::Binary { ids, dict } => Some((ids, dict.len())),
+                _ => None,
+            };
+            if let Some((ids, dict_len)) = dict_ids {
                 /* Rows the core skips (omitted by a zero condition) are checked by the core itself */
                 if sl.slot_flags & ffi::AURA_SF_OMIT_WHEN_ZERO == 0 {
                     for (r, &id) in ids.iter().enumerate() {
                         if bc.is_null(r) {
                             continue;
                         }
-                        if usize::try_from(id).map_or(true, |u| u >= dict.len()) {
+                        if usize::try_from(id).map_or(true, |u| u >= dict_len) {
                             return Err(Error::custom(format!(
                                 "column '{name}' row {r}: string id {id} is outside the batch \
-                                 dictionary ({} entries)",
-                                dict.len()
+                                 dictionary ({dict_len} entries)"
                             )));
                         }
                     }
@@ -406,8 +434,12 @@ impl Writer {
         /* Intern each string column's batch-local dictionary and rewrite its ids to file-wide ids */
         let mut str_ids: Vec<Option<Vec<i32>>> = vec![None; cols.len()];
         for (idx, bc) in cols.iter().enumerate() {
-            if let Column::Str { ids, dict } = bc.data() {
-                let map = self.intern(idx, dict)?;
+            let interned = match bc.data() {
+                Column::Str { ids, dict } => Some((ids, self.intern(idx, dict)?)),
+                Column::Binary { ids, dict } => Some((ids, self.intern(idx, dict)?)),
+                _ => None,
+            };
+            if let Some((ids, map)) = interned {
                 let identity = map.iter().enumerate().all(|(i, &g)| g as usize == i);
                 if !identity {
                     /* Ids on null or omitted rows are ignored by the core; map them to 0 */
@@ -441,7 +473,7 @@ impl Writer {
                 Column::Float64 { values, .. } => (values.as_ptr() as *const c_void, 1),
                 Column::Bool(_) => (bool_scratch[idx].as_ptr() as *const c_void, 0),
                 Column::Bytes16(v) => (v.as_ptr() as *const c_void, 0),
-                Column::Str { ids, .. } => (
+                Column::Str { ids, .. } | Column::Binary { ids, .. } => (
                     str_ids[idx].as_ref().unwrap_or(ids).as_ptr() as *const c_void,
                     0,
                 ),
@@ -472,9 +504,16 @@ impl Writer {
         self.check_io(rc, "cannot write")
     }
 
-    /// Write the dictionaries, the block directory and the trailer. For a file writer, then flush the
-    /// temporary file to disk and rename it onto the target path.
+    /// Write the dictionaries, the block directory and the trailer, then flush the temporary file to disk
+    /// and rename it onto the target path. An in-memory writer ([`Writer::create_memory`]) must be
+    /// finished with [`Writer::finish_into_vec`]; calling `finish` on one is an error and the bytes are
+    /// dropped.
     pub fn finish(mut self) -> Result<()> {
+        if self.target.is_none() {
+            return Err(Error::custom(
+                "finish on an in-memory writer would drop the file; use finish_into_vec to get its bytes",
+            ));
+        }
         let rc = unsafe { ffi::aura_writer_finish(self.ptr) };
         self.check_io(rc, "cannot write")?;
         unsafe { ffi::aura_writer_close(self.ptr) };
@@ -640,7 +679,7 @@ fn expected_variant(sl: &ffi::AuraSlot) -> String {
         ffi::AURA_KIND_FLOAT64 => format!("Column::Float64 with scale {}", sl.scale),
         ffi::AURA_KIND_BOOL => "Column::Bool".into(),
         ffi::AURA_KIND_BYTES16 => "Column::Bytes16".into(),
-        ffi::AURA_KIND_STR => "Column::Str".into(),
+        ffi::AURA_KIND_STR => "Column::Str or Column::Binary".into(),
         k => format!("an unknown kind {k}"),
     }
 }

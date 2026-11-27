@@ -624,7 +624,7 @@ fn concurrent_reads_share_one_decode() {
 }
 
 #[test]
-fn non_utf8_dictionary_is_an_error_not_a_panic() {
+fn non_utf8_dictionary_reads_as_binary() {
     let schema = Schema::new([Col::timestamp("ts"), Col::string("raw")]).unwrap();
     let bytes = unsafe {
         let mut w = ptr::null_mut();
@@ -694,8 +694,9 @@ fn non_utf8_dictionary_is_an_error_not_a_panic() {
         v
     };
     let f = File::from_bytes(bytes).unwrap();
-    let err = f.query().finish().unwrap_err();
-    assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    let all = f.query().finish().unwrap();
+    let col = all.column("raw").unwrap();
+    assert!(matches!(col, Column::Binary { .. }), "{col:?}");
     let d = f.str_dict(1).unwrap();
     let entries: Vec<&[u8]> = d.iter().collect();
     assert_eq!(entries, vec![&[0xff, 0xfe][..], b"ok", &[0xc3][..], b"new"]);

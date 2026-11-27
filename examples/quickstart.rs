@@ -1,3 +1,8 @@
+//! Quick start: write a table of trades in one call and in batches, then read it back whole, by
+//! column and time range, and block by block.
+//!
+//! Run with `cargo run --release --example quickstart`.
+
 use aura::{read, scan, write, Batch, Column, Schema, Writer};
 
 fn main() -> aura::Result<()> {

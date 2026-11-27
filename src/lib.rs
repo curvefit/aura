@@ -48,9 +48,19 @@
 //! - **Time column**: the column [`ReadBuilder::range`] filters on. By default the first
 //!   [`Col::timestamp`] column, or a parent integer column named like a time (`ts`, `time`, ...);
 //!   choose it with [`Schema::with_time_column`] or [`WriteOptions::time_column`].
-//! - **Order books**: a 2-axis table whose parent rows are messages and whose child rows are price
-//!   levels in groups (`bids`, `asks`); [`ReadBuilder::depth`] rebuilds the top-k book after every
-//!   message.
+//! - **Order books**: a 2-axis table whose parent rows are messages and whose child rows are level
+//!   updates in two groups, `bids` then `asks` (each message lists its bid updates, then its ask
+//!   updates). A child row sets the quantity resting at a price; quantity 0 removes the level. A message
+//!   whose snapshot flag ([`Col::snapshot_flag`]) is set replaces both sides with the levels it lists.
+//!   [`ReadBuilder::depth`] rebuilds the top-k book after every message; it needs a file written with
+//!   [`Schema::book`] (or a batch that [`Batch::infer_schema`] recognises as a book). Prices cannot be
+//!   `i64::MIN` and quantities cannot be negative.
+//! - **Types the Python binding adds**: Python stores its own type details (time zones, unsigned and
+//!   narrow types, decimals, text stored as numbers) as JSON metadata, described in section 9 of
+//!   `docs/SPEC.md`. This crate returns the stored columns and leaves that metadata to the caller
+//!   ([`File::metadata`]): a Python `uint64` column reads as `Int64` with the same bits, a `float32`
+//!   column as its stored form, and a text column that Python stored as numbers (integer strings, clock
+//!   strings, UUIDs) as the stored `Int64` or `Bytes16` values.
 //!
 //! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through
 //! [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string
