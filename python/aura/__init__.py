@@ -2439,6 +2439,10 @@ def read_table(source: Any, **kwargs: Any) -> Any:
 
 def read_pandas(source: Any, **kwargs: Any) -> Any:
     """Read into a pandas DataFrame (requires pandas and pyarrow)."""
+    try:
+        import pandas  # noqa: F401
+    except ImportError:
+        raise ImportError("aura.read_pandas needs pandas (pip install pandas)") from None
     return read_table(source, **kwargs).to_pandas()
 
 
