@@ -1,0 +1,341 @@
+"""C core through its own API: layouts, arguments and hostile files the Python layer never produces.
+
+Most of these started as sanitizer findings. They assert on results here; the CI sanitizer job runs the
+same tests against an ASan + UBSan build, where the undefined behaviour itself is caught.
+"""
+from __future__ import annotations
+
+import struct
+
+import numpy as np
+import pytest
+
+import capi
+from capi import C, L, File, schema, write
+
+ERR_ARGS, ERR_CORRUPT, ERR_SCHEMA = -1, -4, -7
+RAW, STEP, GRID, SIGNED_STEP, FLIP, DIFF = 0, 1, 2, 3, 4, 5
+LADDER, STATE, AUTO = 10, 11, 255
+NULLABLE, OMIT, SNAP = C.AURA_SF_NULLABLE, C.AURA_SF_OMIT_WHEN_ZERO, C.AURA_SF_SNAP_CLEAR
+
+
+def i64(a):
+    return (np.asarray(a, dtype=np.int64), None, False)
+
+
+def read_i64(data, specs, **kw):
+    f = File(data)
+    assert f.rc == 0, f.rc
+    try:
+        rc, res = f.read({i: (np.int64, n, False) for i, n in specs.items()}, **kw)
+    finally:
+        f.close()
+    assert rc == 0, rc
+    return {i: res[i][0][: specs[i]] for i in specs}, {i: res[i][1][: specs[i]] for i in specs}
+
+
+# ------------------------------------------------------------------------------------------ blocks stand alone
+
+def test_price_ladder_without_a_quantity_column_decodes_block_by_block():
+    """A book with prices but no state column: every block must decode without the blocks before it."""
+    m = 6
+    S = schema([dict(name="ts", kind=0, op=RAW), dict(name="price", kind=0, axis=1, op=LADDER, cm=0)],
+               num_groups=1, block_target=2, ts_slot=0)
+    px = np.array([1000, 1010, 1020, 1030, 1040, 1050], np.int64)
+    rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(px)])])
+    assert rc == 0
+    f = File(data)
+    assert L.aura_file_num_blocks(f.f) == 3
+    for kw, want in [({}, px), ({}, px), (dict(b0=1, b1=3), px[2:]), (dict(nthreads=3), px), (dict(b0=2, b1=3), px[4:])]:
+        rc, res = f.read({1: (np.int64, len(want), False)}, **kw)
+        assert rc == 0 and res[1][0][: len(want)].tolist() == want.tolist(), kw
+    f.close()
+
+
+def test_scratch_buffers_follow_the_file_being_read():
+    """Reader scratch lives per thread: a two-group file read after a one-group file needs its own buffers."""
+    def book(ng):
+        m = 4
+        S = schema([dict(name="ts", kind=0, op=RAW), dict(name="q", kind=0, axis=1, op=RAW)], num_groups=ng)
+        q = np.arange(m * ng, dtype=np.int64) * 7
+        rc, data, _ = write(S, [(m, m * ng, [np.ones(m, np.int64)] * ng, [i64(np.arange(m)), i64(q)])])
+        assert rc == 0
+        return data, q
+
+    for ng in (1, 2, 1, 3):
+        data, q = book(ng)
+        vals, _ = read_i64(data, {1: len(q)})
+        assert vals[1].tolist() == q.tolist()
+
+
+def test_direct_key_state_column_can_be_read_alone():
+    m = 8
+    S = schema([dict(name="ts", kind=0), dict(name="order_id", kind=0, axis=1, op=RAW),
+                dict(name="qty", kind=0, axis=1, op=STATE, ra=1), dict(name="price", kind=0, axis=1, op=LADDER)],
+               num_groups=1, key_mode=C.AURA_KEY_DIRECT)
+    oid = [1, 2, 1, 3, 2, 1, 4, 4]
+    qty = np.array([5, 6, 7, 8, 9, 10, 11, 12], np.int64)
+    rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(oid), i64(qty), i64(np.arange(100, 108))])])
+    assert rc == 0
+    both, _ = read_i64(data, {2: m, 3: m})
+    alone, _ = read_i64(data, {2: m})
+    assert both[2].tolist() == qty.tolist() and alone[2].tolist() == qty.tolist()
+
+
+# ---------------------------------------------------------------------------------------------- omit when zero
+
+def test_omit_when_zero_planned_from_a_sample_stays_exact():
+    """The planner sees the first 4,096 messages. Rows that break "zero wherever qty is zero" later on, in
+    another block, must still come back as written."""
+    m = 140_000
+    S = schema([dict(name="ts", kind=0, op=AUTO, cm=AUTO), dict(name="price", kind=0, axis=1, op=AUTO, cm=AUTO),
+                dict(name="qty", kind=0, axis=1, op=AUTO, cm=AUTO),
+                dict(name="order_count", kind=0, axis=1, op=AUTO, cm=AUTO)], num_groups=2)
+    g = np.random.default_rng(0)
+    nc = 2 * m
+    px = np.empty(nc, np.int64)
+    px[0::2] = 1000 - g.integers(0, 3, m)
+    px[1::2] = 1001 + g.integers(0, 3, m)
+    qty = g.integers(0, 4, nc).astype(np.int64)
+    cnt = np.where(qty == 0, 0, g.integers(1, 9, nc)).astype(np.int64)
+    zero = np.nonzero(qty == 0)[0]
+    late = np.concatenate([zero[(zero > 9000)][:3], zero[zero > 200_000][:2]])  # first block and a later one
+    cnt[late] = 7
+    rc, data, final = write(S, [(m, nc, [np.ones(m, np.int64)] * 2, [i64(np.arange(m)), i64(px), i64(qty), i64(cnt)])])
+    assert rc == 0
+    assert final[3][4] & OMIT, "the planner no longer picks omit-when-zero here; the test lost its subject"
+    vals, _ = read_i64(data, {0: m, 1: nc, 2: nc, 3: nc}, with_gc=2)
+    assert np.array_equal(vals[3], cnt) and np.array_equal(vals[2], qty) and np.array_equal(vals[1], px)
+
+
+def test_omit_when_zero_keeps_nulls_and_values_on_absent_rows():
+    S = schema([dict(name="c", kind=0, op=RAW), dict(name="v", kind=0, flags=NULLABLE | OMIT, op=RAW, cond=0)])
+    c = np.array([0, 1, 0, 1, 0, 3], np.int64)
+    for v, vn in [([0, 5, 0, 6, 0, 1], [1, 0, 0, 0, 0, 0]),      # a null on an absent row
+                  ([0, 5, 9, 6, 0, 1], [0, 0, 0, 0, 0, 0]),      # a value on an absent row
+                  ([0, 5, 0, 6, 0, 1], [0, 1, 0, 0, 0, 0]),      # the rule holds: rows stay omitted
+                  ([0, 5, 0, 6, 0, 1], [0, 0, 0, 0, 0, 0])]:
+        v, vn = np.array(v, np.int64), np.array(vn, np.uint8)
+        rc, data, _ = write(S, [(6, 0, None, [i64(c), (v, vn, False)])])
+        assert rc == 0
+        vals, nulls = read_i64(data, {0: 6, 1: 6})
+        assert nulls[1].tolist() == vn.tolist()
+        assert np.where(vn == 0, vals[1], 0).tolist() == np.where(vn == 0, v, 0).tolist()
+
+
+# ------------------------------------------------------------------------------------------------ value ranges
+
+def test_extreme_steps_and_prices_round_trip():
+    step = 3 * 10**18
+    v = np.array([((i * step + 2**63) % 2**64) - 2**63 for i in range(9)], dtype=np.int64)
+    rc, data, _ = write(schema([dict(name="seq", kind=0, op=STEP)]), [(9, 0, None, [i64(v)])])
+    assert rc == 0 and read_i64(data, {0: 9})[0][0].tolist() == v.tolist()
+
+    side = np.array([0, 1, 1, 0, 1, 0, 1, 1], np.uint8)
+    px = np.array([0, capi.I64MIN, 0, capi.I64MIN, 0, 5, 6, 7], np.int64)
+    for op in (AUTO, SIGNED_STEP):
+        S = schema([dict(name="side", kind=C.AURA_KIND_BOOL, op=RAW), dict(name="px", kind=0, op=op, ra=0, cm=0)])
+        rc, data, _ = write(S, [(8, 0, None, [(side, None, False), i64(px)])])
+        assert rc == 0 and read_i64(data, {1: 8})[0][1].tolist() == px.tolist()
+
+    # two bid levels almost 2^64 ticks apart, then both removed
+    S = schema([dict(name="ts", kind=0), dict(name="price", kind=0, axis=1, op=LADDER),
+                dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=C.AURA_KEY_GROUP_PRICE)
+    px = np.array([capi.I64MAX - 1, capi.I64MIN + 1, capi.I64MAX - 1, capi.I64MIN + 1], np.int64)
+    qty = np.array([5, 7, 0, 0], np.int64)
+    rc, data, _ = write(S, [(4, 4, [np.ones(4, np.int64), np.zeros(4, np.int64)], [i64(np.arange(4)), i64(px), i64(qty)])])
+    assert rc == 0
+    vals, _ = read_i64(data, {1: 4, 2: 4}, with_gc=2)
+    assert vals[1].tolist() == px.tolist() and vals[2].tolist() == qty.tolist()
+
+
+def test_fixed_interval_grid():
+    """A constant second difference is stored as one value; the reader must not sum the rest of its buffer."""
+    ts = (1_700_000_000 + 60 * np.arange(1000)).astype(np.int64)
+    rc, data, _ = write(schema([dict(name="ts", kind=0, op=GRID, cm=0)]), [(1000, 0, None, [i64(ts)])])
+    assert rc == 0
+    f = File(data)
+    out = np.full(1000, 0x5A5A5A5A5A5A5A5A, np.int64)
+    cols = (C.AuraColOutC * 255)()
+    cols[0].data = out.ctypes.data
+    mask = C.AuraMaskC()
+    mask.w[0] = 1
+    assert L.aura_file_read_blocks(f.f, 0, 1, capi.byref(mask), cols, None, 1, 1) == 0
+    f.close()
+    assert out.tolist() == ts.tolist()
+
+
+# -------------------------------------------------------------------------------------------- refused up front
+
+def _n():
+    return 8
+
+
+def _schema_cases():
+    n = _n()
+    one = [np.zeros(n, np.int64)]
+    one[0][0] = 1
+    return {
+        "state column in a flat table": (
+            schema([dict(name="k", kind=0), dict(name="q", kind=0, op=STATE, ra=0)]),
+            (n, 0, None, [i64(np.arange(n)), i64(np.arange(n))])),
+        "signed step without a side column": (
+            schema([dict(name="px", kind=0, op=SIGNED_STEP, ra=255)]), (n, 0, None, [i64(np.arange(n))])),
+        "parent column predicted from a child column": (
+            schema([dict(name="c", kind=0, axis=1), dict(name="p", kind=0, op=DIFF, ra=0)], num_groups=1),
+            (n, 1, one, [i64([0]), i64(np.arange(n))])),
+        "difference against a 16-byte column": (
+            schema([dict(name="id", kind=C.AURA_KIND_BYTES16), dict(name="p", kind=0, op=DIFF, ra=0)]),
+            (n, 0, None, [(np.zeros(16 * n, np.uint8), None, False), i64(np.arange(n))])),
+        "snapshot flag after the level columns": (
+            schema([dict(name="price", kind=0, axis=1, op=AUTO, cm=AUTO), dict(name="qty", kind=0, axis=1, op=AUTO, cm=AUTO),
+                    dict(name="is_snapshot", kind=C.AURA_KIND_BOOL, flags=SNAP, op=AUTO, cm=AUTO)], num_groups=2),
+            (n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.tile([100, 101], n)), i64(np.tile([5, 6], n)),
+                                                     (np.zeros(n, np.uint8), None, False)])),
+        "price ladder on a parent column": (
+            schema([dict(name="p", kind=0, op=LADDER), dict(name="c", kind=0, axis=1)], num_groups=1),
+            (n, 1, one, [i64(np.arange(n)), i64([0])])),
+        "context column on the other axis": (
+            schema([dict(name="p", kind=0), dict(name="c", kind=0, axis=1, op=RAW, cm=C.AURA_CTX_SIGN3, cs=0)], num_groups=1),
+            (n, 4 * n, [np.full(n, 4, np.int64)], [i64(np.arange(n)), i64(np.zeros(4 * n))])),
+        "flip predictor on an integer column": (
+            schema([dict(name="v", kind=0, op=FLIP)]), (n, 0, None, [i64(np.arange(n))])),
+        "omit-when-zero without a condition column": (
+            schema([dict(name="v", kind=0, flags=OMIT, op=RAW)]), (n, 0, None, [i64(np.arange(n))])),
+        "snapshot flag on a level column": (
+            schema([dict(name="ts", kind=0), dict(name="s", kind=C.AURA_KIND_BOOL, axis=1, flags=SNAP)], num_groups=1),
+            (n, 1, one, [i64(np.arange(n)), (np.zeros(1, np.uint8), None, False)])),
+        "unknown column flag": (
+            schema([dict(name="v", kind=0, flags=0x40)]), (n, 0, None, [i64(np.arange(n))])),
+        "unknown context mode": (
+            schema([dict(name="v", kind=0, op=RAW, cm=77)]), (n, 0, None, [i64(np.arange(n))])),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_schema_cases()))
+def test_schemas_the_coder_cannot_run_are_refused(case):
+    S, batch = _schema_cases()[case]
+    rc, data, _ = write(S, [batch])
+    assert rc == ERR_SCHEMA and data is None
+
+
+def test_batches_with_bad_group_counts_or_undeclared_nulls_are_refused():
+    S = lambda: schema([dict(name="ts", kind=0), dict(name="q", kind=0, axis=1, op=RAW)], num_groups=1)  # noqa: E731
+    cols = [i64(np.arange(4)), i64(np.arange(4))]
+    for counts in ([1, 0, 1, 0], [100, 100, 100, 100], [5, -1, 0, 0], [2**62, 2**62, 2**62, 2**62 + 4]):
+        rc, data, _ = write(S(), [(4, 4, [np.array(counts, np.int64)], cols)])
+        assert rc == ERR_ARGS and data is None, counts
+    rc, data, _ = write(S(), [(4, 4, [np.array([1, 1, 1, 1], np.int64)], cols)])
+    assert rc == 0
+    rc, _, _ = write(schema([dict(name="v", kind=0)]), [(4, 3, None, [i64(np.arange(4))])])
+    assert rc == ERR_ARGS  # child rows in a flat table
+
+    nulls = np.array([1, 0], np.uint8)
+    rc, data, _ = write(schema([dict(name="v", kind=0)]), [(2, 0, None, [(np.array([5, 6], np.int64), nulls, False)])])
+    assert rc == ERR_ARGS and data is None
+    rc, data, _ = write(schema([dict(name="v", kind=0)]), [(2, 0, None, [(np.array([5, 6], np.int64), nulls * 0, False)])])
+    assert rc == 0  # an all-clear mask is fine
+
+
+def test_depth_view_needs_an_order_book_and_plain_columns_report_no_nulls():
+    S = schema([dict(name="ts", kind=0), dict(name="q", kind=0, axis=1)], num_groups=2)
+    rc, data, _ = write(S, [(3, 6, [np.ones(3, np.int64)] * 2, [i64(np.arange(3)), i64(np.arange(6))])])
+    assert rc == 0
+    f = File(data)
+    out = [np.full(3, 0x7777, np.int64) for _ in range(4)]
+    assert L.aura_file_read_depth(f.f, 0, 1, 1, 0, None, *[o.ctypes.data for o in out], 1, 1) == ERR_SCHEMA
+    f.close()
+
+    S = schema([dict(name="id", kind=C.AURA_KIND_BYTES16), dict(name="v", kind=0)])
+    ids = np.arange(32, dtype=np.uint8)
+    rc, data, _ = write(S, [(2, 0, None, [(ids, None, False), i64([5, 6])])])
+    assert rc == 0
+    f = File(data)
+    rc, res = f.read({0: ("b16", 2, False), 1: (np.int64, 2, False)})  # the harness pre-fills nulls with 0xEE
+    f.close()
+    assert rc == 0 and res[0][1][:2].tolist() == [0, 0] and res[1][1][:2].tolist() == [0, 0]
+    assert res[0][0][:32].tolist() == ids.tolist()
+
+
+# ---------------------------------------------------------------------- hostile files with every CRC recomputed
+
+def _flat(vals, op=RAW):
+    rc, data, _ = write(schema([dict(name="v", kind=0, op=op)]), [(len(vals), 0, None, [i64(vals)])])
+    assert rc == 0
+    return data
+
+
+def test_rebuilt_file_is_identical():
+    """The surgery helpers must reproduce a file byte for byte, or the hostile cases below prove nothing."""
+    data = _flat(np.arange(1000) * 3)
+    assert capi.build(capi.parse(data, 0)) == data
+
+
+def test_directory_with_wrapping_offsets_or_absurd_counts_is_corrupt():
+    data = _flat(np.arange(4))
+    c = capi.parse(data, 0)
+    for off, ln in [((1 << 64) - 64, 100), ((1 << 64) - (1 << 40), (1 << 40) + 20), (len(data), 4), (0, 8)]:
+        bad = capi.build(c, override=lambda b, e, off=off, ln=ln: dict(e, off=off, len=ln))
+        assert capi.open_rc(bad) != 0, (off, ln)
+
+    lane = bytes([1, 0]) + capi.enc_uv(capi.zz(7))           # a constant lane: a few bytes claiming any row count
+    for rows, copies in [((1 << 61) + 1, 1), (1 << 62, 3), (1 << 40, 1)]:
+        blk = dict(c["blocks"][0])
+        blk["bytes"] = bytearray(capi.enc_uv(rows) + capi.enc_uv(len(lane)) + lane)
+        blk["pr"] = rows
+        bad = capi.build(dict(c, blocks=[dict(blk) for _ in range(copies)]))
+        assert capi.open_rc(bad) != 0, rows
+
+    bad = bytearray(data)
+    struct.pack_into("<I", bad, len(bad) - 12, 0x10000000)   # 268 million blocks in a directory of a few bytes
+    assert capi.open_rc(bytes(bad)) != 0
+
+
+def test_lane_claiming_more_raw_bits_than_it_holds_is_corrupt():
+    g = np.random.default_rng(3)
+    vals = g.integers(1 << 39, 1 << 40, 200).astype(np.int64) * 2 + 1   # distinct 40-bit values: escapes with raw bits
+    c = capi.parse(_flat(vals), 0)
+    blk = bytes(c["blocks"][0]["bytes"])
+    n, p = capi.uv(blk, 0)
+    ll, p = capi.uv(blk, p)
+    lane = blk[p:p + ll]
+    raw = max(r for r in range(1, len(lane) - 2)
+              if lane[len(lane) - r - len(capi.enc_uv(r)):len(lane) - r] == capi.enc_uv(r))
+    assert raw > 100
+    k = len(capi.enc_uv(raw))
+    cut = lane[:len(lane) - raw - k] + capi.enc_uv(1) + lane[len(lane) - raw:len(lane) - raw + 1]
+    c["blocks"][0]["bytes"] = bytearray(capi.enc_uv(n) + capi.enc_uv(len(cut)) + cut)
+    bad = capi.build(c)
+    f = File(bad)
+    assert f.rc == 0  # the container is intact; only the lane lies
+    rc, _ = f.read({0: (np.int64, 200, False)})
+    f.close()
+    assert rc == ERR_CORRUPT
+
+
+def test_header_pointing_the_time_column_outside_the_schema_is_refused():
+    S = schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
+                dict(name="q", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=1, ts_slot=0)
+    rc, data, _ = write(S, [(4, 8, [np.ones(4, np.int64)] * 2, [i64(np.arange(4)), i64(np.tile([10, 11], 4)), i64(np.ones(8))])])
+    assert rc == 0
+    c = capi.parse(data, 2)
+    h = c["header"]
+    assert capi.open_rc(capi.build(c)) == 0
+    hits = 0
+    for p in range(len(h)):                      # every header byte in turn, CRC recomputed: open must never crash
+        for v in (100, 0xFF, 0x7F):
+            old = h[p]
+            h[p] = v
+            bad = capi.build(c)
+            h[p] = old
+            f = File(bad)
+            if f.rc == 0:
+                out = [np.zeros(4 * 3, np.int64) for _ in range(4)]
+                ts = np.zeros(4, np.int64)
+                L.aura_file_read_depth(f.f, 0, 1, 3, 0, ts.ctypes.data_as(capi.POINTER(capi.c_int64)),
+                                       *[o.ctypes.data for o in out], 1, 1)
+                f.read({0: (np.int64, 4, False), 1: (np.int64, 8, False), 2: (np.int64, 8, False)}, with_gc=2)
+            else:
+                hits += 1
+            f.close()
+    assert hits > 0
