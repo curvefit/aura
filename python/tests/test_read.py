@@ -218,3 +218,31 @@ def test_write_replaces_file_atomically(tmp_path: Path) -> None:
     aura.write(p, {"a": np.arange(2)})
     assert aura.read(p)["a"].tolist() == [0, 1]
     assert [x.name for x in tmp_path.iterdir()] == ["a.aura"]
+
+
+def test_small_batches_fill_whole_blocks():
+    """Block boundaries depend on the row count, not on how the rows were sliced into batches."""
+    g = np.random.default_rng(11)
+    n = 150_000
+    t = pa.table({
+        "ts": pa.array(1_700_000_000_000 + np.cumsum(g.integers(0, 50, n)), pa.timestamp("ms")),
+        "price": np.round(100 + np.cumsum(g.integers(-3, 4, n)) * 0.01, 2),
+        "size": pa.array(np.where(g.random(n) < 0.02, None, g.integers(1, 500, n).astype(object)), pa.int32()),
+        "venue": pa.array(g.choice(["XNAS", "ARCX", "BATS", None], n).tolist()),
+        "flag": g.random(n) < 0.3,
+    })
+    whole = aura.write_bytes(t)
+    for step in (1_000, 7, 65_536, 70_001):
+        if step == 7:
+            sub = t.slice(0, 20_000)
+        else:
+            sub = t
+        w = aura.Writer(None)
+        for a in range(0, sub.num_rows, step):
+            w.write(sub.slice(a, step))
+        raw = w.finish()
+        assert_tables_identical(aura.read(raw, as_arrow=True), sub)
+        info = aura.info(raw)
+        assert info["blocks"] == -(-sub.num_rows // 65_536), (step, info["blocks"])
+        if step != 7:
+            assert len(raw) < len(whole) * 1.10, (step, len(raw), len(whole))
