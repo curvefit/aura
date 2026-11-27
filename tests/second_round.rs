@@ -242,3 +242,26 @@ fn unreadable_bytes_say_why() {
         assert_eq!(e.kind(), aura::ErrorKind::Corrupt);
     }
 }
+
+#[test]
+fn strings_helper_builds_a_dictionary() {
+    let c = Column::strings(["b", "a", "b", "", "a"]);
+    match &c {
+        Column::Str { ids, dict } => {
+            assert_eq!(ids, &[0, 1, 0, 2, 1]);
+            assert_eq!(dict, &["b", "a", ""]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let batch = Batch::new(vec![("s", c)]).unwrap();
+    let got = File::from_bytes(write_to_vec(&batch).unwrap())
+        .unwrap()
+        .query()
+        .finish()
+        .unwrap();
+    let s = got.column("s").unwrap();
+    assert_eq!(
+        (0..5).map(|r| s.str_at(r).unwrap()).collect::<Vec<_>>(),
+        ["b", "a", "b", "", "a"]
+    );
+}

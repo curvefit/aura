@@ -13,7 +13,8 @@ pub enum Column {
     /// Plain 64-bit integers (scale 0).
     Int64(Vec<i64>),
     /// Fixed-point integers: the value of row `r` is `values[r] / 10^scale` (`scale` in `0..=18`).
-    /// Prices and quantities are usually stored this way, as integer ticks.
+    /// Prices and quantities are usually stored this way, as integer ticks. A column with scale 0 is
+    /// a plain integer column and reads back as [`Column::Int64`].
     Fixed64 {
         /// Values in ticks of `10^-scale`.
         values: Vec<i64>,
@@ -81,6 +82,32 @@ impl Column {
     /// writer rounds (see [`Writer::set_float_rounding`](crate::Writer::set_float_rounding)).
     pub fn decimal_f64(values: Vec<f64>, scale: u8) -> Self {
         Column::Float64 { values, scale }
+    }
+
+    /// A [`Column::Str`] from one string per row, with equal strings sharing a dictionary entry
+    /// (in first-seen order).
+    ///
+    /// ```
+    /// let c = aura::Column::strings(["ES", "NQ", "ES"]);
+    /// assert_eq!(c.str_at(2), Some("ES"));
+    /// ```
+    pub fn strings<S: AsRef<str>>(values: impl IntoIterator<Item = S>) -> Self {
+        let mut index: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+        let mut dict: Vec<String> = Vec::new();
+        let ids = values
+            .into_iter()
+            .map(|v| {
+                let v = v.as_ref();
+                if let Some(&id) = index.get(v) {
+                    return id;
+                }
+                let id = i32::try_from(dict.len()).expect("more than 2^31 distinct strings");
+                index.insert(v.to_owned(), id);
+                dict.push(v.to_owned());
+                id
+            })
+            .collect();
+        Column::Str { ids, dict }
     }
 
     /// Number of rows.
