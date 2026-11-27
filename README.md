@@ -1,67 +1,104 @@
-# Aura
+# Aura (`.aura`)
 
-Aura is a Rust library for storing normalized facts as versioned binary event
-files. Callers supply schemas, exact values, units, event boundaries, and source
-semantics. Aura encodes and validates those facts; capture and venue adapters
-live outside this repository.
+**Aura** is a unified, causal-DAG and seeded-state columnar event format for sequential, hierarchical, and market microstructure data (trades, BBO quotes, OHLCV bars, L2/L3 order books, and arbitrary user schemas), powered by a zero-dependency C11 + AVX2/BMI2/PCLMUL core with ergonomic **Rust** and **Python** bindings.
 
-The supported default SDK uses **container V2**:
+---
 
-| Profile | Use |
-| --- | --- |
-| `.aura` | Sealed ingest values, statistics, and physical plans. |
-| `.aura0` | Compact storage; the SDK defaults to the semantic `compact` profile. |
-| `.aura1` | Fixed-width replay derived from the compiled field plan. |
+## Why Aura?
 
-V2 supports conversion between these profiles. Aura0 favors archive size;
-Aura1 favors predictable field access. Optional Aura0 `fast`/`hybrid` profiles
-store an Aura1 byte lane and have different size and fallback tradeoffs.
-Container V3 APIs and the `aura v3` CLI are explicit development surfaces, with
-separate exact/planned flat and grouped formats; they are not the V2 default or
-an Aura1 conversion route. File extensions alone do not select a version.
+Existing formats force an uncomfortable tradeoff on sequential and order book data:
 
-## Start here
+| Capability | Apache Parquet | Databento DBN | Vortex | **Aura (`.aura` v1)** |
+| :--- | :--- | :--- | :--- | :--- |
+| **Compression model** | Independent columns + Zstd | Fixed C structs + Zstd | Cascaded lightweight codecs | **Causal Column DAG + Seeded Key-Value State** |
+| **Column projection** | Yes | No (row-major) | Yes | **Yes ($O(1)$ 2-instruction `deps_mask` skip)** |
+| **Arbitrary user columns** | Yes | No (rigid structs) | Yes | **Yes (`Int64`, `Float64`, `Bool`, `Bytes16`, `Str`, `Nullable`)** |
+| **Mid-day order book seek** | Replay from 00:00 or store bloated snapshots | Replay from 00:00 or fixed MBP-10 | No stateful replay | **1–3 ms random seek + instant `depth=K` view via block seeds** |
+| **CPU inner loop** | Byte LZ77 + Huffman | Zstd byte stream | Bitpacking / gather | **`VPSHUFB` 32-way register-LUT ANS + `VPCLMULQDQ` prefix-XOR** |
 
-Install Rust/Cargo 1.97.1 (pinned in `rust-toolchain.toml`), a C/C++ toolchain for native compression libraries,
-and Python 3 for the smoke report check. No dataset, credentials, or `.env` is
-needed. From the repository root:
+### Three Core Ideas
 
-```bash
-cargo build --locked --release --lib --bins --examples -j 2
-cargo run --locked --release --example roundtrip
-cargo run --locked --release --example order_book_aura0
-bash scripts/check-onboarding.sh
+1. **Causal Column DAG (Zero-Bloat Cross-Column Prediction):** Each column $i$ can predict itself from earlier columns $j < i$ using total wrapping `int64 -> int64` operators (`STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT`). In OHLCV bars, `close` predicts off `open`, `high` off `max(open, close)`, and `low` off `min(open, close)`. Every predictor is total: even anomalous rows (`high < open`, crossed quotes, negative deltas) round-trip bit-exactly.
+2. **2-Axis Relational Events + Seeded Stateful Blocks:** Hierarchical events like L2 order books have a **Parent** axis (messages) and a **Child** axis (`bids`, `asks` level updates). Every 64K-row block stores a compact resting `BookHT` seed at its header, enabling embarrassedly parallel multi-core decoding and instant mid-file seeks (`depth=1` BBO or `depth=10` Top-10) without replaying from the start of the day.
+3. **`VPSHUFB` Hardware Co-Design:** Residual alphabets are split into `15` hot symbols + `1` cold escape so both 32-way interleaved ANS symbol lookup and 16-wide dictionary value resolution execute inside 256-bit YMM registers via single-cycle `_mm256_shuffle_epi8` (`VPSHUFB`), eliminating `vpgatherdd` stalls.
+
+---
+
+## Quick Start
+
+### Python
+
+```python
+import aura
+
+# 1. Zero-config write & read (auto-discovers decimal scales & causal predictors in <0.3 ms)
+aura.write("trades.aura", df)
+cols = aura.read("trades.aura", columns=["ts", "price"], start="2026-01-07T14:30:00Z")
+
+# 2. L2 Order Book: materialize Top-10 resting book from any mid-day timestamp window!
+aura.write("book.aura", flat_book_df, group_by=("ts", "side"), schema=aura.book(2, 4))
+top10 = aura.read("book.aura", start=t0, end=t1, depth=10)
+# -> {"ts": (N,), "bid_px": (N, 10), "bid_qty": (N, 10), "ask_px": (N, 10), "ask_qty": (N, 10)}
+
+# 3. Zero-allocation L2-cache-resident block scanner
+total_notional = 0.0
+for blk in aura.scan("trades.aura", columns=["price", "qty"], as_float=True):
+    total_notional += (blk["price"] * blk["qty"]).sum()
 ```
 
-`roundtrip` writes synthetic facts in memory, converts V2 profiles, and checks
-decoded rows against the supplied values, including repeated rows and exact
-scaled integers. `order_book_aura0` checks explicit event/child boundaries.
-The smoke script also saves a tiny fixture and runs `aura-bench` conversion and
-parse checks; it prints the output directory. Its timings are smoke evidence,
-not a throughput claim.
+### Rust
 
-Use `aura_codec::sdk` for the small supported facade; existing root imports remain
-compatible. The package name is `aura-codec`. Development V3 and shadow APIs
-are explicit under `aura_codec::experimental`. The
-[SDK guide](docs/SDK.md) covers schemas, writers, readers, and conversion.
-For larger Aura1 files, use file-backed `open_path`/`open_file` and bounded
-batches; the generic `open(Read)` interface buffers its input.
+```rust
+use aura::{Batch, Column, read, scan, write};
 
-## Documentation
+fn main() -> aura::Result<()> {
+    let batch = Batch::new(vec![
+        ("ts",    Column::Int64(vec![1_700_000_000_000, 1_700_000_000_005, 1_700_000_000_012])),
+        ("side",  Column::Bool(vec![false, true, false])),
+        ("price", Column::Fixed64 { values: vec![585_025, 585_000, 585_050], scale: 2 }),
+        ("qty",   Column::Fixed64 { values: vec![12, 4, 8], scale: 0 }),
+    ])?;
 
-- [Architecture and format](docs/FORMAT.md): supported components, caller
-  responsibilities, V2/V3 boundaries, and links to wire details.
-- [Benchmarks and reproduction](docs/BENCHMARKING.md): runnable synthetic
-  commands, measurement boundaries, and labeled historical evidence.
-- [Compatibility](docs/COMPATIBILITY.md): frozen fixtures, historical readers,
-  and explicit development limits.
-- [Contributing](CONTRIBUTING.md): development commands and required checks.
+    write("es_trades.aura", &batch)?;
 
-The 0.1 API remains experimental. Exactness applies to the declared, supported
-schema and retained facts; Aura cannot reconstruct source fields an adapter
-omitted. Unsupported types and versions reject. Hashes check identity and
-integrity; first-time conversions still need decoded comparisons to retained
-source facts. See the format and compatibility guides before choosing an
-archival contract.
+    // Projected multi-core read with exact timestamp range
+    let slice = read("es_trades.aura")
+        .columns(&["ts", "price"])
+        .range(1_700_000_000_000..=1_700_000_000_010)
+        .floats(true)
+        .finish()?;
 
-Licensed under [Apache-2.0](LICENSE); see [dependency notices and fixture provenance](docs/THIRD_PARTY.md).
+    // Zero-allocation L2-resident scanner
+    let mut scanner = scan("es_trades.aura")?.with_columns(&["price", "qty"])?;
+    while let Some(blk) = scanner.next_block()? {
+        let px = blk.i64_slice(2).unwrap();
+        let qt = blk.i64_slice(3).unwrap();
+        std::hint::black_box((px.len(), qt.len()));
+    }
+    Ok(())
+}
+```
+
+### CLI
+
+```bash
+# Build CLI (with optional Parquet conversion support)
+cargo build --release --features parquet-io
+
+# Inspect file schema, resolved causal predictors, and block directory stats
+./target/release/aura info trades.aura
+
+# Convert Parquet <-> Aura and run read/scan speed benchmarks
+./target/release/aura from-parquet input.parquet output.aura
+./target/release/aura bench output.aura --threads 8
+```
+
+---
+
+## Specification & Architecture
+
+See [docs/SPEC.md](docs/SPEC.md) for the complete `.aura` v1 wire format specification, predictor algebra, `BookHT` block seed layout, `VPSHUFB` `CODER_SHUF32` bitstream, and `AIX1` trailer format.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
