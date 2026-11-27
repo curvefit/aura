@@ -393,8 +393,10 @@ impl Writer {
     /// a null mask on a column that is not nullable, or a string id outside its batch dictionary. Nothing
     /// is written when a check fails.
     ///
-    /// String columns are interned into the file's dictionaries (see [`Column::Str`]). Each call ends at
-    /// least one block, so write batches of thousands of rows rather than a few rows each.
+    /// String columns are interned into the file's dictionaries (see [`Column::Str`]). Rows that do not
+    /// fill a block are kept and written with later batches or by [`Writer::finish`], so batch size does
+    /// not affect the file; an error for such rows (a value out of range) can therefore surface in a later
+    /// call or in `finish`.
     pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
         let cols = self.match_batch(batch)?;
         if batch.parent_rows() > 0 {

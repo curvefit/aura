@@ -453,8 +453,8 @@ impl Schema {
     }
 
     /// Target number of parent rows per block (default 65,536; 0 means the default). Smaller blocks make
-    /// time-range reads finer grained and files slightly larger. Each [`Writer::write_batch`](crate::Writer::write_batch)
-    /// call ends a block, so many tiny batches give many tiny blocks.
+    /// time-range reads finer grained and files slightly larger. The writer gathers rows across
+    /// [`Writer::write_batch`](crate::Writer::write_batch) calls, so every block but the last is full.
     pub fn with_block_size(mut self, rows: u32) -> Self {
         self.raw.block_target = rows;
         self

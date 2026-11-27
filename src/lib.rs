@@ -43,8 +43,8 @@
 //!   [`Writer::set_float_rounding`] allows rounding.
 //! - **Blocks**: a file is a sequence of independently decodable blocks (about 65,536 parent rows each,
 //!   [`Schema::with_block_size`]) with a directory that records each block's time range, so
-//!   [`ReadBuilder::range`] skips blocks outside the range. Each [`Writer::write_batch`] call ends a
-//!   block.
+//!   [`ReadBuilder::range`] skips blocks outside the range. [`Writer::write_batch`] gathers rows, so every
+//!   block but the last is full however small the batches are.
 //! - **Time column**: the column [`ReadBuilder::range`] filters on. By default the first
 //!   [`Col::timestamp`] column, or a parent integer column named like a time (`ts`, `time`, ...);
 //!   choose it with [`Schema::with_time_column`] or [`WriteOptions::time_column`].
