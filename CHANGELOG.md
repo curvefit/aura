@@ -36,6 +36,9 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   `PRODUCT`) carries a per-block decimal shift: references are moved into the column's units by a power
   of ten first. Notionals stored as integer ticks (`quote_qty = price * qty / 10^k`), timestamps in
   different units and prices at different decimals now relate without anyone declaring scales.
+- New lane mode `L_RAW64` (4): stores 64-bit items (and optional special codes) verbatim in little-endian
+  order, both at top level and inside `L_RLE` or `L_SPLIT`. The writer emits `L_RAW64` automatically
+  whenever an `L_CDE` lane would exceed verbatim size or hit an internal symbol/escape-class limit.
 - New slot flag `EXCEPTIONS` (`0x20`): a decimal float column keeps the few values that miss its grid
   (an average one ULP off `x.x5`, a sub-penny print, `-0.0`, an infinity) bit for bit as per-block
   exceptions, instead of falling back to raw bits or a finer scale for the whole column. Such a column
@@ -45,6 +48,20 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Core
 
+- The planner prices upstream causal dependencies, per-row key hash tables and multi-context rANS state
+  tables directly in its MDL objective instead of hardcoding a dependency cap, naturally forming shallow
+  dependency trees on wide correlated tables while preserving multi-column relations such as `PRODUCT`.
+- Encoding discovers per-slot lane modes (`L_CDE`, `L_RLE`, `L_SPLIT`), copy/decimal flags, reference
+  shifts and ladder walk modes on Block 0 and reuses them across later blocks unless `AURA_PROFILE_SMALL`
+  requests per-block search; flat multi-block writes encode in parallel waves across the worker pool; and
+  rANS encoding uses 64-bit reciprocal multiplication instead of per-row integer division.
+- Decoding keeps the 16-wide AVX2 `VPSHUFB` (`int16`) and 8-wide `VPERMD` (`int32`) hot-symbol dictionary
+  fast paths active even when `K > 16`, keeps zero-copy `col_direct` active alongside aligned non-temporal
+  streaming stores, vectorizes `DELTA_DIFF` and zero-shift reference predictors, and avoids 128-bit
+  software division in `PRODUCT` and `scale10`.
+- Added `aura_f64_round_scale` and `aura_f32_round_scale` for O(n) single-pass near-decimal grid probing,
+  four-window stratified Block-0 sampling to spot late key interleaving, stack Boyer-Moore sparse-lane
+  screening, and once-per-snapshot BBO rebuilds on order books.
 - The planner always prices its own-history candidates (raw, step, grid) with the real lane coder; the
   order-0 estimate, which cannot see runs and copies, now only thins out the candidates that refer to other
   columns. The estimate itself codes rare values as the lane coder does (size class plus raw bits, not a
@@ -77,6 +94,14 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Python
 
+- `read()`, `read_table()`, `read_pandas()` and `scan()` accept `where={column: value_or_values}` row
+  equality and membership filters, resolving dictionary strings up front and pruning non-matching blocks
+  before decoding remaining columns.
+- Streamed `float32` columns keep later off-grid values, `-0.0`, infinities and `NaN` as per-block
+  exceptions instead of refusing the batch; `write_book(..., lossy=True)` rounds near-decimal IEEE-754
+  tick multiples (`ticks * 0.01`), and `lossy=False` names the scale and `np.round` fix.
+- Wide order-book snapshot reads (`fold=True`) open and decode the file in a single pass and transpose
+  deep level grids once when unfolding.
 - The streaming `Writer` also stores integer, UUID and digit-template text (ids, clock times) as numbers,
   judged on every batch held before the plan (`block_size` rows), not just the first one. Later batches
   are converted against the chosen layout instead of being judged again, so a batch whose hour or minute
@@ -138,6 +163,10 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Rust
 
+- `ReadBuilder` and `aura head` interpret Python `aura:types` metadata by default: columns come back in
+  the order written, integer/template/UUID text columns as `Column::Str`, `float32`/`float16` bit lanes as
+  `Column::Float64`, decimal NaN markers as `f64::NAN`, and `uint64` columns formatted unsigned in `head`
+  (`ReadBuilder::raw_columns(true)` opts out).
 - Batch columns are matched to the schema by name and validated before anything is written.
 - Errors have kinds, carry the file path and the OS error, and the command-line tool prints a message
   and exits with status 1 instead of panicking.
