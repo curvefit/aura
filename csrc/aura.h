@@ -1,0 +1,260 @@
+#ifndef AURA_H
+#define AURA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define AURA_VERSION          1
+#define AURA_MAX_SLOTS       64
+#define AURA_MAX_GROUPS       8
+#define AURA_MAX_NAME        64
+#define AURA_MAX_META        32
+#define AURA_DEFAULT_BLOCK 65536
+
+/* Container header flags */
+enum {
+    AURA_F_CHILD_AXIS = 0x01,
+    AURA_F_HAS_META   = 0x02
+};
+
+/* Physical value kinds */
+enum {
+    AURA_KIND_INT64   = 0,  /* Exact int64 or fixed-point int64 scaled by 10^-scale */
+    AURA_KIND_FLOAT64 = 1,  /* Scaled fixed-point int64 (scale 0..18) or raw IEEE bits (scale=255) */
+    AURA_KIND_BOOL    = 2,  /* uint8 0/1 */
+    AURA_KIND_BYTES16 = 3,  /* 16-byte UUID / fixed binary ID */
+    AURA_KIND_STR     = 4   /* Dictionary-coded UTF-8 string */
+};
+
+/* Slot flags */
+enum {
+    AURA_SF_UNSIGNED       = 0x01, /* Non-negative hint */
+    AURA_SF_NULLABLE       = 0x02, /* Out-of-band NULL via sentinel */
+    AURA_SF_OMIT_WHEN_ZERO = 0x04, /* Present only when cond_slot != 0 */
+    AURA_SF_SHIFT_M1       = 0x08, /* Store v - 1 >= 0 when present */
+    AURA_SF_SNAP_CLEAR     = 0x10  /* Parent flag != 0 triggers snapshot eviction on HT */
+};
+
+/* Causal predictor opcodes */
+enum {
+    AURA_OP_RAW         = 0,
+    AURA_OP_STEP        = 1,
+    AURA_OP_GRID        = 2,
+    AURA_OP_SIGNED_STEP = 3,
+    AURA_OP_FLIP        = 4,
+    AURA_OP_DIFF        = 5,
+    AURA_OP_DIFF_PREV   = 6,
+    AURA_OP_CLAMP_HI    = 7,
+    AURA_OP_CLAMP_LO    = 8,
+    AURA_OP_PRODUCT     = 9,
+    AURA_OP_LADDER      = 10,
+    AURA_OP_STATE       = 11,
+    AURA_OP_AUTO        = 255
+};
+
+/* Structural context modes */
+enum {
+    AURA_CTX_NONE        = 0,
+    AURA_CTX_ZERO2       = 1,
+    AURA_CTX_DT6         = 2,
+    AURA_CTX_DT_FLIP4    = 3,
+    AURA_CTX_SIGN3       = 4,
+    AURA_CTX_DEPTH8      = 5,
+    AURA_CTX_PRICE_PATH5 = 6,
+    AURA_CTX_AUTO        = 255
+};
+
+/* Keying mode for AURA_OP_STATE */
+enum {
+    AURA_KEY_NONE        = 0,
+    AURA_KEY_GROUP_PRICE = 1, /* L2 order book: key = (group_id, ref_a price) */
+    AURA_KEY_DIRECT      = 2  /* L3 / entity state: key = ref_a id */
+};
+
+/* Encoder profiles */
+enum {
+    AURA_PROFILE_FAST    = 0,
+    AURA_PROFILE_DEFAULT = 1,
+    AURA_PROFILE_SMALL   = 2
+};
+
+/* Error codes */
+enum {
+    AURA_OK            =  0,
+    AURA_ERR_ARGS      = -1,
+    AURA_ERR_NOMEM     = -2,
+    AURA_ERR_IO        = -3,
+    AURA_ERR_CORRUPT   = -4,
+    AURA_ERR_CRC       = -5,
+    AURA_ERR_VERSION   = -6,
+    AURA_ERR_SCHEMA    = -7,
+    AURA_ERR_OVERFLOW  = -8
+};
+
+typedef struct {
+    char    name[AURA_MAX_NAME];
+    uint8_t phys_kind;
+    uint8_t axis;          /* 0 = Parent, 1 = Child */
+    uint8_t scale;         /* 0..18 decimal places, or 255 = raw IEEE-754 bits */
+    uint8_t slot_flags;
+    uint8_t pred_op;       /* AURA_OP_* or AURA_OP_AUTO */
+    uint8_t ref_a;         /* 0xFF if none */
+    uint8_t ref_b;         /* 0xFF if none */
+    uint8_t ctx_mode;      /* AURA_CTX_* or AURA_CTX_AUTO */
+    uint8_t ctx_slot;      /* 0xFF if none */
+    uint8_t cond_slot;     /* 0xFF if none (for AURA_SF_OMIT_WHEN_ZERO) */
+    uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
+    uint8_t _pad[5];
+} AuraSlot;
+
+typedef struct {
+    uint32_t num_slots;
+    uint32_t block_target; /* Default 65536 */
+    uint8_t  num_groups;   /* 0 for 1-axis, >= 1 for 2-axis */
+    int8_t   ts_slot;      /* -1 if none, else slot index of primary timestamp */
+    uint8_t  key_mode;     /* AURA_KEY_* */
+    uint8_t  profile;      /* AURA_PROFILE_* */
+    char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
+    int8_t   group_dirs[AURA_MAX_GROUPS]; /* -1 descending (bids), +1 ascending (asks), 0 unordered */
+    AuraSlot slots[AURA_MAX_SLOTS];
+} AuraSchema;
+
+typedef struct {
+    uint64_t offset;
+    uint64_t len;
+    int64_t  parent_rows;
+    int64_t  child_rows;
+    int64_t  parent_row0;
+    int64_t  child_row0;
+    int64_t  min_ts;
+    int64_t  max_ts;
+    uint32_t crc32;
+} AuraBlockInfo;
+
+/* Input column slice for writing a batch/block:
+   - INT64 / scaled FLOAT64: data points to int64_t[N] (or double[N] if input_is_f64 != 0)
+   - BOOL: data points to uint8_t[N]
+   - BYTES16: data points to uint8_t[16 * N]
+   - STR: data points to int32_t[N] dictionary indices (or offsets+utf8 via string table)
+   - nulls: optional uint8_t[N] where 1 = NULL, 0 = valid (NULL pointer if non-null) */
+typedef struct {
+    const void    *data;
+    const uint8_t *nulls;
+    uint8_t        input_is_f64;
+} AuraColIn;
+
+/* Output column slice for reading:
+   - data points to caller buffer:
+       * int64_t[N] for INT64 (unless out_is_f64 != 0, then double[N])
+       * double[N] for FLOAT64 (unless out_is_f64 == 0 and raw ticks requested, then int64_t[N])
+       * uint8_t[N] for BOOL
+       * uint8_t[16 * N] for BYTES16
+       * int32_t[N] dict IDs for STR
+   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid) */
+typedef struct {
+    void    *data;
+    uint8_t *nulls;
+    uint8_t  out_is_f64;
+} AuraColOut;
+
+typedef struct AuraWriter AuraWriter;
+typedef struct AuraFile   AuraFile;
+
+/* Reusable L2-resident block buffer for zero-allocation aura_scan_block() */
+typedef struct AuraBlockBuf {
+    int64_t  parent_rows;
+    int64_t  child_rows;
+    int64_t  cap_parent;
+    int64_t  cap_child;
+    int64_t *group_counts[AURA_MAX_GROUPS];
+    void    *cols[AURA_MAX_SLOTS];
+    uint8_t *nulls[AURA_MAX_SLOTS];
+    uint8_t  col_is_f64[AURA_MAX_SLOTS];
+} AuraBlockBuf;
+
+/* Schema helpers */
+void aura_schema_init(AuraSchema *s);
+int  aura_schema_add_slot(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
+                          uint8_t scale, uint8_t slot_flags, uint8_t pred_op,
+                          uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_slot);
+/* Run <0.3 ms AUTO discovery on a sample batch and lock winning predictors/contexts into s */
+int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
+                    const int64_t *const *group_counts, const AuraColIn *cols);
+
+/* Writer API (file or in-memory buffer) */
+int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
+int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
+int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
+int  aura_writer_set_str_dict(AuraWriter *w, uint32_t slot_idx, const char *const *strs, uint32_t count);
+int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
+                             const int64_t *const *group_counts, const AuraColIn *cols);
+int  aura_writer_finish(AuraWriter *w);
+/* For in-memory buffer writers: retrieve owned bytes (valid until aura_writer_close) */
+const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);
+const AuraSchema *aura_writer_schema(const AuraWriter *w);
+void aura_writer_close(AuraWriter *w);
+
+/* Reader API */
+int  aura_file_open_path(AuraFile **out, const char *path, int verify_crc);
+int  aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc);
+void aura_file_close(AuraFile *f);
+
+const AuraSchema    *aura_file_schema(const AuraFile *f);
+int64_t              aura_file_num_blocks(const AuraFile *f);
+int64_t              aura_file_parent_rows(const AuraFile *f);
+int64_t              aura_file_child_rows(const AuraFile *f);
+const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
+uint64_t             aura_file_deps_mask(const AuraFile *f, uint64_t want_slots_mask);
+
+/* String dictionary inspection */
+uint32_t    aura_file_str_count(const AuraFile *f, uint32_t slot_idx);
+const char *aura_file_str_get(const AuraFile *f, uint32_t slot_idx, uint32_t str_id, uint32_t *out_len);
+
+/* Metadata inspection */
+uint32_t       aura_file_meta_count(const AuraFile *f);
+const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
+const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
+
+/* Query block range [b_start, b_end) overlapping [start_ts, end_ts] (inclusive).
+   Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks. */
+int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
+                            int has_end, int64_t end_ts,
+                            int64_t *out_b0, int64_t *out_b1,
+                            int64_t *out_parent_rows, int64_t *out_child_rows);
+
+/* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
+int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
+                          uint64_t want_mask, AuraColOut *out_cols,
+                          int64_t **out_group_counts, int32_t nthreads, int verify_crc);
+
+/* Materialized L2 Order Book Top-K View (depth >= 1, e.g. 1=BBO, 10=Top-10):
+   Outputs dense arrays of length (M_rows * depth) per parent event in [b0, b1):
+   - out_ts: int64_t[M_rows] (optional, NULL to skip)
+   - out_bid_px, out_bid_qty, out_ask_px, out_ask_qty:
+       double[M_rows * depth] if as_float != 0 (empty levels = NAN px, 0.0 qty),
+       or int64_t[M_rows * depth] if as_float == 0 (empty levels = INT64_MIN px, 0 qty). */
+int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
+                         int as_float, int64_t *out_ts,
+                         void *out_bid_px, void *out_bid_qty,
+                         void *out_ask_px, void *out_ask_qty,
+                         int32_t nthreads, int verify_crc);
+
+/* Zero-allocation L2-resident block scan */
+AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, uint64_t float_mask);
+void          aura_block_buf_destroy(AuraBlockBuf *b);
+int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, uint64_t want_mask,
+                                   AuraBlockBuf *buf, int verify_crc);
+
+/* Utility: CRC32 (zlib-compatible, PCLMUL accelerated) & error string */
+uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);
+const char *aura_strerror(int err);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* AURA_H */

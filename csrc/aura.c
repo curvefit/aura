@@ -1,0 +1,4859 @@
+/* Aura (.aura v1) Unified Core Engine
+   - Two-axis relational model (Parent + optional Child groups)
+   - Causal Column DAG (uint64_t deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
+   - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
+   - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL intrinsics)
+*/
+#define _POSIX_C_SOURCE 200809L
+
+#include "aura.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define AURA_HAS_AVX2 1
+#endif
+#endif
+
+/* =========================================================================
+   1. Constants, Powers of 10, Wrapping Math & Bit Primitives
+   ========================================================================= */
+
+#define IL_W       32
+#define SHUF_TL    11
+#define SHUF_TOT   (1u << SHUF_TL)
+#define IL_LMIN    9
+#define IL_LMAX    12
+#define STATIC_L   15
+#define STATIC_TOT (1u << STATIC_L)
+#define CDE_COPY   8
+#define CDE_SMAX   1024
+#define NT_THRESH  (16LL << 20) /* Use non-temporal stores above 16 MB total output */
+
+enum {
+    L_EMPTY   = 0,
+    L_CONST   = 1,
+    L_SPARSE  = 2,
+    L_BYTES16 = 3,
+    L_PACK64  = 4,
+    L_CDE     = 5
+};
+
+enum {
+    CF_UNSIGNED = 0x01,
+    CF_SENTINEL = 0x02,
+    CF_DECIMAL  = 0x04,
+    CF_SUB2     = 0x08,
+    CF_COPY     = 0x10
+};
+
+enum {
+    CODER_SHUF32 = 0,
+    CODER_IL32   = 1,
+    CODER_STATIC = 2
+};
+
+static const uint64_t P10U[20] = {
+    1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL,
+    10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL,
+    100000000000ULL, 1000000000000ULL, 10000000000000ULL,
+    100000000000000ULL, 1000000000000000ULL, 10000000000000000ULL,
+    100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
+};
+
+static const double P10D[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
+    1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+static inline int64_t wadd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t wdiff(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline uint64_t zz(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
+static inline int64_t unzz(uint64_t u) { return (int64_t)(u >> 1) ^ -(int64_t)(u & 1); }
+static inline uint64_t uabs64(int64_t x) { return x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x; }
+static inline int bitlen64(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
+
+static uint64_t gcd64(uint64_t a, uint64_t b) {
+    if (!a) return b;
+    if (!b) return a;
+    int shift = __builtin_ctzll(a | b);
+    a >>= __builtin_ctzll(a);
+    do {
+        b >>= __builtin_ctzll(b);
+        if (a > b) { uint64_t t = a; a = b; b = t; }
+        b -= a;
+    } while (b);
+    return a << shift;
+}
+
+static inline uint8_t dt_class(int64_t dt) {
+    if (dt == 0) return 0;
+    if (dt == 1) return 1;
+    if (dt >= 2 && dt <= 3) return 2;
+    if (dt >= 4 && dt <= 15) return 3;
+    if (dt >= 16 && dt <= 127) return 4;
+    return 5;
+}
+
+static inline uint8_t depth_bucket(int64_t idx) {
+    if (idx <= 0) return 0;
+    if (idx <= 2) return 1;
+    if (idx <= 7) return 2;
+    return 3;
+}
+
+static inline uint32_t td_step(int64_t a, int64_t b, uint32_t *last) {
+    uint32_t up = b > a, dn = b < a, mv = 0u - (up | dn);
+    *last = ((dn << 1) & mv) | (*last & ~mv);
+    return *last + (~mv & (uint32_t)(*last < 4));
+}
+
+const char *aura_strerror(int err) {
+    switch (err) {
+        case AURA_OK:           return "ok";
+        case AURA_ERR_ARGS:     return "invalid arguments";
+        case AURA_ERR_NOMEM:    return "out of memory";
+        case AURA_ERR_IO:       return "I/O error";
+        case AURA_ERR_CORRUPT:  return "corrupt aura data";
+        case AURA_ERR_CRC:      return "CRC32 checksum mismatch";
+        case AURA_ERR_VERSION:  return "unsupported aura version";
+        case AURA_ERR_SCHEMA:   return "invalid aura schema";
+        case AURA_ERR_OVERFLOW: return "integer overflow";
+        default:                return "unknown error";
+    }
+}
+
+/* =========================================================================
+   2. Growable Byte Writer (BufW) & Bounds-Checked Reader (BufR)
+   ========================================================================= */
+
+typedef struct {
+    uint8_t *data;
+    int64_t  len;
+    int64_t  cap;
+    int      err;
+} BufW;
+
+static int bw_reserve(BufW *w, int64_t extra) {
+    if (w->err) return -1;
+    if (w->len + extra <= w->cap) return 0;
+    int64_t ncap = w->cap ? w->cap * 2 : 4096;
+    while (ncap < w->len + extra) ncap *= 2;
+    uint8_t *nb = (uint8_t *)realloc(w->data, (size_t)ncap);
+    if (!nb) { w->err = AURA_ERR_NOMEM; return -1; }
+    w->data = nb;
+    w->cap = ncap;
+    return 0;
+}
+
+static inline void bw_u8(BufW *w, uint8_t b) {
+    if (w->len == w->cap && bw_reserve(w, 1) < 0) return;
+    w->data[w->len++] = b;
+}
+
+static inline void bw_u16le(BufW *w, uint16_t v) {
+    if (bw_reserve(w, 2) < 0) return;
+    w->data[w->len++] = (uint8_t)v;
+    w->data[w->len++] = (uint8_t)(v >> 8);
+}
+
+static inline void bw_u32le(BufW *w, uint32_t v) {
+    if (bw_reserve(w, 4) < 0) return;
+    w->data[w->len++] = (uint8_t)v;
+    w->data[w->len++] = (uint8_t)(v >> 8);
+    w->data[w->len++] = (uint8_t)(v >> 16);
+    w->data[w->len++] = (uint8_t)(v >> 24);
+}
+
+static inline void bw_u64le(BufW *w, uint64_t v) {
+    if (bw_reserve(w, 8) < 0) return;
+    for (int i = 0; i < 8; i++) w->data[w->len++] = (uint8_t)(v >> (8 * i));
+}
+
+static inline void bw_uv(BufW *w, uint64_t v) {
+    if (bw_reserve(w, 10) < 0) return;
+    while (v >= 0x80) { w->data[w->len++] = (uint8_t)(v | 0x80); v >>= 7; }
+    w->data[w->len++] = (uint8_t)v;
+}
+
+static inline void bw_sv(BufW *w, int64_t v) { bw_uv(w, zz(v)); }
+
+static inline void bw_bytes(BufW *w, const void *src, int64_t n) {
+    if (n <= 0) return;
+    if (bw_reserve(w, n) < 0) return;
+    memcpy(w->data + w->len, src, (size_t)n);
+    w->len += n;
+}
+
+static inline void bw_str(BufW *w, const char *s) {
+    size_t n = strlen(s);
+    bw_uv(w, (uint64_t)n);
+    bw_bytes(w, s, (int64_t)n);
+}
+
+typedef struct {
+    const uint8_t *p;
+    const uint8_t *end;
+    int            err;
+} BufR;
+
+static inline uint8_t br_u8(BufR *r) {
+    if (r->p < r->end) return *r->p++;
+    r->err = 1;
+    return 0;
+}
+
+static inline uint16_t rd16le(const uint8_t *p) { return (uint16_t)p[0] | ((uint16_t)p[1] << 8); }
+static inline uint32_t rd32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint64_t rd64le(const uint8_t *p) {
+    return (uint64_t)rd32le(p) | ((uint64_t)rd32le(p + 4) << 32);
+}
+
+static inline uint32_t br_u32le(BufR *r) {
+    if (r->end - r->p < 4) { r->err = 1; return 0; }
+    uint32_t v = rd32le(r->p);
+    r->p += 4;
+    return v;
+}
+
+static inline uint64_t br_uv(BufR *r) {
+    uint64_t v = 0;
+    for (int s = 0; s < 70; s += 7) {
+        if (r->p >= r->end) { r->err = 1; return 0; }
+        uint8_t b = *r->p++;
+        v |= (uint64_t)(b & 0x7f) << s;
+        if (!(b & 0x80)) return v;
+    }
+    r->err = 1;
+    return 0;
+}
+
+static inline int64_t br_sv(BufR *r) { return unzz(br_uv(r)); }
+
+/* LSB-first Bit Writer & Reader */
+typedef struct {
+    BufW    *w;
+    uint64_t acc;
+    int      n;
+} BitW;
+
+static inline void bitw_put32(BitW *b, uint64_t v, int nb) {
+    b->acc |= v << b->n;
+    b->n += nb;
+    if (b->n >= 32) {
+        bw_u32le(b->w, (uint32_t)b->acc);
+        b->acc >>= 32;
+        b->n -= 32;
+    }
+}
+
+static inline void bitw_put(BitW *b, uint64_t v, int nb) {
+    if (nb <= 0) return;
+    if (nb > 32) {
+        bitw_put32(b, v & 0xffffffffULL, 32);
+        v >>= 32;
+        nb -= 32;
+    }
+    if (nb) bitw_put32(b, v & ((1ULL << nb) - 1), nb);
+}
+
+static inline void bitw_flush(BitW *b) {
+    while (b->n > 0) {
+        bw_u8(b->w, (uint8_t)b->acc);
+        b->acc >>= 8;
+        b->n -= 8;
+    }
+    b->n = 0;
+    b->acc = 0;
+}
+
+static inline uint64_t rb_bits(const uint8_t *rb, int64_t bit_pos, int nb) {
+    if (nb <= 0) return 0;
+    uint64_t w8;
+    memcpy(&w8, rb + (bit_pos >> 3), 8);
+    int sh = (int)(bit_pos & 7);
+    if (__builtin_expect(nb <= 56, 1)) {
+#if defined(__BMI2__)
+        return _bzhi_u64(w8 >> sh, (unsigned)nb);
+#else
+        return (w8 >> sh) & ((1ULL << nb) - 1);
+#endif
+    }
+    uint64_t lo = (w8 >> sh) & 0xffffffffULL, w2;
+    int64_t p2 = bit_pos + 32;
+    memcpy(&w2, rb + (p2 >> 3), 8);
+    int nb2 = nb - 32;
+    uint64_t hi = (nb2 == 32) ? (w2 >> (p2 & 7)) & 0xffffffffULL : ((w2 >> (p2 & 7)) & ((1ULL << nb2) - 1));
+    return lo | (hi << 32);
+}
+
+/* =========================================================================
+   3. PCLMUL-Accelerated CRC32 (zlib-compatible)
+   ========================================================================= */
+
+static uint32_t g_crc_tab[8][256];
+static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
+
+static void crc_init(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        g_crc_tab[0][i] = c;
+    }
+    for (uint32_t i = 0; i < 256; i++)
+        for (int t = 1; t < 8; t++)
+            g_crc_tab[t][i] = (g_crc_tab[t - 1][i] >> 8) ^ g_crc_tab[0][g_crc_tab[t - 1][i] & 0xff];
+}
+
+static uint32_t crc_tables(uint32_t c, const uint8_t *p, int64_t n) {
+    for (; n >= 8; n -= 8, p += 8) {
+        uint32_t a = rd32le(p) ^ c, b = rd32le(p + 4);
+        c = g_crc_tab[7][a & 0xff] ^ g_crc_tab[6][(a >> 8) & 0xff] ^
+            g_crc_tab[5][(a >> 16) & 0xff] ^ g_crc_tab[4][a >> 24] ^
+            g_crc_tab[3][b & 0xff] ^ g_crc_tab[2][(b >> 8) & 0xff] ^
+            g_crc_tab[1][(b >> 16) & 0xff] ^ g_crc_tab[0][b >> 24];
+    }
+    while (n-- > 0) c = (c >> 8) ^ g_crc_tab[0][(c ^ *p++) & 0xff];
+    return c;
+}
+
+#if defined(__PCLMUL__) && defined(__SSE4_1__)
+static uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
+    const __m128i k1k2 = _mm_set_epi64x(0x01c6e41596LL, 0x0154442bd4LL);
+    const __m128i k3k4 = _mm_set_epi64x(0x00ccaa009eLL, 0x01751997d0LL);
+    const __m128i k5   = _mm_set_epi64x(0LL, 0x0163cd6124LL);
+    const __m128i poly = _mm_set_epi64x(0x01f7011641LL, 0x01db710641LL);
+    const __m128i m32  = _mm_setr_epi32(~0, 0, ~0, 0);
+    __m128i x1 = _mm_loadu_si128((const __m128i *)p);
+    __m128i x2 = _mm_loadu_si128((const __m128i *)(p + 16));
+    __m128i x3 = _mm_loadu_si128((const __m128i *)(p + 32));
+    __m128i x4 = _mm_loadu_si128((const __m128i *)(p + 48));
+    x1 = _mm_xor_si128(x1, _mm_cvtsi32_si128((int)c));
+    p += 64; n -= 64;
+    for (; n >= 64; p += 64, n -= 64) {
+        __m128i x5 = _mm_clmulepi64_si128(x1, k1k2, 0x00), x6 = _mm_clmulepi64_si128(x2, k1k2, 0x00);
+        __m128i x7 = _mm_clmulepi64_si128(x3, k1k2, 0x00), x8 = _mm_clmulepi64_si128(x4, k1k2, 0x00);
+        x1 = _mm_clmulepi64_si128(x1, k1k2, 0x11); x2 = _mm_clmulepi64_si128(x2, k1k2, 0x11);
+        x3 = _mm_clmulepi64_si128(x3, k1k2, 0x11); x4 = _mm_clmulepi64_si128(x4, k1k2, 0x11);
+        x1 = _mm_xor_si128(_mm_xor_si128(x1, x5), _mm_loadu_si128((const __m128i *)p));
+        x2 = _mm_xor_si128(_mm_xor_si128(x2, x6), _mm_loadu_si128((const __m128i *)(p + 16)));
+        x3 = _mm_xor_si128(_mm_xor_si128(x3, x7), _mm_loadu_si128((const __m128i *)(p + 32)));
+        x4 = _mm_xor_si128(_mm_xor_si128(x4, x8), _mm_loadu_si128((const __m128i *)(p + 48)));
+    }
+    __m128i x5;
+    x5 = _mm_clmulepi64_si128(x1, k3k4, 0x00); x1 = _mm_clmulepi64_si128(x1, k3k4, 0x11); x1 = _mm_xor_si128(_mm_xor_si128(x1, x2), x5);
+    x5 = _mm_clmulepi64_si128(x1, k3k4, 0x00); x1 = _mm_clmulepi64_si128(x1, k3k4, 0x11); x1 = _mm_xor_si128(_mm_xor_si128(x1, x3), x5);
+    x5 = _mm_clmulepi64_si128(x1, k3k4, 0x00); x1 = _mm_clmulepi64_si128(x1, k3k4, 0x11); x1 = _mm_xor_si128(_mm_xor_si128(x1, x4), x5);
+    for (; n >= 16; p += 16, n -= 16) {
+        x5 = _mm_clmulepi64_si128(x1, k3k4, 0x00); x1 = _mm_clmulepi64_si128(x1, k3k4, 0x11);
+        x1 = _mm_xor_si128(_mm_xor_si128(x1, _mm_loadu_si128((const __m128i *)p)), x5);
+    }
+    x2 = _mm_clmulepi64_si128(x1, k3k4, 0x10);
+    x1 = _mm_xor_si128(_mm_srli_si128(x1, 8), x2);
+    x2 = _mm_srli_si128(x1, 4);
+    x1 = _mm_xor_si128(_mm_clmulepi64_si128(_mm_and_si128(x1, m32), k5, 0x00), x2);
+    x2 = _mm_clmulepi64_si128(_mm_and_si128(x1, m32), poly, 0x10);
+    x2 = _mm_clmulepi64_si128(_mm_and_si128(x2, m32), poly, 0x00);
+    x1 = _mm_xor_si128(x1, x2);
+    return (uint32_t)_mm_extract_epi32(x1, 1);
+}
+#endif
+
+uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
+    pthread_once(&g_crc_once, crc_init);
+    uint32_t c = ~seed;
+#if defined(__PCLMUL__) && defined(__SSE4_1__)
+    if (n >= 64) {
+        int64_t k = n & ~(int64_t)15;
+        c = crc_fold(c, p, k);
+        p += k;
+        n -= k;
+    }
+#endif
+    return ~crc_tables(c, p, n);
+}
+
+/* =========================================================================
+   4. Slot-Cleared Open-Addressed Histogram Hash Table (O(touched) reset)
+   ========================================================================= */
+
+typedef struct {
+    uint64_t key;
+    uint32_t cnt;
+    uint32_t sym;
+} HistEnt;
+
+typedef struct {
+    HistEnt  *t;
+    uint64_t  cap;
+    uint64_t  mask;
+    uint32_t *slots;
+    int64_t   nslots;
+    int64_t   slotcap;
+} HistHT;
+
+static inline uint64_t hmix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static int hht_reserve(HistHT *h, int64_t n) {
+    uint64_t cap = 32;
+    while (cap < (uint64_t)n * 2 + 4) cap <<= 1;
+    if (h->cap < cap) {
+        free(h->t);
+        h->t = (HistEnt *)calloc((size_t)cap, sizeof(HistEnt));
+        if (!h->t) { h->cap = 0; return -1; }
+        h->cap = cap;
+    }
+    if (h->slotcap < n + 2) {
+        free(h->slots);
+        h->slots = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(n + 2));
+        if (!h->slots) { h->slotcap = 0; return -1; }
+        h->slotcap = n + 2;
+    }
+    h->mask = h->cap - 1;
+    h->nslots = 0;
+    return 0;
+}
+
+static inline void hht_clear(HistHT *h) {
+    for (int64_t i = 0; i < h->nslots; i++) {
+        HistEnt *e = &h->t[h->slots[i]];
+        e->cnt = 0;
+        e->key = 0;
+        e->sym = 0;
+    }
+    h->nslots = 0;
+}
+
+static void hht_free(HistHT *h) {
+    free(h->t);
+    free(h->slots);
+    memset(h, 0, sizeof(*h));
+}
+
+static inline HistEnt *hht_insert(HistHT *h, uint64_t k) {
+    uint64_t i = hmix64(k) & h->mask;
+    for (;;) {
+        HistEnt *e = &h->t[i];
+        if (e->cnt == 0) {
+            e->key = k;
+            h->slots[h->nslots++] = (uint32_t)i;
+            return e;
+        }
+        if (e->key == k) return e;
+        i = (i + 1) & h->mask;
+    }
+}
+
+static inline HistEnt *hht_find(HistHT *h, uint64_t k) {
+    uint64_t i = hmix64(k) & h->mask;
+    for (;;) {
+        HistEnt *e = &h->t[i];
+        if (e->cnt == 0 || e->key == k) return e;
+        i = (i + 1) & h->mask;
+    }
+}
+
+/* =========================================================================
+   5. Frequency Quantization, Compact Table I/O & VPSHUFB / IL32 ANS Coders
+   ========================================================================= */
+
+static void quantize_freqs(const uint32_t *cnt, int S, uint32_t *f, uint32_t total) {
+    uint64_t N = 0;
+    for (int s = 0; s < S; s++) N += cnt[s];
+    if (!N) { memset(f, 0, sizeof(uint32_t) * (size_t)S); return; }
+    int64_t tot = 0;
+    for (int s = 0; s < S; s++) {
+        if (!cnt[s]) { f[s] = 0; continue; }
+        uint64_t q = (uint64_t)cnt[s] * total / N;
+        f[s] = q ? (uint32_t)q : 1;
+        tot += f[s];
+    }
+    int64_t diff = (int64_t)total - tot;
+    while (diff != 0) {
+        int big = 0;
+        for (int s = 1; s < S; s++) if (f[s] > f[big]) big = s;
+        if (diff > 0) { f[big] += (uint32_t)diff; diff = 0; }
+        else {
+            int64_t take = (int64_t)f[big] - 1;
+            if (take > -diff) take = -diff;
+            if (take <= 0) break;
+            f[big] -= (uint32_t)take;
+            diff += take;
+        }
+    }
+}
+
+/* Compact sparse/dense frequency table encoding:
+   - mode 0: unused context (sum == 0)
+   - mode 1: dense (uv f[0..S-1])
+   - mode 2: sparse (uv count_nz, then delta-coded symbol index + uv freq) */
+static void write_freq_table(BufW *w, const uint32_t *f, int S) {
+    int nz = 0;
+    for (int s = 0; s < S; s++) nz += (f[s] != 0);
+    if (nz == 0) { bw_u8(w, 0); return; }
+    if (nz * 2 + 1 < S) {
+        bw_u8(w, 2);
+        bw_uv(w, (uint64_t)nz);
+        int prev = -1;
+        for (int s = 0; s < S; s++) {
+            if (f[s]) {
+                bw_uv(w, (uint64_t)(s - prev - 1));
+                bw_uv(w, f[s]);
+                prev = s;
+            }
+        }
+    } else {
+        bw_u8(w, 1);
+        for (int s = 0; s < S; s++) bw_uv(w, f[s]);
+    }
+}
+
+static int read_freq_table(BufR *r, uint32_t *f, uint32_t *cum, int S, uint32_t total) {
+    uint8_t mode = br_u8(r);
+    if (r->err) return -1;
+    memset(f, 0, sizeof(uint32_t) * (size_t)S);
+    if (mode == 0) { memset(cum, 0, sizeof(uint32_t) * (size_t)S); return 0; }
+    uint64_t sum = 0;
+    if (mode == 1) {
+        for (int s = 0; s < S; s++) {
+            uint64_t v = br_uv(r);
+            if (v > total) return -1;
+            cum[s] = (uint32_t)sum;
+            f[s] = (uint32_t)v;
+            sum += v;
+        }
+    } else if (mode == 2) {
+        uint64_t nz = br_uv(r);
+        if (r->err || nz > (uint64_t)S || nz == 0) return -1;
+        int prev = -1;
+        for (uint64_t j = 0; j < nz; j++) {
+            uint64_t gap = br_uv(r), v = br_uv(r);
+            if (r->err || v == 0 || v > total || gap >= (uint64_t)(S - 1 - prev)) return -1;
+            int s = prev + 1 + (int)gap;
+            f[s] = (uint32_t)v;
+            prev = s;
+        }
+        for (int s = 0; s < S; s++) { cum[s] = (uint32_t)sum; sum += f[s]; }
+    } else {
+        return -1;
+    }
+    if (r->err || sum != total) return -1;
+    return 1;
+}
+
+#ifdef AURA_HAS_AVX2
+static uint32_t g_il_lut[256][8];
+static pthread_once_t g_il_once = PTHREAD_ONCE_INIT;
+static void il_lut_init(void) {
+    for (int m = 0; m < 256; m++)
+        for (int j = 0; j < 8; j++)
+            g_il_lut[m][j] = (uint32_t)__builtin_popcount((unsigned)m & ((1u << j) - 1));
+}
+#endif
+
+/* 32-way Interleaved rANS Encoder (used by both CODER_SHUF32 and CODER_IL32) */
+static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
+                         const uint8_t *ext, int nctx_in, int fixed_tl) {
+    if (S < 1 || S > 256) return -1;
+    int nct = (ext && nctx_in > 1) ? nctx_in : 1;
+    int64_t n2 = (n + IL_W - 1) / IL_W * IL_W;
+    uint32_t *cnt = (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
+    uint32_t *F   = (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
+    uint32_t *C   = (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
+    uint16_t *wb[4] = {0}, *wp[4];
+    int rc = -1;
+    if (!cnt || !F || !C) goto out;
+
+    for (int64_t i = 0; i < n; i++) cnt[(nct > 1 ? ext[i] : 0) * S + sym[i]]++;
+    int pad = 0;
+    for (int s = 1; s < S; s++) if (cnt[s] > cnt[pad]) pad = s;
+    if (n2 > n) {
+        if (cnt[pad] == 0) cnt[0] += (uint32_t)(n2 - n);
+        else cnt[pad] += (uint32_t)(n2 - n);
+        if (cnt[pad] == 0) pad = 0;
+    }
+
+    int tl = fixed_tl ? fixed_tl : IL_LMAX;
+    if (!fixed_tl) {
+        uint32_t qt[256];
+        double best = -1.0;
+        for (int L2 = IL_LMAX; L2 >= IL_LMIN; L2--) {
+            double bt = 0.0;
+            int fits = 1;
+            for (int c = 0; c < nct; c++) {
+                int used = 0;
+                for (int s = 0; s < S; s++) used += (cnt[c * S + s] != 0);
+                if (used > (1 << L2)) { fits = 0; break; }
+                quantize_freqs(cnt + c * S, S, qt, 1u << L2);
+                for (int s = 0; s < S; s++)
+                    if (cnt[c * S + s]) bt += (double)cnt[c * S + s] * ((double)L2 - log2((double)qt[s]));
+            }
+            if (!fits) break;
+            if (best < 0.0) best = bt;
+            if (bt <= best * 1.005 + 64.0) tl = L2;
+            else break;
+        }
+    }
+
+    bw_u8(w, (uint8_t)tl);
+    for (int c = 0; c < nct; c++) {
+        quantize_freqs(cnt + c * S, S, F + c * S, 1u << tl);
+        uint32_t acc = 0;
+        for (int s = 0; s < S; s++) { C[c * S + s] = acc; acc += F[c * S + s]; }
+        write_freq_table(w, F + c * S, S);
+    }
+
+    for (int k = 0; k < 4; k++) {
+        int64_t wcap = n2 / 4 + 16;
+        wb[k] = (uint16_t *)malloc(2 * (size_t)wcap);
+        if (!wb[k]) goto out;
+        wp[k] = wb[k] + wcap;
+    }
+
+    uint32_t X[IL_W];
+    for (int k = 0; k < IL_W; k++) X[k] = 1u << 16;
+    for (int64_t i = n2 - 1; i >= 0; i--) {
+        int k = (int)(i & 31);
+        int c = (i < n && nct > 1) ? ext[i] : 0;
+        int s = (i < n) ? sym[i] : pad;
+        uint32_t f = F[c * S + s], st = C[c * S + s];
+        if (!f) goto out;
+        if ((uint64_t)X[k] >= ((uint64_t)f << (32 - tl))) {
+            *--wp[k >> 3] = (uint16_t)X[k];
+            X[k] >>= 16;
+        }
+        X[k] = ((X[k] / f) << tl) + (X[k] % f) + st;
+    }
+
+    for (int k = 0; k < IL_W; k++) bw_u32le(w, X[k]);
+    int64_t wcap = n2 / 4 + 16;
+    for (int k = 0; k < 4; k++) bw_uv(w, (uint64_t)((wb[k] + wcap) - wp[k]));
+    for (int k = 0; k < 4; k++) {
+        int64_t nw = (wb[k] + wcap) - wp[k];
+        bw_bytes(w, wp[k], 2 * nw); /* x86/ARM little-endian uint16 words */
+    }
+    rc = w->err ? -1 : 0;
+out:
+    free(cnt); free(F); free(C);
+    for (int k = 0; k < 4; k++) free(wb[k]);
+    return rc;
+}
+
+/* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
+   Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
+static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
+                                const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
+                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    const uint32_t mask = (1u << tl) - 1;
+#ifdef AURA_HAS_AVX2
+    pthread_once(&g_il_once, il_lut_init);
+    /* Fast Path A: Binary alphabet (S == 2, nct <= 8) via vpermd threshold compare */
+    if (S == 2 && nct <= 8) {
+        uint32_t f0_arr[8] = {0};
+        for (int c = 0; c < nct; c++) f0_arr[c] = F[c * 2 + 0];
+        __m256i f0v = _mm256_loadu_si256((const __m256i *)f0_arr);
+        __m256i V[4];
+        for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
+        const __m256i mk_ = _mm256_set1_epi32((int)mask), one = _mm256_set1_epi32(1), lo16 = _mm256_set1_epi32(0xffff);
+        const __m256i mtot = _mm256_set1_epi32((int)(1u << tl));
+        const __m128i sh = _mm_cvtsi32_si128(tl);
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            for (int v = 0; v < 4; v++) {
+                int64_t row = s + 8 * v;
+                __m256i c8 = ctx ? _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(ctx + row))) : _mm256_setzero_si256();
+                __m256i fz = _mm256_permutevar8x32_epi32(f0v, c8);
+                __m256i slot = _mm256_and_si256(V[v], mk_);
+                __m256i is0 = _mm256_cmpgt_epi32(fz, slot);
+                __m256i fq = _mm256_blendv_epi8(_mm256_sub_epi32(mtot, fz), fz, is0);
+                __m256i st = _mm256_andnot_si256(is0, fz);
+                V[v] = _mm256_add_epi32(_mm256_mullo_epi32(fq, _mm256_srl_epi32(V[v], sh)), _mm256_sub_epi32(slot, st));
+                __m256i sy = _mm256_andnot_si256(is0, one);
+                _mm_storeu_si128((__m128i *)(sym + row), _mm_packus_epi32(_mm256_castsi256_si128(sy), _mm256_extracti128_si256(sy, 1)));
+                __m256i lt = _mm256_cmpeq_epi32(_mm256_min_epu32(V[v], lo16), V[v]);
+                int m = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
+                if (__builtin_expect(pend[v] - p[v] >= 16, 1)) {
+                    __m128i raw = _mm_loadu_si128((const __m128i *)p[v]);
+                    __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                    V[v] = _mm256_blendv_epi8(V[v], _mm256_or_si256(_mm256_slli_epi32(V[v], 16), wd), lt);
+                    p[v] += 2 * __builtin_popcount((unsigned)m);
+                } else if (m) {
+                    int need = 2 * __builtin_popcount((unsigned)m);
+                    if (pend[v] - p[v] < need) return -1;
+                    uint8_t tmp[16] = {0};
+                    memcpy(tmp, p[v], (size_t)(pend[v] - p[v] < 16 ? pend[v] - p[v] : 16));
+                    __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                    V[v] = _mm256_blendv_epi8(V[v], _mm256_or_si256(_mm256_slli_epi32(V[v], 16), wd), lt);
+                    p[v] += need;
+                }
+            }
+        }
+        for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+        return 0;
+    }
+
+    /* Fast Path B: Single-context S <= 16 via VPSHUFB (parallel compare for S <= 8, 4-step VPSHUFB for S <= 16) */
+    if (nct == 1 && S <= 16 && tl <= 14) {
+        uint8_t clo[16] = {0}, chi[16] = {0}, tlo[16], thi[16], flo[16] = {0}, fhi[16] = {0};
+        memset(tlo, 0xFF, 16); memset(thi, 0x7F, 16);
+        for (int s = 0; s < S; s++) {
+            uint16_t cs = (uint16_t)C[s], fq = (uint16_t)F[s];
+            uint16_t th = (s + 1 < S) ? (uint16_t)(C[s + 1] - 1) : 0x7FFF;
+            clo[s] = (uint8_t)cs; chi[s] = (uint8_t)(cs >> 8);
+            flo[s] = (uint8_t)fq; fhi[s] = (uint8_t)(fq >> 8);
+            tlo[s] = (uint8_t)th; thi[s] = (uint8_t)(th >> 8);
+        }
+        const __m256i cum_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)clo));
+        const __m256i cum_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)chi));
+        const __m256i fq_lo  = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)flo));
+        const __m256i fq_hi  = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)fhi));
+        const __m256i thr_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tlo));
+        const __m256i thr_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)thi));
+        const __m256i b_hi   = _mm256_set1_epi16((short)0xFF00);
+        const __m256i mk32   = _mm256_set1_epi32((int)mask), lo16 = _mm256_set1_epi32(0xffff);
+        const __m128i sh     = _mm_cvtsi32_si128(tl);
+
+        __m256i thr_cmp[7];
+        if (S <= 8) {
+            for (int k = 0; k < 7; k++)
+                thr_cmp[k] = _mm256_set1_epi16((k + 1 < S) ? (int16_t)(C[k + 1] - 1) : 0x7FFF);
+        }
+        const __m256i thr7 = _mm256_set1_epi16((8 < S) ? (int16_t)(C[8] - 1) : 0x7FFF);
+        const __m256i b8 = _mm256_set1_epi16(0x0808), b4 = _mm256_set1_epi16(0x0404);
+        const __m256i b2 = _mm256_set1_epi16(0x0202), b1 = _mm256_set1_epi16(0x0101), b3 = _mm256_set1_epi16(0x0303);
+
+        __m256i V[4];
+        for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
+
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            for (int h = 0; h < 2; h++) {
+                int v0 = 2 * h, v1 = 2 * h + 1;
+                __m256i slot16 = _mm256_permute4x64_epi64(
+                    _mm256_packs_epi32(_mm256_and_si256(V[v0], mk32), _mm256_and_si256(V[v1], mk32)), 0xD8);
+                __m256i sy16, idx;
+                if (S <= 8) {
+                    __m256i neg_s = _mm256_cmpgt_epi16(slot16, thr_cmp[0]);
+                    if (S > 2) neg_s = _mm256_add_epi16(neg_s, _mm256_cmpgt_epi16(slot16, thr_cmp[1]));
+                    if (S > 3) neg_s = _mm256_add_epi16(neg_s, _mm256_cmpgt_epi16(slot16, thr_cmp[2]));
+                    if (S > 4) neg_s = _mm256_add_epi16(neg_s, _mm256_cmpgt_epi16(slot16, thr_cmp[3]));
+                    if (S > 5) neg_s = _mm256_add_epi16(neg_s, _mm256_cmpgt_epi16(slot16, thr_cmp[4]));
+                    if (S > 6) neg_s = _mm256_add_epi16(neg_s, _mm256_cmpgt_epi16(slot16, thr_cmp[5]));
+                    if (S > 7) neg_s = _mm256_add_epi16(neg_s, _mm256_cmpgt_epi16(slot16, thr_cmp[6]));
+                    sy16 = _mm256_sub_epi16(_mm256_setzero_si256(), neg_s);
+                    idx  = _mm256_or_si256(sy16, _mm256_slli_epi16(sy16, 8));
+                } else {
+                    idx = _mm256_and_si256(_mm256_cmpgt_epi16(slot16, thr7), b8);
+                    __m256i q4 = _mm256_or_si256(idx, b3);
+                    __m256i t4 = _mm256_blendv_epi8(_mm256_shuffle_epi8(thr_lo, q4), _mm256_shuffle_epi8(thr_hi, q4), b_hi);
+                    idx = _mm256_or_si256(idx, _mm256_and_si256(_mm256_cmpgt_epi16(slot16, t4), b4));
+                    __m256i q2 = _mm256_or_si256(idx, b1);
+                    __m256i t2 = _mm256_blendv_epi8(_mm256_shuffle_epi8(thr_lo, q2), _mm256_shuffle_epi8(thr_hi, q2), b_hi);
+                    idx = _mm256_or_si256(idx, _mm256_and_si256(_mm256_cmpgt_epi16(slot16, t2), b2));
+                    __m256i t1 = _mm256_blendv_epi8(_mm256_shuffle_epi8(thr_lo, idx), _mm256_shuffle_epi8(thr_hi, idx), b_hi);
+                    idx = _mm256_or_si256(idx, _mm256_and_si256(_mm256_cmpgt_epi16(slot16, t1), b1));
+                    sy16 = _mm256_and_si256(idx, _mm256_set1_epi16(0x00FF));
+                }
+                _mm256_storeu_si256((__m256i *)(sym + s + 16 * h), sy16);
+
+                __m256i fq16  = _mm256_blendv_epi8(_mm256_shuffle_epi8(fq_lo, idx),  _mm256_shuffle_epi8(fq_hi, idx),  b_hi);
+                __m256i cum16 = _mm256_blendv_epi8(_mm256_shuffle_epi8(cum_lo, idx), _mm256_shuffle_epi8(cum_hi, idx), b_hi);
+                __m256i rem16 = _mm256_sub_epi16(slot16, cum16);
+
+                V[v0] = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(fq16)), _mm256_srl_epi32(V[v0], sh)),
+                                         _mm256_cvtepu16_epi32(_mm256_castsi256_si128(rem16)));
+                V[v1] = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(fq16, 1)), _mm256_srl_epi32(V[v1], sh)),
+                                         _mm256_cvtepu16_epi32(_mm256_extracti128_si256(rem16, 1)));
+
+                for (int vv = v0; vv <= v1; vv++) {
+                    __m256i lt = _mm256_cmpeq_epi32(_mm256_min_epu32(V[vv], lo16), V[vv]);
+                    int m = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
+                    if (__builtin_expect(pend[vv] - p[vv] >= 16, 1)) {
+                        __m128i raw = _mm_loadu_si128((const __m128i *)p[vv]);
+                        __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                        V[vv] = _mm256_blendv_epi8(V[vv], _mm256_or_si256(_mm256_slli_epi32(V[vv], 16), wd), lt);
+                        p[vv] += 2 * __builtin_popcount((unsigned)m);
+                    } else if (m) {
+                        int need = 2 * __builtin_popcount((unsigned)m);
+                        if (pend[vv] - p[vv] < need) return -1;
+                        uint8_t tmp[16] = {0};
+                        memcpy(tmp, p[vv], (size_t)(pend[vv] - p[vv] < 16 ? pend[vv] - p[vv] : 16));
+                        __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                        V[vv] = _mm256_blendv_epi8(V[vv], _mm256_or_si256(_mm256_slli_epi32(V[vv], 16), wd), lt);
+                        p[vv] += need;
+                    }
+                }
+            }
+        }
+        for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+        return 0;
+    }
+
+    /* Fast Path C: Multi-context 4x4 (nct <= 4, S <= 4 -> 16 entries in ONE VPSHUFB!) */
+    if (nct <= 4 && S <= 4 && tl <= 14) {
+        uint8_t clo[16] = {0}, chi[16] = {0}, tlo[16], thi[16], flo[16] = {0}, fhi[16] = {0};
+        memset(tlo, 0xFF, 16); memset(thi, 0x7F, 16);
+        for (int c = 0; c < nct; c++) {
+            for (int s = 0; s < S; s++) {
+                int idx = c * 4 + s;
+                uint16_t cs = (uint16_t)C[c * S + s], fq = (uint16_t)F[c * S + s];
+                uint16_t th = (s + 1 < S) ? (uint16_t)(C[c * S + s + 1] - 1) : 0x7FFF;
+                clo[idx] = (uint8_t)cs; chi[idx] = (uint8_t)(cs >> 8);
+                flo[idx] = (uint8_t)fq; fhi[idx] = (uint8_t)(fq >> 8);
+                tlo[idx] = (uint8_t)th; thi[idx] = (uint8_t)(th >> 8);
+            }
+        }
+        const __m256i cum_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)clo));
+        const __m256i cum_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)chi));
+        const __m256i fq_lo  = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)flo));
+        const __m256i fq_hi  = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)fhi));
+        const __m256i thr_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tlo));
+        const __m256i thr_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)thi));
+        const __m256i m_odd  = _mm256_set1_epi16((short)0x8000), m_even = _mm256_set1_epi16(0x0080);
+        const __m256i b2 = _mm256_set1_epi16(2), b1 = _mm256_set1_epi16(1);
+        const __m256i mk32 = _mm256_set1_epi32((int)mask), lo16 = _mm256_set1_epi32(0xffff);
+        const __m128i sh = _mm_cvtsi32_si128(tl);
+
+        __m256i V[4];
+        for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            for (int h = 0; h < 2; h++) {
+                int v0 = 2 * h, v1 = 2 * h + 1;
+                __m256i slot16 = _mm256_permute4x64_epi64(
+                    _mm256_packs_epi32(_mm256_and_si256(V[v0], mk32), _mm256_and_si256(V[v1], mk32)), 0xD8);
+                __m256i cbase = ctx ? _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(ctx + s + 16 * h))), 2)
+                                    : _mm256_setzero_si256();
+                __m256i q2 = _mm256_add_epi16(cbase, b1);
+                __m256i t2 = _mm256_or_si256(_mm256_shuffle_epi8(thr_lo, _mm256_or_si256(q2, m_odd)),
+                                             _mm256_shuffle_epi8(thr_hi, _mm256_or_si256(_mm256_slli_epi16(q2, 8), m_even)));
+                __m256i sy = _mm256_and_si256(_mm256_cmpgt_epi16(slot16, t2), b2);
+                __m256i q1 = _mm256_add_epi16(cbase, sy);
+                __m256i t1 = _mm256_or_si256(_mm256_shuffle_epi8(thr_lo, _mm256_or_si256(q1, m_odd)),
+                                             _mm256_shuffle_epi8(thr_hi, _mm256_or_si256(_mm256_slli_epi16(q1, 8), m_even)));
+                sy = _mm256_add_epi16(sy, _mm256_and_si256(_mm256_cmpgt_epi16(slot16, t1), b1));
+                _mm256_storeu_si256((__m256i *)(sym + s + 16 * h), sy);
+
+                __m256i idx = _mm256_add_epi16(cbase, sy);
+                __m256i ilo = _mm256_or_si256(idx, m_odd), ihi = _mm256_or_si256(_mm256_slli_epi16(idx, 8), m_even);
+                __m256i fq16  = _mm256_or_si256(_mm256_shuffle_epi8(fq_lo, ilo),  _mm256_shuffle_epi8(fq_hi, ihi));
+                __m256i cum16 = _mm256_or_si256(_mm256_shuffle_epi8(cum_lo, ilo), _mm256_shuffle_epi8(cum_hi, ihi));
+                __m256i rem16 = _mm256_sub_epi16(slot16, cum16);
+
+                V[v0] = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(fq16)), _mm256_srl_epi32(V[v0], sh)),
+                                         _mm256_cvtepu16_epi32(_mm256_castsi256_si128(rem16)));
+                V[v1] = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(fq16, 1)), _mm256_srl_epi32(V[v1], sh)),
+                                         _mm256_cvtepu16_epi32(_mm256_extracti128_si256(rem16, 1)));
+                for (int vv = v0; vv <= v1; vv++) {
+                    __m256i lt = _mm256_cmpeq_epi32(_mm256_min_epu32(V[vv], lo16), V[vv]);
+                    int m = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
+                    if (__builtin_expect(pend[vv] - p[vv] >= 16, 1)) {
+                        __m128i raw = _mm_loadu_si128((const __m128i *)p[vv]);
+                        __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                        V[vv] = _mm256_blendv_epi8(V[vv], _mm256_or_si256(_mm256_slli_epi32(V[vv], 16), wd), lt);
+                        p[vv] += 2 * __builtin_popcount((unsigned)m);
+                    } else if (m) {
+                        int need = 2 * __builtin_popcount((unsigned)m);
+                        if (pend[vv] - p[vv] < need) return -1;
+                        uint8_t tmp[16] = {0};
+                        memcpy(tmp, p[vv], (size_t)(pend[vv] - p[vv] < 16 ? pend[vv] - p[vv] : 16));
+                        __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                        V[vv] = _mm256_blendv_epi8(V[vv], _mm256_or_si256(_mm256_slli_epi32(V[vv], 16), wd), lt);
+                        p[vv] += need;
+                    }
+                }
+            }
+        }
+        for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+        return 0;
+    }
+#endif
+
+    /* General gather-free L1 table path (unrolled scalar loads + branchless renorm; works on all CPUs & wide nctx) */
+    uint32_t *T = (uint32_t *)malloc(sizeof(uint32_t) * ((size_t)nct << tl));
+    if (!T) return -1;
+    for (int c = 0; c < nct; c++) {
+        uint32_t *Tc = T + ((size_t)c << tl);
+        memset(Tc, 0, sizeof(uint32_t) << tl);
+        for (int s = 0; s < S; s++)
+            for (uint32_t k = 0; k < F[c * S + s]; k++)
+                Tc[C[c * S + s] + k] = ((uint32_t)s << 24) | ((F[c * S + s] - 1) << tl) | k;
+    }
+
+#ifdef AURA_HAS_AVX2
+    pthread_once(&g_il_once, il_lut_init);
+    __m256i V[4];
+    for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
+    const __m256i mk_ = _mm256_set1_epi32((int)mask), one = _mm256_set1_epi32(1), lo16 = _mm256_set1_epi32(0xffff);
+    const __m128i sh = _mm_cvtsi32_si128(tl);
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        for (int v = 0; v < 4; v++) {
+            int64_t row = s + 8 * v;
+            uint32_t idx8[8];
+            _mm256_storeu_si256((__m256i *)idx8, _mm256_and_si256(V[v], mk_));
+            __m256i e;
+            if (ctx) {
+                const uint8_t *cp = ctx + row;
+                e = _mm256_setr_epi32(
+                    (int)T[((uint32_t)cp[0] << tl) | idx8[0]], (int)T[((uint32_t)cp[1] << tl) | idx8[1]],
+                    (int)T[((uint32_t)cp[2] << tl) | idx8[2]], (int)T[((uint32_t)cp[3] << tl) | idx8[3]],
+                    (int)T[((uint32_t)cp[4] << tl) | idx8[4]], (int)T[((uint32_t)cp[5] << tl) | idx8[5]],
+                    (int)T[((uint32_t)cp[6] << tl) | idx8[6]], (int)T[((uint32_t)cp[7] << tl) | idx8[7]]);
+            } else {
+                e = _mm256_setr_epi32(
+                    (int)T[idx8[0]], (int)T[idx8[1]], (int)T[idx8[2]], (int)T[idx8[3]],
+                    (int)T[idx8[4]], (int)T[idx8[5]], (int)T[idx8[6]], (int)T[idx8[7]]);
+            }
+            __m256i fq = _mm256_add_epi32(_mm256_and_si256(_mm256_srl_epi32(e, sh), mk_), one);
+            V[v] = _mm256_add_epi32(_mm256_mullo_epi32(fq, _mm256_srl_epi32(V[v], sh)), _mm256_and_si256(e, mk_));
+            __m256i sy = _mm256_srli_epi32(e, 24);
+            _mm_storeu_si128((__m128i *)(sym + row), _mm_packus_epi32(_mm256_castsi256_si128(sy), _mm256_extracti128_si256(sy, 1)));
+            __m256i lt = _mm256_cmpeq_epi32(_mm256_min_epu32(V[v], lo16), V[v]);
+            int m = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
+            if (__builtin_expect(pend[v] - p[v] >= 16, 1)) {
+                __m128i raw = _mm_loadu_si128((const __m128i *)p[v]);
+                __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                V[v] = _mm256_blendv_epi8(V[v], _mm256_or_si256(_mm256_slli_epi32(V[v], 16), wd), lt);
+                p[v] += 2 * __builtin_popcount((unsigned)m);
+            } else if (m) {
+                int need = 2 * __builtin_popcount((unsigned)m);
+                if (pend[v] - p[v] < need) { free(T); return -1; }
+                uint8_t tmp[16] = {0};
+                memcpy(tmp, p[v], (size_t)(pend[v] - p[v] < 16 ? pend[v] - p[v] : 16));
+                __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
+                V[v] = _mm256_blendv_epi8(V[v], _mm256_or_si256(_mm256_slli_epi32(V[v], 16), wd), lt);
+                p[v] += need;
+            }
+        }
+    }
+    for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+#else
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        for (int v = 0; v < 4; v++) {
+            const uint8_t *q = p[v];
+            for (int j = 0; j < 8; j++) {
+                int k = 8 * v + j;
+                int64_t row = s + k;
+                uint32_t x = X[k];
+                uint32_t c = ctx ? ctx[row] : 0;
+                uint32_t e = T[(c << tl) | (x & mask)];
+                x = (((e >> tl) & mask) + 1) * (x >> tl) + (e & mask);
+                sym[row] = (uint16_t)(e >> 24);
+                if (x < (1u << 16)) {
+                    if (pend[v] - q < 2) { free(T); return -1; }
+                    x = (x << 16) | (uint32_t)q[0] | ((uint32_t)q[1] << 8);
+                    q += 2;
+                }
+                X[k] = x;
+            }
+            p[v] = q;
+        }
+    }
+#endif
+    free(T);
+    return 0;
+}
+
+static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nctx_in) {
+    int tl = br_u8(r);
+    if (r->err || tl < IL_LMIN || tl > IL_LMAX || S < 1 || S > 256) return -1;
+    int nct = (ext && nctx_in > 1) ? nctx_in : 1;
+    if (nct > 64) return -1;
+    uint32_t F_stk[2048], C_stk[2048];
+    uint32_t *F = ((size_t)nct * (size_t)S <= 2048) ? F_stk : (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
+    uint32_t *C = ((size_t)nct * (size_t)S <= 2048) ? C_stk : (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
+    if (F == F_stk) {
+        memset(F, 0, (size_t)nct * (size_t)S * sizeof(uint32_t));
+        memset(C, 0, (size_t)nct * (size_t)S * sizeof(uint32_t));
+    }
+    uint8_t usedc[64] = {0};
+    if (!F || !C) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+
+    for (int c = 0; c < nct; c++) {
+        int ok = read_freq_table(r, F + c * S, C + c * S, S, 1u << tl);
+        if (ok < 0) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+        usedc[c] = (uint8_t)ok;
+    }
+    if (nct > 1) {
+        for (int64_t i = 0; i < n; i++) {
+            if (ext[i] >= nct || !usedc[ext[i]]) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+        }
+    } else if (n > 0 && !usedc[0]) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+    if ((n % IL_W) && !usedc[0]) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+
+    if (r->end - r->p < 4 * IL_W) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+    uint32_t X[IL_W];
+    for (int k = 0; k < IL_W; k++) { X[k] = rd32le(r->p); r->p += 4; }
+    uint64_t nw[4];
+    for (int k = 0; k < 4; k++) nw[k] = br_uv(r);
+    if (r->err) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+    const uint8_t *p[4], *pend[4];
+    for (int k = 0; k < 4; k++) {
+        if (nw[k] > (uint64_t)(r->end - r->p) / 2) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
+        p[k] = r->p;
+        pend[k] = r->p + 2 * nw[k];
+        r->p = pend[k];
+    }
+
+    int64_t n2 = (n + IL_W - 1) / IL_W * IL_W;
+    int64_t full = n / IL_W * IL_W;
+    int rc = 0;
+    if (full > 0)
+        rc = dec_rans_shuf32_body(tl, F, C, S, nct > 1 ? ext : NULL, nct, full, X, p, pend, sym);
+    if (rc == 0 && n2 > full) {
+        uint8_t cpad[IL_W] = {0};
+        uint16_t spad[IL_W];
+        if (nct > 1) memcpy(cpad, ext + full, (size_t)(n - full));
+        rc = dec_rans_shuf32_body(tl, F, C, S, nct > 1 ? cpad : NULL, nct, IL_W, X, p, pend, spad);
+        if (rc == 0) memcpy(sym + full, spad, sizeof(uint16_t) * (size_t)(n - full));
+    }
+    if (F != F_stk) free(F);
+    if (C != C_stk) free(C);
+    if (rc < 0) return -1;
+    for (int k = 0; k < 4; k++) if (p[k] != pend[k]) return -1;
+    for (int k = 0; k < IL_W; k++) if (X[k] != (1u << 16)) return -1;
+    return 0;
+}
+
+/* Single-stream 8-bit renormalizing rANS fallback for wide alphabets (S > 256) or tiny cold streams (n < 64) */
+static int enc_rans_static(BufW *w, const uint16_t *sym, int64_t n, int S) {
+    if (S < 1 || S > CDE_SMAX) return -1;
+    uint32_t *cnt = (uint32_t *)calloc((size_t)S, 4);
+    uint32_t *F   = (uint32_t *)calloc((size_t)S, 4);
+    uint32_t *C   = (uint32_t *)calloc((size_t)S, 4);
+    int64_t cap = n * 4 + 64;
+    uint8_t *buf = (uint8_t *)malloc((size_t)cap);
+    if (!cnt || !F || !C || !buf) { free(cnt); free(F); free(C); free(buf); return -1; }
+    for (int64_t i = 0; i < n; i++) cnt[sym[i]]++;
+    quantize_freqs(cnt, S, F, STATIC_TOT);
+    uint32_t acc = 0;
+    for (int s = 0; s < S; s++) { C[s] = acc; acc += F[s]; }
+    write_freq_table(w, F, S);
+
+    uint32_t x = 1u << 23;
+    uint8_t *p = buf + cap;
+    for (int64_t i = n - 1; i >= 0; i--) {
+        int s = sym[i];
+        uint32_t fq = F[s], st = C[s];
+        uint32_t xmax = ((1u << (23 - STATIC_L)) << 8) * fq;
+        while (x >= xmax) { *--p = (uint8_t)x; x >>= 8; }
+        x = ((x / fq) << STATIC_L) + (x % fq) + st;
+    }
+    p -= 4;
+    p[0] = (uint8_t)x; p[1] = (uint8_t)(x >> 8); p[2] = (uint8_t)(x >> 16); p[3] = (uint8_t)(x >> 24);
+    int64_t blen = (buf + cap) - p;
+    bw_uv(w, (uint64_t)blen);
+    bw_bytes(w, p, blen);
+    free(cnt); free(F); free(C); free(buf);
+    return w->err ? -1 : 0;
+}
+
+static int dec_rans_static(BufR *r, uint16_t *sym, int64_t n, int S) {
+    if (S < 1 || S > CDE_SMAX) return -1;
+    uint32_t F[CDE_SMAX + 1] = {0};
+    uint32_t C[CDE_SMAX + 2] = {0};
+    if (read_freq_table(r, F, C, S, STATIC_TOT) <= 0) return -1;
+    C[S] = STATIC_TOT;
+    uint64_t blen = br_uv(r);
+    if (r->err || blen < 4 || blen > (uint64_t)(r->end - r->p)) return -1;
+
+    /* Build 1024-entry bucket lookup for fast decode */
+    uint16_t bkt[1024];
+    int cur = 0;
+    for (uint32_t b = 0; b < 1024; b++) {
+        uint32_t sl = b << 5;
+        while (cur + 1 < S && C[cur + 1] <= sl) cur++;
+        bkt[b] = (uint16_t)cur;
+    }
+
+    const uint8_t *p = r->p, *end = r->p + blen;
+    r->p = end;
+    uint32_t x = rd32le(p);
+    p += 4;
+    for (int64_t i = 0; i < n; i++) {
+        uint32_t slot = x & (STATIC_TOT - 1);
+        int s = bkt[slot >> 5];
+        while (C[s + 1] <= slot) s++;
+        x = F[s] * (x >> STATIC_L) + slot - C[s];
+        while (x < (1u << 23)) {
+            if (p >= end) return -1;
+            x = (x << 8) | *p++;
+        }
+        sym[i] = (uint16_t)s;
+    }
+    return (p == end && x == (1u << 23)) ? 0 : -1;
+}
+
+/* =========================================================================
+   6. Universal Lane Encoder & Decoder
+      Modes: L_EMPTY, L_CONST, L_SPARSE, L_BYTES16, L_PACK64, L_CDE (with Sub2 + Hot/Cold VPSHUFB)
+   ========================================================================= */
+
+/* Escape class with 2 sub-MSB mantissa bits (CF_SUB2) and optional 10^e (CF_DECIMAL):
+   Class u16 layout:
+     bits 0..6  : bl (0..64)
+     bit  7     : sign (0=pos, 1=neg; always 0 when CF_UNSIGNED)
+     bits 8..9  : mant2 (0..3, sub-MSB bits for bl >= 2)
+     bits 10..14: dec_exp e (0..18)
+   Total possible classes = 19 * 4 * 128 = 9728; at most E <= 256 ever appear in a block! */
+#define MAX_ECLS (19 * 4 * 130)
+
+static inline uint16_t cde_class(int64_t x, int is_unsigned, int use_dec, uint64_t *out_raw, int *out_nbits) {
+    uint64_t u = is_unsigned ? (uint64_t)x : uabs64(x);
+    int sgn = is_unsigned ? 0 : (x < 0 ? 1 : 0);
+    int e = 0;
+    if (use_dec && u > 0) {
+        while (e < 18 && (u % 10ULL) == 0) { u /= 10ULL; e++; }
+    }
+    int bl = bitlen64(u);
+    int mant = 0, nb = 0;
+    uint64_t rb = 0;
+    if (bl == 2) {
+        mant = (int)(u & 1ULL);
+    } else if (bl >= 3) {
+        nb = bl - 3;
+        mant = (int)((u >> nb) & 3ULL);
+        rb = (nb == 64) ? u : (u & ((1ULL << nb) - 1ULL));
+    }
+    *out_raw = rb;
+    *out_nbits = nb;
+    return (uint16_t)(bl | (sgn << 7) | (mant << 8) | (e << 10));
+}
+
+static inline int cde_unclass(uint16_t cls, uint64_t raw_bits, uint64_t g, int is_unsigned, int64_t *out_val) {
+    int bl   = cls & 0x7F;
+    int sgn  = (cls >> 7) & 1;
+    int mant = (cls >> 8) & 3;
+    int e    = (cls >> 10) & 0x1F;
+    if (bl > 64 || e > 18 || (is_unsigned && sgn)) return -1;
+    uint64_t u;
+    if (bl == 0) u = 0;
+    else if (bl == 1) u = 1;
+    else if (bl == 2) u = 2ULL | (uint64_t)mant;
+    else {
+        int nb = bl - 3;
+        u = ((4ULL | (uint64_t)mant) << nb) | raw_bits;
+    }
+    unsigned __int128 prod = (unsigned __int128)u * (unsigned __int128)P10U[e] * (unsigned __int128)g;
+    if (is_unsigned) {
+        *out_val = (int64_t)(uint64_t)prod;
+    } else {
+        uint64_t mag = (uint64_t)prod;
+        *out_val = sgn ? (int64_t)(0ULL - mag) : (int64_t)mag;
+    }
+    return 0;
+}
+
+typedef struct {
+    int64_t  x;
+    uint32_t cnt;
+    uint16_t cls;
+    uint8_t  nbits;
+} DictCand;
+
+static int cmp_cand_cnt(const void *a, const void *b) {
+    const DictCand *p = (const DictCand *)a, *q = (const DictCand *)b;
+    if (p->cnt != q->cnt) return p->cnt > q->cnt ? -1 : 1;
+    return p->x < q->x ? -1 : (p->x > q->x ? 1 : 0);
+}
+
+/* L_BYTES16: Fixed 16-byte shared-bitmask packer */
+static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
+    if (n == 0) { bw_u8(w, L_EMPTY); return 0; }
+    bw_u8(w, L_BYTES16);
+    uint64_t lo0 = rd64le(b16), hi0 = rd64le(b16 + 8);
+    uint64_t diff_lo = 0, diff_hi = 0;
+    for (int64_t i = 1; i < n; i++) {
+        diff_lo |= rd64le(b16 + 16 * i) ^ lo0;
+        diff_hi |= rd64le(b16 + 16 * i + 8) ^ hi0;
+    }
+    uint64_t mask_lo = ~diff_lo, mask_hi = ~diff_hi;
+    int shared = __builtin_popcountll(mask_lo) + __builtin_popcountll(mask_hi);
+    int free_b = 128 - shared;
+    int64_t packed_bytes = 33 + (n * free_b + 7) / 8;
+    if (shared < 6 || packed_bytes >= 16 * n + 1) {
+        bw_u8(w, 0); /* raw */
+        bw_bytes(w, b16, 16 * n);
+        return w->err ? -1 : 0;
+    }
+    bw_u8(w, 1); /* masked */
+    bw_u64le(w, mask_lo); bw_u64le(w, mask_hi);
+    bw_u64le(w, lo0 & mask_lo); bw_u64le(w, hi0 & mask_hi);
+    BitW bw = {w, 0, 0};
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t vlo = rd64le(b16 + 16 * i), vhi = rd64le(b16 + 16 * i + 8);
+#if defined(__BMI2__)
+        if (diff_lo) bitw_put(&bw, _pext_u64(vlo, diff_lo), __builtin_popcountll(diff_lo));
+        if (diff_hi) bitw_put(&bw, _pext_u64(vhi, diff_hi), __builtin_popcountll(diff_hi));
+#else
+        uint64_t m = diff_lo;
+        while (m) { int bit = __builtin_ctzll(m); bitw_put(&bw, (vlo >> bit) & 1, 1); m &= m - 1; }
+        m = diff_hi;
+        while (m) { int bit = __builtin_ctzll(m); bitw_put(&bw, (vhi >> bit) & 1, 1); m &= m - 1; }
+#endif
+    }
+    bitw_flush(&bw);
+    return w->err ? -1 : 0;
+}
+
+static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
+    uint8_t ltag = br_u8(r);
+    if (r->err) return -1;
+    if (ltag == L_EMPTY) return (n == 0 && r->p == r->end) ? 0 : -1;
+    if (ltag != L_BYTES16 || n == 0) return -1;
+    uint8_t mode = br_u8(r);
+    if (r->err) return -1;
+    if (mode == 0) {
+        if (r->end - r->p < 16 * n) return -1;
+        memcpy(out16, r->p, (size_t)(16 * n));
+        r->p += 16 * n;
+        return 0;
+    }
+    if (mode != 1 || r->end - r->p < 32) return -1;
+    uint64_t mask_lo = rd64le(r->p), mask_hi = rd64le(r->p + 8);
+    uint64_t tmpl_lo = rd64le(r->p + 16), tmpl_hi = rd64le(r->p + 24);
+    r->p += 32;
+    uint64_t diff_lo = ~mask_lo, diff_hi = ~mask_hi;
+    int nb_lo = __builtin_popcountll(diff_lo), nb_hi = __builtin_popcountll(diff_hi);
+    int free_b = nb_lo + nb_hi;
+    int64_t need_bytes = (n * free_b + 7) / 8;
+    if (r->end - r->p < need_bytes) return -1;
+
+    uint8_t *pad = NULL;
+    const uint8_t *rb = r->p;
+    if (r->end - r->p < need_bytes + 16) {
+        pad = (uint8_t *)calloc((size_t)(need_bytes + 24), 1);
+        if (!pad) return -1;
+        memcpy(pad, r->p, (size_t)need_bytes);
+        rb = pad;
+    }
+    r->p += need_bytes;
+
+    int64_t bpos = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t vlo = tmpl_lo, vhi = tmpl_hi;
+        if (nb_lo) {
+            uint64_t bits = rb_bits(rb, bpos, nb_lo);
+            bpos += nb_lo;
+#if defined(__BMI2__)
+            vlo |= _pdep_u64(bits, diff_lo);
+#else
+            uint64_t m = diff_lo;
+            while (m) { int bit = __builtin_ctzll(m); vlo |= (bits & 1ULL) << bit; bits >>= 1; m &= m - 1; }
+#endif
+        }
+        if (nb_hi) {
+            uint64_t bits = rb_bits(rb, bpos, nb_hi);
+            bpos += nb_hi;
+#if defined(__BMI2__)
+            vhi |= _pdep_u64(bits, diff_hi);
+#else
+            uint64_t m = diff_hi;
+            while (m) { int bit = __builtin_ctzll(m); vhi |= (bits & 1ULL) << bit; bits >>= 1; m &= m - 1; }
+#endif
+        }
+        memcpy(out16 + 16 * i, &vlo, 8);
+        memcpy(out16 + 16 * i + 8, &vhi, 8);
+    }
+    free(pad);
+    return 0;
+}
+
+/* Encode an integer/special lane into length-prefixed block bytes.
+   - vals[0..n): residual values (ignored when spec[i] != 0)
+   - spec[0..n): NULL if no special sentinels; else 0 = normal, 1..n_spec = special code 0..n_spec-1
+   - ext[0..n): optional structural context 0..nctx-1 */
+static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
+                        const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile) {
+    BufW lw = {0};
+    int rc = -1;
+
+    if (n == 0) {
+        bw_uv(out_w, 1);
+        bw_u8(out_w, L_EMPTY);
+        return out_w->err ? -1 : 0;
+    }
+
+    /* Check constant lane (only when no mixed special/normal values) */
+    {
+        uint8_t sp0 = spec ? spec[0] : 0;
+        int64_t v0  = sp0 ? 0 : vals[0];
+        int all_same = 1;
+        for (int64_t i = 1; i < n; i++) {
+            uint8_t spi = spec ? spec[i] : 0;
+            if (spi != sp0 || (!spi && vals[i] != v0)) { all_same = 0; break; }
+        }
+        if (all_same) {
+            bw_u8(&lw, L_CONST);
+            bw_u8(&lw, sp0);
+            if (!sp0) bw_sv(&lw, v0);
+            bw_uv(out_w, (uint64_t)lw.len);
+            bw_bytes(out_w, lw.data, lw.len);
+            free(lw.data);
+            return out_w->err ? -1 : 0;
+        }
+    }
+
+    /* Check L_SPARSE when >= 98.5% of rows match per-context mode (and no specials) */
+    if (!spec && n >= 64) {
+        int nc = (ext && nctx > 1 && nctx <= 8) ? nctx : 1;
+        int64_t def[8] = {0};
+        HistHT hh = {0};
+        if (hht_reserve(&hh, n < 2048 ? n : 2048) == 0) {
+            for (int c = 0; c < nc; c++) {
+                hht_clear(&hh);
+                int64_t best_v = 0; uint32_t best_c = 0;
+                int64_t step = n > 4096 ? n / 2048 : 1;
+                for (int64_t i = 0; i < n; i += step) {
+                    if ((nc > 1 ? ext[i] : 0) != c) continue;
+                    HistEnt *e = hht_insert(&hh, zz(vals[i]));
+                    if (++e->cnt > best_c) { best_c = e->cnt; best_v = vals[i]; }
+                }
+                def[c] = best_v;
+            }
+            int64_t nexc = 0;
+            for (int64_t i = 0; i < n; i++) {
+                int c = nc > 1 ? ext[i] : 0;
+                nexc += (vals[i] != def[c]);
+            }
+            if (nexc * 64 < n) { /* < 1.56% exceptions! */
+                bw_u8(&lw, L_SPARSE);
+                bw_u8(&lw, (uint8_t)nc);
+                for (int c = 0; c < nc; c++) bw_sv(&lw, def[c]);
+                bw_uv(&lw, (uint64_t)nexc);
+                int64_t prev = -1;
+                for (int64_t i = 0; i < n; i++) {
+                    int c = nc > 1 ? ext[i] : 0;
+                    if (vals[i] != def[c]) {
+                        bw_uv(&lw, (uint64_t)(i - prev - 1));
+                        bw_sv(&lw, vals[i]);
+                        prev = i;
+                    }
+                }
+                hht_free(&hh);
+                bw_uv(out_w, (uint64_t)lw.len);
+                bw_bytes(out_w, lw.data, lw.len);
+                free(lw.data);
+                return out_w->err ? -1 : 0;
+            }
+        }
+        hht_free(&hh);
+    }
+
+    /* Prepare L_CDE:
+       1. Determine CF_UNSIGNED & GCD g across normal rows (special == 0) */
+    int is_unsigned = 1;
+    uint64_t g = 0;
+    int64_t n_norm = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (spec && spec[i]) continue;
+        n_norm++;
+        if (vals[i] < 0) is_unsigned = 0;
+        if (vals[i] == INT64_MIN) { is_unsigned = 0; g = 1; }
+        else if (g != 1) g = gcd64(g, uabs64(vals[i]));
+    }
+    if (g == 0 || g > (uint64_t)INT64_MAX) g = 1;
+
+    int64_t  *x    = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    int16_t  *dist = (int16_t *)calloc((size_t)n, sizeof(int16_t));
+    uint16_t *sym  = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+    HistHT    ht   = {0};
+    DictCand *cand = NULL;
+    if (!x || !dist || !sym || hht_reserve(&ht, n) < 0) goto out;
+
+    int dec_hits = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (spec && spec[i]) { x[i] = 0; continue; }
+        x[i] = (g == 1) ? vals[i] : (vals[i] / (int64_t)g);
+        uint64_t ua = is_unsigned ? (uint64_t)x[i] : uabs64(x[i]);
+        if (ua >= 10 && (ua % 10ULL) == 0) dec_hits++;
+    }
+    int use_dec = (n_norm > 0 && dec_hits * 8 >= n_norm) ? 1 : 0;
+
+    int use_copy = 0;
+    int64_t copy_hits = 0;
+    if (allow_copy && !spec && n >= 128 && profile != AURA_PROFILE_FAST) {
+        hht_clear(&ht);
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+            HistEnt *e = hht_insert(&ht, key);
+            if (e->cnt && (i - (int64_t)e->sym) <= CDE_COPY) {
+                dist[i] = (int16_t)(i - (int64_t)e->sym);
+                copy_hits++;
+            }
+            e->cnt = 1;
+            e->sym = (uint32_t)i;
+        }
+        if (copy_hits * 20 >= n) use_copy = 1; /* >= 5% copy rate */
+        else memset(dist, 0, sizeof(int16_t) * (size_t)n);
+    }
+
+    /* Count distinct normal non-copy values */
+    hht_clear(&ht);
+    int64_t spec_cnt[8] = {0};
+    int64_t copy_cnt[CDE_COPY + 1] = {0};
+    for (int64_t i = 0; i < n; i++) {
+        if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
+        if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
+        uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+        hht_insert(&ht, key)->cnt++;
+    }
+
+    int64_t U = ht.nslots;
+    cand = (DictCand *)malloc(sizeof(DictCand) * (size_t)(U ? U : 1));
+    if (!cand) goto out;
+    for (int64_t k = 0; k < U; k++) {
+        HistEnt *e = &ht.t[ht.slots[k]];
+        cand[k].x = is_unsigned ? (int64_t)e->key : unzz(e->key);
+        cand[k].cnt = e->cnt;
+        uint64_t rb; int nb;
+        cand[k].cls = cde_class(cand[k].x, is_unsigned, use_dec, &rb, &nb);
+        cand[k].nbits = (uint8_t)nb;
+    }
+    qsort(cand, (size_t)U, sizeof(DictCand), cmp_cand_cnt);
+
+    /* Choose dictionary size K by fast analytic order-0 bit cost */
+    int C_nsym = use_copy ? CDE_COPY : 0;
+    int S_pre  = (spec ? n_spec : 0) + C_nsym;
+    int maxK   = 128 - S_pre;
+    if (maxK < 0) maxK = 0;
+    if (maxK > (int)U) maxK = (int)U;
+
+    int bestK = 0;
+    {
+        static const int k_grid[] = {0, 1, 2, 4, 7, 8, 12, 14, 15, 24, 32, 48, 64, 96, 128};
+        double best_bits = 1e300;
+        int nc_eff = (ext && nctx > 1) ? nctx : 1;
+        for (size_t gi = 0; gi < sizeof(k_grid) / sizeof(k_grid[0]); gi++) {
+            int K = k_grid[gi] > maxK ? maxK : k_grid[gi];
+            double sym_sum = 0.0;
+            for (int sp = 0; sp < (spec ? n_spec : 0); sp++)
+                if (spec_cnt[sp]) sym_sum += (double)spec_cnt[sp] * log2((double)spec_cnt[sp]);
+            for (int d = 1; d <= C_nsym; d++)
+                if (copy_cnt[d]) sym_sum += (double)copy_cnt[d] * log2((double)copy_cnt[d]);
+            for (int j = 0; j < K; j++)
+                sym_sum += (double)cand[j].cnt * log2((double)cand[j].cnt);
+
+            int64_t raw_bits = 0, esc_rows = 0;
+            for (int64_t j = K; j < U; j++) {
+                esc_rows += cand[j].cnt;
+                raw_bits += (int64_t)cand[j].nbits * cand[j].cnt;
+            }
+            /* Approximate escape class entropy (~3.5 bits per escaped row beyond class frequency) */
+            if (esc_rows > 0) sym_sum += (double)esc_rows * (log2((double)esc_rows) - 3.2);
+            double bits = (double)n * log2((double)n) - sym_sum + (double)raw_bits;
+            bits += 14.0 * K + 10.0 * (S_pre + K + (esc_rows ? 12 : 0)) * nc_eff;
+            /* Slight preference for K fitting inside 15+1 VPSHUFB hot tier when within 0.8% */
+            if (S_pre + K + (esc_rows ? 1 : 0) <= 16) bits *= 0.992;
+            if (bits < best_bits) { best_bits = bits; bestK = K; }
+            if (K == maxK) break;
+        }
+    }
+
+    /* Build dictionary in FREQUENCY order (so symbols 0..14 are automatically the hottest for VPSHUFB!) */
+    int K = bestK;
+    hht_clear(&ht);
+    for (int j = 0; j < K; j++) {
+        uint64_t key = is_unsigned ? (uint64_t)cand[j].x : zz(cand[j].x);
+        HistEnt *e = hht_insert(&ht, key);
+        e->cnt = 1;
+        e->sym = (uint32_t)(S_pre + j);
+    }
+
+    /* Collect escape classes actually used by rows j >= K */
+    int16_t *cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
+    if (!cls_map) goto out;
+    memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+    uint16_t clist[256];
+    int E = 0;
+    for (int64_t j = K; j < U; j++) {
+        uint16_t c = cand[j].cls;
+        if (cls_map[c] < 0) {
+            if (E >= 256 - S_pre - K) { free(cls_map); goto out; }
+            cls_map[c] = (int16_t)E;
+            clist[E++] = c;
+        }
+    }
+
+    int S_tot = S_pre + K + E;
+    BufW raw_w = {0};
+    BitW rbw = {&raw_w, 0, 0};
+
+    for (int64_t i = 0; i < n; i++) {
+        if (spec && spec[i]) { sym[i] = (uint16_t)(spec[i] - 1); continue; }
+        if (use_copy && dist[i]) { sym[i] = (uint16_t)((spec ? n_spec : 0) + dist[i] - 1); continue; }
+        uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+        HistEnt *e = hht_find(&ht, key);
+        if (e && e->cnt) { sym[i] = (uint16_t)e->sym; continue; }
+        uint64_t rb; int nb;
+        uint16_t c = cde_class(x[i], is_unsigned, use_dec, &rb, &nb);
+        sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
+        if (nb > 0) bitw_put(&rbw, rb, nb);
+    }
+    bitw_flush(&rbw);
+    free(cls_map);
+
+    uint8_t cflags = CF_SUB2 |
+                     (is_unsigned ? CF_UNSIGNED : 0) |
+                     (spec ? CF_SENTINEL : 0) |
+                     (use_dec ? CF_DECIMAL : 0) |
+                     (use_copy ? CF_COPY : 0);
+
+    bw_u8(&lw, L_CDE);
+    bw_u8(&lw, cflags);
+    if (spec) bw_u8(&lw, (uint8_t)n_spec);
+    bw_uv(&lw, g);
+    bw_uv(&lw, (uint64_t)K);
+    for (int j = 0; j < K; j++) {
+        if (is_unsigned) bw_uv(&lw, (uint64_t)cand[j].x);
+        else bw_sv(&lw, cand[j].x);
+    }
+    bw_uv(&lw, (uint64_t)E);
+    for (int e = 0; e < E; e++) bw_u16le(&lw, clist[e]);
+
+    int nc_eff = (ext && nctx > 1) ? nctx : 1;
+    /* Decide whether to use 15+1 Hot/Cold VPSHUFB split (CODER_SHUF32) vs direct IL32:
+       - If S_tot <= 16 and nc_eff == 1 (or nc_eff <= 4 && S_tot <= 4, or S_tot == 2 && nc_eff <= 8),
+         dec_rans_il32 ALREADY runs 100% inside VPSHUFB / vpermd with zero cold stream!
+       - If S_tot > 16 and nc_eff == 1 (or nc_eff <= 4): split into H_hot (15 for nc=1, 3 for nc<=4) + 1 cold escape! */
+    int use_hot_cold = 0;
+    int H_hot = 0;
+    if (n >= 64 && S_tot > 16 && (nc_eff == 1 || nc_eff <= 4)) {
+        H_hot = (nc_eff == 1) ? 15 : 3;
+        int64_t cold_cnt = 0;
+        for (int64_t i = 0; i < n; i++) cold_cnt += (sym[i] >= H_hot);
+        if (cold_cnt * 4 <= n) use_hot_cold = 1; /* <= 25% cold rate -> VPSHUFB hot/cold wins big! */
+    }
+
+    if (use_hot_cold) {
+        bw_u8(&lw, CODER_SHUF32);
+        bw_u8(&lw, (uint8_t)H_hot);
+        uint16_t *hsym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+        uint16_t *csym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+        if (!hsym || !csym) { free(hsym); free(csym); free(raw_w.data); goto out; }
+        int64_t ncold = 0;
+        for (int64_t i = 0; i < n; i++) {
+            if (sym[i] < H_hot) hsym[i] = sym[i];
+            else {
+                hsym[i] = (uint16_t)H_hot;
+                csym[ncold++] = (uint16_t)(sym[i] - H_hot);
+            }
+        }
+        if (enc_rans_il32(&lw, hsym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff, SHUF_TL) < 0) {
+            free(hsym); free(csym); free(raw_w.data); goto out;
+        }
+        bw_uv(&lw, (uint64_t)ncold);
+        if (ncold > 0) {
+            int S_cold = S_tot - H_hot;
+            if (S_cold == 1) {
+                bw_u8(&lw, 3); /* single cold symbol = 0 */
+            } else if (ncold >= 64 && S_cold <= 256) {
+                bw_u8(&lw, CODER_IL32);
+                if (enc_rans_il32(&lw, csym, ncold, S_cold, NULL, 1, 0) < 0) {
+                    free(hsym); free(csym); free(raw_w.data); goto out;
+                }
+            } else {
+                bw_u8(&lw, CODER_STATIC);
+                if (enc_rans_static(&lw, csym, ncold, S_cold) < 0) {
+                    free(hsym); free(csym); free(raw_w.data); goto out;
+                }
+            }
+        }
+        free(hsym); free(csym);
+    } else if (S_tot == 1) {
+        bw_u8(&lw, 3); /* single symbol = 0 */
+    } else if (n >= 64 && S_tot <= 256 && nc_eff <= 64) {
+        bw_u8(&lw, CODER_IL32);
+        if (enc_rans_il32(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, 0) < 0) {
+            free(raw_w.data); goto out;
+        }
+    } else {
+        bw_u8(&lw, CODER_STATIC); /* context-free fallback for tiny blocks or wide S_tot */
+        if (enc_rans_static(&lw, sym, n, S_tot) < 0) {
+            free(raw_w.data); goto out;
+        }
+    }
+
+    bw_uv(&lw, (uint64_t)raw_w.len);
+    bw_bytes(&lw, raw_w.data, raw_w.len);
+    free(raw_w.data);
+
+    bw_uv(out_w, (uint64_t)lw.len);
+    bw_bytes(out_w, lw.data, lw.len);
+    rc = out_w->err ? -1 : 0;
+
+out:
+    free(lw.data);
+    free(x); free(dist); free(sym); free(cand);
+    hht_free(&ht);
+    return rc;
+}
+
+/* O(1) 2-instruction lane skip via length prefix */
+static inline int skip_lane(BufR *r) {
+    uint64_t blen = br_uv(r);
+    if (r->err || blen > (uint64_t)(r->end - r->p)) return -1;
+    r->p += blen;
+    return 0;
+}
+
+static inline uint64_t rb_bits_safe(const uint8_t *rb, uint64_t raw_len, const uint8_t tail_rb[64], int64_t bpos, int nb) {
+    if (__builtin_expect(raw_len > 40 && (uint64_t)(bpos >> 3) < raw_len - 32, 1))
+        return rb_bits(rb, bpos, nb);
+    int64_t tail_off = (raw_len > 40) ? (int64_t)(raw_len - 40) : 0;
+    return rb_bits(tail_rb, bpos - (tail_off << 3), nb);
+}
+
+/* Decode length-prefixed integer/special lane into vals[0..n) and optional spec[0..n).
+   Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
+   Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
+   Sets *out_is_const = 1 if lane was L_CONST (allowing SIMD ramp fast path on OP_STEP!). */
+static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                           const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                           uint16_t *sym_scratch, int64_t sym_cap,
+                           uint16_t *csym_scratch, int64_t csym_cap) {
+    if (out_is_const) *out_is_const = 0;
+    uint64_t lane_len = br_uv(outer_r);
+    if (outer_r->err || lane_len > (uint64_t)(outer_r->end - outer_r->p)) return -1;
+    BufR r = {outer_r->p, outer_r->p + lane_len, 0};
+    outer_r->p += lane_len;
+
+    uint8_t mode = br_u8(&r);
+    if (r.err) return -1;
+
+    if (mode == L_EMPTY) {
+        return (n == 0 && r.p == r.end) ? 0 : -1;
+    }
+    if (n == 0) return -1;
+
+    if (mode == L_CONST) {
+        uint8_t sp0 = br_u8(&r);
+        int64_t v0  = sp0 ? 0 : br_sv(&r);
+        if (r.err || r.p != r.end || (sp0 && (!spec || sp0 > n_spec))) return -1;
+        if (spec) memset(spec, sp0, (size_t)n);
+        if (!sp0) {
+            for (int64_t i = 0; i < n; i++) vals[i] = v0;
+            if (out_is_const) *out_is_const = 1;
+        } else {
+            memset(vals, 0, sizeof(int64_t) * (size_t)n);
+        }
+        return 0;
+    }
+
+    if (mode == L_SPARSE) {
+        if (spec) memset(spec, 0, (size_t)n);
+        int nc = br_u8(&r);
+        if (r.err || nc < 1 || nc > 8) return -1;
+        int64_t def[8];
+        for (int c = 0; c < nc; c++) def[c] = br_sv(&r);
+        uint64_t nexc = br_uv(&r);
+        if (r.err || nexc > (uint64_t)n) return -1;
+        if (nc == 1) {
+            int64_t d0 = def[0];
+            for (int64_t i = 0; i < n; i++) vals[i] = d0;
+        } else {
+            if (!ext) return -1;
+            for (int64_t i = 0; i < n; i++) {
+                if (ext[i] >= nc) return -1;
+                vals[i] = def[ext[i]];
+            }
+        }
+        int64_t prev = -1;
+        for (uint64_t j = 0; j < nexc; j++) {
+            uint64_t gap = br_uv(&r);
+            int64_t  ev  = br_sv(&r);
+            if (r.err || gap >= (uint64_t)(n - 1 - prev)) return -1;
+            prev += 1 + (int64_t)gap;
+            vals[prev] = ev;
+        }
+        return (r.p == r.end) ? 0 : -1;
+    }
+
+    if (mode != L_CDE) return -1;
+
+    uint8_t cflags = br_u8(&r);
+    int is_unsigned = (cflags & CF_UNSIGNED) != 0;
+    int has_spec    = (cflags & CF_SENTINEL) != 0;
+    int has_copy    = (cflags & CF_COPY) != 0;
+    int nsp = 0;
+    if (has_spec) {
+        nsp = br_u8(&r);
+        if (!spec || nsp < 1 || nsp > n_spec) return -1;
+    } else if (spec) {
+        memset(spec, 0, (size_t)n);
+    }
+
+    uint64_t g = br_uv(&r);
+    uint64_t K = br_uv(&r);
+    if (r.err || g == 0 || g > (uint64_t)INT64_MAX || K > 256) return -1;
+    int64_t dict[256];
+    int dict_fits_i16 = 1;
+    for (uint64_t j = 0; j < K; j++) {
+        int64_t dx = is_unsigned ? (int64_t)br_uv(&r) : br_sv(&r);
+        dict[j] = (int64_t)((uint64_t)dx * g);
+        if (dict[j] < -32768 || dict[j] > 32767) dict_fits_i16 = 0;
+    }
+    uint64_t E = br_uv(&r);
+    if (r.err || E > 256) return -1;
+    uint16_t clist[256];
+    uint8_t  c_nbits[256];
+    for (uint64_t e = 0; e < E; e++) {
+        if (r.end - r.p < 2) return -1;
+        clist[e] = rd16le(r.p);
+        r.p += 2;
+        int bl = clist[e] & 0x7F;
+        if (bl > 64) return -1;
+        c_nbits[e] = (uint8_t)(bl >= 3 ? bl - 3 : 0);
+    }
+
+    int C_nsym = has_copy ? CDE_COPY : 0;
+    int S_pre  = nsp + C_nsym;
+    int S_tot  = S_pre + (int)K + (int)E;
+    if (S_tot < 1 || S_tot > CDE_SMAX) return -1;
+
+    uint8_t coder = br_u8(&r);
+    if (r.err) return -1;
+
+    int own_sym = 0;
+    uint16_t *sym = (sym_scratch && sym_cap >= n + IL_W)
+        ? sym_scratch
+        : (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(n + IL_W));
+    if (!sym) return -1;
+    if (sym != sym_scratch) own_sym = 1;
+
+    int nc_eff = (ext && nctx > 1) ? nctx : 1;
+    int sym_rc = -1;
+    if (coder == CODER_SHUF32) {
+        int H_hot = br_u8(&r);
+        if (!r.err && H_hot >= 1 && H_hot <= 15 && H_hot < S_tot) {
+            if (dec_rans_il32(&r, sym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff) == 0) {
+                uint64_t ncold = br_uv(&r);
+                if (!r.err && ncold <= (uint64_t)n) {
+                    if (ncold == 0) {
+                        sym_rc = 0;
+                    } else {
+                        uint8_t ccoder = br_u8(&r);
+                        int S_cold = S_tot - H_hot;
+                        int own_csym = 0;
+                        uint16_t *csym = (csym_scratch && csym_cap >= (int64_t)ncold + IL_W)
+                            ? csym_scratch
+                            : (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(ncold + IL_W));
+                        if (csym) {
+                            if (csym != csym_scratch) own_csym = 1;
+                            int crc = -1;
+                            if (ccoder == 3 && S_cold == 1) { memset(csym, 0, sizeof(uint16_t) * (size_t)ncold); crc = 0; }
+                            else if (ccoder == CODER_IL32) crc = dec_rans_il32(&r, csym, (int64_t)ncold, S_cold, NULL, 1);
+                            else if (ccoder == CODER_STATIC) crc = dec_rans_static(&r, csym, (int64_t)ncold, S_cold);
+                            if (crc == 0) {
+                                uint64_t ci = 0;
+                                for (int64_t i = 0; i < n; i++) {
+                                    if (sym[i] == (uint16_t)H_hot) {
+                                        if (ci >= ncold) { crc = -1; break; }
+                                        sym[i] = (uint16_t)(H_hot + csym[ci++]);
+                                    }
+                                }
+                                if (crc == 0 && ci == ncold) sym_rc = 0;
+                            }
+                            if (own_csym) free(csym);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (coder == 3 && S_tot == 1) {
+        memset(sym, 0, sizeof(uint16_t) * (size_t)n);
+        sym_rc = 0;
+    } else if (coder == CODER_IL32) {
+        sym_rc = dec_rans_il32(&r, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff);
+    } else if (coder == CODER_STATIC) {
+        sym_rc = dec_rans_static(&r, sym, n, S_tot);
+    }
+
+    if (sym_rc < 0) { if (own_sym) free(sym); return -1; }
+
+    uint64_t raw_len = br_uv(&r);
+    if (r.err || raw_len != (uint64_t)(r.end - r.p)) { if (own_sym) free(sym); return -1; }
+
+    uint8_t tail_rb[64] = {0};
+    const uint8_t *rb = r.p;
+    if (raw_len > 0) {
+        size_t tcopy = raw_len > 40 ? 40 : (size_t)raw_len;
+        memcpy(tail_rb, r.p + (raw_len - tcopy), tcopy);
+    }
+
+    int64_t bpos = 0;
+    int64_t i = 0;
+
+#ifdef AURA_HAS_AVX2
+    /* 16-wide AVX2 VPSHUFB dictionary resolution fast path when no specials/copies and K <= 16 fits in int16! */
+    if (S_pre == 0 && K > 0 && K <= 16 && dict_fits_i16) {
+        uint8_t dlo[16] = {0}, dhi[16] = {0};
+        for (uint64_t j = 0; j < K; j++) {
+            uint16_t dv = (uint16_t)(int16_t)dict[j];
+            dlo[j] = (uint8_t)dv;
+            dhi[j] = (uint8_t)(dv >> 8);
+        }
+        const __m256i lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dlo));
+        const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dhi));
+        const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
+        const __m256i m_even = _mm256_set1_epi16(0x0080);
+        const __m256i max_d  = _mm256_set1_epi16((short)(K - 1));
+
+        for (; i + 16 <= n; i += 16) {
+            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, max_d)) == 0, 1)) {
+                __m256i ilo = _mm256_or_si256(sv, m_odd);
+                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
+                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
+                __m128i lo8 = _mm256_castsi256_si128(d16);
+                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
+                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+            } else {
+                for (int j = 0; j < 16; j++) {
+                    int s = sym[i + j];
+                    if (s < (int)K) vals[i + j] = dict[s];
+                    else {
+                        int e = s - (int)K;
+                        int nb = c_nbits[e];
+                        uint64_t bits = nb ? rb_bits_safe(rb, raw_len, tail_rb, bpos, nb) : 0;
+                        bpos += nb;
+                        if (cde_unclass(clist[e], bits, g, is_unsigned, &vals[i + j]) < 0) {
+                            if (own_sym) free(sym);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    for (; i < n; i++) {
+        int s = sym[i];
+        if (s < nsp) {
+            spec[i] = (uint8_t)(s + 1);
+            vals[i] = 0;
+        } else if (s < S_pre) {
+            int d = s - nsp + 1;
+            if (d > i) { if (own_sym) free(sym); return -1; }
+            if (spec) spec[i] = 0;
+            vals[i] = vals[i - d];
+        } else if (s < S_pre + (int)K) {
+            if (spec) spec[i] = 0;
+            vals[i] = dict[s - S_pre];
+        } else {
+            int e = s - S_pre - (int)K;
+            if (e >= (int)E) { if (own_sym) free(sym); return -1; }
+            if (spec) spec[i] = 0;
+            int nb = c_nbits[e];
+            uint64_t bits = nb ? rb_bits_safe(rb, raw_len, tail_rb, bpos, nb) : 0;
+            bpos += nb;
+            if (cde_unclass(clist[e], bits, g, is_unsigned, &vals[i]) < 0) {
+                if (own_sym) free(sym);
+                return -1;
+            }
+        }
+    }
+
+    if (own_sym) free(sym);
+    return (((bpos + 7) >> 3) == (int64_t)raw_len) ? 0 : -1;
+}
+
+static int dec_lane_int(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                        const uint8_t *ext, int nctx, int64_t n, int *out_is_const) {
+    return dec_lane_int_ex(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, NULL, 0, NULL, 0);
+}
+
+/* =========================================================================
+   7. SIMD Prefix Scans, VPCLMULQDQ XOR, Bias-Magic Float64 & NT Stores
+   ========================================================================= */
+
+static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, int is_const_step) {
+    if (n <= 0) return;
+    x[0] = seed;
+    if (n == 1) return;
+#ifdef AURA_HAS_AVX2
+    if (is_const_step) {
+        int64_t step = x[1];
+        __m256i cur = _mm256_setr_epi64x(
+            wadd(seed, step), wadd(seed, 2 * step), wadd(seed, 3 * step), wadd(seed, 4 * step));
+        __m256i st4 = _mm256_set1_epi64x((int64_t)(4ULL * (uint64_t)step));
+        int64_t i = 1;
+        for (; i + 4 <= n; i += 4) {
+            _mm256_storeu_si256((__m256i *)(x + i), cur);
+            cur = _mm256_add_epi64(cur, st4);
+        }
+        for (; i < n; i++) x[i] = wadd(x[i - 1], step);
+        return;
+    }
+    __m256i acc = _mm256_set1_epi64x(seed);
+    const __m256i mask_hi = _mm256_set_epi64x(-1, -1, 0, 0);
+    int64_t i = 1;
+    for (; i + 4 <= n; i += 4) {
+        __m256i v  = _mm256_loadu_si256((const __m256i *)(x + i));
+        __m256i s1 = _mm256_add_epi64(v, _mm256_slli_si256(v, 8));
+        __m256i c2 = _mm256_permute4x64_epi64(s1, 0x55);
+        __m256i s2 = _mm256_add_epi64(s1, _mm256_and_si256(c2, mask_hi));
+        __m256i r  = _mm256_add_epi64(s2, acc);
+        _mm256_storeu_si256((__m256i *)(x + i), r);
+        acc = _mm256_permute4x64_epi64(r, 0xFF);
+    }
+    int64_t last = x[i - 1];
+    for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
+#else
+    int64_t acc = seed;
+    for (int64_t i = 1; i < n; i++) { acc = wadd(acc, x[i]); x[i] = acc; }
+#endif
+}
+
+/* VPCLMULQDQ + VPSHUFB 1-instruction parallel prefix-XOR for boolean/side flip lanes */
+static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict out, int64_t n, uint8_t seed) {
+    if (n <= 0) return;
+    out[0] = seed & 1;
+    if (n == 1) return;
+#if defined(AURA_HAS_AVX2) && defined(__PCLMUL__)
+    const __m128i ones = _mm_set1_epi8(-1);
+    const __m128i bit_lut = _mm_set_epi8(
+        (char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
+        (char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01);
+    const __m128i shuf_b = _mm_set_epi8(1,1,1,1,1,1,1,1, 0,0,0,0,0,0,0,0);
+    __m128i carry = _mm_set1_epi8((char)(seed & 1));
+    int64_t i = 1;
+    for (; i + 16 <= n; i += 16) {
+        /* Pack 16 int64 0/1 flips -> 16 bytes -> 16-bit mask */
+        uint8_t tmp[16];
+        for (int j = 0; j < 16; j++) tmp[j] = (uint8_t)(flips[i + j] & 1);
+        __m128i pk = _mm_loadu_si128((const __m128i *)tmp);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_slli_epi16(pk, 7));
+        uint32_t px = (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(_mm_cvtsi32_si128((int)m), ones, 0));
+        __m128i bvec = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)px), shuf_b);
+        __m128i res  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(bvec, bit_lut), bit_lut), _mm_set1_epi8(1));
+        res = _mm_xor_si128(res, carry);
+        _mm_storeu_si128((__m128i *)(out + i), res);
+        carry = _mm_shuffle_epi8(res, _mm_set1_epi8(15));
+    }
+    uint8_t cur = out[i - 1];
+    for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
+#else
+    uint8_t cur = seed & 1;
+    for (int64_t i = 1; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
+#endif
+}
+
+/* Write int64 or scaled float64 column to caller output buffer (with bias-magic AVX2 & optional NT stream) */
+static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
+                             uint8_t scale, int out_is_f64, void *dst_base, uint8_t *dst_nulls_base,
+                             int64_t dst_offset, int use_nt) {
+    if (dst_nulls_base && nulls) memcpy(dst_nulls_base + dst_offset, nulls, (size_t)n);
+    else if (dst_nulls_base) memset(dst_nulls_base + dst_offset, 0, (size_t)n);
+    if (!dst_base || n <= 0) return;
+
+    if (!out_is_f64) {
+        int64_t *dst = (int64_t *)dst_base + dst_offset;
+#ifdef AURA_HAS_AVX2
+        if (use_nt && (((uintptr_t)dst & 31u) == 0)) {
+            int64_t i = 0;
+            for (; i + 4 <= n; i += 4)
+                _mm256_stream_si256((__m256i *)(dst + i), _mm256_loadu_si256((const __m256i *)(src + i)));
+            for (; i < n; i++) dst[i] = src[i];
+            _mm_sfence();
+            return;
+        }
+#endif
+        memcpy(dst, src, sizeof(int64_t) * (size_t)n);
+        return;
+    }
+
+    double *dst = (double *)dst_base + dst_offset;
+    if (scale == 255) {
+        /* Raw IEEE-754 bits stored in int64 */
+        memcpy(dst, src, sizeof(double) * (size_t)n);
+        if (nulls) for (int64_t i = 0; i < n; i++) if (nulls[i]) dst[i] = NAN;
+        return;
+    }
+
+    double p10     = (scale <= 22) ? P10D[scale] : pow(10.0, (double)scale);
+    double inv_p10 = 1.0 / p10;
+    int64_t i = 0;
+#ifdef AURA_HAS_AVX2
+    /* IEEE-754 bias-magic int52 -> double: valid for |x| < 2^51 */
+    const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
+    const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
+    const __m256d vinv    = _mm256_set1_pd(inv_p10);
+    const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
+    const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
+    int aligned_nt = use_nt && (((uintptr_t)dst & 31u) == 0) && !nulls;
+
+    for (; i + 4 <= n; i += 4) {
+        __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+        __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi64(vx, lim), _mm256_cmpgt_epi64(nlim, vx));
+        if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
+            __m256d vd = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx, magic_i)), magic_d);
+            vd = _mm256_mul_pd(vd, vinv);
+            if (aligned_nt) _mm256_stream_pd(dst + i, vd);
+            else _mm256_storeu_pd(dst + i, vd);
+        } else {
+            for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j] / p10;
+        }
+    }
+    if (aligned_nt) _mm_sfence();
+#endif
+    for (; i < n; i++) dst[i] = (double)src[i] / p10;
+    if (nulls) {
+        for (int64_t k = 0; k < n; k++) if (nulls[k]) dst[k] = NAN;
+    }
+}
+
+/* =========================================================================
+   8. Seeded Orderbook / Keyed State Engine (BookHT + 256-Tick TZCNT BBO)
+   ========================================================================= */
+
+#define MAX_STATE_COLS 8
+
+typedef struct {
+    int64_t  key;
+    uint8_t  group;
+    uint8_t  used;
+    uint16_t _pad;
+    uint32_t gen;
+    int64_t  curr[MAX_STATE_COLS];
+    int64_t  prev[MAX_STATE_COLS];
+} BookEnt;
+
+typedef struct {
+    BookEnt  *t;
+    uint64_t  cap;
+    uint64_t  mask;
+    uint32_t *slots;
+    int64_t   nslots;
+    int64_t   slotcap;
+    uint32_t  gen;
+    /* Live BBO + 256-tick occupancy bitmap for group 0 (bids, descending) & group 1 (asks, ascending) */
+    uint8_t   has_best[2];
+    int64_t   best_px[2];
+    uint64_t  bbo_bits[2][4];
+    int64_t   prev_lead_px[AURA_MAX_GROUPS];
+    uint8_t   has_lead_px[AURA_MAX_GROUPS];
+} BookHT;
+
+static inline uint64_t book_hash(uint8_t grp, int64_t key) {
+    return hmix64(((uint64_t)grp * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)key);
+}
+
+static int bht_init(BookHT *b, int64_t est_keys) {
+    uint64_t cap = 1024;
+    while (cap < (uint64_t)est_keys * 2 + 64) cap <<= 1;
+    if (b->cap < cap) {
+        free(b->t);
+        b->t = (BookEnt *)calloc((size_t)cap, sizeof(BookEnt));
+        if (!b->t) { b->cap = 0; return -1; }
+        b->cap = cap;
+    }
+    int64_t scap = (int64_t)cap;
+    if (b->slotcap < scap) {
+        free(b->slots);
+        b->slots = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)scap);
+        if (!b->slots) { b->slotcap = 0; return -1; }
+        b->slotcap = scap;
+    }
+    b->mask = b->cap - 1;
+    b->nslots = 0;
+    b->gen = 1;
+    memset(b->has_best, 0, sizeof(b->has_best));
+    memset(b->best_px, 0, sizeof(b->best_px));
+    memset(b->bbo_bits, 0, sizeof(b->bbo_bits));
+    memset(b->prev_lead_px, 0, sizeof(b->prev_lead_px));
+    memset(b->has_lead_px, 0, sizeof(b->has_lead_px));
+    return 0;
+}
+
+static void bht_reset(BookHT *b) {
+    for (int64_t i = 0; i < b->nslots; i++) {
+        b->t[b->slots[i]].used = 0;
+    }
+    b->nslots = 0;
+    b->gen = 1;
+    memset(b->has_best, 0, sizeof(b->has_best));
+    memset(b->best_px, 0, sizeof(b->best_px));
+    memset(b->bbo_bits, 0, sizeof(b->bbo_bits));
+    memset(b->prev_lead_px, 0, sizeof(b->prev_lead_px));
+    memset(b->has_lead_px, 0, sizeof(b->has_lead_px));
+}
+
+static void bht_free(BookHT *b) {
+    free(b->t);
+    free(b->slots);
+    memset(b, 0, sizeof(*b));
+}
+
+static int bht_grow(BookHT *b) {
+    uint64_t ncap = b->cap * 2;
+    BookEnt *nt = (BookEnt *)calloc((size_t)ncap, sizeof(BookEnt));
+    uint32_t *ns = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)ncap);
+    if (!nt || !ns) { free(nt); free(ns); return -1; }
+    uint64_t nmask = ncap - 1;
+    int64_t cnt = 0;
+    for (int64_t i = 0; i < b->nslots; i++) {
+        BookEnt old = b->t[b->slots[i]];
+        if (!old.used) continue;
+        /* Drop dead wiped entries with prev==0 during grow to keep table tiny! */
+        uint64_t idx = book_hash(old.group, old.key) & nmask;
+        while (nt[idx].used) idx = (idx + 1) & nmask;
+        nt[idx] = old;
+        ns[cnt++] = (uint32_t)idx;
+    }
+    free(b->t);
+    free(b->slots);
+    b->t = nt; b->slots = ns;
+    b->cap = ncap; b->slotcap = (int64_t)ncap;
+    b->mask = nmask; b->nslots = cnt;
+    return 0;
+}
+
+static inline BookEnt *bht_find(const BookHT *b, uint8_t grp, int64_t key) {
+    uint64_t idx = book_hash(grp, key) & b->mask;
+    for (;;) {
+        BookEnt *e = &b->t[idx];
+        if (!e->used) return NULL;
+        if (e->group == grp && e->key == key) return e;
+        idx = (idx + 1) & b->mask;
+    }
+}
+
+static inline BookEnt *bht_get_or_insert(BookHT *b, uint8_t grp, int64_t key) {
+    if ((uint64_t)(b->nslots + 1) * 2 >= b->cap) {
+        if (bht_grow(b) < 0) return NULL;
+    }
+    uint64_t idx = book_hash(grp, key) & b->mask;
+    for (;;) {
+        BookEnt *e = &b->t[idx];
+        if (!e->used) {
+            memset(e, 0, sizeof(*e));
+            e->key = key;
+            e->group = grp;
+            e->used = 1;
+            b->slots[b->nslots++] = (uint32_t)idx;
+            return e;
+        }
+        if (e->group == grp && e->key == key) return e;
+        idx = (idx + 1) & b->mask;
+    }
+}
+
+/* Shift 256-bit mask left by sh (1..255): bit d moves to d + sh */
+static inline void bbo_shl256(uint64_t m[4], int sh) {
+    int w = sh >> 6, b = sh & 63;
+    uint64_t out[4] = {0, 0, 0, 0};
+    for (int i = 3; i >= w; i--) {
+        out[i] = m[i - w] << b;
+        if (b && i - w > 0) out[i] |= m[i - w - 1] >> (64 - b);
+    }
+    memcpy(m, out, 32);
+}
+
+/* Shift 256-bit mask right by sh (1..255): bit d + sh moves to d */
+static inline void bbo_shr256(uint64_t m[4], int sh) {
+    int w = sh >> 6, b = sh & 63;
+    uint64_t out[4] = {0, 0, 0, 0};
+    for (int i = 0; i + w < 4; i++) {
+        out[i] = m[i + w] >> b;
+        if (b && i + w + 1 < 4) out[i] |= m[i + w + 1] << (64 - b);
+    }
+    memcpy(m, out, 32);
+}
+
+/* Exact full rebuild of side g's BBO & 256-tick bitset from active BookHT slots (used on snapshots or >255-tick air pockets) */
+static void bht_rebuild_side_bbo(BookHT *b, int g) {
+    int found = 0;
+    int64_t best = 0;
+    for (int64_t i = 0; i < b->nslots; i++) {
+        const BookEnt *e = &b->t[b->slots[i]];
+        if (!e->used || e->group != (uint8_t)g || e->curr[0] <= 0) continue;
+        if (!found || (g == 0 ? e->key > best : e->key < best)) {
+            best = e->key;
+            found = 1;
+        }
+    }
+    b->has_best[g] = (uint8_t)found;
+    b->best_px[g]  = best;
+    memset(b->bbo_bits[g], 0, 32);
+    if (!found) return;
+    for (int64_t i = 0; i < b->nslots; i++) {
+        const BookEnt *e = &b->t[b->slots[i]];
+        if (!e->used || e->group != (uint8_t)g || e->curr[0] <= 0) continue;
+        int64_t d = (g == 0) ? (best - e->key) : (e->key - best);
+        if (d >= 0 && d < 256) b->bbo_bits[g][d >> 6] |= 1ULL << (d & 63);
+    }
+}
+
+/* Incremental O(1) TZCNT BBO update after setting primary resting size `new_qty` at `(g, px)` */
+static inline void bht_update_bbo(BookHT *b, int g, int64_t px, int64_t new_qty) {
+    if (g < 0 || g > 1) return;
+    if (new_qty > 0) {
+        if (!b->has_best[g]) {
+            b->has_best[g] = 1;
+            b->best_px[g]  = px;
+            memset(b->bbo_bits[g], 0, 32);
+            b->bbo_bits[g][0] = 1ULL;
+            return;
+        }
+        int64_t d = (g == 0) ? (b->best_px[g] - px) : (px - b->best_px[g]);
+        if (d < 0) {
+            /* Price improves BBO by -d ticks! */
+            int64_t imp = -d;
+            b->best_px[g] = px;
+            if (imp < 256) {
+                bbo_shl256(b->bbo_bits[g], (int)imp);
+                b->bbo_bits[g][0] |= 1ULL;
+            } else {
+                bht_rebuild_side_bbo(b, g);
+            }
+        } else if (d < 256) {
+            b->bbo_bits[g][d >> 6] |= 1ULL << (d & 63);
+        }
+    } else if (b->has_best[g]) {
+        int64_t d = (g == 0) ? (b->best_px[g] - px) : (px - b->best_px[g]);
+        if (d >= 0 && d < 256) {
+            b->bbo_bits[g][d >> 6] &= ~(1ULL << (d & 63));
+            if (d == 0) {
+                /* Top-of-book wiped! Find next resting level via TZCNT in 1 cycle! */
+                int next_d = -1;
+                for (int w = 0; w < 4; w++) {
+                    if (b->bbo_bits[g][w]) {
+                        next_d = (w << 6) + __builtin_ctzll(b->bbo_bits[g][w]);
+                        break;
+                    }
+                }
+                if (next_d > 0) {
+                    int64_t new_best = (g == 0) ? (b->best_px[g] - next_d) : (b->best_px[g] + next_d);
+                    bbo_shr256(b->bbo_bits[g], next_d);
+                    b->best_px[g] = new_best;
+                    /* Populate newly exposed tail ticks [256 - next_d .. 255] via direct BookHT probes */
+                    for (int k = 256 - next_d; k < 256; k++) {
+                        int64_t probe_px = (g == 0) ? (new_best - k) : (new_best + k);
+                        BookEnt *pe = bht_find(b, (uint8_t)g, probe_px);
+                        if (pe && pe->curr[0] > 0) b->bbo_bits[g][k >> 6] |= 1ULL << (k & 63);
+                    }
+                } else {
+                    bht_rebuild_side_bbo(b, g);
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    int64_t key;
+    int64_t vals[MAX_STATE_COLS];
+} SeedItem;
+
+static int cmp_seed_key(const void *a, const void *b) {
+    int64_t x = ((const SeedItem *)a)->key, y = ((const SeedItem *)b)->key;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* Write active resting BookHT snapshot seed at start of a block */
+static int bht_write_seed(BufW *w, const BookHT *b, int n_groups, int n_state_cols, int profile) {
+    for (int g = 0; g < n_groups; g++) {
+        int64_t cnt = 0;
+        for (int64_t i = 0; i < b->nslots; i++) {
+            const BookEnt *e = &b->t[b->slots[i]];
+            if (e->used && e->group == (uint8_t)g && e->curr[0] > 0) cnt++;
+        }
+        bw_uv(w, (uint64_t)cnt);
+        if (cnt == 0) continue;
+        SeedItem *items = (SeedItem *)malloc(sizeof(SeedItem) * (size_t)cnt);
+        int64_t  *col   = (int64_t *)malloc(sizeof(int64_t) * (size_t)cnt);
+        if (!items || !col) { free(items); free(col); return -1; }
+        int64_t k = 0;
+        for (int64_t i = 0; i < b->nslots; i++) {
+            const BookEnt *e = &b->t[b->slots[i]];
+            if (e->used && e->group == (uint8_t)g && e->curr[0] > 0) {
+                items[k].key = e->key;
+                for (int sc = 0; sc < n_state_cols; sc++) items[k].vals[sc] = e->curr[sc];
+                k++;
+            }
+        }
+        qsort(items, (size_t)cnt, sizeof(SeedItem), cmp_seed_key);
+        /* Keys stored as first key + monotonic gaps (lane-coded!) */
+        bw_sv(w, items[0].key);
+        for (int64_t j = 0; j + 1 < cnt; j++) col[j] = items[j + 1].key - items[j].key - 1;
+        if (enc_lane_int(w, col, NULL, 0, NULL, 1, cnt - 1, 0, profile) < 0) {
+            free(items); free(col); return -1;
+        }
+        for (int sc = 0; sc < n_state_cols; sc++) {
+            for (int64_t j = 0; j < cnt; j++) col[j] = items[j].vals[sc];
+            if (enc_lane_int(w, col, NULL, 0, NULL, 1, cnt, 1, profile) < 0) {
+                free(items); free(col); return -1;
+            }
+        }
+        free(items);
+        free(col);
+    }
+    return w->err ? -1 : 0;
+}
+
+/* Read block-start BookHT snapshot seed and populate BookHT + BBO bitsets */
+static int bht_read_seed(BufR *r, BookHT *b, int n_groups, int n_state_cols, int skip_only) {
+    if (!skip_only) bht_reset(b);
+    for (int g = 0; g < n_groups; g++) {
+        uint64_t cnt = br_uv(r);
+        if (r->err || cnt > (1ULL << 24)) return -1;
+        if (cnt == 0) continue;
+        int64_t k0 = br_sv(r);
+        if (r->err) return -1;
+        if (skip_only) {
+            if (skip_lane(r) < 0) return -1;
+            for (int sc = 0; sc < n_state_cols; sc++) if (skip_lane(r) < 0) return -1;
+            continue;
+        }
+        int64_t *keys = (int64_t *)malloc(sizeof(int64_t) * (size_t)cnt);
+        int64_t *vals = (int64_t *)malloc(sizeof(int64_t) * (size_t)cnt * (size_t)n_state_cols);
+        if (!keys || !vals) { free(keys); free(vals); return -1; }
+        keys[0] = k0;
+        if (cnt > 1) {
+            if (dec_lane_int(r, keys + 1, NULL, 0, NULL, 1, (int64_t)cnt - 1, NULL) < 0) {
+                free(keys); free(vals); return -1;
+            }
+            for (uint64_t j = 1; j < cnt; j++) keys[j] = wadd(keys[j - 1], wadd(keys[j], 1));
+        } else {
+            if (skip_lane(r) < 0) { free(keys); free(vals); return -1; }
+        }
+        for (int sc = 0; sc < n_state_cols; sc++) {
+            if (dec_lane_int(r, vals + (size_t)sc * cnt, NULL, 0, NULL, 1, (int64_t)cnt, NULL) < 0) {
+                free(keys); free(vals); return -1;
+            }
+        }
+        for (uint64_t j = 0; j < cnt; j++) {
+            BookEnt *e = bht_get_or_insert(b, (uint8_t)g, keys[j]);
+            if (!e) { free(keys); free(vals); return -1; }
+            for (int sc = 0; sc < n_state_cols; sc++) {
+                e->curr[sc] = vals[(size_t)sc * cnt + j];
+                e->prev[sc] = 0;
+            }
+        }
+        if (g < 2) bht_rebuild_side_bbo(b, g);
+        free(keys);
+        free(vals);
+    }
+    return 0;
+}
+
+/* Extract top `depth` resting (px, qty) pairs for side `g` (0=bid, 1=ask) using TZCNT on bbo_bits first! */
+static void bht_extract_top_k(const BookHT *b, int g, int depth, int64_t *out_px, int64_t *out_qty) {
+    int got = 0;
+    if (b->has_best[g]) {
+        for (int w = 0; w < 4 && got < depth; w++) {
+            uint64_t m = b->bbo_bits[g][w];
+            while (m && got < depth) {
+                int bit = __builtin_ctzll(m);
+                int d = (w << 6) + bit;
+                int64_t px = (g == 0) ? (b->best_px[g] - d) : (b->best_px[g] + d);
+                BookEnt *e = bht_find(b, (uint8_t)g, px);
+                if (e && e->curr[0] > 0) {
+                    out_px[got]  = px;
+                    out_qty[got] = e->curr[0];
+                    got++;
+                }
+                m &= m - 1;
+            }
+        }
+        /* Rare fallback if top-K extends beyond 256 ticks from best_px */
+        if (got < depth) {
+            int64_t bound_px = (g == 0) ? (b->best_px[g] - 256) : (b->best_px[g] + 256);
+            while (got < depth) {
+                int found = 0;
+                int64_t best = 0, bqty = 0;
+                for (int64_t i = 0; i < b->nslots; i++) {
+                    const BookEnt *e = &b->t[b->slots[i]];
+                    if (!e->used || e->group != (uint8_t)g || e->curr[0] <= 0) continue;
+                    if (g == 0 ? (e->key > bound_px) : (e->key < bound_px)) continue;
+                    if (!found || (g == 0 ? e->key > best : e->key < best)) {
+                        best = e->key; bqty = e->curr[0]; found = 1;
+                    }
+                }
+                if (!found) break;
+                out_px[got] = best; out_qty[got] = bqty; got++;
+                bound_px = (g == 0) ? (best - 1) : (best + 1);
+            }
+        }
+    }
+    for (; got < depth; got++) {
+        out_px[got]  = INT64_MIN;
+        out_qty[got] = 0;
+    }
+}
+
+/* =========================================================================
+   9. Schema Initialization, DAG Dependency Mask & <0.3ms AUTO Discovery
+   ========================================================================= */
+
+void aura_schema_init(AuraSchema *s) {
+    memset(s, 0, sizeof(*s));
+    s->block_target = AURA_DEFAULT_BLOCK;
+    s->ts_slot      = -1;
+    s->profile      = AURA_PROFILE_DEFAULT;
+}
+
+int aura_schema_add_slot(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
+                         uint8_t scale, uint8_t slot_flags, uint8_t pred_op,
+                         uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_slot) {
+    if (!s || !name || s->num_slots >= AURA_MAX_SLOTS) return AURA_ERR_SCHEMA;
+    size_t nlen = strlen(name);
+    if (nlen == 0 || nlen >= AURA_MAX_NAME) return AURA_ERR_SCHEMA;
+    int idx = (int)s->num_slots++;
+    AuraSlot *sl = &s->slots[idx];
+    memset(sl, 0, sizeof(*sl));
+    memcpy(sl->name, name, nlen + 1);
+    sl->phys_kind  = phys_kind;
+    sl->axis       = axis;
+    sl->scale      = scale;
+    sl->slot_flags = slot_flags;
+    sl->pred_op    = pred_op;
+    sl->ref_a      = ref_a;
+    sl->ref_b      = ref_b;
+    sl->ctx_mode   = ctx_mode;
+    sl->ctx_slot   = ctx_slot;
+    sl->cond_slot  = 0xFF;
+    return idx;
+}
+
+static int validate_schema(const AuraSchema *s) {
+    if (!s || s->num_slots == 0 || s->num_slots > AURA_MAX_SLOTS) return AURA_ERR_SCHEMA;
+    if (s->num_groups > AURA_MAX_GROUPS) return AURA_ERR_SCHEMA;
+    int has_child = 0;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        if (sl->phys_kind > AURA_KIND_STR) return AURA_ERR_SCHEMA;
+        if (sl->axis > 1) return AURA_ERR_SCHEMA;
+        if (sl->axis == 1) has_child = 1;
+        if (sl->scale > 18 && sl->scale != 255) return AURA_ERR_SCHEMA;
+        if (sl->pred_op > AURA_OP_STATE && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
+        if (sl->ref_a != 0xFF && sl->ref_a >= i) return AURA_ERR_SCHEMA;
+        if (sl->ref_b != 0xFF && sl->ref_b >= i) return AURA_ERR_SCHEMA;
+        if (sl->ctx_slot != 0xFF && sl->ctx_slot >= i) return AURA_ERR_SCHEMA;
+        if (sl->cond_slot != 0xFF && sl->cond_slot >= i) return AURA_ERR_SCHEMA;
+    }
+    if (has_child && s->num_groups == 0) return AURA_ERR_SCHEMA;
+    return AURA_OK;
+}
+
+static void compute_deps_masks(const AuraSchema *s, uint64_t deps[AURA_MAX_SLOTS]) {
+    int ladder_slot = -1, primary_state_slot = -1, snap_slot = -1;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        if (sl->pred_op == AURA_OP_LADDER && ladder_slot < 0) ladder_slot = (int)i;
+        if (sl->pred_op == AURA_OP_STATE && primary_state_slot < 0) primary_state_slot = (int)i;
+        if (sl->slot_flags & AURA_SF_SNAP_CLEAR) snap_slot = (int)i;
+    }
+
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        uint64_t m = 1ULL << i;
+        if (sl->ref_a != 0xFF && sl->ref_a < i) m |= deps[sl->ref_a];
+        if (sl->ref_b != 0xFF && sl->ref_b < i) m |= deps[sl->ref_b];
+        if (sl->ctx_slot != 0xFF && sl->ctx_slot < i) m |= deps[sl->ctx_slot];
+        if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot != 0xFF && sl->cond_slot < i)
+            m |= deps[sl->cond_slot];
+        if (sl->pred_op == AURA_OP_LADDER && snap_slot >= 0 && (uint32_t)snap_slot < i)
+            m |= deps[snap_slot];
+        if (sl->pred_op == AURA_OP_STATE) {
+            if (ladder_slot >= 0 && (uint32_t)ladder_slot < i) m |= deps[ladder_slot];
+            if (snap_slot >= 0 && (uint32_t)snap_slot < i) m |= deps[snap_slot];
+        }
+        deps[i] = m;
+    }
+    /* If OP_LADDER uses live BBO from primary_state_slot, couple their deps_masks symmetrically */
+    if (ladder_slot >= 0 && primary_state_slot >= 0 && s->key_mode == AURA_KEY_GROUP_PRICE) {
+        uint64_t joint = deps[ladder_slot] | deps[primary_state_slot];
+        deps[ladder_slot] = joint;
+        deps[primary_state_slot] = joint;
+        /* Propagate transitively to any later slot depending on either */
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (deps[i] & ((1ULL << ladder_slot) | (1ULL << primary_state_slot)))
+                deps[i] |= joint;
+        }
+    }
+}
+
+/* Deterministic integer product prediction: round(a * b / 10^shift), or 0 on overflow */
+static inline int64_t eval_product_pred(int64_t a, int64_t b, int shift) {
+    __int128 prod = (__int128)a * (__int128)b;
+    if (shift > 0) {
+        if (shift > 19) return 0;
+        __int128 div = (__int128)P10U[shift];
+        __int128 half = div / 2;
+        prod = (prod >= 0) ? ((prod + half) / div) : ((prod - half) / div);
+    } else if (shift < 0) {
+        int up = -shift;
+        if (up > 19) return 0;
+        if (__builtin_mul_overflow(prod, (__int128)P10U[up], &prod)) return 0;
+    }
+    if (prod < (__int128)(INT64_MIN / 2) || prod > (__int128)(INT64_MAX / 2)) return 0;
+    return (int64_t)prod;
+}
+
+static int ctx_count_for_mode(uint8_t ctx_mode) {
+    switch (ctx_mode) {
+        case AURA_CTX_ZERO2:       return 2;
+        case AURA_CTX_DT6:         return 6;
+        case AURA_CTX_DT_FLIP4:    return 4;
+        case AURA_CTX_SIGN3:       return 3;
+        case AURA_CTX_DEPTH8:      return 8;
+        case AURA_CTX_PRICE_PATH5: return 5;
+        default:                   return 1;
+    }
+}
+
+/* Convert input column slice to int64 ticks for sample/block processing */
+static void extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t offset, int64_t n, int64_t *out) {
+    if (!in || !in->data || n <= 0) { memset(out, 0, sizeof(int64_t) * (size_t)(n > 0 ? n : 0)); return; }
+    if (sl->phys_kind == AURA_KIND_BOOL) {
+        const uint8_t *b = (const uint8_t *)in->data + offset;
+        for (int64_t i = 0; i < n; i++) out[i] = b[i] ? 1 : 0;
+        return;
+    }
+    if (sl->phys_kind == AURA_KIND_STR) {
+        const int32_t *s = (const int32_t *)in->data + offset;
+        for (int64_t i = 0; i < n; i++) out[i] = s[i];
+        return;
+    }
+    if (in->input_is_f64) {
+        const double *d = (const double *)in->data + offset;
+        if (sl->scale == 255) {
+            memcpy(out, d, sizeof(int64_t) * (size_t)n);
+        } else {
+            double mul = (sl->scale <= 22) ? P10D[sl->scale] : pow(10.0, (double)sl->scale);
+            for (int64_t i = 0; i < n; i++) out[i] = isnan(d[i]) ? 0 : llround(d[i] * mul);
+        }
+    } else {
+        memcpy(out, (const int64_t *)in->data + offset, sizeof(int64_t) * (size_t)n);
+    }
+}
+
+/* Score order-0 bit cost (entropy + escape bits) of residual array r[0..n) in <20 us! */
+static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
+    if (n <= 0) return 0.0;
+    hht_clear(ht);
+    int64_t raw_bits = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t u = zz(r[i]);
+        HistEnt *e = hht_insert(ht, u);
+        e->cnt++;
+    }
+    double hsum = 0.0;
+    for (int64_t k = 0; k < ht->nslots; k++) {
+        HistEnt *e = &ht->t[ht->slots[k]];
+        double c = (double)e->cnt;
+        hsum += c * log2(c);
+        if (e->cnt <= 2) {
+            int bl = bitlen64(e->key);
+            raw_bits += (int64_t)(bl > 2 ? bl - 2 : 0) * e->cnt;
+        }
+    }
+    return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)(ht->nslots < 64 ? ht->nslots : 64);
+}
+
+/* Infer semantic domain from column name when unit_domain == 0 */
+static uint8_t infer_domain(const AuraSlot *sl) {
+    if (sl->unit_domain) return sl->unit_domain;
+    if (sl->phys_kind == AURA_KIND_BOOL || sl->phys_kind == AURA_KIND_BYTES16 || sl->phys_kind == AURA_KIND_STR)
+        return 0;
+    char low[AURA_MAX_NAME];
+    size_t n = strlen(sl->name);
+    for (size_t i = 0; i <= n; i++) low[i] = (sl->name[i] >= 'A' && sl->name[i] <= 'Z') ? (char)(sl->name[i] + 32) : sl->name[i];
+    if (strstr(low, "ts") || strstr(low, "time")) return 1;
+    if (strstr(low, "px") || strstr(low, "price") || !strcmp(low, "open") || !strcmp(low, "high") ||
+        !strcmp(low, "low") || !strcmp(low, "close") || strstr(low, "bid") || strstr(low, "ask")) {
+        if (strstr(low, "sz") || strstr(low, "qty") || strstr(low, "vol") || strstr(low, "size")) return 3;
+        return 2;
+    }
+    if (strstr(low, "qty") || strstr(low, "size") || strstr(low, "vol") || strstr(low, "quote") || strstr(low, "notional") || strstr(low, "turnover"))
+        return 3;
+    if (strstr(low, "seq") || strstr(low, "id") || strstr(low, "idx")) return 4;
+    if (strstr(low, "cnt") || strstr(low, "count") || strstr(low, "trades")) return 5;
+    return 0;
+}
+
+int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
+                   const int64_t *const *group_counts, const AuraColIn *cols) {
+    if (!s || !cols) return AURA_ERR_ARGS;
+    int64_t mp = parent_rows < 4096 ? parent_rows : 4096;
+    int64_t mc = 0;
+    if (s->num_groups > 0 && group_counts) {
+        for (int64_t m = 0; m < mp; m++)
+            for (int g = 0; g < s->num_groups; g++) mc += group_counts[g][m];
+        if (mc > child_rows) mc = child_rows;
+    } else {
+        mc = child_rows < 8192 ? child_rows : 8192;
+    }
+
+    int64_t max_n = (mp > mc ? mp : mc) + 8;
+    int64_t *sample[AURA_MAX_SLOTS] = {0};
+    int64_t *cand_r = (int64_t *)malloc(sizeof(int64_t) * (size_t)max_n);
+    HistHT   ht     = {0};
+    uint8_t  dom[AURA_MAX_SLOTS];
+    if (!cand_r || hht_reserve(&ht, max_n) < 0) { free(cand_r); hht_free(&ht); return AURA_ERR_NOMEM; }
+
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        AuraSlot *sl = &s->slots[i];
+        dom[i] = infer_domain(sl);
+        if (s->ts_slot < 0 && sl->axis == 0 && dom[i] == 1 &&
+            (sl->phys_kind == AURA_KIND_INT64 || sl->phys_kind == AURA_KIND_FLOAT64))
+            s->ts_slot = (int8_t)i;
+        int64_t n = (sl->axis == 0) ? mp : mc;
+        if (sl->phys_kind != AURA_KIND_BYTES16 && n > 0) {
+            sample[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+            if (!sample[i]) {
+                for (uint32_t k = 0; k < i; k++) free(sample[k]);
+                free(cand_r); hht_free(&ht); return AURA_ERR_NOMEM;
+            }
+            extract_col_i64(sl, &cols[i], 0, n, sample[i]);
+        }
+    }
+
+    /* Detect primary bool/side slot and timestamp slot on Axis 0 for context hints */
+    int ts_idx = s->ts_slot;
+    int side_idx = -1;
+    int child_px_idx = -1;
+    int primary_child_qty = -1;
+
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        AuraSlot *sl = &s->slots[i];
+        if (sl->axis == 0 && sl->phys_kind == AURA_KIND_BOOL && side_idx < 0) side_idx = (int)i;
+
+        int64_t n = (sl->axis == 0) ? mp : mc;
+        if (sl->phys_kind == AURA_KIND_BYTES16) {
+            sl->pred_op = AURA_OP_RAW;
+            sl->ctx_mode = AURA_CTX_NONE;
+            continue;
+        }
+        if (n < 4) {
+            if (sl->pred_op == AURA_OP_AUTO) sl->pred_op = (sl->phys_kind == AURA_KIND_BOOL) ? AURA_OP_FLIP : AURA_OP_RAW;
+            if (sl->ctx_mode == AURA_CTX_AUTO) sl->ctx_mode = AURA_CTX_NONE;
+            continue;
+        }
+
+        if (sl->pred_op != AURA_OP_AUTO) {
+            if (sl->axis == 1 && sl->pred_op == AURA_OP_LADDER && child_px_idx < 0) child_px_idx = (int)i;
+            if (sl->axis == 1 && sl->pred_op == AURA_OP_STATE && primary_child_qty < 0) primary_child_qty = (int)i;
+            if (sl->ctx_mode == AURA_CTX_AUTO) sl->ctx_mode = AURA_CTX_NONE;
+            continue;
+        }
+
+        const int64_t *x = sample[i];
+
+        /* Boolean slots: test RAW vs FLIP (nullable BOOL uses RAW for in-band CF_SENTINEL) */
+        if (sl->phys_kind == AURA_KIND_BOOL) {
+            if (sl->slot_flags & AURA_SF_NULLABLE) {
+                sl->pred_op = AURA_OP_RAW;
+                if (sl->ctx_mode == AURA_CTX_AUTO) sl->ctx_mode = AURA_CTX_NONE;
+                continue;
+            }
+            double c_raw = score_residuals(&ht, x, n);
+            for (int64_t k = 1; k < n; k++) cand_r[k - 1] = (x[k] != 0) ^ (x[k - 1] != 0);
+            double c_flip = score_residuals(&ht, cand_r, n - 1);
+            sl->pred_op = (c_flip <= c_raw * 1.02) ? AURA_OP_FLIP : AURA_OP_RAW;
+            if (sl->ctx_mode == AURA_CTX_AUTO) {
+                if (sl->pred_op == AURA_OP_FLIP && ts_idx >= 0 && ts_idx < (int)i && sl->axis == 0) {
+                    sl->ctx_mode = AURA_CTX_DT6;
+                    sl->ctx_slot = (uint8_t)ts_idx;
+                } else {
+                    sl->ctx_mode = AURA_CTX_NONE;
+                }
+            }
+            continue;
+        }
+
+        /* Axis 1 (Child) discovery: LADDER on price, STATE / OMIT_WHEN_ZERO / DIFF on quantities & counts */
+        if (sl->axis == 1) {
+            if (dom[i] == 2 && child_px_idx < 0 && s->num_groups > 0 && group_counts) {
+                sl->pred_op  = AURA_OP_LADDER;
+                sl->ctx_mode = AURA_CTX_DEPTH8;
+                child_px_idx = (int)i;
+                if (s->key_mode == AURA_KEY_NONE) s->key_mode = AURA_KEY_GROUP_PRICE;
+                continue;
+            }
+            if (child_px_idx >= 0 && (dom[i] == 3 || dom[i] == 5)) {
+                /* Check if secondary column is 0 whenever primary_child_qty == 0! */
+                if (primary_child_qty >= 0) {
+                    const int64_t *pq = sample[primary_child_qty];
+                    int omit_ok = 1, ge_pq = 1, shift_ok = 1;
+                    int64_t nz_pq = 0, eq_pq = 0;
+                    for (int64_t k = 0; k < n; k++) {
+                        if (pq[k] == 0) { if (x[k] != 0) omit_ok = 0; }
+                        else {
+                            nz_pq++;
+                            if (x[k] < pq[k]) ge_pq = 0;
+                            if (x[k] == pq[k]) eq_pq++;
+                            if (x[k] < 1) shift_ok = 0;
+                        }
+                    }
+                    /* Secondary total >= regular (e.g. x - pq == 0 most of the time!) */
+                    if (sl->scale == s->slots[primary_child_qty].scale && ge_pq && nz_pq > 0 && eq_pq * 2 >= nz_pq) {
+                        sl->pred_op = AURA_OP_DIFF;
+                        sl->ref_a   = (uint8_t)primary_child_qty;
+                        if (omit_ok) {
+                            sl->slot_flags |= AURA_SF_OMIT_WHEN_ZERO;
+                            sl->cond_slot   = (uint8_t)primary_child_qty;
+                        }
+                        sl->ctx_mode = AURA_CTX_NONE;
+                        continue;
+                    }
+                    if (omit_ok && nz_pq < n) {
+                        sl->slot_flags |= AURA_SF_OMIT_WHEN_ZERO;
+                        sl->cond_slot   = (uint8_t)primary_child_qty;
+                        if (dom[i] == 5 && shift_ok) sl->slot_flags |= AURA_SF_SHIFT_M1;
+                        sl->pred_op  = AURA_OP_RAW;
+                        sl->ctx_mode = AURA_CTX_NONE;
+                        continue;
+                    }
+                }
+                if (dom[i] == 3 && primary_child_qty < 0) {
+                    sl->pred_op  = AURA_OP_STATE;
+                    sl->ref_a    = (uint8_t)child_px_idx;
+                    sl->ctx_mode = AURA_CTX_DEPTH8;
+                    primary_child_qty = (int)i;
+                    if (s->key_mode == AURA_KEY_NONE) s->key_mode = AURA_KEY_GROUP_PRICE;
+                    continue;
+                }
+            }
+        }
+
+        /* Axis 0 (or generic numeric) candidate scoring via HistHT + xlog2 */
+        int is_nullable = (sl->slot_flags & AURA_SF_NULLABLE) != 0;
+        double best_score = score_residuals(&ht, x, n);
+        uint8_t best_op = AURA_OP_RAW, best_a = 0xFF, best_b = 0xFF;
+        uint8_t best_cm = AURA_CTX_NONE, best_cs = 0xFF;
+
+        /* Test STEP, GRID, SIGNED_STEP only on non-nullable slots (null sentinels live in-band on RAW/DIFF) */
+        double sc_step = best_score;
+        if (!is_nullable) {
+            for (int64_t k = 1; k < n; k++) cand_r[k - 1] = wdiff(x[k], x[k - 1]);
+            sc_step = score_residuals(&ht, cand_r, n - 1);
+            if (sc_step < best_score * 0.97) {
+                best_score = sc_step;
+                best_op = AURA_OP_STEP;
+            }
+
+            /* Test GRID (second difference: fixed-interval candle/funding timestamps!) */
+            if (n >= 8 && (dom[i] == 1 || dom[i] == 4 || dom[i] == 0)) {
+                for (int64_t k = 2; k < n; k++) cand_r[k - 2] = wdiff(wdiff(x[k], x[k - 1]), wdiff(x[k - 1], x[k - 2]));
+                double sc_grid = score_residuals(&ht, cand_r, n - 2);
+                if (sc_grid < best_score * 0.90) {
+                    best_score = sc_grid;
+                    best_op = AURA_OP_GRID;
+                }
+            }
+
+            /* Test SIGNED_STEP against earlier BOOL slot */
+            if (side_idx >= 0 && side_idx < (int)i && !(s->slots[side_idx].slot_flags & AURA_SF_NULLABLE) &&
+                sl->axis == 0 && (dom[i] == 2 || dom[i] == 0)) {
+                const int64_t *sd = sample[side_idx];
+                for (int64_t k = 1; k < n; k++) {
+                    int64_t d = wdiff(x[k], x[k - 1]);
+                    cand_r[k - 1] = sd[k] ? -d : d;
+                }
+                double sc_ss = score_residuals(&ht, cand_r, n - 1);
+                if (sc_ss <= sc_step * 1.005 && sc_ss < best_score * 1.01 && best_op == AURA_OP_STEP) {
+                    best_score = sc_ss * 0.98;
+                    best_op = AURA_OP_SIGNED_STEP;
+                    best_a  = (uint8_t)side_idx;
+                    if (ts_idx >= 0 && ts_idx < (int)i) {
+                        best_cm = AURA_CTX_DT_FLIP4;
+                        best_cs = (uint8_t)ts_idx;
+                    }
+                }
+            }
+        }
+
+        /* Test compatible earlier non-nullable columns on the same axis & scale/domain */
+        int compat_slots[8], ncompat = 0;
+        for (uint32_t a = 0; a < i; a++) {
+            const AuraSlot *sa = &s->slots[a];
+            if (sa->axis != sl->axis || !sample[a] || (sa->slot_flags & AURA_SF_NULLABLE)) continue;
+            if (sa->phys_kind != AURA_KIND_INT64 && sa->phys_kind != AURA_KIND_FLOAT64) continue;
+            if (sa->scale != sl->scale) continue;
+            if (dom[i] != 0 && dom[a] != 0 && dom[i] != dom[a]) continue;
+            if (!is_nullable && ncompat < 8) compat_slots[ncompat++] = (int)a;
+
+            const int64_t *va = sample[a];
+            for (int64_t k = 0; k < n; k++) cand_r[k] = wdiff(x[k], va[k]);
+            double sc_diff = score_residuals(&ht, cand_r, n);
+            if (sc_diff < best_score * 0.95) {
+                best_score = sc_diff; best_op = AURA_OP_DIFF; best_a = (uint8_t)a; best_b = 0xFF;
+                best_cm = AURA_CTX_NONE; best_cs = 0xFF;
+            }
+
+            if (!is_nullable) {
+                for (int64_t k = 1; k < n; k++) cand_r[k - 1] = wdiff(x[k], va[k - 1]);
+                double sc_dp = score_residuals(&ht, cand_r, n - 1);
+                if (sc_dp < best_score * 0.95) {
+                    best_score = sc_dp; best_op = AURA_OP_DIFF_PREV; best_a = (uint8_t)a; best_b = 0xFF;
+                    best_cm = AURA_CTX_NONE; best_cs = 0xFF;
+                }
+            }
+        }
+
+        /* Test CLAMP_HI and CLAMP_LO across pairs of compatible columns (discovers OHLCV wicks automatically!) */
+        for (int p1 = 0; p1 < ncompat; p1++) {
+            for (int p2 = p1 + 1; p2 < ncompat; p2++) {
+                int a = compat_slots[p1], b = compat_slots[p2];
+                const int64_t *va = sample[a], *vb = sample[b];
+                for (int64_t k = 0; k < n; k++) {
+                    int64_t hi = va[k] > vb[k] ? va[k] : vb[k];
+                    cand_r[k] = wdiff(x[k], hi);
+                }
+                double sc_hi = score_residuals(&ht, cand_r, n);
+                if (sc_hi < best_score * 0.96) {
+                    best_score = sc_hi; best_op = AURA_OP_CLAMP_HI; best_a = (uint8_t)a; best_b = (uint8_t)b;
+                    best_cm = AURA_CTX_NONE; best_cs = 0xFF;
+                }
+                for (int64_t k = 0; k < n; k++) {
+                    int64_t lo = va[k] < vb[k] ? va[k] : vb[k];
+                    cand_r[k] = wdiff(lo, x[k]);
+                }
+                double sc_lo = score_residuals(&ht, cand_r, n);
+                if (sc_lo < best_score * 0.96) {
+                    best_score = sc_lo; best_op = AURA_OP_CLAMP_LO; best_a = (uint8_t)a; best_b = (uint8_t)b;
+                    best_cm = AURA_CTX_NONE; best_cs = 0xFF;
+                }
+            }
+        }
+
+        /* Test PRODUCT (e.g., quote_qty = price * qty) */
+        if (!is_nullable && sl->scale != 255 && (dom[i] == 3 || dom[i] == 0)) {
+            for (uint32_t a = 0; a < i; a++) {
+                if (s->slots[a].axis != sl->axis || !sample[a] || s->slots[a].scale == 255 || (s->slots[a].slot_flags & AURA_SF_NULLABLE)) continue;
+                if (dom[a] != 2 && dom[a] != 0) continue;
+                for (uint32_t b = 0; b < i; b++) {
+                    if (b == a || s->slots[b].axis != sl->axis || !sample[b] || s->slots[b].scale == 255 || (s->slots[b].slot_flags & AURA_SF_NULLABLE)) continue;
+                    if (dom[b] != 3 && dom[b] != 0) continue;
+                    int shift = (int)s->slots[a].scale + (int)s->slots[b].scale - (int)sl->scale;
+                    if (shift < -18 || shift > 18) continue;
+                    const int64_t *va = sample[a], *vb = sample[b];
+                    for (int64_t k = 0; k < n; k++)
+                        cand_r[k] = wdiff(x[k], eval_product_pred(va[k], vb[k], shift));
+                    double sc_pr = score_residuals(&ht, cand_r, n);
+                    if (sc_pr < best_score * 0.85) {
+                        best_score = sc_pr; best_op = AURA_OP_PRODUCT; best_a = (uint8_t)a; best_b = (uint8_t)b;
+                        best_cm = AURA_CTX_NONE; best_cs = 0xFF;
+                    }
+                }
+            }
+        }
+
+        /* Add DT6 context on seq/id STEP lanes when timestamp is earlier */
+        if (best_op == AURA_OP_STEP && dom[i] == 4 && ts_idx >= 0 && ts_idx < (int)i && sl->axis == 0) {
+            best_cm = AURA_CTX_DT6;
+            best_cs = (uint8_t)ts_idx;
+        }
+
+        sl->pred_op  = best_op;
+        sl->ref_a    = best_a;
+        sl->ref_b    = best_b;
+        sl->ctx_mode = (sl->ctx_mode == AURA_CTX_AUTO) ? best_cm : sl->ctx_mode;
+        if (sl->ctx_slot == 0xFF) sl->ctx_slot = best_cs;
+    }
+
+    for (uint32_t i = 0; i < s->num_slots; i++) free(sample[i]);
+    free(cand_r);
+    hht_free(&ht);
+    return AURA_OK;
+}
+
+/* =========================================================================
+   10. Block Context Builder, Block Encoder & Block Decoder
+   ========================================================================= */
+
+static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_parent, int64_t n_child,
+                           int64_t *const *col_i64, int64_t *const *group_counts,
+                           int snap_slot, uint8_t *out_ctx, int *out_nctx) {
+    const AuraSlot *sl = &s->slots[slot_idx];
+    uint8_t cm = sl->ctx_mode;
+    int nctx = ctx_count_for_mode(cm);
+    *out_nctx = nctx;
+    if (nctx <= 1) return;
+
+    if (sl->axis == 1 && cm == AURA_CTX_DEPTH8 && s->num_groups > 0 && group_counts) {
+        int64_t pos = 0;
+        for (int64_t m = 0; m < n_parent; m++) {
+            int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0) ? 4 : 0;
+            for (int g = 0; g < s->num_groups; g++) {
+                int64_t cnt = group_counts[g][m];
+                for (int64_t k = 0; k < cnt && pos < n_child; k++)
+                    out_ctx[pos++] = (uint8_t)(is_snap + depth_bucket(k));
+            }
+        }
+        while (pos < n_child) out_ctx[pos++] = 0;
+        return;
+    }
+
+    int64_t n = (sl->axis == 0) ? n_parent : n_child;
+    if (sl->ctx_slot >= s->num_slots || !col_i64[sl->ctx_slot]) {
+        *out_nctx = 1;
+        return;
+    }
+    const int64_t *cv = col_i64[sl->ctx_slot];
+    int seeded = (sl->pred_op == AURA_OP_STEP || sl->pred_op == AURA_OP_SIGNED_STEP ||
+                  sl->pred_op == AURA_OP_FLIP || sl->pred_op == AURA_OP_DIFF_PREV) ? 1
+               : (sl->pred_op == AURA_OP_GRID ? 2 : 0);
+    int64_t mlen = n - seeded;
+    if (mlen <= 0) { *out_nctx = 1; return; }
+
+    if (cm == AURA_CTX_ZERO2) {
+        for (int64_t i = 0; i < mlen; i++) {
+            int64_t idx = i + seeded;
+            int64_t d = idx > 0 ? wdiff(cv[idx], cv[idx - 1]) : cv[0];
+            out_ctx[i] = (uint8_t)(d != 0);
+        }
+    } else if (cm == AURA_CTX_DT6) {
+        for (int64_t i = 0; i < mlen; i++) {
+            int64_t idx = i + seeded;
+            int64_t dt = idx > 0 ? wdiff(cv[idx], cv[idx - 1]) : 0;
+            out_ctx[i] = dt_class(dt);
+        }
+    } else if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a < s->num_slots && col_i64[sl->ref_a]) {
+        const int64_t *sd = col_i64[sl->ref_a];
+        for (int64_t i = 0; i < mlen; i++) {
+            int64_t idx = i + seeded;
+            int dt0  = (idx > 0 && cv[idx] == cv[idx - 1]) ? 1 : 0;
+            int flip = (idx > 0) ? ((sd[idx] != 0) ^ (sd[idx - 1] != 0)) : 0;
+            out_ctx[i] = (uint8_t)(dt0 * 2 + flip);
+        }
+    } else if (cm == AURA_CTX_SIGN3) {
+        for (int64_t i = 0; i < mlen; i++) {
+            int64_t v = cv[i + seeded];
+            out_ctx[i] = (uint8_t)(v < 0 ? 0 : (v == 0 ? 1 : 2));
+        }
+    } else if (cm == AURA_CTX_PRICE_PATH5) {
+        uint32_t last = 4;
+        for (int64_t i = 0; i < n; i++) {
+            uint8_t code = (i == 0) ? 4 : (uint8_t)td_step(cv[i - 1], cv[i], &last);
+            if (i >= seeded) out_ctx[i - seeded] = code;
+        }
+    } else {
+        *out_nctx = 1;
+    }
+}
+
+static inline int dom_allow_copy(const AuraSlot *sl) {
+    uint8_t d = infer_domain(sl);
+    return d == 3 || d == 0;
+}
+
+/* Encode one self-contained block (advancing writer's persistent BookHT state if 2-axis OP_STATE is used) */
+static int encode_block(const AuraSchema *s, BookHT *bht,
+                        int64_t n_parent, int64_t n_child,
+                        const int64_t *const *group_counts,
+                        const AuraColIn *cols, int64_t p_off, int64_t c_off,
+                        BufW *out_block, int64_t *out_min_ts, int64_t *out_max_ts) {
+    out_block->len = 0;
+    out_block->err = 0;
+    bw_uv(out_block, (uint64_t)n_parent);
+    if (n_parent == 0) {
+        *out_min_ts = 0; *out_max_ts = 0;
+        return 0;
+    }
+
+    /* Identify special structural slots */
+    int ladder_slot = -1, snap_slot = -1, n_state_cols = 0;
+    int state_slots[MAX_STATE_COLS];
+    int state_ord[AURA_MAX_SLOTS];
+    memset(state_ord, -1, sizeof(state_ord));
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        if (sl->pred_op == AURA_OP_LADDER && ladder_slot < 0) ladder_slot = (int)i;
+        if (sl->slot_flags & AURA_SF_SNAP_CLEAR) snap_slot = (int)i;
+        if (sl->pred_op == AURA_OP_STATE && n_state_cols < MAX_STATE_COLS) {
+            state_ord[i] = n_state_cols;
+            state_slots[n_state_cols++] = (int)i;
+        }
+    }
+
+    int64_t max_rows = (n_parent > n_child ? n_parent : n_child) + 8;
+    int64_t *col_i64[AURA_MAX_SLOTS] = {0};
+    int64_t *res_buf = (int64_t *)malloc(sizeof(int64_t) * (size_t)max_rows);
+    uint8_t *spc_buf = (uint8_t *)malloc((size_t)max_rows);
+    uint8_t *ctx_buf = (uint8_t *)malloc((size_t)max_rows);
+    int64_t *gc_local[AURA_MAX_GROUPS] = {0};
+    int64_t *ladder_res = NULL;
+    int64_t *state_res[MAX_STATE_COLS] = {0};
+    uint8_t *state_spc[MAX_STATE_COLS] = {0};
+    int rc = AURA_ERR_NOMEM;
+    if (!res_buf || !spc_buf || !ctx_buf) goto fail;
+
+    /* Extract integer representations of all non-BYTES16 columns for this block */
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        int64_t n = (sl->axis == 0) ? n_parent : n_child;
+        int64_t off = (sl->axis == 0) ? p_off : c_off;
+        if (sl->phys_kind != AURA_KIND_BYTES16 && n > 0) {
+            col_i64[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+            if (!col_i64[i]) goto fail;
+            extract_col_i64(sl, &cols[i], off, n, col_i64[i]);
+        }
+    }
+
+    /* Compute min_ts / max_ts for AIX1 index */
+    if (s->ts_slot >= 0 && s->ts_slot < (int)s->num_slots && col_i64[s->ts_slot]) {
+        const int64_t *tv = col_i64[s->ts_slot];
+        int64_t mn = tv[0], mx = tv[0];
+        for (int64_t i = 1; i < n_parent; i++) {
+            if (tv[i] < mn) mn = tv[i];
+            if (tv[i] > mx) mx = tv[i];
+        }
+        *out_min_ts = mn; *out_max_ts = mx;
+    } else {
+        *out_min_ts = p_off; *out_max_ts = p_off + n_parent - 1;
+    }
+
+    /* Child axis header: child_rows, group count lanes, BookHT seed, initial group prices */
+    int64_t init_px[AURA_MAX_GROUPS] = {0};
+    if (s->num_groups > 0) {
+        bw_uv(out_block, (uint64_t)n_child);
+        for (int g = 0; g < s->num_groups; g++) {
+            gc_local[g] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_parent);
+            if (!gc_local[g]) goto fail;
+            memcpy(gc_local[g], group_counts[g] + p_off, sizeof(int64_t) * (size_t)n_parent);
+            if (enc_lane_int(out_block, gc_local[g], NULL, 0, NULL, 1, n_parent, 0, s->profile) < 0) goto fail;
+        }
+        if (n_state_cols > 0) {
+            int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
+            if (bht_write_seed(out_block, bht, seed_groups, n_state_cols, s->profile) < 0) goto fail;
+            /* Normalize BookHT at block boundary so encoder state matches decoder's bht_read_seed! */
+            for (int64_t bi = 0; bi < bht->nslots; bi++) {
+                BookEnt *be = &bht->t[bht->slots[bi]];
+                if (!be->used) continue;
+                for (int sc = 0; sc < n_state_cols; sc++) {
+                    be->prev[sc] = 0;
+                    if (be->curr[0] <= 0) be->curr[sc] = 0;
+                }
+            }
+            if (s->key_mode == AURA_KEY_GROUP_PRICE) {
+                if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
+                if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
+            }
+            memset(bht->prev_lead_px, 0, sizeof(bht->prev_lead_px));
+            memset(bht->has_lead_px, 0, sizeof(bht->has_lead_px));
+        }
+        if (ladder_slot >= 0 && n_child > 0) {
+            /* Find each group's very first price in this block as fallback anchor when HT side is empty */
+            int64_t pos = 0;
+            uint8_t got_init[AURA_MAX_GROUPS] = {0};
+            for (int64_t m = 0; m < n_parent; m++) {
+                for (int g = 0; g < s->num_groups; g++) {
+                    int64_t cnt = gc_local[g][m];
+                    if (cnt > 0 && !got_init[g]) { init_px[g] = col_i64[ladder_slot][pos]; got_init[g] = 1; }
+                    pos += cnt;
+                }
+            }
+            for (int g = 0; g < s->num_groups; g++) bw_sv(out_block, init_px[g]);
+        }
+    }
+
+    /* Pre-compute coupled OP_LADDER & OP_STATE residuals in one pass over messages! */
+    if (s->num_groups > 0 && (ladder_slot >= 0 || n_state_cols > 0) && n_child > 0) {
+        if (ladder_slot >= 0) {
+            ladder_res = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
+            if (!ladder_res) goto fail;
+        }
+        for (int sc = 0; sc < n_state_cols; sc++) {
+            state_res[sc] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
+            state_spc[sc] = (uint8_t *)calloc((size_t)n_child, 1);
+            if (!state_res[sc] || !state_spc[sc]) goto fail;
+        }
+
+        int64_t pos = 0;
+        for (int64_t m = 0; m < n_parent; m++) {
+            int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0);
+            if (is_snap) bht->gen++;
+            for (int g = 0; g < s->num_groups; g++) {
+                int64_t cnt = gc_local[g][m];
+                if (cnt <= 0) continue;
+                int dir = s->group_dirs[g];
+                if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
+
+                /* 1. OP_LADDER residuals relative to live BBO (before this side's updates) */
+                if (ladder_slot >= 0) {
+                    const int64_t *px = col_i64[ladder_slot] + pos;
+                    int64_t r0;
+                    if (n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
+                        r0 = (g == 0) ? wdiff(bht->best_px[0], px[0]) : wdiff(px[0], bht->best_px[1]);
+                    } else if (bht->has_lead_px[g]) {
+                        r0 = (dir < 0) ? wdiff(bht->prev_lead_px[g], px[0]) : wdiff(px[0], bht->prev_lead_px[g]);
+                    } else {
+                        r0 = wdiff(px[0], init_px[g]);
+                    }
+                    ladder_res[pos] = r0;
+                    bht->prev_lead_px[g] = px[0];
+                    bht->has_lead_px[g]  = 1;
+                    for (int64_t k = 1; k < cnt; k++) {
+                        ladder_res[pos + k] = (dir < 0)
+                            ? wdiff(wdiff(px[k - 1], px[k]), 1)
+                            : wdiff(wdiff(px[k], px[k - 1]), 1);
+                    }
+                }
+
+                /* 2. OP_STATE transitions on BookHT + live BBO update */
+                if (n_state_cols > 0) {
+                    uint8_t kg = (s->key_mode == AURA_KEY_GROUP_PRICE) ? (uint8_t)g : 0;
+                    int key_slot = s->slots[state_slots[0]].ref_a;
+                    const int64_t *keys = col_i64[key_slot] + pos;
+                    for (int64_t k = 0; k < cnt; k++) {
+                        BookEnt *e = bht_get_or_insert(bht, kg, keys[k]);
+                        if (!e) goto fail;
+                        if (is_snap) e->gen = bht->gen;
+                        for (int sc = 0; sc < n_state_cols; sc++) {
+                            int sidx = state_slots[sc];
+                            int64_t v = col_i64[sidx][pos + k];
+                            int64_t cur = e->curr[sc], prv = e->prev[sc];
+                            if (v == 0) {
+                                state_spc[sc][pos + k] = 1; /* Wipe */
+                                state_res[sc][pos + k] = 0;
+                                e->prev[sc] = cur;
+                                e->curr[sc] = 0;
+                            } else if (v == cur) {
+                                state_spc[sc][pos + k] = 3; /* Same */
+                                state_res[sc][pos + k] = 0;
+                            } else if (prv != 0 && v == prv) {
+                                state_spc[sc][pos + k] = 2; /* Undo */
+                                state_res[sc][pos + k] = 0;
+                                e->prev[sc] = cur;
+                                e->curr[sc] = v;
+                            } else {
+                                state_spc[sc][pos + k] = 0; /* Delta */
+                                state_res[sc][pos + k] = wdiff(v, cur);
+                                e->prev[sc] = cur;
+                                e->curr[sc] = v;
+                            }
+                        }
+                        if (s->key_mode == AURA_KEY_GROUP_PRICE && g < 2)
+                            bht_update_bbo(bht, g, keys[k], e->curr[0]);
+                    }
+                }
+                pos += cnt;
+            }
+            if (is_snap && n_state_cols > 0) {
+                for (int64_t i = 0; i < bht->nslots; i++) {
+                    BookEnt *e = &bht->t[bht->slots[i]];
+                    if (e->used && e->curr[0] > 0 && e->gen != bht->gen) {
+                        for (int sc = 0; sc < n_state_cols; sc++) {
+                            e->prev[sc] = e->curr[sc];
+                            e->curr[sc] = 0;
+                        }
+                    }
+                }
+                if (s->key_mode == AURA_KEY_GROUP_PRICE) {
+                    if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
+                    if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
+                }
+            }
+        }
+    }
+
+    /* Write scalar seeds + per-block slot flags (shift_m1 active bit) */
+    uint8_t shift_active[AURA_MAX_SLOTS] = {0};
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        int64_t n = (sl->axis == 0) ? n_parent : n_child;
+        if (sl->phys_kind == AURA_KIND_BYTES16 || n == 0) continue;
+
+        /* Check if SHIFT_M1 holds on all active rows of this block */
+        if ((sl->slot_flags & (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_SHIFT_M1)) == (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_SHIFT_M1) &&
+            sl->cond_slot < i && col_i64[sl->cond_slot]) {
+            int ok = 1;
+            const int64_t *cv = col_i64[sl->cond_slot];
+            int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
+            const uint8_t *cn = cols[sl->cond_slot].nulls ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+            for (int64_t k = 0; k < n; k++) {
+                if ((!cn || !cn[k]) && cv[k] != 0 && col_i64[i][k] < 1) { ok = 0; break; }
+            }
+            shift_active[i] = (uint8_t)ok;
+            bw_u8(out_block, shift_active[i]);
+        }
+
+        uint8_t op = sl->pred_op;
+        if (op == AURA_OP_STEP || op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF_PREV) {
+            bw_sv(out_block, col_i64[i][0]);
+        } else if (op == AURA_OP_FLIP) {
+            bw_u8(out_block, (uint8_t)(col_i64[i][0] != 0));
+        } else if (op == AURA_OP_GRID) {
+            bw_sv(out_block, col_i64[i][0]);
+            if (n >= 2) bw_sv(out_block, col_i64[i][1]);
+        }
+    }
+
+    /* Encode each slot lane in order */
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        int64_t n   = (sl->axis == 0) ? n_parent : n_child;
+        int64_t off = (sl->axis == 0) ? p_off : c_off;
+        const uint8_t *in_nulls = cols[i].nulls ? (cols[i].nulls + off) : NULL;
+
+        if (sl->phys_kind == AURA_KIND_BYTES16) {
+            BufW b16w = {0};
+            if (in_nulls && (sl->slot_flags & AURA_SF_NULLABLE)) {
+                bw_u8(&b16w, 1); /* has nulllane */
+                for (int64_t k = 0; k < n; k++) res_buf[k] = in_nulls[k] ? 1 : 0;
+                if (enc_lane_int(&b16w, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) { free(b16w.data); goto fail; }
+            } else if (sl->slot_flags & AURA_SF_NULLABLE) {
+                bw_u8(&b16w, 0);
+            }
+            const uint8_t *src16 = (const uint8_t *)cols[i].data + 16 * off;
+            if (enc_lane_bytes16(&b16w, src16, n) < 0) { free(b16w.data); goto fail; }
+            bw_uv(out_block, (uint64_t)b16w.len);
+            bw_bytes(out_block, b16w.data, b16w.len);
+            free(b16w.data);
+            continue;
+        }
+
+        int nctx = 1;
+        build_slot_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_slot, ctx_buf, &nctx);
+
+        if ((int)i == ladder_slot && ladder_res) {
+            if (enc_lane_int(out_block, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, 0, s->profile) < 0) goto fail;
+            continue;
+        }
+        if (state_ord[i] >= 0) {
+            int sc = state_ord[i];
+            if (enc_lane_int(out_block, state_res[sc], state_spc[sc], 3, nctx > 1 ? ctx_buf : NULL, nctx, n, 1, s->profile) < 0) goto fail;
+            continue;
+        }
+
+        /* Handle OMIT_WHEN_ZERO filtering */
+        if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
+            const int64_t *cv = col_i64[sl->cond_slot];
+            int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
+            const uint8_t *cn = cols[sl->cond_slot].nulls ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+            const int64_t *xv = col_i64[i];
+            int64_t act = 0;
+            int has_null = 0;
+            for (int64_t k = 0; k < n; k++) {
+                if ((cn && cn[k]) || cv[k] == 0) continue;
+                if (in_nulls && in_nulls[k]) {
+                    spc_buf[act] = 1;
+                    res_buf[act] = 0;
+                    has_null = 1;
+                } else {
+                    spc_buf[act] = 0;
+                    int64_t val = xv[k];
+                    if (sl->pred_op == AURA_OP_DIFF && sl->ref_a < i && col_i64[sl->ref_a])
+                        val = wdiff(val, col_i64[sl->ref_a][k]);
+                    else if (shift_active[i])
+                        val -= 1;
+                    res_buf[act] = val;
+                }
+                act++;
+            }
+            if (enc_lane_int(out_block, res_buf, has_null ? spc_buf : NULL, has_null ? 1 : 0,
+                             NULL, 1, act, 1, s->profile) < 0) goto fail;
+            continue;
+        }
+
+        /* Standard causal predictors */
+        const int64_t *xv = col_i64[i];
+        int64_t lane_n = n;
+        int has_null = 0;
+        uint8_t op = sl->pred_op;
+
+        if (op == AURA_OP_RAW) {
+            for (int64_t k = 0; k < n; k++) {
+                if (in_nulls && in_nulls[k]) { spc_buf[k] = 1; res_buf[k] = 0; has_null = 1; }
+                else { spc_buf[k] = 0; res_buf[k] = xv[k]; }
+            }
+        } else if (op == AURA_OP_STEP) {
+            lane_n = n > 0 ? n - 1 : 0;
+            for (int64_t k = 1; k < n; k++) res_buf[k - 1] = wdiff(xv[k], xv[k - 1]);
+        } else if (op == AURA_OP_GRID) {
+            lane_n = n > 2 ? n - 2 : 0;
+            for (int64_t k = 2; k < n; k++)
+                res_buf[k - 2] = wdiff(wdiff(xv[k], xv[k - 1]), wdiff(xv[k - 1], xv[k - 2]));
+        } else if (op == AURA_OP_SIGNED_STEP) {
+            lane_n = n > 0 ? n - 1 : 0;
+            const int64_t *sd = col_i64[sl->ref_a];
+            for (int64_t k = 1; k < n; k++) {
+                int64_t d = wdiff(xv[k], xv[k - 1]);
+                res_buf[k - 1] = sd[k] ? -d : d;
+            }
+        } else if (op == AURA_OP_FLIP) {
+            lane_n = n > 0 ? n - 1 : 0;
+            for (int64_t k = 1; k < n; k++) res_buf[k - 1] = (xv[k] != 0) ^ (xv[k - 1] != 0);
+        } else if (op == AURA_OP_DIFF) {
+            const int64_t *va = col_i64[sl->ref_a];
+            for (int64_t k = 0; k < n; k++) {
+                if (in_nulls && in_nulls[k]) { spc_buf[k] = 1; res_buf[k] = 0; has_null = 1; }
+                else { spc_buf[k] = 0; res_buf[k] = wdiff(xv[k], va[k]); }
+            }
+        } else if (op == AURA_OP_DIFF_PREV) {
+            lane_n = n > 0 ? n - 1 : 0;
+            const int64_t *va = col_i64[sl->ref_a];
+            for (int64_t k = 1; k < n; k++) res_buf[k - 1] = wdiff(xv[k], va[k - 1]);
+        } else if (op == AURA_OP_CLAMP_HI) {
+            const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
+            for (int64_t k = 0; k < n; k++) {
+                int64_t hi = va[k] > vb[k] ? va[k] : vb[k];
+                res_buf[k] = wdiff(xv[k], hi);
+            }
+        } else if (op == AURA_OP_CLAMP_LO) {
+            const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
+            for (int64_t k = 0; k < n; k++) {
+                int64_t lo = va[k] < vb[k] ? va[k] : vb[k];
+                res_buf[k] = wdiff(lo, xv[k]);
+            }
+        } else if (op == AURA_OP_PRODUCT) {
+            const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
+            int shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale;
+            for (int64_t k = 0; k < n; k++)
+                res_buf[k] = wdiff(xv[k], eval_product_pred(va[k], vb[k], shift));
+        }
+
+        int allow_cp = (op == AURA_OP_RAW && dom_allow_copy(sl));
+        if (enc_lane_int(out_block, res_buf, has_null ? spc_buf : NULL, has_null ? 1 : 0,
+                         nctx > 1 ? ctx_buf : NULL, nctx, lane_n, allow_cp, s->profile) < 0) goto fail;
+    }
+
+    rc = out_block->err ? out_block->err : AURA_OK;
+
+fail:
+    for (uint32_t i = 0; i < s->num_slots; i++) free(col_i64[i]);
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc_local[g]);
+    free(ladder_res);
+    for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
+    free(res_buf); free(spc_buf); free(ctx_buf);
+    return rc;
+}
+
+/* Decode one block:
+   - Supports arbitrary column projection via `exec_mask` & `want_mask` (`skip_lane` on unset bits!)
+   - Supports optional materialized `depth_k > 0` top-K L2 orderbook view emission per parent message! */
+typedef struct {
+    int32_t  depth_k;
+    int      as_float;
+    int64_t *out_ts;
+    void    *bid_px;
+    void    *bid_qty;
+    void    *ask_px;
+    void    *ask_qty;
+} DepthSink;
+
+/* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
+typedef struct {
+    BookHT    bht;
+    uint16_t *sym_buf;
+    uint16_t *csym_buf;
+    int64_t   sym_cap;
+    int64_t  *res_buf;
+    uint8_t  *spc_buf;
+    uint8_t  *ctx_buf;
+    int64_t   row_cap;
+    int64_t  *ladder_res;
+    int64_t   ladder_cap;
+    int64_t  *state_res[MAX_STATE_COLS];
+    uint8_t  *state_spc[MAX_STATE_COLS];
+    int64_t   state_cap[MAX_STATE_COLS];
+    int64_t  *gc_buf[AURA_MAX_GROUPS];
+    int64_t   gc_cap;
+    int64_t  *col_buf[AURA_MAX_SLOTS];
+    int64_t   col_cap[AURA_MAX_SLOTS];
+    uint8_t  *null_buf[AURA_MAX_SLOTS];
+    int64_t   null_cap[AURA_MAX_SLOTS];
+} WorkerScratch;
+
+static void ws_free(WorkerScratch *ws) {
+    if (!ws) return;
+    bht_free(&ws->bht);
+    free(ws->sym_buf); free(ws->csym_buf);
+    free(ws->res_buf); free(ws->spc_buf); free(ws->ctx_buf);
+    free(ws->ladder_res);
+    for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(ws->state_res[sc]); free(ws->state_spc[sc]); }
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
+    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); }
+}
+
+static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
+    if (need < 65568) need = 65568;
+    if (ws->row_cap < need) {
+        int64_t *nr = (int64_t *)realloc(ws->res_buf, sizeof(int64_t) * (size_t)need);
+        uint8_t *ns = (uint8_t *)realloc(ws->spc_buf, (size_t)need);
+        uint8_t *nc = (uint8_t *)realloc(ws->ctx_buf, (size_t)need);
+        if (!nr || !ns || !nc) {
+            if (nr) ws->res_buf = nr;
+            if (ns) ws->spc_buf = ns;
+            if (nc) ws->ctx_buf = nc;
+            return -1;
+        }
+        ws->res_buf = nr; ws->spc_buf = ns; ws->ctx_buf = nc;
+        ws->row_cap = need;
+    }
+    int64_t s_need = need + IL_W;
+    if (ws->sym_cap < s_need) {
+        uint16_t *ns  = (uint16_t *)realloc(ws->sym_buf, sizeof(uint16_t) * (size_t)s_need);
+        uint16_t *ncs = (uint16_t *)realloc(ws->csym_buf, sizeof(uint16_t) * (size_t)s_need);
+        if (!ns || !ncs) {
+            if (ns) ws->sym_buf = ns;
+            if (ncs) ws->csym_buf = ncs;
+            return -1;
+        }
+        ws->sym_buf = ns; ws->csym_buf = ncs;
+        ws->sym_cap = s_need;
+    }
+    return 0;
+}
+
+static int64_t *ws_get_col(WorkerScratch *ws, uint32_t slot, int64_t n) {
+    int64_t need = n < 65536 ? 65536 : n;
+    if (ws->col_cap[slot] < need) {
+        int64_t *p = (int64_t *)realloc(ws->col_buf[slot], sizeof(int64_t) * (size_t)need);
+        if (!p) return NULL;
+        ws->col_buf[slot] = p;
+        ws->col_cap[slot] = need;
+    }
+    return ws->col_buf[slot];
+}
+
+static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t slot, int64_t n) {
+    int64_t need = n < 65536 ? 65536 : n;
+    if (ws->null_cap[slot] < need) {
+        uint8_t *p = (uint8_t *)realloc(ws->null_buf[slot], (size_t)need);
+        if (!p) return NULL;
+        ws->null_buf[slot] = p;
+        ws->null_cap[slot] = need;
+    }
+    memset(ws->null_buf[slot], 0, (size_t)(n ? n : 1));
+    return ws->null_buf[slot];
+}
+
+#define DEC_LANE(r_ptr, vals, spc, nsp, ctxp, nct, len, pconst) \
+    dec_lane_int_ex((r_ptr), (vals), (spc), (nsp), (ctxp), (nct), (len), (pconst), \
+                    ws->sym_buf, ws->sym_cap, ws->csym_buf, ws->sym_cap)
+
+static int decode_block(const AuraSchema *s, WorkerScratch *ws,
+                        const uint8_t *buf, int64_t len,
+                        int64_t exp_parent, int64_t exp_child,
+                        int64_t p_row0, int64_t c_row0,
+                        uint64_t exec_mask, uint64_t want_mask,
+                        AuraColOut *out_cols, int64_t **out_group_counts,
+                        const DepthSink *dsink, int use_nt) {
+    BookHT *bht = &ws->bht;
+    BufR r = {buf, buf + len, 0};
+    uint64_t stored_p = br_uv(&r);
+    if (r.err || (int64_t)stored_p != exp_parent) return AURA_ERR_CORRUPT;
+    if (exp_parent == 0) return (r.p == r.end) ? AURA_OK : AURA_ERR_CORRUPT;
+
+    int ladder_slot = -1, snap_slot = -1, n_state_cols = 0;
+    int state_slots[MAX_STATE_COLS];
+    int state_ord[AURA_MAX_SLOTS];
+    memset(state_ord, -1, sizeof(state_ord));
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        if (sl->pred_op == AURA_OP_LADDER && ladder_slot < 0) ladder_slot = (int)i;
+        if (sl->slot_flags & AURA_SF_SNAP_CLEAR) snap_slot = (int)i;
+        if (sl->pred_op == AURA_OP_STATE && n_state_cols < MAX_STATE_COLS) {
+            state_ord[i] = n_state_cols;
+            state_slots[n_state_cols++] = (int)i;
+        }
+    }
+
+    int64_t n_parent = exp_parent;
+    int64_t n_child  = exp_child;
+    int64_t max_rows = (n_parent > n_child ? n_parent : n_child) + 8;
+    if (ws_ensure_rows(ws, max_rows) < 0) return AURA_ERR_NOMEM;
+
+    int64_t *col_i64[AURA_MAX_SLOTS]   = {0};
+    uint8_t *col_null[AURA_MAX_SLOTS]  = {0};
+    uint8_t  col_direct[AURA_MAX_SLOTS] = {0};
+    int64_t *gc_local[AURA_MAX_GROUPS] = {0};
+    int64_t *res_buf = ws->res_buf;
+    uint8_t *spc_buf = ws->spc_buf;
+    uint8_t *ctx_buf = ws->ctx_buf;
+    int64_t *ladder_res = NULL;
+    int64_t *state_res[MAX_STATE_COLS] = {0};
+    uint8_t *state_spc[MAX_STATE_COLS] = {0};
+    int rc = AURA_ERR_CORRUPT;
+
+    /* Child axis header */
+    int64_t init_px[AURA_MAX_GROUPS] = {0};
+    int need_child_replay = 0;
+    if (s->num_groups > 0) {
+        uint64_t stored_c = br_uv(&r);
+        if (r.err || (int64_t)stored_c != exp_child) goto fail;
+        n_child = (int64_t)stored_c;
+
+        int any_child_exec = (dsink != NULL);
+        for (uint32_t i = 0; i < s->num_slots; i++)
+            if (s->slots[i].axis == 1 && (exec_mask & (1ULL << i))) any_child_exec = 1;
+
+        if (any_child_exec && ws->gc_cap < n_parent) {
+            int64_t gneed = n_parent < 65536 ? 65536 : n_parent;
+            for (int g = 0; g < s->num_groups; g++) {
+                int64_t *gp = (int64_t *)realloc(ws->gc_buf[g], sizeof(int64_t) * (size_t)gneed);
+                if (!gp) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->gc_buf[g] = gp;
+            }
+            ws->gc_cap = gneed;
+        }
+
+        for (int g = 0; g < s->num_groups; g++) {
+            int want_gc = (out_group_counts && out_group_counts[g] != NULL);
+            if (any_child_exec || want_gc) {
+                gc_local[g] = want_gc ? (out_group_counts[g] + p_row0) : ws->gc_buf[g];
+                if (DEC_LANE(&r, gc_local[g], NULL, 0, NULL, 1, n_parent, NULL) < 0) goto fail;
+            } else {
+                if (skip_lane(&r) < 0) goto fail;
+            }
+        }
+
+        if (any_child_exec) {
+            int64_t sum_c = 0;
+            for (int64_t m = 0; m < n_parent; m++)
+                for (int g = 0; g < s->num_groups; g++) {
+                    if (gc_local[g][m] < 0) goto fail;
+                    sum_c += gc_local[g][m];
+                }
+            if (sum_c != n_child) goto fail;
+        }
+
+        need_child_replay = (dsink != NULL) ||
+                            (ladder_slot >= 0 && (exec_mask & (1ULL << ladder_slot))) ||
+                            (n_state_cols > 0 && (exec_mask & (1ULL << state_slots[0])));
+
+        if (n_state_cols > 0) {
+            int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
+            if (bht_read_seed(&r, bht, seed_groups, n_state_cols, !need_child_replay) < 0) goto fail;
+        }
+        if (ladder_slot >= 0 && n_child > 0) {
+            for (int g = 0; g < s->num_groups; g++) init_px[g] = br_sv(&r);
+            if (r.err) goto fail;
+        }
+    }
+
+    /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
+    uint8_t shift_active[AURA_MAX_SLOTS] = {0};
+    int64_t seed0[AURA_MAX_SLOTS] = {0}, seed1[AURA_MAX_SLOTS] = {0};
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        int64_t n = (sl->axis == 0) ? n_parent : n_child;
+        if (sl->phys_kind == AURA_KIND_BYTES16 || n == 0) continue;
+
+        if ((sl->slot_flags & (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_SHIFT_M1)) == (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_SHIFT_M1) &&
+            sl->cond_slot < i) {
+            shift_active[i] = br_u8(&r);
+            if (r.err || shift_active[i] > 1) goto fail;
+        }
+
+        uint8_t op = sl->pred_op;
+        if (op == AURA_OP_STEP || op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF_PREV) {
+            seed0[i] = br_sv(&r);
+        } else if (op == AURA_OP_FLIP) {
+            seed0[i] = br_u8(&r);
+            if (seed0[i] > 1) goto fail;
+        } else if (op == AURA_OP_GRID) {
+            seed0[i] = br_sv(&r);
+            if (n >= 2) seed1[i] = br_sv(&r);
+        }
+        if (r.err) goto fail;
+    }
+
+    /* Phase 1 & 2: Unpack wanted/ancestor lanes; skip unused lanes in 2 instructions! */
+    int child_replayed = 0;
+    int last_needed_state = -1;
+    for (int sc = 0; sc < n_state_cols; sc++)
+        if (exec_mask & (1ULL << state_slots[sc])) last_needed_state = state_slots[sc];
+    int replay_trigger_slot = last_needed_state > ladder_slot ? last_needed_state : ladder_slot;
+
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        int64_t n   = (sl->axis == 0) ? n_parent : n_child;
+        int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
+
+        if (!(exec_mask & (1ULL << i))) {
+            if (skip_lane(&r) < 0) goto fail;
+            continue;
+        }
+
+        if (sl->phys_kind == AURA_KIND_BYTES16) {
+            uint64_t blen = br_uv(&r);
+            if (r.err || blen > (uint64_t)(r.end - r.p)) goto fail;
+            BufR sub = {r.p, r.p + blen, 0};
+            r.p += blen;
+            if (sl->slot_flags & AURA_SF_NULLABLE) {
+                uint8_t hn = br_u8(&sub);
+                if (sub.err || hn > 1) goto fail;
+                if (hn) {
+                    if (DEC_LANE(&sub, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
+                    if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].nulls) {
+                        for (int64_t k = 0; k < n; k++) out_cols[i].nulls[off + k] = (uint8_t)(res_buf[k] != 0);
+                    }
+                } else if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].nulls) {
+                    memset(out_cols[i].nulls + off, 0, (size_t)n);
+                }
+            }
+            if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].data) {
+                uint8_t *dst16 = (uint8_t *)out_cols[i].data + 16 * off;
+                if (dec_lane_bytes16(&sub, dst16, n) < 0 || sub.p != sub.end) goto fail;
+            }
+            continue;
+        }
+
+        /* Zero-copy direct decode into caller's int64 buffer when eligible! */
+        if (out_cols && (want_mask & (1ULL << i)) && out_cols[i].data &&
+            !out_cols[i].out_is_f64 && sl->phys_kind == AURA_KIND_INT64 && !use_nt && n > 0) {
+            col_i64[i] = (int64_t *)out_cols[i].data + off;
+            col_direct[i] = 1;
+        } else {
+            col_i64[i] = ws_get_col(ws, i, n);
+            if (!col_i64[i]) { rc = AURA_ERR_NOMEM; goto fail; }
+        }
+        if (sl->slot_flags & AURA_SF_NULLABLE) {
+            col_null[i] = ws_get_null(ws, i, n);
+            if (!col_null[i]) { rc = AURA_ERR_NOMEM; goto fail; }
+        }
+
+        int nctx = 1;
+        build_slot_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_slot, ctx_buf, &nctx);
+
+        /* Coupled OP_LADDER & OP_STATE: batch-decode SIMD residual lanes first, then replay once! */
+        if ((int)i == ladder_slot) {
+            int64_t lneed = n < 262144 ? 262144 : n;
+            if (ws->ladder_cap < lneed) {
+                int64_t *lp = (int64_t *)realloc(ws->ladder_res, sizeof(int64_t) * (size_t)lneed);
+                if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->ladder_res = lp;
+                ws->ladder_cap = lneed;
+            }
+            ladder_res = ws->ladder_res;
+            if (DEC_LANE(&r, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+        } else if (state_ord[i] >= 0) {
+            int sc = state_ord[i];
+            int64_t sneed = n < 262144 ? 262144 : n;
+            if (ws->state_cap[sc] < sneed) {
+                int64_t *sr = (int64_t *)realloc(ws->state_res[sc], sizeof(int64_t) * (size_t)sneed);
+                uint8_t *ss = (uint8_t *)realloc(ws->state_spc[sc], (size_t)sneed);
+                if (!sr || !ss) {
+                    if (sr) ws->state_res[sc] = sr;
+                    if (ss) ws->state_spc[sc] = ss;
+                    rc = AURA_ERR_NOMEM; goto fail;
+                }
+                ws->state_res[sc] = sr; ws->state_spc[sc] = ss;
+                ws->state_cap[sc] = sneed;
+            }
+            state_res[sc] = ws->state_res[sc];
+            state_spc[sc] = ws->state_spc[sc];
+            memset(state_spc[sc], 0, (size_t)(n ? n : 1));
+            if (DEC_LANE(&r, state_res[sc], state_spc[sc], 3, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+        } else if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
+            const int64_t *cv = col_i64[sl->cond_slot];
+            const uint8_t *cn = col_null[sl->cond_slot];
+            int64_t act = 0;
+            for (int64_t k = 0; k < n; k++)
+                if ((!cn || !cn[k]) && cv[k] != 0) act++;
+            if (DEC_LANE(&r, res_buf, spc_buf, 1, NULL, 1, act, NULL) < 0) goto fail;
+            int64_t p = 0;
+            int64_t *xv = col_i64[i];
+            for (int64_t k = 0; k < n; k++) {
+                if ((cn && cn[k]) || cv[k] == 0) {
+                    xv[k] = 0;
+                } else {
+                    if (spc_buf[p]) {
+                        if (col_null[i]) col_null[i][k] = 1;
+                        xv[k] = 0;
+                    } else {
+                        int64_t val = res_buf[p];
+                        if (sl->pred_op == AURA_OP_DIFF && sl->ref_a < i && col_i64[sl->ref_a])
+                            val = wadd(col_i64[sl->ref_a][k], val);
+                        else if (shift_active[i])
+                            val = wadd(val, 1);
+                        xv[k] = val;
+                    }
+                    p++;
+                }
+            }
+        } else {
+            /* Standard causal predictors */
+            uint8_t op = sl->pred_op;
+            int64_t *xv = col_i64[i];
+            int is_const = 0;
+
+            if (op == AURA_OP_RAW) {
+                if (DEC_LANE(&r, xv, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+                if (col_null[i]) for (int64_t k = 0; k < n; k++) col_null[i][k] = spc_buf[k];
+            } else if (op == AURA_OP_STEP) {
+                if (n > 1 && DEC_LANE(&r, xv + 1, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
+                else if (n == 1 && skip_lane(&r) < 0) goto fail;
+                simd_prefix_sum_i64(xv, n, seed0[i], is_const);
+            } else if (op == AURA_OP_GRID) {
+                if (n > 2 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 2, &is_const) < 0) goto fail;
+                else if (n <= 2 && skip_lane(&r) < 0) goto fail;
+                if (n >= 1) xv[0] = seed0[i];
+                if (n >= 2) xv[1] = seed1[i];
+                if (n > 2 && is_const && res_buf[0] == 0) {
+                    /* Fixed-interval grid (d2 == 0): pure constant step ramp! */
+                    int64_t step = wdiff(seed1[i], seed0[i]);
+                    xv[1] = step;
+                    simd_prefix_sum_i64(xv, n, seed0[i], 1);
+                } else {
+                    int64_t d1 = n >= 2 ? wdiff(seed1[i], seed0[i]) : 0;
+                    for (int64_t k = 2; k < n; k++) {
+                        d1 = wadd(d1, res_buf[k - 2]);
+                        xv[k] = wadd(xv[k - 1], d1);
+                    }
+                }
+            } else if (op == AURA_OP_SIGNED_STEP) {
+                if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
+                else if (n == 1 && skip_lane(&r) < 0) goto fail;
+                xv[0] = seed0[i];
+                const int64_t *restrict sd = col_i64[sl->ref_a];
+                int64_t acc = seed0[i];
+                for (int64_t k = 1; k < n; k++) {
+                    uint64_t neg = 0ULL - (uint64_t)(sd[k] != 0);
+                    int64_t d = (int64_t)(((uint64_t)res_buf[k - 1] ^ neg) - neg);
+                    acc = wadd(acc, d);
+                    xv[k] = acc;
+                }
+            } else if (op == AURA_OP_FLIP) {
+                if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
+                else if (n == 1 && skip_lane(&r) < 0) goto fail;
+                if (is_const && n > 1 && res_buf[0] == 0) {
+                    int64_t v0 = seed0[i] & 1;
+                    for (int64_t k = 0; k < n; k++) xv[k] = v0;
+                } else {
+                    /* Fast VPCLMULQDQ + VPSHUFB prefix-XOR into spc_buf, then widen/emit */
+                    memmove(res_buf + 1, res_buf, sizeof(int64_t) * (size_t)(n - 1));
+                    simd_prefix_xor_u8(res_buf, spc_buf, n, (uint8_t)seed0[i]);
+                    for (int64_t k = 0; k < n; k++) xv[k] = spc_buf[k];
+                }
+            } else if (op == AURA_OP_DIFF) {
+                if (DEC_LANE(&r, res_buf, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+                const int64_t *restrict va = col_i64[sl->ref_a];
+                for (int64_t k = 0; k < n; k++) xv[k] = wadd(va[k], res_buf[k]);
+                if (col_null[i]) for (int64_t k = 0; k < n; k++) col_null[i][k] = spc_buf[k];
+            } else if (op == AURA_OP_DIFF_PREV) {
+                if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, NULL) < 0) goto fail;
+                else if (n == 1 && skip_lane(&r) < 0) goto fail;
+                xv[0] = seed0[i];
+                const int64_t *restrict va = col_i64[sl->ref_a];
+                for (int64_t k = 1; k < n; k++) xv[k] = wadd(va[k - 1], res_buf[k - 1]);
+            } else if (op == AURA_OP_CLAMP_HI) {
+                if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+                const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
+                for (int64_t k = 0; k < n; k++) {
+                    int64_t hi = va[k] > vb[k] ? va[k] : vb[k];
+                    xv[k] = wadd(hi, res_buf[k]);
+                }
+            } else if (op == AURA_OP_CLAMP_LO) {
+                if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+                const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
+                for (int64_t k = 0; k < n; k++) {
+                    int64_t lo = va[k] < vb[k] ? va[k] : vb[k];
+                    xv[k] = wdiff(lo, res_buf[k]);
+                }
+            } else if (op == AURA_OP_PRODUCT) {
+                if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+                const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
+                int shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale;
+                for (int64_t k = 0; k < n; k++)
+                    xv[k] = wadd(eval_product_pred(va[k], vb[k], shift), res_buf[k]);
+            }
+        }
+
+        /* Execute fused L2-cache replay once all needed OP_LADDER + OP_STATE lanes are unpacked! */
+        if (!child_replayed && need_child_replay && (int)i == replay_trigger_slot) {
+            child_replayed = 1;
+            int px_scale  = (ladder_slot >= 0) ? s->slots[ladder_slot].scale : 0;
+            int qty_scale = (n_state_cols > 0) ? s->slots[state_slots[0]].scale : 0;
+            double inv_px = 1.0 / ((px_scale <= 22) ? P10D[px_scale] : pow(10.0, px_scale));
+            double inv_qt = 1.0 / ((qty_scale <= 22) ? P10D[qty_scale] : pow(10.0, qty_scale));
+            int32_t dk = dsink ? dsink->depth_k : 0;
+            int64_t top_bpx[64], top_bqt[64], top_apx[64], top_aqt[64];
+
+            if (dsink && dsink->out_ts && s->ts_slot >= 0 && col_i64[s->ts_slot])
+                memcpy(dsink->out_ts + p_row0, col_i64[s->ts_slot], sizeof(int64_t) * (size_t)n_parent);
+
+            int64_t pos = 0;
+            for (int64_t m = 0; m < n_parent; m++) {
+                int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);
+                if (is_snap) bht->gen++;
+                for (int g = 0; g < s->num_groups; g++) {
+                    int64_t cnt = gc_local[g][m];
+                    if (cnt > 0) {
+                        int dir = s->group_dirs[g];
+                        if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
+
+                        if (ladder_slot >= 0 && ladder_res) {
+                            int64_t *px = col_i64[ladder_slot] + pos;
+                            int64_t r0  = ladder_res[pos];
+                            if (n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
+                                px[0] = (g == 0) ? wdiff(bht->best_px[0], r0) : wadd(bht->best_px[1], r0);
+                            } else if (bht->has_lead_px[g]) {
+                                px[0] = (dir < 0) ? wdiff(bht->prev_lead_px[g], r0) : wadd(bht->prev_lead_px[g], r0);
+                            } else {
+                                px[0] = wadd(init_px[g], r0);
+                            }
+                            bht->prev_lead_px[g] = px[0];
+                            bht->has_lead_px[g]  = 1;
+                            for (int64_t k = 1; k < cnt; k++) {
+                                px[k] = (dir < 0)
+                                    ? wdiff(px[k - 1], wadd(ladder_res[pos + k], 1))
+                                    : wadd(px[k - 1], wadd(ladder_res[pos + k], 1));
+                            }
+                        }
+
+                        if (n_state_cols > 0 && state_res[0]) {
+                            uint8_t kg = (s->key_mode == AURA_KEY_GROUP_PRICE) ? (uint8_t)g : 0;
+                            int key_slot = s->slots[state_slots[0]].ref_a;
+                            const int64_t *keys = col_i64[key_slot] + pos;
+                            for (int64_t k = 0; k < cnt; k++) {
+                                BookEnt *e = bht_get_or_insert(bht, kg, keys[k]);
+                                if (!e) { rc = AURA_ERR_NOMEM; goto fail; }
+                                if (is_snap) e->gen = bht->gen;
+                                for (int sc = 0; sc < n_state_cols; sc++) {
+                                    int sidx = state_slots[sc];
+                                    if (!state_res[sc]) continue;
+                                    uint8_t spc = state_spc[sc][pos + k];
+                                    int64_t cur = e->curr[sc], prv = e->prev[sc], nv;
+                                    if (spc == 1) nv = 0;
+                                    else if (spc == 2) nv = prv;
+                                    else if (spc == 3) nv = cur;
+                                    else nv = wadd(cur, state_res[sc][pos + k]);
+                                    if (spc != 3) { e->prev[sc] = cur; e->curr[sc] = nv; }
+                                    col_i64[sidx][pos + k] = nv;
+                                }
+                                if (s->key_mode == AURA_KEY_GROUP_PRICE && g < 2)
+                                    bht_update_bbo(bht, g, keys[k], e->curr[0]);
+                            }
+                        }
+                        pos += cnt;
+                    }
+                }
+                if (is_snap && n_state_cols > 0) {
+                    for (int64_t idx = 0; idx < bht->nslots; idx++) {
+                        BookEnt *e = &bht->t[bht->slots[idx]];
+                        if (e->used && e->curr[0] > 0 && e->gen != bht->gen) {
+                            for (int sc = 0; sc < n_state_cols; sc++) {
+                                e->prev[sc] = e->curr[sc];
+                                e->curr[sc] = 0;
+                            }
+                        }
+                    }
+                    if (s->key_mode == AURA_KEY_GROUP_PRICE) {
+                        if (s->num_groups >= 1) bht_rebuild_side_bbo(bht, 0);
+                        if (s->num_groups >= 2) bht_rebuild_side_bbo(bht, 1);
+                    }
+                }
+
+                /* Emit materialized Top-K BBO / Depth snapshot for parent message m */
+                if (dk > 0) {
+                    int32_t dcap = dk <= 64 ? dk : 64;
+                    bht_extract_top_k(bht, 0, dcap, top_bpx, top_bqt);
+                    bht_extract_top_k(bht, 1, dcap, top_apx, top_aqt);
+                    int64_t base = (p_row0 + m) * dk;
+                    if (dsink->as_float) {
+                        double *obp = (double *)dsink->bid_px + base, *obq = (double *)dsink->bid_qty + base;
+                        double *oap = (double *)dsink->ask_px + base, *oaq = (double *)dsink->ask_qty + base;
+                        for (int32_t d = 0; d < dcap; d++) {
+                            obp[d] = (top_bpx[d] == INT64_MIN) ? NAN : ((double)top_bpx[d] * inv_px);
+                            obq[d] = (double)top_bqt[d] * inv_qt;
+                            oap[d] = (top_apx[d] == INT64_MIN) ? NAN : ((double)top_apx[d] * inv_px);
+                            oaq[d] = (double)top_aqt[d] * inv_qt;
+                        }
+                    } else {
+                        memcpy((int64_t *)dsink->bid_px + base, top_bpx, sizeof(int64_t) * (size_t)dcap);
+                        memcpy((int64_t *)dsink->bid_qty + base, top_bqt, sizeof(int64_t) * (size_t)dcap);
+                        memcpy((int64_t *)dsink->ask_px + base, top_apx, sizeof(int64_t) * (size_t)dcap);
+                        memcpy((int64_t *)dsink->ask_qty + base, top_aqt, sizeof(int64_t) * (size_t)dcap);
+                    }
+                }
+            }
+        }
+    }
+
+    if (r.err || r.p != r.end) goto fail;
+
+    /* Emit requested columns into caller buffers */
+    if (out_cols) {
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (!(want_mask & (1ULL << i))) continue;
+            const AuraSlot *sl = &s->slots[i];
+            if (sl->phys_kind == AURA_KIND_BYTES16 || !out_cols[i].data) continue;
+            int64_t n   = (sl->axis == 0) ? n_parent : n_child;
+            int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
+            if (sl->phys_kind == AURA_KIND_BOOL) {
+                uint8_t *dst = (uint8_t *)out_cols[i].data + off;
+                const int64_t *xv = col_i64[i];
+                for (int64_t k = 0; k < n; k++) dst[k] = (uint8_t)(xv[k] != 0);
+                if (out_cols[i].nulls) {
+                    if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
+                    else memset(out_cols[i].nulls + off, 0, (size_t)n);
+                }
+            } else if (sl->phys_kind == AURA_KIND_STR) {
+                int32_t *dst = (int32_t *)out_cols[i].data + off;
+                const int64_t *xv = col_i64[i];
+                for (int64_t k = 0; k < n; k++) dst[k] = (int32_t)xv[k];
+                if (out_cols[i].nulls) {
+                    if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
+                    else memset(out_cols[i].nulls + off, 0, (size_t)n);
+                }
+            } else if (col_direct[i]) {
+                if (out_cols[i].nulls) {
+                    if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
+                    else memset(out_cols[i].nulls + off, 0, (size_t)n);
+                }
+            } else {
+                emit_numeric_col(col_i64[i], col_null[i], n, sl->scale, out_cols[i].out_is_f64,
+                                 out_cols[i].data, out_cols[i].nulls, off, use_nt);
+            }
+        }
+    }
+
+    rc = AURA_OK;
+
+fail:
+    return rc;
+}
+#undef DEC_LANE
+
+/* =========================================================================
+   11. Container Writer (AuraWriter) & Reader (AuraFile) + Persistent Thread Pool
+   ========================================================================= */
+
+typedef struct {
+    char    *key;
+    uint8_t *val;
+    uint32_t len;
+} MetaKV;
+
+typedef struct {
+    char   **strs;
+    uint32_t count;
+} StrDict;
+
+struct AuraWriter {
+    AuraSchema     schema;
+    int            header_written;
+    int            finished;
+    FILE          *fp;
+    uint64_t       file_pos;
+    BufW           mem_out;
+    BufW           blk_buf;
+    BookHT         bht;
+    AuraBlockInfo *blocks;
+    int64_t        nblocks;
+    int64_t        cap_blocks;
+    int64_t        tot_parent;
+    int64_t        tot_child;
+    MetaKV         meta[AURA_MAX_META];
+    uint32_t       nmeta;
+    StrDict        dicts[AURA_MAX_SLOTS];
+};
+
+struct AuraFile {
+    const uint8_t *data;
+    int64_t        len;
+    int            is_mmap;
+    AuraSchema     schema;
+    uint64_t       deps_mask[AURA_MAX_SLOTS];
+    AuraBlockInfo *blocks;
+    int64_t        nblocks;
+    int64_t        tot_parent;
+    int64_t        tot_child;
+    MetaKV         meta[AURA_MAX_META];
+    uint32_t       nmeta;
+    StrDict        dicts[AURA_MAX_SLOTS];
+};
+
+static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
+    if (n <= 0) return AURA_OK;
+    if (w->fp) {
+        if (fwrite(p, 1, (size_t)n, w->fp) != (size_t)n) return AURA_ERR_IO;
+    } else {
+        bw_bytes(&w->mem_out, p, n);
+        if (w->mem_out.err) return w->mem_out.err;
+    }
+    w->file_pos += (uint64_t)n;
+    return AURA_OK;
+}
+
+static int writer_write_header(AuraWriter *w) {
+    int rc = validate_schema(&w->schema);
+    if (rc != AURA_OK) return rc;
+
+    BufW hw = {0};
+    bw_uv(&hw, w->schema.block_target ? w->schema.block_target : AURA_DEFAULT_BLOCK);
+    bw_u8(&hw, w->schema.num_groups);
+    for (int g = 0; g < w->schema.num_groups; g++) {
+        bw_str(&hw, w->schema.group_names[g]);
+        bw_u8(&hw, (uint8_t)w->schema.group_dirs[g]);
+    }
+    bw_u8(&hw, (uint8_t)w->schema.ts_slot);
+    bw_u8(&hw, w->schema.key_mode);
+    bw_uv(&hw, w->nmeta);
+    for (uint32_t m = 0; m < w->nmeta; m++) {
+        bw_str(&hw, w->meta[m].key);
+        bw_uv(&hw, w->meta[m].len);
+        bw_bytes(&hw, w->meta[m].val, w->meta[m].len);
+    }
+    for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+        const AuraSlot *sl = &w->schema.slots[i];
+        bw_str(&hw, sl->name);
+        bw_u8(&hw, sl->phys_kind);
+        bw_u8(&hw, sl->axis);
+        bw_u8(&hw, sl->scale);
+        bw_u8(&hw, sl->slot_flags);
+        bw_u8(&hw, sl->pred_op);
+        bw_u8(&hw, sl->ref_a);
+        bw_u8(&hw, sl->ref_b);
+        bw_u8(&hw, sl->ctx_mode);
+        bw_u8(&hw, sl->ctx_slot);
+        bw_u8(&hw, sl->cond_slot);
+    }
+    for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+        if (w->schema.slots[i].phys_kind == AURA_KIND_STR) {
+            bw_uv(&hw, w->dicts[i].count);
+            for (uint32_t s = 0; s < w->dicts[i].count; s++)
+                bw_str(&hw, w->dicts[i].strs[s]);
+        }
+    }
+    if (hw.err) { free(hw.data); return hw.err; }
+
+    uint8_t prefix[16];
+    memcpy(prefix, "AURA", 4);
+    prefix[4] = AURA_VERSION;
+    prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0));
+    uint16_t ns = (uint16_t)w->schema.num_slots;
+    prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
+    uint32_t hlen = (uint32_t)hw.len;
+    prefix[8] = (uint8_t)hlen; prefix[9] = (uint8_t)(hlen >> 8);
+    prefix[10] = (uint8_t)(hlen >> 16); prefix[11] = (uint8_t)(hlen >> 24);
+    uint32_t hcrc = aura_crc32(prefix, 12, 0);
+    hcrc = aura_crc32(hw.data, hw.len, hcrc);
+    prefix[12] = (uint8_t)hcrc; prefix[13] = (uint8_t)(hcrc >> 8);
+    prefix[14] = (uint8_t)(hcrc >> 16); prefix[15] = (uint8_t)(hcrc >> 24);
+
+    rc = writer_emit_bytes(w, prefix, 16);
+    if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
+    free(hw.data);
+    if (rc == AURA_OK) w->header_written = 1;
+    return rc;
+}
+
+static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
+    if (!out || !schema || schema->num_slots == 0 || schema->num_slots > AURA_MAX_SLOTS)
+        return AURA_ERR_ARGS;
+    AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
+    if (!w) return AURA_ERR_NOMEM;
+    w->schema = *schema;
+    if (w->schema.block_target == 0) w->schema.block_target = AURA_DEFAULT_BLOCK;
+    if (bht_init(&w->bht, 4096) < 0) { free(w); return AURA_ERR_NOMEM; }
+    *out = w;
+    return AURA_OK;
+}
+
+int aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema) {
+    if (!path) return AURA_ERR_ARGS;
+    AuraWriter *w = NULL;
+    int rc = writer_init_common(&w, schema);
+    if (rc != AURA_OK) return rc;
+    w->fp = fopen(path, "wb");
+    if (!w->fp) { bht_free(&w->bht); free(w); return AURA_ERR_IO; }
+    *out = w;
+    return AURA_OK;
+}
+
+int aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema) {
+    return writer_init_common(out, schema);
+}
+
+int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len) {
+    if (!w || !key || w->header_written || w->nmeta >= AURA_MAX_META) return AURA_ERR_ARGS;
+    uint32_t idx = w->nmeta;
+    w->meta[idx].key = strdup(key);
+    w->meta[idx].val = len ? (uint8_t *)malloc(len) : NULL;
+    if (!w->meta[idx].key || (len && !w->meta[idx].val)) return AURA_ERR_NOMEM;
+    if (len) memcpy(w->meta[idx].val, val, len);
+    w->meta[idx].len = len;
+    w->nmeta++;
+    return AURA_OK;
+}
+
+int aura_writer_set_str_dict(AuraWriter *w, uint32_t slot_idx, const char *const *strs, uint32_t count) {
+    if (!w || w->header_written || slot_idx >= w->schema.num_slots) return AURA_ERR_ARGS;
+    StrDict *d = &w->dicts[slot_idx];
+    for (uint32_t i = 0; i < d->count; i++) free(d->strs[i]);
+    free(d->strs);
+    d->strs = count ? (char **)calloc(count, sizeof(char *)) : NULL;
+    if (count && !d->strs) return AURA_ERR_NOMEM;
+    for (uint32_t i = 0; i < count; i++) {
+        d->strs[i] = strdup(strs[i] ? strs[i] : "");
+        if (!d->strs[i]) return AURA_ERR_NOMEM;
+    }
+    d->count = count;
+    return AURA_OK;
+}
+
+int aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
+                            const int64_t *const *group_counts, const AuraColIn *cols) {
+    if (!w || w->finished || parent_rows < 0 || child_rows < 0 || !cols) return AURA_ERR_ARGS;
+    if (parent_rows == 0) return AURA_OK;
+
+    if (!w->header_written) {
+        int need_auto = 0;
+        for (uint32_t i = 0; i < w->schema.num_slots; i++)
+            if (w->schema.slots[i].pred_op == AURA_OP_AUTO || w->schema.slots[i].ctx_mode == AURA_CTX_AUTO)
+                need_auto = 1;
+        if (need_auto) {
+            int rc = aura_plan_auto(&w->schema, parent_rows, child_rows, group_counts, cols);
+            if (rc != AURA_OK) return rc;
+        }
+        int rc = writer_write_header(w);
+        if (rc != AURA_OK) return rc;
+    }
+
+    int64_t target_p = (int64_t)w->schema.block_target;
+    int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
+    int64_t p0 = 0, c0 = 0;
+
+    while (p0 < parent_rows) {
+        int64_t bp = 0, bc = 0;
+        if (w->schema.num_groups == 0) {
+            bp = (parent_rows - p0 < target_p) ? (parent_rows - p0) : target_p;
+        } else {
+            while (p0 + bp < parent_rows && bp < target_p) {
+                int64_t msg_c = 0;
+                for (int g = 0; g < w->schema.num_groups; g++) msg_c += group_counts[g][p0 + bp];
+                if (bp > 0 && bc + msg_c > target_c) break;
+                bp++;
+                bc += msg_c;
+            }
+        }
+
+        int64_t min_ts = 0, max_ts = 0;
+        int rc = encode_block(&w->schema, &w->bht, bp, bc, group_counts, cols, p0, c0,
+                              &w->blk_buf, &min_ts, &max_ts);
+        if (rc != AURA_OK) return rc;
+
+        if (w->nblocks == w->cap_blocks) {
+            int64_t ncap = w->cap_blocks ? w->cap_blocks * 2 : 64;
+            AuraBlockInfo *nb = (AuraBlockInfo *)realloc(w->blocks, sizeof(AuraBlockInfo) * (size_t)ncap);
+            if (!nb) return AURA_ERR_NOMEM;
+            w->blocks = nb;
+            w->cap_blocks = ncap;
+        }
+
+        AuraBlockInfo *bi = &w->blocks[w->nblocks++];
+        bi->offset      = w->file_pos;
+        bi->len         = (uint64_t)w->blk_buf.len;
+        bi->parent_rows = bp;
+        bi->child_rows  = bc;
+        bi->parent_row0 = w->tot_parent;
+        bi->child_row0  = w->tot_child;
+        bi->min_ts      = min_ts;
+        bi->max_ts      = max_ts;
+        bi->crc32       = aura_crc32(w->blk_buf.data, w->blk_buf.len, 0);
+
+        rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
+        if (rc != AURA_OK) return rc;
+
+        w->tot_parent += bp;
+        w->tot_child  += bc;
+        p0 += bp;
+        c0 += bc;
+    }
+    return AURA_OK;
+}
+
+int aura_writer_finish(AuraWriter *w) {
+    if (!w || w->finished) return AURA_ERR_ARGS;
+    if (!w->header_written) {
+        for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+            if (w->schema.slots[i].pred_op == AURA_OP_AUTO) w->schema.slots[i].pred_op = AURA_OP_RAW;
+            if (w->schema.slots[i].ctx_mode == AURA_CTX_AUTO) w->schema.slots[i].ctx_mode = AURA_CTX_NONE;
+        }
+        int rc = writer_write_header(w);
+        if (rc != AURA_OK) return rc;
+    }
+
+    uint64_t index_offset = w->file_pos;
+    BufW iw = {0};
+    uint64_t prev_off = 0;
+    int64_t  prev_ts  = 0;
+    for (int64_t b = 0; b < w->nblocks; b++) {
+        const AuraBlockInfo *bi = &w->blocks[b];
+        bw_uv(&iw, bi->offset - prev_off);
+        bw_uv(&iw, bi->len);
+        bw_uv(&iw, (uint64_t)bi->parent_rows);
+        if (w->schema.num_groups > 0) bw_uv(&iw, (uint64_t)bi->child_rows);
+        bw_sv(&iw, wdiff(bi->min_ts, prev_ts));
+        bw_uv(&iw, (uint64_t)wdiff(bi->max_ts, bi->min_ts));
+        bw_u32le(&iw, bi->crc32);
+        prev_off = bi->offset;
+        prev_ts  = bi->min_ts;
+    }
+    if (iw.err) { free(iw.data); return iw.err; }
+    uint32_t icrc = aura_crc32(iw.data, iw.len, 0);
+    int rc = writer_emit_bytes(w, iw.data, iw.len);
+    free(iw.data);
+    if (rc != AURA_OK) return rc;
+
+    uint8_t trailer[20];
+    for (int i = 0; i < 8; i++) trailer[i] = (uint8_t)(index_offset >> (8 * i));
+    uint32_t nb = (uint32_t)w->nblocks;
+    trailer[8]  = (uint8_t)nb; trailer[9]  = (uint8_t)(nb >> 8);
+    trailer[10] = (uint8_t)(nb >> 16); trailer[11] = (uint8_t)(nb >> 24);
+    trailer[12] = (uint8_t)icrc; trailer[13] = (uint8_t)(icrc >> 8);
+    trailer[14] = (uint8_t)(icrc >> 16); trailer[15] = (uint8_t)(icrc >> 24);
+    memcpy(trailer + 16, "AIX1", 4);
+
+    rc = writer_emit_bytes(w, trailer, 20);
+    if (rc != AURA_OK) return rc;
+    if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
+    w->finished = 1;
+    return AURA_OK;
+}
+
+const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len) {
+    if (!w || w->fp) return NULL;
+    if (out_len) *out_len = w->mem_out.len;
+    return w->mem_out.data;
+}
+
+const AuraSchema *aura_writer_schema(const AuraWriter *w) { return w ? &w->schema : NULL; }
+
+void aura_writer_close(AuraWriter *w) {
+    if (!w) return;
+    if (w->fp) fclose(w->fp);
+    free(w->mem_out.data);
+    free(w->blk_buf.data);
+    free(w->blocks);
+    bht_free(&w->bht);
+    for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
+    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) {
+        for (uint32_t s = 0; s < w->dicts[i].count; s++) free(w->dicts[i].strs[s]);
+        free(w->dicts[i].strs);
+    }
+    free(w);
+}
+
+/* Parse container from memory slice */
+static int parse_aura_container(AuraFile *f, int verify_crc) {
+    if (f->len < 36) return AURA_ERR_CORRUPT;
+    const uint8_t *p = f->data;
+    if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
+    if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
+    uint16_t nslots = rd16le(p + 6);
+    uint32_t hlen   = rd32le(p + 8);
+    uint32_t hcrc   = rd32le(p + 12);
+    if (nslots == 0 || nslots > AURA_MAX_SLOTS || 16LL + (int64_t)hlen + 20LL > f->len)
+        return AURA_ERR_CORRUPT;
+
+    if (verify_crc) {
+        uint32_t calc = aura_crc32(p, 12, 0);
+        calc = aura_crc32(p + 16, hlen, calc);
+        if (calc != hcrc) return AURA_ERR_CRC;
+    }
+
+    const uint8_t *tr = p + f->len - 20;
+    if (memcmp(tr + 16, "AIX1", 4) != 0) return AURA_ERR_CORRUPT;
+    uint64_t idx_off = rd64le(tr);
+    uint32_t nblocks = rd32le(tr + 8);
+    uint32_t icrc    = rd32le(tr + 12);
+    if (idx_off < 16ULL + hlen || idx_off > (uint64_t)(f->len - 20))
+        return AURA_ERR_CORRUPT;
+    int64_t idx_len = (f->len - 20) - (int64_t)idx_off;
+    if (verify_crc && aura_crc32(p + idx_off, idx_len, 0) != icrc)
+        return AURA_ERR_CRC;
+
+    /* Parse Schema Header */
+    BufR hr = {p + 16, p + 16 + hlen, 0};
+    aura_schema_init(&f->schema);
+    f->schema.num_slots    = nslots;
+    f->schema.block_target = (uint32_t)br_uv(&hr);
+    f->schema.num_groups   = br_u8(&hr);
+    if (hr.err || f->schema.num_groups > AURA_MAX_GROUPS) return AURA_ERR_CORRUPT;
+    for (int g = 0; g < f->schema.num_groups; g++) {
+        uint64_t gl = br_uv(&hr);
+        if (hr.err || gl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)gl) return AURA_ERR_CORRUPT;
+        memcpy(f->schema.group_names[g], hr.p, (size_t)gl);
+        f->schema.group_names[g][gl] = '\0';
+        hr.p += gl;
+        f->schema.group_dirs[g] = (int8_t)br_u8(&hr);
+    }
+    f->schema.ts_slot  = (int8_t)br_u8(&hr);
+    f->schema.key_mode = br_u8(&hr);
+    uint64_t nmeta     = br_uv(&hr);
+    if (hr.err || nmeta > AURA_MAX_META) return AURA_ERR_CORRUPT;
+    f->nmeta = (uint32_t)nmeta;
+    for (uint32_t m = 0; m < f->nmeta; m++) {
+        uint64_t kl = br_uv(&hr);
+        if (hr.err || kl > 4096 || hr.end - hr.p < (int64_t)kl) return AURA_ERR_CORRUPT;
+        f->meta[m].key = (char *)malloc((size_t)kl + 1);
+        if (!f->meta[m].key) return AURA_ERR_NOMEM;
+        memcpy(f->meta[m].key, hr.p, (size_t)kl);
+        f->meta[m].key[kl] = '\0';
+        hr.p += kl;
+        uint64_t vl = br_uv(&hr);
+        if (hr.err || vl > (1ULL << 26) || hr.end - hr.p < (int64_t)vl) return AURA_ERR_CORRUPT;
+        f->meta[m].len = (uint32_t)vl;
+        if (vl) {
+            f->meta[m].val = (uint8_t *)malloc((size_t)vl);
+            if (!f->meta[m].val) return AURA_ERR_NOMEM;
+            memcpy(f->meta[m].val, hr.p, (size_t)vl);
+            hr.p += vl;
+        }
+    }
+
+    for (uint32_t i = 0; i < nslots; i++) {
+        AuraSlot *sl = &f->schema.slots[i];
+        uint64_t nl = br_uv(&hr);
+        if (hr.err || nl == 0 || nl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        memcpy(sl->name, hr.p, (size_t)nl);
+        sl->name[nl] = '\0';
+        hr.p += nl;
+        sl->phys_kind  = br_u8(&hr);
+        sl->axis       = br_u8(&hr);
+        sl->scale      = br_u8(&hr);
+        sl->slot_flags = br_u8(&hr);
+        sl->pred_op    = br_u8(&hr);
+        sl->ref_a      = br_u8(&hr);
+        sl->ref_b      = br_u8(&hr);
+        sl->ctx_mode   = br_u8(&hr);
+        sl->ctx_slot   = br_u8(&hr);
+        sl->cond_slot  = br_u8(&hr);
+        if (hr.err) return AURA_ERR_CORRUPT;
+    }
+
+    for (uint32_t i = 0; i < nslots; i++) {
+        if (f->schema.slots[i].phys_kind == AURA_KIND_STR) {
+            uint64_t sc = br_uv(&hr);
+            if (hr.err || sc > (1ULL << 24)) return AURA_ERR_CORRUPT;
+            f->dicts[i].count = (uint32_t)sc;
+            if (sc) {
+                f->dicts[i].strs = (char **)calloc((size_t)sc, sizeof(char *));
+                if (!f->dicts[i].strs) return AURA_ERR_NOMEM;
+                for (uint32_t s = 0; s < (uint32_t)sc; s++) {
+                    uint64_t slen = br_uv(&hr);
+                    if (hr.err || slen > (1ULL << 20) || hr.end - hr.p < (int64_t)slen) return AURA_ERR_CORRUPT;
+                    f->dicts[i].strs[s] = (char *)malloc((size_t)slen + 1);
+                    if (!f->dicts[i].strs[s]) return AURA_ERR_NOMEM;
+                    memcpy(f->dicts[i].strs[s], hr.p, (size_t)slen);
+                    f->dicts[i].strs[s][slen] = '\0';
+                    hr.p += slen;
+                }
+            }
+        }
+    }
+    if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
+    if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
+    compute_deps_masks(&f->schema, f->deps_mask);
+
+    /* Parse Block Directory */
+    f->nblocks = nblocks;
+    if (nblocks > 0) {
+        f->blocks = (AuraBlockInfo *)calloc(nblocks, sizeof(AuraBlockInfo));
+        if (!f->blocks) return AURA_ERR_NOMEM;
+    }
+    BufR ir = {p + idx_off, p + idx_off + idx_len, 0};
+    uint64_t cur_off = 0;
+    int64_t  cur_ts = 0, p_acc = 0, c_acc = 0;
+    for (uint32_t b = 0; b < nblocks; b++) {
+        AuraBlockInfo *bi = &f->blocks[b];
+        cur_off += br_uv(&ir);
+        bi->offset      = cur_off;
+        bi->len         = br_uv(&ir);
+        bi->parent_rows = (int64_t)br_uv(&ir);
+        bi->child_rows  = (f->schema.num_groups > 0) ? (int64_t)br_uv(&ir) : 0;
+        cur_ts          = wadd(cur_ts, br_sv(&ir));
+        bi->min_ts      = cur_ts;
+        bi->max_ts      = wadd(cur_ts, (int64_t)br_uv(&ir));
+        bi->crc32       = br_u32le(&ir);
+        bi->parent_row0 = p_acc;
+        bi->child_row0  = c_acc;
+        if (ir.err || bi->parent_rows < 0 || bi->child_rows < 0 ||
+            bi->offset < 16ULL + hlen || bi->offset + bi->len > idx_off)
+            return AURA_ERR_CORRUPT;
+        p_acc += bi->parent_rows;
+        c_acc += bi->child_rows;
+    }
+    if (ir.err || ir.p != ir.end) return AURA_ERR_CORRUPT;
+    f->tot_parent = p_acc;
+    f->tot_child  = c_acc;
+    return AURA_OK;
+}
+
+int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
+    if (!out || !data || len < 36) return AURA_ERR_ARGS;
+    AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
+    if (!f) return AURA_ERR_NOMEM;
+    f->data = data;
+    f->len  = len;
+    int rc = parse_aura_container(f, verify_crc);
+    if (rc != AURA_OK) { aura_file_close(f); return rc; }
+    *out = f;
+    return AURA_OK;
+}
+
+int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
+    if (!out || !path) return AURA_ERR_ARGS;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return AURA_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 36) {
+        int err = (st.st_size < 36) ? AURA_ERR_CORRUPT : AURA_ERR_IO;
+        close(fd);
+        return err;
+    }
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return AURA_ERR_IO;
+
+    AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
+    if (!f) { munmap(map, (size_t)st.st_size); return AURA_ERR_NOMEM; }
+    f->data    = (const uint8_t *)map;
+    f->len     = (int64_t)st.st_size;
+    f->is_mmap = 1;
+    int rc = parse_aura_container(f, verify_crc);
+    if (rc != AURA_OK) { aura_file_close(f); return rc; }
+    *out = f;
+    return AURA_OK;
+}
+
+void aura_file_close(AuraFile *f) {
+    if (!f) return;
+    if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
+    free(f->blocks);
+    for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
+    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) {
+        for (uint32_t s = 0; s < f->dicts[i].count; s++) free(f->dicts[i].strs[s]);
+        free(f->dicts[i].strs);
+    }
+    free(f);
+}
+
+const AuraSchema    *aura_file_schema(const AuraFile *f) { return f ? &f->schema : NULL; }
+int64_t              aura_file_num_blocks(const AuraFile *f) { return f ? f->nblocks : 0; }
+int64_t              aura_file_parent_rows(const AuraFile *f) { return f ? f->tot_parent : 0; }
+int64_t              aura_file_child_rows(const AuraFile *f) { return f ? f->tot_child : 0; }
+const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t b) {
+    return (f && b >= 0 && b < f->nblocks) ? &f->blocks[b] : NULL;
+}
+
+uint64_t aura_file_deps_mask(const AuraFile *f, uint64_t want_mask) {
+    if (!f) return 0;
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < f->schema.num_slots; i++)
+        if (want_mask & (1ULL << i)) m |= f->deps_mask[i];
+    return m;
+}
+
+uint32_t aura_file_str_count(const AuraFile *f, uint32_t slot_idx) {
+    return (f && slot_idx < f->schema.num_slots) ? f->dicts[slot_idx].count : 0;
+}
+
+const char *aura_file_str_get(const AuraFile *f, uint32_t slot_idx, uint32_t str_id, uint32_t *out_len) {
+    if (!f || slot_idx >= f->schema.num_slots || str_id >= f->dicts[slot_idx].count) return NULL;
+    const char *s = f->dicts[slot_idx].strs[str_id];
+    if (out_len) *out_len = (uint32_t)strlen(s);
+    return s;
+}
+
+uint32_t       aura_file_meta_count(const AuraFile *f) { return f ? f->nmeta : 0; }
+const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx) { return (f && idx < f->nmeta) ? f->meta[idx].key : NULL; }
+const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len) {
+    if (!f || idx >= f->nmeta) return NULL;
+    if (out_len) *out_len = f->meta[idx].len;
+    return f->meta[idx].val;
+}
+
+int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
+                            int has_end, int64_t end_ts,
+                            int64_t *out_b0, int64_t *out_b1,
+                            int64_t *out_parent_rows, int64_t *out_child_rows) {
+    if (!f || !out_b0 || !out_b1) return AURA_ERR_ARGS;
+    int64_t b0 = 0, b1 = f->nblocks;
+    if (has_start || has_end) {
+        b0 = f->nblocks;
+        b1 = 0;
+        for (int64_t b = 0; b < f->nblocks; b++) {
+            const AuraBlockInfo *bi = &f->blocks[b];
+            if (has_start && bi->max_ts < start_ts) continue;
+            if (has_end && bi->min_ts > end_ts) continue;
+            if (b < b0) b0 = b;
+            if (b + 1 > b1) b1 = b + 1;
+        }
+        if (b0 >= b1) { b0 = 0; b1 = 0; }
+    }
+    *out_b0 = b0;
+    *out_b1 = b1;
+    int64_t pr = 0, cr = 0;
+    for (int64_t b = b0; b < b1; b++) {
+        pr += f->blocks[b].parent_rows;
+        cr += f->blocks[b].child_rows;
+    }
+    if (out_parent_rows) *out_parent_rows = pr;
+    if (out_child_rows)  *out_child_rows  = cr;
+    return AURA_OK;
+}
+
+/* Persistent Thread Pool (fork-safe, thread-local WorkerScratch reuse) */
+static pthread_key_t g_ws_key;
+static pthread_once_t g_ws_once = PTHREAD_ONCE_INIT;
+static void tls_ws_free(void *p) { if (p) { ws_free((WorkerScratch *)p); free(p); } }
+static void tls_ws_init(void) { pthread_key_create(&g_ws_key, tls_ws_free); }
+
+static WorkerScratch *tls_ws_take(void) {
+    pthread_once(&g_ws_once, tls_ws_init);
+    WorkerScratch *ws = (WorkerScratch *)pthread_getspecific(g_ws_key);
+    if (ws) { pthread_setspecific(g_ws_key, NULL); return ws; }
+    ws = (WorkerScratch *)calloc(1, sizeof(WorkerScratch));
+    if (!ws || bht_init(&ws->bht, 4096) < 0) { ws_free(ws); free(ws); return NULL; }
+    return ws;
+}
+
+static void tls_ws_give(WorkerScratch *ws) {
+    if (!ws) return;
+    if (ws->bht.cap > (1ULL << 18) || ws->row_cap > (1LL << 21)) { ws_free(ws); free(ws); return; }
+    if (pthread_getspecific(g_ws_key) || pthread_setspecific(g_ws_key, ws) != 0) {
+        ws_free(ws); free(ws);
+    }
+}
+
+typedef struct {
+    const AuraFile  *file;
+    int64_t          b0, b1;
+    int64_t          base_p0, base_c0;
+    uint64_t         exec_mask;
+    uint64_t         want_mask;
+    AuraColOut      *out_cols;
+    int64_t        **out_gc;
+    const DepthSink *dsink;
+    int              verify_crc;
+    int              use_nt;
+    int64_t          next_idx;
+    int              rc;
+} ReadJob;
+
+static void *read_worker(void *arg) {
+    ReadJob *J = (ReadJob *)arg;
+    WorkerScratch *ws = tls_ws_take();
+    if (!ws) {
+        int z = 0;
+        __atomic_compare_exchange_n(&J->rc, &z, AURA_ERR_NOMEM, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    const AuraFile *f = J->file;
+    for (;;) {
+        if (__atomic_load_n(&J->rc, __ATOMIC_RELAXED) != 0) break;
+        int64_t b = __atomic_fetch_add(&J->next_idx, 1, __ATOMIC_RELAXED);
+        if (b >= J->b1) break;
+        const AuraBlockInfo *bi = &f->blocks[b];
+        const uint8_t *bptr = f->data + bi->offset;
+        if (J->verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32) {
+            int z = 0;
+            __atomic_compare_exchange_n(&J->rc, &z, AURA_ERR_CRC, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        int rc = decode_block(&f->schema, ws, bptr, (int64_t)bi->len,
+                              bi->parent_rows, bi->child_rows,
+                              bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
+                              J->exec_mask, J->want_mask, J->out_cols, J->out_gc,
+                              J->dsink, J->use_nt);
+        if (rc != AURA_OK) {
+            int z = 0;
+            __atomic_compare_exchange_n(&J->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+    tls_ws_give(ws);
+    return NULL;
+}
+
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  go, done;
+    int             n, want, active, busy;
+    int64_t         gen;
+    ReadJob        *job;
+} g_pool = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, NULL};
+
+static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
+static void pool_fork_child(void) {
+    pthread_mutex_init(&g_pool.mu, NULL);
+    pthread_cond_init(&g_pool.go, NULL);
+    pthread_cond_init(&g_pool.done, NULL);
+    g_pool.n = g_pool.want = g_pool.active = g_pool.busy = 0;
+    g_pool.gen = 0; g_pool.job = NULL;
+}
+static void pool_init_once(void) { pthread_atfork(NULL, NULL, pool_fork_child); }
+
+static void *pool_thread_main(void *unused) {
+    (void)unused;
+    int64_t seen = 0;
+    pthread_mutex_lock(&g_pool.mu);
+    for (;;) {
+        while (!(g_pool.want > 0 && g_pool.gen != seen))
+            pthread_cond_wait(&g_pool.go, &g_pool.mu);
+        seen = g_pool.gen;
+        g_pool.want--;
+        g_pool.active++;
+        ReadJob *J = g_pool.job;
+        pthread_mutex_unlock(&g_pool.mu);
+        read_worker(J);
+        pthread_mutex_lock(&g_pool.mu);
+        if (--g_pool.active == 0) pthread_cond_signal(&g_pool.done);
+    }
+    return NULL;
+}
+
+static int run_read_job(ReadJob *J, int32_t nthreads) {
+    int64_t nb = J->b1 - J->b0;
+    if (nb <= 0) return AURA_OK;
+    if (nthreads <= 0) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        nthreads = ncpu > 0 ? (int32_t)ncpu : 4;
+    }
+    if (nthreads > nb) nthreads = (int32_t)nb;
+    if (nthreads > 64) nthreads = 64;
+    if (nthreads <= 1) {
+        read_worker(J);
+        return J->rc;
+    }
+
+    pthread_once(&g_pool_once, pool_init_once);
+    int helpers = nthreads - 1;
+    pthread_mutex_lock(&g_pool.mu);
+    if (!g_pool.busy) {
+        g_pool.busy = 1;
+        while (g_pool.n < helpers) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, pool_thread_main, NULL) != 0) break;
+            pthread_detach(th);
+            g_pool.n++;
+        }
+        g_pool.job  = J;
+        g_pool.want = helpers < g_pool.n ? helpers : g_pool.n;
+        g_pool.gen++;
+        pthread_cond_broadcast(&g_pool.go);
+        pthread_mutex_unlock(&g_pool.mu);
+
+        read_worker(J);
+
+        pthread_mutex_lock(&g_pool.mu);
+        g_pool.want = 0;
+        while (g_pool.active > 0) pthread_cond_wait(&g_pool.done, &g_pool.mu);
+        g_pool.job  = NULL;
+        g_pool.busy = 0;
+        pthread_mutex_unlock(&g_pool.mu);
+        return J->rc;
+    }
+    pthread_mutex_unlock(&g_pool.mu);
+
+    /* Fallback if pool is busy on another thread */
+    pthread_t th[64];
+    int started = 0;
+    for (int i = 0; i < helpers; i++)
+        if (pthread_create(&th[i], NULL, read_worker, J) == 0) started++;
+    read_worker(J);
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    return J->rc;
+}
+
+int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
+                          uint64_t want_mask, AuraColOut *out_cols,
+                          int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
+    if (!f || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    if (b0 == b1) return AURA_OK;
+
+    uint64_t exec_mask = aura_file_deps_mask(f, want_mask);
+    int64_t tot_p = 0, tot_c = 0;
+    for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
+    int n_out_cols = __builtin_popcountll(want_mask);
+    int use_nt = ((tot_p + tot_c) * 8LL * (n_out_cols ? n_out_cols : 1)) >= NT_THRESH;
+
+    ReadJob J = {
+        .file       = f,
+        .b0         = b0,
+        .b1         = b1,
+        .base_p0    = f->blocks[b0].parent_row0,
+        .base_c0    = f->blocks[b0].child_row0,
+        .exec_mask  = exec_mask,
+        .want_mask  = want_mask,
+        .out_cols   = out_cols,
+        .out_gc     = out_group_counts,
+        .dsink      = NULL,
+        .verify_crc = verify_crc,
+        .use_nt     = use_nt,
+        .next_idx   = b0,
+        .rc         = AURA_OK
+    };
+    return run_read_job(&J, nthreads);
+}
+
+int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
+                         int as_float, int64_t *out_ts,
+                         void *out_bid_px, void *out_bid_qty,
+                         void *out_ask_px, void *out_ask_qty,
+                         int32_t nthreads, int verify_crc) {
+    if (!f || b0 < 0 || b1 < b0 || b1 > f->nblocks || depth < 1 || depth > 64) return AURA_ERR_ARGS;
+    if (!out_bid_px || !out_bid_qty || !out_ask_px || !out_ask_qty) return AURA_ERR_ARGS;
+    if (b0 == b1) return AURA_OK;
+
+    uint64_t want = 0;
+    for (uint32_t i = 0; i < f->schema.num_slots; i++) {
+        if (f->schema.slots[i].pred_op == AURA_OP_LADDER ||
+            f->schema.slots[i].pred_op == AURA_OP_STATE) {
+            want |= (1ULL << i);
+            break;
+        }
+    }
+    /* Ensure both ladder_slot and primary state_slot are included */
+    for (uint32_t i = 0; i < f->schema.num_slots; i++) {
+        if (f->schema.slots[i].pred_op == AURA_OP_LADDER) want |= (1ULL << i);
+        if (f->schema.slots[i].pred_op == AURA_OP_STATE) { want |= (1ULL << i); break; }
+    }
+    if (out_ts && f->schema.ts_slot >= 0) want |= (1ULL << f->schema.ts_slot);
+
+    DepthSink ds = {
+        .depth_k  = depth,
+        .as_float = as_float,
+        .out_ts   = out_ts,
+        .bid_px   = out_bid_px,
+        .bid_qty  = out_bid_qty,
+        .ask_px   = out_ask_px,
+        .ask_qty  = out_ask_qty
+    };
+    ReadJob J = {
+        .file       = f,
+        .b0         = b0,
+        .b1         = b1,
+        .base_p0    = f->blocks[b0].parent_row0,
+        .base_c0    = f->blocks[b0].child_row0,
+        .exec_mask  = aura_file_deps_mask(f, want),
+        .want_mask  = 0,
+        .out_cols   = NULL,
+        .out_gc     = NULL,
+        .dsink      = &ds,
+        .verify_crc = verify_crc,
+        .use_nt     = 0,
+        .next_idx   = b0,
+        .rc         = AURA_OK
+    };
+    return run_read_job(&J, nthreads);
+}
+
+/* =========================================================================
+   12. Zero-Allocation L2-Resident Block Scanner (AuraBlockBuf)
+   ========================================================================= */
+
+AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, uint64_t float_mask) {
+    if (!s) return NULL;
+    AuraBlockBuf *b = (AuraBlockBuf *)calloc(1, sizeof(AuraBlockBuf));
+    if (!b) return NULL;
+    for (uint32_t i = 0; i < s->num_slots; i++)
+        b->col_is_f64[i] = (uint8_t)((float_mask >> i) & 1ULL);
+    return b;
+}
+
+static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, int64_t nc) {
+    if (np > b->cap_parent) {
+        int64_t ncap = np < 65536 ? 65536 : np;
+        for (int g = 0; g < s->num_groups; g++) {
+            free(b->group_counts[g]);
+            b->group_counts[g] = (int64_t *)malloc(sizeof(int64_t) * (size_t)ncap);
+            if (!b->group_counts[g]) return AURA_ERR_NOMEM;
+        }
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (s->slots[i].axis != 0) continue;
+            size_t esz = (s->slots[i].phys_kind == AURA_KIND_BOOL) ? 1
+                       : (s->slots[i].phys_kind == AURA_KIND_STR)  ? 4
+                       : (s->slots[i].phys_kind == AURA_KIND_BYTES16) ? 16 : 8;
+            free(b->cols[i]);
+            b->cols[i] = malloc(esz * (size_t)ncap);
+            if (!b->cols[i]) return AURA_ERR_NOMEM;
+            if (s->slots[i].slot_flags & AURA_SF_NULLABLE) {
+                free(b->nulls[i]);
+                b->nulls[i] = (uint8_t *)malloc((size_t)ncap);
+                if (!b->nulls[i]) return AURA_ERR_NOMEM;
+            }
+        }
+        b->cap_parent = ncap;
+    }
+    if (nc > b->cap_child) {
+        int64_t ncap = nc < 262144 ? 262144 : nc;
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (s->slots[i].axis != 1) continue;
+            size_t esz = (s->slots[i].phys_kind == AURA_KIND_BOOL) ? 1
+                       : (s->slots[i].phys_kind == AURA_KIND_STR)  ? 4
+                       : (s->slots[i].phys_kind == AURA_KIND_BYTES16) ? 16 : 8;
+            free(b->cols[i]);
+            b->cols[i] = malloc(esz * (size_t)ncap);
+            if (!b->cols[i]) return AURA_ERR_NOMEM;
+            if (s->slots[i].slot_flags & AURA_SF_NULLABLE) {
+                free(b->nulls[i]);
+                b->nulls[i] = (uint8_t *)malloc((size_t)ncap);
+                if (!b->nulls[i]) return AURA_ERR_NOMEM;
+            }
+        }
+        b->cap_child = ncap;
+    }
+    return AURA_OK;
+}
+
+int aura_file_scan_block(const AuraFile *f, int64_t block_idx, uint64_t want_mask,
+                         AuraBlockBuf *buf, int verify_crc) {
+    if (!f || !buf || block_idx < 0 || block_idx >= f->nblocks) return AURA_ERR_ARGS;
+    const AuraBlockInfo *bi = &f->blocks[block_idx];
+    int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
+    if (rc != AURA_OK) return rc;
+
+    const uint8_t *bptr = f->data + bi->offset;
+    if (verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
+        return AURA_ERR_CRC;
+
+    AuraColOut outs[AURA_MAX_SLOTS] = {0};
+    for (uint32_t i = 0; i < f->schema.num_slots; i++) {
+        outs[i].data       = buf->cols[i];
+        outs[i].nulls      = buf->nulls[i];
+        outs[i].out_is_f64 = buf->col_is_f64[i];
+    }
+
+    WorkerScratch *ws = tls_ws_take();
+    if (!ws) return AURA_ERR_NOMEM;
+    rc = decode_block(&f->schema, ws, bptr, (int64_t)bi->len,
+                      bi->parent_rows, bi->child_rows, 0, 0,
+                      aura_file_deps_mask(f, want_mask), want_mask,
+                      outs, buf->group_counts, NULL, 0);
+    tls_ws_give(ws);
+    if (rc == AURA_OK) {
+        buf->parent_rows = bi->parent_rows;
+        buf->child_rows  = bi->child_rows;
+    }
+    return rc;
+}
+
+void aura_block_buf_destroy(AuraBlockBuf *b) {
+    if (!b) return;
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(b->group_counts[g]);
+    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(b->cols[i]); free(b->nulls[i]); }
+    free(b);
+}
