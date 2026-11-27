@@ -1,0 +1,3 @@
+include LICENSE README.md
+include csrc/aura.c csrc/aura.h
+recursive-include python/tests *.py

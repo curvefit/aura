@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aura-format"
+version = "0.3.0"
+description = "Compact columnar file format for time series, market data and order books"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["numpy>=1.22"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving :: Compression",
+]
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=14.0"]
+dev = ["pytest>=7.0", "pyarrow>=14.0"]
+
+[project.urls]
+Repository = "https://github.com/curvefit/aura"
+Specification = "https://github.com/curvefit/aura/blob/main/docs/SPEC.md"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["aura"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]

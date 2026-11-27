@@ -14,3 +14,6 @@ __pycache__/
 .venv/
 .env
 .env.*
+/build/
+/.claude/
+/dist/
