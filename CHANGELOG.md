@@ -1,0 +1,60 @@
+# Changelog
+
+Notable changes to the file format, the C core and the Python and Rust bindings.
+
+## 0.3.0
+
+### File format
+
+- The format version is now **2**. Version 1 files are refused with a clear error; rewrite them from
+  their source data.
+- Columns that are omitted while a condition column is zero (`OMIT_WHEN_ZERO`) carry one flag byte per
+  block, so a block that breaks the rule is stored in full instead of being rejected.
+- Order-book blocks carry one mode byte for the price ladder. In the new mode a level's price is coded
+  against the next level already resting in the book, which makes repeated snapshots of the same levels
+  almost free.
+- Lead prices are reset at every block, so a block never depends on the one before it.
+
+### Core
+
+- Fixed every memory-safety and undefined-behaviour finding from a fuzzing pass over the reader and the
+  writer: out-of-bounds reads on damaged files, signed overflow in the predictors and the book state,
+  unchecked row and child counts, and missing schema checks. The test suite runs under AddressSanitizer
+  and UndefinedBehaviorSanitizer in CI, for the AVX2 build.
+- The writer validates the schema when it is opened and reports exactly what is wrong.
+- Small batches are gathered into full blocks, so the file no longer depends on batch size.
+- Book state costs time and memory in proportion to the live levels, not to every level ever seen.
+- `aura_file_slot_bytes` reports the stored size of every column.
+- The build without AVX2 compiles without warnings.
+
+### Python
+
+- Floats are exact by default. Columns of short decimals are stored as scaled integers, all other
+  floats as raw bits; float16 and float32 keep their type; NaN, infinities and -0.0 survive.
+- Nulls work in every column type and in every batch of a streamed write.
+- Arrow schemas, column order, time zones, timestamp units, dates, times, durations, decimals,
+  dictionary-encoded columns and binary columns round-trip.
+- Text columns of canonical integers, fixed-layout digit strings (clock times, padded ids) and UUIDs are
+  stored as numbers and restored byte for byte.
+- `write_book` stores a flat table of level updates as an order book and returns the same table on read.
+- A wide table of book snapshots (`bid_0_price`, `bid_0_size`, ...) is stored as an order book
+  automatically and read back as the same wide table (`fold=False` turns this off).
+- `info()` reports compressed bytes per column, file size and overhead.
+- `Writer` writes to a temporary file and renames it on finish.
+
+### Rust
+
+- Batch columns are matched to the schema by name and validated before anything is written.
+- Errors have kinds, carry the file path and the OS error, and the command-line tool prints a message
+  and exits with status 1 instead of panicking.
+- Float values that are not exact at their decimal scale are refused unless rounding is switched on.
+- `range()` on a file without a time column is an error; the time column can be chosen explicitly.
+- The writer writes to a temporary file and renames it on finish.
+- The scanner returns only the requested columns and exposes null masks and group counts.
+- The C core is compiled with the `cc` crate; `AURA_NO_SIMD=1` builds without AVX2.
+- The unused `parquet-io` feature and its dependencies are gone.
+- New `aura head`, `aura --version` and a fuller `aura info`.
+
+## Earlier versions
+
+See the git history.

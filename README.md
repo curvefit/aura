@@ -1,103 +1,218 @@
-# Aura (`.aura`)
+# Aura
 
-**Aura** is a unified, causal-DAG and seeded-state columnar event format for sequential, hierarchical, and market microstructure data (trades, BBO quotes, OHLCV bars, L2/L3 order books, and arbitrary user schemas), powered by a zero-dependency C11 + AVX2/BMI2/PCLMUL core with ergonomic **Rust** and **Python** bindings.
+Aura (`.aura`) is a compact columnar file format for ordered event data: trades, quotes, bars, sensor
+logs, and level-2 order books. It is lossless and needs no configuration. On the market-data files we
+tested it is about half the size of Parquet with zstd for trades and quotes, and a fifth to a third for
+order books ([numbers below](#size-on-real-files)).
 
----
+- **Exact round trip.** The same column names, order, types, values (floats bit for bit, including NaN
+  and -0.0) and nulls come back. Nothing is rounded unless you ask for it.
+- **No tuning.** `aura.write(path, table)` picks an encoding for every column from the data.
+- **Reads only what you ask for.** Column projection and time-range reads decode only the blocks and
+  columns they need. Every block has a checksum.
+- **Understands order books.** A file of book updates keeps the resting book, so you can read the top
+  *K* levels at any time of day without replaying from midnight.
+- A C11 core with no dependencies, with **Python** and **Rust** bindings and a small command-line tool.
 
-## Why Aura?
+Status: beta. The file format is at version 2 and may still change before 1.0; a reader refuses files of
+a version it does not know instead of guessing.
 
-Existing formats force an uncomfortable tradeoff on sequential and order book data:
+## Install
 
-| Capability | Apache Parquet | Databento DBN | Vortex | **Aura (`.aura` v1)** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Compression model** | Independent columns + Zstd | Fixed C structs + Zstd | Cascaded lightweight codecs | **Causal Column DAG + Seeded Key-Value State** |
-| **Column projection** | Yes | No (row-major) | Yes | **Yes ($O(1)$ 2-instruction `deps_mask` skip)** |
-| **Arbitrary user columns** | Yes | No (rigid structs) | Yes | **Yes (`Int64`, `Float64`, `Bool`, `Bytes16`, `Str`, `Nullable`)** |
-| **Mid-day order book seek** | Replay from 00:00 or store bloated snapshots | Replay from 00:00 or fixed MBP-10 | No stateful replay | **1–3 ms random seek + instant `depth=K` view via block seeds** |
-| **CPU inner loop** | Byte LZ77 + Huffman | Zstd byte stream | Bitpacking / gather | **`VPSHUFB` 32-way register-LUT ANS + `VPCLMULQDQ` prefix-XOR** |
+Aura is not on PyPI or crates.io yet. Build it from a clone:
 
-### Three Core Ideas
+```bash
+git clone https://github.com/curvefit/aura && cd aura
 
-1. **Causal Column DAG (Zero-Bloat Cross-Column Prediction):** Each column $i$ can predict itself from earlier columns $j < i$ using total wrapping `int64 -> int64` operators (`STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT`). In OHLCV bars, `close` predicts off `open`, `high` off `max(open, close)`, and `low` off `min(open, close)`. Every predictor is total: even anomalous rows (`high < open`, crossed quotes, negative deltas) round-trip bit-exactly.
-2. **2-Axis Relational Events + Seeded Stateful Blocks:** Hierarchical events like L2 order books have a **Parent** axis (messages) and a **Child** axis (`bids`, `asks` level updates). Every 64K-row block stores a compact resting `BookHT` seed at its header, enabling embarrassedly parallel multi-core decoding and instant mid-file seeks (`depth=1` BBO or `depth=10` Top-10) without replaying from the start of the day.
-3. **`VPSHUFB` Hardware Co-Design:** Residual alphabets are split into `15` hot symbols + `1` cold escape so both 32-way interleaved ANS symbol lookup and 16-wide dictionary value resolution execute inside 256-bit YMM registers via single-cycle `_mm256_shuffle_epi8` (`VPSHUFB`), eliminating `vpgatherdd` stalls.
+pip install .            # Python package `aura` (NumPy required; pyarrow, pandas, polars optional)
+cargo build --release    # Rust crate and the `aura` command-line tool
+```
 
----
+Requirements: a C11 compiler (gcc or clang). The Python package needs an x86-64 CPU with AVX2 (any Intel
+or AMD CPU from about 2015 on). The Rust crate also builds for x86-64 without AVX2 (`AURA_NO_SIMD=1`) and
+for aarch64, using the portable code path. Development and testing happen on Linux.
 
-## Quick Start
+## Python
 
-### Python
+```python
+import numpy as np
+import aura
+
+n = 100_000
+table = {
+    "ts": 1_700_000_000_000 + np.arange(n) * 250,           # integer milliseconds
+    "symbol": np.array(["ES", "NQ"], dtype=object)[np.arange(n) % 2],
+    "price": np.round(5000 + np.cumsum(np.random.default_rng(0).integers(-2, 3, n)) * 0.25, 2),
+    "qty": np.random.default_rng(1).integers(1, 50, n),
+}
+
+aura.write("ticks.aura", table)                 # dict of arrays, Arrow table, pandas or polars frame
+back = aura.read("ticks.aura")                  # {"ts": array, "symbol": array, ...}
+assert all(np.array_equal(back[k], table[k]) for k in table)
+
+# Only two columns, only one minute of the day (inclusive bounds on the time column)
+part = aura.read("ticks.aura", columns=["ts", "price"],
+                 start="2023-11-14T22:14:00Z", end="2023-11-14T22:15:00Z")
+
+# One block (65,536 rows) at a time, in bounded memory
+total = sum(int(block["qty"].sum()) for block in aura.scan("ticks.aura", columns=["qty"]))
+
+# What is in the file: columns, types, encodings, compressed bytes per column, time range
+print(aura.info("ticks.aura")["columns"][2])
+```
+
+`aura.read(..., as_arrow=True)` returns a `pyarrow.Table` with the original schema, and
+`aura.read_pandas` a DataFrame. To write a file piece by piece:
 
 ```python
 import aura
 
-# 1. Zero-config write & read (auto-discovers decimal scales & causal predictors in <0.3 ms)
-aura.write("trades.aura", df)
-cols = aura.read("trades.aura", columns=["ts", "price"], start="2026-01-07T14:30:00Z")
-
-# 2. L2 Order Book: materialize Top-10 resting book from any mid-day timestamp window!
-aura.write("book.aura", flat_book_df, group_by=("ts", "side"), schema=aura.book(2, 4))
-top10 = aura.read("book.aura", start=t0, end=t1, depth=10)
-# -> {"ts": (N,), "bid_px": (N, 10), "bid_qty": (N, 10), "ask_px": (N, 10), "ask_qty": (N, 10)}
-
-# 3. Zero-allocation L2-cache-resident block scanner
-total_notional = 0.0
-for blk in aura.scan("trades.aura", columns=["price", "qty"], as_float=True):
-    total_notional += (blk["price"] * blk["qty"]).sum()
+with aura.Writer("stream.aura") as w:
+    for start in range(0, 300_000, 1000):
+        w.write({"ts": list(range(start, start + 1000)), "v": [1.5] * 1000})
 ```
 
-### Rust
+Batches can be any size; the writer gathers rows into full blocks. The file appears under its name only
+when the writer finishes, so a crash never leaves a half-written file behind.
+
+**Supported column types:** all integer widths, float16/32/64, bool, text, bytes, 16-byte ids, timestamps
+(any unit and time zone), dates, times, durations and decimals that fit 64 bits; nulls in every type. Up
+to 255 columns. Nested columns (lists, structs) are refused with a message that says so.
+
+### Order books
+
+```python
+import numpy as np
+import aura
+
+rng = np.random.default_rng(2)
+n = 50_000
+updates = {
+    "ts": 1_700_000_000_000 + np.cumsum(rng.integers(0, 20, n)),
+    "side": np.where(rng.integers(0, 2, n) == 1, "bid", "ask").astype(object),
+    "price": np.round(100 + rng.integers(-50, 50, n) * 0.01, 2),
+    "qty": np.round(rng.integers(0, 40, n) * 0.5, 1),          # quantity 0 removes the level
+}
+aura.write_book("book.aura", updates)
+
+same = aura.read("book.aura")                    # the update rows, exactly as written
+top = aura.read("book.aura", depth=5, start=int(updates["ts"][40_000]))
+print(top["bid_px"].shape)                       # (messages, 5): best five bids after every message
+```
+
+A table of book *snapshots* with one price and one quantity column per level (`bid_0_price`,
+`bid_0_size`, ... or `bids[0].price`, `bids[0].amount`, ...) needs nothing special: `aura.write` recognises
+the layout, stores it as an order book, and `aura.read` returns the same wide table. Pass `fold=False` to
+store the columns as they are.
+
+## Rust
 
 ```rust
-use aura::{Batch, Column, read, scan, write};
+use aura::{read, write, Batch, Column};
 
 fn main() -> aura::Result<()> {
     let batch = Batch::new(vec![
-        ("ts",    Column::Int64(vec![1_700_000_000_000, 1_700_000_000_005, 1_700_000_000_012])),
-        ("side",  Column::Bool(vec![false, true, false])),
-        ("price", Column::Fixed64 { values: vec![585_025, 585_000, 585_050], scale: 2 }),
-        ("qty",   Column::Fixed64 { values: vec![12, 4, 8], scale: 0 }),
+        ("ts", Column::Int64(vec![1000, 1004, 1008])),
+        ("side", Column::Bool(vec![false, true, false])),
+        // fixed point: 5000.00, 4999.75, 5000.25
+        ("price", Column::Fixed64 { values: vec![500_000, 499_975, 500_025], scale: 2 }),
+        ("qty", Column::Fixed64 { values: vec![10, 25, 15], scale: 0 }),
     ])?;
+    write("trades.aura", &batch)?;
 
-    write("es_trades.aura", &batch)?;
-
-    // Projected multi-core read with exact timestamp range
-    let slice = read("es_trades.aura")
-        .columns(&["ts", "price"])
-        .range(1_700_000_000_000..=1_700_000_000_010)
-        .floats(true)
-        .finish()?;
-
-    // Zero-allocation L2-resident scanner
-    let mut scanner = scan("es_trades.aura")?.with_columns(&["price", "qty"])?;
-    while let Some(blk) = scanner.next_block()? {
-        let px = blk.i64_slice(2).unwrap();
-        let qt = blk.i64_slice(3).unwrap();
-        std::hint::black_box((px.len(), qt.len()));
-    }
+    // Two columns of the rows with ts in 1004..=1008, prices as f64
+    let got = read("trades.aura").columns(&["ts", "price"]).range(1004..=1008).floats(true).finish()?;
+    assert_eq!(got.column("price").unwrap().as_f64().unwrap(), &[4999.75, 5000.25]);
     Ok(())
 }
 ```
 
-### CLI
+`examples/` has complete programs for streaming writes, nullable and string columns, and order books
+(`cargo run --release --example order_book`). `cargo doc --open` shows the full API.
+
+The Python binding stores type information (time zones, decimal precision, column order, text stored as
+numbers) as JSON in the file's metadata. The Rust crate reads the stored columns and exposes that
+metadata as it is; it does not interpret it.
+
+### Command line
 
 ```bash
-# Build CLI (with optional Parquet conversion support)
-cargo build --release --features parquet-io
-
-# Inspect file schema, resolved causal predictors, and block directory stats
-./target/release/aura info trades.aura
-
-# Convert Parquet <-> Aura and run read/scan speed benchmarks
-./target/release/aura from-parquet input.parquet output.aura
-./target/release/aura bench output.aura --threads 8
+aura info trades.aura              # columns, rows, blocks, time range, sizes, metadata keys
+aura verify trades.aura            # check every checksum and decode every block
+aura head trades.aura -n 5         # first rows as tab-separated text
+aura bench trades.aura --threads 8 # time a full read and a block scan
 ```
 
----
+## Size on real files
 
-## Specification & Architecture
+Every file below was written with `aura.write(path, table)` and no options, read back, and compared with
+the source table: all of them are identical. Parquet was written by pyarrow with zstd at its default
+level and at level 19. Sizes are in bytes.
 
-See [docs/SPEC.md](docs/SPEC.md) for the complete `.aura` v1 wire format specification, predictor algebra, `BookHT` block seed layout, `VPSHUFB` `CODER_SHUF32` bitstream, and `AIX1` trailer format.
+| Data | Rows | Columns | Aura | Parquet zstd | Parquet zstd-19 | Aura / Parquet zstd |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Futures trades, one day | 1,959,946 | 8 | 4,593,445 | 12,403,332 | 11,614,193 | 37% |
+| Spot trades, one day | 2,190,208 | 6 | 11,624,577 | 23,426,759 | 21,674,984 | 50% |
+| US equity trades, one day | 748,242 | 12 | 4,929,120 | 10,420,220 | 8,817,430 | 47% |
+| US equity quotes, one day | 4,908,146 | 11 | 35,870,222 | 72,661,031 | 56,818,589 | 49% |
+| Futures quotes, one day | 1,210,001 | 8 | 4,592,854 | 13,594,289 | 13,240,793 | 34% |
+| Spot best bid and offer, one day | 713,858 | 5 | 4,395,834 | 8,835,987 | 7,715,540 | 50% |
+| Derivatives ticker, one day | 118,524 | 11 | 725,794 | 2,752,367 | 2,082,941 | 26% |
+| Five-minute metric bars, 19 files | 169,632 | 3 to 15 | 6,937,545 | 11,269,256 | 10,680,870 | 62% |
+| Order-book updates (`write_book`) | 3,943,331 | 6 | 11,216,242 | 32,215,116 | 28,769,539 | 35% |
+| Top-20 book snapshots, wide table | 140,676 | 83 | 4,068,664 | 16,627,444 | 14,604,555 | 24% |
+| Top-25 book snapshots, wide table | 1,429,796 | 104 | 16,435,483 | 88,261,672 | 77,656,707 | 19% |
+| **Total** | 17,532,360 | | **105,389,780** | 292,467,473 | 253,676,141 | **36%** |
+
+The inputs are public market-data samples. The order-book updates file is also 13,821,389 bytes with
+plain `aura.write`; the two snapshot tables were written with plain `aura.write`, which stores them as
+order books on its own. The script that produced the table
+writes each file once, so the numbers are exact and repeatable; we do not quote speeds here because the
+machine that ran it was busy with other work. Run `aura bench` on your own files for that.
+
+Aura is built for ordered numeric event data. On tables that are mostly free text, or whose rows have no
+order to exploit, expect it to be close to Parquet rather than far ahead.
+
+## How it works
+
+- **Prediction before coding.** Each column is predicted from its own earlier rows and, where it helps,
+  from columns to its left (a close from its open, an ask from its bid, a quantity from the quantity
+  resting at that price). Only the difference from the prediction is stored. The writer tries the
+  candidates on the first block and records its choice in the file header, so a reader needs no guessing.
+- **Exact decimals.** A float column whose values are all short decimals (prices, sizes) is stored as
+  integers with a scale; any other float column is stored as raw IEEE bits. Either way the bits you
+  wrote are the bits you read.
+- **Text that is really numbers.** Integer ids written as text, clock strings such as
+  `09:30:00.733235874`, and UUIDs are stored as numbers and formatted back byte for byte. Other text goes
+  through a per-column dictionary.
+- **Entropy coding.** Residuals are coded with an interleaved ANS coder whose tables fit in vector
+  registers, with bit-packing and sparse layouts where those are smaller.
+- **Independent blocks.** A file is a sequence of blocks of 65,536 rows. Each one decodes on its own, has
+  a CRC, and is listed in a directory with its time range, which is what makes time-range reads and
+  multi-threaded decoding possible.
+- **Order-book state.** A book file has two kinds of rows, messages and price levels. The codec tracks
+  the resting book while it encodes and decodes, and every block starts with a compact copy of the book,
+  so any block can be decoded alone and `depth=K` reads work from any point in the file.
+
+The full format is described in [docs/SPEC.md](docs/SPEC.md).
+
+## Limits
+
+- At most 255 columns; no nested types; decimals and integers must fit 64 bits (uint64 is supported).
+- Files are written once. To add rows, write a new file.
+- One time column per file is indexed for range reads.
+- Version 1 files (written before November 2026) are not readable by this version.
+
+## Development
+
+```bash
+pip install -e ".[dev]" && python -m pytest python/tests    # Python tests (they exercise the C core)
+cargo test --release                                        # Rust tests
+```
+
+CI also runs the Python tests against a build of the core with AddressSanitizer and
+UndefinedBehaviorSanitizer. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug or send a
+change, and [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## License
 
