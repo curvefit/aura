@@ -1,7 +1,10 @@
-use std::ffi::CString;
-use std::os::raw::c_void;
-use std::path::Path;
+use std::ffi::{CString, OsString};
+use std::fs::OpenOptions;
+use std::io;
+use std::os::raw::{c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::batch::{Batch, BatchColumn, Column};
 use crate::error::{check, Error, ErrorKind, Result};
@@ -9,41 +12,119 @@ use crate::ffi;
 use crate::schema::{fixed_name, Axis, Profile, Schema};
 use crate::util::path_cstring;
 
+/// Temporary file a file writer writes to, renamed onto `dest` by [`Writer::finish`].
+struct Target {
+    tmp: PathBuf,
+    dest: PathBuf,
+}
+
+/// Largest block size the format accepts.
+const MAX_BLOCK_ROWS: u32 = 1 << 24;
+
 /// Streaming writer for `.aura` files or in-memory buffers.
+///
+/// A file writer writes to a temporary file in the target's directory and renames it onto the target in
+/// [`Writer::finish`], so the target is either left as it was or replaced by a complete file. A writer
+/// that is dropped without `finish`, or whose `finish` fails, removes its temporary file.
 pub struct Writer {
     ptr: *mut ffi::AuraWriter,
     round_floats: bool,
+    target: Option<Target>,
 }
 
 unsafe impl Send for Writer {}
 
+fn check_writer_schema(schema: &Schema) -> Result<()> {
+    if schema.raw.block_target > MAX_BLOCK_ROWS {
+        return Err(Error::schema(format!(
+            "block size {} is too large (max {MAX_BLOCK_ROWS} rows)",
+            schema.raw.block_target
+        )));
+    }
+    Ok(())
+}
+
+/// Create a new, empty temporary file next to `dest`.
+fn create_temp(dest: &Path) -> Result<PathBuf> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = dest
+        .file_name()
+        .ok_or_else(|| Error::custom(format!("'{}' is not a file path", dest.display())))?;
+    let dir = match dest.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    loop {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(
+            ".tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = dir.join(tmp_name);
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(_) => return Ok(tmp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::io("cannot create", dest, e)),
+        }
+    }
+}
+
 impl Writer {
+    /// Writer for the file at `path`. An existing file is replaced only when [`Writer::finish`]
+    /// succeeds.
     pub fn create(path: impl AsRef<Path>, schema: &Schema) -> Result<Self> {
-        let path = path.as_ref();
-        let cpath = path_cstring(path)?;
+        check_writer_schema(schema)?;
+        let dest = path.as_ref();
+        if dest.is_dir() {
+            return Err(Error::io(
+                "cannot create",
+                dest,
+                io::Error::other("is a directory"),
+            ));
+        }
+        let tmp = create_temp(dest)?;
+        let mut w = Self {
+            ptr: ptr::null_mut(),
+            round_floats: false,
+            target: Some(Target {
+                tmp,
+                dest: dest.to_path_buf(),
+            }),
+        };
+        let tmp = &w.target.as_ref().expect("set above").tmp;
+        let cpath = path_cstring(tmp)?;
         let mut ptr = ptr::null_mut();
         let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &schema.raw) };
         if rc == ffi::AURA_ERR_IO {
-            return Err(Error::io(
-                "cannot create",
-                path,
-                std::io::Error::last_os_error(),
-            ));
+            return Err(Error::io("cannot create", dest, io::Error::last_os_error()));
         }
         check(rc)?;
-        Ok(Self {
-            ptr,
-            round_floats: false,
-        })
+        w.ptr = ptr;
+        Ok(w)
     }
 
+    /// Writer into memory; get the bytes with [`Writer::finish_into_vec`].
     pub fn create_memory(schema: &Schema) -> Result<Self> {
+        check_writer_schema(schema)?;
         let mut ptr = ptr::null_mut();
         check(unsafe { ffi::aura_writer_open_buf(&mut ptr, &schema.raw) })?;
         Ok(Self {
             ptr,
             round_floats: false,
+            target: None,
         })
+    }
+
+    /// `check` for calls that write: an I/O error names the target file and the OS error.
+    fn check_io(&self, rc: c_int, what: &str) -> Result<()> {
+        if rc == ffi::AURA_ERR_IO {
+            if let Some(t) = &self.target {
+                return Err(Error::io(what, &t.dest, io::Error::last_os_error()));
+            }
+        }
+        check(rc)
     }
 
     /// Whether float columns with a decimal scale may round values that are not exact at that scale
@@ -325,7 +406,7 @@ impl Writer {
             g_ptrs.as_ptr()
         };
 
-        check(unsafe {
+        let rc = unsafe {
             ffi::aura_writer_write_batch(
                 self.ptr,
                 batch.parent_rows() as i64,
@@ -333,22 +414,43 @@ impl Writer {
                 gp,
                 cin.as_ptr(),
             )
-        })
+        };
+        self.check_io(rc, "cannot write")
     }
 
-    pub fn finish(self) -> Result<()> {
-        check(unsafe { ffi::aura_writer_finish(self.ptr) })
+    /// Write the dictionaries, the block directory and the trailer. For a file writer, then flush the
+    /// temporary file to disk and rename it onto the target path.
+    pub fn finish(mut self) -> Result<()> {
+        let rc = unsafe { ffi::aura_writer_finish(self.ptr) };
+        self.check_io(rc, "cannot write")?;
+        unsafe { ffi::aura_writer_close(self.ptr) };
+        self.ptr = ptr::null_mut();
+        if let Some(t) = &self.target {
+            std::fs::File::open(&t.tmp)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| Error::io("cannot write", &t.dest, e))?;
+            std::fs::rename(&t.tmp, &t.dest)
+                .map_err(|e| Error::io("cannot replace", &t.dest, e))?;
+            self.target = None;
+        }
+        Ok(())
     }
 
+    /// Finish an in-memory writer and return the file's bytes.
     pub fn finish_into_vec(self) -> Result<Vec<u8>> {
+        if self.target.is_some() {
+            return Err(Error::custom(
+                "finish_into_vec needs an in-memory writer (Writer::create_memory); use finish",
+            ));
+        }
         check(unsafe { ffi::aura_writer_finish(self.ptr) })?;
         let mut len: i64 = 0;
         let p = unsafe { ffi::aura_writer_buf_data(self.ptr, &mut len) };
-        if p.is_null() || len < 0 {
-            return Err(Error::custom("not an in-memory writer"));
+        let len = usize::try_from(len).map_err(|_| Error::from_code(ffi::AURA_ERR_ARGS))?;
+        if p.is_null() {
+            return Ok(Vec::new());
         }
-        let slice = unsafe { std::slice::from_raw_parts(p, len as usize) };
-        Ok(slice.to_vec())
+        Ok(unsafe { std::slice::from_raw_parts(p, len) }.to_vec())
     }
 }
 
@@ -356,6 +458,9 @@ impl Drop for Writer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { ffi::aura_writer_close(self.ptr) };
+        }
+        if let Some(t) = &self.target {
+            let _ = std::fs::remove_file(&t.tmp);
         }
     }
 }
