@@ -208,8 +208,9 @@ order to exploit, expect it to be close to Parquet rather than far ahead.
 
 - **Prediction before coding.** Each column is predicted from its own earlier rows and, where it helps,
   from columns to its left (a close from its open, an ask from its bid, a quantity from the quantity
-  resting at that price). Only the difference from the prediction is stored. The writer tries the
-  candidates on the first block and records its choice in the file header, so a reader needs no guessing.
+  resting at that price). Only the difference from the prediction is stored. The writer tries the same
+  candidates on every column, whatever it is called, prices them with the real coder on the first block,
+  and records its choice in the file header, so a reader needs no guessing.
 - **Exact decimals.** A float column whose values are short decimals (prices, sizes) is stored as
   integers with a scale; any other float column is stored as raw IEEE bits. A few values off the grid
   (an average that lands one ULP off `x.x5`, a sub-penny print, `-0.0`) do not spoil the column: they

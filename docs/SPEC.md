@@ -520,9 +520,18 @@ first rows (at most 4096 parent rows and their child rows). With no rows at all,
 concrete values and a reader never plans anything. Planning may also set `ref_a`, `ref_b`, `ctx_slot`, `cond_slot`, the flags
 `OMIT_WHEN_ZERO` and `SHIFT_M1`, `key_mode`, and the time slot (when it was left as `AURA_TS_AUTO`).
 
-The planner scores candidate predictors on a sample by an order-0 cost estimate (`score_residuals`) and
-uses column-name hints (`infer_domain`: words such as `ts`, `price`, `qty`, `seq`, `count`). These
-heuristics are writer behaviour, not part of the format; any plan that satisfies 3.4 is valid.
+The reference planner (`plan_slot_unified`) gives every column the same candidates and the same rule,
+whatever the column is called: its own history (`RAW`, `STEP`, `GRID`; `FLIP` for booleans), every earlier
+column on its axis as a reference (`DIFF`, `DIFF_PREV`, and `SIGNED_STEP` against a column holding only 0
+and 1), `CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
+earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
+order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
+and the six best others, and a candidate replaces the current choice only when it is at least 1% smaller,
+simpler predictors first. Contexts are then searched the same way: every mode against every earlier
+column, ranked by the estimate per context class, the six best priced by the coder. Column names are
+used only to pick the time slot when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
+recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
+the format; any plan that satisfies 3.4 is valid.
 
 ---
 

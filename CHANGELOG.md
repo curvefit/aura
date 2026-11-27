@@ -35,6 +35,12 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - The build without AVX2 compiles without warnings.
 - In a price-keyed order book the writer refuses a price of `INT64_MIN` (the depth view's mark for a
   missing level) and a negative quantity, which the depth view would misread.
+- The planner treats every column alike: its own history, every earlier column as a reference, pairs of
+  the best references, products, and every context mode against every earlier column are candidates for
+  every column, and the real lane coder prices the finalists under one 1% rule. Column names no longer
+  steer predictors, references or contexts; the lane coder may use copy symbols on any lane. On the
+  26 sample files plus the order-book files: all exact, 2.4% smaller in total (NYSE trades -6.5%, futures
+  trades -7.5%, NYSE quotes -3.8%); the only file that grew did so by 4 bytes.
 - `aura_f64_plan_scale` picks a double column's scale by estimated size when values off the grid can be
   exceptions; `aura_f64_count_inexact` counts the values that miss a scale.
 - A block's book seed may hold at most as many levels as there are child rows in earlier blocks. A 3 KB
