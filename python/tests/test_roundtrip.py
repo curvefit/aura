@@ -189,9 +189,27 @@ def test_decimals(typ: pa.DataType) -> None:
     roundtrip(pa.table({"d": pa.array(vals, type=typ, mask=mask(N, 0.2))}))
 
 
-def test_decimal_too_large_is_rejected() -> None:
-    big = pa.array([decimal.Decimal(2**70)], type=pa.decimal128(38, 0))
-    with pytest.raises(aura.AuraTypeError, match="does not fit in 64 bits"):
+def test_decimals_beyond_64_bits_are_exceptions() -> None:
+    # notional values with 9 decimals: most fit int64, a few big trades do not
+    vals = [decimal.Decimal(55599999999999990 + 7 * k).scaleb(-9) for k in range(5000)]
+    vals[17] = decimal.Decimal(2136822320000123456789).scaleb(-9)
+    vals[4000] = -decimal.Decimal(2**100).scaleb(-9)
+    vals[4001] = None
+    t = pa.table({"d": pa.array(vals, type=pa.decimal128(38, 9))})
+    b = aura.write_bytes(t)
+    assert_tables_identical(aura.read(b, as_arrow=True), t)
+    col = aura.info(b)["columns"][0]
+    assert col["decimals"] == 9 and col["exceptions"]
+    small = aura.write_bytes(pa.table({"d": pa.array(vals[:17] + vals[18:4000] + vals[4002:], type=pa.decimal128(38, 9))}))
+    assert len(b) < len(small) + 200  # two exceptions cost bytes, not a wider column
+    # only the requested column is decoded; scans and raw ticks see the same values
+    assert aura.read(b, columns=["d"], as_arrow=True)["d"].combine_chunks().equals(t["d"].combine_chunks())
+    assert pa.concat_arrays([blk["d"] for blk in aura.scan(b, as_arrow=True)]).equals(t["d"].combine_chunks())
+    ticks = aura.read(b, as_float=False)["d"]
+    assert ticks[17] == 2136822320000123456789 and ticks[4000] == t["d"][4000].as_py().scaleb(9)
+    # beyond 128 bits there is nothing to keep it in
+    big = pa.array([decimal.Decimal(2**130)], type=pa.decimal256(76, 0))
+    with pytest.raises(aura.AuraTypeError, match="does not fit in 128 bits"):
         aura.write_bytes(pa.table({"d": big}))
 
 

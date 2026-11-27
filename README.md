@@ -232,8 +232,9 @@ The full format is described in [docs/SPEC.md](docs/SPEC.md).
 
 ## Limits
 
-- At most 255 columns; no nested types; decimals and integers must fit 64 bits (uint64 is supported in
-  Python; the Rust crate sees it as int64 with the same bits).
+- At most 255 columns; no nested types. Integers fit 64 bits (uint64 is supported in Python; the Rust
+  crate sees it as int64 with the same bits). Decimals may use up to 128 bits: the rare value beyond
+  `int64` is kept as an exception, and the Rust crate reports an overflow when it meets one.
 - Files are written once. To add rows, write a new file.
 - One time column per file is indexed for range reads.
 - Version 1 files (written before November 2026) are not readable by this version.

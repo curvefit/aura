@@ -484,6 +484,7 @@ impl Writer {
                 data,
                 nulls,
                 input_is_f64,
+                hi: ptr::null(),
             });
         }
 

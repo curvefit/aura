@@ -633,6 +633,7 @@ impl<'a> ReadBuilder<'a> {
             data: ptr::null_mut(),
             nulls: ptr::null_mut(),
             out_is_f64: 0,
+            hi: ptr::null_mut(),
         }; ffi::AURA_MAX_SLOTS];
 
         for i in 0..nslots {

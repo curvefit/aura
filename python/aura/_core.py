@@ -141,6 +141,7 @@ class AuraColInC(Structure):
         ("data", c_void_p),
         ("nulls", POINTER(c_uint8)),
         ("input_is_f64", c_uint8),
+        ("hi", c_void_p),
     ]
 
 
@@ -149,6 +150,7 @@ class AuraColOutC(Structure):
         ("data", c_void_p),
         ("nulls", POINTER(c_uint8)),
         ("out_is_f64", c_uint8),
+        ("hi", c_void_p),
     ]
 
 
@@ -162,6 +164,7 @@ class AuraBlockBufC(Structure):
         ("cols", c_void_p * AURA_MAX_SLOTS),
         ("nulls", POINTER(c_uint8) * AURA_MAX_SLOTS),
         ("col_is_f64", c_uint8 * AURA_MAX_SLOTS),
+        ("hi", c_void_p * AURA_MAX_SLOTS),
     ]
 
 

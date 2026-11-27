@@ -2720,9 +2720,11 @@ static int validate_schema(const AuraSchema *s) {
         if (sl->slot_flags & ~(AURA_SF_UNSIGNED | AURA_SF_NULLABLE | AURA_SF_OMIT_WHEN_ZERO | AURA_SF_SHIFT_M1 |
                                AURA_SF_SNAP_CLEAR | AURA_SF_EXCEPTIONS))
             return AURA_ERR_SCHEMA;
-        /* Exceptions patch the doubles of a decimal float column; a book, omit or time column reads ticks */
+        /* Exceptions patch the values of a decimal float or an integer column; a book, omit or time column
+           reads ticks */
         if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
-            (sl->phys_kind != AURA_KIND_FLOAT64 || sl->scale > 18 || (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) ||
+            (!(sl->phys_kind == AURA_KIND_INT64 || (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale <= 18)) ||
+             (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) ||
              sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE || s->ts_slot == (int16_t)i))
             return AURA_ERR_SCHEMA;
         if (sl->ctx_mode > AURA_CTX_PRICE_PATH5 && sl->ctx_mode != AURA_CTX_AUTO) return AURA_ERR_SCHEMA;
@@ -2906,7 +2908,17 @@ static int extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t offs
             if (bad) return -1;
         }
     } else {
-        memcpy(out, (const int64_t *)in->data + offset, sizeof(int64_t) * (size_t)n);
+        const int64_t *src = (const int64_t *)in->data + offset;
+        memcpy(out, src, sizeof(int64_t) * (size_t)n);
+        if ((sl->slot_flags & AURA_SF_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64 && in->hi) {
+            /* a 128-bit value beyond int64 is an exception; its tick repeats the previous one */
+            const int64_t *hi = in->hi + offset;
+            int64_t prev = 0;
+            for (int64_t i = 0; i < n; i++) {
+                if (hi[i] != (src[i] >> 63)) out[i] = prev;
+                else prev = src[i];
+            }
+        }
     }
     return 0;
 }
@@ -3551,13 +3563,43 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
 }
 
 /* Encode one self-contained block (advancing writer's persistent BookHT state if 2-axis OP_STATE is used) */
-/* The exception section that ends the payload of an AURA_SF_EXCEPTIONS slot (docs/SPEC.md 4.6): the rows
-   whose double is not bit for bit (double)tick / 10^scale, the value every reader computes from the tick.
+/* The exception section that ends the payload of an AURA_SF_EXCEPTIONS slot (docs/SPEC.md 4.6).
+   FLOAT64: the rows whose double is not bit for bit (double)tick / 10^scale, the value every reader
+   computes from the tick. INT64: the rows whose 128-bit value does not fit int64.
      uv m; if m > 0: lane of m row gaps (row = previous row + 1 + gap, starting from -1),
-                     lane of m deltas (bits(value) - bits(grid value), wrapping)
-   The tick lane keeps the nearest tick (the previous one for NaN or inf), so predictors stay smooth. */
+                     lane of m deltas (FLOAT64: bits(value) - bits(grid value); INT64: low word - tick),
+                     INT64 only: lane of m high words
+   The tick lane keeps the nearest tick (the previous one when there is none), so predictors stay smooth. */
+static int enc_int_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64_t n, const int64_t *ticks,
+                              const uint8_t *nulls, int profile) {
+    const int64_t *lo = (in && in->data && !in->input_is_f64 && in->hi) ? (const int64_t *)in->data + off : NULL;
+    const int64_t *hi = lo ? in->hi + off : NULL;
+    int64_t m = 0;
+    for (int64_t k = 0; lo && k < n; k++)
+        if (!(nulls && nulls[k]) && hi[k] != (lo[k] >> 63)) m++;
+    bw_uv(out, (uint64_t)m);
+    if (m == 0) return out->err ? -1 : 0;
+    int64_t *buf = (int64_t *)malloc(sizeof(int64_t) * 3 * (size_t)m);
+    if (!buf) return -1;
+    int64_t *gap = buf, *dlt = buf + m, *hw = buf + 2 * m, j = 0, prev = -1;
+    for (int64_t k = 0; k < n; k++) {
+        if ((nulls && nulls[k]) || hi[k] == (lo[k] >> 63)) continue;
+        gap[j] = k - prev - 1;
+        dlt[j] = wdiff(lo[k], ticks[k]);
+        hw[j] = hi[k];
+        prev = k;
+        j++;
+    }
+    int rc = (enc_lane_int(out, gap, NULL, 0, NULL, 1, m, 0, profile) == 0 &&
+              enc_lane_int(out, dlt, NULL, 0, NULL, 1, m, 0, profile) == 0 &&
+              enc_lane_int(out, hw, NULL, 0, NULL, 1, m, 0, profile) == 0) ? 0 : -1;
+    free(buf);
+    return rc;
+}
+
 static int enc_exceptions(BufW *out, const AuraSlot *sl, const AuraColIn *in, int64_t off, int64_t n,
                           const int64_t *ticks, const uint8_t *nulls, int profile) {
+    if (sl->phys_kind == AURA_KIND_INT64) return enc_int_exceptions(out, in, off, n, ticks, nulls, profile);
     int64_t m = 0;
     int64_t *gap = NULL, *dlt = NULL;
     const double *d = (in && in->data && in->input_is_f64) ? (const double *)in->data + off : NULL;
@@ -4138,21 +4180,27 @@ static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t slot, int64_t n) {
 
 /* Exception section of slot i (enc_exceptions): rows are checked to rise, stay inside the block and avoid
    null rows; they are kept in ws until the slot is emitted. skip_only: validate the count and step over. */
-static int dec_exceptions(BufR *r, WorkerScratch *ws, uint32_t i, int64_t n, const uint8_t *nulls, int skip_only) {
+static int dec_exceptions(BufR *r, WorkerScratch *ws, uint32_t i, int64_t n, const uint8_t *nulls, int skip_only,
+                          int wide) {
     uint64_t m = br_uv(r);
     if (r->err || m > (uint64_t)n) return -1;
     ws->exc_n[i] = 0;
     if (m == 0) return 0;
-    if (skip_only) return (skip_lane(r) < 0 || skip_lane(r) < 0) ? -1 : 0;
-    if (ws->exc_cap[i] < 2 * (int64_t)m) {
-        int64_t *p = (int64_t *)realloc(ws->exc_buf[i], sizeof(int64_t) * 2 * (size_t)m);
+    int lanes = wide ? 3 : 2;
+    if (skip_only) {
+        for (int l = 0; l < lanes; l++) if (skip_lane(r) < 0) return -1;
+        return 0;
+    }
+    if (ws->exc_cap[i] < lanes * (int64_t)m) {
+        int64_t *p = (int64_t *)realloc(ws->exc_buf[i], sizeof(int64_t) * (size_t)lanes * (size_t)m);
         if (!p) return -2;
         ws->exc_buf[i] = p;
-        ws->exc_cap[i] = 2 * (int64_t)m;
+        ws->exc_cap[i] = lanes * (int64_t)m;
     }
     int64_t *rows = ws->exc_buf[i], *dlt = rows + m;
     if (DEC_LANE(r, rows, NULL, 0, NULL, 1, (int64_t)m, NULL) < 0) return -1;
     if (DEC_LANE(r, dlt, NULL, 0, NULL, 1, (int64_t)m, NULL) < 0) return -1;
+    if (wide && DEC_LANE(r, dlt + m, NULL, 0, NULL, 1, (int64_t)m, NULL) < 0) return -1;
     int64_t prev = -1;
     for (uint64_t j = 0; j < m; j++) {
         if (rows[j] < 0 || rows[j] >= n - 1 - prev) return -1;
@@ -4162,6 +4210,32 @@ static int dec_exceptions(BufR *r, WorkerScratch *ws, uint32_t i, int64_t n, con
     }
     ws->exc_n[i] = (int64_t)m;
     return 0;
+}
+
+/* INT64 slot: the exception rows hold hi:(tick + delta). Read as doubles they are converted; read as int64
+   the high words go to o->hi (every row gets one), and without o->hi a value beyond int64 is an error. */
+static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64_t *ticks, uint8_t scale,
+                                const AuraColOut *o, int64_t off, int64_t n) {
+    int64_t m = ws->exc_n[i];
+    const int64_t *rows = ws->exc_buf[i], *dlt = rows + m, *hw = dlt + m;
+    if (o->out_is_f64) {
+        double *dst = (double *)o->data + off, p10 = P10D[scale <= 18 ? scale : 0];
+        for (int64_t j = 0; j < m; j++) {
+            uint64_t lo = (uint64_t)ticks[rows[j]] + (uint64_t)dlt[j];
+            dst[rows[j]] = (ldexp((double)hw[j], 64) + (double)lo) / p10;
+        }
+        return AURA_OK;
+    }
+    int64_t *dst = (int64_t *)o->data + off;
+    if (o->hi)
+        for (int64_t k = 0; k < n; k++) o->hi[off + k] = dst[k] >> 63;
+    for (int64_t j = 0; j < m; j++) {
+        int64_t lo = wadd(ticks[rows[j]], dlt[j]);
+        if (!o->hi && hw[j] != (lo >> 63)) return AURA_ERR_OVERFLOW;
+        dst[rows[j]] = lo;
+        if (o->hi) o->hi[off + rows[j]] = hw[j];
+    }
+    return AURA_OK;
 }
 
 /* Overwrite the exception rows of an emitted double column: grid value of the tick plus the stored delta */
@@ -4342,7 +4416,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (i == 0 && ws->slot_bytes) ws->slot_bytes[s->num_slots] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
             if (slot_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_slot && skip_lane(&r) < 0) goto fail;
-            if ((sl->slot_flags & AURA_SF_EXCEPTIONS) && dec_exceptions(&r, ws, i, n, NULL, 1) < 0) goto fail;
+            if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
+                dec_exceptions(&r, ws, i, n, NULL, 1, sl->phys_kind == AURA_KIND_INT64) < 0) goto fail;
             if (ws->slot_bytes) ws->slot_bytes[i] += r.p - lane0;
             continue;
         }
@@ -4544,7 +4619,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     xv[k] = wadd(eval_product_pred(va[k], vb[k], shift), res_buf[k]);
             }
             if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
-                int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0);
+                int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64);
                 if (erc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                 if (erc < 0) goto fail;
             }
@@ -4700,13 +4775,23 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
                     else memset(out_cols[i].nulls + off, 0, (size_t)n);
                 }
+                if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
+                    rc = apply_int_exceptions(ws, i, col_i64[i], sl->scale, &out_cols[i], off, n);
+                    if (rc != AURA_OK) goto fail;
+                }
             } else {
                 int exc = (sl->slot_flags & AURA_SF_EXCEPTIONS) != 0;
-                /* ticks cannot hold the exceptions: such a slot is only ever handed out as doubles */
-                if (exc && !out_cols[i].out_is_f64) { rc = AURA_ERR_ARGS; goto fail; }
+                int wide = exc && sl->phys_kind == AURA_KIND_INT64;
+                /* a double's exceptions cannot be ticks: such a FLOAT64 slot is only handed out as doubles */
+                if (exc && !wide && !out_cols[i].out_is_f64) { rc = AURA_ERR_ARGS; goto fail; }
                 emit_numeric_col(col_i64[i], col_null[i], n, sl->scale, out_cols[i].out_is_f64,
                                  out_cols[i].data, out_cols[i].nulls, off, use_nt);
-                if (exc && ws->exc_n[i] > 0) apply_exceptions(ws, i, col_i64[i], sl->scale, (double *)out_cols[i].data + off);
+                if (wide) {
+                    rc = apply_int_exceptions(ws, i, col_i64[i], sl->scale, &out_cols[i], off, n);
+                    if (rc != AURA_OK) goto fail;
+                } else if (exc && ws->exc_n[i] > 0) {
+                    apply_exceptions(ws, i, col_i64[i], sl->scale, (double *)out_cols[i].data + off);
+                }
             }
         }
     }
@@ -5011,6 +5096,7 @@ fail:
 typedef struct {
     uint8_t *data;   /* values in the caller's layout: 8, 1, 16 or 4 bytes per row by kind */
     uint8_t *nulls;  /* allocated once a batch brings a null mask for the column */
+    int64_t *hi;     /* allocated once a batch brings high words (INT64 slot with exceptions) */
     uint8_t  is_f64;
 } StageCol;
 
@@ -5373,6 +5459,11 @@ static int stage_reserve(AuraWriter *w, int64_t need_p, int64_t need_c) {
                 if (!nl) return AURA_ERR_NOMEM;
                 sc->nulls = nl;
             }
+            if (sc->hi) {
+                int64_t *hp = (int64_t *)realloc(sc->hi, sizeof(int64_t) * (size_t)ncap);
+                if (!hp) return AURA_ERR_NOMEM;
+                sc->hi = hp;
+            }
         }
         if (axis == 0) {
             for (int g = 0; g < s->num_groups; g++) {
@@ -5412,6 +5503,22 @@ static int stage_append(AuraWriter *w, int64_t p0, int64_t np, int64_t c0, int64
             if (nl) memcpy(sc->nulls + have, nl + off, (size_t)n);
             else memset(sc->nulls + have, 0, (size_t)n);
         }
+        /* high words: staged once any batch has them; rows without them are the sign of their value */
+        const int64_t *hi = (sl->slot_flags & AURA_SF_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64 &&
+                            !cols[i].input_is_f64 ? cols[i].hi : NULL;
+        if (hi && !sc->hi) {
+            sc->hi = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cap ? cap : 1));
+            if (!sc->hi) return AURA_ERR_NOMEM;
+            const int64_t *lo = (const int64_t *)sc->data;
+            for (int64_t k = 0; k < have; k++) sc->hi[k] = lo[k] >> 63;
+        }
+        if (sc->hi && n > 0) {
+            if (hi) memcpy(sc->hi + have, hi + off, sizeof(int64_t) * (size_t)n);
+            else {
+                const int64_t *lo = (const int64_t *)sc->data + have;
+                for (int64_t k = 0; k < n; k++) sc->hi[have + k] = lo[k] >> 63;
+            }
+        }
     }
     for (int g = 0; g < s->num_groups; g++)
         memcpy(w->st_gc[g] + w->st_p, group_counts[g] + p0, sizeof(int64_t) * (size_t)np);
@@ -5431,6 +5538,7 @@ static int writer_flush_stage(AuraWriter *w, int final) {
         cin[i].data = w->st_col[i].data;
         cin[i].nulls = w->st_col[i].nulls;
         cin[i].input_is_f64 = w->st_col[i].is_f64;
+        cin[i].hi = w->st_col[i].hi;
     }
     for (int g = 0; g < s->num_groups; g++) gc[g] = w->st_gc[g];
     int64_t pe = 0, ce = 0;
@@ -5447,6 +5555,7 @@ static int writer_flush_stage(AuraWriter *w, int final) {
             if (rest > 0) {
                 memmove(sc->data, sc->data + esz * (size_t)done, esz * (size_t)rest);
                 if (sc->nulls) memmove(sc->nulls, sc->nulls + done, (size_t)rest);
+                if (sc->hi) memmove(sc->hi, sc->hi + done, sizeof(int64_t) * (size_t)rest);
             }
         }
         for (int g = 0; g < s->num_groups; g++)
@@ -5650,7 +5759,7 @@ void aura_writer_close(AuraWriter *w) {
     bht_free(&w->bht);
     for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
     for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) wdict_free(&w->dicts[i]);
-    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) { free(w->st_col[i].data); free(w->st_col[i].nulls); }
+    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) { free(w->st_col[i].data); free(w->st_col[i].nulls); free(w->st_col[i].hi); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(w->st_gc[g]);
     free(w);
 }
@@ -6255,6 +6364,12 @@ static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, in
                 b->nulls[i] = (uint8_t *)malloc((size_t)ncap);
                 if (!b->nulls[i]) return AURA_ERR_NOMEM;
             }
+            if ((s->slots[i].slot_flags & AURA_SF_EXCEPTIONS) && s->slots[i].phys_kind == AURA_KIND_INT64 &&
+                !b->col_is_f64[i]) {
+                free(b->hi[i]);
+                b->hi[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)ncap);
+                if (!b->hi[i]) return AURA_ERR_NOMEM;
+            }
         }
         b->cap_parent = ncap;
     }
@@ -6272,6 +6387,12 @@ static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, in
                 free(b->nulls[i]);
                 b->nulls[i] = (uint8_t *)malloc((size_t)ncap);
                 if (!b->nulls[i]) return AURA_ERR_NOMEM;
+            }
+            if ((s->slots[i].slot_flags & AURA_SF_EXCEPTIONS) && s->slots[i].phys_kind == AURA_KIND_INT64 &&
+                !b->col_is_f64[i]) {
+                free(b->hi[i]);
+                b->hi[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)ncap);
+                if (!b->hi[i]) return AURA_ERR_NOMEM;
             }
         }
         b->cap_child = ncap;
@@ -6316,6 +6437,7 @@ int aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *w
         outs[i].data       = buf->cols[i];
         outs[i].nulls      = buf->nulls[i];
         outs[i].out_is_f64 = buf->col_is_f64[i];
+        outs[i].hi         = buf->hi[i];
     }
 
     AuraMask exec_mask;
@@ -6337,6 +6459,6 @@ int aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *w
 void aura_block_buf_destroy(AuraBlockBuf *b) {
     if (!b) return;
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(b->group_counts[g]);
-    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(b->cols[i]); free(b->nulls[i]); }
+    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(b->cols[i]); free(b->nulls[i]); free(b->hi[i]); }
     free(b);
 }

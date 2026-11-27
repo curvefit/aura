@@ -117,6 +117,8 @@ pub struct AuraColIn {
     pub data: *const c_void,
     pub nulls: *const u8,
     pub input_is_f64: u8,
+    /// High words of 128-bit values (INT64 slot with exceptions), or null.
+    pub hi: *const i64,
 }
 
 #[repr(C)]
@@ -125,6 +127,8 @@ pub struct AuraColOut {
     pub data: *mut c_void,
     pub nulls: *mut u8,
     pub out_is_f64: u8,
+    /// Receives the high words of an INT64 slot with exceptions, or null.
+    pub hi: *mut i64,
 }
 
 #[repr(C)]
@@ -137,6 +141,7 @@ pub struct AuraBlockBuf {
     pub cols: [*mut c_void; AURA_MAX_SLOTS],
     pub nulls: [*mut u8; AURA_MAX_SLOTS],
     pub col_is_f64: [u8; AURA_MAX_SLOTS],
+    pub hi: [*mut i64; AURA_MAX_SLOTS],
 }
 
 /// Set of slots: bit `i` of `w[i / 64]` selects slot `i`.

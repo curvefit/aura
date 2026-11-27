@@ -42,9 +42,10 @@ enum {
     AURA_SF_OMIT_WHEN_ZERO = 0x04, /* Present only when cond_slot != 0 */
     AURA_SF_SHIFT_M1       = 0x08, /* Store v - 1 >= 0 when present */
     AURA_SF_SNAP_CLEAR     = 0x10, /* Parent flag != 0 triggers snapshot eviction on HT */
-    AURA_SF_EXCEPTIONS     = 0x20  /* FLOAT64 at a decimal scale: values off the grid (binary rounding
-                                      noise, extra decimals, -0.0, +-inf, NaN) are kept bit for bit as
-                                      per-block exceptions; such a slot is read only as doubles */
+    AURA_SF_EXCEPTIONS     = 0x20  /* Per-block exceptions for the rare value the slot's lane cannot hold.
+                                      FLOAT64 at a decimal scale: values off the grid (binary rounding
+                                      noise, extra decimals, -0.0, +-inf, NaN), read only as doubles.
+                                      INT64: 128-bit values beyond int64 (see AuraColIn.hi / AuraColOut.hi) */
 };
 
 /* Causal predictor opcodes */
@@ -150,11 +151,15 @@ typedef struct {
    - BOOL: data points to uint8_t[N]
    - BYTES16: data points to uint8_t[16 * N]
    - STR: data points to int32_t[N] dictionary ids returned by aura_writer_intern (on a NULL row the id is ignored)
-   - nulls: optional uint8_t[N] where 1 = NULL, 0 = valid (NULL pointer if non-null) */
+   - nulls: optional uint8_t[N] where 1 = NULL, 0 = valid (NULL pointer if non-null)
+   - hi: INT64 slot with AURA_SF_EXCEPTIONS and int64 data: optional int64_t[N] high words, so that row r is
+     the 128-bit value hi[r]:data[r]; a row whose hi[r] is not the sign of data[r] becomes an exception.
+     NULL: every value is data[r]. Ignored for other slots. */
 typedef struct {
     const void    *data;
     const uint8_t *nulls;
     uint8_t        input_is_f64;
+    const int64_t *hi;
 } AuraColIn;
 
 /* Output column slice for reading:
@@ -164,11 +169,15 @@ typedef struct {
        * uint8_t[N] for BOOL
        * uint8_t[16 * N] for BYTES16
        * int32_t[N] dict IDs for STR
-   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid) */
+   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid)
+   - hi: INT64 slot with AURA_SF_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
+     every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
+     a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted. */
 typedef struct {
     void    *data;
     uint8_t *nulls;
     uint8_t  out_is_f64;
+    int64_t *hi;
 } AuraColOut;
 
 /* Set of slots: bit i of w[i / 64] selects slot i */
@@ -189,6 +198,7 @@ typedef struct AuraBlockBuf {
     void    *cols[AURA_MAX_SLOTS];
     uint8_t *nulls[AURA_MAX_SLOTS];
     uint8_t  col_is_f64[AURA_MAX_SLOTS];
+    int64_t *hi[AURA_MAX_SLOTS];  /* high words of INT64 slots with AURA_SF_EXCEPTIONS read as int64, else NULL */
 } AuraBlockBuf;
 
 /* Schema helpers */

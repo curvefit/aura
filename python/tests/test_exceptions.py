@@ -97,3 +97,25 @@ def test_a_damaged_exception_section_is_refused() -> None:
     with pytest.raises(aura.AuraError):
         b[len(b) // 2] ^= 0xFF
         aura.read(bytes(b))
+
+
+def test_damaged_wide_decimal_exceptions_are_refused() -> None:
+    import decimal
+    import pyarrow as pa
+    vals = [decimal.Decimal(10**17 + 13 * k).scaleb(-9) for k in range(3000)]
+    for r in (5, 900, 2999):
+        vals[r] = decimal.Decimal(10**25 + r).scaleb(-9)
+    t = pa.table({"d": pa.array(vals, type=pa.decimal128(38, 9))})
+    b = bytearray(aura.write_bytes(t))
+    blocks = 16 + int.from_bytes(b[8:12], "little")
+    seen = set()
+    for pos in range(blocks, len(b) - 64):
+        orig = b[pos]
+        b[pos] = orig ^ 0x33
+        try:
+            got = aura.read(bytes(b), verify_crc=False, as_arrow=True)["d"]
+            seen.add("ok" if got.equals(t["d"]) else "changed")
+        except aura.AuraError:
+            seen.add("refused")
+        b[pos] = orig
+    assert "refused" in seen

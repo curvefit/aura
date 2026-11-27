@@ -507,7 +507,10 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0, exceptions: boo
     elif b in ("duration", "time32", "time64"):
         pass
     elif b == "decimal":
-        p.scale = T.decimal_params(col.logical)[2]
+        _, prec, p.scale = T.decimal_params(col.logical)
+        # values beyond int64 (now, or possibly in a later streamed batch) are kept as exceptions
+        if exceptions and (col.hi is not None or (streaming and prec > 18)):
+            p.flags |= AURA_SF_EXCEPTIONS
     elif col.logical == "fixed_size_binary[16]":
         p.kind = AURA_KIND_BYTES16
     elif b in T._STRINGY or b in ("dictionary", "fixed_size_binary"):
@@ -884,7 +887,10 @@ def _concat_columns(cols: list[Column]) -> Column:
     if any(c.nulls is not None for c in cols):
         nulls = np.concatenate([np.asarray(c.nulls, dtype=np.bool_) if c.nulls is not None
                                 else np.zeros(len(c), np.bool_) for c in cols])
-    return Column(first.name, first.logical, values, nulls, first.outer)
+    hi = None
+    if any(c.hi is not None for c in cols):
+        hi = np.concatenate([c.hi if c.hi is not None else np.asarray(c.values) >> 63 for c in cols])
+    return Column(first.name, first.logical, values, nulls, first.outer, hi=hi)
 
 
 class Writer:
@@ -899,8 +905,9 @@ class Writer:
     The file's column types come from the first batch (or from ``schema``); later batches must have the
     same columns and types, and may add new string values and nulls freely. Without a ``schema``, how
     each column is stored (the decimal places of a float column, for example) is decided from the first
-    ``block_size`` rows, however they were split into batches; a later batch whose floats need more
-    decimals than those rows did is refused, and declaring the column, e.g.
+    ``block_size`` rows, however they were split into batches. A later batch whose doubles need more
+    decimals than those rows did, or whose decimals no longer fit 64 bits, is stored exactly (the extra
+    values become exceptions); float32 columns refuse it, and declaring the column, e.g.
     ``schema=aura.Schema({"ts": "timestamp", "price": "float"})``, avoids that. Data is written to a
     temporary file and renamed into place by :meth:`finish`, so a crash never leaves a half-written file
     under the target name. Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
@@ -1205,6 +1212,16 @@ class Writer:
             keep.append(buf)
             cin[i].data = buf.ctypes.data_as(c_void_p)
             cin[i].input_is_f64 = is_f64
+            if col.hi is not None:
+                if not (plan.flags & AURA_SF_EXCEPTIONS) or plan.kind != AURA_KIND_INT64:
+                    bad = int(np.flatnonzero(col.hi != (np.asarray(col.values) >> 63))[0])
+                    raise AuraTypeError(
+                        f"column {plan.name!r}: {col.logical} value at row {bad} of this batch does not fit in "
+                        "64 bits, and the file's column was not planned for wider values; write the column "
+                        "in one go or declare it in a schema")
+                hiw = np.ascontiguousarray(col.hi, dtype=np.int64)
+                keep.append(hiw)
+                cin[i].hi = hiw.ctypes.data_as(c_void_p)
             if n8 is not None:
                 keep.append(n8)
                 cin[i].nulls = n8.ctypes.data_as(POINTER(c_uint8))
@@ -2455,6 +2472,14 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
     if b == "decimal" and as_float and pa is not None and arr.dtype == np.int64:
         # NumPy has no decimal type: exact decimal.Decimal objects (None for nulls); as_float=False gives ticks
         return _finish_arrow(f, i, arr, nb).to_numpy(zero_copy_only=False)
+    if arr.ndim == 2 and kind == AURA_KIND_INT64:
+        # ticks of a column with values beyond int64: plain int64 when they all fit, else exact Python ints
+        lo, hi = arr[:, 0], arr[:, 1]
+        if (hi == (lo >> 63)).all():
+            arr = np.ascontiguousarray(lo)
+        else:
+            arr = np.array([(int(h) << 64) | (int(l) & 0xFFFFFFFFFFFFFFFF) for l, h in zip(lo, hi)], dtype=object)
+            return np.ma.MaskedArray(arr, nb != 0) if has_null else arr
     if kind == AURA_KIND_STR:
         offs, data = f.str_dict(i)
         raw = data.tobytes()
@@ -2590,8 +2615,12 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
         bits, prec, dscale = T.decimal_params(lg)
         words = max(bits, 128) // 64
         wide = np.empty((n, words), dtype=np.int64)
-        wide[:, 0] = arr
-        wide[:, 1:] = (arr >> 63)[:, None]
+        if arr.ndim == 2:  # low and high words of a column with values beyond int64
+            wide[:, 0], wide[:, 1] = arr[:, 0], arr[:, 1]
+            wide[:, 2:] = (arr[:, 1] >> 63)[:, None]
+        else:
+            wide[:, 0] = arr
+            wide[:, 1:] = (arr >> 63)[:, None]
         if bits < 128:
             return pa.Array.from_buffers(pa.decimal128(prec, dscale), n, [valid, pa.py_buffer(wide)]).cast(T.arrow_type(lg))
         return pa.Array.from_buffers(T.arrow_type(lg), n, [valid, pa.py_buffer(wide)])
@@ -2755,8 +2784,15 @@ def read(
             kind = int(sl.phys_kind)
             if kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
                 f64 = _slot_out_f64(f, i, as_float)
-                arr = np.empty(nrows, dtype=np.float64 if f64 else np.int64)
                 outs[i].out_is_f64 = int(f64)
+                if not f64 and kind == AURA_KIND_INT64 and sl.slot_flags & AURA_SF_EXCEPTIONS:
+                    # values beyond int64: low and high words, rows as the first axis like any column
+                    words = np.empty((2, nrows), dtype=np.int64)
+                    outs[i].hi = words[1].ctypes.data_as(c_void_p)
+                    bufs[i] = words.T
+                    outs[i].data = words[0].ctypes.data_as(c_void_p)
+                    continue
+                arr = np.empty(nrows, dtype=np.float64 if f64 else np.int64)
             elif kind == AURA_KIND_BOOL:
                 arr = np.empty(nrows, dtype=np.bool_)
             elif kind == AURA_KIND_BYTES16:
@@ -3040,6 +3076,8 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, a
                     ptr = bc.cols[i]
                     if kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
                         arr = _c_view(ptr, ctypes.c_double if bc.col_is_f64[i] else ctypes.c_int64, (nr,))
+                        if bc.hi[i]:  # low and high words of a column with values beyond int64
+                            arr = np.stack([arr, _c_view(bc.hi[i], ctypes.c_int64, (nr,))], axis=1)
                     elif kind == AURA_KIND_BOOL:
                         arr = _c_view(ptr, c_uint8, (nr,)).astype(np.bool_)
                     elif kind == AURA_KIND_BYTES16:

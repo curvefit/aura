@@ -194,6 +194,7 @@ class Column:
     values: Any
     nulls: np.ndarray | None
     outer: str | None = None  # Arrow type to cast back to on read when `logical` is its plain equivalent
+    hi: np.ndarray | None = None  # decimals: high 64-bit words when some value does not fit int64
 
     def __len__(self) -> int:
         v = self.values
@@ -275,19 +276,23 @@ def _from_arrow(name: str, col: Any) -> Column:
         width = col.type.byte_width // 8
         raw = np.frombuffer(col.buffers()[1], dtype=np.int64).reshape(-1, width)[col.offset:col.offset + len(col)]
         lo = np.ascontiguousarray(raw[:, 0])
-        fits = np.ones(len(col), np.bool_)
-        for w in range(1, width):
-            fits &= raw[:, w] == (lo >> 63)
+        hi = np.ascontiguousarray(raw[:, 1]) if width > 1 else lo >> 63
+        fits128 = np.ones(len(col), np.bool_)
+        for w in range(2, width):  # decimal256: the words above the second must be its sign
+            fits128 &= raw[:, w] == (hi >> 63)
         if nulls is not None:
-            fits |= nulls
+            fits128 |= nulls
             lo = np.where(nulls, 0, lo)
-        if not fits.all():
-            bad = int(np.flatnonzero(~fits)[0])
+            hi = np.where(nulls, 0, hi)
+        if not fits128.all():
+            bad = int(np.flatnonzero(~fits128)[0])
             raise AuraTypeError(
-                f"column {name!r}: {t} value at row {bad} does not fit in 64 bits; "
-                "cast the column to a narrower decimal, float64 or string first"
+                f"column {name!r}: {t} value at row {bad} does not fit in 128 bits; "
+                "cast the column to a narrower decimal or string first"
             )
-        return Column(name, logical, lo, nulls)
+        # values beyond int64 are kept exactly as exceptions (AURA_SF_EXCEPTIONS) with their high words
+        wide = bool((hi != (lo >> 63)).any())
+        return Column(name, logical, lo, nulls, hi=hi if wide else None)
     if types.is_fixed_size_binary(t) and t.byte_width == 16:
         v = col.fill_null(b"\x00" * 16) if nulls is not None else col
         raw = np.frombuffer(v.buffers()[1], dtype=np.uint8)[v.offset * 16:(v.offset + len(v)) * 16]

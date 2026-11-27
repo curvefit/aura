@@ -663,11 +663,13 @@ fn non_utf8_dictionary_reads_as_binary() {
                 data: ts.as_ptr() as *const _,
                 nulls: ptr::null(),
                 input_is_f64: 0,
+                hi: ptr::null(),
             },
             ffi::AuraColIn {
                 data: rid.as_ptr() as *const _,
                 nulls: ptr::null(),
                 input_is_f64: 0,
+                hi: ptr::null(),
             },
         ];
         let too_big = [0i32, 1, 2, 4, 0];

@@ -17,7 +17,9 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 - New slot flag `EXCEPTIONS` (`0x20`): a decimal float column keeps the few values that miss its grid
   (an average one ULP off `x.x5`, a sub-penny print, `-0.0`, an infinity) bit for bit as per-block
   exceptions, instead of falling back to raw bits or a finer scale for the whole column. Such a column
-  is always read as doubles.
+  is always read as doubles. On an integer column the same flag keeps 128-bit values beyond `int64`
+  (a `decimal128` with a few big notionals) as exceptions with their high word, instead of refusing the
+  column or widening every value.
 
 ### Core
 
@@ -57,6 +59,10 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   `exceptions` per column.
 - A streamed decimal double column accepts later values that are off its grid (kept as exceptions)
   instead of failing the write.
+- `decimal128` (and `decimal256` within 128 bits) columns whose values do not all fit 64 bits are stored
+  as 64-bit ticks plus exceptions instead of being refused. A bybit trade bundle with `decimal128(38, 9)`
+  notionals that the writer used to refuse now writes and reads back exactly. Reading with
+  `as_float=False` gives Python ints for values beyond `int64`.
 - Floats are exact by default. Columns of short decimals are stored as scaled integers, all other
   floats as raw bits; float16 and float32 keep their type; NaN, infinities and -0.0 survive.
 - Nulls work in every column type and in every batch of a streamed write.
