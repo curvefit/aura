@@ -423,6 +423,7 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0) -> Plan:
     b = T.base_type(col.logical)
     nullable = AURA_SF_NULLABLE if (col.nulls is not None or streaming) else 0
     p = Plan(col.name, col.logical, AURA_KIND_INT64, 0, nullable)
+    p.outer = col.outer
 
     if b in ("bool", "null"):
         p.kind = AURA_KIND_BOOL
@@ -643,6 +644,16 @@ def _pick_ts(plans: list[Plan], ts: str | None | bool) -> int:
 def _inexact_error(name: str, arr: np.ndarray, idx: int, scale: int, inferred: bool) -> AuraTypeError:
     why = ("the scale inferred from the first batch of this file" if inferred
            else "the number of decimals declared in the schema")
+    try:
+        too_big = abs(float(arr[idx])) * 10.0 ** scale > 2.0 ** 53
+    except (TypeError, ValueError, OverflowError):
+        too_big = False
+    if too_big:
+        return AuraTypeError(
+            f"column {name!r}: value {arr[idx]!r} at row {idx} is too large for {scale} decimal "
+            f"place{'s' if scale != 1 else ''} ({why}): a decimal float column holds at most 2**53 steps of "
+            f"1e-{scale}. Declare the column as 'float' (raw IEEE doubles) or with fewer decimals."
+        )
     return AuraTypeError(
         f"column {name!r}: value {arr[idx]!r} at row {idx} cannot be stored exactly with {scale} decimal "
         f"place{'s' if scale != 1 else ''} ({why}). Declare the column as 'float' (raw IEEE doubles) or with "
@@ -2035,6 +2046,9 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
     has_null = nb is not None and bool(nb.any())
     kind = int(sl.phys_kind)
 
+    if b == "decimal" and as_float and pa is not None and arr.dtype == np.int64:
+        # NumPy has no decimal type: exact decimal.Decimal objects (None for nulls); as_float=False gives ticks
+        return _finish_arrow(f, i, arr, nb).to_numpy(zero_copy_only=False)
     if kind == AURA_KIND_STR:
         offs, data = f.str_dict(i)
         raw = data.tobytes()
@@ -2103,6 +2117,22 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
 
 
 def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> Any:
+    """Raw decoded buffer of slot i -> Arrow array of the type that was written."""
+    out = _finish_arrow_plain(f, i, arr, nb)
+    outer = f.types.get(f.names[i], {}).get("outer")
+    if isinstance(outer, str):
+        try:
+            target = T.outer_type(outer)
+        except (ValueError, AttributeError):
+            return out  # written with a pyarrow type this one does not have; the plain type is still right
+        if pa.types.is_dictionary(target) and not pa.types.is_dictionary(out.type):
+            out = out.dictionary_encode()
+        if out.type != target:
+            out = out.cast(target)
+    return out
+
+
+def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> Any:
     """Raw decoded buffer of slot i -> pyarrow Array of the column's original type."""
     sl = f.sc.slots[i]
     arr = _restore_nan(f, i, arr)
@@ -2151,11 +2181,13 @@ def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> A
         out = _fixed_text(_template_format(arr, f.types[f.names[i]]["tmpl"]), valid)
         return out.cast(T.arrow_type(lg)) if lg != "large_string" else out
     if b == "decimal":
-        bits, _prec, _scale = T.decimal_params(lg)
-        words = bits // 64
+        bits, prec, dscale = T.decimal_params(lg)
+        words = max(bits, 128) // 64
         wide = np.empty((n, words), dtype=np.int64)
         wide[:, 0] = arr
         wide[:, 1:] = (arr >> 63)[:, None]
+        if bits < 128:
+            return pa.Array.from_buffers(pa.decimal128(prec, dscale), n, [valid, pa.py_buffer(wide)]).cast(T.arrow_type(lg))
         return pa.Array.from_buffers(T.arrow_type(lg), n, [valid, pa.py_buffer(wide)])
     if b in T._INT_TYPES:
         if arr.dtype != np.int64:  # an integer column that was declared with decimals, read as floats
@@ -2231,6 +2263,8 @@ def read(
                ``(messages, depth)`` arrays; missing levels are NaN price / 0 quantity.
     as_arrow:  return a ``pyarrow.Table`` (requires pyarrow).
     as_float:  ``False`` returns decimal columns as their integer ticks (see ``aura.info`` for scales).
+               By default a float column comes back as floats and an Arrow decimal column as exact
+               ``decimal.Decimal`` objects (NumPy has no decimal type; ``as_arrow=True`` is the fast way).
     nested:    for order-book files, return message columns, level columns and ``_bids_count`` /
                ``_asks_count`` separately instead of the original flat table.
     threads:   decoder threads (0 = automatic).

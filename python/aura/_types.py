@@ -51,7 +51,7 @@ class AuraTypeError(TypeError):
 # --------------------------------------------------------------------------------------------------
 
 _RE_PARAM = re.compile(r"^([a-z0-9_]+)\[(.*)\]$")
-_RE_DECIMAL = re.compile(r"^decimal(128|256)?\((\d+),\s*(-?\d+)\)$")
+_RE_DECIMAL = re.compile(r"^decimal(32|64|128|256)?\((\d+),\s*(-?\d+)\)$")
 _RE_DICT = re.compile(r"^dictionary<values=(.+), indices=([a-z0-9]+), ordered=([01])>$")
 
 
@@ -128,6 +128,8 @@ def arrow_type(logical: str) -> Any:
     m = _RE_DECIMAL.match(logical)
     if m:
         bits, prec, scale = decimal_params(logical)
+        if bits in (32, 64) and hasattr(pa, f"decimal{bits}"):
+            return getattr(pa, f"decimal{bits}")(prec, scale)
         return pa.decimal256(prec, scale) if bits == 256 else pa.decimal128(prec, scale)
     m = _RE_DICT.match(logical)
     if m:
@@ -152,6 +154,15 @@ def arrow_type(logical: str) -> Any:
         if name == "fixed_size_binary":
             return pa.binary(int(arg))
     raise ValueError(f"unknown Aura logical type {logical!r}")
+
+
+def outer_type(s: str) -> Any:
+    """Arrow type for an `outer` type string."""
+    if s == "string_view":
+        return pa.string_view()
+    if s == "binary_view":
+        return pa.binary_view()
+    return arrow_type(s)
 
 
 def _arrow_type_string(t: Any) -> str:
@@ -180,6 +191,7 @@ class Column:
     logical: str
     values: Any
     nulls: np.ndarray | None
+    outer: str | None = None  # Arrow type to cast back to on read when `logical` is its plain equivalent
 
     def __len__(self) -> int:
         v = self.values
@@ -247,7 +259,9 @@ def _from_arrow(name: str, col: Any) -> Column:
     if types.is_decimal(t):
         if t.scale < 0 or t.scale > 18:
             raise AuraTypeError(f"column {name!r}: {t} has a scale outside 0..18, which Aura cannot store")
-        width = t.byte_width // 8
+        if t.byte_width < 16:  # decimal32 / decimal64: widen, the logical type keeps the original width
+            col = col.cast(pa.decimal128(t.precision, t.scale))
+        width = col.type.byte_width // 8
         raw = np.frombuffer(col.buffers()[1], dtype=np.int64).reshape(-1, width)[col.offset:col.offset + len(col)]
         lo = np.ascontiguousarray(raw[:, 0])
         fits = np.ones(len(col), np.bool_)
@@ -271,11 +285,14 @@ def _from_arrow(name: str, col: Any) -> Column:
         return Column(name, logical, _string_parts(col.cast(pa.binary())), nulls)
     if (types.is_string(t) or types.is_large_string(t) or types.is_binary(t) or types.is_large_binary(t)
             or types.is_string_view(t) or types.is_binary_view(t)):
-        return Column(name, logical, _string_parts(col), nulls)
+        view = str(t) if (types.is_string_view(t) or types.is_binary_view(t)) else None
+        return Column(name, logical, _string_parts(col), nulls, view)
     if types.is_dictionary(t):
         vt = t.value_type
         if not (types.is_string(vt) or types.is_large_string(vt) or types.is_binary(vt) or types.is_large_binary(vt)):
-            return _from_arrow(name, col.dictionary_decode())  # numeric dictionaries are stored decoded
+            dec = _from_arrow(name, col.dictionary_decode())  # numeric dictionaries are stored decoded
+            dec.outer = _arrow_type_string(t)
+            return dec
         return Column(name, logical, _string_parts(col), nulls)
     hint = "flatten it first (pyarrow: table.flatten())" if types.is_struct(t) else \
         "store it as separate columns or serialise it to a string/binary column"
@@ -456,6 +473,7 @@ class Plan:
     nan_null: bool = False   # float NaN is stored as a null (and restored as NaN)
     nan_mark: bool = False   # float NaN is stored as a reserved tick value (see _nan_mark)
     int_string: bool = False  # canonical base-10 integer strings stored as int64
+    outer: str | None = None  # Arrow type restored on read (string_view, a numeric dictionary)
     uuid: str | None = None  # UUID text stored as 16 bytes: "lower"/"upper" (dashed), "hex-lower"/"hex-upper"
     template: Any = None     # fixed-layout digit strings ("09:30:00.123") stored as int64: see _template_strings
     bits: bool = False       # float16/float32 IEEE bit pattern stored in an integer lane
@@ -472,6 +490,8 @@ class Plan:
             d["tmpl"] = self.template
         if self.uuid is not None:
             d["uuid"] = self.uuid
+        if self.outer is not None:
+            d["outer"] = self.outer
         if self.bits:
             d["bits"] = True
         return d

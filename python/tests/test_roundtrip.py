@@ -432,3 +432,30 @@ def test_text_stored_as_numbers_is_never_the_time_column():
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
     with pytest.raises(aura.AuraTypeError):
         aura.write_bytes(t, ts="time")
+
+
+def test_narrow_decimals_views_and_numeric_dictionaries_keep_their_type():
+    import decimal
+    D = decimal.Decimal
+    cols = {
+        "d128": pa.array([D("1.25"), None, D("-7.00")], pa.decimal128(10, 2)),
+        "dict_int": pa.array([5, 7, 5, None]).slice(0, 3).dictionary_encode(),
+        "dict_f": pa.array([0.5, 0.25, 0.5]).dictionary_encode().cast(pa.dictionary(pa.int8(), pa.float64())),
+    }
+    if hasattr(pa, "decimal32"):
+        cols["d32"] = pa.array([D("1.25"), None, D("-7.00")], pa.decimal32(8, 2))
+        cols["d64"] = pa.array([D("1.2500"), D("0"), None], pa.decimal64(15, 4))
+    if hasattr(pa, "string_view"):
+        cols["sv"] = pa.array(["a", None, "a much longer string than the inline twelve bytes"], pa.string_view())
+        cols["bv"] = pa.array([b"\x00\x01", b"", None], pa.binary_view())
+    t = pa.table(cols)
+    raw = aura.write_bytes(t)
+    got = aura.read(raw, as_arrow=True)
+    assert got.schema.equals(t.schema), (got.schema, t.schema)
+    for nm in t.column_names:
+        assert got[nm].to_pylist() == t[nm].to_pylist(), nm
+    # NumPy has no decimal type: exact Decimal objects by default, integer ticks with as_float=False
+    assert aura.read(raw)["d128"].tolist() == [D("1.25"), None, D("-7.00")]
+    ticks = aura.read(raw, as_float=False)["d128"]
+    assert ticks[0] == 125 and ticks[2] == -700 and np.ma.is_masked(ticks[1])
+    assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))).cast(t.schema), t)
