@@ -1453,14 +1453,27 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
             e->cnt = 1;
             e->sym = (uint32_t)i;
         }
-        if (copy_hits * 20 >= n) use_copy = 1; /* >= 5% copy rate */
+        if (copy_hits * 20 >= n) use_copy = 1; /* >= 5% copy rate: worth costing */
         else memset(dist, 0, sizeof(int16_t) * (size_t)n);
     }
 
+    /* Copy symbols replace dictionary symbols, which is a loss on low-cardinality lanes (a 0/1 flag copies
+       almost every row yet codes best as two plain symbols). So when copying is a candidate the lane is
+       costed both ways and the cheaper plan is kept: pass 0 = with copy, pass 1 = without, pass 2 = redo
+       the copy plan if it won. */
+    int    plan_pass = use_copy ? 0 : 3;
+    double copy_plan_bits = 0.0, best_bits = 1e300;
+    int64_t spec_cnt[8];
+    int64_t copy_cnt[CDE_COPY + 1];
+    int64_t U;
+    int C_nsym, S_pre, maxK, bestK;
+replan:
     /* Count distinct normal non-copy values */
     hht_clear(&ht);
-    int64_t spec_cnt[8] = {0};
-    int64_t copy_cnt[CDE_COPY + 1] = {0};
+    memset(spec_cnt, 0, sizeof(spec_cnt));
+    memset(copy_cnt, 0, sizeof(copy_cnt));
+    free(cand);
+    cand = NULL;
     for (int64_t i = 0; i < n; i++) {
         if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
         if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
@@ -1468,7 +1481,7 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
         hht_insert(&ht, key)->cnt++;
     }
 
-    int64_t U = ht.nslots;
+    U = ht.nslots;
     cand = (DictCand *)malloc(sizeof(DictCand) * (size_t)(U ? U : 1));
     if (!cand) goto out;
     for (int64_t k = 0; k < U; k++) {
@@ -1482,16 +1495,16 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
     qsort(cand, (size_t)U, sizeof(DictCand), cmp_cand_cnt);
 
     /* Choose dictionary size K by fast analytic order-0 bit cost */
-    int C_nsym = use_copy ? CDE_COPY : 0;
-    int S_pre  = (spec ? n_spec : 0) + C_nsym;
-    int maxK   = 128 - S_pre;
+    C_nsym = use_copy ? CDE_COPY : 0;
+    S_pre  = (spec ? n_spec : 0) + C_nsym;
+    maxK   = 128 - S_pre;
     if (maxK < 0) maxK = 0;
     if (maxK > (int)U) maxK = (int)U;
 
-    int bestK = 0;
+    bestK = 0;
+    best_bits = 1e300;
     {
         static const int k_grid[] = {0, 1, 2, 4, 7, 8, 12, 14, 15, 24, 32, 48, 64, 96, 128};
-        double best_bits = 1e300;
         int nc_eff = (ext && nctx > 1) ? nctx : 1;
         for (size_t gi = 0; gi < sizeof(k_grid) / sizeof(k_grid[0]); gi++) {
             int K = k_grid[gi] > maxK ? maxK : k_grid[gi];
@@ -1517,6 +1530,17 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
             if (bits < best_bits) { best_bits = bits; bestK = K; }
             if (K == maxK) break;
         }
+    }
+    if (plan_pass == 0) {            /* costed with copy; now cost without */
+        copy_plan_bits = best_bits;
+        use_copy = 0;
+        plan_pass = 1;
+        goto replan;
+    }
+    if (plan_pass == 1) {
+        if (copy_plan_bits < best_bits) { use_copy = 1; plan_pass = 2; goto replan; }
+        memset(dist, 0, sizeof(int16_t) * (size_t)n);
+        plan_pass = 3;
     }
 
     /* Build dictionary in FREQUENCY order (so symbols 0..14 are automatically the hottest for VPSHUFB!) */
