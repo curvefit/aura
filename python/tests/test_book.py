@@ -460,3 +460,118 @@ def test_wide_snapshots_keep_a_nullable_time_column():
         got = aura.read(raw, start=lo, end=hi, as_arrow=True)
         assert_tables_identical(got, t.slice(1000, 201))
         assert sum(b.num_rows for b in aura.scan(raw, start=lo, end=hi, as_arrow=True)) == 201
+
+
+# ------------------------------------------------------------------------- findings of the second book round
+
+def _book(path, **cols):
+    aura.write_book(path, {k: (np.array(v, dtype=object) if k == "side" else np.asarray(v)) for k, v in cols.items()})
+    return path
+
+
+def test_a_snapshot_split_over_several_messages_replaces_the_book_once(tmp_path):
+    # bids and asks alternate inside one snapshot, which splits it into five messages
+    p = _book(tmp_path / "a.aura", ts=[0, 0] + [1] * 10, side=["bid", "ask"] + ["bid", "ask"] * 5,
+              price=[90.0, 110] + [99.0, 101, 98, 102, 97, 103, 96, 104, 95, 105], qty=np.ones(12),
+              is_snapshot=[False, False] + [True] * 10)
+    d = aura.read(p, depth=6)
+    assert d["bid_px"][-1][:5].tolist() == [99, 98, 97, 96, 95] and np.isnan(d["bid_px"][-1][5])
+    assert d["ask_px"][-1][:5].tolist() == [101, 102, 103, 104, 105]
+    # ask listed first: the snapshot at ts 2 replaces the one at ts 1, and keeps both sides
+    p = _book(tmp_path / "b.aura", ts=[1, 1, 2, 2], side=["ask", "bid", "ask", "bid"], price=[101.0, 99, 102, 98],
+              qty=[5.0, 6, 7, 8], is_snapshot=[True] * 4)
+    d = aura.read(p, depth=2)
+    assert d["bid_px"][-1].tolist()[0] == 98 and d["ask_px"][-1].tolist()[0] == 102
+    assert np.isnan(d["bid_px"][-1][1]) and np.isnan(d["ask_px"][-1][1])
+    assert aura.read(p)["is_snapshot"].tolist() == [True] * 4
+    assert "_snapshot_start" not in aura.read(p) and [c["name"] for c in aura.info(p)["columns"]] == ["ts", "side", "price", "qty", "is_snapshot"]
+
+
+def test_a_null_snapshot_flag_is_not_a_snapshot_and_survives(tmp_path):
+    snap = pa.array([True, True, None, None, False, False])
+    t = pa.table({"ts": [1, 1, 2, 2, 3, 3], "side": ["bid", "ask"] * 3, "price": [100.0, 102, 99, 103, 98, 104],
+                  "qty": [1.0] * 6, "is_snapshot": snap})
+    p = tmp_path / "n.aura"
+    aura.write_book(p, t)
+    assert_tables_identical(aura.read(p, as_arrow=True), t)
+    d = aura.read(p, depth=3)
+    assert d["bid_px"][1].tolist()[:2] == [100, 99]
+
+
+def test_depth_on_a_float_time_column_and_on_a_book_without_time(tmp_path):
+    p = _book(tmp_path / "f.aura", ts=[1.5, 1.5, 2.25, 2.25], side=["bid", "ask"] * 2, price=[99.0, 101, 98, 102],
+              qty=[1.0, 1, 2, 2])
+    d = aura.read(p, depth=1)
+    assert d["ts"].dtype == np.float64 and d["ts"].tolist() == [1.5, 2.25]
+    assert aura.read(p, depth=1, start=2.0)["ts"].tolist() == [2.25]
+    w = {f"{s}_{i}_{k}": np.array([v + i, v + i + 0.5, v + i]) for s, v in (("bid", 90.0), ("ask", 110.0))
+         for i in range(2) for k in ("price", "size")}
+    q = tmp_path / "w.aura"
+    aura.write(q, w)
+    assert aura.info(q)["order_book"] and aura.info(q)["time_column"] is None
+    assert list(aura.read(q, depth=1)) == ["bid_px", "bid_qty", "ask_px", "ask_qty"]
+
+
+def test_book_values_an_order_book_cannot_hold_are_refused_clearly(tmp_path):
+    base = dict(ts=np.array([1, 1, 2]), side=np.array(["bid", "ask", "bid"], dtype=object),
+                price=np.array([100, 101, 99], dtype=np.uint64))
+    with pytest.raises(aura.AuraTypeError, match="2\\*\\*63"):
+        aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([2**63 + 5, 7, 1], dtype=np.uint64)})
+    aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([5, 7, 1], dtype=np.uint64)})
+    assert aura.read(tmp_path / "u.aura")["qty"].dtype == np.uint64
+    with pytest.raises(aura.AuraTypeError, match="-0.0 at row 1"):
+        aura.write_book(tmp_path / "z.aura", {**base, "price": np.array([1.0, 2, 3]), "qty": np.array([1.0, -0.0, 1])})
+    with pytest.raises(ValueError, match="pair"):
+        aura.write_book(tmp_path / "s.aura", {**base, "qty": np.ones(3)}, side_values=("bid",))
+
+
+def test_wide_snapshots_read_as_ticks_mask_missing_levels(tmp_path):
+    nan = np.nan
+    t = {"ts": np.array([1, 2, 3]),
+         "bid_0_price": np.array([99.5, 99.5, 99.5]), "bid_0_size": np.ones(3),
+         "bid_1_price": np.array([99.0, nan, 99.0]), "bid_1_size": np.array([2.0, nan, 2.0]),
+         "ask_0_price": np.array([100.0, 100.0, 100.0]), "ask_0_size": np.ones(3),
+         "ask_1_price": np.array([100.5, 100.5, nan]), "ask_1_size": np.array([2.0, 2.0, nan])}
+    p = tmp_path / "w.aura"
+    aura.write(p, t)
+    r = aura.read(p, as_float=False)
+    assert np.ma.getmaskarray(r["bid_1_price"]).tolist() == [False, True, False]
+    assert np.ma.getmaskarray(r["ask_1_size"]).tolist() == [False, False, True]
+    assert r["bid_1_price"][0] == 990       # ticks of the book's price scale (one decimal)
+    info = aura.info(p)
+    by = {c["name"]: c for c in info["columns"]}
+    assert list(by) == list(t) and by["bid_1_price"]["stored_as"] == "price" and by["bid_1_price"]["decimals"] == 1
+    assert sum(c["compressed_bytes"] for c in info["stored_columns"]) + info["overhead_bytes"] == info["file_bytes"]
+
+
+def test_wide_snapshots_take_the_first_timestamp_column_as_time():
+    n = 5
+    W = pa.table({"recv_time": pa.array(np.arange(n) * 1_000_000 + 1_700_000_000_000_000, pa.timestamp("us", tz="UTC")),
+                  **{f"{s}_{i}_{k}": pa.array([v + i] * n) for s, v in (("bid", 99.0), ("ask", 101.0))
+                     for i in range(2) for k in ("price", "size")}})
+    for fold in (False, True):
+        raw = aura.write_bytes(W, fold=fold)
+        assert aura.info(raw)["time_column"] == "recv_time" and aura.info(raw)["order_book"] is fold
+        assert aura.read(raw, start="2023-11-14T22:13:21Z", end="2023-11-14T22:13:22Z", as_arrow=True).num_rows == 2
+
+
+def test_side_columns_of_bytes_and_empty_books(tmp_path):
+    t = pa.table({"ts": [0, 1, 2, 3], "side": pa.array([b"bid", b"ask", b"bid", b"ask"]),
+                  "price": [1.0, 2, 1, 2], "qty": [1.0, 1, 1, 1]})
+    p = tmp_path / "b.aura"
+    aura.write_book(p, t)
+    assert_tables_identical(aura.read(p, as_arrow=True), t)
+    assert aura.read(p)["side"].tolist() == [b"bid", b"ask", b"bid", b"ask"]
+    for side in (np.zeros(0, dtype=object), np.zeros(0, dtype="U3")):
+        aura.write_book(p, {"ts": np.zeros(0, np.int64), "side": side, "price": np.zeros(0), "qty": np.zeros(0)})
+        assert len(aura.read(p)["ts"]) == 0 and aura.read(p, depth=2)["bid_px"].shape == (0, 2)
+
+
+def test_depth_arguments_are_checked(tmp_path):
+    p = _book(tmp_path / "d.aura", ts=[1, 1], side=["bid", "ask"], price=[1.0, 2.0], qty=[1.0, 1.0])
+    for bad in (True, 2.7, "3"):
+        with pytest.raises(TypeError):
+            aura.read(p, depth=bad)
+    for kw in (dict(columns=["ts"]), dict(nested=True), dict(as_arrow=True)):
+        with pytest.raises(ValueError):
+            aura.read(p, depth=2, **kw)
