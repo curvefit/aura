@@ -50,6 +50,11 @@ impl Error {
             message: msg.into(),
         }
     }
+
+    /// The C error code (`ffi::AURA_ERR_*`), or -100 for errors raised by the Rust layer.
+    pub fn code(&self) -> i32 {
+        self.code
+    }
 }
 
 impl fmt::Display for Error {
@@ -440,6 +445,15 @@ pub enum Column {
     Float64 { values: Vec<f64>, scale: u8 },
     Bool(Vec<bool>),
     Bytes16(Vec<[u8; 16]>),
+    /// Dictionary-coded strings: row `r` is `dict[ids[r]]`.
+    ///
+    /// - Writing: `dict` is local to the batch. [`Writer::write_batch`] interns it into the file's dictionary
+    ///   (equal strings share one entry across batches, new strings may appear in any batch) and rewrites
+    ///   `ids` accordingly; an id outside `0..dict.len()` on a non-null row is an error. Strings may hold
+    ///   any UTF-8, including NUL and the empty string.
+    /// - Reading: `dict` is the file's whole dictionary (all batches, first-seen order) and `ids` index it,
+    ///   so `ids` usually differ from the ones written. An entry that is not valid UTF-8 (possible in files
+    ///   written through the C API) is reported as an error; use [`File::str_dict`] for the raw bytes.
     Str { ids: Vec<i32>, dict: Vec<String> },
 }
 
@@ -635,29 +649,54 @@ impl Writer {
         })
     }
 
+    /// Intern `strings` into the dictionary of string column `slot_idx` and return their file-wide ids.
+    fn intern(&mut self, slot_idx: usize, strings: &[String]) -> Result<Vec<i32>> {
+        let total: usize = strings.iter().map(|s| s.len()).sum();
+        let mut bytes = Vec::with_capacity(total);
+        let mut offsets = Vec::with_capacity(strings.len() + 1);
+        offsets.push(0i64);
+        for s in strings {
+            bytes.extend_from_slice(s.as_bytes());
+            offsets.push(bytes.len() as i64);
+        }
+        let mut ids = vec![0i32; strings.len()];
+        check(unsafe {
+            ffi::aura_writer_intern(
+                self.ptr,
+                slot_idx as u32,
+                bytes.as_ptr(),
+                offsets.as_ptr(),
+                strings.len() as i64,
+                ids.as_mut_ptr(),
+            )
+        })?;
+        Ok(ids)
+    }
+
+    /// Write one batch. String columns are interned first (see [`Column::Str`]); interned strings stay in
+    /// the file's dictionary even if the batch itself is then rejected.
     pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
-        /* Set any string dictionaries before first batch */
+        /* Intern each string column's batch-local dictionary and rewrite its ids to file-wide ids */
+        let mut str_ids: Vec<Option<Vec<i32>>> = vec![None; batch.columns.len()];
         for (idx, (_, _, col, _)) in batch.columns.iter().enumerate() {
-            if let Column::Str { dict, .. } = col {
-                let cstrs: Vec<CString> = dict
-                    .iter()
-                    .map(|s| CString::new(s.as_str()).unwrap_or_default())
-                    .collect();
-                let ptrs: Vec<*const c_char> = cstrs.iter().map(|s| s.as_ptr()).collect();
-                let _ = unsafe {
-                    ffi::aura_writer_set_str_dict(
-                        self.ptr,
-                        idx as u32,
-                        ptrs.as_ptr(),
-                        ptrs.len() as u32,
-                    )
-                };
+            if let Column::Str { ids, dict } = col {
+                let map = self.intern(idx, dict)?;
+                let identity = map.iter().enumerate().all(|(i, &g)| g as usize == i);
+                let in_range = ids.iter().all(|&id| (id as u32 as usize) < map.len());
+                if !(identity && in_range) {
+                    /* -1 marks an id outside the batch dictionary: the core rejects it on a non-null row */
+                    let remapped = ids
+                        .iter()
+                        .map(|&id| map.get(id as u32 as usize).copied().unwrap_or(-1))
+                        .collect();
+                    str_ids[idx] = Some(remapped);
+                }
             }
         }
 
         let mut bool_scratch: Vec<Vec<u8>> = Vec::new();
         let mut cin: Vec<ffi::AuraColIn> = Vec::with_capacity(batch.columns.len());
-        for (_, _, col, nulls) in &batch.columns {
+        for (idx, (_, _, col, nulls)) in batch.columns.iter().enumerate() {
             let nptr = nulls.as_ref().map(|n| n.as_ptr()).unwrap_or(ptr::null());
             match col {
                 Column::Int64(v) | Column::Fixed64 { values: v, .. } => cin.push(ffi::AuraColIn {
@@ -686,7 +725,7 @@ impl Writer {
                     input_is_f64: 0,
                 }),
                 Column::Str { ids, .. } => cin.push(ffi::AuraColIn {
-                    data: ids.as_ptr() as *const c_void,
+                    data: str_ids[idx].as_ref().unwrap_or(ids).as_ptr() as *const c_void,
                     nulls: nptr,
                     input_is_f64: 0,
                 }),
@@ -763,6 +802,61 @@ pub struct DepthBook {
     pub ask_qty: Vec<f64>,
 }
 
+/// Borrowed view of one string column's dictionary in Arrow layout: entry `i` is
+/// `bytes()[offsets()[i] as usize..offsets()[i + 1] as usize]`. Entries are arbitrary bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct StrDict<'a> {
+    offsets: &'a [i64],
+    bytes: &'a [u8],
+}
+
+impl<'a> StrDict<'a> {
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Entry `id`, or `None` if out of range.
+    pub fn get(&self, id: usize) -> Option<&'a [u8]> {
+        if id >= self.len() {
+            return None;
+        }
+        Some(&self.bytes[self.offsets[id] as usize..self.offsets[id + 1] as usize])
+    }
+
+    /// `len() + 1` offsets into [`StrDict::bytes`], starting at 0.
+    pub fn offsets(&self) -> &'a [i64] {
+        self.offsets
+    }
+
+    /// All entries concatenated.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let (offsets, bytes) = (self.offsets, self.bytes);
+        offsets
+            .windows(2)
+            .map(move |w| &bytes[w[0] as usize..w[1] as usize])
+    }
+
+    /// The entries as UTF-8 strings; an entry that is not valid UTF-8 is an error.
+    pub fn to_strings(&self) -> Result<Vec<String>> {
+        self.iter()
+            .enumerate()
+            .map(|(i, b)| {
+                std::str::from_utf8(b).map(str::to_owned).map_err(|e| {
+                    Error::custom(format!("string dictionary entry {i} is not valid UTF-8 ({e})"))
+                })
+            })
+            .collect()
+    }
+}
+
 /// Opened `.aura` file (mmap-backed or borrowed memory).
 pub struct File {
     ptr: *mut ffi::AuraFile,
@@ -785,14 +879,48 @@ impl File {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_bytes_opts(bytes, true)
+    }
+
+    /// Like [`File::from_bytes`], choosing whether the header and footer CRC32s are checked at open.
+    /// (Block CRCs are chosen per read with [`ReadBuilder::verify_crc`]; a string dictionary's own CRC32 is
+    /// always checked when it is first decoded.)
+    pub fn from_bytes_opts(bytes: Vec<u8>, verify_crc: bool) -> Result<Self> {
         let mut ptr = ptr::null_mut();
         check(unsafe {
-            ffi::aura_file_open_mem(&mut ptr, bytes.as_ptr(), bytes.len() as i64, 1)
+            ffi::aura_file_open_mem(
+                &mut ptr,
+                bytes.as_ptr(),
+                bytes.len() as i64,
+                verify_crc as c_int,
+            )
         })?;
         Ok(Self {
             ptr,
             _owned_bytes: Some(bytes),
         })
+    }
+
+    /// Raw dictionary of string column `slot_idx` (decoded on first use, shared by later calls and threads).
+    pub fn str_dict(&self, slot_idx: usize) -> Result<StrDict<'_>> {
+        if slot_idx >= ffi::AURA_MAX_SLOTS {
+            return Err(Error::from_code(ffi::AURA_ERR_ARGS));
+        }
+        let mut count = 0i64;
+        let mut offs: *const i64 = ptr::null();
+        let mut bytes: *const u8 = ptr::null();
+        check(unsafe {
+            ffi::aura_file_str_dict(self.ptr, slot_idx as u32, &mut count, &mut offs, &mut bytes)
+        })?;
+        if count < 0 || offs.is_null() || bytes.is_null() {
+            return Err(Error::from_code(ffi::AURA_ERR_CORRUPT));
+        }
+        /* The core guarantees offsets[0] == 0, non-decreasing offsets and offsets[count] bytes behind `bytes`;
+           both buffers live until aura_file_close, i.e. until this File is dropped. */
+        let offsets = unsafe { std::slice::from_raw_parts(offs, count as usize + 1) };
+        let nbytes = offsets[count as usize] as usize;
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, nbytes) };
+        Ok(StrDict { offsets, bytes })
     }
 
     pub fn schema(&self) -> Schema {
@@ -1291,18 +1419,10 @@ impl<'a> ReadBuilder<'a> {
             } else if let Some(v) = b16_bufs[idx].take() {
                 Column::Bytes16(filter_vec(v, mask_ref))
             } else if let Some(ids) = i32_bufs[idx].take() {
-                let cnt = unsafe { ffi::aura_file_str_count(f.ptr, idx as u32) };
-                let mut dict = Vec::with_capacity(cnt as usize);
-                for sid in 0..cnt {
-                    let mut slen = 0u32;
-                    let sp = unsafe { ffi::aura_file_str_get(f.ptr, idx as u32, sid, &mut slen) };
-                    if sp.is_null() {
-                        dict.push(String::new());
-                    } else {
-                        let s = unsafe { CStr::from_ptr(sp).to_string_lossy().into_owned() };
-                        dict.push(s);
-                    }
-                }
+                let dict = f
+                    .str_dict(idx)?
+                    .to_strings()
+                    .map_err(|e| Error::custom(format!("column '{name}': {}", e.message)))?;
                 Column::Str {
                     ids: filter_vec(ids, mask_ref),
                     dict,

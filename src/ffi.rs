@@ -54,6 +54,14 @@ pub const AURA_PROFILE_DEFAULT: u8 = 1;
 pub const AURA_PROFILE_SMALL: u8 = 2;
 
 pub const AURA_OK: c_int = 0;
+pub const AURA_ERR_ARGS: c_int = -1;
+pub const AURA_ERR_NOMEM: c_int = -2;
+pub const AURA_ERR_IO: c_int = -3;
+pub const AURA_ERR_CORRUPT: c_int = -4;
+pub const AURA_ERR_CRC: c_int = -5;
+pub const AURA_ERR_VERSION: c_int = -6;
+pub const AURA_ERR_SCHEMA: c_int = -7;
+pub const AURA_ERR_OVERFLOW: c_int = -8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -191,11 +199,15 @@ extern "C" {
         val: *const u8,
         len: u32,
     ) -> c_int;
-    pub fn aura_writer_set_str_dict(
+    /// Intern `count` byte strings (string `i` is `bytes[offsets[i]..offsets[i+1]]`) into the dictionary of
+    /// STR slot `slot_idx`; `out_ids[i]` receives each string's dense, first-seen-order id.
+    pub fn aura_writer_intern(
         w: *mut AuraWriter,
         slot_idx: u32,
-        strs: *const *const c_char,
-        count: u32,
+        bytes: *const u8,
+        offsets: *const i64,
+        count: i64,
+        out_ids: *mut i32,
     ) -> c_int;
     pub fn aura_writer_write_batch(
         w: *mut AuraWriter,
@@ -230,12 +242,15 @@ extern "C" {
     pub fn aura_file_deps_mask(f: *const AuraFile, want: *const AuraMask, out: *mut AuraMask);
 
     pub fn aura_file_str_count(f: *const AuraFile, slot_idx: u32) -> u32;
-    pub fn aura_file_str_get(
+    /// Whole dictionary of STR slot `slot_idx` (decoded once, thread-safe): `*out_offsets` points to
+    /// `count + 1` offsets starting at 0, `*out_bytes` to the concatenated entries. Valid until close.
+    pub fn aura_file_str_dict(
         f: *const AuraFile,
         slot_idx: u32,
-        str_id: u32,
-        out_len: *mut u32,
-    ) -> *const c_char;
+        out_count: *mut i64,
+        out_offsets: *mut *const i64,
+        out_bytes: *mut *const u8,
+    ) -> c_int;
 
     pub fn aura_file_meta_count(f: *const AuraFile) -> u32;
     pub fn aura_file_meta_key(f: *const AuraFile, idx: u32) -> *const c_char;
