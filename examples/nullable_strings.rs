@@ -94,7 +94,7 @@ fn main() -> aura::Result<()> {
     let fee = got.get("fee").unwrap();
     let score = got.column("score").unwrap().as_f64().unwrap();
     println!("ts\tvenue\tnote\tfee\tscore");
-    for r in 0..got.parent_rows() {
+    for (r, sc) in score.iter().enumerate() {
         let n = if note.is_null(r) {
             "NULL"
         } else {
@@ -109,7 +109,7 @@ fn main() -> aura::Result<()> {
             "{}\t{}\t{n}\t{fe}\t{:?}",
             got.column("ts").unwrap().as_i64().unwrap()[r],
             venue.str_at(r).unwrap(),
-            score[r]
+            sc
         );
     }
     println!("venue dictionary: {} entries", f.str_dict(1)?.len());
