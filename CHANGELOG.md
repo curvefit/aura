@@ -45,6 +45,11 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Core
 
+- The planner always prices its own-history candidates (raw, step, grid) with the real lane coder; the
+  order-0 estimate, which cannot see runs and copies, now only thins out the candidates that refer to other
+  columns. The estimate itself codes rare values as the lane coder does (size class plus raw bits, not a
+  symbol each) and knows `L_SPLIT`. With `L_SPLIT`, the 26 sample files: 52.82 MB -> 52.69 MB, all exact;
+  the float metric files impact and returns are now 1.0% and 1.1% smaller than tparquet's.
 - Fixed every memory-safety and undefined-behaviour finding from a fuzzing pass over the reader and the
   writer: out-of-bounds reads on damaged files, signed overflow in the predictors and the book state,
   unchecked row and child counts, and missing schema checks. The test suite runs under AddressSanitizer

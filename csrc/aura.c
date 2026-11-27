@@ -3448,6 +3448,9 @@ static int extract_col_i64(const AuraSlot *sl, const AuraColIn *in, int64_t offs
 }
 
 /* Score order-0 bit cost (entropy + escape bits) of residual array r[0..n) in <20 us! */
+/* Order-0 estimate of an L_CDE lane in bits: values seen more than twice are symbols of their own, rarer
+   ones are coded like the lane coder's escapes, as their class (6.3: bit length, sign, two bits below the
+   top one) plus the raw bits below it */
 static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
     if (n <= 0) return 0.0;
     hht_clear(ht);
@@ -3457,17 +3460,31 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
         HistEnt *e = hht_insert(ht, u);
         e->cnt++;
     }
+    static _Thread_local uint32_t cls_cnt[1024];
+    uint16_t used[1024];
+    int nused = 0;
     double hsum = 0.0;
     for (int64_t k = 0; k < ht->nslots; k++) {
         HistEnt *e = &ht->t[ht->slots[k]];
-        double c = (double)e->cnt;
-        hsum += c * log2(c);
-        if (e->cnt <= 2) {
-            int bl = bitlen64(e->key);
-            raw_bits += (int64_t)(bl > 2 ? bl - 2 : 0) * e->cnt;
+        if (e->cnt > 2) {
+            double c = (double)e->cnt;
+            hsum += c * log2(c);
+            continue;
         }
+        uint64_t rb;
+        int nb;
+        uint16_t cls = cde_class(unzz(e->key), 0, 0, &rb, &nb) & 1023;
+        if (!cls_cnt[cls]) used[nused++] = cls;
+        cls_cnt[cls] += e->cnt;
+        raw_bits += (int64_t)nb * e->cnt;
     }
-    return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)(ht->nslots < 64 ? ht->nslots : 64);
+    for (int k = 0; k < nused; k++) {
+        double c = (double)cls_cnt[used[k]];
+        hsum += c * log2(c);
+        cls_cnt[used[k]] = 0;
+    }
+    int64_t nsym = ht->nslots < 64 ? ht->nslots : 64;
+    return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)nsym;
 }
 
 /* ---- Decimal scale with exceptions (aura_f64_plan_scale) ---------------------------------------------
@@ -3731,9 +3748,19 @@ static double plan_ctx_proxy(HistHT *ht, const int64_t *r, int64_t m, const uint
     return bits;
 }
 
-/* The order-0 estimate of a lane; special codes (KEY_STATE) count as symbols of their own */
+/* The order-0 estimate of a lane; special codes (KEY_STATE) count as symbols of their own. A lane of IEEE
+   bit patterns may be coded as L_SPLIT (6.9), so it is also estimated as its top bits plus B raw bits. */
 static double plan_proxy(HistHT *ht, const int64_t *r, const uint8_t *spc, int64_t m, int64_t *tmp) {
-    if (!spc) return score_residuals(ht, r, m);
+    if (!spc) {
+        double est = score_residuals(ht, r, m);
+        int B = m >= 64 ? split_bits(r, m) : 0;
+        if (B) {
+            for (int64_t t = 0; t < m; t++) tmp[t] = (int64_t)((uint64_t)r[t] >> B);
+            double sp = score_residuals(ht, tmp, m) + (double)m * B;
+            if (sp < est) est = sp;
+        }
+        return est;
+    }
     for (int64_t t = 0; t < m; t++) tmp[t] = spc[t] ? (int64_t)(0x7FFFFFFFFFFFFF00ULL + spc[t]) : r[t];
     return score_residuals(ht, tmp, m);
 }
@@ -3885,8 +3912,9 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
 #undef PLAN_ADD
 #undef PLAN_ADDE
 
-    /* Price the own-history candidates and the best of the rest with the real coder, skipping any whose
-       estimate is more than 15% above the best estimate */
+    /* Price the own-history candidates (always: the estimate cannot see the runs and copies the coder finds)
+       and the best of the rest with the real coder, skipping any of those whose estimate is more than 15%
+       above the best estimate */
     {
         int64_t n_base = is_bool ? 2 : (n >= 3 ? 3 : 2);
         if (nc > n_base) qsort(c + n_base, (size_t)(nc - n_base), sizeof(PlanCand), plan_cmp_proxy);
@@ -3895,7 +3923,7 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
         for (int64_t k = 1; k < npriced; k++) if (c[k].proxy < best_proxy) best_proxy = c[k].proxy;
         int64_t kept = 0;
         for (int64_t k = 0; k < npriced; k++) {
-            if (c[k].proxy > best_proxy * 1.15 + 64.0) continue;
+            if (k >= n_base && c[k].proxy > best_proxy * 1.15 + 64.0) continue;
             int64_t m = plan_residuals(s, i, c[k].op, c[k].a, c[k].b, c[k].e, sample, n, r, spc);
             int ks = c[k].op == AURA_OP_KEY_STATE;
             c[k].bytes = plan_lane_bytes(r, spc, ks ? 3 : 0, m, NULL, 1, s->profile);

@@ -563,4 +563,7 @@ def test_noisy_floats_store_sign_and_exponent_apart(dtype: type) -> None:
     b = aura.write_bytes(tbl)
     assert_tables_identical(aura.read(b, as_arrow=True), tbl)
     mant = 23 if dtype == np.float32 else 52
-    assert aura.info(b)["columns"][0]["compressed_bytes"] < N * (mant + 5) / 8
+    col = aura.info(b)["columns"][0]
+    assert col["compressed_bytes"] < N * (mant + 5) / 8
+    if dtype == np.float32:  # the steps of noise are noisier than the values: the planner must price both
+        assert col["predictor"] == "raw"
