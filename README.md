@@ -188,11 +188,11 @@ level and at level 19. Sizes are in bytes.
 | Futures quotes, one day | 1,210,001 | 8 | 4,592,854 | 13,594,289 | 13,240,793 | 34% |
 | Spot best bid and offer, one day | 713,858 | 5 | 4,395,834 | 8,835,987 | 7,715,540 | 50% |
 | Derivatives ticker, one day | 118,524 | 11 | 725,794 | 2,752,367 | 2,082,941 | 26% |
-| Five-minute metric bars, 19 files | 169,632 | 3 to 37 | 6,937,545 | 11,269,256 | 10,680,870 | 62% |
+| Five-minute metric bars, 19 files | 169,632 | 3 to 37 | 5,947,325 | 11,269,256 | 10,680,870 | 53% |
 | Order-book updates (`write_book`) | 3,943,331 | 6 | 11,216,242 | 32,215,116 | 28,769,539 | 35% |
 | Top-20 book snapshots, wide table | 140,676 | 83 | 4,068,664 | 16,627,444 | 14,604,555 | 24% |
 | Top-25 book snapshots, wide table | 1,429,796 | 104 | 16,435,483 | 88,261,672 | 77,656,707 | 19% |
-| **Total** | 17,532,360 | | **105,389,435** | 292,467,473 | 253,676,141 | **36%** |
+| **Total** | 17,532,360 | | **104,399,215** | 292,467,473 | 253,676,141 | **36%** |
 
 The inputs are public market-data samples. The order-book updates file is also 13,821,389 bytes with
 plain `aura.write`; the two snapshot tables were written with plain `aura.write`, which stores them as

@@ -482,3 +482,19 @@ def test_uuid_objects_round_trip():
     got = aura.read(raw, as_arrow=True)["u"]
     assert got.type == pa.uuid() and got.to_pylist() == us
     assert aura.info(raw)["columns"][0]["storage"] == "bytes16"
+
+
+def test_float32_columns_keep_decimals_only_where_they_are_short():
+    g = np.random.default_rng(17)
+    n = 5000
+    ratios = (g.standard_normal(n) / 3).astype(np.float32)               # computed in float32: ~8+ digits
+    prices = (np.round(g.integers(1000, 2000, n) * 0.25, 2)).astype(np.float32)  # short decimals
+    t = pa.table({"ratio": ratios, "price": prices})
+    raw = aura.write_bytes(t)
+    by = {c["name"]: c for c in aura.info(raw)["columns"]}
+    assert by["ratio"]["decimals"] is None and by["price"]["decimals"] == 2
+    got = aura.read(raw, as_arrow=True)
+    assert got.schema == t.schema
+    assert np.array_equal(got["ratio"].to_numpy().view(np.uint32), ratios.view(np.uint32))
+    assert np.array_equal(got["price"].to_numpy(), prices)
+    assert by["ratio"]["compressed_bytes"] < n * 4.2
