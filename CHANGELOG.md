@@ -44,6 +44,13 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 - A float32 column whose values need 8 or more significant decimal digits (computed ratios) is stored as
   its 32-bit pattern instead of as decimal ticks; on the sample metric files that is 14% smaller.
+- Double columns choose their scale by size and keep values off the grid as exceptions. A median column
+  with 29 interpolated values one ULP off its 2-decimal grid went from raw bits (47,778 bytes) to 15,048
+  bytes; NYSE trade prices with 0.09% sub-penny prints no longer need 5 decimals. Double columns that fit
+  the same scale exactly keep one scale, so ask-from-bid prediction keeps working. `info()` reports
+  `exceptions` per column.
+- A streamed decimal double column accepts later values that are off its grid (kept as exceptions)
+  instead of failing the write.
 - Floats are exact by default. Columns of short decimals are stored as scaled integers, all other
   floats as raw bits; float16 and float32 keep their type; NaN, infinities and -0.0 survive.
 - Nulls work in every column type and in every batch of a streamed write.

@@ -499,6 +499,7 @@ class Plan:
     uuid: str | None = None  # UUID text stored as 16 bytes: "lower"/"upper" (dashed), "hex-lower"/"hex-upper"
     template: Any = None     # fixed-layout digit strings ("09:30:00.123") stored as int64: see _template_strings
     bits: bool = False       # float16/float32 IEEE bit pattern stored in an integer lane
+    exact_scale: int | None = None  # planner only: smallest decimal scale every value fits (255: none)
 
     def meta(self) -> dict[str, Any]:
         d: dict[str, Any] = {"name": self.name, "type": self.logical}

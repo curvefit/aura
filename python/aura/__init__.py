@@ -66,6 +66,7 @@ from ._core import (
     AURA_PROFILE_SMALL,
     AURA_SF_NULLABLE,
     AURA_SF_SNAP_CLEAR,
+    AURA_SF_EXCEPTIONS,
     AURA_SF_UNSIGNED,
     AURA_TS_NONE,
     AuraColInC,
@@ -420,6 +421,17 @@ def _probe_scale(arr: np.ndarray, skip: np.ndarray | None) -> int:
     return int(fn(arr.ctypes.data_as(c_void_p), _u8_ptr(sk), len(arr)))
 
 
+def _plan_scale(arr: np.ndarray, skip: np.ndarray | None) -> tuple[int, int]:
+    """Scale of a double column when values off the decimal grid may be kept as exceptions, and how many
+    values miss it (0: the column is exact at that scale). See aura_f64_plan_scale."""
+    lib = load_lib()
+    a = np.ascontiguousarray(arr, dtype=np.float64)
+    sk = np.ascontiguousarray(skip, dtype=np.uint8) if skip is not None else None
+    miss = c_int64(0)
+    s = int(lib.aura_f64_plan_scale(a.ctypes.data_as(c_void_p), _u8_ptr(sk), len(a), byref(miss)))
+    return s, int(miss.value)
+
+
 def _f32_scale(arr: Any, skip: np.ndarray | None, scale: int, base: str) -> int:
     """A float32 column holds about 7 significant decimal digits. When its exact decimal form needs 8 or
     more (values computed in float32, such as ratios), the decimal digits only spell out float32 rounding
@@ -436,8 +448,11 @@ def _f32_scale(arr: Any, skip: np.ndarray | None, scale: int, base: str) -> int:
     return 255 if top * 10.0 ** scale >= 1e7 else scale
 
 
-def _plan_column(col: Column, *, streaming: bool, axis: int = 0) -> Plan:
-    """Choose the physical representation for a column from its first (or only) batch."""
+def _plan_column(col: Column, *, streaming: bool, axis: int = 0, exceptions: bool = True) -> Plan:
+    """Choose the physical representation for a column from its first (or only) batch.
+
+    exceptions=False: never plan AURA_SF_EXCEPTIONS (time columns and order-book prices and quantities,
+    which the core reads as ticks)."""
     b = T.base_type(col.logical)
     nullable = AURA_SF_NULLABLE if (col.nulls is not None or streaming) else 0
     p = Plan(col.name, col.logical, AURA_KIND_INT64, 0, nullable)
@@ -456,14 +471,20 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0) -> Plan:
     elif b in ("float", "double"):
         arr = col.values
         nan, canon = _float_nan_mask(arr, col.nulls)
-        scale = 255
+        scale, miss = 255, 0
+        # A double whose values nearly all sit on a decimal grid keeps the few that do not as exceptions
+        # (AURA_SF_EXCEPTIONS) instead of storing the whole column as raw bits or at a finer scale.
+        planner = _plan_scale if (b == "double" and exceptions) else \
+            (lambda a, sk: (_f32_scale(a, sk, _probe_scale(a, sk), b), 0))
+        if b == "double" and exceptions and (nan is None or canon):
+            p.exact_scale = _probe_scale(arr, col.nulls if nan is None else (nan if col.nulls is None else nan | col.nulls))
         if nan is None:
-            scale = _f32_scale(arr, col.nulls, _probe_scale(arr, col.nulls), b)
+            scale, miss = planner(arr, col.nulls)
             # A streamed column may meet its first NaN in a later batch: keep a way to store it.
             p.nan_mark = streaming and scale != 255
         elif canon:
             skip = nan if col.nulls is None else (nan | col.nulls)
-            scale = _f32_scale(arr, skip, _probe_scale(arr, skip), b)
+            scale, miss = planner(arr, skip)
             if scale != 255:
                 # NaN as a null costs one bit-lane and predicts through the gap; it needs the null lane to
                 # itself, so with real nulls present (or possible later) NaN gets the reserved value instead.
@@ -473,6 +494,9 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0) -> Plan:
             p.kind, p.scale = AURA_KIND_FLOAT64, scale
             if p.nan_null:
                 p.flags |= AURA_SF_NULLABLE
+            # A streamed double may meet values off the grid in a later batch: keep them as exceptions too.
+            if b == "double" and exceptions and (miss or streaming):
+                p.flags |= AURA_SF_EXCEPTIONS
         elif b == "double":
             p.kind, p.scale = AURA_KIND_FLOAT64, 255
         else:
@@ -493,6 +517,42 @@ def _plan_column(col: Column, *, streaming: bool, axis: int = 0) -> Plan:
     if axis == 1 and p.kind == AURA_KIND_BYTES16:
         pass
     return p
+
+
+def _harmonize_scales(cols: Sequence[Column], plans: list[Plan], streaming: bool) -> None:
+    """Keep one scale for double columns that are exact at the same decimal scale.
+
+    A predictor across columns (ask from bid, high from open) needs both at one scale. The planner picks
+    each column's scale on its own and may move one of them to a coarser grid with exceptions; then the
+    others move along when at most 1 value in 16 misses that grid, or the whole group goes back to its
+    exact scale without exceptions."""
+    groups: dict[int, list[int]] = {}
+    for k, p in enumerate(plans):
+        if p.exact_scale is not None and p.exact_scale != 255 and p.kind == AURA_KIND_FLOAT64:
+            groups.setdefault(p.exact_scale, []).append(k)
+    lib = load_lib()
+    for exact, ks in groups.items():
+        if len(ks) < 2 or len({plans[k].scale for k in ks}) == 1:
+            continue
+        target = min(plans[k].scale for k in ks)
+        miss: dict[int, int] = {}
+        for k in ks:
+            c = cols[k]
+            nan, _ = _float_nan_mask(c.values, c.nulls)
+            skip = c.nulls if nan is None else (nan if c.nulls is None else nan | c.nulls)
+            a = np.ascontiguousarray(c.values, dtype=np.float64)
+            sk = np.ascontiguousarray(skip, dtype=np.uint8) if skip is not None else None
+            m = int(lib.aura_f64_count_inexact(a.ctypes.data_as(c_void_p), _u8_ptr(sk), len(a), target))
+            if m * 16 > len(a) - (int(np.count_nonzero(skip)) if skip is not None else 0):
+                miss = {}
+                break
+            miss[k] = m
+        for k in ks:
+            p = plans[k]
+            p.flags &= ~AURA_SF_EXCEPTIONS
+            p.scale = target if miss else exact
+            if (miss and miss[k]) or streaming:
+                p.flags |= AURA_SF_EXCEPTIONS
 
 
 def _int_strings(col: Column) -> np.ndarray | None:
@@ -747,7 +807,7 @@ def _physical(col: Column, plan: Plan, *, lossy: bool, inferred: bool) -> tuple[
             nan, canon = _float_nan_mask(arr, nulls)
             skip = nulls if nan is None else (nan if nulls is None else (nulls | nan))
             sk8 = np.ascontiguousarray(skip, dtype=np.uint8) if skip is not None else None
-            if not lossy:
+            if not lossy and not plan.flags & AURA_SF_EXCEPTIONS:
                 if arr.dtype == np.float32:
                     a32 = np.ascontiguousarray(arr)
                     bad = lib.aura_f32_first_inexact(a32.ctypes.data_as(c_void_p), _u8_ptr(sk8), len(a32), plan.scale)
@@ -776,7 +836,7 @@ def _physical(col: Column, plan: Plan, *, lossy: bool, inferred: bool) -> tuple[
                     if buf is arr or np.shares_memory(buf, arr):
                         buf = buf.copy()
                     buf[nan] = mark
-                else:
+                elif not plan.flags & AURA_SF_EXCEPTIONS:  # with exceptions, NaN is one of them
                     raise AssertionError("decimal float column planned without NaN storage")
         elif kind in "iub":
             if arr.dtype == np.uint64:
@@ -914,6 +974,7 @@ class Writer:
                     raw.group_dirs[i] = int(gd)
             plans: list[Plan] = []
             for axis, cols in ((0, pcols), (1, ccols)):
+                aplans: list[Plan] = []
                 for col in cols:
                     p = _plan_column(col, streaming=streaming, axis=axis)
                     if not streaming and p.kind == AURA_KIND_STR:
@@ -925,6 +986,9 @@ class Writer:
                             tm = _template_strings(col)
                             if tm is not None:
                                 p.kind, p.template = AURA_KIND_INT64, tm[1]
+                    aplans.append(p)
+                _harmonize_scales(cols, aplans, streaming)
+                for col, p in zip(cols, aplans):
                     fl = p.flags
                     if axis == 0 and p.kind == AURA_KIND_BOOL and col.name.lower() in ("is_snapshot", "snapshot") and groups:
                         fl |= AURA_SF_SNAP_CLEAR
@@ -933,6 +997,12 @@ class Writer:
                     plans.append(p)
             n_parent = len(pcols)
             ti = _pick_ts(plans[:n_parent], self._ts)
+            if ti >= 0 and plans[ti].flags & AURA_SF_EXCEPTIONS:
+                # the time column filters by its ticks, so it stays exact (or raw) as before
+                p = _plan_column(pcols[ti], streaming=streaming, axis=0, exceptions=False)
+                raw.slots[ti].phys_kind, raw.slots[ti].scale = p.kind, p.scale
+                raw.slots[ti].slot_flags = p.flags | (raw.slots[ti].slot_flags & AURA_SF_SNAP_CLEAR)
+                plans[ti] = p
             raw.ts_slot = ti if ti >= 0 else AURA_TS_NONE
             if ti >= 0:
                 raw.slots[ti].unit_domain = 1
@@ -1420,7 +1490,7 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
     raw.key_mode = AURA_KEY_GROUP_PRICE
     plans: list[Plan] = []
     for col in parent:
-        p = _plan_column(col, streaming=False)
+        p = _plan_column(col, streaming=False, exceptions=not (ts is not None and col.name == ts))
         fl = p.flags | (AURA_SF_SNAP_CLEAR if col.name == snapshot else 0)
         if ts is not None and col.name == ts:
             idx = _add_slot(raw, col.name, p.kind, 0, p.scale, fl, AURA_OP_STEP, 0xFF, 0xFF, AURA_CTX_NONE)
@@ -1445,7 +1515,7 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
                 f"{nm!r} holds -0.0 at row {r}; an order-book column stores exact decimals, which have no "
                 "negative zero. Replace it with 0.0, or store the table with aura.write() to keep it."
             )
-        p = _plan_column(by[nm], streaming=False)
+        p = _plan_column(by[nm], streaming=False, exceptions=False)
         if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or p.scale == 255 or p.flags & AURA_SF_NULLABLE \
                 or p.nan_null or p.nan_mark or p.bits:
             raise AuraTypeError(
@@ -2336,7 +2406,7 @@ def _slot_out_f64(f: _File, i: int, as_float: bool) -> bool:
     """Should the core emit slot i as float64 (True) or int64 (False)?"""
     sl = f.sc.slots[i]
     if sl.phys_kind == AURA_KIND_FLOAT64:
-        return True if sl.scale == 255 else as_float
+        return True if sl.scale == 255 or sl.slot_flags & AURA_SF_EXCEPTIONS else as_float
     if sl.phys_kind == AURA_KIND_INT64:
         if not as_float or f.flag(i, "bits"):
             return False
@@ -3038,7 +3108,7 @@ def _table_columns_info(f: _File, book: dict[str, Any], stored: list[dict[str, A
                         "compressed_bytes": None, "nullable": book.get("missing") is not None})
         elif book.get("layout") == "flat" and nm == book.get("side"):
             out.append({"name": nm, "type": book["side_meta"]["type"], "storage": "group", "decimals": None,
-                        "nullable": False, "level": "level", "predictor": None, "refers_to": [],
+                        "nullable": False, "exceptions": False, "level": "level", "predictor": None, "refers_to": [],
                         "context": None, "stored_as": "group counts", "compressed_bytes": None})
         elif nm in by:
             out.append(by[nm])
@@ -3074,6 +3144,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
                 "decimals": None if sl.scale == 255 or sl.phys_kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64)
                 or (sl.phys_kind == AURA_KIND_INT64 and sl.scale == 0) else int(sl.scale),
                 "nullable": bool(sl.slot_flags & AURA_SF_NULLABLE),
+                "exceptions": bool(sl.slot_flags & AURA_SF_EXCEPTIONS),
                 "level": "message" if sl.axis == 0 else "level",
                 "predictor": _OP_NAMES.get(int(sl.pred_op), str(sl.pred_op)),
                 "refers_to": refs,

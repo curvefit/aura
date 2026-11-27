@@ -74,8 +74,9 @@ with aura.Writer("stream.aura") as w:
 ```
 
 Batches can be any size; the writer gathers rows into full blocks and decides how to store each column
-from the first block's worth of rows (65,536 by default). If a float column later needs more decimal
-places than those rows had, the write is refused with a message; declare the column to avoid that:
+from the first block's worth of rows (65,536 by default). If a double column later has values with more
+decimal places than those rows had, they are kept exactly as exceptions; a float32 column refuses them
+with a message. Declare the columns to fix their storage up front:
 
 ```python
 import aura
@@ -209,9 +210,10 @@ order to exploit, expect it to be close to Parquet rather than far ahead.
   from columns to its left (a close from its open, an ask from its bid, a quantity from the quantity
   resting at that price). Only the difference from the prediction is stored. The writer tries the
   candidates on the first block and records its choice in the file header, so a reader needs no guessing.
-- **Exact decimals.** A float column whose values are all short decimals (prices, sizes) is stored as
-  integers with a scale; any other float column is stored as raw IEEE bits. Either way the bits you
-  wrote are the bits you read.
+- **Exact decimals.** A float column whose values are short decimals (prices, sizes) is stored as
+  integers with a scale; any other float column is stored as raw IEEE bits. A few values off the grid
+  (an average that lands one ULP off `x.x5`, a sub-penny print, `-0.0`) do not spoil the column: they
+  are kept as exceptions next to the integers. Either way the bits you wrote are the bits you read.
 - **Text that is really numbers.** Integer ids written as text, clock strings such as
   `09:30:00.733235874`, and UUIDs are stored as numbers and formatted back byte for byte. Other text goes
   through a per-column dictionary.

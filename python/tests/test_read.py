@@ -166,10 +166,14 @@ def test_writer_rejects_inconsistent_batches(tmp_path: Path) -> None:
         with aura.Writer(None) as w:
             w.write({"a": np.arange(3, dtype=np.int32)})
             w.write({"a": np.arange(3, dtype=np.float64)})
-    with pytest.raises(aura.AuraTypeError, match="cannot be stored exactly"):
-        with aura.Writer(None, block_size=16) as w:
-            w.write({"p": np.full(16, 1.25)})          # a full block: the column is planned with 2 decimals
-            w.write({"p": np.array([1.123456789])})
+    # a full block plans the column with 2 decimals; a later value off that grid is kept as an exception
+    w = aura.Writer(None, block_size=16)
+    w.write({"p": np.full(16, 1.25)})
+    w.write({"p": np.array([1.123456789, -0.0, np.inf])})
+    raw = w.finish()
+    got = aura.read(raw)["p"]
+    assert got.tolist()[-3:] == [1.123456789, 0.0, np.inf] and np.signbit(got[-2])
+    assert aura.info(raw)["columns"][0]["decimals"] == 2 and aura.info(raw)["columns"][0]["exceptions"]
     w = aura.Writer(None)
     with pytest.raises(aura.AuraError, match="nothing was written"):
         w.finish()
