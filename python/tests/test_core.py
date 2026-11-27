@@ -542,3 +542,45 @@ def test_split_lane_joins_top_and_low_bits():
 def test_malformed_split_lanes_are_corrupt(lane):
     rc, _ = _read_with_lane(lane)
     assert rc == ERR_CORRUPT
+
+
+def _raw64(vals: np.ndarray, spec: bytes | None = None, has_spec: int | None = None, tail: bytes = b"") -> bytes:
+    hs = (1 if spec is not None else 0) if has_spec is None else has_spec
+    body = bytes([4, hs]) + np.asarray(vals, dtype="<i8").tobytes() + (spec or b"") + tail
+    return _lane(body)
+
+
+def test_raw64_lane_roundtrips_and_caps_incompressible_expansion():
+    rng = np.random.default_rng(77)
+    vals = rng.integers(-(1 << 62), 1 << 62, size=100, dtype=np.int64)
+    rc, got = _read_with_lane(_raw64(vals))
+    assert rc == 0 and np.array_equal(got, vals)
+
+    # Full-entropy 64-bit integers automatically emit L_RAW64 instead of expanding beyond 8 B/row
+    rnd = rng.integers(np.iinfo(np.int64).min, np.iinfo(np.int64).max, size=4096, dtype=np.int64)
+    data = _flat(rnd)
+    f = File(data)
+    assert f.rc == 0
+    rc2, res = f.read({0: (np.int64, 4096, False)})
+    f.close()
+    assert rc2 == 0 and np.array_equal(res[0][0][:4096], rnd)
+    assert len(data) < 4096 * 8 + 256
+
+
+@pytest.mark.parametrize("lane", [
+    _lane(bytes([4, 2]) + bytes(800)),                            # invalid has_spec flag > 1
+    _lane(bytes([4, 1]) + bytes(800) + bytes(100)),               # has_spec=1 on a lane with n_spec=0 (STEP/RAW non-null)
+    _lane(bytes([4, 0]) + bytes(799)),                            # truncated by 1 byte
+    _lane(bytes([4, 0]) + bytes(801)),                            # 1 trailing byte
+])
+def test_malformed_raw64_lanes_are_corrupt(lane):
+    # Test against a STEP non-nullable slot (where value lane has n_spec == 0)
+    S = schema([dict(name="x", kind=0, op=STEP)])
+    _, base, _ = write(S, [(101, 0, None, [i64(np.arange(101, dtype=np.int64))])])
+    c = capi.parse(base, 0)
+    c["blocks"][0]["bytes"] = bytearray(capi.enc_uv(101) + capi.enc_uv(0) + lane)
+    f = File(capi.build(c))
+    assert f.rc == 0
+    rc, _ = f.read({0: (np.int64, 101, False)})
+    f.close()
+    assert rc == ERR_CORRUPT

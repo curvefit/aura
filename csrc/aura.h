@@ -229,6 +229,11 @@ uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n)
 uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n);
 int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
 int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+/* Smallest decimal scale s (0..18 for double, 0..7 for float) where every non-null value is finite,
+   not -0.0, within the decimal precision window, and within `max_ulps` IEEE ULPs of ticks / 10^s
+   (e.g. values computed as `ticks * 0.01`), or 255 when no decimal grid fits. */
+uint8_t aura_f64_round_scale(const double *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
+uint8_t aura_f32_round_scale(const float *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
 
 /* Scale for a double column whose slot may carry AURA_SF_EXCEPTIONS: the decimal scale (0..18), or 255
    for raw bits, with the smallest estimated size when the few values that miss the grid are stored as

@@ -641,7 +641,7 @@ mode is chosen by the writer; a reader must accept every mode the context allows
 | 1 | `L_CONST` | `u8 sp`; if `sp == 0`, `sv v`. All `n` items are the value `v` (`sp == 0`) or the special `sp` (`1 <= sp <= n_spec`) |
 | 2 | `L_SPARSE` | 6.2 |
 | 3 | `L_BYTES16` | only in `BYTES16` payloads, 6.5 |
-| 4 | `L_PACK64` | reserved: never written, refused by the reader |
+| 4 | `L_RAW64` | 6.10 |
 | 5 | `L_CDE` | 6.3 |
 | 6 | `L_RLE` | 6.8; never inside another lane |
 | 7 | `L_SPLIT` | 6.9; never inside another lane |
@@ -886,6 +886,20 @@ worth a few bits and a mantissa that is close to random: this codes the first an
 The writer considers `L_SPLIT` for a lane of `n >= 64` items without specials when the OR of all items
 has bit length 30 to 32 and no item is negative (`B = 23`, float32 patterns), or bit length 61 to 64
 (`B = 52`), and writes it only when it is strictly smaller than both `L_CDE` and, if considered, `L_RLE`.
+
+### 6.10 `L_RAW64`: verbatim 64-bit items
+
+```text
+u8  has_spec              0 or 1 (1 requires n_spec >= 1)
+8 * n bytes               vals[0..n) in little-endian two's-complement order (0 where spec[i] != 0)
+if has_spec == 1:
+    n bytes               spec[0..n), each 0 ..= n_spec
+```
+
+The payload must be consumed exactly (`2 + 8 * n` bytes when `has_spec == 0`, `2 + 9 * n` bytes when
+`has_spec == 1`). `L_RAW64` may appear both at top level and inside `L_RLE` or `L_SPLIT`. The writer
+emits `L_RAW64` as a zero-overhead verbatim fallback whenever an `L_CDE` lane would exceed the verbatim
+size or hit an internal symbol/escape-class limit.
 
 ---
 

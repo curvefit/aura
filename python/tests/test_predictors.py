@@ -3,6 +3,8 @@ one column from the step of another (DELTA_DIFF)."""
 
 from __future__ import annotations
 
+import ctypes
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -133,3 +135,84 @@ def test_computed_float_columns_are_coded_in_ulps(dtype: type) -> None:
     for name in ("ratio", "share"):
         assert cols[name]["predictor"] == "float_expr", (name, cols[name])
         assert cols[name]["compressed_bytes"] < n // 4  # a couple of bits a row instead of 32 or 64
+
+
+def test_causal_dag_caps_transitive_fan_in() -> None:
+    """A long chain of correlated columns breaks into bounded dependency subtrees so projecting one column
+    never has to decode the whole table."""
+    rng = np.random.default_rng(11)
+    n = 16_000
+    cols: dict[str, np.ndarray] = {}
+    cur = 100_000 + np.cumsum(rng.integers(-5, 6, n))
+    cols["c00"] = cur
+    for k in range(1, 30):
+        cur = cur + rng.integers(-2, 3, n)
+        cols[f"c{k:02d}"] = cur
+    b = aura.write_bytes(cols)
+    got = aura.read(b, columns=["c29"])
+    assert np.array_equal(got["c29"], cols["c29"])
+
+    with aura._File(b, True) as f:
+        for idx in range(f.nslots):
+            want = aura._core.AuraMaskC()
+            deps = aura._core.AuraMaskC()
+            want.w[idx >> 6] = 1 << (idx & 63)
+            f.lib.aura_file_deps_mask(f.ptr, ctypes.byref(want), ctypes.byref(deps))
+            fan_in = sum(int(deps.w[w]).bit_count() for w in range(4))
+            assert fan_in <= 7, (f.names[idx], fan_in)
+    info = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert info["c29"]["compressed_bytes"] < n
+
+
+def test_product_predictor_survives_upstream_dependencies() -> None:
+    """MDL dependency weighting still picks PRODUCT(price, qty) when price and qty depend on earlier columns."""
+    rng = np.random.default_rng(19)
+    n = 16_000
+    ts = 1_700_000_000_000 + np.cumsum(rng.integers(0, 5, n))
+    side = rng.integers(0, 2, n) == 1
+    best_match = np.ones(n, dtype=bool)
+    step = rng.choice([0, 0, 0, 1, 2], n) * np.where(side, -1, 1)
+    price = np.round((50_000_00 + np.cumsum(step)) / 100.0, 2)
+    qty = np.round(rng.integers(1, 500, n) / 1000.0, 3)
+    quote_qty = np.round(price * qty, 5)
+    tbl = {
+        "time": ts,
+        "is_buyer_maker": side,
+        "is_best_match": best_match,
+        "id": np.arange(1, n + 1, dtype=np.int64),
+        "price": price,
+        "qty": qty,
+        "quote_qty": quote_qty,
+    }
+    b = aura.write_bytes(tbl)
+    got = aura.read(b)
+    assert np.array_equal(got["quote_qty"], quote_qty)
+    cols = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert cols["quote_qty"]["predictor"] == "product"
+    assert set(cols["quote_qty"]["refers_to"]) == {"price", "qty"}
+    assert cols["quote_qty"]["compressed_bytes"] < 256
+
+
+def test_planner_samples_across_first_block_for_late_interleaving() -> None:
+    """If the first few thousand rows belong to one key and interleaving starts later in block 0,
+    stratified block-0 sampling still discovers per-key prediction."""
+    rng = np.random.default_rng(12)
+    n_mono = 8_000
+    n_rest = 32_000
+    sym_rest = rng.integers(0, 200, n_rest)
+    sym_ids = np.concatenate([np.zeros(n_mono, dtype=np.int64), sym_rest])
+    n = len(sym_ids)
+    seq = np.zeros(n, np.int64)
+    counts = np.zeros(200, np.int64)
+    for i, k in enumerate(sym_ids):
+        counts[k] += 1
+        seq[i] = counts[k]
+    t = {"sym": np.array([f"S{k:03d}" for k in sym_ids]), "seq": seq}
+    b = aura.write_bytes(t, block_size=65536)
+    got = aura.read(b)
+    assert np.array_equal(got["sym"], t["sym"])
+    assert np.array_equal(got["seq"], t["seq"])
+    cols = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert cols["seq"]["predictor"] == "key_step" and cols["seq"]["refers_to"] == ["sym"]
+    assert cols["seq"]["compressed_bytes"] < n // 4
+
