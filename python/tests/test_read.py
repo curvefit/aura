@@ -167,8 +167,8 @@ def test_writer_rejects_inconsistent_batches(tmp_path: Path) -> None:
             w.write({"a": np.arange(3, dtype=np.int32)})
             w.write({"a": np.arange(3, dtype=np.float64)})
     with pytest.raises(aura.AuraTypeError, match="cannot be stored exactly"):
-        with aura.Writer(None) as w:
-            w.write({"p": np.array([1.25, 2.5])})
+        with aura.Writer(None, block_size=16) as w:
+            w.write({"p": np.full(16, 1.25)})          # a full block: the column is planned with 2 decimals
             w.write({"p": np.array([1.123456789])})
     w = aura.Writer(None)
     with pytest.raises(aura.AuraError, match="nothing was written"):
@@ -277,3 +277,47 @@ def test_scan_reports_bad_arguments_before_the_first_block(tmp_path):
     aura.write(nots, {"v": np.arange(10)}, ts=False)
     with pytest.raises(aura.AuraError):
         aura.scan(nots, start=3)
+
+
+def test_writer_plans_from_the_first_block_not_the_first_batch(tmp_path: Path) -> None:
+    xs = [1.0, 2.5, 3.125, 4.0, 5.5, 6.0625]
+    for cuts in ([1], [2], [0], [0, 0, 3], []):
+        with aura.Writer(None) as w:
+            edges = [0] + cuts + [len(xs)]
+            for a, b in zip(edges, edges[1:]):
+                w.write({"ts": np.arange(a, b), "x": np.array(xs[a:b], dtype=np.float64)})
+            assert w.rows == len(xs)
+            raw = w.finish()
+        got = aura.read(raw)
+        assert got["x"].tolist() == xs and got["ts"].tolist() == list(range(6)), cuts
+        assert aura.info(raw)["columns"][1]["decimals"] == 4
+    # an empty Arrow first batch fixes nothing
+    with aura.Writer(None) as w:
+        w.write(pa.table({"ts": pa.array([], pa.int64()), "x": pa.array([], pa.float64())}))
+        w.write({"ts": [1], "x": [1.5]})
+        raw = w.finish()
+    assert aura.read(raw)["x"].tolist() == [1.5]
+    # the same values and plan however the rows were split
+    n = 70_000
+    rng = np.random.default_rng(5)
+    t = {"ts": np.cumsum(rng.integers(0, 9, n)), "px": np.round(rng.integers(1, 10**6, n) * 0.001, 3)}
+    one = aura.write_bytes(t)
+    with aura.Writer(None) as w:
+        for a in range(0, n, 999):
+            w.write({k: v[a:a + 999] for k, v in t.items()})
+        streamed = w.finish()
+    for k in t:
+        assert np.array_equal(aura.read(streamed)[k], aura.read(one)[k])
+    assert [c["decimals"] for c in aura.info(streamed)["columns"]] == [c["decimals"] for c in aura.info(one)["columns"]]
+
+
+def test_metadata_values_must_be_text_or_bytes_and_directories_are_refused(tmp_path: Path) -> None:
+    with pytest.raises(TypeError, match="str or bytes"):
+        aura.write(tmp_path / "m.aura", {"a": [1]}, metadata={"rows": 12345})
+    aura.write(tmp_path / "m.aura", {"a": [1]}, metadata={"rows": "12345", "raw": b"\x00\x01"})
+    assert aura.info(tmp_path / "m.aura")["metadata"] == {"rows": b"12345", "raw": b"\x00\x01"}
+    (tmp_path / "outdir").mkdir()
+    with pytest.raises(IsADirectoryError):
+        aura.write(tmp_path / "outdir", {"a": [1, 2, 3]})
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["m.aura", "outdir"]
+

@@ -654,10 +654,12 @@ def _inexact_error(name: str, arr: np.ndarray, idx: int, scale: int, inferred: b
             f"place{'s' if scale != 1 else ''} ({why}): a decimal float column holds at most 2**53 steps of "
             f"1e-{scale}. Declare the column as 'float' (raw IEEE doubles) or with fewer decimals."
         )
+    how = (f" (aura.Writer(path, schema=aura.Schema({{..., {name!r}: 'float'}})), or 'float(6)' for six decimals)"
+           if inferred else "")
     return AuraTypeError(
         f"column {name!r}: value {arr[idx]!r} at row {idx} cannot be stored exactly with {scale} decimal "
         f"place{'s' if scale != 1 else ''} ({why}). Declare the column as 'float' (raw IEEE doubles) or with "
-        "more decimals, or pass lossy=True to round."
+        f"more decimals{how}, or pass lossy=True to round."
     )
 
 
@@ -791,6 +793,21 @@ def _take(col: Column, idx: np.ndarray) -> Column:
     return Column(col.name, col.logical, nv, None if col.nulls is None else np.ascontiguousarray(col.nulls[idx]))
 
 
+def _concat_columns(cols: list[Column]) -> Column:
+    """The rows of several batches of one column as one Column, for planning. Text columns (whose plan does
+    not depend on the values) and batches of differing types give the first batch with rows."""
+    first = next((c for c in cols if len(c)), cols[0])
+    if len(cols) == 1 or isinstance(first.values, tuple) or any(c.logical != first.logical for c in cols) \
+            or any(isinstance(c.values, tuple) for c in cols):
+        return first
+    values = np.concatenate([np.asarray(c.values) for c in cols])
+    nulls = None
+    if any(c.nulls is not None for c in cols):
+        nulls = np.concatenate([np.asarray(c.nulls, dtype=np.bool_) if c.nulls is not None
+                                else np.zeros(len(c), np.bool_) for c in cols])
+    return Column(first.name, first.logical, values, nulls, first.outer)
+
+
 class Writer:
     """Streaming writer: append batches, then finish.
 
@@ -800,8 +817,12 @@ class Writer:
             for batch in source:          # dict of arrays, Arrow table/batch, pandas or polars frame
                 w.write(batch)
 
-    The file's column types are fixed by the first batch (or by ``schema``); later batches must have the
-    same columns and types, and may add new string values and nulls freely. Data is written to a
+    The file's column types come from the first batch (or from ``schema``); later batches must have the
+    same columns and types, and may add new string values and nulls freely. Without a ``schema``, how
+    each column is stored (the decimal places of a float column, for example) is decided from the first
+    ``block_size`` rows, however they were split into batches; a later batch whose floats need more
+    decimals than those rows did is refused, and declaring the column, e.g.
+    ``schema=aura.Schema({"ts": "timestamp", "price": "float"})``, avoids that. Data is written to a
     temporary file and renamed into place by :meth:`finish`, so a crash never leaves a half-written file
     under the target name. Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
     """
@@ -822,9 +843,14 @@ class Writer:
         self._tmp: str | None = None
         self._schema = schema
         self._user_meta = dict(metadata or {})
-        for k in self._user_meta:
+        for k, v in self._user_meta.items():
             if not isinstance(k, str) or not k or k.startswith("aura:"):
                 raise ValueError(f"invalid metadata key {k!r}: keys are non-empty strings not starting with 'aura:'")
+            if not isinstance(v, (str, bytes, bytearray, memoryview)):
+                raise TypeError(
+                    f"metadata value for {k!r} is a {type(v).__name__}; values are str or bytes "
+                    f"(for example str({v!r}) or json.dumps(...))"
+                )
         self._ts = ts
         self._block_size = _check_block_size(block_size)
         self._profile = profile
@@ -840,10 +866,16 @@ class Writer:
         self._closed = False
         self._finished = False
         self.rows = 0
+        # Rows of an inferred streaming file are held until a block's worth has arrived (or finish), so the
+        # column plan - decimal places above all - comes from that many rows, not from the first batch.
+        self._pending: list[tuple[Any, ...]] = []
+        self._pending_rows = 0
         if self._path is not None:
             d = os.path.dirname(self._path) or "."
             if not os.path.isdir(d):
                 raise FileNotFoundError(f"cannot write {self._path!r}: directory {d!r} does not exist")
+            if os.path.isdir(self._path):
+                raise IsADirectoryError(f"cannot write {self._path!r}: it is a directory")
 
     # -- schema set-up ----------------------------------------------------------------------------
 
@@ -992,6 +1024,43 @@ class Writer:
             if total != c_rows:
                 raise AuraTypeError(f"group counts add up to {total} levels but the level columns have {c_rows} rows")
 
+        if self._plans is None and self._schema is None and self._preset_plans is None and self._streaming:
+            names = {c.name for c in pcols + ccols}
+            if self._pending and names != self._pending[0][6]:
+                first = self._pending[0][6]
+                missing, extra = sorted(first - names), sorted(names - first)
+                raise AuraTypeError(
+                    "every batch must have the same columns as the file"
+                    + (f"; missing: {missing}" if missing else "") + (f"; unexpected: {extra}" if extra else ""))
+            if self._pending and (groups is None) != (self._pending[0][2] is None):
+                raise AuraTypeError("either every batch has level groups or none does")
+            self._pending.append((pcols, ccols, groups, garrs, p_rows, c_rows, names))
+            self._pending_rows += p_rows
+            self.rows += p_rows
+            if self._pending_rows >= self._block_size:
+                self._flush_pending()
+            return
+        self._emit(pcols, ccols, groups, garrs, p_rows, c_rows)
+        self.rows += p_rows
+
+    def _flush_pending(self) -> None:
+        """Plan the file from every batch held so far, then write them."""
+        pending, self._pending, self._pending_rows = self._pending, [], 0
+        first_p, first_c, first_groups = pending[0][0], pending[0][1], pending[0][2]
+
+        def merged(cols0: list[Column], which: int) -> list[Column]:
+            out = []
+            for c in cols0:
+                same = [next(x for x in b[which] if x.name == c.name) for b in pending]
+                out.append(_concat_columns(same))
+            return out
+
+        self._open(merged(first_p, 0), merged(first_c, 1), first_groups)
+        for b in pending:
+            self._emit(*b[:6])
+
+    def _emit(self, pcols: list[Column], ccols: list[Column], groups: Any, garrs: list[np.ndarray],
+              p_rows: int, c_rows: int) -> None:
         if self._plans is None:
             self._open(pcols, ccols, groups)
         assert self._plans is not None and self._schema is not None
@@ -1057,7 +1126,6 @@ class Writer:
             for g, ga in enumerate(garrs):
                 gp[g] = ga.ctypes.data_as(POINTER(c_int64))
         _check(self._lib.aura_writer_write_batch(self._ptr, p_rows, c_rows, gp, cin), "write failed")
-        self.rows += p_rows
 
     write_batch = write
 
@@ -1093,6 +1161,12 @@ class Writer:
             return None
         if self._closed:
             raise AuraError("this Writer was closed without finishing")
+        if self._pending:
+            try:
+                self._flush_pending()
+            except BaseException:
+                self.close()
+                raise
         if self._plans is None:
             self.close()
             raise AuraError("nothing was written: call write() with at least one batch (an empty one is fine)")
@@ -1107,8 +1181,16 @@ class Writer:
         self._closed = True
         self._finished = True
         if self._tmp is not None:
-            os.replace(self._tmp, self._path)  # type: ignore[arg-type]
-            self._tmp = None
+            try:
+                os.replace(self._tmp, self._path)  # type: ignore[arg-type]
+            except OSError as e:
+                try:
+                    os.unlink(self._tmp)
+                except OSError:
+                    pass
+                raise OSError(e.errno, f"cannot replace {self._path!r}: {e.strerror}") from None
+            finally:
+                self._tmp = None
         return out
 
     def close(self) -> None:
@@ -1116,6 +1198,7 @@ class Writer:
         if self._closed:
             return
         self._closed = True
+        self._pending, self._pending_rows = [], 0
         if self._ptr:
             self._lib.aura_writer_close(self._ptr)
             self._ptr = c_void_p()
