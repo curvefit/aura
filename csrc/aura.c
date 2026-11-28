@@ -3276,17 +3276,21 @@ static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, in
     /* Wrapping int64 sums in two-lane vectors: the running sums of each 4 values are formed without the
        carry from the left, which then needs one add per 4 values (the scalar loop: one per value) */
     if (is_const_step) {
-        uint64_t step = (uint64_t)x[1];
-        const uint64_t c[4] = {(uint64_t)seed + step, (uint64_t)seed + 2 * step, (uint64_t)seed + 3 * step,
-                               (uint64_t)seed + 4 * step};
-        uint64x2_t c0 = vld1q_u64(c), c1 = vld1q_u64(c + 2), st4 = vdupq_n_u64(4 * step);
+        uint64_t step = (uint64_t)x[1], c[8];
+        for (int k = 0; k < 8; k++) c[k] = (uint64_t)seed + (uint64_t)(k + 1) * step;
+        uint64x2_t c0 = vld1q_u64(c), c1 = vld1q_u64(c + 2), c2 = vld1q_u64(c + 4), c3 = vld1q_u64(c + 6);
+        const uint64x2_t st8 = vdupq_n_u64(8 * step);
         uint64_t *u = (uint64_t *)x;
         int64_t i = 1;
-        for (; i + 4 <= n; i += 4) {
+        for (; i + 8 <= n; i += 8) {
             vst1q_u64(u + i, c0);
             vst1q_u64(u + i + 2, c1);
-            c0 = vaddq_u64(c0, st4);
-            c1 = vaddq_u64(c1, st4);
+            vst1q_u64(u + i + 4, c2);
+            vst1q_u64(u + i + 6, c3);
+            c0 = vaddq_u64(c0, st8);
+            c1 = vaddq_u64(c1, st8);
+            c2 = vaddq_u64(c2, st8);
+            c3 = vaddq_u64(c3, st8);
         }
         for (; i < n; i++) x[i] = wadd(x[i - 1], (int64_t)step);
         return;
