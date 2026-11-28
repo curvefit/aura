@@ -32,6 +32,7 @@ AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
+AURA_LADDER_LEAD = 0x01  # AuraSlot.pred_param of a LADDER slot: prices coded without the book (ladder mode 2)
 
 AURA_ORDER_AUTO = 0
 AURA_ORDER_INT64 = 1

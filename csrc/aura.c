@@ -4311,6 +4311,18 @@ int aura_schema_add_slot(AuraSchema *s, const char *name, uint8_t phys_kind, uin
     return idx;
 }
 
+/* The LADDER slot of a book whose blocks carry a ladder mode byte (4.2): LADDER, a STATE slot, groups and
+   price keys; -1 when there is none. Ladder mode 2 (AURA_LADDER_LEAD, prefix flag AURA_F_LADDER_LEAD)
+   exists only there. */
+static int schema_book_ladder(const AuraSchema *s) {
+    int lad = -1, st = 0;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        if (s->slots[i].pred_op == AURA_OP_LADDER && lad < 0) lad = (int)i;
+        st |= s->slots[i].pred_op == AURA_OP_STATE;
+    }
+    return (lad >= 0 && st && s->num_groups > 0 && s->key_mode == AURA_KEY_GROUP_PRICE) ? lad : -1;
+}
+
 static int validate_schema(const AuraSchema *s) {
     if (!s || s->num_slots == 0 || s->num_slots > AURA_MAX_SLOTS) return AURA_ERR_SCHEMA;
     if (s->num_groups > AURA_MAX_GROUPS) return AURA_ERR_SCHEMA;
@@ -6084,7 +6096,10 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     /* Pre-compute coupled OP_LADDER & OP_STATE residuals in one pass over messages! */
     int ladder_can_walk = s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 &&
                           s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0;
-    int ladder_fixed = (ladder_can_walk && in_hints && in_hints[ladder_slot].shift_ready &&
+    /* Mode 2 (lead): prices coded without the book, so that they decode without the replay */
+    int ladder_lead = ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD); /* sets the prefix flag */
+    int ladder_fixed = ladder_lead ? 2
+                     : (ladder_can_walk && in_hints && in_hints[ladder_slot].shift_ready &&
                         s->profile != AURA_PROFILE_SMALL)
                      ? (int)in_hints[ladder_slot].ladder_mode : -1;
     if (s->num_groups > 0 && (ladder_slot >= 0 || n_state_cols > 0) && n_child > 0) {
@@ -6116,7 +6131,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 if (ladder_slot >= 0) {
                     const int64_t *px = col_i64[ladder_slot] + pos;
                     int64_t r0;
-                    if (n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
+                    if (!ladder_lead && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 &&
+                        bht->has_best[g]) {
                         r0 = (g == 0) ? wdiff(bht->best_px[0], px[0]) : wdiff(px[0], bht->best_px[1]);
                     } else if (bht->has_lead_px[g]) {
                         r0 = (dir < 0) ? wdiff(bht->prev_lead_px[g], px[0]) : wdiff(px[0], bht->prev_lead_px[g]);
@@ -6566,6 +6582,10 @@ typedef struct {
     int64_t   exc_cap[AURA_MAX_SLOTS];
     int64_t   exc_n[AURA_MAX_SLOTS];
     int64_t  *slot_bytes; /* when set: add the stored size of every skipped slot ([num_slots] = block overhead) */
+    int64_t  *seed_buf;   /* parsed book seed: per group its keys, then its values of each state column */
+    int64_t   seed_cap;
+    int64_t   seed_off[AURA_MAX_GROUPS];
+    int64_t   seed_cnt[AURA_MAX_GROUPS];
 } WorkerScratch;
 
 static void ws_free(WorkerScratch *ws) {
@@ -6577,6 +6597,7 @@ static void ws_free(WorkerScratch *ws) {
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(ws->state_res[sc]); free(ws->state_spc[sc]); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
     for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
+    free(ws->seed_buf);
 }
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
@@ -6711,6 +6732,104 @@ static void apply_exceptions(const WorkerScratch *ws, uint32_t i, const int64_t 
     }
 }
 
+/* The book seed of 7.4, checked as bht_read_seed checks it, into ws->seed_buf (keys and values per group) */
+static int seed_parse(BufR *r, WorkerScratch *ws, int n_groups, int n_state_cols, int64_t child_before) {
+    uint64_t total = 0;
+    int64_t used = 0;
+    for (int g = 0; g < n_groups; g++) {
+        uint64_t cnt = br_uv(r);
+        if (r->err || cnt > (1ULL << 24)) return -1;
+        total += cnt;
+        if (child_before < 0 || total > (uint64_t)child_before) return -1;
+        ws->seed_off[g] = used;
+        ws->seed_cnt[g] = (int64_t)cnt;
+        if (cnt == 0) continue;
+        int64_t need = used + (int64_t)cnt * (1 + n_state_cols);
+        if (ws->seed_cap < need) {
+            int64_t ncap = need < 4096 ? 4096 : need + need / 2;
+            int64_t *nb = (int64_t *)realloc(ws->seed_buf, sizeof(int64_t) * (size_t)ncap);
+            if (!nb) return -2;
+            ws->seed_buf = nb;
+            ws->seed_cap = ncap;
+        }
+        int64_t *keys = ws->seed_buf + used;
+        keys[0] = br_sv(r);
+        if (r->err) return -1;
+        if (cnt > 1) {
+            if (dec_lane_int(r, keys + 1, NULL, 0, NULL, 1, (int64_t)cnt - 1, NULL) < 0) return -1;
+            for (uint64_t j = 1; j < cnt; j++) keys[j] = wadd(keys[j - 1], wadd(keys[j], 1));
+        } else if (skip_lane(r) < 0) {
+            return -1;
+        }
+        for (int sc = 0; sc < n_state_cols; sc++)
+            if (dec_lane_int(r, keys + (size_t)cnt * (1 + sc), NULL, 0, NULL, 1, (int64_t)cnt, NULL) < 0) return -1;
+        used = need;
+    }
+    return 0;
+}
+
+/* A parsed seed into the BookHT, as bht_read_seed loads it */
+static int seed_to_bht(const WorkerScratch *ws, BookHT *b, int n_groups, int n_state_cols) {
+    bht_reset(b);
+    for (int g = 0; g < n_groups; g++) {
+        int64_t cnt = ws->seed_cnt[g];
+        if (cnt == 0) continue;
+        const int64_t *keys = ws->seed_buf + ws->seed_off[g];
+        for (int64_t j = 0; j < cnt; j++) {
+            BookEnt *e = bht_get_or_insert(b, (uint8_t)g, keys[j]);
+            if (!e) return -1;
+            for (int sc = 0; sc < n_state_cols; sc++) {
+                e->curr[sc] = keys[cnt * (1 + sc) + j];
+                e->prev[sc] = 0;
+            }
+            bht_sync_live(b, e);
+        }
+        if (g < 2) bht_rebuild_side_bbo(b, g);
+    }
+    return 0;
+}
+
+/* Ladder mode 2: every group's first price against the group's lead price (init_px before the first one),
+   the later ones one tick plus the residual past the one before; no book involved. Groups are empty or not
+   at random in update feeds and most hold a few levels, so each group writes 8 prices without a branch on
+   its count (the next group overwrites what spills over) and only longer groups loop. `res` must have 8
+   readable items past n_child; `px` is written only below n_child. */
+static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t *px, int64_t *const *gc,
+                               const int64_t *init_px, int64_t n_parent, int64_t n_child) {
+    uint64_t lead[AURA_MAX_GROUPS], neg[AURA_MAX_GROUPS];
+    uint8_t has[AURA_MAX_GROUPS] = {0};
+    const int ng = s->num_groups;
+    for (int g = 0; g < ng; g++) {
+        int dir = s->group_dirs[g];
+        if (dir == 0) dir = (g == 0 && ng >= 2) ? -1 : 1;
+        neg[g] = dir < 0 ? ~0ULL : 0; /* x -> (x ^ neg) - neg negates for falling prices */
+        lead[g] = (uint64_t)init_px[g];
+    }
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        for (int g = 0; g < ng; g++) {
+            int64_t cnt = gc[g][m];
+            const int64_t *r = res + pos;
+            uint64_t ng_ = has[g] ? neg[g] : 0; /* before the first lead: init_px + r[0] */
+            uint64_t p0 = lead[g] + (((uint64_t)r[0] ^ ng_) - ng_);
+            uint64_t nm = neg[g];
+            if (pos + 8 <= n_child) {
+                uint64_t *o = (uint64_t *)px + pos, c = 0;
+                o[0] = p0;
+                for (int k = 1; k < 8; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+                for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+            } else if (cnt > 0) {
+                uint64_t *o = (uint64_t *)px + pos, c = 0;
+                o[0] = p0;
+                for (int64_t k = 1; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+            }
+            lead[g] = cnt > 0 ? p0 : lead[g];
+            has[g] |= (uint8_t)(cnt > 0);
+            pos += cnt;
+        }
+    }
+}
+
 /* str_counts[i]: dictionary size of STR slot i (ids on emitted rows are validated against it) */
 static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws,
                         const uint8_t *buf, int64_t len,
@@ -6744,6 +6863,20 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     int64_t max_rows = (n_parent > n_child ? n_parent : n_child) + 8;
     if (ws_ensure_rows(ws, max_rows) < 0) return AURA_ERR_NOMEM;
 
+    /* State columns whose values are needed: requested, or read by another slot that runs */
+    uint8_t keep_state_col[MAX_STATE_COLS] = {0};
+    for (int sc = 0; sc < n_state_cols; sc++) {
+        uint32_t sidx = (uint32_t)state_slots[sc];
+        if (mask_has(want_mask, sidx) && (!out_cols || out_cols[sidx].data)) keep_state_col[sc] = 1;
+        for (uint32_t j = sidx + 1; j < s->num_slots && !keep_state_col[sc]; j++) {
+            if (!mask_has(exec_mask, j)) continue;
+            const AuraSlot *sj = &s->slots[j];
+            if (sj->ref_a == sidx || sj->ref_b == sidx || sj->ctx_slot == sidx || sj->cond_slot == sidx)
+                keep_state_col[sc] = 1;
+        }
+    }
+    int skip_state = 0; /* ladder mode 2 and no state column needed: the state lanes are skipped, no replay */
+
     int64_t *col_i64[AURA_MAX_SLOTS]   = {0};
     uint8_t *col_null[AURA_MAX_SLOTS]  = {0};
     uint8_t  col_direct[AURA_MAX_SLOTS] = {0};
@@ -6760,6 +6893,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     /* Child axis header */
     int64_t init_px[AURA_MAX_GROUPS] = {0};
     int need_child_replay = 0;
+    BufR seed_r = r;
+    const int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
     if (s->num_groups > 0) {
         uint64_t stored_c = br_uv(&r);
         if (r.err || (int64_t)stored_c != exp_child) goto fail;
@@ -6811,10 +6946,10 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                             (ladder_slot >= 0 && mask_has(exec_mask, (uint32_t)ladder_slot)) ||
                             (n_state_cols > 0 && mask_has(exec_mask, (uint32_t)state_slots[0]));
 
-        if (n_state_cols > 0) {
-            int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
-            if (bht_read_seed(&r, bht, seed_groups, n_state_cols, !need_child_replay, child_before) < 0) goto fail;
-        }
+        /* The seed is checked and stepped over here, and loaded once the ladder mode says whether the replay
+           runs (in mode 2 a read of the prices alone does not need the book) */
+        seed_r = r;
+        if (n_state_cols > 0 && bht_read_seed(&r, bht, seed_groups, n_state_cols, 1, child_before) < 0) goto fail;
         memset(bht->prev_lead_px, 0, sizeof(bht->prev_lead_px));
         memset(bht->has_lead_px, 0, sizeof(bht->has_lead_px));
         if (ladder_slot >= 0 && n_child > 0) {
@@ -6825,7 +6960,19 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     if (s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
         ladder_mode = br_u8(&r);
-        if (r.err || ladder_mode > 1) goto fail;
+        if (r.err || ladder_mode > 2 || (ladder_mode == 2 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)))
+            goto fail;
+    }
+    if (ladder_mode == 2 && need_child_replay && !dsink) {
+        int any = 0;
+        for (int sc = 0; sc < n_state_cols; sc++) any |= keep_state_col[sc];
+        if (!any) { skip_state = 1; need_child_replay = 0; }
+    }
+    if (s->num_groups > 0 && n_state_cols > 0 && need_child_replay) {
+        int prc = seed_parse(&seed_r, ws, seed_groups, n_state_cols, child_before);
+        if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+        if (prc < 0) goto fail;
+        if (seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
     }
 
     /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
@@ -6881,7 +7028,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
 
-        if (!mask_has(exec_mask, i)) {
+        if (!mask_has(exec_mask, i) || (skip_state && state_ord[i] >= 0)) {
             const uint8_t *lane0 = r.p;
             if (i == 0 && ws->slot_bytes) ws->slot_bytes[s->num_slots] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
@@ -6937,15 +7084,25 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
         /* Coupled OP_LADDER & OP_STATE: batch-decode SIMD residual lanes first, then replay once! */
         if ((int)i == ladder_slot) {
-            int64_t lneed = n < 262144 ? 262144 : n;
+            /* 8 items past the end for ladder_lead_prices, and 4 KiB of room to place the residuals half a
+               page away from the prices: they are read right after prices are stored a few rows back, and
+               two buffers at the same page offset would make every such load wait on the stores */
+            int64_t lneed = (n < 262144 ? 262144 : n) + 8 + 512;
             if (ws->ladder_cap < lneed) {
                 int64_t *lp = (int64_t *)realloc(ws->ladder_res, sizeof(int64_t) * (size_t)lneed);
                 if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
                 ws->ladder_res = lp;
                 ws->ladder_cap = lneed;
             }
-            ladder_res = ws->ladder_res;
+            {
+                uintptr_t want = ((uintptr_t)col_i64[i] + 2048 - (uintptr_t)ws->ladder_res) & 4095;
+                ladder_res = ws->ladder_res + (want >> 3);
+            }
             if (DEC_LANE(&r, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
+            if (ladder_mode == 2) {
+                memset(ladder_res + n, 0, 8 * sizeof(int64_t));
+                ladder_lead_prices(s, ladder_res, col_i64[i], gc_local, init_px, n_parent, n);
+            }
         } else if (state_ord[i] >= 0) {
             int sc = state_ord[i];
             int64_t sneed = n < 262144 ? 262144 : n;
@@ -7156,17 +7313,6 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             double p10_qt = P10D[qty_scale <= 22 ? qty_scale : 0];
             int32_t dk = dsink ? dsink->depth_k : 0;
             int64_t top_bpx[64], top_bqt[64], top_apx[64], top_aqt[64];
-            uint8_t keep_state_col[MAX_STATE_COLS] = {0};
-            for (int sc = 0; sc < n_state_cols; sc++) {
-                uint32_t sidx = (uint32_t)state_slots[sc];
-                if (mask_has(want_mask, sidx) && (!out_cols || out_cols[sidx].data)) keep_state_col[sc] = 1;
-                for (uint32_t j = sidx + 1; j < s->num_slots && !keep_state_col[sc]; j++) {
-                    if (!mask_has(exec_mask, j)) continue;
-                    const AuraSlot *sj = &s->slots[j];
-                    if (sj->ref_a == sidx || sj->ref_b == sidx || sj->ctx_slot == sidx || sj->cond_slot == sidx)
-                        keep_state_col[sc] = 1;
-                }
-            }
 
             if (dsink && dsink->out_ts && s->ts_slot >= 0 && col_i64[s->ts_slot])
                 memcpy(dsink->out_ts + p_row0, col_i64[s->ts_slot], sizeof(int64_t) * (size_t)n_parent);
@@ -7178,7 +7324,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
 
             int64_t pos = 0;
-            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE;
+            /* best prices and their window serve the ladder (modes 0 and 1) and the depth view */
+            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode != 2 || dsink);
+            const int rebuild_px = ladder_mode != 2;
             for (int64_t m = 0; m < n_parent; m++) {
                 int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);
                 if (is_snap) bht->gen++;
@@ -7195,7 +7343,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         int dir = s->group_dirs[g];
                         if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
 
-                        if (ladder_slot >= 0 && ladder_res) {
+                        if (rebuild_px && ladder_slot >= 0 && ladder_res) {
                             int64_t *px = col_i64[ladder_slot] + pos;
                             int64_t r0  = ladder_res[pos];
                             if (n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
@@ -7809,7 +7957,9 @@ static int writer_write_header(AuraWriter *w) {
     uint8_t prefix[16];
     memcpy(prefix, "AURA", 4);
     prefix[4] = AURA_VERSION;
-    prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0));
+    int lad = schema_book_ladder(&w->schema);
+    prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0) |
+                          (lad >= 0 && (w->schema.slots[lad].pred_param & AURA_LADDER_LEAD) ? AURA_F_LADDER_LEAD : 0));
     uint16_t ns = (uint16_t)w->schema.num_slots;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
     uint32_t hlen = (uint32_t)hw.len;
@@ -8488,7 +8638,8 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     const uint8_t *p = f->data;
     if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
     if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
-    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META)) return AURA_ERR_VERSION; /* a feature this reader lacks */
+    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META | AURA_F_LADDER_LEAD))
+        return AURA_ERR_VERSION; /* a feature this reader lacks */
     uint16_t nslots = rd16le(p + 6);
     uint32_t hlen   = rd32le(p + 8);
     uint32_t hcrc   = rd32le(p + 12);
@@ -8580,6 +8731,11 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
     if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
     if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
+    if (p[5] & AURA_F_LADDER_LEAD) { /* only a book with a ladder mode byte can use mode 2 */
+        int lad = schema_book_ladder(&f->schema);
+        if (lad < 0) return AURA_ERR_CORRUPT;
+        f->schema.slots[lad].pred_param |= AURA_LADDER_LEAD;
+    }
     for (uint32_t i = 0; i < nslots; i++) /* a file stores the plan the writer chose, never "choose for me" */
         if (f->schema.slots[i].pred_op == AURA_OP_AUTO || f->schema.slots[i].ctx_mode == AURA_CTX_AUTO)
             return AURA_ERR_CORRUPT;
