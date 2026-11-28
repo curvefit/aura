@@ -2624,6 +2624,159 @@ static int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint1
 }
 #endif
 
+#ifdef AURA_HAS_NEON
+/* Dictionary values of 16 items from symbol lanes s0, s1 (each 0..15 where it matters): TBL over int16 entries
+   (t16, when all fit), else over the low and high 32-bit halves of the int64 entries (tlo, thi). */
+static inline void neon_dict16_store(int64_t *dst, uint16x8_t s0, uint16x8_t s1, int fits16, uint8x16x2_t t16,
+                                     uint8x16x4_t tlo, uint8x16x4_t thi) {
+    for (int h = 0; h < 2; h++) {
+        uint16x8_t sv = h ? s1 : s0;
+        int64_t *d = dst + 8 * h;
+        if (fits16) {
+            int16x8_t v = vreinterpretq_s16_u16(neon_lookup16(t16, sv));
+            int32x4_t lo = vmovl_s16(vget_low_s16(v)), hi = vmovl_high_s16(v);
+            vst1q_s64(d + 0, vmovl_s32(vget_low_s32(lo)));
+            vst1q_s64(d + 2, vmovl_high_s32(lo));
+            vst1q_s64(d + 4, vmovl_s32(vget_low_s32(hi)));
+            vst1q_s64(d + 6, vmovl_high_s32(hi));
+        } else {
+            for (int q = 0; q < 2; q++) {
+                uint32x4_t s4 = q ? vmovl_high_u16(sv) : vmovl_u16(vget_low_u16(sv));
+                uint8x16_t idx = vreinterpretq_u8_u32(vmlaq_n_u32(vdupq_n_u32(0x03020100u), s4, 0x04040404u));
+                uint32x4_t lo = vreinterpretq_u32_u8(vqtbl4q_u8(tlo, idx));
+                uint32x4_t hi = vreinterpretq_u32_u8(vqtbl4q_u8(thi, idx));
+                vst1q_s64(d + 4 * q + 0, vreinterpretq_s64_u32(vzip1q_u32(lo, hi)));
+                vst1q_s64(d + 4 * q + 2, vreinterpretq_s64_u32(vzip2q_u32(lo, hi)));
+            }
+        }
+    }
+}
+
+/* The int16 table and the low/high 32-bit tables of 16 int64 values */
+static inline void neon_dict16_tables(const int64_t v[16], int *fits16, uint8x16x2_t *t16, uint8x16x4_t *tlo,
+                                      uint8x16x4_t *thi) {
+    uint16_t d16[16];
+    uint32_t dlo[16], dhi[16];
+    *fits16 = 1;
+    for (int j = 0; j < 16; j++) {
+        if (v[j] < -32768 || v[j] > 32767) *fits16 = 0;
+        d16[j] = (uint16_t)(uint64_t)v[j];
+        dlo[j] = (uint32_t)(uint64_t)v[j];
+        dhi[j] = (uint32_t)((uint64_t)v[j] >> 32);
+    }
+    *t16 = neon_tab16(d16);
+    for (int q = 0; q < 4; q++) {
+        tlo->val[q] = vreinterpretq_u8_u32(vld1q_u32(dlo + 4 * q));
+        thi->val[q] = vreinterpretq_u8_u32(vld1q_u32(dhi + 4 * q));
+    }
+}
+
+/* Bit 4j of the result set for each byte j of v that is non-zero (v holds 0x00 or 0xFF per byte) */
+static inline uint64_t neon_nibble_mask(uint8x16_t v) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0) & 0x1111111111111111ULL;
+}
+
+/* NEON counterpart of cde_resolve_avx2 (same contract and results): a group of 16 items whose symbols are all
+   among the first dictionary entries (and below the hot symbol) is looked up with TBL, from int16 entries when
+   those fit, else from the int64 entries' 32-bit halves, so dictionaries of any width qualify; any other group
+   goes item by item. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_neon(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                                uint8_t *restrict spec, int64_t n, const int64_t *dict) {
+    int lim = R->K < 16 ? R->K : 16;
+    if (R->hot >= 0 && R->hot < lim) lim = R->hot;
+    if (lim <= 0) return 0;
+    int64_t v[16] = {0};
+    for (int j = 0; j < lim; j++) v[j] = dict[j];
+    int fits16;
+    uint8x16x2_t t16;
+    uint8x16x4_t tlo, thi;
+    neon_dict16_tables(v, &fits16, &t16, &tlo, &thi);
+    const int plain = cde_is_plain(R, spec);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        uint16x8_t s0 = vld1q_u16(sym + i), s1 = vld1q_u16(sym + i + 8);
+        if (__builtin_expect(vmaxvq_u16(vmaxq_u16(s0, s1)) < (unsigned)lim, 1)) {
+            neon_dict16_store(vals + i, s0, s1, fits16, t16, tlo, thi);
+        } else if (plain) {
+            for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+        } else {
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+        }
+    }
+    *cur = c;
+    return i;
+}
+
+/* NEON counterpart of cde_resolve_avx2_prefix (same contract and results), 16 items at a time: symbols 0..15
+   that are special codes or dictionary entries are looked up with TBL (values from int16 entries when those
+   fit, else from the int64 entries' 32-bit halves; spec codes from a byte table). The other items of the group
+   are then patched in item order by cde_item, and copies last, in item order, from the items before them (when
+   a cold symbol may be a copy, cde_item does the copies too). A group with more than 8 items to patch goes item
+   by item. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_neon_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                       int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                       const int64_t *dict) {
+    const int nsp = R->nsp, S_pre = R->nsp + R->ncopy, K = R->K, hot = R->hot;
+    int64_t v[16] = {0};
+    uint8_t sp16[16] = {0}, ok16[16] = {0};
+    int any = 0;
+    for (int s = 0; s < 16; s++) {
+        if (s == hot) continue;
+        if (s < nsp) {
+            ok16[s] = 0xFF; sp16[s] = (uint8_t)(s + 1); any = 1;
+        } else if (s >= S_pre && s < S_pre + K) {
+            ok16[s] = 0xFF; v[s] = dict[s - S_pre]; any = 1;
+        }
+    }
+    if (!any) return 0;
+    int fits16;
+    uint8x16x2_t t16;
+    uint8x16x4_t tlo, thi;
+    neon_dict16_tables(v, &fits16, &t16, &tlo, &thi);
+    const uint8x16_t okv = vld1q_u8(ok16), spv = vld1q_u8(sp16);
+    const uint16x8_t vnsp = vdupq_n_u16((uint16_t)nsp), vncopy = vdupq_n_u16((uint16_t)R->ncopy);
+    const int split_copies = R->ncopy > 0 && (R->hot < 0 || R->hot >= S_pre);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        uint16x8_t s0 = vld1q_u16(sym + i), s1 = vld1q_u16(sym + i + 8);
+        uint8x16_t sb = vqmovn_high_u16(vqmovn_u16(s0), s1); /* symbols >= 255 saturate: TBL gives 0 for them */
+        uint8x16_t ok = vqtbl1q_u8(okv, sb);
+        uint64_t out = neon_nibble_mask(vmvnq_u8(ok)), cpm = 0;  /* one bit (4j) per item */
+        if (out && split_copies) {
+            uint16x8_t c0 = vcltq_u16(vsubq_u16(s0, vnsp), vncopy), c1 = vcltq_u16(vsubq_u16(s1, vnsp), vncopy);
+            cpm = neon_nibble_mask(vmovn_high_u16(vmovn_u16(c0), c1)) & out;
+            out &= ~cpm;
+        }
+        if (__builtin_popcountll(out) > 8) {
+            /* more than half of the group to patch: item by item is cheaper */
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            continue;
+        }
+        neon_dict16_store(vals + i, s0, s1, fits16, t16, tlo, thi); /* items not ok are rewritten below */
+        if (spec) vst1q_u8(spec + i, vandq_u8(vqtbl1q_u8(spv, sb), ok));
+        while (out) {
+            int j = __builtin_ctzll(out) >> 2;
+            cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            out &= out - 1;
+        }
+        while (cpm) {
+            int j = __builtin_ctzll(cpm) >> 2;
+            int64_t k = i + j, d = (int64_t)(sym[k] - nsp) + 1;
+            if (d > k) { *cur = c; return -1; }
+            vals[k] = vals[k - d];
+            if (spec) spec[k] = 0;
+            cpm &= cpm - 1;
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
 /* Decode length-prefixed integer/special lane into vals[0..n) and optional spec[0..n).
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
@@ -2944,6 +3097,11 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
 #ifdef AURA_HAS_AVX2
     i = (nsp || C_nsym) ? cde_resolve_avx2_prefix(&R, &cur, sym, vals, rspec, n, dict)
                         : cde_resolve_avx2(&R, &cur, sym, vals, rspec, n, dict);
+    if (i < 0) cur.err = 1;
+#endif
+#ifdef AURA_HAS_NEON
+    i = (nsp || C_nsym) ? cde_resolve_neon_prefix(&R, &cur, sym, vals, rspec, n, dict)
+                        : cde_resolve_neon(&R, &cur, sym, vals, rspec, n, dict);
     if (i < 0) cur.err = 1;
 #endif
     if (!cur.err) cde_resolve_scalar(&R, &cur, sym, vals, rspec, i, n);
