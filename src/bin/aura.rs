@@ -222,7 +222,17 @@ fn info(path: &Path) -> CliResult {
         schema.raw().block_target
     ));
     match (schema.time_column(), file.time_range()) {
-        (Some(name), Some((lo, hi))) => line(format!("Time column:  {name}, range {lo} .. {hi}")),
+        (Some(name), Some((lo, hi))) => {
+            let py = aura::py_types::PyTypes::from_file(&file, &schema)
+                .ok()
+                .flatten();
+            let ti = schema.time_slot().unwrap_or(0);
+            let (lo, hi) = (
+                time_text(&schema, py.as_ref(), ti, lo),
+                time_text(&schema, py.as_ref(), ti, hi),
+            );
+            line(format!("Time column:  {name}, range {lo} .. {hi}"))
+        }
         (Some(name), None) => line(format!("Time column:  {name} (no rows)")),
         (None, _) => line("Time column:  none".to_string()),
     }
@@ -302,6 +312,26 @@ fn info(path: &Path) -> CliResult {
         ));
     }
     print_out(o.trim_end())
+}
+
+/// A stored value of time column `ti` as text: the value of a raw float, float32, float16 or uint64
+/// column, else the integer (ticks).
+fn time_text(schema: &Schema, py: Option<&aura::py_types::PyTypes>, ti: usize, v: i64) -> String {
+    let sl = &schema.raw().slots[ti];
+    let ps = py.and_then(|p| p.slot(ti));
+    if sl.phys_kind == aura::ffi::AURA_KIND_FLOAT64 && sl.scale == aura::RAW_FLOAT_SCALE {
+        format!("{}", f64::from_bits(v as u64))
+    } else if sl.slot_flags & aura::ffi::AURA_SF_F32 != 0 {
+        format!("{}", f32::from_bits(v as u32))
+    } else if ps
+        .is_some_and(|s| matches!(s.encoding, Some(aura::py_types::PyEncoding::Float16Bits)))
+    {
+        format!("{}", aura::py_types::f16_to_f64(v as u16))
+    } else if ps.is_some_and(|s| s.is_uint64) {
+        (v as u64).to_string()
+    } else {
+        v.to_string()
+    }
 }
 
 fn verify(path: &Path) -> CliResult {

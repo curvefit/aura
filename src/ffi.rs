@@ -52,6 +52,13 @@ pub const AURA_CTX_DEPTH8: u8 = 5;
 pub const AURA_CTX_PRICE_PATH5: u8 = 6;
 pub const AURA_CTX_AUTO: u8 = 255;
 
+pub const AURA_ORDER_AUTO: c_int = 0;
+pub const AURA_ORDER_INT64: c_int = 1;
+pub const AURA_ORDER_UINT64: c_int = 2;
+pub const AURA_ORDER_F64: c_int = 3;
+pub const AURA_ORDER_F32: c_int = 4;
+pub const AURA_ORDER_F16: c_int = 5;
+
 pub const AURA_KEY_NONE: u8 = 0;
 pub const AURA_KEY_GROUP_PRICE: u8 = 1;
 pub const AURA_KEY_DIRECT: u8 = 2;
@@ -280,6 +287,27 @@ extern "C" {
         out_b1: *mut i64,
         out_parent_rows: *mut i64,
         out_child_rows: *mut i64,
+    ) -> c_int;
+
+    pub fn aura_file_select_blocks_by(
+        f: *const AuraFile,
+        order: c_int,
+        has_start: c_int,
+        start_ts: i64,
+        has_end: c_int,
+        end_ts: i64,
+        out_b0: *mut i64,
+        out_b1: *mut i64,
+        out_parent_rows: *mut i64,
+        out_child_rows: *mut i64,
+    ) -> c_int;
+
+    pub fn aura_file_block_time_range(
+        f: *const AuraFile,
+        order: c_int,
+        block_idx: i64,
+        out_min: *mut i64,
+        out_max: *mut i64,
     ) -> c_int;
 
     pub fn aura_file_read_blocks(

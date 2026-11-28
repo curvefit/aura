@@ -9,6 +9,7 @@ use crate::batch::{Batch, Column};
 use crate::error::{check, Error, Result};
 use crate::ffi;
 use crate::schema::{Axis, Schema};
+use crate::time_order::KeyRange;
 use crate::util::unknown_column;
 use crate::util::{check_openable, open_error, path_cstring, try_vec};
 
@@ -295,21 +296,11 @@ impl File {
     }
 
     /// Smallest and largest value of the time column over all blocks, or `None` when the file has no
-    /// time column or no rows.
+    /// time column or no rows. Null (and NaN) times are left out. The values are stored values, compared
+    /// as the column's values compare: see [`ReadBuilder::range`] for raw float, float32, float16 and
+    /// `uint64` time columns.
     pub fn time_range(&self) -> Option<(i64, i64)> {
-        self.schema().time_slot()?;
-        let mut range: Option<(i64, i64)> = None;
-        for b in 0..self.num_blocks() {
-            let bi = self.block_info(b)?;
-            if bi.parent_rows == 0 {
-                continue;
-            }
-            range = Some(match range {
-                None => (bi.min_ts, bi.max_ts),
-                Some((lo, hi)) => (lo.min(bi.min_ts), hi.max(bi.max_ts)),
-            });
-        }
-        range
+        crate::time_order::time_range(self)
     }
 
     /// Start a read of this file.
@@ -318,8 +309,8 @@ impl File {
             file: Some(self),
             path: None,
             cols: None,
-            start_ts: None,
-            end_ts: None,
+            lo: Bound::Unbounded,
+            hi: Bound::Unbounded,
             as_float: false,
             raw_columns: false,
             threads: 0,
@@ -342,8 +333,8 @@ pub struct ReadBuilder<'a> {
     file: Option<&'a File>,
     path: Option<std::path::PathBuf>,
     cols: Option<Vec<String>>,
-    start_ts: Option<i64>,
-    end_ts: Option<i64>,
+    lo: Bound<i64>,
+    hi: Bound<i64>,
     as_float: bool,
     raw_columns: bool,
     threads: usize,
@@ -356,8 +347,8 @@ pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
         file: None,
         path: Some(path.as_ref().to_path_buf()),
         cols: None,
-        start_ts: None,
-        end_ts: None,
+        lo: Bound::Unbounded,
+        hi: Bound::Unbounded,
         as_float: false,
         raw_columns: false,
         threads: 0,
@@ -376,29 +367,15 @@ impl<'a> ReadBuilder<'a> {
     /// Read only the rows whose time column value lies in `range` (for example `t0..t1` or `t0..=t1`).
     /// Blocks outside the range are skipped without decoding. Rows whose time is null are never in a
     /// range. The read fails if the file has no time column (see [`Schema::time_column`]).
+    ///
+    /// The bounds are stored values of the time column: integers or fixed-point ticks. A raw float time
+    /// column takes the bit pattern of an `f64` (`t.to_bits() as i64`), a `float32` / `float16` one
+    /// (written by the Python binding) its `u32` / `u16` bit pattern, and a Python `uint64` one the bits of
+    /// the `u64` (`t as i64`); rows and bounds then compare as those values do (`-0.0 == 0.0`, a NaN time
+    /// is never in a range), and an excluded bound moves to the next value.
     pub fn range(mut self, range: impl RangeBounds<i64>) -> Self {
-        /* An excluded bound at the end of the i64 line leaves nothing: encode that as lo > hi */
-        let mut empty = false;
-        self.start_ts = match range.start_bound() {
-            Bound::Included(&t) => Some(t),
-            Bound::Excluded(&t) => t.checked_add(1).or_else(|| {
-                empty = true;
-                None
-            }),
-            Bound::Unbounded => None,
-        };
-        self.end_ts = match range.end_bound() {
-            Bound::Included(&t) => Some(t),
-            Bound::Excluded(&t) => t.checked_sub(1).or_else(|| {
-                empty = true;
-                None
-            }),
-            Bound::Unbounded => None,
-        };
-        if empty {
-            self.start_ts = Some(i64::MAX);
-            self.end_ts = Some(i64::MIN);
-        }
+        self.lo = range.start_bound().cloned();
+        self.hi = range.end_bound().cloned();
         self
     }
 
@@ -430,7 +407,33 @@ impl<'a> ReadBuilder<'a> {
     }
 
     fn has_range(&self) -> bool {
-        self.start_ts.is_some() || self.end_ts.is_some()
+        self.lo != Bound::Unbounded || self.hi != Bound::Unbounded
+    }
+
+    /// The range resolved for the file's time column `ts`: `None` without a range, `Some(None)` when no
+    /// row can be in it.
+    fn key_range(
+        &self,
+        f: &File,
+        schema: &Schema,
+        ts: Option<usize>,
+    ) -> Result<Option<Option<KeyRange>>> {
+        match ts {
+            Some(ti) if self.has_range() => {
+                let order = crate::time_order::ts_order(f, schema, ti);
+                Ok(Some(KeyRange::new(order, self.lo, self.hi)?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Blocks `[b0, b1)` that may hold rows of the range, with their parent and child rows.
+    fn select(f: &File, range: &Option<Option<KeyRange>>) -> Result<(i64, i64, i64, i64)> {
+        match range {
+            Some(Some(r)) => r.select(f),
+            Some(None) => Ok((0, 0, 0, 0)),
+            None => KeyRange::unbounded().select(f),
+        }
     }
 
     /// The file's time column, or an error when a range was requested and the file has none.
@@ -469,21 +472,9 @@ impl<'a> ReadBuilder<'a> {
                  quantity column, as written with Schema::book)",
             ));
         }
-        self.time_slot(&schema)?;
-        let (mut b0, mut b1, mut pr, mut cr) = (0i64, 0i64, 0i64, 0i64);
-        check(unsafe {
-            ffi::aura_file_select_blocks(
-                f.ptr,
-                self.start_ts.is_some() as c_int,
-                self.start_ts.unwrap_or(0),
-                self.end_ts.is_some() as c_int,
-                self.end_ts.unwrap_or(0),
-                &mut b0,
-                &mut b1,
-                &mut pr,
-                &mut cr,
-            )
-        })?;
+        let ts_idx = self.time_slot(&schema)?;
+        let range = self.key_range(f, &schema, ts_idx)?;
+        let (b0, b1, pr, _) = Self::select(f, &range)?;
         let rows = usize::try_from(pr).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT))?;
         let cells = rows.checked_mul(k).ok_or_else(|| {
             Error::custom(format!("depth view of {rows} rows x {k} is too large"))
@@ -510,21 +501,13 @@ impl<'a> ReadBuilder<'a> {
             )
         })?;
 
-        /* Exact row-level timestamp trim if start_ts / end_ts specified */
-        if self.start_ts.is_some() || self.end_ts.is_some() {
+        /* Exact row-level timestamp trim if a range is given */
+        if let Some(Some(r)) = range {
             let mut keep = Vec::new();
             for (i, &t) in ts.iter().enumerate() {
-                if let Some(lo) = self.start_ts {
-                    if t < lo {
-                        continue;
-                    }
+                if r.contains(t) {
+                    keep.push(i);
                 }
-                if let Some(hi) = self.end_ts {
-                    if t > hi {
-                        continue;
-                    }
-                }
-                keep.push(i);
             }
             if keep.len() < rows {
                 let nr = keep.len();
@@ -623,20 +606,8 @@ impl<'a> ReadBuilder<'a> {
             }
         }
 
-        let (mut b0, mut b1, mut pr, mut cr) = (0i64, 0i64, 0i64, 0i64);
-        check(unsafe {
-            ffi::aura_file_select_blocks(
-                f.ptr,
-                self.start_ts.is_some() as c_int,
-                self.start_ts.unwrap_or(0),
-                self.end_ts.is_some() as c_int,
-                self.end_ts.unwrap_or(0),
-                &mut b0,
-                &mut b1,
-                &mut pr,
-                &mut cr,
-            )
-        })?;
+        let range = self.key_range(f, &schema, ts_idx)?;
+        let (b0, b1, pr, cr) = Self::select(f, &range)?;
         let corrupt = || Error::from_code(ffi::AURA_ERR_CORRUPT);
         let p_rows = usize::try_from(pr).map_err(|_| corrupt())?;
         let c_rows = usize::try_from(cr).map_err(|_| corrupt())?;
@@ -761,44 +732,32 @@ impl<'a> ReadBuilder<'a> {
         let mut out_p_rows = p_rows;
         let mut out_c_rows = c_rows;
 
-        if need_ts_filter && p_rows > 0 {
-            if let Some(ti) = ts_idx {
+        if let (Some(Some(range)), Some(ti)) = (range, ts_idx) {
+            if p_rows > 0 {
                 let mut pm = vec![true; p_rows];
                 let mut kept_p = 0usize;
                 if let Some(ref tv) = i64_bufs[ti] {
                     for (r, &t) in tv.iter().enumerate() {
-                        if let Some(lo) = self.start_ts {
-                            if t < lo {
-                                pm[r] = false;
-                            }
-                        }
-                        if let Some(hi) = self.end_ts {
-                            if t > hi {
-                                pm[r] = false;
-                            }
-                        }
-                        if pm[r] {
-                            kept_p += 1;
-                        }
+                        pm[r] = range.contains(t);
+                        kept_p += pm[r] as usize;
                     }
                 } else if let Some(ref tv) = f64_bufs[ti] {
+                    /* back to the stored value: the bits of a raw double, else ticks */
                     let scale = schema.raw.slots[ti].scale;
-                    let mul = 10f64.powi(scale as i32);
+                    let raw = scale == crate::RAW_FLOAT_SCALE;
+                    let mul = if raw {
+                        1.0
+                    } else {
+                        10f64.powi(i32::from(scale))
+                    };
                     for (r, &tf) in tv.iter().enumerate() {
-                        let t = (tf * mul).round() as i64;
-                        if let Some(lo) = self.start_ts {
-                            if t < lo {
-                                pm[r] = false;
-                            }
-                        }
-                        if let Some(hi) = self.end_ts {
-                            if t > hi {
-                                pm[r] = false;
-                            }
-                        }
-                        if pm[r] {
-                            kept_p += 1;
-                        }
+                        let t = if raw {
+                            tf.to_bits() as i64
+                        } else {
+                            (tf * mul).round() as i64
+                        };
+                        pm[r] = range.contains(t);
+                        kept_p += pm[r] as usize;
                     }
                 }
                 if let Some(ref nb) = null_bufs[ti] {

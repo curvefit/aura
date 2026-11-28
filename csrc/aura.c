@@ -7578,20 +7578,151 @@ const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out
     return f->meta[idx].val;
 }
 
+/* Key of a stored time value that compares as the value does in `order` (AURA_ORDER_*): +0.0 and -0.0 get
+   the same key, NaNs sort beyond the infinities. Returns 0 for a value that is not a bit pattern of the
+   order (a float32 / float16 order holds 0 .. 2^32 - 1 / 2^16 - 1). */
+static int ts_key(int order, int64_t v, int64_t *key) {
+    if (order == AURA_ORDER_UINT64) { *key = (int64_t)((uint64_t)v ^ (1ULL << 63)); return 1; }
+    if (order == AURA_ORDER_F64) { *key = v < 0 ? -(v & INT64_MAX) : v; return 1; }
+    if (order == AURA_ORDER_F32 || order == AURA_ORDER_F16) {
+        int64_t sign = (order == AURA_ORDER_F32) ? (1LL << 31) : (1LL << 15);
+        if (v < 0 || v >= 2 * sign) return 0;
+        *key = v >= sign ? -(v - sign) : v;
+        return 1;
+    }
+    *key = v;
+    return 1;
+}
+
+/* The stored value of a key of ts_key (+0.0 for the key of both zeros) */
+static int64_t ts_unkey(int order, int64_t key) {
+    if (order == AURA_ORDER_UINT64) return (int64_t)((uint64_t)key ^ (1ULL << 63));
+    if (order == AURA_ORDER_F64) return key < 0 ? (int64_t)((uint64_t)-key | (1ULL << 63)) : key;
+    if (order == AURA_ORDER_F32) return key < 0 ? -key + (1LL << 31) : key;
+    if (order == AURA_ORDER_F16) return key < 0 ? -key + (1LL << 15) : key;
+    return key;
+}
+
+/* A NaN of a float order (magnitude bits above the infinity's) */
+static int ts_is_nan(int order, int64_t v) {
+    if (order == AURA_ORDER_F64) return (uint64_t)(v & INT64_MAX) > 0x7FF0000000000000ULL;
+    if (order == AURA_ORDER_F32) return (v & 0x7FFFFFFF) > 0x7F800000;
+    if (order == AURA_ORDER_F16) return (v & 0x7FFF) > 0x7C00;
+    return 0;
+}
+
+/* Keys [*lo, *hi] that hold every non-NaN time of a block whose stored times lie in [mn, mx] as int64
+   (the block directory; mn <= mx). Where the int64 order and `order` disagree (values of both signs of a
+   float, both halves of uint64) or an end is a NaN, that end is open: the result has bit 0 set when *lo
+   may lie far below the block's smallest key, bit 1 when *hi may lie far above its largest. */
+static int ts_key_range(int order, int64_t mn, int64_t mx, int64_t *lo, int64_t *hi) {
+    int64_t a, b;
+    *lo = INT64_MIN;
+    *hi = INT64_MAX;
+    if (!ts_key(order, mn, &a) || !ts_key(order, mx, &b)) return 3; /* not bit patterns of the order */
+    int64_t sign = order == AURA_ORDER_F32 ? (1LL << 31) : order == AURA_ORDER_F16 ? (1LL << 15)
+                 : order == AURA_ORDER_F64 ? 0 : -1;
+    if (order == AURA_ORDER_UINT64 && mn < 0 && mx >= 0) return 3;
+    if (sign >= 0 && mn < sign && mx >= sign) {
+        /* both signs: the positive part ends at the largest int64 (F64), the negative part at it (F32/F16) */
+        if (sign == 0) { *hi = b; return ts_is_nan(order, mx) ? 3 : 1; }
+        *lo = b;
+        return ts_is_nan(order, mx) ? 3 : 2;
+    }
+    int neg = (sign == 0 && mx < 0) || (sign > 0 && mn >= sign);
+    int64_t vlo = neg ? mx : mn, vhi = neg ? mn : mx;
+    int open = 0;
+    if (ts_is_nan(order, vlo)) open |= 1; else *lo = neg ? b : a;
+    if (ts_is_nan(order, vhi)) open |= 2; else *hi = neg ? a : b;
+    return open;
+}
+
+/* Keys of block b's times: from the directory, and from the decoded time slot for the open ends of
+   ts_key_range that `need` asks for (bit 0: the low end, bit 1: the high end). Null and NaN times are left
+   out. 1 with [*lo, *hi], 0 when the block holds no such time, < 0 when it does not decode. */
+static int ts_block_keys(const AuraFile *f, int order, int64_t b, int need, int64_t *lo, int64_t *hi) {
+    const AuraBlockInfo *bi = &f->blocks[b];
+    if (bi->parent_rows <= 0) return 0;
+    if (!(ts_key_range(order, bi->min_ts, bi->max_ts, lo, hi) & need)) return 1;
+    int ts = f->schema.ts_slot;
+    int64_t n = bi->parent_rows;
+    int64_t *v = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    uint8_t *nl = (uint8_t *)malloc((size_t)n);
+    AuraColOut *outs = (AuraColOut *)calloc(AURA_MAX_SLOTS, sizeof(AuraColOut));
+    int rc = AURA_ERR_NOMEM, got = 0;
+    if (v && nl && outs) {
+        AuraMask m = {{0}};
+        mask_set(&m, (uint32_t)ts);
+        outs[ts].data = v;   /* as stored: ticks, or the bits of a raw double */
+        outs[ts].nulls = nl;
+        rc = aura_file_read_blocks(f, b, b + 1, &m, outs, NULL, 1, 1);
+    }
+    for (int64_t i = 0; rc == AURA_OK && i < n; i++) {
+        int64_t k;
+        if (nl[i] || ts_is_nan(order, v[i]) || !ts_key(order, v[i], &k)) continue;
+        if (!got || k < *lo) *lo = k;
+        if (!got || k > *hi) *hi = k;
+        got = 1;
+    }
+    free(v);
+    free(nl);
+    free(outs);
+    return rc != AURA_OK ? rc : got;
+}
+
+static int ts_resolve_order(const AuraFile *f, int order) {
+    if (order != AURA_ORDER_AUTO) return order;
+    const AuraSlot *ts = f->schema.ts_slot >= 0 ? &f->schema.slots[f->schema.ts_slot] : NULL;
+    if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
+    if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->slot_flags & AURA_SF_F32)) return AURA_ORDER_F32;
+    return AURA_ORDER_INT64;
+}
+
+int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx, int64_t *out_min, int64_t *out_max) {
+    if (!f || !out_min || !out_max || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16 || f->schema.ts_slot < 0 ||
+        block_idx < 0 || block_idx >= f->nblocks)
+        return AURA_ERR_ARGS;
+    order = ts_resolve_order(f, order);
+    int64_t lo, hi;
+    int r = ts_block_keys(f, order, block_idx, 3, &lo, &hi);
+    if (r > 0) { *out_min = ts_unkey(order, lo); *out_max = ts_unkey(order, hi); }
+    return r;
+}
+
 int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
                             int has_end, int64_t end_ts,
                             int64_t *out_b0, int64_t *out_b1,
                             int64_t *out_parent_rows, int64_t *out_child_rows) {
-    if (!f || !out_b0 || !out_b1) return AURA_ERR_ARGS;
+    return aura_file_select_blocks_by(f, AURA_ORDER_AUTO, has_start, start_ts, has_end, end_ts,
+                                      out_b0, out_b1, out_parent_rows, out_child_rows);
+}
+
+int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
+                               int has_end, int64_t end_ts,
+                               int64_t *out_b0, int64_t *out_b1,
+                               int64_t *out_parent_rows, int64_t *out_child_rows) {
+    if (!f || !out_b0 || !out_b1 || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16) return AURA_ERR_ARGS;
     if ((has_start || has_end) && f->schema.ts_slot < 0) return AURA_ERR_ARGS; /* nothing to select on */
+    order = ts_resolve_order(f, order);
+    int64_t ks = 0, ke = 0;
+    if ((has_start && !ts_key(order, start_ts, &ks)) || (has_end && !ts_key(order, end_ts, &ke)))
+        return AURA_ERR_ARGS;
     int64_t b0 = 0, b1 = f->nblocks;
     if (has_start || has_end) {
         b0 = f->nblocks;
         b1 = 0;
         for (int64_t b = 0; b < f->nblocks; b++) {
             const AuraBlockInfo *bi = &f->blocks[b];
-            if (has_start && bi->max_ts < start_ts) continue;
-            if (has_end && bi->min_ts > end_ts) continue;
+            int64_t lo, hi;
+            int open = ts_key_range(order, bi->min_ts, bi->max_ts, &lo, &hi);
+            if (has_start && hi < ks) continue;
+            if (has_end && lo > ke) continue;
+            int need = (has_end ? 1 : 0) | (has_start ? 2 : 0);
+            if (open & need) {
+                /* the directory cannot tell (times on both sides of the order's sign): look at the times */
+                int r = ts_block_keys(f, order, b, need, &lo, &hi);
+                if (r == 0 || (r > 0 && ((has_start && hi < ks) || (has_end && lo > ke)))) continue;
+            }
             if (b < b0) b0 = b;
             if (b + 1 > b1) b1 = b + 1;
         }

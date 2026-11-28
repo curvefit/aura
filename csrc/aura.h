@@ -322,11 +322,41 @@ const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
 const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
 
 /* Query block range [b_start, b_end) overlapping [start_ts, end_ts] (inclusive).
-   Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks. */
+   Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks.
+   The bounds are stored values of the time slot, compared in the slot's order (AURA_ORDER_AUTO below):
+   ticks or integers as int64, a raw FLOAT64 slot as doubles (bounds are double bit patterns), an INT64
+   slot with AURA_SF_F32 as floats (bounds are float32 bit patterns). Blocks in between that hold no row
+   of the range may be part of the span; the caller filters rows. */
 int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
                             int has_end, int64_t end_ts,
                             int64_t *out_b0, int64_t *out_b1,
                             int64_t *out_parent_rows, int64_t *out_child_rows);
+
+/* How the stored int64 values of a time slot compare, for aura_file_select_blocks_by. Float orders treat
+   +0.0 and -0.0 as equal. */
+enum {
+    AURA_ORDER_AUTO   = 0, /* from the slot, as aura_file_select_blocks does */
+    AURA_ORDER_INT64  = 1, /* signed integers (ticks) */
+    AURA_ORDER_UINT64 = 2, /* unsigned 64-bit integers stored as their bits */
+    AURA_ORDER_F64    = 3, /* IEEE-754 double bit patterns */
+    AURA_ORDER_F32    = 4, /* float32 bit patterns, 0 .. 2^32 - 1 */
+    AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
+};
+
+/* aura_file_select_blocks with the order of the time slot given by the caller (a binding that knows the
+   column holds unsigned or float16 values the slot does not describe). AURA_ERR_ARGS for an unknown order
+   or a bound that is not a stored value of it. */
+int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
+                               int has_end, int64_t end_ts,
+                               int64_t *out_b0, int64_t *out_b1,
+                               int64_t *out_parent_rows, int64_t *out_child_rows);
+
+/* Smallest and largest non-null, non-NaN time of block block_idx in `order` (AURA_ORDER_*), as stored values
+   (+0.0 for a zero): from the block directory, or from the decoded time slot where the directory cannot
+   tell (times on both sides of the order's sign). Returns 1, 0 when the block holds no such time, or an
+   error (AURA_ERR_ARGS: no time slot, a bad order or block). */
+int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
+                               int64_t *out_min, int64_t *out_max);
 
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,

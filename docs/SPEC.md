@@ -53,6 +53,23 @@ The header names at most one *time slot* (`ts_slot`): a parent-axis slot of kind
 The block directory stores the minimum and maximum of its stored values for every block, which lets a
 reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test).
 
+Times compare in the column's *order*, which is not always the order of the stored `int64` values:
+
+| Order | Time slot | Stored values compare as |
+|---|---|---|
+| `INT64` | `INT64`, or `FLOAT64` with a decimal scale | the `int64` values (ticks) |
+| `F64` | `FLOAT64` with `scale == 255` | the doubles of the bit patterns |
+| `F32` | `INT64` with `F32` | the floats of the bit patterns |
+| `UINT64` | `INT64` that a binding knows holds unsigned values (Python `uint64`, 9.1) | unsigned 64-bit integers |
+| `F16` | `INT64` that a binding knows holds float16 bit patterns (Python `halffloat`) | the halves of the bit patterns |
+
+In the float orders `+0.0` equals `-0.0` and a NaN time is in no range. A block whose stored values all
+have the same sign bit (float orders) or the same top bit (`UINT64`) has its range in that order at the two
+ends of the directory's `int64` range (swapped for negative floats). A block with both has only one end
+there: the largest positive value (`F64`) or the most negative one (`F32`, `F16`); `UINT64` has neither.
+For such a block a reader that needs the other end looks at the block's times
+(`aura_file_select_blocks_by` and `aura_file_block_time_range` do), or keeps the block.
+
 ### 1.4 Blocks
 
 Rows are stored in blocks. A block holds a run of consecutive parent rows together with all of their
@@ -244,8 +261,9 @@ against the previous entry; both start from 0.
 | `block_crc32` | `u32` | CRC-32 of the block bytes |
 
 With a time slot, `min_ts` and `max_ts` are the smallest and largest stored values of that slot in the
-block (a null row counts with its stored forward-filled value, 4.4). Without a time slot both are 0, and
-`aura_file_select_blocks` refuses a time bound (`AURA_ERR_ARGS`).
+block, compared as `int64` whatever the column's order (1.3) (a null row counts with its stored
+forward-filled value, 4.4). Without a time slot both are 0, and `aura_file_select_blocks` refuses a time
+bound (`AURA_ERR_ARGS`).
 
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
 before it.

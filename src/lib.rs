@@ -89,6 +89,7 @@ mod error;
 mod read;
 mod scan;
 mod schema;
+mod time_order;
 mod util;
 mod writer;
 
