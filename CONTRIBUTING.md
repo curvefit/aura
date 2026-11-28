@@ -22,7 +22,7 @@ file, is always a bug.
 | `python/tests/` | Python tests. `capi.py` and `test_core.py` drive the C API directly. |
 | `src/`, `examples/`, `tests/` | Rust binding, command-line tool, examples and tests. |
 | `docs/SPEC.md` | The file format. |
-| `bench/formats.py` | Size and read-time comparison with Parquet, Arrow IPC, CSV.gz and DBN on public market data; it regenerates the README's benchmark tables and chart. |
+| `bench/` | Benchmarks against Parquet, Arrow IPC, CSV.gz and DBN on public data; `formats.py` regenerates the README's tables and chart. See [bench/README.md](bench/README.md). |
 
 ## Building and testing
 
