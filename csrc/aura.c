@@ -3895,12 +3895,17 @@ static inline void key_rebuild_row(uint8_t op, KeyEnt *e, int fresh, int64_t *x,
         e->curr = x[t];
         return;
     }
-    switch (spc[t]) {
-    case 1: x[t] = 0; e->prev = e->curr; e->curr = 0; break;
-    case 3: x[t] = e->curr; break;
-    case 2: x[t] = e->prev; e->prev = e->curr; e->curr = x[t]; break;
-    default: x[t] = wadd(e->curr, r[t]); e->prev = e->curr; e->curr = x[t]; break;
-    }
+    /* 1: wipe, 3: same, 2: undo, else delta; selects rather than a switch, since the codes are mixed row by
+       row (the same transitions as key_res_row) */
+    uint8_t c = spc[t];
+    int64_t cur = e->curr, prv = e->prev;
+    int64_t v = wadd(cur, r[t]);
+    v = c == 1 ? 0 : v;
+    v = c == 2 ? prv : v;
+    v = c == 3 ? cur : v;
+    x[t] = v;
+    e->prev = c == 3 ? prv : cur;
+    e->curr = v;
 }
 
 /* Writer side of KEY_STEP / KEY_STATE over rows [0, n): residuals in r, special codes in spc (KEY_STATE).
