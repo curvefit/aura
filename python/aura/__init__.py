@@ -1827,6 +1827,13 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
     rest = [c for c in child if c.name not in (price, qty)]
     for col in rest:
         p = _plan_column(col, streaming=False)
+        v = col.values
+        if lossy and (p.scale == 255 or p.bits or p.flags & AURA_SF_EXCEPTIONS) and col.nulls is None \
+                and isinstance(v, np.ndarray) and v.dtype in (np.float32, np.float64):
+            # as for price and quantity: floats a few ULPs off a decimal grid (ticks * 0.01) are rounded to it
+            near_s = _near_decimal_scale(v)
+            if near_s != 255:
+                p.kind, p.scale, p.flags, p.bits, p.verified_arr = AURA_KIND_FLOAT64, near_s, 0, False, None
         _add_slot(raw, col.name, p.kind, 1, p.scale, p.flags)
         plans.append(p)
     return raw, plans, [by[price], by[qty]] + rest

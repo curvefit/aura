@@ -209,3 +209,41 @@ def test_side_values_must_differ():
     for side, pair in ((["B"] * 5, ("B", "B")), (["B"] * 5, ("B", b"B")), ([True] * 5, (True, 1)), ([1] * 5, (1, 1))):
         with pytest.raises(ValueError, match="two different values"):
             aura.write_book(None, _sided(pa.array(side)), side_values=pair)
+
+
+# ------------------------------------------------------------------ #23: lossy=True and extra level columns of a book
+
+def _near_decimal_book(n: int = 4000, seed: int = 7) -> dict:
+    rng = np.random.default_rng(seed)
+    price = (10_000 + rng.integers(-50, 50, n)) * 0.01   # ticks * 0.01: often one ULP off the 2-decimal grid
+    qty = rng.integers(0, 500, n) * 0.1
+    return {"ts": np.repeat(np.arange(n // 4), 4), "side": np.tile(["bid", "bid", "ask", "ask"], n // 4).astype(object),
+            "price": price, "qty": qty, "notional": price * qty, "fee": qty * 0.003, "orders": rng.integers(1, 9, n)}
+
+
+def test_lossy_book_rounds_extra_level_columns_like_price_and_qty():
+    t = _near_decimal_book()
+    raw = aura.write_book(None, t, lossy=True)
+    by = {c["name"]: c for c in aura.info(raw)["stored_columns"]}
+    for nm, scale in (("price", 2), ("qty", 1), ("notional", 3), ("fee", 4)):
+        assert by[nm]["level"] == "level" and by[nm]["decimals"] == scale and not by[nm]["exceptions"], nm
+    got = aura.read(raw)
+    for nm, scale in (("notional", 3), ("fee", 4)):
+        assert_arrays_identical(got[nm], np.rint(t[nm] * 10.0**scale) / 10.0**scale, nm)
+    assert_arrays_identical(got["orders"], t["orders"], "orders")
+    # without lossy the same columns are kept bit for bit
+    exact = {**t, "price": np.round(t["price"], 2), "qty": np.round(t["qty"], 1)}
+    got = aura.read(aura.write_book(None, exact))
+    for nm in ("notional", "fee", "orders"):
+        assert_arrays_identical(got[nm], exact[nm], nm)
+
+
+def test_lossy_book_keeps_extra_level_columns_it_cannot_round():
+    t = _near_decimal_book(n=400)
+    odd = {"third": t["qty"] / 3, "nan": np.where(np.arange(400) % 7 == 0, np.nan, t["qty"] * 0.003),
+           "negzero": np.where(np.arange(400) % 5 == 0, -0.0, t["qty"] * 0.003),
+           "f16": (t["qty"] * 0.5).astype(np.float16)}
+    raw = aura.write_book(None, {**t, **odd}, lossy=True)
+    got = aura.read(raw)
+    for nm, v in odd.items():
+        assert_arrays_identical(got[nm], v, nm)
