@@ -366,6 +366,12 @@ def load_lib() -> ctypes.CDLL:
         POINTER(c_int64), POINTER(c_uint8), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
     ]
     lib.aura_file_read_depth_ex.restype = c_int
+    if hasattr(lib, "aura_file_read_wide"):
+        lib.aura_file_read_wide.argtypes = [
+            c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(c_int32), POINTER(c_uint8),
+            POINTER(POINTER(c_void_p)), POINTER(POINTER(POINTER(c_uint8))), c_int32, c_int,
+        ]
+        lib.aura_file_read_wide.restype = c_int
 
     lib.aura_block_buf_create.argtypes = [POINTER(AuraSchemaC), POINTER(AuraMaskC)]
     lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)
@@ -394,6 +400,12 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_f64_count_inexact.restype = c_int64
     lib.aura_template_format.argtypes = [c_void_p, c_int64, c_void_p, c_int32, c_void_p, c_int32, c_void_p]
     lib.aura_template_format.restype = c_int
+    if hasattr(lib, "aura_int64_text"):
+        lib.aura_int64_text.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_void_p]
+        lib.aura_int64_text.restype = c_int64
+        lib.aura_dict_text.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
+                                       c_void_p]
+        lib.aura_dict_text.restype = c_int64
 
     lib.aura_strerror.argtypes = [c_int]
     lib.aura_strerror.restype = c_char_p

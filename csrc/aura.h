@@ -249,6 +249,17 @@ int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n,
 int aura_template_format(const int64_t *v, int64_t n, const uint8_t *lit, int32_t width, const int32_t *pos,
                          int32_t ndig, uint8_t *out);
 
+/* Text columns for bindings (Arrow string layout: offsets[0..n] then the bytes).
+   aura_int64_text: v[i] as decimal text ("-12", "0"), as Python's str(int) writes it; aura_dict_text: entry
+   ids[i] of a string dictionary (dict_offs[0..ndict], dict_bytes as aura_file_str_dict returns them).
+   A row with nulls[i] != 0 is empty. With out == NULL both return the number of bytes the rows need;
+   otherwise they write offsets to offs32 (int32_t[n + 1]) or offs64 (int64_t[n + 1]), exactly one of them,
+   and the bytes to out, and return the bytes written. -1 for bad arguments or an id outside the dictionary. */
+int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                        uint8_t *out);
+int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out);
+
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
@@ -383,6 +394,18 @@ int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t d
                             void *out_bid_px, void *out_bid_qty,
                             void *out_ask_px, void *out_ask_qty,
                             int32_t nthreads, int verify_crc);
+
+/* Wide view of the level slots of a book with two groups (bids, asks), one column per level, for the
+   messages of blocks [b0, b1) (row 0 = first message of b0): column k of a slot is bid level k for
+   k < cols[0], and ask level k - cols[0] after that; out[i][column] -> int64_t[rows] ticks, or double[rows]
+   when out_is_f64[i] (always for raw IEEE bits, scale 255), for every slot i in want_mask (level slots of
+   kind INT64 or FLOAT64, not nullable, without exceptions; else AURA_ERR_ARGS). A level a message lacks is 0 (NaN as a
+   double), with out_absent[i][column][row] = 1 (0 where it exists) when out_absent and out_absent[i] are
+   given. A NULL column pointer (or absent pointer) skips that column. A message with more bid or ask
+   levels than cols[] is AURA_ERR_CORRUPT. */
+int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
+                        const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
+                        uint8_t **const *out_absent, int32_t nthreads, int verify_crc);
 
 /* Zero-allocation L2-resident block scan */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);

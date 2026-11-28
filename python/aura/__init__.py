@@ -32,7 +32,7 @@ import math as _math
 import os
 import re
 import uuid as _uuid
-from ctypes import POINTER, byref, c_int64, c_uint8, c_uint32, c_void_p
+from ctypes import POINTER, byref, c_int32, c_int64, c_uint8, c_uint32, c_void_p
 from fractions import Fraction as _Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
@@ -2148,14 +2148,84 @@ def _unfold_wide(meta: dict[str, Any], want: Sequence[str], px: np.ndarray | Non
             g, absent = grids[key]
             v = np.ascontiguousarray(g[:, j])
             absent_j = absent[:, j] if absent is not None else None
-        # a missing level is a null, or a NaN; integer ticks (as_float=False) have no NaN, so they get a mask
-        mask = absent_j if (absent_j is not None and (as_null or v.dtype.kind != "f")) else None
-        if mask is not None and not mask.any():
-            mask = None
-        if as_arrow:
-            out[nm] = pa.Array.from_buffers(pa.from_numpy_dtype(v.dtype), len(v), [_validity(mask), pa.py_buffer(v)])
-        else:
-            out[nm] = np.ma.MaskedArray(v, mask=mask) if mask is not None else v
+        out[nm] = _wide_value(v, absent_j, as_null, as_arrow)
+    return out
+
+
+def _wide_value(v: np.ndarray, absent: np.ndarray | None, as_null: bool, as_arrow: bool) -> Any:
+    """One level column of a wide snapshot table, from its values and where the level is missing."""
+    # a missing level is a null, or a NaN; integer ticks (as_float=False) have no NaN, so they get a mask
+    mask = absent if (absent is not None and (as_null or v.dtype.kind != "f")) else None
+    if mask is not None and not mask.any():
+        mask = None
+    if as_arrow:
+        return pa.Array.from_buffers(pa.from_numpy_dtype(v.dtype), len(v), [_validity(mask), pa.py_buffer(v)])
+    return np.ma.MaskedArray(v, mask=mask) if mask is not None else v
+
+
+def _wide_direct_ok(f: _File, slots: Sequence[int]) -> bool:
+    """Can the core write the level slots of this wide book straight into one array per column?"""
+    if f.ngroups != 2 or not hasattr(f.lib, "aura_file_read_wide"):
+        return False
+    for i in slots:
+        sl = f.sc.slots[i]
+        if sl.axis != 1 or int(sl.phys_kind) not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or \
+                sl.slot_flags & (AURA_SF_NULLABLE | AURA_SF_EXCEPTIONS):
+            return False
+    return True
+
+
+def _read_wide_direct(f: _File, want: Sequence[str], b0: int, b1: int, rows: int, p_mask: np.ndarray | None,
+                      as_float: bool, as_arrow: bool, threads: int, verify_crc: bool) -> dict[str, Any]:
+    """Level columns of a wide snapshot table, decoded by the core into one array per column."""
+    meta = f.book
+    assert meta is not None
+    lv = meta["bids"] + meta["asks"]
+    db, d = len(meta["bids"]), len(meta["bids"]) + len(meta["asks"])
+    col_of: dict[str, tuple[str, int]] = {}
+    for j, names in enumerate(lv):
+        col_of[names["px"]] = ("price", j)
+        col_of[names["qt"]] = ("qty", j)
+    as_null = meta.get("missing") == "null"
+    idx = {nm: i for i, nm in enumerate(f.names)}
+    outs = (POINTER(c_void_p) * AURA_MAX_SLOTS)()
+    absents = (POINTER(POINTER(c_uint8)) * AURA_MAX_SLOTS)()
+    f64 = (c_uint8 * AURA_MAX_SLOTS)()
+    keep: list[Any] = []
+    got: dict[str, tuple[int, np.ndarray, np.ndarray | None]] = {}
+    slots = []
+    for key in ("price", "qty"):
+        names_here = [nm for nm in want if col_of[nm][0] == key]
+        if not names_here:
+            continue
+        i = idx[meta[key]]
+        is_f = _slot_out_f64(f, i, as_float)
+        f64[i] = int(is_f)
+        vals = np.empty((len(names_here), rows), np.float64 if is_f else np.int64)
+        ab = np.empty((len(names_here), rows), np.uint8) if (as_null or not is_f) else None
+        ptrs = (c_void_p * d)()
+        aptrs = (POINTER(c_uint8) * d)()
+        for r, nm in enumerate(names_here):
+            j = col_of[nm][1]
+            ptrs[j] = vals[r].ctypes.data
+            if ab is not None:
+                aptrs[j] = ab[r].ctypes.data_as(POINTER(c_uint8))
+            got[nm] = (i, vals[r], ab[r] if ab is not None else None)
+        outs[i] = ctypes.cast(ptrs, POINTER(c_void_p))
+        absents[i] = ctypes.cast(aptrs, POINTER(POINTER(c_uint8)))
+        keep += [ptrs, aptrs]
+        slots.append(i)
+    cols = (c_int32 * 2)(db, d - db)
+    _check(f.lib.aura_file_read_wide(f.ptr, b0, b1, byref(AuraMaskC.of(slots)), cols, f64, outs, absents,
+                                     int(threads), int(verify_crc)), "read failed")
+    out: dict[str, Any] = {}
+    for nm in want:
+        i, v, absent = got[nm]
+        if p_mask is not None:
+            v = v[p_mask]
+            absent = absent[p_mask] if absent is not None else None
+        v = np.asarray(_finish_numpy(f, i, v, None, as_float))
+        out[nm] = _wide_value(v, absent, as_null, as_arrow)
     return out
 
 
@@ -2865,6 +2935,49 @@ def _validity(nb: np.ndarray | None) -> Any:
     return pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
 
 
+def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, valid: Any, binary: bool) -> Any:
+    """Arrow string (or binary) array of n rows whose bytes the core writes: call(offs32, offs64, out)."""
+    if total < 0:
+        raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
+    data = np.empty(max(total, 1), np.uint8)
+    if total < 2**31 - 1:
+        offs = np.empty(n + 1, np.int32)
+        rc = call(offs.ctypes.data, None, data.ctypes.data)
+        t = pa.binary() if binary else pa.string()
+    else:
+        offs = np.empty(n + 1, np.int64)
+        rc = call(None, offs.ctypes.data, data.ctypes.data)
+        t = pa.large_binary() if binary else pa.large_string()
+    if rc != total:
+        raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
+    return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(offs), pa.py_buffer(data[:total])])
+
+
+def _int_text(lib: Any, arr: np.ndarray, nb: np.ndarray | None, valid: Any) -> Any:
+    """int64 values as decimal text in an Arrow string array (what a pyarrow cast to string gives)."""
+    v = np.ascontiguousarray(arr, dtype=np.int64)
+    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
+    np_ = nl.ctypes.data if nl is not None else None
+    total = int(lib.aura_int64_text(v.ctypes.data, np_, len(v), None, None, None))
+    return _text_buffers(lambda o32, o64, out: lib.aura_int64_text(v.ctypes.data, np_, len(v), o32, o64, out),
+                         len(v), total, valid, False)
+
+
+def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb: np.ndarray | None, valid: Any,
+               binary: bool) -> Any:
+    """The dictionary strings of ids as a plain Arrow string (or binary) array."""
+    o = np.ascontiguousarray(offs, dtype=np.int64)
+    dd = np.ascontiguousarray(data) if len(data) else np.zeros(1, np.uint8)
+    ix = np.ascontiguousarray(ids, dtype=np.int32)
+    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
+    np_ = nl.ctypes.data if nl is not None else None
+    nd = len(o) - 1
+    total = int(lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), None, None, None))
+    return _text_buffers(
+        lambda o32, o64, out: lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix),
+                                                 o32, o64, out), len(ix), total, valid, binary)
+
+
 def _dict_arrow(offs: np.ndarray, data: np.ndarray, binary: bool) -> Any:
     n = len(offs) - 1
     if int(offs[-1]) < 2**31 - 1:
@@ -2935,8 +3048,12 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
             return np.ma.masked_all(len(arr), dtype=np.bool_)
         out = arr
     elif f.flag(i, "int"):
-        out = arr.astype(str).astype(object) if pa is None else \
-            pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
+        if pa is None:
+            out = arr.astype(str).astype(object)
+        elif hasattr(f.lib, "aura_int64_text"):
+            out = _int_text(f.lib, arr, None, None).to_numpy(zero_copy_only=False)
+        else:
+            out = pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
     elif f.flag(i, "tmpl"):
         raw = _template_format(arr, f.types[f.names[i]]["tmpl"])
         if pa is None:
@@ -3023,7 +3140,10 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
             target = T.arrow_type(lg)
             da = pa.DictionaryArray.from_arrays(idx, d.cast(target.value_type))
             return da.cast(target) if da.type != target else da
-        out = d.take(idx)
+        if hasattr(f.lib, "aura_dict_text"):
+            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary)
+        else:
+            out = d.take(idx)
         target = T.arrow_type(lg)
         return out.cast(target) if out.type != target else out
     if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
@@ -3034,8 +3154,11 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
     if kind == AURA_KIND_BOOL:
         return pa.array(arr.view(np.bool_), mask=mask)
     if f.flag(i, "int"):
-        out = prim(arr, pa.int64()).cast(pa.string())
-        return out.cast(T.arrow_type(lg)) if lg != "string" else out
+        if hasattr(f.lib, "aura_int64_text"):
+            out = _int_text(f.lib, arr, nb if valid is not None else None, valid)
+        else:
+            out = prim(arr, pa.int64()).cast(pa.string())
+        return out.cast(T.arrow_type(lg)) if out.type != T.arrow_type(lg) else out
     if f.flag(i, "tmpl"):
         out = _fixed_text(_template_format(arr, f.types[f.names[i]]["tmpl"]), valid)
         return out.cast(T.arrow_type(lg)) if lg != "large_string" else out
@@ -3775,12 +3898,16 @@ def read(
                         impossible = impossible or imp
 
         wide_unfold_cols = list(dict.fromkeys(wide_lvl + [nm for nm, _ in wide_lvl_where]))
+        wide_direct = False
         if wide_book:
             if wide_unfold_cols:
                 levels = f.book["bids"] + f.book["asks"]  # type: ignore[index]
                 wide_need = [f.book[k] for k, tag in (("price", "px"), ("qty", "qt"))  # type: ignore[index]
                              if any(d[tag] in wide_unfold_cols for d in levels)]
-            want = [name_to_idx[nm] for nm in wide_msg + wide_need]
+                # without filters on level or message columns, the core writes the level columns itself
+                wide_direct = not wide_lvl_where and not axis0_where and \
+                    _wide_direct_ok(f, [name_to_idx[nm] for nm in wide_need])
+            want = [name_to_idx[nm] for nm in wide_msg + ([] if wide_direct else wide_need)]
         else:
             want = [name_to_idx[nm] for nm in req if nm != side_name]
 
@@ -3927,7 +4054,10 @@ def read(
         if wide_book:
             parts: dict[str, Any] = {}
             lvl_unfolded_np: dict[str, Any] = {}
-            if wide_unfold_cols:
+            if wide_direct:
+                parts.update(_read_wide_direct(f, wide_lvl, b0_val, b1_val, p_rows, p_mask, as_float, as_arrow,
+                                               threads, verify_crc))
+            elif wide_unfold_cols:
                 lvl_raw: dict[str, np.ndarray] = {}
                 for nm in wide_need:
                     i = name_to_idx[nm]
