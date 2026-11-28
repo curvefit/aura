@@ -172,3 +172,33 @@ def test_streamed_text_stored_as_numbers_takes_all_null_and_empty_batches(plan, 
     raw = _stream(batches, block_size=4096)
     assert {c["name"]: c["storage"] for c in aura.info(raw)["columns"]}["s"] == storage
     assert_tables_identical(aura.read(raw, as_arrow=True), _expect(batches))
+
+
+# ------------------------------------------------------------------ #22: side_values on binary side columns
+
+def _sided(side):
+    return pa.table({"ts": [0, 0, 1, 1, 2], "side": side, "price": [1.0, 2, 1, 2, 1], "qty": [1.0, 1, 1, 1, 3]})
+
+
+@pytest.mark.parametrize("side_values", [(b"B", b"A"), ("B", "A"), (b"B", "A")])
+@pytest.mark.parametrize("typ", [pa.binary(), pa.large_binary(), pa.string(), pa.large_string()])
+def test_side_values_match_in_the_side_column_type(side_values, typ):
+    t = _sided(pa.array(["B", "A", "B", "A", "B"]).cast(typ))
+    raw = aura.write_book(None, t, side_values=side_values)
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    binary = pa.types.is_binary(typ) or pa.types.is_large_binary(typ)
+    a, b = (b"A", b"B") if binary else ("A", "B")
+    assert aura.read(raw)["side"].tolist() == [b, a, b, a, b]
+    assert aura.read(raw, where={"side": a})["ts"].tolist() == [0, 1]
+    assert aura.read(raw, depth=1)["ask_px"][:, 0].tolist() == [2.0, 2.0, 2.0]
+
+
+def test_side_values_that_are_missing_or_not_text_are_refused():
+    t = _sided(pa.array([b"B", b"A", b"B", b"X", b"B"]))
+    with pytest.raises(aura.AuraTypeError, match="other than"):
+        aura.write_book(None, t, side_values=(b"B", b"A"))
+    t = _sided(pa.array([b"\xff", b"\xfe", b"\xff", b"\xfe", b"\xff"]))
+    with pytest.raises(aura.AuraTypeError, match="UTF-8"):
+        aura.write_book(None, t, side_values=(b"\xff", b"\xfe"))
+    with pytest.raises(aura.AuraTypeError, match="str or bytes"):
+        aura.write_book(None, _sided(pa.array(["B", "A", "B", "A", "B"])), side_values=(1, 0))

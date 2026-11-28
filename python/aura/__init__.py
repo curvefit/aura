@@ -1631,13 +1631,27 @@ def _side_with_values(col: Column, side_values: tuple[Any, Any]) -> tuple[np.nda
     if col.nulls is not None:
         raise AuraTypeError(f"side column {col.name!r} contains nulls")
     if isinstance(col.values, tuple):
+        # compare the column's own bytes with the side values as bytes (str as UTF-8), so that str and bytes
+        # values both work on string and binary columns alike
+        pair = []
+        for v in (bid_v, ask_v):
+            if not isinstance(v, (str, bytes, bytearray, memoryview)):
+                raise AuraTypeError(f"side column {col.name!r} holds text; side_values must be str or bytes, got {v!r}")
+            pair.append(v.encode("utf-8") if isinstance(v, str) else bytes(v))
         ids, offs, data = col.values
         raw = data.tobytes()
-        words = [raw[int(offs[i]):int(offs[i + 1])].decode("utf-8", "replace") for i in range(len(offs) - 1)]
-        if set(words[i] for i in np.unique(ids).tolist()) - {bid_v, ask_v}:
+        words = [raw[int(offs[i]):int(offs[i + 1])] for i in range(len(offs) - 1)]
+        if set(words[i] for i in np.unique(ids).tolist()) - set(pair):
             raise AuraTypeError(f"side column {col.name!r} has values other than {bid_v!r} / {ask_v!r}")
-        ask_ids = [i for i, w in enumerate(words) if w == ask_v]
-        return np.isin(ids, ask_ids), {"type": col.logical, "bid": bid_v, "ask": ask_v}
+        try:
+            bid_s, ask_s = pair[0].decode("utf-8"), pair[1].decode("utf-8")  # the file records them as text
+        except UnicodeDecodeError:
+            raise AuraTypeError(
+                f"side column {col.name!r}: side values {bid_v!r} / {ask_v!r} are not UTF-8 text, which an order "
+                "book file records them as; store this table with aura.write() instead"
+            ) from None
+        ask_ids = [i for i, w in enumerate(words) if w == pair[1]]
+        return np.isin(ids, ask_ids), {"type": col.logical, "bid": bid_s, "ask": ask_s}
     vals = np.asarray(col.values)
     if T.base_type(col.logical) == "bool":
         vals = vals != 0
