@@ -4098,66 +4098,187 @@ static inline int dec_len_i64(int64_t x) {
     return n + (x < 0);
 }
 
-int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
-                        uint8_t *out) {
-    if (n < 0 || (n && !v) || (offs32 && offs64)) return -1;
+/* Both text builders work in chunks of TEXT_CHUNK rows on the decoder pool: the bytes of every chunk
+   (validating dictionary ids), then where each chunk starts, then the offsets and bytes of every chunk */
+static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
+#define TEXT_CHUNK 65536
+#define TEXT_TAB_W 16      /* dictionary entries up to this long are copied with one fixed-size store */
+#define TEXT_TAB_MAX 65536 /* ... when the dictionary has at most this many entries */
+
+typedef struct {
+    const int64_t *v;           /* aura_int64_text values, or NULL for dictionary text */
+    const int64_t *dict_offs;
+    const uint8_t *dict_bytes;
+    int64_t        ndict;
+    const int32_t *ids;
+    const uint8_t *nulls;
+    int64_t        n;
+    int32_t       *offs32;
+    int64_t       *offs64;
+    uint8_t       *out;
+    const uint8_t *tab;         /* entries padded to TEXT_TAB_W bytes, or NULL */
+    int64_t       *chunk;       /* bytes of every chunk, then (write pass) where it starts; nchunks + 1 */
+    int64_t        nchunks;
+    int            write;       /* 0: count bytes, 1: write */
+    int64_t        next;
+    int            err;
+} TextJob;
+
+static const char D2_DIGITS[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+static int64_t text_chunk_bytes(const TextJob *J, int64_t r0, int64_t r1, int *bad) {
     int64_t pos = 0;
-    if (!out) {
-        for (int64_t i = 0; i < n; i++) pos += (nulls && nulls[i]) ? 0 : dec_len_i64(v[i]);
+    if (J->v) {
+        for (int64_t i = r0; i < r1; i++) pos += (J->nulls && J->nulls[i]) ? 0 : dec_len_i64(J->v[i]);
         return pos;
     }
-    if (!offs32 && !offs64) return -1;
-    static const char d2[201] =
-        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
-        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
-        "8081828384858687888990919293949596979899";
-    for (int64_t i = 0; i < n; i++) {
-        if (offs32) offs32[i] = (int32_t)pos; else offs64[i] = pos;
-        if (nulls && nulls[i]) continue;
-        int64_t x = v[i];
-        int len = dec_len_i64(x);
-        uint8_t *o = out + pos + len;
-        uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
-        while (u >= 100) {
-            unsigned r = (unsigned)(u % 100);
-            u /= 100;
-            o -= 2;
-            memcpy(o, d2 + 2 * r, 2);
+    uint64_t lim = (uint64_t)J->ndict;
+    for (int64_t i = r0; i < r1; i++) {
+        if (J->nulls && J->nulls[i]) continue;
+        uint64_t k = (uint64_t)(int64_t)J->ids[i];
+        if (k >= lim) { *bad = 1; return 0; }
+        pos += J->dict_offs[k + 1] - J->dict_offs[k];
+    }
+    return pos;
+}
+
+static void text_chunk_write(const TextJob *J, int64_t r0, int64_t r1, int64_t pos, int64_t end) {
+    int32_t *o32 = J->offs32;
+    int64_t *o64 = J->offs64;
+    uint8_t *out = J->out;
+    if (J->v) {
+        for (int64_t i = r0; i < r1; i++) {
+            int64_t x = J->v[i];
+            int null = J->nulls && J->nulls[i];
+            if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+            if (null) continue;
+            int len = dec_len_i64(x);
+            uint8_t *o = out + pos + len;
+            uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
+            while (u >= 100) {
+                unsigned r = (unsigned)(u % 100);
+                u /= 100;
+                o -= 2;
+                memcpy(o, D2_DIGITS + 2 * r, 2);
+            }
+            if (u >= 10) { o -= 2; memcpy(o, D2_DIGITS + 2 * u, 2); }
+            else *--o = (uint8_t)('0' + u);
+            if (x < 0) *--o = '-';
+            pos += len;
         }
-        if (u >= 10) { o -= 2; memcpy(o, d2 + 2 * u, 2); }
-        else *--o = (uint8_t)('0' + u);
-        if (x < 0) *--o = '-';
+        return;
+    }
+    const int64_t *doff = J->dict_offs;
+    for (int64_t i = r0; i < r1; i++) {
+        /* load the row's id before storing its offset: page-aligned buffers put ids[i] and offs32[i] at the
+           same 4 KiB offset, and a load behind a store that seems to alias it waits for the store */
+        int64_t k = J->ids[i];
+        int null = J->nulls && J->nulls[i];
+        if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+        if (null) continue;
+        int64_t a = doff[k], len = doff[k + 1] - a;
+        /* a fixed-size store may run past the row into the rows after it, which overwrite it; never
+           past the chunk's bytes, which another thread writes */
+        if (J->tab && end - pos >= TEXT_TAB_W) memcpy(out + pos, J->tab + TEXT_TAB_W * k, TEXT_TAB_W);
+        else memcpy(out + pos, J->dict_bytes + a, (size_t)len);
         pos += len;
     }
-    if (offs32) offs32[n] = (int32_t)pos; else offs64[n] = pos;
-    return pos;
+}
+
+static void *text_worker(void *arg) {
+    TextJob *J = (TextJob *)arg;
+    for (;;) {
+        if (__atomic_load_n(&J->err, __ATOMIC_RELAXED)) break;
+        int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (c >= J->nchunks) break;
+        int64_t r0 = c * TEXT_CHUNK, r1 = r0 + TEXT_CHUNK < J->n ? r0 + TEXT_CHUNK : J->n;
+        if (!J->write) {
+            int bad = 0;
+            J->chunk[c] = text_chunk_bytes(J, r0, r1, &bad);
+            if (bad) __atomic_store_n(&J->err, 1, __ATOMIC_RELAXED);
+        } else {
+            text_chunk_write(J, r0, r1, J->chunk[c], J->chunk[c + 1]);
+        }
+    }
+    return NULL;
+}
+
+static int64_t text_build(TextJob *J, int32_t nthreads) {
+    if (J->n < 0 || (J->n && !J->v && !J->ids) || (J->offs32 && J->offs64)) return -1;
+    if (J->out && !J->offs32 && !J->offs64) return -1;
+    int64_t one = 0, total = 0;
+    J->nchunks = (J->n + TEXT_CHUNK - 1) / TEXT_CHUNK;
+    J->chunk = J->nchunks > 1 ? (int64_t *)malloc(sizeof(int64_t) * (size_t)(J->nchunks + 1)) : &one;
+    if (!J->chunk) return -1;
+    uint8_t *tab = NULL;
+    J->next = 0;
+    J->err = 0;
+    J->write = 0;
+    if (J->nchunks > 1) run_pool_job(text_worker, J, J->nchunks, nthreads);
+    else if (J->nchunks == 1) text_worker(J);
+    if (J->err) { total = -1; goto done; }
+    for (int64_t c = 0; c < J->nchunks; c++) { int64_t b = J->chunk[c]; J->chunk[c] = total; total += b; }
+    if (J->nchunks > 1) J->chunk[J->nchunks] = total;
+    if (!J->out || J->n == 0) {
+        if (J->out) { if (J->offs32) J->offs32[0] = 0; else J->offs64[0] = 0; }
+        goto done;
+    }
+    if (!J->v && J->ndict > 0 && J->ndict <= TEXT_TAB_MAX && J->n >= 4 * J->ndict) {
+        int64_t maxlen = 0;
+        for (int64_t k = 0; k < J->ndict; k++) {
+            int64_t len = J->dict_offs[k + 1] - J->dict_offs[k];
+            if (len > maxlen) maxlen = len;
+        }
+        if (maxlen <= TEXT_TAB_W && (tab = (uint8_t *)calloc((size_t)J->ndict, TEXT_TAB_W)) != NULL)
+            for (int64_t k = 0; k < J->ndict; k++)
+                memcpy(tab + TEXT_TAB_W * k, J->dict_bytes + J->dict_offs[k],
+                       (size_t)(J->dict_offs[k + 1] - J->dict_offs[k]));
+    }
+    J->tab = tab;
+    J->next = 0;
+    J->write = 1;
+    if (J->nchunks > 1) {
+        run_pool_job(text_worker, J, J->nchunks, nthreads);
+    } else {
+        int64_t ends[2] = {0, total};
+        J->chunk = ends;
+        text_worker(J);
+        J->chunk = &one;
+    }
+    if (J->offs32) J->offs32[J->n] = (int32_t)total; else J->offs64[J->n] = total;
+done:
+    free(tab);
+    if (J->chunk != &one) free(J->chunk);
+    return total;
+}
+
+int64_t aura_int64_text_mt(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                           uint8_t *out, int32_t nthreads) {
+    if (n && !v) return -1;
+    TextJob J = {.v = v, .nulls = nulls, .n = n, .offs32 = offs32, .offs64 = offs64, .out = out};
+    return text_build(&J, nthreads);
+}
+
+int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                          const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
+                          int32_t nthreads) {
+    if (n < 0 || ndict < 0 || (n && !ids) || !dict_offs) return -1;
+    TextJob J = {.dict_offs = dict_offs, .dict_bytes = dict_bytes, .ndict = ndict, .ids = ids, .nulls = nulls,
+                 .n = n, .offs32 = offs32, .offs64 = offs64, .out = out};
+    return text_build(&J, nthreads);
+}
+
+int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                        uint8_t *out) {
+    return aura_int64_text_mt(v, nulls, n, offs32, offs64, out, 1);
 }
 
 int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out) {
-    if (n < 0 || ndict < 0 || (n && !ids) || !dict_offs || (offs32 && offs64)) return -1;
-    int64_t pos = 0;
-    if (!out) {
-        for (int64_t i = 0; i < n; i++) {
-            if (nulls && nulls[i]) continue;
-            int64_t k = ids[i];
-            if (k < 0 || k >= ndict) return -1;
-            pos += dict_offs[k + 1] - dict_offs[k];
-        }
-        return pos;
-    }
-    if (!offs32 && !offs64) return -1;
-    for (int64_t i = 0; i < n; i++) {
-        if (offs32) offs32[i] = (int32_t)pos; else offs64[i] = pos;
-        if (nulls && nulls[i]) continue;
-        int64_t k = ids[i];
-        if (k < 0 || k >= ndict) return -1;
-        int64_t a = dict_offs[k], len = dict_offs[k + 1] - a;
-        memcpy(out + pos, dict_bytes + a, (size_t)len);
-        pos += len;
-    }
-    if (offs32) offs32[n] = (int32_t)pos; else offs64[n] = pos;
-    return pos;
+    return aura_dict_text_mt(dict_offs, dict_bytes, ndict, ids, nulls, n, offs32, offs64, out, 1);
 }
 
 void aura_schema_init(AuraSchema *s) {
@@ -8842,11 +8963,83 @@ typedef struct {
     AuraColOut      *out_cols;
     int64_t        **out_gc;
     const DepthSink *dsink;
+    const AuraColOut *flat_cols;  /* aura_file_read_flat: parent slots repeated on their child rows */
+    uint8_t         *flat_group;  /* aura_file_read_flat: group of every child row */
     int              verify_crc;
     int              use_nt;
     int64_t          next_idx;
     int              rc;
 } ReadJob;
+
+/* Repeat every value of src (n_parent items of esz bytes) on the cnt[m] = sum of the group counts of its
+   row, into dst. The counts were checked by decode_block to add up to the block's child rows. */
+static void flat_repeat(const void *src, void *dst, size_t esz, int64_t n_parent, int n_groups,
+                        const int64_t *const *gc) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *sp = (const uint8_t *)src;
+    for (int64_t m = 0; m < n_parent; m++) {
+        int64_t c = 0;
+        for (int g = 0; g < n_groups; g++) c += gc[g][m];
+        switch (esz) {
+            case 8: {
+                int64_t v; memcpy(&v, sp + 8 * m, 8);
+                for (int64_t k = 0; k < c; k++) memcpy(d + 8 * k, &v, 8);
+                break;
+            }
+            case 4: {
+                int32_t v; memcpy(&v, sp + 4 * m, 4);
+                for (int64_t k = 0; k < c; k++) memcpy(d + 4 * k, &v, 4);
+                break;
+            }
+            case 1:
+                memset(d, sp[m], (size_t)c);
+                break;
+            default:
+                for (int64_t k = 0; k < c; k++) memcpy(d + esz * (size_t)k, sp + esz * (size_t)m, esz);
+                break;
+        }
+        d += esz * (size_t)c;
+    }
+}
+
+static size_t out_elem_size(const AuraSlot *sl) {
+    switch (sl->phys_kind) {
+        case AURA_KIND_BOOL:    return 1;
+        case AURA_KIND_STR:     return 4;
+        case AURA_KIND_BYTES16: return 16;
+        default:                return 8;
+    }
+}
+
+/* aura_file_read_flat, after block b was decoded: its parent slots repeated on its child rows */
+static void flat_expand(const ReadJob *J, const AuraBlockInfo *bi) {
+    const AuraSchema *s = &J->file->schema;
+    int64_t p0 = bi->parent_row0 - J->base_p0, c0 = bi->child_row0 - J->base_c0, np = bi->parent_rows;
+    const int64_t *gc[AURA_MAX_GROUPS];
+    for (int g = 0; g < s->num_groups; g++) gc[g] = J->out_gc[g] + p0;
+    if (J->flat_group) {
+        uint8_t *d = J->flat_group + c0;
+        for (int64_t m = 0; m < np; m++)
+            for (int g = 0; g < s->num_groups; g++) {
+                memset(d, g, (size_t)gc[g][m]);
+                d += gc[g][m];
+            }
+    }
+    if (!J->flat_cols) return;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        const AuraColOut *o = &J->out_cols[i], *fo = &J->flat_cols[i];
+        if (sl->axis != 0 || !mask_has(&J->want_mask, i)) continue;
+        size_t esz = out_elem_size(sl);
+        if (fo->data && o->data)
+            flat_repeat((const uint8_t *)o->data + esz * (size_t)p0, (uint8_t *)fo->data + esz * (size_t)c0,
+                        esz, np, s->num_groups, gc);
+        if (fo->nulls && o->nulls)
+            flat_repeat(o->nulls + p0, fo->nulls + c0, 1, np, s->num_groups, gc);
+        if (fo->hi && o->hi)
+            flat_repeat(o->hi + p0, fo->hi + c0, 8, np, s->num_groups, gc);
+    }
+}
 
 static void *read_worker(void *arg) {
     ReadJob *J = (ReadJob *)arg;
@@ -8873,6 +9066,7 @@ static void *read_worker(void *arg) {
                               bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
                               &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
                               J->dsink, J->use_nt);
+        if (rc == AURA_OK && (J->flat_cols || J->flat_group)) flat_expand(J, bi);
         if (rc != AURA_OK) {
             int z = 0;
             __atomic_compare_exchange_n(&J->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -9004,6 +9198,51 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
         .out_cols   = out_cols,
         .out_gc     = out_group_counts,
         .dsink      = NULL,
+        .verify_crc = verify_crc,
+        .use_nt     = use_nt,
+        .next_idx   = b0,
+        .rc         = AURA_OK
+    };
+    return run_read_job(&J, nthreads);
+}
+
+int aura_file_read_flat(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
+                        AuraColOut *out_cols, const AuraColOut *flat_cols, uint8_t *out_group,
+                        int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
+    if (!f || !want_mask || !out_cols || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    if (f->schema.num_groups == 0 || !out_group_counts) return AURA_ERR_ARGS;
+    for (int g = 0; g < f->schema.num_groups; g++)
+        if (!out_group_counts[g]) return AURA_ERR_ARGS;
+    if (flat_cols)
+        for (uint32_t i = 0; i < f->schema.num_slots; i++) {
+            const AuraColOut *o = &out_cols[i], *fo = &flat_cols[i];
+            if (!fo->data && !fo->nulls && !fo->hi) continue;
+            /* a flat copy repeats what the parent buffers hold: same slots, same element type */
+            if (f->schema.slots[i].axis != 0 || !mask_has(want_mask, i) || (fo->data && !o->data) ||
+                (fo->nulls && !o->nulls) || (fo->hi && !o->hi) || fo->out_is_f64 != o->out_is_f64)
+                return AURA_ERR_ARGS;
+        }
+    if (b0 == b1) return AURA_OK;
+
+    AuraMask exec_mask;
+    aura_file_deps_mask(f, want_mask, &exec_mask);
+    int64_t tot_p = 0, tot_c = 0;
+    for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
+    int n_out_cols = mask_count(want_mask);
+    int use_nt = ((tot_p + tot_c) * 8LL * (n_out_cols ? n_out_cols : 1)) >= NT_THRESH;
+    ReadJob J = {
+        .file       = f,
+        .b0         = b0,
+        .b1         = b1,
+        .base_p0    = f->blocks[b0].parent_row0,
+        .base_c0    = f->blocks[b0].child_row0,
+        .exec_mask  = exec_mask,
+        .want_mask  = *want_mask,
+        .out_cols   = out_cols,
+        .out_gc     = out_group_counts,
+        .dsink      = NULL,
+        .flat_cols  = flat_cols,
+        .flat_group = out_group,
         .verify_crc = verify_crc,
         .use_nt     = use_nt,
         .next_idx   = b0,

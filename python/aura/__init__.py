@@ -31,6 +31,7 @@ import json
 import math as _math
 import os
 import re
+import stat as _stat
 import uuid as _uuid
 from ctypes import POINTER, byref, c_int32, c_int64, c_uint8, c_uint32, c_void_p
 from fractions import Fraction as _Fraction
@@ -2201,8 +2202,8 @@ def _read_wide_direct(f: _File, want: Sequence[str], b0: int, b1: int, rows: int
         i = idx[meta[key]]
         is_f = _slot_out_f64(f, i, as_float)
         f64[i] = int(is_f)
-        vals = np.empty((len(names_here), rows), np.float64 if is_f else np.int64)
-        ab = np.empty((len(names_here), rows), np.uint8) if (as_null or not is_f) else None
+        vals = _empty((len(names_here), rows), np.float64 if is_f else np.int64)
+        ab = _empty((len(names_here), rows), np.uint8) if (as_null or not is_f) else None
         ptrs = (c_void_p * d)()
         aptrs = (POINTER(c_uint8) * d)()
         for r, nm in enumerate(names_here):
@@ -2622,6 +2623,9 @@ def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
     return f"cannot read {what}: {_ERR_HINTS.get(rc) or rc}"
 
 
+_METADATA_OK: set[Any] = set()  # header metadata (and stored columns) that _check_metadata accepted
+
+
 class _File:
     """An open Aura file plus everything decoded from its header."""
 
@@ -2629,6 +2633,7 @@ class _File:
         self.lib = load_lib()
         self.ptr = c_void_p()
         self._keep = None
+        self.threads = 1  # threads for work after the decode (text columns); read() sets its own
         if isinstance(source, (bytes, bytearray, memoryview)):
             buf = np.frombuffer(source, dtype=np.uint8)
             if buf.size < 16 or bytes(buf[:4]) != b"AURA":
@@ -2646,22 +2651,27 @@ class _File:
                 raise TypeError(
                     f"aura.read expects a file path or bytes, got {type(source).__name__}"
                 ) from None
-            if not os.path.exists(path):
-                raise FileNotFoundError(f"no such file: {path!r}")
-            if os.path.isdir(path):
+            try:
+                st = os.stat(path)
+            except (OSError, ValueError):  # what os.path.exists reports as a missing file
+                raise FileNotFoundError(f"no such file: {path!r}") from None
+            if _stat.S_ISDIR(st.st_mode):
                 raise IsADirectoryError(f"{path!r} is a directory, not an Aura file")
-            size = os.path.getsize(path)
+            size = st.st_size
             self.nbytes = int(size)
-            with open(path, "rb") as fh:
-                magic = fh.read(4)
-            if size < 16 or magic != b"AURA":
-                hint = ""
-                low = str(path).lower()
-                if low.endswith((".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json")):
-                    hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)"
-                raise AuraError(f"{path!r} is not an Aura file{hint}" if size else f"{path!r} is empty, not an Aura file")
-            rc = self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc))
+            # the core checks the magic bytes itself; they are read here only to explain a refusal
+            rc = self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc)) \
+                if size >= 16 else -4
             if rc != 0:
+                with open(path, "rb") as fh:
+                    magic = fh.read(4)
+                if size < 16 or magic != b"AURA":
+                    hint = ""
+                    low = str(path).lower()
+                    if low.endswith((".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json")):
+                        hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)"
+                    raise AuraError(f"{path!r} is not an Aura file{hint}" if size
+                                    else f"{path!r} is empty, not an Aura file")
                 with open(path, "rb") as fh:
                     head = fh.read(16)
                     fh.seek(-4, os.SEEK_END)
@@ -2685,11 +2695,23 @@ class _File:
             except ValueError:
                 self.book = None
         self.ts_idx = int(self.sc.ts_slot) if self.sc.ts_slot >= 0 else None
-        try:
-            _check_metadata(self)
-        except BaseException:
-            self.close()
-            raise
+        # the metadata check is a pure function of the metadata and the stored columns: a file whose
+        # header passed it once (the usual case of reading the same file, or files of one layout, again)
+        # is not checked again
+        slots = self.sc.slots
+        mt, mb = self.meta.get(T.META_TYPES), self.meta.get(T.META_BOOK)
+        key = (mt, mb, self.ngroups,
+               tuple((self.names[i], slots[i].phys_kind, slots[i].scale, slots[i].axis) for i in range(self.nslots)))
+        if key not in _METADATA_OK:
+            try:
+                _check_metadata(self)
+            except BaseException:
+                self.close()
+                raise
+            if len(mt or b"") + len(mb or b"") <= 1 << 16:  # keep the remembered headers small
+                if len(_METADATA_OK) >= 256:
+                    _METADATA_OK.clear()
+                _METADATA_OK.add(key)
 
     def close(self) -> None:
         if self.ptr:
@@ -2899,7 +2921,38 @@ class _File:
     # -- dictionary strings -------------------------------------------------------------------------
 
     def str_dict(self, i: int) -> tuple[np.ndarray, np.ndarray]:
-        """(offsets int64[count + 1], bytes uint8) copies of slot i's dictionary."""
+        """(offsets int64[count + 1], bytes uint8) copies of slot i's dictionary, read-only, made once per
+        open file (a scan asks for them on every block)."""
+        cache = self.__dict__.setdefault("_str_dicts", {})
+        got = cache.get(i)
+        if got is None:
+            got = cache[i] = self._str_dict(i)
+            for a in got:
+                a.flags.writeable = False
+        return got
+
+    def dict_objects(self, i: int, binary: bool) -> np.ndarray:
+        """Slot i's strings (bytes when binary) as an object array, then None for null rows; made once
+        per open file."""
+        cache = self.__dict__.setdefault("_dict_objects", {})
+        vals = cache.get((i, binary))
+        if vals is None:
+            offs, data = self.str_dict(i)
+            n_dict = len(offs) - 1
+            vals = np.empty(n_dict + 1, dtype=object)
+            if pa is not None and n_dict:
+                vals[:n_dict] = _dict_arrow(offs, data, binary).to_numpy(zero_copy_only=False)
+            else:
+                raw = data.tobytes()
+                for k in range(n_dict):
+                    piece = raw[int(offs[k]):int(offs[k + 1])]
+                    vals[k] = piece if binary else piece.decode("utf-8", errors="replace")
+            vals[n_dict] = None
+            vals.flags.writeable = False
+            cache[(i, binary)] = vals
+        return vals
+
+    def _str_dict(self, i: int) -> tuple[np.ndarray, np.ndarray]:
         cnt = c_int64()
         offs = POINTER(c_int64)()
         data = POINTER(c_uint8)()
@@ -2939,13 +2992,13 @@ def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, vali
     """Arrow string (or binary) array of n rows whose bytes the core writes: call(offs32, offs64, out)."""
     if total < 0:
         raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
-    data = np.empty(max(total, 1), np.uint8)
+    data = _empty(max(total, 1), np.uint8)
     if total < 2**31 - 1:
-        offs = np.empty(n + 1, np.int32)
+        offs = _empty(n + 1, np.int32)
         rc = call(offs.ctypes.data, None, data.ctypes.data)
         t = pa.binary() if binary else pa.string()
     else:
-        offs = np.empty(n + 1, np.int64)
+        offs = _empty(n + 1, np.int64)
         rc = call(None, offs.ctypes.data, data.ctypes.data)
         t = pa.large_binary() if binary else pa.large_string()
     if rc != total:
@@ -2953,18 +3006,22 @@ def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, vali
     return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(offs), pa.py_buffer(data[:total])])
 
 
-def _int_text(lib: Any, arr: np.ndarray, nb: np.ndarray | None, valid: Any) -> Any:
+def _int_text(lib: Any, arr: np.ndarray, nb: np.ndarray | None, valid: Any, threads: int = 1) -> Any:
     """int64 values as decimal text in an Arrow string array (what a pyarrow cast to string gives)."""
     v = np.ascontiguousarray(arr, dtype=np.int64)
     nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
     np_ = nl.ctypes.data if nl is not None else None
-    total = int(lib.aura_int64_text(v.ctypes.data, np_, len(v), None, None, None))
-    return _text_buffers(lambda o32, o64, out: lib.aura_int64_text(v.ctypes.data, np_, len(v), o32, o64, out),
-                         len(v), total, valid, False)
+    if hasattr(lib, "aura_int64_text_mt"):
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_int64_text_mt(v.ctypes.data, np_, len(v), o32, o64, out, int(threads))
+    else:
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_int64_text(v.ctypes.data, np_, len(v), o32, o64, out)
+    return _text_buffers(call, len(v), int(call(None, None, None)), valid, False)
 
 
 def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb: np.ndarray | None, valid: Any,
-               binary: bool) -> Any:
+               binary: bool, threads: int = 1) -> Any:
     """The dictionary strings of ids as a plain Arrow string (or binary) array."""
     o = np.ascontiguousarray(offs, dtype=np.int64)
     dd = np.ascontiguousarray(data) if len(data) else np.zeros(1, np.uint8)
@@ -2972,10 +3029,15 @@ def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb
     nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
     np_ = nl.ctypes.data if nl is not None else None
     nd = len(o) - 1
-    total = int(lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), None, None, None))
-    return _text_buffers(
-        lambda o32, o64, out: lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix),
-                                                 o32, o64, out), len(ix), total, valid, binary)
+    if hasattr(lib, "aura_dict_text_mt"):
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_dict_text_mt(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), o32, o64,
+                                         out, int(threads))
+    else:
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), o32, o64,
+                                      out)
+    return _text_buffers(call, len(ix), int(call(None, None, None)), valid, binary)
 
 
 def _dict_arrow(offs: np.ndarray, data: np.ndarray, binary: bool) -> Any:
@@ -3019,23 +3081,15 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
             arr = np.array([(int(h) << 64) | (int(l) & 0xFFFFFFFFFFFFFFFF) for l, h in zip(lo, hi)], dtype=object)
             return np.ma.MaskedArray(arr, nb != 0) if has_null else arr
     if kind == AURA_KIND_STR:
-        offs, data = f.str_dict(i)
-        raw = data.tobytes()
         binary = "binary" in T.dict_value_type(lg)
-        n_dict = len(offs) - 1
-        vals = np.empty(n_dict + 1, dtype=object)
-        if pa is not None and n_dict:
-            vals[:n_dict] = _dict_arrow(offs, data, binary).to_numpy(zero_copy_only=False)
-        else:
-            for k in range(n_dict):
-                piece = raw[int(offs[k]):int(offs[k + 1])]
-                vals[k] = piece if binary else piece.decode("utf-8", errors="replace")
-        vals[n_dict] = None
-        ids = arr.astype(np.int64)
-        if has_null:
-            ids = np.where(nb != 0, n_dict, ids)
+        vals = f.dict_objects(i, binary)
+        n_dict = len(vals) - 1
         if n_dict == 0:
-            ids = np.full(len(arr), 0, dtype=np.int64)
+            return vals[np.zeros(len(arr), dtype=np.intp)]
+        # the int32 ids index the strings as they are (widening them first cost a copy and its fresh pages)
+        ids = arr if arr.dtype == np.int32 else arr.astype(np.int64)
+        if has_null:
+            ids = np.where(nb != 0, ids.dtype.type(n_dict), ids)
         return vals[ids]
     if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
         raw = _uuid_format(arr, f.types[f.names[i]]["uuid"])
@@ -3051,7 +3105,7 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
         if pa is None:
             out = arr.astype(str).astype(object)
         elif hasattr(f.lib, "aura_int64_text"):
-            out = _int_text(f.lib, arr, None, None).to_numpy(zero_copy_only=False)
+            out = _int_text(f.lib, arr, None, None, f.threads).to_numpy(zero_copy_only=False)
         else:
             out = pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
     elif f.flag(i, "tmpl"):
@@ -3141,7 +3195,7 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
             da = pa.DictionaryArray.from_arrays(idx, d.cast(target.value_type))
             return da.cast(target) if da.type != target else da
         if hasattr(f.lib, "aura_dict_text"):
-            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary)
+            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary, f.threads)
         else:
             out = d.take(idx)
         target = T.arrow_type(lg)
@@ -3155,7 +3209,7 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
         return pa.array(arr.view(np.bool_), mask=mask)
     if f.flag(i, "int"):
         if hasattr(f.lib, "aura_int64_text"):
-            out = _int_text(f.lib, arr, nb if valid is not None else None, valid)
+            out = _int_text(f.lib, arr, nb if valid is not None else None, valid, f.threads)
         else:
             out = prim(arr, pa.int64()).cast(pa.string())
         return out.cast(T.arrow_type(lg)) if out.type != T.arrow_type(lg) else out
@@ -3196,7 +3250,7 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
     return pa.array(arr, mask=mask)
 
 
-def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> Any:
+def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool, f: _File | None = None) -> Any:
     sm = meta["side_meta"]
     lg = sm["type"]
     b = T.base_type(lg)
@@ -3212,11 +3266,18 @@ def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> A
         words = np.array([sm["bid"], sm["ask"]], dtype=object)
     if as_arrow:
         d = pa.array([sm["bid"], sm["ask"]], type=pa.string())
-        out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
         target = T.arrow_type(lg)
+        if not pa.types.is_dictionary(target) and f is not None and hasattr(f.lib, "aura_dict_text_mt"):
+            # the two words written row by row by the core (in threads), not a dictionary cast
+            raw = [str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")]
+            offs = np.array([0, len(raw[0]), len(raw[0]) + len(raw[1])], np.int64)
+            data = np.frombuffer(raw[0] + raw[1] or b"\0", np.uint8)
+            out = _dict_text(f.lib, offs, data, is_ask.astype(np.int32), None, None, False, f.threads)
+            return _cast_outer(out.cast(target) if out.type != target else out, sm.get("outer"))
+        out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
         out = out.cast(target) if pa.types.is_dictionary(target) else out.cast(pa.string()).cast(target)
         return _cast_outer(out, sm.get("outer"))
-    return words[is_ask.astype(np.int64)]
+    return words.take(is_ask.view(np.uint8) if is_ask.dtype == np.bool_ else is_ask.astype(np.intp))
 
 
 def _unpack_where_values(name: str, raw: Any) -> tuple[bool, list[Any]]:
@@ -3702,6 +3763,29 @@ def _compile_where_unfolded(name: str, raw: Any, scale: int | None = None,
     return _match_unfolded, False
 
 
+_POOL_MIN = 1 << 18  # bytes; smaller arrays come from NumPy, whose allocator reuses them anyway
+
+
+def _empty(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
+    """An uninitialised array for decoded values that the caller keeps.
+
+    Large ones come from pyarrow's memory pool when pyarrow is installed. The pool keeps freed memory
+    for the next allocation, while NumPy's (glibc's) large blocks go back to the kernel, which must then
+    fault in and zero fresh pages on the next read: on a busy Linux box that took 30-60% of the CPU time
+    of a read (most of it kernel time). The array owns its buffer (``.base``) and is writable."""
+    dt = np.dtype(dtype)
+    nbytes = (shape if isinstance(shape, int) else _math.prod(shape)) * dt.itemsize
+    if pa is None or nbytes < _POOL_MIN:
+        return np.empty(shape, dt)
+    return np.frombuffer(pa.allocate_buffer(nbytes), dt).reshape(shape)
+
+
+def _zeros(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
+    a = _empty(shape, dtype)
+    a.fill(0)
+    return a
+
+
 def _alloc_slot_outs(
     f: _File, slots: Iterable[int], p_rows: int, c_rows: int, as_float: bool
 ) -> tuple[Any, dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
@@ -3713,7 +3797,7 @@ def _alloc_slot_outs(
         sl = f.sc.slots[i]
         nrows = p_rows if sl.axis == 0 else c_rows
         if sl.slot_flags & AURA_SF_NULLABLE:
-            nbuf = np.zeros(nrows, dtype=np.uint8)
+            nbuf = _zeros(nrows, np.uint8)
             nullbufs[i] = nbuf
             outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
         kind = int(sl.phys_kind)
@@ -3721,19 +3805,19 @@ def _alloc_slot_outs(
             f64 = _slot_out_f64(f, i, as_float)
             outs[i].out_is_f64 = int(f64)
             if not f64 and kind == AURA_KIND_INT64 and sl.slot_flags & AURA_SF_EXCEPTIONS:
-                words = np.empty((2, nrows), dtype=np.int64)
+                words = _empty((2, nrows), np.int64)
                 outs[i].hi = words[1].ctypes.data_as(c_void_p)
                 bufs[i] = words.T
                 words_map[i] = words
                 outs[i].data = words[0].ctypes.data_as(c_void_p)
                 continue
-            arr = np.empty(nrows, dtype=np.float64 if f64 else np.int64)
+            arr = _empty(nrows, np.float64 if f64 else np.int64)
         elif kind == AURA_KIND_BOOL:
-            arr = np.empty(nrows, dtype=np.bool_)
+            arr = _empty(nrows, np.bool_)
         elif kind == AURA_KIND_BYTES16:
-            arr = np.empty((nrows, 16), dtype=np.uint8)
+            arr = _empty((nrows, 16), np.uint8)
         elif kind == AURA_KIND_STR:
-            arr = np.empty(nrows, dtype=np.int32)
+            arr = _empty(nrows, np.int32)
         else:
             raise AuraError(f"column {f.names[i]!r} has an unknown physical kind {kind}")
         bufs[i] = arr
@@ -3824,6 +3908,7 @@ def read(
         raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
     with _File(source, verify_crc) as f:
         lib = f.lib
+        f.threads = int(threads)
         t_lo, t_hi, b0_val, b1_val, p_rows, c_rows = f.select_time(start, end)
 
         if depth is not None:
@@ -3922,6 +4007,9 @@ def read(
 
         p_mask: np.ndarray | None = None
         c_mask: np.ndarray | None = None
+        flat_bufs: dict[int, np.ndarray] = {}  # message columns already repeated on the level rows
+        flat_nulls: dict[int, np.ndarray] = {}
+        flat_group: np.ndarray | None = None  # group (0 bid, 1 ask) of each level row
         phase1_slots = sorted({idx for idx, _ in axis0_where} | ({f.ts_idx} if (filtering and axis0_where) else set()))
         other_slots = sorted(decode - set(phase1_slots))
 
@@ -3970,7 +4058,7 @@ def read(
                     p_rows, c_rows = kept_p, kept_c
 
                 outs2, bufs2, nullbufs2, words2 = _alloc_slot_outs(f, other_slots, p_rows, c_rows, as_float)
-                group_arrs = [np.zeros(p_rows, dtype=np.int64) for _ in range(f.ngroups)]
+                group_arrs = [_zeros(p_rows, np.int64) for _ in range(f.ngroups)]
                 runs = _contiguous_runs(hit_blocks)
                 if len(runs) == 1:
                     rb0, rb1 = runs[0]
@@ -4029,11 +4117,24 @@ def read(
             if f.ngroups > 0:
                 gp = (POINTER(c_int64) * f.ngroups)()
                 for g in range(f.ngroups):
-                    ga = np.zeros(p_rows, dtype=np.int64)
+                    ga = _zeros(p_rows, np.int64)
                     group_arrs.append(ga)
                     gp[g] = ga.ctypes.data_as(POINTER(c_int64))
 
-            if p_rows > 0:
+            # a flat book read whole: the decoder threads repeat the message columns on the level rows
+            # themselves and record each level row's side, block by block, instead of np.repeat over the
+            # whole file afterwards (a time window repeats only the rows it keeps, below)
+            flat_slots = [i for i in want if f.sc.slots[i].axis == 0] if flat_book else []
+            if flat_book and p_rows > 0 and not filtering and not axis0_where and hasattr(lib, "aura_file_read_flat"):
+                flat_outs, flat_bufs, flat_nulls, _ = _alloc_slot_outs(f, flat_slots, c_rows, c_rows, as_float)
+                need_side = side_where is not None or side_name in req
+                flat_group = _empty(c_rows, np.uint8) if need_side else None
+                _check(lib.aura_file_read_flat(
+                    f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, flat_outs,
+                    flat_group.ctypes.data_as(POINTER(c_uint8)) if flat_group is not None else None, gp,
+                    int(threads), int(verify_crc)
+                ), "read failed")
+            elif p_rows > 0:
                 _check(lib.aura_file_read_blocks(
                     f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, gp, int(threads), int(verify_crc)
                 ), "read failed")
@@ -4127,7 +4228,11 @@ def read(
         is_ask_cached: np.ndarray | None = None
         if flat_book:
             per_row = group_arrs[0] + group_arrs[1]
-            if side_where is not None or (side_name is not None and side_name in req):
+            if flat_group is not None:
+                is_ask_cached = flat_group.view(np.bool_)
+                if c_mask is not None:
+                    is_ask_cached = is_ask_cached[c_mask]
+            elif side_where is not None or (side_name is not None and side_name in req):
                 nb_, na_ = group_arrs[0], group_arrs[1]
                 reps = np.empty(2 * len(nb_), dtype=np.int64)
                 reps[0::2], reps[1::2] = nb_, na_
@@ -4149,19 +4254,25 @@ def read(
             if nm == side_name:
                 assert is_ask_cached is not None
                 ia = is_ask_cached[flat_cm] if flat_cm is not None else is_ask_cached
-                result[nm] = _rebuild_side(f.book, ia, as_arrow)  # type: ignore[arg-type]
+                result[nm] = _rebuild_side(f.book, ia, as_arrow, f)  # type: ignore[arg-type]
                 continue
             i = name_to_idx[nm]
             sl = f.sc.slots[i]
-            arr = bufs[i]
-            nb = nullbufs.get(i)
-            m = p_mask if sl.axis == 0 else c_mask
-            if m is not None:
-                arr = arr[m]
-                nb = nb[m] if nb is not None else None
-            if flat_book and sl.axis == 0:
-                arr = np.repeat(arr, per_row, axis=0)
-                nb = np.repeat(nb, per_row) if nb is not None else None
+            if i in flat_bufs:
+                arr, nb = flat_bufs[i], flat_nulls.get(i)
+                if c_mask is not None:
+                    arr = arr[c_mask]
+                    nb = nb[c_mask] if nb is not None else None
+            else:
+                arr = bufs[i]
+                nb = nullbufs.get(i)
+                m = p_mask if sl.axis == 0 else c_mask
+                if m is not None:
+                    arr = arr[m]
+                    nb = nb[m] if nb is not None else None
+                if flat_book and sl.axis == 0:
+                    arr = np.repeat(arr, per_row, axis=0)
+                    nb = np.repeat(nb, per_row) if nb is not None else None
             if flat_cm is not None:
                 arr = arr[flat_cm]
                 nb = nb[flat_cm] if nb is not None else None
@@ -4245,7 +4356,10 @@ def _c_view(ptr: Any, ct: Any, shape: tuple[int, ...]) -> np.ndarray:
     """A copy of `shape` items of C type `ct` at `ptr`; empty when there are none (the pointer may be NULL)."""
     if shape[0] == 0 or not ptr:
         return np.zeros(shape, dtype=np.dtype(ct))
-    return np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=shape).copy()
+    src = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=shape)
+    out = _empty(shape, src.dtype)  # a scan copies every block: reuse pool memory, not fresh pages
+    np.copyto(out, src)
+    return out
 
 
 def _wide_request(meta: dict[str, Any], columns: Iterable[str] | None) -> tuple[list[str], list[str], list[str]]:
@@ -4292,11 +4406,11 @@ def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | Non
     if not 1 <= k <= 64:
         raise ValueError(f"depth must be between 1 and 64, got {k}")
     px_slot = next((i for i in range(f.nslots) if f.sc.slots[i].pred_op == AURA_OP_LADDER), None)
-    ts_arr = np.zeros(p_rows, dtype=np.int64)
-    ts_nulls = np.zeros(p_rows, dtype=np.uint8)
+    ts_arr = _zeros(p_rows, np.int64)
+    ts_nulls = _zeros(p_rows, np.uint8)
     dt = np.float64 if as_float else np.int64
-    bid_px, bid_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
-    ask_px, ask_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
+    bid_px, bid_qty = _empty((p_rows, k), dt), _empty((p_rows, k), dt)
+    ask_px, ask_qty = _empty((p_rows, k), dt), _empty((p_rows, k), dt)
     if p_rows > 0:
         _check(f.lib.aura_file_read_depth_ex(
             f.ptr, b0, b1, k, int(as_float), ts_arr.ctypes.data_as(POINTER(c_int64)),

@@ -259,6 +259,12 @@ int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32
                         uint8_t *out);
 int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out);
+/* The same with nthreads threads of the decoder pool (0 = automatic, 1 = the calling thread only) */
+int64_t aura_int64_text_mt(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                           uint8_t *out, int32_t nthreads);
+int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                          const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
+                          int32_t nthreads);
 
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
@@ -374,6 +380,20 @@ int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
                           const AuraMask *want_mask, AuraColOut *out_cols,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc);
+
+/* aura_file_read_blocks for a file with groups (an order book) read as one flat table of child rows:
+   besides what aura_file_read_blocks writes into out_cols and out_group_counts (every group required),
+   - every parent slot i of want_mask with flat_cols[i].data (.nulls, .hi) set gets the values of
+     out_cols[i].data (.nulls, .hi) repeated on each child row of their parent row: child-row-length
+     buffers of the element type of out_cols[i] (flat_cols[i].out_is_f64 must equal out_cols[i]'s, and
+     out_cols[i] must have the buffer that is repeated). flat_cols may be NULL; a slot whose flat_cols
+     entry has no buffer is not repeated.
+   - out_group (optional, uint8_t[child rows]) receives the group of each child row: the child rows of a
+     parent row are its group 0 rows, then its group 1 rows, and so on.
+   The repeating runs in the decoder threads, block by block. AURA_ERR_ARGS for a file without groups. */
+int aura_file_read_flat(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
+                        AuraColOut *out_cols, const AuraColOut *flat_cols, uint8_t *out_group,
+                        int64_t **out_group_counts, int32_t nthreads, int verify_crc);
 
 /* Materialized L2 Order Book Top-K View (depth >= 1, e.g. 1=BBO, 10=Top-10):
    Outputs dense arrays of length (M_rows * depth) per parent event in [b0, b1):
