@@ -31,6 +31,7 @@ import json
 import math as _math
 import os
 import re
+import stat as _stat
 import uuid as _uuid
 from ctypes import POINTER, byref, c_int32, c_int64, c_uint8, c_uint32, c_void_p
 from fractions import Fraction as _Fraction
@@ -2622,6 +2623,9 @@ def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
     return f"cannot read {what}: {_ERR_HINTS.get(rc) or rc}"
 
 
+_METADATA_OK: set[Any] = set()  # header metadata (and stored columns) that _check_metadata accepted
+
+
 class _File:
     """An open Aura file plus everything decoded from its header."""
 
@@ -2646,22 +2650,27 @@ class _File:
                 raise TypeError(
                     f"aura.read expects a file path or bytes, got {type(source).__name__}"
                 ) from None
-            if not os.path.exists(path):
-                raise FileNotFoundError(f"no such file: {path!r}")
-            if os.path.isdir(path):
+            try:
+                st = os.stat(path)
+            except (OSError, ValueError):  # what os.path.exists reports as a missing file
+                raise FileNotFoundError(f"no such file: {path!r}") from None
+            if _stat.S_ISDIR(st.st_mode):
                 raise IsADirectoryError(f"{path!r} is a directory, not an Aura file")
-            size = os.path.getsize(path)
+            size = st.st_size
             self.nbytes = int(size)
-            with open(path, "rb") as fh:
-                magic = fh.read(4)
-            if size < 16 or magic != b"AURA":
-                hint = ""
-                low = str(path).lower()
-                if low.endswith((".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json")):
-                    hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)"
-                raise AuraError(f"{path!r} is not an Aura file{hint}" if size else f"{path!r} is empty, not an Aura file")
-            rc = self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc))
+            # the core checks the magic bytes itself; they are read here only to explain a refusal
+            rc = self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc)) \
+                if size >= 16 else -4
             if rc != 0:
+                with open(path, "rb") as fh:
+                    magic = fh.read(4)
+                if size < 16 or magic != b"AURA":
+                    hint = ""
+                    low = str(path).lower()
+                    if low.endswith((".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json")):
+                        hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)"
+                    raise AuraError(f"{path!r} is not an Aura file{hint}" if size
+                                    else f"{path!r} is empty, not an Aura file")
                 with open(path, "rb") as fh:
                     head = fh.read(16)
                     fh.seek(-4, os.SEEK_END)
@@ -2685,11 +2694,23 @@ class _File:
             except ValueError:
                 self.book = None
         self.ts_idx = int(self.sc.ts_slot) if self.sc.ts_slot >= 0 else None
-        try:
-            _check_metadata(self)
-        except BaseException:
-            self.close()
-            raise
+        # the metadata check is a pure function of the metadata and the stored columns: a file whose
+        # header passed it once (the usual case of reading the same file, or files of one layout, again)
+        # is not checked again
+        slots = self.sc.slots
+        mt, mb = self.meta.get(T.META_TYPES), self.meta.get(T.META_BOOK)
+        key = (mt, mb, self.ngroups,
+               tuple((self.names[i], slots[i].phys_kind, slots[i].scale, slots[i].axis) for i in range(self.nslots)))
+        if key not in _METADATA_OK:
+            try:
+                _check_metadata(self)
+            except BaseException:
+                self.close()
+                raise
+            if len(mt or b"") + len(mb or b"") <= 1 << 16:  # keep the remembered headers small
+                if len(_METADATA_OK) >= 256:
+                    _METADATA_OK.clear()
+                _METADATA_OK.add(key)
 
     def close(self) -> None:
         if self.ptr:

@@ -190,3 +190,17 @@ def test_damaged_type_and_book_metadata_is_reported_as_damage():
                lambda d: {**d, "order": 5}):
         with pytest.raises(aura.AuraError, match="damaged"):
             aura.read(_rewrite_meta(book, "aura:book", fn))
+
+
+def test_damaged_metadata_is_refused_after_a_good_file_of_the_same_columns():
+    # an accepted header is remembered (it is not checked again); a damaged one never is
+    t = pa.table({"id": [str(10_000 + i) for i in range(300)], "f": [0.25 * i for i in range(300)]})
+    good = aura.write_bytes(t)
+    bad = _rewrite_meta(good, "aura:types", lambda d: {**d, "columns": [
+        {**c, "type": "timestamp[zz]"} if c["name"] == "f" else c for c in d["columns"]]})
+    for _ in range(2):
+        assert aura.read(good, as_arrow=True).equals(t)
+        with pytest.raises(aura.AuraError, match="damaged"):
+            aura.read(bad)
+        with pytest.raises(aura.AuraError, match="damaged"):
+            aura.info(bad)

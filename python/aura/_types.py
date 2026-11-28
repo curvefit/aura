@@ -9,6 +9,7 @@ recorded in the file metadata (key ``aura:types``) as an Arrow-style type string
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from dataclasses import dataclass
@@ -55,6 +56,19 @@ _RE_DECIMAL = re.compile(r"^decimal(32|64|128|256)?\((\d+),\s*(-?\d+)\)$")
 _RE_DICT = re.compile(r"^dictionary<values=(.+), indices=([a-z0-9]+), ordered=([01])>$")
 
 
+def _memo(fn: Any) -> Any:
+    """Cache a pure function of a type string: reads parse the same few strings for every column of
+    every call (a measurable share of the latency of small reads)."""
+    cached = functools.lru_cache(maxsize=4096)(fn)
+
+    @functools.wraps(fn)
+    def call(logical: Any) -> Any:
+        return cached(logical) if type(logical) is str else fn(logical)
+
+    return call
+
+
+@_memo
 def base_type(logical: str) -> str:
     """`timestamp[ns, tz=UTC]` -> `timestamp`, `decimal128(18, 4)` -> `decimal`, `int32` -> `int32`."""
     if logical.startswith("decimal"):
@@ -65,6 +79,7 @@ def base_type(logical: str) -> str:
     return m.group(1) if m else logical
 
 
+@_memo
 def time_unit(logical: str) -> str | None:
     """Unit of a timestamp / duration / time type string, else None."""
     m = _RE_PARAM.match(logical)
@@ -73,6 +88,7 @@ def time_unit(logical: str) -> str | None:
     return m.group(2).split(",")[0].strip()
 
 
+@_memo
 def decimal_params(logical: str) -> tuple[int, int, int]:
     """(bit width, precision, scale) of a decimal type string."""
     m = _RE_DECIMAL.match(logical)
@@ -81,11 +97,13 @@ def decimal_params(logical: str) -> tuple[int, int, int]:
     return int(m.group(1) or 128), int(m.group(2)), int(m.group(3))
 
 
+@_memo
 def dict_value_type(logical: str) -> str:
     m = _RE_DICT.match(logical)
     return m.group(1) if m else logical
 
 
+@_memo
 def numpy_dtype(logical: str) -> np.dtype | None:
     """NumPy dtype a column of this logical type is returned as (None = object array)."""
     b = base_type(logical)
@@ -114,6 +132,7 @@ def numpy_dtype(logical: str) -> np.dtype | None:
     return None
 
 
+@_memo
 def arrow_type(logical: str) -> Any:
     """pyarrow DataType for a logical type string."""
     simple = {
@@ -156,6 +175,7 @@ def arrow_type(logical: str) -> Any:
     raise ValueError(f"unknown Aura logical type {logical!r}")
 
 
+@_memo
 def outer_type(s: str) -> Any:
     """Arrow type for an `outer` type string."""
     if s == "uuid":
