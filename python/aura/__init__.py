@@ -384,17 +384,21 @@ def _u8_ptr(a: np.ndarray | None) -> Any:
     return a.ctypes.data_as(c_void_p) if a is not None else None
 
 
+_QNAN_BY_WIDTH = {8: (np.uint64, 0x7FF8000000000000), 4: (np.uint32, 0x7FC00000), 2: (np.uint16, 0x7E00)}
+
+
 def _float_nan_mask(arr: np.ndarray, nulls: np.ndarray | None) -> tuple[np.ndarray | None, bool]:
     """(mask of NaNs on non-null rows or None, True when every such NaN is the canonical quiet NaN)."""
+    qnan = _QNAN_BY_WIDTH.get(arr.dtype.itemsize) if arr.dtype.kind == "f" else None
+    if qnan is None:
+        raise AuraTypeError(f"cannot store {arr.dtype} values; only float16, float32 and float64 are supported")
     nan = np.isnan(arr)
     if nulls is not None:
         nan &= ~nulls
     if not nan.any():
         return None, True
-    if arr.dtype == np.float64:
-        canon = bool((arr.view(np.uint64)[nan] == np.uint64(0x7FF8000000000000)).all())
-    else:
-        canon = bool((arr.view(np.uint32)[nan] == np.uint32(0x7FC00000)).all())
+    bits, canonical = qnan
+    canon = bool((arr.view(bits)[nan] == bits(canonical)).all())
     return nan, canon
 
 

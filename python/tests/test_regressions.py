@@ -7,9 +7,10 @@ import uuid
 
 import numpy as np
 import pyarrow as pa
+import pytest
 
 import aura
-from conftest import assert_tables_identical
+from conftest import assert_arrays_identical, assert_tables_identical
 
 D = decimal.Decimal
 
@@ -104,3 +105,25 @@ def test_where_nan_on_wide_book_levels_matches_missing_levels_whatever_as_float(
                             ({"bid_1_price": None}, [])):
             assert aura.read(raw, where=where, as_float=as_float)["ts"].tolist() == want, (where, as_float)
             assert _rows(list(aura.scan(raw, where=where, as_float=as_float))) == want, (where, as_float)
+
+
+# ------------------------------------------------------------------ #20: float16 NaN under an explicit schema
+
+@pytest.mark.parametrize("n", [3, 4])
+@pytest.mark.parametrize("spec", ["float(2)", "price(2)", "float(2)?"])
+def test_float16_with_nan_in_a_declared_decimal_column(n, spec):
+    x = np.array([1.25, np.nan, 2.5, -0.5][:n], np.float16)
+    raw = aura.write_bytes({"x": x}, schema=aura.Schema({"x": spec}))
+    assert_arrays_identical(aura.read(raw)["x"], x, spec)
+    assert aura.read(raw, as_arrow=True)["x"].type == pa.float16()
+
+
+def test_float16_nan_payload_and_unknown_float_widths_are_refused():
+    x = np.array([1.25, np.nan, 2.5], np.float16)
+    x.view(np.uint16)[1] = 0x7E01  # a NaN with a payload: a decimal column keeps only the canonical NaN
+    with pytest.raises(aura.AuraTypeError, match="payload"):
+        aura.write_bytes({"x": x}, schema=aura.Schema({"x": "float(2)"}))
+    assert_arrays_identical(aura.read(aura.write_bytes({"x": x}, schema=aura.Schema({"x": "float"})))["x"], x)
+    if np.dtype(np.longdouble).itemsize not in (2, 4, 8):
+        with pytest.raises(aura.AuraTypeError, match="longdouble|float128|float96"):
+            aura._float_nan_mask(np.zeros(2, np.longdouble), None)
