@@ -337,6 +337,27 @@ def test_batches_with_bad_group_counts_or_undeclared_nulls_are_refused():
     assert rc == 0  # an all-clear mask is fine
 
 
+def test_book_prices_and_quantities_given_as_doubles_must_be_finite():
+    """A price-keyed book refuses a bad price or quantity in the batch that holds it, doubles included: a NaN
+    or infinity (and a negative or NaN quantity) is AURA_ERR_ARGS from write_batch, not a failure at finish."""
+    S = lambda: schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, scale=2, op=LADDER),  # noqa: E731
+                        dict(name="qty", kind=0, axis=1, scale=4, op=STATE, ra=1)],
+                       num_groups=2, key_mode=C.AURA_KEY_GROUP_PRICE)
+    gcs = [np.array([1, 1], np.int64), np.array([1, 0], np.int64)]
+    good_px, good_qty = [100.25, 100.5, 100.0], [1.5, 0.0, 2.0]
+    nan, inf = float("nan"), float("inf")
+    for px, qty in [([nan, 100.5, 100.0], good_qty), ([100.25, inf, 100.0], good_qty), ([100.25, 100.5, -inf], good_qty),
+                    (good_px, [nan, 0.0, 2.0]), (good_px, [1.5, inf, 2.0]), (good_px, [1.5, 0.0, -2.0])]:
+        cols = [i64([1, 2]), (np.array(px, np.float64), None, True), (np.array(qty, np.float64), None, True)]
+        rc, data, _ = write(S(), [(2, 3, gcs, cols)])
+        assert rc == ERR_ARGS and data is None, (px, qty)
+    cols = [i64([1, 2]), (np.array(good_px, np.float64), None, True), (np.array(good_qty, np.float64), None, True)]
+    rc, data, _ = write(S(), [(2, 3, gcs, cols)])
+    assert rc == 0
+    vals, _ = read_i64(data, {1: 3, 2: 3}, with_gc=2)
+    assert vals[1].tolist() == [10025, 10050, 10000] and vals[2].tolist() == [15000, 0, 20000]
+
+
 def test_depth_view_needs_an_order_book_and_plain_columns_report_no_nulls():
     S = schema([dict(name="ts", kind=0), dict(name="q", kind=0, axis=1)], num_groups=2)
     rc, data, _ = write(S, [(3, 6, [np.ones(3, np.int64)] * 2, [i64(np.arange(3)), i64(np.arange(6))])])

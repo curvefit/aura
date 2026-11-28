@@ -7129,9 +7129,11 @@ int aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_ro
                 if (sl->pred_op == AURA_OP_STATE) seen_state = 1;
                 if (!is_px && !is_qty) continue;
                 if (cols[i].input_is_f64) {
+                    /* a double that is not finite never becomes a price or quantity (it fails at coding, maybe
+                       only at finish): refuse it here, with this batch */
                     const double *v = (const double *)cols[i].data;
-                    if (is_qty)
-                        for (int64_t r = 0; r < child_rows; r++) if (v[r] < 0) return AURA_ERR_ARGS;
+                    for (int64_t r = 0; r < child_rows; r++)
+                        if (!isfinite(v[r]) || (is_qty && v[r] < 0)) return AURA_ERR_ARGS;
                 } else {
                     const int64_t *v = (const int64_t *)cols[i].data;
                     for (int64_t r = 0; r < child_rows; r++)
