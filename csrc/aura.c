@@ -2,9 +2,13 @@
    - Two-axis relational model (Parent + optional Child groups)
    - Causal Column DAG (256-bit deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
-   - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL intrinsics)
+   - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL or AArch64 NEON
+     intrinsics)
 */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* sysconf(_SC_NPROCESSORS_ONLN) is outside POSIX */
+#endif
 
 #include "aura.h"
 
@@ -20,14 +24,38 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* SIMD kernels are chosen at compile time. On x86-64, -mavx2 (with -mbmi2 -mpopcnt -mpclmul) selects the AVX2
+   kernels. On little-endian AArch64, NEON is part of the base architecture and always used; the CRC32 and
+   PMULL instructions are optional extensions, used when the compiler targets them (__ARM_FEATURE_CRC32,
+   __ARM_FEATURE_AES, both on by default for Apple Silicon) or, on Linux, when the CPU reports them. Defining
+   AURA_NO_SIMD (the build scripts then also leave out the x86 -m flags) builds the portable C code only; every
+   SIMD kernel must give exactly its result. */
 #if defined(__x86_64__) || defined(_M_X64)
 /* Every x86 intrinsic family used below (AVX2, BMI2, PCLMUL, SSE4.1) needs the header, and each can be on
    without AVX2 (e.g. -march=x86-64-v3 -mno-avx2 keeps BMI2). */
 #if defined(__AVX2__) || defined(__BMI2__) || defined(__PCLMUL__) || defined(__SSE4_1__)
 #include <immintrin.h>
 #endif
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(AURA_NO_SIMD)
 #define AURA_HAS_AVX2 1
+#endif
+#elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && !defined(AURA_NO_SIMD)
+#include <arm_neon.h>
+#define AURA_HAS_NEON 1
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#define AURA_HAS_ARM_CRC32 1
+#endif
+#if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+#define AURA_HAS_ARM_PMULL 1
+#endif
+/* Linux targets without those extensions (the default) still use them when the CPU reports them
+   (getauxval), from functions compiled for them; needs gcc >= 10 or clang >= 18 */
+#if defined(__linux__) && (!defined(AURA_HAS_ARM_CRC32) || !defined(AURA_HAS_ARM_PMULL)) && \
+    ((defined(__clang__) && __clang_major__ >= 18) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10))
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#define AURA_ARM_HWCAP 1
 #endif
 #endif
 
@@ -115,6 +143,10 @@ static inline int f64_to_ticks(double d, double p10, int64_t *out) {
     double rn = _mm_cvtsd_f64(_mm_round_sd(_mm_setzero_pd(), _mm_set_sd(r),
                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     if (__builtin_expect(fabs(r - rn) != 0.5, 1)) { *out = (int64_t)rn; return 1; }
+#endif
+#ifdef AURA_HAS_NEON
+    *out = vcvtad_s64_f64(r); /* FCVTAS: to nearest, ties away from zero, i.e. llround (|r| <= 2^53 here) */
+    return 1;
 #endif
     *out = (int64_t)llround(r);
     return 1;
@@ -393,7 +425,34 @@ static inline uint64_t rb_bits(const uint8_t *rb, int64_t bit_pos, int nb) {
 static uint32_t g_crc_tab[8][256];
 static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
 
+/* Whether the CRC32 and PMULL kernels run: fixed at compile time, or read from the CPU (AURA_ARM_HWCAP) */
+#if defined(AURA_HAS_ARM_CRC32)
+#define AURA_CRC_FN
+#define AURA_CRC_ON 1
+#elif defined(AURA_ARM_HWCAP)
+#define AURA_CRC_FN __attribute__((target("+crc")))
+#define AURA_CRC_ON g_arm_crc32
+static int g_arm_crc32;
+#endif
+#if defined(AURA_HAS_ARM_PMULL)
+#define AURA_PMULL_FN
+#define AURA_PMULL_ON 1
+#elif defined(AURA_ARM_HWCAP)
+#define AURA_PMULL_FN __attribute__((target("+crypto")))
+#define AURA_PMULL_ON g_arm_pmull
+static int g_arm_pmull;
+#endif
+
 static void crc_init(void) {
+#if defined(AURA_ARM_HWCAP)
+    unsigned long hw = getauxval(AT_HWCAP); /* HWCAP_PMULL (1 << 4), HWCAP_CRC32 (1 << 7) */
+#if !defined(AURA_HAS_ARM_CRC32)
+    g_arm_crc32 = (hw >> 7) & 1;
+#endif
+#if !defined(AURA_HAS_ARM_PMULL)
+    g_arm_pmull = (hw >> 4) & 1;
+#endif
+#endif
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
@@ -458,6 +517,67 @@ static uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
 }
 #endif
 
+#if defined(AURA_PMULL_ON)
+/* crc_fold with PMULL: the same constants and steps, _mm_clmulepi64_si128(a, b, imm) taking the low or high
+   64 bits of a (imm bit 0) and of b (imm bit 4) */
+AURA_PMULL_FN static inline uint64x2_t pmull_sel(uint64x2_t a, int ah, uint64x2_t b, int bh) {
+    poly64_t x = (poly64_t)(ah ? vgetq_lane_u64(a, 1) : vgetq_lane_u64(a, 0));
+    poly64_t y = (poly64_t)(bh ? vgetq_lane_u64(b, 1) : vgetq_lane_u64(b, 0));
+    return vreinterpretq_u64_p128(vmull_p64(x, y));
+}
+AURA_PMULL_FN static inline uint64x2_t ld128(const uint8_t *p) { return vreinterpretq_u64_u8(vld1q_u8(p)); }
+AURA_PMULL_FN static inline uint64x2_t shr_bytes(uint64x2_t x, int n) { /* _mm_srli_si128 for n = 4, 8 */
+    uint8x16_t z = vdupq_n_u8(0), v = vreinterpretq_u8_u64(x);
+    return vreinterpretq_u64_u8(n == 8 ? vextq_u8(v, z, 8) : vextq_u8(v, z, 4));
+}
+AURA_PMULL_FN static uint32_t crc_fold_neon(uint32_t c, const uint8_t *p, int64_t n) {
+    static const uint64_t K[10] = {0x0154442bd4ULL, 0x01c6e41596ULL, 0x01751997d0ULL, 0x00ccaa009eULL,
+                                   0x0163cd6124ULL, 0, 0x01db710641ULL, 0x01f7011641ULL,
+                                   0xffffffffULL, 0xffffffffULL};
+    const uint64x2_t k1k2 = vld1q_u64(K), k3k4 = vld1q_u64(K + 2), k5 = vld1q_u64(K + 4);
+    const uint64x2_t poly = vld1q_u64(K + 6), m32 = vld1q_u64(K + 8);
+    uint64x2_t x1 = ld128(p), x2 = ld128(p + 16), x3 = ld128(p + 32), x4 = ld128(p + 48), x5;
+    x1 = veorq_u64(x1, vsetq_lane_u64((uint64_t)c, vdupq_n_u64(0), 0));
+    p += 64; n -= 64;
+    for (; n >= 64; p += 64, n -= 64) {
+        uint64x2_t x6, x7, x8;
+        x5 = pmull_sel(x1, 0, k1k2, 0); x6 = pmull_sel(x2, 0, k1k2, 0);
+        x7 = pmull_sel(x3, 0, k1k2, 0); x8 = pmull_sel(x4, 0, k1k2, 0);
+        x1 = pmull_sel(x1, 1, k1k2, 1); x2 = pmull_sel(x2, 1, k1k2, 1);
+        x3 = pmull_sel(x3, 1, k1k2, 1); x4 = pmull_sel(x4, 1, k1k2, 1);
+        x1 = veorq_u64(veorq_u64(x1, x5), ld128(p));
+        x2 = veorq_u64(veorq_u64(x2, x6), ld128(p + 16));
+        x3 = veorq_u64(veorq_u64(x3, x7), ld128(p + 32));
+        x4 = veorq_u64(veorq_u64(x4, x8), ld128(p + 48));
+    }
+    x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1); x1 = veorq_u64(veorq_u64(x1, x2), x5);
+    x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1); x1 = veorq_u64(veorq_u64(x1, x3), x5);
+    x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1); x1 = veorq_u64(veorq_u64(x1, x4), x5);
+    for (; n >= 16; p += 16, n -= 16) {
+        x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1);
+        x1 = veorq_u64(veorq_u64(x1, ld128(p)), x5);
+    }
+    x2 = pmull_sel(x1, 0, k3k4, 1);
+    x1 = veorq_u64(shr_bytes(x1, 8), x2);
+    x2 = shr_bytes(x1, 4);
+    x1 = veorq_u64(pmull_sel(vandq_u64(x1, m32), 0, k5, 0), x2);
+    x2 = pmull_sel(vandq_u64(x1, m32), 0, poly, 1);
+    x2 = pmull_sel(vandq_u64(x2, m32), 0, poly, 0);
+    x1 = veorq_u64(x1, x2);
+    return vgetq_lane_u32(vreinterpretq_u32_u64(x1), 1);
+}
+#endif
+
+#if defined(AURA_CRC_ON)
+/* The ARMv8 CRC32 instructions compute this very CRC (reflected 0xEDB88320, no inversion inside) */
+AURA_CRC_FN static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
+    for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); c = __crc32d(c, v); }
+    if (n >= 4) { uint32_t v; memcpy(&v, p, 4); c = __crc32w(c, v); p += 4; n -= 4; }
+    while (n-- > 0) c = __crc32b(c, *p++);
+    return c;
+}
+#endif
+
 uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
     pthread_once(&g_crc_once, crc_init);
     uint32_t c = ~seed;
@@ -469,7 +589,40 @@ uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
         n -= k;
     }
 #endif
+#if defined(AURA_PMULL_ON)
+    if (n >= 64 && AURA_PMULL_ON) {
+        int64_t k = n & ~(int64_t)15;
+        c = crc_fold_neon(c, p, k);
+        p += k;
+        n -= k;
+    }
+#endif
+#if defined(AURA_CRC_ON)
+    if (AURA_CRC_ON) {
+        c = crc_arm(c, p, n);
+        n = 0;
+    }
+#endif
     return ~crc_tables(c, p, n);
+}
+
+const char *aura_simd(void) {
+#if defined(AURA_HAS_AVX2)
+    return "avx2";
+#elif defined(AURA_HAS_NEON)
+    pthread_once(&g_crc_once, crc_init); /* reads the CPU's CRC32 / PMULL support where that is not fixed */
+    static const char *const names[4] = {"neon", "neon+crc32", "neon+pmull", "neon+crc32+pmull"};
+    int crc = 0, pmull = 0;
+#if defined(AURA_CRC_ON)
+    crc = AURA_CRC_ON;
+#endif
+#if defined(AURA_PMULL_ON)
+    pmull = AURA_PMULL_ON;
+#endif
+    return names[(crc ? 1 : 0) | (pmull ? 2 : 0)];
+#else
+    return "none";
+#endif
 }
 
 /* =========================================================================
@@ -790,6 +943,171 @@ out:
     return rc;
 }
 
+#ifdef AURA_HAS_NEON
+/* NEON 32-way rANS decoding, the counterpart of the AVX2 paths in dec_rans_shuf32_body: the 32 states live in
+   8 vectors of 4 lanes; states 8v..8v+7 (vectors 2v and 2v+1) share word stream v, and consume its 16-bit words
+   in lane order, exactly as the scalar loop does. */
+static uint8_t g_neon_rn_idx[16][16]; /* lane mask m -> TBL byte indices that spread the next words to its lanes */
+static uint8_t g_neon_rn_len[16];     /* lane mask m -> bytes consumed (2 per renormalizing lane) */
+static pthread_once_t g_neon_rn_once = PTHREAD_ONCE_INIT;
+static void neon_rn_init(void) {
+    for (int m = 0; m < 16; m++) {
+        int w = 0;
+        for (int j = 0; j < 4; j++) {
+            int on = (m >> j) & 1;
+            g_neon_rn_idx[m][4 * j + 0] = on ? (uint8_t)(2 * w) : 0x80; /* TBL gives 0 for indices >= 16 */
+            g_neon_rn_idx[m][4 * j + 1] = on ? (uint8_t)(2 * w + 1) : 0x80;
+            g_neon_rn_idx[m][4 * j + 2] = 0x80;
+            g_neon_rn_idx[m][4 * j + 3] = 0x80;
+            w += on;
+        }
+        g_neon_rn_len[m] = (uint8_t)(2 * w);
+    }
+}
+
+/* Renormalize 4 states: every lane below 2^16 takes the next little-endian 16-bit word of the stream. */
+static inline int neon_renorm4(uint32x4_t *xv, const uint8_t **pp, const uint8_t *pend) {
+    static const uint32_t lane_bit[4] = {1, 2, 4, 8};
+    uint32x4_t x = *xv;
+    uint32x4_t lt = vcltq_u32(x, vdupq_n_u32(1u << 16));
+    unsigned m = vaddvq_u32(vandq_u32(lt, vld1q_u32(lane_bit)));
+    const uint8_t *p = *pp;
+    uint8x16_t raw;
+    if (__builtin_expect(pend - p >= 8, 1)) {
+        raw = vcombine_u8(vld1_u8(p), vdup_n_u8(0));
+    } else {
+        if (!m) return 0;
+        if (pend - p < g_neon_rn_len[m]) return -1;
+        uint8_t tmp[16] = {0};
+        memcpy(tmp, p, (size_t)(pend - p));
+        raw = vld1q_u8(tmp);
+    }
+    uint32x4_t wd = vreinterpretq_u32_u8(vqtbl1q_u8(raw, vld1q_u8(g_neon_rn_idx[m])));
+    int32x4_t sh = vandq_s32(vreinterpretq_s32_u32(lt), vdupq_n_s32(16));
+    *xv = vorrq_u32(vshlq_u32(x, sh), wd);
+    *pp = p + g_neon_rn_len[m];
+    return 0;
+}
+
+/* 16-bit table lookup: lane value s (0..15) -> tab[s], tab given as 32 bytes in two registers */
+static inline uint16x8_t neon_lookup16(uint8x16x2_t tab, uint16x8_t s) {
+    uint16x8_t idx = vmlaq_n_u16(vdupq_n_u16(0x0100), s, 0x0202); /* bytes 2s, 2s + 1 */
+    return vreinterpretq_u16_u8(vqtbl2q_u8(tab, vreinterpretq_u8_u16(idx)));
+}
+
+static inline uint8x16x2_t neon_tab16(const uint16_t *t) {
+    uint8x16x2_t r;
+    r.val[0] = vreinterpretq_u8_u16(vld1q_u16(t));
+    r.val[1] = vreinterpretq_u8_u16(vld1q_u16(t + 8));
+    return r;
+}
+
+/* Small alphabets without a gather (tl <= 12, so slots, frequencies and cumulative counts fit 16 bits):
+   - S == 2, nct <= 8: symbol 1 iff slot >= F[c][0];
+   - nct == 1, S <= 16: symbol = number of k in 1..S-1 with slot >= C[k];
+   - nct <= 4, S <= 4: the same per context, C[c][k] looked up by the row's context c. */
+static int dec_rans_neon_small(int tl, const uint32_t *F, const uint32_t *C, int S, const uint8_t *ctx, int nct,
+                               int64_t n2, uint32_t *X, const uint8_t **p, const uint8_t *const *pend,
+                               uint16_t *sym) {
+    pthread_once(&g_neon_rn_once, neon_rn_init);
+    const int binary = (S == 2 && nct <= 8), single = !binary && nct == 1;
+    uint16_t f0_t[16] = {0}, fq_t[16] = {0}, cum_t[16] = {0}, th_t[3][16];
+    uint16x8_t thr[15];
+    memset(th_t, 0xFF, sizeof th_t); /* never reached by a slot (< 2^12) */
+    if (binary) {
+        for (int c = 0; c < nct; c++) f0_t[c] = (uint16_t)F[2 * c];
+    } else if (single) {
+        for (int s = 0; s < S; s++) { fq_t[s] = (uint16_t)F[s]; cum_t[s] = (uint16_t)C[s]; }
+        for (int k = 1; k < S; k++) thr[k - 1] = vdupq_n_u16((uint16_t)C[k]);
+    } else {
+        for (int c = 0; c < nct; c++)
+            for (int s = 0; s < S; s++) {
+                fq_t[4 * c + s] = (uint16_t)F[c * S + s];
+                cum_t[4 * c + s] = (uint16_t)C[c * S + s];
+                if (s > 0) th_t[s - 1][c] = (uint16_t)C[c * S + s];
+            }
+    }
+    const uint8x16x2_t f0_tab = neon_tab16(f0_t), fq_tab = neon_tab16(fq_t), cum_tab = neon_tab16(cum_t);
+    const uint8x16x2_t th_tab0 = neon_tab16(th_t[0]), th_tab1 = neon_tab16(th_t[1]), th_tab2 = neon_tab16(th_t[2]);
+    const uint32x4_t mk = vdupq_n_u32((1u << tl) - 1);
+    const int32x4_t shr = vdupq_n_s32(-tl);
+    const uint16x8_t tot = vdupq_n_u16((uint16_t)(1u << tl)), one = vdupq_n_u16(1);
+
+    uint32x4_t V[8];
+    for (int q = 0; q < 8; q++) V[q] = vld1q_u32(X + 4 * q);
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        for (int v = 0; v < 4; v++) {
+            const int64_t row = s + 8 * v;
+            uint16x8_t slot = vcombine_u16(vmovn_u32(vandq_u32(V[2 * v], mk)), vmovn_u32(vandq_u32(V[2 * v + 1], mk)));
+            uint16x8_t cv = ctx ? vmovl_u8(vld1_u8(ctx + row)) : vdupq_n_u16(0);
+            uint16x8_t sy, fq, cum;
+            if (binary) {
+                uint16x8_t f0 = neon_lookup16(f0_tab, cv);
+                uint16x8_t is0 = vcgtq_u16(f0, slot);
+                sy  = vbicq_u16(one, is0);
+                fq  = vbslq_u16(is0, f0, vsubq_u16(tot, f0));
+                cum = vbicq_u16(f0, is0);
+            } else {
+                uint16x8_t e;
+                if (single) {
+                    sy = vdupq_n_u16(0);
+                    for (int k = 0; k + 1 < S; k++) sy = vsubq_u16(sy, vcgeq_u16(slot, thr[k]));
+                    e = sy;
+                } else {
+                    sy = vsubq_u16(vdupq_n_u16(0), vcgeq_u16(slot, neon_lookup16(th_tab0, cv)));
+                    sy = vsubq_u16(sy, vcgeq_u16(slot, neon_lookup16(th_tab1, cv)));
+                    sy = vsubq_u16(sy, vcgeq_u16(slot, neon_lookup16(th_tab2, cv)));
+                    e = vaddq_u16(vshlq_n_u16(cv, 2), sy);
+                }
+                fq  = neon_lookup16(fq_tab, e);
+                cum = neon_lookup16(cum_tab, e);
+            }
+            vst1q_u16(sym + row, sy);
+            uint16x8_t rem = vsubq_u16(slot, cum);
+            V[2 * v]     = vmlaq_u32(vmovl_u16(vget_low_u16(rem)), vmovl_u16(vget_low_u16(fq)), vshlq_u32(V[2 * v], shr));
+            V[2 * v + 1] = vmlaq_u32(vmovl_high_u16(rem), vmovl_high_u16(fq), vshlq_u32(V[2 * v + 1], shr));
+            if (neon_renorm4(&V[2 * v], &p[v], pend[v]) < 0 || neon_renorm4(&V[2 * v + 1], &p[v], pend[v]) < 0)
+                return -1;
+        }
+    }
+    for (int q = 0; q < 8; q++) vst1q_u32(X + 4 * q, V[q]);
+    return 0;
+}
+
+/* Any alphabet: T[(c << tl) | slot] = symbol << 24 | (frequency - 1) << tl | (slot - cumulative), as built by
+   dec_rans_shuf32_body; NEON has no gather, so the four lookups of a vector are scalar loads. */
+static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
+                               const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    pthread_once(&g_neon_rn_once, neon_rn_init);
+    const uint32x4_t mk = vdupq_n_u32((1u << tl) - 1), one = vdupq_n_u32(1);
+    const int32x4_t shr = vdupq_n_s32(-tl), shl = vdupq_n_s32(tl);
+    uint32x4_t V[8];
+    for (int q = 0; q < 8; q++) V[q] = vld1q_u32(X + 4 * q);
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        for (int v = 0; v < 4; v++) {
+            const int64_t row = s + 8 * v;
+            uint16x8_t cv = ctx ? vmovl_u8(vld1_u8(ctx + row)) : vdupq_n_u16(0);
+            for (int h = 0; h < 2; h++) {
+                uint32x4_t x = V[2 * v + h];
+                uint32x4_t c32 = h ? vmovl_high_u16(cv) : vmovl_u16(vget_low_u16(cv));
+                uint32x4_t iv = vorrq_u32(vandq_u32(x, mk), vshlq_u32(c32, shl));
+                uint32x4_t e = vdupq_n_u32(T[vgetq_lane_u32(iv, 0)]);
+                e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 1)], e, 1);
+                e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 2)], e, 2);
+                e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 3)], e, 3);
+                uint32x4_t fq = vaddq_u32(vandq_u32(vshlq_u32(e, shr), mk), one);
+                x = vmlaq_u32(vandq_u32(e, mk), fq, vshlq_u32(x, shr));
+                vst1_u16(sym + row + 4 * h, vmovn_u32(vshrq_n_u32(e, 24)));
+                if (neon_renorm4(&x, &p[v], pend[v]) < 0) return -1;
+                V[2 * v + h] = x;
+            }
+        }
+    }
+    for (int q = 0; q < 8; q++) vst1q_u32(X + 4 * q, V[q]);
+    return 0;
+}
+#endif
+
 /* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
    Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
 static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
@@ -1016,6 +1334,10 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         return 0;
     }
 #endif
+#ifdef AURA_HAS_NEON
+    if ((S == 2 && nct <= 8) || (tl <= 14 && ((nct == 1 && S <= 16) || (nct <= 4 && S <= 4))))
+        return dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+#endif
 
     /* General gather-free L1 table path (stack-allocated when <= 32 KB for 100% L1D residency & zero malloc!) */
     size_t t_entries = (size_t)nct << tl;
@@ -1074,6 +1396,9 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         }
     }
     for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+#elif defined(AURA_HAS_NEON)
+    (void)mask;
+    if (dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym) < 0) { if (T != T_stk) free(T); return -1; }
 #else
     for (int64_t s = 0; s < n2; s += IL_W) {
         for (int v = 0; v < 4; v++) {
@@ -1136,6 +1461,20 @@ static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t
                     _mm256_or_si256(_mm256_and_si256(ev, hi_mask), _mm256_shuffle_epi8(lut_v, ev)));
             }
             if (!_mm256_testz_si256(acc_bad, acc_bad)) {
+                if (F != F_stk) free(F);
+                if (C != C_stk) free(C);
+                return -1;
+            }
+        }
+#endif
+#ifdef AURA_HAS_NEON
+        if (nct <= 16 && n >= 16) {
+            uint8_t ok_lut[16]; /* 0xFF for a context in use; TBL gives 0 for any value >= 16 */
+            for (int c = 0; c < 16; c++) ok_lut[c] = (c < nct && usedc[c]) ? 0xFF : 0;
+            const uint8x16_t lut = vld1q_u8(ok_lut);
+            uint8x16_t ok = vdupq_n_u8(0xFF);
+            for (; i + 16 <= n; i += 16) ok = vandq_u8(ok, vqtbl1q_u8(lut, vld1q_u8(ext + i)));
+            if (vminvq_u8(ok) == 0) {
                 if (F != F_stk) free(F);
                 if (C != C_stk) free(C);
                 return -1;
@@ -2403,6 +2742,159 @@ static int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint1
 }
 #endif
 
+#ifdef AURA_HAS_NEON
+/* Dictionary values of 16 items from symbol lanes s0, s1 (each 0..15 where it matters): TBL over int16 entries
+   (t16, when all fit), else over the low and high 32-bit halves of the int64 entries (tlo, thi). */
+static inline void neon_dict16_store(int64_t *dst, uint16x8_t s0, uint16x8_t s1, int fits16, uint8x16x2_t t16,
+                                     uint8x16x4_t tlo, uint8x16x4_t thi) {
+    for (int h = 0; h < 2; h++) {
+        uint16x8_t sv = h ? s1 : s0;
+        int64_t *d = dst + 8 * h;
+        if (fits16) {
+            int16x8_t v = vreinterpretq_s16_u16(neon_lookup16(t16, sv));
+            int32x4_t lo = vmovl_s16(vget_low_s16(v)), hi = vmovl_high_s16(v);
+            vst1q_s64(d + 0, vmovl_s32(vget_low_s32(lo)));
+            vst1q_s64(d + 2, vmovl_high_s32(lo));
+            vst1q_s64(d + 4, vmovl_s32(vget_low_s32(hi)));
+            vst1q_s64(d + 6, vmovl_high_s32(hi));
+        } else {
+            for (int q = 0; q < 2; q++) {
+                uint32x4_t s4 = q ? vmovl_high_u16(sv) : vmovl_u16(vget_low_u16(sv));
+                uint8x16_t idx = vreinterpretq_u8_u32(vmlaq_n_u32(vdupq_n_u32(0x03020100u), s4, 0x04040404u));
+                uint32x4_t lo = vreinterpretq_u32_u8(vqtbl4q_u8(tlo, idx));
+                uint32x4_t hi = vreinterpretq_u32_u8(vqtbl4q_u8(thi, idx));
+                vst1q_s64(d + 4 * q + 0, vreinterpretq_s64_u32(vzip1q_u32(lo, hi)));
+                vst1q_s64(d + 4 * q + 2, vreinterpretq_s64_u32(vzip2q_u32(lo, hi)));
+            }
+        }
+    }
+}
+
+/* The int16 table and the low/high 32-bit tables of 16 int64 values */
+static inline void neon_dict16_tables(const int64_t v[16], int *fits16, uint8x16x2_t *t16, uint8x16x4_t *tlo,
+                                      uint8x16x4_t *thi) {
+    uint16_t d16[16];
+    uint32_t dlo[16], dhi[16];
+    *fits16 = 1;
+    for (int j = 0; j < 16; j++) {
+        if (v[j] < -32768 || v[j] > 32767) *fits16 = 0;
+        d16[j] = (uint16_t)(uint64_t)v[j];
+        dlo[j] = (uint32_t)(uint64_t)v[j];
+        dhi[j] = (uint32_t)((uint64_t)v[j] >> 32);
+    }
+    *t16 = neon_tab16(d16);
+    for (int q = 0; q < 4; q++) {
+        tlo->val[q] = vreinterpretq_u8_u32(vld1q_u32(dlo + 4 * q));
+        thi->val[q] = vreinterpretq_u8_u32(vld1q_u32(dhi + 4 * q));
+    }
+}
+
+/* Bit 4j of the result set for each byte j of v that is non-zero (v holds 0x00 or 0xFF per byte) */
+static inline uint64_t neon_nibble_mask(uint8x16_t v) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0) & 0x1111111111111111ULL;
+}
+
+/* NEON counterpart of cde_resolve_avx2 (same contract and results): a group of 16 items whose symbols are all
+   among the first dictionary entries (and below the hot symbol) is looked up with TBL, from int16 entries when
+   those fit, else from the int64 entries' 32-bit halves, so dictionaries of any width qualify; any other group
+   goes item by item. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_neon(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                                uint8_t *restrict spec, int64_t n, const int64_t *dict) {
+    int lim = R->K < 16 ? R->K : 16;
+    if (R->hot >= 0 && R->hot < lim) lim = R->hot;
+    if (lim <= 0) return 0;
+    int64_t v[16] = {0};
+    for (int j = 0; j < lim; j++) v[j] = dict[j];
+    int fits16;
+    uint8x16x2_t t16;
+    uint8x16x4_t tlo, thi;
+    neon_dict16_tables(v, &fits16, &t16, &tlo, &thi);
+    const int plain = cde_is_plain(R, spec);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        uint16x8_t s0 = vld1q_u16(sym + i), s1 = vld1q_u16(sym + i + 8);
+        if (__builtin_expect(vmaxvq_u16(vmaxq_u16(s0, s1)) < (unsigned)lim, 1)) {
+            neon_dict16_store(vals + i, s0, s1, fits16, t16, tlo, thi);
+        } else if (plain) {
+            for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+        } else {
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+        }
+    }
+    *cur = c;
+    return i;
+}
+
+/* NEON counterpart of cde_resolve_avx2_prefix (same contract and results), 16 items at a time: symbols 0..15
+   that are special codes or dictionary entries are looked up with TBL (values from int16 entries when those
+   fit, else from the int64 entries' 32-bit halves; spec codes from a byte table). The other items of the group
+   are then patched in item order by cde_item, and copies last, in item order, from the items before them (when
+   a cold symbol may be a copy, cde_item does the copies too). A group with more than 8 items to patch goes item
+   by item. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_neon_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                       int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                       const int64_t *dict) {
+    const int nsp = R->nsp, S_pre = R->nsp + R->ncopy, K = R->K, hot = R->hot;
+    int64_t v[16] = {0};
+    uint8_t sp16[16] = {0}, ok16[16] = {0};
+    int any = 0;
+    for (int s = 0; s < 16; s++) {
+        if (s == hot) continue;
+        if (s < nsp) {
+            ok16[s] = 0xFF; sp16[s] = (uint8_t)(s + 1); any = 1;
+        } else if (s >= S_pre && s < S_pre + K) {
+            ok16[s] = 0xFF; v[s] = dict[s - S_pre]; any = 1;
+        }
+    }
+    if (!any) return 0;
+    int fits16;
+    uint8x16x2_t t16;
+    uint8x16x4_t tlo, thi;
+    neon_dict16_tables(v, &fits16, &t16, &tlo, &thi);
+    const uint8x16_t okv = vld1q_u8(ok16), spv = vld1q_u8(sp16);
+    const uint16x8_t vnsp = vdupq_n_u16((uint16_t)nsp), vncopy = vdupq_n_u16((uint16_t)R->ncopy);
+    const int split_copies = R->ncopy > 0 && (R->hot < 0 || R->hot >= S_pre);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        uint16x8_t s0 = vld1q_u16(sym + i), s1 = vld1q_u16(sym + i + 8);
+        uint8x16_t sb = vqmovn_high_u16(vqmovn_u16(s0), s1); /* symbols >= 255 saturate: TBL gives 0 for them */
+        uint8x16_t ok = vqtbl1q_u8(okv, sb);
+        uint64_t out = neon_nibble_mask(vmvnq_u8(ok)), cpm = 0;  /* one bit (4j) per item */
+        if (out && split_copies) {
+            uint16x8_t c0 = vcltq_u16(vsubq_u16(s0, vnsp), vncopy), c1 = vcltq_u16(vsubq_u16(s1, vnsp), vncopy);
+            cpm = neon_nibble_mask(vmovn_high_u16(vmovn_u16(c0), c1)) & out;
+            out &= ~cpm;
+        }
+        if (__builtin_popcountll(out) > 8) {
+            /* more than half of the group to patch: item by item is cheaper */
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            continue;
+        }
+        neon_dict16_store(vals + i, s0, s1, fits16, t16, tlo, thi); /* items not ok are rewritten below */
+        if (spec) vst1q_u8(spec + i, vandq_u8(vqtbl1q_u8(spv, sb), ok));
+        while (out) {
+            int j = __builtin_ctzll(out) >> 2;
+            cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            out &= out - 1;
+        }
+        while (cpm) {
+            int j = __builtin_ctzll(cpm) >> 2;
+            int64_t k = i + j, d = (int64_t)(sym[k] - nsp) + 1;
+            if (d > k) { *cur = c; return -1; }
+            vals[k] = vals[k - d];
+            if (spec) spec[k] = 0;
+            cpm &= cpm - 1;
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
 /* Decode length-prefixed integer/special lane into vals[0..n) and optional spec[0..n).
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
@@ -2725,6 +3217,11 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
                         : cde_resolve_avx2(&R, &cur, sym, vals, rspec, n, dict);
     if (i < 0) cur.err = 1;
 #endif
+#ifdef AURA_HAS_NEON
+    i = (nsp || C_nsym) ? cde_resolve_neon_prefix(&R, &cur, sym, vals, rspec, n, dict)
+                        : cde_resolve_neon(&R, &cur, sym, vals, rspec, n, dict);
+    if (i < 0) cur.err = 1;
+#endif
     if (!cur.err) cde_resolve_scalar(&R, &cur, sym, vals, rspec, i, n);
 
     if (own_sym) free(sym);
@@ -2775,6 +3272,45 @@ static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, in
     }
     int64_t last = x[i - 1];
     for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
+#elif defined(AURA_HAS_NEON)
+    /* Wrapping int64 sums in two-lane vectors: the running sums of each 4 values are formed without the
+       carry from the left, which then needs one add per 4 values (the scalar loop: one per value) */
+    if (is_const_step) {
+        uint64_t step = (uint64_t)x[1], c[8];
+        for (int k = 0; k < 8; k++) c[k] = (uint64_t)seed + (uint64_t)(k + 1) * step;
+        uint64x2_t c0 = vld1q_u64(c), c1 = vld1q_u64(c + 2), c2 = vld1q_u64(c + 4), c3 = vld1q_u64(c + 6);
+        const uint64x2_t st8 = vdupq_n_u64(8 * step);
+        uint64_t *u = (uint64_t *)x;
+        int64_t i = 1;
+        for (; i + 8 <= n; i += 8) {
+            vst1q_u64(u + i, c0);
+            vst1q_u64(u + i + 2, c1);
+            vst1q_u64(u + i + 4, c2);
+            vst1q_u64(u + i + 6, c3);
+            c0 = vaddq_u64(c0, st8);
+            c1 = vaddq_u64(c1, st8);
+            c2 = vaddq_u64(c2, st8);
+            c3 = vaddq_u64(c3, st8);
+        }
+        for (; i < n; i++) x[i] = wadd(x[i - 1], (int64_t)step);
+        return;
+    }
+    /* unsigned lanes: the sums wrap, and GCC's vaddq_s64 is a signed (overflow is undefined) vector add */
+    const uint64x2_t z = vdupq_n_u64(0);
+    uint64x2_t acc = vdupq_n_u64((uint64_t)seed);
+    uint64_t *u = (uint64_t *)x;
+    int64_t i = 1;
+    for (; i + 4 <= n; i += 4) {
+        uint64x2_t a = vld1q_u64(u + i), b = vld1q_u64(u + i + 2);
+        a = vaddq_u64(a, vextq_u64(z, a, 1));    /* x0, x0 + x1 */
+        b = vaddq_u64(b, vextq_u64(z, b, 1));    /* x2, x2 + x3 */
+        b = vaddq_u64(b, vdupq_laneq_u64(a, 1)); /* x0 + x1 + x2, x0 + ... + x3 */
+        vst1q_u64(u + i, vaddq_u64(a, acc));
+        vst1q_u64(u + i + 2, vaddq_u64(b, acc));
+        acc = vaddq_u64(acc, vdupq_laneq_u64(b, 1));
+    }
+    int64_t last = x[i - 1];
+    for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
 #else
     /* With a constant step only x[1] holds a value; the rest of the buffer is not initialised */
     int64_t acc = seed, cst = x[1];
@@ -2807,6 +3343,30 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
         res = _mm_xor_si128(res, carry);
         _mm_storeu_si128((__m128i *)(out + i), res);
         carry = _mm_shuffle_epi8(res, _mm_set1_epi8(15));
+    }
+    uint8_t cur = out[i - 1];
+    for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
+#elif defined(AURA_HAS_NEON)
+    /* 16 flips per step: their low bytes narrowed to one vector, a log-step prefix XOR across the 16 bytes, then
+       the previous output bit XOR-ed in */
+    const uint8x16_t z = vdupq_n_u8(0), one = vdupq_n_u8(1);
+    uint8x16_t carry = vdupq_n_u8((uint8_t)(seed & 1));
+    int64_t i = 1;
+    for (; i + 16 <= n; i += 16) {
+        const uint64_t *f = (const uint64_t *)(flips + i);
+        uint32x4_t w0 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 0)), vld1q_u64(f + 2));
+        uint32x4_t w1 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 4)), vld1q_u64(f + 6));
+        uint32x4_t w2 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 8)), vld1q_u64(f + 10));
+        uint32x4_t w3 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 12)), vld1q_u64(f + 14));
+        uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
+        uint8x16_t v = vandq_u8(vmovn_high_u16(vmovn_u16(h0), h1), one);
+        v = veorq_u8(v, vextq_u8(z, v, 15));
+        v = veorq_u8(v, vextq_u8(z, v, 14));
+        v = veorq_u8(v, vextq_u8(z, v, 12));
+        v = veorq_u8(v, vextq_u8(z, v, 8));
+        v = veorq_u8(v, carry);
+        vst1q_u8(out + i, v);
+        carry = vdupq_laneq_u8(v, 15);
     }
     uint8_t cur = out[i - 1];
     for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }

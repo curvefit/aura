@@ -45,6 +45,17 @@ AURA_LIB=/tmp/libaura_san.so LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
     ASAN_OPTIONS=detect_leaks=0 PYTHONMALLOC=malloc python -m pytest python/tests
 ```
 
+The `-m` flags are for x86-64 (the AVX2 kernels). On arm64/aarch64 leave them out: NEON needs no flag. Add
+`-DAURA_NO_SIMD` (and no `-m` flags) for the portable C code on any CPU.
+
+### SIMD kernels
+
+The core has AVX2 kernels for x86-64 and NEON kernels for arm64/aarch64 next to the portable C code. A
+kernel must give exactly the result of the portable code, for any input, including damaged files.
+`python/tests/test_simd.py` builds the core with and without its SIMD kernels, writes and reads the same
+tables through both, and compares the bytes; CI runs it on x86-64, Linux arm64 and macOS arm64. To build
+without SIMD: `AURA_NO_SIMD=1` for `cargo` and `pip install`, `-DAURA_NO_SIMD` for a compiler command.
+
 ## Changes
 
 - A change to what the writer puts in a file, or to what the reader accepts, is a format change. Update

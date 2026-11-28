@@ -386,4 +386,5 @@ extern "C" {
 
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;
+    pub fn aura_simd() -> *const c_char;
 }

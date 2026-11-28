@@ -85,3 +85,145 @@ jobs:
           export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
           PYTHONPATH=python python -m pytest -q -x python/tests
+
+  # ---------------------------------------------------------------- arm64: Apple Silicon and Linux arm64
+  # NEON kernels are always on for aarch64. The CRC32 and PMULL kernels are on at compile time for Apple
+  # targets; generic Linux aarch64 builds check the CPU at run time, and one Linux row enables them at compile
+  # time instead (-march=armv8.2-a+crypto).
+
+  rust-arm64:
+    name: Rust (${{ matrix.os }}, ${{ matrix.cc }}${{ matrix.cflags && ', +crc +crypto' || '' }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            cc: clang
+          - os: macos-26
+            cc: clang
+          - os: ubuntu-24.04-arm
+            cc: gcc
+          - os: ubuntu-24.04-arm
+            cc: clang
+          - os: ubuntu-24.04-arm
+            cc: gcc
+            cflags: "-march=armv8.2-a+crypto"
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: ${{ matrix.cflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cc }}-${{ matrix.cflags }}
+      - name: Compiler and target features
+        run: |
+          $CC --version
+          $CC $CFLAGS -dM -E -x c /dev/null | grep -E '__aarch64__|__ARM_NEON |__ARM_FEATURE_(CRC32|AES|CRYPTO) ' || true
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: cargo run --release --example quickstart
+      - name: Tests without NEON (portable code path)
+        env:
+          AURA_NO_SIMD: "1"
+        run: cargo test --release
+
+  python-arm64:
+    name: Python ${{ matrix.python }} (${{ matrix.os }}${{ matrix.cflags && ', +crc +crypto' || '' }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            python: "3.10"
+          - os: macos-26
+            python: "3.13"
+          - os: ubuntu-24.04-arm
+            python: "3.10"
+          - os: ubuntu-24.04-arm
+            python: "3.13"
+          - os: ubuntu-24.04-arm
+            python: "3.13"
+            cflags: "-march=armv8.2-a+crypto"
+    env:
+      CFLAGS: ${{ matrix.cflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ".[dev]"
+      # Run from outside the checkout so the installed package (with its compiled core) is what gets tested
+      - run: |
+          cp -r python/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP" && python -m pytest -q tests
+      - name: SIMD kernels against the portable code (builds the core both ways from csrc/)
+        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_simd.py python/tests/test_simd_parity.py
+      - name: Decode benchmark, NEON against portable
+        run: PYTHONPATH=python python python/tests/simd_bench.py --rows 2000000 --rounds 5 --columns
+
+  sanitizers-arm64:
+    name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: neon
+            flags: ""
+          - build: neon+crc32+pmull
+            flags: "-march=armv8.2-a+crypto"
+          - build: portable
+            flags: "-DAURA_NO_SIMD"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Build the core with sanitizers (and a portable one to compare the SIMD kernels with)
+        run: |
+          for v in "san:${{ matrix.flags }}" "san_portable:-DAURA_NO_SIMD"; do
+            gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+                -fno-omit-frame-pointer ${v#*:} -Icsrc csrc/aura.c -o "$RUNNER_TEMP/libaura_${v%%:*}.so" -lpthread -lm
+          done
+      - name: Run the test suite against it
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+          PYTHONMALLOC: malloc
+        run: |
+          export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
+          export AURA_SIMD_LIB="$AURA_LIB" AURA_PORTABLE_LIB="$RUNNER_TEMP/libaura_san_portable.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          # --capture=sys: a sanitizer report (written to fd 2 just before the process exits) reaches the log
+          PYTHONUNBUFFERED=1 PYTHONPATH=python python -m pytest -v -x --capture=sys --durations=25 python/tests
+
+  wheels-arm64:
+    name: Wheels (${{ matrix.os }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v4.3.5
+        env:
+          CIBW_ARCHS: ${{ matrix.arch }}
+          CIBW_BUILD: "cp310-* cp314-*"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+          retention-days: 7

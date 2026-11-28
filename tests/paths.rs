@@ -17,20 +17,35 @@ fn non_utf8_file_name_is_used_as_given() {
     let path: PathBuf = dir.join(name);
 
     let b = Batch::new(vec![("ts", Column::Int64(vec![1, 2, 3]))]).unwrap();
-    aura::write(&path, &b).unwrap();
+    let entries = |dir: &PathBuf| -> Vec<_> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
 
-    // exactly one file, with exactly the requested name (no U+FFFD substitution)
-    let entries: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(entries, vec![name.to_os_string()]);
-    assert_eq!(File::open(&path).unwrap().parent_rows(), 3);
-    assert_eq!(aura::read(&path).finish().unwrap().parent_rows(), 3);
+    // Some file systems (APFS on macOS) accept only UTF-8 names. There the core must fail with the
+    // OS error and write nothing, not create the file under another spelling.
+    if let Err(refused) = std::fs::write(&path, b"") {
+        let e = aura::write(&path, &b).unwrap_err();
+        assert!(
+            e.to_string().contains(&refused.to_string()),
+            "{e} / {refused}"
+        );
+        assert!(entries(&dir).is_empty());
+    } else {
+        std::fs::remove_file(&path).unwrap();
+        aura::write(&path, &b).unwrap();
 
-    // the lossy spelling of the name does not exist
-    let lossy = dir.join(name.to_string_lossy().as_ref());
-    assert!(File::open(&lossy).is_err());
+        // exactly one file, with exactly the requested name (no U+FFFD substitution)
+        assert_eq!(entries(&dir), vec![name.to_os_string()]);
+        assert_eq!(File::open(&path).unwrap().parent_rows(), 3);
+        assert_eq!(aura::read(&path).finish().unwrap().parent_rows(), 3);
+
+        // the lossy spelling of the name does not exist
+        let lossy = dir.join(name.to_string_lossy().as_ref());
+        assert!(File::open(&lossy).is_err());
+    }
 
     // a NUL in a path is an error, not a truncated path
     let e = File::open(OsStr::from_bytes(b"a\0b.aura")).unwrap_err();

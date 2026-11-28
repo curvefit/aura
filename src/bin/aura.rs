@@ -393,14 +393,23 @@ fn bench(path: &Path, threads: usize) -> CliResult {
     print_out(&format!(
         "Full read ({threads} thread{}): {:.2} ns/row ({:.1}M rows/s)\n\
          Block scan (1 thread): {:.2} ns/row ({:.1}M rows/s)\n\
-         Best of {reps} runs over {} parent rows",
+         Best of {reps} runs over {} parent rows (SIMD kernels: {})",
         if threads == 1 { "" } else { "s" },
         best_mat * 1e9 / pr as f64,
         (pr as f64 / 1e6) / best_mat,
         best_scan * 1e9 / pr as f64,
         (pr as f64 / 1e6) / best_scan,
-        f.parent_rows()
+        f.parent_rows(),
+        simd_kernels()
     ))
+}
+
+/// The SIMD kernels the C core was built with ("avx2", "neon", ... or "none").
+fn simd_kernels() -> String {
+    // SAFETY: aura_simd returns a pointer to a static NUL-terminated string.
+    unsafe { std::ffi::CStr::from_ptr(aura::ffi::aura_simd()) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /* ---------- head ---------- */

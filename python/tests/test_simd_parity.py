@@ -1,6 +1,6 @@
-"""The vector decoder (AVX2) and the portable one must produce the same bits.
+"""The vector decoder (AVX2 or NEON) and the portable one must produce the same bits.
 
-The test builds a portable copy of the core (no SIMD flags) next to the library the package loaded and
+The test builds a portable copy of the core (AURA_NO_SIMD) next to the library the package loaded and
 decodes the same files with both. The files are made to hit every way a lane item is reconstructed: dictionary
 entries in and out of the 16 the vector path looks up, entries that do not fit int16 or int32, escapes (some
 wider than one 64-bit load), copy symbols, special codes (nulls, order-book quantities), and the cold
@@ -32,8 +32,9 @@ def portable(tmp_path_factory):
     if not (CSRC / "aura.c").is_file() or shutil.which(cc) is None:
         pytest.skip("needs the C sources and a C compiler")
     out = tmp_path_factory.mktemp("portable") / "libaura_portable.so"
-    cmd = [cc, "-O2", "-std=c11", "-fPIC", "-shared", f"-I{CSRC}", str(CSRC / "aura.c"), "-o", str(out),
-           "-lpthread", "-lm"]
+    # AURA_NO_SIMD: on arm64 NEON is part of the base architecture, so leaving out flags is not enough
+    cmd = [cc, "-O2", "-std=c11", "-fPIC", "-shared", "-DAURA_NO_SIMD", f"-I{CSRC}", str(CSRC / "aura.c"), "-o",
+           str(out), "-lpthread", "-lm"]
     if platform.machine().lower() in ("x86_64", "amd64"):
         cmd.insert(1, "-mno-avx2")
     res = subprocess.run(cmd, capture_output=True, text=True)

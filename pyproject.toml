@@ -36,3 +36,12 @@ packages = ["aura"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/tests"]
+
+# Wheels (CI builds and tests them for macOS arm64 and Linux aarch64; nothing is published). The tests run
+# against the installed wheel from a copy of python/tests.
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-* cp314-*"
+skip = "*-musllinux_*"
+test-requires = ["pytest>=7.0", "pyarrow>=14.0"]
+test-sources = ["python/tests"]
+test-command = "python -m pytest -q python/tests"

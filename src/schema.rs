@@ -282,7 +282,8 @@ fn check_name(what: &str, name: &str) -> Result<()> {
 
 /// Bounded read of a NUL-terminated name stored in a fixed array.
 pub(crate) fn fixed_name(buf: &[c_char]) -> &str {
-    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len()) };
+    // c_char is i8 on x86-64 and Apple arm64 but u8 on Linux aarch64: cast() works for both
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
     CStr::from_bytes_until_nul(bytes)
         .ok()
         .and_then(|c| c.to_str().ok())

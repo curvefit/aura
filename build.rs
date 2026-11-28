@@ -2,9 +2,11 @@
 //! `AR`, `TARGET` and their per-target variants (`CC_<target>`, `CFLAGS_<target>`, ...) are honoured
 //! and cross-compilation uses the target's compiler.
 //!
-//! On x86-64 the core is compiled with `-mavx2 -mbmi2 -mpopcnt -mpclmul` (AVX2, Haswell or newer).
-//! Set `AURA_NO_SIMD=1` to build the portable scalar code paths instead, for example for older x86-64
-//! CPUs. Files written by either build are byte-identical.
+//! On x86-64 the core is compiled with `-mavx2 -mbmi2 -mpopcnt -mpclmul` (AVX2, Haswell or newer). On
+//! aarch64 (Apple Silicon, Linux arm64) it uses NEON, which every aarch64 CPU has, and the CRC32 and PMULL
+//! instructions: always on Apple targets, on Linux when the CPU reports them at run time (or always, with
+//! for example `CFLAGS=-march=armv8.2-a+crypto`). Set `AURA_NO_SIMD=1` to build the portable scalar code
+//! paths instead, for example for older x86-64 CPUs. Files written by any of these builds are byte-identical.
 
 use std::env;
 
@@ -34,7 +36,9 @@ fn main() {
         .warnings(true)
         .extra_warnings(true);
 
-    if arch == "x86_64" && !no_simd {
+    if no_simd {
+        build.define("AURA_NO_SIMD", None);
+    } else if arch == "x86_64" {
         if build.get_compiler().is_like_msvc() {
             build.flag("/arch:AVX2");
         } else {
