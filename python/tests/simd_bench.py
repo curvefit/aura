@@ -6,6 +6,7 @@ Writes a few synthetic tables (trades, quotes, order-book updates, small-alphabe
 aura_file_read_blocks over every column (decimals as doubles, one thread) with and without checksum checks, and
 aura_crc32 over the whole file. Each build runs in a child process of its own (AURA_LIB); the builds alternate
 round by round, each child reports its best of 5 repetitions, and the table shows the median over rounds.
+--columns adds each column decoded on its own (with the columns it is predicted from).
 AURA_SIMD_LIB and AURA_PORTABLE_LIB name prebuilt libraries to compare instead of building both from csrc/.
 """
 from __future__ import annotations
@@ -72,7 +73,7 @@ def write_all(n: int, out: Path) -> list[Path]:
     return paths
 
 
-def child(files: list[str]) -> None:
+def child(files: list[str], columns: bool = False) -> None:
     """Runs under AURA_LIB: best-of-5 seconds per file for decode, decode with CRC, and CRC alone."""
     import ctypes
     from ctypes import byref, c_void_p
@@ -116,11 +117,16 @@ def child(files: list[str]) -> None:
             assert L.aura_file_read_blocks(f, 0, nb, byref(mask), outs, None, 1, verify) == 0
 
         dec(1)  # warm up (and fault in the outputs)
-        out["files"][Path(path).stem] = {
+        res = out["files"][Path(path).stem] = {
             "rows": int(npar + nch), "bytes": len(data),
             "decode": best(lambda: dec(0)), "decode_crc": best(lambda: dec(1)),
             "crc": best(lambda: L.aura_crc32(buf, len(data), 0)),
         }
+        if columns:  # each column alone (with the columns it is predicted from)
+            for i in range(sc.num_slots):
+                one = C.AuraMaskC.of([i])
+                res["col:" + sc.slots[i].name.decode()] = best(
+                    lambda: L.aura_file_read_blocks(f, 0, nb, byref(one), outs, None, 1, 0))
         L.aura_file_close(f)
     print(json.dumps(out))
 
@@ -129,10 +135,11 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--rows", type=int, default=2_000_000)
     ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--columns", action="store_true", help="also time each column on its own")
     ap.add_argument("--child", nargs="*")
     a = ap.parse_args()
     if a.child is not None:
-        child(a.child)
+        child(a.child, a.columns)
         return
 
     import aura
@@ -149,8 +156,8 @@ def main() -> None:
             for kind in (list(libs) if r % 2 == 0 else list(libs)[::-1]):
                 env = dict(os.environ, AURA_LIB=libs[kind])
                 env["PYTHONPATH"] = str(Path(aura.__file__).resolve().parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
-                res = subprocess.run([sys.executable, __file__, "--child", *files], env=env, capture_output=True,
-                                     text=True, check=True)
+                cmd = [sys.executable, __file__, *(["--columns"] if a.columns else []), "--child", *files]
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
                 got = json.loads(res.stdout)
                 names[kind] = got["simd"]
                 runs[kind].append(got["files"])
@@ -165,10 +172,13 @@ def main() -> None:
     for f in runs["simd"][0]:
         info = runs["simd"][0][f]
         rows, mb = info["rows"], info["bytes"] / 1e6
-        for key, label in (("decode", "decode"), ("decode_crc", "decode+crc"), ("crc", "crc32")):
+        keys = [("decode", "decode"), ("decode_crc", "decode+crc"), ("crc", "crc32")]
+        keys += [(k, k[4:]) for k in info if k.startswith("col:")]
+        for key, label in keys:
             s, p = med("simd", f, key), med("portable", f, key)
+            rate = "" if key.startswith("col:") else f"  {info['bytes'] / s / 1e9:>9.2f} {info['bytes'] / p / 1e9:>9.2f}"
             print(f"{f:<10} {rows:>9} {mb:>6.1f}  {label:<11} {s * 1e9 / rows:>11.2f} {p * 1e9 / rows:>9.2f} "
-                  f"{p / s:>7.2f}x  {info['bytes'] / s / 1e9:>9.2f} {info['bytes'] / p / 1e9:>9.2f}")
+                  f"{p / s:>7.2f}x{rate}")
 
 
 if __name__ == "__main__":

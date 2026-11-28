@@ -164,7 +164,7 @@ jobs:
       - name: SIMD kernels against the portable code (builds the core both ways from csrc/)
         run: PYTHONPATH=python python -m pytest -q -s python/tests/test_simd.py
       - name: Decode benchmark, NEON against portable
-        run: PYTHONPATH=python python python/tests/simd_bench.py --rows 2000000 --rounds 5
+        run: PYTHONPATH=python python python/tests/simd_bench.py --rows 2000000 --rounds 5 --columns
 
   sanitizers-arm64:
     name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }})
