@@ -87,13 +87,41 @@ impl<'a> ScanBlock<'a> {
         }
     }
 
-    /// Values of a requested `Int64` column (ticks for fixed-point columns).
+    /// Values of a requested `Int64` column (ticks for fixed-point columns). For a column with exceptions
+    /// these are the low 64 bits of values that may be wider; see [`ScanBlock::hi_slice`] and
+    /// [`ScanBlock::i128_at`].
     pub fn i64_slice(&self, slot: usize) -> Option<&'a [i64]> {
         let (n, sl) = self.slot(slot)?;
         if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[slot] != 0 {
             return None;
         }
         self.slice(slot, n)
+    }
+
+    /// High words of a requested `Int64` column with exceptions (128-bit values, as the Python binding
+    /// stores a `decimal128`): row `r` is `hi[r] * 2^64 + (lo[r] as u64)` with `lo` from
+    /// [`ScanBlock::i64_slice`]. `None` for other columns, whose values all fit `i64`.
+    pub fn hi_slice(&self, slot: usize) -> Option<&'a [i64]> {
+        let (n, sl) = self.slot(slot)?;
+        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[slot] != 0 {
+            return None;
+        }
+        let p = self.buf.hi[slot] as *const i64;
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts(p, n) })
+        }
+    }
+
+    /// Full value (ticks for fixed-point columns) of row `r` of a requested `Int64` column, including
+    /// values beyond `i64` in a column with exceptions.
+    pub fn i128_at(&self, slot: usize, r: usize) -> Option<i128> {
+        let lo = *self.i64_slice(slot)?.get(r)?;
+        Some(match self.hi_slice(slot) {
+            Some(hi) => (i128::from(hi[r]) << 64) | i128::from(lo as u64),
+            None => i128::from(lo),
+        })
     }
 
     /// Values of a requested `Float64` column.

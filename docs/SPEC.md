@@ -53,6 +53,23 @@ The header names at most one *time slot* (`ts_slot`): a parent-axis slot of kind
 The block directory stores the minimum and maximum of its stored values for every block, which lets a
 reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test).
 
+Times compare in the column's *order*, which is not always the order of the stored `int64` values:
+
+| Order | Time slot | Stored values compare as |
+|---|---|---|
+| `INT64` | `INT64`, or `FLOAT64` with a decimal scale | the `int64` values (ticks) |
+| `F64` | `FLOAT64` with `scale == 255` | the doubles of the bit patterns |
+| `F32` | `INT64` with `F32` | the floats of the bit patterns |
+| `UINT64` | `INT64` that a binding knows holds unsigned values (Python `uint64`, 9.1) | unsigned 64-bit integers |
+| `F16` | `INT64` that a binding knows holds float16 bit patterns (Python `halffloat`) | the halves of the bit patterns |
+
+In the float orders `+0.0` equals `-0.0` and a NaN time is in no range. A block whose stored values all
+have the same sign bit (float orders) or the same top bit (`UINT64`) has its range in that order at the two
+ends of the directory's `int64` range (swapped for negative floats). A block with both has only one end
+there: the largest positive value (`F64`) or the most negative one (`F32`, `F16`); `UINT64` has neither.
+For such a block a reader that needs the other end looks at the block's times
+(`aura_file_select_blocks_by` and `aura_file_block_time_range` do), or keeps the block.
+
 ### 1.4 Blocks
 
 Rows are stored in blocks. A block holds a run of consecutive parent rows together with all of their
@@ -244,8 +261,12 @@ against the previous entry; both start from 0.
 | `block_crc32` | `u32` | CRC-32 of the block bytes |
 
 With a time slot, `min_ts` and `max_ts` are the smallest and largest stored values of that slot in the
-block (a null row counts with its stored forward-filled value, 4.4). Without a time slot both are 0, and
-`aura_file_select_blocks` refuses a time bound (`AURA_ERR_ARGS`).
+block, compared as `int64` whatever the column's order (1.3), over the rows whose time is not null. A block
+in which every time is null has `min_ts = INT64_MAX` and `max_ts = INT64_MIN`: a reader treats
+`min_ts > max_ts` as a block without a time, which no time bound selects. (Older writers counted a null
+row with its stored fill value, 4.4; their ranges can only be wider than the block's times, so a reader
+still selects every block it should.) Without a time slot both are 0, and `aura_file_select_blocks`
+refuses a time bound (`AURA_ERR_ARGS`). A row whose time is null is in no time range.
 
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
 before it.
@@ -382,9 +403,10 @@ condition slot `cond_slot` is null at row `k` or its stored value is 0; otherwis
 | 1 | Dense: this block breaks the omit rule, so the lane holds every row, not only the present ones. |
 
 Valid values are 0, 1 and 2. The writer sets bit 1 when some absent row has a non-zero value or is null
-(the rule is checked on the data of every block; `STR` slots never become dense, because ids on absent
-rows are ignored). It sets bit 0 when the slot has `SHIFT_M1`, the block is not dense, and every present
-non-null value is at least 1.
+(the rule is checked on the data of every block). The id a caller passes on an absent row of a `STR` slot
+is ignored: the writer codes it as 0, the value the reader rebuilds there, so a `STR` block becomes dense
+only for a null on an absent row. It sets bit 0 when the slot has `SHIFT_M1`, the block is not dense, and
+every present non-null value is at least 1.
 
 The lane has one item per present row (every row when dense), in row order, coded with one special code.
 Item decoding, for each row `k` that the lane covers:

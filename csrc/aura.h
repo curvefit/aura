@@ -270,8 +270,8 @@ int  aura_writer_intern(AuraWriter *w, uint32_t slot_idx, const uint8_t *bytes, 
    AURA_ERR_ARGS: group counts negative or not adding up to child_rows, child rows in a 1-axis schema, a
    null on a slot without AURA_SF_NULLABLE, or, in a book keyed by price (AURA_KEY_GROUP_PRICE), a LADDER
    price of INT64_MIN (the depth view's mark for a missing level) or a negative value in the first STATE
-   column (the quantity; a level whose quantity is 0 is not resting). AURA_ERR_SCHEMA problems are reported
-   when the writer is opened. */
+   column (the quantity; a level whose quantity is 0 is not resting), and, given as doubles, a price or
+   quantity that is NaN or infinite. AURA_ERR_SCHEMA problems are reported when the writer is opened. */
 /* Rejects (AURA_ERR_ARGS, nothing written) a batch whose STR column holds an id outside [0, dictionary size)
    on a row that is neither NULL nor omitted (AURA_SF_OMIT_WHEN_ZERO with a zero condition). */
 int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
@@ -322,11 +322,42 @@ const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
 const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
 
 /* Query block range [b_start, b_end) overlapping [start_ts, end_ts] (inclusive).
-   Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks. */
+   Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks.
+   The bounds are stored values of the time slot, compared in the slot's order (AURA_ORDER_AUTO below):
+   ticks or integers as int64, a raw FLOAT64 slot as doubles (bounds are double bit patterns), an INT64
+   slot with AURA_SF_F32 as floats (bounds are float32 bit patterns). A block whose times are all null
+   (directory min_ts > max_ts) never matches a bound. Blocks in between that hold no row of the range may
+   be part of the span; the caller filters rows (a null time is in no range). */
 int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
                             int has_end, int64_t end_ts,
                             int64_t *out_b0, int64_t *out_b1,
                             int64_t *out_parent_rows, int64_t *out_child_rows);
+
+/* How the stored int64 values of a time slot compare, for aura_file_select_blocks_by. Float orders treat
+   +0.0 and -0.0 as equal. */
+enum {
+    AURA_ORDER_AUTO   = 0, /* from the slot, as aura_file_select_blocks does */
+    AURA_ORDER_INT64  = 1, /* signed integers (ticks) */
+    AURA_ORDER_UINT64 = 2, /* unsigned 64-bit integers stored as their bits */
+    AURA_ORDER_F64    = 3, /* IEEE-754 double bit patterns */
+    AURA_ORDER_F32    = 4, /* float32 bit patterns, 0 .. 2^32 - 1 */
+    AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
+};
+
+/* aura_file_select_blocks with the order of the time slot given by the caller (a binding that knows the
+   column holds unsigned or float16 values the slot does not describe). AURA_ERR_ARGS for an unknown order
+   or a bound that is not a stored value of it. */
+int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
+                               int has_end, int64_t end_ts,
+                               int64_t *out_b0, int64_t *out_b1,
+                               int64_t *out_parent_rows, int64_t *out_child_rows);
+
+/* Smallest and largest non-null, non-NaN time of block block_idx in `order` (AURA_ORDER_*), as stored values
+   (+0.0 for a zero): from the block directory, or from the decoded time slot where the directory cannot
+   tell (times on both sides of the order's sign). Returns 1, 0 when the block holds no such time, or an
+   error (AURA_ERR_ARGS: no time slot, a bad order or block). */
+int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
+                               int64_t *out_min, int64_t *out_max);
 
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
@@ -344,6 +375,14 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
                          void *out_bid_px, void *out_bid_qty,
                          void *out_ask_px, void *out_ask_qty,
                          int32_t nthreads, int verify_crc);
+/* aura_file_read_depth that also outputs out_ts_nulls: uint8_t[M_rows] (optional, NULL to skip) with the
+   null mask of the time column (1 = null; all 0 when the time slot is not nullable or there is none). On
+   a null row out_ts holds the slot's stored fill value, not a time. */
+int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
+                            int as_float, int64_t *out_ts, uint8_t *out_ts_nulls,
+                            void *out_bid_px, void *out_bid_qty,
+                            void *out_ask_px, void *out_ask_qty,
+                            int32_t nthreads, int verify_crc);
 
 /* Zero-allocation L2-resident block scan */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);

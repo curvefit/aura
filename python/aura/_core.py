@@ -32,6 +32,13 @@ AURA_MAX_GROUPS = 8
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
 
+AURA_ORDER_AUTO = 0
+AURA_ORDER_INT64 = 1
+AURA_ORDER_UINT64 = 2
+AURA_ORDER_F64 = 3
+AURA_ORDER_F32 = 4
+AURA_ORDER_F16 = 5
+
 AURA_KIND_INT64 = 0
 AURA_KIND_FLOAT64 = 1
 AURA_KIND_BOOL = 2
@@ -332,6 +339,13 @@ def load_lib() -> ctypes.CDLL:
         POINTER(c_int64), POINTER(c_int64), POINTER(c_int64), POINTER(c_int64),
     ]
     lib.aura_file_select_blocks.restype = c_int
+    lib.aura_file_select_blocks_by.argtypes = [
+        c_void_p, c_int, c_int, c_int64, c_int, c_int64,
+        POINTER(c_int64), POINTER(c_int64), POINTER(c_int64), POINTER(c_int64),
+    ]
+    lib.aura_file_select_blocks_by.restype = c_int
+    lib.aura_file_block_time_range.argtypes = [c_void_p, c_int, c_int64, POINTER(c_int64), POINTER(c_int64)]
+    lib.aura_file_block_time_range.restype = c_int
 
     lib.aura_file_read_blocks.argtypes = [
         c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
@@ -347,6 +361,11 @@ def load_lib() -> ctypes.CDLL:
         POINTER(c_int64), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
     ]
     lib.aura_file_read_depth.restype = c_int
+    lib.aura_file_read_depth_ex.argtypes = [
+        c_void_p, c_int64, c_int64, c_int32, c_int,
+        POINTER(c_int64), POINTER(c_uint8), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
+    ]
+    lib.aura_file_read_depth_ex.restype = c_int
 
     lib.aura_block_buf_create.argtypes = [POINTER(AuraSchemaC), POINTER(AuraMaskC)]
     lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)

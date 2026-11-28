@@ -33,6 +33,7 @@ import os
 import re
 import uuid as _uuid
 from ctypes import POINTER, byref, c_int64, c_uint8, c_uint32, c_void_p
+from fractions import Fraction as _Fraction
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
@@ -64,6 +65,12 @@ from ._core import (
     AURA_OP_SIGNED_STEP,
     AURA_OP_STATE,
     AURA_OP_STEP,
+    AURA_ORDER_AUTO,
+    AURA_ORDER_F16,
+    AURA_ORDER_F32,
+    AURA_ORDER_F64,
+    AURA_ORDER_INT64,
+    AURA_ORDER_UINT64,
     AURA_PROFILE_DEFAULT,
     AURA_PROFILE_FAST,
     AURA_PROFILE_SMALL,
@@ -2654,6 +2661,63 @@ class _File:
 
     # -- time filters -------------------------------------------------------------------------------
 
+    def ts_order(self) -> int:
+        """How the time column's stored int64 values compare (AURA_ORDER_*): its ticks as integers, a raw
+        double, float32 or float16 column by value, a uint64 column unsigned."""
+        order = self.__dict__.get("_ts_order")
+        if order is None:
+            assert self.ts_idx is not None
+            sl = self.sc.slots[self.ts_idx]
+            b = T.base_type(self.logical(self.ts_idx))
+            if sl.phys_kind == AURA_KIND_FLOAT64:
+                order = AURA_ORDER_F64 if sl.scale == 255 else AURA_ORDER_INT64
+            elif sl.slot_flags & AURA_SF_F32:
+                order = AURA_ORDER_F32
+            elif b == "uint64":
+                order = AURA_ORDER_UINT64
+            elif b == "halffloat" and self.flag(self.ts_idx, "bits"):
+                order = AURA_ORDER_F16
+            else:
+                order = AURA_ORDER_INT64
+            self._ts_order = order
+        return order
+
+    def ts_is_float(self) -> bool:
+        """Is the time column compared as floats (bounds are floats) rather than as integer ticks?"""
+        return self.ts_order() in (AURA_ORDER_F64, AURA_ORDER_F32, AURA_ORDER_F16) or \
+            self.sc.slots[self.ts_idx].phys_kind == AURA_KIND_FLOAT64  # type: ignore[index]
+
+    def ts_value(self, x: int) -> int | float:
+        """A stored int64 of the time column as a value of the column's own domain."""
+        order = self.ts_order()
+        if order == AURA_ORDER_F64:
+            return float(np.int64(x).view(np.float64))
+        if order == AURA_ORDER_F32:
+            return float(np.uint32(x & 0xFFFFFFFF).view(np.float32)) if 0 <= x < 2**32 else _math.nan
+        if order == AURA_ORDER_F16:
+            return float(np.uint16(x & 0xFFFF).view(np.float16)) if 0 <= x < 2**16 else _math.nan
+        if order == AURA_ORDER_UINT64:
+            return x & (2**64 - 1)
+        sl = self.sc.slots[self.ts_idx]  # type: ignore[index]
+        return x / 10 ** int(sl.scale) if sl.phys_kind == AURA_KIND_FLOAT64 else int(x)
+
+    def block_time_range(self, b: int) -> tuple[Any, Any] | None:
+        """Smallest and largest non-null, non-NaN time of block b in the column's own domain, or None."""
+        mn, mx = c_int64(), c_int64()
+        r = int(self.lib.aura_file_block_time_range(self.ptr, self.ts_order(), b, byref(mn), byref(mx)))
+        _check(min(r, 0), "read failed")
+        return (self.ts_value(int(mn.value)), self.ts_value(int(mx.value))) if r else None
+
+    def time_range(self) -> tuple[Any, Any] | None:
+        """Smallest and largest non-null time in the file, in the column's own domain (None without one)."""
+        lo = hi = None
+        for b in range(int(self.lib.aura_file_num_blocks(self.ptr))):
+            r = self.block_time_range(b)
+            if r is not None:
+                lo = r[0] if lo is None else min(lo, r[0])
+                hi = r[1] if hi is None else max(hi, r[1])
+        return None if lo is None else (lo, hi)
+
     def ts_unit(self) -> str:
         assert self.ts_idx is not None
         lg = self.logical(self.ts_idx)
@@ -2664,13 +2728,15 @@ class _File:
             return "ms"
         if b == "date32":
             return "D"
-        nb = int(self.lib.aura_file_num_blocks(self.ptr))
-        if nb:
-            return _guess_int_unit(self.lib.aura_file_block_info(self.ptr, 0).contents.min_ts)
+        for blk in range(int(self.lib.aura_file_num_blocks(self.ptr))):
+            r = self.block_time_range(blk)
+            if r is not None and _math.isfinite(r[0]):
+                return _guess_int_unit(int(r[0]))
         return "ms"
 
-    def bound(self, val: Any, what: str) -> int | None:
-        """A start=/end= value in the stored integer domain of the time column."""
+    def bound(self, val: Any, what: str) -> int | float | None:
+        """A start=/end= value in the time column's own domain: stored ticks (an int) for an integer
+        column, a float for a float column. A time between two of them is rounded toward the range."""
         if val is None:
             return None
         if self.ts_idx is None:
@@ -2681,16 +2747,25 @@ class _File:
         sl = self.sc.slots[self.ts_idx]
         if isinstance(val, (bool, np.bool_)):
             raise TypeError(f"{what}= must be a time, not a bool")
-        if isinstance(val, (int, np.integer)):
-            return int(val)
-        if isinstance(val, (float, np.floating)):
-            if not np.isfinite(val):
-                raise ValueError(f"{what}={val!r} is not a time")
-            if sl.phys_kind == AURA_KIND_FLOAT64 and sl.scale == 255:
-                return int(np.float64(val).view(np.int64))
-            return int(round(float(val) * 10 ** int(sl.scale)))
+        up = what == "start"
+        flt = self.ts_is_float()
+        if isinstance(val, (int, np.integer, float, np.floating)):
+            if isinstance(val, (float, np.floating)):
+                if not np.isfinite(val):
+                    raise ValueError(f"{what}={val!r} is not a time")
+                x = _Fraction(float(val)) * (1 if flt else 10 ** int(sl.scale))
+            else:
+                x = _Fraction(int(val))
+            return _double_toward(x, up) if flt else (_math.ceil(x) if up else _math.floor(x))
         if isinstance(val, str) and _DATE_ONLY.match(val.strip()):
             val = _dt.date.fromisoformat(val.strip())
+        if flt:  # a float time column counts its unit (guessed from its values) in fractions
+            ns = 10**9 // T._UNIT_SECONDS[self.ts_unit()]
+            if isinstance(val, _dt.date) and not isinstance(val, _dt.datetime) and what == "end":
+                nxt = _Fraction(_to_epoch(val + _dt.timedelta(days=1), "ns"), ns)
+                d = _double_toward(nxt, False)
+                return d if d < nxt else _math.nextafter(d, -_math.inf)
+            return _double_toward(_Fraction(_to_epoch(val, "ns", ceil=up), ns), up)
         if isinstance(val, _dt.date) and not isinstance(val, _dt.datetime) and what == "end":
             # a day as the end of a range means the whole day: up to the last tick before the next midnight
             nxt = val + _dt.timedelta(days=1)
@@ -2701,6 +2776,55 @@ class _File:
             secs = _to_epoch(val, "s", ceil=what == "start")
             return -((-secs) // 86400) if what == "start" else secs // 86400
         return _to_epoch(val, unit, ceil=what == "start")
+
+    def stored_bound(self, x: int | float, up: bool) -> tuple[Any, Any]:
+        """(x, s) for a bound x of bound(): s is a stored int64 that bounds x on the safe side, for pruning
+        blocks. (None, None) when x bounds nothing (a start below every value the column can hold); s is
+        _EMPTY when no value can be in range."""
+        order = self.ts_order()
+        sl = self.sc.slots[self.ts_idx]  # type: ignore[index]
+        if not self.ts_is_float():
+            lo_d, hi_d = (0, 2**64 - 1) if order == AURA_ORDER_UINT64 else (-(2**63), 2**63 - 1)
+            if (x < lo_d) if up else (x > hi_d):
+                return None, None
+            if (x > hi_d) if up else (x < lo_d):
+                return x, _EMPTY
+            return x, x - 2**64 if x >= 2**63 else x
+        if order == AURA_ORDER_INT64:  # ticks of a decimal float column
+            if not _math.isfinite(x):
+                return (x, _EMPTY) if (x > 0) == up else (None, None)
+            t = _Fraction(x) * 10 ** int(sl.scale)
+            t = _math.floor(t) if up else _math.ceil(t)
+            return x, min(max(t, -(2**63)), 2**63 - 1)
+        if order == AURA_ORDER_F64:
+            return x, int(np.float64(x).view(np.int64))
+        dt, ut = (np.float32, np.uint32) if order == AURA_ORDER_F32 else (np.float16, np.uint16)
+        with np.errstate(over="ignore"):
+            y = dt(x)
+        if up and float(y) > x:
+            y = np.nextafter(y, dt(-np.inf))
+        elif not up and float(y) < x:
+            y = np.nextafter(y, dt(np.inf))
+        return x, int(np.array(y, dt).view(ut))
+
+    def select_time(self, start: Any, end: Any) -> tuple[Any, Any, int, int, int, int]:
+        """start=/end= in the time column's own domain and the blocks that may hold rows between them:
+        (t_lo, t_hi, b0, b1, parent_rows, child_rows). A bound that bounds nothing comes back as None."""
+        lo, hi = self.bound(start, "start"), self.bound(end, "end")
+        order, slo, shi = AURA_ORDER_AUTO, None, None
+        if lo is not None:
+            lo, slo = self.stored_bound(lo, True)
+        if hi is not None:
+            hi, shi = self.stored_bound(hi, False)
+        if slo is _EMPTY or shi is _EMPTY:
+            return lo, hi, 0, 0, 0, 0
+        if self.ts_idx is not None:
+            order = self.ts_order()
+        b0, b1, pr, cr = c_int64(), c_int64(), c_int64(), c_int64()
+        _check(self.lib.aura_file_select_blocks_by(
+            self.ptr, order, int(slo is not None), slo or 0, int(shi is not None), shi or 0,
+            byref(b0), byref(b1), byref(pr), byref(cr)))
+        return lo, hi, int(b0.value), int(b1.value), int(pr.value), int(cr.value)
 
     # -- dictionary strings -------------------------------------------------------------------------
 
@@ -3577,14 +3701,7 @@ def read(
         raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
     with _File(source, verify_crc) as f:
         lib = f.lib
-        t_lo = f.bound(start, "start")
-        t_hi = f.bound(end, "end")
-        b0, b1, pr, cr = c_int64(), c_int64(), c_int64(), c_int64()
-        _check(lib.aura_file_select_blocks(
-            f.ptr, int(t_lo is not None), int(t_lo or 0), int(t_hi is not None), int(t_hi or 0),
-            byref(b0), byref(b1), byref(pr), byref(cr)))
-        b0_val, b1_val = int(b0.value), int(b1.value)
-        p_rows, c_rows = int(pr.value), int(cr.value)
+        t_lo, t_hi, b0_val, b1_val, p_rows, c_rows = f.select_time(start, end)
 
         if depth is not None:
             if isinstance(depth, bool) or not isinstance(depth, (int, np.integer)):
@@ -3937,22 +4054,58 @@ def read(
         return result
 
 
-def _time_mask(f: _File, tv: np.ndarray, tnull: np.ndarray | None, t_lo: int | None, t_hi: int | None) \
-        -> np.ndarray | None:
-    """Rows whose time is inside [t_lo, t_hi] (bounds in the stored integer domain); None when all are."""
+_EMPTY = object()  # a time bound that leaves nothing in range
+
+
+def _double_toward(x: Any, up: bool) -> float:
+    """The double next to the exact number x on the side of the range: the smallest double >= x for a
+    start (up), the largest double <= x for an end."""
+    try:
+        d = float(x)
+    except OverflowError:
+        d = _math.inf if x > 0 else -_math.inf
+    if up and d < x:
+        d = _math.nextafter(d, _math.inf)
+    elif not up and d > x:
+        d = _math.nextafter(d, -_math.inf)
+    return d
+
+
+def _ts_values(f: _File, tv: np.ndarray) -> np.ndarray:
+    """A decoded time column in its own domain, ready to compare with bounds of _File.bound: floats for a
+    float column (from raw double, float32 or float16 bits, or decimal ticks), unsigned for uint64."""
+    order = f.ts_order()
     sl = f.sc.slots[f.ts_idx]  # type: ignore[index]
-    lo: Any = t_lo
-    hi: Any = t_hi
-    if tv.dtype == np.float64:  # compare a float time column in its own domain
-        conv = (lambda x: float(np.int64(x).view(np.float64))) if sl.scale == 255 else \
-            (lambda x: x / 10 ** int(sl.scale))
-        lo = None if lo is None else conv(lo)
-        hi = None if hi is None else conv(hi)
-    pm = np.ones(len(tv), dtype=np.bool_)
+    if tv.dtype == np.float64:
+        return tv
+    if order == AURA_ORDER_F64:
+        return tv.view(np.float64)
+    if order == AURA_ORDER_F32:
+        return tv.astype(np.uint32).view(np.float32).astype(np.float64)
+    if order == AURA_ORDER_F16:
+        return tv.astype(np.uint16).view(np.float16).astype(np.float64)
+    if order == AURA_ORDER_UINT64:
+        return tv.view(np.uint64)
+    if sl.phys_kind == AURA_KIND_FLOAT64:
+        return tv / float(10 ** int(sl.scale))
+    return tv
+
+
+def _time_mask(f: _File, tv: np.ndarray, tnull: np.ndarray | None, t_lo: Any, t_hi: Any) -> np.ndarray | None:
+    """Rows whose time is inside [t_lo, t_hi] (bounds of _File.bound, in the column's own domain), compared
+    in the column's order; never a null or NaN time. None when all rows are."""
+    x = _ts_values(f, tv)
+    lo, hi = t_lo, t_hi
+    if x.dtype == np.float64 and not f.ts_is_float():  # integer ticks read as floats: compare floats
+        k = 10 ** int(f.sc.slots[f.ts_idx].scale)  # type: ignore[index]
+        lo = None if lo is None else lo / k
+        hi = None if hi is None else hi / k
+    cast = x.dtype.type
+    pm = np.ones(len(x), dtype=np.bool_)
     if lo is not None:
-        pm &= tv >= lo
+        pm &= x >= cast(lo)
     if hi is not None:
-        pm &= tv <= hi
+        pm &= x <= cast(hi)
     if tnull is not None:
         pm &= tnull == 0
     return None if pm.all() else pm
@@ -4010,12 +4163,14 @@ def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | Non
         raise ValueError(f"depth must be between 1 and 64, got {k}")
     px_slot = next((i for i in range(f.nslots) if f.sc.slots[i].pred_op == AURA_OP_LADDER), None)
     ts_arr = np.zeros(p_rows, dtype=np.int64)
+    ts_nulls = np.zeros(p_rows, dtype=np.uint8)
     dt = np.float64 if as_float else np.int64
     bid_px, bid_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
     ask_px, ask_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
     if p_rows > 0:
-        _check(f.lib.aura_file_read_depth(
+        _check(f.lib.aura_file_read_depth_ex(
             f.ptr, b0, b1, k, int(as_float), ts_arr.ctypes.data_as(POINTER(c_int64)),
+            ts_nulls.ctypes.data_as(POINTER(c_uint8)),
             bid_px.ctypes.data_as(c_void_p), bid_qty.ctypes.data_as(c_void_p),
             ask_px.ctypes.data_as(c_void_p), ask_qty.ctypes.data_as(c_void_p),
             int(threads), int(verify_crc)), "read failed")
@@ -4030,12 +4185,12 @@ def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | Non
     if sl.phys_kind == AURA_KIND_FLOAT64:
         tv = ts_arr.view(np.float64) if sl.scale == 255 else ts_arr / 10.0 ** int(sl.scale)
     if (t_lo is not None or t_hi is not None) and p_rows > 0:
-        mask = _time_mask(f, tv, None, t_lo, t_hi)
+        mask = _time_mask(f, ts_arr, ts_nulls, t_lo, t_hi)  # a null time is never in a range
         if mask is not None:
-            ts_arr, tv = ts_arr[mask], tv[mask]
+            ts_arr, tv, ts_nulls = ts_arr[mask], tv[mask], ts_nulls[mask]
             books = {k: v[mask] for k, v in books.items()}
     out_f64 = sl.phys_kind == AURA_KIND_FLOAT64 and (as_float or sl.scale == 255)
-    ts_out = _finish_numpy(f, f.ts_idx, tv if out_f64 else ts_arr, None, as_float)
+    ts_out = _finish_numpy(f, f.ts_idx, tv if out_f64 else ts_arr, ts_nulls, as_float)
     return {f.names[f.ts_idx]: ts_out, **books}
 
 
@@ -4166,12 +4321,8 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
             req = msg + [wide[k] for k, tag in (("price", "px"), ("qty", "qt"))
                          if any(d[tag] in wide_unfold_cols for d in levels)]
 
-        t_lo, t_hi = f.bound(start, "start"), f.bound(end, "end")
+        t_lo, t_hi, b0_val, b1_val, _, _ = f.select_time(start, end)
         filtering = t_lo is not None or t_hi is not None
-        b0, b1, pr_, cr_ = c_int64(), c_int64(), c_int64(), c_int64()
-        _check(f.lib.aura_file_select_blocks(
-            f.ptr, int(t_lo is not None), int(t_lo or 0), int(t_hi is not None), int(t_hi or 0),
-            byref(b0), byref(b1), byref(pr_), byref(cr_)))
         name_to_idx = {nm: i for i, nm in enumerate(f.names)}
         want = [name_to_idx[nm] for nm in req]
         where_slots = {idx for idx, _ in axis0_where}
@@ -4188,7 +4339,7 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
             raise MemoryError("could not allocate a scan buffer")
         consecutive_hits = 0
         try:
-            for b in range(int(b0.value), int(b1.value)):
+            for b in range(b0_val, b1_val):
                 raw: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
                 pm: np.ndarray | None = None
                 use_two_phase = bool(phase1_slots and (other_slots or f.ngroups > 0) and consecutive_hits < 2)
@@ -4383,16 +4534,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         nblocks = int(lib.aura_file_num_blocks(f.ptr))
         parent_rows = int(lib.aura_file_parent_rows(f.ptr))
         child_rows = int(lib.aura_file_child_rows(f.ptr))
-        time_range = None
-        if f.ts_idx is not None and nblocks:
-            lo = min(lib.aura_file_block_info(f.ptr, b).contents.min_ts for b in range(nblocks))
-            hi = max(lib.aura_file_block_info(f.ptr, b).contents.max_ts for b in range(nblocks))
-            time_range = (int(lo), int(hi))
-            tsl = f.sc.slots[f.ts_idx]
-            if tsl.phys_kind == AURA_KIND_FLOAT64:  # stored ticks (or bits) -> the column's own values
-                conv = (lambda x: float(np.int64(x).view(np.float64))) if tsl.scale == 255 else \
-                    (lambda x: x / 10 ** int(tsl.scale))
-                time_range = (conv(time_range[0]), conv(time_range[1]))
+        time_range = f.time_range() if f.ts_idx is not None else None
         flat_book = f.book is not None and f.book.get("layout") == "flat"
         stored = cols
         if f.book is not None and f.book.get("layout") in ("flat", "wide") and f.ngroups == 2:

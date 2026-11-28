@@ -158,6 +158,39 @@ def test_omit_when_zero_keeps_nulls_and_values_on_absent_rows():
         assert np.where(vn == 0, vals[1], 0).tolist() == np.where(vn == 0, v, 0).tolist()
 
 
+def test_omit_when_zero_keeps_nulls_of_a_string_column_on_absent_rows():
+    """A string id on an absent row is ignored by contract, but a null there still has to come back."""
+    S = schema([dict(name="c", kind=0, op=RAW), dict(name="s", kind=C.AURA_KIND_STR, flags=NULLABLE | OMIT, op=RAW,
+                                                     cond=0)])
+    c = np.array([0, 1, 0, 1, 0, 3], np.int64)
+    for ids, sn in [([0, 1, 0, 0, 0, 1], [1, 0, 0, 0, 0, 0]),     # a null on an absent row
+                    ([9, 1, -4, 0, 0, 1], [1, 0, 0, 0, 0, 0]),    # ... and ids out of range on absent rows
+                    ([9, 1, -4, 0, 0, 1], [0, 0, 0, 0, 0, 0])]:   # the rule holds: absent rows stay omitted
+        ids, sn = np.array(ids, np.int32), np.array(sn, np.uint8)
+        rc, data, _ = write(S, [(6, 0, None, [i64(c), (ids, sn, False)])], dicts={1: ["a", "b"]})
+        assert rc == 0
+        f = File(data)
+        assert f.rc == 0
+        rc, res = f.read({1: (np.int32, 6, False)})
+        f.close()
+        assert rc == 0, rc
+        assert res[1][1][:6].tolist() == sn.tolist()
+        present = (c != 0) & (sn == 0)
+        assert res[1][0][:6][present].tolist() == ids[present].tolist()
+
+    # a column predicted from the string column must not see the ignored ids either
+    c = np.array([1, 0, 1, 0, 1, 1, 0, 1], np.int64)
+    ids = np.array([0, 7, 1, -3, 0, 1, 5, 0], np.int32)
+    v = np.array([100, 5, 200, 6, 110, 210, 7, 120], np.int64)
+    for op in (12, 13, DIFF):  # KEY_STEP, KEY_STATE, DIFF
+        S = schema([dict(name="c", kind=0, op=RAW), dict(name="s", kind=C.AURA_KIND_STR, flags=OMIT, op=RAW, cond=0),
+                    dict(name="v", kind=0, op=op, ra=1)])
+        rc, data, final = write(S, [(8, 0, None, [i64(c), (ids, None, False), i64(v)])], dicts={1: ["a", "b"]})
+        assert rc == 0 and final[2][:2] == (op, 1)
+        vals, _ = read_i64(data, {2: 8})
+        assert vals[2].tolist() == v.tolist(), op
+
+
 # ------------------------------------------------------------------------------------------------ value ranges
 
 def test_extreme_steps_and_prices_round_trip():
@@ -182,6 +215,22 @@ def test_extreme_steps_and_prices_round_trip():
     assert rc == 0
     vals, _ = read_i64(data, {1: 4, 2: 4}, with_gc=2)
     assert vals[1].tolist() == px.tolist() and vals[2].tolist() == qty.tolist()
+
+
+def test_book_seed_with_levels_almost_2_64_ticks_apart():
+    """The block-start seed stores resting prices as gaps; levels further apart than INT64_MAX must wrap, not
+    overflow (UBSan: signed integer overflow in bht_write_seed)."""
+    S = schema([dict(name="ts", kind=0), dict(name="price", kind=0, axis=1, op=LADDER),
+                dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=C.AURA_KEY_GROUP_PRICE,
+               block_target=1)
+    for px in ([capi.I64MAX - 1, capi.I64MIN + 1, 7], [capi.I64MIN + 1, capi.I64MAX - 1, capi.I64MAX - 2]):
+        px = np.array(px, np.int64)
+        qty = np.array([5, 7, 3], np.int64)
+        rc, data, _ = write(S, [(3, 3, [np.ones(3, np.int64), np.zeros(3, np.int64)],
+                                 [i64(np.arange(3)), i64(px), i64(qty)])])
+        assert rc == 0
+        vals, _ = read_i64(data, {1: 3, 2: 3}, with_gc=2)
+        assert vals[1].tolist() == px.tolist() and vals[2].tolist() == qty.tolist()
 
 
 def test_fixed_interval_grid():
@@ -286,6 +335,27 @@ def test_batches_with_bad_group_counts_or_undeclared_nulls_are_refused():
     assert rc == ERR_ARGS and data is None
     rc, data, _ = write(schema([dict(name="v", kind=0)]), [(2, 0, None, [(np.array([5, 6], np.int64), nulls * 0, False)])])
     assert rc == 0  # an all-clear mask is fine
+
+
+def test_book_prices_and_quantities_given_as_doubles_must_be_finite():
+    """A price-keyed book refuses a bad price or quantity in the batch that holds it, doubles included: a NaN
+    or infinity (and a negative or NaN quantity) is AURA_ERR_ARGS from write_batch, not a failure at finish."""
+    S = lambda: schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, scale=2, op=LADDER),  # noqa: E731
+                        dict(name="qty", kind=0, axis=1, scale=4, op=STATE, ra=1)],
+                       num_groups=2, key_mode=C.AURA_KEY_GROUP_PRICE)
+    gcs = [np.array([1, 1], np.int64), np.array([1, 0], np.int64)]
+    good_px, good_qty = [100.25, 100.5, 100.0], [1.5, 0.0, 2.0]
+    nan, inf = float("nan"), float("inf")
+    for px, qty in [([nan, 100.5, 100.0], good_qty), ([100.25, inf, 100.0], good_qty), ([100.25, 100.5, -inf], good_qty),
+                    (good_px, [nan, 0.0, 2.0]), (good_px, [1.5, inf, 2.0]), (good_px, [1.5, 0.0, -2.0])]:
+        cols = [i64([1, 2]), (np.array(px, np.float64), None, True), (np.array(qty, np.float64), None, True)]
+        rc, data, _ = write(S(), [(2, 3, gcs, cols)])
+        assert rc == ERR_ARGS and data is None, (px, qty)
+    cols = [i64([1, 2]), (np.array(good_px, np.float64), None, True), (np.array(good_qty, np.float64), None, True)]
+    rc, data, _ = write(S(), [(2, 3, gcs, cols)])
+    assert rc == 0
+    vals, _ = read_i64(data, {1: 3, 2: 3}, with_gc=2)
+    assert vals[1].tolist() == [10025, 10050, 10000] and vals[2].tolist() == [15000, 0, 20000]
 
 
 def test_depth_view_needs_an_order_book_and_plain_columns_report_no_nulls():
