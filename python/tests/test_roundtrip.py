@@ -531,6 +531,17 @@ def test_held_values_with_null_stretches_are_stored_as_runs() -> None:
     assert aura.info(b)["columns"][0]["compressed_bytes"] < 12 * runs
 
 
+def test_values_held_for_two_rows_cost_about_the_values_once() -> None:
+    """Runs as short as two rows are stored as runs (L_RLE) when that is smaller: the run lengths are then
+    almost free. Runs were only tried with at least three rows per run on average."""
+    u = rng(5).integers(0, 1 << 20, 30_000)
+    once = aura.write_bytes(pa.table({"x": u}))
+    twice = aura.write_bytes(pa.table({"x": np.repeat(u, 2)}))
+    assert_tables_identical(aura.read(twice, as_arrow=True), pa.table({"x": np.repeat(u, 2)}))
+    a, b = (aura.info(x)["columns"][0]["compressed_bytes"] for x in (once, twice))
+    assert b <= a + 64, (a, b)  # was 82,882 B against 75,390 B
+
+
 @pytest.mark.parametrize("order", [["ts", "high", "low", "open", "close", "side"],
                                    ["side", "close", "open", "low", "high", "ts"]])
 def test_column_order_does_not_change_what_is_found(order: list[str]) -> None:

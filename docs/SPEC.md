@@ -634,7 +634,13 @@ earlier decimal columns whose product lands within 1/16 of the value on 3 of the
 order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
 and the six best others whose estimate is within 15% of the best, and a candidate replaces the current
 choice only when it is at least 1% smaller, simpler predictors first. Contexts are then searched the same way: every mode against every earlier
-column, ranked by the estimate per context class, the six best priced by the coder. Column names are
+column, ranked by the estimate per context class, the six best priced by the coder. A further level
+column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
+quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
+at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
+follows the book's slots and is not nullable, one more `STATE` column (replayed with the book, 7.3, so it
+is charged the decode work it adds to reads of the book quantity). These are priced by the coder against
+the plan above (`plan_child_level`). Column names are
 used only to pick the time slot when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
 the format; any plan that satisfies 3.4 is valid.
@@ -738,9 +744,10 @@ or a sign bit under `CF_UNSIGNED` is invalid. After all items, `ceil(bits_read /
 Writer side (for reference): `g` is the GCD of the absolute normal values (1 if any is `INT64_MIN` or
 there are none); dictionary values and escapes code `x / g`. Dictionary entries are ordered by descending
 frequency. With `CF_DECIMAL` the writer divides an escape's `u` by 10 while it is a multiple of 10 (at
-most 18 times) and records the count in `e`. `CF_COPY` is considered only for lanes without specials, at
-least 128 items, and profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent
-earlier equal value, if within 8.
+most 18 times) and records the count in `e`. `CF_COPY` is considered for lanes of at least 128 items and
+profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent earlier equal value,
+if within 8, and the writer only copies from items that are not special codes (a copy of a special
+item would read its value 0).
 
 ### 6.4 Symbol coders
 
@@ -888,7 +895,7 @@ special) `run_len_m1[j] + 1` times; the runs fill the `n` items in order, so wit
 run `j`, `run_len_m1[j] < n - pos`, and after the last run `pos == n`. The outer lane's contexts, if any,
 are not used.
 
-The writer considers `L_RLE` when `n >= 32` and the lane has `R <= n / 3` runs (an item and its
+The writer considers `L_RLE` when `n >= 32` and the lane has `R <= n / 2` runs (an item and its
 predecessor are in one run when both carry the same special, or both are normal with the same value), and
 writes it only when it is strictly smaller than the `L_CDE` encoding of the same items.
 

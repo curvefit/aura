@@ -597,3 +597,139 @@ def test_deep_wide_snapshots_unfold_contiguous_and_single_pass(missing):
         assert data.flags.c_contiguous, k
     assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
 
+
+
+# ----------------------------------------------------------------------- level columns besides the quantity
+
+def level_book(msgs: int = 3000, seed: int = 11, levels: int = 20, tick: float = 0.5) -> pa.Table:
+    """Book updates with two more level columns: `reg_qty`, a second quantity that is never above `qty`
+    (equal to it on 4 updates in 5), and `orders`, the number of orders at the level, which mostly keeps
+    its value from one update of the level to the next. Both are 0 when the level is removed."""
+    r = np.random.default_rng(seed)
+    book: dict[tuple[int, float], tuple[float, int]] = {}
+    rows = []
+    t, mid = 1_700_000_000_000, 60_000.0
+    for _ in range(msgs):
+        t += int(r.integers(1, 40))
+        ups = []
+        for _ in range(int(r.integers(1, 6))):
+            side = int(r.integers(0, 2))
+            p = mid + (-1 if side == 0 else 1) * tick * int(r.integers(1, levels + 1))
+            old = book.get((side, p))
+            if old is not None and r.random() < 0.25:
+                q, o, v = 0.0, 0, 0.0
+            else:
+                q = round(int(r.integers(1, 5000)) / 1000, 3)
+                o = int(r.geometric(0.05)) if old is None else max(1, old[1] + int(r.choice([-1, 0, 1], p=[0.35, 0.4, 0.25])))
+                v = q if r.random() < 0.8 else round(q * r.random(), 3)
+            ups.append((side, p, q, o, v))
+        ups.sort(key=lambda u: u[0])
+        for side, p, q, o, v in ups:
+            if q == 0:
+                book.pop((side, p), None)
+            else:
+                book[(side, p)] = (q, o)
+            rows.append((t, "ask" if side else "bid", p, q, o, v))
+    c = list(zip(*rows))
+    return pa.table({"ts": np.array(c[0], np.int64), "side": pa.array(c[1]), "price": np.array(c[2]),
+                     "qty": np.array(c[3]), "orders": np.array(c[4], np.int64), "reg_qty": np.array(c[5])})
+
+
+def stored(data: bytes) -> dict:
+    return {c["name"]: c for c in aura.info(data)["stored_columns"]}
+
+
+def test_a_second_quantity_below_the_book_quantity_is_stored_as_the_difference():
+    """Issue #24: the planner chose the difference from the book quantity only when it was never negative,
+    and otherwise kept the values as they are, at about 3.5 times the size."""
+    t = level_book()
+    b = aura.write_book(None, t)
+    assert_tables_identical(aura.read(b, as_arrow=True), t)
+    by = stored(b)
+    assert by["reg_qty"]["predictor"] == "diff" and by["reg_qty"]["refers_to"] == ["qty"]
+    assert by["reg_qty"]["compressed_bytes"] * 3 < by["qty"]["compressed_bytes"]
+    # what a level column is called does not change how it is stored
+    renamed = t.rename_columns(["ts", "side", "price", "qty", "c1", "c2"])
+    b2 = aura.write_book(None, renamed)
+    assert_tables_identical(aura.read(b2, as_arrow=True), renamed)
+    by2 = stored(b2)
+    for a, z in (("orders", "c1"), ("reg_qty", "c2")):
+        assert (by2[z]["predictor"], by2[z]["compressed_bytes"]) == (by[a]["predictor"], by[a]["compressed_bytes"]), a
+    # an order count that persists per level is predicted per level rather than stored as it is
+    assert by["orders"]["predictor"] != "raw"
+
+
+def venue_book(msgs: int = 3000, seed: int = 3, levels: int = 10, venues: int = 2, tick: float = 0.5):
+    """A consolidated book of several venues: group 2v holds venue v's bids and 2v + 1 its asks, so one price
+    rests in several groups at once. Per level a quantity and the number of orders, which mostly keeps its
+    value from one update of the level to the next."""
+    r = np.random.default_rng(seed)
+    ng = 2 * venues
+    book: dict[tuple[int, int], tuple[int, int]] = {}
+    ts, counts = [], [[] for _ in range(ng)]
+    px, qty, orders = [], [], []
+    t, mid = 1_700_000_000_000, 120_000
+    for _ in range(msgs):
+        t += int(r.integers(1, 40))
+        ups: dict[int, dict[int, tuple[int, int]]] = {g: {} for g in range(ng)}
+        for _ in range(int(r.integers(1, 8))):
+            g = int(r.integers(0, ng))
+            p = mid + (-1 if g % 2 == 0 else 1) * int(r.integers(1, levels + 1))
+            old = book.get((g, p))
+            if old is not None and r.random() < 0.1:
+                q, o = 0, 0
+            else:
+                q = int(r.integers(1, 5000))
+                o = int(r.geometric(0.02)) if old is None else \
+                    (old[1] if r.random() < 0.85 else max(1, old[1] + int(r.choice([-1, 1]))))
+            ups[g][p] = (q, o)
+        ts.append(t)
+        for g in range(ng):
+            counts[g].append(len(ups[g]))
+            for p, (q, o) in ups[g].items():
+                if q == 0:
+                    book.pop((g, p), None)
+                else:
+                    book[(g, p)] = (q, o)
+                px.append(p)
+                qty.append(q)
+                orders.append(o)
+    groups = [(f"g{g}", -1 if g % 2 == 0 else 1, np.array(counts[g], np.int64)) for g in range(ng)]
+    child = {"price": np.array(px, np.int64), "qty": np.array(qty, np.int64), "orders": np.array(orders, np.int64)}
+    return {"ts": np.array(ts, np.int64)}, groups, child
+
+
+@pytest.mark.parametrize("block_size", [256, 65_536])
+def test_a_level_column_that_persists_per_level_is_replayed_with_the_book(block_size):
+    """Issue #25: only the book quantity could be a STATE column, although the book replays up to eight. An
+    order count that keeps its value per level, in a book where two venues' levels share prices, is coded
+    against the book's levels (keyed by group and price) rather than by price alone."""
+    par, groups, child = venue_book()
+    b = aura.write_bytes(par, groups=groups, child_data=child, block_size=block_size)
+    back = aura.read(b, nested=True)
+    for k, v in {**par, **child}.items():
+        assert_arrays_identical(back[k], v, k)
+    by = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert by["orders"]["predictor"] == "state" and by["qty"]["predictor"] == "state"
+    alone = aura.write_bytes(par, groups=groups, child_data={k: child[k] for k in ("price", "qty")},
+                             block_size=block_size)
+    want, got = aura.read(alone, depth=4), aura.read(b, depth=4)
+    for k in want:
+        assert_arrays_identical(got[k], want[k], k)
+    assert aura.read(b, columns=["orders"])["orders"].tolist() == child["orders"].tolist()
+
+
+@pytest.mark.parametrize("decimals", [None, 4])
+def test_a_notional_level_column_stays_predicted_when_levels_are_removed(decimals):
+    """notional = price * qty is 0 on every removed level. A column named like a quantity used to be stored
+    as it is (omit-when-zero, raw) as soon as one quantity was 0, which cost 26.7 MB on a 3.9M-row book where
+    the product predicts every value exactly."""
+    flat, _ = simulate(3000, snap_every=10**9, seed=7)
+    assert (flat["qty"] == 0).any()
+    notional = flat["price"] * flat["qty"]
+    tbl = pa.table({**flat, "notional": notional if decimals is None else np.round(notional, decimals)})
+    b = aura.write_book(None, tbl)
+    assert_tables_identical(aura.read(b, as_arrow=True), tbl)
+    by = stored(b)
+    assert by["notional"]["predictor"] == ("float_expr" if decimals is None else "product")
+    assert by["notional"]["refers_to"] == ["price", "qty"] and by["notional"]["compressed_bytes"] < 64
