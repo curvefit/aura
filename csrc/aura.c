@@ -2,9 +2,13 @@
    - Two-axis relational model (Parent + optional Child groups)
    - Causal Column DAG (256-bit deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
-   - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL intrinsics)
+   - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL or AArch64 NEON
+     intrinsics)
 */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1 /* sysconf(_SC_NPROCESSORS_ONLN) is outside POSIX */
+#endif
 
 #include "aura.h"
 
@@ -20,14 +24,29 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* SIMD kernels are chosen at compile time. On x86-64, -mavx2 (with -mbmi2 -mpopcnt -mpclmul) selects the AVX2
+   kernels. On little-endian AArch64, NEON is part of the base architecture and always used; the CRC32 and
+   PMULL instructions are optional extensions, used only when the compiler targets them (__ARM_FEATURE_CRC32,
+   __ARM_FEATURE_AES, both on by default for Apple Silicon). Defining AURA_NO_SIMD (the build scripts then also
+   leave out the x86 -m flags) builds the portable C code only; every SIMD kernel must give exactly its result. */
 #if defined(__x86_64__) || defined(_M_X64)
 /* Every x86 intrinsic family used below (AVX2, BMI2, PCLMUL, SSE4.1) needs the header, and each can be on
    without AVX2 (e.g. -march=x86-64-v3 -mno-avx2 keeps BMI2). */
 #if defined(__AVX2__) || defined(__BMI2__) || defined(__PCLMUL__) || defined(__SSE4_1__)
 #include <immintrin.h>
 #endif
-#if defined(__AVX2__)
+#if defined(__AVX2__) && !defined(AURA_NO_SIMD)
 #define AURA_HAS_AVX2 1
+#endif
+#elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && !defined(AURA_NO_SIMD)
+#include <arm_neon.h>
+#define AURA_HAS_NEON 1
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#define AURA_HAS_ARM_CRC32 1
+#endif
+#if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
+#define AURA_HAS_ARM_PMULL 1
 #endif
 #endif
 
@@ -218,6 +237,22 @@ const char *aura_strerror(int err) {
         case AURA_ERR_OVERFLOW: return "value out of range for the column";
         default:                return "unknown error";
     }
+}
+
+const char *aura_simd(void) {
+#if defined(AURA_HAS_AVX2)
+    return "avx2";
+#elif defined(AURA_HAS_NEON) && defined(AURA_HAS_ARM_CRC32) && defined(AURA_HAS_ARM_PMULL)
+    return "neon+crc32+pmull";
+#elif defined(AURA_HAS_NEON) && defined(AURA_HAS_ARM_CRC32)
+    return "neon+crc32";
+#elif defined(AURA_HAS_NEON) && defined(AURA_HAS_ARM_PMULL)
+    return "neon+pmull";
+#elif defined(AURA_HAS_NEON)
+    return "neon";
+#else
+    return "none";
+#endif
 }
 
 /* =========================================================================

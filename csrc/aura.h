@@ -416,6 +416,9 @@ int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, const A
 /* Utility: CRC32 (zlib-compatible, PCLMUL accelerated) & error string */
 uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);
 const char *aura_strerror(int err);
+/* The SIMD kernels this build of the core uses, as fixed at compile time: "avx2", "neon", "neon+crc32+pmull",
+   ... or "none" for the portable code. Every build reads and writes the same bytes. */
+const char *aura_simd(void);
 
 #ifdef __cplusplus
 }
