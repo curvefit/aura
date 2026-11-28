@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import os
 import platform
+import shlex
 import subprocess
 from ctypes import (
     POINTER,
@@ -217,7 +218,8 @@ def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
     """Compile csrc/aura.c for this machine into the cache (once per source, CPU and flags) and return its path.
 
     simd=None follows AURA_NO_SIMD (set and not "0": portable code); True/False forces the SIMD kernels (AVX2 on
-    x86-64, NEON on arm64/aarch64) on or off."""
+    x86-64, NEON on arm64/aarch64) on or off. CC and CFLAGS are honoured (on Linux aarch64, for example,
+    CFLAGS=-march=armv8.2-a+crypto adds the CRC32 and PMULL kernels)."""
     arch = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
     if arch not in ("x86_64", "aarch64"):
@@ -228,16 +230,17 @@ def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
     if simd is None:
         simd = os.environ.get("AURA_NO_SIMD", "") in ("", "0")
     flags = (_X86_SIMD_FLAGS if arch == "x86_64" else []) if simd else ["-DAURA_NO_SIMD"]
+    flags = shlex.split(os.environ.get("CFLAGS", "")) + flags
+    cc = os.environ.get("CC", "cc")
     h_bytes = (csrc / "aura.h").read_bytes()
     c_bytes = (csrc / "aura.c").read_bytes()
-    key = h_bytes + b"\0" + c_bytes + arch.encode() + " ".join(flags).encode()
+    key = h_bytes + b"\0" + c_bytes + "\0".join([arch, cc, *flags]).encode()
     digest = hashlib.sha256(key).hexdigest()[:16]
     cache_dir = _cache_dir()
     ext = ".dylib" if platform.system() == "Darwin" else ".so"
     so_path = cache_dir / f"libaura_{digest}{ext}"
     if so_path.is_file():
         return so_path
-    cc = os.environ.get("CC", "cc")
     cmd = [cc, "-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}", *flags,
            str(csrc / "aura.c"), "-o", "", "-lpthread", "-lm"]
     tmp_so = cache_dir / f".tmp_{os.getpid()}_{so_path.name}"
