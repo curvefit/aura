@@ -2921,7 +2921,38 @@ class _File:
     # -- dictionary strings -------------------------------------------------------------------------
 
     def str_dict(self, i: int) -> tuple[np.ndarray, np.ndarray]:
-        """(offsets int64[count + 1], bytes uint8) copies of slot i's dictionary."""
+        """(offsets int64[count + 1], bytes uint8) copies of slot i's dictionary, read-only, made once per
+        open file (a scan asks for them on every block)."""
+        cache = self.__dict__.setdefault("_str_dicts", {})
+        got = cache.get(i)
+        if got is None:
+            got = cache[i] = self._str_dict(i)
+            for a in got:
+                a.flags.writeable = False
+        return got
+
+    def dict_objects(self, i: int, binary: bool) -> np.ndarray:
+        """Slot i's strings (bytes when binary) as an object array, then None for null rows; made once
+        per open file."""
+        cache = self.__dict__.setdefault("_dict_objects", {})
+        vals = cache.get((i, binary))
+        if vals is None:
+            offs, data = self.str_dict(i)
+            n_dict = len(offs) - 1
+            vals = np.empty(n_dict + 1, dtype=object)
+            if pa is not None and n_dict:
+                vals[:n_dict] = _dict_arrow(offs, data, binary).to_numpy(zero_copy_only=False)
+            else:
+                raw = data.tobytes()
+                for k in range(n_dict):
+                    piece = raw[int(offs[k]):int(offs[k + 1])]
+                    vals[k] = piece if binary else piece.decode("utf-8", errors="replace")
+            vals[n_dict] = None
+            vals.flags.writeable = False
+            cache[(i, binary)] = vals
+        return vals
+
+    def _str_dict(self, i: int) -> tuple[np.ndarray, np.ndarray]:
         cnt = c_int64()
         offs = POINTER(c_int64)()
         data = POINTER(c_uint8)()
@@ -3050,18 +3081,9 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
             arr = np.array([(int(h) << 64) | (int(l) & 0xFFFFFFFFFFFFFFFF) for l, h in zip(lo, hi)], dtype=object)
             return np.ma.MaskedArray(arr, nb != 0) if has_null else arr
     if kind == AURA_KIND_STR:
-        offs, data = f.str_dict(i)
-        raw = data.tobytes()
         binary = "binary" in T.dict_value_type(lg)
-        n_dict = len(offs) - 1
-        vals = np.empty(n_dict + 1, dtype=object)
-        if pa is not None and n_dict:
-            vals[:n_dict] = _dict_arrow(offs, data, binary).to_numpy(zero_copy_only=False)
-        else:
-            for k in range(n_dict):
-                piece = raw[int(offs[k]):int(offs[k + 1])]
-                vals[k] = piece if binary else piece.decode("utf-8", errors="replace")
-        vals[n_dict] = None
+        vals = f.dict_objects(i, binary)
+        n_dict = len(vals) - 1
         if n_dict == 0:
             return vals[np.zeros(len(arr), dtype=np.intp)]
         # the int32 ids index the strings as they are (widening them first cost a copy and its fresh pages)
@@ -4334,7 +4356,10 @@ def _c_view(ptr: Any, ct: Any, shape: tuple[int, ...]) -> np.ndarray:
     """A copy of `shape` items of C type `ct` at `ptr`; empty when there are none (the pointer may be NULL)."""
     if shape[0] == 0 or not ptr:
         return np.zeros(shape, dtype=np.dtype(ct))
-    return np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=shape).copy()
+    src = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=shape)
+    out = _empty(shape, src.dtype)  # a scan copies every block: reuse pool memory, not fresh pages
+    np.copyto(out, src)
+    return out
 
 
 def _wide_request(meta: dict[str, Any], columns: Iterable[str] | None) -> tuple[list[str], list[str], list[str]]:

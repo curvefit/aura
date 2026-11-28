@@ -223,3 +223,30 @@ def test_integer_text_at_every_digit_count():
     v = np.array([x for x in v if -2**63 <= x < 2**63], np.int64)
     for threads in (1, 3):
         assert aura._int_text(C.load_lib(), v, None, None, threads).to_pylist() == [str(int(x)) for x in v]
+
+
+def test_scan_blocks_share_one_dictionary_and_own_their_rows(tmp_path):
+    # a scan builds a text column's strings once per file, and each block's arrays are its own
+    rng = np.random.default_rng(2)
+    n = 5000
+    words = np.array(["XNAS", "ARCX", "", "€uro", None], dtype=object)
+    t = pa.table({"ts": np.arange(n, dtype=np.int64), "venue": pa.array(words[rng.integers(0, 5, n)].tolist()),
+                  "px": rng.integers(0, 100, n).astype(np.float64)})
+    p = tmp_path / "s.aura"
+    aura.write(p, t, block_size=512)
+    blocks = list(aura.scan(p))
+    assert len(blocks) == 10
+    got = np.concatenate([np.ma.getdata(b["venue"]) for b in blocks])
+    want = t["venue"].to_numpy(zero_copy_only=False)
+    assert got.tolist() == want.tolist()
+    blocks[0]["px"][:] = -1  # writable and not shared with the next block
+    assert blocks[1]["px"].min() >= 0
+    assert pa.Table.from_batches(list(aura.scan(p, as_arrow=True))).equals(t)
+    f = aura._File(p, True)
+    try:
+        i = f.names.index("venue")
+        o1, d1 = f.str_dict(i)
+        o2, _ = f.str_dict(i)
+        assert o1 is o2 and not o1.flags.writeable and not d1.flags.writeable
+    finally:
+        f.close()
