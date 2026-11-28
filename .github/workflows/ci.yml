@@ -87,8 +87,9 @@ jobs:
           PYTHONPATH=python python -m pytest -q -x python/tests
 
   # ---------------------------------------------------------------- arm64: Apple Silicon and Linux arm64
-  # NEON kernels are always on for aarch64. The CRC32 and PMULL kernels need the target to enable those
-  # extensions: Apple targets do by default, generic Linux aarch64 does not, so one Linux row enables them.
+  # NEON kernels are always on for aarch64. The CRC32 and PMULL kernels are on at compile time for Apple
+  # targets; generic Linux aarch64 builds check the CPU at run time, and one Linux row enables them at compile
+  # time instead (-march=armv8.2-a+crypto).
 
   rust-arm64:
     name: Rust (${{ matrix.os }}, ${{ matrix.cc }}${{ matrix.cflags && ', +crc +crypto' || '' }})

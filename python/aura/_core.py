@@ -219,7 +219,7 @@ def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
 
     simd=None follows AURA_NO_SIMD (set and not "0": portable code); True/False forces the SIMD kernels (AVX2 on
     x86-64, NEON on arm64/aarch64) on or off. CC and CFLAGS are honoured (on Linux aarch64, for example,
-    CFLAGS=-march=armv8.2-a+crypto adds the CRC32 and PMULL kernels)."""
+    CFLAGS=-march=armv8.2-a+crypto uses the CRC32 and PMULL kernels without asking the CPU first)."""
     arch = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
     if arch not in ("x86_64", "aarch64"):

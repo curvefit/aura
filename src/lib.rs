@@ -74,8 +74,8 @@
 //! The C core is compiled by `build.rs` with the `cc` crate (`CC`, `CFLAGS` and cross-compilation
 //! settings are honoured). On x86-64 it uses AVX2, BMI2 and PCLMUL; set `AURA_NO_SIMD=1` at build time
 //! for CPUs without them. On aarch64 (Apple Silicon, Linux arm64) it uses NEON, plus the CRC32 and PMULL
-//! instructions where the target enables them. Only x86_64 and aarch64 targets are supported; every
-//! build reads and writes the same bytes.
+//! instructions where the CPU has them. Only x86_64 and aarch64 targets are supported; every build reads
+//! and writes the same bytes.
 
 #![warn(missing_docs)]
 

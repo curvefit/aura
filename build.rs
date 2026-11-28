@@ -4,9 +4,9 @@
 //!
 //! On x86-64 the core is compiled with `-mavx2 -mbmi2 -mpopcnt -mpclmul` (AVX2, Haswell or newer). On
 //! aarch64 (Apple Silicon, Linux arm64) it uses NEON, which every aarch64 CPU has, and the CRC32 and PMULL
-//! instructions when the target enables them (Apple targets do; on Linux pass for example
-//! `CFLAGS=-march=armv8.2-a+crypto`). Set `AURA_NO_SIMD=1` to build the portable scalar code paths instead,
-//! for example for older x86-64 CPUs. Files written by any of these builds are byte-identical.
+//! instructions: always on Apple targets, on Linux when the CPU reports them at run time (or always, with
+//! for example `CFLAGS=-march=armv8.2-a+crypto`). Set `AURA_NO_SIMD=1` to build the portable scalar code
+//! paths instead, for example for older x86-64 CPUs. Files written by any of these builds are byte-identical.
 
 use std::env;
 
