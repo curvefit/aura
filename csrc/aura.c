@@ -493,6 +493,67 @@ static uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
 }
 #endif
 
+#if defined(AURA_HAS_ARM_PMULL)
+/* crc_fold with PMULL: the same constants and steps, _mm_clmulepi64_si128(a, b, imm) taking the low or high
+   64 bits of a (imm bit 0) and of b (imm bit 4) */
+static inline uint64x2_t pmull_sel(uint64x2_t a, int ah, uint64x2_t b, int bh) {
+    poly64_t x = (poly64_t)(ah ? vgetq_lane_u64(a, 1) : vgetq_lane_u64(a, 0));
+    poly64_t y = (poly64_t)(bh ? vgetq_lane_u64(b, 1) : vgetq_lane_u64(b, 0));
+    return vreinterpretq_u64_p128(vmull_p64(x, y));
+}
+static inline uint64x2_t ld128(const uint8_t *p) { return vreinterpretq_u64_u8(vld1q_u8(p)); }
+static inline uint64x2_t shr_bytes(uint64x2_t x, int n) { /* _mm_srli_si128 for n = 4, 8 */
+    uint8x16_t z = vdupq_n_u8(0), v = vreinterpretq_u8_u64(x);
+    return vreinterpretq_u64_u8(n == 8 ? vextq_u8(v, z, 8) : vextq_u8(v, z, 4));
+}
+static uint32_t crc_fold_neon(uint32_t c, const uint8_t *p, int64_t n) {
+    static const uint64_t K[10] = {0x0154442bd4ULL, 0x01c6e41596ULL, 0x01751997d0ULL, 0x00ccaa009eULL,
+                                   0x0163cd6124ULL, 0, 0x01db710641ULL, 0x01f7011641ULL,
+                                   0xffffffffULL, 0xffffffffULL};
+    const uint64x2_t k1k2 = vld1q_u64(K), k3k4 = vld1q_u64(K + 2), k5 = vld1q_u64(K + 4);
+    const uint64x2_t poly = vld1q_u64(K + 6), m32 = vld1q_u64(K + 8);
+    uint64x2_t x1 = ld128(p), x2 = ld128(p + 16), x3 = ld128(p + 32), x4 = ld128(p + 48), x5;
+    x1 = veorq_u64(x1, vsetq_lane_u64((uint64_t)c, vdupq_n_u64(0), 0));
+    p += 64; n -= 64;
+    for (; n >= 64; p += 64, n -= 64) {
+        uint64x2_t x6, x7, x8;
+        x5 = pmull_sel(x1, 0, k1k2, 0); x6 = pmull_sel(x2, 0, k1k2, 0);
+        x7 = pmull_sel(x3, 0, k1k2, 0); x8 = pmull_sel(x4, 0, k1k2, 0);
+        x1 = pmull_sel(x1, 1, k1k2, 1); x2 = pmull_sel(x2, 1, k1k2, 1);
+        x3 = pmull_sel(x3, 1, k1k2, 1); x4 = pmull_sel(x4, 1, k1k2, 1);
+        x1 = veorq_u64(veorq_u64(x1, x5), ld128(p));
+        x2 = veorq_u64(veorq_u64(x2, x6), ld128(p + 16));
+        x3 = veorq_u64(veorq_u64(x3, x7), ld128(p + 32));
+        x4 = veorq_u64(veorq_u64(x4, x8), ld128(p + 48));
+    }
+    x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1); x1 = veorq_u64(veorq_u64(x1, x2), x5);
+    x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1); x1 = veorq_u64(veorq_u64(x1, x3), x5);
+    x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1); x1 = veorq_u64(veorq_u64(x1, x4), x5);
+    for (; n >= 16; p += 16, n -= 16) {
+        x5 = pmull_sel(x1, 0, k3k4, 0); x1 = pmull_sel(x1, 1, k3k4, 1);
+        x1 = veorq_u64(veorq_u64(x1, ld128(p)), x5);
+    }
+    x2 = pmull_sel(x1, 0, k3k4, 1);
+    x1 = veorq_u64(shr_bytes(x1, 8), x2);
+    x2 = shr_bytes(x1, 4);
+    x1 = veorq_u64(pmull_sel(vandq_u64(x1, m32), 0, k5, 0), x2);
+    x2 = pmull_sel(vandq_u64(x1, m32), 0, poly, 1);
+    x2 = pmull_sel(vandq_u64(x2, m32), 0, poly, 0);
+    x1 = veorq_u64(x1, x2);
+    return vgetq_lane_u32(vreinterpretq_u32_u64(x1), 1);
+}
+#endif
+
+#if defined(AURA_HAS_ARM_CRC32)
+/* The ARMv8 CRC32 instructions compute this very CRC (reflected 0xEDB88320, no inversion inside) */
+static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
+    for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); c = __crc32d(c, v); }
+    if (n >= 4) { uint32_t v; memcpy(&v, p, 4); c = __crc32w(c, v); p += 4; n -= 4; }
+    while (n-- > 0) c = __crc32b(c, *p++);
+    return c;
+}
+#endif
+
 uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
     pthread_once(&g_crc_once, crc_init);
     uint32_t c = ~seed;
@@ -503,6 +564,18 @@ uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
         p += k;
         n -= k;
     }
+#endif
+#if defined(AURA_HAS_ARM_PMULL)
+    if (n >= 64) {
+        int64_t k = n & ~(int64_t)15;
+        c = crc_fold_neon(c, p, k);
+        p += k;
+        n -= k;
+    }
+#endif
+#if defined(AURA_HAS_ARM_CRC32)
+    c = crc_arm(c, p, n);
+    n = 0;
 #endif
     return ~crc_tables(c, p, n);
 }
