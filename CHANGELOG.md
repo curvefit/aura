@@ -41,6 +41,32 @@ Reported by @lainlarp in #13 to #28.
 - `bench/compare.py` and `bench/datasets.md` compare Aura with Parquet, Arrow IPC, DBN and CSV.gz on
   public data (Binance trades and best bid/offer, Bybit 500-level book updates, UCI household power).
 
+### Platforms
+
+- arm64 is supported: Apple Silicon (macOS) and Linux arm64 (aarch64), for the Python package, the Rust
+  crate and the `aura` tool. The file format is unchanged; every build writes and reads the same bytes.
+- `setup.py` and the Python package's build-on-import pick SIMD flags for the target CPU instead of
+  passing the x86 flags everywhere (a macOS universal2 build gives them to its x86-64 slice only), honour
+  `AURA_NO_SIMD=1` and `CFLAGS`, and key their build cache by compiler and flags.
+- NEON kernels next to the AVX2 ones in the core: the interleaved rANS decoder (every alphabet, branch-free
+  renormalization), the context check, dictionary resolution (any 64-bit dictionary, not only those that
+  fit `int32`), prefix sums, the prefix XOR of flip lanes and the encoder's decimal rounding (`FCVTAS`
+  instead of a libm `llround` call). CRC32 uses PMULL folding and the CRC32 instructions: always on Apple
+  Silicon, on Linux when the CPU reports them. On the CI runners (`python/tests/simd_bench.py`: 2M-row
+  synthetic tables, every column decoded with checksums on one thread, median of 5 rounds) the NEON build
+  reads trades 1.70x and 1.76x as fast as the portable code on the macOS 15 and 26 runners and 1.24x on
+  the Linux arm64 runner, quotes 1.58x, 1.54x and 1.16x, and order-book updates 1.29x, 1.18x and 1.11x;
+  CRC32 runs at 20-24 GB/s on Apple Silicon and 15-17 GB/s on Linux arm64, against 1.5-2.3 GB/s.
+- `aura_simd()` (and `aura bench`) names the kernels a build uses on the running CPU.
+- `python/tests/test_simd.py` builds the core with and without its SIMD kernels and requires the same file
+  bytes and bit-identical reads, damaged files included; CI runs it on x86-64, Linux arm64 and macOS arm64,
+  and on Linux arm64 also with both builds under ASan and UBSan.
+- CI tests macOS 15 and 26 on Apple Silicon and Linux arm64 (gcc and clang, the Python suite, sanitizers)
+  and builds arm64 wheels with cibuildwheel (not published). The x86-64 jobs are unchanged.
+- Fixed on the way: the Rust crate failed `clippy -D warnings` on Linux aarch64, where `c_char` is
+  unsigned, and the non-UTF-8 path test failed on APFS, which refuses such names. The core defines
+  `_DARWIN_C_SOURCE` on macOS, where `sysconf(_SC_NPROCESSORS_ONLN)` is outside POSIX.
+
 ## 0.3.0
 
 ### File format

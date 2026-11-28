@@ -29,9 +29,21 @@ cargo build --release    # Rust crate and the `aura` command-line tool (target/r
 cargo install --path .   # optional: put `aura` on your PATH
 ```
 
-Requirements: a C11 compiler (gcc or clang). The Python package needs an x86-64 CPU with AVX2 (any Intel
-or AMD CPU from about 2015 on). The Rust crate also builds for x86-64 without AVX2 (`AURA_NO_SIMD=1`) and
-for aarch64, using the portable code path. Development and testing happen on Linux.
+Requirements: a C11 compiler (gcc or clang) on Linux or macOS, and an x86-64 or arm64 CPU.
+
+### Platforms
+
+| Platform | SIMD kernels | Tested in CI |
+| :--- | :--- | :--- |
+| Linux x86-64 | AVX2, BMI2, PCLMUL (Intel and AMD CPUs from about 2015 on) | gcc and clang, Python 3.10 and 3.13, ASan + UBSan |
+| Linux arm64 (aarch64) | NEON; CRC32 and PMULL when the CPU has them (checked at run time) | gcc and clang, Python 3.10 and 3.13, ASan + UBSan, wheels |
+| macOS arm64 (Apple Silicon) | NEON, CRC32, PMULL | macOS 15 and 26, Python 3.10 and 3.13, wheels |
+
+Every build writes and reads the same bytes, and CI checks that the SIMD kernels give exactly the
+results of the portable C code (`python/tests/test_simd.py`). Set `AURA_NO_SIMD=1` when building
+(`pip install`, `cargo build`) for the portable code, for example on an x86-64 CPU without AVX2.
+`aura bench` prints which kernels a build uses. macOS on Intel builds the x86-64 kernels but is not
+tested in CI; other CPUs and Windows are not supported.
 
 ## Python
 
@@ -250,7 +262,7 @@ cargo test --release                                        # Rust tests
 ```
 
 CI also runs the Python tests against builds of the core with AddressSanitizer and
-UndefinedBehaviorSanitizer, with and without AVX2. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug or send a
+UndefinedBehaviorSanitizer, with and without AVX2 on x86-64 and with and without NEON on Linux arm64. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a bug or send a
 change, and [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ## License
