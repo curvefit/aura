@@ -202,3 +202,10 @@ def test_side_values_that_are_missing_or_not_text_are_refused():
         aura.write_book(None, t, side_values=(b"\xff", b"\xfe"))
     with pytest.raises(aura.AuraTypeError, match="str or bytes"):
         aura.write_book(None, _sided(pa.array(["B", "A", "B", "A", "B"])), side_values=(1, 0))
+
+
+def test_side_values_must_differ():
+    # one value for both sides used to write a file that could not be read back
+    for side, pair in ((["B"] * 5, ("B", "B")), (["B"] * 5, ("B", b"B")), ([True] * 5, (True, 1)), ([1] * 5, (1, 1))):
+        with pytest.raises(ValueError, match="two different values"):
+            aura.write_book(None, _sided(pa.array(side)), side_values=pair)

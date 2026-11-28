@@ -1704,6 +1704,8 @@ def _split_book(
             raise ValueError(f"no column named {k!r}; available: {names}")
     scol = cols[side]
     is_ask, side_meta = _side_with_values(scol, side_values) if side_values is not None else _side_is_ask(scol)
+    if side_meta["bid"] == side_meta["ask"]:  # one value for both sides: the file could not tell them apart
+        raise ValueError(f"side_values must be two different values, got {side_values!r}")
     if scol.outer is not None:
         side_meta["outer"] = scol.outer  # string_view, a numeric dictionary: given back on read
     n = len(scol)
