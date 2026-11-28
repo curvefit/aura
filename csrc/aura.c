@@ -6586,6 +6586,8 @@ typedef struct {
     int64_t   seed_cap;
     int64_t   seed_off[AURA_MAX_GROUPS];
     int64_t   seed_cnt[AURA_MAX_GROUPS];
+    int64_t  *dense_buf;  /* direct-indexed book (dense_replay): per group curr and prev of each state column */
+    int64_t   dense_cap;
 } WorkerScratch;
 
 static void ws_free(WorkerScratch *ws) {
@@ -6598,6 +6600,7 @@ static void ws_free(WorkerScratch *ws) {
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
     for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
     free(ws->seed_buf);
+    free(ws->dense_buf);
 }
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
@@ -6789,6 +6792,99 @@ static int seed_to_bht(const WorkerScratch *ws, BookHT *b, int n_groups, int n_s
     return 0;
 }
 
+/* STATE replay (7.2, 7.3) of a block without snapshot messages into direct-indexed arrays: entry (g, key) is
+   index key - base of group g's arrays, so there is no hashing and no table to grow. Used when the keys of
+   the block and its seed span a narrow range (the work to clear the arrays stays proportional to the rows);
+   otherwise the caller replays with the BookHT. A block with snapshots also goes to the BookHT, which keeps
+   the list of resting levels that clearing needs. Returns 1 when done, 0 when the block does not qualify,
+   -2 when out of memory. */
+static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent, int64_t n_child,
+                        int64_t *const *gc, const int64_t *keys, int n_state_cols, int64_t *const *sres,
+                        uint8_t *const *sspc, int64_t *const *sout) {
+    const int ng = s->num_groups;
+    if (n_child <= 0 || n_state_cols < 1) return 0;
+    int64_t lo = keys[0], hi = keys[0];
+    for (int64_t i = 1; i < n_child; i++) {
+        lo = keys[i] < lo ? keys[i] : lo;
+        hi = keys[i] > hi ? keys[i] : hi;
+    }
+    int64_t seed_total = 0;
+    for (int g = 0; g < ng; g++) {
+        const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+        for (int64_t j = 0; j < ws->seed_cnt[g]; j++) {
+            lo = sk[j] < lo ? sk[j] : lo;
+            hi = sk[j] > hi ? sk[j] : hi;
+        }
+        seed_total += ws->seed_cnt[g];
+    }
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1; /* exact: lo <= hi */
+    if (span == 0 || span > (1u << 20) || span > 4 * (uint64_t)(n_child + seed_total) + 4096) return 0;
+    int64_t per = (int64_t)span * 2 * n_state_cols; /* curr and prev of each state column */
+    int64_t need = per * ng;
+    if (ws->dense_cap < need) {
+        int64_t *nb = (int64_t *)realloc(ws->dense_buf, sizeof(int64_t) * (size_t)need);
+        if (!nb) return -2;
+        ws->dense_buf = nb;
+        ws->dense_cap = need;
+    }
+    memset(ws->dense_buf, 0, sizeof(int64_t) * (size_t)need);
+    const int64_t sp = (int64_t)span;
+    for (int g = 0; g < ng; g++) {
+        int64_t *curr = ws->dense_buf + per * g;
+        const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+        int64_t cnt = ws->seed_cnt[g];
+        for (int64_t j = 0; j < cnt; j++) {
+            int64_t idx = (int64_t)((uint64_t)sk[j] - (uint64_t)lo);
+            for (int sc = 0; sc < n_state_cols; sc++) curr[sc * sp + idx] = sk[cnt * (1 + sc) + j];
+        }
+    }
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        for (int g = 0; g < ng; g++) {
+            int64_t cnt = gc[g][m];
+            if (cnt <= 0) continue;
+            int64_t *curr = ws->dense_buf + per * g, *prev = curr + sp * n_state_cols;
+            const int64_t *kk = keys + pos;
+            if (n_state_cols == 1) {
+                const int64_t *rr = sres[0] + pos;
+                const uint8_t *cc = sspc[0] + pos;
+                int64_t *oo = sout[0] ? sout[0] + pos : NULL;
+                for (int64_t k = 0; k < cnt; k++) {
+                    int64_t idx = (int64_t)((uint64_t)kk[k] - (uint64_t)lo);
+                    uint8_t spc = cc[k];
+                    int64_t cur = curr[idx], prv = prev[idx];
+                    int64_t nv = wadd(cur, rr[k]);
+                    nv = spc == 1 ? 0 : nv;
+                    nv = spc == 2 ? prv : nv;
+                    nv = spc == 3 ? cur : nv;
+                    prev[idx] = spc == 3 ? prv : cur;
+                    curr[idx] = nv;
+                    if (oo) oo[k] = nv;
+                }
+            } else {
+                for (int64_t k = 0; k < cnt; k++) {
+                    int64_t idx = (int64_t)((uint64_t)kk[k] - (uint64_t)lo);
+                    for (int sc = 0; sc < n_state_cols; sc++) {
+                        if (!sres[sc]) continue;
+                        uint8_t spc = sspc[sc][pos + k];
+                        int64_t *cp = curr + sc * sp + idx, *pp = prev + sc * sp + idx;
+                        int64_t cur = *cp, prv = *pp;
+                        int64_t nv = wadd(cur, sres[sc][pos + k]);
+                        nv = spc == 1 ? 0 : nv;
+                        nv = spc == 2 ? prv : nv;
+                        nv = spc == 3 ? cur : nv;
+                        *pp = spc == 3 ? prv : cur;
+                        *cp = nv;
+                        if (sout[sc]) sout[sc][pos + k] = nv;
+                    }
+                }
+            }
+            pos += cnt;
+        }
+    }
+    return 1;
+}
+
 /* Ladder mode 2: every group's first price against the group's lead price (init_px before the first one),
    the later ones one tick plus the residual past the one before; no book involved. Groups are empty or not
    at random in update feeds and most hold a few levels, so each group writes 8 prices without a branch on
@@ -6968,11 +7064,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         for (int sc = 0; sc < n_state_cols; sc++) any |= keep_state_col[sc];
         if (!any) { skip_state = 1; need_child_replay = 0; }
     }
+    /* Mode 2 without the depth view: a block that fits replays into direct-indexed arrays (dense_replay), so
+       the seed goes to the BookHT only when the replay needs it there */
+    int seed_parsed = 0;
     if (s->num_groups > 0 && n_state_cols > 0 && need_child_replay) {
         int prc = seed_parse(&seed_r, ws, seed_groups, n_state_cols, child_before);
         if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
         if (prc < 0) goto fail;
-        if (seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
+        seed_parsed = 1;
+        if (!(ladder_mode == 2 && !dsink) && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
+            rc = AURA_ERR_NOMEM; goto fail;
+        }
     }
 
     /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
@@ -7323,11 +7425,31 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     memset(dsink->out_ts_nulls + p_row0, 0, (size_t)n_parent);
             }
 
+            int dense_done = 0;
+            if (ladder_mode == 2 && !dsink && seed_parsed && n_state_cols > 0 && state_res[0] &&
+                s->key_mode == AURA_KEY_GROUP_PRICE) {
+                int has_snap = 0;
+                if (snap_slot >= 0 && col_i64[snap_slot])
+                    for (int64_t m = 0; m < n_parent && !has_snap; m++) has_snap = col_i64[snap_slot][m] != 0;
+                if (!has_snap) {
+                    int64_t *sout[MAX_STATE_COLS] = {0};
+                    for (int sc = 0; sc < n_state_cols; sc++)
+                        if (keep_state_col[sc]) sout[sc] = col_i64[state_slots[sc]];
+                    int drc = dense_replay(s, ws, n_parent, n_child, gc_local,
+                                           col_i64[s->slots[state_slots[0]].ref_a], n_state_cols,
+                                           state_res, state_spc, sout);
+                    if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+                    dense_done = drc == 1;
+                }
+                if (!dense_done && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
+                    rc = AURA_ERR_NOMEM; goto fail;
+                }
+            }
             int64_t pos = 0;
             /* best prices and their window serve the ladder (modes 0 and 1) and the depth view */
             const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode != 2 || dsink);
             const int rebuild_px = ladder_mode != 2;
-            for (int64_t m = 0; m < n_parent; m++) {
+            for (int64_t m = 0; m < (dense_done ? 0 : n_parent); m++) {
                 int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);
                 if (is_snap) bht->gen++;
                 /* Snapshot message: what bht_finish_snapshot would find, gathered while the levels go by (see
