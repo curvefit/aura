@@ -1,0 +1,54 @@
+name: Bug report
+description: A wrong round trip, a crash, a misread file or an error that should not happen.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The most useful report is something we can run. A wrong round trip or a crash on any input,
+        including a damaged file, is always a bug. See [CONTRIBUTING.md](https://github.com/curvefit/aura/blob/main/CONTRIBUTING.md).
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: |
+        A short script that writes a table and reads back something different, or the command that fails.
+        If an `.aura` file crashes or is misread, attach it (zip it if GitHub refuses the extension) and
+        say which version wrote it.
+      placeholder: |
+        import aura, numpy as np
+        aura.write("x.aura", {"ts": np.arange(3), "v": [1.5, 2.25, -0.0]})
+        print(aura.read("x.aura"))
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what you got
+      description: Paste the full error message or the values that differ.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`aura --version`, `python -c 'import aura; print(aura.__version__)'`, or the git commit"
+    validations:
+      required: true
+  - type: dropdown
+    id: binding
+    attributes:
+      label: Which part
+      options:
+        - Python package
+        - Rust crate
+        - aura command-line tool
+        - C core / file format
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: OS, CPU (and whether it has AVX2), compiler, Python version
+      placeholder: Linux x86-64, Ryzen 7 5800X (AVX2), gcc 14, Python 3.13
