@@ -21,8 +21,12 @@
 #include <unistd.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
-#if defined(__AVX2__)
+/* Every x86 intrinsic family used below (AVX2, BMI2, PCLMUL, SSE4.1) needs the header, and each can be on
+   without AVX2 (e.g. -march=x86-64-v3 -mno-avx2 keeps BMI2). */
+#if defined(__AVX2__) || defined(__BMI2__) || defined(__PCLMUL__) || defined(__SSE4_1__)
 #include <immintrin.h>
+#endif
+#if defined(__AVX2__)
 #define AURA_HAS_AVX2 1
 #endif
 #endif
