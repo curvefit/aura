@@ -3362,7 +3362,23 @@ def _compile_where_side(name: str, book: dict[str, Any], raw: Any) -> tuple[Call
     return (lambda is_ask: ~is_ask), False
 
 
-def _compile_where_unfolded(name: str, raw: Any) -> tuple[Callable[[Any], np.ndarray], bool]:
+def _unfolded_ticks(f: _File, book: dict[str, Any], name: str, as_float: bool) -> tuple[int | None, bool]:
+    """(scale, nan_missing) for a where= filter on a level column of a wide book: the decimal scale of the
+    stored price or quantity when the column comes back as integer ticks of a float column (None when it
+    comes back in its own units), and whether a missing level stands for a NaN the caller wrote."""
+    px = any(d["px"] == name for d in book["bids"] + book["asks"])
+    i = f.names.index(book["price"] if px else book["qty"])
+    sl = f.sc.slots[i]
+    ticks = not _slot_out_f64(f, i, as_float) and T.base_type(f.logical(i)) in ("double", "float", "halffloat") \
+        and sl.scale != 255
+    return (int(sl.scale) if ticks else None), book.get("missing") == "nan"
+
+
+def _compile_where_unfolded(name: str, raw: Any, scale: int | None = None,
+                            nan_missing: bool = False) -> tuple[Callable[[Any], np.ndarray], bool]:
+    """Filter on a level column of a wide book. Values are in the column's own units whatever `as_float`
+    is: with `scale` (the column comes back as ticks) the ticks are compared as the floats that
+    as_float=True returns, and a missing level as the NaN it stands for when `nan_missing`."""
     want_null, vals = _unpack_where_values(name, raw)
     want_nan = False
     nums: list[float] = []
@@ -3383,6 +3399,10 @@ def _compile_where_unfolded(name: str, raw: Any) -> tuple[Callable[[Any], np.nda
         data = np.asarray(col.data if is_masked else col)
         mask = np.asarray(np.ma.getmaskarray(col), dtype=np.bool_) if is_masked else None
         dv = data.astype(np.float64) if data.dtype != np.float64 else data
+        if scale is not None and data.dtype.kind in "iu":
+            dv = dv / 10.0 ** scale  # ticks -> values, the division the core does for as_float=True
+            if nan_missing and mask is not None:
+                dv, mask = np.where(mask, np.nan, dv), None
         m = np.zeros(len(dv), np.bool_) if len(t_arr) == 0 else (
             (dv == t_arr[0]) if len(t_arr) == 1 else np.isin(dv, t_arr)
         )
@@ -3572,7 +3592,8 @@ def read(
                 if w_nm not in known_set:
                     raise KeyError(f"no column named {w_nm!r}; available: {natural}")
                 if wide_book and w_nm in wide_levels:
-                    u_fn, imp = _compile_where_unfolded(w_nm, w_val)
+                    tick = _unfolded_ticks(f, f.book, w_nm, as_float)  # type: ignore[arg-type]
+                    u_fn, imp = _compile_where_unfolded(w_nm, w_val, *tick)
                     wide_lvl_where.append((w_nm, u_fn))
                     impossible = impossible or imp
                 elif flat_book and w_nm == side_name:
@@ -4011,12 +4032,12 @@ def scan(
         f.bound(start, "start")
         f.bound(end, "end")
         if wdict is not None:
-            _compile_scan_where(f, wide, wdict)
+            _compile_scan_where(f, wide, wdict, as_float)
     return _scan_blocks(source, cols, start, end, wdict, as_arrow, as_float, verify_crc)
 
 
 def _compile_scan_where(
-    f: _File, wide: dict[str, Any] | None, where: dict[str, Any]
+    f: _File, wide: dict[str, Any] | None, where: dict[str, Any], as_float: bool
 ) -> tuple[
     list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]],
     list[tuple[str, Callable[[Any], np.ndarray]]],
@@ -4033,7 +4054,7 @@ def _compile_scan_where(
         if w_nm not in known:
             raise KeyError(f"no column named {w_nm!r}; available: {natural}")
         if wide is not None and w_nm in wide_levels:
-            u_fn, imp = _compile_where_unfolded(w_nm, w_val)
+            u_fn, imp = _compile_where_unfolded(w_nm, w_val, *_unfolded_ticks(f, wide, w_nm, as_float))
             wide_lvl_where.append((w_nm, u_fn))
             impossible = impossible or imp
         else:
@@ -4094,7 +4115,7 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
         axis0_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
         wide_lvl_where: list[tuple[str, Callable[[Any], np.ndarray]]] = []
         if where is not None:
-            axis0_where, wide_lvl_where, impossible = _compile_scan_where(f, wide, where)
+            axis0_where, wide_lvl_where, impossible = _compile_scan_where(f, wide, where, as_float)
             if impossible:
                 return
         wide_unfold_cols = list(dict.fromkeys(lvl + [nm for nm, _ in wide_lvl_where]))

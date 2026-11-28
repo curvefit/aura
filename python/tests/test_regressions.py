@@ -62,3 +62,45 @@ def test_explicit_schema_keeps_outer_arrow_types():
                   "code": pa.array([3, 3, 4], pa.int16()).dictionary_encode()})
     raw = aura.write_bytes(t, schema=aura.Schema({"ts": "timestamp", "u": "uuid", "s": "str", "code": "int"}))
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
+
+
+# ------------------------------------------------------------------ #18: where= on wide-book levels, as ticks
+
+def _wide(missing: str | None = None):
+    nan = np.nan
+    t = {"ts": np.array([1, 2, 3, 4]),
+         "bid_0_price": np.array([105.5, 105.0, 105.5, 104.5]), "bid_0_size": np.array([1.25, 2.0, 3.0, 1.25]),
+         "bid_1_price": np.array([105.0, nan, 105.0, 104.0]), "bid_1_size": np.array([2.0, nan, 2.0, 5.0]),
+         "ask_0_price": np.array([106.0, 106.0, 106.0, 105.0]), "ask_0_size": np.ones(4),
+         "ask_1_price": np.array([106.5, 106.5, nan, 105.5]), "ask_1_size": np.array([2.0, 2.0, nan, 3.0])}
+    if missing == "null":
+        t = pa.table({k: pa.array(v, mask=np.isnan(v)) if v.dtype.kind == "f" else v for k, v in t.items()})
+    return t
+
+
+def _rows(parts) -> list:
+    return np.concatenate([np.asarray(p["ts"]) for p in parts]).tolist() if parts else []
+
+
+def test_where_on_wide_book_levels_is_in_user_units_whatever_as_float():
+    for missing in (None, "null"):
+        raw = aura.write_bytes(_wide(missing))
+        assert aura.info(raw)["book_layout"] == "wide"
+        for where, want in (({"bid_0_price": 105.5}, [1, 3]), ({"bid_0_size": [1.25, 3]}, [1, 3, 4]),
+                            ({"ask_1_price": 106.5, "bid_0_price": 105.0}, [2]), ({"bid_0_price": 105.55}, []),
+                            ({"bid_1_price": None}, [2] if missing == "null" else [])):
+            for as_float in (True, False):
+                got = aura.read(raw, where=where, as_float=as_float)
+                assert got["ts"].tolist() == want, (missing, where, as_float)
+                assert _rows(list(aura.scan(raw, where=where, as_float=as_float))) == want, (missing, where, as_float)
+        ticks = aura.read(raw, where={"bid_0_price": 105.5}, as_float=False)
+        assert ticks["bid_0_price"].tolist() == [1055, 1055] and ticks["bid_0_size"].tolist() == [125, 300]
+
+
+def test_where_nan_on_wide_book_levels_matches_missing_levels_whatever_as_float():
+    raw = aura.write_bytes(_wide())
+    for as_float in (True, False):
+        for where, want in (({"bid_1_price": np.nan}, [2]), ({"ask_1_size": [np.nan, 3.0]}, [3, 4]),
+                            ({"bid_1_price": None}, [])):
+            assert aura.read(raw, where=where, as_float=as_float)["ts"].tolist() == want, (where, as_float)
+            assert _rows(list(aura.scan(raw, where=where, as_float=as_float))) == want, (where, as_float)
