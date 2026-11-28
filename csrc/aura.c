@@ -8842,11 +8842,83 @@ typedef struct {
     AuraColOut      *out_cols;
     int64_t        **out_gc;
     const DepthSink *dsink;
+    const AuraColOut *flat_cols;  /* aura_file_read_flat: parent slots repeated on their child rows */
+    uint8_t         *flat_group;  /* aura_file_read_flat: group of every child row */
     int              verify_crc;
     int              use_nt;
     int64_t          next_idx;
     int              rc;
 } ReadJob;
+
+/* Repeat every value of src (n_parent items of esz bytes) on the cnt[m] = sum of the group counts of its
+   row, into dst. The counts were checked by decode_block to add up to the block's child rows. */
+static void flat_repeat(const void *src, void *dst, size_t esz, int64_t n_parent, int n_groups,
+                        const int64_t *const *gc) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *sp = (const uint8_t *)src;
+    for (int64_t m = 0; m < n_parent; m++) {
+        int64_t c = 0;
+        for (int g = 0; g < n_groups; g++) c += gc[g][m];
+        switch (esz) {
+            case 8: {
+                int64_t v; memcpy(&v, sp + 8 * m, 8);
+                for (int64_t k = 0; k < c; k++) memcpy(d + 8 * k, &v, 8);
+                break;
+            }
+            case 4: {
+                int32_t v; memcpy(&v, sp + 4 * m, 4);
+                for (int64_t k = 0; k < c; k++) memcpy(d + 4 * k, &v, 4);
+                break;
+            }
+            case 1:
+                memset(d, sp[m], (size_t)c);
+                break;
+            default:
+                for (int64_t k = 0; k < c; k++) memcpy(d + esz * (size_t)k, sp + esz * (size_t)m, esz);
+                break;
+        }
+        d += esz * (size_t)c;
+    }
+}
+
+static size_t out_elem_size(const AuraSlot *sl) {
+    switch (sl->phys_kind) {
+        case AURA_KIND_BOOL:    return 1;
+        case AURA_KIND_STR:     return 4;
+        case AURA_KIND_BYTES16: return 16;
+        default:                return 8;
+    }
+}
+
+/* aura_file_read_flat, after block b was decoded: its parent slots repeated on its child rows */
+static void flat_expand(const ReadJob *J, const AuraBlockInfo *bi) {
+    const AuraSchema *s = &J->file->schema;
+    int64_t p0 = bi->parent_row0 - J->base_p0, c0 = bi->child_row0 - J->base_c0, np = bi->parent_rows;
+    const int64_t *gc[AURA_MAX_GROUPS];
+    for (int g = 0; g < s->num_groups; g++) gc[g] = J->out_gc[g] + p0;
+    if (J->flat_group) {
+        uint8_t *d = J->flat_group + c0;
+        for (int64_t m = 0; m < np; m++)
+            for (int g = 0; g < s->num_groups; g++) {
+                memset(d, g, (size_t)gc[g][m]);
+                d += gc[g][m];
+            }
+    }
+    if (!J->flat_cols) return;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        const AuraColOut *o = &J->out_cols[i], *fo = &J->flat_cols[i];
+        if (sl->axis != 0 || !mask_has(&J->want_mask, i)) continue;
+        size_t esz = out_elem_size(sl);
+        if (fo->data && o->data)
+            flat_repeat((const uint8_t *)o->data + esz * (size_t)p0, (uint8_t *)fo->data + esz * (size_t)c0,
+                        esz, np, s->num_groups, gc);
+        if (fo->nulls && o->nulls)
+            flat_repeat(o->nulls + p0, fo->nulls + c0, 1, np, s->num_groups, gc);
+        if (fo->hi && o->hi)
+            flat_repeat(o->hi + p0, fo->hi + c0, 8, np, s->num_groups, gc);
+    }
+}
 
 static void *read_worker(void *arg) {
     ReadJob *J = (ReadJob *)arg;
@@ -8873,6 +8945,7 @@ static void *read_worker(void *arg) {
                               bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
                               &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
                               J->dsink, J->use_nt);
+        if (rc == AURA_OK && (J->flat_cols || J->flat_group)) flat_expand(J, bi);
         if (rc != AURA_OK) {
             int z = 0;
             __atomic_compare_exchange_n(&J->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -9004,6 +9077,51 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
         .out_cols   = out_cols,
         .out_gc     = out_group_counts,
         .dsink      = NULL,
+        .verify_crc = verify_crc,
+        .use_nt     = use_nt,
+        .next_idx   = b0,
+        .rc         = AURA_OK
+    };
+    return run_read_job(&J, nthreads);
+}
+
+int aura_file_read_flat(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
+                        AuraColOut *out_cols, const AuraColOut *flat_cols, uint8_t *out_group,
+                        int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
+    if (!f || !want_mask || !out_cols || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    if (f->schema.num_groups == 0 || !out_group_counts) return AURA_ERR_ARGS;
+    for (int g = 0; g < f->schema.num_groups; g++)
+        if (!out_group_counts[g]) return AURA_ERR_ARGS;
+    if (flat_cols)
+        for (uint32_t i = 0; i < f->schema.num_slots; i++) {
+            const AuraColOut *o = &out_cols[i], *fo = &flat_cols[i];
+            if (!fo->data && !fo->nulls && !fo->hi) continue;
+            /* a flat copy repeats what the parent buffers hold: same slots, same element type */
+            if (f->schema.slots[i].axis != 0 || !mask_has(want_mask, i) || (fo->data && !o->data) ||
+                (fo->nulls && !o->nulls) || (fo->hi && !o->hi) || fo->out_is_f64 != o->out_is_f64)
+                return AURA_ERR_ARGS;
+        }
+    if (b0 == b1) return AURA_OK;
+
+    AuraMask exec_mask;
+    aura_file_deps_mask(f, want_mask, &exec_mask);
+    int64_t tot_p = 0, tot_c = 0;
+    for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
+    int n_out_cols = mask_count(want_mask);
+    int use_nt = ((tot_p + tot_c) * 8LL * (n_out_cols ? n_out_cols : 1)) >= NT_THRESH;
+    ReadJob J = {
+        .file       = f,
+        .b0         = b0,
+        .b1         = b1,
+        .base_p0    = f->blocks[b0].parent_row0,
+        .base_c0    = f->blocks[b0].child_row0,
+        .exec_mask  = exec_mask,
+        .want_mask  = *want_mask,
+        .out_cols   = out_cols,
+        .out_gc     = out_group_counts,
+        .dsink      = NULL,
+        .flat_cols  = flat_cols,
+        .flat_group = out_group,
         .verify_crc = verify_crc,
         .use_nt     = use_nt,
         .next_idx   = b0,

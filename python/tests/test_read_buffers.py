@@ -77,3 +77,104 @@ def test_depth_and_wide_reads_with_pool_buffers(tmp_path):
     got = aura.read(p, threads=1)
     for name in t.column_names:
         np.testing.assert_array_equal(np.asarray(got[name]).view(np.int64), t[name].to_numpy().view(np.int64))
+
+
+def _book_table(n_msgs: int, seed: int = 5) -> pa.Table:
+    """A flat book with message columns of every output width (int64, float, bool, text, nulls)."""
+    rng = np.random.default_rng(seed)
+    nb, na = rng.integers(0, 4, n_msgs), rng.integers(0, 4, n_msgs)
+    nb[0], na[0] = 3, 3
+    rows = nb + na
+    ts, seq, venue, flag, note, side, price, qty = [], [], [], [], [], [], [], []
+    for m in range(n_msgs):
+        for s_name, cnt, sign in (("bid", nb[m], -1), ("ask", na[m], 1)):
+            for k in range(cnt):
+                ts.append(1_700_000_000_000 + 10 * m)
+                seq.append(m * 7 + 1)
+                venue.append("XNAS" if m % 3 else "ARCX")
+                flag.append(bool(m % 2))
+                note.append(None if m % 5 == 0 else float(m % 11))
+                side.append(s_name)
+                price.append(round(100 + sign * (0.01 * (k + 1)) + 0.01 * (m % 7), 2))
+                qty.append(float(1 + (m + k) % 9))
+    assert len(ts) == int(rows.sum())
+    return pa.table({"ts": pa.array(ts, pa.timestamp("ms")), "seq": pa.array(seq, pa.int64()),
+                     "venue": venue, "flag": flag, "note": pa.array(note, pa.float64()), "side": side,
+                     "price": price, "qty": qty})
+
+
+def test_flat_book_reads_repeat_message_columns_in_the_core(tmp_path):
+    t = _book_table(3000)
+    p = tmp_path / "b.aura"
+    aura.write_book(p, t, block_size=256)
+    assert aura.read(p, as_arrow=True).equals(t)
+    for threads in (1, 3):
+        got = aura.read(p, threads=threads)
+        for name in t.column_names:
+            want = t[name].to_numpy(zero_copy_only=False)
+            g = got[name]
+            if isinstance(g, np.ma.MaskedArray):
+                np.testing.assert_array_equal(np.ma.getmaskarray(g), t[name].is_null().to_numpy())
+                g = g.filled(np.nan)
+            if want.dtype == object:
+                assert g.tolist() == want.tolist(), name
+            else:
+                np.testing.assert_array_equal(g, want, err_msg=name)
+    # a time window, a projection and filters on the side: the repeated columns line up with their rows
+    lo, hi = t["ts"][500].as_py(), t["ts"][4000].as_py()
+    mask = (pa.compute.greater_equal(t["ts"], pa.scalar(lo, t["ts"].type)).to_numpy(zero_copy_only=False) &
+            pa.compute.less_equal(t["ts"], pa.scalar(hi, t["ts"].type)).to_numpy(zero_copy_only=False))
+    win = aura.read(p, start=lo, end=hi, as_arrow=True)
+    assert win.equals(t.filter(mask))
+    sub = aura.read(p, columns=["side", "venue", "ts"], where={"side": "ask"}, as_arrow=True)
+    assert sub.equals(t.select(["side", "venue", "ts"]).filter(pa.compute.equal(t["side"], "ask")))
+
+
+def test_read_flat_c_api():
+    from ctypes import POINTER, byref, c_int64, c_uint8
+    from aura import _core as C
+    lib = C.load_lib()
+    t = _book_table(400, seed=9)
+    buf = aura.write_book(None, t, block_size=64)
+    f = aura._File(buf, True)
+    try:
+        names = f.names
+        np_, nc = int(lib.aura_file_parent_rows(f.ptr)), int(lib.aura_file_child_rows(f.ptr))
+        nb_ = int(lib.aura_file_num_blocks(f.ptr))
+        par = [i for i in range(f.nslots) if f.sc.slots[i].axis == 0]
+        outs, bufs, nulls, _ = aura._alloc_slot_outs(f, par, np_, 0, True)
+        flat, fbufs, fnulls, _ = aura._alloc_slot_outs(f, par, nc, nc, True)
+        gcs = [np.zeros(np_, np.int64) for _ in range(2)]
+        gp = (POINTER(c_int64) * 2)(*[g.ctypes.data_as(POINTER(c_int64)) for g in gcs])
+        grp = np.full(nc, 7, np.uint8)
+        mask = C.AuraMaskC.of(par)
+        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, flat, grp.ctypes.data_as(POINTER(c_uint8)),
+                                       gp, 3, 1) == 0
+        per = gcs[0] + gcs[1]
+        for i in par:
+            np.testing.assert_array_equal(fbufs[i], np.repeat(bufs[i], per, axis=0), err_msg=names[i])
+            if i in nulls:
+                np.testing.assert_array_equal(fnulls[i], np.repeat(nulls[i], per), err_msg=names[i])
+        want_grp = np.concatenate([np.repeat([0, 1], [a, b]) for a, b in zip(gcs[0], gcs[1])])
+        np.testing.assert_array_equal(grp, want_grp)
+        # bad arguments: a level slot, a flat copy of another width, missing group counts, a plain file
+        lvl = next(i for i in range(f.nslots) if f.sc.slots[i].axis == 1)
+        bad = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        bad[lvl].data = fbufs[par[0]].ctypes.data
+        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(C.AuraMaskC.of(par + [lvl])), outs, bad, None, gp,
+                                       1, 1) == -1  # AURA_ERR_ARGS
+        ts = names.index("ts")
+        bad = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        bad[ts].data = fbufs[ts].ctypes.data
+        bad[ts].out_is_f64 = 1 - outs[ts].out_is_f64
+        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, bad, None, gp, 1, 1) == -1
+        gp_missing = (POINTER(c_int64) * 2)(gcs[0].ctypes.data_as(POINTER(c_int64)), None)
+        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, None, None, gp_missing, 1, 1) == -1
+    finally:
+        f.close()
+    g = aura._File(aura.write_bytes(_table(1000)), True)
+    try:
+        o = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        assert lib.aura_file_read_flat(g.ptr, 0, 1, byref(C.AuraMaskC.of([0])), o, None, None, None, 1, 1) == -1
+    finally:
+        g.close()

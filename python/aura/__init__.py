@@ -3713,7 +3713,7 @@ def _empty(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
     fault in and zero fresh pages on the next read: on a busy Linux box that took 30-60% of the CPU time
     of a read (most of it kernel time). The array owns its buffer (``.base``) and is writable."""
     dt = np.dtype(dtype)
-    nbytes = int(np.prod(shape)) * dt.itemsize
+    nbytes = (shape if isinstance(shape, int) else _math.prod(shape)) * dt.itemsize
     if pa is None or nbytes < _POOL_MIN:
         return np.empty(shape, dt)
     return np.frombuffer(pa.allocate_buffer(nbytes), dt).reshape(shape)
@@ -3945,6 +3945,9 @@ def read(
 
         p_mask: np.ndarray | None = None
         c_mask: np.ndarray | None = None
+        flat_bufs: dict[int, np.ndarray] = {}  # message columns already repeated on the level rows
+        flat_nulls: dict[int, np.ndarray] = {}
+        flat_group: np.ndarray | None = None  # group (0 bid, 1 ask) of each level row
         phase1_slots = sorted({idx for idx, _ in axis0_where} | ({f.ts_idx} if (filtering and axis0_where) else set()))
         other_slots = sorted(decode - set(phase1_slots))
 
@@ -4056,7 +4059,20 @@ def read(
                     group_arrs.append(ga)
                     gp[g] = ga.ctypes.data_as(POINTER(c_int64))
 
-            if p_rows > 0:
+            # a flat book read whole: the decoder threads repeat the message columns on the level rows
+            # themselves and record each level row's side, block by block, instead of np.repeat over the
+            # whole file afterwards (a time window repeats only the rows it keeps, below)
+            flat_slots = [i for i in want if f.sc.slots[i].axis == 0] if flat_book else []
+            if flat_book and p_rows > 0 and not filtering and not axis0_where and hasattr(lib, "aura_file_read_flat"):
+                flat_outs, flat_bufs, flat_nulls, _ = _alloc_slot_outs(f, flat_slots, c_rows, c_rows, as_float)
+                need_side = side_where is not None or side_name in req
+                flat_group = _empty(c_rows, np.uint8) if need_side else None
+                _check(lib.aura_file_read_flat(
+                    f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, flat_outs,
+                    flat_group.ctypes.data_as(POINTER(c_uint8)) if flat_group is not None else None, gp,
+                    int(threads), int(verify_crc)
+                ), "read failed")
+            elif p_rows > 0:
                 _check(lib.aura_file_read_blocks(
                     f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, gp, int(threads), int(verify_crc)
                 ), "read failed")
@@ -4150,7 +4166,11 @@ def read(
         is_ask_cached: np.ndarray | None = None
         if flat_book:
             per_row = group_arrs[0] + group_arrs[1]
-            if side_where is not None or (side_name is not None and side_name in req):
+            if flat_group is not None:
+                is_ask_cached = flat_group.view(np.bool_)
+                if c_mask is not None:
+                    is_ask_cached = is_ask_cached[c_mask]
+            elif side_where is not None or (side_name is not None and side_name in req):
                 nb_, na_ = group_arrs[0], group_arrs[1]
                 reps = np.empty(2 * len(nb_), dtype=np.int64)
                 reps[0::2], reps[1::2] = nb_, na_
@@ -4176,15 +4196,21 @@ def read(
                 continue
             i = name_to_idx[nm]
             sl = f.sc.slots[i]
-            arr = bufs[i]
-            nb = nullbufs.get(i)
-            m = p_mask if sl.axis == 0 else c_mask
-            if m is not None:
-                arr = arr[m]
-                nb = nb[m] if nb is not None else None
-            if flat_book and sl.axis == 0:
-                arr = np.repeat(arr, per_row, axis=0)
-                nb = np.repeat(nb, per_row) if nb is not None else None
+            if i in flat_bufs:
+                arr, nb = flat_bufs[i], flat_nulls.get(i)
+                if c_mask is not None:
+                    arr = arr[c_mask]
+                    nb = nb[c_mask] if nb is not None else None
+            else:
+                arr = bufs[i]
+                nb = nullbufs.get(i)
+                m = p_mask if sl.axis == 0 else c_mask
+                if m is not None:
+                    arr = arr[m]
+                    nb = nb[m] if nb is not None else None
+                if flat_book and sl.axis == 0:
+                    arr = np.repeat(arr, per_row, axis=0)
+                    nb = np.repeat(nb, per_row) if nb is not None else None
             if flat_cm is not None:
                 arr = arr[flat_cm]
                 nb = nb[flat_cm] if nb is not None else None
