@@ -6588,6 +6588,8 @@ typedef struct {
     int64_t   seed_cnt[AURA_MAX_GROUPS];
     int64_t  *dense_buf;  /* direct-indexed book (dense_replay): per group curr and prev of each state column */
     int64_t   dense_cap;
+    uint8_t  *grp_buf;    /* dense_replay: the group of every child row */
+    int64_t   grp_cap;
 } WorkerScratch;
 
 static void ws_free(WorkerScratch *ws) {
@@ -6601,6 +6603,7 @@ static void ws_free(WorkerScratch *ws) {
     for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
     free(ws->seed_buf);
     free(ws->dense_buf);
+    free(ws->grp_buf);
 }
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
@@ -6793,11 +6796,12 @@ static int seed_to_bht(const WorkerScratch *ws, BookHT *b, int n_groups, int n_s
 }
 
 /* STATE replay (7.2, 7.3) of a block without snapshot messages into direct-indexed arrays: entry (g, key) is
-   index key - base of group g's arrays, so there is no hashing and no table to grow. Used when the keys of
-   the block and its seed span a narrow range (the work to clear the arrays stays proportional to the rows);
-   otherwise the caller replays with the BookHT. A block with snapshots also goes to the BookHT, which keeps
-   the list of resting levels that clearing needs. Returns 1 when done, 0 when the block does not qualify,
-   -2 when out of memory. */
+   index g * span + key - lo of one array per state column for `curr` and one for `prev`, so there is no
+   hashing and no table to grow, and the rows go by in one loop (each row's group from a byte per row, built
+   without a branch per group run). Used when the keys of the block and its seed span a narrow range (the
+   work to clear the arrays stays proportional to the rows); otherwise the caller replays with the BookHT. A
+   block with snapshots also goes to the BookHT, which keeps the list of resting levels that clearing needs.
+   Returns 1 when done, 0 when the block does not qualify, -2 when out of memory. */
 static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent, int64_t n_child,
                         int64_t *const *gc, const int64_t *keys, int n_state_cols, int64_t *const *sres,
                         uint8_t *const *sspc, int64_t *const *sout) {
@@ -6819,67 +6823,58 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
     }
     uint64_t span = (uint64_t)hi - (uint64_t)lo + 1; /* exact: lo <= hi */
     if (span == 0 || span > (1u << 20) || span > 4 * (uint64_t)(n_child + seed_total) + 4096) return 0;
-    int64_t per = (int64_t)span * 2 * n_state_cols; /* curr and prev of each state column */
-    int64_t need = per * ng;
+    const int64_t sp = (int64_t)span, len = sp * ng; /* one column's entries of all groups */
+    int64_t need = len * 2 * n_state_cols;
     if (ws->dense_cap < need) {
         int64_t *nb = (int64_t *)realloc(ws->dense_buf, sizeof(int64_t) * (size_t)need);
         if (!nb) return -2;
         ws->dense_buf = nb;
         ws->dense_cap = need;
     }
+    if (ws->grp_cap < n_child + 8) {
+        uint8_t *nb = (uint8_t *)realloc(ws->grp_buf, (size_t)n_child + 8);
+        if (!nb) return -2;
+        ws->grp_buf = nb;
+        ws->grp_cap = n_child + 8;
+    }
     memset(ws->dense_buf, 0, sizeof(int64_t) * (size_t)need);
-    const int64_t sp = (int64_t)span;
     for (int g = 0; g < ng; g++) {
-        int64_t *curr = ws->dense_buf + per * g;
         const int64_t *sk = ws->seed_buf + ws->seed_off[g];
         int64_t cnt = ws->seed_cnt[g];
         for (int64_t j = 0; j < cnt; j++) {
-            int64_t idx = (int64_t)((uint64_t)sk[j] - (uint64_t)lo);
-            for (int sc = 0; sc < n_state_cols; sc++) curr[sc * sp + idx] = sk[cnt * (1 + sc) + j];
+            int64_t idx = g * sp + (int64_t)((uint64_t)sk[j] - (uint64_t)lo);
+            for (int sc = 0; sc < n_state_cols; sc++) ws->dense_buf[2 * len * sc + idx] = sk[cnt * (1 + sc) + j];
         }
     }
+    /* the group of every row: 8 bytes per group run whatever its length (the next run overwrites the spill) */
+    uint8_t *grp = ws->grp_buf;
     int64_t pos = 0;
-    for (int64_t m = 0; m < n_parent; m++) {
+    for (int64_t m = 0; m < n_parent; m++)
         for (int g = 0; g < ng; g++) {
             int64_t cnt = gc[g][m];
-            if (cnt <= 0) continue;
-            int64_t *curr = ws->dense_buf + per * g, *prev = curr + sp * n_state_cols;
-            const int64_t *kk = keys + pos;
-            if (n_state_cols == 1) {
-                const int64_t *rr = sres[0] + pos;
-                const uint8_t *cc = sspc[0] + pos;
-                int64_t *oo = sout[0] ? sout[0] + pos : NULL;
-                for (int64_t k = 0; k < cnt; k++) {
-                    int64_t idx = (int64_t)((uint64_t)kk[k] - (uint64_t)lo);
-                    uint8_t spc = cc[k];
-                    int64_t cur = curr[idx], prv = prev[idx];
-                    int64_t nv = wadd(cur, rr[k]);
-                    nv = spc == 1 ? 0 : nv;
-                    nv = spc == 2 ? prv : nv;
-                    nv = spc == 3 ? cur : nv;
-                    prev[idx] = spc == 3 ? prv : cur;
-                    curr[idx] = nv;
-                    if (oo) oo[k] = nv;
-                }
-            } else {
-                for (int64_t k = 0; k < cnt; k++) {
-                    int64_t idx = (int64_t)((uint64_t)kk[k] - (uint64_t)lo);
-                    for (int sc = 0; sc < n_state_cols; sc++) {
-                        if (!sres[sc]) continue;
-                        uint8_t spc = sspc[sc][pos + k];
-                        int64_t *cp = curr + sc * sp + idx, *pp = prev + sc * sp + idx;
-                        int64_t cur = *cp, prv = *pp;
-                        int64_t nv = wadd(cur, sres[sc][pos + k]);
-                        nv = spc == 1 ? 0 : nv;
-                        nv = spc == 2 ? prv : nv;
-                        nv = spc == 3 ? cur : nv;
-                        *pp = spc == 3 ? prv : cur;
-                        *cp = nv;
-                        if (sout[sc]) sout[sc][pos + k] = nv;
-                    }
-                }
-            }
+            uint64_t v = 0x0101010101010101ULL * (uint64_t)g;
+            memcpy(grp + pos, &v, 8);
+            if (cnt > 8) memset(grp + pos + 8, g, (size_t)(cnt - 8));
             pos += cnt;
+        }
+    for (int sc = 0; sc < n_state_cols; sc++) {
+        if (sc > 0 && !sres[sc]) continue;
+        /* state columns are independent of each other given the keys: one pass per column */
+        int64_t *curr = ws->dense_buf + 2 * len * sc, *prev = curr + len;
+        const int64_t *rr = sres[sc];
+        const uint8_t *cc = sspc[sc];
+        int64_t *oo = sout[sc];
+        for (int64_t i = 0; i < n_child; i++) {
+            int64_t idx = (int64_t)grp[i] * sp + (int64_t)((uint64_t)keys[i] - (uint64_t)lo);
+            uint8_t spc = cc[i];
+            int64_t cur = curr[idx], prv = prev[idx];
+            int64_t nv = wadd(cur, rr[i]);
+            nv = spc == 1 ? 0 : nv;
+            nv = spc == 2 ? prv : nv;
+            nv = spc == 3 ? cur : nv;
+            prev[idx] = spc == 3 ? prv : cur;
+            curr[idx] = nv;
+            if (oo) oo[i] = nv;
         }
     }
     return 1;
