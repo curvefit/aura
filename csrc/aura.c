@@ -825,6 +825,171 @@ out:
     return rc;
 }
 
+#ifdef AURA_HAS_NEON
+/* NEON 32-way rANS decoding, the counterpart of the AVX2 paths in dec_rans_shuf32_body: the 32 states live in
+   8 vectors of 4 lanes; states 8v..8v+7 (vectors 2v and 2v+1) share word stream v, and consume its 16-bit words
+   in lane order, exactly as the scalar loop does. */
+static uint8_t g_neon_rn_idx[16][16]; /* lane mask m -> TBL byte indices that spread the next words to its lanes */
+static uint8_t g_neon_rn_len[16];     /* lane mask m -> bytes consumed (2 per renormalizing lane) */
+static pthread_once_t g_neon_rn_once = PTHREAD_ONCE_INIT;
+static void neon_rn_init(void) {
+    for (int m = 0; m < 16; m++) {
+        int w = 0;
+        for (int j = 0; j < 4; j++) {
+            int on = (m >> j) & 1;
+            g_neon_rn_idx[m][4 * j + 0] = on ? (uint8_t)(2 * w) : 0x80; /* TBL gives 0 for indices >= 16 */
+            g_neon_rn_idx[m][4 * j + 1] = on ? (uint8_t)(2 * w + 1) : 0x80;
+            g_neon_rn_idx[m][4 * j + 2] = 0x80;
+            g_neon_rn_idx[m][4 * j + 3] = 0x80;
+            w += on;
+        }
+        g_neon_rn_len[m] = (uint8_t)(2 * w);
+    }
+}
+
+/* Renormalize 4 states: every lane below 2^16 takes the next little-endian 16-bit word of the stream. */
+static inline int neon_renorm4(uint32x4_t *xv, const uint8_t **pp, const uint8_t *pend) {
+    static const uint32_t lane_bit[4] = {1, 2, 4, 8};
+    uint32x4_t x = *xv;
+    uint32x4_t lt = vcltq_u32(x, vdupq_n_u32(1u << 16));
+    unsigned m = vaddvq_u32(vandq_u32(lt, vld1q_u32(lane_bit)));
+    const uint8_t *p = *pp;
+    uint8x16_t raw;
+    if (__builtin_expect(pend - p >= 8, 1)) {
+        raw = vcombine_u8(vld1_u8(p), vdup_n_u8(0));
+    } else {
+        if (!m) return 0;
+        if (pend - p < g_neon_rn_len[m]) return -1;
+        uint8_t tmp[16] = {0};
+        memcpy(tmp, p, (size_t)(pend - p));
+        raw = vld1q_u8(tmp);
+    }
+    uint32x4_t wd = vreinterpretq_u32_u8(vqtbl1q_u8(raw, vld1q_u8(g_neon_rn_idx[m])));
+    int32x4_t sh = vandq_s32(vreinterpretq_s32_u32(lt), vdupq_n_s32(16));
+    *xv = vorrq_u32(vshlq_u32(x, sh), wd);
+    *pp = p + g_neon_rn_len[m];
+    return 0;
+}
+
+/* 16-bit table lookup: lane value s (0..15) -> tab[s], tab given as 32 bytes in two registers */
+static inline uint16x8_t neon_lookup16(uint8x16x2_t tab, uint16x8_t s) {
+    uint16x8_t idx = vmlaq_n_u16(vdupq_n_u16(0x0100), s, 0x0202); /* bytes 2s, 2s + 1 */
+    return vreinterpretq_u16_u8(vqtbl2q_u8(tab, vreinterpretq_u8_u16(idx)));
+}
+
+static inline uint8x16x2_t neon_tab16(const uint16_t *t) {
+    uint8x16x2_t r;
+    r.val[0] = vreinterpretq_u8_u16(vld1q_u16(t));
+    r.val[1] = vreinterpretq_u8_u16(vld1q_u16(t + 8));
+    return r;
+}
+
+/* Small alphabets without a gather (tl <= 12, so slots, frequencies and cumulative counts fit 16 bits):
+   - S == 2, nct <= 8: symbol 1 iff slot >= F[c][0];
+   - nct == 1, S <= 16: symbol = number of k in 1..S-1 with slot >= C[k];
+   - nct <= 4, S <= 4: the same per context, C[c][k] looked up by the row's context c. */
+static int dec_rans_neon_small(int tl, const uint32_t *F, const uint32_t *C, int S, const uint8_t *ctx, int nct,
+                               int64_t n2, uint32_t *X, const uint8_t **p, const uint8_t *const *pend,
+                               uint16_t *sym) {
+    pthread_once(&g_neon_rn_once, neon_rn_init);
+    const int binary = (S == 2 && nct <= 8), single = !binary && nct == 1;
+    uint16_t f0_t[16] = {0}, fq_t[16] = {0}, cum_t[16] = {0}, th_t[3][16];
+    uint16x8_t thr[15];
+    memset(th_t, 0xFF, sizeof th_t); /* never reached by a slot (< 2^12) */
+    if (binary) {
+        for (int c = 0; c < nct; c++) f0_t[c] = (uint16_t)F[2 * c];
+    } else if (single) {
+        for (int s = 0; s < S; s++) { fq_t[s] = (uint16_t)F[s]; cum_t[s] = (uint16_t)C[s]; }
+        for (int k = 1; k < S; k++) thr[k - 1] = vdupq_n_u16((uint16_t)C[k]);
+    } else {
+        for (int c = 0; c < nct; c++)
+            for (int s = 0; s < S; s++) {
+                fq_t[4 * c + s] = (uint16_t)F[c * S + s];
+                cum_t[4 * c + s] = (uint16_t)C[c * S + s];
+                if (s > 0) th_t[s - 1][c] = (uint16_t)C[c * S + s];
+            }
+    }
+    const uint8x16x2_t f0_tab = neon_tab16(f0_t), fq_tab = neon_tab16(fq_t), cum_tab = neon_tab16(cum_t);
+    const uint8x16x2_t th_tab0 = neon_tab16(th_t[0]), th_tab1 = neon_tab16(th_t[1]), th_tab2 = neon_tab16(th_t[2]);
+    const uint32x4_t mk = vdupq_n_u32((1u << tl) - 1);
+    const int32x4_t shr = vdupq_n_s32(-tl);
+    const uint16x8_t tot = vdupq_n_u16((uint16_t)(1u << tl)), one = vdupq_n_u16(1);
+
+    uint32x4_t V[8];
+    for (int q = 0; q < 8; q++) V[q] = vld1q_u32(X + 4 * q);
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        for (int v = 0; v < 4; v++) {
+            const int64_t row = s + 8 * v;
+            uint16x8_t slot = vcombine_u16(vmovn_u32(vandq_u32(V[2 * v], mk)), vmovn_u32(vandq_u32(V[2 * v + 1], mk)));
+            uint16x8_t cv = ctx ? vmovl_u8(vld1_u8(ctx + row)) : vdupq_n_u16(0);
+            uint16x8_t sy, fq, cum;
+            if (binary) {
+                uint16x8_t f0 = neon_lookup16(f0_tab, cv);
+                uint16x8_t is0 = vcgtq_u16(f0, slot);
+                sy  = vbicq_u16(one, is0);
+                fq  = vbslq_u16(is0, f0, vsubq_u16(tot, f0));
+                cum = vbicq_u16(f0, is0);
+            } else {
+                uint16x8_t e;
+                if (single) {
+                    sy = vdupq_n_u16(0);
+                    for (int k = 0; k + 1 < S; k++) sy = vsubq_u16(sy, vcgeq_u16(slot, thr[k]));
+                    e = sy;
+                } else {
+                    sy = vsubq_u16(vdupq_n_u16(0), vcgeq_u16(slot, neon_lookup16(th_tab0, cv)));
+                    sy = vsubq_u16(sy, vcgeq_u16(slot, neon_lookup16(th_tab1, cv)));
+                    sy = vsubq_u16(sy, vcgeq_u16(slot, neon_lookup16(th_tab2, cv)));
+                    e = vaddq_u16(vshlq_n_u16(cv, 2), sy);
+                }
+                fq  = neon_lookup16(fq_tab, e);
+                cum = neon_lookup16(cum_tab, e);
+            }
+            vst1q_u16(sym + row, sy);
+            uint16x8_t rem = vsubq_u16(slot, cum);
+            V[2 * v]     = vmlaq_u32(vmovl_u16(vget_low_u16(rem)), vmovl_u16(vget_low_u16(fq)), vshlq_u32(V[2 * v], shr));
+            V[2 * v + 1] = vmlaq_u32(vmovl_high_u16(rem), vmovl_high_u16(fq), vshlq_u32(V[2 * v + 1], shr));
+            if (neon_renorm4(&V[2 * v], &p[v], pend[v]) < 0 || neon_renorm4(&V[2 * v + 1], &p[v], pend[v]) < 0)
+                return -1;
+        }
+    }
+    for (int q = 0; q < 8; q++) vst1q_u32(X + 4 * q, V[q]);
+    return 0;
+}
+
+/* Any alphabet: T[(c << tl) | slot] = symbol << 24 | (frequency - 1) << tl | (slot - cumulative), as built by
+   dec_rans_shuf32_body; NEON has no gather, so the four lookups of a vector are scalar loads. */
+static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
+                               const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    pthread_once(&g_neon_rn_once, neon_rn_init);
+    const uint32x4_t mk = vdupq_n_u32((1u << tl) - 1), one = vdupq_n_u32(1);
+    const int32x4_t shr = vdupq_n_s32(-tl), shl = vdupq_n_s32(tl);
+    uint32x4_t V[8];
+    for (int q = 0; q < 8; q++) V[q] = vld1q_u32(X + 4 * q);
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        for (int v = 0; v < 4; v++) {
+            const int64_t row = s + 8 * v;
+            uint16x8_t cv = ctx ? vmovl_u8(vld1_u8(ctx + row)) : vdupq_n_u16(0);
+            for (int h = 0; h < 2; h++) {
+                uint32x4_t x = V[2 * v + h];
+                uint32x4_t c32 = h ? vmovl_high_u16(cv) : vmovl_u16(vget_low_u16(cv));
+                uint32x4_t iv = vorrq_u32(vandq_u32(x, mk), vshlq_u32(c32, shl));
+                uint32x4_t e = vdupq_n_u32(T[vgetq_lane_u32(iv, 0)]);
+                e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 1)], e, 1);
+                e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 2)], e, 2);
+                e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 3)], e, 3);
+                uint32x4_t fq = vaddq_u32(vandq_u32(vshlq_u32(e, shr), mk), one);
+                x = vmlaq_u32(vandq_u32(e, mk), fq, vshlq_u32(x, shr));
+                vst1_u16(sym + row + 4 * h, vmovn_u32(vshrq_n_u32(e, 24)));
+                if (neon_renorm4(&x, &p[v], pend[v]) < 0) return -1;
+                V[2 * v + h] = x;
+            }
+        }
+    }
+    for (int q = 0; q < 8; q++) vst1q_u32(X + 4 * q, V[q]);
+    return 0;
+}
+#endif
+
 /* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
    Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
 static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
@@ -1051,6 +1216,10 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         return 0;
     }
 #endif
+#ifdef AURA_HAS_NEON
+    if ((S == 2 && nct <= 8) || (tl <= 14 && ((nct == 1 && S <= 16) || (nct <= 4 && S <= 4))))
+        return dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+#endif
 
     /* General gather-free L1 table path (stack-allocated when <= 32 KB for 100% L1D residency & zero malloc!) */
     size_t t_entries = (size_t)nct << tl;
@@ -1109,6 +1278,9 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         }
     }
     for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+#elif defined(AURA_HAS_NEON)
+    (void)mask;
+    if (dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym) < 0) { if (T != T_stk) free(T); return -1; }
 #else
     for (int64_t s = 0; s < n2; s += IL_W) {
         for (int v = 0; v < 4; v++) {
