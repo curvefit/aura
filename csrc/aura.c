@@ -6461,9 +6461,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
 
             int64_t pos = 0;
+            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE;
             for (int64_t m = 0; m < n_parent; m++) {
                 int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);
                 if (is_snap) bht->gen++;
+                /* Snapshot message: what bht_finish_snapshot would find, gathered while the levels go by (see
+                   below); valid while no level is touched twice and resting prices come best first */
+                int64_t snap_live0 = bht->nlive, snap_touched_live = 0;
+                int snap_slow = !(n_state_cols > 0 && state_res[0]);
+                int64_t snap_best[2] = {0, 0};
+                int snap_have[2] = {0, 0};
+                uint64_t snap_bits[2][4] = {{0}};
                 for (int g = 0; g < s->num_groups; g++) {
                     int64_t cnt = gc_local[g][m];
                     if (cnt > 0) {
@@ -6497,7 +6505,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                             for (int64_t k = 0; k < cnt; k++) {
                                 BookEnt *e = bht_get_or_insert(bht, kg, keys[k]);
                                 if (!e) { rc = AURA_ERR_NOMEM; goto fail; }
-                                if (is_snap) e->gen = bht->gen;
+                                if (is_snap) {
+                                    snap_slow |= e->gen == bht->gen;           /* touched twice */
+                                    snap_touched_live += e->live_pos != 0;     /* resting before the message */
+                                    e->gen = bht->gen;
+                                }
                                 for (int sc = 0; sc < n_state_cols; sc++) {
                                     int sidx = state_slots[sc];
                                     if (!state_res[sc]) continue;
@@ -6514,15 +6526,45 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                                     if (keep_state_col[sc]) col_i64[sidx][pos + k] = nv;
                                 }
                                 bht_sync_live(bht, e);
-                                if (!is_snap && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2)
+                                if (!is_snap && group_price && g < 2)
                                     bht_update_bbo(bht, g, keys[k], e->curr[0]);
+                                if (is_snap && group_price && g < 2 && e->curr[0] > 0) {
+                                    int64_t key = keys[k];
+                                    if (!snap_have[g]) { snap_best[g] = key; snap_have[g] = 1; }
+                                    else if (g == 0 ? key > snap_best[0] : key < snap_best[1]) snap_slow = 1;
+                                    uint64_t d = (g == 0) ? (uint64_t)snap_best[0] - (uint64_t)key
+                                                          : (uint64_t)key - (uint64_t)snap_best[1];
+                                    if (d < 256) snap_bits[g][d >> 6] |= 1ULL << (d & 63);
+                                }
                             }
                         }
                         pos += cnt;
                     }
                 }
-                if (is_snap && n_state_cols > 0)
-                    bht_finish_snapshot(bht, n_state_cols, s->key_mode == AURA_KEY_GROUP_PRICE, s->num_groups);
+                if (is_snap && n_state_cols > 0 && snap_slow) {
+                    bht_finish_snapshot(bht, n_state_cols, group_price, s->num_groups);
+                } else if (is_snap && n_state_cols > 0) {
+                    /* Every level of the message was touched once, so the resting levels the snapshot did not
+                       list are the snap_live0 - snap_touched_live untouched ones: evict them as
+                       bht_finish_snapshot does (from the end of the live list, so the list ends up the same) and
+                       stop there. The resting levels are then exactly the ones gathered above, and their best
+                       price came first on each side, so the masks gathered against it are the full rebuild. */
+                    int64_t stale = snap_live0 - snap_touched_live;
+                    for (int64_t q = bht->nlive - 1; q >= 0 && stale > 0; q--) {
+                        BookEnt *e = &bht->t[bht->live[q]];
+                        if (e->gen == bht->gen) continue;
+                        for (int sc = 0; sc < n_state_cols; sc++) { e->prev[sc] = e->curr[sc]; e->curr[sc] = 0; }
+                        bht_sync_live(bht, e);
+                        stale--;
+                    }
+                    if (group_price) {
+                        for (int g = 0; g < 2 && g < s->num_groups; g++) {
+                            bht->has_best[g] = (uint8_t)snap_have[g];
+                            bht->best_px[g]  = snap_have[g] ? snap_best[g] : 0;
+                            memcpy(bht->bbo_bits[g], snap_bits[g], 32);
+                        }
+                    }
+                }
 
                 /* Emit materialized Top-K BBO / Depth snapshot for parent message m */
                 if (dk > 0) {
