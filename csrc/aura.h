@@ -187,7 +187,7 @@ typedef struct {
     int64_t *hi;
 } AuraColOut;
 
-/* Set of slots: bit i of w[i / 64] selects slot i */
+/* Set of slots: bit (i % 64) of w[i / 64] selects slot i */
 typedef struct {
     uint64_t w[AURA_MASK_WORDS];
 } AuraMask;
