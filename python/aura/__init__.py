@@ -4131,7 +4131,7 @@ def read(
             if f.ngroups > 0:
                 gp = (POINTER(c_int64) * f.ngroups)()
                 for g in range(f.ngroups):
-                    ga = _zeros(p_rows, np.int64)
+                    ga = _empty(p_rows, np.int64)  # the core writes the count of every message of the range
                     group_arrs.append(ga)
                     gp[g] = ga.ctypes.data_as(POINTER(c_int64))
 
