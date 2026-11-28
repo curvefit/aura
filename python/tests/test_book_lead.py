@@ -326,3 +326,19 @@ def test_lead_flag_says_what_the_blocks_use_after_blocks_without_levels(monkeypa
         dv, dr = aura.read(b, depth=depth), aura.read(ref, depth=depth)
         for k in dr:
             assert_arrays_identical(dv[k], dr[k], k)
+
+
+@pytest.mark.parametrize("block_size", [1024, 65_536])
+def test_books_whose_prices_drift_far_within_a_block(block_size: int) -> None:
+    """Prices that drift by thousands of ticks inside a block: the flat-array replay of book-coded files starts
+    its window at the seed and first prices and must grow it as the keys come (with snapshots in some blocks)."""
+    r = np.random.default_rng(41)
+    flat = runs_book(4000, 41, max_run=8, spread=60)
+    m = np.unique(flat["ts"], return_inverse=True)[1]
+    drift = (m * 7).astype(np.int64)  # 7 ticks per message: 28,000 ticks over the file
+    flat["price"] = np.round(flat["price"] + drift / 100, 2)
+    snap = np.zeros(len(m), bool)
+    snap[m % 1500 == 3] = True
+    flat["is_snapshot"] = snap
+    b = aura.write_book(None, flat, block_size=block_size)
+    check_same(flat, b, aura.write_book(None, flat, block_size=block_size, price_coding="lead"))
