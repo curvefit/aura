@@ -2191,10 +2191,27 @@ static inline void cde_item(const CdeRun *R, CdeCur *c, int64_t *restrict vals, 
     if (spec) spec[i] = e->spc;
 }
 
+/* cde_item for a lane without a hot/cold split, copies or special codes (the common case: every symbol is a
+   table entry), without the tests for them */
+static inline void cde_item_plain(const CdeRun *R, CdeCur *c, int64_t *restrict vals, int64_t i, int s) {
+    const CdeSym *e = &R->t[s];
+    uint64_t bits = cde_bits(R, c, e->nb);
+    vals[i] = (int64_t)((e->base | bits) * e->mul);
+}
+
+static inline int cde_is_plain(const CdeRun *R, const uint8_t *spec) {
+    return R->hot < 0 && R->ncopy == 0 && !spec;
+}
+
 /* Portable reconstruction of items [i, n) */
 static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
                                uint8_t *restrict spec, int64_t i, int64_t n) {
     CdeCur c = *cur;
+    if (cde_is_plain(R, spec)) {
+        for (; i < n; i++) cde_item_plain(R, &c, vals, i, sym[i]);
+        *cur = c;
+        return;
+    }
     while (i < n && !c.err) {
         if (c.ci > R->ncold) { c.err = 1; break; }
         int64_t end = (n - i > 16) ? i + 16 : n;
@@ -2220,6 +2237,7 @@ static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *re
     }
     int64_t i = 0;
     CdeCur c = *cur;
+    const int plain = cde_is_plain(R, spec);
     if (fits16) {
         uint8_t dlo[16] = {0}, dhi[16] = {0};
         for (int j = 0; j < lim; j++) {
@@ -2245,6 +2263,8 @@ static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *re
                 _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
                 _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
                 _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+            } else if (plain) {
+                for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
             } else {
                 for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
             }
@@ -2261,6 +2281,8 @@ static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *re
                 __m256i d32v = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(sv8));
                 _mm256_storeu_si256((__m256i *)(vals + i + 0), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32v)));
                 _mm256_storeu_si256((__m256i *)(vals + i + 4), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32v, 1)));
+            } else if (plain) {
+                for (int j = 0; j < 8; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
             } else {
                 for (int j = 0; j < 8; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
             }
