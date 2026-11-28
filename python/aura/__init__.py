@@ -1977,7 +1977,8 @@ def _fold_wide(cols: dict[str, Column], layout: dict[str, Any]) \
     kinds = []
     for group in (pxn, qtn):
         logical = {cols[n].logical for n in group}
-        if len(logical) != 1 or next(iter(logical)) not in ("double", "int64"):
+        if len(logical) != 1 or next(iter(logical)) not in ("double", "int64") \
+                or any(cols[n].outer is not None for n in group):  # a dictionary of numbers: kept as it is
             return None
         kinds.append(next(iter(logical)))
     n = len(cols[pxn[0]].values)

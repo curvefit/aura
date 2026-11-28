@@ -65,6 +65,16 @@ def test_explicit_schema_keeps_outer_arrow_types():
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
 
 
+def test_wide_snapshot_level_columns_with_an_outer_type_are_stored_as_they_are():
+    cols = {"ts": np.arange(5)}
+    for s, v in (("bid", 99.0), ("ask", 101.0)):
+        for i in range(2):
+            cols[f"{s}_{i}_price"] = pa.array([v + i] * 5).dictionary_encode()
+            cols[f"{s}_{i}_size"] = pa.array([1.0 + i] * 5)
+    t = pa.table(cols)
+    assert_tables_identical(aura.read(aura.write_bytes(t), as_arrow=True), t)
+
+
 # ------------------------------------------------------------------ #18: where= on wide-book levels, as ticks
 
 def _wide(missing: str | None = None):
