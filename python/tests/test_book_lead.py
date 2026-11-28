@@ -217,3 +217,43 @@ def test_flat_reads_repeat_message_columns_exactly(price_coding: str, block_size
         t = aura.read(b, threads=threads, as_arrow=True)
         for k in flat:
             assert_arrays_identical(t[k].to_numpy(zero_copy_only=False), flat[k], k)
+
+
+def sparse_snapshots(msgs: int = 1500, levels: int = 25, seed: int = 9):
+    """Snapshot messages of 25 levels per side on sparse ticks that mostly persist from one snapshot to the
+    next: the walk (gap to the next level resting in the book) codes their prices nearly for free."""
+    r = np.random.default_rng(seed)
+    ts, side, px, qty, snap = [], [], [], [], []
+    bids = sorted(set(int(x) for x in 100_000 - np.cumsum(r.integers(2, 11, levels))), reverse=True)
+    asks = sorted(set(int(x) for x in 100_050 + np.cumsum(r.integers(2, 11, levels))))
+    for m in range(msgs):
+        if r.random() < 0.1:  # the deepest level moves
+            bids = sorted(set(bids[:-1] + [bids[-1] - int(r.integers(2, 11))]), reverse=True)
+        if r.random() < 0.1:
+            asks = sorted(set(asks[:-1] + [asks[-1] + int(r.integers(2, 11))]))
+        for s_, lv in ((0, bids), (1, asks)):
+            for p in lv:
+                ts.append(1_000 + m)
+                side.append(s_)
+                px.append(p / 10)
+                qty.append(float(r.integers(1, 50)))
+                snap.append(True)
+    return {"ts": np.array(ts, np.int64), "side": np.array(side, np.int8), "price": np.array(px),
+            "qty": np.array(qty), "is_snapshot": np.array(snap)}
+
+
+def test_auto_price_coding_picks_the_lead_only_where_it_is_cheap() -> None:
+    """auto: an update feed gets ladder mode 2 (the same bytes as "lead" but for nothing); sparse snapshots,
+    whose prices the walk codes almost for free, keep the book coding (the same blocks as "book")."""
+    flat, expect = simulate(3000, snap_every=1500)
+    auto, lead = aura.write_book(None, flat, price_coding="auto"), aura.write_book(None, flat, price_coding="lead")
+    assert auto == lead
+    check_same(flat, auto)
+    check_depth(aura.read(auto, depth=5), expect, 5)
+    snaps = sparse_snapshots()
+    a, b = aura.write_book(None, snaps, price_coding="auto"), aura.write_book(None, snaps)
+    assert len(a) == len(b) and a[5] & 0x04 and not b[5] & 0x04  # same blocks; the flag says "may use mode 2"
+    def price_bytes(f: bytes) -> int:
+        return next(c["compressed_bytes"] for c in aura.info(f)["columns"] if c["name"] == "price")
+    assert price_bytes(aura.write_book(None, snaps, price_coding="lead")) > 1.5 * price_bytes(b)
+    check_same(snaps, a, b)

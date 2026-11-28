@@ -190,9 +190,9 @@ not required to be unique. The header holds no string-dictionary data and no enc
 
 The `AuraSlot` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
 `pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3); for the
-first `LADDER` slot `AURA_LADDER_LEAD` (`0x01`), which asks the writer for ladder mode 2. That choice is
-stored as the prefix flag `AURA_F_LADDER_LEAD`, and the reader sets `pred_param` of the `LADDER` slot back
-from it.
+first `LADDER` slot `AURA_LADDER_LEAD` (`0x01`) or `AURA_LADDER_LEAD_AUTO` (`0x02`), which ask the writer for
+ladder mode 2 (7.5). That choice is stored as the prefix flag `AURA_F_LADDER_LEAD`, and the reader sets
+`AURA_LADDER_LEAD` in `pred_param` of the `LADDER` slot from it.
 
 ### 3.4 Schema rules (`validate_schema`)
 
@@ -1053,7 +1053,10 @@ otherwise mode 0):
   against the row before. Prices then decode without the book: a reader that needs only the `LADDER` slot (and no `STATE` slot or depth view) may skip
   the `STATE` lanes and the replay. Mode 2 is valid only in a file whose prefix has `AURA_F_LADDER_LEAD`;
   the reference writer uses it in every block when the `LADDER` slot's `pred_param` has `AURA_LADDER_LEAD`
-  (the Python binding's `write_book(..., price_coding="lead")`).
+  (the Python binding's `write_book(..., price_coding="lead")`), and with `AURA_LADDER_LEAD_AUTO` (`0x02`,
+  `price_coding="auto"`) when its estimated residual cost in the first block is at most 1.25 times that of
+  the better of modes 0 and 1 (later blocks keep the first block's mode). Both set the prefix flag, which is
+  written before any block, so an `AUTO` file has it even if no block ends up in mode 2.
 
 The reader inverts this: `p[k] = p[k-1] - (r[k] + G)` if `dir < 0`, else `p[k-1] + (r[k] + G)`, with
 `G = 1` in modes 0 and 2 and `G = next_gap(g, p[k-1])` in mode 1. All arithmetic wraps.

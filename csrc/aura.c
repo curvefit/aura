@@ -73,6 +73,10 @@
 #define CDE_COPY   8
 #define CDE_SMAX   1024
 #define NT_THRESH  (16LL << 20) /* Use non-temporal stores above 16 MB total output */
+#ifndef LADDER_LEAD_FACTOR
+#define LADDER_LEAD_FACTOR 1.25 /* AURA_LADDER_LEAD_AUTO: mode 2 while its price residuals cost at most this many
+                                   times those of the better book mode (estimate of encode_block) */
+#endif
 
 enum {
     L_EMPTY   = 0,
@@ -6007,6 +6011,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     uint8_t *ctx_buf = (uint8_t *)malloc((size_t)max_rows);
     int64_t *gc_local[AURA_MAX_GROUPS] = {0};
     int64_t *ladder_res = NULL, *ladder_walk = NULL;
+    int64_t *lead_r0 = NULL;  /* LEAD_AUTO deciding: the first rows' mode-2 residuals (others unused) */
+    uint8_t *is_first = NULL;
     int ladder_mode = 0; /* 0: gap to the previous level minus one tick; 1: gap minus the walk prediction */
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
@@ -6096,12 +6102,17 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     /* Pre-compute coupled OP_LADDER & OP_STATE residuals in one pass over messages! */
     int ladder_can_walk = s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 &&
                           s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0;
-    /* Mode 2 (lead): prices coded without the book, so that they decode without the replay */
-    int ladder_lead = ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD); /* sets the prefix flag */
-    int ladder_fixed = ladder_lead ? 2
+    /* Mode 2 (lead): prices coded without the book, so that they decode without the replay. LEAD: every block;
+       LEAD_AUTO: the first block chooses it when its price residuals cost at most LADDER_LEAD_FACTOR times those
+       of the better book mode, by the estimate below (later blocks keep the first block's mode, as for modes 0
+       and 1). Either sets the prefix flag. */
+    int ladder_auto = ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD_AUTO) &&
+                      !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD);
+    int ladder_fixed = (ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)) ? 2
                      : (ladder_can_walk && in_hints && in_hints[ladder_slot].shift_ready &&
                         s->profile != AURA_PROFILE_SMALL)
                      ? (int)in_hints[ladder_slot].ladder_mode : -1;
+    int ladder_lead = ladder_fixed == 2;
     if (s->num_groups > 0 && (ladder_slot >= 0 || n_state_cols > 0) && n_child > 0) {
         if (ladder_slot >= 0) {
             ladder_res = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
@@ -6109,6 +6120,11 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             if (ladder_can_walk && ladder_fixed < 0) {
                 ladder_walk = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
                 if (!ladder_walk) goto fail;
+                if (ladder_auto) {
+                    lead_r0 = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
+                    is_first = (uint8_t *)calloc((size_t)n_child, 1);
+                    if (!lead_r0 || !is_first) goto fail;
+                }
             }
         }
         for (int sc = 0; sc < n_state_cols; sc++) {
@@ -6140,6 +6156,12 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                         r0 = wdiff(px[0], init_px[g]);
                     }
                     ladder_res[pos] = r0;
+                    if (lead_r0) {
+                        lead_r0[pos] = bht->has_lead_px[g]
+                            ? ((dir < 0) ? wdiff(bht->prev_lead_px[g], px[0]) : wdiff(px[0], bht->prev_lead_px[g]))
+                            : wdiff(px[0], init_px[g]);
+                        is_first[pos] = 1;
+                    }
                     bht->prev_lead_px[g] = px[0];
                     bht->has_lead_px[g]  = 1;
                     if (ladder_fixed == 1) {
@@ -6229,7 +6251,22 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 cost_gap  += a ? (uint64_t)(66 - __builtin_clzll(a)) : (ladder_res[k] != 0);
                 cost_walk += b ? (uint64_t)(66 - __builtin_clzll(b)) : (ladder_walk[k] != 0);
             }
-            if (cost_walk < cost_gap) {
+            uint64_t cost_lead = cost_gap;
+            if (lead_r0) { /* mode 2 = mode 0 with the first rows against the lead price */
+                for (int64_t k = 0; k < n_child; k++) {
+                    if (!is_first[k]) continue;
+                    uint64_t a = (uint64_t)(ladder_res[k] < 0 ? ~ladder_res[k] : ladder_res[k]);
+                    uint64_t b = (uint64_t)(lead_r0[k] < 0 ? ~lead_r0[k] : lead_r0[k]);
+                    cost_lead -= a ? (uint64_t)(66 - __builtin_clzll(a)) : (ladder_res[k] != 0);
+                    cost_lead += b ? (uint64_t)(66 - __builtin_clzll(b)) : (lead_r0[k] != 0);
+                }
+            }
+            uint64_t cost_best = cost_walk < cost_gap ? cost_walk : cost_gap;
+            if (lead_r0 && (double)cost_lead <= LADDER_LEAD_FACTOR * (double)cost_best) {
+                ladder_mode = 2;
+                for (int64_t k = 0; k < n_child; k++)
+                    if (is_first[k]) ladder_res[k] = lead_r0[k];
+            } else if (cost_walk < cost_gap) {
                 ladder_mode = 1;
                 int64_t *t = ladder_res; ladder_res = ladder_walk; ladder_walk = t;
             }
@@ -6495,6 +6532,8 @@ fail:
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc_local[g]);
     free(ladder_res);
     free(ladder_walk);
+    free(lead_r0);
+    free(is_first);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
     free(res_buf); free(spc_buf); free(ctx_buf);
     return rc;
@@ -8137,7 +8176,8 @@ static int writer_write_header(AuraWriter *w) {
     prefix[4] = AURA_VERSION;
     int lad = schema_book_ladder(&w->schema);
     prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0) |
-                          (lad >= 0 && (w->schema.slots[lad].pred_param & AURA_LADDER_LEAD) ? AURA_F_LADDER_LEAD : 0));
+                          (lad >= 0 && (w->schema.slots[lad].pred_param & (AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO))
+                           ? AURA_F_LADDER_LEAD : 0));
     uint16_t ns = (uint16_t)w->schema.num_slots;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
     uint32_t hlen = (uint32_t)hw.len;
