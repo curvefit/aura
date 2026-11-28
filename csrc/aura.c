@@ -26,9 +26,10 @@
 
 /* SIMD kernels are chosen at compile time. On x86-64, -mavx2 (with -mbmi2 -mpopcnt -mpclmul) selects the AVX2
    kernels. On little-endian AArch64, NEON is part of the base architecture and always used; the CRC32 and
-   PMULL instructions are optional extensions, used only when the compiler targets them (__ARM_FEATURE_CRC32,
-   __ARM_FEATURE_AES, both on by default for Apple Silicon). Defining AURA_NO_SIMD (the build scripts then also
-   leave out the x86 -m flags) builds the portable C code only; every SIMD kernel must give exactly its result. */
+   PMULL instructions are optional extensions, used when the compiler targets them (__ARM_FEATURE_CRC32,
+   __ARM_FEATURE_AES, both on by default for Apple Silicon) or, on Linux, when the CPU reports them. Defining
+   AURA_NO_SIMD (the build scripts then also leave out the x86 -m flags) builds the portable C code only; every
+   SIMD kernel must give exactly its result. */
 #if defined(__x86_64__) || defined(_M_X64)
 /* Every x86 intrinsic family used below (AVX2, BMI2, PCLMUL, SSE4.1) needs the header, and each can be on
    without AVX2 (e.g. -march=x86-64-v3 -mno-avx2 keeps BMI2). */
@@ -250,7 +251,6 @@ const char *aura_strerror(int err) {
         default:                return "unknown error";
     }
 }
-
 
 /* =========================================================================
    2. Growable Byte Writer (BufW) & Bounds-Checked Reader (BufR)
