@@ -336,6 +336,22 @@ extern "C" {
         verify_crc: c_int,
     ) -> c_int;
 
+    pub fn aura_file_read_depth_ex(
+        f: *const AuraFile,
+        b0: i64,
+        b1: i64,
+        depth: i32,
+        as_float: c_int,
+        out_ts: *mut i64,
+        out_ts_nulls: *mut u8,
+        out_bid_px: *mut c_void,
+        out_bid_qty: *mut c_void,
+        out_ask_px: *mut c_void,
+        out_ask_qty: *mut c_void,
+        nthreads: i32,
+        verify_crc: c_int,
+    ) -> c_int;
+
     pub fn aura_block_buf_create(
         s: *const AuraSchema,
         float_mask: *const AuraMask,

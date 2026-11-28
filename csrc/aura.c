@@ -4954,11 +4954,15 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
     }
 
-    /* Compute min_ts / max_ts for AIX1 index */
+    /* Compute min_ts / max_ts for AIX1 index: over the rows whose time is not null. A block without one
+       gets min > max (INT64_MAX, INT64_MIN), which no time bound matches. */
     if (s->ts_slot >= 0 && s->ts_slot < (int)s->num_slots && col_i64[s->ts_slot]) {
         const int64_t *tv = col_i64[s->ts_slot];
-        int64_t mn = tv[0], mx = tv[0];
-        for (int64_t i = 1; i < n_parent; i++) {
+        const uint8_t *tn = (cols[s->ts_slot].nulls && (s->slots[s->ts_slot].slot_flags & AURA_SF_NULLABLE))
+                          ? cols[s->ts_slot].nulls + p_off : NULL;
+        int64_t mn = INT64_MAX, mx = INT64_MIN;
+        for (int64_t i = 0; i < n_parent; i++) {
+            if (tn && tn[i]) continue;
             if (tv[i] < mn) mn = tv[i];
             if (tv[i] > mx) mx = tv[i];
         }
@@ -5415,6 +5419,7 @@ typedef struct {
     int32_t  depth_k;
     int      as_float;
     int64_t *out_ts;
+    uint8_t *out_ts_nulls;
     void    *bid_px;
     void    *bid_qty;
     void    *ask_px;
@@ -6050,6 +6055,12 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
             if (dsink && dsink->out_ts && s->ts_slot >= 0 && col_i64[s->ts_slot])
                 memcpy(dsink->out_ts + p_row0, col_i64[s->ts_slot], sizeof(int64_t) * (size_t)n_parent);
+            if (dsink && dsink->out_ts_nulls) {
+                if (s->ts_slot >= 0 && col_null[s->ts_slot])
+                    memcpy(dsink->out_ts_nulls + p_row0, col_null[s->ts_slot], (size_t)n_parent);
+                else
+                    memset(dsink->out_ts_nulls + p_row0, 0, (size_t)n_parent);
+            }
 
             int64_t pos = 0;
             for (int64_t m = 0; m < n_parent; m++) {
@@ -7642,7 +7653,7 @@ static int ts_key_range(int order, int64_t mn, int64_t mx, int64_t *lo, int64_t 
    out. 1 with [*lo, *hi], 0 when the block holds no such time, < 0 when it does not decode. */
 static int ts_block_keys(const AuraFile *f, int order, int64_t b, int need, int64_t *lo, int64_t *hi) {
     const AuraBlockInfo *bi = &f->blocks[b];
-    if (bi->parent_rows <= 0) return 0;
+    if (bi->parent_rows <= 0 || bi->min_ts > bi->max_ts) return 0; /* min > max: no time in the block */
     if (!(ts_key_range(order, bi->min_ts, bi->max_ts, lo, hi) & need)) return 1;
     int ts = f->schema.ts_slot;
     int64_t n = bi->parent_rows;
@@ -7714,6 +7725,7 @@ int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int6
         for (int64_t b = 0; b < f->nblocks; b++) {
             const AuraBlockInfo *bi = &f->blocks[b];
             int64_t lo, hi;
+            if (bi->min_ts > bi->max_ts) continue; /* no time in the block (every time null) */
             int open = ts_key_range(order, bi->min_ts, bi->max_ts, &lo, &hi);
             if (has_start && hi < ks) continue;
             if (has_end && lo > ke) continue;
@@ -7947,6 +7959,15 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
                          void *out_bid_px, void *out_bid_qty,
                          void *out_ask_px, void *out_ask_qty,
                          int32_t nthreads, int verify_crc) {
+    return aura_file_read_depth_ex(f, b0, b1, depth, as_float, out_ts, NULL, out_bid_px, out_bid_qty,
+                                   out_ask_px, out_ask_qty, nthreads, verify_crc);
+}
+
+int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
+                            int as_float, int64_t *out_ts, uint8_t *out_ts_nulls,
+                            void *out_bid_px, void *out_bid_qty,
+                            void *out_ask_px, void *out_ask_qty,
+                            int32_t nthreads, int verify_crc) {
     if (!f || b0 < 0 || b1 < b0 || b1 > f->nblocks || depth < 1 || depth > 64) return AURA_ERR_ARGS;
     if (!out_bid_px || !out_bid_qty || !out_ask_px || !out_ask_qty) return AURA_ERR_ARGS;
     {
@@ -7965,13 +7986,14 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
         if (f->schema.slots[i].pred_op == AURA_OP_LADDER) mask_set(&want, i);
         if (f->schema.slots[i].pred_op == AURA_OP_STATE) { mask_set(&want, i); break; }
     }
-    if (out_ts && f->schema.ts_slot >= 0) mask_set(&want, (uint32_t)f->schema.ts_slot);
+    if ((out_ts || out_ts_nulls) && f->schema.ts_slot >= 0) mask_set(&want, (uint32_t)f->schema.ts_slot);
     aura_file_deps_mask(f, &want, &exec);
 
     DepthSink ds = {
         .depth_k  = depth,
         .as_float = as_float,
         .out_ts   = out_ts,
+        .out_ts_nulls = out_ts_nulls,
         .bid_px   = out_bid_px,
         .bid_qty  = out_bid_qty,
         .ask_px   = out_ask_px,

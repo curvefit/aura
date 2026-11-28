@@ -257,3 +257,69 @@ fn plain_integer_times_keep_their_ranges() {
         assert_eq!(rows(&f, lo, hi), expect(&vals, lo, hi), "{lo:?} {hi:?}");
     }
 }
+
+#[test]
+fn null_times_are_in_no_range_and_in_no_block_range() {
+    use aura::{Batch, Column};
+    // a book whose second message has a null time (the stored fill value is the previous time)
+    let b = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(vec![10, 0, 30, 0])),
+            ("is_snapshot", Column::Bool(vec![true, false, false, false])),
+        ],
+        vec![
+            ("bids", -1, vec![2, 1, 0, 1]),
+            ("asks", 1, vec![1, 0, 1, 0]),
+        ],
+        vec![
+            (
+                "price",
+                Column::Fixed64 {
+                    values: vec![9_990, 9_980, 10_010, 9_990, 10_020, 9_970],
+                    scale: 2,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: vec![5, 7, 3, 0, 4, 1],
+                    scale: 0,
+                },
+            ),
+        ],
+    )
+    .unwrap()
+    .with_nulls("ts", vec![0, 1, 0, 1])
+    .unwrap();
+    let f = File::from_bytes(aura::write_to_vec(&b).unwrap()).unwrap();
+    assert!(f.schema().is_order_book());
+    assert_eq!(f.time_range(), Some((10, 30)));
+    for range in [0..=30, 10..=10, i64::MIN..=i64::MAX] {
+        let d = f.query().range(range.clone()).depth(1).unwrap();
+        let want: Vec<i64> = [10, 30].into_iter().filter(|t| range.contains(t)).collect();
+        assert_eq!(d.ts, want, "{range:?}");
+        let got = f.query().range(range.clone()).finish().unwrap();
+        assert_eq!(
+            got.column("ts").unwrap().as_i64().unwrap(),
+            &want[..],
+            "{range:?}"
+        );
+    }
+    assert_eq!(f.query().depth(1).unwrap().rows, 4);
+
+    // a block of nulls only has no range at all
+    let ts = Column::Int64((0..8).collect());
+    let b = Batch::new(vec![("ts", ts), ("v", Column::Int64((0..8).collect()))])
+        .unwrap()
+        .with_nulls("ts", vec![1, 1, 1, 1, 0, 1, 0, 1])
+        .unwrap();
+    let schema = b.infer_schema().unwrap().with_block_size(4);
+    let mut w = aura::Writer::create_memory(&schema).unwrap();
+    w.write_batch(&b).unwrap();
+    let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
+    let bi = f.block_info(0).unwrap();
+    assert_eq!((bi.min_ts, bi.max_ts), (i64::MAX, i64::MIN));
+    assert_eq!(f.time_range(), Some((4, 6)));
+    let got = f.query().range(i64::MIN..).finish().unwrap();
+    assert_eq!(got.column("v").unwrap().as_i64().unwrap(), &[4, 6]);
+}

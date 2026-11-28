@@ -28,9 +28,12 @@ pub struct BlockInfo {
     pub first_parent_row: u64,
     /// Index of the block's first child row in the file.
     pub first_child_row: u64,
-    /// Smallest time-column value in the block (0 when the file has no time column).
+    /// Smallest stored time-column value of the block's rows whose time is not null, compared as `i64`
+    /// (0 when the file has no time column, `i64::MAX` when every time in the block is null).
     pub min_ts: i64,
-    /// Largest time-column value in the block (0 when the file has no time column).
+    /// Largest stored time-column value of those rows (0 without a time column, `i64::MIN` when every
+    /// time in the block is null). For raw float, float32, float16 and `uint64` time columns the `i64`
+    /// order is not the values' order; [`File::time_range`] compares them as values.
     pub max_ts: i64,
     /// CRC32 of the block's bytes.
     pub crc32: u32,
@@ -50,7 +53,8 @@ pub struct DepthBook {
     pub rows: usize,
     /// Levels per side (`k`).
     pub depth: usize,
-    /// Time of each message (0 when the file has no time column).
+    /// Time of each message (0 when the file has no time column; the stored fill value for a message
+    /// whose time is null, which a [`ReadBuilder::range`] never selects).
     pub ts: Vec<i64>,
     /// Bid prices, best (highest) first.
     pub bid_px: Vec<f64>,
@@ -480,18 +484,20 @@ impl<'a> ReadBuilder<'a> {
             Error::custom(format!("depth view of {rows} rows x {k} is too large"))
         })?;
         let mut ts = try_vec(rows, 0i64)?;
+        let mut ts_nulls = try_vec(rows, 0u8)?;
         let mut bid_px = try_vec(cells, 0.0f64)?;
         let mut bid_qty = try_vec(cells, 0.0f64)?;
         let mut ask_px = try_vec(cells, 0.0f64)?;
         let mut ask_qty = try_vec(cells, 0.0f64)?;
         check(unsafe {
-            ffi::aura_file_read_depth(
+            ffi::aura_file_read_depth_ex(
                 f.ptr,
                 b0,
                 b1,
                 k as i32, /* k <= MAX_DEPTH */
                 1,
                 ts.as_mut_ptr(),
+                ts_nulls.as_mut_ptr(),
                 bid_px.as_mut_ptr() as *mut c_void,
                 bid_qty.as_mut_ptr() as *mut c_void,
                 ask_px.as_mut_ptr() as *mut c_void,
@@ -505,7 +511,7 @@ impl<'a> ReadBuilder<'a> {
         if let Some(Some(r)) = range {
             let mut keep = Vec::new();
             for (i, &t) in ts.iter().enumerate() {
-                if r.contains(t) {
+                if ts_nulls[i] == 0 && r.contains(t) {
                     keep.push(i);
                 }
             }

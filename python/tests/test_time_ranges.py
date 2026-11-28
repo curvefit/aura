@@ -177,3 +177,76 @@ def test_core_selects_blocks_in_the_order_of_the_time_column():
                              (None, -7.0, (0, 0))]:
             assert _select(data, order, None if lo is None else fb(lo), None if hi is None else fb(hi))[1:] == want
         assert _select(data, order, -1, None)[0] == -1  # not a bit pattern of the order: AURA_ERR_ARGS
+
+
+# ------------------------------------------------------------------------------------------- null times
+
+def test_null_times_are_left_out_of_block_ranges():
+    import pyarrow as pa
+    t = pa.table({"ts": pa.array([None, 1700000000, 1700000010, 1700000030], pa.int64()), "v": [1, 2, 3, 4]})
+    b = aura.write_bytes(t, ts="ts")
+    assert aura.info(b)["time_range"] == (1700000000, 1700000030)
+    assert np.asarray(aura.read(b, end=1700000005)["v"]).tolist() == [2]
+
+    # negative times, and a block whose times are all null
+    ts = [None] * 16 + list(range(-40, -24)) + [None, -3] * 8
+    b = aura.write_bytes(pa.table({"ts": pa.array(ts, pa.int64()), "v": np.arange(48)}), ts="ts", block_size=BS)
+    assert aura.info(b)["time_range"] == (-40, -3)
+    s64 = lambda x: (x + 2**63) % 2**64 - 2**63  # noqa: E731
+    blocks = capi.parse(b, 0)["blocks"]
+    assert (s64(blocks[0]["min_ts"]), s64(blocks[0]["min_ts"] + blocks[0]["span"])) == (capi.I64MAX, capi.I64MIN)
+    assert (s64(blocks[2]["min_ts"]), blocks[2]["span"]) == (-3, 0)
+    with aura._File(b, True) as f:
+        assert f.block_time_range(0) is None and f.block_time_range(2) == (-3, -3)
+        for lo, hi, want in [(None, 0, (1, 3)), (-100, -30, (1, 2)), (capi.I64MIN, None, (1, 3)), (None, capi.I64MAX, (1, 3)),
+                             (-2, None, (0, 0))]:
+            assert f.select_time(lo, hi)[2:4] == want, (lo, hi)
+    v = np.arange(48)
+    tv = np.array([np.nan if x is None else x for x in ts])
+    for lo, hi in [(None, 0), (-100, 100), (-3, -3), (-40, -40)]:
+        want = v[_expect(tv, lo, hi)]
+        assert np.asarray(aura.read(b, start=lo, end=hi)["v"]).tolist() == want.tolist()
+        assert [x for blk in aura.scan(b, start=lo, end=hi) for x in np.asarray(blk["v"]).tolist()] == want.tolist()
+
+
+def test_depth_reads_never_return_a_null_time():
+    import pyarrow as pa
+    n = 6
+    w = {"ts": pa.array([-3, None, 2, 5, 9, 20], pa.int64())}
+    for s, v in (("bid", 90.0), ("ask", 110.0)):
+        for i in range(2):
+            w[f"{s}_{i}_price"] = pa.array(np.full(n, v + i) + (np.arange(n) % 2) * (0.5 if s == "ask" else -0.5))
+            w[f"{s}_{i}_size"] = pa.array(np.arange(n) + 1.0)
+    b = aura.write_bytes(pa.table(w), ts="ts")
+    assert aura.info(b)["order_book"]
+    d = aura.read(b, depth=1, start=-5, end=12)
+    assert d["ts"].tolist() == [-3, 2, 5, 9] and d["bid_px"].shape == (4, 1)
+    assert d["bid_qty"][:, 0].tolist() == [1.0, 3.0, 4.0, 5.0]
+    d = aura.read(b, depth=1)
+    assert isinstance(d["ts"], np.ma.MaskedArray) and d["ts"].mask.tolist() == [False, True] + [False] * 4
+    assert aura.read(b, start=-5, end=12)["ts"].tolist() == [-3, 2, 5, 9]
+
+
+def test_a_directory_that_counts_null_times_still_reads_right():
+    """Writers before this rule counted a null time with its fill value (0 for leading nulls): such a
+    directory is wider than the times, and every read still returns exactly the rows in range."""
+    import pyarrow as pa
+    ts = [None, None, 5, 6] * 16 + [None] * 16 + [100, None, 120, 130] * 4
+    b = aura.write_bytes(pa.table({"ts": pa.array(ts, pa.int64()), "v": np.arange(len(ts))}), ts="ts", block_size=BS)
+    c = capi.parse(b, 0)
+    for k, blk in enumerate(c["blocks"]):
+        vals = [0 if x is None else x for x in ts[BS * k:BS * k + BS]]  # a leading null as 0, then forward-filled
+        for j in range(1, BS):
+            if ts[BS * k + j] is None:
+                vals[j] = vals[j - 1]
+        blk["min_ts"], blk["span"] = min(vals), max(vals) - min(vals)
+    old = capi.build(c)
+    assert capi.open_rc(old) == 0
+    with aura._File(old, True) as f:
+        assert f.block_time_range(0) == (0, 6)  # what the old directory says
+    v = np.arange(len(ts))
+    tv = np.array([np.nan if x is None else x for x in ts])
+    for lo, hi in [(None, 4), (0, 0), (5, 6), (100, None), (7, 119), (-5, 200)]:
+        want = v[_expect(tv, lo, hi)]
+        assert np.asarray(aura.read(old, start=lo, end=hi)["v"]).tolist() == want.tolist(), (lo, hi)
+        assert [x for blk in aura.scan(old, start=lo, end=hi) for x in np.asarray(blk["v"]).tolist()] == want.tolist()

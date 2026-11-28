@@ -325,8 +325,9 @@ const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out
    Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks.
    The bounds are stored values of the time slot, compared in the slot's order (AURA_ORDER_AUTO below):
    ticks or integers as int64, a raw FLOAT64 slot as doubles (bounds are double bit patterns), an INT64
-   slot with AURA_SF_F32 as floats (bounds are float32 bit patterns). Blocks in between that hold no row
-   of the range may be part of the span; the caller filters rows. */
+   slot with AURA_SF_F32 as floats (bounds are float32 bit patterns). A block whose times are all null
+   (directory min_ts > max_ts) never matches a bound. Blocks in between that hold no row of the range may
+   be part of the span; the caller filters rows (a null time is in no range). */
 int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
                             int has_end, int64_t end_ts,
                             int64_t *out_b0, int64_t *out_b1,
@@ -374,6 +375,14 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
                          void *out_bid_px, void *out_bid_qty,
                          void *out_ask_px, void *out_ask_qty,
                          int32_t nthreads, int verify_crc);
+/* aura_file_read_depth that also outputs out_ts_nulls: uint8_t[M_rows] (optional, NULL to skip) with the
+   null mask of the time column (1 = null; all 0 when the time slot is not nullable or there is none). On
+   a null row out_ts holds the slot's stored fill value, not a time. */
+int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
+                            int as_float, int64_t *out_ts, uint8_t *out_ts_nulls,
+                            void *out_bid_px, void *out_bid_qty,
+                            void *out_ask_px, void *out_ask_qty,
+                            int32_t nthreads, int verify_crc);
 
 /* Zero-allocation L2-resident block scan */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);

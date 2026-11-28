@@ -4084,12 +4084,14 @@ def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | Non
         raise ValueError(f"depth must be between 1 and 64, got {k}")
     px_slot = next((i for i in range(f.nslots) if f.sc.slots[i].pred_op == AURA_OP_LADDER), None)
     ts_arr = np.zeros(p_rows, dtype=np.int64)
+    ts_nulls = np.zeros(p_rows, dtype=np.uint8)
     dt = np.float64 if as_float else np.int64
     bid_px, bid_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
     ask_px, ask_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
     if p_rows > 0:
-        _check(f.lib.aura_file_read_depth(
+        _check(f.lib.aura_file_read_depth_ex(
             f.ptr, b0, b1, k, int(as_float), ts_arr.ctypes.data_as(POINTER(c_int64)),
+            ts_nulls.ctypes.data_as(POINTER(c_uint8)),
             bid_px.ctypes.data_as(c_void_p), bid_qty.ctypes.data_as(c_void_p),
             ask_px.ctypes.data_as(c_void_p), ask_qty.ctypes.data_as(c_void_p),
             int(threads), int(verify_crc)), "read failed")
@@ -4104,12 +4106,12 @@ def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | Non
     if sl.phys_kind == AURA_KIND_FLOAT64:
         tv = ts_arr.view(np.float64) if sl.scale == 255 else ts_arr / 10.0 ** int(sl.scale)
     if (t_lo is not None or t_hi is not None) and p_rows > 0:
-        mask = _time_mask(f, ts_arr, None, t_lo, t_hi)
+        mask = _time_mask(f, ts_arr, ts_nulls, t_lo, t_hi)  # a null time is never in a range
         if mask is not None:
-            ts_arr, tv = ts_arr[mask], tv[mask]
+            ts_arr, tv, ts_nulls = ts_arr[mask], tv[mask], ts_nulls[mask]
             books = {k: v[mask] for k, v in books.items()}
     out_f64 = sl.phys_kind == AURA_KIND_FLOAT64 and (as_float or sl.scale == 255)
-    ts_out = _finish_numpy(f, f.ts_idx, tv if out_f64 else ts_arr, None, as_float)
+    ts_out = _finish_numpy(f, f.ts_idx, tv if out_f64 else ts_arr, ts_nulls, as_float)
     return {f.names[f.ts_idx]: ts_out, **books}
 
 

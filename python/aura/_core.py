@@ -361,6 +361,11 @@ def load_lib() -> ctypes.CDLL:
         POINTER(c_int64), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
     ]
     lib.aura_file_read_depth.restype = c_int
+    lib.aura_file_read_depth_ex.argtypes = [
+        c_void_p, c_int64, c_int64, c_int32, c_int,
+        POINTER(c_int64), POINTER(c_uint8), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
+    ]
+    lib.aura_file_read_depth_ex.restype = c_int
 
     lib.aura_block_buf_create.argtypes = [POINTER(AuraSchemaC), POINTER(AuraMaskC)]
     lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)

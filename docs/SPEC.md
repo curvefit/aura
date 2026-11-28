@@ -261,9 +261,12 @@ against the previous entry; both start from 0.
 | `block_crc32` | `u32` | CRC-32 of the block bytes |
 
 With a time slot, `min_ts` and `max_ts` are the smallest and largest stored values of that slot in the
-block, compared as `int64` whatever the column's order (1.3) (a null row counts with its stored
-forward-filled value, 4.4). Without a time slot both are 0, and `aura_file_select_blocks` refuses a time
-bound (`AURA_ERR_ARGS`).
+block, compared as `int64` whatever the column's order (1.3), over the rows whose time is not null. A block
+in which every time is null has `min_ts = INT64_MAX` and `max_ts = INT64_MIN`: a reader treats
+`min_ts > max_ts` as a block without a time, which no time bound selects. (Older writers counted a null
+row with its stored fill value, 4.4; their ranges can only be wider than the block's times, so a reader
+still selects every block it should.) Without a time slot both are 0, and `aura_file_select_blocks`
+refuses a time bound (`AURA_ERR_ARGS`). A row whose time is null is in no time range.
 
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
 before it.
