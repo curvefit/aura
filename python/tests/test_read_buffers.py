@@ -211,3 +211,15 @@ def test_text_builders_in_chunks_and_threads():
             assert aura._int_text(lib, v, None, None, threads).to_pylist() == [str(int(x)) for x in v]
     z = np.zeros(1, np.int64)
     assert lib.aura_dict_text_mt(z.ctypes.data, None, 0, None, None, 0, z.ctypes.data, None, z.ctypes.data, 3) == 0
+
+
+def test_integer_text_at_every_digit_count():
+    # 10^k - 1, 10^k and 10^k + 1 of both signs: where the digit count changes, and the 8-digit groups
+    from aura import _core as C
+    v = [0, 2**63 - 1, -2**63]
+    for k in range(20):
+        for x in (10**k - 1, 10**k, 10**k + 1):
+            v += [x, -x]
+    v = np.array([x for x in v if -2**63 <= x < 2**63], np.int64)
+    for threads in (1, 3):
+        assert aura._int_text(C.load_lib(), v, None, None, threads).to_pylist() == [str(int(x)) for x in v]
