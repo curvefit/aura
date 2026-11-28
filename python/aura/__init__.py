@@ -3702,6 +3702,29 @@ def _compile_where_unfolded(name: str, raw: Any, scale: int | None = None,
     return _match_unfolded, False
 
 
+_POOL_MIN = 1 << 18  # bytes; smaller arrays come from NumPy, whose allocator reuses them anyway
+
+
+def _empty(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
+    """An uninitialised array for decoded values that the caller keeps.
+
+    Large ones come from pyarrow's memory pool when pyarrow is installed. The pool keeps freed memory
+    for the next allocation, while NumPy's (glibc's) large blocks go back to the kernel, which must then
+    fault in and zero fresh pages on the next read: on a busy Linux box that took 30-60% of the CPU time
+    of a read (most of it kernel time). The array owns its buffer (``.base``) and is writable."""
+    dt = np.dtype(dtype)
+    nbytes = int(np.prod(shape)) * dt.itemsize
+    if pa is None or nbytes < _POOL_MIN:
+        return np.empty(shape, dt)
+    return np.frombuffer(pa.allocate_buffer(nbytes), dt).reshape(shape)
+
+
+def _zeros(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
+    a = _empty(shape, dtype)
+    a.fill(0)
+    return a
+
+
 def _alloc_slot_outs(
     f: _File, slots: Iterable[int], p_rows: int, c_rows: int, as_float: bool
 ) -> tuple[Any, dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
@@ -3713,7 +3736,7 @@ def _alloc_slot_outs(
         sl = f.sc.slots[i]
         nrows = p_rows if sl.axis == 0 else c_rows
         if sl.slot_flags & AURA_SF_NULLABLE:
-            nbuf = np.zeros(nrows, dtype=np.uint8)
+            nbuf = _zeros(nrows, np.uint8)
             nullbufs[i] = nbuf
             outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
         kind = int(sl.phys_kind)
@@ -3721,19 +3744,19 @@ def _alloc_slot_outs(
             f64 = _slot_out_f64(f, i, as_float)
             outs[i].out_is_f64 = int(f64)
             if not f64 and kind == AURA_KIND_INT64 and sl.slot_flags & AURA_SF_EXCEPTIONS:
-                words = np.empty((2, nrows), dtype=np.int64)
+                words = _empty((2, nrows), np.int64)
                 outs[i].hi = words[1].ctypes.data_as(c_void_p)
                 bufs[i] = words.T
                 words_map[i] = words
                 outs[i].data = words[0].ctypes.data_as(c_void_p)
                 continue
-            arr = np.empty(nrows, dtype=np.float64 if f64 else np.int64)
+            arr = _empty(nrows, np.float64 if f64 else np.int64)
         elif kind == AURA_KIND_BOOL:
-            arr = np.empty(nrows, dtype=np.bool_)
+            arr = _empty(nrows, np.bool_)
         elif kind == AURA_KIND_BYTES16:
-            arr = np.empty((nrows, 16), dtype=np.uint8)
+            arr = _empty((nrows, 16), np.uint8)
         elif kind == AURA_KIND_STR:
-            arr = np.empty(nrows, dtype=np.int32)
+            arr = _empty(nrows, np.int32)
         else:
             raise AuraError(f"column {f.names[i]!r} has an unknown physical kind {kind}")
         bufs[i] = arr
@@ -3970,7 +3993,7 @@ def read(
                     p_rows, c_rows = kept_p, kept_c
 
                 outs2, bufs2, nullbufs2, words2 = _alloc_slot_outs(f, other_slots, p_rows, c_rows, as_float)
-                group_arrs = [np.zeros(p_rows, dtype=np.int64) for _ in range(f.ngroups)]
+                group_arrs = [_zeros(p_rows, np.int64) for _ in range(f.ngroups)]
                 runs = _contiguous_runs(hit_blocks)
                 if len(runs) == 1:
                     rb0, rb1 = runs[0]
@@ -4029,7 +4052,7 @@ def read(
             if f.ngroups > 0:
                 gp = (POINTER(c_int64) * f.ngroups)()
                 for g in range(f.ngroups):
-                    ga = np.zeros(p_rows, dtype=np.int64)
+                    ga = _zeros(p_rows, np.int64)
                     group_arrs.append(ga)
                     gp[g] = ga.ctypes.data_as(POINTER(c_int64))
 
@@ -4292,11 +4315,11 @@ def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | Non
     if not 1 <= k <= 64:
         raise ValueError(f"depth must be between 1 and 64, got {k}")
     px_slot = next((i for i in range(f.nslots) if f.sc.slots[i].pred_op == AURA_OP_LADDER), None)
-    ts_arr = np.zeros(p_rows, dtype=np.int64)
-    ts_nulls = np.zeros(p_rows, dtype=np.uint8)
+    ts_arr = _zeros(p_rows, np.int64)
+    ts_nulls = _zeros(p_rows, np.uint8)
     dt = np.float64 if as_float else np.int64
-    bid_px, bid_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
-    ask_px, ask_qty = np.empty((p_rows, k), dtype=dt), np.empty((p_rows, k), dtype=dt)
+    bid_px, bid_qty = _empty((p_rows, k), dt), _empty((p_rows, k), dt)
+    ask_px, ask_qty = _empty((p_rows, k), dt), _empty((p_rows, k), dt)
     if p_rows > 0:
         _check(f.lib.aura_file_read_depth_ex(
             f.ptr, b0, b1, k, int(as_float), ts_arr.ctypes.data_as(POINTER(c_int64)),
