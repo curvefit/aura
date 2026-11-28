@@ -873,7 +873,7 @@ special) `run_len_m1[j] + 1` times; the runs fill the `n` items in order, so wit
 run `j`, `run_len_m1[j] < n - pos`, and after the last run `pos == n`. The outer lane's contexts, if any,
 are not used.
 
-The writer considers `L_RLE` when `n >= 32` and the lane has `R <= n / 3` runs (an item and its
+The writer considers `L_RLE` when `n >= 32` and the lane has `R <= n / 2` runs (an item and its
 predecessor are in one run when both carry the same special, or both are normal with the same value), and
 writes it only when it is strictly smaller than the `L_CDE` encoding of the same items.
 

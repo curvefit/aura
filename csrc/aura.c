@@ -1665,7 +1665,7 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
         }
     }
 
-    /* Long runs (R * 3 <= n) may be smaller as L_RLE, IEEE bit patterns as L_SPLIT.
+    /* Runs (R * 2 <= n: a value held for two rows on average) may be smaller as L_RLE, IEEE bit patterns as L_SPLIT.
        When a sticky hint from Block 0 is present (outside PROFILE_SMALL), use the learned mode directly! */
     if (level == LANE_TOP && n >= 32) {
         if (ih && ih->lane_ready) {
@@ -1675,7 +1675,7 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
                     return 0;
                 if (out_w->err) return -1;
             } else if (ih->lane_mode == L_RLE) {
-                int64_t R = 1, rmax = n / 3;
+                int64_t R = 1, rmax = n / 2;
                 for (int64_t i = 1; i < n; i++) {
                     if (!lane_item_eq(vals, spec, i, i - 1) && ++R > rmax) break;
                 }
@@ -1685,7 +1685,7 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
             }
             /* Otherwise fall straight through to L_CDE without re-running RLE / SPLIT trial encodes! */
         } else {
-            int64_t R = 1, rmax = n / 3;
+            int64_t R = 1, rmax = n / 2;
             for (int64_t i = 1; i < n; i++) {
                 if (!lane_item_eq(vals, spec, i, i - 1) && ++R > rmax) break;
             }
