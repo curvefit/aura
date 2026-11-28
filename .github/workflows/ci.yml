@@ -195,12 +195,14 @@ jobs:
       - name: Run the test suite against it
         env:
           ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
           PYTHONMALLOC: malloc
         run: |
           export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
           export AURA_SIMD_LIB="$AURA_LIB" AURA_PORTABLE_LIB="$RUNNER_TEMP/libaura_san_portable.so"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
-          PYTHONPATH=python python -m pytest -q -x python/tests
+          # --capture=sys: a sanitizer report (written to fd 2 just before the process exits) reaches the log
+          PYTHONPATH=python python -m pytest -q -x --capture=sys python/tests
 
   wheels-arm64:
     name: Wheels (${{ matrix.os }}, ${{ matrix.arch }})
