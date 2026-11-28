@@ -135,6 +135,10 @@ static inline int f64_to_ticks(double d, double p10, int64_t *out) {
                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
     if (__builtin_expect(fabs(r - rn) != 0.5, 1)) { *out = (int64_t)rn; return 1; }
 #endif
+#ifdef AURA_HAS_NEON
+    *out = vcvtad_s64_f64(r); /* FCVTAS: to nearest, ties away from zero, i.e. llround (|r| <= 2^53 here) */
+    return 1;
+#endif
     *out = (int64_t)llround(r);
     return 1;
 }
