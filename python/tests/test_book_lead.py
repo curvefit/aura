@@ -182,7 +182,7 @@ def test_ladder_mode_2_needs_the_prefix_flag() -> None:
     b[5] &= ~0x04
     with pytest.raises(aura.AuraError, match="damaged"):
         aura.read(bytes(b))
-    b[5] |= 0x04 | 0x08
+    b[5] |= 0x04 | 0x10  # (0x08 marks ladder mode 3)
     with pytest.raises(aura.AuraError, match="newer release"):
         aura.read(bytes(b))
     flat2 = {k: v for k, v in flat.items()}
