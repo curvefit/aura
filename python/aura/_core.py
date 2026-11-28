@@ -431,6 +431,12 @@ def load_lib() -> ctypes.CDLL:
         lib.aura_dict_text.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
                                        c_void_p]
         lib.aura_dict_text.restype = c_int64
+    if hasattr(lib, "aura_int64_text_mt"):
+        lib.aura_int64_text_mt.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_void_p, c_int32]
+        lib.aura_int64_text_mt.restype = c_int64
+        lib.aura_dict_text_mt.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_int64, c_void_p,
+                                          c_void_p, c_void_p, c_int32]
+        lib.aura_dict_text_mt.restype = c_int64
 
     lib.aura_strerror.argtypes = [c_int]
     lib.aura_strerror.restype = c_char_p

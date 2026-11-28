@@ -4098,66 +4098,187 @@ static inline int dec_len_i64(int64_t x) {
     return n + (x < 0);
 }
 
-int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
-                        uint8_t *out) {
-    if (n < 0 || (n && !v) || (offs32 && offs64)) return -1;
+/* Both text builders work in chunks of TEXT_CHUNK rows on the decoder pool: the bytes of every chunk
+   (validating dictionary ids), then where each chunk starts, then the offsets and bytes of every chunk */
+static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
+#define TEXT_CHUNK 65536
+#define TEXT_TAB_W 16      /* dictionary entries up to this long are copied with one fixed-size store */
+#define TEXT_TAB_MAX 65536 /* ... when the dictionary has at most this many entries */
+
+typedef struct {
+    const int64_t *v;           /* aura_int64_text values, or NULL for dictionary text */
+    const int64_t *dict_offs;
+    const uint8_t *dict_bytes;
+    int64_t        ndict;
+    const int32_t *ids;
+    const uint8_t *nulls;
+    int64_t        n;
+    int32_t       *offs32;
+    int64_t       *offs64;
+    uint8_t       *out;
+    const uint8_t *tab;         /* entries padded to TEXT_TAB_W bytes, or NULL */
+    int64_t       *chunk;       /* bytes of every chunk, then (write pass) where it starts; nchunks + 1 */
+    int64_t        nchunks;
+    int            write;       /* 0: count bytes, 1: write */
+    int64_t        next;
+    int            err;
+} TextJob;
+
+static const char D2_DIGITS[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+static int64_t text_chunk_bytes(const TextJob *J, int64_t r0, int64_t r1, int *bad) {
     int64_t pos = 0;
-    if (!out) {
-        for (int64_t i = 0; i < n; i++) pos += (nulls && nulls[i]) ? 0 : dec_len_i64(v[i]);
+    if (J->v) {
+        for (int64_t i = r0; i < r1; i++) pos += (J->nulls && J->nulls[i]) ? 0 : dec_len_i64(J->v[i]);
         return pos;
     }
-    if (!offs32 && !offs64) return -1;
-    static const char d2[201] =
-        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
-        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
-        "8081828384858687888990919293949596979899";
-    for (int64_t i = 0; i < n; i++) {
-        if (offs32) offs32[i] = (int32_t)pos; else offs64[i] = pos;
-        if (nulls && nulls[i]) continue;
-        int64_t x = v[i];
-        int len = dec_len_i64(x);
-        uint8_t *o = out + pos + len;
-        uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
-        while (u >= 100) {
-            unsigned r = (unsigned)(u % 100);
-            u /= 100;
-            o -= 2;
-            memcpy(o, d2 + 2 * r, 2);
+    uint64_t lim = (uint64_t)J->ndict;
+    for (int64_t i = r0; i < r1; i++) {
+        if (J->nulls && J->nulls[i]) continue;
+        uint64_t k = (uint64_t)(int64_t)J->ids[i];
+        if (k >= lim) { *bad = 1; return 0; }
+        pos += J->dict_offs[k + 1] - J->dict_offs[k];
+    }
+    return pos;
+}
+
+static void text_chunk_write(const TextJob *J, int64_t r0, int64_t r1, int64_t pos, int64_t end) {
+    int32_t *o32 = J->offs32;
+    int64_t *o64 = J->offs64;
+    uint8_t *out = J->out;
+    if (J->v) {
+        for (int64_t i = r0; i < r1; i++) {
+            int64_t x = J->v[i];
+            int null = J->nulls && J->nulls[i];
+            if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+            if (null) continue;
+            int len = dec_len_i64(x);
+            uint8_t *o = out + pos + len;
+            uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
+            while (u >= 100) {
+                unsigned r = (unsigned)(u % 100);
+                u /= 100;
+                o -= 2;
+                memcpy(o, D2_DIGITS + 2 * r, 2);
+            }
+            if (u >= 10) { o -= 2; memcpy(o, D2_DIGITS + 2 * u, 2); }
+            else *--o = (uint8_t)('0' + u);
+            if (x < 0) *--o = '-';
+            pos += len;
         }
-        if (u >= 10) { o -= 2; memcpy(o, d2 + 2 * u, 2); }
-        else *--o = (uint8_t)('0' + u);
-        if (x < 0) *--o = '-';
+        return;
+    }
+    const int64_t *doff = J->dict_offs;
+    for (int64_t i = r0; i < r1; i++) {
+        /* load the row's id before storing its offset: page-aligned buffers put ids[i] and offs32[i] at the
+           same 4 KiB offset, and a load behind a store that seems to alias it waits for the store */
+        int64_t k = J->ids[i];
+        int null = J->nulls && J->nulls[i];
+        if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+        if (null) continue;
+        int64_t a = doff[k], len = doff[k + 1] - a;
+        /* a fixed-size store may run past the row into the rows after it, which overwrite it; never
+           past the chunk's bytes, which another thread writes */
+        if (J->tab && end - pos >= TEXT_TAB_W) memcpy(out + pos, J->tab + TEXT_TAB_W * k, TEXT_TAB_W);
+        else memcpy(out + pos, J->dict_bytes + a, (size_t)len);
         pos += len;
     }
-    if (offs32) offs32[n] = (int32_t)pos; else offs64[n] = pos;
-    return pos;
+}
+
+static void *text_worker(void *arg) {
+    TextJob *J = (TextJob *)arg;
+    for (;;) {
+        if (__atomic_load_n(&J->err, __ATOMIC_RELAXED)) break;
+        int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (c >= J->nchunks) break;
+        int64_t r0 = c * TEXT_CHUNK, r1 = r0 + TEXT_CHUNK < J->n ? r0 + TEXT_CHUNK : J->n;
+        if (!J->write) {
+            int bad = 0;
+            J->chunk[c] = text_chunk_bytes(J, r0, r1, &bad);
+            if (bad) __atomic_store_n(&J->err, 1, __ATOMIC_RELAXED);
+        } else {
+            text_chunk_write(J, r0, r1, J->chunk[c], J->chunk[c + 1]);
+        }
+    }
+    return NULL;
+}
+
+static int64_t text_build(TextJob *J, int32_t nthreads) {
+    if (J->n < 0 || (J->n && !J->v && !J->ids) || (J->offs32 && J->offs64)) return -1;
+    if (J->out && !J->offs32 && !J->offs64) return -1;
+    int64_t one = 0, total = 0;
+    J->nchunks = (J->n + TEXT_CHUNK - 1) / TEXT_CHUNK;
+    J->chunk = J->nchunks > 1 ? (int64_t *)malloc(sizeof(int64_t) * (size_t)(J->nchunks + 1)) : &one;
+    if (!J->chunk) return -1;
+    uint8_t *tab = NULL;
+    J->next = 0;
+    J->err = 0;
+    J->write = 0;
+    if (J->nchunks > 1) run_pool_job(text_worker, J, J->nchunks, nthreads);
+    else if (J->nchunks == 1) text_worker(J);
+    if (J->err) { total = -1; goto done; }
+    for (int64_t c = 0; c < J->nchunks; c++) { int64_t b = J->chunk[c]; J->chunk[c] = total; total += b; }
+    if (J->nchunks > 1) J->chunk[J->nchunks] = total;
+    if (!J->out || J->n == 0) {
+        if (J->out) { if (J->offs32) J->offs32[0] = 0; else J->offs64[0] = 0; }
+        goto done;
+    }
+    if (!J->v && J->ndict > 0 && J->ndict <= TEXT_TAB_MAX && J->n >= 4 * J->ndict) {
+        int64_t maxlen = 0;
+        for (int64_t k = 0; k < J->ndict; k++) {
+            int64_t len = J->dict_offs[k + 1] - J->dict_offs[k];
+            if (len > maxlen) maxlen = len;
+        }
+        if (maxlen <= TEXT_TAB_W && (tab = (uint8_t *)calloc((size_t)J->ndict, TEXT_TAB_W)) != NULL)
+            for (int64_t k = 0; k < J->ndict; k++)
+                memcpy(tab + TEXT_TAB_W * k, J->dict_bytes + J->dict_offs[k],
+                       (size_t)(J->dict_offs[k + 1] - J->dict_offs[k]));
+    }
+    J->tab = tab;
+    J->next = 0;
+    J->write = 1;
+    if (J->nchunks > 1) {
+        run_pool_job(text_worker, J, J->nchunks, nthreads);
+    } else {
+        int64_t ends[2] = {0, total};
+        J->chunk = ends;
+        text_worker(J);
+        J->chunk = &one;
+    }
+    if (J->offs32) J->offs32[J->n] = (int32_t)total; else J->offs64[J->n] = total;
+done:
+    free(tab);
+    if (J->chunk != &one) free(J->chunk);
+    return total;
+}
+
+int64_t aura_int64_text_mt(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                           uint8_t *out, int32_t nthreads) {
+    if (n && !v) return -1;
+    TextJob J = {.v = v, .nulls = nulls, .n = n, .offs32 = offs32, .offs64 = offs64, .out = out};
+    return text_build(&J, nthreads);
+}
+
+int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                          const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
+                          int32_t nthreads) {
+    if (n < 0 || ndict < 0 || (n && !ids) || !dict_offs) return -1;
+    TextJob J = {.dict_offs = dict_offs, .dict_bytes = dict_bytes, .ndict = ndict, .ids = ids, .nulls = nulls,
+                 .n = n, .offs32 = offs32, .offs64 = offs64, .out = out};
+    return text_build(&J, nthreads);
+}
+
+int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                        uint8_t *out) {
+    return aura_int64_text_mt(v, nulls, n, offs32, offs64, out, 1);
 }
 
 int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out) {
-    if (n < 0 || ndict < 0 || (n && !ids) || !dict_offs || (offs32 && offs64)) return -1;
-    int64_t pos = 0;
-    if (!out) {
-        for (int64_t i = 0; i < n; i++) {
-            if (nulls && nulls[i]) continue;
-            int64_t k = ids[i];
-            if (k < 0 || k >= ndict) return -1;
-            pos += dict_offs[k + 1] - dict_offs[k];
-        }
-        return pos;
-    }
-    if (!offs32 && !offs64) return -1;
-    for (int64_t i = 0; i < n; i++) {
-        if (offs32) offs32[i] = (int32_t)pos; else offs64[i] = pos;
-        if (nulls && nulls[i]) continue;
-        int64_t k = ids[i];
-        if (k < 0 || k >= ndict) return -1;
-        int64_t a = dict_offs[k], len = dict_offs[k + 1] - a;
-        memcpy(out + pos, dict_bytes + a, (size_t)len);
-        pos += len;
-    }
-    if (offs32) offs32[n] = (int32_t)pos; else offs64[n] = pos;
-    return pos;
+    return aura_dict_text_mt(dict_offs, dict_bytes, ndict, ids, nulls, n, offs32, offs64, out, 1);
 }
 
 void aura_schema_init(AuraSchema *s) {

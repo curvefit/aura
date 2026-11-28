@@ -178,3 +178,36 @@ def test_read_flat_c_api():
         assert lib.aura_file_read_flat(g.ptr, 0, 1, byref(C.AuraMaskC.of([0])), o, None, None, None, 1, 1) == -1
     finally:
         g.close()
+
+
+def test_text_builders_in_chunks_and_threads():
+    # the text of a column is built in chunks of 65,536 rows on the decoder pool, dictionary entries of
+    # up to 16 bytes with one fixed-size store: every thread count and chunk boundary gives the same bytes
+    from aura import _core as C
+    lib = C.load_lib()
+    rng = np.random.default_rng(11)
+    short = [b"", b"a", b"bid", b"ask", b"\x00\xff", "€uro".encode(), b"x" * 15, b"y" * 16]
+    long_ = short + [b"z" * 17, b"w" * 40]
+    for n in (1, 65_535, 65_536, 65_537, 3 * 65_536 + 7):
+        for words in (short, long_, [b"q%d" % k for k in range(70_000)]):
+            offs = np.concatenate([[0], np.cumsum([len(w) for w in words])]).astype(np.int64)
+            data = np.frombuffer(b"".join(words) or b"\0", np.uint8)
+            ids = rng.integers(0, len(words), n).astype(np.int32)
+            nb = (rng.random(n) < 0.2).astype(np.uint8)
+            for nulls in (None, nb):
+                valid = None if nulls is None else pa.py_buffer(np.packbits(nulls == 0, bitorder="little"))
+                want = [None if (nulls is not None and nulls[k]) else words[i] for k, i in enumerate(ids)]
+                for threads in (1, 3, 0):
+                    got = aura._dict_text(lib, offs, data, ids, nulls, valid, True, threads)
+                    assert got.to_pylist() == want, (n, len(words), threads)
+            bad = ids.copy()
+            bad[-1] = len(words)
+            for threads in (1, 3):
+                assert lib.aura_dict_text_mt(offs.ctypes.data, data.ctypes.data, len(words), bad.ctypes.data, None,
+                                             n, None, None, None, threads) == -1
+        v = rng.integers(-2**63, 2**63 - 1, n, dtype=np.int64)
+        v[:: 7] = rng.integers(-99, 99, len(v[:: 7]))
+        for threads in (1, 3):
+            assert aura._int_text(lib, v, None, None, threads).to_pylist() == [str(int(x)) for x in v]
+    z = np.zeros(1, np.int64)
+    assert lib.aura_dict_text_mt(z.ctypes.data, None, 0, None, None, 0, z.ctypes.data, None, z.ctypes.data, 3) == 0

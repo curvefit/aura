@@ -2202,8 +2202,8 @@ def _read_wide_direct(f: _File, want: Sequence[str], b0: int, b1: int, rows: int
         i = idx[meta[key]]
         is_f = _slot_out_f64(f, i, as_float)
         f64[i] = int(is_f)
-        vals = np.empty((len(names_here), rows), np.float64 if is_f else np.int64)
-        ab = np.empty((len(names_here), rows), np.uint8) if (as_null or not is_f) else None
+        vals = _empty((len(names_here), rows), np.float64 if is_f else np.int64)
+        ab = _empty((len(names_here), rows), np.uint8) if (as_null or not is_f) else None
         ptrs = (c_void_p * d)()
         aptrs = (POINTER(c_uint8) * d)()
         for r, nm in enumerate(names_here):
@@ -2633,6 +2633,7 @@ class _File:
         self.lib = load_lib()
         self.ptr = c_void_p()
         self._keep = None
+        self.threads = 1  # threads for work after the decode (text columns); read() sets its own
         if isinstance(source, (bytes, bytearray, memoryview)):
             buf = np.frombuffer(source, dtype=np.uint8)
             if buf.size < 16 or bytes(buf[:4]) != b"AURA":
@@ -2960,13 +2961,13 @@ def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, vali
     """Arrow string (or binary) array of n rows whose bytes the core writes: call(offs32, offs64, out)."""
     if total < 0:
         raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
-    data = np.empty(max(total, 1), np.uint8)
+    data = _empty(max(total, 1), np.uint8)
     if total < 2**31 - 1:
-        offs = np.empty(n + 1, np.int32)
+        offs = _empty(n + 1, np.int32)
         rc = call(offs.ctypes.data, None, data.ctypes.data)
         t = pa.binary() if binary else pa.string()
     else:
-        offs = np.empty(n + 1, np.int64)
+        offs = _empty(n + 1, np.int64)
         rc = call(None, offs.ctypes.data, data.ctypes.data)
         t = pa.large_binary() if binary else pa.large_string()
     if rc != total:
@@ -2974,18 +2975,22 @@ def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, vali
     return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(offs), pa.py_buffer(data[:total])])
 
 
-def _int_text(lib: Any, arr: np.ndarray, nb: np.ndarray | None, valid: Any) -> Any:
+def _int_text(lib: Any, arr: np.ndarray, nb: np.ndarray | None, valid: Any, threads: int = 1) -> Any:
     """int64 values as decimal text in an Arrow string array (what a pyarrow cast to string gives)."""
     v = np.ascontiguousarray(arr, dtype=np.int64)
     nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
     np_ = nl.ctypes.data if nl is not None else None
-    total = int(lib.aura_int64_text(v.ctypes.data, np_, len(v), None, None, None))
-    return _text_buffers(lambda o32, o64, out: lib.aura_int64_text(v.ctypes.data, np_, len(v), o32, o64, out),
-                         len(v), total, valid, False)
+    if hasattr(lib, "aura_int64_text_mt"):
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_int64_text_mt(v.ctypes.data, np_, len(v), o32, o64, out, int(threads))
+    else:
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_int64_text(v.ctypes.data, np_, len(v), o32, o64, out)
+    return _text_buffers(call, len(v), int(call(None, None, None)), valid, False)
 
 
 def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb: np.ndarray | None, valid: Any,
-               binary: bool) -> Any:
+               binary: bool, threads: int = 1) -> Any:
     """The dictionary strings of ids as a plain Arrow string (or binary) array."""
     o = np.ascontiguousarray(offs, dtype=np.int64)
     dd = np.ascontiguousarray(data) if len(data) else np.zeros(1, np.uint8)
@@ -2993,10 +2998,15 @@ def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb
     nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
     np_ = nl.ctypes.data if nl is not None else None
     nd = len(o) - 1
-    total = int(lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), None, None, None))
-    return _text_buffers(
-        lambda o32, o64, out: lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix),
-                                                 o32, o64, out), len(ix), total, valid, binary)
+    if hasattr(lib, "aura_dict_text_mt"):
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_dict_text_mt(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), o32, o64,
+                                         out, int(threads))
+    else:
+        def call(o32: Any, o64: Any, out: Any) -> int:
+            return lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), o32, o64,
+                                      out)
+    return _text_buffers(call, len(ix), int(call(None, None, None)), valid, binary)
 
 
 def _dict_arrow(offs: np.ndarray, data: np.ndarray, binary: bool) -> Any:
@@ -3072,7 +3082,7 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
         if pa is None:
             out = arr.astype(str).astype(object)
         elif hasattr(f.lib, "aura_int64_text"):
-            out = _int_text(f.lib, arr, None, None).to_numpy(zero_copy_only=False)
+            out = _int_text(f.lib, arr, None, None, f.threads).to_numpy(zero_copy_only=False)
         else:
             out = pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
     elif f.flag(i, "tmpl"):
@@ -3162,7 +3172,7 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
             da = pa.DictionaryArray.from_arrays(idx, d.cast(target.value_type))
             return da.cast(target) if da.type != target else da
         if hasattr(f.lib, "aura_dict_text"):
-            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary)
+            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary, f.threads)
         else:
             out = d.take(idx)
         target = T.arrow_type(lg)
@@ -3176,7 +3186,7 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
         return pa.array(arr.view(np.bool_), mask=mask)
     if f.flag(i, "int"):
         if hasattr(f.lib, "aura_int64_text"):
-            out = _int_text(f.lib, arr, nb if valid is not None else None, valid)
+            out = _int_text(f.lib, arr, nb if valid is not None else None, valid, f.threads)
         else:
             out = prim(arr, pa.int64()).cast(pa.string())
         return out.cast(T.arrow_type(lg)) if out.type != T.arrow_type(lg) else out
@@ -3868,6 +3878,7 @@ def read(
         raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
     with _File(source, verify_crc) as f:
         lib = f.lib
+        f.threads = int(threads)
         t_lo, t_hi, b0_val, b1_val, p_rows, c_rows = f.select_time(start, end)
 
         if depth is not None:

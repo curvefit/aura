@@ -259,6 +259,12 @@ int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32
                         uint8_t *out);
 int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out);
+/* The same with nthreads threads of the decoder pool (0 = automatic, 1 = the calling thread only) */
+int64_t aura_int64_text_mt(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                           uint8_t *out, int32_t nthreads);
+int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                          const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
+                          int32_t nthreads);
 
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
