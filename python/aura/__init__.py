@@ -3062,11 +3062,12 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
                 piece = raw[int(offs[k]):int(offs[k + 1])]
                 vals[k] = piece if binary else piece.decode("utf-8", errors="replace")
         vals[n_dict] = None
-        ids = arr.astype(np.int64)
-        if has_null:
-            ids = np.where(nb != 0, n_dict, ids)
         if n_dict == 0:
-            ids = np.full(len(arr), 0, dtype=np.int64)
+            return vals[np.zeros(len(arr), dtype=np.intp)]
+        # the int32 ids index the strings as they are (widening them first cost a copy and its fresh pages)
+        ids = arr if arr.dtype == np.int32 else arr.astype(np.int64)
+        if has_null:
+            ids = np.where(nb != 0, ids.dtype.type(n_dict), ids)
         return vals[ids]
     if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
         raw = _uuid_format(arr, f.types[f.names[i]]["uuid"])
