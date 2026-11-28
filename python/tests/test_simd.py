@@ -102,3 +102,22 @@ def test_simd_and_portable_builds_agree_on_damaged_files(libs: dict[str, str], w
     plain = _results(libs["portable"], "mutants", written["simd"], tmp_path / "p.pkl")
     assert len(simd) > 50
     _compare(simd, plain)
+
+
+def test_crc32_of_both_builds_is_zlib_crc32(libs: dict[str, str]) -> None:
+    """aura_crc32 has PCLMUL, PMULL and CRC32-instruction paths for long inputs and short tails."""
+    import ctypes
+    import random
+    import zlib
+
+    rnd = random.Random(7)
+    buf = rnd.randbytes(1 << 17)
+    cases = [(n, rnd.randrange(64), 0) for n in range(300)]
+    cases += [(rnd.randrange(1 << 16), rnd.randrange(64), rnd.randrange(1 << 32)) for _ in range(300)]
+    for lib in libs.values():
+        L = ctypes.CDLL(lib)
+        L.aura_crc32.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_uint32]
+        L.aura_crc32.restype = ctypes.c_uint32
+        bad = [(n, off, seed) for n, off, seed in cases
+               if L.aura_crc32(buf[off:off + n], n, seed) != zlib.crc32(buf[off:off + n], seed)]
+        assert bad == [], f"{lib}: {bad[:5]}"
