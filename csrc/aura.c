@@ -48,6 +48,14 @@
 #if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
 #define AURA_HAS_ARM_PMULL 1
 #endif
+/* Linux targets without those extensions (the default) still use them when the CPU reports them
+   (getauxval), from functions compiled for them; needs gcc >= 10 or clang >= 18 */
+#if defined(__linux__) && (!defined(AURA_HAS_ARM_CRC32) || !defined(AURA_HAS_ARM_PMULL)) && \
+    ((defined(__clang__) && __clang_major__ >= 18) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10))
+#include <arm_acle.h>
+#include <sys/auxv.h>
+#define AURA_ARM_HWCAP 1
+#endif
 #endif
 
 /* =========================================================================
@@ -243,21 +251,6 @@ const char *aura_strerror(int err) {
     }
 }
 
-const char *aura_simd(void) {
-#if defined(AURA_HAS_AVX2)
-    return "avx2";
-#elif defined(AURA_HAS_NEON) && defined(AURA_HAS_ARM_CRC32) && defined(AURA_HAS_ARM_PMULL)
-    return "neon+crc32+pmull";
-#elif defined(AURA_HAS_NEON) && defined(AURA_HAS_ARM_CRC32)
-    return "neon+crc32";
-#elif defined(AURA_HAS_NEON) && defined(AURA_HAS_ARM_PMULL)
-    return "neon+pmull";
-#elif defined(AURA_HAS_NEON)
-    return "neon";
-#else
-    return "none";
-#endif
-}
 
 /* =========================================================================
    2. Growable Byte Writer (BufW) & Bounds-Checked Reader (BufR)
@@ -432,7 +425,34 @@ static inline uint64_t rb_bits(const uint8_t *rb, int64_t bit_pos, int nb) {
 static uint32_t g_crc_tab[8][256];
 static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
 
+/* Whether the CRC32 and PMULL kernels run: fixed at compile time, or read from the CPU (AURA_ARM_HWCAP) */
+#if defined(AURA_HAS_ARM_CRC32)
+#define AURA_CRC_FN
+#define AURA_CRC_ON 1
+#elif defined(AURA_ARM_HWCAP)
+#define AURA_CRC_FN __attribute__((target("+crc")))
+#define AURA_CRC_ON g_arm_crc32
+static int g_arm_crc32;
+#endif
+#if defined(AURA_HAS_ARM_PMULL)
+#define AURA_PMULL_FN
+#define AURA_PMULL_ON 1
+#elif defined(AURA_ARM_HWCAP)
+#define AURA_PMULL_FN __attribute__((target("+crypto")))
+#define AURA_PMULL_ON g_arm_pmull
+static int g_arm_pmull;
+#endif
+
 static void crc_init(void) {
+#if defined(AURA_ARM_HWCAP)
+    unsigned long hw = getauxval(AT_HWCAP); /* HWCAP_PMULL (1 << 4), HWCAP_CRC32 (1 << 7) */
+#if !defined(AURA_HAS_ARM_CRC32)
+    g_arm_crc32 = (hw >> 7) & 1;
+#endif
+#if !defined(AURA_HAS_ARM_PMULL)
+    g_arm_pmull = (hw >> 4) & 1;
+#endif
+#endif
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
@@ -497,20 +517,20 @@ static uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
 }
 #endif
 
-#if defined(AURA_HAS_ARM_PMULL)
+#if defined(AURA_PMULL_ON)
 /* crc_fold with PMULL: the same constants and steps, _mm_clmulepi64_si128(a, b, imm) taking the low or high
    64 bits of a (imm bit 0) and of b (imm bit 4) */
-static inline uint64x2_t pmull_sel(uint64x2_t a, int ah, uint64x2_t b, int bh) {
+AURA_PMULL_FN static inline uint64x2_t pmull_sel(uint64x2_t a, int ah, uint64x2_t b, int bh) {
     poly64_t x = (poly64_t)(ah ? vgetq_lane_u64(a, 1) : vgetq_lane_u64(a, 0));
     poly64_t y = (poly64_t)(bh ? vgetq_lane_u64(b, 1) : vgetq_lane_u64(b, 0));
     return vreinterpretq_u64_p128(vmull_p64(x, y));
 }
-static inline uint64x2_t ld128(const uint8_t *p) { return vreinterpretq_u64_u8(vld1q_u8(p)); }
-static inline uint64x2_t shr_bytes(uint64x2_t x, int n) { /* _mm_srli_si128 for n = 4, 8 */
+AURA_PMULL_FN static inline uint64x2_t ld128(const uint8_t *p) { return vreinterpretq_u64_u8(vld1q_u8(p)); }
+AURA_PMULL_FN static inline uint64x2_t shr_bytes(uint64x2_t x, int n) { /* _mm_srli_si128 for n = 4, 8 */
     uint8x16_t z = vdupq_n_u8(0), v = vreinterpretq_u8_u64(x);
     return vreinterpretq_u64_u8(n == 8 ? vextq_u8(v, z, 8) : vextq_u8(v, z, 4));
 }
-static uint32_t crc_fold_neon(uint32_t c, const uint8_t *p, int64_t n) {
+AURA_PMULL_FN static uint32_t crc_fold_neon(uint32_t c, const uint8_t *p, int64_t n) {
     static const uint64_t K[10] = {0x0154442bd4ULL, 0x01c6e41596ULL, 0x01751997d0ULL, 0x00ccaa009eULL,
                                    0x0163cd6124ULL, 0, 0x01db710641ULL, 0x01f7011641ULL,
                                    0xffffffffULL, 0xffffffffULL};
@@ -548,9 +568,9 @@ static uint32_t crc_fold_neon(uint32_t c, const uint8_t *p, int64_t n) {
 }
 #endif
 
-#if defined(AURA_HAS_ARM_CRC32)
+#if defined(AURA_CRC_ON)
 /* The ARMv8 CRC32 instructions compute this very CRC (reflected 0xEDB88320, no inversion inside) */
-static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
+AURA_CRC_FN static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
     for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); c = __crc32d(c, v); }
     if (n >= 4) { uint32_t v; memcpy(&v, p, 4); c = __crc32w(c, v); p += 4; n -= 4; }
     while (n-- > 0) c = __crc32b(c, *p++);
@@ -569,19 +589,40 @@ uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
         n -= k;
     }
 #endif
-#if defined(AURA_HAS_ARM_PMULL)
-    if (n >= 64) {
+#if defined(AURA_PMULL_ON)
+    if (n >= 64 && AURA_PMULL_ON) {
         int64_t k = n & ~(int64_t)15;
         c = crc_fold_neon(c, p, k);
         p += k;
         n -= k;
     }
 #endif
-#if defined(AURA_HAS_ARM_CRC32)
-    c = crc_arm(c, p, n);
-    n = 0;
+#if defined(AURA_CRC_ON)
+    if (AURA_CRC_ON) {
+        c = crc_arm(c, p, n);
+        n = 0;
+    }
 #endif
     return ~crc_tables(c, p, n);
+}
+
+const char *aura_simd(void) {
+#if defined(AURA_HAS_AVX2)
+    return "avx2";
+#elif defined(AURA_HAS_NEON)
+    pthread_once(&g_crc_once, crc_init); /* reads the CPU's CRC32 / PMULL support where that is not fixed */
+    static const char *const names[4] = {"neon", "neon+crc32", "neon+pmull", "neon+crc32+pmull"};
+    int crc = 0, pmull = 0;
+#if defined(AURA_CRC_ON)
+    crc = AURA_CRC_ON;
+#endif
+#if defined(AURA_PMULL_ON)
+    pmull = AURA_PMULL_ON;
+#endif
+    return names[(crc ? 1 : 0) | (pmull ? 2 : 0)];
+#else
+    return "none";
+#endif
 }
 
 /* =========================================================================
