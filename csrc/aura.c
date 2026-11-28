@@ -6627,6 +6627,8 @@ typedef struct {
     int64_t   seed_cnt[AURA_MAX_GROUPS];
     int64_t  *dense_buf;  /* direct-indexed book (dense_replay): per group curr and prev of each state column */
     int64_t   dense_cap;
+    uint64_t *occ_buf;    /* dense_replay with a depth view: which levels of groups 0 and 1 rest (curr[0] > 0) */
+    int64_t   occ_cap;
     uint8_t  *grp_buf;    /* dense_replay: the group of every child row */
     int64_t   grp_cap;
 } WorkerScratch;
@@ -6643,6 +6645,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->seed_buf);
     free(ws->dense_buf);
     free(ws->grp_buf);
+    free(ws->occ_buf);
 }
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
@@ -6841,9 +6844,32 @@ static int seed_to_bht(const WorkerScratch *ws, BookHT *b, int n_groups, int n_s
    work to clear the arrays stays proportional to the rows); otherwise the caller replays with the BookHT. A
    block with snapshots also goes to the BookHT, which keeps the list of resting levels that clearing needs.
    Returns 1 when done, 0 when the block does not qualify, -2 when out of memory. */
+/* The highest set bit below k (-1 if none) and the lowest set bit above k (sp if none) of a level bitmap */
+static inline int64_t occ_prev(const uint64_t *bm, int64_t k) {
+    int64_t w = k >> 6;
+    uint64_t m = bm[w] & ((1ULL << (k & 63)) - 1);
+    while (!m) {
+        if (w == 0) return -1;
+        m = bm[--w];
+    }
+    return (w << 6) + 63 - __builtin_clzll(m);
+}
+static inline int64_t occ_next(const uint64_t *bm, int64_t k, int64_t sp) {
+    int64_t k1 = k + 1, nw = (sp + 63) >> 6;
+    if (k1 >= sp) return sp;
+    int64_t w = k1 >> 6;
+    uint64_t m = bm[w] & (~0ULL << (k1 & 63));
+    while (!m) {
+        if (++w >= nw) return sp;
+        m = bm[w];
+    }
+    return (w << 6) + __builtin_ctzll(m);
+}
+
 static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent, int64_t n_child,
                         int64_t *const *gc, const int64_t *keys, int n_state_cols, int64_t *const *sres,
-                        uint8_t *const *sspc, int64_t *const *sout) {
+                        uint8_t *const *sspc, int64_t *const *sout,
+                        const DepthSink *view, int64_t p_row0, double p10_px, double p10_qt) {
     const int ng = s->num_groups;
     if (n_child <= 0 || n_state_cols < 1) return 0;
     int64_t lo = keys[0], hi = keys[0];
@@ -6896,7 +6922,84 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
             if (cnt > 8) memset(grp + pos + 8, g, (size_t)(cnt - 8));
             pos += cnt;
         }
-    for (int sc = 0; sc < n_state_cols; sc++) {
+    if (view) {
+        /* The depth view (7.7) after every message: groups 0 and 1 keep a bitmap of their resting levels and
+           their best one, and the k best levels are the next set bits from there. State column 0 goes
+           message by message for it; the others below as without a view. */
+        const int64_t nw = ((sp + 63) >> 6) + 1; /* one spare word: occ_prev(., sp) reads word sp / 64 */
+        if (ws->occ_cap < 2 * nw) {
+            uint64_t *nb = (uint64_t *)realloc(ws->occ_buf, sizeof(uint64_t) * (size_t)(2 * nw));
+            if (!nb) return -2;
+            ws->occ_buf = nb;
+            ws->occ_cap = 2 * nw;
+        }
+        uint64_t *occ[2] = {ws->occ_buf, ws->occ_buf + nw};
+        memset(ws->occ_buf, 0, sizeof(uint64_t) * (size_t)(2 * nw));
+        int64_t *curr = ws->dense_buf, *prev = curr + len;
+        for (int g = 0; g < 2 && g < ng; g++) {
+            const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+            for (int64_t j = 0; j < ws->seed_cnt[g]; j++) {
+                int64_t k = (int64_t)((uint64_t)sk[j] - (uint64_t)lo);
+                uint64_t bit = 1ULL << (k & 63);
+                occ[g][k >> 6] = curr[g * sp + k] > 0 ? (occ[g][k >> 6] | bit) : (occ[g][k >> 6] & ~bit);
+            }
+        }
+        int64_t best0 = occ_prev(occ[0], sp), best1 = occ_next(occ[1], -1, sp); /* -1 / sp: side empty */
+        const int32_t dk = view->depth_k, dcap = dk <= 64 ? dk : 64;
+        const int64_t *rr = sres[0];
+        const uint8_t *cc = sspc[0];
+        int64_t *oo = sout[0];
+        int64_t row = 0;
+        for (int64_t m = 0; m < n_parent; m++) {
+            int64_t cm = 0;
+            for (int g = 0; g < ng; g++) cm += gc[g][m];
+            for (int64_t i = row; i < row + cm; i++) {
+                int g = grp[i];
+                int64_t k = (int64_t)((uint64_t)keys[i] - (uint64_t)lo), idx = (int64_t)g * sp + k;
+                uint8_t spc = cc[i];
+                int64_t cur = curr[idx], prv = prev[idx];
+                int64_t nv = wadd(cur, rr[i]);
+                nv = spc == 1 ? 0 : nv;
+                nv = spc == 2 ? prv : nv;
+                nv = spc == 3 ? cur : nv;
+                prev[idx] = spc == 3 ? prv : cur;
+                curr[idx] = nv;
+                if (oo) oo[i] = nv;
+                if (g < 2) {
+                    uint64_t bit = 1ULL << (k & 63), *w = &occ[g][k >> 6];
+                    if (nv > 0) {
+                        *w |= bit;
+                        if (g == 0 && k > best0) best0 = k;
+                        if (g == 1 && k < best1) best1 = k;
+                    } else {
+                        *w &= ~bit;
+                        if (g == 0 && k == best0) best0 = occ_prev(occ[0], k);
+                        if (g == 1 && k == best1) best1 = occ_next(occ[1], k, sp);
+                    }
+                }
+            }
+            row += cm;
+            int64_t base = (p_row0 + m) * dk;
+            for (int g = 0; g < 2; g++) {
+                int64_t k = g == 0 ? best0 : best1;
+                void *opx = g == 0 ? view->bid_px : view->ask_px, *oqt = g == 0 ? view->bid_qty : view->ask_qty;
+                for (int32_t d = 0; d < dcap; d++) {
+                    int have = g == 0 ? k >= 0 : k < sp;
+                    int64_t pv = have ? (int64_t)((uint64_t)lo + (uint64_t)k) : INT64_MIN;
+                    int64_t qv = have ? curr[(int64_t)g * sp + k] : 0;
+                    if (view->as_float) {
+                        ((double *)opx)[base + d] = pv == INT64_MIN ? NAN : (double)pv / p10_px;
+                        ((double *)oqt)[base + d] = (double)qv / p10_qt;
+                    } else {
+                        ((int64_t *)opx)[base + d] = pv;
+                        ((int64_t *)oqt)[base + d] = qv;
+                    }
+                    if (have) k = g == 0 ? occ_prev(occ[0], k) : occ_next(occ[1], k, sp);
+                }
+            }
+        }
+    }
+    for (int sc = view ? 1 : 0; sc < n_state_cols; sc++) {
         if (sc > 0 && !sres[sc]) continue;
         /* state columns are independent of each other given the keys: one pass per column */
         int64_t *curr = ws->dense_buf + 2 * len * sc, *prev = curr + len;
@@ -7169,7 +7272,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
         if (prc < 0) goto fail;
         seed_parsed = 1;
-        if (!(ladder_mode == 2 && !depth_view) && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
+        if (ladder_mode != 2 && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
             rc = AURA_ERR_NOMEM; goto fail;
         }
     }
@@ -7523,7 +7626,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
 
             int dense_done = 0;
-            if (ladder_mode == 2 && !depth_view && seed_parsed && n_state_cols > 0 && state_res[0] &&
+            if (ladder_mode == 2 && seed_parsed && n_state_cols > 0 && state_res[0] &&
                 s->key_mode == AURA_KEY_GROUP_PRICE) {
                 int has_snap = 0;
                 if (snap_slot >= 0 && col_i64[snap_slot])
@@ -7534,7 +7637,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         if (keep_state_col[sc]) sout[sc] = col_i64[state_slots[sc]];
                     int drc = dense_replay(s, ws, n_parent, n_child, gc_local,
                                            col_i64[s->slots[state_slots[0]].ref_a], n_state_cols,
-                                           state_res, state_spc, sout);
+                                           state_res, state_spc, sout, depth_view ? dsink : NULL,
+                                           p_row0, p10_px, p10_qt);
                     if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                     dense_done = drc == 1;
                 }

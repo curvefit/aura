@@ -57,6 +57,12 @@ def check_same(flat: dict, b: bytes, ref: bytes | None = None, threads: int = 1)
             assert_arrays_identical(aura.read(b, columns=[k], as_float=False, threads=threads)[k],
                                     aura.read(ref, columns=[k], as_float=False, threads=threads)[k], k)
         assert aura.read(b, as_arrow=True, threads=threads).equals(aura.read(ref, as_arrow=True, threads=threads))
+        for depth in (1, 7):  # the direct-indexed depth view against the BookHT one of the book-coded file
+            for as_float in (True, False):
+                dv = aura.read(b, depth=depth, as_float=as_float, threads=threads)
+                dr = aura.read(ref, depth=depth, as_float=as_float, threads=threads)
+                for k in dr:
+                    assert_arrays_identical(dv[k], dr[k], f"depth {depth} {k}")
 
 
 @pytest.mark.parametrize("block_size", [64, 1000, 65_536])
