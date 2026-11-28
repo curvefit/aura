@@ -1179,7 +1179,7 @@ Layout `"flat"`: a table of per-level updates, one row per level.
 | `version` | `1` |
 | `layout` | `"flat"` |
 | `side` | Name of the original side column (not stored as a slot; rebuilt from the groups) |
-| `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask |
+| `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask; optional `"outer"`: the Arrow type to cast the rebuilt column back to, as `outer` in 9.1 |
 | `order` | All original column names, in the original order |
 | `message` | Columns stored once per message (parent slots) |
 | `price`, `qty` | Names of the price and quantity columns |
