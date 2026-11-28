@@ -2387,30 +2387,42 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
                          uint16_t *sym_scratch, int64_t sym_cap,
                          uint16_t *csym_scratch, int64_t csym_cap, int sub);
 
-/* L_RLE body (6.8) after the mode byte: run values and run lengths, expanded into vals / spec */
-static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec, int64_t n) {
+/* L_RLE body (6.8) after the mode byte: run values and run lengths, expanded into vals / spec.
+   The R run values (and their special codes) are decoded straight into the last R items of vals (and
+   spec) and expanded from the front: run j ends at most at item n - R + j (each later run holds at
+   least one item), the place of its own value, which is read before the run is written. Short runs are
+   written four items at a time while those stores stay below the next run value. */
+static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec, int64_t n,
+                        uint16_t *sym_scratch, int64_t sym_cap, uint16_t *csym_scratch, int64_t csym_cap) {
     uint64_t R = br_uv(r);
     if (r->err || R < 1 || R > (uint64_t)n) return -1;
-    int64_t *rv = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    int64_t tail = n - (int64_t)R;
     int64_t *rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
-    uint8_t *rs = spec ? (uint8_t *)malloc((size_t)R) : NULL;
     int rc = -1;
-    if (!rv || !rl || (spec && !rs)) goto out;
-    if (dec_lane_base(r, rv, rs, n_spec, NULL, 1, (int64_t)R, NULL, NULL, 0, NULL, 0, 1) < 0 ||
-        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL, NULL, 0, NULL, 0, 1) < 0) goto out;
+    if (!rl) goto out;
+    if (dec_lane_base(r, vals + tail, spec ? spec + tail : NULL, n_spec, NULL, 1, (int64_t)R, NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, 1) < 0 ||
+        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL, sym_scratch, sym_cap, csym_scratch, csym_cap, 1) < 0)
+        goto out;
     int64_t pos = 0;
-    for (uint64_t j = 0; j < R; j++) {
-        if (rl[j] < 0 || rl[j] >= n - pos) goto out;
-        int64_t end = pos + rl[j] + 1;
-        uint8_t sp = rs ? rs[j] : 0;
-        int64_t v = sp ? 0 : rv[j];
-        for (int64_t i = pos; i < end; i++) vals[i] = v;
-        if (spec) memset(spec + pos, sp, (size_t)(end - pos));
-        pos = end;
+    for (int64_t j = 0; j < (int64_t)R; j++) {
+        int64_t l = rl[j];
+        if (l < 0 || l >= n - pos) goto out;
+        uint8_t sp = spec ? spec[tail + j] : 0;
+        int64_t v = sp ? 0 : vals[tail + j];
+        int64_t len = l + 1, i = pos, si = pos;
+        if (pos + 3 <= tail + j) {
+            vals[pos] = v; vals[pos + 1] = v; vals[pos + 2] = v; vals[pos + 3] = v;
+            if (spec) { uint32_t s4 = 0x01010101u * sp; memcpy(spec + pos, &s4, 4); }
+            i = si = pos + 4;
+        }
+        for (int64_t e = pos + len; i < e; i++) vals[i] = v;
+        if (spec && pos + len > si) memset(spec + si, sp, (size_t)(pos + len - si));
+        pos += len;
     }
     rc = (pos == n && r->p == r->end) ? 0 : -1;
 out:
-    free(rv); free(rl); free(rs);
+    free(rl);
     return rc;
 }
 
@@ -2511,7 +2523,8 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
         return (r.p == r.end) ? 0 : -1;
     }
 
-    if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n);
+    if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n, sym_scratch, sym_cap, csym_scratch,
+                                                     csym_cap);
     if (mode == L_SPLIT) return sub ? -1 : dec_lane_split(&r, vals, spec, ext, nctx, n);
 
     if (mode == L_RAW64) {

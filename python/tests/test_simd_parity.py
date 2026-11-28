@@ -171,3 +171,31 @@ def test_order_book_state_lanes_agree(portable):
         assert np.array_equal(got[i][0], ref[i][0]) and np.array_equal(got[i][1], ref[i][1]), i
     back = aura.read(data)
     assert np.array_equal(back["price"], px) and np.array_equal(back["qty"], qty)
+
+
+@pytest.mark.parametrize("nullable", [False, True])
+def test_run_lanes_decode_alike_and_exactly(portable, nullable):
+    """L_RLE lanes (values held for a few rows) expand in place in the output; runs of 1 to 9 rows, with nulls"""
+    rng = np.random.default_rng(21 + nullable)
+    n = 150_000
+    lens = rng.integers(1, 10, n)
+    reps = np.cumsum(lens)
+    nrun = int(np.searchsorted(reps, n)) + 1
+    vals = rng.integers(-5, 60, nrun).astype(np.int64)
+    x = np.repeat(vals, lens[:nrun])[:n]
+    nulls = None
+    if nullable:
+        run_null = rng.random(nrun) < 0.1
+        nulls = np.repeat(run_null, lens[:nrun])[:n].astype(np.uint8)
+    flags = C.AURA_SF_NULLABLE if nullable else 0
+    S = schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=flags, op=C.AURA_OP_RAW)])
+    rc, data, _ = write(S, [(n, 0, None, [(x, nulls, False)])])
+    assert rc == 0
+    assert any(mode == 6 for mode, _ in _lane_flags(data)), _lane_flags(data)  # L_RLE
+    spec = {0: (np.int64, n, False)}
+    got = _decode(capi.L, data, spec)[0]
+    ref = _decode(portable, data, spec)[0]
+    assert np.array_equal(got[0], ref[0]) and np.array_equal(got[1], ref[1])
+    valid = nulls == 0 if nullable else np.ones(n, bool)
+    assert np.array_equal(got[0][valid], x[valid])
+    assert np.array_equal(got[1], nulls if nullable else np.zeros(n, np.uint8))
