@@ -615,8 +615,10 @@ choice only when it is at least 1% smaller, simpler predictors first. Contexts a
 column, ranked by the estimate per context class, the six best priced by the coder. A further level
 column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
 quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
-at least 1) or their difference from the book quantity (`DIFF`, of either sign), priced by the coder
-against the plan above (`plan_child_level`). Column names are
+at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
+follows the book's slots and is not nullable, one more `STATE` column (replayed with the book, 7.3, so it
+is charged the decode work it adds to reads of the book quantity). These are priced by the coder against
+the plan above (`plan_child_level`). Column names are
 used only to pick the time slot when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
 the format; any plan that satisfies 3.4 is valid.
