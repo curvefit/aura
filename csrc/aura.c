@@ -5700,7 +5700,50 @@ typedef struct {
     void    *bid_qty;
     void    *ask_px;
     void    *ask_qty;
+    /* aura_file_read_wide: level slot i goes to wide_out[i][column][message] (NULL: not wanted) */
+    int32_t   wide_cols[2];
+    void    **wide_out[AURA_MAX_SLOTS];
+    uint8_t **wide_absent[AURA_MAX_SLOTS];
+    uint8_t   wide_f64[AURA_MAX_SLOTS];
 } DepthSink;
+
+/* One block of level slot values x (block order: per message, the bids then the asks) as one column per
+   level: level k of group g of message m goes to column (g ? cols[0] : 0) + k at row row0 + m, and the
+   columns of levels a message lacks get `empty` (and absent 1). Done 64 messages at a time, so the
+   reads of x stay in L1 and every column is written in runs. */
+static int wide_scatter(const uint64_t *x, int64_t n_parent, int64_t n_child, int64_t *const *gc,
+                        const int32_t cols[2], void *const *out, uint8_t *const *absent, int64_t row0,
+                        uint64_t empty) {
+    enum { CH = 64 };
+    int64_t pos = 0;
+    for (int64_t m0 = 0; m0 < n_parent; m0 += CH) {
+        int64_t nm = n_parent - m0 < CH ? n_parent - m0 : CH;
+        int64_t start[2][CH], cnt[2][CH];
+        for (int64_t j = 0; j < nm; j++) {
+            for (int g = 0; g < 2; g++) {
+                int64_t c = gc[g][m0 + j];
+                if (c < 0 || c > cols[g] || c > n_child - pos) return AURA_ERR_CORRUPT;
+                start[g][j] = pos;
+                cnt[g][j] = c;
+                pos += c;
+            }
+        }
+        for (int g = 0; g < 2; g++) {
+            for (int32_t k = 0; k < cols[g]; k++) {
+                int32_t col = (g ? cols[0] : 0) + k;
+                if (!out[col]) continue;
+                uint64_t *dst = (uint64_t *)out[col] + row0 + m0;
+                uint8_t *ab = (absent && absent[col]) ? absent[col] + row0 + m0 : NULL;
+                for (int64_t j = 0; j < nm; j++) {
+                    int have = k < cnt[g][j];
+                    dst[j] = have ? x[start[g][j] + k] : empty;
+                    if (ab) ab[j] = (uint8_t)!have;
+                }
+            }
+        }
+    }
+    return pos == n_child ? AURA_OK : AURA_ERR_CORRUPT;
+}
 
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
 typedef struct {
@@ -6491,6 +6534,25 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     apply_exceptions(ws, i, col_i64[i], sl->scale, (double *)out_cols[i].data + off);
                 }
             }
+        }
+    }
+
+    /* Wide view: level slots as one column per level, converted in place first */
+    if (dsink && dsink->wide_cols[0] + dsink->wide_cols[1] > 0) {
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (!dsink->wide_out[i] || s->slots[i].axis != 1 || !col_i64[i]) continue;
+            const AuraSlot *sl = &s->slots[i];
+            const uint64_t *x = (const uint64_t *)col_i64[i];
+            uint64_t empty = 0;
+            if (dsink->wide_f64[i]) {
+                emit_numeric_col(col_i64[i], NULL, n_child, sl->scale, 1, res_buf, NULL, 0, 0);
+                x = (const uint64_t *)res_buf;
+                double nan = NAN;
+                memcpy(&empty, &nan, 8);
+            }
+            rc = wide_scatter(x, n_parent, n_child, gc_local, dsink->wide_cols, dsink->wide_out[i],
+                              dsink->wide_absent[i], p_row0, empty);
+            if (rc != AURA_OK) goto fail;
         }
     }
 
@@ -8295,6 +8357,58 @@ int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t d
         .rc         = AURA_OK
     };
     return run_read_job(&J, nthreads);
+}
+
+int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
+                        const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
+                        uint8_t **const *out_absent, int32_t nthreads, int verify_crc) {
+    if (!f || !want_mask || !cols || !out || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    if (cols[0] < 0 || cols[1] < 0 || cols[0] + cols[1] < 1) return AURA_ERR_ARGS;
+    const AuraSchema *s = &f->schema;
+    if (s->num_groups != 2) return AURA_ERR_SCHEMA;
+    DepthSink *ds = (DepthSink *)calloc(1, sizeof(DepthSink));
+    if (!ds) return AURA_ERR_NOMEM;
+    ds->wide_cols[0] = cols[0];
+    ds->wide_cols[1] = cols[1];
+    int any = 0, rc = AURA_OK;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        if (!mask_has(want_mask, i)) continue;
+        const AuraSlot *sl = &s->slots[i];
+        int f64 = out_is_f64 && out_is_f64[i];
+        /* plain numbers only: no nulls, no exceptions; raw IEEE bits (scale 255) only as doubles */
+        if (sl->axis != 1 || !out[i] || (sl->phys_kind != AURA_KIND_INT64 && sl->phys_kind != AURA_KIND_FLOAT64) ||
+            (sl->slot_flags & (AURA_SF_NULLABLE | AURA_SF_EXCEPTIONS)) || (sl->scale == 255 && !f64)) {
+            rc = AURA_ERR_ARGS;
+            break;
+        }
+        ds->wide_out[i] = out[i];
+        ds->wide_absent[i] = out_absent ? out_absent[i] : NULL;
+        ds->wide_f64[i] = (uint8_t)f64;
+        any = 1;
+    }
+    if (rc == AURA_OK && any && b0 < b1) {
+        AuraMask exec_mask;
+        aura_file_deps_mask(f, want_mask, &exec_mask);
+        ReadJob J = {
+            .file       = f,
+            .b0         = b0,
+            .b1         = b1,
+            .base_p0    = f->blocks[b0].parent_row0,
+            .base_c0    = f->blocks[b0].child_row0,
+            .exec_mask  = exec_mask,
+            .want_mask  = *want_mask,
+            .out_cols   = NULL,
+            .out_gc     = NULL,
+            .dsink      = ds,
+            .verify_crc = verify_crc,
+            .use_nt     = 0,
+            .next_idx   = b0,
+            .rc         = AURA_OK
+        };
+        rc = run_read_job(&J, nthreads);
+    }
+    free(ds);
+    return rc;
 }
 
 /* =========================================================================
