@@ -2,6 +2,45 @@
 
 Notable changes to the file format, the C core and the Python and Rust bindings.
 
+## Unreleased
+
+### Fixes
+
+Reported by @lainlarp in #13 to #28.
+
+- Range reads (`start=` / `end=`) and `time_range` compare times in the time column's own order. Raw
+  float64, float32 and float16 time columns with negative values, and uint64 times at or above 2^63, no
+  longer skip every block or report an inverted range (#14).
+- Null times are left out of block ranges, an all-null block never matches a range, and `depth=` range
+  reads drop rows whose time is null (new `aura_file_read_depth_ex`) (#15).
+- The Rust reader and the CLI read values wider than 64 bits (`Column::Fixed128`, `ScanBlock::i128_at`):
+  `aura verify` passes and `aura head` prints the exact decimal (#16).
+- Nulls on absent rows of a string slot with `OMIT_WHEN_ZERO | NULLABLE` are kept (#17).
+- The book seed's key gaps no longer overflow a signed integer (#19).
+- `write_batch` refuses NaN and infinite book prices and quantities at once instead of failing in
+  `finish` (#28).
+- `write_book` keeps decimal128 high words and outer types (`arrow.uuid`, `string_view`) (#13).
+- `where=` on wide-book level columns compares values in their own units with `as_float=False` (#18).
+- float16 columns with NaN under an explicit schema no longer crash the writer (#20).
+- Streamed integer, UUID and digit-template text accepts all-null and empty batches (#21).
+- `write_book(side_values=...)` accepts bytes on binary side columns (#22).
+- `write_book(lossy=True)` rounds extra level columns onto their decimal grid like price and quantity
+  (#23).
+- The `depth=` docs say that with `as_float=False` a missing level's price is `INT64_MIN` (#27).
+
+### Compression
+
+- Level-column `DIFF` and omit-when-zero are chosen by estimated cost, not by the sign of the residual or
+  the column's name (#24). A book with a derived notional level column: 37.4 MB -> 10.7 MB.
+- A further level column can be a `STATE` column of the book, up to `MAX_STATE_COLS` (#25).
+- Copy symbols stay on in lanes that also carry special codes, and run-length coding is tried for runs of
+  two rows.
+
+### Benchmarks
+
+- `bench/compare.py` and `bench/datasets.md` compare Aura with Parquet, Arrow IPC, DBN and CSV.gz on
+  public data (Binance trades and best bid/offer, Bybit 500-level book updates, UCI household power).
+
 ## 0.3.0
 
 ### File format
