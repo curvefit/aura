@@ -127,3 +127,48 @@ def test_float16_nan_payload_and_unknown_float_widths_are_refused():
     if np.dtype(np.longdouble).itemsize not in (2, 4, 8):
         with pytest.raises(aura.AuraTypeError, match="longdouble|float128|float96"):
             aura._float_nan_mask(np.zeros(2, np.longdouble), None)
+
+
+# ------------------------------------------------------------------ #21: all-null and empty batches of text stored as numbers
+
+_TEXT_PLANS = {
+    "int": ([str(10**9 + 7 * i) for i in range(64)], "int64"),
+    "uuid": ([str(uuid.UUID(int=(i * 2654435761) << 40)) for i in range(64)], "bytes16"),
+    "tmpl": ([f"09:30:{i // 10:02d}.{i % 10:03d}{i:03d}" for i in range(64)], "int64"),
+}
+_EMPTYISH = {
+    "null strings": pa.array([None, None], pa.string()),
+    "null type": pa.nulls(3),
+    "empty": pa.array([], pa.string()),
+    "empty null type": pa.nulls(0),
+    "null dictionary": pa.DictionaryArray.from_arrays(pa.array([None, None], pa.int32()), pa.array(["not a number"])),
+}
+
+
+def _stream(batches, block_size):
+    w = aura.Writer(None, block_size=block_size)
+    for b in batches:
+        w.write({"k": np.arange(len(b), dtype=np.int64), "s": b})
+    return w.finish()
+
+
+def _expect(batches):
+    s = pa.concat_arrays([b.cast(pa.string()) for b in batches])
+    return pa.table({"k": pa.array(np.concatenate([np.arange(len(b), dtype=np.int64) for b in batches])), "s": s})
+
+
+@pytest.mark.parametrize("plan", sorted(_TEXT_PLANS))
+@pytest.mark.parametrize("what", sorted(_EMPTYISH))
+def test_streamed_text_stored_as_numbers_takes_all_null_and_empty_batches(plan, what):
+    words, storage = _TEXT_PLANS[plan]
+    first, later = pa.array(words), _EMPTYISH[what]
+    # planned from the first batch (a block's worth of rows), then the all-null / empty batch
+    batches = [first, later, first.slice(5, 7)]
+    raw = _stream(batches, block_size=16)
+    assert {c["name"]: c["storage"] for c in aura.info(raw)["columns"]}["s"] == storage
+    assert_tables_identical(aura.read(raw, as_arrow=True), _expect(batches))
+    # held before the plan is made: it does not change the plan the other rows give
+    batches = [first.slice(0, 20), later, first.slice(20)]
+    raw = _stream(batches, block_size=4096)
+    assert {c["name"]: c["storage"] for c in aura.info(raw)["columns"]}["s"] == storage
+    assert_tables_identical(aura.read(raw, as_arrow=True), _expect(batches))

@@ -728,6 +728,14 @@ def _template_values(col: Column, layout: dict[str, Any]) -> np.ndarray | None:
     return vals[ids]
 
 
+def _no_text(col: Column) -> bool:
+    """A batch of a text column (or an all-null one) without a single value: no rows, or only nulls."""
+    if T.base_type(col.logical) not in ("null", "string", "large_string", "dictionary") \
+            or "binary" in T.dict_value_type(col.logical):
+        return False
+    return len(col) == 0 or (col.nulls is not None and bool(np.all(col.nulls)))
+
+
 def _concat_text(cols: list[Column]) -> Column:
     """Batches of one text column as one Column (each batch's dictionary appended, ids moved along)."""
     if len(cols) == 1:
@@ -1237,9 +1245,10 @@ class Writer:
 
     def _plan_text(self, col: Column, p: Plan) -> None:
         """Integer, UUID or digit-template text, judged on every batch held before the plan is made (a
-        streaming file) or on the whole column. The batches' converted values are kept for _emit."""
-        batches = self._pending_text.get(col.name) or [col]
-        if not isinstance(col.values, tuple) or any(not isinstance(b.values, tuple) for b in batches):
+        streaming file) or on the whole column. The batches' converted values are kept for _emit. Batches
+        without a value (empty, or all null) fit any plan and take no part in choosing it."""
+        batches = [b for b in self._pending_text.get(col.name) or [col] if not _no_text(b)]
+        if not isinstance(col.values, tuple) or not batches or any(not isinstance(b.values, tuple) for b in batches):
             return
         whole = _concat_text(batches)
         if _int_strings(whole) is not None:
@@ -1266,6 +1275,8 @@ class Writer:
         hit = self._converted.pop(id(col), None)
         if hit is not None and hit[0] is col:
             return hit[1]
+        if _no_text(col):  # nothing to convert: filler under the nulls, or no rows
+            return np.zeros(len(col) * 16, np.uint8) if plan.uuid is not None else np.zeros(len(col), np.int64)
         if not isinstance(col.values, tuple):
             return None
         if plan.int_string:
