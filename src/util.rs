@@ -103,15 +103,59 @@ pub(crate) fn unknown_column(schema: &Schema, name: &str) -> Error {
     ))
 }
 
-/// `Vec` of `n` copies of `v`, or an out-of-memory error instead of an abort when the allocation fails.
-pub(crate) fn try_vec<T: Clone>(n: usize, v: T) -> Result<Vec<T>, Error> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| {
-        Error::new(
-            crate::ErrorKind::OutOfMemory,
-            format!("cannot allocate {n} values"),
-        )
-    })?;
-    out.resize(n, v);
-    Ok(out)
+fn out_of_memory(n: usize) -> Error {
+    Error::new(
+        crate::ErrorKind::OutOfMemory,
+        format!("cannot allocate {n} values"),
+    )
+}
+
+/// Plain value types whose all-zero bytes are a valid value.
+///
+/// # Safety
+/// Implement only for types for which every all-zero bit pattern is a valid, initialised value.
+pub(crate) unsafe trait Zeroable: Copy {}
+unsafe impl Zeroable for u8 {}
+unsafe impl Zeroable for i32 {}
+unsafe impl Zeroable for i64 {}
+unsafe impl Zeroable for f64 {}
+unsafe impl Zeroable for [u8; 16] {}
+
+/// `Vec` of `n` zeros, or an out-of-memory error instead of an abort when the allocation fails.
+///
+/// The memory comes from a zeroed allocation (`calloc`), so a large buffer is the kernel's fresh zero
+/// pages and nothing writes the zeros: buffers that the decoder fills anyway cost one pass over the
+/// memory, not two.
+pub(crate) fn try_zeroed_vec<T: Zeroable>(n: usize) -> Result<Vec<T>, Error> {
+    if n == 0 || std::mem::size_of::<T>() == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<T>(n).map_err(|_| out_of_memory(n))?;
+    // SAFETY: the layout has a non-zero size (n > 0 and T is not zero-sized)
+    let p = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if p.is_null() {
+        return Err(out_of_memory(n));
+    }
+    // SAFETY: p was allocated by the global allocator with the layout of [T; n], is aligned for T, and
+    // holds n zeroed T, which are valid values (T: Zeroable)
+    Ok(unsafe { Vec::from_raw_parts(p, n, n) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_zeroed_vec;
+
+    #[test]
+    fn zeroed_vecs_are_zero_and_owned() {
+        assert!(try_zeroed_vec::<i64>(0).unwrap().is_empty());
+        let mut v = try_zeroed_vec::<f64>(300_000).unwrap();
+        assert_eq!(v.len(), 300_000);
+        assert!(v.iter().all(|&x| x.to_bits() == 0));
+        v[7] = 1.5;
+        v.push(2.0); /* the allocation is the Vec's own: it can grow and be freed */
+        assert_eq!(v[7], 1.5);
+        let b = try_zeroed_vec::<[u8; 16]>(5).unwrap();
+        assert_eq!(b, vec![[0u8; 16]; 5]);
+        assert!(try_zeroed_vec::<u8>(usize::MAX).is_err());
+    }
 }

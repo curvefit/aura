@@ -11,7 +11,7 @@ use crate::ffi;
 use crate::schema::{Axis, Schema};
 use crate::time_order::KeyRange;
 use crate::util::unknown_column;
-use crate::util::{check_openable, open_error, path_cstring, try_vec};
+use crate::util::{check_openable, open_error, path_cstring, try_zeroed_vec};
 
 /// Directory entry of one block, from [`File::block_info`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -483,12 +483,12 @@ impl<'a> ReadBuilder<'a> {
         let cells = rows.checked_mul(k).ok_or_else(|| {
             Error::custom(format!("depth view of {rows} rows x {k} is too large"))
         })?;
-        let mut ts = try_vec(rows, 0i64)?;
-        let mut ts_nulls = try_vec(rows, 0u8)?;
-        let mut bid_px = try_vec(cells, 0.0f64)?;
-        let mut bid_qty = try_vec(cells, 0.0f64)?;
-        let mut ask_px = try_vec(cells, 0.0f64)?;
-        let mut ask_qty = try_vec(cells, 0.0f64)?;
+        let mut ts = try_zeroed_vec(rows)?;
+        let mut ts_nulls = try_zeroed_vec(rows)?;
+        let mut bid_px = try_zeroed_vec(cells)?;
+        let mut bid_qty = try_zeroed_vec(cells)?;
+        let mut ask_px = try_zeroed_vec(cells)?;
+        let mut ask_qty = try_zeroed_vec(cells)?;
         check(unsafe {
             ffi::aura_file_read_depth_ex(
                 f.ptr,
@@ -642,7 +642,7 @@ impl<'a> ReadBuilder<'a> {
             let sl = &schema.raw.slots[i];
             let n = if sl.axis == 0 { p_rows } else { c_rows };
             if (sl.slot_flags & ffi::AURA_SF_NULLABLE) != 0 {
-                let mut nb = try_vec(n, 0u8)?;
+                let mut nb = try_zeroed_vec(n)?;
                 c_outs[i].nulls = nb.as_mut_ptr();
                 null_bufs[i] = Some(nb);
             }
@@ -658,36 +658,36 @@ impl<'a> ReadBuilder<'a> {
             match sl.phys_kind {
                 ffi::AURA_KIND_INT64 | ffi::AURA_KIND_FLOAT64 => {
                     if want_f64 {
-                        let mut v = try_vec(n, 0.0f64)?;
+                        let mut v = try_zeroed_vec(n)?;
                         c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                         c_outs[i].out_is_f64 = 1;
                         f64_bufs[i] = Some(v);
                     } else {
-                        let mut v = try_vec(n, 0i64)?;
+                        let mut v = try_zeroed_vec(n)?;
                         c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                         c_outs[i].out_is_f64 = 0;
                         i64_bufs[i] = Some(v);
                         if sl.phys_kind == ffi::AURA_KIND_INT64
                             && (sl.slot_flags & ffi::AURA_SF_EXCEPTIONS) != 0
                         {
-                            let mut h = try_vec(n, 0i64)?;
+                            let mut h = try_zeroed_vec(n)?;
                             c_outs[i].hi = h.as_mut_ptr();
                             hi_bufs[i] = Some(h);
                         }
                     }
                 }
                 ffi::AURA_KIND_BOOL => {
-                    let mut v = try_vec(n, 0u8)?;
+                    let mut v = try_zeroed_vec(n)?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     u8_bufs[i] = Some(v);
                 }
                 ffi::AURA_KIND_BYTES16 => {
-                    let mut v = try_vec(n, [0u8; 16])?;
+                    let mut v = try_zeroed_vec(n)?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     b16_bufs[i] = Some(v);
                 }
                 ffi::AURA_KIND_STR => {
-                    let mut v = try_vec(n, 0i32)?;
+                    let mut v = try_zeroed_vec(n)?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     i32_bufs[i] = Some(v);
                 }
@@ -697,7 +697,7 @@ impl<'a> ReadBuilder<'a> {
 
         let ng = schema.num_groups();
         let mut g_vecs: Vec<Vec<i64>> = (0..ng)
-            .map(|_| try_vec(p_rows, 0i64))
+            .map(|_| try_zeroed_vec(p_rows))
             .collect::<Result<_>>()?;
         let mut g_ptrs: Vec<*mut i64> = g_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
         let gp = if g_ptrs.is_empty() {
@@ -881,14 +881,16 @@ impl<'a> ReadBuilder<'a> {
             columns.push((name, axis, col, nb));
         }
 
-        let groups = (0..ng)
-            .map(|g| {
+        let groups = g_vecs
+            .into_iter()
+            .enumerate()
+            .map(|(g, counts)| {
                 let gname = unsafe {
                     CStr::from_ptr(schema.raw.group_names[g].as_ptr())
                         .to_string_lossy()
                         .into_owned()
                 };
-                (gname, schema.raw.group_dirs[g], g_vecs[g].clone())
+                (gname, schema.raw.group_dirs[g], counts)
             })
             .collect();
 
