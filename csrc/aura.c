@@ -3294,6 +3294,30 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
     }
     uint8_t cur = out[i - 1];
     for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
+#elif defined(AURA_HAS_NEON)
+    /* 16 flips per step: their low bytes narrowed to one vector, a log-step prefix XOR across the 16 bytes, then
+       the previous output bit XOR-ed in */
+    const uint8x16_t z = vdupq_n_u8(0), one = vdupq_n_u8(1);
+    uint8x16_t carry = vdupq_n_u8((uint8_t)(seed & 1));
+    int64_t i = 1;
+    for (; i + 16 <= n; i += 16) {
+        const uint64_t *f = (const uint64_t *)(flips + i);
+        uint32x4_t w0 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 0)), vld1q_u64(f + 2));
+        uint32x4_t w1 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 4)), vld1q_u64(f + 6));
+        uint32x4_t w2 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 8)), vld1q_u64(f + 10));
+        uint32x4_t w3 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 12)), vld1q_u64(f + 14));
+        uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
+        uint8x16_t v = vandq_u8(vmovn_high_u16(vmovn_u16(h0), h1), one);
+        v = veorq_u8(v, vextq_u8(z, v, 15));
+        v = veorq_u8(v, vextq_u8(z, v, 14));
+        v = veorq_u8(v, vextq_u8(z, v, 12));
+        v = veorq_u8(v, vextq_u8(z, v, 8));
+        v = veorq_u8(v, carry);
+        vst1q_u8(out + i, v);
+        carry = vdupq_laneq_u8(v, 15);
+    }
+    uint8_t cur = out[i - 1];
+    for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
 #else
     uint8_t cur = seed & 1;
     for (int64_t i = 1; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
