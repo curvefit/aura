@@ -584,3 +584,30 @@ def test_malformed_raw64_lanes_are_corrupt(lane):
     rc, _ = f.read({0: (np.int64, 101, False)})
     f.close()
     assert rc == ERR_CORRUPT
+
+
+# ------------------------------------------------------------------------------------- copies next to specials
+
+def test_copies_in_lanes_with_special_codes():
+    """A value that repeats one of the last few values is coded as a copy (CDE_COPY). Lanes with special codes
+    (in-band nulls, book transitions) used to go without copies, so a nullable column cost many times what the
+    same values cost without a null. Copies refer only to normal items; specials stay specials."""
+    g = np.random.default_rng(7)
+    n = 60_000
+    seg = np.repeat(np.arange(n // 600 + 1), 600)[:n]
+    v = (g.integers(1, 10**9, (seg[-1] + 1, 5))[seg, np.arange(n) % 5]).astype(np.int64)  # period 5 per segment
+    nulls = (np.repeat(g.random(n // 300 + 1) < 0.2, 300)[:n]).astype(np.uint8)
+    rc, data, _ = write(schema([dict(name="x", kind=0, op=RAW, flags=NULLABLE)]), [(n, 0, None, [(v, nulls, False)])])
+    assert rc == 0
+    vals, nl = read_i64(data, {0: n})
+    assert nl[0].tolist() == nulls.tolist()
+    assert np.array_equal(np.where(nulls == 1, 0, vals[0]), np.where(nulls == 1, 0, v))
+    rc, plain, _ = write(schema([dict(name="x", kind=0, op=RAW)]), [(n, 0, None, [i64(v)])])
+    sizes = []
+    for d in (data, plain):
+        f = File(d)
+        out = (capi.c_int64 * 2)()
+        assert L.aura_file_slot_bytes(f.f, out) == 0
+        f.close()
+        sizes.append(out[0])
+    assert sizes[0] < sizes[1] * 4, sizes  # it was 54 times the size: 147,609 B against 2,741 B

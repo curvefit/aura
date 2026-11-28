@@ -722,9 +722,10 @@ or a sign bit under `CF_UNSIGNED` is invalid. After all items, `ceil(bits_read /
 Writer side (for reference): `g` is the GCD of the absolute normal values (1 if any is `INT64_MIN` or
 there are none); dictionary values and escapes code `x / g`. Dictionary entries are ordered by descending
 frequency. With `CF_DECIMAL` the writer divides an escape's `u` by 10 while it is a multiple of 10 (at
-most 18 times) and records the count in `e`. `CF_COPY` is considered only for lanes without specials, at
-least 128 items, and profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent
-earlier equal value, if within 8.
+most 18 times) and records the count in `e`. `CF_COPY` is considered for lanes of at least 128 items and
+profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent earlier equal value,
+if within 8, and the writer only copies from items that are not special codes (a copy of a special
+item would read its value 0).
 
 ### 6.4 Symbol coders
 

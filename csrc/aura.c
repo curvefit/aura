@@ -1733,7 +1733,8 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
     if (g == 0 || g > (uint64_t)INT64_MAX) g = 1;
 
     int hint_has_cde = (ih && ih->lane_ready);
-    int try_copy = allow_copy && !spec && n >= 128 && profile != AURA_PROFILE_FAST &&
+    /* Copies refer only to normal items, so a lane with special codes (nulls, book transitions) gets them too */
+    int try_copy = allow_copy && n >= 128 && profile != AURA_PROFILE_FAST &&
                    (!hint_has_cde || ih->use_copy);
     x_own = (g == 1 && !spec) ? NULL : (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
     const int64_t *x = x_own ? (const int64_t *)x_own : vals;
@@ -1780,6 +1781,7 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
             int32_t last_pos[1025];
             memset(last_pos, -1, sizeof(last_pos));
             for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) continue;
                 uint32_t idx = (uint32_t)((uint64_t)x[i] - (uint64_t)min_x);
                 if (last_pos[idx] >= 0 && (i - (int64_t)last_pos[idx]) <= CDE_COPY) {
                     dist[i] = (int16_t)(i - (int64_t)last_pos[idx]);
@@ -1790,6 +1792,7 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
         } else {
             hht_clear(&ht);
             for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) continue;
                 uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
                 HistEnt *e = hht_insert(&ht, key);
                 if (e->cnt && (i - (int64_t)e->sym) <= CDE_COPY) {
