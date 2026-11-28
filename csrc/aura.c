@@ -3092,7 +3092,7 @@ static int bht_write_seed(BufW *w, const BookHT *b, int n_groups, int n_state_co
         qsort(items, (size_t)cnt, sizeof(SeedItem), cmp_seed_key);
         /* Keys stored as first key + monotonic gaps (lane-coded!) */
         bw_sv(w, items[0].key);
-        for (int64_t j = 0; j + 1 < cnt; j++) col[j] = items[j + 1].key - items[j].key - 1;
+        for (int64_t j = 0; j + 1 < cnt; j++) col[j] = wdiff(wdiff(items[j + 1].key, items[j].key), 1);
         if (enc_lane_int(w, col, NULL, 0, NULL, 1, cnt - 1, 0, profile) < 0) {
             free(items); free(col); return -1;
         }

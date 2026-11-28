@@ -184,6 +184,22 @@ def test_extreme_steps_and_prices_round_trip():
     assert vals[1].tolist() == px.tolist() and vals[2].tolist() == qty.tolist()
 
 
+def test_book_seed_with_levels_almost_2_64_ticks_apart():
+    """The block-start seed stores resting prices as gaps; levels further apart than INT64_MAX must wrap, not
+    overflow (UBSan: signed integer overflow in bht_write_seed)."""
+    S = schema([dict(name="ts", kind=0), dict(name="price", kind=0, axis=1, op=LADDER),
+                dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=C.AURA_KEY_GROUP_PRICE,
+               block_target=1)
+    for px in ([capi.I64MAX - 1, capi.I64MIN + 1, 7], [capi.I64MIN + 1, capi.I64MAX - 1, capi.I64MAX - 2]):
+        px = np.array(px, np.int64)
+        qty = np.array([5, 7, 3], np.int64)
+        rc, data, _ = write(S, [(3, 3, [np.ones(3, np.int64), np.zeros(3, np.int64)],
+                                 [i64(np.arange(3)), i64(px), i64(qty)])])
+        assert rc == 0
+        vals, _ = read_i64(data, {1: 3, 2: 3}, with_gc=2)
+        assert vals[1].tolist() == px.tolist() and vals[2].tolist() == qty.tolist()
+
+
 def test_fixed_interval_grid():
     """A constant second difference is stored as one value; the reader must not sum the rest of its buffer."""
     ts = (1_700_000_000 + 60 * np.arange(1000)).astype(np.int64)
