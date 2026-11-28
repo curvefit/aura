@@ -194,3 +194,26 @@ def test_lead_coding_costs_little_on_a_feed_like_book() -> None:
     flat, _ = simulate(6000, snap_every=3000, levels=30)
     a, b = aura.write_book(None, flat), aura.write_book(None, flat, price_coding="lead")
     assert len(b) < 1.15 * len(a)
+
+
+@pytest.mark.parametrize("price_coding", ["book", "lead"])
+@pytest.mark.parametrize("block_size", [16, 61, 4096])
+def test_flat_reads_repeat_message_columns_exactly(price_coding: str, block_size: int) -> None:
+    """Whole flat reads repeat each message column (8-, 4- and 1-byte values) on the message's level rows and
+    rebuild the side; messages of 0..60 levels, block ends at every offset, three decoder threads."""
+    flat = runs_book(700, 11)
+    _, msg = np.unique(flat["ts"], return_inverse=True)
+    flat["seq"] = msg.astype(np.int32) * 7 + 1
+    flat["flag"] = (msg % 3 == 0)
+    flat["ts2"] = flat["ts"] * 1000 + 5
+    flat["venue"] = np.array(["x", "yy", "zzz", "w"], dtype=object)[msg % 4]  # string ids: 4-byte repeats
+    b = aura.write_book(None, flat, block_size=block_size, price_coding=price_coding,
+                        message_columns=["seq", "flag", "ts2", "venue"])
+    for threads in (1, 3):
+        got = aura.read(b, threads=threads)
+        assert list(got) == list(flat)
+        for k in flat:
+            assert_arrays_identical(got[k], flat[k], k)
+        t = aura.read(b, threads=threads, as_arrow=True)
+        for k in flat:
+            assert_arrays_identical(t[k].to_numpy(zero_copy_only=False), flat[k], k)

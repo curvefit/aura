@@ -9251,32 +9251,55 @@ typedef struct {
 
 /* Repeat every value of src (n_parent items of esz bytes) on the cnt[m] = sum of the group counts of its
    row, into dst. The counts were checked by decode_block to add up to the block's child rows. */
+/* Message values repeated on their level rows, and each level row's group. Messages hold a few levels each
+   (and groups are empty at random), so a branch on every count mispredicts: each message (or group run)
+   writes 8 items without one, the next overwrites the spill, and only longer ones loop. The last 8 rows of
+   the block are written exactly, since the rows after them belong to a block another thread may write. */
 static void flat_repeat(const void *src, void *dst, size_t esz, int64_t n_parent, int n_groups,
-                        const int64_t *const *gc) {
+                        const int64_t *const *gc, int64_t n_child) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *sp = (const uint8_t *)src;
+    int64_t pos = 0;
     for (int64_t m = 0; m < n_parent; m++) {
         int64_t c = 0;
         for (int g = 0; g < n_groups; g++) c += gc[g][m];
         switch (esz) {
             case 8: {
-                int64_t v; memcpy(&v, sp + 8 * m, 8);
-                for (int64_t k = 0; k < c; k++) memcpy(d + 8 * k, &v, 8);
+                uint64_t v; memcpy(&v, sp + 8 * m, 8);
+                uint64_t *o = (uint64_t *)(d + 8 * (size_t)pos);
+                if (pos + 8 <= n_child) {
+                    for (int k = 0; k < 8; k++) o[k] = v;
+                    for (int64_t k = 8; k < c; k++) o[k] = v;
+                } else {
+                    for (int64_t k = 0; k < c; k++) o[k] = v;
+                }
                 break;
             }
             case 4: {
-                int32_t v; memcpy(&v, sp + 4 * m, 4);
-                for (int64_t k = 0; k < c; k++) memcpy(d + 4 * k, &v, 4);
+                uint32_t v; memcpy(&v, sp + 4 * m, 4);
+                uint32_t *o = (uint32_t *)(d + 4 * (size_t)pos);
+                if (pos + 8 <= n_child) {
+                    for (int k = 0; k < 8; k++) o[k] = v;
+                    for (int64_t k = 8; k < c; k++) o[k] = v;
+                } else {
+                    for (int64_t k = 0; k < c; k++) o[k] = v;
+                }
                 break;
             }
             case 1:
-                memset(d, sp[m], (size_t)c);
+                if (pos + 8 <= n_child) {
+                    uint64_t v = 0x0101010101010101ULL * sp[m];
+                    memcpy(d + pos, &v, 8);
+                    if (c > 8) memset(d + pos + 8, sp[m], (size_t)(c - 8));
+                } else {
+                    memset(d + pos, sp[m], (size_t)c);
+                }
                 break;
             default:
-                for (int64_t k = 0; k < c; k++) memcpy(d + esz * (size_t)k, sp + esz * (size_t)m, esz);
+                for (int64_t k = 0; k < c; k++) memcpy(d + esz * (size_t)(pos + k), sp + esz * (size_t)m, esz);
                 break;
         }
-        d += esz * (size_t)c;
+        pos += c;
     }
 }
 
@@ -9295,12 +9318,21 @@ static void flat_expand(const ReadJob *J, const AuraBlockInfo *bi) {
     int64_t p0 = bi->parent_row0 - J->base_p0, c0 = bi->child_row0 - J->base_c0, np = bi->parent_rows;
     const int64_t *gc[AURA_MAX_GROUPS];
     for (int g = 0; g < s->num_groups; g++) gc[g] = J->out_gc[g] + p0;
-    if (J->flat_group) {
+    const int64_t nc = bi->child_rows;
+    if (J->flat_group) { /* as flat_repeat: 8 bytes per group run without a branch on its length */
         uint8_t *d = J->flat_group + c0;
+        int64_t pos = 0;
         for (int64_t m = 0; m < np; m++)
             for (int g = 0; g < s->num_groups; g++) {
-                memset(d, g, (size_t)gc[g][m]);
-                d += gc[g][m];
+                int64_t c = gc[g][m];
+                if (pos + 8 <= nc) {
+                    uint64_t v = 0x0101010101010101ULL * (uint64_t)g;
+                    memcpy(d + pos, &v, 8);
+                    if (c > 8) memset(d + pos + 8, g, (size_t)(c - 8));
+                } else {
+                    memset(d + pos, g, (size_t)c);
+                }
+                pos += c;
             }
     }
     if (!J->flat_cols) return;
@@ -9311,11 +9343,11 @@ static void flat_expand(const ReadJob *J, const AuraBlockInfo *bi) {
         size_t esz = out_elem_size(sl);
         if (fo->data && o->data)
             flat_repeat((const uint8_t *)o->data + esz * (size_t)p0, (uint8_t *)fo->data + esz * (size_t)c0,
-                        esz, np, s->num_groups, gc);
+                        esz, np, s->num_groups, gc, nc);
         if (fo->nulls && o->nulls)
-            flat_repeat(o->nulls + p0, fo->nulls + c0, 1, np, s->num_groups, gc);
+            flat_repeat(o->nulls + p0, fo->nulls + c0, 1, np, s->num_groups, gc, nc);
         if (fo->hi && o->hi)
-            flat_repeat(o->hi + p0, fo->hi + c0, 8, np, s->num_groups, gc);
+            flat_repeat(o->hi + p0, fo->hi + c0, 8, np, s->num_groups, gc, nc);
     }
 }
 
