@@ -1349,6 +1349,20 @@ static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t
             }
         }
 #endif
+#ifdef AURA_HAS_NEON
+        if (nct <= 16 && n >= 16) {
+            uint8_t ok_lut[16]; /* 0xFF for a context in use; TBL gives 0 for any value >= 16 */
+            for (int c = 0; c < 16; c++) ok_lut[c] = (c < nct && usedc[c]) ? 0xFF : 0;
+            const uint8x16_t lut = vld1q_u8(ok_lut);
+            uint8x16_t ok = vdupq_n_u8(0xFF);
+            for (; i + 16 <= n; i += 16) ok = vandq_u8(ok, vqtbl1q_u8(lut, vld1q_u8(ext + i)));
+            if (vminvq_u8(ok) == 0) {
+                if (F != F_stk) free(F);
+                if (C != C_stk) free(C);
+                return -1;
+            }
+        }
+#endif
         for (; i < n; i++) {
             if (ext[i] >= nct || !usedc[ext[i]]) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
         }
