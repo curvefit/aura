@@ -717,3 +717,19 @@ def test_a_level_column_that_persists_per_level_is_replayed_with_the_book(block_
     for k in want:
         assert_arrays_identical(got[k], want[k], k)
     assert aura.read(b, columns=["orders"])["orders"].tolist() == child["orders"].tolist()
+
+
+@pytest.mark.parametrize("decimals", [None, 4])
+def test_a_notional_level_column_stays_predicted_when_levels_are_removed(decimals):
+    """notional = price * qty is 0 on every removed level. A column named like a quantity used to be stored
+    as it is (omit-when-zero, raw) as soon as one quantity was 0, which cost 26.7 MB on a 3.9M-row book where
+    the product predicts every value exactly."""
+    flat, _ = simulate(3000, snap_every=10**9, seed=7)
+    assert (flat["qty"] == 0).any()
+    notional = flat["price"] * flat["qty"]
+    tbl = pa.table({**flat, "notional": notional if decimals is None else np.round(notional, decimals)})
+    b = aura.write_book(None, tbl)
+    assert_tables_identical(aura.read(b, as_arrow=True), tbl)
+    by = stored(b)
+    assert by["notional"]["predictor"] == ("float_expr" if decimals is None else "product")
+    assert by["notional"]["refers_to"] == ["price", "qty"] and by["notional"]["compressed_bytes"] < 64
