@@ -61,7 +61,8 @@
 //!   `aura:types`: columns are returned in the order written, text columns stored as numbers (integer
 //!   strings, clock templates, UUIDs) come back as [`Column::Str`], `float32`/`float16` bit lanes as
 //!   [`Column::Float64`], and decimal float NaN markers as `f64::NAN` (a Python `uint64` column still
-//!   reads as [`Column::Int64`] with the same bits, and `aura head` prints it unsigned). Pass
+//!   reads as [`Column::Int64`] with the same bits, and `aura head` prints it unsigned). A `decimal128`
+//!   whose values go beyond `i64` reads as [`Column::Fixed128`] ([`ScanBlock::i128_at`] when scanning). Pass
 //!   [`ReadBuilder::raw_columns`] to skip `aura:types` and read the underlying slots directly.
 //!
 //! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through

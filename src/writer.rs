@@ -328,6 +328,9 @@ impl Writer {
                     axis_word(axis)
                 )));
             }
+            if let Column::Fixed128 { .. } = bc.data() {
+                return Err(crate::batch::fixed128_unwritable(name));
+            }
             let kind_ok = match (sl.phys_kind, bc.data()) {
                 (ffi::AURA_KIND_INT64, Column::Int64(_)) => sl.scale == 0,
                 (ffi::AURA_KIND_INT64, Column::Fixed64 { scale, .. }) => *scale == sl.scale,
@@ -479,6 +482,9 @@ impl Writer {
                     str_ids[idx].as_ref().unwrap_or(ids).as_ptr() as *const c_void,
                     0,
                 ),
+                Column::Fixed128 { .. } => {
+                    return Err(crate::batch::fixed128_unwritable(bc.name()))
+                }
             };
             cin.push(ffi::AuraColIn {
                 data,

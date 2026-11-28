@@ -376,12 +376,12 @@ fn bench(path: &Path, threads: usize) -> CliResult {
 /* ---------- head ---------- */
 
 /// Exact decimal text of `ticks / 10^scale`.
-fn fixed(ticks: i64, scale: u8) -> String {
+fn fixed(ticks: i128, scale: u8) -> String {
     if scale == 0 {
         return ticks.to_string();
     }
     let p = 10u128.pow(u32::from(scale));
-    let mag = (ticks as i128).unsigned_abs();
+    let mag = ticks.unsigned_abs();
     let sign = if ticks < 0 { "-" } else { "" };
     format!(
         "{sign}{}.{:0width$}",
@@ -476,13 +476,13 @@ fn cell(
     }
     match c.kind {
         Kind::Int64 => blk
-            .i64_slice(slot)
+            .i128_at(slot, r)
             .map(|v| {
                 let dec = c.decimals.unwrap_or(0);
                 if dec == 0 && ps.is_some_and(|s| s.is_uint64) {
-                    (v[r] as u64).to_string()
+                    (v as u64).to_string()
                 } else {
-                    fixed(v[r], dec)
+                    fixed(v, dec)
                 }
             })
             .unwrap_or_default(),

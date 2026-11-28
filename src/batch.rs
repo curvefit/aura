@@ -65,6 +65,16 @@ pub enum Column {
         /// The distinct byte strings.
         dict: Vec<Vec<u8>>,
     },
+    /// 128-bit fixed-point integers: the value of row `r` is `values[r] / 10^scale`. Only read, never
+    /// written by this binding: an `Int64` column with exceptions (how the Python binding stores a
+    /// `decimal128` that does not fit 64 bits) reads as `Fixed128` when the rows read hold a value beyond
+    /// `i64`, and as [`Column::Int64`] / [`Column::Fixed64`] otherwise.
+    Fixed128 {
+        /// Values in ticks of `10^-scale`.
+        values: Vec<i128>,
+        /// Number of decimal places (`0..=18`).
+        scale: u8,
+    },
 }
 
 impl Column {
@@ -119,6 +129,7 @@ impl Column {
             Column::Bool(v) => v.len(),
             Column::Bytes16(v) => v.len(),
             Column::Str { ids, .. } | Column::Binary { ids, .. } => ids.len(),
+            Column::Fixed128 { values, .. } => values.len(),
         }
     }
 
@@ -131,6 +142,14 @@ impl Column {
     pub fn as_i64(&self) -> Option<&[i64]> {
         match self {
             Column::Int64(v) | Column::Fixed64 { values: v, .. } => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Ticks of a `Fixed128` column.
+    pub fn as_i128(&self) -> Option<&[i128]> {
+        match self {
+            Column::Fixed128 { values, .. } => Some(values),
             _ => None,
         }
     }
@@ -198,6 +217,7 @@ impl Column {
             Column::Bytes16(_) => "Column::Bytes16".into(),
             Column::Str { .. } => "Column::Str".into(),
             Column::Binary { .. } => "Column::Binary".into(),
+            Column::Fixed128 { scale, .. } => format!("Column::Fixed128 with scale {scale}"),
         }
     }
 }
@@ -611,15 +631,16 @@ impl Batch {
                     Column::Bool(_) => (ffi::AURA_KIND_BOOL, 0),
                     Column::Bytes16(_) => (ffi::AURA_KIND_BYTES16, 0),
                     Column::Str { .. } | Column::Binary { .. } => (ffi::AURA_KIND_STR, 0),
+                    Column::Fixed128 { .. } => return Err(fixed128_unwritable(&c.name)),
                 };
                 let mut col = Col::base(&c.name, pk, sc, 0);
                 col.axis = c.axis;
                 if c.nulls.is_some() {
                     col.flags |= ffi::AURA_SF_NULLABLE;
                 }
-                col
+                Ok(col)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let book = self.book_columns();
         if let Some((px, qt, snap)) = book {
             cols[px].pred_op = ffi::AURA_OP_LADDER;
@@ -645,4 +666,11 @@ impl Batch {
         }
         Ok(s)
     }
+}
+
+/// Error for writing a [`Column::Fixed128`], which this binding only reads.
+pub(crate) fn fixed128_unwritable(name: &str) -> Error {
+    Error::custom(format!(
+        "column '{name}': Column::Fixed128 (values beyond i64) can be read but not written by this binding"
+    ))
 }

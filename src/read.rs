@@ -648,6 +648,8 @@ impl<'a> ReadBuilder<'a> {
         let mut b16_bufs: Vec<Option<Vec<[u8; 16]>>> = (0..nslots).map(|_| None).collect();
         let mut i32_bufs: Vec<Option<Vec<i32>>> = (0..nslots).map(|_| None).collect();
         let mut null_bufs: Vec<Option<Vec<u8>>> = (0..nslots).map(|_| None).collect();
+        /* High words of Int64 columns with exceptions, which may hold values beyond i64 */
+        let mut hi_bufs: Vec<Option<Vec<i64>>> = (0..nslots).map(|_| None).collect();
 
         let mut c_outs = [ffi::AuraColOut {
             data: ptr::null_mut(),
@@ -688,6 +690,13 @@ impl<'a> ReadBuilder<'a> {
                         c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                         c_outs[i].out_is_f64 = 0;
                         i64_bufs[i] = Some(v);
+                        if sl.phys_kind == ffi::AURA_KIND_INT64
+                            && (sl.slot_flags & ffi::AURA_SF_EXCEPTIONS) != 0
+                        {
+                            let mut h = try_vec(n, 0i64)?;
+                            c_outs[i].hi = h.as_mut_ptr();
+                            hi_bufs[i] = Some(h);
+                        }
                     }
                 }
                 ffi::AURA_KIND_BOOL => {
@@ -855,14 +864,30 @@ impl<'a> ReadBuilder<'a> {
                     scale: sl.scale,
                 }
             } else if let Some(v) = i64_bufs[idx].take() {
-                let fv = filter_vec(v, mask_ref);
-                if sl.scale > 0 {
-                    Column::Fixed64 {
-                        values: fv,
+                /* Some row needs its high word: the column is 128-bit */
+                let wide = hi_bufs[idx]
+                    .take()
+                    .filter(|h| h.iter().zip(&v).any(|(&hw, &lw)| hw != lw >> 63));
+                if let Some(h) = wide {
+                    let vals = v
+                        .iter()
+                        .zip(&h)
+                        .map(|(&lw, &hw)| (i128::from(hw) << 64) | i128::from(lw as u64))
+                        .collect();
+                    Column::Fixed128 {
+                        values: filter_vec(vals, mask_ref),
                         scale: sl.scale,
                     }
                 } else {
-                    Column::Int64(fv)
+                    let fv = filter_vec(v, mask_ref);
+                    if sl.scale > 0 {
+                        Column::Fixed64 {
+                            values: fv,
+                            scale: sl.scale,
+                        }
+                    } else {
+                        Column::Int64(fv)
+                    }
                 }
             } else if let Some(v) = u8_bufs[idx].take() {
                 let fv = filter_vec(v, mask_ref);
