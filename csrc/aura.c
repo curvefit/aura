@@ -4940,6 +4940,17 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             if (extract_col_i64(sl, &cols[i], off, n, col_i64[i]) < 0) { rc = AURA_ERR_OVERFLOW; goto fail; }
             if ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls)
                 null_fill(col_i64[i], cols[i].nulls + off, n, !(sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO));
+            if (sl->phys_kind == AURA_KIND_STR && (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i &&
+                col_i64[sl->cond_slot]) {
+                /* A string id on an absent row is ignored by contract (aura.h): code it as the 0 the reader
+                   rebuilds there, so slots predicted from this one and a dense block see what the reader sees */
+                const int64_t *cv = col_i64[sl->cond_slot];
+                int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
+                const uint8_t *cn = (cols[sl->cond_slot].nulls && (s->slots[sl->cond_slot].slot_flags & AURA_SF_NULLABLE))
+                                  ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+                for (int64_t k = 0; k < n; k++)
+                    if ((cn && cn[k]) || cv[k] == 0) col_i64[i][k] = 0;
+            }
         }
     }
 
@@ -5158,11 +5169,9 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             const uint8_t *xn = (cols[i].nulls && (sl->slot_flags & AURA_SF_NULLABLE))
                               ? (cols[i].nulls + ((sl->axis == 0) ? p_off : c_off)) : NULL;
             int dense = 0, shift = (sl->slot_flags & AURA_SF_SHIFT_M1) != 0;
-            /* String ids on absent rows are ignored by contract (aura.h), so they never force a dense block */
-            if (sl->phys_kind != AURA_KIND_STR) {
-                for (int64_t k = 0; k < n; k++) {
-                    if (((cn && cn[k]) || cv[k] == 0) && (col_i64[i][k] != 0 || (xn && xn[k]))) { dense = 1; break; }
-                }
+            /* (string ids on absent rows were set to 0 above, so only a null there makes a string block dense) */
+            for (int64_t k = 0; k < n; k++) {
+                if (((cn && cn[k]) || cv[k] == 0) && (col_i64[i][k] != 0 || (xn && xn[k]))) { dense = 1; break; }
             }
             if (dense) shift = 0;
             for (int64_t k = 0; shift && k < n; k++) {

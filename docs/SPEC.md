@@ -382,9 +382,10 @@ condition slot `cond_slot` is null at row `k` or its stored value is 0; otherwis
 | 1 | Dense: this block breaks the omit rule, so the lane holds every row, not only the present ones. |
 
 Valid values are 0, 1 and 2. The writer sets bit 1 when some absent row has a non-zero value or is null
-(the rule is checked on the data of every block; `STR` slots never become dense, because ids on absent
-rows are ignored). It sets bit 0 when the slot has `SHIFT_M1`, the block is not dense, and every present
-non-null value is at least 1.
+(the rule is checked on the data of every block). The id a caller passes on an absent row of a `STR` slot
+is ignored: the writer codes it as 0, the value the reader rebuilds there, so a `STR` block becomes dense
+only for a null on an absent row. It sets bit 0 when the slot has `SHIFT_M1`, the block is not dense, and
+every present non-null value is at least 1.
 
 The lane has one item per present row (every row when dense), in row order, coded with one special code.
 Item decoding, for each row `k` that the lane covers:

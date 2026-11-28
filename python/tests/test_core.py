@@ -158,6 +158,39 @@ def test_omit_when_zero_keeps_nulls_and_values_on_absent_rows():
         assert np.where(vn == 0, vals[1], 0).tolist() == np.where(vn == 0, v, 0).tolist()
 
 
+def test_omit_when_zero_keeps_nulls_of_a_string_column_on_absent_rows():
+    """A string id on an absent row is ignored by contract, but a null there still has to come back."""
+    S = schema([dict(name="c", kind=0, op=RAW), dict(name="s", kind=C.AURA_KIND_STR, flags=NULLABLE | OMIT, op=RAW,
+                                                     cond=0)])
+    c = np.array([0, 1, 0, 1, 0, 3], np.int64)
+    for ids, sn in [([0, 1, 0, 0, 0, 1], [1, 0, 0, 0, 0, 0]),     # a null on an absent row
+                    ([9, 1, -4, 0, 0, 1], [1, 0, 0, 0, 0, 0]),    # ... and ids out of range on absent rows
+                    ([9, 1, -4, 0, 0, 1], [0, 0, 0, 0, 0, 0])]:   # the rule holds: absent rows stay omitted
+        ids, sn = np.array(ids, np.int32), np.array(sn, np.uint8)
+        rc, data, _ = write(S, [(6, 0, None, [i64(c), (ids, sn, False)])], dicts={1: ["a", "b"]})
+        assert rc == 0
+        f = File(data)
+        assert f.rc == 0
+        rc, res = f.read({1: (np.int32, 6, False)})
+        f.close()
+        assert rc == 0, rc
+        assert res[1][1][:6].tolist() == sn.tolist()
+        present = (c != 0) & (sn == 0)
+        assert res[1][0][:6][present].tolist() == ids[present].tolist()
+
+    # a column predicted from the string column must not see the ignored ids either
+    c = np.array([1, 0, 1, 0, 1, 1, 0, 1], np.int64)
+    ids = np.array([0, 7, 1, -3, 0, 1, 5, 0], np.int32)
+    v = np.array([100, 5, 200, 6, 110, 210, 7, 120], np.int64)
+    for op in (12, 13, DIFF):  # KEY_STEP, KEY_STATE, DIFF
+        S = schema([dict(name="c", kind=0, op=RAW), dict(name="s", kind=C.AURA_KIND_STR, flags=OMIT, op=RAW, cond=0),
+                    dict(name="v", kind=0, op=op, ra=1)])
+        rc, data, final = write(S, [(8, 0, None, [i64(c), (ids, None, False), i64(v)])], dicts={1: ["a", "b"]})
+        assert rc == 0 and final[2][:2] == (op, 1)
+        vals, _ = read_i64(data, {2: 8})
+        assert vals[2].tolist() == v.tolist(), op
+
+
 # ------------------------------------------------------------------------------------------------ value ranges
 
 def test_extreme_steps_and_prices_round_trip():
