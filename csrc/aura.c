@@ -6885,11 +6885,44 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
     return 1;
 }
 
-/* Ladder mode 2: every group's first price against the group's lead price (init_px before the first one),
-   the later ones one tick plus the residual past the one before; no book involved. Groups are empty or not
-   at random in update feeds and most hold a few levels, so each group writes 8 prices without a branch on
-   its count (the next group overwrites what spills over) and only longer groups loop. `res` must have 8
-   readable items past n_child; `px` is written only below n_child. */
+/* One group run of ladder mode 2 (lead_run8): price p0 on row 0, then each row one tick plus its residual past
+   the one before, negated by nm (all ones) for a falling side. Writes 8 rows whatever cnt is (the caller has
+   room) and loops past 8; r has 8 readable items. */
+#if defined(AURA_HAS_AVX2)
+static inline __m256i pfx_add4_i64(__m256i x) { /* running sums of the 4 lanes */
+    const __m256i z = _mm256_setzero_si256();
+    x = _mm256_add_epi64(x, _mm256_blend_epi32(_mm256_permute4x64_epi64(x, 0x90), z, 0x03));
+    return _mm256_add_epi64(x, _mm256_blend_epi32(_mm256_permute4x64_epi64(x, 0x40), z, 0x0F));
+}
+#endif
+static inline void lead_run8(const int64_t *restrict r, uint64_t *restrict o, int64_t cnt, uint64_t p0, uint64_t nm) {
+#if defined(AURA_HAS_AVX2)
+    const __m256i one = _mm256_set1_epi64x(1), vm = _mm256_set1_epi64x((long long)nm);
+    __m256i a = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)r), one);
+    __m256i b = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)(r + 4)), one);
+    a = pfx_add4_i64(_mm256_blend_epi32(a, _mm256_setzero_si256(), 0x03)); /* row 0 adds nothing */
+    b = _mm256_add_epi64(pfx_add4_i64(b), _mm256_permute4x64_epi64(a, 0xFF));
+    const __m256i vp = _mm256_set1_epi64x((long long)p0);
+    _mm256_storeu_si256((__m256i *)o, _mm256_add_epi64(vp, _mm256_sub_epi64(_mm256_xor_si256(a, vm), vm)));
+    _mm256_storeu_si256((__m256i *)(o + 4), _mm256_add_epi64(vp, _mm256_sub_epi64(_mm256_xor_si256(b, vm), vm)));
+    if (__builtin_expect(cnt > 8, 0)) {
+        uint64_t c = 0;
+        for (int k = 1; k < 8; k++) c += (uint64_t)r[k] + 1;
+        for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+    }
+#else
+    uint64_t c = 0;
+    o[0] = p0;
+    for (int k = 1; k < 8; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+    for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+#endif
+}
+
+/* Ladder mode 2 (7.5): every group run's first price against the group's lead price (init_px before the
+   group's first row), the later rows one tick plus their residual past the row before; no book involved.
+   Runs are short and groups empty at random, so each run writes 8 prices without a branch on its count
+   (the next run overwrites the spill) and only longer runs loop. `res` must have 8 readable items past
+   n_child; `px` is written only below n_child. */
 static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t *px, int64_t *const *gc,
                                const int64_t *init_px, int64_t n_parent, int64_t n_child) {
     uint64_t lead[AURA_MAX_GROUPS], neg[AURA_MAX_GROUPS];
@@ -6901,8 +6934,35 @@ static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t 
         neg[g] = dir < 0 ? ~0ULL : 0; /* x -> (x ^ neg) - neg negates for falling prices */
         lead[g] = (uint64_t)init_px[g];
     }
-    int64_t pos = 0;
-    for (int64_t m = 0; m < n_parent; m++) {
+    int64_t pos = 0, m = 0;
+    if (ng == 2) {
+        /* a book's two sides: leads in registers, one message per step while both runs have room */
+        uint64_t l0 = lead[0], l1 = lead[1], f0 = 0, f1 = 0; /* f: the side's negate mask once it has a lead */
+        const uint64_t m0 = neg[0], m1 = neg[1];
+        const int64_t *g0 = gc[0], *g1 = gc[1];
+        uint8_t h0 = 0, h1 = 0;
+        for (; m < n_parent; m++) {
+            int64_t c0 = g0[m], c1 = g1[m];
+            if (pos + c0 + 16 > n_child) break; /* the rest row by row, below */
+            uint64_t p = l0 + (((uint64_t)res[pos] ^ f0) - f0);
+            lead_run8(res + pos, (uint64_t *)px + pos, c0, p, m0);
+            l0 = c0 > 0 ? p : l0;
+            h0 |= (uint8_t)(c0 > 0);
+            f0 = h0 ? m0 : 0;
+            pos += c0;
+            p = l1 + (((uint64_t)res[pos] ^ f1) - f1);
+            lead_run8(res + pos, (uint64_t *)px + pos, c1, p, m1);
+            l1 = c1 > 0 ? p : l1;
+            h1 |= (uint8_t)(c1 > 0);
+            f1 = h1 ? m1 : 0;
+            pos += c1;
+        }
+        lead[0] = l0;
+        lead[1] = l1;
+        has[0] = h0;
+        has[1] = h1;
+    }
+    for (; m < n_parent; m++) {
         for (int g = 0; g < ng; g++) {
             int64_t cnt = gc[g][m];
             const int64_t *r = res + pos;
@@ -6910,10 +6970,7 @@ static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t 
             uint64_t p0 = lead[g] + (((uint64_t)r[0] ^ ng_) - ng_);
             uint64_t nm = neg[g];
             if (pos + 8 <= n_child) {
-                uint64_t *o = (uint64_t *)px + pos, c = 0;
-                o[0] = p0;
-                for (int k = 1; k < 8; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
-                for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+                lead_run8(r, (uint64_t *)px + pos, cnt, p0, nm);
             } else if (cnt > 0) {
                 uint64_t *o = (uint64_t *)px + pos, c = 0;
                 o[0] = p0;
@@ -7028,14 +7085,18 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         if (gc_decoded) {
             /* Counts handed to the caller are trusted to add up to the block's child rows (callers repeat
                message values by them), so check them whenever they are decoded, not only for child columns */
-            int64_t sum_c = 0;
-            for (int64_t m = 0; m < n_parent; m++)
-                for (int g = 0; g < s->num_groups; g++) {
-                    int64_t c = gc_local[g] ? gc_local[g][m] : 0;
-                    if (c < 0 || c > n_child - sum_c) goto fail;
-                    sum_c += c;
+            /* every count in 0 ..= C and all of them adding up to C: the same as no running total ever above C
+               (the counts are then non-negative), in loops that vectorize */
+            uint64_t bad = 0, sum_c = 0;
+            for (int g = 0; g < s->num_groups; g++) {
+                const int64_t *gcg = gc_local[g];
+                if (!gcg) continue;
+                for (int64_t m = 0; m < n_parent; m++) {
+                    bad |= (uint64_t)(gcg[m] < 0 || gcg[m] > n_child);
+                    sum_c += (uint64_t)gcg[m];
                 }
-            if (sum_c != n_child) goto fail;
+            }
+            if (bad || sum_c != (uint64_t)n_child) goto fail;
         }
 
         need_child_replay = (dsink != NULL) ||
