@@ -5106,12 +5106,14 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
         for (int64_t m = 0; m < n_parent; m++) {
             int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0);
             for (int g = 0; g < s->num_groups; g++) {
+                /* without branches on the count (groups are empty or not at random in update feeds): one
+                   8-byte store while 8 bytes remain, which the next group overwrites where it spills */
                 int64_t cnt = group_counts[g][m];
-                if (cnt <= 0) continue;
-                if (cnt > n_child - pos) cnt = n_child - pos;
-                int64_t h = cnt < 8 ? cnt : 8;
-                memcpy(out_ctx + pos, lead[is_snap], (size_t)h);
-                if (cnt > 8) memset(out_ctx + pos + 8, is_snap ? 7 : 3, (size_t)(cnt - 8));
+                cnt = cnt < 0 ? 0 : cnt;
+                cnt = cnt > n_child - pos ? n_child - pos : cnt;
+                if (pos + 8 <= n_child) memcpy(out_ctx + pos, lead[is_snap], 8);
+                else memcpy(out_ctx + pos, lead[is_snap], (size_t)(cnt < 8 ? cnt : 8));
+                if (__builtin_expect(cnt > 8, 0)) memset(out_ctx + pos + 8, is_snap ? 7 : 3, (size_t)(cnt - 8));
                 pos += cnt;
             }
         }

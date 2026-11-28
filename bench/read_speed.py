@@ -12,7 +12,8 @@ skipped. ``prepare`` writes every format of every dataset into ``--data`` (defau
 which git ignores) with a ``manifest.json`` of rows, Arrow bytes, sizes and the time window used by
 range reads.
 
-What is timed (process CPU time, which on a busy machine is much steadier than wall time; page cache
+What is timed (one thread: process CPU time, which on a busy machine is much steadier than wall time;
+several threads: wall time, since CPU time adds the threads up; page cache
 warm; glibc malloc set to keep freed memory, as pyarrow's pool does; median of ``--repeat`` runs after a
 warm-up, the measurements interleaved and their order rotated every run; wall medians are in the JSON):
 
@@ -623,7 +624,8 @@ def run(args: argparse.Namespace) -> None:
         core.close()
         res: dict[str, Any] = {}
         for (fmt, ms), ts in times.items():
-            med = statistics.median(ts)
+            # one thread: process CPU time; several: wall time (CPU time adds up the threads)
+            med = statistics.median(ts) if args.threads == 1 else statistics.median(walls[(fmt, ms)])
             rows = m["range_rows"] if ms == "range" else m["rows"]
             res.setdefault(fmt, {})[ms] = {"median_s": med, "min_s": min(ts), "cpu_s": ts,
                                            "wall_median_s": statistics.median(walls[(fmt, ms)]),
@@ -671,7 +673,8 @@ def core_ab(args: argparse.Namespace) -> None:
             ts: list[list[float]] = [[] for _ in libs]
             for _ in range(args.repeat):
                 for k, fn in enumerate(fns):
-                    ts[k].append(_time(fn))
+                    c, w = _time2(fn)
+                    ts[k].append(c if args.threads == 1 else w)
             meds = [statistics.median(t) for t in ts]
             out.setdefault(name, {})[ms] = meds
             print(f"| {name} | {ms} | " + " | ".join(f"{x * 1e3:.2f}" for x in meds) +
