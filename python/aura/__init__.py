@@ -2202,7 +2202,8 @@ def write_book(
     message (e.g. a sequence number) to store once per message.
 
     Prices and quantities must be integers or exact decimals that fit int64 (no NaN, nulls or -0.0), and
-    quantities must not be negative; for anything else store the table with ``aura.write``.
+    quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
+    ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
     Returns None, or the file bytes when ``path`` is None.
     """
@@ -3545,12 +3546,14 @@ def read(
     depth:     for order-book files, return the top ``depth`` (1..64) resting levels after every message
                instead of the update rows: the time column (under its own name; absent when the file
                has none) and ``bid_px``, ``bid_qty``, ``ask_px``, ``ask_qty`` as ``(messages, depth)``
-               arrays, best level first. Missing levels are NaN price / 0 quantity (with
-               ``as_float=False``, integer ticks and a 0 price). A level whose quantity is 0 is not
-               resting. Not combinable with ``columns``, ``where``, ``nested`` or ``as_arrow``. For tables written
-               with ``write_book`` a message is a run of rows with the same time and message columns
-               in which bids come before asks (a row that goes from ask back to bid starts a new one);
-               for a wide snapshot table, every row.
+               arrays, best level first. Missing levels are NaN price / 0 quantity; with
+               ``as_float=False`` (integer ticks) a missing level's price is ``INT64_MIN``
+               (``np.iinfo(np.int64).min``, which no stored price can be, while 0 can) and its quantity
+               0. A level whose quantity is 0 is not resting. Not combinable with ``columns``,
+               ``where``, ``nested`` or ``as_arrow``. For tables written with ``write_book`` a message
+               is a run of rows with the same time and message columns in which bids come before asks
+               (a row that goes from ask back to bid starts a new one); for a wide snapshot table,
+               every row.
     as_arrow:  return a ``pyarrow.Table`` (requires pyarrow).
     as_float:  ``False`` returns decimal columns as their integer ticks (see ``aura.info`` for scales).
                By default a float column comes back as floats and an Arrow decimal column as exact

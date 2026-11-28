@@ -247,3 +247,19 @@ def test_lossy_book_keeps_extra_level_columns_it_cannot_round():
     got = aura.read(raw)
     for nm, v in odd.items():
         assert_arrays_identical(got[nm], v, nm)
+
+
+# ------------------------------------------------------------------ #27: what depth= gives for a missing level
+
+def test_depth_ticks_mark_a_missing_level_with_int64_min_as_documented():
+    raw = aura.write_book(None, {"ts": np.array([1, 1, 2]), "side": np.array(["bid", "ask", "bid"], dtype=object),
+                                 "price": np.array([0.0, 100.5, 99.0]), "qty": np.array([1.0, 2.0, 3.0])})
+    lo = np.iinfo(np.int64).min
+    d = aura.read(raw, depth=3, as_float=False)
+    assert d["bid_px"].tolist() == [[0, lo, lo], [990, 0, lo]]  # a real price of 0 is not a missing level
+    assert d["bid_qty"].tolist() == [[1, 0, 0], [3, 1, 0]]
+    assert d["ask_px"].tolist() == [[1005, lo, lo]] * 2 and d["ask_qty"].tolist() == [[2, 0, 0]] * 2
+    f = aura.read(raw, depth=3)
+    assert np.isnan(f["bid_px"][0, 1:]).all() and f["bid_px"][1].tolist()[:2] == [99.0, 0.0]
+    doc = " ".join(aura.read.__doc__.split())
+    assert "INT64_MIN" in doc and "integer ticks and a 0 price" not in doc
