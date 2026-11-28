@@ -187,13 +187,12 @@ static uint64_t gcd64(uint64_t a, uint64_t b) {
     return a << shift;
 }
 
+/* 0 -> 0, 1 -> 1, 2..3 -> 2, 4..15 -> 3, 16..127 -> 4, anything else (negative included) -> 5, by bit length */
 static inline uint8_t dt_class(int64_t dt) {
-    if (dt == 0) return 0;
-    if (dt == 1) return 1;
-    if (dt >= 2 && dt <= 3) return 2;
-    if (dt >= 4 && dt <= 15) return 3;
-    if (dt >= 16 && dt <= 127) return 4;
-    return 5;
+    static const uint8_t by_len[65] = {0, 1, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+                                       5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+                                       5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
+    return by_len[bitlen64((uint64_t)dt)];
 }
 
 static inline uint32_t td_step(int64_t a, int64_t b, uint32_t *last) {
@@ -5170,17 +5169,15 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
     if (mlen <= 0) { *out_nctx = 1; return; }
 
     if (cm == AURA_CTX_ZERO2) {
-        for (int64_t i = 0; i < mlen; i++) {
-            int64_t idx = i + seeded;
-            int64_t d = idx > 0 ? wdiff(cv[idx], cv[idx - 1]) : cv[0];
-            out_ctx[i] = (uint8_t)(d != 0);
-        }
+        /* row 0 (only when nothing is seeded) compares with 0; the rest with the row before, a loop the
+           compiler vectorizes once that test is out of it */
+        int64_t i = 0;
+        if (seeded == 0 && mlen > 0) { out_ctx[0] = (uint8_t)(cv[0] != 0); i = 1; }
+        for (; i < mlen; i++) out_ctx[i] = (uint8_t)(cv[i + seeded] != cv[i + seeded - 1]);
     } else if (cm == AURA_CTX_DT6) {
-        for (int64_t i = 0; i < mlen; i++) {
-            int64_t idx = i + seeded;
-            int64_t dt = idx > 0 ? wdiff(cv[idx], cv[idx - 1]) : 0;
-            out_ctx[i] = dt_class(dt);
-        }
+        int64_t i = 0;
+        if (seeded == 0 && mlen > 0) { out_ctx[0] = dt_class(0); i = 1; }
+        for (; i < mlen; i++) out_ctx[i] = dt_class(wdiff(cv[i + seeded], cv[i + seeded - 1]));
     } else if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a < s->num_slots && col_i64[sl->ref_a]) {
         const int64_t *sd = col_i64[sl->ref_a];
         for (int64_t i = 0; i < mlen; i++) {
