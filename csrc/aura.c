@@ -3490,6 +3490,78 @@ int aura_template_format(const int64_t *v, int64_t n, const uint8_t *lit, int32_
     return 0;
 }
 
+/* ---- Text materialization for bindings: integers as decimal text, dictionary ids as their strings ---- */
+
+static inline int dec_len_i64(int64_t x) {
+    uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
+    int n = 1;
+    while (u >= 10000) { u /= 10000; n += 4; }
+    n += (u >= 10) + (u >= 100) + (u >= 1000);
+    return n + (x < 0);
+}
+
+int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                        uint8_t *out) {
+    if (n < 0 || (n && !v) || (offs32 && offs64)) return -1;
+    int64_t pos = 0;
+    if (!out) {
+        for (int64_t i = 0; i < n; i++) pos += (nulls && nulls[i]) ? 0 : dec_len_i64(v[i]);
+        return pos;
+    }
+    if (!offs32 && !offs64) return -1;
+    static const char d2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    for (int64_t i = 0; i < n; i++) {
+        if (offs32) offs32[i] = (int32_t)pos; else offs64[i] = pos;
+        if (nulls && nulls[i]) continue;
+        int64_t x = v[i];
+        int len = dec_len_i64(x);
+        uint8_t *o = out + pos + len;
+        uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
+        while (u >= 100) {
+            unsigned r = (unsigned)(u % 100);
+            u /= 100;
+            o -= 2;
+            memcpy(o, d2 + 2 * r, 2);
+        }
+        if (u >= 10) { o -= 2; memcpy(o, d2 + 2 * u, 2); }
+        else *--o = (uint8_t)('0' + u);
+        if (x < 0) *--o = '-';
+        pos += len;
+    }
+    if (offs32) offs32[n] = (int32_t)pos; else offs64[n] = pos;
+    return pos;
+}
+
+int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out) {
+    if (n < 0 || ndict < 0 || (n && !ids) || !dict_offs || (offs32 && offs64)) return -1;
+    int64_t pos = 0;
+    if (!out) {
+        for (int64_t i = 0; i < n; i++) {
+            if (nulls && nulls[i]) continue;
+            int64_t k = ids[i];
+            if (k < 0 || k >= ndict) return -1;
+            pos += dict_offs[k + 1] - dict_offs[k];
+        }
+        return pos;
+    }
+    if (!offs32 && !offs64) return -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (offs32) offs32[i] = (int32_t)pos; else offs64[i] = pos;
+        if (nulls && nulls[i]) continue;
+        int64_t k = ids[i];
+        if (k < 0 || k >= ndict) return -1;
+        int64_t a = dict_offs[k], len = dict_offs[k + 1] - a;
+        memcpy(out + pos, dict_bytes + a, (size_t)len);
+        pos += len;
+    }
+    if (offs32) offs32[n] = (int32_t)pos; else offs64[n] = pos;
+    return pos;
+}
+
 void aura_schema_init(AuraSchema *s) {
     memset(s, 0, sizeof(*s));
     s->block_target = AURA_DEFAULT_BLOCK;

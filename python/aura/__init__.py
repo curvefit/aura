@@ -2935,6 +2935,49 @@ def _validity(nb: np.ndarray | None) -> Any:
     return pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
 
 
+def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, valid: Any, binary: bool) -> Any:
+    """Arrow string (or binary) array of n rows whose bytes the core writes: call(offs32, offs64, out)."""
+    if total < 0:
+        raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
+    data = np.empty(max(total, 1), np.uint8)
+    if total < 2**31 - 1:
+        offs = np.empty(n + 1, np.int32)
+        rc = call(offs.ctypes.data, None, data.ctypes.data)
+        t = pa.binary() if binary else pa.string()
+    else:
+        offs = np.empty(n + 1, np.int64)
+        rc = call(None, offs.ctypes.data, data.ctypes.data)
+        t = pa.large_binary() if binary else pa.large_string()
+    if rc != total:
+        raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
+    return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(offs), pa.py_buffer(data[:total])])
+
+
+def _int_text(lib: Any, arr: np.ndarray, nb: np.ndarray | None, valid: Any) -> Any:
+    """int64 values as decimal text in an Arrow string array (what a pyarrow cast to string gives)."""
+    v = np.ascontiguousarray(arr, dtype=np.int64)
+    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
+    np_ = nl.ctypes.data if nl is not None else None
+    total = int(lib.aura_int64_text(v.ctypes.data, np_, len(v), None, None, None))
+    return _text_buffers(lambda o32, o64, out: lib.aura_int64_text(v.ctypes.data, np_, len(v), o32, o64, out),
+                         len(v), total, valid, False)
+
+
+def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb: np.ndarray | None, valid: Any,
+               binary: bool) -> Any:
+    """The dictionary strings of ids as a plain Arrow string (or binary) array."""
+    o = np.ascontiguousarray(offs, dtype=np.int64)
+    dd = np.ascontiguousarray(data) if len(data) else np.zeros(1, np.uint8)
+    ix = np.ascontiguousarray(ids, dtype=np.int32)
+    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
+    np_ = nl.ctypes.data if nl is not None else None
+    nd = len(o) - 1
+    total = int(lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), None, None, None))
+    return _text_buffers(
+        lambda o32, o64, out: lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix),
+                                                 o32, o64, out), len(ix), total, valid, binary)
+
+
 def _dict_arrow(offs: np.ndarray, data: np.ndarray, binary: bool) -> Any:
     n = len(offs) - 1
     if int(offs[-1]) < 2**31 - 1:
@@ -3005,8 +3048,12 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
             return np.ma.masked_all(len(arr), dtype=np.bool_)
         out = arr
     elif f.flag(i, "int"):
-        out = arr.astype(str).astype(object) if pa is None else \
-            pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
+        if pa is None:
+            out = arr.astype(str).astype(object)
+        elif hasattr(f.lib, "aura_int64_text"):
+            out = _int_text(f.lib, arr, None, None).to_numpy(zero_copy_only=False)
+        else:
+            out = pa.array(arr).cast(pa.string()).to_numpy(zero_copy_only=False)
     elif f.flag(i, "tmpl"):
         raw = _template_format(arr, f.types[f.names[i]]["tmpl"])
         if pa is None:
@@ -3093,7 +3140,10 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
             target = T.arrow_type(lg)
             da = pa.DictionaryArray.from_arrays(idx, d.cast(target.value_type))
             return da.cast(target) if da.type != target else da
-        out = d.take(idx)
+        if hasattr(f.lib, "aura_dict_text"):
+            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary)
+        else:
+            out = d.take(idx)
         target = T.arrow_type(lg)
         return out.cast(target) if out.type != target else out
     if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
@@ -3104,8 +3154,11 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
     if kind == AURA_KIND_BOOL:
         return pa.array(arr.view(np.bool_), mask=mask)
     if f.flag(i, "int"):
-        out = prim(arr, pa.int64()).cast(pa.string())
-        return out.cast(T.arrow_type(lg)) if lg != "string" else out
+        if hasattr(f.lib, "aura_int64_text"):
+            out = _int_text(f.lib, arr, nb if valid is not None else None, valid)
+        else:
+            out = prim(arr, pa.int64()).cast(pa.string())
+        return out.cast(T.arrow_type(lg)) if out.type != T.arrow_type(lg) else out
     if f.flag(i, "tmpl"):
         out = _fixed_text(_template_format(arr, f.types[f.names[i]]["tmpl"]), valid)
         return out.cast(T.arrow_type(lg)) if lg != "large_string" else out

@@ -249,6 +249,17 @@ int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n,
 int aura_template_format(const int64_t *v, int64_t n, const uint8_t *lit, int32_t width, const int32_t *pos,
                          int32_t ndig, uint8_t *out);
 
+/* Text columns for bindings (Arrow string layout: offsets[0..n] then the bytes).
+   aura_int64_text: v[i] as decimal text ("-12", "0"), as Python's str(int) writes it; aura_dict_text: entry
+   ids[i] of a string dictionary (dict_offs[0..ndict], dict_bytes as aura_file_str_dict returns them).
+   A row with nulls[i] != 0 is empty. With out == NULL both return the number of bytes the rows need;
+   otherwise they write offsets to offs32 (int32_t[n + 1]) or offs64 (int64_t[n + 1]), exactly one of them,
+   and the bytes to out, and return the bytes written. -1 for bad arguments or an id outside the dictionary. */
+int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
+                        uint8_t *out);
+int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
+                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out);
+
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);

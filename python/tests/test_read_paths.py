@@ -74,3 +74,56 @@ def test_wide_levels_of_a_damaged_count_are_refused():
         assert rc == -4  # AURA_ERR_CORRUPT
     finally:
         f.close()
+
+
+def test_integer_text_is_python_str_of_every_value():
+    from aura import _core as C
+    lib = C.load_lib()
+    rng = np.random.default_rng(4)
+    v = np.concatenate([np.array([0, 1, -1, 9, 10, -10, 99, 100, 2**63 - 1, -2**63, 10**18, -10**18 + 1], np.int64),
+                        rng.integers(-2**63, 2**63 - 1, 5000, dtype=np.int64),
+                        rng.integers(-1000, 1000, 5000).astype(np.int64)])
+    nulls = (rng.random(len(v)) < 0.1).astype(np.uint8)
+    for nb in (None, nulls):
+        valid = None if nb is None else pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
+        got = aura._int_text(lib, v, nb, valid)
+        want = [None if (nb is not None and nb[k]) else str(int(x)) for k, x in enumerate(v)]
+        assert got.type == pa.string() and got.to_pylist() == want
+
+
+def test_dictionary_text_takes_entries_and_refuses_ids_outside_the_dictionary():
+    from aura import _core as C
+    lib = C.load_lib()
+    words = [b"", b"a", b"bid", b"\x00\xff", "€uro".encode()]
+    offs = np.concatenate([[0], np.cumsum([len(w) for w in words])]).astype(np.int64)
+    data = np.frombuffer(b"".join(words), np.uint8)
+    ids = np.array([1, 0, 4, 3, 2, 2, 0, 4], np.int32)
+    nb = np.array([0, 0, 0, 0, 1, 0, 0, 0], np.uint8)
+    valid = pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
+    got = aura._dict_text(lib, offs, data, ids, nb, valid, True)
+    assert got.to_pylist() == [None if nb[k] else words[i] for k, i in enumerate(ids)]
+    got = aura._dict_text(lib, offs, data, ids[[0, 1, 2]], None, None, False)
+    assert got.type == pa.string() and got.to_pylist() == ["a", "", "€uro"]
+    with pytest.raises(aura.AuraError):
+        aura._dict_text(lib, offs, data, np.array([0, 5], np.int32), None, None, False)
+    assert lib.aura_dict_text(offs.ctypes.data, data.ctypes.data, 5, np.array([-1], np.int32).ctypes.data,
+                              None, 1, None, None, None) == -1
+
+
+def test_text_offsets_switch_to_64_bits_past_two_gigabytes(monkeypatch):
+    """Arrow string arrays index bytes with int32: a column of more bytes needs large_string"""
+    calls = []
+    real = aura._text_buffers
+
+    def fake(call, n, total, valid, binary):
+        calls.append(total)
+        return real(call, n, total, valid, binary)
+    monkeypatch.setattr(aura, "_text_buffers", fake)
+    from aura import _core as C
+    v = np.arange(10, dtype=np.int64)
+    out = aura._int_text(C.load_lib(), v, None, None)
+    assert out.to_pylist() == [str(x) for x in v] and calls == [10]
+    off64 = np.empty(11, np.int64)
+    data = np.empty(10, np.uint8)
+    assert C.load_lib().aura_int64_text(v.ctypes.data, None, 10, None, off64.ctypes.data, data.ctypes.data) == 10
+    assert off64.tolist() == list(range(11)) and bytes(data) == b"0123456789"
