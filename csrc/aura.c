@@ -196,13 +196,6 @@ static inline uint8_t dt_class(int64_t dt) {
     return 5;
 }
 
-static inline uint8_t depth_bucket(int64_t idx) {
-    if (idx <= 0) return 0;
-    if (idx <= 2) return 1;
-    if (idx <= 7) return 2;
-    return 3;
-}
-
 static inline uint32_t td_step(int64_t a, int64_t b, uint32_t *last) {
     uint32_t up = b > a, dn = b < a, mv = 0u - (up | dn);
     *last = ((dn << 1) & mv) | (*last & ~mv);
@@ -3110,10 +3103,12 @@ static void bht_rebuild_side_bbo(BookHT *b, int g) {
     }
 }
 
-/* Fused snapshot eviction + BBO rebuild across both sides in two compact passes over b->live */
+/* Fused snapshot eviction + BBO rebuild across both sides in two compact passes over b->live. Bids and asks
+   are interleaved in the live list, so both passes pick the side with selects rather than branches. */
 static void bht_finish_snapshot(BookHT *b, int n_state_cols, int rebuild_bbo, int num_groups) {
-    int found[2] = {0, 0};
-    int64_t best[2] = {0, 0};
+    int64_t best0 = INT64_MIN, best1 = INT64_MAX; /* highest bid, lowest ask */
+    int64_t n0 = 0, n1 = 0;
+    const int has1 = num_groups > 1;
     for (int64_t i = b->nlive - 1; i >= 0; i--) {
         BookEnt *e = &b->t[b->live[i]];
         if (e->gen != b->gen) {
@@ -3121,28 +3116,33 @@ static void bht_finish_snapshot(BookHT *b, int n_state_cols, int rebuild_bbo, in
             bht_sync_live(b, e);
             continue;
         }
-        if (rebuild_bbo && e->group < 2 && (int)e->group < num_groups) {
-            int g = (int)e->group;
-            if (!found[g] || (g == 0 ? e->key > best[0] : e->key < best[1])) {
-                best[g] = e->key;
-                found[g] = 1;
-            }
-        }
+        int64_t k = e->key;
+        int is0 = e->group == 0, is1 = has1 && e->group == 1;
+        best0 = (is0 && k > best0) ? k : best0;
+        best1 = (is1 && k < best1) ? k : best1;
+        n0 += is0;
+        n1 += is1;
     }
     if (!rebuild_bbo) return;
+    int found[2] = {n0 > 0 && num_groups > 0, n1 > 0};
+    int64_t best[2] = {found[0] ? best0 : 0, found[1] ? best1 : 0};
     for (int g = 0; g < 2 && g < num_groups; g++) {
         b->has_best[g] = (uint8_t)found[g];
         b->best_px[g]  = best[g];
         memset(b->bbo_bits[g], 0, 32);
     }
     if (!found[0] && !found[1]) return;
+    uint64_t bits[2][4] = {{0}};
     for (int64_t i = 0; i < b->nlive; i++) {
         const BookEnt *e = &b->t[b->live[i]];
-        int g = (int)e->group;
-        if (g >= 2 || g >= num_groups || !found[g]) continue;
+        int g = e->group;
+        int ok = g < 2 && g < num_groups && found[g & 1];
         uint64_t d = (g == 0) ? (uint64_t)best[0] - (uint64_t)e->key : (uint64_t)e->key - (uint64_t)best[1];
-        if (d < 256) b->bbo_bits[g][d >> 6] |= 1ULL << (d & 63);
+        uint64_t m = (ok && d < 256) ? 1ULL << (d & 63) : 0;
+        bits[g & 1][(d >> 6) & 3] |= m;
     }
+    for (int g = 0; g < 2 && g < num_groups; g++)
+        if (found[g]) memcpy(b->bbo_bits[g], bits[g], 32);
 }
 
 /* a - b, saturated to the int64 range: prices may be any int64, and anything 256 or more ticks away is "far" */
@@ -3156,15 +3156,18 @@ static inline int64_t sdist(int64_t a, int64_t b) {
    A message that lists the levels it already has, in order, then costs nothing for its prices. */
 static inline int64_t bht_next_gap(const BookHT *b, int g, int64_t px_prev) {
     if (!b->has_best[g]) return 1;
-    int64_t d = (g == 0) ? sdist(b->best_px[0], px_prev) : sdist(px_prev, b->best_px[1]);
+    int64_t d; /* a difference beyond int64 is far away either way: the neighbouring tick */
+    if ((g == 0) ? __builtin_sub_overflow(b->best_px[0], px_prev, &d) : __builtin_sub_overflow(px_prev, b->best_px[1], &d))
+        return 1;
     if (d >= 255 || d < -(1LL << 40)) return 1;
     int from = d < 0 ? 0 : (int)d + 1;
-    for (int w = from >> 6; w < 4; w++) {
-        uint64_t m = b->bbo_bits[g][w];
-        if (w == (from >> 6)) m &= ~0ULL << (from & 63);
-        if (m) return (int64_t)((w << 6) + __builtin_ctzll(m)) - d;
+    int w = from >> 6;
+    uint64_t m = b->bbo_bits[g][w] & (~0ULL << (from & 63));
+    while (!m) {
+        if (++w == 4) return 1;
+        m = b->bbo_bits[g][w];
     }
-    return 1;
+    return (int64_t)((w << 6) + __builtin_ctzll(m)) - d;
 }
 
 /* Incremental O(1) TZCNT BBO update after setting primary resting size `new_qty` at `(g, px)` */
@@ -5020,16 +5023,22 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
     if (nctx <= 1) return;
 
     if (sl->axis == 1 && cm == AURA_CTX_DEPTH8 && s->num_groups > 0 && group_counts) {
+        /* level k of a group: 0 for k = 0, 1 for 1..2, 2 for 3..7, 3 from 8 on; plus 4 in a snapshot message */
+        static const uint8_t lead[2][8] = {{0, 1, 1, 2, 2, 2, 2, 2}, {4, 5, 5, 6, 6, 6, 6, 6}};
         int64_t pos = 0;
         for (int64_t m = 0; m < n_parent; m++) {
-            int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0) ? 4 : 0;
+            int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0);
             for (int g = 0; g < s->num_groups; g++) {
                 int64_t cnt = group_counts[g][m];
-                for (int64_t k = 0; k < cnt && pos < n_child; k++)
-                    out_ctx[pos++] = (uint8_t)(is_snap + depth_bucket(k));
+                if (cnt <= 0) continue;
+                if (cnt > n_child - pos) cnt = n_child - pos;
+                int64_t h = cnt < 8 ? cnt : 8;
+                memcpy(out_ctx + pos, lead[is_snap], (size_t)h);
+                if (cnt > 8) memset(out_ctx + pos + 8, is_snap ? 7 : 3, (size_t)(cnt - 8));
+                pos += cnt;
             }
         }
-        while (pos < n_child) out_ctx[pos++] = 0;
+        if (pos < n_child) memset(out_ctx + pos, 0, (size_t)(n_child - pos));
         return;
     }
 
@@ -6370,13 +6379,16 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                                 for (int sc = 0; sc < n_state_cols; sc++) {
                                     int sidx = state_slots[sc];
                                     if (!state_res[sc]) continue;
+                                    /* 0: cur + residual, 1: zero, 2: previous value, 3: unchanged (selects:
+                                       the codes are mixed item by item) */
                                     uint8_t spc = state_spc[sc][pos + k];
-                                    int64_t cur = e->curr[sc], prv = e->prev[sc], nv;
-                                    if (spc == 1) nv = 0;
-                                    else if (spc == 2) nv = prv;
-                                    else if (spc == 3) nv = cur;
-                                    else nv = wadd(cur, state_res[sc][pos + k]);
-                                    if (spc != 3) { e->prev[sc] = cur; e->curr[sc] = nv; }
+                                    int64_t cur = e->curr[sc], prv = e->prev[sc];
+                                    int64_t nv = wadd(cur, state_res[sc][pos + k]);
+                                    nv = spc == 1 ? 0 : nv;
+                                    nv = spc == 2 ? prv : nv;
+                                    nv = spc == 3 ? cur : nv;
+                                    e->prev[sc] = spc == 3 ? prv : cur;
+                                    e->curr[sc] = nv;
                                     if (keep_state_col[sc]) col_i64[sidx][pos + k] = nv;
                                 }
                                 bht_sync_live(bht, e);
