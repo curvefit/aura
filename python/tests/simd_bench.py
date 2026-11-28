@@ -3,7 +3,7 @@
     python python/tests/simd_bench.py [--rows N] [--rounds R]
 
 Writes a few synthetic tables (trades, quotes, order-book updates, small-alphabet integers), then times
-aura_file_read_blocks over every column (raw values, one thread) with and without checksum verification, and
+aura_file_read_blocks over every column (decimals as doubles, one thread) with and without checksum checks, and
 aura_crc32 over the whole file. Each build runs in a child process of its own (AURA_LIB); the builds alternate
 round by round, each child reports its best of 5 repetitions, and the table shows the median over rounds.
 AURA_SIMD_LIB and AURA_PORTABLE_LIB name prebuilt libraries to compare instead of building both from csrc/.
@@ -93,7 +93,7 @@ def child(files: list[str]) -> None:
         npar, nch, nb = L.aura_file_parent_rows(f), L.aura_file_child_rows(f), L.aura_file_num_blocks(f)
         outs = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
         keep = []
-        for i in range(sc.num_slots):  # every column as stored: int64 ticks, bytes, ids; preallocated once
+        for i in range(sc.num_slots):  # every column as stored (strings as ids), outputs allocated once
             sl = sc.slots[i]
             rows = max(npar if sl.axis == 0 else nch, 1)
             width = {C.AURA_KIND_BOOL: 1, C.AURA_KIND_STR: 4, C.AURA_KIND_BYTES16: 16}.get(sl.phys_kind, 8)
@@ -101,6 +101,7 @@ def child(files: list[str]) -> None:
             keep += [a, nl]
             outs[i].data = a.ctypes.data
             outs[i].nulls = nl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            outs[i].out_is_f64 = int(sl.phys_kind == C.AURA_KIND_FLOAT64)  # decimals as doubles, as read() does
         mask = C.AuraMaskC.of(range(sc.num_slots))
 
         def best(fn):
