@@ -170,6 +170,7 @@ jobs:
   sanitizers-arm64:
     name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }})
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -202,7 +203,7 @@ jobs:
           export AURA_SIMD_LIB="$AURA_LIB" AURA_PORTABLE_LIB="$RUNNER_TEMP/libaura_san_portable.so"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
           # --capture=sys: a sanitizer report (written to fd 2 just before the process exits) reaches the log
-          PYTHONPATH=python python -m pytest -q -x --capture=sys python/tests
+          PYTHONUNBUFFERED=1 PYTHONPATH=python python -m pytest -v -x --capture=sys --durations=25 python/tests
 
   wheels-arm64:
     name: Wheels (${{ matrix.os }}, ${{ matrix.arch }})
