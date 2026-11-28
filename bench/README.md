@@ -1,9 +1,27 @@
 # Benchmarks
 
-`compare.py` writes one table in every format, reads each file back and checks it against the source,
-then times writes and reads. The tables are built from public files described in
-[datasets.md](datasets.md) (download commands there). `bench/read_speed.py` is a separate read-speed
-benchmark and is not part of this harness.
+Every script here writes the same table in each format, reads each file back, and checks it against the
+source before anything is timed. They differ in the question they answer.
+
+| Script | Question | Data |
+| :--- | :--- | :--- |
+| `formats.py` | The numbers in the top-level README: size, full reads and 1% time-window reads against Parquet, Arrow IPC, CSV.gz and DBN, on one and three threads. It also regenerates the README's tables and chart. | the nine provider samples and the four public files |
+| `compare.py` | Per dataset, in more detail: write time, read time, one column, more codecs (Parquet snappy, Arrow IPC lz4), and whether each format round-trips exactly. | the four public files |
+| `read_speed.py` | The read path in depth: NumPy against Arrow output, one column, time windows, the C decode and scan alone, and A/B runs of two builds of the core. | the nine provider samples |
+| `ab.py` | Aura alone, between two builds of the core (write and read). | the four public files |
+
+`datasets.py` loads the public files and `dbn.py` holds the DBN record mapping used by `compare.py`.
+
+## Data
+
+- **Provider samples.** Nine one-day files from Tardis.dev, Crypto Lake and NYSE TAQ (trades, quotes,
+  book updates, 20- and 25-level book snapshots). `formats.py fetch --data DIR` downloads them, about
+  325 MB; their URLs are in `formats.py`. `read_speed.py` reads the same files (`--src`).
+- **Public files the project was not tuned on.** Binance trades and best bid/offer, Bybit 500-level book
+  updates and UCI household power. [datasets.md](datasets.md) has the download commands, checksums and
+  licenses. They live under `$AURA_BENCH_DATA` (default `/media/anton/shared/aura-datasets`).
+
+The files belong to their providers and are not in this repository.
 
 ## Setup
 
@@ -13,10 +31,53 @@ python3 -m venv .venv
 cargo build --release -j3          # optional: the Python package builds the C core itself on first use
 ```
 
-`python -I` keeps the downloaded data's directory off the import path; `compare.py` imports Aura from
-this checkout's `python/` (or from `--aura-src DIR`).
+The scripts import Aura from this checkout's `python/` (`compare.py` also takes `--aura-src DIR`). Run
+them with `python -I` when the data directory is not trusted, so it stays off the import path.
 
-## Run
+## Method common to all of them
+
+- **Pinning.** Pin the process with `taskset` to as many cores as threads. The machine the published
+  numbers come from is shared, and the libraries' defaults would use every core.
+- **Interleaving.** Formats are timed round robin within each run after an untimed warm-up, so slow
+  drift of the machine hits every format alike. The median over the runs is reported.
+- **Warm cache.** The page cache is warm for every read.
+- **Clocks.** `formats.py` and `read_speed.py` report process CPU time on one thread, which on a busy
+  machine is much steadier than wall time, and wall time on several threads, where CPU time would add
+  the threads up. Both keep the other clock in their JSON. `compare.py` and `ab.py` report wall time.
+- **Allocator.** `formats.py` re-execs itself with glibc's malloc and pyarrow's mimalloc pool set to
+  keep freed memory, so no reader pays for faulting in fresh pages on every run. `read_speed.py` sets
+  glibc's malloc the same way.
+
+## formats.py: the README's numbers
+
+```bash
+.venv/bin/python bench/formats.py fetch --data /data/aura-bench           # provider samples
+taskset -c 2,3,4 .venv/bin/python bench/formats.py run --data /data/aura-bench --out /data/aura-bench/out
+.venv/bin/python bench/formats.py table --readme README.md --svg docs/benchmark-size.svg
+```
+
+`run` measures every dataset, or only those named (`nyse_trades pub_l2 ...`), and merges the results
+into `bench/results.json`. Run one dataset per process if a single command must stay short.
+`table --readme` rewrites the text between the README's `BENCHMARKS` markers, including the summary
+lines, which are computed from the numbers. `--svg` rewrites both chart files.
+
+What `formats.py` measures:
+
+- **Writing.** Aura uses `aura.write(path, table)` with no options, or `aura.write_book` for book
+  updates. Parquet zstd is written at pyarrow's default level and at level 19, with row groups of
+  1,048,576 rows. Arrow IPC is written with zstd and uncompressed, and CSV with gzip level 6.
+- **Full read.** The whole file into an Arrow table.
+- **1% time-window read.** The rows between the 49.5th and 50.5th percentile of the file's time column,
+  all columns, into an Arrow table. Aura uses `start=` / `end=`; Parquet uses `filters=`, which skips row
+  groups by their statistics. Both row counts are checked.
+- **Threads.** One thread, then `--threads` (default 3): Aura `threads=N`, pyarrow `use_threads=True`
+  with N CPU and I/O threads.
+- **DBN.** The trades and quotes samples are converted to `TradeMsg` / `MBP1Msg` records. The `.dbn.zst`
+  is written by databento-dbn's own encoder and checked with its decoder. The same record fields are
+  then written with Aura and Parquet, so all four files hold identical information. A DBN read is the
+  decompressed bytes viewed as a NumPy record array.
+
+## compare.py: the public files in detail
 
 ```bash
 # one dataset, single-threaded, pinned to one core, five timed runs (median reported)
@@ -30,7 +91,7 @@ this checkout's `python/` (or from `--aura-src DIR`).
 Datasets: `trades`, `quotes`, `l2`, `power`. Files are written to `--work` (default
 `$AURA_BENCH_DATA/_work`, which should not be the RAM-backed `/tmp`) and deleted afterwards.
 
-## What is measured
+### What compare.py measures
 
 | Format | How it is written | How it is read |
 | :--- | :--- | :--- |
@@ -57,7 +118,22 @@ Datasets: `trades`, `quotes`, `l2`, `power`. Files are written to `--work` (defa
 The DBN rows hold the columns DBN can represent. For `trades` that is fewer columns than the table, so
 Aura and Parquet are also written with exactly those columns, labelled "(DBN fields)".
 
-## Comparing two builds of Aura
+## read_speed.py: the read path in depth
+
+```bash
+.venv/bin/python bench/read_speed.py prepare                  # every format of every sample, once
+taskset -c 3 .venv/bin/python bench/read_speed.py run --threads 1
+taskset -c 3,5,7 .venv/bin/python bench/read_speed.py run --threads 3
+taskset -c 3 .venv/bin/python bench/read_speed.py core --lib A.so --lib B.so    # A/B of two C cores
+taskset -c 3 .venv/bin/python bench/read_speed.py columns --lib A.so            # C decode time per column
+```
+
+Measures: `full_np` (the whole file to NumPy), `full_arrow` (to a `pyarrow.Table`), `col` (one price
+column), `range` (a 1% time window, all columns, to NumPy), and for Aura alone `c_decode` and `c_scan`
+(the C core with no Python work). The prepared files go to `--data` (default `build/bench-data`, which git
+ignores).
+
+## ab.py: comparing two builds of Aura
 
 `ab.py` times Aura alone between builds of the core, which is how the before/after numbers in commit
 messages were measured: one process per build and round, builds in alternating order, medians over the

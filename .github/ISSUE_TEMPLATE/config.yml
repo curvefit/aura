@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: File format specification
+    url: https://github.com/curvefit/aura/blob/main/docs/SPEC.md
+    about: The bytes of an .aura file, precise enough to write an independent reader.
