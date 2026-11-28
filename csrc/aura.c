@@ -3280,27 +3280,30 @@ static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, in
         const uint64_t c[4] = {(uint64_t)seed + step, (uint64_t)seed + 2 * step, (uint64_t)seed + 3 * step,
                                (uint64_t)seed + 4 * step};
         uint64x2_t c0 = vld1q_u64(c), c1 = vld1q_u64(c + 2), st4 = vdupq_n_u64(4 * step);
+        uint64_t *u = (uint64_t *)x;
         int64_t i = 1;
         for (; i + 4 <= n; i += 4) {
-            vst1q_s64(x + i, vreinterpretq_s64_u64(c0));
-            vst1q_s64(x + i + 2, vreinterpretq_s64_u64(c1));
+            vst1q_u64(u + i, c0);
+            vst1q_u64(u + i + 2, c1);
             c0 = vaddq_u64(c0, st4);
             c1 = vaddq_u64(c1, st4);
         }
         for (; i < n; i++) x[i] = wadd(x[i - 1], (int64_t)step);
         return;
     }
-    const int64x2_t z = vdupq_n_s64(0);
-    int64x2_t acc = vdupq_n_s64(seed);
+    /* unsigned lanes: the sums wrap, and GCC's vaddq_s64 is a signed (overflow is undefined) vector add */
+    const uint64x2_t z = vdupq_n_u64(0);
+    uint64x2_t acc = vdupq_n_u64((uint64_t)seed);
+    uint64_t *u = (uint64_t *)x;
     int64_t i = 1;
     for (; i + 4 <= n; i += 4) {
-        int64x2_t a = vld1q_s64(x + i), b = vld1q_s64(x + i + 2);
-        a = vaddq_s64(a, vextq_s64(z, a, 1));    /* x0, x0 + x1 */
-        b = vaddq_s64(b, vextq_s64(z, b, 1));    /* x2, x2 + x3 */
-        b = vaddq_s64(b, vdupq_laneq_s64(a, 1)); /* x0 + x1 + x2, x0 + ... + x3 */
-        vst1q_s64(x + i, vaddq_s64(a, acc));
-        vst1q_s64(x + i + 2, vaddq_s64(b, acc));
-        acc = vaddq_s64(acc, vdupq_laneq_s64(b, 1));
+        uint64x2_t a = vld1q_u64(u + i), b = vld1q_u64(u + i + 2);
+        a = vaddq_u64(a, vextq_u64(z, a, 1));    /* x0, x0 + x1 */
+        b = vaddq_u64(b, vextq_u64(z, b, 1));    /* x2, x2 + x3 */
+        b = vaddq_u64(b, vdupq_laneq_u64(a, 1)); /* x0 + x1 + x2, x0 + ... + x3 */
+        vst1q_u64(u + i, vaddq_u64(a, acc));
+        vst1q_u64(u + i + 2, vaddq_u64(b, acc));
+        acc = vaddq_u64(acc, vdupq_laneq_u64(b, 1));
     }
     int64_t last = x[i - 1];
     for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
