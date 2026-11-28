@@ -1296,30 +1296,6 @@ static inline uint16_t cde_class(int64_t x, int is_unsigned, int use_dec, uint64
     return (uint16_t)(bl | (sgn << 7) | (mant << 8) | (e << 10));
 }
 
-static inline int cde_unclass(uint16_t cls, uint64_t raw_bits, uint64_t g, int is_unsigned, int64_t *out_val) {
-    int bl   = cls & 0x7F;
-    int sgn  = (cls >> 7) & 1;
-    int mant = (cls >> 8) & 3;
-    int e    = (cls >> 10) & 0x1F;
-    if (bl > 64 || e > 18 || (is_unsigned && sgn)) return -1;
-    uint64_t u;
-    if (bl == 0) u = 0;
-    else if (bl == 1) u = 1;
-    else if (bl == 2) u = 2ULL | (uint64_t)mant;
-    else {
-        int nb = bl - 3;
-        u = ((4ULL | (uint64_t)mant) << nb) | raw_bits;
-    }
-    unsigned __int128 prod = (unsigned __int128)u * (unsigned __int128)P10U[e] * (unsigned __int128)g;
-    if (is_unsigned) {
-        *out_val = (int64_t)(uint64_t)prod;
-    } else {
-        uint64_t mag = (uint64_t)prod;
-        *out_val = sgn ? (int64_t)(0ULL - mag) : (int64_t)mag;
-    }
-    return 0;
-}
-
 typedef struct {
     int64_t  x;
     uint32_t cnt;
@@ -2150,6 +2126,158 @@ static inline uint64_t rb_bits_safe(const uint8_t *rb, uint64_t raw_len, const u
     return rb_bits(tail_rb, bpos - (tail_off << 3), nb);
 }
 
+/* L_CDE item reconstruction (6.3). Every symbol s >= nsp outside the copy range is
+       item = (base[s] | the next nb[s] bits of the escape stream) * mul[s]   (mod 2^64)
+   a dictionary entry being (dict_value * g, 0 bits, 1), an escape class its leading bits (0, 1, 2 | mant or
+   (4 | mant) << nb), its nb = bl - 3 raw bits and 10^e * g (negated for a negative class): the low 64 bits of
+   u * 10^e * g are those of u times the low 64 bits of 10^e * g. A special code s < nsp is (0, 0 bits, 0)
+   with spc[s] = s + 1. Copies (nsp <= s < S_pre) repeat item i - d. In a CODER_SHUF32 lane the hot symbol H
+   stands for H plus the next cold symbol, merged here rather than in a pass of its own. */
+typedef struct {
+    uint64_t base, mul;
+    uint8_t  nb, spc;
+} CdeSym;
+
+typedef struct {
+    const CdeSym   *t;
+    const uint8_t  *rb;        /* escape bit stream, raw_len bytes */
+    uint64_t        raw_len;
+    int64_t         fast_lim;  /* bpos <= fast_lim: the 8 bytes at rb + bpos / 8 lie in the stream; -1 if no class
+                                  fits one load (more than 56 bits) or the stream is shorter than 8 bytes */
+    const uint8_t  *tail_rb;
+    const uint16_t *csym;      /* cold symbols, readable (zero) up to IL_W entries past ncold */
+    int64_t         ncold;
+    int             hot;       /* H, or -1 */
+    int             nsp, ncopy, K;
+} CdeRun;
+
+static const uint16_t g_zero_csym[IL_W] = {0};
+
+/* Position in a lane: escape bits and cold symbols read so far. Loops keep it in a local variable. */
+typedef struct {
+    int64_t bpos, ci;
+    int     err;
+} CdeCur;
+
+static inline uint64_t cde_bits(const CdeRun *R, CdeCur *c, unsigned nb) {
+    uint64_t bits;
+    if (__builtin_expect(c->bpos <= R->fast_lim, 1)) {
+        uint64_t w;
+        memcpy(&w, R->rb + (c->bpos >> 3), 8);
+        w >>= (c->bpos & 7);
+#if defined(__BMI2__)
+        bits = _bzhi_u64(w, nb);
+#else
+        bits = w & ((1ULL << nb) - 1ULL);
+#endif
+    } else {
+        bits = nb ? rb_bits_safe(R->rb, R->raw_len, R->tail_rb, c->bpos, (int)nb) : 0;
+    }
+    c->bpos += nb;
+    return bits;
+}
+
+/* Item i of symbol s as it appears in the hot (or only) stream. Callers check c->ci <= R->ncold at least every
+   16 items, which keeps the unconditional csym[ci] read inside the padded cold buffer. */
+static inline void cde_item(const CdeRun *R, CdeCur *c, int64_t *restrict vals, uint8_t *restrict spec, int64_t i,
+                            int s) {
+    int h = (s == R->hot);
+    s += h ? (int)R->csym[c->ci] : 0;
+    c->ci += h;
+    unsigned cp = (unsigned)(s - R->nsp);
+    if (__builtin_expect(cp < (unsigned)R->ncopy, 0)) {
+        int64_t d = (int64_t)cp + 1;
+        if (d > i) { c->err = 1; vals[i] = 0; }
+        else vals[i] = vals[i - d];
+        if (spec) spec[i] = 0;
+        return;
+    }
+    const CdeSym *e = &R->t[s];
+    uint64_t bits = cde_bits(R, c, e->nb);
+    vals[i] = (int64_t)((e->base | bits) * e->mul);
+    if (spec) spec[i] = e->spc;
+}
+
+/* Portable reconstruction of items [i, n) */
+static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                               uint8_t *restrict spec, int64_t i, int64_t n) {
+    CdeCur c = *cur;
+    while (i < n && !c.err) {
+        if (c.ci > R->ncold) { c.err = 1; break; }
+        int64_t end = (n - i > 16) ? i + 16 : n;
+        for (; i < end; i++) cde_item(R, &c, vals, spec, i, sym[i]);
+    }
+    *cur = c;
+}
+
+#ifdef AURA_HAS_AVX2
+/* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
+   (or 8) items whose symbols are all among the first dictionary entries is looked up in registers (VPSHUFB
+   over 16 entries that fit int16, else VPERMD over 8 that fit int32); any other group goes item by item.
+   Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                                uint8_t *restrict spec, int64_t n, const int64_t *dict) {
+    int lim = R->K < 16 ? R->K : 16;
+    if (R->hot >= 0 && R->hot < lim) lim = R->hot;
+    if (lim <= 0) return 0;
+    int fits16 = 1, lim8 = lim < 8 ? lim : 8, fits32 = 1;
+    for (int j = 0; j < lim; j++) {
+        if (dict[j] < -32768 || dict[j] > 32767) fits16 = 0;
+        if (j < lim8 && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) fits32 = 0;
+    }
+    int64_t i = 0;
+    CdeCur c = *cur;
+    if (fits16) {
+        uint8_t dlo[16] = {0}, dhi[16] = {0};
+        for (int j = 0; j < lim; j++) {
+            uint16_t dv = (uint16_t)(int16_t)dict[j];
+            dlo[j] = (uint8_t)dv;
+            dhi[j] = (uint8_t)(dv >> 8);
+        }
+        const __m256i lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dlo));
+        const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dhi));
+        const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
+        const __m256i m_even = _mm256_set1_epi16(0x0080);
+        const __m256i max_d  = _mm256_set1_epi16((short)(lim - 1));
+        for (; i + 16 <= n; i += 16) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, max_d)) == 0, 1)) {
+                __m256i ilo = _mm256_or_si256(sv, m_odd);
+                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
+                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
+                __m128i lo8 = _mm256_castsi256_si128(d16);
+                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
+                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+            } else {
+                for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    } else if (fits32) {
+        int32_t d32[8] = {0};
+        for (int j = 0; j < lim8; j++) d32[j] = (int32_t)dict[j];
+        const __m256i lut32  = _mm256_loadu_si256((const __m256i *)d32);
+        const __m128i max_d8 = _mm_set1_epi16((short)(lim8 - 1));
+        for (; i + 8 <= n; i += 8) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m128i sv8 = _mm_loadu_si128((const __m128i *)(sym + i));
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi16(sv8, max_d8)) == 0, 1)) {
+                __m256i d32v = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(sv8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 0), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32v)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32v, 1)));
+            } else {
+                for (int j = 0; j < 8; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
 /* Decode length-prefixed integer/special lane into vals[0..n) and optional spec[0..n).
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
@@ -2330,32 +2458,45 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     uint64_t K = br_uv(&r);
     if (r.err || g == 0 || g > (uint64_t)INT64_MAX || K > 256) return -1;
     int64_t dict[256];
-    int top16_fits_i16 = 1, top8_fits_i32 = 1;
     for (uint64_t j = 0; j < K; j++) {
         int64_t dx = is_unsigned ? (int64_t)br_uv(&r) : br_sv(&r);
         dict[j] = (int64_t)((uint64_t)dx * g);
-        if (j < 16 && (dict[j] < -32768 || dict[j] > 32767)) top16_fits_i16 = 0;
-        if (j < 8  && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) top8_fits_i32 = 0;
     }
-    (void)top16_fits_i16;
-    (void)top8_fits_i32;
     uint64_t E = br_uv(&r);
     if (r.err || E > 512) return -1;
-    uint16_t clist[520];
-    uint8_t  c_nbits[520];
-    for (uint64_t e = 0; e < E; e++) {
-        if (r.end - r.p < 2) return -1;
-        clist[e] = rd16le(r.p);
-        r.p += 2;
-        int bl = clist[e] & 0x7F;
-        if (bl > 64) return -1;
-        c_nbits[e] = (uint8_t)(bl >= 3 ? bl - 3 : 0);
-    }
 
     int C_nsym = has_copy ? CDE_COPY : 0;
     int S_pre  = nsp + C_nsym;
     int S_tot  = S_pre + (int)K + (int)E;
     if (S_tot < 1 || S_tot > CDE_SMAX) return -1;
+
+    /* Symbol table (see CdeSym). An invalid escape class fails the lane whether or not an item uses it. */
+    CdeSym tab[CDE_SMAX];
+    int wide_bits = 0;
+    for (int s = 0; s < S_pre; s++) {
+        tab[s].base = 0; tab[s].mul = 0; tab[s].nb = 0;
+        tab[s].spc = (uint8_t)(s < nsp ? s + 1 : 0);
+    }
+    for (uint64_t j = 0; j < K; j++) {
+        CdeSym *t = &tab[S_pre + (int)j];
+        t->base = (uint64_t)dict[j]; t->mul = 1; t->nb = 0; t->spc = 0;
+    }
+    for (uint64_t e = 0; e < E; e++) {
+        if (r.end - r.p < 2) return -1;
+        uint16_t cls = rd16le(r.p);
+        r.p += 2;
+        int bl = cls & 0x7F, sgn = (cls >> 7) & 1, mant = (cls >> 8) & 3, de = (cls >> 10) & 0x1F;
+        if (bl > 64 || de > 18 || (is_unsigned && sgn)) return -1;
+        int nb = bl >= 3 ? bl - 3 : 0;
+        uint64_t m = P10U[de] * g;
+        CdeSym *t = &tab[S_pre + (int)K + (int)e];
+        t->base = bl == 0 ? 0ULL : bl == 1 ? 1ULL : bl == 2 ? (2ULL | (uint64_t)mant)
+                : ((4ULL | (uint64_t)mant) << nb);
+        t->mul = (!is_unsigned && sgn) ? 0ULL - m : m;
+        t->nb = (uint8_t)nb;
+        t->spc = 0;
+        if (nb > 56) wide_bits = 1;
+    }
 
     uint8_t coder = br_u8(&r);
     if (r.err) return -1;
@@ -2367,41 +2508,34 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     if (!sym) return -1;
     if (sym != sym_scratch) own_sym = 1;
 
+    /* Symbols; with CODER_SHUF32 the hot stream (H = cold) and the cold stream, merged by cde_item */
     int nc_eff = (ext && nctx > 1) ? nctx : 1;
     int sym_rc = -1;
+    int hot = -1;
+    uint64_t ncold = 0;
+    uint16_t *csym = NULL;
+    int own_csym = 0;
     if (coder == CODER_SHUF32) {
         int H_hot = br_u8(&r);
-        if (!r.err && H_hot >= 1 && H_hot <= 15 && H_hot < S_tot) {
-            if (dec_rans_il32(&r, sym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff) == 0) {
-                uint64_t ncold = br_uv(&r);
-                if (!r.err && ncold <= (uint64_t)n) {
-                    if (ncold == 0) {
-                        sym_rc = 0;
-                    } else {
-                        uint8_t ccoder = br_u8(&r);
-                        int S_cold = S_tot - H_hot;
-                        int own_csym = 0;
-                        uint16_t *csym = (csym_scratch && csym_cap >= (int64_t)ncold + IL_W)
-                            ? csym_scratch
-                            : (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(ncold + IL_W));
-                        if (csym) {
-                            if (csym != csym_scratch) own_csym = 1;
-                            int crc = -1;
-                            if (ccoder == 3 && S_cold == 1) { memset(csym, 0, sizeof(uint16_t) * (size_t)ncold); crc = 0; }
-                            else if (ccoder == CODER_IL32) crc = dec_rans_il32(&r, csym, (int64_t)ncold, S_cold, NULL, 1);
-                            else if (ccoder == CODER_STATIC) crc = dec_rans_static(&r, csym, (int64_t)ncold, S_cold);
-                            if (crc == 0) {
-                                uint64_t ci = 0;
-                                for (int64_t i = 0; i < n; i++) {
-                                    if (sym[i] == (uint16_t)H_hot) {
-                                        if (ci >= ncold) { crc = -1; break; }
-                                        sym[i] = (uint16_t)(H_hot + csym[ci++]);
-                                    }
-                                }
-                                if (crc == 0 && ci == ncold) sym_rc = 0;
-                            }
-                            if (own_csym) free(csym);
-                        }
+        if (!r.err && H_hot >= 1 && H_hot <= 15 && H_hot < S_tot &&
+            dec_rans_il32(&r, sym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff) == 0) {
+            hot = H_hot;
+            ncold = br_uv(&r);
+            if (!r.err && ncold <= (uint64_t)n) {
+                if (ncold == 0) {
+                    sym_rc = 0;
+                } else {
+                    uint8_t ccoder = br_u8(&r);
+                    int S_cold = S_tot - H_hot;
+                    csym = (csym_scratch && csym_cap >= (int64_t)ncold + IL_W)
+                        ? csym_scratch
+                        : (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(ncold + IL_W));
+                    if (csym) {
+                        if (csym != csym_scratch) own_csym = 1;
+                        if (ccoder == 3 && S_cold == 1) { memset(csym, 0, sizeof(uint16_t) * (size_t)ncold); sym_rc = 0; }
+                        else if (ccoder == CODER_IL32) sym_rc = dec_rans_il32(&r, csym, (int64_t)ncold, S_cold, NULL, 1);
+                        else if (ccoder == CODER_STATIC) sym_rc = dec_rans_static(&r, csym, (int64_t)ncold, S_cold);
+                        if (sym_rc == 0) memset(csym + ncold, 0, sizeof(uint16_t) * IL_W);
                     }
                 }
             }
@@ -2415,130 +2549,49 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
         sym_rc = dec_rans_static(&r, sym, n, S_tot);
     }
 
-    if (sym_rc < 0) { if (own_sym) free(sym); return -1; }
-
-    uint64_t raw_len = br_uv(&r);
-    if (r.err || raw_len != (uint64_t)(r.end - r.p)) { if (own_sym) free(sym); return -1; }
+    uint64_t raw_len = 0;
+    if (sym_rc == 0) {
+        raw_len = br_uv(&r);
+        if (r.err || raw_len != (uint64_t)(r.end - r.p)) sym_rc = -1;
+    }
+    if (sym_rc < 0) {
+        if (own_sym) free(sym);
+        if (own_csym) free(csym);
+        return -1;
+    }
 
     uint8_t tail_rb[64] = {0};
-    const uint8_t *rb = r.p;
     if (raw_len > 0) {
         size_t tcopy = raw_len > 40 ? 40 : (size_t)raw_len;
         memcpy(tail_rb, r.p + (raw_len - tcopy), tcopy);
     }
-
-    int64_t bpos = 0;
+    CdeRun R = {
+        .t        = tab,
+        .rb       = r.p,
+        .raw_len  = raw_len,
+        .fast_lim = (raw_len >= 8 && !wide_bits) ? (int64_t)(raw_len - 8) * 8 : -1,
+        .tail_rb  = tail_rb,
+        .csym     = csym ? csym : g_zero_csym,
+        .ncold    = (int64_t)ncold,
+        .hot      = hot,
+        .nsp      = nsp,
+        .ncopy    = C_nsym,
+        .K        = (int)K
+    };
+    CdeCur cur = {0, 0, 0};
+    /* Without specials a caller's spec buffer was cleared above and every item leaves it 0 */
+    uint8_t *rspec = has_spec ? spec : NULL;
     int64_t i = 0;
-
 #ifdef AURA_HAS_AVX2
-    /* 16-wide AVX2 VPSHUFB dictionary resolution whenever top min(K, 16) frequency-sorted entries fit int16,
-       or 8-wide AVX2 VPERMD whenever top min(K, 8) entries fit int32 — works even when K == 128 and E > 0! */
-    int fast16 = (int)(K < 16 ? K : 16);
-    int fast8  = (int)(K < 8 ? K : 8);
-    if (S_pre == 0 && fast16 > 0 && top16_fits_i16) {
-        uint8_t dlo[16] = {0}, dhi[16] = {0};
-        for (int j = 0; j < fast16 && j < 16; j++) {
-            uint16_t dv = (uint16_t)(int16_t)dict[j];
-            dlo[j] = (uint8_t)dv;
-            dhi[j] = (uint8_t)(dv >> 8);
-        }
-        const __m256i lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dlo));
-        const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dhi));
-        const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
-        const __m256i m_even = _mm256_set1_epi16(0x0080);
-        const __m256i max_d  = _mm256_set1_epi16((short)(fast16 - 1));
-
-        for (; i + 16 <= n; i += 16) {
-            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, max_d)) == 0, 1)) {
-                __m256i ilo = _mm256_or_si256(sv, m_odd);
-                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
-                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
-                __m128i lo8 = _mm256_castsi256_si128(d16);
-                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
-                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
-                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
-                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
-                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
-            } else {
-                for (int j = 0; j < 16; j++) {
-                    int s = sym[i + j];
-                    if (s < (int)K) vals[i + j] = dict[s];
-                    else {
-                        int e = s - (int)K;
-                        if (e >= (int)E) { if (own_sym) free(sym); return -1; }
-                        int nb = c_nbits[e];
-                        uint64_t bits = nb ? rb_bits_safe(rb, raw_len, tail_rb, bpos, nb) : 0;
-                        bpos += nb;
-                        if (cde_unclass(clist[e], bits, g, is_unsigned, &vals[i + j]) < 0) {
-                            if (own_sym) free(sym);
-                            return -1;
-                        }
-                    }
-                }
-            }
-        }
-    } else if (S_pre == 0 && fast8 > 0 && top8_fits_i32) {
-        int32_t d32_arr[8] = {0};
-        for (int j = 0; j < fast8 && j < 8; j++) d32_arr[j] = (int32_t)dict[j];
-        const __m256i lut32  = _mm256_loadu_si256((const __m256i *)d32_arr);
-        const __m128i max_d8 = _mm_set1_epi16((short)(fast8 - 1));
-        for (; i + 8 <= n; i += 8) {
-            __m128i sv8 = _mm_loadu_si128((const __m128i *)(sym + i));
-            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi16(sv8, max_d8)) == 0, 1)) {
-                __m256i d32 = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(sv8));
-                _mm256_storeu_si256((__m256i *)(vals + i + 0), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32)));
-                _mm256_storeu_si256((__m256i *)(vals + i + 4), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32, 1)));
-            } else {
-                for (int j = 0; j < 8; j++) {
-                    int s = sym[i + j];
-                    if (s < (int)K) vals[i + j] = dict[s];
-                    else {
-                        int e = s - (int)K;
-                        if (e >= (int)E) { if (own_sym) free(sym); return -1; }
-                        int nb = c_nbits[e];
-                        uint64_t bits = nb ? rb_bits_safe(rb, raw_len, tail_rb, bpos, nb) : 0;
-                        bpos += nb;
-                        if (cde_unclass(clist[e], bits, g, is_unsigned, &vals[i + j]) < 0) {
-                            if (own_sym) free(sym);
-                            return -1;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    if (!nsp && !C_nsym) i = cde_resolve_avx2(&R, &cur, sym, vals, rspec, n, dict);
+    if (i < 0) cur.err = 1;
 #endif
-
-    for (; i < n; i++) {
-        int s = sym[i];
-        if (s < nsp) {
-            spec[i] = (uint8_t)(s + 1);
-            vals[i] = 0;
-        } else if (s < S_pre) {
-            int d = s - nsp + 1;
-            if (d > i) { if (own_sym) free(sym); return -1; }
-            if (spec) spec[i] = 0;
-            vals[i] = vals[i - d];
-        } else if (s < S_pre + (int)K) {
-            if (spec) spec[i] = 0;
-            vals[i] = dict[s - S_pre];
-        } else {
-            int e = s - S_pre - (int)K;
-            if (e >= (int)E) { if (own_sym) free(sym); return -1; }
-            if (spec) spec[i] = 0;
-            int nb = c_nbits[e];
-            uint64_t bits = nb ? rb_bits_safe(rb, raw_len, tail_rb, bpos, nb) : 0;
-            bpos += nb;
-            if (cde_unclass(clist[e], bits, g, is_unsigned, &vals[i]) < 0) {
-                if (own_sym) free(sym);
-                return -1;
-            }
-        }
-    }
+    if (!cur.err) cde_resolve_scalar(&R, &cur, sym, vals, rspec, i, n);
 
     if (own_sym) free(sym);
-    return (((bpos + 7) >> 3) == (int64_t)raw_len) ? 0 : -1;
+    if (own_csym) free(csym);
+    if (cur.err || cur.ci != R.ncold) return -1;
+    return (((cur.bpos + 7) >> 3) == (int64_t)raw_len) ? 0 : -1;
 }
 
 static int dec_lane_int(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,

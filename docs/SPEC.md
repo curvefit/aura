@@ -739,7 +739,8 @@ To decode an escape, read `nb = max(bl - 3, 0)` bits `raw` from the escape bit s
 and form `u`: 0 if `bl == 0`; 1 if `bl == 1`; `2 | mant` if `bl == 2`; `((4 | mant) << nb) | raw` if
 `bl >= 3`. The magnitude is `m = (u * 10^e * g) mod 2^64`. The value is `m` reinterpreted as `int64` when
 `CF_UNSIGNED` is set, otherwise `m` or `-m` (wrapping) by the sign bit. A class with `bl > 64`, `e > 18`,
-or a sign bit under `CF_UNSIGNED` is invalid. After all items, `ceil(bits_read / 8)` must equal `raw_len`.
+or a sign bit under `CF_UNSIGNED` is invalid, and a lane that lists one is corrupt whether or not an item
+uses it. After all items, `ceil(bits_read / 8)` must equal `raw_len`.
 
 Writer side (for reference): `g` is the GCD of the absolute normal values (1 if any is `INT64_MIN` or
 there are none); dictionary values and escapes code `x / g`. Dictionary entries are ordered by descending
