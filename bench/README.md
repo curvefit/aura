@@ -56,3 +56,16 @@ Datasets: `trades`, `quotes`, `l2`, `power`. Files are written to `--work` (defa
 
 The DBN rows hold the columns DBN can represent. For `trades` that is fewer columns than the table, so
 Aura and Parquet are also written with exactly those columns, labelled "(DBN fields)".
+
+## Comparing two builds of Aura
+
+`ab.py` times Aura alone between builds of the core, which is how the before/after numbers in commit
+messages were measured: one process per build and round, builds in alternating order, medians over the
+rounds.
+
+```bash
+gcc -O3 -std=c11 -fPIC -shared -mavx2 -mbmi2 -mpopcnt -mpclmul -Icsrc csrc/aura.c -o /tmp/new.so -lpthread -lm
+.venv/bin/python -I bench/ab.py --lib base=/tmp/base.so --lib new=/tmp/new.so --dataset power --cpus 4 --rounds 7 --reps 2
+.venv/bin/python -I bench/ab.py --lib base=/tmp/base.so --lib new=/tmp/new.so --dataset l2 --book --cpus 4
+```
+
