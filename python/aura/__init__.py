@@ -3227,7 +3227,7 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
     return pa.array(arr, mask=mask)
 
 
-def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> Any:
+def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool, f: _File | None = None) -> Any:
     sm = meta["side_meta"]
     lg = sm["type"]
     b = T.base_type(lg)
@@ -3243,11 +3243,18 @@ def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> A
         words = np.array([sm["bid"], sm["ask"]], dtype=object)
     if as_arrow:
         d = pa.array([sm["bid"], sm["ask"]], type=pa.string())
-        out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
         target = T.arrow_type(lg)
+        if not pa.types.is_dictionary(target) and f is not None and hasattr(f.lib, "aura_dict_text_mt"):
+            # the two words written row by row by the core (in threads), not a dictionary cast
+            raw = [str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")]
+            offs = np.array([0, len(raw[0]), len(raw[0]) + len(raw[1])], np.int64)
+            data = np.frombuffer(raw[0] + raw[1] or b"\0", np.uint8)
+            out = _dict_text(f.lib, offs, data, is_ask.astype(np.int32), None, None, False, f.threads)
+            return _cast_outer(out.cast(target) if out.type != target else out, sm.get("outer"))
+        out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
         out = out.cast(target) if pa.types.is_dictionary(target) else out.cast(pa.string()).cast(target)
         return _cast_outer(out, sm.get("outer"))
-    return words[is_ask.astype(np.int64)]
+    return words.take(is_ask.view(np.uint8) if is_ask.dtype == np.bool_ else is_ask.astype(np.intp))
 
 
 def _unpack_where_values(name: str, raw: Any) -> tuple[bool, list[Any]]:
@@ -4224,7 +4231,7 @@ def read(
             if nm == side_name:
                 assert is_ask_cached is not None
                 ia = is_ask_cached[flat_cm] if flat_cm is not None else is_ask_cached
-                result[nm] = _rebuild_side(f.book, ia, as_arrow)  # type: ignore[arg-type]
+                result[nm] = _rebuild_side(f.book, ia, as_arrow, f)  # type: ignore[arg-type]
                 continue
             i = name_to_idx[nm]
             sl = f.sc.slots[i]
