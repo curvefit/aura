@@ -4301,8 +4301,9 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
                              int64_t *const *sample, int64_t *const *group_counts, int snap_slot,
                              const uint8_t *is_flag, const uint8_t *is_key,
                              const AuraMask slot_deps[AURA_MAX_SLOTS],
-                             HistHT *ht, int64_t *r, uint8_t *ctx) {
+                             HistHT *ht, int64_t *r, uint8_t *ctx, int64_t *out_bytes) {
     AuraSlot *sl = &s->slots[i];
+    if (out_bytes) *out_bytes = INT64_MAX; /* lane bytes of the choice on the sample, contexts included */
     int64_t n = (sl->axis == 0) ? mp : mc;
     int64_t win_len = (sl->axis == 0) ? win_p : 0;
     const int64_t *x = sample[i];
@@ -4496,6 +4497,7 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
         sl->ref_b = best.b;
         sl->pred_param = best.op == AURA_OP_FLOAT_EXPR ? best.e : 0;
         rc = AURA_OK;
+        if (out_bytes) *out_bytes = best.bytes;
         if (sl->ctx_mode != AURA_CTX_AUTO) goto done;
 
         /* Contexts for the winner: every mode against every earlier column on the axis, ranked by the
@@ -4549,6 +4551,7 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
             double eff = (double)bb + plan_work_bits(s, best.op, best.a, nd, nctx, is_bool, m) / 8.0;
             if (eff < best_ctx_eff * 0.99) {
                 best_ctx_eff = eff;
+                if (out_bytes) *out_bytes = bb;
                 best_cm = cc[k].op;
                 best_cs = cc[k].a;
             }
@@ -4561,6 +4564,65 @@ static int plan_slot_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, 
 done:
     free(c); free(spc); free(tmp); free(cc);
     return rc;
+}
+
+/* ---- Further level columns of an order book --------------------------------------------------------
+   A level column planned after the book's price (LADDER) and quantity (STATE) - a second quantity, an order
+   count - can have structure that plan_slot_unified does not look for, a property of the data, not of the
+   column's name: it is 0 wherever the book quantity is 0 (a removed level), so only the other rows need
+   storing (OMIT_WHEN_ZERO), as they are or as their difference from the book quantity, whichever sign it
+   has. Each candidate is priced with the real lane coder on the sample against the generic plan, and replaces
+   it only when at least 1% cheaper, as everywhere in the planner, whatever the column is called. */
+
+static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int64_t mp,
+                            int64_t mc, int64_t *const *sample, int64_t *const *group_counts, int snap_slot,
+                            const uint8_t *is_flag, const uint8_t *is_key, const AuraMask slot_deps[AURA_MAX_SLOTS],
+                            HistHT *ht, int64_t *r, uint8_t *ctx) {
+    AuraSlot *sl = &s->slots[i];
+    const AuraSlot orig = *sl;
+    int64_t gen_bytes = INT64_MAX;
+    int rc = plan_slot_unified(s, i, mp, mc, 0, sample, group_counts, snap_slot, is_flag, is_key, slot_deps, ht,
+                               r, ctx, &gen_bytes);
+    if (rc != AURA_OK || orig.ctx_mode != AURA_CTX_AUTO || mc < 4) return rc;
+    int64_t n = mc;
+    const int64_t *x = sample[i], *pq = sample[prim];
+    int64_t *items = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    int64_t *rd = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    uint8_t *spc = (uint8_t *)malloc((size_t)n);
+    if (!items || !rd || !spc) { free(items); free(rd); free(spc); return AURA_ERR_NOMEM; }
+    /* Candidates are compared on the bytes the lane coder spends on the sample: none of them adds decode work
+       to the reads of other columns. */
+    double best = gen_bytes == INT64_MAX ? INFINITY : (double)gen_bytes;
+    int omit_ok = 1, shift_ok = 1, choice = 0;
+    int64_t nz = 0;
+    for (int64_t k = 0; k < n; k++) {
+        if (pq[k] == 0) { if (x[k] != 0) omit_ok = 0; }
+        else { nz++; if (x[k] < 1) shift_ok = 0; }
+    }
+    if (omit_ok && nz > 0 && nz < n) {
+        for (int pass = 0; pass < 2; pass++) { /* 0: the values (minus one when all >= 1), 1: minus the quantity */
+            if (pass == 1) plan_residuals(s, i, AURA_OP_DIFF, (uint8_t)prim, 0xFF, 0, sample, n, 0, rd, spc);
+            int64_t m = 0;
+            for (int64_t k = 0; k < n; k++)
+                if (pq[k] != 0) items[m++] = pass ? rd[k] : (shift_ok ? x[k] - 1 : x[k]);
+            int64_t bytes = plan_lane_bytes(items, NULL, 0, m, NULL, 1, s->profile);
+            if (bytes != INT64_MAX && (double)bytes < best * 0.99) { best = (double)bytes; choice = 1 + pass; }
+        }
+    }
+    if (choice) {
+        *sl = orig;
+        sl->ref_b = 0xFF;
+        sl->ctx_slot = 0xFF;
+        sl->pred_param = 0;
+        sl->pred_op = choice == 2 ? AURA_OP_DIFF : AURA_OP_RAW;
+        sl->ref_a = choice == 2 ? (uint8_t)prim : 0xFF;
+        sl->ctx_mode = AURA_CTX_NONE;
+        sl->slot_flags |= AURA_SF_OMIT_WHEN_ZERO;
+        if (choice == 1 && shift_ok) sl->slot_flags |= AURA_SF_SHIFT_M1;
+        sl->cond_slot = (uint8_t)prim;
+    }
+    free(items); free(rd); free(spc);
+    return AURA_OK;
 }
 
 int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
@@ -4657,17 +4719,15 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
             continue;
         }
 
-        const int64_t *x = sample[i];
-
         if (sl->phys_kind == AURA_KIND_BOOL) {
             if (prc == AURA_OK) prc = plan_slot_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
-                                                         snap_slot, is_flag, is_key, slot_deps, &ht, cand_r, ctx_s);
+                                                         snap_slot, is_flag, is_key, slot_deps, &ht, cand_r, ctx_s, NULL);
             slot_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_slot, slot_deps);
             continue;
         }
 
-        /* Axis 1 (Child) discovery: LADDER on price, STATE / OMIT_WHEN_ZERO / DIFF on quantities & counts.
-           A column with exceptions is never a book or omit column (validate_schema). */
+        /* Axis 1 (Child) discovery: LADDER on the price, STATE on the quantity, then the further level columns
+           by cost (plan_child_level). A column with exceptions is never a book or omit column (validate_schema). */
         if (sl->axis == 1 && !(sl->slot_flags & AURA_SF_EXCEPTIONS)) {
             int nullable_child = (sl->slot_flags & AURA_SF_NULLABLE) != 0;
             if (dom[i] == 2 && child_px_idx < 0 && s->num_groups > 0 && group_counts && !nullable_child) {
@@ -4678,57 +4738,28 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                 mask_set(&slot_deps[i], i);
                 continue;
             }
-            if (child_px_idx >= 0 && (dom[i] == 3 || dom[i] == 5)) {
-                /* Check if secondary column is 0 whenever primary_child_qty == 0! */
-                if (primary_child_qty >= 0) {
-                    const int64_t *pq = sample[primary_child_qty];
-                    int omit_ok = 1, ge_pq = 1, shift_ok = 1;
-                    int64_t nz_pq = 0, eq_pq = 0;
-                    for (int64_t k = 0; k < n; k++) {
-                        if (pq[k] == 0) { if (x[k] != 0) omit_ok = 0; }
-                        else {
-                            nz_pq++;
-                            if (x[k] < pq[k]) ge_pq = 0;
-                            if (x[k] == pq[k]) eq_pq++;
-                            if (x[k] < 1) shift_ok = 0;
-                        }
-                    }
-                    /* Secondary total >= regular (e.g. x - pq == 0 most of the time!) */
-                    if (sl->scale == s->slots[primary_child_qty].scale && ge_pq && nz_pq > 0 && eq_pq * 2 >= nz_pq) {
-                        sl->pred_op = AURA_OP_DIFF;
-                        sl->ref_a   = (uint8_t)primary_child_qty;
-                        if (omit_ok) {
-                            sl->slot_flags |= AURA_SF_OMIT_WHEN_ZERO;
-                            sl->cond_slot   = (uint8_t)primary_child_qty;
-                        }
-                        sl->ctx_mode = AURA_CTX_NONE;
-                        slot_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_slot, slot_deps);
-                        continue;
-                    }
-                    if (omit_ok && nz_pq < n) {
-                        sl->slot_flags |= AURA_SF_OMIT_WHEN_ZERO;
-                        sl->cond_slot   = (uint8_t)primary_child_qty;
-                        if (dom[i] == 5 && shift_ok) sl->slot_flags |= AURA_SF_SHIFT_M1;
-                        sl->pred_op  = AURA_OP_RAW;
-                        sl->ctx_mode = AURA_CTX_NONE;
-                        slot_deps[i] = cand_deps_mask(i, sl->cond_slot, 0xFF, 0xFF, slot_deps);
-                        continue;
-                    }
-                }
-                if (dom[i] == 3 && primary_child_qty < 0 && !nullable_child) {
-                    sl->pred_op  = AURA_OP_STATE;
-                    sl->ref_a    = (uint8_t)child_px_idx;
-                    sl->ctx_mode = AURA_CTX_DEPTH8;
-                    primary_child_qty = (int)i;
-                    if (s->key_mode == AURA_KEY_NONE) s->key_mode = AURA_KEY_GROUP_PRICE;
-                    slot_deps[i] = cand_deps_mask(i, sl->ref_a, 0xFF, 0xFF, slot_deps);
-                    continue;
-                }
+            if (child_px_idx >= 0 && primary_child_qty >= 0 && s->num_groups > 0 && group_counts &&
+                (sl->phys_kind == AURA_KIND_INT64 || sl->phys_kind == AURA_KIND_FLOAT64)) {
+                if (prc == AURA_OK)
+                    prc = plan_child_level(s, i, primary_child_qty, mp, mc, sample, (int64_t *const *)group_counts,
+                                           snap_slot, is_flag, is_key, slot_deps, &ht, cand_r, ctx_s);
+                uint8_t dep = (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) ? sl->cond_slot : 0xFF;
+                slot_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b == 0xFF ? dep : sl->ref_b, sl->ctx_slot, slot_deps);
+                continue;
+            }
+            if (child_px_idx >= 0 && primary_child_qty < 0 && dom[i] == 3 && !nullable_child) {
+                sl->pred_op  = AURA_OP_STATE;
+                sl->ref_a    = (uint8_t)child_px_idx;
+                sl->ctx_mode = AURA_CTX_DEPTH8;
+                primary_child_qty = (int)i;
+                if (s->key_mode == AURA_KEY_NONE) s->key_mode = AURA_KEY_GROUP_PRICE;
+                slot_deps[i] = cand_deps_mask(i, sl->ref_a, 0xFF, 0xFF, slot_deps);
+                continue;
             }
         }
 
         if (prc == AURA_OK) prc = plan_slot_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
-                                                     snap_slot, is_flag, is_key, slot_deps, &ht, cand_r, ctx_s);
+                                                     snap_slot, is_flag, is_key, slot_deps, &ht, cand_r, ctx_s, NULL);
         slot_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_slot, slot_deps);
     }
 

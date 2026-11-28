@@ -612,7 +612,11 @@ earlier decimal columns whose product lands within 1/16 of the value on 3 of the
 order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
 and the six best others whose estimate is within 15% of the best, and a candidate replaces the current
 choice only when it is at least 1% smaller, simpler predictors first. Contexts are then searched the same way: every mode against every earlier
-column, ranked by the estimate per context class, the six best priced by the coder. Column names are
+column, ranked by the estimate per context class, the six best priced by the coder. A further level
+column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
+quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
+at least 1) or their difference from the book quantity (`DIFF`, of either sign), priced by the coder
+against the plan above (`plan_child_level`). Column names are
 used only to pick the time slot when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
 the format; any plan that satisfies 3.4 is valid.
