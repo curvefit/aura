@@ -7027,6 +7027,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         const DepthSink *dsink, int use_nt) {
     BookHT *bht = &ws->bht;
     BufR r = {buf, buf + len, 0};
+    /* a depth view needs the book after every message; a wide read (aura_file_read_wide) only the level values */
+    const int depth_view = dsink != NULL && dsink->depth_k > 0;
     uint64_t stored_p = br_uv(&r);
     if (r.err || (int64_t)stored_p != exp_parent) return AURA_ERR_CORRUPT;
     if (exp_parent == 0) return (r.p == r.end) ? AURA_OK : AURA_ERR_CORRUPT;
@@ -7133,7 +7135,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (bad || sum_c != (uint64_t)n_child) goto fail;
         }
 
-        need_child_replay = (dsink != NULL) ||
+        need_child_replay = depth_view ||
                             (ladder_slot >= 0 && mask_has(exec_mask, (uint32_t)ladder_slot)) ||
                             (n_state_cols > 0 && mask_has(exec_mask, (uint32_t)state_slots[0]));
 
@@ -7154,7 +7156,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         if (r.err || ladder_mode > 2 || (ladder_mode == 2 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)))
             goto fail;
     }
-    if (ladder_mode == 2 && need_child_replay && !dsink) {
+    if (ladder_mode == 2 && need_child_replay && !depth_view) {
         int any = 0;
         for (int sc = 0; sc < n_state_cols; sc++) any |= keep_state_col[sc];
         if (!any) { skip_state = 1; need_child_replay = 0; }
@@ -7167,7 +7169,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
         if (prc < 0) goto fail;
         seed_parsed = 1;
-        if (!(ladder_mode == 2 && !dsink) && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
+        if (!(ladder_mode == 2 && !depth_view) && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
             rc = AURA_ERR_NOMEM; goto fail;
         }
     }
@@ -7521,7 +7523,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
 
             int dense_done = 0;
-            if (ladder_mode == 2 && !dsink && seed_parsed && n_state_cols > 0 && state_res[0] &&
+            if (ladder_mode == 2 && !depth_view && seed_parsed && n_state_cols > 0 && state_res[0] &&
                 s->key_mode == AURA_KEY_GROUP_PRICE) {
                 int has_snap = 0;
                 if (snap_slot >= 0 && col_i64[snap_slot])
@@ -7542,7 +7544,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
             int64_t pos = 0;
             /* best prices and their window serve the ladder (modes 0 and 1) and the depth view */
-            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode != 2 || dsink);
+            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode != 2 || depth_view);
             const int rebuild_px = ladder_mode != 2;
             for (int64_t m = 0; m < (dense_done ? 0 : n_parent); m++) {
                 int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);

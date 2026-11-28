@@ -11,7 +11,7 @@ import pytest
 
 import aura
 from aura._core import AURA_CTX_DEPTH8, AURA_LADDER_LEAD, AURA_OP_STATE
-from conftest import assert_arrays_identical
+from conftest import assert_arrays_identical, assert_tables_identical
 from test_book import check_depth, simulate
 
 
@@ -257,3 +257,31 @@ def test_auto_price_coding_picks_the_lead_only_where_it_is_cheap() -> None:
         return next(c["compressed_bytes"] for c in aura.info(f)["columns"] if c["name"] == "price")
     assert price_bytes(aura.write_book(None, snaps, price_coding="lead")) > 1.5 * price_bytes(b)
     check_same(snaps, a, b)
+
+
+@pytest.mark.parametrize("missing,ints", [(None, False), ("nan", False), ("null", True)])
+def test_wide_snapshot_reads_of_lead_coded_books(monkeypatch, missing, ints) -> None:
+    """A wide snapshot table whose book prices are lead-coded (the wide writer has no option for it yet; the
+    test sets it the way write_book does): each level column alone, the whole table and depth views read back
+    exactly and as from the book-coded file. A price-only read goes through aura_file_read_wide, which must not
+    take its level sink for a depth view."""
+    from test_book import wide_snapshots
+    import functools
+    t = wide_snapshots(n=2500, depth=6, seed=4, missing=missing, ints=ints)
+    ref = aura.write_bytes(t, block_size=300)
+    monkeypatch.setattr(aura, "_book_schema", functools.partial(aura._book_schema, price_coding="lead"))
+    b = aura.write_bytes(t, block_size=300)
+    monkeypatch.undo()
+    assert b[5] & 0x04 and aura.info(b)["book_layout"] == "wide"
+    for threads in (1, 3):
+        assert_tables_identical(aura.read(b, as_arrow=True, threads=threads), t)
+        for nm in ("bid_0_price", "ask_3_price", "bid_5_size", "ask_0_size"):
+            for as_float in (True, False):
+                got = aura.read(b, columns=[nm], as_float=as_float, threads=threads)[nm]
+                want = aura.read(ref, columns=[nm], as_float=as_float, threads=threads)[nm]
+                assert_arrays_identical(np.ma.getdata(got), np.ma.getdata(want), nm)
+                assert np.array_equal(np.ma.getmaskarray(got), np.ma.getmaskarray(want)), nm
+    for depth in (1, 4):
+        dv, dr = aura.read(b, depth=depth), aura.read(ref, depth=depth)
+        for k in dr:
+            assert_arrays_identical(dv[k], dr[k], k)
