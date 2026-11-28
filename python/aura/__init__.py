@@ -1017,6 +1017,7 @@ def _physical(col: Column, plan: Plan, *, lossy: bool, inferred: bool) -> tuple[
 # ======================================================================================================
 
 def _take(col: Column, idx: np.ndarray) -> Column:
+    """The rows `idx` of a column: values, nulls, high words and outer type travel together."""
     v = col.values
     if isinstance(v, tuple):
         nv: Any = (np.ascontiguousarray(v[0][idx]), v[1], v[2])
@@ -1024,7 +1025,13 @@ def _take(col: Column, idx: np.ndarray) -> Column:
         nv = np.ascontiguousarray(v.reshape(-1, 16)[idx]).reshape(-1)
     else:
         nv = np.ascontiguousarray(v[idx])
-    return Column(col.name, col.logical, nv, None if col.nulls is None else np.ascontiguousarray(col.nulls[idx]))
+    hi = None
+    if col.hi is not None:
+        hi = np.ascontiguousarray(col.hi[idx])
+        if (hi == (nv >> 63)).all():
+            hi = None  # every value taken fits int64
+    return Column(col.name, col.logical, nv, None if col.nulls is None else np.ascontiguousarray(col.nulls[idx]),
+                  col.outer, hi=hi)
 
 
 def _concat_columns(cols: list[Column]) -> Column:
@@ -1182,6 +1189,7 @@ class Writer:
                     raise AuraTypeError(f"the schema has a column {nm!r} that is missing from the data")
                 col = by_name[nm]
                 p = Plan(nm, col.logical, int(sl.phys_kind), int(sl.scale), int(sl.slot_flags))
+                p.outer = col.outer  # the Arrow type to give back (arrow.uuid, string_view, a numeric dictionary)
                 lb = T.base_type(col.logical)
                 if p.kind == AURA_KIND_STR and not (lb in T._STRINGY or lb in ("dictionary", "fixed_size_binary", "null")):
                     raise AuraTypeError(f"column {nm!r}: the schema declares a string but the data is {col.logical}")
@@ -1637,6 +1645,8 @@ def _changes(col: Column) -> np.ndarray:
     d = v[1:] != v[:-1]
     if d.ndim == 2:
         d = d.any(axis=1)
+    if col.hi is not None:  # a decimal beyond int64: the high words are part of the value
+        d |= col.hi[1:] != col.hi[:-1]
     if col.nulls is not None:
         d = d & ~(col.nulls[1:] & col.nulls[:-1]) | (col.nulls[1:] != col.nulls[:-1])
     return d
@@ -1665,6 +1675,8 @@ def _split_book(
             raise ValueError(f"no column named {k!r}; available: {names}")
     scol = cols[side]
     is_ask, side_meta = _side_with_values(scol, side_values) if side_values is not None else _side_is_ask(scol)
+    if scol.outer is not None:
+        side_meta["outer"] = scol.outer  # string_view, a numeric dictionary: given back on read
     n = len(scol)
     change = np.zeros(n, dtype=np.bool_)
     if n:
@@ -2444,6 +2456,8 @@ def _check_metadata(f: _File) -> None:
         if not isinstance(bk.get("side"), str) or bk["side"] in names or not strlist(bk.get("message")) \
                 or not isinstance(sm, dict) or not isinstance(sm.get("type"), str):
             bad(T.META_BOOK, "side column description missing")
+        if "outer" in sm and not isinstance(sm["outer"], str):
+            bad(T.META_BOOK, "the side column's outer type is not a string")
         sb = T.base_type(sm["type"])
         vals = (sm.get("bid"), sm.get("ask"))
         if sb == "bool":
@@ -2796,8 +2810,11 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
 
 def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> Any:
     """Raw decoded buffer of slot i -> Arrow array of the type that was written."""
-    out = _finish_arrow_plain(f, i, arr, nb)
-    outer = f.types.get(f.names[i], {}).get("outer")
+    return _cast_outer(_finish_arrow_plain(f, i, arr, nb), f.types.get(f.names[i], {}).get("outer"))
+
+
+def _cast_outer(out: Any, outer: Any) -> Any:
+    """An Arrow array of a column's plain stored type -> its `outer` type (string_view, a numeric dictionary)."""
     if isinstance(outer, str):
         try:
             target = T.outer_type(outer)
@@ -2898,10 +2915,10 @@ def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> A
     b = T.base_type(lg)
     if b == "bool":
         vals = np.where(is_ask, bool(sm["ask"]), bool(sm["bid"]))
-        return pa.array(vals) if as_arrow else vals
+        return _cast_outer(pa.array(vals), sm.get("outer")) if as_arrow else vals
     if b in T._INT_TYPES:
         vals = np.where(is_ask, sm["ask"], sm["bid"]).astype(b)
-        return pa.array(vals) if as_arrow else vals
+        return _cast_outer(pa.array(vals), sm.get("outer")) if as_arrow else vals
     if "binary" in T.dict_value_type(lg) or "binary" in lg:
         words = np.array([str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")], dtype=object)
     else:
@@ -2910,9 +2927,8 @@ def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> A
         d = pa.array([sm["bid"], sm["ask"]], type=pa.string())
         out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
         target = T.arrow_type(lg)
-        if pa.types.is_dictionary(target):
-            return out.cast(target)
-        return out.cast(pa.string()).cast(target)
+        out = out.cast(target) if pa.types.is_dictionary(target) else out.cast(pa.string()).cast(target)
+        return _cast_outer(out, sm.get("outer"))
     return words[is_ask.astype(np.int64)]
 
 
