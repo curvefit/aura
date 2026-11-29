@@ -256,8 +256,8 @@ def book_section(block, num_groups, n_state):
 
 def header_columns(header, ncolumns):
     """Byte offsets of every field of the column descriptions in a header (docs/SPEC.md 3.2, 3.3):
-    -> (ts_column offset, [dict(name, position, type, params, hold, kind, axis, scale, flags, pred, ref_a, ref_b,
-    ctx, ctx_column, cond_column)])"""
+    -> (ts_column offset, [dict(name, position, type, params, hold, text_form, kind, axis, scale, flags, pred, ref_a,
+    ref_b, ctx, ctx_column, cond_column)])"""
     h = bytes(header)
     _, p = uv(h, 0)
     ng = h[p]; p += 1
@@ -286,6 +286,12 @@ def header_columns(header, ncolumns):
         c["hold"] = p; hold = h[p]; p += 1
         if hold == 3:
             p += 2
+        c["text_form"] = p; form = h[p]; p += 1
+        if form == 2:  # template: width, the layout's bytes, digit count, positions
+            p += 1 + h[p]
+            p += 1 + h[p]
+        elif form == 3:  # UUID: the spelling
+            p += 1
         for k, w in (("kind", 1), ("axis", 1), ("scale", 1), ("flags", 1), ("pred", 1), ("ref_a", 2), ("ref_b", 2),
                      ("ctx", 1), ("ctx_column", 2), ("cond_column", 2)):
             c[k] = p; p += w
@@ -356,13 +362,36 @@ def nested_write(par, groups, child, *, block_size=65536, book=None, configure=N
     return data
 
 
-def int_text(v, threads=1):
-    """aura_int64_text_mt over v: the decimal text of every value (the core's formatter for integer text, used by
-    the reader once text is stored as numbers, step P-B)."""
-    v = np.ascontiguousarray(v, dtype=np.int64)
-    total = L.aura_int64_text_mt(v.ctypes.data, None, len(v), None, None, None, int(threads))
-    offs = np.zeros(len(v) + 1, np.int64)
+def text_file(values, binary=False):
+    """An open aura._File over a one-column file of the text `values` (the core picks how it is stored)."""
+    import aura
+    import pyarrow as pa
+    return aura._File(aura.write_bytes({"s": pa.array(values, type=pa.binary() if binary else pa.string())}), True)
+
+
+def form_text(f, values, exc=None, nulls=None, threads=1):
+    """aura_file_text on column 0 of f for any `values` (int32 ids, int64 numbers or (n, 16) bytes) and exception
+    words: the text of every row as bytes (None for nulls), or the negative error code."""
+    v = np.ascontiguousarray(values)
+    n = len(v)
+    ep = None if exc is None else np.ascontiguousarray(exc, dtype=np.int64)
+    nl = None if nulls is None else np.ascontiguousarray(nulls, dtype=np.uint8)
+    args = (f.ptr, 0, v.ctypes.data, None if ep is None else ep.ctypes.data, None if nl is None else nl.ctypes.data, n)
+    total = L.aura_file_text(*args, None, None, None, int(threads))
+    if total < 0:
+        return total
+    offs = np.zeros(n + 1, np.int64)
     out = np.zeros(max(total, 1), np.uint8)
-    assert L.aura_int64_text_mt(v.ctypes.data, None, len(v), None, offs.ctypes.data, out.ctypes.data, int(threads)) == total
+    assert L.aura_file_text(*args, None, offs.ctypes.data, out.ctypes.data, int(threads)) == total
     b = out.tobytes()
-    return [b[offs[k]:offs[k + 1]].decode() for k in range(len(v))]
+    return [None if (nl is not None and nl[k]) else b[offs[k]:offs[k + 1]] for k in range(n)]
+
+
+def int_text(v, threads=1):
+    """The core's formatter for integer text (aura_file_text on a column stored as integer text) over any v."""
+    f = text_file([str(x) for x in range(-500, 500)])
+    try:
+        assert f.sc.columns[0].text_form == 1  # AURA_TEXT_INT
+        return [x.decode() for x in form_text(f, np.asarray(v, dtype=np.int64), threads=threads)]
+    finally:
+        f.close()

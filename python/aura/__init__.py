@@ -56,6 +56,7 @@ from ._core import (
     AURA_KIND_INT64,
     AURA_KIND_STR,
     AURA_MAX_COLUMNS,
+    AURA_TEXT_UUID,
     AURA_OP_AUTO,
     AURA_OP_CLAMP_HI,
     AURA_OP_CLAMP_LO,
@@ -138,7 +139,7 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 5  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 6  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -2052,24 +2053,27 @@ def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, vali
     return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(offs), pa.py_buffer(data[:total])])
 
 
-def _dict_text(lib: Any, offs: np.ndarray, data: np.ndarray, ids: np.ndarray, nb: np.ndarray | None, valid: Any,
-               binary: bool, threads: int = 1) -> Any:
-    """The dictionary strings of ids as a plain Arrow string (or binary) array."""
-    o = np.ascontiguousarray(offs, dtype=np.int64)
-    dd = np.ascontiguousarray(data) if len(data) else np.zeros(1, np.uint8)
-    ix = np.ascontiguousarray(ids, dtype=np.int32)
+def _file_text(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, valid: Any, binary: bool) -> Any:
+    """Column i's text as a plain Arrow string (or binary) array, written by the core from the decoded rows: ids
+    of a dictionary column, or the numbers and exception words of a column stored with a text form."""
+    vals, exc = _text_parts(f, i, arr)
     nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
     np_ = nl.ctypes.data if nl is not None else None
-    nd = len(o) - 1
-    if hasattr(lib, "aura_dict_text_mt"):
-        def call(o32: Any, o64: Any, out: Any) -> int:
-            return lib.aura_dict_text_mt(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), o32, o64,
-                                         out, int(threads))
-    else:
-        def call(o32: Any, o64: Any, out: Any) -> int:
-            return lib.aura_dict_text(o.ctypes.data, dd.ctypes.data, nd, ix.ctypes.data, np_, len(ix), o32, o64,
-                                      out)
-    return _text_buffers(call, len(ix), int(call(None, None, None)), valid, binary)
+    ep = exc.ctypes.data if exc is not None else None
+
+    def call(o32: Any, o64: Any, out: Any) -> int:
+        return f.lib.aura_file_text(f.ptr, i, vals.ctypes.data, ep, np_, len(vals), o32, o64, out, int(f.threads))
+    return _text_buffers(call, len(vals), int(call(None, None, None)), valid, binary)
+
+
+def _text_parts(f: _File, i: int, arr: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+    """The values and exception words of a decoded text column (STR: int32 ids, no words)."""
+    form = int(f.sc.columns[i].text_form)
+    if not form:
+        return np.ascontiguousarray(arr, dtype=np.int32), None
+    if form == AURA_TEXT_UUID:  # (n, 3) int64: 16 bytes, then the word
+        return np.ascontiguousarray(arr[:, :2]), np.ascontiguousarray(arr[:, 2])
+    return np.ascontiguousarray(arr[:, 0]), np.ascontiguousarray(arr[:, 1])
 
 
 def _dict_arrow(offs: np.ndarray, data: np.ndarray, binary: bool) -> Any:
@@ -2089,6 +2093,8 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
     has_null = nb is not None and bool(nb.any())
     kind = int(sl.phys_kind)
 
+    if int(sl.text_form):  # text stored as numbers: the core writes the text back
+        return _text_objects(f, i, arr, nb, "binary" in T.dict_value_type(lg) or b == "fixed_size_binary")
     if b == "decimal" and as_float and pa is not None and arr.dtype == np.int64:
         # NumPy has no decimal type: exact decimal.Decimal objects (None for nulls); as_float=False gives ticks
         return _finish_arrow(f, i, arr, nb).to_numpy(zero_copy_only=False)
@@ -2144,6 +2150,31 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
             mask = np.repeat(mask[:, None], out.shape[1], axis=1)
         return np.ma.masked_array(out, mask=mask)
     return out
+
+
+def _text_objects(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, binary: bool) -> np.ndarray:
+    """A text-form column as a NumPy object array of str (bytes when binary), None for nulls."""
+    if pa is not None:
+        out = _file_text(f, i, arr, nb, _validity(nb), binary).to_numpy(zero_copy_only=False)
+        return out
+    vals, exc = _text_parts(f, i, arr)
+    n = len(vals)
+    offs = np.empty(n + 1, np.int64)
+    ep = exc.ctypes.data if exc is not None else None
+    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
+    total = f.lib.aura_file_text(f.ptr, i, vals.ctypes.data, ep, nl.ctypes.data if nl is not None else None, n,
+                                 None, None, None, int(f.threads))
+    data = np.empty(max(int(total), 1), np.uint8)
+    if total < 0 or f.lib.aura_file_text(f.ptr, i, vals.ctypes.data, ep, nl.ctypes.data if nl is not None else None,
+                                         n, None, offs.ctypes.data, data.ctypes.data, int(f.threads)) != total:
+        raise AuraError(f"column {f.names[i]!r}: the file is damaged: a text column refers to a string outside its "
+                        "dictionary")
+    raw = data.tobytes()
+    res = np.empty(n, dtype=object)
+    for k in range(n):
+        piece = raw[int(offs[k]):int(offs[k + 1])]
+        res[k] = None if (nl is not None and nl[k]) else (piece if binary else piece.decode("utf-8"))
+    return res
 
 
 def _finish_arrow(
@@ -2205,6 +2236,11 @@ def _finish_arrow_plain(
 
     if b == "null":
         return pa.nulls(n)
+    if int(sl.text_form):  # text stored as numbers: the core writes the text back
+        binary = "binary" in T.dict_value_type(lg) or b == "fixed_size_binary"
+        out = _file_text(f, i, arr, nb if valid is not None else None, valid, binary)
+        target = T.arrow_type(lg)
+        return out.cast(target) if out.type != target else out
     if kind == AURA_KIND_STR:
         offs, data = f.str_dict(i)
         vt = T.dict_value_type(lg)
@@ -2218,11 +2254,7 @@ def _finish_arrow_plain(
             target = T.arrow_type(lg)
             da = pa.DictionaryArray.from_arrays(idx, f.arrow_dict(i, binary).cast(target.value_type))
             return da.cast(target) if da.type != target else da
-        if hasattr(f.lib, "aura_dict_text"):
-            out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary, f.threads)
-        else:
-            idx = pa.Array.from_buffers(pa.int32(), n, [valid, pa.py_buffer(np.ascontiguousarray(ids))])
-            out = f.arrow_dict(i, binary).take(idx)
+        out = _file_text(f, i, ids, nb if valid is not None else None, valid, binary)
         target = T.arrow_type(lg)
         return out.cast(target) if out.type != target else out
     if kind == AURA_KIND_BYTES16:
@@ -2288,12 +2320,8 @@ def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool, f: _
     if as_arrow:
         d = pa.array([sm["bid"], sm["ask"]], type=pa.string())
         target = T.arrow_type(lg)
-        if not pa.types.is_dictionary(target) and f is not None and hasattr(f.lib, "aura_dict_text_mt"):
-            # the two words written row by row by the core (in threads), not a dictionary cast
-            raw = [str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")]
-            offs = np.array([0, len(raw[0]), len(raw[0]) + len(raw[1])], np.int64)
-            data = np.frombuffer(raw[0] + raw[1] or b"\0", np.uint8)
-            out = _dict_text(f.lib, offs, data, is_ask.astype(np.int32), None, None, False, f.threads)
+        if not pa.types.is_dictionary(target):
+            out = d.take(pa.array(is_ask.astype(np.int8)))
             return _cast_outer(out.cast(target) if out.type != target else out, sm.get("outer"))
         out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
         out = out.cast(target) if pa.types.is_dictionary(target) else out.cast(pa.string()).cast(target)
@@ -2325,6 +2353,34 @@ def _apply_null_where(m: np.ndarray, nb: np.ndarray | None, want_null: bool) -> 
     return (m & ~is_null) | is_null if want_null else (m & ~is_null)
 
 
+def _compile_where_text(f: _File, idx: int, enc: list[bytes], want_null: bool, finish_empty: Callable[[], Any]) -> Any:
+    """`where` on a text-form column: each value as the core stores it (its number, or its exception entry)."""
+    uuid = int(f.sc.columns[idx].text_form) == AURA_TEXT_UUID
+    nums: set[Any] = set()
+    excs: set[int] = set()
+    v, e, b16 = c_int64(), c_int64(), (c_uint8 * 16)()
+    for x in set(enc):
+        rc = f.lib.aura_file_text_value(f.ptr, idx, x, len(x), byref(v), b16, byref(e))
+        _check(min(rc, 0), f"where[{f.names[idx]!r}]")
+        if rc == 1 and e.value:
+            excs.add(int(e.value))
+        elif rc == 1:
+            nums.add(bytes(b16) if uuid else int(v.value))
+    if not nums and not excs:
+        return finish_empty()
+    t_num = np.frombuffer(b"".join(sorted(nums)), "V16") if uuid else np.array(sorted(nums), np.int64)
+    t_exc = np.array(sorted(excs), np.int64)
+
+    def _match_text(arr: np.ndarray, nb: np.ndarray | None) -> np.ndarray:
+        vals, exc = _text_parts(f, idx, arr)
+        m = np.isin(exc, t_exc) if len(t_exc) else np.zeros(len(exc), np.bool_)
+        if len(t_num):
+            key = vals.view("V16").ravel() if uuid else vals
+            m |= (exc == 0) & np.isin(key, t_num)
+        return _apply_null_where(m, nb, want_null)
+    return _match_text, False
+
+
 def _compile_where_column(
     f: _File, idx: int, raw: Any
 ) -> tuple[Callable[[np.ndarray, np.ndarray | None], np.ndarray], bool]:
@@ -2347,8 +2403,8 @@ def _compile_where_column(
             return (lambda arr, nb: np.ones(len(arr), np.bool_)), False
         return (lambda arr, nb: np.zeros(len(arr), np.bool_)), True
 
-    if kind == AURA_KIND_STR:
-        binary = "binary" in T.dict_value_type(lg)
+    if kind == AURA_KIND_STR or int(sl.text_form):
+        binary = "binary" in T.dict_value_type(lg) or b == "fixed_size_binary"
         enc: list[bytes] = []
         for x in vals:
             if binary:
@@ -2359,6 +2415,8 @@ def _compile_where_column(
                 if not isinstance(x, str):
                     raise TypeError(f"where[{name!r}]: expected str for text column, got {type(x).__name__}")
                 enc.append(x.encode("utf-8"))
+        if int(sl.text_form):
+            return _compile_where_text(f, idx, enc, want_null, finish_empty)
         match_ids = np.zeros(0, dtype=np.int64)
         n_dict = 0
         if enc:
@@ -2759,7 +2817,8 @@ def _alloc_column_outs(
         axis_aligned = bool(aligned_axes & (1 << int(sl.axis)))
         out_flags = 0
         if sl.column_flags & AURA_COL_NULLABLE:
-            text_needs_byte_nb = kind == AURA_KIND_STR and T.base_type(f.logical(i)) != "dictionary"
+            text_needs_byte_nb = (kind == AURA_KIND_STR and T.base_type(f.logical(i)) != "dictionary") or \
+                bool(sl.text_form)
             if axis_aligned and packed_nulls is not None and not text_needs_byte_nb:
                 nbuf = _empty((nrows + 7) >> 3, np.uint8)
                 nullbufs[i] = nbuf
@@ -2791,6 +2850,15 @@ def _alloc_column_outs(
             else:
                 arr = _empty(nrows, np.bool_)
             outs[i].out_is_f64 = out_flags
+        elif kind == AURA_KIND_BYTES16 and sl.text_form:
+            # UUID text: 16 bytes per row in words[0:2], the exception words in words[2] (_join_uuid_words)
+            words = _empty((3, nrows), np.int64)
+            outs[i].data = words.ctypes.data_as(c_void_p)
+            outs[i].hi = words[2].ctypes.data_as(c_void_p)
+            outs[i].out_is_f64 = out_flags
+            words_map[i] = words
+            bufs[i] = words
+            continue
         elif kind == AURA_KIND_BYTES16:
             arr = _empty((nrows, 16), np.uint8)
             outs[i].out_is_f64 = out_flags
@@ -2802,6 +2870,14 @@ def _alloc_column_outs(
         bufs[i] = arr
         outs[i].data = arr.ctypes.data_as(c_void_p)
     return outs, bufs, nullbufs, words_map
+
+
+def _join_uuid_words(f: _File, bufs: dict[int, np.ndarray], words: dict[int, np.ndarray]) -> None:
+    """UUID-text columns as (n, 3) int64 rows (16 bytes, then the exception word) once the core wrote them."""
+    for i, w in words.items():
+        if f.sc.columns[i].phys_kind == AURA_KIND_BYTES16:
+            n = w.shape[1]
+            bufs[i] = np.concatenate([w[:2].reshape(n, 2), w[2][:, None]], axis=1)
 
 
 def _contiguous_runs(indices: list[int]) -> list[tuple[int, int]]:
@@ -3006,10 +3082,11 @@ def read(
         if p_rows > 0 and phase1_columns and (other_columns or f.ngroups > 0):
             # Two-phase block-pruned read: decode only axis-0 filter columns first, prune blocks with 0 matches,
             # then decode the remaining requested columns only on blocks that survived.
-            outs1, bufs, nullbufs, _ = _alloc_column_outs(f, phase1_columns, p_rows, 0, as_float)
+            outs1, bufs, nullbufs, words1 = _alloc_column_outs(f, phase1_columns, p_rows, 0, as_float)
             _check(lib.aura_file_read_blocks(
                 f.ptr, b0_val, b1_val, byref(AuraMaskC.of(phase1_columns)), outs1, None, int(threads), int(verify_crc)
             ), "read failed")
+            _join_uuid_words(f, bufs, words1)
             pm = np.ones(p_rows, dtype=np.bool_)
             if filtering:
                 tm = _time_mask(f, bufs[f.ts_idx], nullbufs.get(f.ts_idx), t_lo, t_hi)  # type: ignore[index, arg-type]
@@ -3020,7 +3097,8 @@ def read(
 
             if not pm.any():
                 p_rows = c_rows = 0
-                _, bufs, nullbufs, _ = _alloc_column_outs(f, decode, 0, 0, as_float)
+                _, bufs, nullbufs, words0 = _alloc_column_outs(f, decode, 0, 0, as_float)
+                _join_uuid_words(f, bufs, words0)
                 group_arrs = [np.zeros(0, dtype=np.int64) for _ in range(f.ngroups)]
             else:
                 hit_blocks: list[int] = []
@@ -3076,7 +3154,11 @@ def read(
                             run_outs[s_i].out_is_f64 = outs2[s_i].out_is_f64
                             if s_i in nullbufs2:
                                 run_outs[s_i].nulls = nullbufs2[s_i][off:].ctypes.data_as(POINTER(c_uint8))
-                            if s_i in words2:
+                            if s_i in words2 and sl.phys_kind == AURA_KIND_BYTES16:  # UUID text
+                                w_arr = words2[s_i]
+                                run_outs[s_i].data = w_arr.reshape(-1)[2 * off:].ctypes.data_as(c_void_p)
+                                run_outs[s_i].hi = w_arr[2, off:].ctypes.data_as(c_void_p)
+                            elif s_i in words2:
                                 w_arr = words2[s_i]
                                 run_outs[s_i].data = w_arr[0, off:].ctypes.data_as(c_void_p)
                                 run_outs[s_i].hi = w_arr[1, off:].ctypes.data_as(c_void_p)
@@ -3093,6 +3175,7 @@ def read(
                         cur_p += run_p
                         cur_c += run_c
 
+                _join_uuid_words(f, bufs2, words2)
                 bufs.update(bufs2)
                 nullbufs.update(nullbufs2)
                 if not pm.all():
@@ -3106,7 +3189,7 @@ def read(
                 if as_arrow and p_rows > 0 and not filtering and not where and not flat_book
                 else 0
             )
-            outs, bufs, nullbufs, _ = _alloc_column_outs(
+            outs, bufs, nullbufs, words_all = _alloc_column_outs(
                 f, decode, p_rows, c_rows, as_float,
                 aligned_axes=aligned_axes, packed_vals=packed_vals, packed_nulls=packed_nulls,
             )
@@ -3136,6 +3219,7 @@ def read(
                 _check(lib.aura_file_read_blocks(
                     f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, gp, int(threads), int(verify_crc)
                 ), "read failed")
+            _join_uuid_words(f, bufs, words_all)
 
             if p_rows > 0 and (filtering or axis0_where):
                 pm_single: np.ndarray | None = None
@@ -3598,6 +3682,9 @@ def _extract_block_column(f: _File, bc: Any, i: int, pr: int, cr: int) -> tuple[
             arr = np.stack([arr, _c_view(bc.hi[i], ctypes.c_int64, (nr,))], axis=1)
     elif kind == AURA_KIND_BOOL:
         arr = _c_view(ptr, c_uint8, (nr,)).astype(np.bool_)
+    elif kind == AURA_KIND_BYTES16 and sl.text_form:  # UUID text: 16 bytes and the exception word per row
+        arr = np.concatenate([_c_view(ptr, ctypes.c_int64, (nr, 2)), _c_view(bc.hi[i], ctypes.c_int64, (nr, 1))],
+                             axis=1)
     elif kind == AURA_KIND_BYTES16:
         arr = _c_view(ptr, c_uint8, (nr, 16))
     else:

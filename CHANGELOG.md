@@ -6,6 +6,16 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Format
 
+- Format version 6: text stored as numbers, in the core. A text column whose values are canonical integers,
+  UUIDs (one spelling) or fixed-width text that differs only in digits (clock times, zero-padded ids) is
+  stored as those numbers (`INT64` or `BYTES16`), chosen by the typed writer from the shape of the plan
+  sample; the column description has a `text_form` field (the template layout, the UUID spelling). A value
+  that is not of the form is an exception kept in the column's dictionary, so a later batch that breaks the
+  layout round-trips exactly and costs only its exceptions (it used to be refused). The reader checks the new
+  fields and every exception id. `aura_file_text` formats a text column (dictionary ids or a text form) for
+  the bindings and `aura_file_text_value` converts a filter value; `aura_template_format`, `aura_int64_text*`
+  and `aura_dict_text*` are gone from the public header. An empty dictionary record is the single byte
+  `count = 0`. Files of versions 1 to 5 are refused.
 - Format version 5: logical types in the column descriptions, two-byte column numbers. Every column
   description holds the caller's position, the logical type (24 types with their parameters: unit, zone,
   decimal width/precision, fixed width) and how Arrow held it; `aura:types` JSON is gone. `ts_column`,

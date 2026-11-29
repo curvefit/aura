@@ -1,10 +1,11 @@
 /* typed_writer.c: the typed writer (aura_writer_open, aura_writer_write; aura_writer_finish and
    aura_writer_close of writer.c end it) and aura_last_error. A binding passes column names, a logical type per
    column and Arrow-layout buffers; everything about how a column is stored is decided here, from the first
-   block_rows rows (the representation step: physical kind, decimal scale, exceptions, nulls, the time column,
-   the column order), and every batch is converted to the lanes of the container writer of writer.c.
+   block_rows rows (the representation step: physical kind, decimal scale, exceptions, nulls, text stored as
+   numbers, the time column, the column order), and every batch is converted to the lanes of the container
+   writer of writer.c.
    May call: everything before it (util, schema, planner, writer).
-   docs/SPEC.md: 1.1-1.3, 3.3, 3.4. Included by the unity file csrc/aura.c. */
+   docs/SPEC.md: 1.1-1.3, 1.5, 1.6, 3.3, 3.4. Included by the unity file csrc/aura.c. */
 
 /* ---- Error text ------------------------------------------------------------------------------------- */
 static _Thread_local char g_last_error[1024];
@@ -179,6 +180,8 @@ typedef struct {
     int16_t exact_scale;  /* FLOAT64: smallest exact scale of the sample (255 none); -1 not a candidate */
     int16_t stated_scale; /* AURA_REL_SCALE, or -1 */
     uint8_t has_null, has_nan, has_wide;
+    /* text stored as numbers (1.6): AuraColumn's text_* fields */
+    uint8_t text_form, text_arg, text_ndig, text_pos[18], text_lit[64];
 } TPlan;
 
 struct TypedIn {
@@ -208,6 +211,10 @@ struct TypedIn {
     int64_t        tx_cap, tx_ids_cap, tx_map_cap;
     uint8_t       *tx_bytes;
     int64_t        tx_bytes_cap;
+    /* text forms: the value of the last row of the form, per inner column (an exception row repeats it, so the
+       lane stays smooth whatever the batches were) */
+    int64_t       *tf_prev;
+    uint8_t      (*tf_prev16)[16];
 };
 
 static void tstage_free(TStage *s) { free(s->data); free(s->offs); free(s->nulls); memset(s, 0, sizeof(*s)); }
@@ -220,6 +227,7 @@ static void typed_free(TypedIn *t) {
     free(t->meta); free(t->names); free(t->types); free(t->stated_scale); free(t->plan); free(t->perm);
     free(t->st); free(t->cv_buf); free(t->cv_null); free(t->cv_hi);
     free(t->tx_offs); free(t->tx_ids); free(t->tx_map); free(t->tx_bytes);
+    free(t->tf_prev); free(t->tf_prev16);
     free(t);
 }
 
@@ -272,9 +280,11 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     t->cv_null = (uint8_t **)calloc(ncolumns, sizeof(uint8_t *));
     t->cv_hi = (int64_t **)calloc(ncolumns, sizeof(int64_t *));
     t->meta = (AuraMeta *)calloc(o.nmeta ? o.nmeta : 1, sizeof(AuraMeta));
+    t->tf_prev = (int64_t *)calloc(ncolumns, sizeof(int64_t));
+    t->tf_prev16 = calloc(ncolumns, 16);
     int rc = AURA_ERR_NOMEM;
     if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st || !t->cv_buf ||
-        !t->cv_null || !t->cv_hi || !t->meta) {
+        !t->cv_null || !t->cv_hi || !t->meta || !t->tf_prev || !t->tf_prev16) {
         terr(rc, "out of memory");
         goto fail;
     }
@@ -714,6 +724,166 @@ static void plan_harmonize(TypedIn *t, int64_t n, int more, int32_t ts) {
     }
 }
 
+/* ---- Text stored as numbers (docs/SPEC.md 1.6) ------------------------------------------------------------
+   A text column whose values are numbers spelled one way (canonical integers, UUIDs, fixed-width text that
+   differs only in digits) is stored as those numbers; the few values that are not keep their text in the
+   column's dictionary as exceptions (each value is tested with text_parse, so whatever the plan, every value
+   reads back byte for byte). Detection looks at the shape of the sample's values only. */
+/* DEBT(planner-constant): a form is taken when at most 1 non-null sample value in TEXT_MISS_DIV misses it (and,
+   for a template, a position is a digit position when at least 15 values in 16 hold a digit there): the bound of
+   aura_f64_plan_scale's exceptions, reused; phase 3 replaces it with a priced choice */
+#define TEXT_MISS_DIV 16
+
+/* Staged row r of a text column (fixed binary: its width, no offsets) */
+static inline void stage_text(const TStage *s, uint32_t fw, int64_t r, const uint8_t **p, int64_t *len) {
+    if (s->offs) { *p = s->data + s->offs[r]; *len = s->offs[r + 1] - s->offs[r]; }
+    else { *p = s->data + (size_t)r * fw; *len = fw; }
+}
+
+/* Distinct values among the staged non-null rows of a text column */
+static int64_t text_distinct(const TStage *s, uint32_t fw, int64_t n, int64_t *out) {
+    int64_t cap = 64;
+    while (cap < 2 * n) cap *= 2;
+    int64_t *tab = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
+    if (!tab) return AURA_ERR_NOMEM;
+    memset(tab, 0xFF, sizeof(int64_t) * (size_t)cap);
+    int64_t nd = 0;
+    for (int64_t r = 0; r < n; r++) {
+        if (s->nulls && s->nulls[r]) continue;
+        const uint8_t *p, *q;
+        int64_t len, el;
+        stage_text(s, fw, r, &p, &len);
+        uint64_t j = dict_hash(len ? p : NULL, len) & (uint64_t)(cap - 1);
+        for (;;) {
+            int64_t e = tab[j];
+            if (e < 0) { tab[j] = r; nd++; break; }
+            stage_text(s, fw, e, &q, &el);
+            if (el == len && (len == 0 || !memcmp(q, p, (size_t)len))) break;
+            j = (j + 1) & (uint64_t)(cap - 1);
+        }
+    }
+    free(tab);
+    *out = nd;
+    return AURA_OK;
+}
+
+/* Non-null staged rows of column i that do not have form c */
+static int64_t text_misses(const TStage *s, uint32_t fw, int64_t n, const AuraColumn *c) {
+    int64_t miss = 0, v, len;
+    uint8_t b16[16];
+    const uint8_t *p;
+    for (int64_t r = 0; r < n; r++) {
+        if (s->nulls && s->nulls[r]) continue;
+        stage_text(s, fw, r, &p, &len);
+        miss += !text_parse(c, p, len, &v, b16);
+    }
+    return miss;
+}
+
+/* The template layout of the sample: the most common width; a digit position where (almost) every value of that
+   width holds a digit (when there are more than 18 such positions, only those where the digit changes); the
+   most common byte elsewhere. 0 when there is no layout with a changing digit. */
+static int text_template_layout(const TStage *s, uint32_t fw, int64_t n, AuraColumn *c) {
+    int64_t wc[65] = {0}, len;
+    const uint8_t *p;
+    for (int64_t r = 0; r < n; r++) {
+        if (s->nulls && s->nulls[r]) continue;
+        stage_text(s, fw, r, &p, &len);
+        if (len >= 1 && len <= 64) wc[len]++;
+    }
+    int w = 0;
+    for (int k = 1; k <= 64; k++) if (wc[k] > wc[w]) w = k;
+    if (w == 0) return 0;
+    int64_t (*hist)[256] = calloc((size_t)w, sizeof(*hist));
+    if (!hist) return 0;
+    int64_t cnt = wc[w];
+    for (int64_t r = 0; r < n; r++) {
+        if (s->nulls && s->nulls[r]) continue;
+        stage_text(s, fw, r, &p, &len);
+        if (len != w) continue;
+        for (int k = 0; k < w; k++) hist[k][p[k]]++;
+    }
+    uint8_t digit[64] = {0}, vary[64] = {0}, lit[64];
+    int ndig = 0, nvary = 0;
+    for (int k = 0; k < w; k++) {
+        int64_t d = 0, best = -1;
+        int kinds = 0;
+        for (int b = 0; b < 256; b++) if (hist[k][b] > best) { best = hist[k][b]; lit[k] = (uint8_t)b; }
+        for (int b = '0'; b <= '9'; b++) { d += hist[k][b]; kinds += hist[k][b] > 0; }
+        digit[k] = d * TEXT_MISS_DIV >= cnt * (TEXT_MISS_DIV - 1);
+        vary[k] = digit[k] && kinds >= 2;
+        ndig += digit[k];
+        nvary += vary[k];
+    }
+    free(hist);
+    if (nvary == 0) return 0;
+    const uint8_t *use = ndig <= 18 ? digit : vary;
+    int m = ndig <= 18 ? ndig : nvary;
+    if (m > 18) return 0;
+    c->text_form = AURA_TEXT_TEMPLATE;
+    c->text_arg = (uint8_t)w;
+    c->text_ndig = 0;
+    for (int k = 0; k < w; k++) {
+        c->text_lit[k] = use[k] ? '0' : lit[k];
+        if (use[k]) c->text_pos[c->text_ndig++] = (uint8_t)k;
+    }
+    return 1;
+}
+
+/* The text form of text column i (plan fields text_*), or none (the dictionary) */
+static int plan_text_column(TypedIn *t, uint32_t i, int64_t n) {
+    const TStage *s = &t->st[i];
+    TPlan *p = &t->plan[i];
+    uint32_t fw = t->types[i].fixed_width;
+    int64_t nn = 0;
+    for (int64_t r = 0; r < n; r++) nn += !(s->nulls && s->nulls[r]);
+    if (nn == 0) return AURA_OK;
+    int64_t nd = 0;
+    int rc = text_distinct(s, fw, n, &nd);
+    if (rc != AURA_OK) return rc;
+    /* DEBT(planner-constant): "the dictionary of the sample holds at least a quarter of its non-null rows",
+       ported from the Python binding's gate (design 1.1, P-B): below it the dictionary is already the right
+       encoding. Phase 3 replaces it with a priced choice */
+    if (nd * 4 < nn) return AURA_OK;
+    AuraColumn c;
+    int64_t lim = nn / TEXT_MISS_DIV, best = -1;
+    memset(&c, 0, sizeof(c));
+    c.text_form = AURA_TEXT_INT;
+    if (text_misses(s, fw, n, &c) <= lim) goto take;
+    for (uint8_t sp = AURA_UUID_LOWER; sp <= AURA_UUID_HEX_UPPER; sp++) {
+        AuraColumn u;
+        memset(&u, 0, sizeof(u));
+        u.text_form = AURA_TEXT_UUID;
+        u.text_arg = sp;
+        int64_t m = text_misses(s, fw, n, &u);
+        if (m <= lim && (best < 0 || m < best)) { best = m; c = u; }
+    }
+    if (best >= 0) goto take;
+    memset(&c, 0, sizeof(c));
+    if (text_template_layout(s, fw, n, &c) && text_misses(s, fw, n, &c) <= lim) goto take;
+    return AURA_OK;
+take:
+    p->text_form = c.text_form;
+    p->text_arg = c.text_arg;
+    p->text_ndig = c.text_ndig;
+    memcpy(p->text_pos, c.text_pos, sizeof(p->text_pos));
+    memcpy(p->text_lit, c.text_lit, sizeof(p->text_lit));
+    p->kind = c.text_form == AURA_TEXT_UUID ? AURA_KIND_BYTES16 : AURA_KIND_INT64;
+    p->scale = 0;
+    p->flags |= AURA_COL_EXCEPTIONS; /* what is not of the form is an exception, in this block or a later one */
+    return AURA_OK;
+}
+
+/* The plan's text_* fields as a column (for text_parse) */
+static void tplan_text(const TPlan *p, AuraColumn *c) {
+    memset(c, 0, sizeof(*c));
+    c->text_form = p->text_form;
+    c->text_arg = p->text_arg;
+    c->text_ndig = p->text_ndig;
+    memcpy(c->text_pos, p->text_pos, sizeof(c->text_pos));
+    memcpy(c->text_lit, p->text_lit, sizeof(c->text_lit));
+}
+
 /* The time column (D10): the stated one; else the first timestamp column; else the first integer or date
    column whose name holds a time word (W_TIME, planner.c). -1 for none. */
 static int32_t plan_time_column(const TypedIn *t) {
@@ -742,6 +912,18 @@ static int stage_number(const TypedIn *t, uint32_t i, int64_t r, double *out) {
         int64_t lo, hi;
         in_dec(s->data, r, ty->dec_width, &lo, &hi);
         *out = (double)lo;
+        return 1;
+    }
+    if (t->plan[i].text_form == AURA_TEXT_INT || t->plan[i].text_form == AURA_TEXT_TEMPLATE) {
+        AuraColumn c;
+        int64_t v;
+        uint8_t b16[16];
+        const uint8_t *q;
+        int64_t len;
+        tplan_text(&t->plan[i], &c);
+        stage_text(s, ty->fixed_width, r, &q, &len);
+        if (!text_parse(&c, q, len, &v, b16)) return 0;
+        *out = (double)v;
         return 1;
     }
     if (ty->type == AURA_T_FLOAT64) { memcpy(out, s->data + 8 * r, 8); return isfinite(*out); }
@@ -788,7 +970,7 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
         double *v = sv + (size_t)i * ORDER_SAMPLE;
         uint8_t *o = ok + (size_t)i * ORDER_SAMPLE;
         for (int64_t q = 0; q < nr; q++) { o[q] = (uint8_t)stage_number(t, i, rows[q], &v[q]); m += o[q]; }
-        int integer = ty != AURA_T_FLOAT32 && ty != AURA_T_FLOAT64;
+        int integer = ty != AURA_T_FLOAT32 && ty != AURA_T_FLOAT64; /* text forms are integers too */
         if (m >= 8 && integer) {
             /* distinct values among the valid sample rows */
             double d[ORDER_SAMPLE];
@@ -880,8 +1062,11 @@ static int typed_plan(AuraWriter *w, int more) {
             p->kind = AURA_KIND_INT64;
             p->domain = 1;
             break;
-        case AURA_T_STRING: case AURA_T_BINARY: p->kind = AURA_KIND_STR; break;
-        case AURA_T_FIXED_BINARY: p->kind = ty->fixed_width == 16 ? AURA_KIND_BYTES16 : AURA_KIND_STR; break;
+        case AURA_T_STRING: case AURA_T_BINARY: case AURA_T_FIXED_BINARY:
+            if (ty->type == AURA_T_FIXED_BINARY && ty->fixed_width == 16) { p->kind = AURA_KIND_BYTES16; break; }
+            p->kind = AURA_KIND_STR;
+            if (plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
+            break;
         case AURA_T_UUID: p->kind = AURA_KIND_BYTES16; break;
         default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
         }
@@ -911,6 +1096,11 @@ static int typed_plan(AuraWriter *w, int more) {
         if (idx < 0) return terr(AURA_ERR_SCHEMA, "column '%s' cannot be added", t->names[c]);
         AuraColumn *col = &sc->columns[idx];
         col->logical = t->types[c];
+        col->text_form = p->text_form;
+        col->text_arg = p->text_arg;
+        col->text_ndig = p->text_ndig;
+        memcpy(col->text_pos, p->text_pos, sizeof(col->text_pos));
+        memcpy(col->text_lit, p->text_lit, sizeof(col->text_lit));
         col->position = c;
         col->unit_domain = p->domain;
         if ((int32_t)c == ts) sc->ts_column = idx;
@@ -996,6 +1186,47 @@ static int typed_intern(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const 
     return AURA_OK;
 }
 
+/* Rows [j0, j0 + n) of a text column with a text form to inner column ic's lane (int64 or 16 bytes) and
+   exception words (cv_hi: 0, or id + 1 of the row's text interned in the column's dictionary) */
+static int typed_text_form(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const AuraLogical *ty, int64_t j0,
+                           int64_t n) {
+    TypedIn *t = w->typed;
+    const AuraColumn *sl = &w->schema.columns[ic];
+    if (!t->cv_hi[ic]) {
+        t->cv_hi[ic] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(t->cv_cap ? t->cv_cap : 1));
+        if (!t->cv_hi[ic]) return AURA_ERR_NOMEM;
+    }
+    int64_t *hw = t->cv_hi[ic];
+    const uint8_t *nl = t->cv_null[ic];
+    int uuid = sl->text_form == AURA_TEXT_UUID;
+    int64_t *o = (int64_t *)t->cv_buf[ic];
+    uint8_t *o16 = (uint8_t *)t->cv_buf[ic];
+    for (int64_t r = 0; r < n; r++) {
+        hw[r] = 0;
+        if (nl[r]) {
+            if (uuid) memset(o16 + 16 * r, 0, 16); else o[r] = 0;
+            continue;
+        }
+        const uint8_t *p;
+        int64_t len, v = 0;
+        uint8_t b16[16];
+        in_text(a, ty, j0 + r, &p, &len);
+        if (text_parse(sl, p, len, &v, b16)) {
+            if (uuid) { memcpy(o16 + 16 * r, b16, 16); memcpy(t->tf_prev16[ic], b16, 16); }
+            else { o[r] = v; t->tf_prev[ic] = v; }
+            continue;
+        }
+        /* not of the form: an exception, its text in the dictionary; the lane repeats the last value */
+        int64_t offs[2] = {0, len};
+        int32_t id;
+        int rc = aura_writer_intern(w, ic, len ? p : (const uint8_t *)"", offs, 1, &id);
+        if (rc != AURA_OK) return rc;
+        hw[r] = (int64_t)id + 1;
+        if (uuid) memcpy(o16 + 16 * r, t->tf_prev16[ic], 16); else o[r] = t->tf_prev[ic];
+    }
+    return AURA_OK;
+}
+
 /* Rows [r0, r0 + n) of the caller's arrays to the container writer, n <= block_rows */
 static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n) {
     TypedIn *t = w->typed;
@@ -1024,6 +1255,12 @@ static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, 
         cin[j].nulls = any_null ? nl : NULL;
         cin[j].data = t->cv_buf[j];
         if (ty->type == AURA_T_NULL) { memset(t->cv_buf[j], 0, (size_t)n); continue; }
+        if (sl->text_form) {
+            rc = typed_text_form(w, j, a, ty, j0, n);
+            if (rc != AURA_OK) { rc = terr(rc, "column '%s': cannot add its strings", t->names[c]); break; }
+            cin[j].hi = t->cv_hi[j];
+            continue;
+        }
         if (sl->phys_kind == AURA_KIND_BOOL) {
             uint8_t *o = (uint8_t *)t->cv_buf[j];
             for (int64_t r = 0; r < n; r++) o[r] = (uint8_t)(!nl[r] && in_bool(a, j0 + r));

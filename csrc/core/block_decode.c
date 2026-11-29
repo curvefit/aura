@@ -197,6 +197,21 @@ static void apply_exceptions(const WorkerScratch *ws, uint32_t i, const int64_t 
     }
 }
 
+/* A column with a text form (1.6): every row's exception word, 0 for a row of the form and id + 1 for a row
+   whose text is entry id of the column's dictionary (lim entries; a larger id is a damaged file). Without o->hi
+   a block holding an exception cannot be handed out. */
+static int apply_text_exceptions(const WorkerScratch *ws, uint32_t i, uint64_t lim, const AuraColOut *o,
+                                 int64_t off, int64_t n) {
+    int64_t m = ws->exc_n[i];
+    const int64_t *rows = ws->exc_buf[i], *ids = rows + m;
+    for (int64_t j = 0; j < m; j++)
+        if ((uint64_t)ids[j] >= lim) return AURA_ERR_CORRUPT;
+    if (!o->hi) return m ? AURA_ERR_ARGS : AURA_OK;
+    memset(o->hi + off, 0, sizeof(int64_t) * (size_t)(n > 0 ? n : 0));
+    for (int64_t j = 0; j < m; j++) o->hi[off + rows[j]] = ids[j] + 1;
+    return AURA_OK;
+}
+
 /* str_counts[i]: dictionary size of STR column i (ids on emitted rows are validated against it) */
 static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws,
                         const uint8_t *buf, int64_t len,
@@ -408,8 +423,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (i == 0 && ws->column_bytes) ws->column_bytes[s->num_columns] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
             if (column_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_column && skip_lane(&r) < 0) goto fail;
-            if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
-                dec_exceptions(&r, ws, i, n, NULL, 1, sl->phys_kind == AURA_KIND_INT64) < 0) goto fail;
+            if ((sl->column_flags & AURA_COL_EXCEPTIONS) && sl->phys_kind != AURA_KIND_BYTES16 &&
+                dec_exceptions(&r, ws, i, n, NULL, 1, sl->phys_kind == AURA_KIND_INT64 && !sl->text_form) < 0)
+                goto fail;
             if (ws->column_bytes) ws->column_bytes[i] += r.p - lane0;
             continue;
         }
@@ -436,7 +452,16 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
             if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data) {
                 uint8_t *dst16 = (uint8_t *)out_cols[i].data + 16 * off;
-                if (dec_lane_bytes16(&sub, dst16, n) < 0 || sub.p != sub.end) goto fail;
+                if (dec_lane_bytes16(&sub, dst16, n) < 0) goto fail;
+                /* UUID text (1.6): the exception section closes the column's bytes */
+                if (sl->column_flags & AURA_COL_EXCEPTIONS) {
+                    int erc = dec_exceptions(&sub, ws, i, n, NULL, 0, 0);
+                    if (erc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+                    if (erc < 0) goto fail;
+                    rc = apply_text_exceptions(ws, i, (uint64_t)str_counts[i], &out_cols[i], off, n);
+                    if (rc != AURA_OK) goto fail;
+                }
+                if (sub.p != sub.end) goto fail;
             }
             continue;
         }
@@ -738,7 +763,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     xv[k] = fexpr_unord(sl, wadd(fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k), res_buf[k]));
             }
             if (sl->column_flags & AURA_COL_EXCEPTIONS) {
-                int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64);
+                int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64 && !sl->text_form);
                 if (erc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                 if (erc < 0) goto fail;
             }
@@ -875,6 +900,16 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     dst[k] = (int32_t)xv[k];
                 }
                 emit_nulls_col(col_null[i], n, &out_cols[i], off);
+            } else if (sl->text_form) {
+                /* integer or template text: the numbers as int64, and the exception words */
+                if (out_cols[i].out_is_f64 & OUT_F64_BITS) { rc = AURA_ERR_ARGS; goto fail; }
+                if (!col_direct[i])
+                    emit_numeric_col(col_i64[i], col_null[i], n, 0, out_cols[i].out_is_f64, out_cols[i].data,
+                                     out_cols[i].nulls, off, use_nt);
+                else
+                    emit_nulls_col(col_null[i], n, &out_cols[i], off);
+                rc = apply_text_exceptions(ws, i, (uint64_t)str_counts[i], &out_cols[i], off, n);
+                if (rc != AURA_OK) goto fail;
             } else if (col_direct[i]) {
                 emit_nulls_col(col_null[i], n, &out_cols[i], off);
                 if (sl->column_flags & AURA_COL_EXCEPTIONS) {

@@ -43,6 +43,63 @@ int aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, u
     return idx;
 }
 
+/* Text stored as numbers (docs/SPEC.md 1.6): the value text s has in a column of form c (1 with *value or b16
+   set), or 0 when it would not format back to exactly s (aura_file_text). The typed writer's test of every
+   value, and the row filter's conversion. */
+static int text_parse(const AuraColumn *c, const uint8_t *s, int64_t len, int64_t *value, uint8_t *b16) {
+    if (c->text_form == AURA_TEXT_INT) {
+        if (len < 1 || len > 20) return 0;
+        int neg = s[0] == '-';
+        int64_t k = neg;
+        if (k == len || (s[k] == '0' && len - k > 1) || (neg && len == 2 && s[1] == '0')) return 0;
+        uint64_t u = 0;
+        for (; k < len; k++) {
+            unsigned d = (unsigned)s[k] - '0';
+            if (d > 9 || u > (UINT64_MAX - d) / 10) return 0;
+            u = u * 10 + d;
+        }
+        if (neg ? u > (uint64_t)INT64_MAX + 1 : u > (uint64_t)INT64_MAX) return 0;
+        *value = neg ? (int64_t)(0ULL - u) : (int64_t)u;
+        return 1;
+    }
+    if (c->text_form == AURA_TEXT_TEMPLATE) {
+        if (len != c->text_arg) return 0;
+        int64_t x = 0;
+        uint8_t d = 0;
+        for (int64_t k = 0; k < len; k++) {
+            if (d < c->text_ndig && c->text_pos[d] == k) {
+                unsigned v = (unsigned)s[k] - '0';
+                if (v > 9) return 0;
+                x = x * 10 + v;
+                d++;
+            } else if (s[k] != c->text_lit[k]) {
+                return 0;
+            }
+        }
+        *value = x;
+        return 1;
+    }
+    if (c->text_form == AURA_TEXT_UUID) {
+        int dashed = c->text_arg <= AURA_UUID_UPPER, upper = c->text_arg & 1;
+        if (len != (dashed ? 36 : 32)) return 0;
+        int64_t k = 0;
+        for (int b = 0; b < 16; b++) {
+            if (dashed && (b == 4 || b == 6 || b == 8 || b == 10)) { if (s[k++] != '-') return 0; }
+            uint8_t nib[2];
+            for (int h = 0; h < 2; h++) {
+                uint8_t ch = s[k++];
+                if (ch >= '0' && ch <= '9') nib[h] = (uint8_t)(ch - '0');
+                else if (upper && ch >= 'A' && ch <= 'F') nib[h] = (uint8_t)(ch - 'A' + 10);
+                else if (!upper && ch >= 'a' && ch <= 'f') nib[h] = (uint8_t)(ch - 'a' + 10);
+                else return 0;
+            }
+            b16[b] = (uint8_t)(nib[0] << 4 | nib[1]);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 /* The logical type of a column against how it is stored (docs/SPEC.md 3.4): type parameters in range, the
    physical kind and scale the type allows, the holding hint, and the positions a permutation. */
 static int logical_index_type(uint8_t t) { return t >= AURA_T_INT8 && t <= AURA_T_UINT64; }
@@ -93,7 +150,31 @@ static int validate_logical(const AuraSchema *s) {
         default: /* integers, float16 bits, dates, times, durations: an int64 lane at scale 0 */
             ok = k == AURA_KIND_INT64 && sc == 0;
         }
-        if (!ok) return 0;
+        if (sl->text_form) {
+            /* text stored as numbers (1.6): a text type, INT64 at scale 0 (int, template) or BYTES16 (UUID),
+               always with exceptions for the values that are not of the form */
+            int text = t == AURA_T_STRING || t == AURA_T_BINARY || (t == AURA_T_FIXED_BINARY && lg->fixed_width != 16);
+            if (!text || sl->text_form > AURA_TEXT_UUID || !(fl & AURA_COL_EXCEPTIONS) || sl->axis != 0 ||
+                (fl & ~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE)) || sc != 0)
+                return 0;
+            if (sl->text_form == AURA_TEXT_UUID ? (k != AURA_KIND_BYTES16 || sl->text_arg > AURA_UUID_HEX_UPPER)
+                                                : k != AURA_KIND_INT64)
+                return 0;
+            if (sl->text_form == AURA_TEXT_TEMPLATE) {
+                uint8_t w = sl->text_arg, nd = sl->text_ndig;
+                if (w < 1 || w > 64 || nd < 1 || nd > 18) return 0;
+                for (uint8_t d = 0; d < nd; d++)
+                    if (sl->text_pos[d] >= w || (d && sl->text_pos[d] <= sl->text_pos[d - 1]) ||
+                        sl->text_lit[sl->text_pos[d]] != '0')
+                        return 0;
+            } else if (sl->text_ndig || (sl->text_form == AURA_TEXT_INT && sl->text_arg)) {
+                return 0;
+            }
+            if (t == AURA_T_FIXED_BINARY && sl->text_form == AURA_TEXT_TEMPLATE && lg->fixed_width != sl->text_arg)
+                return 0;
+        } else if (!ok || sl->text_arg || sl->text_ndig) {
+            return 0;
+        }
         if ((fl & AURA_COL_F32) && t != AURA_T_FLOAT32) return 0;
     }
     return 1;
@@ -127,7 +208,8 @@ static int validate_schema(const AuraSchema *s) {
         /* Exceptions patch the values of a decimal float or an integer column; a book, omit or time column
            reads ticks */
         if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
-            (!(sl->phys_kind == AURA_KIND_INT64 || (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale <= 18)) ||
+            (!(sl->phys_kind == AURA_KIND_INT64 || (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale <= 18) ||
+               (sl->phys_kind == AURA_KIND_BYTES16 && sl->text_form == AURA_TEXT_UUID)) ||
              (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) ||
              sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE || s->ts_column == (int32_t)i))
             return AURA_ERR_SCHEMA;

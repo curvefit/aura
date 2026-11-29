@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          5
+#define AURA_VERSION          6
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 /* Column numbers are two bytes in the file (0 .. 65,534; 0xFFFF means "no column"). AURA_MAX_COLUMNS is the
@@ -179,8 +179,31 @@ typedef struct {
     uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
     uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
                               Not stored. */
-    uint8_t _pad[2];
+    /* Text stored as numbers (docs/SPEC.md 1.6): AURA_TEXT_*; 0 = a dictionary (STR). Set by the typed writer
+       only; the explicit-schema writer refuses a column with a text form. */
+    uint8_t text_form;
+    uint8_t text_arg;      /* AURA_TEXT_UUID: the spelling (AURA_UUID_*); AURA_TEXT_TEMPLATE: width 1 .. 64 */
+    uint8_t text_ndig;     /* AURA_TEXT_TEMPLATE: number of digit positions, 1 .. 18 */
+    uint8_t text_pos[18];  /* AURA_TEXT_TEMPLATE: the digit positions, strictly increasing, < width */
+    uint8_t text_lit[64];  /* AURA_TEXT_TEMPLATE: the layout's bytes ('0' at every digit position) */
+    uint8_t _pad[1];
 } AuraColumn;
+
+/* Text forms (AuraColumn.text_form): a STRING, BINARY or FIXED_BINARY column whose values are numbers spelled
+   one way is stored as those numbers; a value that is not is an exception kept in the column's dictionary */
+enum {
+    AURA_TEXT_DICT     = 0, /* plain dictionary text */
+    AURA_TEXT_INT      = 1, /* canonical base-10 int64 ("-17", "0"): INT64 */
+    AURA_TEXT_TEMPLATE = 2, /* fixed-width text that differs only in digits ("09:30:00.123"): INT64 of the digits */
+    AURA_TEXT_UUID     = 3  /* UUID text: BYTES16 */
+};
+/* UUID spellings (AuraColumn.text_arg) */
+enum {
+    AURA_UUID_LOWER     = 0, /* 36 characters with dashes, lower-case hex */
+    AURA_UUID_UPPER     = 1,
+    AURA_UUID_HEX_LOWER = 2, /* 32 hex digits */
+    AURA_UUID_HEX_UPPER = 3
+};
 
 typedef struct {
     uint32_t num_columns;
@@ -216,7 +239,9 @@ typedef struct {
    - nulls: optional uint8_t[N] where 1 = NULL, 0 = valid (NULL pointer if non-null)
    - hi: INT64 column with AURA_COL_EXCEPTIONS and int64 data: optional int64_t[N] high words, so that row r is
      the 128-bit value hi[r]:data[r]; a row whose hi[r] is not the sign of data[r] becomes an exception.
-     NULL: every value is data[r]. Ignored for other columns. */
+     NULL: every value is data[r]. A column with a text form (the typed writer's): hi[r] = id + 1 marks row r
+     as an exception whose text is entry id of the column's dictionary, 0 a row of the form. Ignored for other
+     columns. */
 typedef struct {
     const void    *data;
     const uint8_t *nulls;
@@ -249,7 +274,10 @@ enum {
             when AURA_OUT_BITMAP_NULLS is set
    - hi: INT64 column with AURA_COL_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
      every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
-     a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted. */
+     a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted.
+     A column with a text form (INT64 or BYTES16): hi receives 0 for a row of the form and id + 1 for a row
+     whose text is dictionary entry id (aura_file_text turns both into text); without hi a block holding such
+     a row fails with AURA_ERR_ARGS. */
 typedef struct {
     void    *data;
     uint8_t *nulls;
@@ -276,7 +304,8 @@ typedef struct AuraBlockBuf {
     void    *cols[AURA_MAX_COLUMNS];
     uint8_t *nulls[AURA_MAX_COLUMNS];
     uint8_t  col_is_f64[AURA_MAX_COLUMNS];
-    int64_t *hi[AURA_MAX_COLUMNS];  /* high words of INT64 columns with AURA_COL_EXCEPTIONS read as int64, else NULL */
+    int64_t *hi[AURA_MAX_COLUMNS];  /* high words of INT64 columns with AURA_COL_EXCEPTIONS read as int64, the
+                                       exception words of text-form columns, else NULL */
 } AuraBlockBuf;
 
 /* Schema helpers */
@@ -317,29 +346,6 @@ uint8_t aura_f32_round_scale(const float *x, const uint8_t *nulls, int64_t n, ui
 uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions);
 /* Number of non-null values that are not exact at `scale` (0..18), or -1 for bad arguments */
 int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
-/* Fixed-layout digit strings (the Python binding's "tmpl" columns, docs/SPEC.md 9.1): row i of out (width
-   bytes, 1..64) is lit with the decimal digits of v[i] written into positions pos[ndig - 1], pos[ndig - 2],
-   ... (least significant first), digits by floor division as in Python. 0, or -1 for bad arguments. */
-int aura_template_format(const int64_t *v, int64_t n, const uint8_t *lit, int32_t width, const int32_t *pos,
-                         int32_t ndig, uint8_t *out);
-
-/* Text columns for bindings (Arrow string layout: offsets[0..n] then the bytes).
-   aura_int64_text: v[i] as decimal text ("-12", "0"), as Python's str(int) writes it; aura_dict_text: entry
-   ids[i] of a string dictionary (dict_offs[0..ndict], dict_bytes as aura_file_str_dict returns them).
-   A row with nulls[i] != 0 is empty. With out == NULL both return the number of bytes the rows need;
-   otherwise they write offsets to offs32 (int32_t[n + 1]) or offs64 (int64_t[n + 1]), exactly one of them,
-   and the bytes to out, and return the bytes written. -1 for bad arguments or an id outside the dictionary. */
-int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
-                        uint8_t *out);
-int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
-                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out);
-/* The same with nthreads threads of the decoder pool (0 = automatic, 1 = the calling thread only) */
-int64_t aura_int64_text_mt(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
-                           uint8_t *out, int32_t nthreads);
-int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
-                          const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
-                          int32_t nthreads);
-
 /* ---- Typed writer: columns by name and logical type, Arrow-layout buffers -------------------------------
    A binding passes each column's name and logical type at aura_writer_open and Arrow-layout buffers to
    aura_writer_write; the core decides how every column is stored (kind, decimal scale, exceptions, nulls, the
@@ -470,7 +476,8 @@ const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
 void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want, AuraMask *out);
 
 /* String dictionaries.
-   aura_file_str_count: number of entries of STR column `column_idx` (0 for other columns); read from the dictionary
+   aura_file_str_count: number of entries of STR column `column_idx` (or of the exception dictionary of a column with
+   a text form; 0 for other columns); read from the dictionary
    section header at open, never decodes. */
 uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx);
 /* Stored (compressed) size of every column, summed over all blocks, without decoding values.
@@ -484,9 +491,30 @@ int aura_file_column_bytes(const AuraFile *f, int64_t *out);
    Entry i is (*out_bytes)[(*out_offsets)[i] .. (*out_offsets)[i+1]) and is not NUL-terminated.
    The dictionary is decoded on first use (thread-safe; later calls are a lookup) and its record CRC32 is always
    checked, whatever verify_crc was at open. Errors: AURA_ERR_ARGS (not a STR column), AURA_ERR_CORRUPT,
-   AURA_ERR_CRC, AURA_ERR_NOMEM; an error is sticky for that column. */
+   AURA_ERR_CRC, AURA_ERR_NOMEM; an error is sticky for that column. A column with a text form has the
+   dictionary of its exceptions. */
 int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
                        const int64_t **out_offsets, const uint8_t **out_bytes);
+
+/* Text of a text column (STRING, BINARY, FIXED_BINARY stored as STR, or stored with a text form) as Arrow
+   offsets + bytes, from what aura_file_read_blocks or the scanner gave for rows [0, n) of the column:
+   - values: int32 ids (STR), int64 (AURA_TEXT_INT, AURA_TEXT_TEMPLATE), or 16 bytes per row (AURA_TEXT_UUID);
+   - exc: the column's AuraColOut.hi (text form: 0 on a row of the form, id + 1 on a row whose text is entry id
+     of the column's dictionary); NULL when the rows hold no exception; ignored for STR;
+   - nulls: optional uint8_t[n], 1 = null (the row is empty).
+   With out == NULL returns the number of bytes; otherwise writes offsets to offs32 (int32_t[n + 1]) or offs64
+   (int64_t[n + 1]), exactly one of them, and the bytes to out, and returns the bytes written. nthreads: threads
+   of the decoder pool (0 = automatic, 1 = the calling thread). Negative: an error code (AURA_ERR_ARGS for bad
+   arguments or a column that is not text; AURA_ERR_CORRUPT for an id outside the dictionary). */
+int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
+                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
+                       int32_t nthreads);
+/* The stored value a text (bytes s[0 .. len)) has in text-form column column_idx, for row filters: 1 with
+   *value (AURA_TEXT_INT, AURA_TEXT_TEMPLATE) or b16 (AURA_TEXT_UUID, 16 bytes) set and *exc = 0 when the text
+   has the column's form (it formats back to exactly these bytes); 1 with *exc = id + 1 when it is entry id of
+   the column's dictionary; 0 when no row can hold it. AURA_ERR_ARGS for a column without a text form. */
+int aura_file_text_value(const AuraFile *f, uint32_t column_idx, const uint8_t *s, int64_t len, int64_t *value,
+                         uint8_t *b16, int64_t *exc);
 
 /* Metadata inspection */
 uint32_t       aura_file_meta_count(const AuraFile *f);

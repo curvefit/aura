@@ -3,7 +3,8 @@
    May call: util, checksum, block_decode, threading, container.
    docs/SPEC.md: 7.7, 11.1, 11.2. Included by the unity file csrc/aura.c. */
 
-/* ---- Text materialization for bindings: integers as decimal text, dictionary ids as their strings ---- */
+/* ---- Text materialization for bindings (aura_file_text): dictionary ids as their strings, and the text forms
+   (1.6) formatted back: integers as decimal text, templates, UUIDs; exception rows from the dictionary ---- */
 
 static inline int dec_len_i64(int64_t x) {
     uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
@@ -17,7 +18,11 @@ static inline int dec_len_i64(int64_t x) {
 #define TEXT_TAB_MAX 65536 /* ... when the dictionary has at most this many entries */
 
 typedef struct {
-    const int64_t *v;           /* aura_int64_text values, or NULL for dictionary text */
+    int            form;        /* AURA_TEXT_*: AURA_TEXT_DICT = every row is a dictionary id (ids) */
+    const AuraColumn *col;      /* the column (template layout, UUID spelling) */
+    const int64_t *v;           /* AURA_TEXT_INT / _TEMPLATE values */
+    const uint8_t *b16;         /* AURA_TEXT_UUID values */
+    const int64_t *exc;         /* text forms: 0, or id + 1 of the row's dictionary entry; may be NULL */
     const int64_t *dict_offs;
     const uint8_t *dict_bytes;
     int64_t        ndict;
@@ -40,16 +45,111 @@ static const char D2_DIGITS[201] =
     "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
 
+/* Bytes of row i of a text form that is not an exception */
+static inline int64_t text_form_len(const TextJob *J, int64_t i) {
+    switch (J->form) {
+    case AURA_TEXT_INT: return dec_len_i64(J->v[i]);
+    case AURA_TEXT_TEMPLATE: return J->col->text_arg;
+    default: return J->col->text_arg >= AURA_UUID_HEX_LOWER ? 32 : 36;
+    }
+}
+
+static inline uint8_t *put_dec_i64(uint8_t *o, int64_t x, int len) {
+    o += len;
+    uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
+    while (u >= 100) {
+        unsigned r = (unsigned)(u % 100);
+        u /= 100;
+        o -= 2;
+        memcpy(o, D2_DIGITS + 2 * r, 2);
+    }
+    if (u >= 10) { o -= 2; memcpy(o, D2_DIGITS + 2 * u, 2); }
+    else *--o = (uint8_t)('0' + u);
+    if (x < 0) *--o = '-';
+    return o;
+}
+
+/* A template value: the layout's bytes with the decimal digits of x in the digit positions, the last position
+   the least significant (floor division: a value with more digits keeps its low ones) */
+static inline void put_template(uint8_t *o, const AuraColumn *c, int64_t x) {
+    memcpy(o, c->text_lit, c->text_arg);
+    int k = c->text_ndig - 1;
+    if (x >= 0) {
+        uint64_t u = (uint64_t)x;
+        for (; k >= 1; k -= 2) {
+            unsigned d = (unsigned)(u % 100);
+            u /= 100;
+            o[c->text_pos[k]] = (uint8_t)D2_DIGITS[2 * d + 1];
+            o[c->text_pos[k - 1]] = (uint8_t)D2_DIGITS[2 * d];
+        }
+        if (k == 0) o[c->text_pos[0]] = (uint8_t)('0' + u % 10);
+    } else {
+        for (; k >= 0; k--) {
+            int64_t q = x / 10, r = x % 10;
+            if (r < 0) { r += 10; q -= 1; }
+            o[c->text_pos[k]] = (uint8_t)('0' + r);
+            x = q;
+        }
+    }
+}
+
+/* hex[c][b]: the two hex digits of byte b, lower (c = 0) or upper case (c = 1), in memory order */
+static uint16_t HEX2[2][256];
+static pthread_once_t hex2_once = PTHREAD_ONCE_INIT;
+static void hex2_init(void) {
+    for (int c = 0; c < 2; c++)
+        for (int b = 0; b < 256; b++) {
+            const char *d = c ? "0123456789ABCDEF" : "0123456789abcdef";
+            uint8_t two[2] = {(uint8_t)d[b >> 4], (uint8_t)d[b & 15]};
+            memcpy(&HEX2[c][b], two, 2);
+        }
+}
+
+static inline void put_uuid(uint8_t *o, const uint8_t *b, uint8_t spelling) {
+    const uint16_t *hx = HEX2[spelling & 1];
+    if (spelling <= AURA_UUID_UPPER) { /* 8-4-4-4-12 */
+        static const uint8_t at[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+        for (int k = 0; k < 16; k++) memcpy(o + at[k], &hx[b[k]], 2);
+        o[8] = o[13] = o[18] = o[23] = '-';
+    } else {
+        for (int k = 0; k < 16; k++) memcpy(o + 2 * k, &hx[b[k]], 2);
+    }
+}
+
 static int64_t text_chunk_bytes(const TextJob *J, int64_t r0, int64_t r1, int *bad) {
     int64_t pos = 0;
-    if (J->v) {
+    uint64_t lim = (uint64_t)J->ndict;
+    if (J->form == AURA_TEXT_INT && !J->exc) {
         for (int64_t i = r0; i < r1; i++) pos += (J->nulls && J->nulls[i]) ? 0 : dec_len_i64(J->v[i]);
         return pos;
     }
-    uint64_t lim = (uint64_t)J->ndict;
-    for (int64_t i = r0; i < r1; i++) {
+    if (J->form == AURA_TEXT_TEMPLATE || J->form == AURA_TEXT_UUID) {
+        /* fixed width: count the rows of the form, then add the exception rows' entries */
+        int64_t w = text_form_len(J, 0), rows = 0;
+        for (int64_t i = r0; i < r1; i++) {
+            if (J->nulls && J->nulls[i]) continue;
+            int64_t e = J->exc ? J->exc[i] : 0;
+            if (!e) { rows++; continue; }
+            uint64_t k = (uint64_t)e - 1;
+            if (k >= lim) { *bad = 1; return 0; }
+            pos += J->dict_offs[k + 1] - J->dict_offs[k];
+        }
+        return pos + rows * w;
+    }
+    if (J->form == AURA_TEXT_DICT) {
+        for (int64_t i = r0; i < r1; i++) {
+            if (J->nulls && J->nulls[i]) continue;
+            uint64_t k = (uint64_t)(int64_t)J->ids[i];
+            if (k >= lim) { *bad = 1; return 0; }
+            pos += J->dict_offs[k + 1] - J->dict_offs[k];
+        }
+        return pos;
+    }
+    for (int64_t i = r0; i < r1; i++) { /* integer text with exception words */
         if (J->nulls && J->nulls[i]) continue;
-        uint64_t k = (uint64_t)(int64_t)J->ids[i];
+        int64_t e = J->exc[i];
+        if (e == 0) { pos += dec_len_i64(J->v[i]); continue; }
+        uint64_t k = (uint64_t)e - 1;
         if (k >= lim) { *bad = 1; return 0; }
         pos += J->dict_offs[k + 1] - J->dict_offs[k];
     }
@@ -60,29 +160,30 @@ static void text_chunk_write(const TextJob *J, int64_t r0, int64_t r1, int64_t p
     int32_t *o32 = J->offs32;
     int64_t *o64 = J->offs64;
     uint8_t *out = J->out;
-    if (J->v) {
+    const int64_t *doff = J->dict_offs;
+    if (J->form != AURA_TEXT_DICT) {
         for (int64_t i = r0; i < r1; i++) {
-            int64_t x = J->v[i];
-            int null = J->nulls && J->nulls[i];
             if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
-            if (null) continue;
-            int len = dec_len_i64(x);
-            uint8_t *o = out + pos + len;
-            uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
-            while (u >= 100) {
-                unsigned r = (unsigned)(u % 100);
-                u /= 100;
-                o -= 2;
-                memcpy(o, D2_DIGITS + 2 * r, 2);
+            if (J->nulls && J->nulls[i]) continue;
+            int64_t e = J->exc ? J->exc[i] : 0;
+            if (e) {
+                int64_t a = doff[e - 1], len = doff[e] - a;
+                memcpy(out + pos, J->dict_bytes + a, (size_t)len);
+                pos += len;
+            } else if (J->form == AURA_TEXT_INT) {
+                int len = dec_len_i64(J->v[i]);
+                put_dec_i64(out + pos, J->v[i], len);
+                pos += len;
+            } else if (J->form == AURA_TEXT_TEMPLATE) {
+                put_template(out + pos, J->col, J->v[i]);
+                pos += J->col->text_arg;
+            } else {
+                put_uuid(out + pos, J->b16 + 16 * i, J->col->text_arg);
+                pos += J->col->text_arg >= AURA_UUID_HEX_LOWER ? 32 : 36;
             }
-            if (u >= 10) { o -= 2; memcpy(o, D2_DIGITS + 2 * u, 2); }
-            else *--o = (uint8_t)('0' + u);
-            if (x < 0) *--o = '-';
-            pos += len;
         }
         return;
     }
-    const int64_t *doff = J->dict_offs;
     for (int64_t i = r0; i < r1; i++) {
         /* load the row's id before storing its offset: page-aligned buffers put ids[i] and offs32[i] at the
            same 4 KiB offset, and a load behind a store that seems to alias it waits for the store */
@@ -117,27 +218,30 @@ static void *text_worker(void *arg) {
     return NULL;
 }
 
+/* Count, then write (with out); the total bytes, AURA_ERR_ARGS, AURA_ERR_CORRUPT (an id outside the dictionary)
+   or AURA_ERR_NOMEM */
 static int64_t text_build(TextJob *J, int32_t nthreads) {
-    if (J->n < 0 || (J->n && !J->v && !J->ids) || (J->offs32 && J->offs64)) return -1;
-    if (J->out && !J->offs32 && !J->offs64) return -1;
+    if (J->offs32 && J->offs64) return AURA_ERR_ARGS;
+    if (J->out && !J->offs32 && !J->offs64) return AURA_ERR_ARGS;
     int64_t one = 0, total = 0;
     J->nchunks = (J->n + TEXT_CHUNK - 1) / TEXT_CHUNK;
     J->chunk = J->nchunks > 1 ? (int64_t *)malloc(sizeof(int64_t) * (size_t)(J->nchunks + 1)) : &one;
-    if (!J->chunk) return -1;
+    if (!J->chunk) return AURA_ERR_NOMEM;
     uint8_t *tab = NULL;
     J->next = 0;
     J->err = 0;
     J->write = 0;
     if (J->nchunks > 1) run_pool_job(text_worker, J, J->nchunks, nthreads);
     else if (J->nchunks == 1) text_worker(J);
-    if (J->err) { total = -1; goto done; }
+    if (J->err) { total = AURA_ERR_CORRUPT; goto done; }
     for (int64_t c = 0; c < J->nchunks; c++) { int64_t b = J->chunk[c]; J->chunk[c] = total; total += b; }
     if (J->nchunks > 1) J->chunk[J->nchunks] = total;
     if (!J->out || J->n == 0) {
         if (J->out) { if (J->offs32) J->offs32[0] = 0; else J->offs64[0] = 0; }
         goto done;
     }
-    if (!J->v && J->ndict > 0 && J->ndict <= TEXT_TAB_MAX && J->n >= 4 * J->ndict) {
+    if (J->offs32 && total > INT32_MAX) { total = AURA_ERR_ARGS; goto done; }
+    if (J->form == AURA_TEXT_DICT && J->ndict > 0 && J->ndict <= TEXT_TAB_MAX && J->n >= 4 * J->ndict) {
         int64_t maxlen = 0;
         for (int64_t k = 0; k < J->ndict; k++) {
             int64_t len = J->dict_offs[k + 1] - J->dict_offs[k];
@@ -166,30 +270,49 @@ done:
     return total;
 }
 
-int64_t aura_int64_text_mt(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
-                           uint8_t *out, int32_t nthreads) {
-    if (n && !v) return -1;
-    TextJob J = {.v = v, .nulls = nulls, .n = n, .offs32 = offs32, .offs64 = offs64, .out = out};
+int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
+                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
+                       int32_t nthreads) {
+    if (!f || column_idx >= f->schema.num_columns || n < 0 || (n && !values)) return AURA_ERR_ARGS;
+    const AuraColumn *sl = &f->schema.columns[column_idx];
+    if (!col_has_dict(sl)) return AURA_ERR_ARGS;
+    TextJob J = {.form = sl->text_form, .col = sl, .exc = sl->text_form ? exc : NULL, .nulls = nulls, .n = n,
+                 .offs32 = offs32, .offs64 = offs64, .out = out};
+    if (sl->text_form == AURA_TEXT_UUID) pthread_once(&hex2_once, hex2_init);
+    if (sl->text_form == AURA_TEXT_UUID) J.b16 = (const uint8_t *)values;
+    else if (sl->text_form) J.v = (const int64_t *)values;
+    else J.ids = (const int32_t *)values;
+    /* the dictionary only when a row needs it (a text form without exceptions needs none) */
+    int need_dict = !sl->text_form;
+    for (int64_t i = 0; J.exc && !need_dict && i < n; i++) need_dict = J.exc[i] != 0;
+    static const int64_t zero_off = 0;
+    J.dict_offs = &zero_off;
+    if (need_dict) {
+        int rc = aura_file_str_dict(f, column_idx, &J.ndict, &J.dict_offs, &J.dict_bytes);
+        if (rc != AURA_OK) return rc;
+    }
     return text_build(&J, nthreads);
 }
 
-int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
-                          const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
-                          int32_t nthreads) {
-    if (n < 0 || ndict < 0 || (n && !ids) || !dict_offs) return -1;
-    TextJob J = {.dict_offs = dict_offs, .dict_bytes = dict_bytes, .ndict = ndict, .ids = ids, .nulls = nulls,
-                 .n = n, .offs32 = offs32, .offs64 = offs64, .out = out};
-    return text_build(&J, nthreads);
-}
-
-int64_t aura_int64_text(const int64_t *v, const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64,
-                        uint8_t *out) {
-    return aura_int64_text_mt(v, nulls, n, offs32, offs64, out, 1);
-}
-
-int64_t aura_dict_text(const int64_t *dict_offs, const uint8_t *dict_bytes, int64_t ndict, const int32_t *ids,
-                       const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out) {
-    return aura_dict_text_mt(dict_offs, dict_bytes, ndict, ids, nulls, n, offs32, offs64, out, 1);
+int aura_file_text_value(const AuraFile *f, uint32_t column_idx, const uint8_t *s, int64_t len, int64_t *value,
+                         uint8_t *b16, int64_t *exc) {
+    if (!f || column_idx >= f->schema.num_columns || len < 0 || (len && !s) || !value || !b16 || !exc)
+        return AURA_ERR_ARGS;
+    const AuraColumn *sl = &f->schema.columns[column_idx];
+    if (!sl->text_form) return AURA_ERR_ARGS;
+    *exc = 0;
+    if (text_parse(sl, s, len, value, b16)) return 1;
+    int64_t cnt;
+    const int64_t *offs;
+    const uint8_t *bytes;
+    int rc = aura_file_str_dict(f, column_idx, &cnt, &offs, &bytes);
+    if (rc != AURA_OK) return rc;
+    for (int64_t k = 0; k < cnt; k++)
+        if (offs[k + 1] - offs[k] == len && (len == 0 || !memcmp(bytes + offs[k], s, (size_t)len))) {
+            *exc = k + 1;
+            return 1;
+        }
+    return 0;
 }
 
 typedef struct {
@@ -865,8 +988,7 @@ static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, in
                 b->nulls[i] = (uint8_t *)malloc((size_t)ncap);
                 if (!b->nulls[i]) return AURA_ERR_NOMEM;
             }
-            if ((s->columns[i].column_flags & AURA_COL_EXCEPTIONS) && s->columns[i].phys_kind == AURA_KIND_INT64 &&
-                !b->col_is_f64[i]) {
+            if (col_has_words(&s->columns[i]) && !b->col_is_f64[i]) {
                 free(b->hi[i]);
                 b->hi[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)ncap);
                 if (!b->hi[i]) return AURA_ERR_NOMEM;
@@ -889,8 +1011,7 @@ static int block_buf_ensure(AuraBlockBuf *b, const AuraSchema *s, int64_t np, in
                 b->nulls[i] = (uint8_t *)malloc((size_t)ncap);
                 if (!b->nulls[i]) return AURA_ERR_NOMEM;
             }
-            if ((s->columns[i].column_flags & AURA_COL_EXCEPTIONS) && s->columns[i].phys_kind == AURA_KIND_INT64 &&
-                !b->col_is_f64[i]) {
+            if (col_has_words(&s->columns[i]) && !b->col_is_f64[i]) {
                 free(b->hi[i]);
                 b->hi[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)ncap);
                 if (!b->hi[i]) return AURA_ERR_NOMEM;
