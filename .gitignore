@@ -17,3 +17,4 @@ __pycache__/
 /build/
 /.claude/
 /dist/
+/run-log/
