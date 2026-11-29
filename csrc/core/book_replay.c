@@ -496,10 +496,15 @@ static inline __attribute__((always_inline)) void rarr_rebest(RArr *A, const int
             if (n_ == b0 && n_ < nb) { b0 = rarr_above(A, vw, b0, nb); q0 = b0 < nb ? RA_BK(A, vw, b0) : 0; }       \
             if (n_ == b1 && n_ < nt) { b1 = rarr_above(A, vw, b1, nt); q1 = b1 < nt ? RA_BK(A, vw, b1) : 0; }       \
         }                                                                                                           \
-        b0 = (r_ & (n_ < b0)) ? n_ : b0;                                                                            \
-        b1 = (r_ & (n_ >= nb) & (n_ < b1)) ? n_ : b1;                                                               \
-        q0 = ((n_ == b0) & (n_ < nb)) ? v_ : q0;                                                                    \
-        q1 = (n_ == b1) ? v_ : q1;                                                                                  \
+        /* selects as masks the compiler cannot turn into branches (it did: 0.3 mispredicts per row) */            \
+        int64_t mb_ = -(int64_t)(r_ & (n_ < b0)), ma_ = -(int64_t)(r_ & (n_ >= nb) & (n_ < b1));                    \
+        __asm__("" : "+r"(mb_), "+r"(ma_));                                                                         \
+        b0 ^= (b0 ^ n_) & mb_;                                                                                      \
+        b1 ^= (b1 ^ n_) & ma_;                                                                                      \
+        int64_t e0_ = -(int64_t)((n_ == b0) & (n_ < nb)), e1_ = -(int64_t)(n_ == b1);                               \
+        __asm__("" : "+r"(e0_), "+r"(e1_));                                                                         \
+        q0 ^= (q0 ^ v_) & e0_;                                                                                      \
+        q1 ^= (q1 ^ v_) & e1_;                                                                                      \
     } while (0)
 
 /* Rows [i0, i1), any widths, one row at a time; with outputs, the best levels and sizes after every row */
