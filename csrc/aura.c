@@ -7530,6 +7530,8 @@ typedef struct {
     int64_t  *dense_buf;  /* direct-indexed book (dense_replay): per group curr and prev of each state column */
     int64_t   dense_cap;
     uint64_t *occ_buf;    /* dense_replay with a depth view: which levels of groups 0 and 1 rest (curr[0] > 0) */
+    void     *flat_buf;   /* flat_replay: the book of the block (FlatBook) */
+    size_t    flat_cap;
     int64_t   occ_cap;
     uint8_t  *grp_buf;    /* dense_replay: the group of every child row */
     int64_t   grp_cap;
@@ -7548,6 +7550,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->dense_buf);
     free(ws->grp_buf);
     free(ws->occ_buf);
+    free(ws->flat_buf);
 }
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
@@ -7746,6 +7749,28 @@ static int seed_to_bht(const WorkerScratch *ws, BookHT *b, int n_groups, int n_s
    work to clear the arrays stays proportional to the rows); otherwise the caller replays with the BookHT. A
    block with snapshots also goes to the BookHT, which keeps the list of resting levels that clearing needs.
    Returns 1 when done, 0 when the block does not qualify, -2 when out of memory. */
+/* How wide (in ticks) the flat-array books of dense_replay and flat_replay may get before a block replays with
+   the BookHT. A window costs its bytes to clear (and in flat_replay to copy when it grows): per tick and group
+   two 8-byte values per state column, a 4-byte generation stamp in a block with snapshot messages and a bit of
+   the resting bitmap. The limits are bytes, set by the hardware and the block's rows, not by any data:
+   - FLAT_ROW_BYTES per row of the block and its seed: 128 bytes are four 32-byte (AVX2-wide) stores, about 4
+     cycles on a core that stores 32 bytes per cycle (Zen 3, Skylake), against the 40 or more cycles a row costs
+     in the BookHT, so clearing the window never costs more than the rows it saves;
+   - at least FLAT_L2_BYTES whatever the rows: a window the size of the per-core L2 cache (512 KiB on Zen 3; 256
+     KiB to 2 MiB on current x86-64 and arm64 cores) clears at L2 speed, about 16,000 cycles a block;
+   - at most FLAT_L3_BYTES, the shared last-level cache of the target CPU (32 MiB on the Ryzen 7 5800X): past it
+     a level not touched lately is a DRAM miss and the BookHT, whose memory follows the levels in use and not
+     the price range, does better. It also caps what a hostile file can make a worker allocate. */
+#define FLAT_ROW_BYTES 128
+#define FLAT_L2_BYTES  (512LL << 10)
+#define FLAT_L3_BYTES  (32LL << 20)
+static int64_t flat_max_span(int ng, int n_state_cols, int stamps, int64_t rows) {
+    int64_t bits = (int64_t)ng * (128 * n_state_cols + 32 * stamps + 1); /* per tick of the window */
+    int64_t budget = rows < FLAT_L3_BYTES / FLAT_ROW_BYTES ? rows * FLAT_ROW_BYTES : FLAT_L3_BYTES;
+    if (budget < FLAT_L2_BYTES) budget = FLAT_L2_BYTES;
+    return budget * 8 / bits;
+}
+
 /* The highest set bit below k (-1 if none) and the lowest set bit above k (sp if none) of a level bitmap */
 static inline int64_t occ_prev(const uint64_t *bm, int64_t k) {
     int64_t w = k >> 6;
@@ -7789,7 +7814,7 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
         seed_total += ws->seed_cnt[g];
     }
     uint64_t span = (uint64_t)hi - (uint64_t)lo + 1; /* exact: lo <= hi */
-    if (span == 0 || span > (1u << 20) || span > 4 * (uint64_t)(n_child + seed_total) + 4096) return 0;
+    if (span == 0 || span > (uint64_t)flat_max_span(ng, n_state_cols, 0, n_child + seed_total)) return 0;
     const int64_t sp = (int64_t)span, len = sp * ng; /* one column's entries of all groups */
     int64_t need = len * 2 * n_state_cols;
     if (ws->dense_cap < need) {
@@ -7922,6 +7947,331 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
         }
     }
     return 1;
+}
+
+/* The flat-array book of flat_replay: per group g and state column sc the current and the previous value of
+   the level at key lo + idx, at g * sp + idx; per group a bitmap of the resting levels (curr[0] > 0) and their
+   number; the best (highest resting) index of group 0 and the best (lowest) of group 1; and, in a block with
+   snapshot messages, the snapshot generation that last touched each level. lo is a multiple of 64 and so is
+   sp, so the window grows by whole bitmap words. */
+typedef struct {
+    int64_t   lo, sp, nw, len;   /* window [lo, lo + sp); nw bitmap words per group (one spare); len = ng * sp */
+    int       ng, S;
+    int64_t  *v;                 /* column sc: curr at v + 2 * sc * len, prev at v + (2 * sc + 1) * len */
+    uint64_t *occ;               /* group g at occ + g * nw */
+    uint32_t *gen;               /* ng * sp stamps, or NULL; a block has at most 2^24 messages (block_target is
+                                    checked when the file opens), so 32-bit generations never wrap in a block */
+    int64_t   rest[AURA_MAX_GROUPS];
+    int64_t   best0, best1;      /* -1 / sp: the side has no resting level */
+} FlatBook;
+
+static size_t flat_bytes(int ng, int S, int64_t sp, int64_t nw, int stamps) {
+    return sizeof(int64_t) * (size_t)(2 * S) * (size_t)ng * (size_t)sp + sizeof(uint64_t) * (size_t)ng * (size_t)nw +
+           (stamps ? sizeof(uint32_t) * (size_t)ng * (size_t)sp : 0);
+}
+
+/* (Re)lay the book over [lo, lo + sp) (lo, sp multiples of 64, covering the old window), keeping its levels.
+   The book always lives in ws->flat_buf. -2 when out of memory. */
+static int flat_place(FlatBook *b, WorkerScratch *ws, int64_t lo, int64_t sp, int stamps) {
+    int64_t nw = (sp >> 6) + 1, len = (int64_t)b->ng * sp;
+    size_t need = flat_bytes(b->ng, b->S, sp, nw, stamps);
+    int fresh = b->v == NULL;
+    void *buf;
+    if (fresh && ws->flat_cap >= need) {
+        buf = ws->flat_buf;
+    } else if (fresh) {
+        buf = realloc(ws->flat_buf, need);
+        if (!buf) return -2;
+        ws->flat_buf = buf;
+        ws->flat_cap = need;
+    } else {
+        buf = malloc(need);
+        if (!buf) return -2;
+    }
+    memset(buf, 0, need);
+    int64_t *v = (int64_t *)buf;
+    uint64_t *occ = (uint64_t *)(void *)(v + (size_t)(2 * b->S) * (size_t)len);
+    uint32_t *gen = stamps ? (uint32_t *)(void *)(occ + (size_t)b->ng * (size_t)nw) : NULL;
+    if (fresh) {
+        b->best0 = -1;
+        b->best1 = sp;
+    } else {
+        int64_t off = (int64_t)((uint64_t)b->lo - (uint64_t)lo); /* >= 0, a multiple of 64 */
+        for (int a = 0; a < 2 * b->S; a++)
+            for (int g = 0; g < b->ng; g++)
+                memcpy(v + (size_t)a * len + (size_t)g * sp + off, b->v + (size_t)a * b->len + (size_t)g * b->sp,
+                       sizeof(int64_t) * (size_t)b->sp);
+        for (int g = 0; g < b->ng; g++) {
+            memcpy(occ + (size_t)g * nw + (off >> 6), b->occ + (size_t)g * b->nw, sizeof(uint64_t) * (size_t)(b->sp >> 6));
+            if (gen) memcpy(gen + (size_t)g * sp + off, b->gen + (size_t)g * b->sp, sizeof(uint32_t) * (size_t)b->sp);
+        }
+        b->best0 = b->best0 >= 0 ? b->best0 + off : -1;
+        b->best1 = b->best1 < b->sp ? b->best1 + off : sp;
+        free(ws->flat_buf); /* the old window */
+        ws->flat_buf = buf;
+        ws->flat_cap = need;
+    }
+    b->lo = lo; b->sp = sp; b->nw = nw; b->len = len;
+    b->v = v; b->occ = occ; b->gen = gen;
+    return 0;
+}
+
+/* Window [lo, lo + sp) around [kmin, kmax] with `margin` on both sides, lo and sp multiples of 64 (whole bitmap
+   words); 0 when it does not fit int64 or max_sp ticks. */
+static int flat_window(int64_t kmin, int64_t kmax, int64_t margin, int64_t max_sp, int64_t *lo, int64_t *sp) {
+    __int128 l = (__int128)kmin - margin, h = (__int128)kmax + margin;
+    l -= ((l % 64) + 64) % 64;                         /* down to a multiple of 64 */
+    __int128 n = h - l + 1;
+    n += (64 - n % 64) % 64;
+    if (l < INT64_MIN || l + n - 1 > INT64_MAX || n > max_sp) return 0;
+    *lo = (int64_t)l;
+    *sp = (int64_t)n;
+    return 1;
+}
+
+/* The window grown to hold key k, with half the old width again on both sides (so it at least doubles and the
+   copies of all grows together cost about the last window), less where that would pass max_sp; 0 when k
+   itself does not fit, -2 when out of memory */
+static int flat_grow(FlatBook *b, WorkerScratch *ws, int64_t k, int64_t max_sp) {
+    int64_t top = b->lo + (b->sp - 1); /* the window fits int64, lo + sp may not */
+    int64_t kmin = k < b->lo ? k : b->lo, kmax = k > top ? k : top;
+    int64_t lo, sp, lo2, sp2;
+    if (!flat_window(kmin, kmax, 0, max_sp, &lo, &sp)) return 0;
+    int64_t more = (max_sp - sp) / 2 < b->sp / 2 ? (max_sp - sp) / 2 : b->sp / 2;
+    if (more >= 64 && flat_window(kmin, kmax, more - 64, max_sp, &lo2, &sp2)) { /* - 64: room for the rounding */
+        lo = lo2;
+        sp = sp2;
+    }
+    int rc = flat_place(b, ws, lo, sp, b->gen != NULL);
+    return rc < 0 ? rc : 1;
+}
+
+/* next_gap of 7.5 (bht_next_gap) on the flat book: from price p of side g, moving away from the best, the
+   distance to the next resting level within 255 ticks of the best, else 1 */
+static inline int64_t flat_next_gap(const FlatBook *b, int g, int64_t p) {
+    int64_t best = g == 0 ? b->best0 : b->best1;
+    if (g == 0 ? best < 0 : best >= b->sp) return 1;
+    int64_t bp = (int64_t)((uint64_t)b->lo + (uint64_t)best), d;
+    if ((g == 0) ? __builtin_sub_overflow(bp, p, &d) : __builtin_sub_overflow(p, bp, &d)) return 1;
+    if (d >= 255 || d < -(1LL << 40)) return 1;
+    int64_t from = d < 0 ? 0 : d + 1;
+    const uint64_t *bm = b->occ + (size_t)g * b->nw;
+    if (g == 0) {
+        int64_t top = best - from;            /* the highest index a next level can have */
+        if (top < 0) return 1;
+        int64_t r = occ_prev(bm, top + 1);
+        return (r >= 0 && best - r <= 255) ? (best - r) - d : 1;
+    }
+    int64_t r = occ_next(bm, best + from - 1, b->sp);
+    return (r < b->sp && r - best <= 255) ? (r - best) - d : 1;
+}
+
+/* The whole replay of 7.2 on the flat book, for the blocks dense_replay does not take: ladder modes 0 and 1
+   (prices rebuilt here, from the flat book's best prices and next_gap) and blocks with snapshot messages (each
+   touched level stamped with the snapshot's generation, and clearing walks only the resting levels). Writes
+   the prices (modes 0 and 1), the state columns asked for (sout) and the depth view (view). The window starts
+   at the block's keys (when known) or the seed and first prices, and grows as keys come; a block whose keys
+   would need more than flat_max_span ticks returns 0 and the caller replays it with the BookHT from the start
+   (outputs written so far are written again there). Returns 1 when done, 0 to fall back, -2 when out of memory. */
+static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent, int64_t n_child,
+                       int64_t *const *gc, int rebuild_px, int ladder_mode, int64_t *px, const int64_t *lres,
+                       const int64_t *init_px, const int64_t *keys, const int64_t *snapv, int n_state_cols,
+                       int64_t *const *sres, uint8_t *const *sspc, int64_t *const *sout,
+                       const DepthSink *view, int64_t p_row0, double p10_px, double p10_qt) {
+    const int ng = s->num_groups, S = n_state_cols;
+    if (n_child <= 0 || S < 1 || ng < 1) return 0;
+    int has_snap = 0;
+    if (snapv) for (int64_t m = 0; m < n_parent && !has_snap; m++) has_snap = snapv[m] != 0;
+    int64_t seed_total = 0, kmin = INT64_MAX, kmax = INT64_MIN;
+    for (int g = 0; g < ng; g++) {
+        const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+        for (int64_t j = 0; j < ws->seed_cnt[g]; j++) {
+            kmin = sk[j] < kmin ? sk[j] : kmin;
+            kmax = sk[j] > kmax ? sk[j] : kmax;
+        }
+        seed_total += ws->seed_cnt[g];
+    }
+    if (!rebuild_px) { /* keys known: the exact window */
+        for (int64_t i = 0; i < n_child; i++) {
+            kmin = keys[i] < kmin ? keys[i] : kmin;
+            kmax = keys[i] > kmax ? keys[i] : kmax;
+        }
+    } else {
+        for (int g = 0; g < ng; g++) { /* each group's first price of the block (init_px), if it has rows */
+            int any = 0;
+            for (int64_t m = 0; m < n_parent && !any; m++) any = gc[g][m] > 0;
+            if (!any) continue;
+            kmin = init_px[g] < kmin ? init_px[g] : kmin;
+            kmax = init_px[g] > kmax ? init_px[g] : kmax;
+        }
+    }
+    if (kmin > kmax) return 0;
+    const int64_t max_sp = flat_max_span(ng, S, has_snap, n_child + seed_total);
+    FlatBook B = {0};
+    B.ng = ng; B.S = S;
+    int64_t lo, sp;
+    if (!flat_window(kmin, kmax, 0, max_sp, &lo, &sp)) return 0;
+    if (flat_place(&B, ws, lo, sp, has_snap) < 0) return -2;
+    int rc = 1;
+
+    /* the seed: values, resting bitmap and counts, best of groups 0 and 1 */
+    for (int g = 0; g < ng; g++) {
+        const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+        int64_t cnt = ws->seed_cnt[g];
+        for (int64_t j = 0; j < cnt; j++) {
+            int64_t idx = (int64_t)((uint64_t)sk[j] - (uint64_t)B.lo), e = (int64_t)g * B.sp + idx;
+            for (int sc = 0; sc < S; sc++) B.v[(size_t)(2 * sc) * B.len + e] = sk[cnt * (1 + sc) + j];
+        }
+        for (int64_t j = 0; j < cnt; j++) {
+            int64_t idx = (int64_t)((uint64_t)sk[j] - (uint64_t)B.lo);
+            uint64_t *w = &B.occ[(size_t)g * B.nw + (idx >> 6)], bit = 1ULL << (idx & 63);
+            int r = B.v[(int64_t)g * B.sp + idx] > 0;
+            if (r && !(*w & bit)) { *w |= bit; B.rest[g]++; }
+            if (!r && (*w & bit)) { *w &= ~bit; B.rest[g]--; }
+        }
+    }
+    B.best0 = occ_prev(B.occ, B.sp);
+    B.best1 = ng > 1 ? occ_next(B.occ + B.nw, -1, B.sp) : B.sp;
+
+    int64_t lead[AURA_MAX_GROUPS] = {0};
+    uint8_t has_lead[AURA_MAX_GROUPS] = {0};
+    int dirs[AURA_MAX_GROUPS];
+    for (int g = 0; g < ng; g++) {
+        dirs[g] = s->group_dirs[g];
+        if (dirs[g] == 0) dirs[g] = (g == 0 && ng >= 2) ? -1 : 1;
+    }
+    uint32_t genv = 0;
+    const int32_t dk = view ? view->depth_k : 0, dcap = dk <= 64 ? dk : 64;
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        int is_snap = snapv && snapv[m] != 0;
+        genv += (uint32_t)is_snap;
+        /* a snapshot's stale levels per group: resting at its start and not touched by it */
+        int64_t stale[AURA_MAX_GROUPS];
+        if (is_snap)
+            for (int g = 0; g < ng; g++) stale[g] = B.rest[g];
+        for (int g = 0; g < ng; g++) {
+            int64_t cnt = gc[g][m];
+            if (cnt <= 0) continue;
+            if (rebuild_px) {
+                int64_t *p = px + pos, r0 = lres[pos];
+                int hb = g == 0 ? B.best0 >= 0 : (g == 1 && B.best1 < B.sp);
+                if (g < 2 && hb) {
+                    int64_t bp = (int64_t)((uint64_t)B.lo + (uint64_t)(g == 0 ? B.best0 : B.best1));
+                    p[0] = g == 0 ? wdiff(bp, r0) : wadd(bp, r0);
+                } else if (has_lead[g]) {
+                    p[0] = dirs[g] < 0 ? wdiff(lead[g], r0) : wadd(lead[g], r0);
+                } else {
+                    p[0] = wadd(init_px[g], r0);
+                }
+                lead[g] = p[0];
+                has_lead[g] = 1;
+                for (int64_t k = 1; k < cnt; k++) {
+                    int64_t pg = (ladder_mode == 1 && g < 2) ? flat_next_gap(&B, g, p[k - 1]) : 1;
+                    p[k] = dirs[g] < 0 ? wdiff(p[k - 1], wadd(lres[pos + k], pg)) : wadd(p[k - 1], wadd(lres[pos + k], pg));
+                }
+            }
+            for (int64_t k = 0; k < cnt; k++) {
+                int64_t i = pos + k;
+                uint64_t ui = (uint64_t)keys[i] - (uint64_t)B.lo;
+                if (ui >= (uint64_t)B.sp) {
+                    int grc = flat_grow(&B, ws, keys[i], max_sp);
+                    if (grc <= 0) { rc = grc; goto done; }
+                    ui = (uint64_t)keys[i] - (uint64_t)B.lo;
+                }
+                int64_t idx = (int64_t)ui, e = (int64_t)g * B.sp + idx;
+                uint64_t *w = &B.occ[(size_t)g * B.nw + (idx >> 6)], bit = 1ULL << (idx & 63);
+                if (is_snap) { /* first touch: the level is as it was when the message began */
+                    stale[g] -= B.gen[e] != genv && (*w & bit);
+                    B.gen[e] = genv;
+                }
+                int64_t nv0 = 0;
+                for (int sc = 0; sc < S; sc++) {
+                    if (sc > 0 && !sres[sc]) continue;
+                    int64_t *cp = B.v + (size_t)(2 * sc) * B.len + e, *pp = cp + B.len;
+                    uint8_t spc = sspc[sc][i];
+                    int64_t cur = *cp, prv = *pp;
+                    int64_t nv = wadd(cur, sres[sc][i]);
+                    nv = spc == 1 ? 0 : nv;
+                    nv = spc == 2 ? prv : nv;
+                    nv = spc == 3 ? cur : nv;
+                    *pp = spc == 3 ? prv : cur;
+                    *cp = nv;
+                    if (sout[sc]) sout[sc][i] = nv;
+                    if (sc == 0) nv0 = nv;
+                }
+                if (nv0 > 0) {
+                    B.rest[g] += !(*w & bit);
+                    *w |= bit;
+                    if (g == 0 && idx > B.best0) B.best0 = idx;
+                    if (g == 1 && idx < B.best1) B.best1 = idx;
+                } else {
+                    B.rest[g] -= (*w & bit) != 0;
+                    *w &= ~bit;
+                    if (g == 0 && idx == B.best0) B.best0 = occ_prev(B.occ, idx);
+                    if (g == 1 && idx == B.best1) B.best1 = occ_next(B.occ + B.nw, idx, B.sp);
+                }
+            }
+            pos += cnt;
+        }
+        if (is_snap) {
+            /* 7.6: every resting level not touched by this message, in any group, is cleared; walk the resting
+               levels only (from the best outward on the two sides), and only until the group's stale levels are
+               gone: a snapshot that lists the whole book has none, and its best prices are already exact */
+            for (int g = 0; g < ng; g++) {
+                if (stale[g] <= 0) continue;
+                uint64_t *bm = B.occ + (size_t)g * B.nw;
+                int64_t k, nb = g == 1 ? B.sp : -1;
+                if (g == 0) k = B.best0;
+                else if (g == 1) k = B.best1;
+                else k = occ_next(bm, -1, B.sp);
+                while (stale[g] > 0 && k >= 0 && k < B.sp) {
+                    int64_t e = (int64_t)g * B.sp + k, nxt = g == 0 ? occ_prev(bm, k) : occ_next(bm, k, B.sp);
+                    if (B.gen[e] != genv) {
+                        for (int sc = 0; sc < S; sc++) {
+                            int64_t *cp = B.v + (size_t)(2 * sc) * B.len + e;
+                            cp[B.len] = *cp;
+                            *cp = 0;
+                        }
+                        bm[k >> 6] &= ~(1ULL << (k & 63));
+                        B.rest[g]--;
+                        stale[g]--;
+                    } else if (g == 0 && nb < 0) {
+                        nb = k;   /* the first survivor from the top: the new best bid */
+                    } else if (g == 1 && nb == B.sp) {
+                        nb = k;   /* from the bottom: the new best ask */
+                    }
+                    k = nxt;
+                }
+                /* no survivor seen yet: the next resting level (all that remain survive), or none */
+                if (g == 0) B.best0 = nb >= 0 ? nb : (k >= 0 && k < B.sp ? k : -1);
+                if (g == 1) B.best1 = nb < B.sp ? nb : (k >= 0 && k < B.sp ? k : B.sp);
+            }
+        }
+        if (dk > 0) {
+            int64_t base = (p_row0 + m) * dk;
+            for (int g = 0; g < 2; g++) {
+                int64_t k = g == 0 ? B.best0 : (ng > 1 ? B.best1 : B.sp);
+                const uint64_t *bm = B.occ + (size_t)(g < ng ? g : 0) * B.nw;
+                void *opx = g == 0 ? view->bid_px : view->ask_px, *oqt = g == 0 ? view->bid_qty : view->ask_qty;
+                for (int32_t d = 0; d < dcap; d++) {
+                    int have = g == 0 ? k >= 0 : (ng > 1 && k < B.sp);
+                    int64_t pv = have ? (int64_t)((uint64_t)B.lo + (uint64_t)k) : INT64_MIN;
+                    int64_t qv = have ? B.v[(int64_t)g * B.sp + k] : 0;
+                    if (view->as_float) {
+                        ((double *)opx)[base + d] = pv == INT64_MIN ? NAN : (double)pv / p10_px;
+                        ((double *)oqt)[base + d] = (double)qv / p10_qt;
+                    } else {
+                        ((int64_t *)opx)[base + d] = pv;
+                        ((int64_t *)oqt)[base + d] = qv;
+                    }
+                    if (have) k = g == 0 ? occ_prev(bm, k) : occ_next(bm, k, B.sp);
+                }
+            }
+        }
+    }
+done:
+    return rc;
 }
 
 /* One group run of ladder mode 2 (lead_run8): price p0 on row 0, then each row one tick plus its residual past
@@ -8210,10 +8560,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         int prc = seed_parse(&seed_r, ws, seed_groups, n_state_cols, child_before);
         if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
         if (prc < 0) goto fail;
-        seed_parsed = 1;
-        if (ladder_mode != 2 && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
-            rc = AURA_ERR_NOMEM; goto fail;
-        }
+        seed_parsed = 1; /* loaded into the BookHT only if the block replays there (below) */
     }
 
     /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
@@ -8595,26 +8942,34 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     memset(dsink->out_ts_nulls + p_row0, 0, (size_t)n_parent);
             }
 
+            /* Flat-array replays (no hashing): dense_replay for mode-2 blocks without snapshots (prices known,
+               one row loop), flat_replay for the others (prices rebuilt in the pass, snapshots by generation);
+               a block whose keys spread too wide goes to the BookHT */
             int dense_done = 0;
-            if (ladder_mode == 2 && seed_parsed && n_state_cols > 0 && state_res[0] &&
-                s->key_mode == AURA_KEY_GROUP_PRICE) {
+            if (seed_parsed && n_state_cols > 0 && state_res[0] && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
+                const int64_t *snapv = (snap_slot >= 0 && col_i64[snap_slot]) ? col_i64[snap_slot] : NULL;
                 int has_snap = 0;
-                if (snap_slot >= 0 && col_i64[snap_slot])
-                    for (int64_t m = 0; m < n_parent && !has_snap; m++) has_snap = col_i64[snap_slot][m] != 0;
-                if (!has_snap) {
-                    int64_t *sout[MAX_STATE_COLS] = {0};
-                    for (int sc = 0; sc < n_state_cols; sc++)
-                        if (keep_state_col[sc]) sout[sc] = col_i64[state_slots[sc]];
-                    int drc = dense_replay(s, ws, n_parent, n_child, gc_local,
-                                           col_i64[s->slots[state_slots[0]].ref_a], n_state_cols,
-                                           state_res, state_spc, sout, depth_view ? dsink : NULL,
-                                           p_row0, p10_px, p10_qt);
-                    if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
-                    dense_done = drc == 1;
-                }
-                if (!dense_done && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
-                    rc = AURA_ERR_NOMEM; goto fail;
-                }
+                if (snapv)
+                    for (int64_t m = 0; m < n_parent && !has_snap; m++) has_snap = snapv[m] != 0;
+                int64_t *sout[MAX_STATE_COLS] = {0};
+                for (int sc = 0; sc < n_state_cols; sc++)
+                    if (keep_state_col[sc]) sout[sc] = col_i64[state_slots[sc]];
+                const int64_t *keys = col_i64[s->slots[state_slots[0]].ref_a];
+                int drc;
+                if (ladder_mode == 2 && !has_snap)
+                    drc = dense_replay(s, ws, n_parent, n_child, gc_local, keys, n_state_cols, state_res, state_spc,
+                                       sout, depth_view ? dsink : NULL, p_row0, p10_px, p10_qt);
+                else
+                    drc = flat_replay(s, ws, n_parent, n_child, gc_local,
+                                      ladder_slot >= 0 && ladder_res && ladder_mode != 2, ladder_mode,
+                                      ladder_slot >= 0 ? col_i64[ladder_slot] : NULL, ladder_res, init_px, keys, snapv,
+                                      n_state_cols, state_res, state_spc, sout, depth_view ? dsink : NULL, p_row0,
+                                      p10_px, p10_qt);
+                if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+                dense_done = drc == 1;
+            }
+            if (seed_parsed && !dense_done && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
+                rc = AURA_ERR_NOMEM; goto fail;
             }
             int64_t pos = 0;
             /* best prices and their window serve the ladder (modes 0 and 1) and the depth view */
