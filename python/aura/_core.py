@@ -91,6 +91,10 @@ AURA_PROFILE_FAST = 0
 AURA_PROFILE_DEFAULT = 1
 AURA_PROFILE_SMALL = 2
 
+AURA_OUT_F64 = 0x01
+AURA_OUT_BITMAP_VALS = 0x40
+AURA_OUT_BITMAP_NULLS = 0x80
+
 
 class AuraSlotC(Structure):
     _fields_ = [
@@ -366,6 +370,9 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_select_blocks_by.restype = c_int
     lib.aura_file_block_time_range.argtypes = [c_void_p, c_int, c_int64, POINTER(c_int64), POINTER(c_int64)]
     lib.aura_file_block_time_range.restype = c_int
+    if hasattr(lib, "aura_file_blocks_aligned"):
+        lib.aura_file_blocks_aligned.argtypes = [c_void_p, c_int64, c_int64]
+        lib.aura_file_blocks_aligned.restype = c_int
 
     lib.aura_file_read_blocks.argtypes = [
         c_void_p, c_int64, c_int64, POINTER(AuraMaskC),

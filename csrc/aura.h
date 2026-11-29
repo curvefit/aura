@@ -175,14 +175,29 @@ typedef struct {
     const int64_t *hi;
 } AuraColIn;
 
+/* Flags for AuraColOut.out_is_f64 (aura_file_read_blocks):
+   - 0: native values (int64_t[N] for INT64 and as ticks for scaled FLOAT64, uint8_t[N] for BOOL)
+   - AURA_OUT_F64 (0x01; any of the low six bits): double[N] for INT64 / FLOAT64
+   - AURA_OUT_BITMAP_VALS (0x40): BOOL slot as an LSB-first 1-bit bitmap (ceil(N/8) bytes, Arrow layout)
+   - AURA_OUT_BITMAP_NULLS (0x80): nulls as an LSB-first validity bitmap (1 = valid, 0 = null; the unused bits
+     of the last byte are 1)
+   Bitmaps need every block of the range but the last to hold a multiple of 8 rows on the slot's axis
+   (aura_file_blocks_aligned), else the read fails with AURA_ERR_ARGS; aura_file_read_flat refuses them. */
+enum {
+    AURA_OUT_F64          = 0x01,
+    AURA_OUT_BITMAP_VALS  = 0x40,
+    AURA_OUT_BITMAP_NULLS = 0x80
+};
+
 /* Output column slice for reading:
    - data points to caller buffer:
-       * int64_t[N] for INT64 (unless out_is_f64 != 0, then double[N])
-       * double[N] for FLOAT64 (unless out_is_f64 == 0 and raw ticks requested, then int64_t[N])
-       * uint8_t[N] for BOOL
+       * int64_t[N] for INT64 (unless (out_is_f64 & 0x3F) != 0, then double[N])
+       * double[N] for FLOAT64 (unless (out_is_f64 & 0x3F) == 0 and raw ticks requested, then int64_t[N])
+       * uint8_t[N] for BOOL (or ceil(N/8) bytes LSB-first bitmap when AURA_OUT_BITMAP_VALS is set)
        * uint8_t[16 * N] for BYTES16
        * int32_t[N] dict IDs for STR
-   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid)
+   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid), or ceil(N/8) bytes Arrow validity bitmap (1 = valid, 0 = NULL)
+            when AURA_OUT_BITMAP_NULLS is set
    - hi: INT64 slot with AURA_SF_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
      every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
      a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted. */
@@ -381,6 +396,10 @@ int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int6
    error (AURA_ERR_ARGS: no time slot, a bad order or block). */
 int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
                                int64_t *out_min, int64_t *out_max);
+
+/* Bit 0 (parent axis) / bit 1 (child axis) set when every block of [b0, b1) but the last has a row count
+   divisible by 8 on that axis: then bitmap output (AURA_OUT_BITMAP_*) is allowed, also on many threads. */
+int aura_file_blocks_aligned(const AuraFile *f, int64_t b0, int64_t b1);
 
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,

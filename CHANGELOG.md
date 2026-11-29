@@ -47,6 +47,10 @@ Reported by @lainlarp in #13 to #28.
   decoder (`VPSHUFB` for up to 32 symbols, `VPERMT2W` for up to 64 and for 8x8 / 4x16 context tables, a
   16-wide gather otherwise), 32-wide dictionary lookups and the decimal scaling above. The rANS table of the
   gather path lives in a per-thread buffer (up to 65,536 entries) instead of on the stack.
+- `aura.read(..., as_arrow=True)` gets boolean values and validity masks as 1-bit Arrow bitmaps written by
+  the core (`AURA_OUT_BITMAP_VALS`, `AURA_OUT_BITMAP_NULLS`, allowed when the blocks hold whole bytes of
+  rows: `aura_file_blocks_aligned`) and builds each Arrow dictionary once per open file. Flip-coded boolean
+  columns are decoded straight into the caller's buffer (bytes or bitmap) without an `int64` copy.
 
 ### Benchmarks
 

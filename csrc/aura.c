@@ -3952,7 +3952,100 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
 #endif
 }
 
+/* Direct VPCLMULQDQ prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
+static void simd_prefix_xor_bitmap(const int64_t *restrict flips, uint8_t *restrict dst_bits, int64_t n) {
+    if (n <= 0) return;
+    uint32_t carry_bit = 0;
+    int64_t i = 0;
+#if defined(AURA_HAS_AVX2) && defined(__PCLMUL__)
+    const __m128i ones = _mm_set1_epi8(-1);
+    for (; i + 16 <= n; i += 16) {
+        uint8_t tmp[16];
+        for (int j = 0; j < 16; j++) tmp[j] = (uint8_t)(flips[i + j] & 1);
+        __m128i pk = _mm_loadu_si128((const __m128i *)tmp);
+        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_slli_epi16(pk, 7));
+        uint32_t px = (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(_mm_cvtsi32_si128((int)m), ones, 0));
+        uint16_t out16 = (uint16_t)((px ^ (0u - carry_bit)) & 0xFFFFu);
+        memcpy(dst_bits + (i >> 3), &out16, 2);
+        carry_bit = (uint32_t)(out16 >> 15);
+    }
+#endif
+    uint8_t cur = (uint8_t)carry_bit;
+    for (; i + 8 <= n; i += 8) {
+        uint8_t b = 0;
+        for (int j = 0; j < 8; j++) {
+            cur ^= (uint8_t)(flips[i + j] & 1);
+            b |= (uint8_t)(cur << j);
+        }
+        dst_bits[i >> 3] = b;
+    }
+    if (i < n) {
+        uint8_t b = 0;
+        for (int j = 0; i + j < n; j++) {
+            cur ^= (uint8_t)(flips[i + j] & 1);
+            b |= (uint8_t)(cur << j);
+        }
+        dst_bits[i >> 3] = b;
+    }
+}
 
+/* Pack uint8_t[n] flags into LSB-first 1-bit Arrow bitmap:
+   - invert == 0: bit = (src[k] != 0)
+   - invert == 1: bit = (src[k] == 0)  (Arrow validity bitmap: 1 = valid, 0 = null)
+   - pad_ones != 0: set trailing unused bits in the final partial byte to 1 */
+static void pack_u8_to_bitmap(const uint8_t *restrict src, int64_t n, uint8_t *restrict dst_bits,
+                              int invert, int pad_ones) {
+    if (n <= 0) return;
+    int64_t nbytes = (n + 7) >> 3;
+    if (!src) {
+        memset(dst_bits, invert ? 0xFF : 0x00, (size_t)nbytes);
+        if (!invert && pad_ones && (n & 7)) dst_bits[nbytes - 1] |= (uint8_t)(0xFFu << (n & 7));
+        if (invert && !pad_ones && (n & 7)) dst_bits[nbytes - 1] &= (uint8_t)((1u << (n & 7)) - 1u);
+        return;
+    }
+    int64_t i = 0;
+#ifdef AURA_HAS_AVX2
+    const __m256i zero = _mm256_setzero_si256();
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        uint32_t eq0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero));
+        uint32_t bits = invert ? eq0 : ~eq0;
+        memcpy(dst_bits + (i >> 3), &bits, 4);
+    }
+#endif
+    for (; i + 8 <= n; i += 8) {
+        uint8_t b = 0;
+        for (int j = 0; j < 8; j++) {
+            uint8_t bit = invert ? (uint8_t)(src[i + j] == 0) : (uint8_t)(src[i + j] != 0);
+            b |= (uint8_t)(bit << j);
+        }
+        dst_bits[i >> 3] = b;
+    }
+    if (i < n) {
+        uint8_t b = pad_ones ? (uint8_t)(0xFFu << (n & 7)) : 0;
+        for (int j = 0; i + j < n; j++) {
+            uint8_t bit = invert ? (uint8_t)(src[i + j] == 0) : (uint8_t)(src[i + j] != 0);
+            b |= (uint8_t)(bit << j);
+        }
+        dst_bits[i >> 3] = b;
+    }
+}
+
+/* out_is_f64 of AuraColOut: any of its low six bits asks for doubles (it was a 0 / 1 flag), the top two
+   for bitmaps (AURA_OUT_BITMAP_VALS, AURA_OUT_BITMAP_NULLS) */
+#define OUT_F64_BITS 0x3Fu
+#define OUT_BITMAPS  (AURA_OUT_BITMAP_VALS | AURA_OUT_BITMAP_NULLS)
+
+static inline void emit_nulls_col(const uint8_t *col_null, int64_t n, const AuraColOut *o, int64_t off) {
+    if (!o || !o->nulls || n <= 0) return;
+    if ((o->out_is_f64 & AURA_OUT_BITMAP_NULLS) && ((off & 7) == 0)) {
+        pack_u8_to_bitmap(col_null, n, o->nulls + (off >> 3), 1, 1);
+    } else if (col_null) {
+        memcpy(o->nulls + off, col_null, (size_t)n);
+    } else {
+        memset(o->nulls + off, 0, (size_t)n);
+    }
+}
 
 static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *restrict dst, int use_nt, int do_fence) {
     (void)use_nt; (void)do_fence;
@@ -4125,13 +4218,14 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
 
 /* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA & optional NT stream) */
 static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
-                             uint8_t scale, int out_is_f64, void *dst_base, uint8_t *dst_nulls_base,
+                             uint8_t scale, uint8_t out_flags, void *dst_base, uint8_t *dst_nulls_base,
                              int64_t dst_offset, int use_nt) {
-    if (dst_nulls_base && nulls) memcpy(dst_nulls_base + dst_offset, nulls, (size_t)n);
-    else if (dst_nulls_base) memset(dst_nulls_base + dst_offset, 0, (size_t)n);
+    AuraColOut tmp_o = {dst_base, dst_nulls_base, out_flags, NULL};
+    emit_nulls_col(nulls, n, &tmp_o, dst_offset);
     if (!dst_base || n <= 0) return;
 
-    if (!out_is_f64) {
+    int want_f64 = (out_flags & OUT_F64_BITS) != 0;
+    if (!want_f64) {
         emit_i64_strip(src, n, (int64_t *)dst_base + dst_offset, use_nt, 1);
         return;
     }
@@ -7439,7 +7533,7 @@ static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64
                                 const AuraColOut *o, int64_t off, int64_t n) {
     int64_t m = ws->exc_n[i];
     const int64_t *rows = ws->exc_buf[i], *dlt = rows + m, *hw = dlt + m;
-    if (o->out_is_f64) {
+    if (o->out_is_f64 & OUT_F64_BITS) {
         double *dst = (double *)o->data + off, p10 = P10D[scale <= 18 ? scale : 0];
         for (int64_t j = 0; j < m; j++) {
             uint64_t lo = (uint64_t)ticks[rows[j]] + (uint64_t)dlt[j];
@@ -7866,6 +7960,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     int64_t *col_i64[AURA_MAX_SLOTS]   = {0};
     uint8_t *col_null[AURA_MAX_SLOTS]  = {0};
     uint8_t  col_direct[AURA_MAX_SLOTS] = {0};
+    uint8_t  col_emitted[AURA_MAX_SLOTS] = {0};
+    uint8_t  slot_needed_later[AURA_MAX_SLOTS] = {0};
     int64_t *gc_local[AURA_MAX_GROUPS] = {0};
     int64_t *res_buf = ws->res_buf;
     uint8_t *spc_buf = ws->spc_buf;
@@ -7875,6 +7971,22 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
     int rc = AURA_ERR_CORRUPT;
+
+    {
+        int any_axis1_exec = (dsink != NULL);
+        for (uint32_t j = 0; j < s->num_slots; j++) {
+            if (!mask_has(exec_mask, j)) continue;
+            const AuraSlot *sj = &s->slots[j];
+            if (sj->axis == 1) any_axis1_exec = 1;
+            if (sj->ref_a < j) slot_needed_later[sj->ref_a] = 1;
+            if (sj->ref_b < j) slot_needed_later[sj->ref_b] = 1;
+            if (sj->ctx_slot < j) slot_needed_later[sj->ctx_slot] = 1;
+            if ((sj->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sj->cond_slot < j)
+                slot_needed_later[sj->cond_slot] = 1;
+        }
+        if (any_axis1_exec && snap_slot >= 0) slot_needed_later[snap_slot] = 1;
+        if (dsink && dsink->out_ts && s->ts_slot >= 0) slot_needed_later[s->ts_slot] = 1;
+    }
 
     /* Child axis header */
     int64_t init_px[AURA_MAX_GROUPS] = {0};
@@ -8046,13 +8158,14 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (hn) {
                     if (DEC_LANE(&sub, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
                     if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].nulls) {
-                        for (int64_t k = 0; k < n; k++) out_cols[i].nulls[off + k] = (uint8_t)(res_buf[k] != 0);
+                        for (int64_t k = 0; k < n; k++) spc_buf[k] = (uint8_t)(res_buf[k] != 0);
+                        emit_nulls_col(spc_buf, n, &out_cols[i], off);
                     }
-                } else if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].nulls) {
-                    memset(out_cols[i].nulls + off, 0, (size_t)n);
+                } else if (out_cols && mask_has(want_mask, (uint32_t)i)) {
+                    emit_nulls_col(NULL, n, &out_cols[i], off);
                 }
-            } else if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].nulls) {
-                memset(out_cols[i].nulls + off, 0, (size_t)n);
+            } else if (out_cols && mask_has(want_mask, (uint32_t)i)) {
+                emit_nulls_col(NULL, n, &out_cols[i], off);
             }
             if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data) {
                 uint8_t *dst16 = (uint8_t *)out_cols[i].data + 16 * off;
@@ -8061,14 +8174,13 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             continue;
         }
 
+        int want_this = (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data != NULL);
+        int want_f64  = want_this ? ((out_cols[i].out_is_f64 & OUT_F64_BITS) != 0) : 0;
+
         /* Zero-copy direct decode into caller's int64 buffer when eligible! */
-        if (out_cols && mask_has(want_mask, (uint32_t)i) && out_cols[i].data &&
-            !out_cols[i].out_is_f64 && sl->phys_kind == AURA_KIND_INT64 && n > 0) {
+        if (want_this && !want_f64 && sl->phys_kind == AURA_KIND_INT64 && n > 0) {
             col_i64[i] = (int64_t *)out_cols[i].data + off;
             col_direct[i] = 1;
-        } else {
-            col_i64[i] = ws_get_col(ws, i, n);
-            if (!col_i64[i]) { rc = AURA_ERR_NOMEM; goto fail; }
         }
         if (sl->slot_flags & AURA_SF_NULLABLE) {
             col_null[i] = ws_get_null(ws, i, n);
@@ -8077,6 +8189,12 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
         int nctx = 1;
         build_slot_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_slot, ctx_buf, &nctx);
+
+        if (!col_i64[i] && !(want_this && sl->phys_kind == AURA_KIND_BOOL && !slot_needed_later[i] &&
+                             sl->pred_op == AURA_OP_FLIP && !(sl->slot_flags & (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_EXCEPTIONS)))) {
+            col_i64[i] = ws_get_col(ws, i, n);
+            if (!col_i64[i]) { rc = AURA_ERR_NOMEM; goto fail; }
+        }
 
         /* Coupled OP_LADDER & OP_STATE: batch-decode SIMD residual lanes first, then replay once! */
         if ((int)i == ladder_slot) {
@@ -8198,7 +8316,32 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             } else if (op == AURA_OP_FLIP) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
                 else if (n <= 1 && skip_lane(&r) < 0) goto fail;
-                if (n == 0) {
+                if (want_this && sl->phys_kind == AURA_KIND_BOOL && !slot_needed_later[i] &&
+                    !(sl->slot_flags & (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_EXCEPTIONS))) {
+                    /* straight into the caller's buffer, as bytes or as a bitmap */
+                    int want_bmap = (out_cols[i].out_is_f64 & AURA_OUT_BITMAP_VALS) && ((off & 7) == 0);
+                    if (n == 0) {
+                        /* nothing to produce */
+                    } else if (is_const && n > 1 && res_buf[0] == 0) {
+                        int v0 = (int)(seed0[i] & 1);
+                        if (want_bmap) pack_u8_to_bitmap(NULL, n, (uint8_t *)out_cols[i].data + (off >> 3), v0, 0);
+                        else memset((uint8_t *)out_cols[i].data + off, v0, (size_t)n);
+                    } else if (n == 1) {
+                        uint8_t v0 = (uint8_t)(seed0[i] & 1);
+                        if (want_bmap) ((uint8_t *)out_cols[i].data)[off >> 3] = v0;
+                        else ((uint8_t *)out_cols[i].data)[off] = v0;
+                    } else {
+                        memmove(res_buf + 1, res_buf, sizeof(int64_t) * (size_t)(n - 1));
+                        if (want_bmap) {
+                            res_buf[0] = seed0[i] & 1;
+                            simd_prefix_xor_bitmap(res_buf, (uint8_t *)out_cols[i].data + (off >> 3), n);
+                        } else {
+                            simd_prefix_xor_u8(res_buf, (uint8_t *)out_cols[i].data + off, n, (uint8_t)seed0[i]);
+                        }
+                    }
+                    emit_nulls_col(col_null[i], n, &out_cols[i], off);
+                    col_emitted[i] = 1;
+                } else if (n == 0) {
                     /* nothing to produce */
                 } else if (is_const && n > 1 && res_buf[0] == 0) {
                     int64_t v0 = seed0[i] & 1;
@@ -8479,19 +8622,21 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     /* Emit requested columns into caller buffers */
     if (out_cols) {
         for (uint32_t i = 0; i < s->num_slots; i++) {
-            if (!mask_has(want_mask, (uint32_t)i)) continue;
+            if (!mask_has(want_mask, (uint32_t)i) || col_emitted[i]) continue;
             const AuraSlot *sl = &s->slots[i];
             if (sl->phys_kind == AURA_KIND_BYTES16 || !out_cols[i].data) continue;
             int64_t n   = (sl->axis == 0) ? n_parent : n_child;
             int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
             if (sl->phys_kind == AURA_KIND_BOOL) {
-                uint8_t *dst = (uint8_t *)out_cols[i].data + off;
                 const int64_t *xv = col_i64[i];
-                for (int64_t k = 0; k < n; k++) dst[k] = (uint8_t)(xv[k] != 0);
-                if (out_cols[i].nulls) {
-                    if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
-                    else memset(out_cols[i].nulls + off, 0, (size_t)n);
+                if ((out_cols[i].out_is_f64 & AURA_OUT_BITMAP_VALS) && ((off & 7) == 0)) {
+                    for (int64_t k = 0; k < n; k++) spc_buf[k] = (uint8_t)(xv[k] != 0);
+                    pack_u8_to_bitmap(spc_buf, n, (uint8_t *)out_cols[i].data + (off >> 3), 0, 0);
+                } else {
+                    uint8_t *dst = (uint8_t *)out_cols[i].data + off;
+                    for (int64_t k = 0; k < n; k++) dst[k] = (uint8_t)(xv[k] != 0);
                 }
+                emit_nulls_col(col_null[i], n, &out_cols[i], off);
             } else if (sl->phys_kind == AURA_KIND_STR) {
                 /* A present row must hold a valid id; NULL / omitted rows carry a forward-filled (or 0) value,
                    so they may also be 0 in an empty dictionary. */
@@ -8510,15 +8655,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     if ((uint64_t)xv[k] >= (absent ? lim_absent : lim)) { rc = AURA_ERR_CORRUPT; goto fail; }
                     dst[k] = (int32_t)xv[k];
                 }
-                if (out_cols[i].nulls) {
-                    if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
-                    else memset(out_cols[i].nulls + off, 0, (size_t)n);
-                }
+                emit_nulls_col(col_null[i], n, &out_cols[i], off);
             } else if (col_direct[i]) {
-                if (out_cols[i].nulls) {
-                    if (col_null[i]) memcpy(out_cols[i].nulls + off, col_null[i], (size_t)n);
-                    else memset(out_cols[i].nulls + off, 0, (size_t)n);
-                }
+                emit_nulls_col(col_null[i], n, &out_cols[i], off);
                 if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
                     rc = apply_int_exceptions(ws, i, col_i64[i], sl->scale, &out_cols[i], off, n);
                     if (rc != AURA_OK) goto fail;
@@ -8527,7 +8666,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 int exc = (sl->slot_flags & AURA_SF_EXCEPTIONS) != 0;
                 int wide = exc && sl->phys_kind == AURA_KIND_INT64;
                 /* a double's exceptions cannot be ticks: such a FLOAT64 slot is only handed out as doubles */
-                if (exc && !wide && !out_cols[i].out_is_f64) { rc = AURA_ERR_ARGS; goto fail; }
+                if (exc && !wide && !(out_cols[i].out_is_f64 & OUT_F64_BITS)) { rc = AURA_ERR_ARGS; goto fail; }
                 emit_numeric_col(col_i64[i], col_null[i], n, sl->scale, out_cols[i].out_is_f64,
                                  out_cols[i].data, out_cols[i].nulls, off, use_nt);
                 if (wide) {
@@ -10403,10 +10542,29 @@ static int run_read_job(ReadJob *J, int32_t nthreads) {
     return J->rc;
 }
 
+/* Bitmap output writes whole bytes, so every block but the last of the range must hold a multiple of 8 rows
+   on the axis of a slot read as a bitmap (else two blocks would share a byte) */
+int aura_file_blocks_aligned(const AuraFile *f, int64_t b0, int64_t b1) {
+    if (!f || b0 < 0 || b1 < b0 || b1 > f->nblocks) return 0;
+    int mask = 3; /* bit 0 = parent 8-row aligned, bit 1 = child 8-row aligned */
+    for (int64_t b = b0; b + 1 < b1 && mask; b++) {
+        if (f->blocks[b].parent_rows & 7) mask &= ~1;
+        if (f->blocks[b].child_rows & 7)  mask &= ~2;
+    }
+    return mask;
+}
+
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
                           const AuraMask *want_mask, AuraColOut *out_cols,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
     if (!f || !want_mask || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    if (out_cols) {
+        int aligned = aura_file_blocks_aligned(f, b0, b1);
+        for (uint32_t i = 0; i < f->schema.num_slots; i++)
+            if (mask_has(want_mask, i) && (out_cols[i].out_is_f64 & OUT_BITMAPS) &&
+                !((aligned >> f->schema.slots[i].axis) & 1))
+                return AURA_ERR_ARGS;
+    }
     if (b0 == b1) return AURA_OK;
 
     AuraMask exec_mask;
@@ -10442,6 +10600,8 @@ int aura_file_read_flat(const AuraFile *f, int64_t b0, int64_t b1, const AuraMas
     if (f->schema.num_groups == 0 || !out_group_counts) return AURA_ERR_ARGS;
     for (int g = 0; g < f->schema.num_groups; g++)
         if (!out_group_counts[g]) return AURA_ERR_ARGS;
+    for (uint32_t i = 0; i < f->schema.num_slots; i++) /* bitmaps only through aura_file_read_blocks */
+        if (mask_has(want_mask, i) && (out_cols[i].out_is_f64 & OUT_BITMAPS)) return AURA_ERR_ARGS;
     if (flat_cols)
         for (uint32_t i = 0; i < f->schema.num_slots; i++) {
             const AuraColOut *o = &out_cols[i], *fo = &flat_cols[i];
