@@ -2,7 +2,8 @@
    level table of a block (the sorted distinct prices its rows and its starting book use, per group), the level
    numbers of its rows, their two codings (mode 2: against the lead level and the row before; mode 3: against the
    group's previous run), the state items (delta, undo, same, wipe) replayed in arrays indexed by level number, and
-   the writer's book between blocks. Nothing here hashes a price or keeps a window in ticks.
+   the writer's book between blocks. Nothing here keeps a window in ticks; the only hashing is the writer's set of
+   a block's distinct prices (book_levels), which the reader never needs.
    May call: util, lane_encode.
    Included once by the unity file csrc/aura.c (the decode side is book_replay.c). */
 
@@ -55,61 +56,58 @@ static inline int64_t rank_of(const int64_t *t, int64_t n, int64_t v, int64_t hi
 
 /* The level table of one block (7.4) and the level number of every child row. px: the rows' prices, per message
    the groups in order (gc); start: the book before the block (NULL: empty). tab gets T prices (group 0 ascending,
-   then group 1, ...), lvl one level number per row. -1 without memory. */
+   then group 1, ...), lvl one level number per row. Per group, a hash set of the prices finds the distinct ones
+   (blocks list a few thousand prices hundreds of thousands of times), only those are sorted, and each row's
+   rank comes back from the set. -1 without memory. */
 static int book_levels(const AuraSchema *s, int64_t n_parent, int64_t n_child, int64_t *const *gc, const int64_t *px,
                        const WBook *start, LevelLayout *L, int64_t **tab_out, int64_t *lvl) {
     const int ng = s->num_groups;
-    int64_t rows[AURA_MAX_GROUPS] = {0};
+    int64_t rows[AURA_MAX_GROUPS] = {0}, most = 1, tot = 0;
     for (int g = 0; g < ng; g++) {
         for (int64_t m = 0; m < n_parent; m++) rows[g] += gc[g][m];
         if (start) rows[g] += start->n[g];
+        most = rows[g] > most ? rows[g] : most;
+        tot += rows[g];
     }
-    int64_t tot = 0;
-    for (int g = 0; g < ng; g++) tot += rows[g];
-    int64_t *tab = (int64_t *)malloc(sizeof(int64_t) * (size_t)(tot ? tot : 1));
-    int64_t *fill[AURA_MAX_GROUPS];
-    if (!tab) return -1;
-    /* gather each group's prices into its part of tab, then sort and keep the distinct ones in place */
-    int64_t at = 0;
-    for (int g = 0; g < ng; g++) { fill[g] = tab + at; at += rows[g]; }
-    int64_t pos = 0;
-    for (int64_t m = 0; m < n_parent; m++)
-        for (int g = 0; g < ng; g++) {
-            int64_t c = gc[g][m];
-            memcpy(fill[g], px + pos, sizeof(int64_t) * (size_t)c);
-            fill[g] += c;
-            pos += c;
-        }
     (void)n_child;
+    int64_t *tab = (int64_t *)malloc(sizeof(int64_t) * (size_t)(tot ? tot : 1));
+    HistHT ht = {0};
+    if (!tab || hht_reserve(&ht, most) < 0) { free(tab); hht_free(&ht); return -1; }
     int64_t T = 0;
-    at = 0;
     for (int g = 0; g < ng; g++) {
-        int64_t *seg = tab + at;
-        if (start && start->n[g]) memcpy(fill[g], start->px[g], sizeof(int64_t) * (size_t)start->n[g]);
-        qsort(seg, (size_t)rows[g], sizeof(int64_t), cmp_i64_asc);
-        int64_t u = 0;
-        for (int64_t j = 0; j < rows[g]; j++)
-            if (u == 0 || seg[j] != seg[u - 1]) seg[u++] = seg[j];
+        int64_t *seg = tab + T, u = 0, pos = 0;
+        hht_clear(&ht);
+        for (int64_t m = 0; m < n_parent; m++)
+            for (int h = 0; h < ng; h++) {
+                int64_t c = gc[h][m];
+                if (h == g)
+                    for (int64_t k = pos; k < pos + c; k++) {
+                        HistEnt *e = hht_insert(&ht, (uint64_t)px[k]);
+                        if (e->cnt++ == 0) seg[u++] = px[k];
+                    }
+                pos += c;
+            }
+        for (int64_t j = 0; start && j < start->n[g]; j++) {
+            HistEnt *e = hht_insert(&ht, (uint64_t)start->px[g][j]);
+            if (e->cnt++ == 0) seg[u++] = start->px[g][j];
+        }
+        qsort(seg, (size_t)u, sizeof(int64_t), cmp_i64_asc);
+        for (int64_t j = 0; j < u; j++) hht_find(&ht, (uint64_t)seg[j])->sym = (uint32_t)j;
         L->off[g] = T;
         L->cnt[g] = u;
-        if (T != at) memmove(tab + T, seg, sizeof(int64_t) * (size_t)u);
+        pos = 0;
+        for (int64_t m = 0; m < n_parent; m++)
+            for (int h = 0; h < ng; h++) {
+                int64_t c = gc[h][m];
+                if (h == g)
+                    for (int64_t k = pos; k < pos + c; k++) lvl[k] = T + hht_find(&ht, (uint64_t)px[k])->sym;
+                pos += c;
+            }
         T += u;
-        at += rows[g];
     }
+    hht_free(&ht);
     L->T = T;
     L->wide = T > 65536;
-    /* rows to level numbers */
-    pos = 0;
-    int64_t hint[AURA_MAX_GROUPS];
-    for (int g = 0; g < ng; g++) hint[g] = -1;
-    for (int64_t m = 0; m < n_parent; m++)
-        for (int g = 0; g < ng; g++) {
-            const int64_t *t = tab + L->off[g];
-            for (int64_t k = 0; k < gc[g][m]; k++, pos++) {
-                hint[g] = rank_of(t, L->cnt[g], px[pos], hint[g]);
-                lvl[pos] = L->off[g] + hint[g];
-            }
-        }
     *tab_out = tab;
     return 0;
 }

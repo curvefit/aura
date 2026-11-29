@@ -486,7 +486,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent) < 0) {
                 rc = AURA_ERR_NOMEM; goto fail;
             }
-            if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_idx) < 0) goto fail;
+            if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, need_replay ? ws->lvl_idx : NULL) < 0)
+                goto fail;
             if (px_needed) book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
         } else if (state_ord[i] >= 0) {
             int sc = state_ord[i];
