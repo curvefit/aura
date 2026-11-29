@@ -17,8 +17,8 @@ L.aura_crc32.restype = ctypes.c_uint32
 I64MIN, I64MAX = -(1 << 63), (1 << 63) - 1
 
 
-def schema(slots, num_groups=0, block_target=65536, ts_slot=-1, key_mode=0, profile=1, group_dirs=None):
-    """slots: list of dict(name, kind, axis=0, scale=0, flags=0, op=0, ra=255, rb=255, cm=0, cs=255, cond=255)"""
+def schema(columns, num_groups=0, block_target=65536, ts_column=-1, key_mode=0, profile=1, group_dirs=None):
+    """columns: list of dict(name, kind, axis=0, scale=0, flags=0, op=0, ra=255, rb=255, cm=0, cs=255, cond=255)"""
     S = C.AuraSchemaC()
     L.aura_schema_init(byref(S))
     S.num_groups = num_groups
@@ -28,13 +28,13 @@ def schema(slots, num_groups=0, block_target=65536, ts_slot=-1, key_mode=0, prof
     for g in range(num_groups):
         S.group_names[g].value = f"g{g}".encode()
         S.group_dirs[g] = (group_dirs or [0] * 8)[g]
-    for d in slots:
-        i = L.aura_schema_add_slot(byref(S), d["name"].encode(), d["kind"], d.get("axis", 0), d.get("scale", 0),
+    for d in columns:
+        i = L.aura_schema_add_column(byref(S), d["name"].encode(), d["kind"], d.get("axis", 0), d.get("scale", 0),
                                    d.get("flags", 0), d.get("op", 0), d.get("ra", 255), d.get("rb", 255),
                                    d.get("cm", 0), d.get("cs", 255))
         assert i >= 0
-        S.slots[i].cond_slot = d.get("cond", 255)
-    S.ts_slot = ts_slot
+        S.columns[i].cond_column = d.get("cond", 255)
+    S.ts_column = ts_column
     return S
 
 
@@ -45,12 +45,12 @@ def write(S, batches, dicts=None):
     if rc != 0:
         return rc, None, None
     keep = []
-    for slot, strs in (dicts or {}).items():
+    for column, strs in (dicts or {}).items():
         bs = [x.encode() for x in strs]
         offs = np.zeros(len(bs) + 1, np.int64); offs[1:] = np.cumsum([len(x) for x in bs])
         blob = np.frombuffer(b"".join(bs) or b"\0", np.uint8)
         ids = np.zeros(len(bs), np.int32)
-        assert L.aura_writer_intern(w, slot, blob.ctypes.data, offs.ctypes.data, len(bs), ids.ctypes.data) == 0
+        assert L.aura_writer_intern(w, column, blob.ctypes.data, offs.ctypes.data, len(bs), ids.ctypes.data) == 0
     for (npar, nch, gcs, cols) in batches:
         cin = (C.AuraColInC * 255)()
         for i, (arr, nulls, is_f64) in enumerate(cols):
@@ -76,8 +76,8 @@ def write(S, batches, dicts=None):
     p = L.aura_writer_buf_data(w, byref(n))
     data = ctypes.string_at(p, n.value)
     sch = L.aura_writer_schema(w).contents
-    final = [(sch.slots[i].pred_op, sch.slots[i].ref_a, sch.slots[i].ctx_mode, sch.slots[i].ctx_slot,
-              sch.slots[i].slot_flags, sch.slots[i].cond_slot) for i in range(sch.num_slots)]
+    final = [(sch.columns[i].pred_op, sch.columns[i].ref_a, sch.columns[i].ctx_mode, sch.columns[i].ctx_column,
+              sch.columns[i].column_flags, sch.columns[i].cond_column) for i in range(sch.num_columns)]
     L.aura_writer_close(w)
     return 0, data, final
 
@@ -93,7 +93,7 @@ class File:
             L.aura_file_close(self.f)
 
     def read(self, specs, b0=0, b1=None, nthreads=1, verify=1, with_gc=0):
-        """specs: {slot: (dtype, n, out_is_f64)} -> rc, {slot: (data, nulls)}"""
+        """specs: {column: (dtype, n, out_is_f64)} -> rc, {column: (data, nulls)}"""
         if b1 is None:
             b1 = L.aura_file_num_blocks(self.f)
         outs = (C.AuraColOutC * 255)()

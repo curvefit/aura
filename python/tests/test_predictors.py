@@ -153,7 +153,7 @@ def test_causal_dag_caps_transitive_fan_in() -> None:
     assert np.array_equal(got["c29"], cols["c29"])
 
     with aura._File(b, True) as f:
-        for idx in range(f.nslots):
+        for idx in range(f.ncolumns):
             want = aura._core.AuraMaskC()
             deps = aura._core.AuraMaskC()
             want.w[idx >> 6] = 1 << (idx & 63)

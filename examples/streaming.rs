@@ -79,7 +79,7 @@ fn main() -> aura::Result<()> {
 
     // Block-by-block scan with one reusable buffer
     let mut sc = scan(&path)?.with_columns(&["qty"])?;
-    let qty = sc.schema().slot_index("qty").unwrap();
+    let qty = sc.schema().column_index("qty").unwrap();
     let mut volume = 0i64;
     while let Some(blk) = sc.next_block()? {
         volume += blk.i64_slice(qty).unwrap().iter().sum::<i64>();

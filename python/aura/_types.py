@@ -23,8 +23,8 @@ from ._core import (
     AURA_KIND_FLOAT64,
     AURA_KIND_INT64,
     AURA_KIND_STR,
-    AURA_SF_NULLABLE,
-    AURA_SF_UNSIGNED,
+    AURA_COL_NULLABLE,
+    AURA_COL_UNSIGNED,
 )
 
 META_TYPES = "aura:types"
@@ -310,7 +310,7 @@ def _from_arrow(name: str, col: Any) -> Column:
                 f"column {name!r}: {t} value at row {bad} does not fit in 128 bits; "
                 "cast the column to a narrower decimal or string first"
             )
-        # values beyond int64 are kept exactly as exceptions (AURA_SF_EXCEPTIONS) with their high words
+        # values beyond int64 are kept exactly as exceptions (AURA_COL_EXCEPTIONS) with their high words
         wide = bool((hi != (lo >> 63)).any())
         return Column(name, logical, lo, nulls, hi=hi if wide else None)
     if types.is_fixed_size_binary(t) and t.byte_width == 16:

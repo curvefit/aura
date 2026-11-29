@@ -74,7 +74,7 @@ fn schema_limits_have_specific_messages() {
         "{e}"
     );
     let max: Vec<Col> = (0..255).map(|i| Col::int(&format!("c{i}"))).collect();
-    assert_eq!(Schema::new(max).unwrap().num_slots(), 255);
+    assert_eq!(Schema::new(max).unwrap().num_columns(), 255);
 
     let long = "x".repeat(64);
     let e = Schema::new([Col::int(&long)]).unwrap_err();

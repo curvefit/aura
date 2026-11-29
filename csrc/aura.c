@@ -1,4 +1,4 @@
-/* Aura (.aura, format version 2) core
+/* Aura (.aura, format version 3) core
    - Two-axis relational model (Parent + optional Child groups)
    - Causal Column DAG (256-bit deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores

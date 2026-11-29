@@ -847,7 +847,7 @@ def pitch(results: dict) -> str:
     return "\n".join(L)
 
 
-CHART_THEMES = {  # validated categorical slots 1-3 and chart ink, light and dark
+CHART_THEMES = {  # validated categorical columns 1-3 and chart ink, light and dark
     "light": {"ink": "#1f2328", "muted": "#59636e", "grid": "#d1d9e0", "base": "#8c959f",
               "series": ["#2a78d6", "#eb6834", "#1baf7a"]},
     "dark": {"ink": "#f0f6fc", "muted": "#9198a1", "grid": "#30363d", "base": "#6e7681",

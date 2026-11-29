@@ -18,14 +18,14 @@ const WIDE: [i128; 8] = [
     i64::MAX as i128,
 ];
 
-/// A file with a time column and a 128-bit decimal column `d` (an `Int64` slot with exceptions, which
+/// A file with a time column and a 128-bit decimal column `d` (an `Int64` column with exceptions, which
 /// only the C API and the Python binding write), in blocks of 4 rows so one block holds only 64-bit values.
 fn wide_file(vals: &[i128]) -> Vec<u8> {
     let schema = Schema::new([Col::timestamp("ts"), Col::price("d", 2)])
         .unwrap()
         .with_block_size(4);
     let mut raw = *schema.raw();
-    raw.slots[1].slot_flags |= ffi::AURA_SF_EXCEPTIONS;
+    raw.columns[1].column_flags |= ffi::AURA_COL_EXCEPTIONS;
     let ts: Vec<i64> = (0..vals.len() as i64).collect();
     let lo: Vec<i64> = vals.iter().map(|&v| v as i64).collect();
     let hi: Vec<i64> = vals.iter().map(|&v| (v >> 64) as i64).collect();
@@ -108,8 +108,8 @@ fn read_builder_returns_values_beyond_i64() {
 fn scanner_exposes_the_high_words() {
     let f = File::from_bytes(wide_file(&WIDE)).unwrap();
     let mut sc = f.into_scanner().unwrap();
-    let d = sc.schema().slot_index("d").unwrap();
-    let ts = sc.schema().slot_index("ts").unwrap();
+    let d = sc.schema().column_index("d").unwrap();
+    let ts = sc.schema().column_index("ts").unwrap();
     let mut got = Vec::new();
     while let Some(blk) = sc.next_block().unwrap() {
         let lo = blk.i64_slice(d).unwrap();

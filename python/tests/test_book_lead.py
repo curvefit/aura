@@ -163,11 +163,11 @@ def test_two_state_columns(lead: bool) -> None:
     par, groups, child = two_state_book()
     schema = aura.book(1, 0, extra_child={"orders": "int64"})
     raw = schema._raw
-    idx = {raw.slots[i].name.decode(): i for i in range(raw.num_slots)}
-    sl = raw.slots[idx["orders"]]
+    idx = {raw.columns[i].name.decode(): i for i in range(raw.num_columns)}
+    sl = raw.columns[idx["orders"]]
     sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
     if lead:
-        raw.slots[idx["price"]].pred_param = AURA_LADDER_LEAD
+        raw.columns[idx["price"]].pred_param = AURA_LADDER_LEAD
     b = aura.write_bytes(par, schema=schema, child_data=child, groups=groups, block_size=200)
     assert bool(b[5] & 0x04) == lead
     by = {c["name"]: c for c in aura.info(b)["columns"]}
@@ -402,12 +402,12 @@ def undo_book(msgs: int, seed: int, *, jump_at: int | None = None, jump: int = 0
 def write_undo_book(par, groups, child, lead: bool, block_size: int) -> bytes:
     schema = aura.book(1, 0, extra_child={"orders": "int64", "age": "int64"})
     raw = schema._raw
-    idx = {raw.slots[i].name.decode(): i for i in range(raw.num_slots)}
+    idx = {raw.columns[i].name.decode(): i for i in range(raw.num_columns)}
     for nm in ("orders", "age"):
-        sl = raw.slots[idx[nm]]
+        sl = raw.columns[idx[nm]]
         sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
     if lead:
-        raw.slots[idx["price"]].pred_param = AURA_LADDER_LEAD
+        raw.columns[idx["price"]].pred_param = AURA_LADDER_LEAD
     b = aura.write_bytes(par, schema=schema, child_data=child, groups=groups, block_size=block_size)
     by = {c["name"]: c for c in aura.info(b)["columns"]}
     assert all(by[k]["predictor"] == "state" for k in ("qty", "orders", "age"))
@@ -466,7 +466,7 @@ def test_a_snapshot_that_lists_a_resting_level_twice_still_clears_the_others(lea
     schema = aura.book(1, 0)
     if lead:
         raw = schema._raw
-        raw.slots[[raw.slots[i].name for i in range(raw.num_slots)].index(b"price")].pred_param = AURA_LADDER_LEAD
+        raw.columns[[raw.columns[i].name for i in range(raw.num_columns)].index(b"price")].pred_param = AURA_LADDER_LEAD
     b = aura.write_bytes({"ts": np.array([m[0] for m in msgs], np.int64),
                           "is_snapshot": np.array([m[1] for m in msgs], bool)}, schema=schema,
                          child_data={"price": np.array([lv[0] for lv in levels]),

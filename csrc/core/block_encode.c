@@ -3,7 +3,7 @@
    docs/SPEC.md: 4.2-4.6. Included by the unity file csrc/aura.c. */
 
 /* Encode one self-contained block (advancing writer's persistent BookHT state if 2-axis OP_STATE is used) */
-/* The exception section that ends the payload of an AURA_SF_EXCEPTIONS slot (docs/SPEC.md 4.6).
+/* The exception section that ends the payload of an AURA_COL_EXCEPTIONS column (docs/SPEC.md 4.6).
    FLOAT64: the rows whose double is not bit for bit (double)tick / 10^scale, the value every reader
    computes from the tick. INT64: the rows whose 128-bit value does not fit int64.
      uv m; if m > 0: lane of m row gaps (row = previous row + 1 + gap, starting from -1),
@@ -37,7 +37,7 @@ static int enc_int_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64
     return rc;
 }
 
-static int enc_exceptions(BufW *out, const AuraSlot *sl, const AuraColIn *in, int64_t off, int64_t n,
+static int enc_exceptions(BufW *out, const AuraColumn *sl, const AuraColIn *in, int64_t off, int64_t n,
                           const int64_t *ticks, const uint8_t *nulls, int profile) {
     if (sl->phys_kind == AURA_KIND_INT64) return enc_int_exceptions(out, in, off, n, ticks, nulls, profile);
     int64_t m = 0;
@@ -75,7 +75,7 @@ static int enc_exceptions(BufW *out, const AuraSlot *sl, const AuraColIn *in, in
 }
 
 static int encode_block(const AuraSchema *s, BookHT *bht,
-                        const SlotHint *in_hints, SlotHint *out_hints,
+                        const ColumnHint *in_hints, ColumnHint *out_hints,
                         int64_t n_parent, int64_t n_child,
                         const int64_t *const *group_counts,
                         const AuraColIn *cols, int64_t p_off, int64_t c_off,
@@ -88,23 +88,23 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         return 0;
     }
 
-    /* Identify special structural slots */
-    int ladder_slot = -1, snap_slot = -1, n_state_cols = 0;
-    int state_slots[MAX_STATE_COLS];
-    int state_ord[AURA_MAX_SLOTS];
+    /* Identify special structural columns */
+    int ladder_column = -1, snap_column = -1, n_state_cols = 0;
+    int state_columns[MAX_STATE_COLS];
+    int state_ord[AURA_MAX_COLUMNS];
     memset(state_ord, -1, sizeof(state_ord));
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
-        if (sl->pred_op == AURA_OP_LADDER && ladder_slot < 0) ladder_slot = (int)i;
-        if (sl->slot_flags & AURA_SF_SNAP_CLEAR) snap_slot = (int)i;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (sl->pred_op == AURA_OP_LADDER && ladder_column < 0) ladder_column = (int)i;
+        if (sl->column_flags & AURA_COL_SNAP_CLEAR) snap_column = (int)i;
         if (sl->pred_op == AURA_OP_STATE && n_state_cols < MAX_STATE_COLS) {
             state_ord[i] = n_state_cols;
-            state_slots[n_state_cols++] = (int)i;
+            state_columns[n_state_cols++] = (int)i;
         }
     }
 
     int64_t max_rows = (n_parent > n_child ? n_parent : n_child) + 8;
-    int64_t *col_i64[AURA_MAX_SLOTS] = {0};
+    int64_t *col_i64[AURA_MAX_COLUMNS] = {0};
     int64_t *res_buf = (int64_t *)malloc(sizeof(int64_t) * (size_t)max_rows);
     uint8_t *spc_buf = (uint8_t *)malloc((size_t)max_rows);
     uint8_t *ctx_buf = (uint8_t *)malloc((size_t)max_rows);
@@ -120,24 +120,24 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     if (!res_buf || !spc_buf || !ctx_buf) goto fail;
 
     /* Extract integer representations of all non-BYTES16 columns for this block */
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_off : c_off;
         if (sl->phys_kind != AURA_KIND_BYTES16 && n > 0) {
             col_i64[i] = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
             if (!col_i64[i]) goto fail;
             if (extract_col_i64(sl, &cols[i], off, n, col_i64[i]) < 0) { rc = AURA_ERR_OVERFLOW; goto fail; }
-            if ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls)
-                null_fill(col_i64[i], cols[i].nulls + off, n, !(sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO));
-            if (sl->phys_kind == AURA_KIND_STR && (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i &&
-                col_i64[sl->cond_slot]) {
+            if ((sl->column_flags & AURA_COL_NULLABLE) && cols[i].nulls)
+                null_fill(col_i64[i], cols[i].nulls + off, n, !(sl->column_flags & AURA_COL_OMIT_WHEN_ZERO));
+            if (sl->phys_kind == AURA_KIND_STR && (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i &&
+                col_i64[sl->cond_column]) {
                 /* A string id on an absent row is ignored by contract (aura.h): code it as the 0 the reader
-                   rebuilds there, so slots predicted from this one and a dense block see what the reader sees */
-                const int64_t *cv = col_i64[sl->cond_slot];
-                int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
-                const uint8_t *cn = (cols[sl->cond_slot].nulls && (s->slots[sl->cond_slot].slot_flags & AURA_SF_NULLABLE))
-                                  ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+                   rebuilds there, so columns predicted from this one and a dense block see what the reader sees */
+                const int64_t *cv = col_i64[sl->cond_column];
+                int64_t off_c = (s->columns[sl->cond_column].axis == 0) ? p_off : c_off;
+                const uint8_t *cn = (cols[sl->cond_column].nulls && (s->columns[sl->cond_column].column_flags & AURA_COL_NULLABLE))
+                                  ? (cols[sl->cond_column].nulls + off_c) : NULL;
                 for (int64_t k = 0; k < n; k++)
                     if ((cn && cn[k]) || cv[k] == 0) col_i64[i][k] = 0;
             }
@@ -146,10 +146,10 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
 
     /* Compute min_ts / max_ts for AIX1 index: over the rows whose time is not null. A block without one
        gets min > max (INT64_MAX, INT64_MIN), which no time bound matches. */
-    if (s->ts_slot >= 0 && s->ts_slot < (int)s->num_slots && col_i64[s->ts_slot]) {
-        const int64_t *tv = col_i64[s->ts_slot];
-        const uint8_t *tn = (cols[s->ts_slot].nulls && (s->slots[s->ts_slot].slot_flags & AURA_SF_NULLABLE))
-                          ? cols[s->ts_slot].nulls + p_off : NULL;
+    if (s->ts_column >= 0 && s->ts_column < (int)s->num_columns && col_i64[s->ts_column]) {
+        const int64_t *tv = col_i64[s->ts_column];
+        const uint8_t *tn = (cols[s->ts_column].nulls && (s->columns[s->ts_column].column_flags & AURA_COL_NULLABLE))
+                          ? cols[s->ts_column].nulls + p_off : NULL;
         int64_t mn = INT64_MAX, mx = INT64_MIN;
         for (int64_t i = 0; i < n_parent; i++) {
             if (tn && tn[i]) continue;
@@ -184,14 +184,14 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         /* Blocks decode on their own: the lead price of each group starts fresh in every block */
         memset(bht->prev_lead_px, 0, sizeof(bht->prev_lead_px));
         memset(bht->has_lead_px, 0, sizeof(bht->has_lead_px));
-        if (ladder_slot >= 0 && n_child > 0) {
+        if (ladder_column >= 0 && n_child > 0) {
             /* Find each group's very first price in this block as fallback anchor when HT side is empty */
             int64_t pos = 0;
             uint8_t got_init[AURA_MAX_GROUPS] = {0};
             for (int64_t m = 0; m < n_parent; m++) {
                 for (int g = 0; g < s->num_groups; g++) {
                     int64_t cnt = gc_local[g][m];
-                    if (cnt > 0 && !got_init[g]) { init_px[g] = col_i64[ladder_slot][pos]; got_init[g] = 1; }
+                    if (cnt > 0 && !got_init[g]) { init_px[g] = col_i64[ladder_column][pos]; got_init[g] = 1; }
                     pos += cnt;
                 }
             }
@@ -200,7 +200,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     }
 
     /* Pre-compute coupled OP_LADDER & OP_STATE residuals in one pass over messages! */
-    int ladder_can_walk = s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 &&
+    int ladder_can_walk = s->num_groups > 0 && ladder_column >= 0 && n_state_cols > 0 &&
                           s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0;
     /* Mode 2 (lead): prices coded without the book, so that they decode without the replay. LEAD: every block;
        LEAD_AUTO: the first block chooses it when its price residuals cost at most LADDER_LEAD_FACTOR times those
@@ -210,19 +210,19 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
        prefix flag (writer_write_header, after the first block with a ladder mode byte); once the header is out, a
        mode whose flag it lacks is denied, so PREV then keeps the first block's mode in every block. */
     /* Once the header is written, a mode whose prefix flag it lacks is denied (writer_write_header) */
-    const uint8_t ladder_deny = (out_hints && ladder_slot >= 0) ? out_hints[ladder_slot].ladder_deny : 0;
+    const uint8_t ladder_deny = (out_hints && ladder_column >= 0) ? out_hints[ladder_column].ladder_deny : 0;
     const int may2 = !(ladder_deny & (1u << 2)), may3 = !(ladder_deny & (1u << 3));
-    int ladder_prev = ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_PREV);
-    int ladder_auto = ladder_can_walk && !ladder_prev && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD_AUTO) &&
-                      !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD);
+    int ladder_prev = ladder_can_walk && (s->columns[ladder_column].pred_param & AURA_LADDER_PREV);
+    int ladder_auto = ladder_can_walk && !ladder_prev && (s->columns[ladder_column].pred_param & AURA_LADDER_LEAD_AUTO) &&
+                      !(s->columns[ladder_column].pred_param & AURA_LADDER_LEAD);
     int ladder_fixed = ladder_prev ? (!may3 ? 2 : !may2 ? 3 : -2) /* mode 2 or 3, whichever costs less */
-                     : (ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)) ? 2
-                     : (ladder_can_walk && in_hints && in_hints[ladder_slot].shift_ready &&
+                     : (ladder_can_walk && (s->columns[ladder_column].pred_param & AURA_LADDER_LEAD)) ? 2
+                     : (ladder_can_walk && in_hints && in_hints[ladder_column].shift_ready &&
                         s->profile != AURA_PROFILE_SMALL)
-                     ? (int)in_hints[ladder_slot].ladder_mode : -1;
+                     ? (int)in_hints[ladder_column].ladder_mode : -1;
     int ladder_lead = ladder_fixed == 2;
-    if (s->num_groups > 0 && (ladder_slot >= 0 || n_state_cols > 0) && n_child > 0) {
-        if (ladder_slot >= 0) {
+    if (s->num_groups > 0 && (ladder_column >= 0 || n_state_cols > 0) && n_child > 0) {
+        if (ladder_column >= 0) {
             ladder_res = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
             if (!ladder_res) goto fail;
             if (ladder_can_walk && ladder_fixed < 0) {
@@ -247,7 +247,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
 
         int64_t pos = 0;
         for (int64_t m = 0; m < n_parent; m++) {
-            int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0);
+            int is_snap = (snap_column >= 0 && col_i64[snap_column][m] != 0);
             if (is_snap) bht->gen++;
             for (int g = 0; g < s->num_groups; g++) {
                 int64_t cnt = gc_local[g][m];
@@ -256,8 +256,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
 
                 /* 1. OP_LADDER residuals relative to live BBO (before this side's updates) */
-                if (ladder_slot >= 0) {
-                    const int64_t *px = col_i64[ladder_slot] + pos;
+                if (ladder_column >= 0) {
+                    const int64_t *px = col_i64[ladder_column] + pos;
                     int64_t r0;
                     if (!ladder_lead && !ladder_prev && ladder_fixed != 3 && n_state_cols > 0 &&
                         s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
@@ -301,14 +301,14 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 /* 2. OP_STATE transitions on BookHT + live BBO update */
                 if (n_state_cols > 0) {
                     uint8_t kg = (s->key_mode == AURA_KEY_GROUP_PRICE) ? (uint8_t)g : 0;
-                    int key_slot = s->slots[state_slots[0]].ref_a;
-                    const int64_t *keys = col_i64[key_slot] + pos;
+                    int key_column = s->columns[state_columns[0]].ref_a;
+                    const int64_t *keys = col_i64[key_column] + pos;
                     for (int64_t k = 0; k < cnt; k++) {
                         BookEnt *e = bht_get_or_insert(bht, kg, keys[k]);
                         if (!e) goto fail;
                         if (is_snap) e->gen = bht->gen;
                         for (int sc = 0; sc < n_state_cols; sc++) {
-                            int sidx = state_slots[sc];
+                            int sidx = state_columns[sc];
                             int64_t v = col_i64[sidx][pos + k];
                             int64_t cur = e->curr[sc], prv = e->prev[sc];
                             if (v == 0) {
@@ -341,11 +341,11 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             if (is_snap && n_state_cols > 0)
                 bht_finish_snapshot(bht, n_state_cols, s->key_mode == AURA_KEY_GROUP_PRICE, s->num_groups);
         }
-    } else if (s->num_groups > 0 && n_state_cols > 0 && snap_slot >= 0 && col_i64[snap_slot]) {
+    } else if (s->num_groups > 0 && n_state_cols > 0 && snap_column >= 0 && col_i64[snap_column]) {
         /* A block whose messages carry no levels at all can still hold snapshots, and an empty snapshot
            clears the book. Skipping it would hand stale levels to the next block's seed. */
         for (int64_t m = 0; m < n_parent; m++) {
-            if (col_i64[snap_slot][m] == 0) continue;
+            if (col_i64[snap_column][m] == 0) continue;
             bht->gen++;
             bht_finish_snapshot(bht, n_state_cols, s->key_mode == AURA_KEY_GROUP_PRICE, s->num_groups);
         }
@@ -355,12 +355,12 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
        prev_res holds mode 3 next to modes 0, 1 and 2; a block fixed to mode 3 by the first block's choice codes
        it in ladder_res */
     if (ladder_prev && ladder_walk &&
-        ladder_prev_residuals(s, col_i64[ladder_slot], gc_local, init_px, n_parent, ladder_walk) < 0)
+        ladder_prev_residuals(s, col_i64[ladder_column], gc_local, init_px, n_parent, ladder_walk) < 0)
         goto fail;
-    if (prev_res && ladder_prev_residuals(s, col_i64[ladder_slot], gc_local, init_px, n_parent, prev_res) < 0)
+    if (prev_res && ladder_prev_residuals(s, col_i64[ladder_column], gc_local, init_px, n_parent, prev_res) < 0)
         goto fail;
     if (ladder_fixed == 3 && ladder_res &&
-        ladder_prev_residuals(s, col_i64[ladder_slot], gc_local, init_px, n_parent, ladder_res) < 0)
+        ladder_prev_residuals(s, col_i64[ladder_column], gc_local, init_px, n_parent, ladder_res) < 0)
         goto fail;
     if (ladder_can_walk) {
         if (ladder_fixed >= 0) {
@@ -419,35 +419,35 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 ladder_mode = 1;
                 int64_t *t = ladder_res; ladder_res = ladder_walk; ladder_walk = t;
             }
-            if (out_hints && !out_hints[ladder_slot].shift_ready) {
-                out_hints[ladder_slot].ladder_mode = (uint8_t)ladder_mode;
-                out_hints[ladder_slot].shift_ready = 1;
+            if (out_hints && !out_hints[ladder_column].shift_ready) {
+                out_hints[ladder_column].ladder_mode = (uint8_t)ladder_mode;
+                out_hints[ladder_column].shift_ready = 1;
             }
         }
         bw_u8(out_block, (uint8_t)ladder_mode);
-        if (out_hints) out_hints[ladder_slot].ladder_used |= (uint8_t)(1u << ladder_mode);
+        if (out_hints) out_hints[ladder_column].ladder_used |= (uint8_t)(1u << ladder_mode);
     }
 
-    /* Write scalar seeds + per-block slot flags.
-       An OMIT_WHEN_ZERO slot stores one flag byte per block: bit 0 = values are stored minus one (SHIFT_M1 holds
+    /* Write scalar seeds + per-block column flags.
+       An OMIT_WHEN_ZERO column stores one flag byte per block: bit 0 = values are stored minus one (SHIFT_M1 holds
        on every present row), bit 1 = dense, i.e. this block breaks the "zero and not null wherever the condition
        is zero" rule, so every row is stored. The rule is a property of the data, checked here for every block. */
-    uint8_t shift_active[AURA_MAX_SLOTS] = {0}, omit_dense[AURA_MAX_SLOTS] = {0};
-    int8_t  ref_shift[AURA_MAX_SLOTS] = {0}; /* per-block decimal shift of the references */
-    uint8_t fexpr_k[AURA_MAX_SLOTS] = {0};   /* per-block FLOAT_EXPR expression */
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
+    uint8_t shift_active[AURA_MAX_COLUMNS] = {0}, omit_dense[AURA_MAX_COLUMNS] = {0};
+    int8_t  ref_shift[AURA_MAX_COLUMNS] = {0}; /* per-block decimal shift of the references */
+    uint8_t fexpr_k[AURA_MAX_COLUMNS] = {0};   /* per-block FLOAT_EXPR expression */
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
         if (sl->phys_kind == AURA_KIND_BYTES16 || n == 0) continue;
 
-        if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
-            const int64_t *cv = col_i64[sl->cond_slot];
-            int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
-            const uint8_t *cn = (cols[sl->cond_slot].nulls && (s->slots[sl->cond_slot].slot_flags & AURA_SF_NULLABLE))
-                              ? (cols[sl->cond_slot].nulls + off_c) : NULL;
-            const uint8_t *xn = (cols[i].nulls && (sl->slot_flags & AURA_SF_NULLABLE))
+        if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i && col_i64[sl->cond_column]) {
+            const int64_t *cv = col_i64[sl->cond_column];
+            int64_t off_c = (s->columns[sl->cond_column].axis == 0) ? p_off : c_off;
+            const uint8_t *cn = (cols[sl->cond_column].nulls && (s->columns[sl->cond_column].column_flags & AURA_COL_NULLABLE))
+                              ? (cols[sl->cond_column].nulls + off_c) : NULL;
+            const uint8_t *xn = (cols[i].nulls && (sl->column_flags & AURA_COL_NULLABLE))
                               ? (cols[i].nulls + ((sl->axis == 0) ? p_off : c_off)) : NULL;
-            int dense = 0, shift = (sl->slot_flags & AURA_SF_SHIFT_M1) != 0;
+            int dense = 0, shift = (sl->column_flags & AURA_COL_SHIFT_M1) != 0;
             /* (string ids on absent rows were set to 0 above, so only a null there makes a string block dense) */
             for (int64_t k = 0; k < n; k++) {
                 if (((cn && cn[k]) || cv[k] == 0) && (col_i64[i][k] != 0 || (xn && xn[k]))) { dense = 1; break; }
@@ -472,7 +472,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
         if (op_has_ref_shift(op)) {
             int shift0 = (op == AURA_OP_PRODUCT)
-                ? (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale : 0;
+                ? (int)s->columns[sl->ref_a].scale + (int)s->columns[sl->ref_b].scale - (int)sl->scale : 0;
             const int64_t *vb = sl->ref_b != 0xFF ? col_i64[sl->ref_b] : NULL;
             if (in_hints && in_hints[i].shift_ready && s->profile != AURA_PROFILE_SMALL &&
                 check_ref_shift(op, shift0, in_hints[i].ref_shift, col_i64[i], col_i64[sl->ref_a], vb, n)) {
@@ -494,21 +494,21 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
     }
 
-    /* Encode each slot lane in order */
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
+    /* Encode each column lane in order */
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_off : c_off;
-        /* A null mask is honoured only on slots declared NULLABLE (the decoder has no null lane otherwise) */
-        const uint8_t *in_nulls = (cols[i].nulls && (sl->slot_flags & AURA_SF_NULLABLE)) ? (cols[i].nulls + off) : NULL;
+        /* A null mask is honoured only on columns declared NULLABLE (the decoder has no null lane otherwise) */
+        const uint8_t *in_nulls = (cols[i].nulls && (sl->column_flags & AURA_COL_NULLABLE)) ? (cols[i].nulls + off) : NULL;
 
         if (sl->phys_kind == AURA_KIND_BYTES16) {
             BufW b16w = {0};
-            if (in_nulls && (sl->slot_flags & AURA_SF_NULLABLE)) {
+            if (in_nulls && (sl->column_flags & AURA_COL_NULLABLE)) {
                 bw_u8(&b16w, 1); /* has nulllane */
                 for (int64_t k = 0; k < n; k++) res_buf[k] = in_nulls[k] ? 1 : 0;
                 if (enc_lane_int(&b16w, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) { free(b16w.data); goto fail; }
-            } else if (sl->slot_flags & AURA_SF_NULLABLE) {
+            } else if (sl->column_flags & AURA_COL_NULLABLE) {
                 bw_u8(&b16w, 0);
             }
             const uint8_t *src16 = (const uint8_t *)cols[i].data + 16 * off;
@@ -519,12 +519,12 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             continue;
         }
 
-        const SlotHint *ih = in_hints ? &in_hints[i] : NULL;
-        SlotHint *oh = out_hints ? &out_hints[i] : NULL;
+        const ColumnHint *ih = in_hints ? &in_hints[i] : NULL;
+        ColumnHint *oh = out_hints ? &out_hints[i] : NULL;
         int nctx = 1;
-        build_slot_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_slot, ctx_buf, &nctx);
+        build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
 
-        if ((int)i == ladder_slot && ladder_res) {
+        if ((int)i == ladder_column && ladder_res) {
             if (enc_lane_hinted(out_block, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, 0, s->profile,
                                 ih, oh) < 0) goto fail;
             continue;
@@ -537,11 +537,11 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
 
         /* Handle OMIT_WHEN_ZERO filtering */
-        if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
-            const int64_t *cv = col_i64[sl->cond_slot];
-            int64_t off_c = (s->slots[sl->cond_slot].axis == 0) ? p_off : c_off;
-            const uint8_t *cn = (cols[sl->cond_slot].nulls && (s->slots[sl->cond_slot].slot_flags & AURA_SF_NULLABLE))
-                              ? (cols[sl->cond_slot].nulls + off_c) : NULL;
+        if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i && col_i64[sl->cond_column]) {
+            const int64_t *cv = col_i64[sl->cond_column];
+            int64_t off_c = (s->columns[sl->cond_column].axis == 0) ? p_off : c_off;
+            const uint8_t *cn = (cols[sl->cond_column].nulls && (s->columns[sl->cond_column].column_flags & AURA_COL_NULLABLE))
+                              ? (cols[sl->cond_column].nulls + off_c) : NULL;
             const int64_t *xv = col_i64[i];
             int64_t act = 0;
             int has_null = 0;
@@ -573,7 +573,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         int has_null = 0;
         uint8_t op = sl->pred_op;
 
-        if (slot_null_lane(sl)) {
+        if (column_null_lane(sl)) {
             for (int64_t k = 0; k < n; k++) res_buf[k] = (in_nulls && in_nulls[k]) ? 1 : 0;
             if (enc_lane_int(out_block, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) goto fail;
         }
@@ -642,7 +642,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             }
         } else if (op == AURA_OP_PRODUCT) {
             const int64_t *va = col_i64[sl->ref_a], *vb = col_i64[sl->ref_b];
-            int eff_shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale - ref_shift[i];
+            int eff_shift = (int)s->columns[sl->ref_a].scale + (int)s->columns[sl->ref_b].scale - (int)sl->scale - ref_shift[i];
             for (int64_t k = 0; k < n; k++)
                 res_buf[k] = wdiff(xv[k], eval_product_pred(va[k], vb[k], eff_shift));
         } else if (op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE) {
@@ -659,7 +659,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                     res_buf[k - 1] = wdiff(wdiff(xv[k], xv[k - 1]), wdiff(scale10(va[k], ks), scale10(va[k - 1], ks)));
             }
         } else if (op == AURA_OP_FLOAT_EXPR) {
-            const AuraSlot *sa = &s->slots[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->slots[sl->ref_b] : NULL;
+            const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->columns[sl->ref_b] : NULL;
             const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
             for (int64_t k = 0; k < n; k++)
                 res_buf[k] = wdiff(fexpr_ord(sl, xv[k]), fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k));
@@ -671,14 +671,14 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         if (op == AURA_OP_KEY_STATE) { lane_spc = spc_buf; lane_nsp = 3; } /* wipe, undo, same (as STATE) */
         if (enc_lane_hinted(out_block, res_buf, lane_spc, lane_nsp,
                             nctx > 1 ? ctx_buf : NULL, nctx, lane_n, allow_cp, s->profile, ih, oh) < 0) goto fail;
-        if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
+        if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
             enc_exceptions(out_block, sl, &cols[i], off, n, xv, in_nulls, s->profile) < 0) goto fail;
     }
 
     rc = out_block->err ? out_block->err : AURA_OK;
 
 fail:
-    for (uint32_t i = 0; i < s->num_slots; i++) free(col_i64[i]);
+    for (uint32_t i = 0; i < s->num_columns; i++) free(col_i64[i]);
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc_local[g]);
     free(ladder_res);
     free(ladder_walk);

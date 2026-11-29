@@ -16,7 +16,7 @@ from capi import C, L, File, schema, write
 ERR_ARGS, ERR_CORRUPT, ERR_SCHEMA = -1, -4, -7
 RAW, STEP, GRID, SIGNED_STEP, FLIP, DIFF = 0, 1, 2, 3, 4, 5
 LADDER, STATE, AUTO = 10, 11, 255
-NULLABLE, OMIT, SNAP = C.AURA_SF_NULLABLE, C.AURA_SF_OMIT_WHEN_ZERO, C.AURA_SF_SNAP_CLEAR
+NULLABLE, OMIT, SNAP = C.AURA_COL_NULLABLE, C.AURA_COL_OMIT_WHEN_ZERO, C.AURA_COL_SNAP_CLEAR
 
 
 def i64(a):
@@ -40,7 +40,7 @@ def test_price_ladder_without_a_quantity_column_decodes_block_by_block():
     """A book with prices but no state column: every block must decode without the blocks before it."""
     m = 6
     S = schema([dict(name="ts", kind=0, op=RAW), dict(name="price", kind=0, axis=1, op=LADDER, cm=0)],
-               num_groups=1, block_target=2, ts_slot=0)
+               num_groups=1, block_target=2, ts_column=0)
     px = np.array([1000, 1010, 1020, 1030, 1040, 1050], np.int64)
     rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(px)])])
     assert rc == 0
@@ -436,7 +436,7 @@ def test_lane_claiming_more_raw_bits_than_it_holds_is_corrupt():
 
 def test_header_pointing_the_time_column_outside_the_schema_is_refused():
     S = schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
-                dict(name="q", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=1, ts_slot=0)
+                dict(name="q", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=1, ts_column=0)
     rc, data, _ = write(S, [(4, 8, [np.ones(4, np.int64)] * 2, [i64(np.arange(4)), i64(np.tile([10, 11], 4)), i64(np.ones(8))])])
     assert rc == 0
     c = capi.parse(data, 2)
@@ -497,7 +497,7 @@ def test_file_without_a_time_column_has_an_empty_time_index():
 
 
 def test_header_with_unknown_flags_unresolved_plan_or_absurd_block_size_is_refused():
-    S = schema([dict(name="ts", kind=0, op=STEP), dict(name="v", kind=0, op=DIFF, ra=0)], ts_slot=0)
+    S = schema([dict(name="ts", kind=0, op=STEP), dict(name="v", kind=0, op=DIFF, ra=0)], ts_column=0)
     rc, data, final = write(S, [(100, 0, None, [i64(np.arange(100)), i64(np.arange(100) + 3)])])
     assert rc == 0 and capi.open_rc(data) == 0
     c = capi.parse(data, 0)
@@ -526,7 +526,7 @@ def test_header_with_unknown_flags_unresolved_plan_or_absurd_block_size_is_refus
         f = File(capi.build(c))
         if f.rc == 0:
             sch = L.aura_file_schema(f.f).contents
-            assert all(sch.slots[i].pred_op != AUTO and sch.slots[i].ctx_mode != AUTO for i in range(sch.num_slots))
+            assert all(sch.columns[i].pred_op != AUTO and sch.columns[i].ctx_mode != AUTO for i in range(sch.num_columns))
             f.close()
         else:
             hits += 1
@@ -535,7 +535,7 @@ def test_header_with_unknown_flags_unresolved_plan_or_absurd_block_size_is_refus
 
 def test_directory_child_rows_beyond_what_a_writer_produces_are_corrupt():
     S = schema([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
-                dict(name="q", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=1, ts_slot=0, block_target=64)
+                dict(name="q", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=1, ts_column=0, block_target=64)
     n = 200
     rc, data, _ = write(S, [(n, 2 * n, [np.ones(n, np.int64)] * 2,
                              [i64(np.arange(n)), i64(np.tile([100, 101], n)), i64(np.ones(2 * n))])])
@@ -644,7 +644,7 @@ def test_raw64_lane_roundtrips_and_caps_incompressible_expansion():
     _lane(bytes([4, 0]) + bytes(801)),                            # 1 trailing byte
 ])
 def test_malformed_raw64_lanes_are_corrupt(lane):
-    # Test against a STEP non-nullable slot (where value lane has n_spec == 0)
+    # Test against a STEP non-nullable column (where value lane has n_spec == 0)
     S = schema([dict(name="x", kind=0, op=STEP)])
     _, base, _ = write(S, [(101, 0, None, [i64(np.arange(101, dtype=np.int64))])])
     c = capi.parse(base, 0)
@@ -677,7 +677,7 @@ def test_copies_in_lanes_with_special_codes():
     for d in (data, plain):
         f = File(d)
         out = (capi.c_int64 * 2)()
-        assert L.aura_file_slot_bytes(f.f, out) == 0
+        assert L.aura_file_column_bytes(f.f, out) == 0
         f.close()
         sizes.append(out[0])
     assert sizes[0] < sizes[1] * 4, sizes  # it was 54 times the size: 147,609 B against 2,741 B

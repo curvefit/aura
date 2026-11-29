@@ -146,14 +146,14 @@ def _contexts(n: int, seed: int) -> bytes:
     """Explicit context modes through the C API: alphabets coded under 2 to 8 contexts."""
     rng = np.random.default_rng(seed)
     C = capi.C
-    slots = [dict(name="ts", kind=0, op=AUTO, cm=AUTO), dict(name="side", kind=C.AURA_KIND_BOOL, op=AUTO, cm=AUTO)]
+    columns = [dict(name="ts", kind=0, op=AUTO, cm=AUTO), dict(name="side", kind=C.AURA_KIND_BOOL, op=AUTO, cm=AUTO)]
     cols = [np.cumsum(rng.integers(0, 6, n)).astype(np.int64), (rng.random(n) < 0.4).astype(np.uint8)]
     for j, cm in enumerate((C.AURA_CTX_ZERO2, C.AURA_CTX_SIGN3, C.AURA_CTX_DT6, C.AURA_CTX_DT_FLIP4,
                             C.AURA_CTX_DEPTH8, C.AURA_CTX_PRICE_PATH5, AUTO)):
         for k in (2, 4, 9, 40):
-            slots.append(dict(name=f"c{j}_{k}", kind=0, op=0, cm=cm, cs=j % 2))
+            columns.append(dict(name=f"c{j}_{k}", kind=0, op=0, cm=cm, cs=j % 2))
             cols.append(_alphabet(rng, n, k, 2.0) * (1 + j))
-    S = capi.schema(slots, ts_slot=0)
+    S = capi.schema(columns, ts_column=0)
     rc, data, _ = capi.write(S, [(n, 0, None, [(c, None, False) for c in cols])])
     assert rc == 0, rc
     return data
@@ -189,13 +189,13 @@ def _scales(n: int, seed: int) -> bytes:
     """Decimal columns at every scale 0..18 through the C API (ticks up to 2^53, the FMA / division edges)."""
     rng = np.random.default_rng(seed)
     C = capi.C
-    slots, cols = [], []
+    columns, cols = [], []
     for sc in range(19):
-        slots.append(dict(name=f"s{sc}", kind=C.AURA_KIND_FLOAT64, scale=sc))
+        columns.append(dict(name=f"s{sc}", kind=C.AURA_KIND_FLOAT64, scale=sc))
         t = rng.integers(-(1 << 53), 1 << 53, n) >> rng.integers(0, 54, n)
         t[:8] = [0, 1, -1, 1 << 51, -(1 << 51), (1 << 52) + 1, 1 << 53, -(1 << 53)]
         cols.append(t.astype(np.int64))
-    S = capi.schema(slots)
+    S = capi.schema(columns)
     rc, data, _ = capi.write(S, [(n, 0, None, [(c, None, False) for c in cols])])
     assert rc == 0, rc
     return data
@@ -239,7 +239,7 @@ def lane_case(name: str, n: int = 140_000) -> tuple[bytes, np.ndarray, np.ndarra
         x = np.abs(x)
     nulls = (rng.random(n) < 0.08).astype(np.uint8) if nullable else None
     C = capi.C
-    flags = (C.AURA_SF_NULLABLE if nullable else 0) | (C.AURA_SF_UNSIGNED if unsigned else 0)
+    flags = (C.AURA_COL_NULLABLE if nullable else 0) | (C.AURA_COL_UNSIGNED if unsigned else 0)
     S = capi.schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=flags, op=C.AURA_OP_RAW)])
     rc, data, _ = capi.write(S, [(n, 0, None, [(x, nulls, False)])])
     assert rc == 0, rc
@@ -258,7 +258,7 @@ def run_case(nullable: bool, n: int = 150_000) -> tuple[bytes, np.ndarray, np.nd
     if nullable:
         nulls = np.repeat(rng.random(nrun) < 0.1, lens[:nrun])[:n].astype(np.uint8)
     C = capi.C
-    S = capi.schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=C.AURA_SF_NULLABLE if nullable else 0,
+    S = capi.schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=C.AURA_COL_NULLABLE if nullable else 0,
                           op=C.AURA_OP_RAW)])
     rc, data, _ = capi.write(S, [(n, 0, None, [(x, nulls, False)])])
     assert rc == 0, rc

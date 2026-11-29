@@ -171,8 +171,8 @@ def test_damaged_type_and_book_metadata_is_reported_as_damage():
         edit("f", type="timestamp[zz]"),                 # a type that does not parse
         edit("clock", tmpl={"digits": [0, 99]}),         # digit positions outside the layout
         edit("f", nan="sometimes"),                      # unknown NaN mode
-        edit("id", uuid="lower"),                        # UUID text on an integer slot, and two storage flags
-        edit("f", type="string"),                        # text on a float slot
+        edit("id", uuid="lower"),                        # UUID text on an integer column, and two storage flags
+        edit("f", type="string"),                        # text on a float column
     ]
     # a description that names no stored column is ignored
     odd = _rewrite_meta(good, "aura:types", lambda d: {**d, "columns": d["columns"] + [{"name": {"x": 1}, "type": "int64"}]})

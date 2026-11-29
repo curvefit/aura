@@ -545,7 +545,7 @@ def test_values_held_for_two_rows_cost_about_the_values_once() -> None:
 @pytest.mark.parametrize("order", [["ts", "high", "low", "open", "close", "side"],
                                    ["side", "close", "open", "low", "high", "ts"]])
 def test_column_order_does_not_change_what_is_found(order: list[str]) -> None:
-    """Slots are ordered from the data (time, flags and keys, series before their bounds), so a high and a
+    """Columns are ordered from the data (time, flags and keys, series before their bounds), so a high and a
     low are coded against the open and close whatever order the caller gave; the caller's order comes back."""
     g = rng(1)
     n = 50_000

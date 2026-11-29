@@ -719,7 +719,7 @@ typedef struct {
     int               nsc;
     int64_t *const   *state_res;
     uint8_t *const   *state_spc;
-    int64_t          *px_out;        /* the ladder slot's column */
+    int64_t          *px_out;        /* the ladder column's column */
     int64_t          *st_out[MAX_STATE_COLS]; /* the state columns that are kept (else NULL) */
     const DepthSink  *dsink;
     int64_t           p_row0;

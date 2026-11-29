@@ -636,7 +636,7 @@ impl Batch {
                 let mut col = Col::base(&c.name, pk, sc, 0);
                 col.axis = c.axis;
                 if c.nulls.is_some() {
-                    col.flags |= ffi::AURA_SF_NULLABLE;
+                    col.flags |= ffi::AURA_COL_NULLABLE;
                 }
                 Ok(col)
             })
@@ -649,7 +649,7 @@ impl Batch {
             cols[qt].ref_a = Some(px as u8); // px < 255: a schema has at most 255 columns
             cols[qt].ctx_mode = ffi::AURA_CTX_DEPTH8;
             if let Some(sn) = snap {
-                cols[sn].flags |= ffi::AURA_SF_SNAP_CLEAR;
+                cols[sn].flags |= ffi::AURA_COL_SNAP_CLEAR;
             }
         }
         let mut s = Schema::new(cols)?;

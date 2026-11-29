@@ -1,17 +1,17 @@
 /* predictors.c: predictors and contexts: null handling of nullable columns, the integer product, reference
    shift, per-key state (KEY_STEP, KEY_STATE), float expressions, context counts, and the block context builder
-   (build_slot_ctx).
+   (build_column_ctx).
    May call: util, schema.
    docs/SPEC.md: 4.4, 5.1-5.3. Included by the unity file csrc/aura.c. */
 
-/* Null handling for nullable slots (BYTES16 carries its own null lane; LADDER/STATE reject NULLABLE):
+/* Null handling for nullable columns (BYTES16 carries its own null lane; LADDER/STATE reject NULLABLE):
    - Both sides forward-fill the value under a null (0 before the first valid row of a block), so a
      nullable column is a well-defined reference/context for later columns.
    - RAW and DIFF mark nulls in-band with a special symbol in the value lane.
    - Every other predictor stores a separate 0/1 null lane immediately before its value lane and predicts
      over the forward-filled values, so e.g. STEP costs nothing extra on a null row. */
-static inline int slot_null_lane(const AuraSlot *sl) {
-    if (!(sl->slot_flags & AURA_SF_NULLABLE) || (sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO)) return 0;
+static inline int column_null_lane(const AuraColumn *sl) {
+    if (!(sl->column_flags & AURA_COL_NULLABLE) || (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO)) return 0;
     if (sl->phys_kind == AURA_KIND_BYTES16) return 0;
     switch (sl->pred_op) {
         case AURA_OP_STEP: case AURA_OP_GRID: case AURA_OP_SIGNED_STEP: case AURA_OP_FLIP:
@@ -309,15 +309,15 @@ static inline uint64_t unord64(uint64_t o) { return (o >> 63) ? (o ^ (1ULL << 63
 static inline uint32_t ord32(uint32_t u) { return (u >> 31) ? ~u : (u ^ 0x80000000u); }
 static inline uint32_t unord32(uint32_t o) { return (o >> 31) ? (o ^ 0x80000000u) : ~o; }
 
-static inline int fexpr_target_ok(const AuraSlot *sl) {
+static inline int fexpr_target_ok(const AuraColumn *sl) {
     return (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) ||
-           (sl->phys_kind == AURA_KIND_INT64 && (sl->slot_flags & AURA_SF_F32));
+           (sl->phys_kind == AURA_KIND_INT64 && (sl->column_flags & AURA_COL_F32));
 }
 
 /* A column's stored value as a number: raw double bits, float32 bits, or ticks / 10^scale */
-static inline double fexpr_value(const AuraSlot *sl, int64_t v) {
+static inline double fexpr_value(const AuraColumn *sl, int64_t v) {
     if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) { double d; memcpy(&d, &v, 8); return d; }
-    if (sl->phys_kind == AURA_KIND_INT64 && (sl->slot_flags & AURA_SF_F32)) {
+    if (sl->phys_kind == AURA_KIND_INT64 && (sl->column_flags & AURA_COL_F32)) {
         uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return (double)f;
     }
     double d = (double)v;
@@ -343,7 +343,7 @@ static inline double fexpr_eval(int e, double a, double ap, double b) {
     }
 }
 
-static inline int64_t fexpr_pred_ord(const AuraSlot *tsl, double p) {
+static inline int64_t fexpr_pred_ord(const AuraColumn *tsl, double p) {
     if (p != p) p = 0.0;
     if (tsl->phys_kind == AURA_KIND_INT64) {
         float f = (float)p;
@@ -355,16 +355,16 @@ static inline int64_t fexpr_pred_ord(const AuraSlot *tsl, double p) {
     memcpy(&u, &p, 8);
     return (int64_t)ord64(u);
 }
-static inline int64_t fexpr_ord(const AuraSlot *tsl, int64_t x) {
+static inline int64_t fexpr_ord(const AuraColumn *tsl, int64_t x) {
     return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)ord32((uint32_t)x) : (int64_t)ord64((uint64_t)x);
 }
-static inline int64_t fexpr_unord(const AuraSlot *tsl, int64_t o) {
+static inline int64_t fexpr_unord(const AuraColumn *tsl, int64_t o) {
     return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)unord32((uint32_t)o) : (int64_t)unord64((uint64_t)o);
 }
 
-/* The ordinal prediction of row t for slot sl with expression e over references va (slot sa), vb (slot sb) */
-static inline int64_t fexpr_row(const AuraSlot *sl, int e, const AuraSlot *sa, const int64_t *va,
-                                const AuraSlot *sb, const int64_t *vb, int64_t t) {
+/* The ordinal prediction of row t for column sl with expression e over references va (column sa), vb (column sb) */
+static inline int64_t fexpr_row(const AuraColumn *sl, int e, const AuraColumn *sa, const int64_t *va,
+                                const AuraColumn *sb, const int64_t *vb, int64_t t) {
     double a = fexpr_value(sa, va[t]);
     double ap = t ? fexpr_value(sa, va[t - 1]) : NAN;
     double b = vb ? fexpr_value(sb, vb[t]) : 0.0;
@@ -382,10 +382,10 @@ static int ctx_count_for_mode(uint8_t ctx_mode) {
         default:                   return 1;
     }
 }
-static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_parent, int64_t n_child,
+static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n_parent, int64_t n_child,
                            int64_t *const *col_i64, int64_t *const *group_counts,
-                           int snap_slot, uint8_t *out_ctx, int *out_nctx) {
-    const AuraSlot *sl = &s->slots[slot_idx];
+                           int snap_column, uint8_t *out_ctx, int *out_nctx) {
+    const AuraColumn *sl = &s->columns[column_idx];
     uint8_t cm = sl->ctx_mode;
     int nctx = ctx_count_for_mode(cm);
     *out_nctx = nctx;
@@ -396,7 +396,7 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
         static const uint8_t lead[2][8] = {{0, 1, 1, 2, 2, 2, 2, 2}, {4, 5, 5, 6, 6, 6, 6, 6}};
         int64_t pos = 0;
         for (int64_t m = 0; m < n_parent; m++) {
-            int is_snap = (snap_slot >= 0 && col_i64[snap_slot][m] != 0);
+            int is_snap = (snap_column >= 0 && col_i64[snap_column][m] != 0);
             for (int g = 0; g < s->num_groups; g++) {
                 /* without branches on the count (groups are empty or not at random in update feeds): one
                    8-byte store while 8 bytes remain, which the next group overwrites where it spills */
@@ -414,11 +414,11 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
     }
 
     int64_t n = (sl->axis == 0) ? n_parent : n_child;
-    if (sl->ctx_slot >= s->num_slots || !col_i64[sl->ctx_slot]) {
+    if (sl->ctx_column >= s->num_columns || !col_i64[sl->ctx_column]) {
         *out_nctx = 1;
         return;
     }
-    const int64_t *cv = col_i64[sl->ctx_slot];
+    const int64_t *cv = col_i64[sl->ctx_column];
     int seeded = (sl->pred_op == AURA_OP_STEP || sl->pred_op == AURA_OP_SIGNED_STEP ||
                   sl->pred_op == AURA_OP_FLIP || sl->pred_op == AURA_OP_DIFF_PREV ||
                   sl->pred_op == AURA_OP_DELTA_DIFF) ? 1
@@ -436,7 +436,7 @@ static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_par
         int64_t i = 0;
         if (seeded == 0 && mlen > 0) { out_ctx[0] = dt_class(0); i = 1; }
         for (; i < mlen; i++) out_ctx[i] = dt_class(wdiff(cv[i + seeded], cv[i + seeded - 1]));
-    } else if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a < s->num_slots && col_i64[sl->ref_a]) {
+    } else if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a < s->num_columns && col_i64[sl->ref_a]) {
         const int64_t *sd = col_i64[sl->ref_a];
         for (int64_t i = 0; i < mlen; i++) {
             int64_t idx = i + seeded;

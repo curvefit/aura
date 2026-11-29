@@ -25,16 +25,16 @@ from ctypes import (
 )
 from pathlib import Path
 
-AURA_MAX_SLOTS = 255
+AURA_MAX_COLUMNS = 255
 AURA_MASK_WORDS = 4
 AURA_TS_AUTO = -1
 AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
-AURA_LADDER_LEAD = 0x01  # AuraSlot.pred_param of a LADDER slot: prices coded without the book (ladder mode 2)
+AURA_LADDER_LEAD = 0x01  # AuraColumn.pred_param of a LADDER column: prices coded without the book (ladder mode 2)
 AURA_LADDER_LEAD_AUTO = 0x02  # ... in the blocks where that costs little (the writer chooses per file)
-AURA_LADDER_PREV = 0x04  # AuraSlot.pred_param of a LADDER slot: prices walked over the previous message's (mode 3)
+AURA_LADDER_PREV = 0x04  # AuraColumn.pred_param of a LADDER column: prices walked over the previous message's (mode 3)
 
 AURA_ORDER_AUTO = 0
 AURA_ORDER_INT64 = 1
@@ -49,13 +49,13 @@ AURA_KIND_BOOL = 2
 AURA_KIND_BYTES16 = 3
 AURA_KIND_STR = 4
 
-AURA_SF_UNSIGNED = 0x01
-AURA_SF_NULLABLE = 0x02
-AURA_SF_OMIT_WHEN_ZERO = 0x04
-AURA_SF_SHIFT_M1 = 0x08
-AURA_SF_SNAP_CLEAR = 0x10
-AURA_SF_EXCEPTIONS = 0x20
-AURA_SF_F32 = 0x40
+AURA_COL_UNSIGNED = 0x01
+AURA_COL_NULLABLE = 0x02
+AURA_COL_OMIT_WHEN_ZERO = 0x04
+AURA_COL_SHIFT_M1 = 0x08
+AURA_COL_SNAP_CLEAR = 0x10
+AURA_COL_EXCEPTIONS = 0x20
+AURA_COL_F32 = 0x40
 
 AURA_OP_RAW = 0
 AURA_OP_STEP = 1
@@ -97,19 +97,19 @@ AURA_OUT_BITMAP_VALS = 0x40
 AURA_OUT_BITMAP_NULLS = 0x80
 
 
-class AuraSlotC(Structure):
+class AuraColumnC(Structure):
     _fields_ = [
         ("name", c_char * AURA_MAX_NAME),
         ("phys_kind", c_uint8),
         ("axis", c_uint8),
         ("scale", c_uint8),
-        ("slot_flags", c_uint8),
+        ("column_flags", c_uint8),
         ("pred_op", c_uint8),
         ("ref_a", c_uint8),
         ("ref_b", c_uint8),
         ("ctx_mode", c_uint8),
-        ("ctx_slot", c_uint8),
-        ("cond_slot", c_uint8),
+        ("ctx_column", c_uint8),
+        ("cond_column", c_uint8),
         ("unit_domain", c_uint8),
         ("pred_param", c_uint8),
         ("_pad", c_uint8 * 4),
@@ -118,27 +118,27 @@ class AuraSlotC(Structure):
 
 class AuraSchemaC(Structure):
     _fields_ = [
-        ("num_slots", c_uint32),
+        ("num_columns", c_uint32),
         ("block_target", c_uint32),
         ("num_groups", c_uint8),
-        ("ts_slot", c_int16),
+        ("ts_column", c_int16),
         ("key_mode", c_uint8),
         ("profile", c_uint8),
         ("group_names", (c_char * AURA_MAX_NAME) * AURA_MAX_GROUPS),
         ("group_dirs", c_int8 * AURA_MAX_GROUPS),
-        ("slots", AuraSlotC * AURA_MAX_SLOTS),
+        ("columns", AuraColumnC * AURA_MAX_COLUMNS),
     ]
 
 
 class AuraMaskC(Structure):
-    """Set of slots: bit i of w[i // 64] selects slot i."""
+    """Set of columns: bit i of w[i // 64] selects column i."""
 
     _fields_ = [("w", c_uint64 * AURA_MASK_WORDS)]
 
     @classmethod
-    def of(cls, slots) -> "AuraMaskC":
+    def of(cls, columns) -> "AuraMaskC":
         m = cls()
-        for i in slots:
+        for i in columns:
             m.w[i >> 6] |= 1 << (i & 63)
         return m
 
@@ -182,10 +182,10 @@ class AuraBlockBufC(Structure):
         ("cap_parent", c_int64),
         ("cap_child", c_int64),
         ("group_counts", POINTER(c_int64) * AURA_MAX_GROUPS),
-        ("cols", c_void_p * AURA_MAX_SLOTS),
-        ("nulls", POINTER(c_uint8) * AURA_MAX_SLOTS),
-        ("col_is_f64", c_uint8 * AURA_MAX_SLOTS),
-        ("hi", c_void_p * AURA_MAX_SLOTS),
+        ("cols", c_void_p * AURA_MAX_COLUMNS),
+        ("nulls", POINTER(c_uint8) * AURA_MAX_COLUMNS),
+        ("col_is_f64", c_uint8 * AURA_MAX_COLUMNS),
+        ("hi", c_void_p * AURA_MAX_COLUMNS),
     ]
 
 
@@ -290,11 +290,11 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_schema_init.argtypes = [POINTER(AuraSchemaC)]
     lib.aura_schema_init.restype = None
 
-    lib.aura_schema_add_slot.argtypes = [
+    lib.aura_schema_add_column.argtypes = [
         POINTER(AuraSchemaC), c_char_p, c_uint8, c_uint8, c_uint8,
         c_uint8, c_uint8, c_uint8, c_uint8, c_uint8, c_uint8,
     ]
-    lib.aura_schema_add_slot.restype = c_int
+    lib.aura_schema_add_column.restype = c_int
 
     lib.aura_writer_open_file.argtypes = [POINTER(c_void_p), c_char_p, POINTER(AuraSchemaC)]
     lib.aura_writer_open_file.restype = c_int
@@ -325,9 +325,9 @@ def load_lib() -> ctypes.CDLL:
 
     lib.aura_file_schema.argtypes = [c_void_p]
     lib.aura_file_schema.restype = POINTER(AuraSchemaC)
-    if hasattr(lib, "aura_file_slot_bytes"):
-        lib.aura_file_slot_bytes.argtypes = [c_void_p, POINTER(c_int64)]
-        lib.aura_file_slot_bytes.restype = c_int
+    if hasattr(lib, "aura_file_column_bytes"):
+        lib.aura_file_column_bytes.argtypes = [c_void_p, POINTER(c_int64)]
+        lib.aura_file_column_bytes.restype = c_int
     lib.aura_file_num_blocks.argtypes = [c_void_p]
     lib.aura_file_num_blocks.restype = c_int64
     lib.aura_file_parent_rows.argtypes = [c_void_p]

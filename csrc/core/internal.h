@@ -177,7 +177,7 @@ typedef struct {
     int64_t   slotcap;
 } HistHT;
 
-/* Per-slot encoding decisions discovered on the first block and reused on later blocks (outside PROFILE_SMALL) */
+/* Per-column encoding decisions discovered on the first block and reused on later blocks (outside PROFILE_SMALL) */
 typedef struct {
     uint8_t lane_ready;
     uint8_t lane_mode;
@@ -188,10 +188,10 @@ typedef struct {
     uint8_t ladder_mode;
     uint8_t ladder_used; /* bit m: a block written so far uses ladder mode m (the writer's prefix flags of modes 2, 3) */
     uint8_t ladder_deny; /* bit m: no later block may use ladder mode m (2, 3): the header is out without its flag */
-} SlotHint;
+} ColumnHint;
 static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
                          const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level,
-                         const SlotHint *in_hint, SlotHint *out_hint);
+                         const ColumnHint *in_hint, ColumnHint *out_hint);
 
 /* Decode length-prefixed integer/special lane into vals[0..n) and optional spec[0..n).
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
@@ -246,7 +246,7 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
 /* ---- Reference shift (docs/SPEC.md 5.1) ------------------------------------------------------------------
    Columns are related up to a power of ten more often than not: a notional is price * size at whatever tick
    sizes the venue uses, one timestamp is in ms and the next in us, a bid has 2 decimals and the ask 4. Every
-   predictor that combines reference values therefore moves them into the slot's units by a per-block decimal
+   predictor that combines reference values therefore moves them into the column's units by a per-block decimal
    shift k first: the reference is multiplied by 10^k (k > 0, wrapping) or divided by 10^-k with rounding half
    away from zero (k < 0); a PRODUCT shifts its single rounding instead. k = 0 is the plain predictor. */
 #define AURA_MAX_REF_SHIFT 18
@@ -270,9 +270,9 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
    The order-0 estimate (score_residuals) ranks the candidates, the real lane coder (enc_lane_int) prices
    the best few, and a candidate replaces the current choice only when it is at least 1% smaller, trying
    simpler predictors first. Column names play no part. */
-static void build_slot_ctx(const AuraSchema *s, uint32_t slot_idx, int64_t n_parent, int64_t n_child,
+static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n_parent, int64_t n_child,
                            int64_t *const *col_i64, int64_t *const *group_counts,
-                           int snap_slot, uint8_t *out_ctx, int *out_nctx);
+                           int snap_column, uint8_t *out_ctx, int *out_nctx);
 
 /* ---- Ladder mode 3 (7.5) ------------------------------------------------------------------------------
    The first price of a group's run against the group's lead price, as mode 2; each later price against the
@@ -309,11 +309,11 @@ typedef struct {
     void    *bid_qty;
     void    *ask_px;
     void    *ask_qty;
-    /* aura_file_read_wide: level slot i goes to wide_out[i][column][message] (NULL: not wanted) */
+    /* aura_file_read_wide: level column i goes to wide_out[i][column][message] (NULL: not wanted) */
     int32_t   wide_cols[2];
-    void    **wide_out[AURA_MAX_SLOTS];
-    uint8_t **wide_absent[AURA_MAX_SLOTS];
-    uint8_t   wide_f64[AURA_MAX_SLOTS];
+    void    **wide_out[AURA_MAX_COLUMNS];
+    uint8_t **wide_absent[AURA_MAX_COLUMNS];
+    uint8_t   wide_f64[AURA_MAX_COLUMNS];
 } DepthSink;
 
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
@@ -333,14 +333,14 @@ typedef struct {
     int64_t   state_cap[MAX_STATE_COLS];
     int64_t  *gc_buf[AURA_MAX_GROUPS];
     int64_t   gc_cap;
-    int64_t  *col_buf[AURA_MAX_SLOTS];
-    int64_t   col_cap[AURA_MAX_SLOTS];
-    uint8_t  *null_buf[AURA_MAX_SLOTS];
-    int64_t   null_cap[AURA_MAX_SLOTS];
-    int64_t  *exc_buf[AURA_MAX_SLOTS]; /* exceptions of the block being decoded: rows, then deltas */
-    int64_t   exc_cap[AURA_MAX_SLOTS];
-    int64_t   exc_n[AURA_MAX_SLOTS];
-    int64_t  *slot_bytes; /* when set: add the stored size of every skipped slot ([num_slots] = block overhead) */
+    int64_t  *col_buf[AURA_MAX_COLUMNS];
+    int64_t   col_cap[AURA_MAX_COLUMNS];
+    uint8_t  *null_buf[AURA_MAX_COLUMNS];
+    int64_t   null_cap[AURA_MAX_COLUMNS];
+    int64_t  *exc_buf[AURA_MAX_COLUMNS]; /* exceptions of the block being decoded: rows, then deltas */
+    int64_t   exc_cap[AURA_MAX_COLUMNS];
+    int64_t   exc_n[AURA_MAX_COLUMNS];
+    int64_t  *column_bytes; /* when set: add the stored size of every skipped column ([num_columns] = block overhead) */
     int64_t  *snap_buf;   /* snap_replay: the resting levels of both sides, two generations (SnapSide) */
     int64_t   snap_cap;   /* levels per array */
     int64_t  *seed_buf;   /* parsed book seed: per group its keys, then its values of each state column */
@@ -363,7 +363,7 @@ typedef struct {
 } MetaKV;
 
 /* ---- String dictionaries ------------------------------------------------------------------------
-   Layout of one STR slot's dictionary record in the dictionary section (docs/SPEC.md 2.2):
+   Layout of one STR column's dictionary record in the dictionary section (docs/SPEC.md 2.2):
      uv count | uv total_bytes | uv body_len | body | u32 rec_crc32 (CRC-32 of everything before it)
      body = chunks, each: uv n (1..DICT_CHUNK_MAX) | u8 byte_mode (0/1) |
                           lane prefix_len[n] | lane len_delta[n] | lane suffix_bytes[sum of suffix lengths]
@@ -396,15 +396,15 @@ struct AuraFile {
     int64_t        len;
     int            is_mmap;
     AuraSchema     schema;
-    AuraMask       deps_mask[AURA_MAX_SLOTS];
+    AuraMask       deps_mask[AURA_MAX_COLUMNS];
     AuraBlockInfo *blocks;
     int64_t        nblocks;
     int64_t        tot_parent;
     int64_t        tot_child;
     MetaKV         meta[AURA_MAX_META];
     uint32_t       nmeta;
-    int64_t        str_count[AURA_MAX_SLOTS];
-    RDict          dicts[AURA_MAX_SLOTS];
+    int64_t        str_count[AURA_MAX_COLUMNS];
+    RDict          dicts[AURA_MAX_COLUMNS];
     pthread_mutex_t dict_mu;
 };
 

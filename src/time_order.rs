@@ -14,10 +14,10 @@ use crate::py_types::{PyEncoding, PyTypes};
 use crate::read::File;
 use crate::schema::{Schema, RAW_FLOAT_SCALE};
 
-/// Order of the time column `ti` (`ffi::AURA_ORDER_*`): from the slot, and from the Python binding's
-/// `aura:types` for the unsigned and float16 columns the slot does not describe.
+/// Order of the time column `ti` (`ffi::AURA_ORDER_*`): from the column, and from the Python binding's
+/// `aura:types` for the unsigned and float16 columns the column does not describe.
 pub(crate) fn ts_order(f: &File, schema: &Schema, ti: usize) -> c_int {
-    let sl = &schema.raw().slots[ti];
+    let sl = &schema.raw().columns[ti];
     if sl.phys_kind == ffi::AURA_KIND_FLOAT64 {
         return if sl.scale == RAW_FLOAT_SCALE {
             ffi::AURA_ORDER_F64
@@ -25,11 +25,11 @@ pub(crate) fn ts_order(f: &File, schema: &Schema, ti: usize) -> c_int {
             ffi::AURA_ORDER_INT64
         };
     }
-    if sl.slot_flags & ffi::AURA_SF_F32 != 0 {
+    if sl.column_flags & ffi::AURA_COL_F32 != 0 {
         return ffi::AURA_ORDER_F32;
     }
     let py = PyTypes::from_file(f, schema).ok().flatten();
-    match py.as_ref().and_then(|p| p.slot(ti)) {
+    match py.as_ref().and_then(|p| p.column(ti)) {
         Some(s) if s.is_uint64 => ffi::AURA_ORDER_UINT64,
         Some(s) if matches!(s.encoding, Some(PyEncoding::Float16Bits)) => ffi::AURA_ORDER_F16,
         _ => ffi::AURA_ORDER_INT64,
@@ -192,7 +192,7 @@ impl KeyRange {
 /// order; `None` without a time column or such a time.
 pub(crate) fn time_range(f: &File) -> Option<(i64, i64)> {
     let schema = f.schema();
-    let ti = schema.time_slot()?;
+    let ti = schema.time_column_index()?;
     let order = ts_order(f, &schema, ti);
     let mut range: Option<(i64, i64)> = None;
     for b in 0..f.num_blocks() as i64 {

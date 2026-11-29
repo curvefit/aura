@@ -88,10 +88,10 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
     if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META | AURA_F_LADDER_LEAD | AURA_F_LADDER_PREV))
         return AURA_ERR_VERSION; /* a feature this reader lacks */
-    uint16_t nslots = rd16le(p + 6);
+    uint16_t ncolumns = rd16le(p + 6);
     uint32_t hlen   = rd32le(p + 8);
     uint32_t hcrc   = rd32le(p + 12);
-    if (nslots == 0 || nslots > AURA_MAX_SLOTS || 16LL + (int64_t)hlen + AURA_TRAILER_LEN > f->len)
+    if (ncolumns == 0 || ncolumns > AURA_MAX_COLUMNS || 16LL + (int64_t)hlen + AURA_TRAILER_LEN > f->len)
         return AURA_ERR_CORRUPT;
 
     if (verify_crc) {
@@ -119,7 +119,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     /* Parse Schema Header */
     BufR hr = {p + 16, p + 16 + hlen, 0};
     aura_schema_init(&f->schema);
-    f->schema.num_slots    = nslots;
+    f->schema.num_columns    = ncolumns;
     { uint64_t bt = br_uv(&hr);
       if (hr.err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
       f->schema.block_target = (uint32_t)bt; }
@@ -133,7 +133,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         hr.p += gl;
         f->schema.group_dirs[g] = (int8_t)br_u8(&hr);
     }
-    { uint8_t tsb = br_u8(&hr); f->schema.ts_slot = (tsb == 0xFF) ? -1 : (int16_t)tsb; }
+    { uint8_t tsb = br_u8(&hr); f->schema.ts_column = (tsb == 0xFF) ? -1 : (int16_t)tsb; }
     f->schema.key_mode = br_u8(&hr);
     uint64_t nmeta     = br_uv(&hr);
     if (hr.err || nmeta > AURA_MAX_META) return AURA_ERR_CORRUPT;
@@ -157,8 +157,8 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         }
     }
 
-    for (uint32_t i = 0; i < nslots; i++) {
-        AuraSlot *sl = &f->schema.slots[i];
+    for (uint32_t i = 0; i < ncolumns; i++) {
+        AuraColumn *sl = &f->schema.columns[i];
         uint64_t nl = br_uv(&hr);
         if (hr.err || nl == 0 || nl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)nl) return AURA_ERR_CORRUPT;
         memcpy(sl->name, hr.p, (size_t)nl);
@@ -167,13 +167,13 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         sl->phys_kind  = br_u8(&hr);
         sl->axis       = br_u8(&hr);
         sl->scale      = br_u8(&hr);
-        sl->slot_flags = br_u8(&hr);
+        sl->column_flags = br_u8(&hr);
         sl->pred_op    = br_u8(&hr);
         sl->ref_a      = br_u8(&hr);
         sl->ref_b      = br_u8(&hr);
         sl->ctx_mode   = br_u8(&hr);
-        sl->ctx_slot   = br_u8(&hr);
-        sl->cond_slot  = br_u8(&hr);
+        sl->ctx_column   = br_u8(&hr);
+        sl->cond_column  = br_u8(&hr);
         if (hr.err) return AURA_ERR_CORRUPT;
     }
 
@@ -182,22 +182,22 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     if (p[5] & AURA_F_LADDER_LEAD) { /* only a book with a ladder mode byte can use mode 2 */
         int lad = schema_book_ladder(&f->schema);
         if (lad < 0) return AURA_ERR_CORRUPT;
-        f->schema.slots[lad].pred_param |= AURA_LADDER_LEAD;
+        f->schema.columns[lad].pred_param |= AURA_LADDER_LEAD;
     }
     if (p[5] & AURA_F_LADDER_PREV) { /* likewise mode 3 */
         int lad = schema_book_ladder(&f->schema);
         if (lad < 0) return AURA_ERR_CORRUPT;
-        f->schema.slots[lad].pred_param |= AURA_LADDER_PREV;
+        f->schema.columns[lad].pred_param |= AURA_LADDER_PREV;
     }
-    for (uint32_t i = 0; i < nslots; i++) /* a file stores the plan the writer chose, never "choose for me" */
-        if (f->schema.slots[i].pred_op == AURA_OP_AUTO || f->schema.slots[i].ctx_mode == AURA_CTX_AUTO)
+    for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
+        if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
             return AURA_ERR_CORRUPT;
     compute_deps_masks(&f->schema, f->deps_mask);
 
-    /* Locate the dictionary records (one per STR slot, slot order); bodies are decoded on first use */
+    /* Locate the dictionary records (one per STR column, column order); bodies are decoded on first use */
     BufR dr = {p + dict_off, p + idx_off, 0};
-    for (uint32_t i = 0; i < nslots; i++) {
-        if (f->schema.slots[i].phys_kind != AURA_KIND_STR) continue;
+    for (uint32_t i = 0; i < ncolumns; i++) {
+        if (f->schema.columns[i].phys_kind != AURA_KIND_STR) continue;
         RDict *d = &f->dicts[i];
         const uint8_t *rec = dr.p;
         uint64_t cnt  = br_uv(&dr);
@@ -313,7 +313,7 @@ void aura_file_close(AuraFile *f) {
     if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
     free(f->blocks);
     for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
-    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
     pthread_mutex_destroy(&f->dict_mu);
     free(f);
 }
@@ -330,19 +330,19 @@ void aura_file_deps_mask(const AuraFile *f, const AuraMask *want_mask, AuraMask 
     if (!out) return;
     memset(out, 0, sizeof(*out));
     if (!f || !want_mask) return;
-    for (uint32_t i = 0; i < f->schema.num_slots; i++)
+    for (uint32_t i = 0; i < f->schema.num_columns; i++)
         if (mask_has(want_mask, i)) mask_or(out, &f->deps_mask[i]);
 }
 
-uint32_t aura_file_str_count(const AuraFile *f, uint32_t slot_idx) {
-    return (f && slot_idx < f->schema.num_slots) ? (uint32_t)f->dicts[slot_idx].count : 0;
+uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx) {
+    return (f && column_idx < f->schema.num_columns) ? (uint32_t)f->dicts[column_idx].count : 0;
 }
 
 /* Decode a dictionary once; double-checked under the file's mutex so concurrent readers share one decode.
    The AuraFile is logically const: only this lazily filled cache is written. */
-static int file_dict_load(const AuraFile *cf, uint32_t slot_idx) {
+static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
     AuraFile *f = (AuraFile *)cf;
-    RDict *d = &f->dicts[slot_idx];
+    RDict *d = &f->dicts[column_idx];
     int st = __atomic_load_n(&d->state, __ATOMIC_ACQUIRE);
     if (st == 0) {
         pthread_mutex_lock(&f->dict_mu);
@@ -357,14 +357,14 @@ static int file_dict_load(const AuraFile *cf, uint32_t slot_idx) {
     return st > 0 ? AURA_OK : st;
 }
 
-int aura_file_str_dict(const AuraFile *f, uint32_t slot_idx, int64_t *out_count,
+int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
                        const int64_t **out_offsets, const uint8_t **out_bytes) {
-    if (!f || slot_idx >= f->schema.num_slots || f->schema.slots[slot_idx].phys_kind != AURA_KIND_STR ||
+    if (!f || column_idx >= f->schema.num_columns || f->schema.columns[column_idx].phys_kind != AURA_KIND_STR ||
         !out_count || !out_offsets || !out_bytes)
         return AURA_ERR_ARGS;
-    int rc = file_dict_load(f, slot_idx);
+    int rc = file_dict_load(f, column_idx);
     if (rc != AURA_OK) return rc;
-    const RDict *d = &f->dicts[slot_idx];
+    const RDict *d = &f->dicts[column_idx];
     *out_count   = d->count;
     *out_offsets = d->offs;
     *out_bytes   = d->bytes;
@@ -438,18 +438,18 @@ static int ts_key_range(int order, int64_t mn, int64_t mx, int64_t *lo, int64_t 
     return open;
 }
 
-/* Keys of block b's times: from the directory, and from the decoded time slot for the open ends of
+/* Keys of block b's times: from the directory, and from the decoded time column for the open ends of
    ts_key_range that `need` asks for (bit 0: the low end, bit 1: the high end). Null and NaN times are left
    out. 1 with [*lo, *hi], 0 when the block holds no such time, < 0 when it does not decode. */
 static int ts_block_keys(const AuraFile *f, int order, int64_t b, int need, int64_t *lo, int64_t *hi) {
     const AuraBlockInfo *bi = &f->blocks[b];
     if (bi->parent_rows <= 0 || bi->min_ts > bi->max_ts) return 0; /* min > max: no time in the block */
     if (!(ts_key_range(order, bi->min_ts, bi->max_ts, lo, hi) & need)) return 1;
-    int ts = f->schema.ts_slot;
+    int ts = f->schema.ts_column;
     int64_t n = bi->parent_rows;
     int64_t *v = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
     uint8_t *nl = (uint8_t *)malloc((size_t)n);
-    AuraColOut *outs = (AuraColOut *)calloc(AURA_MAX_SLOTS, sizeof(AuraColOut));
+    AuraColOut *outs = (AuraColOut *)calloc(AURA_MAX_COLUMNS, sizeof(AuraColOut));
     int rc = AURA_ERR_NOMEM, got = 0;
     if (v && nl && outs) {
         AuraMask m = {{0}};
@@ -473,14 +473,14 @@ static int ts_block_keys(const AuraFile *f, int order, int64_t b, int need, int6
 
 static int ts_resolve_order(const AuraFile *f, int order) {
     if (order != AURA_ORDER_AUTO) return order;
-    const AuraSlot *ts = f->schema.ts_slot >= 0 ? &f->schema.slots[f->schema.ts_slot] : NULL;
+    const AuraColumn *ts = f->schema.ts_column >= 0 ? &f->schema.columns[f->schema.ts_column] : NULL;
     if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
-    if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->slot_flags & AURA_SF_F32)) return AURA_ORDER_F32;
+    if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->column_flags & AURA_COL_F32)) return AURA_ORDER_F32;
     return AURA_ORDER_INT64;
 }
 
 int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx, int64_t *out_min, int64_t *out_max) {
-    if (!f || !out_min || !out_max || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16 || f->schema.ts_slot < 0 ||
+    if (!f || !out_min || !out_max || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16 || f->schema.ts_column < 0 ||
         block_idx < 0 || block_idx >= f->nblocks)
         return AURA_ERR_ARGS;
     order = ts_resolve_order(f, order);
@@ -503,7 +503,7 @@ int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int6
                                int64_t *out_b0, int64_t *out_b1,
                                int64_t *out_parent_rows, int64_t *out_child_rows) {
     if (!f || !out_b0 || !out_b1 || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16) return AURA_ERR_ARGS;
-    if ((has_start || has_end) && f->schema.ts_slot < 0) return AURA_ERR_ARGS; /* nothing to select on */
+    if ((has_start || has_end) && f->schema.ts_column < 0) return AURA_ERR_ARGS; /* nothing to select on */
     order = ts_resolve_order(f, order);
     int64_t ks = 0, ke = 0;
     if ((has_start && !ts_key(order, start_ts, &ks)) || (has_end && !ts_key(order, end_ts, &ke)))

@@ -3,7 +3,7 @@
    May call: util, lane_decode, simd, book, schema, predictors, book_replay.
    docs/SPEC.md: 4.2-4.6, 7.7. Included by the unity file csrc/aura.c. */
 
-/* One block of level slot values x (block order: per message, the bids then the asks) as one column per
+/* One block of level column values x (block order: per message, the bids then the asks) as one column per
    level: level k of group g of message m goes to column (g ? cols[0] : 0) + k at row row0 + m, and the
    columns of levels a message lacks get `empty` (and absent 1). Done 64 messages at a time, so the
    reads of x stay in L1 and every column is written in runs. */
@@ -49,7 +49,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->ladder_res);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(ws->state_res[sc]); free(ws->state_spc[sc]); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
-    for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
+    for (int i = 0; i < AURA_MAX_COLUMNS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
     free(ws->snap_buf);
     free(ws->seed_buf);
     free(ws->dense_buf);
@@ -88,35 +88,35 @@ static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
     return 0;
 }
 
-static int64_t *ws_get_col(WorkerScratch *ws, uint32_t slot, int64_t n) {
+static int64_t *ws_get_col(WorkerScratch *ws, uint32_t column, int64_t n) {
     int64_t need = n < 65536 ? 65536 : n;
-    if (ws->col_cap[slot] < need) {
-        int64_t *p = (int64_t *)realloc(ws->col_buf[slot], sizeof(int64_t) * (size_t)need);
+    if (ws->col_cap[column] < need) {
+        int64_t *p = (int64_t *)realloc(ws->col_buf[column], sizeof(int64_t) * (size_t)need);
         if (!p) return NULL;
-        ws->col_buf[slot] = p;
-        ws->col_cap[slot] = need;
+        ws->col_buf[column] = p;
+        ws->col_cap[column] = need;
     }
-    return ws->col_buf[slot];
+    return ws->col_buf[column];
 }
 
-static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t slot, int64_t n) {
+static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t column, int64_t n) {
     int64_t need = n < 65536 ? 65536 : n;
-    if (ws->null_cap[slot] < need) {
-        uint8_t *p = (uint8_t *)realloc(ws->null_buf[slot], (size_t)need);
+    if (ws->null_cap[column] < need) {
+        uint8_t *p = (uint8_t *)realloc(ws->null_buf[column], (size_t)need);
         if (!p) return NULL;
-        ws->null_buf[slot] = p;
-        ws->null_cap[slot] = need;
+        ws->null_buf[column] = p;
+        ws->null_cap[column] = need;
     }
-    memset(ws->null_buf[slot], 0, (size_t)(n ? n : 1));
-    return ws->null_buf[slot];
+    memset(ws->null_buf[column], 0, (size_t)(n ? n : 1));
+    return ws->null_buf[column];
 }
 
 #define DEC_LANE(r_ptr, vals, spc, nsp, ctxp, nct, len, pconst) \
     dec_lane_int_ex((r_ptr), (vals), (spc), (nsp), (ctxp), (nct), (len), (pconst), \
                     ws->sym_buf, ws->sym_cap, ws->csym_buf, ws->sym_cap)
 
-/* Exception section of slot i (enc_exceptions): rows are checked to rise, stay inside the block and avoid
-   null rows; they are kept in ws until the slot is emitted. skip_only: validate the count and step over. */
+/* Exception section of column i (enc_exceptions): rows are checked to rise, stay inside the block and avoid
+   null rows; they are kept in ws until the column is emitted. skip_only: validate the count and step over. */
 static int dec_exceptions(BufR *r, WorkerScratch *ws, uint32_t i, int64_t n, const uint8_t *nulls, int skip_only,
                           int wide) {
     uint64_t m = br_uv(r);
@@ -149,7 +149,7 @@ static int dec_exceptions(BufR *r, WorkerScratch *ws, uint32_t i, int64_t n, con
     return 0;
 }
 
-/* INT64 slot: the exception rows hold hi:(tick + delta). Read as doubles they are converted; read as int64
+/* INT64 column: the exception rows hold hi:(tick + delta). Read as doubles they are converted; read as int64
    the high words go to o->hi (every row gets one), and without o->hi a value beyond int64 is an error. */
 static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64_t *ticks, uint8_t scale,
                                 const AuraColOut *o, int64_t off, int64_t n) {
@@ -190,7 +190,7 @@ static void apply_exceptions(const WorkerScratch *ws, uint32_t i, const int64_t 
     }
 }
 
-/* str_counts[i]: dictionary size of STR slot i (ids on emitted rows are validated against it) */
+/* str_counts[i]: dictionary size of STR column i (ids on emitted rows are validated against it) */
 static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws,
                         const uint8_t *buf, int64_t len,
                         int64_t exp_parent, int64_t exp_child, int64_t child_before,
@@ -206,17 +206,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     if (r.err || (int64_t)stored_p != exp_parent) return AURA_ERR_CORRUPT;
     if (exp_parent == 0) return (r.p == r.end) ? AURA_OK : AURA_ERR_CORRUPT;
 
-    int ladder_slot = -1, snap_slot = -1, n_state_cols = 0;
-    int state_slots[MAX_STATE_COLS];
-    int state_ord[AURA_MAX_SLOTS];
+    int ladder_column = -1, snap_column = -1, n_state_cols = 0;
+    int state_columns[MAX_STATE_COLS];
+    int state_ord[AURA_MAX_COLUMNS];
     memset(state_ord, -1, sizeof(state_ord));
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
-        if (sl->pred_op == AURA_OP_LADDER && ladder_slot < 0) ladder_slot = (int)i;
-        if (sl->slot_flags & AURA_SF_SNAP_CLEAR) snap_slot = (int)i;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (sl->pred_op == AURA_OP_LADDER && ladder_column < 0) ladder_column = (int)i;
+        if (sl->column_flags & AURA_COL_SNAP_CLEAR) snap_column = (int)i;
         if (sl->pred_op == AURA_OP_STATE && n_state_cols < MAX_STATE_COLS) {
             state_ord[i] = n_state_cols;
-            state_slots[n_state_cols++] = (int)i;
+            state_columns[n_state_cols++] = (int)i;
         }
     }
 
@@ -225,25 +225,25 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     int64_t max_rows = (n_parent > n_child ? n_parent : n_child) + 8;
     if (ws_ensure_rows(ws, max_rows) < 0) return AURA_ERR_NOMEM;
 
-    /* State columns whose values are needed: requested, or read by another slot that runs */
+    /* State columns whose values are needed: requested, or read by another column that runs */
     uint8_t keep_state_col[MAX_STATE_COLS] = {0};
     for (int sc = 0; sc < n_state_cols; sc++) {
-        uint32_t sidx = (uint32_t)state_slots[sc];
+        uint32_t sidx = (uint32_t)state_columns[sc];
         if (mask_has(want_mask, sidx) && (!out_cols || out_cols[sidx].data)) keep_state_col[sc] = 1;
-        for (uint32_t j = sidx + 1; j < s->num_slots && !keep_state_col[sc]; j++) {
+        for (uint32_t j = sidx + 1; j < s->num_columns && !keep_state_col[sc]; j++) {
             if (!mask_has(exec_mask, j)) continue;
-            const AuraSlot *sj = &s->slots[j];
-            if (sj->ref_a == sidx || sj->ref_b == sidx || sj->ctx_slot == sidx || sj->cond_slot == sidx)
+            const AuraColumn *sj = &s->columns[j];
+            if (sj->ref_a == sidx || sj->ref_b == sidx || sj->ctx_column == sidx || sj->cond_column == sidx)
                 keep_state_col[sc] = 1;
         }
     }
     int skip_state = 0; /* ladder mode 2 and no state column needed: the state lanes are skipped, no replay */
 
-    int64_t *col_i64[AURA_MAX_SLOTS]   = {0};
-    uint8_t *col_null[AURA_MAX_SLOTS]  = {0};
-    uint8_t  col_direct[AURA_MAX_SLOTS] = {0};
-    uint8_t  col_emitted[AURA_MAX_SLOTS] = {0};
-    uint8_t  slot_needed_later[AURA_MAX_SLOTS] = {0};
+    int64_t *col_i64[AURA_MAX_COLUMNS]   = {0};
+    uint8_t *col_null[AURA_MAX_COLUMNS]  = {0};
+    uint8_t  col_direct[AURA_MAX_COLUMNS] = {0};
+    uint8_t  col_emitted[AURA_MAX_COLUMNS] = {0};
+    uint8_t  column_needed_later[AURA_MAX_COLUMNS] = {0};
     int64_t *gc_local[AURA_MAX_GROUPS] = {0};
     int64_t *res_buf = ws->res_buf;
     uint8_t *spc_buf = ws->spc_buf;
@@ -256,18 +256,18 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     {
         int any_axis1_exec = (dsink != NULL);
-        for (uint32_t j = 0; j < s->num_slots; j++) {
+        for (uint32_t j = 0; j < s->num_columns; j++) {
             if (!mask_has(exec_mask, j)) continue;
-            const AuraSlot *sj = &s->slots[j];
+            const AuraColumn *sj = &s->columns[j];
             if (sj->axis == 1) any_axis1_exec = 1;
-            if (sj->ref_a < j) slot_needed_later[sj->ref_a] = 1;
-            if (sj->ref_b < j) slot_needed_later[sj->ref_b] = 1;
-            if (sj->ctx_slot < j) slot_needed_later[sj->ctx_slot] = 1;
-            if ((sj->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sj->cond_slot < j)
-                slot_needed_later[sj->cond_slot] = 1;
+            if (sj->ref_a < j) column_needed_later[sj->ref_a] = 1;
+            if (sj->ref_b < j) column_needed_later[sj->ref_b] = 1;
+            if (sj->ctx_column < j) column_needed_later[sj->ctx_column] = 1;
+            if ((sj->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sj->cond_column < j)
+                column_needed_later[sj->cond_column] = 1;
         }
-        if (any_axis1_exec && snap_slot >= 0) slot_needed_later[snap_slot] = 1;
-        if (dsink && dsink->out_ts && s->ts_slot >= 0) slot_needed_later[s->ts_slot] = 1;
+        if (any_axis1_exec && snap_column >= 0) column_needed_later[snap_column] = 1;
+        if (dsink && dsink->out_ts && s->ts_column >= 0) column_needed_later[s->ts_column] = 1;
     }
 
     /* Child axis header */
@@ -281,8 +281,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         n_child = (int64_t)stored_c;
 
         int any_child_exec = (dsink != NULL);
-        for (uint32_t i = 0; i < s->num_slots; i++)
-            if (s->slots[i].axis == 1 && mask_has(exec_mask, (uint32_t)i)) any_child_exec = 1;
+        for (uint32_t i = 0; i < s->num_columns; i++)
+            if (s->columns[i].axis == 1 && mask_has(exec_mask, (uint32_t)i)) any_child_exec = 1;
 
         int gc_missing = 0; /* scratch is per thread and outlives a file: the last one may have had fewer groups */
         for (int g = 0; g < s->num_groups; g++) if (!ws->gc_buf[g]) gc_missing = 1;
@@ -327,8 +327,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
 
         need_child_replay = depth_view ||
-                            (ladder_slot >= 0 && mask_has(exec_mask, (uint32_t)ladder_slot)) ||
-                            (n_state_cols > 0 && mask_has(exec_mask, (uint32_t)state_slots[0]));
+                            (ladder_column >= 0 && mask_has(exec_mask, (uint32_t)ladder_column)) ||
+                            (n_state_cols > 0 && mask_has(exec_mask, (uint32_t)state_columns[0]));
 
         /* The seed is checked and stepped over here, and loaded once the ladder mode says whether the replay
            runs (in mode 2 a read of the prices alone does not need the book) */
@@ -336,16 +336,16 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         if (n_state_cols > 0 && bht_read_seed(&r, bht, seed_groups, n_state_cols, 1, child_before) < 0) goto fail;
         memset(bht->prev_lead_px, 0, sizeof(bht->prev_lead_px));
         memset(bht->has_lead_px, 0, sizeof(bht->has_lead_px));
-        if (ladder_slot >= 0 && n_child > 0) {
+        if (ladder_column >= 0 && n_child > 0) {
             for (int g = 0; g < s->num_groups; g++) init_px[g] = br_sv(&r);
             if (r.err) goto fail;
         }
     }
 
-    if (s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
+    if (s->num_groups > 0 && ladder_column >= 0 && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
         ladder_mode = br_u8(&r);
-        if (r.err || ladder_mode > 3 || (ladder_mode == 2 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)) ||
-            (ladder_mode == 3 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_PREV)))
+        if (r.err || ladder_mode > 3 || (ladder_mode == 2 && !(s->columns[ladder_column].pred_param & AURA_LADDER_LEAD)) ||
+            (ladder_mode == 3 && !(s->columns[ladder_column].pred_param & AURA_LADDER_PREV)))
             goto fail;
     }
     if (ladder_mode >= 2 && need_child_replay && !depth_view) {
@@ -363,19 +363,19 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         seed_parsed = 1; /* loaded into the BookHT only if the block replays there (below) */
     }
 
-    /* Read scalar seeds + per-block shift_m1 flags (must read for ALL slots so stream pointer advances!) */
-    uint8_t shift_active[AURA_MAX_SLOTS] = {0}, omit_dense[AURA_MAX_SLOTS] = {0};
-    int8_t  ref_shift[AURA_MAX_SLOTS] = {0};
-    uint8_t fexpr_k[AURA_MAX_SLOTS] = {0};
-    int64_t seed0[AURA_MAX_SLOTS] = {0}, seed1[AURA_MAX_SLOTS] = {0};
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
+    /* Read scalar seeds + per-block shift_m1 flags (must read for ALL columns so stream pointer advances!) */
+    uint8_t shift_active[AURA_MAX_COLUMNS] = {0}, omit_dense[AURA_MAX_COLUMNS] = {0};
+    int8_t  ref_shift[AURA_MAX_COLUMNS] = {0};
+    uint8_t fexpr_k[AURA_MAX_COLUMNS] = {0};
+    int64_t seed0[AURA_MAX_COLUMNS] = {0}, seed1[AURA_MAX_COLUMNS] = {0};
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
         if (sl->phys_kind == AURA_KIND_BYTES16 || n == 0) continue;
 
-        if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i) {
+        if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i) {
             uint8_t fb = br_u8(&r);
-            if (r.err || fb > 2 || ((fb & 1) && !(sl->slot_flags & AURA_SF_SHIFT_M1))) goto fail;
+            if (r.err || fb > 2 || ((fb & 1) && !(sl->column_flags & AURA_COL_SHIFT_M1))) goto fail;
             shift_active[i] = fb & 1;
             omit_dense[i]   = fb >> 1;
         }
@@ -405,26 +405,26 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     /* Phase 1 & 2: Unpack wanted/ancestor lanes; skip unused lanes in 2 instructions! */
     int child_replayed = 0;
-    int prices_pending = 0; /* mode 3: the ladder slot's prices are rebuilt by the snapshot replay */
+    int prices_pending = 0; /* mode 3: the ladder column's prices are rebuilt by the snapshot replay */
     int last_needed_state = -1;
     for (int sc = 0; sc < n_state_cols; sc++)
-        if (mask_has(exec_mask, (uint32_t)state_slots[sc])) last_needed_state = state_slots[sc];
-    int lad_needed = (ladder_slot >= 0 && mask_has(exec_mask, (uint32_t)ladder_slot)) ? ladder_slot : -1;
-    int replay_trigger_slot = last_needed_state > lad_needed ? last_needed_state : lad_needed;
+        if (mask_has(exec_mask, (uint32_t)state_columns[sc])) last_needed_state = state_columns[sc];
+    int lad_needed = (ladder_column >= 0 && mask_has(exec_mask, (uint32_t)ladder_column)) ? ladder_column : -1;
+    int replay_trigger_column = last_needed_state > lad_needed ? last_needed_state : lad_needed;
 
-    for (uint32_t i = 0; i < s->num_slots; i++) {
-        const AuraSlot *sl = &s->slots[i];
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
 
         if (!mask_has(exec_mask, i) || (skip_state && state_ord[i] >= 0)) {
             const uint8_t *lane0 = r.p;
-            if (i == 0 && ws->slot_bytes) ws->slot_bytes[s->num_slots] += r.p - buf;
+            if (i == 0 && ws->column_bytes) ws->column_bytes[s->num_columns] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
-            if (slot_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_slot && skip_lane(&r) < 0) goto fail;
-            if ((sl->slot_flags & AURA_SF_EXCEPTIONS) &&
+            if (column_null_lane(sl) && state_ord[i] < 0 && (int)i != ladder_column && skip_lane(&r) < 0) goto fail;
+            if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
                 dec_exceptions(&r, ws, i, n, NULL, 1, sl->phys_kind == AURA_KIND_INT64) < 0) goto fail;
-            if (ws->slot_bytes) ws->slot_bytes[i] += r.p - lane0;
+            if (ws->column_bytes) ws->column_bytes[i] += r.p - lane0;
             continue;
         }
 
@@ -433,7 +433,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (r.err || blen > (uint64_t)(r.end - r.p)) goto fail;
             BufR sub = {r.p, r.p + blen, 0};
             r.p += blen;
-            if (sl->slot_flags & AURA_SF_NULLABLE) {
+            if (sl->column_flags & AURA_COL_NULLABLE) {
                 uint8_t hn = br_u8(&sub);
                 if (sub.err || hn > 1) goto fail;
                 if (hn) {
@@ -463,22 +463,22 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             col_i64[i] = (int64_t *)out_cols[i].data + off;
             col_direct[i] = 1;
         }
-        if (sl->slot_flags & AURA_SF_NULLABLE) {
+        if (sl->column_flags & AURA_COL_NULLABLE) {
             col_null[i] = ws_get_null(ws, i, n);
             if (!col_null[i]) { rc = AURA_ERR_NOMEM; goto fail; }
         }
 
         int nctx = 1;
-        build_slot_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_slot, ctx_buf, &nctx);
+        build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
 
-        if (!col_i64[i] && !(want_this && sl->phys_kind == AURA_KIND_BOOL && !slot_needed_later[i] &&
-                             sl->pred_op == AURA_OP_FLIP && !(sl->slot_flags & (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_EXCEPTIONS)))) {
+        if (!col_i64[i] && !(want_this && sl->phys_kind == AURA_KIND_BOOL && !column_needed_later[i] &&
+                             sl->pred_op == AURA_OP_FLIP && !(sl->column_flags & (AURA_COL_OMIT_WHEN_ZERO | AURA_COL_EXCEPTIONS)))) {
             col_i64[i] = ws_get_col(ws, i, n);
             if (!col_i64[i]) { rc = AURA_ERR_NOMEM; goto fail; }
         }
 
         /* Coupled OP_LADDER & OP_STATE: batch-decode SIMD residual lanes first, then replay once! */
-        if ((int)i == ladder_slot) {
+        if ((int)i == ladder_column) {
             /* 8 items past the end for ladder_lead_prices, and 4 KiB of room to place the residuals half a
                page away from the prices: they are read right after prices are stored a few rows back, and
                two buffers at the same page offset would make every such load wait on the stores */
@@ -501,9 +501,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 #ifndef AURA_NO_SNAP_REPLAY
                 /* a block of snapshots whose quantities are replayed: the merge replay rebuilds each run's prices
                    as it goes (snap_replay), else here */
-                int all_snap = need_child_replay && snap_slot >= 0 && col_i64[snap_slot] && s->num_groups == 2 &&
-                               n_state_cols > 0 && s->slots[state_slots[0]].ref_a == ladder_slot;
-                for (int64_t m = 0; m < n_parent && all_snap; m++) all_snap = col_i64[snap_slot][m] != 0;
+                int all_snap = need_child_replay && snap_column >= 0 && col_i64[snap_column] && s->num_groups == 2 &&
+                               n_state_cols > 0 && s->columns[state_columns[0]].ref_a == ladder_column;
+                for (int64_t m = 0; m < n_parent && all_snap; m++) all_snap = col_i64[snap_column][m] != 0;
                 prices_pending = all_snap;
 #endif
                 if (!prices_pending && ladder_prev_prices(s, ladder_res, col_i64[i], gc_local, init_px, n_parent) < 0) {
@@ -528,9 +528,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             state_spc[sc] = ws->state_spc[sc];
             memset(state_spc[sc], 0, (size_t)(n ? n : 1));
             if (DEC_LANE(&r, state_res[sc], state_spc[sc], 3, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-        } else if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
-            const int64_t *cv = col_i64[sl->cond_slot];
-            const uint8_t *cn = col_null[sl->cond_slot];
+        } else if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i && col_i64[sl->cond_column]) {
+            const int64_t *cv = col_i64[sl->cond_column];
+            const uint8_t *cn = col_null[sl->cond_column];
             int64_t act = 0;
             if (omit_dense[i]) act = n;
             else for (int64_t k = 0; k < n; k++)
@@ -562,7 +562,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             int64_t *xv = col_i64[i];
             int is_const = 0;
 
-            if (slot_null_lane(sl)) {
+            if (column_null_lane(sl)) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
                 for (int64_t k = 0; k < n; k++) {
                     if ((uint64_t)res_buf[k] > 1) goto fail;
@@ -609,8 +609,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             } else if (op == AURA_OP_FLIP) {
                 if (n > 1 && DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
                 else if (n <= 1 && skip_lane(&r) < 0) goto fail;
-                if (want_this && sl->phys_kind == AURA_KIND_BOOL && !slot_needed_later[i] &&
-                    !(sl->slot_flags & (AURA_SF_OMIT_WHEN_ZERO | AURA_SF_EXCEPTIONS))) {
+                if (want_this && sl->phys_kind == AURA_KIND_BOOL && !column_needed_later[i] &&
+                    !(sl->column_flags & (AURA_COL_OMIT_WHEN_ZERO | AURA_COL_EXCEPTIONS))) {
                     /* straight into the caller's buffer, as bytes or as a bitmap */
                     int want_bmap = (out_cols[i].out_is_f64 & AURA_OUT_BITMAP_VALS) && ((off & 7) == 0);
                     if (n == 0) {
@@ -690,7 +690,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             } else if (op == AURA_OP_PRODUCT) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, &is_const) < 0) goto fail;
                 const int64_t *restrict va = col_i64[sl->ref_a], *restrict vb = col_i64[sl->ref_b];
-                int eff_shift = (int)s->slots[sl->ref_a].scale + (int)s->slots[sl->ref_b].scale - (int)sl->scale - ref_shift[i];
+                int eff_shift = (int)s->columns[sl->ref_a].scale + (int)s->columns[sl->ref_b].scale - (int)sl->scale - ref_shift[i];
                 if (is_const && res_buf[0] == 0) {
                     for (int64_t k = 0; k < n; k++) xv[k] = eval_product_pred(va[k], vb[k], eff_shift);
                 } else {
@@ -724,12 +724,12 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 }
             } else if (op == AURA_OP_FLOAT_EXPR) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                const AuraSlot *sa = &s->slots[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->slots[sl->ref_b] : NULL;
+                const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->columns[sl->ref_b] : NULL;
                 const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
                 for (int64_t k = 0; k < n; k++)
                     xv[k] = fexpr_unord(sl, wadd(fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k), res_buf[k]));
             }
-            if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
+            if (sl->column_flags & AURA_COL_EXCEPTIONS) {
                 int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64);
                 if (erc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                 if (erc < 0) goto fail;
@@ -737,20 +737,20 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
 
         /* Execute fused L2-cache replay once all needed OP_LADDER + OP_STATE lanes are unpacked! */
-        if (!child_replayed && need_child_replay && (int)i == replay_trigger_slot) {
+        if (!child_replayed && need_child_replay && (int)i == replay_trigger_column) {
             child_replayed = 1;
-            int px_scale  = (ladder_slot >= 0) ? s->slots[ladder_slot].scale : 0;
-            int qty_scale = (n_state_cols > 0) ? s->slots[state_slots[0]].scale : 0;
+            int px_scale  = (ladder_column >= 0) ? s->columns[ladder_column].scale : 0;
+            int qty_scale = (n_state_cols > 0) ? s->columns[state_columns[0]].scale : 0;
             double p10_px = P10D[px_scale <= 22 ? px_scale : 0];
             double p10_qt = P10D[qty_scale <= 22 ? qty_scale : 0];
             int32_t dk = dsink ? dsink->depth_k : 0;
             int64_t top_bpx[64], top_bqt[64], top_apx[64], top_aqt[64];
 
-            if (dsink && dsink->out_ts && s->ts_slot >= 0 && col_i64[s->ts_slot])
-                memcpy(dsink->out_ts + p_row0, col_i64[s->ts_slot], sizeof(int64_t) * (size_t)n_parent);
+            if (dsink && dsink->out_ts && s->ts_column >= 0 && col_i64[s->ts_column])
+                memcpy(dsink->out_ts + p_row0, col_i64[s->ts_column], sizeof(int64_t) * (size_t)n_parent);
             if (dsink && dsink->out_ts_nulls) {
-                if (s->ts_slot >= 0 && col_null[s->ts_slot])
-                    memcpy(dsink->out_ts_nulls + p_row0, col_null[s->ts_slot], (size_t)n_parent);
+                if (s->ts_column >= 0 && col_null[s->ts_column])
+                    memcpy(dsink->out_ts_nulls + p_row0, col_null[s->ts_column], (size_t)n_parent);
                 else
                     memset(dsink->out_ts_nulls + p_row0, 0, (size_t)n_parent);
             }
@@ -762,25 +762,25 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                  rest (prices of modes 0 and 1 rebuilt in the pass, snapshots by generation);
                - a block whose keys spread too wide: the BookHT (generic replay below). */
             int dense_done = 0, snap_done = 0;
-            const int64_t *snapv = (snap_slot >= 0 && col_i64[snap_slot]) ? col_i64[snap_slot] : NULL;
+            const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
             int has_snap = 0, all_snap = snapv != NULL && n_parent > 0;
             if (snapv)
                 for (int64_t m = 0; m < n_parent; m++) { int z = snapv[m] != 0; has_snap |= z; all_snap &= z; }
 #ifndef AURA_NO_SNAP_REPLAY /* builds without the merge replay (the tests compare the replays) */
             if (all_snap && seed_parsed && s->num_groups == 2 && s->key_mode == AURA_KEY_GROUP_PRICE &&
-                ladder_slot >= 0 && ladder_res && n_state_cols > 0 && s->slots[state_slots[0]].ref_a == ladder_slot) {
+                ladder_column >= 0 && ladder_res && n_state_cols > 0 && s->columns[state_columns[0]].ref_a == ladder_column) {
                 int ok = 1;
                 for (int sc = 0; sc < n_state_cols && ok; sc++) ok = state_res[sc] != NULL;
                 if (ok) {
                     SnapJob SJ = {
                         .s = s, .n_parent = n_parent, .n_child = n_child, .gc = gc_local, .ladder_res = ladder_res,
                         .ladder_mode = ladder_mode, .init_px = init_px, .nsc = n_state_cols,
-                        .state_res = state_res, .state_spc = state_spc, .px_out = col_i64[ladder_slot],
+                        .state_res = state_res, .state_spc = state_spc, .px_out = col_i64[ladder_column],
                         .dsink = dsink, .p_row0 = p_row0, .p10_px = p10_px, .p10_qt = p10_qt,
                         .rebuild3 = prices_pending
                     };
                     for (int sc = 0; sc < n_state_cols; sc++)
-                        SJ.st_out[sc] = keep_state_col[sc] ? col_i64[state_slots[sc]] : NULL;
+                        SJ.st_out[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
                     int src = snap_replay(ws, &SJ);
                     if (src == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                     /* else (1: not in book order, or parked prices too wide) the replays below start again from
@@ -791,23 +791,23 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 #endif
             /* mode-3 prices left to the merge replay that it did not take: rebuilt now */
             if (!snap_done && prices_pending &&
-                ladder_prev_prices(s, ladder_res, col_i64[ladder_slot], gc_local, init_px, n_parent) < 0) {
+                ladder_prev_prices(s, ladder_res, col_i64[ladder_column], gc_local, init_px, n_parent) < 0) {
                 rc = AURA_ERR_NOMEM; goto fail;
             }
             if (!snap_done && seed_parsed && n_state_cols > 0 && state_res[0] && s->key_mode == AURA_KEY_GROUP_PRICE &&
                 n_child > 0) {
                 int64_t *sout[MAX_STATE_COLS] = {0};
                 for (int sc = 0; sc < n_state_cols; sc++)
-                    if (keep_state_col[sc]) sout[sc] = col_i64[state_slots[sc]];
-                const int64_t *keys = col_i64[s->slots[state_slots[0]].ref_a];
+                    if (keep_state_col[sc]) sout[sc] = col_i64[state_columns[sc]];
+                const int64_t *keys = col_i64[s->columns[state_columns[0]].ref_a];
                 int drc;
                 if (ladder_mode >= 2 && !has_snap)
                     drc = dense_replay(s, ws, n_parent, n_child, gc_local, keys, n_state_cols, state_res, state_spc,
                                        sout, depth_view ? dsink : NULL, p_row0, p10_px, p10_qt);
                 else
                     drc = flat_replay(s, ws, n_parent, n_child, gc_local,
-                                      ladder_slot >= 0 && ladder_res && ladder_mode < 2, ladder_mode,
-                                      ladder_slot >= 0 ? col_i64[ladder_slot] : NULL, ladder_res, init_px, keys, snapv,
+                                      ladder_column >= 0 && ladder_res && ladder_mode < 2, ladder_mode,
+                                      ladder_column >= 0 ? col_i64[ladder_column] : NULL, ladder_res, init_px, keys, snapv,
                                       n_state_cols, state_res, state_spc, sout, depth_view ? dsink : NULL, p_row0,
                                       p10_px, p10_qt);
                 if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
@@ -822,7 +822,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode < 2 || depth_view);
             const int rebuild_px = ladder_mode < 2;
             for (int64_t m = 0; m < ((dense_done || snap_done) ? 0 : n_parent); m++) {
-                int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);
+                int is_snap = (snap_column >= 0 && col_i64[snap_column] && col_i64[snap_column][m] != 0);
                 if (is_snap) bht->gen++;
                 /* Snapshot message: what bht_finish_snapshot would find, gathered while the levels go by (see
                    below); valid while no level is touched twice and resting prices come best first */
@@ -837,8 +837,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         int dir = s->group_dirs[g];
                         if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
 
-                        if (rebuild_px && ladder_slot >= 0 && ladder_res) {
-                            int64_t *px = col_i64[ladder_slot] + pos;
+                        if (rebuild_px && ladder_column >= 0 && ladder_res) {
+                            int64_t *px = col_i64[ladder_column] + pos;
                             int64_t r0  = ladder_res[pos];
                             if (n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
                                 px[0] = (g == 0) ? wdiff(bht->best_px[0], r0) : wadd(bht->best_px[1], r0);
@@ -859,8 +859,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
                         if (n_state_cols > 0 && state_res[0]) {
                             uint8_t kg = (s->key_mode == AURA_KEY_GROUP_PRICE) ? (uint8_t)g : 0;
-                            int key_slot = s->slots[state_slots[0]].ref_a;
-                            const int64_t *keys = col_i64[key_slot] + pos;
+                            int key_column = s->columns[state_columns[0]].ref_a;
+                            const int64_t *keys = col_i64[key_column] + pos;
                             for (int64_t k = 0; k < cnt; k++) {
                                 BookEnt *e = bht_get_or_insert(bht, kg, keys[k]);
                                 if (!e) { rc = AURA_ERR_NOMEM; goto fail; }
@@ -870,7 +870,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                                     e->gen = bht->gen;
                                 }
                                 for (int sc = 0; sc < n_state_cols; sc++) {
-                                    int sidx = state_slots[sc];
+                                    int sidx = state_columns[sc];
                                     if (!state_res[sc]) continue;
                                     /* 0: cur + residual, 1: zero, 2: previous value, 3: unchanged (selects:
                                        the codes are mixed item by item) */
@@ -955,9 +955,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     /* Emit requested columns into caller buffers */
     if (out_cols) {
-        for (uint32_t i = 0; i < s->num_slots; i++) {
+        for (uint32_t i = 0; i < s->num_columns; i++) {
             if (!mask_has(want_mask, (uint32_t)i) || col_emitted[i]) continue;
-            const AuraSlot *sl = &s->slots[i];
+            const AuraColumn *sl = &s->columns[i];
             if (sl->phys_kind == AURA_KIND_BYTES16 || !out_cols[i].data) continue;
             int64_t n   = (sl->axis == 0) ? n_parent : n_child;
             int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
@@ -980,9 +980,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 const uint8_t *nl = col_null[i];
                 const int64_t *cv = NULL;
                 const uint8_t *cn = NULL;
-                if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && col_i64[sl->cond_slot]) {
-                    cv = col_i64[sl->cond_slot];
-                    cn = col_null[sl->cond_slot];
+                if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i && col_i64[sl->cond_column]) {
+                    cv = col_i64[sl->cond_column];
+                    cn = col_null[sl->cond_column];
                 }
                 for (int64_t k = 0; k < n; k++) {
                     int absent = (nl && nl[k]) || (cv && ((cn && cn[k]) || cv[k] == 0));
@@ -992,14 +992,14 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 emit_nulls_col(col_null[i], n, &out_cols[i], off);
             } else if (col_direct[i]) {
                 emit_nulls_col(col_null[i], n, &out_cols[i], off);
-                if (sl->slot_flags & AURA_SF_EXCEPTIONS) {
+                if (sl->column_flags & AURA_COL_EXCEPTIONS) {
                     rc = apply_int_exceptions(ws, i, col_i64[i], sl->scale, &out_cols[i], off, n);
                     if (rc != AURA_OK) goto fail;
                 }
             } else {
-                int exc = (sl->slot_flags & AURA_SF_EXCEPTIONS) != 0;
+                int exc = (sl->column_flags & AURA_COL_EXCEPTIONS) != 0;
                 int wide = exc && sl->phys_kind == AURA_KIND_INT64;
-                /* a double's exceptions cannot be ticks: such a FLOAT64 slot is only handed out as doubles */
+                /* a double's exceptions cannot be ticks: such a FLOAT64 column is only handed out as doubles */
                 if (exc && !wide && !(out_cols[i].out_is_f64 & OUT_F64_BITS)) { rc = AURA_ERR_ARGS; goto fail; }
                 emit_numeric_col(col_i64[i], col_null[i], n, sl->scale, out_cols[i].out_is_f64,
                                  out_cols[i].data, out_cols[i].nulls, off, use_nt);
@@ -1013,11 +1013,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
     }
 
-    /* Wide view: level slots as one column per level, converted in place first */
+    /* Wide view: level columns as one column per level, converted in place first */
     if (dsink && dsink->wide_cols[0] + dsink->wide_cols[1] > 0) {
-        for (uint32_t i = 0; i < s->num_slots; i++) {
-            if (!dsink->wide_out[i] || s->slots[i].axis != 1 || !col_i64[i]) continue;
-            const AuraSlot *sl = &s->slots[i];
+        for (uint32_t i = 0; i < s->num_columns; i++) {
+            if (!dsink->wide_out[i] || s->columns[i].axis != 1 || !col_i64[i]) continue;
+            const AuraColumn *sl = &s->columns[i];
             const uint64_t *x = (const uint64_t *)col_i64[i];
             uint64_t empty = 0;
             if (dsink->wide_f64[i]) {

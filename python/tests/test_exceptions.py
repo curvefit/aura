@@ -1,4 +1,4 @@
-"""Decimal float columns with exceptions (AURA_SF_EXCEPTIONS): the few values off the decimal grid are kept
+"""Decimal float columns with exceptions (AURA_COL_EXCEPTIONS): the few values off the decimal grid are kept
 bit for bit, the rest are stored as ticks."""
 
 from __future__ import annotations

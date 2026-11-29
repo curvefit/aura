@@ -5,7 +5,7 @@ use std::process::Command;
 use aura::{Batch, Col, Column, ErrorKind, File, Schema, Writer, RAW_FLOAT_SCALE};
 
 fn build_python_like_file(meta_json: &str) -> Vec<u8> {
-    // Physical slot order differs from logical `aura:types` order, as Python's planner does.
+    // Physical column order differs from logical `aura:types` order, as Python's planner does.
     let schema = Schema::new([
         Col::int("seq_str").nullable(),
         Col::int("clock"),
@@ -155,7 +155,7 @@ fn read_interprets_aura_types_and_raw_columns_opts_out() {
         Some(&b"hello"[..])
     );
 
-    // Opt-out returns physical slot order and raw stored values.
+    // Opt-out returns physical column order and raw stored values.
     let raw = file.query().raw_columns(true).finish().unwrap();
     let raw_names: Vec<&str> = raw.columns().iter().map(|c| c.name()).collect();
     assert_eq!(raw_names[0], "seq_str");

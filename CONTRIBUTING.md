@@ -85,7 +85,7 @@ done
 ```
 
 `--param=asan-use-after-return=0` keeps ASan's fake stack (32-byte aligned frames) away from the AVX-512
-kernels' 64-byte stack slots.
+kernels' 64-byte stack columns.
 
 ### Instruction sets
 

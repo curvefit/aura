@@ -2,7 +2,7 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const AURA_MAX_SLOTS: usize = 255;
+pub const AURA_MAX_COLUMNS: usize = 255;
 pub const AURA_MASK_WORDS: usize = 4;
 pub const AURA_TS_AUTO: i16 = -1;
 pub const AURA_TS_NONE: i16 = -2;
@@ -17,13 +17,13 @@ pub const AURA_KIND_BOOL: u8 = 2;
 pub const AURA_KIND_BYTES16: u8 = 3;
 pub const AURA_KIND_STR: u8 = 4;
 
-pub const AURA_SF_UNSIGNED: u8 = 0x01;
-pub const AURA_SF_NULLABLE: u8 = 0x02;
-pub const AURA_SF_OMIT_WHEN_ZERO: u8 = 0x04;
-pub const AURA_SF_SHIFT_M1: u8 = 0x08;
-pub const AURA_SF_SNAP_CLEAR: u8 = 0x10;
-pub const AURA_SF_EXCEPTIONS: u8 = 0x20;
-pub const AURA_SF_F32: u8 = 0x40;
+pub const AURA_COL_UNSIGNED: u8 = 0x01;
+pub const AURA_COL_NULLABLE: u8 = 0x02;
+pub const AURA_COL_OMIT_WHEN_ZERO: u8 = 0x04;
+pub const AURA_COL_SHIFT_M1: u8 = 0x08;
+pub const AURA_COL_SNAP_CLEAR: u8 = 0x10;
+pub const AURA_COL_EXCEPTIONS: u8 = 0x20;
+pub const AURA_COL_F32: u8 = 0x40;
 
 pub const AURA_OP_RAW: u8 = 0;
 pub const AURA_OP_STEP: u8 = 1;
@@ -80,18 +80,18 @@ pub const AURA_ERR_ISA: c_int = -9;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct AuraSlot {
+pub struct AuraColumn {
     pub name: [c_char; AURA_MAX_NAME],
     pub phys_kind: u8,
     pub axis: u8,
     pub scale: u8,
-    pub slot_flags: u8,
+    pub column_flags: u8,
     pub pred_op: u8,
     pub ref_a: u8,
     pub ref_b: u8,
     pub ctx_mode: u8,
-    pub ctx_slot: u8,
-    pub cond_slot: u8,
+    pub ctx_column: u8,
+    pub cond_column: u8,
     pub unit_domain: u8,
     pub pred_param: u8,
     pub _pad: [u8; 4],
@@ -100,15 +100,15 @@ pub struct AuraSlot {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AuraSchema {
-    pub num_slots: u32,
+    pub num_columns: u32,
     pub block_target: u32,
     pub num_groups: u8,
-    pub ts_slot: i16,
+    pub ts_column: i16,
     pub key_mode: u8,
     pub profile: u8,
     pub group_names: [[c_char; AURA_MAX_NAME]; AURA_MAX_GROUPS],
     pub group_dirs: [i8; AURA_MAX_GROUPS],
-    pub slots: [AuraSlot; AURA_MAX_SLOTS],
+    pub columns: [AuraColumn; AURA_MAX_COLUMNS],
 }
 
 #[repr(C)]
@@ -131,7 +131,7 @@ pub struct AuraColIn {
     pub data: *const c_void,
     pub nulls: *const u8,
     pub input_is_f64: u8,
-    /// High words of 128-bit values (INT64 slot with exceptions), or null.
+    /// High words of 128-bit values (INT64 column with exceptions), or null.
     pub hi: *const i64,
 }
 
@@ -141,7 +141,7 @@ pub struct AuraColOut {
     pub data: *mut c_void,
     pub nulls: *mut u8,
     pub out_is_f64: u8,
-    /// Receives the high words of an INT64 slot with exceptions, or null.
+    /// Receives the high words of an INT64 column with exceptions, or null.
     pub hi: *mut i64,
 }
 
@@ -152,13 +152,13 @@ pub struct AuraBlockBuf {
     pub cap_parent: i64,
     pub cap_child: i64,
     pub group_counts: [*mut i64; AURA_MAX_GROUPS],
-    pub cols: [*mut c_void; AURA_MAX_SLOTS],
-    pub nulls: [*mut u8; AURA_MAX_SLOTS],
-    pub col_is_f64: [u8; AURA_MAX_SLOTS],
-    pub hi: [*mut i64; AURA_MAX_SLOTS],
+    pub cols: [*mut c_void; AURA_MAX_COLUMNS],
+    pub nulls: [*mut u8; AURA_MAX_COLUMNS],
+    pub col_is_f64: [u8; AURA_MAX_COLUMNS],
+    pub hi: [*mut i64; AURA_MAX_COLUMNS],
 }
 
-/// Set of slots: bit `i` of `w[i / 64]` selects slot `i`.
+/// Set of columns: bit `i` of `w[i / 64]` selects column `i`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AuraMask {
@@ -166,7 +166,7 @@ pub struct AuraMask {
 }
 
 impl AuraMask {
-    /// Mask with the first `n` slots set.
+    /// Mask with the first `n` columns set.
     pub fn first(n: usize) -> Self {
         let mut m = Self::default();
         for i in 0..n {
@@ -188,18 +188,18 @@ pub enum AuraScanner {}
 
 extern "C" {
     pub fn aura_schema_init(s: *mut AuraSchema);
-    pub fn aura_schema_add_slot(
+    pub fn aura_schema_add_column(
         s: *mut AuraSchema,
         name: *const c_char,
         phys_kind: u8,
         axis: u8,
         scale: u8,
-        slot_flags: u8,
+        column_flags: u8,
         pred_op: u8,
         ref_a: u8,
         ref_b: u8,
         ctx_mode: u8,
-        ctx_slot: u8,
+        ctx_column: u8,
     ) -> c_int;
     pub fn aura_plan_auto(
         s: *mut AuraSchema,
@@ -222,10 +222,10 @@ extern "C" {
         len: u32,
     ) -> c_int;
     /// Intern `count` byte strings (string `i` is `bytes[offsets[i]..offsets[i+1]]`) into the dictionary of
-    /// STR slot `slot_idx`; `out_ids[i]` receives each string's dense, first-seen-order id.
+    /// STR column `column_idx`; `out_ids[i]` receives each string's dense, first-seen-order id.
     pub fn aura_writer_intern(
         w: *mut AuraWriter,
-        slot_idx: u32,
+        column_idx: u32,
         bytes: *const u8,
         offsets: *const i64,
         count: i64,
@@ -258,18 +258,18 @@ extern "C" {
 
     pub fn aura_file_schema(f: *const AuraFile) -> *const AuraSchema;
     pub fn aura_file_num_blocks(f: *const AuraFile) -> i64;
-    pub fn aura_file_slot_bytes(f: *const AuraFile, out: *mut i64) -> c_int;
+    pub fn aura_file_column_bytes(f: *const AuraFile, out: *mut i64) -> c_int;
     pub fn aura_file_parent_rows(f: *const AuraFile) -> i64;
     pub fn aura_file_child_rows(f: *const AuraFile) -> i64;
     pub fn aura_file_block_info(f: *const AuraFile, block_idx: i64) -> *const AuraBlockInfo;
     pub fn aura_file_deps_mask(f: *const AuraFile, want: *const AuraMask, out: *mut AuraMask);
 
-    pub fn aura_file_str_count(f: *const AuraFile, slot_idx: u32) -> u32;
-    /// Whole dictionary of STR slot `slot_idx` (decoded once, thread-safe): `*out_offsets` points to
+    pub fn aura_file_str_count(f: *const AuraFile, column_idx: u32) -> u32;
+    /// Whole dictionary of STR column `column_idx` (decoded once, thread-safe): `*out_offsets` points to
     /// `count + 1` offsets starting at 0, `*out_bytes` to the concatenated entries. Valid until close.
     pub fn aura_file_str_dict(
         f: *const AuraFile,
-        slot_idx: u32,
+        column_idx: u32,
         out_count: *mut i64,
         out_offsets: *mut *const i64,
         out_bytes: *mut *const u8,

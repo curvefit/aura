@@ -207,14 +207,14 @@ static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, i
 
 static int enc_lane_hinted(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
                            const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile,
-                           const SlotHint *in_hint, SlotHint *out_hint) {
+                           const ColumnHint *in_hint, ColumnHint *out_hint) {
     return enc_lane_base(out_w, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_TOP, in_hint, out_hint);
 }
 
 static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
                          const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level,
-                         const SlotHint *in_hint, SlotHint *out_hint) {
-    const SlotHint *ih = (profile == AURA_PROFILE_SMALL) ? NULL : in_hint;
+                         const ColumnHint *in_hint, ColumnHint *out_hint) {
+    const ColumnHint *ih = (profile == AURA_PROFILE_SMALL) ? NULL : in_hint;
     BufW lw = {0};
     int64_t  *x_own = NULL;
     int16_t  *dist = NULL;

@@ -195,8 +195,8 @@ impl Writer {
         Ok(())
     }
 
-    /// Intern `strings` into the dictionary of string column `slot_idx` and return their file-wide ids.
-    fn intern<S: AsRef<[u8]>>(&mut self, slot_idx: usize, strings: &[S]) -> Result<Vec<i32>> {
+    /// Intern `strings` into the dictionary of string column `column_idx` and return their file-wide ids.
+    fn intern<S: AsRef<[u8]>>(&mut self, column_idx: usize, strings: &[S]) -> Result<Vec<i32>> {
         let total: usize = strings.iter().map(|s| s.as_ref().len()).sum();
         let mut bytes = Vec::with_capacity(total);
         let mut offsets = Vec::with_capacity(strings.len() + 1);
@@ -209,7 +209,7 @@ impl Writer {
         check(unsafe {
             ffi::aura_writer_intern(
                 self.ptr,
-                slot_idx as u32,
+                column_idx as u32,
                 bytes.as_ptr(),
                 offsets.as_ptr(),
                 strings.len() as i64,
@@ -224,14 +224,16 @@ impl Writer {
         unsafe { &*ffi::aura_writer_schema(self.ptr) }
     }
 
-    /// Match the batch's columns to the schema's slots by name and check each one against its slot:
-    /// axis, kind, scale, row count, null mask and string ids. Returns the columns in slot order.
+    /// Match the batch's columns to the schema's columns by name and check each one against its column:
+    /// axis, kind, scale, row count, null mask and string ids. Returns the columns in column order.
     fn match_batch<'b>(&self, batch: &'b Batch) -> Result<Vec<&'b BatchColumn>> {
         let s = self.raw_schema();
-        let nslots = (s.num_slots as usize).min(ffi::AURA_MAX_SLOTS);
-        let names: Vec<&str> = (0..nslots).map(|i| fixed_name(&s.slots[i].name)).collect();
+        let ncolumns = (s.num_columns as usize).min(ffi::AURA_MAX_COLUMNS);
+        let names: Vec<&str> = (0..ncolumns)
+            .map(|i| fixed_name(&s.columns[i].name))
+            .collect();
 
-        let mut by_slot: Vec<Option<&BatchColumn>> = vec![None; nslots];
+        let mut by_column: Vec<Option<&BatchColumn>> = vec![None; ncolumns];
         for bc in batch.columns() {
             let idx = names.iter().position(|n| *n == bc.name()).ok_or_else(|| {
                 Error::custom(format!(
@@ -240,16 +242,16 @@ impl Writer {
                     names.join(", ")
                 ))
             })?;
-            if by_slot[idx].is_some() {
+            if by_column[idx].is_some() {
                 return Err(Error::custom(format!(
                     "batch has column '{}' twice",
                     bc.name()
                 )));
             }
-            by_slot[idx] = Some(bc);
+            by_column[idx] = Some(bc);
         }
-        let missing: Vec<&str> = (0..nslots)
-            .filter(|&i| by_slot[i].is_none())
+        let missing: Vec<&str> = (0..ncolumns)
+            .filter(|&i| by_column[i].is_none())
             .map(|i| names[i])
             .collect();
         if !missing.is_empty() {
@@ -303,10 +305,10 @@ impl Writer {
             )));
         }
 
-        let mut out = Vec::with_capacity(nslots);
-        for (i, bc) in by_slot.into_iter().enumerate() {
-            let bc = bc.expect("every slot matched above");
-            let sl = &s.slots[i];
+        let mut out = Vec::with_capacity(ncolumns);
+        for (i, bc) in by_column.into_iter().enumerate() {
+            let bc = bc.expect("every column matched above");
+            let sl = &s.columns[i];
             let name = names[i];
             let axis = if sl.axis == 0 {
                 Axis::Parent
@@ -347,7 +349,7 @@ impl Writer {
                     bc.data().variant_name()
                 )));
             }
-            let nullable = sl.slot_flags & ffi::AURA_SF_NULLABLE != 0;
+            let nullable = sl.column_flags & ffi::AURA_COL_NULLABLE != 0;
             if let Some(n) = bc.nulls() {
                 if !nullable {
                     return Err(Error::custom(format!(
@@ -364,14 +366,15 @@ impl Writer {
             }
             if let Column::Float64 { values, scale } = bc.data() {
                 // with exceptions every value is kept bit for bit, so there is nothing to refuse
-                if *scale != crate::RAW_FLOAT_SCALE && sl.slot_flags & ffi::AURA_SF_EXCEPTIONS == 0
+                if *scale != crate::RAW_FLOAT_SCALE
+                    && sl.column_flags & ffi::AURA_COL_EXCEPTIONS == 0
                 {
                     check_float_column(name, values, bc.nulls(), *scale, self.round_floats)?;
                 }
             }
             if s.key_mode == ffi::AURA_KEY_GROUP_PRICE && sl.axis == 1 {
                 let first_state =
-                    (0..nslots).find(|&j| s.slots[j].pred_op == ffi::AURA_OP_STATE) == Some(i);
+                    (0..ncolumns).find(|&j| s.columns[j].pred_op == ffi::AURA_OP_STATE) == Some(i);
                 let bad = match (sl.pred_op, bc.data()) {
                     (ffi::AURA_OP_LADDER, d) => d
                         .as_i64()
@@ -400,7 +403,7 @@ impl Writer {
             };
             if let Some((ids, dict_len)) = dict_ids {
                 /* Rows the core skips (omitted by a zero condition) are checked by the core itself */
-                if sl.slot_flags & ffi::AURA_SF_OMIT_WHEN_ZERO == 0 {
+                if sl.column_flags & ffi::AURA_COL_OMIT_WHEN_ZERO == 0 {
                     for (r, &id) in ids.iter().enumerate() {
                         if bc.is_null(r) {
                             continue;
@@ -677,8 +680,8 @@ fn axis_word(a: Axis) -> &'static str {
     }
 }
 
-/// The `Column` variant a slot accepts, for messages.
-fn expected_variant(sl: &ffi::AuraSlot) -> String {
+/// The `Column` variant a column accepts, for messages.
+fn expected_variant(sl: &ffi::AuraColumn) -> String {
     match sl.phys_kind {
         ffi::AURA_KIND_INT64 if sl.scale == 0 => "Column::Int64".into(),
         ffi::AURA_KIND_INT64 => format!("Column::Fixed64 with scale {}", sl.scale),

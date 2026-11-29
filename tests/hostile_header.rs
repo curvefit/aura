@@ -33,9 +33,9 @@ fn uv(b: &[u8], p: &mut usize) -> u64 {
     }
 }
 
-/// Offsets of the header fields the tests mutate: (ts_slot byte, per-slot offset of the 10 slot bytes).
+/// Offsets of the header fields the tests mutate: (ts_column byte, per-column offset of the 10 column bytes).
 fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
-    let nslots = u16::from_le_bytes(file[6..8].try_into().unwrap()) as usize;
+    let ncolumns = u16::from_le_bytes(file[6..8].try_into().unwrap()) as usize;
     let mut p = 16;
     uv(file, &mut p); // block_target
     let ng = file[p] as usize;
@@ -45,7 +45,7 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
         p += l + 1;
     }
     let ts = p;
-    p += 2; // ts_slot, key_mode
+    p += 2; // ts_column, key_mode
     let nmeta = uv(file, &mut p);
     for _ in 0..nmeta {
         let kl = uv(file, &mut p) as usize;
@@ -53,19 +53,19 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
         let vl = uv(file, &mut p) as usize;
         p += vl;
     }
-    let mut slots = Vec::new();
-    for _ in 0..nslots {
+    let mut columns = Vec::new();
+    for _ in 0..ncolumns {
         let l = uv(file, &mut p) as usize;
         let name = String::from_utf8(file[p..p + l].to_vec()).unwrap();
         p += l;
-        slots.push((name, p));
+        columns.push((name, p));
         p += 10;
     }
     assert_eq!(p, 16 + hlen(file));
-    (ts, slots)
+    (ts, columns)
 }
 
-/// Field offsets inside the 10 slot bytes
+/// Field offsets inside the 10 column bytes
 const KIND: usize = 0;
 const AXIS: usize = 1;
 const FLAGS: usize = 3;
@@ -85,11 +85,11 @@ fn exercise(bytes: Vec<u8>) -> bool {
     let s = f.schema();
     let _ = s.columns();
     let _ = f.time_range();
-    for i in 0..s.num_slots() {
+    for i in 0..s.num_columns() {
         let _ = f.str_dict(i);
     }
     if let Ok(mut sc) = f.into_scanner() {
-        let n = sc.schema().num_slots();
+        let n = sc.schema().num_columns();
         while let Ok(Some(blk)) = sc.next_block() {
             for i in 0..n {
                 let _ = (blk.i64_slice(i), blk.f64_slice(i), blk.nulls(i));
@@ -249,15 +249,15 @@ fn mutate(file: &[u8], pos: usize, val: u8) -> Vec<u8> {
 
 #[test]
 fn report_cases_are_rejected() {
-    // ts_slot beyond the slot count (used to panic with an index out of bounds in finish)
+    // ts_column beyond the column count (used to panic with an index out of bounds in finish)
     let flat = flat_file();
-    let (ts, slots) = layout(&flat);
+    let (ts, columns) = layout(&flat);
     assert!(!exercise(mutate(&flat, ts, 0x39)));
 
-    // SNAP_CLEAR on a child slot (used to crash the core)
+    // SNAP_CLEAR on a child column (used to crash the core)
     let book = book_file();
-    let (_, slots_b) = layout(&book);
-    let qty = slots_b.iter().find(|s| s.0 == "qty").unwrap().1;
+    let (_, columns_b) = layout(&book);
+    let qty = columns_b.iter().find(|s| s.0 == "qty").unwrap().1;
     assert!(!exercise(mutate(
         &book,
         qty + FLAGS,
@@ -266,8 +266,8 @@ fn report_cases_are_rejected() {
 
     // DIFF predictor without its reference column (used to crash the core)
     let candles = candles_file();
-    let (_, slots_c) = layout(&candles);
-    let vol = slots_c.iter().find(|s| s.0 == "volume").unwrap().1;
+    let (_, columns_c) = layout(&candles);
+    let vol = columns_c.iter().find(|s| s.0 == "volume").unwrap().1;
     let mut b = candles.clone();
     b[vol + OP] = ffi::AURA_OP_DIFF;
     b[vol + REF_A] = 0xFF;
@@ -275,9 +275,9 @@ fn report_cases_are_rejected() {
     assert!(!exercise(b));
 
     // cross-axis reference, unknown kind, bad axis
-    let price = slots_b.iter().find(|s| s.0 == "price").unwrap().1;
+    let price = columns_b.iter().find(|s| s.0 == "price").unwrap().1;
     assert!(!exercise(mutate(&book, qty + REF_A, 0)));
-    let v = slots.iter().find(|s| s.0 == "v").unwrap().1;
+    let v = columns.iter().find(|s| s.0 == "v").unwrap().1;
     assert!(!exercise(mutate(&flat, v + KIND, 9)));
     assert!(!exercise(mutate(&book, price + AXIS, 0)));
 

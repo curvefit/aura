@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::ffi;
 
 /// Most columns a schema can have.
-pub const MAX_COLUMNS: usize = ffi::AURA_MAX_SLOTS;
+pub const MAX_COLUMNS: usize = ffi::AURA_MAX_COLUMNS;
 /// Longest column or group name, in bytes.
 pub const MAX_NAME_LEN: usize = ffi::AURA_MAX_NAME - 1;
 /// Most child groups (for example `bids` and `asks`) a 2-axis schema can have.
@@ -88,8 +88,8 @@ impl Kind {
 /// Use the constructors ([`Col::timestamp`], [`Col::price`], [`Col::string`], ...) and the modifiers
 /// [`Col::nullable`] and [`Col::child`]. The public fields expose the encoder's predictor settings for
 /// hand-tuned schemas; the defaults (`AURA_OP_AUTO`, `AURA_CTX_AUTO`) let the writer choose them from the
-/// first batch, which is what most users want. Slot indices in `ref_a`, `ref_b`, `ctx_slot` and
-/// `cond_slot` are positions in the column list and must point at an earlier column.
+/// first batch, which is what most users want. Column indices in `ref_a`, `ref_b`, `ctx_column` and
+/// `cond_column` are positions in the column list and must point at an earlier column.
 #[derive(Debug, Clone)]
 pub struct Col {
     /// Column name: 1 to 63 bytes, no NUL, unique in the schema.
@@ -100,7 +100,7 @@ pub struct Col {
     pub phys_kind: u8,
     /// Decimal scale: `0..=18`, or [`RAW_FLOAT_SCALE`] for raw floats.
     pub scale: u8,
-    /// Slot flags (`ffi::AURA_SF_*`), for example nullable.
+    /// Column flags (`ffi::AURA_COL_*`), for example nullable.
     pub flags: u8,
     /// Predictor (`ffi::AURA_OP_*`); `AURA_OP_AUTO` lets the writer choose.
     pub pred_op: u8,
@@ -111,9 +111,9 @@ pub struct Col {
     /// Context mode (`ffi::AURA_CTX_*`); `AURA_CTX_AUTO` lets the writer choose.
     pub ctx_mode: u8,
     /// Column the context is computed from.
-    pub ctx_slot: Option<u8>,
-    /// Condition column of `AURA_SF_OMIT_WHEN_ZERO`.
-    pub cond_slot: Option<u8>,
+    pub ctx_column: Option<u8>,
+    /// Condition column of `AURA_COL_OMIT_WHEN_ZERO`.
+    pub cond_column: Option<u8>,
     /// Domain hint for automatic planning: 0 generic, 1 time, 2 price, 3 quantity, 4 sequence, 5 count.
     pub domain: u8,
 }
@@ -130,8 +130,8 @@ impl Col {
             ref_a: None,
             ref_b: None,
             ctx_mode: ffi::AURA_CTX_AUTO,
-            ctx_slot: None,
-            cond_slot: None,
+            ctx_column: None,
+            cond_column: None,
             domain,
         }
     }
@@ -172,14 +172,14 @@ impl Col {
     /// Non-negative fixed-point quantity with `decimals` decimal places.
     pub fn qty(name: &str, decimals: u8) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, decimals, 3);
-        c.flags |= ffi::AURA_SF_UNSIGNED;
+        c.flags |= ffi::AURA_COL_UNSIGNED;
         c
     }
 
     /// Non-negative integer count.
     pub fn count(name: &str) -> Self {
         let mut c = Self::base(name, ffi::AURA_KIND_INT64, 0, 5);
-        c.flags |= ffi::AURA_SF_UNSIGNED;
+        c.flags |= ffi::AURA_COL_UNSIGNED;
         c
     }
 
@@ -219,7 +219,7 @@ impl Col {
     /// assert_eq!(got.column("px").unwrap().as_f64().unwrap(), &px[..]);
     /// ```
     pub fn with_exceptions(mut self) -> Self {
-        self.flags |= ffi::AURA_SF_EXCEPTIONS;
+        self.flags |= ffi::AURA_COL_EXCEPTIONS;
         self
     }
 
@@ -249,14 +249,14 @@ impl Col {
 
     /// Allow nulls: a batch may then give the column a null mask (see [`Batch::with_nulls`](crate::Batch::with_nulls)).
     pub fn nullable(mut self) -> Self {
-        self.flags |= ffi::AURA_SF_NULLABLE;
+        self.flags |= ffi::AURA_COL_NULLABLE;
         self
     }
 
     /// Mark a parent boolean column as the order-book snapshot flag: a row with the flag set replaces the
     /// book instead of updating it.
     pub fn snapshot_flag(mut self) -> Self {
-        self.flags |= ffi::AURA_SF_SNAP_CLEAR;
+        self.flags |= ffi::AURA_COL_SNAP_CLEAR;
         self
     }
 }
@@ -429,7 +429,7 @@ impl Schema {
                     }
                 )));
             }
-            if c.flags & ffi::AURA_SF_EXCEPTIONS != 0 && (kind != Kind::Float64 || raw_float) {
+            if c.flags & ffi::AURA_COL_EXCEPTIONS != 0 && (kind != Kind::Float64 || raw_float) {
                 return Err(Error::schema(format!(
                     "column '{}': exceptions apply only to float columns stored with decimals",
                     c.name
@@ -445,7 +445,7 @@ impl Schema {
         for c in &cols {
             let cname = CString::new(c.name.as_str()).expect("checked for NUL above");
             let idx = unsafe {
-                ffi::aura_schema_add_slot(
+                ffi::aura_schema_add_column(
                     &mut raw,
                     cname.as_ptr(),
                     c.phys_kind,
@@ -456,15 +456,15 @@ impl Schema {
                     c.ref_a.unwrap_or(0xFF),
                     c.ref_b.unwrap_or(0xFF),
                     c.ctx_mode,
-                    c.ctx_slot.unwrap_or(0xFF),
+                    c.ctx_column.unwrap_or(0xFF),
                 )
             };
             let u = usize::try_from(idx)
                 .map_err(|_| Error::from_code(idx).context(format!("column '{}'", c.name)))?;
-            raw.slots[u].cond_slot = c.cond_slot.unwrap_or(0xFF);
-            raw.slots[u].unit_domain = c.domain;
-            if raw.ts_slot < 0 && c.axis == Axis::Parent && c.domain == 1 {
-                raw.ts_slot = u as i16;
+            raw.columns[u].cond_column = c.cond_column.unwrap_or(0xFF);
+            raw.columns[u].unit_domain = c.domain;
+            if raw.ts_column < 0 && c.axis == Axis::Parent && c.domain == 1 {
+                raw.ts_column = u as i16;
             }
         }
         Ok(Self { raw })
@@ -525,14 +525,14 @@ impl Schema {
             Col {
                 pred_op: ffi::AURA_OP_FLIP,
                 ctx_mode: ffi::AURA_CTX_DT6,
-                ctx_slot: Some(0),
+                ctx_column: Some(0),
                 ..Col::side("side")
             },
             Col {
                 pred_op: ffi::AURA_OP_SIGNED_STEP,
                 ref_a: Some(1),
                 ctx_mode: ffi::AURA_CTX_DT_FLIP4,
-                ctx_slot: Some(0),
+                ctx_column: Some(0),
                 ..Col::price("price", price_decimals)
             },
             Col {
@@ -544,7 +544,7 @@ impl Schema {
         if with_seq {
             cols.push(Col {
                 ctx_mode: ffi::AURA_CTX_DT6,
-                ctx_slot: Some(0),
+                ctx_column: Some(0),
                 ..Col::seq("seq")
             });
         }
@@ -653,9 +653,9 @@ impl Schema {
     /// parent integer column named like a time (`ts`, `time`, `timestamp`, `date`, `*_time`, ...).
     pub fn with_time_column(mut self, name: &str) -> Result<Self> {
         let idx = self
-            .slot_index(name)
+            .column_index(name)
             .ok_or_else(|| Error::schema(format!("time column '{name}' is not in the schema")))?;
-        let sl = &self.raw.slots[idx];
+        let sl = &self.raw.columns[idx];
         let ok = sl.axis == 0
             && (sl.phys_kind == ffi::AURA_KIND_INT64
                 || (sl.phys_kind == ffi::AURA_KIND_FLOAT64 && sl.scale != RAW_FLOAT_SCALE));
@@ -664,42 +664,42 @@ impl Schema {
                 "time column '{name}' must be a parent Int64 column (or a decimal Float64 column)"
             )));
         }
-        self.raw.ts_slot = idx as i16;
+        self.raw.ts_column = idx as i16;
         Ok(self)
     }
 
     /// Write the file without a time column: no column is picked automatically, and
     /// [`ReadBuilder::range`](crate::ReadBuilder::range) on the file is an error.
     pub fn without_time_column(mut self) -> Self {
-        self.raw.ts_slot = ffi::AURA_TS_NONE;
+        self.raw.ts_column = ffi::AURA_TS_NONE;
         self
     }
 
     /// Restore the default: the writer picks the time column from the column names.
     pub fn with_auto_time_column(mut self) -> Self {
-        self.raw.ts_slot = ffi::AURA_TS_AUTO;
+        self.raw.ts_column = ffi::AURA_TS_AUTO;
         self
     }
 
     /// The time column's position, if the schema has one (always `None` for an automatic choice that
     /// the writer has not made yet).
-    pub fn time_slot(&self) -> Option<usize> {
-        usize::try_from(self.raw.ts_slot)
+    pub fn time_column_index(&self) -> Option<usize> {
+        usize::try_from(self.raw.ts_column)
             .ok()
-            .filter(|&i| i < self.num_slots())
+            .filter(|&i| i < self.num_columns())
     }
 
     /// The time column's name, if the schema has one.
     pub fn time_column(&self) -> Option<&str> {
-        self.time_slot().map(|i| self.slot_name(i))
+        self.time_column_index().map(|i| self.column_name(i))
     }
 
     /// Whether this is an L2 order-book schema that [`ReadBuilder::depth`](crate::ReadBuilder::depth) can
     /// read: child groups, a child ladder price column, a child state quantity column and
     /// group-and-price keying (as [`Schema::book`] builds it).
     pub fn is_order_book(&self) -> bool {
-        let slots = &self.raw.slots[..self.num_slots()];
-        let child_op = |op| slots.iter().any(|s| s.axis == 1 && s.pred_op == op);
+        let columns = &self.raw.columns[..self.num_columns()];
+        let child_op = |op| columns.iter().any(|s| s.axis == 1 && s.pred_op == op);
         self.num_groups() > 0
             && self.raw.key_mode == ffi::AURA_KEY_GROUP_PRICE
             && child_op(ffi::AURA_OP_LADDER)
@@ -707,8 +707,8 @@ impl Schema {
     }
 
     /// Number of columns.
-    pub fn num_slots(&self) -> usize {
-        (self.raw.num_slots as usize).min(MAX_COLUMNS)
+    pub fn num_columns(&self) -> usize {
+        (self.raw.num_columns as usize).min(MAX_COLUMNS)
     }
 
     /// Number of child groups (0 for a flat schema).
@@ -717,29 +717,31 @@ impl Schema {
     }
 
     /// Name of column `idx`, or `""` if `idx` is out of range.
-    pub fn slot_name(&self, idx: usize) -> &str {
-        if idx >= self.num_slots() {
+    pub fn column_name(&self, idx: usize) -> &str {
+        if idx >= self.num_columns() {
             return "";
         }
-        fixed_name(&self.raw.slots[idx].name)
+        fixed_name(&self.raw.columns[idx].name)
     }
 
     /// Position of the column named `name`.
-    pub fn slot_index(&self, name: &str) -> Option<usize> {
-        (0..self.num_slots()).find(|&i| self.slot_name(i) == name)
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        (0..self.num_columns()).find(|&i| self.column_name(i) == name)
     }
 
     /// Column names in file order.
     pub fn column_names(&self) -> Vec<&str> {
-        (0..self.num_slots()).map(|i| self.slot_name(i)).collect()
+        (0..self.num_columns())
+            .map(|i| self.column_name(i))
+            .collect()
     }
 
     /// Description of column `idx`, or `None` if out of range.
     pub fn column(&self, idx: usize) -> Option<ColumnInfo> {
-        if idx >= self.num_slots() {
+        if idx >= self.num_columns() {
             return None;
         }
-        let sl = &self.raw.slots[idx];
+        let sl = &self.raw.columns[idx];
         let kind = Kind::from_raw(sl.phys_kind)?;
         let decimals = match kind {
             Kind::Int64 => Some(sl.scale),
@@ -747,7 +749,7 @@ impl Schema {
             _ => None,
         };
         Some(ColumnInfo {
-            name: self.slot_name(idx).to_string(),
+            name: self.column_name(idx).to_string(),
             kind,
             axis: if sl.axis == 0 {
                 Axis::Parent
@@ -755,8 +757,8 @@ impl Schema {
                 Axis::Child
             },
             decimals,
-            nullable: sl.slot_flags & ffi::AURA_SF_NULLABLE != 0,
-            exceptions: sl.slot_flags & ffi::AURA_SF_EXCEPTIONS != 0,
+            nullable: sl.column_flags & ffi::AURA_COL_NULLABLE != 0,
+            exceptions: sl.column_flags & ffi::AURA_COL_EXCEPTIONS != 0,
             predictor: op_name(sl.pred_op),
             context: ctx_name(sl.ctx_mode),
         })
@@ -764,7 +766,7 @@ impl Schema {
 
     /// Descriptions of all columns, in file order.
     pub fn columns(&self) -> Vec<ColumnInfo> {
-        (0..self.num_slots())
+        (0..self.num_columns())
             .filter_map(|i| self.column(i))
             .collect()
     }

@@ -52,7 +52,7 @@ def write_case(case: G.Case, path: Path) -> None:
 # ------------------------------------------------------------------------------------------- C API reads
 
 class CoreFile:
-    """A file opened through the C API: block layout, book slot scales and depth views of block ranges."""
+    """A file opened through the C API: block layout, book column scales and depth views of block ranges."""
 
     def __init__(self, path: Path) -> None:
         self.lib = C.load_lib()
@@ -60,9 +60,9 @@ class CoreFile:
         rc = self.lib.aura_file_open_path(byref(self.ptr), str(path).encode(), 1)
         assert rc == 0, f"open failed: {rc}"
         sc = self.lib.aura_file_schema(self.ptr).contents
-        slots = [sc.slots[i] for i in range(sc.num_slots)]
-        px = [s for s in slots if s.pred_op == C.AURA_OP_LADDER]
-        st = [s for s in slots if s.pred_op == C.AURA_OP_STATE]
+        columns = [sc.columns[i] for i in range(sc.num_columns)]
+        px = [s for s in columns if s.pred_op == C.AURA_OP_LADDER]
+        st = [s for s in columns if s.pred_op == C.AURA_OP_STATE]
         assert px and st, "not an order-book file"
         self.px_scale = 0 if px[0].phys_kind == C.AURA_KIND_INT64 else int(px[0].scale)
         self.q_scale = 0 if st[0].phys_kind == C.AURA_KIND_INT64 else int(st[0].scale)
