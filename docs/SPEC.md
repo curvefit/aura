@@ -148,7 +148,7 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
 | 4 | version | `u8` | `2` (`AURA_VERSION`) |
-| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. `0x04` (`AURA_F_LADDER_LEAD`): the book's prices may be coded without the book (ladder mode 2, 7.5); only in a schema with a ladder mode byte (4.2). Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
+| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. `0x04` (`AURA_F_LADDER_LEAD`): at least one block codes the book's prices without the book (ladder mode 2, 7.5), and only with this flag may a block do so; only in a schema with a ladder mode byte (4.2). Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_slots` | `u16` | `1 ..= 255` |
 | 8 | `header_len` | `u32` | Length of the header that follows |
 | 12 | `header_crc32` | `u32` | See 2.4 |
@@ -191,8 +191,8 @@ not required to be unique. The header holds no string-dictionary data and no enc
 The `AuraSlot` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
 `pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3); for the
 first `LADDER` slot `AURA_LADDER_LEAD` (`0x01`) or `AURA_LADDER_LEAD_AUTO` (`0x02`), which ask the writer for
-ladder mode 2 (7.5). That choice is stored as the prefix flag `AURA_F_LADDER_LEAD`, and the reader sets
-`AURA_LADDER_LEAD` in `pred_param` of the `LADDER` slot from it.
+ladder mode 2 (7.5). Whether a block took it is stored as the prefix flag `AURA_F_LADDER_LEAD`, and the reader
+sets `AURA_LADDER_LEAD` in `pred_param` of the `LADDER` slot from it.
 
 ### 3.4 Schema rules (`validate_schema`)
 
@@ -1054,9 +1054,14 @@ otherwise mode 0):
   the `STATE` lanes and the replay. Mode 2 is valid only in a file whose prefix has `AURA_F_LADDER_LEAD`;
   the reference writer uses it in every block when the `LADDER` slot's `pred_param` has `AURA_LADDER_LEAD`
   (the Python binding's `write_book(..., price_coding="lead")`), and with `AURA_LADDER_LEAD_AUTO` (`0x02`,
-  `price_coding="auto"`) when its estimated residual cost in the first block is at most 1.25 times that of
-  the better of modes 0 and 1 (later blocks keep the first block's mode). Both set the prefix flag, which is
-  written before any block, so an `AUTO` file has it even if no block ends up in mode 2.
+  `price_coding="auto"`) when its estimated residual cost in the first block with a ladder mode byte is at
+  most 1.25 times that of the better of modes 0 and 1 (later blocks keep that block's mode, except with
+  `AURA_PROFILE_SMALL`, where every block chooses again). The writer sets the prefix flag only when a block uses
+  mode 2: it codes the blocks of such a book before writing the header, holding them in memory until the first
+  block with a ladder mode byte has chosen its mode, and if that block did not take mode 2 no later block
+  does. An `AUTO` file in which no block takes mode 2 is therefore the file the default coding writes. A
+  reader does not check that some block uses mode 2 (that needs every block); it refuses mode 2 without the
+  flag (10).
 
 The reader inverts this: `p[k] = p[k-1] - (r[k] + G)` if `dir < 0`, else `p[k-1] + (r[k] + G)`, with
 `G = 1` in modes 0 and 2 and `G = next_gap(g, p[k-1])` in mode 1. All arithmetic wraps.

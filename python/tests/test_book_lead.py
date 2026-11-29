@@ -71,7 +71,7 @@ def test_lead_coding_round_trip_and_depth(block_size: int, threads: int) -> None
     flat, expect = simulate(4000, snap_every=700)
     b = aura.write_book(None, flat, block_size=block_size, price_coding="lead")
     ref = aura.write_book(None, flat, block_size=block_size)
-    assert b[5] & 0x04 and not ref[5] & 0x04  # the prefix flag marks a file that may use ladder mode 2
+    assert b[5] & 0x04 and not ref[5] & 0x04  # the prefix flag marks a file whose blocks use ladder mode 2
     check_same(flat, b, ref, threads)
     for depth in (1, 5, 20):
         check_depth(aura.read(b, depth=depth, threads=threads), expect, depth)
@@ -258,7 +258,7 @@ def test_auto_price_coding_picks_the_lead_only_where_it_is_cheap() -> None:
     check_depth(aura.read(auto, depth=5), expect, 5)
     snaps = sparse_snapshots()
     a, b = aura.write_book(None, snaps, price_coding="auto"), aura.write_book(None, snaps)
-    assert len(a) == len(b) and a[5] & 0x04 and not b[5] & 0x04  # same blocks; the flag says "may use mode 2"
+    assert a == b and not a[5] & 0x04  # no block uses mode 2, so no prefix flag: the very file "book" writes
     def price_bytes(f: bytes) -> int:
         return next(c["compressed_bytes"] for c in aura.info(f)["columns"] if c["name"] == "price")
     assert price_bytes(aura.write_book(None, snaps, price_coding="lead")) > 1.5 * price_bytes(b)
@@ -288,6 +288,41 @@ def test_wide_snapshot_reads_of_lead_coded_books(monkeypatch, missing, ints) -> 
                 assert_arrays_identical(np.ma.getdata(got), np.ma.getdata(want), nm)
                 assert np.array_equal(np.ma.getmaskarray(got), np.ma.getmaskarray(want)), nm
     for depth in (1, 4):
+        dv, dr = aura.read(b, depth=depth), aura.read(ref, depth=depth)
+        for k in dr:
+            assert_arrays_identical(dv[k], dr[k], k)
+
+
+@pytest.mark.parametrize("price_coding,flag", [("lead", True), ("auto", False), ("book", False)])
+def test_lead_flag_says_what_the_blocks_use_after_blocks_without_levels(monkeypatch, price_coding, flag) -> None:
+    """The prefix flag AURA_F_LADDER_LEAD is set only when a block uses ladder mode 2. The writer holds blocks
+    without a ladder mode byte (no levels) back from the header until one decides: here the first two blocks
+    have no levels at all. "auto" keeps the book coding on these snapshots, so its file has no flag and is the
+    file "book" writes; "lead" sets it, and every file reads back exactly."""
+    from conftest import assert_tables_identical
+    from test_book import wide_snapshots
+    import functools
+    import pyarrow as pa
+    t = wide_snapshots(n=2500, depth=4, seed=4, missing="nan")
+    cols = {}
+    for nm in t.column_names:
+        a = t[nm].to_numpy().copy()
+        if nm.endswith("_price") or nm.endswith("_size"):
+            a = a.astype(float)
+            a[:700] = np.nan
+        cols[nm] = a
+    t = pa.table(cols)
+    ref = aura.write_bytes(t, block_size=300)
+    monkeypatch.setattr(aura, "_book_schema", functools.partial(aura._book_schema, price_coding=price_coding))
+    b = aura.write_bytes(t, block_size=300)
+    monkeypatch.undo()
+    assert aura.info(b)["book_layout"] == "wide"
+    assert bool(b[5] & 0x04) == flag
+    if not flag:
+        assert b == ref
+    for threads in (1, 3):
+        assert_tables_identical(aura.read(b, as_arrow=True, threads=threads), t)
+    for depth in (1, 3):
         dv, dr = aura.read(b, depth=depth), aura.read(ref, depth=depth)
         for k in dr:
             assert_arrays_identical(dv[k], dr[k], k)

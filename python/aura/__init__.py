@@ -2299,8 +2299,9 @@ def write_book(
     resting in the book, which needs the whole book replayed to read any price; ``"lead"`` codes it
     against the previous message's first price of the same side, so the price column reads without the
     book (a few percent larger file, much faster price-only reads); ``"auto"`` does that only when the
-    first block's prices cost at most 1.25 times as much that way (by an estimate). Files written with
-    ``"lead"`` or ``"auto"`` need a release that reads ladder mode 2.
+    first block's prices cost at most 1.25 times as much that way (by an estimate). A file in which a block
+    uses that coding (ladder mode 2) needs a release that reads it; an ``"auto"`` file in which none does is
+    the file ``"book"`` writes.
 
     Returns None, or the file bytes when ``path`` is None.
     """
