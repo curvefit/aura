@@ -1,7 +1,7 @@
-# Aura File Format Specification (format version 5)
+# Aura File Format Specification (format version 6)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 5` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 6` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
@@ -119,8 +119,8 @@ plan was made because rows beyond the sample arrived.
 | `FLOAT64` (12) | 8 bytes | `FLOAT64` at a decimal scale, or raw bits (`scale 255`) |
 | `DECIMAL` (13) | `dec_width` bytes, two's complement little-endian (4, 8, 16, 32) | `INT64` at the decimal's scale; `EXCEPTIONS` for values beyond int64 |
 | `TIMESTAMP` (14), `DATE32` (15), `DATE64` (16), `TIME32` (17), `TIME64` (18), `DURATION` (19) | int32 (`DATE32`, `TIME32`) or int64 | `INT64` |
-| `STRING` (20), `BINARY` (21) | offsets (int32, or int64 with `AURA_IN_OFFSETS64`) and bytes, or int32 indices into a dictionary (`AURA_IN_DICT`) | `STR` |
-| `FIXED_BINARY` (22) | `fixed_width` bytes | `BYTES16` when 16 bytes, else `STR` |
+| `STRING` (20), `BINARY` (21) | offsets (int32, or int64 with `AURA_IN_OFFSETS64`) and bytes, or int32 indices into a dictionary (`AURA_IN_DICT`) | `STR`, or a text form (1.6) |
+| `FIXED_BINARY` (22) | `fixed_width` bytes | `BYTES16` when 16 bytes, else `STR` or a text form (1.6) |
 | `UUID` (23) | 16 bytes | `BYTES16` |
 
 The representation step, per column, on the plan sample:
@@ -150,11 +150,48 @@ The representation step, per column, on the plan sample:
   ordered by how many others of their series they bound (two columns of one scale are one series when they
   are within 1/16 of each other on 3 of 4 sample rows where both are valid, and one is always `>=` or `<=`
   the other); raw floats and float bit patterns last. Ties keep the caller's order.
+- `STRING`, `BINARY` and `FIXED_BINARY` (stored as `STR`): a text form when the sample fits one (1.6).
 - `AURA_REL_SCALE` states a float column's scale (`0..18`, values off it are exceptions; or 255, raw).
 - Then the predictors and contexts are planned (5.4) on the converted sample.
 
 Each later batch is converted to these lanes: a value under a null is replaced by zero (or id 0), text is
 interned in row order (8.1), and a value the plan cannot hold is kept by the column's fallback.
+
+### 1.6 Text stored as numbers (text forms)
+
+A `STRING`, `BINARY` or `FIXED_BINARY` (not 16 bytes) column whose values are numbers spelled one way is
+stored as those numbers, with a *text form* in its description (3.3). Three forms exist:
+
+| Form | `text_form` | Stored as | A text has the form when |
+|---|---:|---|---|
+| integer | 1 | `INT64` | it is the canonical base-10 spelling of an `int64`: 1 to 20 bytes, an optional `-`, digits, no leading zero (except `0` itself), not `-0`, within `INT64_MIN ..= INT64_MAX` |
+| template | 2 | `INT64` | it has the template's width, the template's bytes at every position that is not a digit position, and a digit `0`-`9` at every digit position; the value is the digits read as one decimal number (first position most significant) |
+| UUID | 3 | `BYTES16` | it is 16 bytes spelled in the form's spelling: `0` lower-case and `1` upper-case 36 characters with `-` after hex digits 8, 12, 16 and 20, `2` lower-case and `3` upper-case 32 hex digits; digits only fit either case; the value is the 16 bytes the hex digits spell, first digit the high nibble of byte 0 |
+
+Formatting back: an integer is its canonical spelling; a template is its bytes with the decimal digits of
+the value written into the digit positions, the last position the least significant, by floor division (a
+value of more digits keeps its low ones; a negative value, which only a damaged file holds, gives the digits
+of floor division too); a UUID is its 16 bytes as hex in the form's spelling. The test above is exactly
+"formats back to the same bytes", so every text of the form reads back byte for byte.
+
+Every column with a text form has `EXCEPTIONS` (4.6): a row whose text does not have the form is an
+exception whose text is an entry of the column's dictionary (8). Its lane value is the value of the last
+row of the form before it (0 when there is none), so the lane stays smooth; that value is never read. A
+reader hands out the dictionary entry for an exception row and the formatted value for every other non-null
+row.
+
+The typed writer chooses the form on the plan sample (1.5), from the non-null values alone, with no name or
+source involved: none when the sample's distinct values are fewer than a quarter of its non-null rows (the
+dictionary is then already compact); else the first of integer, UUID (the spelling that most values have,
+the first on a tie), template whose misses are at most one value in 16 of the non-null rows. The template is
+built from the sample: the most common width `w` (1 ..= 64; the smallest on a tie); a position is a digit
+position when at least 15 in 16 of the values of width `w` hold a digit there; when there are more than 18
+such positions, only those where at least two different digits occur; 1 ..= 18 digit positions, at least
+one where two digits occur; every other position holds the byte most of the values of width `w` have there.
+These bounds are planner rules (they decide only size, never what a value reads back as). Every later value
+is tested with the form and becomes an exception when it does not have it, so a batch that breaks the layout
+costs only its exceptions. The explicit-schema writer (`aura_writer_open_file` / `_buf`) refuses a column
+with a text form (`AURA_ERR_SCHEMA`).
 
 ## 2. Primitive encodings
 
@@ -217,7 +254,7 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `5` (`AURA_VERSION`) |
+| 4 | version | `u8` | `6` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the header that follows |
@@ -251,6 +288,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `type` | `u8` | Logical type, `0 ..= 23` (1.5) |
 | type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. `FIXED_BINARY`: width `uv`. Other types: none |
 | `hold` | `u8` | How the caller's Arrow array held the column: `0` plain, `1` large (64-bit offsets), `2` view, `3` dictionary, then the index type `u8` (`INT8` .. `UINT64`) and `ordered` `u8`. Only for a reader that rebuilds the same Arrow container; the values do not depend on it |
+| `text_form` | `u8` | Text stored as numbers (1.6): `0` none; `1` integer; `2` template, then its width `u8` (`1 ..= 64`), the template's `width` bytes (`0x30` at every digit position), the number of digit positions `u8` (`1 ..= 18`) and the positions, one `u8` each, strictly increasing, each `< width`; `3` UUID, then the spelling `u8` (`0 ..= 3`) |
 | `phys_kind` | `u8` | 1.1 |
 | `axis` | `u8` | `0` parent, `1` child |
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
@@ -302,7 +340,8 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     `STATE`. The book is replayed once, at the last of these columns (7.6), so a column in between could not
     read the values it would refer to. A schema with a `LADDER` column has `key_mode == AURA_KEY_GROUP_PRICE`,
     and every `STATE` column has `ref_a` = the `LADDER` column (7.1).
-17. An `EXCEPTIONS` column has kind `FLOAT64` with `scale <= 18`, or kind `INT64`; no `OMIT_WHEN_ZERO`, a
+17. An `EXCEPTIONS` column has kind `FLOAT64` with `scale <= 18`, kind `INT64`, or kind `BYTES16` with the
+    UUID text form; no `OMIT_WHEN_ZERO`, a
     `pred_op` other than `LADDER` and `STATE`, and it is not the time column. These all read the column's
     ticks, which do not carry the exceptions (4.6).
 
@@ -315,6 +354,11 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     at scale 0 with `F32`; `FLOAT64` is `FLOAT64`; `DECIMAL` is `INT64`; `STRING` and `BINARY` are `STR`;
     `FIXED_BINARY` is `BYTES16` at width 16, else `STR`; `UUID` is `BYTES16`; every other type is `INT64` at
     scale 0. `F32` only on `FLOAT32`.
+19. Text forms (1.6): `text_form <= 3`, and not `0` only on a `STRING`, `BINARY` or `FIXED_BINARY` column whose
+    width is not 16, on the parent axis, with `EXCEPTIONS`, no flag but `EXCEPTIONS` and `NULLABLE`, scale 0,
+    kind `INT64` (integer, template) or `BYTES16` (UUID) in place of the kind rule 18 gives; a template's
+    width `1 ..= 64` (equal to the fixed width of a `FIXED_BINARY` column), `1 ..= 18` digit positions strictly
+    increasing below the width, `0x30` in the template at each; a UUID spelling `<= 3`.
 
 `aura_schema_add_column` (the explicit-schema writer) gives a column the plain type of its kind: `INT64`
 (`DECIMAL` of width 8, precision 18 at a scale above 0), `FLOAT64`, `BOOL`, `FIXED_BINARY(16)`, `STRING`.
@@ -334,8 +378,9 @@ the only index. The reference writer stores the blocks back to back, in order, f
 
 ### 3.6 Dictionary section
 
-`[dict_offset, index_offset)` holds one dictionary record for each `STR` column, in column order, and nothing
-else. It is empty when the schema has no `STR` column. The record format is in section 8.
+`[dict_offset, index_offset)` holds one dictionary record for each `STR` column and each column with a text
+form (its exceptions, 1.6), in column order, and nothing else. It is empty when the schema has neither. The
+record format is in section 8.
 
 ### 3.7 Block directory
 
@@ -376,20 +421,20 @@ before it.
 
 ### 3.9 Worked example
 
-A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 90 bytes:
+A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 91 bytes:
 
 ```text
-00  41 55 52 41 05 00 01 00 1b 00 00 00 5e df a0 18   "AURA", version 5, flags 0, 1 column, header_len 27, header CRC
+00  41 55 52 41 06 00 01 00 1c 00 00 00 ed ba 15 4e   "AURA", version 6, flags 0, 1 column, header_len 28, header CRC
 10  80 80 04                                          block_target = 65536
 13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
-18  01 76 00 05 00                                    column "v": position 0, type INT64, hold plain
-1d  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff         INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each)
-2b  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
+18  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
+1e  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff         INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each)
+2c  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
                                                       lane of 3 bytes: L_CONST, special 0, sv(1)
-31  2b 06 03 00 00 59 6f 9f 80                        directory: offset 43, len 6, 3 rows, min_ts 0, span 0
+32  2c 06 03 00 00 59 6f 9f 80                        directory: offset 44, len 6, 3 rows, min_ts 0, span 0
                                                       (no time column), block CRC
-3a  31 00 00 00 00 00 00 00 31 00 00 00 00 00 00 00   trailer: index_offset 49, dict_offset 49
-4a  01 00 00 00 0a c2 c5 ff 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
+3b  32 00 00 00 00 00 00 00 32 00 00 00 00 00 00 00   trailer: index_offset 50, dict_offset 50
+4b  01 00 00 00 c3 af a4 9b 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
 ```
 
 ---
@@ -540,6 +585,22 @@ The writer gives such a row the previous row's tick. A reader that wants `int64`
 words and, through `AuraColOut.hi`, the high word of every row (the sign of the low word where the value
 fits); without that buffer the reference reader refuses a block holding a value beyond `int64`
 (`AURA_ERR_OVERFLOW`). Read as doubles, the 128-bit value is converted.
+
+**Text forms (1.6).** A column with a text form (`INT64` or `BYTES16`) keeps the rows whose text does not
+have the form. Its section has two lanes:
+
+```text
+uv m
+if m > 0:
+    lane gap[0 .. m-1]   as above
+    lane id[0 .. m-1]    the row's text is entry id of the column's dictionary, 0 <= id < count
+```
+
+For `INT64` the section follows the value lane as for other columns; for `BYTES16` it follows the 16-byte
+lane inside the column's length-prefixed bytes (4.4), which end with it. A reader that hands out the stored
+values gives each row an exception word: 0 for a row of the form, `id + 1` for an exception row
+(`AuraColOut.hi`; without that buffer a block with an exception cannot be read, `AURA_ERR_ARGS`), and
+`aura_file_text` turns both into text (11.1).
 
 All lanes of the section have no contexts and no special codes. Every gap is non-negative and every row
 is less than `n`, so rows rise strictly. No exception is on a null row. The stored ticks `x[k]` are what predictors,
@@ -1175,7 +1236,8 @@ schema with book type 1, a `LADDER` value of `INT64_MIN` and a negative value in
 
 ### 8.1 Interning
 
-Each `STR` column has its own dictionary of byte strings. Strings are arbitrary bytes (NUL bytes and the
+Each `STR` column has its own dictionary of byte strings, and so has each column with a text form: the texts of
+its exception rows (1.6, 4.6), interned the same way. Strings are arbitrary bytes (NUL bytes and the
 empty string included; UTF-8 by convention, not checked). The writer assigns ids densely in first-seen
 order (`aura_writer_intern`): an equal string gets its existing id. At most `INT32_MAX` entries. Rows store
 the id as an integer in the column's lanes.
@@ -1186,7 +1248,7 @@ Both writer and reader check this. A column whose rows are all null can have `co
 
 ### 8.2 Record format
 
-One record per `STR` column, in column order, in the dictionary section (3.6):
+One record per `STR` or text-form column, in column order, in the dictionary section (3.6):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1251,8 +1313,8 @@ total.
 ### 9.1 (removed)
 
 Format version 4 kept the logical types in an `aura:types` JSON entry of the Python binding. From version 5
-they are fields of the column descriptions (3.3), and the NaN mark, NaN as null and text stored as numbers
-of that entry are gone (NaN is an exception, 4.6).
+they are fields of the column descriptions (3.3), and the NaN mark and NaN as null of that entry are gone
+(NaN is an exception, 4.6). Text stored as numbers is a core feature from version 6 (1.6).
 
 ### 9.2 `aura:book`
 
@@ -1299,8 +1361,10 @@ A file with two groups and no `aura:book` key is read as a nested (message plus 
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 5. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 4
-are not readable by this implementation and must be written again from their source (re-encoded). Version 4
+The version byte is 6. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 5
+are not readable by this implementation and must be written again from their source (re-encoded). Version 6
+adds the `text_form` field to every column description (3.3), text stored as numbers (1.6) with its exception
+section (4.6), and a dictionary record for every text-form column (3.6). Version 4
 stores order books by price level number (section 7: a level table and a starting book by level number in every
 block, level numbers in mode 2 or 3 chosen per block); version 3 coded prices against the book and had the
 prefix flags `0x04` and `0x08`, which no longer exist. Version 5 adds the caller position, the logical type and
@@ -1314,7 +1378,7 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 5 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+- file length at least 48; magic `"AURA"`; version 6 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
@@ -1341,7 +1405,8 @@ Block (when decoded):
   table size at most `C + min(child_before, 2^24)`, each group's prices strictly increasing without passing
   `INT64_MAX`; every row's level number inside its group's range (7.5);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
-  third lane exactly for `INT64` columns;
+  third lane exactly for `INT64` columns without a text form; a text-form exception's id inside the column's
+  dictionary;
 - the block consumed exactly;
 - `STR` ids in range (8.1);
 - the values of an `INT64` column whose logical type is narrower fit that type: `INT8`, `INT16`, `INT32`,
@@ -1369,6 +1434,11 @@ validity bitmap (`1` = valid) whose unused bits in the last byte are `1`. A bitm
 so it is allowed only when every block of the range but the last holds a multiple of 8 rows on the column's
 axis (`aura_file_blocks_aligned`); otherwise the read fails with `AURA_ERR_ARGS`, as does
 `aura_file_read_flat` with any bitmap flag.
+
+Text: `aura_file_text` writes the text of rows of a text column as Arrow offsets (`int32` or `int64`) and bytes
+from what the read gave: the strings of `STR` ids, and for a column with a text form the formatted values and,
+on exception rows, the dictionary entries (1.6). `aura_file_text_value` turns a text into what a column with a
+text form stores for it (its value, or its dictionary entry, or nothing), for row filters.
 
 ### 11.2 Block scanner
 

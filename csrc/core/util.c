@@ -17,6 +17,13 @@ static inline int mask_count(const AuraMask *m) {
     return c;
 }
 
+/* A column with a string dictionary in the file: a STR column, or a column with a text form (its exceptions) */
+static inline int col_has_dict(const AuraColumn *sl) { return sl->phys_kind == AURA_KIND_STR || sl->text_form != 0; }
+/* A column whose AuraColIn / AuraColOut `hi` words hold something: 128-bit high words, or text exception ids */
+static inline int col_has_words(const AuraColumn *sl) {
+    return sl->text_form != 0 || ((sl->column_flags & AURA_COL_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64);
+}
+
 static inline int64_t wadd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t wdiff(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline uint64_t zz(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }

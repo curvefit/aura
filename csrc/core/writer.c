@@ -258,6 +258,16 @@ static void bw_logical(BufW *hw, const AuraColumn *sl) {
     }
     bw_u8(hw, lg->hold);
     if (lg->hold == AURA_HOLD_DICT) { bw_u8(hw, lg->dict_index); bw_u8(hw, lg->dict_ordered); }
+    /* text stored as numbers (1.6): the form and its parameters */
+    bw_u8(hw, sl->text_form);
+    if (sl->text_form == AURA_TEXT_TEMPLATE) {
+        bw_u8(hw, sl->text_arg);
+        bw_bytes(hw, sl->text_lit, sl->text_arg);
+        bw_u8(hw, sl->text_ndig);
+        bw_bytes(hw, sl->text_pos, sl->text_ndig);
+    } else if (sl->text_form == AURA_TEXT_UUID) {
+        bw_u8(hw, sl->text_arg);
+    }
 }
 
 static int writer_write_header(AuraWriter *w) {
@@ -324,8 +334,11 @@ static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
     if (!w) return AURA_ERR_NOMEM;
     w->schema = *schema;
     if (w->schema.block_target == 0) w->schema.block_target = AURA_DEFAULT_BLOCK;
-    /* Refuse a schema the coder cannot run before any row is accepted (the header itself is written later) */
+    /* Refuse a schema the coder cannot run before any row is accepted (the header itself is written later).
+       Text forms are the typed writer's decision (it sets them when it plans): never part of an explicit schema */
     { int rc = validate_schema(&w->schema); if (rc != AURA_OK) { free(w); return rc; } }
+    for (uint32_t i = 0; i < w->schema.num_columns; i++)
+        if (w->schema.columns[i].text_form) { free(w); return AURA_ERR_SCHEMA; }
     *out = w;
     return AURA_OK;
 }
@@ -363,7 +376,7 @@ int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uin
 int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes, const int64_t *offsets,
                        int64_t count, int32_t *out_ids) {
     if (!w || w->finished || column_idx >= w->schema.num_columns ||
-        w->schema.columns[column_idx].phys_kind != AURA_KIND_STR || count < 0)
+        !col_has_dict(&w->schema.columns[column_idx]) || count < 0)
         return AURA_ERR_ARGS;
     if (count == 0) return AURA_OK;
     if (!offsets || !out_ids || offsets[0] < 0) return AURA_ERR_ARGS;
@@ -441,6 +454,14 @@ static int writer_check_str_ids(const AuraWriter *w, int64_t parent_rows, int64_
     const AuraSchema *s = &w->schema;
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
+        if (sl->text_form) {
+            /* an exception word names an entry of the column's dictionary */
+            int64_t n = sl->axis == 0 ? parent_rows : child_rows;
+            const int64_t *hw = cols[i].hi;
+            for (int64_t k = 0; hw && k < n; k++)
+                if (hw[k] < 0 || hw[k] > w->dicts[i].count) return AURA_ERR_ARGS;
+            continue;
+        }
         if (sl->phys_kind != AURA_KIND_STR) continue;
         int64_t n = (sl->axis == 0) ? parent_rows : child_rows;
         if (n <= 0) continue;
@@ -698,17 +719,19 @@ static int stage_append(AuraWriter *w, int64_t p0, int64_t np, int64_t c0, int64
             if (nl) memcpy(sc->nulls + have, nl + off, (size_t)n);
             else memset(sc->nulls + have, 0, (size_t)n);
         }
-        /* high words: staged once any batch has them; rows without them are the sign of their value */
-        const int64_t *hi = (sl->column_flags & AURA_COL_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64 &&
-                            !cols[i].input_is_f64 ? cols[i].hi : NULL;
+        /* high words (text-form columns: exception words): staged once any batch has them; rows without them
+           are the sign of their value (text forms: 0, a row of the form) */
+        const int64_t *hi = col_has_words(sl) && !cols[i].input_is_f64 ? cols[i].hi : NULL;
+        int text = sl->text_form != 0;
         if (hi && !sc->hi) {
             sc->hi = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cap ? cap : 1));
             if (!sc->hi) return AURA_ERR_NOMEM;
             const int64_t *lo = (const int64_t *)sc->data;
-            for (int64_t k = 0; k < have; k++) sc->hi[k] = lo[k] >> 63;
+            for (int64_t k = 0; k < have; k++) sc->hi[k] = text ? 0 : lo[k] >> 63;
         }
         if (sc->hi && n > 0) {
             if (hi) memcpy(sc->hi + have, hi + off, sizeof(int64_t) * (size_t)n);
+            else if (text) memset(sc->hi + have, 0, sizeof(int64_t) * (size_t)n);
             else {
                 const int64_t *lo = (const int64_t *)sc->data + have;
                 for (int64_t k = 0; k < n; k++) sc->hi[have + k] = lo[k] >> 63;
@@ -898,11 +921,11 @@ int aura_writer_finish(AuraWriter *w) {
 
     if (w->nblocks > (int64_t)UINT32_MAX) return AURA_ERR_OVERFLOW;
 
-    /* Dictionary section: one record per STR column, in column order */
+    /* Dictionary section: one record per STR column and per text-form column, in column order */
     uint64_t dict_offset = w->file_pos;
     BufW dw = {0};
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
-        if (w->schema.columns[i].phys_kind != AURA_KIND_STR) continue;
+        if (!col_has_dict(&w->schema.columns[i])) continue;
         int rc = wdict_encode(&w->dicts[i], &dw, w->schema.profile);
         if (rc != AURA_OK) { free(dw.data); return rc; }
     }

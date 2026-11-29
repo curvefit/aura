@@ -37,8 +37,34 @@ static int enc_int_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64
     return rc;
 }
 
+/* A column with a text form (1.6): the rows whose text is not of the form (in->hi[k] = id + 1, the id into the
+   column's dictionary): uv m; if m > 0: lane of m row gaps, lane of m ids */
+static int enc_text_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64_t n, const uint8_t *nulls,
+                               int profile) {
+    const int64_t *hw = in && in->hi ? in->hi + off : NULL;
+    int64_t m = 0;
+    for (int64_t k = 0; hw && k < n; k++) m += !(nulls && nulls[k]) && hw[k] != 0;
+    bw_uv(out, (uint64_t)m);
+    if (m == 0) return out->err ? -1 : 0;
+    int64_t *buf = (int64_t *)malloc(sizeof(int64_t) * 2 * (size_t)m);
+    if (!buf) return -1;
+    int64_t *gap = buf, *ids = buf + m, j = 0, prev = -1;
+    for (int64_t k = 0; k < n; k++) {
+        if ((nulls && nulls[k]) || hw[k] == 0) continue;
+        gap[j] = k - prev - 1;
+        ids[j] = hw[k] - 1;
+        prev = k;
+        j++;
+    }
+    int rc = (enc_lane_int(out, gap, NULL, 0, NULL, 1, m, 0, profile) == 0 &&
+              enc_lane_int(out, ids, NULL, 0, NULL, 1, m, 0, profile) == 0) ? 0 : -1;
+    free(buf);
+    return rc;
+}
+
 static int enc_exceptions(BufW *out, const AuraColumn *sl, const AuraColIn *in, int64_t off, int64_t n,
                           const int64_t *ticks, const uint8_t *nulls, int profile) {
+    if (sl->text_form) return enc_text_exceptions(out, in, off, n, nulls, profile);
     if (sl->phys_kind == AURA_KIND_INT64) return enc_int_exceptions(out, in, off, n, ticks, nulls, profile);
     int64_t m = 0;
     int64_t *gap = NULL, *dlt = NULL;
@@ -323,6 +349,9 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
             }
             const uint8_t *src16 = (const uint8_t *)cols[i].data + 16 * off;
             if (enc_lane_bytes16(&b16w, src16, n) < 0) { free(b16w.data); goto fail; }
+            /* UUID text (1.6): the exception section closes the column's bytes */
+            if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
+                enc_exceptions(&b16w, sl, &cols[i], off, n, NULL, in_nulls, s->profile) < 0) { free(b16w.data); goto fail; }
             bw_uv(out_block, (uint64_t)b16w.len);
             bw_bytes(out_block, b16w.data, b16w.len);
             free(b16w.data);
