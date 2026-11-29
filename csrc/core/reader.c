@@ -136,16 +136,20 @@ static int64_t text_chunk_bytes(const TextJob *J, int64_t r0, int64_t r1, int *b
         }
         return pos + rows * w;
     }
-    for (int64_t i = r0; i < r1; i++) {
-        if (J->nulls && J->nulls[i]) continue;
-        uint64_t k;
-        if (J->form != AURA_TEXT_DICT) {
-            int64_t e = J->exc ? J->exc[i] : 0;
-            if (e == 0) { pos += text_form_len(J, i); continue; }
-            k = (uint64_t)e - 1;
-        } else {
-            k = (uint64_t)(int64_t)J->ids[i];
+    if (J->form == AURA_TEXT_DICT) {
+        for (int64_t i = r0; i < r1; i++) {
+            if (J->nulls && J->nulls[i]) continue;
+            uint64_t k = (uint64_t)(int64_t)J->ids[i];
+            if (k >= lim) { *bad = 1; return 0; }
+            pos += J->dict_offs[k + 1] - J->dict_offs[k];
         }
+        return pos;
+    }
+    for (int64_t i = r0; i < r1; i++) { /* integer text with exception words */
+        if (J->nulls && J->nulls[i]) continue;
+        int64_t e = J->exc[i];
+        if (e == 0) { pos += dec_len_i64(J->v[i]); continue; }
+        uint64_t k = (uint64_t)e - 1;
         if (k >= lim) { *bad = 1; return 0; }
         pos += J->dict_offs[k + 1] - J->dict_offs[k];
     }
