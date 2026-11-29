@@ -55,6 +55,7 @@ AURA_COL_SHIFT_M1 = 0x08
 AURA_COL_SNAP_CLEAR = 0x10
 AURA_COL_EXCEPTIONS = 0x20
 AURA_COL_F32 = 0x40
+AURA_TEXT_UUID = 3  # AuraColumn.text_form of UUID text (csrc/aura.h)
 
 AURA_OP_RAW = 0
 AURA_OP_STEP = 1
@@ -127,7 +128,12 @@ class AuraColumnC(Structure):
         ("cond_column", c_uint16),
         ("unit_domain", c_uint8),
         ("pred_param", c_uint8),
-        ("_pad", c_uint8 * 2),
+        ("text_form", c_uint8),
+        ("text_arg", c_uint8),
+        ("text_ndig", c_uint8),
+        ("text_pos", c_uint8 * 18),
+        ("text_lit", c_uint8 * 64),
+        ("_pad", c_uint8 * 1),
     ]
 
 
@@ -494,20 +500,12 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_f64_plan_scale.restype = c_uint8
     lib.aura_f64_count_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
     lib.aura_f64_count_inexact.restype = c_int64
-    lib.aura_template_format.argtypes = [c_void_p, c_int64, c_void_p, c_int32, c_void_p, c_int32, c_void_p]
-    lib.aura_template_format.restype = c_int
-    if hasattr(lib, "aura_int64_text"):
-        lib.aura_int64_text.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_void_p]
-        lib.aura_int64_text.restype = c_int64
-        lib.aura_dict_text.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
-                                       c_void_p]
-        lib.aura_dict_text.restype = c_int64
-    if hasattr(lib, "aura_int64_text_mt"):
-        lib.aura_int64_text_mt.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_void_p, c_int32]
-        lib.aura_int64_text_mt.restype = c_int64
-        lib.aura_dict_text_mt.argtypes = [c_void_p, c_void_p, c_int64, c_void_p, c_void_p, c_int64, c_void_p,
-                                          c_void_p, c_void_p, c_int32]
-        lib.aura_dict_text_mt.restype = c_int64
+    lib.aura_file_text.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
+                                   c_void_p, c_int32]
+    lib.aura_file_text.restype = c_int64
+    lib.aura_file_text_value.argtypes = [c_void_p, c_uint32, c_char_p, c_int64, POINTER(c_int64), c_void_p,
+                                         POINTER(c_int64)]
+    lib.aura_file_text_value.restype = c_int
 
     lib.aura_strerror.argtypes = [c_int]
     lib.aura_strerror.restype = c_char_p

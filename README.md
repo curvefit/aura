@@ -398,7 +398,7 @@ independent reader.
   the Rust crate reads such a column as `Column::Fixed128`.
 - Files are written once. To add rows, write a new file.
 - One time column per file is indexed for range reads.
-- Format version 3 files only. Files of an older version are refused with a clear error that says to
+- Format version 6 files only. Files of an older version are refused with a clear error that says to
   write the data again from its source.
 
 ## Reproducing the benchmarks

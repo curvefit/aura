@@ -71,7 +71,8 @@ impl PyTypes {
                     ffi::AURA_T_FLOAT16 if bits => Some(PyEncoding::Float16Bits),
                     _ => None,
                 },
-                is_binary: sl.phys_kind == ffi::AURA_KIND_STR
+                is_binary: (sl.phys_kind == ffi::AURA_KIND_STR
+                    || sl.text_form != ffi::AURA_TEXT_DICT)
                     && (t == ffi::AURA_T_BINARY || t == ffi::AURA_T_FIXED_BINARY),
                 is_uint64: t == ffi::AURA_T_UINT64,
                 is_float32: t == ffi::AURA_T_FLOAT32,

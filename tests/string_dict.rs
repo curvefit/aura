@@ -760,8 +760,9 @@ fn every_footer_byte_flip_is_rejected_or_harmless() {
 fn hostile_dictionary_records_with_valid_crcs() {
     // Every byte of a real dictionary record mutated, both CRCs recomputed: must decode or fail cleanly.
     for file in [small_file(), {
+        // not one fixed-width layout (the widths vary), so the strings stay a dictionary rather than a template
         let rows: Vec<String> = (0..300)
-            .map(|i| format!("sym{:03}/{}", (i * 37) % 300, i % 3))
+            .map(|i| format!("sym{}/{}", (i * 37) % 300, i % 3))
             .collect();
         let r: Vec<&str> = rows.iter().map(|s| s.as_str()).collect();
         let b = Batch::new(vec![

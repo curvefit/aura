@@ -110,6 +110,22 @@ static int br_logical(BufR *hr, AuraColumn *sl) {
     }
     lg->hold = br_u8(hr);
     if (lg->hold == AURA_HOLD_DICT) { lg->dict_index = br_u8(hr); lg->dict_ordered = br_u8(hr); }
+    sl->text_form = br_u8(hr);
+    if (sl->text_form == AURA_TEXT_TEMPLATE) {
+        sl->text_arg = br_u8(hr);
+        if (hr->err || sl->text_arg < 1 || sl->text_arg > 64 || hr->end - hr->p < (int64_t)sl->text_arg)
+            return AURA_ERR_CORRUPT;
+        memcpy(sl->text_lit, hr->p, sl->text_arg);
+        hr->p += sl->text_arg;
+        sl->text_ndig = br_u8(hr);
+        if (hr->err || sl->text_ndig < 1 || sl->text_ndig > 18 || hr->end - hr->p < (int64_t)sl->text_ndig)
+            return AURA_ERR_CORRUPT;
+        memcpy(sl->text_pos, hr->p, sl->text_ndig);
+        hr->p += sl->text_ndig;
+    } else if (sl->text_form == AURA_TEXT_UUID) {
+        sl->text_arg = br_u8(hr);
+    }
+    /* the remaining ranges (positions in order, inside the width, the form fits the type) by validate_schema */
     return hr->err ? AURA_ERR_CORRUPT : AURA_OK;
 }
 
@@ -219,13 +235,16 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
             return AURA_ERR_CORRUPT;
     compute_deps_masks(&f->schema, f->deps_mask);
 
-    /* Locate the dictionary records (one per STR column, column order); bodies are decoded on first use */
+    /* Locate the dictionary records (one per STR or text-form column, column order); bodies are decoded on
+       first use */
     BufR dr = {p + dict_off, p + idx_off, 0};
     for (uint32_t i = 0; i < ncolumns; i++) {
-        if (f->schema.columns[i].phys_kind != AURA_KIND_STR) continue;
+        if (!col_has_dict(&f->schema.columns[i])) continue;
         RDict *d = &f->dicts[i];
         const uint8_t *rec = dr.p;
         uint64_t cnt  = br_uv(&dr);
+        if (dr.err) return AURA_ERR_CORRUPT;
+        if (cnt == 0) continue; /* an empty dictionary is its count alone (8.2): nothing to decode or check */
         uint64_t tot  = br_uv(&dr);
         uint64_t blen = br_uv(&dr);
         if (dr.err || blen > (uint64_t)(dr.end - dr.p)) return AURA_ERR_CORRUPT;
@@ -240,7 +259,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
            decoded memory (bytes + 8 B per offset) stays within DICT_SLACK + DICT_RATIO * body_len. */
         uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
         if (cnt > INT32_MAX || cnt > (blen / DICT_MIN_CHUNK) * DICT_CHUNK_MAX ||
-            tot > budget || 8 * cnt > budget - tot || (cnt == 0 && (tot != 0 || blen != 0)))
+            tot > budget || 8 * cnt > budget - tot)
             return AURA_ERR_CORRUPT;
         d->count = (int64_t)cnt;
         d->total = (int64_t)tot;
@@ -373,7 +392,7 @@ static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
         pthread_mutex_lock(&f->dict_mu);
         st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
         if (st == 0) {
-            int rc = (aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
+            int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
             st = (rc == AURA_OK) ? 1 : rc;
             __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
         }
@@ -384,7 +403,7 @@ static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
 
 int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
                        const int64_t **out_offsets, const uint8_t **out_bytes) {
-    if (!f || column_idx >= f->schema.num_columns || f->schema.columns[column_idx].phys_kind != AURA_KIND_STR ||
+    if (!f || column_idx >= f->schema.num_columns || !col_has_dict(&f->schema.columns[column_idx]) ||
         !out_count || !out_offsets || !out_bytes)
         return AURA_ERR_ARGS;
     int rc = file_dict_load(f, column_idx);

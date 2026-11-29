@@ -18,6 +18,8 @@ pub const AURA_KIND_FLOAT64: u8 = 1;
 pub const AURA_KIND_BOOL: u8 = 2;
 pub const AURA_KIND_BYTES16: u8 = 3;
 pub const AURA_KIND_STR: u8 = 4;
+/// `AuraColumn::text_form`: text stored as numbers (0 = a dictionary).
+pub const AURA_TEXT_DICT: u8 = 0;
 
 pub const AURA_COL_UNSIGNED: u8 = 0x01;
 pub const AURA_COL_NULLABLE: u8 = 0x02;
@@ -198,7 +200,12 @@ pub struct AuraColumn {
     pub cond_column: u16,
     pub unit_domain: u8,
     pub pred_param: u8,
-    pub _pad: [u8; 2],
+    pub text_form: u8,
+    pub text_arg: u8,
+    pub text_ndig: u8,
+    pub text_pos: [u8; 18],
+    pub text_lit: [u8; 64],
+    pub _pad: [u8; 1],
 }
 
 #[repr(C)]
@@ -405,6 +412,20 @@ extern "C" {
         out_bytes: *mut *const u8,
     ) -> c_int;
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn aura_file_text(
+        f: *const AuraFile,
+        column_idx: u32,
+        values: *const c_void,
+        exc: *const i64,
+        nulls: *const u8,
+        n: i64,
+        offs32: *mut i32,
+        offs64: *mut i64,
+        out: *mut u8,
+        nthreads: i32,
+    ) -> i64;
+
     pub fn aura_file_meta_count(f: *const AuraFile) -> u32;
     pub fn aura_file_meta_key(f: *const AuraFile, idx: u32) -> *const c_char;
     pub fn aura_file_meta_val(f: *const AuraFile, idx: u32, out_len: *mut u32) -> *const u8;
@@ -522,15 +543,6 @@ extern "C" {
         n: i64,
         out_exceptions: *mut i64,
     ) -> u8;
-    pub fn aura_template_format(
-        v: *const i64,
-        n: i64,
-        lit: *const u8,
-        width: i32,
-        pos: *const i32,
-        ndig: i32,
-        out: *mut u8,
-    ) -> c_int;
 
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;
