@@ -217,6 +217,117 @@ int replay_mbo(const Cfg *c, const uint8_t *rec, i64 n, i64 *stats) {
 }
 
 /* ------------------------------------------------------------------------------------------------
+ * Optimised DBN loop (best bid and ask only, K = 1). The same records and messages as replay_mbo, written
+ * the way a DBN user who wants speed would write the loop:
+ *   - the price is turned into a slot by an exact division done as one multiply (the prices are exact
+ *     multiples of the tick: shift out the tick's power of two, multiply by the inverse of the odd part);
+ *   - bids are stored mirrored (slot span-1-k) in their own half of one array, so both sides use the same
+ *     "lower slot is better" code and there is no branch on the side;
+ *   - one rare branch: a record that beats the best level of its side or empties it, or a clear record;
+ *   - eight records at a time are checked against the best levels at the start of the batch with AVX2;
+ *     when none of the eight beats or empties a best, the eight stores are all there is to do, and the
+ *     best bid and ask are written for every message that ends inside the batch (written for every record,
+ *     the slot advances only at a message end, so there is no branch on F_LAST either).
+ * The span must be below 32,768 ticks (slots are 15 bits). */
+#include <immintrin.h>
+#define FSPAN 32768
+
+static inline uint32_t fx_slot(const uint8_t *r, i64 pmin, int sh, uint64_t inv, uint32_t span, uint32_t isa) {
+    i64 p;
+    memcpy(&p, r + 24, 8);
+    uint32_t k = (uint32_t)(((uint64_t)(p - pmin) >> sh) * inv);
+    uint32_t ms = 0u - isa;
+    return ((k & ms) | ((span - 1 - k) & ~ms)) | (isa << 15);
+}
+
+int replay_mbo_fast(const Cfg *c, const uint8_t *rec, i64 n, i64 *stats) {
+    if (c->K != 1 || c->span >= FSPAN) return -2;
+    const uint32_t span = (uint32_t)c->span;
+    uint32_t *book = calloc(2 * FSPAN, 4); /* slot span of each half stays 0: an empty side reads quantity 0 */
+    if (!book) return -1;
+    i64 tick = llround(1.0 / c->inv_tick_i);
+    int sh = __builtin_ctzll((unsigned long long)tick);
+    uint64_t odd = (uint64_t)tick >> sh, inv = odd;
+    for (int i = 0; i < 6; i++) inv *= 2 - odd * inv;
+    const i64 pmin = c->pmin_i;
+    uint32_t best[2] = {span, span};
+    i64 pos = 0, msgs = 0, clears = 0;
+    i64 *o0 = c->out[0], *o1 = c->out[1], *o2 = c->out[2], *o3 = c->out[3];
+    const __m256i lo15 = _mm256_set1_epi32(0x7FFF), zero = _mm256_setzero_si256();
+#define FX_EMIT(LAST)                                                                                        \
+    do {                                                                                                     \
+        uint32_t b0 = best[0], b1 = best[1];                                                                 \
+        o0[pos] = b0 < span ? (i64)(span - 1 - b0) : MISSING;                                                \
+        o1[pos] = book[b0];                                                                                  \
+        o2[pos] = b1 < span ? (i64)b1 : MISSING;                                                             \
+        o3[pos] = book[FSPAN + b1];                                                                          \
+        pos += (LAST);                                                                                       \
+        msgs += (LAST);                                                                                      \
+        if (pos == c->chunk) pos = 0;                                                                        \
+    } while (0)
+#define FX_ONE(R, X, V)                                                                                      \
+    do {                                                                                                     \
+        if ((R)[38] == 'R') {                                                                                \
+            memset(book, 0, 2 * FSPAN * 4);                                                                  \
+            best[0] = best[1] = span;                                                                        \
+            clears++;                                                                                        \
+        } else {                                                                                             \
+            uint32_t x_ = (X), v_ = (V), s_ = x_ >> 15, k_ = x_ & 0x7FFF, cur_ = best[s_];                   \
+            book[x_] = v_;                                                                                   \
+            if ((k_ < cur_ && v_) || (k_ == cur_ && !v_)) {                                                  \
+                uint32_t nb_ = k_;                                                                           \
+                if (!v_) {                                                                                   \
+                    const uint32_t *zs_ = book + (s_ << 15);                                                 \
+                    nb_ = k_ + 1;                                                                            \
+                    while (nb_ < span && !zs_[nb_]) nb_++;                                                   \
+                }                                                                                            \
+                best[s_] = nb_;                                                                              \
+            }                                                                                                \
+        }                                                                                                    \
+        FX_EMIT((R)[36] >> 7);                                                                               \
+    } while (0)
+    i64 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint32_t xs[8], vs[8], clr = 0, last[8];
+        for (int j = 0; j < 8; j++) {
+            const uint8_t *r = rec + (i + j) * 56;
+            xs[j] = fx_slot(r, pmin, sh, inv, span, (uint32_t)(r[39] == 'A'));
+            memcpy(&vs[j], r + 32, 4);
+            clr |= (uint32_t)(r[38] == 'R');
+            last[j] = (uint32_t)(r[36] >> 7);
+        }
+        __m256i x = _mm256_loadu_si256((const __m256i *)xs), v = _mm256_loadu_si256((const __m256i *)vs);
+        __m256i k = _mm256_and_si256(x, lo15);
+        __m256i sm = _mm256_srai_epi32(_mm256_slli_epi32(x, 16), 31);
+        __m256i cur = _mm256_blendv_epi8(_mm256_set1_epi32((int)best[0]), _mm256_set1_epi32((int)best[1]), sm);
+        __m256i vz = _mm256_cmpeq_epi32(v, zero);
+        __m256i hit = _mm256_or_si256(_mm256_andnot_si256(vz, _mm256_cmpgt_epi32(cur, k)),
+                                      _mm256_and_si256(vz, _mm256_cmpeq_epi32(cur, k)));
+        if (__builtin_expect(_mm256_testz_si256(hit, hit) && !clr, 1)) {
+            for (int j = 0; j < 8; j++) {
+                book[xs[j]] = vs[j];
+                FX_EMIT(last[j]);
+            }
+        } else {
+            for (int j = 0; j < 8; j++) FX_ONE(rec + (i + j) * 56, xs[j], vs[j]);
+        }
+        if (c->limit && msgs >= c->limit) goto fx_done;
+    }
+    for (; i < n; i++) {
+        const uint8_t *r = rec + i * 56;
+        uint32_t x = fx_slot(r, pmin, sh, inv, span, (uint32_t)(r[39] == 'A')), v;
+        memcpy(&v, r + 32, 4);
+        FX_ONE(r, x, v);
+        if (c->limit && msgs >= c->limit) break;
+    }
+fx_done:
+    stats[0] = msgs;
+    stats[1] = i < n ? i + 8 - clears : n - clears; /* records applied (a stop at the limit may be up to 7 past it) */
+    free(book);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------------------------------
  * Counters: user-space cycles, instructions, branch misses of the calling thread. */
 static int fd[3] = {-1, -1, -1};
 

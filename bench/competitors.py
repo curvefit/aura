@@ -98,7 +98,8 @@ def build_lib(scratch: pathlib.Path) -> ctypes.CDLL:
     lib.replay_flat.argtypes = [v, i64, v, v, v, i32, v, i32, v, v]
     lib.replay_wide.argtypes = [v, i64, i64, v, v, v, v, v]
     lib.replay_mbo.argtypes = [v, v, i64, v]
-    for fn in (lib.replay_flat, lib.replay_wide, lib.replay_mbo):
+    lib.replay_mbo_fast.argtypes = [v, v, i64, v]
+    for fn in (lib.replay_flat, lib.replay_wide, lib.replay_mbo, lib.replay_mbo_fast):
         fn.restype = ctypes.c_int
     return lib
 
@@ -410,11 +411,12 @@ def wide_replay(lib, t: pa.Table, spec: dict, g: dict, K: int, chunk: int, limit
     return {"prep_s": t2 - t1, "replay_s": t3 - t2, "messages": stats[0], "updates": stats[1]}, outs
 
 
-def mbo_replay(lib, rec: np.ndarray, g: dict, K: int, chunk: int, limit: int) -> tuple[dict, list]:
+def mbo_replay(lib, rec: np.ndarray, g: dict, K: int, chunk: int, limit: int, fast: bool = False) -> tuple[dict, list]:
     t2 = time.perf_counter()
     cfg, outs = make_cfg(g, K, chunk, limit)
     stats = (ctypes.c_int64 * 2)()
-    rc = lib.replay_mbo(ctypes.byref(cfg), _ptr(rec), ctypes.c_int64(len(rec)), stats)
+    fn = lib.replay_mbo_fast if fast else lib.replay_mbo  # fast: best bid and ask only (K = 1)
+    rc = fn(ctypes.byref(cfg), _ptr(rec), ctypes.c_int64(len(rec)), stats)
     assert rc == 0
     return {"replay_s": time.perf_counter() - t2, "messages": stats[0], "updates": stats[1]}, outs
 
@@ -427,11 +429,12 @@ def replay_pipeline(lib, fmt: str, files: dict, spec: dict, g: dict, K: int, chu
         t0 = time.perf_counter()
         d = aura_book(files["aura"], K, 0 if threads > 1 else 1)
         return {"decode_s": time.perf_counter() - t0}, d
-    if fmt in ("dbn", "dbn_zst"):
+    if fmt.startswith("dbn"):
+        base = fmt.replace("_fast", "")
         t0 = time.perf_counter()
-        rec = dbn_records_from(files[fmt], "mbo", fmt == "dbn_zst")
+        rec = dbn_records_from(files[base], "mbo", base == "dbn_zst")
         t1 = time.perf_counter()
-        st, outs = mbo_replay(lib, rec, g, K, chunk, limit)
+        st, outs = mbo_replay(lib, rec, g, K, chunk, limit, fast=fmt.endswith("_fast"))
         st["decode_s"] = t1 - t0
         return st, outs
     t0 = time.perf_counter()
@@ -560,8 +563,9 @@ def phase_verify(a) -> None:
         n = min(VERIFY_MSGS, len(msgs))
         want = naive_arrays(bookfeed.naive_top(msgs, K, n), K)
         out: dict = {"messages_checked": n, "top_k": K}
-        for fmt in ("aura", "parquet_default", "parquet_tuned", "tparquet", "dbn", "dbn_zst"):
-            if fmt not in files:
+        fast_ok = spec["kind"] == "flat"  # the optimised loop is run on the update books
+        for fmt in ("aura", "parquet_default", "parquet_tuned", "tparquet", "dbn", "dbn_zst") + (("dbn_fast", "dbn_zst_fast") if fast_ok else ()):
+            if fmt.replace("_fast", "") not in files:
                 continue
             try:
                 ok = True
@@ -572,8 +576,8 @@ def phase_verify(a) -> None:
                     ok = all(np.array_equal(x, y) for x, y in zip(got, want))
                     out[fmt] = {"top_k_match": ok, "top_of_book_match": all(np.array_equal(x[:, :1], y[:, :1]) for x, y in zip(got, want))}
                 else:
-                    for kk, label in ((K, "top_k_match"), (1, "top_of_book_match")):
-                        _, outs = replay_pipeline(lib, fmt, files, spec, g, kk, n, n, 1)
+                    for kk, label in (((K, "top_k_match"), (1, "top_of_book_match")) if not fmt.endswith("_fast") else ((1, "top_of_book_match"),)):
+                        _, outs = replay_pipeline(lib, fmt, files, spec, g, kk, n + 16, n, 1)
                         got = replay_numbers(outs, g, n, kk)
                         m = all(np.array_equal(x, y[:, :kk]) for x, y in zip(got, want))
                         out.setdefault(fmt, {})[label] = m
@@ -583,7 +587,7 @@ def phase_verify(a) -> None:
                 out[fmt] = {"error": f"{type(ex).__name__}: {ex}"}
                 print(f"[{e['id']}] verify {fmt}: FAILED {ex}", flush=True)
                 traceback.print_exc()
-        res["verify"] = out
+        res.setdefault("verify", {}).update(out)
         save_state(a, st)
 
 
@@ -660,6 +664,46 @@ def phase_time(a) -> None:
         save_state(a, st)
 
 
+def phase_dbnfast(a) -> None:
+    """DBN best-bid-and-ask replay, plain and optimised, from RAM and end to end from the zstd file (update books)."""
+    lib = build_lib(pathlib.Path(a.scratch))
+    st = load_state(a)
+    st["aura_label"] = aura_label()
+    for e in entries_of(a):
+        spec = bookfeed.BOOKS.get(e["id"])
+        if not spec or spec["kind"] != "flat":
+            continue
+        res = st["files"][e["id"]]
+        files, g = file_paths(res), res["grid"]
+        ver = res.get("verify", {})
+        if not all(ver.get(f, {}).get("top_of_book_match") for f in ("dbn", "dbn_zst", "dbn_fast", "dbn_zst_fast")):
+            print(f"[{e['id']}] DBN loops not verified, skipped", flush=True)
+            continue
+        core = machine.pick_cores(1)[0][0]
+        os.sched_setaffinity(0, {core})
+        rec = dbn_records_from(files["dbn"], "mbo", False)  # in RAM before the timed rounds
+        msgs = res["dbn_messages"]
+        jobs = {
+            "dbn_ram_plain": lambda: mbo_replay(lib, rec, g, 1, 4096, 0)[0],
+            "dbn_ram_fast": lambda: mbo_replay(lib, rec, g, 1, 4096, 0, fast=True)[0],
+            "dbn_zst_end_to_end_plain": lambda: replay_pipeline(lib, "dbn_zst", files, spec, g, 1, 4096, 0, 1)[0],
+            "dbn_zst_end_to_end_fast": lambda: replay_pipeline(lib, "dbn_zst_fast", files, spec, g, 1, 4096, 0, 1)[0],
+        }
+        out = {"core": core, "loadavg_before": machine.load(), "messages": msgs, "records": res["dbn_records"]}
+        for label, fn in jobs.items():
+            m = measure(fn, lib, None)
+            if "median" in m:
+                m["messages_per_s"] = msgs / m["median"]["wall_s"]
+                m["cycles_per_message"] = m["median"]["cycles"] / msgs
+                m["cycles_per_record"] = m["median"]["cycles"] / res["dbn_records"]
+            out[label] = m
+            print(f"[{e['id']}] {label}: " + (m.get("error") or f"{m['messages_per_s'] / 1e6:.2f} M msg/s, {m['cycles_per_message']:.1f} cyc/msg, {m['cycles_per_record']:.1f} cyc/record, spread {m['spread']:.2f}"), flush=True)
+        out["loadavg_after"] = machine.load()
+        res["dbn_fast"] = out
+        os.sched_setaffinity(0, set(range(os.cpu_count())))
+        save_state(a, st)
+
+
 def _timed_replay(lib, fmt, files, spec, g, K, chunk, cores_n) -> dict:
     st, d = replay_pipeline(lib, fmt, files, spec, g, K, chunk, 0, cores_n)
     if fmt == "aura":
@@ -670,7 +714,7 @@ def _timed_replay(lib, fmt, files, spec, g, K, chunk, cores_n) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("phase", choices=["prepare", "verify", "time"])
+    ap.add_argument("phase", choices=["prepare", "verify", "time", "dbnfast"])
     ap.add_argument("--sets", default=str(HERE / "sets" / "public.json"))
     ap.add_argument("--scratch", required=True)
     ap.add_argument("--big-dir", help="prepare: where the (large) DBN order-by-order files go")
@@ -679,7 +723,7 @@ def main() -> None:
     ap.add_argument("--redo", action="store_true")
     ap.add_argument("--what", choices=["all", "iteration", "replay"], default="all")
     a = ap.parse_args()
-    {"prepare": phase_prepare, "verify": phase_verify, "time": phase_time}[a.phase](a)
+    {"prepare": phase_prepare, "verify": phase_verify, "time": phase_time, "dbnfast": phase_dbnfast}[a.phase](a)
 
 
 if __name__ == "__main__":
