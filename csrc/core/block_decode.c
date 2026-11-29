@@ -57,6 +57,8 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->lvl_grp);
     free(ws->bk_val);
     free(ws->bk_stamp);
+    free(ws->bk_rest);
+    free(ws->bk_inrest);
 }
 #endif
 
@@ -750,9 +752,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     uint32_t *nb = (uint32_t *)realloc(ws->bk_stamp, sizeof(uint32_t) * (size_t)(lay.T + 1));
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_stamp = nb;
+                    nb = (uint32_t *)realloc(ws->bk_rest, sizeof(uint32_t) * (size_t)(lay.T + 1));
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_rest = nb;
+                    uint8_t *nf = (uint8_t *)realloc(ws->bk_inrest, (size_t)(lay.T + 1));
+                    if (!nf) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_inrest = nf;
                     ws->stamp_cap = lay.T + 1;
                 }
                 J.stamp = ws->bk_stamp;
+                J.rest = ws->bk_rest;
+                J.inrest = ws->bk_inrest;
             }
             for (int sc = 0; sc < n_state_cols; sc++) {
                 if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */
