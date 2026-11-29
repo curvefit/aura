@@ -273,12 +273,14 @@ def cross_binding_table(n: int = 300) -> dict:
     }
 
 
-MATRIX_HASHES = Path(__file__).resolve().parents[2] / "tests" / "type_matrix.json"
+MATRIX_HASHES = Path(__file__).resolve().parents[2] / "tests" / "type_matrix.json"  # in a checkout
 
 
 def test_cross_binding_type_matrix_hashes():
     """The same table written by Python here and by Rust in tests/type_matrix.rs gives the same bytes: both
     check the SHA-256 of their files against tests/type_matrix.json."""
+    if not MATRIX_HASHES.is_file():
+        pytest.skip("tests/type_matrix.json is in the repository checkout, not next to a copied test folder")
     want = json.loads(MATRIX_HASHES.read_text())
     got = {}
     t = cross_binding_table()

@@ -517,7 +517,6 @@ static void tstage_arrays(const TypedIn *t, AuraArrayIn *out) {
 
 /* ---- The representation step -------------------------------------------------------------------------- */
 /* IEEE half / single / double bits of row j; NaN tests on the bits */
-static inline int f16_is_nan(uint16_t b) { return (b & 0x7C00) == 0x7C00 && (b & 0x03FF); }
 static inline int f32_is_nan(uint32_t b) { return (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu); }
 
 /* A float32 as the double the reader narrows back to it: the exact widening, NaN payloads included (a
