@@ -57,6 +57,21 @@ Reported by @lainlarp in #13 to #28.
   calling thread) use it, and `aura bench` times the block scan with the given threads. An error stays: every
   later `next` returns it.
 
+### Order books
+
+- Blocks whose messages are all snapshots (top-N snapshot tables, snapshot runs of `write_book`) are replayed
+  by merging each snapshot with the previous one; the levels that stop resting are kept in the flat
+  price-indexed arrays of the flat replay, not in the hash table. Same bytes, same results. Reads of the
+  20- and 25-level snapshot books: 45-55% fewer instructions per level than the flat replay.
+- Ladder mode 3 (`price_coding="previous"` for `write_book`, and for top-N snapshot tables through
+  `aura.write` / `aura.write_bytes`, which now take `price_coding` too): prices are coded without the book,
+  walking the levels the side listed in the block's previous message, so price columns read without the
+  quantities at about the size of the book coding on snapshots (25-level books +0.02% / +0.03%; mode 2 costs
+  +65% / +166% there). `"auto"` takes it on snapshot books where it is an eighth cheaper than mode 2. New prefix
+  flag `AURA_F_LADDER_PREV` (0x08, SPEC 3.1, 7.5), set only when a block uses mode 3, as `AURA_F_LADDER_LEAD`
+  is for mode 2; a `"previous"` file whose first block takes mode 2 is the file `"lead"` writes. Default
+  files are unchanged.
+
 ### Benchmarks
 
 - `bench/compare.py` and `bench/datasets.md` compare Aura with Parquet, Arrow IPC, DBN and CSV.gz on
