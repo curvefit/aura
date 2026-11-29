@@ -194,6 +194,113 @@ def test_level_budget_splits_blocks(tmp_path):
     assert info["blocks"] >= 2, info
 
 
+def _book_modes(path, n_state=1):
+    """(level_mode, level_width, table size) of every block of a two-sided book file (SPEC 7.4)"""
+    import capi
+    data = Path(path).read_bytes()
+    out = []
+    for b in capi.parse(data, 2)["blocks"]:
+        sec = capi.book_section(b["bytes"], 2, n_state)
+        out.append((sec["mode"], sec["width"], sum(g["cnt"] for g in sec["groups"])))
+    return out
+
+
+def test_a_block_whose_table_needs_32_bit_level_numbers(tmp_path):
+    """More than 65,536 distinct prices in one block: 32-bit level numbers (the next block too, whose table holds
+    the levels resting from the first)"""
+    n = 40_000
+    rows = [(1, 0, 10**6 - 3 * i, 1 + i % 7) for i in range(n)] + [(1, 1, 10**6 + 1 + 3 * i, 2) for i in range(n)]
+    rows += [(t, t % 2, 10**6 - 3 * (t % 50) if t % 2 == 0 else 10**6 + 1 + 3 * (t % 50), t % 4) for t in range(2, 40)]
+    case = _flat(rows)
+    case.kw["block_size"] = 20
+    info = R.run_case(case, tmp_path)
+    modes = _book_modes(tmp_path / f"book_{case.seed}.aura")
+    assert info["blocks"] == 2 and all(m[1] == 32 and m[2] > 65536 for m in modes), modes
+
+
+def test_one_price_and_books_that_run_empty(tmp_path):
+    """Blocks whose table holds one price (both sides at one level, which also crosses the book), sides that
+    run empty and fill again"""
+    rows = []
+    for t in range(1, 60):
+        rows.append((t, 0, 500, 0 if t % 5 == 0 else t))
+        if t % 3 == 0:
+            rows.append((t, 1, 500, 0 if t % 6 == 0 else 2 * t))
+    case = _flat(rows)
+    R.run_case(case, tmp_path)
+    assert all(m[2] <= 2 for m in _book_modes(tmp_path / f"book_{case.seed}.aura"))
+
+
+def test_a_table_of_a_million_prices(tmp_path):
+    """One snapshot-sized message of a million levels, then updates near the touch and far out"""
+    n = 500_000
+    rows = [(1, 0, 10**9 - 2 * i, 1 + i % 5) for i in range(n)] + [(1, 1, 10**9 + 1 + 2 * i, 3) for i in range(n)]
+    rows += [(2, 0, 10**9, 0), (2, 1, 10**9 + 1, 0), (3, 0, 10**9 - 2 * (n - 1), 0), (4, 1, 10**9 + 2 * n, 9)]
+    case = _flat(rows)
+    case.kw["block_size"] = 65536
+    R.run_case(case, tmp_path, window=False)
+    modes = _book_modes(tmp_path / f"book_{case.seed}.aura")
+    assert modes[0][2] >= 10**6 and modes[0][1] == 32
+
+
+def test_mode_2_and_mode_3_blocks_in_one_file(tmp_path):
+    """Snapshots that keep listing a slowly changing subset of the block's levels (mode 3), then updates spread
+    over many levels (mode 2), in one file"""
+    rng = np.random.default_rng(5)
+    on = rng.random((2, 30)) < 0.5
+    rows = []
+    for t in range(1, 301):
+        on ^= rng.random((2, 30)) < 0.03
+        for side in (0, 1):
+            for j in np.flatnonzero(on[side]):
+                px = 2000 - 5 * int(j) if side == 0 else 2001 + 5 * int(j)
+                rows.append((t, side, px, 1 + (t + int(j)) % 9, True))
+    for t in range(301, 801):
+        side = t % 2
+        rows.append((t, side, 2000 - int(rng.integers(0, 600)) if side == 0 else 2001 + int(rng.integers(0, 600)),
+                     int(rng.integers(0, 5)), False))
+    case = _flat(rows, snapshot=True)
+    case.kw["block_size"] = 50
+    R.run_case(case, tmp_path)
+    modes = {m[0] for m in _book_modes(tmp_path / f"book_{case.seed}.aura")}
+    assert modes == {2, 3}, modes
+
+
+def _deep_sparse_book(levels: int, updates: int, rng) -> dict:
+    """One message resting `levels` levels per side, 10 ticks apart, then one-level updates near the touch"""
+    b = 10**8 - 10 * np.arange(levels)
+    a = 10**8 + 5 + 10 * np.arange(levels)
+    t = np.r_[np.zeros(2 * levels, np.int64), np.arange(1, updates + 1)]
+    side = np.r_[np.zeros(levels, np.int8), np.ones(levels, np.int8), (np.arange(updates) % 2).astype(np.int8)]
+    near = rng.integers(0, 20, updates)
+    px = np.r_[b, a, np.where(np.arange(updates) % 2 == 0, 10**8 - 10 * near, 10**8 + 5 + 10 * near)]
+    q = np.r_[np.ones(2 * levels, np.int64), rng.integers(0, 3, updates)]
+    return {"t": t, "s": side, "p": px.astype(np.int64), "q": q}
+
+
+def test_depth_view_cost_does_not_grow_with_resting_levels(tmp_path):
+    """The guard for the depth view of a sparse deep book: 64,000 resting levels per side, 10 ticks apart, and
+    20,000 one-level updates near the touch, read at depth 64, take about the time of the same book with 4,000
+    levels (the old 256-tick window scanned every resting level per message: hundreds of times slower)."""
+    import time
+    rng = np.random.default_rng(11)
+    times = {}
+    for levels in (4_000, 64_000):
+        tab = _deep_sparse_book(levels, 20_000, rng)
+        path = tmp_path / f"deep_{levels}.aura"
+        aura.write_book(path, tab, ts="t", side="s", price="p", qty="q", snapshot=False)
+        aura.read(path, depth=64, threads=1)  # warm
+        runs = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            v = aura.read(path, depth=64, threads=1)
+            runs.append(time.perf_counter() - t0)
+        times[levels] = sorted(runs)[2]
+        assert v["bid_px"].shape[1] == 64 and not np.isnan(v["bid_px"][-1]).any()
+    ratio = times[64_000] / times[4_000]
+    assert ratio < 3.0, times
+
+
 # --------------------------------------------------------------------------------- instruction sets
 
 def _variants() -> list[str]:

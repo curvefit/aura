@@ -214,3 +214,38 @@ def open_rc(data, verify=1):
     rc = f.rc
     f.close()
     return rc
+
+
+def lane_end(b, p):
+    """The end of the integer lane at p (uv byte_len, then the payload)"""
+    n, p = uv(b, p)
+    return p + n
+
+
+def book_section(block, num_groups, n_state):
+    """The book section of a block of a book (SPEC 7.4): offsets and values of its fields.
+    -> dict(mode_at, width_at, mode, width, groups=[dict(cnt_at, cnt, first_at, lane_at, lane_end)], seeds=[(at, end)],
+            end)"""
+    p = 0
+    P, p = uv(block, p)
+    C_, p = uv(block, p)
+    for _ in range(num_groups):
+        p = lane_end(block, p)
+    out = dict(mode_at=p, mode=block[p], width_at=p + 1, width=block[p + 1], groups=[], seeds=[])
+    p += 2
+    for _ in range(num_groups):
+        g = dict(cnt_at=p)
+        g["cnt"], p = uv(block, p)
+        if g["cnt"]:
+            g["first_at"] = p
+            _, p = uv(block, p)
+            g["lane_at"] = p
+            p = lane_end(block, p)
+            g["lane_end"] = p
+        out["groups"].append(g)
+    for _ in range(n_state):
+        e = lane_end(block, p)
+        out["seeds"].append((p, e))
+        p = e
+    out["end"] = p
+    return out
