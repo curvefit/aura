@@ -30,11 +30,13 @@ use crate::util::unknown_column;
 pub struct Scanner {
     file: File,
     schema: Schema,
-    buf: *mut ffi::AuraBlockBuf,
+    scanner: *mut ffi::AuraScanner,
+    float_mask: ffi::AuraMask,
     want_mask: ffi::AuraMask,
-    cur_block: usize,
     end_block: usize,
     verify_crc: bool,
+    threads: usize,
+    done: bool,
 }
 
 unsafe impl Send for Scanner {}
@@ -206,24 +208,29 @@ impl File {
                 float_mask.set(i);
             }
         }
-        let buf = unsafe { ffi::aura_block_buf_create(&schema.raw, &float_mask) };
-        if buf.is_null() {
-            return Err(Error::from_code(ffi::AURA_ERR_NOMEM));
-        }
         let nb = self.num_blocks();
         Ok(Scanner {
             file: self,
             schema,
-            buf,
+            scanner: ptr::null_mut(),
+            float_mask,
             want_mask: ffi::AuraMask::first(nslots),
-            cur_block: 0,
             end_block: nb,
             verify_crc: true,
+            threads: 0,
+            done: false,
         })
     }
 }
 
 impl Scanner {
+    fn reset_scanner(&mut self) {
+        if !self.scanner.is_null() {
+            unsafe { ffi::aura_scanner_close(self.scanner) };
+            self.scanner = ptr::null_mut();
+        }
+    }
+
     /// Decode only these columns (plus whatever the decoder needs internally). Slices of other columns
     /// are `None`. Unknown and repeated names are errors.
     pub fn with_columns(mut self, cols: &[&str]) -> Result<Self> {
@@ -240,13 +247,23 @@ impl Scanner {
                 .ok_or_else(|| unknown_column(&self.schema, c))?;
             m.set(idx);
         }
+        self.reset_scanner();
         self.want_mask = m;
         Ok(self)
     }
 
     /// Whether block CRC32s are checked (default `true`).
     pub fn verify_crc(mut self, yes: bool) -> Self {
+        self.reset_scanner();
         self.verify_crc = yes;
+        self
+    }
+
+    /// Decoder prefetch threads: 0 (the default) chooses automatically; 1 decodes synchronously on the
+    /// caller thread; > 1 prefetches blocks in background worker threads.
+    pub fn threads(mut self, n: usize) -> Self {
+        self.reset_scanner();
+        self.threads = n;
         self
     }
 
@@ -262,34 +279,44 @@ impl Scanner {
 
     /// Decode the next block, or return `Ok(None)` after the last one.
     pub fn next_block(&mut self) -> Result<Option<ScanBlock<'_>>> {
-        if self.cur_block >= self.end_block {
+        if self.done || self.end_block == 0 {
             return Ok(None);
         }
-        let b = self.cur_block;
-        self.cur_block += 1;
-        check(unsafe {
-            ffi::aura_file_scan_block(
-                self.file.ptr,
-                b as i64,
-                &self.want_mask,
-                self.buf,
-                self.verify_crc as c_int,
-            )
-        })?;
+        if self.scanner.is_null() {
+            check(unsafe {
+                ffi::aura_scanner_open(
+                    &mut self.scanner,
+                    self.file.ptr,
+                    0,
+                    self.end_block as i64,
+                    &self.want_mask,
+                    &self.float_mask,
+                    self.threads.min(64) as i32,
+                    self.verify_crc as c_int,
+                )
+            })?;
+        }
+        let mut out_buf: *const ffi::AuraBlockBuf = ptr::null();
+        let mut out_idx: i64 = 0;
+        let rc = unsafe { ffi::aura_scanner_next(self.scanner, &mut out_buf, &mut out_idx) };
+        if rc < 0 {
+            return Err(Error::from_code(rc));
+        }
+        if rc == 0 || out_buf.is_null() {
+            self.done = true;
+            return Ok(None);
+        }
         Ok(Some(ScanBlock {
-            buf: unsafe { &*self.buf },
+            buf: unsafe { &*out_buf },
             schema: &self.schema,
             want: self.want_mask,
-            index: b,
+            index: out_idx as usize,
         }))
     }
 }
 
 impl Drop for Scanner {
     fn drop(&mut self) {
-        if !self.buf.is_null() {
-            unsafe { ffi::aura_block_buf_destroy(self.buf) };
-        }
-        self.buf = ptr::null_mut();
+        self.reset_scanner();
     }
 }

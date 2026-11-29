@@ -86,6 +86,7 @@ from ._core import (
     AURA_SF_F32,
     AURA_SF_UNSIGNED,
     AURA_TS_NONE,
+    AuraBlockBufC,
     AuraColInC,
     AuraColOutC,
     AuraMaskC,
@@ -4209,8 +4210,7 @@ def read(
         else:
             aligned_axes = (
                 int(lib.aura_file_blocks_aligned(f.ptr, b0_val, b1_val))
-                if (as_arrow and p_rows > 0 and not filtering and not where and not flat_book
-                    and hasattr(lib, "aura_file_blocks_aligned"))
+                if as_arrow and p_rows > 0 and not filtering and not where and not flat_book
                 else 0
             )
             outs, bufs, nullbufs, _ = _alloc_slot_outs(
@@ -4573,15 +4573,16 @@ def scan(
     where: Mapping[str, Any] | None = None,
     as_arrow: bool = False,
     as_float: bool = True,
+    threads: int = 0,
     verify_crc: bool = True,
 ) -> Iterator[Any]:
     """Iterate over a file one block at a time (about 65,536 rows) in bounded memory.
 
     Yields ``{name: numpy array}`` (or a ``pyarrow.RecordBatch`` with ``as_arrow=True``) per block, with
     the same dtypes ``aura.read`` returns. Arrays are fresh copies and safe to keep. ``columns``,
-    ``start``, ``end`` and ``where`` mean what they mean for :func:`read`; blocks outside the time range
-    or without matching rows are skipped. A missing file or an unknown column name is reported by this
-    call, before the first block is asked for.
+    ``start``, ``end``, ``where`` and ``threads`` mean what they mean for :func:`read`; blocks outside the
+    time range or without matching rows are skipped. A missing file or an unknown column name is reported
+    by this call, before the first block is asked for.
 
     For files written with ``write_book`` the message and level columns of a block have different lengths
     and ``_bids_count`` / ``_asks_count`` say how many levels belong to each message.
@@ -4592,6 +4593,8 @@ def scan(
         columns = [columns]  # type: ignore[list-item]
     if where is not None and not isinstance(where, Mapping):
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
+    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 0:
+        raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
     cols = list(columns) if columns is not None else None
     wdict = dict(where) if where else None
     with _File(source, verify_crc) as f:  # fail now, not at the first next()
@@ -4600,7 +4603,7 @@ def scan(
         f.bound(end, "end")
         if wdict is not None:
             _compile_scan_where(f, wide, wdict, as_float)
-    return _scan_blocks(source, cols, start, end, wdict, as_arrow, as_float, verify_crc)
+    return _scan_blocks(source, cols, start, end, wdict, as_arrow, as_float, int(threads), verify_crc)
 
 
 def _compile_scan_where(
@@ -4675,8 +4678,9 @@ def _extract_block_slot(f: _File, bc: Any, i: int, pr: int, cr: int) -> tuple[np
 
 
 def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, where: dict[str, Any] | None,
-                 as_arrow: bool, as_float: bool, verify_crc: bool) -> Iterator[Any]:
+                 as_arrow: bool, as_float: bool, threads: int, verify_crc: bool) -> Iterator[Any]:
     f = _File(source, verify_crc)
+    f.threads = threads
     try:
         wide, req, final_req, msg, lvl = _scan_request(f, columns)
         axis0_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
@@ -4692,6 +4696,8 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                          if any(d[tag] in wide_unfold_cols for d in levels)]
 
         t_lo, t_hi, b0_val, b1_val, _, _ = f.select_time(start, end)
+        if b0_val >= b1_val:
+            return
         filtering = t_lo is not None or t_hi is not None
         name_to_idx = {nm: i for i, nm in enumerate(f.names)}
         want = [name_to_idx[nm] for nm in req]
@@ -4704,10 +4710,20 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
         wmask = AuraMaskC.of(decode)
         wmask_p1 = AuraMaskC.of(phase1_slots) if phase1_slots else None
         wmask_p2 = AuraMaskC.of(other_slots) if other_slots else None
-        bbuf = f.lib.aura_block_buf_create(byref(f.sc), byref(fmask))
-        if not bbuf:
-            raise MemoryError("could not allocate a scan buffer")
+        use_ring_scanner = not phase1_slots
+        sc_ptr = c_void_p()
+        bbuf = None
+        if use_ring_scanner:
+            _check(f.lib.aura_scanner_open(
+                byref(sc_ptr), f.ptr, b0_val, b1_val, byref(wmask), byref(fmask), int(threads), int(verify_crc)
+            ), "scan failed")
+        else:
+            bbuf = f.lib.aura_block_buf_create(byref(f.sc), byref(fmask))
+            if not bbuf:
+                raise MemoryError("could not allocate a scan buffer")
         consecutive_hits = 0
+        out_bbuf = POINTER(AuraBlockBufC)()
+        out_bidx = c_int64()
         try:
             for b in range(b0_val, b1_val):
                 raw: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
@@ -4715,7 +4731,7 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                 use_two_phase = bool(phase1_slots and (other_slots or f.ngroups > 0) and consecutive_hits < 2)
 
                 if use_two_phase:
-                    assert wmask_p1 is not None
+                    assert wmask_p1 is not None and bbuf is not None
                     _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask_p1), bbuf, int(verify_crc)), "scan failed")
                     bc = bbuf.contents
                     pr, cr = int(bc.parent_rows), int(bc.child_rows)
@@ -4742,8 +4758,17 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                     if pm.all():
                         pm = None
                 else:
-                    _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask), bbuf, int(verify_crc)), "scan failed")
-                    bc = bbuf.contents
+                    if use_ring_scanner:
+                        s_rc = int(f.lib.aura_scanner_next(sc_ptr, byref(out_bbuf), byref(out_bidx)))
+                        if s_rc < 0:
+                            _check(s_rc, "scan failed")
+                        if s_rc == 0:
+                            break
+                        bc = out_bbuf.contents
+                    else:
+                        assert bbuf is not None
+                        _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask), bbuf, int(verify_crc)), "scan failed")
+                        bc = bbuf.contents
                     pr, cr = int(bc.parent_rows), int(bc.child_rows)
                     for i in decode:
                         raw[i] = _extract_block_slot(f, bc, i, pr, cr)
@@ -4833,7 +4858,10 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                 else:
                     yield out
         finally:
-            f.lib.aura_block_buf_destroy(bbuf)
+            if sc_ptr:
+                f.lib.aura_scanner_close(sc_ptr)
+            if bbuf is not None:
+                f.lib.aura_block_buf_destroy(bbuf)
     finally:
         f.close()
 

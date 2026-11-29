@@ -10888,3 +10888,227 @@ void aura_block_buf_destroy(AuraBlockBuf *b) {
     for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(b->cols[i]); free(b->nulls[i]); free(b->hi[i]); }
     free(b);
 }
+
+/* Prefetching scanner: worker threads decode the blocks ahead of the caller into a ring of block buffers.
+   The ring holds one buffer per worker, the one the caller is reading and one decoded block waiting, so no
+   worker waits for a free buffer while the caller keeps up; at most SCAN_MAX_WORKERS workers, the cap of the
+   read pool (run_pool_job). */
+enum { SCAN_MAX_WORKERS = 64, SCAN_MAX_RING = SCAN_MAX_WORKERS + 2 };
+
+struct AuraScanner {
+    const AuraFile *file;
+    int64_t         b0, b1;
+    int64_t         next_submit;
+    int64_t         next_yield;
+    int64_t         released_up_to;
+    AuraMask        want_mask;
+    AuraMask        exec_mask;
+    int             verify_crc;
+    int             ring_cap;
+    int             nworkers;
+    int             has_prev;
+    int             stop;
+    int             err;                  /* a block failed: every later call returns this */
+    AuraBlockBuf   *ring[SCAN_MAX_RING];
+    int             state[SCAN_MAX_RING]; /* 0 = free, 1 = decoding, 2 = ready */
+    int             slot_rc[SCAN_MAX_RING];
+    pthread_t       workers[SCAN_MAX_WORKERS];
+    pthread_mutex_t mu;
+    pthread_cond_t  cv_work;
+    pthread_cond_t  cv_ready;
+};
+
+static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlockBuf *buf, WorkerScratch *ws) {
+    const AuraFile *f = sc->file;
+    const AuraBlockInfo *bi = &f->blocks[block_idx];
+    int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
+    if (rc != AURA_OK) return rc;
+    const uint8_t *bptr = f->data + bi->offset;
+    if (sc->verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
+        return AURA_ERR_CRC;
+
+    AuraColOut outs[AURA_MAX_SLOTS] = {0};
+    for (uint32_t i = 0; i < f->schema.num_slots; i++) {
+        outs[i].data       = buf->cols[i];
+        outs[i].nulls      = buf->nulls[i];
+        outs[i].out_is_f64 = buf->col_is_f64[i];
+        outs[i].hi         = buf->hi[i];
+    }
+    rc = decode_block(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
+                      bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
+                      &sc->exec_mask, &sc->want_mask, outs, buf->group_counts, NULL, 0);
+    if (rc == AURA_OK) {
+        buf->parent_rows = bi->parent_rows;
+        buf->child_rows  = bi->child_rows;
+    }
+    return rc;
+}
+
+static void *scanner_worker_main(void *arg) {
+    AuraScanner *sc = (AuraScanner *)arg;
+    WorkerScratch *ws = tls_ws_take();
+    for (;;) {
+        pthread_mutex_lock(&sc->mu);
+        while (!sc->stop && !(sc->next_submit < sc->b1 && sc->next_submit < sc->released_up_to))
+            pthread_cond_wait(&sc->cv_work, &sc->mu);
+        if (sc->stop || sc->next_submit >= sc->b1) {
+            pthread_mutex_unlock(&sc->mu);
+            break;
+        }
+        int64_t b = sc->next_submit++;
+        int s = (int)((b - sc->b0) % sc->ring_cap);
+        sc->state[s] = 1;
+        pthread_mutex_unlock(&sc->mu);
+
+        int rc = ws ? scanner_decode_into(sc, b, sc->ring[s], ws) : AURA_ERR_NOMEM;
+
+        pthread_mutex_lock(&sc->mu);
+        sc->slot_rc[s] = rc;
+        sc->state[s]   = 2;
+        if (b == sc->next_yield) pthread_cond_signal(&sc->cv_ready);
+        pthread_mutex_unlock(&sc->mu);
+    }
+    if (ws) tls_ws_give(ws);
+    return NULL;
+}
+
+int aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t b1,
+                      const AuraMask *want_mask, const AuraMask *float_mask,
+                      int32_t nthreads, int verify_crc) {
+    if (!out || !f || !want_mask || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+    *out = NULL;
+    AuraScanner *sc = (AuraScanner *)calloc(1, sizeof(AuraScanner));
+    if (!sc) return AURA_ERR_NOMEM;
+
+    sc->file        = f;
+    sc->b0          = b0;
+    sc->b1          = b1;
+    sc->next_submit = b0;
+    sc->next_yield  = b0;
+    sc->want_mask   = *want_mask;
+    sc->verify_crc  = verify_crc;
+    aura_file_deps_mask(f, want_mask, &sc->exec_mask);
+
+    int64_t nblocks = b1 - b0;
+    if (nthreads <= 0) { /* as the parallel reads choose: one per CPU */
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        nthreads = ncpu > 0 ? (int32_t)ncpu : 4;
+    }
+
+    if (nblocks <= 1 || nthreads == 1) {
+        sc->ring_cap = 1;
+        sc->nworkers = 0;
+        sc->ring[0] = aura_block_buf_create(&f->schema, float_mask);
+        if (!sc->ring[0]) { free(sc); return AURA_ERR_NOMEM; }
+        *out = sc;
+        return AURA_OK;
+    }
+
+    int nw = nthreads < SCAN_MAX_WORKERS ? (int)nthreads : SCAN_MAX_WORKERS;
+    if ((int64_t)nw > nblocks) nw = (int)nblocks;
+    int rcap = nw + 2;
+    if ((int64_t)rcap > nblocks) rcap = (int)nblocks;
+
+    sc->ring_cap       = rcap;
+    sc->released_up_to = b0 + rcap;
+    pthread_mutex_init(&sc->mu, NULL);
+    pthread_cond_init(&sc->cv_work, NULL);
+    pthread_cond_init(&sc->cv_ready, NULL);
+
+    for (int i = 0; i < rcap; i++) {
+        sc->ring[i] = aura_block_buf_create(&f->schema, float_mask);
+        if (!sc->ring[i]) {
+            for (int j = 0; j < i; j++) aura_block_buf_destroy(sc->ring[j]);
+            pthread_mutex_destroy(&sc->mu);
+            pthread_cond_destroy(&sc->cv_work);
+            pthread_cond_destroy(&sc->cv_ready);
+            free(sc);
+            return AURA_ERR_NOMEM;
+        }
+    }
+
+    int started = 0;
+    for (int i = 0; i < nw; i++) {
+        if (pthread_create(&sc->workers[started], NULL, scanner_worker_main, sc) == 0)
+            started++;
+    }
+    if (started == 0) {
+        for (int j = 1; j < rcap; j++) { aura_block_buf_destroy(sc->ring[j]); sc->ring[j] = NULL; }
+        sc->ring_cap = 1;
+        pthread_mutex_destroy(&sc->mu);
+        pthread_cond_destroy(&sc->cv_work);
+        pthread_cond_destroy(&sc->cv_ready);
+    } else {
+        sc->nworkers = started;
+    }
+    *out = sc;
+    return AURA_OK;
+}
+
+int aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx) {
+    if (!sc || !out_buf) return AURA_ERR_ARGS;
+    *out_buf = NULL;
+    if (sc->err) return sc->err;
+    if (sc->nworkers == 0) {
+        if (sc->next_yield >= sc->b1) { *out_buf = NULL; return 0; }
+        int64_t b = sc->next_yield++;
+        WorkerScratch *ws = tls_ws_take();
+        if (!ws) return AURA_ERR_NOMEM;
+        int rc = scanner_decode_into(sc, b, sc->ring[0], ws);
+        tls_ws_give(ws);
+        if (rc != AURA_OK) return sc->err = rc;
+        *out_buf = sc->ring[0];
+        if (out_block_idx) *out_block_idx = b;
+        return 1;
+    }
+
+    pthread_mutex_lock(&sc->mu);
+    if (sc->has_prev) {
+        int prev_s = (int)((sc->next_yield - 1 - sc->b0) % sc->ring_cap);
+        sc->state[prev_s] = 0;
+        sc->released_up_to++;
+        sc->has_prev = 0;
+        pthread_cond_signal(&sc->cv_work);
+    }
+    if (sc->next_yield >= sc->b1) {
+        pthread_mutex_unlock(&sc->mu);
+        *out_buf = NULL;
+        return 0;
+    }
+    int s = (int)((sc->next_yield - sc->b0) % sc->ring_cap);
+    while (sc->state[s] != 2)
+        pthread_cond_wait(&sc->cv_ready, &sc->mu);
+    int rc = sc->slot_rc[s];
+    int64_t b = sc->next_yield++;
+    if (rc != AURA_OK) {
+        sc->stop = 1;
+        sc->err = rc;
+        pthread_cond_broadcast(&sc->cv_work);
+        pthread_mutex_unlock(&sc->mu);
+        return rc;
+    }
+    sc->has_prev = 1;
+    pthread_mutex_unlock(&sc->mu);
+
+    *out_buf = sc->ring[s];
+    if (out_block_idx) *out_block_idx = b;
+    return 1;
+}
+
+void aura_scanner_close(AuraScanner *sc) {
+    if (!sc) return;
+    if (sc->nworkers > 0) {
+        pthread_mutex_lock(&sc->mu);
+        sc->stop = 1;
+        pthread_cond_broadcast(&sc->cv_work);
+        pthread_mutex_unlock(&sc->mu);
+        for (int i = 0; i < sc->nworkers; i++)
+            pthread_join(sc->workers[i], NULL);
+        pthread_mutex_destroy(&sc->mu);
+        pthread_cond_destroy(&sc->cv_work);
+        pthread_cond_destroy(&sc->cv_ready);
+    }
+    for (int i = 0; i < sc->ring_cap; i++)
+        aura_block_buf_destroy(sc->ring[i]);
+    free(sc);
+}

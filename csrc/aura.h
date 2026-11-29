@@ -213,8 +213,9 @@ typedef struct {
     uint64_t w[AURA_MASK_WORDS];
 } AuraMask;
 
-typedef struct AuraWriter AuraWriter;
-typedef struct AuraFile   AuraFile;
+typedef struct AuraWriter  AuraWriter;
+typedef struct AuraFile    AuraFile;
+typedef struct AuraScanner AuraScanner;
 
 /* Reusable L2-resident block buffer for zero-allocation aura_scan_block() */
 typedef struct AuraBlockBuf {
@@ -452,11 +453,21 @@ int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMas
                         const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
                         uint8_t **const *out_absent, int32_t nthreads, int verify_crc);
 
-/* Zero-allocation L2-resident block scan */
+/* Zero-allocation L2-resident block scan & multi-core prefetching ring scanner */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);
 void          aura_block_buf_destroy(AuraBlockBuf *b);
 int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *want_mask,
                                    AuraBlockBuf *buf, int verify_crc);
+
+/* Prefetching scan of blocks [b0, b1): nthreads worker threads (0: one per CPU, 1: decode on the caller's
+   thread at each next) decode the blocks ahead into a ring of nthreads + 2 block buffers (float_mask as for
+   aura_block_buf_create). aura_scanner_next returns 1 with the next block in order (valid until the next call
+   or close), 0 after the last one, or an error code; after an error every later call returns it. */
+int  aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t b1,
+                       const AuraMask *want_mask, const AuraMask *float_mask,
+                       int32_t nthreads, int verify_crc);
+int  aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx);
+void aura_scanner_close(AuraScanner *sc);
 
 /* Utility: CRC32 (zlib-compatible, PCLMUL accelerated) & error string */
 uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);

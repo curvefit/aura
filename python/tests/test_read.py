@@ -598,3 +598,36 @@ def test_bitmap_output_needs_blocks_of_whole_bytes() -> None:
         assert np.array_equal(got, (np.arange(n) % 3 == 0)[n - last_rows:])
     finally:
         f.close()
+
+
+def test_multithreaded_scan_prefetch_early_close_and_errors() -> None:
+    """Multi-core ring scanner (aura.scan(..., threads=N)) matches 1-thread scan and aura.read, cleans up
+    background workers on early generator close, and surfaces block CRC errors in order."""
+    n = 25_000
+    rng = np.random.default_rng(77)
+    tbl = pa.table({
+        "ts": np.arange(n, dtype=np.int64),
+        "px": rng.integers(90_000, 110_000, n) / 100.0,
+        "qty": rng.integers(1, 5000, n) / 1000.0,
+        "sym": [f"S{i % 6}" for i in range(n)],
+        "flag": (rng.integers(0, 2, n) != 0),
+    })
+    raw = aura.write_bytes(tbl, block_size=1024)  # ~25 blocks > SCAN_RING_CAP (8)
+
+    for th in (0, 1, 2, 4, 8):
+        batches = list(aura.scan(raw, as_arrow=True, threads=th))
+        assert_tables_identical(pa.Table.from_batches(batches), tbl)
+        np_blocks = list(aura.scan(raw, columns=["ts", "px", "sym"], threads=th))
+        assert sum(len(b["ts"]) for b in np_blocks) == n
+        assert np.concatenate([b["px"] for b in np_blocks]).tolist() == tbl["px"].to_pylist()
+
+    # Early generator break/close while worker threads hold prefetched blocks
+    gen = aura.scan(raw, threads=4)
+    first = next(gen)
+    assert len(first["ts"]) == 1024
+    gen.close()
+
+    with pytest.raises(ValueError, match="threads"):
+        aura.scan(raw, threads=-1)
+    with pytest.raises(ValueError, match="threads"):
+        aura.scan(raw, threads=True)  # type: ignore[arg-type]

@@ -51,6 +51,11 @@ Reported by @lainlarp in #13 to #28.
   the core (`AURA_OUT_BITMAP_VALS`, `AURA_OUT_BITMAP_NULLS`, allowed when the blocks hold whole bytes of
   rows: `aura_file_blocks_aligned`) and builds each Arrow dictionary once per open file. Flip-coded boolean
   columns are decoded straight into the caller's buffer (bytes or bitmap) without an `int64` copy.
+- Prefetching block scanner (`aura_scanner_open` / `next` / `close`): worker threads decode the next blocks
+  into a ring of `threads + 2` block buffers while the caller works through the current one.
+  `aura.scan(..., threads=)` and `Scanner::threads` (0, the default: one thread per CPU; 1: decode on the
+  calling thread) use it, and `aura bench` times the block scan with the given threads. An error stays: every
+  later `next` returns it.
 
 ### Benchmarks
 

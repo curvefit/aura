@@ -179,3 +179,96 @@ fn group_counts_and_bad_projections() {
         .unwrap();
     assert!(e.to_string().contains("unknown column 'x'"), "{e}");
 }
+
+#[test]
+fn multithreaded_ring_scanner_wraparound_early_drop_and_crc_error() {
+    let n = 4000usize;
+    let schema = Schema::new([
+        Col::timestamp("ts"),
+        Col::int("v").nullable(),
+        Col::price("px", 2),
+        Col::flag("flag"),
+    ])
+    .unwrap()
+    .with_block_size(160); // 25 blocks > SCAN_RING_CAP (8), exercising ring wrap-around & backpressure
+    let nulls: Vec<u8> = (0..n).map(|i| (i % 7 == 3) as u8).collect();
+    let b = Batch::new(vec![
+        ("ts", Column::Int64((0..n as i64).collect())),
+        (
+            "v",
+            Column::Int64((0..n as i64).map(|i| i * 13 - 99).collect()),
+        ),
+        (
+            "px",
+            Column::Fixed64 {
+                values: (0..n as i64).map(|i| 10_000 + (i % 29) - 14).collect(),
+                scale: 2,
+            },
+        ),
+        (
+            "flag",
+            Column::Bool((0..n).map(|i| (i * 5) % 3 == 0).collect()),
+        ),
+    ])
+    .unwrap()
+    .with_nulls("v", nulls.clone())
+    .unwrap();
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&b).unwrap();
+    let raw = w.finish_into_vec().unwrap();
+
+    for threads in [1usize, 2, 4, 8, 64] {
+        let f = File::from_bytes(raw.clone()).unwrap();
+        let mut sc = f.into_scanner().unwrap().threads(threads);
+        let mut seen_blocks = 0usize;
+        let mut seen_rows = 0usize;
+        while let Some(blk) = sc.next_block().unwrap() {
+            assert_eq!(blk.block_index(), seen_blocks);
+            let m = blk.parent_rows();
+            let ts = blk.i64_slice(0).unwrap();
+            let v = blk.i64_slice(1).unwrap();
+            let vn = blk.nulls(1).unwrap();
+            let px = blk.i64_slice(2).unwrap();
+            let fl = blk.u8_slice(3).unwrap();
+            for k in 0..m {
+                let r = seen_rows + k;
+                assert_eq!(ts[k], r as i64);
+                assert_eq!(vn[k], nulls[r]);
+                if vn[k] == 0 {
+                    assert_eq!(v[k], r as i64 * 13 - 99);
+                }
+                assert_eq!(px[k], 10_000 + (r as i64 % 29) - 14);
+                assert_eq!(fl[k], ((r * 5) % 3 == 0) as u8);
+            }
+            seen_rows += m;
+            seen_blocks += 1;
+        }
+        assert_eq!(seen_blocks, 25);
+        assert_eq!(seen_rows, n);
+    }
+
+    // Early drop while background workers have prefetched blocks queued in the ring
+    {
+        let f = File::from_bytes(raw.clone()).unwrap();
+        let mut sc = f.into_scanner().unwrap().threads(4);
+        assert!(sc.next_block().unwrap().is_some());
+        assert!(sc.next_block().unwrap().is_some());
+    }
+
+    // Corrupt block 11 surfaces cleanly at block 11 under multi-threaded prefetch
+    let mut bad = raw;
+    let bi = File::from_bytes(bad.clone())
+        .unwrap()
+        .block_info(11)
+        .unwrap();
+    bad[(bi.offset + bi.len / 2) as usize] ^= 0x55;
+    let f = File::from_bytes(bad).unwrap();
+    let mut sc = f.into_scanner().unwrap().threads(4).verify_crc(true);
+    for expected in 0..11 {
+        let blk = sc.next_block().unwrap().unwrap();
+        assert_eq!(blk.block_index(), expected);
+    }
+    assert!(sc.next_block().is_err());
+    // the error stays: a later call reports it again instead of waiting for a worker that has stopped
+    assert!(sc.next_block().is_err());
+}

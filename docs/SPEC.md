@@ -1317,3 +1317,9 @@ validity bitmap (`1` = valid) whose unused bits in the last byte are `1`. A bitm
 so it is allowed only when every block of the range but the last holds a multiple of 8 rows on the slot's
 axis (`aura_file_blocks_aligned`); otherwise the read fails with `AURA_ERR_ARGS`, as does
 `aura_file_read_flat` with any bitmap flag.
+
+### 11.2 Block scanner
+
+`aura_scanner_open` decodes blocks `[b0, b1)` ahead of the caller on worker threads, into a ring of one
+block buffer per worker plus two; `aura_scanner_next` hands them out in block order (each valid until the
+next call), returns 0 after the last block, and after an error returns that error on every later call.

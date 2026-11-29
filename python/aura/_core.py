@@ -370,9 +370,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_select_blocks_by.restype = c_int
     lib.aura_file_block_time_range.argtypes = [c_void_p, c_int, c_int64, POINTER(c_int64), POINTER(c_int64)]
     lib.aura_file_block_time_range.restype = c_int
-    if hasattr(lib, "aura_file_blocks_aligned"):
-        lib.aura_file_blocks_aligned.argtypes = [c_void_p, c_int64, c_int64]
-        lib.aura_file_blocks_aligned.restype = c_int
+    lib.aura_file_blocks_aligned.argtypes = [c_void_p, c_int64, c_int64]
+    lib.aura_file_blocks_aligned.restype = c_int
 
     lib.aura_file_read_blocks.argtypes = [
         c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
@@ -415,6 +414,14 @@ def load_lib() -> ctypes.CDLL:
         c_void_p, c_int64, POINTER(AuraMaskC), POINTER(AuraBlockBufC), c_int,
     ]
     lib.aura_file_scan_block.restype = c_int
+    lib.aura_scanner_open.argtypes = [
+        POINTER(c_void_p), c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(AuraMaskC), c_int32, c_int,
+    ]
+    lib.aura_scanner_open.restype = c_int
+    lib.aura_scanner_next.argtypes = [c_void_p, POINTER(POINTER(AuraBlockBufC)), POINTER(c_int64)]
+    lib.aura_scanner_next.restype = c_int
+    lib.aura_scanner_close.argtypes = [c_void_p]
+    lib.aura_scanner_close.restype = None
 
     lib.aura_f64_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
     lib.aura_f64_decimal_scale.restype = c_uint8

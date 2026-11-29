@@ -183,6 +183,7 @@ impl AuraMask {
 
 pub enum AuraWriter {}
 pub enum AuraFile {}
+pub enum AuraScanner {}
 
 extern "C" {
     pub fn aura_schema_init(s: *mut AuraSchema);
@@ -364,6 +365,22 @@ extern "C" {
         buf: *mut AuraBlockBuf,
         verify_crc: c_int,
     ) -> c_int;
+    pub fn aura_scanner_open(
+        out: *mut *mut AuraScanner,
+        f: *const AuraFile,
+        b0: i64,
+        b1: i64,
+        want_mask: *const AuraMask,
+        float_mask: *const AuraMask,
+        nthreads: i32,
+        verify_crc: c_int,
+    ) -> c_int;
+    pub fn aura_scanner_next(
+        sc: *mut AuraScanner,
+        out_buf: *mut *const AuraBlockBuf,
+        out_block_idx: *mut i64,
+    ) -> c_int;
+    pub fn aura_scanner_close(sc: *mut AuraScanner);
 
     pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
     pub fn aura_f32_decimal_scale(x: *const f32, nulls: *const u8, n: i64) -> u8;
