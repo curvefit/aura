@@ -1070,26 +1070,26 @@ static int check_narrow_out(const AuraSchema *s, const AuraMask *want_mask, cons
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         if (sl->phys_kind != AURA_KIND_INT64 || !mask_has(want_mask, i)) continue;
-        int64_t lo, hi;
+        /* every narrow range is 2^bits values from lo: v fits when (v - lo) >> bits is 0, a branch-free OR
+           over the rows that the compiler vectorizes */
+        int64_t lo;
+        int bits;
         switch (sl->logical.type) {
-        case AURA_T_INT8:  lo = INT8_MIN;  hi = INT8_MAX;  break;
-        case AURA_T_INT16: lo = INT16_MIN; hi = INT16_MAX; break;
-        case AURA_T_INT32: case AURA_T_DATE32: case AURA_T_TIME32: lo = INT32_MIN; hi = INT32_MAX; break;
-        case AURA_T_UINT8: lo = 0; hi = UINT8_MAX; break;
-        case AURA_T_UINT16: case AURA_T_FLOAT16: lo = 0; hi = UINT16_MAX; break;
-        case AURA_T_UINT32: lo = 0; hi = UINT32_MAX; break;
+        case AURA_T_INT8:  lo = INT8_MIN;  bits = 8;  break;
+        case AURA_T_INT16: lo = INT16_MIN; bits = 16; break;
+        case AURA_T_INT32: case AURA_T_DATE32: case AURA_T_TIME32: lo = INT32_MIN; bits = 32; break;
+        case AURA_T_UINT8: lo = 0; bits = 8; break;
+        case AURA_T_UINT16: case AURA_T_FLOAT16: lo = 0; bits = 16; break;
+        case AURA_T_UINT32: lo = 0; bits = 32; break;
         default: continue;
         }
         const AuraColOut *o = &out_cols[i];
         if (!o->data || (o->out_is_f64 & (OUT_F64_BITS | AURA_OUT_BITMAP_VALS))) continue;
         int64_t n = sl->axis ? n_child : n_parent;
         const int64_t *v = (const int64_t *)o->data + (sl->axis ? c_row0 : p_row0);
-        int64_t mn = 0, mx = 0;
-        for (int64_t r = 0; r < n; r++) {
-            mn = v[r] < mn ? v[r] : mn;
-            mx = v[r] > mx ? v[r] : mx;
-        }
-        if (mn < lo || mx > hi) return AURA_ERR_CORRUPT;
+        uint64_t acc = 0;
+        for (int64_t r = 0; r < n; r++) acc |= ((uint64_t)v[r] - (uint64_t)lo) >> bits;
+        if (acc) return AURA_ERR_CORRUPT;
     }
     return AURA_OK;
 }
