@@ -219,7 +219,8 @@ def _cache_dir() -> Path:
 
 
 def _build_from_source(csrc: Path) -> Path:
-    """Compile csrc/aura.c (the unity file of csrc/core/) for this machine into the cache (once per source, CPU and flags) and return its path.
+    """Compile csrc/aura.c (the unity file of csrc/core/) for this machine into the cache (once per source, CPU
+    and flags) and return its path.
 
     No instruction-set flags: the library holds every variant of its CPU family and picks one when it is
     loaded (AURA_ISA forces one). CC and CFLAGS are honoured."""

@@ -1,7 +1,7 @@
 //! **Aura** is a columnar file format for sequential event data such as trades, quotes, candles and L2
 //! order books. Each column is predicted from earlier rows and earlier columns (a causal predictor
 //! graph) and only the residuals are entropy coded; order-book quantities are predicted from a seeded
-//! book state. This crate wraps the C core (`csrc/aura.c`) and adds a command-line tool, `aura`.
+//! book state. This crate wraps the C core (`csrc/`) and adds a command-line tool, `aura`.
 //!
 //! # Quick start
 //!

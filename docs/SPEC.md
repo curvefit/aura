@@ -1,9 +1,9 @@
 # Aura File Format Specification (format version 3)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/aura.c` (`AURA_VERSION 3` in `csrc/aura.h`). It is meant to be precise enough to write an
-independent reader. Names in `code` are the constant and function names used in `csrc/aura.c`, so each
-statement can be checked against the source.
+in `csrc/` (`AURA_VERSION 3` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+be precise enough to write an independent reader. Names in `code` are the constant and function names used in
+the C core, so each statement can be checked against the source.
 
 Sections 1 to 8 and 10 define the core format. Section 9 describes metadata conventions that the Python
 binding writes on top of it; the core neither reads nor checks them.
@@ -1329,7 +1329,7 @@ order and contiguity of blocks, or `parent_rows >= 1`. Other readers should not 
 
 ## 11. Reference reader outputs (not stored in the file)
 
-How `csrc/aura.c` hands decoded values to a caller. None of this changes the bytes of a file.
+How the C core hands decoded values to a caller. None of this changes the bytes of a file.
 
 ### 11.1 Output buffers
 
