@@ -1045,10 +1045,12 @@ fail:
 #ifndef AURA_VARIANT
 #if defined(AURA_X86)
 /* decode_block compiled for AVX2 by the second pass of csrc/aura.c */
-AURA_TGT_AVX2_PASS static int decode_block_avx2_pass(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws, const uint8_t *buf,
-                             int64_t len, int64_t exp_parent, int64_t exp_child, int64_t child_before,
-                             int64_t p_row0, int64_t c_row0, const AuraMask *exec_mask, const AuraMask *want_mask,
-                             AuraColOut *out_cols, int64_t **out_group_counts, const DepthSink *dsink, int use_nt);
+AURA_TGT_AVX2_PASS static int decode_block_avx2_pass(const AuraSchema *s, const int64_t *str_counts,
+                                                     WorkerScratch *ws, const uint8_t *buf, int64_t len,
+                                                     int64_t exp_parent, int64_t exp_child, int64_t child_before,
+                                                     int64_t p_row0, int64_t c_row0, const AuraMask *exec_mask,
+                                                     const AuraMask *want_mask, AuraColOut *out_cols,
+                                                     int64_t **out_group_counts, const DepthSink *dsink, int use_nt);
 #endif
 /* decode_block of the instruction-set variant in use (AURA_ISA=scalar: the baseline pass) */
 static int decode_block_isa(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws, const uint8_t *buf,
@@ -1056,8 +1058,11 @@ static int decode_block_isa(const AuraSchema *s, const int64_t *str_counts, Work
                             int64_t p_row0, int64_t c_row0, const AuraMask *exec_mask, const AuraMask *want_mask,
                             AuraColOut *out_cols, int64_t **out_group_counts, const DepthSink *dsink, int use_nt) {
 #if defined(AURA_X86)
-    if (isa() >= ISA_AVX2) return decode_block_avx2_pass(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+    if (isa() >= ISA_AVX2)
+        return decode_block_avx2_pass(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0,
+                                      c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
 #endif
-    return decode_block(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+    return decode_block(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0,
+                        exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
 }
 #endif
