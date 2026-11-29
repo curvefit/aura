@@ -1,0 +1,2 @@
+# Benchmark harness and its results are not part of the format: keep them out of the language statistics.
+bench/** linguist-vendored
