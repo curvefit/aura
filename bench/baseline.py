@@ -461,33 +461,105 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
 # Timing
 
 
-def clock_reads(reads: dict, reps: int, wall_main: bool) -> dict:
-    """Interleaved, rotating order; warm-up first. Keeps CPU and wall seconds of every run."""
-    names = list(reads)
+READ_LIMIT_S = 900  # no single timed read may block the run: it is killed after this long
+
+
+def _child_clock(reads: dict, names: list, reps: int, wall_main: bool, post, wfd: int) -> None:
+    """Body of the forked child: the interleaved timing loop, one progress message per read."""
+    def send(msg: str) -> None:
+        os.write(wfd, (msg + "\n").encode())
+
     out: dict = {}
-    dead = []
-    for n in names:
+    live = []
+    for n in names:  # warm-up
+        send(f"S {n}")
         try:
-            reads[n]()
+            x = reads[n]()
+            out[n] = {"post": post(x)} if post and not isinstance(x, BaseException) else {}
+            del x
+            live.append(n)
         except Exception as e:  # noqa: BLE001
             out[n] = {"error": f"{type(e).__name__}: {e}"}
-            dead.append(n)
-    names = [n for n in names if n not in dead]
-    cpu = {n: [] for n in names}
-    wall = {n: [] for n in names}
+        send("E")
+    cpu = {n: [] for n in live}
+    wall = {n: [] for n in live}
     for r in range(reps):
-        for n in names[r % max(1, len(names)):] + names[: r % max(1, len(names))]:
+        for n in live[r % max(1, len(live)):] + live[: r % max(1, len(live))]:
             gc.collect()
+            send(f"S {n}")
             c0, t0 = time.process_time(), time.perf_counter()
             x = reads[n]()
             wall[n].append(time.perf_counter() - t0)
             cpu[n].append(time.process_time() - c0)
+            send("E")
             del x
-    for n in names:
-        out[n] = {"median_s": statistics.median(wall[n] if wall_main else cpu[n]),
-                  "clock": "wall" if wall_main else "cpu", "cpu_median_s": statistics.median(cpu[n]),
-                  "wall_median_s": statistics.median(wall[n]), "cpu_s": cpu[n], "wall_s": wall[n]}
-    return out
+    for n in live:
+        out[n].update({"median_s": statistics.median(wall[n] if wall_main else cpu[n]),
+                       "clock": "wall" if wall_main else "cpu", "cpu_median_s": statistics.median(cpu[n]),
+                       "wall_median_s": statistics.median(wall[n]), "cpu_s": cpu[n], "wall_s": wall[n]})
+    send("R " + json.dumps(out))
+
+
+def _run_child(reads: dict, names: list, reps: int, wall_main: bool, post, limit: float):
+    """Run the timing loop in a forked child. Returns (result, None) or (None, name of the read that
+    did not finish within `limit` seconds; the child is killed)."""
+    import select
+    rfd, wfd = os.pipe()
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:  # child
+        code = 0
+        try:
+            os.close(rfd)
+            _child_clock(reads, names, reps, wall_main, post, wfd)
+        except BaseException:  # noqa: BLE001
+            traceback.print_exc()
+            code = 1
+        os._exit(code)
+    os.close(wfd)
+    buf, current, result = b"", None, None
+    while result is None:
+        ready, _, _ = select.select([rfd], [], [], limit)
+        if not ready:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            os.close(rfd)
+            return None, current
+        chunk = os.read(rfd, 1 << 20)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            msg = line.decode()
+            if msg.startswith("S "):
+                current = msg[2:]
+            elif msg == "E":
+                current = None
+            elif msg.startswith("R "):
+                result = json.loads(msg[2:])
+    os.close(rfd)
+    os.waitpid(pid, 0)
+    if result is None:
+        raise RuntimeError(f"timing child exited without a result (last read: {current})")
+    return result, None
+
+
+def clock_reads(reads: dict, reps: int, wall_main: bool, post=None, limit: float = READ_LIMIT_S) -> dict:
+    """Interleaved, rotating order; warm-up first. Keeps CPU and wall seconds of every run. The loop runs in
+    a child process; a read that takes longer than `limit` seconds is killed and recorded as an error and
+    the other formats are timed again without it."""
+    dead: dict = {}
+    names = list(reads)
+    while names:
+        res, bad = _run_child(reads, names, reps, wall_main, post, limit)
+        if bad is None:
+            res.update(dead)
+            return res
+        dead[bad] = {"error": f"did not finish in {int(limit)} s"}
+        print(f"      TIMEOUT: {bad} did not finish in {int(limit)} s, killed; continuing without it", flush=True)
+        names = [n for n in names if n != bad]
+    return dead
 
 
 def window_rows_tparquet(path: str, ts: str, lo: int, hi: int) -> pa.Table:
@@ -601,16 +673,14 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
         rep: dict = {}
         for name, depth in (("top_of_book", 1), ("full_depth", k)):
             reads = {name: (lambda depth=depth: aura.read(ap, depth=depth, threads=athr))}
-            rep[name] = clock_reads(reads, reps, mt)[name]
+            rep[name] = clock_reads(reads, reps, mt, post=lambda x: len(next(iter(x.values()))))[name]
             rep[name]["depth"] = depth
-            try:
-                msgs = len(next(iter(aura.read(ap, depth=depth, threads=athr).values())))
-            except Exception:  # noqa: BLE001
-                msgs = None
-            rep[name]["messages"] = msgs
+            rep[name]["messages"] = rep[name].pop("post", None)
             if "median_s" in rep[name]:
                 rep[name]["rows_per_s"] = res["rows"] / rep[name]["median_s"]
                 print(f"      replay depth={depth}: {rep[name]['median_s'] * 1e3:.1f} ms, {rep[name]['rows_per_s'] / 1e6:.1f} M rows/s", flush=True)
+            else:
+                print(f"      replay depth={depth}: {rep[name].get('error')}", flush=True)
         out["replay"] = rep
     out["loadavg_after"] = os.getloadavg()
     return out
