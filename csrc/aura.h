@@ -292,7 +292,8 @@ typedef struct AuraBlockBuf {
 
 /* Schema helpers */
 void aura_schema_init(AuraSchema *s);
-/* Adds a column with the plain logical type of its kind (INT64, FLOAT64, BOOL, FIXED_BINARY(16), STRING) at
+/* Adds a column with the plain logical type of its kind (INT64, or DECIMAL(8 bytes, 18) at a scale above 0; FLOAT64,
+   BOOL, FIXED_BINARY(16), STRING) at
    position num_columns; set AuraColumn.logical (and .position) afterwards for another type. */
 int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
                           uint8_t scale, uint8_t column_flags, uint8_t pred_op,

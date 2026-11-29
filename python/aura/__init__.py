@@ -169,7 +169,7 @@ def _check(rc: int, what: str = "") -> None:
 # Writing: typed columns to the core
 # ======================================================================================================
 
-_ERR_CLASS = {-10: "type", -8: "type", -1: "type"}
+_ERR_CLASS = {-10: "type", -8: "type"}
 
 
 def _core_error(rc: int, what: str = "") -> Exception:
@@ -183,7 +183,7 @@ def _core_error(rc: int, what: str = "") -> Exception:
         return OSError(msg)
     if rc == -2:
         return MemoryError(msg)
-    if rc == -7:
+    if rc in (-1, -7):
         return ValueError(msg)
     if rc in _ERR_CLASS:
         return AuraTypeError(msg)
@@ -221,7 +221,7 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
         keep.append(nb)
         a.validity = nb.ctypes.data
         a.flags |= 0x02  # AURA_IN_NULL_BYTES
-    if t == T.T_NULL or (T.base_type(col.logical) == "null" and n):
+    if t == T.T_NULL or T.base_type(col.logical) == "null":
         # an all-null batch (or column): every row null, the values zero
         nb = np.ones(n, np.uint8)
         keep.append(nb)
@@ -354,7 +354,7 @@ class Writer:
                 raise ValueError(f"invalid metadata key {k!r}: keys are non-empty strings not starting with 'aura:'")
             self._meta.append((k.encode("utf-8"), v.encode("utf-8") if isinstance(v, str) else bytes(v)))
         self._ts = ts
-        self._block_size = int(block_size)
+        self._block_size = _check_block_size(block_size)
         self._profile = _profile_code(profile)
         self._ptr = c_void_p()
         self._names: list[str] | None = None

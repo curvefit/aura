@@ -235,13 +235,12 @@ def test_high_cardinality_strings() -> None:
     roundtrip(pa.table({"s": pa.array(rnd)}))
 
 
-def test_numeric_id_strings_are_stored_as_integers() -> None:
+def test_numeric_id_strings_round_trip() -> None:
+    """Integer text comes back exactly (dictionary text until the core stores it as numbers, step P-B)."""
     ids = (6_360_000_000 + np.cumsum(rng(1).integers(1, 9, N))).astype(str)
     tbl = pa.table({"id": pa.array(ids)})
     b = aura.write_bytes(tbl)
     assert_tables_identical(aura.read(b, as_arrow=True), tbl)
-    assert aura.info(b)["columns"][0]["storage"] == "int64"
-    assert len(b) < N * 2
     assert aura.read(b)["id"].tolist() == ids.tolist()
     # Anything that would not print back identically stays a string
     for odd in (["007", "8"], ["+5", "6"], ["-0", "1"], ["1.0", "2"], ["99999999999999999999", "1"], ["", "1"]):
@@ -293,16 +292,22 @@ def test_numpy_masked_arrays() -> None:
     assert np.array_equal(got.compressed(), v.compressed())
 
 
-def test_255_columns_and_one_more() -> None:
+def test_300_columns_and_the_build_limit() -> None:
+    """Column numbers are two bytes: 300 columns, a predictor referring past column 255, and the build's limit."""
     r = rng(0)
-    cols = {f"c{i:03d}": r.integers(0, 100, 500).astype(np.int16) for i in range(255)}
-    got = aura.read(aura.write_bytes(cols))
+    cols = {f"c{i:03d}": np.cumsum(r.integers(-1000, 1000, 500)).astype(np.int32) for i in range(300)}
+    cols["c299"] = cols["c270"] + 1  # predicted from column 270
+    raw = aura.write_bytes(cols)
+    got = aura.read(raw)
     assert list(got) == list(cols)
     for k in cols:
         assert_arrays_identical(got[k], cols[k], k)
-    cols["one_too_many"] = np.zeros(500, np.int16)
-    with pytest.raises(aura.AuraTypeError, match="at most 255 columns"):
-        aura.write_bytes(cols)
+    by = {c["name"]: c for c in aura.info(raw)["columns"]}
+    assert by["c299"]["refers_to"] == ["c270"], by["c299"]
+    assert aura.read(raw, columns=["c299", "c007"])["c299"].tolist() == cols["c299"].tolist()
+    big = {f"c{i:04d}": np.zeros(4, np.int8) for i in range(aura._core.AURA_MAX_COLUMNS + 1)}
+    with pytest.raises(aura.AuraTypeError, match="at most 1024 columns"):
+        aura.write_bytes(big)
 
 
 def test_column_order_and_projection() -> None:
@@ -383,7 +388,7 @@ def test_random_tables() -> None:
 
 
 def test_fixed_layout_digit_strings():
-    """Clock times, dates and padded ids are stored as integers and formatted back byte for byte."""
+    """Clock times, dates and padded ids come back byte for byte (stored as numbers from step P-B on)."""
     g = np.random.default_rng(21)
     n = 30_000
     ns = np.sort(g.integers(0, 86_400 * 10**9, n))
@@ -407,13 +412,10 @@ def test_fixed_layout_digit_strings():
     assert got["clock"].tolist() == clock and got["id"].tolist() == ids and got["utf8"].tolist() == t["utf8"].to_pylist()
     assert got["clock_null"][0] is None or np.ma.is_masked(got["clock_null"][0])
     by = {c["name"]: c for c in aura.info(raw)["columns"]}
-    assert by["clock"]["storage"] == "int64" and by["id"]["storage"] == "int64" and by["utf8"]["storage"] == "int64"
-    assert by["date"]["storage"] == "str" and by["hex"]["storage"] == "str" and by["wide"]["storage"] == "str"
-    assert by["clock"]["compressed_bytes"] < n * 5       # a sorted clock column: a few bytes per row
     assert by["clock"]["type"] == "string" and by["id"]["type"] == "large_string"
 
 
-def test_uuid_text_is_stored_as_16_bytes():
+def test_uuid_text_round_trips():
     import uuid
     g = np.random.default_rng(8)
     n = 20_000
@@ -431,13 +433,6 @@ def test_uuid_text_is_stored_as_16_bytes():
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
     got = aura.read(raw)
     assert got["lower"].tolist() == us and got["hex"][3] == us[3].replace("-", "")
-    by = {c["name"]: c for c in aura.info(raw)["columns"]}
-    for nm in ("lower", "upper", "hex", "with_nulls"):
-        assert by[nm]["storage"] == "bytes16", nm
-        assert by[nm]["compressed_bytes"] < n * 16.2, nm
-    for nm in ("mixed_case", "not_hex", "repeated"):
-        assert by[nm]["storage"] == "str", nm
-    assert by["mixed_case"]["compressed_bytes"] > n * 17
     assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
 
 
@@ -448,7 +443,7 @@ def test_text_stored_as_numbers_is_never_the_time_column():
     raw = aura.write_bytes(t)
     assert aura.info(raw)["time_column"] is None
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
-    with pytest.raises(aura.AuraTypeError):
+    with pytest.raises(ValueError, match="time column 'time' must be"):
         aura.write_bytes(t, ts="time")
 
 

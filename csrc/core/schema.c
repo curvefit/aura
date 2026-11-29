@@ -34,6 +34,12 @@ int aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, u
     static const uint8_t plain_type[5] = {AURA_T_INT64, AURA_T_FLOAT64, AURA_T_BOOL, AURA_T_FIXED_BINARY, AURA_T_STRING};
     sl->logical.type = phys_kind <= AURA_KIND_STR ? plain_type[phys_kind] : AURA_T_INT64;
     if (phys_kind == AURA_KIND_BYTES16) sl->logical.fixed_width = 16;
+    if (phys_kind == AURA_KIND_INT64 && scale > 0 && scale <= 18) { /* int64 ticks at a scale: a decimal */
+        sl->logical.type = AURA_T_DECIMAL;
+        sl->logical.dec_width = 8;
+        sl->logical.dec_precision = 18;
+        sl->logical.dec_scale = scale;
+    }
     return idx;
 }
 

@@ -15,10 +15,11 @@ L.aura_writer_schema.restype = POINTER(C.AuraSchemaC)
 L.aura_crc32.argtypes = [POINTER(c_uint8), c_int64, ctypes.c_uint32]
 L.aura_crc32.restype = ctypes.c_uint32
 I64MIN, I64MAX = -(1 << 63), (1 << 63) - 1
+NO = C.AURA_NO_COLUMN  # "no column" in a column reference
 
 
 def schema(columns, num_groups=0, block_target=65536, ts_column=-1, key_mode=0, profile=1, group_dirs=None):
-    """columns: list of dict(name, kind, axis=0, scale=0, flags=0, op=0, ra=255, rb=255, cm=0, cs=255, cond=255)"""
+    """columns: list of dict(name, kind, axis=0, scale=0, flags=0, op=0, ra=NO, rb=NO, cm=0, cs=NO, cond=NO)"""
     S = C.AuraSchemaC()
     L.aura_schema_init(byref(S))
     S.num_groups = num_groups
@@ -30,10 +31,12 @@ def schema(columns, num_groups=0, block_target=65536, ts_column=-1, key_mode=0, 
         S.group_dirs[g] = (group_dirs or [0] * 8)[g]
     for d in columns:
         i = L.aura_schema_add_column(byref(S), d["name"].encode(), d["kind"], d.get("axis", 0), d.get("scale", 0),
-                                   d.get("flags", 0), d.get("op", 0), d.get("ra", 255), d.get("rb", 255),
-                                   d.get("cm", 0), d.get("cs", 255))
+                                   d.get("flags", 0), d.get("op", 0), d.get("ra", NO), d.get("rb", NO),
+                                   d.get("cm", 0), d.get("cs", NO))
         assert i >= 0
-        S.columns[i].cond_column = d.get("cond", 255)
+        S.columns[i].cond_column = d.get("cond", NO)
+        if "lt" in d:  # a logical type other than the plain one of the kind
+            S.columns[i].logical.type = d["lt"]
     S.ts_column = ts_column
     return S
 
@@ -52,7 +55,7 @@ def write(S, batches, dicts=None):
         ids = np.zeros(len(bs), np.int32)
         assert L.aura_writer_intern(w, column, blob.ctypes.data, offs.ctypes.data, len(bs), ids.ctypes.data) == 0
     for (npar, nch, gcs, cols) in batches:
-        cin = (C.AuraColInC * 255)()
+        cin = (C.AuraColInC * C.AURA_MAX_COLUMNS)()
         for i, (arr, nulls, is_f64) in enumerate(cols):
             arr = np.ascontiguousarray(arr); keep.append(arr)
             cin[i].data = arr.ctypes.data
@@ -96,7 +99,7 @@ class File:
         """specs: {column: (dtype, n, out_is_f64)} -> rc, {column: (data, nulls)}"""
         if b1 is None:
             b1 = L.aura_file_num_blocks(self.f)
-        outs = (C.AuraColOutC * 255)()
+        outs = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
         res = {}
         mask = C.AuraMaskC()
         for i, (dt, n, f64) in specs.items():
@@ -203,3 +206,117 @@ def open_rc(data, verify=1):
     rc = f.rc
     f.close()
     return rc
+
+
+def header_columns(header, ncolumns):
+    """Byte offsets of every field of the column descriptions in a header (docs/SPEC.md 3.2, 3.3):
+    -> (ts_column offset, [dict(name, position, type, params, hold, kind, axis, scale, flags, pred, ref_a, ref_b,
+    ctx, ctx_column, cond_column)])"""
+    h = bytes(header)
+    _, p = uv(h, 0)
+    ng = h[p]; p += 1
+    for _ in range(ng):
+        ln, p = uv(h, p); p += ln + 1
+    ts_at = p; p += 3  # time column u16, key mode u8
+    nmeta, p = uv(h, p)
+    for _ in range(nmeta):
+        ln, p = uv(h, p); p += ln
+        ln, p = uv(h, p); p += ln
+    cols = []
+    for _ in range(ncolumns):
+        c = {}
+        ln, p = uv(h, p); c["name"] = p; p += ln
+        c["position"] = p; _, p = uv(h, p)
+        c["type"] = p; t = h[p]; p += 1
+        c["params"] = p
+        if t == 14:  # timestamp: unit, zone
+            p += 1; ln, p = uv(h, p); p += ln
+        elif t in (17, 18, 19):
+            p += 1
+        elif t == 13:
+            p += 2
+        elif t == 22:
+            _, p = uv(h, p)
+        c["hold"] = p; hold = h[p]; p += 1
+        if hold == 3:
+            p += 2
+        for k, w in (("kind", 1), ("axis", 1), ("scale", 1), ("flags", 1), ("pred", 1), ("ref_a", 2), ("ref_b", 2),
+                     ("ctx", 1), ("ctx_column", 2), ("cond_column", 2)):
+            c[k] = p; p += w
+        cols.append(c)
+    assert p == len(h), (p, len(h))
+    return ts_at, cols
+
+
+def nested_write(par, groups, child, *, block_size=65536, book=None, configure=None):
+    """A two-level file through the C API (the generic nested write the bindings do not offer): message columns
+    `par` and level columns `child` (dicts of NumPy arrays, in that order), groups [(name, direction, counts)].
+    Floats are stored as decimals at their exact scale (raw when there is none), integers as int64, booleans as
+    bools; `ts` is the time column and `is_snapshot` the snapshot flag. book=None: every predictor and context
+    is AUTO (the core's planner decides); book=(price_decimals, qty_decimals): the explicit book layout (ts STEP,
+    is_snapshot FLIP, price LADDER, qty STATE on price, keyed by group and price) with AUTO for the rest.
+    configure(S, idx) may edit the schema before it is written (idx: name -> column)."""
+    S = C.AuraSchemaC()
+    L.aura_schema_init(byref(S))
+    S.block_target = block_size
+    S.num_groups = len(groups)
+    for g, (gn, gd, _) in enumerate(groups):
+        S.group_names[g].value = gn.encode()
+        S.group_dirs[g] = gd
+    if book is not None:
+        S.key_mode = C.AURA_KEY_GROUP_PRICE
+    cols, idx = [], {}
+    for axis, table in ((0, par), (1, child)):
+        for nm, v in table.items():
+            v = np.asarray(v)
+            kind, scale, flags, op, ra, cm = C.AURA_KIND_INT64, 0, 0, C.AURA_OP_AUTO, NO, C.AURA_CTX_AUTO
+            data, f64 = v, False
+            if v.dtype == np.bool_:
+                kind, data = C.AURA_KIND_BOOL, v.astype(np.uint8)
+            elif v.dtype.kind == "f":
+                a = np.ascontiguousarray(v, np.float64)
+                L.aura_f64_decimal_scale.restype = ctypes.c_uint8
+                scale = int(L.aura_f64_decimal_scale(a.ctypes.data_as(c_void_p), None, len(a)))
+                kind, data, f64 = C.AURA_KIND_FLOAT64, a, scale != 255
+                if scale == 255:
+                    data = a.view(np.int64)
+            else:
+                data = v.astype(np.int64)
+            if nm == "is_snapshot":
+                flags |= C.AURA_COL_SNAP_CLEAR
+            if book is not None:
+                if nm == "ts":
+                    op, cm = C.AURA_OP_STEP, C.AURA_CTX_NONE
+                elif nm == "is_snapshot":
+                    op, cm = C.AURA_OP_FLIP, C.AURA_CTX_NONE
+                elif nm in ("price", "qty"):
+                    scale = book[0] if nm == "price" else book[1]
+                    op, cm = (C.AURA_OP_LADDER, C.AURA_CTX_DEPTH8) if nm == "price" else (C.AURA_OP_STATE, C.AURA_CTX_DEPTH8)
+                    ra = idx["price"] if nm == "qty" else NO
+                    kind, data, f64 = C.AURA_KIND_FLOAT64, np.ascontiguousarray(v, np.float64), True
+            i = L.aura_schema_add_column(byref(S), nm.encode(), kind, axis, scale, flags, op, ra, NO, cm, NO)
+            assert i >= 0, nm
+            if nm == "ts" and axis == 0:
+                S.ts_column = i
+                S.columns[i].unit_domain = 1
+            idx[nm] = i
+            cols.append((data, None, f64))
+    if configure is not None:
+        configure(S, idx)
+    npar = len(next(iter(par.values())))
+    nch = len(next(iter(child.values()))) if child else 0
+    rc, data, _ = write(S, [(npar, nch, [g[2] for g in groups], cols)])
+    assert rc == 0, rc
+    return data
+
+
+def int_text(v, threads=1):
+    """aura_int64_text_mt over v: the decimal text of every value (the core's formatter for integer text, used by
+    the reader once text is stored as numbers, step P-B)."""
+    v = np.ascontiguousarray(v, dtype=np.int64)
+    total = L.aura_int64_text_mt(v.ctypes.data, None, len(v), None, None, None, int(threads))
+    offs = np.zeros(len(v) + 1, np.int64)
+    out = np.zeros(max(total, 1), np.uint8)
+    assert L.aura_int64_text_mt(v.ctypes.data, None, len(v), None, offs.ctypes.data, out.ctypes.data, int(threads)) == total
+    b = out.tobytes()
+    return [b[offs[k]:offs[k + 1]].decode() for k in range(len(v))]

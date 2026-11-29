@@ -9,6 +9,7 @@ import pyarrow as pa
 import pytest
 
 import aura
+import capi
 from conftest import assert_arrays_identical, assert_tables_identical
 
 
@@ -186,28 +187,16 @@ def test_book_errors() -> None:
         aura.write_book(None, {**flat, "qty": np.where(flat["qty"] > 0, -flat["qty"], 0.0)})
     with pytest.raises(aura.AuraTypeError, match="exact decimal"):
         aura.write_book(None, {**flat, "price": flat["price"] * math.pi})
-    with pytest.raises(aura.AuraTypeError, match="exact decimal"):
-        aura.write_book(None, {**flat, "price": flat["price"] * math.pi}, lossy=True)
-    # Classic `ticks * 0.01` lands 1 ULP off `ticks / 100.0`: refused with a scale-specific hint unless lossy=True
+    # Classic `ticks * 0.01` lands 1 ULP off `ticks / 100.0`: refused with a scale-specific hint (round it first)
     ticks_px = (np.arange(len(flat["price"]), dtype=np.float64) % 50 + 10_000) * 0.01
-    with pytest.raises(aura.AuraTypeError, match=r"exact decimal.*np\.round\(\.\.\., 2\).*lossy=True"):
+    with pytest.raises(aura.AuraTypeError, match=r"exact decimal.*np\.round\(\.\.\., 2\)"):
         aura.write_book(None, {**flat, "price": ticks_px})
-    b_lossy = aura.write_book(None, {**flat, "price": ticks_px}, lossy=True)
-    assert aura.read(b_lossy)["price"].tolist() == np.round(ticks_px, 2).tolist()
+    b_round = aura.write_book(None, {**flat, "price": np.round(ticks_px, 2)})
+    assert aura.read(b_round)["price"].tolist() == np.round(ticks_px, 2).tolist()
     b = aura.write_book(None, flat)
     for bad in (0, 65, -1):
         with pytest.raises(ValueError, match="between 1 and 64"):
             aura.read(b, depth=bad)
-
-
-def test_legacy_group_by_with_book_preset() -> None:
-    flat, expect = simulate(800, qty_decimals=0, seed=9)
-    flat.pop("seq")
-    b = aura.write_bytes(flat, group_by=(["ts", "is_snapshot"], "side"), schema=aura.book(1, 0), block_size=128)
-    got = aura.read(b)
-    for k in flat:
-        assert_arrays_identical(got[k], flat[k], k)
-    check_depth(aura.read(b, depth=2), expect, 2)
 
 
 # ----------------------------------------------------------------------- nested (message / level) layout
@@ -222,9 +211,8 @@ def nested_book(msgs: list[tuple[int, bool, list[tuple[float, float]], list[tupl
     price = np.array([lv[0] for lv in levels], dtype=np.float64)
     qty = np.array([lv[1] for lv in levels], dtype=np.float64)
     child = {"price": price, "qty": qty, "oid": np.arange(len(levels), dtype=np.int64) * 3 + 7}
-    schema = aura.book(1, 0, extra_child={"oid": "seq"})
-    return aura.write_bytes({"ts": ts, "is_snapshot": snap}, schema=schema, child_data=child,
-                            groups=[("bids", -1, nb), ("asks", 1, na)], **kw)
+    return capi.nested_write({"ts": ts, "is_snapshot": snap}, [("bids", -1, nb), ("asks", 1, na)], child, book=(1, 0),
+                             block_size=kw.get("block_size", 65536))
 
 
 @pytest.mark.parametrize("block_size", [16, 17, 64, 65_536])
@@ -705,14 +693,13 @@ def test_a_level_column_that_persists_per_level_is_replayed_with_the_book(block_
     order count that keeps its value per level, in a book where two venues' levels share prices, is coded
     against the book's levels (keyed by group and price) rather than by price alone."""
     par, groups, child = venue_book()
-    b = aura.write_bytes(par, groups=groups, child_data=child, block_size=block_size)
+    b = capi.nested_write(par, groups, child, block_size=block_size)
     back = aura.read(b, nested=True)
     for k, v in {**par, **child}.items():
         assert_arrays_identical(back[k], v, k)
     by = {c["name"]: c for c in aura.info(b)["columns"]}
     assert by["orders"]["predictor"] == "state" and by["qty"]["predictor"] == "state"
-    alone = aura.write_bytes(par, groups=groups, child_data={k: child[k] for k in ("price", "qty")},
-                             block_size=block_size)
+    alone = capi.nested_write(par, groups, {k: child[k] for k in ("price", "qty")}, block_size=block_size)
     want, got = aura.read(alone, depth=4), aura.read(b, depth=4)
     for k in want:
         assert_arrays_identical(got[k], want[k], k)

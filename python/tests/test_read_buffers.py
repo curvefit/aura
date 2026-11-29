@@ -8,6 +8,7 @@ import numpy as np
 import pyarrow as pa
 
 import aura
+import capi
 
 
 def _table(n: int) -> pa.Table:
@@ -208,7 +209,7 @@ def test_text_builders_in_chunks_and_threads():
         v = rng.integers(-2**63, 2**63 - 1, n, dtype=np.int64)
         v[:: 7] = rng.integers(-99, 99, len(v[:: 7]))
         for threads in (1, 3):
-            assert aura._int_text(lib, v, None, None, threads).to_pylist() == [str(int(x)) for x in v]
+            assert capi.int_text(v, threads) == [str(int(x)) for x in v]
     z = np.zeros(1, np.int64)
     assert lib.aura_dict_text_mt(z.ctypes.data, None, 0, None, None, 0, z.ctypes.data, None, z.ctypes.data, 3) == 0
 
@@ -222,7 +223,7 @@ def test_integer_text_at_every_digit_count():
             v += [x, -x]
     v = np.array([x for x in v if -2**63 <= x < 2**63], np.int64)
     for threads in (1, 3):
-        assert aura._int_text(C.load_lib(), v, None, None, threads).to_pylist() == [str(int(x)) for x in v]
+        assert capi.int_text(v, threads) == [str(int(x)) for x in v]
 
 
 def test_scan_blocks_share_one_dictionary_and_own_their_rows(tmp_path):

@@ -77,18 +77,13 @@ def test_wide_levels_of_a_damaged_count_are_refused():
 
 
 def test_integer_text_is_python_str_of_every_value():
-    from aura import _core as C
-    lib = C.load_lib()
+    import capi
     rng = np.random.default_rng(4)
     v = np.concatenate([np.array([0, 1, -1, 9, 10, -10, 99, 100, 2**63 - 1, -2**63, 10**18, -10**18 + 1], np.int64),
                         rng.integers(-2**63, 2**63 - 1, 5000, dtype=np.int64),
                         rng.integers(-1000, 1000, 5000).astype(np.int64)])
-    nulls = (rng.random(len(v)) < 0.1).astype(np.uint8)
-    for nb in (None, nulls):
-        valid = None if nb is None else pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
-        got = aura._int_text(lib, v, nb, valid)
-        want = [None if (nb is not None and nb[k]) else str(int(x)) for k, x in enumerate(v)]
-        assert got.type == pa.string() and got.to_pylist() == want
+    for threads in (1, 3):
+        assert capi.int_text(v, threads) == [str(int(x)) for x in v]
 
 
 def test_dictionary_text_takes_entries_and_refuses_ids_outside_the_dictionary():
@@ -121,7 +116,10 @@ def test_text_offsets_switch_to_64_bits_past_two_gigabytes(monkeypatch):
     monkeypatch.setattr(aura, "_text_buffers", fake)
     from aura import _core as C
     v = np.arange(10, dtype=np.int64)
-    out = aura._int_text(C.load_lib(), v, None, None)
+    words = [str(x).encode() for x in v]
+    offs = np.arange(11, dtype=np.int64)
+    out = aura._dict_text(C.load_lib(), offs, np.frombuffer(b"".join(words), np.uint8), v.astype(np.int32), None, None,
+                          False)
     assert out.to_pylist() == [str(x) for x in v] and calls == [10]
     off64 = np.empty(11, np.int64)
     data = np.empty(10, np.uint8)

@@ -57,11 +57,11 @@ def test_book_columns_keep_their_outer_arrow_types():
     assert_tables_identical(aura.read(aura.write_book(None, side_int), as_arrow=True), side_int)
 
 
-def test_explicit_schema_keeps_outer_arrow_types():
+def test_outer_arrow_types_survive():
     u = pa.array([uuid.UUID(int=5).bytes, uuid.UUID(int=6).bytes, uuid.UUID(int=7).bytes], pa.binary(16)).cast(pa.uuid())
     t = pa.table({"ts": [1, 2, 3], "u": u, "s": pa.array(["a", "b", "c"], pa.string_view()),
                   "code": pa.array([3, 3, 4], pa.int16()).dictionary_encode()})
-    raw = aura.write_bytes(t, schema=aura.Schema({"ts": "timestamp", "u": "uuid", "s": "str", "code": "int"}))
+    raw = aura.write_bytes(t)
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
 
 
@@ -117,34 +117,37 @@ def test_where_nan_on_wide_book_levels_matches_missing_levels_whatever_as_float(
             assert _rows(list(aura.scan(raw, where=where, as_float=as_float))) == want, (where, as_float)
 
 
-# ------------------------------------------------------------------ #20: float16 NaN under an explicit schema
+# ------------------------------------------------------------------ #20: float16 NaN and NaN payloads
 
 @pytest.mark.parametrize("n", [3, 4])
-@pytest.mark.parametrize("spec", ["float(2)", "price(2)", "float(2)?"])
-def test_float16_with_nan_in_a_declared_decimal_column(n, spec):
+def test_float16_with_nan_round_trips(n):
     x = np.array([1.25, np.nan, 2.5, -0.5][:n], np.float16)
-    raw = aura.write_bytes({"x": x}, schema=aura.Schema({"x": spec}))
-    assert_arrays_identical(aura.read(raw)["x"], x, spec)
+    raw = aura.write_bytes({"x": x})
+    assert_arrays_identical(aura.read(raw)["x"], x)
     assert aura.read(raw, as_arrow=True)["x"].type == pa.float16()
 
 
-def test_float16_nan_payload_and_unknown_float_widths_are_refused():
+def test_nan_payloads_round_trip_and_unknown_float_widths_are_refused():
     x = np.array([1.25, np.nan, 2.5], np.float16)
-    x.view(np.uint16)[1] = 0x7E01  # a NaN with a payload: a decimal column keeps only the canonical NaN
-    with pytest.raises(aura.AuraTypeError, match="payload"):
-        aura.write_bytes({"x": x}, schema=aura.Schema({"x": "float(2)"}))
-    assert_arrays_identical(aura.read(aura.write_bytes({"x": x}, schema=aura.Schema({"x": "float"})))["x"], x)
-    if np.dtype(np.longdouble).itemsize not in (2, 4, 8):
-        with pytest.raises(aura.AuraTypeError, match="longdouble|float128|float96"):
-            aura._float_nan_mask(np.zeros(2, np.longdouble), None)
+    x.view(np.uint16)[1] = 0x7E01  # a NaN with a payload
+    assert_arrays_identical(aura.read(aura.write_bytes({"x": x}))["x"], x)
+    d = np.array([1.25, np.nan, 2.5, 3.75] * 50)
+    d.view(np.uint64)[1] = 0x7FF8000000000123  # in a column stored as decimals: an exception, bit for bit
+    raw = aura.write_bytes({"d": d})
+    assert {c["name"]: c["decimals"] for c in aura.info(raw)["columns"]}["d"] == 2
+    assert_arrays_identical(aura.read(raw)["d"], d)
+    if np.dtype(np.longdouble).itemsize > 8:
+        with pytest.raises(aura.AuraTypeError, match="extended precision"):
+            aura.write_bytes({"x": np.zeros(2, np.longdouble)})
 
 
-# ------------------------------------------------------------------ #21: all-null and empty batches of text stored as numbers
+# ------------------------------------------------------------------ #21: all-null and empty batches of text
+# (integer, UUID and clock text: dictionary text until the core stores such text as numbers, step P-B)
 
 _TEXT_PLANS = {
-    "int": ([str(10**9 + 7 * i) for i in range(64)], "int64"),
-    "uuid": ([str(uuid.UUID(int=(i * 2654435761) << 40)) for i in range(64)], "bytes16"),
-    "tmpl": ([f"09:30:{i // 10:02d}.{i % 10:03d}{i:03d}" for i in range(64)], "int64"),
+    "int": ([str(10**9 + 7 * i) for i in range(64)], "str"),
+    "uuid": ([str(uuid.UUID(int=(i * 2654435761) << 40)) for i in range(64)], "str"),
+    "tmpl": ([f"09:30:{i // 10:02d}.{i % 10:03d}{i:03d}" for i in range(64)], "str"),
 }
 _EMPTYISH = {
     "null strings": pa.array([None, None], pa.string()),
@@ -221,42 +224,25 @@ def test_side_values_must_differ():
             aura.write_book(None, _sided(pa.array(side)), side_values=pair)
 
 
-# ------------------------------------------------------------------ #23: lossy=True and extra level columns of a book
+# ------------------------------------------------------------------ #23: extra level columns of a book
 
 def _near_decimal_book(n: int = 4000, seed: int = 7) -> dict:
     rng = np.random.default_rng(seed)
-    price = (10_000 + rng.integers(-50, 50, n)) * 0.01   # ticks * 0.01: often one ULP off the 2-decimal grid
-    qty = rng.integers(0, 500, n) * 0.1
+    price = np.round((10_000 + rng.integers(-50, 50, n)) * 0.01, 2)
+    qty = np.round(rng.integers(0, 500, n) * 0.1, 1)
     return {"ts": np.repeat(np.arange(n // 4), 4), "side": np.tile(["bid", "bid", "ask", "ask"], n // 4).astype(object),
             "price": price, "qty": qty, "notional": price * qty, "fee": qty * 0.003, "orders": rng.integers(1, 9, n)}
 
 
-def test_lossy_book_rounds_extra_level_columns_like_price_and_qty():
-    t = _near_decimal_book()
-    raw = aura.write_book(None, t, lossy=True)
-    by = {c["name"]: c for c in aura.info(raw)["stored_columns"]}
-    for nm, scale in (("price", 2), ("qty", 1), ("notional", 3), ("fee", 4)):
-        assert by[nm]["level"] == "level" and by[nm]["decimals"] == scale and not by[nm]["exceptions"], nm
-    got = aura.read(raw)
-    for nm, scale in (("notional", 3), ("fee", 4)):
-        assert_arrays_identical(got[nm], np.rint(t[nm] * 10.0**scale) / 10.0**scale, nm)
-    assert_arrays_identical(got["orders"], t["orders"], "orders")
-    # without lossy the same columns are kept bit for bit
-    exact = {**t, "price": np.round(t["price"], 2), "qty": np.round(t["qty"], 1)}
-    got = aura.read(aura.write_book(None, exact))
-    for nm in ("notional", "fee", "orders"):
-        assert_arrays_identical(got[nm], exact[nm], nm)
-
-
-def test_lossy_book_keeps_extra_level_columns_it_cannot_round():
+def test_book_keeps_extra_level_columns_bit_for_bit():
     t = _near_decimal_book(n=400)
     odd = {"third": t["qty"] / 3, "nan": np.where(np.arange(400) % 7 == 0, np.nan, t["qty"] * 0.003),
            "negzero": np.where(np.arange(400) % 5 == 0, -0.0, t["qty"] * 0.003),
            "f16": (t["qty"] * 0.5).astype(np.float16)}
-    raw = aura.write_book(None, {**t, **odd}, lossy=True)
-    got = aura.read(raw)
-    for nm, v in odd.items():
-        assert_arrays_identical(got[nm], v, nm)
+    got = aura.read(aura.write_book(None, {**t, **odd}))
+    for nm, v in {**t, **odd}.items():
+        if nm != "side":
+            assert_arrays_identical(got[nm], v, nm)
 
 
 # ------------------------------------------------------------------ #27: what depth= gives for a missing level

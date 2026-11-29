@@ -241,9 +241,9 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     if (!out) return terr(AURA_ERR_ARGS, "aura_writer_open: no output pointer");
     *out = NULL;
     if (isa_check() != AURA_OK) return terr(AURA_ERR_ISA, "AURA_ISA names an instruction set this CPU or build lacks");
-    if (!columns || ncolumns == 0) return terr(AURA_ERR_ARGS, "cannot write a table with no columns");
+    if (!columns || ncolumns == 0) return terr(AURA_ERR_TYPE, "cannot write a table with no columns");
     if (ncolumns > AURA_MAX_COLUMNS)
-        return terr(AURA_ERR_ARGS, "too many columns: %u; this build stores at most %d columns per file",
+        return terr(AURA_ERR_TYPE, "too many columns: %u; this build stores at most %d columns per file",
                     ncolumns, AURA_MAX_COLUMNS);
     AuraWriteOptions o = {0};
     if (opt) o = *opt;
@@ -278,7 +278,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         terr(rc, "out of memory");
         goto fail;
     }
-    rc = AURA_ERR_ARGS;
+    rc = AURA_ERR_TYPE; /* a column the file cannot hold: its name or its type */
     for (uint32_t i = 0; i < ncolumns; i++) {
         const char *nm = columns[i].name;
         size_t len = nm ? strlen(nm) : 0;
@@ -300,6 +300,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         t->types[i] = columns[i].type;
         t->stated_scale[i] = -1;
     }
+    rc = AURA_ERR_ARGS;
     for (uint32_t m = 0; m < o.nmeta; m++) {
         const AuraMeta *e = &o.meta[m];
         size_t kl = e->key ? strlen(e->key) : 0;
@@ -327,7 +328,8 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         for (uint32_t i = 0; rel->column && i < ncolumns; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
         if (c < 0) {
             rc = AURA_ERR_SCHEMA;
-            terr(rc, "relation %u: no column named '%s'", r, rel->column ? rel->column : "(null)");
+            terr(rc, "no such column '%s' (stated as the %s column)", rel->column ? rel->column : "(null)",
+                 rel->kind == AURA_REL_TIME ? "time" : rel->kind == AURA_REL_SCALE ? "scaled" : "related");
             goto fail;
         }
         uint8_t ty = t->types[c].type;

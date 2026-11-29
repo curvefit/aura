@@ -30,11 +30,10 @@ def test_bad_inputs_are_explained(tmp_path: Path) -> None:
         (lambda: aura.write_bytes({"a": np.arange(3)}, metadata={"aura:x": "y"}), ValueError, "metadata key"),
         (lambda: aura.write(5, {"a": np.arange(3)}), TypeError, "PathLike"),
         (lambda: aura.write(tmp_path / "no" / "dir.aura", {"a": np.arange(3)}), FileNotFoundError, "does not exist"),
-        (lambda: aura.Schema({"a": "decimal(2)"}), ValueError, "known types"),
-        (lambda: aura.Schema({"a": "price(19)"}), ValueError, "18 decimal"),
-        (lambda: aura.write_bytes(pa.table({"a": pa.array([1, None])}), schema=aura.Schema({"a": "int"})),
-         aura.AuraTypeError, "not nullable"),
-        (lambda: aura.write_bytes({"a": np.arange(3)}, schema=aura.Schema({"b": "int"})), aura.AuraTypeError, "missing"),
+        (lambda: aura.write_bytes({"a": np.arange(3)}, ts="b"), ValueError, "no such column 'b'"),
+        (lambda: aura.write_bytes({"a": np.array(["x"])}, ts="a"), ValueError, "time column 'a' must be"),
+        (lambda: aura.write_bytes(pa.table({"a": pa.array([1], pa.decimal128(38, 20))})), aura.AuraTypeError,
+         "scale outside 0..18"),
         (lambda: aura.read(aura.write_bytes({"a": np.arange(3)}), columns=["b"]), KeyError, "available"),
         (lambda: aura.read(aura.write_bytes({"a": np.arange(3)}), depth=5), aura.AuraError, "order-book"),
         (lambda: aura.read(tmp_path / "missing.aura"), FileNotFoundError, "missing.aura"),
@@ -114,24 +113,12 @@ def test_garbage_after_valid_prefix_never_crashes() -> None:
                 pass
 
 
-def test_integers_given_for_a_float_column_are_values(tmp_path):
+def test_integers_and_floats_keep_their_own_type(tmp_path):
     p = tmp_path / "f.aura"
-    for spec in ("float(2)", "float"):
-        with aura.Writer(p, aura.Schema({"a": spec})) as w:
-            w.write({"a": np.array([1, 2, 300])})
-        assert aura.read(p)["a"].tolist() == [1.0, 2.0, 300.0]
-    with pytest.raises(aura.AuraTypeError, match="not exactly representable"):
-        with aura.Writer(p, aura.Schema({"a": "float"})) as w:
-            w.write({"a": np.array([2**53 + 1])})
-    # price(d) columns hold ticks: integers go in and come out as they are
-    with aura.Writer(p, aura.Schema({"a": "price(2)"})) as w:
-        w.write({"a": np.array([125, 250])})
-    assert aura.read(p)["a"].tolist() == [125, 250]
-    with pytest.raises(aura.AuraTypeError, match="too large for 17 decimal places"):
-        aura.write(p, {"x": np.array([0.5])}, schema=aura.Schema({"x": "float(17)"}))
-
-
-
+    for v in (np.array([1, 2, 300]), np.array([2**53 + 1]), np.array([0.5, 1.25]), np.array([125, 250], np.int16)):
+        aura.write(p, {"a": v})
+        assert_same = aura.read(p)["a"]
+        assert assert_same.dtype == v.dtype and assert_same.tolist() == v.tolist()
 
 
 def _rewrite_meta(data: bytes, key: str, fn) -> bytes:
@@ -149,58 +136,81 @@ def _rewrite_meta(data: bytes, key: str, fn) -> bytes:
     return capi.build(c)
 
 
-def test_damaged_type_and_book_metadata_is_reported_as_damage():
-    t = pa.table({"id": [str(10_000 + i) for i in range(500)],
-                  "clock": [f"09:30:{i % 60:02d}.{i:03d}" for i in range(500)],
-                  "f": [0.5 * i for i in range(500)]})
-    good = aura.write_bytes(t)
-    assert aura.read(_rewrite_meta(good, "aura:types", lambda d: d))["id"][0] == "10000"  # the editor is neutral
+def _rewrite_header(data: bytes, fn) -> bytes:
+    """Apply fn(header bytearray, ts offset, column field offsets) and rebuild the file with valid CRCs."""
+    import capi
+    info = aura.info(data)
+    c = capi.parse(data, 2 if info["order_book"] else 0)
+    ts_at, cols = capi.header_columns(c["header"], struct_ncols(data))
+    fn(c["header"], ts_at, cols)
+    return capi.build(c)
 
-    def edit(name, **fields):
-        def fn(doc):
-            col = next(c for c in doc["columns"] if c["name"] == name)
-            for k, v in fields.items():
-                if isinstance(v, dict) and isinstance(col.get(k), dict):
-                    col[k].update(v)
-                else:
-                    col[k] = v
-            return doc
+
+def struct_ncols(data: bytes) -> int:
+    return int.from_bytes(data[6:8], "little")
+
+
+def test_damaged_column_descriptions_are_refused():
+    """The reader checks every field of the column descriptions (docs/SPEC.md 3.4): a type outside the table, a
+    type that does not fit how the column is stored, parameters out of range, positions that are not a
+    permutation, a holding hint on the wrong type. Each mutant has valid checksums."""
+    t = pa.table({"ts": pa.array(np.arange(300), pa.timestamp("ns", tz="UTC")),
+                  "u8": pa.array(np.arange(300) % 200, pa.uint8()),
+                  "px": np.round(np.arange(300) * 0.25, 2),
+                  "s": pa.array([f"x{i % 7}" for i in range(300)]),
+                  "d": pa.array([i for i in range(300)], pa.decimal128(9, 2)),
+                  "f32": pa.array(np.arange(300, dtype=np.float32) / 7)})
+    good = aura.write_bytes(t)
+    assert aura.read(_rewrite_header(good, lambda h, ts, cols: None), as_arrow=True).equals(t)  # the editor is neutral
+    names = [c["name"] for c in aura.info(good)["columns"]]
+    stored = {nm: k for k, nm in enumerate(aura._File(good, True).names)}
+
+    def set_byte(col, field, value, extra=0):
+        def fn(h, ts, cols):
+            h[cols[stored[col]][field] + extra] = value
         return fn
 
-    edits = [
-        edit("f", type="timestamp[zz]"),                 # a type that does not parse
-        edit("clock", tmpl={"digits": [0, 99]}),         # digit positions outside the layout
-        edit("f", nan="sometimes"),                      # unknown NaN mode
-        edit("id", uuid="lower"),                        # UUID text on an integer column, and two storage flags
-        edit("f", type="string"),                        # text on a float column
-    ]
-    # a description that names no stored column is ignored
-    odd = _rewrite_meta(good, "aura:types", lambda d: {**d, "columns": d["columns"] + [{"name": {"x": 1}, "type": "int64"}]})
-    assert aura.read(odd, as_arrow=True).equals(t)
-    for fn in edits:
-        bad = _rewrite_meta(good, "aura:types", fn)
-        for call in (aura.info, aura.read, lambda b: list(aura.scan(b))):
+    mutants = {
+        "type outside the table": set_byte("u8", "type", 24),
+        "a uint8 type on a double column": set_byte("px", "type", 6),
+        "a string type on an int column": set_byte("u8", "type", 20),
+        "a float column called bool": set_byte("px", "type", 1),
+        "timestamp unit 4": set_byte("ts", "params", 4),
+        "decimal width 3": set_byte("d", "params", 3),
+        "decimal precision 0": set_byte("d", "params", 0, 1),
+        "decimal precision 77": set_byte("d", "params", 77, 1),
+        "hold 4": set_byte("u8", "hold", 4),
+        "large hold on an int": set_byte("u8", "hold", 1),
+        "position out of range": set_byte("u8", "position", 40),
+        "two columns at one position": set_byte("u8", "position", stored["ts"] and 0 or 1),
+        "the F32 flag on a uint8 column": set_byte("u8", "flags", 0x40 | 0x01),
+        "a decimal scale beyond 18": set_byte("d", "scale", 19),
+        "a decimal stored raw": set_byte("d", "scale", 255),
+        "ref_a past the column count": lambda h, ts, cols: h.__setitem__(slice(cols[-1]["ref_a"], cols[-1]["ref_a"] + 2),
+                                                                         (900).to_bytes(2, "little")),
+        "the time column number past the columns": lambda h, ts, cols: h.__setitem__(slice(ts, ts + 2),
+                                                                                    (77).to_bytes(2, "little")),
+    }
+    # the position mutant must really collide
+    pos = {nm: aura._File(good, True).sc.columns[k].position for nm, k in stored.items()}
+    other = next(nm for nm in names if nm != "u8")
+    mutants["two columns at one position"] = set_byte("u8", "position", pos[other])
+    for what, fn in mutants.items():
+        bad = _rewrite_header(good, fn)
+        for call in (aura.info, aura.read, lambda b: aura.read(b, verify_crc=False)):
             with pytest.raises(aura.AuraError, match="damaged"):
                 call(bad)
+                print(what)  # names the mutant that was accepted
 
+
+def test_damaged_book_metadata_is_reported_as_damage():
     book = aura.write_book(None, {"ts": np.repeat(np.arange(50), 2), "side": np.array(["bid", "ask"] * 50, dtype=object),
                                   "price": np.tile([99.0, 101.0], 50), "qty": np.ones(100)})
     for fn in (lambda d: {**d, "side_meta": {"type": "int8", "bid": 0, "ask": 1000}},
                lambda d: {**d, "layout": "sideways"},
                lambda d: {**d, "order": 5}):
-        with pytest.raises(aura.AuraError, match="damaged"):
-            aura.read(_rewrite_meta(book, "aura:book", fn))
-
-
-def test_damaged_metadata_is_refused_after_a_good_file_of_the_same_columns():
-    # an accepted header is remembered (it is not checked again); a damaged one never is
-    t = pa.table({"id": [str(10_000 + i) for i in range(300)], "f": [0.25 * i for i in range(300)]})
-    good = aura.write_bytes(t)
-    bad = _rewrite_meta(good, "aura:types", lambda d: {**d, "columns": [
-        {**c, "type": "timestamp[zz]"} if c["name"] == "f" else c for c in d["columns"]]})
-    for _ in range(2):
-        assert aura.read(good, as_arrow=True).equals(t)
-        with pytest.raises(aura.AuraError, match="damaged"):
-            aura.read(bad)
-        with pytest.raises(aura.AuraError, match="damaged"):
-            aura.info(bad)
+        bad = _rewrite_meta(book, "aura:book", fn)
+        for _ in range(2):  # an accepted header is remembered (not checked again); a damaged one never is
+            assert len(aura.read(book)["ts"]) == 100
+            with pytest.raises(aura.AuraError, match="damaged"):
+                aura.read(bad)
