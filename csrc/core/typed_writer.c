@@ -616,7 +616,7 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
            the coded 32-bit patterns (both planned and coded by the core on the sample; no fitted digit rule) */
         float *f = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
         if (!f) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
-        memcpy(f, s->data, sizeof(float) * (size_t)n);
+        if (n > 0) memcpy(f, s->data, sizeof(float) * (size_t)n); /* no buffer when the file has no rows */
         uint8_t s32 = n > 0 ? aura_f32_decimal_scale(f, skip, n) : 0;
         free(f);
         if (s32 != 255 && n > 0) {
