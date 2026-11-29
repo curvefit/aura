@@ -1,0 +1,32 @@
+name: Book sweep
+
+# The order-book differential test (python/tests/test_book_reference.py) on many more and larger
+# synthetic books than the pull-request CI runs: every book against the naive reference book.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Number of synthetic books
+        default: "3000"
+
+jobs:
+  sweep:
+    name: Book sweep (AURA_ISA=${{ matrix.isa }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [scalar, avx2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Sweep
+        env:
+          AURA_ISA: ${{ matrix.isa }}
+          AURA_BOOK_SWEEP: ${{ github.event.inputs.seeds || '3000' }}
+        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_book_reference.py -k sweep
