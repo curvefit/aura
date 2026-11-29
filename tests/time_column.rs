@@ -93,5 +93,5 @@ fn time_column_must_be_a_parent_integer() {
     assert!(e.to_string().contains("'nope' is not in the schema"), "{e}");
     let e = aura::write_to_vec_with(&batch(["a", "b"]), &WriteOptions::new().time_column("c"))
         .unwrap_err();
-    assert!(e.to_string().contains("'c' is not in the schema"), "{e}");
+    assert!(e.to_string().contains("no such column 'c'"), "{e}");
 }

@@ -283,7 +283,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         if (op_has_ref_shift(op)) {
             int shift0 = (op == AURA_OP_PRODUCT)
                 ? (int)s->columns[sl->ref_a].scale + (int)s->columns[sl->ref_b].scale - (int)sl->scale : 0;
-            const int64_t *vb = sl->ref_b != 0xFF ? col_i64[sl->ref_b] : NULL;
+            const int64_t *vb = sl->ref_b != AURA_NO_COLUMN ? col_i64[sl->ref_b] : NULL;
             if (in_hints && in_hints[i].shift_ready && s->profile != AURA_PROFILE_SMALL &&
                 check_ref_shift(op, shift0, in_hints[i].ref_shift, col_i64[i], col_i64[sl->ref_a], vb, n)) {
                 ref_shift[i] = in_hints[i].ref_shift;
@@ -298,7 +298,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         }
         if (op == AURA_OP_FLOAT_EXPR) {
             uint8_t e = sl->pred_param < FEXPR_KERNELS ? sl->pred_param : 0;
-            if (e >= 4 && sl->ref_b == 0xFF) e = 0; /* a two-column expression needs ref_b */
+            if (e >= 4 && sl->ref_b == AURA_NO_COLUMN) e = 0; /* a two-column expression needs ref_b */
             fexpr_k[i] = e;
             bw_u8(out_block, e);
         }
@@ -390,7 +390,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
 
         if (op == AURA_OP_RAW) {
             if (!in_nulls) {
-                memcpy(res_buf, xv, sizeof(int64_t) * (size_t)n);
+                if (n > 0) memcpy(res_buf, xv, sizeof(int64_t) * (size_t)n); /* xv is NULL in a block without rows */
             } else {
                 for (int64_t k = 0; k < n; k++) {
                     if (in_nulls[k]) { spc_buf[k] = 1; res_buf[k] = 0; has_null = 1; }
@@ -469,7 +469,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
                     res_buf[k - 1] = wdiff(wdiff(xv[k], xv[k - 1]), wdiff(scale10(va[k], ks), scale10(va[k - 1], ks)));
             }
         } else if (op == AURA_OP_FLOAT_EXPR) {
-            const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->columns[sl->ref_b] : NULL;
+            const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != AURA_NO_COLUMN ? &s->columns[sl->ref_b] : NULL;
             const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
             for (int64_t k = 0; k < n; k++)
                 res_buf[k] = wdiff(fexpr_ord(sl, xv[k]), fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k));

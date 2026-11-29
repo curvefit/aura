@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,5 +385,11 @@ struct AuraFile {
 };
 
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
+
+/* The typed writer (typed_writer.c) in front of an AuraWriter: aura_writer_finish plans and codes the rows it
+   still holds, aura_writer_close frees it */
+typedef struct TypedIn TypedIn;
+static int  typed_finish(AuraWriter *w);
+static void typed_free(TypedIn *t);
 
 #endif /* AURA_CORE_INTERNAL_H */

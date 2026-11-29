@@ -8,16 +8,21 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          4
+#define AURA_VERSION          5
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
-#define AURA_MAX_COLUMNS      255  /* column indices 0..254; 0xFF means "no column" */
-#define AURA_MASK_WORDS       4
+/* Column numbers are two bytes in the file (0 .. 65,534; 0xFFFF means "no column"). AURA_MAX_COLUMNS is the
+   most columns this build holds in memory (AuraSchema, AuraMask and the decoder's per-column arrays are sized by
+   it); a file with more is refused with AURA_ERR_CORRUPT. */
+#define AURA_MAX_COLUMNS      1024
+#define AURA_NO_COLUMN        0xFFFFu
+#define AURA_MASK_WORDS       (AURA_MAX_COLUMNS / 64)
 #define AURA_TS_AUTO        (-1)
 #define AURA_TS_NONE        (-2)
 #define AURA_MAX_GROUPS       8
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
+#define AURA_MAX_TZ          63  /* bytes of a time zone name */
 #define AURA_DEFAULT_BLOCK 65536
 
 /* Container header flags */
@@ -107,32 +112,81 @@ enum {
     AURA_ERR_VERSION   = -6,
     AURA_ERR_SCHEMA    = -7,
     AURA_ERR_OVERFLOW  = -8,
-    AURA_ERR_ISA       = -9  /* AURA_ISA names an instruction set this CPU or build does not have */
+    AURA_ERR_ISA       = -9, /* AURA_ISA names an instruction set this CPU or build does not have */
+    AURA_ERR_TYPE      = -10 /* a batch whose buffers do not fit the column types given at aura_writer_open */
+};
+
+/* Logical types: what the caller's column was. Stored in every column description (docs/SPEC.md 3.3), so a
+   reader gives back the same type; the physical kind below is how the writer chose to store it. */
+typedef enum {
+    AURA_T_NULL = 0,     /* every row null; no buffers */
+    AURA_T_BOOL,         /* values: Arrow bitmap, or 1 byte per row with AURA_IN_BOOL_BYTES */
+    AURA_T_INT8, AURA_T_INT16, AURA_T_INT32, AURA_T_INT64,       /* native little-endian, own width */
+    AURA_T_UINT8, AURA_T_UINT16, AURA_T_UINT32, AURA_T_UINT64,
+    AURA_T_FLOAT16, AURA_T_FLOAT32, AURA_T_FLOAT64,              /* IEEE bits kept exactly, NaN payloads too */
+    AURA_T_DECIMAL,      /* dec_width bytes per value, two's complement LE; dec_precision, dec_scale */
+    AURA_T_TIMESTAMP,    /* int64 in `unit` since the Unix epoch; tz names the zone ("" = none) */
+    AURA_T_DATE32,       /* int32 days */
+    AURA_T_DATE64,       /* int64 ms */
+    AURA_T_TIME32,       /* int32 in unit s or ms */
+    AURA_T_TIME64,       /* int64 in unit us or ns */
+    AURA_T_DURATION,     /* int64 in unit */
+    AURA_T_STRING,       /* UTF-8 text: offsets + bytes, or dictionary indices + dictionary */
+    AURA_T_BINARY,       /* bytes: same layouts */
+    AURA_T_FIXED_BINARY, /* fixed_width bytes per value */
+    AURA_T_UUID,         /* 16 bytes per value */
+    AURA_T_COUNT
+} AuraType;
+
+enum { AURA_UNIT_S = 0, AURA_UNIT_MS = 1, AURA_UNIT_US = 2, AURA_UNIT_NS = 3 };
+
+/* How the caller's Arrow array held the column. The type is exact without it; it only lets a reader give
+   back the same Arrow container. */
+enum {
+    AURA_HOLD_PLAIN = 0,
+    AURA_HOLD_LARGE = 1,  /* 64-bit offsets (large_string, large_binary) */
+    AURA_HOLD_VIEW  = 2,  /* string_view / binary_view */
+    AURA_HOLD_DICT  = 3   /* dictionary-encoded (any value type); dict_index and dict_ordered say how */
 };
 
 typedef struct {
+    uint8_t  type;          /* AuraType */
+    uint8_t  unit;          /* AURA_UNIT_* for TIMESTAMP, TIME32, TIME64, DURATION; else 0 */
+    uint8_t  hold;          /* AURA_HOLD_* */
+    uint8_t  dict_index;    /* HOLD_DICT: AuraType of the indices (INT8 .. UINT64) */
+    uint8_t  dict_ordered;  /* HOLD_DICT: 0 or 1 */
+    uint8_t  dec_width;     /* DECIMAL: 4, 8, 16 or 32 bytes */
+    uint8_t  dec_precision; /* DECIMAL: 1 .. 76 */
+    uint8_t  dec_scale;     /* DECIMAL: 0 .. 18 */
+    uint32_t fixed_width;   /* FIXED_BINARY: 1 .. 2^24 */
+    char     tz[AURA_MAX_TZ + 1]; /* TIMESTAMP zone, NUL-terminated */
+} AuraLogical;
+
+typedef struct {
     char    name[AURA_MAX_NAME];
+    AuraLogical logical;   /* the caller's type (aura_schema_add_column sets the plain type of phys_kind) */
+    uint32_t position;     /* the column's place in the caller's table (a permutation of 0 .. num_columns-1) */
     uint8_t phys_kind;
     uint8_t axis;          /* 0 = Parent, 1 = Child */
     uint8_t scale;         /* 0..18 decimal places, or 255 = raw IEEE-754 bits */
     uint8_t column_flags;
     uint8_t pred_op;       /* AURA_OP_* or AURA_OP_AUTO */
-    uint8_t ref_a;         /* 0xFF if none */
-    uint8_t ref_b;         /* 0xFF if none */
     uint8_t ctx_mode;      /* AURA_CTX_* or AURA_CTX_AUTO */
-    uint8_t ctx_column;      /* 0xFF if none */
-    uint8_t cond_column;     /* 0xFF if none (for AURA_COL_OMIT_WHEN_ZERO) */
+    uint16_t ref_a;        /* AURA_NO_COLUMN if none */
+    uint16_t ref_b;        /* AURA_NO_COLUMN if none */
+    uint16_t ctx_column;   /* AURA_NO_COLUMN if none */
+    uint16_t cond_column;  /* AURA_NO_COLUMN if none (for AURA_COL_OMIT_WHEN_ZERO) */
     uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
     uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
                               Not stored. */
-    uint8_t _pad[4];
+    uint8_t _pad[2];
 } AuraColumn;
 
 typedef struct {
     uint32_t num_columns;
     uint32_t block_target; /* Default 65536 */
     uint8_t  num_groups;   /* 0 for 1-axis, >= 1 for 2-axis */
-    int16_t  ts_column;      /* Column index of the time column that time-range reads filter on, AURA_TS_AUTO
+    int32_t  ts_column;      /* Column index of the time column that time-range reads filter on, AURA_TS_AUTO
                               (writer picks an integer column named like a time) or AURA_TS_NONE. A file
                               that was read back reports -1 when it has none. */
     uint8_t  key_mode;     /* book type, AURA_KEY_* */
@@ -227,9 +281,12 @@ typedef struct AuraBlockBuf {
 
 /* Schema helpers */
 void aura_schema_init(AuraSchema *s);
+/* Adds a column with the plain logical type of its kind (INT64, or DECIMAL(8 bytes, 18) at a scale above 0; FLOAT64,
+   BOOL, FIXED_BINARY(16), STRING) at
+   position num_columns; set AuraColumn.logical (and .position) afterwards for another type. */
 int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
                           uint8_t scale, uint8_t column_flags, uint8_t pred_op,
-                          uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_column);
+                          uint16_t ref_a, uint16_t ref_b, uint8_t ctx_mode, uint16_t ctx_column);
 /* Resolve every AUTO predictor and context of s by trying the candidates on a sample batch */
 int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
@@ -283,6 +340,75 @@ int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, i
                           const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
                           int32_t nthreads);
 
+/* ---- Typed writer: columns by name and logical type, Arrow-layout buffers -------------------------------
+   A binding passes each column's name and logical type at aura_writer_open and Arrow-layout buffers to
+   aura_writer_write; the core decides how every column is stored (kind, decimal scale, exceptions, nulls, the
+   time column, the column order) from the first block_rows rows, so a one-shot write and a streamed write of
+   the same rows give the same file. aura_writer_finish and aura_writer_close below end it. After a failed call
+   aura_last_error() names the column, the row and what to do. */
+enum {
+    AURA_IN_BOOL_BYTES  = 0x01, /* BOOL values are one byte per row (0 / non-zero), as NumPy holds them */
+    AURA_IN_NULL_BYTES  = 0x02, /* `validity` is one byte per row with 1 = null (a NumPy mask), not a bitmap */
+    AURA_IN_OFFSETS64   = 0x04, /* STRING/BINARY offsets (or dict_offsets) are int64, else int32 */
+    AURA_IN_DICT        = 0x08  /* STRING/BINARY given as int32 indices (values) into a dictionary
+                                   (dict_offsets + dict_bytes, dict_len entries, no nulls) */
+};
+
+typedef struct {
+    const void    *values;   /* fixed-width values (own width; BOOL: Arrow bits unless AURA_IN_BOOL_BYTES;
+                                FIXED_BINARY / UUID: fixed_width / 16 bytes per row; DECIMAL: dec_width bytes);
+                                STRING/BINARY: the bytes, or the int32 indices with AURA_IN_DICT */
+    const void    *offsets;  /* STRING/BINARY without AURA_IN_DICT: offsets [offset .. offset + rows] */
+    const uint8_t *validity; /* NULL: no nulls. Arrow bitmap (bit r & 7 of byte r >> 3, 1 = valid), or bytes */
+    int64_t        offset;   /* Arrow array offset in rows (also the bit offset into bitmaps) */
+    uint32_t       flags;    /* AURA_IN_* */
+    const void    *dict_offsets; /* AURA_IN_DICT: dict_len + 1 offsets */
+    const uint8_t *dict_bytes;
+    int64_t        dict_len;
+} AuraArrayIn;
+
+typedef struct {
+    const char *name;        /* UTF-8, 1 .. AURA_MAX_NAME - 1 bytes; unique */
+    AuraLogical type;
+} AuraColumnSpec;
+
+/* A stated relationship; it wins over the core's guesses. Columns are named. */
+enum {
+    AURA_REL_TIME  = 1,  /* `column` is the time column time-range reads filter on */
+    AURA_REL_SCALE = 2   /* `column` (FLOAT32 / FLOAT64) is stored at `code` decimals (0 .. 18), values off that
+                            grid kept exactly as exceptions; 255 = raw IEEE bits */
+};
+typedef struct {
+    uint8_t     kind;    /* AURA_REL_* */
+    uint8_t     code;
+    const char *column;
+} AuraRelation;
+
+typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } AuraMeta;
+
+enum {
+    AURA_W_NO_TIME = 0x01  /* no time column (no guess) */
+};
+
+typedef struct {
+    uint32_t            flags;        /* AURA_W_* */
+    uint32_t            block_rows;   /* 0 = AURA_DEFAULT_BLOCK; else 16 .. 2^24 */
+    uint8_t             profile;      /* AURA_PROFILE_* */
+    const AuraMeta     *meta;         /* user metadata; keys must not start with "aura:" */
+    uint32_t            nmeta;        /* <= AURA_MAX_META */
+    const AuraRelation *relations;
+    uint32_t            nrelations;
+} AuraWriteOptions;
+
+/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults. */
+int  aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *columns, uint32_t ncolumns,
+                      const AuraWriteOptions *opt);
+/* Append `rows` rows: one AuraArrayIn per column, in the order of the specs. A refused batch writes nothing. */
+int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
+/* Text of the last failure on the calling thread ("" when the last call succeeded) */
+const char *aura_last_error(void);
+
+/* ---- Container writer on an explicit schema (order books; the typed writer above uses it underneath) ---- */
 /* Writer API (file or in-memory buffer) */
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);

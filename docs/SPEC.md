@@ -1,7 +1,7 @@
-# Aura File Format Specification (format version 4)
+# Aura File Format Specification (format version 5)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 4` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 5` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
@@ -14,8 +14,12 @@ binding writes on top of it; the core neither reads nor checks them.
 
 ### 1.1 Columns and kinds
 
-A file stores a table of up to 255 columns, numbered `0 .. num_columns - 1`. Column index
-`0xFF` means "no column" wherever a column reference is stored. Each column has a physical kind:
+A file stores a table of up to 65,535 columns, numbered `0 .. num_columns - 1` in *stored order* (the order
+the columns are decoded in). Column numbers are `u16`; `0xFFFF` (`AURA_NO_COLUMN`) means "no column" wherever
+a column reference is stored. The reference implementation holds at most `AURA_MAX_COLUMNS` (1024) columns in
+memory and refuses a file with more (`AURA_ERR_CORRUPT`). Every column carries the caller's *logical type*
+and its *position* in the caller's table (3.3); the writer chooses the stored order and how each column is
+stored (1.5). Each column has a physical kind:
 
 | Code | Kind | Row value | Notes |
 |---:|---|---|---|
@@ -28,13 +32,14 @@ A file stores a table of up to 255 columns, numbered `0 .. num_columns - 1`. Col
 Every kind except `BYTES16` is handled as a sequence of `int64` values by the predictors and lane coders.
 All arithmetic on these values wraps modulo 2^64 (two's complement), as in `wadd` and `wdiff`.
 
-When the writer is given doubles for a scaled column, it converts each one with `f64_to_ticks`:
+When the container writer is given doubles for a scaled column, it converts each one with `f64_to_ticks`:
 `ticks = llround(x * 10^scale)`, accepted only when `|x * 10^scale| <= 2^53`; NaN, infinity and larger
 values are refused (`AURA_ERR_OVERFLOW`) unless the row is null. The reader returns `ticks / 10^scale` as
 a correctly rounded division (the reference reader divides, or, in its SIMD variants and for
 `|ticks| <= 2^51`, computes `q0 = ticks * RN(10^-scale)`, `r = ticks - q0 * 10^scale`,
 `q = q0 + r * RN(10^-scale)` with fused multiply-adds, which gives the same quotient bit for bit; see
-11.3). Choosing a scale at which the values are exact is the caller's job
+11.3). The typed writer (1.5) chooses the scale and keeps every value it does not hold exactly as an
+exception (4.6), so nothing is rounded; a caller of the explicit-schema writer chooses it itself
 (`aura_f64_decimal_scale` and `aura_f64_first_inexact` exist for that).
 
 ### 1.2 Two axes and groups
@@ -52,19 +57,22 @@ group the rows keep the order the writer was given. Each group has a name and a 
 
 ### 1.3 The time column
 
-The header names at most one *time column* (`ts_column`): a parent-axis column of kind `INT64` or `FLOAT64`.
+The header names at most one *time column* (`ts_column`): a parent-axis column of kind `INT64` or `FLOAT64`
+whose logical type is an integer, a float, a date or a timestamp.
 The block directory stores the minimum and maximum of its stored values for every block, which lets a
 reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test).
 
 Times compare in the column's *order*, which is not always the order of the stored `int64` values:
 
+The order follows from the column's logical type and kind alone:
+
 | Order | Time column | Stored values compare as |
 |---|---|---|
-| `INT64` | `INT64`, or `FLOAT64` with a decimal scale | the `int64` values (ticks) |
+| `INT64` | `INT64` kind (any other type), or `FLOAT64` with a decimal scale | the `int64` values (ticks) |
 | `F64` | `FLOAT64` with `scale == 255` | the doubles of the bit patterns |
-| `F32` | `INT64` with `F32` | the floats of the bit patterns |
-| `UINT64` | `INT64` that a binding knows holds unsigned values (Python `uint64`, 9.1) | unsigned 64-bit integers |
-| `F16` | `INT64` that a binding knows holds float16 bit patterns (Python `halffloat`) | the halves of the bit patterns |
+| `F32` | `INT64` with `F32` (logical type `FLOAT32`) | the floats of the bit patterns |
+| `UINT64` | logical type `UINT64` | unsigned 64-bit integers |
+| `F16` | logical type `FLOAT16` | the halves of the bit patterns |
 
 In the float orders `+0.0` equals `-0.0` and a NaN time is in no range. A block whose stored values all
 have the same sign bit (float orders) or the same top bit (`UINT64`) has its range in that order at the two
@@ -88,6 +96,65 @@ The last block holds what is left. A batch whose input representation differs fr
 `1 ..= block_target` parent rows, and blocks other than the last can be shorter than `block_target`.
 
 ---
+
+### 1.5 Logical types and the typed writer
+
+A binding describes each column by a name and a logical type (`AuraLogical`, `AuraType` `0 ..= 23`) and passes
+Arrow-layout buffers (`AuraArrayIn`: values, a validity bitmap or a byte mask, offsets or dictionary indices)
+to `aura_writer_open` / `aura_writer_write`. The core decides how every column is stored from the first
+`block_rows` rows the writer receives, however the caller sliced them (the *plan sample*): when more rows
+than that arrive, the plan is made once a row beyond them arrives; otherwise at `aura_writer_finish`. So a
+one-shot write and any streamed write of the same rows give the same bytes. `more` below is true when the
+plan was made because rows beyond the sample arrived.
+
+| Logical type | Input layout | Stored as |
+|---|---|---|
+| `NULL` (0) | none | `BOOL`, `NULLABLE`, every row null |
+| `BOOL` (1) | Arrow bits, or bytes (`AURA_IN_BOOL_BYTES`) | `BOOL` |
+| `INT8`..`INT64` (2..5) | own width | `INT64` |
+| `UINT8`..`UINT32` (6..8) | own width | `INT64`, `UNSIGNED` |
+| `UINT64` (9) | 8 bytes | `INT64`, the same bits |
+| `FLOAT16` (10) | 2 bytes | `INT64` of the 16-bit pattern, `UNSIGNED` |
+| `FLOAT32` (11) | 4 bytes | `FLOAT64` at a decimal scale (values on the float32 grid as the exact double `ticks / 10^s`), or `INT64` of the 32-bit pattern with `UNSIGNED` and `F32` |
+| `FLOAT64` (12) | 8 bytes | `FLOAT64` at a decimal scale, or raw bits (`scale 255`) |
+| `DECIMAL` (13) | `dec_width` bytes, two's complement little-endian (4, 8, 16, 32) | `INT64` at the decimal's scale; `EXCEPTIONS` for values beyond int64 |
+| `TIMESTAMP` (14), `DATE32` (15), `DATE64` (16), `TIME32` (17), `TIME64` (18), `DURATION` (19) | int32 (`DATE32`, `TIME32`) or int64 | `INT64` |
+| `STRING` (20), `BINARY` (21) | offsets (int32, or int64 with `AURA_IN_OFFSETS64`) and bytes, or int32 indices into a dictionary (`AURA_IN_DICT`) | `STR` |
+| `FIXED_BINARY` (22) | `fixed_width` bytes | `BYTES16` when 16 bytes, else `STR` |
+| `UUID` (23) | 16 bytes | `BYTES16` |
+
+The representation step, per column, on the plan sample:
+
+- `NULLABLE` when the sample holds a null, or `more`.
+- `FLOAT64`: the scale is `aura_f64_plan_scale` over the non-null, non-NaN rows (the decimal scale with the
+  smallest estimated size when the few values off its grid are exceptions; 255 for raw bits). At a decimal
+  scale the column has `EXCEPTIONS` when some sample value is off the grid, the sample holds a NaN, or
+  `more`: NaN (any payload), `-0.0`, infinities and every value off the grid are kept bit for bit (4.6).
+- `FLOAT32`: the smallest scale at which every non-null, non-NaN sample value is exact as a float32
+  (`aura_f32_decimal_scale`); it is kept when the first 16,384 sample rows, planned (5.4) and coded as one
+  block of that column alone, take no more bytes that way than as 32-bit patterns (`price_column`), else the
+  column stores the patterns. `EXCEPTIONS` as for `FLOAT64`. A NaN is widened to the double with the same
+  payload bits.
+- `DECIMAL`: `EXCEPTIONS` when a sample value is beyond int64, or `more` and the precision is above 18.
+  A 32-byte value whose upper 16 bytes are not the sign of the lower ones is refused (`AURA_ERR_OVERFLOW`).
+- Then scales are harmonised: `FLOAT64` columns whose smallest exact scale on the sample is the same, but
+  whose planned scales differ, all move to the smallest planned scale when at most 1 value in 16 of each
+  misses that grid (those values are exceptions), else all go back to their exact scale.
+- The time column: the one stated (`AURA_REL_TIME`); else none with `AURA_W_NO_TIME`; else the first
+  `TIMESTAMP` column; else the first integer, `DATE32` or `DATE64` column whose name holds a time word (`ts`,
+  `time`, `timestamp`, `datetime`, `date`, or a word ending in `time` or `timestamp`, words split at
+  punctuation, digits and lower-to-upper case changes). A float time column is stored raw (its block range
+  stays exact), never with exceptions; a decimal, text or time-of-day column is never the time column.
+- Stored order: the time column; then booleans, text, 16-byte columns and integer columns with at most 8
+  distinct values on a sample of 256 rows spread evenly over the plan sample; then the other number columns,
+  ordered by how many others of their series they bound (two columns of one scale are one series when they
+  are within 1/16 of each other on 3 of 4 sample rows where both are valid, and one is always `>=` or `<=`
+  the other); raw floats and float bit patterns last. Ties keep the caller's order.
+- `AURA_REL_SCALE` states a float column's scale (`0..18`, values off it are exceptions; or 255, raw).
+- Then the predictors and contexts are planned (5.4) on the converted sample.
+
+Each later batch is converted to these lanes: a value under a null is replaced by zero (or id 0), text is
+interned in row order (8.1), and a value the plan cannot hold is kept by the column's fallback.
 
 ## 2. Primitive encodings
 
@@ -150,9 +217,9 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `4` (`AURA_VERSION`) |
+| 4 | version | `u8` | `5` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
-| 6 | `num_columns` | `u16` | `1 ..= 255` |
+| 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the header that follows |
 | 12 | `header_crc32` | `u32` | See 2.4 |
 
@@ -165,7 +232,7 @@ The header fields, in order:
 | `block_target` | `uv` | Maximum parent rows per block, `1 ..= 2^24` (default 65536) |
 | `num_groups` | `u8` | `0 ..= 8` |
 | groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes), direction (`u8`, read as `int8`) |
-| `ts_column` | `u8` | Time column index, or `0xFF` for none |
+| `ts_column` | `u16` | Time column number, or `0xFFFF` for none |
 | `key_mode` | `u8` | The book type (7.1): `AURA_KEY_NONE` = 0 (no book), `AURA_KEY_GROUP_PRICE` = 1 (L2 price-level book) |
 | `meta_count` | `uv` | `0 ..= 32` |
 | metadata | | `meta_count` times: key (`uv` length `0 ..= 4096`, then the bytes), value (`uv` length `0 ..= 2^26`, then the bytes) |
@@ -180,16 +247,22 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | Field | Type | Meaning |
 |---|---|---|
 | `name` | `uv` length `1 ..= 63`, then the bytes | Column name |
+| `position` | `uv` | The column's place in the caller's table, `0 .. num_columns - 1`; the positions are a permutation |
+| `type` | `u8` | Logical type, `0 ..= 23` (1.5) |
+| type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. `FIXED_BINARY`: width `uv`. Other types: none |
+| `hold` | `u8` | How the caller's Arrow array held the column: `0` plain, `1` large (64-bit offsets), `2` view, `3` dictionary, then the index type `u8` (`INT8` .. `UINT64`) and `ordered` `u8`. Only for a reader that rebuilds the same Arrow container; the values do not depend on it |
 | `phys_kind` | `u8` | 1.1 |
 | `axis` | `u8` | `0` parent, `1` child |
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
 | `column_flags` | `u8` | 5.3 |
 | `pred_op` | `u8` | Predictor, `0 ..= 15` (5.1) |
-| `ref_a` | `u8` | Reference column A, or `0xFF` |
-| `ref_b` | `u8` | Reference column B, or `0xFF` |
+| `ref_a` | `u16` | Reference column A, or `0xFFFF` |
+| `ref_b` | `u16` | Reference column B, or `0xFFFF` |
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
-| `ctx_column` | `u8` | Context source column, or `0xFF` |
-| `cond_column` | `u8` | Condition column for `OMIT_WHEN_ZERO`, or `0xFF` |
+| `ctx_column` | `u16` | Context source column, or `0xFFFF` |
+| `cond_column` | `u16` | Condition column for `OMIT_WHEN_ZERO`, or `0xFFFF` |
+
+`u16` fields are little-endian.
 
 The `AuraColumn` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
 `pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3).
@@ -199,12 +272,12 @@ The `AuraColumn` struct also has `unit_domain`, a writer-side planning hint that
 The writer checks these rules when it is opened (`writer_init_common`) and again before it writes the
 header. The reader checks the same rules on the header it parsed and refuses the file
 (`AURA_ERR_CORRUPT`) if one fails. Column `i` below is the column being checked. `REF_OK(r)` means: `r` is
-not `0xFF`, column `r` is on the same axis as column `i`, and column `r` is not `BYTES16`.
+not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is not `BYTES16`.
 
-1. `1 <= num_columns <= 255`, `num_groups <= 8`.
+1. `1 <= num_columns <= AURA_MAX_COLUMNS`, `num_groups <= 8`.
 2. For every column: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 15` or
    `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x7F`; `F32` only on `INT64`.
-3. `ref_a`, `ref_b`, `ctx_column` and `cond_column` are each `0xFF` or less than `i`. A column only refers to
+3. `ref_a`, `ref_b`, `ctx_column` and `cond_column` are each `0xFFFF` or less than `i`. A column only refers to
    earlier columns, so columns can be decoded in index order.
 4. `NULLABLE` is not allowed on a `LADDER` or `STATE` column.
 5. A child column requires `num_groups >= 1`. (Groups without child columns are allowed.)
@@ -218,11 +291,12 @@ not `0xFF`, column `r` is on the same axis as column `i`, and column `r` is not 
 9. `LADDER` and `STATE` columns are on the child axis, and `num_groups >= 1`.
 10. A `BYTES16` column has `pred_op` `RAW` (or AUTO before planning).
 11. A `FLIP` column has kind `BOOL`.
-12. If `ctx_mode` is not `NONE`, AUTO or `DEPTH8` and `ctx_column != 0xFF`, then `REF_OK(ctx_column)`.
-13. If `ctx_mode` is `DT_FLIP4` and `ref_a != 0xFF`, then `REF_OK(ref_a)`.
+12. If `ctx_mode` is not `NONE`, AUTO or `DEPTH8` and `ctx_column != 0xFFFF`, then `REF_OK(ctx_column)`.
+13. If `ctx_mode` is `DT_FLIP4` and `ref_a != 0xFFFF`, then `REF_OK(ref_a)`.
 14. An `OMIT_WHEN_ZERO` column has `REF_OK(cond_column)`, `pred_op` `RAW` or `DIFF` (or AUTO before
     planning), and a kind other than `BYTES16`.
-15. If there is a time column, it is a valid column index, on the parent axis, of kind `INT64` or `FLOAT64`.
+15. If there is a time column, it is a valid column index, on the parent axis, of kind `INT64` or `FLOAT64`,
+    and its logical type is an integer, `FLOAT16`, `FLOAT32`, `FLOAT64`, `TIMESTAMP`, `DATE32` or `DATE64`.
 16. At most one `LADDER` column and at most 8 `STATE` columns (`MAX_STATE_COLS`). The `LADDER` and `STATE`
     columns are contiguous: every column between the first and the last of them is itself `LADDER` or
     `STATE`. The book is replayed once, at the last of these columns (7.6), so a column in between could not
@@ -231,6 +305,19 @@ not `0xFF`, column `r` is on the same axis as column `i`, and column `r` is not 
 17. An `EXCEPTIONS` column has kind `FLOAT64` with `scale <= 18`, or kind `INT64`; no `OMIT_WHEN_ZERO`, a
     `pred_op` other than `LADDER` and `STATE`, and it is not the time column. These all read the column's
     ticks, which do not carry the exceptions (4.6).
+
+18. Logical types (`validate_logical`): the positions are a permutation of `0 .. num_columns - 1`; `type <= 23`;
+    `hold <= 3`, index type and `ordered` set only with `hold 3` (index type an integer type, `ordered <= 1`),
+    `hold` 1 or 2 only on `STRING` and `BINARY`; a unit only on `TIMESTAMP` (`0..3`), `TIME32` (`0..1`), `TIME64`
+    (`2..3`) and `DURATION` (`0..3`); a zone only on `TIMESTAMP`; decimal width 4, 8, 16 or 32, precision
+    `1..76`, scale `<= 18`, only on `DECIMAL`; fixed width `1..2^24`, only on `FIXED_BINARY`. The kind fits the
+    type: `NULL` is `BOOL` and `NULLABLE`; `BOOL` is `BOOL`; `FLOAT32` is `FLOAT64` at `scale <= 18`, or `INT64`
+    at scale 0 with `F32`; `FLOAT64` is `FLOAT64`; `DECIMAL` is `INT64`; `STRING` and `BINARY` are `STR`;
+    `FIXED_BINARY` is `BYTES16` at width 16, else `STR`; `UUID` is `BYTES16`; every other type is `INT64` at
+    scale 0. `F32` only on `FLOAT32`.
+
+`aura_schema_add_column` (the explicit-schema writer) gives a column the plain type of its kind: `INT64`
+(`DECIMAL` of width 8, precision 18 at a scale above 0), `FLOAT64`, `BOOL`, `FIXED_BINARY(16)`, `STRING`.
 
 A written file never contains the AUTO value `255` (5.4). The reader refuses a header in which any
 `pred_op` or `ctx_mode` is AUTO (`AURA_ERR_CORRUPT`).
@@ -289,19 +376,20 @@ before it.
 
 ### 3.9 Worked example
 
-A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 82 bytes:
+A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 90 bytes:
 
 ```text
-00  41 55 52 41 04 00 01 00 13 00 00 00 51 02 d1 93   "AURA", version 4, flags 0, 1 column, header_len 19, header CRC
+00  41 55 52 41 05 00 01 00 1b 00 00 00 5e df a0 18   "AURA", version 5, flags 0, 1 column, header_len 27, header CRC
 10  80 80 04                                          block_target = 65536
-13  00 ff 00 00                                       0 groups, ts_column none, key_mode 0, 0 metadata entries
-17  01 76 00 00 00 00 01 ff ff 00 ff ff               column "v": INT64, axis 0, scale 0, flags 0, STEP, refs none
-23  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
+13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
+18  01 76 00 05 00                                    column "v": position 0, type INT64, hold plain
+1d  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff         INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each)
+2b  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
                                                       lane of 3 bytes: L_CONST, special 0, sv(1)
-29  23 06 03 00 00 59 6f 9f 80                        directory: offset 35, len 6, 3 rows, min_ts 0, span 0
+31  2b 06 03 00 00 59 6f 9f 80                        directory: offset 43, len 6, 3 rows, min_ts 0, span 0
                                                       (no time column), block CRC
-32  29 00 00 00 00 00 00 00 29 00 00 00 00 00 00 00   trailer: index_offset 41, dict_offset 41
-42  01 00 00 00 12 60 1d 44 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
+3a  31 00 00 00 00 00 00 00 31 00 00 00 00 00 00 00   trailer: index_offset 49, dict_offset 49
+4a  01 00 00 00 0a c2 c5 ff 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
 ```
 
 ---
@@ -355,7 +443,7 @@ messages still decide the book of the next block).
 
 After them, a column whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` or
 `DELTA_DIFF` stores `sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1). A `FLOAT_EXPR` column
-stores `u8 e`, its expression for this block, `e <= 11`, and `e <= 3` when `ref_b == 0xFF` (5.1).
+stores `u8 e`, its expression for this block, `e <= 11`, and `e <= 3` when `ref_b == 0xFFFF` (5.1).
 
 `x[k]` is the stored value of row `k` of the column inside the block, after null filling (4.4).
 
@@ -598,8 +686,8 @@ item `j` (no `seeded` shift). On a parent column `DEPTH8` gives one class.
 code is 2; otherwise the code is `last + 1` if `last < 4`, else 4. So the codes mean up, flat after up,
 down, flat after down, and no move yet (`td_step`).
 
-A lane gets one class (no contexts) when its mode needs `ctx_column` and `ctx_column == 0xFF`, when
-`DT_FLIP4` has `ref_a == 0xFF`, or when the lane has no items. Group-count lanes, null lanes, omit lanes,
+A lane gets one class (no contexts) when its mode needs `ctx_column` and `ctx_column == 0xFFFF`, when
+`DT_FLIP4` has `ref_a == 0xFFFF`, or when the lane has no items. Group-count lanes, null lanes, omit lanes,
 book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 
 ### 5.3 Column flags (`column_flags`)
@@ -1154,44 +1242,22 @@ the concatenated bytes (`aura_file_str_dict`).
 
 ## 9. Metadata conventions of the Python binding
 
-This section is a convention layered on the core format. The core stores metadata as opaque key/value
-pairs (3.2); the Python binding (`python/aura`) writes and reads the keys below. The Rust binding and the
-C API do not write them. A reader that ignores them still decodes every value; it only loses the logical
-types listed here. User metadata keys may not start with `aura:`, and a file holds at most 32 entries in
+This section is a convention layered on the core format, until the core's book mode takes it over. The
+core stores metadata as opaque key/value pairs (3.2); the Python binding (`python/aura`) writes and reads the
+key below on the order-book files it writes. Logical types are not metadata: every column description
+carries its type (3.3). User metadata keys may not start with `aura:`, and a file holds at most 32 entries in
 total.
 
-### 9.1 `aura:types`
+### 9.1 (removed)
 
-UTF-8 JSON (`encode_types` in `python/aura/_types.py`):
-
-```json
-{"version": 1, "columns": [{"name": "ts", "type": "timestamp[ms]"}, {"name": "px", "type": "double", "nan": "mark"}]}
-```
-
-`columns` lists every column in the order the caller wrote them, which can differ from column order (an
-order-book file stores message columns first; a file written without a schema orders its message columns
-from the data, `_column_order`, so that predictors find their references earlier). The binding uses this order to return columns as written
-(`column_order`). Each entry:
-
-| Field | Value | Meaning |
-|---|---|---|
-| `name` | string | Column name |
-| `type` | string | Arrow-style logical type, for example `int32`, `uint64`, `float`, `double`, `halffloat`, `timestamp[ns, tz=UTC]`, `duration[us]`, `date32[day]`, `decimal128(18, 4)`, `string`, `binary`, `fixed_size_binary[16]`, `dictionary<values=string, indices=int32, ordered=0>`, `null` |
-| `nan` | `"null"` | NaN of a decimal float column is stored as a null (the column is `NULLABLE` and the column has no real nulls); nulls are read back as NaN. |
-| `nan` | `"mark"` | NaN of a decimal float column is stored as the reserved tick value `-9007199254740000` (`_NAN_TICKS`, the double `-9007199254740000 / 10^scale`), read back as NaN. A real value equal to it is refused at write time. |
-| `int` | `true` | Canonical base-10 integer strings (no leading zeros, no `+`, no `-0`) stored in an `INT64` column and formatted back on read. |
-| `tmpl` | `{"lit": hex, "digits": [positions]}` | Fixed-width strings that differ only in digit positions (clock times, zero-padded ids) stored in an `INT64` column as the number formed by the digits at `digits` (at most 18). To read, start from the bytes `lit` (hex of the first dictionary entry) and write the decimal digits of the value into the positions, last position = least significant digit. |
-| `uuid` | `"lower"`, `"upper"`, `"hex-lower"`, `"hex-upper"` | UUID text stored as 16 bytes in a `BYTES16` column; the form gives the spelling (dashed 36 characters, or 32 hex digits) and the letter case. |
-| `outer` | string | Arrow type to cast the column back to on read, when `type` is its plain stored equivalent: `string_view`, `binary_view`, or a dictionary type whose values are numbers (stored decoded). |
-| `bits` | `true` | The IEEE-754 bit pattern of a `float` (32-bit) or `halffloat` value stored as an unsigned integer in an `INT64` column. |
-
-When a column has no entry, the binding assumes the default type of its kind: `int64`, `double`, `bool`,
-`fixed_size_binary[16]` or `string`.
+Format version 4 kept the logical types in an `aura:types` JSON entry of the Python binding. From version 5
+they are fields of the column descriptions (3.3), and the NaN mark, NaN as null and text stored as numbers
+of that entry are gone (NaN is an exception, 4.6).
 
 ### 9.2 `aura:book`
 
-UTF-8 JSON, written when the binding stores a table as an order book (`write_book`, `group_by=`, or the
-automatic folding of wide snapshot tables). Such files have two groups, `bids` (direction -1) and `asks`
+UTF-8 JSON, written when the binding stores a table as an order book (`write_book`, or the automatic
+folding of wide snapshot tables). Such files have two groups, `bids` (direction -1) and `asks`
 (direction +1), `key_mode = AURA_KEY_GROUP_PRICE`, a child price column with `LADDER` and `DEPTH8`, and a
 child quantity column with `STATE`, `ref_a` = the price column and `DEPTH8`.
 
@@ -1202,7 +1268,7 @@ Layout `"flat"`: a table of per-level updates, one row per level.
 | `version` | `1` |
 | `layout` | `"flat"` |
 | `side` | Name of the original side column (not stored as a column; rebuilt from the groups) |
-| `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask; optional `"outer"`: the Arrow type to cast the rebuilt column back to, as `outer` in 9.1 |
+| `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask; optional `"outer"`: the Arrow type to cast the rebuilt column back to (`string_view`, a dictionary type) |
 | `order` | All original column names, in the original order |
 | `message` | Columns stored once per message (parent columns) |
 | `price`, `qty` | Names of the price and quantity columns |
@@ -1233,11 +1299,14 @@ A file with two groups and no `aura:book` key is read as a nested (message plus 
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 4. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 3
+The version byte is 5. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 4
 are not readable by this implementation and must be written again from their source (re-encoded). Version 4
 stores order books by price level number (section 7: a level table and a starting book by level number in every
 block, level numbers in mode 2 or 3 chosen per block); version 3 coded prices against the book and had the
-prefix flags `0x04` and `0x08`, which no longer exist. The reader accepts exactly one version, and refuses a
+prefix flags `0x04` and `0x08`, which no longer exist. Version 5 adds the caller position, the logical type and
+the holding hint to every column description, and makes column numbers (`num_columns` was already `u16`) two
+bytes: `ts_column`, `ref_a`, `ref_b`, `ctx_column` and `cond_column` (3.2, 3.3). The reader accepts exactly one
+version, and refuses a
 prefix flags byte with a bit other than `0x01` and `0x02` set (`AURA_ERR_VERSION`).
 
 A reader must reject (`AURA_ERR_CORRUPT` unless stated) a file that breaks any of the following. The
@@ -1245,12 +1314,12 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 4 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
-  3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= 255`;
+- file length at least 48; magic `"AURA"`; version 5 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+  3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
-- header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4;
+- header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4 (the logical types included);
 - dictionary records as in 8.4;
 - directory: `num_blocks <= directory_bytes / 9` (`/ 10` with groups); for each entry
   `parent_rows <= block_target`; `child_rows <= max(4 * block_target, 262144)` when `parent_rows > 1`,
@@ -1274,7 +1343,10 @@ Block (when decoded):
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
   third lane exactly for `INT64` columns;
 - the block consumed exactly;
-- `STR` ids in range (8.1).
+- `STR` ids in range (8.1);
+- the values of an `INT64` column whose logical type is narrower fit that type: `INT8`, `INT16`, `INT32`,
+  `DATE32`, `TIME32` their signed range, `UINT8`, `UINT16`, `UINT32` and `FLOAT16` (bit patterns) their
+  unsigned range, on every row of the block (the typed writer stores 0 under a null).
 
 The reference reader does not check that the two defined prefix flag bits agree with the header, that a
 starting book holds only levels that rest, the

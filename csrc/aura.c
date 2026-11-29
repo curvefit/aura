@@ -1,4 +1,4 @@
-/* Aura (.aura, format version 4) core
+/* Aura (.aura, format version 5) core
    - Two-axis relational model (Parent + optional Child groups)
    - Causal Column DAG (256-bit deps_mask) + order books by price level number, per block (level table,
      starting book, replay into arrays indexed by level number)
@@ -28,6 +28,7 @@
 #include "core/block_decode.c"
 #include "core/threading.c"
 #include "core/writer.c"
+#include "core/typed_writer.c"
 #include "core/container.c"
 #include "core/reader.c"
 

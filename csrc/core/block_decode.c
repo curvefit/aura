@@ -342,9 +342,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             for (uint32_t j = (uint32_t)ladder_column + 1; j < s->num_columns && !px_needed; j++) {
                 const AuraColumn *sj = &s->columns[j];
                 if (!mask_has(exec_mask, j) || sj->pred_op == AURA_OP_STATE) continue;
-                px_needed = sj->ref_a == (uint8_t)ladder_column || sj->ref_b == (uint8_t)ladder_column ||
-                            sj->ctx_column == (uint8_t)ladder_column ||
-                            ((sj->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sj->cond_column == (uint8_t)ladder_column);
+                px_needed = sj->ref_a == (uint16_t)ladder_column || sj->ref_b == (uint16_t)ladder_column ||
+                            sj->ctx_column == (uint16_t)ladder_column ||
+                            ((sj->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sj->cond_column == (uint16_t)ladder_column);
             }
         }
     }
@@ -383,7 +383,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
         if (op == AURA_OP_FLOAT_EXPR) {
             uint8_t e = br_u8(&r);
-            if (r.err || e >= FEXPR_KERNELS || (e >= 4 && sl->ref_b == 0xFF)) goto fail;
+            if (r.err || e >= FEXPR_KERNELS || (e >= 4 && sl->ref_b == AURA_NO_COLUMN)) goto fail;
             fexpr_k[i] = e;
         }
         if (r.err) goto fail;
@@ -549,16 +549,26 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             int is_const = 0;
 
             if (column_null_lane(sl)) {
-                if (DEC_LANE(&r, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
-                for (int64_t k = 0; k < n; k++) {
-                    if ((uint64_t)res_buf[k] > 1) goto fail;
-                    col_null[i][k] = (uint8_t)res_buf[k];
+                int null_const = 0;
+                if (DEC_LANE(&r, res_buf, NULL, 0, NULL, 1, n, &null_const) < 0) goto fail;
+                if (null_const && n > 0 && res_buf[0] == 0) {
+                    col_null[i] = NULL; /* no null in this block: the column takes the paths of a non-null one */
+                } else {
+                    for (int64_t k = 0; k < n; k++) {
+                        if ((uint64_t)res_buf[k] > 1) goto fail;
+                        col_null[i][k] = (uint8_t)res_buf[k];
+                    }
                 }
             }
 
             if (op == AURA_OP_RAW) {
                 if (DEC_LANE(&r, xv, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
+                if (col_null[i] && !memchr(spc_buf, 1, (size_t)n)) {
+                    col_null[i] = NULL; /* no null in this block (the one special code of the lane is 1) */
+                } else if (col_null[i]) {
+                    memcpy(col_null[i], spc_buf, (size_t)n);
+                    null_fill(xv, col_null[i], n, 1);
+                }
             } else if (op == AURA_OP_STEP) {
                 if (n > 1 && DEC_LANE(&r, xv + 1, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
                 else if (n <= 1 && skip_lane(&r) < 0) goto fail; /* the encoder writes a lane even for 0 rows */
@@ -633,6 +643,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 }
             } else if (op == AURA_OP_DIFF) {
                 if (DEC_LANE(&r, res_buf, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, &is_const) < 0) goto fail;
+                if (col_null[i] && !memchr(spc_buf, 1, (size_t)n)) col_null[i] = NULL; /* no null in this block */
                 const int64_t *restrict va = col_i64[sl->ref_a];
                 if (ref_shift[i] == 0) {
                     if (is_const && res_buf[0] == 0 && !col_null[i])
@@ -710,7 +721,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 }
             } else if (op == AURA_OP_FLOAT_EXPR) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->columns[sl->ref_b] : NULL;
+                const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != AURA_NO_COLUMN ? &s->columns[sl->ref_b] : NULL;
                 const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
                 for (int64_t k = 0; k < n; k++)
                     xv[k] = fexpr_unord(sl, wadd(fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k), res_buf[k]));
@@ -878,17 +889,54 @@ AURA_TGT_AVX2_PASS static int decode_block_avx2_pass(const AuraSchema *s, const 
                                                      const AuraMask *want_mask, AuraColOut *out_cols,
                                                      int64_t **out_group_counts, const DepthSink *dsink, int use_nt);
 #endif
+/* The values of a column whose logical type is narrower than its int64 lane must fit that type (docs/SPEC.md
+   10): int8 .. uint32, date32 and time32, float16 bit patterns. Checked on the int64 output of a block (every
+   row: the writer stores 0 under a null); a file that holds 300 in a uint8 column is damaged. */
+static int check_narrow_out(const AuraSchema *s, const AuraMask *want_mask, const AuraColOut *out_cols,
+                            int64_t p_row0, int64_t c_row0, int64_t n_parent, int64_t n_child) {
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (sl->phys_kind != AURA_KIND_INT64 || !mask_has(want_mask, i)) continue;
+        /* every narrow range is 2^bits values from lo: v fits when (v - lo) >> bits is 0, a branch-free OR
+           over the rows that the compiler vectorizes */
+        int64_t lo;
+        int bits;
+        switch (sl->logical.type) {
+        case AURA_T_INT8:  lo = INT8_MIN;  bits = 8;  break;
+        case AURA_T_INT16: lo = INT16_MIN; bits = 16; break;
+        case AURA_T_INT32: case AURA_T_DATE32: case AURA_T_TIME32: lo = INT32_MIN; bits = 32; break;
+        case AURA_T_UINT8: lo = 0; bits = 8; break;
+        case AURA_T_UINT16: case AURA_T_FLOAT16: lo = 0; bits = 16; break;
+        case AURA_T_UINT32: lo = 0; bits = 32; break;
+        default: continue;
+        }
+        const AuraColOut *o = &out_cols[i];
+        if (!o->data || (o->out_is_f64 & (OUT_F64_BITS | AURA_OUT_BITMAP_VALS))) continue;
+        int64_t n = sl->axis ? n_child : n_parent;
+        const int64_t *v = (const int64_t *)o->data + (sl->axis ? c_row0 : p_row0);
+        uint64_t acc = 0;
+        for (int64_t r = 0; r < n; r++) acc |= ((uint64_t)v[r] - (uint64_t)lo) >> bits;
+        if (acc) return AURA_ERR_CORRUPT;
+    }
+    return AURA_OK;
+}
+
 /* decode_block of the instruction-set variant in use (AURA_ISA=scalar: the baseline pass) */
 static int decode_block_isa(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws, const uint8_t *buf,
                             int64_t len, int64_t exp_parent, int64_t exp_child, int64_t child_before,
                             int64_t p_row0, int64_t c_row0, const AuraMask *exec_mask, const AuraMask *want_mask,
                             AuraColOut *out_cols, int64_t **out_group_counts, const DepthSink *dsink, int use_nt) {
+    int rc;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2)
-        return decode_block_avx2_pass(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0,
-                                      c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+        rc = decode_block_avx2_pass(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0,
+                                    c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+    else
 #endif
-    return decode_block(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0,
-                        exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+        rc = decode_block(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0,
+                          exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+    if (rc == AURA_OK && out_cols)
+        rc = check_narrow_out(s, want_mask, out_cols, p_row0, c_row0, exp_parent, exp_child);
+    return rc;
 }
 #endif

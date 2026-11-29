@@ -1,36 +1,24 @@
-"""Logical column types: what the caller wrote, and how each type maps onto Aura's physical kinds.
+"""Logical column types: Python and Arrow objects to the core's typed columns, and back.
 
-Aura's core stores five physical kinds (int64, fixed-point/raw float64, bool, 16-byte binary, dictionary
-string). Everything else a caller can hand us - int8, uint64, float32, timestamps with a unit and a zone,
-dates, decimals, binary - is a *logical* type layered on one of those. The logical type of every column is
-recorded in the file metadata (key ``aura:types``) as an Arrow-style type string such as ``int32``,
-``timestamp[ns, tz=UTC]`` or ``decimal128(18, 4)`` so that reading returns exactly what was written.
+A column is described by an Arrow-style type string such as ``int32``, ``timestamp[ns, tz=UTC]`` or
+``decimal128(18, 4)``; ``spec`` turns it into the core's ``AuraLogical`` (stored in the file's column
+descriptions) and ``logical_of`` turns a stored ``AuraLogical`` back into the string. How a column is stored
+is the core's decision.
 """
 
 from __future__ import annotations
 
 import functools
-import json
 import re
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from ._core import (
-    AURA_KIND_BOOL,
-    AURA_KIND_BYTES16,
-    AURA_KIND_FLOAT64,
-    AURA_KIND_INT64,
-    AURA_KIND_STR,
-    AURA_COL_NULLABLE,
-    AURA_COL_UNSIGNED,
-)
+from ._core import AuraLogicalC
 
-META_TYPES = "aura:types"
 META_BOOK = "aura:book"
 
-_QNAN_BITS = np.uint64(0x7FF8000000000000)
 _INT_TYPES = {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"}
 _STRINGY = {"string", "large_string", "binary", "large_binary"}
 _UNIT_SECONDS = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
@@ -504,62 +492,84 @@ def _check_names(names: list[str]) -> None:
 
 
 # --------------------------------------------------------------------------------------------------
-# Logical -> physical plan
+# Type strings <-> the core's AuraLogical
 # --------------------------------------------------------------------------------------------------
 
-@dataclass
-class Plan:
-    """How one column is physically stored. Fixed when a file's schema is created."""
-
-    name: str
-    logical: str
-    kind: int
-    scale: int = 0
-    flags: int = 0
-    domain: int = 0          # planner hint: 1 = time
-    nan_null: bool = False   # float NaN is stored as a null (and restored as NaN)
-    nan_mark: bool = False   # float NaN is stored as a reserved tick value (see _nan_mark)
-    int_string: bool = False  # canonical base-10 integer strings stored as int64
-    outer: str | None = None  # Arrow type restored on read (string_view, a numeric dictionary)
-    uuid: str | None = None  # UUID text stored as 16 bytes: "lower"/"upper" (dashed), "hex-lower"/"hex-upper"
-    template: Any = None     # fixed-layout digit strings ("09:30:00.123") stored as int64: see _template_strings
-    bits: bool = False       # float16/float32 IEEE bit pattern stored in an integer lane
-    exact_scale: int | None = None  # planner only: smallest decimal scale every value fits (255: none)
-    verified_arr: Any = None        # planner only: first-batch values already verified exact at `scale`
-
-    def meta(self) -> dict[str, Any]:
-        d: dict[str, Any] = {"name": self.name, "type": self.logical}
-        if self.nan_null:
-            d["nan"] = "null"
-        elif self.nan_mark:
-            d["nan"] = "mark"
-        if self.int_string:
-            d["int"] = True
-        if self.template is not None:
-            d["tmpl"] = self.template
-        if self.uuid is not None:
-            d["uuid"] = self.uuid
-        if self.outer is not None:
-            d["outer"] = self.outer
-        if self.bits:
-            d["bits"] = True
-        return d
+# AuraType codes (csrc/aura.h)
+T_NULL, T_BOOL, T_INT8, T_INT16, T_INT32, T_INT64, T_UINT8, T_UINT16, T_UINT32, T_UINT64 = range(10)
+T_FLOAT16, T_FLOAT32, T_FLOAT64, T_DECIMAL, T_TIMESTAMP, T_DATE32, T_DATE64, T_TIME32, T_TIME64 = range(10, 19)
+T_DURATION, T_STRING, T_BINARY, T_FIXED_BINARY, T_UUID = range(19, 24)
+HOLD_PLAIN, HOLD_LARGE, HOLD_VIEW, HOLD_DICT = range(4)
+_UNITS = ("s", "ms", "us", "ns")
+_PLAIN = {"null": T_NULL, "bool": T_BOOL, "int8": T_INT8, "int16": T_INT16, "int32": T_INT32, "int64": T_INT64,
+          "uint8": T_UINT8, "uint16": T_UINT16, "uint32": T_UINT32, "uint64": T_UINT64, "halffloat": T_FLOAT16,
+          "float": T_FLOAT32, "double": T_FLOAT64, "date32": T_DATE32, "date64": T_DATE64,
+          "string": T_STRING, "large_string": T_STRING, "binary": T_BINARY, "large_binary": T_BINARY}
+_NAME_OF = {v: k for k, v in _PLAIN.items() if not k.startswith("large")}
+_NAME_OF.update({T_DATE32: "date32[day]", T_DATE64: "date64[ms]"})
 
 
-def encode_types(plans: list[Plan], order: list[str] | None = None) -> bytes:
-    by = {p.name: p for p in plans}
-    names = order if order is not None else [p.name for p in plans]
-    return json.dumps({"version": 1, "columns": [by[n].meta() for n in names if n in by]},
-                      separators=(",", ":")).encode("utf-8")
+def spec(logical: str, outer: str | None = None) -> AuraLogicalC:
+    """The core's description of a column of type string ``logical`` (``outer``: how Arrow held it)."""
+    lg = AuraLogicalC()
+    inner = logical
+    m = _RE_DICT.match(logical)
+    if m:  # a dictionary of text: the value type, held as a dictionary
+        inner = m.group(1)
+        lg.hold, lg.dict_index, lg.dict_ordered = HOLD_DICT, _PLAIN[m.group(2)], int(m.group(3))
+    b = base_type(inner)
+    if b in _PLAIN:
+        lg.type = _PLAIN[b]
+        if inner.startswith("large_") and lg.hold == HOLD_PLAIN:
+            lg.hold = HOLD_LARGE
+    elif b == "decimal":
+        bits, prec, scale = decimal_params(inner)
+        lg.type, lg.dec_width, lg.dec_precision, lg.dec_scale = T_DECIMAL, bits // 8, prec, scale
+    elif b in ("timestamp", "duration", "time32", "time64"):
+        lg.type = {"timestamp": T_TIMESTAMP, "duration": T_DURATION, "time32": T_TIME32, "time64": T_TIME64}[b]
+        lg.unit = _UNITS.index(time_unit(inner))
+        if b == "timestamp":
+            arg = _RE_PARAM.match(inner).group(2)  # type: ignore[union-attr]
+            tz = arg.split(",", 1)[1].strip()[3:] if "," in arg else ""
+            lg.tz = tz.encode("utf-8")
+    elif b == "fixed_size_binary":
+        lg.type, lg.fixed_width = T_FIXED_BINARY, int(_RE_PARAM.match(inner).group(2))  # type: ignore[union-attr]
+    else:
+        raise AuraTypeError(f"unsupported type {logical}")
+    if outer == "uuid":
+        lg.type, lg.fixed_width = T_UUID, 0
+    elif outer in ("string_view", "binary_view"):
+        lg.hold = HOLD_VIEW
+    elif outer is not None:  # a numeric dictionary, stored decoded
+        m = _RE_DICT.match(outer)
+        if m:
+            lg.hold, lg.dict_index, lg.dict_ordered = HOLD_DICT, _PLAIN[m.group(2)], int(m.group(3))
+    return lg
 
 
-def decode_types(raw: bytes | None) -> dict[str, dict[str, Any]]:
-    if not raw:
-        return {}
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-        cols = doc.get("columns", []) if isinstance(doc, dict) else []
-        return {c["name"]: c for c in (cols if isinstance(cols, list) else [])
-                if isinstance(c, dict) and isinstance(c.get("name"), str)}
-    except (ValueError, KeyError, AttributeError, UnicodeDecodeError):
-        return {}
+def logical_of(lg: Any) -> tuple[str, str | None]:
+    """(type string, outer type string or None) of a stored AuraLogical: the inverse of ``spec``."""
+    t = int(lg.type)
+    if t == T_UUID:
+        return "fixed_size_binary[16]", "uuid"
+    if t == T_DECIMAL:
+        w = int(lg.dec_width) * 8
+        s = f"decimal{w}({int(lg.dec_precision)}, {int(lg.dec_scale)})"
+    elif t in (T_TIMESTAMP, T_DURATION, T_TIME32, T_TIME64):
+        unit = _UNITS[int(lg.unit)]
+        name = {T_TIMESTAMP: "timestamp", T_DURATION: "duration", T_TIME32: "time32", T_TIME64: "time64"}[t]
+        tz = lg.tz.decode("utf-8", errors="replace")
+        s = f"timestamp[{unit}, tz={tz}]" if tz else f"{name}[{unit}]"
+    elif t == T_FIXED_BINARY:
+        s = f"fixed_size_binary[{int(lg.fixed_width)}]"
+    else:
+        s = _NAME_OF[t]
+    hold = int(lg.hold)
+    if hold == HOLD_LARGE:
+        return "large_" + s, None
+    if hold == HOLD_VIEW:
+        return s, ("string_view" if t == T_STRING else "binary_view")
+    if hold == HOLD_DICT:
+        d = f"dictionary<values={s}, indices={_NAME_OF[int(lg.dict_index)]}, ordered={int(lg.dict_ordered)}>"
+        return (d, None) if t in (T_STRING, T_BINARY) else (s, d)
+    return s, None

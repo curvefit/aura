@@ -109,9 +109,9 @@ def test_narrow_float_time_column(dt):
 
 
 def test_decimal_float_bounds_round_toward_the_range():
-    t = np.round(np.arange(40) * 0.01 + 1.0, 2)  # stored as ticks at scale 2
+    t = np.round(np.arange(40) * 0.01 + 1.0, 2)  # a float time column is stored raw (its block range stays exact)
     b = aura.write_bytes(_table(t), ts="t", block_size=BS)
-    assert aura.info(b)["columns"][0]["decimals"] == 2
+    assert aura.info(b)["columns"][0]["decimals"] is None
     v = np.arange(len(t))
     for lo, hi in [(1.234, 1.256), (1.23, 1.25), (1, 1.2), (1.0, None), (None, 1.005), (1.105, 1.105)]:
         _check_reads(b, t, lo, hi, v)
@@ -169,7 +169,7 @@ def test_core_selects_blocks_in_the_order_of_the_time_column():
     # float32 bits on an F32 column (AUTO) and float16 bits on a plain int64 column (by order)
     for width, flags, order, dt, ut in [(32, C.AURA_COL_F32, 0, np.float32, np.uint32), (16, 0, 5, np.float16, np.uint16)]:
         vals = (-6.5 + np.arange(12)).astype(dt)  # [-6.5..-3.5], [-2.5..0.5], [1.5..4.5]
-        S = schema([dict(name="t", kind=0, flags=flags)], block_target=4, ts_column=0)
+        S = schema([dict(name="t", kind=0, flags=flags, lt=11 if flags else 5)], block_target=4, ts_column=0)
         rc, data, _ = write(S, [(12, 0, None, [i64(vals.view(ut).astype(np.int64))])])
         assert rc == 0
         fb = lambda x: int(np.array(x, dt).view(ut))  # noqa: E731

@@ -1,15 +1,15 @@
-//! Float storage: raw IEEE bits, exactness checks for decimal scales, opt-in rounding (finding 5), and
-//! bit-exact `floats(true)` reads (finding 9).
+//! Float storage: raw IEEE bits, exactness checks for decimal scales of explicit schemas (finding 5),
+//! stated scales of the typed writer, and bit-exact `floats(true)` reads (finding 9).
 
 use aura::{Batch, Col, Column, ErrorKind, File, Schema, Writer, RAW_FLOAT_SCALE};
 
-fn write_floats(col: Column, round: bool) -> aura::Result<Vec<f64>> {
+/// Through an explicit schema (the column's scale as given)
+fn write_floats(col: Column, _round: bool) -> aura::Result<Vec<f64>> {
     let b = Batch::new(vec![
         ("ts", Column::Int64((0..col.len() as i64).collect())),
         ("x", col),
     ])?;
     let mut w = Writer::create_memory(&b.infer_schema()?)?;
-    w.set_float_rounding(round);
     w.write_batch(&b)?;
     let got = File::from_bytes(w.finish_into_vec()?)?.query().finish()?;
     Ok(got.column("x").unwrap().as_f64().unwrap().to_vec())
@@ -54,7 +54,7 @@ fn inexact_decimal_values_are_errors_naming_column_row_and_value() {
         msg.contains("column 'x' row 3: -0.0 is not exactly representable with 2 decimals"),
         "{msg}"
     );
-    assert!(msg.contains("set_float_rounding"), "{msg}");
+    assert!(msg.contains("with_exceptions"), "{msg}");
 
     let e = write_floats(Column::decimal_f64(vec![1.0, 2.0, f64::NAN], 0), false).unwrap_err();
     assert!(e.to_string().contains("row 2: NaN"), "{e}");
@@ -94,18 +94,33 @@ fn null_rows_are_not_checked() {
 }
 
 #[test]
-fn rounding_is_opt_in_and_still_rejects_non_finite_values() {
-    let got = write_floats(Column::decimal_f64(vec![1.234, 2.0, -0.0, 0.126], 2), true).unwrap();
-    assert_eq!(got, vec![1.23, 2.0, 0.0, 0.13]);
-    for bad in [f64::NAN, f64::INFINITY, -1e300] {
-        let e = write_floats(Column::decimal_f64(vec![1.0, bad], 2), true).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::OutOfRange);
-        assert!(e.to_string().contains("column 'x' row 1"), "{e}");
-        assert!(
-            e.to_string().contains("cannot be stored with 2 decimals"),
-            "{e}"
-        );
-    }
+fn a_stated_scale_keeps_every_value_exactly() {
+    // the typed writer (write_to_vec): a decimal_f64 column states its scale, and values off that grid
+    // (-0.0, NaN with any payload, infinities, extra decimals) are exceptions, bit for bit
+    let mut v = HOSTILE.to_vec();
+    v.push(f64::from_bits(0x7ff8_dead_beef_0001));
+    let b = Batch::new(vec![
+        ("ts", Column::Int64((0..v.len() as i64).collect())),
+        ("x", Column::decimal_f64(v.clone(), 2)),
+    ])
+    .unwrap();
+    let f = File::from_bytes(aura::write_to_vec(&b).unwrap()).unwrap();
+    let info = f
+        .schema()
+        .column(f.schema().column_index("x").unwrap())
+        .unwrap();
+    assert_eq!((info.decimals, info.exceptions), (Some(2), true));
+    let got = f.query().finish().unwrap();
+    let a: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+    let g: Vec<u64> = got
+        .column("x")
+        .unwrap()
+        .as_f64()
+        .unwrap()
+        .iter()
+        .map(|x| x.to_bits())
+        .collect();
+    assert_eq!(a, g);
 }
 
 struct Rng(u64);
@@ -239,8 +254,7 @@ fn exceptions_keep_values_off_the_decimal_grid() {
     ] {
         v[r] = x;
     }
-    let (scale, miss) = aura::plan_f64_scale(&v);
-    assert_eq!((scale, miss), (1, 5));
+    let scale = 1;
     let schema = Schema::new([
         Col::timestamp("ts"),
         Col::float("px", scale).with_exceptions(),
@@ -270,7 +284,9 @@ fn exceptions_keep_values_off_the_decimal_grid() {
         assert_eq!(a, g);
     }
     // the same prices as raw doubles take far more room
-    let raw = aura::write_to_vec(
+    let raw_schema = Schema::new([Col::timestamp("ts"), Col::float_raw("px")]).unwrap();
+    let mut w = Writer::create_memory(&raw_schema).unwrap();
+    w.write_batch(
         &Batch::new(vec![
             ("ts", Column::Int64((0..v.len() as i64).collect())),
             ("px", Column::raw_f64(v.clone())),
@@ -278,6 +294,7 @@ fn exceptions_keep_values_off_the_decimal_grid() {
         .unwrap(),
     )
     .unwrap();
+    let raw = w.finish_into_vec().unwrap();
     assert!(
         bytes.len() * 2 < raw.len(),
         "{} vs {}",

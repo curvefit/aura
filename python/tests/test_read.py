@@ -179,7 +179,8 @@ def test_writer_rejects_inconsistent_batches(tmp_path: Path) -> None:
         w.finish()
 
 
-def test_writer_with_explicit_schema_and_presets() -> None:
+def test_decimal_columns_with_off_grid_values_nan_and_nulls_round_trip() -> None:
+    """No schema: the core finds the decimals, keeps a value off the grid and NaN as exceptions, and nulls."""
     r = np.random.default_rng(3)
     n = 5000
     ts = 1_767_225_600_000 + np.arange(n) * 60_000
@@ -187,28 +188,21 @@ def test_writer_with_explicit_schema_and_presets() -> None:
     c = np.round(o + r.integers(-4, 5, n) * 0.25, 2)
     data = {"ts": ts, "open": o, "close": c, "high": np.maximum(o, c) + 0.25, "low": np.minimum(o, c) - 0.25,
             "volume": r.integers(1, 1000, n).astype(np.float64)}
-    b = aura.write_bytes(data, schema=aura.candles(2, 0), block_size=512)
+    b = aura.write_bytes(data, block_size=512)
     got = aura.read(b, start="2026-01-01T02:00:00Z", end="2026-01-01T05:00:00Z")
     assert len(got["ts"]) == 181
     for k in data:
         assert_arrays_identical(got[k], data[k][120:301], k)
     bad = dict(data, open=data["open"].copy())
-    bad["open"][17] = 100.123  # not a 2-decimal price
-    with pytest.raises(aura.AuraTypeError, match=r"'open'.*row 17.*2 decimal places"):
-        aura.write_bytes(bad, schema=aura.candles(2, 0))
-    lossy = aura.read(aura.write_bytes(bad, schema=aura.candles(2, 0), lossy=True))
-    assert lossy["open"][17] == 100.12
-
-    tr = {"ts": ts, "side": r.random(n) < 0.5, "price": o, "qty": np.round(r.integers(1, 9999, n) / 10_000, 4)}
-    got = aura.read(aura.write_bytes(tr, schema=aura.trades(2, 4)))
-    for k in tr:
-        assert_arrays_identical(got[k], tr[k], k)
-    nan_px = np.array([1.5, np.nan, 2.5, np.nan])
-    assert_arrays_identical(aura.read(aura.write_bytes({"p": nan_px}, schema=aura.Schema({"p": "price(1)"})))["p"], nan_px)
-    custom = aura.Schema({"ts": "timestamp", "px": "price(3)?", "tag": "str", "raw": "float"})
+    bad["open"][17] = 100.123  # not a 2-decimal price: an exception, exact
+    got = aura.read(aura.write_bytes(bad, block_size=512))
+    for k in bad:
+        assert_arrays_identical(got[k], bad[k], k)
+    nan_px = np.array([1.5, np.nan, 2.5, np.nan, -0.0, float("inf")])
+    assert_arrays_identical(aura.read(aura.write_bytes({"p": nan_px}))["p"], nan_px)
     d = {"ts": ts, "px": pa.array(np.round(o, 3), mask=r.random(n) < 0.1), "tag": pa.array(r.choice(["a", "b"], n)),
          "raw": r.normal(0, 1, n)}
-    got = aura.read(aura.write_bytes(d, schema=custom), as_arrow=True)
+    got = aura.read(aura.write_bytes(d), as_arrow=True)
     assert got["px"].equals(pa.chunked_array([d["px"]])) and got["tag"].to_pylist() == d["tag"].to_pylist()
     assert_arrays_identical(got["raw"].to_numpy(), d["raw"])
 
@@ -356,19 +350,31 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
         with pytest.raises(aura.AuraError, match=name):
             aura.read(data, verify_crc=False)
     old = bytearray(good)
-    for v in (1, 2, 3):
+    for v in (1, 2, 3, 4):
         old[4] = v
-        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 4.*re-encode"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 5.*re-encode"):
             aura.read(bytes(old))
-    old[4] = 5
-    with pytest.raises(aura.AuraError, match="version 5.*reads version 4.*newer release"):
+    old[4] = 6
+    with pytest.raises(aura.AuraError, match="version 6.*reads version 5.*newer release"):
         aura.read(bytes(old))
 
 
 def test_digit_templates_format_like_floor_division() -> None:
-    """Clock-time and zero-padded id columns are formatted back in the core; any stored integer (negative
-    ones from a damaged file included) and any layout give what Python's floor division gives."""
-    from aura import _template_format
+    """The core's digit-template formatter (aura_template_format, for text stored as numbers in step P-B): any
+    integer (negative ones from a damaged file included) and any layout give what Python's floor division gives."""
+    import ctypes
+
+    lib = aura._core.load_lib()
+
+    def _template_format(vals, layout):
+        lit = np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8)
+        v = np.ascontiguousarray(vals, dtype=np.int64)
+        pos = np.ascontiguousarray(layout["digits"], dtype=np.int32)
+        out = np.empty((len(v), len(lit)), dtype=np.uint8)
+        assert lib.aura_template_format(v.ctypes.data, len(v), lit.ctypes.data, len(lit), pos.ctypes.data,
+                                        len(pos), out.ctypes.data) == 0
+        return out
+    assert ctypes
 
     def reference(vals, layout):
         out = np.tile(np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8), (len(vals), 1))
@@ -393,9 +399,9 @@ def _stream(batches, **kw):
     return w.finish()
 
 
-def test_streamed_text_of_integers_uuids_and_clock_times_is_stored_as_numbers() -> None:
-    """A streaming Writer judges text columns on every batch held before the plan (not the first batch
-    alone), and converts later batches against the layout it chose."""
+def test_streamed_text_of_integers_uuids_and_clock_times_round_trips() -> None:
+    """Text of integers, UUIDs and clock times written in batches comes back exactly. Until the core stores
+    such text as numbers (step P-B) it is dictionary text."""
     g = np.random.default_rng(4)
     n, step = 30_000, 1_000
     ids = np.array([str(x) for x in 6_000_000_000 + np.cumsum(g.integers(1, 50, n))])
@@ -410,15 +416,15 @@ def test_streamed_text_of_integers_uuids_and_clock_times_is_stored_as_numbers() 
     got = aura.read(b)
     assert all(got[k].tolist() == v.tolist() for k, v in t.items())
     storage = {c["name"]: c["storage"] for c in aura.info(b)["columns"]}
-    assert storage == {"id": "int64", "uuid": "bytes16", "clock": "int64"}, storage
+    assert storage == {"id": "str", "uuid": "str", "clock": "str"}, storage
 
 
-def test_streamed_batch_that_breaks_the_text_layout_is_refused_clearly() -> None:
+def test_streamed_batch_that_breaks_a_text_layout_round_trips() -> None:
     w = aura.Writer(None, block_size=4096)
-    w.write({"id": np.array([str(x) for x in range(10_000, 15_000)])})
-    with pytest.raises(aura.AuraTypeError, match="declare it"):
-        w.write({"id": np.array(["A7"] * 10)})
-    w.close()
+    first = np.array([str(x) for x in range(10_000, 15_000)])
+    w.write({"id": first})
+    w.write({"id": np.array(["A7"] * 10)})
+    assert aura.read(w.finish())["id"].tolist() == first.tolist() + ["A7"] * 10
 
 
 def test_where_filters_blocks_and_rows_across_types() -> None:

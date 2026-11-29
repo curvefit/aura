@@ -224,7 +224,9 @@ impl File {
 
     /// The file's schema (with the predictors the writer chose).
     pub fn schema(&self) -> Schema {
-        let raw = unsafe { *ffi::aura_file_schema(self.ptr) };
+        let mut raw = ffi::AuraSchema::boxed();
+        // SAFETY: the core's schema lives as long as the file; one plain struct copy into the box
+        unsafe { std::ptr::copy_nonoverlapping(ffi::aura_file_schema(self.ptr), &mut *raw, 1) };
         Schema { raw }
     }
 
@@ -396,7 +398,8 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    /// Skip `aura:types` metadata interpretation and return the raw stored columns in schema column order
+    /// Skip the logical types (float bit lanes, binary text, the caller's order) and return the stored
+    /// columns as stored, in schema column order
     /// (default `false`).
     pub fn raw_columns(mut self, yes: bool) -> Self {
         self.raw_columns = yes;

@@ -15,7 +15,7 @@ from ctypes import (
     c_char_p,
     c_int,
     c_int8,
-    c_int16,
+    c_uint16,
     c_int32,
     c_int64,
     c_uint8,
@@ -25,8 +25,10 @@ from ctypes import (
 )
 from pathlib import Path
 
-AURA_MAX_COLUMNS = 255
-AURA_MASK_WORDS = 4
+AURA_MAX_COLUMNS = 1024
+AURA_MASK_WORDS = AURA_MAX_COLUMNS // 64
+AURA_NO_COLUMN = 0xFFFF
+AURA_MAX_TZ = 63
 AURA_TS_AUTO = -1
 AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
@@ -93,22 +95,39 @@ AURA_OUT_BITMAP_VALS = 0x40
 AURA_OUT_BITMAP_NULLS = 0x80
 
 
+class AuraLogicalC(Structure):
+    _fields_ = [
+        ("type", c_uint8),
+        ("unit", c_uint8),
+        ("hold", c_uint8),
+        ("dict_index", c_uint8),
+        ("dict_ordered", c_uint8),
+        ("dec_width", c_uint8),
+        ("dec_precision", c_uint8),
+        ("dec_scale", c_uint8),
+        ("fixed_width", c_uint32),
+        ("tz", c_char * (AURA_MAX_TZ + 1)),
+    ]
+
+
 class AuraColumnC(Structure):
     _fields_ = [
         ("name", c_char * AURA_MAX_NAME),
+        ("logical", AuraLogicalC),
+        ("position", c_uint32),
         ("phys_kind", c_uint8),
         ("axis", c_uint8),
         ("scale", c_uint8),
         ("column_flags", c_uint8),
         ("pred_op", c_uint8),
-        ("ref_a", c_uint8),
-        ("ref_b", c_uint8),
         ("ctx_mode", c_uint8),
-        ("ctx_column", c_uint8),
-        ("cond_column", c_uint8),
+        ("ref_a", c_uint16),
+        ("ref_b", c_uint16),
+        ("ctx_column", c_uint16),
+        ("cond_column", c_uint16),
         ("unit_domain", c_uint8),
         ("pred_param", c_uint8),
-        ("_pad", c_uint8 * 4),
+        ("_pad", c_uint8 * 2),
     ]
 
 
@@ -117,7 +136,7 @@ class AuraSchemaC(Structure):
         ("num_columns", c_uint32),
         ("block_target", c_uint32),
         ("num_groups", c_uint8),
-        ("ts_column", c_int16),
+        ("ts_column", c_int32),
         ("key_mode", c_uint8),
         ("profile", c_uint8),
         ("group_names", (c_char * AURA_MAX_NAME) * AURA_MAX_GROUPS),
@@ -137,6 +156,43 @@ class AuraMaskC(Structure):
         for i in columns:
             m.w[i >> 6] |= 1 << (i & 63)
         return m
+
+
+class AuraArrayInC(Structure):
+    _fields_ = [
+        ("values", c_void_p),
+        ("offsets", c_void_p),
+        ("validity", c_void_p),
+        ("offset", c_int64),
+        ("flags", c_uint32),
+        ("dict_offsets", c_void_p),
+        ("dict_bytes", c_void_p),
+        ("dict_len", c_int64),
+    ]
+
+
+class AuraColumnSpecC(Structure):
+    _fields_ = [("name", c_char_p), ("type", AuraLogicalC)]
+
+
+class AuraRelationC(Structure):
+    _fields_ = [("kind", c_uint8), ("code", c_uint8), ("column", c_char_p)]
+
+
+class AuraMetaC(Structure):
+    _fields_ = [("key", c_char_p), ("value", c_void_p), ("value_len", c_uint32)]
+
+
+class AuraWriteOptionsC(Structure):
+    _fields_ = [
+        ("flags", c_uint32),
+        ("block_rows", c_uint32),
+        ("profile", c_uint8),
+        ("meta", POINTER(AuraMetaC)),
+        ("nmeta", c_uint32),
+        ("relations", POINTER(AuraRelationC)),
+        ("nrelations", c_uint32),
+    ]
 
 
 class AuraBlockInfoC(Structure):
@@ -289,10 +345,18 @@ def load_lib() -> ctypes.CDLL:
 
     lib.aura_schema_add_column.argtypes = [
         POINTER(AuraSchemaC), c_char_p, c_uint8, c_uint8, c_uint8,
-        c_uint8, c_uint8, c_uint8, c_uint8, c_uint8, c_uint8,
+        c_uint8, c_uint8, c_uint16, c_uint16, c_uint8, c_uint16,
     ]
     lib.aura_schema_add_column.restype = c_int
 
+    lib.aura_writer_open.argtypes = [
+        POINTER(c_void_p), c_char_p, POINTER(AuraColumnSpecC), c_uint32, POINTER(AuraWriteOptionsC),
+    ]
+    lib.aura_writer_open.restype = c_int
+    lib.aura_writer_write.argtypes = [c_void_p, POINTER(AuraArrayInC), c_int64]
+    lib.aura_writer_write.restype = c_int
+    lib.aura_last_error.argtypes = []
+    lib.aura_last_error.restype = c_char_p
     lib.aura_writer_open_file.argtypes = [POINTER(c_void_p), c_char_p, POINTER(AuraSchemaC)]
     lib.aura_writer_open_file.restype = c_int
     lib.aura_writer_open_buf.argtypes = [POINTER(c_void_p), POINTER(AuraSchemaC)]

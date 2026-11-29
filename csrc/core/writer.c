@@ -228,6 +228,7 @@ struct AuraWriter {
     int64_t       *st_gc[AURA_MAX_GROUPS];
     int64_t        st_p, st_c, st_cap_p, st_cap_c;
     int            failed;     /* first error from coding staged rows; the writer is unusable after it */
+    TypedIn       *typed;      /* aura_writer_open: the typed columns in front of this writer (typed_writer.c) */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -242,6 +243,23 @@ static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
     return AURA_OK;
 }
 
+/* The caller's position and logical type of a column (docs/SPEC.md 3.3): position, type, the type's
+   parameters, the holding hint. A decimal's scale is the column's scale field. */
+static void bw_logical(BufW *hw, const AuraColumn *sl) {
+    const AuraLogical *lg = &sl->logical;
+    bw_uv(hw, sl->position);
+    bw_u8(hw, lg->type);
+    switch (lg->type) {
+    case AURA_T_TIMESTAMP: bw_u8(hw, lg->unit); bw_str(hw, lg->tz); break;
+    case AURA_T_TIME32: case AURA_T_TIME64: case AURA_T_DURATION: bw_u8(hw, lg->unit); break;
+    case AURA_T_DECIMAL: bw_u8(hw, lg->dec_width); bw_u8(hw, lg->dec_precision); break;
+    case AURA_T_FIXED_BINARY: bw_uv(hw, lg->fixed_width); break;
+    default: break;
+    }
+    bw_u8(hw, lg->hold);
+    if (lg->hold == AURA_HOLD_DICT) { bw_u8(hw, lg->dict_index); bw_u8(hw, lg->dict_ordered); }
+}
+
 static int writer_write_header(AuraWriter *w) {
     int rc = validate_schema(&w->schema);
     if (rc != AURA_OK) return rc;
@@ -253,7 +271,7 @@ static int writer_write_header(AuraWriter *w) {
         bw_str(&hw, w->schema.group_names[g]);
         bw_u8(&hw, (uint8_t)w->schema.group_dirs[g]);
     }
-    bw_u8(&hw, w->schema.ts_column < 0 ? 0xFF : (uint8_t)w->schema.ts_column);
+    bw_u16le(&hw, w->schema.ts_column < 0 ? (uint16_t)AURA_NO_COLUMN : (uint16_t)w->schema.ts_column);
     bw_u8(&hw, w->schema.key_mode);
     bw_uv(&hw, w->nmeta);
     for (uint32_t m = 0; m < w->nmeta; m++) {
@@ -264,16 +282,17 @@ static int writer_write_header(AuraWriter *w) {
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
         const AuraColumn *sl = &w->schema.columns[i];
         bw_str(&hw, sl->name);
+        bw_logical(&hw, sl);
         bw_u8(&hw, sl->phys_kind);
         bw_u8(&hw, sl->axis);
         bw_u8(&hw, sl->scale);
         bw_u8(&hw, sl->column_flags);
         bw_u8(&hw, sl->pred_op);
-        bw_u8(&hw, sl->ref_a);
-        bw_u8(&hw, sl->ref_b);
+        bw_u16le(&hw, sl->ref_a);
+        bw_u16le(&hw, sl->ref_b);
         bw_u8(&hw, sl->ctx_mode);
-        bw_u8(&hw, sl->ctx_column);
-        bw_u8(&hw, sl->cond_column);
+        bw_u16le(&hw, sl->ctx_column);
+        bw_u16le(&hw, sl->cond_column);
     }
     if (hw.err) { free(hw.data); return hw.err; }
 
@@ -860,6 +879,10 @@ int aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_ro
 int aura_writer_finish(AuraWriter *w) {
     if (!w || w->finished) return AURA_ERR_ARGS;
     if (w->failed) return w->failed;
+    if (w->typed) {
+        int rc = typed_finish(w);
+        if (rc != AURA_OK) return (w->failed = rc);
+    }
     {
         int rc = writer_flush_stage(w, 1);
         if (rc != AURA_OK) return (w->failed = rc);
@@ -945,6 +968,7 @@ int aura_writer_book_counts(const AuraWriter *w, AuraBookCounts *out) {
 
 void aura_writer_close(AuraWriter *w) {
     if (!w) return;
+    typed_free(w->typed);
     if (w->fp) fclose(w->fp);
     free(w->mem_out.data);
     free(w->blk_buf.data);

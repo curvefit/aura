@@ -66,15 +66,15 @@ fn writer_in_missing_directory() {
 
 #[test]
 fn schema_limits_have_specific_messages() {
-    let many: Vec<Col> = (0..256).map(|i| Col::int(&format!("c{i}"))).collect();
+    let many: Vec<Col> = (0..1025).map(|i| Col::int(&format!("c{i}"))).collect();
     let e = Schema::new(many).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Schema);
     assert!(
-        e.to_string().contains("too many columns: 256 (max 255)"),
+        e.to_string().contains("too many columns: 1025 (max 1024)"),
         "{e}"
     );
-    let max: Vec<Col> = (0..255).map(|i| Col::int(&format!("c{i}"))).collect();
-    assert_eq!(Schema::new(max).unwrap().num_columns(), 255);
+    let max: Vec<Col> = (0..1024).map(|i| Col::int(&format!("c{i}"))).collect();
+    assert_eq!(Schema::new(max).unwrap().num_columns(), 1024);
 
     let long = "x".repeat(64);
     let e = Schema::new([Col::int(&long)]).unwrap_err();

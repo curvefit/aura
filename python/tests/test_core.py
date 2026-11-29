@@ -252,7 +252,7 @@ def _schema_cases():
             schema([dict(name="k", kind=0), dict(name="q", kind=0, op=STATE, ra=0)]),
             (n, 0, None, [i64(np.arange(n)), i64(np.arange(n))])),
         "signed step without a side column": (
-            schema([dict(name="px", kind=0, op=SIGNED_STEP, ra=255)]), (n, 0, None, [i64(np.arange(n))])),
+            schema([dict(name="px", kind=0, op=SIGNED_STEP, ra=capi.NO)]), (n, 0, None, [i64(np.arange(n))])),
         "parent column predicted from a child column": (
             schema([dict(name="c", kind=0, axis=1), dict(name="p", kind=0, op=DIFF, ra=0)], num_groups=1),
             (n, 1, one, [i64([0]), i64(np.arange(n))])),

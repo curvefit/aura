@@ -33,7 +33,9 @@ fn uv(b: &[u8], p: &mut usize) -> u64 {
     }
 }
 
-/// Offsets of the header fields the tests mutate: (ts_column byte, per-column offset of the 10 column bytes).
+/// Offsets of the header fields the tests mutate: (ts_column u16, per-column offset of the 14 bytes that
+/// follow the logical type: kind, axis, scale, flags, predictor, ref_a u16, ref_b u16, context, context
+/// column u16, condition column u16).
 fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
     let ncolumns = u16::from_le_bytes(file[6..8].try_into().unwrap()) as usize;
     let mut p = 16;
@@ -45,7 +47,7 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
         p += l + 1;
     }
     let ts = p;
-    p += 2; // ts_column, key_mode
+    p += 3; // ts_column u16, key_mode
     let nmeta = uv(file, &mut p);
     for _ in 0..nmeta {
         let kl = uv(file, &mut p) as usize;
@@ -58,14 +60,35 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
         let l = uv(file, &mut p) as usize;
         let name = String::from_utf8(file[p..p + l].to_vec()).unwrap();
         p += l;
+        uv(file, &mut p); // position
+        let t = file[p];
+        p += 1;
+        match t {
+            14 => {
+                p += 1;
+                let zl = uv(file, &mut p) as usize;
+                p += zl;
+            }
+            17..=19 => p += 1,
+            13 => p += 2,
+            22 => {
+                uv(file, &mut p);
+            }
+            _ => {}
+        }
+        let hold = file[p];
+        p += 1;
+        if hold == 3 {
+            p += 2;
+        }
         columns.push((name, p));
-        p += 10;
+        p += 14;
     }
     assert_eq!(p, 16 + hlen(file));
     (ts, columns)
 }
 
-/// Field offsets inside the 10 column bytes
+/// Field offsets inside the 14 column bytes
 const KIND: usize = 0;
 const AXIS: usize = 1;
 const FLAGS: usize = 3;
@@ -235,7 +258,7 @@ fn candles_file() -> Vec<u8> {
         ),
     ])
     .unwrap();
-    let mut w = Writer::create_memory(&Schema::candles(2, 4).unwrap().with_block_size(64)).unwrap();
+    let mut w = Writer::open_memory(&aura::WriteOptions::new().block_size(64)).unwrap();
     w.write_batch(&b).unwrap();
     w.finish_into_vec().unwrap()
 }
@@ -253,6 +276,7 @@ fn report_cases_are_rejected() {
     let flat = flat_file();
     let (ts, columns) = layout(&flat);
     assert!(!exercise(mutate(&flat, ts, 0x39)));
+    assert!(!exercise(mutate(&flat, ts + 1, 0x01))); // column 256 + ts: past the column count
 
     // SNAP_CLEAR on a child column (used to crash the core)
     let book = book_file();
@@ -271,12 +295,14 @@ fn report_cases_are_rejected() {
     let mut b = candles.clone();
     b[vol + OP] = ffi::AURA_OP_DIFF;
     b[vol + REF_A] = 0xFF;
+    b[vol + REF_A + 1] = 0xFF;
     fix_header_crc(&mut b);
     assert!(!exercise(b));
 
     // cross-axis reference, unknown kind, bad axis
     let price = columns_b.iter().find(|s| s.0 == "price").unwrap().1;
     assert!(!exercise(mutate(&book, qty + REF_A, 0)));
+    assert!(!exercise(mutate(&book, qty + REF_A + 1, 1))); // reference 256 + price: not an earlier column
     let v = columns.iter().find(|s| s.0 == "v").unwrap().1;
     assert!(!exercise(mutate(&flat, v + KIND, 9)));
     assert!(!exercise(mutate(&book, price + AXIS, 0)));

@@ -1,7 +1,7 @@
 //! How the stored values of a time column compare, for range reads.
 //!
 //! The block directory keeps the smallest and largest stored value of the time column as `i64`. For a
-//! raw `f64`, a Python `float32` / `float16` bit lane or a Python `uint64` column those `i64`s do not
+//! raw `f64`, a `float32` / `float16` bit lane or a `uint64` column those `i64`s do not
 //! sort like the values; the core maps them to keys that do (`aura_file_select_blocks_by`), and the row
 //! filter here uses the same keys (`docs/SPEC.md` 3.7).
 
@@ -10,13 +10,11 @@ use std::os::raw::c_int;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::ffi;
-use crate::py_types::{PyEncoding, PyTypes};
 use crate::read::File;
 use crate::schema::{Schema, RAW_FLOAT_SCALE};
 
-/// Order of the time column `ti` (`ffi::AURA_ORDER_*`): from the column, and from the Python binding's
-/// `aura:types` for the unsigned and float16 columns the column does not describe.
-pub(crate) fn ts_order(f: &File, schema: &Schema, ti: usize) -> c_int {
+/// Order of the time column `ti` (`ffi::AURA_ORDER_*`): from its logical type and kind (`docs/SPEC.md` 1.3).
+pub(crate) fn ts_order(_f: &File, schema: &Schema, ti: usize) -> c_int {
     let sl = &schema.raw().columns[ti];
     if sl.phys_kind == ffi::AURA_KIND_FLOAT64 {
         return if sl.scale == RAW_FLOAT_SCALE {
@@ -28,10 +26,9 @@ pub(crate) fn ts_order(f: &File, schema: &Schema, ti: usize) -> c_int {
     if sl.column_flags & ffi::AURA_COL_F32 != 0 {
         return ffi::AURA_ORDER_F32;
     }
-    let py = PyTypes::from_file(f, schema).ok().flatten();
-    match py.as_ref().and_then(|p| p.column(ti)) {
-        Some(s) if s.is_uint64 => ffi::AURA_ORDER_UINT64,
-        Some(s) if matches!(s.encoding, Some(PyEncoding::Float16Bits)) => ffi::AURA_ORDER_F16,
+    match sl.logical.type_ {
+        ffi::AURA_T_UINT64 => ffi::AURA_ORDER_UINT64,
+        ffi::AURA_T_FLOAT16 => ffi::AURA_ORDER_F16,
         _ => ffi::AURA_ORDER_INT64,
     }
 }

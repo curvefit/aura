@@ -2,10 +2,12 @@
 
 use std::os::raw::{c_char, c_int, c_void};
 
-pub const AURA_MAX_COLUMNS: usize = 255;
-pub const AURA_MASK_WORDS: usize = 4;
-pub const AURA_TS_AUTO: i16 = -1;
-pub const AURA_TS_NONE: i16 = -2;
+pub const AURA_MAX_COLUMNS: usize = 1024;
+pub const AURA_MASK_WORDS: usize = AURA_MAX_COLUMNS / 64;
+pub const AURA_NO_COLUMN: u16 = 0xFFFF;
+pub const AURA_MAX_TZ: usize = 63;
+pub const AURA_TS_AUTO: i32 = -1;
+pub const AURA_TS_NONE: i32 = -2;
 pub const AURA_MAX_GROUPS: usize = 8;
 pub const AURA_MAX_NAME: usize = 64;
 pub const AURA_MAX_META: usize = 32;
@@ -76,24 +78,127 @@ pub const AURA_ERR_VERSION: c_int = -6;
 pub const AURA_ERR_SCHEMA: c_int = -7;
 pub const AURA_ERR_OVERFLOW: c_int = -8;
 pub const AURA_ERR_ISA: c_int = -9;
+pub const AURA_ERR_TYPE: c_int = -10;
+
+/* Logical types (AuraType) */
+pub const AURA_T_NULL: u8 = 0;
+pub const AURA_T_BOOL: u8 = 1;
+pub const AURA_T_INT64: u8 = 5;
+pub const AURA_T_UINT64: u8 = 9;
+pub const AURA_T_FLOAT16: u8 = 10;
+pub const AURA_T_FLOAT32: u8 = 11;
+pub const AURA_T_FLOAT64: u8 = 12;
+pub const AURA_T_DECIMAL: u8 = 13;
+pub const AURA_T_STRING: u8 = 20;
+pub const AURA_T_BINARY: u8 = 21;
+pub const AURA_T_FIXED_BINARY: u8 = 22;
+pub const AURA_T_UUID: u8 = 23;
+
+pub const AURA_IN_BOOL_BYTES: u32 = 0x01;
+pub const AURA_IN_NULL_BYTES: u32 = 0x02;
+pub const AURA_IN_OFFSETS64: u32 = 0x04;
+pub const AURA_IN_DICT: u32 = 0x08;
+
+pub const AURA_REL_TIME: u8 = 1;
+pub const AURA_REL_SCALE: u8 = 2;
+pub const AURA_W_NO_TIME: u32 = 0x01;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraLogical {
+    pub type_: u8,
+    pub unit: u8,
+    pub hold: u8,
+    pub dict_index: u8,
+    pub dict_ordered: u8,
+    pub dec_width: u8,
+    pub dec_precision: u8,
+    pub dec_scale: u8,
+    pub fixed_width: u32,
+    pub tz: [c_char; AURA_MAX_TZ + 1],
+}
+
+impl AuraLogical {
+    /// A type without parameters.
+    pub fn of(type_: u8) -> Self {
+        Self {
+            type_,
+            unit: 0,
+            hold: 0,
+            dict_index: 0,
+            dict_ordered: 0,
+            dec_width: 0,
+            dec_precision: 0,
+            dec_scale: 0,
+            fixed_width: 0,
+            tz: [0; AURA_MAX_TZ + 1],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraArrayIn {
+    pub values: *const c_void,
+    pub offsets: *const c_void,
+    pub validity: *const u8,
+    pub offset: i64,
+    pub flags: u32,
+    pub dict_offsets: *const c_void,
+    pub dict_bytes: *const u8,
+    pub dict_len: i64,
+}
+
+#[repr(C)]
+pub struct AuraColumnSpec {
+    pub name: *const c_char,
+    pub type_: AuraLogical,
+}
+
+#[repr(C)]
+pub struct AuraRelation {
+    pub kind: u8,
+    pub code: u8,
+    pub column: *const c_char,
+}
+
+#[repr(C)]
+pub struct AuraMeta {
+    pub key: *const c_char,
+    pub value: *const u8,
+    pub value_len: u32,
+}
+
+#[repr(C)]
+pub struct AuraWriteOptions {
+    pub flags: u32,
+    pub block_rows: u32,
+    pub profile: u8,
+    pub meta: *const AuraMeta,
+    pub nmeta: u32,
+    pub relations: *const AuraRelation,
+    pub nrelations: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct AuraColumn {
     pub name: [c_char; AURA_MAX_NAME],
+    pub logical: AuraLogical,
+    pub position: u32,
     pub phys_kind: u8,
     pub axis: u8,
     pub scale: u8,
     pub column_flags: u8,
     pub pred_op: u8,
-    pub ref_a: u8,
-    pub ref_b: u8,
     pub ctx_mode: u8,
-    pub ctx_column: u8,
-    pub cond_column: u8,
+    pub ref_a: u16,
+    pub ref_b: u16,
+    pub ctx_column: u16,
+    pub cond_column: u16,
     pub unit_domain: u8,
     pub pred_param: u8,
-    pub _pad: [u8; 4],
+    pub _pad: [u8; 2],
 }
 
 #[repr(C)]
@@ -102,7 +207,7 @@ pub struct AuraSchema {
     pub num_columns: u32,
     pub block_target: u32,
     pub num_groups: u8,
-    pub ts_column: i16,
+    pub ts_column: i32,
     pub key_mode: u8,
     pub profile: u8,
     pub group_names: [[c_char; AURA_MAX_NAME]; AURA_MAX_GROUPS],
@@ -157,6 +262,22 @@ pub struct AuraBlockBuf {
     pub hi: [*mut i64; AURA_MAX_COLUMNS],
 }
 
+impl AuraSchema {
+    /// A zeroed schema on the heap: the struct holds `AURA_MAX_COLUMNS` columns (about 170 KB), too much
+    /// to move around on a thread's stack.
+    pub fn boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: the layout is non-zero; every field of AuraSchema is valid when all bits are zero
+        unsafe {
+            let p = std::alloc::alloc_zeroed(layout) as *mut Self;
+            if p.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(p)
+        }
+    }
+}
+
 /// Set of columns: bit `i` of `w[i / 64]` selects column `i`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -195,10 +316,10 @@ extern "C" {
         scale: u8,
         column_flags: u8,
         pred_op: u8,
-        ref_a: u8,
-        ref_b: u8,
+        ref_a: u16,
+        ref_b: u16,
         ctx_mode: u8,
-        ctx_column: u8,
+        ctx_column: u16,
     ) -> c_int;
     pub fn aura_plan_auto(
         s: *mut AuraSchema,
@@ -207,6 +328,16 @@ extern "C" {
         group_counts: *const *const i64,
         cols: *const AuraColIn,
     ) -> c_int;
+
+    pub fn aura_writer_open(
+        out: *mut *mut AuraWriter,
+        path: *const c_char,
+        columns: *const AuraColumnSpec,
+        ncolumns: u32,
+        opt: *const AuraWriteOptions,
+    ) -> c_int;
+    pub fn aura_writer_write(w: *mut AuraWriter, columns: *const AuraArrayIn, rows: i64) -> c_int;
+    pub fn aura_last_error() -> *const c_char;
 
     pub fn aura_writer_open_file(
         out: *mut *mut AuraWriter,

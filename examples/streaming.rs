@@ -1,16 +1,15 @@
-//! Streaming writer: write a trades file in several batches with a hand-picked schema, then read a time
-//! window back and scan the file block by block.
+//! Streaming writer: write a trades file in several batches (the core decides how each column is
+//! stored), then read a time window back and scan the file block by block.
 //!
 //! Run with `cargo run --release --example streaming`.
 
-use aura::{read, scan, Batch, Column, Schema, Writer};
+use aura::{read, scan, Batch, Column, WriteOptions, Writer};
 
 fn main() -> aura::Result<()> {
     let path = std::env::temp_dir().join("aura_example_streaming.aura");
 
     // ts, side, price (2 decimals), qty (0 decimals), seq
-    let schema = Schema::trades(2, 0, true)?.with_block_size(50_000);
-    let mut w = Writer::create(&path, &schema)?;
+    let mut w = Writer::open(&path, &WriteOptions::new().block_size(50_000))?;
     w.set_metadata("symbol", b"ESZ6")?;
 
     let (mut ts, mut px, mut seq) = (1_700_000_000_000i64, 500_000i64, 0i64);
@@ -28,7 +27,7 @@ fn main() -> aura::Result<()> {
             cols.3.push(1 + (i % 9) as i64);
             cols.4.push(seq);
         }
-        // Columns are matched to the schema by name, in any order
+        // Columns are matched to the first batch's by name, in any order
         let b = Batch::new(vec![
             ("seq", Column::Int64(cols.4)),
             ("ts", Column::Int64(cols.0)),
@@ -54,7 +53,7 @@ fn main() -> aura::Result<()> {
     w.finish()?;
 
     let f = aura::File::open(&path)?;
-    let (t0, t1) = f.time_range().expect("the trades preset has a time column");
+    let (t0, t1) = f.time_range().expect("ts is the time column");
     println!(
         "wrote {} rows in {} blocks, {} bytes, time {t0} .. {t1}",
         f.parent_rows(),

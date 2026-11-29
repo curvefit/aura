@@ -153,7 +153,7 @@ fn test_flat_presets_and_dirty_candles() {
     }
 
     // 2. Dirty / Broken Candles (high < open, low > close, off-grid timestamp jumps)
-    let candle_schema = Schema::candles(2, 4).unwrap().with_block_size(128);
+    let candle_opts = aura::WriteOptions::new().block_size(128);
     let cn = 600usize;
     let mut cts = Vec::with_capacity(cn);
     let mut open = Vec::with_capacity(cn);
@@ -221,7 +221,7 @@ fn test_flat_presets_and_dirty_candles() {
         ),
     ])
     .unwrap();
-    let mut cw = Writer::create_memory(&candle_schema).unwrap();
+    let mut cw = Writer::open_memory(&candle_opts).unwrap();
     cw.write_batch(&cbatch).unwrap();
     let cbytes = cw.finish_into_vec().unwrap();
     let cf = File::from_bytes(cbytes).unwrap();

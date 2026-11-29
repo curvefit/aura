@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import aura
+import capi
 from aura._core import AURA_CTX_DEPTH8, AURA_OP_STATE
 from conftest import assert_arrays_identical, assert_tables_identical
 from test_book import check_depth, simulate
@@ -67,7 +68,7 @@ def check_same(flat: dict, b: bytes, threads: int = 1) -> None:
 def test_round_trip_and_depth(block_size: int, threads: int) -> None:
     flat, expect = simulate(4000, snap_every=700)
     b = aura.write_book(None, flat, block_size=block_size)
-    assert b[4] == 4 and b[5] & ~0x03 == 0  # format version 4; no prefix flag beyond the child axis and metadata
+    assert b[4] == 5 and b[5] & ~0x03 == 0  # format version 5; no prefix flag beyond the child axis and metadata
     check_same(flat, b, threads)
     for depth in (1, 5, 20):
         check_depth(aura.read(b, depth=depth, threads=threads), expect, depth)
@@ -155,12 +156,10 @@ def two_state_book(msgs: int = 1500, seed: int = 5):
 
 def test_two_state_columns() -> None:
     par, groups, child = two_state_book()
-    schema = aura.book(1, 0, extra_child={"orders": "int64"})
-    raw = schema._raw
-    idx = {raw.columns[i].name.decode(): i for i in range(raw.num_columns)}
-    sl = raw.columns[idx["orders"]]
-    sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
-    b = aura.write_bytes(par, schema=schema, child_data=child, groups=groups, block_size=200)
+    def configure(raw, idx):
+        sl = raw.columns[idx["orders"]]
+        sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
+    b = capi.nested_write(par, groups, child, book=(1, 0), configure=configure, block_size=200)
     by = {c["name"]: c for c in aura.info(b)["columns"]}
     assert by["orders"]["predictor"] == "state"
     back = aura.read(b, nested=True)
@@ -333,13 +332,11 @@ def undo_book(msgs: int, seed: int, *, jump_at: int | None = None, jump: int = 0
 
 
 def write_undo_book(par, groups, child, block_size: int) -> bytes:
-    schema = aura.book(1, 0, extra_child={"orders": "int64", "age": "int64"})
-    raw = schema._raw
-    idx = {raw.columns[i].name.decode(): i for i in range(raw.num_columns)}
-    for nm in ("orders", "age"):
-        sl = raw.columns[idx[nm]]
-        sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
-    b = aura.write_bytes(par, schema=schema, child_data=child, groups=groups, block_size=block_size)
+    def configure(raw, idx):
+        for nm in ("orders", "age"):
+            sl = raw.columns[idx[nm]]
+            sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
+    b = capi.nested_write(par, groups, child, book=(1, 0), configure=configure, block_size=block_size)
     by = {c["name"]: c for c in aura.info(b)["columns"]}
     assert all(by[k]["predictor"] == "state" for k in ("qty", "orders", "age"))
     return b
@@ -388,13 +385,12 @@ def test_a_snapshot_that_lists_a_resting_level_twice_still_clears_the_others() -
     msgs += [(4, True, [(98.0, 1.0), (98.0, 2.0), (99.5, 1.0)], [(102.0, 5.0), (100.5, 1.0)])]  # nothing stale
     msgs += [(5, True, [(97.0, 1.0)], [(103.0, 1.0)])]                         # every old level stale
     levels = [lv for m in msgs for lv in (m[2] + m[3])]
-    schema = aura.book(1, 0)
-    b = aura.write_bytes({"ts": np.array([m[0] for m in msgs], np.int64),
-                          "is_snapshot": np.array([m[1] for m in msgs], bool)}, schema=schema,
-                         child_data={"price": np.array([lv[0] for lv in levels]),
-                                     "qty": np.array([lv[1] for lv in levels])},
-                         groups=[("bids", -1, np.array([len(m[2]) for m in msgs], np.int64)),
-                                 ("asks", 1, np.array([len(m[3]) for m in msgs], np.int64))], block_size=64)
+    b = capi.nested_write({"ts": np.array([m[0] for m in msgs], np.int64),
+                           "is_snapshot": np.array([m[1] for m in msgs], bool)},
+                          [("bids", -1, np.array([len(m[2]) for m in msgs], np.int64)),
+                           ("asks", 1, np.array([len(m[3]) for m in msgs], np.int64))],
+                          {"price": np.array([lv[0] for lv in levels]), "qty": np.array([lv[1] for lv in levels])},
+                          book=(1, 0), block_size=64)
     top = aura.read(b, depth=4)
     nan = float("nan")
     want_bids = [[99.5, 99.0, 98.5, nan], [99.5, nan, nan, nan], [99.5, 98.0, nan, nan], [99.5, 98.0, nan, nan],

@@ -214,6 +214,12 @@ static inline uint64_t rd64le(const uint8_t *p) {
     return (uint64_t)rd32le(p) | ((uint64_t)rd32le(p + 4) << 32);
 }
 
+static inline uint16_t br_u16le(BufR *r) {
+    if (r->end - r->p < 2) { r->err = AURA_ERR_CORRUPT; return 0; }
+    uint16_t v = rd16le(r->p);
+    r->p += 2;
+    return v;
+}
 static inline uint32_t br_u32le(BufR *r) {
     if (r->end - r->p < 4) { r->err = 1; return 0; }
     uint32_t v = rd32le(r->p);
