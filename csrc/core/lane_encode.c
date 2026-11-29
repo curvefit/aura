@@ -1,0 +1,764 @@
+/* lane_encode.c: lane encoder: chooses and writes a lane's mode (L_EMPTY, L_CONST, L_SPARSE, L_BYTES16,
+   L_RAW64, L_CDE with its escape classes, L_RLE, L_SPLIT).
+   May call: util, isa, rans.
+   docs/SPEC.md: 6.1-6.3, 6.5, 6.8-6.10. Included by the unity file csrc/aura.c. */
+
+/* Escape class with 2 sub-MSB mantissa bits (CF_SUB2) and optional 10^e (CF_DECIMAL):
+   Class u16 layout:
+     bits 0..6  : bl (0..64)
+     bit  7     : sign (0=pos, 1=neg; always 0 when CF_UNSIGNED)
+     bits 8..9  : mant2 (0..3, sub-MSB bits for bl >= 2)
+     bits 10..14: dec_exp e (0..18)
+   Total possible classes = 19 * 1024 = 19456 < 20480! */
+#define MAX_ECLS 20480
+
+static inline uint16_t cde_class(int64_t x, int is_unsigned, int use_dec, uint64_t *out_raw, int *out_nbits) {
+    uint64_t u = is_unsigned ? (uint64_t)x : uabs64(x);
+    int sgn = is_unsigned ? 0 : (x < 0 ? 1 : 0);
+    int e = 0;
+    if (use_dec && u > 0) {
+        while (e < 18 && (u % 10ULL) == 0) { u /= 10ULL; e++; }
+    }
+    int bl = bitlen64(u);
+    int mant = 0, nb = 0;
+    uint64_t rb = 0;
+    if (bl == 2) {
+        mant = (int)(u & 1ULL);
+    } else if (bl >= 3) {
+        nb = bl - 3;
+        mant = (int)((u >> nb) & 3ULL);
+        rb = (nb == 64) ? u : (u & ((1ULL << nb) - 1ULL));
+    }
+    *out_raw = rb;
+    *out_nbits = nb;
+    return (uint16_t)(bl | (sgn << 7) | (mant << 8) | (e << 10));
+}
+
+typedef struct {
+    int64_t  x;
+    uint32_t cnt;
+    uint16_t cls;
+    uint8_t  nbits;
+} DictCand;
+
+static int cmp_cand_cnt(const void *a, const void *b) {
+    const DictCand *p = (const DictCand *)a, *q = (const DictCand *)b;
+    if (p->cnt != q->cnt) return p->cnt > q->cnt ? -1 : 1;
+    return p->x < q->x ? -1 : (p->x > q->x ? 1 : 0);
+}
+
+static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
+    if (n == 0) { bw_u8(w, L_EMPTY); return 0; }
+    bw_u8(w, L_BYTES16);
+    uint64_t lo0 = rd64le(b16), hi0 = rd64le(b16 + 8);
+    uint64_t diff_lo = 0, diff_hi = 0;
+    for (int64_t i = 1; i < n; i++) {
+        diff_lo |= rd64le(b16 + 16 * i) ^ lo0;
+        diff_hi |= rd64le(b16 + 16 * i + 8) ^ hi0;
+    }
+    uint64_t mask_lo = ~diff_lo, mask_hi = ~diff_hi;
+    int shared = __builtin_popcountll(mask_lo) + __builtin_popcountll(mask_hi);
+    int free_b = 128 - shared;
+    int64_t packed_bytes = 33 + (n * free_b + 7) / 8;
+    if (shared < 6 || packed_bytes >= 16 * n + 1) {
+        bw_u8(w, 0); /* raw */
+        bw_bytes(w, b16, 16 * n);
+        return w->err ? -1 : 0;
+    }
+    bw_u8(w, 1); /* masked */
+    int bmi2 = have_bmi2();
+    bw_u64le(w, mask_lo); bw_u64le(w, mask_hi);
+    bw_u64le(w, lo0 & mask_lo); bw_u64le(w, hi0 & mask_hi);
+    BitW bw = {w, 0, 0};
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t vlo = rd64le(b16 + 16 * i), vhi = rd64le(b16 + 16 * i + 8);
+        if (diff_lo) bitw_put(&bw, pext64(vlo, diff_lo, bmi2), __builtin_popcountll(diff_lo));
+        if (diff_hi) bitw_put(&bw, pext64(vhi, diff_hi, bmi2), __builtin_popcountll(diff_hi));
+    }
+    bitw_flush(&bw);
+    return w->err ? -1 : 0;
+}
+
+/* Encode an integer/special lane into length-prefixed block bytes.
+   - vals[0..n): residual values (ignored when spec[i] != 0)
+   - spec[0..n): NULL if no special sentinels; else 0 = normal, 1..n_spec = special code 0..n_spec-1
+   - ext[0..n): optional structural context 0..nctx-1 */
+/* level: LANE_TOP may also try the modes made of sub-lanes (L_RLE, L_SPLIT), LANE_SUB writes modes 0..5 only (a
+   sub-lane, so hostile files cannot nest lanes), LANE_CDE skips straight to L_CDE (the constant and sparse
+   checks already failed). */
+enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
+
+/* Verbatim 64-bit fallback lane (L_RAW64, docs/SPEC.md 6.10) */
+static int enc_lane_raw64(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec, int64_t n) {
+    int hs = 0;
+    if (spec && n_spec > 0) {
+        for (int64_t i = 0; i < n; i++) {
+            if (spec[i] > (uint8_t)n_spec) return -1;
+            if (spec[i]) hs = 1;
+        }
+    }
+    int64_t body_len = 2 + 8 * n + (hs ? n : 0);
+    bw_uv(out_w, (uint64_t)body_len);
+    bw_u8(out_w, L_RAW64);
+    bw_u8(out_w, (uint8_t)hs);
+    if (bw_reserve(out_w, 8 * n + (hs ? n : 0)) < 0) return -1;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (!hs) {
+        memcpy(out_w->data + out_w->len, vals, 8 * (size_t)n);
+        out_w->len += 8 * n;
+    } else
+#endif
+    {
+        uint8_t *dst = out_w->data + out_w->len;
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t u = (hs && spec[i]) ? 0ULL : (uint64_t)vals[i];
+            for (int b = 0; b < 8; b++) dst[8 * i + b] = (uint8_t)(u >> (8 * b));
+        }
+        out_w->len += 8 * n;
+    }
+    if (hs) {
+        memcpy(out_w->data + out_w->len, spec, (size_t)n);
+        out_w->len += n;
+    }
+    return out_w->err ? -1 : 0;
+}
+
+/* Items i and j are the same: the same special code, or both normal with the same value */
+static inline int lane_item_eq(const int64_t *vals, const uint8_t *spec, int64_t i, int64_t j) {
+    uint8_t a = spec ? spec[i] : 0, b = spec ? spec[j] : 0;
+    return a == b && (a || vals[i] == vals[j]);
+}
+
+/* L_RLE body into w (framed like any lane): uv R, the R run values (with the lane's specials), the R run
+   lengths minus one. Neither sub-lane has contexts: a context belongs to a row, not to a run. */
+static int enc_lane_rle(BufW *w, const int64_t *vals, const uint8_t *spec, int n_spec, int64_t n, int64_t R,
+                        int allow_copy, int profile) {
+    int64_t *rv = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    int64_t *rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    uint8_t *rs = spec ? (uint8_t *)malloc((size_t)R) : NULL;
+    BufW lw = {0};
+    int rc = -1;
+    if (!rv || !rl || (spec && !rs)) goto out;
+    int64_t j = -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (i == 0 || !lane_item_eq(vals, spec, i, i - 1)) {
+            j++;
+            rv[j] = (spec && spec[i]) ? 0 : vals[i];
+            if (rs) rs[j] = spec[i];
+            rl[j] = 0;
+        } else {
+            rl[j]++;
+        }
+    }
+    if (j + 1 != R) goto out;
+    bw_u8(&lw, L_RLE);
+    bw_uv(&lw, (uint64_t)R);
+    if (enc_lane_base(&lw, rv, rs, n_spec, NULL, 1, R, allow_copy, profile, LANE_SUB, NULL, NULL) < 0 ||
+        enc_lane_base(&lw, rl, NULL, 0, NULL, 1, R, 0, profile, LANE_SUB, NULL, NULL) < 0 || lw.err) goto out;
+    bw_uv(w, (uint64_t)lw.len);
+    bw_bytes(w, lw.data, lw.len);
+    rc = w->err ? -1 : 0;
+out:
+    free(rv); free(rl); free(rs); free(lw.data);
+    return rc;
+}
+
+/* Mantissa width B of the lane if its items look like IEEE bit patterns: float32 patterns (stored unsigned)
+   reach bit 29 or above, float64 patterns bit 60 or above; 0 otherwise */
+static int split_bits(const int64_t *vals, int64_t n) {
+    uint64_t any = 0;
+    int neg = 0;
+    for (int64_t i = 0; i < n; i++) { any |= (uint64_t)vals[i]; neg |= vals[i] < 0; }
+    int bl = bitlen64(any);
+    if (!neg && bl >= 30 && bl <= 32) return 23;
+    if (bl >= 61) return 52;
+    return 0;
+}
+
+/* L_SPLIT body into w (framed like any lane): u8 B, a lane of the items shifted right by B (sign and
+   exponent, with the lane's contexts), then the low B bits of every item packed LSB-first */
+static int enc_lane_split(BufW *w, const int64_t *vals, const uint8_t *ext, int nctx, int64_t n, int B,
+                          int allow_copy, int profile) {
+    int64_t *hi = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    BufW lw = {0};
+    int rc = -1;
+    if (!hi) return -1;
+    for (int64_t i = 0; i < n; i++) hi[i] = (int64_t)((uint64_t)vals[i] >> B);
+    bw_u8(&lw, L_SPLIT);
+    bw_u8(&lw, (uint8_t)B);
+    if (enc_lane_base(&lw, hi, NULL, 0, ext, nctx, n, allow_copy, profile, LANE_SUB, NULL, NULL) < 0) goto out;
+    uint64_t mask = (1ULL << B) - 1;
+    BitW bits = {&lw, 0, 0};
+    for (int64_t i = 0; i < n; i++) bitw_put(&bits, (uint64_t)vals[i] & mask, B);
+    bitw_flush(&bits);
+    if (lw.err) goto out;
+    bw_uv(w, (uint64_t)lw.len);
+    bw_bytes(w, lw.data, lw.len);
+    rc = w->err ? -1 : 0;
+out:
+    free(hi); free(lw.data);
+    return rc;
+}
+
+static int enc_lane_int(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
+                        const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile) {
+    return enc_lane_base(out_w, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_TOP, NULL, NULL);
+}
+
+static int enc_lane_hinted(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
+                           const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile,
+                           const ColumnHint *in_hint, ColumnHint *out_hint) {
+    return enc_lane_base(out_w, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_TOP, in_hint, out_hint);
+}
+
+static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level,
+                         const ColumnHint *in_hint, ColumnHint *out_hint) {
+    const ColumnHint *ih = (profile == AURA_PROFILE_SMALL) ? NULL : in_hint;
+    BufW lw = {0};
+    int64_t  *x_own = NULL;
+    int16_t  *dist = NULL;
+    uint16_t *sym = NULL;
+    HistHT    ht = {0};
+    DictCand *cand = NULL, *cand_copy = NULL;
+    int rc = -1;
+
+    if (n == 0) {
+        bw_uv(out_w, 1);
+        bw_u8(out_w, L_EMPTY);
+        return out_w->err ? -1 : 0;
+    }
+
+    /* Check constant lane (only when no mixed special/normal values) */
+    if (level != LANE_CDE) {
+        uint8_t sp0 = spec ? spec[0] : 0;
+        int64_t v0  = sp0 ? 0 : vals[0];
+        int all_same = 1;
+        for (int64_t i = 1; i < n; i++) {
+            uint8_t spi = spec ? spec[i] : 0;
+            if (spi != sp0 || (!spi && vals[i] != v0)) { all_same = 0; break; }
+        }
+        if (all_same) {
+            bw_u8(&lw, L_CONST);
+            bw_u8(&lw, sp0);
+            if (!sp0) bw_sv(&lw, v0);
+            bw_uv(out_w, (uint64_t)lw.len);
+            bw_bytes(out_w, lw.data, lw.len);
+            free(lw.data);
+            return out_w->err ? -1 : 0;
+        }
+    }
+
+    /* Check L_SPARSE when >= 98.5% of rows match per-context mode (and no specials).
+       Uses stack-only Boyer-Moore majority vote + early exit so non-sparse lanes reject in ~50 ns with 0 allocs! */
+    if (level != LANE_CDE && !spec && n >= 64) {
+        int nc = (ext && nctx > 1 && nctx <= 8) ? nctx : 1;
+        int64_t def[8] = {0}, lead[8] = {0};
+        int64_t step = n > 512 ? (n / 512) : 1;
+        for (int64_t i = 0; i < n; i += step) {
+            int c = nc > 1 ? ext[i] : 0;
+            int64_t v = vals[i];
+            if (lead[c] == 0) { def[c] = v; lead[c] = 1; }
+            else if (def[c] == v) lead[c]++;
+            else lead[c]--;
+        }
+        int64_t max_exc = (n - 1) >> 6; /* nexc * 64 < n  <=>  nexc <= (n - 1) / 64 */
+        int64_t nexc = 0;
+        if (nc == 1) {
+            int64_t d0 = def[0];
+            for (int64_t i = 0; i < n; i++) {
+                if (vals[i] != d0 && ++nexc > max_exc) break;
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                if (vals[i] != def[ext[i]] && ++nexc > max_exc) break;
+            }
+        }
+        if (nexc <= max_exc) {
+            bw_u8(&lw, L_SPARSE);
+            bw_u8(&lw, (uint8_t)nc);
+            for (int c = 0; c < nc; c++) bw_sv(&lw, def[c]);
+            bw_uv(&lw, (uint64_t)nexc);
+            int64_t prev = -1;
+            for (int64_t i = 0; i < n; i++) {
+                int c = nc > 1 ? ext[i] : 0;
+                if (vals[i] != def[c]) {
+                    bw_uv(&lw, (uint64_t)(i - prev - 1));
+                    bw_sv(&lw, vals[i]);
+                    prev = i;
+                }
+            }
+            bw_uv(out_w, (uint64_t)lw.len);
+            bw_bytes(out_w, lw.data, lw.len);
+            free(lw.data);
+            return out_w->err ? -1 : 0;
+        }
+    }
+
+    /* Runs (R * 2 <= n: a value held for two rows on average) may be smaller as L_RLE, IEEE bit patterns as L_SPLIT.
+       When a sticky hint from Block 0 is present (outside PROFILE_SMALL), use the learned mode directly! */
+    if (level == LANE_TOP && n >= 32) {
+        if (ih && ih->lane_ready) {
+            if (ih->lane_mode == L_SPLIT && !spec && n >= 64) {
+                int B = split_bits(vals, n);
+                if (B && enc_lane_split(out_w, vals, ext, nctx, n, B, allow_copy, profile) == 0 && !out_w->err)
+                    return 0;
+                if (out_w->err) return -1;
+            } else if (ih->lane_mode == L_RLE) {
+                int64_t R = 1, rmax = n / 2;
+                for (int64_t i = 1; i < n; i++) {
+                    if (!lane_item_eq(vals, spec, i, i - 1) && ++R > rmax) break;
+                }
+                if (R <= rmax && enc_lane_rle(out_w, vals, spec, n_spec, n, R, allow_copy, profile) == 0 && !out_w->err)
+                    return 0;
+                if (out_w->err) return -1;
+            }
+            /* Otherwise fall straight through to L_CDE without re-running RLE / SPLIT trial encodes! */
+        } else {
+            int64_t R = 1, rmax = n / 2;
+            for (int64_t i = 1; i < n; i++) {
+                if (!lane_item_eq(vals, spec, i, i - 1) && ++R > rmax) break;
+            }
+            int B = (!spec && n >= 64) ? split_bits(vals, n) : 0;
+            if (R <= rmax || B) {
+                BufW cw = {0}, rw = {0}, sw = {0};
+                if (enc_lane_base(&cw, vals, spec, n_spec, ext, nctx, n, allow_copy, profile, LANE_CDE,
+                                  ih, out_hint) < 0 || cw.err) {
+                    if (cw.err) out_w->err = cw.err;
+                    free(cw.data);
+                    return -1;
+                }
+                const BufW *pick = &cw;
+                uint8_t picked_mode = L_CDE;
+                if (R <= rmax && enc_lane_rle(&rw, vals, spec, n_spec, n, R, allow_copy, profile) == 0 && !rw.err &&
+                    rw.len < pick->len) { pick = &rw; picked_mode = L_RLE; }
+                if (B && enc_lane_split(&sw, vals, ext, nctx, n, B, allow_copy, profile) == 0 && !sw.err &&
+                    sw.len < pick->len) { pick = &sw; picked_mode = L_SPLIT; }
+                if (out_hint) {
+                    out_hint->lane_mode = picked_mode;
+                    out_hint->lane_ready = 1;
+                }
+                bw_bytes(out_w, pick->data, pick->len);
+                free(cw.data); free(rw.data); free(sw.data);
+                return out_w->err ? -1 : 0;
+            }
+        }
+    }
+
+    /* Prepare L_CDE:
+       1. Determine CF_UNSIGNED, GCD g & range across normal rows (special == 0) */
+    int is_unsigned = 1;
+    uint64_t g = 0;
+    int64_t n_norm = 0, min_v = INT64_MAX, max_v = INT64_MIN;
+    for (int64_t i = 0; i < n; i++) {
+        if (spec && spec[i]) continue;
+        int64_t v = vals[i];
+        n_norm++;
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        if (v < 0) is_unsigned = 0;
+        if (v == INT64_MIN) { is_unsigned = 0; g = 1; }
+        else if (g != 1) g = gcd64(g, uabs64(v));
+    }
+    if (g == 0 || g > (uint64_t)INT64_MAX) g = 1;
+
+    int hint_has_cde = (ih && ih->lane_ready);
+    /* Copies refer only to normal items, so a lane with special codes (nulls, book transitions) gets them too */
+    int try_copy = allow_copy && n >= 128 && profile != AURA_PROFILE_FAST &&
+                   (!hint_has_cde || ih->use_copy);
+    x_own = (g == 1 && !spec) ? NULL : (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    const int64_t *x = x_own ? (const int64_t *)x_own : vals;
+    dist = try_copy ? (int16_t *)calloc((size_t)n, sizeof(int16_t)) : NULL;
+    sym  = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+    if ((!x_own && !(g == 1 && !spec)) || (try_copy && !dist) || !sym) { out_w->err = AURA_ERR_NOMEM; goto out; }
+
+    int64_t min_x = INT64_MAX, max_x = INT64_MIN;
+    if (x_own) {
+        for (int64_t i = 0; i < n; i++) {
+            if (spec && spec[i]) { x_own[i] = 0; continue; }
+            int64_t xv = (g == 1) ? vals[i] : (vals[i] / (int64_t)g);
+            x_own[i] = xv;
+            if (xv < min_x) min_x = xv;
+            if (xv > max_x) max_x = xv;
+        }
+    } else {
+        min_x = min_v;
+        max_x = max_v;
+    }
+
+    int use_dec = 0;
+    if (hint_has_cde) {
+        use_dec = ih->use_dec;
+    } else if (n_norm > 0) {
+        int64_t dstep = n > 256 ? (n / 256) : 1;
+        int64_t dsamp = 0, dec_hits = 0;
+        for (int64_t i = 0; i < n; i += dstep) {
+            if (spec && spec[i]) continue;
+            dsamp++;
+            uint64_t ua = is_unsigned ? (uint64_t)x[i] : uabs64(x[i]);
+            if (ua >= 10 && (ua % 10ULL) == 0) dec_hits++;
+        }
+        use_dec = (dsamp > 0 && dec_hits * 8 >= dsamp) ? 1 : 0;
+    }
+
+    int flat_ok = (n_norm > 0 && min_x <= max_x && (uint64_t)max_x - (uint64_t)min_x <= 1024);
+    if (!flat_ok && hht_reserve(&ht, n) < 0) { out_w->err = AURA_ERR_NOMEM; goto out; }
+
+    int use_copy = 0;
+    int64_t copy_hits = 0;
+    if (try_copy) {
+        if (flat_ok) {
+            int32_t last_pos[1025];
+            memset(last_pos, -1, sizeof(last_pos));
+            for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) continue;
+                uint32_t idx = (uint32_t)((uint64_t)x[i] - (uint64_t)min_x);
+                if (last_pos[idx] >= 0 && (i - (int64_t)last_pos[idx]) <= CDE_COPY) {
+                    dist[i] = (int16_t)(i - (int64_t)last_pos[idx]);
+                    copy_hits++;
+                }
+                last_pos[idx] = (int32_t)i;
+            }
+        } else {
+            hht_clear(&ht);
+            for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) continue;
+                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+                HistEnt *e = hht_insert(&ht, key);
+                if (e->cnt && (i - (int64_t)e->sym) <= CDE_COPY) {
+                    dist[i] = (int16_t)(i - (int64_t)e->sym);
+                    copy_hits++;
+                }
+                e->cnt = 1;
+                e->sym = (uint32_t)i;
+            }
+        }
+        if (copy_hits * 20 >= n) use_copy = 1; /* >= 5% copy rate: worth costing */
+        else memset(dist, 0, sizeof(int16_t) * (size_t)n);
+    }
+
+    /* When discovering on Block 0 (or PROFILE_SMALL), cost both with-copy (pass 0) and without-copy (pass 1),
+       keeping `cand_copy` from pass 0 so we never run a 3rd histogram pass, and require >= 3% savings outside
+       PROFILE_SMALL so dictionary lanes stay on the 16-wide AVX2 decode fast path! */
+    int    plan_pass = (use_copy && !hint_has_cde) ? 0 : 3;
+    double copy_plan_bits = 0.0, best_bits = 1e300;
+    int64_t U = 0, U_copy = 0;
+    int bestK = 0, bestK_copy = 0;
+    int64_t spec_cnt[8];
+    int64_t copy_cnt[CDE_COPY + 1];
+    uint32_t flat_cnt[1025];
+    int16_t  flat_sym[1025];
+    int C_nsym, S_pre, maxK;
+replan:
+    /* Count distinct normal non-copy values */
+    memset(spec_cnt, 0, sizeof(spec_cnt));
+    memset(copy_cnt, 0, sizeof(copy_cnt));
+    free(cand);
+    cand = NULL;
+    if (flat_ok) {
+        int span = (int)((uint64_t)max_x - (uint64_t)min_x) + 1;
+        memset(flat_cnt, 0, sizeof(uint32_t) * (size_t)span);
+        for (int64_t i = 0; i < n; i++) {
+            if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
+            if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
+            flat_cnt[(uint64_t)x[i] - (uint64_t)min_x]++;
+        }
+        U = 0;
+        for (int s = 0; s < span; s++) if (flat_cnt[s]) U++;
+        cand = (DictCand *)malloc(sizeof(DictCand) * (size_t)(U ? U : 1));
+        if (!cand) { out_w->err = AURA_ERR_NOMEM; goto out; }
+        int64_t k = 0;
+        for (int s = 0; s < span; s++) {
+            if (!flat_cnt[s]) continue;
+            cand[k].x = (int64_t)((uint64_t)min_x + (uint64_t)s);
+            cand[k].cnt = flat_cnt[s];
+            uint64_t rb; int nb;
+            cand[k].cls = cde_class(cand[k].x, is_unsigned, use_dec, &rb, &nb);
+            cand[k].nbits = (uint8_t)nb;
+            k++;
+        }
+    } else {
+        hht_clear(&ht);
+        for (int64_t i = 0; i < n; i++) {
+            if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
+            if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
+            uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+            hht_insert(&ht, key)->cnt++;
+        }
+        U = ht.nslots;
+        cand = (DictCand *)malloc(sizeof(DictCand) * (size_t)(U ? U : 1));
+        if (!cand) { out_w->err = AURA_ERR_NOMEM; goto out; }
+        for (int64_t k = 0; k < U; k++) {
+            HistEnt *e = &ht.t[ht.slots[k]];
+            cand[k].x = is_unsigned ? (int64_t)e->key : unzz(e->key);
+            cand[k].cnt = e->cnt;
+            uint64_t rb; int nb;
+            cand[k].cls = cde_class(cand[k].x, is_unsigned, use_dec, &rb, &nb);
+            cand[k].nbits = (uint8_t)nb;
+        }
+    }
+    qsort(cand, (size_t)U, sizeof(DictCand), cmp_cand_cnt);
+
+    /* Choose dictionary size K by fast analytic order-0 bit cost */
+    C_nsym = use_copy ? CDE_COPY : 0;
+    S_pre  = (spec ? n_spec : 0) + C_nsym;
+    maxK   = 128 - S_pre;
+    if (maxK < 0) maxK = 0;
+    if (maxK > (int)U) maxK = (int)U;
+
+    bestK = 0;
+    best_bits = 1e300;
+    {
+        static const int k_grid[] = {0, 1, 2, 4, 7, 8, 12, 14, 15, 24, 32, 48, 64, 96, 128};
+        int nc_eff = (ext && nctx > 1) ? nctx : 1;
+        for (size_t gi = 0; gi < sizeof(k_grid) / sizeof(k_grid[0]); gi++) {
+            int K = k_grid[gi] > maxK ? maxK : k_grid[gi];
+            double sym_sum = 0.0;
+            for (int sp = 0; sp < (spec ? n_spec : 0); sp++)
+                if (spec_cnt[sp]) sym_sum += (double)spec_cnt[sp] * log2((double)spec_cnt[sp]);
+            for (int d = 1; d <= C_nsym; d++)
+                if (copy_cnt[d]) sym_sum += (double)copy_cnt[d] * log2((double)copy_cnt[d]);
+            for (int j = 0; j < K; j++)
+                sym_sum += (double)cand[j].cnt * log2((double)cand[j].cnt);
+
+            int64_t raw_bits = 0, esc_rows = 0;
+            for (int64_t j = K; j < U; j++) {
+                esc_rows += cand[j].cnt;
+                raw_bits += (int64_t)cand[j].nbits * cand[j].cnt;
+            }
+            /* Approximate escape class entropy (~3.5 bits per escaped row beyond class frequency) */
+            if (esc_rows > 0) sym_sum += (double)esc_rows * (log2((double)esc_rows) - 3.2);
+            double bits = (double)n * log2((double)n) - sym_sum + (double)raw_bits;
+            bits += 14.0 * K + 10.0 * (S_pre + K + (esc_rows ? 12 : 0)) * nc_eff;
+            /* Slight preference for K fitting inside 15+1 VPSHUFB hot tier when within 0.8% */
+            if (S_pre + K + (esc_rows ? 1 : 0) <= 16) bits *= 0.992;
+            if (bits < best_bits) { best_bits = bits; bestK = K; }
+            if (K == maxK) break;
+        }
+    }
+    if (plan_pass == 0) {            /* costed with copy; stash cand and cost without */
+        copy_plan_bits = best_bits;
+        cand_copy  = cand;
+        cand       = NULL;
+        U_copy     = U;
+        bestK_copy = bestK;
+        use_copy   = 0;
+        plan_pass  = 1;
+        goto replan;
+    }
+    if (plan_pass == 1) {
+        double copy_req = (profile == AURA_PROFILE_SMALL) ? 1.0 : 0.97;
+        if (copy_plan_bits < best_bits * copy_req) {
+            free(cand);
+            cand       = cand_copy;
+            cand_copy  = NULL;
+            U          = U_copy;
+            bestK      = bestK_copy;
+            use_copy   = 1;
+            C_nsym     = CDE_COPY;
+            S_pre      = (spec ? n_spec : 0) + C_nsym;
+        } else {
+            free(cand_copy);
+            cand_copy = NULL;
+            memset(dist, 0, sizeof(int16_t) * (size_t)n);
+            use_copy = 0;
+        }
+        plan_pass = 3;
+    }
+
+    /* Build dictionary in FREQUENCY order (so symbols 0..14 are automatically the hottest for VPSHUFB!) */
+    int K = bestK;
+    if (flat_ok) {
+        int span = (int)((uint64_t)max_x - (uint64_t)min_x) + 1;
+        memset(flat_sym, -1, sizeof(int16_t) * (size_t)span);
+        for (int j = 0; j < K; j++)
+            flat_sym[(uint64_t)cand[j].x - (uint64_t)min_x] = (int16_t)(S_pre + j);
+    } else {
+        hht_clear(&ht);
+        for (int j = 0; j < K; j++) {
+            uint64_t key = is_unsigned ? (uint64_t)cand[j].x : zz(cand[j].x);
+            HistEnt *e = hht_insert(&ht, key);
+            e->cnt = 1;
+            e->sym = (uint32_t)(S_pre + j);
+        }
+    }
+
+    /* Collect escape classes actually used by rows j >= K (if decimal exponents fragment >192 classes, disable use_dec!) */
+    int16_t *cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
+    if (!cls_map) { out_w->err = AURA_ERR_NOMEM; goto out; }
+    memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+    uint16_t clist[520];
+    int E = 0;
+    for (int64_t j = K; j < U; j++) {
+        uint16_t c = cand[j].cls;
+        if (cls_map[c] < 0) {
+            if (use_dec && E >= 192) {
+                /* Re-classify without decimal exponent splitting -> guaranteed E <= 507! */
+                use_dec = 0;
+                for (int64_t m = K; m < U; m++) {
+                    uint64_t rb; int nb;
+                    cand[m].cls = cde_class(cand[m].x, is_unsigned, 0, &rb, &nb);
+                    cand[m].nbits = (uint8_t)nb;
+                }
+                memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+                E = 0;
+                j = K - 1;
+                continue;
+            }
+            if (E >= 512 || S_pre + K + E >= CDE_SMAX) { free(cls_map); goto fallback_raw64; }
+            cls_map[c] = (int16_t)E;
+            clist[E++] = c;
+        }
+    }
+
+    if (out_hint && !out_hint->lane_ready) {
+        out_hint->lane_mode  = L_CDE;
+        out_hint->use_copy   = (uint8_t)use_copy;
+        out_hint->use_dec    = (uint8_t)use_dec;
+        out_hint->lane_ready = 1;
+    }
+
+    int S_tot = S_pre + K + E;
+    BufW raw_w = {0};
+    BitW rbw = {&raw_w, 0, 0};
+
+    if (flat_ok && !spec && !use_copy) {
+        for (int64_t i = 0; i < n; i++) {
+            int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
+            if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
+            uint64_t rb; int nb;
+            uint16_t c = cde_class(x[i], is_unsigned, use_dec, &rb, &nb);
+            sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
+            if (nb > 0) bitw_put(&rbw, rb, nb);
+        }
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            if (spec && spec[i]) { sym[i] = (uint16_t)(spec[i] - 1); continue; }
+            if (use_copy && dist[i]) { sym[i] = (uint16_t)((spec ? n_spec : 0) + dist[i] - 1); continue; }
+            if (flat_ok) {
+                int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
+                if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
+            } else {
+                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+                HistEnt *e = hht_find(&ht, key);
+                if (e && e->cnt) { sym[i] = (uint16_t)e->sym; continue; }
+            }
+            uint64_t rb; int nb;
+            uint16_t c = cde_class(x[i], is_unsigned, use_dec, &rb, &nb);
+            sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
+            if (nb > 0) bitw_put(&rbw, rb, nb);
+        }
+    }
+    bitw_flush(&rbw);
+    free(cls_map);
+    if (raw_w.err) { free(raw_w.data); out_w->err = raw_w.err; goto out; }
+
+    uint8_t cflags = CF_SUB2 |
+                     (is_unsigned ? CF_UNSIGNED : 0) |
+                     (spec ? CF_SENTINEL : 0) |
+                     (use_dec ? CF_DECIMAL : 0) |
+                     (use_copy ? CF_COPY : 0);
+
+    bw_u8(&lw, L_CDE);
+    bw_u8(&lw, cflags);
+    if (spec) bw_u8(&lw, (uint8_t)n_spec);
+    bw_uv(&lw, g);
+    bw_uv(&lw, (uint64_t)K);
+    for (int j = 0; j < K; j++) {
+        if (is_unsigned) bw_uv(&lw, (uint64_t)cand[j].x);
+        else bw_sv(&lw, cand[j].x);
+    }
+    bw_uv(&lw, (uint64_t)E);
+    for (int e = 0; e < E; e++) bw_u16le(&lw, clist[e]);
+
+    int nc_eff = (ext && nctx > 1) ? nctx : 1;
+    int use_hot_cold = 0;
+    int H_hot = 0;
+    if (n >= 64 && S_tot > 16 && (nc_eff == 1 || nc_eff <= 4)) {
+        H_hot = (nc_eff == 1) ? 15 : 3;
+        int64_t cold_cnt = 0;
+        for (int64_t i = 0; i < n; i++) cold_cnt += (sym[i] >= H_hot);
+        if (cold_cnt * 4 <= n) use_hot_cold = 1; /* <= 25% cold rate -> VPSHUFB hot/cold wins big! */
+    }
+
+    if (use_hot_cold) {
+        bw_u8(&lw, CODER_SHUF32);
+        bw_u8(&lw, (uint8_t)H_hot);
+        uint16_t *hsym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+        uint16_t *csym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+        if (!hsym || !csym) { free(hsym); free(csym); free(raw_w.data); out_w->err = AURA_ERR_NOMEM; goto out; }
+        int64_t ncold = 0;
+        for (int64_t i = 0; i < n; i++) {
+            if (sym[i] < H_hot) hsym[i] = sym[i];
+            else {
+                hsym[i] = (uint16_t)H_hot;
+                csym[ncold++] = (uint16_t)(sym[i] - H_hot);
+            }
+        }
+        if (enc_rans_il32(&lw, hsym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff, SHUF_TL) < 0) {
+            free(hsym); free(csym); free(raw_w.data);
+            if (lw.err) { out_w->err = lw.err; goto out; }
+            goto fallback_raw64;
+        }
+        bw_uv(&lw, (uint64_t)ncold);
+        if (ncold > 0) {
+            int S_cold = S_tot - H_hot;
+            if (S_cold == 1) {
+                bw_u8(&lw, 3); /* single cold symbol = 0 */
+            } else if (ncold >= 64 && S_cold <= 256) {
+                bw_u8(&lw, CODER_IL32);
+                if (enc_rans_il32(&lw, csym, ncold, S_cold, NULL, 1, 0) < 0) {
+                    free(hsym); free(csym); free(raw_w.data);
+                    if (lw.err) { out_w->err = lw.err; goto out; }
+                    goto fallback_raw64;
+                }
+            } else {
+                bw_u8(&lw, CODER_STATIC);
+                if (enc_rans_static(&lw, csym, ncold, S_cold) < 0) {
+                    free(hsym); free(csym); free(raw_w.data);
+                    if (lw.err) { out_w->err = lw.err; goto out; }
+                    goto fallback_raw64;
+                }
+            }
+        }
+        free(hsym); free(csym);
+    } else if (S_tot == 1) {
+        bw_u8(&lw, 3); /* single symbol = 0 */
+    } else if (n >= 64 && S_tot <= 256 && nc_eff <= 64) {
+        bw_u8(&lw, CODER_IL32);
+        if (enc_rans_il32(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, 0) < 0) {
+            free(raw_w.data);
+            if (lw.err) { out_w->err = lw.err; goto out; }
+            goto fallback_raw64;
+        }
+    } else {
+        bw_u8(&lw, CODER_STATIC); /* context-free fallback for tiny blocks or wide S_tot */
+        if (enc_rans_static(&lw, sym, n, S_tot) < 0) {
+            free(raw_w.data);
+            if (lw.err) { out_w->err = lw.err; goto out; }
+            goto fallback_raw64;
+        }
+    }
+
+    bw_uv(&lw, (uint64_t)raw_w.len);
+    bw_bytes(&lw, raw_w.data, raw_w.len);
+    free(raw_w.data);
+    if (lw.err) { out_w->err = lw.err; goto out; }
+
+    /* Cap incompressible expansion: if L_CDE exceeds verbatim L_RAW64, emit L_RAW64 instead! */
+    if (lw.len > 2 + 8 * n + (spec ? n : 0)) goto fallback_raw64;
+
+    bw_uv(out_w, (uint64_t)lw.len);
+    bw_bytes(out_w, lw.data, lw.len);
+    rc = out_w->err ? -1 : 0;
+    goto out;
+
+fallback_raw64:
+    rc = enc_lane_raw64(out_w, vals, spec, n_spec, n);
+
+out:
+    free(lw.data);
+    free(x_own); free(dist); free(sym); free(cand); free(cand_copy);
+    hht_free(&ht);
+    return rc;
+}

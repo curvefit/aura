@@ -86,6 +86,27 @@ jobs:
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
           PYTHONPATH=python python -m pytest -q -x python/tests
 
+  amalgamation:
+    name: Single-file core (tools/amalgamate.py, gcc and clang)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - run: python tools/amalgamate.py
+      - name: Build dist/aura.c on its own with gcc and clang, no warnings
+        run: |
+          for cc in gcc clang; do
+            $cc -O3 -std=c11 -Wall -Wextra -Werror -fPIC -shared dist/aura.c \
+                -o "$RUNNER_TEMP/libaura_$cc.so" -lpthread -lm
+          done
+      - name: Python tests against the gcc build (test_isa.py compares every variant)
+        run: AURA_LIB="$RUNNER_TEMP/libaura_gcc.so" PYTHONPATH=python python -m pytest -q python/tests
+      - name: Identical output across variants, clang build
+        run: AURA_LIB="$RUNNER_TEMP/libaura_clang.so" PYTHONPATH=python python -m pytest -q python/tests/test_isa.py
+
   # ---------------------------------------------------------------- arm64: Apple Silicon and Linux arm64
   # One build holds the scalar and NEON variants and picks NEON at run time (AURA_ISA=scalar forces the
   # scalar code). The CRC32 and PMULL kernels are compiled as they are for Apple targets and from functions

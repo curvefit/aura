@@ -10,6 +10,16 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   `0x04` and `0x08`). Files of versions 1 and 2 are refused with an error that says to write the data again
   from its source.
 
+### API
+
+- "Slot" is now "column" everywhere it meant a column: the C API (`AuraColumn`, `AuraSchema.columns`,
+  `num_columns`, `column_flags`, `ctx_column`, `cond_column`, `ts_column`, `AURA_MAX_COLUMNS`, the column
+  flags `AURA_COL_*`, `aura_schema_add_column`, `aura_file_column_bytes`), the Rust crate
+  (`Schema::num_columns`, `Schema::column_name`, `Schema::time_column_index`) and the Python package's
+  ctypes layer, the spec and the docs. No aliases; files are unchanged.
+- The C core is split into modules under `csrc/core/`, built as one translation unit through
+  `csrc/aura.c`; `tools/amalgamate.py` writes the single-file `dist/aura.c`.
+
 ### Fixes
 
 Reported by @lainlarp in #13 to #28.

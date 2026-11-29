@@ -17,7 +17,7 @@ def _both(monkeypatch, raw, **kw):
     """(core writes the level columns, Python unfolds the level rows) for the same read"""
     direct = aura.read(raw, **kw)
     with monkeypatch.context() as m:
-        m.setattr(aura, "_wide_direct_ok", lambda f, slots: False)
+        m.setattr(aura, "_wide_direct_ok", lambda f, columns: False)
         general = aura.read(raw, **kw)
     return direct, general
 
@@ -62,12 +62,12 @@ def test_wide_levels_of_a_damaged_count_are_refused():
     f = aura._File(raw, True)
     try:
         price = f.names.index(f.book["price"])
-        out = (POINTER(c_void_p) * C.AURA_MAX_SLOTS)()
+        out = (POINTER(c_void_p) * C.AURA_MAX_COLUMNS)()
         cols = (c_int32 * 2)(2, 3)            # one bid column fewer than the book has
         arrs = [np.empty(200, np.float64) for _ in range(5)]
         ptrs = (c_void_p * 5)(*[a.ctypes.data for a in arrs])
         out[price] = ctypes.cast(ptrs, POINTER(c_void_p))
-        f64 = (c_uint8 * C.AURA_MAX_SLOTS)()
+        f64 = (c_uint8 * C.AURA_MAX_COLUMNS)()
         f64[price] = 1
         rc = lib.aura_file_read_wide(f.ptr, 0, lib.aura_file_num_blocks(f.ptr), byref(C.AuraMaskC.of([price])),
                                      cols, f64, out, None, 1, 1)

@@ -1,9 +1,9 @@
 # Aura File Format Specification (format version 3)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/aura.c` (`AURA_VERSION 3` in `csrc/aura.h`). It is meant to be precise enough to write an
-independent reader. Names in `code` are the constant and function names used in `csrc/aura.c`, so each
-statement can be checked against the source.
+in `csrc/` (`AURA_VERSION 3` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+be precise enough to write an independent reader. Names in `code` are the constant and function names used in
+the C core, so each statement can be checked against the source.
 
 Sections 1 to 8 and 10 define the core format. Section 9 describes metadata conventions that the Python
 binding writes on top of it; the core neither reads nor checks them.
@@ -12,10 +12,10 @@ binding writes on top of it; the core neither reads nor checks them.
 
 ## 1. Overview and data model
 
-### 1.1 Slots and kinds
+### 1.1 Columns and kinds
 
-A file stores a table of up to 255 columns, called *slots*, numbered `0 .. num_slots - 1`. Slot index
-`0xFF` means "no slot" wherever a slot reference is stored. Each slot has a physical kind:
+A file stores a table of up to 255 columns, numbered `0 .. num_columns - 1`. Column index
+`0xFF` means "no column" wherever a column reference is stored. Each column has a physical kind:
 
 | Code | Kind | Row value | Notes |
 |---:|---|---|---|
@@ -23,12 +23,12 @@ A file stores a table of up to 255 columns, called *slots*, numbered `0 .. num_s
 | 1 | `AURA_KIND_FLOAT64` | `int64` | Scale `0..18`: fixed-point ticks, value `= ticks / 10^k`. Scale `255`: the raw IEEE-754 bit pattern of a double, stored as `int64`. |
 | 2 | `AURA_KIND_BOOL` | `0` or `1` | |
 | 3 | `AURA_KIND_BYTES16` | 16 bytes | Fixed 16-byte value (for example a UUID). Not an integer; only `RAW` is allowed. |
-| 4 | `AURA_KIND_STR` | `int32` id | Index into the slot's string dictionary (section 8). Stored in lanes as an integer. |
+| 4 | `AURA_KIND_STR` | `int32` id | Index into the column's string dictionary (section 8). Stored in lanes as an integer. |
 
 Every kind except `BYTES16` is handled as a sequence of `int64` values by the predictors and lane coders.
 All arithmetic on these values wraps modulo 2^64 (two's complement), as in `wadd` and `wdiff`.
 
-When the writer is given doubles for a scaled slot, it converts each one with `f64_to_ticks`:
+When the writer is given doubles for a scaled column, it converts each one with `f64_to_ticks`:
 `ticks = llround(x * 10^scale)`, accepted only when `|x * 10^scale| <= 2^53`; NaN, infinity and larger
 values are refused (`AURA_ERR_OVERFLOW`) unless the row is null. The reader returns `ticks / 10^scale` as
 a correctly rounded division (the reference reader divides, or, in its SIMD variants and for
@@ -39,7 +39,7 @@ a correctly rounded division (the reference reader divides, or, in its SIMD vari
 
 ### 1.2 Two axes and groups
 
-Every slot lives on one of two axes:
+Every column lives on one of two axes:
 
 - Axis 0, the *parent* axis: one row per message (a trade, a bar, an order-book message).
 - Axis 1, the *child* axis: rows owned by parent rows. It exists only when `num_groups >= 1`.
@@ -50,15 +50,15 @@ all group-0 rows of message 0, then all group-1 rows of message 0, ..., then mes
 group the rows keep the order the writer was given. Each group has a name and a direction (`-1`, `0`,
 `+1`) used by the `LADDER` predictor.
 
-### 1.3 The time slot
+### 1.3 The time column
 
-The header names at most one *time slot* (`ts_slot`): a parent-axis slot of kind `INT64` or `FLOAT64`.
+The header names at most one *time column* (`ts_column`): a parent-axis column of kind `INT64` or `FLOAT64`.
 The block directory stores the minimum and maximum of its stored values for every block, which lets a
 reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test).
 
 Times compare in the column's *order*, which is not always the order of the stored `int64` values:
 
-| Order | Time slot | Stored values compare as |
+| Order | Time column | Stored values compare as |
 |---|---|---|
 | `INT64` | `INT64`, or `FLOAT64` with a decimal scale | the `int64` values (ticks) |
 | `F64` | `FLOAT64` with `scale == 255` | the doubles of the bit patterns |
@@ -84,7 +84,7 @@ was split into batches (`writer_emit`, `stage_append`, `writer_flush_stage`). A 
 holds `block_target` parent rows, or, in a schema with groups, when adding the next message would bring
 the block's child rows above `max(4 * block_target, 262144)` (a block always takes at least one message).
 The last block holds what is left. A batch whose input representation differs from the staged rows
-(`int64` input versus `double` input for any slot) also closes the open block early. So every block has
+(`int64` input versus `double` input for any column) also closes the open block early. So every block has
 `1 ..= block_target` parent rows, and blocks other than the last can be shorter than `block_target`.
 
 ---
@@ -136,7 +136,7 @@ record's `rec_crc32` when it decodes that record.
 offset 0                 prefix (16 bytes)
 offset 16                header (header_len bytes)
 offset 16 + header_len   block 0, block 1, ..., block B-1
-dict_offset              dictionary section: one record per STR slot, in slot order
+dict_offset              dictionary section: one record per STR column, in column order
 index_offset             block directory: one entry per block
 file_len - 32            trailer (32 bytes)
 ```
@@ -152,7 +152,7 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 | 0 | magic | 4 bytes | `"AURA"` |
 | 4 | version | `u8` | `3` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. `0x04` (`AURA_F_LADDER_LEAD`): at least one block codes the book's prices without the book (ladder mode 2, 7.5), and only with this flag may a block do so; only in a schema with a ladder mode byte (4.2). `0x08` (`AURA_F_LADDER_PREV`): likewise for ladder mode 3 (7.5): at least one block uses it, and only with this flag may a block do so; the same condition. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
-| 6 | `num_slots` | `u16` | `1 ..= 255` |
+| 6 | `num_columns` | `u16` | `1 ..= 255` |
 | 8 | `header_len` | `u32` | Length of the header that follows |
 | 12 | `header_crc32` | `u32` | See 2.4 |
 
@@ -165,17 +165,17 @@ The header fields, in order:
 | `block_target` | `uv` | Maximum parent rows per block, `1 ..= 2^24` (default 65536) |
 | `num_groups` | `u8` | `0 ..= 8` |
 | groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes), direction (`u8`, read as `int8`) |
-| `ts_slot` | `u8` | Time slot index, or `0xFF` for none |
+| `ts_column` | `u8` | Time column index, or `0xFF` for none |
 | `key_mode` | `u8` | `AURA_KEY_NONE` = 0, `AURA_KEY_GROUP_PRICE` = 1, `AURA_KEY_DIRECT` = 2 (section 7) |
 | `meta_count` | `uv` | `0 ..= 32` |
 | metadata | | `meta_count` times: key (`uv` length `0 ..= 4096`, then the bytes), value (`uv` length `0 ..= 2^26`, then the bytes) |
-| slots | | `num_slots` slot descriptors (3.3) |
+| columns | | `num_columns` column descriptors (3.3) |
 
 The header must be consumed exactly. Metadata keys and values are arbitrary bytes to the core. The
 reference reader keeps a key as a NUL-terminated string, so a key should not contain a NUL byte. Keys are
 not required to be unique. The header holds no string-dictionary data and no encoder profile.
 
-### 3.3 Slot descriptor
+### 3.3 Column descriptor
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -183,57 +183,57 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `phys_kind` | `u8` | 1.1 |
 | `axis` | `u8` | `0` parent, `1` child |
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
-| `slot_flags` | `u8` | 5.3 |
+| `column_flags` | `u8` | 5.3 |
 | `pred_op` | `u8` | Predictor, `0 ..= 15` (5.1) |
-| `ref_a` | `u8` | Reference slot A, or `0xFF` |
-| `ref_b` | `u8` | Reference slot B, or `0xFF` |
+| `ref_a` | `u8` | Reference column A, or `0xFF` |
+| `ref_b` | `u8` | Reference column B, or `0xFF` |
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
-| `ctx_slot` | `u8` | Context source slot, or `0xFF` |
-| `cond_slot` | `u8` | Condition slot for `OMIT_WHEN_ZERO`, or `0xFF` |
+| `ctx_column` | `u8` | Context source column, or `0xFF` |
+| `cond_column` | `u8` | Condition column for `OMIT_WHEN_ZERO`, or `0xFF` |
 
-The `AuraSlot` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
+The `AuraColumn` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
 `pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3); for the
-first `LADDER` slot `AURA_LADDER_LEAD` (`0x01`) or `AURA_LADDER_LEAD_AUTO` (`0x02`), which ask the writer for
+first `LADDER` column `AURA_LADDER_LEAD` (`0x01`) or `AURA_LADDER_LEAD_AUTO` (`0x02`), which ask the writer for
 ladder mode 2 (7.5; `LEAD_AUTO` may also choose mode 3), or `AURA_LADDER_PREV` (`0x04`, which wins), which
 asks for mode 2 or 3. Whether a block took mode 2 or mode 3 is stored as the prefix flags `AURA_F_LADDER_LEAD`
 and `AURA_F_LADDER_PREV`, and the reader sets `AURA_LADDER_LEAD` and `AURA_LADDER_PREV` in `pred_param` of the
-`LADDER` slot from them.
+`LADDER` column from them.
 
 ### 3.4 Schema rules (`validate_schema`)
 
 The writer checks these rules when it is opened (`writer_init_common`) and again before it writes the
 header. The reader checks the same rules on the header it parsed and refuses the file
-(`AURA_ERR_CORRUPT`) if one fails. Slot `i` below is the slot being checked. `REF_OK(r)` means: `r` is
-not `0xFF`, slot `r` is on the same axis as slot `i`, and slot `r` is not `BYTES16`.
+(`AURA_ERR_CORRUPT`) if one fails. Column `i` below is the column being checked. `REF_OK(r)` means: `r` is
+not `0xFF`, column `r` is on the same axis as column `i`, and column `r` is not `BYTES16`.
 
-1. `1 <= num_slots <= 255`, `num_groups <= 8`.
-2. For every slot: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 15` or
+1. `1 <= num_columns <= 255`, `num_groups <= 8`.
+2. For every column: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 15` or
    `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x7F`; `F32` only on `INT64`.
-3. `ref_a`, `ref_b`, `ctx_slot` and `cond_slot` are each `0xFF` or less than `i`. A slot only refers to
-   earlier slots, so slots can be decoded in index order.
-4. `NULLABLE` is not allowed on a `LADDER` or `STATE` slot.
-5. A child slot requires `num_groups >= 1`. (Groups without child slots are allowed.)
+3. `ref_a`, `ref_b`, `ctx_column` and `cond_column` are each `0xFF` or less than `i`. A column only refers to
+   earlier columns, so columns can be decoded in index order.
+4. `NULLABLE` is not allowed on a `LADDER` or `STATE` column.
+5. A child column requires `num_groups >= 1`. (Groups without child columns are allowed.)
 6. `key_mode <= 2`. The writer also requires `profile <= 2`. `1 <= block_target <= 2^24`.
-7. At most one slot has `SNAP_CLEAR`. That slot is on the parent axis, has kind `BOOL` or `INT64`, and
-   comes before the first child slot.
+7. At most one column has `SNAP_CLEAR`. That column is on the parent axis, has kind `BOOL` or `INT64`, and
+   comes before the first child column.
 8. `REF_OK(ref_a)` for `SIGNED_STEP`, `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT`, `STATE`,
    `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF` and `FLOAT_EXPR`; `REF_OK(ref_b)` for `FLOAT_EXPR` when `ref_b` is
-   set. A `FLOAT_EXPR` slot is a `FLOAT64` with `scale == 255` or an `INT64` with `F32`.
+   set. A `FLOAT_EXPR` column is a `FLOAT64` with `scale == 255` or an `INT64` with `F32`.
    `REF_OK(ref_b)` for `CLAMP_HI`, `CLAMP_LO` and `PRODUCT`.
-9. `LADDER` and `STATE` slots are on the child axis, and `num_groups >= 1`.
-10. A `BYTES16` slot has `pred_op` `RAW` (or AUTO before planning).
-11. A `FLIP` slot has kind `BOOL`.
-12. If `ctx_mode` is not `NONE`, AUTO or `DEPTH8` and `ctx_slot != 0xFF`, then `REF_OK(ctx_slot)`.
+9. `LADDER` and `STATE` columns are on the child axis, and `num_groups >= 1`.
+10. A `BYTES16` column has `pred_op` `RAW` (or AUTO before planning).
+11. A `FLIP` column has kind `BOOL`.
+12. If `ctx_mode` is not `NONE`, AUTO or `DEPTH8` and `ctx_column != 0xFF`, then `REF_OK(ctx_column)`.
 13. If `ctx_mode` is `DT_FLIP4` and `ref_a != 0xFF`, then `REF_OK(ref_a)`.
-14. An `OMIT_WHEN_ZERO` slot has `REF_OK(cond_slot)`, `pred_op` `RAW` or `DIFF` (or AUTO before
+14. An `OMIT_WHEN_ZERO` column has `REF_OK(cond_column)`, `pred_op` `RAW` or `DIFF` (or AUTO before
     planning), and a kind other than `BYTES16`.
-15. If there is a time slot, it is a valid slot index, on the parent axis, of kind `INT64` or `FLOAT64`.
-16. At most one `LADDER` slot and at most 8 `STATE` slots (`MAX_STATE_COLS`). The `LADDER` and `STATE`
-    slots are contiguous: every slot between the first and the last of them is itself `LADDER` or
-    `STATE`. The book is replayed once, at the last of these slots (7.2), so a slot in between could not
+15. If there is a time column, it is a valid column index, on the parent axis, of kind `INT64` or `FLOAT64`.
+16. At most one `LADDER` column and at most 8 `STATE` columns (`MAX_STATE_COLS`). The `LADDER` and `STATE`
+    columns are contiguous: every column between the first and the last of them is itself `LADDER` or
+    `STATE`. The book is replayed once, at the last of these columns (7.2), so a column in between could not
     read the values it would refer to.
-17. An `EXCEPTIONS` slot has kind `FLOAT64` with `scale <= 18`, or kind `INT64`; no `OMIT_WHEN_ZERO`, a
-    `pred_op` other than `LADDER` and `STATE`, and it is not the time slot. These all read the slot's
+17. An `EXCEPTIONS` column has kind `FLOAT64` with `scale <= 18`, or kind `INT64`; no `OMIT_WHEN_ZERO`, a
+    `pred_op` other than `LADDER` and `STATE`, and it is not the time column. These all read the column's
     ticks, which do not carry the exceptions (4.6).
 
 A written file never contains the AUTO value `255` (5.4). The reader refuses a header in which any
@@ -251,8 +251,8 @@ the only index. The reference writer stores the blocks back to back, in order, f
 
 ### 3.6 Dictionary section
 
-`[dict_offset, index_offset)` holds one dictionary record for each `STR` slot, in slot order, and nothing
-else. It is empty when the schema has no `STR` slot. The record format is in section 8.
+`[dict_offset, index_offset)` holds one dictionary record for each `STR` column, in column order, and nothing
+else. It is empty when the schema has no `STR` column. The record format is in section 8.
 
 ### 3.7 Block directory
 
@@ -269,12 +269,12 @@ against the previous entry; both start from 0.
 | `ts_span` | `uv` | `max_ts(b) - min_ts(b)` (wrapping) |
 | `block_crc32` | `u32` | CRC-32 of the block bytes |
 
-With a time slot, `min_ts` and `max_ts` are the smallest and largest stored values of that slot in the
+With a time column, `min_ts` and `max_ts` are the smallest and largest stored values of that column in the
 block, compared as `int64` whatever the column's order (1.3), over the rows whose time is not null. A block
 in which every time is null has `min_ts = INT64_MAX` and `max_ts = INT64_MIN`: a reader treats
 `min_ts > max_ts` as a block without a time, which no time bound selects. (Older writers counted a null
 row with its stored fill value, 4.4; their ranges can only be wider than the block's times, so a reader
-still selects every block it should.) Without a time slot both are 0, and `aura_file_select_blocks`
+still selects every block it should.) Without a time column both are 0, and `aura_file_select_blocks`
 refuses a time bound (`AURA_ERR_ARGS`). A row whose time is null is in no time range.
 
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
@@ -293,17 +293,17 @@ before it.
 
 ### 3.9 Worked example
 
-A file with one `INT64` slot `v` (`STEP`, no metadata, no time slot) and the rows 5, 6, 7 is 82 bytes:
+A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 82 bytes:
 
 ```text
-00  41 55 52 41 03 00 01 00 13 00 00 00 d7 44 04 41   "AURA", version 3, flags 0, 1 slot, header_len 19, header CRC
+00  41 55 52 41 03 00 01 00 13 00 00 00 d7 44 04 41   "AURA", version 3, flags 0, 1 column, header_len 19, header CRC
 10  80 80 04                                          block_target = 65536
-13  00 ff 00 00                                       0 groups, ts_slot none, key_mode 0, 0 metadata entries
-17  01 76 00 00 00 00 01 ff ff 00 ff ff               slot "v": INT64, axis 0, scale 0, flags 0, STEP, refs none
+13  00 ff 00 00                                       0 groups, ts_column none, key_mode 0, 0 metadata entries
+17  01 76 00 00 00 00 01 ff ff 00 ff ff               column "v": INT64, axis 0, scale 0, flags 0, STEP, refs none
 23  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
                                                       lane of 3 bytes: L_CONST, special 0, sv(1)
 29  23 06 03 00 00 59 6f 9f 80                        directory: offset 35, len 6, 3 rows, min_ts 0, span 0
-                                                      (no time slot), block CRC
+                                                      (no time column), block CRC
 32  29 00 00 00 00 00 00 00 29 00 00 00 00 00 00 00   trailer: index_offset 41, dict_offset 41
 42  01 00 00 00 12 60 1d 44 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
 ```
@@ -314,11 +314,11 @@ A file with one `INT64` slot `v` (`STEP`, no metadata, no time slot) and the row
 
 ### 4.1 Notation
 
-- `P` = parent rows of the block, `C` = child rows; `n(i)` = `P` for a parent slot, `C` for a child slot.
-- `L` = the first slot with `pred_op == LADDER`, if any.
-- `ST[0..S-1]` = the first 8 slots with `pred_op == STATE`, in slot order; `S` is their number. They are
+- `P` = parent rows of the block, `C` = child rows; `n(i)` = `P` for a parent column, `C` for a child column.
+- `L` = the first column with `pred_op == LADDER`, if any.
+- `ST[0..S-1]` = the first 8 columns with `pred_op == STATE`, in column order; `S` is their number. They are
   the *state columns*; `ST[0]` is the primary one.
-- `SN` = the slot with `SNAP_CLEAR`, if any.
+- `SN` = the column with `SNAP_CLEAR`, if any.
 - A *lane* is an integer lane (section 6): `uv byte_len` followed by `byte_len` payload bytes. Its item
   count is never stored; the reader always knows it from context.
 
@@ -340,12 +340,12 @@ block :=
           sv init_px[g] for g in 0 .. num_groups-1
   if num_groups > 0 and L exists and S > 0 and key_mode == GROUP_PRICE and C > 0:
       u8 ladder_mode                           (0, 1; 2 with AURA_F_LADDER_LEAD; 3 with AURA_F_LADDER_PREV; 7.5)
-  for each slot i in index order, skipping BYTES16 slots and slots with n(i) == 0:
-      if slot i has OMIT_WHEN_ZERO:
+  for each column i in index order, skipping BYTES16 columns and columns with n(i) == 0:
+      if column i has OMIT_WHEN_ZERO:
           u8 omit_flags                        (4.5)
-      seed values of slot i                    (4.3)
-  for each slot i in index order:
-      payload of slot i                        (4.4)
+      seed values of column i                    (4.3)
+  for each column i in index order:
+      payload of column i                        (4.4)
 ```
 
 The block must be consumed exactly. The group counts must be non-negative and add up to `C`.
@@ -361,27 +361,27 @@ it is used by `LADDER` (7.5).
 | `GRID` | `sv x[0]`, then `sv x[1]` if `n(i) >= 2` |
 | others | none |
 
-After them, a slot whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` or
-`DELTA_DIFF` stores `sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1). A `FLOAT_EXPR` slot
+After them, a column whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` or
+`DELTA_DIFF` stores `sv k`, its reference shift for this block, `-18 <= k <= 18` (5.1). A `FLOAT_EXPR` column
 stores `u8 e`, its expression for this block, `e <= 11`, and `e <= 3` when `ref_b == 0xFF` (5.1).
 
-`x[k]` is the stored value of row `k` of the slot inside the block, after null filling (4.4).
+`x[k]` is the stored value of row `k` of the column inside the block, after null filling (4.4).
 
-### 4.4 Slot payloads and nulls
+### 4.4 Column payloads and nulls
 
-| Slot | Payload |
+| Column | Payload |
 |---|---|
-| `BYTES16` | `uv byte_len`, then: `u8 has_null_lane` if the slot is `NULLABLE`; an integer lane of `n` 0/1 null flags if `has_null_lane == 1`; the `BYTES16` lane (6.5). The `uv byte_len` covers all of it. |
+| `BYTES16` | `uv byte_len`, then: `u8 has_null_lane` if the column is `NULLABLE`; an integer lane of `n` 0/1 null flags if `has_null_lane == 1`; the `BYTES16` lane (6.5). The `uv byte_len` covers all of it. |
 | `L` (`LADDER`) | one lane of `n` ladder residuals, with contexts (7.5) |
 | `ST[k]` (`STATE`) | one lane of `n` items with 3 special codes, with contexts (7.3) |
 | `OMIT_WHEN_ZERO` | one lane of the present rows only, 1 special code (null), no contexts (4.5) |
-| any other slot | the null lane if the slot has one (below), then the value lane (5.1), then the exception section if the slot has `EXCEPTIONS` (4.6) |
+| any other column | the null lane if the column has one (below), then the value lane (5.1), then the exception section if the column has `EXCEPTIONS` (4.6) |
 
-Each non-`BYTES16` slot thus has exactly one lane, or two when it has a null lane (plus the exception
-section of 4.6). A lane is present even when it has no items (it is then `L_EMPTY`). A reader that does not need a slot skips its lane(s) using
+Each non-`BYTES16` column thus has exactly one lane, or two when it has a null lane (plus the exception
+section of 4.6). A lane is present even when it has no items (it is then `L_EMPTY`). A reader that does not need a column skips its lane(s) using
 the length prefixes.
 
-How nulls are stored depends on the predictor (`slot_null_lane`):
+How nulls are stored depends on the predictor (`column_null_lane`):
 
 - `NULLABLE` and `pred_op` one of `STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF_PREV`, `CLAMP_HI`,
   `CLAMP_LO`, `PRODUCT`, `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF`, `FLOAT_EXPR` (and not `OMIT_WHEN_ZERO`): a separate
@@ -389,32 +389,32 @@ How nulls are stored depends on the predictor (`slot_null_lane`):
   1 (null), comes right before the value lane. It has no contexts.
 - `RAW` and `DIFF` (not `OMIT_WHEN_ZERO`): nulls are in-band. The value lane is coded with one special
   code (6.1); a row with special code 1 is null. The reference reader accepts the special code in any
-  `RAW` or `DIFF` lane and ignores it when the slot is not `NULLABLE`.
+  `RAW` or `DIFF` lane and ignores it when the column is not `NULLABLE`.
 - `OMIT_WHEN_ZERO`: in-band, special code 1 in the omit lane (4.5).
 - `BYTES16`: the null lane inside the payload, as above.
 - `LADDER` and `STATE` cannot be `NULLABLE`.
 
 Under a null, the stored value is defined so that the column is a well-defined reference and context for
-later slots: for a slot without `OMIT_WHEN_ZERO` it is the last non-null value earlier in the block, or 0
-if there is none (forward fill, `null_fill`). The predictor of the slot itself runs over these filled
-values. For an `OMIT_WHEN_ZERO` slot, a null row has stored value 0.
+later columns: for a column without `OMIT_WHEN_ZERO` it is the last non-null value earlier in the block, or 0
+if there is none (forward fill, `null_fill`). The predictor of the column itself runs over these filled
+values. For an `OMIT_WHEN_ZERO` column, a null row has stored value 0.
 
 ### 4.5 `OMIT_WHEN_ZERO` and the omit flag byte
 
-An `OMIT_WHEN_ZERO` slot stores only the rows where its condition holds. Row `k` is *absent* when the
-condition slot `cond_slot` is null at row `k` or its stored value is 0; otherwise it is *present*.
+An `OMIT_WHEN_ZERO` column stores only the rows where its condition holds. Row `k` is *absent* when the
+condition column `cond_column` is null at row `k` or its stored value is 0; otherwise it is *present*.
 
-`omit_flags` is one byte per block for each such slot (with rows in the block):
+`omit_flags` is one byte per block for each such column (with rows in the block):
 
 | Bit | Meaning |
 |---|---|
-| 0 | `SHIFT_M1` is active: present values are stored minus one. Allowed only if the slot has `SHIFT_M1`. |
+| 0 | `SHIFT_M1` is active: present values are stored minus one. Allowed only if the column has `SHIFT_M1`. |
 | 1 | Dense: this block breaks the omit rule, so the lane holds every row, not only the present ones. |
 
 Valid values are 0, 1 and 2. The writer sets bit 1 when some absent row has a non-zero value or is null
-(the rule is checked on the data of every block). The id a caller passes on an absent row of a `STR` slot
+(the rule is checked on the data of every block). The id a caller passes on an absent row of a `STR` column
 is ignored: the writer codes it as 0, the value the reader rebuilds there, so a `STR` block becomes dense
-only for a null on an absent row. It sets bit 0 when the slot has `SHIFT_M1`, the block is not dense, and
+only for a null on an absent row. It sets bit 0 when the column has `SHIFT_M1`, the block is not dense, and
 every present non-null value is at least 1.
 
 The lane has one item per present row (every row when dense), in row order, coded with one special code.
@@ -429,25 +429,25 @@ Rows the lane does not cover have stored value 0 and are not null.
 
 ### 4.6 Exceptions (`EXCEPTIONS`)
 
-Some values do not fit the lane a slot is stored in. An `EXCEPTIONS` slot keeps them, per block, next to
+Some values do not fit the lane a column is stored in. An `EXCEPTIONS` column keeps them, per block, next to
 the lane instead of forcing a wider or rawer representation on the whole column.
 
-**`FLOAT64`.** A `FLOAT64` slot with a decimal scale stores integer ticks, and a reader turns tick `t` into the double
+**`FLOAT64`.** A `FLOAT64` column with a decimal scale stores integer ticks, and a reader turns tick `t` into the double
 `grid(t) = (double)t / 10^scale` (one correctly rounded IEEE-754 division). Most columns of computed
 prices are exact on such a grid except for a few values: an average that lands one ULP off `x.x5`, a
 sub-penny print in a penny column, a `-0.0`, an infinity. With the `EXCEPTIONS` flag those values are kept
 bit for bit as exceptions instead of forcing the whole column to raw bits or a finer scale.
 
-The exception section follows the slot's value lane in every block (also when the block has no rows):
+The exception section follows the column's value lane in every block (also when the block has no rows):
 
 ```text
-uv m                     exceptions in this block, <= n (the slot's rows in the block)
+uv m                     exceptions in this block, <= n (the column's rows in the block)
 if m > 0:
     lane gap[0 .. m-1]   row of exception e = row(e-1) + 1 + gap[e], with row(-1) = -1
     lane delta[0 .. m-1] bits(value) = bits(grid(x[row])) + delta (wrapping uint64 addition)
 ```
 
-**`INT64`.** The values are 128-bit integers (at the slot's scale, so a `decimal128` with a few values
+**`INT64`.** The values are 128-bit integers (at the column's scale, so a `decimal128` with a few values
 beyond `int64` fits): a value that fits `int64` is its own tick; one that does not is an exception. Its
 section has a third lane:
 
@@ -464,13 +464,13 @@ fits); without that buffer the reference reader refuses a block holding a value 
 All lanes of the section have no contexts and no special codes. Every gap is non-negative and every row
 is less than `n`, so rows rise strictly. No exception is on a null row. The stored ticks `x[k]` are what predictors,
 contexts and references see, exactly as without the flag; the exceptions only change the doubles a
-reader hands out. A `FLOAT64` slot with `EXCEPTIONS` can therefore only be read as doubles: the reference
+reader hands out. A `FLOAT64` column with `EXCEPTIONS` can therefore only be read as doubles: the reference
 reader returns `AURA_ERR_ARGS` when a caller asks for its raw ticks.
 
 Writer side (for reference): with `EXCEPTIONS`, a value whose `grid(llround(v * 10^scale))` is not `v`
 bit for bit becomes an exception; its tick is the nearest one, or the previous row's tick when `v` has
 no tick (NaN, an infinity, or beyond 2^53 ticks), so the tick column stays smooth for the predictor. A
-writer may set the flag on any qualifying slot; a block without exceptions costs one byte (`m = 0`).
+writer may set the flag on any qualifying column; a block without exceptions costs one byte (`m = 0`).
 `aura_f64_plan_scale` is how the reference bindings choose the scale: the one with the smallest
 estimated size when at most 1 value in 16 misses the grid and the saving is at least 2%, never finer than
 the smallest scale that fits every value. The Python binding keeps one scale for double columns that fit
@@ -479,13 +479,13 @@ for every decimal double column of a streamed file, so later batches may hold va
 
 ---
 
-## 5. Predictors, contexts and slot flags
+## 5. Predictors, contexts and column flags
 
 ### 5.1 Predictors (`pred_op`)
 
-`x[k]` is the stored value of row `k` of the slot within the block, `a[k]` and `b[k]` are those of `ref_a`
+`x[k]` is the stored value of row `k` of the column within the block, `a[k]` and `b[k]` are those of `ref_a`
 and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals `r` in order; the
-*items* column gives their number for a slot with `n` rows.
+*items* column gives their number for a column with `n` rows.
 
 | Code | Name | Items | Residual (writer) | Reconstruction (reader) |
 |---:|---|---|---|---|
@@ -528,7 +528,7 @@ follows, so the residual is the change in latency rather than the latency itself
 shift below.
 
 **Float expressions.** `FLOAT_EXPR` predicts a computed float (a ratio of two volumes, a share, a
-percentage change) from the columns it was computed from, and stores the distance in ULPs. The slot is a
+percentage change) from the columns it was computed from, and stores the distance in ULPs. The column is a
 raw double (`FLOAT64`, `scale == 255`) or float32 bit patterns (`INT64` with `F32`: unsigned 32-bit values).
 Each reference value is read as a double: raw double bits, float32 bits widened, or `ticks / 10^scale`.
 With `a`, `b` the values of `ref_a`, `ref_b` on row `k` and `ap` the value of `ref_a` on row `k-1` (NaN on
@@ -542,7 +542,7 @@ row 0), the block's expression `e` gives, evaluated in IEEE double in exactly th
 | 3 | `((a - ap) / ap) * 10000.0` | 7 | `a * b` | 11 | `(a - b) / (a + b)` |
 
 A NaN result is replaced by `+0.0`, so the prediction does not depend on a platform's NaN. For an `F32`
-slot the result is then rounded to float. `ord` maps the bit pattern `u` of the target width to an integer
+column the result is then rounded to float. `ord` maps the bit pattern `u` of the target width to an integer
 in numeric order: `ord(u) = ~u` if the sign bit is set, else `u` with the sign bit set (`unord` is the
 inverse); for `F32` the ordinals are 32-bit and the residual is their difference as a 64-bit integer. The
 mapping is a bijection on all bit patterns, so every value, `-0.0`, infinities and NaN payloads included,
@@ -551,7 +551,7 @@ comes back exactly.
 **Reference shift.** Related columns are often related up to a power of ten: a notional is price times size
 at whatever tick sizes the source used, one timestamp is in milliseconds and another in microseconds. Each
 block therefore stores, for these five predictors, a decimal shift `k` (4.3) that moves the references into
-the slot's units. `S(v)` is `v * 10^k` (wrapping) when `k > 0`, `v` when `k == 0`, and, when `k < 0`, `v`
+the column's units. `S(v)` is `v * 10^k` (wrapping) when `k > 0`, `v` when `k == 0`, and, when `k < 0`, `v`
 divided by `D = 10^-k` rounding half away from zero: `(v + D/2) / D` for `v >= 0` and
 `-((|v| + D/2) / D)` otherwise, in unsigned 64-bit arithmetic on `|v|`. The writer chooses `k` per block
 (`choose_ref_shift`: the typical gap in decimal digits between value and prediction, +-1, or 0, whichever
@@ -560,7 +560,7 @@ rows in 4: a unit change keeps a relation tight, while any column scaled far eno
 magnitude); `k = 0` is the plain predictor.
 
 `prod(a, b)` is `eval_product_pred(a, b, shift)` with
-`shift = scale(ref_a) + scale(ref_b) - scale(slot) - k`, using the stored `scale` bytes and the block's
+`shift = scale(ref_a) + scale(ref_b) - scale(column) - k`, using the stored `scale` bytes and the block's
 reference shift `k`:
 
 1. Compute `p = a * b` exactly (128-bit).
@@ -580,7 +580,7 @@ always be rebuilt before the lane is decoded.
 
 The context of lane item `j` is computed from row `idx = j + seeded`, where `seeded` is 1 for `STEP`,
 `SIGNED_STEP`, `FLIP`, `DIFF_PREV` and `DELTA_DIFF`, 2 for `GRID` and 0 otherwise. `c[k]` is the stored value of
-`ctx_slot` at row `k` (after null filling). `build_slot_ctx` defines the modes:
+`ctx_column` at row `k` (after null filling). `build_column_ctx` defines the modes:
 
 | Code | Name | Classes | Context of item `j` |
 |---:|---|---:|---|
@@ -589,7 +589,7 @@ The context of lane item `j` is computed from row `idx = j + seeded`, where `see
 | 2 | `DT6` | 6 | `dt_class(idx > 0 ? c[idx] - c[idx-1] : 0)` |
 | 3 | `DT_FLIP4` | 4 | `2 * (idx > 0 and c[idx] == c[idx-1]) + (idx > 0 and ((a[idx] != 0) XOR (a[idx-1] != 0)))`, with `a` = `ref_a` |
 | 4 | `SIGN3` | 3 | `c[idx] < 0` -> 0, `c[idx] == 0` -> 1, `c[idx] > 0` -> 2 |
-| 5 | `DEPTH8` | 8 | child slots only: `4 * snap(m) + depth_bucket(q)` for child row `j` (see below) |
+| 5 | `DEPTH8` | 8 | child columns only: `4 * snap(m) + depth_bucket(q)` for child row `j` (see below) |
 | 6 | `PRICE_PATH5` | 5 | price path code of row `idx` (see below) |
 
 `dt_class(d)`: 0 if `d == 0`; 1 if `d == 1`; 2 if `2 <= d <= 3`; 3 if `4 <= d <= 15`; 4 if
@@ -597,30 +597,30 @@ The context of lane item `j` is computed from row `idx = j + seeded`, where `see
 
 `DEPTH8`: walk the child rows of the block in order; child row number `j` belongs to message `m`, group
 `g`, and is the `q`-th row (from 0) of that group in that message. `snap(m)` is 1 when the `SNAP_CLEAR`
-slot exists and its value at row `m` is non-zero, else 0. `depth_bucket(q)` is 0 for `q == 0`, 1 for
+column exists and its value at row `m` is non-zero, else 0. `depth_bucket(q)` is 0 for `q == 0`, 1 for
 `1..2`, 2 for `3..7`, 3 for `q >= 8`. Unlike the other modes, `DEPTH8` uses child row `j` itself for lane
-item `j` (no `seeded` shift). On a parent slot `DEPTH8` gives one class.
+item `j` (no `seeded` shift). On a parent column `DEPTH8` gives one class.
 
 `PRICE_PATH5`: over the rows of the block, the code of row 0 is 4. Keep `last`, starting at 4. For row
 `k >= 1`: if `c[k] > c[k-1]`, set `last = 0` and the code is 0; if `c[k] < c[k-1]`, set `last = 2` and the
 code is 2; otherwise the code is `last + 1` if `last < 4`, else 4. So the codes mean up, flat after up,
 down, flat after down, and no move yet (`td_step`).
 
-A lane gets one class (no contexts) when its mode needs `ctx_slot` and `ctx_slot == 0xFF`, when
+A lane gets one class (no contexts) when its mode needs `ctx_column` and `ctx_column == 0xFF`, when
 `DT_FLIP4` has `ref_a == 0xFF`, or when the lane has no items. Group-count lanes, null lanes, omit lanes,
 book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 
-### 5.3 Slot flags (`slot_flags`)
+### 5.3 Column flags (`column_flags`)
 
 | Bit | Name | Effect |
 |---|---|---|
-| `0x01` | `AURA_SF_UNSIGNED` | A hint that values are non-negative. The core does not use it for coding (lanes decide signedness from the data, `CF_UNSIGNED`). |
-| `0x02` | `AURA_SF_NULLABLE` | The slot may hold nulls (4.4). Without it, the writer refuses null rows. |
-| `0x04` | `AURA_SF_OMIT_WHEN_ZERO` | Store only rows whose condition slot is non-zero and not null (4.5). |
-| `0x08` | `AURA_SF_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
-| `0x10` | `AURA_SF_SNAP_CLEAR` | Marks the snapshot slot: a non-zero value starts a book snapshot (7.6) and feeds `DEPTH8`. |
-| `0x20` | `AURA_SF_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` slot keeps values off its grid bit for bit; an `INT64` slot keeps 128-bit values beyond `int64`. |
-| `0x40` | `AURA_SF_F32` | An `INT64` slot of float32 bit patterns (unsigned 32-bit values; the writer refuses others). `FLOAT_EXPR` reads them as float32. |
+| `0x01` | `AURA_COL_UNSIGNED` | A hint that values are non-negative. The core does not use it for coding (lanes decide signedness from the data, `CF_UNSIGNED`). |
+| `0x02` | `AURA_COL_NULLABLE` | The column may hold nulls (4.4). Without it, the writer refuses null rows. |
+| `0x04` | `AURA_COL_OMIT_WHEN_ZERO` | Store only rows whose condition column is non-zero and not null (4.5). |
+| `0x08` | `AURA_COL_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
+| `0x10` | `AURA_COL_SNAP_CLEAR` | Marks the snapshot column: a non-zero value starts a book snapshot (7.6) and feeds `DEPTH8`. |
+| `0x20` | `AURA_COL_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` column keeps values off its grid bit for bit; an `INT64` column keeps 128-bit values beyond `int64`. |
+| `0x40` | `AURA_COL_F32` | An `INT64` column of float32 bit patterns (unsigned 32-bit values; the writer refuses others). `FLOAT_EXPR` reads them as float32. |
 
 ### 5.4 AUTO planning
 
@@ -628,10 +628,10 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 writer resolves them once, with `aura_plan_auto`, when it codes the first block, on a sample taken from the
 first rows (at most 4096 parent rows and their child rows). With no rows at all, AUTO becomes `RAW` and
 `NONE` at `aura_writer_finish`. The writer stores the resolved plan in the header, so the file holds only
-concrete values and a reader never plans anything. Planning may also set `ref_a`, `ref_b`, `ctx_slot`, `cond_slot`, the flags
-`OMIT_WHEN_ZERO` and `SHIFT_M1`, `key_mode`, and the time slot (when it was left as `AURA_TS_AUTO`).
+concrete values and a reader never plans anything. Planning may also set `ref_a`, `ref_b`, `ctx_column`, `cond_column`, the flags
+`OMIT_WHEN_ZERO` and `SHIFT_M1`, `key_mode`, and the time column (when it was left as `AURA_TS_AUTO`).
 
-The reference planner (`plan_slot_unified`) gives every column the same candidates and the same rule,
+The reference planner (`plan_column_unified`) gives every column the same candidates and the same rule,
 whatever the column is called: its own history (`RAW`, `STEP`, `GRID`; `FLIP` for booleans), every earlier
 column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNED_STEP` against a column
 holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
@@ -647,10 +647,10 @@ column, ranked by the estimate per context class, the six best priced by the cod
 column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
 quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
 at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
-follows the book's slots and is not nullable, one more `STATE` column (replayed with the book, 7.3, so it
+follows the book's columns and is not nullable, one more `STATE` column (replayed with the book, 7.3, so it
 is charged the decode work it adds to reads of the book quantity). These are priced by the coder against
 the plan above (`plan_child_level`). Column names are
-used only to pick the time slot when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
+used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
 the format; any plan that satisfies 3.4 is valid.
 
@@ -669,7 +669,7 @@ payload (byte_len bytes): u8 mode, then the mode's body
 
 The body must use the payload exactly. A lane decodes to `n` items. Each item is either a normal `int64`
 value or, when the lane is allowed `n_spec` special codes, one of the specials `1 .. n_spec` (with value
-0). Which slots allow specials, and how many, is fixed by the context of the lane (sections 4 and 7). The
+0). Which columns allow specials, and how many, is fixed by the context of the lane (sections 4 and 7). The
 mode is chosen by the writer; a reader must accept every mode the context allows.
 
 | Mode | Name | Body |
@@ -919,7 +919,7 @@ ceil(n * B / 8) bytes    the low B bits of every item, LSB-first (item i at bit 
 
 Item `i` is `(hi[i] << B) | low_i` as a 64-bit pattern. The inner lane uses modes 0 to 5, the low bits
 fill the rest of the payload exactly, and the lane carries no specials (a reader that passes specials gets
-all zero). Bit patterns of floats (a float32 column's `F32` slot, raw doubles) have a sign and exponent
+all zero). Bit patterns of floats (an `F32` column, raw doubles) have a sign and exponent
 worth a few bits and a mantissa that is close to random: this codes the first and stores the second as is.
 
 The writer considers `L_SPLIT` for a lane of `n >= 64` items without specials when the OR of all items
@@ -946,7 +946,7 @@ size or hit an internal symbol/escape-class limit.
 
 ### 7.1 The book (`BookHT`)
 
-Slots with `STATE` (and `LADDER`) are decoded by replaying a keyed state table, the *book*. It maps a key
+Columns with `STATE` (and `LADDER`) are decoded by replaying a keyed state table, the *book*. It maps a key
 `(group, key)` to an entry with, for each state column `sc = 0 .. S-1`, a current value `curr[sc]` and a
 previous value `prev[sc]`. An entry that has never been touched has all values 0. An entry *rests* while
 `curr[0] > 0` (the primary state column). The book exists per block: it starts empty, is filled from the
@@ -956,10 +956,10 @@ block's seed (7.4), and is updated message by message.
 
 | `key_mode` | Key of child row | Groups in the key space |
 |---|---|---|
-| `AURA_KEY_GROUP_PRICE` (1) | `(g, v)`: the row's group `g` and value `v` of slot `ref_a` of `ST[0]` | one key space per group |
+| `AURA_KEY_GROUP_PRICE` (1) | `(g, v)`: the row's group `g` and value `v` of column `ref_a` of `ST[0]` | one key space per group |
 | `AURA_KEY_DIRECT` (2) or `AURA_KEY_NONE` (0) | `(0, v)` | all groups share one key space |
 
-All state columns use the key slot of `ST[0]`; the `ref_a` of the other `STATE` slots is not used for
+All state columns use the key column of `ST[0]`; the `ref_a` of the other `STATE` columns is not used for
 keying. Under `AURA_KEY_GROUP_PRICE`, groups 0 and 1 are the two sides of a book: group 0 is the bid
 side (best = highest resting key), group 1 the ask side (best = lowest resting key). Only these two
 groups have a best price and the 256-tick window below.
@@ -978,13 +978,13 @@ For each block, after the lanes of `L` and all `ST[k]` are decoded, the replay w
 
 The book a later group or message sees includes every earlier update. The writer predicts from the true
 values, so a reader must finish this replay before it uses the values of `L` or `ST[k]` as references or
-contexts. The reference reader runs the replay when it reaches the last of these slots; rule 16 of 3.4
-guarantees that no other slot sits between them.
+contexts. The reference reader runs the replay when it reaches the last of these columns; rule 16 of 3.4
+guarantees that no other column sits between them.
 
-All `STATE` slots share the book's entries (an entry is created, emptied and evicted for all of them
+All `STATE` columns share the book's entries (an entry is created, emptied and evicted for all of them
 together), so decoding any one of them requires decoding all of them, and with `KEY_GROUP_PRICE` the
-`LADDER` slot as well (`compute_deps_masks`). In a block with ladder mode 2 or 3 (7.5) the `LADDER` slot does
-not read the book, so it decodes without the `STATE` slots.
+`LADDER` column as well (`compute_deps_masks`). In a block with ladder mode 2 or 3 (7.5) the `LADDER` column does
+not read the book, so it decodes without the `STATE` columns.
 
 ### 7.3 `STATE` transitions
 
@@ -1055,9 +1055,9 @@ otherwise mode 0):
   residual. For `g >= 2`, `next_gap` is 1, so mode 1 equals mode 0.
 - Mode 2 (lead): as mode 0, and the first row never uses the book (the first case above does not apply): it
   is coded against the lead price `Q`, or `init_px[g]` before the group's first row, and the later rows
-  against the row before. Prices then decode without the book: a reader that needs only the `LADDER` slot (and no `STATE` slot or depth view) may skip
+  against the row before. Prices then decode without the book: a reader that needs only the `LADDER` column (and no `STATE` column or depth view) may skip
   the `STATE` lanes and the replay. Mode 2 is valid only in a file whose prefix has `AURA_F_LADDER_LEAD`;
-  the reference writer uses it in every block when the `LADDER` slot's `pred_param` has `AURA_LADDER_LEAD`
+  the reference writer uses it in every block when the `LADDER` column's `pred_param` has `AURA_LADDER_LEAD`
   (the Python binding's `write_book(..., price_coding="lead")`), and with `AURA_LADDER_LEAD_AUTO` (`0x02`,
   `price_coding="auto"`) when its estimated residual cost in the first block with a ladder mode byte is at
   most 1.25 times that of the better of modes 0 and 1 (later blocks keep that block's mode, except with
@@ -1076,7 +1076,7 @@ otherwise mode 0):
   listed in the previous message, in order, gets residual 0 for each of them, as in mode 1, but the walk
   needs no book: a snapshot book's previous snapshot is its book when every quantity is positive. Prices
   decode without the book as in mode 2. Mode 3 is valid only in a file whose prefix has `AURA_F_LADDER_PREV`.
-  The reference writer takes it when the `LADDER` slot's `pred_param` has `AURA_LADDER_PREV`
+  The reference writer takes it when the `LADDER` column's `pred_param` has `AURA_LADDER_PREV`
   (`price_coding="previous"`) and the first block with a ladder mode byte finds it cheaper than mode 2 (by the
   same estimate; else that block takes mode 2), and with `AURA_LADDER_LEAD_AUTO` when that block finds it an
   eighth cheaper than mode 2 and at most 1.25 times the better of modes 0 and 1. The prefix flags follow the
@@ -1112,7 +1112,7 @@ compute it any way it likes.
 
 ### 7.6 Snapshots (`SNAP_CLEAR`)
 
-A message whose `SNAP_CLEAR` slot value is non-zero replaces the book. After all of its rows are applied
+A message whose `SNAP_CLEAR` column value is non-zero replaces the book. After all of its rows are applied
 (7.2, step 3), every entry that rests and was not touched by a row of this message, in any group, is
 cleared: for every state column, `prev = curr` and `curr = 0`. This happens also in blocks with no child
 rows, so an empty snapshot message empties the book. Entries that do not rest (`curr[0] <= 0`) are left
@@ -1121,7 +1121,7 @@ as they are.
 ### 7.7 Depth view
 
 `aura_file_read_depth` derives a per-message view from the replay; it is not stored in the file. It needs
-a `LADDER` slot, a `STATE` slot and `key_mode == GROUP_PRICE`. After each parent message (including its
+a `LADDER` column, a `STATE` column and `key_mode == GROUP_PRICE`. After each parent message (including its
 snapshot clearing), for `depth` in `1..64`, it outputs the `depth` best resting levels of group 0 (highest
 prices first) and of group 1 (lowest prices first): price = key, quantity = `curr[0]` of `ST[0]`.
 Missing levels are price `INT64_MIN` and quantity 0, or NaN and 0.0 when floats are requested; float
@@ -1129,7 +1129,7 @@ output divides prices by `10^scale` of `L` and quantities by `10^scale` of `ST[0
 
 So that this view is never ambiguous, the reference writer (`aura_writer_write_batch`) refuses, in a
 schema with `key_mode == GROUP_PRICE`, a `LADDER` value of `INT64_MIN` and a negative value in the first
-`STATE` slot (`AURA_ERR_ARGS`). The file format itself does not forbid them.
+`STATE` column (`AURA_ERR_ARGS`). The file format itself does not forbid them.
 
 ---
 
@@ -1137,18 +1137,18 @@ schema with `key_mode == GROUP_PRICE`, a `LADDER` value of `INT64_MIN` and a neg
 
 ### 8.1 Interning
 
-Each `STR` slot has its own dictionary of byte strings. Strings are arbitrary bytes (NUL bytes and the
+Each `STR` column has its own dictionary of byte strings. Strings are arbitrary bytes (NUL bytes and the
 empty string included; UTF-8 by convention, not checked). The writer assigns ids densely in first-seen
 order (`aura_writer_intern`): an equal string gets its existing id. At most `INT32_MAX` entries. Rows store
-the id as an integer in the slot's lanes.
+the id as an integer in the column's lanes.
 
 On every row that is neither null nor absent (`OMIT_WHEN_ZERO` with a null or zero condition) the id must
 be in `[0, count)`. A null or absent row stores a filled value (4.4) that must be in `[0, max(count, 1))`.
-Both writer and reader check this. A slot whose rows are all null can have `count = 0`.
+Both writer and reader check this. A column whose rows are all null can have `count = 0`.
 
 ### 8.2 Record format
 
-One record per `STR` slot, in slot order, in the dictionary section (3.6):
+One record per `STR` column, in column order, in the dictionary section (3.6):
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1218,32 +1218,32 @@ UTF-8 JSON (`encode_types` in `python/aura/_types.py`):
 {"version": 1, "columns": [{"name": "ts", "type": "timestamp[ms]"}, {"name": "px", "type": "double", "nan": "mark"}]}
 ```
 
-`columns` lists every column in the order the caller wrote them, which can differ from slot order (an
+`columns` lists every column in the order the caller wrote them, which can differ from column order (an
 order-book file stores message columns first; a file written without a schema orders its message columns
-from the data, `_slot_order`, so that predictors find their references earlier). The binding uses this order to return columns as written
+from the data, `_column_order`, so that predictors find their references earlier). The binding uses this order to return columns as written
 (`column_order`). Each entry:
 
 | Field | Value | Meaning |
 |---|---|---|
-| `name` | string | Slot name |
+| `name` | string | Column name |
 | `type` | string | Arrow-style logical type, for example `int32`, `uint64`, `float`, `double`, `halffloat`, `timestamp[ns, tz=UTC]`, `duration[us]`, `date32[day]`, `decimal128(18, 4)`, `string`, `binary`, `fixed_size_binary[16]`, `dictionary<values=string, indices=int32, ordered=0>`, `null` |
-| `nan` | `"null"` | NaN of a decimal float column is stored as a null (the slot is `NULLABLE` and the column has no real nulls); nulls are read back as NaN. |
+| `nan` | `"null"` | NaN of a decimal float column is stored as a null (the column is `NULLABLE` and the column has no real nulls); nulls are read back as NaN. |
 | `nan` | `"mark"` | NaN of a decimal float column is stored as the reserved tick value `-9007199254740000` (`_NAN_TICKS`, the double `-9007199254740000 / 10^scale`), read back as NaN. A real value equal to it is refused at write time. |
-| `int` | `true` | Canonical base-10 integer strings (no leading zeros, no `+`, no `-0`) stored in an `INT64` slot and formatted back on read. |
-| `tmpl` | `{"lit": hex, "digits": [positions]}` | Fixed-width strings that differ only in digit positions (clock times, zero-padded ids) stored in an `INT64` slot as the number formed by the digits at `digits` (at most 18). To read, start from the bytes `lit` (hex of the first dictionary entry) and write the decimal digits of the value into the positions, last position = least significant digit. |
-| `uuid` | `"lower"`, `"upper"`, `"hex-lower"`, `"hex-upper"` | UUID text stored as 16 bytes in a `BYTES16` slot; the form gives the spelling (dashed 36 characters, or 32 hex digits) and the letter case. |
+| `int` | `true` | Canonical base-10 integer strings (no leading zeros, no `+`, no `-0`) stored in an `INT64` column and formatted back on read. |
+| `tmpl` | `{"lit": hex, "digits": [positions]}` | Fixed-width strings that differ only in digit positions (clock times, zero-padded ids) stored in an `INT64` column as the number formed by the digits at `digits` (at most 18). To read, start from the bytes `lit` (hex of the first dictionary entry) and write the decimal digits of the value into the positions, last position = least significant digit. |
+| `uuid` | `"lower"`, `"upper"`, `"hex-lower"`, `"hex-upper"` | UUID text stored as 16 bytes in a `BYTES16` column; the form gives the spelling (dashed 36 characters, or 32 hex digits) and the letter case. |
 | `outer` | string | Arrow type to cast the column back to on read, when `type` is its plain stored equivalent: `string_view`, `binary_view`, or a dictionary type whose values are numbers (stored decoded). |
-| `bits` | `true` | The IEEE-754 bit pattern of a `float` (32-bit) or `halffloat` value stored as an unsigned integer in an `INT64` slot. |
+| `bits` | `true` | The IEEE-754 bit pattern of a `float` (32-bit) or `halffloat` value stored as an unsigned integer in an `INT64` column. |
 
-When a slot has no entry, the binding assumes the default type of its kind: `int64`, `double`, `bool`,
+When a column has no entry, the binding assumes the default type of its kind: `int64`, `double`, `bool`,
 `fixed_size_binary[16]` or `string`.
 
 ### 9.2 `aura:book`
 
 UTF-8 JSON, written when the binding stores a table as an order book (`write_book`, `group_by=`, or the
 automatic folding of wide snapshot tables). Such files have two groups, `bids` (direction -1) and `asks`
-(direction +1), `key_mode = AURA_KEY_GROUP_PRICE`, a child price slot with `LADDER` and `DEPTH8`, and a
-child quantity slot with `STATE`, `ref_a` = the price slot and `DEPTH8`.
+(direction +1), `key_mode = AURA_KEY_GROUP_PRICE`, a child price column with `LADDER` and `DEPTH8`, and a
+child quantity column with `STATE`, `ref_a` = the price column and `DEPTH8`.
 
 Layout `"flat"`: a table of per-level updates, one row per level.
 
@@ -1251,10 +1251,10 @@ Layout `"flat"`: a table of per-level updates, one row per level.
 |---|---|
 | `version` | `1` |
 | `layout` | `"flat"` |
-| `side` | Name of the original side column (not stored as a slot; rebuilt from the groups) |
+| `side` | Name of the original side column (not stored as a column; rebuilt from the groups) |
 | `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask; optional `"outer"`: the Arrow type to cast the rebuilt column back to, as `outer` in 9.1 |
 | `order` | All original column names, in the original order |
-| `message` | Columns stored once per message (parent slots) |
+| `message` | Columns stored once per message (parent columns) |
 | `price`, `qty` | Names of the price and quantity columns |
 | `snapshot` | Name of the snapshot column, or `null` |
 | `ts` | Name of the time column |
@@ -1270,8 +1270,8 @@ Layout `"wide"`: a table with one row per snapshot and one price and one quantit
 | `layout` | `"wide"` |
 | `order` | All original column names, in the original order |
 | `bids`, `asks` | Lists, best level first, of `{"px": price column name, "qt": quantity column name}` |
-| `price`, `qty` | Names given to the child price and quantity slots |
-| `snapshot` | Name of the added parent `BOOL` snapshot slot (true on every row) |
+| `price`, `qty` | Names given to the child price and quantity columns |
+| `snapshot` | Name of the added parent `BOOL` snapshot column (true on every row) |
 | `missing` | `null`, `"null"` or `"nan"`: how absent deep levels were marked in the original table |
 | `ts` | Name of the time column, or `null` |
 
@@ -1292,8 +1292,8 @@ reference reader checks all of them.
 Container:
 
 - file length at least 48; magic `"AURA"`; version 3 (`AURA_ERR_VERSION`); no prefix flag beyond the four of
-  3.1 (`AURA_ERR_VERSION`); `AURA_F_LADDER_LEAD` and `AURA_F_LADDER_PREV` only with a `LADDER` slot, a
-  `STATE` slot, `num_groups > 0` and `key_mode == GROUP_PRICE`; `1 <= num_slots <= 255`;
+  3.1 (`AURA_ERR_VERSION`); `AURA_F_LADDER_LEAD` and `AURA_F_LADDER_PREV` only with a `LADDER` column, a
+  `STATE` column, `num_groups > 0` and `key_mode == GROUP_PRICE`; `1 <= num_columns <= 255`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
@@ -1318,7 +1318,7 @@ Block (when decoded):
   items 0 or 1; book seed counts `<= 2^24` each and together at most the
   child rows of the earlier blocks (7.4);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
-  third lane exactly for `INT64` slots;
+  third lane exactly for `INT64` columns;
 - the block consumed exactly;
 - `STR` ids in range (8.1).
 
@@ -1329,17 +1329,17 @@ order and contiguity of blocks, or `parent_rows >= 1`. Other readers should not 
 
 ## 11. Reference reader outputs (not stored in the file)
 
-How `csrc/aura.c` hands decoded values to a caller. None of this changes the bytes of a file.
+How the C core hands decoded values to a caller. None of this changes the bytes of a file.
 
 ### 11.1 Output buffers
 
-`aura_file_read_blocks` writes each requested slot into the caller's buffer (`AuraColOut`): `int64` values, or
-doubles for a scaled or raw-float slot when `out_is_f64` asks for them (`AURA_OUT_F64`, any of the low six
+`aura_file_read_blocks` writes each requested column into the caller's buffer (`AuraColOut`): `int64` values, or
+doubles for a scaled or raw-float column when `out_is_f64` asks for them (`AURA_OUT_F64`, any of the low six
 bits), bytes `0` / `1` for `BOOL`, 16 bytes for `BYTES16`, `int32` dictionary ids for `STR`, and a null byte
-per row (`1` = null). With `AURA_OUT_BITMAP_VALS` a `BOOL` slot is written as an LSB-first bitmap (row `r` is
+per row (`1` = null). With `AURA_OUT_BITMAP_VALS` a `BOOL` column is written as an LSB-first bitmap (row `r` is
 bit `r & 7` of byte `r >> 3`, the Arrow layout), and with `AURA_OUT_BITMAP_NULLS` the nulls as an LSB-first
 validity bitmap (`1` = valid) whose unused bits in the last byte are `1`. A bitmap is written in whole bytes,
-so it is allowed only when every block of the range but the last holds a multiple of 8 rows on the slot's
+so it is allowed only when every block of the range but the last holds a multiple of 8 rows on the column's
 axis (`aura_file_blocks_aligned`); otherwise the read fails with `AURA_ERR_ARGS`, as does
 `aura_file_read_flat` with any bitmap flag.
 

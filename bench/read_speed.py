@@ -430,33 +430,33 @@ class Lib:
 class CoreFile:
     """Raw C-level decode of an Aura file: preallocated outputs, one read_blocks call per run."""
 
-    def __init__(self, lib: Lib, path: pathlib.Path, slots: list[int] | None = None, as_float: bool = True) -> None:
+    def __init__(self, lib: Lib, path: pathlib.Path, columns: list[int] | None = None, as_float: bool = True) -> None:
         self.L = lib.lib
         self.ptr = c_void_p()
         rc = self.L.aura_file_open_path(byref(self.ptr), os.fsencode(path), 0)
         if rc != 0:
             raise RuntimeError(f"open {path}: {rc}")
         self.sc = self.L.aura_file_schema(self.ptr).contents
-        ns = int(self.sc.num_slots)
-        self.nslots = ns
-        self.slots = list(range(ns)) if slots is None else slots
+        ns = int(self.sc.num_columns)
+        self.ncolumns = ns
+        self.columns = list(range(ns)) if columns is None else columns
         self.np_ = int(self.L.aura_file_parent_rows(self.ptr))
         self.nc = int(self.L.aura_file_child_rows(self.ptr))
         self.nb = int(self.L.aura_file_num_blocks(self.ptr))
-        self.outs = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        self.outs = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
         self.keep: list[np.ndarray] = []
         self.out_bytes = 0
         self.float_mask = C.AuraMaskC()
-        for i in self.slots:
-            sl = self.sc.slots[i]
+        for i in self.columns:
+            sl = self.sc.columns[i]
             n = self.np_ if sl.axis == 0 else self.nc
             k = int(sl.phys_kind)
-            if sl.slot_flags & C.AURA_SF_NULLABLE:
+            if sl.column_flags & C.AURA_COL_NULLABLE:
                 nb = np.empty(n, np.uint8)
                 self.keep.append(nb)
                 self.outs[i].nulls = nb.ctypes.data_as(POINTER(c_uint8))
                 self.out_bytes += n
-            f64 = k == C.AURA_KIND_FLOAT64 and (as_float or sl.scale == 255 or sl.slot_flags & C.AURA_SF_EXCEPTIONS)
+            f64 = k == C.AURA_KIND_FLOAT64 and (as_float or sl.scale == 255 or sl.column_flags & C.AURA_COL_EXCEPTIONS)
             if f64:
                 self.float_mask.w[i >> 6] |= 1 << (i & 63)
             esz = {C.AURA_KIND_BOOL: 1, C.AURA_KIND_STR: 4, C.AURA_KIND_BYTES16: 16}.get(k, 8)
@@ -464,7 +464,7 @@ class CoreFile:
             self.keep.append(a)
             self.outs[i].data = a.ctypes.data_as(c_void_p)
             self.outs[i].out_is_f64 = int(bool(f64))
-            if k == C.AURA_KIND_INT64 and sl.slot_flags & C.AURA_SF_EXCEPTIONS:
+            if k == C.AURA_KIND_INT64 and sl.column_flags & C.AURA_COL_EXCEPTIONS:
                 hi = np.empty(n, np.int64)
                 self.keep.append(hi)
                 self.outs[i].hi = hi.ctypes.data_as(c_void_p)
@@ -475,7 +475,7 @@ class CoreFile:
             a = np.empty(self.np_, np.int64)
             self.keep.append(a)
             self.gc[g] = a.ctypes.data_as(POINTER(c_int64))
-        self.mask = C.AuraMaskC.of(self.slots)
+        self.mask = C.AuraMaskC.of(self.columns)
         self.bbuf = None
 
     def read(self, threads: int) -> None:
@@ -698,7 +698,7 @@ def columns(args: argparse.Namespace) -> None:
         info = aura.info(p)
         stored = info.get("stored_columns", info["columns"])
         probe = CoreFile(libs[0], p)
-        names = [C.AuraSlotC.from_buffer_copy(probe.sc.slots[i]).name.decode() for i in range(probe.nslots)]
+        names = [C.AuraColumnC.from_buffer_copy(probe.sc.columns[i]).name.decode() for i in range(probe.ncolumns)]
         probe.close()
         byname = {c["name"]: c for c in stored}
         print(f"\n## {name} ({m['rows']:,} rows)")
@@ -715,7 +715,7 @@ def columns(args: argparse.Namespace) -> None:
                 for k, cf in enumerate(cfs):
                     ts[k].append(_time(lambda cf=cf: cf.read(args.threads)))
             meds = [statistics.median(t) for t in ts]
-            n = cfs[0].np_ if (i is None or cfs[0].sc.slots[i].axis == 0) else cfs[0].nc
+            n = cfs[0].np_ if (i is None or cfs[0].sc.columns[i].axis == 0) else cfs[0].nc
             for cf in cfs:
                 cf.close()
             c = byname.get(names[i], {}) if i is not None else {}

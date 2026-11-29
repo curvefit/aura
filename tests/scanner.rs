@@ -53,8 +53,8 @@ fn flat() -> (File, Vec<i64>, Vec<u8>) {
 fn unrequested_columns_are_not_handed_out() {
     let (f, v, nulls) = flat();
     let mut sc = f.into_scanner().unwrap().with_columns(&["v"]).unwrap();
-    let ts = sc.schema().slot_index("ts").unwrap();
-    let vi = sc.schema().slot_index("v").unwrap();
+    let ts = sc.schema().column_index("ts").unwrap();
+    let vi = sc.schema().column_index("v").unwrap();
     let (mut got_v, mut got_n) = (Vec::new(), Vec::new());
     let mut blocks = 0;
     while let Some(blk) = sc.next_block().unwrap() {
@@ -86,7 +86,7 @@ fn every_kind_through_the_scanner() {
     let (f, _, _) = flat();
     let mut sc = f.into_scanner().unwrap();
     let s = sc.schema().clone();
-    let idx = |n: &str| s.slot_index(n).unwrap();
+    let idx = |n: &str| s.column_index(n).unwrap();
     let mut rows = 0usize;
     let dict: Vec<Vec<u8>> = sc
         .file()

@@ -129,7 +129,7 @@ fn decoded(raw: &[u8], floats: bool) -> String {
         .unwrap()
         .into_scanner()
         .unwrap();
-    let ns = sc.schema().num_slots();
+    let ns = sc.schema().num_columns();
     while let Some(blk) = sc.next_block().unwrap() {
         out += &format!("block {} rows {}\n", blk.block_index(), blk.parent_rows());
         for i in 0..ns {

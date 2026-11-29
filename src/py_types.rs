@@ -40,7 +40,7 @@ pub enum PyEncoding {
 }
 
 #[derive(Debug, Clone)]
-pub struct PySlot {
+pub struct PyColumn {
     pub nan: Option<NanMode>,
     pub encoding: Option<PyEncoding>,
     pub is_binary: bool,
@@ -51,7 +51,7 @@ pub struct PySlot {
 #[derive(Debug, Clone)]
 pub struct PyTypes {
     order: Vec<String>,
-    slots: Vec<Option<PySlot>>,
+    columns: Vec<Option<PyColumn>>,
 }
 
 fn corrupt(why: impl Into<String>) -> Error {
@@ -158,10 +158,10 @@ impl PyTypes {
             return Err(corrupt("missing columns array"));
         };
 
-        let nslots = schema.num_slots();
-        let mut slot_by_name: HashMap<&str, usize> = HashMap::with_capacity(nslots);
-        for i in 0..nslots {
-            slot_by_name.insert(schema.slot_name(i), i);
+        let ncolumns = schema.num_columns();
+        let mut column_by_name: HashMap<&str, usize> = HashMap::with_capacity(ncolumns);
+        for i in 0..ncolumns {
+            column_by_name.insert(schema.column_name(i), i);
         }
 
         let mut order: Vec<String> = Vec::with_capacity(cols.len());
@@ -178,17 +178,17 @@ impl PyTypes {
             return Err(corrupt("columns list has no named entries"));
         }
 
-        let mut slots: Vec<Option<PySlot>> = vec![None; nslots];
+        let mut columns: Vec<Option<PyColumn>> = vec![None; ncolumns];
         for (nm, fields) in by_name {
             let Some(JsonVal::Str(lg)) = obj_get(fields, "type") else {
                 return Err(corrupt(format!("column '{nm}' is missing type")));
             };
             let base =
                 parse_logical_base(lg).ok_or_else(|| corrupt(format!("unknown type '{lg}'")))?;
-            let Some(&idx) = slot_by_name.get(nm.as_str()) else {
+            let Some(&idx) = column_by_name.get(nm.as_str()) else {
                 continue;
             };
-            let sl = &schema.raw.slots[idx];
+            let sl = &schema.raw.columns[idx];
             let kind = sl.phys_kind;
             let scale = sl.scale;
             let is_text = is_text_base(&base, lg);
@@ -231,17 +231,17 @@ impl PyTypes {
 
             let encoding = if has_int {
                 if kind != ffi::AURA_KIND_INT64 || !is_text || is_binary {
-                    return Err(corrupt(format!("column '{nm}' invalid int text slot")));
+                    return Err(corrupt(format!("column '{nm}' invalid int text")));
                 }
                 Some(PyEncoding::IntString)
             } else if let Some(tv) = tmpl_val {
                 if kind != ffi::AURA_KIND_INT64 || !is_text || is_binary {
-                    return Err(corrupt(format!("column '{nm}' invalid tmpl slot")));
+                    return Err(corrupt(format!("column '{nm}' invalid tmpl")));
                 }
                 Some(PyEncoding::Template(parse_template(tv)?))
             } else if let Some(uv) = uuid_val {
                 if kind != ffi::AURA_KIND_BYTES16 || !is_text || is_binary {
-                    return Err(corrupt(format!("column '{nm}' invalid uuid slot")));
+                    return Err(corrupt(format!("column '{nm}' invalid uuid")));
                 }
                 let JsonVal::Str(us) = uv else {
                     return Err(corrupt(format!("column '{nm}' invalid uuid form")));
@@ -256,7 +256,9 @@ impl PyTypes {
                 Some(PyEncoding::Uuid(form))
             } else if has_bits {
                 if kind != ffi::AURA_KIND_INT64 {
-                    return Err(corrupt(format!("column '{nm}' float bits need int64 slot")));
+                    return Err(corrupt(format!(
+                        "column '{nm}' float bits need int64 column"
+                    )));
                 }
                 match base.as_str() {
                     "float" => Some(PyEncoding::Float32Bits),
@@ -286,14 +288,14 @@ impl PyTypes {
                     };
                     if kind != ffi::AURA_KIND_INT64 || dscale != scale {
                         return Err(corrupt(format!(
-                            "column '{nm}' decimal scale does not match slot"
+                            "column '{nm}' decimal scale does not match column"
                         )));
                     }
                 }
                 None
             };
 
-            slots[idx] = Some(PySlot {
+            columns[idx] = Some(PyColumn {
                 nan,
                 encoding,
                 is_binary: kind == ffi::AURA_KIND_STR && is_binary,
@@ -302,23 +304,23 @@ impl PyTypes {
             });
         }
 
-        Ok(Some(Self { order, slots }))
+        Ok(Some(Self { order, columns }))
     }
 
-    pub fn slot(&self, idx: usize) -> Option<&PySlot> {
-        self.slots.get(idx).and_then(Option::as_ref)
+    pub fn column(&self, idx: usize) -> Option<&PyColumn> {
+        self.columns.get(idx).and_then(Option::as_ref)
     }
 
     pub fn column_order(&self, schema: &Schema) -> Vec<usize> {
-        let nslots = schema.num_slots();
+        let ncolumns = schema.num_columns();
         let mut pos: HashMap<&str, usize> = HashMap::with_capacity(self.order.len());
         for (k, nm) in self.order.iter().enumerate() {
             pos.entry(nm.as_str()).or_insert(k);
         }
-        let mut indices: Vec<usize> = (0..nslots).collect();
+        let mut indices: Vec<usize> = (0..ncolumns).collect();
         let base_len = self.order.len();
         indices.sort_by_key(|&i| {
-            pos.get(schema.slot_name(i))
+            pos.get(schema.column_name(i))
                 .copied()
                 .unwrap_or(base_len + i)
         });
@@ -332,7 +334,7 @@ impl PyTypes {
         col: Column,
         nulls: &mut Option<Vec<u8>>,
     ) -> Result<Column> {
-        let Some(ps) = self.slot(idx) else {
+        let Some(ps) = self.column(idx) else {
             return Ok(col);
         };
         if let Some(nan_mode) = ps.nan {

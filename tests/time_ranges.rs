@@ -7,7 +7,7 @@ use std::ptr;
 
 use aura::{ffi, File};
 
-/// A file with time column `t` (slot 0, `kind` / `flags` / `scale`) and `v` = row number, written through
+/// A file with time column `t` (column 0, `kind` / `flags` / `scale`) and `v` = row number, written through
 /// the C API in blocks of 4 rows, with an optional `aura:types` entry for `t`.
 fn file(kind: u8, scale: u8, flags: u8, t: &[i64], f64_input: bool, py_type: Option<&str>) -> File {
     let v: Vec<i64> = (0..t.len() as i64).collect();
@@ -18,10 +18,10 @@ fn file(kind: u8, scale: u8, flags: u8, t: &[i64], f64_input: bool, py_type: Opt
         for (name, k, sc, fl) in [("t", kind, scale, flags), ("v", ffi::AURA_KIND_INT64, 0, 0)] {
             let n = CString::new(name).unwrap();
             let i =
-                ffi::aura_schema_add_slot(&mut s, n.as_ptr(), k, 0, sc, fl, 0, 255, 255, 0, 255);
+                ffi::aura_schema_add_column(&mut s, n.as_ptr(), k, 0, sc, fl, 0, 255, 255, 0, 255);
             assert!(i >= 0);
         }
-        s.ts_slot = 0;
+        s.ts_column = 0;
         let mut w = ptr::null_mut();
         assert_eq!(ffi::aura_writer_open_buf(&mut w, &s), 0);
         if let Some(ty) = py_type {
@@ -177,7 +177,7 @@ fn float32_and_float16_times_compare_as_floats() {
     let f = file(
         ffi::AURA_KIND_INT64,
         0,
-        ffi::AURA_SF_F32,
+        ffi::AURA_COL_F32,
         &stored,
         false,
         Some("float"),
@@ -209,7 +209,7 @@ fn float32_and_float16_times_compare_as_floats() {
     let f = file(
         ffi::AURA_KIND_INT64,
         0,
-        ffi::AURA_SF_UNSIGNED,
+        ffi::AURA_COL_UNSIGNED,
         &stored,
         false,
         Some("halffloat"),

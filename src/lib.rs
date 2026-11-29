@@ -1,7 +1,7 @@
 //! **Aura** is a columnar file format for sequential event data such as trades, quotes, candles and L2
 //! order books. Each column is predicted from earlier rows and earlier columns (a causal predictor
 //! graph) and only the residuals are entropy coded; order-book quantities are predicted from a seeded
-//! book state. This crate wraps the C core (`csrc/aura.c`) and adds a command-line tool, `aura`.
+//! book state. This crate wraps the C core (`csrc/`) and adds a command-line tool, `aura`.
 //!
 //! # Quick start
 //!
@@ -63,7 +63,7 @@
 //!   [`Column::Float64`], and decimal float NaN markers as `f64::NAN` (a Python `uint64` column still
 //!   reads as [`Column::Int64`] with the same bits, and `aura head` prints it unsigned). A `decimal128`
 //!   whose values go beyond `i64` reads as [`Column::Fixed128`] ([`ScanBlock::i128_at`] when scanning). Pass
-//!   [`ReadBuilder::raw_columns`] to skip `aura:types` and read the underlying slots directly.
+//!   [`ReadBuilder::raw_columns`] to skip `aura:types` and read the underlying columns directly.
 //!
 //! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through
 //! [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string

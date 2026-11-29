@@ -16,7 +16,7 @@ use crate::util::unknown_column;
 /// ```no_run
 /// # fn main() -> aura::Result<()> {
 /// let mut sc = aura::scan("trades.aura")?.with_columns(&["ts", "price"])?;
-/// let price = sc.schema().slot_index("price").unwrap();
+/// let price = sc.schema().column_index("price").unwrap();
 /// while let Some(blk) = sc.next_block()? {
 ///     let px = blk.i64_slice(price).unwrap();
 ///     println!("{} rows, first price {}", blk.parent_rows(), px[0]);
@@ -25,7 +25,7 @@ use crate::util::unknown_column;
 /// # }
 /// ```
 ///
-/// Slices are indexed by column position (see [`Schema::slot_index`]) and borrow the scanner until the
+/// Slices are indexed by column position (see [`Schema::column_index`]) and borrow the scanner until the
 /// next call to `next_block`. Integer columns come as `i64` ticks, float columns as `f64`.
 pub struct Scanner {
     file: File,
@@ -65,12 +65,12 @@ impl<'a> ScanBlock<'a> {
         usize::try_from(self.buf.child_rows).unwrap_or(0)
     }
 
-    /// Row count and raw slot of column `slot` if it was requested.
-    fn slot(&self, slot: usize) -> Option<(usize, &'a ffi::AuraSlot)> {
-        if slot >= self.schema.num_slots() || !self.want.has(slot) {
+    /// Row count and raw column of column `column` if it was requested.
+    fn column(&self, column: usize) -> Option<(usize, &'a ffi::AuraColumn)> {
+        if column >= self.schema.num_columns() || !self.want.has(column) {
             return None;
         }
-        let sl = &self.schema.raw.slots[slot];
+        let sl = &self.schema.raw.columns[column];
         let n = if sl.axis == 0 {
             self.parent_rows()
         } else {
@@ -79,12 +79,12 @@ impl<'a> ScanBlock<'a> {
         Some((n, sl))
     }
 
-    fn slice<T>(&self, slot: usize, n: usize) -> Option<&'a [T]> {
-        let p = self.buf.cols[slot] as *const T;
+    fn slice<T>(&self, column: usize, n: usize) -> Option<&'a [T]> {
+        let p = self.buf.cols[column] as *const T;
         if p.is_null() {
             None
         } else {
-            /* The core sized the buffer for at least this block's rows of this slot's kind */
+            /* The core sized the buffer for at least this block's rows of this column's kind */
             Some(unsafe { std::slice::from_raw_parts(p, n) })
         }
     }
@@ -92,23 +92,23 @@ impl<'a> ScanBlock<'a> {
     /// Values of a requested `Int64` column (ticks for fixed-point columns). For a column with exceptions
     /// these are the low 64 bits of values that may be wider; see [`ScanBlock::hi_slice`] and
     /// [`ScanBlock::i128_at`].
-    pub fn i64_slice(&self, slot: usize) -> Option<&'a [i64]> {
-        let (n, sl) = self.slot(slot)?;
-        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[slot] != 0 {
+    pub fn i64_slice(&self, column: usize) -> Option<&'a [i64]> {
+        let (n, sl) = self.column(column)?;
+        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[column] != 0 {
             return None;
         }
-        self.slice(slot, n)
+        self.slice(column, n)
     }
 
     /// High words of a requested `Int64` column with exceptions (128-bit values, as the Python binding
     /// stores a `decimal128`): row `r` is `hi[r] * 2^64 + (lo[r] as u64)` with `lo` from
     /// [`ScanBlock::i64_slice`]. `None` for other columns, whose values all fit `i64`.
-    pub fn hi_slice(&self, slot: usize) -> Option<&'a [i64]> {
-        let (n, sl) = self.slot(slot)?;
-        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[slot] != 0 {
+    pub fn hi_slice(&self, column: usize) -> Option<&'a [i64]> {
+        let (n, sl) = self.column(column)?;
+        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[column] != 0 {
             return None;
         }
-        let p = self.buf.hi[slot] as *const i64;
+        let p = self.buf.hi[column] as *const i64;
         if p.is_null() {
             None
         } else {
@@ -118,59 +118,59 @@ impl<'a> ScanBlock<'a> {
 
     /// Full value (ticks for fixed-point columns) of row `r` of a requested `Int64` column, including
     /// values beyond `i64` in a column with exceptions.
-    pub fn i128_at(&self, slot: usize, r: usize) -> Option<i128> {
-        let lo = *self.i64_slice(slot)?.get(r)?;
-        Some(match self.hi_slice(slot) {
+    pub fn i128_at(&self, column: usize, r: usize) -> Option<i128> {
+        let lo = *self.i64_slice(column)?.get(r)?;
+        Some(match self.hi_slice(column) {
             Some(hi) => (i128::from(hi[r]) << 64) | i128::from(lo as u64),
             None => i128::from(lo),
         })
     }
 
     /// Values of a requested `Float64` column.
-    pub fn f64_slice(&self, slot: usize) -> Option<&'a [f64]> {
-        let (n, _) = self.slot(slot)?;
-        if self.buf.col_is_f64[slot] == 0 {
+    pub fn f64_slice(&self, column: usize) -> Option<&'a [f64]> {
+        let (n, _) = self.column(column)?;
+        if self.buf.col_is_f64[column] == 0 {
             return None;
         }
-        self.slice(slot, n)
+        self.slice(column, n)
     }
 
     /// Values of a requested `Bool` column, one byte per row (0 or 1).
-    pub fn u8_slice(&self, slot: usize) -> Option<&'a [u8]> {
-        let (n, sl) = self.slot(slot)?;
+    pub fn u8_slice(&self, column: usize) -> Option<&'a [u8]> {
+        let (n, sl) = self.column(column)?;
         if sl.phys_kind != ffi::AURA_KIND_BOOL {
             return None;
         }
-        self.slice(slot, n)
+        self.slice(column, n)
     }
 
     /// Values of a requested `Bytes16` column.
-    pub fn bytes16_slice(&self, slot: usize) -> Option<&'a [[u8; 16]]> {
-        let (n, sl) = self.slot(slot)?;
+    pub fn bytes16_slice(&self, column: usize) -> Option<&'a [[u8; 16]]> {
+        let (n, sl) = self.column(column)?;
         if sl.phys_kind != ffi::AURA_KIND_BYTES16 {
             return None;
         }
-        self.slice(slot, n)
+        self.slice(column, n)
     }
 
     /// Dictionary ids of a requested string column; resolve them with [`File::str_dict`] (for a
     /// scanner, [`Scanner::file`]).
-    pub fn str_ids(&self, slot: usize) -> Option<&'a [i32]> {
-        let (n, sl) = self.slot(slot)?;
+    pub fn str_ids(&self, column: usize) -> Option<&'a [i32]> {
+        let (n, sl) = self.column(column)?;
         if sl.phys_kind != ffi::AURA_KIND_STR {
             return None;
         }
-        self.slice(slot, n)
+        self.slice(column, n)
     }
 
     /// Null mask (1 = null) of a requested nullable column, or `None` for a column that is not
     /// nullable or was not requested.
-    pub fn nulls(&self, slot: usize) -> Option<&'a [u8]> {
-        let (n, sl) = self.slot(slot)?;
-        if sl.slot_flags & ffi::AURA_SF_NULLABLE == 0 {
+    pub fn nulls(&self, column: usize) -> Option<&'a [u8]> {
+        let (n, sl) = self.column(column)?;
+        if sl.column_flags & ffi::AURA_COL_NULLABLE == 0 {
             return None;
         }
-        let p = self.buf.nulls[slot] as *const u8;
+        let p = self.buf.nulls[column] as *const u8;
         if p.is_null() {
             None
         } else {
@@ -201,9 +201,9 @@ impl File {
     /// Turn the file into a [`Scanner`] over all columns.
     pub fn into_scanner(self) -> Result<Scanner> {
         let schema = self.schema();
-        let nslots = schema.num_slots();
+        let ncolumns = schema.num_columns();
         let mut float_mask = ffi::AuraMask::default();
-        for (i, sl) in schema.raw.slots[..nslots].iter().enumerate() {
+        for (i, sl) in schema.raw.columns[..ncolumns].iter().enumerate() {
             if sl.phys_kind == ffi::AURA_KIND_FLOAT64 {
                 float_mask.set(i);
             }
@@ -214,7 +214,7 @@ impl File {
             schema,
             scanner: ptr::null_mut(),
             float_mask,
-            want_mask: ffi::AuraMask::first(nslots),
+            want_mask: ffi::AuraMask::first(ncolumns),
             end_block: nb,
             verify_crc: true,
             threads: 0,
@@ -243,7 +243,7 @@ impl Scanner {
             }
             let idx = self
                 .schema
-                .slot_index(c)
+                .column_index(c)
                 .ok_or_else(|| unknown_column(&self.schema, c))?;
             m.set(idx);
         }

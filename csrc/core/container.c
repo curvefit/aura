@@ -1,0 +1,543 @@
+/* container.c: container reader (AuraFile): parsing and validating the container, opening files and buffers,
+   accessors, metadata, string dictionary decoding, and block selection by time.
+   May call: util, isa, checksum, lane_decode, schema, and the public read API (aura.h).
+   docs/SPEC.md: 3, 8, 10. Included by the unity file csrc/aura.c. */
+
+/* Decode a located record into flat buffers. count / total / body_len were bounds-checked at open. */
+static int rdict_decode(RDict *d) {
+    int64_t count = d->count, total = d->total;
+    int64_t *offs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(count + 1));
+    uint8_t *arena = (uint8_t *)malloc((size_t)(total ? total : 1));
+    int64_t *pre = NULL, *len = NULL, *bv = NULL;
+    int64_t bv_cap = 0;
+    int rc = AURA_ERR_NOMEM;
+    if (!offs || !arena) goto fail;
+    if (count > 0) {
+        int64_t cmax = count < DICT_CHUNK_MAX ? count : DICT_CHUNK_MAX;
+        pre = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+        len = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+        if (!pre || !len) goto fail;
+    }
+    rc = AURA_ERR_CORRUPT;
+    offs[0] = 0;
+    BufR r = {d->body, d->body + d->body_len, 0};
+    int64_t done = 0, used = 0;
+    while (done < count) {
+        uint64_t n = br_uv(&r);
+        uint8_t mode = br_u8(&r);
+        if (r.err || n == 0 || n > DICT_CHUNK_MAX || n > (uint64_t)(count - done) || mode > 1) goto fail;
+        if (dec_lane_int(&r, pre, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto fail;
+        if (dec_lane_int(&r, len, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto fail;
+        /* Resolve lengths and check them all before touching the arena:
+           0 <= len, prefix <= min(previous len, len), the chunk fits in what is left of total_bytes */
+        int64_t room = total - used, clen = 0, sb = 0, prev_len = 0;
+        for (uint64_t j = 0; j < n; j++) {
+            int64_t p = pre[j], dl = len[j];
+            if (dl < -prev_len || dl > room) goto fail;
+            int64_t el = prev_len + dl;
+            if (p < 0 || p > prev_len || p > el || el > room - clen) goto fail;
+            len[j] = el;
+            clen += el;
+            sb += el - p;
+            prev_len = el;
+        }
+        if (sb > bv_cap) {
+            int64_t *nb = (int64_t *)realloc(bv, sizeof(int64_t) * (size_t)sb);
+            if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+            bv = nb;
+            bv_cap = sb;
+        }
+        if (dec_lane_int(&r, bv, NULL, 0, NULL, 1, sb, NULL) < 0) goto fail;
+        int64_t pos = used, k = 0, pl = 0;
+        const uint8_t *pv = NULL;
+        for (uint64_t j = 0; j < n; j++) {
+            int64_t p = pre[j], el = len[j];
+            uint8_t *dst = arena + pos;
+            if (p > 0) memcpy(dst, pv, (size_t)p);
+            for (int64_t q = p; q < el; q++) {
+                int64_t v = bv[k++];
+                if (mode && q < pl) v += pv[q];
+                if ((uint64_t)v > 255) goto fail;
+                dst[q] = (uint8_t)v;
+            }
+            pv = dst;
+            pl = el;
+            pos += el;
+            offs[done + (int64_t)j + 1] = pos;
+        }
+        used = pos;
+        done += (int64_t)n;
+    }
+    if (r.err || r.p != r.end || used != total) goto fail;
+    free(pre); free(len); free(bv);
+    d->offs  = offs;
+    d->bytes = arena;
+    return AURA_OK;
+
+fail:
+    free(offs); free(arena);
+    free(pre); free(len); free(bv);
+    return rc;
+}
+
+/* Parse container from memory slice */
+static int parse_aura_container(AuraFile *f, int verify_crc) {
+    if (f->len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
+    const uint8_t *p = f->data;
+    if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
+    if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
+    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META | AURA_F_LADDER_LEAD | AURA_F_LADDER_PREV))
+        return AURA_ERR_VERSION; /* a feature this reader lacks */
+    uint16_t ncolumns = rd16le(p + 6);
+    uint32_t hlen   = rd32le(p + 8);
+    uint32_t hcrc   = rd32le(p + 12);
+    if (ncolumns == 0 || ncolumns > AURA_MAX_COLUMNS || 16LL + (int64_t)hlen + AURA_TRAILER_LEN > f->len)
+        return AURA_ERR_CORRUPT;
+
+    if (verify_crc) {
+        uint32_t calc = aura_crc32(p, 12, 0);
+        calc = aura_crc32(p + 16, hlen, calc);
+        if (calc != hcrc) return AURA_ERR_CRC;
+    }
+
+    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | reserved | "AIX1".
+       Footer = dictionary section [dict_off, idx_off) + block directory [idx_off, foot_end). */
+    const uint8_t *tr = p + f->len - AURA_TRAILER_LEN;
+    if (memcmp(tr + 28, "AIX1", 4) != 0) return AURA_ERR_CORRUPT;
+    uint64_t idx_off  = rd64le(tr);
+    uint64_t dict_off = rd64le(tr + 8);
+    uint32_t nblocks  = rd32le(tr + 16);
+    uint32_t fcrc     = rd32le(tr + 20);
+    uint64_t data0    = 16ULL + hlen;
+    uint64_t foot_end = (uint64_t)(f->len - AURA_TRAILER_LEN);
+    if (rd32le(tr + 24) != 0 || dict_off < data0 || dict_off > idx_off || idx_off > foot_end)
+        return AURA_ERR_CORRUPT;
+    int64_t idx_len = (int64_t)(foot_end - idx_off);
+    if (verify_crc && aura_crc32(p + dict_off, (int64_t)(foot_end - dict_off), 0) != fcrc)
+        return AURA_ERR_CRC;
+
+    /* Parse Schema Header */
+    BufR hr = {p + 16, p + 16 + hlen, 0};
+    aura_schema_init(&f->schema);
+    f->schema.num_columns    = ncolumns;
+    { uint64_t bt = br_uv(&hr);
+      if (hr.err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
+      f->schema.block_target = (uint32_t)bt; }
+    f->schema.num_groups   = br_u8(&hr);
+    if (hr.err || f->schema.num_groups > AURA_MAX_GROUPS) return AURA_ERR_CORRUPT;
+    for (int g = 0; g < f->schema.num_groups; g++) {
+        uint64_t gl = br_uv(&hr);
+        if (hr.err || gl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)gl) return AURA_ERR_CORRUPT;
+        memcpy(f->schema.group_names[g], hr.p, (size_t)gl);
+        f->schema.group_names[g][gl] = '\0';
+        hr.p += gl;
+        f->schema.group_dirs[g] = (int8_t)br_u8(&hr);
+    }
+    { uint8_t tsb = br_u8(&hr); f->schema.ts_column = (tsb == 0xFF) ? -1 : (int16_t)tsb; }
+    f->schema.key_mode = br_u8(&hr);
+    uint64_t nmeta     = br_uv(&hr);
+    if (hr.err || nmeta > AURA_MAX_META) return AURA_ERR_CORRUPT;
+    f->nmeta = (uint32_t)nmeta;
+    for (uint32_t m = 0; m < f->nmeta; m++) {
+        uint64_t kl = br_uv(&hr);
+        if (hr.err || kl > 4096 || hr.end - hr.p < (int64_t)kl) return AURA_ERR_CORRUPT;
+        f->meta[m].key = (char *)malloc((size_t)kl + 1);
+        if (!f->meta[m].key) return AURA_ERR_NOMEM;
+        memcpy(f->meta[m].key, hr.p, (size_t)kl);
+        f->meta[m].key[kl] = '\0';
+        hr.p += kl;
+        uint64_t vl = br_uv(&hr);
+        if (hr.err || vl > (1ULL << 26) || hr.end - hr.p < (int64_t)vl) return AURA_ERR_CORRUPT;
+        f->meta[m].len = (uint32_t)vl;
+        if (vl) {
+            f->meta[m].val = (uint8_t *)malloc((size_t)vl);
+            if (!f->meta[m].val) return AURA_ERR_NOMEM;
+            memcpy(f->meta[m].val, hr.p, (size_t)vl);
+            hr.p += vl;
+        }
+    }
+
+    for (uint32_t i = 0; i < ncolumns; i++) {
+        AuraColumn *sl = &f->schema.columns[i];
+        uint64_t nl = br_uv(&hr);
+        if (hr.err || nl == 0 || nl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        memcpy(sl->name, hr.p, (size_t)nl);
+        sl->name[nl] = '\0';
+        hr.p += nl;
+        sl->phys_kind  = br_u8(&hr);
+        sl->axis       = br_u8(&hr);
+        sl->scale      = br_u8(&hr);
+        sl->column_flags = br_u8(&hr);
+        sl->pred_op    = br_u8(&hr);
+        sl->ref_a      = br_u8(&hr);
+        sl->ref_b      = br_u8(&hr);
+        sl->ctx_mode   = br_u8(&hr);
+        sl->ctx_column   = br_u8(&hr);
+        sl->cond_column  = br_u8(&hr);
+        if (hr.err) return AURA_ERR_CORRUPT;
+    }
+
+    if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
+    if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
+    if (p[5] & AURA_F_LADDER_LEAD) { /* only a book with a ladder mode byte can use mode 2 */
+        int lad = schema_book_ladder(&f->schema);
+        if (lad < 0) return AURA_ERR_CORRUPT;
+        f->schema.columns[lad].pred_param |= AURA_LADDER_LEAD;
+    }
+    if (p[5] & AURA_F_LADDER_PREV) { /* likewise mode 3 */
+        int lad = schema_book_ladder(&f->schema);
+        if (lad < 0) return AURA_ERR_CORRUPT;
+        f->schema.columns[lad].pred_param |= AURA_LADDER_PREV;
+    }
+    for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
+        if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
+            return AURA_ERR_CORRUPT;
+    compute_deps_masks(&f->schema, f->deps_mask);
+
+    /* Locate the dictionary records (one per STR column, column order); bodies are decoded on first use */
+    BufR dr = {p + dict_off, p + idx_off, 0};
+    for (uint32_t i = 0; i < ncolumns; i++) {
+        if (f->schema.columns[i].phys_kind != AURA_KIND_STR) continue;
+        RDict *d = &f->dicts[i];
+        const uint8_t *rec = dr.p;
+        uint64_t cnt  = br_uv(&dr);
+        uint64_t tot  = br_uv(&dr);
+        uint64_t blen = br_uv(&dr);
+        if (dr.err || blen > (uint64_t)(dr.end - dr.p)) return AURA_ERR_CORRUPT;
+        d->body     = dr.p;
+        d->body_len = (int64_t)blen;
+        dr.p += blen;
+        d->rec      = rec;
+        d->rec_len  = dr.p - rec;
+        d->rec_crc  = br_u32le(&dr);
+        if (dr.err) return AURA_ERR_CORRUPT;
+        /* Bounds: ids are int32; every chunk takes >= DICT_MIN_CHUNK bytes and holds <= DICT_CHUNK_MAX entries;
+           decoded memory (bytes + 8 B per offset) stays within DICT_SLACK + DICT_RATIO * body_len. */
+        uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
+        if (cnt > INT32_MAX || cnt > (blen / DICT_MIN_CHUNK) * DICT_CHUNK_MAX ||
+            tot > budget || 8 * cnt > budget - tot || (cnt == 0 && (tot != 0 || blen != 0)))
+            return AURA_ERR_CORRUPT;
+        d->count = (int64_t)cnt;
+        d->total = (int64_t)tot;
+        f->str_count[i] = (int64_t)cnt;
+    }
+    if (dr.err || dr.p != dr.end) return AURA_ERR_CORRUPT;
+
+    /* Parse Block Directory (an entry takes >= 9 bytes, 10 with child rows) */
+    if ((uint64_t)nblocks > (uint64_t)idx_len / (f->schema.num_groups > 0 ? 10 : 9)) return AURA_ERR_CORRUPT;
+    f->nblocks = nblocks;
+    if (nblocks > 0) {
+        f->blocks = (AuraBlockInfo *)calloc(nblocks, sizeof(AuraBlockInfo));
+        if (!f->blocks) return AURA_ERR_NOMEM;
+    }
+    BufR ir = {p + idx_off, p + idx_off + idx_len, 0};
+    uint64_t cur_off = 0;
+    int64_t  cur_ts = 0, p_acc = 0, c_acc = 0;
+    for (uint32_t b = 0; b < nblocks; b++) {
+        AuraBlockInfo *bi = &f->blocks[b];
+        cur_off += br_uv(&ir);
+        bi->offset      = cur_off;
+        bi->len         = br_uv(&ir);
+        bi->parent_rows = (int64_t)br_uv(&ir);
+        bi->child_rows  = (f->schema.num_groups > 0) ? (int64_t)br_uv(&ir) : 0;
+        cur_ts          = wadd(cur_ts, br_sv(&ir));
+        bi->min_ts      = cur_ts;
+        bi->max_ts      = wadd(cur_ts, (int64_t)br_uv(&ir));
+        bi->crc32       = br_u32le(&ir);
+        bi->parent_row0 = p_acc;
+        bi->child_row0  = c_acc;
+        /* Blocks lie in [data0, dict_off); written blocks never exceed block_target parent rows, nor the
+           writer's level budget (one message may exceed it on its own, up to AURA_MAX_MSG_LEVELS) */
+        int64_t c_cap = 4 * (int64_t)f->schema.block_target > 262144 ? 4 * (int64_t)f->schema.block_target : 262144;
+        if (bi->parent_rows <= 1) c_cap = AURA_MAX_MSG_LEVELS;
+        if (ir.err || bi->parent_rows < 0 || bi->child_rows < 0 ||
+            (uint64_t)bi->parent_rows > f->schema.block_target || bi->child_rows > c_cap ||
+            (bi->parent_rows == 0 && bi->child_rows != 0) ||
+            bi->parent_rows > INT64_MAX - p_acc || bi->child_rows > INT64_MAX - c_acc ||
+            bi->offset < data0 || bi->len > dict_off || bi->offset > dict_off - bi->len)
+            return AURA_ERR_CORRUPT;
+        p_acc += bi->parent_rows;
+        c_acc += bi->child_rows;
+    }
+    if (ir.err || ir.p != ir.end) return AURA_ERR_CORRUPT;
+    f->tot_parent = p_acc;
+    f->tot_child  = c_acc;
+    return AURA_OK;
+}
+
+static AuraFile *file_alloc(void) {
+    AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
+    if (f && pthread_mutex_init(&f->dict_mu, NULL) != 0) { free(f); return NULL; }
+    return f;
+}
+
+int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
+    if (!out || !data || len < 0) return AURA_ERR_ARGS;
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
+    if (len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
+    AuraFile *f = file_alloc();
+    if (!f) return AURA_ERR_NOMEM;
+    f->data = data;
+    f->len  = len;
+    int rc = parse_aura_container(f, verify_crc);
+    if (rc != AURA_OK) { aura_file_close(f); return rc; }
+    *out = f;
+    return AURA_OK;
+}
+
+int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
+    if (!out || !path) return AURA_ERR_ARGS;
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return AURA_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return AURA_ERR_IO; }
+    if (st.st_size < AURA_MIN_FILE) { close(fd); return AURA_ERR_CORRUPT; }
+    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) return AURA_ERR_IO;
+
+    AuraFile *f = file_alloc();
+    if (!f) { munmap(map, (size_t)st.st_size); return AURA_ERR_NOMEM; }
+    f->data    = (const uint8_t *)map;
+    f->len     = (int64_t)st.st_size;
+    f->is_mmap = 1;
+    int rc = parse_aura_container(f, verify_crc);
+    if (rc != AURA_OK) { aura_file_close(f); return rc; }
+    *out = f;
+    return AURA_OK;
+}
+
+void aura_file_close(AuraFile *f) {
+    if (!f) return;
+    if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
+    free(f->blocks);
+    for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
+    for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    pthread_mutex_destroy(&f->dict_mu);
+    free(f);
+}
+
+const AuraSchema    *aura_file_schema(const AuraFile *f) { return f ? &f->schema : NULL; }
+int64_t              aura_file_num_blocks(const AuraFile *f) { return f ? f->nblocks : 0; }
+int64_t              aura_file_parent_rows(const AuraFile *f) { return f ? f->tot_parent : 0; }
+int64_t              aura_file_child_rows(const AuraFile *f) { return f ? f->tot_child : 0; }
+const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t b) {
+    return (f && b >= 0 && b < f->nblocks) ? &f->blocks[b] : NULL;
+}
+
+void aura_file_deps_mask(const AuraFile *f, const AuraMask *want_mask, AuraMask *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!f || !want_mask) return;
+    for (uint32_t i = 0; i < f->schema.num_columns; i++)
+        if (mask_has(want_mask, i)) mask_or(out, &f->deps_mask[i]);
+}
+
+uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx) {
+    return (f && column_idx < f->schema.num_columns) ? (uint32_t)f->dicts[column_idx].count : 0;
+}
+
+/* Decode a dictionary once; double-checked under the file's mutex so concurrent readers share one decode.
+   The AuraFile is logically const: only this lazily filled cache is written. */
+static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
+    AuraFile *f = (AuraFile *)cf;
+    RDict *d = &f->dicts[column_idx];
+    int st = __atomic_load_n(&d->state, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        pthread_mutex_lock(&f->dict_mu);
+        st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
+        if (st == 0) {
+            int rc = (aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
+            st = (rc == AURA_OK) ? 1 : rc;
+            __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&f->dict_mu);
+    }
+    return st > 0 ? AURA_OK : st;
+}
+
+int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
+                       const int64_t **out_offsets, const uint8_t **out_bytes) {
+    if (!f || column_idx >= f->schema.num_columns || f->schema.columns[column_idx].phys_kind != AURA_KIND_STR ||
+        !out_count || !out_offsets || !out_bytes)
+        return AURA_ERR_ARGS;
+    int rc = file_dict_load(f, column_idx);
+    if (rc != AURA_OK) return rc;
+    const RDict *d = &f->dicts[column_idx];
+    *out_count   = d->count;
+    *out_offsets = d->offs;
+    *out_bytes   = d->bytes;
+    return AURA_OK;
+}
+
+uint32_t       aura_file_meta_count(const AuraFile *f) { return f ? f->nmeta : 0; }
+const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx) { return (f && idx < f->nmeta) ? f->meta[idx].key : NULL; }
+const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len) {
+    if (!f || idx >= f->nmeta) return NULL;
+    if (out_len) *out_len = f->meta[idx].len;
+    return f->meta[idx].val;
+}
+
+/* Key of a stored time value that compares as the value does in `order` (AURA_ORDER_*): +0.0 and -0.0 get
+   the same key, NaNs sort beyond the infinities. Returns 0 for a value that is not a bit pattern of the
+   order (a float32 / float16 order holds 0 .. 2^32 - 1 / 2^16 - 1). */
+static int ts_key(int order, int64_t v, int64_t *key) {
+    if (order == AURA_ORDER_UINT64) { *key = (int64_t)((uint64_t)v ^ (1ULL << 63)); return 1; }
+    if (order == AURA_ORDER_F64) { *key = v < 0 ? -(v & INT64_MAX) : v; return 1; }
+    if (order == AURA_ORDER_F32 || order == AURA_ORDER_F16) {
+        int64_t sign = (order == AURA_ORDER_F32) ? (1LL << 31) : (1LL << 15);
+        if (v < 0 || v >= 2 * sign) return 0;
+        *key = v >= sign ? -(v - sign) : v;
+        return 1;
+    }
+    *key = v;
+    return 1;
+}
+
+/* The stored value of a key of ts_key (+0.0 for the key of both zeros) */
+static int64_t ts_unkey(int order, int64_t key) {
+    if (order == AURA_ORDER_UINT64) return (int64_t)((uint64_t)key ^ (1ULL << 63));
+    if (order == AURA_ORDER_F64) return key < 0 ? (int64_t)((uint64_t)-key | (1ULL << 63)) : key;
+    if (order == AURA_ORDER_F32) return key < 0 ? -key + (1LL << 31) : key;
+    if (order == AURA_ORDER_F16) return key < 0 ? -key + (1LL << 15) : key;
+    return key;
+}
+
+/* A NaN of a float order (magnitude bits above the infinity's) */
+static int ts_is_nan(int order, int64_t v) {
+    if (order == AURA_ORDER_F64) return (uint64_t)(v & INT64_MAX) > 0x7FF0000000000000ULL;
+    if (order == AURA_ORDER_F32) return (v & 0x7FFFFFFF) > 0x7F800000;
+    if (order == AURA_ORDER_F16) return (v & 0x7FFF) > 0x7C00;
+    return 0;
+}
+
+/* Keys [*lo, *hi] that hold every non-NaN time of a block whose stored times lie in [mn, mx] as int64
+   (the block directory; mn <= mx). Where the int64 order and `order` disagree (values of both signs of a
+   float, both halves of uint64) or an end is a NaN, that end is open: the result has bit 0 set when *lo
+   may lie far below the block's smallest key, bit 1 when *hi may lie far above its largest. */
+static int ts_key_range(int order, int64_t mn, int64_t mx, int64_t *lo, int64_t *hi) {
+    int64_t a, b;
+    *lo = INT64_MIN;
+    *hi = INT64_MAX;
+    if (!ts_key(order, mn, &a) || !ts_key(order, mx, &b)) return 3; /* not bit patterns of the order */
+    int64_t sign = order == AURA_ORDER_F32 ? (1LL << 31) : order == AURA_ORDER_F16 ? (1LL << 15)
+                 : order == AURA_ORDER_F64 ? 0 : -1;
+    if (order == AURA_ORDER_UINT64 && mn < 0 && mx >= 0) return 3;
+    if (sign >= 0 && mn < sign && mx >= sign) {
+        /* both signs: the positive part ends at the largest int64 (F64), the negative part at it (F32/F16) */
+        if (sign == 0) { *hi = b; return ts_is_nan(order, mx) ? 3 : 1; }
+        *lo = b;
+        return ts_is_nan(order, mx) ? 3 : 2;
+    }
+    int neg = (sign == 0 && mx < 0) || (sign > 0 && mn >= sign);
+    int64_t vlo = neg ? mx : mn, vhi = neg ? mn : mx;
+    int open = 0;
+    if (ts_is_nan(order, vlo)) open |= 1; else *lo = neg ? b : a;
+    if (ts_is_nan(order, vhi)) open |= 2; else *hi = neg ? a : b;
+    return open;
+}
+
+/* Keys of block b's times: from the directory, and from the decoded time column for the open ends of
+   ts_key_range that `need` asks for (bit 0: the low end, bit 1: the high end). Null and NaN times are left
+   out. 1 with [*lo, *hi], 0 when the block holds no such time, < 0 when it does not decode. */
+static int ts_block_keys(const AuraFile *f, int order, int64_t b, int need, int64_t *lo, int64_t *hi) {
+    const AuraBlockInfo *bi = &f->blocks[b];
+    if (bi->parent_rows <= 0 || bi->min_ts > bi->max_ts) return 0; /* min > max: no time in the block */
+    if (!(ts_key_range(order, bi->min_ts, bi->max_ts, lo, hi) & need)) return 1;
+    int ts = f->schema.ts_column;
+    int64_t n = bi->parent_rows;
+    int64_t *v = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    uint8_t *nl = (uint8_t *)malloc((size_t)n);
+    AuraColOut *outs = (AuraColOut *)calloc(AURA_MAX_COLUMNS, sizeof(AuraColOut));
+    int rc = AURA_ERR_NOMEM, got = 0;
+    if (v && nl && outs) {
+        AuraMask m = {{0}};
+        mask_set(&m, (uint32_t)ts);
+        outs[ts].data = v;   /* as stored: ticks, or the bits of a raw double */
+        outs[ts].nulls = nl;
+        rc = aura_file_read_blocks(f, b, b + 1, &m, outs, NULL, 1, 1);
+    }
+    for (int64_t i = 0; rc == AURA_OK && i < n; i++) {
+        int64_t k;
+        if (nl[i] || ts_is_nan(order, v[i]) || !ts_key(order, v[i], &k)) continue;
+        if (!got || k < *lo) *lo = k;
+        if (!got || k > *hi) *hi = k;
+        got = 1;
+    }
+    free(v);
+    free(nl);
+    free(outs);
+    return rc != AURA_OK ? rc : got;
+}
+
+static int ts_resolve_order(const AuraFile *f, int order) {
+    if (order != AURA_ORDER_AUTO) return order;
+    const AuraColumn *ts = f->schema.ts_column >= 0 ? &f->schema.columns[f->schema.ts_column] : NULL;
+    if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
+    if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->column_flags & AURA_COL_F32)) return AURA_ORDER_F32;
+    return AURA_ORDER_INT64;
+}
+
+int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx, int64_t *out_min, int64_t *out_max) {
+    if (!f || !out_min || !out_max || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16 || f->schema.ts_column < 0 ||
+        block_idx < 0 || block_idx >= f->nblocks)
+        return AURA_ERR_ARGS;
+    order = ts_resolve_order(f, order);
+    int64_t lo, hi;
+    int r = ts_block_keys(f, order, block_idx, 3, &lo, &hi);
+    if (r > 0) { *out_min = ts_unkey(order, lo); *out_max = ts_unkey(order, hi); }
+    return r;
+}
+
+int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
+                            int has_end, int64_t end_ts,
+                            int64_t *out_b0, int64_t *out_b1,
+                            int64_t *out_parent_rows, int64_t *out_child_rows) {
+    return aura_file_select_blocks_by(f, AURA_ORDER_AUTO, has_start, start_ts, has_end, end_ts,
+                                      out_b0, out_b1, out_parent_rows, out_child_rows);
+}
+
+int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
+                               int has_end, int64_t end_ts,
+                               int64_t *out_b0, int64_t *out_b1,
+                               int64_t *out_parent_rows, int64_t *out_child_rows) {
+    if (!f || !out_b0 || !out_b1 || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16) return AURA_ERR_ARGS;
+    if ((has_start || has_end) && f->schema.ts_column < 0) return AURA_ERR_ARGS; /* nothing to select on */
+    order = ts_resolve_order(f, order);
+    int64_t ks = 0, ke = 0;
+    if ((has_start && !ts_key(order, start_ts, &ks)) || (has_end && !ts_key(order, end_ts, &ke)))
+        return AURA_ERR_ARGS;
+    int64_t b0 = 0, b1 = f->nblocks;
+    if (has_start || has_end) {
+        b0 = f->nblocks;
+        b1 = 0;
+        for (int64_t b = 0; b < f->nblocks; b++) {
+            const AuraBlockInfo *bi = &f->blocks[b];
+            int64_t lo, hi;
+            if (bi->min_ts > bi->max_ts) continue; /* no time in the block (every time null) */
+            int open = ts_key_range(order, bi->min_ts, bi->max_ts, &lo, &hi);
+            if (has_start && hi < ks) continue;
+            if (has_end && lo > ke) continue;
+            int need = (has_end ? 1 : 0) | (has_start ? 2 : 0);
+            if (open & need) {
+                /* the directory cannot tell (times on both sides of the order's sign): look at the times */
+                int r = ts_block_keys(f, order, b, need, &lo, &hi);
+                if (r == 0 || (r > 0 && ((has_start && hi < ks) || (has_end && lo > ke)))) continue;
+            }
+            if (b < b0) b0 = b;
+            if (b + 1 > b1) b1 = b + 1;
+        }
+        if (b0 >= b1) { b0 = 0; b1 = 0; }
+    }
+    *out_b0 = b0;
+    *out_b1 = b1;
+    int64_t pr = 0, cr = 0;
+    for (int64_t b = b0; b < b1; b++) {
+        pr += f->blocks[b].parent_rows;
+        cr += f->blocks[b].child_rows;
+    }
+    if (out_parent_rows) *out_parent_rows = pr;
+    if (out_child_rows)  *out_child_rows  = cr;
+    return AURA_OK;
+}

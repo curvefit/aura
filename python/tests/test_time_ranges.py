@@ -138,11 +138,11 @@ def _select(data, order, lo, hi):
 
 
 def test_core_selects_blocks_in_the_order_of_the_time_column():
-    """aura_file_select_blocks (AUTO) compares a raw double time slot as doubles, a float32 one as floats;
+    """aura_file_select_blocks (AUTO) compares a raw double time column as doubles, a float32 one as floats;
     aura_file_select_blocks_by also takes the order from the caller (uint64, float16)."""
     i64 = lambda a: (np.asarray(a, np.int64), None, False)  # noqa: E731
     t = -20.5 + np.arange(12) * 2.0  # blocks of 4: [-20.5, -14.5], [-12.5, -6.5], [-4.5, 1.5]
-    S = schema([dict(name="t", kind=C.AURA_KIND_FLOAT64, scale=255)], block_target=4, ts_slot=0)
+    S = schema([dict(name="t", kind=C.AURA_KIND_FLOAT64, scale=255)], block_target=4, ts_column=0)
     rc, data, _ = write(S, [(12, 0, None, [(t, None, True)])])
     assert rc == 0
     bits = lambda x: int(np.float64(x).view(np.int64))  # noqa: E731
@@ -158,7 +158,7 @@ def test_core_selects_blocks_in_the_order_of_the_time_column():
 
     # uint64 values stored as int64 bits, crossing 2^63 inside block 1
     u = [2**63 - 600 + 100 * i for i in range(12)]
-    S = schema([dict(name="t", kind=0)], block_target=4, ts_slot=0)
+    S = schema([dict(name="t", kind=0)], block_target=4, ts_column=0)
     rc, data, _ = write(S, [(12, 0, None, [i64([x - 2**64 if x >= 2**63 else x for x in u])])])
     assert rc == 0
     s64 = lambda x: x - 2**64 if x >= 2**63 else x  # noqa: E731
@@ -166,10 +166,10 @@ def test_core_selects_blocks_in_the_order_of_the_time_column():
                          (u[5], u[6], (1, 2)), (None, u[3], (0, 1)), (2**64 - 1, None, (0, 0)), (None, 0, (0, 0))]:
         assert _select(data, 2, None if lo is None else s64(lo), None if hi is None else s64(hi))[1:] == want, (lo, hi)
 
-    # float32 bits on an F32 slot (AUTO) and float16 bits on a plain int64 slot (by order)
-    for width, flags, order, dt, ut in [(32, C.AURA_SF_F32, 0, np.float32, np.uint32), (16, 0, 5, np.float16, np.uint16)]:
+    # float32 bits on an F32 column (AUTO) and float16 bits on a plain int64 column (by order)
+    for width, flags, order, dt, ut in [(32, C.AURA_COL_F32, 0, np.float32, np.uint32), (16, 0, 5, np.float16, np.uint16)]:
         vals = (-6.5 + np.arange(12)).astype(dt)  # [-6.5..-3.5], [-2.5..0.5], [1.5..4.5]
-        S = schema([dict(name="t", kind=0, flags=flags)], block_target=4, ts_slot=0)
+        S = schema([dict(name="t", kind=0, flags=flags)], block_target=4, ts_column=0)
         rc, data, _ = write(S, [(12, 0, None, [i64(vals.view(ut).astype(np.int64))])])
         assert rc == 0
         fb = lambda x: int(np.array(x, dt).view(ut))  # noqa: E731

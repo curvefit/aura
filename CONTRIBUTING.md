@@ -17,12 +17,56 @@ file, is always a bug.
 
 | Path | What it is |
 | :--- | :--- |
-| `csrc/aura.c`, `csrc/aura.h` | The codec: one C11 file, no dependencies. |
+| `csrc/aura.h` | The public C API. |
+| `csrc/aura.c`, `csrc/core/` | The codec in C11, no dependencies: `aura.c` is a unity file that includes the modules under `core/` (see below). |
+| `tools/amalgamate.py` | Writes the single-file core for distribution (`dist/aura.c` and `dist/aura.h`). |
 | `python/aura/` | Python binding (ctypes). Type mapping, Arrow and pandas input, order-book helpers. |
 | `python/tests/` | Python tests. `capi.py` and `test_core.py` drive the C API directly. |
 | `src/`, `examples/`, `tests/` | Rust binding, command-line tool, examples and tests. |
 | `docs/SPEC.md` | The file format. |
 | `bench/` | Benchmarks against Parquet, Arrow IPC, CSV.gz and DBN on public data; `formats.py` regenerates the README's tables and chart. See [bench/README.md](bench/README.md). |
+
+### The C core
+
+The core is one translation unit: every function is `static`, and the speed depends on inlining across
+modules, so the modules are not compiled on their own. `csrc/aura.c` includes `core/internal.h` (feature macros,
+system and SIMD headers, constants, the types more than one module uses, and the few declarations a module needs
+before the module that defines them) and then the modules in this order; a module may call only the modules
+before it and what `internal.h` declares. Each module starts with a comment saying what it holds, what it may
+call and which sections of `docs/SPEC.md` it implements.
+
+| Module | What it holds |
+| :--- | :--- |
+| `util.c` | Dependency masks, wrapping math, tick conversion, the byte writer and reader, bit streams, the histogram hash table. |
+| `isa.c` | Instruction-set dispatch (`AURA_ISA`), BMI2 bit scatter / gather. |
+| `checksum.c` | CRC-32. |
+| `rans.c` | Frequency tables and the rANS symbol coders. |
+| `lane_encode.c`, `lane_decode.c` | The lane modes (SPEC section 6). |
+| `simd.c` | Prefix sums, prefix XOR, bitmaps and the output strips of the reader. |
+| `book.c` | Order-book state (`BookHT`), seeds, the ladder walk of mode 3. |
+| `schema.c` | Schema building, validation and column dependencies. |
+| `predictors.c` | Predictors, contexts and the block context builder. |
+| `planner.c` | AUTO planning and the scale probes the bindings use. |
+| `block_encode.c` | Exceptions and `encode_block`. |
+| `book_replay.c` | Book replay on decode (dense, flat, snapshot merge, ladder lead prices). |
+| `block_decode.c` | `decode_block`, its scratch and the depth sinks; `decode_block_isa` picks the pass. |
+| `threading.c` | The persistent thread pool and the per-thread decode scratch. |
+| `writer.c` | The container writer (`AuraWriter`) and string dictionary encoding. |
+| `container.c` | Container parsing, file open, metadata, dictionaries, block selection by time. |
+| `reader.c` | The read paths (`aura_file_read_*`), text materialization, the block buffer and the scanner. |
+
+On x86-64 the unity file includes the decode modules (`predictors.c`, `simd.c`, `lane_decode.c`, `book_replay.c`,
+`block_decode.c`) a second time at its end, compiled for AVX2 (`#pragma GCC target`, `#pragma clang attribute`): `core/decode_names.h`
+renames their functions to `name_avx2_pass`, and `decode_block_isa` runs that pass when the variant in use is avx2 or
+avx512, the baseline pass otherwise (`AURA_ISA=scalar`). So ordinary loops of the decode path use AVX2 without any
+`-m` flag. Types, data, hand-written kernels and the encoder-only functions of `predictors.c` sit inside
+`#ifndef AURA_VARIANT` and exist once;
+a new function in one of them must be added to `decode_names.h` (the second pass fails to compile otherwise).
+
+Every build compiles `csrc/aura.c` (with `-Icsrc`). For a single file to drop into another project, run
+`python3 tools/amalgamate.py`: it inlines every quoted include and writes `dist/aura.c` (self-contained; `dist/`
+is not committed) and a copy of `aura.h` beside it. CI builds that file with gcc and clang (`-Wall -Wextra
+-Werror`) and runs the Python tests against it.
 
 ## Building and testing
 
@@ -36,7 +80,7 @@ cargo test --release
 ```
 
 Run from a checkout, the Python package compiles the core on first import and again whenever
-`csrc/aura.c` changes. To run the tests against your own build of the core, for example with sanitizers,
+any file under `csrc/` changes. To run the tests against your own build of the core, for example with sanitizers,
 point `AURA_LIB` at it:
 
 ```bash
@@ -49,7 +93,7 @@ done
 ```
 
 `--param=asan-use-after-return=0` keeps ASan's fake stack (32-byte aligned frames) away from the AVX-512
-kernels' 64-byte stack slots.
+kernels' 64-byte stack columns.
 
 ### Instruction sets
 

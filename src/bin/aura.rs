@@ -226,7 +226,7 @@ fn info(path: &Path) -> CliResult {
             let py = aura::py_types::PyTypes::from_file(&file, &schema)
                 .ok()
                 .flatten();
-            let ti = schema.time_slot().unwrap_or(0);
+            let ti = schema.time_column_index().unwrap_or(0);
             let (lo, hi) = (
                 time_text(&schema, py.as_ref(), ti, lo),
                 time_text(&schema, py.as_ref(), ti, hi),
@@ -268,7 +268,7 @@ fn info(path: &Path) -> CliResult {
         "Other bytes:  {other} (header, block directory, row counts, book seeds)"
     ));
     line(String::new());
-    line(format!("Columns ({}):", schema.num_slots()));
+    line(format!("Columns ({}):", schema.num_columns()));
     let cols = schema.columns();
     let w = cols.iter().map(|c| c.name.len()).max().unwrap_or(4).max(4);
     line(format!(
@@ -317,11 +317,11 @@ fn info(path: &Path) -> CliResult {
 /// A stored value of time column `ti` as text: the value of a raw float, float32, float16 or uint64
 /// column, else the integer (ticks).
 fn time_text(schema: &Schema, py: Option<&aura::py_types::PyTypes>, ti: usize, v: i64) -> String {
-    let sl = &schema.raw().slots[ti];
-    let ps = py.and_then(|p| p.slot(ti));
+    let sl = &schema.raw().columns[ti];
+    let ps = py.and_then(|p| p.column(ti));
     if sl.phys_kind == aura::ffi::AURA_KIND_FLOAT64 && sl.scale == aura::RAW_FLOAT_SCALE {
         format!("{}", f64::from_bits(v as u64))
-    } else if sl.slot_flags & aura::ffi::AURA_SF_F32 != 0 {
+    } else if sl.column_flags & aura::ffi::AURA_COL_F32 != 0 {
         format!("{}", f32::from_bits(v as u32))
     } else if ps
         .is_some_and(|s| matches!(s.encoding, Some(aura::py_types::PyEncoding::Float16Bits)))
@@ -457,23 +457,23 @@ fn uuid(b: &[u8; 16]) -> String {
     )
 }
 
-/// Text of row `r` of column `slot` in a scanned block.
+/// Text of row `r` of column `column` in a scanned block.
 fn cell(
     blk: &aura::ScanBlock<'_>,
     schema: &Schema,
     py: Option<&aura::py_types::PyTypes>,
     dicts: &[Vec<String>],
-    slot: usize,
+    column: usize,
     r: usize,
 ) -> String {
-    let ps = py.and_then(|p| p.slot(slot));
-    if blk.nulls(slot).is_some_and(|n| n[r] != 0) {
+    let ps = py.and_then(|p| p.column(column));
+    if blk.nulls(column).is_some_and(|n| n[r] != 0) {
         if ps.is_some_and(|s| s.nan == Some(aura::py_types::NanMode::Null)) {
             return "NaN".to_string();
         }
         return "\\N".to_string();
     }
-    let Some(c) = schema.column(slot) else {
+    let Some(c) = schema.column(column) else {
         return String::new();
     };
     if let Some(s) = ps {
@@ -481,32 +481,32 @@ fn cell(
             match enc {
                 aura::py_types::PyEncoding::IntString => {
                     return blk
-                        .i64_slice(slot)
+                        .i64_slice(column)
                         .map(|v| v[r].to_string())
                         .unwrap_or_default();
                 }
                 aura::py_types::PyEncoding::Template(tmpl) => {
                     return blk
-                        .i64_slice(slot)
+                        .i64_slice(column)
                         .and_then(|v| aura::py_types::format_template_one(v[r], tmpl).ok())
                         .map(|t| escape(t.as_bytes()))
                         .unwrap_or_default();
                 }
                 aura::py_types::PyEncoding::Uuid(form) => {
                     return blk
-                        .bytes16_slice(slot)
+                        .bytes16_slice(column)
                         .map(|v| aura::py_types::format_uuid(&v[r], *form))
                         .unwrap_or_default();
                 }
                 aura::py_types::PyEncoding::Float32Bits => {
                     return blk
-                        .i64_slice(slot)
+                        .i64_slice(column)
                         .map(|v| format!("{}", f32::from_bits(v[r] as u32)))
                         .unwrap_or_default();
                 }
                 aura::py_types::PyEncoding::Float16Bits => {
                     return blk
-                        .i64_slice(slot)
+                        .i64_slice(column)
                         .map(|v| format!("{}", aura::py_types::f16_to_f64(v[r] as u16)))
                         .unwrap_or_default();
                 }
@@ -515,7 +515,7 @@ fn cell(
     }
     match c.kind {
         Kind::Int64 => blk
-            .i128_at(slot, r)
+            .i128_at(column, r)
             .map(|v| {
                 let dec = c.decimals.unwrap_or(0);
                 if dec == 0 && ps.is_some_and(|s| s.is_uint64) {
@@ -526,7 +526,7 @@ fn cell(
             })
             .unwrap_or_default(),
         Kind::Float64 => blk
-            .f64_slice(slot)
+            .f64_slice(column)
             .map(|v| {
                 let mut fv = v[r];
                 if let Some(s) = ps {
@@ -545,17 +545,17 @@ fn cell(
             })
             .unwrap_or_default(),
         Kind::Bool => blk
-            .u8_slice(slot)
+            .u8_slice(column)
             .map(|v| (if v[r] != 0 { "true" } else { "false" }).to_string())
             .unwrap_or_default(),
         Kind::Bytes16 => blk
-            .bytes16_slice(slot)
+            .bytes16_slice(column)
             .map(|v| uuid(&v[r]))
             .unwrap_or_default(),
         Kind::Str => blk
-            .str_ids(slot)
+            .str_ids(column)
             .and_then(|v| usize::try_from(v[r]).ok())
-            .and_then(|id| dicts[slot].get(id).cloned())
+            .and_then(|id| dicts[column].get(id).cloned())
             .unwrap_or_default(),
     }
 }
@@ -564,15 +564,15 @@ fn head(path: &Path, n: usize) -> CliResult {
     let mut sc = aura::scan(path)?;
     let schema = sc.schema().clone();
     let py = aura::py_types::PyTypes::from_file(sc.file(), &schema)?;
-    let nslots = schema.num_slots();
-    let mut dicts: Vec<Vec<String>> = vec![Vec::new(); nslots];
+    let ncolumns = schema.num_columns();
+    let mut dicts: Vec<Vec<String>> = vec![Vec::new(); ncolumns];
     for (i, d) in dicts.iter_mut().enumerate() {
         if schema.column(i).is_some_and(|c| c.kind == Kind::Str) {
             *d = sc.file().str_dict(i)?.iter().map(escape).collect();
         }
     }
     let ordered = py.as_ref().map_or_else(
-        || (0..nslots).collect::<Vec<usize>>(),
+        || (0..ncolumns).collect::<Vec<usize>>(),
         |p| p.column_order(&schema),
     );
     let parent: Vec<usize> = ordered
@@ -595,11 +595,11 @@ fn head(path: &Path, n: usize) -> CliResult {
     let result = (|| -> Result<(), CliError> {
         let mut header: Vec<String> = parent
             .iter()
-            .map(|&i| schema.slot_name(i).to_string())
+            .map(|&i| schema.column_name(i).to_string())
             .collect();
         if grouped {
             header.push("group".to_string());
-            header.extend(child.iter().map(|&i| schema.slot_name(i).to_string()));
+            header.extend(child.iter().map(|&i| schema.column_name(i).to_string()));
         }
         emit(header)?;
         let mut printed = 0usize;

@@ -11,7 +11,7 @@ extern "C" {
 #define AURA_VERSION          3
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
-#define AURA_MAX_SLOTS      255  /* slot indices 0..254; 0xFF means "no slot" */
+#define AURA_MAX_COLUMNS      255  /* column indices 0..254; 0xFF means "no column" */
 #define AURA_MASK_WORDS       4
 #define AURA_TS_AUTO        (-1)
 #define AURA_TS_NONE        (-2)
@@ -19,7 +19,7 @@ extern "C" {
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
 #define AURA_DEFAULT_BLOCK 65536
-#define AURA_LADDER_LEAD      0x01 /* AuraSlot.pred_param of a LADDER slot: ladder mode 2 in every block */
+#define AURA_LADDER_LEAD      0x01 /* AuraColumn.pred_param of a LADDER column: ladder mode 2 in every block */
 #define AURA_LADDER_LEAD_AUTO 0x02 /* ... or mode 2 or 3 in the blocks where it costs little (writer's choice) */
 #define AURA_LADDER_PREV      0x04 /* ... or mode 2 or 3, the cheaper in the first block, in every block */
 
@@ -40,18 +40,18 @@ enum {
     AURA_KIND_STR     = 4   /* Dictionary-coded byte string (any bytes; UTF-8 by convention) */
 };
 
-/* Slot flags */
+/* Column flags */
 enum {
-    AURA_SF_UNSIGNED       = 0x01, /* Non-negative hint */
-    AURA_SF_NULLABLE       = 0x02, /* Out-of-band NULL via sentinel */
-    AURA_SF_OMIT_WHEN_ZERO = 0x04, /* Present only when cond_slot != 0 */
-    AURA_SF_SHIFT_M1       = 0x08, /* Store v - 1 >= 0 when present */
-    AURA_SF_SNAP_CLEAR     = 0x10, /* Parent flag != 0 triggers snapshot eviction on HT */
-    AURA_SF_EXCEPTIONS     = 0x20, /* Per-block exceptions for the rare value the slot's lane cannot hold.
+    AURA_COL_UNSIGNED       = 0x01, /* Non-negative hint */
+    AURA_COL_NULLABLE       = 0x02, /* Out-of-band NULL via sentinel */
+    AURA_COL_OMIT_WHEN_ZERO = 0x04, /* Present only when cond_column != 0 */
+    AURA_COL_SHIFT_M1       = 0x08, /* Store v - 1 >= 0 when present */
+    AURA_COL_SNAP_CLEAR     = 0x10, /* Parent flag != 0 triggers snapshot eviction on HT */
+    AURA_COL_EXCEPTIONS     = 0x20, /* Per-block exceptions for the rare value the column's lane cannot hold.
                                       FLOAT64 at a decimal scale: values off the grid (binary rounding
                                       noise, extra decimals, -0.0, +-inf, NaN), read only as doubles.
                                       INT64: 128-bit values beyond int64 (see AuraColIn.hi / AuraColOut.hi) */
-    AURA_SF_F32            = 0x40  /* INT64 slot holding float32 bit patterns (unsigned 32-bit values); predictors
+    AURA_COL_F32            = 0x40  /* INT64 column holding float32 bit patterns (unsigned 32-bit values); predictors
                                       that read values as numbers (FLOAT_EXPR) treat them as float32 */
 };
 
@@ -121,13 +121,13 @@ typedef struct {
     uint8_t phys_kind;
     uint8_t axis;          /* 0 = Parent, 1 = Child */
     uint8_t scale;         /* 0..18 decimal places, or 255 = raw IEEE-754 bits */
-    uint8_t slot_flags;
+    uint8_t column_flags;
     uint8_t pred_op;       /* AURA_OP_* or AURA_OP_AUTO */
     uint8_t ref_a;         /* 0xFF if none */
     uint8_t ref_b;         /* 0xFF if none */
     uint8_t ctx_mode;      /* AURA_CTX_* or AURA_CTX_AUTO */
-    uint8_t ctx_slot;      /* 0xFF if none */
-    uint8_t cond_slot;     /* 0xFF if none (for AURA_SF_OMIT_WHEN_ZERO) */
+    uint8_t ctx_column;      /* 0xFF if none */
+    uint8_t cond_column;     /* 0xFF if none (for AURA_COL_OMIT_WHEN_ZERO) */
     uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
     uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
                               LADDER: AURA_LADDER_LEAD to code prices without the book (ladder mode 2 in every
@@ -137,20 +137,20 @@ typedef struct {
                               also codes them without the book but walks the levels of the side's previous message:
                               snapshot books). Not stored. */
     uint8_t _pad[4];
-} AuraSlot;
+} AuraColumn;
 
 typedef struct {
-    uint32_t num_slots;
+    uint32_t num_columns;
     uint32_t block_target; /* Default 65536 */
     uint8_t  num_groups;   /* 0 for 1-axis, >= 1 for 2-axis */
-    int16_t  ts_slot;      /* Slot index of the time column that time-range reads filter on, AURA_TS_AUTO
+    int16_t  ts_column;      /* Column index of the time column that time-range reads filter on, AURA_TS_AUTO
                               (writer picks an integer column named like a time) or AURA_TS_NONE. A file
                               that was read back reports -1 when it has none. */
     uint8_t  key_mode;     /* AURA_KEY_* */
     uint8_t  profile;      /* AURA_PROFILE_* */
     char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
     int8_t   group_dirs[AURA_MAX_GROUPS]; /* -1 descending (bids), +1 ascending (asks), 0 unordered */
-    AuraSlot slots[AURA_MAX_SLOTS];
+    AuraColumn columns[AURA_MAX_COLUMNS];
 } AuraSchema;
 
 typedef struct {
@@ -171,9 +171,9 @@ typedef struct {
    - BYTES16: data points to uint8_t[16 * N]
    - STR: data points to int32_t[N] dictionary ids returned by aura_writer_intern (on a NULL row the id is ignored)
    - nulls: optional uint8_t[N] where 1 = NULL, 0 = valid (NULL pointer if non-null)
-   - hi: INT64 slot with AURA_SF_EXCEPTIONS and int64 data: optional int64_t[N] high words, so that row r is
+   - hi: INT64 column with AURA_COL_EXCEPTIONS and int64 data: optional int64_t[N] high words, so that row r is
      the 128-bit value hi[r]:data[r]; a row whose hi[r] is not the sign of data[r] becomes an exception.
-     NULL: every value is data[r]. Ignored for other slots. */
+     NULL: every value is data[r]. Ignored for other columns. */
 typedef struct {
     const void    *data;
     const uint8_t *nulls;
@@ -184,10 +184,10 @@ typedef struct {
 /* Flags for AuraColOut.out_is_f64 (aura_file_read_blocks):
    - 0: native values (int64_t[N] for INT64 and as ticks for scaled FLOAT64, uint8_t[N] for BOOL)
    - AURA_OUT_F64 (0x01; any of the low six bits): double[N] for INT64 / FLOAT64
-   - AURA_OUT_BITMAP_VALS (0x40): BOOL slot as an LSB-first 1-bit bitmap (ceil(N/8) bytes, Arrow layout)
+   - AURA_OUT_BITMAP_VALS (0x40): BOOL column as an LSB-first 1-bit bitmap (ceil(N/8) bytes, Arrow layout)
    - AURA_OUT_BITMAP_NULLS (0x80): nulls as an LSB-first validity bitmap (1 = valid, 0 = null; the unused bits
      of the last byte are 1)
-   Bitmaps need every block of the range but the last to hold a multiple of 8 rows on the slot's axis
+   Bitmaps need every block of the range but the last to hold a multiple of 8 rows on the column's axis
    (aura_file_blocks_aligned), else the read fails with AURA_ERR_ARGS; aura_file_read_flat refuses them. */
 enum {
     AURA_OUT_F64          = 0x01,
@@ -204,7 +204,7 @@ enum {
        * int32_t[N] dict IDs for STR
    - nulls: optional uint8_t[N] (1 = NULL, 0 = valid), or ceil(N/8) bytes Arrow validity bitmap (1 = valid, 0 = NULL)
             when AURA_OUT_BITMAP_NULLS is set
-   - hi: INT64 slot with AURA_SF_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
+   - hi: INT64 column with AURA_COL_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
      every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
      a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted. */
 typedef struct {
@@ -214,7 +214,7 @@ typedef struct {
     int64_t *hi;
 } AuraColOut;
 
-/* Set of slots: bit (i % 64) of w[i / 64] selects slot i */
+/* Set of columns: bit (i % 64) of w[i / 64] selects column i */
 typedef struct {
     uint64_t w[AURA_MASK_WORDS];
 } AuraMask;
@@ -230,17 +230,17 @@ typedef struct AuraBlockBuf {
     int64_t  cap_parent;
     int64_t  cap_child;
     int64_t *group_counts[AURA_MAX_GROUPS];
-    void    *cols[AURA_MAX_SLOTS];
-    uint8_t *nulls[AURA_MAX_SLOTS];
-    uint8_t  col_is_f64[AURA_MAX_SLOTS];
-    int64_t *hi[AURA_MAX_SLOTS];  /* high words of INT64 slots with AURA_SF_EXCEPTIONS read as int64, else NULL */
+    void    *cols[AURA_MAX_COLUMNS];
+    uint8_t *nulls[AURA_MAX_COLUMNS];
+    uint8_t  col_is_f64[AURA_MAX_COLUMNS];
+    int64_t *hi[AURA_MAX_COLUMNS];  /* high words of INT64 columns with AURA_COL_EXCEPTIONS read as int64, else NULL */
 } AuraBlockBuf;
 
 /* Schema helpers */
 void aura_schema_init(AuraSchema *s);
-int  aura_schema_add_slot(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
-                          uint8_t scale, uint8_t slot_flags, uint8_t pred_op,
-                          uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_slot);
+int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
+                          uint8_t scale, uint8_t column_flags, uint8_t pred_op,
+                          uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_column);
 /* Resolve every AUTO predictor and context of s by trying the candidates on a sample batch */
 int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
@@ -263,7 +263,7 @@ int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, 
 uint8_t aura_f64_round_scale(const double *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
 uint8_t aura_f32_round_scale(const float *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
 
-/* Scale for a double column whose slot may carry AURA_SF_EXCEPTIONS: the decimal scale (0..18), or 255
+/* Scale for a double column whose column may carry AURA_COL_EXCEPTIONS: the decimal scale (0..18), or 255
    for raw bits, with the smallest estimated size when the few values that miss the grid are stored as
    exceptions. Never larger than aura_f64_decimal_scale of the same data. Estimated on the first 65536
    rows. *out_exceptions (optional) receives how many of the n non-null values miss the returned scale;
@@ -298,14 +298,14 @@ int64_t aura_dict_text_mt(const int64_t *dict_offs, const uint8_t *dict_bytes, i
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
 int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
-/* Intern `count` byte strings into the dictionary of STR slot `slot_idx`. String i is bytes[offsets[i] .. offsets[i+1]).
+/* Intern `count` byte strings into the dictionary of STR column `column_idx`. String i is bytes[offsets[i] .. offsets[i+1]).
    out_ids[i] receives its dictionary id: the existing id if an equal string was interned before, else the next free id
    (ids are dense, assigned in first-seen order). Any bytes are allowed, including NUL and the empty string.
    May be called any number of times, before or between batches, until aura_writer_finish. The dictionaries are
-   written at finish. Errors: AURA_ERR_ARGS (not a STR slot, offsets negative or decreasing, writer finished),
+   written at finish. Errors: AURA_ERR_ARGS (not a STR column, offsets negative or decreasing, writer finished),
    AURA_ERR_OVERFLOW (more than INT32_MAX distinct strings), AURA_ERR_NOMEM. On an error, strings before the
    offending one may already be interned. */
-int  aura_writer_intern(AuraWriter *w, uint32_t slot_idx, const uint8_t *bytes, const int64_t *offsets,
+int  aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes, const int64_t *offsets,
                         int64_t count, int32_t *out_ids);
 /* Append rows. Batches may be of any size: rows are gathered into blocks of block_target messages, so block
    boundaries (and the AUTO plan, made when the first block is complete or at finish) do not depend on how
@@ -313,12 +313,12 @@ int  aura_writer_intern(AuraWriter *w, uint32_t slot_idx, const uint8_t *bytes, 
    during a later call, a value that cannot be stored (AURA_ERR_OVERFLOW) can be reported by a later
    write_batch or by finish; after such an error the writer only returns that error.
    AURA_ERR_ARGS: group counts negative or not adding up to child_rows, child rows in a 1-axis schema, a
-   null on a slot without AURA_SF_NULLABLE, or, in a book keyed by price (AURA_KEY_GROUP_PRICE), a LADDER
+   null on a column without AURA_COL_NULLABLE, or, in a book keyed by price (AURA_KEY_GROUP_PRICE), a LADDER
    price of INT64_MIN (the depth view's mark for a missing level) or a negative value in the first STATE
    column (the quantity; a level whose quantity is 0 is not resting), and, given as doubles, a price or
    quantity that is NaN or infinite. AURA_ERR_SCHEMA problems are reported when the writer is opened. */
 /* Rejects (AURA_ERR_ARGS, nothing written) a batch whose STR column holds an id outside [0, dictionary size)
-   on a row that is neither NULL nor omitted (AURA_SF_OMIT_WHEN_ZERO with a zero condition). */
+   on a row that is neither NULL nor omitted (AURA_COL_OMIT_WHEN_ZERO with a zero condition). */
 int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                              const int64_t *const *group_counts, const AuraColIn *cols);
 /* Writes the string dictionaries, the block directory and the trailer. AURA_ERR_OVERFLOW if a dictionary breaks
@@ -339,26 +339,26 @@ int64_t              aura_file_num_blocks(const AuraFile *f);
 int64_t              aura_file_parent_rows(const AuraFile *f);
 int64_t              aura_file_child_rows(const AuraFile *f);
 const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
-/* out = want plus every slot the wanted slots are predicted from (what the decoder must execute) */
+/* out = want plus every column the wanted columns are predicted from (what the decoder must execute) */
 void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want, AuraMask *out);
 
 /* String dictionaries.
-   aura_file_str_count: number of entries of STR slot `slot_idx` (0 for other slots); read from the dictionary
+   aura_file_str_count: number of entries of STR column `column_idx` (0 for other columns); read from the dictionary
    section header at open, never decodes. */
-uint32_t aura_file_str_count(const AuraFile *f, uint32_t slot_idx);
-/* Stored (compressed) size of every slot, summed over all blocks, without decoding values.
-   out -> int64_t[num_slots + 1]: out[i] = bytes of slot i's lanes (plus its dictionary record for a STR
-   slot); out[num_slots] = block overhead that belongs to no single slot (row and group counts, seeds,
+uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx);
+/* Stored (compressed) size of every column, summed over all blocks, without decoding values.
+   out -> int64_t[num_columns + 1]: out[i] = bytes of column i's lanes (plus its dictionary record for a STR
+   column); out[num_columns] = block overhead that belongs to no single column (row and group counts, seeds,
    order-book seeds). Header, directory and trailer are not included. */
-int aura_file_slot_bytes(const AuraFile *f, int64_t *out);
+int aura_file_column_bytes(const AuraFile *f, int64_t *out);
 
-/* Whole dictionary of STR slot `slot_idx`; pointers stay valid until aura_file_close.
+/* Whole dictionary of STR column `column_idx`; pointers stay valid until aura_file_close.
    *out_offsets -> int64_t[count + 1] (out_offsets[0] == 0), *out_bytes -> concatenated entry bytes.
    Entry i is (*out_bytes)[(*out_offsets)[i] .. (*out_offsets)[i+1]) and is not NUL-terminated.
    The dictionary is decoded on first use (thread-safe; later calls are a lookup) and its record CRC32 is always
-   checked, whatever verify_crc was at open. Errors: AURA_ERR_ARGS (not a STR slot), AURA_ERR_CORRUPT,
-   AURA_ERR_CRC, AURA_ERR_NOMEM; an error is sticky for that slot. */
-int aura_file_str_dict(const AuraFile *f, uint32_t slot_idx, int64_t *out_count,
+   checked, whatever verify_crc was at open. Errors: AURA_ERR_ARGS (not a STR column), AURA_ERR_CORRUPT,
+   AURA_ERR_CRC, AURA_ERR_NOMEM; an error is sticky for that column. */
+int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
                        const int64_t **out_offsets, const uint8_t **out_bytes);
 
 /* Metadata inspection */
@@ -368,9 +368,9 @@ const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out
 
 /* Query block range [b_start, b_end) overlapping [start_ts, end_ts] (inclusive).
    Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks.
-   The bounds are stored values of the time slot, compared in the slot's order (AURA_ORDER_AUTO below):
-   ticks or integers as int64, a raw FLOAT64 slot as doubles (bounds are double bit patterns), an INT64
-   slot with AURA_SF_F32 as floats (bounds are float32 bit patterns). A block whose times are all null
+   The bounds are stored values of the time column, compared in the column's order (AURA_ORDER_AUTO below):
+   ticks or integers as int64, a raw FLOAT64 column as doubles (bounds are double bit patterns), an INT64
+   column with AURA_COL_F32 as floats (bounds are float32 bit patterns). A block whose times are all null
    (directory min_ts > max_ts) never matches a bound. Blocks in between that hold no row of the range may
    be part of the span; the caller filters rows (a null time is in no range). */
 int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
@@ -378,10 +378,10 @@ int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
                             int64_t *out_b0, int64_t *out_b1,
                             int64_t *out_parent_rows, int64_t *out_child_rows);
 
-/* How the stored int64 values of a time slot compare, for aura_file_select_blocks_by. Float orders treat
+/* How the stored int64 values of a time column compare, for aura_file_select_blocks_by. Float orders treat
    +0.0 and -0.0 as equal. */
 enum {
-    AURA_ORDER_AUTO   = 0, /* from the slot, as aura_file_select_blocks does */
+    AURA_ORDER_AUTO   = 0, /* from the column, as aura_file_select_blocks does */
     AURA_ORDER_INT64  = 1, /* signed integers (ticks) */
     AURA_ORDER_UINT64 = 2, /* unsigned 64-bit integers stored as their bits */
     AURA_ORDER_F64    = 3, /* IEEE-754 double bit patterns */
@@ -389,8 +389,8 @@ enum {
     AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
 };
 
-/* aura_file_select_blocks with the order of the time slot given by the caller (a binding that knows the
-   column holds unsigned or float16 values the slot does not describe). AURA_ERR_ARGS for an unknown order
+/* aura_file_select_blocks with the order of the time column given by the caller (a binding that knows the
+   column holds unsigned or float16 values the column does not describe). AURA_ERR_ARGS for an unknown order
    or a bound that is not a stored value of it. */
 int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
                                int has_end, int64_t end_ts,
@@ -398,9 +398,9 @@ int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int6
                                int64_t *out_parent_rows, int64_t *out_child_rows);
 
 /* Smallest and largest non-null, non-NaN time of block block_idx in `order` (AURA_ORDER_*), as stored values
-   (+0.0 for a zero): from the block directory, or from the decoded time slot where the directory cannot
+   (+0.0 for a zero): from the block directory, or from the decoded time column where the directory cannot
    tell (times on both sides of the order's sign). Returns 1, 0 when the block holds no such time, or an
-   error (AURA_ERR_ARGS: no time slot, a bad order or block). */
+   error (AURA_ERR_ARGS: no time column, a bad order or block). */
 int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
                                int64_t *out_min, int64_t *out_max);
 
@@ -415,10 +415,10 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
 
 /* aura_file_read_blocks for a file with groups (an order book) read as one flat table of child rows:
    besides what aura_file_read_blocks writes into out_cols and out_group_counts (every group required),
-   - every parent slot i of want_mask with flat_cols[i].data (.nulls, .hi) set gets the values of
+   - every parent column i of want_mask with flat_cols[i].data (.nulls, .hi) set gets the values of
      out_cols[i].data (.nulls, .hi) repeated on each child row of their parent row: child-row-length
      buffers of the element type of out_cols[i] (flat_cols[i].out_is_f64 must equal out_cols[i]'s, and
-     out_cols[i] must have the buffer that is repeated). flat_cols may be NULL; a slot whose flat_cols
+     out_cols[i] must have the buffer that is repeated). flat_cols may be NULL; a column whose flat_cols
      entry has no buffer is not repeated.
    - out_group (optional, uint8_t[child rows]) receives the group of each child row: the child rows of a
      parent row are its group 0 rows, then its group 1 rows, and so on.
@@ -439,18 +439,18 @@ int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t dept
                          void *out_ask_px, void *out_ask_qty,
                          int32_t nthreads, int verify_crc);
 /* aura_file_read_depth that also outputs out_ts_nulls: uint8_t[M_rows] (optional, NULL to skip) with the
-   null mask of the time column (1 = null; all 0 when the time slot is not nullable or there is none). On
-   a null row out_ts holds the slot's stored fill value, not a time. */
+   null mask of the time column (1 = null; all 0 when the time column is not nullable or there is none). On
+   a null row out_ts holds the column's stored fill value, not a time. */
 int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
                             int as_float, int64_t *out_ts, uint8_t *out_ts_nulls,
                             void *out_bid_px, void *out_bid_qty,
                             void *out_ask_px, void *out_ask_qty,
                             int32_t nthreads, int verify_crc);
 
-/* Wide view of the level slots of a book with two groups (bids, asks), one column per level, for the
-   messages of blocks [b0, b1) (row 0 = first message of b0): column k of a slot is bid level k for
+/* Wide view of the level columns of a book with two groups (bids, asks), one column per level, for the
+   messages of blocks [b0, b1) (row 0 = first message of b0): column k of a column is bid level k for
    k < cols[0], and ask level k - cols[0] after that; out[i][column] -> int64_t[rows] ticks, or double[rows]
-   when out_is_f64[i] (always for raw IEEE bits, scale 255), for every slot i in want_mask (level slots of
+   when out_is_f64[i] (always for raw IEEE bits, scale 255), for every column i in want_mask (level columns of
    kind INT64 or FLOAT64, not nullable, without exceptions; else AURA_ERR_ARGS). A level a message lacks is 0 (NaN as a
    double), with out_absent[i][column][row] = 1 (0 where it exists) when out_absent and out_absent[i] are
    given. A NULL column pointer (or absent pointer) skips that column. A message with more bid or ask

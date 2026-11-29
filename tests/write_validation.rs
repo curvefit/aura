@@ -84,7 +84,7 @@ fn wrong_missing_and_extra_names_are_errors() {
 
 #[test]
 fn kind_scale_and_length_are_checked() {
-    // F7: a Bool given to an Int64 slot (C would read 8 bytes per row from a 1-byte buffer)
+    // F7: a Bool given to an Int64 column (C would read 8 bytes per row from a 1-byte buffer)
     let s = ts_v_schema();
     let n = 100_000;
     let b = Batch::new(vec![
@@ -99,7 +99,7 @@ fn kind_scale_and_length_are_checked() {
         "{e}"
     );
 
-    // Int64 into a Bytes16 slot
+    // Int64 into a Bytes16 column
     let s16 = Schema::new([Col::timestamp("ts"), Col::uuid("id")]).unwrap();
     let b = Batch::new(vec![
         ("ts", Column::Int64(vec![1, 2])),

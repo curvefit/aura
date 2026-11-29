@@ -194,16 +194,22 @@ impl File {
         })
     }
 
-    /// Raw dictionary of string column `slot_idx` (decoded on first use, shared by later calls and threads).
-    pub fn str_dict(&self, slot_idx: usize) -> Result<StrDict<'_>> {
-        if slot_idx >= ffi::AURA_MAX_SLOTS {
+    /// Raw dictionary of string column `column_idx` (decoded on first use, shared by later calls and threads).
+    pub fn str_dict(&self, column_idx: usize) -> Result<StrDict<'_>> {
+        if column_idx >= ffi::AURA_MAX_COLUMNS {
             return Err(Error::from_code(ffi::AURA_ERR_ARGS));
         }
         let mut count = 0i64;
         let mut offs: *const i64 = ptr::null();
         let mut bytes: *const u8 = ptr::null();
         check(unsafe {
-            ffi::aura_file_str_dict(self.ptr, slot_idx as u32, &mut count, &mut offs, &mut bytes)
+            ffi::aura_file_str_dict(
+                self.ptr,
+                column_idx as u32,
+                &mut count,
+                &mut offs,
+                &mut bytes,
+            )
         })?;
         if count < 0 || offs.is_null() || bytes.is_null() {
             return Err(Error::from_code(ffi::AURA_ERR_CORRUPT));
@@ -232,9 +238,9 @@ impl File {
     /// order-book seeds). Found without decoding any values. The rest of the file is header, block
     /// directory and trailer: file size minus the sum of both.
     pub fn column_bytes(&self) -> Result<(Vec<u64>, u64)> {
-        let n = self.schema().num_slots();
+        let n = self.schema().num_columns();
         let mut out = vec![0i64; n + 1];
-        check(unsafe { ffi::aura_file_slot_bytes(self.ptr, out.as_mut_ptr()) })?;
+        check(unsafe { ffi::aura_file_column_bytes(self.ptr, out.as_mut_ptr()) })?;
         let to_u = |v: i64| u64::try_from(v).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT));
         let overhead = to_u(out[n])?;
         let cols = out[..n]
@@ -390,7 +396,7 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    /// Skip `aura:types` metadata interpretation and return the raw stored columns in schema slot order
+    /// Skip `aura:types` metadata interpretation and return the raw stored columns in schema column order
     /// (default `false`).
     pub fn raw_columns(mut self, yes: bool) -> Self {
         self.raw_columns = yes;
@@ -441,8 +447,8 @@ impl<'a> ReadBuilder<'a> {
     }
 
     /// The file's time column, or an error when a range was requested and the file has none.
-    fn time_slot(&self, schema: &Schema) -> Result<Option<usize>> {
-        let ts = schema.time_slot();
+    fn time_column_index(&self, schema: &Schema) -> Result<Option<usize>> {
+        let ts = schema.time_column_index();
         if ts.is_none() && self.has_range() {
             return Err(Error::custom(
                 "range() needs a time column and this file has none (name one when writing with \
@@ -476,7 +482,7 @@ impl<'a> ReadBuilder<'a> {
                  quantity column, as written with Schema::book)",
             ));
         }
-        let ts_idx = self.time_slot(&schema)?;
+        let ts_idx = self.time_column_index(&schema)?;
         let range = self.key_range(f, &schema, ts_idx)?;
         let (b0, b1, pr, _) = Self::select(f, &range)?;
         let rows = usize::try_from(pr).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT))?;
@@ -563,7 +569,7 @@ impl<'a> ReadBuilder<'a> {
             }
         };
         let schema = f.schema();
-        let nslots = schema.num_slots();
+        let ncolumns = schema.num_columns();
         let py_types = if self.raw_columns {
             None
         } else {
@@ -580,8 +586,8 @@ impl<'a> ReadBuilder<'a> {
                     )));
                 }
                 let mut found = None;
-                for i in 0..nslots {
-                    if schema.slot_name(i) == nm {
+                for i in 0..ncolumns {
+                    if schema.column_name(i) == nm {
                         found = Some(i);
                         break;
                     }
@@ -596,15 +602,15 @@ impl<'a> ReadBuilder<'a> {
                 want_mask.set(i);
             }
         } else {
-            for i in 0..nslots {
+            for i in 0..ncolumns {
                 want_mask.set(i);
                 order.push(i);
             }
         }
 
-        /* If row-level timestamp filtering is active, ensure ts_slot is also decoded */
+        /* If row-level timestamp filtering is active, ensure ts_column is also decoded */
         let need_ts_filter = self.has_range();
-        let ts_idx = self.time_slot(&schema)?;
+        let ts_idx = self.time_column_index(&schema)?;
         let mut decode_mask = want_mask;
         if need_ts_filter {
             if let Some(ti) = ts_idx {
@@ -619,36 +625,36 @@ impl<'a> ReadBuilder<'a> {
         let c_rows = usize::try_from(cr).map_err(|_| corrupt())?;
 
         /* Allocate output buffers only for columns in decode_mask */
-        let mut i64_bufs: Vec<Option<Vec<i64>>> = (0..nslots).map(|_| None).collect();
-        let mut f64_bufs: Vec<Option<Vec<f64>>> = (0..nslots).map(|_| None).collect();
-        let mut u8_bufs: Vec<Option<Vec<u8>>> = (0..nslots).map(|_| None).collect();
-        let mut b16_bufs: Vec<Option<Vec<[u8; 16]>>> = (0..nslots).map(|_| None).collect();
-        let mut i32_bufs: Vec<Option<Vec<i32>>> = (0..nslots).map(|_| None).collect();
-        let mut null_bufs: Vec<Option<Vec<u8>>> = (0..nslots).map(|_| None).collect();
+        let mut i64_bufs: Vec<Option<Vec<i64>>> = (0..ncolumns).map(|_| None).collect();
+        let mut f64_bufs: Vec<Option<Vec<f64>>> = (0..ncolumns).map(|_| None).collect();
+        let mut u8_bufs: Vec<Option<Vec<u8>>> = (0..ncolumns).map(|_| None).collect();
+        let mut b16_bufs: Vec<Option<Vec<[u8; 16]>>> = (0..ncolumns).map(|_| None).collect();
+        let mut i32_bufs: Vec<Option<Vec<i32>>> = (0..ncolumns).map(|_| None).collect();
+        let mut null_bufs: Vec<Option<Vec<u8>>> = (0..ncolumns).map(|_| None).collect();
         /* High words of Int64 columns with exceptions, which may hold values beyond i64 */
-        let mut hi_bufs: Vec<Option<Vec<i64>>> = (0..nslots).map(|_| None).collect();
+        let mut hi_bufs: Vec<Option<Vec<i64>>> = (0..ncolumns).map(|_| None).collect();
 
         let mut c_outs = [ffi::AuraColOut {
             data: ptr::null_mut(),
             nulls: ptr::null_mut(),
             out_is_f64: 0,
             hi: ptr::null_mut(),
-        }; ffi::AURA_MAX_SLOTS];
+        }; ffi::AURA_MAX_COLUMNS];
 
-        for i in 0..nslots {
+        for i in 0..ncolumns {
             if !decode_mask.has(i) {
                 continue;
             }
-            let sl = &schema.raw.slots[i];
+            let sl = &schema.raw.columns[i];
             let n = if sl.axis == 0 { p_rows } else { c_rows };
-            if (sl.slot_flags & ffi::AURA_SF_NULLABLE) != 0 {
+            if (sl.column_flags & ffi::AURA_COL_NULLABLE) != 0 {
                 let mut nb = try_zeroed_vec(n)?;
                 c_outs[i].nulls = nb.as_mut_ptr();
                 null_bufs[i] = Some(nb);
             }
             let want_f64 = sl.phys_kind == ffi::AURA_KIND_FLOAT64
                 || (self.as_float && sl.phys_kind == ffi::AURA_KIND_INT64 && sl.scale > 0);
-            /* Keep ts_slot as i64 if only decoded for filtering */
+            /* Keep ts_column as i64 if only decoded for filtering */
             let want_f64 = if Some(i) == ts_idx && !want_mask.has(i) {
                 false
             } else {
@@ -668,7 +674,7 @@ impl<'a> ReadBuilder<'a> {
                         c_outs[i].out_is_f64 = 0;
                         i64_bufs[i] = Some(v);
                         if sl.phys_kind == ffi::AURA_KIND_INT64
-                            && (sl.slot_flags & ffi::AURA_SF_EXCEPTIONS) != 0
+                            && (sl.column_flags & ffi::AURA_COL_EXCEPTIONS) != 0
                         {
                             let mut h = try_zeroed_vec(n)?;
                             c_outs[i].hi = h.as_mut_ptr();
@@ -749,7 +755,7 @@ impl<'a> ReadBuilder<'a> {
                     }
                 } else if let Some(ref tv) = f64_bufs[ti] {
                     /* back to the stored value: the bits of a raw double, else ticks */
-                    let scale = schema.raw.slots[ti].scale;
+                    let scale = schema.raw.columns[ti].scale;
                     let raw = scale == crate::RAW_FLOAT_SCALE;
                     let mul = if raw {
                         1.0
@@ -815,14 +821,14 @@ impl<'a> ReadBuilder<'a> {
 
         let mut columns = Vec::with_capacity(order.len());
         for idx in order {
-            let sl = &schema.raw.slots[idx];
+            let sl = &schema.raw.columns[idx];
             let axis = if sl.axis == 0 {
                 Axis::Parent
             } else {
                 Axis::Child
             };
             let mask_ref = if sl.axis == 0 { &p_keep } else { &c_keep };
-            let name = schema.slot_name(idx).to_string();
+            let name = schema.column_name(idx).to_string();
             let col = if let Some(v) = f64_bufs[idx].take() {
                 Column::Float64 {
                     values: filter_vec(v, mask_ref),

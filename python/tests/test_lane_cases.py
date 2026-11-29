@@ -14,7 +14,7 @@ import capi
 
 
 def _decode(data, specs):
-    """specs: {slot: (dtype, rows, out_is_f64)} -> {slot: (values, nulls)}"""
+    """specs: {column: (dtype, rows, out_is_f64)} -> {column: (values, nulls)}"""
     f = capi.File(data)
     assert f.rc == 0
     try:
@@ -26,7 +26,7 @@ def _decode(data, specs):
 
 
 def _lane_flags(data):
-    """(mode, cflags) of the first lane of every block of a one-slot RAW file"""
+    """(mode, cflags) of the first lane of every block of a one-column RAW file"""
     c = capi.parse(data, 0)
     out = []
     for b in c["blocks"]:

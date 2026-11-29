@@ -141,9 +141,9 @@ def test_read_flat_c_api():
         names = f.names
         np_, nc = int(lib.aura_file_parent_rows(f.ptr)), int(lib.aura_file_child_rows(f.ptr))
         nb_ = int(lib.aura_file_num_blocks(f.ptr))
-        par = [i for i in range(f.nslots) if f.sc.slots[i].axis == 0]
-        outs, bufs, nulls, _ = aura._alloc_slot_outs(f, par, np_, 0, True)
-        flat, fbufs, fnulls, _ = aura._alloc_slot_outs(f, par, nc, nc, True)
+        par = [i for i in range(f.ncolumns) if f.sc.columns[i].axis == 0]
+        outs, bufs, nulls, _ = aura._alloc_column_outs(f, par, np_, 0, True)
+        flat, fbufs, fnulls, _ = aura._alloc_column_outs(f, par, nc, nc, True)
         gcs = [np.zeros(np_, np.int64) for _ in range(2)]
         gp = (POINTER(c_int64) * 2)(*[g.ctypes.data_as(POINTER(c_int64)) for g in gcs])
         grp = np.full(nc, 7, np.uint8)
@@ -157,14 +157,14 @@ def test_read_flat_c_api():
                 np.testing.assert_array_equal(fnulls[i], np.repeat(nulls[i], per), err_msg=names[i])
         want_grp = np.concatenate([np.repeat([0, 1], [a, b]) for a, b in zip(gcs[0], gcs[1])])
         np.testing.assert_array_equal(grp, want_grp)
-        # bad arguments: a level slot, a flat copy of another width, missing group counts, a plain file
-        lvl = next(i for i in range(f.nslots) if f.sc.slots[i].axis == 1)
-        bad = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        # bad arguments: a level column, a flat copy of another width, missing group counts, a plain file
+        lvl = next(i for i in range(f.ncolumns) if f.sc.columns[i].axis == 1)
+        bad = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
         bad[lvl].data = fbufs[par[0]].ctypes.data
         assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(C.AuraMaskC.of(par + [lvl])), outs, bad, None, gp,
                                        1, 1) == -1  # AURA_ERR_ARGS
         ts = names.index("ts")
-        bad = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        bad = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
         bad[ts].data = fbufs[ts].ctypes.data
         bad[ts].out_is_f64 = 1 - outs[ts].out_is_f64
         assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, bad, None, gp, 1, 1) == -1
@@ -174,7 +174,7 @@ def test_read_flat_c_api():
         f.close()
     g = aura._File(aura.write_bytes(_table(1000)), True)
     try:
-        o = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        o = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
         assert lib.aura_file_read_flat(g.ptr, 0, 1, byref(C.AuraMaskC.of([0])), o, None, None, None, 1, 1) == -1
     finally:
         g.close()

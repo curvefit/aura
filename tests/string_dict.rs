@@ -646,7 +646,7 @@ fn non_utf8_dictionary_reads_as_binary() {
             0
         );
         assert_eq!(ids2, [1, 3, 0]);
-        // argument errors: not a string slot, decreasing offsets
+        // argument errors: not a string column, decreasing offsets
         assert_eq!(
             ffi::aura_writer_intern(w, 0, data.as_ptr(), offs.as_ptr(), 3, ids.as_mut_ptr()),
             ffi::AURA_ERR_ARGS
@@ -772,7 +772,7 @@ fn hostile_dictionary_records_with_valid_crcs() {
         aura::write_to_vec(&b).unwrap()
     }] {
         let sec = dict_section(&file);
-        let slot = file_str_slot(&file);
+        let column = file_str_column(&file);
         let (mut ok, mut err) = (0usize, 0usize);
         for pos in 0..sec.len() - 4 {
             for mask in [0x01u8, 0x02, 0x10, 0x80, 0xff] {
@@ -788,7 +788,7 @@ fn hostile_dictionary_records_with_valid_crcs() {
                         err += 1;
                     }
                     Ok(f) => {
-                        match f.str_dict(slot) {
+                        match f.str_dict(column) {
                             Ok(d) => {
                                 assert_eq!(*d.offsets().last().unwrap() as usize, d.bytes().len());
                                 ok += 1;
@@ -814,11 +814,11 @@ fn hostile_dictionary_records_with_valid_crcs() {
     }
 }
 
-fn file_str_slot(file: &[u8]) -> usize {
+fn file_str_column(file: &[u8]) -> usize {
     let f = File::from_bytes(file.to_vec()).unwrap();
     let s = f.schema();
-    (0..s.num_slots())
-        .find(|&i| s.raw().slots[i].phys_kind == ffi::AURA_KIND_STR)
+    (0..s.num_columns())
+        .find(|&i| s.raw().columns[i].phys_kind == ffi::AURA_KIND_STR)
         .unwrap()
 }
 

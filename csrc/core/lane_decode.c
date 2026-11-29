@@ -1,0 +1,923 @@
+/* lane_decode.c: lane decoder: reads every lane mode back into int64 values, including the L_CDE resolve
+   kernels, and skips lanes.
+   May call: util, isa, rans.
+   docs/SPEC.md: 6.1-6.3, 6.5, 6.8-6.10.
+   Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
+
+static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         uint16_t *sym_scratch, int64_t sym_cap,
+                         uint16_t *csym_scratch, int64_t csym_cap, int sub);
+
+static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
+    uint8_t ltag = br_u8(r);
+    if (r->err) return -1;
+    if (ltag == L_EMPTY) return (n == 0 && r->p == r->end) ? 0 : -1;
+    if (ltag != L_BYTES16 || n == 0) return -1;
+    uint8_t mode = br_u8(r);
+    if (r->err) return -1;
+    if (mode == 0) {
+        if (r->end - r->p < 16 * n) return -1;
+        memcpy(out16, r->p, (size_t)(16 * n));
+        r->p += 16 * n;
+        return 0;
+    }
+    if (mode != 1 || r->end - r->p < 32) return -1;
+    uint64_t mask_lo = rd64le(r->p), mask_hi = rd64le(r->p + 8);
+    uint64_t tmpl_lo = rd64le(r->p + 16), tmpl_hi = rd64le(r->p + 24);
+    r->p += 32;
+    uint64_t diff_lo = ~mask_lo, diff_hi = ~mask_hi;
+    int nb_lo = __builtin_popcountll(diff_lo), nb_hi = __builtin_popcountll(diff_hi);
+    int free_b = nb_lo + nb_hi;
+    int64_t need_bytes = (n * free_b + 7) / 8;
+    if (r->end - r->p < need_bytes) return -1;
+
+    uint8_t *pad = NULL;
+    const uint8_t *rb = r->p;
+    if (r->end - r->p < need_bytes + 16) {
+        pad = (uint8_t *)calloc((size_t)(need_bytes + 24), 1);
+        if (!pad) return -1;
+        memcpy(pad, r->p, (size_t)need_bytes);
+        rb = pad;
+    }
+    r->p += need_bytes;
+
+    int bmi2 = have_bmi2();
+    int64_t bpos = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t vlo = tmpl_lo, vhi = tmpl_hi;
+        if (nb_lo) {
+            uint64_t bits = rb_bits(rb, bpos, nb_lo);
+            bpos += nb_lo;
+            vlo |= pdep64(bits, diff_lo, bmi2);
+        }
+        if (nb_hi) {
+            uint64_t bits = rb_bits(rb, bpos, nb_hi);
+            bpos += nb_hi;
+            vhi |= pdep64(bits, diff_hi, bmi2);
+        }
+        memcpy(out16 + 16 * i, &vlo, 8);
+        memcpy(out16 + 16 * i + 8, &vhi, 8);
+    }
+    free(pad);
+    return 0;
+}
+
+/* O(1) 2-instruction lane skip via length prefix */
+static inline int skip_lane(BufR *r) {
+    uint64_t blen = br_uv(r);
+    if (r->err || blen > (uint64_t)(r->end - r->p)) return -1;
+    r->p += blen;
+    return 0;
+}
+
+static inline uint64_t rb_bits_safe(const uint8_t *rb, uint64_t raw_len, const uint8_t tail_rb[64], int64_t bpos, int nb) {
+    if (__builtin_expect(raw_len > 40 && (uint64_t)(bpos >> 3) < raw_len - 32, 1))
+        return rb_bits(rb, bpos, nb);
+    /* A lane that claims more escape bits than it holds: read zeros; the length check after the loop rejects it */
+    if ((uint64_t)bpos + (uint64_t)nb > raw_len * 8) return 0;
+    int64_t tail_off = (raw_len > 40) ? (int64_t)(raw_len - 40) : 0;
+    return rb_bits(tail_rb, bpos - (tail_off << 3), nb);
+}
+
+/* L_CDE item reconstruction (6.3). Every symbol s >= nsp outside the copy range is
+       item = (base[s] | the next nb[s] bits of the escape stream) * mul[s]   (mod 2^64)
+   a dictionary entry being (dict_value * g, 0 bits, 1), an escape class its leading bits (0, 1, 2 | mant or
+   (4 | mant) << nb), its nb = bl - 3 raw bits and 10^e * g (negated for a negative class): the low 64 bits of
+   u * 10^e * g are those of u times the low 64 bits of 10^e * g. A special code s < nsp is (0, 0 bits, 0)
+   with spc[s] = s + 1. Copies (nsp <= s < S_pre) repeat item i - d. In a CODER_SHUF32 lane the hot symbol H
+   stands for H plus the next cold symbol, merged here rather than in a pass of its own. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
+typedef struct {
+    uint64_t base, mul;
+    uint8_t  nb, spc;
+} CdeSym;
+
+typedef struct {
+    const CdeSym   *t;
+    const uint8_t  *rb;        /* escape bit stream, raw_len bytes */
+    uint64_t        raw_len;
+    int64_t         fast_lim;  /* bpos <= fast_lim: the 8 bytes at rb + bpos / 8 lie in the stream; -1 if no class
+                                  fits one load (more than 56 bits) or the stream is shorter than 8 bytes */
+    const uint8_t  *tail_rb;
+    const uint16_t *csym;      /* cold symbols, readable (zero) up to IL_W entries past ncold */
+    int64_t         ncold;
+    int             hot;       /* H, or -1 */
+    int             nsp, ncopy, K;
+} CdeRun;
+
+static const uint16_t g_zero_csym[IL_W] = {0};
+
+/* Position in a lane: escape bits and cold symbols read so far. Loops keep it in a local variable. */
+typedef struct {
+    int64_t bpos, ci;
+    int     err;
+} CdeCur;
+#endif
+
+static inline uint64_t cde_bits(const CdeRun *R, CdeCur *c, unsigned nb) {
+    uint64_t bits;
+    if (__builtin_expect(c->bpos <= R->fast_lim, 1)) {
+        uint64_t w;
+        memcpy(&w, R->rb + (c->bpos >> 3), 8);
+        w >>= (c->bpos & 7);
+        bits = w & ((1ULL << nb) - 1ULL);
+    } else {
+        bits = nb ? rb_bits_safe(R->rb, R->raw_len, R->tail_rb, c->bpos, (int)nb) : 0;
+    }
+    c->bpos += nb;
+    return bits;
+}
+
+/* Item i of symbol s as it appears in the hot (or only) stream. Callers check c->ci <= R->ncold at least every
+   16 items, which keeps the unconditional csym[ci] read inside the padded cold buffer. */
+static inline void cde_item(const CdeRun *R, CdeCur *c, int64_t *restrict vals, uint8_t *restrict spec, int64_t i,
+                            int s) {
+    int h = (s == R->hot);
+    s += h ? (int)R->csym[c->ci] : 0;
+    c->ci += h;
+    unsigned cp = (unsigned)(s - R->nsp);
+    if (__builtin_expect(cp < (unsigned)R->ncopy, 0)) {
+        int64_t d = (int64_t)cp + 1;
+        if (d > i) { c->err = 1; vals[i] = 0; }
+        else vals[i] = vals[i - d];
+        if (spec) spec[i] = 0;
+        return;
+    }
+    const CdeSym *e = &R->t[s];
+    uint64_t bits = cde_bits(R, c, e->nb);
+    vals[i] = (int64_t)((e->base | bits) * e->mul);
+    if (spec) spec[i] = e->spc;
+}
+
+/* cde_item for a lane without a hot/cold split, copies or special codes (the common case: every symbol is a
+   table entry), without the tests for them */
+static inline void cde_item_plain(const CdeRun *R, CdeCur *c, int64_t *restrict vals, int64_t i, int s) {
+    const CdeSym *e = &R->t[s];
+    uint64_t bits = cde_bits(R, c, e->nb);
+    vals[i] = (int64_t)((e->base | bits) * e->mul);
+}
+
+static inline int cde_is_plain(const CdeRun *R, const uint8_t *spec) {
+    return R->hot < 0 && R->ncopy == 0 && !spec;
+}
+
+/* Portable reconstruction of items [i, n) */
+static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                               uint8_t *restrict spec, int64_t i, int64_t n) {
+    CdeCur c = *cur;
+    if (cde_is_plain(R, spec)) {
+        for (; i < n; i++) cde_item_plain(R, &c, vals, i, sym[i]);
+        *cur = c;
+        return;
+    }
+    while (i < n && !c.err) {
+        if (c.ci > R->ncold) { c.err = 1; break; }
+        int64_t end = (n - i > 16) ? i + 16 : n;
+        for (; i < end; i++) cde_item(R, &c, vals, spec, i, sym[i]);
+    }
+    *cur = c;
+}
+
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
+/* AVX-512BW/F 32-wide int16 & 16-wide int32 dictionary reconstruction for lanes without special/copy symbols */
+static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                                     int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                                     const int64_t *dict) {
+    int lim32 = R->K < 32 ? R->K : 32;
+    if (R->hot >= 0 && R->hot < lim32) lim32 = R->hot;
+    if (lim32 <= 0) return 0;
+    int lim16 = lim32 < 16 ? lim32 : 16;
+    int fits16 = 1, fits32 = 1;
+    for (int j = 0; j < lim32; j++) {
+        if (dict[j] < -32768 || dict[j] > 32767) fits16 = 0;
+        if (j < lim16 && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) fits32 = 0;
+    }
+    int64_t i = 0;
+    CdeCur c = *cur;
+    const int plain = cde_is_plain(R, spec);
+    if (fits16) {
+        int16_t d16_arr[32] = {0};
+        for (int j = 0; j < lim32; j++) d16_arr[j] = (int16_t)dict[j];
+        const __m512i lut16 = _mm512_loadu_si512((const void *)d16_arr);
+        const __m512i max_d = _mm512_set1_epi16((short)(lim32 - 1));
+        for (; i + 32 <= n; i += 32) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m512i sv = _mm512_loadu_si512((const void *)(sym + i));
+            if (__builtin_expect(_mm512_cmpgt_epi16_mask(sv, max_d) == 0, 1)) {
+                __m512i d16  = _mm512_permutexvar_epi16(sv, lut16);
+                __m256i lo16 = _mm512_castsi512_si256(d16);
+                __m256i hi16 = _mm512_extracti64x4_epi64(d16, 1);
+                _mm512_storeu_si512((void *)(vals + i + 0),  _mm512_cvtepi16_epi64(_mm256_castsi256_si128(lo16)));
+                _mm512_storeu_si512((void *)(vals + i + 8),  _mm512_cvtepi16_epi64(_mm256_extracti128_si256(lo16, 1)));
+                _mm512_storeu_si512((void *)(vals + i + 16), _mm512_cvtepi16_epi64(_mm256_castsi256_si128(hi16)));
+                _mm512_storeu_si512((void *)(vals + i + 24), _mm512_cvtepi16_epi64(_mm256_extracti128_si256(hi16, 1)));
+            } else if (plain) {
+                for (int j = 0; j < 32; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+            } else {
+                for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+                if (c.ci > R->ncold) { *cur = c; return -1; }
+                for (int j = 16; j < 32; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    } else if (fits32) {
+        int32_t d32_arr[16] = {0};
+        for (int j = 0; j < lim16; j++) d32_arr[j] = (int32_t)dict[j];
+        const __m512i lut32 = _mm512_loadu_si512((const void *)d32_arr);
+        const __m256i max_d = _mm256_set1_epi16((short)(lim16 - 1));
+        for (; i + 16 <= n; i += 16) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
+            if (__builtin_expect(_mm256_cmpgt_epi16_mask(sv, max_d) == 0, 1)) {
+                __m512i d32 = _mm512_permutexvar_epi32(_mm512_cvtepu16_epi32(sv), lut32);
+                _mm512_storeu_si512((void *)(vals + i + 0), _mm512_cvtepi32_epi64(_mm512_castsi512_si256(d32)));
+                _mm512_storeu_si512((void *)(vals + i + 8), _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(d32, 1)));
+            } else if (plain) {
+                for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+            } else {
+                for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
+/* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
+   (or 8) items whose symbols are all among the first dictionary entries is looked up in registers (VPSHUFB
+   over 16 entries that fit int16, else VPERMD over 8 that fit int32); any other group goes item by item.
+   Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                             int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                             const int64_t *dict) {
+    int lim = R->K < 16 ? R->K : 16;
+    if (R->hot >= 0 && R->hot < lim) lim = R->hot;
+    if (lim <= 0) return 0;
+    int fits16 = 1, lim8 = lim < 8 ? lim : 8, fits32 = 1;
+    for (int j = 0; j < lim; j++) {
+        if (dict[j] < -32768 || dict[j] > 32767) fits16 = 0;
+        if (j < lim8 && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) fits32 = 0;
+    }
+    int64_t i = 0;
+    CdeCur c = *cur;
+    const int plain = cde_is_plain(R, spec);
+    if (fits16) {
+        uint8_t dlo[16] = {0}, dhi[16] = {0};
+        for (int j = 0; j < lim; j++) {
+            uint16_t dv = (uint16_t)(int16_t)dict[j];
+            dlo[j] = (uint8_t)dv;
+            dhi[j] = (uint8_t)(dv >> 8);
+        }
+        const __m256i lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dlo));
+        const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dhi));
+        const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
+        const __m256i m_even = _mm256_set1_epi16(0x0080);
+        const __m256i max_d  = _mm256_set1_epi16((short)(lim - 1));
+        for (; i + 16 <= n; i += 16) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
+            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, max_d)) == 0, 1)) {
+                __m256i ilo = _mm256_or_si256(sv, m_odd);
+                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
+                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
+                __m128i lo8 = _mm256_castsi256_si128(d16);
+                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
+                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+            } else if (plain) {
+                for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+            } else {
+                for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    } else if (fits32) {
+        int32_t d32[8] = {0};
+        for (int j = 0; j < lim8; j++) d32[j] = (int32_t)dict[j];
+        const __m256i lut32  = _mm256_loadu_si256((const __m256i *)d32);
+        const __m128i max_d8 = _mm_set1_epi16((short)(lim8 - 1));
+        for (; i + 8 <= n; i += 8) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m128i sv8 = _mm_loadu_si128((const __m128i *)(sym + i));
+            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi16(sv8, max_d8)) == 0, 1)) {
+                __m256i d32v = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(sv8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 0), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32v)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32v, 1)));
+            } else if (plain) {
+                for (int j = 0; j < 8; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+            } else {
+                for (int j = 0; j < 8; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
+/* AVX2 reconstruction of a prefix of the items of a lane with special or copy symbols, 16 at a time.
+   Symbols 0..15 that are special codes or dictionary entries are looked up in registers: values with
+   VPSHUFB when those entries fit int16 (else symbols 0..7 with VPERMD when they fit int32), spec codes with
+   VPSHUFB. The other items of the group (escapes, rarer entries, cold symbols) are then patched in item
+   order by cde_item, and copies last, in item order, from the items before them (when a cold symbol may be
+   a copy, cde_item does the copies too). A group with more than 8 items to patch goes item by item instead.
+   Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                       int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                       const int64_t *dict) {
+    const int nsp = R->nsp, S_pre = R->nsp + R->ncopy, K = R->K, hot = R->hot;
+    int16_t v16[16] = {0};
+    int32_t v32[8] = {0};
+    uint8_t sp16[16] = {0}, ok16[16] = {0};
+    int fit16 = 1, fit32 = 1, any = 0;
+    for (int s = 0; s < 16; s++) {
+        if (s == hot) continue;
+        if (s < nsp) {
+            ok16[s] = 0xFF; sp16[s] = (uint8_t)(s + 1); any = 1;
+        } else if (s >= S_pre && s < S_pre + K) {
+            int64_t d = dict[s - S_pre];
+            ok16[s] = 0xFF; any = 1;
+            if (d < -32768 || d > 32767) fit16 = 0;
+            if (s < 8 && (d < INT32_MIN || d > INT32_MAX)) fit32 = 0;
+            v16[s] = (int16_t)d;
+            if (s < 8) v32[s] = (int32_t)d;
+        }
+    }
+    if (!any || (!fit16 && !fit32)) return 0;
+    const int width = fit16 ? 16 : 8;
+    const __m256i okv    = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)ok16));
+    const __m256i spv    = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)sp16));
+    const __m256i v16lut = _mm256_loadu_si256((const __m256i *)v16);
+    const __m256i lut_lo = _mm256_broadcastsi128_si256(_mm_packus_epi16(
+        _mm_and_si128(_mm256_castsi256_si128(v16lut), _mm_set1_epi16(0xFF)),
+        _mm_and_si128(_mm256_extracti128_si256(v16lut, 1), _mm_set1_epi16(0xFF))));
+    const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_packus_epi16(
+        _mm_srli_epi16(_mm256_castsi256_si128(v16lut), 8), _mm_srli_epi16(_mm256_extracti128_si256(v16lut, 1), 8)));
+    const __m256i lut32  = _mm256_loadu_si256((const __m256i *)v32);
+    const __m256i vmax   = _mm256_set1_epi16((short)(width - 1));
+    const __m256i vnsp   = _mm256_set1_epi16((short)nsp);
+    const __m256i vcpmax = _mm256_set1_epi16((short)(R->ncopy - 1));
+    const __m256i m_odd  = _mm256_set1_epi16((short)0x8000), m_even = _mm256_set1_epi16(0x0080);
+    const int split_copies = R->ncopy > 0 && (R->hot < 0 || R->hot >= S_pre);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        __m256i sv  = _mm256_loadu_si256((const __m256i *)(sym + i));
+        __m256i inw = _mm256_cmpeq_epi16(_mm256_min_epu16(sv, vmax), sv);
+        __m256i b16 = _mm256_or_si256(sv, m_odd);             /* low byte: symbol, high byte: zero result */
+        __m256i okb = _mm256_shuffle_epi8(okv, b16);
+        __m256i ok  = _mm256_and_si256(inw, _mm256_or_si256(okb, _mm256_slli_epi16(okb, 8)));
+        uint32_t out = ~(uint32_t)_mm256_movemask_epi8(ok), cpm = 0;   /* two bits per item */
+        if (out && split_copies) {
+            __m256i cp = _mm256_sub_epi16(sv, vnsp);
+            cpm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(_mm256_min_epu16(cp, vcpmax), cp)) & out;
+            out &= ~cpm;
+        }
+        if (__builtin_popcount(out) > 16) {
+            /* more than half of the group to patch: item by item is cheaper */
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            continue;
+        }
+        if (width == 16) {
+            __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
+            __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, b16), _mm256_shuffle_epi8(lut_hi, ihi));
+            __m128i lo8 = _mm256_castsi256_si128(d16);
+            __m128i hi8 = _mm256_extracti128_si256(d16, 1);
+            _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
+            _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
+            _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
+            _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+        } else {
+            __m256i lo = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(sv)));
+            __m256i hi = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(sv, 1)));
+            _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(lo)));
+            _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi32_epi64(_mm256_extracti128_si256(lo, 1)));
+            _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(hi)));
+            _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(hi, 1)));
+        }
+        if (spec) {
+            __m256i sp = _mm256_and_si256(_mm256_shuffle_epi8(spv, b16), ok);   /* spec code in the low byte */
+            sp = _mm256_and_si256(sp, _mm256_set1_epi16(0xFF));
+            _mm_storeu_si128((__m128i *)(spec + i),
+                             _mm_packus_epi16(_mm256_castsi256_si128(sp), _mm256_extracti128_si256(sp, 1)));
+        }
+        while (out) {
+            int j = __builtin_ctz(out) >> 1;
+            cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            out &= ~(3u << (2 * j));
+        }
+        while (cpm) {
+            int j = __builtin_ctz(cpm) >> 1;
+            int64_t k = i + j, d = (int64_t)(sym[k] - nsp) + 1;
+            if (d > k) { *cur = c; return -1; }
+            vals[k] = vals[k - d];
+            if (spec) spec[k] = 0;
+            cpm &= ~(3u << (2 * j));
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
+#if defined(AURA_ARM64)
+/* Dictionary values of 16 items from symbol lanes s0, s1 (each 0..15 where it matters): TBL over int16 entries
+   (t16, when all fit), else over the low and high 32-bit halves of the int64 entries (tlo, thi). */
+static inline void neon_dict16_store(int64_t *dst, uint16x8_t s0, uint16x8_t s1, int fits16, uint8x16x2_t t16,
+                                     uint8x16x4_t tlo, uint8x16x4_t thi) {
+    for (int h = 0; h < 2; h++) {
+        uint16x8_t sv = h ? s1 : s0;
+        int64_t *d = dst + 8 * h;
+        if (fits16) {
+            int16x8_t v = vreinterpretq_s16_u16(neon_lookup16(t16, sv));
+            int32x4_t lo = vmovl_s16(vget_low_s16(v)), hi = vmovl_high_s16(v);
+            vst1q_s64(d + 0, vmovl_s32(vget_low_s32(lo)));
+            vst1q_s64(d + 2, vmovl_high_s32(lo));
+            vst1q_s64(d + 4, vmovl_s32(vget_low_s32(hi)));
+            vst1q_s64(d + 6, vmovl_high_s32(hi));
+        } else {
+            for (int q = 0; q < 2; q++) {
+                uint32x4_t s4 = q ? vmovl_high_u16(sv) : vmovl_u16(vget_low_u16(sv));
+                uint8x16_t idx = vreinterpretq_u8_u32(vmlaq_n_u32(vdupq_n_u32(0x03020100u), s4, 0x04040404u));
+                uint32x4_t lo = vreinterpretq_u32_u8(vqtbl4q_u8(tlo, idx));
+                uint32x4_t hi = vreinterpretq_u32_u8(vqtbl4q_u8(thi, idx));
+                vst1q_s64(d + 4 * q + 0, vreinterpretq_s64_u32(vzip1q_u32(lo, hi)));
+                vst1q_s64(d + 4 * q + 2, vreinterpretq_s64_u32(vzip2q_u32(lo, hi)));
+            }
+        }
+    }
+}
+
+/* The int16 table and the low/high 32-bit tables of 16 int64 values */
+static inline void neon_dict16_tables(const int64_t v[16], int *fits16, uint8x16x2_t *t16, uint8x16x4_t *tlo,
+                                      uint8x16x4_t *thi) {
+    uint16_t d16[16];
+    uint32_t dlo[16], dhi[16];
+    *fits16 = 1;
+    for (int j = 0; j < 16; j++) {
+        if (v[j] < -32768 || v[j] > 32767) *fits16 = 0;
+        d16[j] = (uint16_t)(uint64_t)v[j];
+        dlo[j] = (uint32_t)(uint64_t)v[j];
+        dhi[j] = (uint32_t)((uint64_t)v[j] >> 32);
+    }
+    *t16 = neon_tab16(d16);
+    for (int q = 0; q < 4; q++) {
+        tlo->val[q] = vreinterpretq_u8_u32(vld1q_u32(dlo + 4 * q));
+        thi->val[q] = vreinterpretq_u8_u32(vld1q_u32(dhi + 4 * q));
+    }
+}
+
+/* Bit 4j of the result set for each byte j of v that is non-zero (v holds 0x00 or 0xFF per byte) */
+static inline uint64_t neon_nibble_mask(uint8x16_t v) {
+    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(v), 4)), 0) & 0x1111111111111111ULL;
+}
+
+/* NEON counterpart of cde_resolve_avx2 (same contract and results): a group of 16 items whose symbols are all
+   among the first dictionary entries (and below the hot symbol) is looked up with TBL, from int16 entries when
+   those fit, else from the int64 entries' 32-bit halves, so dictionaries of any width qualify; any other group
+   goes item by item. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_neon(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                                uint8_t *restrict spec, int64_t n, const int64_t *dict) {
+    int lim = R->K < 16 ? R->K : 16;
+    if (R->hot >= 0 && R->hot < lim) lim = R->hot;
+    if (lim <= 0) return 0;
+    int64_t v[16] = {0};
+    for (int j = 0; j < lim; j++) v[j] = dict[j];
+    int fits16;
+    uint8x16x2_t t16;
+    uint8x16x4_t tlo, thi;
+    neon_dict16_tables(v, &fits16, &t16, &tlo, &thi);
+    const int plain = cde_is_plain(R, spec);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        uint16x8_t s0 = vld1q_u16(sym + i), s1 = vld1q_u16(sym + i + 8);
+        if (__builtin_expect(vmaxvq_u16(vmaxq_u16(s0, s1)) < (unsigned)lim, 1)) {
+            neon_dict16_store(vals + i, s0, s1, fits16, t16, tlo, thi);
+        } else if (plain) {
+            for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+        } else {
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+        }
+    }
+    *cur = c;
+    return i;
+}
+
+/* NEON counterpart of cde_resolve_avx2_prefix (same contract and results), 16 items at a time: symbols 0..15
+   that are special codes or dictionary entries are looked up with TBL (values from int16 entries when those
+   fit, else from the int64 entries' 32-bit halves; spec codes from a byte table). The other items of the group
+   are then patched in item order by cde_item, and copies last, in item order, from the items before them (when
+   a cold symbol may be a copy, cde_item does the copies too). A group with more than 8 items to patch goes item
+   by item. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static int64_t cde_resolve_neon_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                       int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                       const int64_t *dict) {
+    const int nsp = R->nsp, S_pre = R->nsp + R->ncopy, K = R->K, hot = R->hot;
+    int64_t v[16] = {0};
+    uint8_t sp16[16] = {0}, ok16[16] = {0};
+    int any = 0;
+    for (int s = 0; s < 16; s++) {
+        if (s == hot) continue;
+        if (s < nsp) {
+            ok16[s] = 0xFF; sp16[s] = (uint8_t)(s + 1); any = 1;
+        } else if (s >= S_pre && s < S_pre + K) {
+            ok16[s] = 0xFF; v[s] = dict[s - S_pre]; any = 1;
+        }
+    }
+    if (!any) return 0;
+    int fits16;
+    uint8x16x2_t t16;
+    uint8x16x4_t tlo, thi;
+    neon_dict16_tables(v, &fits16, &t16, &tlo, &thi);
+    const uint8x16_t okv = vld1q_u8(ok16), spv = vld1q_u8(sp16);
+    const uint16x8_t vnsp = vdupq_n_u16((uint16_t)nsp), vncopy = vdupq_n_u16((uint16_t)R->ncopy);
+    const int split_copies = R->ncopy > 0 && (R->hot < 0 || R->hot >= S_pre);
+    int64_t i = 0;
+    CdeCur c = *cur;
+    for (; i + 16 <= n; i += 16) {
+        if (c.ci > R->ncold) { *cur = c; return -1; }
+        uint16x8_t s0 = vld1q_u16(sym + i), s1 = vld1q_u16(sym + i + 8);
+        uint8x16_t sb = vqmovn_high_u16(vqmovn_u16(s0), s1); /* symbols >= 255 saturate: TBL gives 0 for them */
+        uint8x16_t ok = vqtbl1q_u8(okv, sb);
+        uint64_t out = neon_nibble_mask(vmvnq_u8(ok)), cpm = 0;  /* one bit (4j) per item */
+        if (out && split_copies) {
+            uint16x8_t c0 = vcltq_u16(vsubq_u16(s0, vnsp), vncopy), c1 = vcltq_u16(vsubq_u16(s1, vnsp), vncopy);
+            cpm = neon_nibble_mask(vmovn_high_u16(vmovn_u16(c0), c1)) & out;
+            out &= ~cpm;
+        }
+        if (__builtin_popcountll(out) > 8) {
+            /* more than half of the group to patch: item by item is cheaper */
+            for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            continue;
+        }
+        neon_dict16_store(vals + i, s0, s1, fits16, t16, tlo, thi); /* items not ok are rewritten below */
+        if (spec) vst1q_u8(spec + i, vandq_u8(vqtbl1q_u8(spv, sb), ok));
+        while (out) {
+            int j = __builtin_ctzll(out) >> 2;
+            cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            out &= out - 1;
+        }
+        while (cpm) {
+            int j = __builtin_ctzll(cpm) >> 2;
+            int64_t k = i + j, d = (int64_t)(sym[k] - nsp) + 1;
+            if (d > k) { *cur = c; return -1; }
+            vals[k] = vals[k - d];
+            if (spec) spec[k] = 0;
+            cpm &= cpm - 1;
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
+/* The items at the start of a lane that the SIMD variant in use resolves (the rest go item by item through
+   cde_resolve_scalar), or -1 for a corrupt item. prefix: the lane has special or copy symbols. */
+static int64_t cde_resolve_vec(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                               uint8_t *restrict spec, int64_t n, const int64_t *dict, int prefix) {
+    int v = isa();
+    (void)v;
+#if defined(AURA_X86)
+    if (v >= ISA_AVX2) {
+        if (prefix) return cde_resolve_avx2_prefix(R, cur, sym, vals, spec, n, dict);
+        if (v == ISA_AVX512 && n >= 32) return cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
+        return cde_resolve_avx2(R, cur, sym, vals, spec, n, dict);
+    }
+#elif defined(AURA_ARM64)
+    if (v == ISA_NEON)
+        return prefix ? cde_resolve_neon_prefix(R, cur, sym, vals, spec, n, dict)
+                      : cde_resolve_neon(R, cur, sym, vals, spec, n, dict);
+#endif
+    (void)R; (void)cur; (void)sym; (void)vals; (void)spec; (void)n; (void)dict; (void)prefix;
+    return 0;
+}
+
+/* L_RLE body (6.8) after the mode byte: run values and run lengths, expanded into vals / spec.
+   The R run values (and their special codes) are decoded straight into the last R items of vals (and
+   spec) and expanded from the front: run j ends at most at item n - R + j (each later run holds at
+   least one item), the place of its own value, which is read before the run is written. Short runs are
+   written four items at a time while those stores stay below the next run value. */
+static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec, int64_t n,
+                        uint16_t *sym_scratch, int64_t sym_cap, uint16_t *csym_scratch, int64_t csym_cap) {
+    uint64_t R = br_uv(r);
+    if (r->err || R < 1 || R > (uint64_t)n) return -1;
+    int64_t tail = n - (int64_t)R;
+    int64_t *rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    int rc = -1;
+    if (!rl) goto out;
+    if (dec_lane_base(r, vals + tail, spec ? spec + tail : NULL, n_spec, NULL, 1, (int64_t)R, NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, 1) < 0 ||
+        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL, sym_scratch, sym_cap, csym_scratch, csym_cap, 1) < 0)
+        goto out;
+    int64_t pos = 0;
+    for (int64_t j = 0; j < (int64_t)R; j++) {
+        int64_t l = rl[j];
+        if (l < 0 || l >= n - pos) goto out;
+        uint8_t sp = spec ? spec[tail + j] : 0;
+        int64_t v = sp ? 0 : vals[tail + j];
+        int64_t len = l + 1, i = pos, si = pos;
+        if (pos + 3 <= tail + j) {
+            vals[pos] = v; vals[pos + 1] = v; vals[pos + 2] = v; vals[pos + 3] = v;
+            if (spec) { uint32_t s4 = 0x01010101u * sp; memcpy(spec + pos, &s4, 4); }
+            i = si = pos + 4;
+        }
+        for (int64_t e = pos + len; i < e; i++) vals[i] = v;
+        if (spec && pos + len > si) memset(spec + si, sp, (size_t)(pos + len - si));
+        pos += len;
+    }
+    rc = (pos == n && r->p == r->end) ? 0 : -1;
+out:
+    free(rl);
+    return rc;
+}
+
+/* L_SPLIT body (6.9) after the mode byte: the top-bits lane, then exactly ceil(n * B / 8) bytes of low bits */
+static int dec_lane_split(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, const uint8_t *ext, int nctx,
+                          int64_t n) {
+    int B = br_u8(r);
+    if (r->err || (B != 23 && B != 52)) return -1;
+    if (dec_lane_base(r, vals, NULL, 0, ext, nctx, n, NULL, NULL, 0, NULL, 0, 1) < 0) return -1;
+    uint64_t len = (uint64_t)(r->end - r->p);
+    if (len != ((uint64_t)n * (uint64_t)B + 7) / 8) return -1;
+    const uint8_t *rb = r->p;
+    for (int64_t i = 0; i < n; i++) {
+        uint64_t h = (uint64_t)vals[i];
+        if (h >> (64 - B)) return -1;
+        int64_t bpos = i * B;
+        uint64_t byte = (uint64_t)(bpos >> 3), lo;
+        if (byte + 8 <= len) {
+            lo = rb_bits(rb, bpos, B);
+        } else {
+            uint8_t tail[16] = {0};
+            memcpy(tail, rb + byte, (size_t)(len - byte));
+            lo = rb_bits(tail, bpos & 7, B);
+        }
+        vals[i] = (int64_t)((h << B) | lo);
+    }
+    if (spec) memset(spec, 0, (size_t)n);
+    r->p = r->end;
+    return 0;
+}
+
+static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                           const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                           uint16_t *sym_scratch, int64_t sym_cap,
+                           uint16_t *csym_scratch, int64_t csym_cap) {
+    return dec_lane_base(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, sym_scratch, sym_cap,
+                         csym_scratch, csym_cap, 0);
+}
+
+static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         uint16_t *sym_scratch, int64_t sym_cap,
+                         uint16_t *csym_scratch, int64_t csym_cap, int sub) {
+    if (out_is_const) *out_is_const = 0;
+    uint64_t lane_len = br_uv(outer_r);
+    if (outer_r->err || lane_len > (uint64_t)(outer_r->end - outer_r->p)) return -1;
+    BufR r = {outer_r->p, outer_r->p + lane_len, 0};
+    outer_r->p += lane_len;
+
+    uint8_t mode = br_u8(&r);
+    if (r.err) return -1;
+
+    if (mode == L_EMPTY) {
+        return (n == 0 && r.p == r.end) ? 0 : -1;
+    }
+    if (n == 0) return -1;
+
+    if (mode == L_CONST) {
+        uint8_t sp0 = br_u8(&r);
+        int64_t v0  = sp0 ? 0 : br_sv(&r);
+        if (r.err || r.p != r.end || (sp0 && (!spec || sp0 > n_spec))) return -1;
+        if (spec) memset(spec, sp0, (size_t)n);
+        if (!sp0) {
+            for (int64_t i = 0; i < n; i++) vals[i] = v0;
+            if (out_is_const) *out_is_const = 1;
+        } else {
+            memset(vals, 0, sizeof(int64_t) * (size_t)n);
+        }
+        return 0;
+    }
+
+    if (mode == L_SPARSE) {
+        if (spec) memset(spec, 0, (size_t)n);
+        int nc = br_u8(&r);
+        if (r.err || nc < 1 || nc > 8) return -1;
+        int64_t def[8];
+        for (int c = 0; c < nc; c++) def[c] = br_sv(&r);
+        uint64_t nexc = br_uv(&r);
+        if (r.err || nexc > (uint64_t)n) return -1;
+        if (nc == 1) {
+            int64_t d0 = def[0];
+            for (int64_t i = 0; i < n; i++) vals[i] = d0;
+        } else {
+            if (!ext) return -1;
+            for (int64_t i = 0; i < n; i++) {
+                if (ext[i] >= nc) return -1;
+                vals[i] = def[ext[i]];
+            }
+        }
+        int64_t prev = -1;
+        for (uint64_t j = 0; j < nexc; j++) {
+            uint64_t gap = br_uv(&r);
+            int64_t  ev  = br_sv(&r);
+            if (r.err || gap >= (uint64_t)(n - 1 - prev)) return -1;
+            prev += 1 + (int64_t)gap;
+            vals[prev] = ev;
+        }
+        return (r.p == r.end) ? 0 : -1;
+    }
+
+    if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n, sym_scratch, sym_cap, csym_scratch,
+                                                     csym_cap);
+    if (mode == L_SPLIT) return sub ? -1 : dec_lane_split(&r, vals, spec, ext, nctx, n);
+
+    if (mode == L_RAW64) {
+        uint8_t hs = br_u8(&r);
+        if (r.err || hs > 1 || (hs && (!spec || n_spec < 1))) return -1;
+        if ((uint64_t)n > (UINT64_MAX - 1) / 9) return -1;
+        uint64_t need = 8ULL * (uint64_t)n + (hs ? (uint64_t)n : 0ULL);
+        if ((uint64_t)(r.end - r.p) != need) return -1;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        memcpy(vals, r.p, 8 * (size_t)n);
+#else
+        for (int64_t k = 0; k < n; k++) vals[k] = (int64_t)rd64le(r.p + 8 * k);
+#endif
+        if (hs) {
+            const uint8_t *sp_p = r.p + 8 * (size_t)n;
+            for (int64_t k = 0; k < n; k++) {
+                uint8_t sc = sp_p[k];
+                if (sc > (uint8_t)n_spec) return -1;
+                spec[k] = sc;
+                if (sc) vals[k] = 0;
+            }
+        } else if (spec) {
+            memset(spec, 0, (size_t)n);
+        }
+        r.p = r.end;
+        return 0;
+    }
+
+    if (mode != L_CDE) return -1;
+
+    uint8_t cflags = br_u8(&r);
+    int is_unsigned = (cflags & CF_UNSIGNED) != 0;
+    int has_spec    = (cflags & CF_SENTINEL) != 0;
+    int has_copy    = (cflags & CF_COPY) != 0;
+    int nsp = 0;
+    if (has_spec) {
+        nsp = br_u8(&r);
+        if (!spec || nsp < 1 || nsp > n_spec) return -1;
+    } else if (spec) {
+        memset(spec, 0, (size_t)n);
+    }
+
+    uint64_t g = br_uv(&r);
+    uint64_t K = br_uv(&r);
+    if (r.err || g == 0 || g > (uint64_t)INT64_MAX || K > 256) return -1;
+    int64_t dict[256];
+    for (uint64_t j = 0; j < K; j++) {
+        int64_t dx = is_unsigned ? (int64_t)br_uv(&r) : br_sv(&r);
+        dict[j] = (int64_t)((uint64_t)dx * g);
+    }
+    uint64_t E = br_uv(&r);
+    if (r.err || E > 512) return -1;
+
+    int C_nsym = has_copy ? CDE_COPY : 0;
+    int S_pre  = nsp + C_nsym;
+    int S_tot  = S_pre + (int)K + (int)E;
+    if (S_tot < 1 || S_tot > CDE_SMAX) return -1;
+
+    /* Symbol table (see CdeSym). An invalid escape class fails the lane whether or not an item uses it. */
+    CdeSym tab[CDE_SMAX];
+    int wide_bits = 0;
+    for (int s = 0; s < S_pre; s++) {
+        tab[s].base = 0; tab[s].mul = 0; tab[s].nb = 0;
+        tab[s].spc = (uint8_t)(s < nsp ? s + 1 : 0);
+    }
+    for (uint64_t j = 0; j < K; j++) {
+        CdeSym *t = &tab[S_pre + (int)j];
+        t->base = (uint64_t)dict[j]; t->mul = 1; t->nb = 0; t->spc = 0;
+    }
+    for (uint64_t e = 0; e < E; e++) {
+        if (r.end - r.p < 2) return -1;
+        uint16_t cls = rd16le(r.p);
+        r.p += 2;
+        int bl = cls & 0x7F, sgn = (cls >> 7) & 1, mant = (cls >> 8) & 3, de = (cls >> 10) & 0x1F;
+        if (bl > 64 || de > 18 || (is_unsigned && sgn)) return -1;
+        int nb = bl >= 3 ? bl - 3 : 0;
+        uint64_t m = P10U[de] * g;
+        CdeSym *t = &tab[S_pre + (int)K + (int)e];
+        t->base = bl == 0 ? 0ULL : bl == 1 ? 1ULL : bl == 2 ? (2ULL | (uint64_t)mant)
+                : ((4ULL | (uint64_t)mant) << nb);
+        t->mul = (!is_unsigned && sgn) ? 0ULL - m : m;
+        t->nb = (uint8_t)nb;
+        t->spc = 0;
+        if (nb > 56) wide_bits = 1;
+    }
+
+    uint8_t coder = br_u8(&r);
+    if (r.err) return -1;
+
+    int own_sym = 0;
+    uint16_t *sym = (sym_scratch && sym_cap >= n + IL_W)
+        ? sym_scratch
+        : (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(n + IL_W));
+    if (!sym) return -1;
+    if (sym != sym_scratch) own_sym = 1;
+
+    /* Symbols; with CODER_SHUF32 the hot stream (H = cold) and the cold stream, merged by cde_item */
+    int nc_eff = (ext && nctx > 1) ? nctx : 1;
+    int sym_rc = -1;
+    int hot = -1;
+    uint64_t ncold = 0;
+    uint16_t *csym = NULL;
+    int own_csym = 0;
+    if (coder == CODER_SHUF32) {
+        int H_hot = br_u8(&r);
+        if (!r.err && H_hot >= 1 && H_hot <= 15 && H_hot < S_tot &&
+            dec_rans_il32(&r, sym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff) == 0) {
+            hot = H_hot;
+            ncold = br_uv(&r);
+            if (!r.err && ncold <= (uint64_t)n) {
+                if (ncold == 0) {
+                    sym_rc = 0;
+                } else {
+                    uint8_t ccoder = br_u8(&r);
+                    int S_cold = S_tot - H_hot;
+                    csym = (csym_scratch && csym_cap >= (int64_t)ncold + IL_W)
+                        ? csym_scratch
+                        : (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(ncold + IL_W));
+                    if (csym) {
+                        if (csym != csym_scratch) own_csym = 1;
+                        if (ccoder == 3 && S_cold == 1) { memset(csym, 0, sizeof(uint16_t) * (size_t)ncold); sym_rc = 0; }
+                        else if (ccoder == CODER_IL32) sym_rc = dec_rans_il32(&r, csym, (int64_t)ncold, S_cold, NULL, 1);
+                        else if (ccoder == CODER_STATIC) sym_rc = dec_rans_static(&r, csym, (int64_t)ncold, S_cold);
+                        if (sym_rc == 0) memset(csym + ncold, 0, sizeof(uint16_t) * IL_W);
+                    }
+                }
+            }
+        }
+    } else if (coder == 3 && S_tot == 1) {
+        memset(sym, 0, sizeof(uint16_t) * (size_t)n);
+        sym_rc = 0;
+    } else if (coder == CODER_IL32) {
+        sym_rc = dec_rans_il32(&r, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff);
+    } else if (coder == CODER_STATIC) {
+        sym_rc = dec_rans_static(&r, sym, n, S_tot);
+    }
+
+    uint64_t raw_len = 0;
+    if (sym_rc == 0) {
+        raw_len = br_uv(&r);
+        if (r.err || raw_len != (uint64_t)(r.end - r.p)) sym_rc = -1;
+    }
+    if (sym_rc < 0) {
+        if (own_sym) free(sym);
+        if (own_csym) free(csym);
+        return -1;
+    }
+
+    uint8_t tail_rb[64] = {0};
+    if (raw_len > 0) {
+        size_t tcopy = raw_len > 40 ? 40 : (size_t)raw_len;
+        memcpy(tail_rb, r.p + (raw_len - tcopy), tcopy);
+    }
+    CdeRun R = {
+        .t        = tab,
+        .rb       = r.p,
+        .raw_len  = raw_len,
+        .fast_lim = (raw_len >= 8 && !wide_bits) ? (int64_t)(raw_len - 8) * 8 : -1,
+        .tail_rb  = tail_rb,
+        .csym     = csym ? csym : g_zero_csym,
+        .ncold    = (int64_t)ncold,
+        .hot      = hot,
+        .nsp      = nsp,
+        .ncopy    = C_nsym,
+        .K        = (int)K
+    };
+    CdeCur cur = {0, 0, 0};
+    /* Without specials a caller's spec buffer was cleared above and every item leaves it 0 */
+    uint8_t *rspec = has_spec ? spec : NULL;
+    int64_t i = 0;
+    i = cde_resolve_vec(&R, &cur, sym, vals, rspec, n, dict, nsp || C_nsym);
+    if (i < 0) cur.err = 1;
+    if (!cur.err) cde_resolve_scalar(&R, &cur, sym, vals, rspec, i, n);
+
+    if (own_sym) free(sym);
+    if (own_csym) free(csym);
+    if (cur.err || cur.ci != R.ncold) return -1;
+    return (((cur.bpos + 7) >> 3) == (int64_t)raw_len) ? 0 : -1;
+}
+
+static int dec_lane_int(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                        const uint8_t *ext, int nctx, int64_t n, int *out_is_const) {
+    return dec_lane_int_ex(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, NULL, 0, NULL, 0);
+}

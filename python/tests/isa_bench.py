@@ -92,10 +92,10 @@ def child(files: list[str], columns: bool = False) -> None:
         assert L.aura_file_open_mem(byref(f), buf, len(data), 0) == 0
         sc = L.aura_file_schema(f).contents
         npar, nch, nb = L.aura_file_parent_rows(f), L.aura_file_child_rows(f), L.aura_file_num_blocks(f)
-        outs = (C.AuraColOutC * C.AURA_MAX_SLOTS)()
+        outs = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
         keep = []
-        for i in range(sc.num_slots):  # every column as stored (strings as ids), outputs allocated once
-            sl = sc.slots[i]
+        for i in range(sc.num_columns):  # every column as stored (strings as ids), outputs allocated once
+            sl = sc.columns[i]
             rows = max(npar if sl.axis == 0 else nch, 1)
             width = {C.AURA_KIND_BOOL: 1, C.AURA_KIND_STR: 4, C.AURA_KIND_BYTES16: 16}.get(sl.phys_kind, 8)
             a, nl = np.zeros(rows * width, np.uint8), np.zeros(rows, np.uint8)
@@ -103,7 +103,7 @@ def child(files: list[str], columns: bool = False) -> None:
             outs[i].data = a.ctypes.data
             outs[i].nulls = nl.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
             outs[i].out_is_f64 = int(sl.phys_kind == C.AURA_KIND_FLOAT64)  # decimals as doubles, as read() does
-        mask = C.AuraMaskC.of(range(sc.num_slots))
+        mask = C.AuraMaskC.of(range(sc.num_columns))
 
         def best(fn):
             t = []
@@ -123,9 +123,9 @@ def child(files: list[str], columns: bool = False) -> None:
             "crc": best(lambda: L.aura_crc32(buf, len(data), 0)),
         }
         if columns:  # each column alone (with the columns it is predicted from)
-            for i in range(sc.num_slots):
+            for i in range(sc.num_columns):
                 one = C.AuraMaskC.of([i])
-                res["col:" + sc.slots[i].name.decode()] = best(
+                res["col:" + sc.columns[i].name.decode()] = best(
                     lambda: L.aura_file_read_blocks(f, 0, nb, byref(one), outs, None, 1, 0))
         L.aura_file_close(f)
     print(json.dumps(out))
