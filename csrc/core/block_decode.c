@@ -660,6 +660,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 }
             } else if (op == AURA_OP_DIFF) {
                 if (DEC_LANE(&r, res_buf, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, &is_const) < 0) goto fail;
+                if (col_null[i] && !memchr(spc_buf, 1, (size_t)n)) col_null[i] = NULL; /* no null in this block */
                 const int64_t *restrict va = col_i64[sl->ref_a];
                 if (ref_shift[i] == 0) {
                     if (is_const && res_buf[0] == 0 && !col_null[i])
