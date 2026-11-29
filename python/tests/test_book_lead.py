@@ -250,34 +250,35 @@ def sparse_snapshots(msgs: int = 1500, levels: int = 25, seed: int = 9):
 
 def test_auto_price_coding_picks_the_lead_only_where_it_is_cheap() -> None:
     """auto: an update feed gets ladder mode 2 (the same bytes as "lead" but for nothing); sparse snapshots,
-    whose prices the walk codes almost for free, keep the book coding (the same blocks as "book")."""
+    whose prices the walk codes almost for free, keep the book coding (the same blocks as "book") or take
+    mode 3, the walk over the previous snapshot, at about the book coding's size (then only mode 3's flag)."""
     flat, expect = simulate(3000, snap_every=1500)
     auto, lead = aura.write_book(None, flat, price_coding="auto"), aura.write_book(None, flat, price_coding="lead")
-    assert auto == lead
+    assert auto == lead  # no block uses mode 3, so no flag for it
     check_same(flat, auto)
     check_depth(aura.read(auto, depth=5), expect, 5)
     snaps = sparse_snapshots()
     a, b = aura.write_book(None, snaps, price_coding="auto"), aura.write_book(None, snaps)
-    assert a == b and not a[5] & 0x04  # no block uses mode 2, so no prefix flag: the very file "book" writes
+    assert not a[5] & 0x04  # no block uses mode 2
+    if not a[5] & 0x08:
+        assert a == b  # no prefix flag: the very file "book" writes
     def price_bytes(f: bytes) -> int:
         return next(c["compressed_bytes"] for c in aura.info(f)["columns"] if c["name"] == "price")
     assert price_bytes(aura.write_book(None, snaps, price_coding="lead")) > 1.5 * price_bytes(b)
+    assert price_bytes(a) <= 1.25 * price_bytes(b)
     check_same(snaps, a, b)
 
 
 @pytest.mark.parametrize("missing,ints", [(None, False), ("nan", False), ("null", True)])
-def test_wide_snapshot_reads_of_lead_coded_books(monkeypatch, missing, ints) -> None:
-    """A wide snapshot table whose book prices are lead-coded (the wide writer has no option for it yet; the
-    test sets it the way write_book does): each level column alone, the whole table and depth views read back
+def test_wide_snapshot_reads_of_lead_coded_books(missing, ints) -> None:
+    """A wide snapshot table whose book prices are lead-coded (aura.write(..., price_coding="lead")): each level
+    column alone, the whole table and depth views read back
     exactly and as from the book-coded file. A price-only read goes through aura_file_read_wide, which must not
     take its level sink for a depth view."""
     from test_book import wide_snapshots
-    import functools
     t = wide_snapshots(n=2500, depth=6, seed=4, missing=missing, ints=ints)
     ref = aura.write_bytes(t, block_size=300)
-    monkeypatch.setattr(aura, "_book_schema", functools.partial(aura._book_schema, price_coding="lead"))
-    b = aura.write_bytes(t, block_size=300)
-    monkeypatch.undo()
+    b = aura.write_bytes(t, block_size=300, price_coding="lead")  # the wide writer passes it to the core
     assert b[5] & 0x04 and aura.info(b)["book_layout"] == "wide"
     for threads in (1, 3):
         assert_tables_identical(aura.read(b, as_arrow=True, threads=threads), t)
@@ -294,14 +295,14 @@ def test_wide_snapshot_reads_of_lead_coded_books(monkeypatch, missing, ints) -> 
 
 
 @pytest.mark.parametrize("price_coding,flag", [("lead", True), ("auto", False), ("book", False)])
-def test_lead_flag_says_what_the_blocks_use_after_blocks_without_levels(monkeypatch, price_coding, flag) -> None:
+def test_lead_flag_says_what_the_blocks_use_after_blocks_without_levels(price_coding, flag) -> None:
     """The prefix flag AURA_F_LADDER_LEAD is set only when a block uses ladder mode 2. The writer holds blocks
     without a ladder mode byte (no levels) back from the header until one decides: here the first two blocks
-    have no levels at all. "auto" keeps the book coding on these snapshots, so its file has no flag and is the
-    file "book" writes; "lead" sets it, and every file reads back exactly."""
+    have no levels at all. "auto" does not take mode 2 on these snapshots, so its file has no mode-2 flag (it
+    may take mode 3 and set only that flag; without it, it is the file "book" writes); "lead" sets it, and
+    every file reads back exactly."""
     from conftest import assert_tables_identical
     from test_book import wide_snapshots
-    import functools
     import pyarrow as pa
     t = wide_snapshots(n=2500, depth=4, seed=4, missing="nan")
     cols = {}
@@ -313,12 +314,10 @@ def test_lead_flag_says_what_the_blocks_use_after_blocks_without_levels(monkeypa
         cols[nm] = a
     t = pa.table(cols)
     ref = aura.write_bytes(t, block_size=300)
-    monkeypatch.setattr(aura, "_book_schema", functools.partial(aura._book_schema, price_coding=price_coding))
-    b = aura.write_bytes(t, block_size=300)
-    monkeypatch.undo()
+    b = aura.write_bytes(t, block_size=300, price_coding=price_coding)
     assert aura.info(b)["book_layout"] == "wide"
     assert bool(b[5] & 0x04) == flag
-    if not flag:
+    if not b[5] & 0x0C:
         assert b == ref
     for threads in (1, 3):
         assert_tables_identical(aura.read(b, as_arrow=True, threads=threads), t)

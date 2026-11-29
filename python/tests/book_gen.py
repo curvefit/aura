@@ -67,7 +67,7 @@ def _params(rng: np.random.Generator, big: bool) -> dict[str, Any]:
     p["seq"] = bool(rng.random() < 0.5)                  # a message-id column passed as message_columns
     p["extra"] = _pick(rng, [None, None, "level", "message"])
     p["sort_sides"] = bool(rng.random() < 0.85)          # rows bids then asks; else interleaved (splits)
-    p["coding"] = _pick(rng, ["book", "book", "lead", "auto"])
+    p["coding"] = _pick(rng, ["book", "book", "lead", "auto", "previous"])
     p["profile"] = _pick(rng, ["default", "default", "fast", "small"])
     p["ts_back"] = _pick(rng, [0.0, 0.0, 0.0, 0.02])
     p["scale"] = int(rng.integers(1, 9)) if p["decimal"] else 0
@@ -288,6 +288,12 @@ def _wide(seed: int, rng: np.random.Generator) -> Case:
         p["qty"] = _pick(rng, ["small", "wide"])
         if p["base"] in ("max", "min", "wide"):
             p["base"] = "neg"
+    # Half the tables are clean top-N snapshots as exchanges send them (levels best first, no repeats, no
+    # crossed levels, ticks that keep a block's prices close): the shape the snapshot merge replay takes. A
+    # generator of its own, so the other draws of the seed stay as they were.
+    clean = bool(np.random.default_rng([seed, 0xC1EA]).random() < 0.5)
+    if clean:
+        p["cross"], p["dup"], p["tick"], p["jump"] = 0.0, 0.0, min(p["tick"], 100), min(p["jump"], 0.01)
     mid = _mid(rng, p)
     t = int(rng.integers(0, 1 << 60))
     pattern = _pick(rng, ["{s}_{i}_{w}", "{s}s[{i}].{w}", "{s}_{w}_{i}"])
@@ -318,7 +324,7 @@ def _wide(seed: int, rng: np.random.Generator) -> Case:
                 if lv and rng.random() < p["dup"]:
                     px = lv[int(rng.integers(len(lv)))][0]              # the same price listed twice
                 lv.append((px, q))
-            if lv and rng.random() < 0.1:
+            if lv and rng.random() < 0.1 and not clean:
                 rng.shuffle(lv)                                          # levels not in book order
             rows_side.append(lv + [None] * (nlev - len(lv)))
         bids_rows.append(rows_side[0])
@@ -348,8 +354,8 @@ def _wide(seed: int, rng: np.random.Generator) -> Case:
         table[cols_q[key][0]] = cols_q[key][1]
     msgs = N.messages_from_wide(bids_rows, asks_rows)
     desc = {k: v for k, v in p.items() if k != "lim"}
-    desc.update(levels=nlev, rows=n_rows, missing=missing, pattern=pattern, words=words)
-    kw = {"block_size": p["block"], "profile": p["profile"]}
+    desc.update(levels=nlev, rows=n_rows, missing=missing, pattern=pattern, words=words, clean=clean)
+    kw = {"block_size": p["block"], "profile": p["profile"], "price_coding": p["coding"]}
     return Case(seed, "wide", table, kw, p["scale"], p["qscale"], msgs, list(range(n_rows)), desc)
 
 
