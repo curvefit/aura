@@ -10,6 +10,10 @@ source before anything is timed. They differ in the question they answer.
 | `read_speed.py` | The read path in depth: NumPy against Arrow output, one column, time windows, the C decode and scan alone, and A/B runs of two builds of the core. | the nine provider samples |
 | `ab.py` | Aura alone, between two builds of the core (write and read). | the four public files |
 
+| `baseline.py` | The phase 0 baseline: size, write time, full, window and column reads of the 21 public tuning files, against Parquet (default and tuned), DBN and tparquet. | `sets/public.json` |
+| `competitors.py` | Record iteration (records per second over data in RAM) and end-to-end book replay (file to book state after every message), with a native DBN iteration tool and one shared C replay. | `sets/public.json` |
+| `floors.py` | Hard floors of one core (stores and loads per cycle, bytes per cycle from RAM, branch and load latencies). | none |
+
 `datasets.py` loads the public files and `dbn.py` holds the DBN record mapping used by `compare.py`.
 
 ## Data
@@ -148,3 +152,57 @@ gcc -O3 -std=c11 -fPIC -shared -Icsrc csrc/aura.c -o /tmp/new.so -lpthread -lm
 No `-m` flags: the library picks its instruction set at run time (`AURA_ISA` forces one, for example
 `AURA_ISA=scalar`). `python/tests/isa_bench.py` times every variant against the scalar code directly.
 
+
+## competitors.py: record iteration and book replay
+
+Reproduce (needs `numpy pyarrow zstandard databento-dbn tparquet` in the Python environment, `gcc`, `cargo`):
+
+```bash
+export AURA_BENCH_DATA=/path/to/aura-datasets
+cargo build --release --manifest-path bench/dbn-iter/Cargo.toml        # CARGO_TARGET_DIR=... to keep it out of the tree
+export CARGO_TARGET_DIR=/path/to/target
+python bench/competitors.py prepare --scratch /dev/shm/x --big-dir /disk/x --out bench/results/competitors-iteration-replay.json
+python bench/competitors.py verify  --scratch /dev/shm/x --out bench/results/competitors-iteration-replay.json
+python bench/competitors.py time    --scratch /dev/shm/x --out bench/results/competitors-iteration-replay.json
+python bench/floors.py --scratch /dev/shm/x          # writes bench/results/floors-<cpu>.json
+```
+
+`prepare` runs `baseline.py`'s writers (Aura with its defaults, Parquet default and tuned, tparquet, DBN) and
+adds, for the six order books, a DBN order-by-order file (`bookfeed.py` documents the mapping and what it
+loses). `verify` replays every book through every format and compares the first 20,000 messages with the
+naive book of `python/tests/book_naive.py`: the top of book and the top 25 levels (top 20 for the 20 level
+file) must match exactly, and a format that does not match is not timed. `time` picks the quietest physical
+core (both SMT siblings checked) for each file, pins to it, runs 7 timed rounds after a warm-up in a child
+process, and repeats a batch up to three times when the spread of its rounds is above 10%; the batch with the
+smallest spread is kept and every attempt's spread is in the JSON. Cycles are user-space cycles from
+`perf_event_open` (one core runs only).
+
+What is measured:
+
+- **Record iteration**: decode the file already in RAM and fold two fields of every record into a checksum.
+  A record is a trade, a quote update, one price-level update (update books; one MBO record in DBN), or one
+  snapshot message (snapshot books; one row with all levels, in DBN one 'R' record plus one record per level).
+  DBN is also run by `bench/dbn-iter` (Rust, `dbn` crate): its decoder, and a raw walk of the record bytes.
+  The Python route for DBN views the records as a NumPy structured array (what databento's
+  `DBNStore.to_ndarray()` does on a v3 file; that package is not installed here).
+- **Book replay**: file to best bid and ask (price, size) after every message, and to the top 25 levels per
+  side. One plain C replay (flat arrays by price tick, `replay.c`) is shared by Parquet, tparquet and DBN;
+  Aura's decoder produces the book itself. The competitor replay writes into a reused 4,096 message buffer;
+  Aura materialises every message's levels, because its API has no streaming book read.
+- Aura's side lives in the three functions between the `AURA ADAPTER` markers in `competitors.py`, run on the
+  public API of the commit named in the results (`aura_label`), and is meant to be run again unchanged except
+  for those functions.
+
+- **DBN loops** (`python bench/competitors.py dbnfast ...`, update books): the best bid and ask replay on DBN
+  records from RAM with the plain shared loop and with `replay_mbo_fast` (no side branch, one rare branch for a
+  record that beats or empties the best, an 8 record AVX2 check against the best at the start of the batch),
+  and end to end from the zstd file (read, decompress, replay). The optimised loop is verified against the naive
+  book like every other replay and works on DBN's 56 byte records only; Parquet and tparquet use the plain loop.
+- Report tables: `python bench/competitors_report.py bench/results/competitors-iteration-replay.json bench/results/floors-<cpu>.json`.
+- Caveats: the machine is shared (load average 10 to 24 during the runs), so many cells carry a spread above 10%
+  (marked `*` in the report); the DBN order-by-order files are large and live on a disk, so `time` reads them once
+  into the page cache first; the L3 latency of `floors.c` is disturbed by the other jobs (its minimum over
+  rounds is in the JSON).
+
+Results: `bench/results/competitors-iteration-replay.json` (every number with its command, commit, machine,
+load average before and after, and where the files were) and `floors-<cpu>.json`.
