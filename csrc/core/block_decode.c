@@ -58,7 +58,9 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->bk_val);
     free(ws->bk_stamp);
     free(ws->bk_rest);
-    free(ws->bk_inrest);
+    free(ws->bk_clr);
+    free(ws->bk_view);
+    free(ws->msg_rows);
 }
 #endif
 
@@ -749,12 +751,21 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             J.tab = ws->lvl_tab;
             J.idx = ws->lvl_idx;
             J.n_parent = n_parent;
-            J.gc = gc_local;
-            J.ng = s->num_groups;
+            J.n_child = n_child;
             J.S = n_state_cols;
             J.val = ws->bk_val;
             J.view = depth_view ? dsink : NULL;
             J.p_row0 = p_row0;
+            if (ws->mrows_cap < n_parent + 1) {
+                int64_t *nb = (int64_t *)realloc(ws->msg_rows, sizeof(int64_t) * (size_t)(n_parent + 1));
+                if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->msg_rows = nb;
+                ws->mrows_cap = n_parent + 1;
+            }
+            for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] = 0;
+            for (int g = 0; g < s->num_groups; g++)
+                for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] += gc_local[g][m];
+            J.mrows = ws->msg_rows;
             const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
             for (int64_t m = 0; snapv && m < n_parent && !J.snap; m++)
                 if (snapv[m] != 0) J.snap = snapv;
@@ -763,17 +774,30 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     uint32_t *nb = (uint32_t *)realloc(ws->bk_stamp, sizeof(uint32_t) * (size_t)(lay.T + 1));
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_stamp = nb;
-                    nb = (uint32_t *)realloc(ws->bk_rest, sizeof(uint32_t) * (size_t)(lay.T + 1));
+                    ws->stamp_cap = lay.T + 1;
+                }
+                const int64_t rneed = lay.T + n_child + 1;
+                if (ws->rest_cap < rneed) {
+                    uint32_t *nb = (uint32_t *)realloc(ws->bk_rest, sizeof(uint32_t) * (size_t)rneed);
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_rest = nb;
-                    uint8_t *nf = (uint8_t *)realloc(ws->bk_inrest, (size_t)(lay.T + 1));
-                    if (!nf) { rc = AURA_ERR_NOMEM; goto fail; }
-                    ws->bk_inrest = nf;
-                    ws->stamp_cap = lay.T + 1;
+                    nb = (uint32_t *)realloc(ws->bk_clr, 2 * sizeof(uint32_t) * (size_t)rneed);
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_clr = nb;
+                    ws->rest_cap = rneed;
                 }
                 J.stamp = ws->bk_stamp;
                 J.rest = ws->bk_rest;
-                J.inrest = ws->bk_inrest;
+                J.clr = ws->bk_clr;
+            }
+            if (J.view) {
+                if (ws->view_cap < lay.T + 1) {
+                    int64_t *nb = (int64_t *)realloc(ws->bk_view, sizeof(int64_t) * (size_t)(lay.T + 1));
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_view = nb;
+                    ws->view_cap = lay.T + 1;
+                }
+                J.bk = ws->bk_view;
             }
             for (int sc = 0; sc < n_state_cols; sc++) {
                 if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */

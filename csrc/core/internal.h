@@ -328,9 +328,14 @@ typedef struct {
     int64_t  *bk_val;     /* per state column sc: current values at bk_val + 2 * sc * T, previous at + (2 * sc + 1) * T */
     int64_t   bk_cap;
     uint32_t *bk_stamp;   /* per level: the last message (+1) that listed it, in a block with snapshot messages */
-    uint32_t *bk_rest;    /* ... the list of resting levels, and per level whether it is in the list */
-    uint8_t  *bk_inrest;
     int64_t   stamp_cap;
+    uint32_t *bk_rest;    /* ... a list holding every resting level (T + rows) */
+    uint32_t *bk_clr;     /* ... the levels its snapshot messages cleared: (message, level) pairs */
+    int64_t   rest_cap;   /* entries of bk_rest; bk_clr has twice as many */
+    int64_t  *bk_view;    /* the depth view's book: T + 1 sizes by level number */
+    int64_t   view_cap;
+    int64_t  *msg_rows;   /* rows of every message of the block (all groups) */
+    int64_t   mrows_cap;
 } WorkerScratch;
 typedef struct {
     char    *key;

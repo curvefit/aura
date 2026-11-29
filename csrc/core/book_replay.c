@@ -148,31 +148,40 @@ static void book_prices(const int64_t *tab, const int64_t *lvl, int64_t n, int64
     for (int64_t k = 0; k < n; k++) px[k] = tab[lvl[k]];
 }
 
-/* ---- Replay (7.6) ---------------------------------------------------------------------------------------- */
+/* ---- Replay (7.6) ----------------------------------------------------------------------------------------
+   Two passes over a block, both on the replay arrays (docs/replay.md): an index per row (the price level number in
+   the replay's numbering, book_lvl_check) and a size per row.
+   1. book_sizes: the size of every row from the state lane's items (delta, wipe, undo, same), which needs the
+      current and previous value of each level, and the clearing of snapshot messages. It does only that; it writes
+      the cleared levels to a list (message, level) so that nothing after it needs to know about snapshots.
+   2. book_apply_view (a depth view only): the arrays applied to a book of sizes by level number, the best bid and
+      ask kept as level numbers, the clears of the list applied at the end of their message, the view written. */
 #ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct {
     const LevelLayout *L;
     const int64_t     *tab;
     const void        *idx;     /* the rows' level numbers in the replay's numbering (book_lvl_check), 16 or 32 bits */
-    int64_t            n_parent;
-    int64_t *const    *gc;
-    int                ng, S;
+    int64_t            n_parent, n_child;
+    const int64_t     *mrows;   /* rows of every message (all groups) */
+    int                S;
     const int64_t     *snap;    /* the parent rows' snapshot flags, NULL when the block has no snapshot message */
     int64_t           *sres[MAX_STATE_COLS]; /* items; NULL: column sc > 0 not wanted (column 0 always runs) */
     const uint8_t     *sspc[MAX_STATE_COLS];
-    int64_t           *sout[MAX_STATE_COLS]; /* values per row, or NULL (they are then written over sres) */
+    int64_t           *sout[MAX_STATE_COLS]; /* sizes per row, or NULL (they are then written over sres) */
     int64_t           *val;     /* ws->bk_val: current and previous values per state column (mirrored group 0) */
     uint32_t          *stamp;   /* T stamps, when snap */
-    uint32_t          *rest;    /* when snap: a list holding every resting level (and some that no longer rest) */
-    uint8_t           *inrest;  /* T flags: the level is in that list */
+    uint32_t          *rest;    /* when snap: T + rows, a list holding every resting level (and maybe others) */
+    uint32_t          *clr;     /* when snap: room for 2 (T + rows): the cleared (message, level) pairs */
+    int64_t            n_clr;
+    int64_t           *bk;      /* the view's book (T + 1 sizes of column 0, index T a spare nothing reads) */
     const DepthSink   *view;    /* the depth view, or NULL */
     int64_t            p_row0;
 } BookJob;
 #endif
 
-/* The walk of the array from a level number to the next one that rests (current value of the first state column
-   above 0), toward worse levels: in the replay's numbering that is upward on every side (end if none, also when k
-   is end already). In the AVX2 pass four levels at a time, and sixteen across a long run of empty levels. */
+/* The walk of the array from a level number to the next one that rests (value above 0), toward worse levels: in
+   the replay's numbering that is upward on every side (end if none, also when k is end already). In the AVX2 pass
+   four levels at a time, and sixteen across a long run of empty levels. */
 static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end) {
 #if defined(AURA_X86) && defined(AURA_VARIANT)
     if (k + 1 < end && cur[k + 1] > 0) return k + 1;
@@ -206,50 +215,82 @@ static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end
 
 #define BOOK_IDX(idx, wide, k) ((wide) ? (int64_t)((const uint32_t *)(idx))[k] : (int64_t)((const uint16_t *)(idx))[k])
 
-/* Rows [i0, i1) of one state column: the transitions of 7.6 as selects (the kinds are mixed row by row, so a
-   branch would mispredict), plain stores into the arrays; a level listed twice is still right, since the core
-   commits stores in order. Column 0 with `track` keeps the best level of each side: the lowest resting number of
-   group 0's range [0, end0) and of group 1's [off1, end1). There is no branch on the side: the side is the range a
-   level number lies in, and a level that rests lowers its side's best by a select; the one branch is the rare
-   "this update empties a tracked best", which walks the array upward. With `stamps` the level is stamped and, when
-   it rests and is not in the list of resting levels yet, appended to it (without a branch). */
-static inline __attribute__((always_inline)) void
-book_rows(const void *idx, const int wide, int64_t i0, int64_t i1, int64_t *rr, const uint8_t *cc, int64_t *cur,
-          int64_t *prv, int64_t *oo, const int track, const int stamps, int64_t *best0, int64_t *best1, int64_t end0,
-          int64_t off1, int64_t end1, uint32_t *stamp, uint32_t tag, uint32_t *rest, uint8_t *inrest,
-          int64_t *nrest) {
-    int64_t *out = oo ? oo : rr;
-    int64_t b0 = track ? *best0 : 0, b1 = track ? *best1 : 0, nr = stamps ? *nrest : 0;
+/* Pass 1 for rows [i0, i1) of one state column: the transitions of 7.6 as selects (the kinds are mixed row by row,
+   so a branch would mispredict), plain stores; a level listed twice is still right, since the core commits stores
+   in order. The current and previous values sit side by side (cp[2n], cp[2n + 1]): one cache line per row. */
+static inline __attribute__((always_inline)) void book_sizes_rows(const void *idx, const int wide, int64_t i0,
+                                                                   int64_t i1, const int64_t *rr, const uint8_t *cc,
+                                                                   int64_t *cp, int64_t *out) {
     for (int64_t i = i0; i < i1; i++) {
-        int64_t n = BOOK_IDX(idx, wide, i);
-        uint8_t spc = cc[i];
-        int64_t c = cur[n], p = prv[n];
+        const int64_t n = BOOK_IDX(idx, wide, i);
+        const uint8_t k = cc[i];
+        const int64_t c = cp[2 * n], p = cp[2 * n + 1];
         int64_t nv = wadd(c, rr[i]);
-        nv = spc == 1 ? 0 : nv;
-        nv = spc == 2 ? p : nv;
-        nv = spc == 3 ? c : nv;
-        prv[n] = spc == 3 ? p : c;
-        cur[n] = nv;
+        nv = k == 1 ? 0 : nv;
+        nv = k == 2 ? p : nv;
+        nv = k == 3 ? c : nv;
+        cp[2 * n + 1] = k == 3 ? p : c;
+        cp[2 * n] = nv;
         out[i] = nv;
-        if (stamps) {
-            stamp[n] = tag;
-            const int r = nv > 0;
-            rest[nr] = (uint32_t)n;
-            nr += r & !inrest[n];
-            inrest[n] |= (uint8_t)r;
-        }
-        if (track) {
-            const int rest = nv > 0;
-            b0 = (rest & (n < b0)) ? n : b0;                 /* b0 <= end0 <= any number of group 1 */
-            b1 = (rest & (n >= off1) & (n < b1)) ? n : b1;
-            if (__builtin_expect((!rest) & ((n == b0) | (n == b1)), 0)) {
-                if (n == b0 && n < end0) b0 = book_rest_above(cur, b0, end0);
-                if (n == b1 && n < end1) b1 = book_rest_above(cur, b1, end1);
-            }
-        }
     }
-    if (track) { *best0 = b0; *best1 = b1; }
-    if (stamps) *nrest = nr;
+}
+
+/* Pass 1 of a block: sizes of every wanted state column; with snapshot messages, message by message, and after a
+   clearing message every level that rests and that the message did not list is cleared in every state column
+   (7.7) and written to J->clr. A clearing message that lists exactly the levels of the clearing message before it
+   clears nothing (every resting level is one of them): its rows are replayed with no stamps and no search. */
+static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const int wide) {
+    const int64_t T = J->L->T;
+    int64_t *cp[MAX_STATE_COLS], *out[MAX_STATE_COLS];
+    for (int sc = 0; sc < J->S; sc++) {
+        cp[sc] = J->val + 2 * sc * T;
+        out[sc] = J->sout[sc] ? J->sout[sc] : J->sres[sc];
+    }
+    if (!J->snap) {
+        for (int sc = 0; sc < J->S; sc++)
+            if (J->sres[sc]) book_sizes_rows(J->idx, wide, 0, J->n_child, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
+        return;
+    }
+    int64_t nrest = 0;
+    for (int64_t n = 0; n < T; n++) if (cp[0][2 * n] > 0) J->rest[nrest++] = (uint32_t)n;
+    memset(J->stamp, 0, sizeof(uint32_t) * (size_t)(T ? T : 1));
+    int64_t pos = 0, nclr = 0, last_s = 0, last_c = -1; /* last_c >= 0: rest equals the list of the clearing message
+                                                           before, rows [last_s, last_s + last_c) */
+    for (int64_t m = 0; m < J->n_parent; m++) {
+        const int64_t cm = J->mrows[m];
+        for (int sc = 0; sc < J->S; sc++)
+            if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + cm, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
+        if (J->snap[m] == 0) {
+            /* the rows join the list of levels that may rest */
+            for (int64_t i = pos; i < pos + cm; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
+            last_c = -1;
+        } else if (cm == last_c &&
+                   !memcmp((const uint8_t *)J->idx + (wide ? 4 : 2) * pos, (const uint8_t *)J->idx + (wide ? 4 : 2) * last_s,
+                           (size_t)cm * (wide ? 4 : 2))) {
+            last_s = pos; /* the same levels as the clearing message before: nothing to clear, the list stays */
+        } else {
+            const uint32_t tag = (uint32_t)(m + 1); /* a block has at most 2^24 messages */
+            for (int64_t i = pos; i < pos + cm; i++) J->stamp[BOOK_IDX(J->idx, wide, i)] = tag;
+            for (int64_t j = 0; j < nrest; j++) {
+                const uint32_t n = J->rest[j];
+                if (J->stamp[n] == tag || cp[0][2 * (int64_t)n] <= 0) continue;
+                for (int sc = 0; sc < J->S; sc++) {
+                    if (sc > 0 && !J->sres[sc]) continue;
+                    cp[sc][2 * (int64_t)n + 1] = cp[sc][2 * (int64_t)n];
+                    cp[sc][2 * (int64_t)n] = 0;
+                }
+                J->clr[2 * nclr] = (uint32_t)m;
+                J->clr[2 * nclr + 1] = n;
+                nclr++;
+            }
+            nrest = 0; /* the levels that rest now are among the message's own */
+            for (int64_t i = pos; i < pos + cm; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
+            last_s = pos;
+            last_c = cm;
+        }
+        pos += cm;
+    }
+    J->n_clr = nclr;
 }
 
 /* The depth view of one message (7.8), as whole numbers: the k best levels of each side, walked from its best level
@@ -280,96 +321,101 @@ static inline void book_view(const BookJob *J, const int64_t *cur, int64_t best0
     for (; d < dcap; d++) { ap[d] = INT64_MIN; aq[d] = 0; }
 }
 
-static inline __attribute__((always_inline)) void book_replay_t(BookJob *J, const int wide) {
+/* One row of pass 2: the store, the best of each side by a select, the one rare branch when the row empties a best
+   level (the walk upward). b0 is the lowest resting number of [0, end0), b1 of [off1, end1). */
+#define BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1)                                                               \
+    do {                                                                                                            \
+        (bk)[n] = (v);                                                                                              \
+        const int r_ = (v) > 0;                                                                                     \
+        b0 = (r_ & ((n) < b0)) ? (n) : b0; /* b0 <= end0 <= any number of group 1 */                               \
+        b1 = (r_ & ((n) >= (off1)) & ((n) < b1)) ? (n) : b1;                                                        \
+        if (__builtin_expect((!r_) & (((n) == b0) | ((n) == b1)), 0)) {                                             \
+            if ((n) == b0 && (n) < (end0)) b0 = book_rest_above(bk, b0, end0);                                     \
+            if ((n) == b1 && (n) < (end1)) b1 = book_rest_above(bk, b1, end1);                                     \
+        }                                                                                                           \
+    } while (0)
+
+/* Pass 2: the arrays applied message by message, each message one batch (fixed length 8 in the AVX2 pass: the rows
+   past the message's end write to the spare level T, so the loop has no data-dependent exit). The batch check (K):
+   when no row of the batch puts size below its side's best or empties a best level, the best levels cannot change
+   inside the batch, and the rows are plain stores; otherwise the rows go one by one with the best kept per row. */
+static inline __attribute__((always_inline)) void book_apply_view_t(BookJob *J, const int wide) {
     const LevelLayout *L = J->L;
-    const int64_t T = L->T;
-    const int ng = J->ng;
-    const int64_t end0 = L->cnt[0];
-    const int64_t off1 = ng >= 2 ? L->off[1] : end0, end1 = ng >= 2 ? L->off[1] + L->cnt[1] : end0;
-    int64_t *cur0 = J->val, *prv0 = J->val + T;
-    int64_t n_child = 0;
-    for (int g = 0; g < ng; g++)
-        for (int64_t m = 0; m < J->n_parent; m++) n_child += J->gc[g][m];
-    if (!J->snap && !J->view) {
-        /* no snapshot and no view: the state columns are independent, one pass over the rows each */
-        for (int sc = 0; sc < J->S; sc++) {
-            if (!J->sres[sc]) continue;
-            int64_t *cur = J->val + 2 * sc * T;
-            book_rows(J->idx, wide, 0, n_child, J->sres[sc], J->sspc[sc], cur, cur + T, J->sout[sc], 0, 0, NULL, NULL,
-                      0, 0, 0, NULL, 0, NULL, NULL, NULL);
-        }
-        return;
-    }
-    /* Message by message: the best level of each side after every message (a view), and the clearing of a snapshot
-       (7.7). The best levels are known at every message boundary, so a check of a batch of messages against them
-       can go in front of this loop. */
-    int64_t best0 = cur0[0] > 0 ? 0 : book_rest_above(cur0, 0, end0);
-    int64_t best1 = off1 < end1 && cur0[off1] > 0 ? off1 : book_rest_above(cur0, off1, end1);
-    if (end0 == 0) best0 = 0;
-    int64_t nrest = 0;
-    if (J->snap) {
-        memset(J->stamp, 0, sizeof(uint32_t) * (size_t)(T ? T : 1));
-        for (int64_t n = 0; n < T; n++) {
-            J->inrest[n] = cur0[n] > 0;
-            if (cur0[n] > 0) J->rest[nrest++] = (uint32_t)n;
-        }
-    }
-    const int track = J->view != NULL;
-    int64_t pos = 0;
+    const int64_t T = L->T, end0 = L->cnt[0];
+    const int64_t off1 = L->off[1], end1 = L->off[1] + L->cnt[1];
+    const int64_t *sz = J->sout[0] ? J->sout[0] : J->sres[0];
+    int64_t *bk = J->bk;
+    bk[T] = 0;
+    int64_t b0 = end0 > 0 && bk[0] > 0 ? 0 : book_rest_above(bk, 0, end0);
+    int64_t b1 = off1 < end1 && bk[off1] > 0 ? off1 : book_rest_above(bk, off1, end1);
+    if (end0 == 0) b0 = 0;
+    int64_t pos = 0, ci = 0;
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+    const __m256i iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), z = _mm256_setzero_si256();
+    const __m256i vend0 = _mm256_set1_epi32((int)(end0 - 1));
+#endif
     for (int64_t m = 0; m < J->n_parent; m++) {
-        int64_t cm = 0;
-        for (int g = 0; g < ng; g++) cm += J->gc[g][m];
-        const uint32_t tag = (uint32_t)(m + 1); /* a block has at most 2^24 messages */
-        if (J->snap)
-            book_rows(J->idx, wide, pos, pos + cm, J->sres[0], J->sspc[0], cur0, prv0, J->sout[0], track, 1, &best0,
-                      &best1, end0, off1, end1, J->stamp, tag, J->rest, J->inrest, &nrest);
-        else
-            book_rows(J->idx, wide, pos, pos + cm, J->sres[0], J->sspc[0], cur0, prv0, J->sout[0], 1, 0, &best0,
-                      &best1, end0, off1, end1, NULL, 0, NULL, NULL, NULL);
-        if (J->snap) {
-            for (int sc = 1; sc < J->S; sc++) {
-                if (!J->sres[sc]) continue;
-                int64_t *cur = J->val + 2 * sc * T;
-                book_rows(J->idx, wide, pos, pos + cm, J->sres[sc], J->sspc[sc], cur, cur + T, J->sout[sc], 0, 0, NULL,
-                          NULL, 0, 0, 0, NULL, 0, NULL, NULL, NULL);
-            }
-            if (J->snap[m] != 0) {
-                /* the levels that rest and that this message did not list are cleared, in every state column; the
-                   list keeps the ones that still rest (its cost follows the book's size, not the table's) */
-                int64_t keep = 0;
-                for (int64_t j = 0; j < nrest; j++) {
-                    const uint32_t n = J->rest[j];
-                    if (cur0[n] > 0 && J->stamp[n] == tag) { J->rest[keep++] = n; continue; }
-                    if (cur0[n] > 0)
-                        for (int sc = 0; sc < J->S; sc++) {
-                            if (sc > 0 && !J->sres[sc]) continue;
-                            int64_t *cur = J->val + 2 * sc * T;
-                            cur[T + n] = cur[n];
-                            cur[n] = 0;
-                        }
-                    J->inrest[n] = 0;
+        const int64_t cm = J->mrows[m];
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+        if (cm <= 8 && pos + 8 <= J->n_child) {
+            /* the batch check of the message's rows against the best levels at its start (lanes past cm masked) */
+            __m256i x = wide ? _mm256_loadu_si256((const __m256i *)((const uint32_t *)J->idx + pos))
+                             : _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)((const uint16_t *)J->idx + pos)));
+            __m256i ra = _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)(sz + pos)), z);
+            __m256i rb = _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)(sz + pos + 4)), z);
+            __m256i rs = _mm256_permute4x64_epi64(_mm256_packs_epi32(ra, rb), 0xD8); /* 8 x 32 in row order */
+            __m256i live = _mm256_cmpgt_epi32(_mm256_set1_epi32((int)cm), iota);
+            __m256i cur = _mm256_blendv_epi8(_mm256_set1_epi32((int)b0), _mm256_set1_epi32((int)b1),
+                                             _mm256_cmpgt_epi32(x, vend0));
+            __m256i hit = _mm256_or_si256(_mm256_and_si256(rs, _mm256_cmpgt_epi32(cur, x)),
+                                          _mm256_andnot_si256(rs, _mm256_cmpeq_epi32(cur, x)));
+            if (__builtin_expect(_mm256_testz_si256(hit, live), 1)) {
+                for (int j = 0; j < 8; j++) {
+                    const int64_t n = j < cm ? BOOK_IDX(J->idx, wide, pos + j) : T;
+                    bk[n] = sz[pos + j];
                 }
-                nrest = keep;
-                if (best0 < end0 && cur0[best0] <= 0) best0 = book_rest_above(cur0, best0, end0);
-                if (best1 < end1 && cur0[best1] <= 0) best1 = book_rest_above(cur0, best1, end1);
+            } else {
+                for (int64_t i = pos; i < pos + cm; i++) {
+                    const int64_t n = BOOK_IDX(J->idx, wide, i), v = sz[i];
+                    BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1);
+                }
+            }
+        } else
+#endif
+        {
+            for (int64_t i = pos; i < pos + cm; i++) {
+                const int64_t n = BOOK_IDX(J->idx, wide, i), v = sz[i];
+                BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1);
             }
         }
-        if (J->view) book_view(J, cur0, best0, best1, end0, end1, m);
+        if (__builtin_expect(ci < J->n_clr && J->clr[2 * ci] == (uint32_t)m, 0)) {
+            /* the levels this snapshot message cleared (pass 1's list) */
+            for (; ci < J->n_clr && J->clr[2 * ci] == (uint32_t)m; ci++) bk[J->clr[2 * ci + 1]] = 0;
+            if (b0 < end0 && bk[b0] <= 0) b0 = book_rest_above(bk, b0, end0);
+            if (b1 < end1 && bk[b1] <= 0) b1 = book_rest_above(bk, b1, end1);
+        }
+        book_view(J, bk, b0, b1, end0, end1, m);
         pos += cm;
     }
-    if (!J->snap) /* with a view only: the other state columns, one pass each */
-        for (int sc = 1; sc < J->S; sc++) {
-            if (!J->sres[sc]) continue;
-            int64_t *cur = J->val + 2 * sc * T;
-            book_rows(J->idx, wide, 0, n_child, J->sres[sc], J->sspc[sc], cur, cur + T, J->sout[sc], 0, 0, NULL, NULL,
-                      0, 0, 0, NULL, 0, NULL, NULL, NULL);
-        }
 }
 
 static void book_replay(BookJob *J) {
-    book_seed_mirror(J->val, J->S, J->L);
-    if (J->L->wide) book_replay_t(J, 1);
-    else book_replay_t(J, 0);
+    const LevelLayout *L = J->L;
+    const int64_t T = L->T;
+    book_seed_mirror(J->val, J->S, L);
+    /* the current and previous values of each state column side by side (pass 1 reads both for every row) */
+    for (int sc = 0; sc < J->S; sc++) {
+        int64_t *v = J->val + 2 * sc * T;
+        for (int64_t n = T - 1; n >= 0; n--) { v[2 * n] = v[n]; v[2 * n + 1] = 0; } /* in place, top down */
+    }
+    if (J->view)
+        for (int64_t n = 0; n < T; n++) J->bk[n] = J->val[2 * n];
+    if (L->wide) book_sizes_t(J, 1);
+    else book_sizes_t(J, 0);
+    if (J->view) {
+        if (L->wide) book_apply_view_t(J, 1);
+        else book_apply_view_t(J, 0);
+    }
 }
 
 /* The depth view's doubles (7.8), a column at a time after the replay: prices over 10^scale of the LADDER column
