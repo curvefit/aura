@@ -350,46 +350,46 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
         with pytest.raises(aura.AuraError, match=name):
             aura.read(data, verify_crc=False)
     old = bytearray(good)
-    for v in (1, 2, 3, 4):
+    for v in (1, 2, 3, 4, 5):
         old[4] = v
-        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 5.*re-encode"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 6.*re-encode"):
             aura.read(bytes(old))
-    old[4] = 6
-    with pytest.raises(aura.AuraError, match="version 6.*reads version 5.*newer release"):
+    old[4] = 7
+    with pytest.raises(aura.AuraError, match="version 7.*reads version 6.*newer release"):
         aura.read(bytes(old))
 
 
 def test_digit_templates_format_like_floor_division() -> None:
-    """The core's digit-template formatter (aura_template_format, for text stored as numbers in step P-B): any
-    integer (negative ones from a damaged file included) and any layout give what Python's floor division gives."""
-    import ctypes
-
-    lib = aura._core.load_lib()
-
-    def _template_format(vals, layout):
-        lit = np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8)
-        v = np.ascontiguousarray(vals, dtype=np.int64)
-        pos = np.ascontiguousarray(layout["digits"], dtype=np.int32)
-        out = np.empty((len(v), len(lit)), dtype=np.uint8)
-        assert lib.aura_template_format(v.ctypes.data, len(v), lit.ctypes.data, len(lit), pos.ctypes.data,
-                                        len(pos), out.ctypes.data) == 0
-        return out
-    assert ctypes
-
-    def reference(vals, layout):
-        out = np.tile(np.frombuffer(bytes.fromhex(layout["lit"]), dtype=np.uint8), (len(vals), 1))
-        v = np.array(vals, dtype=np.int64)
-        for pos in reversed(layout["digits"]):
-            out[:, pos] = 0x30 + (v % 10)
-            v //= 10
-        return out
+    """The core's digit-template formatter (aura_file_text on a template text column): any integer (negative ones
+    from a damaged file included) gives what Python's floor division gives, at every digit position."""
+    import capi
 
     g = np.random.default_rng(0)
-    clock = {"lit": b"09:30:00.000000000".hex(), "digits": [0, 1, 3, 4, 6, 7] + list(range(9, 18))}
-    for vals in (g.integers(0, 10**15, 5_000), g.integers(-2**63, 2**63 - 1, 5_000, dtype=np.int64),
-                 np.array([0, -1, -10, -11, 2**63 - 1, -2**63], dtype=np.int64)):
-        for layout in (clock, {"lit": "41424344", "digits": [1, 1, 3]}, {"lit": "4142434445", "digits": [0, 1, 2, 3, 4]}):
-            assert np.array_equal(_template_format(vals, layout), reference(vals, layout))
+    layouts = {
+        "clock": [f"09:{m:02d}:{s:02d}.{k:09d}" for m, s, k in zip(range(60), range(59, -1, -1), range(0, 600, 10))],
+        "short": [f"A{k % 10}C{k // 10 % 10}" for k in range(100)],
+        "digits": [f"{k:05d}" for k in range(0, 100_000, 997)],
+    }
+    for name, words in layouts.items():
+        f = capi.text_file(words)
+        try:
+            col = f.sc.columns[0]
+            assert col.text_form == 2, name  # AURA_TEXT_TEMPLATE
+            lit = bytes(col.text_lit[:col.text_arg])
+            pos = list(col.text_pos[:col.text_ndig])
+
+            def reference(vals):
+                out = np.tile(np.frombuffer(lit, dtype=np.uint8), (len(vals), 1))
+                v = np.array(vals, dtype=np.int64)
+                for p in reversed(pos):
+                    out[:, p] = 0x30 + (v % 10)
+                    v //= 10
+                return [bytes(r) for r in out]
+            for vals in (g.integers(0, 10**15, 5_000), g.integers(-2**63, 2**63 - 1, 5_000, dtype=np.int64),
+                         np.array([0, -1, -10, -11, 2**63 - 1, -2**63], dtype=np.int64)):
+                assert capi.form_text(f, vals.astype(np.int64)) == reference(vals), name
+        finally:
+            f.close()
 
 
 def _stream(batches, **kw):
@@ -400,8 +400,7 @@ def _stream(batches, **kw):
 
 
 def test_streamed_text_of_integers_uuids_and_clock_times_round_trips() -> None:
-    """Text of integers, UUIDs and clock times written in batches comes back exactly. Until the core stores
-    such text as numbers (step P-B) it is dictionary text."""
+    """Text of integers, UUIDs and clock times written in batches comes back exactly, stored as numbers."""
     g = np.random.default_rng(4)
     n, step = 30_000, 1_000
     ids = np.array([str(x) for x in 6_000_000_000 + np.cumsum(g.integers(1, 50, n))])
@@ -416,7 +415,7 @@ def test_streamed_text_of_integers_uuids_and_clock_times_round_trips() -> None:
     got = aura.read(b)
     assert all(got[k].tolist() == v.tolist() for k, v in t.items())
     storage = {c["name"]: c["storage"] for c in aura.info(b)["columns"]}
-    assert storage == {"id": "str", "uuid": "str", "clock": "str"}, storage
+    assert storage == {"id": "int64", "uuid": "bytes16", "clock": "int64"}, storage
 
 
 def test_streamed_batch_that_breaks_a_text_layout_round_trips() -> None:
@@ -424,7 +423,10 @@ def test_streamed_batch_that_breaks_a_text_layout_round_trips() -> None:
     first = np.array([str(x) for x in range(10_000, 15_000)])
     w.write({"id": first})
     w.write({"id": np.array(["A7"] * 10)})
-    assert aura.read(w.finish())["id"].tolist() == first.tolist() + ["A7"] * 10
+    b = w.finish()
+    assert aura.read(b)["id"].tolist() == first.tolist() + ["A7"] * 10
+    c = {c["name"]: c for c in aura.info(b)["columns"]}["id"]
+    assert c["storage"] == "int64" and c["exceptions"]
 
 
 def test_where_filters_blocks_and_rows_across_types() -> None:

@@ -694,6 +694,12 @@ impl<'a> ReadBuilder<'a> {
                     let mut v = try_zeroed_vec(n)?;
                     c_outs[i].data = v.as_mut_ptr() as *mut c_void;
                     b16_bufs[i] = Some(v);
+                    if sl.text_form != ffi::AURA_TEXT_DICT {
+                        /* UUID text: the exception word of every row */
+                        let mut h = try_zeroed_vec(n)?;
+                        c_outs[i].hi = h.as_mut_ptr();
+                        hi_bufs[i] = Some(h);
+                    }
                 }
                 ffi::AURA_KIND_STR => {
                     let mut v = try_zeroed_vec(n)?;
@@ -832,7 +838,27 @@ impl<'a> ReadBuilder<'a> {
             };
             let mask_ref = if sl.axis == 0 { &p_keep } else { &c_keep };
             let name = schema.column_name(idx).to_string();
-            let col = if let Some(v) = f64_bufs[idx].take() {
+            let col = if sl.text_form != ffi::AURA_TEXT_DICT {
+                /* text stored as numbers: the core writes the text back */
+                let exc = hi_bufs[idx].take();
+                let (values, n) = if let Some(ref v) = i64_bufs[idx] {
+                    (v.as_ptr() as *const c_void, v.len())
+                } else if let Some(ref v) = b16_bufs[idx] {
+                    (v.as_ptr() as *const c_void, v.len())
+                } else {
+                    return Err(Error::custom("missing decoded buffer"));
+                };
+                let rows = form_text(
+                    f,
+                    idx,
+                    values,
+                    exc.as_deref(),
+                    null_bufs[idx].as_deref(),
+                    n,
+                    self.threads,
+                )?;
+                text_column(filter_vec(rows, mask_ref))
+            } else if let Some(v) = f64_bufs[idx].take() {
                 Column::Float64 {
                     values: filter_vec(v, mask_ref),
                     scale: sl.scale,
@@ -904,5 +930,75 @@ impl<'a> ReadBuilder<'a> {
             .collect();
 
         Ok(Batch::from_parts(out_p_rows, out_c_rows, groups, columns))
+    }
+}
+
+/// Rows `0..n` of text-form column `idx` as text, formatted by the core from the decoded numbers and exception
+/// words (`aura_file_text`); a null row is empty.
+fn form_text(
+    f: &File,
+    idx: usize,
+    values: *const c_void,
+    exc: Option<&[i64]>,
+    nulls: Option<&[u8]>,
+    n: usize,
+    threads: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let ep = exc.map_or(ptr::null(), <[i64]>::as_ptr);
+    let np = nulls.map_or(ptr::null(), <[u8]>::as_ptr);
+    let col = u32::try_from(idx).map_err(|_| Error::from_code(ffi::AURA_ERR_ARGS))?;
+    let nt = threads.min(64) as i32;
+    let total = unsafe {
+        ffi::aura_file_text(
+            f.ptr,
+            col,
+            values,
+            ep,
+            np,
+            n as i64,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            nt,
+        )
+    };
+    let len = usize::try_from(total).map_err(|_| Error::from_code(total as c_int))?;
+    let mut offs: Vec<i64> = try_zeroed_vec(n + 1)?;
+    let mut bytes: Vec<u8> = try_zeroed_vec(len.max(1))?;
+    let wrote = unsafe {
+        ffi::aura_file_text(
+            f.ptr,
+            col,
+            values,
+            ep,
+            np,
+            n as i64,
+            ptr::null_mut(),
+            offs.as_mut_ptr(),
+            bytes.as_mut_ptr(),
+            nt,
+        )
+    };
+    if wrote != total {
+        return Err(Error::from_code(ffi::AURA_ERR_CORRUPT));
+    }
+    Ok(offs
+        .windows(2)
+        .map(|w| bytes[w[0] as usize..w[1] as usize].to_vec())
+        .collect())
+}
+
+/// Text rows as a string column (a binary one when a row is not UTF-8)
+fn text_column(rows: Vec<Vec<u8>>) -> Column {
+    if rows.iter().all(|r| std::str::from_utf8(r).is_ok()) {
+        Column::strings(
+            rows.iter()
+                .map(|r| std::str::from_utf8(r).unwrap_or_default()),
+        )
+    } else {
+        Column::Binary {
+            ids: (0..rows.len() as i32).collect(),
+            dict: rows,
+        }
     }
 }

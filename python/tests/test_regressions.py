@@ -145,9 +145,9 @@ def test_nan_payloads_round_trip_and_unknown_float_widths_are_refused():
 # (integer, UUID and clock text: dictionary text until the core stores such text as numbers, step P-B)
 
 _TEXT_PLANS = {
-    "int": ([str(10**9 + 7 * i) for i in range(64)], "str"),
-    "uuid": ([str(uuid.UUID(int=(i * 2654435761) << 40)) for i in range(64)], "str"),
-    "tmpl": ([f"09:30:{i // 10:02d}.{i % 10:03d}{i:03d}" for i in range(64)], "str"),
+    "int": ([str(10**9 + 7 * i) for i in range(64)], "int64"),
+    "uuid": ([str(uuid.UUID(int=(i * 2654435761) << 40)) for i in range(64)], "bytes16"),
+    "tmpl": ([f"09:30:{i // 10:02d}.{i % 10:03d}{i:03d}" for i in range(64)], "int64"),
 }
 _EMPTYISH = {
     "null strings": pa.array([None, None], pa.string()),

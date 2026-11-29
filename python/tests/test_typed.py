@@ -270,6 +270,13 @@ def cross_binding_table(n: int = 300) -> dict:
         "id": np.array([[(x + k) % 256 for k in range(16)] for x in i.tolist()], np.uint8),
         "dec": pa.array([decimal.Decimal(int(x)).scaleb(-2) for x in (i * 3).tolist()], pa.decimal64(18, 2)),
         "opt": np.ma.MaskedArray(i * 2, mask=(i % 5 == 0)),
+        # text stored as numbers, each with a value that is not of its form in the first block and a later one
+        "itext": np.array(["n/a" if x in (10, 200) else str(x * 7919 - 1_000_000) for x in i.tolist()], dtype=object),
+        "utext": np.array(["?" if x in (10, 200) else
+                           f"{x * 40503:08x}-{x % 65536:04x}-4{x % 4096:03x}-a{x * 7 % 4096:03x}-{x * 2654435761:012x}"
+                           for x in i.tolist()], dtype=object),
+        "ttext": np.array(["09:61" if x in (10, 200) else f"09:{x // 60 % 60:02d}:{x % 60:02d}.{x * 7 % 1000:03d}"
+                           for x in i.tolist()], dtype=object),
     }
 
 

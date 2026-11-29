@@ -76,6 +76,47 @@ fn columns() -> Vec<(&'static str, Column, Option<Vec<u8>>)> {
             Column::Int64(i.iter().map(|x| x * 2).collect()),
             Some(i.iter().map(|x| u8::from(x % 5 == 0)).collect()),
         ),
+        // text stored as numbers, each with a value that is not of its form in the first block and a later one
+        (
+            "itext",
+            Column::strings(i.iter().map(|&x| {
+                if x == 10 || x == 200 {
+                    "n/a".to_string()
+                } else {
+                    (x * 7919 - 1_000_000).to_string()
+                }
+            })),
+            None,
+        ),
+        (
+            "utext",
+            Column::strings(i.iter().map(|&x| {
+                if x == 10 || x == 200 {
+                    "?".to_string()
+                } else {
+                    format!(
+                        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+                        x * 40503,
+                        x % 65536,
+                        x % 4096,
+                        x * 7 % 4096,
+                        x * 2654435761
+                    )
+                }
+            })),
+            None,
+        ),
+        (
+            "ttext",
+            Column::strings(i.iter().map(|&x| {
+                if x == 10 || x == 200 {
+                    "09:61".to_string()
+                } else {
+                    format!("09:{:02}:{:02}.{:03}", x / 60 % 60, x % 60, x * 7 % 1000)
+                }
+            })),
+            None,
+        ),
     ]
 }
 
@@ -190,4 +231,39 @@ fn sha256_of_abc() {
         sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+/// Text stored as numbers reads back as the same strings, the values that are not of the form included, and a
+/// time-range read keeps the right rows of them.
+#[test]
+fn text_forms_read_back_exactly() {
+    let text = |c: &Column| -> Vec<String> {
+        match c {
+            Column::Str { ids, dict } => ids.iter().map(|&k| dict[k as usize].clone()).collect(),
+            _ => panic!("not a string column"),
+        }
+    };
+    let all = aura::write_to_vec(&batch(columns())).unwrap();
+    let f = aura::File::from_bytes(all).unwrap();
+    let got = f.query().finish().unwrap();
+    for (name, col, _) in columns() {
+        if !name.ends_with("text") {
+            continue;
+        }
+        assert_eq!(text(got.column(name).unwrap()), text(&col), "column {name}");
+    }
+    let some = f
+        .query()
+        .range(1_700_000_000_000 + 9 * 250..=1_700_000_000_000 + 201 * 250)
+        .finish()
+        .unwrap();
+    for (name, col, _) in columns() {
+        if name.ends_with("text") {
+            assert_eq!(
+                text(some.column(name).unwrap()),
+                text(&col)[9..=201].to_vec(),
+                "column {name}"
+            );
+        }
+    }
 }

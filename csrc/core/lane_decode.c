@@ -12,7 +12,7 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
 static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
     uint8_t ltag = br_u8(r);
     if (r->err) return -1;
-    if (ltag == L_EMPTY) return (n == 0 && r->p == r->end) ? 0 : -1;
+    if (ltag == L_EMPTY) return n == 0 ? 0 : -1; /* the caller checks what follows (an exception section) */
     if (ltag != L_BYTES16 || n == 0) return -1;
     uint8_t mode = br_u8(r);
     if (r->err) return -1;
