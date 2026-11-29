@@ -93,14 +93,26 @@ static inline void put_template(uint8_t *o, const AuraColumn *c, int64_t x) {
     }
 }
 
+/* hex[c][b]: the two hex digits of byte b, lower (c = 0) or upper case (c = 1), in memory order */
+static uint16_t HEX2[2][256];
+static pthread_once_t hex2_once = PTHREAD_ONCE_INIT;
+static void hex2_init(void) {
+    for (int c = 0; c < 2; c++)
+        for (int b = 0; b < 256; b++) {
+            const char *d = c ? "0123456789ABCDEF" : "0123456789abcdef";
+            uint8_t two[2] = {(uint8_t)d[b >> 4], (uint8_t)d[b & 15]};
+            memcpy(&HEX2[c][b], two, 2);
+        }
+}
+
 static inline void put_uuid(uint8_t *o, const uint8_t *b, uint8_t spelling) {
-    const char *hx = (spelling == AURA_UUID_UPPER || spelling == AURA_UUID_HEX_UPPER) ? "0123456789ABCDEF"
-                                                                                      : "0123456789abcdef";
-    int dashed = spelling <= AURA_UUID_UPPER;
-    for (int k = 0; k < 16; k++) {
-        if (dashed && (k == 4 || k == 6 || k == 8 || k == 10)) *o++ = '-';
-        *o++ = (uint8_t)hx[b[k] >> 4];
-        *o++ = (uint8_t)hx[b[k] & 15];
+    const uint16_t *hx = HEX2[spelling & 1];
+    if (spelling <= AURA_UUID_UPPER) { /* 8-4-4-4-12 */
+        static const uint8_t at[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+        for (int k = 0; k < 16; k++) memcpy(o + at[k], &hx[b[k]], 2);
+        o[8] = o[13] = o[18] = o[23] = '-';
+    } else {
+        for (int k = 0; k < 16; k++) memcpy(o + 2 * k, &hx[b[k]], 2);
     }
 }
 
@@ -110,6 +122,19 @@ static int64_t text_chunk_bytes(const TextJob *J, int64_t r0, int64_t r1, int *b
     if (J->form == AURA_TEXT_INT && !J->exc) {
         for (int64_t i = r0; i < r1; i++) pos += (J->nulls && J->nulls[i]) ? 0 : dec_len_i64(J->v[i]);
         return pos;
+    }
+    if (J->form == AURA_TEXT_TEMPLATE || J->form == AURA_TEXT_UUID) {
+        /* fixed width: count the rows of the form, then add the exception rows' entries */
+        int64_t w = text_form_len(J, 0), rows = 0;
+        for (int64_t i = r0; i < r1; i++) {
+            if (J->nulls && J->nulls[i]) continue;
+            int64_t e = J->exc ? J->exc[i] : 0;
+            if (!e) { rows++; continue; }
+            uint64_t k = (uint64_t)e - 1;
+            if (k >= lim) { *bad = 1; return 0; }
+            pos += J->dict_offs[k + 1] - J->dict_offs[k];
+        }
+        return pos + rows * w;
     }
     for (int64_t i = r0; i < r1; i++) {
         if (J->nulls && J->nulls[i]) continue;
@@ -249,6 +274,7 @@ int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *value
     if (!col_has_dict(sl)) return AURA_ERR_ARGS;
     TextJob J = {.form = sl->text_form, .col = sl, .exc = sl->text_form ? exc : NULL, .nulls = nulls, .n = n,
                  .offs32 = offs32, .offs64 = offs64, .out = out};
+    if (sl->text_form == AURA_TEXT_UUID) pthread_once(&hex2_once, hex2_init);
     if (sl->text_form == AURA_TEXT_UUID) J.b16 = (const uint8_t *)values;
     else if (sl->text_form) J.v = (const int64_t *)values;
     else J.ids = (const int32_t *)values;
