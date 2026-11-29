@@ -105,6 +105,7 @@ typedef struct {
     int64_t         ncold;
     int             hot;       /* H, or -1 */
     int             nsp, ncopy, K;
+    int             nsym;      /* S_tot: entries of t */
 } CdeRun;
 
 static const uint16_t g_zero_csym[IL_W] = {0};
@@ -314,28 +315,49 @@ static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, 
 #endif
 
 #if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
-/* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
-   (or 8) items whose symbols are all among the first dictionary entries is looked up in registers (VPSHUFB
-   over 16 entries that fit int16, else VPERMD over 8 that fit int32); any other group is resolved as a batch
-   by cde_group. Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
-static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
-                                             int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
-                                             const int64_t *dict) {
-    int lim = R->K < 16 ? R->K : 16;
-    if (R->hot >= 0 && R->hot < lim) lim = R->hot;
-    if (lim <= 0) return 0;
-    int fits16 = 1, lim8 = lim < 8 ? lim : 8, fits32 = 1;
-    for (int j = 0; j < lim; j++) {
-        if (dict[j] < -32768 || dict[j] > 32767) fits16 = 0;
-        if (j < lim8 && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) fits32 = 0;
+/* The constant symbols among 0..15 of a lane, for the register lookups of the AVX2 kernels: table entries with
+   no escape bits (dictionary entries, special codes, escape classes of bit length 0 to 2), other than the hot
+   symbol and the copies. v: their values, sp: their special codes, ok: 0xFF where the kernel looks a symbol up.
+   Width 16 (VPSHUFB over int16 values) takes every constant that fits int16; width 8 (VPERMD over int32 values,
+   symbols 0..7) is used instead when one of the symbols 0..7 fits int32 and not int16. Returns the width, or 0
+   when no symbol qualifies. */
+static int cde_consts(const CdeRun *R, int64_t v[16], uint8_t sp[16], uint8_t ok[16]) {
+    uint8_t is_c[16] = {0};
+    int wide8 = 0, any = 0;
+    for (int s = 0; s < 16 && s < R->nsym; s++) {
+        const CdeSym *e = &R->t[s];
+        if (s == R->hot || e->nb || (s >= R->nsp && s < R->nsp + R->ncopy)) continue;
+        v[s] = (int64_t)(e->base * e->mul);
+        sp[s] = e->spc;
+        is_c[s] = 1;
+        if ((v[s] < -32768 || v[s] > 32767) && s < 8 && v[s] >= INT32_MIN && v[s] <= INT32_MAX) wide8 = 1;
     }
+    for (int s = 0; s < 16; s++) {
+        int fits = wide8 ? (s < 8 && v[s] >= INT32_MIN && v[s] <= INT32_MAX) : (v[s] >= -32768 && v[s] <= 32767);
+        ok[s] = (is_c[s] && fits) ? 0xFF : 0;
+        any |= ok[s];
+    }
+    return any ? (wide8 ? 8 : 16) : 0;
+}
+
+/* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
+   (or 8) items whose symbols are all constant symbols of cde_consts is looked up in registers (VPSHUFB over
+   16 int16 values, else VPERMD over 8 int32 values); any other group is resolved as a batch by cde_group.
+   Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
+static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                             int64_t *restrict vals, int64_t n) {
+    int64_t v[16] = {0};
+    uint8_t sp16[16] = {0}, ok16[16] = {0};
+    const int width = cde_consts(R, v, sp16, ok16);
+    if (!width) return 0;
     int64_t i = 0;
     CdeCur c = *cur;
-    (void)spec; /* no special codes in a plain lane */
-    if (fits16) {
+    const __m128i okv8 = _mm_loadu_si128((const __m128i *)ok16);
+    const __m256i okv  = _mm256_broadcastsi128_si256(okv8);
+    if (width == 16) {
         uint8_t dlo[16] = {0}, dhi[16] = {0};
-        for (int j = 0; j < lim; j++) {
-            uint16_t dv = (uint16_t)(int16_t)dict[j];
+        for (int j = 0; j < 16; j++) {
+            uint16_t dv = (uint16_t)(int16_t)v[j];
             dlo[j] = (uint8_t)dv;
             dhi[j] = (uint8_t)(dv >> 8);
         }
@@ -343,12 +365,15 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
         const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dhi));
         const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
         const __m256i m_even = _mm256_set1_epi16(0x0080);
-        const __m256i max_d  = _mm256_set1_epi16((short)(lim - 1));
+        const __m256i v15    = _mm256_set1_epi16(15);
         for (; i + 16 <= n; i += 16) {
             if (c.ci > R->ncold) { *cur = c; return -1; }
-            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
-            if (__builtin_expect(_mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, max_d)) == 0, 1)) {
-                __m256i ilo = _mm256_or_si256(sv, m_odd);
+            __m256i sv  = _mm256_loadu_si256((const __m256i *)(sym + i));
+            __m256i inw = _mm256_cmpeq_epi16(_mm256_min_epu16(sv, v15), sv);
+            __m256i ilo = _mm256_or_si256(sv, m_odd);         /* low byte: symbol, high byte: zero result */
+            __m256i okb = _mm256_shuffle_epi8(okv, ilo);
+            __m256i ok  = _mm256_and_si256(inw, _mm256_or_si256(okb, _mm256_slli_epi16(okb, 8)));
+            if (__builtin_expect(_mm256_movemask_epi8(ok) == -1, 1)) {
                 __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
                 __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
                 __m128i lo8 = _mm256_castsi256_si128(d16);
@@ -361,15 +386,19 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
                 cde_group_plain(R, &c, sym, vals, i, 16);
             }
         }
-    } else if (fits32) {
+    } else {
         int32_t d32[8] = {0};
-        for (int j = 0; j < lim8; j++) d32[j] = (int32_t)dict[j];
+        for (int j = 0; j < 8; j++) d32[j] = (int32_t)v[j];
         const __m256i lut32  = _mm256_loadu_si256((const __m256i *)d32);
-        const __m128i max_d8 = _mm_set1_epi16((short)(lim8 - 1));
+        const __m128i v7     = _mm_set1_epi16(7);
+        const __m128i m_odd8 = _mm_set1_epi16((short)0x8000);
         for (; i + 8 <= n; i += 8) {
             if (c.ci > R->ncold) { *cur = c; return -1; }
             __m128i sv8 = _mm_loadu_si128((const __m128i *)(sym + i));
-            if (__builtin_expect(_mm_movemask_epi8(_mm_cmpgt_epi16(sv8, max_d8)) == 0, 1)) {
+            __m128i inw = _mm_cmpeq_epi16(_mm_min_epu16(sv8, v7), sv8);
+            __m128i okb = _mm_shuffle_epi8(okv8, _mm_or_si128(sv8, m_odd8));
+            __m128i ok  = _mm_and_si128(inw, _mm_or_si128(okb, _mm_slli_epi16(okb, 8)));
+            if (__builtin_expect(_mm_movemask_epi8(ok) == 0xFFFF, 1)) {
                 __m256i d32v = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(sv8));
                 _mm256_storeu_si256((__m256i *)(vals + i + 0), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32v)));
                 _mm256_storeu_si256((__m256i *)(vals + i + 4), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32v, 1)));
@@ -385,35 +414,23 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
 
 #if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* AVX2 reconstruction of a prefix of the items of a lane with special or copy symbols, 16 at a time.
-   Symbols 0..15 that are special codes or dictionary entries are looked up in registers: values with
-   VPSHUFB when those entries fit int16 (else symbols 0..7 with VPERMD when they fit int32), spec codes with
-   VPSHUFB. A group with any other item (an escape, a rarer entry, a cold symbol, a copy) is resolved as a
+   A group whose symbols are all constant symbols of cde_consts is looked up in registers: values with VPSHUFB
+   (int16) or VPERMD (int32, symbols 0..7), spec codes with VPSHUFB. A group with any other item (an escape, a rarer entry, a cold symbol, a copy) is resolved as a
    batch by cde_group; in a lane without a hot symbol or copies its special codes still come from the register
    lookup (a special code is a symbol below nsp <= 3) and cde_group computes only the values. Returns the items
    done (the rest is left to the portable loop), or -1 for a corrupt item. */
 static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
-                                       int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
-                                       const int64_t *dict) {
-    const int nsp = R->nsp, S_pre = R->nsp + R->ncopy, K = R->K, hot = R->hot;
+                                       int64_t *restrict vals, uint8_t *restrict spec, int64_t n) {
+    int64_t v[16] = {0};
     int16_t v16[16] = {0};
     int32_t v32[8] = {0};
     uint8_t sp16[16] = {0}, ok16[16] = {0};
-    int fit16 = 1, fit32 = 1, any = 0;
+    const int width = cde_consts(R, v, sp16, ok16);
+    if (!width) return 0;
     for (int s = 0; s < 16; s++) {
-        if (s == hot) continue;
-        if (s < nsp) {
-            ok16[s] = 0xFF; sp16[s] = (uint8_t)(s + 1); any = 1;
-        } else if (s >= S_pre && s < S_pre + K) {
-            int64_t d = dict[s - S_pre];
-            ok16[s] = 0xFF; any = 1;
-            if (d < -32768 || d > 32767) fit16 = 0;
-            if (s < 8 && (d < INT32_MIN || d > INT32_MAX)) fit32 = 0;
-            v16[s] = (int16_t)d;
-            if (s < 8) v32[s] = (int32_t)d;
-        }
+        v16[s] = (int16_t)v[s];
+        if (s < 8) v32[s] = (int32_t)v[s];
     }
-    if (!any || (!fit16 && !fit32)) return 0;
-    const int width = fit16 ? 16 : 8;
     const __m256i okv    = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)ok16));
     const __m256i spv    = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)sp16));
     const __m256i v16lut = _mm256_loadu_si256((const __m256i *)v16);
@@ -425,7 +442,7 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cu
     const __m256i lut32  = _mm256_loadu_si256((const __m256i *)v32);
     const __m256i vmax   = _mm256_set1_epi16((short)(width - 1));
     const __m256i m_odd  = _mm256_set1_epi16((short)0x8000), m_even = _mm256_set1_epi16(0x0080);
-    const int simple = hot < 0 && R->ncopy == 0;
+    const int simple = R->hot < 0 && R->ncopy == 0;
     int64_t i = 0;
     CdeCur c = *cur;
     for (; i + 16 <= n; i += 16) {
@@ -606,9 +623,9 @@ static int64_t cde_resolve_vec(const CdeRun *R, CdeCur *cur, const uint16_t *res
     (void)v;
 #if defined(AURA_X86)
     if (v >= ISA_AVX2) {
-        if (prefix) return cde_resolve_avx2_prefix(R, cur, sym, vals, spec, n, dict);
+        if (prefix) return cde_resolve_avx2_prefix(R, cur, sym, vals, spec, n);
         if (v == ISA_AVX512 && n >= 32) return cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
-        return cde_resolve_avx2(R, cur, sym, vals, spec, n, dict);
+        return cde_resolve_avx2(R, cur, sym, vals, n);
     }
 #elif defined(AURA_ARM64)
     if (v == ISA_NEON)
@@ -923,7 +940,8 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
         .hot      = hot,
         .nsp      = nsp,
         .ncopy    = C_nsym,
-        .K        = (int)K
+        .K        = (int)K,
+        .nsym     = S_tot
     };
     CdeCur cur = {0, 0, 0};
     /* Without specials a caller's spec buffer was cleared above and every item leaves it 0 */
