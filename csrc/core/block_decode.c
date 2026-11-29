@@ -397,6 +397,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     for (int sc = 0; sc < n_state_cols; sc++)
         if (mask_has(exec_mask, (uint32_t)state_columns[sc])) last_needed_state = state_columns[sc];
 
+    int depth8_built = 0; /* ctx_buf holds the block's DEPTH8 contexts */
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
@@ -454,7 +455,14 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
 
         int nctx = 1;
-        build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
+        /* the level contexts (DEPTH8) depend only on the counts and the snapshot flags: built once per block when
+           several level lanes use them (the level numbers and the sizes of a book) */
+        const int depth8 = sl->axis == 1 && sl->ctx_mode == AURA_CTX_DEPTH8 && s->num_groups > 0;
+        if (depth8 && depth8_built) nctx = ctx_count_for_mode(AURA_CTX_DEPTH8);
+        else {
+            build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
+            depth8_built = depth8 ? nctx > 1 : (nctx > 1 ? 0 : depth8_built); /* no context: ctx_buf untouched */
+        }
 
         if (!col_i64[i] && !(want_this && sl->phys_kind == AURA_KIND_BOOL && !column_needed_later[i] &&
                              sl->pred_op == AURA_OP_FLIP && !(sl->column_flags & (AURA_COL_OMIT_WHEN_ZERO | AURA_COL_EXCEPTIONS)))) {
