@@ -227,6 +227,13 @@ class AuraColOutC(Structure):
     ]
 
 
+class AuraReplayBlockC(Structure):
+    _fields_ = [("row0", c_int64), ("rows", c_int64), ("group0", c_int64), ("groups", c_int64),
+                ("index_width", c_int32), ("size_width", c_int32), ("bid_levels", c_int64), ("levels", c_int64),
+                ("index", c_void_p), ("size", c_void_p), ("price", c_void_p), ("start", c_void_p),
+                ("clears", c_int64), ("clear_group", c_void_p), ("clear_index", c_void_p)]
+
+
 class AuraBlockBufC(Structure):
     _fields_ = [
         ("parent_rows", c_int64),
@@ -460,6 +467,19 @@ def load_lib() -> ctypes.CDLL:
             POINTER(POINTER(c_void_p)), POINTER(POINTER(POINTER(c_uint8))), c_int32, c_int,
         ]
         lib.aura_file_read_wide.restype = c_int
+
+    lib.aura_file_read_replay.argtypes = [c_void_p, c_int64, c_int64, c_int32, c_int, POINTER(c_void_p)]
+    lib.aura_file_read_replay.restype = c_int
+    lib.aura_replay_num_blocks.argtypes = lib.aura_replay_groups.argtypes = [c_void_p]
+    lib.aura_replay_num_blocks.restype = lib.aura_replay_groups.restype = c_int64
+    lib.aura_replay_block.argtypes = [c_void_p, c_int64]
+    lib.aura_replay_block.restype = POINTER(AuraReplayBlockC)
+    lib.aura_replay_group_rows.argtypes = [c_void_p]
+    lib.aura_replay_group_rows.restype = c_void_p
+    lib.aura_replay_group_column.argtypes = [c_void_p, c_uint32, c_void_p]
+    lib.aura_replay_group_column.restype = c_void_p
+    lib.aura_replay_free.argtypes = [c_void_p]
+    lib.aura_replay_free.restype = None
 
     lib.aura_block_buf_create.argtypes = [POINTER(AuraSchemaC), POINTER(AuraMaskC)]
     lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)

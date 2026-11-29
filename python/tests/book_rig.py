@@ -291,12 +291,115 @@ def check_float_view(case: G.Case, f: CoreFile) -> None:
             f"seed {case.seed}: float depth view {n} is not ticks / 10**{sc}"
 
 
+def _replay_api(lib: Any) -> None:
+    """argtypes of the stepping helper (the binding does not wrap it; the rig drives it through the C API)"""
+    if getattr(lib, "_rig_replay", False):
+        return
+    lib.aura_replay_book_open.argtypes = [c_void_p, POINTER(c_void_p)]
+    lib.aura_replay_book_rows.argtypes = [c_void_p, c_int64, c_void_p, c_void_p, c_void_p, c_void_p]
+    lib.aura_replay_book_rows.restype = c_int64
+    lib.aura_replay_book_close.argtypes = [c_void_p]
+    lib.aura_replay_book_close.restype = None
+    lib._rig_replay = True
+
+
+def helper_rows(f: CoreFile, step: int) -> list[tuple[np.ndarray, ...]]:
+    """The core's apply (aura_replay_book_rows, `step` rows per call): per block, the best bid and ask index and size
+    after every row"""
+    lib = f.lib
+    _replay_api(lib)
+    rp, bk, out = c_void_p(), c_void_p(), []
+    assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, byref(rp)) == 0, "aura_file_read_replay failed"
+    try:
+        assert lib.aura_replay_book_open(rp, byref(bk)) == 0
+        for b in range(lib.aura_replay_num_blocks(rp)):
+            o = lib.aura_replay_block(rp, b).contents
+            st = np.uint32 if o.size_width == 32 else np.int64
+            res = (np.zeros(o.rows, np.uint32), np.zeros(o.rows, np.uint32), np.zeros(o.rows, st), np.zeros(o.rows, st))
+            got = 0
+            while got < o.rows:
+                k = lib.aura_replay_book_rows(bk, min(step, o.rows - got),
+                                              *(a[got:].ctypes.data_as(c_void_p) for a in res))
+                assert k > 0, f"block {b}: aura_replay_book_rows returned {k} at row {got} of {o.rows}"
+                got += k
+            out.append(res)
+    finally:
+        if bk:
+            lib.aura_replay_book_close(bk)
+        lib.aura_replay_free(rp)
+    return out
+
+
+def loop_replay(rep: dict[str, Any]) -> tuple[list, list]:
+    """An independent replay of the arrays (heaps, no batches): the best (index, size) of each side after every
+    row, per block, and the whole book after every group as ([(price, size)] bids, asks), best first."""
+    import heapq
+    rows, books, gr = [], [], rep["group_rows"]
+    for o in rep["blocks"]:
+        nb, nt, px = int(o["bid_levels"]), len(o["start"]), o["price"]
+        bk, heaps = [int(v) for v in o["start"]], ([], [])
+        for i, v in enumerate(bk):
+            if v > 0:
+                heapq.heappush(heaps[i >= nb], i)
+        def best(s: int) -> int:
+            h = heaps[s]
+            while h and bk[h[0]] <= 0:
+                heapq.heappop(h)
+            return h[0] if h else (nb if s == 0 else nt)
+        idx, sz, out, r, ci = o["index"].tolist(), o["size"].tolist(), [], 0, 0
+        cg, cx = o["clear_group"].tolist(), o["clear_index"].tolist()
+        for g in range(int(o["group0"]), int(o["group0"]) + len(o["groups_rows"])):
+            for _ in range(int(gr[g])):
+                n, bk[idx[r]] = idx[r], sz[r]
+                if sz[r] > 0:
+                    heapq.heappush(heaps[n >= nb], n)
+                b0, b1 = best(0), best(1)
+                out.append((b0, b1, bk[b0] if b0 < nb else 0, bk[b1] if b1 < nt else 0))
+                r += 1
+            while ci < len(cg) and cg[ci] == g - int(o["group0"]):
+                bk[cx[ci]], ci = 0, ci + 1
+            books.append(tuple([(int(px[i]), bk[i]) for i in sorted(i for i in set(h) if bk[i] > 0)]
+                               for h in heaps))
+        rows.append(out)
+    return rows, books
+
+
+def check_replay(case: G.Case, path: Path, f: CoreFile, messages: list | None = None) -> None:
+    """The replay arrays (aura.read(replay=True)) replayed by the core's helper and by an independent loop: the
+    same best bid and ask after every row, and the loop's book after every message equals the naive book"""
+    msgs = case.messages if messages is None else messages
+    rep = aura.read(path, replay=True)
+    for b, o in enumerate(rep["blocks"]):
+        o["groups_rows"] = rep["group_rows"][int(o["group0"]):int(o["group0"]) + f.block_rows[b][1]]
+    rows, books = loop_replay(rep)
+    for step in (1, 37, 1 << 20):
+        core = helper_rows(f, step)
+        for b, (got, want) in enumerate(zip(core, rows)):
+            w = np.array(want, dtype=np.int64).reshape(-1, 4)
+            for j, name in enumerate(("bid index", "ask index", "bid size", "ask size")):
+                bad = np.nonzero(got[j].astype(np.int64) != w[:, j])[0]
+                assert not bad.size, (f"seed {case.seed} block {b} row {bad[0]} (step {step}): helper {name} "
+                                      f"{got[j][bad[0]]} vs loop {w[bad[0], j]}")
+    fp, fq = 10 ** (case.scale_px - f.px_scale), 10 ** (case.scale_q - f.q_scale)
+    nb_ = N.NaiveBook()
+    naive = []
+    for clear, events in msgs:
+        nb_.apply_message(clear, events)
+        naive.append(nb_.levels())
+    assert len(books) == len(naive), f"seed {case.seed}: {len(books)} groups vs {len(naive)} messages"
+    for m, ((bids, asks), (nbids, nasks)) in enumerate(zip(books, naive)):
+        got = ([(p * fp, q * fq) for p, q in bids], [(p * fp, q * fq) for p, q in asks])
+        want = ([x for x in nbids if x[1] > 0], [x for x in nasks if x[1] > 0])
+        assert got == want, f"seed {case.seed} message {m}: replay arrays {got[0][:3]}|{got[1][:3]} vs naive {want[0][:3]}|{want[1][:3]}"
+
+
 def run_case(case: G.Case, d: Path, *, window: bool = True) -> dict[str, Any]:
     path = d / f"book_{case.seed}.aura"
     write_case(case, path)
     check_rows(case, path)
     with CoreFile(path) as f:
         check_depth(case, path, f)
+        check_replay(case, path, f)
         literal = check_blocks(case, f)
         if window:
             check_window(case, path, f, np.random.default_rng(abs(case.seed)))
