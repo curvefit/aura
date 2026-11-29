@@ -1,9 +1,10 @@
 /* simd.c: SIMD kernels of the reader's output: prefix sums and prefix XOR, bitmap packing, null bitmaps, and
    the int64 / float64 output strips (bias-magic conversion, streaming stores).
    May call: util, isa.
-   docs/SPEC.md: 11.1. Included by the unity file csrc/aura.c. */
+   docs/SPEC.md: 11.1.
+   Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* simd_prefix_sum_i64 for n >= 2 (x[0] = seed already) */
 static AURA_TGT_AVX2 void prefix_sum_avx2(int64_t *restrict x, int64_t n, int64_t seed, int is_const_step) {
     if (is_const_step) {
@@ -93,7 +94,7 @@ static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, in
     for (int64_t i = 1; i < n; i++) { acc = wadd(acc, is_const_step ? cst : x[i]); x[i] = acc; }
 }
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 static AURA_TGT_AVX2 void prefix_xor_avx2(const int64_t *restrict flips, uint8_t *restrict out, int64_t n, uint8_t seed) {
     const __m128i ones = _mm_set1_epi8(-1);
     const __m128i bit_lut = _mm_set_epi8(
@@ -161,7 +162,7 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
     for (int64_t i = 1; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
 }
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* 16 flips at a time: their running XOR as 16 bitmap bits (carry: the last bit so far); the flips done */
 static AURA_TGT_AVX2 int64_t prefix_xor_bitmap_avx2(const int64_t *restrict flips, uint8_t *restrict dst_bits,
                                                     int64_t n, uint32_t *carry_io) {
@@ -271,7 +272,7 @@ static inline void emit_nulls_col(const uint8_t *col_null, int64_t n, const Aura
     }
 }
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* int64 copy with streaming stores (the output is too large to stay in cache) */
 static AURA_TGT_AVX2 void stream_i64_avx2(const int64_t *restrict src, int64_t n, int64_t *restrict dst) {
     int64_t i = 0;
@@ -282,7 +283,7 @@ static AURA_TGT_AVX2 void stream_i64_avx2(const int64_t *restrict src, int64_t n
 }
 #endif
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* Orders earlier streaming stores before later stores */
 static inline void nt_fence(void) { _mm_sfence(); }
 #endif
@@ -300,7 +301,7 @@ static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *rest
     memcpy(dst, src, sizeof(int64_t) * (size_t)n);
 }
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
                                                double *restrict dst, int use_nt, int do_fence) {
     double p10 = P10D[scale <= 18 ? scale : 0];

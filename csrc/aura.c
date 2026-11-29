@@ -30,11 +30,12 @@
 #include "core/container.c"
 #include "core/reader.c"
 
-/* The decode path once more, compiled for AVX2: ordinary loops in it then use AVX2 instead of baseline x86-64
-   (SSE2), as a -mavx2 build would, while the rest of the library and AURA_ISA=scalar keep the baseline code.
-   decode_names.h renames the functions of this pass (name_avx2_pass); decode_block_isa picks the pass at run time.
-   The target is AURA_TGT_AVX2_PASS (internal.h): no FMA, so nothing rounds differently from the baseline pass. AArch64 has one pass (NEON is
-   part of the base architecture). */
+/* The decode path once more, compiled for AVX2: the decode side of the predictors, the output strips, the lanes,
+   the book replay and the blocks. Ordinary loops in them then use AVX2 instead of baseline x86-64 (SSE2), as a
+   -mavx2 build would, while the rest of the library and AURA_ISA=scalar keep the baseline code. decode_names.h
+   renames the functions of this pass (name_avx2_pass); decode_block_isa picks the pass at run time. The target is
+   AURA_TGT_AVX2_PASS (internal.h): no FMA, so nothing rounds differently from the baseline pass. AArch64 has one
+   pass (NEON is part of the base architecture). */
 #if defined(AURA_X86)
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx2,bmi,bmi2,popcnt"))), apply_to = function)
@@ -44,6 +45,8 @@
 #endif
 #define AURA_VARIANT avx2
 #include "core/decode_names.h"
+#include "core/predictors.c"
+#include "core/simd.c"
 #include "core/lane_decode.c"
 #include "core/book_replay.c"
 #include "core/block_decode.c"

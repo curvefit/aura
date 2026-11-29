@@ -2,7 +2,8 @@
    shift, per-key state (KEY_STEP, KEY_STATE), float expressions, context counts, and the block context builder
    (build_column_ctx).
    May call: util, schema.
-   docs/SPEC.md: 4.4, 5.1-5.3. Included by the unity file csrc/aura.c. */
+   docs/SPEC.md: 4.4, 5.1-5.3.
+   Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass (decode side). */
 
 /* Null handling for nullable columns (BYTES16 carries its own null lane; LADDER/STATE reject NULLABLE):
    - Both sides forward-fill the value under a null (0 before the first valid row of a block), so a
@@ -74,6 +75,7 @@ static inline int64_t scale10(int64_t v, int k) {
     return v >= 0 ? (int64_t)u64_div_p10((uint64_t)v + h, -k) : (int64_t)(0ULL - u64_div_p10(uabs64(v) + h, -k));
 }
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 /* The prediction of row t of a reference predictor (CLAMP_LO stores prediction - x, the others x - prediction) */
 static inline int64_t ref_pred(uint8_t op, int k, int shift0, const int64_t *va, const int64_t *vb, int64_t t) {
     switch (op) {
@@ -84,23 +86,31 @@ static inline int64_t ref_pred(uint8_t op, int k, int shift0, const int64_t *va,
     default:                return eval_product_pred(va[t], vb[t], shift0 - k);
     }
 }
+#endif
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline int dec_digits(uint64_t u) {
     int d = 1;
     while (d < 20 && u >= P10U[d]) d++;
     return d;
 }
+#endif
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 /* What a reference predictor predicts on row t, and the prediction with shift k: the value itself, or for
    DELTA_DIFF the step of the value from the step of the reference */
 static inline int64_t shift_target(uint8_t op, const int64_t *x, int64_t t) {
     return op == AURA_OP_DELTA_DIFF ? wdiff(x[t], x[t - 1]) : x[t];
 }
+#endif
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline int64_t shift_pred(uint8_t op, int k, int shift0, const int64_t *va, const int64_t *vb, int64_t t) {
     if (op == AURA_OP_DELTA_DIFF) return wdiff(scale10(va[t], k), scale10(va[t - 1], k));
     return ref_pred(op, k, shift0, va, vb, t);
 }
+#endif
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 /* Writer: the shift for this block, by the summed bit length of the residuals on up to 1024 rows. The
    candidates are 0 and the typical digit-count gap between value and prediction, +-1. */
 static int choose_ref_shift(uint8_t op, int shift0, const int64_t *x, const int64_t *va, const int64_t *vb, int64_t n) {
@@ -144,7 +154,9 @@ static int choose_ref_shift(uint8_t op, int shift0, const int64_t *x, const int6
     }
     return best;
 }
+#endif
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 /* Quick 8-row check that a sticky reference shift k from Block 0 still matches this block's units */
 static int check_ref_shift(uint8_t op, int shift0, int k, const int64_t *x, const int64_t *va,
                            const int64_t *vb, int64_t n) {
@@ -166,12 +178,15 @@ static int check_ref_shift(uint8_t op, int shift0, int k, const int64_t *x, cons
     }
     return 0;
 }
+#endif
 
 /* ---- Per-key state (KEY_STEP, KEY_STATE; docs/SPEC.md 5.1) ----------------------------------------------
    Interleaved series (many symbols in one table) are predicted from the same key's last row, not from the
    previous row of the table. The table lives for one block, so blocks still decode on their own. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct { int64_t key, curr, prev; uint8_t used; } KeyEnt;
 typedef struct { KeyEnt *t; uint64_t cap, n; } KeyHT;
+#endif
 
 static void kht_free(KeyHT *h) { free(h->t); h->t = NULL; h->cap = h->n = 0; }
 
@@ -218,6 +233,7 @@ static KeyEnt *key_direct(const int64_t *key, int64_t n, int64_t *base) {
     return (KeyEnt *)calloc((size_t)span, sizeof(KeyEnt));
 }
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *x, int64_t t, int64_t *r,
                                uint8_t *spc) {
     if (fresh) e->curr = t ? x[t - 1] : 0;
@@ -232,6 +248,7 @@ static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *
     else if (e->prev != 0 && v == e->prev) { spc[t] = 2; r[t] = 0; e->prev = e->curr; e->curr = v; } /* undo */
     else { spc[t] = 0; r[t] = wdiff(v, e->curr); e->prev = e->curr; e->curr = v; }  /* delta */
 }
+#endif
 
 static inline void key_rebuild_row(uint8_t op, KeyEnt *e, int fresh, int64_t *x, int64_t t, const int64_t *r,
                                    const uint8_t *spc) {
@@ -254,6 +271,7 @@ static inline void key_rebuild_row(uint8_t op, KeyEnt *e, int fresh, int64_t *x,
     e->curr = v;
 }
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 /* Writer side of KEY_STEP / KEY_STATE over rows [0, n): residuals in r, special codes in spc (KEY_STATE).
    A key met for the first time in the block starts from the previous row's value (0 on row 0). */
 static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64_t n, int64_t *r, uint8_t *spc) {
@@ -279,6 +297,7 @@ static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64
     kht_free(&h);
     return 0;
 }
+#endif
 
 /* Reader side: rebuild x[0, n) from residuals r and special codes spc */
 static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, const int64_t *r, const uint8_t *spc) {
@@ -309,10 +328,12 @@ static inline uint64_t unord64(uint64_t o) { return (o >> 63) ? (o ^ (1ULL << 63
 static inline uint32_t ord32(uint32_t u) { return (u >> 31) ? ~u : (u ^ 0x80000000u); }
 static inline uint32_t unord32(uint32_t o) { return (o >> 31) ? (o ^ 0x80000000u) : ~o; }
 
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline int fexpr_target_ok(const AuraColumn *sl) {
     return (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) ||
            (sl->phys_kind == AURA_KIND_INT64 && (sl->column_flags & AURA_COL_F32));
 }
+#endif
 
 /* A column's stored value as a number: raw double bits, float32 bits, or ticks / 10^scale */
 static inline double fexpr_value(const AuraColumn *sl, int64_t v) {
@@ -355,9 +376,11 @@ static inline int64_t fexpr_pred_ord(const AuraColumn *tsl, double p) {
     memcpy(&u, &p, 8);
     return (int64_t)ord64(u);
 }
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline int64_t fexpr_ord(const AuraColumn *tsl, int64_t x) {
     return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)ord32((uint32_t)x) : (int64_t)ord64((uint64_t)x);
 }
+#endif
 static inline int64_t fexpr_unord(const AuraColumn *tsl, int64_t o) {
     return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)unord32((uint32_t)o) : (int64_t)unord64((uint64_t)o);
 }

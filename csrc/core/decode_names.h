@@ -1,10 +1,45 @@
-/* decode_names.h: the functions of the decode modules (lane_decode.c, book_replay.c, block_decode.c) that csrc/aura.c
-   compiles a second time for a SIMD variant. Each name maps to name_<variant>_pass (AURA_VARIANT, e.g. avx2), so the
-   second pass defines its own copies, and the calls inside it reach them. A function added to one of those modules
-   must be listed here (else the second pass fails to compile: a redefinition); hand-written kernels and the types
-   are inside #ifndef AURA_VARIANT and exist once. */
+/* decode_names.h: the functions of the decode modules (predictors.c, simd.c, lane_decode.c, book_replay.c,
+   block_decode.c) that csrc/aura.c compiles a second time for a SIMD variant. Each name maps to
+   name_<variant>_pass (AURA_VARIANT, e.g. avx2), so the second pass defines its own copies and the calls inside it
+   reach them. A function added to one of those modules must be listed here, or be inside #ifndef AURA_VARIANT
+   (else the second pass fails to compile: a redefinition). Types, data, hand-written kernels and the encoder-only
+   functions of predictors.c are inside #ifndef AURA_VARIANT and exist once. */
 #define AURA_VNAME_(n, v) n##_##v##_pass
 #define AURA_VNAME(n, v) AURA_VNAME_(n, v)
+
+/* predictors.c (the encoder-only functions are not in the second pass) */
+#define column_null_lane AURA_VNAME(column_null_lane, AURA_VARIANT)
+#define null_fill AURA_VNAME(null_fill, AURA_VARIANT)
+#define eval_product_pred AURA_VNAME(eval_product_pred, AURA_VARIANT)
+#define op_has_ref_shift AURA_VNAME(op_has_ref_shift, AURA_VARIANT)
+#define scale10 AURA_VNAME(scale10, AURA_VARIANT)
+#define kht_free AURA_VNAME(kht_free, AURA_VARIANT)
+#define kht_grow AURA_VNAME(kht_grow, AURA_VARIANT)
+#define kht_get AURA_VNAME(kht_get, AURA_VARIANT)
+#define key_direct AURA_VNAME(key_direct, AURA_VARIANT)
+#define key_rebuild_row AURA_VNAME(key_rebuild_row, AURA_VARIANT)
+#define key_rebuild AURA_VNAME(key_rebuild, AURA_VARIANT)
+#define ord64 AURA_VNAME(ord64, AURA_VARIANT)
+#define unord64 AURA_VNAME(unord64, AURA_VARIANT)
+#define ord32 AURA_VNAME(ord32, AURA_VARIANT)
+#define unord32 AURA_VNAME(unord32, AURA_VARIANT)
+#define fexpr_value AURA_VNAME(fexpr_value, AURA_VARIANT)
+#define fexpr_eval AURA_VNAME(fexpr_eval, AURA_VARIANT)
+#define fexpr_pred_ord AURA_VNAME(fexpr_pred_ord, AURA_VARIANT)
+#define fexpr_unord AURA_VNAME(fexpr_unord, AURA_VARIANT)
+#define fexpr_row AURA_VNAME(fexpr_row, AURA_VARIANT)
+#define ctx_count_for_mode AURA_VNAME(ctx_count_for_mode, AURA_VARIANT)
+#define build_column_ctx AURA_VNAME(build_column_ctx, AURA_VARIANT)
+
+/* simd.c */
+#define simd_prefix_sum_i64 AURA_VNAME(simd_prefix_sum_i64, AURA_VARIANT)
+#define simd_prefix_xor_u8 AURA_VNAME(simd_prefix_xor_u8, AURA_VARIANT)
+#define simd_prefix_xor_bitmap AURA_VNAME(simd_prefix_xor_bitmap, AURA_VARIANT)
+#define pack_u8_to_bitmap AURA_VNAME(pack_u8_to_bitmap, AURA_VARIANT)
+#define emit_nulls_col AURA_VNAME(emit_nulls_col, AURA_VARIANT)
+#define emit_i64_strip AURA_VNAME(emit_i64_strip, AURA_VARIANT)
+#define emit_f64_strip AURA_VNAME(emit_f64_strip, AURA_VARIANT)
+#define emit_numeric_col AURA_VNAME(emit_numeric_col, AURA_VARIANT)
 
 /* lane_decode.c */
 #define dec_lane_bytes16 AURA_VNAME(dec_lane_bytes16, AURA_VARIANT)
