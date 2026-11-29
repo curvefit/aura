@@ -1,0 +1,3050 @@
+{
+ "environment": {
+  "git_commit": "3d33ab83dab264880535e48f17359f49cc9889ee",
+  "git_dirty": false,
+  "cpu": "AMD Ryzen 7 5800X 8-Core Processor",
+  "cores": 16,
+  "mem_total": "131804916 kB",
+  "kernel": "7.2.11-arch1-1",
+  "python": "3.14.8",
+  "pyarrow": "26.0.1",
+  "numpy": "2.5.5",
+  "databento_dbn": "0.75.0",
+  "tparquet": "1.0.0",
+  "tparquet_commit": "788721b",
+  "aura_data_root": "$AURA_BENCH_DATA",
+  "files_on": "tmpfs (/dev/shm, RAM); page cache warm",
+  "loadavg_start": [
+   18.2080078125,
+   17.04345703125,
+   13.19091796875
+  ],
+  "date": "2026-11-28 20:26:59"
+ },
+ "files": {
+  "t01_pub_trades": {
+   "id": "t01_pub_trades",
+   "type": "trades",
+   "path": "binance-spot-trades-btcusdt-2024-03-01/BTCUSDT-trades-2024-03-01.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.7877061893232167,
+   "rows": 1947444,
+   "columns": 7,
+   "arrow_bytes": 78384622,
+   "schema": {
+    "id": "int64",
+    "price": "double",
+    "qty": "double",
+    "quote_qty": "double",
+    "time": "timestamp[ms, tz=UTC]",
+    "is_buyer_maker": "bool",
+    "is_best_match": "bool"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 1947444,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "price",
+   "window": {
+    "column": "time",
+    "lo": 1709298527689,
+    "hi": 1709299320852,
+    "rows": 19492
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "quote_qty",
+     "is_best_match"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "aura": {
+     "bytes": 4440893,
+     "write_s": 0.24583865189924836,
+     "write_runs_s": [
+      0.2944693984463811,
+      0.24583865189924836,
+      0.2386432751081884
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.03787030000000002,
+        "clock": "cpu",
+        "cpu_median_s": 0.03787030000000002,
+        "wall_median_s": 0.03809394175186753
+       },
+       "window": {
+        "median_s": 0.003457860000000146,
+        "clock": "cpu",
+        "cpu_median_s": 0.003457860000000146,
+        "wall_median_s": 0.003490033093839884
+       },
+       "column": {
+        "median_s": 0.007833250000000014,
+        "clock": "cpu",
+        "cpu_median_s": 0.007833250000000014,
+        "wall_median_s": 0.007870030123740435
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.015117910224944353,
+        "clock": "wall",
+        "cpu_median_s": 0.04767510000000019,
+        "wall_median_s": 0.015117910224944353
+       },
+       "window": {
+        "median_s": 0.002613699994981289,
+        "clock": "wall",
+        "cpu_median_s": 0.004031850000000503,
+        "wall_median_s": 0.002613699994981289
+       },
+       "column": {
+        "median_s": 0.002839344087988138,
+        "clock": "wall",
+        "cpu_median_s": 0.009128580000000497,
+        "wall_median_s": 0.002839344087988138
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      7.71240234375,
+      6.41357421875,
+      6.087890625
+     ],
+     [
+      7.4150390625,
+      6.373046875,
+      6.07666015625
+     ]
+    ],
+    "timing_mt": [
+     [
+      7.4150390625,
+      6.373046875,
+      6.07666015625
+     ],
+     [
+      7.7021484375,
+      6.4501953125,
+      6.103515625
+     ]
+    ]
+   }
+  },
+  "t02_pub_quotes": {
+   "id": "t02_pub_quotes",
+   "type": "quotes",
+   "path": "binance-um-bookticker-bchusdt-2024-03-01/BCHUSDT-bookTicker-2024-03-01.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 1.1980816703289747,
+   "rows": 2341858,
+   "columns": 7,
+   "arrow_bytes": 131144048,
+   "schema": {
+    "update_id": "int64",
+    "best_bid_price": "double",
+    "best_bid_qty": "double",
+    "best_ask_price": "double",
+    "best_ask_qty": "double",
+    "transaction_time": "timestamp[ms, tz=UTC]",
+    "event_time": "timestamp[ms, tz=UTC]"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 2341858,
+    "time_column": "transaction_time"
+   },
+   "time_column": "transaction_time",
+   "column": "best_bid_price",
+   "window": {
+    "column": "transaction_time",
+    "lo": 1709285972052,
+    "hi": 1709287368644,
+    "rows": 23421
+   },
+   "dbn_note": {
+    "dbn_kind": "mbp1",
+    "dropped_columns": [],
+    "lossy": [
+     "update_id (kept modulo 2^32)"
+    ]
+   },
+   "formats": {
+    "aura": {
+     "bytes": 10218368,
+     "write_s": 0.5425081229768693,
+     "write_runs_s": [
+      0.5964167891070247,
+      0.44411613000556827,
+      0.5425081229768693
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.05488318000000092,
+        "clock": "cpu",
+        "cpu_median_s": 0.05488318000000092,
+        "wall_median_s": 0.05520002404227853
+       },
+       "window": {
+        "median_s": 0.004046029999997813,
+        "clock": "cpu",
+        "cpu_median_s": 0.004046029999997813,
+        "wall_median_s": 0.0040590823628008366
+       },
+       "column": {
+        "median_s": 0.0062035800000010966,
+        "clock": "cpu",
+        "cpu_median_s": 0.0062035800000010966,
+        "wall_median_s": 0.006235126405954361
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.027391239069402218,
+        "clock": "wall",
+        "cpu_median_s": 0.085620040000002,
+        "wall_median_s": 0.027391239069402218
+       },
+       "window": {
+        "median_s": 0.0031839190050959587,
+        "clock": "wall",
+        "cpu_median_s": 0.004702059999999619,
+        "wall_median_s": 0.0031839190050959587
+       },
+       "column": {
+        "median_s": 0.004227844066917896,
+        "clock": "wall",
+        "cpu_median_s": 0.008259509999998471,
+        "wall_median_s": 0.004227844066917896
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      7.7021484375,
+      6.4501953125,
+      6.103515625
+     ],
+     [
+      7.21875,
+      6.3857421875,
+      6.0859375
+     ]
+    ],
+    "timing_mt": [
+     [
+      7.21875,
+      6.3857421875,
+      6.0859375
+     ],
+     [
+      7.52197265625,
+      6.46240234375,
+      6.11279296875
+     ]
+    ]
+   }
+  },
+  "t03_pub_l2": {
+   "id": "t03_pub_l2",
+   "type": "order-book updates L2",
+   "path": "bybit-linear-ob500-ltcusdt-2025-06-01/2025-06-01_LTCUSDT_ob500.data.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 9.743501549120992,
+   "rows": 5853409,
+   "columns": 8,
+   "arrow_bytes": 322669172,
+   "schema": {
+    "ts": "timestamp[ms, tz=UTC]",
+    "cts": "timestamp[ms, tz=UTC]",
+    "u": "int64",
+    "seq": "int64",
+    "is_snapshot": "bool",
+    "side": "string",
+    "price": "double",
+    "qty": "double"
+   },
+   "aura_api": "aura.write_book(path, table)",
+   "aura_info": {
+    "rows": 5853409,
+    "time_column": "ts"
+   },
+   "time_column": "ts",
+   "column": "price",
+   "window": {
+    "column": "ts",
+    "lo": 1748779179693,
+    "hi": 1748780253894,
+    "rows": 58555
+   },
+   "book": {
+    "depth_full": 64
+   },
+   "formats": {
+    "aura": {
+     "bytes": 11526419,
+     "write_s": 0.8849397851154208,
+     "write_runs_s": [
+      0.8849397851154208,
+      0.8846493419259787,
+      1.0196255818009377
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.2815118900000044,
+        "clock": "cpu",
+        "cpu_median_s": 0.2815118900000044,
+        "wall_median_s": 0.2832218180410564
+       },
+       "window": {
+        "median_s": 0.00853169999999892,
+        "clock": "cpu",
+        "cpu_median_s": 0.00853169999999892,
+        "wall_median_s": 0.008593662176281214
+       },
+       "column": {
+        "median_s": 0.13639675000000295,
+        "clock": "cpu",
+        "cpu_median_s": 0.13639675000000295,
+        "wall_median_s": 0.13735747011378407
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.10516164684668183,
+        "clock": "wall",
+        "cpu_median_s": 0.34200758000000064,
+        "wall_median_s": 0.10516164684668183
+       },
+       "window": {
+        "median_s": 0.010590102057904005,
+        "clock": "wall",
+        "cpu_median_s": 0.010531119999996008,
+        "wall_median_s": 0.010590102057904005
+       },
+       "column": {
+        "median_s": 0.04498975817114115,
+        "clock": "wall",
+        "cpu_median_s": 0.16538754999999838,
+        "wall_median_s": 0.04498975817114115
+       }
+      }
+     }
+    }
+   },
+   "replay": {
+    "timing_1t": {
+     "top_of_book": {
+      "median_s": 0.16307898000000165,
+      "clock": "cpu",
+      "cpu_median_s": 0.16307898000000165,
+      "wall_median_s": 0.16417017998173833,
+      "depth": 1,
+      "messages": 756273,
+      "rows_per_s": 35893093.02768475
+     },
+     "full_depth": {
+      "median_s": 0.7466253899999984,
+      "clock": "cpu",
+      "cpu_median_s": 0.7466253899999984,
+      "wall_median_s": 0.7512265937402844,
+      "depth": 64,
+      "messages": 756273,
+      "rows_per_s": 7839820.4486456225
+     }
+    },
+    "timing_mt": {
+     "top_of_book": {
+      "median_s": 0.04892804799601436,
+      "clock": "wall",
+      "cpu_median_s": 0.17797817000000293,
+      "wall_median_s": 0.04892804799601436,
+      "depth": 1,
+      "messages": 756273,
+      "rows_per_s": 119632996.60915993
+     },
+     "full_depth": {
+      "median_s": 0.21011806232854724,
+      "clock": "wall",
+      "cpu_median_s": 0.8086099900000079,
+      "wall_median_s": 0.21011806232854724,
+      "depth": 64,
+      "messages": 756273,
+      "rows_per_s": 27857714.539778236
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      7.640625,
+      6.5048828125,
+      6.12841796875
+     ],
+     [
+      8.61376953125,
+      6.77490234375,
+      6.2236328125
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.61376953125,
+      6.77490234375,
+      6.2236328125
+     ],
+     [
+      9.5625,
+      7.06640625,
+      6.328125
+     ]
+    ]
+   }
+  },
+  "t04_pub_power": {
+   "id": "t04_pub_power",
+   "type": "non-market sanity",
+   "path": "uci-household-power/household_power_consumption.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 1.0317609892226756,
+   "rows": 2075259,
+   "columns": 8,
+   "arrow_bytes": 134891840,
+   "schema": {
+    "ts": "timestamp[s]",
+    "Global_active_power": "double",
+    "Global_reactive_power": "double",
+    "Voltage": "double",
+    "Global_intensity": "double",
+    "Sub_metering_1": "double",
+    "Sub_metering_2": "double",
+    "Sub_metering_3": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 2075259,
+    "time_column": "ts"
+   },
+   "time_column": "ts",
+   "column": "Global_active_power",
+   "window": {
+    "column": "ts",
+    "lo": 1227925020,
+    "hi": 1229170140,
+    "rows": 20753
+   },
+   "formats": {
+    "aura": {
+     "bytes": 6087323,
+     "write_s": 0.344983478076756,
+     "write_runs_s": [
+      0.36865701200440526,
+      0.3404548643156886,
+      0.344983478076756
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.06696383000000594,
+        "clock": "cpu",
+        "cpu_median_s": 0.06696383000000594,
+        "wall_median_s": 0.06736386986449361
+       },
+       "window": {
+        "median_s": 0.0030996300000083465,
+        "clock": "cpu",
+        "cpu_median_s": 0.0030996300000083465,
+        "wall_median_s": 0.0031074881553649902
+       },
+       "column": {
+        "median_s": 0.009690289999994661,
+        "clock": "cpu",
+        "cpu_median_s": 0.009690289999994661,
+        "wall_median_s": 0.009723778814077377
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.033870447892695665,
+        "clock": "wall",
+        "cpu_median_s": 0.11231718999999885,
+        "wall_median_s": 0.033870447892695665
+       },
+       "window": {
+        "median_s": 0.0032170494087040424,
+        "clock": "wall",
+        "cpu_median_s": 0.003210340000009637,
+        "wall_median_s": 0.0032170494087040424
+       },
+       "column": {
+        "median_s": 0.004200974013656378,
+        "clock": "wall",
+        "cpu_median_s": 0.012278629999997293,
+        "wall_median_s": 0.004200974013656378
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.5625,
+      7.06640625,
+      6.328125
+     ],
+     [
+      9.27685546875,
+      7.04833984375,
+      6.326171875
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.27685546875,
+      7.04833984375,
+      6.326171875
+     ],
+     [
+      9.27685546875,
+      7.04833984375,
+      6.326171875
+     ]
+    ]
+   }
+  },
+  "t05_tardis_trades": {
+   "id": "t05_tardis_trades",
+   "type": "trades",
+   "path": "tparquet-samples/tardis.dev/binance-futures_trades_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.3288859389722347,
+   "rows": 1959946,
+   "columns": 8,
+   "arrow_bytes": 163674636,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "id": "string",
+    "side": "string",
+    "price": "double",
+    "amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 1959946,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748786617889000,
+    "hi": 1748787012673000,
+    "rows": 19606
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "exchange",
+     "symbol"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "aura": {
+     "bytes": 3993585,
+     "write_s": 0.9783886009827256,
+     "write_runs_s": [
+      0.9853187119588256,
+      0.9783886009827256,
+      0.8730205702595413
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.08051992999999413,
+        "clock": "cpu",
+        "cpu_median_s": 0.08051992999999413,
+        "wall_median_s": 0.08099229913204908
+       },
+       "window": {
+        "median_s": 0.004133369999991032,
+        "clock": "cpu",
+        "cpu_median_s": 0.004133369999991032,
+        "wall_median_s": 0.004154212772846222
+       },
+       "column": {
+        "median_s": 0.006099930000004861,
+        "clock": "cpu",
+        "cpu_median_s": 0.006099930000004861,
+        "wall_median_s": 0.0061219739727675915
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.03324753884226084,
+        "clock": "wall",
+        "cpu_median_s": 0.11165674999999453,
+        "wall_median_s": 0.03324753884226084
+       },
+       "window": {
+        "median_s": 0.003253408707678318,
+        "clock": "wall",
+        "cpu_median_s": 0.004680370000002654,
+        "wall_median_s": 0.003253408707678318
+       },
+       "column": {
+        "median_s": 0.002850073855370283,
+        "clock": "wall",
+        "cpu_median_s": 0.007334689999993316,
+        "wall_median_s": 0.002850073855370283
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.27685546875,
+      7.04833984375,
+      6.326171875
+     ],
+     [
+      9.46875,
+      7.16259765625,
+      6.37158203125
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.46875,
+      7.16259765625,
+      6.37158203125
+     ],
+     [
+      9.27099609375,
+      7.15966796875,
+      6.375
+     ]
+    ]
+   }
+  },
+  "t06_tardis_quotes": {
+   "id": "t06_tardis_quotes",
+   "type": "quotes",
+   "path": "tparquet-samples/tardis.dev/binance-futures_quotes_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.36871590558439493,
+   "rows": 1210001,
+   "columns": 8,
+   "arrow_bytes": 94380078,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "ask_amount": "double",
+    "ask_price": "double",
+    "bid_price": "double",
+    "bid_amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 1210001,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "ask_amount",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748779231309000,
+    "hi": 1748780093492000,
+    "rows": 12101
+   },
+   "dbn_note": {
+    "dbn_kind": "mbp1",
+    "dropped_columns": [
+     "exchange",
+     "symbol"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "aura": {
+     "bytes": 4592843,
+     "write_s": 0.1935171470977366,
+     "write_runs_s": [
+      0.1935171470977366,
+      0.1810233285650611,
+      0.2265607467852533
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.030828420000005963,
+        "clock": "cpu",
+        "cpu_median_s": 0.030828420000005963,
+        "wall_median_s": 0.031049944926053286
+       },
+       "window": {
+        "median_s": 0.002436360000004356,
+        "clock": "cpu",
+        "cpu_median_s": 0.002436360000004356,
+        "wall_median_s": 0.002438947092741728
+       },
+       "column": {
+        "median_s": 0.004666650000004324,
+        "clock": "cpu",
+        "cpu_median_s": 0.004666650000004324,
+        "wall_median_s": 0.004681972321122885
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.01760945888236165,
+        "clock": "wall",
+        "cpu_median_s": 0.044381119999997054,
+        "wall_median_s": 0.01760945888236165
+       },
+       "window": {
+        "median_s": 0.0025194482877850533,
+        "clock": "wall",
+        "cpu_median_s": 0.002456399999999803,
+        "wall_median_s": 0.0025194482877850533
+       },
+       "column": {
+        "median_s": 0.0032096090726554394,
+        "clock": "wall",
+        "cpu_median_s": 0.006002580000000535,
+        "wall_median_s": 0.0032096090726554394
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.27099609375,
+      7.15966796875,
+      6.375
+     ],
+     [
+      8.9287109375,
+      7.12353515625,
+      6.3671875
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.9287109375,
+      7.12353515625,
+      6.3671875
+     ],
+     [
+      8.77392578125,
+      7.12109375,
+      6.37060546875
+     ]
+    ]
+   }
+  },
+  "t07_tardis_book25": {
+   "id": "t07_tardis_book25",
+   "type": "book snapshots top-25",
+   "path": "tparquet-samples/tardis.dev/binance-futures_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": 200000,
+   "row_groups": null,
+   "load_s": 1.096342420205474,
+   "rows": 200000,
+   "columns": 104,
+   "arrow_bytes": 169200000,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "asks[0].price": "double",
+    "asks[0].amount": "double",
+    "bids[0].price": "double",
+    "bids[0].amount": "double",
+    "asks[1].price": "double",
+    "asks[1].amount": "double",
+    "bids[1].price": "double",
+    "bids[1].amount": "double",
+    "asks[2].price": "double",
+    "asks[2].amount": "double",
+    "bids[2].price": "double",
+    "bids[2].amount": "double",
+    "asks[3].price": "double",
+    "asks[3].amount": "double",
+    "bids[3].price": "double",
+    "bids[3].amount": "double",
+    "asks[4].price": "double",
+    "asks[4].amount": "double",
+    "bids[4].price": "double",
+    "bids[4].amount": "double",
+    "asks[5].price": "double",
+    "asks[5].amount": "double",
+    "bids[5].price": "double",
+    "bids[5].amount": "double",
+    "asks[6].price": "double",
+    "asks[6].amount": "double",
+    "bids[6].price": "double",
+    "bids[6].amount": "double",
+    "asks[7].price": "double",
+    "asks[7].amount": "double",
+    "bids[7].price": "double",
+    "bids[7].amount": "double",
+    "asks[8].price": "double",
+    "asks[8].amount": "double",
+    "bids[8].price": "double",
+    "bids[8].amount": "double",
+    "asks[9].price": "double",
+    "asks[9].amount": "double",
+    "bids[9].price": "double",
+    "bids[9].amount": "double",
+    "asks[10].price": "double",
+    "asks[10].amount": "double",
+    "bids[10].price": "double",
+    "bids[10].amount": "double",
+    "asks[11].price": "double",
+    "asks[11].amount": "double",
+    "bids[11].price": "double",
+    "bids[11].amount": "double",
+    "asks[12].price": "double",
+    "asks[12].amount": "double",
+    "bids[12].price": "double",
+    "bids[12].amount": "double",
+    "asks[13].price": "double",
+    "asks[13].amount": "double",
+    "bids[13].price": "double",
+    "bids[13].amount": "double",
+    "asks[14].price": "double",
+    "asks[14].amount": "double",
+    "bids[14].price": "double",
+    "bids[14].amount": "double",
+    "asks[15].price": "double",
+    "asks[15].amount": "double",
+    "bids[15].price": "double",
+    "bids[15].amount": "double",
+    "asks[16].price": "double",
+    "asks[16].amount": "double",
+    "bids[16].price": "double",
+    "bids[16].amount": "double",
+    "asks[17].price": "double",
+    "asks[17].amount": "double",
+    "bids[17].price": "double",
+    "bids[17].amount": "double",
+    "asks[18].price": "double",
+    "asks[18].amount": "double",
+    "bids[18].price": "double",
+    "bids[18].amount": "double",
+    "asks[19].price": "double",
+    "asks[19].amount": "double",
+    "bids[19].price": "double",
+    "bids[19].amount": "double",
+    "asks[20].price": "double",
+    "asks[20].amount": "double",
+    "bids[20].price": "double",
+    "bids[20].amount": "double",
+    "asks[21].price": "double",
+    "asks[21].amount": "double",
+    "bids[21].price": "double",
+    "bids[21].amount": "double",
+    "asks[22].price": "double",
+    "asks[22].amount": "double",
+    "bids[22].price": "double",
+    "bids[22].amount": "double",
+    "asks[23].price": "double",
+    "asks[23].amount": "double",
+    "bids[23].price": "double",
+    "bids[23].amount": "double",
+    "asks[24].price": "double",
+    "asks[24].amount": "double",
+    "bids[24].price": "double",
+    "bids[24].amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 200000,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "asks[0].price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748742162869000,
+    "hi": 1748742282729000,
+    "rows": 2001
+   },
+   "book": {
+    "depth_full": 25
+   },
+   "formats": {
+    "aura": {
+     "bytes": 2269620,
+     "write_s": 0.8862462039105594,
+     "write_runs_s": [
+      0.9059332110919058,
+      0.8236944498494267,
+      0.8862462039105594
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.21660740999999462,
+        "clock": "cpu",
+        "cpu_median_s": 0.21660740999999462,
+        "wall_median_s": 0.21808575559407473
+       },
+       "window": {
+        "median_s": 0.014043669999992403,
+        "clock": "cpu",
+        "cpu_median_s": 0.014043669999992403,
+        "wall_median_s": 0.014137556310743093
+       },
+       "column": {
+        "median_s": 0.1765368299999892,
+        "clock": "cpu",
+        "cpu_median_s": 0.1765368299999892,
+        "wall_median_s": 0.17765085818246007
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.08049588184803724,
+        "clock": "wall",
+        "cpu_median_s": 0.30421287999999436,
+        "wall_median_s": 0.08049588184803724
+       },
+       "window": {
+        "median_s": 0.010097944643348455,
+        "clock": "wall",
+        "cpu_median_s": 0.016078770000007125,
+        "wall_median_s": 0.010097944643348455
+       },
+       "column": {
+        "median_s": 0.06118359696120024,
+        "clock": "wall",
+        "cpu_median_s": 0.22738059999998939,
+        "wall_median_s": 0.06118359696120024
+       }
+      }
+     }
+    }
+   },
+   "replay": {
+    "timing_1t": {
+     "top_of_book": {
+      "median_s": 0.20271723999999836,
+      "clock": "cpu",
+      "cpu_median_s": 0.20271723999999836,
+      "wall_median_s": 0.2038232977502048,
+      "depth": 1,
+      "messages": 200000,
+      "rows_per_s": 986595.910638886
+     },
+     "full_depth": {
+      "median_s": 0.20848033999999416,
+      "clock": "cpu",
+      "cpu_median_s": 0.20848033999999416,
+      "wall_median_s": 0.20943177491426468,
+      "depth": 25,
+      "messages": 200000,
+      "rows_per_s": 959323.0709428313
+     }
+    },
+    "timing_mt": {
+     "top_of_book": {
+      "median_s": 0.06127443676814437,
+      "clock": "wall",
+      "cpu_median_s": 0.23382533000000194,
+      "wall_median_s": 0.06127443676814437,
+      "depth": 1,
+      "messages": 200000,
+      "rows_per_s": 3264003.890509474
+     },
+     "full_depth": {
+      "median_s": 0.0731437592767179,
+      "clock": "wall",
+      "cpu_median_s": 0.2766195600000003,
+      "wall_median_s": 0.0731437592767179,
+      "depth": 25,
+      "messages": 200000,
+      "rows_per_s": 2734341.275013755
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      8.77392578125,
+      7.12109375,
+      6.37060546875
+     ],
+     [
+      8.91455078125,
+      7.20068359375,
+      6.404296875
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.91455078125,
+      7.20068359375,
+      6.404296875
+     ],
+     [
+      10.68359375,
+      7.59619140625,
+      6.53662109375
+     ]
+    ]
+   }
+  },
+  "t08_tardis_deriv_ticker": {
+   "id": "t08_tardis_deriv_ticker",
+   "type": "metrics/other (funding, OI, mark)",
+   "path": "tparquet-samples/tardis.dev/binance-futures_derivative_ticker_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.057921948842704296,
+   "rows": 118524,
+   "columns": 11,
+   "arrow_bytes": 12193160,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "funding_timestamp": "timestamp[us, tz=UTC]",
+    "funding_rate": "double",
+    "predicted_funding_rate": "double",
+    "open_interest": "double",
+    "last_price": "double",
+    "index_price": "double",
+    "mark_price": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 118524,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "funding_rate",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748779394000000,
+    "hi": 1748780289000000,
+    "rows": 1186
+   },
+   "formats": {
+    "aura": {
+     "bytes": 735758,
+     "write_s": 0.1370145371183753,
+     "write_runs_s": [
+      0.11866261437535286,
+      0.1370145371183753,
+      0.14216492092236876
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0061204499999973905,
+        "clock": "cpu",
+        "cpu_median_s": 0.0061204499999973905,
+        "wall_median_s": 0.0061562638729810715
+       },
+       "window": {
+        "median_s": 0.003498440000001324,
+        "clock": "cpu",
+        "cpu_median_s": 0.003498440000001324,
+        "wall_median_s": 0.003506094217300415
+       },
+       "column": {
+        "median_s": 0.0008504199999919138,
+        "clock": "cpu",
+        "cpu_median_s": 0.0008504199999919138,
+        "wall_median_s": 0.0008454932831227779
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0064361379481852055,
+        "clock": "wall",
+        "cpu_median_s": 0.01071987000000263,
+        "wall_median_s": 0.0064361379481852055
+       },
+       "window": {
+        "median_s": 0.003702037036418915,
+        "clock": "wall",
+        "cpu_median_s": 0.003681710000009275,
+        "wall_median_s": 0.003702037036418915
+       },
+       "column": {
+        "median_s": 0.0008704336360096931,
+        "clock": "wall",
+        "cpu_median_s": 0.0012844799999953693,
+        "wall_median_s": 0.0008704336360096931
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      8.685546875,
+      7.626953125,
+      6.6181640625
+     ],
+     [
+      8.685546875,
+      7.626953125,
+      6.6181640625
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.685546875,
+      7.626953125,
+      6.6181640625
+     ],
+     [
+      8.685546875,
+      7.626953125,
+      6.6181640625
+     ]
+    ]
+   }
+  },
+  "t09_lake_trades": {
+   "id": "t09_lake_trades",
+   "type": "trades",
+   "path": "tparquet-samples/cryptolake/trades_BINANCE_BTC-USDT_2022-10-01.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.2561846491880715,
+   "rows": 2190208,
+   "columns": 6,
+   "arrow_bytes": 105379706,
+   "schema": {
+    "side": "string",
+    "amount": "double",
+    "price": "double",
+    "id": "int64",
+    "timestamp": "int64",
+    "receipt_timestamp": "int64"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 2190208,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "amount",
+   "window": {
+    "column": "timestamp",
+    "lo": 1664623981048000000,
+    "hi": 1664624475062000128,
+    "rows": 21905
+   },
+   "formats": {
+    "aura": {
+     "bytes": 10730133,
+     "write_s": 0.45564222102984786,
+     "write_runs_s": [
+      0.3821320068091154,
+      0.45564222102984786,
+      0.5518840840086341
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.042705679999997415,
+        "clock": "cpu",
+        "cpu_median_s": 0.042705679999997415,
+        "wall_median_s": 0.04303774889558554
+       },
+       "window": {
+        "median_s": 0.001916969999996354,
+        "clock": "cpu",
+        "cpu_median_s": 0.001916969999996354,
+        "wall_median_s": 0.0019186697900295258
+       },
+       "column": {
+        "median_s": 0.007828459999998927,
+        "clock": "cpu",
+        "cpu_median_s": 0.007828459999998927,
+        "wall_median_s": 0.007862490136176348
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.016635114792734385,
+        "clock": "wall",
+        "cpu_median_s": 0.05425002999999151,
+        "wall_median_s": 0.016635114792734385
+       },
+       "window": {
+        "median_s": 0.0024134269915521145,
+        "clock": "wall",
+        "cpu_median_s": 0.0024082200000066223,
+        "wall_median_s": 0.0024134269915521145
+       },
+       "column": {
+        "median_s": 0.0034443018957972527,
+        "clock": "wall",
+        "cpu_median_s": 0.009887889999987465,
+        "wall_median_s": 0.0034443018957972527
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      8.685546875,
+      7.626953125,
+      6.6181640625
+     ],
+     [
+      8.7109375,
+      7.64990234375,
+      6.63134765625
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.7109375,
+      7.64990234375,
+      6.63134765625
+     ],
+     [
+      8.89453125,
+      7.70556640625,
+      6.6552734375
+     ]
+    ]
+   }
+  },
+  "t10_lake_l1": {
+   "id": "t10_lake_l1",
+   "type": "quotes / top of book",
+   "path": "tparquet-samples/cryptolake/level_1_BINANCE_BTC-USDT_2022-10-01.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.03504073806107044,
+   "rows": 713858,
+   "columns": 5,
+   "arrow_bytes": 29000485,
+   "schema": {
+    "receipt_timestamp": "int64",
+    "bid_0_price": "double",
+    "ask_0_price": "double",
+    "bid_0_size": "double",
+    "ask_0_size": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 713858,
+    "time_column": "receipt_timestamp"
+   },
+   "time_column": "receipt_timestamp",
+   "column": "bid_0_price",
+   "window": {
+    "column": "receipt_timestamp",
+    "lo": 1664624791814488832,
+    "hi": 1664625618062519808,
+    "rows": 7140
+   },
+   "formats": {
+    "aura": {
+     "bytes": 4319818,
+     "write_s": 0.4184634918347001,
+     "write_runs_s": [
+      0.4184634918347001,
+      0.4464899939484894,
+      0.32542351027950644
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.015270609999987528,
+        "clock": "cpu",
+        "cpu_median_s": 0.015270609999987528,
+        "wall_median_s": 0.015364176128059626
+       },
+       "window": {
+        "median_s": 0.0019448099999976876,
+        "clock": "cpu",
+        "cpu_median_s": 0.0019448099999976876,
+        "wall_median_s": 0.0019448800012469292
+       },
+       "column": {
+        "median_s": 0.003159809999999652,
+        "clock": "cpu",
+        "cpu_median_s": 0.003159809999999652,
+        "wall_median_s": 0.0031625390984117985
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.006267945747822523,
+        "clock": "wall",
+        "cpu_median_s": 0.01775116999999682,
+        "wall_median_s": 0.006267945747822523
+       },
+       "window": {
+        "median_s": 0.0020583923906087875,
+        "clock": "wall",
+        "cpu_median_s": 0.002060880000016141,
+        "wall_median_s": 0.0020583923906087875
+       },
+       "column": {
+        "median_s": 0.0018345080316066742,
+        "clock": "wall",
+        "cpu_median_s": 0.004763040000000274,
+        "wall_median_s": 0.0018345080316066742
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      8.89453125,
+      7.70556640625,
+      6.6552734375
+     ],
+     [
+      8.89453125,
+      7.70556640625,
+      6.6552734375
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.89453125,
+      7.70556640625,
+      6.6552734375
+     ],
+     [
+      8.89453125,
+      7.70556640625,
+      6.6552734375
+     ]
+    ]
+   }
+  },
+  "t11_lake_book20": {
+   "id": "t11_lake_book20",
+   "type": "book snapshots top-20",
+   "path": "tparquet-samples/cryptolake/book_BINANCE_DOGE-USDT_2024-09-24.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.114175571128726,
+   "rows": 140676,
+   "columns": 83,
+   "arrow_bytes": 94868419,
+   "schema": {
+    "timestamp": "int64",
+    "receipt_timestamp": "int64",
+    "sequence_number": "int64",
+    "bid_0_price": "double",
+    "bid_0_size": "double",
+    "bid_1_price": "double",
+    "bid_1_size": "double",
+    "bid_2_price": "double",
+    "bid_2_size": "double",
+    "bid_3_price": "double",
+    "bid_3_size": "double",
+    "bid_4_price": "double",
+    "bid_4_size": "double",
+    "bid_5_price": "double",
+    "bid_5_size": "double",
+    "bid_6_price": "double",
+    "bid_6_size": "double",
+    "bid_7_price": "double",
+    "bid_7_size": "double",
+    "bid_8_price": "double",
+    "bid_8_size": "double",
+    "bid_9_price": "double",
+    "bid_9_size": "double",
+    "bid_10_price": "double",
+    "bid_10_size": "double",
+    "bid_11_price": "double",
+    "bid_11_size": "double",
+    "bid_12_price": "double",
+    "bid_12_size": "double",
+    "bid_13_price": "double",
+    "bid_13_size": "double",
+    "bid_14_price": "double",
+    "bid_14_size": "double",
+    "bid_15_price": "double",
+    "bid_15_size": "double",
+    "bid_16_price": "double",
+    "bid_16_size": "double",
+    "bid_17_price": "double",
+    "bid_17_size": "double",
+    "bid_18_price": "double",
+    "bid_18_size": "double",
+    "bid_19_price": "double",
+    "bid_19_size": "double",
+    "ask_0_price": "double",
+    "ask_0_size": "double",
+    "ask_1_price": "double",
+    "ask_1_size": "double",
+    "ask_2_price": "double",
+    "ask_2_size": "double",
+    "ask_3_price": "double",
+    "ask_3_size": "double",
+    "ask_4_price": "double",
+    "ask_4_size": "double",
+    "ask_5_price": "double",
+    "ask_5_size": "double",
+    "ask_6_price": "double",
+    "ask_6_size": "double",
+    "ask_7_price": "double",
+    "ask_7_size": "double",
+    "ask_8_price": "double",
+    "ask_8_size": "double",
+    "ask_9_price": "double",
+    "ask_9_size": "double",
+    "ask_10_price": "double",
+    "ask_10_size": "double",
+    "ask_11_price": "double",
+    "ask_11_size": "double",
+    "ask_12_price": "double",
+    "ask_12_size": "double",
+    "ask_13_price": "double",
+    "ask_13_size": "double",
+    "ask_14_price": "double",
+    "ask_14_size": "double",
+    "ask_15_price": "double",
+    "ask_15_size": "double",
+    "ask_16_price": "double",
+    "ask_16_size": "double",
+    "ask_17_price": "double",
+    "ask_17_size": "double",
+    "ask_18_price": "double",
+    "ask_18_size": "double",
+    "ask_19_price": "double",
+    "ask_19_size": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 140676,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "bid_0_price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1727178653973999872,
+    "hi": 1727179412273999872,
+    "rows": 1408
+   },
+   "book": {
+    "depth_full": 20
+   },
+   "formats": {
+    "aura": {
+     "bytes": 4069696,
+     "write_s": 0.6533782691694796,
+     "write_runs_s": [
+      0.8029854372143745,
+      0.6533782691694796,
+      0.5407629902474582
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.12812761999998656,
+        "clock": "cpu",
+        "cpu_median_s": 0.12812761999998656,
+        "wall_median_s": 0.12893290491774678
+       },
+       "window": {
+        "median_s": 0.007166680000011638,
+        "clock": "cpu",
+        "cpu_median_s": 0.007166680000011638,
+        "wall_median_s": 0.0071983300149440765
+       },
+       "column": {
+        "median_s": 0.09097413000000643,
+        "clock": "cpu",
+        "cpu_median_s": 0.09097413000000643,
+        "wall_median_s": 0.09150023199617863
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.048526373226195574,
+        "clock": "wall",
+        "cpu_median_s": 0.17425857000000633,
+        "wall_median_s": 0.048526373226195574
+       },
+       "window": {
+        "median_s": 0.006882595829665661,
+        "clock": "wall",
+        "cpu_median_s": 0.0068373800000074425,
+        "wall_median_s": 0.006882595829665661
+       },
+       "column": {
+        "median_s": 0.03499558614566922,
+        "clock": "wall",
+        "cpu_median_s": 0.12541877000001023,
+        "wall_median_s": 0.03499558614566922
+       }
+      }
+     }
+    }
+   },
+   "replay": {
+    "timing_1t": {
+     "top_of_book": {
+      "median_s": 0.09719072999999412,
+      "clock": "cpu",
+      "cpu_median_s": 0.09719072999999412,
+      "wall_median_s": 0.0978827690705657,
+      "depth": 1,
+      "messages": 140676,
+      "rows_per_s": 1447421.9917888106
+     },
+     "full_depth": {
+      "median_s": 0.11523769100000436,
+      "clock": "cpu",
+      "cpu_median_s": 0.11523769100000436,
+      "wall_median_s": 0.11600140808150172,
+      "depth": 20,
+      "messages": 140676,
+      "rows_per_s": 1220746.4309571655
+     }
+    },
+    "timing_mt": {
+     "top_of_book": {
+      "median_s": 0.03480621334165335,
+      "clock": "wall",
+      "cpu_median_s": 0.11674375999999143,
+      "wall_median_s": 0.03480621334165335,
+      "depth": 1,
+      "messages": 140676,
+      "rows_per_s": 4041692.1720022326
+     },
+     "full_depth": {
+      "median_s": 0.04095344711095095,
+      "clock": "wall",
+      "cpu_median_s": 0.1497413799999947,
+      "wall_median_s": 0.04095344711095095,
+      "depth": 20,
+      "messages": 140676,
+      "rows_per_s": 3435022.2001796584
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      8.89453125,
+      7.70556640625,
+      6.6552734375
+     ],
+     [
+      9.7841796875,
+      7.91015625,
+      6.72705078125
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.7841796875,
+      7.91015625,
+      6.72705078125
+     ],
+     [
+      9.8017578125,
+      7.9453125,
+      6.7451171875
+     ]
+    ]
+   }
+  },
+  "t12_lake_book_updates": {
+   "id": "t12_lake_book_updates",
+   "type": "order-book updates L2",
+   "path": "tparquet-samples/cryptolake/book_delta_v2_BINANCE_AVAX-USDT_2024-04-01.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.10670983977615833,
+   "rows": 3943331,
+   "columns": 6,
+   "arrow_bytes": 160690742,
+   "schema": {
+    "timestamp": "int64",
+    "receipt_timestamp": "int64",
+    "sequence_number": "int64",
+    "side_is_bid": "bool",
+    "price": "double",
+    "size": "double"
+   },
+   "aura_api": "aura.write_book(path, table)",
+   "aura_info": {
+    "rows": 3943331,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1711973887608999936,
+    "hi": 1711975242898999808,
+    "rows": 39460
+   },
+   "book": {
+    "depth_full": 64
+   },
+   "formats": {
+    "aura": {
+     "bytes": 10735069,
+     "write_s": 0.9191789007745683,
+     "write_runs_s": [
+      0.9855816527269781,
+      0.7901314990594983,
+      0.9191789007745683
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.1928647699999999,
+        "clock": "cpu",
+        "cpu_median_s": 0.1928647699999999,
+        "wall_median_s": 0.1944546396844089
+       },
+       "window": {
+        "median_s": 0.009481789999995272,
+        "clock": "cpu",
+        "cpu_median_s": 0.009481789999995272,
+        "wall_median_s": 0.009528965689241886
+       },
+       "column": {
+        "median_s": 0.11427553999999418,
+        "clock": "cpu",
+        "cpu_median_s": 0.11427553999999418,
+        "wall_median_s": 0.11501340195536613
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.07283685589209199,
+        "clock": "wall",
+        "cpu_median_s": 0.21694826999998895,
+        "wall_median_s": 0.07283685589209199
+       },
+       "window": {
+        "median_s": 0.009971593040972948,
+        "clock": "wall",
+        "cpu_median_s": 0.009904379999994717,
+        "wall_median_s": 0.009971593040972948
+       },
+       "column": {
+        "median_s": 0.043638809118419886,
+        "clock": "wall",
+        "cpu_median_s": 0.14044165999999336,
+        "wall_median_s": 0.043638809118419886
+       }
+      }
+     }
+    }
+   },
+   "replay": {
+    "timing_1t": {
+     "top_of_book": {
+      "median_s": 0.13126715999999305,
+      "clock": "cpu",
+      "cpu_median_s": 0.13126715999999305,
+      "wall_median_s": 0.13216401590034366,
+      "depth": 1,
+      "messages": 664700,
+      "rows_per_s": 30040499.085987758
+     },
+     "full_depth": {
+      "median_s": 0.5929520500000081,
+      "clock": "cpu",
+      "cpu_median_s": 0.5929520500000081,
+      "wall_median_s": 0.596546842250973,
+      "depth": 64,
+      "messages": 664700,
+      "rows_per_s": 6650337.071943586
+     }
+    },
+    "timing_mt": {
+     "top_of_book": {
+      "median_s": 0.04651325335726142,
+      "clock": "wall",
+      "cpu_median_s": 0.16367188000000965,
+      "wall_median_s": 0.04651325335726142,
+      "depth": 1,
+      "messages": 664700,
+      "rows_per_s": 84778653.72503312
+     },
+     "full_depth": {
+      "median_s": 0.23884977074339986,
+      "clock": "wall",
+      "cpu_median_s": 0.8117965699999843,
+      "wall_median_s": 0.23884977074339986,
+      "depth": 64,
+      "messages": 664700,
+      "rows_per_s": 16509670.441494305
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.8017578125,
+      7.9453125,
+      6.7451171875
+     ],
+     [
+      10.99267578125,
+      8.3056640625,
+      6.88232421875
+     ]
+    ],
+    "timing_mt": [
+     [
+      10.99267578125,
+      8.3056640625,
+      6.88232421875
+     ],
+     [
+      11.07373046875,
+      8.3671875,
+      6.91015625
+     ]
+    ]
+   }
+  },
+  "t13_nyse_trades": {
+   "id": "t13_nyse_trades",
+   "type": "trades (equities)",
+   "path": "tparquet-samples/nyse/EQY_US_TAQ_NYSE_1_TRADES_20260701.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.7788251549936831,
+   "rows": 748242,
+   "columns": 11,
+   "arrow_bytes": 56735553,
+   "schema": {
+    "seq": "int64",
+    "time": "timestamp[ns, tz=America/New_York]",
+    "symbol": "string",
+    "symbol_seq": "int64",
+    "trade_id": "int64",
+    "price": "double",
+    "volume": "int64",
+    "cond1": "string",
+    "cond2": "string",
+    "cond3": "string",
+    "cond4": "string"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 748242,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "price",
+   "window": {
+    "column": "time",
+    "lo": 1782927475779927543,
+    "hi": 1782927904652742291,
+    "rows": 7484
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "symbol_seq",
+     "trade_id",
+     "cond1",
+     "cond2",
+     "cond3",
+     "cond4"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "aura": {
+     "bytes": 3128690,
+     "write_s": 0.46620785305276513,
+     "write_runs_s": [
+      0.46620785305276513,
+      0.5501411599107087,
+      0.3432521061040461
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.036330420000012964,
+        "clock": "cpu",
+        "cpu_median_s": 0.036330420000012964,
+        "wall_median_s": 0.036561019252985716
+       },
+       "window": {
+        "median_s": 0.005037779999980785,
+        "clock": "cpu",
+        "cpu_median_s": 0.005037779999980785,
+        "wall_median_s": 0.005060798954218626
+       },
+       "column": {
+        "median_s": 0.006410649999992302,
+        "clock": "cpu",
+        "cpu_median_s": 0.006410649999992302,
+        "wall_median_s": 0.006436560302972794
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.019416141789406538,
+        "clock": "wall",
+        "cpu_median_s": 0.057834480000025223,
+        "wall_median_s": 0.019416141789406538
+       },
+       "window": {
+        "median_s": 0.004611812066286802,
+        "clock": "wall",
+        "cpu_median_s": 0.004598560000005136,
+        "wall_median_s": 0.004611812066286802
+       },
+       "column": {
+        "median_s": 0.0032508200965821743,
+        "clock": "wall",
+        "cpu_median_s": 0.009900450000003502,
+        "wall_median_s": 0.0032508200965821743
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.97900390625,
+      12.474609375,
+      11.71923828125
+     ],
+     [
+      10.06103515625,
+      12.44970703125,
+      11.71533203125
+     ]
+    ],
+    "timing_mt": [
+     [
+      10.06103515625,
+      12.44970703125,
+      11.71533203125
+     ],
+     [
+      9.9755859375,
+      12.39208984375,
+      11.70068359375
+     ]
+    ]
+   }
+  },
+  "t14_nyse_bbo": {
+   "id": "t14_nyse_bbo",
+   "type": "quotes (equities)",
+   "path": "tparquet-samples/nyse/EQY_US_TAQ_NYSE_1_BBO_20260701.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 3.042000831104815,
+   "rows": 4908146,
+   "columns": 10,
+   "arrow_bytes": 363166221,
+   "schema": {
+    "seq": "int64",
+    "time": "timestamp[ns, tz=America/New_York]",
+    "symbol": "string",
+    "symbol_seq": "int64",
+    "ask_price": "double",
+    "ask_volume": "int64",
+    "bid_price": "double",
+    "bid_volume": "int64",
+    "quote_condition": "string",
+    "last_text_column": "string"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 4908146,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "ask_price",
+   "window": {
+    "column": "time",
+    "lo": 1782923227207069809,
+    "hi": 1782923532395720516,
+    "rows": 49082
+   },
+   "dbn_note": {
+    "dbn_kind": "mbp1",
+    "dropped_columns": [
+     "symbol_seq",
+     "quote_condition",
+     "last_text_column"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "aura": {
+     "bytes": 21400837,
+     "write_s": 1.676946731749922,
+     "write_runs_s": [
+      1.675275556743145,
+      1.676946731749922,
+      1.9646733249537647
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.25112445999999977,
+        "clock": "cpu",
+        "cpu_median_s": 0.25112445999999977,
+        "wall_median_s": 0.2525649219751358
+       },
+       "window": {
+        "median_s": 0.005500430000012102,
+        "clock": "cpu",
+        "cpu_median_s": 0.005500430000012102,
+        "wall_median_s": 0.005518046207726002
+       },
+       "column": {
+        "median_s": 0.05266093000000183,
+        "clock": "cpu",
+        "cpu_median_s": 0.05266093000000183,
+        "wall_median_s": 0.05299062468111515
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.10922631993889809,
+        "clock": "wall",
+        "cpu_median_s": 0.3610481099999845,
+        "wall_median_s": 0.10922631993889809
+       },
+       "window": {
+        "median_s": 0.0062071457505226135,
+        "clock": "wall",
+        "cpu_median_s": 0.006198230000023841,
+        "wall_median_s": 0.0062071457505226135
+       },
+       "column": {
+        "median_s": 0.018379466142505407,
+        "clock": "wall",
+        "cpu_median_s": 0.06088402000000315,
+        "wall_median_s": 0.018379466142505407
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.9755859375,
+      12.39208984375,
+      11.70068359375
+     ],
+     [
+      11.0927734375,
+      12.5078125,
+      11.7548828125
+     ]
+    ],
+    "timing_mt": [
+     [
+      11.0927734375,
+      12.5078125,
+      11.7548828125
+     ],
+     [
+      11.63330078125,
+      12.5634765625,
+      11.78564453125
+     ]
+    ]
+   }
+  },
+  "t15_aperiodic_ohlcv": {
+   "id": "t15_aperiodic_ohlcv",
+   "type": "bars",
+   "path": "tparquet-samples/aperiodic/metrics_ohlcv_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.0012866649776697159,
+   "rows": 8928,
+   "columns": 7,
+   "arrow_bytes": 436356,
+   "schema": {
+    "time": "timestamp[us]",
+    "open": "double",
+    "high": "double",
+    "low": "double",
+    "close": "double",
+    "volume": "float",
+    "volume_notional": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "open",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "aura": {
+     "bytes": 101928,
+     "write_s": 0.05405871896073222,
+     "write_runs_s": [
+      0.04870232520624995,
+      0.05405871896073222,
+      0.06029948219656944
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0007575799999983701,
+        "clock": "cpu",
+        "cpu_median_s": 0.0007575799999983701,
+        "wall_median_s": 0.0007530613802373409
+       },
+       "window": {
+        "median_s": 0.0008575099999745817,
+        "clock": "cpu",
+        "cpu_median_s": 0.0008575099999745817,
+        "wall_median_s": 0.0008522728458046913
+       },
+       "column": {
+        "median_s": 0.0003473900000017238,
+        "clock": "cpu",
+        "cpu_median_s": 0.0003473900000017238,
+        "wall_median_s": 0.0003383648581802845
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0007424107752740383,
+        "clock": "wall",
+        "cpu_median_s": 0.00075554000000011,
+        "wall_median_s": 0.0007424107752740383
+       },
+       "window": {
+        "median_s": 0.0009087342768907547,
+        "clock": "wall",
+        "cpu_median_s": 0.0009153700000013032,
+        "wall_median_s": 0.0009087342768907547
+       },
+       "column": {
+        "median_s": 0.00042823702096939087,
+        "clock": "wall",
+        "cpu_median_s": 0.0004362500000070213,
+        "wall_median_s": 0.00042823702096939087
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ],
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ],
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ]
+    ]
+   }
+  },
+  "t16_aperiodic_flow": {
+   "id": "t16_aperiodic_flow",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_flow_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.0031436607241630554,
+   "rows": 8928,
+   "columns": 37,
+   "arrow_bytes": 1398348,
+   "schema": {
+    "time": "timestamp[us]",
+    "taker_buy_volume": "float",
+    "taker_sell_volume": "float",
+    "taker_buy_count": "int32",
+    "taker_sell_count": "int32",
+    "volume_delta": "float",
+    "volume_delta_notional": "float",
+    "flow_entropy": "float",
+    "flow_toxicity_score": "float",
+    "taker_buy_sell_ratio": "float",
+    "taker_buy_sell_count_ratio": "float",
+    "taker_buy_sell_percentage": "float",
+    "taker_buy_sell_count_percentage": "float",
+    "taker_buy_small_order_volume": "float",
+    "taker_buy_small_order_count": "int32",
+    "taker_buy_medium_order_volume": "float",
+    "taker_buy_medium_order_count": "int32",
+    "taker_buy_large_order_volume": "float",
+    "taker_buy_large_order_count": "int32",
+    "taker_sell_small_order_volume": "float",
+    "taker_sell_small_order_count": "int32",
+    "taker_sell_medium_order_volume": "float",
+    "taker_sell_medium_order_count": "int32",
+    "taker_sell_large_order_volume": "float",
+    "taker_sell_large_order_count": "int32",
+    "taker_buy_small_order_percentage": "float",
+    "taker_buy_medium_order_percentage": "float",
+    "taker_buy_large_order_percentage": "float",
+    "taker_sell_small_order_percentage": "float",
+    "taker_sell_medium_order_percentage": "float",
+    "taker_sell_large_order_percentage": "float",
+    "taker_buy_small_order_count_percentage": "float",
+    "taker_buy_medium_order_count_percentage": "float",
+    "taker_buy_large_order_count_percentage": "float",
+    "taker_sell_small_order_count_percentage": "float",
+    "taker_sell_medium_order_count_percentage": "float",
+    "taker_sell_large_order_count_percentage": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "taker_buy_count",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "aura": {
+     "bytes": 333553,
+     "write_s": 0.7051957012154162,
+     "write_runs_s": [
+      0.5524975149892271,
+      0.7690306538715959,
+      0.7051957012154162
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0026966000000072654,
+        "clock": "cpu",
+        "cpu_median_s": 0.0026966000000072654,
+        "wall_median_s": 0.0027050208300352097
+       },
+       "window": {
+        "median_s": 0.00271680000000174,
+        "clock": "cpu",
+        "cpu_median_s": 0.00271680000000174,
+        "wall_median_s": 0.002720382995903492
+       },
+       "column": {
+        "median_s": 0.0005797999999970216,
+        "clock": "cpu",
+        "cpu_median_s": 0.0005797999999970216,
+        "wall_median_s": 0.0005724988877773285
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.003067027311772108,
+        "clock": "wall",
+        "cpu_median_s": 0.0030602599999838276,
+        "wall_median_s": 0.003067027311772108
+       },
+       "window": {
+        "median_s": 0.0028850450180470943,
+        "clock": "wall",
+        "cpu_median_s": 0.0028770899999983612,
+        "wall_median_s": 0.0028850450180470943
+       },
+       "column": {
+        "median_s": 0.0005634487606585026,
+        "clock": "wall",
+        "cpu_median_s": 0.0005756400000223039,
+        "wall_median_s": 0.0005634487606585026
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ],
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.3837890625,
+      10.78857421875,
+      11.3291015625
+     ],
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ]
+    ]
+   }
+  },
+  "t17_aperiodic_l2_liquidity": {
+   "id": "t17_aperiodic_l2_liquidity",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_l2_liquidity_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.001600782386958599,
+   "rows": 8928,
+   "columns": 17,
+   "arrow_bytes": 947484,
+   "schema": {
+    "time": "timestamp[us]",
+    "ask_agg_5": "double",
+    "bid_agg_5": "double",
+    "ask_agg_5_avg": "float",
+    "bid_agg_5_avg": "float",
+    "ask_agg_10": "double",
+    "bid_agg_10": "double",
+    "ask_agg_10_avg": "float",
+    "bid_agg_10_avg": "float",
+    "ask_agg_20": "double",
+    "bid_agg_20": "double",
+    "ask_agg_20_avg": "float",
+    "bid_agg_20_avg": "float",
+    "ask_agg_25": "double",
+    "bid_agg_25": "double",
+    "ask_agg_25_avg": "float",
+    "bid_agg_25_avg": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "ask_agg_5",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "aura": {
+     "bytes": 543152,
+     "write_s": 0.21868321113288403,
+     "write_runs_s": [
+      0.20203519379720092,
+      0.2244160519912839,
+      0.21868321113288403
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0015087399999913487,
+        "clock": "cpu",
+        "cpu_median_s": 0.0015087399999913487,
+        "wall_median_s": 0.0015107132494449615
+       },
+       "window": {
+        "median_s": 0.0016041899999947873,
+        "clock": "cpu",
+        "cpu_median_s": 0.0016041899999947873,
+        "wall_median_s": 0.0015999451279640198
+       },
+       "column": {
+        "median_s": 0.00046120000001792505,
+        "clock": "cpu",
+        "cpu_median_s": 0.00046120000001792505,
+        "wall_median_s": 0.0004613669589161873
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0019228900782763958,
+        "clock": "wall",
+        "cpu_median_s": 0.0019268900000213307,
+        "wall_median_s": 0.0019228900782763958
+       },
+       "window": {
+        "median_s": 0.0016167061403393745,
+        "clock": "wall",
+        "cpu_median_s": 0.0016172300000221185,
+        "wall_median_s": 0.0016167061403393745
+       },
+       "column": {
+        "median_s": 0.0005464791320264339,
+        "clock": "wall",
+        "cpu_median_s": 0.0005568299999936244,
+        "wall_median_s": 0.0005464791320264339
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ],
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ],
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ]
+    ]
+   }
+  },
+  "t18_aperiodic_funding": {
+   "id": "t18_aperiodic_funding",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_funding_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.0010067801922559738,
+   "rows": 8928,
+   "columns": 4,
+   "arrow_bytes": 183024,
+   "schema": {
+    "time": "timestamp[us]",
+    "funding_rate": "float",
+    "funding_rate_update_frequency": "float",
+    "funding_rate_avg_update_interval": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "time",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "aura": {
+     "bytes": 13040,
+     "write_s": 0.008748012129217386,
+     "write_runs_s": [
+      0.008585997857153416,
+      0.008748012129217386,
+      0.009841162711381912
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0005984399999761081,
+        "clock": "cpu",
+        "cpu_median_s": 0.0005984399999761081,
+        "wall_median_s": 0.0005854694172739983
+       },
+       "window": {
+        "median_s": 0.0006348100000082013,
+        "clock": "cpu",
+        "cpu_median_s": 0.0006348100000082013,
+        "wall_median_s": 0.0006286287680268288
+       },
+       "column": {
+        "median_s": 0.00036674000000402884,
+        "clock": "cpu",
+        "cpu_median_s": 0.00036674000000402884,
+        "wall_median_s": 0.00036001624539494514
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0006719203665852547,
+        "clock": "wall",
+        "cpu_median_s": 0.0006807400000070629,
+        "wall_median_s": 0.0006719203665852547
+       },
+       "window": {
+        "median_s": 0.0007018400356173515,
+        "clock": "wall",
+        "cpu_median_s": 0.000694519999996146,
+        "wall_median_s": 0.0007018400356173515
+       },
+       "column": {
+        "median_s": 0.00039071589708328247,
+        "clock": "wall",
+        "cpu_median_s": 0.00039937000002510104,
+        "wall_median_s": 0.00039071589708328247
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ],
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ]
+    ],
+    "timing_mt": [
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ],
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ]
+    ]
+   }
+  },
+  "t19_bybit_book_updates": {
+   "id": "t19_bybit_book_updates",
+   "type": "order-book updates L2",
+   "path": "tardis-bybit-2025-06-01/bybit_incremental_book_L2_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": 6000000,
+   "row_groups": null,
+   "load_s": 1.974397017620504,
+   "rows": 6000000,
+   "columns": 8,
+   "arrow_bytes": 354750000,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "is_snapshot": "bool",
+    "side": "string",
+    "price": "double",
+    "amount": "double"
+   },
+   "aura_api": "aura.write_book(path, table)",
+   "aura_info": {
+    "rows": 6000000,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748756665892000,
+    "hi": 1748757245192000,
+    "rows": 60031
+   },
+   "book": {
+    "depth_full": 64
+   },
+   "formats": {
+    "aura": {
+     "bytes": 11464900,
+     "write_s": 1.6607437510974705,
+     "write_runs_s": [
+      1.52384330984205,
+      1.808905643876642,
+      1.6607437510974705
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.41243928000000096,
+        "clock": "cpu",
+        "cpu_median_s": 0.41243928000000096,
+        "wall_median_s": 0.4151713438332081
+       },
+       "window": {
+        "median_s": 0.013929009999998243,
+        "clock": "cpu",
+        "cpu_median_s": 0.013929009999998243,
+        "wall_median_s": 0.014020327012985945
+       },
+       "column": {
+        "median_s": 0.2372043200000178,
+        "clock": "cpu",
+        "cpu_median_s": 0.2372043200000178,
+        "wall_median_s": 0.2387076453305781
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.20535827707499266,
+        "clock": "wall",
+        "cpu_median_s": 0.667051180000044,
+        "wall_median_s": 0.20535827707499266
+       },
+       "window": {
+        "median_s": 0.013637921772897243,
+        "clock": "wall",
+        "cpu_median_s": 0.013574210000001585,
+        "wall_median_s": 0.013637921772897243
+       },
+       "column": {
+        "median_s": 0.0791628691367805,
+        "clock": "wall",
+        "cpu_median_s": 0.28501099999999724,
+        "wall_median_s": 0.0791628691367805
+       }
+      }
+     }
+    }
+   },
+   "replay": {
+    "timing_1t": {
+     "top_of_book": {
+      "median_s": 0.2626818400000275,
+      "clock": "cpu",
+      "cpu_median_s": 0.2626818400000275,
+      "wall_median_s": 0.2646361170336604,
+      "depth": 1,
+      "messages": 1684011,
+      "rows_per_s": 22841320.130844876
+     },
+     "full_depth": {
+      "median_s": 1.8807477510000012,
+      "clock": "cpu",
+      "cpu_median_s": 1.8807477510000012,
+      "wall_median_s": 1.8915624879300594,
+      "depth": 64,
+      "messages": 1684011,
+      "rows_per_s": 3190220.4837463056
+     }
+    },
+    "timing_mt": {
+     "top_of_book": {
+      "median_s": 0.09666220005601645,
+      "clock": "wall",
+      "cpu_median_s": 0.3626625699999977,
+      "wall_median_s": 0.09666220005601645,
+      "depth": 1,
+      "messages": 1684011,
+      "rows_per_s": 62071833.628067195
+     },
+     "full_depth": {
+      "median_s": 0.88898870581761,
+      "clock": "wall",
+      "cpu_median_s": 3.07754169399999,
+      "wall_median_s": 0.88898870581761,
+      "depth": 64,
+      "messages": 1684011,
+      "rows_per_s": 6749242.100305147
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.27294921875,
+      10.7421875,
+      11.31103515625
+     ],
+     [
+      10.00537109375,
+      10.73046875,
+      11.28369140625
+     ]
+    ],
+    "timing_mt": [
+     [
+      10.00537109375,
+      10.73046875,
+      11.28369140625
+     ],
+     [
+      11.8173828125,
+      11.10205078125,
+      11.396484375
+     ]
+    ]
+   }
+  },
+  "t20_bybit_book25": {
+   "id": "t20_bybit_book25",
+   "type": "book snapshots top-25",
+   "path": "tardis-bybit-2025-06-01/bybit_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": 500000,
+   "row_groups": null,
+   "load_s": 3.2023852919228375,
+   "rows": 500000,
+   "columns": 104,
+   "arrow_bytes": 418000000,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "asks[0].price": "double",
+    "asks[0].amount": "double",
+    "bids[0].price": "double",
+    "bids[0].amount": "double",
+    "asks[1].price": "double",
+    "asks[1].amount": "double",
+    "bids[1].price": "double",
+    "bids[1].amount": "double",
+    "asks[2].price": "double",
+    "asks[2].amount": "double",
+    "bids[2].price": "double",
+    "bids[2].amount": "double",
+    "asks[3].price": "double",
+    "asks[3].amount": "double",
+    "bids[3].price": "double",
+    "bids[3].amount": "double",
+    "asks[4].price": "double",
+    "asks[4].amount": "double",
+    "bids[4].price": "double",
+    "bids[4].amount": "double",
+    "asks[5].price": "double",
+    "asks[5].amount": "double",
+    "bids[5].price": "double",
+    "bids[5].amount": "double",
+    "asks[6].price": "double",
+    "asks[6].amount": "double",
+    "bids[6].price": "double",
+    "bids[6].amount": "double",
+    "asks[7].price": "double",
+    "asks[7].amount": "double",
+    "bids[7].price": "double",
+    "bids[7].amount": "double",
+    "asks[8].price": "double",
+    "asks[8].amount": "double",
+    "bids[8].price": "double",
+    "bids[8].amount": "double",
+    "asks[9].price": "double",
+    "asks[9].amount": "double",
+    "bids[9].price": "double",
+    "bids[9].amount": "double",
+    "asks[10].price": "double",
+    "asks[10].amount": "double",
+    "bids[10].price": "double",
+    "bids[10].amount": "double",
+    "asks[11].price": "double",
+    "asks[11].amount": "double",
+    "bids[11].price": "double",
+    "bids[11].amount": "double",
+    "asks[12].price": "double",
+    "asks[12].amount": "double",
+    "bids[12].price": "double",
+    "bids[12].amount": "double",
+    "asks[13].price": "double",
+    "asks[13].amount": "double",
+    "bids[13].price": "double",
+    "bids[13].amount": "double",
+    "asks[14].price": "double",
+    "asks[14].amount": "double",
+    "bids[14].price": "double",
+    "bids[14].amount": "double",
+    "asks[15].price": "double",
+    "asks[15].amount": "double",
+    "bids[15].price": "double",
+    "bids[15].amount": "double",
+    "asks[16].price": "double",
+    "asks[16].amount": "double",
+    "bids[16].price": "double",
+    "bids[16].amount": "double",
+    "asks[17].price": "double",
+    "asks[17].amount": "double",
+    "bids[17].price": "double",
+    "bids[17].amount": "double",
+    "asks[18].price": "double",
+    "asks[18].amount": "double",
+    "bids[18].price": "double",
+    "bids[18].amount": "double",
+    "asks[19].price": "double",
+    "asks[19].amount": "double",
+    "bids[19].price": "double",
+    "bids[19].amount": "double",
+    "asks[20].price": "double",
+    "asks[20].amount": "double",
+    "bids[20].price": "double",
+    "bids[20].amount": "double",
+    "asks[21].price": "double",
+    "asks[21].amount": "double",
+    "bids[21].price": "double",
+    "bids[21].amount": "double",
+    "asks[22].price": "double",
+    "asks[22].amount": "double",
+    "bids[22].price": "double",
+    "bids[22].amount": "double",
+    "asks[23].price": "double",
+    "asks[23].amount": "double",
+    "bids[23].price": "double",
+    "bids[23].amount": "double",
+    "asks[24].price": "double",
+    "asks[24].amount": "double",
+    "bids[24].price": "double",
+    "bids[24].amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 500000,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "asks[0].price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748745666672000,
+    "hi": 1748745838532000,
+    "rows": 5001
+   },
+   "book": {
+    "depth_full": 25
+   },
+   "formats": {
+    "aura": {
+     "bytes": 4244859,
+     "write_s": 2.337870961986482,
+     "write_runs_s": [
+      2.53950168332085,
+      2.2080872990190983,
+      2.337870961986482
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.6569959799999765,
+        "clock": "cpu",
+        "cpu_median_s": 0.6569959799999765,
+        "wall_median_s": 0.6627125130034983
+       },
+       "window": {
+        "median_s": 0.01873900000003914,
+        "clock": "cpu",
+        "cpu_median_s": 0.01873900000003914,
+        "wall_median_s": 0.01883468497544527
+       },
+       "column": {
+        "median_s": 0.5270264899999688,
+        "clock": "cpu",
+        "cpu_median_s": 0.5270264899999688,
+        "wall_median_s": 0.53260837495327
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.2668640809133649,
+        "clock": "wall",
+        "cpu_median_s": 0.9851523499999644,
+        "wall_median_s": 0.2668640809133649
+       },
+       "window": {
+        "median_s": 0.015008590184152126,
+        "clock": "wall",
+        "cpu_median_s": 0.02077566999997771,
+        "wall_median_s": 0.015008590184152126
+       },
+       "column": {
+        "median_s": 0.15845232689753175,
+        "clock": "wall",
+        "cpu_median_s": 0.6099627699999814,
+        "wall_median_s": 0.15845232689753175
+       }
+      }
+     }
+    }
+   },
+   "replay": {
+    "timing_1t": {
+     "top_of_book": {
+      "median_s": 0.49250822099998004,
+      "clock": "cpu",
+      "cpu_median_s": 0.49250822099998004,
+      "wall_median_s": 0.496049823705107,
+      "depth": 1,
+      "messages": 500000,
+      "rows_per_s": 1015211.4800942993
+     },
+     "full_depth": {
+      "median_s": 0.6756341799999745,
+      "clock": "cpu",
+      "cpu_median_s": 0.6756341799999745,
+      "wall_median_s": 0.6798506700433791,
+      "depth": 25,
+      "messages": 500000,
+      "rows_per_s": 740045.4488552057
+     }
+    },
+    "timing_mt": {
+     "top_of_book": {
+      "median_s": 0.14369016233831644,
+      "clock": "wall",
+      "cpu_median_s": 0.5545588810000481,
+      "wall_median_s": 0.14369016233831644,
+      "depth": 1,
+      "messages": 500000,
+      "rows_per_s": 3479709.340314872
+     },
+     "full_depth": {
+      "median_s": 0.22221863502636552,
+      "clock": "wall",
+      "cpu_median_s": 0.8518986300000506,
+      "wall_median_s": 0.22221863502636552,
+      "depth": 25,
+      "messages": 500000,
+      "rows_per_s": 2250036.320944356
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      9.68701171875,
+      11.55810546875,
+      11.6796875
+     ],
+     [
+      10.65234375,
+      11.61572265625,
+      11.6953125
+     ]
+    ],
+    "timing_mt": [
+     [
+      10.65234375,
+      11.61572265625,
+      11.6953125
+     ],
+     [
+      12.19677734375,
+      11.8994140625,
+      11.78662109375
+     ]
+    ]
+   }
+  },
+  "t21_bybit_trades": {
+   "id": "t21_bybit_trades",
+   "type": "trades",
+   "path": "tardis-bybit-2025-06-01/bybit_trades_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.21134622814133763,
+   "rows": 892940,
+   "columns": 8,
+   "arrow_bytes": 88849093,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "id": "string",
+    "side": "string",
+    "price": "double",
+    "amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 892940,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748787300935000,
+    "hi": 1748787830548000,
+    "rows": 8932
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "exchange",
+     "symbol",
+     "id"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "aura": {
+     "bytes": 15314404,
+     "write_s": 0.5259706419892609,
+     "write_runs_s": [
+      0.5511164148338139,
+      0.4985820925794542,
+      0.5259706419892609
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.11541867099998626,
+        "clock": "cpu",
+        "cpu_median_s": 0.11541867099998626,
+        "wall_median_s": 0.11617197329178452
+       },
+       "window": {
+        "median_s": 0.004151619999959166,
+        "clock": "cpu",
+        "cpu_median_s": 0.004151619999959166,
+        "wall_median_s": 0.0041653006337583065
+       },
+       "column": {
+        "median_s": 0.006242259999964972,
+        "clock": "cpu",
+        "cpu_median_s": 0.006242259999964972,
+        "wall_median_s": 0.006264016963541508
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.1042804173193872,
+        "clock": "wall",
+        "cpu_median_s": 0.1316724100000215,
+        "wall_median_s": 0.1042804173193872
+       },
+       "window": {
+        "median_s": 0.004033057950437069,
+        "clock": "wall",
+        "cpu_median_s": 0.004005660000018452,
+        "wall_median_s": 0.004033057950437069
+       },
+       "column": {
+        "median_s": 0.002589426003396511,
+        "clock": "wall",
+        "cpu_median_s": 0.007093279999992319,
+        "wall_median_s": 0.002589426003396511
+       }
+      }
+     }
+    }
+   },
+   "load_average": {
+    "timing_1t": [
+     [
+      8.0634765625,
+      10.79443359375,
+      11.42138671875
+     ],
+     [
+      8.138671875,
+      10.76416015625,
+      11.408203125
+     ]
+    ],
+    "timing_mt": [
+     [
+      8.138671875,
+      10.76416015625,
+      11.408203125
+     ],
+     [
+      8.138671875,
+      10.76416015625,
+      11.408203125
+     ]
+    ]
+   }
+  }
+ }
+}
