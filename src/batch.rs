@@ -646,7 +646,7 @@ impl Batch {
             cols[px].pred_op = ffi::AURA_OP_LADDER;
             cols[px].ctx_mode = ffi::AURA_CTX_DEPTH8;
             cols[qt].pred_op = ffi::AURA_OP_STATE;
-            cols[qt].ref_a = Some(px as u8); // px < 255: a schema has at most 255 columns
+            cols[qt].ref_a = Some(px as u16); // px < MAX_COLUMNS: column numbers are u16
             cols[qt].ctx_mode = ffi::AURA_CTX_DEPTH8;
             if let Some(sn) = snap {
                 cols[sn].flags |= ffi::AURA_COL_SNAP_CLEAR;

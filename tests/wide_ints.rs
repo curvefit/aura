@@ -129,17 +129,19 @@ fn scanner_exposes_the_high_words() {
 }
 
 #[test]
-fn a_128_bit_column_is_refused_by_the_writer() {
+fn a_128_bit_column_is_written_by_the_typed_writer_only() {
+    let vals = vec![1, i128::from(i64::MAX) * 1000, -(1i128 << 100), 2];
     let b = Batch::new(vec![(
         "d",
         Column::Fixed128 {
-            values: vec![1, 2],
+            values: vals.clone(),
             scale: 2,
         },
     )])
     .unwrap();
-    let e = aura::write_to_vec(&b).unwrap_err();
-    assert!(e.to_string().contains("can be read but not written"), "{e}");
+    let f = File::from_bytes(aura::write_to_vec(&b).unwrap()).unwrap();
+    let got = f.query().finish().unwrap();
+    assert_eq!(got.column("d").unwrap().as_i128().unwrap(), &vals[..]);
     let schema = Schema::new([Col::price("d", 2)]).unwrap();
     let mut w = Writer::create_memory(&schema).unwrap();
     let e = w.write_batch(&b).unwrap_err();

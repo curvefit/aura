@@ -105,15 +105,15 @@ pub struct Col {
     /// Predictor (`ffi::AURA_OP_*`); `AURA_OP_AUTO` lets the writer choose.
     pub pred_op: u8,
     /// First reference column of the predictor.
-    pub ref_a: Option<u8>,
+    pub ref_a: Option<u16>,
     /// Second reference column of the predictor.
-    pub ref_b: Option<u8>,
+    pub ref_b: Option<u16>,
     /// Context mode (`ffi::AURA_CTX_*`); `AURA_CTX_AUTO` lets the writer choose.
     pub ctx_mode: u8,
     /// Column the context is computed from.
-    pub ctx_column: Option<u8>,
+    pub ctx_column: Option<u16>,
     /// Condition column of `AURA_COL_OMIT_WHEN_ZERO`.
-    pub cond_column: Option<u8>,
+    pub cond_column: Option<u16>,
     /// Domain hint for automatic planning: 0 generic, 1 time, 2 price, 3 quantity, 4 sequence, 5 count.
     pub domain: u8,
 }
@@ -204,14 +204,14 @@ impl Col {
     /// Keep values that are not exact at this float column's decimal scale as exceptions instead of
     /// refusing them: the column is stored as ticks, and each value off the grid (a rounding artefact such
     /// as `100.85000000000001`, a value with more decimals, `-0.0`, an infinity, NaN) is kept bit for bit
-    /// in its block. Reading such a column always gives doubles. Pick the scale with [`plan_f64_scale`].
+    /// in its block. Reading such a column always gives doubles. ([`write()`](crate::write) chooses the
+    /// scale and the exceptions itself.)
     ///
     /// ```
     /// use aura::{Batch, Col, Column, File, Schema, Writer};
     /// let mut px: Vec<f64> = (0..32).map(|i| (966_700 + i) as f64 / 10.0).collect();
     /// px[3] = 96676.70000000001; // a median interpolated one ULP above 96676.7
-    /// let (scale, off_grid) = aura::plan_f64_scale(&px);
-    /// assert_eq!((scale, off_grid), (1, 1));
+    /// let scale = 1;
     /// let schema = Schema::new([Col::float("px", scale).with_exceptions()]).unwrap();
     /// let mut w = Writer::create_memory(&schema).unwrap();
     /// w.write_batch(&Batch::new(vec![("px", Column::decimal_f64(px.clone(), scale))]).unwrap()).unwrap();
@@ -290,23 +290,6 @@ pub(crate) fn fixed_name(buf: &[c_char]) -> &str {
         .unwrap_or("")
 }
 
-/// Decimal scale for a float column whose schema column uses [`Col::with_exceptions`], and how many
-/// values miss it: the scale (`0..=18`, or [`RAW_FLOAT_SCALE`]) with the smallest estimated size when the
-/// few values off its grid are stored as exceptions. When the count is 0 the values are exact at that
-/// scale and the column needs no exceptions. NaN counts as a value off the grid.
-pub fn plan_f64_scale(values: &[f64]) -> (u8, usize) {
-    let mut miss = 0i64;
-    let s = unsafe {
-        ffi::aura_f64_plan_scale(
-            values.as_ptr(),
-            std::ptr::null(),
-            values.len() as i64,
-            &mut miss,
-        )
-    };
-    (s, miss.max(0) as usize)
-}
-
 /// Description of one column of a [`Schema`], as returned by [`Schema::column`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
@@ -370,12 +353,12 @@ pub(crate) fn ctx_name(c: u8) -> &'static str {
 
 /// Column layout of a file: names, kinds, axes, scales, child groups, time column and encoder settings.
 ///
-/// Build one from presets ([`Schema::trades`], [`Schema::book`], ...), from [`Col`] definitions with
+/// Build one from the order-book preset [`Schema::book`], from [`Col`] definitions with
 /// [`Schema::new`], or from a batch with [`Batch::infer_schema`](crate::Batch::infer_schema). An opened
 /// file reports its schema through [`File::schema`](crate::File::schema).
 #[derive(Clone)]
 pub struct Schema {
-    pub(crate) raw: ffi::AuraSchema,
+    pub(crate) raw: Box<ffi::AuraSchema>,
 }
 
 impl std::fmt::Debug for Schema {
@@ -437,34 +420,31 @@ impl Schema {
             }
         }
 
-        let mut raw = unsafe {
-            let mut s = std::mem::zeroed::<ffi::AuraSchema>();
-            ffi::aura_schema_init(&mut s);
-            s
-        };
+        let mut raw = ffi::AuraSchema::boxed();
+        unsafe { ffi::aura_schema_init(&mut *raw) };
         for c in &cols {
             let cname = CString::new(c.name.as_str()).expect("checked for NUL above");
             let idx = unsafe {
                 ffi::aura_schema_add_column(
-                    &mut raw,
+                    &mut *raw,
                     cname.as_ptr(),
                     c.phys_kind,
                     c.axis as u8,
                     c.scale,
                     c.flags,
                     c.pred_op,
-                    c.ref_a.unwrap_or(0xFF),
-                    c.ref_b.unwrap_or(0xFF),
+                    c.ref_a.unwrap_or(ffi::AURA_NO_COLUMN),
+                    c.ref_b.unwrap_or(ffi::AURA_NO_COLUMN),
                     c.ctx_mode,
-                    c.ctx_column.unwrap_or(0xFF),
+                    c.ctx_column.unwrap_or(ffi::AURA_NO_COLUMN),
                 )
             };
             let u = usize::try_from(idx)
                 .map_err(|_| Error::from_code(idx).context(format!("column '{}'", c.name)))?;
-            raw.columns[u].cond_column = c.cond_column.unwrap_or(0xFF);
+            raw.columns[u].cond_column = c.cond_column.unwrap_or(ffi::AURA_NO_COLUMN);
             raw.columns[u].unit_domain = c.domain;
             if raw.ts_column < 0 && c.axis == Axis::Parent && c.domain == 1 {
-                raw.ts_column = u as i16;
+                raw.ts_column = u as i32;
             }
         }
         Ok(Self { raw })
@@ -518,104 +498,6 @@ impl Schema {
         self
     }
 
-    /// Trades preset: `ts`, `side`, `price`, `qty` and, with `with_seq`, `seq`.
-    pub fn trades(price_decimals: u8, qty_decimals: u8, with_seq: bool) -> Result<Self> {
-        let mut cols = vec![
-            Col::timestamp("ts"),
-            Col {
-                pred_op: ffi::AURA_OP_FLIP,
-                ctx_mode: ffi::AURA_CTX_DT6,
-                ctx_column: Some(0),
-                ..Col::side("side")
-            },
-            Col {
-                pred_op: ffi::AURA_OP_SIGNED_STEP,
-                ref_a: Some(1),
-                ctx_mode: ffi::AURA_CTX_DT_FLIP4,
-                ctx_column: Some(0),
-                ..Col::price("price", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_RAW,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::qty("qty", qty_decimals)
-            },
-        ];
-        if with_seq {
-            cols.push(Col {
-                ctx_mode: ffi::AURA_CTX_DT6,
-                ctx_column: Some(0),
-                ..Col::seq("seq")
-            });
-        }
-        Self::new(cols)
-    }
-
-    /// OHLCV candles preset: `ts`, `open`, `close`, `high`, `low`, `volume`.
-    pub fn candles(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
-        Self::new([
-            Col::grid_timestamp("ts"),
-            Col {
-                pred_op: ffi::AURA_OP_STEP,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::price("open", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_DIFF,
-                ref_a: Some(1),
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::price("close", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_CLAMP_HI,
-                ref_a: Some(1),
-                ref_b: Some(2),
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::price("high", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_CLAMP_LO,
-                ref_a: Some(1),
-                ref_b: Some(2),
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::price("low", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_RAW,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::qty("volume", qty_decimals)
-            },
-        ])
-    }
-
-    /// Top-of-book quotes preset: `ts`, `bid_px`, `ask_px`, `bid_qty`, `ask_qty`.
-    pub fn quotes(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
-        Self::new([
-            Col::timestamp("ts"),
-            Col {
-                pred_op: ffi::AURA_OP_STEP,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::price("bid_px", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_DIFF,
-                ref_a: Some(1),
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::price("ask_px", price_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_RAW,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::qty("bid_qty", qty_decimals)
-            },
-            Col {
-                pred_op: ffi::AURA_OP_RAW,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::qty("ask_qty", qty_decimals)
-            },
-        ])
-    }
-
     /// 2-axis L2 order-book preset: parent `ts`, `is_snapshot`; child groups `bids` (descending) and
     /// `asks` (ascending) with child columns `price`, `qty`. Read it back with
     /// [`ReadBuilder::depth`](crate::ReadBuilder::depth).
@@ -664,7 +546,7 @@ impl Schema {
                 "time column '{name}' must be a parent Int64 column (or a decimal Float64 column)"
             )));
         }
-        self.raw.ts_column = idx as i16;
+        self.raw.ts_column = idx as i32;
         Ok(self)
     }
 

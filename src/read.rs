@@ -224,7 +224,9 @@ impl File {
 
     /// The file's schema (with the predictors the writer chose).
     pub fn schema(&self) -> Schema {
-        let raw = unsafe { *ffi::aura_file_schema(self.ptr) };
+        let mut raw = ffi::AuraSchema::boxed();
+        // SAFETY: the core's schema lives as long as the file; one plain struct copy into the box
+        unsafe { std::ptr::copy_nonoverlapping(ffi::aura_file_schema(self.ptr), &mut *raw, 1) };
         Schema { raw }
     }
 

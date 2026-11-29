@@ -1,5 +1,5 @@
 //! `range()` and `time_range()` on time columns whose stored `i64`s do not sort like their values: raw
-//! `f64` bits, `float32` / `float16` bit lanes and Python `uint64` (issue #14).
+//! `f64` bits, `float32` / `float16` bit lanes and `uint64` (issue #14).
 
 use std::ffi::CString;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
@@ -7,8 +7,10 @@ use std::ptr;
 
 use aura::{ffi, File};
 
+const NO: u16 = ffi::AURA_NO_COLUMN;
+
 /// A file with time column `t` (column 0, `kind` / `flags` / `scale`) and `v` = row number, written through
-/// the C API in blocks of 4 rows, with an optional `aura:types` entry for `t`.
+/// the C API in blocks of 4 rows, with an optional logical type for `t`.
 fn file(kind: u8, scale: u8, flags: u8, t: &[i64], f64_input: bool, py_type: Option<&str>) -> File {
     let v: Vec<i64> = (0..t.len() as i64).collect();
     unsafe {
@@ -17,28 +19,20 @@ fn file(kind: u8, scale: u8, flags: u8, t: &[i64], f64_input: bool, py_type: Opt
         s.block_target = 4;
         for (name, k, sc, fl) in [("t", kind, scale, flags), ("v", ffi::AURA_KIND_INT64, 0, 0)] {
             let n = CString::new(name).unwrap();
-            let i =
-                ffi::aura_schema_add_column(&mut s, n.as_ptr(), k, 0, sc, fl, 0, 255, 255, 0, 255);
+            let i = ffi::aura_schema_add_column(&mut s, n.as_ptr(), k, 0, sc, fl, 0, NO, NO, 0, NO);
             assert!(i >= 0);
         }
         s.ts_column = 0;
+        // the logical type of `t`: the order of its stored values follows from it (docs/SPEC.md 1.3)
+        match py_type {
+            Some("uint64") => s.columns[0].logical.type_ = ffi::AURA_T_UINT64,
+            Some("float") => s.columns[0].logical.type_ = ffi::AURA_T_FLOAT32,
+            Some("halffloat") => s.columns[0].logical.type_ = ffi::AURA_T_FLOAT16,
+            Some(other) => panic!("no logical type for {other}"),
+            None => {}
+        }
         let mut w = ptr::null_mut();
         assert_eq!(ffi::aura_writer_open_buf(&mut w, &s), 0);
-        if let Some(ty) = py_type {
-            let json = format!(
-                r#"{{"version": 1, "columns": [{{"name": "t", "type": "{ty}"{}}}, {{"name": "v", "type": "int64"}}]}}"#,
-                if ty.contains("float") {
-                    r#", "bits": true"#
-                } else {
-                    ""
-                }
-            );
-            let k = CString::new("aura:types").unwrap();
-            assert_eq!(
-                ffi::aura_writer_set_meta(w, k.as_ptr(), json.as_ptr(), json.len() as u32),
-                0
-            );
-        }
         let cols = [
             ffi::AuraColIn {
                 data: t.as_ptr() as *const _,

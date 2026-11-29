@@ -468,9 +468,6 @@ fn cell(
 ) -> String {
     let ps = py.and_then(|p| p.column(column));
     if blk.nulls(column).is_some_and(|n| n[r] != 0) {
-        if ps.is_some_and(|s| s.nan == Some(aura::py_types::NanMode::Null)) {
-            return "NaN".to_string();
-        }
         return "\\N".to_string();
     }
     let Some(c) = schema.column(column) else {
@@ -479,25 +476,6 @@ fn cell(
     if let Some(s) = ps {
         if let Some(ref enc) = s.encoding {
             match enc {
-                aura::py_types::PyEncoding::IntString => {
-                    return blk
-                        .i64_slice(column)
-                        .map(|v| v[r].to_string())
-                        .unwrap_or_default();
-                }
-                aura::py_types::PyEncoding::Template(tmpl) => {
-                    return blk
-                        .i64_slice(column)
-                        .and_then(|v| aura::py_types::format_template_one(v[r], tmpl).ok())
-                        .map(|t| escape(t.as_bytes()))
-                        .unwrap_or_default();
-                }
-                aura::py_types::PyEncoding::Uuid(form) => {
-                    return blk
-                        .bytes16_slice(column)
-                        .map(|v| aura::py_types::format_uuid(&v[r], *form))
-                        .unwrap_or_default();
-                }
                 aura::py_types::PyEncoding::Float32Bits => {
                     return blk
                         .i64_slice(column)
@@ -528,15 +506,8 @@ fn cell(
         Kind::Float64 => blk
             .f64_slice(column)
             .map(|v| {
-                let mut fv = v[r];
+                let fv = v[r];
                 if let Some(s) = ps {
-                    if s.nan == Some(aura::py_types::NanMode::Mark) {
-                        if let Some(dec) = c.decimals {
-                            if fv == aura::py_types::nan_mark(dec) {
-                                fv = f64::NAN;
-                            }
-                        }
-                    }
                     if s.is_float32 {
                         return format!("{}", fv as f32);
                     }

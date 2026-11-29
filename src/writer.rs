@@ -35,10 +35,20 @@ const MAX_BLOCK_ROWS: u32 = 1 << 24;
 /// that is dropped without `finish`, or whose `finish` fails, removes its temporary file.
 pub struct Writer {
     ptr: *mut ffi::AuraWriter,
-    round_floats: bool,
     target: Option<Target>,
     meta_count: usize,
     started: bool,
+    /// A writer from [`Writer::open`]: the core decides how columns are stored; opened at the first batch.
+    typed: Option<Typed>,
+}
+
+/// What a typed writer needs before the core writer exists, and the file's columns after.
+struct Typed {
+    opts: WriteOptions,
+    meta: Vec<(CString, Vec<u8>)>,
+    /// Column names and logical types, from the first batch.
+    names: Vec<String>,
+    types: Vec<ffi::AuraLogical>,
 }
 
 unsafe impl Send for Writer {}
@@ -96,9 +106,9 @@ impl Writer {
         let tmp = create_temp(dest)?;
         let mut w = Self {
             ptr: ptr::null_mut(),
-            round_floats: false,
             meta_count: 0,
             started: false,
+            typed: None,
             target: Some(Target {
                 tmp,
                 dest: dest.to_path_buf(),
@@ -107,7 +117,7 @@ impl Writer {
         let tmp = &w.target.as_ref().expect("set above").tmp;
         let cpath = path_cstring(tmp)?;
         let mut ptr = ptr::null_mut();
-        let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &schema.raw) };
+        let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &*schema.raw) };
         if rc == ffi::AURA_ERR_IO {
             return Err(Error::io("cannot create", dest, io::Error::last_os_error()));
         }
@@ -120,13 +130,51 @@ impl Writer {
     pub fn create_memory(schema: &Schema) -> Result<Self> {
         check_writer_schema(schema)?;
         let mut ptr = ptr::null_mut();
-        check(unsafe { ffi::aura_writer_open_buf(&mut ptr, &schema.raw) })?;
+        check(unsafe { ffi::aura_writer_open_buf(&mut ptr, &*schema.raw) })?;
         Ok(Self {
             ptr,
-            round_floats: false,
             target: None,
             meta_count: 0,
             started: false,
+            typed: None,
+        })
+    }
+
+    /// Writer for the file at `path` that leaves every storage decision to the core: batches are flat
+    /// tables of typed columns, and how each column is stored (decimal scale, exceptions, nulls, the time
+    /// column, the column order, the predictors) is chosen from the first rows, so the file is the one the
+    /// Python binding writes for the same data. A [`Column::Float64`] with a decimal scale (not
+    /// [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE)) states that scale; values off it are kept exactly.
+    pub fn open(path: impl AsRef<Path>, opts: &WriteOptions) -> Result<Self> {
+        let dest = path.as_ref();
+        if dest.is_dir() {
+            return Err(Error::io(
+                "cannot create",
+                dest,
+                io::Error::other("is a directory"),
+            ));
+        }
+        let tmp = create_temp(dest)?;
+        Ok(Self {
+            ptr: ptr::null_mut(),
+            meta_count: 0,
+            started: false,
+            typed: Some(Typed::new(opts)),
+            target: Some(Target {
+                tmp,
+                dest: dest.to_path_buf(),
+            }),
+        })
+    }
+
+    /// [`Writer::open`] into memory; get the bytes with [`Writer::finish_into_vec`].
+    pub fn open_memory(opts: &WriteOptions) -> Result<Self> {
+        Ok(Self {
+            ptr: ptr::null_mut(),
+            meta_count: 0,
+            started: false,
+            typed: Some(Typed::new(opts)),
+            target: None,
         })
     }
 
@@ -138,18 +186,6 @@ impl Writer {
             }
         }
         check(rc)
-    }
-
-    /// Whether float columns with a decimal scale may round values that are not exact at that scale
-    /// (default `false`).
-    ///
-    /// With rounding off, writing a value `x` to a `Column::Float64` with decimal scale `s` is an error
-    /// unless `round(x * 10^s) / 10^s` gives back exactly `x` (so NaN, infinities and `-0.0` are errors
-    /// too). With rounding on, finite values are rounded to `s` decimals; NaN, infinities and values with
-    /// `|x| * 10^s > 2^53` are still errors. Raw floats ([`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE)) are
-    /// never rounded.
-    pub fn set_float_rounding(&mut self, round: bool) {
-        self.round_floats = round;
     }
 
     /// Add a user metadata entry (read back with [`File::metadata`](crate::File::metadata)).
@@ -183,6 +219,11 @@ impl Writer {
         }
         let ckey = CString::new(key)
             .map_err(|_| Error::custom(format!("metadata key {key:?} contains a NUL byte")))?;
+        if let Some(t) = &mut self.typed {
+            t.meta.push((ckey, value.to_vec()));
+            self.meta_count += 1;
+            return Ok(());
+        }
         check(unsafe {
             ffi::aura_writer_set_meta(
                 self.ptr,
@@ -369,7 +410,7 @@ impl Writer {
                 if *scale != crate::RAW_FLOAT_SCALE
                     && sl.column_flags & ffi::AURA_COL_EXCEPTIONS == 0
                 {
-                    check_float_column(name, values, bc.nulls(), *scale, self.round_floats)?;
+                    check_float_column(name, values, bc.nulls(), *scale)?;
                 }
             }
             if s.key_mode == ffi::AURA_KEY_GROUP_PRICE && sl.axis == 1 {
@@ -434,6 +475,9 @@ impl Writer {
     /// not affect the file; an error for such rows (a value out of range) can therefore surface in a later
     /// call or in `finish`.
     pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
+        if self.typed.is_some() {
+            return self.write_typed(batch);
+        }
         let cols = self.match_batch(batch)?;
         if batch.parent_rows() > 0 {
             self.started = true;
@@ -526,8 +570,9 @@ impl Writer {
                 "finish on an in-memory writer would drop the file; use finish_into_vec to get its bytes",
             ));
         }
+        self.typed_ready()?;
         let rc = unsafe { ffi::aura_writer_finish(self.ptr) };
-        self.check_io(rc, "cannot write")?;
+        self.check_core(rc, "cannot write")?;
         unsafe { ffi::aura_writer_close(self.ptr) };
         self.ptr = ptr::null_mut();
         if let Some(t) = &self.target {
@@ -548,7 +593,9 @@ impl Writer {
                 "finish_into_vec needs an in-memory writer (Writer::create_memory); use finish",
             ));
         }
-        check(unsafe { ffi::aura_writer_finish(self.ptr) })?;
+        self.typed_ready()?;
+        let rc = unsafe { ffi::aura_writer_finish(self.ptr) };
+        self.check_core(rc, "cannot write")?;
         let mut len: i64 = 0;
         let p = unsafe { ffi::aura_writer_buf_data(self.ptr, &mut len) };
         let len = usize::try_from(len).map_err(|_| Error::from_code(ffi::AURA_ERR_ARGS))?;
@@ -586,13 +633,12 @@ pub enum TimeColumn {
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     time_column: TimeColumn,
-    round_floats: bool,
     block_size: Option<u32>,
     profile: Option<Profile>,
 }
 
 impl WriteOptions {
-    /// Default options: automatic time column, no float rounding, default block size and profile.
+    /// Default options: automatic time column, default block size and profile.
     pub fn new() -> Self {
         Self::default()
     }
@@ -606,12 +652,6 @@ impl WriteOptions {
     /// Write the file without a time column (see [`Schema::without_time_column`]).
     pub fn no_time_column(mut self) -> Self {
         self.time_column = TimeColumn::None;
-        self
-    }
-
-    /// Allow rounding of decimal float columns (see [`Writer::set_float_rounding`]).
-    pub fn round_floats(mut self, yes: bool) -> Self {
-        self.round_floats = yes;
         self
     }
 
@@ -644,8 +684,8 @@ impl WriteOptions {
     }
 }
 
-/// Write `batch` to a file with a schema inferred from it ([`Batch::infer_schema`]) and automatic
-/// predictor and time-column choice.
+/// Write `batch` to a file. A flat batch goes through [`Writer::open`] (the core decides how each column
+/// is stored); a batch with groups (an order book) through the schema [`Batch::infer_schema`] gives.
 pub fn write(path: impl AsRef<Path>, batch: &Batch) -> Result<()> {
     write_with(path, batch, &WriteOptions::default())
 }
@@ -657,20 +697,331 @@ pub fn write_to_vec(batch: &Batch) -> Result<Vec<u8>> {
 
 /// [`write()`] with options.
 pub fn write_with(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) -> Result<()> {
-    let schema = opts.schema_for(batch)?;
-    let mut w = Writer::create(path, &schema)?;
-    w.set_float_rounding(opts.round_floats);
+    let mut w = if batch.groups().is_empty() {
+        Writer::open(path, opts)?
+    } else {
+        Writer::create(path, &opts.schema_for(batch)?)?
+    };
     w.write_batch(batch)?;
     w.finish()
 }
 
 /// [`write_to_vec`] with options.
 pub fn write_to_vec_with(batch: &Batch, opts: &WriteOptions) -> Result<Vec<u8>> {
-    let schema = opts.schema_for(batch)?;
-    let mut w = Writer::create_memory(&schema)?;
-    w.set_float_rounding(opts.round_floats);
+    let mut w = if batch.groups().is_empty() {
+        Writer::open_memory(opts)?
+    } else {
+        Writer::create_memory(&opts.schema_for(batch)?)?
+    };
     w.write_batch(batch)?;
     w.finish_into_vec()
+}
+
+impl Typed {
+    fn new(opts: &WriteOptions) -> Self {
+        Self {
+            opts: opts.clone(),
+            meta: Vec::new(),
+            names: Vec::new(),
+            types: Vec::new(),
+        }
+    }
+}
+
+/// The logical type a batch column gives the typed writer.
+fn logical_of(name: &str, c: &Column) -> Result<ffi::AuraLogical> {
+    let mut t = ffi::AuraLogical::of(ffi::AURA_T_INT64);
+    match c {
+        Column::Int64(_) | Column::Fixed64 { scale: 0, .. } => {}
+        Column::Fixed64 { scale, .. } => {
+            t.type_ = ffi::AURA_T_DECIMAL;
+            t.dec_width = 8;
+            t.dec_precision = 18;
+            t.dec_scale = *scale;
+        }
+        Column::Fixed128 { scale, .. } => {
+            t.type_ = ffi::AURA_T_DECIMAL;
+            t.dec_width = 16;
+            t.dec_precision = 38;
+            t.dec_scale = *scale;
+        }
+        Column::Float64 { .. } => t.type_ = ffi::AURA_T_FLOAT64,
+        Column::Bool(_) => t.type_ = ffi::AURA_T_BOOL,
+        Column::Bytes16(_) => {
+            t.type_ = ffi::AURA_T_FIXED_BINARY;
+            t.fixed_width = 16;
+        }
+        Column::Str { .. } => t.type_ = ffi::AURA_T_STRING,
+        Column::Binary { .. } => t.type_ = ffi::AURA_T_BINARY,
+        #[allow(unreachable_patterns)]
+        _ => {
+            return Err(Error::custom(format!(
+                "column '{name}': {} cannot be written",
+                c.variant_name()
+            )))
+        }
+    }
+    Ok(t)
+}
+
+fn same_type(a: &ffi::AuraLogical, b: &ffi::AuraLogical) -> bool {
+    (
+        a.type_,
+        a.dec_width,
+        a.dec_precision,
+        a.dec_scale,
+        a.fixed_width,
+    ) == (
+        b.type_,
+        b.dec_width,
+        b.dec_precision,
+        b.dec_scale,
+        b.fixed_width,
+    )
+}
+
+/// Buffers that must live until the core has taken a batch.
+#[derive(Default)]
+struct Keep {
+    bytes: Vec<Vec<u8>>,
+    offsets: Vec<Vec<i64>>,
+}
+
+/// One batch column as the core's Arrow-layout input.
+fn array_in(c: &BatchColumn, keep: &mut Keep) -> ffi::AuraArrayIn {
+    let mut a = ffi::AuraArrayIn {
+        values: ptr::null(),
+        offsets: ptr::null(),
+        validity: ptr::null(),
+        offset: 0,
+        flags: 0,
+        dict_offsets: ptr::null(),
+        dict_bytes: ptr::null(),
+        dict_len: 0,
+    };
+    if let Some(n) = c.nulls() {
+        a.validity = n.as_ptr();
+        a.flags |= ffi::AURA_IN_NULL_BYTES;
+    }
+    let mut dict = |strings: Vec<&[u8]>, ids: &Vec<i32>, a: &mut ffi::AuraArrayIn| {
+        let mut bytes = Vec::with_capacity(strings.iter().map(|s| s.len()).sum());
+        let mut offs = Vec::with_capacity(strings.len() + 1);
+        offs.push(0i64);
+        for s in &strings {
+            bytes.extend_from_slice(s);
+            offs.push(bytes.len() as i64);
+        }
+        a.values = ids.as_ptr() as *const c_void;
+        a.dict_len = strings.len() as i64;
+        a.flags |= ffi::AURA_IN_DICT | ffi::AURA_IN_OFFSETS64;
+        a.dict_offsets = offs.as_ptr() as *const c_void;
+        a.dict_bytes = bytes.as_ptr();
+        keep.bytes.push(bytes);
+        keep.offsets.push(offs);
+    };
+    match c.data() {
+        Column::Int64(v) | Column::Fixed64 { values: v, .. } => {
+            a.values = v.as_ptr() as *const c_void
+        }
+        Column::Fixed128 { values, .. } => a.values = values.as_ptr() as *const c_void,
+        Column::Float64 { values, .. } => a.values = values.as_ptr() as *const c_void,
+        Column::Bool(v) => {
+            a.values = v.as_ptr() as *const c_void; // bool is one byte, 0 or 1
+            a.flags |= ffi::AURA_IN_BOOL_BYTES;
+        }
+        Column::Bytes16(v) => a.values = v.as_ptr() as *const c_void,
+        Column::Str { ids, dict: d } => dict(d.iter().map(|s| s.as_bytes()).collect(), ids, &mut a),
+        Column::Binary { ids, dict: d } => {
+            dict(d.iter().map(|s| s.as_slice()).collect(), ids, &mut a)
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+    a
+}
+
+/// The core's text for the last failure on this thread.
+fn last_error() -> String {
+    let p = unsafe { ffi::aura_last_error() };
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl Writer {
+    /// An error from the core with its message (aura_last_error), the target path for I/O errors.
+    fn check_core(&self, rc: c_int, what: &str) -> Result<()> {
+        if rc == ffi::AURA_OK {
+            return Ok(());
+        }
+        if self.typed.is_none() {
+            return self.check_io(rc, what);
+        }
+        let msg = last_error();
+        let mut e = if msg.is_empty() {
+            Error::from_code(rc)
+        } else {
+            Error::new(ErrorKind::from_code(rc), msg)
+        };
+        if let Some(t) = &self.target {
+            e = e.at(what, &t.dest);
+        }
+        Err(e)
+    }
+
+    /// A typed writer that never got a batch cannot finish: it knows no columns.
+    fn typed_ready(&self) -> Result<()> {
+        if self.typed.is_some() && self.ptr.is_null() {
+            return Err(Error::custom(
+                "nothing was written: call write_batch with at least one batch (an empty one is fine)",
+            ));
+        }
+        Ok(())
+    }
+
+    fn open_typed(&mut self, batch: &Batch) -> Result<()> {
+        let t = self.typed.as_mut().expect("typed writer");
+        let mut names = Vec::new();
+        let mut cnames = Vec::new();
+        let mut specs = Vec::new();
+        for bc in batch.columns() {
+            let lg = logical_of(bc.name(), bc.data())?;
+            let cn = CString::new(bc.name()).map_err(|_| {
+                Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
+            })?;
+            names.push(bc.name().to_string());
+            t.types.push(lg);
+            cnames.push(cn);
+        }
+        for (cn, lg) in cnames.iter().zip(&t.types) {
+            specs.push(ffi::AuraColumnSpec {
+                name: cn.as_ptr(),
+                type_: *lg,
+            });
+        }
+        let ts_name;
+        let mut rels = Vec::new();
+        let mut flags = 0u32;
+        match &t.opts.time_column {
+            TimeColumn::Auto => {}
+            TimeColumn::None => flags |= ffi::AURA_W_NO_TIME,
+            TimeColumn::Named(n) => {
+                ts_name = CString::new(n.as_str())
+                    .map_err(|_| Error::custom(format!("time column {n:?} contains a NUL byte")))?;
+                rels.push(ffi::AuraRelation {
+                    kind: ffi::AURA_REL_TIME,
+                    code: 0,
+                    column: ts_name.as_ptr(),
+                });
+            }
+        }
+        for (i, bc) in batch.columns().iter().enumerate() {
+            if let Column::Float64 { scale, .. } = bc.data() {
+                if *scale != crate::RAW_FLOAT_SCALE {
+                    rels.push(ffi::AuraRelation {
+                        kind: ffi::AURA_REL_SCALE,
+                        code: *scale,
+                        column: cnames[i].as_ptr(),
+                    });
+                }
+            }
+        }
+        let meta: Vec<ffi::AuraMeta> = t
+            .meta
+            .iter()
+            .map(|(k, v)| ffi::AuraMeta {
+                key: k.as_ptr(),
+                value: v.as_ptr(),
+                value_len: v.len() as u32,
+            })
+            .collect();
+        let opt = ffi::AuraWriteOptions {
+            flags,
+            block_rows: t.opts.block_size.unwrap_or(0),
+            profile: t
+                .opts
+                .profile
+                .map_or(ffi::AURA_PROFILE_DEFAULT, |p| p as u8),
+            meta: meta.as_ptr(),
+            nmeta: meta.len() as u32,
+            relations: rels.as_ptr(),
+            nrelations: rels.len() as u32,
+        };
+        let cpath = match &self.target {
+            Some(tg) => Some(path_cstring(&tg.tmp)?),
+            None => None,
+        };
+        let mut p = ptr::null_mut();
+        let rc = unsafe {
+            ffi::aura_writer_open(
+                &mut p,
+                cpath.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+                specs.as_ptr(),
+                specs.len() as u32,
+                &opt,
+            )
+        };
+        if rc != ffi::AURA_OK {
+            t.types.clear();
+            return self.check_core(rc, "cannot create");
+        }
+        t.names = names;
+        self.ptr = p;
+        Ok(())
+    }
+
+    fn write_typed(&mut self, batch: &Batch) -> Result<()> {
+        if !batch.groups().is_empty() {
+            return Err(Error::custom(
+                "Writer::open takes flat batches; write an order book with Writer::create and Schema::book",
+            ));
+        }
+        if self.ptr.is_null() {
+            self.open_typed(batch)?;
+        }
+        let t = self.typed.as_ref().expect("typed writer");
+        let mut by: Vec<Option<&BatchColumn>> = vec![None; t.names.len()];
+        for bc in batch.columns() {
+            let Some(i) = t.names.iter().position(|n| n == bc.name()) else {
+                return Err(Error::custom(format!(
+                    "batch column '{}' is not a column of the file (its columns: {})",
+                    bc.name(),
+                    t.names.join(", ")
+                )));
+            };
+            let lg = logical_of(bc.name(), bc.data())?;
+            if !same_type(&lg, &t.types[i]) {
+                return Err(Error::custom(format!(
+                    "column '{}': this batch has {}, the file's column has another type; every batch must \
+                     use the same column types",
+                    bc.name(),
+                    bc.data().variant_name()
+                )));
+            }
+            by[i] = Some(bc);
+        }
+        if let Some(i) = by.iter().position(Option::is_none) {
+            return Err(Error::custom(format!(
+                "batch is missing column '{}'",
+                t.names[i]
+            )));
+        }
+        let mut keep = Keep::default();
+        let arrays: Vec<ffi::AuraArrayIn> = by
+            .iter()
+            .map(|bc| array_in(bc.expect("checked above"), &mut keep))
+            .collect();
+        let rc = unsafe {
+            ffi::aura_writer_write(self.ptr, arrays.as_ptr(), batch.parent_rows() as i64)
+        };
+        if batch.parent_rows() > 0 {
+            self.started = true;
+        }
+        self.check_core(rc, "cannot write")
+    }
 }
 
 fn axis_word(a: Axis) -> &'static str {
@@ -696,36 +1047,9 @@ fn expected_variant(sl: &ffi::AuraColumn) -> String {
     }
 }
 
-/// Largest tick magnitude the core converts exactly (2^53).
-const TICK_LIMIT: f64 = 9_007_199_254_740_992.0;
-
-/// Check that every non-null value of a decimal float column can be stored at `scale`: exactly, or
-/// (with `round`) after rounding to `scale` decimals.
-fn check_float_column(
-    name: &str,
-    values: &[f64],
-    nulls: Option<&[u8]>,
-    scale: u8,
-    round: bool,
-) -> Result<()> {
-    let is_null = |r: usize| nulls.is_some_and(|n| n[r] != 0);
-    if round {
-        let p10 = 10f64.powi(i32::from(scale));
-        for (r, &x) in values.iter().enumerate() {
-            let t = x * p10;
-            if !is_null(r) && !(-TICK_LIMIT..=TICK_LIMIT).contains(&t) {
-                return Err(Error::new(
-                    ErrorKind::OutOfRange,
-                    format!(
-                        "column '{name}' row {r}: {x:?} cannot be stored with {scale} decimals \
-                         (only finite values with |x| * 10^{scale} <= 2^53); store the column as \
-                         raw floats (Col::float_raw, Column::raw_f64)"
-                    ),
-                ));
-            }
-        }
-        return Ok(());
-    }
+/// Check that every non-null value of a decimal float column is exact at `scale` (the explicit-schema
+/// writer; the core would round it).
+fn check_float_column(name: &str, values: &[f64], nulls: Option<&[u8]>, scale: u8) -> Result<()> {
     let first = unsafe {
         ffi::aura_f64_first_inexact(
             values.as_ptr(),
@@ -741,7 +1065,7 @@ fn check_float_column(
             format!(
                 "column '{name}' row {r}: {x:?} is not exactly representable with {scale} decimals; \
                  store the column as raw floats (Col::float_raw, Column::raw_f64), use a larger \
-                 scale, or allow rounding with Writer::set_float_rounding"
+                 scale, or keep it with exceptions (Col::with_exceptions)"
             ),
         ));
     }
