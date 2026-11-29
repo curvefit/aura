@@ -20,13 +20,15 @@ extern "C" {
 #define AURA_MAX_META        32
 #define AURA_DEFAULT_BLOCK 65536
 #define AURA_LADDER_LEAD      0x01 /* AuraSlot.pred_param of a LADDER slot: ladder mode 2 in every block */
-#define AURA_LADDER_LEAD_AUTO 0x02 /* ... or in the blocks where it costs little (writer choice per block) */
+#define AURA_LADDER_LEAD_AUTO 0x02 /* ... or mode 2 or 3 in the blocks where it costs little (writer's choice) */
+#define AURA_LADDER_PREV      0x04 /* ... or mode 2 or 3, the cheaper in the first block, in every block */
 
 /* Container header flags */
 enum {
     AURA_F_CHILD_AXIS  = 0x01,
     AURA_F_HAS_META    = 0x02,
-    AURA_F_LADDER_LEAD = 0x04  /* book prices coded without the book: blocks may use ladder mode 2 */
+    AURA_F_LADDER_LEAD = 0x04, /* book prices coded without the book: a block uses ladder mode 2; only then may one */
+    AURA_F_LADDER_PREV = 0x08  /* ... walked over the previous message's levels: a block uses ladder mode 3 */
 };
 
 /* Physical value kinds */
@@ -130,7 +132,10 @@ typedef struct {
     uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
                               LADDER: AURA_LADDER_LEAD to code prices without the book (ladder mode 2 in every
                               block), so a read of the prices alone skips the book replay; AURA_LADDER_LEAD_AUTO
-                              to do so in the blocks where it costs little. Not stored. */
+                              to do so in the blocks where it costs little; AURA_LADDER_PREV (takes precedence)
+                              for ladder mode 2 or 3, whichever the first block finds cheaper, in every block (mode 3
+                              also codes them without the book but walks the levels of the side's previous message:
+                              snapshot books). Not stored. */
     uint8_t _pad[4];
 } AuraSlot;
 

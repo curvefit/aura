@@ -2344,7 +2344,8 @@ typedef struct {
     uint8_t shift_ready;
     int8_t  ref_shift;
     uint8_t ladder_mode;
-    uint8_t ladder_used; /* bit m: a block written so far uses ladder mode m (the writer's prefix flag of mode 2) */
+    uint8_t ladder_used; /* bit m: a block written so far uses ladder mode m (the writer's prefix flags of modes 2, 3) */
+    uint8_t ladder_deny; /* bit m: no later block may use ladder mode m (2, 3): the header is out without its flag */
 } SlotHint;
 
 /* Encode an integer/special lane into length-prefixed block bytes.
@@ -6876,6 +6877,210 @@ static int enc_exceptions(BufW *out, const AuraSlot *sl, const AuraColIn *in, in
     return rc;
 }
 
+/* ---- Ladder mode 3 (7.5) ------------------------------------------------------------------------------
+   The first price of a group's run against the group's lead price, as mode 2; each later price against the
+   nearest price strictly beyond the row before it among the rows of the same group in the block's previous
+   message that had any (the walk of mode 1, over that message's own level list instead of the book). Prices
+   then decode from the price lane and the group counts alone, and a snapshot that lists the levels it listed
+   before costs residual 0 per level, as in mode 1. */
+typedef struct {
+    const int64_t *r;    /* the previous run's prices, in the group's direction (falling if dir < 0) */
+    int64_t        n;
+    int64_t        j;    /* first index of r strictly beyond the last q */
+    int64_t        lastq;
+    int            dir, started;
+    int64_t       *tmp;  /* a sorted copy when the previous run was not in the group's direction */
+    int64_t        tcap;
+} PrevWalk;
+
+static int cmp_i64_asc(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+/* Point w at the previous run (n prices at r), sorted in the group's direction; -2 without memory */
+static int prev_walk_set(PrevWalk *w, const int64_t *r, int64_t n, int dir) {
+    w->dir = dir;
+    w->started = 0;
+    w->j = 0;
+    int sorted = 1;
+    for (int64_t k = 1; k < n && sorted; k++) sorted = dir < 0 ? r[k] <= r[k - 1] : r[k] >= r[k - 1];
+    if (sorted) {
+        w->r = r;
+        w->n = n;
+        return 0;
+    }
+    if (w->tcap < n) {
+        int64_t *t = (int64_t *)realloc(w->tmp, sizeof(int64_t) * (size_t)n);
+        if (!t) return -2;
+        w->tmp = t;
+        w->tcap = n;
+    }
+    memcpy(w->tmp, r, sizeof(int64_t) * (size_t)n);
+    qsort(w->tmp, (size_t)n, sizeof(int64_t), cmp_i64_asc);
+    if (dir < 0)
+        for (int64_t a = 0, b = n - 1; a < b; a++, b--) { int64_t t = w->tmp[a]; w->tmp[a] = w->tmp[b]; w->tmp[b] = t; }
+    w->r = w->tmp;
+    w->n = n;
+    return 0;
+}
+
+/* G of mode 3 for the row after q: q's distance to the nearest previous price strictly beyond it, else 1 */
+static inline int64_t prev_walk_gap(PrevWalk *w, int64_t q) {
+    const int64_t *r = w->r;
+    const int64_t n = w->n;
+    const int down = w->dir < 0;
+    int64_t j;
+    if (w->started && (down ? q <= w->lastq : q >= w->lastq)) {
+        j = w->j; /* q moved away from the best: the first price beyond it is not before the last one */
+    } else {
+        int64_t lo = 0, hi = n; /* the prices beyond q are a suffix of r */
+        while (lo < hi) {
+            int64_t mid = lo + (hi - lo) / 2;
+            if (down ? r[mid] < q : r[mid] > q) hi = mid; else lo = mid + 1;
+        }
+        j = lo;
+    }
+    while (j < n && !(down ? r[j] < q : r[j] > q)) j++;
+    w->j = j;
+    w->lastq = q;
+    w->started = 1;
+    if (j >= n) return 1;
+    return (int64_t)(down ? (uint64_t)q - (uint64_t)r[j] : (uint64_t)r[j] - (uint64_t)q);
+}
+
+/* Writer: mode 3 residuals of a block's prices px (child rows, per message the groups in order) */
+static int ladder_prev_residuals(const AuraSchema *s, const int64_t *px, int64_t *const *gc, const int64_t *init_px,
+                                 int64_t n_parent, int64_t *res) {
+    int64_t lead[AURA_MAX_GROUPS] = {0}, prev_pos[AURA_MAX_GROUPS] = {0}, prev_cnt[AURA_MAX_GROUPS] = {0};
+    uint8_t has[AURA_MAX_GROUPS] = {0};
+    PrevWalk w = {0};
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        for (int g = 0; g < s->num_groups; g++) {
+            int64_t cnt = gc[g][m];
+            if (cnt <= 0) continue;
+            int dir = s->group_dirs[g];
+            if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
+            const int64_t *p = px + pos;
+            res[pos] = has[g] ? (dir < 0 ? wdiff(lead[g], p[0]) : wdiff(p[0], lead[g])) : wdiff(p[0], init_px[g]);
+            if (cnt > 1 && prev_walk_set(&w, px + prev_pos[g], prev_cnt[g], dir) < 0) { free(w.tmp); return -2; }
+            for (int64_t k = 1; k < cnt; k++) {
+                int64_t gap = dir < 0 ? wdiff(p[k - 1], p[k]) : wdiff(p[k], p[k - 1]);
+                res[pos + k] = wdiff(gap, prev_walk_gap(&w, p[k - 1]));
+            }
+            lead[g] = p[0];
+            has[g] = 1;
+            prev_pos[g] = pos;
+            prev_cnt[g] = cnt;
+            pos += cnt;
+        }
+    }
+    free(w.tmp);
+    return 0;
+}
+
+/* One run of a mode 3 block: p[0] is set; the later prices from residuals r against the previous run R (in
+   the group's direction, falling when `down`). A run that lists the previous run's levels again (the common
+   snapshot) is R itself: with R strictly ordered, p[0] == R[0] and every residual 0, each walk lands on the
+   next level of R. Otherwise a cursor walks R, moving back by binary search when a price moves back. */
+static inline __attribute__((always_inline)) int prev_run(const int64_t *R, int64_t nR, int strict, const int64_t *r,
+                                                         int64_t *p, int64_t cnt, const int down) {
+    if (strict && cnt <= nR && p[0] == R[0]) {
+        int64_t acc = 0;
+        for (int64_t k = 1; k < cnt; k++) acc |= r[k];
+        if (!acc) { memcpy(p + 1, R + 1, sizeof(int64_t) * (size_t)(cnt - 1)); return 1; }
+    }
+    int64_t j = 0; /* the first row starts the cursor at the top of R (rows usually start near its best) */
+    int64_t lastq = p[0];
+    int started = 1;
+    for (int64_t k = 1; k < cnt; k++) {
+        int64_t q = p[k - 1];
+        if (k == 1) lastq = q;
+        if (!started || (down ? q > lastq : q < lastq)) {
+            int64_t lo = 0, hi = nR;
+            while (lo < hi) {
+                int64_t mid = lo + (hi - lo) / 2;
+                if (down ? R[mid] < q : R[mid] > q) hi = mid; else lo = mid + 1;
+            }
+            j = lo;
+            started = 1;
+        }
+        while (j < nR && (down ? R[j] >= q : R[j] <= q)) j++;
+        lastq = q;
+        int64_t G = j < nR ? (int64_t)(down ? (uint64_t)q - (uint64_t)R[j] : (uint64_t)R[j] - (uint64_t)q) : 1;
+        int64_t step = wadd(r[k], G);
+        p[k] = down ? wdiff(q, step) : wadd(q, step);
+    }
+    return 0;
+}
+
+/* Reader state of mode 3 across a block: per group its lead price and where its previous run is */
+typedef struct {
+    int64_t  lead[AURA_MAX_GROUPS], prev_pos[AURA_MAX_GROUPS], prev_cnt[AURA_MAX_GROUPS];
+    uint8_t  has[AURA_MAX_GROUPS], known[AURA_MAX_GROUPS], rsorted[AURA_MAX_GROUPS], rstrict[AURA_MAX_GROUPS];
+    PrevWalk w;
+} PrevState;
+
+/* The prices of one run of group g (cnt rows at px + pos) from its residuals */
+static inline int prev_rebuild_run(PrevState *st, int g, int dir, const int64_t *res, int64_t *px, int64_t pos,
+                                   int64_t cnt, int64_t init_px_g) {
+    const int64_t *r = res + pos;
+    int64_t *p = px + pos;
+    p[0] = st->has[g] ? (dir < 0 ? wdiff(st->lead[g], r[0]) : wadd(st->lead[g], r[0])) : wadd(init_px_g, r[0]);
+    int copied = 0;
+    if (cnt > 1) {
+        const int64_t *R = px + st->prev_pos[g];
+        int64_t nR = st->prev_cnt[g];
+        if (!st->known[g]) { /* is the previous run in the group's direction (strictly)? */
+            int sorted = 1, strict = 1;
+            for (int64_t k = 1; k < nR; k++) {
+                int64_t a = R[k - 1], b = R[k];
+                sorted &= dir < 0 ? b <= a : b >= a;
+                strict &= a != b;
+            }
+            st->rsorted[g] = (uint8_t)sorted;
+            st->rstrict[g] = (uint8_t)(sorted && strict);
+        }
+        int strict = st->rstrict[g];
+        if (!st->rsorted[g]) {
+            if (prev_walk_set(&st->w, R, nR, dir) < 0) return -2;
+            R = st->w.r;
+            strict = 0;
+        }
+        copied = dir < 0 ? prev_run(R, nR, strict, r, p, cnt, 1) : prev_run(R, nR, strict, r, p, cnt, 0);
+    }
+    st->known[g] = (uint8_t)copied; /* a copy of a strictly ordered run is one too */
+    st->lead[g] = p[0];
+    st->has[g] = 1;
+    st->prev_pos[g] = pos;
+    st->prev_cnt[g] = cnt;
+    return 0;
+}
+
+/* Reader: the prices of a mode 3 block from its residuals (the inverse of ladder_prev_residuals) */
+static int ladder_prev_prices(const AuraSchema *s, const int64_t *res, int64_t *px, int64_t *const *gc,
+                              const int64_t *init_px, int64_t n_parent) {
+    PrevState st;
+    memset(&st, 0, sizeof(st));
+    int dirs[AURA_MAX_GROUPS];
+    for (int g = 0; g < s->num_groups; g++) {
+        int dir = s->group_dirs[g];
+        dirs[g] = dir ? dir : ((g == 0 && s->num_groups >= 2) ? -1 : 1);
+    }
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        for (int g = 0; g < s->num_groups; g++) {
+            int64_t cnt = gc[g][m];
+            if (cnt <= 0) continue;
+            if (prev_rebuild_run(&st, g, dirs[g], res, px, pos, cnt, init_px[g]) < 0) { free(st.w.tmp); return -2; }
+            pos += cnt;
+        }
+    }
+    free(st.w.tmp);
+    return 0;
+}
+
 static int encode_block(const AuraSchema *s, BookHT *bht,
                         const SlotHint *in_hints, SlotHint *out_hints,
                         int64_t n_parent, int64_t n_child,
@@ -6913,6 +7118,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     int64_t *gc_local[AURA_MAX_GROUPS] = {0};
     int64_t *ladder_res = NULL, *ladder_walk = NULL;
     int64_t *lead_r0 = NULL;  /* LEAD_AUTO deciding: the first rows' mode-2 residuals (others unused) */
+    int64_t *prev_res = NULL; /* LEAD_AUTO deciding: the mode-3 residuals */
     uint8_t *is_first = NULL;
     int ladder_mode = 0; /* 0: gap to the previous level minus one tick; 1: gap minus the walk prediction */
     int64_t *state_res[MAX_STATE_COLS] = {0};
@@ -7006,10 +7212,18 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
     /* Mode 2 (lead): prices coded without the book, so that they decode without the replay. LEAD: every block;
        LEAD_AUTO: the first block chooses it when its price residuals cost at most LADDER_LEAD_FACTOR times those
        of the better book mode, by the estimate below (later blocks keep the first block's mode, as for modes 0
-       and 1). Either sets the prefix flag. */
-    int ladder_auto = ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD_AUTO) &&
+       and 1). Mode 3 (PREV): mode 2 or 3, the cheaper; LEAD_AUTO prices mode 3 too and takes it when an eighth
+       cheaper than mode 2 under the same rule (a hint of 3 then fixes it). A block that uses mode 2 or 3 sets its
+       prefix flag (writer_write_header, after the first block with a ladder mode byte); once the header is out, a
+       mode whose flag it lacks is denied, so PREV then keeps the first block's mode in every block. */
+    /* Once the header is written, a mode whose prefix flag it lacks is denied (writer_write_header) */
+    const uint8_t ladder_deny = (out_hints && ladder_slot >= 0) ? out_hints[ladder_slot].ladder_deny : 0;
+    const int may2 = !(ladder_deny & (1u << 2)), may3 = !(ladder_deny & (1u << 3));
+    int ladder_prev = ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_PREV);
+    int ladder_auto = ladder_can_walk && !ladder_prev && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD_AUTO) &&
                       !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD);
-    int ladder_fixed = (ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)) ? 2
+    int ladder_fixed = ladder_prev ? (!may3 ? 2 : !may2 ? 3 : -2) /* mode 2 or 3, whichever costs less */
+                     : (ladder_can_walk && (s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)) ? 2
                      : (ladder_can_walk && in_hints && in_hints[ladder_slot].shift_ready &&
                         s->profile != AURA_PROFILE_SMALL)
                      ? (int)in_hints[ladder_slot].ladder_mode : -1;
@@ -7021,10 +7235,14 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
             if (ladder_can_walk && ladder_fixed < 0) {
                 ladder_walk = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
                 if (!ladder_walk) goto fail;
-                if (ladder_auto) {
+                if (ladder_auto && may2) { /* mode 2 priced next to the book modes */
                     lead_r0 = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
                     is_first = (uint8_t *)calloc((size_t)n_child, 1);
                     if (!lead_r0 || !is_first) goto fail;
+                }
+                if (ladder_auto && may3) { /* and mode 3 */
+                    prev_res = (int64_t *)malloc(sizeof(int64_t) * (size_t)n_child);
+                    if (!prev_res) goto fail;
                 }
             }
         }
@@ -7048,8 +7266,8 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                 if (ladder_slot >= 0) {
                     const int64_t *px = col_i64[ladder_slot] + pos;
                     int64_t r0;
-                    if (!ladder_lead && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 &&
-                        bht->has_best[g]) {
+                    if (!ladder_lead && !ladder_prev && ladder_fixed != 3 && n_state_cols > 0 &&
+                        s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
                         r0 = (g == 0) ? wdiff(bht->best_px[0], px[0]) : wdiff(px[0], bht->best_px[1]);
                     } else if (bht->has_lead_px[g]) {
                         r0 = (dir < 0) ? wdiff(bht->prev_lead_px[g], px[0]) : wdiff(px[0], bht->prev_lead_px[g]);
@@ -7077,7 +7295,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                                 ? wdiff(wdiff(px[k - 1], px[k]), 1)
                                 : wdiff(wdiff(px[k], px[k - 1]), 1);
                         }
-                        if (ladder_walk) {
+                        if (ladder_walk && !ladder_prev) {
                             ladder_walk[pos] = r0;
                             for (int64_t k = 1; k < cnt; k++) {
                                 int64_t pg = (g < 2) ? bht_next_gap(bht, g, px[k - 1]) : 1;
@@ -7140,9 +7358,33 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
         }
     }
 
+    /* Prices coded without the book: ladder_res holds mode 2 (lead, then gaps), ladder_walk mode 3; under AUTO,
+       prev_res holds mode 3 next to modes 0, 1 and 2; a block fixed to mode 3 by the first block's choice codes
+       it in ladder_res */
+    if (ladder_prev && ladder_walk &&
+        ladder_prev_residuals(s, col_i64[ladder_slot], gc_local, init_px, n_parent, ladder_walk) < 0)
+        goto fail;
+    if (prev_res && ladder_prev_residuals(s, col_i64[ladder_slot], gc_local, init_px, n_parent, prev_res) < 0)
+        goto fail;
+    if (ladder_fixed == 3 && ladder_res &&
+        ladder_prev_residuals(s, col_i64[ladder_slot], gc_local, init_px, n_parent, ladder_res) < 0)
+        goto fail;
     if (ladder_can_walk) {
         if (ladder_fixed >= 0) {
             ladder_mode = ladder_fixed;
+        } else if (ladder_prev) {
+            uint64_t cost_gap = 0, cost_walk = 0;
+            for (int64_t k = 0; k < n_child; k++) {
+                uint64_t a = (uint64_t)(ladder_res[k] < 0 ? ~ladder_res[k] : ladder_res[k]);
+                uint64_t b = (uint64_t)(ladder_walk[k] < 0 ? ~ladder_walk[k] : ladder_walk[k]);
+                cost_gap  += a ? (uint64_t)(66 - __builtin_clzll(a)) : (ladder_res[k] != 0);
+                cost_walk += b ? (uint64_t)(66 - __builtin_clzll(b)) : (ladder_walk[k] != 0);
+            }
+            ladder_mode = 2;
+            if (cost_walk < cost_gap) {
+                ladder_mode = 3;
+                int64_t *t = ladder_res; ladder_res = ladder_walk; ladder_walk = t;
+            }
         } else {
             /* Keep whichever residual set is cheaper for this block; one byte tells the reader which */
             uint64_t cost_gap = 0, cost_walk = 0;
@@ -7162,8 +7404,21 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
                     cost_lead += b ? (uint64_t)(66 - __builtin_clzll(b)) : (lead_r0[k] != 0);
                 }
             }
+            uint64_t cost_prev = UINT64_MAX;
+            if (prev_res) {
+                cost_prev = 0;
+                for (int64_t k = 0; k < n_child; k++) {
+                    uint64_t a = (uint64_t)(prev_res[k] < 0 ? ~prev_res[k] : prev_res[k]);
+                    cost_prev += a ? (uint64_t)(66 - __builtin_clzll(a)) : (prev_res[k] != 0);
+                }
+            }
             uint64_t cost_best = cost_walk < cost_gap ? cost_walk : cost_gap;
-            if (lead_r0 && (double)cost_lead <= LADDER_LEAD_FACTOR * (double)cost_best) {
+            /* mode 3 only when clearly cheaper than mode 2 (whose prices rebuild faster): an eighth less */
+            if (prev_res && cost_prev * 8 < cost_lead * 7 &&
+                (double)cost_prev <= LADDER_LEAD_FACTOR * (double)cost_best) {
+                ladder_mode = 3;
+                memcpy(ladder_res, prev_res, sizeof(int64_t) * (size_t)n_child);
+            } else if (lead_r0 && (double)cost_lead <= LADDER_LEAD_FACTOR * (double)cost_best) {
                 ladder_mode = 2;
                 for (int64_t k = 0; k < n_child; k++)
                     if (is_first[k]) ladder_res[k] = lead_r0[k];
@@ -7435,6 +7690,7 @@ fail:
     free(ladder_res);
     free(ladder_walk);
     free(lead_r0);
+    free(prev_res);
     free(is_first);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
     free(res_buf); free(spc_buf); free(ctx_buf);
@@ -7523,6 +7779,8 @@ typedef struct {
     int64_t   exc_cap[AURA_MAX_SLOTS];
     int64_t   exc_n[AURA_MAX_SLOTS];
     int64_t  *slot_bytes; /* when set: add the stored size of every skipped slot ([num_slots] = block overhead) */
+    int64_t  *snap_buf;   /* snap_replay: the resting levels of both sides, two generations (SnapSide) */
+    int64_t   snap_cap;   /* levels per array */
     int64_t  *seed_buf;   /* parsed book seed: per group its keys, then its values of each state column */
     int64_t   seed_cap;
     int64_t   seed_off[AURA_MAX_GROUPS];
@@ -7546,6 +7804,7 @@ static void ws_free(WorkerScratch *ws) {
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(ws->state_res[sc]); free(ws->state_spc[sc]); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
     for (int i = 0; i < AURA_MAX_SLOTS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
+    free(ws->snap_buf);
     free(ws->seed_buf);
     free(ws->dense_buf);
     free(ws->grp_buf);
@@ -8274,6 +8533,458 @@ done:
     return rc;
 }
 
+#ifndef AURA_NO_SNAP_REPLAY
+/* ---- Snapshot replay -----------------------------------------------------------------------------------
+   In a block of a two-sided price book (GROUP_PRICE) whose messages are all snapshots, the book after each
+   message holds exactly that message's resting levels (7.6). snap_replay keeps those levels of each side as
+   arrays in book order (best first) and merges every snapshot against them, instead of a hash lookup per
+   level and a bitmap search per ladder step. What no longer rests is parked in a flat window (SnapPark: the
+   FlatBook of flat_replay, indexed by price - lo, without stamps): an entry is written when its level stops
+   resting (evicted, wiped or never positive) and read when a snapshot lists a price that does not rest, so
+   later rows of that price see the same curr/prev as in the generic replay. Results are identical to the
+   generic replay (7.2-7.6). It needs each side's rows strictly in book order (bids falling, asks rising),
+   which snapshots have, and the parked prices inside flat_max_span; otherwise it returns 1 and the caller
+   replays the block with flat_replay (or the BookHT) from its seed. */
+typedef struct {
+    int64_t *p, *c[MAX_STATE_COLS], *v[MAX_STATE_COLS]; /* price, curr and prev of each state column */
+    int64_t  n;
+} SnapSide;
+
+typedef struct {
+    WorkerScratch *ws;
+    int            nsc;
+    SnapSide       sd[2][2]; /* [side][generation] */
+} SnapBook;
+
+static void snap_point(SnapBook *b, int64_t *buf, int64_t cap) {
+    int nf = 1 + 2 * b->nsc;
+    for (int g = 0; g < 2; g++)
+        for (int h = 0; h < 2; h++) {
+            int64_t *base = buf + (size_t)((g * 2 + h) * nf) * (size_t)cap;
+            SnapSide *s = &b->sd[g][h];
+            s->p = base;
+            for (int sc = 0; sc < b->nsc; sc++) {
+                s->c[sc] = base + (size_t)(1 + sc) * (size_t)cap;
+                s->v[sc] = base + (size_t)(1 + b->nsc + sc) * (size_t)cap;
+            }
+        }
+}
+
+/* Room for `need` levels in every array, keeping what they hold */
+static int snap_reserve(SnapBook *b, int64_t need) {
+    WorkerScratch *ws = b->ws;
+    if (need <= ws->snap_cap) return 0;
+    int64_t cap = ws->snap_cap < 64 ? 64 : ws->snap_cap;
+    while (cap < need) cap *= 2;
+    int nf = 1 + 2 * b->nsc;
+    int64_t *nb = (int64_t *)malloc(sizeof(int64_t) * (size_t)(4 * nf) * (size_t)cap);
+    if (!nb) return -1;
+    SnapBook old = *b;
+    snap_point(b, nb, cap);
+    for (int g = 0; g < 2; g++)
+        for (int h = 0; h < 2; h++) {
+            SnapSide *o = &old.sd[g][h], *s = &b->sd[g][h];
+            s->n = o->n;
+            if (!o->n) continue;
+            memcpy(s->p, o->p, sizeof(int64_t) * (size_t)o->n);
+            for (int sc = 0; sc < b->nsc; sc++) {
+                memcpy(s->c[sc], o->c[sc], sizeof(int64_t) * (size_t)o->n);
+                memcpy(s->v[sc], o->v[sc], sizeof(int64_t) * (size_t)o->n);
+            }
+        }
+    free(ws->snap_buf);
+    ws->snap_buf = nb;
+    ws->snap_cap = cap;
+    return 0;
+}
+
+/* The levels that do not rest, by price: the flat window of flat_replay (both groups, curr and prev of every
+   state column; its bitmap is not used), laid out at the first level parked and grown as prices come, up to
+   max_sp ticks (flat_max_span). A price outside the window was never parked: curr = prev = 0. */
+typedef struct {
+    FlatBook       fb;
+    WorkerScratch *ws;
+    int64_t        max_sp;
+} SnapPark;
+
+/* A level that stops resting: its values go to the window, where a later row of that price finds them.
+   1 when the window would pass max_sp (the caller falls back), -2 when out of memory. */
+static int snap_park(SnapPark *pk, int g, int64_t px, int nsc, const int64_t *curr, const int64_t *prev) {
+    FlatBook *b = &pk->fb;
+    if (!b->v) {
+        int64_t lo, sp;
+        if (!flat_window(px, px, 0, pk->max_sp, &lo, &sp)) return 1;
+        if (flat_place(b, pk->ws, lo, sp, 0) < 0) return -2;
+    }
+    uint64_t ui = (uint64_t)px - (uint64_t)b->lo;
+    if (ui >= (uint64_t)b->sp) {
+        int grc = flat_grow(b, pk->ws, px, pk->max_sp);
+        if (grc <= 0) return grc < 0 ? -2 : 1;
+        ui = (uint64_t)px - (uint64_t)b->lo;
+    }
+    int64_t e = (int64_t)g * b->sp + (int64_t)ui;
+    for (int sc = 0; sc < nsc; sc++) {
+        b->v[(size_t)(2 * sc) * b->len + e] = curr[sc];
+        b->v[(size_t)(2 * sc + 1) * b->len + e] = prev[sc];
+    }
+    return 0;
+}
+
+static inline void snap_find(const SnapPark *pk, int g, int64_t px, int nsc, int64_t *curr, int64_t *prev) {
+    const FlatBook *b = &pk->fb;
+    uint64_t ui = (uint64_t)px - (uint64_t)b->lo;
+    if (!b->v || ui >= (uint64_t)b->sp) {
+        for (int sc = 0; sc < nsc; sc++) curr[sc] = prev[sc] = 0;
+        return;
+    }
+    int64_t e = (int64_t)g * b->sp + (int64_t)ui;
+    for (int sc = 0; sc < nsc; sc++) {
+        curr[sc] = b->v[(size_t)(2 * sc) * b->len + e];
+        prev[sc] = b->v[(size_t)(2 * sc + 1) * b->len + e];
+    }
+}
+
+static inline int snap_evict(SnapPark *pk, int g, const SnapSide *o, int64_t j, int nsc) {
+    int64_t z[MAX_STATE_COLS] = {0}, pv[MAX_STATE_COLS];
+    for (int sc = 0; sc < nsc; sc++) pv[sc] = o->c[sc][j];
+    return snap_park(pk, g, o->p[j], nsc, z, pv);
+}
+
+typedef struct {
+    const AuraSchema *s;
+    int64_t           n_parent, n_child;
+    int64_t *const   *gc;            /* group counts of the block */
+    const int64_t    *ladder_res;
+    int               ladder_mode;
+    const int64_t    *init_px;
+    int               nsc;
+    int64_t *const   *state_res;
+    uint8_t *const   *state_spc;
+    int64_t          *px_out;        /* the ladder slot's column */
+    int64_t          *st_out[MAX_STATE_COLS]; /* the state columns that are kept (else NULL) */
+    const DepthSink  *dsink;
+    int64_t           p_row0;
+    double            p10_px, p10_qt;
+    int               rebuild3;      /* mode 3 prices not rebuilt yet: rebuild each run before merging it */
+} SnapJob;
+
+/* better(a, b): a is nearer the best price than b on side g (bids: higher, asks: lower) */
+#define SNAP_BETTER(g, a, b) ((g) == 0 ? (a) > (b) : (a) < (b))
+
+/* One side of one snapshot message: rebuild its prices (7.5) and merge its rows with the old side o into w.
+   The merge pointer j is the first old level not nearer the best than the current price, so before row k it is
+   the first old level strictly beyond row k-1: the next resting level that next_gap looks for. Returns 1 when
+   the rows are not strictly in book order. */
+static inline __attribute__((always_inline)) int snap_side(SnapPark *pk, const SnapJob *J, const int g,
+                                                          const SnapSide *o, SnapSide *w, int64_t pos,
+                                                          int64_t cnt, int64_t px0, const int walk3) {
+    const int nsc = J->nsc, dir = J->s->group_dirs[g] ? J->s->group_dirs[g] : (g == 0 ? -1 : 1);
+    const int walk = J->ladder_mode == 1 && o->n > 0;
+    /* modes 2 and 3: the prices were rebuilt without the book; walk3: mode 3 prices rebuilt here, against the
+       old side o, which then holds exactly the side's previous run (all of it rested) */
+    const int ready = J->ladder_mode >= 2 && !walk3;
+    const int64_t no = o->n, *op = o->p, best = no ? o->p[0] : 0;
+    int64_t *px = J->px_out + pos;
+    const int64_t *lr = J->ladder_res + pos;
+    int64_t j = 0, nn = 0, p = px0;
+    if (nsc == 1) {
+        const int64_t *oc = o->c[0], *ov = o->v[0];
+        int64_t *wpx = w->p, *wc = w->c[0], *wv = w->v[0];
+        const uint8_t *sp = J->state_spc[0] + pos;
+        const int64_t *sr = J->state_res[0] + pos;
+        int64_t *so = J->st_out[0] ? J->st_out[0] + pos : NULL;
+        if (no == cnt && (ready || (g == 0) == (dir < 0))) {
+            /* The common snapshot: the same levels as before (prices rebuilt already, or every residual 0: in
+               walk mode all inside the window, in gap mode one tick apart), and all still resting. Then the
+               prices are the old ones and every row matches its old level. */
+            int same;
+            if (walk3) {
+                int64_t acc = 0;
+                for (int64_t k = 1; k < cnt; k++) acc |= lr[k];
+                same = acc == 0 && px0 == op[0];
+            } else if (ready) {
+                same = !memcmp(px, op, sizeof(int64_t) * (size_t)cnt);
+            } else {
+                int64_t acc = 0;
+                for (int64_t k = 0; k < cnt; k++) acc |= lr[k];
+                uint64_t far = g == 0 ? (uint64_t)best - (uint64_t)op[cnt - 1] : (uint64_t)op[cnt - 1] - (uint64_t)best;
+                same = acc == 0 && (walk ? far <= 255 : far == (uint64_t)(cnt - 1));
+            }
+            if (same) {
+                int64_t bad = 0;
+                for (int64_t k = 0; k < cnt; k++) {
+                    uint8_t spc = sp[k];
+                    int64_t c = oc[k], v = ov[k];
+                    int64_t nv = wadd(c, sr[k]);
+                    nv = spc == 1 ? 0 : nv;
+                    nv = spc == 2 ? v : nv;
+                    nv = spc == 3 ? c : nv;
+                    wc[k] = nv;
+                    wv[k] = spc == 3 ? v : c;
+                    bad |= nv <= 0;
+                }
+                if (!bad) {
+                    memcpy(px, op, sizeof(int64_t) * (size_t)cnt);
+                    memcpy(wpx, op, sizeof(int64_t) * (size_t)cnt);
+                    if (so) memcpy(so, wc, sizeof(int64_t) * (size_t)cnt);
+                    w->n = cnt;
+                    return 0;
+                }
+            }
+        }
+        for (int64_t k = 0; k < cnt; k++) {
+            if (k > 0) {
+                int64_t q = p;
+                if (ready) {
+                    p = px[k];
+                } else if (walk3) { /* j: the first old level strictly beyond q */
+                    int64_t G = j < no ? (int64_t)(dir < 0 ? (uint64_t)q - (uint64_t)op[j] : (uint64_t)op[j] - (uint64_t)q) : 1;
+                    p = dir < 0 ? wdiff(q, wadd(lr[k], G)) : wadd(q, wadd(lr[k], G));
+                } else {
+                    int64_t pg = 1, d;
+                    if (walk && j < no &&
+                        !((g == 0) ? __builtin_sub_overflow(best, q, &d) : __builtin_sub_overflow(q, best, &d)) &&
+                        d < 255 && d >= -(1LL << 40)) {
+                        uint64_t dist = g == 0 ? (uint64_t)best - (uint64_t)op[j] : (uint64_t)op[j] - (uint64_t)best;
+                        if (dist <= 255) pg = (int64_t)dist - d;
+                    }
+                    p = dir < 0 ? wdiff(q, wadd(lr[k], pg)) : wadd(q, wadd(lr[k], pg));
+                }
+                if (!SNAP_BETTER(g, q, p)) return 1;
+            }
+            px[k] = p;
+            while (j < no && SNAP_BETTER(g, op[j], p)) {
+                int erc = snap_evict(pk, g, o, j, 1);
+                if (erc) return erc;
+                j++;
+            }
+            int64_t c, v;
+            if (j < no && op[j] == p) {
+                c = oc[j]; v = ov[j]; j++;
+            } else {
+                snap_find(pk, g, p, 1, &c, &v);
+            }
+            uint8_t spc = sp[k];
+            int64_t nv = wadd(c, sr[k]);
+            nv = spc == 1 ? 0 : nv;
+            nv = spc == 2 ? v : nv;
+            nv = spc == 3 ? c : nv;
+            int64_t np = spc == 3 ? v : c;
+            if (so) so[k] = nv;
+            if (nv > 0) {
+                wpx[nn] = p; wc[nn] = nv; wv[nn] = np; nn++;
+            } else {
+                int prc = snap_park(pk, g, p, 1, &nv, &np);
+                if (prc) return prc;
+            }
+        }
+    } else {
+        for (int64_t k = 0; k < cnt; k++) {
+            if (k > 0) {
+                int64_t q = p;
+                if (ready) {
+                    p = px[k];
+                } else if (walk3) { /* j: the first old level strictly beyond q */
+                    int64_t G = j < no ? (int64_t)(dir < 0 ? (uint64_t)q - (uint64_t)op[j] : (uint64_t)op[j] - (uint64_t)q) : 1;
+                    p = dir < 0 ? wdiff(q, wadd(lr[k], G)) : wadd(q, wadd(lr[k], G));
+                } else {
+                    int64_t pg = 1, d;
+                    if (walk && j < no &&
+                        !((g == 0) ? __builtin_sub_overflow(best, q, &d) : __builtin_sub_overflow(q, best, &d)) &&
+                        d < 255 && d >= -(1LL << 40)) {
+                        uint64_t dist = g == 0 ? (uint64_t)best - (uint64_t)op[j] : (uint64_t)op[j] - (uint64_t)best;
+                        if (dist <= 255) pg = (int64_t)dist - d;
+                    }
+                    p = dir < 0 ? wdiff(q, wadd(lr[k], pg)) : wadd(q, wadd(lr[k], pg));
+                }
+                if (!SNAP_BETTER(g, q, p)) return 1;
+            }
+            px[k] = p;
+            while (j < no && SNAP_BETTER(g, op[j], p)) {
+                int erc = snap_evict(pk, g, o, j, nsc);
+                if (erc) return erc;
+                j++;
+            }
+            int64_t cv[MAX_STATE_COLS], pv[MAX_STATE_COLS];
+            cv[0] = pv[0] = 0;
+            if (j < no && op[j] == p) {
+                for (int sc = 0; sc < nsc; sc++) { cv[sc] = o->c[sc][j]; pv[sc] = o->v[sc][j]; }
+                j++;
+            } else {
+                snap_find(pk, g, p, nsc, cv, pv);
+            }
+            for (int sc = 0; sc < nsc; sc++) {
+                uint8_t spc = J->state_spc[sc][pos + k];
+                int64_t c = cv[sc], v = pv[sc];
+                int64_t nv = wadd(c, J->state_res[sc][pos + k]);
+                nv = spc == 1 ? 0 : nv;
+                nv = spc == 2 ? v : nv;
+                nv = spc == 3 ? c : nv;
+                pv[sc] = spc == 3 ? v : c;
+                cv[sc] = nv;
+                if (J->st_out[sc]) J->st_out[sc][pos + k] = nv;
+            }
+            if (cv[0] > 0) {
+                w->p[nn] = p;
+                for (int sc = 0; sc < nsc; sc++) { w->c[sc][nn] = cv[sc]; w->v[sc][nn] = pv[sc]; }
+                nn++;
+            } else {
+                int prc = snap_park(pk, g, p, nsc, cv, pv);
+                if (prc) return prc;
+            }
+        }
+    }
+    for (; j < no; j++) {
+        int erc = snap_evict(pk, g, o, j, nsc);
+        if (erc) return erc;
+    }
+    w->n = nn;
+    return 0;
+}
+
+static int snap_replay_runs(WorkerScratch *ws, const SnapJob *J, PrevState *st);
+
+static int snap_replay(WorkerScratch *ws, const SnapJob *J) {
+    PrevState st;
+    memset(&st, 0, sizeof(st));
+    int rc = snap_replay_runs(ws, J, &st);
+    free(st.w.tmp);
+    return rc;
+}
+
+static int snap_replay_runs(WorkerScratch *ws, const SnapJob *J, PrevState *st) {
+    const int nsc = J->nsc;
+    SnapBook B;
+    B.ws = ws;
+    B.nsc = nsc;
+    memset(B.sd, 0, sizeof(B.sd));
+    /* The seed (7.4, parsed by seed_parse: keys ascending, curr per state column, prev 0): every entry goes to
+       the parked window, as the generic replay holds it, and its resting levels (curr > 0) to the sides */
+    int64_t nlive[2] = {0, 0}, seed_total = 0, kmin = INT64_MAX, kmax = INT64_MIN;
+    for (int g = 0; g < 2; g++) {
+        const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+        int64_t cnt = ws->seed_cnt[g];
+        for (int64_t j = 0; j < cnt; j++) {
+            if (j > 0 && sk[j] <= sk[j - 1]) return 1; /* not strictly ascending (wrapped keys): not a book order */
+            nlive[g] += sk[cnt + j] > 0;
+            kmin = sk[j] < kmin ? sk[j] : kmin;
+            kmax = sk[j] > kmax ? sk[j] : kmax;
+        }
+        seed_total += cnt;
+    }
+    SnapPark pk;
+    memset(&pk, 0, sizeof(pk));
+    pk.fb.ng = 2;
+    pk.fb.S = nsc;
+    pk.ws = ws;
+    pk.max_sp = flat_max_span(2, nsc, 0, J->n_child + seed_total);
+    if (seed_total > 0) {
+        int64_t lo, sp;
+        if (!flat_window(kmin, kmax, 0, pk.max_sp, &lo, &sp)) return 1;
+        if (flat_place(&pk.fb, ws, lo, sp, 0) < 0) return -2;
+    }
+    int64_t need = nlive[0] > nlive[1] ? nlive[0] : nlive[1];
+    if (ws->snap_cap < 64 || ws->snap_cap < need) {
+        if (snap_reserve(&B, need < 64 ? 64 : need) < 0) return -2;
+    } else {
+        snap_point(&B, ws->snap_buf, ws->snap_cap);
+    }
+    int cur[2] = {0, 0};
+    for (int g = 0; g < 2; g++) {
+        const int64_t *sk = ws->seed_buf + ws->seed_off[g];
+        int64_t cnt = ws->seed_cnt[g], q = 0;
+        SnapSide *o = &B.sd[g][0];
+        for (int64_t i = 0; i < cnt; i++) {
+            int64_t j = g == 0 ? cnt - 1 - i : i; /* book order: bids highest first, asks lowest first */
+            int64_t e = (int64_t)g * pk.fb.sp + (int64_t)((uint64_t)sk[j] - (uint64_t)pk.fb.lo);
+            for (int sc = 0; sc < nsc; sc++) pk.fb.v[(size_t)(2 * sc) * pk.fb.len + e] = sk[cnt * (1 + sc) + j];
+            if (sk[cnt + j] <= 0) continue;
+            o->p[q] = sk[j];
+            for (int sc = 0; sc < nsc; sc++) { o->c[sc][q] = sk[cnt * (1 + sc) + j]; o->v[sc][q] = 0; }
+            q++;
+        }
+        o->n = q;
+    }
+
+    int64_t lead[2] = {0, 0};
+    int has_lead[2] = {0, 0};
+    int fresh[2] = {0, 0}; /* mode 3: the side's arrays hold exactly its previous run in this block */
+    const int32_t dk = J->dsink ? J->dsink->depth_k : 0;
+    int64_t pos = 0;
+    for (int64_t m = 0; m < J->n_parent; m++) {
+        for (int g = 0; g < 2; g++) {
+            int64_t cnt = J->gc[g][m];
+            SnapSide *o = &B.sd[g][cur[g]];
+            if (cnt > 0) {
+                if (cnt > ws->snap_cap) {
+                    if (snap_reserve(&B, cnt) < 0) return -2;
+                    o = &B.sd[g][cur[g]];
+                }
+                int dir = J->s->group_dirs[g] ? J->s->group_dirs[g] : (g == 0 ? -1 : 1);
+                int64_t r0 = J->ladder_res[pos], px0;
+                /* mode 3 rebuilt here: inside the merge when the old side is the previous run (fresh), else first */
+                int w3 = J->rebuild3 && fresh[g];
+                if (J->rebuild3 && !w3 &&
+                    prev_rebuild_run(st, g, dir, J->ladder_res, J->px_out, pos, cnt, J->init_px[g]) < 0)
+                    return -2;
+                if (w3) px0 = st->has[g] ? (dir < 0 ? wdiff(st->lead[g], r0) : wadd(st->lead[g], r0))
+                                         : wadd(J->init_px[g], r0);
+                else if (J->ladder_mode >= 2) px0 = J->px_out[pos];
+                else if (o->n > 0) px0 = g == 0 ? wdiff(o->p[0], r0) : wadd(o->p[0], r0);
+                else if (has_lead[g]) px0 = dir < 0 ? wdiff(lead[g], r0) : wadd(lead[g], r0);
+                else px0 = wadd(J->init_px[g], r0);
+                lead[g] = px0;
+                has_lead[g] = 1;
+                int rc = w3 ? (g == 0 ? snap_side(&pk, J, 0, o, &B.sd[g][cur[g] ^ 1], pos, cnt, px0, 1)
+                                      : snap_side(&pk, J, 1, o, &B.sd[g][cur[g] ^ 1], pos, cnt, px0, 1))
+                            : (g == 0 ? snap_side(&pk, J, 0, o, &B.sd[g][cur[g] ^ 1], pos, cnt, px0, 0)
+                                      : snap_side(&pk, J, 1, o, &B.sd[g][cur[g] ^ 1], pos, cnt, px0, 0));
+                if (rc) return rc;
+                if (w3) { /* what prev_rebuild_run would have left: this run, strictly ordered (checked) */
+                    st->lead[g] = J->px_out[pos];
+                    st->has[g] = 1;
+                    st->prev_pos[g] = pos;
+                    st->prev_cnt[g] = cnt;
+                    st->known[g] = st->rsorted[g] = st->rstrict[g] = 1;
+                }
+                fresh[g] = B.sd[g][cur[g] ^ 1].n == cnt; /* every row rests: the new side is this run */
+                cur[g] ^= 1;
+                pos += cnt;
+            } else {
+                for (int64_t j = 0; j < o->n; j++) {
+                    int erc = snap_evict(&pk, g, o, j, nsc);
+                    if (erc) return erc;
+                }
+                o->n = 0;
+                fresh[g] = 0;
+            }
+        }
+        if (dk > 0) {
+            const DepthSink *ds = J->dsink;
+            int32_t dcap = dk <= 64 ? dk : 64;
+            int64_t base = (J->p_row0 + m) * dk;
+            for (int g = 0; g < 2; g++) {
+                const SnapSide *o = &B.sd[g][cur[g]];
+                void *opx = g ? ds->ask_px : ds->bid_px, *oqt = g ? ds->ask_qty : ds->bid_qty;
+                for (int32_t d = 0; d < dcap; d++) {
+                    int have = d < o->n;
+                    int64_t ppx = have ? o->p[d] : INT64_MIN, pq = have ? o->c[0][d] : 0;
+                    if (ds->as_float) {
+                        ((double *)opx)[base + d] = have ? (double)ppx / J->p10_px : NAN;
+                        ((double *)oqt)[base + d] = (double)pq / J->p10_qt;
+                    } else {
+                        ((int64_t *)opx)[base + d] = ppx;
+                        ((int64_t *)oqt)[base + d] = pq;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+#endif /* AURA_NO_SNAP_REPLAY */
+
 /* One group run of ladder mode 2 (lead_run8): price p0 on row 0, then each row one tick plus its residual past
    the one before, negated by nm (all ones) for a falling side. Writes 8 rows whatever cnt is (the caller has
    room) and loops past 8; r has 8 readable items. */
@@ -8545,10 +9256,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     if (s->num_groups > 0 && ladder_slot >= 0 && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
         ladder_mode = br_u8(&r);
-        if (r.err || ladder_mode > 2 || (ladder_mode == 2 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)))
+        if (r.err || ladder_mode > 3 || (ladder_mode == 2 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_LEAD)) ||
+            (ladder_mode == 3 && !(s->slots[ladder_slot].pred_param & AURA_LADDER_PREV)))
             goto fail;
     }
-    if (ladder_mode == 2 && need_child_replay && !depth_view) {
+    if (ladder_mode >= 2 && need_child_replay && !depth_view) {
         int any = 0;
         for (int sc = 0; sc < n_state_cols; sc++) any |= keep_state_col[sc];
         if (!any) { skip_state = 1; need_child_replay = 0; }
@@ -8605,6 +9317,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
 
     /* Phase 1 & 2: Unpack wanted/ancestor lanes; skip unused lanes in 2 instructions! */
     int child_replayed = 0;
+    int prices_pending = 0; /* mode 3: the ladder slot's prices are rebuilt by the snapshot replay */
     int last_needed_state = -1;
     for (int sc = 0; sc < n_state_cols; sc++)
         if (mask_has(exec_mask, (uint32_t)state_slots[sc])) last_needed_state = state_slots[sc];
@@ -8696,6 +9409,18 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (ladder_mode == 2) {
                 memset(ladder_res + n, 0, 8 * sizeof(int64_t));
                 ladder_lead_prices(s, ladder_res, col_i64[i], gc_local, init_px, n_parent, n);
+            } else if (ladder_mode == 3) {
+#ifndef AURA_NO_SNAP_REPLAY
+                /* a block of snapshots whose quantities are replayed: the merge replay rebuilds each run's prices
+                   as it goes (snap_replay), else here */
+                int all_snap = need_child_replay && snap_slot >= 0 && col_i64[snap_slot] && s->num_groups == 2 &&
+                               n_state_cols > 0 && s->slots[state_slots[0]].ref_a == ladder_slot;
+                for (int64_t m = 0; m < n_parent && all_snap; m++) all_snap = col_i64[snap_slot][m] != 0;
+                prices_pending = all_snap;
+#endif
+                if (!prices_pending && ladder_prev_prices(s, ladder_res, col_i64[i], gc_local, init_px, n_parent) < 0) {
+                    rc = AURA_ERR_NOMEM; goto fail;
+                }
             }
         } else if (state_ord[i] >= 0) {
             int sc = state_ord[i];
@@ -8942,40 +9667,73 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     memset(dsink->out_ts_nulls + p_row0, 0, (size_t)n_parent);
             }
 
-            /* Flat-array replays (no hashing): dense_replay for mode-2 blocks without snapshots (prices known,
-               one row loop), flat_replay for the others (prices rebuilt in the pass, snapshots by generation);
-               a block whose keys spread too wide goes to the BookHT */
-            int dense_done = 0;
-            if (seed_parsed && n_state_cols > 0 && state_res[0] && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
-                const int64_t *snapv = (snap_slot >= 0 && col_i64[snap_slot]) ? col_i64[snap_slot] : NULL;
-                int has_snap = 0;
-                if (snapv)
-                    for (int64_t m = 0; m < n_parent && !has_snap; m++) has_snap = snapv[m] != 0;
+            /* Replay dispatch (no hashing where it can be avoided):
+               - a block made only of snapshots: the merge replay (snap_replay, two-sided price books);
+               - any other narrow block, or a snapshot block the merge replay hands back: dense_replay for
+                 blocks in modes 2 and 3 without snapshots (prices known, one row loop), flat_replay for the
+                 rest (prices of modes 0 and 1 rebuilt in the pass, snapshots by generation);
+               - a block whose keys spread too wide: the BookHT (generic replay below). */
+            int dense_done = 0, snap_done = 0;
+            const int64_t *snapv = (snap_slot >= 0 && col_i64[snap_slot]) ? col_i64[snap_slot] : NULL;
+            int has_snap = 0, all_snap = snapv != NULL && n_parent > 0;
+            if (snapv)
+                for (int64_t m = 0; m < n_parent; m++) { int z = snapv[m] != 0; has_snap |= z; all_snap &= z; }
+#ifndef AURA_NO_SNAP_REPLAY /* builds without the merge replay (the tests compare the replays) */
+            if (all_snap && seed_parsed && s->num_groups == 2 && s->key_mode == AURA_KEY_GROUP_PRICE &&
+                ladder_slot >= 0 && ladder_res && n_state_cols > 0 && s->slots[state_slots[0]].ref_a == ladder_slot) {
+                int ok = 1;
+                for (int sc = 0; sc < n_state_cols && ok; sc++) ok = state_res[sc] != NULL;
+                if (ok) {
+                    SnapJob SJ = {
+                        .s = s, .n_parent = n_parent, .n_child = n_child, .gc = gc_local, .ladder_res = ladder_res,
+                        .ladder_mode = ladder_mode, .init_px = init_px, .nsc = n_state_cols,
+                        .state_res = state_res, .state_spc = state_spc, .px_out = col_i64[ladder_slot],
+                        .dsink = dsink, .p_row0 = p_row0, .p10_px = p10_px, .p10_qt = p10_qt,
+                        .rebuild3 = prices_pending
+                    };
+                    for (int sc = 0; sc < n_state_cols; sc++)
+                        SJ.st_out[sc] = keep_state_col[sc] ? col_i64[state_slots[sc]] : NULL;
+                    int src = snap_replay(ws, &SJ);
+                    if (src == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+                    /* else (1: not in book order, or parked prices too wide) the replays below start again from
+                       the seed; the outputs are all written again there */
+                    snap_done = src == 0;
+                }
+            }
+#endif
+            /* mode-3 prices left to the merge replay that it did not take: rebuilt now */
+            if (!snap_done && prices_pending &&
+                ladder_prev_prices(s, ladder_res, col_i64[ladder_slot], gc_local, init_px, n_parent) < 0) {
+                rc = AURA_ERR_NOMEM; goto fail;
+            }
+            if (!snap_done && seed_parsed && n_state_cols > 0 && state_res[0] && s->key_mode == AURA_KEY_GROUP_PRICE &&
+                n_child > 0) {
                 int64_t *sout[MAX_STATE_COLS] = {0};
                 for (int sc = 0; sc < n_state_cols; sc++)
                     if (keep_state_col[sc]) sout[sc] = col_i64[state_slots[sc]];
                 const int64_t *keys = col_i64[s->slots[state_slots[0]].ref_a];
                 int drc;
-                if (ladder_mode == 2 && !has_snap)
+                if (ladder_mode >= 2 && !has_snap)
                     drc = dense_replay(s, ws, n_parent, n_child, gc_local, keys, n_state_cols, state_res, state_spc,
                                        sout, depth_view ? dsink : NULL, p_row0, p10_px, p10_qt);
                 else
                     drc = flat_replay(s, ws, n_parent, n_child, gc_local,
-                                      ladder_slot >= 0 && ladder_res && ladder_mode != 2, ladder_mode,
+                                      ladder_slot >= 0 && ladder_res && ladder_mode < 2, ladder_mode,
                                       ladder_slot >= 0 ? col_i64[ladder_slot] : NULL, ladder_res, init_px, keys, snapv,
                                       n_state_cols, state_res, state_spc, sout, depth_view ? dsink : NULL, p_row0,
                                       p10_px, p10_qt);
                 if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                 dense_done = drc == 1;
             }
-            if (seed_parsed && !dense_done && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
+            if (seed_parsed && !dense_done && !snap_done && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
                 rc = AURA_ERR_NOMEM; goto fail;
             }
+
             int64_t pos = 0;
             /* best prices and their window serve the ladder (modes 0 and 1) and the depth view */
-            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode != 2 || depth_view);
-            const int rebuild_px = ladder_mode != 2;
-            for (int64_t m = 0; m < (dense_done ? 0 : n_parent); m++) {
+            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode < 2 || depth_view);
+            const int rebuild_px = ladder_mode < 2;
+            for (int64_t m = 0; m < ((dense_done || snap_done) ? 0 : n_parent); m++) {
                 int is_snap = (snap_slot >= 0 && col_i64[snap_slot] && col_i64[snap_slot][m] != 0);
                 if (is_snap) bht->gen++;
                 /* Snapshot message: what bht_finish_snapshot would find, gathered while the levels go by (see
@@ -9603,12 +10361,15 @@ static int writer_write_header(AuraWriter *w) {
     memcpy(prefix, "AURA", 4);
     prefix[4] = AURA_VERSION;
     int lad = schema_book_ladder(&w->schema);
-    /* AURA_F_LADDER_LEAD says that a block uses ladder mode 2: the header follows the first block that has a ladder
-       mode byte (writer_emit), and without the flag no later block may use mode 2 */
+    /* AURA_F_LADDER_LEAD says that a block uses ladder mode 2 and AURA_F_LADDER_PREV that one uses mode 3: the
+       header follows the first block that has a ladder mode byte (writer_emit), and no later block may use a mode
+       whose flag the header lacks (SlotHint.ladder_deny) */
     int lead = lad >= 0 && (w->hints[lad].ladder_used & (1u << 2));
+    int prev = lad >= 0 && (w->hints[lad].ladder_used & (1u << 3));
     if (lad >= 0 && !lead) w->schema.slots[lad].pred_param &= (uint8_t)~(AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO);
+    if (lad >= 0) w->hints[lad].ladder_deny = (uint8_t)((lead ? 0 : 1u << 2) | (prev ? 0 : 1u << 3));
     prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0) |
-                          (lead ? AURA_F_LADDER_LEAD : 0));
+                          (lead ? AURA_F_LADDER_LEAD : 0) | (prev ? AURA_F_LADDER_PREV : 0));
     uint16_t ns = (uint16_t)w->schema.num_slots;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
     uint32_t hlen = (uint32_t)hw.len;
@@ -9906,8 +10667,9 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         }
         if (!final && bp < target_p && p0 + bp == parent_rows) break;
 
-        /* A book asked for ladder mode 2 (AURA_LADDER_LEAD or _AUTO) codes its blocks before the header until one
-           has a ladder mode byte, so that the prefix flag AURA_F_LADDER_LEAD says whether a block uses mode 2 */
+        /* A book asked for ladder mode 2 or 3 (AURA_LADDER_LEAD, _AUTO or AURA_LADDER_PREV) codes its blocks before
+           the header until one has a ladder mode byte, so that the prefix flags AURA_F_LADDER_LEAD and
+           AURA_F_LADDER_PREV say whether a block uses mode 2 or 3 */
         int hold = 0;
         int lad = -1;
         if (!w->header_written) {
@@ -9920,7 +10682,8 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 if (rc != AURA_OK) return rc;
             }
             lad = schema_book_ladder(&w->schema);
-            hold = lad >= 0 && (w->schema.slots[lad].pred_param & (AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO));
+            hold = lad >= 0 &&
+                   (w->schema.slots[lad].pred_param & (AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO | AURA_LADDER_PREV));
             if (!hold) {
                 int rc = writer_write_header(w);
                 if (rc != AURA_OK) return rc;
@@ -10308,7 +11071,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     const uint8_t *p = f->data;
     if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
     if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
-    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META | AURA_F_LADDER_LEAD))
+    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META | AURA_F_LADDER_LEAD | AURA_F_LADDER_PREV))
         return AURA_ERR_VERSION; /* a feature this reader lacks */
     uint16_t nslots = rd16le(p + 6);
     uint32_t hlen   = rd32le(p + 8);
@@ -10405,6 +11168,11 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         int lad = schema_book_ladder(&f->schema);
         if (lad < 0) return AURA_ERR_CORRUPT;
         f->schema.slots[lad].pred_param |= AURA_LADDER_LEAD;
+    }
+    if (p[5] & AURA_F_LADDER_PREV) { /* likewise mode 3 */
+        int lad = schema_book_ladder(&f->schema);
+        if (lad < 0) return AURA_ERR_CORRUPT;
+        f->schema.slots[lad].pred_param |= AURA_LADDER_PREV;
     }
     for (uint32_t i = 0; i < nslots; i++) /* a file stores the plan the writer chose, never "choose for me" */
         if (f->schema.slots[i].pred_op == AURA_OP_AUTO || f->schema.slots[i].ctx_mode == AURA_CTX_AUTO)
