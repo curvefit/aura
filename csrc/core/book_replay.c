@@ -228,11 +228,14 @@ static inline __attribute__((always_inline)) void book_sizes_rows(const void *id
         const int64_t n = BOOK_IDX(idx, wide, i);
         const uint8_t k = cc[i];
         const int64_t c = cp[2 * n], p = cp[2 * n + 1];
-        int64_t nv = wadd(c, rr[i]);
-        nv = k == 1 ? 0 : nv;
-        nv = k == 2 ? p : nv;
-        nv = k == 3 ? c : nv;
-        cp[2 * n + 1] = k == 3 ? p : c;
+        /* no branch on the kind (they are mixed row by row): undo starts from prv, every other kind from cur; only a
+           delta adds its item; a wipe gives 0 */
+        int64_t m0 = -(int64_t)(k == 0), m1 = -(int64_t)(k == 1), m2 = -(int64_t)(k == 2), m3 = -(int64_t)(k == 3);
+        /* the masks made opaque: otherwise the compiler turns this back into branches on the kind */
+        __asm__("" : "+r"(m0), "+r"(m1), "+r"(m2), "+r"(m3));
+        const int64_t cx = c ^ p;
+        const int64_t nv = (int64_t)((uint64_t)(c ^ (cx & m2)) + (uint64_t)(rr[i] & m0)) & ~m1;
+        cp[2 * n + 1] = c ^ (cx & m3);
         cp[2 * n] = nv;
         out[i] = nv;
     }
@@ -260,14 +263,23 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
     int64_t pos = 0, nclr = 0, last_s = 0, last_c = -1; /* last_c >= 0: rest equals the list of the clearing message
                                                            before, rows [last_s, last_s + last_c) */
     for (int64_t m = 0; m < J->n_parent; m++) {
+        /* the run of messages up to the next clearing one: their rows in one pass, and into the list of levels
+           that may rest */
+        int64_t run = 0, mc = m;
+        for (; mc < J->n_parent && J->snap[mc] == 0; mc++) run += J->mrows[mc];
+        if (run > 0) {
+            for (int sc = 0; sc < J->S; sc++)
+                if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + run, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
+            for (int64_t i = pos; i < pos + run; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
+            pos += run;
+            last_c = -1;
+        }
+        if (mc == J->n_parent) break;
+        m = mc;
         const int64_t cm = J->mrows[m];
         for (int sc = 0; sc < J->S; sc++)
             if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + cm, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
-        if (J->snap[m] == 0) {
-            /* the rows join the list of levels that may rest */
-            for (int64_t i = pos; i < pos + cm; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
-            last_c = -1;
-        } else if (cm == last_c &&
+        if (cm == last_c &&
                    !memcmp((const uint8_t *)J->idx + (wide ? 4 : 2) * pos, (const uint8_t *)J->idx + (wide ? 4 : 2) * last_s,
                            (size_t)cm * (wide ? 4 : 2))) {
             last_s = pos; /* the same levels as the clearing message before: nothing to clear, the list stays */
