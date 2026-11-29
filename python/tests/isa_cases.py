@@ -10,7 +10,7 @@ The data is deterministic, so two variants given the same arguments must produce
 The tables are chosen to reach every SIMD kernel: symbol alphabets of 2 to 1000 values with and without
 contexts, dictionary residuals that fit int16, int32 and int64, escapes, copy and special symbols, constant and
 varying steps, flips, decimal floats at every scale, floats with exceptions and nulls, 16-byte ids, strings,
-trades, quotes, flat and wide order books, and lengths around the 32-row interleave.
+text stored as numbers, trades, quotes, flat and wide order books, and lengths around the 32-row interleave.
 """
 from __future__ import annotations
 
@@ -265,6 +265,25 @@ def run_case(nullable: bool, n: int = 150_000) -> tuple[bytes, np.ndarray, np.nd
     return data, x, nulls
 
 
+def _texts(n: int, seed: int) -> dict[str, np.ndarray]:
+    """Text stored as numbers: integer, UUID and clock text, a few values of each that are not of the form."""
+    rng = np.random.default_rng(seed)
+    ids = 6_000_000_000 + np.cumsum(rng.integers(1, 50, n))
+    raw = rng.integers(0, 256, (n, 16), dtype=np.uint8)
+    hx = [r.tobytes().hex() for r in raw]
+    ns = 9 * 3600 * 10**9 + np.cumsum(rng.integers(1, 10**6, n))
+    t = {
+        "ts": 1_700_000_000_000 + np.arange(n, dtype=np.int64) * 250,
+        "id": np.array([str(x) for x in ids], dtype=object),
+        "uuid": np.array([f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}" for h in hx], dtype=object),
+        "clock": np.array([f"{x // 3600 // 10**9:02d}:{x // 60 // 10**9 % 60:02d}:{x // 10**9 % 60:02d}."
+                           f"{x % 10**9:09d}" for x in ns], dtype=object),
+    }
+    for k, bad in (("id", "007"), ("uuid", "not a uuid"), ("clock", "09:61")):
+        t[k][rng.integers(0, n, 20)] = bad
+    return t
+
+
 def cases() -> dict[str, bytes]:
     n = 200_003  # four blocks; the last one ends off the 32-row interleave
     out: dict[str, bytes] = {}
@@ -285,6 +304,7 @@ def cases() -> dict[str, bytes]:
     out["trades"] = aura.write_bytes(_trades(n, 13))
     out["quotes"] = aura.write_bytes(_quotes(n, 14))
     out["scales"] = _scales(70_001, 15)
+    out["texts"] = aura.write_bytes(_texts(70_003, 16), block_size=16_384)
     for name in LANES:
         out[f"lane_{name}"] = lane_case(name)[0]
     for nullable in (False, True):

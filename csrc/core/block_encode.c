@@ -340,7 +340,11 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
 
         if (sl->phys_kind == AURA_KIND_BYTES16) {
             BufW b16w = {0};
-            if (in_nulls && (sl->column_flags & AURA_COL_NULLABLE)) {
+            /* a null lane only when the block holds a null: whether the caller passed a mask (which depends on
+               how the rows were batched) must not change the bytes */
+            int any_null = 0;
+            for (int64_t k = 0; in_nulls && k < n && !any_null; k++) any_null = in_nulls[k] != 0;
+            if (any_null) {
                 bw_u8(&b16w, 1); /* has nulllane */
                 for (int64_t k = 0; k < n; k++) res_buf[k] = in_nulls[k] ? 1 : 0;
                 if (enc_lane_int(&b16w, res_buf, NULL, 0, NULL, 1, n, 0, s->profile) < 0) { free(b16w.data); goto fail; }
