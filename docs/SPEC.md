@@ -131,9 +131,10 @@ The representation step, per column, on the plan sample:
   scale the column has `EXCEPTIONS` when some sample value is off the grid, the sample holds a NaN, or
   `more`: NaN (any payload), `-0.0`, infinities and every value off the grid are kept bit for bit (4.6).
 - `FLOAT32`: the smallest scale at which every non-null, non-NaN sample value is exact as a float32
-  (`aura_f32_decimal_scale`); it is kept when the order-0 estimate of its ticks (`plan_lane_bits`, the
-  cheaper of the values and their steps) is at most that of the 32-bit patterns, else the column stores the
-  patterns. `EXCEPTIONS` as for `FLOAT64`. A NaN is widened to the double with the same payload bits.
+  (`aura_f32_decimal_scale`); it is kept when the first 16,384 sample rows, planned (5.4) and coded as one
+  block of that column alone, take no more bytes that way than as 32-bit patterns (`price_column`), else the
+  column stores the patterns. `EXCEPTIONS` as for `FLOAT64`. A NaN is widened to the double with the same
+  payload bits.
 - `DECIMAL`: `EXCEPTIONS` when a sample value is beyond int64, or `more` and the precision is above 18.
   A 32-byte value whose upper 16 bytes are not the sign of the lower ones is refused (`AURA_ERR_OVERFLOW`).
 - Then scales are harmonised: `FLOAT64` columns whose smallest exact scale on the sample is the same, but
@@ -1388,7 +1389,10 @@ Block (when decoded):
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
   third lane exactly for `INT64` columns;
 - the block consumed exactly;
-- `STR` ids in range (8.1).
+- `STR` ids in range (8.1);
+- the values of an `INT64` column whose logical type is narrower fit that type: `INT8`, `INT16`, `INT32`,
+  `DATE32`, `TIME32` their signed range, `UINT8`, `UINT16`, `UINT32` and `FLOAT16` (bit patterns) their
+  unsigned range, on every row of the block (the typed writer stores 0 under a null).
 
 The reference reader does not check that the two defined prefix flag bits agree with the header, the
 order and contiguity of blocks, or `parent_rows >= 1`. Other readers should not depend on any of them.
