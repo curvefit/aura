@@ -79,6 +79,7 @@ def test_snapshots_relist_and_change(tmp_path):
         n = 0 if m % 97 == 0 else 3 + (m // 50) % 3                            # same level count for 50 messages
         for side in (0, 1):
             for j in range(n):
-                px = (99 - j) if side == 0 else (101 + j)
+                sh = (m // 7) % 2                                              # the same count, other levels
+                px = (99 - j - sh) if side == 0 else (101 + j + sh)
                 rows.append((t, side, px, 1 + int(rng.integers(0, 5)), True))
     _check(_case(rows, block_size=512, snapshot=True), tmp_path, "snapshots")
