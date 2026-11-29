@@ -332,7 +332,6 @@ def test_lead_flag_says_what_the_blocks_use_after_blocks_without_levels(monkeypa
 def test_books_whose_prices_drift_far_within_a_block(block_size: int) -> None:
     """Prices that drift by thousands of ticks inside a block: the flat-array replay of book-coded files starts
     its window at the seed and first prices and must grow it as the keys come (with snapshots in some blocks)."""
-    r = np.random.default_rng(41)
     flat = runs_book(4000, 41, max_run=8, spread=60)
     m = np.unique(flat["ts"], return_inverse=True)[1]
     drift = (m * 7).astype(np.int64)  # 7 ticks per message: 28,000 ticks over the file
@@ -342,3 +341,112 @@ def test_books_whose_prices_drift_far_within_a_block(block_size: int) -> None:
     flat["is_snapshot"] = snap
     b = aura.write_book(None, flat, block_size=block_size)
     check_same(flat, b, aura.write_book(None, flat, block_size=block_size, price_coding="lead"))
+
+
+def undo_book(msgs: int, seed: int, *, jump_at: int | None = None, jump: int = 0, snap_every: int = 0):
+    """Messages over three state columns (qty, orders, age) where each column of a level, independently of the
+    others, keeps its value, goes back to its value before the last update (STATE code 2), takes a new value or
+    becomes 0, with snapshot messages every `snap_every` messages and the whole book moving `jump` ticks at
+    message `jump_at`. Returns the message and level columns, the groups and the top of book after every
+    message, from a plain dict book."""
+    r = np.random.default_rng(seed)
+    cur: dict[tuple[int, int], list[int]] = {}
+    prev: dict[tuple[int, int], list[int]] = {}
+    ts, snaps, nb, na, px, cols, expect = [], [], [], [], [], ([], [], []), []
+    mid = 40_000
+    for m in range(msgs):
+        if jump_at is not None and m == jump_at:
+            mid += jump
+        snap = bool(snap_every) and m % snap_every == snap_every - 1
+        counts, touched = [], set()
+        for g, sign in ((0, -1), (1, 1)):
+            lv = sorted({int(x) for x in r.integers(1, 30, int(r.integers(0, 7)))})
+            if snap:
+                lv = sorted({int(x) for x in r.integers(1, 30, 12)})
+            for d in lv:
+                key = (g, mid + sign * d)
+                c, pv = cur.get(key, [0, 0, 0]), prev.get(key, [0, 0, 0])
+                new = []
+                for j in range(3):
+                    u = r.random()
+                    if u < 0.3:
+                        new.append(pv[j])
+                    elif u < 0.45:
+                        new.append(c[j])
+                    elif u < 0.55:
+                        new.append(0)
+                    else:
+                        new.append(int(r.integers(1, 50)) * (10 if j == 0 else 1))
+                prev[key], cur[key] = c, new
+                touched.add(key)
+                px.append(key[1])
+                for j in range(3):
+                    cols[j].append(new[j])
+            counts.append(len(lv))
+        if snap:  # 7.6: every resting level the snapshot did not list is cleared
+            for key in [k for k, v in cur.items() if v[0] > 0 and k not in touched]:
+                prev[key], cur[key] = cur[key], [0, 0, 0]
+        ts.append(1_000 + m)
+        snaps.append(snap)
+        nb.append(counts[0])
+        na.append(counts[1])
+        bids = sorted(((p, v[0]) for (g, p), v in cur.items() if g == 0 and v[0] > 0), reverse=True)
+        asks = sorted((p, v[0]) for (g, p), v in cur.items() if g == 1 and v[0] > 0)
+        expect.append((1_000 + m, bids, asks))
+    par = {"ts": np.array(ts, np.int64), "is_snapshot": np.array(snaps, bool)}
+    child = {"price": np.array(px, np.int64) / 10, "qty": np.array(cols[0], np.float64),
+             "orders": np.array(cols[1], np.int64), "age": np.array(cols[2], np.int64)}
+    groups = [("bids", -1, np.array(nb, np.int64)), ("asks", 1, np.array(na, np.int64))]
+    return par, groups, child, expect
+
+
+def write_undo_book(par, groups, child, lead: bool, block_size: int) -> bytes:
+    schema = aura.book(1, 0, extra_child={"orders": "int64", "age": "int64"})
+    raw = schema._raw
+    idx = {raw.slots[i].name.decode(): i for i in range(raw.num_slots)}
+    for nm in ("orders", "age"):
+        sl = raw.slots[idx[nm]]
+        sl.pred_op, sl.ref_a, sl.ctx_mode = AURA_OP_STATE, idx["price"], AURA_CTX_DEPTH8
+    if lead:
+        raw.slots[idx["price"]].pred_param = AURA_LADDER_LEAD
+    b = aura.write_bytes(par, schema=schema, child_data=child, groups=groups, block_size=block_size)
+    by = {c["name"]: c for c in aura.info(b)["columns"]}
+    assert all(by[k]["predictor"] == "state" for k in ("qty", "orders", "age"))
+    return b
+
+
+def check_undo_book(b: bytes, par, child, expect, threads: int) -> None:
+    back = aura.read(b, nested=True, threads=threads)
+    for k, v in {**par, **child}.items():
+        assert_arrays_identical(back[k], v, k)
+    for k in ("price", "qty", "orders", "age"):
+        assert_arrays_identical(aura.read(b, columns=[k], nested=True, threads=threads)[k], child[k], k)
+    for k in (1, 4):
+        view = aura.read(b, depth=k, threads=threads)
+        expect_px = [(t, [(p / 10, float(q)) for p, q in bd], [(p / 10, float(q)) for p, q in ak])
+                     for t, bd, ak in expect]
+        check_depth(view, expect_px, k)
+
+
+@pytest.mark.parametrize("lead", [False, True])
+@pytest.mark.parametrize("snap_every", [0, 37])
+@pytest.mark.parametrize("block_size", [50, 4000])
+def test_flat_book_keeps_current_and_previous_of_every_state_column(lead, snap_every, block_size) -> None:
+    """The flat-array replays keep each level's current and previous value for every state column: a column
+    that goes back to its previous value (STATE code 2) while another column of the same level takes a new
+    one, in book-coded (ladder modes 0 and 1) and lead-coded blocks, with and without snapshot messages."""
+    par, groups, child, expect = undo_book(2500, 17, snap_every=snap_every)
+    b = write_undo_book(par, groups, child, lead, block_size)
+    for threads in (1, 3):
+        check_undo_book(b, par, child, expect, threads)
+
+
+@pytest.mark.parametrize("lead", [False, True])
+@pytest.mark.parametrize("jump", [3_000, 400_000, -(1 << 50)])
+def test_a_block_whose_prices_leave_the_flat_window_midway(lead, jump) -> None:
+    """The book moves far in the middle of a block. A few thousand ticks: the flat window grows. Hundreds of
+    thousands, or 2^50: the window would pass its limit after rows were already replayed, and the block is
+    replayed again from its start with the BookHT; every value must come out the same."""
+    par, groups, child, expect = undo_book(1200, 23, jump_at=700, jump=jump, snap_every=97)
+    b = write_undo_book(par, groups, child, lead, 1000)
+    check_undo_book(b, par, child, expect, 1)
