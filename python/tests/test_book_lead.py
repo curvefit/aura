@@ -450,3 +450,38 @@ def test_a_block_whose_prices_leave_the_flat_window_midway(lead, jump) -> None:
     par, groups, child, expect = undo_book(1200, 23, jump_at=700, jump=jump, snap_every=97)
     b = write_undo_book(par, groups, child, lead, 1000)
     check_undo_book(b, par, child, expect, 1)
+
+
+
+@pytest.mark.parametrize("lead", [False, True])
+def test_a_snapshot_that_lists_a_resting_level_twice_still_clears_the_others(lead) -> None:
+    """The flat replay stops clearing a snapshot once its stale levels (resting before it, not listed) are
+    gone. A level listed twice is one touched level, not two: counted twice, the walk would stop before the
+    last stale levels and leave them in the book."""
+    msgs = [(1, False, [(99.5, 5.0), (99.0, 2.0), (98.5, 3.0)], [(100.5, 4.0), (101.0, 1.0)])]
+    msgs += [(2, True, [(99.5, 6.0), (99.5, 7.0)], [(100.5, 2.0), (100.5, 3.0)])]  # 99.0, 98.5, 101.0 are stale
+    msgs += [(3, False, [(98.0, 1.0)], [])]
+    msgs += [(4, True, [(98.0, 1.0), (98.0, 2.0), (99.5, 1.0)], [(102.0, 5.0), (100.5, 1.0)])]  # nothing stale
+    msgs += [(5, True, [(97.0, 1.0)], [(103.0, 1.0)])]                         # every old level stale
+    levels = [lv for m in msgs for lv in (m[2] + m[3])]
+    schema = aura.book(1, 0)
+    if lead:
+        raw = schema._raw
+        raw.slots[[raw.slots[i].name for i in range(raw.num_slots)].index(b"price")].pred_param = AURA_LADDER_LEAD
+    b = aura.write_bytes({"ts": np.array([m[0] for m in msgs], np.int64),
+                          "is_snapshot": np.array([m[1] for m in msgs], bool)}, schema=schema,
+                         child_data={"price": np.array([lv[0] for lv in levels]),
+                                     "qty": np.array([lv[1] for lv in levels])},
+                         groups=[("bids", -1, np.array([len(m[2]) for m in msgs], np.int64)),
+                                 ("asks", 1, np.array([len(m[3]) for m in msgs], np.int64))], block_size=64)
+    assert bool(b[5] & 0x04) == lead
+    top = aura.read(b, depth=4)
+    nan = float("nan")
+    want_bids = [[99.5, 99.0, 98.5, nan], [99.5, nan, nan, nan], [99.5, 98.0, nan, nan], [99.5, 98.0, nan, nan],
+                 [97.0, nan, nan, nan]]
+    want_asks = [[100.5, 101.0, nan, nan], [100.5, nan, nan, nan], [100.5, nan, nan, nan],
+                 [100.5, 102.0, nan, nan], [103.0, nan, nan, nan]]
+    assert_arrays_identical(top["bid_px"], np.array(want_bids), "bid_px")
+    assert_arrays_identical(top["ask_px"], np.array(want_asks), "ask_px")
+    assert top["bid_qty"][1, 0] == 7.0 and top["bid_qty"][3].tolist() == [1.0, 2.0, 0.0, 0.0]
+    assert aura.read(b, nested=True)["qty"].tolist() == [lv[1] for lv in levels]

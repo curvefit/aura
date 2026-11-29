@@ -8146,6 +8146,10 @@ static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent,
     for (int64_t m = 0; m < n_parent; m++) {
         int is_snap = snapv && snapv[m] != 0;
         genv += (uint32_t)is_snap;
+        /* a snapshot's stale levels per group: resting at its start and not touched by it */
+        int64_t stale[AURA_MAX_GROUPS];
+        if (is_snap)
+            for (int g = 0; g < ng; g++) stale[g] = B.rest[g];
         for (int g = 0; g < ng; g++) {
             int64_t cnt = gc[g][m];
             if (cnt <= 0) continue;
@@ -8176,7 +8180,11 @@ static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent,
                     ui = (uint64_t)keys[i] - (uint64_t)B.lo;
                 }
                 int64_t idx = (int64_t)ui, e = (int64_t)g * B.sp + idx;
-                if (is_snap) B.gen[e] = genv;
+                uint64_t *w = &B.occ[(size_t)g * B.nw + (idx >> 6)], bit = 1ULL << (idx & 63);
+                if (is_snap) { /* first touch: the level is as it was when the message began */
+                    stale[g] -= B.gen[e] != genv && (*w & bit);
+                    B.gen[e] = genv;
+                }
                 int64_t nv0 = 0;
                 for (int sc = 0; sc < S; sc++) {
                     if (sc > 0 && !sres[sc]) continue;
@@ -8192,7 +8200,6 @@ static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent,
                     if (sout[sc]) sout[sc][i] = nv;
                     if (sc == 0) nv0 = nv;
                 }
-                uint64_t *w = &B.occ[(size_t)g * B.nw + (idx >> 6)], bit = 1ULL << (idx & 63);
                 if (nv0 > 0) {
                     B.rest[g] += !(*w & bit);
                     *w |= bit;
@@ -8209,15 +8216,16 @@ static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent,
         }
         if (is_snap) {
             /* 7.6: every resting level not touched by this message, in any group, is cleared; walk the resting
-               levels only (from the best outward on the two sides) */
+               levels only (from the best outward on the two sides), and only until the group's stale levels are
+               gone: a snapshot that lists the whole book has none, and its best prices are already exact */
             for (int g = 0; g < ng; g++) {
+                if (stale[g] <= 0) continue;
                 uint64_t *bm = B.occ + (size_t)g * B.nw;
-                int64_t left = B.rest[g], k, nb = g == 1 ? B.sp : -1;
+                int64_t k, nb = g == 1 ? B.sp : -1;
                 if (g == 0) k = B.best0;
                 else if (g == 1) k = B.best1;
                 else k = occ_next(bm, -1, B.sp);
-                while (left > 0 && k >= 0 && k < B.sp) {
-                    left--;
+                while (stale[g] > 0 && k >= 0 && k < B.sp) {
                     int64_t e = (int64_t)g * B.sp + k, nxt = g == 0 ? occ_prev(bm, k) : occ_next(bm, k, B.sp);
                     if (B.gen[e] != genv) {
                         for (int sc = 0; sc < S; sc++) {
@@ -8227,6 +8235,7 @@ static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent,
                         }
                         bm[k >> 6] &= ~(1ULL << (k & 63));
                         B.rest[g]--;
+                        stale[g]--;
                     } else if (g == 0 && nb < 0) {
                         nb = k;   /* the first survivor from the top: the new best bid */
                     } else if (g == 1 && nb == B.sp) {
@@ -8234,8 +8243,9 @@ static int flat_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent,
                     }
                     k = nxt;
                 }
-                if (g == 0) B.best0 = nb;
-                if (g == 1) B.best1 = nb;
+                /* no survivor seen yet: the next resting level (all that remain survive), or none */
+                if (g == 0) B.best0 = nb >= 0 ? nb : (k >= 0 && k < B.sp ? k : -1);
+                if (g == 1) B.best1 = nb < B.sp ? nb : (k >= 0 && k < B.sp ? k : B.sp);
             }
         }
         if (dk > 0) {
