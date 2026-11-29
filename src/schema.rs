@@ -196,7 +196,8 @@ impl Col {
     }
 
     /// Float stored as decimal fixed point with `decimals` places (`0..=18`). Writing a value that is not
-    /// exact at that scale is an error unless rounding is enabled (see [`Writer::set_float_rounding`](crate::Writer::set_float_rounding)).
+    /// exact at that scale is an error (nothing is rounded) unless the column keeps exceptions
+    /// ([`Col::with_exceptions`]).
     pub fn float(name: &str, decimals: u8) -> Self {
         Self::base(name, ffi::AURA_KIND_FLOAT64, decimals, 0)
     }

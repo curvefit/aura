@@ -232,10 +232,10 @@ fn main() -> aura::Result<()> {
 [`examples/`](examples) has complete programs for streaming writes, nullable and string columns, and
 order books (`cargo run --release --example order_book`). `cargo doc --open` shows the full API.
 
-Files written from Python carry their type details as JSON metadata (`aura:types`, [section 9 of the
-specification](docs/SPEC.md#9-metadata-conventions-of-the-python-binding)). The Rust reader and
-`aura head` apply them by default: columns come back in the order written, and text stored as
-numbers comes back as `Column::Str`. `ReadBuilder::raw_columns(true)` reads the stored columns as
+Every column description in a file holds the column's type and its place in the table ([section 3.3
+of the specification](docs/SPEC.md#33-column-descriptor)), and the core decides how each column is
+stored, so Python and Rust write the same file for the same data. The Rust reader and `aura head`
+return columns in the order written; `ReadBuilder::raw_columns(true)` reads the stored columns as
 they are.
 
 ### Command line
@@ -255,8 +255,7 @@ $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names 
 ## Features
 
 - **Exact round trip.** You get back the column names and order, types, values (floats bit for bit,
-  NaN and `-0.0` included) and nulls you wrote. Nothing is rounded unless you ask for it
-  (`lossy=True`).
+  NaN and `-0.0` included) and nulls you wrote. Nothing is ever rounded.
 - **No tuning.** The writer chooses an encoding for every column from the data. It records the plan
   in the file, so a reader never guesses.
 - **Types.** All integer widths, float16/32/64, bool, text, bytes, 16-byte ids (UUIDs), timestamps
@@ -282,17 +281,6 @@ $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names 
   (all cores by default).
 - **Introspection.** `aura.info()` and `aura info` show each column's type, storage, chosen predictor,
   the columns it refers to, and its compressed size.
-
-Declare a schema when you want to fix the storage up front (`help(aura.Schema)` lists the type
-words; `aura.trades()`, `aura.quotes()`, `aura.candles()` and `aura.book()` are ready-made):
-
-```python
-import aura
-
-schema = aura.Schema({"ts": "timestamp", "price": "float", "qty": "float(4)", "venue": "str?"})
-with aura.Writer("declared.aura", schema) as w:   # "float": raw doubles; "float(4)": 4 decimals; "?": nullable
-    w.write({"ts": [1, 2], "price": [1.5, 2.123456789], "qty": [1.0, 0.0001], "venue": ["X", None]})
-```
 
 **Time ranges.** `start=` and `end=` are inclusive and filter on the file's time column. That is the
 first timestamp column, or else an integer column named like `ts`/`time`/`timestamp` (choose it with

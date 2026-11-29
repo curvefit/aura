@@ -31,16 +31,21 @@
 //!
 //! # Concepts
 //!
-//! - **Schema** ([`Schema`], [`Col`]): column names, kinds, decimal scales, nullability, the time column
-//!   and, for 2-axis tables, child groups. [`write()`] infers one from the batch; presets such as
-//!   [`Schema::trades`] and [`Schema::book`] pick good predictors by hand.
+//! - **Typed writes** ([`write()`], [`Writer::open`]): a flat batch's columns are passed to the core with
+//!   their types, and the core decides how each one is stored (decimal scale, exceptions, nulls, the time
+//!   column, the column order, the predictors) from the first rows, as for the Python binding: both
+//!   write the same file for the same data.
+//! - **Schema** ([`Schema`], [`Col`]): an explicit physical layout (column kinds, decimal scales,
+//!   nullability, the time column and, for 2-axis tables, child groups), used for order books
+//!   ([`Schema::book`]) and hand-tuned files through [`Writer::create`].
 //! - **Batch** ([`Batch`], [`Column`]): the rows of one write or the result of one read. Columns are
 //!   matched to the schema by name. Null masks are attached with [`Batch::with_nulls`] and need a
 //!   nullable schema column ([`Col::nullable`]).
 //! - **Scales**: integers can be fixed point ([`Column::Fixed64`], value = ticks / 10^scale). Floats are
 //!   stored either as raw IEEE bits ([`RAW_FLOAT_SCALE`], [`Column::raw_f64`]) or as decimal fixed point
-//!   ([`Column::decimal_f64`]); decimal storage refuses values that are not exact at the scale unless
-//!   [`Writer::set_float_rounding`] allows rounding.
+//!   ([`Column::decimal_f64`]); nothing is ever rounded: the typed writer keeps values off a decimal
+//!   grid as exceptions, and an explicit decimal schema column refuses them (or keeps them with
+//!   [`Col::with_exceptions`]).
 //! - **Blocks**: a file is a sequence of independently decodable blocks (about 65,536 parent rows each,
 //!   [`Schema::with_block_size`]) with a directory that records each block's time range, so
 //!   [`ReadBuilder::range`] skips blocks outside the range. [`Writer::write_batch`] gathers rows, so every
@@ -55,15 +60,13 @@
 //!   [`ReadBuilder::depth`] rebuilds the top-k book after every message; it needs a file written with
 //!   [`Schema::book`] (or a batch that [`Batch::infer_schema`] recognises as a book). Prices cannot be
 //!   `i64::MIN` and quantities cannot be negative.
-//! - **Types the Python binding adds**: Python stores its own type details (time zones, unsigned and
-//!   narrow types, decimals, column order, text stored as numbers) as JSON metadata (`aura:types`),
-//!   described in section 9 of `docs/SPEC.md`. By default [`ReadBuilder`] and `aura head` interpret
-//!   `aura:types`: columns are returned in the order written, text columns stored as numbers (integer
-//!   strings, clock templates, UUIDs) come back as [`Column::Str`], `float32`/`float16` bit lanes as
-//!   [`Column::Float64`], and decimal float NaN markers as `f64::NAN` (a Python `uint64` column still
-//!   reads as [`Column::Int64`] with the same bits, and `aura head` prints it unsigned). A `decimal128`
-//!   whose values go beyond `i64` reads as [`Column::Fixed128`] ([`ScanBlock::i128_at`] when scanning). Pass
-//!   [`ReadBuilder::raw_columns`] to skip `aura:types` and read the underlying columns directly.
+//! - **Logical types**: every column description holds the caller's type and position (section 3.3 of
+//!   `docs/SPEC.md`). By default [`ReadBuilder`] and `aura head` follow them: columns are returned in the
+//!   order written, `float32`/`float16` bit lanes come back as [`Column::Float64`], binary text as
+//!   [`Column::Binary`] (a `uint64` column reads as [`Column::Int64`] with the same bits, and `aura head`
+//!   prints it unsigned). A decimal whose values go beyond `i64` reads as [`Column::Fixed128`]
+//!   ([`ScanBlock::i128_at`] when scanning). Pass [`ReadBuilder::raw_columns`] to read the stored columns
+//!   in stored order.
 //!
 //! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through
 //! [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string
@@ -83,7 +86,7 @@
 /// Raw bindings to the C API in `csrc/aura.h`. Not covered by semver; the safe API does not need it.
 #[doc(hidden)]
 pub mod ffi;
-/// Internal `aura:types` metadata helpers shared with the `aura` CLI.
+/// Read-side helpers for the logical types of the column descriptions, shared with the `aura` CLI.
 #[doc(hidden)]
 pub mod py_types;
 

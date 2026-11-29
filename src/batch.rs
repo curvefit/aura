@@ -23,13 +23,16 @@ pub enum Column {
     },
     /// 64-bit floats.
     ///
-    /// `scale` is the storage format: [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE) keeps the raw IEEE-754
-    /// bits; a decimal scale `s` in `0..=18` stores `round(x * 10^s)` as an integer, which is lossless
-    /// only for values with at most `s` decimals. The writer checks that every value is exact at `s` and
-    /// returns an error naming the column, row and value otherwise, unless rounding was enabled with
-    /// [`Writer::set_float_rounding`](crate::Writer::set_float_rounding). Reading gives back
-    /// `ticks as f64 / 10^s`, the nearest double to the stored decimal. Build columns with
-    /// [`Column::raw_f64`] or [`Column::decimal_f64`].
+    /// `scale`: with [`Writer::open`](crate::Writer::open) (and [`write()`](crate::write)),
+    /// [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE) leaves the choice to the core (raw bits, or a decimal
+    /// scale with the values off it kept exactly) and a decimal scale `s` in `0..=18` states it (values
+    /// off it are kept exactly too). With an explicit [`Schema`](crate::Schema), `scale` must equal the
+    /// schema column's: [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE) keeps the raw IEEE-754 bits; a
+    /// decimal scale stores `round(x * 10^s)`, and the writer refuses a value that is not exact at `s`
+    /// (naming the column, row and value) unless the column keeps exceptions
+    /// ([`Col::with_exceptions`](crate::Col::with_exceptions)). Reading gives back `ticks as f64 / 10^s`,
+    /// the nearest double to the stored decimal. Build columns with [`Column::raw_f64`] or
+    /// [`Column::decimal_f64`].
     Float64 {
         /// The values.
         values: Vec<f64>,
@@ -88,8 +91,8 @@ impl Column {
     }
 
     /// Float column stored as decimal fixed point with `scale` decimals (`0..=18`). Smaller than raw
-    /// storage when the values have few decimals; every value must be exact at that scale unless the
-    /// writer rounds (see [`Writer::set_float_rounding`](crate::Writer::set_float_rounding)).
+    /// storage when the values have few decimals; the typed writer keeps a value off that grid exactly as
+    /// an exception, an explicit schema column refuses it (see [`Column::Float64`]).
     pub fn decimal_f64(values: Vec<f64>, scale: u8) -> Self {
         Column::Float64 { values, scale }
     }

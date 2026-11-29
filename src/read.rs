@@ -398,7 +398,8 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    /// Skip `aura:types` metadata interpretation and return the raw stored columns in schema column order
+    /// Skip the logical types (float bit lanes, binary text, the caller's order) and return the stored
+    /// columns as stored, in schema column order
     /// (default `false`).
     pub fn raw_columns(mut self, yes: bool) -> Self {
         self.raw_columns = yes;
