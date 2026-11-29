@@ -477,7 +477,15 @@ static inline __attribute__((always_inline)) int64_t rarr_above(const RArr *A, c
 #endif
 }
 
-/* The best levels and their sizes from the book as it stands (after loading a starting book or applying clears) */
+/* After clears (which only empty levels): a best that emptied walks upward from where it was */
+static inline __attribute__((always_inline)) void rarr_refix(RArr *A, const int vw) {
+    if (A->b0 < A->nb && RA_BK(A, vw, A->b0) <= 0) A->b0 = rarr_above(A, vw, A->b0, A->nb);
+    if (A->b1 < A->nt && RA_BK(A, vw, A->b1) <= 0) A->b1 = rarr_above(A, vw, A->b1, A->nt);
+    A->q0 = A->b0 < A->nb ? RA_BK(A, vw, A->b0) : 0;
+    A->q1 = A->b1 < A->nt ? RA_BK(A, vw, A->b1) : 0;
+}
+
+/* The best levels and their sizes from the book as it stands (after loading a starting book) */
 static inline __attribute__((always_inline)) void rarr_rebest(RArr *A, const int vw) {
     A->b0 = A->nb > 0 && RA_BK(A, vw, 0) > 0 ? 0 : (A->nb > 0 ? rarr_above(A, vw, 0, A->nb) : 0);
     A->b1 = A->nb < A->nt && RA_BK(A, vw, A->nb) > 0 ? A->nb : rarr_above(A, vw, A->nb, A->nt);
@@ -661,8 +669,8 @@ static void rarr_clear(RArr *A, const uint32_t *lv, int64_t n) {
         if (A->vw == 32) ((uint32_t *)A->bk)[lv[k]] = 0;
         else ((int64_t *)A->bk)[lv[k]] = 0;
     }
-    if (A->vw == 32) rarr_rebest(A, 32);
-    else rarr_rebest(A, 64);
+    if (A->vw == 32) rarr_refix(A, 32);
+    else rarr_refix(A, 64);
 }
 #endif
 
@@ -723,8 +731,8 @@ static void book_view1_arrays(BookJob *J, RArr *A) {
                 if (A->vw == 32) ((uint32_t *)A->bk)[J->clr[2 * k + 1]] = 0;
                 else ((int64_t *)A->bk)[J->clr[2 * k + 1]] = 0;
             }
-            if (A->vw == 32) rarr_rebest(A, 32);
-            else rarr_rebest(A, 64);
+            if (A->vw == 32) rarr_refix(A, 32);
+            else rarr_refix(A, 64);
             mend += J->mrows[m];
             bp[m] = A->b0 < nb ? tab0[-A->b0] : INT64_MIN; bq[m] = A->b0 < nb ? A->q0 : 0;
             ap[m] = A->b1 < nt ? J->tab[A->b1] : INT64_MIN; aq[m] = A->b1 < nt ? A->q1 : 0;

@@ -70,6 +70,7 @@
 #define book_view AURA_VNAME(book_view, AURA_VARIANT)
 #define rarr_above AURA_VNAME(rarr_above, AURA_VARIANT)
 #define rarr_rebest AURA_VNAME(rarr_rebest, AURA_VARIANT)
+#define rarr_refix AURA_VNAME(rarr_refix, AURA_VARIANT)
 #define rarr_rows_scalar AURA_VNAME(rarr_rows_scalar, AURA_VARIANT)
 #define rarr_rows_avx2 AURA_VNAME(rarr_rows_avx2, AURA_VARIANT)
 #define rarr_rows AURA_VNAME(rarr_rows, AURA_VARIANT)
