@@ -43,6 +43,10 @@ Reported by @lainlarp in #13 to #28.
   FMA. It gives exactly the correctly rounded quotient `t / 10^s` for every tick `|t| <= 2^51` and scale
   0 to 18 (larger ticks still divide); `python/tests/test_scale_exact.py` checks the hard cases.
   Scale 0 skips the division.
+- AVX-512 kernels (`AVX512F/BW/DQ/VL/VBMI`, chosen at run time on CPUs that have them) for the 32-way rANS
+  decoder (`VPSHUFB` for up to 32 symbols, `VPERMT2W` for up to 64 and for 8x8 / 4x16 context tables, a
+  16-wide gather otherwise), 32-wide dictionary lookups and the decimal scaling above. The rANS table of the
+  gather path lives in a per-thread buffer (up to 65,536 entries) instead of on the stack.
 
 ### Benchmarks
 

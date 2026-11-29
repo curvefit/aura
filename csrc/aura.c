@@ -38,9 +38,19 @@
 #endif
 #if defined(__AVX2__) && !defined(AURA_NO_SIMD)
 #define AURA_HAS_AVX2 1
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__SANITIZE_ADDRESS__)
+#define AURA_ASAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define AURA_ASAN_ACTIVE 1
+#endif
+#endif
+/* GCC's ASan fake-stack allocator (__asan_stack_malloc_*) only aligns frames to 32 bytes, which
+   misaligns 64-byte vmovdqa64 stack stores in AVX-512 functions unless fake-stack is disabled. */
+#if (defined(__GNUC__) || defined(__clang__)) && (!defined(AURA_ASAN_ACTIVE) || defined(AURA_FORCE_X86_DISPATCH))
 #define AURA_HAS_X86_DISPATCH 1
 #define AURA_TARGET_FMA    __attribute__((target("avx2,fma,bmi2")))
+#define AURA_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,fma,bmi2")))
 #endif
 #endif
 #elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && !defined(AURA_NO_SIMD)
@@ -627,6 +637,7 @@ uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
 #ifdef AURA_HAS_AVX2
 static uint32_t g_il_lut[256][8];
 static int g_has_fma = 0;
+static int g_has_avx512 = 0;
 static pthread_once_t g_il_once = PTHREAD_ONCE_INIT;
 static void il_lut_init(void) {
     for (int m = 0; m < 256; m++)
@@ -634,6 +645,15 @@ static void il_lut_init(void) {
             g_il_lut[m][j] = (uint32_t)__builtin_popcount((unsigned)m & ((1u << j) - 1));
 #ifdef AURA_HAS_X86_DISPATCH
     g_has_fma = __builtin_cpu_supports("fma") != 0;
+    const char *no_avx512 = getenv("AURA_NO_AVX512");
+    if (!(no_avx512 && no_avx512[0] != '\0' && strcmp(no_avx512, "0") != 0)) {
+        g_has_avx512 = g_has_fma &&
+                       __builtin_cpu_supports("avx512f") &&
+                       __builtin_cpu_supports("avx512bw") &&
+                       __builtin_cpu_supports("avx512dq") &&
+                       __builtin_cpu_supports("avx512vl") &&
+                       __builtin_cpu_supports("avx512vbmi");
+    }
 #endif
 }
 #endif
@@ -641,7 +661,7 @@ static void il_lut_init(void) {
 const char *aura_simd(void) {
 #if defined(AURA_HAS_AVX2)
     pthread_once(&g_il_once, il_lut_init);
-    return g_has_fma ? "avx2+fma" : "avx2";
+    return g_has_avx512 ? "avx512" : (g_has_fma ? "avx2+fma" : "avx2");
 #elif defined(AURA_HAS_NEON)
     pthread_once(&g_crc_once, crc_init); /* reads the CPU's CRC32 / PMULL support where that is not fixed */
     static const char *const names[4] = {"neon", "neon+crc32", "neon+pmull", "neon+crc32+pmull"};
@@ -1131,6 +1151,456 @@ static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, in
 }
 #endif
 
+#ifdef AURA_HAS_X86_DISPATCH
+/* AVX-512 32-way ANS Decoder:
+   Holds all 32 interleaved rANS states in two ZMM registers (Z0, Z1) and resolves all 32 symbols +
+   (freq, cum) pairs in one 512-bit pass via 1-cycle in-lane VPSHUFB (S <= 32) or VPERMT2W (S <= 64,
+   8x8, 4x16), eliminating byte-lane splitting and vpgatherdd.
+   Returns 1 if handled, 0 to fall back, -1 on corrupt stream. */
+static AURA_TARGET_AVX512 int dec_rans_shuf32_avx512(int tl, const uint32_t *F, const uint32_t *C, int S,
+                                                     const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
+                                                     const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    const uint32_t mask = (1u << tl) - 1;
+    const __m512i mk32 = _mm512_set1_epi32((int)mask);
+    const __m512i lo16 = _mm512_set1_epi32(0xffff);
+    const __m128i sh   = _mm_cvtsi32_si128(tl);
+
+#define REFILL_ZMM(Zreg, s0, s1) do { \
+    __mmask16 m01 = _mm512_cmple_epu32_mask((Zreg), lo16); \
+    unsigned m0 = (unsigned)m01 & 0xFFu, m1 = ((unsigned)m01 >> 8) & 0xFFu; \
+    __m256i wd0 = _mm256_setzero_si256(), wd1 = _mm256_setzero_si256(); \
+    if (__builtin_expect(pend[s0] - p[s0] >= 16, 1)) { \
+        __m128i raw0 = _mm_loadu_si128((const __m128i *)p[s0]); \
+        wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw0), _mm256_loadu_si256((const __m256i *)g_il_lut[m0])); \
+        p[s0] += 2 * __builtin_popcount(m0); \
+    } else if (m0) { \
+        int need0 = 2 * __builtin_popcount(m0); \
+        if (pend[s0] - p[s0] < need0) return -1; \
+        uint8_t tmp0[16] = {0}; \
+        memcpy(tmp0, p[s0], (size_t)(pend[s0] - p[s0] < 16 ? pend[s0] - p[s0] : 16)); \
+        wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp0)), _mm256_loadu_si256((const __m256i *)g_il_lut[m0])); \
+        p[s0] += need0; \
+    } \
+    if (__builtin_expect(pend[s1] - p[s1] >= 16, 1)) { \
+        __m128i raw1 = _mm_loadu_si128((const __m128i *)p[s1]); \
+        wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw1), _mm256_loadu_si256((const __m256i *)g_il_lut[m1])); \
+        p[s1] += 2 * __builtin_popcount(m1); \
+    } else if (m1) { \
+        int need1 = 2 * __builtin_popcount(m1); \
+        if (pend[s1] - p[s1] < need1) return -1; \
+        uint8_t tmp1[16] = {0}; \
+        memcpy(tmp1, p[s1], (size_t)(pend[s1] - p[s1] < 16 ? pend[s1] - p[s1] : 16)); \
+        wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp1)), _mm256_loadu_si256((const __m256i *)g_il_lut[m1])); \
+        p[s1] += need1; \
+    } \
+    __m512i wd01 = _mm512_inserti64x4(_mm512_castsi256_si512(wd0), wd1, 1); \
+    (Zreg) = _mm512_mask_mov_epi32((Zreg), m01, _mm512_or_si512(_mm512_slli_epi32((Zreg), 16), wd01)); \
+} while (0)
+
+    /* Fast Path A: Binary alphabet (S == 2, nct <= 8) across 2 ZMM registers */
+    if (S == 2 && nct <= 8) {
+        uint32_t f0_arr[16] = {0};
+        for (int c = 0; c < nct; c++) f0_arr[c] = F[c * 2 + 0];
+        const __m512i f0v  = _mm512_loadu_si512((const void *)f0_arr);
+        const __m512i mtot = _mm512_set1_epi32((int)(1u << tl));
+        __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
+        __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            __m512i c0 = ctx ? _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ctx + s))) : _mm512_setzero_si512();
+            __m512i c1 = ctx ? _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ctx + s + 16))) : _mm512_setzero_si512();
+            __m512i fz0 = _mm512_permutexvar_epi32(c0, f0v);
+            __m512i fz1 = _mm512_permutexvar_epi32(c1, f0v);
+            __m512i sl0 = _mm512_and_si512(Z0, mk32);
+            __m512i sl1 = _mm512_and_si512(Z1, mk32);
+            __mmask16 is0_0 = _mm512_cmpgt_epi32_mask(fz0, sl0);
+            __mmask16 is0_1 = _mm512_cmpgt_epi32_mask(fz1, sl1);
+            __m512i fq0 = _mm512_mask_mov_epi32(_mm512_sub_epi32(mtot, fz0), is0_0, fz0);
+            __m512i fq1 = _mm512_mask_mov_epi32(_mm512_sub_epi32(mtot, fz1), is0_1, fz1);
+            __m512i st0 = _mm512_maskz_mov_epi32((__mmask16)~is0_0, fz0);
+            __m512i st1 = _mm512_maskz_mov_epi32((__mmask16)~is0_1, fz1);
+            Z0 = _mm512_add_epi32(_mm512_mullo_epi32(fq0, _mm512_srl_epi32(Z0, sh)), _mm512_sub_epi32(sl0, st0));
+            Z1 = _mm512_add_epi32(_mm512_mullo_epi32(fq1, _mm512_srl_epi32(Z1, sh)), _mm512_sub_epi32(sl1, st1));
+            __mmask32 m_is1 = (__mmask32)(~((uint32_t)is0_0 | ((uint32_t)is0_1 << 16)));
+            _mm512_storeu_si512((void *)(sym + s), _mm512_maskz_set1_epi16(m_is1, 1));
+            REFILL_ZMM(Z0, 0, 1);
+            REFILL_ZMM(Z1, 2, 3);
+        }
+        _mm512_storeu_si512((void *)(X + 0), Z0);
+        _mm512_storeu_si512((void *)(X + 16), Z1);
+        return 1;
+    }
+
+    const __m512i perm_deint = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+    const __mmask64 odd_bytes = 0xAAAAAAAAAAAAAAAAULL;
+
+    /* Fast Path B1: Single-context S <= 16 via 1-cycle in-lane 512-bit VPSHUFB (2x wider than AVX2, 0 VPERMW!) */
+    if (nct == 1 && S <= 16 && tl <= 14) {
+        uint8_t clo[16] = {0}, chi[16] = {0}, flo[16] = {0}, fhi[16] = {0}, tlo[16], thi[16];
+        memset(tlo, 0xFF, 16); memset(thi, 0x7F, 16);
+        for (int k = 0; k < S; k++) {
+            uint16_t cs = (uint16_t)C[k], fq = (uint16_t)F[k];
+            uint16_t th = (k + 1 < S) ? (uint16_t)(C[k + 1] - 1) : 0x7FFF;
+            clo[k] = (uint8_t)cs; chi[k] = (uint8_t)(cs >> 8);
+            flo[k] = (uint8_t)fq; fhi[k] = (uint8_t)(fq >> 8);
+            tlo[k] = (uint8_t)th; thi[k] = (uint8_t)(th >> 8);
+        }
+        const __m512i cum_lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)clo));
+        const __m512i cum_hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)chi));
+        const __m512i fq_lo  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)flo));
+        const __m512i fq_hi  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)fhi));
+        const __m512i thr_lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)tlo));
+        const __m512i thr_hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)thi));
+        const __m512i thr7   = _mm512_set1_epi16((8 < S) ? (int16_t)(C[8] - 1) : 0x7FFF);
+        const __m512i b4 = _mm512_set1_epi16(0x0404), b3 = _mm512_set1_epi16(0x0303);
+        const __m512i b2 = _mm512_set1_epi16(0x0202), b1 = _mm512_set1_epi16(0x0101);
+        const __m512i c1 = _mm512_set1_epi16(1);
+        __m512i thr_cmp[7];
+        if (S <= 8) {
+            for (int k = 0; k < 7; k++)
+                thr_cmp[k] = _mm512_set1_epi16((k + 1 < S) ? (int16_t)(C[k + 1] - 1) : 0x7FFF);
+        }
+
+        __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
+        __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            __m512i slot16 = _mm512_permutexvar_epi64(perm_deint,
+                _mm512_packs_epi32(_mm512_and_si512(Z0, mk32), _mm512_and_si512(Z1, mk32)));
+            __m512i sy16, idx;
+            if (S <= 8) {
+                sy16 = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(slot16, thr_cmp[0]), 1);
+                if (S > 2) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, thr_cmp[1]), sy16, c1);
+                if (S > 3) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, thr_cmp[2]), sy16, c1);
+                if (S > 4) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, thr_cmp[3]), sy16, c1);
+                if (S > 5) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, thr_cmp[4]), sy16, c1);
+                if (S > 6) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, thr_cmp[5]), sy16, c1);
+                if (S > 7) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, thr_cmp[6]), sy16, c1);
+                idx = _mm512_or_si512(sy16, _mm512_slli_epi16(sy16, 8));
+            } else {
+                idx = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(slot16, thr7), 0x0808);
+                __m512i q4 = _mm512_or_si512(idx, b3);
+                __m512i t4 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr_lo, q4), odd_bytes, _mm512_shuffle_epi8(thr_hi, q4));
+                idx = _mm512_mask_add_epi16(idx, _mm512_cmpgt_epi16_mask(slot16, t4), idx, b4);
+                __m512i q2 = _mm512_or_si512(idx, b1);
+                __m512i t2 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr_lo, q2), odd_bytes, _mm512_shuffle_epi8(thr_hi, q2));
+                idx = _mm512_mask_add_epi16(idx, _mm512_cmpgt_epi16_mask(slot16, t2), idx, b2);
+                __m512i t1 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr_lo, idx), odd_bytes, _mm512_shuffle_epi8(thr_hi, idx));
+                idx = _mm512_mask_add_epi16(idx, _mm512_cmpgt_epi16_mask(slot16, t1), idx, b1);
+                sy16 = _mm512_and_si512(idx, _mm512_set1_epi16(0x00FF));
+            }
+            _mm512_storeu_si512((void *)(sym + s), sy16);
+
+            __m512i fq16  = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(fq_lo, idx),  odd_bytes, _mm512_shuffle_epi8(fq_hi, idx));
+            __m512i cum16 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(cum_lo, idx), odd_bytes, _mm512_shuffle_epi8(cum_hi, idx));
+            __m512i rem16 = _mm512_sub_epi16(slot16, cum16);
+
+            Z0 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(fq16)), _mm512_srl_epi32(Z0, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_castsi512_si256(rem16)));
+            Z1 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(fq16, 1)), _mm512_srl_epi32(Z1, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(rem16, 1)));
+            REFILL_ZMM(Z0, 0, 1);
+            REFILL_ZMM(Z1, 2, 3);
+        }
+        _mm512_storeu_si512((void *)(X + 0), Z0);
+        _mm512_storeu_si512((void *)(X + 16), Z1);
+        return 1;
+    }
+
+    /* Fast Path B2: Single-context 17 <= S <= 32 via parallel 2-window in-lane VPSHUFB (2 cycles/step!) */
+    if (nct == 1 && S <= 32 && tl <= 14) {
+        uint8_t clo0[16] = {0}, chi0[16] = {0}, flo0[16] = {0}, fhi0[16] = {0}, tlo0[16], thi0[16];
+        uint8_t clo1[16] = {0}, chi1[16] = {0}, flo1[16] = {0}, fhi1[16] = {0}, tlo1[16], thi1[16];
+        memset(tlo0, 0xFF, 16); memset(thi0, 0x7F, 16);
+        memset(tlo1, 0xFF, 16); memset(thi1, 0x7F, 16);
+        for (int k = 0; k < 16; k++) {
+            uint16_t cs0 = (uint16_t)C[k], fq0 = (uint16_t)F[k], th0 = (uint16_t)(C[k + 1] - 1);
+            clo0[k] = (uint8_t)cs0; chi0[k] = (uint8_t)(cs0 >> 8);
+            flo0[k] = (uint8_t)fq0; fhi0[k] = (uint8_t)(fq0 >> 8);
+            tlo0[k] = (uint8_t)th0; thi0[k] = (uint8_t)(th0 >> 8);
+            if (16 + k < S) {
+                uint16_t cs1 = (uint16_t)C[16 + k], fq1 = (uint16_t)F[16 + k];
+                uint16_t th1 = (17 + k < S) ? (uint16_t)(C[17 + k] - 1) : 0x7FFF;
+                clo1[k] = (uint8_t)cs1; chi1[k] = (uint8_t)(cs1 >> 8);
+                flo1[k] = (uint8_t)fq1; fhi1[k] = (uint8_t)(fq1 >> 8);
+                tlo1[k] = (uint8_t)th1; thi1[k] = (uint8_t)(th1 >> 8);
+            }
+        }
+        const __m512i cum0_lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)clo0));
+        const __m512i cum0_hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)chi0));
+        const __m512i cum1_lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)clo1));
+        const __m512i cum1_hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)chi1));
+        const __m512i fq0_lo  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)flo0));
+        const __m512i fq0_hi  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)fhi0));
+        const __m512i fq1_lo  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)flo1));
+        const __m512i fq1_hi  = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)fhi1));
+        const __m512i thr0_lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)tlo0));
+        const __m512i thr0_hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)thi0));
+        const __m512i thr1_lo = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)tlo1));
+        const __m512i thr1_hi = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)thi1));
+        const __m512i thr15   = _mm512_set1_epi16((int16_t)(C[16] - 1));
+        const __m512i thr7    = _mm512_set1_epi16((int16_t)(C[8] - 1));
+        const __m512i thr23   = _mm512_set1_epi16((24 < S) ? (int16_t)(C[24] - 1) : 0x7FFF);
+        const __m512i b4 = _mm512_set1_epi16(0x0404), b3 = _mm512_set1_epi16(0x0303);
+        const __m512i b2 = _mm512_set1_epi16(0x0202), b1 = _mm512_set1_epi16(0x0101);
+        const __m512i c16 = _mm512_set1_epi16(16);
+
+        __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
+        __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            __m512i slot16 = _mm512_permutexvar_epi64(perm_deint,
+                _mm512_packs_epi32(_mm512_and_si512(Z0, mk32), _mm512_and_si512(Z1, mk32)));
+            __mmask32 is_hi = _mm512_cmpgt_epi16_mask(slot16, thr15);
+            __m512i t8 = _mm512_mask_mov_epi16(thr7, is_hi, thr23);
+            __m512i idx = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(slot16, t8), 0x0808);
+
+            __m512i q4 = _mm512_or_si512(idx, b3);
+            __m512i t4_0 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr0_lo, q4), odd_bytes, _mm512_shuffle_epi8(thr0_hi, q4));
+            __m512i t4_1 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr1_lo, q4), odd_bytes, _mm512_shuffle_epi8(thr1_hi, q4));
+            idx = _mm512_mask_add_epi16(idx, _mm512_cmpgt_epi16_mask(slot16, _mm512_mask_mov_epi16(t4_0, is_hi, t4_1)), idx, b4);
+
+            __m512i q2 = _mm512_or_si512(idx, b1);
+            __m512i t2_0 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr0_lo, q2), odd_bytes, _mm512_shuffle_epi8(thr0_hi, q2));
+            __m512i t2_1 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr1_lo, q2), odd_bytes, _mm512_shuffle_epi8(thr1_hi, q2));
+            idx = _mm512_mask_add_epi16(idx, _mm512_cmpgt_epi16_mask(slot16, _mm512_mask_mov_epi16(t2_0, is_hi, t2_1)), idx, b2);
+
+            __m512i t1_0 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr0_lo, idx), odd_bytes, _mm512_shuffle_epi8(thr0_hi, idx));
+            __m512i t1_1 = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(thr1_lo, idx), odd_bytes, _mm512_shuffle_epi8(thr1_hi, idx));
+            idx = _mm512_mask_add_epi16(idx, _mm512_cmpgt_epi16_mask(slot16, _mm512_mask_mov_epi16(t1_0, is_hi, t1_1)), idx, b1);
+
+            __m512i sy16 = _mm512_and_si512(idx, _mm512_set1_epi16(0x00FF));
+            sy16 = _mm512_mask_add_epi16(sy16, is_hi, sy16, c16);
+            _mm512_storeu_si512((void *)(sym + s), sy16);
+
+            __m512i fq_0  = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(fq0_lo, idx),  odd_bytes, _mm512_shuffle_epi8(fq0_hi, idx));
+            __m512i fq_1  = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(fq1_lo, idx),  odd_bytes, _mm512_shuffle_epi8(fq1_hi, idx));
+            __m512i fq16  = _mm512_mask_mov_epi16(fq_0, is_hi, fq_1);
+            __m512i cm_0  = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(cum0_lo, idx), odd_bytes, _mm512_shuffle_epi8(cum0_hi, idx));
+            __m512i cm_1  = _mm512_mask_mov_epi8(_mm512_shuffle_epi8(cum1_lo, idx), odd_bytes, _mm512_shuffle_epi8(cum1_hi, idx));
+            __m512i cum16 = _mm512_mask_mov_epi16(cm_0, is_hi, cm_1);
+            __m512i rem16 = _mm512_sub_epi16(slot16, cum16);
+
+            Z0 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(fq16)), _mm512_srl_epi32(Z0, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_castsi512_si256(rem16)));
+            Z1 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(fq16, 1)), _mm512_srl_epi32(Z1, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(rem16, 1)));
+            REFILL_ZMM(Z0, 0, 1);
+            REFILL_ZMM(Z1, 2, 3);
+        }
+        _mm512_storeu_si512((void *)(X + 0), Z0);
+        _mm512_storeu_si512((void *)(X + 16), Z1);
+        return 1;
+    }
+
+    /* Fast Path B3: Single-context 33 <= S <= 64 via parallel 8-ary compare + VPERMT2W (0 LUT build, 0 gather!) */
+    if (nct == 1 && S <= 64 && tl <= 14) {
+        uint16_t cum_arr[64] = {0}, fq_arr[64] = {0}, thr_arr[64];
+        for (int k = 0; k < 64; k++) {
+            cum_arr[k] = (k < S) ? (uint16_t)C[k] : 0;
+            fq_arr[k]  = (k < S) ? (uint16_t)F[k] : 0;
+            thr_arr[k] = (k + 1 < S) ? (uint16_t)(C[k + 1] - 1) : 0x7FFF;
+        }
+        const __m512i cum_lo = _mm512_loadu_si512((const void *)(cum_arr + 0));
+        const __m512i cum_hi = _mm512_loadu_si512((const void *)(cum_arr + 32));
+        const __m512i fq_lo  = _mm512_loadu_si512((const void *)(fq_arr + 0));
+        const __m512i fq_hi  = _mm512_loadu_si512((const void *)(fq_arr + 32));
+        const __m512i thr_lo = _mm512_loadu_si512((const void *)(thr_arr + 0));
+        const __m512i thr_hi = _mm512_loadu_si512((const void *)(thr_arr + 32));
+        __m512i grp_thr[7];
+        for (int g = 0; g < 7; g++) grp_thr[g] = _mm512_set1_epi16((int16_t)thr_arr[g * 8 + 7]);
+        const __m512i c8 = _mm512_set1_epi16(8), c4 = _mm512_set1_epi16(4), c3 = _mm512_set1_epi16(3);
+        const __m512i c2 = _mm512_set1_epi16(2), c1 = _mm512_set1_epi16(1);
+
+        __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
+        __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            __m512i slot16 = _mm512_permutexvar_epi64(perm_deint,
+                _mm512_packs_epi32(_mm512_and_si512(Z0, mk32), _mm512_and_si512(Z1, mk32)));
+            __m512i sy16 = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(slot16, grp_thr[0]), 8);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, grp_thr[1]), sy16, c8);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, grp_thr[2]), sy16, c8);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, grp_thr[3]), sy16, c8);
+            if (S > 40) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, grp_thr[4]), sy16, c8);
+            if (S > 48) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, grp_thr[5]), sy16, c8);
+            if (S > 56) sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, grp_thr[6]), sy16, c8);
+
+            __m512i t4 = _mm512_permutex2var_epi16(thr_lo, _mm512_or_si512(sy16, c3), thr_hi);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, t4), sy16, c4);
+            __m512i t2 = _mm512_permutex2var_epi16(thr_lo, _mm512_or_si512(sy16, c1), thr_hi);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, t2), sy16, c2);
+            __m512i t1 = _mm512_permutex2var_epi16(thr_lo, sy16, thr_hi);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, t1), sy16, c1);
+            _mm512_storeu_si512((void *)(sym + s), sy16);
+
+            __m512i fq16  = _mm512_permutex2var_epi16(fq_lo, sy16, fq_hi);
+            __m512i cum16 = _mm512_permutex2var_epi16(cum_lo, sy16, cum_hi);
+            __m512i rem16 = _mm512_sub_epi16(slot16, cum16);
+
+            Z0 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(fq16)), _mm512_srl_epi32(Z0, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_castsi512_si256(rem16)));
+            Z1 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(fq16, 1)), _mm512_srl_epi32(Z1, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(rem16, 1)));
+            REFILL_ZMM(Z0, 0, 1);
+            REFILL_ZMM(Z1, 2, 3);
+        }
+        _mm512_storeu_si512((void *)(X + 0), Z0);
+        _mm512_storeu_si512((void *)(X + 16), Z1);
+        return 1;
+    }
+
+    /* Fast Path C: Multi-context 8x8 or 4x16 in TWO ZMM registers via VPERMT2W (64 entries, 0 gather!) */
+    if (tl <= 14 && ((nct <= 8 && S <= 8) || (nct <= 4 && S <= 16))) {
+        int stride_sh = (S <= 4) ? 2 : ((S <= 8) ? 3 : 4);
+        int stride = 1 << stride_sh;
+        uint16_t cum_arr[64] = {0}, fq_arr[64] = {0}, thr_arr[64];
+        for (int k = 0; k < 64; k++) thr_arr[k] = 0x7FFF;
+        for (int c = 0; c < nct; c++) {
+            for (int s = 0; s < S; s++) {
+                int idx = c * stride + s;
+                cum_arr[idx] = (uint16_t)C[c * S + s];
+                fq_arr[idx]  = (uint16_t)F[c * S + s];
+                thr_arr[idx] = (s + 1 < S) ? (uint16_t)(C[c * S + s + 1] - 1) : 0x7FFF;
+            }
+        }
+        const __m512i cum_lo = _mm512_loadu_si512((const void *)(cum_arr + 0));
+        const __m512i cum_hi = _mm512_loadu_si512((const void *)(cum_arr + 32));
+        const __m512i fq_lo  = _mm512_loadu_si512((const void *)(fq_arr + 0));
+        const __m512i fq_hi  = _mm512_loadu_si512((const void *)(fq_arr + 32));
+        const __m512i thr_lo = _mm512_loadu_si512((const void *)(thr_arr + 0));
+        const __m512i thr_hi = _mm512_loadu_si512((const void *)(thr_arr + 32));
+        const __m512i c7 = _mm512_set1_epi16(7), c4 = _mm512_set1_epi16(4), c3 = _mm512_set1_epi16(3);
+        const __m512i c2 = _mm512_set1_epi16(2), c1 = _mm512_set1_epi16(1);
+
+        __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
+        __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            __m512i slot16 = _mm512_permutexvar_epi64(perm_deint,
+                _mm512_packs_epi32(_mm512_and_si512(Z0, mk32), _mm512_and_si512(Z1, mk32)));
+            __m512i cbase = ctx ? _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(ctx + s))), stride_sh)
+                                : _mm512_setzero_si512();
+            __m512i sy16 = _mm512_setzero_si512();
+            if (stride == 16) {
+                __m512i t8 = _mm512_permutex2var_epi16(thr_lo, _mm512_or_si512(cbase, c7), thr_hi);
+                sy16 = _mm512_maskz_set1_epi16(_mm512_cmpgt_epi16_mask(slot16, t8), 8);
+            }
+            if (stride >= 8) {
+                __m512i t4 = _mm512_permutex2var_epi16(thr_lo, _mm512_or_si512(_mm512_or_si512(cbase, sy16), c3), thr_hi);
+                sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, t4), sy16, c4);
+            }
+            __m512i idx = _mm512_or_si512(cbase, sy16);
+            __m512i t2 = _mm512_permutex2var_epi16(thr_lo, _mm512_or_si512(idx, c1), thr_hi);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, t2), sy16, c2);
+            idx = _mm512_or_si512(cbase, sy16);
+            __m512i t1 = _mm512_permutex2var_epi16(thr_lo, idx, thr_hi);
+            sy16 = _mm512_mask_add_epi16(sy16, _mm512_cmpgt_epi16_mask(slot16, t1), sy16, c1);
+            _mm512_storeu_si512((void *)(sym + s), sy16);
+
+            idx = _mm512_or_si512(cbase, sy16);
+            __m512i fq16  = _mm512_permutex2var_epi16(fq_lo, idx, fq_hi);
+            __m512i cum16 = _mm512_permutex2var_epi16(cum_lo, idx, cum_hi);
+            __m512i rem16 = _mm512_sub_epi16(slot16, cum16);
+
+            Z0 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(fq16)), _mm512_srl_epi32(Z0, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_castsi512_si256(rem16)));
+            Z1 = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(fq16, 1)), _mm512_srl_epi32(Z1, sh)),
+                                  _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(rem16, 1)));
+            REFILL_ZMM(Z0, 0, 1);
+            REFILL_ZMM(Z1, 2, 3);
+        }
+        _mm512_storeu_si512((void *)(X + 0), Z0);
+        _mm512_storeu_si512((void *)(X + 16), Z1);
+        return 1;
+    }
+
+#undef REFILL_ZMM
+    return 0;
+}
+
+static AURA_TARGET_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const uint8_t *ctx,
+                                                  int64_t n2, uint32_t *X, const uint8_t **p,
+                                                  const uint8_t *const *pend, uint16_t *sym) {
+    const uint32_t mask = (1u << tl) - 1;
+    const __m512i mk32 = _mm512_set1_epi32((int)mask);
+    const __m512i one  = _mm512_set1_epi32(1);
+    const __m512i lo16 = _mm512_set1_epi32(0xffff);
+    const __m128i sh   = _mm_cvtsi32_si128(tl);
+    const __m512i perm_deint = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+    __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
+    __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
+
+    for (int64_t s = 0; s < n2; s += IL_W) {
+        __m512i idx0 = _mm512_and_si512(Z0, mk32);
+        __m512i idx1 = _mm512_and_si512(Z1, mk32);
+        if (ctx) {
+            __m512i c0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ctx + s)));
+            __m512i c1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ctx + s + 16)));
+            idx0 = _mm512_or_si512(idx0, _mm512_sll_epi32(c0, sh));
+            idx1 = _mm512_or_si512(idx1, _mm512_sll_epi32(c1, sh));
+        }
+        __m512i e0 = _mm512_i32gather_epi32(idx0, (const void *)T, 4);
+        __m512i e1 = _mm512_i32gather_epi32(idx1, (const void *)T, 4);
+        __m512i fq0 = _mm512_add_epi32(_mm512_and_si512(_mm512_srl_epi32(e0, sh), mk32), one);
+        __m512i fq1 = _mm512_add_epi32(_mm512_and_si512(_mm512_srl_epi32(e1, sh), mk32), one);
+        Z0 = _mm512_add_epi32(_mm512_mullo_epi32(fq0, _mm512_srl_epi32(Z0, sh)), _mm512_and_si512(e0, mk32));
+        Z1 = _mm512_add_epi32(_mm512_mullo_epi32(fq1, _mm512_srl_epi32(Z1, sh)), _mm512_and_si512(e1, mk32));
+        __m512i sy16 = _mm512_permutexvar_epi64(perm_deint,
+            _mm512_packus_epi32(_mm512_srli_epi32(e0, 24), _mm512_srli_epi32(e1, 24)));
+        _mm512_storeu_si512((void *)(sym + s), sy16);
+
+        for (int z = 0; z < 2; z++) {
+            __m512i Z = z ? Z1 : Z0;
+            __mmask16 m01 = _mm512_cmple_epu32_mask(Z, lo16);
+            unsigned m0 = (unsigned)m01 & 0xFFu, m1 = ((unsigned)m01 >> 8) & 0xFFu;
+            int s0 = 2 * z, s1 = 2 * z + 1;
+            __m256i wd0 = _mm256_setzero_si256(), wd1 = _mm256_setzero_si256();
+            if (__builtin_expect(pend[s0] - p[s0] >= 16, 1)) {
+                wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p[s0])),
+                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m0]));
+                p[s0] += 2 * __builtin_popcount(m0);
+            } else if (m0) {
+                int need0 = 2 * __builtin_popcount(m0);
+                if (pend[s0] - p[s0] < need0) return -1;
+                uint8_t tmp0[16] = {0};
+                memcpy(tmp0, p[s0], (size_t)(pend[s0] - p[s0] < 16 ? pend[s0] - p[s0] : 16));
+                wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp0)),
+                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m0]));
+                p[s0] += need0;
+            }
+            if (__builtin_expect(pend[s1] - p[s1] >= 16, 1)) {
+                wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p[s1])),
+                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m1]));
+                p[s1] += 2 * __builtin_popcount(m1);
+            } else if (m1) {
+                int need1 = 2 * __builtin_popcount(m1);
+                if (pend[s1] - p[s1] < need1) return -1;
+                uint8_t tmp1[16] = {0};
+                memcpy(tmp1, p[s1], (size_t)(pend[s1] - p[s1] < 16 ? pend[s1] - p[s1] : 16));
+                wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp1)),
+                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m1]));
+                p[s1] += need1;
+            }
+            __m512i wd01 = _mm512_inserti64x4(_mm512_castsi256_si512(wd0), wd1, 1);
+            Z = _mm512_mask_mov_epi32(Z, m01, _mm512_or_si512(_mm512_slli_epi32(Z, 16), wd01));
+            if (z) Z1 = Z; else Z0 = Z;
+        }
+    }
+    _mm512_storeu_si512((void *)(X + 0), Z0);
+    _mm512_storeu_si512((void *)(X + 16), Z1);
+    return 0;
+}
+#endif
+
+static pthread_key_t g_rans_lut_key;
+static pthread_once_t g_rans_lut_once = PTHREAD_ONCE_INIT;
+static void rans_lut_key_init(void) { pthread_key_create(&g_rans_lut_key, free); }
+static uint32_t *get_tls_rans_lut(void) {
+    pthread_once(&g_rans_lut_once, rans_lut_key_init);
+    uint32_t *p = (uint32_t *)pthread_getspecific(g_rans_lut_key);
+    if (!p) {
+        p = (uint32_t *)malloc(sizeof(uint32_t) * 65536);
+        if (p) pthread_setspecific(g_rans_lut_key, p);
+    }
+    return p;
+}
+
 /* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
    Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
 static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
@@ -1139,6 +1609,12 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
     const uint32_t mask = (1u << tl) - 1;
 #ifdef AURA_HAS_AVX2
     pthread_once(&g_il_once, il_lut_init);
+#ifdef AURA_HAS_X86_DISPATCH
+    if (g_has_avx512) {
+        int r512 = dec_rans_shuf32_avx512(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+        if (r512 != 0) return r512 > 0 ? 0 : -1;
+    }
+#endif
     /* Fast Path A: Binary alphabet (S == 2, nct <= 8) via vpermd threshold compare */
     if (S == 2 && nct <= 8) {
         uint32_t f0_arr[8] = {0};
@@ -1362,10 +1838,10 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         return dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
 #endif
 
-    /* General gather-free L1 table path (stack-allocated when <= 32 KB for 100% L1D residency & zero malloc!) */
+    /* General L1/L2 table path (per-thread cached heap buffer when <= 256 KB for zero per-block malloc/mmap!) */
     size_t t_entries = (size_t)nct << tl;
-    uint32_t T_stk[8192];
-    uint32_t *T = (t_entries <= 8192) ? T_stk : (uint32_t *)malloc(sizeof(uint32_t) * t_entries);
+    uint32_t *tls_lut = (t_entries <= 65536) ? get_tls_rans_lut() : NULL;
+    uint32_t *T = tls_lut ? tls_lut : (uint32_t *)malloc(sizeof(uint32_t) * t_entries);
     if (!T) return -1;
     for (int c = 0; c < nct; c++) {
         uint32_t *Tc = T + ((size_t)c << tl);
@@ -1383,6 +1859,13 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
 
 #ifdef AURA_HAS_AVX2
     pthread_once(&g_il_once, il_lut_init);
+#ifdef AURA_HAS_X86_DISPATCH
+    if (g_has_avx512) {
+        int r_lut = dec_rans_lut_avx512(tl, T, ctx, n2, X, p, pend, sym);
+        if (T != tls_lut) free(T);
+        return r_lut;
+    }
+#endif
     __m256i V[4];
     for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
     const __m256i mk_ = _mm256_set1_epi32((int)mask), one = _mm256_set1_epi32(1), lo16 = _mm256_set1_epi32(0xffff);
@@ -1409,7 +1892,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 p[v] += 2 * __builtin_popcount((unsigned)m);
             } else if (m) {
                 int need = 2 * __builtin_popcount((unsigned)m);
-                if (pend[v] - p[v] < need) { if (T != T_stk) free(T); return -1; }
+                if (pend[v] - p[v] < need) { if (T != tls_lut) free(T); return -1; }
                 uint8_t tmp[16] = {0};
                 memcpy(tmp, p[v], (size_t)(pend[v] - p[v] < 16 ? pend[v] - p[v] : 16));
                 __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
@@ -1421,7 +1904,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
     for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
 #elif defined(AURA_HAS_NEON)
     (void)mask;
-    if (dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym) < 0) { if (T != T_stk) free(T); return -1; }
+    if (dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym) < 0) { if (T != tls_lut) free(T); return -1; }
 #else
     for (int64_t s = 0; s < n2; s += IL_W) {
         for (int v = 0; v < 4; v++) {
@@ -1435,7 +1918,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 x = (((e >> tl) & mask) + 1) * (x >> tl) + (e & mask);
                 sym[row] = (uint16_t)(e >> 24);
                 if (x < (1u << 16)) {
-                    if (pend[v] - q < 2) { if (T != T_stk) free(T); return -1; }
+                    if (pend[v] - q < 2) { if (T != tls_lut) free(T); return -1; }
                     x = (x << 16) | (uint32_t)q[0] | ((uint32_t)q[1] << 8);
                     q += 2;
                 }
@@ -1445,7 +1928,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         }
     }
 #endif
-    if (T != T_stk) free(T);
+    if (T != tls_lut) free(T);
     return 0;
 }
 
@@ -2586,6 +3069,71 @@ static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *res
     *cur = c;
 }
 
+#ifdef AURA_HAS_X86_DISPATCH
+/* AVX-512BW/F 32-wide int16 & 16-wide int32 dictionary reconstruction for lanes without special/copy symbols */
+static AURA_TARGET_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                                     int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                                     const int64_t *dict) {
+    int lim32 = R->K < 32 ? R->K : 32;
+    if (R->hot >= 0 && R->hot < lim32) lim32 = R->hot;
+    if (lim32 <= 0) return 0;
+    int lim16 = lim32 < 16 ? lim32 : 16;
+    int fits16 = 1, fits32 = 1;
+    for (int j = 0; j < lim32; j++) {
+        if (dict[j] < -32768 || dict[j] > 32767) fits16 = 0;
+        if (j < lim16 && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) fits32 = 0;
+    }
+    int64_t i = 0;
+    CdeCur c = *cur;
+    const int plain = cde_is_plain(R, spec);
+    if (fits16) {
+        int16_t d16_arr[32] = {0};
+        for (int j = 0; j < lim32; j++) d16_arr[j] = (int16_t)dict[j];
+        const __m512i lut16 = _mm512_loadu_si512((const void *)d16_arr);
+        const __m512i max_d = _mm512_set1_epi16((short)(lim32 - 1));
+        for (; i + 32 <= n; i += 32) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m512i sv = _mm512_loadu_si512((const void *)(sym + i));
+            if (__builtin_expect(_mm512_cmpgt_epi16_mask(sv, max_d) == 0, 1)) {
+                __m512i d16  = _mm512_permutexvar_epi16(sv, lut16);
+                __m256i lo16 = _mm512_castsi512_si256(d16);
+                __m256i hi16 = _mm512_extracti64x4_epi64(d16, 1);
+                _mm512_storeu_si512((void *)(vals + i + 0),  _mm512_cvtepi16_epi64(_mm256_castsi256_si128(lo16)));
+                _mm512_storeu_si512((void *)(vals + i + 8),  _mm512_cvtepi16_epi64(_mm256_extracti128_si256(lo16, 1)));
+                _mm512_storeu_si512((void *)(vals + i + 16), _mm512_cvtepi16_epi64(_mm256_castsi256_si128(hi16)));
+                _mm512_storeu_si512((void *)(vals + i + 24), _mm512_cvtepi16_epi64(_mm256_extracti128_si256(hi16, 1)));
+            } else if (plain) {
+                for (int j = 0; j < 32; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+            } else {
+                for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+                if (c.ci > R->ncold) { *cur = c; return -1; }
+                for (int j = 16; j < 32; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    } else if (fits32) {
+        int32_t d32_arr[16] = {0};
+        for (int j = 0; j < lim16; j++) d32_arr[j] = (int32_t)dict[j];
+        const __m512i lut32 = _mm512_loadu_si512((const void *)d32_arr);
+        const __m256i max_d = _mm256_set1_epi16((short)(lim16 - 1));
+        for (; i + 16 <= n; i += 16) {
+            if (c.ci > R->ncold) { *cur = c; return -1; }
+            __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
+            if (__builtin_expect(_mm256_cmpgt_epi16_mask(sv, max_d) == 0, 1)) {
+                __m512i d32 = _mm512_permutexvar_epi32(_mm512_cvtepu16_epi32(sv), lut32);
+                _mm512_storeu_si512((void *)(vals + i + 0), _mm512_cvtepi32_epi64(_mm512_castsi512_si256(d32)));
+                _mm512_storeu_si512((void *)(vals + i + 8), _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(d32, 1)));
+            } else if (plain) {
+                for (int j = 0; j < 16; j++) cde_item_plain(R, &c, vals, i + j, sym[i + j]);
+            } else {
+                for (int j = 0; j < 16; j++) cde_item(R, &c, vals, spec, i + j, sym[i + j]);
+            }
+        }
+    }
+    *cur = c;
+    return i;
+}
+#endif
+
 #ifdef AURA_HAS_AVX2
 /* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
    (or 8) items whose symbols are all among the first dictionary entries is looked up in registers (VPSHUFB
@@ -2593,6 +3141,10 @@ static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *res
    Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
 static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
                                 uint8_t *restrict spec, int64_t n, const int64_t *dict) {
+    pthread_once(&g_il_once, il_lut_init);
+#ifdef AURA_HAS_X86_DISPATCH
+    if (g_has_avx512 && n >= 32) return cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
+#endif
     int lim = R->K < 16 ? R->K : 16;
     if (R->hot >= 0 && R->hot < lim) lim = R->hot;
     if (lim <= 0) return 0;
@@ -3420,6 +3972,51 @@ static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *rest
 }
 
 #ifdef AURA_HAS_X86_DISPATCH
+static AURA_TARGET_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
+                                               double *restrict dst, int use_nt, int do_fence) {
+    double p10 = P10D[scale <= 18 ? scale : 0];
+    double inv = INV_P10D[scale <= 18 ? scale : 0];
+    int64_t i = 0;
+    if (use_nt && n >= 16 && (((uintptr_t)dst & 7u) == 0)) {
+        while (i < n && (((uintptr_t)(dst + i) & 63u) != 0)) {
+            dst[i] = (scale == 0) ? (double)src[i] : ((double)src[i] / p10);
+            i++;
+        }
+    }
+    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 63u) == 0);
+    if (scale == 0) {
+        for (; i + 8 <= n; i += 8) {
+            __m512d vd = _mm512_cvtepi64_pd(_mm512_loadu_si512((const void *)(src + i)));
+            if (aligned_nt) _mm512_stream_pd(dst + i, vd);
+            else _mm512_storeu_pd(dst + i, vd);
+        }
+        for (; i < n; i++) dst[i] = (double)src[i];
+    } else if (scale <= 18) {
+        const __m512d vp10 = _mm512_set1_pd(p10);
+        const __m512d vinv = _mm512_set1_pd(inv);
+        const __m512i lim  = _mm512_set1_epi64(1LL << 52);
+        const __m512i nlim = _mm512_set1_epi64(-(1LL << 52));
+        for (; i + 8 <= n; i += 8) {
+            __m512i vx = _mm512_loadu_si512((const void *)(src + i));
+            __mmask8 bad = _mm512_cmpgt_epi64_mask(vx, lim) | _mm512_cmplt_epi64_mask(vx, nlim);
+            if (__builtin_expect(bad == 0, 1)) {
+                __m512d vd  = _mm512_cvtepi64_pd(vx);
+                __m512d q0  = _mm512_mul_pd(vd, vinv);
+                __m512d rem = _mm512_fnmadd_pd(q0, vp10, vd);
+                __m512d q   = _mm512_fmadd_pd(rem, vinv, q0);
+                if (aligned_nt) _mm512_stream_pd(dst + i, q);
+                else _mm512_storeu_pd(dst + i, q);
+            } else {
+                for (int j = 0; j < 8; j++) dst[i + j] = (double)src[i + j] / p10;
+            }
+        }
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
+    } else {
+        for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
+    }
+    if (aligned_nt && do_fence) _mm_sfence();
+}
+
 /* ticks / 10^scale as doubles. True division, never a plain multiplication by the reciprocal: t / 10^s is
    correctly rounded, t * (1 / 10^s) is off by one ULP for roughly a third of decimal values. The FMA sequence
    below (see INV_P10D) gives exactly the quotient of the division for |t| <= 2^51; larger ticks divide. */
@@ -3487,6 +4084,7 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
 #ifdef AURA_HAS_AVX2
     pthread_once(&g_il_once, il_lut_init);
 #ifdef AURA_HAS_X86_DISPATCH
+    if (g_has_avx512) { emit_f64_avx512(src, n, scale, dst, use_nt, do_fence); return; }
     if (g_has_fma)    { emit_f64_fma(src, n, scale, dst, use_nt, do_fence); return; }
 #endif
     double p10 = P10D[scale <= 22 ? scale : 0];
@@ -3525,7 +4123,7 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
 #endif
 }
 
-/* Write int64 or scaled float64 column to caller output buffer (with FMA & optional NT stream) */
+/* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA & optional NT stream) */
 static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
                              uint8_t scale, int out_is_f64, void *dst_base, uint8_t *dst_nulls_base,
                              int64_t dst_offset, int use_nt) {
