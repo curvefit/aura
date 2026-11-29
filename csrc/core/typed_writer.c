@@ -460,6 +460,7 @@ static int typed_check_batch(const TypedIn *t, const AuraArrayIn *cols, int64_t 
 
 /* ---- Staging the rows the plan is made from ------------------------------------------------------------ */
 static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_t n) {
+    if (n <= 0) return AURA_OK; /* an empty batch: nothing to hold (and no buffer to copy from) */
     for (uint32_t i = 0; i < t->n; i++) {
         const AuraArrayIn *a = &cols[i];
         const AuraLogical *ty = &t->types[i];
