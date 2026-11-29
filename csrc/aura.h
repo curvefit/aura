@@ -19,11 +19,14 @@ extern "C" {
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
 #define AURA_DEFAULT_BLOCK 65536
+#define AURA_LADDER_LEAD      0x01 /* AuraSlot.pred_param of a LADDER slot: ladder mode 2 in every block */
+#define AURA_LADDER_LEAD_AUTO 0x02 /* ... or in the blocks where it costs little (writer choice per block) */
 
 /* Container header flags */
 enum {
-    AURA_F_CHILD_AXIS = 0x01,
-    AURA_F_HAS_META   = 0x02
+    AURA_F_CHILD_AXIS  = 0x01,
+    AURA_F_HAS_META    = 0x02,
+    AURA_F_LADDER_LEAD = 0x04  /* book prices coded without the book: blocks may use ladder mode 2 */
 };
 
 /* Physical value kinds */
@@ -123,7 +126,10 @@ typedef struct {
     uint8_t ctx_slot;      /* 0xFF if none */
     uint8_t cond_slot;     /* 0xFF if none (for AURA_SF_OMIT_WHEN_ZERO) */
     uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
-    uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block */
+    uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
+                              LADDER: AURA_LADDER_LEAD to code prices without the book (ladder mode 2 in every
+                              block), so a read of the prices alone skips the book replay; AURA_LADDER_LEAD_AUTO
+                              to do so in the blocks where it costs little. Not stored. */
     uint8_t _pad[4];
 } AuraSlot;
 

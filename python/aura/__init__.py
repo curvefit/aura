@@ -49,6 +49,8 @@ from ._core import (
     AURA_CTX_NONE,
     AURA_DEFAULT_BLOCK,
     AURA_KEY_GROUP_PRICE,
+    AURA_LADDER_LEAD,
+    AURA_LADDER_LEAD_AUTO,
     AURA_KIND_BOOL,
     AURA_KIND_BYTES16,
     AURA_KIND_FLOAT64,
@@ -1755,7 +1757,7 @@ def _near_decimal_scale(arr: np.ndarray, max_ulps: int = 4) -> int:
 
 def _book_schema(parent: list[Column], child: list[Column], ts: str | None, price: str, qty: str,
                  snapshot: str | None, block_size: int, profile: str, nullable_ts: bool = False,
-                 lossy: bool = False) -> tuple[Any, list[Plan], list[Column]]:
+                 lossy: bool = False, price_coding: str = "book") -> tuple[Any, list[Plan], list[Column]]:
     """Two-level schema for an order book: message columns, then price (ladder) and quantity (resting state)."""
     lib = load_lib()
     raw = AuraSchemaC()
@@ -1825,6 +1827,10 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
         if nm == price:
             px_idx = _add_slot(raw, nm, p.kind, 1, p.scale, p.flags, AURA_OP_LADDER, 0xFF, 0xFF, AURA_CTX_DEPTH8)
             raw.slots[px_idx].unit_domain = 2
+            if price_coding == "lead":
+                raw.slots[px_idx].pred_param = AURA_LADDER_LEAD
+            elif price_coding == "auto":
+                raw.slots[px_idx].pred_param = AURA_LADDER_LEAD_AUTO
         else:
             neg = (np.asarray(by[nm].values) < 0).any()
             if neg:
@@ -1850,7 +1856,10 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
 
 def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, price: str | None, qty: str | None,
                  snapshot: str | None | bool, message_columns: Sequence[str], side_values: tuple[Any, Any] | None,
-                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str, lossy: bool) -> Any:
+                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str, lossy: bool,
+                 price_coding: str = "book") -> Any:
+    if price_coding not in ("book", "lead", "auto"):
+        raise ValueError(f"price_coding must be 'book', 'lead' or 'auto', not {price_coding!r}")
     raw_cols = T.table_columns(data)
     names = list(raw_cols)
     cols = {n: T.normalize(n, c) for n, c in raw_cols.items()}
@@ -1898,7 +1907,8 @@ def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, pric
         parent = parent + [Column(clear, "bool", first, None)]
         meta["clear"] = clear
 
-    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile, lossy=lossy)
+    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile, lossy=lossy,
+                                     price_coding=price_coding)
     w = Writer(path, Schema(_raw=raw), metadata=metadata, lossy=lossy)
     w._inferred = True
     w._streaming = False
@@ -2255,6 +2265,7 @@ def write_book(
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     lossy: bool = False,
+    price_coding: str = "book",
 ) -> bytes | None:
     """Store a table of level-2 order-book updates as an order book.
 
@@ -2284,11 +2295,19 @@ def write_book(
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
     ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
+    ``price_coding``: ``"book"`` (default) codes each message's first price against the best price
+    resting in the book, which needs the whole book replayed to read any price; ``"lead"`` codes it
+    against the previous message's first price of the same side, so the price column reads without the
+    book (a few percent larger file, much faster price-only reads); ``"auto"`` does that only when the
+    first block's prices cost at most 1.25 times as much that way (by an estimate). A file in which a block
+    uses that coding (ladder mode 2) needs a release that reads it; an ``"auto"`` file in which none does is
+    the file ``"book"`` writes.
+
     Returns None, or the file bytes when ``path`` is None.
     """
     return _write_book_impl(path, data, ts=ts, side=side, price=price, qty=qty, snapshot=snapshot,
                             message_columns=message_columns, side_values=side_values, metadata=metadata,
-                            block_size=block_size, profile=profile, lossy=lossy)
+                            block_size=block_size, profile=profile, lossy=lossy, price_coding=price_coding)
 
 
 # ======================================================================================================
@@ -2613,7 +2632,8 @@ def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
             hint = (" Version 1 files (written before November 2026) cannot be read by this release; write the "
                     "data again from its source." if v == 1 else " Read it with the release that wrote it.")
             return f"cannot read {what}: it is Aura format version {v}, this release reads version {AURA_VERSION}.{hint}"
-        return f"cannot read {what}: it uses a format feature this release does not know (prefix flags {head[5]:#04x})"
+        return (f"cannot read {what}: it uses a format feature this release does not know (prefix flags "
+                f"{head[5]:#04x}); it was written by a newer release of Aura, read it with that release or a later one")
     if rc == -4:  # AURA_ERR_CORRUPT
         if tail != b"AIX1":
             return f"cannot read {what}: it is truncated or its end is damaged (no 'AIX1' trailer)"
@@ -4117,7 +4137,7 @@ def read(
             if f.ngroups > 0:
                 gp = (POINTER(c_int64) * f.ngroups)()
                 for g in range(f.ngroups):
-                    ga = _zeros(p_rows, np.int64)
+                    ga = _empty(p_rows, np.int64)  # the core writes the count of every message of the range
                     group_arrs.append(ga)
                     gp[g] = ga.ctypes.data_as(POINTER(c_int64))
 

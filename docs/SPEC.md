@@ -148,7 +148,7 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
 | 4 | version | `u8` | `2` (`AURA_VERSION`) |
-| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here. |
+| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. `0x04` (`AURA_F_LADDER_LEAD`): at least one block codes the book's prices without the book (ladder mode 2, 7.5), and only with this flag may a block do so; only in a schema with a ladder mode byte (4.2). Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_slots` | `u16` | `1 ..= 255` |
 | 8 | `header_len` | `u32` | Length of the header that follows |
 | 12 | `header_crc32` | `u32` | See 2.4 |
@@ -188,7 +188,11 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `ctx_slot` | `u8` | Context source slot, or `0xFF` |
 | `cond_slot` | `u8` | Condition slot for `OMIT_WHEN_ZERO`, or `0xFF` |
 
-The `AuraSlot` struct also has `unit_domain`; it is a writer-side planning hint and is not stored.
+The `AuraSlot` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
+`pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3); for the
+first `LADDER` slot `AURA_LADDER_LEAD` (`0x01`) or `AURA_LADDER_LEAD_AUTO` (`0x02`), which ask the writer for
+ladder mode 2 (7.5). Whether a block took it is stored as the prefix flag `AURA_F_LADDER_LEAD`, and the reader
+sets `AURA_LADDER_LEAD` in `pred_param` of the `LADDER` slot from it.
 
 ### 3.4 Schema rules (`validate_schema`)
 
@@ -330,7 +334,7 @@ block :=
       if L exists and C > 0:
           sv init_px[g] for g in 0 .. num_groups-1
   if num_groups > 0 and L exists and S > 0 and key_mode == GROUP_PRICE and C > 0:
-      u8 ladder_mode                           (0 or 1, 7.5)
+      u8 ladder_mode                           (0, 1, or 2 with AURA_F_LADDER_LEAD; 7.5)
   for each slot i in index order, skipping BYTES16 slots and slots with n(i) == 0:
       if slot i has OMIT_WHEN_ZERO:
           u8 omit_flags                        (4.5)
@@ -974,7 +978,8 @@ guarantees that no other slot sits between them.
 
 All `STATE` slots share the book's entries (an entry is created, emptied and evicted for all of them
 together), so decoding any one of them requires decoding all of them, and with `KEY_GROUP_PRICE` the
-`LADDER` slot as well (`compute_deps_masks`).
+`LADDER` slot as well (`compute_deps_masks`). In a block with ladder mode 2 (7.5) the `LADDER` slot does not
+read the book, so it decodes without the `STATE` slots.
 
 ### 7.3 `STATE` transitions
 
@@ -1029,9 +1034,9 @@ For message `m` and group `g` with rows `p[0..cnt-1]` and residuals `r[0..cnt-1]
 
 First row:
 
-- If `S > 0`, `key_mode == GROUP_PRICE`, `g < 2` and side `g` has a resting level, with `B` = the best
-  price of side `g` in the book before this group's updates: `r[0] = B - p[0]` for `g == 0`,
-  `r[0] = p[0] - B` for `g == 1`.
+- If `ladder_mode != 2`, `S > 0`, `key_mode == GROUP_PRICE`, `g < 2` and side `g` has a resting level,
+  with `B` = the best price of side `g` in the book before this group's updates: `r[0] = B - p[0]` for
+  `g == 0`, `r[0] = p[0] - B` for `g == 1`.
 - Else, if the lead price `Q` of group `g` is set: `r[0] = Q - p[0]` if `dir < 0`, else `p[0] - Q`.
 - Else: `r[0] = p[0] - init_px[g]` (from the block header, 4.2).
 
@@ -1043,9 +1048,23 @@ otherwise mode 0):
 - Mode 0 (gap): `r[k] = (p[k-1] - p[k]) - 1` if `dir < 0`, else `(p[k] - p[k-1]) - 1`.
 - Mode 1 (walk): `r[k] = gap_residual - (next_gap(g, p[k-1]) - 1)`, where `gap_residual` is the mode 0
   residual. For `g >= 2`, `next_gap` is 1, so mode 1 equals mode 0.
+- Mode 2 (lead): as mode 0, and the first row never uses the book (the first case above does not apply): it
+  is coded against the lead price `Q`, or `init_px[g]` before the group's first row, and the later rows
+  against the row before. Prices then decode without the book: a reader that needs only the `LADDER` slot (and no `STATE` slot or depth view) may skip
+  the `STATE` lanes and the replay. Mode 2 is valid only in a file whose prefix has `AURA_F_LADDER_LEAD`;
+  the reference writer uses it in every block when the `LADDER` slot's `pred_param` has `AURA_LADDER_LEAD`
+  (the Python binding's `write_book(..., price_coding="lead")`), and with `AURA_LADDER_LEAD_AUTO` (`0x02`,
+  `price_coding="auto"`) when its estimated residual cost in the first block with a ladder mode byte is at
+  most 1.25 times that of the better of modes 0 and 1 (later blocks keep that block's mode, except with
+  `AURA_PROFILE_SMALL`, where every block chooses again). The writer sets the prefix flag only when a block uses
+  mode 2: it codes the blocks of such a book before writing the header, holding them in memory until the first
+  block with a ladder mode byte has chosen its mode, and if that block did not take mode 2 no later block
+  does. An `AUTO` file in which no block takes mode 2 is therefore the file the default coding writes. A
+  reader does not check that some block uses mode 2 (that needs every block); it refuses mode 2 without the
+  flag (10).
 
 The reader inverts this: `p[k] = p[k-1] - (r[k] + G)` if `dir < 0`, else `p[k-1] + (r[k] + G)`, with
-`G = 1` in mode 0 and `G = next_gap(g, p[k-1])` in mode 1. All arithmetic wraps.
+`G = 1` in modes 0 and 2 and `G = next_gap(g, p[k-1])` in mode 1. All arithmetic wraps.
 
 `next_gap(g, p)` (`bht_next_gap`) is the distance from price `p`, moving away from the best price, to the
 next resting level of side `g` inside the 256-tick window, or 1 if there is none. It uses the book before
@@ -1247,7 +1266,9 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 2 (`AURA_ERR_VERSION`); `1 <= num_slots <= 255`;
+- file length at least 48; magic `"AURA"`; version 2 (`AURA_ERR_VERSION`); no prefix flag beyond the three of
+  3.1 (`AURA_ERR_VERSION`); `AURA_F_LADDER_LEAD` only with a `LADDER` slot, a `STATE` slot, `num_groups > 0`
+  and `key_mode == GROUP_PRICE`; `1 <= num_slots <= 255`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
@@ -1268,7 +1289,7 @@ Block (when decoded):
   whenever the counts are decoded, also when no child column is requested);
 - every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
-  `ladder_mode <= 1`, reference shifts within `-18 ..= 18`, `FLOAT_EXPR` expressions as in 4.3); null-lane
+  `ladder_mode <= 1`, or `<= 2` when the prefix has `AURA_F_LADDER_LEAD`, reference shifts within `-18 ..= 18`, `FLOAT_EXPR` expressions as in 4.3); null-lane
   items 0 or 1; book seed counts `<= 2^24` each and together at most the
   child rows of the earlier blocks (7.4);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
