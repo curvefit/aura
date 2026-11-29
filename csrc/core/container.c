@@ -80,6 +80,39 @@ fail:
     return rc;
 }
 
+/* The fields bw_logical writes (writer.c); ranges are checked by validate_schema */
+static int br_logical(BufR *hr, AuraColumn *sl) {
+    AuraLogical *lg = &sl->logical;
+    uint64_t pos = br_uv(hr);
+    if (hr->err || pos >= AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
+    sl->position = (uint32_t)pos;
+    lg->type = br_u8(hr);
+    switch (lg->type) {
+    case AURA_T_TIMESTAMP: {
+        lg->unit = br_u8(hr);
+        uint64_t zl = br_uv(hr);
+        if (hr->err || zl > AURA_MAX_TZ || hr->end - hr->p < (int64_t)zl) return AURA_ERR_CORRUPT;
+        memcpy(lg->tz, hr->p, (size_t)zl);
+        lg->tz[zl] = '\0';
+        if (memchr(lg->tz, 0, (size_t)zl)) return AURA_ERR_CORRUPT; /* a NUL inside the zone name */
+        hr->p += zl;
+        break;
+    }
+    case AURA_T_TIME32: case AURA_T_TIME64: case AURA_T_DURATION: lg->unit = br_u8(hr); break;
+    case AURA_T_DECIMAL: lg->dec_width = br_u8(hr); lg->dec_precision = br_u8(hr); break;
+    case AURA_T_FIXED_BINARY: {
+        uint64_t fw = br_uv(hr);
+        if (fw > (1u << 24)) return AURA_ERR_CORRUPT;
+        lg->fixed_width = (uint32_t)fw;
+        break;
+    }
+    default: break;
+    }
+    lg->hold = br_u8(hr);
+    if (lg->hold == AURA_HOLD_DICT) { lg->dict_index = br_u8(hr); lg->dict_ordered = br_u8(hr); }
+    return hr->err ? AURA_ERR_CORRUPT : AURA_OK;
+}
+
 /* Parse container from memory slice */
 static int parse_aura_container(AuraFile *f, int verify_crc) {
     if (f->len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
@@ -133,7 +166,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         hr.p += gl;
         f->schema.group_dirs[g] = (int8_t)br_u8(&hr);
     }
-    { uint8_t tsb = br_u8(&hr); f->schema.ts_column = (tsb == 0xFF) ? -1 : (int16_t)tsb; }
+    { uint16_t tsc = br_u16le(&hr); f->schema.ts_column = (tsc == AURA_NO_COLUMN) ? -1 : (int32_t)tsc; }
     f->schema.key_mode = br_u8(&hr);
     uint64_t nmeta     = br_uv(&hr);
     if (hr.err || nmeta > AURA_MAX_META) return AURA_ERR_CORRUPT;
@@ -164,17 +197,19 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         memcpy(sl->name, hr.p, (size_t)nl);
         sl->name[nl] = '\0';
         hr.p += nl;
+        if (br_logical(&hr, sl) != AURA_OK) return AURA_ERR_CORRUPT;
         sl->phys_kind  = br_u8(&hr);
         sl->axis       = br_u8(&hr);
         sl->scale      = br_u8(&hr);
         sl->column_flags = br_u8(&hr);
         sl->pred_op    = br_u8(&hr);
-        sl->ref_a      = br_u8(&hr);
-        sl->ref_b      = br_u8(&hr);
+        sl->ref_a      = br_u16le(&hr);
+        sl->ref_b      = br_u16le(&hr);
         sl->ctx_mode   = br_u8(&hr);
-        sl->ctx_column   = br_u8(&hr);
-        sl->cond_column  = br_u8(&hr);
+        sl->ctx_column   = br_u16le(&hr);
+        sl->cond_column  = br_u16le(&hr);
         if (hr.err) return AURA_ERR_CORRUPT;
+        if (sl->logical.type == AURA_T_DECIMAL) sl->logical.dec_scale = sl->scale; /* checked by validate_schema */
     }
 
     if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
@@ -474,6 +509,9 @@ static int ts_block_keys(const AuraFile *f, int order, int64_t b, int need, int6
 static int ts_resolve_order(const AuraFile *f, int order) {
     if (order != AURA_ORDER_AUTO) return order;
     const AuraColumn *ts = f->schema.ts_column >= 0 ? &f->schema.columns[f->schema.ts_column] : NULL;
+    /* the order follows from the column's type and kind (docs/SPEC.md 1.3) */
+    if (ts && ts->logical.type == AURA_T_UINT64) return AURA_ORDER_UINT64;
+    if (ts && ts->logical.type == AURA_T_FLOAT16) return AURA_ORDER_F16;
     if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
     if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->column_flags & AURA_COL_F32)) return AURA_ORDER_F32;
     return AURA_ORDER_INT64;

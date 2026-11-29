@@ -317,8 +317,21 @@ static int word_ends(const char *w, const char *suffix) {
     return a > b && !strcmp(w + a - b, suffix);
 }
 
+/* The time words: a convenience for files whose time column nobody named (a stated time column, or a
+   TIMESTAMP column, always wins), and the order hint of infer_domain. No provider or dataset words. */
+static const char *const W_TIME[] = {"ts", "time", "timestamp", "datetime", "date", NULL};
+
+static int word_is_time(const char *w) { return word_in(w, W_TIME) || word_ends(w, "time") || word_ends(w, "timestamp"); }
+
+/* A column name made of words of which one is a time word ("ts", "event_time", "TradeTimestamp") */
+static int name_is_time(const char *name) {
+    char words[8][AURA_MAX_NAME];
+    int nw = name_words(name, words);
+    for (int i = 0; i < nw; i++) if (word_is_time(words[i])) return 1;
+    return 0;
+}
+
 static uint8_t infer_domain(const AuraColumn *sl) {
-    static const char *const W_TIME[]  = {"ts", "time", "timestamp", "datetime", "date", NULL};
     static const char *const W_PRICE[] = {"px", "price", "open", "high", "low", "close", "bid", "ask", "vwap", "mid", NULL};
     static const char *const W_QTY[]   = {"sz", "qty", "vol", "volume", "size", "amount", "quantity", "notional",
                                           "turnover", NULL};
@@ -332,7 +345,7 @@ static uint8_t infer_domain(const AuraColumn *sl) {
     int t = 0, p = 0, q = 0, sq = 0, c = 0;
     for (int i = 0; i < nw; i++) {
         const char *w = words[i];
-        t  |= word_in(w, W_TIME) || word_ends(w, "time") || word_ends(w, "timestamp");
+        t  |= word_is_time(w);
         p  |= word_in(w, W_PRICE) || word_ends(w, "price") || word_ends(w, "px");
         q  |= word_in(w, W_QTY) || word_ends(w, "qty") || word_ends(w, "size") || word_ends(w, "volume");
         sq |= word_in(w, W_SEQ);
@@ -351,16 +364,16 @@ static uint8_t infer_domain(const AuraColumn *sl) {
 #define PLAN_SCREEN  64 /* rows a PRODUCT pair is screened on */
 #define PLAN_CTX_TOPK 6 /* context candidates priced with the real coder */
 
-typedef struct { double proxy; int64_t bytes; uint8_t op, a, b, e; } PlanCand;
+typedef struct { double proxy; int64_t bytes; uint8_t op, e; uint16_t a, b; } PlanCand;
 #define PLAN_FEXPR_MAX 64 /* FLOAT_EXPR candidates kept per column after the screen */
 
-static inline AuraMask cand_deps_mask(uint32_t i, uint8_t a, uint8_t b, uint8_t cs,
+static inline AuraMask cand_deps_mask(uint32_t i, uint16_t a, uint16_t b, uint16_t cs,
                                       const AuraMask column_deps[AURA_MAX_COLUMNS]) {
     AuraMask m = {{0}};
     mask_set(&m, i);
-    if (a != 0xFF && a < i) mask_or(&m, &column_deps[a]);
-    if (b != 0xFF && b < i) mask_or(&m, &column_deps[b]);
-    if (cs != 0xFF && cs < i) mask_or(&m, &column_deps[cs]);
+    if (a != AURA_NO_COLUMN && a < i) mask_or(&m, &column_deps[a]);
+    if (b != AURA_NO_COLUMN && b < i) mask_or(&m, &column_deps[b]);
+    if (cs != AURA_NO_COLUMN && cs < i) mask_or(&m, &column_deps[cs]);
     return m;
 }
 
@@ -374,7 +387,7 @@ static inline int64_t plan_res_len(uint8_t op, int64_t n) {
 
 /* MDL decode-work cost (in bits over `m` rows) of upstream causal dependencies, per-row key hash tables,
    and multi-context rANS state tables. Naturally bounds DAG depth into shallow trees without hard cutoffs! */
-static inline double plan_work_bits(const AuraSchema *s, uint8_t op, uint8_t a, int nd, int nctx,
+static inline double plan_work_bits(const AuraSchema *s, uint8_t op, uint16_t a, int nd, int nctx,
                                     int is_bool, int64_t m) {
     double dep_w = (s->profile == AURA_PROFILE_SMALL) ? 0.125 : 0.5;
     int upstream = nd > 1 ? (nd - 1) : 0;
@@ -407,10 +420,10 @@ static int plan_rank(uint8_t op) {
 /* Residuals of predictor (op, a, b) for column i on the sample, exactly as encode_block forms them; KEY_STATE
    also fills its special codes into spc. When `win_len > 0` (multi-window sample across the first block),
    step-based predictors overwrite the 3 seam jumps between windows with the next in-window step. */
-static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint8_t a, uint8_t b, uint8_t e,
+static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint16_t a, uint16_t b, uint8_t e,
                               int64_t *const *sample, int64_t n, int64_t win_len, int64_t *r, uint8_t *spc) {
     const int64_t *x = sample[i];
-    const int64_t *va = (a != 0xFF) ? sample[a] : NULL, *vb = (b != 0xFF) ? sample[b] : NULL;
+    const int64_t *va = (a != AURA_NO_COLUMN) ? sample[a] : NULL, *vb = (b != AURA_NO_COLUMN) ? sample[b] : NULL;
     switch (op) {
     case AURA_OP_RAW:
         memcpy(r, x, sizeof(int64_t) * (size_t)n);
@@ -443,7 +456,7 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint8
         return n - t0;
     }
     case AURA_OP_FLOAT_EXPR: {
-        const AuraColumn *sl = &s->columns[i], *sa = &s->columns[a], *sb = b != 0xFF ? &s->columns[b] : NULL;
+        const AuraColumn *sl = &s->columns[i], *sa = &s->columns[a], *sb = b != AURA_NO_COLUMN ? &s->columns[b] : NULL;
         for (int64_t t = 0; t < n; t++) r[t] = wdiff(fexpr_ord(sl, x[t]), fexpr_row(sl, e, sa, va, sb, vb, t));
         if (win_len > 0 && e >= 1 && e <= 3)
             for (int64_t w = win_len; w + 1 < n; w += win_len) r[w] = r[w + 1];
@@ -540,7 +553,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
     if (!c || !spc || !tmp || !cc) goto done;
     int64_t nc = 0;
 #define PLAN_ADDE(OP, A, B, E) do { \
-        AuraMask dm_ = cand_deps_mask(i, (A), (B), 0xFF, column_deps); \
+        AuraMask dm_ = cand_deps_mask(i, (A), (B), AURA_NO_COLUMN, column_deps); \
         int nd_ = mask_count(&dm_); \
         int64_t m_ = plan_residuals(s, i, (OP), (A), (B), (E), sample, n, win_len, r, spc); \
         c[nc].proxy = plan_proxy(ht, r, (OP) == AURA_OP_KEY_STATE ? spc : NULL, m_, tmp) \
@@ -556,12 +569,12 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
 #define PLAN_VALUE_REF_OK(A) (PLAN_REF_OK(A) && (sl->phys_kind == AURA_KIND_STR || \
                               s->columns[(A)].phys_kind != AURA_KIND_STR))
 
-    PLAN_ADD(AURA_OP_RAW, 0xFF, 0xFF);
+    PLAN_ADD(AURA_OP_RAW, AURA_NO_COLUMN, AURA_NO_COLUMN);
     if (is_bool) {
-        PLAN_ADD(AURA_OP_FLIP, 0xFF, 0xFF);
+        PLAN_ADD(AURA_OP_FLIP, AURA_NO_COLUMN, AURA_NO_COLUMN);
     } else {
-        PLAN_ADD(AURA_OP_STEP, 0xFF, 0xFF);
-        if (n >= 3) PLAN_ADD(AURA_OP_GRID, 0xFF, 0xFF);
+        PLAN_ADD(AURA_OP_STEP, AURA_NO_COLUMN, AURA_NO_COLUMN);
+        if (n >= 3) PLAN_ADD(AURA_OP_GRID, AURA_NO_COLUMN, AURA_NO_COLUMN);
         int64_t n_own = nc;
         double own_best_proxy = c[0].proxy;
         for (int64_t k = 1; k < n_own; k++) if (c[k].proxy < own_best_proxy) own_best_proxy = c[k].proxy;
@@ -569,32 +582,32 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             if (!PLAN_REF_OK(a)) continue;
             if (PLAN_VALUE_REF_OK(a)) {
                 int64_t diff_idx = nc;
-                PLAN_ADD(AURA_OP_DIFF, (uint8_t)a, 0xFF);
+                PLAN_ADD(AURA_OP_DIFF, (uint16_t)a, AURA_NO_COLUMN);
                 /* On wide tables (i >= 16), only run lagged/delta-diff when DIFF wasn't orders of magnitude off
                    or on the most recent few columns */
                 int try_lag = (i < 16) || (a + 4 >= i) ||
                               (diff_idx < nc && c[diff_idx].proxy <= own_best_proxy * 2.5);
                 if (try_lag) {
-                    PLAN_ADD(AURA_OP_DIFF_PREV, (uint8_t)a, 0xFF);
-                    if (s->columns[a].phys_kind != AURA_KIND_BOOL) PLAN_ADD(AURA_OP_DELTA_DIFF, (uint8_t)a, 0xFF);
+                    PLAN_ADD(AURA_OP_DIFF_PREV, (uint16_t)a, AURA_NO_COLUMN);
+                    if (s->columns[a].phys_kind != AURA_KIND_BOOL) PLAN_ADD(AURA_OP_DELTA_DIFF, (uint16_t)a, AURA_NO_COLUMN);
                 } else if (s->columns[a].phys_kind != AURA_KIND_BOOL && s->columns[a].scale != sl->scale) {
                     /* Different scales (e.g. exch_ms -> recv_ns): DELTA_DIFF can relate steps where DIFF cannot */
-                    PLAN_ADD(AURA_OP_DELTA_DIFF, (uint8_t)a, 0xFF);
+                    PLAN_ADD(AURA_OP_DELTA_DIFF, (uint16_t)a, AURA_NO_COLUMN);
                 }
             }
-            if (is_flag[a]) PLAN_ADD(AURA_OP_SIGNED_STEP, (uint8_t)a, 0xFF);
+            if (is_flag[a]) PLAN_ADD(AURA_OP_SIGNED_STEP, (uint16_t)a, AURA_NO_COLUMN);
         }
         /* Keys: any earlier column with between 2 and n/2 distinct values on the sample, by value only. The
            two keys whose KEY_STEP estimate is best are also tried with KEY_STATE. */
         int64_t key_lo = nc;
         for (uint32_t a = 0; a < i; a++) {
             if (!PLAN_REF_OK(a)) continue;
-            if (is_key[a]) PLAN_ADD(AURA_OP_KEY_STEP, (uint8_t)a, 0xFF);
+            if (is_key[a]) PLAN_ADD(AURA_OP_KEY_STEP, (uint16_t)a, AURA_NO_COLUMN);
         }
         if (nc > key_lo) {
             qsort(c + key_lo, (size_t)(nc - key_lo), sizeof(PlanCand), plan_cmp_proxy);
             int64_t key_hi = nc;
-            for (int64_t k = key_lo; k < key_hi && k < key_lo + 2; k++) PLAN_ADD(AURA_OP_KEY_STATE, c[k].a, 0xFF);
+            for (int64_t k = key_lo; k < key_hi && k < key_lo + 2; k++) PLAN_ADD(AURA_OP_KEY_STATE, c[k].a, AURA_NO_COLUMN);
         }
         /* the references that predict the value best, for the pair predictors */
         int refs[PLAN_REFS], nref = 0;
@@ -610,8 +623,8 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         }
         for (int p = 0; p < nref; p++)
             for (int q = p + 1; q < nref; q++) {
-                uint8_t a = (uint8_t)(refs[p] < refs[q] ? refs[p] : refs[q]);
-                uint8_t b = (uint8_t)(refs[p] < refs[q] ? refs[q] : refs[p]);
+                uint16_t a = (uint16_t)(refs[p] < refs[q] ? refs[p] : refs[q]);
+                uint16_t b = (uint16_t)(refs[p] < refs[q] ? refs[q] : refs[p]);
                 PLAN_ADD(AURA_OP_CLAMP_HI, a, b);
                 PLAN_ADD(AURA_OP_CLAMP_LO, a, b);
             }
@@ -639,7 +652,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                         uint64_t d = uabs64(wdiff(x[k], eval_product_pred(sample[a][k], sample[b][k], shift - ks)));
                         if (d <= uabs64(x[k]) / 16) near++;
                     }
-                    if (near * 4 >= ns * 3) PLAN_ADD(AURA_OP_PRODUCT, (uint8_t)a, (uint8_t)b);
+                    if (near * 4 >= ns * 3) PLAN_ADD(AURA_OP_PRODUCT, (uint16_t)a, (uint16_t)b);
                 }
             }
         }
@@ -657,9 +670,9 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             for (uint32_t a = 0; a < i && nr == 8 && kept_fx < PLAN_FEXPR_MAX; a++) {
                 const AuraColumn *sa = &s->columns[a];
                 if (!PLAN_REF_OK(a) || (sa->phys_kind != AURA_KIND_INT64 && sa->phys_kind != AURA_KIND_FLOAT64)) continue;
-                for (uint32_t b = 0xFF; ; b = (b == 0xFF) ? 0 : b + 1) {
-                    if (b != 0xFF && b >= i) break;
-                    const AuraColumn *sb = (b != 0xFF) ? &s->columns[b] : NULL;
+                for (uint32_t b = AURA_NO_COLUMN; ; b = (b == AURA_NO_COLUMN) ? 0 : b + 1) {
+                    if (b != AURA_NO_COLUMN && b >= i) break;
+                    const AuraColumn *sb = (b != AURA_NO_COLUMN) ? &s->columns[b] : NULL;
                     if (sb && (b == a || !PLAN_REF_OK(b) ||
                                (sb->phys_kind != AURA_KIND_INT64 && sb->phys_kind != AURA_KIND_FLOAT64))) continue;
                     int e0 = sb ? 4 : 0, e1 = sb ? FEXPR_KERNELS : 4;
@@ -671,7 +684,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                                                 fexpr_row(sl, e, sa, sample[a], sb, sb ? sample[b] : NULL, rows8[j])));
                         int small = 0;
                         for (int j = 0; j < 8; j++) small += d[j] <= 64;
-                        if (small >= 4) { PLAN_ADDE(AURA_OP_FLOAT_EXPR, (uint8_t)a, (uint8_t)b, (uint8_t)e); kept_fx++; }
+                        if (small >= 4) { PLAN_ADDE(AURA_OP_FLOAT_EXPR, (uint16_t)a, (uint16_t)b, (uint8_t)e); kept_fx++; }
                     }
                 }
             }
@@ -699,12 +712,12 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         }
         qsort(c, (size_t)kept, sizeof(PlanCand), plan_cmp_rank);
         PlanCand best = c[0];
-        AuraMask best_dm = cand_deps_mask(i, best.a, best.b, 0xFF, column_deps);
+        AuraMask best_dm = cand_deps_mask(i, best.a, best.b, AURA_NO_COLUMN, column_deps);
         int best_nd = mask_count(&best_dm);
         double best_eff = (double)best.bytes +
                           plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, plan_res_len(best.op, n)) / 8.0;
         for (int64_t k = 1; k < kept; k++) {
-            AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, 0xFF, column_deps);
+            AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, AURA_NO_COLUMN, column_deps);
             int nd = mask_count(&dm);
             double eff = (double)c[k].bytes +
                          plan_work_bits(s, c[k].op, c[k].a, nd, 1, is_bool, plan_res_len(c[k].op, n)) / 8.0;
@@ -727,7 +740,8 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
            per-context estimate; the best few are priced with the real coder like the predictors were */
         int kst = best.op == AURA_OP_KEY_STATE;
         int64_t m = plan_residuals(s, i, best.op, best.a, best.b, best.e, sample, n, win_len, r, spc);
-        uint8_t best_cm = AURA_CTX_NONE, best_cs = 0xFF;
+        uint8_t best_cm = AURA_CTX_NONE;
+        uint16_t best_cs = AURA_NO_COLUMN;
         double best_ctx_eff = (double)best.bytes + plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, m) / 8.0;
         static const uint8_t modes[] = {AURA_CTX_ZERO2, AURA_CTX_DT6, AURA_CTX_SIGN3, AURA_CTX_PRICE_PATH5,
                                         AURA_CTX_DT_FLIP4, AURA_CTX_DEPTH8};
@@ -747,7 +761,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             for (uint32_t cs = 0; cs < i; cs++) {
                 if (cm == AURA_CTX_DEPTH8 && cs > 0) break; /* DEPTH8 reads no context column */
                 if (cm != AURA_CTX_DEPTH8 && !PLAN_REF_OK(cs)) continue;
-                uint8_t ccolumn = (cm == AURA_CTX_DEPTH8) ? 0xFF : (uint8_t)cs;
+                uint16_t ccolumn = (cm == AURA_CTX_DEPTH8) ? (uint16_t)AURA_NO_COLUMN : (uint16_t)cs;
                 AuraMask cdm = cand_deps_mask(i, best.a, best.b, ccolumn, column_deps);
                 int nd = mask_count(&cdm);
                 sl->ctx_mode = cm;
@@ -758,7 +772,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                 double px = plan_ctx_proxy(ht, rp, m_est, ctx, nctx, tmp) +
                             plan_work_bits(s, best.op, best.a, nd, nctx, is_bool, m_est);
                 if (px >= base) continue;
-                cc[ncc].proxy = px; cc[ncc].op = cm; cc[ncc].a = ccolumn; cc[ncc].b = 0xFF; ncc++;
+                cc[ncc].proxy = px; cc[ncc].op = cm; cc[ncc].a = ccolumn; cc[ncc].b = AURA_NO_COLUMN; ncc++;
             }
         }
         free(rp);
@@ -872,7 +886,7 @@ static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, 
     }
     if (omit_ok && nz > 0 && nz < n) {
         for (int pass = 0; pass < 2; pass++) { /* 0: the values (minus one when all >= 1), 1: minus the quantity */
-            if (pass == 1) plan_residuals(s, i, AURA_OP_DIFF, (uint8_t)prim, 0xFF, 0, sample, n, 0, rd, spc);
+            if (pass == 1) plan_residuals(s, i, AURA_OP_DIFF, (uint16_t)prim, AURA_NO_COLUMN, 0, sample, n, 0, rd, spc);
             int64_t m = 0;
             for (int64_t k = 0; k < n; k++)
                 if (pq[k] != 0) items[m++] = pass ? rd[k] : (shift_ok ? x[k] - 1 : x[k]);
@@ -889,25 +903,25 @@ static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, 
         build_column_ctx(s, i, mp, mc, sample, group_counts, snap_column, ctx, &nctx);
         *sl = keep;
         int64_t bytes = plan_lane_bytes(rd, spc, 3, n, ctx, nctx, s->profile);
-        double eff = (double)bytes + plan_work_bits(s, AURA_OP_STATE, (uint8_t)px_column, 2, nctx, 0, n) / 8.0;
+        double eff = (double)bytes + plan_work_bits(s, AURA_OP_STATE, (uint16_t)px_column, 2, nctx, 0, n) / 8.0;
         if (bytes != INT64_MAX && eff < best * 0.99) { best = eff; choice = 3; }
     }
     if (choice) {
         *sl = orig;
-        sl->ref_b = 0xFF;
-        sl->ctx_column = 0xFF;
+        sl->ref_b = AURA_NO_COLUMN;
+        sl->ctx_column = AURA_NO_COLUMN;
         sl->pred_param = 0;
         if (choice == 3) {
             sl->pred_op = AURA_OP_STATE;
-            sl->ref_a = (uint8_t)px_column;
+            sl->ref_a = (uint16_t)px_column;
             sl->ctx_mode = AURA_CTX_DEPTH8;
         } else {
             sl->pred_op = choice == 2 ? AURA_OP_DIFF : AURA_OP_RAW;
-            sl->ref_a = choice == 2 ? (uint8_t)prim : 0xFF;
+            sl->ref_a = choice == 2 ? (uint16_t)prim : AURA_NO_COLUMN;
             sl->ctx_mode = AURA_CTX_NONE;
             sl->column_flags |= AURA_COL_OMIT_WHEN_ZERO;
             if (choice == 1 && shift_ok) sl->column_flags |= AURA_COL_SHIFT_M1;
-            sl->cond_column = (uint8_t)prim;
+            sl->cond_column = (uint16_t)prim;
         }
     }
     free(items); free(rd); free(spc);
@@ -1038,8 +1052,8 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     prc = plan_child_level(s, i, primary_child_qty, child_px_idx, state_ok, mp, mc, sample,
                                            (int64_t *const *)group_counts, snap_column, is_flag, is_key, column_deps,
                                            &ht, cand_r, ctx_s);
-                uint8_t dep = (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) ? sl->cond_column : 0xFF;
-                column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b == 0xFF ? dep : sl->ref_b, sl->ctx_column, column_deps);
+                uint16_t dep = (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) ? sl->cond_column : (uint16_t)AURA_NO_COLUMN;
+                column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b == AURA_NO_COLUMN ? dep : sl->ref_b, sl->ctx_column, column_deps);
                 continue;
             }
             if (child_px_idx >= 0 && primary_child_qty < 0 && dom[i] == 3 && !nullable_child) {
@@ -1048,7 +1062,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                 sl->ctx_mode = AURA_CTX_DEPTH8;
                 primary_child_qty = (int)i;
                 if (s->key_mode == AURA_KEY_NONE) s->key_mode = AURA_KEY_GROUP_PRICE;
-                column_deps[i] = cand_deps_mask(i, sl->ref_a, 0xFF, 0xFF, column_deps);
+                column_deps[i] = cand_deps_mask(i, sl->ref_a, AURA_NO_COLUMN, AURA_NO_COLUMN, column_deps);
                 continue;
             }
         }

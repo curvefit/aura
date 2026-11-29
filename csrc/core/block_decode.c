@@ -400,7 +400,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
         if (op == AURA_OP_FLOAT_EXPR) {
             uint8_t e = br_u8(&r);
-            if (r.err || e >= FEXPR_KERNELS || (e >= 4 && sl->ref_b == 0xFF)) goto fail;
+            if (r.err || e >= FEXPR_KERNELS || (e >= 4 && sl->ref_b == AURA_NO_COLUMN)) goto fail;
             fexpr_k[i] = e;
         }
         if (r.err) goto fail;
@@ -727,7 +727,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 }
             } else if (op == AURA_OP_FLOAT_EXPR) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != 0xFF ? &s->columns[sl->ref_b] : NULL;
+                const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != AURA_NO_COLUMN ? &s->columns[sl->ref_b] : NULL;
                 const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
                 for (int64_t k = 0; k < n; k++)
                     xv[k] = fexpr_unord(sl, wadd(fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k), res_buf[k]));

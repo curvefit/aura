@@ -27,6 +27,7 @@
 #include "core/block_decode.c"
 #include "core/threading.c"
 #include "core/writer.c"
+#include "core/typed_writer.c"
 #include "core/container.c"
 #include "core/reader.c"
 

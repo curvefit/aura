@@ -12,7 +12,7 @@ void aura_schema_init(AuraSchema *s) {
 
 int aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
                          uint8_t scale, uint8_t column_flags, uint8_t pred_op,
-                         uint8_t ref_a, uint8_t ref_b, uint8_t ctx_mode, uint8_t ctx_column) {
+                         uint16_t ref_a, uint16_t ref_b, uint8_t ctx_mode, uint16_t ctx_column) {
     if (!s || !name || s->num_columns >= AURA_MAX_COLUMNS) return AURA_ERR_SCHEMA;
     size_t nlen = strlen(name);
     if (nlen == 0 || nlen >= AURA_MAX_NAME) return AURA_ERR_SCHEMA;
@@ -29,7 +29,11 @@ int aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, u
     sl->ref_b      = ref_b;
     sl->ctx_mode   = ctx_mode;
     sl->ctx_column   = ctx_column;
-    sl->cond_column  = 0xFF;
+    sl->cond_column  = AURA_NO_COLUMN;
+    sl->position     = (uint32_t)idx;
+    static const uint8_t plain_type[5] = {AURA_T_INT64, AURA_T_FLOAT64, AURA_T_BOOL, AURA_T_FIXED_BINARY, AURA_T_STRING};
+    sl->logical.type = phys_kind <= AURA_KIND_STR ? plain_type[phys_kind] : AURA_T_INT64;
+    if (phys_kind == AURA_KIND_BYTES16) sl->logical.fixed_width = 16;
     return idx;
 }
 
@@ -45,6 +49,62 @@ static int schema_book_ladder(const AuraSchema *s) {
     return (lad >= 0 && st && s->num_groups > 0 && s->key_mode == AURA_KEY_GROUP_PRICE) ? lad : -1;
 }
 
+/* The logical type of a column against how it is stored (docs/SPEC.md 3.4): type parameters in range, the
+   physical kind and scale the type allows, the holding hint, and the positions a permutation. */
+static int logical_index_type(uint8_t t) { return t >= AURA_T_INT8 && t <= AURA_T_UINT64; }
+
+static int validate_logical(const AuraSchema *s) {
+    uint64_t seen[AURA_MASK_WORDS] = {0};
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        const AuraLogical *lg = &sl->logical;
+        uint8_t t = lg->type, k = sl->phys_kind, sc = sl->scale, fl = sl->column_flags;
+        if (sl->position >= s->num_columns || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return 0;
+        seen[sl->position >> 6] |= 1ULL << (sl->position & 63);
+        if (t >= AURA_T_COUNT || lg->hold > AURA_HOLD_DICT) return 0;
+        if (lg->hold == AURA_HOLD_DICT ? (!logical_index_type(lg->dict_index) || lg->dict_ordered > 1)
+                                       : (lg->dict_index || lg->dict_ordered))
+            return 0;
+        if ((lg->hold == AURA_HOLD_LARGE || lg->hold == AURA_HOLD_VIEW) && t != AURA_T_STRING && t != AURA_T_BINARY)
+            return 0;
+        /* parameters: only the type's own may be set */
+        int has_unit = t == AURA_T_TIMESTAMP || t == AURA_T_TIME32 || t == AURA_T_TIME64 || t == AURA_T_DURATION;
+        if (!has_unit && lg->unit) return 0;
+        if (t == AURA_T_TIMESTAMP || t == AURA_T_DURATION) { if (lg->unit > AURA_UNIT_NS) return 0; }
+        if (t == AURA_T_TIME32 && lg->unit > AURA_UNIT_MS) return 0;
+        if (t == AURA_T_TIME64 && lg->unit != AURA_UNIT_US && lg->unit != AURA_UNIT_NS) return 0;
+        if (memchr(lg->tz, 0, sizeof(lg->tz)) == NULL || (t != AURA_T_TIMESTAMP && lg->tz[0])) return 0;
+        if (t == AURA_T_DECIMAL) {
+            if ((lg->dec_width != 4 && lg->dec_width != 8 && lg->dec_width != 16 && lg->dec_width != 32) ||
+                lg->dec_precision < 1 || lg->dec_precision > 76 || lg->dec_scale > 18 || lg->dec_scale != sc)
+                return 0;
+        } else if (lg->dec_width || lg->dec_precision || lg->dec_scale) {
+            return 0;
+        }
+        if (t == AURA_T_FIXED_BINARY ? (lg->fixed_width < 1 || lg->fixed_width > (1u << 24)) : lg->fixed_width != 0)
+            return 0;
+        /* the stored kind the type allows */
+        int ok;
+        switch (t) {
+        case AURA_T_NULL: ok = k == AURA_KIND_BOOL && (fl & AURA_COL_NULLABLE); break;
+        case AURA_T_BOOL: ok = k == AURA_KIND_BOOL; break;
+        case AURA_T_FLOAT32: /* a decimal, or the 32-bit pattern */
+            ok = (k == AURA_KIND_FLOAT64 && sc <= 18) || (k == AURA_KIND_INT64 && sc == 0 && (fl & AURA_COL_F32));
+            break;
+        case AURA_T_FLOAT64: ok = k == AURA_KIND_FLOAT64; break;
+        case AURA_T_DECIMAL: ok = k == AURA_KIND_INT64; break;
+        case AURA_T_STRING: case AURA_T_BINARY: ok = k == AURA_KIND_STR; break;
+        case AURA_T_FIXED_BINARY: ok = lg->fixed_width == 16 ? k == AURA_KIND_BYTES16 : k == AURA_KIND_STR; break;
+        case AURA_T_UUID: ok = k == AURA_KIND_BYTES16; break;
+        default: /* integers, float16 bits, dates, times, durations: an int64 lane at scale 0 */
+            ok = k == AURA_KIND_INT64 && sc == 0;
+        }
+        if (!ok) return 0;
+        if ((fl & AURA_COL_F32) && t != AURA_T_FLOAT32) return 0;
+    }
+    return 1;
+}
+
 static int validate_schema(const AuraSchema *s) {
     if (!s || s->num_columns == 0 || s->num_columns > AURA_MAX_COLUMNS) return AURA_ERR_SCHEMA;
     if (s->num_groups > AURA_MAX_GROUPS) return AURA_ERR_SCHEMA;
@@ -56,10 +116,10 @@ static int validate_schema(const AuraSchema *s) {
         if (sl->axis == 1) has_child = 1;
         if (sl->scale > 18 && sl->scale != 255) return AURA_ERR_SCHEMA;
         if (sl->pred_op > AURA_OP_FLOAT_EXPR && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
-        if (sl->ref_a != 0xFF && sl->ref_a >= i) return AURA_ERR_SCHEMA;
-        if (sl->ref_b != 0xFF && sl->ref_b >= i) return AURA_ERR_SCHEMA;
-        if (sl->ctx_column != 0xFF && sl->ctx_column >= i) return AURA_ERR_SCHEMA;
-        if (sl->cond_column != 0xFF && sl->cond_column >= i) return AURA_ERR_SCHEMA;
+        if (sl->ref_a != AURA_NO_COLUMN && sl->ref_a >= i) return AURA_ERR_SCHEMA;
+        if (sl->ref_b != AURA_NO_COLUMN && sl->ref_b >= i) return AURA_ERR_SCHEMA;
+        if (sl->ctx_column != AURA_NO_COLUMN && sl->ctx_column >= i) return AURA_ERR_SCHEMA;
+        if (sl->cond_column != AURA_NO_COLUMN && sl->cond_column >= i) return AURA_ERR_SCHEMA;
         if ((sl->column_flags & AURA_COL_NULLABLE) && (sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE))
             return AURA_ERR_SCHEMA;
         if (sl->column_flags & ~(AURA_COL_UNSIGNED | AURA_COL_NULLABLE | AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1 |
@@ -75,13 +135,14 @@ static int validate_schema(const AuraSchema *s) {
         if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
             (!(sl->phys_kind == AURA_KIND_INT64 || (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale <= 18)) ||
              (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) ||
-             sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE || s->ts_column == (int16_t)i))
+             sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE || s->ts_column == (int32_t)i))
             return AURA_ERR_SCHEMA;
         if (sl->ctx_mode > AURA_CTX_PRICE_PATH5 && sl->ctx_mode != AURA_CTX_AUTO) return AURA_ERR_SCHEMA;
     }
     if (has_child && s->num_groups == 0) return AURA_ERR_SCHEMA;
     if (s->key_mode > AURA_KEY_DIRECT || s->profile > AURA_PROFILE_SMALL) return AURA_ERR_SCHEMA;
     if (s->block_target == 0 || s->block_target > (1u << 24)) return AURA_ERR_SCHEMA;
+    if (!validate_logical(s)) return AURA_ERR_SCHEMA;
 
     /* Everything a predictor, context or condition reads must exist, lie on the same axis and hold integers:
        the encoder and decoder index these columns row by row without further checks. */
@@ -102,7 +163,7 @@ static int validate_schema(const AuraSchema *s) {
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         uint8_t op = sl->pred_op, cm = sl->ctx_mode;
-#define AURA_REF_OK(r) ((r) != 0xFF && s->columns[(r)].axis == sl->axis && s->columns[(r)].phys_kind != AURA_KIND_BYTES16)
+#define AURA_REF_OK(r) ((r) != AURA_NO_COLUMN && s->columns[(r)].axis == sl->axis && s->columns[(r)].phys_kind != AURA_KIND_BYTES16)
         int need_a = (op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF || op == AURA_OP_DIFF_PREV ||
                       op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT || op == AURA_OP_STATE ||
                       op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE || op == AURA_OP_DELTA_DIFF ||
@@ -110,14 +171,14 @@ static int validate_schema(const AuraSchema *s) {
         int need_b = (op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT);
         if (need_a && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
         if (need_b && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
-        if (op == AURA_OP_FLOAT_EXPR && sl->ref_b != 0xFF && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
+        if (op == AURA_OP_FLOAT_EXPR && sl->ref_b != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
         if ((op == AURA_OP_LADDER || op == AURA_OP_STATE) && (sl->axis != 1 || s->num_groups == 0)) return AURA_ERR_SCHEMA;
         if (sl->phys_kind == AURA_KIND_BYTES16 && op != AURA_OP_RAW && op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
         if (op == AURA_OP_FLIP && sl->phys_kind != AURA_KIND_BOOL) return AURA_ERR_SCHEMA; /* FLIP keeps one bit */
-        if (cm != AURA_CTX_NONE && cm != AURA_CTX_AUTO && cm != AURA_CTX_DEPTH8 && sl->ctx_column != 0xFF &&
+        if (cm != AURA_CTX_NONE && cm != AURA_CTX_AUTO && cm != AURA_CTX_DEPTH8 && sl->ctx_column != AURA_NO_COLUMN &&
             !AURA_REF_OK(sl->ctx_column))
             return AURA_ERR_SCHEMA;
-        if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a != 0xFF && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
+        if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
         if (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) {
             if (!AURA_REF_OK(sl->cond_column)) return AURA_ERR_SCHEMA;
             if (op != AURA_OP_RAW && op != AURA_OP_DIFF && op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
@@ -148,6 +209,11 @@ static int validate_schema(const AuraSchema *s) {
         const AuraColumn *ts = &s->columns[s->ts_column];
         if (ts->axis != 0 || (ts->phys_kind != AURA_KIND_INT64 && ts->phys_kind != AURA_KIND_FLOAT64))
             return AURA_ERR_SCHEMA;
+        /* the time column orders blocks by its values: numbers and times, not decimals or times of day */
+        uint8_t t = ts->logical.type;
+        if (!(logical_index_type(t) || t == AURA_T_FLOAT16 || t == AURA_T_FLOAT32 || t == AURA_T_FLOAT64 ||
+              t == AURA_T_TIMESTAMP || t == AURA_T_DATE32 || t == AURA_T_DATE64))
+            return AURA_ERR_SCHEMA;
     }
     return AURA_OK;
 }
@@ -165,10 +231,10 @@ static void compute_deps_masks(const AuraSchema *s, AuraMask deps[AURA_MAX_COLUM
         const AuraColumn *sl = &s->columns[i];
         AuraMask m = {{0}};
         mask_set(&m, i);
-        if (sl->ref_a != 0xFF && sl->ref_a < i) mask_or(&m, &deps[sl->ref_a]);
-        if (sl->ref_b != 0xFF && sl->ref_b < i) mask_or(&m, &deps[sl->ref_b]);
-        if (sl->ctx_column != 0xFF && sl->ctx_column < i) mask_or(&m, &deps[sl->ctx_column]);
-        if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column != 0xFF && sl->cond_column < i)
+        if (sl->ref_a != AURA_NO_COLUMN && sl->ref_a < i) mask_or(&m, &deps[sl->ref_a]);
+        if (sl->ref_b != AURA_NO_COLUMN && sl->ref_b < i) mask_or(&m, &deps[sl->ref_b]);
+        if (sl->ctx_column != AURA_NO_COLUMN && sl->ctx_column < i) mask_or(&m, &deps[sl->ctx_column]);
+        if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column != AURA_NO_COLUMN && sl->cond_column < i)
             mask_or(&m, &deps[sl->cond_column]);
         if ((sl->pred_op == AURA_OP_LADDER || (sl->ctx_mode == AURA_CTX_DEPTH8 && sl->axis == 1)) &&
             snap_column >= 0 && (uint32_t)snap_column < i)
