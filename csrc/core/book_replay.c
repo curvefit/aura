@@ -92,16 +92,35 @@ static int book_seed(BufR *r, WorkerScratch *ws, const LevelLayout *L, int S, in
    "better" points the same way; the other groups keep their numbers. Every loop after this one indexes the arrays
    without a bounds test. */
 static int book_lvl_check(int ng, const LevelLayout *L, const int64_t *lvl, int64_t *const *gc, int64_t n_parent,
-                          void *idx) {
-    uint64_t bad = 0;
+                          uint8_t *grp, void *idx) {
+    /* the group of every row, 8 bytes per run whatever its length (the next run overwrites the spill), so the check
+       below is one loop over the rows with no branch per run */
     int64_t pos = 0;
     for (int64_t m = 0; m < n_parent; m++)
         for (int g = 0; g < ng; g++) {
-            const int64_t cnt = gc[g][m], off = L->off[g];
-            const uint64_t lim = (uint64_t)L->cnt[g];
-            for (int64_t k = pos; k < pos + cnt; k++) bad |= (uint64_t)((uint64_t)(lvl[k] - off) >= lim);
+            const int64_t cnt = gc[g][m];
+            uint64_t v = 0x0101010101010101ULL * (uint64_t)g;
+            memcpy(grp + pos, &v, 8);
+            if (__builtin_expect(cnt > 8, 0)) memset(grp + pos + 8, g, (size_t)(cnt - 8));
             pos += cnt;
         }
+    int64_t off[AURA_MAX_GROUPS] = {0};
+    uint64_t lim[AURA_MAX_GROUPS] = {0};
+    for (int g = 0; g < ng; g++) { off[g] = L->off[g]; lim[g] = (uint64_t)L->cnt[g]; }
+    uint64_t bad = 0;
+    if (ng == 2) { /* a book's two sides: selects, which vectorize */
+        const int64_t o1 = off[1];
+        const uint64_t l0 = lim[0], l1 = lim[1];
+        for (int64_t k = 0; k < pos; k++) {
+            const int g1 = grp[k] != 0;
+            bad |= (uint64_t)((uint64_t)(lvl[k] - (g1 ? o1 : 0)) >= (g1 ? l1 : l0));
+        }
+    } else {
+        for (int64_t k = 0; k < pos; k++) {
+            const int g = grp[k];
+            bad |= (uint64_t)((uint64_t)(lvl[k] - off[g]) >= lim[g]);
+        }
+    }
     if (bad) return -1;
     if (!idx) return 0; /* no replay: the numbers serve the prices only */
     const int64_t end0 = L->cnt[0], top0 = end0 - 1;

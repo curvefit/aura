@@ -322,6 +322,7 @@ typedef struct {
     int64_t  *lvl64;      /* level numbers of the rows, rebuilt from the level lane */
     int64_t   lvl64_cap;
     void     *lvl_idx;    /* the same, narrowed to 16 or 32 bits after validation */
+    uint8_t  *lvl_grp;    /* the group of every row (book_lvl_check) */
     int64_t   idx_cap;    /* bytes */
     int64_t  *bk_val;     /* per state column sc: current values at bk_val + 2 * sc * T, previous at + (2 * sc + 1) * T */
     int64_t   bk_cap;

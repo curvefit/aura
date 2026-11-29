@@ -54,6 +54,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->lvl_tab);
     free(ws->lvl64);
     free(ws->lvl_idx);
+    free(ws->lvl_grp);
     free(ws->bk_val);
     free(ws->bk_stamp);
 }
@@ -476,6 +477,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 void *lp = realloc(ws->lvl_idx, (size_t)lneed * 4);
                 if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
                 ws->lvl_idx = lp;
+                uint8_t *gp = (uint8_t *)realloc(ws->lvl_grp, (size_t)lneed);
+                if (!gp) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->lvl_grp = gp;
                 ws->idx_cap = lneed * 4;
             }
             ladder_res = ws->ladder_res;
@@ -486,7 +490,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent) < 0) {
                 rc = AURA_ERR_NOMEM; goto fail;
             }
-            if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, need_replay ? ws->lvl_idx : NULL) < 0)
+            if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_grp,
+                               need_replay ? ws->lvl_idx : NULL) < 0)
                 goto fail;
             if (px_needed) book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
         } else if (state_ord[i] >= 0) {
