@@ -496,7 +496,7 @@ stores `u8 e`, its expression for this block, `e <= 11`, and `e <= 3` when `ref_
 
 | Column | Payload |
 |---|---|
-| `BYTES16` | `uv byte_len`, then: `u8 has_null_lane` if the column is `NULLABLE`; an integer lane of `n` 0/1 null flags if `has_null_lane == 1`; the `BYTES16` lane (6.5). The `uv byte_len` covers all of it. |
+| `BYTES16` | `uv byte_len`, then: `u8 has_null_lane` if the column is `NULLABLE` (the reference writer sets it exactly when the block holds a null); an integer lane of `n` 0/1 null flags if `has_null_lane == 1`; the `BYTES16` lane (6.5); with the UUID text form, the exception section (4.6). The `uv byte_len` covers all of it. |
 | `L` (`LADDER`) | one lane of `n` level-number residuals, with contexts (7.5) |
 | `ST[k]` (`STATE`) | one lane of `n` items with 3 special codes, with contexts (7.6) |
 | `OMIT_WHEN_ZERO` | one lane of the present rows only, 1 special code (null), no contexts (4.5) |
