@@ -1,0 +1,405 @@
+"""The book test rig: write a synthetic book with the core, read it back, and compare with the naive book.
+
+The checks (each raises AssertionError with the first difference it finds):
+
+- ``check_rows``: the table reads back exactly, bit for bit, as a whole and block by block (``aura.scan``).
+- ``check_depth``: the depth view after every message equals the naive book at depth 1, a middle depth and
+  the largest depth the core offers (64, which covers the whole book when it has at most 64 levels).
+- ``check_blocks``: each block read on its own, from the starting book it stores, gives the naive book
+  after every message (replay of all earlier blocks); and, without the naive book, the core's book at the
+  end of block N with the first message of block N+1 applied equals the core's first view of block N+1.
+- ``check_window``: a time-window read gives the naive book on exactly the messages in the window.
+- ``check_float_view``: with as_float=True the view is ticks / 10**scale (SPEC 7.7), NaN for a missing price.
+
+Run as a script for the instruction-set check (``isa-digest``) and the large sweep (``sweep``); see main().
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import io
+import json
+import os
+import sys
+import time
+from ctypes import POINTER, byref, c_int64, c_uint8, c_void_p
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import aura  # noqa: E402
+from aura import _core as C  # noqa: E402
+
+import book_gen as G  # noqa: E402
+import book_naive as N  # noqa: E402
+
+MAX_DEPTH = 64  # the core's depth view stops at 64 levels (aura_file_read_depth_ex)
+
+
+# ---------------------------------------------------------------------------------------------- writing
+
+def write_case(case: G.Case, path: Path) -> None:
+    if case.kind == "flat":
+        aura.write_book(path, case.table, **case.kw)
+    else:
+        aura.write(path, case.table, **case.kw)
+        assert aura.info(path).get("order_book"), f"seed {case.seed}: wide table was not stored as a book"
+
+
+# ------------------------------------------------------------------------------------------- C API reads
+
+class CoreFile:
+    """A file opened through the C API: block layout, book slot scales and depth views of block ranges."""
+
+    def __init__(self, path: Path) -> None:
+        self.lib = C.load_lib()
+        self.ptr = c_void_p()
+        rc = self.lib.aura_file_open_path(byref(self.ptr), str(path).encode(), 1)
+        assert rc == 0, f"open failed: {rc}"
+        sc = self.lib.aura_file_schema(self.ptr).contents
+        slots = [sc.slots[i] for i in range(sc.num_slots)]
+        px = [s for s in slots if s.pred_op == C.AURA_OP_LADDER]
+        st = [s for s in slots if s.pred_op == C.AURA_OP_STATE]
+        assert px and st, "not an order-book file"
+        self.px_scale = 0 if px[0].phys_kind == C.AURA_KIND_INT64 else int(px[0].scale)
+        self.q_scale = 0 if st[0].phys_kind == C.AURA_KIND_INT64 else int(st[0].scale)
+        self.nblocks = int(self.lib.aura_file_num_blocks(self.ptr))
+        self.block_rows = []
+        for b in range(self.nblocks):
+            bi = self.lib.aura_file_block_info(self.ptr, b).contents
+            self.block_rows.append((int(bi.parent_row0), int(bi.parent_rows), int(bi.child_row0), int(bi.child_rows)))
+
+    def close(self) -> None:
+        if self.ptr:
+            self.lib.aura_file_close(self.ptr)
+            self.ptr = c_void_p()
+
+    def __enter__(self) -> "CoreFile":
+        return self
+
+    def __exit__(self, *a: Any) -> None:
+        self.close()
+
+    def depth(self, b0: int, b1: int, k: int, as_float: bool = False) -> dict[str, np.ndarray]:
+        m = sum(self.block_rows[b][1] for b in range(b0, b1))
+        dt = np.float64 if as_float else np.int64
+        out = {n: np.zeros((m, k), dt) for n in ("bid_px", "bid_qty", "ask_px", "ask_qty")}
+        ts = np.zeros(m, np.int64)
+        tn = np.zeros(m, np.uint8)
+        if m:
+            rc = self.lib.aura_file_read_depth_ex(
+                self.ptr, b0, b1, k, int(as_float), ts.ctypes.data_as(POINTER(c_int64)),
+                tn.ctypes.data_as(POINTER(c_uint8)), *(out[n].ctypes.data_as(c_void_p) for n in
+                                                       ("bid_px", "bid_qty", "ask_px", "ask_qty")), 1, 1)
+            assert rc == 0, f"aura_file_read_depth_ex({b0}, {b1}, {k}) failed: {rc}"
+        return out
+
+
+# --------------------------------------------------------------------------------------------- compare
+
+def naive_arrays(views: list, k: int) -> dict[str, np.ndarray]:
+    m = len(views)
+    out = {n: np.zeros((m, k), np.int64) for n in ("bid_px", "bid_qty", "ask_px", "ask_qty")}
+    for i, (bids, asks) in enumerate(views):
+        for j in range(k):
+            out["bid_px"][i, j], out["bid_qty"][i, j] = bids[j]
+            out["ask_px"][i, j], out["ask_qty"][i, j] = asks[j]
+    return out
+
+
+def to_case_ticks(core: dict[str, np.ndarray], case: G.Case, f: CoreFile) -> dict[str, np.ndarray]:
+    """Core ticks (file scales) -> ticks of the scales the case was written with."""
+    assert f.px_scale <= case.scale_px and f.q_scale <= case.scale_q, \
+        f"file scales {f.px_scale}/{f.q_scale} above the written {case.scale_px}/{case.scale_q}"
+    fp, fq = 10 ** (case.scale_px - f.px_scale), 10 ** (case.scale_q - f.q_scale)
+    out = {}
+    for n, v in core.items():
+        v = v.copy()
+        if n.endswith("_px") and fp != 1:
+            ok = v != N.MISSING_PX
+            v[ok] *= fp
+        elif n.endswith("_qty") and fq != 1:
+            v *= fq
+        out[n] = v
+    return out
+
+
+def compare_views(core: dict[str, np.ndarray], want: dict[str, np.ndarray], what: str,
+                  msg_index: np.ndarray | None = None) -> None:
+    assert core.keys() >= want.keys()
+    for n in ("bid_px", "bid_qty", "ask_px", "ask_qty"):
+        a, b = core[n], want[n]
+        assert a.shape == b.shape, f"{what}: {n} shape {a.shape}, naive {b.shape}"
+        if not np.array_equal(a, b):
+            i = int(np.flatnonzero((a != b).any(axis=1))[0])
+            j = int(np.flatnonzero(a[i] != b[i])[0])
+            m = int(msg_index[i]) if msg_index is not None else i
+            side = n[:3]
+            raise AssertionError(
+                f"{what}: message {m}, {side} level {j}: core "
+                f"({core[side + '_px'][i, j]}, {core[side + '_qty'][i, j]}) vs naive "
+                f"({want[side + '_px'][i, j]}, {want[side + '_qty'][i, j]}); core row {core[side + '_px'][i, :4].tolist()} "
+                f"naive row {want[side + '_px'][i, :4].tolist()}")
+
+
+def _bits(a: np.ndarray) -> np.ndarray:
+    a = np.ascontiguousarray(a)
+    return a.view(f"u{a.dtype.itemsize}") if a.dtype.kind == "f" else a
+
+
+def compare_tables(got: dict[str, Any], want: dict[str, Any], what: str) -> None:
+    assert list(got) == list(want), f"{what}: columns {list(got)} != {list(want)}"
+    for n in want:
+        gm, wm = np.ma.getmaskarray(got[n]), np.ma.getmaskarray(want[n])
+        assert np.array_equal(gm, wm), f"{what}: {n} nulls differ"
+        g, w = np.ma.getdata(got[n]).copy(), np.ma.getdata(want[n]).copy()
+        if wm.any():
+            g[wm], w[wm] = 0, 0
+        assert g.dtype == w.dtype, f"{what}: {n} dtype {g.dtype} != {w.dtype}"
+        assert g.shape == w.shape, f"{what}: {n} shape {g.shape} != {w.shape}"
+        if not np.array_equal(_bits(g), _bits(w)):
+            i = int(np.flatnonzero(_bits(g) != _bits(w))[0])
+            raise AssertionError(f"{what}: {n} row {i}: read {g[i]!r}, written {w[i]!r}")
+
+
+# ------------------------------------------------------------------------------------------------ checks
+
+def depths_for(case: G.Case) -> list[int]:
+    real = real_depth(case)
+    mid = max(1, min(MAX_DEPTH, (real + 1) // 2, 10))
+    return sorted({1, mid, MAX_DEPTH})
+
+
+def real_depth(case: G.Case) -> int:
+    if "real_depth" not in case.desc:
+        book, d = N.NaiveBook(), 0
+        for clear, ev in case.messages:
+            book.apply_message(clear, ev)
+            d = max(d, len(book.sides[0]), len(book.sides[1]))
+        case.desc["real_depth"] = d
+    return case.desc["real_depth"]
+
+
+def check_rows(case: G.Case, path: Path) -> None:
+    compare_tables(aura.read(path), case.table, f"seed {case.seed} rows")
+    # one column at a time: a price-only read may skip the book replay (lead coding), a quantity-only
+    # read needs it; both must give the same values
+    if case.kind == "flat":
+        one = [case.kw["price"], case.kw["qty"], case.kw["side"]]
+    else:
+        one = [n for n in case.table if n != "ts"][:4]
+    for n in one:
+        compare_tables(aura.read(path, columns=[n]), {n: case.table[n]}, f"seed {case.seed} column {n} alone")
+    if case.kind != "flat":
+        return
+    # block by block: each block's message and level rows rebuild its slice of the flat table
+    names = [n for n in case.table if n != case.kw["side"]]
+    msg_cols = {c["name"] for c in aura.info(path)["stored_columns"] if c["level"] == "message"}
+    r0 = 0
+    for bi, blk in enumerate(aura.scan(path)):
+        nb, na = blk["_bids_count"], blk["_asks_count"]
+        nrows = int(nb.sum() + na.sum())
+        want = {n: np.asarray(case.table[n])[r0:r0 + nrows] for n in names}
+        side_w = np.asarray(case.table[case.kw["side"]])[r0:r0 + nrows]
+        is_ask = np.concatenate([np.r_[np.zeros(b, bool), np.ones(a, bool)] for b, a in zip(nb, na)]) \
+            if len(nb) else np.zeros(0, bool)
+        assert np.array_equal(is_ask, side_w == 1), f"seed {case.seed} block {bi}: sides differ"
+        for n in names:
+            v = np.asarray(blk[n])
+            if n in msg_cols:
+                v = np.repeat(v, nb + na)
+            g, w = _bits(v), _bits(want[n])
+            assert g.dtype == w.dtype and np.array_equal(g, w), f"seed {case.seed} block {bi}: column {n} differs"
+        r0 += nrows
+    assert r0 == len(case.table["t"]), f"seed {case.seed}: blocks hold {r0} rows, wrote {len(case.table['t'])}"
+
+
+def check_depth(case: G.Case, path: Path, f: CoreFile, messages: list | None = None) -> None:
+    msgs = case.messages if messages is None else messages
+    views = N.replay(msgs, MAX_DEPTH)
+    for k in depths_for(case):
+        core = to_case_ticks(f.depth(0, f.nblocks, k), case, f)
+        compare_views(core, naive_arrays([(b[:k], a[:k]) for b, a in views], k), f"seed {case.seed} depth {k}")
+    # the public API gives the same view
+    k = depths_for(case)[-1]
+    pub = aura.read(path, depth=k, as_float=False)
+    ref = f.depth(0, f.nblocks, k)
+    for n in ref:
+        assert np.array_equal(pub[n], ref[n]), f"seed {case.seed}: aura.read(depth={k}) differs from the C API in {n}"
+
+
+def check_blocks(case: G.Case, f: CoreFile, messages: list | None = None, starts: list | None = None) -> int:
+    """Returns the number of block boundaries compared without the naive book (full-depth books only)."""
+    msgs = case.messages if messages is None else messages
+    k = MAX_DEPTH
+    views = N.replay(msgs, k)
+    full = real_depth(case) <= k
+    prev_end = None
+    literal = 0
+    for b in range(f.nblocks):
+        p0, pn, _c0, _cn = f.block_rows[b]
+        if pn == 0:
+            continue
+        core = to_case_ticks(f.depth(b, b + 1, k), case, f)
+        want = naive_arrays(views[p0:p0 + pn], k)
+        compare_views(core, want, f"seed {case.seed} block {b} read alone (stored starting book + replay)",
+                      np.arange(p0, p0 + pn))
+        if prev_end is not None and full:
+            # rule 2 without the naive book: the core's end-of-block book, plus the first message of the
+            # next block, is what the next block's stored starting book gives after that message
+            start = N.NaiveBook()
+            for side, pre in ((N.BID, "bid"), (N.ASK, "ask")):
+                for px, q in zip(prev_end[pre + "_px"].tolist(), prev_end[pre + "_qty"].tolist()):
+                    if px != N.MISSING_PX:
+                        start.sides[side][px] = q
+            got = N.replay([msgs[p0]], k, start)
+            compare_views({n: v[:1] for n, v in core.items()}, naive_arrays(got, k),
+                          f"seed {case.seed}: end of block {b - 1} + message {p0} vs block {b}'s first view")
+            literal += 1
+        prev_end = {n: v[-1] for n, v in core.items()}
+    return literal
+
+
+def check_window(case: G.Case, path: Path, f: CoreFile, rng: np.random.Generator) -> None:
+    ts = np.asarray(case.table["t" if case.kind == "flat" else "ts"])
+    starts = np.asarray(case.starts)
+    mts = ts[starts]
+    if len(mts) < 3 or (np.diff(mts) < 0).any():
+        return
+    lo = int(mts[int(rng.integers(len(mts) // 2, len(mts)))])
+    hi = int(mts[min(len(mts) - 1, int(np.searchsorted(mts, lo, "right")) + int(rng.integers(0, 50)))])
+    k = depths_for(case)[-1]
+    got = aura.read(path, start=lo, end=hi, depth=k, as_float=False)
+    sel = np.flatnonzero((mts >= lo) & (mts <= hi))
+    views = N.replay(case.messages, k)
+    want = naive_arrays([views[i] for i in sel], k)
+    compare_views(to_case_ticks(got, case, f), want, f"seed {case.seed} window [{lo}, {hi}]", sel)
+
+
+def check_float_view(case: G.Case, f: CoreFile) -> None:
+    k = depths_for(case)[-1]
+    ticks = f.depth(0, f.nblocks, k)
+    fl = f.depth(0, f.nblocks, k, as_float=True)
+    for n in ticks:
+        sc = f.px_scale if n.endswith("_px") else f.q_scale
+        w = ticks[n].astype(np.float64) / 10.0 ** sc
+        if n.endswith("_px"):
+            w[ticks[n] == N.MISSING_PX] = np.nan
+        assert np.array_equal(_bits(np.where(np.isnan(fl[n]), np.nan, fl[n])), _bits(np.where(np.isnan(w), np.nan, w))), \
+            f"seed {case.seed}: float depth view {n} is not ticks / 10**{sc}"
+
+
+def run_case(case: G.Case, d: Path, *, window: bool = True) -> dict[str, Any]:
+    path = d / f"book_{case.seed}.aura"
+    write_case(case, path)
+    check_rows(case, path)
+    with CoreFile(path) as f:
+        check_depth(case, path, f)
+        literal = check_blocks(case, f)
+        if window:
+            check_window(case, path, f, np.random.default_rng(abs(case.seed)))
+        check_float_view(case, f)
+        nblocks = f.nblocks
+    return {"blocks": nblocks, "literal_boundaries": literal, "real_depth": real_depth(case),
+            "messages": len(case.messages)}
+
+
+# --------------------------------------------------------------------------------------- ISA digests
+
+def digest_file(path: Path, case: G.Case) -> dict[str, str]:
+    """Hashes of the file bytes and of everything read back from it."""
+    out = {"file": hashlib.sha256(path.read_bytes()).hexdigest()}
+    h = hashlib.sha256()
+    for n, v in aura.read(path).items():
+        h.update(n.encode())
+        h.update(_bits(np.asarray(v)).tobytes())
+    out["rows"] = h.hexdigest()
+    with CoreFile(path) as f:
+        for k in depths_for(case):
+            for fl in (False, True):
+                h = hashlib.sha256()
+                for b in range(f.nblocks):
+                    for n, v in f.depth(b, b + 1, k, fl).items():
+                        h.update(_bits(v).tobytes())
+                for n, v in f.depth(0, f.nblocks, k, fl).items():
+                    h.update(_bits(v).tobytes())
+                out[f"depth{k}{'f' if fl else ''}"] = h.hexdigest()
+    return out
+
+
+def isa_digests(seeds: list[int], d: Path, read_from: Path | None) -> dict[int, dict[str, str]]:
+    """With read_from None: write each seed's file into d and digest it. Else digest the files in read_from."""
+    out = {}
+    for s in seeds:
+        case = G.make_case(s)
+        if read_from is None:
+            path = d / f"book_{s}.aura"
+            write_case(case, path)
+        else:
+            path = read_from / f"book_{s}.aura"
+        out[s] = digest_file(path, case)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ sweep
+
+def _sweep_one(args: tuple[int, str]) -> tuple[int, str | None, dict[str, Any]]:
+    seed, d = args
+    try:
+        case = G.make_case(seed, big=True)
+        info = run_case(case, Path(d))
+        return seed, None, info
+    except AssertionError as e:
+        return seed, str(e)[:500], {}
+    except Exception as e:  # a crash or a refused write is a finding too
+        return seed, f"{type(e).__name__}: {str(e)[:500]}", {}
+
+
+def sweep(first: int, count: int, d: Path, procs: int, log: io.TextIOBase | None = None) -> list[tuple[int, str]]:
+    import multiprocessing as mp
+
+    d.mkdir(parents=True, exist_ok=True)
+    fails: list[tuple[int, str]] = []
+    t0 = time.time()
+    done = 0
+    stats = {"blocks": 0, "literal_boundaries": 0, "messages": 0}
+    ctx = mp.get_context("spawn")
+    work = [(s, str(d / f"w{s % procs}")) for s in range(first, first + count)]
+    for _, wd in work[:procs]:
+        Path(wd).mkdir(parents=True, exist_ok=True)
+    with ctx.Pool(procs) as pool:
+        for seed, err, info in pool.imap_unordered(_sweep_one, work, chunksize=4):
+            done += 1
+            for k in stats:
+                stats[k] += info.get(k, 0)
+            if err is not None:
+                fails.append((seed, err))
+                print(f"FAIL seed {seed}: {err}", file=log or sys.stdout, flush=True)
+            if done % 50 == 0 or done == count:
+                print(f"[sweep] {done}/{count} seeds, {len(fails)} failing, {time.time() - t0:.0f} s, "
+                      f"{stats}", file=log or sys.stdout, flush=True)
+    return sorted(fails)
+
+
+def main() -> None:
+    cmd = sys.argv[1]
+    if cmd == "isa-digest":   # isa-digest <write-dir> <read-dir or -> <seed,...>
+        d, src = Path(sys.argv[2]), sys.argv[3]
+        seeds = [int(x) for x in sys.argv[4].split(",")]
+        d.mkdir(parents=True, exist_ok=True)
+        res = isa_digests(seeds, d, None if src == "-" else Path(src))
+        print(json.dumps({"isa": os.environ.get("AURA_ISA", ""), "digests": res}))
+    elif cmd == "sweep":      # sweep <first-seed> <count> <scratch dir> [procs]
+        procs = int(sys.argv[5]) if len(sys.argv) > 5 else 4
+        fails = sweep(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), procs)
+        print(json.dumps({"failing": fails}))
+        sys.exit(1 if fails else 0)
+    else:
+        raise SystemExit(f"unknown command {cmd!r}")
+
+
+if __name__ == "__main__":
+    main()
