@@ -222,6 +222,7 @@ static inline void cde_group_rt(const CdeRun *R, CdeCur *c, const uint16_t *rest
     else cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_COPY);
 }
 
+#if !defined(AURA_VARIANT) && (defined(AURA_X86) || defined(AURA_ARM64)) /* for the kernels, baseline pass */
 /* cde_group in a lane without copies or special codes (the plain SIMD kernels): two copies, not the four of
    cde_group_rt, so the compiler keeps every copy unrolled inside the kernel */
 static inline __attribute__((always_inline)) void cde_group_plain(const CdeRun *R, CdeCur *c,
@@ -238,6 +239,7 @@ static inline __attribute__((always_inline)) void cde_group_full(const CdeRun *R
     if (spec) cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_COPY | CG_SPEC);
     else cde_group(R, c, sym, vals, NULL, i, cnt, CG_HOT | CG_COPY);
 }
+#endif
 
 /* Portable reconstruction of items [i, n), a group of 16 at a time */
 static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
