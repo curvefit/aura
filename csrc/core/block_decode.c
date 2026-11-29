@@ -566,16 +566,26 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             int is_const = 0;
 
             if (column_null_lane(sl)) {
-                if (DEC_LANE(&r, res_buf, NULL, 0, NULL, 1, n, NULL) < 0) goto fail;
-                for (int64_t k = 0; k < n; k++) {
-                    if ((uint64_t)res_buf[k] > 1) goto fail;
-                    col_null[i][k] = (uint8_t)res_buf[k];
+                int null_const = 0;
+                if (DEC_LANE(&r, res_buf, NULL, 0, NULL, 1, n, &null_const) < 0) goto fail;
+                if (null_const && n > 0 && res_buf[0] == 0) {
+                    col_null[i] = NULL; /* no null in this block: the column takes the paths of a non-null one */
+                } else {
+                    for (int64_t k = 0; k < n; k++) {
+                        if ((uint64_t)res_buf[k] > 1) goto fail;
+                        col_null[i][k] = (uint8_t)res_buf[k];
+                    }
                 }
             }
 
             if (op == AURA_OP_RAW) {
                 if (DEC_LANE(&r, xv, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                if (col_null[i]) { memcpy(col_null[i], spc_buf, (size_t)n); null_fill(xv, col_null[i], n, 1); }
+                if (col_null[i] && !memchr(spc_buf, 1, (size_t)n)) {
+                    col_null[i] = NULL; /* no null in this block (the one special code of the lane is 1) */
+                } else if (col_null[i]) {
+                    memcpy(col_null[i], spc_buf, (size_t)n);
+                    null_fill(xv, col_null[i], n, 1);
+                }
             } else if (op == AURA_OP_STEP) {
                 if (n > 1 && DEC_LANE(&r, xv + 1, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
                 else if (n <= 1 && skip_lane(&r) < 0) goto fail; /* the encoder writes a lane even for 0 rows */
