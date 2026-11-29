@@ -74,6 +74,9 @@ from ._core import (
     AURA_ORDER_F64,
     AURA_ORDER_INT64,
     AURA_ORDER_UINT64,
+    AURA_OUT_BITMAP_NULLS,
+    AURA_OUT_BITMAP_VALS,
+    AURA_OUT_F64,
     AURA_PROFILE_DEFAULT,
     AURA_PROFILE_FAST,
     AURA_PROFILE_SMALL,
@@ -83,6 +86,7 @@ from ._core import (
     AURA_SF_F32,
     AURA_SF_UNSIGNED,
     AURA_TS_NONE,
+    AuraBlockBufC,
     AuraColInC,
     AuraColOutC,
     AuraMaskC,
@@ -2951,6 +2955,15 @@ class _File:
                 a.flags.writeable = False
         return got
 
+    def arrow_dict(self, i: int, binary: bool) -> Any:
+        """Slot i's Arrow dictionary array, built once per open file."""
+        cache = self.__dict__.setdefault("_arrow_dicts", {})
+        arr = cache.get((i, binary))
+        if arr is None:
+            offs, data = self.str_dict(i)
+            arr = cache[(i, binary)] = _dict_arrow(offs, data, binary)
+        return arr
+
     def dict_objects(self, i: int, binary: bool) -> np.ndarray:
         """Slot i's strings (bytes when binary) as an object array, then None for null rows; made once
         per open file."""
@@ -2961,7 +2974,7 @@ class _File:
             n_dict = len(offs) - 1
             vals = np.empty(n_dict + 1, dtype=object)
             if pa is not None and n_dict:
-                vals[:n_dict] = _dict_arrow(offs, data, binary).to_numpy(zero_copy_only=False)
+                vals[:n_dict] = self.arrow_dict(i, binary).to_numpy(zero_copy_only=False)
             else:
                 raw = data.tobytes()
                 for k in range(n_dict):
@@ -3163,9 +3176,21 @@ def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_f
     return out
 
 
-def _finish_arrow(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> Any:
+def _finish_arrow(
+    f: _File,
+    i: int,
+    arr: np.ndarray,
+    nb: np.ndarray | None,
+    *,
+    nrows: int | None = None,
+    arr_is_bitmap: bool = False,
+    nb_is_bitmap: bool = False,
+) -> Any:
     """Raw decoded buffer of slot i -> Arrow array of the type that was written."""
-    return _cast_outer(_finish_arrow_plain(f, i, arr, nb), f.types.get(f.names[i], {}).get("outer"))
+    plain = _finish_arrow_plain(
+        f, i, arr, nb, nrows=nrows, arr_is_bitmap=arr_is_bitmap, nb_is_bitmap=nb_is_bitmap
+    )
+    return _cast_outer(plain, f.types.get(f.names[i], {}).get("outer"))
 
 
 def _cast_outer(out: Any, outer: Any) -> Any:
@@ -3182,18 +3207,31 @@ def _cast_outer(out: Any, outer: Any) -> Any:
     return out
 
 
-def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None) -> Any:
+def _finish_arrow_plain(
+    f: _File,
+    i: int,
+    arr: np.ndarray,
+    nb: np.ndarray | None,
+    *,
+    nrows: int | None = None,
+    arr_is_bitmap: bool = False,
+    nb_is_bitmap: bool = False,
+) -> Any:
     """Raw decoded buffer of slot i -> pyarrow Array of the column's original type."""
     sl = f.sc.slots[i]
     arr = _restore_nan(f, i, arr)
     lg = f.logical(i)
     b = T.base_type(lg)
     kind = int(sl.phys_kind)
-    n = len(arr)
+    n = len(arr) if nrows is None else nrows
     if f.nan_mode(i) == "null":
         nb = None
-    valid = _validity(nb)
-    mask = (nb != 0) if valid is not None else None
+    if nb_is_bitmap:
+        valid = None if (nb is None or len(nb) == 0 or bool(np.all(nb == 0xFF))) else pa.py_buffer(nb)
+        mask = None
+    else:
+        valid = _validity(nb)
+        mask = (nb != 0) if valid is not None else None
 
     def prim(a: np.ndarray, t: Any) -> Any:
         return pa.Array.from_buffers(t, len(a), [valid, pa.py_buffer(np.ascontiguousarray(a))])
@@ -3204,20 +3242,20 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
         offs, data = f.str_dict(i)
         vt = T.dict_value_type(lg)
         binary = "binary" in vt
-        d = _dict_arrow(offs, data, binary)
         ids = arr if len(offs) > 1 else np.zeros(n, dtype=np.int32)
         if len(offs) == 1:
             return pa.nulls(n).cast(T.arrow_type(lg) if b != "dictionary" else pa.string()) \
                 if b != "dictionary" else pa.nulls(n).cast(T.arrow_type(vt)).dictionary_encode().cast(T.arrow_type(lg))
-        idx = pa.Array.from_buffers(pa.int32(), n, [valid, pa.py_buffer(np.ascontiguousarray(ids))])
         if b == "dictionary":
+            idx = pa.Array.from_buffers(pa.int32(), n, [valid, pa.py_buffer(np.ascontiguousarray(ids))])
             target = T.arrow_type(lg)
-            da = pa.DictionaryArray.from_arrays(idx, d.cast(target.value_type))
+            da = pa.DictionaryArray.from_arrays(idx, f.arrow_dict(i, binary).cast(target.value_type))
             return da.cast(target) if da.type != target else da
         if hasattr(f.lib, "aura_dict_text"):
             out = _dict_text(f.lib, offs, data, ids, nb if valid is not None else None, valid, binary, f.threads)
         else:
-            out = d.take(idx)
+            idx = pa.Array.from_buffers(pa.int32(), n, [valid, pa.py_buffer(np.ascontiguousarray(ids))])
+            out = f.arrow_dict(i, binary).take(idx)
         target = T.arrow_type(lg)
         return out.cast(target) if out.type != target else out
     if kind == AURA_KIND_BYTES16 and f.flag(i, "uuid"):
@@ -3226,6 +3264,12 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
     if kind == AURA_KIND_BYTES16:
         return pa.Array.from_buffers(pa.binary(16), n, [valid, pa.py_buffer(np.ascontiguousarray(arr))])
     if kind == AURA_KIND_BOOL:
+        if arr_is_bitmap:
+            return pa.Array.from_buffers(pa.bool_(), n, [valid, pa.py_buffer(arr)])
+        if nb_is_bitmap:
+            return pa.Array.from_buffers(
+                pa.bool_(), n, [valid, pa.py_buffer(np.packbits(arr.view(np.bool_), bitorder="little"))]
+            )
         return pa.array(arr.view(np.bool_), mask=mask)
     if f.flag(i, "int"):
         if hasattr(f.lib, "aura_int64_text"):
@@ -3251,15 +3295,15 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
         return pa.Array.from_buffers(T.arrow_type(lg), n, [valid, pa.py_buffer(wide)])
     if b in T._INT_TYPES:
         if arr.dtype != np.int64:  # an integer column that was declared with decimals, read as floats
-            return pa.array(arr, mask=mask)
+            return prim(arr, pa.float64())
         return prim(arr if b == "int64" else (arr.view(np.uint64) if b == "uint64" else arr.astype(b)), T.arrow_type(lg))
     if f.flag(i, "bits"):
         if b == "halffloat":
-            return pa.array(arr.astype(np.uint16).view(np.float16), mask=mask)
+            return prim(arr.astype(np.uint16).view(np.float16), pa.float16())
         return prim(arr.astype(np.uint32).view(np.float32), pa.float32())
     if b in ("halffloat", "float") and arr.dtype == np.float64:
         if b == "halffloat":
-            return pa.array(arr.astype(np.float16), mask=mask)
+            return prim(arr.astype(np.float16), pa.float16())
         return prim(arr.astype(np.float32), pa.float32())
     if b in ("double", "halffloat", "float"):
         return prim(arr, pa.float64()) if arr.dtype == np.float64 else prim(arr, pa.int64())
@@ -3267,6 +3311,8 @@ def _finish_arrow_plain(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None
         return prim(arr, pa.int64()).view(T.arrow_type(lg))
     if b in ("date32", "time32"):
         return prim(arr.astype(np.int32), pa.int32()).view(T.arrow_type(lg))
+    if nb_is_bitmap and valid is not None and nb is not None:
+        mask = np.unpackbits(~nb, bitorder="little")[:n].astype(np.bool_)
     return pa.array(arr, mask=mask)
 
 
@@ -3369,7 +3415,7 @@ def _compile_where_slot(
             if n_dict > 0:
                 uniq = list(set(enc))
                 if pa is not None:
-                    d_arr = _dict_arrow(offs, data, binary)
+                    d_arr = f.arrow_dict(idx, binary)
                     v_arr = pa.array(uniq, type=d_arr.type)
                     match_ids = np.flatnonzero(np.asarray(pc.is_in(d_arr, value_set=v_arr)))
                 else:
@@ -3807,7 +3853,15 @@ def _zeros(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
 
 
 def _alloc_slot_outs(
-    f: _File, slots: Iterable[int], p_rows: int, c_rows: int, as_float: bool
+    f: _File,
+    slots: Iterable[int],
+    p_rows: int,
+    c_rows: int,
+    as_float: bool,
+    *,
+    aligned_axes: int = 0,
+    packed_vals: set[int] | None = None,
+    packed_nulls: set[int] | None = None,
 ) -> tuple[Any, dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
     outs = (AuraColOutC * AURA_MAX_SLOTS)()
     bufs: dict[int, np.ndarray] = {}
@@ -3816,14 +3870,27 @@ def _alloc_slot_outs(
     for i in sorted(slots):
         sl = f.sc.slots[i]
         nrows = p_rows if sl.axis == 0 else c_rows
-        if sl.slot_flags & AURA_SF_NULLABLE:
-            nbuf = _zeros(nrows, np.uint8)
-            nullbufs[i] = nbuf
-            outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
         kind = int(sl.phys_kind)
+        axis_aligned = bool(aligned_axes & (1 << int(sl.axis)))
+        out_flags = 0
+        if sl.slot_flags & AURA_SF_NULLABLE:
+            text_needs_byte_nb = (kind == AURA_KIND_STR and T.base_type(f.logical(i)) != "dictionary") or f.flag(i, "int")
+            if axis_aligned and packed_nulls is not None and not text_needs_byte_nb:
+                if f.nan_mode(i) != "null":
+                    nbuf = _empty((nrows + 7) >> 3, np.uint8)
+                    nullbufs[i] = nbuf
+                    outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
+                    out_flags |= AURA_OUT_BITMAP_NULLS
+                    packed_nulls.add(i)
+            else:
+                nbuf = _zeros(nrows, np.uint8)
+                nullbufs[i] = nbuf
+                outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
         if kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
             f64 = _slot_out_f64(f, i, as_float)
-            outs[i].out_is_f64 = int(f64)
+            if f64:
+                out_flags |= AURA_OUT_F64
+            outs[i].out_is_f64 = out_flags
             if not f64 and kind == AURA_KIND_INT64 and sl.slot_flags & AURA_SF_EXCEPTIONS:
                 words = _empty((2, nrows), np.int64)
                 outs[i].hi = words[1].ctypes.data_as(c_void_p)
@@ -3833,11 +3900,19 @@ def _alloc_slot_outs(
                 continue
             arr = _empty(nrows, np.float64 if f64 else np.int64)
         elif kind == AURA_KIND_BOOL:
-            arr = _empty(nrows, np.bool_)
+            if axis_aligned and packed_vals is not None and T.base_type(f.logical(i)) != "null":
+                arr = _empty((nrows + 7) >> 3, np.uint8)
+                out_flags |= AURA_OUT_BITMAP_VALS
+                packed_vals.add(i)
+            else:
+                arr = _empty(nrows, np.bool_)
+            outs[i].out_is_f64 = out_flags
         elif kind == AURA_KIND_BYTES16:
             arr = _empty((nrows, 16), np.uint8)
+            outs[i].out_is_f64 = out_flags
         elif kind == AURA_KIND_STR:
             arr = _empty(nrows, np.int32)
+            outs[i].out_is_f64 = out_flags
         else:
             raise AuraError(f"column {f.names[i]!r} has an unknown physical kind {kind}")
         bufs[i] = arr
@@ -4027,6 +4102,8 @@ def read(
 
         p_mask: np.ndarray | None = None
         c_mask: np.ndarray | None = None
+        packed_vals: set[int] = set()
+        packed_nulls: set[int] = set()
         flat_bufs: dict[int, np.ndarray] = {}  # message columns already repeated on the level rows
         flat_nulls: dict[int, np.ndarray] = {}
         flat_group: np.ndarray | None = None  # group (0 bid, 1 ask) of each level row
@@ -4131,7 +4208,15 @@ def read(
                         c_mask = np.repeat(pm, sum(group_arrs)) if c_rows > 0 else np.zeros(0, np.bool_)
                         group_arrs = [ga[pm] for ga in group_arrs]
         else:
-            outs, bufs, nullbufs, _ = _alloc_slot_outs(f, decode, p_rows, c_rows, as_float)
+            aligned_axes = (
+                int(lib.aura_file_blocks_aligned(f.ptr, b0_val, b1_val))
+                if as_arrow and p_rows > 0 and not filtering and not where and not flat_book
+                else 0
+            )
+            outs, bufs, nullbufs, _ = _alloc_slot_outs(
+                f, decode, p_rows, c_rows, as_float,
+                aligned_axes=aligned_axes, packed_vals=packed_vals, packed_nulls=packed_nulls,
+            )
             group_arrs = []
             gp = None
             if f.ngroups > 0:
@@ -4238,7 +4323,17 @@ def read(
                 if p_mask is not None:
                     arr = arr[p_mask]
                     nb = nb[p_mask] if nb is not None else None
-                parts[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
+                nrows_w = p_rows if p_mask is None else None
+                parts[nm] = (
+                    _finish_arrow(
+                        f, i, arr, nb,
+                        nrows=nrows_w,
+                        arr_is_bitmap=(i in packed_vals),
+                        nb_is_bitmap=(i in packed_nulls),
+                    )
+                    if as_arrow
+                    else _finish_numpy(f, i, arr, nb, as_float)
+                )
             result = {nm: parts[nm] for nm in req}
             return (pa.table(result) if result else pa.table({})) if as_arrow else result
 
@@ -4280,6 +4375,7 @@ def read(
             sl = f.sc.slots[i]
             if i in flat_bufs:
                 arr, nb = flat_bufs[i], flat_nulls.get(i)
+                m = c_mask
                 if c_mask is not None:
                     arr = arr[c_mask]
                     nb = nb[c_mask] if nb is not None else None
@@ -4296,7 +4392,17 @@ def read(
             if flat_cm is not None:
                 arr = arr[flat_cm]
                 nb = nb[flat_cm] if nb is not None else None
-            result[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
+            nrows_i = (p_rows if sl.axis == 0 else c_rows) if (not flat_book and m is None and flat_cm is None) else None
+            result[nm] = (
+                _finish_arrow(
+                    f, i, arr, nb,
+                    nrows=nrows_i,
+                    arr_is_bitmap=(i in packed_vals),
+                    nb_is_bitmap=(i in packed_nulls),
+                )
+                if as_arrow
+                else _finish_numpy(f, i, arr, nb, as_float)
+            )
 
         if f.ngroups > 0 and not flat_book and (columns is None or _counts):
             for g in range(f.ngroups):
@@ -4467,15 +4573,16 @@ def scan(
     where: Mapping[str, Any] | None = None,
     as_arrow: bool = False,
     as_float: bool = True,
+    threads: int = 0,
     verify_crc: bool = True,
 ) -> Iterator[Any]:
     """Iterate over a file one block at a time (about 65,536 rows) in bounded memory.
 
     Yields ``{name: numpy array}`` (or a ``pyarrow.RecordBatch`` with ``as_arrow=True``) per block, with
     the same dtypes ``aura.read`` returns. Arrays are fresh copies and safe to keep. ``columns``,
-    ``start``, ``end`` and ``where`` mean what they mean for :func:`read`; blocks outside the time range
-    or without matching rows are skipped. A missing file or an unknown column name is reported by this
-    call, before the first block is asked for.
+    ``start``, ``end``, ``where`` and ``threads`` mean what they mean for :func:`read`; blocks outside the
+    time range or without matching rows are skipped. A missing file or an unknown column name is reported
+    by this call, before the first block is asked for.
 
     For files written with ``write_book`` the message and level columns of a block have different lengths
     and ``_bids_count`` / ``_asks_count`` say how many levels belong to each message.
@@ -4486,6 +4593,8 @@ def scan(
         columns = [columns]  # type: ignore[list-item]
     if where is not None and not isinstance(where, Mapping):
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
+    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 0:
+        raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
     cols = list(columns) if columns is not None else None
     wdict = dict(where) if where else None
     with _File(source, verify_crc) as f:  # fail now, not at the first next()
@@ -4494,7 +4603,7 @@ def scan(
         f.bound(end, "end")
         if wdict is not None:
             _compile_scan_where(f, wide, wdict, as_float)
-    return _scan_blocks(source, cols, start, end, wdict, as_arrow, as_float, verify_crc)
+    return _scan_blocks(source, cols, start, end, wdict, as_arrow, as_float, int(threads), verify_crc)
 
 
 def _compile_scan_where(
@@ -4569,8 +4678,9 @@ def _extract_block_slot(f: _File, bc: Any, i: int, pr: int, cr: int) -> tuple[np
 
 
 def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, where: dict[str, Any] | None,
-                 as_arrow: bool, as_float: bool, verify_crc: bool) -> Iterator[Any]:
+                 as_arrow: bool, as_float: bool, threads: int, verify_crc: bool) -> Iterator[Any]:
     f = _File(source, verify_crc)
+    f.threads = threads
     try:
         wide, req, final_req, msg, lvl = _scan_request(f, columns)
         axis0_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
@@ -4586,6 +4696,8 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                          if any(d[tag] in wide_unfold_cols for d in levels)]
 
         t_lo, t_hi, b0_val, b1_val, _, _ = f.select_time(start, end)
+        if b0_val >= b1_val:
+            return
         filtering = t_lo is not None or t_hi is not None
         name_to_idx = {nm: i for i, nm in enumerate(f.names)}
         want = [name_to_idx[nm] for nm in req]
@@ -4598,10 +4710,20 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
         wmask = AuraMaskC.of(decode)
         wmask_p1 = AuraMaskC.of(phase1_slots) if phase1_slots else None
         wmask_p2 = AuraMaskC.of(other_slots) if other_slots else None
-        bbuf = f.lib.aura_block_buf_create(byref(f.sc), byref(fmask))
-        if not bbuf:
-            raise MemoryError("could not allocate a scan buffer")
+        use_ring_scanner = not phase1_slots
+        sc_ptr = c_void_p()
+        bbuf = None
+        if use_ring_scanner:
+            _check(f.lib.aura_scanner_open(
+                byref(sc_ptr), f.ptr, b0_val, b1_val, byref(wmask), byref(fmask), int(threads), int(verify_crc)
+            ), "scan failed")
+        else:
+            bbuf = f.lib.aura_block_buf_create(byref(f.sc), byref(fmask))
+            if not bbuf:
+                raise MemoryError("could not allocate a scan buffer")
         consecutive_hits = 0
+        out_bbuf = POINTER(AuraBlockBufC)()
+        out_bidx = c_int64()
         try:
             for b in range(b0_val, b1_val):
                 raw: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
@@ -4609,7 +4731,7 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                 use_two_phase = bool(phase1_slots and (other_slots or f.ngroups > 0) and consecutive_hits < 2)
 
                 if use_two_phase:
-                    assert wmask_p1 is not None
+                    assert wmask_p1 is not None and bbuf is not None
                     _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask_p1), bbuf, int(verify_crc)), "scan failed")
                     bc = bbuf.contents
                     pr, cr = int(bc.parent_rows), int(bc.child_rows)
@@ -4636,8 +4758,17 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                     if pm.all():
                         pm = None
                 else:
-                    _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask), bbuf, int(verify_crc)), "scan failed")
-                    bc = bbuf.contents
+                    if use_ring_scanner:
+                        s_rc = int(f.lib.aura_scanner_next(sc_ptr, byref(out_bbuf), byref(out_bidx)))
+                        if s_rc < 0:
+                            _check(s_rc, "scan failed")
+                        if s_rc == 0:
+                            break
+                        bc = out_bbuf.contents
+                    else:
+                        assert bbuf is not None
+                        _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask), bbuf, int(verify_crc)), "scan failed")
+                        bc = bbuf.contents
                     pr, cr = int(bc.parent_rows), int(bc.child_rows)
                     for i in decode:
                         raw[i] = _extract_block_slot(f, bc, i, pr, cr)
@@ -4727,7 +4858,10 @@ def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, w
                 else:
                     yield out
         finally:
-            f.lib.aura_block_buf_destroy(bbuf)
+            if sc_ptr:
+                f.lib.aura_scanner_close(sc_ptr)
+            if bbuf is not None:
+                f.lib.aura_block_buf_destroy(bbuf)
     finally:
         f.close()
 

@@ -31,10 +31,10 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release
       - run: cargo run --release --example quickstart
-      - name: Tests without AVX2 (portable code path)
+      - name: Tests on the scalar code (AURA_ISA=scalar; tests/isa.rs compares every variant)
         if: matrix.cc == 'gcc'
         env:
-          AURA_NO_SIMD: "1"
+          AURA_ISA: scalar
         run: cargo test --release
 
   python:
@@ -53,19 +53,18 @@ jobs:
       # Run from outside the checkout so the installed package (with its compiled core) is what gets tested
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
-          cd "$RUNNER_TEMP" && python -m pytest -q tests
+          cd "$RUNNER_TEMP" && AURA_EXPECT_ISA=avx2 python -m pytest -q tests
+      - name: Instruction-set variants against each other (test_isa.py ran above; timing for the log)
+        if: matrix.python == '3.13'
+        run: python python/tests/isa_bench.py --rows 1000000 --rounds 3
 
   sanitizers:
-    name: C core under ASan + UBSan (${{ matrix.build }})
+    name: C core under ASan + UBSan (AURA_ISA=${{ matrix.isa }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - build: avx2
-            flags: "-mavx2 -mbmi2 -mpopcnt -mpclmul"
-          - build: portable
-            flags: ""
+        isa: [scalar, avx2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -75,10 +74,11 @@ jobs:
       - name: Build the core with sanitizers
         run: |
           gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-              -fno-omit-frame-pointer ${{ matrix.flags }} -Icsrc csrc/aura.c \
+              -fno-omit-frame-pointer --param=asan-use-after-return=0 -Icsrc csrc/aura.c \
               -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
       - name: Run the test suite against it
         env:
+          AURA_ISA: ${{ matrix.isa }}
           ASAN_OPTIONS: detect_leaks=0
           PYTHONMALLOC: malloc
         run: |
@@ -87,9 +87,10 @@ jobs:
           PYTHONPATH=python python -m pytest -q -x python/tests
 
   # ---------------------------------------------------------------- arm64: Apple Silicon and Linux arm64
-  # NEON kernels are always on for aarch64. The CRC32 and PMULL kernels are on at compile time for Apple
-  # targets; generic Linux aarch64 builds check the CPU at run time, and one Linux row enables them at compile
-  # time instead (-march=armv8.2-a+crypto).
+  # One build holds the scalar and NEON variants and picks NEON at run time (AURA_ISA=scalar forces the
+  # scalar code). The CRC32 and PMULL kernels are compiled as they are for Apple targets and from functions
+  # with target attributes elsewhere; either way they run when the CPU reports them. One Linux row enables
+  # them at compile time (-march=armv8.2-a+crypto).
 
   rust-arm64:
     name: Rust (${{ matrix.os }}, ${{ matrix.cc }}${{ matrix.cflags && ', +crc +crypto' || '' }})
@@ -127,9 +128,9 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release
       - run: cargo run --release --example quickstart
-      - name: Tests without NEON (portable code path)
+      - name: Tests on the scalar code (AURA_ISA=scalar)
         env:
-          AURA_NO_SIMD: "1"
+          AURA_ISA: scalar
         run: cargo test --release
 
   python-arm64:
@@ -162,45 +163,46 @@ jobs:
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
           cd "$RUNNER_TEMP" && python -m pytest -q tests
-      - name: SIMD kernels against the portable code (builds the core both ways from csrc/)
-        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_simd.py python/tests/test_simd_parity.py
-      - name: Decode benchmark, NEON against portable
-        run: PYTHONPATH=python python python/tests/simd_bench.py --rows 2000000 --rounds 5 --columns
+      - name: Instruction-set variants, NEON against scalar
+        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_isa.py
+      - name: Decode benchmark, NEON against scalar
+        run: PYTHONPATH=python python python/tests/isa_bench.py --rows 2000000 --rounds 5 --columns
 
   sanitizers-arm64:
-    name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }})
+    name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }}, AURA_ISA=${{ matrix.isa }})
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - build: neon
+          - build: default
             flags: ""
-          - build: neon+crc32+pmull
+            isa: neon
+          - build: crc32+pmull at compile time
             flags: "-march=armv8.2-a+crypto"
-          - build: portable
-            flags: "-DAURA_NO_SIMD"
+            isa: neon
+          - build: default
+            flags: ""
+            isa: scalar
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - run: pip install numpy pyarrow pytest
-      - name: Build the core with sanitizers (and a portable one to compare the SIMD kernels with)
+      - name: Build the core with sanitizers
         run: |
-          for v in "san:${{ matrix.flags }}" "san_portable:-DAURA_NO_SIMD"; do
-            gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-                -fno-omit-frame-pointer ${v#*:} -Icsrc csrc/aura.c -o "$RUNNER_TEMP/libaura_${v%%:*}.so" -lpthread -lm
-          done
+          gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+              -fno-omit-frame-pointer ${{ matrix.flags }} -Icsrc csrc/aura.c -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
       - name: Run the test suite against it
         env:
+          AURA_ISA: ${{ matrix.isa }}
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
           PYTHONMALLOC: malloc
         run: |
           export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
-          export AURA_SIMD_LIB="$AURA_LIB" AURA_PORTABLE_LIB="$RUNNER_TEMP/libaura_san_portable.so"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
           # --capture=sys: a sanitizer report (written to fd 2 just before the process exits) reaches the log
           PYTHONUNBUFFERED=1 PYTHONPATH=python python -m pytest -v -x --capture=sys --durations=25 python/tests

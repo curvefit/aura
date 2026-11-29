@@ -31,7 +31,10 @@ All arithmetic on these values wraps modulo 2^64 (two's complement), as in `wadd
 When the writer is given doubles for a scaled slot, it converts each one with `f64_to_ticks`:
 `ticks = llround(x * 10^scale)`, accepted only when `|x * 10^scale| <= 2^53`; NaN, infinity and larger
 values are refused (`AURA_ERR_OVERFLOW`) unless the row is null. The reader returns `ticks / 10^scale` as
-a correctly rounded division. Choosing a scale at which the values are exact is the caller's job
+a correctly rounded division (the reference reader divides, or, in its SIMD variants and for
+`|ticks| <= 2^51`, computes `q0 = ticks * RN(10^-scale)`, `r = ticks - q0 * 10^scale`,
+`q = q0 + r * RN(10^-scale)` with fused multiply-adds, which gives the same quotient bit for bit; see
+11.3). Choosing a scale at which the values are exact is the caller's job
 (`aura_f64_decimal_scale` and `aura_f64_first_inexact` exist for that).
 
 ### 1.2 Two axes and groups
@@ -1299,3 +1302,35 @@ Block (when decoded):
 
 The reference reader does not check that the two defined prefix flag bits agree with the header, the
 order and contiguity of blocks, or `parent_rows >= 1`. Other readers should not depend on any of them.
+
+---
+
+## 11. Reference reader outputs (not stored in the file)
+
+How `csrc/aura.c` hands decoded values to a caller. None of this changes the bytes of a file.
+
+### 11.1 Output buffers
+
+`aura_file_read_blocks` writes each requested slot into the caller's buffer (`AuraColOut`): `int64` values, or
+doubles for a scaled or raw-float slot when `out_is_f64` asks for them (`AURA_OUT_F64`, any of the low six
+bits), bytes `0` / `1` for `BOOL`, 16 bytes for `BYTES16`, `int32` dictionary ids for `STR`, and a null byte
+per row (`1` = null). With `AURA_OUT_BITMAP_VALS` a `BOOL` slot is written as an LSB-first bitmap (row `r` is
+bit `r & 7` of byte `r >> 3`, the Arrow layout), and with `AURA_OUT_BITMAP_NULLS` the nulls as an LSB-first
+validity bitmap (`1` = valid) whose unused bits in the last byte are `1`. A bitmap is written in whole bytes,
+so it is allowed only when every block of the range but the last holds a multiple of 8 rows on the slot's
+axis (`aura_file_blocks_aligned`); otherwise the read fails with `AURA_ERR_ARGS`, as does
+`aura_file_read_flat` with any bitmap flag.
+
+### 11.2 Block scanner
+
+`aura_scanner_open` decodes blocks `[b0, b1)` ahead of the caller on worker threads, into a ring of one
+block buffer per worker plus two; `aura_scanner_next` hands them out in block order (each valid until the
+next call), returns 0 after the last block, and after an error returns that error on every later call.
+
+### 11.3 Instruction sets
+
+One build of the reference implementation holds every instruction-set variant of its CPU family (x86-64:
+`scalar`, `avx2`, `avx512`; arm64: `scalar`, `neon`) and uses the best one the CPU has, or the one the
+`AURA_ISA` environment variable names; an unknown or unavailable name makes every file and writer open fail
+with `AURA_ERR_ISA`. The variant never changes a byte written or a value read: every variant produces exactly
+the output of the scalar C code (`python/tests/test_isa.py`, `tests/isa.rs`).

@@ -31,6 +31,9 @@ pub enum ErrorKind {
     /// A value cannot be stored in its column, for example a float that is not exact at the column's
     /// decimal scale (`AURA_ERR_OVERFLOW`).
     OutOfRange,
+    /// The `AURA_ISA` environment variable names an instruction set that this CPU or build does not have
+    /// (`AURA_ERR_ISA`).
+    InstructionSet,
     /// An error code this crate does not know.
     Other,
 }
@@ -46,6 +49,7 @@ impl ErrorKind {
             ffi::AURA_ERR_VERSION => ErrorKind::UnsupportedVersion,
             ffi::AURA_ERR_SCHEMA => ErrorKind::Schema,
             ffi::AURA_ERR_OVERFLOW => ErrorKind::OutOfRange,
+            ffi::AURA_ERR_ISA => ErrorKind::InstructionSet,
             _ => ErrorKind::Other,
         }
     }
@@ -60,6 +64,7 @@ impl ErrorKind {
             ErrorKind::UnsupportedVersion => ffi::AURA_ERR_VERSION,
             ErrorKind::Schema => ffi::AURA_ERR_SCHEMA,
             ErrorKind::OutOfRange => ffi::AURA_ERR_OVERFLOW,
+            ErrorKind::InstructionSet => ffi::AURA_ERR_ISA,
             ErrorKind::Other => -100,
         }
     }

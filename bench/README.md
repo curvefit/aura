@@ -140,12 +140,11 @@ messages were measured: one process per build and round, builds in alternating o
 rounds.
 
 ```bash
-gcc -O3 -std=c11 -fPIC -shared -mavx2 -mbmi2 -mpopcnt -mpclmul -Icsrc csrc/aura.c -o /tmp/new.so -lpthread -lm
+gcc -O3 -std=c11 -fPIC -shared -Icsrc csrc/aura.c -o /tmp/new.so -lpthread -lm
 .venv/bin/python -I bench/ab.py --lib base=/tmp/base.so --lib new=/tmp/new.so --dataset power --cpus 4 --rounds 7 --reps 2
 .venv/bin/python -I bench/ab.py --lib base=/tmp/base.so --lib new=/tmp/new.so --dataset l2 --book --cpus 4
 ```
 
-The `-m` flags select the x86-64 AVX2 kernels; on arm64 leave them out (NEON needs no flag). Add
-`-DAURA_NO_SIMD` for the portable code on either. `python/tests/simd_bench.py` times the SIMD build of the
-core against the portable one directly.
+No `-m` flags: the library picks its instruction set at run time (`AURA_ISA` forces one, for example
+`AURA_ISA=scalar`). `python/tests/isa_bench.py` times every variant against the scalar code directly.
 

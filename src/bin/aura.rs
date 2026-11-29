@@ -381,7 +381,7 @@ fn bench(path: &Path, threads: usize) -> CliResult {
     let mut best_scan = f64::MAX;
     for _ in 0..reps {
         let t0 = Instant::now();
-        let mut sc = aura::scan(path)?.verify_crc(false);
+        let mut sc = aura::scan(path)?.verify_crc(false).threads(threads);
         let mut rows = 0usize;
         while let Some(blk) = sc.next_block()? {
             rows += blk.parent_rows();
@@ -390,11 +390,11 @@ fn bench(path: &Path, threads: usize) -> CliResult {
         best_scan = best_scan.min(t0.elapsed().as_secs_f64());
     }
 
+    let plural = if threads == 1 { "" } else { "s" };
     print_out(&format!(
-        "Full read ({threads} thread{}): {:.2} ns/row ({:.1}M rows/s)\n\
-         Block scan (1 thread): {:.2} ns/row ({:.1}M rows/s)\n\
+        "Full read ({threads} thread{plural}): {:.2} ns/row ({:.1}M rows/s)\n\
+         Block scan ({threads} thread{plural}): {:.2} ns/row ({:.1}M rows/s)\n\
          Best of {reps} runs over {} parent rows (SIMD kernels: {})",
-        if threads == 1 { "" } else { "s" },
         best_mat * 1e9 / pr as f64,
         (pr as f64 / 1e6) / best_mat,
         best_scan * 1e9 / pr as f64,

@@ -91,6 +91,10 @@ AURA_PROFILE_FAST = 0
 AURA_PROFILE_DEFAULT = 1
 AURA_PROFILE_SMALL = 2
 
+AURA_OUT_F64 = 0x01
+AURA_OUT_BITMAP_VALS = 0x40
+AURA_OUT_BITMAP_NULLS = 0x80
+
 
 class AuraSlotC(Structure):
     _fields_ = [
@@ -213,15 +217,11 @@ def _cache_dir() -> Path:
     return d
 
 
-_X86_SIMD_FLAGS = ["-mavx2", "-mbmi2", "-mpopcnt", "-mpclmul"]
-
-
-def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
+def _build_from_source(csrc: Path) -> Path:
     """Compile csrc/aura.c for this machine into the cache (once per source, CPU and flags) and return its path.
 
-    simd=None follows AURA_NO_SIMD (set and not "0": portable code); True/False forces the SIMD kernels (AVX2 on
-    x86-64, NEON on arm64/aarch64) on or off. CC and CFLAGS are honoured (on Linux aarch64, for example,
-    CFLAGS=-march=armv8.2-a+crypto uses the CRC32 and PMULL kernels without asking the CPU first)."""
+    No instruction-set flags: the library holds every variant of its CPU family and picks one when it is
+    loaded (AURA_ISA forces one). CC and CFLAGS are honoured."""
     arch = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
     if arch not in ("x86_64", "aarch64"):
@@ -229,10 +229,7 @@ def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
             f"aura: unsupported CPU architecture {arch!r}; the codec core is built and tested only on x86-64 and "
             "arm64/aarch64"
         )
-    if simd is None:
-        simd = os.environ.get("AURA_NO_SIMD", "") in ("", "0")
-    flags = (_X86_SIMD_FLAGS if arch == "x86_64" else []) if simd else ["-DAURA_NO_SIMD"]
-    flags = shlex.split(os.environ.get("CFLAGS", "")) + flags
+    flags = shlex.split(os.environ.get("CFLAGS", ""))
     cc = os.environ.get("CC", "cc")
     h_bytes = (csrc / "aura.h").read_bytes()
     c_bytes = (csrc / "aura.c").read_bytes()
@@ -366,6 +363,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_select_blocks_by.restype = c_int
     lib.aura_file_block_time_range.argtypes = [c_void_p, c_int, c_int64, POINTER(c_int64), POINTER(c_int64)]
     lib.aura_file_block_time_range.restype = c_int
+    lib.aura_file_blocks_aligned.argtypes = [c_void_p, c_int64, c_int64]
+    lib.aura_file_blocks_aligned.restype = c_int
 
     lib.aura_file_read_blocks.argtypes = [
         c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
@@ -408,6 +407,14 @@ def load_lib() -> ctypes.CDLL:
         c_void_p, c_int64, POINTER(AuraMaskC), POINTER(AuraBlockBufC), c_int,
     ]
     lib.aura_file_scan_block.restype = c_int
+    lib.aura_scanner_open.argtypes = [
+        POINTER(c_void_p), c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(AuraMaskC), c_int32, c_int,
+    ]
+    lib.aura_scanner_open.restype = c_int
+    lib.aura_scanner_next.argtypes = [c_void_p, POINTER(POINTER(AuraBlockBufC)), POINTER(c_int64)]
+    lib.aura_scanner_next.restype = c_int
+    lib.aura_scanner_close.argtypes = [c_void_p]
+    lib.aura_scanner_close.restype = None
 
     lib.aura_f64_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
     lib.aura_f64_decimal_scale.restype = c_uint8

@@ -76,6 +76,7 @@ pub const AURA_ERR_CRC: c_int = -5;
 pub const AURA_ERR_VERSION: c_int = -6;
 pub const AURA_ERR_SCHEMA: c_int = -7;
 pub const AURA_ERR_OVERFLOW: c_int = -8;
+pub const AURA_ERR_ISA: c_int = -9;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -183,6 +184,7 @@ impl AuraMask {
 
 pub enum AuraWriter {}
 pub enum AuraFile {}
+pub enum AuraScanner {}
 
 extern "C" {
     pub fn aura_schema_init(s: *mut AuraSchema);
@@ -364,6 +366,22 @@ extern "C" {
         buf: *mut AuraBlockBuf,
         verify_crc: c_int,
     ) -> c_int;
+    pub fn aura_scanner_open(
+        out: *mut *mut AuraScanner,
+        f: *const AuraFile,
+        b0: i64,
+        b1: i64,
+        want_mask: *const AuraMask,
+        float_mask: *const AuraMask,
+        nthreads: i32,
+        verify_crc: c_int,
+    ) -> c_int;
+    pub fn aura_scanner_next(
+        sc: *mut AuraScanner,
+        out_buf: *mut *const AuraBlockBuf,
+        out_block_idx: *mut i64,
+    ) -> c_int;
+    pub fn aura_scanner_close(sc: *mut AuraScanner);
 
     pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
     pub fn aura_f32_decimal_scale(x: *const f32, nulls: *const u8, n: i64) -> u8;
@@ -387,4 +405,5 @@ extern "C" {
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;
     pub fn aura_simd() -> *const c_char;
+    pub fn aura_isa_list() -> *const c_char;
 }

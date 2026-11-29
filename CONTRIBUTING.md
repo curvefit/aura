@@ -41,21 +41,30 @@ point `AURA_LIB` at it:
 
 ```bash
 gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -mavx2 -mbmi2 -mpopcnt -mpclmul -Icsrc csrc/aura.c -o /tmp/libaura_san.so -lpthread -lm
-AURA_LIB=/tmp/libaura_san.so LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
-    ASAN_OPTIONS=detect_leaks=0 PYTHONMALLOC=malloc python -m pytest python/tests
+    --param=asan-use-after-return=0 -Icsrc csrc/aura.c -o /tmp/libaura_san.so -lpthread -lm
+for isa in scalar avx2; do  # every variant the CPU has: scalar, avx2, avx512 (x86-64); scalar, neon (arm64)
+    AURA_ISA=$isa AURA_LIB=/tmp/libaura_san.so LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
+        ASAN_OPTIONS=detect_leaks=0 PYTHONMALLOC=malloc python -m pytest python/tests
+done
 ```
 
-The `-m` flags are for x86-64 (the AVX2 kernels). On arm64/aarch64 leave them out: NEON needs no flag. Add
-`-DAURA_NO_SIMD` (and no `-m` flags) for the portable C code on any CPU.
+`--param=asan-use-after-return=0` keeps ASan's fake stack (32-byte aligned frames) away from the AVX-512
+kernels' 64-byte stack slots.
 
-### SIMD kernels
+### Instruction sets
 
-The core has AVX2 kernels for x86-64 and NEON kernels for arm64/aarch64 next to the portable C code. A
-kernel must give exactly the result of the portable code, for any input, including damaged files.
-`python/tests/test_simd.py` builds the core with and without its SIMD kernels, writes and reads the same
-tables through both, and compares the bytes; CI runs it on x86-64, Linux arm64 and macOS arm64. To build
-without SIMD: `AURA_NO_SIMD=1` for `cargo` and `pip install`, `-DAURA_NO_SIMD` for a compiler command.
+One build of the core holds every instruction-set variant of its CPU family: scalar, AVX2 and AVX-512 on
+x86-64, scalar and NEON (with the CRC32 and PMULL instructions where the CPU has them) on arm64/aarch64. The
+kernels of a variant carry target attributes, so no `-m` flag is needed; a plain `cc -std=c11 -O2 csrc/aura.c`
+gives a library that picks the best variant the CPU has when it is first used. `AURA_ISA=scalar|avx2|avx512|neon`
+forces one (an unknown or unavailable name makes every open fail with `AURA_ERR_ISA`); `aura_simd()` and
+`aura bench` name the variant in use.
+
+A kernel must give exactly the result of the scalar code, for any input, including damaged files.
+`python/tests/test_isa.py` (and `tests/isa.rs` for the Rust binding) writes the same tables under every
+variant the machine runs, requires byte-identical files, and reads every file under every variant;
+`python/tests/isa_bench.py` times the variants against each other. CI runs them on x86-64, Linux arm64 and
+macOS arm64.
 
 ## Changes
 

@@ -526,3 +526,108 @@ def test_where_on_books_and_bad_arguments() -> None:
     with pytest.raises(ValueError, match="depth="):
         aura.read(book, depth=1, where={"sym": "BTC"})
 
+
+@pytest.mark.parametrize("block_size", [64, 17, 2048])
+@pytest.mark.parametrize("tail", [0, 1, 5, 7])
+def test_arrow_packed_boolean_and_validity_bitmaps_aligned_and_unaligned(block_size: int, tail: int) -> None:
+    """Direct 1-bit Arrow boolean and validity bitmap emission matches PyArrow across 8-row aligned
+    blocks, unaligned block sizes, zero-null / partial-null / all-null columns, and partial tail bytes."""
+    n = 320 + tail
+    rng = np.random.default_rng(100 + block_size + tail)
+    b_flip = pa.array([bool((i // 5) & 1) for i in range(n)], type=pa.bool_())
+    b_null = pa.array([None if i % 11 == 3 else bool(rng.integers(0, 2)) for i in range(n)], type=pa.bool_())
+    b_const_t = pa.array([True] * n, type=pa.bool_())
+    b_const_f = pa.array([False] * n, type=pa.bool_())
+    f64_no_null = pa.array(rng.integers(-50_000, 50_000, n) / 100.0, type=pa.float64())
+    f64_some_null = pa.array([None if i % 13 == 4 else (i * 0.25) for i in range(n)], type=pa.float64())
+    f16_some_null = pa.array([None if i % 9 == 2 else np.float16(1.5) for i in range(n)], type=pa.float16())
+    i64_all_null = pa.array([None] * n, type=pa.int64())
+    s_null = pa.array([None if i % 7 == 1 else f"sym_{i % 5}" for i in range(n)], type=pa.string())
+    d_null = pa.array([None if i % 7 == 2 else f" venue_{i % 4}" for i in range(n)], type=pa.string()).dictionary_encode()
+    tbl = pa.table({
+        "ts": pa.array(np.arange(n, dtype=np.int64)),
+        "b_flip": b_flip,
+        "b_null": b_null,
+        "b_const_t": b_const_t,
+        "b_const_f": b_const_f,
+        "f64_ok": f64_no_null,
+        "f64_nl": f64_some_null,
+        "f16_nl": f16_some_null,
+        "i64_all_nl": i64_all_null,
+        "s_nl": s_null,
+        "d_nl": d_null,
+    })
+    raw = aura.write_bytes(tbl, block_size=block_size)
+    got = aura.read(raw, as_arrow=True, threads=4)
+    assert_tables_identical(got, tbl)
+    assert got["f64_ok"].null_count == 0
+    assert got["b_null"].null_count == b_null.null_count
+    assert got["i64_all_nl"].null_count == n
+
+
+def test_bitmap_output_needs_blocks_of_whole_bytes() -> None:
+    """The core writes bitmaps in whole bytes: a block of 17 rows followed by another would share a byte, so
+    bitmap output on such a range is refused (AURA_ERR_ARGS) instead of writing past the caller's buffer."""
+    import ctypes
+    from ctypes import POINTER, byref, c_uint8
+
+    import capi
+    from aura import _core as C
+
+    n = 100
+    S = capi.schema([dict(name="flag", kind=C.AURA_KIND_BOOL)], block_target=17)
+    rc, data, _ = capi.write(S, [(n, 0, None, [(np.arange(n) % 3 == 0, None, False)])])
+    assert rc == 0
+    f = capi.File(data)
+    try:
+        nb = capi.L.aura_file_num_blocks(f.f)
+        capi.L.aura_file_blocks_aligned.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
+        assert capi.L.aura_file_blocks_aligned(f.f, 0, nb) & 1 == 0
+        assert capi.L.aura_file_blocks_aligned(f.f, nb - 1, nb) & 1 == 1  # one block: only the last
+        bits = np.zeros((n + 7) // 8 + 64, np.uint8)
+        outs = (C.AuraColOutC * 255)()
+        outs[0].data = bits.ctypes.data
+        outs[0].out_is_f64 = C.AURA_OUT_BITMAP_VALS
+        mask = C.AuraMaskC()
+        mask.w[0] = 1
+        assert capi.L.aura_file_read_blocks(f.f, 0, nb, byref(mask), outs, None, 1, 1) == -1  # AURA_ERR_ARGS
+        assert not bits[(n + 7) // 8:].any()
+        last_rows = n - 17 * (nb - 1)
+        assert capi.L.aura_file_read_blocks(f.f, nb - 1, nb, byref(mask), outs, None, 1, 1) == 0
+        got = np.unpackbits(bits[: (last_rows + 7) // 8], bitorder="little")[:last_rows].astype(bool)
+        assert np.array_equal(got, (np.arange(n) % 3 == 0)[n - last_rows:])
+    finally:
+        f.close()
+
+
+def test_multithreaded_scan_prefetch_early_close_and_errors() -> None:
+    """Multi-core ring scanner (aura.scan(..., threads=N)) matches 1-thread scan and aura.read, cleans up
+    background workers on early generator close, and surfaces block CRC errors in order."""
+    n = 25_000
+    rng = np.random.default_rng(77)
+    tbl = pa.table({
+        "ts": np.arange(n, dtype=np.int64),
+        "px": rng.integers(90_000, 110_000, n) / 100.0,
+        "qty": rng.integers(1, 5000, n) / 1000.0,
+        "sym": [f"S{i % 6}" for i in range(n)],
+        "flag": (rng.integers(0, 2, n) != 0),
+    })
+    raw = aura.write_bytes(tbl, block_size=1024)  # ~25 blocks > SCAN_RING_CAP (8)
+
+    for th in (0, 1, 2, 4, 8):
+        batches = list(aura.scan(raw, as_arrow=True, threads=th))
+        assert_tables_identical(pa.Table.from_batches(batches), tbl)
+        np_blocks = list(aura.scan(raw, columns=["ts", "px", "sym"], threads=th))
+        assert sum(len(b["ts"]) for b in np_blocks) == n
+        assert np.concatenate([b["px"] for b in np_blocks]).tolist() == tbl["px"].to_pylist()
+
+    # Early generator break/close while worker threads hold prefetched blocks
+    gen = aura.scan(raw, threads=4)
+    first = next(gen)
+    assert len(first["ts"]) == 1024
+    gen.close()
+
+    with pytest.raises(ValueError, match="threads"):
+        aura.scan(raw, threads=-1)
+    with pytest.raises(ValueError, match="threads"):
+        aura.scan(raw, threads=True)  # type: ignore[arg-type]

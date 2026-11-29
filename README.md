@@ -384,17 +384,18 @@ independent reader.
 
 ## Platform support
 
-| Platform | SIMD kernels | Python package, Rust crate and CLI | Tested in CI |
+| Platform | SIMD kernels (chosen at run time) | Python package, Rust crate and CLI | Tested in CI |
 | :--- | :--- | :--- | :--- |
-| Linux x86-64 | AVX2, BMI2, PCLMUL (most Intel and AMD CPUs from 2015 on) | yes | gcc and clang, Python 3.10 and 3.13, ASan + UBSan |
+| Linux x86-64 | AVX2 (with BMI2, PCLMUL, FMA), AVX-512; scalar code on older CPUs | yes | gcc and clang, Python 3.10 and 3.13, ASan + UBSan |
 | Linux arm64 (aarch64) | NEON; CRC32 and PMULL when the CPU has them (checked at run time) | yes | gcc and clang, Python 3.10 and 3.13, ASan + UBSan, wheels |
 | macOS arm64 (Apple Silicon) | NEON, CRC32, PMULL | yes | macOS 15 and 26, Python 3.10 and 3.13, wheels |
 
-- **Same bytes everywhere.** Every build writes and reads the same bytes, so an `.aura` file can move
-  between machines. CI checks that the SIMD kernels give exactly the results of the portable C code
-  (`python/tests/test_simd.py`).
-- **Portable build.** Set `AURA_NO_SIMD=1` when building (`pip install`, `cargo build`) for the portable
-  code, for example on an x86-64 CPU without AVX2. `aura bench` prints which kernels a build uses.
+- **Same bytes everywhere.** Every build and every instruction set writes and reads the same bytes, so an
+  `.aura` file can move between machines. CI checks that every SIMD variant gives exactly the results of the
+  scalar code (`python/tests/test_isa.py`).
+- **One build for every CPU.** A build holds the scalar code and the SIMD variants of its CPU family and uses
+  the best one the CPU has; `AURA_ISA=scalar` (or `avx2`, `avx512`, `neon`) forces one. `aura bench` prints
+  which variant is in use.
 - **Not covered.** macOS on Intel builds the x86-64 kernels but is not tested in CI. Other CPUs and
   Windows are not supported.
 - **Versions.** Python 3.10 or newer, Rust 1.78 or newer. The arm64 wheels are built in CI but not

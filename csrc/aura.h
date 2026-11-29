@@ -110,7 +110,8 @@ enum {
     AURA_ERR_CRC       = -5,
     AURA_ERR_VERSION   = -6,
     AURA_ERR_SCHEMA    = -7,
-    AURA_ERR_OVERFLOW  = -8
+    AURA_ERR_OVERFLOW  = -8,
+    AURA_ERR_ISA       = -9  /* AURA_ISA names an instruction set this CPU or build does not have */
 };
 
 typedef struct {
@@ -175,14 +176,29 @@ typedef struct {
     const int64_t *hi;
 } AuraColIn;
 
+/* Flags for AuraColOut.out_is_f64 (aura_file_read_blocks):
+   - 0: native values (int64_t[N] for INT64 and as ticks for scaled FLOAT64, uint8_t[N] for BOOL)
+   - AURA_OUT_F64 (0x01; any of the low six bits): double[N] for INT64 / FLOAT64
+   - AURA_OUT_BITMAP_VALS (0x40): BOOL slot as an LSB-first 1-bit bitmap (ceil(N/8) bytes, Arrow layout)
+   - AURA_OUT_BITMAP_NULLS (0x80): nulls as an LSB-first validity bitmap (1 = valid, 0 = null; the unused bits
+     of the last byte are 1)
+   Bitmaps need every block of the range but the last to hold a multiple of 8 rows on the slot's axis
+   (aura_file_blocks_aligned), else the read fails with AURA_ERR_ARGS; aura_file_read_flat refuses them. */
+enum {
+    AURA_OUT_F64          = 0x01,
+    AURA_OUT_BITMAP_VALS  = 0x40,
+    AURA_OUT_BITMAP_NULLS = 0x80
+};
+
 /* Output column slice for reading:
    - data points to caller buffer:
-       * int64_t[N] for INT64 (unless out_is_f64 != 0, then double[N])
-       * double[N] for FLOAT64 (unless out_is_f64 == 0 and raw ticks requested, then int64_t[N])
-       * uint8_t[N] for BOOL
+       * int64_t[N] for INT64 (unless (out_is_f64 & 0x3F) != 0, then double[N])
+       * double[N] for FLOAT64 (unless (out_is_f64 & 0x3F) == 0 and raw ticks requested, then int64_t[N])
+       * uint8_t[N] for BOOL (or ceil(N/8) bytes LSB-first bitmap when AURA_OUT_BITMAP_VALS is set)
        * uint8_t[16 * N] for BYTES16
        * int32_t[N] dict IDs for STR
-   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid)
+   - nulls: optional uint8_t[N] (1 = NULL, 0 = valid), or ceil(N/8) bytes Arrow validity bitmap (1 = valid, 0 = NULL)
+            when AURA_OUT_BITMAP_NULLS is set
    - hi: INT64 slot with AURA_SF_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
      every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
      a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted. */
@@ -198,8 +214,9 @@ typedef struct {
     uint64_t w[AURA_MASK_WORDS];
 } AuraMask;
 
-typedef struct AuraWriter AuraWriter;
-typedef struct AuraFile   AuraFile;
+typedef struct AuraWriter  AuraWriter;
+typedef struct AuraFile    AuraFile;
+typedef struct AuraScanner AuraScanner;
 
 /* Reusable L2-resident block buffer for zero-allocation aura_scan_block() */
 typedef struct AuraBlockBuf {
@@ -382,6 +399,10 @@ int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int6
 int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
                                int64_t *out_min, int64_t *out_max);
 
+/* Bit 0 (parent axis) / bit 1 (child axis) set when every block of [b0, b1) but the last has a row count
+   divisible by 8 on that axis: then bitmap output (AURA_OUT_BITMAP_*) is allowed, also on many threads. */
+int aura_file_blocks_aligned(const AuraFile *f, int64_t b0, int64_t b1);
+
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
                           const AuraMask *want_mask, AuraColOut *out_cols,
@@ -433,18 +454,33 @@ int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMas
                         const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
                         uint8_t **const *out_absent, int32_t nthreads, int verify_crc);
 
-/* Zero-allocation L2-resident block scan */
+/* Zero-allocation L2-resident block scan & multi-core prefetching ring scanner */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);
 void          aura_block_buf_destroy(AuraBlockBuf *b);
 int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *want_mask,
                                    AuraBlockBuf *buf, int verify_crc);
 
-/* Utility: CRC32 (zlib-compatible, PCLMUL accelerated) & error string */
+/* Prefetching scan of blocks [b0, b1): nthreads worker threads (0: one per CPU, 1: decode on the caller's
+   thread at each next) decode the blocks ahead into a ring of nthreads + 2 block buffers (float_mask as for
+   aura_block_buf_create). aura_scanner_next returns 1 with the next block in order (valid until the next call
+   or close), 0 after the last one, or an error code; after an error every later call returns it. */
+int  aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t b1,
+                       const AuraMask *want_mask, const AuraMask *float_mask,
+                       int32_t nthreads, int verify_crc);
+int  aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx);
+void aura_scanner_close(AuraScanner *sc);
+
+/* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
 uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);
 const char *aura_strerror(int err);
-/* The SIMD kernels this build of the core uses on this CPU: "avx2", "neon", "neon+crc32+pmull", ... or "none"
-   for the portable code. Every build reads and writes the same bytes. */
+/* Instruction sets. One build holds every variant of its CPU family and uses the best the CPU has, or the one the
+   AURA_ISA environment variable names (scalar, avx2, avx512 on x86-64; scalar, neon on arm64), chosen at the
+   first call into the library. Every variant writes and reads the same bytes. An AURA_ISA value that is unknown
+   or not available makes every file and writer open fail with AURA_ERR_ISA.
+   aura_simd: the variant in use ("scalar", "avx2", "avx512", "neon", "neon+crc32+pmull", ...), or
+   "invalid AURA_ISA". aura_isa_list: the variants this CPU and build can run, comma separated. */
 const char *aura_simd(void);
+const char *aura_isa_list(void);
 
 #ifdef __cplusplus
 }
