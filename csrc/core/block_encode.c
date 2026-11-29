@@ -580,7 +580,7 @@ static int encode_block(const AuraSchema *s, BookHT *bht,
 
         if (op == AURA_OP_RAW) {
             if (!in_nulls) {
-                memcpy(res_buf, xv, sizeof(int64_t) * (size_t)n);
+                if (n > 0) memcpy(res_buf, xv, sizeof(int64_t) * (size_t)n); /* xv is NULL in a block without rows */
             } else {
                 for (int64_t k = 0; k < n; k++) {
                     if (in_nulls[k]) { spc_buf[k] = 1; res_buf[k] = 0; has_null = 1; }
