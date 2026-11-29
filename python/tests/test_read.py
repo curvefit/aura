@@ -356,8 +356,12 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
         with pytest.raises(aura.AuraError, match=name):
             aura.read(data, verify_crc=False)
     old = bytearray(good)
-    old[4] = 1
-    with pytest.raises(aura.AuraError, match="version 1.*reads version 2"):
+    for v in (1, 2):
+        old[4] = v
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 3.*re-encode"):
+            aura.read(bytes(old))
+    old[4] = 4
+    with pytest.raises(aura.AuraError, match="version 4.*reads version 3.*newer release"):
         aura.read(bytes(old))
 
 

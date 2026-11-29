@@ -4,6 +4,12 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ## Unreleased
 
+### Format
+
+- Format version 3. It is version 2 plus the two opt-in ladder modes for order-book prices (prefix flags
+  `0x04` and `0x08`). Files of versions 1 and 2 are refused with an error that says to write the data again
+  from its source.
+
 ### Fixes
 
 Reported by @lainlarp in #13 to #28.

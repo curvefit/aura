@@ -139,7 +139,7 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 2  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 3  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -2653,8 +2653,9 @@ def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
     if rc == -6:  # AURA_ERR_VERSION
         v = head[4] if len(head) > 4 else None
         if v is not None and v != AURA_VERSION:
-            hint = (" Version 1 files (written before November 2026) cannot be read by this release; write the "
-                    "data again from its source." if v == 1 else " Read it with the release that wrote it.")
+            hint = (" Files of an older format version cannot be read by this release: write the data again "
+                    "from its source (re-encode)." if v < AURA_VERSION else
+                    " It was written by a newer release of Aura: read it with that release or a later one.")
             return f"cannot read {what}: it is Aura format version {v}, this release reads version {AURA_VERSION}.{hint}"
         return (f"cannot read {what}: it uses a format feature this release does not know (prefix flags "
                 f"{head[5]:#04x}); it was written by a newer release of Aura, read it with that release or a later one")

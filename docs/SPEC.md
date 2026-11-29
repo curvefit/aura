@@ -1,7 +1,7 @@
-# Aura File Format Specification (format version 2)
+# Aura File Format Specification (format version 3)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/aura.c` (`AURA_VERSION 2` in `csrc/aura.h`). It is meant to be precise enough to write an
+in `csrc/aura.c` (`AURA_VERSION 3` in `csrc/aura.h`). It is meant to be precise enough to write an
 independent reader. Names in `code` are the constant and function names used in `csrc/aura.c`, so each
 statement can be checked against the source.
 
@@ -150,7 +150,7 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `2` (`AURA_VERSION`) |
+| 4 | version | `u8` | `3` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. `0x04` (`AURA_F_LADDER_LEAD`): at least one block codes the book's prices without the book (ladder mode 2, 7.5), and only with this flag may a block do so; only in a schema with a ladder mode byte (4.2). `0x08` (`AURA_F_LADDER_PREV`): likewise for ladder mode 3 (7.5): at least one block uses it, and only with this flag may a block do so; the same condition. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_slots` | `u16` | `1 ..= 255` |
 | 8 | `header_len` | `u32` | Length of the header that follows |
@@ -296,7 +296,7 @@ before it.
 A file with one `INT64` slot `v` (`STEP`, no metadata, no time slot) and the rows 5, 6, 7 is 82 bytes:
 
 ```text
-00  41 55 52 41 02 00 01 00 13 00 00 00 96 5f 88 2f   "AURA", version 2, flags 0, 1 slot, header_len 19, header CRC
+00  41 55 52 41 03 00 01 00 13 00 00 00 d7 44 04 41   "AURA", version 3, flags 0, 1 slot, header_len 19, header CRC
 10  80 80 04                                          block_target = 65536
 13  00 ff 00 00                                       0 groups, ts_slot none, key_mode 0, 0 metadata entries
 17  01 76 00 00 00 00 01 ff ff 00 ff ff               slot "v": INT64, axis 0, scale 0, flags 0, STEP, refs none
@@ -1281,8 +1281,9 @@ A file with two groups and no `aura:book` key is read as a nested (message plus 
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 2. A reader refuses any other value with `AURA_ERR_VERSION`; in particular version 1
-files are not readable by this implementation. The reader accepts exactly one version, and refuses a
+The version byte is 3. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 and 2
+are not readable by this implementation and must be written again from their source (re-encoded). Version 3
+is version 2 plus the ladder modes 2 and 3 with their prefix flags (`0x04`, `0x08`; 3.1, 7.5). The reader accepts exactly one version, and refuses a
 prefix flags byte with a bit other than `0x01` and `0x02` set (`AURA_ERR_VERSION`).
 
 A reader must reject (`AURA_ERR_CORRUPT` unless stated) a file that breaks any of the following. The
@@ -1290,7 +1291,7 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 2 (`AURA_ERR_VERSION`); no prefix flag beyond the four of
+- file length at least 48; magic `"AURA"`; version 3 (`AURA_ERR_VERSION`); no prefix flag beyond the four of
   3.1 (`AURA_ERR_VERSION`); `AURA_F_LADDER_LEAD` and `AURA_F_LADDER_PREV` only with a `LADDER` slot, a
   `STATE` slot, `num_groups > 0` and `key_mode == GROUP_PRICE`; `1 <= num_slots <= 255`;
   `16 + header_len + 32 <= file_len`;

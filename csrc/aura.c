@@ -272,7 +272,7 @@ const char *aura_strerror(int err) {
         case AURA_ERR_IO:       return "I/O error";
         case AURA_ERR_CORRUPT:  return "corrupt aura data";
         case AURA_ERR_CRC:      return "CRC32 checksum mismatch";
-        case AURA_ERR_VERSION:  return "unsupported aura version";
+        case AURA_ERR_VERSION:  return "unsupported Aura format version or feature: a file of another format version must be written again from its source (re-encoded) with this release";
         case AURA_ERR_SCHEMA:   return "invalid aura schema";
         case AURA_ERR_OVERFLOW: return "value out of range for the column";
         case AURA_ERR_ISA:      return "AURA_ISA names an instruction set that this CPU or build does not have "

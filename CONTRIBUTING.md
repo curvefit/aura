@@ -69,8 +69,8 @@ macOS arm64.
 ## Changes
 
 - A change to what the writer puts in a file, or to what the reader accepts, is a format change. Update
-  `docs/SPEC.md` in the same commit and, if old readers could misread the new files, raise
-  `AURA_VERSION`.
+  `docs/SPEC.md` in the same commit and raise `AURA_VERSION`; files of
+  older versions are refused with an error that says to re-encode (no compatibility paths before 1.0).
 - Every fix needs a test that fails without it. Round-trip tests compare values bit for bit, and types,
   nulls and column order as well.
 - The reader must never trust a file. Lengths, counts and offsets read from disk are checked before they

@@ -1,5 +1,5 @@
 //! Hostile file headers with valid CRCs (finding 8 of the Rust report): every read path must return
-//! `Ok` or `Err`, never panic or crash. The report's files predate the current format (version 2, 32-byte
+//! `Ok` or `Err`, never panic or crash. The report's files predate the current format (32-byte
 //! trailer), so equivalent inputs are made here by mutating freshly written files and recomputing the
 //! header CRC.
 

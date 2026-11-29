@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          2
+#define AURA_VERSION          3
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 #define AURA_MAX_SLOTS      255  /* slot indices 0..254; 0xFF means "no slot" */
