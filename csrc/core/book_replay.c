@@ -524,6 +524,7 @@ static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_
     const __m256i last16 = _mm256_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
                                             14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
     const __m256i seven = _mm256_set1_epi32(7), one32 = _mm256_set1_epi32(1);
+    const __m256i vnb32 = _mm256_set1_epi32((int)nb); /* no bid (0xFFFF in the lanes) is written as nb */
     /* the best of each side as 16-bit lanes; an empty bid side is 0xFFFF (above every index: nt < 65536) */
 #define RA_VBEST(b0_, b1_)                                                                                          \
     _mm256_blend_epi32(_mm256_set1_epi16((short)(b1_)), _mm256_set1_epi16((short)((b0_) < nb ? (b0_) : 0xFFFF)), 0x0F)
@@ -560,7 +561,7 @@ static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_
         if (out) {
             _mm256_storeu_si256((__m256i *)(oq0 + o), vq0);
             _mm256_storeu_si256((__m256i *)(oq1 + o), vq1);
-            _mm256_storeu_si256((__m256i *)(ob + o), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)));
+            _mm256_storeu_si256((__m256i *)(ob + o), _mm256_min_epu32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)), vnb32));
             _mm256_storeu_si256((__m256i *)(oa + o), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(bv, 1)));
         }
         if (__builtin_expect(f == 8, 1)) {
@@ -607,8 +608,6 @@ static void rarr_rows(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *o
     if (A->iw == 16 && A->vw == 32 && A->nt < 65536) {
         if (ob) rarr_rows_avx2(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, 1);
         else rarr_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, 0);
-        if (ob) /* the vector path writes 0xFFFF for no bid: the documented value is nb */
-            for (int64_t k = 0; k < i1 - i0; k++) ob[k] = ob[k] < (uint32_t)A->nb ? ob[k] : (uint32_t)A->nb;
         return;
     }
 #endif
