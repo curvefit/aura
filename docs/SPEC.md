@@ -31,7 +31,10 @@ All arithmetic on these values wraps modulo 2^64 (two's complement), as in `wadd
 When the writer is given doubles for a scaled slot, it converts each one with `f64_to_ticks`:
 `ticks = llround(x * 10^scale)`, accepted only when `|x * 10^scale| <= 2^53`; NaN, infinity and larger
 values are refused (`AURA_ERR_OVERFLOW`) unless the row is null. The reader returns `ticks / 10^scale` as
-a correctly rounded division. Choosing a scale at which the values are exact is the caller's job
+a correctly rounded division (the reference reader divides, or, in its SIMD variants and for
+`|ticks| <= 2^51`, computes `q0 = ticks * RN(10^-scale)`, `r = ticks - q0 * 10^scale`,
+`q = q0 + r * RN(10^-scale)` with fused multiply-adds, which gives the same quotient bit for bit; see
+11.3). Choosing a scale at which the values are exact is the caller's job
 (`aura_f64_decimal_scale` and `aura_f64_first_inexact` exist for that).
 
 ### 1.2 Two axes and groups
@@ -1323,3 +1326,11 @@ axis (`aura_file_blocks_aligned`); otherwise the read fails with `AURA_ERR_ARGS`
 `aura_scanner_open` decodes blocks `[b0, b1)` ahead of the caller on worker threads, into a ring of one
 block buffer per worker plus two; `aura_scanner_next` hands them out in block order (each valid until the
 next call), returns 0 after the last block, and after an error returns that error on every later call.
+
+### 11.3 Instruction sets
+
+One build of the reference implementation holds every instruction-set variant of its CPU family (x86-64:
+`scalar`, `avx2`, `avx512`; arm64: `scalar`, `neon`) and uses the best one the CPU has, or the one the
+`AURA_ISA` environment variable names; an unknown or unavailable name makes every file and writer open fail
+with `AURA_ERR_ISA`. The variant never changes a byte written or a value read: every variant produces exactly
+the output of the scalar C code (`python/tests/test_isa.py`, `tests/isa.rs`).

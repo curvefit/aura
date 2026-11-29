@@ -24,53 +24,53 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* SIMD kernels are chosen at compile time. On x86-64, -mavx2 (with -mbmi2 -mpopcnt -mpclmul) selects the AVX2
-   kernels. On little-endian AArch64, NEON is part of the base architecture and always used; the CRC32 and
-   PMULL instructions are optional extensions, used when the compiler targets them (__ARM_FEATURE_CRC32,
-   __ARM_FEATURE_AES, both on by default for Apple Silicon) or, on Linux, when the CPU reports them. Defining
-   AURA_NO_SIMD (the build scripts then also leave out the x86 -m flags) builds the portable C code only; every
-   SIMD kernel must give exactly its result. */
-#if defined(__x86_64__) || defined(_M_X64)
-/* Every x86 intrinsic family used below (AVX2, BMI2, PCLMUL, SSE4.1) needs the header, and each can be on
-   without AVX2 (e.g. -march=x86-64-v3 -mno-avx2 keeps BMI2). */
-#if defined(__AVX2__) || defined(__BMI2__) || defined(__PCLMUL__) || defined(__SSE4_1__)
+/* Instruction sets. One build holds every variant of its CPU family and picks one when the library is first
+   used (isa_init): on x86-64 scalar, avx2 (AVX2 with BMI1/2, POPCNT, PCLMUL, SSE4.1 and FMA) and avx512 (avx2
+   plus AVX512F/BW/DQ/VL/VBMI); on little-endian AArch64 scalar and neon (NEON is part of the base
+   architecture), with the CRC32 and PMULL instructions where the CPU has them. The kernels of a variant carry
+   target attributes, so a plain `cc -O2 csrc/aura.c` needs no -m flags. The best variant the CPU has is used;
+   AURA_ISA=scalar|avx2|avx512|neon forces one, and a name that is unknown or that this CPU or build lacks makes
+   every file and writer open fail with AURA_ERR_ISA. A variant never changes a byte or a decoded bit: every
+   kernel must give exactly the result of the scalar C code (python/tests/test_isa.py). */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#endif
-#if defined(__AVX2__) && !defined(AURA_NO_SIMD)
-#define AURA_HAS_AVX2 1
-#if defined(__SANITIZE_ADDRESS__)
-#define AURA_ASAN_ACTIVE 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define AURA_ASAN_ACTIVE 1
-#endif
-#endif
-/* GCC's ASan fake-stack allocator (__asan_stack_malloc_*) only aligns frames to 32 bytes, which
-   misaligns 64-byte vmovdqa64 stack stores in AVX-512 functions unless fake-stack is disabled. */
-#if (defined(__GNUC__) || defined(__clang__)) && (!defined(AURA_ASAN_ACTIVE) || defined(AURA_FORCE_X86_DISPATCH))
-#define AURA_HAS_X86_DISPATCH 1
-#define AURA_TARGET_FMA    __attribute__((target("avx2,fma,bmi2")))
-#define AURA_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,fma,bmi2")))
-#endif
-#endif
-#elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && !defined(AURA_NO_SIMD)
+#define AURA_X86 1
+#define AURA_TGT_AVX2   __attribute__((target("avx2,bmi,bmi2,popcnt,pclmul,sse4.1,fma")))
+#define AURA_TGT_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx2,bmi,bmi2,popcnt," \
+                                              "pclmul,sse4.1,fma")))
+#elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN)
 #include <arm_neon.h>
-#define AURA_HAS_NEON 1
-#if defined(__ARM_FEATURE_CRC32)
+#define AURA_ARM64 1
+/* CRC32 and PMULL: compiled as they are where the compiler targets them (__ARM_FEATURE_CRC32, __ARM_FEATURE_AES,
+   both on by default for Apple Silicon), else from functions with target attributes (gcc >= 10, clang >= 18).
+   Either way they run only when the CPU reports them (getauxval on Linux, sysctlbyname on macOS). */
+#if defined(__ARM_FEATURE_CRC32) || defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO) || \
+    (defined(__clang__) && __clang_major__ >= 18) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10)
 #include <arm_acle.h>
-#define AURA_HAS_ARM_CRC32 1
+#endif
+#if defined(__ARM_FEATURE_CRC32)
+#define AURA_CRC_FN
+#elif (defined(__clang__) && __clang_major__ >= 18) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10)
+#define AURA_CRC_FN __attribute__((target("+crc")))
 #endif
 #if defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_CRYPTO)
-#define AURA_HAS_ARM_PMULL 1
+#define AURA_PMULL_FN
+#elif (defined(__clang__) && __clang_major__ >= 18) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10)
+#define AURA_PMULL_FN __attribute__((target("+crypto")))
 #endif
-/* Linux targets without those extensions (the default) still use them when the CPU reports them
-   (getauxval), from functions compiled for them; needs gcc >= 10 or clang >= 18 */
-#if defined(__linux__) && (!defined(AURA_HAS_ARM_CRC32) || !defined(AURA_HAS_ARM_PMULL)) && \
-    ((defined(__clang__) && __clang_major__ >= 18) || (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 10))
-#include <arm_acle.h>
+#if defined(__linux__)
 #include <sys/auxv.h>
-#define AURA_ARM_HWCAP 1
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
+#endif
+
+/* No fused multiply-add the source does not ask for: a contracted a * b + c rounds once instead of twice, and
+   the FMA-enabled variants must compute exactly what the scalar code computes */
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC optimize("fp-contract=off")
 #endif
 
 /* =========================================================================
@@ -130,6 +130,7 @@ static const double P10D[23] = {
     1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
 
+#if defined(AURA_X86)
 /* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18.
    Used with Markstein's exact 3-instruction FMA sequence (q0 = x * inv; rem = x - q0 * 10^s; q = q0 + rem * inv),
    which is bit-for-bit identical to x / 10^s for all integers |x| <= 2^53 and 0 <= s <= 18. */
@@ -139,6 +140,7 @@ static const double INV_P10D[19] = {
     1.0 / 1e10, 1.0 / 1e11, 1.0 / 1e12, 1.0 / 1e13, 1.0 / 1e14,
     1.0 / 1e15, 1.0 / 1e16, 1.0 / 1e17, 1.0 / 1e18
 };
+#endif
 
 static inline int mask_has(const AuraMask *m, uint32_t i) { return (int)((m->w[i >> 6] >> (i & 63)) & 1ULL); }
 static inline void mask_set(AuraMask *m, uint32_t i) { m->w[i >> 6] |= 1ULL << (i & 63); }
@@ -167,16 +169,13 @@ static inline int bitlen64(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0;
 static inline int f64_to_ticks(double d, double p10, int64_t *out) {
     double r = d * p10;
     if (!(r >= -AURA_TICK_LIMIT && r <= AURA_TICK_LIMIT)) { *out = 0; return 0; } /* NaN, inf, out of range */
-#ifdef AURA_HAS_AVX2
-    double rn = _mm_cvtsd_f64(_mm_round_sd(_mm_setzero_pd(), _mm_set_sd(r),
-                              _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-    if (__builtin_expect(fabs(r - rn) != 0.5, 1)) { *out = (int64_t)rn; return 1; }
-#endif
-#ifdef AURA_HAS_NEON
-    *out = vcvtad_s64_f64(r); /* FCVTAS: to nearest, ties away from zero, i.e. llround (|r| <= 2^53 here) */
-    return 1;
-#endif
-    *out = (int64_t)llround(r);
+    /* llround without a libm call, the same on every CPU: truncate (exact, |r| <= 2^53), then the fraction
+       r - t is exact and decides; halves go away from zero */
+    int64_t t = (int64_t)r;
+    double fr = r - (double)t;
+    if (fr >= 0.5) t++;
+    else if (fr <= -0.5) t--;
+    *out = t;
     return 1;
 }
 static inline int f64_ticks_exact(double d, double p10) {
@@ -276,6 +275,8 @@ const char *aura_strerror(int err) {
         case AURA_ERR_VERSION:  return "unsupported aura version";
         case AURA_ERR_SCHEMA:   return "invalid aura schema";
         case AURA_ERR_OVERFLOW: return "value out of range for the column";
+        case AURA_ERR_ISA:      return "AURA_ISA names an instruction set that this CPU or build does not have "
+                                       "(x86-64: scalar, avx2, avx512; arm64: scalar, neon)";
         default:                return "unknown error";
     }
 }
@@ -432,11 +433,7 @@ static inline uint64_t rb_bits(const uint8_t *rb, int64_t bit_pos, int nb) {
     memcpy(&w8, rb + (bit_pos >> 3), 8);
     int sh = (int)(bit_pos & 7);
     if (__builtin_expect(nb <= 56, 1)) {
-#if defined(__BMI2__)
-        return _bzhi_u64(w8 >> sh, (unsigned)nb);
-#else
         return (w8 >> sh) & ((1ULL << nb) - 1);
-#endif
     }
     uint64_t lo = (w8 >> sh) & 0xffffffffULL, w2;
     int64_t p2 = bit_pos + 32;
@@ -453,34 +450,88 @@ static inline uint64_t rb_bits(const uint8_t *rb, int64_t bit_pos, int nb) {
 static uint32_t g_crc_tab[8][256];
 static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
 
-/* Whether the CRC32 and PMULL kernels run: fixed at compile time, or read from the CPU (AURA_ARM_HWCAP) */
-#if defined(AURA_HAS_ARM_CRC32)
-#define AURA_CRC_FN
-#define AURA_CRC_ON 1
-#elif defined(AURA_ARM_HWCAP)
-#define AURA_CRC_FN __attribute__((target("+crc")))
-#define AURA_CRC_ON g_arm_crc32
-static int g_arm_crc32;
-#endif
-#if defined(AURA_HAS_ARM_PMULL)
-#define AURA_PMULL_FN
-#define AURA_PMULL_ON 1
-#elif defined(AURA_ARM_HWCAP)
-#define AURA_PMULL_FN __attribute__((target("+crypto")))
-#define AURA_PMULL_ON g_arm_pmull
-static int g_arm_pmull;
+#if defined(AURA_X86)
+static void il_lut_init(void);
 #endif
 
-static void crc_init(void) {
-#if defined(AURA_ARM_HWCAP)
+/* Instruction-set variant in use (see the top of the file), chosen once by isa_init */
+enum { ISA_SCALAR = 0, ISA_AVX2 = 1, ISA_AVX512 = 2, ISA_NEON = 3, ISA_COUNT = 4 };
+static const char *const g_isa_names[ISA_COUNT] = {"scalar", "avx2", "avx512", "neon"};
+static int g_isa = ISA_SCALAR;  /* the variant the kernels run */
+static int g_isa_avail = 1;     /* bit v: variant v runs on this CPU and build */
+static int g_isa_bad = 0;       /* AURA_ISA names no available variant: every open fails with AURA_ERR_ISA */
+static int g_arm_crc32 = 0, g_arm_pmull = 0; /* neon variant: the CPU has the CRC32 / PMULL instructions */
+static pthread_once_t g_isa_once = PTHREAD_ONCE_INIT;
+
+#if defined(AURA_ARM64) && defined(__APPLE__)
+static int sysctl_flag(const char *name) {
+    int v = 0;
+    size_t len = sizeof(v);
+    return sysctlbyname(name, &v, &len, NULL, 0) == 0 && v != 0;
+}
+#endif
+
+static void isa_init(void) {
+    int avail = 1 << ISA_SCALAR, best = ISA_SCALAR;
+#if defined(AURA_X86)
+    __builtin_cpu_init();
+    int avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
+               __builtin_cpu_supports("popcnt") && __builtin_cpu_supports("pclmul") &&
+               __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("fma");
+    int avx512 = avx2 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                 __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
+                 __builtin_cpu_supports("avx512vbmi");
+    if (avx2) { avail |= 1 << ISA_AVX2; best = ISA_AVX2; }
+    if (avx512) { avail |= 1 << ISA_AVX512; best = ISA_AVX512; }
+    il_lut_init();
+#elif defined(AURA_ARM64)
+    avail |= 1 << ISA_NEON;
+    best = ISA_NEON;
+#if defined(__linux__)
     unsigned long hw = getauxval(AT_HWCAP); /* HWCAP_PMULL (1 << 4), HWCAP_CRC32 (1 << 7) */
-#if !defined(AURA_HAS_ARM_CRC32)
-    g_arm_crc32 = (hw >> 7) & 1;
+    int crc = (hw >> 7) & 1, pmull = (hw >> 4) & 1;
+#elif defined(__APPLE__)
+    int crc = sysctl_flag("hw.optional.armv8_crc32"), pmull = sysctl_flag("hw.optional.arm.FEAT_PMULL");
+#else
+    int crc = 0, pmull = 0;
 #endif
-#if !defined(AURA_HAS_ARM_PMULL)
-    g_arm_pmull = (hw >> 4) & 1;
+#if defined(AURA_CRC_FN)
+    g_arm_crc32 = crc;
 #endif
+#if defined(AURA_PMULL_FN)
+    g_arm_pmull = pmull;
 #endif
+    (void)crc; (void)pmull;
+#endif
+    g_isa_avail = avail;
+    g_isa = best;
+    const char *want = getenv("AURA_ISA");
+    if (want && *want) {
+        int v = -1;
+        for (int k = 0; k < ISA_COUNT; k++)
+            if (strcmp(want, g_isa_names[k]) == 0) v = k;
+        if (v < 0 || !((avail >> v) & 1)) {
+            g_isa_bad = 1;
+            g_isa = ISA_SCALAR;
+        } else {
+            g_isa = v;
+        }
+    }
+    if (g_isa != ISA_NEON) g_arm_crc32 = g_arm_pmull = 0;
+}
+
+static inline int isa(void) {
+    pthread_once(&g_isa_once, isa_init);
+    return g_isa;
+}
+
+/* AURA_ERR_ISA when AURA_ISA asks for a variant that is not there, else AURA_OK (checked by every open) */
+static int isa_check(void) {
+    isa();
+    return g_isa_bad ? AURA_ERR_ISA : AURA_OK;
+}
+
+static void crc_init(void) {
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
@@ -503,8 +554,8 @@ static uint32_t crc_tables(uint32_t c, const uint8_t *p, int64_t n) {
     return c;
 }
 
-#if defined(__PCLMUL__) && defined(__SSE4_1__)
-static uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
+#if defined(AURA_X86)
+static AURA_TGT_AVX2 uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
     const __m128i k1k2 = _mm_set_epi64x(0x01c6e41596LL, 0x0154442bd4LL);
     const __m128i k3k4 = _mm_set_epi64x(0x00ccaa009eLL, 0x01751997d0LL);
     const __m128i k5   = _mm_set_epi64x(0LL, 0x0163cd6124LL);
@@ -545,7 +596,7 @@ static uint32_t crc_fold(uint32_t c, const uint8_t *p, int64_t n) {
 }
 #endif
 
-#if defined(AURA_PMULL_ON)
+#if defined(AURA_PMULL_FN)
 /* crc_fold with PMULL: the same constants and steps, _mm_clmulepi64_si128(a, b, imm) taking the low or high
    64 bits of a (imm bit 0) and of b (imm bit 4) */
 AURA_PMULL_FN static inline uint64x2_t pmull_sel(uint64x2_t a, int ah, uint64x2_t b, int bh) {
@@ -596,7 +647,7 @@ AURA_PMULL_FN static uint32_t crc_fold_neon(uint32_t c, const uint8_t *p, int64_
 }
 #endif
 
-#if defined(AURA_CRC_ON)
+#if defined(AURA_CRC_FN)
 /* The ARMv8 CRC32 instructions compute this very CRC (reflected 0xEDB88320, no inversion inside) */
 AURA_CRC_FN static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
     for (; n >= 8; n -= 8, p += 8) { uint64_t v; memcpy(&v, p, 8); c = __crc32d(c, v); }
@@ -608,25 +659,27 @@ AURA_CRC_FN static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
 
 uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
     pthread_once(&g_crc_once, crc_init);
+    int v = isa();
     uint32_t c = ~seed;
-#if defined(__PCLMUL__) && defined(__SSE4_1__)
-    if (n >= 64) {
+    (void)v;
+#if defined(AURA_X86)
+    if (n >= 64 && v >= ISA_AVX2) {
         int64_t k = n & ~(int64_t)15;
         c = crc_fold(c, p, k);
         p += k;
         n -= k;
     }
 #endif
-#if defined(AURA_PMULL_ON)
-    if (n >= 64 && AURA_PMULL_ON) {
+#if defined(AURA_PMULL_FN)
+    if (n >= 64 && g_arm_pmull) {
         int64_t k = n & ~(int64_t)15;
         c = crc_fold_neon(c, p, k);
         p += k;
         n -= k;
     }
 #endif
-#if defined(AURA_CRC_ON)
-    if (AURA_CRC_ON) {
+#if defined(AURA_CRC_FN)
+    if (g_arm_crc32) {
         c = crc_arm(c, p, n);
         n = 0;
     }
@@ -634,48 +687,33 @@ uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
     return ~crc_tables(c, p, n);
 }
 
-#ifdef AURA_HAS_AVX2
+#if defined(AURA_X86)
+/* g_il_lut[m][j]: how many of the lanes before j are set in the 8-lane mask m (the rANS refill permutation) */
 static uint32_t g_il_lut[256][8];
-static int g_has_fma = 0;
-static int g_has_avx512 = 0;
-static pthread_once_t g_il_once = PTHREAD_ONCE_INIT;
 static void il_lut_init(void) {
     for (int m = 0; m < 256; m++)
         for (int j = 0; j < 8; j++)
             g_il_lut[m][j] = (uint32_t)__builtin_popcount((unsigned)m & ((1u << j) - 1));
-#ifdef AURA_HAS_X86_DISPATCH
-    g_has_fma = __builtin_cpu_supports("fma") != 0;
-    const char *no_avx512 = getenv("AURA_NO_AVX512");
-    if (!(no_avx512 && no_avx512[0] != '\0' && strcmp(no_avx512, "0") != 0)) {
-        g_has_avx512 = g_has_fma &&
-                       __builtin_cpu_supports("avx512f") &&
-                       __builtin_cpu_supports("avx512bw") &&
-                       __builtin_cpu_supports("avx512dq") &&
-                       __builtin_cpu_supports("avx512vl") &&
-                       __builtin_cpu_supports("avx512vbmi");
-    }
-#endif
 }
 #endif
 
 const char *aura_simd(void) {
-#if defined(AURA_HAS_AVX2)
-    pthread_once(&g_il_once, il_lut_init);
-    return g_has_avx512 ? "avx512" : (g_has_fma ? "avx2+fma" : "avx2");
-#elif defined(AURA_HAS_NEON)
-    pthread_once(&g_crc_once, crc_init); /* reads the CPU's CRC32 / PMULL support where that is not fixed */
-    static const char *const names[4] = {"neon", "neon+crc32", "neon+pmull", "neon+crc32+pmull"};
-    int crc = 0, pmull = 0;
-#if defined(AURA_CRC_ON)
-    crc = AURA_CRC_ON;
-#endif
-#if defined(AURA_PMULL_ON)
-    pmull = AURA_PMULL_ON;
-#endif
-    return names[(crc ? 1 : 0) | (pmull ? 2 : 0)];
-#else
-    return "none";
-#endif
+    int v = isa();
+    if (g_isa_bad) return "invalid AURA_ISA";
+    if (v == ISA_NEON) {
+        static const char *const names[4] = {"neon", "neon+crc32", "neon+pmull", "neon+crc32+pmull"};
+        return names[(g_arm_crc32 ? 1 : 0) | (g_arm_pmull ? 2 : 0)];
+    }
+    return g_isa_names[v];
+}
+
+const char *aura_isa_list(void) {
+    isa();
+    static const char *const lists[] = {"scalar", "scalar,avx2", "scalar,avx2,avx512", "scalar,neon"};
+    if ((g_isa_avail >> ISA_AVX512) & 1) return lists[2];
+    if ((g_isa_avail >> ISA_AVX2) & 1) return lists[1];
+    if ((g_isa_avail >> ISA_NEON) & 1) return lists[3];
+    return lists[0];
 }
 
 /* =========================================================================
@@ -986,7 +1024,7 @@ out:
     return rc;
 }
 
-#ifdef AURA_HAS_NEON
+#if defined(AURA_ARM64)
 /* NEON 32-way rANS decoding, the counterpart of the AVX2 paths in dec_rans_shuf32_body: the 32 states live in
    8 vectors of 4 lanes; states 8v..8v+7 (vectors 2v and 2v+1) share word stream v, and consume its 16-bit words
    in lane order, exactly as the scalar loop does. */
@@ -1151,13 +1189,13 @@ static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, in
 }
 #endif
 
-#ifdef AURA_HAS_X86_DISPATCH
+#if defined(AURA_X86)
 /* AVX-512 32-way ANS Decoder:
    Holds all 32 interleaved rANS states in two ZMM registers (Z0, Z1) and resolves all 32 symbols +
    (freq, cum) pairs in one 512-bit pass via 1-cycle in-lane VPSHUFB (S <= 32) or VPERMT2W (S <= 64,
    8x8, 4x16), eliminating byte-lane splitting and vpgatherdd.
    Returns 1 if handled, 0 to fall back, -1 on corrupt stream. */
-static AURA_TARGET_AVX512 int dec_rans_shuf32_avx512(int tl, const uint32_t *F, const uint32_t *C, int S,
+static AURA_TGT_AVX512 int dec_rans_shuf32_avx512(int tl, const uint32_t *F, const uint32_t *C, int S,
                                                      const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
                                                      const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
     const uint32_t mask = (1u << tl) - 1;
@@ -1514,7 +1552,7 @@ static AURA_TARGET_AVX512 int dec_rans_shuf32_avx512(int tl, const uint32_t *F, 
     return 0;
 }
 
-static AURA_TARGET_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const uint8_t *ctx,
+static AURA_TGT_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const uint8_t *ctx,
                                                   int64_t n2, uint32_t *X, const uint8_t **p,
                                                   const uint8_t *const *pend, uint16_t *sym) {
     const uint32_t mask = (1u << tl) - 1;
@@ -1601,20 +1639,13 @@ static uint32_t *get_tls_rans_lut(void) {
     return p;
 }
 
-/* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
-   Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
-static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
-                                const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
-                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+#if defined(AURA_X86)
+/* AVX2 32-way rANS decoder for small alphabets, without vpgatherdd: S == 2 with up to 8 contexts, S <= 16 with
+   one context, S <= 4 with up to 4. Returns 1 if handled, 0 to fall back, -1 on a corrupt stream. */
+static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const uint32_t *C, int S,
+                                              const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
+                                              const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
     const uint32_t mask = (1u << tl) - 1;
-#ifdef AURA_HAS_AVX2
-    pthread_once(&g_il_once, il_lut_init);
-#ifdef AURA_HAS_X86_DISPATCH
-    if (g_has_avx512) {
-        int r512 = dec_rans_shuf32_avx512(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
-        if (r512 != 0) return r512 > 0 ? 0 : -1;
-    }
-#endif
     /* Fast Path A: Binary alphabet (S == 2, nct <= 8) via vpermd threshold compare */
     if (S == 2 && nct <= 8) {
         uint32_t f0_arr[8] = {0};
@@ -1656,7 +1687,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
             }
         }
         for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
-        return 0;
+        return 1;
     }
 
     /* Fast Path B: Single-context S <= 16 via VPSHUFB (parallel compare for S <= 8, 4-step VPSHUFB for S <= 16) */
@@ -1752,7 +1783,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
             }
         }
         for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
-        return 0;
+        return 1;
     }
 
     /* Fast Path C: Multi-context 4x4 (nct <= 4, S <= 4 -> 16 entries in ONE VPSHUFB!) */
@@ -1830,42 +1861,16 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
             }
         }
         for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
-        return 0;
+        return 1;
     }
-#endif
-#ifdef AURA_HAS_NEON
-    if ((S == 2 && nct <= 8) || (tl <= 14 && ((nct == 1 && S <= 16) || (nct <= 4 && S <= 4))))
-        return dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
-#endif
+    return 0;
+}
 
-    /* General L1/L2 table path (per-thread cached heap buffer when <= 256 KB for zero per-block malloc/mmap!) */
-    size_t t_entries = (size_t)nct << tl;
-    uint32_t *tls_lut = (t_entries <= 65536) ? get_tls_rans_lut() : NULL;
-    uint32_t *T = tls_lut ? tls_lut : (uint32_t *)malloc(sizeof(uint32_t) * t_entries);
-    if (!T) return -1;
-    for (int c = 0; c < nct; c++) {
-        uint32_t *Tc = T + ((size_t)c << tl);
-        int any_sym = 0;
-        for (int s = 0; s < S; s++) {
-            uint32_t fs = F[c * S + s];
-            if (!fs) continue;
-            any_sym = 1;
-            uint32_t cs = C[c * S + s];
-            uint32_t base = ((uint32_t)s << 24) | ((fs - 1) << tl);
-            for (uint32_t k = 0; k < fs; k++) Tc[cs + k] = base | k;
-        }
-        if (!any_sym) memset(Tc, 0, sizeof(uint32_t) << tl);
-    }
-
-#ifdef AURA_HAS_AVX2
-    pthread_once(&g_il_once, il_lut_init);
-#ifdef AURA_HAS_X86_DISPATCH
-    if (g_has_avx512) {
-        int r_lut = dec_rans_lut_avx512(tl, T, ctx, n2, X, p, pend, sym);
-        if (T != tls_lut) free(T);
-        return r_lut;
-    }
-#endif
+/* AVX2 32-way rANS decoder over a full table T (symbol << 24 | (freq - 1) << tl | offset): 0, or -1 on a
+   corrupt stream */
+static AURA_TGT_AVX2 int dec_rans_lut_avx2(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
+                                           const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    const uint32_t mask = (1u << tl) - 1;
     __m256i V[4];
     for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
     const __m256i mk_ = _mm256_set1_epi32((int)mask), one = _mm256_set1_epi32(1), lo16 = _mm256_set1_epi32(0xffff);
@@ -1892,7 +1897,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 p[v] += 2 * __builtin_popcount((unsigned)m);
             } else if (m) {
                 int need = 2 * __builtin_popcount((unsigned)m);
-                if (pend[v] - p[v] < need) { if (T != tls_lut) free(T); return -1; }
+                if (pend[v] - p[v] < need) return -1;
                 uint8_t tmp[16] = {0};
                 memcpy(tmp, p[v], (size_t)(pend[v] - p[v] < 16 ? pend[v] - p[v] : 16));
                 __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
@@ -1902,10 +1907,14 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         }
     }
     for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
-#elif defined(AURA_HAS_NEON)
-    (void)mask;
-    if (dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym) < 0) { if (T != tls_lut) free(T); return -1; }
-#else
+    return 0;
+}
+#endif
+
+/* Portable 32-way rANS decoder over a full table T: 0, or -1 on a corrupt stream */
+static int dec_rans_lut_scalar(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
+                               const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    const uint32_t mask = (1u << tl) - 1;
     for (int64_t s = 0; s < n2; s += IL_W) {
         for (int v = 0; v < 4; v++) {
             const uint8_t *q = p[v];
@@ -1918,7 +1927,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 x = (((e >> tl) & mask) + 1) * (x >> tl) + (e & mask);
                 sym[row] = (uint16_t)(e >> 24);
                 if (x < (1u << 16)) {
-                    if (pend[v] - q < 2) { if (T != tls_lut) free(T); return -1; }
+                    if (pend[v] - q < 2) return -1;
                     x = (x << 16) | (uint32_t)q[0] | ((uint32_t)q[1] << 8);
                     q += 2;
                 }
@@ -1927,10 +1936,79 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
             p[v] = q;
         }
     }
-#endif
-    if (T != tls_lut) free(T);
     return 0;
 }
+
+/* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
+   Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
+static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
+                                const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
+                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+    int v = isa();
+#if defined(AURA_X86)
+    if (v == ISA_AVX512) {
+        int r512 = dec_rans_shuf32_avx512(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+        if (r512 != 0) return r512 > 0 ? 0 : -1;
+    }
+    if (v >= ISA_AVX2) {
+        int r2 = dec_rans_shuf32_avx2(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+        if (r2 != 0) return r2 > 0 ? 0 : -1;
+    }
+#elif defined(AURA_ARM64)
+    if (v == ISA_NEON && ((S == 2 && nct <= 8) || (tl <= 14 && ((nct == 1 && S <= 16) || (nct <= 4 && S <= 4)))))
+        return dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+#endif
+
+    /* General L1/L2 table path (per-thread cached heap buffer when <= 256 KB for zero per-block malloc/mmap!) */
+    size_t t_entries = (size_t)nct << tl;
+    uint32_t *tls_lut = (t_entries <= 65536) ? get_tls_rans_lut() : NULL;
+    uint32_t *T = tls_lut ? tls_lut : (uint32_t *)malloc(sizeof(uint32_t) * t_entries);
+    if (!T) return -1;
+    for (int c = 0; c < nct; c++) {
+        uint32_t *Tc = T + ((size_t)c << tl);
+        int any_sym = 0;
+        for (int s = 0; s < S; s++) {
+            uint32_t fs = F[c * S + s];
+            if (!fs) continue;
+            any_sym = 1;
+            uint32_t cs = C[c * S + s];
+            uint32_t base = ((uint32_t)s << 24) | ((fs - 1) << tl);
+            for (uint32_t k = 0; k < fs; k++) Tc[cs + k] = base | k;
+        }
+        if (!any_sym) memset(Tc, 0, sizeof(uint32_t) << tl);
+    }
+
+    int rc;
+#if defined(AURA_X86)
+    if (v == ISA_AVX512) rc = dec_rans_lut_avx512(tl, T, ctx, n2, X, p, pend, sym);
+    else if (v >= ISA_AVX2) rc = dec_rans_lut_avx2(tl, T, ctx, n2, X, p, pend, sym);
+    else
+#elif defined(AURA_ARM64)
+    if (v == ISA_NEON) rc = dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym);
+    else
+#endif
+        rc = dec_rans_lut_scalar(tl, T, ctx, n2, X, p, pend, sym);
+    if (T != tls_lut) free(T);
+    return rc < 0 ? -1 : 0;
+}
+
+#if defined(AURA_X86)
+/* Whether every context of ext[0, n) (n >= 32) is below nct (<= 16) and in use: the items checked (a multiple
+   of 32), or -1 if one is not */
+static AURA_TGT_AVX2 int64_t ctx_bad_avx2(const uint8_t *ext, int64_t n, int nct, const uint8_t *usedc) {
+    int64_t i = 0;
+    uint8_t bad_lut[16];
+    for (int c = 0; c < 16; c++) bad_lut[c] = (c < nct && usedc[c]) ? 0 : 0xFF;
+    const __m256i lut_v   = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)bad_lut));
+    const __m256i hi_mask = _mm256_set1_epi8((char)0xF0);
+    __m256i acc_bad = _mm256_setzero_si256();
+    for (; i + 32 <= n; i += 32) {
+        __m256i ev = _mm256_loadu_si256((const __m256i *)(ext + i));
+        acc_bad = _mm256_or_si256(acc_bad, _mm256_or_si256(_mm256_and_si256(ev, hi_mask), _mm256_shuffle_epi8(lut_v, ev)));
+    }
+    return _mm256_testz_si256(acc_bad, acc_bad) ? i : -1;
+}
+#endif
 
 static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nctx_in) {
     int tl = br_u8(r);
@@ -1954,36 +2032,30 @@ static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t
     }
     if (nct > 1) {
         int64_t i = 0;
-#ifdef AURA_HAS_AVX2
-        if (nct <= 16 && n >= 32) {
-            uint8_t bad_lut[16];
-            for (int c = 0; c < 16; c++) bad_lut[c] = (c < nct && usedc[c]) ? 0 : 0xFF;
-            const __m256i lut_v   = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)bad_lut));
-            const __m256i hi_mask = _mm256_set1_epi8((char)0xF0);
-            __m256i acc_bad = _mm256_setzero_si256();
-            for (; i + 32 <= n; i += 32) {
-                __m256i ev = _mm256_loadu_si256((const __m256i *)(ext + i));
-                acc_bad = _mm256_or_si256(acc_bad,
-                    _mm256_or_si256(_mm256_and_si256(ev, hi_mask), _mm256_shuffle_epi8(lut_v, ev)));
-            }
-            if (!_mm256_testz_si256(acc_bad, acc_bad)) {
+        int v = isa();
+        (void)v;
+#if defined(AURA_X86)
+        if (v >= ISA_AVX2 && nct <= 16 && n >= 32) {
+            i = ctx_bad_avx2(ext, n, nct, usedc);
+            if (i < 0) {
                 if (F != F_stk) free(F);
                 if (C != C_stk) free(C);
                 return -1;
             }
         }
-#endif
-#ifdef AURA_HAS_NEON
-        if (nct <= 16 && n >= 16) {
-            uint8_t ok_lut[16]; /* 0xFF for a context in use; TBL gives 0 for any value >= 16 */
-            for (int c = 0; c < 16; c++) ok_lut[c] = (c < nct && usedc[c]) ? 0xFF : 0;
-            const uint8x16_t lut = vld1q_u8(ok_lut);
-            uint8x16_t ok = vdupq_n_u8(0xFF);
-            for (; i + 16 <= n; i += 16) ok = vandq_u8(ok, vqtbl1q_u8(lut, vld1q_u8(ext + i)));
-            if (vminvq_u8(ok) == 0) {
-                if (F != F_stk) free(F);
-                if (C != C_stk) free(C);
-                return -1;
+#elif defined(AURA_ARM64)
+        if (v == ISA_NEON) {
+            if (nct <= 16 && n >= 16) {
+                uint8_t ok_lut[16]; /* 0xFF for a context in use; TBL gives 0 for any value >= 16 */
+                for (int c = 0; c < 16; c++) ok_lut[c] = (c < nct && usedc[c]) ? 0xFF : 0;
+                const uint8x16_t lut = vld1q_u8(ok_lut);
+                uint8x16_t ok = vdupq_n_u8(0xFF);
+                for (; i + 16 <= n; i += 16) ok = vandq_u8(ok, vqtbl1q_u8(lut, vld1q_u8(ext + i)));
+                if (vminvq_u8(ok) == 0) {
+                    if (F != F_stk) free(F);
+                    if (C != C_stk) free(C);
+                    return -1;
+                }
             }
         }
 #endif
@@ -2151,6 +2223,32 @@ static int cmp_cand_cnt(const void *a, const void *b) {
 }
 
 /* L_BYTES16: Fixed 16-byte shared-bitmask packer */
+/* Bit scatter / gather of the 16-byte lanes: BMI2 PDEP / PEXT in the x86 SIMD variants, else one bit at a time */
+#if defined(AURA_X86)
+static AURA_TGT_AVX2 uint64_t pdep_bmi2(uint64_t a, uint64_t m) { return _pdep_u64(a, m); }
+static AURA_TGT_AVX2 uint64_t pext_bmi2(uint64_t a, uint64_t m) { return _pext_u64(a, m); }
+#endif
+static inline int have_bmi2(void) { int v = isa(); return v == ISA_AVX2 || v == ISA_AVX512; }
+static inline uint64_t pdep64(uint64_t bits, uint64_t m, int bmi2) {
+#if defined(AURA_X86)
+    if (bmi2) return pdep_bmi2(bits, m);
+#endif
+    (void)bmi2;
+    uint64_t v = 0;
+    while (m) { int bit = __builtin_ctzll(m); v |= (bits & 1ULL) << bit; bits >>= 1; m &= m - 1; }
+    return v;
+}
+static inline uint64_t pext64(uint64_t v, uint64_t m, int bmi2) {
+#if defined(AURA_X86)
+    if (bmi2) return pext_bmi2(v, m);
+#endif
+    (void)bmi2;
+    uint64_t out = 0;
+    int k = 0;
+    while (m) { int bit = __builtin_ctzll(m); out |= ((v >> bit) & 1ULL) << k++; m &= m - 1; }
+    return out;
+}
+
 static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
     if (n == 0) { bw_u8(w, L_EMPTY); return 0; }
     bw_u8(w, L_BYTES16);
@@ -2170,20 +2268,14 @@ static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
         return w->err ? -1 : 0;
     }
     bw_u8(w, 1); /* masked */
+    int bmi2 = have_bmi2();
     bw_u64le(w, mask_lo); bw_u64le(w, mask_hi);
     bw_u64le(w, lo0 & mask_lo); bw_u64le(w, hi0 & mask_hi);
     BitW bw = {w, 0, 0};
     for (int64_t i = 0; i < n; i++) {
         uint64_t vlo = rd64le(b16 + 16 * i), vhi = rd64le(b16 + 16 * i + 8);
-#if defined(__BMI2__)
-        if (diff_lo) bitw_put(&bw, _pext_u64(vlo, diff_lo), __builtin_popcountll(diff_lo));
-        if (diff_hi) bitw_put(&bw, _pext_u64(vhi, diff_hi), __builtin_popcountll(diff_hi));
-#else
-        uint64_t m = diff_lo;
-        while (m) { int bit = __builtin_ctzll(m); bitw_put(&bw, (vlo >> bit) & 1, 1); m &= m - 1; }
-        m = diff_hi;
-        while (m) { int bit = __builtin_ctzll(m); bitw_put(&bw, (vhi >> bit) & 1, 1); m &= m - 1; }
-#endif
+        if (diff_lo) bitw_put(&bw, pext64(vlo, diff_lo, bmi2), __builtin_popcountll(diff_lo));
+        if (diff_hi) bitw_put(&bw, pext64(vhi, diff_hi, bmi2), __builtin_popcountll(diff_hi));
     }
     bitw_flush(&bw);
     return w->err ? -1 : 0;
@@ -2222,28 +2314,19 @@ static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
     }
     r->p += need_bytes;
 
+    int bmi2 = have_bmi2();
     int64_t bpos = 0;
     for (int64_t i = 0; i < n; i++) {
         uint64_t vlo = tmpl_lo, vhi = tmpl_hi;
         if (nb_lo) {
             uint64_t bits = rb_bits(rb, bpos, nb_lo);
             bpos += nb_lo;
-#if defined(__BMI2__)
-            vlo |= _pdep_u64(bits, diff_lo);
-#else
-            uint64_t m = diff_lo;
-            while (m) { int bit = __builtin_ctzll(m); vlo |= (bits & 1ULL) << bit; bits >>= 1; m &= m - 1; }
-#endif
+            vlo |= pdep64(bits, diff_lo, bmi2);
         }
         if (nb_hi) {
             uint64_t bits = rb_bits(rb, bpos, nb_hi);
             bpos += nb_hi;
-#if defined(__BMI2__)
-            vhi |= _pdep_u64(bits, diff_hi);
-#else
-            uint64_t m = diff_hi;
-            while (m) { int bit = __builtin_ctzll(m); vhi |= (bits & 1ULL) << bit; bits >>= 1; m &= m - 1; }
-#endif
+            vhi |= pdep64(bits, diff_hi, bmi2);
         }
         memcpy(out16 + 16 * i, &vlo, 8);
         memcpy(out16 + 16 * i + 8, &vhi, 8);
@@ -3007,11 +3090,7 @@ static inline uint64_t cde_bits(const CdeRun *R, CdeCur *c, unsigned nb) {
         uint64_t w;
         memcpy(&w, R->rb + (c->bpos >> 3), 8);
         w >>= (c->bpos & 7);
-#if defined(__BMI2__)
-        bits = _bzhi_u64(w, nb);
-#else
         bits = w & ((1ULL << nb) - 1ULL);
-#endif
     } else {
         bits = nb ? rb_bits_safe(R->rb, R->raw_len, R->tail_rb, c->bpos, (int)nb) : 0;
     }
@@ -3069,9 +3148,9 @@ static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *res
     *cur = c;
 }
 
-#ifdef AURA_HAS_X86_DISPATCH
+#if defined(AURA_X86)
 /* AVX-512BW/F 32-wide int16 & 16-wide int32 dictionary reconstruction for lanes without special/copy symbols */
-static AURA_TARGET_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
                                                      int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
                                                      const int64_t *dict) {
     int lim32 = R->K < 32 ? R->K : 32;
@@ -3134,17 +3213,14 @@ static AURA_TARGET_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cu
 }
 #endif
 
-#ifdef AURA_HAS_AVX2
+#if defined(AURA_X86)
 /* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
    (or 8) items whose symbols are all among the first dictionary entries is looked up in registers (VPSHUFB
    over 16 entries that fit int16, else VPERMD over 8 that fit int32); any other group goes item by item.
    Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
-static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
-                                uint8_t *restrict spec, int64_t n, const int64_t *dict) {
-    pthread_once(&g_il_once, il_lut_init);
-#ifdef AURA_HAS_X86_DISPATCH
-    if (g_has_avx512 && n >= 32) return cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
-#endif
+static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+                                             int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
+                                             const int64_t *dict) {
     int lim = R->K < 16 ? R->K : 16;
     if (R->hot >= 0 && R->hot < lim) lim = R->hot;
     if (lim <= 0) return 0;
@@ -3211,7 +3287,7 @@ static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *re
 }
 #endif
 
-#ifdef AURA_HAS_AVX2
+#if defined(AURA_X86)
 /* AVX2 reconstruction of a prefix of the items of a lane with special or copy symbols, 16 at a time.
    Symbols 0..15 that are special codes or dictionary entries are looked up in registers: values with
    VPSHUFB when those entries fit int16 (else symbols 0..7 with VPERMD when they fit int32), spec codes with
@@ -3219,7 +3295,7 @@ static int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, const uint16_t *re
    order by cde_item, and copies last, in item order, from the items before them (when a cold symbol may be
    a copy, cde_item does the copies too). A group with more than 8 items to patch goes item by item instead.
    Returns the items done (the rest is left to the portable loop), or -1 for a corrupt item. */
-static int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
+static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
                                        int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
                                        const int64_t *dict) {
     const int nsp = R->nsp, S_pre = R->nsp + R->ncopy, K = R->K, hot = R->hot;
@@ -3318,7 +3394,7 @@ static int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint1
 }
 #endif
 
-#ifdef AURA_HAS_NEON
+#if defined(AURA_ARM64)
 /* Dictionary values of 16 items from symbol lanes s0, s1 (each 0..15 where it matters): TBL over int16 entries
    (t16, when all fit), else over the low and high 32-bit halves of the int64 entries (tlo, thi). */
 static inline void neon_dict16_store(int64_t *dst, uint16x8_t s0, uint16x8_t s1, int fits16, uint8x16x2_t t16,
@@ -3470,6 +3546,27 @@ static int64_t cde_resolve_neon_prefix(const CdeRun *R, CdeCur *cur, const uint1
     return i;
 }
 #endif
+
+/* The items at the start of a lane that the SIMD variant in use resolves (the rest go item by item through
+   cde_resolve_scalar), or -1 for a corrupt item. prefix: the lane has special or copy symbols. */
+static int64_t cde_resolve_vec(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym, int64_t *restrict vals,
+                               uint8_t *restrict spec, int64_t n, const int64_t *dict, int prefix) {
+    int v = isa();
+    (void)v;
+#if defined(AURA_X86)
+    if (v >= ISA_AVX2) {
+        if (prefix) return cde_resolve_avx2_prefix(R, cur, sym, vals, spec, n, dict);
+        if (v == ISA_AVX512 && n >= 32) return cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
+        return cde_resolve_avx2(R, cur, sym, vals, spec, n, dict);
+    }
+#elif defined(AURA_ARM64)
+    if (v == ISA_NEON)
+        return prefix ? cde_resolve_neon_prefix(R, cur, sym, vals, spec, n, dict)
+                      : cde_resolve_neon(R, cur, sym, vals, spec, n, dict);
+#endif
+    (void)R; (void)cur; (void)sym; (void)vals; (void)spec; (void)n; (void)dict; (void)prefix;
+    return 0;
+}
 
 /* Decode length-prefixed integer/special lane into vals[0..n) and optional spec[0..n).
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
@@ -3788,16 +3885,8 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     /* Without specials a caller's spec buffer was cleared above and every item leaves it 0 */
     uint8_t *rspec = has_spec ? spec : NULL;
     int64_t i = 0;
-#ifdef AURA_HAS_AVX2
-    i = (nsp || C_nsym) ? cde_resolve_avx2_prefix(&R, &cur, sym, vals, rspec, n, dict)
-                        : cde_resolve_avx2(&R, &cur, sym, vals, rspec, n, dict);
+    i = cde_resolve_vec(&R, &cur, sym, vals, rspec, n, dict, nsp || C_nsym);
     if (i < 0) cur.err = 1;
-#endif
-#ifdef AURA_HAS_NEON
-    i = (nsp || C_nsym) ? cde_resolve_neon_prefix(&R, &cur, sym, vals, rspec, n, dict)
-                        : cde_resolve_neon(&R, &cur, sym, vals, rspec, n, dict);
-    if (i < 0) cur.err = 1;
-#endif
     if (!cur.err) cde_resolve_scalar(&R, &cur, sym, vals, rspec, i, n);
 
     if (own_sym) free(sym);
@@ -3815,11 +3904,9 @@ static int dec_lane_int(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict
    7. SIMD Prefix Scans, VPCLMULQDQ XOR, Bias-Magic Float64 & NT Stores
    ========================================================================= */
 
-static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, int is_const_step) {
-    if (n <= 0) return;
-    x[0] = seed;
-    if (n == 1) return;
-#ifdef AURA_HAS_AVX2
+#if defined(AURA_X86)
+/* simd_prefix_sum_i64 for n >= 2 (x[0] = seed already) */
+static AURA_TGT_AVX2 void prefix_sum_avx2(int64_t *restrict x, int64_t n, int64_t seed, int is_const_step) {
     if (is_const_step) {
         int64_t step = x[1];
         __m256i cur = _mm256_setr_epi64x(
@@ -3848,58 +3935,67 @@ static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, in
     }
     int64_t last = x[i - 1];
     for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
-#elif defined(AURA_HAS_NEON)
-    /* Wrapping int64 sums in two-lane vectors: the running sums of each 4 values are formed without the
-       carry from the left, which then needs one add per 4 values (the scalar loop: one per value) */
-    if (is_const_step) {
-        uint64_t step = (uint64_t)x[1], c[8];
-        for (int k = 0; k < 8; k++) c[k] = (uint64_t)seed + (uint64_t)(k + 1) * step;
-        uint64x2_t c0 = vld1q_u64(c), c1 = vld1q_u64(c + 2), c2 = vld1q_u64(c + 4), c3 = vld1q_u64(c + 6);
-        const uint64x2_t st8 = vdupq_n_u64(8 * step);
+}
+#endif
+
+static void simd_prefix_sum_i64(int64_t *restrict x, int64_t n, int64_t seed, int is_const_step) {
+    if (n <= 0) return;
+    x[0] = seed;
+    if (n == 1) return;
+    int v = isa();
+    (void)v;
+#if defined(AURA_X86)
+    if (v >= ISA_AVX2) { prefix_sum_avx2(x, n, seed, is_const_step); return; }
+#elif defined(AURA_ARM64)
+    if (v == ISA_NEON) {
+        /* Wrapping int64 sums in two-lane vectors: the running sums of each 4 values are formed without the
+           carry from the left, which then needs one add per 4 values (the scalar loop: one per value) */
+        if (is_const_step) {
+            uint64_t step = (uint64_t)x[1], c[8];
+            for (int k = 0; k < 8; k++) c[k] = (uint64_t)seed + (uint64_t)(k + 1) * step;
+            uint64x2_t c0 = vld1q_u64(c), c1 = vld1q_u64(c + 2), c2 = vld1q_u64(c + 4), c3 = vld1q_u64(c + 6);
+            const uint64x2_t st8 = vdupq_n_u64(8 * step);
+            uint64_t *u = (uint64_t *)x;
+            int64_t i = 1;
+            for (; i + 8 <= n; i += 8) {
+                vst1q_u64(u + i, c0);
+                vst1q_u64(u + i + 2, c1);
+                vst1q_u64(u + i + 4, c2);
+                vst1q_u64(u + i + 6, c3);
+                c0 = vaddq_u64(c0, st8);
+                c1 = vaddq_u64(c1, st8);
+                c2 = vaddq_u64(c2, st8);
+                c3 = vaddq_u64(c3, st8);
+            }
+            for (; i < n; i++) x[i] = wadd(x[i - 1], (int64_t)step);
+            return;
+        }
+        /* unsigned lanes: the sums wrap, and GCC's vaddq_s64 is a signed (overflow is undefined) vector add */
+        const uint64x2_t z = vdupq_n_u64(0);
+        uint64x2_t acc = vdupq_n_u64((uint64_t)seed);
         uint64_t *u = (uint64_t *)x;
         int64_t i = 1;
-        for (; i + 8 <= n; i += 8) {
-            vst1q_u64(u + i, c0);
-            vst1q_u64(u + i + 2, c1);
-            vst1q_u64(u + i + 4, c2);
-            vst1q_u64(u + i + 6, c3);
-            c0 = vaddq_u64(c0, st8);
-            c1 = vaddq_u64(c1, st8);
-            c2 = vaddq_u64(c2, st8);
-            c3 = vaddq_u64(c3, st8);
+        for (; i + 4 <= n; i += 4) {
+            uint64x2_t a = vld1q_u64(u + i), b = vld1q_u64(u + i + 2);
+            a = vaddq_u64(a, vextq_u64(z, a, 1));    /* x0, x0 + x1 */
+            b = vaddq_u64(b, vextq_u64(z, b, 1));    /* x2, x2 + x3 */
+            b = vaddq_u64(b, vdupq_laneq_u64(a, 1)); /* x0 + x1 + x2, x0 + ... + x3 */
+            vst1q_u64(u + i, vaddq_u64(a, acc));
+            vst1q_u64(u + i + 2, vaddq_u64(b, acc));
+            acc = vaddq_u64(acc, vdupq_laneq_u64(b, 1));
         }
-        for (; i < n; i++) x[i] = wadd(x[i - 1], (int64_t)step);
+        int64_t last = x[i - 1];
+        for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
         return;
     }
-    /* unsigned lanes: the sums wrap, and GCC's vaddq_s64 is a signed (overflow is undefined) vector add */
-    const uint64x2_t z = vdupq_n_u64(0);
-    uint64x2_t acc = vdupq_n_u64((uint64_t)seed);
-    uint64_t *u = (uint64_t *)x;
-    int64_t i = 1;
-    for (; i + 4 <= n; i += 4) {
-        uint64x2_t a = vld1q_u64(u + i), b = vld1q_u64(u + i + 2);
-        a = vaddq_u64(a, vextq_u64(z, a, 1));    /* x0, x0 + x1 */
-        b = vaddq_u64(b, vextq_u64(z, b, 1));    /* x2, x2 + x3 */
-        b = vaddq_u64(b, vdupq_laneq_u64(a, 1)); /* x0 + x1 + x2, x0 + ... + x3 */
-        vst1q_u64(u + i, vaddq_u64(a, acc));
-        vst1q_u64(u + i + 2, vaddq_u64(b, acc));
-        acc = vaddq_u64(acc, vdupq_laneq_u64(b, 1));
-    }
-    int64_t last = x[i - 1];
-    for (; i < n; i++) { last = wadd(last, x[i]); x[i] = last; }
-#else
+#endif
     /* With a constant step only x[1] holds a value; the rest of the buffer is not initialised */
     int64_t acc = seed, cst = x[1];
     for (int64_t i = 1; i < n; i++) { acc = wadd(acc, is_const_step ? cst : x[i]); x[i] = acc; }
-#endif
 }
 
-/* VPCLMULQDQ + VPSHUFB 1-instruction parallel prefix-XOR for boolean/side flip lanes */
-static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict out, int64_t n, uint8_t seed) {
-    if (n <= 0) return;
-    out[0] = seed & 1;
-    if (n == 1) return;
-#if defined(AURA_HAS_AVX2) && defined(__PCLMUL__)
+#if defined(AURA_X86)
+static AURA_TGT_AVX2 void prefix_xor_avx2(const int64_t *restrict flips, uint8_t *restrict out, int64_t n, uint8_t seed) {
     const __m128i ones = _mm_set1_epi8(-1);
     const __m128i bit_lut = _mm_set_epi8(
         (char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
@@ -3922,42 +4018,56 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
     }
     uint8_t cur = out[i - 1];
     for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
-#elif defined(AURA_HAS_NEON)
-    /* 16 flips per step: their low bytes narrowed to one vector, a log-step prefix XOR across the 16 bytes, then
-       the previous output bit XOR-ed in */
-    const uint8x16_t z = vdupq_n_u8(0), one = vdupq_n_u8(1);
-    uint8x16_t carry = vdupq_n_u8((uint8_t)(seed & 1));
-    int64_t i = 1;
-    for (; i + 16 <= n; i += 16) {
-        const uint64_t *f = (const uint64_t *)(flips + i);
-        uint32x4_t w0 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 0)), vld1q_u64(f + 2));
-        uint32x4_t w1 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 4)), vld1q_u64(f + 6));
-        uint32x4_t w2 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 8)), vld1q_u64(f + 10));
-        uint32x4_t w3 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 12)), vld1q_u64(f + 14));
-        uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
-        uint8x16_t v = vandq_u8(vmovn_high_u16(vmovn_u16(h0), h1), one);
-        v = veorq_u8(v, vextq_u8(z, v, 15));
-        v = veorq_u8(v, vextq_u8(z, v, 14));
-        v = veorq_u8(v, vextq_u8(z, v, 12));
-        v = veorq_u8(v, vextq_u8(z, v, 8));
-        v = veorq_u8(v, carry);
-        vst1q_u8(out + i, v);
-        carry = vdupq_laneq_u8(v, 15);
+}
+#endif
+
+/* VPCLMULQDQ + VPSHUFB 1-instruction parallel prefix-XOR for boolean/side flip lanes */
+static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict out, int64_t n, uint8_t seed) {
+    if (n <= 0) return;
+    out[0] = seed & 1;
+    if (n == 1) return;
+    int v = isa();
+    (void)v;
+#if defined(AURA_X86)
+    if (v >= ISA_AVX2) { prefix_xor_avx2(flips, out, n, seed); return; }
+#elif defined(AURA_ARM64)
+    if (v == ISA_NEON) {
+        /* 16 flips per step: their low bytes narrowed to one vector, a log-step prefix XOR across the 16 bytes, then
+           the previous output bit XOR-ed in */
+        const uint8x16_t z = vdupq_n_u8(0), one = vdupq_n_u8(1);
+        uint8x16_t carry = vdupq_n_u8((uint8_t)(seed & 1));
+        int64_t i = 1;
+        for (; i + 16 <= n; i += 16) {
+            const uint64_t *f = (const uint64_t *)(flips + i);
+            uint32x4_t w0 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 0)), vld1q_u64(f + 2));
+            uint32x4_t w1 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 4)), vld1q_u64(f + 6));
+            uint32x4_t w2 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 8)), vld1q_u64(f + 10));
+            uint32x4_t w3 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 12)), vld1q_u64(f + 14));
+            uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
+            uint8x16_t v = vandq_u8(vmovn_high_u16(vmovn_u16(h0), h1), one);
+            v = veorq_u8(v, vextq_u8(z, v, 15));
+            v = veorq_u8(v, vextq_u8(z, v, 14));
+            v = veorq_u8(v, vextq_u8(z, v, 12));
+            v = veorq_u8(v, vextq_u8(z, v, 8));
+            v = veorq_u8(v, carry);
+            vst1q_u8(out + i, v);
+            carry = vdupq_laneq_u8(v, 15);
+        }
+        uint8_t cur = out[i - 1];
+        for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
+        return;
     }
-    uint8_t cur = out[i - 1];
-    for (; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
-#else
+#endif
     uint8_t cur = seed & 1;
     for (int64_t i = 1; i < n; i++) { cur ^= (uint8_t)(flips[i] & 1); out[i] = cur; }
-#endif
 }
 
-/* Direct VPCLMULQDQ prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
-static void simd_prefix_xor_bitmap(const int64_t *restrict flips, uint8_t *restrict dst_bits, int64_t n) {
-    if (n <= 0) return;
-    uint32_t carry_bit = 0;
+#if defined(AURA_X86)
+/* 16 flips at a time: their running XOR as 16 bitmap bits (carry: the last bit so far); the flips done */
+static AURA_TGT_AVX2 int64_t prefix_xor_bitmap_avx2(const int64_t *restrict flips, uint8_t *restrict dst_bits,
+                                                    int64_t n, uint32_t *carry_io) {
+    uint32_t carry_bit = *carry_io;
     int64_t i = 0;
-#if defined(AURA_HAS_AVX2) && defined(__PCLMUL__)
     const __m128i ones = _mm_set1_epi8(-1);
     for (; i + 16 <= n; i += 16) {
         uint8_t tmp[16];
@@ -3969,6 +4079,32 @@ static void simd_prefix_xor_bitmap(const int64_t *restrict flips, uint8_t *restr
         memcpy(dst_bits + (i >> 3), &out16, 2);
         carry_bit = (uint32_t)(out16 >> 15);
     }
+    *carry_io = carry_bit;
+    return i;
+}
+
+/* 32 flags at a time into bitmap bits (invert: bit = flag == 0); the flags done */
+static AURA_TGT_AVX2 int64_t pack_bitmap_avx2(const uint8_t *restrict src, int64_t n, uint8_t *restrict dst_bits,
+                                              int invert) {
+    int64_t i = 0;
+    const __m256i zero = _mm256_setzero_si256();
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        uint32_t eq0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero));
+        uint32_t bits = invert ? eq0 : ~eq0;
+        memcpy(dst_bits + (i >> 3), &bits, 4);
+    }
+    return i;
+}
+#endif
+
+/* Direct VPCLMULQDQ prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
+static void simd_prefix_xor_bitmap(const int64_t *restrict flips, uint8_t *restrict dst_bits, int64_t n) {
+    if (n <= 0) return;
+    uint32_t carry_bit = 0;
+    int64_t i = 0;
+#if defined(AURA_X86)
+    if (isa() >= ISA_AVX2) i = prefix_xor_bitmap_avx2(flips, dst_bits, n, &carry_bit);
 #endif
     uint8_t cur = (uint8_t)carry_bit;
     for (; i + 8 <= n; i += 8) {
@@ -4004,14 +4140,8 @@ static void pack_u8_to_bitmap(const uint8_t *restrict src, int64_t n, uint8_t *r
         return;
     }
     int64_t i = 0;
-#ifdef AURA_HAS_AVX2
-    const __m256i zero = _mm256_setzero_si256();
-    for (; i + 32 <= n; i += 32) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
-        uint32_t eq0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero));
-        uint32_t bits = invert ? eq0 : ~eq0;
-        memcpy(dst_bits + (i >> 3), &bits, 4);
-    }
+#if defined(AURA_X86)
+    if (isa() >= ISA_AVX2) i = pack_bitmap_avx2(src, n, dst_bits, invert);
 #endif
     for (; i + 8 <= n; i += 8) {
         uint8_t b = 0;
@@ -4047,25 +4177,37 @@ static inline void emit_nulls_col(const uint8_t *col_null, int64_t n, const Aura
     }
 }
 
+#if defined(AURA_X86)
+/* int64 copy with streaming stores (the output is too large to stay in cache) */
+static AURA_TGT_AVX2 void stream_i64_avx2(const int64_t *restrict src, int64_t n, int64_t *restrict dst) {
+    int64_t i = 0;
+    while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) { dst[i] = src[i]; i++; }
+    for (; i + 4 <= n; i += 4)
+        _mm256_stream_si256((__m256i *)(dst + i), _mm256_loadu_si256((const __m256i *)(src + i)));
+    for (; i < n; i++) dst[i] = src[i];
+}
+#endif
+
+#if defined(AURA_X86)
+/* Orders earlier streaming stores before later stores */
+static inline void nt_fence(void) { _mm_sfence(); }
+#endif
+
 static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *restrict dst, int use_nt, int do_fence) {
-    (void)use_nt; (void)do_fence;
     if (n <= 0) return;
-#ifdef AURA_HAS_AVX2
-    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
-        int64_t i = 0;
-        while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) { dst[i] = src[i]; i++; }
-        for (; i + 4 <= n; i += 4)
-            _mm256_stream_si256((__m256i *)(dst + i), _mm256_loadu_si256((const __m256i *)(src + i)));
-        for (; i < n; i++) dst[i] = src[i];
-        if (do_fence) _mm_sfence();
+#if defined(AURA_X86)
+    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0) && isa() >= ISA_AVX2) {
+        stream_i64_avx2(src, n, dst);
+        if (do_fence) nt_fence();
         return;
     }
 #endif
+    (void)use_nt; (void)do_fence;
     memcpy(dst, src, sizeof(int64_t) * (size_t)n);
 }
 
-#ifdef AURA_HAS_X86_DISPATCH
-static AURA_TARGET_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
+#if defined(AURA_X86)
+static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
                                                double *restrict dst, int use_nt, int do_fence) {
     double p10 = P10D[scale <= 18 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
@@ -4107,13 +4249,13 @@ static AURA_TARGET_AVX512 void emit_f64_avx512(const int64_t *restrict src, int6
     } else {
         for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
     }
-    if (aligned_nt && do_fence) _mm_sfence();
+    if (aligned_nt && do_fence) nt_fence();
 }
 
 /* ticks / 10^scale as doubles. True division, never a plain multiplication by the reciprocal: t / 10^s is
    correctly rounded, t * (1 / 10^s) is off by one ULP for roughly a third of decimal values. The FMA sequence
    below (see INV_P10D) gives exactly the quotient of the division for |t| <= 2^51; larger ticks divide. */
-static AURA_TARGET_FMA void emit_f64_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
+static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
                                          double *restrict dst, int use_nt, int do_fence) {
     double p10 = P10D[scale <= 18 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
@@ -4163,7 +4305,7 @@ static AURA_TARGET_FMA void emit_f64_fma(const int64_t *restrict src, int64_t n,
     } else {
         for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
     }
-    if (aligned_nt && do_fence) _mm_sfence();
+    if (aligned_nt && do_fence) nt_fence();
 }
 #endif
 
@@ -4174,38 +4316,11 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
         emit_i64_strip(src, n, (int64_t *)dst, use_nt, do_fence);
         return;
     }
-#ifdef AURA_HAS_AVX2
-    pthread_once(&g_il_once, il_lut_init);
-#ifdef AURA_HAS_X86_DISPATCH
-    if (g_has_avx512) { emit_f64_avx512(src, n, scale, dst, use_nt, do_fence); return; }
-    if (g_has_fma)    { emit_f64_fma(src, n, scale, dst, use_nt, do_fence); return; }
+#if defined(AURA_X86)
+    int v = isa();
+    if (v == ISA_AVX512) { emit_f64_avx512(src, n, scale, dst, use_nt, do_fence); return; }
+    if (v == ISA_AVX2) { emit_f64_fma(src, n, scale, dst, use_nt, do_fence); return; }
 #endif
-    double p10 = P10D[scale <= 22 ? scale : 0];
-    const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
-    const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
-    const __m256d vp10    = _mm256_set1_pd(p10);
-    const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
-    const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
-    int64_t i = 0;
-    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
-        while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) { dst[i] = (double)src[i] / p10; i++; }
-    }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
-    for (; i + 4 <= n; i += 4) {
-        __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
-        __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi64(vx, lim), _mm256_cmpgt_epi64(nlim, vx));
-        if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
-            __m256d vd = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx, magic_i)), magic_d);
-            if (scale != 0) vd = _mm256_div_pd(vd, vp10);
-            if (aligned_nt) _mm256_stream_pd(dst + i, vd);
-            else _mm256_storeu_pd(dst + i, vd);
-        } else {
-            for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j] / p10;
-        }
-    }
-    if (aligned_nt && do_fence) _mm_sfence();
-    for (; i < n; i++) dst[i] = (double)src[i] / p10;
-#else
     (void)use_nt; (void)do_fence;
     if (scale == 0) {
         for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
@@ -4213,7 +4328,6 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
         double p10 = P10D[scale <= 22 ? scale : 0];
         for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i] / p10;
     }
-#endif
 }
 
 /* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA & optional NT stream) */
@@ -7813,15 +7927,14 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
 /* One group run of ladder mode 2 (lead_run8): price p0 on row 0, then each row one tick plus its residual past
    the one before, negated by nm (all ones) for a falling side. Writes 8 rows whatever cnt is (the caller has
    room) and loops past 8; r has 8 readable items. */
-#if defined(AURA_HAS_AVX2)
-static inline __m256i pfx_add4_i64(__m256i x) { /* running sums of the 4 lanes */
+#if defined(AURA_X86)
+static AURA_TGT_AVX2 inline __m256i pfx_add4_i64(__m256i x) { /* running sums of the 4 lanes */
     const __m256i z = _mm256_setzero_si256();
     x = _mm256_add_epi64(x, _mm256_blend_epi32(_mm256_permute4x64_epi64(x, 0x90), z, 0x03));
     return _mm256_add_epi64(x, _mm256_blend_epi32(_mm256_permute4x64_epi64(x, 0x40), z, 0x0F));
 }
-#endif
-static inline void lead_run8(const int64_t *restrict r, uint64_t *restrict o, int64_t cnt, uint64_t p0, uint64_t nm) {
-#if defined(AURA_HAS_AVX2)
+static AURA_TGT_AVX2 inline void lead_run8_avx2(const int64_t *restrict r, uint64_t *restrict o, int64_t cnt,
+                                                uint64_t p0, uint64_t nm) {
     const __m256i one = _mm256_set1_epi64x(1), vm = _mm256_set1_epi64x((long long)nm);
     __m256i a = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)r), one);
     __m256i b = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)(r + 4)), one);
@@ -7835,21 +7948,25 @@ static inline void lead_run8(const int64_t *restrict r, uint64_t *restrict o, in
         for (int k = 1; k < 8; k++) c += (uint64_t)r[k] + 1;
         for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
     }
-#else
+}
+#endif
+static inline void lead_run8_scalar(const int64_t *restrict r, uint64_t *restrict o, int64_t cnt, uint64_t p0,
+                                    uint64_t nm) {
     uint64_t c = 0;
     o[0] = p0;
     for (int k = 1; k < 8; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
     for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
-#endif
 }
+typedef void (*LeadRun8Fn)(const int64_t *restrict, uint64_t *restrict, int64_t, uint64_t, uint64_t);
 
 /* Ladder mode 2 (7.5): every group run's first price against the group's lead price (init_px before the
    group's first row), the later rows one tick plus their residual past the row before; no book involved.
    Runs are short and groups empty at random, so each run writes 8 prices without a branch on its count
    (the next run overwrites the spill) and only longer runs loop. `res` must have 8 readable items past
    n_child; `px` is written only below n_child. */
-static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t *px, int64_t *const *gc,
-                               const int64_t *init_px, int64_t n_parent, int64_t n_child) {
+static inline __attribute__((always_inline)) void
+ladder_lead_prices_t(const AuraSchema *s, const int64_t *res, int64_t *px, int64_t *const *gc, const int64_t *init_px,
+                     int64_t n_parent, int64_t n_child, LeadRun8Fn lead_run8) {
     uint64_t lead[AURA_MAX_GROUPS], neg[AURA_MAX_GROUPS];
     uint8_t has[AURA_MAX_GROUPS] = {0};
     const int ng = s->num_groups;
@@ -7906,6 +8023,22 @@ static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t 
             pos += cnt;
         }
     }
+}
+
+/* ladder_lead_prices_t compiled for each variant (lead_run8 is a constant there, so it inlines) */
+#if defined(AURA_X86)
+static AURA_TGT_AVX2 void ladder_lead_prices_avx2(const AuraSchema *s, const int64_t *res, int64_t *px,
+                                                  int64_t *const *gc, const int64_t *init_px, int64_t n_parent,
+                                                  int64_t n_child) {
+    ladder_lead_prices_t(s, res, px, gc, init_px, n_parent, n_child, lead_run8_avx2);
+}
+#endif
+static void ladder_lead_prices(const AuraSchema *s, const int64_t *res, int64_t *px, int64_t *const *gc,
+                               const int64_t *init_px, int64_t n_parent, int64_t n_child) {
+#if defined(AURA_X86)
+    if (isa() >= ISA_AVX2) { ladder_lead_prices_avx2(s, res, px, gc, init_px, n_parent, n_child); return; }
+#endif
+    ladder_lead_prices_t(s, res, px, gc, init_px, n_parent, n_child, lead_run8_scalar);
 }
 
 /* str_counts[i]: dictionary size of STR slot i (ids on emitted rows are validated against it) */
@@ -9158,6 +9291,7 @@ static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
 
 int aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema) {
     if (!path) return AURA_ERR_ARGS;
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     AuraWriter *w = NULL;
     int rc = writer_init_common(&w, schema);
     if (rc != AURA_OK) return rc;
@@ -9168,6 +9302,7 @@ int aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *
 }
 
 int aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema) {
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     return writer_init_common(out, schema);
 }
 
@@ -10000,6 +10135,7 @@ static AuraFile *file_alloc(void) {
 
 int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
     if (!out || !data || len < 0) return AURA_ERR_ARGS;
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     if (len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
     AuraFile *f = file_alloc();
     if (!f) return AURA_ERR_NOMEM;
@@ -10013,6 +10149,7 @@ int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int ver
 
 int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (!out || !path) return AURA_ERR_ARGS;
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return AURA_ERR_IO;
     struct stat st;

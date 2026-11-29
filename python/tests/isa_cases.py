@@ -1,14 +1,16 @@
-"""Tables and reads for test_simd.py, run in a child process with AURA_LIB naming one build of the core.
+"""Tables and reads for test_isa.py, run in a child process with AURA_ISA naming one instruction-set variant.
 
-    python simd_cases.py simd               print the SIMD kernels of the core (aura_simd)
-    python simd_cases.py write DIR          write every case to DIR/<name>.aura
-    python simd_cases.py read DIR OUT       read every file in DIR in several ways, pickle the results to OUT
-    python simd_cases.py mutants DIR OUT    the same for damaged copies of the files (checksums not verified)
+    python isa_cases.py isa                     print the variant in use and the variants available
+    python isa_cases.py write DIR               write every case to DIR/<name>.aura
+    python isa_cases.py read OUT DIR...         read every file of every DIR in several ways, pickle to OUT
+    python isa_cases.py mutants OUT DIR         the same for damaged copies of the files (checksums not verified)
+    python isa_cases.py crc                     print the inputs on which aura_crc32 differs from zlib.crc32
 
-The data is deterministic, so two builds given the same arguments must produce the same files and results.
+The data is deterministic, so two variants given the same arguments must produce the same files and results.
 The tables are chosen to reach every SIMD kernel: symbol alphabets of 2 to 1000 values with and without
-contexts, dictionary residuals that fit int16, int32 and int64, constant and varying steps, flips, decimal and
-raw floats with nulls, 16-byte ids, strings, order books, and lengths around the 32-row interleave.
+contexts, dictionary residuals that fit int16, int32 and int64, escapes, copy and special symbols, constant and
+varying steps, flips, decimal floats at every scale, floats with exceptions and nulls, 16-byte ids, strings,
+trades, quotes, flat and wide order books, and lengths around the 32-row interleave.
 """
 from __future__ import annotations
 
@@ -157,6 +159,112 @@ def _contexts(n: int, seed: int) -> bytes:
     return data
 
 
+def _trades(n: int, seed: int) -> pa.Table:
+    rng = np.random.default_rng(seed)
+    px = np.round(30_000 + np.cumsum(rng.integers(-5, 6, n)) * 0.1, 1)
+    return pa.table({
+        "ts": pa.array(1_700_000_000_000_000 + np.cumsum(rng.integers(0, 5000, n)), pa.timestamp("us", tz="UTC")),
+        "id": pa.array(10_000_000 + np.arange(n) + np.cumsum(rng.random(n) < 0.01), pa.int64()),
+        "price": pa.array(px, pa.float64()),
+        "qty": pa.array(np.round(rng.integers(1, 100_000, n) * 1e-5, 5), pa.float64()),
+        "is_buyer_maker": pa.array(rng.random(n) < 0.5, pa.bool_()),
+        "symbol": pa.array(np.where(rng.random(n) < 0.9, "BTCUSDT", "ETHUSDT").tolist(), pa.string()),
+    })
+
+
+def _quotes(n: int, seed: int) -> pa.Table:
+    rng = np.random.default_rng(seed)
+    bid = 500_000 + np.cumsum(rng.integers(-2, 3, n))
+    ask = bid + rng.choice([1, 1, 1, 2, 3, 50], n)
+    return pa.table({
+        "ts": pa.array(1_700_000_000_000 + np.cumsum(rng.integers(0, 40, n)), pa.timestamp("ms", tz="UTC")),
+        "bid_px": pa.array(bid / 100, pa.float64()),
+        "bid_qty": pa.array(np.round(rng.integers(1, 9000, n) * 0.001, 3), pa.float64()),
+        "ask_px": pa.array(ask / 100, pa.float64()),
+        "ask_qty": pa.array(np.round(rng.integers(1, 9000, n) * 0.001, 3), pa.float64()),
+    })
+
+
+def _scales(n: int, seed: int) -> bytes:
+    """Decimal columns at every scale 0..18 through the C API (ticks up to 2^53, the FMA / division edges)."""
+    rng = np.random.default_rng(seed)
+    C = capi.C
+    slots, cols = [], []
+    for sc in range(19):
+        slots.append(dict(name=f"s{sc}", kind=C.AURA_KIND_FLOAT64, scale=sc))
+        t = rng.integers(-(1 << 53), 1 << 53, n) >> rng.integers(0, 54, n)
+        t[:8] = [0, 1, -1, 1 << 51, -(1 << 51), (1 << 52) + 1, 1 << 53, -(1 << 53)]
+        cols.append(t.astype(np.int64))
+    S = capi.schema(slots)
+    rc, data, _ = capi.write(S, [(n, 0, None, [(c, None, False) for c in cols])])
+    assert rc == 0, rc
+    return data
+
+
+def _lane_mix(rng: np.random.Generator, n: int, dict_vals: list, p_dict: float, p_copy: float, wide: bool) -> np.ndarray:
+    """Items drawn from a skewed dictionary, short-distance repeats, and escapes (some beyond 56 bits)"""
+    hi = np.where(wide & (rng.random(n) < 0.3), 1 << 62, 1 << 40)
+    x = rng.integers(-hi, hi)
+    kind = rng.random(n)
+    if dict_vals:
+        w = 0.6 ** np.arange(len(dict_vals))
+        pick = rng.choice(len(dict_vals), size=n, p=w / w.sum())
+        use = kind < p_dict
+        x[use] = np.asarray(dict_vals, np.int64)[pick[use]]
+    dist = rng.integers(1, 9, n)
+    for i in np.flatnonzero((kind >= p_dict) & (kind < p_dict + p_copy) & (np.arange(n) >= 8)):
+        x[i] = x[i - dist[i]]
+    return x
+
+
+# lane cases: (dictionary values, share of dictionary items, share of copies, wide escapes, nullable, unsigned)
+LANES = {
+    "int16_dict_copies": (list(range(-6, 7)), 0.55, 0.30, False, False, False),
+    "int16_dict_nulls": (list(range(0, 12)), 0.75, 0.0, False, True, False),
+    "int32_dict_copies": ([100_000 * k for k in range(1, 9)], 0.6, 0.25, False, False, False),
+    "int64_dict_nulls": ([(1 << 40) + k for k in range(10)], 0.7, 0.0, True, True, False),
+    "hot_cold_split": (list(range(40)), 0.95, 0.0, False, False, False),
+    "hot_cold_nulls": (list(range(40)), 0.9, 0.0, False, True, False),
+    "escapes_only_wide": ([], 0.0, 0.0, True, False, False),
+    "unsigned_dict": (list(range(0, 15)), 0.75, 0.0, False, False, True),
+}
+
+
+def lane_case(name: str, n: int = 140_000) -> tuple[bytes, np.ndarray, np.ndarray | None]:
+    """A one-column RAW file whose L_CDE lanes mix dictionary items, escapes, copies and special codes."""
+    dvals, p_dict, p_copy, wide, nullable, unsigned = LANES[name]
+    rng = np.random.default_rng(sum(map(ord, name)))
+    x = _lane_mix(rng, n, dvals, p_dict, p_copy, wide)
+    if unsigned:
+        x = np.abs(x)
+    nulls = (rng.random(n) < 0.08).astype(np.uint8) if nullable else None
+    C = capi.C
+    flags = (C.AURA_SF_NULLABLE if nullable else 0) | (C.AURA_SF_UNSIGNED if unsigned else 0)
+    S = capi.schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=flags, op=C.AURA_OP_RAW)])
+    rc, data, _ = capi.write(S, [(n, 0, None, [(x, nulls, False)])])
+    assert rc == 0, rc
+    return data, x, nulls
+
+
+def run_case(nullable: bool, n: int = 150_000) -> tuple[bytes, np.ndarray, np.ndarray | None]:
+    """A one-column file with L_RLE lanes: values held for 1 to 9 rows, with null runs"""
+    rng = np.random.default_rng(21 + nullable)
+    lens = rng.integers(1, 10, n)
+    reps = np.cumsum(lens)
+    nrun = int(np.searchsorted(reps, n)) + 1
+    vals = rng.integers(-5, 60, nrun).astype(np.int64)
+    x = np.repeat(vals, lens[:nrun])[:n]
+    nulls = None
+    if nullable:
+        nulls = np.repeat(rng.random(nrun) < 0.1, lens[:nrun])[:n].astype(np.uint8)
+    C = capi.C
+    S = capi.schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=C.AURA_SF_NULLABLE if nullable else 0,
+                          op=C.AURA_OP_RAW)])
+    rc, data, _ = capi.write(S, [(n, 0, None, [(x, nulls, False)])])
+    assert rc == 0, rc
+    return data, x, nulls
+
+
 def cases() -> dict[str, bytes]:
     n = 200_003  # four blocks; the last one ends off the 32-row interleave
     out: dict[str, bytes] = {}
@@ -174,6 +282,13 @@ def cases() -> dict[str, bytes]:
     out["wide"] = aura.write_bytes(_wide(70_003, 10))
     out["contexts"] = _contexts(n, 11)
     out["contexts_short"] = _contexts(1001, 12)
+    out["trades"] = aura.write_bytes(_trades(n, 13))
+    out["quotes"] = aura.write_bytes(_quotes(n, 14))
+    out["scales"] = _scales(70_001, 15)
+    for name in LANES:
+        out[f"lane_{name}"] = lane_case(name)[0]
+    for nullable in (False, True):
+        out[f"runs_{'nulls' if nullable else 'plain'}"] = run_case(nullable)[0]
     return out
 
 
@@ -230,7 +345,8 @@ def reads(data: bytes, verify: bool = True, quick: bool = False) -> dict[str, ob
     return out
 
 
-MUTANT_FILES = ("ints_default", "ints_n33", "floats", "nullable", "ids", "bools", "book", "wide", "contexts_short")
+MUTANT_FILES = ("ints_default", "ints_n33", "floats", "nullable", "ids", "bools", "book", "wide", "contexts_short",
+                "trades", "quotes", "lane_int16_dict_copies", "lane_hot_cold_nulls")
 
 
 def mutants(data: bytes, count: int = 12) -> list[bytes]:
@@ -244,34 +360,56 @@ def mutants(data: bytes, count: int = 12) -> list[bytes]:
     return out
 
 
-def _simd_name() -> str:
+def _isa() -> str:
     lib = aura._core.load_lib()
     lib.aura_simd.restype = ctypes.c_char_p
-    return lib.aura_simd().decode()
+    lib.aura_isa_list.restype = ctypes.c_char_p
+    return f"{lib.aura_simd().decode()} {lib.aura_isa_list().decode()}"
+
+
+def _crc_mismatches() -> list:
+    """aura_crc32 has PCLMUL, PMULL and CRC32-instruction paths for long inputs and short tails"""
+    import random
+    import zlib
+
+    lib = aura._core.load_lib()
+    lib.aura_crc32.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_uint32]
+    lib.aura_crc32.restype = ctypes.c_uint32
+    rnd = random.Random(7)
+    buf = rnd.randbytes(1 << 17)
+    cases = [(n, rnd.randrange(64), 0) for n in range(300)]
+    cases += [(rnd.randrange(1 << 16), rnd.randrange(64), rnd.randrange(1 << 32)) for _ in range(300)]
+    return [(n, off, seed) for n, off, seed in cases
+            if lib.aura_crc32(buf[off:off + n], n, seed) != zlib.crc32(buf[off:off + n], seed)]
 
 
 def main(argv: list[str]) -> None:
-    if argv[0] == "simd":
-        print(_simd_name())
+    if argv[0] == "isa":
+        print(_isa())
         return
-    mode, d = argv[0], Path(argv[1])
+    if argv[0] == "crc":
+        print(_crc_mismatches())
+        return
+    mode = argv[0]
     if mode == "write":
+        d = Path(argv[1])
         d.mkdir(parents=True, exist_ok=True)
         for name, data in cases().items():
             (d / f"{name}.aura").write_bytes(data)
         return
-    files = sorted(d.glob("*.aura"))
-    if mode == "read":
-        res = {p.stem: reads(p.read_bytes()) for p in files}
-    elif mode == "mutants":
-        res = {}
-        for p in files:
-            if p.stem in MUTANT_FILES:
-                for j, m in enumerate(mutants(p.read_bytes())):
-                    res[f"{p.stem}#{j}"] = reads(m, verify=False, quick=True)
-    else:
-        raise SystemExit(f"unknown mode {mode!r}")
-    with open(argv[2], "wb") as fh:
+    out, dirs = Path(argv[1]), [Path(x) for x in argv[2:]]
+    res = {}
+    for d in dirs:
+        for p in sorted(d.glob("*.aura")):
+            if mode == "read":
+                res[(d.name, p.stem)] = reads(p.read_bytes())
+            elif mode == "mutants":
+                if p.stem in MUTANT_FILES:
+                    for j, m in enumerate(mutants(p.read_bytes())):
+                        res[(d.name, f"{p.stem}#{j}")] = reads(m, verify=False, quick=True)
+            else:
+                raise SystemExit(f"unknown mode {mode!r}")
+    with open(out, "wb") as fh:
         pickle.dump(res, fh)
 
 

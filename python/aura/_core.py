@@ -217,15 +217,11 @@ def _cache_dir() -> Path:
     return d
 
 
-_X86_SIMD_FLAGS = ["-mavx2", "-mbmi2", "-mpopcnt", "-mpclmul"]
-
-
-def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
+def _build_from_source(csrc: Path) -> Path:
     """Compile csrc/aura.c for this machine into the cache (once per source, CPU and flags) and return its path.
 
-    simd=None follows AURA_NO_SIMD (set and not "0": portable code); True/False forces the SIMD kernels (AVX2 on
-    x86-64, NEON on arm64/aarch64) on or off. CC and CFLAGS are honoured (on Linux aarch64, for example,
-    CFLAGS=-march=armv8.2-a+crypto uses the CRC32 and PMULL kernels without asking the CPU first)."""
+    No instruction-set flags: the library holds every variant of its CPU family and picks one when it is
+    loaded (AURA_ISA forces one). CC and CFLAGS are honoured."""
     arch = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
     if arch not in ("x86_64", "aarch64"):
@@ -233,10 +229,7 @@ def _build_from_source(csrc: Path, simd: bool | None = None) -> Path:
             f"aura: unsupported CPU architecture {arch!r}; the codec core is built and tested only on x86-64 and "
             "arm64/aarch64"
         )
-    if simd is None:
-        simd = os.environ.get("AURA_NO_SIMD", "") in ("", "0")
-    flags = (_X86_SIMD_FLAGS if arch == "x86_64" else []) if simd else ["-DAURA_NO_SIMD"]
-    flags = shlex.split(os.environ.get("CFLAGS", "")) + flags
+    flags = shlex.split(os.environ.get("CFLAGS", ""))
     cc = os.environ.get("CC", "cc")
     h_bytes = (csrc / "aura.h").read_bytes()
     c_bytes = (csrc / "aura.c").read_bytes()

@@ -66,9 +66,8 @@ Reported by @lainlarp in #13 to #28.
 
 - arm64 is supported: Apple Silicon (macOS) and Linux arm64 (aarch64), for the Python package, the Rust
   crate and the `aura` tool. The file format is unchanged; every build writes and reads the same bytes.
-- `setup.py` and the Python package's build-on-import pick SIMD flags for the target CPU instead of
-  passing the x86 flags everywhere (a macOS universal2 build gives them to its x86-64 slice only), honour
-  `AURA_NO_SIMD=1` and `CFLAGS`, and key their build cache by compiler and flags.
+- `setup.py` and the Python package's build-on-import honour `CFLAGS` and key their build cache by
+  compiler and flags.
 - NEON kernels next to the AVX2 ones in the core: the interleaved rANS decoder (every alphabet, branch-free
   renormalization), the context check, `L_CDE` item resolution with and without special and copy symbols
   (any 64-bit dictionary, not only those that fit `int32`), prefix sums, the prefix XOR of flip lanes and the encoder's decimal rounding (`FCVTAS`
@@ -78,10 +77,24 @@ Reported by @lainlarp in #13 to #28.
   reads trades 2.24x and 2.25x as fast as the portable code on the macOS 15 and 26 runners and 1.34x on
   the Linux arm64 runner, quotes 1.60x, 1.92x and 1.22x, and order-book updates 1.22x, 1.24x and 1.12x;
   CRC32 runs at 20-24 GB/s on Apple Silicon and 16-17 GB/s on Linux arm64, against 1.5-2.3 GB/s.
+  (Measured with the then build-time choice of kernels; `python/tests/isa_bench.py` now compares the
+  variants of one build.)
 - `aura_simd()` (and `aura bench`) names the kernels a build uses on the running CPU.
-- `python/tests/test_simd.py` builds the core with and without its SIMD kernels and requires the same file
-  bytes and bit-identical reads, damaged files included; CI runs it on x86-64, Linux arm64 and macOS arm64,
-  and on Linux arm64 also with both builds under ASan and UBSan.
+- Instruction sets are chosen at run time, not at build time: one build holds every variant of its CPU
+  family (x86-64: scalar, AVX2, AVX-512; arm64: scalar, NEON with CRC32 / PMULL where the CPU has them; on
+  macOS read with `sysctlbyname`) and uses the best one the CPU has. The kernels carry target attributes,
+  so `build.rs`, `setup.py` and the build-on-import pass no `-m` flags, and a plain
+  `cc -std=c11 -O2 csrc/aura.c` builds a library that dispatches. `AURA_ISA=scalar|avx2|avx512|neon`
+  forces a variant; an unknown or unavailable one makes every open fail with the new `AURA_ERR_ISA`.
+  `aura_simd()` names the variant in use, `aura_isa_list()` the ones available. `AURA_NO_SIMD` and
+  `AURA_NO_AVX512` are gone. The encoder's decimal rounding (`f64_to_ticks`) is the same portable code on
+  every CPU, and the 16-byte lanes use BMI2 `PDEP` / `PEXT` in the x86 SIMD variants.
+- `python/tests/test_isa.py` writes the same tables (trades, quotes, flat and wide books, text, floats with
+  exceptions, nulls, every decimal scale, lane mixes) under every variant the machine runs and requires
+  byte-identical files and identical reads for every (writer, reader) pair, damaged files included;
+  `tests/isa.rs` does the same through the Rust binding. They replace the build-twice tests `test_simd.py`
+  and `test_simd_parity.py`; CI runs them on x86-64, Linux arm64 and macOS arm64, and the sanitizer jobs run
+  the suite under each `AURA_ISA`.
 - CI tests macOS 15 and 26 on Apple Silicon and Linux arm64 (gcc and clang, the Python suite, sanitizers)
   and builds arm64 wheels with cibuildwheel (not published). The x86-64 jobs are unchanged.
 - Fixed on the way: the Rust crate failed `clippy -D warnings` on Linux aarch64, where `c_char` is

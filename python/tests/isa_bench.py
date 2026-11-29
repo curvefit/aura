@@ -1,13 +1,13 @@
-"""Decode speed of the core built with its SIMD kernels against the portable build (AURA_NO_SIMD).
+"""Decode speed of every instruction-set variant of the core against the scalar one.
 
-    python python/tests/simd_bench.py [--rows N] [--rounds R]
+    python python/tests/isa_bench.py [--rows N] [--rounds R] [--columns] [--files F.aura ...]
 
-Writes a few synthetic tables (trades, quotes, order-book updates, small-alphabet integers), then times
-aura_file_read_blocks over every column (decimals as doubles, one thread) with and without checksum checks, and
-aura_crc32 over the whole file. Each build runs in a child process of its own (AURA_LIB); the builds alternate
-round by round, each child reports its best of 5 repetitions, and the table shows the median over rounds.
---columns adds each column decoded on its own (with the columns it is predicted from).
-AURA_SIMD_LIB and AURA_PORTABLE_LIB name prebuilt libraries to compare instead of building both from csrc/.
+Writes a few synthetic tables (trades, quotes, order-book updates, small-alphabet integers), or takes --files,
+then times aura_file_read_blocks over every column (decimals as doubles, one thread) with and without checksum
+checks, and aura_crc32 over the whole file. Each variant (AURA_ISA, every one this CPU runs) runs in a child
+process of its own; the variants alternate round by round, each child reports its best of 5 repetitions, and the
+table shows the median over rounds. --columns adds each column decoded on its own (with the columns it is
+predicted from). Pin it to one core (taskset) for stable numbers.
 """
 from __future__ import annotations
 
@@ -136,49 +136,57 @@ def main() -> None:
     ap.add_argument("--rows", type=int, default=2_000_000)
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--columns", action="store_true", help="also time each column on its own")
+    ap.add_argument("--files", nargs="*", help="time these .aura files instead of the synthetic tables")
     ap.add_argument("--child", nargs="*")
     a = ap.parse_args()
     if a.child is not None:
         child(a.child, a.columns)
         return
 
-    import aura
-    from aura import _core
+    import ctypes
 
-    libs = {}
-    for kind, simd in (("simd", True), ("portable", False)):
-        libs[kind] = os.environ.get(f"AURA_{kind.upper()}_LIB") or str(_core._build_from_source(_core._find_csrc(), simd=simd))
+    import aura
+
+    L = aura._core.load_lib()
+    L.aura_isa_list.restype = ctypes.c_char_p
+    variants = L.aura_isa_list().decode().split(",")
     with tempfile.TemporaryDirectory() as d:
-        files = [str(p) for p in write_all(a.rows, Path(d))]
-        runs: dict[str, list[dict]] = {k: [] for k in libs}
+        files = a.files or [str(p) for p in write_all(a.rows, Path(d))]
+        runs: dict[str, list[dict]] = {v: [] for v in variants}
         names = {}
         for r in range(a.rounds):
-            for kind in (list(libs) if r % 2 == 0 else list(libs)[::-1]):
-                env = dict(os.environ, AURA_LIB=libs[kind])
+            for v in (variants if r % 2 == 0 else variants[::-1]):
+                env = dict(os.environ, AURA_ISA=v)
                 env["PYTHONPATH"] = str(Path(aura.__file__).resolve().parent.parent) + os.pathsep + env.get("PYTHONPATH", "")
                 cmd = [sys.executable, __file__, *(["--columns"] if a.columns else []), "--child", *files]
                 res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
                 got = json.loads(res.stdout)
-                names[kind] = got["simd"]
-                runs[kind].append(got["files"])
+                names[v] = got["simd"]
+                runs[v].append(got["files"])
 
     def med(kind, f, key):
         return statistics.median(run[f][key] for run in runs[kind])
 
-    print(f"Decode benchmark: SIMD build = {names['simd']}, portable build = {names['portable']}; "
-          f"one thread, median of {a.rounds} rounds (each the best of 5)")
-    print(f"{'file':<10} {'rows':>9} {'MB':>6}  {'what':<11} {'SIMD ns/row':>11} {'portable':>9} {'speedup':>8}"
-          f"  {'file GB/s':>9} {'portable':>9}")
-    for f in runs["simd"][0]:
-        info = runs["simd"][0][f]
+    others = [v for v in variants if v != "scalar"]
+    print(f"Decode benchmark, variants {', '.join(names[v] for v in variants)}: one thread, median of {a.rounds} "
+          "rounds (each the best of 5); ns per row, speedup against scalar")
+    head = f"{'file':<14} {'rows':>9} {'MB':>6}  {'what':<16} {'scalar':>8}"
+    for v in others:
+        head += f" {v:>8} {'x':>6}"
+    print(head)
+    for f in runs["scalar"][0]:
+        info = runs["scalar"][0][f]
         rows, mb = info["rows"], info["bytes"] / 1e6
         keys = [("decode", "decode"), ("decode_crc", "decode+crc"), ("crc", "crc32")]
         keys += [(k, k[4:]) for k in info if k.startswith("col:")]
         for key, label in keys:
-            s, p = med("simd", f, key), med("portable", f, key)
-            rate = "" if key.startswith("col:") else f"  {info['bytes'] / s / 1e9:>9.2f} {info['bytes'] / p / 1e9:>9.2f}"
-            print(f"{f:<10} {rows:>9} {mb:>6.1f}  {label:<11} {s * 1e9 / rows:>11.2f} {p * 1e9 / rows:>9.2f} "
-                  f"{p / s:>7.2f}x{rate}")
+            base = med("scalar", f, key)
+            line = f"{f:<14} {rows:>9} {mb:>6.1f}  {label[:16]:<16} {base * 1e9 / rows:>8.2f}"
+            for v in others:
+                t = med(v, f, key)
+                line += f" {t * 1e9 / rows:>8.2f} {base / t:>5.2f}x"
+            print(line)
+    print(json.dumps({v: runs[v] for v in variants}), file=sys.stderr)
 
 
 if __name__ == "__main__":

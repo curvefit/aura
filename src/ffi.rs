@@ -76,6 +76,7 @@ pub const AURA_ERR_CRC: c_int = -5;
 pub const AURA_ERR_VERSION: c_int = -6;
 pub const AURA_ERR_SCHEMA: c_int = -7;
 pub const AURA_ERR_OVERFLOW: c_int = -8;
+pub const AURA_ERR_ISA: c_int = -9;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -404,4 +405,5 @@ extern "C" {
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;
     pub fn aura_simd() -> *const c_char;
+    pub fn aura_isa_list() -> *const c_char;
 }

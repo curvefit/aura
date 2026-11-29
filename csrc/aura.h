@@ -110,7 +110,8 @@ enum {
     AURA_ERR_CRC       = -5,
     AURA_ERR_VERSION   = -6,
     AURA_ERR_SCHEMA    = -7,
-    AURA_ERR_OVERFLOW  = -8
+    AURA_ERR_OVERFLOW  = -8,
+    AURA_ERR_ISA       = -9  /* AURA_ISA names an instruction set this CPU or build does not have */
 };
 
 typedef struct {
@@ -469,12 +470,17 @@ int  aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t
 int  aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx);
 void aura_scanner_close(AuraScanner *sc);
 
-/* Utility: CRC32 (zlib-compatible, PCLMUL accelerated) & error string */
+/* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
 uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);
 const char *aura_strerror(int err);
-/* The SIMD kernels this build of the core uses on this CPU: "avx2", "neon", "neon+crc32+pmull", ... or "none"
-   for the portable code. Every build reads and writes the same bytes. */
+/* Instruction sets. One build holds every variant of its CPU family and uses the best the CPU has, or the one the
+   AURA_ISA environment variable names (scalar, avx2, avx512 on x86-64; scalar, neon on arm64), chosen at the
+   first call into the library. Every variant writes and reads the same bytes. An AURA_ISA value that is unknown
+   or not available makes every file and writer open fail with AURA_ERR_ISA.
+   aura_simd: the variant in use ("scalar", "avx2", "avx512", "neon", "neon+crc32+pmull", ...), or
+   "invalid AURA_ISA". aura_isa_list: the variants this CPU and build can run, comma separated. */
 const char *aura_simd(void);
+const char *aura_isa_list(void);
 
 #ifdef __cplusplus
 }
