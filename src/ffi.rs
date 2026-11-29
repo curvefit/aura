@@ -63,7 +63,6 @@ pub const AURA_ORDER_F16: c_int = 5;
 
 pub const AURA_KEY_NONE: u8 = 0;
 pub const AURA_KEY_GROUP_PRICE: u8 = 1;
-pub const AURA_KEY_DIRECT: u8 = 2;
 
 pub const AURA_PROFILE_FAST: u8 = 0;
 pub const AURA_PROFILE_DEFAULT: u8 = 1;

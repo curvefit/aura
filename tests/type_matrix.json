@@ -1,17 +1,17 @@
 {
  "about": "SHA-256 of the files of the cross-binding type matrix (python/tests/test_typed.py::cross_binding_table, tests/type_matrix.rs): every binding must write these bytes for these rows. A format change updates them (regenerate with the Python test helper and check the Rust test agrees).",
- "format_version": 4,
+ "format_version": 5,
  "files": {
-  "all": "c53a70a9e4c3766fbaacfc3b600be9c107072afc966530767b7f15ae272de61a",
-  "ts": "d9dd8e22ffbf400aa4998adc1eb6780e01ed49dc6c93da2cebfe786df20a1103",
-  "i64": "7e58c292cf0cc2dc728685aae9f0f28642f82d270154a449e1cd06a47b426630",
-  "px": "f51fd8d2054cc01c0da0cc1e15ce81d77ee45c96954302048cf934017d7f0d32",
-  "raw": "28b9def44fa7a2591dccb924520ac1a106017dc36994f2d8900ec6475c8e68d5",
-  "flag": "8ec130a0fde7444a3e4ff30a382afe2ffe0134fde174bb9de60f5bac556787cb",
-  "sym": "8e7e7c65feac78d0352c689c0aea52bcf188e6cbcbe99e21fc9727ef8352ef22",
-  "blob": "e6ea0a9d7461b2291b7e454e14a0d9fed563f5d51e9a7b756c6398ae46b53a5e",
-  "id": "cb637c72a118bb2fd3b1071d8bf1f2480528b7a6a158437bbdf52bf537a671c9",
-  "dec": "f4a20382a960ad784151d6af3c2f1134faa5a1c8f6abac53061ee91ed39f7dfe",
-  "opt": "cb72b59914a522de9b5f027597cd6aa40454748b2e04f409c9f05738646df155"
+  "all": "b9492ed3b3708fd64739b958fac86c59f8611bd4bebfbd8e40e1a5b13a616918",
+  "ts": "edb925751217d9930bc37c7b9700663c04872c8f10c09c657c2fee78ec900b98",
+  "i64": "6bf509f8f8a10b82470806e8f660cf04c5cd0281b088f33a480d468490fbbaf0",
+  "px": "cbf13147520e29d4de7b048206a934e6b5f64b18ac3c2b4b69de2105de8646bc",
+  "raw": "54560221626aaea47ef8a500000f95c2b796556d3bf2a44fe2f7721b6c13180e",
+  "flag": "ecc84eae0248254bcd987490d66161d27f57f4a289ef07c468ad6860436f0e92",
+  "sym": "4eebea04eb402756492296a04cc53a25ea8c0dd98f0bf4ca17b9a43291bfb41c",
+  "blob": "04e93622e84cc1bdfa02e2f27071f4f76fa998bb54d11d0b9b8784baf5da1e3b",
+  "id": "cc4899604e32ca40760f5986f34b0ca9e659ee7be2177fba34166a632129d250",
+  "dec": "c9da290dc83699b789f6be144311cea75c26f72f7e51b28bd166de378647455f",
+  "opt": "ab977d077779466575655d443309a3a6236382c69c8724270e5384f401654e5c"
  }
 }

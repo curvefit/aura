@@ -816,45 +816,38 @@ done:
    Each candidate is priced with the real lane coder on the sample against the generic plan, and replaces
    it only when at least 1% cheaper, as everywhere in the planner, whatever the column is called. */
 
-/* STATE items of column i on the sample, exactly as encode_block forms them in the first block: the book is
-   keyed like the planned state columns (by the key column of the primary one, per group under GROUP_PRICE)
-   and replays the primary column, which decides what a snapshot clears, next to column i. */
+/* STATE items of column i on the sample, exactly as encode_block forms them in the first block: the rows' level
+   numbers (7.4, from an empty starting book) index arrays that replay the primary column, which decides what a
+   snapshot clears, next to column i. */
 static int64_t plan_state_residuals(const AuraSchema *s, uint32_t i, int prim, int snap_column, int64_t mp,
-                                    int64_t mc, int64_t *const *sample, const int64_t *const *group_counts,
+                                    int64_t mc, int64_t *const *sample, int64_t *const *group_counts,
                                     int64_t *r, uint8_t *spc) {
     int key_column = s->columns[prim].ref_a;
     if (key_column < 0 || key_column >= (int)s->num_columns || !sample[key_column]) return -1;
-    BookHT b = {0};
-    if (bht_init(&b, 1024) < 0) return -1;
-    const int64_t *pq = sample[prim], *x = sample[i], *keys = sample[key_column];
-    const int64_t *snap = (snap_column >= 0) ? sample[snap_column] : NULL;
-    int64_t pos = 0;
-    for (int64_t m = 0; m < mp && pos < mc; m++) {
-        int is_snap = snap && snap[m] != 0;
-        if (is_snap) b.gen++;
-        for (int g = 0; g < s->num_groups; g++) {
-            uint8_t kg = (s->key_mode == AURA_KEY_GROUP_PRICE) ? (uint8_t)g : 0;
-            for (int64_t k = 0; k < group_counts[g][m] && pos < mc; k++, pos++) {
-                BookEnt *e = bht_get_or_insert(&b, kg, keys[pos]);
-                if (!e) { bht_free(&b); return -1; }
-                if (is_snap) e->gen = b.gen;
-                for (int sc = 0; sc < 2; sc++) {
-                    int64_t v = sc ? x[pos] : pq[pos], cur = e->curr[sc], prv = e->prev[sc], res = 0;
-                    uint8_t code;
-                    if (v == 0) code = 1;                       /* wipe */
-                    else if (v == cur) code = 3;                /* same */
-                    else if (prv != 0 && v == prv) code = 2;    /* undo */
-                    else { code = 0; res = wdiff(v, cur); }     /* delta */
-                    if (code != 3) { e->prev[sc] = cur; e->curr[sc] = v; }
-                    if (sc) { spc[pos] = code; r[pos] = res; }
-                }
-                bht_sync_live(&b, e);
-            }
-        }
-        if (is_snap) bht_finish_snapshot(&b, 2, 0, s->num_groups);
+    int64_t rows = 0;
+    for (int64_t m = 0; m < mp; m++)
+        for (int g = 0; g < s->num_groups; g++) rows += group_counts[g][m];
+    if (rows != mc) return -1;
+    LevelLayout lay;
+    memset(&lay, 0, sizeof(lay));
+    int64_t *tab = NULL, *lvl = (int64_t *)malloc(sizeof(int64_t) * (size_t)(mc + 1));
+    if (!lvl || book_levels(s, mp, mc, group_counts, sample[key_column], NULL, &lay, &tab, lvl) < 0) {
+        free(lvl); return -1;
     }
-    bht_free(&b);
-    return pos;
+    size_t cells = 2 * (size_t)(lay.T ? lay.T : 1);
+    int64_t *cur = (int64_t *)calloc(cells, sizeof(int64_t)), *prv = (int64_t *)calloc(cells, sizeof(int64_t));
+    uint32_t *stamp = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(lay.T ? lay.T : 1));
+    int64_t rep = -1;
+    if (cur && prv && stamp) {
+        const int64_t *vals[2] = {sample[prim], sample[i]};
+        int64_t *res[2] = {NULL, r};
+        uint8_t *sp[2] = {NULL, spc};
+        rep = 0;
+        book_state_items(mp, s->num_groups, group_counts, lvl, snap_column >= 0 ? sample[snap_column] : NULL, 2, vals,
+                         lay.T, cur, prv, stamp, res, sp, &rep);
+    }
+    free(cur); free(prv); free(stamp); free(lvl); free(tab);
+    return rep < 0 ? -1 : mc;
 }
 
 static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, int state_ok, int64_t mp,
@@ -894,8 +887,7 @@ static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, 
             if (bytes != INT64_MAX && (double)bytes < best * 0.99) { best = (double)bytes; choice = 1 + pass; }
         }
     }
-    if (state_ok && plan_state_residuals(s, i, prim, snap_column, mp, mc, sample,
-                                         (const int64_t *const *)group_counts, rd, spc) == n) {
+    if (state_ok && plan_state_residuals(s, i, prim, snap_column, mp, mc, sample, group_counts, rd, spc) == n) {
         AuraColumn keep = *sl;
         sl->pred_op = AURA_OP_STATE;
         sl->ctx_mode = AURA_CTX_DEPTH8;
@@ -1058,7 +1050,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
             }
             if (child_px_idx >= 0 && primary_child_qty < 0 && dom[i] == 3 && !nullable_child) {
                 sl->pred_op  = AURA_OP_STATE;
-                sl->ref_a    = (uint8_t)child_px_idx;
+                sl->ref_a    = (uint16_t)child_px_idx;
                 sl->ctx_mode = AURA_CTX_DEPTH8;
                 primary_child_qty = (int)i;
                 if (s->key_mode == AURA_KEY_NONE) s->key_mode = AURA_KEY_GROUP_PRICE;

@@ -40,7 +40,7 @@ def test_price_ladder_without_a_quantity_column_decodes_block_by_block():
     """A book with prices but no state column: every block must decode without the blocks before it."""
     m = 6
     S = schema([dict(name="ts", kind=0, op=RAW), dict(name="price", kind=0, axis=1, op=LADDER, cm=0)],
-               num_groups=1, block_target=2, ts_column=0)
+               num_groups=1, block_target=2, ts_column=0, key_mode=C.AURA_KEY_GROUP_PRICE)
     px = np.array([1000, 1010, 1020, 1030, 1040, 1050], np.int64)
     rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(px)])])
     assert rc == 0
@@ -68,35 +68,23 @@ def test_scratch_buffers_follow_the_file_being_read():
         assert vals[1].tolist() == q.tolist()
 
 
-def test_direct_key_state_column_can_be_read_alone():
-    m = 8
-    S = schema([dict(name="ts", kind=0), dict(name="order_id", kind=0, axis=1, op=RAW),
-                dict(name="qty", kind=0, axis=1, op=STATE, ra=1), dict(name="price", kind=0, axis=1, op=LADDER)],
-               num_groups=1, key_mode=C.AURA_KEY_DIRECT)
-    oid = [1, 2, 1, 3, 2, 1, 4, 4]
-    qty = np.array([5, 6, 7, 8, 9, 10, 11, 12], np.int64)
-    rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(oid), i64(qty), i64(np.arange(100, 108))])])
-    assert rc == 0
-    both, _ = read_i64(data, {2: m, 3: m})
-    alone, _ = read_i64(data, {2: m})
-    assert both[2].tolist() == qty.tolist() and alone[2].tolist() == qty.tolist()
-
-
-def test_second_state_column_of_a_direct_key_book_can_be_read_alone():
-    rng = np.random.default_rng(31)
-    m = 5000
-    S = schema([dict(name="ts", kind=0), dict(name="order_id", kind=0, axis=1, op=RAW),
-                dict(name="qty", kind=0, axis=1, op=STATE, ra=1), dict(name="flags", kind=0, axis=1, op=STATE, ra=1)],
-               num_groups=1, key_mode=C.AURA_KEY_DIRECT, block_target=512)
-    oid = rng.integers(1, 40, m)
-    qty, flg = rng.integers(0, 6, m), rng.integers(0, 3, m)
-    rc, data, _ = write(S, [(m, m, [np.ones(m, np.int64)], [i64(np.arange(m)), i64(oid), i64(qty), i64(flg)])])
-    assert rc == 0
-    both, _ = read_i64(data, {2: m, 3: m})
-    second, _ = read_i64(data, {3: m})
-    first, _ = read_i64(data, {2: m})
-    assert both[2].tolist() == qty.tolist() and both[3].tolist() == flg.tolist()
-    assert second[3].tolist() == flg.tolist() and first[2].tolist() == qty.tolist()
+def test_state_columns_belong_to_a_price_level_book():
+    """A STATE column holds a value per price level of the book (7.1): it refers to the LADDER column, in a schema
+    whose book type is the L2 price-level book. Anything else is refused when the writer opens."""
+    cases = [
+        ([dict(name="ts", kind=0), dict(name="order_id", kind=0, axis=1, op=RAW),
+          dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], 1),            # keyed by another column, no book
+        ([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER), dict(name="id", kind=0, axis=1, op=RAW),
+          dict(name="qty", kind=0, axis=1, op=STATE, ra=2)], 1),            # ref_a is not the LADDER column
+        ([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
+          dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], 0),            # book type none
+        ([dict(name="ts", kind=0), dict(name="px", kind=0, axis=1, op=LADDER),
+          dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], 2),            # no such book type
+    ]
+    for cols, km in cases:
+        S = schema(cols, num_groups=1, key_mode=km)
+        rc, _, _ = write(S, [])
+        assert rc == -7, (cols, km)  # AURA_ERR_SCHEMA
 
 
 def test_eight_state_columns_round_trip():

@@ -43,18 +43,6 @@ int aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, u
     return idx;
 }
 
-/* The LADDER column of a book whose blocks carry a ladder mode byte (4.2): LADDER, a STATE column, groups and
-   price keys; -1 when there is none. Ladder mode 2 (AURA_LADDER_LEAD, prefix flag AURA_F_LADDER_LEAD)
-   exists only there. */
-static int schema_book_ladder(const AuraSchema *s) {
-    int lad = -1, st = 0;
-    for (uint32_t i = 0; i < s->num_columns; i++) {
-        if (s->columns[i].pred_op == AURA_OP_LADDER && lad < 0) lad = (int)i;
-        st |= s->columns[i].pred_op == AURA_OP_STATE;
-    }
-    return (lad >= 0 && st && s->num_groups > 0 && s->key_mode == AURA_KEY_GROUP_PRICE) ? lad : -1;
-}
-
 /* The logical type of a column against how it is stored (docs/SPEC.md 3.4): type parameters in range, the
    physical kind and scale the type allows, the holding hint, and the positions a permutation. */
 static int logical_index_type(uint8_t t) { return t >= AURA_T_INT8 && t <= AURA_T_UINT64; }
@@ -146,7 +134,7 @@ static int validate_schema(const AuraSchema *s) {
         if (sl->ctx_mode > AURA_CTX_PRICE_PATH5 && sl->ctx_mode != AURA_CTX_AUTO) return AURA_ERR_SCHEMA;
     }
     if (has_child && s->num_groups == 0) return AURA_ERR_SCHEMA;
-    if (s->key_mode > AURA_KEY_DIRECT || s->profile > AURA_PROFILE_SMALL) return AURA_ERR_SCHEMA;
+    if (s->key_mode > AURA_KEY_GROUP_PRICE || s->profile > AURA_PROFILE_SMALL) return AURA_ERR_SCHEMA;
     if (s->block_target == 0 || s->block_target > (1u << 24)) return AURA_ERR_SCHEMA;
     if (!validate_logical(s)) return AURA_ERR_SCHEMA;
 
@@ -209,6 +197,15 @@ static int validate_schema(const AuraSchema *s) {
             uint8_t op = s->columns[i].pred_op;
             if (op != AURA_OP_LADDER && op != AURA_OP_STATE) return AURA_ERR_SCHEMA;
         }
+        /* A book is an L2 price-level book (the book type is the header's key_mode): the LADDER column holds the
+           prices, and every STATE column a value per price level, so it refers to the LADDER column */
+        int lad = -1;
+        for (uint32_t i = 0; i < s->num_columns; i++)
+            if (s->columns[i].pred_op == AURA_OP_LADDER) lad = (int)i;
+        if (lad >= 0 && s->key_mode != AURA_KEY_GROUP_PRICE) return AURA_ERR_SCHEMA;
+        for (uint32_t i = 0; i < s->num_columns; i++)
+            if (s->columns[i].pred_op == AURA_OP_STATE && (lad < 0 || s->columns[i].ref_a != (uint8_t)lad))
+                return AURA_ERR_SCHEMA;
     }
     if (s->ts_column >= 0) {
         if ((uint32_t)s->ts_column >= s->num_columns) return AURA_ERR_SCHEMA;
@@ -251,19 +248,15 @@ static void compute_deps_masks(const AuraSchema *s, AuraMask deps[AURA_MAX_COLUM
         }
         deps[i] = m;
     }
-    /* The STATE columns share one keyed table (an entry is made, emptied and evicted for all of them at once),
-       so none of them can be replayed without the others. With price keys the LADDER column reads the best
-       prices kept in that table and joins the set. */
+    /* The STATE columns share one book (a snapshot clears a level for all of them at once, where the first one
+       rests), so none of them is replayed without the others. The LADDER column decodes on its own: its level
+       numbers come from the block's bytes, never from the book. */
     if (primary_state_column >= 0) {
         AuraMask set = {{0}}, joint = {{0}};
         for (uint32_t i = 0; i < s->num_columns; i++) {
             if (s->columns[i].pred_op != AURA_OP_STATE) continue;
             mask_set(&set, i);
             mask_or(&joint, &deps[i]);
-        }
-        if (ladder_column >= 0 && s->key_mode == AURA_KEY_GROUP_PRICE) {
-            mask_set(&set, (uint32_t)ladder_column);
-            mask_or(&joint, &deps[ladder_column]);
         }
         /* Propagate to every column that depends on a member (including the members themselves) */
         for (uint32_t i = 0; i < s->num_columns; i++)

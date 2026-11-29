@@ -34,9 +34,6 @@ AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
-AURA_LADDER_LEAD = 0x01  # AuraColumn.pred_param of a LADDER column: prices coded without the book (ladder mode 2)
-AURA_LADDER_LEAD_AUTO = 0x02  # ... in the blocks where that costs little (the writer chooses per file)
-AURA_LADDER_PREV = 0x04  # AuraColumn.pred_param of a LADDER column: prices walked over the previous message's (mode 3)
 
 AURA_ORDER_AUTO = 0
 AURA_ORDER_INT64 = 1
@@ -88,7 +85,6 @@ AURA_CTX_AUTO = 255
 
 AURA_KEY_NONE = 0
 AURA_KEY_GROUP_PRICE = 1
-AURA_KEY_DIRECT = 2
 
 AURA_PROFILE_FAST = 0
 AURA_PROFILE_DEFAULT = 1

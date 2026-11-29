@@ -6,12 +6,35 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Format
 
-- Format version 3. It is version 2 plus the two opt-in ladder modes for order-book prices (prefix flags
-  `0x04` and `0x08`). Files of versions 1 and 2 are refused with an error that says to write the data again
-  from its source.
+- Format version 5: logical types in the column descriptions, two-byte column numbers. Every column
+  description holds the caller's position, the logical type (24 types with their parameters: unit, zone,
+  decimal width/precision, fixed width) and how Arrow held it; `aura:types` JSON is gone. `ts_column`,
+  `ref_a`, `ref_b`, `ctx_column` and `cond_column` are `u16` (`0xFFFF` none); this build holds 1024 columns.
+  The reader refuses descriptions that do not fit their stored kind and values outside narrow types. NaN in
+  decimal float columns is an exception (the NaN mark and NaN-as-null are gone); text stored as numbers is
+  dictionary text until it returns in the core. Files of versions 1 to 4 are refused.
+- Format version 4: order books by price level number. Every block of a book stores a table of the prices it
+  uses (its rows' and its starting book's) and its rows' prices as level numbers, ranks in that table, coded
+  against the previous message's own levels in one of two modes chosen per block; the starting book is stored
+  by level number. Nothing is coded against the book, so prices read without the replay, and the reader replays
+  into arrays indexed by level number (no hash table; a depth view's cost no longer grows with the number of
+  resting levels). The ladder modes and prefix flags `0x04` / `0x08` of version 3 are gone. Files of versions
+  1 to 3 are refused with an error that says to write the data again from its source.
 
 ### API
 
+- The core decides how columns are stored: `aura_writer_open` / `aura_writer_write` take column names, logical
+  types (`AuraColumnSpec`, `AuraLogical`) and Arrow-layout buffers (`AuraArrayIn`), plan from the first
+  `block_rows` rows (one-shot and streamed writes give the same bytes), and report errors through
+  `aura_last_error()`. Python and Rust write byte-identical files (`tests/type_matrix.json`).
+- Removed from Python: `Schema`, the presets `trades` / `quotes` / `candles` / `book`, `lossy=`, `schema=`,
+  `groups=`, `child_data=`, `group_by=`, the binding's planner and type metadata. Removed from Rust: the
+  presets `trades` / `quotes` / `candles`, `plan_f64_scale`, `Writer::set_float_rounding`,
+  `WriteOptions::round_floats`; new `Writer::open` / `Writer::open_memory` (typed writes).
+- Removed with the book format: `write_book(..., price_coding=)` (and on `aura.write` / `aura.write_bytes`),
+  `AURA_LADDER_LEAD`, `AURA_LADDER_LEAD_AUTO`, `AURA_LADDER_PREV`, `AURA_F_LADDER_LEAD`, `AURA_F_LADDER_PREV`
+  and `AURA_KEY_DIRECT` (a `STATE` column now belongs to the price-level book and refers to its `LADDER`
+  column). New: `aura_writer_book_counts`, what left the common book path per file.
 - "Slot" is now "column" everywhere it meant a column: the C API (`AuraColumn`, `AuraSchema.columns`,
   `num_columns`, `column_flags`, `ctx_column`, `cond_column`, `ts_column`, `AURA_MAX_COLUMNS`, the column
   flags `AURA_COL_*`, `aura_schema_add_column`, `aura_file_column_bytes`), the Rust crate

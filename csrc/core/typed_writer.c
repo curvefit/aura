@@ -569,7 +569,7 @@ static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, 
     BufW out = {0};
     int64_t mn = 0, mx = 0, bytes = -1;
     if (aura_plan_auto(ps, n, 0, NULL, &cin) == AURA_OK &&
-        encode_block(ps, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
+        encode_block(ps, NULL, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
         bytes = out.len;
     free(out.data);
     free(ps);
@@ -917,7 +917,6 @@ static int typed_plan(AuraWriter *w, int more) {
     }
     rc = validate_schema(sc);
     if (rc != AURA_OK) return terr(rc, "internal error: the planned columns do not form a valid schema");
-    if (bht_init(&w->bht, 4096) < 0) return terr(AURA_ERR_NOMEM, "out of memory");
     for (uint32_t m = 0; m < t->nmeta; m++) {
         rc = aura_writer_set_meta(w, t->meta[m].key, t->meta[m].value, t->meta[m].value_len);
         if (rc != AURA_OK) return terr(rc, "metadata key '%s' cannot be stored", t->meta[m].key);

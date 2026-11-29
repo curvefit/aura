@@ -1,7 +1,7 @@
-# Aura File Format Specification (format version 4)
+# Aura File Format Specification (format version 5)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 4` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 5` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
@@ -84,8 +84,8 @@ For such a block a reader that needs the other end looks at the block's times
 ### 1.4 Blocks
 
 Rows are stored in blocks. A block holds a run of consecutive parent rows together with all of their
-child rows. Every block decodes on its own: predictor state, the order-book state and the ladder lead
-prices all start fresh at each block, from values stored in the block itself.
+child rows. Every block decodes on its own: predictor state and the order book start fresh at each block, from
+values stored in the block itself (an order book from the block's level table and starting book, 7.4).
 
 The reference writer gathers rows into blocks so that block boundaries do not depend on how the input
 was split into batches (`writer_emit`, `stage_append`, `writer_flush_stage`). A block is closed when it
@@ -217,8 +217,8 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `4` (`AURA_VERSION`) |
-| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. `0x04` (`AURA_F_LADDER_LEAD`): at least one block codes the book's prices without the book (ladder mode 2, 7.5), and only with this flag may a block do so; only in a schema with a ladder mode byte (4.2). `0x08` (`AURA_F_LADDER_PREV`): likewise for ladder mode 3 (7.5): at least one block uses it, and only with this flag may a block do so; the same condition. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
+| 4 | version | `u8` | `5` (`AURA_VERSION`) |
+| 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the header that follows |
 | 12 | `header_crc32` | `u32` | See 2.4 |
@@ -233,7 +233,7 @@ The header fields, in order:
 | `num_groups` | `u8` | `0 ..= 8` |
 | groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes), direction (`u8`, read as `int8`) |
 | `ts_column` | `u16` | Time column number, or `0xFFFF` for none |
-| `key_mode` | `u8` | `AURA_KEY_NONE` = 0, `AURA_KEY_GROUP_PRICE` = 1, `AURA_KEY_DIRECT` = 2 (section 7) |
+| `key_mode` | `u8` | The book type (7.1): `AURA_KEY_NONE` = 0 (no book), `AURA_KEY_GROUP_PRICE` = 1 (L2 price-level book) |
 | `meta_count` | `uv` | `0 ..= 32` |
 | metadata | | `meta_count` times: key (`uv` length `0 ..= 4096`, then the bytes), value (`uv` length `0 ..= 2^26`, then the bytes) |
 | columns | | `num_columns` column descriptors (3.3) |
@@ -265,12 +265,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 `u16` fields are little-endian.
 
 The `AuraColumn` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
-`pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3); for the
-first `LADDER` column `AURA_LADDER_LEAD` (`0x01`) or `AURA_LADDER_LEAD_AUTO` (`0x02`), which ask the writer for
-ladder mode 2 (7.5; `LEAD_AUTO` may also choose mode 3), or `AURA_LADDER_PREV` (`0x04`, which wins), which
-asks for mode 2 or 3. Whether a block took mode 2 or mode 3 is stored as the prefix flags `AURA_F_LADDER_LEAD`
-and `AURA_F_LADDER_PREV`, and the reader sets `AURA_LADDER_LEAD` and `AURA_LADDER_PREV` in `pred_param` of the
-`LADDER` column from them.
+`pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3).
 
 ### 3.4 Schema rules (`validate_schema`)
 
@@ -286,7 +281,7 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
    earlier columns, so columns can be decoded in index order.
 4. `NULLABLE` is not allowed on a `LADDER` or `STATE` column.
 5. A child column requires `num_groups >= 1`. (Groups without child columns are allowed.)
-6. `key_mode <= 2`. The writer also requires `profile <= 2`. `1 <= block_target <= 2^24`.
+6. `key_mode <= 1`. The writer also requires `profile <= 2`. `1 <= block_target <= 2^24`.
 7. At most one column has `SNAP_CLEAR`. That column is on the parent axis, has kind `BOOL` or `INT64`, and
    comes before the first child column.
 8. `REF_OK(ref_a)` for `SIGNED_STEP`, `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT`, `STATE`,
@@ -304,8 +299,9 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     and its logical type is an integer, `FLOAT16`, `FLOAT32`, `FLOAT64`, `TIMESTAMP`, `DATE32` or `DATE64`.
 16. At most one `LADDER` column and at most 8 `STATE` columns (`MAX_STATE_COLS`). The `LADDER` and `STATE`
     columns are contiguous: every column between the first and the last of them is itself `LADDER` or
-    `STATE`. The book is replayed once, at the last of these columns (7.2), so a column in between could not
-    read the values it would refer to.
+    `STATE`. The book is replayed once, at the last of these columns (7.6), so a column in between could not
+    read the values it would refer to. A schema with a `LADDER` column has `key_mode == AURA_KEY_GROUP_PRICE`,
+    and every `STATE` column has `ref_a` = the `LADDER` column (7.1).
 17. An `EXCEPTIONS` column has kind `FLOAT64` with `scale <= 18`, or kind `INT64`; no `OMIT_WHEN_ZERO`, a
     `pred_op` other than `LADDER` and `STATE`, and it is not the time column. These all read the column's
     ticks, which do not carry the exceptions (4.6).
@@ -383,7 +379,7 @@ before it.
 A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 90 bytes:
 
 ```text
-00  41 55 52 41 04 00 01 00 1b 00 00 00 96 c8 3e d7   "AURA", version 4, flags 0, 1 column, header_len 27, header CRC
+00  41 55 52 41 05 00 01 00 1b 00 00 00 5e df a0 18   "AURA", version 5, flags 0, 1 column, header_len 27, header CRC
 10  80 80 04                                          block_target = 65536
 13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
 18  01 76 00 05 00                                    column "v": position 0, type INT64, hold plain
@@ -422,12 +418,8 @@ block :=
       uv C                                     (must equal the directory's child_rows)
       for g in 0 .. num_groups-1:
           lane count[g][0..P)                  (P items, no contexts)
-      if S > 0:
-          book_seed                            (7.4)
-      if L exists and C > 0:
-          sv init_px[g] for g in 0 .. num_groups-1
-  if num_groups > 0 and L exists and S > 0 and key_mode == GROUP_PRICE and C > 0:
-      u8 ladder_mode                           (0, 1; 2 with AURA_F_LADDER_LEAD; 3 with AURA_F_LADDER_PREV; 7.5)
+  if L exists (a book, 7.1):
+      book                                     (level table and starting book, 7.4)
   for each column i in index order, skipping BYTES16 columns and columns with n(i) == 0:
       if column i has OMIT_WHEN_ZERO:
           u8 omit_flags                        (4.5)
@@ -436,9 +428,9 @@ block :=
       payload of column i                        (4.4)
 ```
 
-The block must be consumed exactly. The group counts must be non-negative and add up to `C`.
-`init_px[g]` is the first price of group `g` in this block, or 0 if group `g` has no rows in the block;
-it is used by `LADDER` (7.5).
+The block must be consumed exactly. The group counts must be non-negative and add up to `C`. The book section
+is present in every block of a book, also when the block has no child rows (its starting book and its snapshot
+messages still decide the book of the next block).
 
 ### 4.3 Seeds
 
@@ -460,8 +452,8 @@ stores `u8 e`, its expression for this block, `e <= 11`, and `e <= 3` when `ref_
 | Column | Payload |
 |---|---|
 | `BYTES16` | `uv byte_len`, then: `u8 has_null_lane` if the column is `NULLABLE`; an integer lane of `n` 0/1 null flags if `has_null_lane == 1`; the `BYTES16` lane (6.5). The `uv byte_len` covers all of it. |
-| `L` (`LADDER`) | one lane of `n` ladder residuals, with contexts (7.5) |
-| `ST[k]` (`STATE`) | one lane of `n` items with 3 special codes, with contexts (7.3) |
+| `L` (`LADDER`) | one lane of `n` level-number residuals, with contexts (7.5) |
+| `ST[k]` (`STATE`) | one lane of `n` items with 3 special codes, with contexts (7.6) |
 | `OMIT_WHEN_ZERO` | one lane of the present rows only, 1 special code (null), no contexts (4.5) |
 | any other column | the null lane if the column has one (below), then the value lane (5.1), then the exception section if the column has `EXCEPTIONS` (4.6) |
 
@@ -588,7 +580,7 @@ and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals
 | 8 | `CLAMP_LO` | `n` | `r[k] = S(min(a[k], b[k])) - x[k]` | `x[k] = S(min(a[k], b[k])) - r[k]` |
 | 9 | `PRODUCT` | `n` | `r[k] = x[k] - prod(a[k], b[k])` | `x[k] = prod(a[k], b[k]) + r[k]` |
 | 10 | `LADDER` | `n` | section 7.5 | section 7.5 |
-| 11 | `STATE` | `n` | section 7.3 | section 7.3 |
+| 11 | `STATE` | `n` | section 7.6 | section 7.6 |
 | 12 | `KEY_STEP` | `n` | `r[k] = x[k] - last(a[k])` | `x[k] = last(a[k]) + r[k]` |
 | 13 | `KEY_STATE` | `n` | per key, as `STATE` (below) | per key, as `STATE` (below) |
 | 14 | `DELTA_DIFF` | `n-1` | `r[k-1] = (x[k] - x[k-1]) - (S(a[k]) - S(a[k-1]))`, `k >= 1` | `x[0]` = seed; `x[k] = x[k-1] + S(a[k]) - S(a[k-1]) + r[k-1]` |
@@ -605,7 +597,7 @@ previous row's value `x[k-1]` (0 on row 0) and its `prev` is 0; nothing is carri
 compared as 64-bit values, so any column can be one (a string column's ids, an integer, a flag).
 
 - `KEY_STEP`: `last(a[k])` is that key's `curr`; after the row, `curr = x[k]`.
-- `KEY_STATE`: the lane has three special codes with the meanings of 7.3: code 1 (wipe) means
+- `KEY_STATE`: the lane has three special codes with the meanings of 7.6: code 1 (wipe) means
   `x[k] = 0`, then `prev = curr`, `curr = 0`; code 3 (same) means `x[k] = curr`; code 2 (undo) means
   `x[k] = prev`, then `prev = curr`, `curr = x[k]`; a normal item `r` means `x[k] = curr + r`, then
   `prev = curr`, `curr = x[k]`. The writer uses wipe for every value 0, same for a value equal to `curr`,
@@ -706,7 +698,7 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 | `0x02` | `AURA_COL_NULLABLE` | The column may hold nulls (4.4). Without it, the writer refuses null rows. |
 | `0x04` | `AURA_COL_OMIT_WHEN_ZERO` | Store only rows whose condition column is non-zero and not null (4.5). |
 | `0x08` | `AURA_COL_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
-| `0x10` | `AURA_COL_SNAP_CLEAR` | Marks the snapshot column: a non-zero value starts a book snapshot (7.6) and feeds `DEPTH8`. |
+| `0x10` | `AURA_COL_SNAP_CLEAR` | Marks the snapshot column: a non-zero value starts a book snapshot (7.7) and feeds `DEPTH8`. |
 | `0x20` | `AURA_COL_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` column keeps values off its grid bit for bit; an `INT64` column keeps 128-bit values beyond `int64`. |
 | `0x40` | `AURA_COL_F32` | An `INT64` column of float32 bit patterns (unsigned 32-bit values; the writer refuses others). `FLOAT_EXPR` reads them as float32. |
 
@@ -735,7 +727,7 @@ column, ranked by the estimate per context class, the six best priced by the cod
 column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
 quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
 at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
-follows the book's columns and is not nullable, one more `STATE` column (replayed with the book, 7.3, so it
+follows the book's columns and is not nullable, one more `STATE` column (replayed with the book, 7.6, so it
 is charged the decode work it adds to reads of the book quantity). These are priced by the coder against
 the plan above (`plan_child_level`). Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
@@ -1030,194 +1022,152 @@ size or hit an internal symbol/escape-class limit.
 
 ---
 
-## 7. Order-book state
+## 7. Order books
 
-### 7.1 The book (`BookHT`)
+### 7.1 The book type and its columns
 
-Columns with `STATE` (and `LADDER`) are decoded by replaying a keyed state table, the *book*. It maps a key
-`(group, key)` to an entry with, for each state column `sc = 0 .. S-1`, a current value `curr[sc]` and a
-previous value `prev[sc]`. An entry that has never been touched has all values 0. An entry *rests* while
-`curr[0] > 0` (the primary state column). The book exists per block: it starts empty, is filled from the
-block's seed (7.4), and is updated message by message.
+`key_mode` in the header is the *book type*. `AURA_KEY_NONE` (0): the file holds no book. `AURA_KEY_GROUP_PRICE`
+(1): an L2 price-level book, in which each child row of a message is an update of one price level of one group:
+its `LADDER` column holds the price (ticks), its `STATE` columns the values of that level after the update (the
+first one, `ST[0]`, is the quantity: a level *rests* while that value is above 0). Groups 0 and 1 are the two
+sides of a book: group 0 the bids (best = highest resting price), group 1 the asks (best = lowest). Further
+groups are allowed and are replayed the same way; they have no best price and no depth view. Other book types
+(order by order) can be added as new values of this byte.
 
-`key_mode` decides the key:
+A schema with a `LADDER` column has book type 1 and `num_groups >= 1`; every `STATE` column has the `LADDER`
+column as `ref_a` (3.4). Nothing in a block is stored relative to the book: a block's prices decode from its own
+bytes (7.4, 7.5), and the book is needed only to rebuild the `STATE` values (7.6) and for the depth view (7.8).
 
-| `key_mode` | Key of child row | Groups in the key space |
-|---|---|---|
-| `AURA_KEY_GROUP_PRICE` (1) | `(g, v)`: the row's group `g` and value `v` of column `ref_a` of `ST[0]` | one key space per group |
-| `AURA_KEY_DIRECT` (2) or `AURA_KEY_NONE` (0) | `(0, v)` | all groups share one key space |
+### 7.2 Rules of the book-event stream
 
-All state columns use the key column of `ST[0]`; the `ref_a` of the other `STATE` columns is not used for
-keying. Under `AURA_KEY_GROUP_PRICE`, groups 0 and 1 are the two sides of a book: group 0 is the bid
-side (best = highest resting key), group 1 the ask side (best = lowest resting key). Only these two
-groups have a best price and the 256-tick window below.
+The core codes what it is given, message by message and row by row, and keeps every update (nothing is dropped
+or merged). The following rules say what a writer hands it; the Python binding's `write_book` and wide-table
+folding follow them (section 9.2), and a Rust or C writer must follow them too to write the same file.
 
-### 7.2 Replay order
+- **Messages.** A message is one parent row. A flat table of updates (one row per level) is cut into messages
+  wherever the time, the snapshot flag (a null flag is different from false) or any message column changes,
+  and wherever the side goes from ask back to bid; inside a message the bids come first, then the asks, each in
+  the order given.
+- **Which snapshot message clears the book.** A message whose `SNAP_CLEAR` value is non-zero replaces the book
+  (7.7). A snapshot that a feed sends as a run of several snapshot messages with the same time clears the book
+  once: only the first message of such a run has a non-zero `SNAP_CLEAR` value (the binding stores the flag
+  the user gave as a separate column and this one as the hidden `clear` column of 9.2).
+- **A level listed twice.** Rows apply in order, so when a message lists one level twice the later row is the
+  level's value after the message; both rows are stored and read back. In a snapshot a level listed twice is
+  one listed level. In a wide table (one price and one quantity column per level and side) a price that appears
+  in two level columns of a row is the same: the later column wins, and a level with quantity 0 does not rest.
 
-For each block, after the lanes of `L` and all `ST[k]` are decoded, the replay walks the messages
-`m = 0 .. P-1`:
+### 7.3 Groups and their direction
 
-1. If `SN` exists and its value at `m` is non-zero, the message is a snapshot (7.6): advance the snapshot
-   generation.
-2. For each group `g = 0 .. num_groups-1` with `count[g][m] > 0`:
-   1. If `L` exists, rebuild the prices of this group's rows (7.5), using the book as it is now.
-   2. If `S > 0`, apply the state transitions of this group's rows, in row order (7.3).
-3. If the message is a snapshot and `S > 0`, remove the stale levels (7.6).
+For group `g`, `dir(g)` is its direction from the header, and if that is 0, `-1` for group 0 when
+`num_groups >= 2`, else `+1`. A negative direction means prices fall along the group's rows of a message (bids
+listed best first), a positive one that they rise (asks).
 
-The book a later group or message sees includes every earlier update. The writer predicts from the true
-values, so a reader must finish this replay before it uses the values of `L` or `ST[k]` as references or
-contexts. The reference reader runs the replay when it reaches the last of these columns; rule 16 of 3.4
-guarantees that no other column sits between them.
+### 7.4 The level table and the starting book
 
-All `STATE` columns share the book's entries (an entry is created, emptied and evicted for all of them
-together), so decoding any one of them requires decoding all of them, and with `KEY_GROUP_PRICE` the
-`LADDER` column as well (`compute_deps_masks`). In a block with ladder mode 2 or 3 (7.5) the `LADDER` column does
-not read the book, so it decodes without the `STATE` columns.
-
-### 7.3 `STATE` transitions
-
-The `STATE` lane of `ST[sc]` has 3 special codes. For a child row with key entry `e`, true value `v`,
-`cur = e.curr[sc]` and `prv = e.prev[sc]`, the writer emits:
-
-| Case (checked in this order) | Item | Book update |
-|---|---|---|
-| `v == 0` | special 1, wipe | `prev = cur`, `curr = 0` |
-| `v == cur` | special 3, same | none |
-| `prv != 0` and `v == prv` | special 2, undo | `prev = cur`, `curr = v` |
-| otherwise | normal value `v - cur` (delta) | `prev = cur`, `curr = v` |
-
-The reader reconstructs `v` as 0 (special 1), `prv` (special 2), `cur` (special 3) or `cur + r` (normal
-`r`), and updates the entry the same way: for every item except special 3, `prev = cur` and `curr = v`.
-All state columns of a row are updated before the next row. A row whose entry is touched during a
-snapshot message is marked with the current snapshot generation.
-
-### 7.4 Block seed
-
-At the start of each block that has state columns, the writer stores the resting entries of its book
-(`bht_write_seed`); the reader starts from an empty book and loads them (`bht_read_seed`). Their `prev`
-values start at 0. Only resting entries are stored, so a block decodes without any earlier block.
+Every block of a book has a *level table*: per group, the distinct prices that the group's rows of the block
+use, together with the prices of the group's levels that rest at the start of the block (its starting book),
+sorted ascending. The *price level number* of a price is its rank in the table: group 0's prices are numbers
+`0 .. cnt[0]-1`, group 1's follow from `off[1] = cnt[0]`, and so on (`off[g] = cnt[0] + ... + cnt[g-1]`). The
+two sides of a book therefore never share a level number. `T = off[G-1] + cnt[G-1]` is the size of the table
+(`G = num_groups`). The book section of a block (4.2):
 
 ```text
-for g in 0 .. G-1         (G = num_groups if key_mode == GROUP_PRICE, else 1)
-    uv cnt                 resting entries of group g, <= 2^24
-    if cnt > 0:
-        sv key[0]
-        lane gap[0 .. cnt-2]       (cnt - 1 items; L_EMPTY when cnt == 1)
-        for sc in 0 .. S-1:
-            lane curr_sc[0 .. cnt-1]
+book :=
+  u8 level_mode                (2 or 3: how the LADDER lane codes level numbers, 7.5)
+  u8 level_width               (16 if T <= 65536, else 32: the width of a level number in the reader)
+  for g in 0 .. G-1:
+      uv cnt[g]
+      if cnt[g] > 0:
+          sv price[off[g]]                         the group's lowest price
+          lane gap[0 .. cnt[g]-2]                  (cnt[g] - 1 items)
+  for sc in 0 .. S-1:
+      lane start_sc[0 .. T-1]                      the starting book of ST[sc], by level number
 ```
 
-`key[j] = key[j-1] + gap[j-1] + 1` (wrapping). The writer sorts the keys in ascending signed order, so
-the gaps are non-negative. Entry `j` gets `curr[sc] = curr_sc[j]`. These lanes have no contexts and no
-special codes.
+`price[off[g] + j] = price[off[g] + j - 1] + gap[j-1] + 1`, computed in two's complement; the prices of a group
+are strictly increasing in signed order, so each sum stays below 2^63 when taken as an offset from `INT64_MIN`
+(the reference reader checks this with the unsigned values `p + 2^63`: `gap + 1` is not 0 and does not pass
+`2^64 - 1 - (p + 2^63)`). Level number `n` of the starting book has value `start_sc[n]` in state column `sc`
+and previous value 0; a level that does not rest at the start of the block has 0 in every column. All of
+these lanes have no contexts and no special codes. A block that starts the file has an empty starting book.
 
-Every resting entry was set by a child row of an earlier block, so the counts of all groups together are
-at most the number of child rows before the block (its `child_row0`, 3.7); the first block's seed is
-empty. The reader refuses a larger count, which would otherwise let a few bytes of `L_CONST` lanes claim
-millions of entries.
+So that a few bytes cannot claim a huge table, `T <= C + min(child_before, 2^24)`, where `C` is the block's
+child rows and `child_before` the child rows of the earlier blocks (3.7): every price of the table is a price
+of one of the block's rows or of a level that rests from before, and at most `2^24` levels rest at the start of
+a block (the reference writer refuses to write a block whose starting book is larger, `AURA_ERR_OVERFLOW`).
+`level_width` must be the one `T` implies.
 
-### 7.5 `LADDER` prices
+### 7.5 Level numbers (`LADDER`)
 
-`LADDER` codes the price (key) column of a book. For group `g`, let `dir = group direction`, and if that
-is 0, `dir = -1` for group 0 when `num_groups >= 2`, else `+1`. A negative `dir` means prices fall along
-the group's rows (bids), a positive one that they rise (asks). Each block keeps a *lead price* per group,
-unset at the start of every block.
+The lane of the `LADDER` column holds one residual per child row, with contexts (`DEPTH8`, 5.2). For group `g`
+let `dir = dir(g)`. Each group keeps a *lead* level number, which at the start of every block is the best end of
+its range: `off[g] + cnt[g] - 1` when `dir < 0`, `off[g]` otherwise. For the rows `n[0 .. cnt-1]` (level
+numbers) and residuals `r[0 .. cnt-1]` of group `g` in message `m`:
 
-For message `m` and group `g` with rows `p[0..cnt-1]` and residuals `r[0..cnt-1]`:
+- First row (both modes): `n[0] = lead - r[0]` if `dir < 0`, else `lead + r[0]`; then `lead = n[0]`.
+- Later rows, mode 2: `n[k] = n[k-1] - (r[k] + 1)` if `dir < 0`, else `n[k-1] + (r[k] + 1)`. A message that
+  lists consecutive levels of the table, in its direction, has residual 0 on every later row; the level
+  numbers of a run are a running sum.
+- Later rows, mode 3: `n[k] = n[k-1] - (r[k] + G)` if `dir < 0`, else `n[k-1] + (r[k] + G)`, where `G` is
+  `prev_gap(n[k-1])`: let `R` be the level numbers of the rows of group `g` in the most recent earlier message of
+  this block that has rows of group `g` (none in the block's first such message); `prev_gap(q)` is the distance
+  from `q` to the nearest number of `R` strictly beyond `q` in the group's direction (`q - x` for the largest
+  `x < q` if `dir < 0`, `x - q` for the smallest `x > q` otherwise), or 1 if there is none. A snapshot that lists
+  the levels it listed before, in order, gets residual 0 on every later row.
 
-First row:
+All arithmetic wraps. Every row's level number must lie in its group's range `off[g] .. off[g] + cnt[g] - 1`; a
+block with any other number is damaged (the reference reader checks every row once per block, before any loop
+uses the numbers, `book_lvl_check`). The row's price is `price[n]`. The writer codes the block's level numbers
+in both modes with the lane coder and keeps the shorter lane (mode 2 when they are equal); that choice is not
+part of the format.
 
-- If `ladder_mode` is 0 or 1, `S > 0`, `key_mode == GROUP_PRICE`, `g < 2` and side `g` has a resting level,
-  with `B` = the best price of side `g` in the book before this group's updates: `r[0] = B - p[0]` for
-  `g == 0`, `r[0] = p[0] - B` for `g == 1`.
-- Else, if the lead price `Q` of group `g` is set: `r[0] = Q - p[0]` if `dir < 0`, else `p[0] - Q`.
-- Else: `r[0] = p[0] - init_px[g]` (from the block header, 4.2).
+### 7.6 `STATE` values and the replay
 
-Then the lead price of group `g` becomes `p[0]`.
+Each `STATE` column `ST[sc]` keeps, per level number of the block, a current value `cur` and a previous value
+`prv`, set from the starting book (7.4). The lane of `ST[sc]` has 3 special codes. For a child row with level
+number `n`, true value `v`, `cur = cur_sc[n]` and `prv = prv_sc[n]`, the writer emits:
 
-Later rows `k >= 1` depend on `ladder_mode` (one byte per block, present only under the condition in 4.2;
-otherwise mode 0):
+| Case (checked in this order) | Item | Update |
+|---|---|---|
+| `v == 0` | special 1, wipe | `prv = cur`, `cur = 0` |
+| `v == cur` | special 3, same | none |
+| `prv != 0` and `v == prv` | special 2, undo | `prv = cur`, `cur = v` |
+| otherwise | normal value `v - cur` (delta) | `prv = cur`, `cur = v` |
 
-- Mode 0 (gap): `r[k] = (p[k-1] - p[k]) - 1` if `dir < 0`, else `(p[k] - p[k-1]) - 1`.
-- Mode 1 (walk): `r[k] = gap_residual - (next_gap(g, p[k-1]) - 1)`, where `gap_residual` is the mode 0
-  residual. For `g >= 2`, `next_gap` is 1, so mode 1 equals mode 0.
-- Mode 2 (lead): as mode 0, and the first row never uses the book (the first case above does not apply): it
-  is coded against the lead price `Q`, or `init_px[g]` before the group's first row, and the later rows
-  against the row before. Prices then decode without the book: a reader that needs only the `LADDER` column (and no `STATE` column or depth view) may skip
-  the `STATE` lanes and the replay. Mode 2 is valid only in a file whose prefix has `AURA_F_LADDER_LEAD`;
-  the reference writer uses it in every block when the `LADDER` column's `pred_param` has `AURA_LADDER_LEAD`
-  (the Python binding's `write_book(..., price_coding="lead")`), and with `AURA_LADDER_LEAD_AUTO` (`0x02`,
-  `price_coding="auto"`) when its estimated residual cost in the first block with a ladder mode byte is at
-  most 1.25 times that of the better of modes 0 and 1 (later blocks keep that block's mode, except with
-  `AURA_PROFILE_SMALL`, where every block chooses again). The writer sets the prefix flag only when a block uses
-  mode 2: it codes the blocks of such a book before writing the header, holding them in memory until the first
-  block with a ladder mode byte has chosen its mode, and if that block did not take mode 2 no later block
-  does. An `AUTO` file in which no block takes mode 2 or 3 is therefore the file the default coding writes. A
-  reader does not check that some block uses mode 2 (that needs every block); it refuses mode 2 without the
-  flag (10).
-- Mode 3 (previous): the first row as in mode 2; later rows `r[k] = gap - prev_gap(g, p[k-1])`, where `gap`
-  is `p[k-1] - p[k]` if `dir < 0`, else `p[k] - p[k-1]`. Let `R` be the prices of the rows of group `g` in the
-  most recent earlier message of this block that has rows of group `g` (none in the block's first such
-  message). `prev_gap(g, q)` is the distance from `q` to the nearest price of `R` strictly beyond `q`
-  (`q - x` for the largest `x < q` if `dir < 0`, `x - q` for the smallest `x > q` otherwise; signed
-  comparison, wrapping difference), or 1 if there is none. So a message that lists the levels its group
-  listed in the previous message, in order, gets residual 0 for each of them, as in mode 1, but the walk
-  needs no book: a snapshot book's previous snapshot is its book when every quantity is positive. Prices
-  decode without the book as in mode 2. Mode 3 is valid only in a file whose prefix has `AURA_F_LADDER_PREV`.
-  The reference writer takes it when the `LADDER` column's `pred_param` has `AURA_LADDER_PREV`
-  (`price_coding="previous"`) and the first block with a ladder mode byte finds it cheaper than mode 2 (by the
-  same estimate; else that block takes mode 2), and with `AURA_LADDER_LEAD_AUTO` when that block finds it an
-  eighth cheaper than mode 2 and at most 1.25 times the better of modes 0 and 1. The prefix flags follow the
-  same rule as for mode 2: the header is written after that block and has `AURA_F_LADDER_PREV` only if it took
-  mode 3 and `AURA_F_LADDER_LEAD` only if it took mode 2, and no later block takes a mode whose flag is
-  missing (with `AURA_LADDER_PREV` every later block takes the first block's mode). So a `"previous"` file
-  whose first such block takes mode 2 is the file `"lead"` writes. A reader refuses mode 3 without the flag
-  and does not check the converse.
+The reader rebuilds `v` as 0 (special 1), `prv` (special 2), `cur` (special 3) or `cur + r` (normal `r`), and
+updates the level the same way: for every item except special 3, `prv = cur` and `cur = v`. The rows are applied
+in order, message by message, with the snapshot rule of 7.7 after each snapshot message. Nothing is carried from
+one block to the next except the starting book: the writer's book after a block is the levels whose `cur` of
+`ST[0]` is above 0, with their current values, and the next block starts from it (previous values 0).
 
-The reader inverts this: `p[k] = p[k-1] - (r[k] + G)` if `dir < 0`, else `p[k-1] + (r[k] + G)`, with
-`G = 1` in modes 0 and 2, `G = next_gap(g, p[k-1])` in mode 1 and `G = prev_gap(g, p[k-1])` in mode 3. All
-arithmetic wraps.
+Decoding the `STATE` columns needs the `LADDER` column's level numbers and, since a snapshot clears a level in
+every state column where `ST[0]` rests, all `STATE` columns together (`compute_deps_masks`). The `LADDER`
+column decodes without them.
 
-`next_gap(g, p)` (`bht_next_gap`) is the distance from price `p`, moving away from the best price, to the
-next resting level of side `g` inside the 256-tick window, or 1 if there is none. It uses the book before
-this group's updates in this message:
+### 7.7 Snapshots (`SNAP_CLEAR`)
 
-1. If side `g` has no resting level, return 1.
-2. Let `B` be the best price and `d = B - p` for `g == 0` or `d = p - B` for `g == 1`, computed exactly
-   and saturated to the `int64` range. If `d >= 255` or `d < -2^40`, return 1.
-3. Let `D` be the smallest `delta` with `max(0, d + 1) <= delta <= 255` such that a level rests at
-   `B - delta` (`g == 0`) or `B + delta` (`g == 1`), wrapping. If there is one, return `D - d`; otherwise
-   return 1.
+A message whose `SNAP_CLEAR` column value is non-zero replaces the book. After all of its rows are applied, every
+level that rests (`cur` of `ST[0]` above 0) and was not listed by a row of this message is cleared: in every
+state column, `prv = cur` and `cur = 0`. This happens also when the message has no rows, so an empty snapshot
+message empties the book. Levels that do not rest are left as they are.
 
-So a message that lists the levels already resting, in book order, gets residual 0 for each of them in
-mode 1. The writer computes both residual sets and keeps the cheaper one by an estimate; that choice is
-not part of the format.
+### 7.8 Depth view
 
-The reference implementation tracks the best price and the window with a 256-bit occupancy bitmap per
-side (`bbo_bits`, `bht_update_bbo`, `bht_rebuild_side_bbo`). The bitmap always equals the set of resting
-levels within 0..255 ticks of the best price, so the definition above is exact; an independent reader may
-compute it any way it likes.
+`aura_file_read_depth` derives a per-message view from the replay; it is not stored in the file. It needs a
+`LADDER` column, a `STATE` column and book type 1. After each parent message (including its snapshot clearing),
+for `depth` in `1..64`, it outputs the `depth` best resting levels of group 0 (highest prices first) and of
+group 1 (lowest prices first): price = `price[n]`, quantity = `cur` of `ST[0]`. Missing levels are price
+`INT64_MIN` and quantity 0, or NaN and 0.0 when floats are requested; float output divides prices by `10^scale`
+of `L` and quantities by `10^scale` of `ST[0]`.
 
-### 7.6 Snapshots (`SNAP_CLEAR`)
-
-A message whose `SNAP_CLEAR` column value is non-zero replaces the book. After all of its rows are applied
-(7.2, step 3), every entry that rests and was not touched by a row of this message, in any group, is
-cleared: for every state column, `prev = curr` and `curr = 0`. This happens also in blocks with no child
-rows, so an empty snapshot message empties the book. Entries that do not rest (`curr[0] <= 0`) are left
-as they are.
-
-### 7.7 Depth view
-
-`aura_file_read_depth` derives a per-message view from the replay; it is not stored in the file. It needs
-a `LADDER` column, a `STATE` column and `key_mode == GROUP_PRICE`. After each parent message (including its
-snapshot clearing), for `depth` in `1..64`, it outputs the `depth` best resting levels of group 0 (highest
-prices first) and of group 1 (lowest prices first): price = key, quantity = `curr[0]` of `ST[0]`.
-Missing levels are price `INT64_MIN` and quantity 0, or NaN and 0.0 when floats are requested; float
-output divides prices by `10^scale` of `L` and quantities by `10^scale` of `ST[0]`.
+The reference reader keeps the best bid and the best ask as level numbers while it replays, and walks the array
+of current values from them: what a view costs follows the depth and the empty level numbers it crosses in the
+block's own table, never the number of resting levels.
 
 So that this view is never ambiguous, the reference writer (`aura_writer_write_batch`) refuses, in a
-schema with `key_mode == GROUP_PRICE`, a `LADDER` value of `INT64_MIN` and a negative value in the first
-`STATE` column (`AURA_ERR_ARGS`). The file format itself does not forbid them.
+schema with book type 1, a `LADDER` value of `INT64_MIN` and a negative value in the first `STATE` column
+(`AURA_ERR_ARGS`). The file format itself does not forbid them.
 
 ---
 
@@ -1300,7 +1250,7 @@ total.
 
 ### 9.1 (removed)
 
-Format version 3 kept the logical types in an `aura:types` JSON entry of the Python binding. From version 4
+Format version 4 kept the logical types in an `aura:types` JSON entry of the Python binding. From version 5
 they are fields of the column descriptions (3.3), and the NaN mark, NaN as null and text stored as numbers
 of that entry are gone (NaN is an exception, 4.6).
 
@@ -1323,10 +1273,12 @@ Layout `"flat"`: a table of per-level updates, one row per level.
 | `message` | Columns stored once per message (parent columns) |
 | `price`, `qty` | Names of the price and quantity columns |
 | `snapshot` | Name of the snapshot column, or `null` |
+| `clear` | Name of the hidden parent column with `SNAP_CLEAR`: true on the first message of each run of snapshot messages with the same time (7.2); absent without a snapshot column |
 | `ts` | Name of the time column |
 
-A new message starts wherever a message column changes or the side goes from ask back to bid; the rows of
-a message are bids then asks, so the flat row order can be rebuilt exactly.
+A new message starts wherever a message column (the time and the snapshot flag among them; a null flag is not
+false) changes or the side goes from ask back to bid (7.2); the rows of a message are bids then asks, so the
+flat row order can be rebuilt exactly.
 
 Layout `"wide"`: a table with one row per snapshot and one price and one quantity column per level.
 
@@ -1347,12 +1299,14 @@ A file with two groups and no `aura:book` key is read as a nested (message plus 
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 4. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 3
-are not readable by this implementation and must be written again from their source (re-encoded). Version 3
-is version 2 plus the ladder modes 2 and 3 with their prefix flags (`0x04`, `0x08`; 3.1, 7.5). Version 4 adds
-the caller position, the logical type and the holding hint to every column description, and makes column
-numbers (`num_columns` was already `u16`) two bytes: `ts_column`, `ref_a`, `ref_b`, `ctx_column` and
-`cond_column` (3.2, 3.3). The reader accepts exactly one version, and refuses a
+The version byte is 5. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 4
+are not readable by this implementation and must be written again from their source (re-encoded). Version 4
+stores order books by price level number (section 7: a level table and a starting book by level number in every
+block, level numbers in mode 2 or 3 chosen per block); version 3 coded prices against the book and had the
+prefix flags `0x04` and `0x08`, which no longer exist. Version 5 adds the caller position, the logical type and
+the holding hint to every column description, and makes column numbers (`num_columns` was already `u16`) two
+bytes: `ts_column`, `ref_a`, `ref_b`, `ctx_column` and `cond_column` (3.2, 3.3). The reader accepts exactly one
+version, and refuses a
 prefix flags byte with a bit other than `0x01` and `0x02` set (`AURA_ERR_VERSION`).
 
 A reader must reject (`AURA_ERR_CORRUPT` unless stated) a file that breaks any of the following. The
@@ -1360,9 +1314,8 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 4 (`AURA_ERR_VERSION`); no prefix flag beyond the four of
-  3.1 (`AURA_ERR_VERSION`); `AURA_F_LADDER_LEAD` and `AURA_F_LADDER_PREV` only with a `LADDER` column, a
-  `STATE` column, `num_groups > 0` and `key_mode == GROUP_PRICE`; `1 <= num_columns <= AURA_MAX_COLUMNS`;
+- file length at least 48; magic `"AURA"`; version 5 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+  3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
@@ -1383,9 +1336,10 @@ Block (when decoded):
   whenever the counts are decoded, also when no child column is requested);
 - every lane well formed as in section 6, with item counts as in sections 4, 5 and 7; seeds and flag
   bytes in range (`FLIP` seed `<= 1`, `omit_flags <= 2` and bit 0 only with `SHIFT_M1`,
-  `ladder_mode <= 1`, 2 only when the prefix has `AURA_F_LADDER_LEAD`, 3 only with `AURA_F_LADDER_PREV`, reference shifts within `-18 ..= 18`, `FLOAT_EXPR` expressions as in 4.3); null-lane
-  items 0 or 1; book seed counts `<= 2^24` each and together at most the
-  child rows of the earlier blocks (7.4);
+  reference shifts within `-18 ..= 18`, `FLOAT_EXPR` expressions as in 4.3); null-lane items 0 or 1;
+- a book's level section as in 7.4: `level_mode` 2 or 3, `level_width` the one the table size implies, the
+  table size at most `C + min(child_before, 2^24)`, each group's prices strictly increasing without passing
+  `INT64_MAX`; every row's level number inside its group's range (7.5);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
   third lane exactly for `INT64` columns;
 - the block consumed exactly;
@@ -1394,7 +1348,8 @@ Block (when decoded):
   `DATE32`, `TIME32` their signed range, `UINT8`, `UINT16`, `UINT32` and `FLOAT16` (bit patterns) their
   unsigned range, on every row of the block (the typed writer stores 0 under a null).
 
-The reference reader does not check that the two defined prefix flag bits agree with the header, the
+The reference reader does not check that the two defined prefix flag bits agree with the header, that a
+starting book holds only levels that rest, the
 order and contiguity of blocks, or `parent_rows >= 1`. Other readers should not depend on any of them.
 
 ---
