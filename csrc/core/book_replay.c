@@ -108,27 +108,6 @@ static int book_lvl_check(int ng, const LevelLayout *L, const int64_t *lvl, int6
     uint64_t lim[AURA_MAX_GROUPS] = {0};
     for (int g = 0; g < ng; g++) { off[g] = L->off[g]; lim[g] = (uint64_t)L->cnt[g]; }
     uint64_t bad = 0;
-    const int64_t end0 = L->cnt[0], top0 = end0 - 1;
-    if (ng == 2 && idx) { /* a book's two sides, with the narrowed numbers written in the same pass */
-        const int64_t o1 = off[1];
-        const uint64_t l0 = lim[0], l1 = lim[1];
-        if (L->wide) {
-            uint32_t *o = (uint32_t *)idx;
-            for (int64_t k = 0; k < pos; k++) {
-                const int g1 = grp[k] != 0;
-                bad |= (uint64_t)((uint64_t)(lvl[k] - (g1 ? o1 : 0)) >= (g1 ? l1 : l0));
-                o[k] = (uint32_t)(lvl[k] < end0 ? top0 - lvl[k] : lvl[k]);
-            }
-        } else {
-            uint16_t *o = (uint16_t *)idx;
-            for (int64_t k = 0; k < pos; k++) {
-                const int g1 = grp[k] != 0;
-                bad |= (uint64_t)((uint64_t)(lvl[k] - (g1 ? o1 : 0)) >= (g1 ? l1 : l0));
-                o[k] = (uint16_t)(lvl[k] < end0 ? top0 - lvl[k] : lvl[k]);
-            }
-        }
-        return bad ? -1 : 0;
-    }
     if (ng == 2) { /* a book's two sides: selects, which vectorize */
         const int64_t o1 = off[1];
         const uint64_t l0 = lim[0], l1 = lim[1];
@@ -144,6 +123,7 @@ static int book_lvl_check(int ng, const LevelLayout *L, const int64_t *lvl, int6
     }
     if (bad) return -1;
     if (!idx) return 0; /* no replay: the numbers serve the prices only */
+    const int64_t end0 = L->cnt[0], top0 = end0 - 1;
     if (L->wide) {
         uint32_t *o = (uint32_t *)idx;
         for (int64_t k = 0; k < pos; k++) o[k] = (uint32_t)(lvl[k] < end0 ? top0 - lvl[k] : lvl[k]);
