@@ -86,20 +86,21 @@ def book_after(messages: Sequence[tuple[bool, list[tuple[int, int, int]]]]) -> N
 
 
 def messages_from_rows(ts: Sequence[int], side: Sequence[int], price: Sequence[int], qty: Sequence[int],
-                       snapshot: Sequence[bool] | None = None, keys: Sequence[Sequence[object]] = ()) \
+                       snapshot: Sequence[bool | None] | None = None, keys: Sequence[Sequence[object]] = ()) \
         -> tuple[list[tuple[bool, list[tuple[int, int, int]]]], list[int]]:
-    """(messages, first row of each message) from flat update rows; side 1 = ask."""
+    """(messages, first row of each message) from flat update rows; side 1 = ask.
+
+    The snapshot flag is a message column: a change of it (a null included) starts a message, and only a
+    true flag (not a null) makes a snapshot."""
     msgs: list[tuple[bool, list[tuple[int, int, int]]]] = []
     starts: list[int] = []
+    snaps = list(snapshot) if snapshot is not None else [False] * len(ts)
     for i in range(len(ts)):
-        snap = bool(snapshot[i]) if snapshot is not None else False
         new = i == 0 or ts[i] != ts[i - 1] or (side[i - 1] == ASK and side[i] == BID) \
-            or (snapshot is not None and snap != bool(snapshot[i - 1])) \
-            or any(col[i] != col[i - 1] for col in keys)
+            or snaps[i] != snaps[i - 1] or any(col[i] != col[i - 1] for col in keys)
         if new:
-            prev_snap = snapshot is not None and i > 0 and bool(snapshot[i - 1])
-            clear = snap and not (prev_snap and ts[i] == ts[i - 1])
-            msgs.append((clear, []))
+            run = i > 0 and snaps[i - 1] is True and ts[i] == ts[i - 1]
+            msgs.append((snaps[i] is True and not run, []))
             starts.append(i)
         msgs[-1][1].append((int(side[i]), int(price[i]), int(qty[i])))
     return msgs, starts

@@ -69,6 +69,7 @@ def _params(rng: np.random.Generator, big: bool) -> dict[str, Any]:
     p["sort_sides"] = bool(rng.random() < 0.85)          # rows bids then asks; else interleaved (splits)
     p["coding"] = _pick(rng, ["book", "book", "lead", "auto"])
     p["profile"] = _pick(rng, ["default", "default", "fast", "small"])
+    p["ts_back"] = _pick(rng, [0.0, 0.0, 0.0, 0.02])
     p["scale"] = int(rng.integers(1, 9)) if p["decimal"] else 0
     p["qscale"] = int(rng.integers(0, 7)) if p["decimal"] else 0
     p["lim"] = lim
@@ -170,6 +171,8 @@ def _flat(seed: int, rng: np.random.Generator, big: bool) -> Case:
             break
         if rng.random() >= p["same_ts"]:
             t += int(rng.geometric(0.3)) if rng.random() < 0.95 else int(rng.integers(1, 1 << 30))
+        if rng.random() < p["ts_back"]:
+            t -= int(rng.integers(1, 1000))      # time going backwards: the window check skips such books
         if rng.random() < p["jump"]:
             mid += int(rng.integers(-1, 2)) * p["tick"] * int(rng.integers(10, 10**6))
             mid = max(-p["lim"] // 2, min(p["lim"] // 2, mid)) if p["base"] not in ("max", "min") else mid
@@ -242,9 +245,15 @@ def _flat(seed: int, rng: np.random.Generator, big: bool) -> Case:
     kw: dict[str, Any] = {"ts": "t", "side": "s", "price": "p", "qty": "q", "block_size": p["block"],
                           "price_coding": p["coding"], "profile": p["profile"]}
     has_snap = p["snap"] > 0 or rng.random() < 0.2
+    snap_vals: list[bool | None] = snap.tolist()
     if has_snap:
         table["f"] = snap
         kw["snapshot"] = "f"
+        if rng.random() < 0.2:   # null flags (not a snapshot) on some messages that are not snapshots
+            msg_null = rng.random(seq + 2) < 0.3
+            nulls = np.array([msg_null[r[5]] and not r[4] for r in rows], np.bool_)
+            table["f"] = np.ma.masked_array(snap, nulls)
+            snap_vals = [None if n else bool(v) for v, n in zip(snap.tolist(), nulls.tolist())]
     else:
         kw["snapshot"] = False
     if p["seq"]:
@@ -256,7 +265,7 @@ def _flat(seed: int, rng: np.random.Generator, big: bool) -> Case:
         table["x"] = np.array([r[6] for r in rows], np.int64)     # constant within a message
     keys = [table["m"].tolist()] if p["seq"] else []
     msgs, starts = N.messages_from_rows(ts.tolist(), side.tolist(), px_t, q_t,
-                                        snap.tolist() if has_snap else None, keys)
+                                        snap_vals if has_snap else None, keys)
     if p["decimal"]:   # the ticks really are what the floats say
         assert all(int(round(v * 10.0 ** p["scale"])) == t_ for v, t_ in zip(table["p"].tolist(), px_t))
         assert all(int(round(v * 10.0 ** p["qscale"])) == t_ for v, t_ in zip(table["q"].tolist(), q_t))

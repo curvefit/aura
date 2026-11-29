@@ -202,17 +202,16 @@ def check_rows(case: G.Case, path: Path) -> None:
     for bi, blk in enumerate(aura.scan(path)):
         nb, na = blk["_bids_count"], blk["_asks_count"]
         nrows = int(nb.sum() + na.sum())
-        want = {n: np.asarray(case.table[n])[r0:r0 + nrows] for n in names}
+        want = {n: case.table[n][r0:r0 + nrows] for n in names}  # masks kept
         side_w = np.asarray(case.table[case.kw["side"]])[r0:r0 + nrows]
         is_ask = np.concatenate([np.r_[np.zeros(b, bool), np.ones(a, bool)] for b, a in zip(nb, na)]) \
             if len(nb) else np.zeros(0, bool)
         assert np.array_equal(is_ask, side_w == 1), f"seed {case.seed} block {bi}: sides differ"
         for n in names:
-            v = np.asarray(blk[n])
+            v = blk[n]
             if n in msg_cols:
-                v = np.repeat(v, nb + na)
-            g, w = _bits(v), _bits(want[n])
-            assert g.dtype == w.dtype and np.array_equal(g, w), f"seed {case.seed} block {bi}: column {n} differs"
+                v = np.ma.repeat(v, nb + na) if np.ma.isMaskedArray(v) else np.repeat(v, nb + na)
+            compare_tables({n: v}, {n: want[n]}, f"seed {case.seed} block {bi}")
         r0 += nrows
     assert r0 == len(case.table["t"]), f"seed {case.seed}: blocks hold {r0} rows, wrote {len(case.table['t'])}"
 
