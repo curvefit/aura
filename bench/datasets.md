@@ -2,7 +2,7 @@
 
 Public files the project had not been tuned on (the earlier samples came from Tardis.dev, Crypto Lake,
 NYSE TAQ and an aperiodic metrics set). Each was downloaded once into its own directory under
-`$AURA_BENCH_DATA` (default `/media/anton/shared/aura-datasets/<name>/`); `bench/datasets.py` turns the
+`$AURA_BENCH_DATA` (default `./data/<name>/`); `bench/datasets.py` turns the
 file into the table every format stores and caches it as `prepared/<name>.arrow`.
 
 Total download: 112,884,376 bytes.
@@ -17,7 +17,7 @@ Total download: 112,884,376 bytes.
 ## Download
 
 ```bash
-D=${AURA_BENCH_DATA:-/media/anton/shared/aura-datasets}
+D=${AURA_BENCH_DATA:-./data}
 mkdir -p $D/binance-spot-trades-btcusdt-2024-03-01 $D/binance-um-bookticker-bchusdt-2024-03-01 \
          $D/bybit-linear-ob500-ltcusdt-2025-06-01 $D/uci-household-power
 (cd $D/binance-spot-trades-btcusdt-2024-03-01 && curl -sSfO https://data.binance.vision/data/spot/daily/trades/BTCUSDT/BTCUSDT-trades-2024-03-01.zip)

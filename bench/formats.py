@@ -152,13 +152,18 @@ def load_parquet(path: pathlib.Path) -> pa.Table:
 
 def load_tardis(path: pathlib.Path) -> pa.Table:
     """Tardis.dev CSV (docs.tardis.dev/downloadable-csv-files): `*timestamp` columns are microseconds
-    since the epoch (UTC), exchange/symbol/id/side are text, every other column is a number."""
+    since the epoch (UTC), exchange/symbol/id/side are text, `is_snapshot` (book updates) is true/false,
+    every other column is a number."""
     with gzip.open(path, "rt") as f:
         names = f.readline().strip().split(",")
     text = {"exchange", "symbol", "id", "side"}
 
     def typ(n: str) -> pa.DataType:
-        return pa.string() if n in text else pa.int64() if n.endswith("timestamp") else pa.float64()
+        if n in text:
+            return pa.string()
+        if n == "is_snapshot":
+            return pa.bool_()
+        return pa.int64() if n.endswith("timestamp") else pa.float64()
 
     t = pacsv.read_csv(path, convert_options=pacsv.ConvertOptions(column_types={n: typ(n) for n in names}))
     cols = [t[n].cast(pa.timestamp("us", tz="UTC")) if n.endswith("timestamp") else t[n] for n in names]

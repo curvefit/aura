@@ -18,3 +18,4 @@ __pycache__/
 /.claude/
 /dist/
 /run-log/
+/data/

@@ -19,7 +19,7 @@ source before anything is timed. They differ in the question they answer.
   325 MB; their URLs are in `formats.py`. `read_speed.py` reads the same files (`--src`).
 - **Public files the project was not tuned on.** Binance trades and best bid/offer, Bybit 500-level book
   updates and UCI household power. [datasets.md](datasets.md) has the download commands, checksums and
-  licenses. They live under `$AURA_BENCH_DATA` (default `/media/anton/shared/aura-datasets`).
+  licenses. They live under `$AURA_BENCH_DATA` (default `./data`).
 
 The files belong to their providers and are not in this repository.
 

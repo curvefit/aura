@@ -22,7 +22,7 @@ import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.ipc as ipc
 
-DATA_ROOT = Path(os.environ.get("AURA_BENCH_DATA", "/media/anton/shared/aura-datasets"))
+DATA_ROOT = Path(os.environ.get("AURA_BENCH_DATA", "./data"))
 
 
 def _zip_member(path: Path) -> bytes:
