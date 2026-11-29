@@ -1,7 +1,8 @@
 /* book_replay.c: book replay on decode: seed parsing, the dense and flat replays, the snapshot merge replay and
    the ladder lead prices of mode 2.
    May call: util, isa, lane_decode, book.
-   docs/SPEC.md: 7.2-7.7. Included by the unity file csrc/aura.c. */
+   docs/SPEC.md: 7.2-7.7.
+   Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
 
 /* The book seed of 7.4, checked as bht_read_seed checks it, into ws->seed_buf (keys and values per group) */
 static int seed_parse(BufR *r, WorkerScratch *ws, int n_groups, int n_state_cols, int64_t child_before) {
@@ -272,6 +273,7 @@ static int dense_replay(const AuraSchema *s, WorkerScratch *ws, int64_t n_parent
    number; the best (highest resting) index of group 0 and the best (lowest) of group 1; and, in a block with
    snapshot messages, the snapshot generation that last touched each level. lo is a multiple of 64 and so is
    sp, so the window grows by whole bitmap words. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct {
     int64_t   lo, sp, nw, len;   /* window [lo, lo + sp); nw bitmap words per group (one spare); len = ng * sp */
     int       ng, S;
@@ -282,6 +284,7 @@ typedef struct {
     int64_t   rest[AURA_MAX_GROUPS];
     int64_t   best0, best1;      /* -1 / sp: the side has no resting level */
 } FlatBook;
+#endif
 
 static size_t flat_bytes(int ng, int S, int64_t sp, int64_t nw, int stamps) {
     return sizeof(int64_t) * (size_t)(2 * S) * (size_t)ng * (size_t)sp + sizeof(uint64_t) * (size_t)ng * (size_t)nw +
@@ -604,6 +607,7 @@ done:
    generic replay (7.2-7.6). It needs each side's rows strictly in book order (bids falling, asks rising),
    which snapshots have, and the parked prices inside flat_max_span; otherwise it returns 1 and the caller
    replays the block with flat_replay (or the BookHT) from its seed. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct {
     int64_t *p, *c[MAX_STATE_COLS], *v[MAX_STATE_COLS]; /* price, curr and prev of each state column */
     int64_t  n;
@@ -614,6 +618,7 @@ typedef struct {
     int            nsc;
     SnapSide       sd[2][2]; /* [side][generation] */
 } SnapBook;
+#endif
 
 static void snap_point(SnapBook *b, int64_t *buf, int64_t cap) {
     int nf = 1 + 2 * b->nsc;
@@ -660,11 +665,13 @@ static int snap_reserve(SnapBook *b, int64_t need) {
 /* The levels that do not rest, by price: the flat window of flat_replay (both groups, curr and prev of every
    state column; its bitmap is not used), laid out at the first level parked and grown as prices come, up to
    max_sp ticks (flat_max_span). A price outside the window was never parked: curr = prev = 0. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct {
     FlatBook       fb;
     WorkerScratch *ws;
     int64_t        max_sp;
 } SnapPark;
+#endif
 
 /* A level that stops resting: its values go to the window, where a later row of that price finds them.
    1 when the window would pass max_sp (the caller falls back), -2 when out of memory. */
@@ -709,6 +716,7 @@ static inline int snap_evict(SnapPark *pk, int g, const SnapSide *o, int64_t j, 
     return snap_park(pk, g, o->p[j], nsc, z, pv);
 }
 
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct {
     const AuraSchema *s;
     int64_t           n_parent, n_child;
@@ -719,13 +727,14 @@ typedef struct {
     int               nsc;
     int64_t *const   *state_res;
     uint8_t *const   *state_spc;
-    int64_t          *px_out;        /* the ladder column's column */
+    int64_t          *px_out;        /* the ladder column's values */
     int64_t          *st_out[MAX_STATE_COLS]; /* the state columns that are kept (else NULL) */
     const DepthSink  *dsink;
     int64_t           p_row0;
     double            p10_px, p10_qt;
     int               rebuild3;      /* mode 3 prices not rebuilt yet: rebuild each run before merging it */
 } SnapJob;
+#endif
 
 /* better(a, b): a is nearer the best price than b on side g (bids: higher, asks: lower) */
 #define SNAP_BETTER(g, a, b) ((g) == 0 ? (a) > (b) : (a) < (b))
@@ -1047,7 +1056,7 @@ static int snap_replay_runs(WorkerScratch *ws, const SnapJob *J, PrevState *st) 
 /* One group run of ladder mode 2 (lead_run8): price p0 on row 0, then each row one tick plus its residual past
    the one before, negated by nm (all ones) for a falling side. Writes 8 rows whatever cnt is (the caller has
    room) and loops past 8; r has 8 readable items. */
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 static AURA_TGT_AVX2 inline __m256i pfx_add4_i64(__m256i x) { /* running sums of the 4 lanes */
     const __m256i z = _mm256_setzero_si256();
     x = _mm256_add_epi64(x, _mm256_blend_epi32(_mm256_permute4x64_epi64(x, 0x90), z, 0x03));
@@ -1077,7 +1086,9 @@ static inline void lead_run8_scalar(const int64_t *restrict r, uint64_t *restric
     for (int k = 1; k < 8; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
     for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
 }
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef void (*LeadRun8Fn)(const int64_t *restrict, uint64_t *restrict, int64_t, uint64_t, uint64_t);
+#endif
 
 /* Ladder mode 2 (7.5): every group run's first price against the group's lead price (init_px before the
    group's first row), the later rows one tick plus their residual past the row before; no book involved.
@@ -1146,7 +1157,7 @@ ladder_lead_prices_t(const AuraSchema *s, const int64_t *res, int64_t *px, int64
 }
 
 /* ladder_lead_prices_t compiled for each variant (lead_run8 is a constant there, so it inlines) */
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 static AURA_TGT_AVX2 void ladder_lead_prices_avx2(const AuraSchema *s, const int64_t *res, int64_t *px,
                                                   int64_t *const *gc, const int64_t *init_px, int64_t n_parent,
                                                   int64_t n_child) {

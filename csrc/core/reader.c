@@ -331,7 +331,7 @@ static void *read_worker(void *arg) {
             __atomic_compare_exchange_n(&J->rc, &z, AURA_ERR_CRC, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             break;
         }
-        int rc = decode_block(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
+        int rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                               bi->parent_rows, bi->child_rows, bi->child_row0,
                               bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
                               &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
@@ -642,7 +642,7 @@ int aura_file_column_bytes(const AuraFile *f, int64_t *out) {
     ws->column_bytes = out;
     for (int64_t b = 0; b < f->nblocks && rc == AURA_OK; b++) {
         const AuraBlockInfo *bi = &f->blocks[b];
-        rc = decode_block(&f->schema, f->str_count, ws, f->data + bi->offset, (int64_t)bi->len,
+        rc = decode_block_isa(&f->schema, f->str_count, ws, f->data + bi->offset, (int64_t)bi->len,
                           bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0, &none, &none, NULL, NULL, NULL, 0);
     }
     ws->column_bytes = NULL;
@@ -675,7 +675,7 @@ int aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *w
     aura_file_deps_mask(f, want_mask, &exec_mask);
     WorkerScratch *ws = tls_ws_take();
     if (!ws) return AURA_ERR_NOMEM;
-    rc = decode_block(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
+    rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                       bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
                       &exec_mask, want_mask,
                       outs, buf->group_counts, NULL, 0);
@@ -739,7 +739,7 @@ static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlo
         outs[i].out_is_f64 = buf->col_is_f64[i];
         outs[i].hi         = buf->hi[i];
     }
-    rc = decode_block(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
+    rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                       bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
                       &sc->exec_mask, &sc->want_mask, outs, buf->group_counts, NULL, 0);
     if (rc == AURA_OK) {

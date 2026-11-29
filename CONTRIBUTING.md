@@ -49,11 +49,18 @@ call and which sections of `docs/SPEC.md` it implements.
 | `planner.c` | AUTO planning and the scale probes the bindings use. |
 | `block_encode.c` | Exceptions and `encode_block`. |
 | `book_replay.c` | Book replay on decode (dense, flat, snapshot merge, ladder lead prices). |
-| `block_decode.c` | `decode_block`, its scratch and the depth sinks. |
-| `threading.c` | The persistent thread pool. |
+| `block_decode.c` | `decode_block`, its scratch and the depth sinks; `decode_block_isa` picks the pass. |
+| `threading.c` | The persistent thread pool and the per-thread decode scratch. |
 | `writer.c` | The container writer (`AuraWriter`) and string dictionary encoding. |
 | `container.c` | Container parsing, file open, metadata, dictionaries, block selection by time. |
 | `reader.c` | The read paths (`aura_file_read_*`), text materialization, the block buffer and the scanner. |
+
+On x86-64 the unity file includes the decode modules (`lane_decode.c`, `book_replay.c`, `block_decode.c`) a
+second time at its end, compiled for AVX2 (`#pragma GCC target`, `#pragma clang attribute`): `core/decode_names.h`
+renames their functions to `name_avx2_pass`, and `decode_block_isa` runs that pass when the variant in use is avx2 or
+avx512, the baseline pass otherwise (`AURA_ISA=scalar`). So ordinary loops of the decode path use AVX2 without any
+`-m` flag. Types, data and hand-written kernels in those modules sit inside `#ifndef AURA_VARIANT` and exist once;
+a new function in one of them must be added to `decode_names.h` (the second pass fails to compile otherwise).
 
 Every build compiles `csrc/aura.c` (with `-Icsrc`). For a single file to drop into another project, run
 `python3 tools/amalgamate.py`: it inlines every quoted include and writes `dist/aura.c` (self-contained; `dist/`

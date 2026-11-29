@@ -1,6 +1,30 @@
-/* threading.c: the persistent thread pool (run_pool_job) and its fork handling.
-   May call: nothing (runs workers by pointer).
+/* threading.c: the persistent thread pool (run_pool_job) and its fork handling, and the per-thread decode scratch
+   (tls_ws_take / tls_ws_give).
+   May call: book, block_decode (to free scratch); workers run by pointer.
    docs/SPEC.md: none. Included by the unity file csrc/aura.c. */
+
+/* Persistent Thread Pool (fork-safe, thread-local WorkerScratch reuse) */
+static pthread_key_t g_ws_key;
+static pthread_once_t g_ws_once = PTHREAD_ONCE_INIT;
+static void tls_ws_free(void *p) { if (p) { ws_free((WorkerScratch *)p); free(p); } }
+static void tls_ws_init(void) { pthread_key_create(&g_ws_key, tls_ws_free); }
+
+static WorkerScratch *tls_ws_take(void) {
+    pthread_once(&g_ws_once, tls_ws_init);
+    WorkerScratch *ws = (WorkerScratch *)pthread_getspecific(g_ws_key);
+    if (ws) { pthread_setspecific(g_ws_key, NULL); return ws; }
+    ws = (WorkerScratch *)calloc(1, sizeof(WorkerScratch));
+    if (!ws || bht_init(&ws->bht, 4096) < 0) { ws_free(ws); free(ws); return NULL; }
+    return ws;
+}
+
+static void tls_ws_give(WorkerScratch *ws) {
+    if (!ws) return;
+    if (ws->bht.cap > (1ULL << 18) || ws->row_cap > (1LL << 21)) { ws_free(ws); free(ws); return; }
+    if (pthread_getspecific(g_ws_key) || pthread_setspecific(g_ws_key, ws) != 0) {
+        ws_free(ws); free(ws);
+    }
+}
 
 static struct {
     pthread_mutex_t mu;

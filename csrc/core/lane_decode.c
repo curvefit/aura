@@ -1,7 +1,13 @@
 /* lane_decode.c: lane decoder: reads every lane mode back into int64 values, including the L_CDE resolve
    kernels, and skips lanes.
    May call: util, isa, rans.
-   docs/SPEC.md: 6.1-6.3, 6.5, 6.8-6.10. Included by the unity file csrc/aura.c. */
+   docs/SPEC.md: 6.1-6.3, 6.5, 6.8-6.10.
+   Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
+
+static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         uint16_t *sym_scratch, int64_t sym_cap,
+                         uint16_t *csym_scratch, int64_t csym_cap, int sub);
 
 static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
     uint8_t ltag = br_u8(r);
@@ -81,6 +87,7 @@ static inline uint64_t rb_bits_safe(const uint8_t *rb, uint64_t raw_len, const u
    u * 10^e * g are those of u times the low 64 bits of 10^e * g. A special code s < nsp is (0, 0 bits, 0)
    with spc[s] = s + 1. Copies (nsp <= s < S_pre) repeat item i - d. In a CODER_SHUF32 lane the hot symbol H
    stands for H plus the next cold symbol, merged here rather than in a pass of its own. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct {
     uint64_t base, mul;
     uint8_t  nb, spc;
@@ -106,6 +113,7 @@ typedef struct {
     int64_t bpos, ci;
     int     err;
 } CdeCur;
+#endif
 
 static inline uint64_t cde_bits(const CdeRun *R, CdeCur *c, unsigned nb) {
     uint64_t bits;
@@ -171,7 +179,7 @@ static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *res
     *cur = c;
 }
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* AVX-512BW/F 32-wide int16 & 16-wide int32 dictionary reconstruction for lanes without special/copy symbols */
 static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
                                                      int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
@@ -236,7 +244,7 @@ static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, 
 }
 #endif
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
    (or 8) items whose symbols are all among the first dictionary entries is looked up in registers (VPSHUFB
    over 16 entries that fit int16, else VPERMD over 8 that fit int32); any other group goes item by item.
@@ -310,7 +318,7 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
 }
 #endif
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 /* AVX2 reconstruction of a prefix of the items of a lane with special or copy symbols, 16 at a time.
    Symbols 0..15 that are special codes or dictionary entries are looked up in registers: values with
    VPSHUFB when those entries fit int16 (else symbols 0..7 with VPERMD when they fit int32), spec codes with

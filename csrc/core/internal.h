@@ -35,6 +35,9 @@
 #include <immintrin.h>
 #define AURA_X86 1
 #define AURA_TGT_AVX2   __attribute__((target("avx2,bmi,bmi2,popcnt,pclmul,sse4.1,fma")))
+/* The target of the second (AVX2) pass over the decode modules (csrc/aura.c, which spells the same set in its
+   pragmas): no FMA, so nothing rounds differently from the baseline pass */
+#define AURA_TGT_AVX2_PASS __attribute__((target("avx2,bmi,bmi2,popcnt")))
 #define AURA_TGT_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx2,bmi,bmi2,popcnt," \
                                               "pclmul,sse4.1,fma")))
 #elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN)
@@ -197,10 +200,6 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
    Includes AVX2 16-wide VPSHUFB dictionary resolution fast path when symbols are hot!
    Accepts optional pre-allocated sym_scratch (size >= n + IL_W) to avoid per-lane malloc/mmap.
    Sets *out_is_const = 1 if lane was L_CONST (allowing SIMD ramp fast path on OP_STEP!). */
-static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
-                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
-                         uint16_t *sym_scratch, int64_t sym_cap,
-                         uint16_t *csym_scratch, int64_t csym_cap, int sub);
 
 /* out_is_f64 of AuraColOut: any of its low six bits asks for doubles (it was a 0 / 1 flag), the top two
    for bitmaps (AURA_OUT_BITMAP_VALS, AURA_OUT_BITMAP_NULLS) */

@@ -1,7 +1,8 @@
 /* block_decode.c: block decoder: the depth sinks, per-worker scratch (thread-local), exceptions and
    decode_block.
    May call: util, lane_decode, simd, book, schema, predictors, book_replay.
-   docs/SPEC.md: 4.2-4.6, 7.7. Included by the unity file csrc/aura.c. */
+   docs/SPEC.md: 4.2-4.6, 7.7.
+   Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
 
 /* One block of level column values x (block order: per message, the bids then the asks) as one column per
    level: level k of group g of message m goes to column (g ? cols[0] : 0) + k at row row0 + m, and the
@@ -41,6 +42,7 @@ static int wide_scatter(const uint64_t *x, int64_t n_parent, int64_t n_child, in
     return pos == n_child ? AURA_OK : AURA_ERR_CORRUPT;
 }
 
+#ifndef AURA_VARIANT /* used outside the decode path only */
 static void ws_free(WorkerScratch *ws) {
     if (!ws) return;
     bht_free(&ws->bht);
@@ -57,6 +59,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->occ_buf);
     free(ws->flat_buf);
 }
+#endif
 
 static int ws_ensure_rows(WorkerScratch *ws, int64_t need) {
     if (need < 65568) need = 65568;
@@ -1039,25 +1042,22 @@ fail:
 }
 #undef DEC_LANE
 
-/* Persistent Thread Pool (fork-safe, thread-local WorkerScratch reuse) */
-static pthread_key_t g_ws_key;
-static pthread_once_t g_ws_once = PTHREAD_ONCE_INIT;
-static void tls_ws_free(void *p) { if (p) { ws_free((WorkerScratch *)p); free(p); } }
-static void tls_ws_init(void) { pthread_key_create(&g_ws_key, tls_ws_free); }
-
-static WorkerScratch *tls_ws_take(void) {
-    pthread_once(&g_ws_once, tls_ws_init);
-    WorkerScratch *ws = (WorkerScratch *)pthread_getspecific(g_ws_key);
-    if (ws) { pthread_setspecific(g_ws_key, NULL); return ws; }
-    ws = (WorkerScratch *)calloc(1, sizeof(WorkerScratch));
-    if (!ws || bht_init(&ws->bht, 4096) < 0) { ws_free(ws); free(ws); return NULL; }
-    return ws;
+#ifndef AURA_VARIANT
+#if defined(AURA_X86)
+/* decode_block compiled for AVX2 by the second pass of csrc/aura.c */
+AURA_TGT_AVX2_PASS static int decode_block_avx2_pass(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws, const uint8_t *buf,
+                             int64_t len, int64_t exp_parent, int64_t exp_child, int64_t child_before,
+                             int64_t p_row0, int64_t c_row0, const AuraMask *exec_mask, const AuraMask *want_mask,
+                             AuraColOut *out_cols, int64_t **out_group_counts, const DepthSink *dsink, int use_nt);
+#endif
+/* decode_block of the instruction-set variant in use (AURA_ISA=scalar: the baseline pass) */
+static int decode_block_isa(const AuraSchema *s, const int64_t *str_counts, WorkerScratch *ws, const uint8_t *buf,
+                            int64_t len, int64_t exp_parent, int64_t exp_child, int64_t child_before,
+                            int64_t p_row0, int64_t c_row0, const AuraMask *exec_mask, const AuraMask *want_mask,
+                            AuraColOut *out_cols, int64_t **out_group_counts, const DepthSink *dsink, int use_nt) {
+#if defined(AURA_X86)
+    if (isa() >= ISA_AVX2) return decode_block_avx2_pass(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
+#endif
+    return decode_block(s, str_counts, ws, buf, len, exp_parent, exp_child, child_before, p_row0, c_row0, exec_mask, want_mask, out_cols, out_group_counts, dsink, use_nt);
 }
-
-static void tls_ws_give(WorkerScratch *ws) {
-    if (!ws) return;
-    if (ws->bht.cap > (1ULL << 18) || ws->row_cap > (1LL << 21)) { ws_free(ws); free(ws); return; }
-    if (pthread_getspecific(g_ws_key) || pthread_setspecific(g_ws_key, ws) != 0) {
-        ws_free(ws); free(ws);
-    }
-}
+#endif
