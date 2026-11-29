@@ -86,7 +86,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     const uint8_t *p = f->data;
     if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
     if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
-    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META | AURA_F_LADDER_LEAD | AURA_F_LADDER_PREV))
+    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META))
         return AURA_ERR_VERSION; /* a feature this reader lacks */
     uint16_t ncolumns = rd16le(p + 6);
     uint32_t hlen   = rd32le(p + 8);
@@ -179,16 +179,6 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
     if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
     if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
-    if (p[5] & AURA_F_LADDER_LEAD) { /* only a book with a ladder mode byte can use mode 2 */
-        int lad = schema_book_ladder(&f->schema);
-        if (lad < 0) return AURA_ERR_CORRUPT;
-        f->schema.columns[lad].pred_param |= AURA_LADDER_LEAD;
-    }
-    if (p[5] & AURA_F_LADDER_PREV) { /* likewise mode 3 */
-        int lad = schema_book_ladder(&f->schema);
-        if (lad < 0) return AURA_ERR_CORRUPT;
-        f->schema.columns[lad].pred_param |= AURA_LADDER_PREV;
-    }
     for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
         if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
             return AURA_ERR_CORRUPT;

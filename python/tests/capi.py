@@ -38,8 +38,15 @@ def schema(columns, num_groups=0, block_target=65536, ts_column=-1, key_mode=0, 
     return S
 
 
-def write(S, batches, dicts=None):
-    """batches: list of (parent_rows, child_rows, group_counts(list of np arrays)|None, cols(list of (np array, nulls|None, is_f64)))"""
+class BookCounts(ctypes.Structure):
+    """AuraBookCounts of aura.h"""
+    _fields_ = [(n, c_int64) for n in ("blocks", "blocks_mode2", "blocks_mode3", "blocks_wide", "max_levels",
+                                       "messages", "messages_repeat", "runs_unsorted")]
+
+
+def write(S, batches, dicts=None, counts=None):
+    """batches: list of (parent_rows, child_rows, group_counts(list of np arrays)|None, cols(list of (np array, nulls|None, is_f64)))
+    counts: a dict that receives the writer's book counts (aura_writer_book_counts) after finish"""
     w = c_void_p()
     rc = L.aura_writer_open_buf(byref(w), byref(S))
     if rc != 0:
@@ -72,6 +79,10 @@ def write(S, batches, dicts=None):
             return rc, None, None
     rc = L.aura_writer_finish(w)
     assert rc == 0, rc
+    if counts is not None:
+        bc = BookCounts()
+        assert L.aura_writer_book_counts(w, byref(bc)) == 0
+        counts.update({n: getattr(bc, n) for n, _ in BookCounts._fields_})
     n = c_int64()
     p = L.aura_writer_buf_data(w, byref(n))
     data = ctypes.string_at(p, n.value)
@@ -203,3 +214,38 @@ def open_rc(data, verify=1):
     rc = f.rc
     f.close()
     return rc
+
+
+def lane_end(b, p):
+    """The end of the integer lane at p (uv byte_len, then the payload)"""
+    n, p = uv(b, p)
+    return p + n
+
+
+def book_section(block, num_groups, n_state):
+    """The book section of a block of a book (SPEC 7.4): offsets and values of its fields.
+    -> dict(mode_at, width_at, mode, width, groups=[dict(cnt_at, cnt, first_at, lane_at, lane_end)], seeds=[(at, end)],
+            end)"""
+    p = 0
+    P, p = uv(block, p)
+    C_, p = uv(block, p)
+    for _ in range(num_groups):
+        p = lane_end(block, p)
+    out = dict(mode_at=p, mode=block[p], width_at=p + 1, width=block[p + 1], groups=[], seeds=[])
+    p += 2
+    for _ in range(num_groups):
+        g = dict(cnt_at=p)
+        g["cnt"], p = uv(block, p)
+        if g["cnt"]:
+            g["first_at"] = p
+            _, p = uv(block, p)
+            g["lane_at"] = p
+            p = lane_end(block, p)
+            g["lane_end"] = p
+        out["groups"].append(g)
+    for _ in range(n_state):
+        e = lane_end(block, p)
+        out["seeds"].append((p, e))
+        p = e
+    out["end"] = p
+    return out

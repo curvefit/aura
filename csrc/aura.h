@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          3
+#define AURA_VERSION          4
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 #define AURA_MAX_COLUMNS      255  /* column indices 0..254; 0xFF means "no column" */
@@ -19,16 +19,11 @@ extern "C" {
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
 #define AURA_DEFAULT_BLOCK 65536
-#define AURA_LADDER_LEAD      0x01 /* AuraColumn.pred_param of a LADDER column: ladder mode 2 in every block */
-#define AURA_LADDER_LEAD_AUTO 0x02 /* ... or mode 2 or 3 in the blocks where it costs little (writer's choice) */
-#define AURA_LADDER_PREV      0x04 /* ... or mode 2 or 3, the cheaper in the first block, in every block */
 
 /* Container header flags */
 enum {
     AURA_F_CHILD_AXIS  = 0x01,
-    AURA_F_HAS_META    = 0x02,
-    AURA_F_LADDER_LEAD = 0x04, /* book prices coded without the book: a block uses ladder mode 2; only then may one */
-    AURA_F_LADDER_PREV = 0x08  /* ... walked over the previous message's levels: a block uses ladder mode 3 */
+    AURA_F_HAS_META    = 0x02
 };
 
 /* Physical value kinds */
@@ -88,11 +83,10 @@ enum {
     AURA_CTX_AUTO        = 255
 };
 
-/* Keying mode for AURA_OP_STATE */
+/* Book type (AuraSchema.key_mode): what the LADDER and STATE columns describe (docs/SPEC.md section 7) */
 enum {
-    AURA_KEY_NONE        = 0,
-    AURA_KEY_GROUP_PRICE = 1, /* L2 order book: key = (group_id, ref_a price) */
-    AURA_KEY_DIRECT      = 2  /* L3 / entity state: key = ref_a id */
+    AURA_KEY_NONE        = 0, /* no book: a schema without LADDER and STATE columns */
+    AURA_KEY_GROUP_PRICE = 1  /* L2 order book: per group (side) the quantity resting at each price level */
 };
 
 /* Encoder profiles */
@@ -130,12 +124,7 @@ typedef struct {
     uint8_t cond_column;     /* 0xFF if none (for AURA_COL_OMIT_WHEN_ZERO) */
     uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
     uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
-                              LADDER: AURA_LADDER_LEAD to code prices without the book (ladder mode 2 in every
-                              block), so a read of the prices alone skips the book replay; AURA_LADDER_LEAD_AUTO
-                              to do so in the blocks where it costs little; AURA_LADDER_PREV (takes precedence)
-                              for ladder mode 2 or 3, whichever the first block finds cheaper, in every block (mode 3
-                              also codes them without the book but walks the levels of the side's previous message:
-                              snapshot books). Not stored. */
+                              Not stored. */
     uint8_t _pad[4];
 } AuraColumn;
 
@@ -146,7 +135,7 @@ typedef struct {
     int16_t  ts_column;      /* Column index of the time column that time-range reads filter on, AURA_TS_AUTO
                               (writer picks an integer column named like a time) or AURA_TS_NONE. A file
                               that was read back reports -1 when it has none. */
-    uint8_t  key_mode;     /* AURA_KEY_* */
+    uint8_t  key_mode;     /* book type, AURA_KEY_* */
     uint8_t  profile;      /* AURA_PROFILE_* */
     char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
     int8_t   group_dirs[AURA_MAX_GROUPS]; /* -1 descending (bids), +1 ascending (asks), 0 unordered */
@@ -327,6 +316,18 @@ int  aura_writer_finish(AuraWriter *w);
 /* For in-memory buffer writers: retrieve owned bytes (valid until aura_writer_close) */
 const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);
 const AuraSchema *aura_writer_schema(const AuraWriter *w);
+/* What left the common path of book mode in the blocks written so far (all of them after aura_writer_finish) */
+typedef struct {
+    int64_t blocks;          /* blocks with a level table (docs/SPEC.md 7.4) */
+    int64_t blocks_mode2;    /* ... whose level numbers are coded against the row before (mode 2) */
+    int64_t blocks_mode3;    /* ... against the group's previous run (mode 3) */
+    int64_t blocks_wide;     /* ... whose table needs 32-bit level numbers (more than 65,536 levels) */
+    int64_t max_levels;      /* the largest level table of a block */
+    int64_t messages;        /* messages of those blocks */
+    int64_t messages_repeat; /* ... that list one level twice (a batch of the message's rows must be cut) */
+    int64_t runs_unsorted;   /* mode 3 runs whose previous run is not in book order (the reader sorts a copy) */
+} AuraBookCounts;
+int  aura_writer_book_counts(const AuraWriter *w, AuraBookCounts *out);
 void aura_writer_close(AuraWriter *w);
 
 /* Reader API */

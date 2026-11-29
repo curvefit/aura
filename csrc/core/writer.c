@@ -209,9 +209,9 @@ struct AuraWriter {
     uint64_t       file_pos;
     BufW           mem_out;
     BufW           blk_buf;
-    BufW           pending;    /* blocks coded before the header (see writer_emit), written right after it */
     BufW           wave_bufs[WRITE_WAVE_MAX];
-    BookHT         bht;
+    WBook          book;       /* the order book between blocks (7.4) */
+    AuraBookCounts book_counts;
     ColumnHint       hints[AURA_MAX_COLUMNS];
     int            hints_ready;
     AuraBlockInfo *blocks;
@@ -280,16 +280,7 @@ static int writer_write_header(AuraWriter *w) {
     uint8_t prefix[16];
     memcpy(prefix, "AURA", 4);
     prefix[4] = AURA_VERSION;
-    int lad = schema_book_ladder(&w->schema);
-    /* AURA_F_LADDER_LEAD says that a block uses ladder mode 2 and AURA_F_LADDER_PREV that one uses mode 3: the
-       header follows the first block that has a ladder mode byte (writer_emit), and no later block may use a mode
-       whose flag the header lacks (ColumnHint.ladder_deny) */
-    int lead = lad >= 0 && (w->hints[lad].ladder_used & (1u << 2));
-    int prev = lad >= 0 && (w->hints[lad].ladder_used & (1u << 3));
-    if (lad >= 0 && !lead) w->schema.columns[lad].pred_param &= (uint8_t)~(AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO);
-    if (lad >= 0) w->hints[lad].ladder_deny = (uint8_t)((lead ? 0 : 1u << 2) | (prev ? 0 : 1u << 3));
-    prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0) |
-                          (lead ? AURA_F_LADDER_LEAD : 0) | (prev ? AURA_F_LADDER_PREV : 0));
+    prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0));
     uint16_t ns = (uint16_t)w->schema.num_columns;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
     uint32_t hlen = (uint32_t)hw.len;
@@ -304,10 +295,6 @@ static int writer_write_header(AuraWriter *w) {
     if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
     free(hw.data);
     if (rc == AURA_OK) w->header_written = 1;
-    /* blocks held back for the flag: their offsets were relative to the first of them */
-    for (int64_t b = 0; rc == AURA_OK && b < w->nblocks; b++) w->blocks[b].offset += w->file_pos;
-    if (rc == AURA_OK) rc = writer_emit_bytes(w, w->pending.data, (int64_t)w->pending.len);
-    w->pending.len = 0;
     return rc;
 }
 
@@ -320,7 +307,6 @@ static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
     if (w->schema.block_target == 0) w->schema.block_target = AURA_DEFAULT_BLOCK;
     /* Refuse a schema the coder cannot run before any row is accepted (the header itself is written later) */
     { int rc = validate_schema(&w->schema); if (rc != AURA_OK) { free(w); return rc; } }
-    if (bht_init(&w->bht, 4096) < 0) { free(w); return AURA_ERR_NOMEM; }
     *out = w;
     return AURA_OK;
 }
@@ -332,7 +318,7 @@ int aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *
     int rc = writer_init_common(&w, schema);
     if (rc != AURA_OK) return rc;
     w->fp = fopen(path, "wb");
-    if (!w->fp) { bht_free(&w->bht); free(w); return AURA_ERR_IO; }
+    if (!w->fp) { free(w); return AURA_ERR_IO; }
     *out = w;
     return AURA_OK;
 }
@@ -496,7 +482,7 @@ static void *write_worker(void *arg) {
         int64_t bp = W->parent_rows - blk_p0;
         if (bp > W->target_p) bp = W->target_p;
         W->bps[k] = bp;
-        int rc = encode_block(W->schema, NULL, W->hints, NULL, bp, 0, NULL, W->cols,
+        int rc = encode_block(W->schema, NULL, NULL, W->hints, NULL, bp, 0, NULL, W->cols,
                               blk_p0, 0, &W->bufs[k], &W->min_ts[k], &W->max_ts[k]);
         if (rc != AURA_OK) {
             int z = 0;
@@ -585,11 +571,6 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         }
         if (!final && bp < target_p && p0 + bp == parent_rows) break;
 
-        /* A book asked for ladder mode 2 or 3 (AURA_LADDER_LEAD, _AUTO or AURA_LADDER_PREV) codes its blocks before
-           the header until one has a ladder mode byte, so that the prefix flags AURA_F_LADDER_LEAD and
-           AURA_F_LADDER_PREV say whether a block uses mode 2 or 3 */
-        int hold = 0;
-        int lad = -1;
         if (!w->header_written) {
             int need_auto = 0;
             for (uint32_t i = 0; i < w->schema.num_columns; i++)
@@ -599,17 +580,12 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 int rc = aura_plan_auto(&w->schema, parent_rows, child_rows, group_counts, cols);
                 if (rc != AURA_OK) return rc;
             }
-            lad = schema_book_ladder(&w->schema);
-            hold = lad >= 0 &&
-                   (w->schema.columns[lad].pred_param & (AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO | AURA_LADDER_PREV));
-            if (!hold) {
-                int rc = writer_write_header(w);
-                if (rc != AURA_OK) return rc;
-            }
+            int rc = writer_write_header(w);
+            if (rc != AURA_OK) return rc;
         }
 
         int64_t min_ts = 0, max_ts = 0;
-        int rc = encode_block(&w->schema, &w->bht, w->hints_ready ? w->hints : NULL, w->hints,
+        int rc = encode_block(&w->schema, &w->book, &w->book_counts, w->hints_ready ? w->hints : NULL, w->hints,
                               bp, bc, group_counts, cols, p0, c0, &w->blk_buf, &min_ts, &max_ts);
         if (rc != AURA_OK) return rc;
         w->hints_ready = 1;
@@ -618,7 +594,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         if (rc != AURA_OK) return rc;
 
         AuraBlockInfo *bi = &w->blocks[w->nblocks++];
-        bi->offset      = hold ? (uint64_t)w->pending.len : w->file_pos;
+        bi->offset      = w->file_pos;
         bi->len         = (uint64_t)w->blk_buf.len;
         bi->parent_rows = bp;
         bi->child_rows  = bc;
@@ -628,13 +604,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         bi->max_ts      = max_ts;
         bi->crc32       = aura_crc32(w->blk_buf.data, w->blk_buf.len, 0);
 
-        if (hold) {
-            bw_bytes(&w->pending, w->blk_buf.data, w->blk_buf.len);
-            if (w->pending.err) return w->pending.err;
-            rc = w->hints[lad].ladder_used ? writer_write_header(w) : AURA_OK;
-        } else {
-            rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
-        }
+        rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
         if (rc != AURA_OK) return rc;
 
         w->tot_parent += bp;
@@ -967,15 +937,20 @@ const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len) {
 
 const AuraSchema *aura_writer_schema(const AuraWriter *w) { return w ? &w->schema : NULL; }
 
+int aura_writer_book_counts(const AuraWriter *w, AuraBookCounts *out) {
+    if (!w || !out) return AURA_ERR_ARGS;
+    *out = w->book_counts;
+    return AURA_OK;
+}
+
 void aura_writer_close(AuraWriter *w) {
     if (!w) return;
     if (w->fp) fclose(w->fp);
     free(w->mem_out.data);
     free(w->blk_buf.data);
-    free(w->pending.data);
     for (int k = 0; k < WRITE_WAVE_MAX; k++) free(w->wave_bufs[k].data);
     free(w->blocks);
-    bht_free(&w->bht);
+    wbook_free(&w->book);
     for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) wdict_free(&w->dicts[i]);
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(w->st_col[i].data); free(w->st_col[i].nulls); free(w->st_col[i].hi); }

@@ -43,12 +43,12 @@ call and which sections of `docs/SPEC.md` it implements.
 | `rans.c` | Frequency tables and the rANS symbol coders. |
 | `lane_encode.c`, `lane_decode.c` | The lane modes (SPEC section 6). |
 | `simd.c` | Prefix sums, prefix XOR, bitmaps and the output strips of the reader. |
-| `book.c` | Order-book state (`BookHT`), seeds, the ladder walk of mode 3. |
+| `book.c` | Order books, the writer's side: the level table of a block, level numbers and their modes 2 and 3, state items, the writer's book between blocks. |
 | `schema.c` | Schema building, validation and column dependencies. |
 | `predictors.c` | Predictors, contexts and the block context builder. |
 | `planner.c` | AUTO planning and the scale probes the bindings use. |
 | `block_encode.c` | Exceptions and `encode_block`. |
-| `book_replay.c` | Book replay on decode (dense, flat, snapshot merge, ladder lead prices). |
+| `book_replay.c` | Order books, the reader's side: level table and starting book, level numbers, the replay by level number and the depth view. |
 | `block_decode.c` | `decode_block`, its scratch and the depth sinks; `decode_block_isa` picks the pass. |
 | `threading.c` | The persistent thread pool and the per-thread decode scratch. |
 | `writer.c` | The container writer (`AuraWriter`) and string dictionary encoding. |

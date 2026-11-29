@@ -14,13 +14,13 @@ static WorkerScratch *tls_ws_take(void) {
     WorkerScratch *ws = (WorkerScratch *)pthread_getspecific(g_ws_key);
     if (ws) { pthread_setspecific(g_ws_key, NULL); return ws; }
     ws = (WorkerScratch *)calloc(1, sizeof(WorkerScratch));
-    if (!ws || bht_init(&ws->bht, 4096) < 0) { ws_free(ws); free(ws); return NULL; }
+    if (!ws) return NULL;
     return ws;
 }
 
 static void tls_ws_give(WorkerScratch *ws) {
     if (!ws) return;
-    if (ws->bht.cap > (1ULL << 18) || ws->row_cap > (1LL << 21)) { ws_free(ws); free(ws); return; }
+    if (ws->bk_cap > (1LL << 22) || ws->row_cap > (1LL << 21)) { ws_free(ws); free(ws); return; }
     if (pthread_getspecific(g_ws_key) || pthread_setspecific(g_ws_key, ws) != 0) {
         ws_free(ws); free(ws);
     }

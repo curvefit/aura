@@ -45,19 +45,20 @@ static int wide_scatter(const uint64_t *x, int64_t n_parent, int64_t n_child, in
 #ifndef AURA_VARIANT /* used outside the decode path only */
 static void ws_free(WorkerScratch *ws) {
     if (!ws) return;
-    bht_free(&ws->bht);
     free(ws->sym_buf); free(ws->csym_buf);
     free(ws->res_buf); free(ws->spc_buf); free(ws->ctx_buf);
     free(ws->ladder_res);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(ws->state_res[sc]); free(ws->state_spc[sc]); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
     for (int i = 0; i < AURA_MAX_COLUMNS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
-    free(ws->snap_buf);
-    free(ws->seed_buf);
-    free(ws->dense_buf);
-    free(ws->grp_buf);
-    free(ws->occ_buf);
-    free(ws->flat_buf);
+    free(ws->lvl_tab);
+    free(ws->lvl64);
+    free(ws->lvl_idx);
+    free(ws->lvl_grp);
+    free(ws->bk_val);
+    free(ws->bk_stamp);
+    free(ws->bk_rest);
+    free(ws->bk_inrest);
 }
 #endif
 
@@ -201,7 +202,6 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         const AuraMask *exec_mask, const AuraMask *want_mask,
                         AuraColOut *out_cols, int64_t **out_group_counts,
                         const DepthSink *dsink, int use_nt) {
-    BookHT *bht = &ws->bht;
     BufR r = {buf, buf + len, 0};
     /* a depth view needs the book after every message; a wide read (aura_file_read_wide) only the level values */
     const int depth_view = dsink != NULL && dsink->depth_k > 0;
@@ -240,7 +240,6 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 keep_state_col[sc] = 1;
         }
     }
-    int skip_state = 0; /* ladder mode 2 and no state column needed: the state lanes are skipped, no replay */
 
     int64_t *col_i64[AURA_MAX_COLUMNS]   = {0};
     uint8_t *col_null[AURA_MAX_COLUMNS]  = {0};
@@ -252,7 +251,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     uint8_t *spc_buf = ws->spc_buf;
     uint8_t *ctx_buf = ws->ctx_buf;
     int64_t *ladder_res = NULL;
-    int ladder_mode = 0;
+    LevelLayout lay = {{0}, {0}, 0, 2, 0};
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
     int rc = AURA_ERR_CORRUPT;
@@ -274,10 +273,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     }
 
     /* Child axis header */
-    int64_t init_px[AURA_MAX_GROUPS] = {0};
-    int need_child_replay = 0;
-    BufR seed_r = r;
-    const int seed_groups = (s->key_mode == AURA_KEY_GROUP_PRICE) ? s->num_groups : 1;
+    int need_replay = 0, need_levels = 0, px_needed = 0;
     if (s->num_groups > 0) {
         uint64_t stored_c = br_uv(&r);
         if (r.err || (int64_t)stored_c != exp_child) goto fail;
@@ -329,41 +325,28 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (bad || sum_c != (uint64_t)n_child) goto fail;
         }
 
-        need_child_replay = depth_view ||
-                            (ladder_column >= 0 && mask_has(exec_mask, (uint32_t)ladder_column)) ||
-                            (n_state_cols > 0 && mask_has(exec_mask, (uint32_t)state_columns[0]));
-
-        /* The seed is checked and stepped over here, and loaded once the ladder mode says whether the replay
-           runs (in mode 2 a read of the prices alone does not need the book) */
-        seed_r = r;
-        if (n_state_cols > 0 && bht_read_seed(&r, bht, seed_groups, n_state_cols, 1, child_before) < 0) goto fail;
-        memset(bht->prev_lead_px, 0, sizeof(bht->prev_lead_px));
-        memset(bht->has_lead_px, 0, sizeof(bht->has_lead_px));
-        if (ladder_column >= 0 && n_child > 0) {
-            for (int g = 0; g < s->num_groups; g++) init_px[g] = br_sv(&r);
-            if (r.err) goto fail;
+        /* The book section (7.4): the level numbers are rebuilt when the prices, a state column or a depth view are
+           read; the starting book is loaded only for the replay (state columns, a depth view) */
+        if (ladder_column >= 0) {
+            need_replay = n_state_cols > 0 && (depth_view || mask_has(exec_mask, (uint32_t)state_columns[0]));
+            need_levels = need_replay || mask_has(exec_mask, (uint32_t)ladder_column);
+            int prc = book_parse(&r, ws, s->num_groups, n_child, child_before, need_levels, &lay);
+            if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+            if (prc < 0) goto fail;
+            prc = book_seed(&r, ws, &lay, n_state_cols, need_replay);
+            if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
+            if (prc < 0) goto fail;
+            /* the prices themselves: when the LADDER column is wanted or another column (not a STATE column) reads it */
+            px_needed = (out_cols && mask_has(want_mask, (uint32_t)ladder_column) && out_cols[ladder_column].data) ||
+                        (dsink && dsink->wide_out[ladder_column]);
+            for (uint32_t j = (uint32_t)ladder_column + 1; j < s->num_columns && !px_needed; j++) {
+                const AuraColumn *sj = &s->columns[j];
+                if (!mask_has(exec_mask, j) || sj->pred_op == AURA_OP_STATE) continue;
+                px_needed = sj->ref_a == (uint8_t)ladder_column || sj->ref_b == (uint8_t)ladder_column ||
+                            sj->ctx_column == (uint8_t)ladder_column ||
+                            ((sj->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sj->cond_column == (uint8_t)ladder_column);
+            }
         }
-    }
-
-    if (s->num_groups > 0 && ladder_column >= 0 && n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && n_child > 0) {
-        ladder_mode = br_u8(&r);
-        if (r.err || ladder_mode > 3 || (ladder_mode == 2 && !(s->columns[ladder_column].pred_param & AURA_LADDER_LEAD)) ||
-            (ladder_mode == 3 && !(s->columns[ladder_column].pred_param & AURA_LADDER_PREV)))
-            goto fail;
-    }
-    if (ladder_mode >= 2 && need_child_replay && !depth_view) {
-        int any = 0;
-        for (int sc = 0; sc < n_state_cols; sc++) any |= keep_state_col[sc];
-        if (!any) { skip_state = 1; need_child_replay = 0; }
-    }
-    /* Mode 2 without the depth view: a block that fits replays into direct-indexed arrays (dense_replay), so
-       the seed goes to the BookHT only when the replay needs it there */
-    int seed_parsed = 0;
-    if (s->num_groups > 0 && n_state_cols > 0 && need_child_replay) {
-        int prc = seed_parse(&seed_r, ws, seed_groups, n_state_cols, child_before);
-        if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
-        if (prc < 0) goto fail;
-        seed_parsed = 1; /* loaded into the BookHT only if the block replays there (below) */
     }
 
     /* Read scalar seeds + per-block shift_m1 flags (must read for ALL columns so stream pointer advances!) */
@@ -407,20 +390,16 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     }
 
     /* Phase 1 & 2: Unpack wanted/ancestor lanes; skip unused lanes in 2 instructions! */
-    int child_replayed = 0;
-    int prices_pending = 0; /* mode 3: the ladder column's prices are rebuilt by the snapshot replay */
     int last_needed_state = -1;
     for (int sc = 0; sc < n_state_cols; sc++)
         if (mask_has(exec_mask, (uint32_t)state_columns[sc])) last_needed_state = state_columns[sc];
-    int lad_needed = (ladder_column >= 0 && mask_has(exec_mask, (uint32_t)ladder_column)) ? ladder_column : -1;
-    int replay_trigger_column = last_needed_state > lad_needed ? last_needed_state : lad_needed;
 
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
         int64_t off = (sl->axis == 0) ? p_row0 : c_row0;
 
-        if (!mask_has(exec_mask, i) || (skip_state && state_ord[i] >= 0)) {
+        if (!mask_has(exec_mask, i)) {
             const uint8_t *lane0 = r.p;
             if (i == 0 && ws->column_bytes) ws->column_bytes[s->num_columns] += r.p - buf;
             if (skip_lane(&r) < 0) goto fail;
@@ -480,39 +459,43 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (!col_i64[i]) { rc = AURA_ERR_NOMEM; goto fail; }
         }
 
-        /* Coupled OP_LADDER & OP_STATE: batch-decode SIMD residual lanes first, then replay once! */
-        if ((int)i == ladder_column) {
-            /* 8 items past the end for ladder_lead_prices, and 4 KiB of room to place the residuals half a
-               page away from the prices: they are read right after prices are stored a few rows back, and
-               two buffers at the same page offset would make every such load wait on the stores */
-            int64_t lneed = (n < 262144 ? 262144 : n) + 8 + 512;
+        /* The level lane (7.5): level numbers from their residuals, checked once, narrowed for the replay; the
+           prices only when they are read (one table lookup per row) */
+        if ((int)i == ladder_column && s->num_groups > 0) {
+            int64_t lneed = (n < 65536 ? 65536 : n) + 16;
             if (ws->ladder_cap < lneed) {
                 int64_t *lp = (int64_t *)realloc(ws->ladder_res, sizeof(int64_t) * (size_t)lneed);
                 if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
                 ws->ladder_res = lp;
                 ws->ladder_cap = lneed;
             }
-            {
-                uintptr_t want = ((uintptr_t)col_i64[i] + 2048 - (uintptr_t)ws->ladder_res) & 4095;
-                ladder_res = ws->ladder_res + (want >> 3);
+            if (ws->lvl64_cap < lneed) {
+                int64_t *lp = (int64_t *)realloc(ws->lvl64, sizeof(int64_t) * (size_t)lneed);
+                if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->lvl64 = lp;
+                ws->lvl64_cap = lneed;
             }
+            if (ws->idx_cap < lneed * 4) {
+                void *lp = realloc(ws->lvl_idx, (size_t)lneed * 4);
+                if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->lvl_idx = lp;
+                uint8_t *gp = (uint8_t *)realloc(ws->lvl_grp, (size_t)lneed);
+                if (!gp) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->lvl_grp = gp;
+                ws->idx_cap = lneed * 4;
+            }
+            ladder_res = ws->ladder_res;
             if (DEC_LANE(&r, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-            if (ladder_mode == 2) {
-                memset(ladder_res + n, 0, 8 * sizeof(int64_t));
-                ladder_lead_prices(s, ladder_res, col_i64[i], gc_local, init_px, n_parent, n);
-            } else if (ladder_mode == 3) {
-#ifndef AURA_NO_SNAP_REPLAY
-                /* a block of snapshots whose quantities are replayed: the merge replay rebuilds each run's prices
-                   as it goes (snap_replay), else here */
-                int all_snap = need_child_replay && snap_column >= 0 && col_i64[snap_column] && s->num_groups == 2 &&
-                               n_state_cols > 0 && s->columns[state_columns[0]].ref_a == ladder_column;
-                for (int64_t m = 0; m < n_parent && all_snap; m++) all_snap = col_i64[snap_column][m] != 0;
-                prices_pending = all_snap;
-#endif
-                if (!prices_pending && ladder_prev_prices(s, ladder_res, col_i64[i], gc_local, init_px, n_parent) < 0) {
-                    rc = AURA_ERR_NOMEM; goto fail;
-                }
+            memset(ladder_res + n, 0, 8 * sizeof(int64_t));
+            if (lay.mode == 2) {
+                book_lvl_lead(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent, n);
+            } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent) < 0) {
+                rc = AURA_ERR_NOMEM; goto fail;
             }
+            if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_grp,
+                               need_replay ? ws->lvl_idx : NULL) < 0)
+                goto fail;
+            if (px_needed) book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
         } else if (state_ord[i] >= 0) {
             int sc = state_ord[i];
             int64_t sneed = n < 262144 ? 262144 : n;
@@ -739,16 +722,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
         }
 
-        /* Execute fused L2-cache replay once all needed OP_LADDER + OP_STATE lanes are unpacked! */
-        if (!child_replayed && need_child_replay && (int)i == replay_trigger_column) {
-            child_replayed = 1;
-            int px_scale  = (ladder_column >= 0) ? s->columns[ladder_column].scale : 0;
-            int qty_scale = (n_state_cols > 0) ? s->columns[state_columns[0]].scale : 0;
-            double p10_px = P10D[px_scale <= 22 ? px_scale : 0];
-            double p10_qt = P10D[qty_scale <= 22 ? qty_scale : 0];
-            int32_t dk = dsink ? dsink->depth_k : 0;
-            int64_t top_bpx[64], top_bqt[64], top_apx[64], top_aqt[64];
-
+        /* The replay (7.6), once the last state column the read needs is decoded */
+        if (need_replay && (int)i == last_needed_state) {
             if (dsink && dsink->out_ts && s->ts_column >= 0 && col_i64[s->ts_column])
                 memcpy(dsink->out_ts + p_row0, col_i64[s->ts_column], sizeof(int64_t) * (size_t)n_parent);
             if (dsink && dsink->out_ts_nulls) {
@@ -757,199 +732,50 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 else
                     memset(dsink->out_ts_nulls + p_row0, 0, (size_t)n_parent);
             }
-
-            /* Replay dispatch (no hashing where it can be avoided):
-               - a block made only of snapshots: the merge replay (snap_replay, two-sided price books);
-               - any other narrow block, or a snapshot block the merge replay hands back: dense_replay for
-                 blocks in modes 2 and 3 without snapshots (prices known, one row loop), flat_replay for the
-                 rest (prices of modes 0 and 1 rebuilt in the pass, snapshots by generation);
-               - a block whose keys spread too wide: the BookHT (generic replay below). */
-            int dense_done = 0, snap_done = 0;
+            BookJob J;
+            memset(&J, 0, sizeof(J));
+            J.L = &lay;
+            J.tab = ws->lvl_tab;
+            J.idx = ws->lvl_idx;
+            J.n_parent = n_parent;
+            J.gc = gc_local;
+            J.ng = s->num_groups;
+            J.S = n_state_cols;
+            J.val = ws->bk_val;
+            J.view = depth_view ? dsink : NULL;
+            J.p_row0 = p_row0;
             const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
-            int has_snap = 0, all_snap = snapv != NULL && n_parent > 0;
-            if (snapv)
-                for (int64_t m = 0; m < n_parent; m++) { int z = snapv[m] != 0; has_snap |= z; all_snap &= z; }
-#ifndef AURA_NO_SNAP_REPLAY /* builds without the merge replay (the tests compare the replays) */
-            if (all_snap && seed_parsed && s->num_groups == 2 && s->key_mode == AURA_KEY_GROUP_PRICE &&
-                ladder_column >= 0 && ladder_res && n_state_cols > 0 && s->columns[state_columns[0]].ref_a == ladder_column) {
-                int ok = 1;
-                for (int sc = 0; sc < n_state_cols && ok; sc++) ok = state_res[sc] != NULL;
-                if (ok) {
-                    SnapJob SJ = {
-                        .s = s, .n_parent = n_parent, .n_child = n_child, .gc = gc_local, .ladder_res = ladder_res,
-                        .ladder_mode = ladder_mode, .init_px = init_px, .nsc = n_state_cols,
-                        .state_res = state_res, .state_spc = state_spc, .px_out = col_i64[ladder_column],
-                        .dsink = dsink, .p_row0 = p_row0, .p10_px = p10_px, .p10_qt = p10_qt,
-                        .rebuild3 = prices_pending
-                    };
-                    for (int sc = 0; sc < n_state_cols; sc++)
-                        SJ.st_out[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
-                    int src = snap_replay(ws, &SJ);
-                    if (src == -2) { rc = AURA_ERR_NOMEM; goto fail; }
-                    /* else (1: not in book order, or parked prices too wide) the replays below start again from
-                       the seed; the outputs are all written again there */
-                    snap_done = src == 0;
+            for (int64_t m = 0; snapv && m < n_parent && !J.snap; m++)
+                if (snapv[m] != 0) J.snap = snapv;
+            if (J.snap) {
+                if (ws->stamp_cap < lay.T + 1) {
+                    uint32_t *nb = (uint32_t *)realloc(ws->bk_stamp, sizeof(uint32_t) * (size_t)(lay.T + 1));
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_stamp = nb;
+                    nb = (uint32_t *)realloc(ws->bk_rest, sizeof(uint32_t) * (size_t)(lay.T + 1));
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_rest = nb;
+                    uint8_t *nf = (uint8_t *)realloc(ws->bk_inrest, (size_t)(lay.T + 1));
+                    if (!nf) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_inrest = nf;
+                    ws->stamp_cap = lay.T + 1;
                 }
+                J.stamp = ws->bk_stamp;
+                J.rest = ws->bk_rest;
+                J.inrest = ws->bk_inrest;
             }
-#endif
-            /* mode-3 prices left to the merge replay that it did not take: rebuilt now */
-            if (!snap_done && prices_pending &&
-                ladder_prev_prices(s, ladder_res, col_i64[ladder_column], gc_local, init_px, n_parent) < 0) {
-                rc = AURA_ERR_NOMEM; goto fail;
+            for (int sc = 0; sc < n_state_cols; sc++) {
+                if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */
+                J.sres[sc] = state_res[sc];
+                J.sspc[sc] = state_spc[sc];
+                J.sout[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
             }
-            if (!snap_done && seed_parsed && n_state_cols > 0 && state_res[0] && s->key_mode == AURA_KEY_GROUP_PRICE &&
-                n_child > 0) {
-                int64_t *sout[MAX_STATE_COLS] = {0};
-                for (int sc = 0; sc < n_state_cols; sc++)
-                    if (keep_state_col[sc]) sout[sc] = col_i64[state_columns[sc]];
-                const int64_t *keys = col_i64[s->columns[state_columns[0]].ref_a];
-                int drc;
-                if (ladder_mode >= 2 && !has_snap)
-                    drc = dense_replay(s, ws, n_parent, n_child, gc_local, keys, n_state_cols, state_res, state_spc,
-                                       sout, depth_view ? dsink : NULL, p_row0, p10_px, p10_qt);
-                else
-                    drc = flat_replay(s, ws, n_parent, n_child, gc_local,
-                                      ladder_column >= 0 && ladder_res && ladder_mode < 2, ladder_mode,
-                                      ladder_column >= 0 ? col_i64[ladder_column] : NULL, ladder_res, init_px, keys, snapv,
-                                      n_state_cols, state_res, state_spc, sout, depth_view ? dsink : NULL, p_row0,
-                                      p10_px, p10_qt);
-                if (drc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
-                dense_done = drc == 1;
-            }
-            if (seed_parsed && !dense_done && !snap_done && seed_to_bht(ws, bht, seed_groups, n_state_cols) < 0) {
-                rc = AURA_ERR_NOMEM; goto fail;
-            }
-
-            int64_t pos = 0;
-            /* best prices and their window serve the ladder (modes 0 and 1) and the depth view */
-            const int group_price = s->key_mode == AURA_KEY_GROUP_PRICE && (ladder_mode < 2 || depth_view);
-            const int rebuild_px = ladder_mode < 2;
-            for (int64_t m = 0; m < ((dense_done || snap_done) ? 0 : n_parent); m++) {
-                int is_snap = (snap_column >= 0 && col_i64[snap_column] && col_i64[snap_column][m] != 0);
-                if (is_snap) bht->gen++;
-                /* Snapshot message: what bht_finish_snapshot would find, gathered while the levels go by (see
-                   below); valid while no level is touched twice and resting prices come best first */
-                int64_t snap_live0 = bht->nlive, snap_touched_live = 0;
-                int snap_slow = !(n_state_cols > 0 && state_res[0]);
-                int64_t snap_best[2] = {0, 0};
-                int snap_have[2] = {0, 0};
-                uint64_t snap_bits[2][4] = {{0}};
-                for (int g = 0; g < s->num_groups; g++) {
-                    int64_t cnt = gc_local[g][m];
-                    if (cnt > 0) {
-                        int dir = s->group_dirs[g];
-                        if (dir == 0) dir = (g == 0 && s->num_groups >= 2) ? -1 : 1;
-
-                        if (rebuild_px && ladder_column >= 0 && ladder_res) {
-                            int64_t *px = col_i64[ladder_column] + pos;
-                            int64_t r0  = ladder_res[pos];
-                            if (n_state_cols > 0 && s->key_mode == AURA_KEY_GROUP_PRICE && g < 2 && bht->has_best[g]) {
-                                px[0] = (g == 0) ? wdiff(bht->best_px[0], r0) : wadd(bht->best_px[1], r0);
-                            } else if (bht->has_lead_px[g]) {
-                                px[0] = (dir < 0) ? wdiff(bht->prev_lead_px[g], r0) : wadd(bht->prev_lead_px[g], r0);
-                            } else {
-                                px[0] = wadd(init_px[g], r0);
-                            }
-                            bht->prev_lead_px[g] = px[0];
-                            bht->has_lead_px[g]  = 1;
-                            for (int64_t k = 1; k < cnt; k++) {
-                                int64_t pg = (ladder_mode && g < 2) ? bht_next_gap(bht, g, px[k - 1]) : 1;
-                                px[k] = (dir < 0)
-                                    ? wdiff(px[k - 1], wadd(ladder_res[pos + k], pg))
-                                    : wadd(px[k - 1], wadd(ladder_res[pos + k], pg));
-                            }
-                        }
-
-                        if (n_state_cols > 0 && state_res[0]) {
-                            uint8_t kg = (s->key_mode == AURA_KEY_GROUP_PRICE) ? (uint8_t)g : 0;
-                            int key_column = s->columns[state_columns[0]].ref_a;
-                            const int64_t *keys = col_i64[key_column] + pos;
-                            for (int64_t k = 0; k < cnt; k++) {
-                                BookEnt *e = bht_get_or_insert(bht, kg, keys[k]);
-                                if (!e) { rc = AURA_ERR_NOMEM; goto fail; }
-                                if (is_snap) {
-                                    snap_slow |= e->gen == bht->gen;           /* touched twice */
-                                    snap_touched_live += e->live_pos != 0;     /* resting before the message */
-                                    e->gen = bht->gen;
-                                }
-                                for (int sc = 0; sc < n_state_cols; sc++) {
-                                    int sidx = state_columns[sc];
-                                    if (!state_res[sc]) continue;
-                                    /* 0: cur + residual, 1: zero, 2: previous value, 3: unchanged (selects:
-                                       the codes are mixed item by item) */
-                                    uint8_t spc = state_spc[sc][pos + k];
-                                    int64_t cur = e->curr[sc], prv = e->prev[sc];
-                                    int64_t nv = wadd(cur, state_res[sc][pos + k]);
-                                    nv = spc == 1 ? 0 : nv;
-                                    nv = spc == 2 ? prv : nv;
-                                    nv = spc == 3 ? cur : nv;
-                                    e->prev[sc] = spc == 3 ? prv : cur;
-                                    e->curr[sc] = nv;
-                                    if (keep_state_col[sc]) col_i64[sidx][pos + k] = nv;
-                                }
-                                bht_sync_live(bht, e);
-                                if (!is_snap && group_price && g < 2)
-                                    bht_update_bbo(bht, g, keys[k], e->curr[0]);
-                                if (is_snap && group_price && g < 2 && e->curr[0] > 0) {
-                                    int64_t key = keys[k];
-                                    if (!snap_have[g]) { snap_best[g] = key; snap_have[g] = 1; }
-                                    else if (g == 0 ? key > snap_best[0] : key < snap_best[1]) snap_slow = 1;
-                                    uint64_t d = (g == 0) ? (uint64_t)snap_best[0] - (uint64_t)key
-                                                          : (uint64_t)key - (uint64_t)snap_best[1];
-                                    if (d < 256) snap_bits[g][d >> 6] |= 1ULL << (d & 63);
-                                }
-                            }
-                        }
-                        pos += cnt;
-                    }
-                }
-                if (is_snap && n_state_cols > 0 && snap_slow) {
-                    bht_finish_snapshot(bht, n_state_cols, group_price, s->num_groups);
-                } else if (is_snap && n_state_cols > 0) {
-                    /* Every level of the message was touched once, so the resting levels the snapshot did not
-                       list are the snap_live0 - snap_touched_live untouched ones: evict them as
-                       bht_finish_snapshot does (from the end of the live list, so the list ends up the same) and
-                       stop there. The resting levels are then exactly the ones gathered above, and their best
-                       price came first on each side, so the masks gathered against it are the full rebuild. */
-                    int64_t stale = snap_live0 - snap_touched_live;
-                    for (int64_t q = bht->nlive - 1; q >= 0 && stale > 0; q--) {
-                        BookEnt *e = &bht->t[bht->live[q]];
-                        if (e->gen == bht->gen) continue;
-                        for (int sc = 0; sc < n_state_cols; sc++) { e->prev[sc] = e->curr[sc]; e->curr[sc] = 0; }
-                        bht_sync_live(bht, e);
-                        stale--;
-                    }
-                    if (group_price) {
-                        for (int g = 0; g < 2 && g < s->num_groups; g++) {
-                            bht->has_best[g] = (uint8_t)snap_have[g];
-                            bht->best_px[g]  = snap_have[g] ? snap_best[g] : 0;
-                            memcpy(bht->bbo_bits[g], snap_bits[g], 32);
-                        }
-                    }
-                }
-
-                /* Emit materialized Top-K BBO / Depth snapshot for parent message m */
-                if (dk > 0) {
-                    int32_t dcap = dk <= 64 ? dk : 64;
-                    bht_extract_top_k(bht, 0, dcap, top_bpx, top_bqt);
-                    bht_extract_top_k(bht, 1, dcap, top_apx, top_aqt);
-                    int64_t base = (p_row0 + m) * dk;
-                    if (dsink->as_float) {
-                        double *obp = (double *)dsink->bid_px + base, *obq = (double *)dsink->bid_qty + base;
-                        double *oap = (double *)dsink->ask_px + base, *oaq = (double *)dsink->ask_qty + base;
-                        for (int32_t d = 0; d < dcap; d++) {
-                            obp[d] = (top_bpx[d] == INT64_MIN) ? NAN : ((double)top_bpx[d] / p10_px);
-                            obq[d] = (double)top_bqt[d] / p10_qt;
-                            oap[d] = (top_apx[d] == INT64_MIN) ? NAN : ((double)top_apx[d] / p10_px);
-                            oaq[d] = (double)top_aqt[d] / p10_qt;
-                        }
-                    } else {
-                        memcpy((int64_t *)dsink->bid_px + base, top_bpx, sizeof(int64_t) * (size_t)dcap);
-                        memcpy((int64_t *)dsink->bid_qty + base, top_bqt, sizeof(int64_t) * (size_t)dcap);
-                        memcpy((int64_t *)dsink->ask_px + base, top_apx, sizeof(int64_t) * (size_t)dcap);
-                        memcpy((int64_t *)dsink->ask_qty + base, top_aqt, sizeof(int64_t) * (size_t)dcap);
-                    }
-                }
+            if (!J.sres[0]) goto fail;
+            book_replay(&J);
+            if (depth_view && dsink->as_float) {
+                int px_scale = s->columns[ladder_column].scale, qty_scale = s->columns[state_columns[0]].scale;
+                book_view_f64(dsink, p_row0, n_parent, P10D[px_scale <= 22 ? px_scale : 0],
+                              P10D[qty_scale <= 22 ? qty_scale : 0]);
             }
         }
     }
