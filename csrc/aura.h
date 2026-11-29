@@ -586,6 +586,66 @@ int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMas
                         const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
                         uint8_t **const *out_absent, int32_t nthreads, int verify_crc);
 
+/* Replay arrays (docs/replay.md): the in-memory form of an order book for replay. A book's blocks decoded into, per
+   update row, an index (the price level number of the block, bids mirrored so that on both sides the best is the
+   lowest resting index) and the level's size after the row, plus per block the price of every index and the book
+   at the block's start in the same numbering. Nothing about the file is in it: it exists only in memory.
+   The widths are chosen per block from the block's own values: 16-bit indexes when the block has at most 65,536
+   levels (else 32), 32-bit sizes when every size and starting size of the block lies in 0 .. 2^32 - 1 (else 64,
+   int64_t). A size above 0 rests. A snapshot message clears the levels it does not list: those clears are listed
+   per block (group within the block, index), to be applied after the group's rows. */
+typedef struct {
+    int64_t         row0, rows;      /* the block's update rows: rows [row0, row0 + rows) of the read */
+    int64_t         group0, groups;  /* its groups (messages): groups [group0, group0 + groups) of the read */
+    int32_t         index_width;     /* 16 or 32: index is uint16_t[rows] or uint32_t[rows] */
+    int32_t         size_width;      /* 32 or 64: size and start are uint32_t or int64_t */
+    int64_t         bid_levels;      /* index < bid_levels: a bid; bid_levels <= index < levels: an ask */
+    int64_t         levels;
+    const void     *index;
+    const void     *size;
+    const int64_t  *price;           /* levels: the price (stored ticks) of every index */
+    const void     *start;           /* levels: the size of every index at the block's start (0: not resting) */
+    int64_t         clears;          /* entries of the two lists below, in group order */
+    const uint32_t *clear_group;     /* the group (0-based within the block) after whose rows ... */
+    const uint32_t *clear_index;     /* ... this index is cleared (its size becomes 0) */
+} AuraReplayBlock;
+typedef struct AuraReplay AuraReplay;
+/* Blocks [b0, b1) of a two-sided book (AURA_KEY_GROUP_PRICE) as replay arrays, decoded by nthreads threads (0:
+   automatic). The message columns (parent axis) are decoded too, as aura_file_read_blocks writes them with
+   out_is_f64 = 0. Every buffer belongs to the result, 64-byte aligned, valid until aura_replay_free. */
+int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
+                          AuraReplay **out);
+int64_t                aura_replay_num_blocks(const AuraReplay *r);
+const AuraReplayBlock *aura_replay_block(const AuraReplay *r, int64_t i);
+int64_t                aura_replay_groups(const AuraReplay *r);
+const int64_t         *aura_replay_group_rows(const AuraReplay *r); /* rows of every group of the read */
+/* A message column of the read (NULL for a column of the level axis); *nulls gets its null bytes or NULL */
+const void            *aura_replay_group_column(const AuraReplay *r, uint32_t column, const uint8_t **nulls);
+void                   aura_replay_free(AuraReplay *r);
+
+/* Stepping through replay arrays with the core's apply: a book positioned before the first row of block 0. */
+typedef struct AuraReplayBook AuraReplayBook;
+typedef struct {
+    int64_t block, row, group;      /* the position: the next row and group to apply (within the block) */
+    int64_t bid_index, ask_index;   /* bid_levels / levels when the side is empty */
+    int64_t bid_price, bid_size;    /* INT64_MIN and 0 when the side is empty */
+    int64_t ask_price, ask_size;
+} AuraBest;
+int  aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out);
+/* Apply up to n rows of the current block (a step stops at the block's end; the next step loads the next
+   block's starting book). With bid_index (then all four), the best bid and ask after every applied row: indexes as
+   uint32_t, sizes in the block's size width. A group's clears are applied after its last row (and an empty
+   group's when the position passes it). Returns the rows applied, 0 at the end of the read, or an error. */
+int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                              void *bid_size, void *ask_size);
+/* Apply the next n groups of the current block (to its end at most); returns the groups applied */
+int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n);
+int  aura_replay_book_best(const AuraReplayBook *b, AuraBest *out);
+/* The top depth levels of each side (prices and sizes; INT64_MIN and 0 past the side's last level) */
+int  aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_price, int64_t *bid_size,
+                          int64_t *ask_price, int64_t *ask_size);
+void aura_replay_book_close(AuraReplayBook *b);
+
 /* Zero-allocation L2-resident block scan & multi-core prefetching ring scanner */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);
 void          aura_block_buf_destroy(AuraBlockBuf *b);

@@ -61,6 +61,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->bk_clr);
     free(ws->bk_view);
     free(ws->msg_rows);
+    free(ws->sz32);
 }
 #endif
 
@@ -756,6 +757,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             J.val = ws->bk_val;
             J.view = depth_view ? dsink : NULL;
             J.p_row0 = p_row0;
+            J.c_row0 = c_row0;
+            J.rep = dsink ? dsink->replay : NULL;
+            J.blk = ws->cur_block;
             if (ws->mrows_cap < n_parent + 1) {
                 int64_t *nb = (int64_t *)realloc(ws->msg_rows, sizeof(int64_t) * (size_t)(n_parent + 1));
                 if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
@@ -790,14 +794,23 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 J.rest = ws->bk_rest;
                 J.clr = ws->bk_clr;
             }
-            if (J.view) {
-                if (ws->view_cap < lay.T + 1) {
-                    int64_t *nb = (int64_t *)realloc(ws->bk_view, sizeof(int64_t) * (size_t)(lay.T + 1));
+            if (J.view || J.rep) {
+                if (ws->view_cap < lay.T + 16) {
+                    int64_t *nb = (int64_t *)realloc(ws->bk_view, sizeof(int64_t) * (size_t)(lay.T + 16));
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_view = nb;
-                    ws->view_cap = lay.T + 1;
+                    ws->view_cap = lay.T + 16;
                 }
                 J.bk = ws->bk_view;
+                if (J.view && dsink->depth_k == 1) {
+                    if (ws->sz32_cap < n_child + 8) {
+                        uint32_t *nb = (uint32_t *)realloc(ws->sz32, sizeof(uint32_t) * (size_t)(n_child + 8));
+                        if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                        ws->sz32 = nb;
+                        ws->sz32_cap = n_child + 8;
+                    }
+                    J.sz32 = ws->sz32;
+                }
             }
             for (int sc = 0; sc < n_state_cols; sc++) {
                 if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */
@@ -806,7 +819,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 J.sout[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
             }
             if (!J.sres[0]) goto fail;
-            book_replay(&J);
+            if (book_replay(&J) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
             if (depth_view && dsink->as_float) {
                 int px_scale = s->columns[ladder_column].scale, qty_scale = s->columns[state_columns[0]].scale;
                 book_view_f64(dsink, p_row0, n_parent, P10D[px_scale <= 22 ? px_scale : 0],

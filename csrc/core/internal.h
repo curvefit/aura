@@ -277,6 +277,13 @@ typedef struct {
 /* Decode one block:
    - Supports arbitrary column projection via `exec_mask` & `want_mask` (`skip_lane` on unset bits!)
    - Supports optional materialized `depth_k > 0` top-K L2 orderbook view emission per parent message! */
+/* aura_file_read_replay: the arrays of every block of the read (book_replay writes block ws->cur_block) */
+typedef struct ReplayOutT {
+    AuraReplayBlock *blk;
+    void           **mem;        /* per block: the one allocation that holds its arrays */
+    int64_t         *group_rows; /* rows of every group of the read */
+} ReplayOutT;
+
 typedef struct {
     int32_t  depth_k;
     int      as_float;
@@ -291,6 +298,7 @@ typedef struct {
     void    **wide_out[AURA_MAX_COLUMNS];
     uint8_t **wide_absent[AURA_MAX_COLUMNS];
     uint8_t   wide_f64[AURA_MAX_COLUMNS];
+    ReplayOutT *replay;          /* aura_file_read_replay, else NULL */
 } DepthSink;
 
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
@@ -336,6 +344,9 @@ typedef struct {
     int64_t   view_cap;
     int64_t  *msg_rows;   /* rows of every message of the block (all groups) */
     int64_t   mrows_cap;
+    uint32_t *sz32;       /* the rows' sizes narrowed to 32 bits (the depth-1 view on the replay arrays) */
+    int64_t   sz32_cap;
+    int64_t   cur_block;  /* the block being decoded, counted from the read's first block (aura_file_read_replay) */
 } WorkerScratch;
 typedef struct {
     char    *key;
