@@ -23,6 +23,14 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### API
 
+- Replay arrays (docs/replay.md): `aura_file_read_replay` decodes a book into per-row level numbers (bids
+  mirrored) and sizes, 16/32-bit indexes and 32/64-bit sizes chosen per block, with per block the price of every
+  level number, the starting book and the snapshot clears; `aura_replay_book_*` step through them row by row or
+  group by group with the core's apply and answer best bid/ask and top N; Python `aura.read(path, replay=True)`.
+  The book replay now runs in two passes (sizes from the state items, then the apply on the arrays); the apply
+  keeps both best levels in AVX2 lanes with one branch, for a row that empties a best; the depth-1 view runs on it.
+  Snapshot messages that list exactly the levels of the snapshot before them replay with no search. Level
+  contexts (DEPTH8) are built once per block. Same bytes on disk.
 - The core decides how columns are stored: `aura_writer_open` / `aura_writer_write` take column names, logical
   types (`AuraColumnSpec`, `AuraLogical`) and Arrow-layout buffers (`AuraArrayIn`), plan from the first
   `block_rows` rows (one-shot and streamed writes give the same bytes), and report errors through
