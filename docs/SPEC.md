@@ -1252,7 +1252,7 @@ One record per `STR` or text-form column, in column order, in the dictionary sec
 
 | Field | Type | Meaning |
 |---|---|---|
-| `count` | `uv` | Entries; ids are `0 .. count-1` |
+| `count` | `uv` | Entries; ids are `0 .. count-1`. A record with `count = 0` (an empty dictionary) ends here: it is this one byte |
 | `total_bytes` | `uv` | Sum of the entry lengths |
 | `body_len` | `uv` | Length of `body` |
 | `body` | `body_len` bytes | Chunks (8.3) |
@@ -1289,10 +1289,9 @@ At open the reader requires, for each record (`parse_aura_container`):
 - `total_bytes + 8 * count <= 2^26 + 4096 * body_len` (`DICT_SLACK`, `DICT_RATIO`), which bounds the memory
   a record can make the reader allocate; the writer refuses (`AURA_ERR_OVERFLOW`) a dictionary that breaks
   it;
-- `count == 0` implies `total_bytes == 0` and `body_len == 0`;
 - the records consume the section exactly.
 
-When it decodes a record (lazily, on first use), the reader requires that `rec_crc32` matches; that every
+When it decodes a record that is not empty (lazily, on first use), the reader requires that `rec_crc32` matches; that every
 chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1`; that every length is `>= 0`, every
 `P[j] <= min(len(j-1), len(j))`, the lengths never exceed what is left of `total_bytes` and add up to it
 exactly; that every decoded byte is in `0..255`; and that the chunks consume `body` exactly.

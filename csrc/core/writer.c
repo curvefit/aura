@@ -179,6 +179,7 @@ static int wdict_encode(const WDict *d, BufW *out, int profile) {
 
     int64_t rec0 = out->len;
     bw_uv(out, (uint64_t)d->count);
+    if (d->count == 0) { rc = out->err; goto out; } /* an empty dictionary is its count alone (8.2) */
     bw_uv(out, (uint64_t)d->nbytes);
     bw_uv(out, (uint64_t)body.len);
     bw_bytes(out, body.data, body.len);

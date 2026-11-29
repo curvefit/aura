@@ -243,6 +243,8 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         RDict *d = &f->dicts[i];
         const uint8_t *rec = dr.p;
         uint64_t cnt  = br_uv(&dr);
+        if (dr.err) return AURA_ERR_CORRUPT;
+        if (cnt == 0) continue; /* an empty dictionary is its count alone (8.2): nothing to decode or check */
         uint64_t tot  = br_uv(&dr);
         uint64_t blen = br_uv(&dr);
         if (dr.err || blen > (uint64_t)(dr.end - dr.p)) return AURA_ERR_CORRUPT;
@@ -257,7 +259,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
            decoded memory (bytes + 8 B per offset) stays within DICT_SLACK + DICT_RATIO * body_len. */
         uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
         if (cnt > INT32_MAX || cnt > (blen / DICT_MIN_CHUNK) * DICT_CHUNK_MAX ||
-            tot > budget || 8 * cnt > budget - tot || (cnt == 0 && (tot != 0 || blen != 0)))
+            tot > budget || 8 * cnt > budget - tot)
             return AURA_ERR_CORRUPT;
         d->count = (int64_t)cnt;
         d->total = (int64_t)tot;
@@ -390,7 +392,7 @@ static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
         pthread_mutex_lock(&f->dict_mu);
         st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
         if (st == 0) {
-            int rc = (aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
+            int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
             st = (rc == AURA_OK) ? 1 : rc;
             __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
         }

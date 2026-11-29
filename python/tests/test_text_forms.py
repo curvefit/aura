@@ -5,6 +5,7 @@ descriptions and exception ids."""
 
 from __future__ import annotations
 
+import struct
 import uuid
 
 import numpy as np
@@ -290,3 +291,13 @@ def test_the_explicit_schema_writer_refuses_text_forms():
     S.columns[0].text_form = 1
     rc, _, _ = capi.write(S, [])
     assert rc == -7  # AURA_ERR_SCHEMA
+
+
+def test_an_empty_dictionary_is_one_byte():
+    """A text-form column without exceptions (and an all-null text column) has an empty dictionary: its record
+    is the count 0 alone (SPEC 8.2)."""
+    for vals in (_ints(3000), [None] * 100):
+        b = aura.write_bytes({"s": pa.array(vals, pa.string())})
+        idx_off, dict_off = struct.unpack_from("<QQ", b, len(b) - 32)
+        assert idx_off - dict_off == 1 and b[dict_off] == 0
+        assert aura.read(b)["s"].tolist() == vals
