@@ -12,7 +12,7 @@
 
 use dbn::decode::dbn::Decoder as DbnDecoder;
 use dbn::decode::DecodeRecord;
-use dbn::{Mbp1Msg, MboMsg, TradeMsg};
+use dbn::{MboMsg, Mbp1Msg, TradeMsg};
 use serde_json::json;
 use std::io::Cursor;
 use std::time::Instant;
@@ -59,7 +59,9 @@ impl Counters {
 }
 
 fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
 }
 
 /// One pass with the crate's decoder; returns (records, checksum).
@@ -83,9 +85,12 @@ fn pass_decoder(buf: &[u8], kind: &str, zstd: bool) -> (u64, u64) {
         }};
     }
     match kind {
-        "trades" => run!(TradeMsg, |r: &TradeMsg| (r.price as u64).wrapping_add(r.size as u64)),
-        "mbp1" => run!(Mbp1Msg, |r: &Mbp1Msg| (r.levels[0].bid_px as u64).wrapping_add(r.levels[0].ask_px as u64)),
-        "mbo" => run!(MboMsg, |r: &MboMsg| (r.price as u64).wrapping_add(r.size as u64)),
+        "trades" => run!(TradeMsg, |r: &TradeMsg| (r.price as u64)
+            .wrapping_add(r.size as u64)),
+        "mbp1" => run!(Mbp1Msg, |r: &Mbp1Msg| (r.levels[0].bid_px as u64)
+            .wrapping_add(r.levels[0].ask_px as u64)),
+        "mbo" => run!(MboMsg, |r: &MboMsg| (r.price as u64)
+            .wrapping_add(r.size as u64)),
         _ => panic!("unknown kind {kind}"),
     }
     (n, sum)
@@ -124,12 +129,17 @@ fn main() {
     let kind = arg(&args, "--kind").expect("--kind");
     let zstd = args.iter().any(|a| a == "--zstd");
     let mode = arg(&args, "--mode").unwrap_or_else(|| "decoder".into());
-    let rounds: usize = arg(&args, "--rounds").map(|s| s.parse().unwrap()).unwrap_or(9);
+    let rounds: usize = arg(&args, "--rounds")
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(9);
     if let Some(core) = arg(&args, "--core") {
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
             libc::CPU_SET(core.parse().unwrap(), &mut set);
-            assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set), 0);
+            assert_eq!(
+                libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set),
+                0
+            );
         }
     }
     let buf = std::fs::read(path).unwrap(); // into RAM, not timed
@@ -147,12 +157,19 @@ fn main() {
             c.start();
         }
         let t0 = Instant::now();
-        let (n, sum) = if mode == "raw" { pass_raw(&buf[recs_off..], &kind) } else { pass_decoder(&buf, &kind, zstd) };
+        let (n, sum) = if mode == "raw" {
+            pass_raw(&buf[recs_off..], &kind)
+        } else {
+            pass_decoder(&buf, &kind, zstd)
+        };
         let secs = t0.elapsed().as_secs_f64();
         let (cyc, ins) = counters.as_ref().map(|c| c.stop()).unwrap_or((0, 0));
         if round > 0 {
             res.push(json!({"records": n, "checksum": sum, "seconds": secs, "cycles": cyc, "instructions": ins}));
         }
     }
-    println!("{}", json!({"file": path, "kind": kind, "zstd": zstd, "mode": mode, "file_bytes": buf.len(), "rounds": res}));
+    println!(
+        "{}",
+        json!({"file": path, "kind": kind, "zstd": zstd, "mode": mode, "file_bytes": buf.len(), "rounds": res})
+    );
 }
