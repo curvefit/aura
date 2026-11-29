@@ -1,0 +1,241 @@
+{
+ "note": "public benchmark files; paths relative to $AURA_BENCH_DATA",
+ "files": [
+  {
+   "id": "t01_pub_trades",
+   "type": "trades",
+   "path": "binance-spot-trades-btcusdt-2024-03-01/BTCUSDT-trades-2024-03-01.zip",
+   "rows": 1947444,
+   "loader": "public:trades",
+   "dbn": {
+    "kind": "trades",
+    "ts": "time",
+    "price": "price",
+    "size": "qty",
+    "side": "is_buyer_maker",
+    "buy_value": false,
+    "seq": "id"
+   }
+  },
+  {
+   "id": "t02_pub_quotes",
+   "type": "quotes",
+   "path": "binance-um-bookticker-bchusdt-2024-03-01/BCHUSDT-bookTicker-2024-03-01.zip",
+   "rows": 2341858,
+   "loader": "public:quotes",
+   "dbn": {
+    "kind": "mbp1",
+    "ts": "transaction_time",
+    "ts_recv": "event_time",
+    "bid_px": "best_bid_price",
+    "bid_sz": "best_bid_qty",
+    "ask_px": "best_ask_price",
+    "ask_sz": "best_ask_qty",
+    "seq": "update_id"
+   }
+  },
+  {
+   "id": "t03_pub_l2",
+   "type": "order-book updates L2",
+   "path": "bybit-linear-ob500-ltcusdt-2025-06-01/2025-06-01_LTCUSDT_ob500.data.zip",
+   "rows": 5853409,
+   "loader": "public:l2",
+   "aura_api": "write_book",
+   "book": {
+    "depth_full": 64
+   }
+  },
+  {
+   "id": "t04_pub_power",
+   "type": "non-market sanity",
+   "path": "uci-household-power/household_power_consumption.zip",
+   "rows": 2075259,
+   "loader": "public:power"
+  },
+  {
+   "id": "t05_tardis_trades",
+   "type": "trades",
+   "path": "tparquet-samples/tardis.dev/binance-futures_trades_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 1959946,
+   "loader": "tardis",
+   "dbn": {
+    "kind": "trades",
+    "ts": "timestamp",
+    "ts_recv": "local_timestamp",
+    "price": "price",
+    "size": "amount",
+    "side": "side",
+    "buy_value": "buy",
+    "seq": "id"
+   }
+  },
+  {
+   "id": "t06_tardis_quotes",
+   "type": "quotes",
+   "path": "tparquet-samples/tardis.dev/binance-futures_quotes_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 1210001,
+   "loader": "tardis",
+   "dbn": {
+    "kind": "mbp1",
+    "ts": "timestamp",
+    "ts_recv": "local_timestamp",
+    "bid_px": "bid_price",
+    "bid_sz": "bid_amount",
+    "ask_px": "ask_price",
+    "ask_sz": "ask_amount"
+   }
+  },
+  {
+   "id": "t07_tardis_book25",
+   "type": "book snapshots top-25",
+   "path": "tparquet-samples/tardis.dev/binance-futures_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 1429796,
+   "loader": "tardis",
+   "limit_rows": 200000,
+   "book": {
+    "depth_full": 25
+   }
+  },
+  {
+   "id": "t08_tardis_deriv_ticker",
+   "type": "metrics/other (funding, OI, mark)",
+   "path": "tparquet-samples/tardis.dev/binance-futures_derivative_ticker_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 118524,
+   "loader": "tardis"
+  },
+  {
+   "id": "t09_lake_trades",
+   "type": "trades",
+   "path": "tparquet-samples/cryptolake/trades_BINANCE_BTC-USDT_2022-10-01.parquet",
+   "rows": 2190208,
+   "loader": "parquet"
+  },
+  {
+   "id": "t10_lake_l1",
+   "type": "quotes / top of book",
+   "path": "tparquet-samples/cryptolake/level_1_BINANCE_BTC-USDT_2022-10-01.parquet",
+   "rows": 713858,
+   "loader": "parquet"
+  },
+  {
+   "id": "t11_lake_book20",
+   "type": "book snapshots top-20",
+   "path": "tparquet-samples/cryptolake/book_BINANCE_DOGE-USDT_2024-09-24.parquet",
+   "rows": 140676,
+   "loader": "parquet",
+   "book": {
+    "depth_full": 20
+   }
+  },
+  {
+   "id": "t12_lake_book_updates",
+   "type": "order-book updates L2",
+   "path": "tparquet-samples/cryptolake/book_delta_v2_BINANCE_AVAX-USDT_2024-04-01.parquet",
+   "rows": 3943331,
+   "loader": "parquet",
+   "aura_api": "write_book",
+   "book": {
+    "depth_full": 64
+   }
+  },
+  {
+   "id": "t13_nyse_trades",
+   "type": "trades (equities)",
+   "path": "tparquet-samples/nyse/EQY_US_TAQ_NYSE_1_TRADES_20260701.gz",
+   "rows": 748242,
+   "loader": "nyse_trades",
+   "dbn": {
+    "kind": "trades",
+    "ts": "time",
+    "price": "price",
+    "size": "volume",
+    "seq": "seq",
+    "symbol": "symbol"
+   }
+  },
+  {
+   "id": "t14_nyse_bbo",
+   "type": "quotes (equities)",
+   "path": "tparquet-samples/nyse/EQY_US_TAQ_NYSE_1_BBO_20260701.gz",
+   "rows": 4908146,
+   "loader": "nyse_bbo",
+   "dbn": {
+    "kind": "mbp1",
+    "ts": "time",
+    "bid_px": "bid_price",
+    "bid_sz": "bid_volume",
+    "ask_px": "ask_price",
+    "ask_sz": "ask_volume",
+    "seq": "seq",
+    "symbol": "symbol"
+   }
+  },
+  {
+   "id": "t15_aperiodic_ohlcv",
+   "type": "bars",
+   "path": "tparquet-samples/aperiodic/metrics_ohlcv_binance-futures_5m_2025-05.parquet",
+   "rows": 8928,
+   "loader": "parquet"
+  },
+  {
+   "id": "t16_aperiodic_flow",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_flow_binance-futures_5m_2025-05.parquet",
+   "rows": 8928,
+   "loader": "parquet"
+  },
+  {
+   "id": "t17_aperiodic_l2_liquidity",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_l2_liquidity_binance-futures_5m_2025-05.parquet",
+   "rows": 8928,
+   "loader": "parquet"
+  },
+  {
+   "id": "t18_aperiodic_funding",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_funding_binance-futures_5m_2025-05.parquet",
+   "rows": 8928,
+   "loader": "parquet"
+  },
+  {
+   "id": "t19_bybit_book_updates",
+   "type": "order-book updates L2",
+   "path": "tardis-bybit-2025-06-01/bybit_incremental_book_L2_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 14291343,
+   "loader": "tardis",
+   "limit_rows": 6000000,
+   "aura_api": "write_book",
+   "book": {
+    "depth_full": 64
+   }
+  },
+  {
+   "id": "t20_bybit_book25",
+   "type": "book snapshots top-25",
+   "path": "tardis-bybit-2025-06-01/bybit_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 2180534,
+   "loader": "tardis",
+   "limit_rows": 500000,
+   "book": {
+    "depth_full": 25
+   }
+  },
+  {
+   "id": "t21_bybit_trades",
+   "type": "trades",
+   "path": "tardis-bybit-2025-06-01/bybit_trades_2025-06-01_BTCUSDT.csv.gz",
+   "rows": 892940,
+   "loader": "tardis",
+   "dbn": {
+    "kind": "trades",
+    "ts": "timestamp",
+    "ts_recv": "local_timestamp",
+    "price": "price",
+    "size": "amount",
+    "side": "side",
+    "buy_value": "buy"
+   }
+  }
+ ]
+}

@@ -1,0 +1,5133 @@
+{
+ "environment": {
+  "git_commit": "3d33ab83dab264880535e48f17359f49cc9889ee",
+  "git_dirty": false,
+  "cpu": "AMD Ryzen 7 5800X 8-Core Processor",
+  "cores": 16,
+  "mem_total": "131804916 kB",
+  "kernel": "7.2.11-arch1-1",
+  "python": "3.14.8",
+  "pyarrow": "26.0.1",
+  "numpy": "2.5.5",
+  "databento_dbn": "0.75.0",
+  "tparquet": "1.0.0",
+  "tparquet_commit": "788721b",
+  "aura_data_root": "$AURA_BENCH_DATA",
+  "files_on": "tmpfs (/dev/shm, RAM); page cache warm",
+  "loadavg_start": [
+   18.2080078125,
+   17.04345703125,
+   13.19091796875
+  ],
+  "date": "2026-11-28 20:26:59"
+ },
+ "files": {
+  "t01_pub_trades": {
+   "id": "t01_pub_trades",
+   "type": "trades",
+   "path": "binance-spot-trades-btcusdt-2024-03-01/BTCUSDT-trades-2024-03-01.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.7877061893232167,
+   "rows": 1947444,
+   "columns": 7,
+   "arrow_bytes": 78384622,
+   "schema": {
+    "id": "int64",
+    "price": "double",
+    "qty": "double",
+    "quote_qty": "double",
+    "time": "timestamp[ms, tz=UTC]",
+    "is_buyer_maker": "bool",
+    "is_best_match": "bool"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 1947444,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "price",
+   "window": {
+    "column": "time",
+    "lo": 1709298527689,
+    "hi": 1709299320852,
+    "rows": 19492
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "quote_qty",
+     "is_best_match"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 34585940,
+     "write_s": 0.4006889322772622,
+     "write_runs_s": [
+      0.5240607648156583,
+      0.39521571435034275,
+      0.4006889322772622
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0704704399999998,
+        "clock": "cpu",
+        "cpu_median_s": 0.0704704399999998,
+        "wall_median_s": 0.07085661217570305
+       },
+       "window": {
+        "median_s": 0.04147729,
+        "clock": "cpu",
+        "cpu_median_s": 0.04147729,
+        "wall_median_s": 0.041736658196896315
+       },
+       "column": {
+        "median_s": 0.010014700000000154,
+        "clock": "cpu",
+        "cpu_median_s": 0.010014700000000154,
+        "wall_median_s": 0.010097145102918148
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.07224834430962801,
+        "clock": "wall",
+        "cpu_median_s": 0.07240155999999942,
+        "wall_median_s": 0.07224834430962801
+       },
+       "window": {
+        "median_s": 0.04329336108639836,
+        "clock": "wall",
+        "cpu_median_s": 0.04298484999999985,
+        "wall_median_s": 0.04329336108639836
+       },
+       "column": {
+        "median_s": 0.010507500730454922,
+        "clock": "wall",
+        "cpu_median_s": 0.010817069999999873,
+        "wall_median_s": 0.010507500730454922
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 38959189,
+     "write_s": 0.5519682252779603,
+     "write_runs_s": [
+      0.5519682252779603,
+      0.5773560283705592,
+      0.48194577684625983
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0887611800000001,
+        "clock": "cpu",
+        "cpu_median_s": 0.0887611800000001,
+        "wall_median_s": 0.08933467464521527
+       },
+       "window": {
+        "median_s": 0.007914509999999986,
+        "clock": "cpu",
+        "cpu_median_s": 0.007914509999999986,
+        "wall_median_s": 0.007957511581480503
+       },
+       "column": {
+        "median_s": 0.018708089999999622,
+        "clock": "cpu",
+        "cpu_median_s": 0.018708089999999622,
+        "wall_median_s": 0.018823147751390934
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.09677017806097865,
+        "clock": "wall",
+        "cpu_median_s": 0.09793138000000035,
+        "wall_median_s": 0.09677017806097865
+       },
+       "window": {
+        "median_s": 0.008034563157707453,
+        "clock": "wall",
+        "cpu_median_s": 0.007977209999999957,
+        "wall_median_s": 0.008034563157707453
+       },
+       "column": {
+        "median_s": 0.015038469806313515,
+        "clock": "wall",
+        "cpu_median_s": 0.015828710000000967,
+        "wall_median_s": 0.015038469806313515
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 93477440,
+     "write_s": 0.5675535933114588,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.022187670000000104,
+        "clock": "cpu",
+        "cpu_median_s": 0.022187670000000104,
+        "wall_median_s": 0.022345901001244783
+       },
+       "window": {
+        "median_s": 0.01724351000000013,
+        "clock": "cpu",
+        "cpu_median_s": 0.01724351000000013,
+        "wall_median_s": 0.017358214128762484
+       },
+       "column": {
+        "median_s": 0.027989639999999483,
+        "clock": "cpu",
+        "cpu_median_s": 0.027989639999999483,
+        "wall_median_s": 0.02814819011837244
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.02233004104346037,
+        "clock": "wall",
+        "cpu_median_s": 0.022208659999999547,
+        "wall_median_s": 0.02233004104346037
+       },
+       "window": {
+        "median_s": 0.017006396781653166,
+        "clock": "wall",
+        "cpu_median_s": 0.016884720000000186,
+        "wall_median_s": 0.017006396781653166
+       },
+       "column": {
+        "median_s": 0.027732834219932556,
+        "clock": "wall",
+        "cpu_median_s": 0.02757387000000122,
+        "wall_median_s": 0.027732834219932556
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 15244686,
+     "write_s": 0.5675535933114588,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.13089371000000005,
+        "clock": "cpu",
+        "cpu_median_s": 0.13089371000000005,
+        "wall_median_s": 0.13170405197888613
+       },
+       "window": {
+        "median_s": 0.11582706999999992,
+        "clock": "cpu",
+        "cpu_median_s": 0.11582706999999992,
+        "wall_median_s": 0.11663220031186938
+       },
+       "column": {
+        "median_s": 0.12585691999999948,
+        "clock": "cpu",
+        "cpu_median_s": 0.12585691999999948,
+        "wall_median_s": 0.1265326919965446
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.12523489305749536,
+        "clock": "wall",
+        "cpu_median_s": 0.12445425000000032,
+        "wall_median_s": 0.12523489305749536
+       },
+       "window": {
+        "median_s": 0.11781174968928099,
+        "clock": "wall",
+        "cpu_median_s": 0.11675036000000016,
+        "wall_median_s": 0.11781174968928099
+       },
+       "column": {
+        "median_s": 0.12768079107627273,
+        "clock": "wall",
+        "cpu_median_s": 0.1269177610000014,
+        "wall_median_s": 0.12768079107627273
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 11921777,
+     "write_s": 3.265115330927074,
+     "write_runs_s": [
+      3.2312247888185084,
+      3.265115330927074,
+      3.3617612291127443
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.07714230999999994,
+        "clock": "cpu",
+        "cpu_median_s": 0.07714230999999994,
+        "wall_median_s": 0.07763925474137068
+       },
+       "window": {
+        "median_s": 0.10153378000000002,
+        "clock": "cpu",
+        "cpu_median_s": 0.10153378000000002,
+        "wall_median_s": 0.10229266993701458
+       },
+       "column": {
+        "median_s": 0.011796219999999913,
+        "clock": "cpu",
+        "cpu_median_s": 0.011796219999999913,
+        "wall_median_s": 0.011869144160300493
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0850242581218481,
+        "clock": "wall",
+        "cpu_median_s": 0.08448442999999983,
+        "wall_median_s": 0.0850242581218481
+       },
+       "window": {
+        "median_s": 0.10138091305270791,
+        "clock": "wall",
+        "cpu_median_s": 0.10058012000000005,
+        "wall_median_s": 0.10138091305270791
+       },
+       "column": {
+        "median_s": 0.012552446685731411,
+        "clock": "wall",
+        "cpu_median_s": 0.01244960000000006,
+        "wall_median_s": 0.012552446685731411
+       }
+      }
+     }
+    }
+   }
+  },
+  "t02_pub_quotes": {
+   "id": "t02_pub_quotes",
+   "type": "quotes",
+   "path": "binance-um-bookticker-bchusdt-2024-03-01/BCHUSDT-bookTicker-2024-03-01.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 1.1980816703289747,
+   "rows": 2341858,
+   "columns": 7,
+   "arrow_bytes": 131144048,
+   "schema": {
+    "update_id": "int64",
+    "best_bid_price": "double",
+    "best_bid_qty": "double",
+    "best_ask_price": "double",
+    "best_ask_qty": "double",
+    "transaction_time": "timestamp[ms, tz=UTC]",
+    "event_time": "timestamp[ms, tz=UTC]"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 2341858,
+    "time_column": "transaction_time"
+   },
+   "time_column": "transaction_time",
+   "column": "best_bid_price",
+   "window": {
+    "column": "transaction_time",
+    "lo": 1709285972052,
+    "hi": 1709287368644,
+    "rows": 23421
+   },
+   "dbn_note": {
+    "dbn_kind": "mbp1",
+    "dropped_columns": [],
+    "lossy": [
+     "update_id (kept modulo 2^32)"
+    ]
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 40244999,
+     "write_s": 0.5663624471053481,
+     "write_runs_s": [
+      0.5663624471053481,
+      0.41951211588457227,
+      0.6631325022317469
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.1212646399999997,
+        "clock": "cpu",
+        "cpu_median_s": 0.1212646399999997,
+        "wall_median_s": 0.12197244400158525
+       },
+       "window": {
+        "median_s": 0.05552997999999931,
+        "clock": "cpu",
+        "cpu_median_s": 0.05552997999999931,
+        "wall_median_s": 0.05586237320676446
+       },
+       "column": {
+        "median_s": 0.011012050000001494,
+        "clock": "cpu",
+        "cpu_median_s": 0.011012050000001494,
+        "wall_median_s": 0.011082919780164957
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.12108041997998953,
+        "clock": "wall",
+        "cpu_median_s": 0.12280520999999922,
+        "wall_median_s": 0.12108041997998953
+       },
+       "window": {
+        "median_s": 0.05866977712139487,
+        "clock": "wall",
+        "cpu_median_s": 0.058356639999999516,
+        "wall_median_s": 0.05866977712139487
+       },
+       "column": {
+        "median_s": 0.010591611731797457,
+        "clock": "wall",
+        "cpu_median_s": 0.010745339999999715,
+        "wall_median_s": 0.010591611731797457
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 51047183,
+     "write_s": 1.3020841432735324,
+     "write_runs_s": [
+      1.2454934027045965,
+      1.3020841432735324,
+      1.4064086419530213
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.15928460000000122,
+        "clock": "cpu",
+        "cpu_median_s": 0.15928460000000122,
+        "wall_median_s": 0.1602559480816126
+       },
+       "window": {
+        "median_s": 0.01108938000000137,
+        "clock": "cpu",
+        "cpu_median_s": 0.01108938000000137,
+        "wall_median_s": 0.011151989921927452
+       },
+       "column": {
+        "median_s": 0.020096230000000048,
+        "clock": "cpu",
+        "cpu_median_s": 0.020096230000000048,
+        "wall_median_s": 0.020218907855451107
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.16830330109223723,
+        "clock": "wall",
+        "cpu_median_s": 0.17300922000000085,
+        "wall_median_s": 0.16830330109223723
+       },
+       "window": {
+        "median_s": 0.011851310729980469,
+        "clock": "wall",
+        "cpu_median_s": 0.011846539999996963,
+        "wall_median_s": 0.011851310729980469
+       },
+       "column": {
+        "median_s": 0.019843874033540487,
+        "clock": "wall",
+        "cpu_median_s": 0.02094471999999925,
+        "wall_median_s": 0.019843874033540487
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 187348768,
+     "write_s": 1.1612623441033065,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.040683529999999024,
+        "clock": "cpu",
+        "cpu_median_s": 0.040683529999999024,
+        "wall_median_s": 0.040889644995331764
+       },
+       "window": {
+        "median_s": 0.03130695999999933,
+        "clock": "cpu",
+        "cpu_median_s": 0.03130695999999933,
+        "wall_median_s": 0.03144633723422885
+       },
+       "column": {
+        "median_s": 0.0530287900000026,
+        "clock": "cpu",
+        "cpu_median_s": 0.0530287900000026,
+        "wall_median_s": 0.05332761537283659
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.04443197883665562,
+        "clock": "wall",
+        "cpu_median_s": 0.044145280000002174,
+        "wall_median_s": 0.04443197883665562
+       },
+       "window": {
+        "median_s": 0.031243714038282633,
+        "clock": "wall",
+        "cpu_median_s": 0.03103193000000104,
+        "wall_median_s": 0.031243714038282633
+       },
+       "column": {
+        "median_s": 0.055422557052224874,
+        "clock": "wall",
+        "cpu_median_s": 0.055022269999998485,
+        "wall_median_s": 0.055422557052224874
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 30118775,
+     "write_s": 1.1612623441033065,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.2334710100000006,
+        "clock": "cpu",
+        "cpu_median_s": 0.2334710100000006,
+        "wall_median_s": 0.23487555794417858
+       },
+       "window": {
+        "median_s": 0.22560775,
+        "clock": "cpu",
+        "cpu_median_s": 0.22560775,
+        "wall_median_s": 0.22719984594732523
+       },
+       "column": {
+        "median_s": 0.24637964999999795,
+        "clock": "cpu",
+        "cpu_median_s": 0.24637964999999795,
+        "wall_median_s": 0.24788849707692862
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.24950618296861649,
+        "clock": "wall",
+        "cpu_median_s": 0.24787946999999733,
+        "wall_median_s": 0.24950618296861649
+       },
+       "window": {
+        "median_s": 0.23564857617020607,
+        "clock": "wall",
+        "cpu_median_s": 0.23363794099999957,
+        "wall_median_s": 0.23564857617020607
+       },
+       "column": {
+        "median_s": 0.2516258251853287,
+        "clock": "wall",
+        "cpu_median_s": 0.2500376800000019,
+        "wall_median_s": 0.2516258251853287
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 11241240,
+     "write_s": 3.7352715292945504,
+     "write_runs_s": [
+      3.705960486549884,
+      3.930080853868276,
+      3.7352715292945504
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.12885655000000007,
+        "clock": "cpu",
+        "cpu_median_s": 0.12885655000000007,
+        "wall_median_s": 0.12969346484169364
+       },
+       "window": {
+        "median_s": 0.14919265999999975,
+        "clock": "cpu",
+        "cpu_median_s": 0.14919265999999975,
+        "wall_median_s": 0.15016909409314394
+       },
+       "column": {
+        "median_s": 0.014473719999999801,
+        "clock": "cpu",
+        "cpu_median_s": 0.014473719999999801,
+        "wall_median_s": 0.014558442868292332
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.13612030819058418,
+        "clock": "wall",
+        "cpu_median_s": 0.13512755999999904,
+        "wall_median_s": 0.13612030819058418
+       },
+       "window": {
+        "median_s": 0.1617447710596025,
+        "clock": "wall",
+        "cpu_median_s": 0.160535620000001,
+        "wall_median_s": 0.1617447710596025
+       },
+       "column": {
+        "median_s": 0.015339847188442945,
+        "clock": "wall",
+        "cpu_median_s": 0.015232390000001317,
+        "wall_median_s": 0.015339847188442945
+       }
+      }
+     }
+    }
+   }
+  },
+  "t03_pub_l2": {
+   "id": "t03_pub_l2",
+   "type": "order-book updates L2",
+   "path": "bybit-linear-ob500-ltcusdt-2025-06-01/2025-06-01_LTCUSDT_ob500.data.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 9.743501549120992,
+   "rows": 5853409,
+   "columns": 8,
+   "arrow_bytes": 322669172,
+   "schema": {
+    "ts": "timestamp[ms, tz=UTC]",
+    "cts": "timestamp[ms, tz=UTC]",
+    "u": "int64",
+    "seq": "int64",
+    "is_snapshot": "bool",
+    "side": "string",
+    "price": "double",
+    "qty": "double"
+   },
+   "aura_api": "aura.write_book(path, table)",
+   "aura_info": {
+    "rows": 5853409,
+    "time_column": "ts"
+   },
+   "time_column": "ts",
+   "column": "price",
+   "window": {
+    "column": "ts",
+    "lo": 1748779179693,
+    "hi": 1748780253894,
+    "rows": 58555
+   },
+   "book": {
+    "depth_full": 64
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 51457405,
+     "write_s": 1.2491888469085097,
+     "write_runs_s": [
+      1.2491888469085097,
+      1.1388443680480123,
+      1.2739137602038682
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.3126743000000012,
+        "clock": "cpu",
+        "cpu_median_s": 0.3126743000000012,
+        "wall_median_s": 0.3148956228978932
+       },
+       "window": {
+        "median_s": 0.0497912499999984,
+        "clock": "cpu",
+        "cpu_median_s": 0.0497912499999984,
+        "wall_median_s": 0.05004408489912748
+       },
+       "column": {
+        "median_s": 0.018191700000002697,
+        "clock": "cpu",
+        "cpu_median_s": 0.018191700000002697,
+        "wall_median_s": 0.018312260042876005
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.2638269327580929,
+        "clock": "wall",
+        "cpu_median_s": 0.2620473799999985,
+        "wall_median_s": 0.2638269327580929
+       },
+       "window": {
+        "median_s": 0.05376099096611142,
+        "clock": "wall",
+        "cpu_median_s": 0.05322979000000316,
+        "wall_median_s": 0.05376099096611142
+       },
+       "column": {
+        "median_s": 0.017302165273576975,
+        "clock": "wall",
+        "cpu_median_s": 0.01834989999999692,
+        "wall_median_s": 0.017302165273576975
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 55924765,
+     "write_s": 1.5015183882787824,
+     "write_runs_s": [
+      2.068472499959171,
+      1.5015183882787824,
+      1.4868187210522592
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.33158089999999873,
+        "clock": "cpu",
+        "cpu_median_s": 0.33158089999999873,
+        "wall_median_s": 0.33402947429567575
+       },
+       "window": {
+        "median_s": 0.010388060000003918,
+        "clock": "cpu",
+        "cpu_median_s": 0.010388060000003918,
+        "wall_median_s": 0.010448790155351162
+       },
+       "column": {
+        "median_s": 0.062261149999997656,
+        "clock": "cpu",
+        "cpu_median_s": 0.062261149999997656,
+        "wall_median_s": 0.0626589278690517
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.3521955939941108,
+        "clock": "wall",
+        "cpu_median_s": 0.3497624600000009,
+        "wall_median_s": 0.3521955939941108
+       },
+       "window": {
+        "median_s": 0.013745789881795645,
+        "clock": "wall",
+        "cpu_median_s": 0.013644769999999085,
+        "wall_median_s": 0.013745789881795645
+       },
+       "column": {
+        "median_s": 0.05827694106847048,
+        "clock": "wall",
+        "cpu_median_s": 0.0651609799999946,
+        "wall_median_s": 0.05827694106847048
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 18558679,
+     "write_s": 8.373209791257977,
+     "write_runs_s": [
+      8.373209791257977
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.36195054999999954,
+        "clock": "cpu",
+        "cpu_median_s": 0.36195054999999954,
+        "wall_median_s": 0.3647264940664172
+       },
+       "window": {
+        "median_s": 0.3655682500000026,
+        "clock": "cpu",
+        "cpu_median_s": 0.3655682500000026,
+        "wall_median_s": 0.36779500218108296
+       },
+       "column": {
+        "median_s": 0.03617246999999679,
+        "clock": "cpu",
+        "cpu_median_s": 0.03617246999999679,
+        "wall_median_s": 0.036408486776053905
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.3000734969973564,
+        "clock": "wall",
+        "cpu_median_s": 0.29766509099999894,
+        "wall_median_s": 0.3000734969973564
+       },
+       "window": {
+        "median_s": 0.375332429073751,
+        "clock": "wall",
+        "cpu_median_s": 0.3726445699999985,
+        "wall_median_s": 0.375332429073751
+       },
+       "column": {
+        "median_s": 0.035683345049619675,
+        "clock": "wall",
+        "cpu_median_s": 0.035409299999997756,
+        "wall_median_s": 0.035683345049619675
+       }
+      }
+     }
+    }
+   }
+  },
+  "t04_pub_power": {
+   "id": "t04_pub_power",
+   "type": "non-market sanity",
+   "path": "uci-household-power/household_power_consumption.zip",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 1.0317609892226756,
+   "rows": 2075259,
+   "columns": 8,
+   "arrow_bytes": 134891840,
+   "schema": {
+    "ts": "timestamp[s]",
+    "Global_active_power": "double",
+    "Global_reactive_power": "double",
+    "Voltage": "double",
+    "Global_intensity": "double",
+    "Sub_metering_1": "double",
+    "Sub_metering_2": "double",
+    "Sub_metering_3": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 2075259,
+    "time_column": "ts"
+   },
+   "time_column": "ts",
+   "column": "Global_active_power",
+   "window": {
+    "column": "ts",
+    "lo": 1227925020,
+    "hi": 1229170140,
+    "rows": 20753
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 22936950,
+     "write_s": 0.3019214980304241,
+     "write_runs_s": [
+      0.3019214980304241,
+      0.2895581619814038,
+      0.4607980838045478
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.07480500999999151,
+        "clock": "cpu",
+        "cpu_median_s": 0.07480500999999151,
+        "wall_median_s": 0.07529803086072206
+       },
+       "window": {
+        "median_s": 0.0007364300000034518,
+        "clock": "cpu",
+        "cpu_median_s": 0.0007364300000034518,
+        "wall_median_s": 0.0007259808480739594
+       },
+       "column": {
+        "median_s": 0.005650750000000926,
+        "clock": "cpu",
+        "cpu_median_s": 0.005650750000000926,
+        "wall_median_s": 0.005343202035874128
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.06603999994695187,
+        "clock": "wall",
+        "cpu_median_s": 0.06552900999999167,
+        "wall_median_s": 0.06603999994695187
+       },
+       "window": {
+        "median_s": 0.0007662111893296242,
+        "clock": "wall",
+        "cpu_median_s": 0.0008355200000096374,
+        "wall_median_s": 0.0007662111893296242
+       },
+       "column": {
+        "median_s": 0.006032791920006275,
+        "clock": "wall",
+        "cpu_median_s": 0.006357899999997585,
+        "wall_median_s": 0.006032791920006275
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 42563313,
+     "write_s": 0.7141051720827818,
+     "write_runs_s": [
+      0.8353522401303053,
+      0.7141051720827818,
+      0.6919495947659016
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.12662231999999563,
+        "clock": "cpu",
+        "cpu_median_s": 0.12662231999999563,
+        "wall_median_s": 0.12525327503681183
+       },
+       "window": {
+        "median_s": 0.0012300200000083805,
+        "clock": "cpu",
+        "cpu_median_s": 0.0012300200000083805,
+        "wall_median_s": 0.001225489191710949
+       },
+       "column": {
+        "median_s": 0.022851029999998218,
+        "clock": "cpu",
+        "cpu_median_s": 0.022851029999998218,
+        "wall_median_s": 0.020757867954671383
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.12105199182406068,
+        "clock": "wall",
+        "cpu_median_s": 0.12771451999999783,
+        "wall_median_s": 0.12105199182406068
+       },
+       "window": {
+        "median_s": 0.0013588997535407543,
+        "clock": "wall",
+        "cpu_median_s": 0.001415330000000381,
+        "wall_median_s": 0.0013588997535407543
+       },
+       "column": {
+        "median_s": 0.02070269687101245,
+        "clock": "wall",
+        "cpu_median_s": 0.024605060000013168,
+        "wall_median_s": 0.02070269687101245
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 6211720,
+     "write_s": 2.5786589439958334,
+     "write_runs_s": [
+      2.601122357416898,
+      2.5786589439958334,
+      2.4649893599562347
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.08860959999999807,
+        "clock": "cpu",
+        "cpu_median_s": 0.08860959999999807,
+        "wall_median_s": 0.08916991297155619
+       },
+       "window": {
+        "median_s": 0.10131459999999493,
+        "clock": "cpu",
+        "cpu_median_s": 0.10131459999999493,
+        "wall_median_s": 0.10197734041139483
+       },
+       "column": {
+        "median_s": 0.015589370000000713,
+        "clock": "cpu",
+        "cpu_median_s": 0.015589370000000713,
+        "wall_median_s": 0.015668509993702173
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.09391638590022922,
+        "clock": "wall",
+        "cpu_median_s": 0.0932192500000042,
+        "wall_median_s": 0.09391638590022922
+       },
+       "window": {
+        "median_s": 0.10053582675755024,
+        "clock": "wall",
+        "cpu_median_s": 0.09991245000000504,
+        "wall_median_s": 0.10053582675755024
+       },
+       "column": {
+        "median_s": 0.015578009188175201,
+        "clock": "wall",
+        "cpu_median_s": 0.015453489999998737,
+        "wall_median_s": 0.015578009188175201
+       }
+      }
+     }
+    }
+   }
+  },
+  "t05_tardis_trades": {
+   "id": "t05_tardis_trades",
+   "type": "trades",
+   "path": "tparquet-samples/tardis.dev/binance-futures_trades_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.3288859389722347,
+   "rows": 1959946,
+   "columns": 8,
+   "arrow_bytes": 163674636,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "id": "string",
+    "side": "string",
+    "price": "double",
+    "amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 1959946,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748786617889000,
+    "hi": 1748787012673000,
+    "rows": 19606
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "exchange",
+     "symbol"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 27189530,
+     "write_s": 0.4917600271292031,
+     "write_runs_s": [
+      0.489855021238327,
+      0.5513319908641279,
+      0.4917600271292031
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.1974615200000045,
+        "clock": "cpu",
+        "cpu_median_s": 0.1974615200000045,
+        "wall_median_s": 0.19882058119401336
+       },
+       "window": {
+        "median_s": 0.11608889999999406,
+        "clock": "cpu",
+        "cpu_median_s": 0.11608889999999406,
+        "wall_median_s": 0.11670132586732507
+       },
+       "column": {
+        "median_s": 0.00924388000001386,
+        "clock": "cpu",
+        "cpu_median_s": 0.00924388000001386,
+        "wall_median_s": 0.008622991852462292
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.19805388012900949,
+        "clock": "wall",
+        "cpu_median_s": 0.19676479000000313,
+        "wall_median_s": 0.19805388012900949
+       },
+       "window": {
+        "median_s": 0.1071808491833508,
+        "clock": "wall",
+        "cpu_median_s": 0.10623336999999822,
+        "wall_median_s": 0.1071808491833508
+       },
+       "column": {
+        "median_s": 0.008796184789389372,
+        "clock": "wall",
+        "cpu_median_s": 0.009089130000006662,
+        "wall_median_s": 0.008796184789389372
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 24034914,
+     "write_s": 0.834079023450613,
+     "write_runs_s": [
+      0.8720096698962152,
+      0.7977635581046343,
+      0.834079023450613
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.22961753100000237,
+        "clock": "cpu",
+        "cpu_median_s": 0.22961753100000237,
+        "wall_median_s": 0.23100291285663843
+       },
+       "window": {
+        "median_s": 0.0186881599999964,
+        "clock": "cpu",
+        "cpu_median_s": 0.0186881599999964,
+        "wall_median_s": 0.018874088302254677
+       },
+       "column": {
+        "median_s": 0.013254050000000461,
+        "clock": "cpu",
+        "cpu_median_s": 0.013254050000000461,
+        "wall_median_s": 0.012735885102301836
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.23338114004582167,
+        "clock": "wall",
+        "cpu_median_s": 0.2319203899999991,
+        "wall_median_s": 0.23338114004582167
+       },
+       "window": {
+        "median_s": 0.018387401942163706,
+        "clock": "wall",
+        "cpu_median_s": 0.018222789999995825,
+        "wall_median_s": 0.018387401942163706
+       },
+       "column": {
+        "median_s": 0.012716793920844793,
+        "clock": "wall",
+        "cpu_median_s": 0.013596799999987752,
+        "wall_median_s": 0.012716793920844793
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 94077536,
+     "write_s": 0.7528625768609345,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.016629930000007676,
+        "clock": "cpu",
+        "cpu_median_s": 0.016629930000007676,
+        "wall_median_s": 0.016727395355701447
+       },
+       "window": {
+        "median_s": 0.015968779999999683,
+        "clock": "cpu",
+        "cpu_median_s": 0.015968779999999683,
+        "wall_median_s": 0.016069980338215828
+       },
+       "column": {
+        "median_s": 0.023073110000012775,
+        "clock": "cpu",
+        "cpu_median_s": 0.023073110000012775,
+        "wall_median_s": 0.023201134987175465
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.017080621793866158,
+        "clock": "wall",
+        "cpu_median_s": 0.016916629999997213,
+        "wall_median_s": 0.017080621793866158
+       },
+       "window": {
+        "median_s": 0.016814732924103737,
+        "clock": "wall",
+        "cpu_median_s": 0.01671048999999769,
+        "wall_median_s": 0.016814732924103737
+       },
+       "column": {
+        "median_s": 0.02150183916091919,
+        "clock": "wall",
+        "cpu_median_s": 0.02134628999999677,
+        "wall_median_s": 0.02150183916091919
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 17109529,
+     "write_s": 0.7528625768609345,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.09095709999999713,
+        "clock": "cpu",
+        "cpu_median_s": 0.09095709999999713,
+        "wall_median_s": 0.09153816988691688
+       },
+       "window": {
+        "median_s": 0.11396992000000061,
+        "clock": "cpu",
+        "cpu_median_s": 0.11396992000000061,
+        "wall_median_s": 0.11470167012885213
+       },
+       "column": {
+        "median_s": 0.09595788000000027,
+        "clock": "cpu",
+        "cpu_median_s": 0.09595788000000027,
+        "wall_median_s": 0.09654584666714072
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.09506126400083303,
+        "clock": "wall",
+        "cpu_median_s": 0.09433254099999999,
+        "wall_median_s": 0.09506126400083303
+       },
+       "window": {
+        "median_s": 0.12012288719415665,
+        "clock": "wall",
+        "cpu_median_s": 0.1192652900000013,
+        "wall_median_s": 0.12012288719415665
+       },
+       "column": {
+        "median_s": 0.09949918277561665,
+        "clock": "wall",
+        "cpu_median_s": 0.09863424000000975,
+        "wall_median_s": 0.09949918277561665
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 5205024,
+     "write_s": 2.1380686052143574,
+     "write_runs_s": [
+      2.1747884335927665,
+      2.1380686052143574,
+      2.065072802826762
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.15057645000000086,
+        "clock": "cpu",
+        "cpu_median_s": 0.15057645000000086,
+        "wall_median_s": 0.15153498575091362
+       },
+       "window": {
+        "median_s": 0.17484111999999996,
+        "clock": "cpu",
+        "cpu_median_s": 0.17484111999999996,
+        "wall_median_s": 0.1759328837506473
+       },
+       "column": {
+        "median_s": 0.012379230000000518,
+        "clock": "cpu",
+        "cpu_median_s": 0.012379230000000518,
+        "wall_median_s": 0.012464023660868406
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.16276251478120685,
+        "clock": "wall",
+        "cpu_median_s": 0.16126464999999968,
+        "wall_median_s": 0.16276251478120685
+       },
+       "window": {
+        "median_s": 0.17989609390497208,
+        "clock": "wall",
+        "cpu_median_s": 0.17831437999999977,
+        "wall_median_s": 0.17989609390497208
+       },
+       "column": {
+        "median_s": 0.011737131979316473,
+        "clock": "wall",
+        "cpu_median_s": 0.011680789999999774,
+        "wall_median_s": 0.011737131979316473
+       }
+      }
+     }
+    }
+   }
+  },
+  "t06_tardis_quotes": {
+   "id": "t06_tardis_quotes",
+   "type": "quotes",
+   "path": "tparquet-samples/tardis.dev/binance-futures_quotes_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.36871590558439493,
+   "rows": 1210001,
+   "columns": 8,
+   "arrow_bytes": 94380078,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "ask_amount": "double",
+    "ask_price": "double",
+    "bid_price": "double",
+    "bid_amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 1210001,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "ask_amount",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748779231309000,
+    "hi": 1748780093492000,
+    "rows": 12101
+   },
+   "dbn_note": {
+    "dbn_kind": "mbp1",
+    "dropped_columns": [
+     "exchange",
+     "symbol"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 20687707,
+     "write_s": 0.26029067020863295,
+     "write_runs_s": [
+      0.25299465004354715,
+      0.26029067020863295,
+      0.3357833349145949
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.08266503999999486,
+        "clock": "cpu",
+        "cpu_median_s": 0.08266503999999486,
+        "wall_median_s": 0.08315798221156001
+       },
+       "window": {
+        "median_s": 0.07251308000000734,
+        "clock": "cpu",
+        "cpu_median_s": 0.07251308000000734,
+        "wall_median_s": 0.07288475427776575
+       },
+       "column": {
+        "median_s": 0.004072850000000017,
+        "clock": "cpu",
+        "cpu_median_s": 0.004072850000000017,
+        "wall_median_s": 0.0039594112895429134
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.032998894806951284,
+        "clock": "wall",
+        "cpu_median_s": 0.10414849999999376,
+        "wall_median_s": 0.032998894806951284
+       },
+       "window": {
+        "median_s": 0.03512789821252227,
+        "clock": "wall",
+        "cpu_median_s": 0.10080725000000257,
+        "wall_median_s": 0.03512789821252227
+       },
+       "column": {
+        "median_s": 0.003923680633306503,
+        "clock": "wall",
+        "cpu_median_s": 0.005281139999993911,
+        "wall_median_s": 0.003923680633306503
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 26363846,
+     "write_s": 0.6138921142555773,
+     "write_runs_s": [
+      0.6579942558892071,
+      0.6138921142555773,
+      0.5784044619649649
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.10819501999999659,
+        "clock": "cpu",
+        "cpu_median_s": 0.10819501999999659,
+        "wall_median_s": 0.1088209948502481
+       },
+       "window": {
+        "median_s": 0.007917900000009581,
+        "clock": "cpu",
+        "cpu_median_s": 0.007917900000009581,
+        "wall_median_s": 0.007946531753987074
+       },
+       "column": {
+        "median_s": 0.014783669999999915,
+        "clock": "cpu",
+        "cpu_median_s": 0.014783669999999915,
+        "wall_median_s": 0.012764436192810535
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.04317395109683275,
+        "clock": "wall",
+        "cpu_median_s": 0.1303247299999981,
+        "wall_median_s": 0.04317395109683275
+       },
+       "window": {
+        "median_s": 0.004507908597588539,
+        "clock": "wall",
+        "cpu_median_s": 0.00785000999999852,
+        "wall_median_s": 0.004507908597588539
+       },
+       "column": {
+        "median_s": 0.006692331749945879,
+        "clock": "wall",
+        "cpu_median_s": 0.01744458000000293,
+        "wall_median_s": 0.006692331749945879
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 96800208,
+     "write_s": 0.5440634950064123,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.01834307000000024,
+        "clock": "cpu",
+        "cpu_median_s": 0.01834307000000024,
+        "wall_median_s": 0.01844081189483404
+       },
+       "window": {
+        "median_s": 0.016929290000000208,
+        "clock": "cpu",
+        "cpu_median_s": 0.016929290000000208,
+        "wall_median_s": 0.01703948713839054
+       },
+       "column": {
+        "median_s": 0.02445744999999988,
+        "clock": "cpu",
+        "cpu_median_s": 0.02445744999999988,
+        "wall_median_s": 0.024579976219683886
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.018969669938087463,
+        "clock": "wall",
+        "cpu_median_s": 0.01886572000000797,
+        "wall_median_s": 0.018969669938087463
+       },
+       "window": {
+        "median_s": 0.018608054611831903,
+        "clock": "wall",
+        "cpu_median_s": 0.018511880000001923,
+        "wall_median_s": 0.018608054611831903
+       },
+       "column": {
+        "median_s": 0.02523078629747033,
+        "clock": "wall",
+        "cpu_median_s": 0.025002480999987142,
+        "wall_median_s": 0.02523078629747033
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 16454233,
+     "write_s": 0.5440634950064123,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.07416386000001296,
+        "clock": "cpu",
+        "cpu_median_s": 0.07416386000001296,
+        "wall_median_s": 0.07462695194408298
+       },
+       "window": {
+        "median_s": 0.10165278999999927,
+        "clock": "cpu",
+        "cpu_median_s": 0.10165278999999927,
+        "wall_median_s": 0.10228467313572764
+       },
+       "column": {
+        "median_s": 0.07788937000000828,
+        "clock": "cpu",
+        "cpu_median_s": 0.07788937000000828,
+        "wall_median_s": 0.07839645864441991
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.07383314007893205,
+        "clock": "wall",
+        "cpu_median_s": 0.07334533999998882,
+        "wall_median_s": 0.07383314007893205
+       },
+       "window": {
+        "median_s": 0.10940695181488991,
+        "clock": "wall",
+        "cpu_median_s": 0.1085599600000009,
+        "wall_median_s": 0.10940695181488991
+       },
+       "column": {
+        "median_s": 0.08348026731982827,
+        "clock": "wall",
+        "cpu_median_s": 0.08285702999999955,
+        "wall_median_s": 0.08348026731982827
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 5096014,
+     "write_s": 2.3675771150738,
+     "write_runs_s": [
+      2.3675771150738,
+      3.3456730311736465,
+      2.143009682185948
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.07639265999999978,
+        "clock": "cpu",
+        "cpu_median_s": 0.07639265999999978,
+        "wall_median_s": 0.07692808704450727
+       },
+       "window": {
+        "median_s": 0.09102559000000099,
+        "clock": "cpu",
+        "cpu_median_s": 0.09102559000000099,
+        "wall_median_s": 0.09164716303348541
+       },
+       "column": {
+        "median_s": 0.008112519999997403,
+        "clock": "cpu",
+        "cpu_median_s": 0.008112519999997403,
+        "wall_median_s": 0.008155377116054296
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.08316235896199942,
+        "clock": "wall",
+        "cpu_median_s": 0.08219064999999759,
+        "wall_median_s": 0.08316235896199942
+       },
+       "window": {
+        "median_s": 0.09576226631179452,
+        "clock": "wall",
+        "cpu_median_s": 0.09504993999999911,
+        "wall_median_s": 0.09576226631179452
+       },
+       "column": {
+        "median_s": 0.0082413493655622,
+        "clock": "wall",
+        "cpu_median_s": 0.008196949999998537,
+        "wall_median_s": 0.0082413493655622
+       }
+      }
+     }
+    }
+   }
+  },
+  "t07_tardis_book25": {
+   "id": "t07_tardis_book25",
+   "type": "book snapshots top-25",
+   "path": "tparquet-samples/tardis.dev/binance-futures_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": 200000,
+   "row_groups": null,
+   "load_s": 1.096342420205474,
+   "rows": 200000,
+   "columns": 104,
+   "arrow_bytes": 169200000,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "asks[0].price": "double",
+    "asks[0].amount": "double",
+    "bids[0].price": "double",
+    "bids[0].amount": "double",
+    "asks[1].price": "double",
+    "asks[1].amount": "double",
+    "bids[1].price": "double",
+    "bids[1].amount": "double",
+    "asks[2].price": "double",
+    "asks[2].amount": "double",
+    "bids[2].price": "double",
+    "bids[2].amount": "double",
+    "asks[3].price": "double",
+    "asks[3].amount": "double",
+    "bids[3].price": "double",
+    "bids[3].amount": "double",
+    "asks[4].price": "double",
+    "asks[4].amount": "double",
+    "bids[4].price": "double",
+    "bids[4].amount": "double",
+    "asks[5].price": "double",
+    "asks[5].amount": "double",
+    "bids[5].price": "double",
+    "bids[5].amount": "double",
+    "asks[6].price": "double",
+    "asks[6].amount": "double",
+    "bids[6].price": "double",
+    "bids[6].amount": "double",
+    "asks[7].price": "double",
+    "asks[7].amount": "double",
+    "bids[7].price": "double",
+    "bids[7].amount": "double",
+    "asks[8].price": "double",
+    "asks[8].amount": "double",
+    "bids[8].price": "double",
+    "bids[8].amount": "double",
+    "asks[9].price": "double",
+    "asks[9].amount": "double",
+    "bids[9].price": "double",
+    "bids[9].amount": "double",
+    "asks[10].price": "double",
+    "asks[10].amount": "double",
+    "bids[10].price": "double",
+    "bids[10].amount": "double",
+    "asks[11].price": "double",
+    "asks[11].amount": "double",
+    "bids[11].price": "double",
+    "bids[11].amount": "double",
+    "asks[12].price": "double",
+    "asks[12].amount": "double",
+    "bids[12].price": "double",
+    "bids[12].amount": "double",
+    "asks[13].price": "double",
+    "asks[13].amount": "double",
+    "bids[13].price": "double",
+    "bids[13].amount": "double",
+    "asks[14].price": "double",
+    "asks[14].amount": "double",
+    "bids[14].price": "double",
+    "bids[14].amount": "double",
+    "asks[15].price": "double",
+    "asks[15].amount": "double",
+    "bids[15].price": "double",
+    "bids[15].amount": "double",
+    "asks[16].price": "double",
+    "asks[16].amount": "double",
+    "bids[16].price": "double",
+    "bids[16].amount": "double",
+    "asks[17].price": "double",
+    "asks[17].amount": "double",
+    "bids[17].price": "double",
+    "bids[17].amount": "double",
+    "asks[18].price": "double",
+    "asks[18].amount": "double",
+    "bids[18].price": "double",
+    "bids[18].amount": "double",
+    "asks[19].price": "double",
+    "asks[19].amount": "double",
+    "bids[19].price": "double",
+    "bids[19].amount": "double",
+    "asks[20].price": "double",
+    "asks[20].amount": "double",
+    "bids[20].price": "double",
+    "bids[20].amount": "double",
+    "asks[21].price": "double",
+    "asks[21].amount": "double",
+    "bids[21].price": "double",
+    "bids[21].amount": "double",
+    "asks[22].price": "double",
+    "asks[22].amount": "double",
+    "bids[22].price": "double",
+    "bids[22].amount": "double",
+    "asks[23].price": "double",
+    "asks[23].amount": "double",
+    "bids[23].price": "double",
+    "bids[23].amount": "double",
+    "asks[24].price": "double",
+    "asks[24].amount": "double",
+    "bids[24].price": "double",
+    "bids[24].amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 200000,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "asks[0].price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748742162869000,
+    "hi": 1748742282729000,
+    "rows": 2001
+   },
+   "book": {
+    "depth_full": 25
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 15782574,
+     "write_s": 0.49922785302624106,
+     "write_runs_s": [
+      0.5825685900636017,
+      0.49922785302624106,
+      0.457278641872108
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.10378593999999453,
+        "clock": "cpu",
+        "cpu_median_s": 0.10378593999999453,
+        "wall_median_s": 0.10462499968707561
+       },
+       "window": {
+        "median_s": 0.10495755999998835,
+        "clock": "cpu",
+        "cpu_median_s": 0.10495755999998835,
+        "wall_median_s": 0.10566843720152974
+       },
+       "column": {
+        "median_s": 0.0016982999999868298,
+        "clock": "cpu",
+        "cpu_median_s": 0.0016982999999868298,
+        "wall_median_s": 0.0016960259526968002
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.02791406773030758,
+        "clock": "wall",
+        "cpu_median_s": 0.0957161799999966,
+        "wall_median_s": 0.02791406773030758
+       },
+       "window": {
+        "median_s": 0.03711411776021123,
+        "clock": "wall",
+        "cpu_median_s": 0.11693563999999412,
+        "wall_median_s": 0.03711411776021123
+       },
+       "column": {
+        "median_s": 0.0015983139164745808,
+        "clock": "wall",
+        "cpu_median_s": 0.0016900300000060042,
+        "wall_median_s": 0.0015983139164745808
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 25273853,
+     "write_s": 0.6724154949188232,
+     "write_runs_s": [
+      0.7006500870920718,
+      0.6724154949188232,
+      0.5410874290391803
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.15884986000000367,
+        "clock": "cpu",
+        "cpu_median_s": 0.15884986000000367,
+        "wall_median_s": 0.16092665260657668
+       },
+       "window": {
+        "median_s": 0.055480700000003935,
+        "clock": "cpu",
+        "cpu_median_s": 0.055480700000003935,
+        "wall_median_s": 0.05588388629257679
+       },
+       "column": {
+        "median_s": 0.0024770099999926742,
+        "clock": "cpu",
+        "cpu_median_s": 0.0024770099999926742,
+        "wall_median_s": 0.0023401551879942417
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.04487931728363037,
+        "clock": "wall",
+        "cpu_median_s": 0.15485222999998882,
+        "wall_median_s": 0.04487931728363037
+       },
+       "window": {
+        "median_s": 0.02021613996475935,
+        "clock": "wall",
+        "cpu_median_s": 0.05697145999999975,
+        "wall_median_s": 0.02021613996475935
+       },
+       "column": {
+        "median_s": 0.0017411266453564167,
+        "clock": "wall",
+        "cpu_median_s": 0.002666379999993751,
+        "wall_median_s": 0.0017411266453564167
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 5178465,
+     "write_s": 3.7537538958713412,
+     "write_runs_s": [
+      3.7537538958713412,
+      3.4835270470939577,
+      4.031862951815128
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.12964036000001045,
+        "clock": "cpu",
+        "cpu_median_s": 0.12964036000001045,
+        "wall_median_s": 0.13038939610123634
+       },
+       "window": {
+        "median_s": 0.12816361000000143,
+        "clock": "cpu",
+        "cpu_median_s": 0.12816361000000143,
+        "wall_median_s": 0.12903486425057054
+       },
+       "column": {
+        "median_s": 0.001733549999997308,
+        "clock": "cpu",
+        "cpu_median_s": 0.001733549999997308,
+        "wall_median_s": 0.0017333966679871082
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.12391252582892776,
+        "clock": "wall",
+        "cpu_median_s": 0.12317080999999064,
+        "wall_median_s": 0.12391252582892776
+       },
+       "window": {
+        "median_s": 0.12614766974002123,
+        "clock": "wall",
+        "cpu_median_s": 0.12536174999999616,
+        "wall_median_s": 0.12614766974002123
+       },
+       "column": {
+        "median_s": 0.001656335312873125,
+        "clock": "wall",
+        "cpu_median_s": 0.001659080000010249,
+        "wall_median_s": 0.001656335312873125
+       }
+      }
+     }
+    }
+   }
+  },
+  "t08_tardis_deriv_ticker": {
+   "id": "t08_tardis_deriv_ticker",
+   "type": "metrics/other (funding, OI, mark)",
+   "path": "tparquet-samples/tardis.dev/binance-futures_derivative_ticker_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.057921948842704296,
+   "rows": 118524,
+   "columns": 11,
+   "arrow_bytes": 12193160,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "funding_timestamp": "timestamp[us, tz=UTC]",
+    "funding_rate": "double",
+    "predicted_funding_rate": "double",
+    "open_interest": "double",
+    "last_price": "double",
+    "index_price": "double",
+    "mark_price": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 118524,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "funding_rate",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748779394000000,
+    "hi": 1748780289000000,
+    "rows": 1186
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 3254532,
+     "write_s": 0.05186896491795778,
+     "write_runs_s": [
+      0.05186896491795778,
+      0.04606006667017937,
+      0.05547067755833268
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.011734500000002868,
+        "clock": "cpu",
+        "cpu_median_s": 0.011734500000002868,
+        "wall_median_s": 0.011779999826103449
+       },
+       "window": {
+        "median_s": 0.015191269999988322,
+        "clock": "cpu",
+        "cpu_median_s": 0.015191269999988322,
+        "wall_median_s": 0.015261004213243723
+       },
+       "column": {
+        "median_s": 0.0010133800000033943,
+        "clock": "cpu",
+        "cpu_median_s": 0.0010133800000033943,
+        "wall_median_s": 0.000964245293289423
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.006229175254702568,
+        "clock": "wall",
+        "cpu_median_s": 0.014655430000004799,
+        "wall_median_s": 0.006229175254702568
+       },
+       "window": {
+        "median_s": 0.006202294956892729,
+        "clock": "wall",
+        "cpu_median_s": 0.014425450000004503,
+        "wall_median_s": 0.006202294956892729
+       },
+       "column": {
+        "median_s": 0.0010022558271884918,
+        "clock": "wall",
+        "cpu_median_s": 0.0010581999999885738,
+        "wall_median_s": 0.0010022558271884918
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 2393276,
+     "write_s": 0.06417071493342519,
+     "write_runs_s": [
+      0.06417071493342519,
+      0.06819904688745737,
+      0.05964124342426658
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.012067520000002219,
+        "clock": "cpu",
+        "cpu_median_s": 0.012067520000002219,
+        "wall_median_s": 0.01205339515581727
+       },
+       "window": {
+        "median_s": 0.008010690000006093,
+        "clock": "cpu",
+        "cpu_median_s": 0.008010690000006093,
+        "wall_median_s": 0.008009083103388548
+       },
+       "column": {
+        "median_s": 0.0014565700000019888,
+        "clock": "cpu",
+        "cpu_median_s": 0.0014565700000019888,
+        "wall_median_s": 0.0013865409418940544
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.005131659097969532,
+        "clock": "wall",
+        "cpu_median_s": 0.014635200000000737,
+        "wall_median_s": 0.005131659097969532
+       },
+       "window": {
+        "median_s": 0.0038760490715503693,
+        "clock": "wall",
+        "cpu_median_s": 0.008728860000005056,
+        "wall_median_s": 0.0038760490715503693
+       },
+       "column": {
+        "median_s": 0.001200588420033455,
+        "clock": "wall",
+        "cpu_median_s": 0.0014897299999887537,
+        "wall_median_s": 0.001200588420033455
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 881795,
+     "write_s": 0.31771026086062193,
+     "write_runs_s": [
+      0.31771026086062193,
+      0.3312830659560859,
+      0.24597787158563733
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.007647890000001212,
+        "clock": "cpu",
+        "cpu_median_s": 0.007647890000001212,
+        "wall_median_s": 0.007695937994867563
+       },
+       "window": {
+        "median_s": 0.008426580000005401,
+        "clock": "cpu",
+        "cpu_median_s": 0.008426580000005401,
+        "wall_median_s": 0.008471978828310966
+       },
+       "column": {
+        "median_s": 0.0009448200000008455,
+        "clock": "cpu",
+        "cpu_median_s": 0.0009448200000008455,
+        "wall_median_s": 0.0009410250931978226
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.007802939973771572,
+        "clock": "wall",
+        "cpu_median_s": 0.007760279999999398,
+        "wall_median_s": 0.007802939973771572
+       },
+       "window": {
+        "median_s": 0.009182850830256939,
+        "clock": "wall",
+        "cpu_median_s": 0.009053109999996423,
+        "wall_median_s": 0.009182850830256939
+       },
+       "column": {
+        "median_s": 0.00103480601683259,
+        "clock": "wall",
+        "cpu_median_s": 0.0010386699999997973,
+        "wall_median_s": 0.00103480601683259
+       }
+      }
+     }
+    }
+   }
+  },
+  "t09_lake_trades": {
+   "id": "t09_lake_trades",
+   "type": "trades",
+   "path": "tparquet-samples/cryptolake/trades_BINANCE_BTC-USDT_2022-10-01.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.2561846491880715,
+   "rows": 2190208,
+   "columns": 6,
+   "arrow_bytes": 105379706,
+   "schema": {
+    "side": "string",
+    "amount": "double",
+    "price": "double",
+    "id": "int64",
+    "timestamp": "int64",
+    "receipt_timestamp": "int64"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 2190208,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "amount",
+   "window": {
+    "column": "timestamp",
+    "lo": 1664623981048000000,
+    "hi": 1664624475062000128,
+    "rows": 21905
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 39583371,
+     "write_s": 0.6354853119701147,
+     "write_runs_s": [
+      0.6074144090525806,
+      0.6457250737585127,
+      0.6354853119701147
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.13089003000000332,
+        "clock": "cpu",
+        "cpu_median_s": 0.13089003000000332,
+        "wall_median_s": 0.12942630285397172
+       },
+       "window": {
+        "median_s": 0.0666234199999991,
+        "clock": "cpu",
+        "cpu_median_s": 0.0666234199999991,
+        "wall_median_s": 0.06712313834577799
+       },
+       "column": {
+        "median_s": 0.008225699999997005,
+        "clock": "cpu",
+        "cpu_median_s": 0.008225699999997005,
+        "wall_median_s": 0.007368952967226505
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.052730218041688204,
+        "clock": "wall",
+        "cpu_median_s": 0.15453220000000556,
+        "wall_median_s": 0.052730218041688204
+       },
+       "window": {
+        "median_s": 0.033679055981338024,
+        "clock": "wall",
+        "cpu_median_s": 0.08334378999998648,
+        "wall_median_s": 0.033679055981338024
+       },
+       "column": {
+        "median_s": 0.005209129769355059,
+        "clock": "wall",
+        "cpu_median_s": 0.009425859999993236,
+        "wall_median_s": 0.005209129769355059
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 46448641,
+     "write_s": 1.111797473859042,
+     "write_runs_s": [
+      1.1108651361428201,
+      1.3972531449981034,
+      1.111797473859042
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.16482799999999997,
+        "clock": "cpu",
+        "cpu_median_s": 0.16482799999999997,
+        "wall_median_s": 0.16108796698972583
+       },
+       "window": {
+        "median_s": 0.0067760299999974904,
+        "clock": "cpu",
+        "cpu_median_s": 0.0067760299999974904,
+        "wall_median_s": 0.006801243871450424
+       },
+       "column": {
+        "median_s": 0.02248165999999685,
+        "clock": "cpu",
+        "cpu_median_s": 0.02248165999999685,
+        "wall_median_s": 0.018856978975236416
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.04779944196343422,
+        "clock": "wall",
+        "cpu_median_s": 0.17666592399999104,
+        "wall_median_s": 0.04779944196343422
+       },
+       "window": {
+        "median_s": 0.005042707081884146,
+        "clock": "wall",
+        "cpu_median_s": 0.007652570000004744,
+        "wall_median_s": 0.005042707081884146
+       },
+       "column": {
+        "median_s": 0.008133004885166883,
+        "clock": "wall",
+        "cpu_median_s": 0.024645410000005086,
+        "wall_median_s": 0.008133004885166883
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 11921479,
+     "write_s": 3.0804804479703307,
+     "write_runs_s": [
+      3.7880003778263927,
+      2.869595240801573,
+      3.0804804479703307
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.07979353000000344,
+        "clock": "cpu",
+        "cpu_median_s": 0.07979353000000344,
+        "wall_median_s": 0.08032645005732775
+       },
+       "window": {
+        "median_s": 0.10052372999999193,
+        "clock": "cpu",
+        "cpu_median_s": 0.10052372999999193,
+        "wall_median_s": 0.10114542860537767
+       },
+       "column": {
+        "median_s": 0.013456019999992463,
+        "clock": "cpu",
+        "cpu_median_s": 0.013456019999992463,
+        "wall_median_s": 0.013550926931202412
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.08036841219291091,
+        "clock": "wall",
+        "cpu_median_s": 0.07987954000000741,
+        "wall_median_s": 0.08036841219291091
+       },
+       "window": {
+        "median_s": 0.11966535309329629,
+        "clock": "wall",
+        "cpu_median_s": 0.11758435000001555,
+        "wall_median_s": 0.11966535309329629
+       },
+       "column": {
+        "median_s": 0.014114615973085165,
+        "clock": "wall",
+        "cpu_median_s": 0.014007349999985763,
+        "wall_median_s": 0.014114615973085165
+       }
+      }
+     }
+    }
+   }
+  },
+  "t10_lake_l1": {
+   "id": "t10_lake_l1",
+   "type": "quotes / top of book",
+   "path": "tparquet-samples/cryptolake/level_1_BINANCE_BTC-USDT_2022-10-01.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.03504073806107044,
+   "rows": 713858,
+   "columns": 5,
+   "arrow_bytes": 29000485,
+   "schema": {
+    "receipt_timestamp": "int64",
+    "bid_0_price": "double",
+    "ask_0_price": "double",
+    "bid_0_size": "double",
+    "ask_0_size": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 713858,
+    "time_column": "receipt_timestamp"
+   },
+   "time_column": "receipt_timestamp",
+   "column": "bid_0_price",
+   "window": {
+    "column": "receipt_timestamp",
+    "lo": 1664624791814488832,
+    "hi": 1664625618062519808,
+    "rows": 7140
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 11051601,
+     "write_s": 0.11682335799559951,
+     "write_runs_s": [
+      0.11682335799559951,
+      0.13192535331472754,
+      0.10267557203769684
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.02006563000000483,
+        "clock": "cpu",
+        "cpu_median_s": 0.02006563000000483,
+        "wall_median_s": 0.020123597234487534
+       },
+       "window": {
+        "median_s": 0.022589890000006108,
+        "clock": "cpu",
+        "cpu_median_s": 0.022589890000006108,
+        "wall_median_s": 0.022658096626400948
+       },
+       "column": {
+        "median_s": 0.0029748600000232273,
+        "clock": "cpu",
+        "cpu_median_s": 0.0029748600000232273,
+        "wall_median_s": 0.0028966637328267097
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.011413294821977615,
+        "clock": "wall",
+        "cpu_median_s": 0.022004680000009103,
+        "wall_median_s": 0.011413294821977615
+       },
+       "window": {
+        "median_s": 0.012731655035167933,
+        "clock": "wall",
+        "cpu_median_s": 0.025513900000021295,
+        "wall_median_s": 0.012731655035167933
+       },
+       "column": {
+        "median_s": 0.003323100972920656,
+        "clock": "wall",
+        "cpu_median_s": 0.003426350000012235,
+        "wall_median_s": 0.003323100972920656
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 17767972,
+     "write_s": 0.2860092930495739,
+     "write_runs_s": [
+      0.2624659570865333,
+      0.2860092930495739,
+      0.34110781317576766
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.03901233999999931,
+        "clock": "cpu",
+        "cpu_median_s": 0.03901233999999931,
+        "wall_median_s": 0.03872200287878513
+       },
+       "window": {
+        "median_s": 0.005388399999986859,
+        "clock": "cpu",
+        "cpu_median_s": 0.005388399999986859,
+        "wall_median_s": 0.005389122292399406
+       },
+       "column": {
+        "median_s": 0.00841769999999542,
+        "clock": "cpu",
+        "cpu_median_s": 0.00841769999999542,
+        "wall_median_s": 0.007717867847532034
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.016574463341385126,
+        "clock": "wall",
+        "cpu_median_s": 0.04111272000000099,
+        "wall_median_s": 0.016574463341385126
+       },
+       "window": {
+        "median_s": 0.003023316152393818,
+        "clock": "wall",
+        "cpu_median_s": 0.0052427200000124685,
+        "wall_median_s": 0.003023316152393818
+       },
+       "column": {
+        "median_s": 0.0035056229680776596,
+        "clock": "wall",
+        "cpu_median_s": 0.00941279999997846,
+        "wall_median_s": 0.0035056229680776596
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 4499215,
+     "write_s": 1.1643228870816529,
+     "write_runs_s": [
+      1.1099578309804201,
+      1.2805346311070025,
+      1.1643228870816529
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.021859610000007024,
+        "clock": "cpu",
+        "cpu_median_s": 0.021859610000007024,
+        "wall_median_s": 0.021999197080731392
+       },
+       "window": {
+        "median_s": 0.03031981999998834,
+        "clock": "cpu",
+        "cpu_median_s": 0.03031981999998834,
+        "wall_median_s": 0.030501787085086107
+       },
+       "column": {
+        "median_s": 0.0044087400000023536,
+        "clock": "cpu",
+        "cpu_median_s": 0.0044087400000023536,
+        "wall_median_s": 0.004422998055815697
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0233208779245615,
+        "clock": "wall",
+        "cpu_median_s": 0.02313086000000908,
+        "wall_median_s": 0.0233208779245615
+       },
+       "window": {
+        "median_s": 0.02876458130776882,
+        "clock": "wall",
+        "cpu_median_s": 0.02849781999998413,
+        "wall_median_s": 0.02876458130776882
+       },
+       "column": {
+        "median_s": 0.004864795133471489,
+        "clock": "wall",
+        "cpu_median_s": 0.004824749999983169,
+        "wall_median_s": 0.004864795133471489
+       }
+      }
+     }
+    }
+   }
+  },
+  "t11_lake_book20": {
+   "id": "t11_lake_book20",
+   "type": "book snapshots top-20",
+   "path": "tparquet-samples/cryptolake/book_BINANCE_DOGE-USDT_2024-09-24.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.114175571128726,
+   "rows": 140676,
+   "columns": 83,
+   "arrow_bytes": 94868419,
+   "schema": {
+    "timestamp": "int64",
+    "receipt_timestamp": "int64",
+    "sequence_number": "int64",
+    "bid_0_price": "double",
+    "bid_0_size": "double",
+    "bid_1_price": "double",
+    "bid_1_size": "double",
+    "bid_2_price": "double",
+    "bid_2_size": "double",
+    "bid_3_price": "double",
+    "bid_3_size": "double",
+    "bid_4_price": "double",
+    "bid_4_size": "double",
+    "bid_5_price": "double",
+    "bid_5_size": "double",
+    "bid_6_price": "double",
+    "bid_6_size": "double",
+    "bid_7_price": "double",
+    "bid_7_size": "double",
+    "bid_8_price": "double",
+    "bid_8_size": "double",
+    "bid_9_price": "double",
+    "bid_9_size": "double",
+    "bid_10_price": "double",
+    "bid_10_size": "double",
+    "bid_11_price": "double",
+    "bid_11_size": "double",
+    "bid_12_price": "double",
+    "bid_12_size": "double",
+    "bid_13_price": "double",
+    "bid_13_size": "double",
+    "bid_14_price": "double",
+    "bid_14_size": "double",
+    "bid_15_price": "double",
+    "bid_15_size": "double",
+    "bid_16_price": "double",
+    "bid_16_size": "double",
+    "bid_17_price": "double",
+    "bid_17_size": "double",
+    "bid_18_price": "double",
+    "bid_18_size": "double",
+    "bid_19_price": "double",
+    "bid_19_size": "double",
+    "ask_0_price": "double",
+    "ask_0_size": "double",
+    "ask_1_price": "double",
+    "ask_1_size": "double",
+    "ask_2_price": "double",
+    "ask_2_size": "double",
+    "ask_3_price": "double",
+    "ask_3_size": "double",
+    "ask_4_price": "double",
+    "ask_4_size": "double",
+    "ask_5_price": "double",
+    "ask_5_size": "double",
+    "ask_6_price": "double",
+    "ask_6_size": "double",
+    "ask_7_price": "double",
+    "ask_7_size": "double",
+    "ask_8_price": "double",
+    "ask_8_size": "double",
+    "ask_9_price": "double",
+    "ask_9_size": "double",
+    "ask_10_price": "double",
+    "ask_10_size": "double",
+    "ask_11_price": "double",
+    "ask_11_size": "double",
+    "ask_12_price": "double",
+    "ask_12_size": "double",
+    "ask_13_price": "double",
+    "ask_13_size": "double",
+    "ask_14_price": "double",
+    "ask_14_size": "double",
+    "ask_15_price": "double",
+    "ask_15_size": "double",
+    "ask_16_price": "double",
+    "ask_16_size": "double",
+    "ask_17_price": "double",
+    "ask_17_size": "double",
+    "ask_18_price": "double",
+    "ask_18_size": "double",
+    "ask_19_price": "double",
+    "ask_19_size": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 140676,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "bid_0_price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1727178653973999872,
+    "hi": 1727179412273999872,
+    "rows": 1408
+   },
+   "book": {
+    "depth_full": 20
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 20707983,
+     "write_s": 0.36151266703382134,
+     "write_runs_s": [
+      0.36151266703382134,
+      0.43727155216038227,
+      0.34604800399392843
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.08884691000000089,
+        "clock": "cpu",
+        "cpu_median_s": 0.08884691000000089,
+        "wall_median_s": 0.08979862602427602
+       },
+       "window": {
+        "median_s": 0.08347993000000997,
+        "clock": "cpu",
+        "cpu_median_s": 0.08347993000000997,
+        "wall_median_s": 0.08449477469548583
+       },
+       "column": {
+        "median_s": 0.002044259999991027,
+        "clock": "cpu",
+        "cpu_median_s": 0.002044259999991027,
+        "wall_median_s": 0.002029640134423971
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.03377728769555688,
+        "clock": "wall",
+        "cpu_median_s": 0.09305177000001663,
+        "wall_median_s": 0.03377728769555688
+       },
+       "window": {
+        "median_s": 0.03472639201208949,
+        "clock": "wall",
+        "cpu_median_s": 0.09612554000000273,
+        "wall_median_s": 0.03472639201208949
+       },
+       "column": {
+        "median_s": 0.0019374098628759384,
+        "clock": "wall",
+        "cpu_median_s": 0.0020085499999993317,
+        "wall_median_s": 0.0019374098628759384
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 20140785,
+     "write_s": 0.3659239807166159,
+     "write_runs_s": [
+      0.36394125409424305,
+      0.3725002040155232,
+      0.3659239807166159
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.09781439100001421,
+        "clock": "cpu",
+        "cpu_median_s": 0.09781439100001421,
+        "wall_median_s": 0.09828502591699362
+       },
+       "window": {
+        "median_s": 0.04759094000002051,
+        "clock": "cpu",
+        "cpu_median_s": 0.04759094000002051,
+        "wall_median_s": 0.04809245700016618
+       },
+       "column": {
+        "median_s": 0.003044119999998429,
+        "clock": "cpu",
+        "cpu_median_s": 0.003044119999998429,
+        "wall_median_s": 0.0029969559982419014
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.035231230314821005,
+        "clock": "wall",
+        "cpu_median_s": 0.11563319999999067,
+        "wall_median_s": 0.035231230314821005
+       },
+       "window": {
+        "median_s": 0.019533998798578978,
+        "clock": "wall",
+        "cpu_median_s": 0.05080090999999243,
+        "wall_median_s": 0.019533998798578978
+       },
+       "column": {
+        "median_s": 0.0023265560157597065,
+        "clock": "wall",
+        "cpu_median_s": 0.003285089999991442,
+        "wall_median_s": 0.0023265560157597065
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 5678048,
+     "write_s": 2.7418197081424296,
+     "write_runs_s": [
+      2.8771263933740556,
+      2.7418197081424296,
+      2.274292796384543
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.07873548000000596,
+        "clock": "cpu",
+        "cpu_median_s": 0.07873548000000596,
+        "wall_median_s": 0.07926384499296546
+       },
+       "window": {
+        "median_s": 0.0762470400000268,
+        "clock": "cpu",
+        "cpu_median_s": 0.0762470400000268,
+        "wall_median_s": 0.07674215594306588
+       },
+       "column": {
+        "median_s": 0.001371839999990243,
+        "clock": "cpu",
+        "cpu_median_s": 0.001371839999990243,
+        "wall_median_s": 0.0013723107986152172
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.08033962128683925,
+        "clock": "wall",
+        "cpu_median_s": 0.07962101000001098,
+        "wall_median_s": 0.08033962128683925
+       },
+       "window": {
+        "median_s": 0.08085019886493683,
+        "clock": "wall",
+        "cpu_median_s": 0.08011280999997439,
+        "wall_median_s": 0.08085019886493683
+       },
+       "column": {
+        "median_s": 0.0017086262814700603,
+        "clock": "wall",
+        "cpu_median_s": 0.0016382999999962067,
+        "wall_median_s": 0.0017086262814700603
+       }
+      }
+     }
+    }
+   }
+  },
+  "t12_lake_book_updates": {
+   "id": "t12_lake_book_updates",
+   "type": "order-book updates L2",
+   "path": "tparquet-samples/cryptolake/book_delta_v2_BINANCE_AVAX-USDT_2024-04-01.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.10670983977615833,
+   "rows": 3943331,
+   "columns": 6,
+   "arrow_bytes": 160690742,
+   "schema": {
+    "timestamp": "int64",
+    "receipt_timestamp": "int64",
+    "sequence_number": "int64",
+    "side_is_bid": "bool",
+    "price": "double",
+    "size": "double"
+   },
+   "aura_api": "aura.write_book(path, table)",
+   "aura_info": {
+    "rows": 3943331,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1711973887608999936,
+    "hi": 1711975242898999808,
+    "rows": 39460
+   },
+   "book": {
+    "depth_full": 64
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 43660451,
+     "write_s": 0.6964777181856334,
+     "write_runs_s": [
+      0.6639557392336428,
+      0.6964777181856334,
+      0.8163777249865234
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.1573355499999991,
+        "clock": "cpu",
+        "cpu_median_s": 0.1573355499999991,
+        "wall_median_s": 0.15457230899482965
+       },
+       "window": {
+        "median_s": 0.044847790000005716,
+        "clock": "cpu",
+        "cpu_median_s": 0.044847790000005716,
+        "wall_median_s": 0.04524028301239014
+       },
+       "column": {
+        "median_s": 0.012847510000000284,
+        "clock": "cpu",
+        "cpu_median_s": 0.012847510000000284,
+        "wall_median_s": 0.01210581511259079
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.05659429728984833,
+        "clock": "wall",
+        "cpu_median_s": 0.15728688999999463,
+        "wall_median_s": 0.05659429728984833
+       },
+       "window": {
+        "median_s": 0.024564987048506737,
+        "clock": "wall",
+        "cpu_median_s": 0.0535303800000122,
+        "wall_median_s": 0.024564987048506737
+       },
+       "column": {
+        "median_s": 0.009994002990424633,
+        "clock": "wall",
+        "cpu_median_s": 0.018755760000004784,
+        "wall_median_s": 0.009994002990424633
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 50119966,
+     "write_s": 0.8132612071931362,
+     "write_runs_s": [
+      0.7907840278930962,
+      0.8301309598609805,
+      0.8132612071931362
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.1903818899999976,
+        "clock": "cpu",
+        "cpu_median_s": 0.1903818899999976,
+        "wall_median_s": 0.18574786698445678
+       },
+       "window": {
+        "median_s": 0.008692849999988539,
+        "clock": "cpu",
+        "cpu_median_s": 0.008692849999988539,
+        "wall_median_s": 0.008760323747992516
+       },
+       "column": {
+        "median_s": 0.04851558100000375,
+        "clock": "cpu",
+        "cpu_median_s": 0.04851558100000375,
+        "wall_median_s": 0.04428031900897622
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.054338173009455204,
+        "clock": "wall",
+        "cpu_median_s": 0.18137522000000672,
+        "wall_median_s": 0.054338173009455204
+       },
+       "window": {
+        "median_s": 0.006156603805720806,
+        "clock": "wall",
+        "cpu_median_s": 0.010067499999991014,
+        "wall_median_s": 0.006156603805720806
+       },
+       "column": {
+        "median_s": 0.025172105059027672,
+        "clock": "wall",
+        "cpu_median_s": 0.05253604000000678,
+        "wall_median_s": 0.025172105059027672
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 14779626,
+     "write_s": 4.744063321035355,
+     "write_runs_s": [
+      4.267766393255442,
+      4.744063321035355,
+      5.206581331789494
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.15446906999997623,
+        "clock": "cpu",
+        "cpu_median_s": 0.15446906999997623,
+        "wall_median_s": 0.15558342263102531
+       },
+       "window": {
+        "median_s": 0.18994972999999504,
+        "clock": "cpu",
+        "cpu_median_s": 0.18994972999999504,
+        "wall_median_s": 0.19118721969425678
+       },
+       "column": {
+        "median_s": 0.024258689999982153,
+        "clock": "cpu",
+        "cpu_median_s": 0.024258689999982153,
+        "wall_median_s": 0.024410144425928593
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.14742673933506012,
+        "clock": "wall",
+        "cpu_median_s": 0.14608716999998705,
+        "wall_median_s": 0.14742673933506012
+       },
+       "window": {
+        "median_s": 0.1871468983590603,
+        "clock": "wall",
+        "cpu_median_s": 0.18499678999998537,
+        "wall_median_s": 0.1871468983590603
+       },
+       "column": {
+        "median_s": 0.02545682108029723,
+        "clock": "wall",
+        "cpu_median_s": 0.025271750000001703,
+        "wall_median_s": 0.02545682108029723
+       }
+      }
+     }
+    }
+   }
+  },
+  "t13_nyse_trades": {
+   "id": "t13_nyse_trades",
+   "type": "trades (equities)",
+   "path": "tparquet-samples/nyse/EQY_US_TAQ_NYSE_1_TRADES_20260701.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.7788251549936831,
+   "rows": 748242,
+   "columns": 11,
+   "arrow_bytes": 56735553,
+   "schema": {
+    "seq": "int64",
+    "time": "timestamp[ns, tz=America/New_York]",
+    "symbol": "string",
+    "symbol_seq": "int64",
+    "trade_id": "int64",
+    "price": "double",
+    "volume": "int64",
+    "cond1": "string",
+    "cond2": "string",
+    "cond3": "string",
+    "cond4": "string"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 748242,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "price",
+   "window": {
+    "column": "time",
+    "lo": 1782927475779927543,
+    "hi": 1782927904652742291,
+    "rows": 7484
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "symbol_seq",
+     "trade_id",
+     "cond1",
+     "cond2",
+     "cond3",
+     "cond4"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 15491772,
+     "write_s": 0.24566611414775252,
+     "write_runs_s": [
+      0.21733834128826857,
+      0.24566611414775252,
+      0.2657148824073374
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.09881380000001627,
+        "clock": "cpu",
+        "cpu_median_s": 0.09881380000001627,
+        "wall_median_s": 0.09950253879651427
+       },
+       "window": {
+        "median_s": 0.10487294099999644,
+        "clock": "cpu",
+        "cpu_median_s": 0.10487294099999644,
+        "wall_median_s": 0.10555372340604663
+       },
+       "column": {
+        "median_s": 0.00415387999998984,
+        "clock": "cpu",
+        "cpu_median_s": 0.00415387999998984,
+        "wall_median_s": 0.004131305031478405
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.043555538170039654,
+        "clock": "wall",
+        "cpu_median_s": 0.12653212000000735,
+        "wall_median_s": 0.043555538170039654
+       },
+       "window": {
+        "median_s": 0.043434565886855125,
+        "clock": "wall",
+        "cpu_median_s": 0.1333590099999924,
+        "wall_median_s": 0.043434565886855125
+       },
+       "column": {
+        "median_s": 0.00477645406499505,
+        "clock": "wall",
+        "cpu_median_s": 0.005019690000011678,
+        "wall_median_s": 0.00477645406499505
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 14569193,
+     "write_s": 0.49242105800658464,
+     "write_runs_s": [
+      0.49242105800658464,
+      0.5445584012195468,
+      0.43944515101611614
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.12435057000001848,
+        "clock": "cpu",
+        "cpu_median_s": 0.12435057000001848,
+        "wall_median_s": 0.12665201211348176
+       },
+       "window": {
+        "median_s": 0.012539419999995971,
+        "clock": "cpu",
+        "cpu_median_s": 0.012539419999995971,
+        "wall_median_s": 0.012633716221898794
+       },
+       "column": {
+        "median_s": 0.009850910000011481,
+        "clock": "cpu",
+        "cpu_median_s": 0.009850910000011481,
+        "wall_median_s": 0.009011369664222002
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.037609775085002184,
+        "clock": "wall",
+        "cpu_median_s": 0.13502024999999662,
+        "wall_median_s": 0.037609775085002184
+       },
+       "window": {
+        "median_s": 0.005937312263995409,
+        "clock": "wall",
+        "cpu_median_s": 0.0137860400000136,
+        "wall_median_s": 0.005937312263995409
+       },
+       "column": {
+        "median_s": 0.005224442109465599,
+        "clock": "wall",
+        "cpu_median_s": 0.012699389999994537,
+        "wall_median_s": 0.005224442109465599
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 35915744,
+     "write_s": 0.2428151867352426,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.008254899999997178,
+        "clock": "cpu",
+        "cpu_median_s": 0.008254899999997178,
+        "wall_median_s": 0.008296869695186615
+       },
+       "window": {
+        "median_s": 0.0070577600000021334,
+        "clock": "cpu",
+        "cpu_median_s": 0.0070577600000021334,
+        "wall_median_s": 0.007088726852089167
+       },
+       "column": {
+        "median_s": 0.009846850000002405,
+        "clock": "cpu",
+        "cpu_median_s": 0.009846850000002405,
+        "wall_median_s": 0.009895293973386288
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.008106816094368696,
+        "clock": "wall",
+        "cpu_median_s": 0.008074179999994158,
+        "wall_median_s": 0.008106816094368696
+       },
+       "window": {
+        "median_s": 0.006808022037148476,
+        "clock": "wall",
+        "cpu_median_s": 0.006780779999999709,
+        "wall_median_s": 0.006808022037148476
+       },
+       "column": {
+        "median_s": 0.011363656725734472,
+        "clock": "wall",
+        "cpu_median_s": 0.011313000000001239,
+        "wall_median_s": 0.011363656725734472
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 7076402,
+     "write_s": 0.2428151867352426,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.03791669000000297,
+        "clock": "cpu",
+        "cpu_median_s": 0.03791669000000297,
+        "wall_median_s": 0.03814931400120258
+       },
+       "window": {
+        "median_s": 0.04144969000000032,
+        "clock": "cpu",
+        "cpu_median_s": 0.04144969000000032,
+        "wall_median_s": 0.0416781110689044
+       },
+       "column": {
+        "median_s": 0.04109071999999969,
+        "clock": "cpu",
+        "cpu_median_s": 0.04109071999999969,
+        "wall_median_s": 0.04136890498921275
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.04028916684910655,
+        "clock": "wall",
+        "cpu_median_s": 0.04000346999998783,
+        "wall_median_s": 0.04028916684910655
+       },
+       "window": {
+        "median_s": 0.03700815699994564,
+        "clock": "wall",
+        "cpu_median_s": 0.03656565999999728,
+        "wall_median_s": 0.03700815699994564
+       },
+       "column": {
+        "median_s": 0.04513814300298691,
+        "clock": "wall",
+        "cpu_median_s": 0.04488311999998018,
+        "wall_median_s": 0.04513814300298691
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 4778052,
+     "write_s": 1.341685086954385,
+     "write_runs_s": [
+      1.3688417980447412,
+      1.341685086954385,
+      1.325324579142034
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.05506796000000236,
+        "clock": "cpu",
+        "cpu_median_s": 0.05506796000000236,
+        "wall_median_s": 0.05542423902079463
+       },
+       "window": {
+        "median_s": 0.06608573999999834,
+        "clock": "cpu",
+        "cpu_median_s": 0.06608573999999834,
+        "wall_median_s": 0.06651736842468381
+       },
+       "column": {
+        "median_s": 0.00613815000000173,
+        "clock": "cpu",
+        "cpu_median_s": 0.00613815000000173,
+        "wall_median_s": 0.006160831078886986
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0605178102850914,
+        "clock": "wall",
+        "cpu_median_s": 0.060020309999998744,
+        "wall_median_s": 0.0605178102850914
+       },
+       "window": {
+        "median_s": 0.06442132126539946,
+        "clock": "wall",
+        "cpu_median_s": 0.06398856999999936,
+        "wall_median_s": 0.06442132126539946
+       },
+       "column": {
+        "median_s": 0.0064837271347641945,
+        "clock": "wall",
+        "cpu_median_s": 0.0064571499999992454,
+        "wall_median_s": 0.0064837271347641945
+       }
+      }
+     }
+    }
+   }
+  },
+  "t14_nyse_bbo": {
+   "id": "t14_nyse_bbo",
+   "type": "quotes (equities)",
+   "path": "tparquet-samples/nyse/EQY_US_TAQ_NYSE_1_BBO_20260701.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 3.042000831104815,
+   "rows": 4908146,
+   "columns": 10,
+   "arrow_bytes": 363166221,
+   "schema": {
+    "seq": "int64",
+    "time": "timestamp[ns, tz=America/New_York]",
+    "symbol": "string",
+    "symbol_seq": "int64",
+    "ask_price": "double",
+    "ask_volume": "int64",
+    "bid_price": "double",
+    "bid_volume": "int64",
+    "quote_condition": "string",
+    "last_text_column": "string"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 4908146,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "ask_price",
+   "window": {
+    "column": "time",
+    "lo": 1782923227207069809,
+    "hi": 1782923532395720516,
+    "rows": 49082
+   },
+   "dbn_note": {
+    "dbn_kind": "mbp1",
+    "dropped_columns": [
+     "symbol_seq",
+     "quote_condition",
+     "last_text_column"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 97887152,
+     "write_s": 1.713849627878517,
+     "write_runs_s": [
+      2.083861676044762,
+      1.713849627878517,
+      1.5614733812399209
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.5433528009999975,
+        "clock": "cpu",
+        "cpu_median_s": 0.5433528009999975,
+        "wall_median_s": 0.528382406104356
+       },
+       "window": {
+        "median_s": 0.12723604000001387,
+        "clock": "cpu",
+        "cpu_median_s": 0.12723604000001387,
+        "wall_median_s": 0.12837594794109464
+       },
+       "column": {
+        "median_s": 0.025021360000010873,
+        "clock": "cpu",
+        "cpu_median_s": 0.025021360000010873,
+        "wall_median_s": 0.022730574011802673
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.20862089795991778,
+        "clock": "wall",
+        "cpu_median_s": 0.6934681799999964,
+        "wall_median_s": 0.20862089795991778
+       },
+       "window": {
+        "median_s": 0.05320005910471082,
+        "clock": "wall",
+        "cpu_median_s": 0.14300763999997912,
+        "wall_median_s": 0.05320005910471082
+       },
+       "column": {
+        "median_s": 0.017973820213228464,
+        "clock": "wall",
+        "cpu_median_s": 0.02872376999999915,
+        "wall_median_s": 0.017973820213228464
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 107356013,
+     "write_s": 5.478941676672548,
+     "write_runs_s": [
+      5.478941676672548
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.6426531399999931,
+        "clock": "cpu",
+        "cpu_median_s": 0.6426531399999931,
+        "wall_median_s": 0.6213315427303314
+       },
+       "window": {
+        "median_s": 0.013095590000006041,
+        "clock": "cpu",
+        "cpu_median_s": 0.013095590000006041,
+        "wall_median_s": 0.013177345041185617
+       },
+       "column": {
+        "median_s": 0.07021654000001831,
+        "clock": "cpu",
+        "cpu_median_s": 0.07021654000001831,
+        "wall_median_s": 0.06410590885207057
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.21120764780789614,
+        "clock": "wall",
+        "cpu_median_s": 0.7749596900000029,
+        "wall_median_s": 0.21120764780789614
+       },
+       "window": {
+        "median_s": 0.007750851102173328,
+        "clock": "wall",
+        "cpu_median_s": 0.013283379999990075,
+        "wall_median_s": 0.007750851102173328
+       },
+       "column": {
+        "median_s": 0.022390638943761587,
+        "clock": "wall",
+        "cpu_median_s": 0.07523038000002202,
+        "wall_median_s": 0.022390638943761587
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 392651808,
+     "write_s": 3.0828768112696707,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0916468800000132,
+        "clock": "cpu",
+        "cpu_median_s": 0.0916468800000132,
+        "wall_median_s": 0.09246185887604952
+       },
+       "window": {
+        "median_s": 0.06233376000000135,
+        "clock": "cpu",
+        "cpu_median_s": 0.06233376000000135,
+        "wall_median_s": 0.06264030700549483
+       },
+       "column": {
+        "median_s": 0.11525585100000058,
+        "clock": "cpu",
+        "cpu_median_s": 0.11525585100000058,
+        "wall_median_s": 0.11600587610155344
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.09196692192927003,
+        "clock": "wall",
+        "cpu_median_s": 0.09124416000000224,
+        "wall_median_s": 0.09196692192927003
+       },
+       "window": {
+        "median_s": 0.06474057398736477,
+        "clock": "wall",
+        "cpu_median_s": 0.06437593999999791,
+        "wall_median_s": 0.06474057398736477
+       },
+       "column": {
+        "median_s": 0.11294532800093293,
+        "clock": "wall",
+        "cpu_median_s": 0.11225823999998852,
+        "wall_median_s": 0.11294532800093293
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 58759014,
+     "write_s": 3.0828768112696707,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.44786587100000474,
+        "clock": "cpu",
+        "cpu_median_s": 0.44786587100000474,
+        "wall_median_s": 0.451181273907423
+       },
+       "window": {
+        "median_s": 0.3677382999999992,
+        "clock": "cpu",
+        "cpu_median_s": 0.3677382999999992,
+        "wall_median_s": 0.36951835826039314
+       },
+       "column": {
+        "median_s": 0.48756905999999844,
+        "clock": "cpu",
+        "cpu_median_s": 0.48756905999999844,
+        "wall_median_s": 0.49081228021532297
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.4650355586782098,
+        "clock": "wall",
+        "cpu_median_s": 0.46152354000000173,
+        "wall_median_s": 0.4650355586782098
+       },
+       "window": {
+        "median_s": 0.39461051812395453,
+        "clock": "wall",
+        "cpu_median_s": 0.3919591399999973,
+        "wall_median_s": 0.39461051812395453
+       },
+       "column": {
+        "median_s": 0.4762216522358358,
+        "clock": "wall",
+        "cpu_median_s": 0.4725856500000134,
+        "wall_median_s": 0.4762216522358358
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 41431138,
+     "write_s": 11.076275228057057,
+     "write_runs_s": [
+      11.076275228057057
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.30626292999999905,
+        "clock": "cpu",
+        "cpu_median_s": 0.30626292999999905,
+        "wall_median_s": 0.3080617072992027
+       },
+       "window": {
+        "median_s": 0.36091400999999834,
+        "clock": "cpu",
+        "cpu_median_s": 0.36091400999999834,
+        "wall_median_s": 0.3629355300217867
+       },
+       "column": {
+        "median_s": 0.03244640999999859,
+        "clock": "cpu",
+        "cpu_median_s": 0.03244640999999859,
+        "wall_median_s": 0.03267830703407526
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.3005098421126604,
+        "clock": "wall",
+        "cpu_median_s": 0.2985227399999957,
+        "wall_median_s": 0.3005098421126604
+       },
+       "window": {
+        "median_s": 0.38513422198593616,
+        "clock": "wall",
+        "cpu_median_s": 0.38263064000000213,
+        "wall_median_s": 0.38513422198593616
+       },
+       "column": {
+        "median_s": 0.033291407860815525,
+        "clock": "wall",
+        "cpu_median_s": 0.033040570000004266,
+        "wall_median_s": 0.033291407860815525
+       }
+      }
+     }
+    }
+   }
+  },
+  "t15_aperiodic_ohlcv": {
+   "id": "t15_aperiodic_ohlcv",
+   "type": "bars",
+   "path": "tparquet-samples/aperiodic/metrics_ohlcv_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.0012866649776697159,
+   "rows": 8928,
+   "columns": 7,
+   "arrow_bytes": 436356,
+   "schema": {
+    "time": "timestamp[us]",
+    "open": "double",
+    "high": "double",
+    "low": "double",
+    "close": "double",
+    "volume": "float",
+    "volume_notional": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "open",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 388553,
+     "write_s": 0.005578260403126478,
+     "write_runs_s": [
+      0.006553099025040865,
+      0.0055771986953914165,
+      0.005578260403126478
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0018513500000096883,
+        "clock": "cpu",
+        "cpu_median_s": 0.0018513500000096883,
+        "wall_median_s": 0.0018041376024484634
+       },
+       "window": {
+        "median_s": 0.001964130000004616,
+        "clock": "cpu",
+        "cpu_median_s": 0.001964130000004616,
+        "wall_median_s": 0.0019121491350233555
+       },
+       "column": {
+        "median_s": 0.000889430000000857,
+        "clock": "cpu",
+        "cpu_median_s": 0.000889430000000857,
+        "wall_median_s": 0.0008347728289663792
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0013915221206843853,
+        "clock": "wall",
+        "cpu_median_s": 0.0021310900000059974,
+        "wall_median_s": 0.0013915221206843853
+       },
+       "window": {
+        "median_s": 0.002011640928685665,
+        "clock": "wall",
+        "cpu_median_s": 0.0024886100000003353,
+        "wall_median_s": 0.002011640928685665
+       },
+       "column": {
+        "median_s": 0.00106731615960598,
+        "clock": "wall",
+        "cpu_median_s": 0.00117496000001438,
+        "wall_median_s": 0.00106731615960598
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 206515,
+     "write_s": 0.004071329720318317,
+     "write_runs_s": [
+      0.0038760858587920666,
+      0.004071329720318317,
+      0.004176330752670765
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0015471199999979035,
+        "clock": "cpu",
+        "cpu_median_s": 0.0015471199999979035,
+        "wall_median_s": 0.0015277429483830929
+       },
+       "window": {
+        "median_s": 0.0018278199999883782,
+        "clock": "cpu",
+        "cpu_median_s": 0.0018278199999883782,
+        "wall_median_s": 0.0017780070193111897
+       },
+       "column": {
+        "median_s": 0.0008141100000216284,
+        "clock": "cpu",
+        "cpu_median_s": 0.0008141100000216284,
+        "wall_median_s": 0.000766401644796133
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0008800141513347626,
+        "clock": "wall",
+        "cpu_median_s": 0.0014306399999952646,
+        "wall_median_s": 0.0008800141513347626
+       },
+       "window": {
+        "median_s": 0.001703876070678234,
+        "clock": "wall",
+        "cpu_median_s": 0.002224869999992052,
+        "wall_median_s": 0.001703876070678234
+       },
+       "column": {
+        "median_s": 0.0009607439860701561,
+        "clock": "wall",
+        "cpu_median_s": 0.0010068699999976616,
+        "wall_median_s": 0.0009607439860701561
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 107697,
+     "write_s": 0.0478452374227345,
+     "write_runs_s": [
+      0.048609642777591944,
+      0.04546985076740384,
+      0.0478452374227345
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0010605800000007548,
+        "clock": "cpu",
+        "cpu_median_s": 0.0010605800000007548,
+        "wall_median_s": 0.0010535460896790028
+       },
+       "window": {
+        "median_s": 0.001424320000012358,
+        "clock": "cpu",
+        "cpu_median_s": 0.001424320000012358,
+        "wall_median_s": 0.0014029019512236118
+       },
+       "column": {
+        "median_s": 0.00031973000000107277,
+        "clock": "cpu",
+        "cpu_median_s": 0.00031973000000107277,
+        "wall_median_s": 0.00031136488541960716
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0008045625872910023,
+        "clock": "wall",
+        "cpu_median_s": 0.0008101899999815032,
+        "wall_median_s": 0.0008045625872910023
+       },
+       "window": {
+        "median_s": 0.0015003439038991928,
+        "clock": "wall",
+        "cpu_median_s": 0.0015003299999989395,
+        "wall_median_s": 0.0015003439038991928
+       },
+       "column": {
+        "median_s": 0.00044983671978116035,
+        "clock": "wall",
+        "cpu_median_s": 0.0004620599999896058,
+        "wall_median_s": 0.00044983671978116035
+       }
+      }
+     }
+    }
+   }
+  },
+  "t16_aperiodic_flow": {
+   "id": "t16_aperiodic_flow",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_flow_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.0031436607241630554,
+   "rows": 8928,
+   "columns": 37,
+   "arrow_bytes": 1398348,
+   "schema": {
+    "time": "timestamp[us]",
+    "taker_buy_volume": "float",
+    "taker_sell_volume": "float",
+    "taker_buy_count": "int32",
+    "taker_sell_count": "int32",
+    "volume_delta": "float",
+    "volume_delta_notional": "float",
+    "flow_entropy": "float",
+    "flow_toxicity_score": "float",
+    "taker_buy_sell_ratio": "float",
+    "taker_buy_sell_count_ratio": "float",
+    "taker_buy_sell_percentage": "float",
+    "taker_buy_sell_count_percentage": "float",
+    "taker_buy_small_order_volume": "float",
+    "taker_buy_small_order_count": "int32",
+    "taker_buy_medium_order_volume": "float",
+    "taker_buy_medium_order_count": "int32",
+    "taker_buy_large_order_volume": "float",
+    "taker_buy_large_order_count": "int32",
+    "taker_sell_small_order_volume": "float",
+    "taker_sell_small_order_count": "int32",
+    "taker_sell_medium_order_volume": "float",
+    "taker_sell_medium_order_count": "int32",
+    "taker_sell_large_order_volume": "float",
+    "taker_sell_large_order_count": "int32",
+    "taker_buy_small_order_percentage": "float",
+    "taker_buy_medium_order_percentage": "float",
+    "taker_buy_large_order_percentage": "float",
+    "taker_sell_small_order_percentage": "float",
+    "taker_sell_medium_order_percentage": "float",
+    "taker_sell_large_order_percentage": "float",
+    "taker_buy_small_order_count_percentage": "float",
+    "taker_buy_medium_order_count_percentage": "float",
+    "taker_buy_large_order_count_percentage": "float",
+    "taker_sell_small_order_count_percentage": "float",
+    "taker_sell_medium_order_count_percentage": "float",
+    "taker_sell_large_order_count_percentage": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "taker_buy_count",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 1489259,
+     "write_s": 0.028301783837378025,
+     "write_runs_s": [
+      0.06935618864372373,
+      0.028301783837378025,
+      0.01837347913533449
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0030083499999875585,
+        "clock": "cpu",
+        "cpu_median_s": 0.0030083499999875585,
+        "wall_median_s": 0.0029873158782720566
+       },
+       "window": {
+        "median_s": 0.00324863000000164,
+        "clock": "cpu",
+        "cpu_median_s": 0.00324863000000164,
+        "wall_median_s": 0.003238820005208254
+       },
+       "column": {
+        "median_s": 0.0011264999999980319,
+        "clock": "cpu",
+        "cpu_median_s": 0.0011264999999980319,
+        "wall_median_s": 0.0010789860971271992
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.002061443403363228,
+        "clock": "wall",
+        "cpu_median_s": 0.0033720700000117176,
+        "wall_median_s": 0.002061443403363228
+       },
+       "window": {
+        "median_s": 0.002500029280781746,
+        "clock": "wall",
+        "cpu_median_s": 0.0034172999999952935,
+        "wall_median_s": 0.002500029280781746
+       },
+       "column": {
+        "median_s": 0.0010815770365297794,
+        "clock": "wall",
+        "cpu_median_s": 0.001135239999996429,
+        "wall_median_s": 0.0010815770365297794
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 888801,
+     "write_s": 0.009082567878067493,
+     "write_runs_s": [
+      0.009082567878067493,
+      0.007444655057042837,
+      0.009291491005569696
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0029589499999929103,
+        "clock": "cpu",
+        "cpu_median_s": 0.0029589499999929103,
+        "wall_median_s": 0.00293145515024662
+       },
+       "window": {
+        "median_s": 0.0036898799999960374,
+        "clock": "cpu",
+        "cpu_median_s": 0.0036898799999960374,
+        "wall_median_s": 0.003656017128378153
+       },
+       "column": {
+        "median_s": 0.0011871000000098775,
+        "clock": "cpu",
+        "cpu_median_s": 0.0011871000000098775,
+        "wall_median_s": 0.001132996752858162
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0020198309794068336,
+        "clock": "wall",
+        "cpu_median_s": 0.0034563499999933356,
+        "wall_median_s": 0.0020198309794068336
+       },
+       "window": {
+        "median_s": 0.0023326659575104713,
+        "clock": "wall",
+        "cpu_median_s": 0.0034208200000023226,
+        "wall_median_s": 0.0023326659575104713
+       },
+       "column": {
+        "median_s": 0.0011488781310617924,
+        "clock": "wall",
+        "cpu_median_s": 0.001165730000025178,
+        "wall_median_s": 0.0011488781310617924
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 732606,
+     "write_s": 0.2140200501307845,
+     "write_runs_s": [
+      0.1566572468727827,
+      0.22656654613092542,
+      0.2140200501307845
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0029266600000141807,
+        "clock": "cpu",
+        "cpu_median_s": 0.0029266600000141807,
+        "wall_median_s": 0.002942345105111599
+       },
+       "window": {
+        "median_s": 0.0032738600000072893,
+        "clock": "cpu",
+        "cpu_median_s": 0.0032738600000072893,
+        "wall_median_s": 0.0032922811806201935
+       },
+       "column": {
+        "median_s": 0.00046008000001052096,
+        "clock": "cpu",
+        "cpu_median_s": 0.00046008000001052096,
+        "wall_median_s": 0.00045514805242419243
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0031438092701137066,
+        "clock": "wall",
+        "cpu_median_s": 0.003135340000000042,
+        "wall_median_s": 0.0031438092701137066
+       },
+       "window": {
+        "median_s": 0.0037316977977752686,
+        "clock": "wall",
+        "cpu_median_s": 0.0037189000000239503,
+        "wall_median_s": 0.0037316977977752686
+       },
+       "column": {
+        "median_s": 0.0006561498157680035,
+        "clock": "wall",
+        "cpu_median_s": 0.0006637399999931404,
+        "wall_median_s": 0.0006561498157680035
+       }
+      }
+     }
+    }
+   }
+  },
+  "t17_aperiodic_l2_liquidity": {
+   "id": "t17_aperiodic_l2_liquidity",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_l2_liquidity_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.001600782386958599,
+   "rows": 8928,
+   "columns": 17,
+   "arrow_bytes": 947484,
+   "schema": {
+    "time": "timestamp[us]",
+    "ask_agg_5": "double",
+    "bid_agg_5": "double",
+    "ask_agg_5_avg": "float",
+    "bid_agg_5_avg": "float",
+    "ask_agg_10": "double",
+    "bid_agg_10": "double",
+    "ask_agg_10_avg": "float",
+    "bid_agg_10_avg": "float",
+    "ask_agg_20": "double",
+    "bid_agg_20": "double",
+    "ask_agg_20_avg": "float",
+    "bid_agg_20_avg": "float",
+    "ask_agg_25": "double",
+    "bid_agg_25": "double",
+    "ask_agg_25_avg": "float",
+    "bid_agg_25_avg": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "ask_agg_5",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 1117412,
+     "write_s": 0.01276274025440216,
+     "write_runs_s": [
+      0.015138505958020687,
+      0.008892924059182405,
+      0.01276274025440216
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0031824499999970612,
+        "clock": "cpu",
+        "cpu_median_s": 0.0031824499999970612,
+        "wall_median_s": 0.0031290282495319843
+       },
+       "window": {
+        "median_s": 0.0028128100000230916,
+        "clock": "cpu",
+        "cpu_median_s": 0.0028128100000230916,
+        "wall_median_s": 0.002795172855257988
+       },
+       "column": {
+        "median_s": 0.0010321800000099302,
+        "clock": "cpu",
+        "cpu_median_s": 0.0010321800000099302,
+        "wall_median_s": 0.0010057161562144756
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0016783159226179123,
+        "clock": "wall",
+        "cpu_median_s": 0.0029687400000000252,
+        "wall_median_s": 0.0016783159226179123
+       },
+       "window": {
+        "median_s": 0.001974340993911028,
+        "clock": "wall",
+        "cpu_median_s": 0.0029593499999975847,
+        "wall_median_s": 0.001974340993911028
+       },
+       "column": {
+        "median_s": 0.0009399550035595894,
+        "clock": "wall",
+        "cpu_median_s": 0.0009616899999969064,
+        "wall_median_s": 0.0009399550035595894
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 647372,
+     "write_s": 0.005408945959061384,
+     "write_runs_s": [
+      0.006334763951599598,
+      0.004926806781440973,
+      0.005408945959061384
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0022266999999942527,
+        "clock": "cpu",
+        "cpu_median_s": 0.0022266999999942527,
+        "wall_median_s": 0.002199223730713129
+       },
+       "window": {
+        "median_s": 0.002160959999997658,
+        "clock": "cpu",
+        "cpu_median_s": 0.002160959999997658,
+        "wall_median_s": 0.0021339631639420986
+       },
+       "column": {
+        "median_s": 0.0009356600000103299,
+        "clock": "cpu",
+        "cpu_median_s": 0.0009356600000103299,
+        "wall_median_s": 0.0009070043452084064
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0014180918224155903,
+        "clock": "wall",
+        "cpu_median_s": 0.002204570000003514,
+        "wall_median_s": 0.0014180918224155903
+       },
+       "window": {
+        "median_s": 0.0016598757356405258,
+        "clock": "wall",
+        "cpu_median_s": 0.0025648799999942185,
+        "wall_median_s": 0.0016598757356405258
+       },
+       "column": {
+        "median_s": 0.0008412930183112621,
+        "clock": "wall",
+        "cpu_median_s": 0.0008535300000005464,
+        "wall_median_s": 0.0008412930183112621
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 557506,
+     "write_s": 0.08811485394835472,
+     "write_runs_s": [
+      0.09118925500661135,
+      0.0768271442502737,
+      0.08811485394835472
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.0017799500000137414,
+        "clock": "cpu",
+        "cpu_median_s": 0.0017799500000137414,
+        "wall_median_s": 0.001783896703273058
+       },
+       "window": {
+        "median_s": 0.0021745999999893684,
+        "clock": "cpu",
+        "cpu_median_s": 0.0021745999999893684,
+        "wall_median_s": 0.0021732435561716557
+       },
+       "column": {
+        "median_s": 0.00041432000000440894,
+        "clock": "cpu",
+        "cpu_median_s": 0.00041432000000440894,
+        "wall_median_s": 0.00041191698983311653
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.001863229088485241,
+        "clock": "wall",
+        "cpu_median_s": 0.0018583500000204367,
+        "wall_median_s": 0.001863229088485241
+       },
+       "window": {
+        "median_s": 0.002266454976052046,
+        "clock": "wall",
+        "cpu_median_s": 0.0022624500000176795,
+        "wall_median_s": 0.002266454976052046
+       },
+       "column": {
+        "median_s": 0.0004550269804894924,
+        "clock": "wall",
+        "cpu_median_s": 0.00045976000001246575,
+        "wall_median_s": 0.0004550269804894924
+       }
+      }
+     }
+    }
+   }
+  },
+  "t18_aperiodic_funding": {
+   "id": "t18_aperiodic_funding",
+   "type": "metrics",
+   "path": "tparquet-samples/aperiodic/metrics_funding_binance-futures_5m_2025-05.parquet",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.0010067801922559738,
+   "rows": 8928,
+   "columns": 4,
+   "arrow_bytes": 183024,
+   "schema": {
+    "time": "timestamp[us]",
+    "funding_rate": "float",
+    "funding_rate_update_frequency": "float",
+    "funding_rate_avg_update_interval": "float"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 8928,
+    "time_column": "time"
+   },
+   "time_column": "time",
+   "column": "time",
+   "window": {
+    "column": "time",
+    "lo": 1747383300000000,
+    "hi": 1747410000000000,
+    "rows": 90
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 109868,
+     "write_s": 0.002004068810492754,
+     "write_runs_s": [
+      0.0016754427924752235,
+      0.002004068810492754,
+      0.0024023070000112057
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.001140519999978551,
+        "clock": "cpu",
+        "cpu_median_s": 0.001140519999978551,
+        "wall_median_s": 0.0010835672728717327
+       },
+       "window": {
+        "median_s": 0.0013070800000036797,
+        "clock": "cpu",
+        "cpu_median_s": 0.0013070800000036797,
+        "wall_median_s": 0.0012394199147820473
+       },
+       "column": {
+        "median_s": 0.0010140299999932267,
+        "clock": "cpu",
+        "cpu_median_s": 0.0010140299999932267,
+        "wall_median_s": 0.0009665251709520817
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0009140749461948872,
+        "clock": "wall",
+        "cpu_median_s": 0.0011739900000122816,
+        "wall_median_s": 0.0009140749461948872
+       },
+       "window": {
+        "median_s": 0.0011010072194039822,
+        "clock": "wall",
+        "cpu_median_s": 0.0012975999999866872,
+        "wall_median_s": 0.0011010072194039822
+       },
+       "column": {
+        "median_s": 0.0009299651719629765,
+        "clock": "wall",
+        "cpu_median_s": 0.0009775600000239137,
+        "wall_median_s": 0.0009299651719629765
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 73994,
+     "write_s": 0.0022169630974531174,
+     "write_runs_s": [
+      0.0030531790107488632,
+      0.0020581502467393875,
+      0.0022169630974531174
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.001075719999988678,
+        "clock": "cpu",
+        "cpu_median_s": 0.001075719999988678,
+        "wall_median_s": 0.001021415926516056
+       },
+       "window": {
+        "median_s": 0.0013717199999803142,
+        "clock": "cpu",
+        "cpu_median_s": 0.0013717199999803142,
+        "wall_median_s": 0.0013354499824345112
+       },
+       "column": {
+        "median_s": 0.0009570400000029622,
+        "clock": "cpu",
+        "cpu_median_s": 0.0009570400000029622,
+        "wall_median_s": 0.0009285737760365009
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.0010329061187803745,
+        "clock": "wall",
+        "cpu_median_s": 0.0012890499999969052,
+        "wall_median_s": 0.0010329061187803745
+       },
+       "window": {
+        "median_s": 0.0010654861107468605,
+        "clock": "wall",
+        "cpu_median_s": 0.0012098699999967266,
+        "wall_median_s": 0.0010654861107468605
+       },
+       "column": {
+        "median_s": 0.0010904567316174507,
+        "clock": "wall",
+        "cpu_median_s": 0.0011872400000072503,
+        "wall_median_s": 0.0010904567316174507
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 13269,
+     "write_s": 0.01255397591739893,
+     "write_runs_s": [
+      0.01255397591739893,
+      0.012099436949938536,
+      0.01265892805531621
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.000553699999983337,
+        "clock": "cpu",
+        "cpu_median_s": 0.000553699999983337,
+        "wall_median_s": 0.0005455282516777515
+       },
+       "window": {
+        "median_s": 0.0008846499999890511,
+        "clock": "cpu",
+        "cpu_median_s": 0.0008846499999890511,
+        "wall_median_s": 0.0008799731731414795
+       },
+       "column": {
+        "median_s": 0.00032977999998706764,
+        "clock": "cpu",
+        "cpu_median_s": 0.00032977999998706764,
+        "wall_median_s": 0.00031696492806077003
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.000551717821508646,
+        "clock": "wall",
+        "cpu_median_s": 0.0005621299999916118,
+        "wall_median_s": 0.000551717821508646
+       },
+       "window": {
+        "median_s": 0.001078466884791851,
+        "clock": "wall",
+        "cpu_median_s": 0.0010805699999991702,
+        "wall_median_s": 0.001078466884791851
+       },
+       "column": {
+        "median_s": 0.0003019338473677635,
+        "clock": "wall",
+        "cpu_median_s": 0.0003105899999980011,
+        "wall_median_s": 0.0003019338473677635
+       }
+      }
+     }
+    }
+   }
+  },
+  "t19_bybit_book_updates": {
+   "id": "t19_bybit_book_updates",
+   "type": "order-book updates L2",
+   "path": "tardis-bybit-2025-06-01/bybit_incremental_book_L2_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": 6000000,
+   "row_groups": null,
+   "load_s": 1.974397017620504,
+   "rows": 6000000,
+   "columns": 8,
+   "arrow_bytes": 354750000,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "is_snapshot": "bool",
+    "side": "string",
+    "price": "double",
+    "amount": "double"
+   },
+   "aura_api": "aura.write_book(path, table)",
+   "aura_info": {
+    "rows": 6000000,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748756665892000,
+    "hi": 1748757245192000,
+    "rows": 60031
+   },
+   "book": {
+    "depth_full": 64
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 44779050,
+     "write_s": 1.5526321907527745,
+     "write_runs_s": [
+      1.3700639619491994,
+      1.5526321907527745,
+      1.5930857136845589
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.4735574600000234,
+        "clock": "cpu",
+        "cpu_median_s": 0.4735574600000234,
+        "wall_median_s": 0.47428813064470887
+       },
+       "window": {
+        "median_s": 0.08391591999998127,
+        "clock": "cpu",
+        "cpu_median_s": 0.08391591999998127,
+        "wall_median_s": 0.0846526026725769
+       },
+       "column": {
+        "median_s": 0.019572050000022045,
+        "clock": "cpu",
+        "cpu_median_s": 0.019572050000022045,
+        "wall_median_s": 0.018905293196439743
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.17853567004203796,
+        "clock": "wall",
+        "cpu_median_s": 0.5852568600000154,
+        "wall_median_s": 0.17853567004203796
+       },
+       "window": {
+        "median_s": 0.03827378386631608,
+        "clock": "wall",
+        "cpu_median_s": 0.10680948999998918,
+        "wall_median_s": 0.03827378386631608
+       },
+       "column": {
+        "median_s": 0.013102204073220491,
+        "clock": "wall",
+        "cpu_median_s": 0.023544010000023263,
+        "wall_median_s": 0.013102204073220491
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 61861754,
+     "write_s": 1.8441391992382705,
+     "write_runs_s": [
+      1.6499685770832002,
+      1.8486827188171446,
+      1.8441391992382705
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.5605692599999941,
+        "clock": "cpu",
+        "cpu_median_s": 0.5605692599999941,
+        "wall_median_s": 0.554036389105022
+       },
+       "window": {
+        "median_s": 0.016903580000018792,
+        "clock": "cpu",
+        "cpu_median_s": 0.016903580000018792,
+        "wall_median_s": 0.016958153806626797
+       },
+       "column": {
+        "median_s": 0.05947499000001244,
+        "clock": "cpu",
+        "cpu_median_s": 0.05947499000001244,
+        "wall_median_s": 0.053684962913393974
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.1734098121523857,
+        "clock": "wall",
+        "cpu_median_s": 0.6409428700000035,
+        "wall_median_s": 0.1734098121523857
+       },
+       "window": {
+        "median_s": 0.00831397995352745,
+        "clock": "wall",
+        "cpu_median_s": 0.018016849999980877,
+        "wall_median_s": 0.00831397995352745
+       },
+       "column": {
+        "median_s": 0.019084536004811525,
+        "clock": "wall",
+        "cpu_median_s": 0.05839662000005319,
+        "wall_median_s": 0.019084536004811525
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 16288323,
+     "write_s": 7.805493882391602,
+     "write_runs_s": [
+      7.805493882391602
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.33033899000000133,
+        "clock": "cpu",
+        "cpu_median_s": 0.33033899000000133,
+        "wall_median_s": 0.33249123115092516
+       },
+       "window": {
+        "median_s": 0.39861110000001077,
+        "clock": "cpu",
+        "cpu_median_s": 0.39861110000001077,
+        "wall_median_s": 0.4010465848259628
+       },
+       "column": {
+        "median_s": 0.03998859999998672,
+        "clock": "cpu",
+        "cpu_median_s": 0.03998859999998672,
+        "wall_median_s": 0.040272315964102745
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.3400825369171798,
+        "clock": "wall",
+        "cpu_median_s": 0.3374508809999952,
+        "wall_median_s": 0.3400825369171798
+       },
+       "window": {
+        "median_s": 0.4159451159648597,
+        "clock": "wall",
+        "cpu_median_s": 0.41311532000003126,
+        "wall_median_s": 0.4159451159648597
+       },
+       "column": {
+        "median_s": 0.04213659418746829,
+        "clock": "wall",
+        "cpu_median_s": 0.04183533999997735,
+        "wall_median_s": 0.04213659418746829
+       }
+      }
+     }
+    }
+   }
+  },
+  "t20_bybit_book25": {
+   "id": "t20_bybit_book25",
+   "type": "book snapshots top-25",
+   "path": "tardis-bybit-2025-06-01/bybit_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": 500000,
+   "row_groups": null,
+   "load_s": 3.2023852919228375,
+   "rows": 500000,
+   "columns": 104,
+   "arrow_bytes": 418000000,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "asks[0].price": "double",
+    "asks[0].amount": "double",
+    "bids[0].price": "double",
+    "bids[0].amount": "double",
+    "asks[1].price": "double",
+    "asks[1].amount": "double",
+    "bids[1].price": "double",
+    "bids[1].amount": "double",
+    "asks[2].price": "double",
+    "asks[2].amount": "double",
+    "bids[2].price": "double",
+    "bids[2].amount": "double",
+    "asks[3].price": "double",
+    "asks[3].amount": "double",
+    "bids[3].price": "double",
+    "bids[3].amount": "double",
+    "asks[4].price": "double",
+    "asks[4].amount": "double",
+    "bids[4].price": "double",
+    "bids[4].amount": "double",
+    "asks[5].price": "double",
+    "asks[5].amount": "double",
+    "bids[5].price": "double",
+    "bids[5].amount": "double",
+    "asks[6].price": "double",
+    "asks[6].amount": "double",
+    "bids[6].price": "double",
+    "bids[6].amount": "double",
+    "asks[7].price": "double",
+    "asks[7].amount": "double",
+    "bids[7].price": "double",
+    "bids[7].amount": "double",
+    "asks[8].price": "double",
+    "asks[8].amount": "double",
+    "bids[8].price": "double",
+    "bids[8].amount": "double",
+    "asks[9].price": "double",
+    "asks[9].amount": "double",
+    "bids[9].price": "double",
+    "bids[9].amount": "double",
+    "asks[10].price": "double",
+    "asks[10].amount": "double",
+    "bids[10].price": "double",
+    "bids[10].amount": "double",
+    "asks[11].price": "double",
+    "asks[11].amount": "double",
+    "bids[11].price": "double",
+    "bids[11].amount": "double",
+    "asks[12].price": "double",
+    "asks[12].amount": "double",
+    "bids[12].price": "double",
+    "bids[12].amount": "double",
+    "asks[13].price": "double",
+    "asks[13].amount": "double",
+    "bids[13].price": "double",
+    "bids[13].amount": "double",
+    "asks[14].price": "double",
+    "asks[14].amount": "double",
+    "bids[14].price": "double",
+    "bids[14].amount": "double",
+    "asks[15].price": "double",
+    "asks[15].amount": "double",
+    "bids[15].price": "double",
+    "bids[15].amount": "double",
+    "asks[16].price": "double",
+    "asks[16].amount": "double",
+    "bids[16].price": "double",
+    "bids[16].amount": "double",
+    "asks[17].price": "double",
+    "asks[17].amount": "double",
+    "bids[17].price": "double",
+    "bids[17].amount": "double",
+    "asks[18].price": "double",
+    "asks[18].amount": "double",
+    "bids[18].price": "double",
+    "bids[18].amount": "double",
+    "asks[19].price": "double",
+    "asks[19].amount": "double",
+    "bids[19].price": "double",
+    "bids[19].amount": "double",
+    "asks[20].price": "double",
+    "asks[20].amount": "double",
+    "bids[20].price": "double",
+    "bids[20].amount": "double",
+    "asks[21].price": "double",
+    "asks[21].amount": "double",
+    "bids[21].price": "double",
+    "bids[21].amount": "double",
+    "asks[22].price": "double",
+    "asks[22].amount": "double",
+    "bids[22].price": "double",
+    "bids[22].amount": "double",
+    "asks[23].price": "double",
+    "asks[23].amount": "double",
+    "bids[23].price": "double",
+    "bids[23].amount": "double",
+    "asks[24].price": "double",
+    "asks[24].amount": "double",
+    "bids[24].price": "double",
+    "bids[24].amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 500000,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "asks[0].price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748745666672000,
+    "hi": 1748745838532000,
+    "rows": 5001
+   },
+   "book": {
+    "depth_full": 25
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 32169918,
+     "write_s": 0.7686429400928319,
+     "write_runs_s": [
+      0.7632434777915478,
+      0.7686429400928319,
+      0.8015973828732967
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.2828426899999954,
+        "clock": "cpu",
+        "cpu_median_s": 0.2828426899999954,
+        "wall_median_s": 0.28734656888991594
+       },
+       "window": {
+        "median_s": 0.25565763000003017,
+        "clock": "cpu",
+        "cpu_median_s": 0.25565763000003017,
+        "wall_median_s": 0.25749685103073716
+       },
+       "column": {
+        "median_s": 0.0027080600000317645,
+        "clock": "cpu",
+        "cpu_median_s": 0.0027080600000317645,
+        "wall_median_s": 0.002695433795452118
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.07171503687277436,
+        "clock": "wall",
+        "cpu_median_s": 0.2411775900000066,
+        "wall_median_s": 0.07171503687277436
+       },
+       "window": {
+        "median_s": 0.08414062112569809,
+        "clock": "wall",
+        "cpu_median_s": 0.28115080399999215,
+        "wall_median_s": 0.08414062112569809
+       },
+       "column": {
+        "median_s": 0.0026453621685504913,
+        "clock": "wall",
+        "cpu_median_s": 0.0028301799999894683,
+        "wall_median_s": 0.0026453621685504913
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 55876906,
+     "write_s": 1.4716328331269324,
+     "write_runs_s": [
+      1.4716328331269324,
+      1.5824328293092549,
+      1.4624227997846901
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.420547101000011,
+        "clock": "cpu",
+        "cpu_median_s": 0.420547101000011,
+        "wall_median_s": 0.4188786339946091
+       },
+       "window": {
+        "median_s": 0.05358595000001287,
+        "clock": "cpu",
+        "cpu_median_s": 0.05358595000001287,
+        "wall_median_s": 0.054421947337687016
+       },
+       "column": {
+        "median_s": 0.003906299999982821,
+        "clock": "cpu",
+        "cpu_median_s": 0.003906299999982821,
+        "wall_median_s": 0.00413347827270627
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.13235108787193894,
+        "clock": "wall",
+        "cpu_median_s": 0.47557981999995036,
+        "wall_median_s": 0.13235108787193894
+       },
+       "window": {
+        "median_s": 0.02384625468403101,
+        "clock": "wall",
+        "cpu_median_s": 0.06214508000005026,
+        "wall_median_s": 0.02384625468403101
+       },
+       "column": {
+        "median_s": 0.0027374429628252983,
+        "clock": "wall",
+        "cpu_median_s": 0.00475091999999222,
+        "wall_median_s": 0.0027374429628252983
+       }
+      }
+     }
+    },
+    "dbn": {
+     "na": "no DBN schema for this data",
+     "timing": {
+      "timing_1t": {},
+      "timing_mt": {}
+     }
+    },
+    "tparquet": {
+     "bytes": 11524897,
+     "write_s": 9.556006103288382,
+     "write_runs_s": [
+      9.556006103288382
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.437195910000014,
+        "clock": "cpu",
+        "cpu_median_s": 0.437195910000014,
+        "wall_median_s": 0.4403871609829366
+       },
+       "window": {
+        "median_s": 0.43487837999998646,
+        "clock": "cpu",
+        "cpu_median_s": 0.43487837999998646,
+        "wall_median_s": 0.4376121391542256
+       },
+       "column": {
+        "median_s": 0.0037230599999702463,
+        "clock": "cpu",
+        "cpu_median_s": 0.0037230599999702463,
+        "wall_median_s": 0.003734597936272621
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.4254199108108878,
+        "clock": "wall",
+        "cpu_median_s": 0.42221340999998347,
+        "wall_median_s": 0.4254199108108878
+       },
+       "window": {
+        "median_s": 0.4348150552250445,
+        "clock": "wall",
+        "cpu_median_s": 0.431852699999979,
+        "wall_median_s": 0.4348150552250445
+       },
+       "column": {
+        "median_s": 0.0037400973960757256,
+        "clock": "wall",
+        "cpu_median_s": 0.0037269800000103714,
+        "wall_median_s": 0.0037400973960757256
+       }
+      }
+     }
+    }
+   }
+  },
+  "t21_bybit_trades": {
+   "id": "t21_bybit_trades",
+   "type": "trades",
+   "path": "tardis-bybit-2025-06-01/bybit_trades_2025-06-01_BTCUSDT.csv.gz",
+   "limit_rows": null,
+   "row_groups": null,
+   "load_s": 0.21134622814133763,
+   "rows": 892940,
+   "columns": 8,
+   "arrow_bytes": 88849093,
+   "schema": {
+    "exchange": "string",
+    "symbol": "string",
+    "timestamp": "timestamp[us, tz=UTC]",
+    "local_timestamp": "timestamp[us, tz=UTC]",
+    "id": "string",
+    "side": "string",
+    "price": "double",
+    "amount": "double"
+   },
+   "aura_api": "aura.write(path, table)",
+   "aura_info": {
+    "rows": 892940,
+    "time_column": "timestamp"
+   },
+   "time_column": "timestamp",
+   "column": "price",
+   "window": {
+    "column": "timestamp",
+    "lo": 1748787300935000,
+    "hi": 1748787830548000,
+    "rows": 8932
+   },
+   "dbn_note": {
+    "dbn_kind": "trades",
+    "dropped_columns": [
+     "exchange",
+     "symbol",
+     "id"
+    ],
+    "lossy": []
+   },
+   "formats": {
+    "parquet_default": {
+     "bytes": 38288378,
+     "write_s": 0.21633267402648926,
+     "write_runs_s": [
+      0.21633267402648926,
+      0.22589704021811485,
+      0.21402483899146318
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.13477824000000282,
+        "clock": "cpu",
+        "cpu_median_s": 0.13477824000000282,
+        "wall_median_s": 0.13590639317408204
+       },
+       "window": {
+        "median_s": 0.14906698999999435,
+        "clock": "cpu",
+        "cpu_median_s": 0.14906698999999435,
+        "wall_median_s": 0.15005249669775367
+       },
+       "column": {
+        "median_s": 0.0050187800000003335,
+        "clock": "cpu",
+        "cpu_median_s": 0.0050187800000003335,
+        "wall_median_s": 0.004970538895577192
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.07912005111575127,
+        "clock": "wall",
+        "cpu_median_s": 0.1518232399999988,
+        "wall_median_s": 0.07912005111575127
+       },
+       "window": {
+        "median_s": 0.0740212993696332,
+        "clock": "wall",
+        "cpu_median_s": 0.14684775000000627,
+        "wall_median_s": 0.0740212993696332
+       },
+       "column": {
+        "median_s": 0.003968497272580862,
+        "clock": "wall",
+        "cpu_median_s": 0.00420056000001523,
+        "wall_median_s": 0.003968497272580862
+       }
+      }
+     }
+    },
+    "parquet_tuned": {
+     "bytes": 26546969,
+     "write_s": 0.3868986386805773,
+     "write_runs_s": [
+      0.3868986386805773,
+      0.3916622921824455,
+      0.37382375868037343
+     ],
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.1381823899999972,
+        "clock": "cpu",
+        "cpu_median_s": 0.1381823899999972,
+        "wall_median_s": 0.13817669078707695
+       },
+       "window": {
+        "median_s": 0.010435099999995145,
+        "clock": "cpu",
+        "cpu_median_s": 0.010435099999995145,
+        "wall_median_s": 0.010503719095140696
+       },
+       "column": {
+        "median_s": 0.007524489999980233,
+        "clock": "cpu",
+        "cpu_median_s": 0.007524489999980233,
+        "wall_median_s": 0.007064224220812321
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.044677562080323696,
+        "clock": "wall",
+        "cpu_median_s": 0.15107921999998553,
+        "wall_median_s": 0.044677562080323696
+       },
+       "window": {
+        "median_s": 0.006282746326178312,
+        "clock": "wall",
+        "cpu_median_s": 0.011382560000015474,
+        "wall_median_s": 0.006282746326178312
+       },
+       "column": {
+        "median_s": 0.0024334928020834923,
+        "clock": "wall",
+        "cpu_median_s": 0.006833700000015597,
+        "wall_median_s": 0.0024334928020834923
+       }
+      }
+     }
+    },
+    "dbn": {
+     "bytes": 42861248,
+     "write_s": 0.14816094283014536,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.008383600000001934,
+        "clock": "cpu",
+        "cpu_median_s": 0.008383600000001934,
+        "wall_median_s": 0.008410993963479996
+       },
+       "window": {
+        "median_s": 0.005624189999998919,
+        "clock": "cpu",
+        "cpu_median_s": 0.005624189999998919,
+        "wall_median_s": 0.005650571081787348
+       },
+       "column": {
+        "median_s": 0.012281610000002274,
+        "clock": "cpu",
+        "cpu_median_s": 0.012281610000002274,
+        "wall_median_s": 0.012339859269559383
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.008288930170238018,
+        "clock": "wall",
+        "cpu_median_s": 0.008254490000012993,
+        "wall_median_s": 0.008288930170238018
+       },
+       "window": {
+        "median_s": 0.005771222990006208,
+        "clock": "wall",
+        "cpu_median_s": 0.0057462899999976,
+        "wall_median_s": 0.005771222990006208
+       },
+       "column": {
+        "median_s": 0.010278183035552502,
+        "clock": "wall",
+        "cpu_median_s": 0.0102346400000215,
+        "wall_median_s": 0.010278183035552502
+       }
+      }
+     }
+    },
+    "dbn_zst": {
+     "bytes": 4862305,
+     "write_s": 0.14816094283014536,
+     "note": "write time covers both files (records + zstd transcode)",
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.031370840000022326,
+        "clock": "cpu",
+        "cpu_median_s": 0.031370840000022326,
+        "wall_median_s": 0.031556778121739626
+       },
+       "window": {
+        "median_s": 0.030044390000000476,
+        "clock": "cpu",
+        "cpu_median_s": 0.030044390000000476,
+        "wall_median_s": 0.030232273042201996
+       },
+       "column": {
+        "median_s": 0.038938210000026174,
+        "clock": "cpu",
+        "cpu_median_s": 0.038938210000026174,
+        "wall_median_s": 0.039177292957901955
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.03302716789767146,
+        "clock": "wall",
+        "cpu_median_s": 0.03283214000003909,
+        "wall_median_s": 0.03302716789767146
+       },
+       "window": {
+        "median_s": 0.030902044847607613,
+        "clock": "wall",
+        "cpu_median_s": 0.030721290000002455,
+        "wall_median_s": 0.030902044847607613
+       },
+       "column": {
+        "median_s": 0.033288514241576195,
+        "clock": "wall",
+        "cpu_median_s": 0.033124530000009145,
+        "wall_median_s": 0.033288514241576195
+       }
+      }
+     }
+    },
+    "tparquet": {
+     "bytes": 19323724,
+     "write_s": 1.3937213639728725,
+     "write_runs_s": [
+      1.3937213639728725,
+      1.3606930295936763,
+      1.411573567893356
+     ],
+     "exact": true,
+     "timing": {
+      "timing_1t": {
+       "full": {
+        "median_s": 0.08382291000000208,
+        "clock": "cpu",
+        "cpu_median_s": 0.08382291000000208,
+        "wall_median_s": 0.08434117399156094
+       },
+       "window": {
+        "median_s": 0.09172899000000001,
+        "clock": "cpu",
+        "cpu_median_s": 0.09172899000000001,
+        "wall_median_s": 0.09218978509306908
+       },
+       "column": {
+        "median_s": 0.005245020000003819,
+        "clock": "cpu",
+        "cpu_median_s": 0.005245020000003819,
+        "wall_median_s": 0.00527204480022192
+       }
+      },
+      "timing_mt": {
+       "full": {
+        "median_s": 0.08626319887116551,
+        "clock": "wall",
+        "cpu_median_s": 0.08572268999999721,
+        "wall_median_s": 0.08626319887116551
+       },
+       "window": {
+        "median_s": 0.09222101513296366,
+        "clock": "wall",
+        "cpu_median_s": 0.09157256999999674,
+        "wall_median_s": 0.09222101513296366
+       },
+       "column": {
+        "median_s": 0.005253894254565239,
+        "clock": "wall",
+        "cpu_median_s": 0.005228099999996516,
+        "wall_median_s": 0.005253894254565239
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}
