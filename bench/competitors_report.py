@@ -106,6 +106,24 @@ def main() -> None:
             out.append(f"| {n} | {g('1t', 'best', 'messages_per_s')} | {g('1t', 'best', 'cycles_per_level_update')} | {g('4t', 'best', 'messages_per_s')} | "
                        f"{g('1t', 'top', 'messages_per_s')} | {g('1t', 'top', 'cycles_per_level_update')} | {g('4t', 'top', 'messages_per_s')} | {sts} |")
         out.append("")
+    rows = [(fid, f["dbn_fast"]) for fid, f in d["files"].items() if "dbn_fast" in f]
+    if rows:
+        out.append("### DBN replay of the best bid and ask: plain and optimised loop, from RAM and end to end\n")
+        out.append("One pinned core. `RAM` = records already in memory (replay only). `zstd end to end` = what a user of the shipped "
+                   "compressed file pays: read the file, decompress, replay. Plain = the shared replay of `replay.c`; optimised = "
+                   "`replay_mbo_fast` (no side branch, one rare branch for a record that beats or empties the best, 8-record AVX2 check "
+                   "against the best at the start of the batch, one multiply for the price slot). Both write best price and size per "
+                   "message. A message holds several DBN records, so cycles per record is the figure to set against a per-record loop.\n")
+        out.append("| id | records / message | RAM plain cyc/msg | RAM plain cyc/rec | RAM fast cyc/msg | RAM fast cyc/rec | RAM fast M msg/s | zstd e2e plain cyc/msg | zstd e2e fast cyc/msg | zstd e2e fast M msg/s |")
+        out.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for fid, x in rows:
+            def c(k, f, dd=1):
+                r = x.get(k, {})
+                return "-" if "median" not in r else m(r[f] / (1e6 if f == "messages_per_s" else 1), dd) + ("*" if r["spread"] > 0.1 else "")
+            out.append(f"| {fid} | {x['records'] / x['messages']:.1f} | {c('dbn_ram_plain', 'cycles_per_message')} | {c('dbn_ram_plain', 'cycles_per_record')} | "
+                       f"{c('dbn_ram_fast', 'cycles_per_message')} | {c('dbn_ram_fast', 'cycles_per_record')} | {c('dbn_ram_fast', 'messages_per_s', 2)} | "
+                       f"{c('dbn_zst_end_to_end_plain', 'cycles_per_message')} | {c('dbn_zst_end_to_end_fast', 'cycles_per_message')} | {c('dbn_zst_end_to_end_fast', 'messages_per_s', 2)} |")
+        out.append("")
     if len(sys.argv) > 2:
         fl = json.load(open(sys.argv[2]))
         out.append("### Hard floors of one core\n")

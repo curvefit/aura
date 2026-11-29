@@ -83,7 +83,8 @@ def aura_book(path: str, depth: int, threads: int) -> dict:
 
 
 def aura_label() -> str:
-    return f"main at {baseline.sh(['git', 'rev-parse', '--short', 'HEAD'], REPO)}, before the book rework"
+    # the commit that last changed the Aura code this checkout runs
+    return f"main at {baseline.sh(['git', 'log', '-1', '--format=%h', '--', 'python', 'csrc', 'src'], REPO)}, before the book rework"
 # END AURA ADAPTER
 # ==================================================================================================
 
@@ -602,6 +603,11 @@ def phase_time(a) -> None:
         if not res or "formats" not in res:
             continue
         files = file_paths(res)
+        for k in ("dbn", "dbn_zst"):  # the DBN order-by-order files may live on a disk: bring them into the page cache
+            if k in files:
+                with open(files[k], "rb") as fh:
+                    while fh.read(64 << 20):
+                        pass
         cores, busy = machine.pick_cores(1)
         core = cores[0]
         os.sched_setaffinity(0, {core})

@@ -193,5 +193,16 @@ What is measured:
   public API of the commit named in the results (`aura_label`), and is meant to be run again unchanged except
   for those functions.
 
+- **DBN loops** (`python bench/competitors.py dbnfast ...`, update books): the best bid and ask replay on DBN
+  records from RAM with the plain shared loop and with `replay_mbo_fast` (no side branch, one rare branch for a
+  record that beats or empties the best, an 8 record AVX2 check against the best at the start of the batch),
+  and end to end from the zstd file (read, decompress, replay). The optimised loop is verified against the naive
+  book like every other replay and works on DBN's 56 byte records only; Parquet and tparquet use the plain loop.
+- Report tables: `python bench/competitors_report.py bench/results/competitors-iteration-replay.json bench/results/floors-<cpu>.json`.
+- Caveats: the machine is shared (load average 10 to 24 during the runs), so many cells carry a spread above 10%
+  (marked `*` in the report); the DBN order-by-order files are large and live on a disk, so `time` reads them once
+  into the page cache first; the L3 latency of `floors.c` is disturbed by the other jobs (its minimum over
+  rounds is in the JSON).
+
 Results: `bench/results/competitors-iteration-replay.json` (every number with its command, commit, machine,
 load average before and after, and where the files were) and `floors-<cpu>.json`.

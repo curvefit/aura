@@ -12,7 +12,7 @@
   "databento_dbn": "0.75.0",
   "tparquet": "1.0.0",
   "tparquet_commit": "788721b",
-  "aura_data_root": "/media/anton/shared/aura-datasets",
+  "aura_data_root": "$AURA_BENCH_DATA",
   "files_on": "tmpfs (/dev/shm, RAM); page cache warm",
   "loadavg_start": [
    6.9306640625,
@@ -24,9 +24,9 @@
    "bench/competitors.py",
    "prepare",
    "--scratch",
-   "/dev/shm/aura-run/bench4/files",
+   "$SCRATCH",
    "--big-dir",
-   "/media/anton/data/aura-run-archive/bench4/mbo",
+   "$BIG_DIR",
    "--out",
    "/dev/shm/aura-run/bench4/competitors.json"
   ]
@@ -40,7 +40,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.aura",
+     "file": "$SCRATCH/t01_pub_trades/t01_pub_trades.aura",
      "bytes": 4440893,
      "write_s": 0.1335146720521152,
      "write_runs_s": [
@@ -51,7 +51,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.default.parquet",
+     "file": "$SCRATCH/t01_pub_trades/t01_pub_trades.default.parquet",
      "bytes": 34585940,
      "write_s": 0.21145068854093552,
      "write_runs_s": [
@@ -61,7 +61,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.tuned.parquet",
+     "file": "$SCRATCH/t01_pub_trades/t01_pub_trades.tuned.parquet",
      "bytes": 38959189,
      "write_s": 0.3795808358117938,
      "write_runs_s": [
@@ -71,7 +71,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.tpq.parquet",
+     "file": "$SCRATCH/t01_pub_trades/t01_pub_trades.tpq.parquet",
      "bytes": 11921777,
      "write_s": 1.8647444900125265,
      "write_runs_s": [
@@ -82,12 +82,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.dbn",
+     "file": "$SCRATCH/t01_pub_trades/t01_pub_trades.dbn",
      "bytes": 93477440,
      "write_s": 0.37299963738769293
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.dbn.zst",
+     "file": "$SCRATCH/t01_pub_trades/t01_pub_trades.dbn.zst",
      "bytes": 15244686,
      "write_s": 0.37299963738769293,
      "note": "write time covers both files (records + zstd transcode)"
@@ -459,7 +459,7 @@
       ],
       "per_s": 73534965.77722105,
       "cycles_per_unit": 61.152661642645434,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t01_pub_trades/t01_pub_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.033
       ],
@@ -495,7 +495,7 @@
       ],
       "per_s": 550448228.961391,
       "cycles_per_unit": 8.317125935328564,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t01_pub_trades/t01_pub_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.232,
        0.206,
@@ -533,7 +533,7 @@
       ],
       "per_s": 22412737.56818315,
       "cycles_per_unit": 200.82082873756576,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t01_pub_trades/t01_pub_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t01_pub_trades/t01_pub_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.114,
        0.169,
@@ -578,7 +578,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.aura",
+     "file": "$SCRATCH/t02_pub_quotes/t02_pub_quotes.aura",
      "bytes": 10218368,
      "write_s": 0.24419219000265002,
      "write_runs_s": [
@@ -589,7 +589,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.default.parquet",
+     "file": "$SCRATCH/t02_pub_quotes/t02_pub_quotes.default.parquet",
      "bytes": 40244999,
      "write_s": 0.3103728056885302,
      "write_runs_s": [
@@ -599,7 +599,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.tuned.parquet",
+     "file": "$SCRATCH/t02_pub_quotes/t02_pub_quotes.tuned.parquet",
      "bytes": 51047183,
      "write_s": 0.7150630750693381,
      "write_runs_s": [
@@ -609,7 +609,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.tpq.parquet",
+     "file": "$SCRATCH/t02_pub_quotes/t02_pub_quotes.tpq.parquet",
      "bytes": 11241240,
      "write_s": 2.366286749020219,
      "write_runs_s": [
@@ -620,12 +620,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.dbn",
+     "file": "$SCRATCH/t02_pub_quotes/t02_pub_quotes.dbn",
      "bytes": 187348768,
      "write_s": 0.7278199549764395
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.dbn.zst",
+     "file": "$SCRATCH/t02_pub_quotes/t02_pub_quotes.dbn.zst",
      "bytes": 30118775,
      "write_s": 0.7278199549764395,
      "note": "write time covers both files (records + zstd transcode)"
@@ -992,7 +992,7 @@
       ],
       "per_s": 67965868.61714417,
       "cycles_per_unit": 65.90901113560258,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.dbn --kind mbp1 --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t02_pub_quotes/t02_pub_quotes.dbn --kind mbp1 --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.22,
        0.35,
@@ -1030,7 +1030,7 @@
       ],
       "per_s": 281163699.3013223,
       "cycles_per_unit": 16.062192498435003,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.dbn --kind mbp1 --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t02_pub_quotes/t02_pub_quotes.dbn --kind mbp1 --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.404,
        0.23,
@@ -1068,7 +1068,7 @@
       ],
       "per_s": 14971931.169283722,
       "cycles_per_unit": 295.92342148840794,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t02_pub_quotes/t02_pub_quotes.dbn.zst --kind mbp1 --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t02_pub_quotes/t02_pub_quotes.dbn.zst --kind mbp1 --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.096
       ],
@@ -1111,7 +1111,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t03_pub_l2/t03_pub_l2.aura",
+     "file": "$SCRATCH/t03_pub_l2/t03_pub_l2.aura",
      "bytes": 11526419,
      "write_s": 0.6566626098938286,
      "write_runs_s": [
@@ -1122,7 +1122,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t03_pub_l2/t03_pub_l2.default.parquet",
+     "file": "$SCRATCH/t03_pub_l2/t03_pub_l2.default.parquet",
      "bytes": 51457405,
      "write_s": 0.6889200620353222,
      "write_runs_s": [
@@ -1132,7 +1132,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t03_pub_l2/t03_pub_l2.tuned.parquet",
+     "file": "$SCRATCH/t03_pub_l2/t03_pub_l2.tuned.parquet",
      "bytes": 55924765,
      "write_s": 0.980161442887038,
      "write_runs_s": [
@@ -1142,7 +1142,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t03_pub_l2/t03_pub_l2.tpq.parquet",
+     "file": "$SCRATCH/t03_pub_l2/t03_pub_l2.tpq.parquet",
      "bytes": 18558679,
      "write_s": 4.741185737308115,
      "write_runs_s": [
@@ -1153,11 +1153,11 @@
      "exact": true
     },
     "dbn": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t03_pub_l2.mbo.dbn",
+     "file": "$BIG_DIR/t03_pub_l2.mbo.dbn",
      "bytes": 327791144
     },
     "dbn_zst": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t03_pub_l2.mbo.dbn.zst",
+     "file": "$BIG_DIR/t03_pub_l2.mbo.dbn.zst",
      "bytes": 45651534
     }
    },
@@ -1571,7 +1571,7 @@
       ],
       "per_s": 63737347.91412532,
       "cycles_per_unit": 69.78606012801767,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t03_pub_l2.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t03_pub_l2.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.078
       ],
@@ -1607,7 +1607,7 @@
       ],
       "per_s": 380285124.30091053,
       "cycles_per_unit": 11.92490669115837,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t03_pub_l2.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t03_pub_l2.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.156,
        0.289,
@@ -1645,7 +1645,7 @@
       ],
       "per_s": 21800289.669864222,
       "cycles_per_unit": 205.250524694063,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t03_pub_l2.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t03_pub_l2.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.097
       ],
@@ -2787,7 +2787,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t04_pub_power/t04_pub_power.aura",
+     "file": "$SCRATCH/t04_pub_power/t04_pub_power.aura",
      "bytes": 6087323,
      "write_s": 0.23371681105345488,
      "write_runs_s": [
@@ -2798,7 +2798,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t04_pub_power/t04_pub_power.default.parquet",
+     "file": "$SCRATCH/t04_pub_power/t04_pub_power.default.parquet",
      "bytes": 22936950,
      "write_s": 0.2459114110097289,
      "write_runs_s": [
@@ -2808,7 +2808,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t04_pub_power/t04_pub_power.tuned.parquet",
+     "file": "$SCRATCH/t04_pub_power/t04_pub_power.tuned.parquet",
      "bytes": 42563313,
      "write_s": 0.5374013045802712,
      "write_runs_s": [
@@ -2818,7 +2818,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t04_pub_power/t04_pub_power.tpq.parquet",
+     "file": "$SCRATCH/t04_pub_power/t04_pub_power.tpq.parquet",
      "bytes": 6211720,
      "write_s": 1.960162088740617,
      "write_runs_s": [
@@ -3109,7 +3109,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.aura",
+     "file": "$SCRATCH/t05_tardis_trades/t05_tardis_trades.aura",
      "bytes": 3993585,
      "write_s": 0.6980797466821969,
      "write_runs_s": [
@@ -3120,7 +3120,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.default.parquet",
+     "file": "$SCRATCH/t05_tardis_trades/t05_tardis_trades.default.parquet",
      "bytes": 27189530,
      "write_s": 0.3293562768958509,
      "write_runs_s": [
@@ -3130,7 +3130,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.tuned.parquet",
+     "file": "$SCRATCH/t05_tardis_trades/t05_tardis_trades.tuned.parquet",
      "bytes": 24034914,
      "write_s": 0.5922894459217787,
      "write_runs_s": [
@@ -3140,7 +3140,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.tpq.parquet",
+     "file": "$SCRATCH/t05_tardis_trades/t05_tardis_trades.tpq.parquet",
      "bytes": 5205024,
      "write_s": 1.6608788040466607,
      "write_runs_s": [
@@ -3151,12 +3151,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.dbn",
+     "file": "$SCRATCH/t05_tardis_trades/t05_tardis_trades.dbn",
      "bytes": 94077536,
      "write_s": 0.40774762397632003
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.dbn.zst",
+     "file": "$SCRATCH/t05_tardis_trades/t05_tardis_trades.dbn.zst",
      "bytes": 17109529,
      "write_s": 0.40774762397632003,
      "note": "write time covers both files (records + zstd transcode)"
@@ -3529,7 +3529,7 @@
       ],
       "per_s": 54767444.59631342,
       "cycles_per_unit": 81.15319707787867,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t05_tardis_trades/t05_tardis_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.324,
        0.387,
@@ -3567,7 +3567,7 @@
       ],
       "per_s": 345573861.48348016,
       "cycles_per_unit": 12.839787422714707,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t05_tardis_trades/t05_tardis_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.284,
        0.207,
@@ -3605,7 +3605,7 @@
       ],
       "per_s": 21118842.22110354,
       "cycles_per_unit": 209.14140185494907,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t05_tardis_trades/t05_tardis_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t05_tardis_trades/t05_tardis_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.281,
        0.021
@@ -3649,7 +3649,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.aura",
+     "file": "$SCRATCH/t06_tardis_quotes/t06_tardis_quotes.aura",
      "bytes": 4592843,
      "write_s": 0.15414427407085896,
      "write_runs_s": [
@@ -3660,7 +3660,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.default.parquet",
+     "file": "$SCRATCH/t06_tardis_quotes/t06_tardis_quotes.default.parquet",
      "bytes": 20687707,
      "write_s": 0.17739598406478763,
      "write_runs_s": [
@@ -3670,7 +3670,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.tuned.parquet",
+     "file": "$SCRATCH/t06_tardis_quotes/t06_tardis_quotes.tuned.parquet",
      "bytes": 26363846,
      "write_s": 0.36033829720690846,
      "write_runs_s": [
@@ -3680,7 +3680,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.tpq.parquet",
+     "file": "$SCRATCH/t06_tardis_quotes/t06_tardis_quotes.tpq.parquet",
      "bytes": 5096014,
      "write_s": 1.3728111609816551,
      "write_runs_s": [
@@ -3691,12 +3691,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.dbn",
+     "file": "$SCRATCH/t06_tardis_quotes/t06_tardis_quotes.dbn",
      "bytes": 96800208,
      "write_s": 0.6473768609575927
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.dbn.zst",
+     "file": "$SCRATCH/t06_tardis_quotes/t06_tardis_quotes.dbn.zst",
      "bytes": 16454233,
      "write_s": 0.6473768609575927,
      "note": "write time covers both files (records + zstd transcode)"
@@ -4062,7 +4062,7 @@
       ],
       "per_s": 36151218.92995767,
       "cycles_per_unit": 118.45471119445355,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.dbn --kind mbp1 --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t06_tardis_quotes/t06_tardis_quotes.dbn --kind mbp1 --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.237,
        0.092
@@ -4099,7 +4099,7 @@
       ],
       "per_s": 140375840.34013152,
       "cycles_per_unit": 29.324531136751126,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.dbn --kind mbp1 --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t06_tardis_quotes/t06_tardis_quotes.dbn --kind mbp1 --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.16,
        0.17,
@@ -4137,7 +4137,7 @@
       ],
       "per_s": 15046657.033498058,
       "cycles_per_unit": 287.275430350884,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t06_tardis_quotes/t06_tardis_quotes.dbn.zst --kind mbp1 --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t06_tardis_quotes/t06_tardis_quotes.dbn.zst --kind mbp1 --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.271,
        0.447,
@@ -4182,7 +4182,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t07_tardis_book25/t07_tardis_book25.aura",
+     "file": "$SCRATCH/t07_tardis_book25/t07_tardis_book25.aura",
      "bytes": 2269620,
      "write_s": 0.9463972002267838,
      "write_runs_s": [
@@ -4193,7 +4193,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t07_tardis_book25/t07_tardis_book25.default.parquet",
+     "file": "$SCRATCH/t07_tardis_book25/t07_tardis_book25.default.parquet",
      "bytes": 15782574,
      "write_s": 0.2513182279653847,
      "write_runs_s": [
@@ -4203,7 +4203,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t07_tardis_book25/t07_tardis_book25.tuned.parquet",
+     "file": "$SCRATCH/t07_tardis_book25/t07_tardis_book25.tuned.parquet",
      "bytes": 25273853,
      "write_s": 0.37400329299271107,
      "write_runs_s": [
@@ -4213,7 +4213,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t07_tardis_book25/t07_tardis_book25.tpq.parquet",
+     "file": "$SCRATCH/t07_tardis_book25/t07_tardis_book25.tpq.parquet",
      "bytes": 5178465,
      "write_s": 2.506069224793464,
      "write_runs_s": [
@@ -4224,11 +4224,11 @@
      "exact": true
     },
     "dbn": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t07_tardis_book25.mbo.dbn",
+     "file": "$BIG_DIR/t07_tardis_book25.mbo.dbn",
      "bytes": 571200128
     },
     "dbn_zst": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t07_tardis_book25.mbo.dbn.zst",
+     "file": "$BIG_DIR/t07_tardis_book25.mbo.dbn.zst",
      "bytes": 12602581
     }
    },
@@ -4735,7 +4735,7 @@
       ],
       "per_s": 63203512.801670134,
       "cycles_per_unit": 70.25527598039216,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t07_tardis_book25.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t07_tardis_book25.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.123,
        0.47,
@@ -4773,7 +4773,7 @@
       ],
       "per_s": 344473191.06995803,
       "cycles_per_unit": 13.055263823529412,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t07_tardis_book25.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t07_tardis_book25.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.164,
        0.129,
@@ -4811,7 +4811,7 @@
       ],
       "per_s": 24614801.820040647,
       "cycles_per_unit": 171.11394970588236,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t07_tardis_book25.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t07_tardis_book25.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.218,
        0.19,
@@ -5770,7 +5770,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.aura",
+     "file": "$SCRATCH/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.aura",
      "bytes": 735758,
      "write_s": 0.08865175116807222,
      "write_runs_s": [
@@ -5781,7 +5781,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.default.parquet",
+     "file": "$SCRATCH/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.default.parquet",
      "bytes": 3254532,
      "write_s": 0.030016801320016384,
      "write_runs_s": [
@@ -5791,7 +5791,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.tuned.parquet",
+     "file": "$SCRATCH/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.tuned.parquet",
      "bytes": 2393276,
      "write_s": 0.03531245794147253,
      "write_runs_s": [
@@ -5801,7 +5801,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.tpq.parquet",
+     "file": "$SCRATCH/t08_tardis_deriv_ticker/t08_tardis_deriv_ticker.tpq.parquet",
      "bytes": 881795,
      "write_s": 0.191036659758538,
      "write_runs_s": [
@@ -6092,7 +6092,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t09_lake_trades/t09_lake_trades.aura",
+     "file": "$SCRATCH/t09_lake_trades/t09_lake_trades.aura",
      "bytes": 10730133,
      "write_s": 0.2584449867717922,
      "write_runs_s": [
@@ -6103,7 +6103,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t09_lake_trades/t09_lake_trades.default.parquet",
+     "file": "$SCRATCH/t09_lake_trades/t09_lake_trades.default.parquet",
      "bytes": 39583371,
      "write_s": 0.33460017340257764,
      "write_runs_s": [
@@ -6113,7 +6113,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t09_lake_trades/t09_lake_trades.tuned.parquet",
+     "file": "$SCRATCH/t09_lake_trades/t09_lake_trades.tuned.parquet",
      "bytes": 46448641,
      "write_s": 0.7462442750111222,
      "write_runs_s": [
@@ -6123,7 +6123,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t09_lake_trades/t09_lake_trades.tpq.parquet",
+     "file": "$SCRATCH/t09_lake_trades/t09_lake_trades.tpq.parquet",
      "bytes": 11921479,
      "write_s": 1.943987064063549,
      "write_runs_s": [
@@ -6413,7 +6413,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t10_lake_l1/t10_lake_l1.aura",
+     "file": "$SCRATCH/t10_lake_l1/t10_lake_l1.aura",
      "bytes": 4319818,
      "write_s": 0.13792829122394323,
      "write_runs_s": [
@@ -6424,7 +6424,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t10_lake_l1/t10_lake_l1.default.parquet",
+     "file": "$SCRATCH/t10_lake_l1/t10_lake_l1.default.parquet",
      "bytes": 11051601,
      "write_s": 0.09962274832651019,
      "write_runs_s": [
@@ -6434,7 +6434,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t10_lake_l1/t10_lake_l1.tuned.parquet",
+     "file": "$SCRATCH/t10_lake_l1/t10_lake_l1.tuned.parquet",
      "bytes": 17767972,
      "write_s": 0.18325856886804104,
      "write_runs_s": [
@@ -6444,7 +6444,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t10_lake_l1/t10_lake_l1.tpq.parquet",
+     "file": "$SCRATCH/t10_lake_l1/t10_lake_l1.tpq.parquet",
      "bytes": 4499215,
      "write_s": 0.7373221539892256,
      "write_runs_s": [
@@ -6728,7 +6728,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t11_lake_book20/t11_lake_book20.aura",
+     "file": "$SCRATCH/t11_lake_book20/t11_lake_book20.aura",
      "bytes": 4069696,
      "write_s": 0.42597151175141335,
      "write_runs_s": [
@@ -6739,7 +6739,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t11_lake_book20/t11_lake_book20.default.parquet",
+     "file": "$SCRATCH/t11_lake_book20/t11_lake_book20.default.parquet",
      "bytes": 20707983,
      "write_s": 0.24658705294132233,
      "write_runs_s": [
@@ -6749,7 +6749,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t11_lake_book20/t11_lake_book20.tuned.parquet",
+     "file": "$SCRATCH/t11_lake_book20/t11_lake_book20.tuned.parquet",
      "bytes": 20140785,
      "write_s": 0.31727467896416783,
      "write_runs_s": [
@@ -6759,7 +6759,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t11_lake_book20/t11_lake_book20.tpq.parquet",
+     "file": "$SCRATCH/t11_lake_book20/t11_lake_book20.tpq.parquet",
      "bytes": 5678048,
      "write_s": 1.8320799828507006,
      "write_runs_s": [
@@ -6770,11 +6770,11 @@
      "exact": true
     },
     "dbn": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t11_lake_book20.mbo.dbn",
+     "file": "$BIG_DIR/t11_lake_book20.mbo.dbn",
      "bytes": 322992224
     },
     "dbn_zst": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t11_lake_book20.mbo.dbn.zst",
+     "file": "$BIG_DIR/t11_lake_book20.mbo.dbn.zst",
      "bytes": 13313761
     }
    },
@@ -7256,7 +7256,7 @@
       ],
       "per_s": 32389614.22154229,
       "cycles_per_unit": 103.11313941255082,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t11_lake_book20.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 6",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t11_lake_book20.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 6",
       "attempt_spreads": [
        0.071
       ],
@@ -7292,7 +7292,7 @@
       ],
       "per_s": 199526495.60739887,
       "cycles_per_unit": 18.96352316931,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t11_lake_book20.mbo.dbn --kind mbo --mode raw --rounds 7 --core 6",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t11_lake_book20.mbo.dbn --kind mbo --mode raw --rounds 7 --core 6",
       "attempt_spreads": [
        0.196,
        0.299,
@@ -7330,7 +7330,7 @@
       ],
       "per_s": 18856423.29803712,
       "cycles_per_unit": 211.90936880387315,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t11_lake_book20.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 6 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t11_lake_book20.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 6 --zstd",
       "attempt_spreads": [
        0.121,
        0.128,
@@ -8279,7 +8279,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t12_lake_book_updates/t12_lake_book_updates.aura",
+     "file": "$SCRATCH/t12_lake_book_updates/t12_lake_book_updates.aura",
      "bytes": 10735069,
      "write_s": 0.7041594851762056,
      "write_runs_s": [
@@ -8290,7 +8290,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t12_lake_book_updates/t12_lake_book_updates.default.parquet",
+     "file": "$SCRATCH/t12_lake_book_updates/t12_lake_book_updates.default.parquet",
      "bytes": 43660451,
      "write_s": 0.4673426588997245,
      "write_runs_s": [
@@ -8300,7 +8300,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t12_lake_book_updates/t12_lake_book_updates.tuned.parquet",
+     "file": "$SCRATCH/t12_lake_book_updates/t12_lake_book_updates.tuned.parquet",
      "bytes": 50119966,
      "write_s": 0.652080724015832,
      "write_runs_s": [
@@ -8310,7 +8310,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t12_lake_book_updates/t12_lake_book_updates.tpq.parquet",
+     "file": "$SCRATCH/t12_lake_book_updates/t12_lake_book_updates.tpq.parquet",
      "bytes": 14779626,
      "write_s": 2.893347685225308,
      "write_runs_s": [
@@ -8321,11 +8321,11 @@
      "exact": true
     },
     "dbn": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t12_lake_book_updates.mbo.dbn",
+     "file": "$BIG_DIR/t12_lake_book_updates.mbo.dbn",
      "bytes": 220826664
     },
     "dbn_zst": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t12_lake_book_updates.mbo.dbn.zst",
+     "file": "$BIG_DIR/t12_lake_book_updates.mbo.dbn.zst",
      "bytes": 35556724
     }
    },
@@ -8731,7 +8731,7 @@
       ],
       "per_s": 29370812.61777411,
       "cycles_per_unit": 109.16832951634038,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t12_lake_book_updates.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 7",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t12_lake_book_updates.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 7",
       "attempt_spreads": [
        0.109,
        0.316,
@@ -8769,7 +8769,7 @@
       ],
       "per_s": 233465870.1903733,
       "cycles_per_unit": 18.640944927017287,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t12_lake_book_updates.mbo.dbn --kind mbo --mode raw --rounds 7 --core 7",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t12_lake_book_updates.mbo.dbn --kind mbo --mode raw --rounds 7 --core 7",
       "attempt_spreads": [
        0.239,
        0.068
@@ -8806,7 +8806,7 @@
       ],
       "per_s": 14223790.827131264,
       "cycles_per_unit": 302.60082732086147,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t12_lake_book_updates.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 7 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t12_lake_book_updates.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 7 --zstd",
       "attempt_spreads": [
        0.17,
        0.358,
@@ -9952,7 +9952,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.aura",
+     "file": "$SCRATCH/t13_nyse_trades/t13_nyse_trades.aura",
      "bytes": 3128690,
      "write_s": 0.19497872004285455,
      "write_runs_s": [
@@ -9963,7 +9963,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.default.parquet",
+     "file": "$SCRATCH/t13_nyse_trades/t13_nyse_trades.default.parquet",
      "bytes": 15491772,
      "write_s": 0.16114714974537492,
      "write_runs_s": [
@@ -9973,7 +9973,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.tuned.parquet",
+     "file": "$SCRATCH/t13_nyse_trades/t13_nyse_trades.tuned.parquet",
      "bytes": 14569193,
      "write_s": 0.2851105583831668,
      "write_runs_s": [
@@ -9983,7 +9983,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.tpq.parquet",
+     "file": "$SCRATCH/t13_nyse_trades/t13_nyse_trades.tpq.parquet",
      "bytes": 4778052,
      "write_s": 0.8636680953204632,
      "write_runs_s": [
@@ -9994,12 +9994,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.dbn",
+     "file": "$SCRATCH/t13_nyse_trades/t13_nyse_trades.dbn",
      "bytes": 35915744,
      "write_s": 0.15576002281159163
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.dbn.zst",
+     "file": "$SCRATCH/t13_nyse_trades/t13_nyse_trades.dbn.zst",
      "bytes": 7076402,
      "write_s": 0.15576002281159163,
      "note": "write time covers both files (records + zstd transcode)"
@@ -10374,7 +10374,7 @@
       ],
       "per_s": 66623458.528601736,
       "cycles_per_unit": 66.56968868360771,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t13_nyse_trades/t13_nyse_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.299,
        0.17,
@@ -10412,7 +10412,7 @@
       ],
       "per_s": 447938056.0747216,
       "cycles_per_unit": 10.085986886595514,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t13_nyse_trades/t13_nyse_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.219,
        0.11,
@@ -10450,7 +10450,7 @@
       ],
       "per_s": 13898767.557609638,
       "cycles_per_unit": 317.46564614122167,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t13_nyse_trades/t13_nyse_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t13_nyse_trades/t13_nyse_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.211,
        0.105,
@@ -10495,7 +10495,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.aura",
+     "file": "$SCRATCH/t14_nyse_bbo/t14_nyse_bbo.aura",
      "bytes": 21400837,
      "write_s": 0.9688402931205928,
      "write_runs_s": [
@@ -10506,7 +10506,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.default.parquet",
+     "file": "$SCRATCH/t14_nyse_bbo/t14_nyse_bbo.default.parquet",
      "bytes": 97887152,
      "write_s": 0.9153737677261233,
      "write_runs_s": [
@@ -10516,7 +10516,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.tuned.parquet",
+     "file": "$SCRATCH/t14_nyse_bbo/t14_nyse_bbo.tuned.parquet",
      "bytes": 107356013,
      "write_s": 2.04333856375888,
      "write_runs_s": [
@@ -10526,7 +10526,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.tpq.parquet",
+     "file": "$SCRATCH/t14_nyse_bbo/t14_nyse_bbo.tpq.parquet",
      "bytes": 41431138,
      "write_s": 5.769144515041262,
      "write_runs_s": [
@@ -10535,12 +10535,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.dbn",
+     "file": "$SCRATCH/t14_nyse_bbo/t14_nyse_bbo.dbn",
      "bytes": 392651808,
      "write_s": 1.9166032848879695
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.dbn.zst",
+     "file": "$SCRATCH/t14_nyse_bbo/t14_nyse_bbo.dbn.zst",
      "bytes": 58759014,
      "write_s": 1.9166032848879695,
      "note": "write time covers both files (records + zstd transcode)"
@@ -10560,7 +10560,7 @@
     "bid_price": "double",
     "bid_volume": "int64",
     "quote_condition": "string",
-    "rpi_indicator": "string"
+    "last_text_column": "string"
    },
    "aura_api": "aura.write(path, table)",
    "aura_info": {
@@ -10580,7 +10580,7 @@
     "dropped_columns": [
      "symbol_seq",
      "quote_condition",
-     "rpi_indicator"
+     "last_text_column"
     ],
     "lossy": []
    },
@@ -10916,7 +10916,7 @@
       ],
       "per_s": 61762453.44375145,
       "cycles_per_unit": 71.98054907087116,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.dbn --kind mbp1 --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t14_nyse_bbo/t14_nyse_bbo.dbn --kind mbp1 --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.144,
        0.195,
@@ -10954,7 +10954,7 @@
       ],
       "per_s": 298164405.562727,
       "cycles_per_unit": 15.275967748310666,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.dbn --kind mbp1 --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t14_nyse_bbo/t14_nyse_bbo.dbn --kind mbp1 --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.222,
        0.108,
@@ -10992,7 +10992,7 @@
       ],
       "per_s": 16781552.54565109,
       "cycles_per_unit": 266.5009948766805,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t14_nyse_bbo/t14_nyse_bbo.dbn.zst --kind mbp1 --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t14_nyse_bbo/t14_nyse_bbo.dbn.zst --kind mbp1 --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.064
       ],
@@ -11035,7 +11035,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.aura",
+     "file": "$SCRATCH/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.aura",
      "bytes": 101928,
      "write_s": 0.04381588101387024,
      "write_runs_s": [
@@ -11046,7 +11046,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.default.parquet",
+     "file": "$SCRATCH/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.default.parquet",
      "bytes": 388553,
      "write_s": 0.00469584483653307,
      "write_runs_s": [
@@ -11056,7 +11056,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.tuned.parquet",
+     "file": "$SCRATCH/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.tuned.parquet",
      "bytes": 206515,
      "write_s": 0.002484675031155348,
      "write_runs_s": [
@@ -11066,7 +11066,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.tpq.parquet",
+     "file": "$SCRATCH/t15_aperiodic_ohlcv/t15_aperiodic_ohlcv.tpq.parquet",
      "bytes": 107697,
      "write_s": 0.032789051067084074,
      "write_runs_s": [
@@ -11357,7 +11357,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t16_aperiodic_flow/t16_aperiodic_flow.aura",
+     "file": "$SCRATCH/t16_aperiodic_flow/t16_aperiodic_flow.aura",
      "bytes": 333553,
      "write_s": 0.45028567034751177,
      "write_runs_s": [
@@ -11368,7 +11368,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t16_aperiodic_flow/t16_aperiodic_flow.default.parquet",
+     "file": "$SCRATCH/t16_aperiodic_flow/t16_aperiodic_flow.default.parquet",
      "bytes": 1489259,
      "write_s": 0.011688800994306803,
      "write_runs_s": [
@@ -11378,7 +11378,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t16_aperiodic_flow/t16_aperiodic_flow.tuned.parquet",
+     "file": "$SCRATCH/t16_aperiodic_flow/t16_aperiodic_flow.tuned.parquet",
      "bytes": 888801,
      "write_s": 0.006347275339066982,
      "write_runs_s": [
@@ -11388,7 +11388,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t16_aperiodic_flow/t16_aperiodic_flow.tpq.parquet",
+     "file": "$SCRATCH/t16_aperiodic_flow/t16_aperiodic_flow.tpq.parquet",
      "bytes": 732606,
      "write_s": 0.1076081832870841,
      "write_runs_s": [
@@ -11710,7 +11710,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.aura",
+     "file": "$SCRATCH/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.aura",
      "bytes": 543152,
      "write_s": 0.19740228401497006,
      "write_runs_s": [
@@ -11721,7 +11721,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.default.parquet",
+     "file": "$SCRATCH/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.default.parquet",
      "bytes": 1117412,
      "write_s": 0.009698994923382998,
      "write_runs_s": [
@@ -11731,7 +11731,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.tuned.parquet",
+     "file": "$SCRATCH/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.tuned.parquet",
      "bytes": 647372,
      "write_s": 0.003295060247182846,
      "write_runs_s": [
@@ -11741,7 +11741,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.tpq.parquet",
+     "file": "$SCRATCH/t17_aperiodic_l2_liquidity/t17_aperiodic_l2_liquidity.tpq.parquet",
      "bytes": 557506,
      "write_s": 0.06856137793511152,
      "write_runs_s": [
@@ -12041,7 +12041,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t18_aperiodic_funding/t18_aperiodic_funding.aura",
+     "file": "$SCRATCH/t18_aperiodic_funding/t18_aperiodic_funding.aura",
      "bytes": 13040,
      "write_s": 0.007491086144000292,
      "write_runs_s": [
@@ -12052,7 +12052,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t18_aperiodic_funding/t18_aperiodic_funding.default.parquet",
+     "file": "$SCRATCH/t18_aperiodic_funding/t18_aperiodic_funding.default.parquet",
      "bytes": 109868,
      "write_s": 0.0014721360057592392,
      "write_runs_s": [
@@ -12062,7 +12062,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t18_aperiodic_funding/t18_aperiodic_funding.tuned.parquet",
+     "file": "$SCRATCH/t18_aperiodic_funding/t18_aperiodic_funding.tuned.parquet",
      "bytes": 73994,
      "write_s": 0.0017533223144710064,
      "write_runs_s": [
@@ -12072,7 +12072,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t18_aperiodic_funding/t18_aperiodic_funding.tpq.parquet",
+     "file": "$SCRATCH/t18_aperiodic_funding/t18_aperiodic_funding.tpq.parquet",
      "bytes": 13269,
      "write_s": 0.009626793675124645,
      "write_runs_s": [
@@ -12359,7 +12359,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t19_bybit_book_updates/t19_bybit_book_updates.aura",
+     "file": "$SCRATCH/t19_bybit_book_updates/t19_bybit_book_updates.aura",
      "bytes": 11464900,
      "write_s": 1.097909473348409,
      "write_runs_s": [
@@ -12370,7 +12370,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t19_bybit_book_updates/t19_bybit_book_updates.default.parquet",
+     "file": "$SCRATCH/t19_bybit_book_updates/t19_bybit_book_updates.default.parquet",
      "bytes": 44779050,
      "write_s": 0.940305938012898,
      "write_runs_s": [
@@ -12380,7 +12380,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t19_bybit_book_updates/t19_bybit_book_updates.tuned.parquet",
+     "file": "$SCRATCH/t19_bybit_book_updates/t19_bybit_book_updates.tuned.parquet",
      "bytes": 61861754,
      "write_s": 1.2355111576616764,
      "write_runs_s": [
@@ -12390,7 +12390,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t19_bybit_book_updates/t19_bybit_book_updates.tpq.parquet",
+     "file": "$SCRATCH/t19_bybit_book_updates/t19_bybit_book_updates.tpq.parquet",
      "bytes": 16288323,
      "write_s": 4.58969972608611,
      "write_runs_s": [
@@ -12401,11 +12401,11 @@
      "exact": true
     },
     "dbn": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t19_bybit_book_updates.mbo.dbn",
+     "file": "$BIG_DIR/t19_bybit_book_updates.mbo.dbn",
      "bytes": 336000184
     },
     "dbn_zst": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t19_bybit_book_updates.mbo.dbn.zst",
+     "file": "$BIG_DIR/t19_bybit_book_updates.mbo.dbn.zst",
      "bytes": 42172785
     }
    },
@@ -12816,7 +12816,7 @@
       ],
       "per_s": 70317597.93344115,
       "cycles_per_unit": 63.48329825278363,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t19_bybit_book_updates.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t19_bybit_book_updates.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.085
       ],
@@ -12852,7 +12852,7 @@
       ],
       "per_s": 442030866.2735294,
       "cycles_per_unit": 10.260811123198145,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t19_bybit_book_updates.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t19_bybit_book_updates.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.212,
        0.219,
@@ -12890,7 +12890,7 @@
       ],
       "per_s": 22823545.45179176,
       "cycles_per_unit": 195.40942693176217,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t19_bybit_book_updates.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t19_bybit_book_updates.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.306,
        0.214,
@@ -14021,7 +14021,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t20_bybit_book25/t20_bybit_book25.aura",
+     "file": "$SCRATCH/t20_bybit_book25/t20_bybit_book25.aura",
      "bytes": 4244859,
      "write_s": 1.5001552337780595,
      "write_runs_s": [
@@ -14032,7 +14032,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t20_bybit_book25/t20_bybit_book25.default.parquet",
+     "file": "$SCRATCH/t20_bybit_book25/t20_bybit_book25.default.parquet",
      "bytes": 32169918,
      "write_s": 0.6159484009258449,
      "write_runs_s": [
@@ -14042,7 +14042,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t20_bybit_book25/t20_bybit_book25.tuned.parquet",
+     "file": "$SCRATCH/t20_bybit_book25/t20_bybit_book25.tuned.parquet",
      "bytes": 55876906,
      "write_s": 1.0589486076496542,
      "write_runs_s": [
@@ -14052,7 +14052,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t20_bybit_book25/t20_bybit_book25.tpq.parquet",
+     "file": "$SCRATCH/t20_bybit_book25/t20_bybit_book25.tpq.parquet",
      "bytes": 11524897,
      "write_s": 7.604060713201761,
      "write_runs_s": [
@@ -14061,11 +14061,11 @@
      "exact": true
     },
     "dbn": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t20_bybit_book25.mbo.dbn",
+     "file": "$BIG_DIR/t20_bybit_book25.mbo.dbn",
      "bytes": 1428000128
     },
     "dbn_zst": {
-     "file": "/media/anton/data/aura-run-archive/bench4/mbo/t20_bybit_book25.mbo.dbn.zst",
+     "file": "$BIG_DIR/t20_bybit_book25.mbo.dbn.zst",
      "bytes": 26815127
     }
    },
@@ -14568,7 +14568,7 @@
       ],
       "per_s": 68006534.43052961,
       "cycles_per_unit": 65.60422192156862,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t20_bybit_book25.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t20_bybit_book25.mbo.dbn --kind mbo --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.096
       ],
@@ -14604,7 +14604,7 @@
       ],
       "per_s": 360045540.25426334,
       "cycles_per_unit": 12.523355254901961,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t20_bybit_book25.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t20_bybit_book25.mbo.dbn --kind mbo --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.307,
        0.372,
@@ -14642,7 +14642,7 @@
       ],
       "per_s": 29896044.20889144,
       "cycles_per_unit": 148.57233725490195,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /media/anton/data/aura-run-archive/bench4/mbo/t20_bybit_book25.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $BIG_DIR/t20_bybit_book25.mbo.dbn.zst --kind mbo --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.227,
        0.397,
@@ -15594,7 +15594,7 @@
    "row_groups": null,
    "formats": {
     "aura": {
-     "file": "/dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.aura",
+     "file": "$SCRATCH/t21_bybit_trades/t21_bybit_trades.aura",
      "bytes": 15314404,
      "write_s": 0.6150127332657576,
      "write_runs_s": [
@@ -15605,7 +15605,7 @@
      "exact": true
     },
     "parquet_default": {
-     "file": "/dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.default.parquet",
+     "file": "$SCRATCH/t21_bybit_trades/t21_bybit_trades.default.parquet",
      "bytes": 38288378,
      "write_s": 0.23038048902526498,
      "write_runs_s": [
@@ -15615,7 +15615,7 @@
      ]
     },
     "parquet_tuned": {
-     "file": "/dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.tuned.parquet",
+     "file": "$SCRATCH/t21_bybit_trades/t21_bybit_trades.tuned.parquet",
      "bytes": 26546969,
      "write_s": 0.4507536068558693,
      "write_runs_s": [
@@ -15625,7 +15625,7 @@
      ]
     },
     "tparquet": {
-     "file": "/dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.tpq.parquet",
+     "file": "$SCRATCH/t21_bybit_trades/t21_bybit_trades.tpq.parquet",
      "bytes": 19323724,
      "write_s": 1.7140363338403404,
      "write_runs_s": [
@@ -15636,12 +15636,12 @@
      "exact": true
     },
     "dbn": {
-     "file": "/dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.dbn",
+     "file": "$SCRATCH/t21_bybit_trades/t21_bybit_trades.dbn",
      "bytes": 42861248,
      "write_s": 0.26964436704292893
     },
     "dbn_zst": {
-     "file": "/dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.dbn.zst",
+     "file": "$SCRATCH/t21_bybit_trades/t21_bybit_trades.dbn.zst",
      "bytes": 4862305,
      "write_s": 0.26964436704292893,
      "note": "write time covers both files (records + zstd transcode)"
@@ -16012,7 +16012,7 @@
       ],
       "per_s": 72253508.55622369,
       "cycles_per_unit": 61.511682755840255,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t21_bybit_trades/t21_bybit_trades.dbn --kind trades --mode decoder --rounds 7 --core 2",
       "attempt_spreads": [
        0.115,
        0.117,
@@ -16050,7 +16050,7 @@
       ],
       "per_s": 396604517.42023623,
       "cycles_per_unit": 11.351357314041257,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t21_bybit_trades/t21_bybit_trades.dbn --kind trades --mode raw --rounds 7 --core 2",
       "attempt_spreads": [
        0.328,
        0.265,
@@ -16088,7 +16088,7 @@
       ],
       "per_s": 27009678.553851224,
       "cycles_per_unit": 164.84002060608776,
-      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter /dev/shm/aura-run/bench4/files/t21_bybit_trades/t21_bybit_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
+      "command": "/dev/shm/aura-run/bench4/cargo-target/release/dbn-iter $SCRATCH/t21_bybit_trades/t21_bybit_trades.dbn.zst --kind trades --mode decoder --rounds 7 --core 2 --zstd",
       "attempt_spreads": [
        0.242,
        0.154,
@@ -16126,5 +16126,5 @@
    ]
   }
  },
- "aura_label": "main at 50177c1, before the book rework"
+ "aura_label": "main at 06bafb4, before the book rework"
 }
