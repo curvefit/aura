@@ -36,6 +36,14 @@ Reported by @lainlarp in #13 to #28.
 - Copy symbols stay on in lanes that also carry special codes, and run-length coding is tried for runs of
   two rows.
 
+### Speed
+
+- Decimal columns read as doubles are scaled with an FMA sequence (`q0 = t * inv; r = t - q0 * 10^s;
+  q = q0 + r * inv`, `inv` = the rounded reciprocal of 10^s) instead of a vector division, where the CPU has
+  FMA. It gives exactly the correctly rounded quotient `t / 10^s` for every tick `|t| <= 2^51` and scale
+  0 to 18 (larger ticks still divide); `python/tests/test_scale_exact.py` checks the hard cases.
+  Scale 0 skips the division.
+
 ### Benchmarks
 
 - `bench/compare.py` and `bench/datasets.md` compare Aura with Parquet, Arrow IPC, DBN and CSV.gz on

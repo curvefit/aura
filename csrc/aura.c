@@ -38,6 +38,10 @@
 #endif
 #if defined(__AVX2__) && !defined(AURA_NO_SIMD)
 #define AURA_HAS_AVX2 1
+#if defined(__GNUC__) || defined(__clang__)
+#define AURA_HAS_X86_DISPATCH 1
+#define AURA_TARGET_FMA    __attribute__((target("avx2,fma,bmi2")))
+#endif
 #endif
 #elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN) && !defined(AURA_NO_SIMD)
 #include <arm_neon.h>
@@ -114,6 +118,16 @@ static const uint64_t P10U[20] = {
 static const double P10D[23] = {
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
     1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+/* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18.
+   Used with Markstein's exact 3-instruction FMA sequence (q0 = x * inv; rem = x - q0 * 10^s; q = q0 + rem * inv),
+   which is bit-for-bit identical to x / 10^s for all integers |x| <= 2^53 and 0 <= s <= 18. */
+static const double INV_P10D[19] = {
+    1.0 / 1e0,  1.0 / 1e1,  1.0 / 1e2,  1.0 / 1e3,  1.0 / 1e4,
+    1.0 / 1e5,  1.0 / 1e6,  1.0 / 1e7,  1.0 / 1e8,  1.0 / 1e9,
+    1.0 / 1e10, 1.0 / 1e11, 1.0 / 1e12, 1.0 / 1e13, 1.0 / 1e14,
+    1.0 / 1e15, 1.0 / 1e16, 1.0 / 1e17, 1.0 / 1e18
 };
 
 static inline int mask_has(const AuraMask *m, uint32_t i) { return (int)((m->w[i >> 6] >> (i & 63)) & 1ULL); }
@@ -610,9 +624,24 @@ uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
     return ~crc_tables(c, p, n);
 }
 
+#ifdef AURA_HAS_AVX2
+static uint32_t g_il_lut[256][8];
+static int g_has_fma = 0;
+static pthread_once_t g_il_once = PTHREAD_ONCE_INIT;
+static void il_lut_init(void) {
+    for (int m = 0; m < 256; m++)
+        for (int j = 0; j < 8; j++)
+            g_il_lut[m][j] = (uint32_t)__builtin_popcount((unsigned)m & ((1u << j) - 1));
+#ifdef AURA_HAS_X86_DISPATCH
+    g_has_fma = __builtin_cpu_supports("fma") != 0;
+#endif
+}
+#endif
+
 const char *aura_simd(void) {
 #if defined(AURA_HAS_AVX2)
-    return "avx2";
+    pthread_once(&g_il_once, il_lut_init);
+    return g_has_fma ? "avx2+fma" : "avx2";
 #elif defined(AURA_HAS_NEON)
     pthread_once(&g_crc_once, crc_init); /* reads the CPU's CRC32 / PMULL support where that is not fixed */
     static const char *const names[4] = {"neon", "neon+crc32", "neon+pmull", "neon+crc32+pmull"};
@@ -803,16 +832,6 @@ static int read_freq_table(BufR *r, uint32_t *f, uint32_t *cum, int S, uint32_t 
     if (r->err || sum != total) return -1;
     return 1;
 }
-
-#ifdef AURA_HAS_AVX2
-static uint32_t g_il_lut[256][8];
-static pthread_once_t g_il_once = PTHREAD_ONCE_INIT;
-static void il_lut_init(void) {
-    for (int m = 0; m < 256; m++)
-        for (int j = 0; j < 8; j++)
-            g_il_lut[m][j] = (uint32_t)__builtin_popcount((unsigned)m & ((1u << j) - 1));
-}
-#endif
 
 typedef struct {
     uint64_t rcp;
@@ -3381,71 +3400,146 @@ static void simd_prefix_xor_u8(const int64_t *restrict flips, uint8_t *restrict 
 #endif
 }
 
-/* Write int64 or scaled float64 column to caller output buffer (with bias-magic AVX2 & optional NT stream) */
-static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
-                             uint8_t scale, int out_is_f64, void *dst_base, uint8_t *dst_nulls_base,
-                             int64_t dst_offset, int use_nt) {
-    (void)use_nt; /* streaming stores exist only in the AVX2 build */
-    if (dst_nulls_base && nulls) memcpy(dst_nulls_base + dst_offset, nulls, (size_t)n);
-    else if (dst_nulls_base) memset(dst_nulls_base + dst_offset, 0, (size_t)n);
-    if (!dst_base || n <= 0) return;
 
-    if (!out_is_f64) {
-        int64_t *dst = (int64_t *)dst_base + dst_offset;
+
+static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *restrict dst, int use_nt, int do_fence) {
+    (void)use_nt; (void)do_fence;
+    if (n <= 0) return;
 #ifdef AURA_HAS_AVX2
-        if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
-            int64_t i = 0;
-            while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) { dst[i] = src[i]; i++; }
-            for (; i + 4 <= n; i += 4)
-                _mm256_stream_si256((__m256i *)(dst + i), _mm256_loadu_si256((const __m256i *)(src + i)));
-            for (; i < n; i++) dst[i] = src[i];
-            _mm_sfence();
-            return;
-        }
+    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
+        int64_t i = 0;
+        while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) { dst[i] = src[i]; i++; }
+        for (; i + 4 <= n; i += 4)
+            _mm256_stream_si256((__m256i *)(dst + i), _mm256_loadu_si256((const __m256i *)(src + i)));
+        for (; i < n; i++) dst[i] = src[i];
+        if (do_fence) _mm_sfence();
+        return;
+    }
 #endif
-        memcpy(dst, src, sizeof(int64_t) * (size_t)n);
-        return;
-    }
+    memcpy(dst, src, sizeof(int64_t) * (size_t)n);
+}
 
-    double *dst = (double *)dst_base + dst_offset;
-    if (scale == 255) {
-        /* Raw IEEE-754 bits stored in int64 */
-        memcpy(dst, src, sizeof(double) * (size_t)n);
-        if (nulls) for (int64_t i = 0; i < n; i++) if (nulls[i]) dst[i] = NAN;
-        return;
-    }
-
-    /* True division, not multiplication by a reciprocal: t / 10^s is correctly rounded, t * (1 / 10^s)
-       is off by one ULP for roughly a third of decimal values. */
-    double p10 = P10D[scale <= 22 ? scale : 0];
+#ifdef AURA_HAS_X86_DISPATCH
+/* ticks / 10^scale as doubles. True division, never a plain multiplication by the reciprocal: t / 10^s is
+   correctly rounded, t * (1 / 10^s) is off by one ULP for roughly a third of decimal values. The FMA sequence
+   below (see INV_P10D) gives exactly the quotient of the division for |t| <= 2^51; larger ticks divide. */
+static AURA_TARGET_FMA void emit_f64_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
+                                         double *restrict dst, int use_nt, int do_fence) {
+    double p10 = P10D[scale <= 18 ? scale : 0];
+    double inv = INV_P10D[scale <= 18 ? scale : 0];
+    const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
+    const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
+    const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
+    const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
     int64_t i = 0;
+    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
+        while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
+            dst[i] = (scale == 0) ? (double)src[i] : ((double)src[i] / p10);
+            i++;
+        }
+    }
+    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
+    if (scale == 0) {
+        for (; i + 4 <= n; i += 4) {
+            __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+            __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi64(vx, lim), _mm256_cmpgt_epi64(nlim, vx));
+            if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
+                __m256d vd = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx, magic_i)), magic_d);
+                if (aligned_nt) _mm256_stream_pd(dst + i, vd);
+                else _mm256_storeu_pd(dst + i, vd);
+            } else {
+                for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j];
+            }
+        }
+        for (; i < n; i++) dst[i] = (double)src[i];
+    } else if (scale <= 18) {
+        const __m256d vp10 = _mm256_set1_pd(p10);
+        const __m256d vinv = _mm256_set1_pd(inv);
+        for (; i + 4 <= n; i += 4) {
+            __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
+            __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi64(vx, lim), _mm256_cmpgt_epi64(nlim, vx));
+            if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
+                __m256d vd  = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx, magic_i)), magic_d);
+                __m256d q0  = _mm256_mul_pd(vd, vinv);
+                __m256d rem = _mm256_fnmadd_pd(q0, vp10, vd);
+                __m256d q   = _mm256_fmadd_pd(rem, vinv, q0);
+                if (aligned_nt) _mm256_stream_pd(dst + i, q);
+                else _mm256_storeu_pd(dst + i, q);
+            } else {
+                for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j] / p10;
+            }
+        }
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
+    } else {
+        for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
+    }
+    if (aligned_nt && do_fence) _mm_sfence();
+}
+#endif
+
+static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale,
+                           double *restrict dst, int use_nt, int do_fence) {
+    if (n <= 0) return;
+    if (scale == 255) {
+        emit_i64_strip(src, n, (int64_t *)dst, use_nt, do_fence);
+        return;
+    }
 #ifdef AURA_HAS_AVX2
-    /* IEEE-754 bias-magic int52 -> double: valid for |x| < 2^51 */
+    pthread_once(&g_il_once, il_lut_init);
+#ifdef AURA_HAS_X86_DISPATCH
+    if (g_has_fma)    { emit_f64_fma(src, n, scale, dst, use_nt, do_fence); return; }
+#endif
+    double p10 = P10D[scale <= 22 ? scale : 0];
     const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
     const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
     const __m256d vp10    = _mm256_set1_pd(p10);
     const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
     const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
-    if (use_nt && !nulls && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
+    int64_t i = 0;
+    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) { dst[i] = (double)src[i] / p10; i++; }
     }
-    int aligned_nt = use_nt && !nulls && (((uintptr_t)(dst + i) & 31u) == 0);
-
+    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
     for (; i + 4 <= n; i += 4) {
         __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
         __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi64(vx, lim), _mm256_cmpgt_epi64(nlim, vx));
         if (__builtin_expect(_mm256_testz_si256(bad, bad), 1)) {
             __m256d vd = _mm256_sub_pd(_mm256_castsi256_pd(_mm256_add_epi64(vx, magic_i)), magic_d);
-            vd = _mm256_div_pd(vd, vp10);
+            if (scale != 0) vd = _mm256_div_pd(vd, vp10);
             if (aligned_nt) _mm256_stream_pd(dst + i, vd);
             else _mm256_storeu_pd(dst + i, vd);
         } else {
             for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j] / p10;
         }
     }
-    if (aligned_nt) _mm_sfence();
-#endif
+    if (aligned_nt && do_fence) _mm_sfence();
     for (; i < n; i++) dst[i] = (double)src[i] / p10;
+#else
+    (void)use_nt; (void)do_fence;
+    if (scale == 0) {
+        for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+    } else {
+        double p10 = P10D[scale <= 22 ? scale : 0];
+        for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i] / p10;
+    }
+#endif
+}
+
+/* Write int64 or scaled float64 column to caller output buffer (with FMA & optional NT stream) */
+static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
+                             uint8_t scale, int out_is_f64, void *dst_base, uint8_t *dst_nulls_base,
+                             int64_t dst_offset, int use_nt) {
+    if (dst_nulls_base && nulls) memcpy(dst_nulls_base + dst_offset, nulls, (size_t)n);
+    else if (dst_nulls_base) memset(dst_nulls_base + dst_offset, 0, (size_t)n);
+    if (!dst_base || n <= 0) return;
+
+    if (!out_is_f64) {
+        emit_i64_strip(src, n, (int64_t *)dst_base + dst_offset, use_nt, 1);
+        return;
+    }
+
+    double *dst = (double *)dst_base + dst_offset;
+    emit_f64_strip(src, n, scale, dst, use_nt && !nulls, 1);
     if (nulls) {
         for (int64_t k = 0; k < n; k++) if (nulls[k]) dst[k] = NAN;
     }
