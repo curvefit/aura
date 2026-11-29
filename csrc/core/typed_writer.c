@@ -549,7 +549,34 @@ static inline double f32_for_scale(uint32_t b, double p10) {
     return x;
 }
 
-static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time, HistHT *ht) {
+/* Rows of the sample a float32 column's two representations are coded on to compare them */
+#define PRICE_SAMPLE 16384
+
+/* Bytes of one column alone (kind, scale, flags, logical type ty) coded as a block of n rows, the predictors
+   planned by aura_plan_auto: the price of a representation. vals: doubles (as_f64) or int64. -1 on failure. */
+static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, uint8_t flags, const void *vals,
+                            int as_f64, const uint8_t *nulls, int64_t n) {
+    AuraSchema *ps = (AuraSchema *)malloc(sizeof(AuraSchema));
+    if (!ps) return -1;
+    aura_schema_init(ps);
+    ps->ts_column = AURA_TS_NONE;
+    ps->block_target = (uint32_t)(n > 0 ? n : 1);
+    int idx = aura_schema_add_column(ps, "c", kind, 0, scale, flags, AURA_OP_AUTO, AURA_NO_COLUMN, AURA_NO_COLUMN,
+                                     AURA_CTX_AUTO, AURA_NO_COLUMN);
+    if (idx < 0) { free(ps); return -1; }
+    ps->columns[0].logical = *ty;
+    AuraColIn cin = {vals, (flags & AURA_COL_NULLABLE) ? nulls : NULL, (uint8_t)as_f64, NULL};
+    BufW out = {0};
+    int64_t mn = 0, mx = 0, bytes = -1;
+    if (aura_plan_auto(ps, n, 0, NULL, &cin) == AURA_OK &&
+        encode_block(ps, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
+        bytes = out.len;
+    free(out.data);
+    free(ps);
+    return bytes;
+}
+
+static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time) {
     const AuraLogical *ty = &t->types[i];
     const TStage *s = &t->st[i];
     TPlan *p = &t->plan[i];
@@ -585,28 +612,32 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
         scale = aura_f64_plan_scale(x, skip, n, &miss);
         if (scale != 255) p->exact_scale = (int16_t)(miss == 0 ? scale : aura_f64_decimal_scale(x, skip, n));
     } else {
-        /* float32: the exact decimal scale of the sample, kept only when its ticks cost less than the 32-bit
-           patterns, priced with the lane coder's order-0 estimate on the sample (no fitted digit rule) */
+        /* float32: the exact decimal scale of the sample, kept only when the coded sample is no larger than
+           the coded 32-bit patterns (both planned and coded by the core on the sample; no fitted digit rule) */
         float *f = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
         if (!f) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
         memcpy(f, s->data, sizeof(float) * (size_t)n);
         uint8_t s32 = n > 0 ? aura_f32_decimal_scale(f, skip, n) : 0;
-        if (s32 != 255) {
-            int64_t m = 0;
-            for (int64_t r = 0; r < n; r++) {
-                if (skip[r]) continue;
-                uint32_t b;
-                memcpy(&b, &f[r], 4);
-                (void)f64_to_ticks(x[r], P10D[s32], &a1[m]);
-                a2[m++] = (int64_t)b;
-            }
-            int64_t *tmp = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m > 0 ? m : 1));
-            if (!tmp) { free(f); free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
-            double c_dec = plan_lane_bits(ht, a1, m, tmp), c_bits = plan_lane_bits(ht, a2, m, tmp);
-            free(tmp);
-            scale = (m == 0 || c_dec <= c_bits) ? s32 : 255;
-        }
         free(f);
+        if (s32 != 255 && n > 0) {
+            int64_t m = n < PRICE_SAMPLE ? n : PRICE_SAMPLE;
+            double *xd = (double *)a1;
+            for (int64_t r = 0; r < m; r++) {
+                uint32_t b;
+                memcpy(&b, s->data + 4 * r, 4);
+                xd[r] = (s->nulls && s->nulls[r]) ? 0.0 : f32_for_scale(b, P10D[s32]);
+                a2[r] = (s->nulls && s->nulls[r]) ? 0 : (int64_t)b;
+            }
+            uint8_t nul = (s->nulls || more) ? AURA_COL_NULLABLE : 0;
+            int64_t c_dec = price_column(ty, AURA_KIND_FLOAT64, s32, (uint8_t)(nul | (p->has_nan ? AURA_COL_EXCEPTIONS : 0)),
+                                         xd, 1, s->nulls, m);
+            int64_t c_bits = price_column(ty, AURA_KIND_INT64, 0, (uint8_t)(nul | AURA_COL_UNSIGNED | AURA_COL_F32), a2, 0,
+                                          s->nulls, m);
+            if (c_dec < 0 || c_bits < 0) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
+            scale = c_dec <= c_bits ? s32 : 255;
+        } else if (n == 0) {
+            scale = 0;
+        }
     }
     if (scale != 255) {
         p->kind = AURA_KIND_FLOAT64;
@@ -813,8 +844,6 @@ static int typed_plan(AuraWriter *w, int more) {
     TypedIn *t = w->typed;
     int64_t n = t->st_rows;
     int32_t ts = plan_time_column(t);
-    HistHT ht = {0};
-    if (hht_reserve(&ht, n > 0 ? n : 1) < 0) return terr(AURA_ERR_NOMEM, "out of memory");
     for (uint32_t i = 0; i < t->n; i++) {
         const AuraLogical *ty = &t->types[i];
         TPlan *p = &t->plan[i];
@@ -831,8 +860,8 @@ static int typed_plan(AuraWriter *w, int more) {
             p->flags |= AURA_COL_UNSIGNED;
             break;
         case AURA_T_FLOAT32: case AURA_T_FLOAT64: {
-            int rc = plan_float_column(t, i, n, more, (int32_t)i == ts, &ht);
-            if (rc != AURA_OK) { hht_free(&ht); return terr(rc, "out of memory"); }
+            int rc = plan_float_column(t, i, n, more, (int32_t)i == ts);
+            if (rc != AURA_OK) return terr(rc, "out of memory");
             break;
         }
         case AURA_T_DECIMAL:
@@ -857,7 +886,6 @@ static int typed_plan(AuraWriter *w, int more) {
         default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
         }
     }
-    hht_free(&ht);
     if (ts >= 0) {
         uint8_t ty = t->types[ts].type;
         if (t->plan[ts].flags & AURA_COL_EXCEPTIONS)

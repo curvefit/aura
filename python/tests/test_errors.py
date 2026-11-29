@@ -214,3 +214,26 @@ def test_damaged_book_metadata_is_reported_as_damage():
             assert len(aura.read(book)["ts"]) == 100
             with pytest.raises(aura.AuraError, match="damaged"):
                 aura.read(bad)
+
+
+def test_values_outside_a_narrow_type_are_refused():
+    """A uint8 (int8, int16, ..., float16 bits) column holding a value its type cannot (a hand-patched file:
+    an int16 column relabelled uint8, checksums valid) is damaged; every read path says so."""
+    good = aura.write_bytes({"v": np.array([1, 300, 7] * 100, np.int16), "w": np.arange(300)})
+    assert aura.read(good)["v"].max() == 300
+
+    def relabel(to):
+        def fn(h, ts, cols):
+            k = aura._File(good, True).names.index("v")
+            h[cols[k]["type"]] = to
+        return fn
+
+    for to in (6, 2):  # uint8, int8
+        bad = _rewrite_header(good, relabel(to))
+        assert aura.info(bad)["columns"][0]["type"] in ("uint8", "int8")  # the header itself is valid
+        for call in (aura.read, lambda b: aura.read(b, columns=["v"]), lambda b: list(aura.scan(b))):
+            with pytest.raises(aura.AuraError, match="corrupt|damaged"):
+                call(bad)
+        assert aura.read(bad, columns=["w"])["w"].tolist() == list(range(300))  # other columns still read
+    ok = _rewrite_header(good, relabel(4))  # int32 holds 300
+    assert aura.read(ok)["v"].dtype == np.int32
