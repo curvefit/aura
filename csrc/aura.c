@@ -1,6 +1,7 @@
-/* Aura (.aura, format version 3) core
+/* Aura (.aura, format version 4) core
    - Two-axis relational model (Parent + optional Child groups)
-   - Causal Column DAG (256-bit deps_mask) + Seeded Block-Local Keyed State (BookHT + 256-tick TZCNT BBO)
+   - Causal Column DAG (256-bit deps_mask) + order books by price level number, per block (level table,
+     starting book, replay into arrays indexed by level number)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
    - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL or AArch64 NEON
      intrinsics)

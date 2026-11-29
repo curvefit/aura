@@ -84,10 +84,6 @@
 #define CDE_COPY   8
 #define CDE_SMAX   1024
 #define NT_THRESH  (16LL << 20) /* Use non-temporal stores above 16 MB total output */
-#ifndef LADDER_LEAD_FACTOR
-#define LADDER_LEAD_FACTOR 1.25 /* AURA_LADDER_LEAD_AUTO: mode 2 while its price residuals cost at most this many
-                                   times those of the better book mode (estimate of encode_block) */
-#endif
 
 enum {
     L_EMPTY   = 0,
@@ -188,9 +184,6 @@ typedef struct {
     uint8_t use_dec;
     uint8_t shift_ready;
     int8_t  ref_shift;
-    uint8_t ladder_mode;
-    uint8_t ladder_used; /* bit m: a block written so far uses ladder mode m (the writer's prefix flags of modes 2, 3) */
-    uint8_t ladder_deny; /* bit m: no later block may use ladder mode m (2, 3): the header is out without its flag */
 } ColumnHint;
 static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec,
                          const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level,
@@ -207,36 +200,22 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
 #define OUT_BITMAPS  (AURA_OUT_BITMAP_VALS | AURA_OUT_BITMAP_NULLS)
 #define MAX_STATE_COLS 8
 
+/* Order books (docs/SPEC.md 7): the price level numbers of a block. Group g's levels are the numbers
+   off[g] .. off[g] + cnt[g] - 1, in ascending price order, and the groups follow one another, so the two sides of
+   a book never share a number; T is the size of the block's level table. */
 typedef struct {
-    int64_t  key;
-    uint8_t  group;
-    uint8_t  used;
-    uint16_t _pad;
-    uint32_t gen;
-    uint32_t live_pos;  /* 1 + index in BookHT.live while the level rests (curr[0] > 0), else 0 */
-    uint32_t _pad2;
-    int64_t  curr[MAX_STATE_COLS];
-    int64_t  prev[MAX_STATE_COLS];
-} BookEnt;
+    int64_t off[AURA_MAX_GROUPS], cnt[AURA_MAX_GROUPS];
+    int64_t T;
+    int     mode;  /* level coding of the block: 2 (lead) or 3 (previous run) */
+    int     wide;  /* 32-bit level numbers (T > 65536), else 16-bit */
+} LevelLayout;
 
+/* The writer's book between blocks: per group the resting levels in ascending price order, S values each */
 typedef struct {
-    BookEnt  *t;
-    uint64_t  cap;
-    uint64_t  mask;
-    uint32_t *slots;    /* table index of every entry ever inserted (dead ones keep `prev` for the block) */
-    int64_t   nslots;
-    int64_t   slotcap;
-    uint32_t *live;     /* table index of every resting level; all whole-book passes walk this, so their
-                           cost follows the size of the book rather than every price ever seen */
-    int64_t   nlive;
-    uint32_t  gen;
-    /* Live BBO + 256-tick occupancy bitmap for group 0 (bids, descending) & group 1 (asks, ascending) */
-    uint8_t   has_best[2];
-    int64_t   best_px[2];
-    uint64_t  bbo_bits[2][4];
-    int64_t   prev_lead_px[AURA_MAX_GROUPS];
-    uint8_t   has_lead_px[AURA_MAX_GROUPS];
-} BookHT;
+    int64_t *px[AURA_MAX_GROUPS];
+    int64_t *val[AURA_MAX_GROUPS];  /* level j: val[g][j * S + sc] */
+    int64_t  n[AURA_MAX_GROUPS], cap[AURA_MAX_GROUPS];
+} WBook;
 
 /* Both text builders work in chunks of TEXT_CHUNK rows on the decoder pool: the bytes of every chunk
    (validating dictionary ids), then where each chunk starts, then the offsets and bytes of every chunk */
@@ -273,14 +252,12 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
                            int64_t *const *col_i64, int64_t *const *group_counts,
                            int snap_column, uint8_t *out_ctx, int *out_nctx);
 
-/* ---- Ladder mode 3 (7.5) ------------------------------------------------------------------------------
-   The first price of a group's run against the group's lead price, as mode 2; each later price against the
-   nearest price strictly beyond the row before it among the rows of the same group in the block's previous
-   message that had any (the walk of mode 1, over that message's own level list instead of the book). Prices
-   then decode from the price lane and the group counts alone, and a snapshot that lists the levels it listed
-   before costs residual 0 per level, as in mode 1. */
+/* ---- Level coding mode 3 (7.5) ------------------------------------------------------------------------
+   The first level number of a group's run against the group's lead, as mode 2; each later one against the
+   nearest level number strictly beyond the row before it among the rows of the same group in the block's previous
+   message that had any. A snapshot that lists the levels it listed before then costs residual 0 per level. */
 typedef struct {
-    const int64_t *r;    /* the previous run's prices, in the group's direction (falling if dir < 0) */
+    const int64_t *r;    /* the previous run's level numbers, in the group's direction (falling if dir < 0) */
     int64_t        n;
     int64_t        j;    /* first index of r strictly beyond the last q */
     int64_t        lastq;
@@ -289,10 +266,10 @@ typedef struct {
     int64_t        tcap;
 } PrevWalk;
 
-/* Reader state of mode 3 across a block: per group its lead price and where its previous run is */
+/* Reader state of mode 3 across a block: per group its lead level and where its previous run is */
 typedef struct {
     int64_t  lead[AURA_MAX_GROUPS], prev_pos[AURA_MAX_GROUPS], prev_cnt[AURA_MAX_GROUPS];
-    uint8_t  has[AURA_MAX_GROUPS], known[AURA_MAX_GROUPS], rsorted[AURA_MAX_GROUPS], rstrict[AURA_MAX_GROUPS];
+    uint8_t  known[AURA_MAX_GROUPS], rsorted[AURA_MAX_GROUPS], rstrict[AURA_MAX_GROUPS];
     PrevWalk w;
 } PrevState;
 
@@ -317,7 +294,6 @@ typedef struct {
 
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
 typedef struct {
-    BookHT    bht;
     uint16_t *sym_buf;
     uint16_t *csym_buf;
     int64_t   sym_cap;
@@ -340,20 +316,17 @@ typedef struct {
     int64_t   exc_cap[AURA_MAX_COLUMNS];
     int64_t   exc_n[AURA_MAX_COLUMNS];
     int64_t  *column_bytes; /* when set: add the stored size of every skipped column ([num_columns] = block overhead) */
-    int64_t  *snap_buf;   /* snap_replay: the resting levels of both sides, two generations (SnapSide) */
-    int64_t   snap_cap;   /* levels per array */
-    int64_t  *seed_buf;   /* parsed book seed: per group its keys, then its values of each state column */
-    int64_t   seed_cap;
-    int64_t   seed_off[AURA_MAX_GROUPS];
-    int64_t   seed_cnt[AURA_MAX_GROUPS];
-    int64_t  *dense_buf;  /* direct-indexed book (dense_replay): per group curr and prev of each state column */
-    int64_t   dense_cap;
-    uint64_t *occ_buf;    /* dense_replay with a depth view: which levels of groups 0 and 1 rest (curr[0] > 0) */
-    void     *flat_buf;   /* flat_replay: the book of the block (FlatBook) */
-    size_t    flat_cap;
-    int64_t   occ_cap;
-    uint8_t  *grp_buf;    /* dense_replay: the group of every child row */
-    int64_t   grp_cap;
+    /* the book of the block being decoded (book_replay.c) */
+    int64_t  *lvl_tab;    /* the level table: T prices */
+    int64_t   tab_cap;
+    int64_t  *lvl64;      /* level numbers of the rows, rebuilt from the level lane */
+    int64_t   lvl64_cap;
+    void     *lvl_idx;    /* the same, narrowed to 16 or 32 bits after validation */
+    int64_t   idx_cap;    /* bytes */
+    int64_t  *bk_val;     /* per state column sc: current values at bk_val + 2 * sc * T, previous at + (2 * sc + 1) * T */
+    int64_t   bk_cap;
+    uint32_t *bk_stamp;   /* per level: the last message (+1) that listed it, in a block with snapshot messages */
+    int64_t   stamp_cap;
 } WorkerScratch;
 typedef struct {
     char    *key;

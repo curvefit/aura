@@ -67,7 +67,6 @@ def _params(rng: np.random.Generator, big: bool) -> dict[str, Any]:
     p["seq"] = bool(rng.random() < 0.5)                  # a message-id column passed as message_columns
     p["extra"] = _pick(rng, [None, None, "level", "message"])
     p["sort_sides"] = bool(rng.random() < 0.85)          # rows bids then asks; else interleaved (splits)
-    p["coding"] = _pick(rng, ["book", "book", "lead", "auto", "previous"])
     p["profile"] = _pick(rng, ["default", "default", "fast", "small"])
     p["ts_back"] = _pick(rng, [0.0, 0.0, 0.0, 0.02])
     p["scale"] = int(rng.integers(1, 9)) if p["decimal"] else 0
@@ -243,7 +242,7 @@ def _flat(seed: int, rng: np.random.Generator, big: bool) -> Case:
         table["p"] = np.array(px_t, np.int64)
         table["q"] = np.array(q_t, np.int64)
     kw: dict[str, Any] = {"ts": "t", "side": "s", "price": "p", "qty": "q", "block_size": p["block"],
-                          "price_coding": p["coding"], "profile": p["profile"]}
+                          "profile": p["profile"]}
     has_snap = p["snap"] > 0 or rng.random() < 0.2
     snap_vals: list[bool | None] = snap.tolist()
     if has_snap:
@@ -355,7 +354,7 @@ def _wide(seed: int, rng: np.random.Generator) -> Case:
     msgs = N.messages_from_wide(bids_rows, asks_rows)
     desc = {k: v for k, v in p.items() if k != "lim"}
     desc.update(levels=nlev, rows=n_rows, missing=missing, pattern=pattern, words=words, clean=clean)
-    kw = {"block_size": p["block"], "profile": p["profile"], "price_coding": p["coding"]}
+    kw = {"block_size": p["block"], "profile": p["profile"]}
     return Case(seed, "wide", table, kw, p["scale"], p["qscale"], msgs, list(range(n_rows)), desc)
 
 

@@ -49,9 +49,6 @@ from ._core import (
     AURA_CTX_NONE,
     AURA_DEFAULT_BLOCK,
     AURA_KEY_GROUP_PRICE,
-    AURA_LADDER_LEAD,
-    AURA_LADDER_LEAD_AUTO,
-    AURA_LADDER_PREV,
     AURA_KIND_BOOL,
     AURA_KIND_BYTES16,
     AURA_KIND_FLOAT64,
@@ -139,7 +136,7 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 3  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 4  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -1762,7 +1759,7 @@ def _near_decimal_scale(arr: np.ndarray, max_ulps: int = 4) -> int:
 
 def _book_schema(parent: list[Column], child: list[Column], ts: str | None, price: str, qty: str,
                  snapshot: str | None, block_size: int, profile: str, nullable_ts: bool = False,
-                 lossy: bool = False, price_coding: str = "book") -> tuple[Any, list[Plan], list[Column]]:
+                 lossy: bool = False) -> tuple[Any, list[Plan], list[Column]]:
     """Two-level schema for an order book: message columns, then price (ladder) and quantity (resting state)."""
     lib = load_lib()
     raw = AuraSchemaC()
@@ -1832,12 +1829,6 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
         if nm == price:
             px_idx = _add_column(raw, nm, p.kind, 1, p.scale, p.flags, AURA_OP_LADDER, 0xFF, 0xFF, AURA_CTX_DEPTH8)
             raw.columns[px_idx].unit_domain = 2
-            if price_coding == "lead":
-                raw.columns[px_idx].pred_param = AURA_LADDER_LEAD
-            elif price_coding == "auto":
-                raw.columns[px_idx].pred_param = AURA_LADDER_LEAD_AUTO
-            elif price_coding == "previous":
-                raw.columns[px_idx].pred_param = AURA_LADDER_PREV
         else:
             neg = (np.asarray(by[nm].values) < 0).any()
             if neg:
@@ -1860,19 +1851,9 @@ def _book_schema(parent: list[Column], child: list[Column], ts: str | None, pric
     return raw, plans, [by[price], by[qty]] + rest
 
 
-_PRICE_CODINGS = ("book", "lead", "auto", "previous")
-
-
-def _check_price_coding(price_coding: Any) -> None:
-    if price_coding not in _PRICE_CODINGS:
-        raise ValueError(f"price_coding must be one of {', '.join(map(repr, _PRICE_CODINGS))}, not {price_coding!r}")
-
-
 def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, price: str | None, qty: str | None,
                  snapshot: str | None | bool, message_columns: Sequence[str], side_values: tuple[Any, Any] | None,
-                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str, lossy: bool,
-                 price_coding: str = "book") -> Any:
-    _check_price_coding(price_coding)
+                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str, lossy: bool) -> Any:
     raw_cols = T.table_columns(data)
     names = list(raw_cols)
     cols = {n: T.normalize(n, c) for n, c in raw_cols.items()}
@@ -1920,8 +1901,7 @@ def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, pric
         parent = parent + [Column(clear, "bool", first, None)]
         meta["clear"] = clear
 
-    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile, lossy=lossy,
-                                     price_coding=price_coding)
+    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile, lossy=lossy)
     w = Writer(path, Schema(_raw=raw), metadata=metadata, lossy=lossy)
     w._inferred = True
     w._streaming = False
@@ -2071,7 +2051,7 @@ def _fold_wide(cols: dict[str, Column], layout: dict[str, Any]) \
 
 
 def _write_wide_book(path: Any, data: Any, *, ts: Any, metadata: Any, block_size: int, profile: str,
-                     lossy: bool, price_coding: str = "book") -> Any:
+                     lossy: bool) -> Any:
     """Store a wide snapshot table as an order book. Returns NotImplemented when the table is not one."""
     try:
         raw_cols = T.table_columns(data)
@@ -2096,8 +2076,7 @@ def _write_wide_book(path: Any, data: Any, *, ts: Any, metadata: Any, block_size
     tname = msg_cols[ti].name if ti >= 0 else None
     try:
         raw, plans, child = _book_schema(parent, child, tname, meta["price"], meta["qty"], meta["snapshot"],
-                                         block_size, profile, nullable_ts=True, lossy=lossy,
-                                         price_coding=price_coding)
+                                         block_size, profile, nullable_ts=True, lossy=lossy)
     except AuraTypeError:
         return NotImplemented  # e.g. prices that are not exact decimals: keep the table as plain columns
     meta["ts"] = tname
@@ -2279,7 +2258,6 @@ def write_book(
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     lossy: bool = False,
-    price_coding: str = "book",
 ) -> bytes | None:
     """Store a table of level-2 order-book updates as an order book.
 
@@ -2309,23 +2287,11 @@ def write_book(
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
     ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
-    ``price_coding``: ``"book"`` (default) codes each message's first price against the best price
-    resting in the book, which needs the whole book replayed to read any price; ``"lead"`` codes it
-    against the previous message's first price of the same side, so the price column reads without the
-    book (a few percent larger file, much faster price-only reads); ``"auto"`` does that only when the
-    first block's prices cost at most 1.25 times as much that way (by an estimate), or the walk below when it
-    is an eighth cheaper still; ``"previous"`` also reads without the book and walks the later levels of a
-    message over the levels its side listed in the previous message (ladder mode 3: about the size of
-    ``"book"`` on snapshots, which list the levels of the book), the cheaper of that and ``"lead"`` as the
-    first block finds it. A file in which a block uses one of these codings (ladder modes 2 and 3) needs a
-    release that reads it; an ``"auto"`` or ``"previous"`` file in which no block does is the file that
-    ``"book"`` or ``"lead"`` writes.
-
     Returns None, or the file bytes when ``path`` is None.
     """
     return _write_book_impl(path, data, ts=ts, side=side, price=price, qty=qty, snapshot=snapshot,
                             message_columns=message_columns, side_values=side_values, metadata=metadata,
-                            block_size=block_size, profile=profile, lossy=lossy, price_coding=price_coding)
+                            block_size=block_size, profile=profile, lossy=lossy)
 
 
 # ======================================================================================================
@@ -2334,11 +2300,10 @@ def write_book(
 
 def _write_impl(path: Any, data: Any, *, schema: Schema | None, ts: Any, metadata: Any, block_size: int,
                 profile: str, lossy: bool, groups: Any, child_data: Any, group_by: Any,
-                fold: bool = True, price_coding: str = "book") -> bytes | None:
-    _check_price_coding(price_coding)
+                fold: bool = True) -> bytes | None:
     if fold and schema is None and groups is None and child_data is None and group_by is None:
         out = _write_wide_book(path, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile,
-                               lossy=lossy, price_coding=price_coding)
+                               lossy=lossy)
         if out is not NotImplemented:
             return out
     if group_by is not None:
@@ -2393,7 +2358,6 @@ def write(
     child_data: Any = None,
     group_by: tuple[Iterable[str] | str, str] | None = None,
     fold: bool = True,
-    price_coding: str = "book",
 ) -> None:
     """Write a table to ``path``. No configuration is needed.
 
@@ -2425,15 +2389,12 @@ def write(
                  table, and ``depth=K`` reads work on it. With ``as_float=False`` its level columns come
                  back as ticks of the book's price and quantity scale (``aura.info`` lists it), with
                  missing levels masked. ``False`` stores the columns as they are.
-    price_coding: for a folded snapshot table, how the book's prices are coded, as in :func:`write_book`
-                 (``"book"``, ``"lead"``, ``"auto"`` or ``"previous"``).
 
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
     """
     _write_impl(path, data, schema=schema, ts=ts, metadata=metadata, block_size=block_size, profile=profile,
-                lossy=lossy, groups=groups, child_data=child_data, group_by=group_by, fold=fold,
-                price_coding=price_coding)
+                lossy=lossy, groups=groups, child_data=child_data, group_by=group_by, fold=fold)
 
 
 def write_bytes(
@@ -2449,12 +2410,11 @@ def write_bytes(
     child_data: Any = None,
     group_by: tuple[Iterable[str] | str, str] | None = None,
     fold: bool = True,
-    price_coding: str = "book",
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
     out = _write_impl(None, data, schema=schema, ts=ts, metadata=metadata, block_size=block_size,
                       profile=profile, lossy=lossy, groups=groups, child_data=child_data, group_by=group_by,
-                      fold=fold, price_coding=price_coding)
+                      fold=fold)
     assert out is not None
     return out
 
