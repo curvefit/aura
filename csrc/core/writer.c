@@ -1,0 +1,984 @@
+/* writer.c: container writer (AuraWriter): string dictionary interning and encoding, the header, staging of
+   batches, parallel block encoding and the trailer.
+   May call: util, isa, checksum, lane_encode, book, schema, planner, block_encode, threading.
+   docs/SPEC.md: 3.1-3.8, 8. Included by the unity file csrc/aura.c. */
+
+#define DICT_CHUNK_BYTES (1LL << 20)    /* a chunk also ends once its suffix bytes reach 1 MiB */
+
+/* Writer side: entries in one byte arena + int64 offsets (Arrow layout), open-addressing hash table. */
+typedef struct {
+    uint8_t  *bytes;
+    int64_t   nbytes, cap_bytes;
+    int64_t  *offs;       /* count + 1 entries, offs[0] = 0 */
+    int64_t   count, cap_offs;
+    uint64_t *table;      /* (hash32 << 32) | (id + 1); 0 = empty slot */
+    uint64_t  tmask;      /* table size - 1 */
+} WDict;
+
+static uint64_t dict_hash(const uint8_t *p, int64_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)n * 0xC2B2AE3D27D4EB4FULL);
+    while (n >= 8) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        h ^= v * 0x87C37B91114253D5ULL;
+        h = ((h << 31) | (h >> 33)) * 0x4CF5AD432745937FULL;
+        p += 8;
+        n -= 8;
+    }
+    if (n > 0) {
+        uint64_t v = 0;
+        memcpy(&v, p, (size_t)n);
+        h ^= v * 0x87C37B91114253D5ULL;
+    }
+    h ^= h >> 33; h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33; h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static void wdict_free(WDict *d) {
+    free(d->bytes);
+    free(d->offs);
+    free(d->table);
+    memset(d, 0, sizeof(*d));
+}
+
+static int wdict_grow_table(WDict *d) {
+    uint64_t ncap = d->table ? (d->tmask + 1) * 2 : 1024;
+    uint64_t *nt = (uint64_t *)calloc((size_t)ncap, sizeof(uint64_t));
+    if (!nt) return AURA_ERR_NOMEM;
+    uint64_t nm = ncap - 1;
+    if (d->table) {
+        for (uint64_t j = 0; j <= d->tmask; j++) {
+            uint64_t e = d->table[j];
+            if (!e) continue;
+            uint64_t k = (e >> 32) & nm;
+            while (nt[k]) k = (k + 1) & nm;
+            nt[k] = e;
+        }
+    }
+    free(d->table);
+    d->table = nt;
+    d->tmask = nm;
+    return AURA_OK;
+}
+
+static int wdict_reserve(WDict *d, int64_t add_bytes) {
+    if (d->count + 2 > d->cap_offs) {
+        int64_t nc = d->cap_offs ? d->cap_offs * 2 : 1024;
+        int64_t *no = (int64_t *)realloc(d->offs, sizeof(int64_t) * (size_t)nc);
+        if (!no) return AURA_ERR_NOMEM;
+        if (!d->offs) no[0] = 0;
+        d->offs = no;
+        d->cap_offs = nc;
+    }
+    if (add_bytes > INT64_MAX / 4 - d->nbytes) return AURA_ERR_OVERFLOW;
+    if (!d->bytes || d->nbytes + add_bytes > d->cap_bytes) {
+        int64_t nc = d->cap_bytes ? d->cap_bytes : 4096;
+        while (nc < d->nbytes + add_bytes) nc *= 2;
+        uint8_t *nb = (uint8_t *)realloc(d->bytes, (size_t)nc);
+        if (!nb) return AURA_ERR_NOMEM;
+        d->bytes = nb;
+        d->cap_bytes = nc;
+    }
+    return AURA_OK;
+}
+
+/* Encode one dictionary record (see layout above) and append it to out.
+   Per chunk: P[j] = prefix shared with entry j-1, D[j] = len(j) - len(j-1) (entry -1 = ""), and the suffix
+   bytes either raw (mode 0) or as byte - previous entry's byte at the same position, 0 past its end (mode 1).
+   The encoder codes both byte lanes and keeps the smaller. No CF_COPY anywhere: in text, short-distance
+   repeats are frequent enough to switch copies on and the copy symbols then cost more than they save. */
+static int wdict_encode(const WDict *d, BufW *out, int profile) {
+    BufW body = {0}, lw0 = {0}, lw1 = {0};
+    int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL;
+    int64_t bv_cap = 0;
+    int rc = AURA_OK;
+    if (d->count > 0) {
+        int64_t cmax = d->count < DICT_CHUNK_MAX ? d->count : DICT_CHUNK_MAX;
+        pre  = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+        dlen = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+        if (!pre || !dlen) { rc = AURA_ERR_NOMEM; goto out; }
+    }
+    for (int64_t i = 0; i < d->count;) {
+        int64_t n = 0, sb = 0, prev_len = 0;
+        while (i + n < d->count && n < DICT_CHUNK_MAX && sb < DICT_CHUNK_BYTES) {
+            int64_t id = i + n;
+            const uint8_t *e = d->bytes + d->offs[id];
+            int64_t len = d->offs[id + 1] - d->offs[id], p = 0;
+            if (n > 0) {
+                const uint8_t *pv = d->bytes + d->offs[id - 1];
+                int64_t m = len < prev_len ? len : prev_len;
+                while (p < m && pv[p] == e[p]) p++;
+            }
+            pre[n]  = p;
+            dlen[n] = len - prev_len;
+            sb += len - p;
+            prev_len = len;
+            n++;
+        }
+        if (sb > bv_cap) {
+            int64_t *n0 = (int64_t *)realloc(bv0, sizeof(int64_t) * (size_t)sb);
+            if (n0) bv0 = n0;
+            int64_t *n1 = (int64_t *)realloc(bv1, sizeof(int64_t) * (size_t)sb);
+            if (n1) bv1 = n1;
+            if (!n0 || !n1) { rc = AURA_ERR_NOMEM; goto out; }
+            bv_cap = sb;
+        }
+        uint32_t cnt0[256] = {0}, cnt1[512] = {0};
+        int64_t k = 0;
+        for (int64_t j = 0; j < n; j++) {
+            const uint8_t *e  = d->bytes + d->offs[i + j];
+            const uint8_t *pv = j ? d->bytes + d->offs[i + j - 1] : NULL;
+            int64_t len = d->offs[i + j + 1] - d->offs[i + j];
+            int64_t pl  = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
+            for (int64_t q = pre[j]; q < len; q++, k++) {
+                uint8_t b0 = e[q];
+                int64_t d1 = (int64_t)b0 - (q < pl ? (int64_t)pv[q] : 0);
+                bv0[k] = b0;
+                bv1[k] = d1;
+                cnt0[b0]++;
+                cnt1[d1 + 255]++;
+            }
+        }
+        lw0.len = lw1.len = 0;
+        int try0 = 1, try1 = 1;
+        if (sb >= 4096 && profile != AURA_PROFILE_SMALL) {
+            double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
+            for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
+            for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
+            double h0 = tot - s0, h1 = tot - s1;
+            if (h0 < h1 * 0.97) try1 = 0;
+            else if (h1 < h0 * 0.97) try0 = 0;
+        }
+        if ((try0 && enc_lane_int(&lw0, bv0, NULL, 0, NULL, 1, sb, 0, profile) < 0) ||
+            (try1 && enc_lane_int(&lw1, bv1, NULL, 0, NULL, 1, sb, 0, profile) < 0)) {
+            rc = lw0.err ? lw0.err : lw1.err ? lw1.err : AURA_ERR_NOMEM;
+            goto out;
+        }
+        int mode = !try0 ? 1 : (!try1 ? 0 : (lw1.len < lw0.len));
+        bw_uv(&body, (uint64_t)n);
+        bw_u8(&body, (uint8_t)mode);
+        if (enc_lane_int(&body, pre, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
+            enc_lane_int(&body, dlen, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+            rc = body.err ? body.err : AURA_ERR_NOMEM;
+            goto out;
+        }
+        bw_bytes(&body, mode ? lw1.data : lw0.data, mode ? lw1.len : lw0.len);
+        i += n;
+    }
+    if (body.err) { rc = body.err; goto out; }
+
+    /* The writer refuses what the reader would refuse (memory bound, docs/SPEC.md 2.2) */
+    {
+        uint64_t blen = (uint64_t)body.len;
+        uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
+        uint64_t need = (uint64_t)d->nbytes + 8ULL * (uint64_t)d->count;
+        if (need > budget) { rc = AURA_ERR_OVERFLOW; goto out; }
+    }
+
+    int64_t rec0 = out->len;
+    bw_uv(out, (uint64_t)d->count);
+    bw_uv(out, (uint64_t)d->nbytes);
+    bw_uv(out, (uint64_t)body.len);
+    bw_bytes(out, body.data, body.len);
+    if (out->err) { rc = out->err; goto out; }
+    bw_u32le(out, aura_crc32(out->data + rec0, out->len - rec0, 0));
+    if (out->err) rc = out->err;
+
+out:
+    free(body.data); free(lw0.data); free(lw1.data);
+    free(pre); free(dlen); free(bv0); free(bv1);
+    return rc;
+}
+
+typedef struct {
+    uint8_t *data;   /* values in the caller's layout: 8, 1, 16 or 4 bytes per row by kind */
+    uint8_t *nulls;  /* allocated once a batch brings a null mask for the column */
+    int64_t *hi;     /* allocated once a batch brings high words (INT64 slot with exceptions) */
+    uint8_t  is_f64;
+} StageCol;
+
+#define WRITE_WAVE_MAX 16
+
+struct AuraWriter {
+    AuraSchema     schema;
+    int            header_written;
+    int            finished;
+    FILE          *fp;
+    uint64_t       file_pos;
+    BufW           mem_out;
+    BufW           blk_buf;
+    BufW           pending;    /* blocks coded before the header (see writer_emit), written right after it */
+    BufW           wave_bufs[WRITE_WAVE_MAX];
+    BookHT         bht;
+    SlotHint       hints[AURA_MAX_SLOTS];
+    int            hints_ready;
+    AuraBlockInfo *blocks;
+    int64_t        nblocks;
+    int64_t        cap_blocks;
+    int64_t        tot_parent;
+    int64_t        tot_child;
+    MetaKV         meta[AURA_MAX_META];
+    uint32_t       nmeta;
+    WDict          dicts[AURA_MAX_SLOTS];
+    /* Rows that do not fill a block yet. Batches of any size are gathered here so that block boundaries, and
+       the AUTO plan made on the first block, do not depend on how the caller sliced the input. */
+    StageCol       st_col[AURA_MAX_SLOTS];
+    int64_t       *st_gc[AURA_MAX_GROUPS];
+    int64_t        st_p, st_c, st_cap_p, st_cap_c;
+    int            failed;     /* first error from coding staged rows; the writer is unusable after it */
+};
+
+static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
+    if (n <= 0) return AURA_OK;
+    if (w->fp) {
+        if (fwrite(p, 1, (size_t)n, w->fp) != (size_t)n) return AURA_ERR_IO;
+    } else {
+        bw_bytes(&w->mem_out, p, n);
+        if (w->mem_out.err) return w->mem_out.err;
+    }
+    w->file_pos += (uint64_t)n;
+    return AURA_OK;
+}
+
+static int writer_write_header(AuraWriter *w) {
+    int rc = validate_schema(&w->schema);
+    if (rc != AURA_OK) return rc;
+
+    BufW hw = {0};
+    bw_uv(&hw, w->schema.block_target ? w->schema.block_target : AURA_DEFAULT_BLOCK);
+    bw_u8(&hw, w->schema.num_groups);
+    for (int g = 0; g < w->schema.num_groups; g++) {
+        bw_str(&hw, w->schema.group_names[g]);
+        bw_u8(&hw, (uint8_t)w->schema.group_dirs[g]);
+    }
+    bw_u8(&hw, w->schema.ts_slot < 0 ? 0xFF : (uint8_t)w->schema.ts_slot);
+    bw_u8(&hw, w->schema.key_mode);
+    bw_uv(&hw, w->nmeta);
+    for (uint32_t m = 0; m < w->nmeta; m++) {
+        bw_str(&hw, w->meta[m].key);
+        bw_uv(&hw, w->meta[m].len);
+        bw_bytes(&hw, w->meta[m].val, w->meta[m].len);
+    }
+    for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+        const AuraSlot *sl = &w->schema.slots[i];
+        bw_str(&hw, sl->name);
+        bw_u8(&hw, sl->phys_kind);
+        bw_u8(&hw, sl->axis);
+        bw_u8(&hw, sl->scale);
+        bw_u8(&hw, sl->slot_flags);
+        bw_u8(&hw, sl->pred_op);
+        bw_u8(&hw, sl->ref_a);
+        bw_u8(&hw, sl->ref_b);
+        bw_u8(&hw, sl->ctx_mode);
+        bw_u8(&hw, sl->ctx_slot);
+        bw_u8(&hw, sl->cond_slot);
+    }
+    if (hw.err) { free(hw.data); return hw.err; }
+
+    uint8_t prefix[16];
+    memcpy(prefix, "AURA", 4);
+    prefix[4] = AURA_VERSION;
+    int lad = schema_book_ladder(&w->schema);
+    /* AURA_F_LADDER_LEAD says that a block uses ladder mode 2 and AURA_F_LADDER_PREV that one uses mode 3: the
+       header follows the first block that has a ladder mode byte (writer_emit), and no later block may use a mode
+       whose flag the header lacks (SlotHint.ladder_deny) */
+    int lead = lad >= 0 && (w->hints[lad].ladder_used & (1u << 2));
+    int prev = lad >= 0 && (w->hints[lad].ladder_used & (1u << 3));
+    if (lad >= 0 && !lead) w->schema.slots[lad].pred_param &= (uint8_t)~(AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO);
+    if (lad >= 0) w->hints[lad].ladder_deny = (uint8_t)((lead ? 0 : 1u << 2) | (prev ? 0 : 1u << 3));
+    prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0) |
+                          (lead ? AURA_F_LADDER_LEAD : 0) | (prev ? AURA_F_LADDER_PREV : 0));
+    uint16_t ns = (uint16_t)w->schema.num_slots;
+    prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
+    uint32_t hlen = (uint32_t)hw.len;
+    prefix[8] = (uint8_t)hlen; prefix[9] = (uint8_t)(hlen >> 8);
+    prefix[10] = (uint8_t)(hlen >> 16); prefix[11] = (uint8_t)(hlen >> 24);
+    uint32_t hcrc = aura_crc32(prefix, 12, 0);
+    hcrc = aura_crc32(hw.data, hw.len, hcrc);
+    prefix[12] = (uint8_t)hcrc; prefix[13] = (uint8_t)(hcrc >> 8);
+    prefix[14] = (uint8_t)(hcrc >> 16); prefix[15] = (uint8_t)(hcrc >> 24);
+
+    rc = writer_emit_bytes(w, prefix, 16);
+    if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
+    free(hw.data);
+    if (rc == AURA_OK) w->header_written = 1;
+    /* blocks held back for the flag: their offsets were relative to the first of them */
+    for (int64_t b = 0; rc == AURA_OK && b < w->nblocks; b++) w->blocks[b].offset += w->file_pos;
+    if (rc == AURA_OK) rc = writer_emit_bytes(w, w->pending.data, (int64_t)w->pending.len);
+    w->pending.len = 0;
+    return rc;
+}
+
+static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
+    if (!out || !schema || schema->num_slots == 0 || schema->num_slots > AURA_MAX_SLOTS)
+        return AURA_ERR_ARGS;
+    AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
+    if (!w) return AURA_ERR_NOMEM;
+    w->schema = *schema;
+    if (w->schema.block_target == 0) w->schema.block_target = AURA_DEFAULT_BLOCK;
+    /* Refuse a schema the coder cannot run before any row is accepted (the header itself is written later) */
+    { int rc = validate_schema(&w->schema); if (rc != AURA_OK) { free(w); return rc; } }
+    if (bht_init(&w->bht, 4096) < 0) { free(w); return AURA_ERR_NOMEM; }
+    *out = w;
+    return AURA_OK;
+}
+
+int aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema) {
+    if (!path) return AURA_ERR_ARGS;
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
+    AuraWriter *w = NULL;
+    int rc = writer_init_common(&w, schema);
+    if (rc != AURA_OK) return rc;
+    w->fp = fopen(path, "wb");
+    if (!w->fp) { bht_free(&w->bht); free(w); return AURA_ERR_IO; }
+    *out = w;
+    return AURA_OK;
+}
+
+int aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema) {
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
+    return writer_init_common(out, schema);
+}
+
+int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len) {
+    if (!w || !key || w->header_written || w->nblocks > 0 || w->nmeta >= AURA_MAX_META) return AURA_ERR_ARGS;
+    if (strlen(key) > 4096 || len > (1u << 26) || (len && !val)) return AURA_ERR_ARGS; /* the reader's limits */
+    uint32_t idx = w->nmeta;
+    w->meta[idx].key = strdup(key);
+    w->meta[idx].val = len ? (uint8_t *)malloc(len) : NULL;
+    if (!w->meta[idx].key || (len && !w->meta[idx].val)) return AURA_ERR_NOMEM;
+    if (len) memcpy(w->meta[idx].val, val, len);
+    w->meta[idx].len = len;
+    w->nmeta++;
+    return AURA_OK;
+}
+
+int aura_writer_intern(AuraWriter *w, uint32_t slot_idx, const uint8_t *bytes, const int64_t *offsets,
+                       int64_t count, int32_t *out_ids) {
+    if (!w || w->finished || slot_idx >= w->schema.num_slots ||
+        w->schema.slots[slot_idx].phys_kind != AURA_KIND_STR || count < 0)
+        return AURA_ERR_ARGS;
+    if (count == 0) return AURA_OK;
+    if (!offsets || !out_ids || offsets[0] < 0) return AURA_ERR_ARGS;
+    for (int64_t i = 0; i < count; i++)
+        if (offsets[i + 1] < offsets[i]) return AURA_ERR_ARGS;
+    if (!bytes && offsets[count] != offsets[0]) return AURA_ERR_ARGS;
+
+    /* Memory-bound on the random table probe: hash INTERN_PF strings ahead and prefetch their table slot,
+       and at half that distance prefetch the offsets of a hash hit (needed for the compare). */
+    enum { INTERN_PF = 16 };
+    uint64_t hring[INTERN_PF];
+    WDict *d = &w->dicts[slot_idx];
+    for (int64_t i = 0; i < count && i < INTERN_PF; i++) {
+        int64_t len = offsets[i + 1] - offsets[i];
+        hring[i] = dict_hash(len ? bytes + offsets[i] : NULL, len) >> 32;
+        if (d->table) __builtin_prefetch(&d->table[hring[i] & d->tmask]);
+    }
+    for (int64_t i = 0; i < count; i++) {
+        int64_t len = offsets[i + 1] - offsets[i];
+        const uint8_t *str = len ? bytes + offsets[i] : NULL;
+        uint64_t h32 = hring[i % INTERN_PF];
+        if (i + INTERN_PF < count) {
+            int64_t a = i + INTERN_PF, alen = offsets[a + 1] - offsets[a];
+            uint64_t ha = dict_hash(alen ? bytes + offsets[a] : NULL, alen) >> 32;
+            hring[a % INTERN_PF] = ha;
+            if (d->table) __builtin_prefetch(&d->table[ha & d->tmask]);
+        }
+        if (d->table && i + INTERN_PF / 2 < count) {
+            uint64_t hb = hring[(i + INTERN_PF / 2) % INTERN_PF];
+            uint64_t e = d->table[hb & d->tmask];
+            if (e && (e >> 32) == hb) __builtin_prefetch(&d->offs[(uint32_t)e - 1]);
+        }
+        if (!d->table || (uint64_t)(d->count + 1) * 2 > d->tmask + 1) {
+            int rc = wdict_grow_table(d);
+            if (rc != AURA_OK) return rc;
+        }
+        uint64_t j = h32 & d->tmask;
+        for (;;) {
+            uint64_t e = d->table[j];
+            if (!e) {
+                if (d->count >= INT32_MAX) return AURA_ERR_OVERFLOW;
+                int rc = wdict_reserve(d, len);
+                if (rc != AURA_OK) return rc;
+                if (len) memcpy(d->bytes + d->nbytes, str, (size_t)len);
+                d->nbytes += len;
+                d->offs[d->count + 1] = d->nbytes;
+                d->table[j] = (h32 << 32) | (uint64_t)(d->count + 1);
+                out_ids[i] = (int32_t)d->count;
+                d->count++;
+                break;
+            }
+            if ((e >> 32) == h32) {
+                int64_t id = (int64_t)(uint32_t)e - 1;
+                int64_t elen = d->offs[id + 1] - d->offs[id];
+                if (elen == len && (len == 0 || memcmp(d->bytes + d->offs[id], str, (size_t)len) == 0)) {
+                    out_ids[i] = (int32_t)id;
+                    break;
+                }
+            }
+            j = (j + 1) & d->tmask;
+        }
+    }
+    return AURA_OK;
+}
+
+static int memchr_nonzero(const uint8_t *p, int64_t n) {
+    int64_t k = 0;
+    for (; k + 8 <= n; k += 8) { uint64_t v; memcpy(&v, p + k, 8); if (v) return 1; }
+    for (; k < n; k++) if (p[k]) return 1;
+    return 0;
+}
+
+/* Every STR id on a present (non-NULL, non-omitted) row must be a valid dictionary id */
+static int writer_check_str_ids(const AuraWriter *w, int64_t parent_rows, int64_t child_rows, const AuraColIn *cols) {
+    const AuraSchema *s = &w->schema;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        if (sl->phys_kind != AURA_KIND_STR) continue;
+        int64_t n = (sl->axis == 0) ? parent_rows : child_rows;
+        if (n <= 0) continue;
+        uint64_t lim = (uint64_t)w->dicts[i].count;
+        const int32_t *ids = (const int32_t *)cols[i].data;
+        const uint8_t *nl = ((sl->slot_flags & AURA_SF_NULLABLE) && cols[i].nulls) ? cols[i].nulls : NULL;
+        int64_t *cv = NULL;
+        const uint8_t *cn = NULL;
+        if ((sl->slot_flags & AURA_SF_OMIT_WHEN_ZERO) && sl->cond_slot < i && s->slots[sl->cond_slot].axis == sl->axis) {
+            const AuraSlot *cs = &s->slots[sl->cond_slot];
+            cv = (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+            if (!cv) return AURA_ERR_NOMEM;
+            extract_col_i64(cs, &cols[sl->cond_slot], 0, n, cv);
+            if (cols[sl->cond_slot].nulls && (cs->slot_flags & AURA_SF_NULLABLE)) cn = cols[sl->cond_slot].nulls;
+        }
+        int bad = 0;
+        for (int64_t k = 0; k < n && !bad; k++) {
+            if (nl && nl[k]) continue;
+            if (cv && ((cn && cn[k]) || cv[k] == 0)) continue;
+            int64_t v = ids ? ids[k] : 0;
+            if (v < 0 || (uint64_t)v >= lim) bad = 1;
+        }
+        free(cv);
+        if (bad) return AURA_ERR_ARGS;
+    }
+    return AURA_OK;
+}
+
+static inline size_t stage_esz(const AuraSlot *sl) {
+    return sl->phys_kind == AURA_KIND_BOOL ? 1 : sl->phys_kind == AURA_KIND_BYTES16 ? 16
+         : sl->phys_kind == AURA_KIND_STR ? 4 : 8;
+}
+
+typedef struct {
+    const AuraSchema *schema;
+    const SlotHint   *hints;
+    const AuraColIn  *cols;
+    int64_t           base_p0;
+    int64_t           parent_rows;
+    int64_t           target_p;
+    int64_t           nb;
+    BufW             *bufs;
+    int64_t           bps[WRITE_WAVE_MAX];
+    int64_t           min_ts[WRITE_WAVE_MAX];
+    int64_t           max_ts[WRITE_WAVE_MAX];
+    uint32_t          crcs[WRITE_WAVE_MAX];
+    int64_t           next_idx;
+    int               rc;
+} WriteJob;
+
+static void *write_worker(void *arg) {
+    WriteJob *W = (WriteJob *)arg;
+    for (;;) {
+        if (__atomic_load_n(&W->rc, __ATOMIC_RELAXED) != 0) break;
+        int64_t k = __atomic_fetch_add(&W->next_idx, 1, __ATOMIC_RELAXED);
+        if (k >= W->nb) break;
+        int64_t blk_p0 = W->base_p0 + k * W->target_p;
+        int64_t bp = W->parent_rows - blk_p0;
+        if (bp > W->target_p) bp = W->target_p;
+        W->bps[k] = bp;
+        int rc = encode_block(W->schema, NULL, W->hints, NULL, bp, 0, NULL, W->cols,
+                              blk_p0, 0, &W->bufs[k], &W->min_ts[k], &W->max_ts[k]);
+        if (rc != AURA_OK) {
+            int z = 0;
+            __atomic_compare_exchange_n(&W->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+            break;
+        }
+        W->crcs[k] = aura_crc32(W->bufs[k].data, W->bufs[k].len, 0);
+    }
+    return NULL;
+}
+
+static int writer_reserve_blocks(AuraWriter *w, int64_t extra) {
+    if (w->nblocks + extra <= w->cap_blocks) return AURA_OK;
+    int64_t ncap = w->cap_blocks ? w->cap_blocks * 2 : 64;
+    while (ncap < w->nblocks + extra) ncap *= 2;
+    AuraBlockInfo *nb = (AuraBlockInfo *)realloc(w->blocks, sizeof(AuraBlockInfo) * (size_t)ncap);
+    if (!nb) return AURA_ERR_NOMEM;
+    w->blocks = nb;
+    w->cap_blocks = ncap;
+    return AURA_OK;
+}
+
+/* Code blocks from rows [p0, parent_rows) / [c0, child_rows) of the given arrays. A block is complete when it
+   holds block_target messages or the next message would overflow the level budget. With final == 0 the last,
+   incomplete block is left alone; *p_end / *c_end report where coding stopped. The first block triggers the
+   AUTO plan (on these arrays, which start at row 0 in that case) and the header. */
+static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
+                       const int64_t *const *group_counts, const AuraColIn *cols,
+                       int64_t p0, int64_t c0, int final, int64_t *p_end, int64_t *c_end) {
+    int64_t target_p = (int64_t)w->schema.block_target;
+    int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
+
+    while (p0 < parent_rows) {
+        if (w->schema.num_groups == 0 && w->header_written && w->hints_ready) {
+            int64_t rem = parent_rows - p0;
+            int64_t avail = final ? ((rem + target_p - 1) / target_p) : (rem / target_p);
+            if (avail >= 2) {
+                int64_t wave = avail < WRITE_WAVE_MAX ? avail : WRITE_WAVE_MAX;
+                int rc = writer_reserve_blocks(w, wave);
+                if (rc != AURA_OK) return rc;
+                WriteJob W = {
+                    .schema      = &w->schema,
+                    .hints       = w->hints,
+                    .cols        = cols,
+                    .base_p0     = p0,
+                    .parent_rows = parent_rows,
+                    .target_p    = target_p,
+                    .nb          = wave,
+                    .bufs        = w->wave_bufs,
+                    .next_idx    = 0,
+                    .rc          = AURA_OK
+                };
+                run_pool_job(write_worker, &W, wave, 0);
+                if (W.rc != AURA_OK) return W.rc;
+                for (int64_t k = 0; k < wave; k++) {
+                    AuraBlockInfo *bi = &w->blocks[w->nblocks++];
+                    bi->offset      = w->file_pos;
+                    bi->len         = (uint64_t)w->wave_bufs[k].len;
+                    bi->parent_rows = W.bps[k];
+                    bi->child_rows  = 0;
+                    bi->parent_row0 = w->tot_parent;
+                    bi->child_row0  = 0;
+                    bi->min_ts      = W.min_ts[k];
+                    bi->max_ts      = W.max_ts[k];
+                    bi->crc32       = W.crcs[k];
+                    rc = writer_emit_bytes(w, w->wave_bufs[k].data, w->wave_bufs[k].len);
+                    if (rc != AURA_OK) return rc;
+                    w->tot_parent += W.bps[k];
+                    p0 += W.bps[k];
+                }
+                continue;
+            }
+        }
+
+        int64_t bp = 0, bc = 0;
+        if (w->schema.num_groups == 0) {
+            bp = (parent_rows - p0 < target_p) ? (parent_rows - p0) : target_p;
+        } else {
+            while (p0 + bp < parent_rows && bp < target_p) {
+                int64_t msg_c = 0;
+                for (int g = 0; g < w->schema.num_groups; g++) msg_c += group_counts[g][p0 + bp];
+                if (bp > 0 && bc + msg_c > target_c) break;
+                bp++;
+                bc += msg_c;
+            }
+        }
+        if (!final && bp < target_p && p0 + bp == parent_rows) break;
+
+        /* A book asked for ladder mode 2 or 3 (AURA_LADDER_LEAD, _AUTO or AURA_LADDER_PREV) codes its blocks before
+           the header until one has a ladder mode byte, so that the prefix flags AURA_F_LADDER_LEAD and
+           AURA_F_LADDER_PREV say whether a block uses mode 2 or 3 */
+        int hold = 0;
+        int lad = -1;
+        if (!w->header_written) {
+            int need_auto = 0;
+            for (uint32_t i = 0; i < w->schema.num_slots; i++)
+                if (w->schema.slots[i].pred_op == AURA_OP_AUTO || w->schema.slots[i].ctx_mode == AURA_CTX_AUTO)
+                    need_auto = 1;
+            if (need_auto) {
+                int rc = aura_plan_auto(&w->schema, parent_rows, child_rows, group_counts, cols);
+                if (rc != AURA_OK) return rc;
+            }
+            lad = schema_book_ladder(&w->schema);
+            hold = lad >= 0 &&
+                   (w->schema.slots[lad].pred_param & (AURA_LADDER_LEAD | AURA_LADDER_LEAD_AUTO | AURA_LADDER_PREV));
+            if (!hold) {
+                int rc = writer_write_header(w);
+                if (rc != AURA_OK) return rc;
+            }
+        }
+
+        int64_t min_ts = 0, max_ts = 0;
+        int rc = encode_block(&w->schema, &w->bht, w->hints_ready ? w->hints : NULL, w->hints,
+                              bp, bc, group_counts, cols, p0, c0, &w->blk_buf, &min_ts, &max_ts);
+        if (rc != AURA_OK) return rc;
+        w->hints_ready = 1;
+
+        rc = writer_reserve_blocks(w, 1);
+        if (rc != AURA_OK) return rc;
+
+        AuraBlockInfo *bi = &w->blocks[w->nblocks++];
+        bi->offset      = hold ? (uint64_t)w->pending.len : w->file_pos;
+        bi->len         = (uint64_t)w->blk_buf.len;
+        bi->parent_rows = bp;
+        bi->child_rows  = bc;
+        bi->parent_row0 = w->tot_parent;
+        bi->child_row0  = w->tot_child;
+        bi->min_ts      = min_ts;
+        bi->max_ts      = max_ts;
+        bi->crc32       = aura_crc32(w->blk_buf.data, w->blk_buf.len, 0);
+
+        if (hold) {
+            bw_bytes(&w->pending, w->blk_buf.data, w->blk_buf.len);
+            if (w->pending.err) return w->pending.err;
+            rc = w->hints[lad].ladder_used ? writer_write_header(w) : AURA_OK;
+        } else {
+            rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
+        }
+        if (rc != AURA_OK) return rc;
+
+        w->tot_parent += bp;
+        w->tot_child  += bc;
+        p0 += bp;
+        c0 += bc;
+    }
+    *p_end = p0;
+    *c_end = c0;
+    return AURA_OK;
+}
+
+static int stage_reserve(AuraWriter *w, int64_t need_p, int64_t need_c) {
+    const AuraSchema *s = &w->schema;
+    for (int axis = 0; axis < 2; axis++) {
+        int64_t need = axis ? need_c : need_p, cap = axis ? w->st_cap_c : w->st_cap_p;
+        if (need <= cap) continue;
+        int64_t ncap = cap ? cap : 1024;
+        while (ncap < need) ncap *= 2;
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            if (s->slots[i].axis != axis) continue;
+            StageCol *sc = &w->st_col[i];
+            uint8_t *d = (uint8_t *)realloc(sc->data, stage_esz(&s->slots[i]) * (size_t)ncap);
+            if (!d) return AURA_ERR_NOMEM;
+            sc->data = d;
+            if (sc->nulls) {
+                uint8_t *nl = (uint8_t *)realloc(sc->nulls, (size_t)ncap);
+                if (!nl) return AURA_ERR_NOMEM;
+                sc->nulls = nl;
+            }
+            if (sc->hi) {
+                int64_t *hp = (int64_t *)realloc(sc->hi, sizeof(int64_t) * (size_t)ncap);
+                if (!hp) return AURA_ERR_NOMEM;
+                sc->hi = hp;
+            }
+        }
+        if (axis == 0) {
+            for (int g = 0; g < s->num_groups; g++) {
+                int64_t *gp = (int64_t *)realloc(w->st_gc[g], sizeof(int64_t) * (size_t)ncap);
+                if (!gp) return AURA_ERR_NOMEM;
+                w->st_gc[g] = gp;
+            }
+            w->st_cap_p = ncap;
+        } else {
+            w->st_cap_c = ncap;
+        }
+    }
+    return AURA_OK;
+}
+
+/* Copy messages [p0, p0 + np) and their levels [c0, c0 + nc) behind the rows already staged */
+static int stage_append(AuraWriter *w, int64_t p0, int64_t np, int64_t c0, int64_t nc,
+                        const int64_t *const *group_counts, const AuraColIn *cols) {
+    if (np <= 0) return AURA_OK;
+    const AuraSchema *s = &w->schema;
+    int rc = stage_reserve(w, w->st_p + np, w->st_c + nc);
+    if (rc != AURA_OK) return rc;
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        const AuraSlot *sl = &s->slots[i];
+        StageCol *sc = &w->st_col[i];
+        int64_t have = sl->axis ? w->st_c : w->st_p, off = sl->axis ? c0 : p0, n = sl->axis ? nc : np;
+        int64_t cap = sl->axis ? w->st_cap_c : w->st_cap_p;
+        size_t esz = stage_esz(sl);
+        if (have == 0) sc->is_f64 = cols[i].input_is_f64;
+        if (n > 0) memcpy(sc->data + esz * (size_t)have, (const uint8_t *)cols[i].data + esz * (size_t)off, esz * (size_t)n);
+        const uint8_t *nl = (sl->slot_flags & AURA_SF_NULLABLE) ? cols[i].nulls : NULL;
+        if (nl && !sc->nulls) {
+            sc->nulls = (uint8_t *)calloc((size_t)(cap ? cap : 1), 1);
+            if (!sc->nulls) return AURA_ERR_NOMEM;
+        }
+        if (sc->nulls && n > 0) {
+            if (nl) memcpy(sc->nulls + have, nl + off, (size_t)n);
+            else memset(sc->nulls + have, 0, (size_t)n);
+        }
+        /* high words: staged once any batch has them; rows without them are the sign of their value */
+        const int64_t *hi = (sl->slot_flags & AURA_SF_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64 &&
+                            !cols[i].input_is_f64 ? cols[i].hi : NULL;
+        if (hi && !sc->hi) {
+            sc->hi = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cap ? cap : 1));
+            if (!sc->hi) return AURA_ERR_NOMEM;
+            const int64_t *lo = (const int64_t *)sc->data;
+            for (int64_t k = 0; k < have; k++) sc->hi[k] = lo[k] >> 63;
+        }
+        if (sc->hi && n > 0) {
+            if (hi) memcpy(sc->hi + have, hi + off, sizeof(int64_t) * (size_t)n);
+            else {
+                const int64_t *lo = (const int64_t *)sc->data + have;
+                for (int64_t k = 0; k < n; k++) sc->hi[have + k] = lo[k] >> 63;
+            }
+        }
+    }
+    for (int g = 0; g < s->num_groups; g++)
+        memcpy(w->st_gc[g] + w->st_p, group_counts[g] + p0, sizeof(int64_t) * (size_t)np);
+    w->st_p += np;
+    w->st_c += nc;
+    return AURA_OK;
+}
+
+/* Code the complete blocks among the staged rows (all of them when final) and move the rest to the front */
+static int writer_flush_stage(AuraWriter *w, int final) {
+    if (w->st_p == 0) return AURA_OK;
+    const AuraSchema *s = &w->schema;
+    AuraColIn *cin = (AuraColIn *)calloc(s->num_slots, sizeof(AuraColIn));
+    if (!cin) return AURA_ERR_NOMEM;
+    const int64_t *gc[AURA_MAX_GROUPS] = {0};
+    for (uint32_t i = 0; i < s->num_slots; i++) {
+        cin[i].data = w->st_col[i].data;
+        cin[i].nulls = w->st_col[i].nulls;
+        cin[i].input_is_f64 = w->st_col[i].is_f64;
+        cin[i].hi = w->st_col[i].hi;
+    }
+    for (int g = 0; g < s->num_groups; g++) gc[g] = w->st_gc[g];
+    int64_t pe = 0, ce = 0;
+    int rc = writer_emit(w, w->st_p, w->st_c, s->num_groups ? gc : NULL, cin, 0, 0, final, &pe, &ce);
+    free(cin);
+    if (rc != AURA_OK) return rc;
+    if (pe > 0) {
+        int64_t rp = w->st_p - pe, rcn = w->st_c - ce;
+        for (uint32_t i = 0; i < s->num_slots; i++) {
+            const AuraSlot *sl = &s->slots[i];
+            StageCol *sc = &w->st_col[i];
+            int64_t done = sl->axis ? ce : pe, rest = sl->axis ? rcn : rp;
+            size_t esz = stage_esz(sl);
+            if (rest > 0) {
+                memmove(sc->data, sc->data + esz * (size_t)done, esz * (size_t)rest);
+                if (sc->nulls) memmove(sc->nulls, sc->nulls + done, (size_t)rest);
+                if (sc->hi) memmove(sc->hi, sc->hi + done, sizeof(int64_t) * (size_t)rest);
+            }
+        }
+        for (int g = 0; g < s->num_groups; g++)
+            if (rp > 0) memmove(w->st_gc[g], w->st_gc[g] + pe, sizeof(int64_t) * (size_t)rp);
+        w->st_p = rp;
+        w->st_c = rcn;
+    }
+    return AURA_OK;
+}
+
+int aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
+                            const int64_t *const *group_counts, const AuraColIn *cols) {
+    if (!w || w->finished || parent_rows < 0 || child_rows < 0 || !cols) return AURA_ERR_ARGS;
+    if (parent_rows == 0) return child_rows == 0 ? AURA_OK : AURA_ERR_ARGS;
+    {
+        /* The block splitter walks group_counts and the encoder reads child_rows values per child column:
+           the counts must be non-negative and add up to child_rows exactly. */
+        const AuraSchema *cs = &w->schema;
+        if (cs->num_groups == 0) {
+            if (child_rows != 0) return AURA_ERR_ARGS;
+        } else {
+            if (!group_counts) return AURA_ERR_ARGS;
+            for (int g = 0; g < cs->num_groups; g++)
+                if (!group_counts[g]) return AURA_ERR_ARGS;
+            int64_t sum = 0;
+            for (int64_t m = 0; m < parent_rows; m++) {
+                int64_t msg = 0;
+                for (int g = 0; g < cs->num_groups; g++) {
+                    int64_t c = group_counts[g][m];
+                    if (c < 0 || c > child_rows - sum) return AURA_ERR_ARGS;
+                    sum += c;
+                    msg += c;
+                }
+                if (msg > AURA_MAX_MSG_LEVELS) return AURA_ERR_ARGS; /* a block cannot hold such a message */
+            }
+            if (sum != child_rows) return AURA_ERR_ARGS;
+        }
+        /* A null on a column that was not declared nullable cannot be stored; refuse it instead of writing 0 */
+        for (uint32_t i = 0; i < cs->num_slots; i++) {
+            const AuraSlot *sl = &cs->slots[i];
+            int64_t n = (sl->axis == 0) ? parent_rows : child_rows;
+            if (!cols[i].nulls || (sl->slot_flags & AURA_SF_NULLABLE) || n <= 0) continue;
+            if (memchr_nonzero(cols[i].nulls, n)) return AURA_ERR_ARGS;
+        }
+        /* A price-keyed book: the depth view marks a missing level with INT64_MIN, and a level whose
+           quantity (the first STATE column) is not positive is not resting. Refuse a price of INT64_MIN
+           and a negative quantity instead of storing values that the depth view would misread. */
+        if (cs->key_mode == AURA_KEY_GROUP_PRICE && cs->num_groups > 0 && child_rows > 0) {
+            int seen_state = 0;
+            for (uint32_t i = 0; i < cs->num_slots; i++) {
+                const AuraSlot *sl = &cs->slots[i];
+                if (sl->axis != 1 || !cols[i].data) continue;
+                int is_px = sl->pred_op == AURA_OP_LADDER;
+                int is_qty = sl->pred_op == AURA_OP_STATE && !seen_state;
+                if (sl->pred_op == AURA_OP_STATE) seen_state = 1;
+                if (!is_px && !is_qty) continue;
+                if (cols[i].input_is_f64) {
+                    /* a double that is not finite never becomes a price or quantity (it fails at coding, maybe
+                       only at finish): refuse it here, with this batch */
+                    const double *v = (const double *)cols[i].data;
+                    for (int64_t r = 0; r < child_rows; r++)
+                        if (!isfinite(v[r]) || (is_qty && v[r] < 0)) return AURA_ERR_ARGS;
+                } else {
+                    const int64_t *v = (const int64_t *)cols[i].data;
+                    for (int64_t r = 0; r < child_rows; r++)
+                        if (is_px ? v[r] == INT64_MIN : v[r] < 0) return AURA_ERR_ARGS;
+                }
+            }
+        }
+    }
+
+    if (w->failed) return w->failed;
+    {
+        int rc = writer_check_str_ids(w, parent_rows, child_rows, cols);
+        if (rc != AURA_OK) return rc;
+    }
+    /* an F32 slot holds float32 bit patterns, so its values are unsigned 32-bit */
+    for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+        const AuraSlot *sl = &w->schema.slots[i];
+        if (!(sl->slot_flags & AURA_SF_F32) || !cols[i].data || cols[i].input_is_f64) continue;
+        const int64_t *v = (const int64_t *)cols[i].data;
+        int64_t n = sl->axis ? child_rows : parent_rows;
+        for (int64_t r = 0; r < n; r++)
+            if ((uint64_t)v[r] > 0xFFFFFFFFull) return AURA_ERR_ARGS;
+    }
+    const AuraSchema *s = &w->schema;
+    int64_t target_p = (int64_t)s->block_target;
+
+    /* Staged rows were copied in one input representation; a batch in the other one closes the open block */
+    if (w->st_p > 0) {
+        int same = 1;
+        for (uint32_t i = 0; i < s->num_slots; i++)
+            if ((w->st_col[i].is_f64 != 0) != (cols[i].input_is_f64 != 0)) same = 0;
+        if (!same) {
+            int rc = writer_flush_stage(w, 1);
+            if (rc != AURA_OK) return (w->failed = rc);
+        }
+    }
+
+    int64_t p = 0, c = 0;
+    while (p < parent_rows) {
+        if (w->st_p == 0) {
+            /* Nothing pending: code whole blocks straight from the caller's arrays, keep the tail */
+            int64_t pe = p, ce = c;
+            int rc = writer_emit(w, parent_rows, child_rows, group_counts, cols, p, c, 0, &pe, &ce);
+            if (rc != AURA_OK) return (w->failed = rc);
+            rc = stage_append(w, pe, parent_rows - pe, ce, child_rows - ce, group_counts, cols);
+            if (rc != AURA_OK) return (w->failed = rc);
+            break;
+        }
+        int64_t take = parent_rows - p, tc = 0;
+        if (take > target_p - w->st_p) take = target_p - w->st_p;
+        if (take < 1) take = 1;
+        for (int g = 0; g < s->num_groups; g++)
+            for (int64_t m = 0; m < take; m++) tc += group_counts[g][p + m];
+        int rc = stage_append(w, p, take, c, tc, group_counts, cols);
+        if (rc != AURA_OK) return (w->failed = rc);
+        p += take;
+        c += tc;
+        rc = writer_flush_stage(w, 0);
+        if (rc != AURA_OK) return (w->failed = rc);
+    }
+    return AURA_OK;
+}
+
+int aura_writer_finish(AuraWriter *w) {
+    if (!w || w->finished) return AURA_ERR_ARGS;
+    if (w->failed) return w->failed;
+    {
+        int rc = writer_flush_stage(w, 1);
+        if (rc != AURA_OK) return (w->failed = rc);
+    }
+    if (!w->header_written) {
+        for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+            if (w->schema.slots[i].pred_op == AURA_OP_AUTO) w->schema.slots[i].pred_op = AURA_OP_RAW;
+            if (w->schema.slots[i].ctx_mode == AURA_CTX_AUTO) w->schema.slots[i].ctx_mode = AURA_CTX_NONE;
+        }
+        int rc = writer_write_header(w);
+        if (rc != AURA_OK) return rc;
+    }
+
+    if (w->nblocks > (int64_t)UINT32_MAX) return AURA_ERR_OVERFLOW;
+
+    /* Dictionary section: one record per STR slot, in slot order */
+    uint64_t dict_offset = w->file_pos;
+    BufW dw = {0};
+    for (uint32_t i = 0; i < w->schema.num_slots; i++) {
+        if (w->schema.slots[i].phys_kind != AURA_KIND_STR) continue;
+        int rc = wdict_encode(&w->dicts[i], &dw, w->schema.profile);
+        if (rc != AURA_OK) { free(dw.data); return rc; }
+    }
+    if (dw.err) { free(dw.data); return dw.err; }
+    uint32_t fcrc = aura_crc32(dw.data, dw.len, 0);
+    {
+        int rc = writer_emit_bytes(w, dw.data, dw.len);
+        free(dw.data);
+        if (rc != AURA_OK) return rc;
+    }
+
+    uint64_t index_offset = w->file_pos;
+    BufW iw = {0};
+    uint64_t prev_off = 0;
+    int64_t  prev_ts  = 0;
+    for (int64_t b = 0; b < w->nblocks; b++) {
+        const AuraBlockInfo *bi = &w->blocks[b];
+        bw_uv(&iw, bi->offset - prev_off);
+        bw_uv(&iw, bi->len);
+        bw_uv(&iw, (uint64_t)bi->parent_rows);
+        if (w->schema.num_groups > 0) bw_uv(&iw, (uint64_t)bi->child_rows);
+        bw_sv(&iw, wdiff(bi->min_ts, prev_ts));
+        bw_uv(&iw, (uint64_t)wdiff(bi->max_ts, bi->min_ts));
+        bw_u32le(&iw, bi->crc32);
+        prev_off = bi->offset;
+        prev_ts  = bi->min_ts;
+    }
+    if (iw.err) { free(iw.data); return iw.err; }
+    fcrc = aura_crc32(iw.data, iw.len, fcrc);
+    int rc = writer_emit_bytes(w, iw.data, iw.len);
+    free(iw.data);
+    if (rc != AURA_OK) return rc;
+
+    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | reserved = 0 | "AIX1" */
+    uint8_t trailer[AURA_TRAILER_LEN] = {0};
+    for (int i = 0; i < 8; i++) trailer[i] = (uint8_t)(index_offset >> (8 * i));
+    for (int i = 0; i < 8; i++) trailer[8 + i] = (uint8_t)(dict_offset >> (8 * i));
+    uint32_t nb = (uint32_t)w->nblocks;
+    for (int i = 0; i < 4; i++) trailer[16 + i] = (uint8_t)(nb >> (8 * i));
+    for (int i = 0; i < 4; i++) trailer[20 + i] = (uint8_t)(fcrc >> (8 * i));
+    memcpy(trailer + 28, "AIX1", 4);
+
+    rc = writer_emit_bytes(w, trailer, AURA_TRAILER_LEN);
+    if (rc != AURA_OK) return rc;
+    if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
+    w->finished = 1;
+    return AURA_OK;
+}
+
+const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len) {
+    if (!w || w->fp) return NULL;
+    if (out_len) *out_len = w->mem_out.len;
+    return w->mem_out.data;
+}
+
+const AuraSchema *aura_writer_schema(const AuraWriter *w) { return w ? &w->schema : NULL; }
+
+void aura_writer_close(AuraWriter *w) {
+    if (!w) return;
+    if (w->fp) fclose(w->fp);
+    free(w->mem_out.data);
+    free(w->blk_buf.data);
+    free(w->pending.data);
+    for (int k = 0; k < WRITE_WAVE_MAX; k++) free(w->wave_bufs[k].data);
+    free(w->blocks);
+    bht_free(&w->bht);
+    for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
+    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) wdict_free(&w->dicts[i]);
+    for (uint32_t i = 0; i < AURA_MAX_SLOTS; i++) { free(w->st_col[i].data); free(w->st_col[i].nulls); free(w->st_col[i].hi); }
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(w->st_gc[g]);
+    free(w);
+}

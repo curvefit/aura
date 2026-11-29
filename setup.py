@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import sysconfig
+from pathlib import Path
 
 from setuptools import Extension, setup
 
@@ -45,7 +46,7 @@ setup(
         Extension(
             "aura._libaura",
             sources=["csrc/aura.c"],
-            depends=["csrc/aura.h"],
+            depends=["csrc/aura.h", *sorted(str(p) for p in Path("csrc/core").glob("*.[ch]"))],
             include_dirs=["csrc"],
             extra_compile_args=_compile_args(),
             libraries=["m", "pthread"],

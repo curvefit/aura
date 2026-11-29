@@ -9,7 +9,7 @@ repository = "https://github.com/curvefit/aura"
 readme = "README.md"
 keywords = ["columnar", "compression", "market-data", "orderbook", "file-format"]
 categories = ["compression", "encoding", "finance", "command-line-utilities"]
-exclude = ["python/", ".github/", "docs/", "pyproject.toml", "setup.py", "MANIFEST.in"]
+exclude = ["python/", ".github/", "docs/", "tools/", "pyproject.toml", "setup.py", "MANIFEST.in"]
 
 [lib]
 name = "aura"

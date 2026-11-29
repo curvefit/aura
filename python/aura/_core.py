@@ -219,7 +219,7 @@ def _cache_dir() -> Path:
 
 
 def _build_from_source(csrc: Path) -> Path:
-    """Compile csrc/aura.c for this machine into the cache (once per source, CPU and flags) and return its path.
+    """Compile csrc/aura.c (the unity file of csrc/core/) for this machine into the cache (once per source, CPU and flags) and return its path.
 
     No instruction-set flags: the library holds every variant of its CPU family and picks one when it is
     loaded (AURA_ISA forces one). CC and CFLAGS are honoured."""
@@ -232,9 +232,9 @@ def _build_from_source(csrc: Path) -> Path:
         )
     flags = shlex.split(os.environ.get("CFLAGS", ""))
     cc = os.environ.get("CC", "cc")
-    h_bytes = (csrc / "aura.h").read_bytes()
-    c_bytes = (csrc / "aura.c").read_bytes()
-    key = h_bytes + b"\0" + c_bytes + "\0".join([arch, cc, *flags]).encode()
+    # the unity file aura.c includes the modules under core/: every source byte is part of the key
+    sources = [csrc / "aura.h", csrc / "aura.c", *sorted((csrc / "core").glob("*.[ch]"))]
+    key = b"\0".join(p.read_bytes() for p in sources) + b"\0" + "\0".join([arch, cc, *flags]).encode()
     digest = hashlib.sha256(key).hexdigest()[:16]
     cache_dir = _cache_dir()
     ext = ".dylib" if platform.system() == "Darwin" else ".so"
