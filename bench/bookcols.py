@@ -132,21 +132,22 @@ def columns_for(res: dict, e: dict, files: dict, lib, exe: pathlib.Path, rounds:
                 "rounds": m["rounds"], "attempt_spreads": m.get("attempt_spreads")}
 
     # size
-    for k in ("aura", "parquet_default", "parquet_tuned", "tparquet", "dbn", "dbn_zst"):
+    for k in ("aura", "parquet_default", "parquet_zstd19", "parquet_tuned", "tparquet", "vortex", "vortex_compact", "dbn", "dbn_zst"):
         if k in files:
             fm.setdefault(k, {})["size_bytes_per_update"] = pathlib.Path(files[k]).stat().st_size / n_upd
 
     # decode and memory
-    for k in ("parquet_default", "parquet_tuned", "tparquet"):
+    import fmtset
+    src_schema = pa.ipc.read_schema(pa.py_buffer(bytes.fromhex(res["arrow_schema_ipc"])))
+    for k in ("parquet_default", "parquet_zstd19", "parquet_tuned", "tparquet", "vortex", "vortex_compact"):
         if k not in files:
             continue
-        buf = pa.py_buffer(pathlib.Path(files[k]).read_bytes())  # the file's bytes in RAM
-        if k == "tparquet":
-            import tparquet
-            reader = lambda: tparquet.read_table(pa.BufferReader(buf))  # noqa: E731
-        else:
-            reader = lambda: pq.read_table(pa.BufferReader(buf), use_threads=False)  # noqa: E731
-        t = reader()
+        fk = fmtset.BY_KEY[k]
+        fm.setdefault(k, {})
+        # the file's bytes are in RAM (a BufferReader of them; Vortex maps the file, which lives in RAM); Vortex and Lance start
+        # runtime threads, so their first use is in a child (the timing loops fork)
+        reader = lambda fk=fk, k=k: fk.read(files[k], False)  # noqa: E731
+        t = fmtset.isolated(reader)() if fk.isolate else reader()
         need = ([spec["ts"], spec["side"][1], spec["price"], spec["qty"]] + ([spec["snap"]] if spec["snap"] else [])
                 if spec["kind"] == "flat" else None)
         fm[k]["memory_bytes_per_update"] = _mem_arrow(t) / n_upd
@@ -154,6 +155,7 @@ def columns_for(res: dict, e: dict, files: dict, lib, exe: pathlib.Path, rounds:
             fm[k]["memory_replay_columns_bytes_per_update"] = _mem_arrow(t, need) / n_upd
         fm[k]["decode"] = per_update(comp.measure(lambda: (reader(), {})[1], lib, None))
         log(f"    decode {k}: {fm[k]['decode'].get('cycles', 0):.1f} cyc/update", flush=True)
+        t = fmtset.fix_types(t, src_schema)  # the replay loop reads the source's own types (a string view cast back to a string)
         job, prep, keep = replay_columns_job(lib, t, spec, g)
         fm[k]["replay_batched"] = per_update(comp.measure(job, lib, None))
         fm[k]["replay_batched"].update(label="plain C loop over the Arrow columns (bench/replay.c), best bid and ask after every message",
