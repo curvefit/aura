@@ -59,3 +59,8 @@ agent. Build, test and layout details are in [CONTRIBUTING.md](CONTRIBUTING.md);
 - The Python package has a soft size cap, checked by `tools/python_line_cap.py` (warn only).
 - Opening a file: the path must be a regular file; a file that shrinks while it is open can still raise `SIGBUS`
   (`docs/SPEC.md`, section 3.10).
+- Order-book roles (time, side, price, quantity, snapshot flag) are stated by the caller or found without
+  ambiguity from values, then names; otherwise writing the book is an error naming what to state
+  (`docs/SPEC.md`, section 7.9; `aura.suggest_book` shows the decision, `aura.info` marks roles stated or found).
+- Wide snapshot tables (one price and one quantity column per level) are plain columns by default; the book
+  form is an opt-in (`AURA_W_FOLD_SNAPSHOTS`, Python `fold=True`, CLI `--fold`): smaller, slower to read.

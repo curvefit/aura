@@ -313,3 +313,76 @@ fn verify_and_bench_succeed_on_good_files() {
     assert!(stdout(&o).contains("Full read (1 thread)"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `aura write --book`: a plain table written again as a book through the core's book input (docs/SPEC.md 7.9),
+/// the same bytes as the library writes; without --book the table stays plain
+#[test]
+fn write_rewrites_a_table_as_a_book() {
+    let d = tmp_dir("write");
+    let src = d.join("updates.aura");
+    let mut ts = Vec::new();
+    let mut px = Vec::new();
+    let mut side = Vec::new();
+    for m in 0..300i64 {
+        for k in 0..2i64 {
+            ts.push(10_000 + m);
+            side.push(if k == 0 { "bid" } else { "ask" });
+            px.push(if k == 0 { 5_000 - m % 4 } else { 5_010 + m % 3 });
+        }
+    }
+    let qty: Vec<i64> = (0..600).map(|i| 1 + i % 7).collect();
+    let b = Batch::new(vec![
+        ("ts", Column::Int64(ts)),
+        ("side", Column::strings(side)),
+        ("price", Column::Int64(px)),
+        ("qty", Column::Int64(qty)),
+    ])
+    .unwrap();
+    aura::write(&src, &b).unwrap();
+    let out = d.join("book.aura");
+    let o = aura(&[
+        "write",
+        s(&src),
+        s(&out),
+        "--book",
+        "--ts",
+        "ts",
+        "--side",
+        "side",
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let f = aura::File::open(&out).unwrap();
+    assert_eq!(f.schema().num_groups(), 2);
+    let lib = aura::write_to_vec_with(
+        &b,
+        &aura::WriteOptions::new()
+            .time_column("ts")
+            .book(aura::Book::new().side("side")),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), lib);
+    // `aura info` names each role, stated or found
+    let o = aura(&["info", s(&out)]);
+    let info = stdout(&o);
+    for want in [
+        "Book role:    time: 'ts' stated",
+        "Book role:    side: 'side' stated",
+        "Book role:    price: 'price' found",
+        "Book role:    quantity: 'qty' found",
+        "Book role:    snapshot flag: none found",
+    ] {
+        assert!(info.contains(want), "{want}\n{info}");
+    }
+    let plain = d.join("plain.aura");
+    let o = aura(&["write", s(&src), s(&plain)]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(aura::File::open(&plain).unwrap().schema().num_groups(), 0);
+    let o = aura(&["write", s(&out), s(&plain)]);
+    assert!(
+        !o.status.success() && stderr(&o).contains("plain table"),
+        "{}",
+        stderr(&o)
+    );
+    let o = aura(&["write", s(&src)]);
+    assert!(!o.status.success() && stderr(&o).contains("input file and an output file"));
+}

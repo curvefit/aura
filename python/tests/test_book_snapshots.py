@@ -135,7 +135,7 @@ def expected_views(t: pa.Table, depth: int, k: int):
 def test_snapshot_books_match_a_dict_book(case, block_size):
     kw = CASES[case]
     t = evolving_book(seed=len(case) + block_size, **kw)
-    raw = aura.write_bytes(t, block_size=block_size)
+    raw = aura.write_bytes(t, block_size=block_size, fold=True)
     assert aura.info(raw)["order_book"], "the wide table must be stored as a book"
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
     assert_tables_identical(aura.read(raw, as_arrow=True, threads=3), t)

@@ -297,6 +297,15 @@ def relations_table(n: int = 4000) -> dict:
             "close": close, "vol": vol, "notional": vol * close}
 
 
+def book_table(n: int = 3000) -> dict:
+    """Level updates for the book input (docs/SPEC.md 7.9); tests/type_matrix.rs builds the same rows and writes them
+    as a book with no role stated, as aura.write_book does here"""
+    m = np.arange(n, dtype=np.int64)
+    side = np.where(m % 2 == 0, "bid", "ask").astype(object)
+    price = np.where(m % 2 == 0, 100.0 - ((m * 7) % 13) * 0.25, 101.0 + ((m * 5) % 11) * 0.25)
+    return {"ts": 1_700_000_000_000 + (m // 2) * 250, "side": side, "price": price, "qty": (m * 5) % 9}
+
+
 MATRIX_HASHES = Path(__file__).resolve().parents[2] / "tests" / "type_matrix.json"  # in a checkout
 
 
@@ -312,6 +321,9 @@ def test_cross_binding_type_matrix_hashes():
     for k in t:
         got[k] = hashlib.sha256(aura.write_bytes({k: t[k]}, block_size=64)).hexdigest()
     got["relations"] = hashlib.sha256(aura.write_bytes(relations_table())).hexdigest()
+    book = aura.write_book(None, book_table())
+    assert aura.info(book)["book_layout"] == "flat"
+    got["book"] = hashlib.sha256(book).hexdigest()
     assert got == want["files"], json.dumps(got, indent=1)
     plans = {c["name"]: (c["predictor"], c["refers_to"]) for c in aura.info(aura.write_bytes(relations_table()))["columns"]}
     assert plans["side"] == ("follow", ["close"]) and plans["notional"][0] == "float_expr", plans

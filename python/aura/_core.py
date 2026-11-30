@@ -87,8 +87,18 @@ AURA_PROFILE_SMALL = 2
 
 AURA_V_NONE, AURA_V_INT, AURA_V_UINT, AURA_V_FLOAT, AURA_V_TEXT, AURA_V_TIME, AURA_V_DATE, AURA_V_NULL, AURA_V_BOOL, \
     AURA_V_BYTES, AURA_V_DECIMAL = range(11)
-AURA_PRED_VALUE, AURA_PRED_GROUP, AURA_PRED_LEVEL = range(3)
-AURA_PRED_ABSENT_NAN = 0x01
+AURA_REL_TIME, AURA_REL_SCALE, AURA_REL_ROLE = 1, 2, 3
+AURA_W_NO_TIME, AURA_W_BOOK, AURA_W_FOLD_SNAPSHOTS = 0x01, 0x04, 0x08
+# book roles (docs/SPEC.md 7.9)
+ROLE_NONE, ROLE_SIDE, ROLE_PRICE, ROLE_QTY, ROLE_SNAPSHOT, ROLE_MESSAGE, ROLE_LEVEL, ROLE_CLEAR, ROLE_LEVEL_VALUE, \
+    ROLE_TIME = range(10)
+ROLE_COUNT = 10
+ROLE_HIDDEN, ROLE_FOUND, ROLE_MASK = 0x80, 0x40, 0x3F
+BOOK_NO_SNAPSHOT, BOOK_NO_TIME = 0x01, 0x02
+EVIDENCE_NONE, EVIDENCE_STATED, EVIDENCE_VALUES, EVIDENCE_NAME = range(4)
+LAYOUT_NONE, LAYOUT_FLAT, LAYOUT_WIDE = range(3)
+SUGGEST_CANDIDATES = 8
+AURA_MISSING_NULL, AURA_MISSING_NAN, AURA_MISSING_NONE = range(3)
 AURA_VIEW_TABLE, AURA_VIEW_LEVELS, AURA_VIEW_DEPTH = range(3)
 AURA_OUT_BOOL_BYTES = 0x100
 AURA_OUT_NULL_BYTES = 0x200
@@ -136,7 +146,7 @@ class AuraColumnC(Structure):
         ("text_ndig", c_uint8),
         ("text_pos", c_uint8 * 18),
         ("text_lit", c_uint8 * 64),
-        ("_pad", c_uint8 * 1),
+        ("role", c_uint8),
     ]
 
 
@@ -148,6 +158,8 @@ class AuraSchemaC(Structure):
         ("ts_column", c_int32),
         ("key_mode", c_uint8),
         ("profile", c_uint8),
+        ("num_derived", c_uint16),
+        ("book_flags", c_uint8),
         ("group_names", (c_char * AURA_MAX_NAME) * AURA_MAX_GROUPS),
         ("group_dirs", c_int8 * AURA_MAX_GROUPS),
         ("columns", AuraColumnC * AURA_MAX_COLUMNS),
@@ -171,8 +183,20 @@ class AuraColumnSpecC(Structure):
     _fields_ = [("name", c_char_p), ("type", AuraLogicalC)]
 
 
+class AuraDerivedC(Structure):
+    _fields_ = [("name", c_char * AURA_MAX_NAME), ("logical", AuraLogicalC), ("position", c_uint32), ("role", c_uint8),
+                ("group", c_uint8), ("missing", c_uint8), ("column", c_uint16), ("level", c_uint32),
+                ("value_len", c_uint8 * 2), ("value", (c_uint8 * AURA_MAX_NAME) * 2)]
+
+
+class AuraValueC(Structure):
+    _fields_ = [("kind", c_uint8), ("nanos", c_uint32), ("i", c_int64), ("u", c_uint64), ("f", ctypes.c_double),
+                ("text", c_char_p), ("len", c_int64)]
+
+
 class AuraRelationC(Structure):
-    _fields_ = [("kind", c_uint8), ("code", c_uint8), ("column", c_char_p)]
+    _fields_ = [("kind", c_uint8), ("code", c_uint8), ("column", c_char_p), ("values", POINTER(AuraValueC)),
+                ("nvalues", c_uint32)]
 
 
 class AuraMetaC(Structure):
@@ -191,15 +215,6 @@ class AuraWriteOptionsC(Structure):
     ]
 
 
-class AuraColInC(Structure):
-    _fields_ = [
-        ("data", c_void_p),
-        ("nulls", POINTER(c_uint8)),
-        ("input_is_f64", c_uint8),
-        ("hi", c_void_p),
-    ]
-
-
 class AuraReplayBlockC(Structure):
     _fields_ = [("row0", c_int64), ("rows", c_int64), ("group0", c_int64), ("groups", c_int64),
                 ("index_width", c_int32), ("size_width", c_int32), ("bid_levels", c_int64), ("levels", c_int64),
@@ -207,14 +222,10 @@ class AuraReplayBlockC(Structure):
                 ("clears", c_int64), ("clear_group", c_void_p), ("clear_index", c_void_p)]
 
 
-class AuraValueC(Structure):
-    _fields_ = [("kind", c_uint8), ("nanos", c_uint32), ("i", c_int64), ("u", c_uint64), ("f", ctypes.c_double),
-                ("text", c_char_p), ("len", c_int64)]
 
 
 class AuraPredicateC(Structure):
-    _fields_ = [("column", c_char_p), ("values", POINTER(AuraValueC)), ("nvalues", c_uint32), ("kind", c_uint8),
-                ("flags", c_uint8), ("group", c_uint32), ("level", c_uint32)]
+    _fields_ = [("column", c_char_p), ("values", POINTER(AuraValueC)), ("nvalues", c_uint32)]
 
 
 class AuraReadOptionsC(Structure):
@@ -328,6 +339,17 @@ def _locate_lib() -> Path:
     return _build_from_source(csrc)
 
 
+class AuraBookSuggestionC(Structure):
+    _fields_ = [
+        ("layout", c_uint8),
+        ("column", c_int32 * ROLE_COUNT),
+        ("evidence", c_uint8 * ROLE_COUNT),
+        ("ncandidates", c_uint32 * ROLE_COUNT),
+        ("candidates", (c_int32 * SUGGEST_CANDIDATES) * ROLE_COUNT),
+        ("message", c_char * 512),
+    ]
+
+
 def load_lib() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
@@ -335,15 +357,6 @@ def load_lib() -> ctypes.CDLL:
     so_path = _locate_lib()
 
     lib = ctypes.CDLL(str(so_path))
-
-    lib.aura_schema_init.argtypes = [POINTER(AuraSchemaC)]
-    lib.aura_schema_init.restype = None
-
-    lib.aura_schema_add_column.argtypes = [
-        POINTER(AuraSchemaC), c_char_p, c_uint8, c_uint8, c_uint8,
-        c_uint8, c_uint8, c_uint16, c_uint16, c_uint8, c_uint16,
-    ]
-    lib.aura_schema_add_column.restype = c_int
 
     lib.aura_writer_open.argtypes = [
         POINTER(c_void_p), c_char_p, POINTER(AuraColumnSpecC), c_uint32, POINTER(AuraWriteOptionsC),
@@ -357,19 +370,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_writer_write_named.restype = c_int
     lib.aura_last_error.argtypes = []
     lib.aura_last_error.restype = c_char_p
-    lib.aura_writer_open_file.argtypes = [POINTER(c_void_p), c_char_p, POINTER(AuraSchemaC)]
-    lib.aura_writer_open_file.restype = c_int
-    lib.aura_writer_open_buf.argtypes = [POINTER(c_void_p), POINTER(AuraSchemaC)]
-    lib.aura_writer_open_buf.restype = c_int
-    lib.aura_writer_set_meta.argtypes = [c_void_p, c_char_p, POINTER(c_uint8), c_uint32]
-    lib.aura_writer_set_meta.restype = c_int
-    if hasattr(lib, "aura_writer_intern"):
-        lib.aura_writer_intern.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_int64, c_void_p]
-        lib.aura_writer_intern.restype = c_int
-    lib.aura_writer_write_batch.argtypes = [
-        c_void_p, c_int64, c_int64, POINTER(POINTER(c_int64)), POINTER(AuraColInC),
-    ]
-    lib.aura_writer_write_batch.restype = c_int
+    lib.aura_writer_book_suggest.argtypes = [c_void_p, POINTER(AuraBookSuggestionC)]
+    lib.aura_writer_book_suggest.restype = c_int
     lib.aura_writer_finish.argtypes = [c_void_p]
     lib.aura_writer_finish.restype = c_int
     lib.aura_writer_buf_data.argtypes = [c_void_p, POINTER(c_int64)]
@@ -386,6 +388,8 @@ def load_lib() -> ctypes.CDLL:
 
     lib.aura_file_schema.argtypes = [c_void_p]
     lib.aura_file_schema.restype = POINTER(AuraSchemaC)
+    lib.aura_file_derived.argtypes = [c_void_p, c_uint32]
+    lib.aura_file_derived.restype = POINTER(AuraDerivedC)
     if hasattr(lib, "aura_file_column_bytes"):
         lib.aura_file_column_bytes.argtypes = [c_void_p, POINTER(c_int64)]
         lib.aura_file_column_bytes.restype = c_int
@@ -419,22 +423,6 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_replay_free.restype = None
 
 
-    lib.aura_f64_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
-    lib.aura_f64_decimal_scale.restype = c_uint8
-    lib.aura_f32_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
-    lib.aura_f32_decimal_scale.restype = c_uint8
-    lib.aura_f64_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
-    lib.aura_f64_first_inexact.restype = c_int64
-    lib.aura_f32_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
-    lib.aura_f32_first_inexact.restype = c_int64
-    lib.aura_f64_round_scale.argtypes = [c_void_p, c_void_p, c_int64, c_uint32]
-    lib.aura_f64_round_scale.restype = c_uint8
-    lib.aura_f32_round_scale.argtypes = [c_void_p, c_void_p, c_int64, c_uint32]
-    lib.aura_f32_round_scale.restype = c_uint8
-    lib.aura_f64_plan_scale.argtypes = [c_void_p, c_void_p, c_int64, POINTER(c_int64)]
-    lib.aura_f64_plan_scale.restype = c_uint8
-    lib.aura_f64_count_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
-    lib.aura_f64_count_inexact.restype = c_int64
 
     lib.aura_read.argtypes = [c_void_p, POINTER(AuraReadOptionsC), POINTER(c_void_p)]
     lib.aura_read.restype = c_int

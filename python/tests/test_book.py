@@ -177,20 +177,28 @@ def test_empty_and_single_row_books() -> None:
 
 def test_book_errors() -> None:
     flat, _ = simulate(50)
-    with pytest.raises(ValueError, match="could not find the side"):
-        aura.write_book(None, {k: v for k, v in flat.items() if k != "side"})
-    with pytest.raises(aura.AuraTypeError, match="True means bid or ask"):
-        aura.write_book(None, {**flat, "side": flat["side"] == 1})
+    top = aura.read(aura.write_book(None, flat), depth=5)
+    # nothing stated and no side column: a book call never stores a plain table; the error says what to state
+    no_side = {k: v for k, v in flat.items() if k != "side"}
+    with pytest.raises(ValueError, match="state side="):
+        aura.write_book(None, no_side)
+    assert aura.suggest_book(no_side)["message"].startswith("order book roles not found")
+    # a side the names do not explain: the prices say which value is the bid (docs/SPEC.md 7.9)
+    for side in (flat["side"] == 1, flat["side"] + 5):
+        b = aura.write_book(None, {**flat, "side": side})
+        assert aura.read(b)["side"].tolist() == side.tolist()
+        got = aura.read(b, depth=5)
+        assert all(np.array_equal(got[k], top[k], equal_nan=True) for k in top)
     with pytest.raises(aura.AuraTypeError, match="side_values"):
-        aura.write_book(None, {**flat, "side": flat["side"] + 5})
+        aura.write_book(None, {**flat, "side": np.full(len(flat["side"]), 7)}, side="side")
     with pytest.raises(aura.AuraTypeError, match="quantities >= 0"):
-        aura.write_book(None, {**flat, "qty": np.where(flat["qty"] > 0, -flat["qty"], 0.0)})
+        aura.write_book(None, {**flat, "qty": np.where(flat["qty"] > 0, -flat["qty"], 0.0)}, qty="qty")
     with pytest.raises(aura.AuraTypeError, match="exact decimal"):
-        aura.write_book(None, {**flat, "price": flat["price"] * math.pi})
+        aura.write_book(None, {**flat, "price": flat["price"] * math.pi}, price="price")
     # Classic `ticks * 0.01` lands 1 ULP off `ticks / 100.0`: refused with a scale-specific hint (round it first)
     ticks_px = (np.arange(len(flat["price"]), dtype=np.float64) % 50 + 10_000) * 0.01
     with pytest.raises(aura.AuraTypeError, match=r"exact decimal.*np\.round\(\.\.\., 2\)"):
-        aura.write_book(None, {**flat, "price": ticks_px})
+        aura.write_book(None, {**flat, "price": ticks_px}, price="price")
     b_round = aura.write_book(None, {**flat, "price": np.round(ticks_px, 2)})
     assert aura.read(b_round)["price"].tolist() == np.round(ticks_px, 2).tolist()
     b = aura.write_book(None, flat)
@@ -352,7 +360,7 @@ def wide_snapshots(n=3000, depth=5, seed=0, style="bid_{i}_price", missing=None,
 @pytest.mark.parametrize("style", ["bid_{i}_price", "bids[{i}].price", "bid_px_{i}", "bp{i}"])
 def test_wide_snapshot_tables_are_stored_as_a_book_and_come_back_identical(style):
     t = wide_snapshots(style=style)
-    raw = aura.write_bytes(t)
+    raw = aura.write_bytes(t, fold=True)
     info = aura.info(raw)
     assert info["order_book"] and info["book_layout"] == "wide" and info["rows"] == t.num_rows
     assert info["levels"] == t.num_rows * 10
@@ -368,7 +376,7 @@ def test_wide_snapshot_tables_are_stored_as_a_book_and_come_back_identical(style
 @pytest.mark.parametrize("missing,ints", [("nan", False), ("null", False), ("null", True), (None, True)])
 def test_wide_snapshots_with_short_books(missing, ints):
     t = wide_snapshots(n=2000, depth=6, seed=3, missing=missing, ints=ints)
-    raw = aura.write_bytes(t)
+    raw = aura.write_bytes(t, fold=True)
     assert aura.info(raw)["book_layout"] == "wide"
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
     assert sum(b.num_rows for b in aura.scan(raw, as_arrow=True)) == t.num_rows
@@ -376,7 +384,7 @@ def test_wide_snapshots_with_short_books(missing, ints):
 
 def test_wide_snapshot_projection_time_window_scan_and_depth():
     t = wide_snapshots(n=150_000, depth=4, seed=5)
-    raw = aura.write_bytes(t)
+    raw = aura.write_bytes(t, fold=True)
     assert aura.info(raw)["blocks"] >= 3
     ts = t["timestamp"].to_numpy()
     lo, hi = int(ts[70_000]), int(ts[70_050])
@@ -435,7 +443,7 @@ def test_scan_of_book_blocks_without_levels():
             cols[f"{sd}_{i}_price"] = np.full(n, np.nan)
             cols[f"{sd}_{i}_size"] = np.full(n, np.nan)
     t = pa.table(cols)
-    raw = aura.write_bytes(t, block_size=1024)
+    raw = aura.write_bytes(t, fold=True, block_size=1024)
     assert aura.info(raw)["book_layout"] == "wide" and aura.info(raw)["levels"] == 0
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
     assert_tables_identical(pa.Table.from_batches(list(aura.scan(raw, as_arrow=True))), t)
@@ -495,15 +503,17 @@ def test_a_null_snapshot_flag_is_not_a_snapshot_and_survives(tmp_path):
 
 
 def test_depth_on_a_float_time_column_and_on_a_book_without_time(tmp_path):
-    p = _book(tmp_path / "f.aura", ts=[1.5, 1.5, 2.25, 2.25], side=["bid", "ask"] * 2, price=[99.0, 101, 98, 102],
-              qty=[1.0, 1, 2, 2])
+    # a float time column is the time when stated (the core's time rule takes integers and timestamps, 1.5)
+    p = tmp_path / "f.aura"
+    aura.write_book(p, {"ts": np.array([1.5, 1.5, 2.25, 2.25]), "side": np.array(["bid", "ask"] * 2, dtype=object),
+                        "price": np.array([99.0, 101, 98, 102]), "qty": np.array([1.0, 1, 2, 2])}, ts="ts")
     d = aura.read(p, depth=1)
     assert d["ts"].dtype == np.float64 and d["ts"].tolist() == [1.5, 2.25]
     assert aura.read(p, depth=1, start=2.0)["ts"].tolist() == [2.25]
     w = {f"{s}_{i}_{k}": np.array([v + i, v + i + 0.5, v + i]) for s, v in (("bid", 90.0), ("ask", 110.0))
          for i in range(2) for k in ("price", "size")}
     q = tmp_path / "w.aura"
-    aura.write(q, w)
+    aura.write(q, w, fold=True)
     assert aura.info(q)["order_book"] and aura.info(q)["time_column"] is None
     assert list(aura.read(q, depth=1)) == ["bid_px", "bid_qty", "ask_px", "ask_qty"]
 
@@ -512,11 +522,12 @@ def test_book_values_an_order_book_cannot_hold_are_refused_clearly(tmp_path):
     base = dict(ts=np.array([1, 1, 2]), side=np.array(["bid", "ask", "bid"], dtype=object),
                 price=np.array([100, 101, 99], dtype=np.uint64))
     with pytest.raises(aura.AuraTypeError, match="2\\*\\*63"):
-        aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([2**63 + 5, 7, 1], dtype=np.uint64)})
+        aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([2**63 + 5, 7, 1], dtype=np.uint64)}, qty="qty")
     aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([5, 7, 1], dtype=np.uint64)})
     assert aura.read(tmp_path / "u.aura")["qty"].dtype == np.uint64
     with pytest.raises(aura.AuraTypeError, match="-0.0 at row 1"):
-        aura.write_book(tmp_path / "z.aura", {**base, "price": np.array([1.0, 2, 3]), "qty": np.array([1.0, -0.0, 1])})
+        aura.write_book(tmp_path / "z.aura", {**base, "price": np.array([1.0, 2, 3]), "qty": np.array([1.0, -0.0, 1])},
+                        qty="qty")
     with pytest.raises(ValueError, match="pair"):
         aura.write_book(tmp_path / "s.aura", {**base, "qty": np.ones(3)}, side_values=("bid",))
 
@@ -529,7 +540,7 @@ def test_wide_snapshots_read_as_ticks_mask_missing_levels(tmp_path):
          "ask_0_price": np.array([100.0, 100.0, 100.0]), "ask_0_size": np.ones(3),
          "ask_1_price": np.array([100.5, 100.5, nan]), "ask_1_size": np.array([2.0, 2.0, nan])}
     p = tmp_path / "w.aura"
-    aura.write(p, t)
+    aura.write(p, t, fold=True)
     r = aura.read(p, as_float=False)
     assert np.ma.getmaskarray(r["bid_1_price"]).tolist() == [False, True, False]
     assert np.ma.getmaskarray(r["ask_1_size"]).tolist() == [False, False, True]
@@ -576,7 +587,7 @@ def test_depth_arguments_are_checked(tmp_path):
 @pytest.mark.parametrize("missing", [None, "nan", "null"])
 def test_deep_wide_snapshots_unfold_contiguous_and_single_pass(missing):
     t = wide_snapshots(n=1500, depth=25, seed=31, missing=missing)
-    raw = aura.write_bytes(t, block_size=512)
+    raw = aura.write_bytes(t, fold=True, block_size=512)
     assert aura.info(raw)["book_layout"] == "wide"
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
     got_np = aura.read(raw)
@@ -720,3 +731,43 @@ def test_a_notional_level_column_stays_predicted_when_levels_are_removed(decimal
     by = stored(b)
     assert by["notional"]["predictor"] == ("float_expr" if decimals is None else "product")
     assert by["notional"]["refers_to"] == ["price", "qty"] and by["notional"]["compressed_bytes"] < 64
+
+
+def test_a_snapshot_flag_is_found_when_an_update_shares_its_time():
+    """The role rule judges a snapshot candidate on the messages cut with it as a key: a snapshot and an update with
+    the same time are two messages, so the flag changes inside the time's rows and is still the snapshot flag
+    (docs/SPEC.md 7.9). Neutral names: only the values say it."""
+    rows = []
+    for t in range(60):
+        if t % 10 == 0:  # a snapshot of 5 + 5 levels, then an update at the same time
+            rows += [(t, 0, 100 - k, 1 + k, True) for k in range(5)] + [(t, 1, 101 + k, 1 + k, True) for k in range(5)]
+            rows += [(t, 1, 101, 9, False)]  # an ask after the asks: the same message without the flag as a key
+        else:
+            rows += [(t, t % 2, 100 if t % 2 == 0 else 101, t % 7 + 1, False)]
+    c = list(zip(*rows))
+    t = {"a": np.array(c[0], np.int64), "b": np.array(c[1], np.int8), "c": np.array(c[2], np.int64),
+         "d": np.array(c[3], np.int64), "e": np.array(c[4])}
+    # the time stated: the quantities 1..7 rise more than they fall, so they are a time candidate too
+    assert "the time could be 'a' or 'd'" in aura.suggest_book(t)["message"]
+    b = aura.write_book(None, t, ts="a")
+    roles = {x["name"]: x["role"] for x in aura.info(b)["stored_columns"]}
+    assert roles["e"] == "snapshot" and roles["c"] == "price" and roles["d"] == "quantity", roles
+    stated = aura.write_book(None, t, ts="a", side="b", price="c", qty="d", snapshot="e")
+    for k in ("bid_px", "bid_qty", "ask_px", "ask_qty"):
+        np.testing.assert_array_equal(aura.read(b, depth=5)[k], aura.read(stated, depth=5)[k])
+
+
+def test_wide_snapshot_tables_are_plain_unless_folded_on_request():
+    """A plain write stores a wide snapshot table's level columns as ordinary columns (no role search); fold=True
+    (or write_book) is the opt-in that stores it as a book; fold=True on a table without that layout is an error,
+    never a plain table (docs/SPEC.md 7.9)."""
+    t = wide_snapshots(n=500, depth=4, seed=5)
+    plain = aura.write_bytes(t)
+    assert not aura.info(plain)["order_book"]
+    folded = aura.write_bytes(t, fold=True)
+    assert aura.info(folded)["book_layout"] == "wide"
+    assert aura.write_book(None, t) == folded
+    for raw in (plain, folded):
+        assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    with pytest.raises(aura.AuraTypeError, match="wide snapshot table"):
+        aura.write_bytes({"a": np.arange(10), "b": np.arange(10) * 0.5}, fold=True)

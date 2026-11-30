@@ -309,6 +309,30 @@ static int name_is_time(const char *name) {
     return 0;
 }
 
+/* The book words (docs/SPEC.md 7.9): the last tie-break of a book's role rule, after the types and the values
+   (book_input.c), and the value words of a side column. A convenience that loses to anything stated; general
+   words, no provider or dataset spelling. */
+static const char *const W_BID[]        = {"bid", "bids", "b", "buy", "buys", NULL};
+static const char *const W_ASK[]        = {"ask", "asks", "a", "sell", "sells", "s", "offer", "offers", NULL};
+static const char *const W_SIDE[]       = {"side", "bid", "ask", "buy", "sell", NULL};
+static const char *const W_ASK_NAME[]   = {"ask", "asks", "sell", "sells", "offer", "offers", NULL};
+static const char *const W_BID_NAME[]   = {"bid", "bids", "buy", "buys", NULL};
+static const char *const W_BOOK_PRICE[] = {"price", "px", NULL};
+static const char *const W_BOOK_QTY[]   = {"qty", "size", "amount", "quantity", "volume", "sz", NULL};
+static const char *const W_SNAPSHOT[]   = {"snapshot", NULL};
+/* the level columns of a wide snapshot table: the word after (or before) the level number */
+static const char *const W_WIDE_PRICE[] = {"price", "px", "p", NULL};
+static const char *const W_WIDE_QTY[]   = {"size", "qty", "amount", "quantity", "volume", "vol", "sz", "q", "s", "v", NULL};
+
+/* A column name with a word of the list: 2 when the name is one such word (any case), 1 when one of its words is */
+static int name_has_word(const char *name, const char *const *list) {
+    char words[8][AURA_MAX_NAME];
+    int nw = name_words(name, words);
+    if (nw == 1 && word_in(words[0], list) && strlen(words[0]) == strlen(name)) return 2;
+    for (int i = 0; i < nw; i++) if (word_in(words[i], list)) return 1;
+    return 0;
+}
+
 static uint8_t infer_domain(const AuraColumn *sl) {
     static const char *const W_PRICE[] = {"px", "price", "open", "high", "low", "close", "bid", "ask", "vwap", "mid", NULL};
     static const char *const W_QTY[]   = {"sz", "qty", "vol", "volume", "size", "amount", "quantity", "notional",

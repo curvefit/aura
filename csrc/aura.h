@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          8
+#define AURA_VERSION          9
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 /* Column numbers are two bytes in the file (0 .. 65,534; 0xFFFF means "no column"). AURA_MAX_COLUMNS is the
@@ -188,8 +188,54 @@ typedef struct {
     uint8_t text_ndig;     /* AURA_TEXT_TEMPLATE: number of digit positions, 1 .. 18 */
     uint8_t text_pos[18];  /* AURA_TEXT_TEMPLATE: the digit positions, strictly increasing, < width */
     uint8_t text_lit[64];  /* AURA_TEXT_TEMPLATE: the layout's bytes ('0' at every digit position) */
-    uint8_t _pad[1];
+    uint8_t role;          /* AURA_ROLE_* (book columns, docs/SPEC.md 7.9), with AURA_ROLE_HIDDEN for a column that is
+                              not a column of the caller's table */
 } AuraColumn;
+
+/* Roles of the columns of a book (docs/SPEC.md 7.9). A caller states them (AURA_REL_ROLE); the core finds the ones
+   nobody stated. Stored in every column description (AuraColumn.role) and every derived column (AuraDerived). */
+enum {
+    AURA_ROLE_NONE     = 0, /* a plain column: of a table, or a message or level column of a book */
+    AURA_ROLE_SIDE     = 1, /* bid or ask of an update row: not stored, rebuilt from the row's group (AuraDerived) */
+    AURA_ROLE_PRICE    = 2, /* the price of a level (the LADDER column) */
+    AURA_ROLE_QTY      = 3, /* the quantity at a level (the first STATE column; a level rests while it is above 0) */
+    AURA_ROLE_SNAPSHOT = 4, /* the caller's flag of messages that list whole sides (replace the book) */
+    AURA_ROLE_MESSAGE  = 5, /* a column whose change starts a message (stated by the caller; the time is one) */
+    AURA_ROLE_LEVEL    = 6, /* a level field: stored per level row even when it is constant within each message */
+    AURA_ROLE_CLEAR    = 7, /* stored only: the SNAP_CLEAR column, non-zero on the messages that clear the book */
+    AURA_ROLE_LEVEL_VALUE = 8, /* derived only: the price or quantity of one level of a wide snapshot table */
+    AURA_ROLE_TIME     = 9, /* stored only: the book's time column (the header's ts_column) */
+    AURA_ROLE_COUNT
+};
+#define AURA_ROLE_HIDDEN 0x80 /* AuraColumn.role: stored for the book, not a column of the caller's table */
+#define AURA_ROLE_FOUND  0x40 /* AuraColumn.role, AuraDerived.role: the writer found this role, nobody stated it (an
+                                 information bit: reading does not depend on it) */
+#define AURA_ROLE_MASK   0x3F /* the role without the two bits above */
+/* AuraSchema.book_flags: what a book's caller stated there is none of */
+enum { AURA_BOOK_NO_SNAPSHOT = 0x01, AURA_BOOK_NO_TIME = 0x02 };
+
+/* A column of the caller's table that a book file does not store as a column but rebuilds from the book
+   (docs/SPEC.md 7.9): the side of an update table (from each row's group), or one level column of a wide snapshot
+   table (from the level rows of each message). Its position is in the same order as the stored columns'. */
+typedef struct {
+    char        name[AURA_MAX_NAME];
+    AuraLogical logical;     /* the caller's type */
+    uint32_t    position;
+    uint8_t     role;        /* AURA_ROLE_SIDE or AURA_ROLE_LEVEL_VALUE, with AURA_ROLE_FOUND */
+    uint8_t     group;       /* LEVEL_VALUE: the side, 0 bids, 1 asks */
+    uint8_t     missing;     /* LEVEL_VALUE: a level the message does not have reads as AURA_MISSING_* */
+    uint16_t    column;      /* LEVEL_VALUE: the stored level column it comes from (the price or the quantity) */
+    uint32_t    level;       /* LEVEL_VALUE: the level's number on its side, 0 = the best */
+    uint8_t     value_len[2]; /* SIDE: bytes of the bid value and of the ask value */
+    uint8_t     value[2][AURA_MAX_NAME]; /* SIDE: the values that mean bid and ask, in the column's type: BOOL one
+                                            byte 0 / 1, integers 8 bytes little-endian (int64, or uint64's bits),
+                                            STRING / BINARY their bytes (at most 63) */
+} AuraDerived;
+enum {
+    AURA_MISSING_NULL = 0, /* a null (in price and quantity together) */
+    AURA_MISSING_NAN  = 1, /* NaN (float columns; as ticks: a null) */
+    AURA_MISSING_NONE = 2  /* the table had every level: a message with fewer levels is damaged */
+};
 
 /* Text forms (AuraColumn.text_form): a STRING, BINARY or FIXED_BINARY column whose values are numbers spelled
    one way is stored as those numbers; a value that is not is an exception kept in the column's dictionary */
@@ -216,6 +262,9 @@ typedef struct {
                               that was read back reports -1 when it has none. */
     uint8_t  key_mode;     /* book type, AURA_KEY_* */
     uint8_t  profile;      /* AURA_PROFILE_* */
+    uint16_t num_derived;  /* columns of the caller's table that are rebuilt from the book (AuraDerived): the column
+                              positions are a permutation of 0 .. num_columns + num_derived - 1 */
+    uint8_t  book_flags;   /* a book's AURA_BOOK_*: stated, no column of that role (stored when num_derived > 0) */
     char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
     int8_t   group_dirs[AURA_MAX_GROUPS]; /* -1 descending (bids), +1 ascending (asks), 0 unordered */
     AuraColumn columns[AURA_MAX_COLUMNS];
@@ -376,18 +425,33 @@ typedef struct {
 /* A stated relationship; it wins over the core's guesses. Columns are named. */
 enum {
     AURA_REL_TIME  = 1,  /* `column` is the time column time-range reads filter on */
-    AURA_REL_SCALE = 2   /* `column` (FLOAT32 / FLOAT64) is stored at `code` decimals (0 .. 18), values off that
+    AURA_REL_SCALE = 2,  /* `column` (FLOAT32 / FLOAT64) is stored at `code` decimals (0 .. 18), values off that
                             grid kept exactly as exceptions; 255 = raw IEEE bits */
+    AURA_REL_ROLE  = 3   /* `column` has book role `code` (AURA_ROLE_SIDE, _PRICE, _QTY, _SNAPSHOT, _MESSAGE, _LEVEL);
+                            needs AURA_W_BOOK. AURA_ROLE_SIDE may give the bid and the ask value in `values` (2), with
+                            column NULL for the side the core finds; AURA_ROLE_SNAPSHOT with column NULL: the book has
+                            no snapshot flag */
 };
+typedef struct AuraValue AuraValue;
 typedef struct {
-    uint8_t     kind;    /* AURA_REL_* */
-    uint8_t     code;
-    const char *column;
+    uint8_t          kind;    /* AURA_REL_* */
+    uint8_t          code;
+    const char      *column;
+    const AuraValue *values;  /* AURA_REL_ROLE with AURA_ROLE_SIDE: the bid value, then the ask value, or NULL */
+    uint32_t         nvalues; /* 0 or 2 */
 } AuraRelation;
 
 typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } AuraMeta;
 
 enum {
+    AURA_W_BOOK     = 0x04, /* the table is a book of level updates (one row per level; docs/SPEC.md 7.9): every row is
+                               held until aura_writer_finish, which finds the roles nobody stated, groups the rows into
+                               messages and codes the book; roles that cannot be decided are an error naming them */
+    AURA_W_FOLD_SNAPSHOTS = 0x08, /* opt-in: the table is a wide snapshot table (one price and one quantity column
+                               per level and side, laid out by its names; 7.9), stored as a book coded against the
+                               previous snapshot: smaller files, slower reads (every read replays the book). An error
+                               when the layout or its values do not fit. Without it (the default) the level columns
+                               are stored as ordinary columns and read directly */
     AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
     AURA_W_NO_FSYNC = 0x02  /* a writer on a path: finish renames without syncing the file and its folder to the disk
                                (the target is still replaced in one step, but a power cut may lose the new file) */
@@ -423,6 +487,29 @@ int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
    across batches. aura_writer_finish of a writer that never got a batch fails ("nothing was written"). */
 int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
                              uint32_t ncolumns, int64_t rows);
+/* The roles the book input would use (docs/SPEC.md 7.9), without writing: on a writer opened with AURA_W_BOOK after its
+   batches and before aura_writer_finish (which may still follow). Per role the caller's column, how it was decided
+   and, for a role that could not be decided, the columns it could be. AURA_OK when every role is decided; otherwise
+   the error aura_writer_finish would give, whose text (aura_last_error, and `message`) names what is ambiguous and
+   what to state. */
+enum {
+    AURA_EVIDENCE_NONE   = 0, /* not decided */
+    AURA_EVIDENCE_STATED = 1, /* stated by the caller (a column, or that there is none) */
+    AURA_EVIDENCE_VALUES = 2, /* found from the types and values (also: no column could have the role) */
+    AURA_EVIDENCE_NAME   = 3  /* found by a name when the values did not decide */
+};
+enum { AURA_LAYOUT_NONE = 0, AURA_LAYOUT_FLAT = 1, AURA_LAYOUT_WIDE = 2 };
+#define AURA_SUGGEST_CANDIDATES 8
+typedef struct {
+    uint8_t  layout;                       /* AURA_LAYOUT_*: a wide snapshot table is laid out by its names */
+    int32_t  column[AURA_ROLE_COUNT];      /* by role (AURA_ROLE_TIME, _SIDE, _PRICE, _QTY, _SNAPSHOT): the caller's
+                                              column number, -1 none */
+    uint8_t  evidence[AURA_ROLE_COUNT];    /* AURA_EVIDENCE_* */
+    uint32_t ncandidates[AURA_ROLE_COUNT]; /* a role not decided: the columns it could be (at most 8 listed) */
+    int32_t  candidates[AURA_ROLE_COUNT][AURA_SUGGEST_CANDIDATES];
+    char     message[512];                 /* "" when every role is decided */
+} AuraBookSuggestion;
+int aura_writer_book_suggest(AuraWriter *w, AuraBookSuggestion *out);
 /* Text of the last failure on the calling thread ("" when the last call succeeded) */
 const char *aura_last_error(void);
 
@@ -793,7 +880,7 @@ enum {
     AURA_V_DECIMAL = 10  /* text/len: an exact number as decimal text ("12.50", "-3e-2"; a binding's decimals and
                             integers beyond 64 bits) */
 };
-typedef struct {
+struct AuraValue {
     uint8_t     kind;  /* AURA_V_* */
     uint32_t    nanos; /* AURA_V_TIME: 0 .. 999,999,999 */
     int64_t     i;
@@ -801,14 +888,16 @@ typedef struct {
     double      f;
     const char *text;
     int64_t     len;
-} AuraValue;
+};
 
 /* What a read returns. A file written as an order book has message rows and level rows. */
 enum {
-    AURA_VIEW_TABLE  = 0, /* one row per row: a book's level rows, with its message columns repeated on them
-                             (aura_result_groups: the group of every row) */
-    AURA_VIEW_LEVELS = 1, /* a book's message columns (one row per message) and level columns (one row per level),
-                             with the levels of every message per group (aura_result_level_counts) */
+    AURA_VIEW_TABLE  = 0, /* the caller's table as written: one row per row. A book of level updates: its level rows,
+                             with its message columns repeated on them and the side rebuilt (aura_result_groups: the
+                             group of every row); a wide snapshot table: one row per message, its level columns
+                             unfolded; columns the writer added for the book (AURA_ROLE_HIDDEN) are not in it */
+    AURA_VIEW_LEVELS = 1, /* a book's stored message columns (one row per message) and level columns (one row per
+                             level), with the levels of every message per group (aura_result_level_counts) */
     AURA_VIEW_DEPTH  = 2  /* a book's top `depth` levels after every message: the time column, then bid_px, bid_qty,
                              ask_px, ask_qty with `depth` values per message (list_size), best first; a level that
                              is not there has price NaN (INT64_MIN with AURA_OUT_TICKS) and quantity 0 */
@@ -842,24 +931,12 @@ enum {
    - string: TEXT; binary and fixed binary: BYTES; uuid and 16-byte fixed binary: BYTES of 16 bytes; bool: BOOL
    A value of a kind the column cannot take is an error (AURA_ERR_TYPE, "where['col']: expected ..."). AURA_V_NULL
    matches null rows; a null row matches nothing else. Blocks without a matching row are not decoded for the other
-   columns. */
-enum {
-    AURA_PRED_VALUE = 0, /* the column's value */
-    AURA_PRED_GROUP = 1, /* the table view of a book: the group (side) of each row; values INT group numbers; column
-                            is only a name for messages */
-    AURA_PRED_LEVEL = 2  /* the levels view of a book: per message, the value of level column `column` at price level
-                            number `level` (0 = the first level row) of group `group`, compared as a double; a level
-                            the message does not have is null (or NaN, AURA_PRED_ABSENT_NAN, on a float column) */
-};
-enum { AURA_PRED_ABSENT_NAN = 0x01 };
+   columns. A book's table view filters on its derived columns too (the side of an update table, the level columns
+   of a wide snapshot table, docs/SPEC.md 7.9), with the same rules on their types. */
 typedef struct {
     const char      *column;
     const AuraValue *values;
     uint32_t         nvalues;  /* 0: no row matches */
-    uint8_t          kind;     /* AURA_PRED_* */
-    uint8_t          flags;    /* AURA_PRED_ABSENT_NAN */
-    uint32_t         group;    /* AURA_PRED_LEVEL */
-    uint32_t         level;
 } AuraPredicate;
 
 typedef struct {
@@ -947,6 +1024,9 @@ int aura_file_info(const AuraFile *f, AuraFileInfo *out);
 int aura_file_time_ticks(const AuraFile *f, uint32_t column, const AuraValue *v, int64_t *out);
 /* out -> uint32_t[num_columns]: the stored columns in the caller's order */
 int aura_file_order(const AuraFile *f, uint32_t *out);
+/* Derived column k (k < aura_file_schema(f)->num_derived) of a book: a column of the caller's table the file rebuilds
+   from the book (docs/SPEC.md 7.9); NULL for another k */
+const AuraDerived *aura_file_derived(const AuraFile *f, uint32_t k);
 enum { AURA_NAME_TYPE = 0, AURA_NAME_KIND = 1, AURA_NAME_PRED = 2, AURA_NAME_CTX = 3, AURA_NAME_TEXT_FORM = 4 };
 /* "timestamp", "int64", "step", "dt6", "template"; "?" for a code it does not know */
 const char *aura_code_name(int what, int code);

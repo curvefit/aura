@@ -163,15 +163,22 @@ static int64_t utf8_bad(const uint8_t *s, int64_t n) {
 
 /* ---- The typed writer's state ---------------------------------------------------------------------------- */
 /* Rows held until the plan is made: values in their own width (BOOL one byte), text as int64 offsets + bytes
-   (fixed binary in its width), a null byte per row once a null was seen */
+   (fixed binary in its width), a null byte per row once a null was seen. A writer that holds every row (a book)
+   stages STRING / BINARY columns as ids instead: ids[r] indexes a dictionary of distinct values (offs: dn + 1
+   offsets into data), so equal text is an equal id (0 under a null). */
 typedef struct {
     uint8_t *data;
     int64_t  cap;      /* bytes */
     int64_t  nbytes;   /* text bytes */
-    int64_t *offs;     /* text: rows + 1 */
+    int64_t *offs;     /* text: rows + 1, or with ids the dictionary's dn + 1 */
     int64_t  ocap;
     uint8_t *nulls;
     int64_t  ncap;
+    int32_t *ids;      /* text staged as ids (book): one per row */
+    int64_t  idcap;
+    int64_t  dn;       /* entries of the dictionary */
+    uint32_t *ht;      /* its hash table: entry + 1, 0 empty */
+    int64_t  hcap;
 } TStage;
 
 /* How one column is stored (the representation step) */
@@ -217,21 +224,120 @@ struct TypedIn {
        lane stays smooth whatever the batches were) */
     int64_t       *tf_prev;
     uint8_t      (*tf_prev16)[16];
+    /* a book (docs/SPEC.md 7.9): every row is held until finish (book_input.c) */
+    int            hold_all;      /* AURA_W_BOOK, or a wide snapshot table to fold (AURA_W_FOLD_SNAPSHOTS) */
+    uint8_t       *role;          /* per caller column: the role stated for it (AURA_ROLE_*), 0 none */
+    uint8_t        none_snapshot; /* AURA_REL_ROLE SNAPSHOT with no column: the book has no snapshot flag */
+    AuraBookSuggestion *suggest;  /* aura_writer_book_suggest: decide the roles, write nothing */
+    uint8_t        side_values;   /* the bid and ask values of the side were stated */
+    AuraValue      side_v[2];     /* copies (text in side_text) */
+    uint8_t        side_text[2][AURA_MAX_NAME];
+    struct BookWide *wide;        /* the layout of a wide snapshot table, found from the names and types */
+    int            book;          /* the file is written as a book: no column reordering by the planner */
+    uint8_t       *bmemo;         /* book_input.c: per caller column, what st_book_number found (1 number, 2 not;
+                                     4 quantity, 8 not) and the exact decimal scale of a float column */
+    uint8_t       *bscale;
 };
 
-static void tstage_free(TStage *s) { free(s->data); free(s->offs); free(s->nulls); memset(s, 0, sizeof(*s)); }
+static void tstage_free(TStage *s) {
+    free(s->data); free(s->offs); free(s->nulls); free(s->ids); free(s->ht);
+    memset(s, 0, sizeof(*s));
+}
+
+static int grow(void **p, int64_t *cap, int64_t need, size_t esz);
+
+/* The id of text p[0 .. len) in staged column s's dictionary, added when new; -1 when out of memory */
+static int64_t tstage_text_id(TStage *s, const uint8_t *p, int64_t len) {
+    if (2 * (s->dn + 1) > s->hcap) { /* grow and rehash */
+        int64_t nc = s->hcap ? 2 * s->hcap : 1024;
+        uint32_t *nh = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+        if (!nh) return -1;
+        for (int64_t k = 0; k < s->dn; k++) {
+            uint64_t j = dict_hash(s->data + s->offs[k], s->offs[k + 1] - s->offs[k]) & (uint64_t)(nc - 1);
+            while (nh[j]) j = (j + 1) & (uint64_t)(nc - 1);
+            nh[j] = (uint32_t)(k + 1);
+        }
+        free(s->ht);
+        s->ht = nh;
+        s->hcap = nc;
+    }
+    uint64_t j = dict_hash(len ? p : NULL, len) & (uint64_t)(s->hcap - 1);
+    for (;;) {
+        uint32_t e = s->ht[j];
+        if (!e) break;
+        int64_t k = (int64_t)e - 1, l = s->offs[k + 1] - s->offs[k];
+        if (l == len && (len == 0 || !memcmp(s->data + s->offs[k], p, (size_t)len))) return k;
+        j = (j + 1) & (uint64_t)(s->hcap - 1);
+    }
+    if (s->dn >= INT32_MAX - 1) return -1;
+    if (grow((void **)&s->offs, &s->ocap, s->dn + 2, sizeof(int64_t)) != AURA_OK ||
+        grow((void **)&s->data, &s->cap, s->nbytes + len + 1, 1) != AURA_OK)
+        return -1;
+    if (s->dn == 0) s->offs[0] = 0;
+    if (len) memcpy(s->data + s->nbytes, p, (size_t)len);
+    s->nbytes += len;
+    s->offs[s->dn + 1] = s->nbytes;
+    s->ht[j] = (uint32_t)(s->dn + 1);
+    return s->dn++;
+}
+
+/* Rows [j0, j0 + n) of text array a appended to staged column s as ids (at row `have`); a dictionary input's
+   entries are looked up once each */
+static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *ty, int64_t j0, int64_t n, int64_t have) {
+    if (grow((void **)&s->ids, &s->idcap, have + n, sizeof(int32_t)) != AURA_OK) return AURA_ERR_NOMEM;
+    if (!s->offs) { /* an empty dictionary: offs[0] = 0 */
+        if (grow((void **)&s->offs, &s->ocap, 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
+        s->offs[0] = 0;
+    }
+    int64_t *emap = NULL;
+    if (a->flags & AURA_IN_DICT) {
+        emap = (int64_t *)malloc(sizeof(int64_t) * (size_t)(a->dict_len + 1));
+        if (!emap) return AURA_ERR_NOMEM;
+        for (int64_t k = 0; k <= a->dict_len; k++) emap[k] = -1;
+    }
+    for (int64_t r = 0; r < n; r++) {
+        if (in_null(a, j0 + r)) { s->ids[have + r] = 0; continue; }
+        int32_t k = 0;
+        if (emap) {
+            memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
+            if (emap[k] >= 0) { s->ids[have + r] = (int32_t)emap[k]; continue; }
+        }
+        const uint8_t *p = NULL;
+        int64_t len = 0;
+        in_text(a, ty, j0 + r, &p, &len);
+        int64_t id = tstage_text_id(s, p, len);
+        if (id < 0) { free(emap); return AURA_ERR_NOMEM; }
+        if (emap) emap[k] = id;
+        s->ids[have + r] = (int32_t)id;
+    }
+    free(emap);
+    return AURA_OK;
+}
+
+/* The book input (book_input.c, after this module) */
+struct BookWide;
+static void book_wide_free(struct BookWide *b);
+static int  book_wide_detect(TypedIn *t);
+static int  book_finish(AuraWriter *w);
 
 static void typed_free(TypedIn *t) {
     if (!t) return;
     for (uint32_t i = 0; t->st && i < t->n; i++) tstage_free(&t->st[i]);
     for (uint32_t i = 0; t->cv_buf && t->cv_null && t->cv_hi && i < t->n; i++) { free(t->cv_buf[i]); free(t->cv_null[i]); free(t->cv_hi[i]); }
     for (uint32_t m = 0; m < t->nmeta; m++) { free((void *)t->meta[m].key); free((void *)t->meta[m].value); }
-    for (uint32_t r = 0; r < t->nrel; r++) free((void *)t->rel[r].column);
+    for (uint32_t r = 0; r < t->nrel; r++) {
+        free((void *)t->rel[r].column);
+        if (t->rel[r].values) { for (int v = 0; v < 2; v++) free((void *)t->rel[r].values[v].text); free((void *)t->rel[r].values); }
+    }
     free(t->rel);
     free(t->meta); free(t->names); free(t->types); free(t->stated_scale); free(t->plan); free(t->perm);
     free(t->st); free(t->cv_buf); free(t->cv_null); free(t->cv_hi);
     free(t->tx_offs); free(t->tx_ids); free(t->tx_map); free(t->tx_bytes);
     free(t->tf_prev); free(t->tf_prev16);
+    free(t->role);
+    free(t->bmemo);
+    free(t->bscale);
+    book_wide_free(t->wide);
     free(t);
 }
 
@@ -266,8 +372,9 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
     t->cv_hi = (int64_t **)calloc(n, sizeof(int64_t *));
     t->tf_prev = (int64_t *)calloc(n, sizeof(int64_t));
     t->tf_prev16 = calloc(n, 16);
+    t->role = (uint8_t *)calloc(n, 1);
     if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st || !t->cv_buf ||
-        !t->cv_null || !t->cv_hi || !t->tf_prev || !t->tf_prev16)
+        !t->cv_null || !t->cv_hi || !t->tf_prev || !t->tf_prev16 || !t->role)
         return terr(AURA_ERR_NOMEM, "out of memory");
     int rc;
     rc = AURA_ERR_TYPE; /* a column the file cannot hold: its name or its type */
@@ -296,6 +403,42 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
         const AuraRelation *rel = &t->rel[r];
         int32_t c = -1;
         for (uint32_t i = 0; rel->column && i < t->n; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
+        if (rel->kind == AURA_REL_ROLE) {
+            const uint8_t code = rel->code;
+            static const char *const RN[] = {"", "side", "price", "quantity", "snapshot", "message", "level"};
+            if (!(t->flags & AURA_W_BOOK))
+                return terr(AURA_ERR_SCHEMA, "a book role is stated, but the writer was not opened for a book (AURA_W_BOOK)");
+            if (code < AURA_ROLE_SIDE || code > AURA_ROLE_LEVEL)
+                return terr(AURA_ERR_SCHEMA, "relation %u: unknown book role %u", r, code);
+            if ((rel->nvalues && (code != AURA_ROLE_SIDE || rel->nvalues != 2 || !rel->values)))
+                return terr(AURA_ERR_SCHEMA, "side values are a pair (bid value, ask value) stated with the side");
+            if (!rel->column && code == AURA_ROLE_SNAPSHOT) { t->none_snapshot = 1; continue; }
+            if (!rel->column && !(code == AURA_ROLE_SIDE && rel->nvalues))
+                return terr(AURA_ERR_SCHEMA, "the %s role needs a column", RN[code]);
+            if (rel->column) {
+                if (c < 0) return terr(AURA_ERR_SCHEMA, "no such column '%s' (stated as the %s column)", rel->column, RN[code]);
+                if (t->role[c]) return terr(AURA_ERR_SCHEMA, "column '%s' is stated with two roles", t->names[c]);
+                for (uint32_t i = 0; i < t->n; i++)
+                    if (t->role[i] == code && code <= AURA_ROLE_SNAPSHOT)
+                        return terr(AURA_ERR_SCHEMA, "two %s columns stated: '%s' and '%s'", RN[code], t->names[i], t->names[c]);
+                if (code == AURA_ROLE_SNAPSHOT && t->none_snapshot)
+                    return terr(AURA_ERR_SCHEMA, "a snapshot column and no snapshot column are both stated");
+                t->role[c] = code;
+            }
+            if (rel->nvalues) {
+                for (int v = 0; v < 2; v++) {
+                    t->side_v[v] = rel->values[v];
+                    if ((rel->values[v].kind == AURA_V_TEXT || rel->values[v].kind == AURA_V_BYTES)) {
+                        if (rel->values[v].len < 0 || rel->values[v].len >= AURA_MAX_NAME || (rel->values[v].len && !rel->values[v].text))
+                            return terr(AURA_ERR_SCHEMA, "a side value of text is at most %d bytes", AURA_MAX_NAME - 1);
+                        if (rel->values[v].len) memcpy(t->side_text[v], rel->values[v].text, (size_t)rel->values[v].len);
+                        t->side_v[v].text = (const char *)t->side_text[v];
+                    }
+                }
+                t->side_values = 1;
+            }
+            continue;
+        }
         if (c < 0) {
             rc = AURA_ERR_SCHEMA;
             terr(rc, "no such column '%s' (stated as the %s column)", rel->column ? rel->column : "(null)",
@@ -332,7 +475,17 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
             return rc;
         }
     }
-
+    /* a book holds every row until finish; so does a table whose names and types lay out a wide snapshot table */
+    int flat_stated = t->side_values != 0;
+    for (uint32_t c = 0; c < t->n; c++)
+        flat_stated |= t->role[c] == AURA_ROLE_SIDE || t->role[c] == AURA_ROLE_PRICE || t->role[c] == AURA_ROLE_QTY;
+    /* a plain write never searches for a book: the wide layout only when asked (the opt-in, or a book call) */
+    if ((t->flags & (AURA_W_FOLD_SNAPSHOTS | AURA_W_BOOK)) && !flat_stated && (rc = book_wide_detect(t)) != AURA_OK)
+        return terr(rc, "out of memory");
+    if (t->flags & AURA_W_BOOK) t->hold_all = 1;
+    if ((t->flags & AURA_W_FOLD_SNAPSHOTS) && !t->wide && !(t->flags & AURA_W_BOOK)) /* the opt-in, nothing to fold */
+        return terr(AURA_ERR_TYPE, "fold: the columns do not lay out a wide snapshot table (one price and one quantity "
+                    "column per level and side, e.g. bid_0_price, bid_0_size, ...)");
     return AURA_OK;
 }
 
@@ -351,7 +504,8 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     if (o.block_rows && (o.block_rows < 16 || o.block_rows > (1u << 24)))
         return terr(AURA_ERR_ARGS, "block_rows must be 16 .. 2^24, got %u", o.block_rows);
     if (o.profile > AURA_PROFILE_SMALL) return terr(AURA_ERR_ARGS, "unknown profile %u", o.profile);
-    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC)) return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
+    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS))
+        return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
     if (o.nmeta > AURA_MAX_META || (o.nmeta && !o.meta))
         return terr(AURA_ERR_ARGS, "too many metadata entries: %u (at most %d)", o.nmeta, AURA_MAX_META);
     if (o.nrelations && !o.relations) return terr(AURA_ERR_ARGS, "nrelations without relations");
@@ -392,8 +546,29 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     for (uint32_t r = 0; r < o.nrelations; r++) {
         t->rel[r] = o.relations[r];
         t->rel[r].column = o.relations[r].column ? strdup(o.relations[r].column) : NULL;
+        t->rel[r].values = NULL;
+        t->rel[r].nvalues = 0;
         t->nrel = r + 1;
         if (o.relations[r].column && !t->rel[r].column) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
+        const AuraRelation *q = &o.relations[r];
+        if (q->nvalues) { /* the side's values (and their text): copied, the caller's may be gone at the first batch */
+            if (q->nvalues != 2 || !q->values) { rc = terr(AURA_ERR_SCHEMA, "side values are a pair (bid value, ask value)"); goto fail; }
+            AuraValue *cv = (AuraValue *)calloc(2, sizeof(AuraValue));
+            if (!cv) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
+            for (int v = 0; v < 2; v++) {
+                cv[v] = q->values[v];
+                if ((cv[v].kind == AURA_V_TEXT || cv[v].kind == AURA_V_BYTES) && cv[v].len > 0 && cv[v].text) {
+                    char *tx = (char *)malloc((size_t)cv[v].len);
+                    if (!tx) { free(cv); rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
+                    memcpy(tx, cv[v].text, (size_t)cv[v].len);
+                    cv[v].text = tx;
+                } else if (cv[v].kind == AURA_V_TEXT || cv[v].kind == AURA_V_BYTES) {
+                    cv[v].text = NULL;
+                }
+            }
+            t->rel[r].values = cv;
+            t->rel[r].nvalues = 2;
+        }
     }
     if (columns && (rc = typed_set_columns(t, columns, ncolumns)) != AURA_OK) goto fail;
 
@@ -496,8 +671,8 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
         const AuraLogical *ty = &t->types[i];
         TStage *s = &t->st[i];
         int64_t have = t->st_rows, j0 = a->offset + r0;
-        int has_null = 0;
-        for (int64_t r = 0; r < n && !has_null; r++) has_null = ty->type == AURA_T_NULL || in_null(a, j0 + r);
+        int has_null = ty->type == AURA_T_NULL;
+        for (int64_t r = 0; a->validity && r < n && !has_null; r++) has_null = in_null(a, j0 + r);
         if (has_null || s->nulls) {
             int fresh = s->nulls == NULL;
             if (grow((void **)&s->nulls, &s->ncap, have + n, 1) != AURA_OK) return AURA_ERR_NOMEM;
@@ -505,6 +680,10 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
             for (int64_t r = 0; r < n; r++) s->nulls[have + r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r));
         }
         if (ty->type == AURA_T_NULL) continue;
+        if (lt_offsets(ty->type) && t->hold_all) { /* a book: text as ids of its distinct values */
+            if (tstage_text_ids(s, a, ty, j0, n, have) != AURA_OK) return AURA_ERR_NOMEM;
+            continue;
+        }
         if (lt_offsets(ty->type)) {
             if (grow((void **)&s->offs, &s->ocap, have + n + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
             if (have == 0) s->offs[0] = 0;
@@ -525,7 +704,7 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
             for (int64_t r = 0; r < n; r++) s->data[have + r] = (uint8_t)(!in_null(a, j0 + r) && in_bool(a, j0 + r));
         } else {
             memcpy(s->data + (size_t)have * w, (const uint8_t *)a->values + (size_t)j0 * w, (size_t)n * w);
-            for (int64_t r = 0; r < n; r++)  /* the value under a null is not the caller's: zero it */
+            for (int64_t r = 0; has_null && r < n; r++)  /* the value under a null is not the caller's: zero it */
                 if (in_null(a, j0 + r)) memset(s->data + (size_t)(have + r) * w, 0, w);
         }
     }
@@ -543,6 +722,14 @@ static void tstage_arrays(const TypedIn *t, AuraArrayIn *out) {
         out[i].validity = s->nulls;
         out[i].flags = AURA_IN_NULL_BYTES | (t->types[i].type == AURA_T_BOOL ? AURA_IN_BOOL_BYTES : 0) |
                        (lt_offsets(t->types[i].type) ? AURA_IN_OFFSETS64 : 0);
+        if (s->ids) { /* text as ids into the staged dictionary */
+            out[i].values = s->ids;
+            out[i].offsets = NULL;
+            out[i].dict_offsets = s->offs;
+            out[i].dict_bytes = s->data;
+            out[i].dict_len = s->dn;
+            out[i].flags |= AURA_IN_DICT;
+        }
     }
 }
 
@@ -756,7 +943,8 @@ static void plan_harmonize(TypedIn *t, int64_t n, int more, int32_t ts) {
 
 /* Staged row r of a text column (fixed binary: its width, no offsets) */
 static inline void stage_text(const TStage *s, uint32_t fw, int64_t r, const uint8_t **p, int64_t *len) {
-    if (s->offs) { *p = s->data + s->offs[r]; *len = s->offs[r + 1] - s->offs[r]; }
+    if (s->ids) { const int64_t k = s->ids[r]; *p = s->data + s->offs[k]; *len = s->offs[k + 1] - s->offs[k]; }
+    else if (s->offs) { *p = s->data + s->offs[r]; *len = s->offs[r + 1] - s->offs[r]; }
     else { *p = s->data + (size_t)r * fw; *len = fw; }
 }
 
@@ -964,6 +1152,7 @@ static int stage_number(const TypedIn *t, uint32_t i, int64_t r, double *out) {
 static const uint8_t *stage_row(const TypedIn *t, uint32_t i, int64_t r, int64_t *len) {
     const TStage *s = &t->st[i];
     if (t->types[i].type == AURA_T_NULL || (s->nulls && s->nulls[r])) { *len = 0; return NULL; }
+    if (s->ids) { const int64_t k = s->ids[r]; *len = s->offs[k + 1] - s->offs[k]; return s->data + s->offs[k]; }
     if (s->offs) { *len = s->offs[r + 1] - s->offs[r]; return s->data + s->offs[r]; }
     uint32_t w = lt_width(&t->types[i]);
     *len = w;
@@ -1100,55 +1289,61 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
     return AURA_OK;
 }
 
-/* Make the plan from the staged rows; `more`: rows beyond them may follow (D3) */
-static int typed_plan(AuraWriter *w, int more) {
+/* The representation step of caller column i on its first n staged rows (1.5); is_time: it is the time column */
+static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time) {
+    const AuraLogical *ty = &t->types[i];
+    TPlan *p = &t->plan[i];
+    const TStage *s = &t->st[i];
+    memset(p, 0, sizeof(*p));
+    p->exact_scale = -1;
+    p->stated_scale = t->stated_scale[i];
+    for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
+    if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
+    switch (ty->type) {
+    case AURA_T_NULL: case AURA_T_BOOL: p->kind = AURA_KIND_BOOL; break;
+    case AURA_T_UINT8: case AURA_T_UINT16: case AURA_T_UINT32: case AURA_T_FLOAT16:
+        p->kind = AURA_KIND_INT64;
+        p->flags |= AURA_COL_UNSIGNED;
+        break;
+    case AURA_T_FLOAT32: case AURA_T_FLOAT64: {
+        int rc = plan_float_column(t, i, n, more, is_time);
+        if (rc != AURA_OK) return terr(rc, "out of memory");
+        break;
+    }
+    case AURA_T_DECIMAL:
+        p->kind = AURA_KIND_INT64;
+        p->scale = ty->dec_scale;
+        for (int64_t r = 0; r < n && !p->has_wide; r++) {
+            int64_t lo, hi;
+            if ((s->nulls && s->nulls[r]) || ty->dec_width <= 8) continue;
+            in_dec(s->data, r, ty->dec_width, &lo, &hi);
+            p->has_wide = hi != (lo >> 63);
+        }
+        /* values beyond int64 (in the sample, or possible later: precision above 18 digits) are exceptions */
+        if (p->has_wide || (more && ty->dec_precision > 18)) p->flags |= AURA_COL_EXCEPTIONS;
+        break;
+    case AURA_T_TIMESTAMP: case AURA_T_DATE32: case AURA_T_DATE64:
+        p->kind = AURA_KIND_INT64;
+        p->domain = 1;
+        break;
+    case AURA_T_STRING: case AURA_T_BINARY: case AURA_T_FIXED_BINARY:
+        if (ty->type == AURA_T_FIXED_BINARY && ty->fixed_width == 16) { p->kind = AURA_KIND_BYTES16; break; }
+        p->kind = AURA_KIND_STR;
+        if (plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
+        break;
+    case AURA_T_UUID: p->kind = AURA_KIND_BYTES16; break;
+    default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
+    }
+    return AURA_OK;
+}
+
+/* Make the plan from the first n staged rows (the plan sample); `more`: rows beyond them may follow (D3) */
+static int typed_plan(AuraWriter *w, int64_t n, int more) {
     TypedIn *t = w->typed;
-    int64_t n = t->st_rows;
     int32_t ts = plan_time_column(t);
     for (uint32_t i = 0; i < t->n; i++) {
-        const AuraLogical *ty = &t->types[i];
-        TPlan *p = &t->plan[i];
-        const TStage *s = &t->st[i];
-        memset(p, 0, sizeof(*p));
-        p->exact_scale = -1;
-        p->stated_scale = t->stated_scale[i];
-        for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
-        if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
-        switch (ty->type) {
-        case AURA_T_NULL: case AURA_T_BOOL: p->kind = AURA_KIND_BOOL; break;
-        case AURA_T_UINT8: case AURA_T_UINT16: case AURA_T_UINT32: case AURA_T_FLOAT16:
-            p->kind = AURA_KIND_INT64;
-            p->flags |= AURA_COL_UNSIGNED;
-            break;
-        case AURA_T_FLOAT32: case AURA_T_FLOAT64: {
-            int rc = plan_float_column(t, i, n, more, (int32_t)i == ts);
-            if (rc != AURA_OK) return terr(rc, "out of memory");
-            break;
-        }
-        case AURA_T_DECIMAL:
-            p->kind = AURA_KIND_INT64;
-            p->scale = ty->dec_scale;
-            for (int64_t r = 0; r < n && !p->has_wide; r++) {
-                int64_t lo, hi;
-                if ((s->nulls && s->nulls[r]) || ty->dec_width <= 8) continue;
-                in_dec(s->data, r, ty->dec_width, &lo, &hi);
-                p->has_wide = hi != (lo >> 63);
-            }
-            /* values beyond int64 (in the sample, or possible later: precision above 18 digits) are exceptions */
-            if (p->has_wide || (more && ty->dec_precision > 18)) p->flags |= AURA_COL_EXCEPTIONS;
-            break;
-        case AURA_T_TIMESTAMP: case AURA_T_DATE32: case AURA_T_DATE64:
-            p->kind = AURA_KIND_INT64;
-            p->domain = 1;
-            break;
-        case AURA_T_STRING: case AURA_T_BINARY: case AURA_T_FIXED_BINARY:
-            if (ty->type == AURA_T_FIXED_BINARY && ty->fixed_width == 16) { p->kind = AURA_KIND_BYTES16; break; }
-            p->kind = AURA_KIND_STR;
-            if (plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
-            break;
-        case AURA_T_UUID: p->kind = AURA_KIND_BYTES16; break;
-        default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
-        }
+        int rc = plan_column(t, i, n, more, (int32_t)i == ts);
+        if (rc != AURA_OK) return rc;
     }
     if (ts >= 0) {
         uint8_t ty = t->types[ts].type;
@@ -1202,8 +1397,11 @@ static int typed_intern(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const 
     TypedIn *t = w->typed;
     if (a->flags & AURA_IN_DICT) {
         /* the dictionary entries the rows use, in the order of their first row */
+        /* tx_map is all zeros between calls (the entries a call sets are cleared at its end), so a large dictionary
+           given with every batch costs its used entries, not its size */
+        const int64_t had = t->tx_map_cap;
         if (grow((void **)&t->tx_map, &t->tx_map_cap, a->dict_len + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
-        memset(t->tx_map, 0, sizeof(int64_t) * (size_t)(a->dict_len + 1));
+        if (t->tx_map_cap > had) memset(t->tx_map + had, 0, sizeof(int64_t) * (size_t)(t->tx_map_cap - had));
         int64_t used = 0, bytes = 0;
         for (int64_t r = 0; r < n; r++) {
             if (in_null(a, j0 + r)) continue;
@@ -1240,6 +1438,12 @@ static int typed_intern(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const 
             int32_t k;
             memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
             ids[r] = t->tx_ids[-t->tx_map[k] - 1];
+        }
+        for (int64_t r = 0; r < n; r++) {
+            if (in_null(a, j0 + r)) continue;
+            int32_t k;
+            memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
+            t->tx_map[k] = 0;
         }
         return AURA_OK;
     }
@@ -1306,102 +1510,110 @@ static int typed_text_form(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, con
     return AURA_OK;
 }
 
+/* The conversion buffers of every inner column hold n rows */
+static int cv_reserve(TypedIn *t, int64_t n) {
+    if (n <= t->cv_cap) return AURA_OK;
+    for (uint32_t j = 0; j < t->n; j++) {
+        free(t->cv_buf[j]); free(t->cv_null[j]); free(t->cv_hi[j]);
+        t->cv_buf[j] = malloc(16 * (size_t)n);
+        t->cv_null[j] = (uint8_t *)malloc((size_t)n);
+        t->cv_hi[j] = NULL;
+        if (!t->cv_buf[j] || !t->cv_null[j]) return AURA_ERR_NOMEM;
+    }
+    t->cv_cap = n;
+    return AURA_OK;
+}
+
+/* Rows [j0, j0 + n) of caller array a (type ty, named nm) to inner column j's lane in cin[j] (n <= cv_cap; r0 is
+   the rows' first row for messages) */
+static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const AuraLogical *ty, const char *nm,
+                          int64_t j0, int64_t n, int64_t r0, AuraColIn *cin) {
+    TypedIn *t = w->typed;
+    const AuraColumn *sl = &w->schema.columns[j];
+    uint8_t *nl = t->cv_null[j];
+    int any_null = 0, rc = AURA_OK;
+    for (int64_t r = 0; r < n; r++) { nl[r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r)); any_null |= nl[r]; }
+    cin[j].nulls = any_null ? nl : NULL;
+    cin[j].data = t->cv_buf[j];
+    if (ty->type == AURA_T_NULL) { memset(t->cv_buf[j], 0, (size_t)n); return AURA_OK; }
+    if (sl->text_form) {
+        rc = typed_text_form(w, j, a, ty, j0, n);
+        if (rc != AURA_OK) return terr(rc, "column '%s': cannot add its strings", nm);
+        cin[j].hi = t->cv_hi[j];
+        return AURA_OK;
+    }
+    if (sl->phys_kind == AURA_KIND_BOOL) {
+        uint8_t *o = (uint8_t *)t->cv_buf[j];
+        for (int64_t r = 0; r < n; r++) o[r] = (uint8_t)(!nl[r] && in_bool(a, j0 + r));
+    } else if (sl->phys_kind == AURA_KIND_BYTES16) {
+        uint8_t *o = (uint8_t *)t->cv_buf[j];
+        memcpy(o, (const uint8_t *)a->values + 16 * (size_t)j0, 16 * (size_t)n);
+        for (int64_t r = 0; r < n; r++) if (nl[r]) memset(o + 16 * r, 0, 16);
+    } else if (sl->phys_kind == AURA_KIND_STR) {
+        rc = typed_intern(w, j, a, ty, j0, n, (int32_t *)t->cv_buf[j]);
+        if (rc != AURA_OK) return terr(rc, "column '%s': cannot add its strings", nm);
+    } else if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale != 255) {
+        double *o = (double *)t->cv_buf[j], p10 = P10D[sl->scale];
+        int f32 = ty->type == AURA_T_FLOAT32;
+        for (int64_t r = 0; r < n; r++) {
+            if (nl[r]) { o[r] = 0.0; continue; }
+            if (f32) {
+                uint32_t b;
+                memcpy(&b, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
+                o[r] = f32_for_scale(b, p10);
+            } else {
+                memcpy(&o[r], (const uint8_t *)a->values + 8 * (size_t)(j0 + r), 8);
+            }
+            /* without exceptions every value was seen by the plan and is exact; never round one (a book planned every
+               row of the column: its plan has seen each value already) */
+            if (!(sl->column_flags & AURA_COL_EXCEPTIONS) && !t->book && !f64_ticks_exact(o[r], p10))
+                return terr(AURA_ERR_OVERFLOW, "internal error: column '%s' row %lld is not exact at %u decimals",
+                            nm, (long long)(r0 + r), sl->scale);
+        }
+        cin[j].input_is_f64 = 1;
+    } else if (ty->type == AURA_T_DECIMAL) {
+        int64_t *o = (int64_t *)t->cv_buf[j];
+        int wide = 0;
+        for (int64_t r = 0; r < n; r++) {
+            int64_t lo = 0, hi = 0;
+            if (!nl[r]) in_dec(a->values, j0 + r, ty->dec_width, &lo, &hi);
+            o[r] = lo;
+            if (hi != (lo >> 63)) {
+                if (!wide && !t->cv_hi[j]) {
+                    t->cv_hi[j] = (int64_t *)malloc(sizeof(int64_t) * (size_t)t->cv_cap);
+                    if (!t->cv_hi[j]) return AURA_ERR_NOMEM;
+                }
+                if (!wide) for (int64_t q = 0; q < r; q++) t->cv_hi[j][q] = o[q] >> 63;
+                wide = 1;
+            }
+            if (wide) t->cv_hi[j][r] = hi;
+        }
+        if (wide && !(sl->column_flags & AURA_COL_EXCEPTIONS))
+            return terr(AURA_ERR_OVERFLOW, "column '%s': a decimal value beyond int64 in a column of precision %u", nm,
+                        ty->dec_precision);
+        cin[j].hi = wide ? t->cv_hi[j] : NULL;
+    } else {
+        /* an int64 lane: integers, times, float16 / float32 bit patterns, raw double bits */
+        int64_t *o = (int64_t *)t->cv_buf[j];
+        uint32_t wd = lt_width(ty);
+        int sgn = lt_signed_int(ty->type) || ty->type == AURA_T_DATE32 || ty->type == AURA_T_TIME32;
+        if (wd == 8) memcpy(o, (const uint8_t *)a->values + 8 * (size_t)j0, 8 * (size_t)n);
+        else for (int64_t r = 0; r < n; r++) o[r] = in_int(a->values, j0 + r, wd, sgn);
+        for (int64_t r = 0; r < n; r++) if (nl[r]) o[r] = 0;
+    }
+    return AURA_OK;
+}
+
 /* Rows [r0, r0 + n) of the caller's arrays to the container writer, n <= block_rows */
 static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n) {
     TypedIn *t = w->typed;
-    if (n > t->cv_cap) {
-        for (uint32_t j = 0; j < t->n; j++) {
-            free(t->cv_buf[j]); free(t->cv_null[j]); free(t->cv_hi[j]);
-            t->cv_buf[j] = malloc(16 * (size_t)n);
-            t->cv_null[j] = (uint8_t *)malloc((size_t)n);
-            t->cv_hi[j] = NULL;
-            if (!t->cv_buf[j] || !t->cv_null[j]) return AURA_ERR_NOMEM;
-        }
-        t->cv_cap = n;
-    }
+    if (cv_reserve(t, n) != AURA_OK) return AURA_ERR_NOMEM;
     AuraColIn *cin = (AuraColIn *)calloc(t->n, sizeof(AuraColIn));
     if (!cin) return AURA_ERR_NOMEM;
     int rc = AURA_OK;
     for (uint32_t j = 0; j < t->n && rc == AURA_OK; j++) {
         uint32_t c = t->perm[j];
-        const AuraArrayIn *a = &cols[c];
-        const AuraLogical *ty = &t->types[c];
-        const AuraColumn *sl = &w->schema.columns[j];
-        int64_t j0 = a->offset + r0;
-        uint8_t *nl = t->cv_null[j];
-        int any_null = 0;
-        for (int64_t r = 0; r < n; r++) { nl[r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r)); any_null |= nl[r]; }
-        cin[j].nulls = any_null ? nl : NULL;
-        cin[j].data = t->cv_buf[j];
-        if (ty->type == AURA_T_NULL) { memset(t->cv_buf[j], 0, (size_t)n); continue; }
-        if (sl->text_form) {
-            rc = typed_text_form(w, j, a, ty, j0, n);
-            if (rc != AURA_OK) { rc = terr(rc, "column '%s': cannot add its strings", t->names[c]); break; }
-            cin[j].hi = t->cv_hi[j];
-            continue;
-        }
-        if (sl->phys_kind == AURA_KIND_BOOL) {
-            uint8_t *o = (uint8_t *)t->cv_buf[j];
-            for (int64_t r = 0; r < n; r++) o[r] = (uint8_t)(!nl[r] && in_bool(a, j0 + r));
-        } else if (sl->phys_kind == AURA_KIND_BYTES16) {
-            uint8_t *o = (uint8_t *)t->cv_buf[j];
-            memcpy(o, (const uint8_t *)a->values + 16 * (size_t)j0, 16 * (size_t)n);
-            for (int64_t r = 0; r < n; r++) if (nl[r]) memset(o + 16 * r, 0, 16);
-        } else if (sl->phys_kind == AURA_KIND_STR) {
-            rc = typed_intern(w, j, a, ty, j0, n, (int32_t *)t->cv_buf[j]);
-            if (rc != AURA_OK) rc = terr(rc, "column '%s': cannot add its strings", t->names[c]);
-        } else if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale != 255) {
-            double *o = (double *)t->cv_buf[j], p10 = P10D[sl->scale];
-            int f32 = ty->type == AURA_T_FLOAT32;
-            for (int64_t r = 0; r < n; r++) {
-                if (nl[r]) { o[r] = 0.0; continue; }
-                if (f32) {
-                    uint32_t b;
-                    memcpy(&b, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
-                    o[r] = f32_for_scale(b, p10);
-                } else {
-                    memcpy(&o[r], (const uint8_t *)a->values + 8 * (size_t)(j0 + r), 8);
-                }
-                /* without exceptions every value was seen by the plan and is exact; never round one */
-                if (!(sl->column_flags & AURA_COL_EXCEPTIONS) && !f64_ticks_exact(o[r], p10)) {
-                    free(cin);
-                    return terr(AURA_ERR_OVERFLOW, "internal error: column '%s' row %lld is not exact at %u decimals",
-                                t->names[c], (long long)(r0 + r), sl->scale);
-                }
-            }
-            cin[j].input_is_f64 = 1;
-        } else if (ty->type == AURA_T_DECIMAL) {
-            int64_t *o = (int64_t *)t->cv_buf[j];
-            int wide = 0;
-            for (int64_t r = 0; r < n; r++) {
-                int64_t lo = 0, hi = 0;
-                if (!nl[r]) in_dec(a->values, j0 + r, ty->dec_width, &lo, &hi);
-                o[r] = lo;
-                if (hi != (lo >> 63)) {
-                    if (!wide && !t->cv_hi[j]) {
-                        t->cv_hi[j] = (int64_t *)malloc(sizeof(int64_t) * (size_t)t->cv_cap);
-                        if (!t->cv_hi[j]) { free(cin); return AURA_ERR_NOMEM; }
-                    }
-                    if (!wide) for (int64_t q = 0; q < r; q++) t->cv_hi[j][q] = o[q] >> 63;
-                    wide = 1;
-                }
-                if (wide) t->cv_hi[j][r] = hi;
-            }
-            if (wide && !(sl->column_flags & AURA_COL_EXCEPTIONS)) {
-                free(cin);
-                return terr(AURA_ERR_OVERFLOW, "column '%s': a decimal value beyond int64 in a column of precision %u",
-                            t->names[c], ty->dec_precision);
-            }
-            cin[j].hi = wide ? t->cv_hi[j] : NULL;
-        } else {
-            /* an int64 lane: integers, times, float16 / float32 bit patterns, raw double bits */
-            int64_t *o = (int64_t *)t->cv_buf[j];
-            uint32_t wd = lt_width(ty);
-            int sgn = lt_signed_int(ty->type) || ty->type == AURA_T_DATE32 || ty->type == AURA_T_TIME32;
-            if (wd == 8) memcpy(o, (const uint8_t *)a->values + 8 * (size_t)j0, 8 * (size_t)n);
-            else for (int64_t r = 0; r < n; r++) o[r] = in_int(a->values, j0 + r, wd, sgn);
-            for (int64_t r = 0; r < n; r++) if (nl[r]) o[r] = 0;
-        }
+        rc = convert_column(w, j, &cols[c], &t->types[c], t->names[c], cols[c].offset + r0, n, r0, cin);
     }
     if (rc == AURA_OK) {
         rc = aura_writer_write_batch(w, n, 0, NULL, cin);
@@ -1448,10 +1660,11 @@ static int typed_apply_order(TypedIn *t, const uint32_t *perm) {
     return AURA_OK;
 }
 
-/* Plan from the staged rows, code them and drop them */
+/* Plan from the staged rows (at most block_rows of them: the plan sample), code them and drop them */
 static int typed_plan_and_flush(AuraWriter *w, int more) {
     TypedIn *t = w->typed;
-    int rc = typed_plan(w, more);
+    int64_t n = t->st_rows < (int64_t)t->block_rows ? t->st_rows : (int64_t)t->block_rows;
+    int rc = typed_plan(w, n, more || t->st_rows > n);
     if (rc != AURA_OK) return rc;
     AuraArrayIn *sa = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
     if (!sa) return terr(AURA_ERR_NOMEM, "out of memory");
@@ -1474,6 +1687,11 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     int rc = typed_check_batch(t, cols, rows);
     if (rc != AURA_OK) return rc;
     int64_t r = 0;
+    if (t->hold_all) { /* a book: every row until finish */
+        rc = tstage_append(t, cols, 0, rows);
+        if (rc != AURA_OK) return (w->failed = terr(rc, "out of memory"));
+        return AURA_OK;
+    }
     if (!t->planned) {
         /* hold the first block_rows rows; the plan waits until a row beyond them arrives, or finish */
         int64_t take = (int64_t)t->block_rows - t->st_rows;
@@ -1585,5 +1803,6 @@ static int typed_finish(AuraWriter *w) {
     if (!t->n)
         return terr(AURA_ERR_ARGS, "nothing was written: call write() with at least one batch (an empty one is fine)");
     if (t->planned) return AURA_OK;
+    if (t->hold_all) return book_finish(w);
     return typed_plan_and_flush(w, 0);
 }
