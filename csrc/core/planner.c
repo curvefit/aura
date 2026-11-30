@@ -630,6 +630,9 @@ typedef struct {
     int32_t pk2[PLAN_SKETCH];   /* and the one before that, or -1 */
     uint64_t cmask[4][8];       /* the sketch rows (bit q) where the context code is c: ZERO2, DT6, SIGN3, PRICE_PATH5 */
     double  zd[2 * PLAN_SKETCH]; /* z as doubles */
+    int64_t zs[PLAN_SKETCH];     /* the steps z[2q + 1] - z[2q] */
+    uint64_t up, dn;             /* the sketch rows where the column rose, fell */
+    double  zsd[PLAN_SKETCH];
     double  lg[8];              /* log10 of |value| on 8 of the rows (NAN where 0 or not finite) */
     uint8_t lz;                 /* bit j: the value of lg's row j is 0 */
     double  own;                /* screen bits of the column on its own (RAW or STEP) */
@@ -692,19 +695,15 @@ static inline int scr_class(int64_t v, int *nb) {
    below limit is scr_bits */
 static double scr_bits_lim(const int64_t *r, int nq, double limit) {
     int64_t s1 = r[0], s2 = r[nq / 2];
-    uint16_t cl[PLAN_SKETCH];
-    uint8_t nbs[PLAN_SKETCH];
     int raw = 0, n1 = 0, n2 = 0;
+    int64_t ilim = limit < 1e9 ? (int64_t)ceil(limit) : INT64_MAX; /* raw is a whole number of bits */
     g_plan_work.screened++;
     for (int q = 0; q < nq; q++) {
-        int e1 = r[q] == s1, e2 = r[q] == s2, nb;
+        int e1 = r[q] == s1, e2 = r[q] == s2, bl = bitlen64(uabs64(r[q]));
         n1 += e1;
         n2 += e2;
-        cl[q] = (uint16_t)scr_class(r[q], &nb);
-        nbs[q] = (uint8_t)nb;
-        if (e1 | e2) continue;
-        raw += nb;
-        if ((double)raw >= limit) return (double)raw * nq / (q + 1);
+        raw += (e1 | e2) ? 0 : (bl > 3 ? bl - 3 : 0);
+        if (raw >= ilim) return (double)raw * nq / (q + 1);
     }
     int u1 = n1 > 2, u2 = n2 > 2 && s2 != s1;
     uint8_t cnt[1024];
@@ -714,8 +713,8 @@ static double scr_bits_lim(const int64_t *r, int nq, double limit) {
     raw = 0;
     for (int q = 0; q < nq; q++) {
         if ((u1 && r[q] == s1) || (u2 && r[q] == s2)) continue;
-        int c = cl[q];
-        raw += nbs[q];
+        int nb, c = scr_class(r[q], &nb);
+        raw += nb;
         if (!(seen[c >> 6] >> (c & 63) & 1)) { seen[c >> 6] |= 1ULL << (c & 63); used[nu++] = (uint16_t)c; cnt[c] = 0; }
         cnt[c]++;
     }
@@ -726,10 +725,10 @@ static double scr_bits_lim(const int64_t *r, int nq, double limit) {
 
 static inline uint8_t scr_digits(int64_t v) { return v ? (uint8_t)dec_digits(uabs64(v)) : 0; }
 
-/* choose_ref_shift on the screen: targets y, predictions p at shift 0; kx, kp the most common decimal digit counts of
-   the two (0 when all are 0). The candidates are the digit gap +-1, kept where the shifted prediction lands within 1/16
+/* choose_ref_shift on the screen: targets y, predictions p at shift 0 (every ps-th value; pd, yd as doubles); kx, kp
+   the most common decimal digit counts of the two (0 when all are 0). The candidates are the digit gap +-1, kept where the shifted prediction lands within 1/16
    on 3 rows of 4 (tested with an early end), then the cheapest of those and 0 by the summed bit lengths. */
-static int scr_shift(const int64_t *y, const int64_t *p, const double *yd, const double *pd, int kx, int kp, int nq) {
+static int scr_shift(const int64_t *y, const int64_t *p, const double *yd, const double *pd, int ps, int kx, int kp, int nq) {
     int gap = kx - kp;
     if (!kx || !kp || gap == 0) return 0;
     int cand[4] = {0}, nc = 1, fail_max = nq - (3 * nq + 3) / 4;
@@ -737,7 +736,7 @@ static int scr_shift(const int64_t *y, const int64_t *p, const double *yd, const
         int k = gap + dk, fails = 0;
         if (k == 0 || k < -AURA_MAX_REF_SHIFT || k > AURA_MAX_REF_SHIFT) continue;
         double pw = k > 0 ? P10D[k] : 1.0 / P10D[-k]; /* the screen's near test in doubles */
-        for (int q = 0; q < nq && fails <= fail_max; q++) fails += !(fabs(yd[q] - pd[q] * pw) * 16.0 <= fabs(yd[q]));
+        for (int q = 0; q < nq && fails <= fail_max; q++) fails += !(fabs(yd[q] - pd[q * ps] * pw) * 16.0 <= fabs(yd[q]));
         if (fails <= fail_max) cand[nc++] = k;
     }
     if (nc == 1) return 0;
@@ -745,7 +744,7 @@ static int scr_shift(const int64_t *y, const int64_t *p, const double *yd, const
     uint64_t best_cost = UINT64_MAX;
     for (int c = 0; c < nc; c++) {
         uint64_t cost = 0;
-        for (int q = 0; q < nq; q++) cost += (uint64_t)bitlen64(uabs64(wdiff(y[q], scale10(p[q], cand[c])))) + 1;
+        for (int q = 0; q < nq; q++) cost += (uint64_t)bitlen64(uabs64(wdiff(y[q], scale10(p[q * ps], cand[c])))) + 1;
         if (cost < best_cost) { best_cost = cost; best = cand[c]; }
     }
     return best;
@@ -830,6 +829,10 @@ static int plan_screen_axis(PlanScreen *ps, int ax) {
         for (int q = 0; q < nq; q++) {
             int64_t c1 = k->z[2 * q + 1], c0 = k->z[2 * q];
             ds[q] = scr_digits(wdiff(c1, c0));
+            k->zs[q] = wdiff(c1, c0);
+            k->up |= (uint64_t)(c1 > c0) << q;
+            k->dn |= (uint64_t)(c1 < c0) << q;
+            k->zsd[q] = (double)k->zs[q];
             k->cmask[0][c1 != c0] |= 1ULL << q;
             k->cmask[1][dt_class(wdiff(c1, c0)) & 7] |= 1ULL << q;
             k->cmask[2][c1 < 0 ? 0 : (c1 == 0 ? 1 : 2)] |= 1ULL << q;
@@ -1034,10 +1037,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
     const int64_t *zi = ki->z, *x = sample[i];
     int64_t y[PLAN_SKETCH], dy[PLAN_SKETCH], p[PLAN_SKETCH], rr[PLAN_SKETCH];
     double yd[PLAN_SKETCH], dyd[PLAN_SKETCH], pd[PLAN_SKETCH];
-    for (int q = 0; q < nq; q++) {
-        y[q] = zi[2 * q + 1]; dy[q] = wdiff(zi[2 * q + 1], zi[2 * q]);
-        yd[q] = ki->zd[2 * q + 1]; dyd[q] = (double)dy[q];
-    }
+    for (int q = 0; q < nq; q++) { y[q] = zi[2 * q + 1]; dy[q] = ki->zs[q]; yd[q] = ki->zd[2 * q + 1]; dyd[q] = ki->zsd[q]; }
     struct { double sc; uint16_t a; } top[PLAN_REFS];
     int ntop = 0;
     /* a candidate is kept only below the column's own bits (own) less its decode charge, one dependency at the least */
@@ -1050,10 +1050,10 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
         const int64_t *za = scr->sk[a].z;
         const AuraColumn *sa = &s->columns[a];
         if (sl->phys_kind == AURA_KIND_STR || sa->phys_kind != AURA_KIND_STR) {
-            const double *zad = scr->sk[a].zd;
-            for (int q = 0; q < nq; q++) { p[q] = za[2 * q + 1]; pd[q] = zad[2 * q + 1]; }
-            int k = scr_shift(y, p, yd, pd, ki->dv, scr->sk[a].dv, nq);
-            for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], scale10(p[q], k));
+            const PlanSketch *ka = &scr->sk[a];
+            int k = scr_shift(y, za + 1, yd, ka->zd + 1, 2, ki->dv, ka->dv, nq);
+            if (k) for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], scale10(za[2 * q + 1], k));
+            else for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], za[2 * q + 1]);
             double sd = scr_bits_lim(rr, nq, lim); /* also ranks the CLAMP references */
             if (sd < lim) SCR_PUSH(sd, AURA_OP_DIFF, a, AURA_NO_COLUMN, 0);
             if (ntop < PLAN_REFS || sd < top[PLAN_REFS - 1].sc) {
@@ -1061,14 +1061,18 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
                 while (pos > 0 && sd < top[pos - 1].sc) { top[pos] = top[pos - 1]; pos--; }
                 top[pos].sc = sd; top[pos].a = (uint16_t)a;
             }
-            for (int q = 0; q < nq; q++) { p[q] = za[2 * q]; pd[q] = zad[2 * q]; }
-            k = scr_shift(y, p, yd, pd, ki->dv, scr->sk[a].dvp, nq);
-            for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], scale10(p[q], k));
+            k = scr_shift(y, za, yd, ka->zd, 2, ki->dv, ka->dvp, nq);
+            if (k) for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], scale10(za[2 * q], k));
+            else for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], za[2 * q]);
             SCR_TRY(AURA_OP_DIFF_PREV, a, AURA_NO_COLUMN, 0);
-            if (sa->phys_kind != AURA_KIND_BOOL) {
-                for (int q = 0; q < nq; q++) { p[q] = wdiff(za[2 * q + 1], za[2 * q]); pd[q] = (double)p[q]; }
-                k = scr_shift(dy, p, dyd, pd, ki->dd, scr->sk[a].dd, nq);
-                for (int q = 0; q < nq; q++) rr[q] = wdiff(dy[q], wdiff(scale10(za[2 * q + 1], k), scale10(za[2 * q], k)));
+            /* DELTA_DIFF codes the steps of x from those of a: only where the two move the same way more often than not
+               (steps that do not go together leave a residual wider than x's own steps) */
+            int agree = __builtin_popcountll((ki->up & ka->up) | (ki->dn & ka->dn));
+            int disagree = __builtin_popcountll((ki->up & ka->dn) | (ki->dn & ka->up));
+            if (sa->phys_kind != AURA_KIND_BOOL && agree > disagree) {
+                k = scr_shift(dy, ka->zs, dyd, ka->zsd, 1, ki->dd, ka->dd, nq);
+                if (k) for (int q = 0; q < nq; q++) rr[q] = wdiff(dy[q], wdiff(scale10(za[2 * q + 1], k), scale10(za[2 * q], k)));
+                else for (int q = 0; q < nq; q++) rr[q] = wdiff(dy[q], ka->zs[q]);
                 SCR_TRY(AURA_OP_DELTA_DIFF, a, AURA_NO_COLUMN, 0);
             }
         }
@@ -1103,7 +1107,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
                     p[q] = (lo ? va < vb : va > vb) ? va : vb;
                     pd[q] = (double)p[q];
                 }
-                int k = scr_shift(y, p, yd, pd, ki->dv, scr->sk[a].dv, nq);
+                int k = scr_shift(y, p, yd, pd, 1, ki->dv, scr->sk[a].dv, nq);
                 for (int q = 0; q < nq; q++) rr[q] = lo ? wdiff(scale10(p[q], k), y[q]) : wdiff(y[q], scale10(p[q], k));
                 SCR_TRY(lo ? AURA_OP_CLAMP_LO : AURA_OP_CLAMP_HI, a, b, 0);
             }
