@@ -370,16 +370,20 @@ _STEP_CHECKERS: dict[str, list] = {}
 def step_checkers(lib: Any) -> list[tuple[str, Any]]:
     """book_step_check.c (the inline one-by-one step of aura.h on every row of a file) built as C11 and as C++17
     into shared libraries linked to the core under test, once per process: [(language, step_check function)]. A
-    language whose compiler is missing is left out; C must build."""
+    language whose compiler is missing is left out; C must build. Empty when no aura.h is found."""
     import subprocess
     import tempfile
     lib_path = os.path.abspath(lib._name)
     if lib_path in _STEP_CHECKERS:
         return _STEP_CHECKERS[lib_path]
     here = Path(__file__).resolve().parent
-    src, inc = here / "book_step_check.c", here.parent.parent / "csrc"
+    src, out = here / "book_step_check.c", []
+    # the header of a source checkout (an installed package without one, tests copied elsewhere: no C check)
+    inc = next((c for c in (here.parent.parent / "csrc", C._find_csrc()) if c and (c / "aura.h").is_file()), None)
+    if inc is None:
+        _STEP_CHECKERS[lib_path] = out
+        return out
     d = Path(tempfile.mkdtemp(prefix="aura_step_check_"))
-    out = []
     for lang, cc, std in (("c11", os.environ.get("CC", "cc"), ["-std=c11", "-x", "c"]),
                           ("c++17", os.environ.get("CXX", "c++"), ["-std=c++17", "-x", "c++"])):
         so = d / f"step_check_{lang.replace('+', 'p')}.so"
@@ -401,8 +405,8 @@ def step_checkers(lib: Any) -> list[tuple[str, Any]]:
 
 def check_step(f: CoreFile, path: Path, what: str) -> int:
     """The inline step (both forms, every width) against the batched call and a plain scan on every row of the file,
-    in C and C++; returns the rows compared"""
-    rows = 0
+    in C and C++; returns the rows compared (None without a header to build the check with)"""
+    rows = None
     for lang, fn in step_checkers(f.lib):
         res = (c_int64 * 5)()
         rc = fn(str(path).encode(), res)

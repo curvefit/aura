@@ -35,7 +35,8 @@ def _check(case, tmp_path, name):
     R.write_case(case, path)
     with R.CoreFile(path) as f:
         R.check_replay(case, path, f)
-        assert R.check_step(f, path, name) == sum(len(ev) for _, ev in case.messages)
+        rows = R.check_step(f, path, name)
+        assert rows is None or rows == sum(len(ev) for _, ev in case.messages)
     return aura.read(path, replay=True)
 
 
