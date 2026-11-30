@@ -85,3 +85,118 @@ A block with the prices 100, 101 (bids) and 102, 103 (asks): `bid_levels = 2`, `
 | 2 | 3 | 2 | 1, 100, 3 | 2, 102, 7 |
 
 `index = [1, 0, 3]`, `size = [3, 0, 2]`: 32-bit sizes and 16-bit indexes, 6 bytes per row.
+
+## Where the cycles go in a replay
+
+This section explains why replaying the arrays is cheap, by following one level update through three in-memory
+forms: a record stream such as DBN, columns such as Arrow, and Aura's replay arrays. DBN and Arrow are good
+formats built for wider jobs than this one. DBN carries every field of every message type of a feed in one
+self-describing record, and Arrow is a general layout for tables of any kind. The costs below come from that
+generality, not from weak engineering, and the comparison only says what a format gains by being built for one
+job: applying book updates.
+
+The task is the same for all three. For every update: put the new size at its price level, and know the best
+bid and best ask afterwards.
+
+### What a replay loop has to do per update
+
+1. **Fetch** the update from memory.
+2. **Find the level**: turn the update's price into a position in the book.
+3. **Pick the side**: bid or ask.
+4. **Store** the new size at that position.
+5. **Keep the best**: decide whether this update changed the best bid or ask, and if the best level was emptied,
+   find the next one.
+
+Steps 4 and 5 are the real work. Steps 1 to 3 are overhead that depends on the shape of the data in memory.
+
+### A record stream (DBN)
+
+A DBN book record is 56 bytes: a header, timestamps, an order or level price as a 64-bit integer, a size, the
+side and action as characters, flags and a sequence number. That is the right shape for a feed, where each
+message must stand on its own.
+
+For replay it has three costs:
+
+- **Fetch.** A replay uses about 13 of the 56 bytes (price, size, side). The other 43 still travel through the
+  cache with them. One million updates are 56 MB of memory traffic, so once the data no longer fits in the cache
+  the loop waits for memory more than it computes.
+- **Find the level.** The record holds a price, not a position, so every update needs a subtraction of a base
+  price and a division by the tick size (or a multiplication by its inverse), on every replay pass.
+- **Pick the side.** The side is a character in the record. Testing it with a branch mispredicts often, because
+  bids and asks alternate with no pattern: about one mispredicted branch for every four updates in our
+  measurement of the plain loop.
+
+Careful code removes much of this. Folding the side into the position without a branch, replacing the division
+by a multiplication and checking eight records at once brought the loop from about 19 to about 17 cycles per
+update with the records in RAM, and to about 11 when a block of records stays in the cache. What remains is
+mostly the 56 bytes per update.
+
+### Columns (Arrow)
+
+Decoding a Parquet file gives Arrow arrays: one array of prices, one of sizes, one of sides, one of timestamps.
+A loop that reads only the columns it needs fetches fewer bytes per update than a record stream does, which is
+the strength of a columnar layout.
+
+Two costs remain:
+
+- **Find the level.** The price column still holds prices, as floating-point numbers or decimals, one per
+  update. They have to be turned into positions before or during the replay. Done ahead of the loop this is a
+  pass of its own over the whole column, and the result is a second array that did not come out of the file.
+- **Width.** A price is 8 bytes and a size is usually 8 bytes, so with the side an update is 17 bytes or more.
+
+Neither is a flaw of Arrow. A general table cannot know that one column holds prices on a tick grid and that
+the reader wants a book.
+
+### Aura's replay arrays
+
+The file format already stores a book update as a level number inside its block (SPEC section 7), because small
+level numbers compress well. The replay arrays keep that form:
+
+- **Find the level: done when the file was written.** An update is a 16-bit level number. The price of every
+  level is in a small table per block, used only when a price is asked for.
+- **Pick the side: folded into the level number.** Bids take the low numbers and asks the high ones, and the
+  bid side is mirrored so that on both sides the best level is the lowest occupied number. One piece of code
+  serves both sides and there is no branch on the side.
+- **Fetch: 6 bytes.** A 16-bit level number and a 32-bit size (64-bit only in a block whose sizes need it).
+  A block of updates stays in the cache.
+
+That leaves steps 4 and 5, and two things keep them cheap:
+
+- **The best rarely changes.** On the public order-book sample used below, 98.5% of updates neither beat the
+  best level nor empty it. The loop is written so that this common case has no branch and no search: one store,
+  and a compare that almost never fires. The search for the next occupied level runs only when a best level is
+  emptied, and it reads eight sizes per step.
+- **Eight updates per step.** Because an update is small and regular, eight of them fit one AVX2 register. One
+  comparison tells whether any of the eight touches a best level. A running minimum over the eight gives the
+  best level after each of them, so the result is still known after every single update, not once per batch.
+
+The best bid and ask come out as level numbers with their sizes. Turning a level number into a price is one read
+from the block's table.
+
+### What it adds up to
+
+Cycles per update for "apply the update and know the best bid and ask afterwards", updates already in memory,
+one core of an AMD Ryzen 7 5800X, on the public sample `book_delta_v2_BINANCE_AVAX-USDT_2024-04-01` (3,943,331
+updates). These are development measurements from 2026-11-29 on a shared machine (load about 10 for the Aura
+line; the DBN lines on a quiet core), and cycle counts move with load: the same Aura loop took 7.9 cycles with
+the machine saturated, at an identical instruction count (16.6 per update). To measure the Aura line, read a
+file with `aura_file_read_replay`, call `aura_replay_book_rows` over all of it with a 4,096-row output buffer,
+and count user-space cycles around the calls. The DBN loops are `replay_mbo` and `replay_mbo_fast` in
+`bench/replay.c`.
+
+| In-memory form | Bytes per update | Cycles per update |
+|---|---|---|
+| DBN records, plain loop | 56 | about 19 |
+| DBN records, optimized loop (no side branch, multiply for divide, eight at a time) | 56 | about 17 from RAM, about 11 in cache |
+| Aura replay arrays, eight at a time, levels and sizes | 6 | 4.9 to 5.9 |
+
+Decoding is a separate step and is not in these numbers: a compressed DBN file is decompressed into records, a
+Parquet file is decoded into Arrow, and an Aura file is decoded into the replay arrays. Compare decode with
+decode and replay with replay.
+
+### Why not store the arrays as they are
+
+At 6 bytes per update the arrays are already smaller than most on-disk forms, but the file does better by
+storing each level number as a distance from the previous one and each size as a change from the level's last
+size (SPEC section 7). Decoding turns those back into the arrays once per block, and a replay can then run over
+the same arrays any number of times.
