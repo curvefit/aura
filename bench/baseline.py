@@ -1,26 +1,11 @@
-"""Baseline harness: Aura against Parquet, DBN and tparquet on a JSON set of files.
+"""Writers, loaders, readers and timers of the benchmark: Aura against Parquet, DBN and tparquet on the files of a
+JSON set. bench/run.py is the driver; this module is its library (no command line of its own).
 
-Two phases, both driven by a set file (see bench/sets/public.json):
-
-    prepare   load every file as a table, write it in every format (Aura with its default settings, order
-              books through the documented book API; Parquet default; Parquet tuned; DBN with and without
-              zstd where a DBN schema fits; tparquet at its default settings), record sizes and write times,
-              and check that Aura gives the table back bit for bit.
-    time      read each written file back: full read, 1% time-window read, one column, and for order
-              books the book replayed to the top of book and to full depth. Median of N runs after a
-              warm-up, formats interleaved. Once on one pinned core with single-threaded readers, once on
-              `--mt-cores` cores with the default thread count.
-
-    AURA_BENCH_DATA=/path/to/datasets taskset -c 5 python bench/baseline.py prepare --sets bench/sets/public.json \
-        --scratch /dev/shm/x --out results.json
-    AURA_BENCH_DATA=... python bench/baseline.py time --sets bench/sets/public.json --scratch /dev/shm/x \
-        --out results.json --core 5 --mt-cores 5,6,7,8
-
-A set file is {"files": [entry, ...]}. Entry keys: id, type, path (relative to $AURA_BENCH_DATA unless
-absolute), loader, limit_rows, row_groups, aura_api ("write" | "write_book"), book ({"depth_full": K} for
-order books), dbn (a field mapping, below) and `rows` (informational). Loaders: public:<name>
-(bench/datasets.py), tardis, parquet, nyse_trades, nyse_bbo. `--plugin FILE.py` registers more loaders
-(a dict named LOADERS: name -> function(entry, root) -> pyarrow Table).
+A set file is {"files": [entry, ...]} (see bench/sets/public.json). Entry keys: id, type, path (relative to
+$AURA_BENCH_DATA unless absolute), loader, limit_rows, row_groups, aura_api ("write" | "write_book"), book
+({"depth_full": K} for order books), feed (order-book column roles, bench/bookfeed.py), dbn (a field mapping,
+below) and `rows` (informational). Loaders: public:<name> (bench/datasets.py), tardis, parquet, nyse_trades,
+nyse_bbo; `--plugin FILE.py` of run.py registers more (a dict named LOADERS: name -> function(entry, root) -> Table).
 
 DBN mapping: {"kind": "trades" | "mbp1", "ts", "ts_recv", "price", "size", "side", "buy_value", "seq",
 "symbol", "bid_px", "ask_px", "bid_sz", "ask_sz", "ts_unit", "price_mul"}. Float columns are stored as
@@ -31,7 +16,6 @@ are listed as dropped; a 32-bit sequence that overflows keeps its low 32 bits (r
 
 from __future__ import annotations
 
-import argparse
 import gc
 import gzip
 import json
@@ -56,9 +40,12 @@ sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(HERE))
 
 import aura  # noqa: E402
-import formats  # noqa: E402  (same_table, load_nyse, window helpers)
+import bookfeed  # noqa: E402
+import formats  # noqa: E402
+import machine  # noqa: E402
+import perf  # noqa: E402  (same_table, load_nyse, window helpers)
 
-DATA_ROOT = pathlib.Path(os.environ["AURA_BENCH_DATA"])  # the datasets folder, read-only
+DATA_ROOT = pathlib.Path(os.environ.get("AURA_BENCH_DATA", "./data"))  # the datasets folder, read-only
 REPS = 5
 
 # ------------------------------------------------------------------------------------------------
@@ -147,6 +134,7 @@ DBN_DTYPE = {
     "mbp1": np.dtype(HD + BODY + [("bid_px_00", "<i8"), ("ask_px_00", "<i8"), ("bid_sz_00", "<u4"),
                                   ("ask_sz_00", "<u4"), ("bid_ct_00", "<u4"), ("ask_ct_00", "<u4")]),
 }
+DBN_DTYPE["mbo"] = bookfeed.MBO  # order-by-order records of the book files (bench/bookfeed.py)
 UNDEF_PRICE = np.iinfo(np.int64).max
 UNDEF_TS = np.iinfo(np.uint64).max
 
@@ -294,6 +282,13 @@ def read_dbn(path, dtype) -> np.ndarray:
 # Writers
 
 
+def write_aura(api: str, path, table: pa.Table) -> None:
+    """THE one place the harness writes an Aura file: `api` is the set entry's "aura_api" ("write" or
+    "write_book"), always with the library's defaults. When the order-book write call changes (its name or its
+    arguments), this is the only function to edit."""
+    getattr(aura, api)(path, table)
+
+
 def write_parquet_default(t: pa.Table, path) -> None:
     pq.write_table(t, path)
 
@@ -408,7 +403,7 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
     api = entry.get("aura_api", "write")
     ap = d / f"{fid}.aura"
     res["aura_api"] = f"aura.{api}(path, table)"
-    fmt("aura", ap, lambda tb, p: getattr(aura, api)(p, tb),
+    fmt("aura", ap, lambda tb, p: write_aura(api, p, tb),
         lambda: formats.same_table(t, aura.read(ap, as_arrow=True, threads=1)))
     ts = None
     if "bytes" in res["formats"]["aura"]:
@@ -464,7 +459,7 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
 READ_LIMIT_S = 900  # no single timed read may block the run: it is killed after this long
 
 
-def _child_clock(reads: dict, names: list, reps: int, wall_main: bool, post, wfd: int) -> None:
+def _child_clock(reads: dict, names: list, reps: int, wall_main: bool, post, wfd: int, counters: bool) -> None:
     """Body of the forked child: the interleaved timing loop, one progress message per read."""
     def send(msg: str) -> None:
         os.write(wfd, (msg + "\n").encode())
@@ -483,24 +478,36 @@ def _child_clock(reads: dict, names: list, reps: int, wall_main: bool, post, wfd
         send("E")
     cpu = {n: [] for n in live}
     wall = {n: [] for n in live}
+    ctr = perf.Counters() if counters else None
+    hw = {n: [] for n in live}
+    th = {n: [] for n in live}
     for r in range(reps):
         for n in live[r % max(1, len(live)):] + live[: r % max(1, len(live))]:
             gc.collect()
             send(f"S {n}")
-            c0, t0 = time.process_time(), time.perf_counter()
+            c0, t0, h0 = time.process_time(), time.perf_counter(), time.thread_time()
+            if ctr and ctr.ok:
+                ctr.start()
             x = reads[n]()
+            if ctr and ctr.ok:
+                hw[n].append(ctr.stop())
             wall[n].append(time.perf_counter() - t0)
             cpu[n].append(time.process_time() - c0)
+            th[n].append(time.thread_time() - h0)
             send("E")
             del x
     for n in live:
         out[n].update({"median_s": statistics.median(wall[n] if wall_main else cpu[n]),
                        "clock": "wall" if wall_main else "cpu", "cpu_median_s": statistics.median(cpu[n]),
                        "wall_median_s": statistics.median(wall[n]), "cpu_s": cpu[n], "wall_s": wall[n]})
+        if hw[n] and all(hw[n]):  # user-space counters of the measuring thread (single-thread rows only)
+            out[n]["counters"] = {k: statistics.median(h[k] for h in hw[n]) for k in hw[n][0]}
+            # the counters see the calling thread only: complete when it did (nearly) all of the process's CPU work
+            out[n]["counters"]["complete"] = statistics.median(th[n]) >= 0.9 * statistics.median(cpu[n])
     send("R " + json.dumps(out))
 
 
-def _run_child(reads: dict, names: list, reps: int, wall_main: bool, post, limit: float):
+def _run_child(reads: dict, names: list, reps: int, wall_main: bool, post, limit: float, counters: bool):
     """Run the timing loop in a forked child. Returns (result, None) or (None, name of the read that
     did not finish within `limit` seconds; the child is killed)."""
     import select
@@ -511,7 +518,7 @@ def _run_child(reads: dict, names: list, reps: int, wall_main: bool, post, limit
         code = 0
         try:
             os.close(rfd)
-            _child_clock(reads, names, reps, wall_main, post, wfd)
+            _child_clock(reads, names, reps, wall_main, post, wfd, counters)
         except BaseException:  # noqa: BLE001
             traceback.print_exc()
             code = 1
@@ -546,13 +553,14 @@ def _run_child(reads: dict, names: list, reps: int, wall_main: bool, post, limit
 
 
 def clock_reads(reads: dict, reps: int, wall_main: bool, post=None, limit: float = READ_LIMIT_S) -> dict:
+    counters = not wall_main  # one thread: wall_main is False
     """Interleaved, rotating order; warm-up first. Keeps CPU and wall seconds of every run. The loop runs in
     a child process; a read that takes longer than `limit` seconds is killed and recorded as an error and
     the other formats are timed again without it."""
     dead: dict = {}
     names = list(reads)
     while names:
-        res, bad = _run_child(reads, names, reps, wall_main, post, limit)
+        res, bad = _run_child(reads, names, reps, wall_main, post, limit, counters)
         if bad is None:
             res.update(dead)
             return res
@@ -597,6 +605,14 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
     w = res.get("window")
     ts = res.get("time_column")
     athr = 0 if mt else 1
+    ram: dict = {}
+
+    def src(p: str):
+        """The file's bytes in RAM, read once per file and thread setting: no file or I/O thread in the timed read
+        (so the counters of the measuring thread see the decode), and every format reads from memory alike."""
+        if p not in ram:
+            ram[p] = pa.py_buffer(pathlib.Path(p).read_bytes())
+        return ram[p]
     out: dict = {"threads": threads, "cores": ncores_label, "loadavg_before": os.getloadavg()}
 
     def reads_for(op: str) -> dict:
@@ -604,30 +620,33 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
         if "aura" in ok:
             ap = ok["aura"]["file"]
             if op == "full":
-                r["aura"] = lambda: aura.read(ap, as_arrow=True, threads=athr)
+                ab = memoryview(src(ap))
+                r["aura"] = lambda: aura.read(ab, as_arrow=True, threads=athr)
             elif op == "window" and w:
-                r["aura"] = lambda: aura.read(ap, start=w["lo"], end=w["hi"], as_arrow=True, threads=athr)
+                ab = memoryview(src(ap))
+                r["aura"] = lambda: aura.read(ab, start=w["lo"], end=w["hi"], as_arrow=True, threads=athr)
             elif op == "column":
-                r["aura"] = lambda: aura.read(ap, columns=[col], as_arrow=True, threads=athr)
+                ab = memoryview(src(ap))
+                r["aura"] = lambda: aura.read(ab, columns=[col], as_arrow=True, threads=athr)
         for k in ("parquet_default", "parquet_tuned"):
             if k in ok:
                 p = ok[k]["file"]
                 if op == "full":
-                    r[k] = lambda p=p: pq.read_table(p, use_threads=mt)
+                    r[k] = lambda p=p: pq.read_table(pa.BufferReader(src(p)), use_threads=mt)
                 elif op == "window" and w:
                     ftype = pq.read_schema(p).field(ts).type
                     flt = formats.parquet_filter(None, ts, w["lo"], w["hi"], ftype)
-                    r[k] = lambda p=p, flt=flt: pq.read_table(p, filters=flt, use_threads=mt)
+                    r[k] = lambda p=p, flt=flt: pq.read_table(pa.BufferReader(src(p)), filters=flt, use_threads=mt)
                 elif op == "column":
-                    r[k] = lambda p=p: pq.read_table(p, columns=[col], use_threads=mt)
+                    r[k] = lambda p=p: pq.read_table(pa.BufferReader(src(p)), columns=[col], use_threads=mt)
         if "tparquet" in ok:
             p = ok["tparquet"]["file"]
             if op == "full":
-                r["tparquet"] = lambda p=p: tparquet.read_table(p)
+                r["tparquet"] = lambda p=p: tparquet.read_table(pa.BufferReader(src(p)))
             elif op == "window" and w:
                 r["tparquet"] = lambda p=p: window_rows_tparquet(p, ts, w["lo"], w["hi"])
             elif op == "column":
-                r["tparquet"] = lambda p=p: tparquet.read_table(p, columns=[col])
+                r["tparquet"] = lambda p=p: tparquet.read_table(pa.BufferReader(src(p)), columns=[col])
         spec_kind = res.get("dbn_note", {}).get("dbn_kind")
         for k, rd in (("dbn", read_dbn), ("dbn_zst", read_dbn_zst)):
             if k in ok and spec_kind:
@@ -686,17 +705,6 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
     return out
 
 
-def wait_for_load(limit: float, budget: dict) -> None:
-    while os.getloadavg()[0] >= limit and budget["left"] > 0:
-        print(f"  load {os.getloadavg()[0]:.1f} >= {limit}: waiting 60 s ({budget['left'] / 60:.0f} min of wait left)", flush=True)
-        time.sleep(60)
-        budget["left"] -= 60
-
-
-# ------------------------------------------------------------------------------------------------
-# Main
-
-
 def load_plugin(path: str | None) -> dict:
     if not path:
         return {}
@@ -705,87 +713,3 @@ def load_plugin(path: str | None) -> dict:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return dict(mod.LOADERS)
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("phase", choices=["prepare", "time"])
-    ap.add_argument("--sets", required=True)
-    ap.add_argument("--scratch", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--plugin")
-    ap.add_argument("--ids", nargs="*")
-    ap.add_argument("--reps", type=int, default=REPS)
-    ap.add_argument("--core", type=int, default=5, help="time: the pinned core of the single-thread run")
-    ap.add_argument("--mt-cores", default="5,6,7,8", help="time: cores of the default-thread run")
-    ap.add_argument("--load-limit", type=float, default=10.0)
-    ap.add_argument("--max-wait-min", type=float, default=40.0)
-    ap.add_argument("--only", nargs="*", help="time: re-time only these formats and merge them into the old timings")
-    ap.add_argument("--archive", help="time: move a file's scratch folder here once it is timed")
-    a = ap.parse_args()
-
-    entries = json.load(open(a.sets))["files"]
-    if a.ids:
-        entries = [e for e in entries if e["id"] in a.ids]
-    scratch = pathlib.Path(a.scratch)
-    scratch.mkdir(parents=True, exist_ok=True)
-    out_path = pathlib.Path(a.out)
-    results = json.load(open(out_path)) if out_path.exists() else {"environment": environment(), "files": {}}
-    results.setdefault("runs", []).append({"phase": a.phase, "environment": environment()})
-    plugin = load_plugin(a.plugin)
-
-    def save() -> None:
-        tmp = out_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(results, indent=1))
-        os.replace(tmp, out_path)
-
-    if a.phase == "prepare":
-        for i, e in enumerate(entries, 1):
-            print(f"=== prepare {i}/{len(entries)}: {e['id']}", flush=True)
-            try:
-                results["files"][e["id"]] = prepare_one(e, DATA_ROOT, scratch, plugin)
-            except Exception as ex:  # noqa: BLE001
-                results["files"][e["id"]] = {"id": e["id"], "error": f"{type(ex).__name__}: {ex}",
-                                              "traceback": traceback.format_exc()[-2000:]}
-                print(f"[{e['id']}] FAILED: {ex}", flush=True)
-            save()
-            gc.collect()
-        return
-
-    budget = {"left": a.max_wait_min * 60}
-    mt_cores = [int(c) for c in a.mt_cores.split(",")]
-    for i, e in enumerate(entries, 1):
-        res = results["files"].get(e["id"])
-        if not res or "formats" not in res:
-            print(f"=== time {i}/{len(entries)}: {e['id']} not prepared, skipped", flush=True)
-            continue
-        print(f"=== time {i}/{len(entries)}: {e['id']} ({res['rows']:,} rows)", flush=True)
-        wait_for_load(a.load_limit, budget)
-        os.sched_setaffinity(0, {a.core})
-        new1 = time_one(res, 1, f"core {a.core}", a.reps, a.only)
-        os.sched_setaffinity(0, set(mt_cores))
-        newm = time_one(res, len(mt_cores), f"cores {a.mt_cores}", a.reps, a.only)
-        for key, new in (("timing_1t", new1), ("timing_mt", newm)):
-            if a.only and key in res:  # merge the re-timed formats into the earlier timings
-                for op in ("full", "window", "column"):
-                    if op in new:
-                        res[key].setdefault(op, {}).update(new[op])
-                res[key].setdefault("retimed", {})[",".join(a.only)] = {"loadavg_before": new["loadavg_before"], "loadavg_after": new["loadavg_after"]}
-            else:
-                res[key] = new
-        os.sched_setaffinity(0, set(range(os.cpu_count())))
-        save()
-        if a.archive:
-            d = scratch / e["id"]
-            dest = pathlib.Path(a.archive) / e["id"]
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if d.exists() and not dest.exists():
-                subprocess.run(["mv", str(d), str(dest)], check=False)
-                for f in res["formats"].values():
-                    if "file" in f:
-                        f["archived_to"] = str(dest / pathlib.Path(f["file"]).name)
-                save()
-
-
-if __name__ == "__main__":
-    main()

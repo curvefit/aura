@@ -1,0 +1,98 @@
+# inline_step_16_32: symbol loop_step_16_32, loop 5 (lines 221-239 of the function), 12 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit c5e1772, compiled with: gcc -O2 -march=native
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      2400
+Total Cycles:      547
+Total uOps:        2400
+
+Dispatch Width:    6
+uOps Per Cycle:    4.39
+IPC:               4.39
+Block RThroughput: 2.7
+
+
+Cycles with backend pressure increase [ 70.57% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 70.57% ]
+  - Zn3AGU0  [ 70.57% ]
+  - Zn3AGU1  [ 70.57% ]
+  - Zn3AGU2  [ 70.57% ]
+  - Zn3LSU  [ 70.57% ]
+  - Zn3Load  [ 70.57% ]
+  Data Dependencies:      [ 69.47% ]
+  - Register Dependencies [ 69.47% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 7.    retq
+ |
+ |    < loop carried > 
+ |
+ |      0.    movq	%r14, %rax
+ +----> 1.    movq	120(%rsp), %rbx                   ## RESOURCE interference:  Zn3LSU [ probability: 98% ]
+ +----> 2.    movq	128(%rsp), %rbp                   ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 3.    movq	136(%rsp), %r12                   ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 4.    movq	152(%rsp), %r14                   ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ +----> 5.    movq	160(%rsp), %r15                   ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      6.    addq	$168, %rsp
+ +----> 7.    retq                                        ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 8.    movq	32(%rsp), %rax                    ## RESOURCE interference:  Zn3LSU [ probability: 98% ]
+ +----> 9.    movq	8(%rax), %rax                     ## REGISTER dependency:  %rax
+ |      10.   testq	%rax, %rax
+ |      11.   jle	.L992
+ |
+ |    < loop carried > 
+ |
+ +----> 8.    movq	32(%rsp), %rax                    ## RESOURCE interference:  Zn3AGU2 [ probability: 98% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+2.67   2.67   2.67   1.00   0.67   0.67   0.67   1.00    -      -      -      -      -      -      -     2.67   2.67   2.67   2.67   2.67   2.67    -      -     
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r14, %rax
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     movq	120(%rsp), %rbx
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.34   0.34   0.33    -      -     movq	128(%rsp), %rbp
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     movq	136(%rsp), %r12
+0.33   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.33   0.33   0.34   0.33    -      -     movq	152(%rsp), %r14
+0.34   0.66   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.66   0.01   0.34   0.66   0.01    -      -     movq	160(%rsp), %r15
+ -      -      -      -     0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$168, %rsp
+0.66   0.34   0.01   0.02    -      -      -     0.99    -      -      -      -      -      -      -     0.66   0.34   0.01   0.66   0.34   0.01    -      -     retq
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.34   0.34   0.33    -      -     movq	32(%rsp), %rax
+0.01    -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     0.01    -     1.00   0.01    -     1.00    -      -     movq	8(%rax), %rax
+ -      -      -      -     0.33   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%rax, %rax
+ -      -      -     0.99    -      -      -     0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L992
+warning: found a return instruction in the input assembly sequence.
+note: program counter updates are ignored.

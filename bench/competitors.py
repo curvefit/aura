@@ -1,14 +1,6 @@
-"""Record iteration and end-to-end book replay: Aura against Parquet (default, tuned), tparquet and DBN.
-
-    prepare   write every format of the public tuning files (bench/baseline.py's writers) and, for the
-              order books, the DBN order-by-order files (bench/bookfeed.py)
-    verify    replay each book through every format and compare the first 20,000 messages with the naive
-              reference book (python/tests/book_naive.py): top of book and top 25 must match exactly
-    time      iteration (all files) and replay (books), one pinned core and four cores
-
-    AURA_BENCH_DATA=/path/to/datasets python bench/competitors.py prepare --scratch /dev/shm/x --big-dir /disk/x \
-        --out bench/results/competitors-iteration-replay.json
-    ... verify / time with the same --scratch and --out
+"""Record iteration and end-to-end book replay: Aura against Parquet (default, tuned), tparquet and DBN. The library
+of bench/run.py (stages `records` and `replay`); it has no command line of its own. Its phase functions take an
+argparse-like object with sets, scratch, big_dir, out, ids, redo and what.
 
 Definitions
 -----------
@@ -61,8 +53,8 @@ TOP = 25
 
 
 # ==================================================================================================
-# AURA ADAPTER: the only code that calls aura. Today's public API (main at the commit in the results,
-# before the book rework). When the API changes, rewrite these three functions and nothing else.
+# AURA ADAPTER: the only code that calls aura (aura.read / aura.scan, depth= for the book view). When the API
+# changes, rewrite these three functions and nothing else.
 
 def aura_read_columns(path: str, threads: int) -> dict:
     """The whole file as {column name: numpy array}."""
@@ -84,7 +76,7 @@ def aura_book(path: str, depth: int, threads: int) -> dict:
 
 def aura_label() -> str:
     # the commit that last changed the Aura code this checkout runs
-    return f"main at {baseline.sh(['git', 'log', '-1', '--format=%h', '--', 'python', 'csrc', 'src'], REPO)}, before the book rework"
+    return f"commit {baseline.sh(['git', 'log', '-1', '--format=%h', '--', 'python', 'csrc', 'src'], REPO)} (the last to change the core, bindings or CLI)"
 # END AURA ADAPTER
 # ==================================================================================================
 
@@ -236,7 +228,7 @@ def measure(fn, lib, per: float | None, mt: bool = False, tries: int = 3, wait: 
 
 def fold_cols(entry: dict, res: dict) -> list[str]:
     """The two fields every format folds into the checksum for this file (see the module doc)."""
-    b = bookfeed.BOOKS.get(entry["id"])
+    b = bookfeed.spec_for(entry)
     if b and b["kind"] == "flat":
         return [b["price"], b["qty"]]
     if b:
@@ -515,8 +507,8 @@ def phase_prepare(a) -> None:
             continue
         print(f"=== prepare {i}: {e['id']}", flush=True)
         res = baseline.prepare_one(e, root, scratch, {})
-        if e["id"] in bookfeed.BOOKS:
-            spec = bookfeed.BOOKS[e["id"]]
+        if bookfeed.spec_for(e):
+            spec = bookfeed.spec_for(e)
             t = baseline.load_source(e, root)
             g = bookfeed.file_grid(t, spec)
             conv = bookfeed.flat_to_mbo if spec["kind"] == "flat" else bookfeed.wide_to_mbo
@@ -546,10 +538,10 @@ def phase_verify(a) -> None:
     lib = build_lib(pathlib.Path(a.scratch))
     st = load_state(a)
     for e in entries_of(a):
-        if e["id"] not in bookfeed.BOOKS:
+        if not bookfeed.spec_for(e):
             continue
         res = st["files"][e["id"]]
-        spec = bookfeed.BOOKS[e["id"]]
+        spec = bookfeed.spec_for(e)
         files = file_paths(res)
         g = res["grid"]
         K = min(TOP, spec["levels"])
@@ -632,8 +624,8 @@ def phase_time(a) -> None:
                         except Exception as ex:  # noqa: BLE001
                             it[label] = {"error": str(ex)[-300:]}
             res["iteration"] = {"core": core, "results": it, "loadavg_before": batch["loadavg_before"], "core_busy": busy}
-        if a.what in ("all", "replay") and e["id"] in bookfeed.BOOKS:
-            spec = bookfeed.BOOKS[e["id"]]
+        if a.what in ("all", "replay") and bookfeed.spec_for(e):
+            spec = bookfeed.spec_for(e)
             g = res["grid"]
             rp = {}
             for cores_n, label in ((1, "1t"), (4, "4t")):
@@ -666,7 +658,7 @@ def phase_time(a) -> None:
             os.sched_setaffinity(0, {core})
             res["replay"] = rp
         res.setdefault("time_batches", []).append({**batch, "loadavg_after": machine.load()})
-        os.sched_setaffinity(0, set(range(os.cpu_count())))
+        os.sched_setaffinity(0, machine.home_cores())
         save_state(a, st)
 
 
@@ -676,7 +668,7 @@ def phase_dbnfast(a) -> None:
     st = load_state(a)
     st["aura_label"] = aura_label()
     for e in entries_of(a):
-        spec = bookfeed.BOOKS.get(e["id"])
+        spec = bookfeed.spec_for(e)
         if not spec or spec["kind"] != "flat":
             continue
         res = st["files"][e["id"]]
@@ -706,7 +698,7 @@ def phase_dbnfast(a) -> None:
             print(f"[{e['id']}] {label}: " + (m.get("error") or f"{m['messages_per_s'] / 1e6:.2f} M msg/s, {m['cycles_per_message']:.1f} cyc/msg, {m['cycles_per_record']:.1f} cyc/record, spread {m['spread']:.2f}"), flush=True)
         out["loadavg_after"] = machine.load()
         res["dbn_fast"] = out
-        os.sched_setaffinity(0, set(range(os.cpu_count())))
+        os.sched_setaffinity(0, machine.home_cores())
         save_state(a, st)
 
 
@@ -716,21 +708,3 @@ def _timed_replay(lib, fmt, files, spec, g, K, chunk, cores_n) -> dict:
         st["messages"] = len(d["bid_px"])
         st["updates"] = 0
     return st
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("phase", choices=["prepare", "verify", "time", "dbnfast"])
-    ap.add_argument("--sets", default=str(HERE / "sets" / "public.json"))
-    ap.add_argument("--scratch", required=True)
-    ap.add_argument("--big-dir", help="prepare: where the (large) DBN order-by-order files go")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--ids", nargs="*")
-    ap.add_argument("--redo", action="store_true")
-    ap.add_argument("--what", choices=["all", "iteration", "replay"], default="all")
-    a = ap.parse_args()
-    {"prepare": phase_prepare, "verify": phase_verify, "time": phase_time, "dbnfast": phase_dbnfast}[a.phase](a)
-
-
-if __name__ == "__main__":
-    main()
