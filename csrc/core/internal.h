@@ -319,6 +319,8 @@ typedef struct ReplayOutT {
     AuraReplayBlock *blk;
     void           **mem;        /* per block: the one allocation that holds its arrays */
     int64_t         *group_rows; /* rows of every group of the read */
+    int              nv;         /* values of the arrays (1: the first STATE column only) */
+    uint8_t          vsc[MAX_STATE_COLS]; /* the STATE column (by its order among them) of every value; vsc[0] = 0 */
 } ReplayOutT;
 
 typedef struct {
@@ -372,7 +374,8 @@ typedef struct {
     uint32_t *bk_rest;    /* ... a list holding every resting level (T + rows) */
     uint32_t *bk_clr;     /* ... the levels its snapshot messages cleared: (message, level) pairs */
     int64_t   rest_cap;   /* entries of bk_rest; bk_clr has twice as many */
-    int64_t  *bk_view;    /* the depth view's book: T + 1 sizes by level number */
+    int64_t  *bk_view;    /* the depth view's book: T + 1 sizes by level number; a replay read with several values:
+                             their starting books after it */
     int64_t   view_cap;
     int64_t  *msg_rows;   /* rows of every message of the block (all groups) */
     int64_t   mrows_cap;

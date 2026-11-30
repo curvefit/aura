@@ -1219,18 +1219,25 @@ def _read_replay(f: _File, start: Any, end: Any, threads: int, verify_crc: bool)
     _check(f.lib.aura_file_read_replay(f.ptr, b0.value, b1.value, int(threads), int(verify_crc),
                                        AURA_REPLAY_GROUP_COLUMNS, byref(ptr)), "read failed")
     h, lib, blocks = _Replay(f.lib, ptr), f.lib, []
+    vnames = [f.names[lib.aura_replay_value_column(ptr, j)] for j in range(lib.aura_replay_values(ptr))]
     for i in range(lib.aura_replay_num_blocks(ptr)):
         o = lib.aura_replay_block(ptr, i).contents
         it, st = np.dtype(f"uint{o.index_width}"), np.dtype(np.uint32 if o.size_width == 32 else np.int64)
+        vt = [np.dtype(np.uint32 if o.value_width[j] == 32 else np.int64) for j in range(o.values)]
         blocks.append({"row0": o.row0, "group0": o.group0, "bid_levels": o.bid_levels,
                        "index": h.view(o.index, o.rows, it), "size": h.view(o.size, o.rows, st),
                        "price": h.view(o.price, o.levels, np.int64), "start": h.view(o.start, o.levels, st),
                        "clear_group": h.view(o.clear_group, o.clears, np.uint32),
-                       "clear_index": h.view(o.clear_index, o.clears, np.uint32)})
+                       "clear_index": h.view(o.clear_index, o.clears, np.uint32),
+                       "values": {n: h.view(o.value[j], o.rows, vt[j]) for j, n in enumerate(vnames)},
+                       "value_start": {n: h.view(o.value_start[j], o.levels, vt[j]) for j, n in enumerate(vnames)}})
     ng, kinds = lib.aura_replay_groups(ptr), {AURA_KIND_BOOL: np.uint8, AURA_KIND_STR: np.int32}
     cols = {f.names[i]: h.view(lib.aura_replay_group_column(ptr, i, None), ng, kinds.get(c.phys_kind, np.int64))
             for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
-    return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols}
+    why = {3: "stored per update row, not per level", 4: "has exceptions"}  # AURA_REPLAY_COL_PER_ROW, _EXCEPTIONS
+    left = {f.names[i]: why[k] for i in range(f.ncolumns) if (k := lib.aura_replay_column_state(ptr, i)) in why}
+    return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols,
+            "value_columns": vnames, "not_carried": left}
 
 
 def scan(

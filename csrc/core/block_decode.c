@@ -846,13 +846,16 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 J.clr = ws->bk_clr;
             }
             if (J.view || J.rep) {
-                if (ws->view_cap < lay.T + 16) {
-                    int64_t *nb = (int64_t *)realloc(ws->bk_view, sizeof(int64_t) * (size_t)(lay.T + 16));
+                /* the book of column 0, and for a replay read with several values the starting book of each */
+                const int64_t vneed = (lay.T + 16) * (J.rep && J.rep->nv > 1 ? 1 + J.rep->nv : 1);
+                if (ws->view_cap < vneed) {
+                    int64_t *nb = (int64_t *)realloc(ws->bk_view, sizeof(int64_t) * (size_t)vneed);
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_view = nb;
-                    ws->view_cap = lay.T + 16;
+                    ws->view_cap = vneed;
                 }
                 J.bk = ws->bk_view;
+                J.vstart = ws->bk_view + lay.T + 16;
                 if (J.view && dsink->depth_k == 1) {
                     if (ws->sz32_cap < n_child + 8) {
                         uint32_t *nb = (uint32_t *)realloc(ws->sz32, sizeof(uint32_t) * (size_t)(n_child + 8));
@@ -863,8 +866,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     J.sz32 = ws->sz32;
                 }
             }
+            uint32_t rep_values = 0; /* the STATE columns that are values of a replay read */
+            for (int j = 0; J.rep && j < J.rep->nv; j++) rep_values |= 1u << J.rep->vsc[j];
             for (int sc = 0; sc < n_state_cols; sc++) {
-                if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */
+                /* column 0 decides what rests: it always runs */
+                if (sc > 0 && !keep_state_col[sc] && !((rep_values >> sc) & 1)) continue;
                 J.sres[sc] = state_res[sc];
                 J.sspc[sc] = state_spc[sc];
                 J.sspc1[sc] = state_spc[sc] + (n_child < 262144 ? 262144 : n_child);

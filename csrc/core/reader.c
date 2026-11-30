@@ -479,6 +479,9 @@ struct AuraReplay {
     uint32_t         ncols;
     void            *gcol[AURA_MAX_COLUMNS];
     uint8_t         *gnull[AURA_MAX_COLUMNS];
+    int32_t          nv;                        /* values of every block */
+    int32_t          vcol[MAX_STATE_COLS];      /* the file column of each */
+    uint8_t          cstate[AURA_MAX_COLUMNS];  /* AURA_REPLAY_COL_* */
 };
 
 void aura_replay_free(AuraReplay *r) {
@@ -499,7 +502,9 @@ static void *replay_alloc(size_t n) {
 
 int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
                           uint32_t flags, AuraReplay **out) {
-    if (!f || !out || b0 < 0 || b1 < b0 || b1 > f->nblocks || (flags & ~AURA_REPLAY_GROUP_COLUMNS)) return AURA_ERR_ARGS;
+    if (!f || !out || b0 < 0 || b1 < b0 || b1 > f->nblocks ||
+        (flags & ~(AURA_REPLAY_GROUP_COLUMNS | AURA_REPLAY_FIRST_VALUE)))
+        return AURA_ERR_ARGS;
     *out = NULL;
     const AuraSchema *s = &f->schema;
     int lad = -1, st = -1;
@@ -510,6 +515,31 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     if (lad < 0 || st < 0 || s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
     AuraReplay *r = (AuraReplay *)calloc(1, sizeof(AuraReplay));
     if (!r) return AURA_ERR_NOMEM;
+    /* The values: the STATE columns in column order (the first is the quantity and always one), without the ones
+       the flags leave out and the ones whose stored numbers are not the whole column (exceptions). Every other
+       column of the level axis but the price is stored per row: the file has no starting value for it. */
+    ReplayOutT ro;
+    memset(&ro, 0, sizeof(ro));
+    for (uint32_t i = 0, sc = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (sl->pred_op != AURA_OP_STATE) {
+            r->cstate[i] = sl->axis == 1 && (int)i != lad ? AURA_REPLAY_COL_PER_ROW : AURA_REPLAY_COL_OTHER;
+            continue;
+        }
+        if (sc >= MAX_STATE_COLS) break; /* a schema holds at most MAX_STATE_COLS (aura_schema_validate) */
+        if (sc > 0 && (sl->column_flags & AURA_COL_EXCEPTIONS)) r->cstate[i] = AURA_REPLAY_COL_EXCEPTIONS;
+        else if (sc > 0 && (flags & AURA_REPLAY_SKIP_VALUE(sc))) r->cstate[i] = AURA_REPLAY_COL_SKIPPED;
+        else {
+            r->cstate[i] = AURA_REPLAY_COL_VALUE;
+            r->vcol[r->nv] = (int32_t)i;
+            ro.vsc[r->nv++] = (uint8_t)sc;
+        }
+        sc++;
+    }
+    ro.nv = r->nv;
+    /* a source is a 32-bit row number, and the starting book sits below row 0 */
+    for (int64_t b = b0; r->nv > 1 && b < b1; b++)
+        if (f->blocks[b].child_rows >= (1LL << 30)) { free(r); return AURA_ERR_ARGS; }
     r->nblocks = b1 - b0;
     for (int64_t b = b0; b < b1; b++) r->ngroups += f->blocks[b].parent_rows;
     r->ncols = s->num_columns;
@@ -536,12 +566,14 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     }
     AuraMask need = want;
     mask_set(&need, (uint32_t)lad);
-    mask_set(&need, (uint32_t)st);
+    for (int j = 0; j < r->nv; j++) mask_set(&need, (uint32_t)r->vcol[j]); /* vcol[0] is the first STATE column */
     for (uint32_t i = 0; i < s->num_columns; i++) /* the snapshot flags decide the clears */
         if (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) mask_set(&need, i);
     aura_file_deps_mask(f, &need, &exec);
     if (b0 == b1) { *out = r; return AURA_OK; }
-    ReplayOutT ro = {r->blk, r->mem, r->group_rows};
+    ro.blk = r->blk;
+    ro.mem = r->mem;
+    ro.group_rows = r->group_rows;
     DepthSink ds;
     memset(&ds, 0, sizeof(ds));
     ds.replay = &ro;
@@ -581,6 +613,23 @@ const void *aura_replay_group_column(const AuraReplay *r, uint32_t column, const
     if (nulls) *nulls = r->gnull[column];
     return r->gcol[column];
 }
+int32_t aura_replay_values(const AuraReplay *r) { return r ? r->nv : 0; }
+int32_t aura_replay_value_column(const AuraReplay *r, int32_t j) { return (r && j >= 0 && j < r->nv) ? r->vcol[j] : -1; }
+int aura_replay_column_state(const AuraReplay *r, uint32_t column) {
+    return (r && column < r->ncols) ? r->cstate[column] : AURA_REPLAY_COL_OTHER;
+}
+void aura_replay_values_at(const AuraReplayBlock *o, int32_t value, const int32_t *src, int64_t n, void *out) {
+    if (!o || o->values < 2 || value < 0 || value >= o->values || !src || !out) return;
+    if (o->value_width[value] == 32) {
+        const uint32_t *v = (const uint32_t *)o->value[value];
+        uint32_t *q = (uint32_t *)out;
+        for (int64_t k = 0; k < n; k++) q[k] = v[src[k]];
+    } else {
+        const int64_t *v = (const int64_t *)o->value[value];
+        int64_t *q = (int64_t *)out;
+        for (int64_t k = 0; k < n; k++) q[k] = v[src[k]];
+    }
+}
 
 /* The stepping helper: the core's apply (rarr_rows of the instruction-set variant in use) on the result's arrays */
 #if defined(AURA_X86)
@@ -595,10 +644,25 @@ static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *o
     (void)avx2;
     rarr_rows(A, i0, i1, ob, oa, oq0, oq1);
 }
+/* the same for a block with several values (the book of sources) */
+#if defined(AURA_X86)
+AURA_TGT_AVX2_PASS static void rsrc_rows_avx2_pass(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                   void *oq0, void *oq1, int32_t *os0, int32_t *os1);
+#endif
+static void rsrc_rows_isa(RSrc *A, int avx2, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
+                          void *oq1, int32_t *os0, int32_t *os1) {
+#if defined(AURA_X86)
+    if (avx2) { rsrc_rows_avx2_pass(A, i0, i1, ob, oa, oq0, oq1, os0, os1); return; }
+#endif
+    (void)avx2;
+    rsrc_rows(A, i0, i1, ob, oa, oq0, oq1, os0, os1);
+}
 
 struct AuraReplayBook {
     const AuraReplay *r;
-    RArr              A;
+    RArr              A;       /* a read with one value: the book of sizes */
+    RSrc              S;       /* a read with several values: the book of sources (in bk too) */
+    int               vals;    /* the read's values */
     void             *bk;      /* the largest block's levels + 16 sizes */
     int64_t           blk;     /* the current block (nblocks: past the end) */
     int64_t           row, grp, gend, ci; /* next row, next group, end row of that group, next clear entry */
@@ -629,7 +693,11 @@ static void rbook_pass_groups(AuraReplayBook *b) {
     while (b->grp < o->groups && b->gend <= b->row) {
         int64_t k0 = b->ci;
         while (b->ci < o->clears && o->clear_group[b->ci] == (uint32_t)b->grp) b->ci++;
-        if (b->ci > k0) { rarr_clear(&b->A, o->clear_index + k0, b->ci - k0); cleared = 1; }
+        if (b->ci > k0) {
+            if (b->vals > 1) rsrc_clear(&b->S, o->clear_index + k0, b->ci - k0);
+            else rarr_clear(&b->A, o->clear_index + k0, b->ci - k0);
+            cleared = 1;
+        }
         b->grp++;
         if (b->grp < o->groups) b->gend += gr[b->grp];
     }
@@ -641,15 +709,27 @@ static void rbook_load(AuraReplayBook *b, int64_t blk) {
     b->row = b->grp = b->ci = 0;
     if (blk >= b->r->nblocks) return;
     const AuraReplayBlock *o = &b->r->blk[blk];
-    RArr *A = &b->A;
-    A->idx = o->index;
-    A->size = o->size;
-    A->iw = o->index_width;
-    A->vw = o->size_width;
-    A->nb = o->bid_levels;
-    A->nt = o->levels;
-    A->bk = b->bk;
-    rarr_load(A, o->start);
+    if (b->vals > 1) {
+        RSrc *S = &b->S;
+        S->idx = o->index;
+        S->v0 = o->value[0];
+        S->iw = o->index_width;
+        S->vw = o->value_width[0];
+        S->nb = o->bid_levels;
+        S->nt = o->levels;
+        S->src = (int32_t *)b->bk;
+        rsrc_load(S);
+    } else {
+        RArr *A = &b->A;
+        A->idx = o->index;
+        A->size = o->size;
+        A->iw = o->index_width;
+        A->vw = o->size_width;
+        A->nb = o->bid_levels;
+        A->nt = o->levels;
+        A->bk = b->bk;
+        rarr_load(A, o->start);
+    }
     b->gend = o->groups ? b->r->group_rows[o->group0] : 0;
     rbook_cend(b);
     rbook_pass_groups(b);
@@ -664,6 +744,7 @@ int aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out) {
     b->bk = replay_alloc(8 * (size_t)(maxl + 16));
     if (!b->bk) { free(b); return AURA_ERR_NOMEM; }
     b->r = r;
+    b->vals = r->nv;
     b->avx2 = isa() >= ISA_AVX2;
     rbook_load(b, 0);
     *out = b;
@@ -683,9 +764,8 @@ static int rbook_next_block(AuraReplayBook *b) {
     return b->blk < b->r->nblocks;
 }
 
-int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
-                              void *bid_size, void *ask_size) {
-    if (!b || n < 0 || (bid_index && (!ask_index || !bid_size || !ask_size))) return AURA_ERR_ARGS;
+static int64_t rbook_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index, void *bid_size,
+                          void *ask_size, int32_t *bid_src, int32_t *ask_src) {
     if (!rbook_next_block(b)) return 0;
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const size_t es = o->size_width == 32 ? 4 : 8;
@@ -693,7 +773,12 @@ int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index,
     while (b->row < end) {
         /* to the end of the next group with clears at most */
         const int64_t e = b->cend < end ? b->cend : end;
-        if (e > b->row)
+        if (e > b->row && b->vals > 1)
+            rsrc_rows_isa(&b->S, b->avx2, b->row, e, bid_index ? bid_index + done : NULL, ask_index ? ask_index + done : NULL,
+                          bid_size ? (uint8_t *)bid_size + es * (size_t)done : NULL,
+                          ask_size ? (uint8_t *)ask_size + es * (size_t)done : NULL, bid_src ? bid_src + done : NULL,
+                          ask_src ? ask_src + done : NULL);
+        else if (e > b->row)
             rarr_rows_isa(&b->A, b->avx2, b->row, e, bid_index ? bid_index + done : NULL, ask_index ? ask_index + done : NULL,
                           bid_size ? (uint8_t *)bid_size + es * (size_t)done : NULL,
                           ask_size ? (uint8_t *)ask_size + es * (size_t)done : NULL);
@@ -706,6 +791,19 @@ int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index,
     return done;
 }
 
+int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                              void *bid_size, void *ask_size) {
+    if (!b || n < 0 || (bid_index && (!ask_index || !bid_size || !ask_size))) return AURA_ERR_ARGS;
+    return rbook_rows(b, n, bid_index, ask_index, bid_size, ask_size, NULL, NULL);
+}
+
+int64_t aura_replay_book_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                                  void *bid_size, void *ask_size, int32_t *bid_src, int32_t *ask_src) {
+    if (!b || n < 0 || b->vals < 2 || !bid_index || !ask_index || !bid_size || !ask_size || !bid_src || !ask_src)
+        return AURA_ERR_ARGS;
+    return rbook_rows(b, n, bid_index, ask_index, bid_size, ask_size, bid_src, ask_src);
+}
+
 int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n) {
     if (!b || n < 0) return AURA_ERR_ARGS;
     if (n == 0 || !rbook_next_block(b)) return 0;
@@ -715,7 +813,7 @@ int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n) {
     const int64_t g0 = b->grp, gt = b->grp + n < o->groups ? b->grp + n : o->groups;
     int64_t e = b->gend; /* the end row of group gt - 1 */
     for (int64_t g = b->grp + 1; g < gt; g++) e += gr[g];
-    if (e > b->row) aura_replay_book_rows(b, e - b->row, NULL, NULL, NULL, NULL);
+    if (e > b->row) rbook_rows(b, e - b->row, NULL, NULL, NULL, NULL, NULL, NULL);
     rbook_pass_groups(b);
     return b->grp - g0;
 }
@@ -732,6 +830,16 @@ int aura_replay_book_best(const AuraReplayBook *b, AuraBest *out) {
         return AURA_OK;
     }
     const AuraReplayBlock *o = &b->r->blk[b->blk];
+    if (b->vals > 1) { /* the sizes at the bests' sources (0 at source -1) */
+        const RSrc *S = &b->S;
+        out->bid_index = S->b0;
+        out->ask_index = S->b1;
+        out->bid_price = S->b0 < S->nb ? o->price[S->b0] : INT64_MIN;
+        out->bid_size = aura_value_at(o, 0, S->s0);
+        out->ask_price = S->b1 < S->nt ? o->price[S->b1] : INT64_MIN;
+        out->ask_size = aura_value_at(o, 0, S->s1);
+        return AURA_OK;
+    }
     const RArr *A = &b->A;
     out->bid_index = A->b0;
     out->ask_index = A->b1;
@@ -742,24 +850,49 @@ int aura_replay_book_best(const AuraReplayBook *b, AuraBest *out) {
     return AURA_OK;
 }
 
+int aura_replay_book_best_values(const AuraReplayBook *b, int64_t *bid_values, int64_t *ask_values) {
+    if (!b || !bid_values || !ask_values) return AURA_ERR_ARGS;
+    AuraBest best;
+    aura_replay_book_best(b, &best); /* brings the position's group up to date */
+    for (int j = 0; j < b->vals; j++) bid_values[j] = ask_values[j] = 0;
+    if (b->blk >= b->r->nblocks) return AURA_OK;
+    const AuraReplayBlock *o = &b->r->blk[b->blk];
+    if (b->vals > 1) {
+        for (int j = 0; j < b->vals; j++) {
+            bid_values[j] = aura_value_at(o, j, b->S.s0);
+            ask_values[j] = aura_value_at(o, j, b->S.s1);
+        }
+    } else {
+        bid_values[0] = best.bid_size;
+        ask_values[0] = best.ask_size;
+    }
+    return AURA_OK;
+}
+
 int aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_price, int64_t *bid_size,
                          int64_t *ask_price, int64_t *ask_size) {
     if (!b || depth < 0 || !bid_price || !bid_size || !ask_price || !ask_size) return AURA_ERR_ARGS;
     const int ok = b->blk < b->r->nblocks;
     const AuraReplayBlock *o = ok ? &b->r->blk[b->blk] : NULL;
     const RArr *A = &b->A;
+    const RSrc *S = &b->S;
+    const int vals = b->vals > 1;
+/* the size at index k: the book of sizes, or value 0 at the level's source */
+#define RB_SIZE(k) (vals ? aura_value_at(o, 0, S->src[k])                                                             \
+                         : A->vw == 32 ? (int64_t)((const uint32_t *)A->bk)[k] : ((const int64_t *)A->bk)[k])
     for (int side = 0; side < 2; side++) {
         int64_t *px = side ? ask_price : bid_price, *qt = side ? ask_size : bid_size;
-        const int64_t end = ok ? (side ? A->nt : A->nb) : 0;
-        int64_t k = ok ? (side ? A->b1 : A->b0) : 0;
+        const int64_t end = ok ? (side ? o->levels : o->bid_levels) : 0;
+        int64_t k = ok ? (vals ? (side ? S->b1 : S->b0) : (side ? A->b1 : A->b0)) : 0;
         int32_t d = 0;
         for (; d < depth && k < end; d++) {
             px[d] = o->price[k];
-            qt[d] = A->vw == 32 ? (int64_t)((const uint32_t *)A->bk)[k] : ((const int64_t *)A->bk)[k];
-            do k++; while (k < end && (A->vw == 32 ? (int64_t)((const uint32_t *)A->bk)[k] : ((const int64_t *)A->bk)[k]) <= 0);
+            qt[d] = RB_SIZE(k);
+            do k++; while (k < end && RB_SIZE(k) <= 0);
         }
         for (; d < depth; d++) { px[d] = INT64_MIN; qt[d] = 0; }
     }
+#undef RB_SIZE
     return AURA_OK;
 }
 
