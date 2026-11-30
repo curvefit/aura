@@ -430,5 +430,7 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
 typedef struct TypedIn TypedIn;
 static int  typed_finish(AuraWriter *w);
 static void typed_free(TypedIn *t);
+/* The text of the last failure on this thread (aura_last_error, typed_writer.c): sets it, returns rc */
+static int  terr(int rc, const char *fmt, ...);
 
 #endif /* AURA_CORE_INTERNAL_H */

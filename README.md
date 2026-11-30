@@ -271,8 +271,9 @@ $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names 
   frames. Read to NumPy, Arrow or pandas.
 - **Streaming writes.** `aura.Writer` takes batches of any size and gathers them into full blocks, so
   the file does not depend on how the data was split. The file appears under its name only when the
-  writer finishes, so a crash never leaves a half-written file under that name (a hidden temporary
-  file next to it may remain).
+  writer finishes (the core syncs it to the disk and renames it into place), so a crash never leaves a
+  half-written file under that name; a writer killed mid-way leaves only a hidden
+  `.<name>.aura-tmp-<digits>` file next to it.
 - **Order books.** Read the top *K* levels at any time of day without replaying from midnight
   ([below](#order-books)).
 - **Safe to open.** The reader checks every length, count and offset before use, and every block

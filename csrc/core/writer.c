@@ -230,6 +230,9 @@ struct AuraWriter {
     int64_t        st_p, st_c, st_cap_p, st_cap_c;
     int            failed;     /* first error from coding staged rows; the writer is unusable after it */
     TypedIn       *typed;      /* aura_writer_open: the typed columns in front of this writer (typed_writer.c) */
+    char          *target;     /* a writer on a path: the file finish replaces, and the temporary file written */
+    char          *tmp;        /*   until then (NULL once renamed) */
+    int            no_fsync;   /* AURA_W_NO_FSYNC */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -328,6 +331,124 @@ static int writer_write_header(AuraWriter *w) {
     return rc;
 }
 
+/* ---- The file of a writer on a path: written beside the target, renamed over it at finish ---------------
+   The rows go to a hidden temporary file in the target's folder, `.<name>.aura-tmp-<16 hex digits>` (the same
+   folder, so the rename stays on one file system), created exclusively: a name that exists already takes new
+   digits, at most 16 times. aura_writer_finish flushes it, syncs it to the disk (fsync; F_FULLFSYNC on macOS,
+   where fsync leaves the data in the drive's cache), closes it, renames it over the target (POSIX rename
+   replaces the target in one step) and syncs the folder, so the new name is on the disk too. A reader that
+   opens the target finds the old file or the complete new one, also after a crash or a power cut. A writer
+   closed before a successful finish (abandoned, or failed) removes its temporary file and leaves the target
+   alone. Windows is not supported. */
+static uint64_t tmp_mix(uint64_t x) { /* splitmix64: spreads the bits of the seed over the 16 digits */
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+static int sync_fd(int fd) {
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 0; /* not every file system takes it; fsync then */
+#endif
+    return fsync(fd);
+}
+
+static int writer_create_file(AuraWriter *w, const char *path, int no_fsync) {
+    size_t len = path ? strlen(path) : 0;
+    if (len == 0) return terr(AURA_ERR_ARGS, "cannot create a file with an empty name");
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+        return terr(AURA_ERR_IO, "cannot create '%s': it is a directory", path);
+    const char *slash = strrchr(path, '/');
+    size_t dlen = slash ? (size_t)(slash - path) : 0;
+    const char *base = slash ? slash + 1 : path;
+    if (!*base) return terr(AURA_ERR_IO, "cannot create '%s': it is a directory", path);
+    char *dir = (char *)malloc(dlen + 2);
+    char *tmp = (char *)malloc(len + 32);
+    w->target = (char *)malloc(len + 1);
+    if (!dir || !tmp || !w->target) { free(dir); free(tmp); return terr(AURA_ERR_NOMEM, "out of memory"); }
+    memcpy(w->target, path, len + 1);
+    if (slash) { memcpy(dir, path, dlen ? dlen : 1); dir[dlen ? dlen : 1] = 0; } /* "/x": the folder is "/" */
+    else memcpy(dir, ".", 2);
+    int found = stat(dir, &st) == 0;
+    if (!found || !S_ISDIR(st.st_mode)) {
+        int e = found ? ENOTDIR : errno;
+        int rc = terr(AURA_ERR_IO, "cannot create '%s': %s (directory '%s' does not exist)", path, strerror(e), dir);
+        free(dir);
+        free(tmp);
+        return rc;
+    }
+    free(dir);
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t seed = ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) ^ ((uint64_t)getpid() << 40) ^
+                    (uint64_t)(uintptr_t)w;
+    int fd = -1, err = 0;
+    for (int attempt = 0; attempt < 16 && fd < 0; attempt++) {
+        snprintf(tmp, len + 32, "%.*s.%s.aura-tmp-%016llx", (int)(base - path), path, base,
+                 (unsigned long long)tmp_mix(seed + (uint64_t)attempt));
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        err = fd < 0 ? errno : 0;
+        if (fd < 0 && err != EEXIST) break;
+    }
+    if (fd < 0) {
+        int rc = terr(AURA_ERR_IO, "cannot create '%s': %s (temporary file '%s')", path, strerror(err), tmp);
+        free(tmp);
+        return rc;
+    }
+    w->fp = fdopen(fd, "wb");
+    if (!w->fp) {
+        int rc = terr(AURA_ERR_IO, "cannot create '%s': %s", path, strerror(errno));
+        close(fd);
+        remove(tmp);
+        free(tmp);
+        return rc;
+    }
+    w->tmp = tmp;
+    w->no_fsync = no_fsync;
+    return AURA_OK;
+}
+
+/* finish: the complete temporary file onto the disk and over the target */
+static int writer_land_file(AuraWriter *w) {
+    FILE *fp = w->fp;
+    w->fp = NULL;
+    int bad = fflush(fp) != 0;
+    int err = bad ? errno : 0;
+    if (!bad && !w->no_fsync && sync_fd(fileno(fp)) != 0) { bad = 1; err = errno; }
+    if (fclose(fp) != 0 && !bad) { bad = 1; err = errno; }
+    if (bad) return terr(AURA_ERR_IO, "cannot write '%s': %s", w->target, strerror(err));
+    if (rename(w->tmp, w->target) != 0)
+        return terr(AURA_ERR_IO, "cannot replace '%s' with '%s': %s", w->target, w->tmp, strerror(errno));
+    free(w->tmp);
+    w->tmp = NULL;
+    if (!w->no_fsync) {
+        /* the folder holds the new name: sync it too. A folder that cannot be opened or synced (some file systems
+           refuse) leaves the rename in the kernel's hands; the file itself is complete either way. */
+        const char *slash = strrchr(w->target, '/');
+        size_t dlen = slash ? (size_t)(slash - w->target) : 0;
+        char *dir = (char *)malloc(dlen + 2);
+        if (dir) {
+            if (slash) { memcpy(dir, w->target, dlen ? dlen : 1); dir[dlen ? dlen : 1] = 0; }
+            else memcpy(dir, ".", 2);
+            int fd = open(dir, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                int rc = sync_fd(fd);
+                int e = errno;
+                close(fd);
+                if (rc != 0 && e == EIO) {
+                    free(dir);
+                    return terr(AURA_ERR_IO, "'%s' is complete, but its folder could not be synced: %s", w->target,
+                                strerror(e));
+                }
+            }
+            free(dir);
+        }
+    }
+    return AURA_OK;
+}
+
 static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
     if (!out || !schema || schema->num_columns == 0 || schema->num_columns > AURA_MAX_COLUMNS)
         return AURA_ERR_ARGS;
@@ -345,13 +466,14 @@ static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
 }
 
 int aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema) {
+    terr(AURA_OK, "%s", "");
     if (!path) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     AuraWriter *w = NULL;
     int rc = writer_init_common(&w, schema);
     if (rc != AURA_OK) return rc;
-    w->fp = fopen(path, "wb");
-    if (!w->fp) { free(w); return AURA_ERR_IO; }
+    rc = writer_create_file(w, path, 0);
+    if (rc != AURA_OK) { aura_writer_close(w); return rc; }
     *out = w;
     return AURA_OK;
 }
@@ -1002,13 +1124,13 @@ int aura_writer_finish(AuraWriter *w) {
 
     rc = writer_emit_bytes(w, trailer, AURA_TRAILER_LEN);
     if (rc != AURA_OK) return rc;
-    if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
+    if (w->fp && (rc = writer_land_file(w)) != AURA_OK) return (w->failed = rc);
     w->finished = 1;
     return AURA_OK;
 }
 
 const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len) {
-    if (!w || w->fp) return NULL;
+    if (!w || w->target) return NULL;
     if (out_len) *out_len = w->mem_out.len;
     return w->mem_out.data;
 }
@@ -1025,6 +1147,9 @@ void aura_writer_close(AuraWriter *w) {
     if (!w) return;
     typed_free(w->typed);
     if (w->fp) fclose(w->fp);
+    if (w->tmp) remove(w->tmp); /* never finished: the core's own temporary file goes, the target stays */
+    free(w->tmp);
+    free(w->target);
     free(w->mem_out.data);
     free(w->blk_buf.data);
     for (int k = 0; k < WRITE_WAVE_MAX; k++) free(w->wave_bufs[k].data);

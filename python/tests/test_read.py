@@ -218,6 +218,60 @@ def test_write_replaces_file_atomically(tmp_path: Path) -> None:
     assert [x.name for x in tmp_path.iterdir()] == ["a.aura"]
 
 
+_KILLED_WRITER = """
+import os, signal, sys
+import numpy as np
+import aura
+w = aura.Writer(sys.argv[1], block_size=1024)
+for k in range(8):
+    w.write({"ts": np.arange(k * 1000, (k + 1) * 1000), "v": np.arange(1000) * k})
+sys.stdout.write("written\\n")
+sys.stdout.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+def test_killed_abandoned_and_failed_writers_leave_the_target_alone(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+    p = tmp_path / "a.aura"
+    aura.write(p, {"ts": np.arange(5), "v": np.arange(5)})
+    old = p.read_bytes()
+    # a writer process killed in the middle: the old file byte for byte, and only a hidden temporary file beside it
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(aura.__file__).parent.parent),
+                                                        os.environ.get("PYTHONPATH", "")]))
+    r = subprocess.run([sys.executable, "-c", _KILLED_WRITER, str(p)], env=env, capture_output=True, text=True)
+    assert r.returncode == -9 and r.stdout == "written\n", (r.returncode, r.stdout, r.stderr)
+    assert p.read_bytes() == old
+    left = sorted(x.name for x in tmp_path.iterdir())
+    assert len(left) == 2 and left[1] == "a.aura" and left[0].startswith(".a.aura.aura-tmp-"), left
+    assert len(left[0]) == len(".a.aura.aura-tmp-") + 16
+    (tmp_path / left[0]).rename(tmp_path / "killed.part")  # out of the way (a fresh name, nothing deleted)
+    # abandoned: closed before finish, or dropped by an exception in the with block
+    w = aura.Writer(p)
+    w.write({"ts": np.arange(3), "v": np.arange(3)})
+    assert len(list(tmp_path.iterdir())) == 3  # the temporary file exists while the writer is open
+    w.close()
+    with pytest.raises(RuntimeError, match="boom"):
+        with aura.Writer(p) as w:
+            w.write({"ts": np.arange(3), "v": np.arange(3)})
+            raise RuntimeError("boom")
+    # failed: a batch the file cannot take, then finish refused
+    w = aura.Writer(p)
+    w.write({"ts": np.arange(3), "v": np.arange(3)})
+    with pytest.raises(aura.AuraTypeError):
+        w.write({"ts": np.arange(3), "v": np.array(["x", "y", "z"])})
+    w.close()
+    assert p.read_bytes() == old
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["a.aura", "killed.part"]
+    # finished: replaced in one step, nothing else left
+    with aura.Writer(p) as w:
+        w.write({"ts": np.arange(7), "v": np.arange(7)})
+    assert aura.read(p)["v"].tolist() == list(range(7))
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["a.aura", "killed.part"]
+
+
 def test_small_batches_fill_whole_blocks():
     """Block boundaries depend on the row count, not on how the rows were sliced into batches."""
     g = np.random.default_rng(11)

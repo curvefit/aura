@@ -253,6 +253,14 @@ The header is written before the first block and never rewritten. Everything kno
 dictionaries and the block directory) follows the blocks and is written by `aura_writer_finish`. The
 smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 
+A file under its final name is complete. The core's writer (every binding writes through it) writes a file on a
+path as a hidden temporary file in the same folder, `.<name>.aura-tmp-<16 hex digits>`, and only
+`aura_writer_finish` syncs it to the disk and renames it over the name in one step (POSIX `rename`), then syncs
+the folder. A reader may therefore assume that a file it opens by its name was finished; a writer that was
+abandoned or failed removed its temporary file, and one that was killed leaves its temporary file (a partial file
+under the hidden name, never under the target's) and the target as it was. Files whose names start with `.` and
+contain `.aura-tmp-` are such leftovers and are not Aura files.
+
 ### 3.1 Prefix (16 bytes)
 
 | Offset | Field | Type | Meaning |

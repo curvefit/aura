@@ -380,7 +380,9 @@ typedef struct {
 typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } AuraMeta;
 
 enum {
-    AURA_W_NO_TIME = 0x01  /* no time column (no guess) */
+    AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
+    AURA_W_NO_FSYNC = 0x02  /* a writer on a path: finish renames without syncing the file and its folder to the disk
+                               (the target is still replaced in one step, but a power cut may lose the new file) */
 };
 
 typedef struct {
@@ -393,7 +395,12 @@ typedef struct {
     uint32_t            nrelations;
 } AuraWriteOptions;
 
-/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults. */
+/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults.
+   A path: the file is written as a hidden temporary file beside it (`.<name>.aura-tmp-<16 hex digits>`, created
+   here) that aura_writer_finish syncs to the disk and renames over `path` in one step, so `path` holds the old
+   file or the complete new one, never a part. aura_writer_close before a successful finish removes the
+   temporary file and leaves `path` as it was. Errors: AURA_ERR_IO with the path and the system's reason ("it is
+   a directory", "directory '...' does not exist", ...). The same holds for aura_writer_open_file. */
 int  aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *columns, uint32_t ncolumns,
                       const AuraWriteOptions *opt);
 /* Append `rows` rows: one AuraArrayIn per column, in the order of the specs. A refused batch writes nothing. */
@@ -429,8 +436,10 @@ int  aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes
    on a row that is neither NULL nor omitted (AURA_COL_OMIT_WHEN_ZERO with a zero condition). */
 int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                              const int64_t *const *group_counts, const AuraColIn *cols);
-/* Writes the string dictionaries, the block directory and the trailer. AURA_ERR_OVERFLOW if a dictionary breaks
-   the decoder's memory bound (docs/SPEC.md section 2.2; needs a > 64 MiB dictionary compressing > ~4000x). */
+/* Writes the string dictionaries, the block directory and the trailer; a writer on a path then syncs its temporary
+   file and renames it over the target (see aura_writer_open). AURA_ERR_OVERFLOW if a dictionary breaks the decoder's
+   memory bound (docs/SPEC.md section 2.2; needs a > 64 MiB dictionary compressing > ~4000x); AURA_ERR_IO with the
+   reason when the file cannot be written, synced or renamed (the target is then left as it was). */
 int  aura_writer_finish(AuraWriter *w);
 /* For in-memory buffer writers: retrieve owned bytes (valid until aura_writer_close) */
 const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);

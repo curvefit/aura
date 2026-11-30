@@ -258,7 +258,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     if (o.block_rows && (o.block_rows < 16 || o.block_rows > (1u << 24)))
         return terr(AURA_ERR_ARGS, "block_rows must be 16 .. 2^24, got %u", o.block_rows);
     if (o.profile > AURA_PROFILE_SMALL) return terr(AURA_ERR_ARGS, "unknown profile %u", o.profile);
-    if (o.flags & ~(uint32_t)AURA_W_NO_TIME) return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
+    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC)) return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
     if (o.nmeta > AURA_MAX_META || (o.nmeta && !o.meta))
         return terr(AURA_ERR_ARGS, "too many metadata entries: %u (at most %d)", o.nmeta, AURA_MAX_META);
     if (o.nrelations && !o.relations) return terr(AURA_ERR_ARGS, "nrelations without relations");
@@ -375,15 +375,11 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
 
     AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
     if (!w) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
-    if (path) {
-        w->fp = fopen(path, "wb");
-        if (!w->fp) {
-            rc = terr(AURA_ERR_IO, "cannot create '%s': %s", path, strerror(errno));
-            free(w);
-            goto fail;
-        }
-    }
     w->typed = t;
+    if (path && (rc = writer_create_file(w, path, (o.flags & AURA_W_NO_FSYNC) != 0)) != AURA_OK) {
+        aura_writer_close(w); /* frees t with it */
+        return rc;
+    }
     *out = w;
     return AURA_OK;
 fail:

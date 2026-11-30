@@ -159,7 +159,7 @@ def _core_error(rc: int, what: str = "") -> Exception:
         msg = _ERR_HINTS.get(rc) or f"error {rc}"
     msg = f"{what}: {msg}" if what else msg
     if rc == -3:
-        return OSError(msg)
+        return _os_error(msg)
     if rc == -2:
         return MemoryError(msg)
     if rc in (-1, -7):
@@ -167,6 +167,13 @@ def _core_error(rc: int, what: str = "") -> Exception:
     if rc in _ERR_CLASS:
         return AuraTypeError(msg)
     return AuraError(msg)
+
+
+def _os_error(msg: str) -> OSError:
+    """The OSError subclass the core's I/O error text names."""
+    cls = FileNotFoundError if ("no such file" in msg or "does not exist" in msg) else \
+        IsADirectoryError if "is a directory" in msg else OSError
+    return cls(msg)
 
 
 def _column_name(sl: Any) -> str:
@@ -263,34 +270,15 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
     return a
 
 
-def _land(lib: Any, ptr: Any, path: str | None, tmp: str | None) -> bytes | None:
-    """After aura_writer_finish: the bytes of an in-memory file, or the temporary file renamed to its target."""
+def _land(lib: Any, ptr: Any, in_memory: bool) -> bytes | None:
+    """After aura_writer_finish (which renamed a file into place): the bytes of an in-memory file."""
     out = None
-    if path is None:
+    if in_memory:
         length = c_int64()
         p = lib.aura_writer_buf_data(ptr, byref(length))
         out = ctypes.string_at(p, length.value)
     lib.aura_writer_close(ptr)
-    if tmp is not None:
-        try:
-            os.replace(tmp, path)  # type: ignore[arg-type]
-        except OSError as e:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise OSError(e.errno, f"cannot replace {path!r}: {e.strerror}") from None
     return out
-
-
-def _abandon(lib: Any, ptr: Any, tmp: str | None) -> None:
-    if ptr:
-        lib.aura_writer_close(ptr)
-    if tmp is not None:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
 
 
 class Writer:
@@ -305,8 +293,9 @@ class Writer:
     The file's column names and types come from the first batch; later batches must have the same columns
     and types, and may add new strings and nulls freely. How each column is stored is decided by the core
     from the first ``block_size`` rows, however they were split into batches; a later value that does not
-    fit that choice is stored exactly as well (it only costs space). Data is written to a temporary file and
-    renamed into place by :meth:`finish`, so a crash never leaves a half-written file under the target name.
+    fit that choice is stored exactly as well (it only costs space). The core writes a hidden temporary file
+    beside the target and :meth:`finish` syncs it and renames it into place, so the target name holds the old
+    file or the complete new one, never a part, even after a crash; :meth:`close` removes the temporary file.
     Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
     """
 
@@ -321,7 +310,6 @@ class Writer:
     ) -> None:
         self._lib = load_lib()
         self._path = None if path is None else os.fspath(path)
-        self._tmp: str | None = None
         self._meta: list[tuple[bytes, bytes]] = []
         for k, v in (metadata or {}).items():
             if not isinstance(v, (str, bytes, bytearray, memoryview)):
@@ -341,12 +329,6 @@ class Writer:
         self._closed = False
         self._finished = False
         self.rows = 0
-        if self._path is not None:
-            d = os.path.dirname(self._path) or "."
-            if not os.path.isdir(d):
-                raise FileNotFoundError(f"cannot write {self._path!r}: directory {d!r} does not exist")
-            if os.path.isdir(self._path):
-                raise IsADirectoryError(f"cannot write {self._path!r}: it is a directory")
 
     def _open(self, cols: list[Column]) -> None:
         n = len(cols)
@@ -372,14 +354,10 @@ class Writer:
             tsb = self._ts.encode("utf-8")
             rel[0].kind, rel[0].column = 1, tsb  # AURA_REL_TIME
             opt.relations, opt.nrelations = rel, 1
-        target = self._path
-        if target is not None:
-            self._tmp = f"{target}.tmp-{os.getpid()}-{id(self) & 0xFFFF:04x}"
-        rc = self._lib.aura_writer_open(byref(self._ptr), None if self._tmp is None else os.fsencode(self._tmp),
+        rc = self._lib.aura_writer_open(byref(self._ptr), None if self._path is None else os.fsencode(self._path),
                                         specs, n, byref(opt))
         if rc != 0:
-            self._tmp = None
-            raise _core_error(rc, f"cannot create {target!r}" if target is not None else "")
+            raise _core_error(rc)
         self._names = [c.name for c in cols]
         self._types = [specs[i].type for i in range(n)]
 
@@ -441,8 +419,8 @@ class Writer:
         return self._done()
 
     def _done(self) -> bytes | None:
-        out = _land(self._lib, self._ptr, self._path, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        out = _land(self._lib, self._ptr, self._path is None)
+        self._ptr = c_void_p()
         self._closed = self._finished = True
         return out
 
@@ -451,8 +429,9 @@ class Writer:
         if self._closed:
             return
         self._closed = True
-        _abandon(self._lib, self._ptr, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        if self._ptr:
+            self._lib.aura_writer_close(self._ptr)  # the core removes its temporary file
+        self._ptr = c_void_p()
 
     def __enter__(self) -> Writer:
         return self
@@ -612,7 +591,6 @@ class _BookWriter:
                  book_meta: dict[str, Any]) -> None:
         self._lib = load_lib()
         self._path = None if path is None else os.fspath(path)
-        self._tmp: str | None = None
         self._raw = raw
         self._plans = plans
         self._ptr = c_void_p()
@@ -626,21 +604,17 @@ class _BookWriter:
         if len(meta) > 32:
             raise ValueError("too many metadata entries (at most 31 user keys)")
         if self._path is not None:
-            d = os.path.dirname(self._path) or "."
-            if not os.path.isdir(d):
-                raise FileNotFoundError(f"cannot write {self._path!r}: directory {d!r} does not exist")
-            if os.path.isdir(self._path):
-                raise IsADirectoryError(f"cannot write {self._path!r}: it is a directory")
-            self._tmp = f"{self._path}.tmp-{os.getpid()}-{id(self) & 0xFFFF:04x}"
-            rc = self._lib.aura_writer_open_file(byref(self._ptr), os.fsencode(self._tmp), byref(raw))
+            rc = self._lib.aura_writer_open_file(byref(self._ptr), os.fsencode(self._path), byref(raw))
             if rc != 0:
-                self._tmp = None
-            _check(rc, f"cannot create {self._path!r}")
+                raise _core_error(rc)
         else:
             _check(self._lib.aura_writer_open_buf(byref(self._ptr), byref(raw)), "cannot create writer")
         for k, vb in meta.items():
             arr = (c_uint8 * len(vb)).from_buffer_copy(vb) if vb else None
-            _check(self._lib.aura_writer_set_meta(self._ptr, k.encode("utf-8"), arr, len(vb)), f"metadata key {k!r}")
+            rc = self._lib.aura_writer_set_meta(self._ptr, k.encode("utf-8"), arr, len(vb))
+            if rc != 0:
+                self.close()
+                _check(rc, f"metadata key {k!r}")
 
     def write(self, parent: list[Column], groups: Any, child: list[Column]) -> None:
         raw = self._raw
@@ -689,13 +663,14 @@ class _BookWriter:
 
     def finish(self) -> bytes | None:
         _check(self._lib.aura_writer_finish(self._ptr), "cannot finish file")
-        out = _land(self._lib, self._ptr, self._path, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        out = _land(self._lib, self._ptr, self._path is None)
+        self._ptr = c_void_p()
         return out
 
     def close(self) -> None:
-        _abandon(self._lib, self._ptr, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        if self._ptr:
+            self._lib.aura_writer_close(self._ptr)  # the core removes its temporary file
+        self._ptr = c_void_p()
 
 
 def _write_book_columns(path: Any, raw: AuraSchemaC, plans: list[_BookPlan], parent: list[Column], groups: Any,

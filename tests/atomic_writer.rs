@@ -110,3 +110,36 @@ fn successful_finish_replaces_the_file() {
     assert!(e.to_string().contains("is a directory"), "{e}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn typed_writer_writes_a_hidden_temporary_file_and_the_core_cleans_it_up() {
+    let d = tmp_dir("typed");
+    let path = d.join("data.aura");
+    aura::write(&path, &batch(100)).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    {
+        let mut w = Writer::open(&path, &aura::WriteOptions::new()).unwrap();
+        w.write_batch(&batch(5000)).unwrap();
+        let names = dir_entries(&d);
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names[0].starts_with(".data.aura.aura-tmp-") && names[0].len() == 20 + 16,
+            "{names:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    assert_eq!(dir_entries(&d), ["data.aura"]);
+
+    let mut w = Writer::open(&path, &aura::WriteOptions::new()).unwrap();
+    w.write_batch(&batch(9)).unwrap();
+    w.finish().unwrap();
+    assert_eq!(File::open(&path).unwrap().parent_rows(), 9);
+    assert_eq!(dir_entries(&d), ["data.aura"]);
+
+    // a folder that does not exist: the core's text names it
+    let e = aura::write(d.join("no").join("x.aura"), &batch(3))
+        .err()
+        .unwrap();
+    assert!(e.to_string().contains("does not exist"), "{e}");
+    assert_eq!(e.kind(), aura::ErrorKind::Io);
+}
