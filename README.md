@@ -251,6 +251,12 @@ ts	symbol	price	qty
 1700000000250	NQ	5000.75	28
 1700000000500	ES	5000.75	6
 $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names the SIMD kernels
+$ aura write ticks.csv ticks.aura --description "ES and NQ ticks"   # from CSV or another .aura file
+$ aura suggest ticks.csv             # what write would choose, and what each relation saves; nothing written
+$ aura plan export ticks.aura > ticks.plan
+$ aura write monday.csv monday.aura --plan ticks.plan               # the same columns, the same way, no discovery
+$ aura notes show ticks.aura         # the 512 bytes of text at the start of the file
+$ aura notes edit ticks.aura --description "ES and NQ ticks, 2026-01-07"
 ```
 
 ## Features

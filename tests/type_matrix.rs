@@ -244,14 +244,15 @@ fn rust_writes_the_bytes_python_writes() {
         .unwrap();
     let again = aura::write_to_vec_with(&book, &WriteOptions::new().plan(&plan)).unwrap();
     assert_eq!(sha256_hex(&again), want("book"), "a book from its plan");
-    // and through the command line tool: the book file as input and as --plan
+    // and through the command line tool: the table as CSV, the book file as --plan
     let dir = std::env::temp_dir().join(format!("aura-book-plan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
     std::fs::write(p("book.aura"), &bytes).unwrap();
+    std::fs::write(p("book.csv"), csv(&book)).unwrap();
     cli(&[
         "write",
-        &p("book.aura"),
+        &p("book.csv"),
         &p("again.aura"),
         "--plan",
         &p("book.aura"),

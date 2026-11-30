@@ -1074,7 +1074,8 @@ on by default: the default of the core and of every binding is the one definitio
 then `#` comment lines, one per column that reads another column or has a context: the bytes per row the
 relation saves on the planner's sample against the column coded from its own history (the planner's pricing,
 5.4), and the instructions per row the predictor's form and the context add to a read (the planner's decode-work
-table, 5.4). The whole text is a valid plan text.
+table, 5.4). For a book it also lists the roles (7.9), each with who decided it (`found` by the writer,
+`stated` by the caller). The whole text is a valid plan text.
 
 ---
 

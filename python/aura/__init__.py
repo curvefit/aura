@@ -650,12 +650,17 @@ def _write_impl(path: Any, data: Any, report: bool = False, **options: Any) -> A
     return out, rep
 
 
-def suggest(data: Any, **options: Any) -> str:
+def suggest(data: Any, *, book: bool = False, **options: Any) -> str:
     """What the writer would choose for ``data``, without writing a file: the plan text (pass it as ``plan=`` to
     write other tables with these columns and skip discovery), then one ``#`` line per relation between columns
     with the bytes per row it saves (the planner's own pricing of its sample) and the instructions per row it
-    adds to a read (the planner's decode-work table). Takes the options of :func:`write`. For the roles of an
-    order book see :func:`suggest_book`."""
+    adds to a read (the planner's decode-work table). Takes the options of :func:`write`; with ``book=True`` those
+    of :func:`write_book`, and the plan then shows the book's roles (``role=price,found``: found, not stated).
+    :func:`suggest_book` explains a role that could not be decided."""
+    if book:
+        keys = ("side", "price", "qty", "snapshot", "side_values")
+        roles = _stated_roles(*(options.pop(k, None) for k in keys), options.pop("message_columns", ()))
+        options["_roles"] = roles
     return _write_impl(None, data, report=True, **options)[1]["text"]
 
 

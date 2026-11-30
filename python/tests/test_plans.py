@@ -325,6 +325,22 @@ def test_a_changed_book_plan_costs_size_or_is_refused_never_data():
     assert written > 20 and refused > 20, (written, refused)
 
 
+def test_suggest_shows_the_roles_of_a_book():
+    t = _with_snapshot(2000, 3)
+    text = aura.suggest(t, book=True, message_columns=["seq"], price="price")
+    plan = "".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("#"))
+    assert "price: float64 kind=float64 scale=2 pred=ladder ctx=depth8 axis=1 role=price pos=2\n" in plan  # stated
+    assert "role=quantity,found" in plan and "role=snapshot,found" in plan and "seq: int64 kind=int64 pred=step role=message" in plan
+    assert 'derived side: string role=side,found pos=1 values="bid","ask"' in plan
+    assert "# qty: state(price) ctx=depth8 (stated, a book's own coding" in text
+    for line in ("# time: ts (found)", "# price: price (stated)", "# quantity: qty (found)", "# snapshot: is_snapshot (found)",
+                 "# message: seq (stated)", "# side: side (found)"):
+        assert line + "\n" in text, line
+    assert "# snapshot: none (stated)\n" in aura.suggest(_updates(500, 4), book=True, snapshot=False)
+    # the text is a plan: the same book from it, comments and all
+    assert aura.write_bytes(t, plan=text) == aura.write_book(None, t, message_columns=["seq"], price="price")
+
+
 def test_a_wide_book_plan_folds_the_table():
     import isa_cases
 

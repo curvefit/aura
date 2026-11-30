@@ -1230,7 +1230,9 @@ impl Writer {
         let cstr = |n: &str| {
             CString::new(n).map_err(|_| Error::custom(format!("{n:?} contains a NUL byte")))
         };
-        let mut stated: Vec<(u8, u8, CString, Option<CString>, Option<CString>)> = Vec::new();
+        // kind, code, the column, the columns its predictor reads
+        type StatedC = (u8, u8, CString, Option<CString>, Option<CString>);
+        let mut stated: Vec<StatedC> = Vec::new();
         for r in &t.opts.relations {
             stated.push(match r {
                 Stated::Plain(c) => (ffi::AURA_REL_PLAIN, 0, cstr(c)?, None, None),

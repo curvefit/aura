@@ -988,6 +988,28 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
     BufW o = {0};
     plan_text_write(s, w->derived, &o);
     pt_puts(&o, "# The lines above are the plan: pass them as a saved plan to write other tables with these columns.\n");
+    if (s->num_derived) {
+        /* a book: who decided each role (7.9); a wide snapshot table's levels are found by its column names */
+        pt_puts(&o, "# Roles of the order book (found: by the writer from the values, then the names; stated: by the caller):\n");
+        for (uint32_t i = 0; i < s->num_columns; i++) {
+            const uint8_t r = s->columns[i].role;
+            if (!(r & AURA_ROLE_MASK) || (r & AURA_ROLE_HIDDEN) || (r & AURA_ROLE_MASK) >= AURA_ROLE_COUNT) continue;
+            pt_printf(&o, "# %s: ", PLAN_ROLES[r & AURA_ROLE_MASK]);
+            pt_name(&o, s->columns[i].name);
+            pt_printf(&o, " (%s)\n", (r & AURA_ROLE_FOUND) ? "found" : "stated");
+        }
+        uint32_t levels = 0;
+        for (uint32_t k = 0; k < s->num_derived; k++) {
+            const AuraDerived *d = &w->derived[k];
+            if ((d->role & AURA_ROLE_MASK) != AURA_ROLE_SIDE) { levels++; continue; }
+            pt_puts(&o, "# side: ");
+            pt_name(&o, d->name);
+            pt_printf(&o, " (%s)\n", (d->role & AURA_ROLE_FOUND) ? "found" : "stated");
+        }
+        if (levels) pt_printf(&o, "# levels: %u level columns of a wide snapshot table, by their names\n", levels);
+        if (s->book_flags & AURA_BOOK_NO_TIME) pt_puts(&o, "# time: none (stated)\n");
+        if (s->book_flags & AURA_BOOK_NO_SNAPSHOT) pt_puts(&o, "# snapshot: none (stated)\n");
+    }
     int any = 0;
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *c = &s->columns[i];
@@ -1016,7 +1038,7 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
             pt_printf(&o, " saves %.3f bytes/row (%.3f alone, %.3f with it, %lld sample rows)",
                       (g->own_bytes - g->plan_bytes) / (double)g->rows, g->own_bytes / (double)g->rows,
                       g->plan_bytes / (double)g->rows, (long long)g->rows);
-        else pt_puts(&o, " (stated or taken from a saved plan: not priced)");
+        else pt_puts(&o, " (stated, a book's own coding, or taken from a saved plan: not priced)");
         pt_printf(&o, ", decode %+.1f instructions/row\n", aura_plan_decode_ins(c->pred_op, c->pred_param, c->ctx_mode));
     }
     if (!any) pt_puts(&o, "# No relation between columns was found: every column is coded from its own history.\n");
