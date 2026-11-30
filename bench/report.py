@@ -19,8 +19,13 @@ import math
 import pathlib
 import statistics
 
-FORMATS = [("parquet_default", "Parquet"), ("parquet_tuned", "Parquet tuned"), ("tparquet", "tparquet"),
-           ("dbn", "DBN"), ("dbn_zst", "DBN zstd"), ("aura", "Aura")]
+FORMATS = [("parquet_zstd19", "Parquet zstd 19"), ("parquet_zstd19_tuned", "Parquet zstd 19 tuned"), ("tparquet", "tparquet"),
+           ("vortex", "Vortex"), ("vortex_compact", "Vortex compact"), ("parquet_default", "Parquet default (snappy)"),
+           ("parquet_tuned", "Parquet zstd 3 tuned"), ("csv_gz6", "CSV.gz 6"), ("csv_gz9", "CSV.gz 9"), ("csv_zst19", "CSV.zst 19"),
+           ("ipc_zstd19", "Arrow IPC zstd 19"), ("ipc_none", "Arrow IPC"), ("orc_zstd", "ORC zstd"), ("lance", "Lance"),
+           ("dbn", "DBN"), ("dbn_zst", "DBN zstd 3"), ("dbn_zst19", "DBN zstd 19"), ("aura", "Aura"), ("aura_fold", "Aura, book form (opt-in)")]
+BASE = "parquet_zstd19"  # every "x Parquet" ratio and the size chart use this line, never a cheap level
+HEAD = ["parquet_zstd19", "parquet_zstd19_tuned", "tparquet", "vortex", "vortex_compact"]
 SIZE_FORMATS = ["parquet_default", "parquet_tuned", "tparquet", "dbn_zst", "dbn", "aura"]
 GROUPS = ["Trades", "Quotes (top of book)", "Order books", "Bars and metrics", "Other"]
 
@@ -107,54 +112,56 @@ def tables(files: dict, runs: dict) -> str:
     files_all = files
     files = {k: r for k, r in files.items() if "formats" in r}
 
+    present = [f for f, _ in FORMATS if any("bytes" in r["formats"].get(f, {}) for r in files.values())]
+    nm = dict(FORMATS)
+    head = [f for f in HEAD if f in present]
+
+    def tot_bytes(ks, f):
+        return sum(files[k]["formats"].get(f, {}).get("bytes", 0) for k in ks) if all("bytes" in files[k]["formats"].get(f, {}) for k in ks) else None
+
     # ---- summary: size
     out += ["## Size summary per data type", "",
-            "| Data type | Files | Rows | Parquet | Parquet tuned | tparquet | DBN zstd | Aura | Aura / Parquet | Aura / tuned | Aura / tparquet | Aura / DBN zstd |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-    for g in GROUPS:
-        ks = by[g]
-        if not ks:
-            continue
-        tot = {f: sum(files[k]["formats"].get(f, {}).get("bytes", 0) for k in ks) for f, _ in FORMATS}
-        dbn_ks = [k for k in ks if "bytes" in files[k]["formats"].get("dbn_zst", {})]
-        dz = sum(files[k]["formats"]["dbn_zst"]["bytes"] for k in dbn_ks)
-        da = sum(files[k]["formats"]["aura"]["bytes"] for k in dbn_ks)
-        out.append(f"| {g} | {len(ks)} | {sum(files[k]['rows'] for k in ks):,} | {mb(tot['parquet_default'])} MB | {mb(tot['parquet_tuned'])} MB | "
-                   f"{mb(tot['tparquet'])} MB | {(mb(dz) + " MB (" + str(len(dbn_ks)) + " files)") if dbn_ks else "-"} | {mb(tot['aura'])} MB | "
-                   f"{ratio(tot['aura'], tot['parquet_default'])} | {ratio(tot['aura'], tot['parquet_tuned'])} | "
-                   f"{ratio(tot['aura'], tot['tparquet'])} | {ratio(da, dz)} |")
-    allk = list(files)
-    tot = {f: sum(files[k]["formats"].get(f, {}).get("bytes", 0) for k in allk) for f, _ in FORMATS}
-    out.append(f"| **All** | {len(allk)} | {sum(files[k]['rows'] for k in allk):,} | {mb(tot['parquet_default'])} MB | {mb(tot['parquet_tuned'])} MB | "
-               f"{mb(tot['tparquet'])} MB | - | {mb(tot['aura'])} MB | {ratio(tot['aura'], tot['parquet_default'])} | "
-               f"{ratio(tot['aura'], tot['parquet_tuned'])} | {ratio(tot['aura'], tot['tparquet'])} | - |")
+            "Parquet zstd 19 is the Parquet line every ratio uses (level 3 would flatter Aura's size lead less; it is shown only for write-time context). "
+            "A `-` is a format that could not hold every file of the type (see the notes) or one that is not installed.", "",
+            "| Data type | Files | Rows | " + " | ".join(nm[f] for f in head) + " | Aura | " + " | ".join(f"Aura / {nm[f]}" for f in head) + " |",
+            "| :--- | ---: | ---: | " + " | ".join("---:" for _ in head) + " | ---: | " + " | ".join("---:" for _ in head) + " |"]
+    groups_rows = [(g, by[g]) for g in GROUPS if by[g]] + [("**All**", list(files))]
+    for g, ks in groups_rows:
+        tb = {f: tot_bytes(ks, f) for f in present}
+        out.append(f"| {g} | {len(ks)} | {sum(files[k]['rows'] for k in ks):,} | " + " | ".join(f"{mb(tb[f])} MB" if tb[f] else "-" for f in head) +
+                   f" | {mb(tb['aura'])} MB | " + " | ".join(ratio(tb["aura"], tb[f]) for f in head) + " |")
+    out.append("")
+    other = [f for f in present if f not in head and f not in ("aura", "aura_fold")]
+    out += ["### Every other format: total size relative to Aura (x Aura: above 1 is larger than Aura)", "",
+            "| Data type | " + " | ".join(nm[f] for f in other) + " |", "| :--- | " + " | ".join("---:" for _ in other) + " |"]
+    for g, ks in groups_rows:
+        tb = {f: tot_bytes(ks, f) for f in present}
+        out.append(f"| {g} | " + " | ".join((f"{tb[f] / tb['aura']:.2f}x" if tb[f] and tb["aura"] else "-") for f in other) + " |")
     out.append("")
 
-    # ---- summary: speed (MB/s of Arrow data), one thread
+    # ---- summary: speed (MB/s of Arrow data)
     def speed_rows(title: str, key: str, op: str | None, one: bool) -> None:
-        out.extend([f"### {title}", "", "MB/s of Arrow data (higher is faster), totals over the files of the type.", "",
-                    "| Data type | Arrow data | Parquet | Parquet tuned | tparquet | DBN | DBN zstd | Aura | Aura / Parquet (time) | Aura / tparquet (time) |",
-                    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
-        for g in GROUPS:
-            ks = by[g]
-            if not ks:
-                continue
+        cols = [f for f in present if f not in ("aura", "aura_fold")] + ["aura"] + (["aura_fold"] if "aura_fold" in present else [])
+        out.extend([f"### {title}", "", "MB/s of Arrow data (higher is faster), totals over the files of the type; a `-` is a format that has no figure for every file of the type "
+                    "(DBN holds only the files it has a record mapping for).", "",
+                    "| Data type | Arrow data | " + " | ".join(nm[f] for f in cols) + " | Aura / Parquet zstd 19 (time) | Aura / tparquet (time) | Aura / Vortex (time) |",
+                    "| :--- | ---: | " + " | ".join("---:" for _ in cols) + " | ---: | ---: | ---: |"])
+        for g, ks in groups_rows:
             nb = sum(files[k]["arrow_bytes"] for k in ks)
             cells, secs = [], {}
-            for f, _ in FORMATS:
+            for f in cols:
                 if op is None:
                     vals = [files[k]["formats"].get(f, {}).get("write_s") for k in ks]
                 else:
                     vals = [t_read(files[k], key, op, f, one) for k in ks]
                 got = [v for v in vals if v]
                 if len(got) == len(ks) and got:
-                    s = sum(got)
-                    secs[f] = s
-                    cells.append(f"{nb / s / 1e6:,.0f}")
+                    secs[f] = sum(got)
+                    cells.append(f"{nb / secs[f] / 1e6:,.0f}")
                 else:
                     cells.append("-")
-            out.append(f"| {g} | {mb(nb)} MB | " + " | ".join(cells) + f" | {ratio(secs.get('aura'), secs.get('parquet_default'))} | "
-                       f"{ratio(secs.get('aura'), secs.get('tparquet'))} |")
+            out.append(f"| {g} | {mb(nb)} MB | " + " | ".join(cells) + f" | {ratio(secs.get('aura'), secs.get(BASE))} | "
+                       f"{ratio(secs.get('aura'), secs.get('tparquet'))} | {ratio(secs.get('aura'), secs.get('vortex'))} |")
         out.append("")
     out += ["## Speed summary per data type", ""]
     speed_rows("Write", "", None, True)
@@ -168,30 +175,29 @@ def tables(files: dict, runs: dict) -> str:
         ks = by[g]
         if not ks:
             continue
+        cols = [f for f in present if f not in ("aura", "aura_fold")] + ["aura"] + (["aura_fold"] if "aura_fold" in present else [])
         out += [f"## {g}", "", "### Size (bytes)", "",
-                "| File | Rows | Parquet | Parquet tuned | tparquet | DBN | DBN zstd | Aura | Aura / Parquet | Aura / tuned | Aura / tparquet |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                "| File | Rows | " + " | ".join(nm[f] for f in cols) + " | Aura / Parquet zstd 19 | Aura / tparquet | Aura / Vortex compact |",
+                "| :--- | ---: | " + " | ".join("---:" for _ in cols) + " | ---: | ---: | ---: |"]
         for k in ks:
             f = files[k]["formats"]
-            b = {n: f.get(n, {}).get("bytes") for n, _ in FORMATS}
-            out.append(f"| {lab[k]} | {files[k]['rows']:,} | " + " | ".join(fmt_b(b[n]) for n, _ in FORMATS) +
-                       f" | {ratio(b['aura'], b['parquet_default'])} | {ratio(b['aura'], b['parquet_tuned'])} | {ratio(b['aura'], b['tparquet'])} |")
+            b = {n: f.get(n, {}).get("bytes") for n in cols}
+            out.append(f"| {lab[k]} | {files[k]['rows']:,} | " + " | ".join(fmt_b(b[n]) for n in cols) +
+                       f" | {ratio(b['aura'], b.get(BASE))} | {ratio(b['aura'], b.get('tparquet'))} | {ratio(b['aura'], b.get('vortex_compact'))} |")
         out.append("")
         for title, key, op, one, unit in (("Write time", "", None, True, "ms"), ("Full read, one thread", "timing_1t", "full", True, "ms"),
                                           ("Full read, four threads (wall)", "timing_mt", "full", False, "ms"),
                                           ("1% time-window read, one thread", "timing_1t", "window", True, "ms"),
-                                          ("1% time-window read, four threads (wall)", "timing_mt", "window", False, "ms"),
-                                          ("One-column read, one thread", "timing_1t", "column", True, "ms"),
-                                          ("One-column read, four threads (wall)", "timing_mt", "column", False, "ms")):
+                                          ("One-column read, one thread", "timing_1t", "column", True, "ms")):
             out += [f"### {title} ({unit})", "",
-                    "| File | Parquet | Parquet tuned | tparquet | DBN | DBN zstd | Aura | Aura / Parquet | Aura / tparquet |",
-                    "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                    "| File | " + " | ".join(nm[f] for f in cols) + " | Aura / Parquet zstd 19 | Aura / tparquet | Aura / Vortex |",
+                    "| :--- | " + " | ".join("---:" for _ in cols) + " | ---: | ---: | ---: |"]
             for k in ks:
                 v = {}
-                for f, _ in FORMATS:
+                for f in cols:
                     v[f] = files[k]["formats"].get(f, {}).get("write_s") if op is None else t_read(files[k], key, op, f, one)
-                out.append(f"| {lab[k]} | " + " | ".join(f"{v[f] * 1e3:,.1f}" if v[f] else "-" for f, _ in FORMATS) +
-                           f" | {ratio(v['aura'], v['parquet_default'])} | {ratio(v['aura'], v['tparquet'])} |")
+                out.append(f"| {lab[k]} | " + " | ".join(f"{v[f] * 1e3:,.1f}" if v[f] else "-" for f in cols) +
+                           f" | {ratio(v['aura'], v.get(BASE))} | {ratio(v['aura'], v.get('tparquet'))} | {ratio(v['aura'], v.get('vortex'))} |")
             out.append("")
         # cycles, one thread
         out += ["### Full read, one thread: cycles, instructions and branch misses per row (counted for the measuring thread; `-` where the format decodes on other threads)", "",
@@ -246,6 +252,8 @@ def tables(files: dict, runs: dict) -> str:
                 def num(v, nd=2):
                     return "-" if v is None or v != v else f"{v:,.{nd}f}"
                 ib = (f"{rb['instructions']:,.1f} / {rb['branch_misses']:.3f}" if rb.get("instructions") is not None else "-")
+                if f == "aura" and str(x.get("note", "")).startswith("the opt-in"):
+                    n = "Aura, book form (opt-in)"
                 out.append(f"| {n} | {num(x.get('size_bytes_per_update'))} | {num(x.get('decode', {}).get('cycles'))} | "
                            f"{num(x.get('memory_bytes_per_update'))} | {num(rb.get('cycles'))} | {num(ro.get('cycles'))} | {ib} |")
             dbo = fm.get("dbn", {}).get("replay_batched_optimised")
@@ -278,11 +286,49 @@ def tables(files: dict, runs: dict) -> str:
     out += scen3_variants(files_all, lab)
     out += many_books_tables(files_all, lab)
 
+
+    # ---- notes on the competitor set
+    out += ["## The competitor set: what each line is", "",
+            "- **Parquet default (snappy)**: `pq.write_table(t, path)`, what people have on disk. **Parquet zstd 19**: zstd level 19, otherwise the defaults; the line every \"x Parquet\" ratio and the size chart use. "
+            "**Parquet zstd 19 tuned**: for every column the encoding (dictionary, plain, byte-stream-split for floats, delta for integers and times, delta byte array for text) that gives the smallest zstd-19 file on the first 262,144 rows (trial writes counted in the write time), 65,536-row groups. "
+            "A fixed recipe (byte-stream-split on every float column, dictionary on the rest) was tried first and was larger than the defaults on trades (36.8 MB against 20.0 MB), which is why the encodings are chosen per column. **Parquet zstd 3 tuned**: the same recipe at level 3, for write-time context only.",
+            "- **tparquet**: `tparquet.write_table(..., level=12, base=\"zstd(22)\")`, its strongest documented settings (pcodec level 12, zstd level 22 for the columns that keep a general codec).",
+            "- **CSV.gz 6 / 9, CSV.zst 19**: `pyarrow.csv.write_csv` text, compressed by gzip (level 6 is the default, 9 the strongest) and zstd 19; read with `pyarrow.csv.read_csv` with the column types given (no inference), one thread or four.",
+            "- **Arrow IPC zstd 19 / uncompressed**: Feather v2 files; the uncompressed file is Arrow's in-memory form, a read of it is a view of the bytes.",
+            "- **Vortex / Vortex compact**: `vortex-data` 0.95.0, `VortexWriteOptions.default()` and `.compact()`; reads through `to_arrow`, the file memory-mapped (it lives in RAM); worker threads set with `vortex.set_worker_threads` (1 and 4); string columns come back as string views and are cast back before the exactness check.",
+            "- **ORC zstd**: `pyarrow.orc`, one thread (ORC has no thread setting in pyarrow); timestamps come back in nanoseconds and are cast back (a cast that would lose data counts as a difference). **Lance**: `pylance` 15.0.0 default settings; its thread count cannot be set, so its one-thread rows are CPU time.",
+            "- **DBN**: records as `bench/dbn.py` maps them. **DBN zstd 3**: the file Databento's own encoder writes with zstd (the zstd library's default level, 3). **DBN zstd 19**: the same bytes compressed by the zstandard library at level 19.",
+            "- Every line is read back with its own reader and compared with the source bit for bit before it is timed; a `-` in a table means the format could not hold the file or that no figure exists. Window reads use the format's own pushdown where it has one (Parquet row-group filters, a Vortex expression on the stored timestamps, a Lance filter), otherwise the whole file is read and filtered (CSV, IPC, ORC), and tparquet reads the time column and then the row groups that hold the window.", ""]
+    exact_bad = sorted({f"{lab[k]}: {f}" for k, r in files.items() for f, v in r["formats"].items() if v.get("exact") is False})
+    if exact_bad:
+        out += ["Lines that did not give the source back exactly (timed anyway, flagged here): " + "; ".join(exact_bad), ""]
+    skipped = sorted({f for r in files.values() for f, v in r["formats"].items() if "na" in v and f not in ("dbn", "dbn_zst", "dbn_zst19")} | {f for r in files.values() for f, v in r["formats"].items() if "error" in v})
+    if skipped:
+        out += ["Lines with no figure on some file (not installed, or the format could not write it; the reason is in the results JSON): " + ", ".join(skipped), ""]
+
+    # ---- access patterns
+    acc = {k: r["access"] for k, r in files.items() if r.get("access")}
+    if acc:
+        names_a = {"parquet_zstd19": "Parquet zstd 19", "parquet_zstd19_tuned": "Parquet zstd 19 tuned", "vortex": "Vortex", "vortex_compact": "Vortex compact", "lance": "Lance", "aura": "Aura"}
+        for part, title, descr in (("random", "Random access: 1,000 random rows", "Parquet reads the row groups that hold the rows and takes them; Vortex and Lance take by row number; Aura has no read by row number and is asked for each row's time with a point read (each decoding the block that holds the row), which is what its API offers."),
+                                   ("filter", "One equality filter", "`filters=` (Parquet), an expression (Vortex), `filter=` (Lance), `where=` (Aura); the column and value are the ones whose share of rows is nearest 1% among the integer, text and boolean columns; every line returns the same number of rows or is not timed.")):
+            out += [f"## {title}", "", descr + " One thread, files in RAM, CPU time in milliseconds.", "",
+                    "| File | Filter | " + " | ".join(names_a.values()) + " | Aura / Vortex |", "| :--- | :--- | " + " | ".join("---:" for _ in names_a) + " | ---: |"]
+            for k, a_ in acc.items():
+                res_ = a_.get(part, {}).get("results", {})
+                if not res_:
+                    continue
+                flt = f"{a_['filter'].get('column')} == {a_['filter'].get('value')!r} ({100 * a_['filter'].get('share', 0):.2f}% of rows)" if part == "filter" else "1,000 rows"
+                vals = {f: (res_[f]["cpu_median_s"] * 1e3 if f in res_ and "cpu_median_s" in res_[f] else None) for f in names_a}
+                out.append(f"| {lab[k]} | {flt} | " + " | ".join(f"{vals[f]:,.1f}" if vals[f] else "-" for f in names_a) + f" | {ratio(vals['aura'], vals['vortex'])} |")
+            out.append("")
+
     # ---- losses
     out += ["## Where Aura loses", "",
             "Every file and metric in which a competitor is smaller or faster than Aura. Ratio = Aura / best competitor "
-            "(above 1 is a loss). Uncompressed DBN is the largest file and reads fastest because it is the in-memory form; "
-            "it is listed like the others.", "",
+            "(above 1 is a loss). Uncompressed DBN and uncompressed Arrow IPC are the in-memory forms on disk: a read of them is a view of the bytes, so "
+            "they are left out of the read rows of this table (their reads are in the read tables, their size and write time are compared here). "
+            "The uses of Aura's default line only are compared; the opt-in book form is not a competitor.", "",
             "| File | Metric | Aura | Best competitor | Competitor | Aura / competitor |", "| :--- | :--- | ---: | ---: | :--- | ---: |"]
     losses = []
     names = dict(FORMATS)
@@ -295,12 +341,17 @@ def tables(files: dict, runs: dict) -> str:
             losses.append((aura / best[0], f"| {lab[k]} | {metric} | {aura * scale:,.2f} {unit} | {best[0] * scale:,.2f} {unit} | {names.get(best[1], best[1])} | {aura / best[0]:.2f}x |"))
     for k, r in files.items():
         fm = r["formats"]
-        consider(k, "size", fm.get("aura", {}).get("bytes"), {f: fm.get(f, {}).get("bytes") for f, _ in FORMATS if f != "aura"}, "B")
-        consider(k, "write", fm.get("aura", {}).get("write_s"), {f: fm.get(f, {}).get("write_s") for f, _ in FORMATS if f != "aura"}, "ms", 1e3)
+        consider(k, "size", fm.get("aura", {}).get("bytes"), {f: fm.get(f, {}).get("bytes") for f, _ in FORMATS if f not in ("aura", "aura_fold")}, "B")
+        consider(k, "write", fm.get("aura", {}).get("write_s"), {f: fm.get(f, {}).get("write_s") for f, _ in FORMATS if f not in ("aura", "aura_fold")}, "ms", 1e3)
         for key, th in (("timing_1t", "1 thread"), ("timing_mt", "4 threads")):
             for op in ("full", "window", "column"):
-                v = {f: t_read(r, key, op, f, key == "timing_1t") for f, _ in FORMATS}
+                v = {f: t_read(r, key, op, f, key == "timing_1t") for f, _ in FORMATS if f not in ("aura_fold", "ipc_none", "dbn")}
                 consider(k, f"{op} read, {th}", v.pop("aura"), v, "ms", 1e3)
+        for part in ("random", "filter"):
+            rr = (r.get("access") or {}).get(part, {}).get("results", {})
+            v = {f: (x.get("cpu_median_s")) for f, x in rr.items()}
+            if "aura" in v:
+                consider(k, f"access: {'1,000 random rows' if part == 'random' else 'equality filter'}", v.pop("aura"), v, "ms", 1e3)
         bc = r.get("book_columns", {}).get("formats")
         if bc:
             for metric, getter, unit in (("book decode", lambda x: x.get("decode", {}).get("cycles"), "cyc/update"),
@@ -396,6 +447,7 @@ def scen3_variants(files: dict, lab: dict) -> list[str]:
            "Same strategy code in every variant (the strategy is a stand-in: it reads the update's time, the spread and the sizes at both bests, takes a data-dependent branch and touches a 64 KB state array). "
            "Every line is cycles per UPDATE ROW. **Book** is the same loop run with the strategy call left out (the apply and the answers consumed); **strategy** is the difference between the two runs. "
            "Columns: cycles median (min), instructions and branch misses per row. A checksum of the strategy's state decides equality: it is equal across formats and, where stated, equal to 3a.", ""]
+    out += ["**3b, 3d and 3e are caller-side attempts**: ways to write the caller's own loop, not library features and not verdicts on the ideas (the batched call, the top-changed test and the trigger mask are written here in plain C by the benchmark, not offered by Aura).", ""]
     for k in ids:
         sc = files[k]["scenarios"]
         rows = sc["rows"]
@@ -471,6 +523,7 @@ def many_books_tables(files: dict, lab: dict) -> list[str]:
            "(this is why more books looked cheaper per row; that figure cannot be quoted). "
            "**Offset copies:** symbol k starts at unit floor(k * U / K) of the day and wraps around the end, its book at its start is rebuilt before timing, and the symbols' units are interleaved by a fixed pseudo-random order "
            "(a seeded xorshift stream, the same for every format), so adjacent updates are unrelated. The symbols are still the same day at different offsets, not different instruments. "
+           "Aura's loop walks by message (group by group, each symbol's book switched once per message); the DBN loops walk by message too. "
            "Check: the answers of the interleaved run equal the answers of the same symbols replayed one after the other. Books' total bytes are in the last column against L2 0.5 MB and L3 32 MB.", ""]
     names = {"aura": "Aura", "dbn_plain": "DBN, plain loop", "dbn_optimised": "DBN, optimised slots (scalar)"}
     for k in ids:
@@ -504,14 +557,14 @@ def svg(files: dict, theme: str) -> str:
     round up, so they never flatter Aura."""
     c = THEMES[theme]
     lab = labels(files)
-    ids = [k for k in files if all("bytes" in files[k]["formats"].get(f, {}) for f in ("parquet_default", "aura", "parquet_tuned", "tparquet"))]
-    series = [("aura", "Aura"), ("tparquet", "tparquet"), ("parquet_tuned", "Parquet tuned")]
-    if all("bytes" in files[k]["formats"].get("dbn_zst", {}) for k in ids):
-        series.append(("dbn_zst", "DBN zstd"))
-    keys = [k for k, _ in series] + ["parquet_default"]
+    ids = [k for k in files if "formats" in files[k] and all("bytes" in files[k]["formats"].get(f, {}) for f in (BASE, "aura", "parquet_zstd19_tuned", "tparquet"))]
+    series = [("aura", "Aura"), ("tparquet", "tparquet"), ("parquet_zstd19_tuned", "Parquet zstd 19 tuned")]
+    if all("bytes" in files[k]["formats"].get("vortex_compact", {}) for k in ids):
+        series.append(("vortex_compact", "Vortex compact"))
+    keys = [k for k, _ in series] + [BASE]
     items = [(lab[k], {f: files[k]["formats"][f]["bytes"] for f in keys}) for k in ids]
     items.append((f"All {len(ids)} files", {f: sum(files[k]["formats"][f]["bytes"] for k in ids) for f in keys}))
-    rel = [{f: v[f] / v["parquet_default"] for f, _ in series} for _, v in items]
+    rel = [{f: v[f] / v[BASE] for f, _ in series} for _, v in items]
     top = float(int(max(1.0, max(max(x.values()) for x in rel)) * 2) + 1) / 2
     left, width, right = 190, 420, 52
     bar, gap, grp = 7, 2, 14
@@ -528,8 +581,8 @@ def svg(files: dict, theme: str) -> str:
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" viewBox="0 0 {W} {h}" '
          'font-family="-apple-system,BlinkMacSystemFont,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="12" '
          'role="img" aria-label="File size relative to Parquet, per file">',
-         f'<text x="0" y="17" font-size="15" font-weight="600" fill="{c["ink"]}">File size relative to Parquet</text>',
-         f'<text x="0" y="36" fill="{c["muted"]}">1x = Parquet with its default settings. Shorter is smaller.</text>']
+         f'<text x="0" y="17" font-size="15" font-weight="600" fill="{c["ink"]}">File size relative to Parquet zstd 19</text>',
+         f'<text x="0" y="36" fill="{c["muted"]}">1x = Parquet zstd 19 (default settings otherwise). Shorter is smaller.</text>']
     lx = 0.0
     for i, (_, name) in enumerate(series):
         o.append(f'<rect x="{lx:.1f}" y="47" width="10" height="10" rx="2" fill="{c["series"][i]}"/><text x="{lx + 15:.1f}" y="56" fill="{c["ink"]}">{name}</text>')

@@ -41,7 +41,8 @@ sys.path.insert(0, str(HERE))
 
 import aura  # noqa: E402
 import bookfeed  # noqa: E402
-import formats  # noqa: E402
+import fmtset  # noqa: E402
+import common  # noqa: E402
 import machine  # noqa: E402
 import perf  # noqa: E402  (same_table, load_nyse, window helpers)
 
@@ -109,8 +110,8 @@ def load_public(entry: dict, root: pathlib.Path) -> pa.Table:
 LOADERS = {
     "tardis": load_tardis,
     "parquet": load_parquet,
-    "nyse_trades": lambda e, r: formats.load_nyse(_resolve(e, r), "220", formats.NYSE_TRADES).combine_chunks(),
-    "nyse_bbo": lambda e, r: formats.load_nyse(_resolve(e, r), "140", formats.NYSE_BBO).combine_chunks(),
+    "nyse_trades": lambda e, r: common.load_nyse(_resolve(e, r), "220", common.NYSE_TRADES).combine_chunks(),
+    "nyse_bbo": lambda e, r: common.load_nyse(_resolve(e, r), "140", common.NYSE_BBO).combine_chunks(),
 }
 
 
@@ -305,21 +306,13 @@ def write_aura(api: str, path, table: pa.Table, entry: dict | None = None) -> No
         aura.write_book(path, table, **kw)
 
 
-def write_parquet_default(t: pa.Table, path) -> None:
-    pq.write_table(t, path)
+def write_aura_folded(path, table: pa.Table, entry: dict) -> None:
+    """The opt-in book form of a wide snapshot table (Python fold=True): smaller, slower to read; the replay and depth views need it."""
+    import bookfeed
 
-
-def write_parquet_tuned(t: pa.Table, path) -> None:
-    """zstd (level 3, the zstd default), 65,536-row row groups, byte-stream-split on float columns."""
-    fl = [f.name for f in t.schema if pa.types.is_floating(f.type)]
-    other = [f.name for f in t.schema if f.name not in fl]
-    pq.write_table(t, path, compression="zstd", compression_level=3, row_group_size=65536,
-                   use_byte_stream_split=fl or False, use_dictionary=other)
-
-
-def write_tparquet(t: pa.Table, path) -> None:
-    import tparquet
-    tparquet.write_table(t, str(path))
+    spec = bookfeed.spec_for(entry)
+    assert spec is not None and spec["kind"] == "wide"
+    aura.write(path, table, fold=True)
 
 
 def timed_once(fn) -> float:
@@ -403,7 +396,7 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
         res["formats"][name] = r
         try:
             med, runs = write_timed(lambda: writer(t, path))
-            r.update(bytes=path.stat().st_size, write_s=med, write_runs_s=runs)
+            r.update(bytes=fmtset.file_size(path), write_s=med, write_runs_s=runs)
             if extra_check:
                 bad = extra_check()
                 r["exact"] = not bad
@@ -420,7 +413,16 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
     ap = d / f"{fid}.aura"
     res["aura_api"] = f"aura.{api}(path, table)"
     fmt("aura", ap, lambda tb, p: write_aura(api, p, tb, entry),
-        lambda: formats.same_table(t, aura.read(ap, as_arrow=True, threads=1)))
+        lambda: common.same_table(t, aura.read(ap, as_arrow=True, threads=1)))
+    import bookfeed as _bf
+    _spec = _bf.spec_for(entry)
+    if _spec is not None and _spec["kind"] == "wide" and "bytes" in res["formats"]["aura"]:
+        # the opt-in book form of a snapshot table: a second, labelled Aura line (the default line above stays the main one)
+        fp_ = d / f"{fid}.fold.aura"
+        fmt("aura_fold", fp_, lambda tb, p: write_aura_folded(p, tb, entry),
+            lambda: common.same_table(t, aura.read(fp_, as_arrow=True, threads=1)))
+        if "bytes" in res["formats"]["aura_fold"]:
+            res["formats"]["aura_fold"]["label"] = "Aura, book form (opt-in)"
     ts = None
     if "bytes" in res["formats"]["aura"]:
         info = aura.info(ap)
@@ -429,19 +431,28 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
     res["time_column"] = ts
     res["column"] = single_column(t, ts)
     if ts is not None:
-        lo, hi, n = formats.window(t, ts)
+        lo, hi, n = common.window(t, ts)
         res["window"] = {"column": ts, "lo": lo, "hi": hi, "rows": n}
-    # Parquet
-    pdp, ptp = d / f"{fid}.default.parquet", d / f"{fid}.tuned.parquet"
-    fmt("parquet_default", pdp, write_parquet_default)
-    fmt("parquet_tuned", ptp, write_parquet_tuned)
-    # tparquet
-    tpp = d / f"{fid}.tpq.parquet"
+    # the competitor set (bench/fmtset.py): every line written by its own function and read back exactly before it is timed
+    res["arrow_schema_ipc"] = t.schema.serialize().to_pybytes().hex()
+    for f in fmtset.FORMATS:
+        if f.requires and not fmtset.available(f.requires):
+            res["formats"][f.key] = {"na": f"{f.requires} is not installed"}
+            print(f"[{fid}] {f.key}: skipped, {f.requires} is not installed", flush=True)
+            continue
+        fp = d / f"{fid}{f.ext}"
+        fmtset.set_csv_schema(str(fp), t.schema)
 
-    def tpq_check() -> list[str]:
-        import tparquet
-        return formats.same_table(t, tparquet.read_table(str(tpp)))
-    fmt("tparquet", tpp, write_tparquet, tpq_check)
+        def chk(f=f, fp=fp) -> list[str]:
+            back = f.read(str(fp), False)
+            try:
+                back = fmtset.fix_types(back, t.schema)
+            except Exception as ex:  # noqa: BLE001  a cast that would lose data is a difference, not an error
+                return [f"types ({type(ex).__name__}: {str(ex)[:80]})"]
+            return common.same_table(t, back) if back.column_names == t.column_names else [f"column order {back.column_names}"]
+        fmt(f.key, fp, fmtset.isolated(f.writer) if f.isolate else f.writer, fmtset.isolated(chk) if f.isolate else chk)
+        if "bytes" in res["formats"][f.key]:
+            res["formats"][f.key]["label"] = f.label
     # DBN
     spec = entry.get("dbn")
     if spec:
@@ -456,7 +467,15 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
             res["formats"]["dbn"] = {"file": str(dp), "bytes": dp.stat().st_size, "write_s": wt}
             res["formats"]["dbn_zst"] = {"file": str(dz), "bytes": dz.stat().st_size, "write_s": wt,
                                          "note": "write time covers both files (records + zstd transcode)"}
-            print(f"[{fid}] dbn: {dp.stat().st_size:,} B, dbn.zst {dz.stat().st_size:,} B, dropped {dropped}, lossy {lossy}", flush=True)
+            import zstandard
+            d19 = d / f"{fid}.dbn.19.zst"
+            t2 = time.perf_counter()
+            with open(d19, "wb") as raw19, zstandard.ZstdCompressor(level=19, threads=2).stream_writer(raw19) as zf:
+                zf.write(dp.read_bytes())  # the same bytes as the .dbn file: metadata header and records
+            w19 = time.perf_counter() - t2
+            res["formats"]["dbn_zst19"] = {"file": str(d19), "bytes": d19.stat().st_size, "write_s": w19,
+                                            "note": "zstd level 19 by the zstandard library over the raw DBN bytes; databento's encoder uses the zstd library's default level"}
+            print(f"[{fid}] dbn: {dp.stat().st_size:,} B, dbn.zst {dz.stat().st_size:,} B, zst19 {d19.stat().st_size:,} B, dropped {dropped}, lossy {lossy}", flush=True)
             del rec
         except Exception as e:  # noqa: BLE001
             res["formats"]["dbn"] = {"error": f"{type(e).__name__}: {e}"}
@@ -610,8 +629,12 @@ def window_rows_tparquet(path: str, ts: str, lo: int, hi: int) -> pa.Table:
 def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list | None = None) -> dict:
     """All timings for one file at one thread setting. threads=1: single-threaded readers, CPU time is the
     headline; threads>1: default thread counts of every reader on the cores the process may use, wall time."""
-    import tparquet
     mt = threads > 1
+    fmtset.VX_MT = threads
+    schema = pa.ipc.read_schema(pa.py_buffer(bytes.fromhex(res["arrow_schema_ipc"])))
+    for f in fmtset.FORMATS:  # the CSV readers are given the source's types
+        if f.key in res["formats"] and "file" in res["formats"][f.key]:
+            fmtset.set_csv_schema(res["formats"][f.key]["file"], schema)
     pa.set_cpu_count(threads)
     pa.set_io_thread_count(threads)
     fm = res["formats"]
@@ -621,50 +644,39 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
     w = res.get("window")
     ts = res.get("time_column")
     athr = 0 if mt else 1
-    ram: dict = {}
-
-    def src(p: str):
-        """The file's bytes in RAM, read once per file and thread setting: no file or I/O thread in the timed read
-        (so the counters of the measuring thread see the decode), and every format reads from memory alike."""
-        if p not in ram:
-            ram[p] = pa.py_buffer(pathlib.Path(p).read_bytes())
-        return ram[p]
+    src = fmtset.ram_buffer  # the file's bytes in RAM, read once: no file or I/O thread in the timed read
     out: dict = {"threads": threads, "cores": ncores_label, "loadavg_before": os.getloadavg()}
 
     def reads_for(op: str) -> dict:
         r: dict = {}
-        if "aura" in ok:
-            ap = ok["aura"]["file"]
+        for ak in ("aura", "aura_fold"):
+            if ak not in ok:
+                continue
+            ap = ok[ak]["file"]
             if op == "full":
                 ab = memoryview(src(ap))
-                r["aura"] = lambda: aura.read(ab, as_arrow=True, threads=athr)
+                r[ak] = lambda ab=ab: aura.read(ab, as_arrow=True, threads=athr)
             elif op == "window" and w:
                 ab = memoryview(src(ap))
-                r["aura"] = lambda: aura.read(ab, start=w["lo"], end=w["hi"], as_arrow=True, threads=athr)
+                r[ak] = lambda ab=ab: aura.read(ab, start=w["lo"], end=w["hi"], as_arrow=True, threads=athr)
             elif op == "column":
                 ab = memoryview(src(ap))
-                r["aura"] = lambda: aura.read(ab, columns=[col], as_arrow=True, threads=athr)
-        for k in ("parquet_default", "parquet_tuned"):
-            if k in ok:
-                p = ok[k]["file"]
-                if op == "full":
-                    r[k] = lambda p=p: pq.read_table(pa.BufferReader(src(p)), use_threads=mt)
-                elif op == "window" and w:
-                    ftype = pq.read_schema(p).field(ts).type
-                    flt = formats.parquet_filter(None, ts, w["lo"], w["hi"], ftype)
-                    r[k] = lambda p=p, flt=flt: pq.read_table(pa.BufferReader(src(p)), filters=flt, use_threads=mt)
-                elif op == "column":
-                    r[k] = lambda p=p: pq.read_table(pa.BufferReader(src(p)), columns=[col], use_threads=mt)
-        if "tparquet" in ok:
-            p = ok["tparquet"]["file"]
-            if op == "full":
-                r["tparquet"] = lambda p=p: tparquet.read_table(pa.BufferReader(src(p)))
+                r[ak] = lambda ab=ab: aura.read(ab, columns=[col], as_arrow=True, threads=athr)
+        for f in fmtset.FORMATS:
+            if f.key not in ok:
+                continue
+            p = ok[f.key]["file"]
+            if f.key == "tparquet" and op == "window" and w:  # no pushdown in tparquet: read the time column, then the row groups that hold the window
+                r[f.key] = lambda p=p: window_rows_tparquet(p, ts, w["lo"], w["hi"])
+            elif op == "full":
+                r[f.key] = lambda f=f, p=p: f.read(p, mt)
             elif op == "window" and w:
-                r["tparquet"] = lambda p=p: window_rows_tparquet(p, ts, w["lo"], w["hi"])
+                win = (ts, w["lo"], w["hi"], schema.field(ts).type)
+                r[f.key] = lambda f=f, p=p, win=win: f.read(p, mt, window=win)
             elif op == "column":
-                r["tparquet"] = lambda p=p: tparquet.read_table(pa.BufferReader(src(p)), columns=[col])
+                r[f.key] = lambda f=f, p=p: f.read(p, mt, columns=[col])
         spec_kind = res.get("dbn_note", {}).get("dbn_kind")
-        for k, rd in (("dbn", read_dbn), ("dbn_zst", read_dbn_zst)):
+        for k, rd in (("dbn", read_dbn), ("dbn_zst", read_dbn_zst), ("dbn_zst19", read_dbn_zst)):
             if k in ok and spec_kind:
                 p, dt = ok[k]["file"], DBN_DTYPE[spec_kind]
                 if op == "full":
@@ -686,7 +698,7 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
     for op in ("full", "window", "column"):
         reads = reads_for(op)
         if op == "window" and dbn_win:
-            for k, rd in (("dbn", read_dbn), ("dbn_zst", read_dbn_zst)):
+            for k, rd in (("dbn", read_dbn), ("dbn_zst", read_dbn_zst), ("dbn_zst19", read_dbn_zst)):
                 if k in ok and res.get("dbn_note"):
                     p, dt = ok[k]["file"], DBN_DTYPE[res["dbn_note"]["dbn_kind"]]
 
@@ -703,7 +715,7 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
         for k, v in out[op].items():
             print(f"      {k}: " + (v["error"] if "error" in v else f"{v['median_s'] * 1e3:.1f} ms ({v['clock']})"), flush=True)
     if res.get("book") and "aura" in ok and not only:
-        ap = ok["aura"]["file"]
+        ap = ok["aura_fold" if "aura_fold" in ok else "aura"]["file"]  # a snapshot table has depth views in its opt-in book form only
         k = res["book"]["depth_full"]
         rep: dict = {}
         for name, depth in (("top_of_book", 1), ("full_depth", k)):
