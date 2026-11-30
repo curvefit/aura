@@ -1598,3 +1598,22 @@ of the first block that has one: below `1e11` seconds, below `1e14` milliseconds
 nanoseconds; milliseconds when no block has one). A date alone (`AURA_V_DATE`, or `YYYY-MM-DD`) is its midnight as
 a start and the whole day (everything before the next midnight) as an end. Blocks are chosen by the directory's
 ranges in the column's order (1.3), rows by their decoded times; a null or NaN time is in no window.
+
+### 11.7 Row filter
+
+`where` (`AuraPredicate[]`) keeps the rows on which every predicate holds; a predicate holds when the row's value
+equals one of its values. The caller gives each value in its own type (`AuraValue`); the core converts it once per
+read against the column's logical type: integers take an integer, or an integral float or decimal text, in the
+type's range; floats take any number, cast to the column's width (a value that overflows the width matches
+nothing; NaN matches NaN rows; `-0.0` equals `0.0`); decimals take integers, decimal text, and floats as their
+shortest decimal text, exact at the column's scale; timestamp, date, time and duration columns take their own
+integer value, or a moment, a day or ISO 8601 text the column holds exactly (11.6's units); strings take text,
+binary columns bytes, UUID and 16-byte fixed binary columns 16 bytes; bool columns a bool. Text is compared as the
+bytes a read returns (a text form, 1.6, by its formatted text, so `"007"` does not match the stored number 7).
+`AURA_V_NULL` matches null rows; a null row matches nothing else. A value of a kind the column cannot take is an
+error (`AURA_ERR_TYPE`, text `where['<column>']: expected ...`). In a book, a predicate on the group (`AURA_PRED_GROUP`)
+filters the rows of the table view by their side, and `AURA_PRED_LEVEL` filters the messages of the levels view
+by the value at one price level number of a level column (a level the message does not have is null, or NaN on a
+float column with `AURA_PRED_ABSENT_NAN`); a plain predicate on a level column needs the table view. The filter
+columns are read first; the other columns are decoded only for the blocks that keep a row, and a scan skips such
+blocks. The file stores nothing for the filter (no per-block value statistics besides the time ranges).
