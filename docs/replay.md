@@ -53,7 +53,9 @@ The core's own apply (`rarr_rows` in `csrc/core/book_replay.c`, used by the dept
 calls below) keeps both bests as indexes and gives them, with their sizes, after every row. In the AVX2 pass it
 takes 8 rows per step with both sides in one register of 16-bit lanes: a row that rests below its side's best
 lowers it through a running minimum, the size at the best after each row is a running maximum of positions, and
-the only branch is a row that empties a best (the walk upward then reads 8 sizes per load).
+the only branch is a row that empties a best (the walk upward then reads 8 sizes per load). Fewer than 8 rows, the
+scalar pass (`AURA_ISA=scalar`) and blocks with 32-bit indexes or 64-bit sizes go one row at a time: one store,
+the row's side from its index, one rare branch for a row that beats or empties its side's best.
 
 ## Stepping calls (C)
 
