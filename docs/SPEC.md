@@ -804,16 +804,28 @@ The reference planner (`plan_column_unified`) gives every column the same candid
 whatever the column is called: its own history (`RAW`, `STEP`, `GRID`; `FLIP` for booleans), every earlier
 column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNED_STEP` against a column
 holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
-with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, and `KEY_STATE` for the two
-best keys), `FLOAT_EXPR` for raw float targets with every expression over every earlier number column
-or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (the product `a * b` also
-when it lands within 1/16 of the value on 4 of the 8, so the coder prices a wide residual; 64 at most),
-`CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
-earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
-order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
-and the six best others whose estimate is within 15% of the best, and a candidate replaces the current
-choice only when it is at least 1% smaller, simpler predictors first. Contexts are then searched the same way: every mode against every earlier
-column, ranked by the estimate per context class, the six best priced by the coder. A further level
+with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, `KEY_STATE`), `FLOAT_EXPR` for raw
+float targets with an expression over an earlier number column or ordered pair that comes within 64 ULP on at
+least 4 of 8 rows spread over the sample (the product `a * b` also when it lands within 1/16 of the value on 4
+of the 8, so the coder prices a wide residual; 64 at most), `CLAMP_HI` and `CLAMP_LO` over pairs of the six
+references whose `DIFF` screens best, and `PRODUCT` over pairs of earlier decimal columns whose product lands
+within 1/16 of the value on 3 of the first 64 rows in 4.
+
+The search is bounded in the number of columns. Every column has a sketch, made once: its values on 64 rows
+spread over the sample and on the row before each. Every candidate that reads another column is first priced on
+the sketches (its residual on those rows, by the lane coder's escape classes with repeated values as symbols),
+and a column estimates on the whole sample only the 16 that are cheapest there, and of those only the ones that,
+with their decode charge, are cheaper there than the column on its own. Products are tried only with the six
+columns whose ratio to the value varies least over 8 sketch rows, and only for a value that varies by more than
+1/16 there (a log test on those rows comes first); an expression of two columns finds its second column in an
+index of the columns' values on 5 of the 8 expression rows (the expression solved for it, the 8 nearest per row:
+a pair within 64 ULP on 4 of the 8 rows matches on one of any 5). Contexts are ranked on the sketch rows by how
+much the context code tells about the bit length of the residual, and the 24 best are estimated. The work for a
+table of N columns is then N times a constant per column, plus a constant number of values per pair of columns.
+An order-0 estimate (`score_residuals`) ranks the estimated candidates; the real lane coder prices the
+own-history ones and the six best others whose estimate is within 15% of the best, and a candidate replaces the
+current choice only when it is at least 1% smaller, simpler predictors first. Contexts are then estimated the same
+way per context class, the six best priced by the coder. A further level
 column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
 quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
 at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly

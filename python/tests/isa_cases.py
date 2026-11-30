@@ -142,6 +142,22 @@ def _wide(n: int, seed: int) -> dict[str, np.ndarray]:
     return t
 
 
+def _many_columns(n: int, seed: int) -> dict[str, np.ndarray]:
+    """96 columns for the planner's screens: walks, sums of two, decimals, raw-float products and ratios, flags"""
+    rng = np.random.default_rng(seed)
+    t: dict[str, np.ndarray] = {"ts": 1_700_000_000_000 + np.cumsum(rng.integers(1, 50, n))}
+    for j in range(95):
+        if j % 6 == 5:
+            t[f"m{j}"] = t[f"m{j - 1}"] * t[f"m{j - 3}"] if j % 12 == 5 else t[f"m{j - 1}"] / (t[f"m{j - 3}"] + 1.0)
+        elif j % 6 == 4:
+            t[f"m{j}"] = np.round(rng.lognormal(0, 1, n), 3)
+        elif j % 6 == 3:
+            t[f"m{j}"] = rng.random(n) < 0.3
+        else:
+            t[f"m{j}"] = np.cumsum(rng.integers(-20, 21, n)) + 10_000 * (j % 7 + 1)
+    return t
+
+
 def _contexts(n: int, seed: int) -> bytes:
     """Explicit context modes through the C API: alphabets coded under 2 to 8 contexts."""
     rng = np.random.default_rng(seed)
@@ -338,6 +354,7 @@ def cases() -> dict[str, bytes]:
     out["bools"] = aura.write_bytes(_bools(n, 8))
     out["book"] = _book_bytes(_book(150_001, 9))
     out["wide"] = aura.write_bytes(_wide(70_003, 10))
+    out["many_columns"] = aura.write_bytes(_many_columns(20_001, 17))
     out["contexts"] = _contexts(n, 11)
     out["contexts_short"] = _contexts(1001, 12)
     out["trades"] = aura.write_bytes(_trades(n, 13))
