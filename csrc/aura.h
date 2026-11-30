@@ -703,13 +703,20 @@ typedef struct {
 #define AURA_STEP_RARE_(x) (x)
 #define AURA_STEP_COLD_ static inline
 #endif
-/* The next resting level above k on its side (end: the side's end), or none */
+/* The next resting level above k on its side (end: the side's end), or none. Eight levels per step across a run of
+   empty ones (a book whose table holds prices far from the touch has long runs) */
 AURA_STEP_COLD_ int64_t aura_step_walk_(const uint32_t *book, int64_t k, int64_t end, int64_t none) {
-    do k++; while (k < end && book[k] == 0);
+    k++;
+    while (k + 8 <= end && !(book[k] | book[k + 1] | book[k + 2] | book[k + 3] | book[k + 4] | book[k + 5] |
+                             book[k + 6] | book[k + 7]))
+        k += 8;
+    while (k < end && book[k] == 0) k++;
     return k < end ? k : none;
 }
 AURA_STEP_COLD_ int64_t aura_step64_walk_(const int64_t *book, int64_t k, int64_t end, int64_t none) {
-    do k++; while (k < end && book[k] <= 0);
+    k++;
+    while (k + 4 <= end && book[k] <= 0 && book[k + 1] <= 0 && book[k + 2] <= 0 && book[k + 3] <= 0) k += 4;
+    while (k < end && book[k] <= 0) k++;
     return k < end ? k : none;
 }
 /* The state at the start of block o: book (room for o->levels + 1 sizes) loaded with o->start, the bests found.
@@ -773,8 +780,9 @@ static inline void aura_step(AuraStep *s, uint32_t index, uint32_t size) {
     s->book[n] = size;
     s->bid_size = n == s->bid ? (int64_t)size : s->bid_size;
     s->ask_size = n == s->ask ? (int64_t)size : s->ask_size;
-    /* a row that rests below its side's best, or that empties it (a row that empties a level below the best, which
-       was not resting, walks back to the same best) */
+    /* a row that rests below its side's best, or that empties it. The one compare also takes a row that empties a
+       level below the best (one that was not resting): its walk finds the same best. Sending those back with a
+       second test costs one more instruction on every row (measured), more than the walks it saves. */
     if (AURA_STEP_RARE_(n < cur + (size == 0))) {
         const int64_t b = size ? n : aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
         const int64_t q = (int64_t)s->book[b];
