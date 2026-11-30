@@ -141,11 +141,11 @@ def make_case(seed: int, big: bool = False) -> dict[str, Any]:
 
 # ----------------------------------------------------------------------------------------------------- writer
 
-def write_case(case: dict[str, Any], path: Path) -> list[str]:
+def case_bytes(case: dict[str, Any]) -> tuple[bytes, list[str]]:
     """The case as a book file whose value columns are all STATE columns (the explicit-schema writer of the C API;
     aura.write_book lets the planner choose each column's coding). With case["per_row"] one more level column `tag`
-    is left to the planner as a plain column: the arrays must report it and not carry it. Returns the value
-    column names."""
+    is left to the planner as a plain column: the arrays must report it and not carry it. Returns the file and the
+    value column names."""
     msgs = case["messages"]
     par = {"ts": np.array([m[0] for m in msgs], np.int64), "is_snapshot": np.array([m[1] for m in msgs], np.bool_)}
     ev = [e for m in msgs for side in (0, 1) for e in m[2] if e[0] == side]
@@ -165,6 +165,11 @@ def write_case(case: dict[str, Any], path: Path) -> list[str]:
 
     data = capi.nested_write(par, [("bids", -1, counts[0]), ("asks", 1, counts[1])], child, block_size=case["block"],
                              book=(0, 0), configure=configure)
+    return data, names
+
+
+def write_case(case: dict[str, Any], path: Path) -> list[str]:
+    data, names = case_bytes(case)
     Path(path).write_bytes(data)
     return names
 
