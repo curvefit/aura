@@ -60,7 +60,8 @@ group the rows keep the order the writer was given. Each group has a name and a 
 The header names at most one *time column* (`ts_column`): a parent-axis column of kind `INT64` or `FLOAT64`
 whose logical type is an integer, a float, a date or a timestamp.
 The block directory stores the minimum and maximum of its stored values for every block, which lets a
-reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test).
+reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test; `aura_read` turns time
+bounds of every kind into values of the column, 11.6).
 
 Times compare in the column's *order*, which is not always the order of the stored `int64` values:
 
@@ -1516,3 +1517,45 @@ One build of the reference implementation holds every instruction-set variant of
 `AURA_ISA` environment variable names; an unknown or unavailable name makes every file and writer open fail
 with `AURA_ERR_ISA`. The variant never changes a byte written or a value read: every variant produces exactly
 the output of the scalar C code (`python/tests/test_isa.py`, `tests/isa.rs`).
+
+### 11.5 Typed results
+
+`aura_read` is the read call of the bindings: it decodes the columns asked for (by name, in the order asked; all of
+them in the caller's order by default; the columns they are coded from are decoded too) into stored form with
+`aura_file_read_blocks`, then gives every column back in its logical type's own layout, in 64-byte aligned buffers
+the result owns (`AuraResult`, `AuraArrayOut`), so a binding wraps them without a copy:
+
+| Logical type | Values |
+|---|---|
+| `INT8` .. `UINT64`, `DATE32`, `TIME32` | the type's width (the lane narrowed; the reader has checked the range, 10) |
+| `TIMESTAMP`, `DATE64`, `TIME64`, `DURATION` | `int64` |
+| `FLOAT16`, `FLOAT32` stored as bits | the bit pattern in the type's width |
+| `FLOAT32` at a decimal scale | the float, bit exact (a NaN keeps its payload: the narrowing is done on the bits) |
+| `FLOAT64` | doubles; `AURA_OUT_TICKS`: the `int64` ticks of a column at a decimal scale without exceptions |
+| `DECIMAL(w)` | `w` bytes two's complement (low word, high word, sign words); `AURA_OUT_DEC_F64`: `ticks / 10^scale` |
+| `BOOL` | an LSB-first bitmap, or bytes with `AURA_OUT_BOOL_BYTES` |
+| `STRING`, `BINARY` | Arrow offsets (`int32` when the bytes fit `2^31 - 1` and the column was not held with large offsets, else `int64`) and bytes; with `AURA_OUT_TEXT_DICT` `int32` ids and the dictionary |
+| `FIXED_BINARY(w)`, `UUID` | `w` (16) bytes per row |
+| `NULL` | none (every row null) |
+
+Validity is an Arrow bitmap (`1` = valid), or one byte per row (`1` = null) with `AURA_OUT_NULL_BYTES`, and absent
+when the column holds no null. A text form (1.6) is formatted back to its text, exception rows from the column's
+dictionary. `AURA_OUT_WIDE` (for bindings with only wide value types) gives every integer, date and time as `int64`
+and the float bit lanes as the equal doubles. Views: the table (a book: its level rows with the message columns
+repeated, and the group of each row), the levels (message and level columns apart, the level counts per group) and
+the depth view of 7.8. `keep` takes a selection the caller made from an earlier read with the same options; the
+blocks without a kept row are not decoded. `aura_scan_*` gives the same outputs one block at a time.
+
+### 11.6 Time windows
+
+`start` and `end` (`AuraValue`) bound the time column inclusively; the core turns them into values of the column's
+own domain: integers for integer, date and timestamp columns (a bound between two of them rounded toward the range:
+a start up, an end down; a bound beyond what the column can hold bounds nothing, or leaves nothing), doubles for
+float columns (the smallest double at or above a start, the largest at or below an end). A moment (`AURA_V_TIME`
+seconds and nanoseconds, or ISO 8601 text: `YYYY-MM-DD[(T| )HH:MM[:SS[.fraction]]][Z|(+|-)HH[[:]MM]]`, no zone
+being UTC, fraction digits beyond the ninth dropped) counts the column's unit: a timestamp's, milliseconds for
+`DATE64`, days for `DATE32`, and for a plain integer or float column the unit its values suggest (the smallest time
+of the first block that has one: below `1e11` seconds, below `1e14` milliseconds, below `1e17` microseconds, else
+nanoseconds; milliseconds when no block has one). A date alone (`AURA_V_DATE`, or `YYYY-MM-DD`) is its midnight as
+a start and the whole day (everything before the next midnight) as an end. Blocks are chosen by the directory's
+ranges in the column's order (1.3), rows by their decoded times; a null or NaN time is in no window.

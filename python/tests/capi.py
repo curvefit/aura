@@ -10,6 +10,171 @@ import numpy as np
 from aura import _core as C
 
 L = C.load_lib()
+
+
+# ---------------------------------------------------------------- the container read API under the core's read surface
+# (aura_file_read_blocks and its kin: what aura_read is built on; the tests reach the decoder through them)
+from ctypes import Structure, c_char_p, c_int, c_int32, c_uint32, c_uint64  # noqa: E402
+AURA_MAX_COLUMNS, AURA_MAX_GROUPS = C.AURA_MAX_COLUMNS, C.AURA_MAX_GROUPS
+AURA_MASK_WORDS = C.AURA_MAX_COLUMNS // 64
+AURA_ORDER_AUTO = 0
+AURA_ORDER_INT64 = 1
+AURA_ORDER_UINT64 = 2
+AURA_ORDER_F64 = 3
+AURA_ORDER_F32 = 4
+AURA_ORDER_F16 = 5
+AURA_TEXT_UUID = 3  # AuraColumn.text_form of UUID text (csrc/aura.h)
+AURA_OUT_F64 = 0x01
+AURA_OUT_BITMAP_VALS = 0x40
+AURA_OUT_BITMAP_NULLS = 0x80
+
+
+class AuraMaskC(Structure):
+    """Set of columns: bit i of w[i // 64] selects column i."""
+
+    _fields_ = [("w", c_uint64 * AURA_MASK_WORDS)]
+
+    @classmethod
+    def of(cls, columns) -> "AuraMaskC":
+        m = cls()
+        for i in columns:
+            m.w[i >> 6] |= 1 << (i & 63)
+        return m
+
+
+
+
+class AuraBlockInfoC(Structure):
+    _fields_ = [
+        ("offset", c_uint64),
+        ("len", c_uint64),
+        ("parent_rows", c_int64),
+        ("child_rows", c_int64),
+        ("parent_row0", c_int64),
+        ("child_row0", c_int64),
+        ("min_ts", c_int64),
+        ("max_ts", c_int64),
+        ("crc32", c_uint32),
+    ]
+
+
+
+
+class AuraColOutC(Structure):
+    _fields_ = [
+        ("data", c_void_p),
+        ("nulls", POINTER(c_uint8)),
+        ("out_is_f64", c_uint8),
+        ("hi", c_void_p),
+    ]
+
+
+
+
+class AuraBlockBufC(Structure):
+    _fields_ = [
+        ("parent_rows", c_int64),
+        ("child_rows", c_int64),
+        ("cap_parent", c_int64),
+        ("cap_child", c_int64),
+        ("group_counts", POINTER(c_int64) * AURA_MAX_GROUPS),
+        ("cols", c_void_p * AURA_MAX_COLUMNS),
+        ("nulls", POINTER(c_uint8) * AURA_MAX_COLUMNS),
+        ("col_is_f64", c_uint8 * AURA_MAX_COLUMNS),
+        ("hi", c_void_p * AURA_MAX_COLUMNS),
+    ]
+
+
+
+
+
+def _declare(lib):
+    lib.aura_file_parent_rows.argtypes = [c_void_p]
+    lib.aura_file_parent_rows.restype = c_int64
+    lib.aura_file_child_rows.argtypes = [c_void_p]
+    lib.aura_file_child_rows.restype = c_int64
+    lib.aura_file_block_info.argtypes = [c_void_p, c_int64]
+    lib.aura_file_block_info.restype = POINTER(AuraBlockInfoC)
+    lib.aura_file_str_count.argtypes = [c_void_p, c_uint32]
+    lib.aura_file_str_count.restype = c_uint32
+    if hasattr(lib, "aura_file_str_dict"):
+        lib.aura_file_str_dict.argtypes = [
+            c_void_p, c_uint32, POINTER(c_int64), POINTER(POINTER(c_int64)), POINTER(POINTER(c_uint8)),
+        ]
+        lib.aura_file_str_dict.restype = c_int
+    lib.aura_file_select_blocks.argtypes = [
+        c_void_p, c_int, c_int64, c_int, c_int64,
+        POINTER(c_int64), POINTER(c_int64), POINTER(c_int64), POINTER(c_int64),
+    ]
+    lib.aura_file_select_blocks.restype = c_int
+    lib.aura_file_select_blocks_by.argtypes = [
+        c_void_p, c_int, c_int, c_int64, c_int, c_int64,
+        POINTER(c_int64), POINTER(c_int64), POINTER(c_int64), POINTER(c_int64),
+    ]
+    lib.aura_file_select_blocks_by.restype = c_int
+    lib.aura_file_block_time_range.argtypes = [c_void_p, c_int, c_int64, POINTER(c_int64), POINTER(c_int64)]
+    lib.aura_file_block_time_range.restype = c_int
+    lib.aura_file_blocks_aligned.argtypes = [c_void_p, c_int64, c_int64]
+    lib.aura_file_blocks_aligned.restype = c_int
+    lib.aura_file_read_blocks.argtypes = [
+        c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
+        POINTER(AuraColOutC), POINTER(POINTER(c_int64)), c_int32, c_int,
+    ]
+    lib.aura_file_read_blocks.restype = c_int
+    if hasattr(lib, "aura_file_read_flat"):
+        lib.aura_file_read_flat.argtypes = [
+            c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(AuraColOutC), POINTER(AuraColOutC),
+            POINTER(c_uint8), POINTER(POINTER(c_int64)), c_int32, c_int,
+        ]
+        lib.aura_file_read_flat.restype = c_int
+    lib.aura_file_deps_mask.argtypes = [c_void_p, POINTER(AuraMaskC), POINTER(AuraMaskC)]
+    lib.aura_file_deps_mask.restype = None
+    lib.aura_file_read_depth.argtypes = [
+        c_void_p, c_int64, c_int64, c_int32, c_int,
+        POINTER(c_int64), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
+    ]
+    lib.aura_file_read_depth.restype = c_int
+    lib.aura_file_read_depth_ex.argtypes = [
+        c_void_p, c_int64, c_int64, c_int32, c_int,
+        POINTER(c_int64), POINTER(c_uint8), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
+    ]
+    lib.aura_file_read_depth_ex.restype = c_int
+    if hasattr(lib, "aura_file_read_wide"):
+        lib.aura_file_read_wide.argtypes = [
+            c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(c_int32), POINTER(c_uint8),
+            POINTER(POINTER(c_void_p)), POINTER(POINTER(POINTER(c_uint8))), c_int32, c_int,
+        ]
+        lib.aura_file_read_wide.restype = c_int
+    lib.aura_block_buf_create.argtypes = [POINTER(C.AuraSchemaC), POINTER(AuraMaskC)]
+    lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)
+    lib.aura_block_buf_destroy.argtypes = [POINTER(AuraBlockBufC)]
+    lib.aura_block_buf_destroy.restype = None
+    lib.aura_file_scan_block.argtypes = [
+        c_void_p, c_int64, POINTER(AuraMaskC), POINTER(AuraBlockBufC), c_int,
+    ]
+    lib.aura_file_scan_block.restype = c_int
+    lib.aura_scanner_open.argtypes = [
+        POINTER(c_void_p), c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(AuraMaskC), c_int32, c_int,
+    ]
+    lib.aura_scanner_open.restype = c_int
+    lib.aura_scanner_next.argtypes = [c_void_p, POINTER(POINTER(AuraBlockBufC)), POINTER(c_int64)]
+    lib.aura_scanner_next.restype = c_int
+    lib.aura_scanner_close.argtypes = [c_void_p]
+    lib.aura_scanner_close.restype = None
+    lib.aura_file_text.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
+                                   c_void_p, c_int32]
+    lib.aura_file_text.restype = c_int64
+    lib.aura_file_text_value.argtypes = [c_void_p, c_uint32, c_char_p, c_int64, POINTER(c_int64), c_void_p,
+                                         POINTER(c_int64)]
+    lib.aura_file_text_value.restype = c_int
+
+
+
+_declare(L)
+for _name in ("AuraMaskC", "AuraBlockInfoC", "AuraColOutC", "AuraBlockBufC", "AURA_MASK_WORDS", "AURA_ORDER_AUTO",
+              "AURA_ORDER_INT64", "AURA_ORDER_UINT64", "AURA_ORDER_F64", "AURA_ORDER_F32", "AURA_ORDER_F16",
+              "AURA_TEXT_UUID", "AURA_OUT_F64", "AURA_OUT_BITMAP_VALS", "AURA_OUT_BITMAP_NULLS"):
+    setattr(C, _name, globals()[_name])  # tests refer to them as aura._core.<name>
 L.aura_writer_schema.argtypes = [c_void_p]
 L.aura_writer_schema.restype = POINTER(C.AuraSchemaC)
 L.aura_crc32.argtypes = [POINTER(c_uint8), c_int64, ctypes.c_uint32]
@@ -395,3 +560,23 @@ def int_text(v, threads=1):
         return [x.decode() for x in form_text(f, np.asarray(v, dtype=np.int64), threads=threads)]
     finally:
         f.close()
+
+
+def window(data, start=None, end=None):
+    """(b0, b1, rows): the blocks aura_read reads for a window on the time column of file `data`, and its rows"""
+    import aura
+    with aura._File(data, True) as f:
+        r = aura._core_read(f, [], start, end)
+        b0, b1 = c_int64(), c_int64()
+        L.aura_result_blocks(r.ptr, byref(b0), byref(b1))
+        return b0.value, b1.value, r.rows
+
+
+def block_time_range(data, b):
+    """Smallest and largest stored time of block b (aura_file_block_time_range), or None"""
+    f = File(data)
+    lo, hi = c_int64(), c_int64()
+    rc = L.aura_file_block_time_range(f.f, 0, b, byref(lo), byref(hi))
+    f.close()
+    assert rc >= 0
+    return (lo.value, hi.value) if rc else None

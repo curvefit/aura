@@ -315,7 +315,7 @@ static AuraFile *file_alloc(void) {
     return f;
 }
 
-int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
+static int file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
     if (!out || !data || len < 0) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     if (len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
@@ -329,13 +329,14 @@ int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int ver
     return AURA_OK;
 }
 
-int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
+static int file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (!out || !path) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return AURA_ERR_IO;
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return AURA_ERR_IO; }
+    if (S_ISDIR(st.st_mode)) { close(fd); errno = EISDIR; return AURA_ERR_IO; }
     if (st.st_size < AURA_MIN_FILE) { close(fd); return AURA_ERR_CORRUPT; }
     void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
@@ -350,6 +351,76 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (rc != AURA_OK) { aura_file_close(f); return rc; }
     *out = f;
     return AURA_OK;
+}
+
+/* Why the core refused to open a file (aura_last_error): head = its first bytes (len of them), tail = its last 4 */
+static int open_failure(int rc, const uint8_t *head, int64_t len, const uint8_t *tail, const char *what,
+                        const char *hint) {
+    if (rc == AURA_ERR_ISA)
+        return terr(rc, "cannot read %s: AURA_ISA names an instruction set this CPU or build does not have (it has: "
+                        "%s)", what, aura_isa_list());
+    if (rc == AURA_ERR_NOMEM) return terr(rc, "cannot read %s: out of memory", what);
+    if (len < 16 || memcmp(head, "AURA", 4) != 0)
+        return terr(AURA_ERR_CORRUPT, len ? "%s is not an Aura file (it does not start with the bytes 'AURA')%s"
+                                          : "%s is empty, not an Aura file%s", what, hint);
+    if (rc == AURA_ERR_VERSION) {
+        int v = head[4];
+        if (v != AURA_VERSION)
+            return terr(rc, "cannot read %s: it is Aura format version %d, this release reads version %d.%s", what, v,
+                        AURA_VERSION, v < AURA_VERSION
+                        ? " Files of an older format version cannot be read by this release: write the data again "
+                          "from its source (re-encode)."
+                        : " It was written by a newer release of Aura: read it with that release or a later one.");
+        return terr(rc, "cannot read %s: it uses a format feature this release does not know (prefix flags 0x%02x); "
+                        "it was written by a newer release of Aura, read it with that release or a later one",
+                    what, head[5]);
+    }
+    if (rc == AURA_ERR_CORRUPT) {
+        if (memcmp(tail, "AIX1", 4) != 0)
+            return terr(rc, "cannot read %s: it is truncated or its end is damaged (no 'AIX1' trailer)", what);
+        return terr(rc, "cannot read %s: it is damaged (its header, block directory or dictionaries do not check out)",
+                    what);
+    }
+    if (rc == AURA_ERR_CRC) return terr(rc, "cannot read %s: checksum mismatch, the file is damaged", what);
+    return terr(rc, "cannot read %s: %s", what, aura_strerror(rc));
+}
+
+int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
+    int rc = file_open_mem(out, data, len, verify_crc);
+    if (rc == AURA_OK || !out || !data || len < 0) return rc;
+    static const uint8_t none[4] = {0};
+    return open_failure(rc, data, len, len >= 4 ? data + len - 4 : none, "the buffer", "");
+}
+
+int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
+    int rc = file_open_path(out, path, verify_crc);
+    if (rc == AURA_OK || !out || !path) return rc;
+    char what[600];
+    snprintf(what, sizeof what, "'%.580s'", path);
+    if (rc == AURA_ERR_IO) {
+        int e = errno;
+        return terr(rc, e == ENOENT ? "no such file: %s" : e == EISDIR ? "%s is a directory, not an Aura file"
+                                                                       : "cannot read %s: %s", what, strerror(e));
+    }
+    uint8_t head[16] = {0}, tail[4] = {0};
+    int64_t len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (fp) {
+        len = (int64_t)fread(head, 1, sizeof head, fp);
+        if (len >= 4 && fseek(fp, -4, SEEK_END) == 0 && fread(tail, 1, 4, fp) != 4) memset(tail, 0, 4);
+        if (len == 16 && fseek(fp, 0, SEEK_END) == 0) len = (int64_t)ftell(fp);
+        fclose(fp);
+    }
+    /* a table file of another format: say how to bring it in */
+    static const char *const ext[] = {".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json"};
+    const char *hint = "";
+    size_t pl = strlen(path);
+    for (size_t k = 0; k < sizeof ext / sizeof ext[0]; k++) {
+        size_t el = strlen(ext[k]);
+        if (pl >= el && !strncasecmp(path + pl - el, ext[k], el))
+            hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)";
+    }
+    return open_failure(rc, head, len, tail, what, hint);
 }
 
 void aura_file_close(AuraFile *f) {

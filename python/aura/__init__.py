@@ -31,13 +31,10 @@ import json
 import math as _math
 import os
 import re
-import stat as _stat
 import uuid as _uuid
-from ctypes import POINTER, byref, c_int32, c_int64, c_uint8, c_uint32, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_int64, c_uint8, c_uint32, c_void_p
 from dataclasses import dataclass
-from fractions import Fraction as _Fraction
-from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -45,8 +42,6 @@ from . import _types as T
 from ._core import (
     AURA_CTX_AUTO,
     AURA_CTX_DEPTH8,
-    AURA_CTX_DT6,
-    AURA_CTX_DT_FLIP4,
     AURA_CTX_NONE,
     AURA_DEFAULT_BLOCK,
     AURA_KEY_GROUP_PRICE,
@@ -57,27 +52,10 @@ from ._core import (
     AURA_KIND_STR,
     AURA_MAX_COLUMNS,
     AURA_REPLAY_GROUP_COLUMNS,
-    AURA_TEXT_UUID,
     AURA_OP_AUTO,
-    AURA_OP_CLAMP_HI,
-    AURA_OP_CLAMP_LO,
-    AURA_OP_DIFF,
-    AURA_OP_FLIP,
-    AURA_OP_GRID,
     AURA_OP_LADDER,
-    AURA_OP_RAW,
-    AURA_OP_SIGNED_STEP,
     AURA_OP_STATE,
     AURA_OP_STEP,
-    AURA_ORDER_AUTO,
-    AURA_ORDER_F16,
-    AURA_ORDER_F32,
-    AURA_ORDER_F64,
-    AURA_ORDER_INT64,
-    AURA_ORDER_UINT64,
-    AURA_OUT_BITMAP_NULLS,
-    AURA_OUT_BITMAP_VALS,
-    AURA_OUT_F64,
     AURA_PROFILE_DEFAULT,
     AURA_PROFILE_FAST,
     AURA_PROFILE_SMALL,
@@ -88,15 +66,30 @@ from ._core import (
     AURA_COL_UNSIGNED,
     AURA_TS_NONE,
     AURA_NO_COLUMN,
+    AURA_OUT_BOOL_BYTES,
+    AURA_OUT_DEC_F64,
+    AURA_OUT_NULL_BYTES,
+    AURA_OUT_TEXT_DICT,
+    AURA_OUT_TEXT_DICT_HELD,
+    AURA_OUT_TICKS,
+    AURA_V_DATE,
+    AURA_V_FLOAT,
+    AURA_V_INT,
+    AURA_V_TEXT,
+    AURA_V_TIME,
+    AURA_V_UINT,
+    AURA_VIEW_DEPTH,
+    AURA_VIEW_LEVELS,
+    AURA_VIEW_TABLE,
     AuraArrayInC,
-    AuraBlockBufC,
+    AuraFileInfoC,
+    AuraReadOptionsC,
+    AuraValueC,
     AuraColInC,
     AuraColumnSpecC,
     AuraMetaC,
     AuraRelationC,
     AuraWriteOptionsC,
-    AuraColOutC,
-    AuraMaskC,
     AuraSchemaC,
     load_lib,
 )
@@ -122,19 +115,6 @@ pa = T.pa
 pc = T.pc
 
 _PROFILES = {"fast": AURA_PROFILE_FAST, "default": AURA_PROFILE_DEFAULT, "small": AURA_PROFILE_SMALL}
-
-_OP_NAMES = {
-    0: "raw", 1: "step", 2: "grid", 3: "signed_step", 4: "flip", 5: "diff", 6: "diff_prev",
-    7: "clamp_hi", 8: "clamp_lo", 9: "product", 10: "ladder", 11: "state", 12: "key_step", 13: "key_state",
-    14: "delta_diff", 15: "float_expr", 16: "follow", 255: "auto",
-}
-_CTX_NAMES = {0: "none", 1: "zero2", 2: "dt6", 3: "dt_flip4", 4: "sign3", 5: "depth8", 6: "price_path5", 255: "auto"}
-_KIND_NAMES = {0: "int64", 1: "float64", 2: "bool", 3: "bytes16", 4: "str"}
-_KIND_DEFAULT_LOGICAL = {0: "int64", 1: "double", 2: "bool", 3: "fixed_size_binary[16]", 4: "string"}
-
-_TS_NAMES = ("ts", "time", "timestamp", "datetime", "date", "t")
-_TS_NAME_RE = re.compile(r"(^|_)(ts|time|timestamp|datetime)(_|$)|time$|timestamp$", re.IGNORECASE)
-
 
 class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
@@ -1325,74 +1305,8 @@ def _wide_value(v: np.ndarray, absent: np.ndarray | None, as_null: bool, as_arro
     if mask is not None and not mask.any():
         mask = None
     if as_arrow:
-        return pa.Array.from_buffers(pa.from_numpy_dtype(v.dtype), len(v), [_validity(mask), pa.py_buffer(v)])
+        return pa.Array.from_buffers(pa.from_numpy_dtype(v.dtype), len(v), [_bitmap(None if mask is None else mask.view(np.uint8)), pa.py_buffer(v)])
     return np.ma.MaskedArray(v, mask=mask) if mask is not None else v
-
-
-def _wide_direct_ok(f: _File, columns: Sequence[int]) -> bool:
-    """Can the core write the level columns of this wide book straight into one array per column?"""
-    if f.ngroups != 2 or not hasattr(f.lib, "aura_file_read_wide"):
-        return False
-    for i in columns:
-        sl = f.sc.columns[i]
-        if sl.axis != 1 or int(sl.phys_kind) not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or \
-                sl.column_flags & (AURA_COL_NULLABLE | AURA_COL_EXCEPTIONS):
-            return False
-    return True
-
-
-def _read_wide_direct(f: _File, want: Sequence[str], b0: int, b1: int, rows: int, p_mask: np.ndarray | None,
-                      as_float: bool, as_arrow: bool, threads: int, verify_crc: bool) -> dict[str, Any]:
-    """Level columns of a wide snapshot table, decoded by the core into one array per column."""
-    meta = f.book
-    assert meta is not None
-    lv = meta["bids"] + meta["asks"]
-    db, d = len(meta["bids"]), len(meta["bids"]) + len(meta["asks"])
-    col_of: dict[str, tuple[str, int]] = {}
-    for j, names in enumerate(lv):
-        col_of[names["px"]] = ("price", j)
-        col_of[names["qt"]] = ("qty", j)
-    as_null = meta.get("missing") == "null"
-    idx = {nm: i for i, nm in enumerate(f.names)}
-    outs = (POINTER(c_void_p) * AURA_MAX_COLUMNS)()
-    absents = (POINTER(POINTER(c_uint8)) * AURA_MAX_COLUMNS)()
-    f64 = (c_uint8 * AURA_MAX_COLUMNS)()
-    keep: list[Any] = []
-    got: dict[str, tuple[int, np.ndarray, np.ndarray | None]] = {}
-    columns = []
-    for key in ("price", "qty"):
-        names_here = [nm for nm in want if col_of[nm][0] == key]
-        if not names_here:
-            continue
-        i = idx[meta[key]]
-        is_f = _column_out_f64(f, i, as_float)
-        f64[i] = int(is_f)
-        vals = _empty((len(names_here), rows), np.float64 if is_f else np.int64)
-        ab = _empty((len(names_here), rows), np.uint8) if (as_null or not is_f) else None
-        ptrs = (c_void_p * d)()
-        aptrs = (POINTER(c_uint8) * d)()
-        for r, nm in enumerate(names_here):
-            j = col_of[nm][1]
-            ptrs[j] = vals[r].ctypes.data
-            if ab is not None:
-                aptrs[j] = ab[r].ctypes.data_as(POINTER(c_uint8))
-            got[nm] = (i, vals[r], ab[r] if ab is not None else None)
-        outs[i] = ctypes.cast(ptrs, POINTER(c_void_p))
-        absents[i] = ctypes.cast(aptrs, POINTER(POINTER(c_uint8)))
-        keep += [ptrs, aptrs]
-        columns.append(i)
-    cols = (c_int32 * 2)(db, d - db)
-    _check(f.lib.aura_file_read_wide(f.ptr, b0, b1, byref(AuraMaskC.of(columns)), cols, f64, outs, absents,
-                                     int(threads), int(verify_crc)), "read failed")
-    out: dict[str, Any] = {}
-    for nm in want:
-        i, v, absent = got[nm]
-        if p_mask is not None:
-            v = v[p_mask]
-            absent = absent[p_mask] if absent is not None else None
-        v = np.asarray(_finish_numpy(f, i, v, None, as_float))
-        out[nm] = _wide_value(v, absent, as_null, as_arrow)
-    return out
 
 
 def write_book(
@@ -1527,65 +1441,6 @@ def write_bytes(
 # Reading
 # ======================================================================================================
 
-_EPOCH = _dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc)
-_DATE_ONLY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_ISO_FRAC = re.compile(r"^(.*?[T ]\d{2}:\d{2}:\d{2})\.(\d+)(.*)$")
-
-
-def _to_epoch(val: Any, unit: str, ceil: bool = False) -> int:
-    """datetime / ISO string / numpy datetime64 / date -> integer count of `unit` since the Unix epoch.
-
-    A time between two ticks of `unit` gives the tick before it, or with `ceil` the tick after it (so that
-    a start bound never admits a row that is earlier than the bound)."""
-    per_s = T._UNIT_SECONDS[unit]
-    if isinstance(val, np.datetime64):
-        ns64 = int(val.astype("datetime64[ns]").astype(np.int64))
-        div = 10**9 // per_s
-        return -((-ns64) // div) if ceil else ns64 // div
-    extra_ns = 0
-    if isinstance(val, str):
-        s = val.strip()
-        if s.endswith(("Z", "z")):
-            s = s[:-1] + "+00:00"
-        m = _ISO_FRAC.match(s)
-        if m:
-            frac = (m.group(2) + "000000000")[:9]
-            extra_ns = int(frac)
-            s = m.group(1) + m.group(3)
-        try:
-            val = _dt.datetime.fromisoformat(s)
-        except ValueError:
-            raise ValueError(
-                f"cannot parse {val!r} as a time; use ISO 8601 such as '2026-01-07T14:30:00Z', "
-                "a datetime, or an integer in the column's own unit"
-            ) from None
-    elif isinstance(val, _dt.datetime):
-        extra_ns = getattr(val, "nanosecond", 0) + val.microsecond * 1000
-        val = val.replace(microsecond=0)
-    elif isinstance(val, _dt.date):
-        val = _dt.datetime(val.year, val.month, val.day)
-    else:
-        raise TypeError(f"unsupported time value {val!r}")
-    if val.tzinfo is None:
-        val = val.replace(tzinfo=_dt.timezone.utc)
-    delta = val - _EPOCH
-    secs = delta.days * 86400 + delta.seconds
-    ns = secs * 10**9 + delta.microseconds * 1000 + extra_ns
-    div = 10**9 // per_s
-    return -((-ns) // div) if ceil else ns // div
-
-
-def _guess_int_unit(sample: int) -> str:
-    a = abs(int(sample))
-    if a < 10**11:
-        return "s"
-    if a < 10**14:
-        return "ms"
-    if a < 10**17:
-        return "us"
-    return "ns"
-
-
 _TEXT_BASES = T._STRINGY | {"dictionary", "fixed_size_binary", "null"}
 
 
@@ -1597,14 +1452,13 @@ def _check_metadata(f: _File) -> None:
     def bad(key: str, why: str) -> None:
         raise AuraError(f"the file's {key} metadata is damaged: {why}")
 
-    kinds = {f.names[i]: (int(f.sc.columns[i].phys_kind), int(f.sc.columns[i].scale), int(f.sc.columns[i].axis))
-             for i in range(f.ncolumns)}
     if f.book is None:
         if T.META_BOOK in f.meta:
             bad(T.META_BOOK, "not valid JSON")
         return
     bk = f.book
     names = set(f.names)
+    axis = {f.names[i]: int(f.sc.columns[i].axis) for i in range(f.ncolumns)}
 
     def strlist(v: Any) -> bool:
         return isinstance(v, list) and all(isinstance(x, str) for x in v) and len(set(v)) == len(v)
@@ -1646,87 +1500,48 @@ def _check_metadata(f: _File) -> None:
             bad(T.META_BOOK, "the level columns are not described")
         levels = [d[k] for v in sides for d in v for k in ("px", "qt")]
         snap = bk.get("snapshot")
-        msg = [n for n in f.names if kinds[n][2] == 0 and n != snap]
+        msg = [n for n in f.names if axis[n] == 0 and n != snap]
         if len(set(levels)) != len(levels) or set(levels) & names or not isinstance(snap, str) \
                 or snap not in names or sorted(bk["order"]) != sorted(msg + levels) \
                 or bk.get("missing") not in (None, "nan", "null"):
             bad(T.META_BOOK, "the level columns do not match the stored columns")
 
 
-def _open_failure(rc: int, head: bytes, tail: bytes, what: str) -> str:
-    """Why the core refused to open a file that starts like an Aura file."""
-    if rc == -6:  # AURA_ERR_VERSION
-        v = head[4] if len(head) > 4 else None
-        if v is not None and v != AURA_VERSION:
-            hint = (" Files of an older format version cannot be read by this release: write the data again "
-                    "from its source (re-encode)." if v < AURA_VERSION else
-                    " It was written by a newer release of Aura: read it with that release or a later one.")
-            return f"cannot read {what}: it is Aura format version {v}, this release reads version {AURA_VERSION}.{hint}"
-        return (f"cannot read {what}: it uses a format feature this release does not know (prefix flags "
-                f"{head[5]:#04x}); it was written by a newer release of Aura, read it with that release or a later one")
-    if rc == -4:  # AURA_ERR_CORRUPT
-        if tail != b"AIX1":
-            return f"cannot read {what}: it is truncated or its end is damaged (no 'AIX1' trailer)"
-        return f"cannot read {what}: it is damaged (its header, block directory or dictionaries do not check out)"
-    if rc == -5:  # AURA_ERR_CRC
-        return f"cannot read {what}: checksum mismatch, the file is damaged"
-    return f"cannot read {what}: {_ERR_HINTS.get(rc) or rc}"
-
-
 _METADATA_OK: set[Any] = set()  # header metadata (and stored columns) that _check_metadata accepted
 
 
+def _read_error(rc: int, what: str = "") -> Exception:
+    """The exception for a failed read call, with the core's message."""
+    raw = load_lib().aura_last_error()
+    msg = (raw.decode("utf-8", errors="replace") if raw else "") or _ERR_HINTS.get(rc) or f"error {rc}"
+    msg = f"{what}: {msg}" if what else msg
+    cls = {-1: ValueError, -2: MemoryError, -11: KeyError}.get(rc, AuraError)
+    if rc == -3:
+        cls = FileNotFoundError if msg.startswith("no such file") else \
+            IsADirectoryError if "is a directory" in msg else OSError
+    return cls(msg)
+
+
 class _File:
-    """An open Aura file plus everything decoded from its header."""
+    """An open Aura file: the core's handle, its column descriptions and metadata."""
 
     def __init__(self, source: Any, verify_crc: bool) -> None:
         self.lib = load_lib()
         self.ptr = c_void_p()
         self._keep = None
-        self.threads = 1  # threads for work after the decode (text columns); read() sets its own
         if isinstance(source, (bytes, bytearray, memoryview)):
             buf = np.frombuffer(source, dtype=np.uint8)
-            if buf.size < 16 or bytes(buf[:4]) != b"AURA":
-                raise AuraError("the buffer is not an Aura file (it does not start with the magic bytes 'AURA')")
             self._keep = buf
-            self.nbytes = int(buf.size)
             rc = self.lib.aura_file_open_mem(byref(self.ptr), buf.ctypes.data_as(POINTER(c_uint8)), buf.size,
                                              int(verify_crc))
-            if rc != 0:
-                raise AuraError(_open_failure(rc, bytes(buf[:16]), bytes(buf[-4:]), "the buffer"))
         else:
             try:
-                path = os.fspath(source)
+                path = os.fsencode(source)
             except TypeError:
-                raise TypeError(
-                    f"aura.read expects a file path or bytes, got {type(source).__name__}"
-                ) from None
-            try:
-                st = os.stat(path)
-            except (OSError, ValueError):  # what os.path.exists reports as a missing file
-                raise FileNotFoundError(f"no such file: {path!r}") from None
-            if _stat.S_ISDIR(st.st_mode):
-                raise IsADirectoryError(f"{path!r} is a directory, not an Aura file")
-            size = st.st_size
-            self.nbytes = int(size)
-            # the core checks the magic bytes itself; they are read here only to explain a refusal
-            rc = self.lib.aura_file_open_path(byref(self.ptr), os.fsencode(path), int(verify_crc)) \
-                if size >= 16 else -4
-            if rc != 0:
-                with open(path, "rb") as fh:
-                    magic = fh.read(4)
-                if size < 16 or magic != b"AURA":
-                    hint = ""
-                    low = str(path).lower()
-                    if low.endswith((".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json")):
-                        hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)"
-                    raise AuraError(f"{path!r} is not an Aura file{hint}" if size
-                                    else f"{path!r} is empty, not an Aura file")
-                with open(path, "rb") as fh:
-                    head = fh.read(16)
-                    fh.seek(-4, os.SEEK_END)
-                    tail = fh.read(4)
-                raise AuraError(_open_failure(rc, head, tail, repr(path)))
+                raise TypeError(f"aura.read expects a file path or bytes, got {type(source).__name__}") from None
+            rc = self.lib.aura_file_open_path(byref(self.ptr), path, int(verify_crc))
+        if rc != 0:
+            raise _read_error(rc)
         self.sc = self.lib.aura_file_schema(self.ptr).contents
         self.ncolumns = int(self.sc.num_columns)
         self.names = [_column_name(self.sc.columns[i]) for i in range(self.ncolumns)]
@@ -1737,31 +1552,25 @@ class _File:
             vlen = c_uint32()
             vp = self.lib.aura_file_meta_val(self.ptr, m, byref(vlen))
             self.meta[k] = ctypes.string_at(vp, vlen.value) if vlen.value else b""
-        self._lg = [T.logical_of(self.sc.columns[i].logical) for i in range(self.ncolumns)]
+        self.ts_idx = int(self.sc.ts_column) if self.sc.ts_column >= 0 else None
         self.book: dict[str, Any] | None = None
-        if T.META_BOOK in self.meta:
+        mb = self.meta.get(T.META_BOOK)
+        if mb is not None:
             try:
-                self.book = json.loads(self.meta[T.META_BOOK].decode("utf-8"))
+                self.book = json.loads(mb.decode("utf-8"))
             except ValueError:
                 self.book = None
-        self.ts_idx = int(self.sc.ts_column) if self.sc.ts_column >= 0 else None
-        # the metadata check is a pure function of the metadata and the stored columns: a file whose
-        # header passed it once (the usual case of reading the same file, or files of one layout, again)
-        # is not checked again
-        columns = self.sc.columns
-        mb = self.meta.get(T.META_BOOK)
-        key = (mb, self.ngroups,
-               tuple((self.names[i], columns[i].phys_kind, columns[i].scale, columns[i].axis) for i in range(self.ncolumns)))
-        if key not in _METADATA_OK:
-            try:
-                _check_metadata(self)
-            except BaseException:
-                self.close()
-                raise
-            if len(mb or b"") <= 1 << 16:  # keep the remembered headers small
-                if len(_METADATA_OK) >= 256:
-                    _METADATA_OK.clear()
-                _METADATA_OK.add(key)
+            key = (mb, self.ngroups, tuple((self.names[i], self.sc.columns[i].axis) for i in range(self.ncolumns)))
+            if key not in _METADATA_OK:
+                try:
+                    _check_metadata(self)
+                except BaseException:
+                    self.close()
+                    raise
+                if len(mb) <= 1 << 16:  # keep the remembered headers small
+                    if len(_METADATA_OK) >= 256:
+                        _METADATA_OK.clear()
+                    _METADATA_OK.add(key)
 
     def close(self) -> None:
         if self.ptr:
@@ -1774,425 +1583,213 @@ class _File:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    # -- column descriptions ------------------------------------------------------------------------
+    def logical(self, i: int) -> tuple[str, str | None]:
+        return T.logical_of(self.sc.columns[i].logical)
 
-    def logical(self, i: int) -> str:
-        return self._lg[i][0]
+    def order(self) -> list[int]:
+        """Stored columns in the order they were written."""
+        out = (c_uint32 * max(self.ncolumns, 1))()
+        self.lib.aura_file_order(self.ptr, out)
+        return list(out[:self.ncolumns])
 
-    def outer(self, i: int) -> str | None:
-        """How Arrow held the column, when its plain type is not that (a view, a numeric dictionary, UUIDs)."""
-        return self._lg[i][1]
-
-    def bits(self, i: int) -> bool:
-        """A float16 / float32 column stored as its IEEE bit patterns in an integer lane."""
-        sl = self.sc.columns[i]
-        return int(sl.phys_kind) == AURA_KIND_INT64 and int(sl.logical.type) in (T.T_FLOAT16, T.T_FLOAT32)
-
-    def column_order(self) -> list[int]:
-        """Column indices in the order the columns were originally written."""
-        return sorted(range(self.ncolumns), key=lambda i: int(self.sc.columns[i].position))
-
-    # -- time filters -------------------------------------------------------------------------------
-
-    def ts_order(self) -> int:
-        """How the time column's stored int64 values compare (AURA_ORDER_*): its ticks as integers, a raw
-        double, float32 or float16 column by value, a uint64 column unsigned."""
-        order = self.__dict__.get("_ts_order")
-        if order is None:
-            assert self.ts_idx is not None
-            sl = self.sc.columns[self.ts_idx]
-            b = T.base_type(self.logical(self.ts_idx))
-            if sl.phys_kind == AURA_KIND_FLOAT64:
-                order = AURA_ORDER_F64 if sl.scale == 255 else AURA_ORDER_INT64
-            elif sl.column_flags & AURA_COL_F32:
-                order = AURA_ORDER_F32
-            elif b == "uint64":
-                order = AURA_ORDER_UINT64
-            elif b == "halffloat" and self.bits(self.ts_idx):
-                order = AURA_ORDER_F16
-            else:
-                order = AURA_ORDER_INT64
-            self._ts_order = order
-        return order
-
-    def ts_is_float(self) -> bool:
-        """Is the time column compared as floats (bounds are floats) rather than as integer ticks?"""
-        return self.ts_order() in (AURA_ORDER_F64, AURA_ORDER_F32, AURA_ORDER_F16) or \
-            self.sc.columns[self.ts_idx].phys_kind == AURA_KIND_FLOAT64  # type: ignore[index]
-
-    def ts_value(self, x: int) -> int | float:
-        """A stored int64 of the time column as a value of the column's own domain."""
-        order = self.ts_order()
-        if order == AURA_ORDER_F64:
-            return float(np.int64(x).view(np.float64))
-        if order == AURA_ORDER_F32:
-            return float(np.uint32(x & 0xFFFFFFFF).view(np.float32)) if 0 <= x < 2**32 else _math.nan
-        if order == AURA_ORDER_F16:
-            return float(np.uint16(x & 0xFFFF).view(np.float16)) if 0 <= x < 2**16 else _math.nan
-        if order == AURA_ORDER_UINT64:
-            return x & (2**64 - 1)
-        sl = self.sc.columns[self.ts_idx]  # type: ignore[index]
-        return x / 10 ** int(sl.scale) if sl.phys_kind == AURA_KIND_FLOAT64 else int(x)
-
-    def block_time_range(self, b: int) -> tuple[Any, Any] | None:
-        """Smallest and largest non-null, non-NaN time of block b in the column's own domain, or None."""
-        mn, mx = c_int64(), c_int64()
-        r = int(self.lib.aura_file_block_time_range(self.ptr, self.ts_order(), b, byref(mn), byref(mx)))
-        _check(min(r, 0), "read failed")
-        return (self.ts_value(int(mn.value)), self.ts_value(int(mx.value))) if r else None
-
-    def time_range(self) -> tuple[Any, Any] | None:
-        """Smallest and largest non-null time in the file, in the column's own domain (None without one)."""
-        lo = hi = None
-        for b in range(int(self.lib.aura_file_num_blocks(self.ptr))):
-            r = self.block_time_range(b)
-            if r is not None:
-                lo = r[0] if lo is None else min(lo, r[0])
-                hi = r[1] if hi is None else max(hi, r[1])
-        return None if lo is None else (lo, hi)
-
-    def ts_unit(self) -> str:
-        assert self.ts_idx is not None
-        lg = self.logical(self.ts_idx)
-        b = T.base_type(lg)
-        if b == "timestamp":
-            return T.time_unit(lg) or "ns"
-        if b == "date64":
-            return "ms"
-        if b == "date32":
-            return "D"
-        for blk in range(int(self.lib.aura_file_num_blocks(self.ptr))):
-            r = self.block_time_range(blk)
-            if r is not None and _math.isfinite(r[0]):
-                return _guess_int_unit(int(r[0]))
-        return "ms"
-
-    def bound(self, val: Any, what: str) -> int | float | None:
-        """A start=/end= value in the time column's own domain: stored ticks (an int) for an integer
-        column, a float for a float column. A time between two of them is rounded toward the range."""
-        if val is None:
-            return None
-        if self.ts_idx is None:
-            raise AuraError(
-                f"{what}= was given but this file has no time column to filter on "
-                "(write it with ts='<column>' to enable time-range reads)"
-            )
-        sl = self.sc.columns[self.ts_idx]
-        if isinstance(val, (bool, np.bool_)):
-            raise TypeError(f"{what}= must be a time, not a bool")
-        up = what == "start"
-        flt = self.ts_is_float()
-        if isinstance(val, (int, np.integer, float, np.floating)):
-            if isinstance(val, (float, np.floating)):
-                if not np.isfinite(val):
-                    raise ValueError(f"{what}={val!r} is not a time")
-                x = _Fraction(float(val)) * (1 if flt else 10 ** int(sl.scale))
-            else:
-                x = _Fraction(int(val))
-            return _double_toward(x, up) if flt else (_math.ceil(x) if up else _math.floor(x))
-        if isinstance(val, str) and _DATE_ONLY.match(val.strip()):
-            val = _dt.date.fromisoformat(val.strip())
-        if flt:  # a float time column counts its unit (guessed from its values) in fractions
-            ns = 10**9 // T._UNIT_SECONDS[self.ts_unit()]
-            if isinstance(val, _dt.date) and not isinstance(val, _dt.datetime) and what == "end":
-                nxt = _Fraction(_to_epoch(val + _dt.timedelta(days=1), "ns"), ns)
-                d = _double_toward(nxt, False)
-                return d if d < nxt else _math.nextafter(d, -_math.inf)
-            return _double_toward(_Fraction(_to_epoch(val, "ns", ceil=up), ns), up)
-        if isinstance(val, _dt.date) and not isinstance(val, _dt.datetime) and what == "end":
-            # a day as the end of a range means the whole day: up to the last tick before the next midnight
-            nxt = val + _dt.timedelta(days=1)
-            unit = self.ts_unit()
-            return (_to_epoch(nxt, "s") // 86400 if unit == "D" else _to_epoch(nxt, unit)) - 1
-        unit = self.ts_unit()
-        if unit == "D":
-            secs = _to_epoch(val, "s", ceil=what == "start")
-            return -((-secs) // 86400) if what == "start" else secs // 86400
-        return _to_epoch(val, unit, ceil=what == "start")
-
-    def stored_bound(self, x: int | float, up: bool) -> tuple[Any, Any]:
-        """(x, s) for a bound x of bound(): s is a stored int64 that bounds x on the safe side, for pruning
-        blocks. (None, None) when x bounds nothing (a start below every value the column can hold); s is
-        _EMPTY when no value can be in range."""
-        order = self.ts_order()
-        sl = self.sc.columns[self.ts_idx]  # type: ignore[index]
-        if not self.ts_is_float():
-            lo_d, hi_d = (0, 2**64 - 1) if order == AURA_ORDER_UINT64 else (-(2**63), 2**63 - 1)
-            if (x < lo_d) if up else (x > hi_d):
-                return None, None
-            if (x > hi_d) if up else (x < lo_d):
-                return x, _EMPTY
-            return x, x - 2**64 if x >= 2**63 else x
-        if order == AURA_ORDER_INT64:  # ticks of a decimal float column
-            if not _math.isfinite(x):
-                return (x, _EMPTY) if (x > 0) == up else (None, None)
-            t = _Fraction(x) * 10 ** int(sl.scale)
-            t = _math.floor(t) if up else _math.ceil(t)
-            return x, min(max(t, -(2**63)), 2**63 - 1)
-        if order == AURA_ORDER_F64:
-            return x, int(np.float64(x).view(np.int64))
-        dt, ut = (np.float32, np.uint32) if order == AURA_ORDER_F32 else (np.float16, np.uint16)
-        with np.errstate(over="ignore"):
-            y = dt(x)
-        if up and float(y) > x:
-            y = np.nextafter(y, dt(-np.inf))
-        elif not up and float(y) < x:
-            y = np.nextafter(y, dt(np.inf))
-        return x, int(np.array(y, dt).view(ut))
-
-    def select_time(self, start: Any, end: Any) -> tuple[Any, Any, int, int, int, int]:
-        """start=/end= in the time column's own domain and the blocks that may hold rows between them:
-        (t_lo, t_hi, b0, b1, parent_rows, child_rows). A bound that bounds nothing comes back as None."""
-        lo, hi = self.bound(start, "start"), self.bound(end, "end")
-        order, slo, shi = AURA_ORDER_AUTO, None, None
-        if lo is not None:
-            lo, slo = self.stored_bound(lo, True)
-        if hi is not None:
-            hi, shi = self.stored_bound(hi, False)
-        if slo is _EMPTY or shi is _EMPTY:
-            return lo, hi, 0, 0, 0, 0
-        if self.ts_idx is not None:
-            order = self.ts_order()
-        b0, b1, pr, cr = c_int64(), c_int64(), c_int64(), c_int64()
-        _check(self.lib.aura_file_select_blocks_by(
-            self.ptr, order, int(slo is not None), slo or 0, int(shi is not None), shi or 0,
-            byref(b0), byref(b1), byref(pr), byref(cr)))
-        return lo, hi, int(b0.value), int(b1.value), int(pr.value), int(cr.value)
-
-    # -- dictionary strings -------------------------------------------------------------------------
-
-    def str_dict(self, i: int) -> tuple[np.ndarray, np.ndarray]:
-        """(offsets int64[count + 1], bytes uint8) copies of column i's dictionary, read-only, made once per
-        open file (a scan asks for them on every block)."""
-        cache = self.__dict__.setdefault("_str_dicts", {})
-        got = cache.get(i)
-        if got is None:
-            got = cache[i] = self._str_dict(i)
-            for a in got:
-                a.flags.writeable = False
-        return got
-
-    def arrow_dict(self, i: int, binary: bool) -> Any:
-        """Column i's Arrow dictionary array, built once per open file."""
-        cache = self.__dict__.setdefault("_arrow_dicts", {})
-        arr = cache.get((i, binary))
-        if arr is None:
-            offs, data = self.str_dict(i)
-            arr = cache[(i, binary)] = _dict_arrow(offs, data, binary)
-        return arr
-
-    def dict_objects(self, i: int, binary: bool) -> np.ndarray:
-        """Column i's strings (bytes when binary) as an object array, then None for null rows; made once
-        per open file."""
-        cache = self.__dict__.setdefault("_dict_objects", {})
-        vals = cache.get((i, binary))
-        if vals is None:
-            offs, data = self.str_dict(i)
-            n_dict = len(offs) - 1
-            vals = np.empty(n_dict + 1, dtype=object)
-            if pa is not None and n_dict:
-                vals[:n_dict] = self.arrow_dict(i, binary).to_numpy(zero_copy_only=False)
-            else:
-                raw = data.tobytes()
-                for k in range(n_dict):
-                    piece = raw[int(offs[k]):int(offs[k + 1])]
-                    vals[k] = piece if binary else piece.decode("utf-8", errors="replace")
-            vals[n_dict] = None
-            vals.flags.writeable = False
-            cache[(i, binary)] = vals
-        return vals
-
-    def _str_dict(self, i: int) -> tuple[np.ndarray, np.ndarray]:
-        cnt = c_int64()
-        offs = POINTER(c_int64)()
-        data = POINTER(c_uint8)()
-        _check(self.lib.aura_file_str_dict(self.ptr, i, byref(cnt), byref(offs), byref(data)),
-               f"column {self.names[i]!r}: cannot read strings")
-        n = int(cnt.value)
-        if n == 0:
-            return np.zeros(1, np.int64), np.zeros(0, np.uint8)
-        o = np.ctypeslib.as_array(offs, shape=(n + 1,)).copy()
-        total = int(o[-1])
-        d = np.ctypeslib.as_array(data, shape=(total,)).copy() if total else np.zeros(0, np.uint8)
-        return o, d
+    def natural(self) -> list[str]:
+        """The names a read returns by default, in order."""
+        if self.book is not None and self.ngroups == 2:
+            if self.book.get("layout") == "wide":
+                return list(self.book["order"])
+            if self.book.get("layout") == "flat":
+                return [n for n in self.book["order"] if n == self.book["side"] or n in self.names]
+        return [self.names[i] for i in self.order()]
 
 
-def _column_out_f64(f: _File, i: int, as_float: bool) -> bool:
-    """Should the core emit column i as float64 (True) or int64 (False)?"""
-    sl = f.sc.columns[i]
-    if sl.phys_kind == AURA_KIND_FLOAT64:
-        return True if sl.scale == 255 or sl.column_flags & AURA_COL_EXCEPTIONS else as_float
-    if sl.phys_kind == AURA_KIND_INT64:
-        if not as_float or f.bits(i):
-            return False
-        return T.base_type(f.logical(i)) in ("double", "float", "halffloat")
-    return False
+# ------------------------------------------------------------------------------------------------------
+# Results of the core: arrays that wrap its buffers
+# ------------------------------------------------------------------------------------------------------
+
+class _Result:
+    """Owner of a core result (aura_read, or one block of aura_scan): arrays handed out are views of its buffers."""
+
+    def __init__(self, lib: Any, ptr: c_void_p, flags: int, owned: bool = True) -> None:
+        self.lib, self.ptr, self.flags, self.owned = lib, ptr, flags, owned
+        self.rows = int(lib.aura_result_rows(ptr))
+        self.cols = [lib.aura_result_column(ptr, k).contents for k in range(lib.aura_result_ncolumns(ptr))]
+
+    def __del__(self) -> None:
+        if self.owned and self.ptr:
+            self.lib.aura_result_free(self.ptr)
+
+    def view(self, addr: int | None, n: int, dt: Any) -> np.ndarray:
+        """n items of dtype dt at addr, kept alive by this result (a copy for a scan's block result)."""
+        dt = np.dtype(dt)
+        if not n or not addr:
+            return np.zeros(n, dt)
+        buf = (ctypes.c_uint8 * (n * dt.itemsize)).from_address(addr)
+        if not self.owned:  # a scan's result lives until the next block: copy
+            return np.frombuffer(bytes(buf), dtype=dt).copy()
+        buf._owner = self  # type: ignore[attr-defined]
+        return np.frombuffer(buf, dtype=dt)
+
+    def buffer(self, addr: int | None, nbytes: int) -> Any:
+        if not addr or not nbytes:
+            return pa.py_buffer(b"")
+        if not self.owned:
+            return pa.py_buffer(ctypes.string_at(addr, nbytes))
+        return pa.foreign_buffer(addr, nbytes, base=self)
+
+    def counts(self, g: int) -> np.ndarray:
+        return self.view(self.lib.aura_result_level_counts(self.ptr, g), self.rows, np.int64)
+
+    def groups(self) -> np.ndarray:
+        return self.view(self.lib.aura_result_groups(self.ptr), self.rows, np.uint8)
 
 
-def _validity(nb: np.ndarray | None) -> Any:
-    """Null mask (1 = null) -> Arrow validity bitmap buffer, or None when there are no nulls."""
-    if nb is None or not nb.any():
-        return None
-    return pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
+_NP_TYPE = {T.T_BOOL: np.bool_, T.T_INT8: np.int8, T.T_INT16: np.int16, T.T_INT32: np.int32, T.T_INT64: np.int64,
+            T.T_UINT8: np.uint8, T.T_UINT16: np.uint16, T.T_UINT32: np.uint32, T.T_UINT64: np.uint64,
+            T.T_FLOAT16: np.float16, T.T_FLOAT32: np.float32, T.T_FLOAT64: np.float64, T.T_DATE32: np.int32,
+            T.T_TIME32: np.int32}
 
 
-def _text_buffers(call: Callable[[Any, Any, Any], int], n: int, total: int, valid: Any, binary: bool) -> Any:
-    """Arrow string (or binary) array of n rows whose bytes the core writes: call(offs32, offs64, out)."""
-    if total < 0:
-        raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
-    data = _empty(max(total, 1), np.uint8)
-    if total < 2**31 - 1:
-        offs = _empty(n + 1, np.int32)
-        rc = call(offs.ctypes.data, None, data.ctypes.data)
-        t = pa.binary() if binary else pa.string()
-    else:
-        offs = _empty(n + 1, np.int64)
-        rc = call(None, offs.ctypes.data, data.ctypes.data)
-        t = pa.large_binary() if binary else pa.large_string()
-    if rc != total:
-        raise AuraError("the file is damaged: a text column refers to a string outside its dictionary")
-    return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(offs), pa.py_buffer(data[:total])])
+def _values(r: _Result, o: Any) -> np.ndarray:
+    """The values of a fixed-width output column as NumPy (in the type's own width)."""
+    t, vt, n = int(o.type.type), int(o.values_type), int(o.length)
+    if t == T.T_DECIMAL and vt == t:
+        w = int(o.type.dec_width)
+        a = r.view(o.values, n * (w // 4 if w == 4 else w // 8), np.int32 if w == 4 else np.int64)
+        return a if w <= 8 else a.reshape(n, w // 8)
+    if t in (T.T_UUID, T.T_FIXED_BINARY):
+        return r.view(o.values, n * int(o.type.fixed_width or 16), np.uint8).reshape(n, -1)
+    return r.view(o.values, n * max(int(o.list_size), 1), _NP_TYPE.get(vt, np.int64))
 
 
-def _file_text(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, valid: Any, binary: bool) -> Any:
-    """Column i's text as a plain Arrow string (or binary) array, written by the core from the decoded rows: ids
-    of a dictionary column, or the numbers and exception words of a column stored with a text form."""
-    vals, exc = _text_parts(f, i, arr)
-    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
-    np_ = nl.ctypes.data if nl is not None else None
-    ep = exc.ctypes.data if exc is not None else None
-
-    def call(o32: Any, o64: Any, out: Any) -> int:
-        return f.lib.aura_file_text(f.ptr, i, vals.ctypes.data, ep, np_, len(vals), o32, o64, out, int(f.threads))
-    return _text_buffers(call, len(vals), int(call(None, None, None)), valid, binary)
-
-
-def _text_parts(f: _File, i: int, arr: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
-    """The values and exception words of a decoded text column (STR: int32 ids, no words)."""
-    form = int(f.sc.columns[i].text_form)
-    if not form:
-        return np.ascontiguousarray(arr, dtype=np.int32), None
-    if form == AURA_TEXT_UUID:  # (n, 3) int64: 16 bytes, then the word
-        return np.ascontiguousarray(arr[:, :2]), np.ascontiguousarray(arr[:, 2])
-    return np.ascontiguousarray(arr[:, 0]), np.ascontiguousarray(arr[:, 1])
-
-
-def _dict_arrow(offs: np.ndarray, data: np.ndarray, binary: bool) -> Any:
-    n = len(offs) - 1
-    if int(offs[-1]) < 2**31 - 1:
-        t = pa.binary() if binary else pa.string()
-        return pa.Array.from_buffers(t, n, [None, pa.py_buffer(offs.astype(np.int32)), pa.py_buffer(data)])
-    t = pa.large_binary() if binary else pa.large_string()
-    return pa.Array.from_buffers(t, n, [None, pa.py_buffer(offs), pa.py_buffer(data)])
-
-
-def _finish_numpy(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, as_float: bool) -> Any:
-    """Raw decoded buffer of column i -> NumPy array in the column's original dtype."""
-    sl = f.sc.columns[i]
-    lg = f.logical(i)
-    b = T.base_type(lg)
-    has_null = nb is not None and bool(nb.any())
-    kind = int(sl.phys_kind)
-
-    if int(sl.text_form):  # text stored as numbers: the core writes the text back
-        return _text_objects(f, i, arr, nb, "binary" in T.dict_value_type(lg) or b == "fixed_size_binary")
-    if b == "decimal" and as_float and pa is not None and arr.dtype == np.int64:
-        # NumPy has no decimal type: exact decimal.Decimal objects (None for nulls); as_float=False gives ticks
-        return _finish_arrow(f, i, arr, nb).to_numpy(zero_copy_only=False)
-    if arr.ndim == 2 and kind == AURA_KIND_INT64:
-        # ticks of a column with values beyond int64: plain int64 when they all fit, else exact Python ints
-        lo, hi = arr[:, 0], arr[:, 1]
-        if (hi == (lo >> 63)).all():
-            arr = np.ascontiguousarray(lo)
+def _text_objects(r: _Result, o: Any, binary: bool) -> np.ndarray:
+    """A text column as a NumPy object array (str, or bytes when binary), None for nulls."""
+    n, nulls = int(o.length), _null_bytes(r, o)
+    if o.dict_offsets:  # ids + the dictionary: one object per entry
+        nd = int(o.dict_len)
+        words = _arrow_text(r, o.dict_offsets, o.dict_offsets_width, o.dict_bytes, nd, None, binary) \
+            if pa is not None else None
+        objs = np.empty(nd + 1, dtype=object)
+        if words is not None:
+            objs[:nd] = words.to_numpy(zero_copy_only=False)
         else:
-            arr = np.array([(int(h) << 64) | (int(l) & 0xFFFFFFFFFFFFFFFF) for l, h in zip(lo, hi)], dtype=object)
-            return np.ma.MaskedArray(arr, nb != 0) if has_null else arr
-    if kind == AURA_KIND_STR:
-        binary = "binary" in T.dict_value_type(lg)
-        vals = f.dict_objects(i, binary)
-        n_dict = len(vals) - 1
-        if n_dict == 0:
-            return vals[np.zeros(len(arr), dtype=np.intp)]
-        # the int32 ids index the strings as they are (widening them first cost a copy and its fresh pages)
-        ids = arr if arr.dtype == np.int32 else arr.astype(np.int64)
-        if has_null:
-            ids = np.where(nb != 0, ids.dtype.type(n_dict), ids)
-        return vals[ids]
-    if kind == AURA_KIND_BYTES16:
-        out: Any = arr
-    elif kind == AURA_KIND_BOOL:
-        if b == "null":
-            return np.ma.masked_all(len(arr), dtype=np.bool_)
-        out = arr
-    elif arr.dtype == np.int64 and sl.scale > 0 and not _column_out_f64(f, i, as_float):
-        out = arr  # raw ticks requested (as_float=False), or an integer column declared with decimals
-        if b in T._INT_TYPES and b != "int64":
-            out = arr.astype(b) if b != "uint64" else arr.view(np.uint64)
-    elif b in T._INT_TYPES:
-        out = arr if b == "int64" else (arr.view(np.uint64) if b == "uint64" else arr.astype(b))
-    elif f.bits(i):
-        out = arr.astype(np.uint16).view(np.float16) if b == "halffloat" else arr.astype(np.uint32).view(np.float32)
-    elif b in ("halffloat", "float") and arr.dtype == np.float64:
-        out = arr.astype(np.float16 if b == "halffloat" else np.float32)  # exact: checked when written
-    elif b in ("double", "decimal", "halffloat", "float"):
-        out = arr
-    elif b in ("timestamp", "duration", "date32", "date64"):
-        dt = T.numpy_dtype(lg)
-        out = arr.view(dt) if arr.dtype == np.int64 else arr
-        if has_null:
-            out = out.copy()
-            out[nb != 0] = np.array("NaT", dtype=dt)
-            return out
-    else:
-        out = arr
-    if has_null:
-        mask = nb != 0
-        if out.ndim == 2:
-            mask = np.repeat(mask[:, None], out.shape[1], axis=1)
-        return np.ma.masked_array(out, mask=mask)
-    return out
-
-
-def _text_objects(f: _File, i: int, arr: np.ndarray, nb: np.ndarray | None, binary: bool) -> np.ndarray:
-    """A text-form column as a NumPy object array of str (bytes when binary), None for nulls."""
+            offs = r.view(o.dict_offsets, nd + 1, np.int32 if o.dict_offsets_width == 4 else np.int64)
+            raw = r.view(o.dict_bytes, int(offs[-1]), np.uint8).tobytes()
+            for k in range(nd):
+                piece = raw[int(offs[k]):int(offs[k + 1])]
+                objs[k] = piece if binary else piece.decode("utf-8", errors="replace")
+        ids = r.view(o.values, n, np.int32)
+        if nulls is not None:
+            ids = np.where(nulls != 0, np.int32(nd), ids)
+        return objs[ids]
     if pa is not None:
-        out = _file_text(f, i, arr, nb, _validity(nb), binary).to_numpy(zero_copy_only=False)
-        return out
-    vals, exc = _text_parts(f, i, arr)
-    n = len(vals)
-    offs = np.empty(n + 1, np.int64)
-    ep = exc.ctypes.data if exc is not None else None
-    nl = None if nb is None else np.ascontiguousarray(nb, dtype=np.uint8)
-    total = f.lib.aura_file_text(f.ptr, i, vals.ctypes.data, ep, nl.ctypes.data if nl is not None else None, n,
-                                 None, None, None, int(f.threads))
-    data = np.empty(max(int(total), 1), np.uint8)
-    if total < 0 or f.lib.aura_file_text(f.ptr, i, vals.ctypes.data, ep, nl.ctypes.data if nl is not None else None,
-                                         n, None, offs.ctypes.data, data.ctypes.data, int(f.threads)) != total:
-        raise AuraError(f"column {f.names[i]!r}: the file is damaged: a text column refers to a string outside its "
-                        "dictionary")
-    raw = data.tobytes()
+        return _arrow_text(r, o.offsets, o.offsets_width, o.values, n, _bitmap(nulls), binary) \
+            .to_numpy(zero_copy_only=False)
+    offs = r.view(o.offsets, n + 1, np.int32 if o.offsets_width == 4 else np.int64)
+    raw = r.view(o.values, int(offs[-1]), np.uint8).tobytes()
     res = np.empty(n, dtype=object)
     for k in range(n):
         piece = raw[int(offs[k]):int(offs[k + 1])]
-        res[k] = None if (nl is not None and nl[k]) else (piece if binary else piece.decode("utf-8"))
+        res[k] = None if nulls is not None and nulls[k] else (piece if binary else piece.decode("utf-8"))
     return res
 
 
-def _finish_arrow(
-    f: _File,
-    i: int,
-    arr: np.ndarray,
-    nb: np.ndarray | None,
-    *,
-    nrows: int | None = None,
-    arr_is_bitmap: bool = False,
-    nb_is_bitmap: bool = False,
-) -> Any:
-    """Raw decoded buffer of column i -> Arrow array of the type that was written."""
-    plain = _finish_arrow_plain(
-        f, i, arr, nb, nrows=nrows, arr_is_bitmap=arr_is_bitmap, nb_is_bitmap=nb_is_bitmap
-    )
-    return _cast_outer(plain, f.outer(i))
+def _null_bytes(r: _Result, o: Any) -> np.ndarray | None:
+    """1 per null row (None when there is none), from the bytes or the validity bitmap of the result"""
+    if not o.null_count:
+        return None
+    n = int(o.length)
+    if r.flags & AURA_OUT_NULL_BYTES:
+        return r.view(o.validity, n, np.uint8)
+    return (np.unpackbits(r.view(o.validity, (n + 7) // 8, np.uint8), bitorder="little")[:n] == 0).view(np.uint8)
+
+
+def _bitmap(nulls: np.ndarray | None) -> Any:
+    return None if nulls is None else pa.py_buffer(np.packbits(nulls == 0, bitorder="little"))
+
+
+def _arrow_text(r: _Result, offs: int, width: int, data: int, n: int, valid: Any, binary: bool) -> Any:
+    ow = np.int32 if width == 4 else np.int64
+    o_buf = r.buffer(offs, (n + 1) * np.dtype(ow).itemsize)
+    total = int(np.frombuffer(o_buf, ow)[-1]) if n else 0
+    t = (pa.binary() if binary else pa.string()) if width == 4 else (pa.large_binary() if binary else pa.large_string())
+    return pa.Array.from_buffers(t, n, [valid, o_buf, r.buffer(data, total)])
+
+
+def _to_numpy(r: _Result, o: Any, lg: str) -> Any:
+    """One output column as NumPy: the dtype of its type, a masked array when it holds nulls (NaT for times,
+    None in object arrays)."""
+    t, n = int(o.type.type), int(o.length)
+    b = T.base_type(lg)
+    if t == T.T_NULL:
+        return np.ma.masked_all(n, dtype=np.bool_)
+    if t in (T.T_STRING, T.T_BINARY) or (t == T.T_FIXED_BINARY and (o.offsets or o.dict_offsets)):
+        return _text_objects(r, o, t != T.T_STRING or "binary" in T.dict_value_type(lg))
+    nulls = _null_bytes(r, o)
+    if t == T.T_FIXED_BINARY and int(o.type.fixed_width) != 16:
+        rows = _values(r, o)
+        out: Any = np.array([None if nulls is not None and nulls[k] else bytes(rows[k]) for k in range(n)], dtype=object)
+        return out
+    out = _values(r, o)
+    if t == T.T_DECIMAL and o.values_type == t and out.ndim == 2:  # ticks of 128 / 256 bits
+        lo, hi = out[:, 0], out[:, 1]
+        if (hi == (lo >> 63)).all() and (out.shape[1] == 2 or (out[:, 2:] == (hi >> 63)[:, None]).all()):
+            out = np.ascontiguousarray(lo)
+        else:
+            out = np.array([(int(h) << 64) | (int(x) & 0xFFFFFFFFFFFFFFFF) for x, h in zip(lo, hi)], dtype=object)
+    elif t in (T.T_TIMESTAMP, T.T_DURATION, T.T_DATE32, T.T_DATE64):
+        dt = T.numpy_dtype(lg)
+        out = out.view(dt) if out.dtype.itemsize == 8 else out.astype(dt)
+        if nulls is not None:
+            out = out.copy()
+            out[nulls != 0] = np.array("NaT", dtype=dt)
+            return out
+    elif t in (T.T_TIME32,):
+        out = out.astype(np.int64)
+    elif o.list_size:
+        out = out.reshape(n, int(o.list_size))
+    if b == "bool":
+        out = out.view(np.bool_)
+    if nulls is not None:
+        mask = nulls != 0
+        return np.ma.masked_array(out, mask=np.repeat(mask[:, None], out.shape[1], axis=1) if out.ndim == 2 else mask)
+    return out
+
+
+def _to_arrow(r: _Result, o: Any, lg: str, outer: str | None) -> Any:
+    """One output column as a pyarrow Array of the type that was written (its buffers are the result's)."""
+    t, vt, n = int(o.type.type), int(o.values_type), int(o.length)
+    if t == T.T_NULL:
+        return pa.nulls(n)
+    valid = r.buffer(o.validity, (n + 7) // 8) if o.null_count else None
+    target = T.arrow_type(lg)
+    if t in (T.T_STRING, T.T_BINARY) or (t == T.T_FIXED_BINARY and (o.offsets or o.dict_offsets)):
+        binary = t != T.T_STRING
+        if o.dict_offsets:
+            words = _arrow_text(r, o.dict_offsets, o.dict_offsets_width, o.dict_bytes, int(o.dict_len), None, binary)
+            idx = pa.Array.from_buffers(pa.int32(), n, [valid, r.buffer(o.values, 4 * n)])
+            out = pa.DictionaryArray.from_arrays(idx, words.cast(target.value_type)
+                                                 if pa.types.is_dictionary(target) else words)
+        else:
+            out = _arrow_text(r, o.offsets, o.offsets_width, o.values, n, valid, binary)
+    elif t == T.T_BOOL:
+        out = pa.Array.from_buffers(pa.bool_(), n, [valid, r.buffer(o.values, (n + 7) // 8)])
+    else:
+        width = {T.T_DECIMAL: int(o.type.dec_width), T.T_FIXED_BINARY: int(o.type.fixed_width), T.T_UUID: 16}.get(
+            t, np.dtype(_NP_TYPE.get(vt, np.int64)).itemsize)
+        if vt != t:  # ticks or doubles of a decimal-stored column
+            target = pa.int64() if vt == T.T_INT64 else pa.float64()
+            width = 8
+        if t == T.T_DECIMAL and vt == t and target.bit_width != 8 * width:  # a pyarrow without decimal32/64
+            wide = _values(r, o).astype(np.int64)
+            words = np.empty((n, 2), np.int64)
+            words[:, 0], words[:, 1] = wide, wide >> 63
+            out = pa.Array.from_buffers(pa.decimal128(target.precision, target.scale), n,
+                                        [valid, pa.py_buffer(words)])
+            return out.cast(target) if out.type != target else out
+        out = pa.Array.from_buffers(target, n, [valid, r.buffer(o.values, width * n)])
+    if out.type != target:
+        out = out.cast(target)
+    return _cast_outer(out, outer)
 
 
 def _cast_outer(out: Any, outer: Any) -> Any:
@@ -2209,102 +1806,312 @@ def _cast_outer(out: Any, outer: Any) -> Any:
     return out
 
 
-def _finish_arrow_plain(
-    f: _File,
-    i: int,
-    arr: np.ndarray,
-    nb: np.ndarray | None,
-    *,
-    nrows: int | None = None,
-    arr_is_bitmap: bool = False,
-    nb_is_bitmap: bool = False,
-) -> Any:
-    """Raw decoded buffer of column i -> pyarrow Array of the column's original type."""
-    sl = f.sc.columns[i]
-    lg = f.logical(i)
-    b = T.base_type(lg)
-    kind = int(sl.phys_kind)
-    n = len(arr) if nrows is None else nrows
-    if nb_is_bitmap:
-        valid = None if (nb is None or len(nb) == 0 or bool(np.all(nb == 0xFF))) else pa.py_buffer(nb)
-        mask = None
-    else:
-        valid = _validity(nb)
-        mask = (nb != 0) if valid is not None else None
+def _wrap(f: _File, r: _Result, as_arrow: bool) -> dict[str, Any]:
+    """Every output column of a result, by name."""
+    out = {}
+    for o in r.cols:
+        name = o.name.decode("utf-8", errors="replace")
+        if o.column == AURA_NO_COLUMN:  # the depth view's lists
+            out[name] = _to_numpy(r, o, "double" if o.values_type == T.T_FLOAT64 else "int64")
+            continue
+        lg, outer = f.logical(int(o.column))
+        out[name] = _to_arrow(r, o, lg, outer) if as_arrow else _to_numpy(r, o, lg)
+    return out
 
-    def prim(a: np.ndarray, t: Any) -> Any:
-        return pa.Array.from_buffers(t, len(a), [valid, pa.py_buffer(np.ascontiguousarray(a))])
 
-    if b == "null":
-        return pa.nulls(n)
-    if int(sl.text_form):  # text stored as numbers: the core writes the text back
-        binary = "binary" in T.dict_value_type(lg) or b == "fixed_size_binary"
-        out = _file_text(f, i, arr, nb if valid is not None else None, valid, binary)
-        target = T.arrow_type(lg)
-        return out.cast(target) if out.type != target else out
-    if kind == AURA_KIND_STR:
-        offs, data = f.str_dict(i)
-        vt = T.dict_value_type(lg)
-        binary = "binary" in vt
-        ids = arr if len(offs) > 1 else np.zeros(n, dtype=np.int32)
-        if len(offs) == 1:
-            return pa.nulls(n).cast(T.arrow_type(lg) if b != "dictionary" else pa.string()) \
-                if b != "dictionary" else pa.nulls(n).cast(T.arrow_type(vt)).dictionary_encode().cast(T.arrow_type(lg))
-        if b == "dictionary":
-            idx = pa.Array.from_buffers(pa.int32(), n, [valid, pa.py_buffer(np.ascontiguousarray(ids))])
-            target = T.arrow_type(lg)
-            da = pa.DictionaryArray.from_arrays(idx, f.arrow_dict(i, binary).cast(target.value_type))
-            return da.cast(target) if da.type != target else da
-        out = _file_text(f, i, ids, nb if valid is not None else None, valid, binary)
-        target = T.arrow_type(lg)
-        return out.cast(target) if out.type != target else out
-    if kind == AURA_KIND_BYTES16:
-        return pa.Array.from_buffers(pa.binary(16), n, [valid, pa.py_buffer(np.ascontiguousarray(arr))])
-    if kind == AURA_KIND_BOOL:
-        if arr_is_bitmap:
-            return pa.Array.from_buffers(pa.bool_(), n, [valid, pa.py_buffer(arr)])
-        if nb_is_bitmap:
-            return pa.Array.from_buffers(
-                pa.bool_(), n, [valid, pa.py_buffer(np.packbits(arr.view(np.bool_), bitorder="little"))]
-            )
-        return pa.array(arr.view(np.bool_), mask=mask)
-    if b == "decimal":
-        bits, prec, dscale = T.decimal_params(lg)
-        words = max(bits, 128) // 64
-        wide = np.empty((n, words), dtype=np.int64)
-        if arr.ndim == 2:  # low and high words of a column with values beyond int64
-            wide[:, 0], wide[:, 1] = arr[:, 0], arr[:, 1]
-            wide[:, 2:] = (arr[:, 1] >> 63)[:, None]
+# ------------------------------------------------------------------------------------------------------
+# Arguments to the core
+# ------------------------------------------------------------------------------------------------------
+
+def _time_value(val: Any, what: str, keep: list[Any]) -> Any:
+    """A start=/end= value (or a where= value of a time column) as the core's AuraValue."""
+    v = AuraValueC()
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        raise TypeError(f"{what} must be a time, not a bool")
+    if isinstance(val, (int, np.integer)):
+        iv = int(val)
+        if iv >= 2**63:
+            v.kind, v.u = AURA_V_UINT, min(iv, 2**64 - 1) if iv < 2**64 else 2**64 - 1
+            if iv >= 2**64:  # beyond every value: as a float, which the core rounds toward the range
+                v.kind, v.f = AURA_V_FLOAT, float(iv)
+        elif iv < -(2**63):
+            v.kind, v.f = AURA_V_FLOAT, float(iv)
         else:
-            wide[:, 0] = arr
-            wide[:, 1:] = (arr >> 63)[:, None]
-        if bits < 128:
-            return pa.Array.from_buffers(pa.decimal128(prec, dscale), n, [valid, pa.py_buffer(wide)]).cast(T.arrow_type(lg))
-        return pa.Array.from_buffers(T.arrow_type(lg), n, [valid, pa.py_buffer(wide)])
-    if b in T._INT_TYPES:
-        if arr.dtype != np.int64:  # an integer column that was declared with decimals, read as floats
-            return prim(arr, pa.float64())
-        return prim(arr if b == "int64" else (arr.view(np.uint64) if b == "uint64" else arr.astype(b)), T.arrow_type(lg))
-    if f.bits(i):
-        if b == "halffloat":
-            return prim(arr.astype(np.uint16).view(np.float16), pa.float16())
-        return prim(arr.astype(np.uint32).view(np.float32), pa.float32())
-    if b in ("halffloat", "float") and arr.dtype == np.float64:
-        if b == "halffloat":
-            return prim(arr.astype(np.float16), pa.float16())
-        return prim(arr.astype(np.float32), pa.float32())
-    if b in ("double", "halffloat", "float"):
-        return prim(arr, pa.float64()) if arr.dtype == np.float64 else prim(arr, pa.int64())
-    if b in ("timestamp", "duration", "date64", "time64"):
-        return prim(arr, pa.int64()).view(T.arrow_type(lg))
-    if b in ("date32", "time32"):
-        return prim(arr.astype(np.int32), pa.int32()).view(T.arrow_type(lg))
-    if nb_is_bitmap and valid is not None and nb is not None:
-        mask = np.unpackbits(~nb, bitorder="little")[:n].astype(np.bool_)
-    return pa.array(arr, mask=mask)
+            v.kind, v.i = AURA_V_INT, iv
+    elif isinstance(val, (float, np.floating)):
+        v.kind, v.f = AURA_V_FLOAT, float(val)
+    elif isinstance(val, str):
+        raw = val.encode("utf-8")
+        keep.append(raw)
+        v.kind, v.text, v.len = AURA_V_TEXT, raw, len(raw)
+    elif isinstance(val, np.datetime64):
+        ns = int(val.astype("datetime64[ns]").astype(np.int64))
+        v.kind, v.i, v.nanos = AURA_V_TIME, ns // 10**9, ns % 10**9
+    elif isinstance(val, _dt.datetime):
+        if val.tzinfo is not None:
+            off = val.utcoffset() or _dt.timedelta(0)
+            val = val.replace(tzinfo=None) - off
+        days = (val.date() - _dt.date(1970, 1, 1)).days
+        v.kind = AURA_V_TIME
+        v.i = days * 86400 + val.hour * 3600 + val.minute * 60 + val.second
+        v.nanos = val.microsecond * 1000 + int(getattr(val, "nanosecond", 0))
+    elif isinstance(val, _dt.date):
+        v.kind, v.i = AURA_V_DATE, (val - _dt.date(1970, 1, 1)).days
+    else:
+        raise TypeError(f"unsupported time value {val!r}")
+    return v
 
 
-def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool, f: _File | None = None) -> Any:
+def _check_threads(threads: Any) -> int:
+    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 0:
+        raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
+    return int(threads)
+
+
+def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags: int, threads: int,
+             verify_crc: bool, keep: list[Any], depth: int = 0, rows: np.ndarray | None = None) -> Any:
+    o = AuraReadOptionsC()
+    if names is not None:
+        arr = (c_char_p * max(len(names), 1))(*[n.encode("utf-8") for n in names])
+        keep.append(arr)
+        o.columns, o.ncolumns = arr, len(names)
+    for field, val in (("start", start), ("end", end)):
+        v = _time_value(val, f"{field}=", keep)
+        if v is not None:
+            keep.append(v)
+            setattr(o, field, ctypes.pointer(v))
+    if rows is not None:
+        rows = np.ascontiguousarray(rows, dtype=np.uint8)
+        keep.append(rows)
+        o.keep, o.nkeep = rows.ctypes.data, len(rows)
+    o.view, o.depth, o.out_flags, o.nthreads, o.verify_crc = view, depth, flags, threads, int(verify_crc)
+    return o
+
+
+def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, view: int = 0, flags: int = 0,
+               threads: int = 0, verify_crc: bool = True, depth: int = 0, rows: np.ndarray | None = None) -> _Result:
+    keep: list[Any] = []
+    o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, rows)
+    ptr = c_void_p()
+    rc = f.lib.aura_read(f.ptr, byref(o), byref(ptr))
+    if rc != 0:
+        raise _read_error(rc)
+    return _Result(f.lib, ptr, flags)
+
+
+def _flags(as_arrow: bool, as_float: bool) -> int:
+    if as_arrow:
+        return AURA_OUT_TEXT_DICT_HELD | (0 if as_float else AURA_OUT_TICKS)
+    return AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT | \
+        (AURA_OUT_DEC_F64 if as_float else AURA_OUT_TICKS)
+
+
+# ------------------------------------------------------------------------------------------------------
+# where=: equality and membership on the values a read returns (moves into the core with step P-C)
+# ------------------------------------------------------------------------------------------------------
+
+def _unpack_where_values(name: str, raw: Any) -> tuple[bool, list[Any]]:
+    if isinstance(raw, np.ndarray):
+        if raw.ndim == 0:
+            items = [raw.item()]
+        elif raw.ndim == 1:
+            items = raw.tolist()
+        else:
+            raise ValueError(f"where[{name!r}] array must be 1-dimensional")
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        items = [raw]
+    return any(x is None for x in items), [x for x in items if x is not None]
+
+
+def _where_column(f: _File, r: _Result, o: Any, raw: Any) -> np.ndarray:
+    """Rows of output column o (NumPy layouts: bytes for bools and nulls, ids + dictionary for text) whose value
+    is one of the values of where[name] (None: a null row)."""
+    i = int(o.column)
+    name = f.names[i]
+    lg = f.logical(i)[0]
+    t, n = int(o.type.type), int(o.length)
+    want_null, vals = _unpack_where_values(name, raw)
+    nulls = _null_bytes(r, o)
+    if t == T.T_NULL:
+        return np.full(n, want_null)
+    m = np.zeros(n, np.bool_)
+    text = t in (T.T_STRING, T.T_BINARY) or (t == T.T_FIXED_BINARY and int(o.type.fixed_width) != 16)
+    if text:
+        binary = t != T.T_STRING
+        enc = set()
+        for x in vals:
+            if binary:
+                if not isinstance(x, (bytes, bytearray, memoryview)):
+                    raise TypeError(f"where[{name!r}]: expected bytes for binary column, got {type(x).__name__}")
+                enc.add(bytes(x))
+            else:
+                if not isinstance(x, str):
+                    raise TypeError(f"where[{name!r}]: expected str for text column, got {type(x).__name__}")
+                enc.add(x.encode("utf-8"))
+        if enc and o.dict_offsets:
+            nd = int(o.dict_len)
+            offs = r.view(o.dict_offsets, nd + 1, np.int32 if o.dict_offsets_width == 4 else np.int64)
+            data = r.view(o.dict_bytes, int(offs[-1]) if nd else 0, np.uint8).tobytes()
+            lut = np.array([data[int(offs[k]):int(offs[k + 1])] in enc for k in range(nd)] + [False], np.bool_)
+            m = lut[r.view(o.values, n, np.int32)]
+        elif enc:
+            if t == T.T_FIXED_BINARY and not o.offsets:
+                rows = _values(r, o)
+                keys = np.frombuffer(b"".join(e for e in enc if len(e) == rows.shape[1]) or b"", f"V{rows.shape[1]}")
+                m = np.isin(np.ascontiguousarray(rows).view(f"V{rows.shape[1]}").ravel(), keys)
+            else:
+                objs = _text_objects(r, o, binary)
+                keys = enc if binary else {e.decode("utf-8") for e in enc}
+                m = np.fromiter((x in keys for x in objs), np.bool_, n)
+    elif t in (T.T_UUID, T.T_FIXED_BINARY):
+        b16 = []
+        for x in vals:
+            if isinstance(x, _uuid.UUID):
+                b16.append(x.bytes)
+            elif isinstance(x, (bytes, bytearray, memoryview)):
+                if len(bytes(x)) == 16:
+                    b16.append(bytes(x))
+            else:
+                raise TypeError(f"where[{name!r}]: expected 16-byte bytes or UUID, got {type(x).__name__}")
+        if b16:
+            keys = np.frombuffer(b"".join(sorted(set(b16))), "V16")
+            m = np.isin(np.ascontiguousarray(_values(r, o)).view("V16").ravel(), keys)
+    elif t == T.T_BOOL:
+        for x in vals:
+            if not isinstance(x, (bool, np.bool_)):
+                raise TypeError(f"where[{name!r}]: expected bool, got {type(x).__name__}")
+        v = r.view(o.values, n, np.uint8) != 0 if r.flags & AURA_OUT_BOOL_BYTES else \
+            np.unpackbits(r.view(o.values, (n + 7) // 8, np.uint8), bitorder="little")[:n].view(np.bool_)
+        for x in set(bool(x) for x in vals):
+            m |= v == x
+    elif t in (T.T_TIMESTAMP, T.T_DATE32, T.T_DATE64, T.T_TIME32, T.T_TIME64, T.T_DURATION):
+        targets = []
+        for x in vals:
+            if isinstance(x, (bool, np.bool_)):
+                raise TypeError(f"where[{name!r}]: expected a time or an int, got bool")
+            if isinstance(x, (int, np.integer)):
+                targets.append(int(x))
+                continue
+            got = _exact_time(f, i, x, name)
+            if got is not None:
+                targets.append(got)
+        targets = [x for x in targets if -(2**63) <= x < 2**63]
+        if targets:
+            m = np.isin(_values(r, o).astype(np.int64), np.array(sorted(set(targets)), np.int64))
+    elif t in (T.T_FLOAT16, T.T_FLOAT32, T.T_FLOAT64):
+        dt = _NP_TYPE[t]
+        v = _values(r, o)
+        if o.values_type == T.T_INT64:  # ticks (as_float=False)
+            v = (v / 10.0 ** int(f.sc.columns[i].scale)).astype(dt)
+        want_nan, cast = False, []
+        for x in vals:
+            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal)):
+                raise TypeError(f"where[{name!r}]: expected number, got {type(x).__name__}")
+            fx = float(x)
+            if _math.isnan(fx):
+                want_nan = True
+                continue
+            with np.errstate(over="ignore", invalid="ignore"):
+                cx = dt(fx)
+            if _math.isinf(fx) or not np.isinf(cx):
+                cast.append(cx)
+        if cast:
+            m = np.isin(v, np.unique(np.array(cast, dtype=dt)))
+        if want_nan:
+            m |= np.isnan(v)
+    elif t == T.T_DECIMAL:
+        scale = int(o.type.dec_scale)
+        pairs = []
+        for x in vals:
+            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal, str)):
+                raise TypeError(f"where[{name!r}]: expected Decimal or number, got {type(x).__name__}")
+            try:
+                dx = _decimal.Decimal(str(x)) if isinstance(x, (float, np.floating)) else _decimal.Decimal(x)
+            except _decimal.InvalidOperation:
+                continue
+            if not dx.is_finite():
+                continue
+            scaled = dx.scaleb(scale)
+            if scaled == scaled.to_integral_value() and -(1 << 127) <= int(scaled) < (1 << 127):
+                pairs.append(int(scaled))
+        v = _values(r, o)
+        if pairs and o.values_type == T.T_FLOAT64:  # decimals read as doubles (a NumPy scan): the nearest double
+            m = np.isin(v, np.array([float(_decimal.Decimal(p).scaleb(-scale)) for p in set(pairs)], np.float64))
+        elif pairs and v.ndim == 1:
+            m = np.isin(v.astype(np.int64), np.array([p for p in set(pairs) if -(2**63) <= p < 2**63], np.int64))
+        elif pairs:
+            for p in set(pairs):
+                lo = (p & 0xFFFFFFFFFFFFFFFF) - ((p & (1 << 63)) << 1)
+                hi = ((p >> 64) & 0xFFFFFFFFFFFFFFFF) - (((p >> 64) & (1 << 63)) << 1)
+                m |= (v[:, 0] == lo) & (v[:, 1] == hi)
+    elif t in _NP_TYPE:  # integers
+        u64 = t == T.T_UINT64
+        targets = []
+        for x in vals:
+            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating)):
+                raise TypeError(f"where[{name!r}]: expected number for integer column, got {type(x).__name__}")
+            if isinstance(x, (float, np.floating)):
+                if not _math.isfinite(float(x)) or float(x) != _math.trunc(float(x)):
+                    continue
+                x = int(x)
+            info_ = np.iinfo(_NP_TYPE[t])
+            if info_.min <= int(x) <= info_.max:
+                targets.append(int(x))
+        if targets:
+            m = np.isin(_values(r, o), np.array(sorted(set(targets)), np.uint64 if u64 else np.int64))
+    else:
+        raise TypeError(f"where[{name!r}]: unsupported column type {lg!r}")
+    if nulls is not None:
+        m = np.where(nulls != 0, want_null, m)
+    return m
+
+
+def _exact_time(f: _File, i: int, x: Any, name: str) -> int | None:
+    """The value of time column i that the moment (or duration) x is exactly, or None."""
+    keep: list[Any] = []
+    if isinstance(x, (np.timedelta64, _dt.timedelta)):
+        ns = int(x.astype("timedelta64[ns]").astype(np.int64)) if isinstance(x, np.timedelta64) else \
+            ((x.days * 86400 + x.seconds) * 10**6 + x.microseconds) * 1000
+        v = AuraValueC(kind=AURA_V_TIME, i=ns // 10**9, nanos=ns % 10**9)
+    else:
+        if isinstance(x, (float, np.floating, str)) and not isinstance(x, str):
+            raise TypeError(f"where[{name!r}]: expected a time or an int, got {type(x).__name__}")
+        v = _time_value(x, f"where[{name!r}]", keep)
+    out = c_int64()
+    rc = f.lib.aura_file_time_ticks(f.ptr, i, byref(v), byref(out))
+    if rc < 0:
+        raise _read_error(rc, f"where[{name!r}]")
+    return int(out.value) if rc == 1 else None
+
+
+def _side_rows(name: str, book: dict[str, Any], raw: Any, groups: np.ndarray) -> np.ndarray:
+    """where= on the side column of a flat book: rows whose group (0 bid, 1 ask) has one of the side values."""
+    _, vals = _unpack_where_values(name, raw)
+    sm = book["side_meta"]
+    lg = sm["type"]
+    if "binary" in T.dict_value_type(lg) or "binary" in lg:
+        words, typ = (str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")), (bytes, bytearray, memoryview)
+    elif T.base_type(lg) == "bool":
+        words, typ = (bool(sm["bid"]), bool(sm["ask"])), (bool, np.bool_)
+    elif isinstance(sm["bid"], str):
+        words, typ = (sm["bid"], sm["ask"]), (str,)
+    else:
+        words, typ = (sm["bid"], sm["ask"]), (int, np.integer, float, np.floating)
+    want = [False, False]
+    for x in vals:
+        if not isinstance(x, typ) or (typ[0] is int and isinstance(x, (bool, np.bool_))):
+            raise TypeError(f"where[{name!r}]: expected {typ[0].__name__}, got {type(x).__name__}")
+        x = bytes(x) if typ[0] is bytes else (bool(x) if typ[0] is bool else x)
+        want[0] |= x == words[0]
+        want[1] |= x == words[1]
+    return np.array(want, np.bool_)[groups]
+
+
+def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> Any:
     sm = meta["side_meta"]
     lg = sm["type"]
     b = T.base_type(lg)
@@ -2330,570 +2137,118 @@ def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool, f: _
     return words.take(is_ask.view(np.uint8) if is_ask.dtype == np.bool_ else is_ask.astype(np.intp))
 
 
-def _unpack_where_values(name: str, raw: Any) -> tuple[bool, list[Any]]:
-    if isinstance(raw, np.ndarray):
-        if raw.ndim == 0:
-            items = [raw.item()]
-        elif raw.ndim == 1:
-            items = raw.tolist()
-        else:
-            raise ValueError(f"where[{name!r}] array must be 1-dimensional")
-    elif isinstance(raw, (list, tuple, set, frozenset)):
-        items = list(raw)
-    else:
-        items = [raw]
-    want_null = any(x is None for x in items)
-    vals = [x for x in items if x is not None]
-    return want_null, vals
+def _wide_level_names(meta: dict[str, Any]) -> set[str]:
+    return {d[k] for d in meta["bids"] + meta["asks"] for k in ("px", "qt")}
 
 
-def _apply_null_where(m: np.ndarray, nb: np.ndarray | None, want_null: bool) -> np.ndarray:
-    if nb is None:
-        return m
-    is_null = nb != 0
-    return (m & ~is_null) | is_null if want_null else (m & ~is_null)
+def _requested(f: _File, natural: list[str], columns: Iterable[str] | None) -> list[str]:
+    if columns is None:
+        return natural
+    req = list(columns)
+    known = set(natural)
+    for nm in req:
+        if nm not in known:
+            raise KeyError(f"no column named {nm!r}; available: {natural}")
+    if len(set(req)) != len(req):
+        raise ValueError("`columns` lists a name twice")
+    return req
 
 
-def _compile_where_text(f: _File, idx: int, enc: list[bytes], want_null: bool, finish_empty: Callable[[], Any]) -> Any:
-    """`where` on a text-form column: each value as the core stores it (its number, or its exception entry)."""
-    uuid = int(f.sc.columns[idx].text_form) == AURA_TEXT_UUID
-    nums: set[Any] = set()
-    excs: set[int] = set()
-    v, e, b16 = c_int64(), c_int64(), (c_uint8 * 16)()
-    for x in set(enc):
-        rc = f.lib.aura_file_text_value(f.ptr, idx, x, len(x), byref(v), b16, byref(e))
-        _check(min(rc, 0), f"where[{f.names[idx]!r}]")
-        if rc == 1 and e.value:
-            excs.add(int(e.value))
-        elif rc == 1:
-            nums.add(bytes(b16) if uuid else int(v.value))
-    if not nums and not excs:
-        return finish_empty()
-    t_num = np.frombuffer(b"".join(sorted(nums)), "V16") if uuid else np.array(sorted(nums), np.int64)
-    t_exc = np.array(sorted(excs), np.int64)
-
-    def _match_text(arr: np.ndarray, nb: np.ndarray | None) -> np.ndarray:
-        vals, exc = _text_parts(f, idx, arr)
-        m = np.isin(exc, t_exc) if len(t_exc) else np.zeros(len(exc), np.bool_)
-        if len(t_num):
-            key = vals.view("V16").ravel() if uuid else vals
-            m |= (exc == 0) & np.isin(key, t_num)
-        return _apply_null_where(m, nb, want_null)
-    return _match_text, False
+def _check_where(f: _File, natural: list[str], where: Mapping[str, Any] | None) -> None:
+    for nm in where or ():
+        if nm not in natural:
+            raise KeyError(f"no column named {nm!r}; available: {natural}")
 
 
-def _compile_where_column(
-    f: _File, idx: int, raw: Any
-) -> tuple[Callable[[np.ndarray, np.ndarray | None], np.ndarray], bool]:
-    """Compile a `where[col]` filter into `(pred_fn(arr, nb) -> bool_mask, is_impossible)`."""
-    name = f.names[idx]
-    sl = f.sc.columns[idx]
-    kind = int(sl.phys_kind)
-    lg = f.logical(idx)
-    b = T.base_type(lg)
-    real_nullable = bool(sl.column_flags & AURA_COL_NULLABLE)
+def _where_rows(f: _File, where: Mapping[str, Any], view: int, start: Any, end: Any, threads: int,
+                verify_crc: bool) -> np.ndarray:
+    """The rows of a read (view, window) that every where= entry matches."""
+    side = f.book["side"] if (f.book and f.book.get("layout") == "flat" and view == AURA_VIEW_TABLE) else None
+    stored = [nm for nm in where if nm != side]
+    for nm in stored:
+        if view == AURA_VIEW_LEVELS and f.sc.columns[f.names.index(nm)].axis == 1:
+            raise ValueError(f"where cannot filter level column {nm!r} when reading a two-level book with nested=True")
+    r = _core_read(f, stored, start, end, view=view, threads=threads, verify_crc=verify_crc,
+                   flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT | AURA_OUT_TICKS)
+    m = np.ones(r.rows, np.bool_)
+    for nm, o in zip(stored, r.cols):
+        m &= _where_column(f, r, o, where[nm])
+    if side is not None and side in where:
+        m &= _side_rows(side, f.book, where[side], r.groups())  # type: ignore[arg-type]
+    return m
+
+
+def _wide_parts(f: _File, r: _Result, msg: list[str], lvl: list[str], as_arrow: bool) -> dict[str, Any]:
+    """Message columns and the unfolded level columns of a wide book from a levels-view result."""
+    meta = f.book
+    assert meta is not None
+    parts = {}
+    by = {o.name.decode("utf-8"): o for o in r.cols}
+    for nm in msg:
+        lg, outer = f.logical(int(by[nm].column))
+        parts[nm] = _to_arrow(r, by[nm], lg, outer) if as_arrow else _to_numpy(r, by[nm], lg)
+    if lvl:
+        px = _values(r, by[meta["price"]]) if meta["price"] in by else None
+        qt = _values(r, by[meta["qty"]]) if meta["qty"] in by else None
+        parts.update(_unfold_wide(meta, lvl, px, qt, r.counts(0), r.counts(1), as_arrow))
+    return parts
+
+
+def _wide_stored(meta: dict[str, Any], msg: list[str], lvl: list[str]) -> list[str]:
+    levels = meta["bids"] + meta["asks"]
+    return msg + [meta[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
+
+
+def _wide_rows(f: _File, where: Mapping[str, Any], start: Any, end: Any, as_float: bool, threads: int,
+               verify_crc: bool) -> np.ndarray:
+    meta = f.book
+    assert meta is not None
+    levels = _wide_level_names(meta)
+    msg = [nm for nm in where if nm not in levels]
+    lvl = [nm for nm in where if nm in levels]
+    r = _core_read(f, _wide_stored(meta, msg, lvl), start, end, view=AURA_VIEW_LEVELS, threads=threads,
+                   verify_crc=verify_crc, flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT |
+                   AURA_OUT_TICKS)
+    m = np.ones(r.rows, np.bool_)
+    by = {o.name.decode("utf-8"): o for o in r.cols}
+    for nm in msg:
+        m &= _where_column(f, r, by[nm], where[nm])
+    if lvl:
+        # level values are compared in the columns' own units (floats, not ticks), whatever as_float is
+        rf = _core_read(f, _wide_stored(meta, [], lvl), start, end, view=AURA_VIEW_LEVELS, threads=threads,
+                        verify_crc=verify_crc, flags=AURA_OUT_NULL_BYTES)
+        unfolded = _wide_parts(f, rf, [], lvl, False)
+        for nm in lvl:
+            m &= _match_unfolded(nm, where[nm], unfolded[nm], meta.get("missing") == "nan")
+    return m
+
+
+def _match_unfolded(name: str, raw: Any, col: Any, nan_missing: bool, scale: int | None = None) -> np.ndarray:
+    """where= on a level column of a wide book (values in the column's own units; `scale`: col holds the ticks of a
+    column stored at that scale)."""
     want_null, vals = _unpack_where_values(name, raw)
-
-    def finish_empty() -> tuple[Callable[[np.ndarray, np.ndarray | None], np.ndarray], bool]:
-        if want_null and real_nullable:
-            return (lambda arr, nb: (nb != 0) if nb is not None else np.zeros(len(arr), np.bool_)), False
-        return (lambda arr, nb: np.zeros(len(arr), np.bool_)), True
-
-    if b == "null":
-        if want_null:
-            return (lambda arr, nb: np.ones(len(arr), np.bool_)), False
-        return (lambda arr, nb: np.zeros(len(arr), np.bool_)), True
-
-    if kind == AURA_KIND_STR or int(sl.text_form):
-        binary = "binary" in T.dict_value_type(lg) or b == "fixed_size_binary"
-        enc: list[bytes] = []
-        for x in vals:
-            if binary:
-                if not isinstance(x, (bytes, bytearray, memoryview)):
-                    raise TypeError(f"where[{name!r}]: expected bytes for binary column, got {type(x).__name__}")
-                enc.append(bytes(x))
-            else:
-                if not isinstance(x, str):
-                    raise TypeError(f"where[{name!r}]: expected str for text column, got {type(x).__name__}")
-                enc.append(x.encode("utf-8"))
-        if int(sl.text_form):
-            return _compile_where_text(f, idx, enc, want_null, finish_empty)
-        match_ids = np.zeros(0, dtype=np.int64)
-        n_dict = 0
-        if enc:
-            offs, data = f.str_dict(idx)
-            n_dict = len(offs) - 1
-            if n_dict > 0:
-                uniq = list(set(enc))
-                if pa is not None:
-                    d_arr = f.arrow_dict(idx, binary)
-                    v_arr = pa.array(uniq, type=d_arr.type)
-                    match_ids = np.flatnonzero(np.asarray(pc.is_in(d_arr, value_set=v_arr)))
-                else:
-                    mv = memoryview(data)
-                    tset = set(uniq)
-                    match_ids = np.array(
-                        [k for k in range(n_dict) if bytes(mv[int(offs[k]):int(offs[k + 1])]) in tset],
-                        dtype=np.int64,
-                    )
-        if len(match_ids) == 0:
-            return finish_empty()
-        if len(match_ids) == 1:
-            mid = np.int32(match_ids[0])
-            return (lambda arr, nb: _apply_null_where(arr == mid, nb, want_null)), False
-        lut = np.zeros(max(n_dict, 1), dtype=np.bool_)
-        lut[match_ids] = True
-        return (lambda arr, nb: _apply_null_where(lut[arr], nb, want_null)), False
-
-    if kind == AURA_KIND_BYTES16:
-        b16_list: list[bytes] = []
-        for x in vals:
-            if isinstance(x, _uuid.UUID):
-                b16_list.append(x.bytes)
-            elif isinstance(x, (bytes, bytearray, memoryview)):
-                bx = bytes(x)
-                if len(bx) == 16:
-                    b16_list.append(bx)
-            else:
-                raise TypeError(f"where[{name!r}]: expected 16-byte bytes or UUID, got {type(x).__name__}")
-        if not b16_list:
-            return finish_empty()
-        uniq_b16 = sorted(set(b16_list))
-        t_v16 = np.frombuffer(b"".join(uniq_b16), dtype="V16")
-
-        def _match_b16(arr: np.ndarray, nb: np.ndarray | None, tv: np.ndarray = t_v16) -> np.ndarray:
-            v = np.ascontiguousarray(arr).view("V16").ravel()
-            m = (v == tv[0]) if len(tv) == 1 else np.isin(v, tv)
-            return _apply_null_where(m, nb, want_null)
-
-        return _match_b16, False
-
-    if kind == AURA_KIND_BOOL:
-        bset: set[bool] = set()
-        for x in vals:
-            if not isinstance(x, (bool, np.bool_)):
-                raise TypeError(f"where[{name!r}]: expected bool, got {type(x).__name__}")
-            bset.add(bool(x))
-        if not bset:
-            return finish_empty()
-        if len(bset) == 2:
-            return (lambda arr, nb: _apply_null_where(np.ones(len(arr), np.bool_), nb, want_null)), False
-        only = next(iter(bset))
-        return (lambda arr, nb, v0=only: _apply_null_where(arr.astype(np.bool_) == v0, nb, want_null)), False
-
-    if b in ("timestamp", "date32", "date64"):
-        unit = "ms" if b == "date64" else ("D" if b == "date32" else (T.time_unit(lg) or "ns"))
-        ts_targets: list[int] = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)):
-                raise TypeError(f"where[{name!r}]: expected timestamp/date or int, got bool")
-            if isinstance(x, (int, np.integer)):
-                iv = int(x)
-                if -(1 << 63) <= iv < (1 << 63):
-                    ts_targets.append(iv)
-            else:
-                if unit == "D":
-                    if isinstance(x, str) and _DATE_ONLY.match(x.strip()):
-                        x = _dt.date.fromisoformat(x.strip())
-                    lo_s = _to_epoch(x, "s", ceil=False)
-                    hi_s = _to_epoch(x, "s", ceil=True)
-                    if lo_s == hi_s and lo_s % 86400 == 0:
-                        ts_targets.append(lo_s // 86400)
-                else:
-                    lo_t = _to_epoch(x, unit, ceil=False)
-                    hi_t = _to_epoch(x, unit, ceil=True)
-                    if lo_t == hi_t and -(1 << 63) <= lo_t < (1 << 63):
-                        ts_targets.append(lo_t)
-        if not ts_targets:
-            return finish_empty()
-        t_arr = np.array(sorted(set(ts_targets)), dtype=np.int64)
-        fn = (lambda arr, nb, v0=t_arr[0]: _apply_null_where(arr == v0, nb, want_null)) if len(t_arr) == 1 \
-            else (lambda arr, nb, ta=t_arr: _apply_null_where(np.isin(arr, ta), nb, want_null))
-        return fn, False
-
-    if b in ("time32", "time64", "duration"):
-        t_unit = T.time_unit(lg) or "ns"
-        step_ns = {"s": 10**9, "ms": 10**6, "us": 10**3, "ns": 1}[t_unit]
-        dur_targets: list[int] = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)):
-                raise TypeError(f"where[{name!r}]: expected int or timedelta, got bool")
-            if isinstance(x, (int, np.integer)):
-                iv = int(x)
-            elif isinstance(x, np.timedelta64):
-                ns = int(x.astype("timedelta64[ns]").astype(np.int64))
-                if ns % step_ns != 0:
-                    continue
-                iv = ns // step_ns
-            elif isinstance(x, _dt.timedelta):
-                us = (x.days * 86400 + x.seconds) * 10**6 + x.microseconds
-                ns = us * 1000
-                if ns % step_ns != 0:
-                    continue
-                iv = ns // step_ns
-            else:
-                raise TypeError(f"where[{name!r}]: expected int or timedelta, got {type(x).__name__}")
-            if -(1 << 63) <= iv < (1 << 63):
-                dur_targets.append(iv)
-        if not dur_targets:
-            return finish_empty()
-        t_arr = np.array(sorted(set(dur_targets)), dtype=np.int64)
-        fn = (lambda arr, nb, v0=t_arr[0]: _apply_null_where(arr == v0, nb, want_null)) if len(t_arr) == 1 \
-            else (lambda arr, nb, ta=t_arr: _apply_null_where(np.isin(arr, ta), nb, want_null))
-        return fn, False
-
-    if b in T._INT_TYPES:
-        u64_mode = b == "uint64"
-        int_targets: list[int] = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating)):
-                raise TypeError(f"where[{name!r}]: expected number for integer column, got {type(x).__name__}")
-            if isinstance(x, (float, np.floating)):
-                fx = float(x)
-                if not _math.isfinite(fx) or fx != _math.trunc(fx):
-                    continue
-                ix = int(fx)
-            else:
-                ix = int(x)
-            if u64_mode:
-                if 0 <= ix < (1 << 64):
-                    int_targets.append(ix)
-            else:
-                if -(1 << 63) <= ix < (1 << 63):
-                    int_targets.append(ix)
-        if not int_targets:
-            return finish_empty()
-        dt_t = np.uint64 if u64_mode else np.int64
-        t_arr = np.array(sorted(set(int_targets)), dtype=dt_t)
-        t_f64 = t_arr.astype(np.float64)
-
-        def _match_int(arr: np.ndarray, nb: np.ndarray | None, ta: np.ndarray = t_arr, tf: np.ndarray = t_f64) -> np.ndarray:
-            if arr.dtype == np.float64:
-                m = (arr == tf[0]) if len(tf) == 1 else np.isin(arr, tf)
-            else:
-                av = arr.view(np.uint64) if u64_mode else arr
-                m = (av == ta[0]) if len(ta) == 1 else np.isin(av, ta)
-            return _apply_null_where(m, nb, want_null)
-
-        return _match_int, False
-
-    if b == "decimal":
-        _, _, dscale = T.decimal_params(lg)
-        dec_pairs: list[tuple[int, int]] = []
-        scale_dec = _decimal.Decimal(10) ** dscale
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(
-                x, (int, np.integer, float, np.floating, _decimal.Decimal, str)
-            ):
-                raise TypeError(f"where[{name!r}]: expected Decimal or number, got {type(x).__name__}")
-            try:
-                dx = _decimal.Decimal(str(x)) if isinstance(x, (float, np.floating)) else _decimal.Decimal(x)
-            except _decimal.InvalidOperation:
-                continue
-            if not dx.is_finite():
-                continue
-            scaled = dx * scale_dec
-            if scaled != scaled.to_integral_value():
-                continue
-            iv = int(scaled)
-            if -(1 << 127) <= iv < (1 << 127):
-                lo_u = iv & 0xFFFFFFFFFFFFFFFF
-                hi_u = (iv >> 64) & 0xFFFFFFFFFFFFFFFF
-                lo_i = lo_u - (1 << 64) if lo_u >= (1 << 63) else lo_u
-                hi_i = hi_u - (1 << 64) if hi_u >= (1 << 63) else hi_u
-                dec_pairs.append((lo_i, hi_i))
-        if not dec_pairs:
-            return finish_empty()
-        uniq_pairs = sorted(set(dec_pairs))
-        fit64 = [lo for lo, hi in uniq_pairs if hi == (lo >> 63)]
-        fit64_arr = np.array(fit64, dtype=np.int64)
-
-        def _match_dec(arr: np.ndarray, nb: np.ndarray | None) -> np.ndarray:
-            if arr.ndim == 1:
-                if len(fit64_arr) == 0:
-                    m = np.zeros(len(arr), np.bool_)
-                elif len(fit64_arr) == 1:
-                    m = arr == fit64_arr[0]
-                else:
-                    m = np.isin(arr, fit64_arr)
-            else:
-                m = np.zeros(len(arr), np.bool_)
-                for lo_i, hi_i in uniq_pairs:
-                    m |= (arr[:, 0] == lo_i) & (arr[:, 1] == hi_i)
-            return _apply_null_where(m, nb, want_null)
-
-        return _match_dec, False
-
-    if b in ("float", "double", "halffloat"):
-        want_nan = False
-        f_targets: list[float] = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal)):
-                raise TypeError(f"where[{name!r}]: expected number, got {type(x).__name__}")
-            fx = float(x)
-            if _math.isnan(fx):
-                want_nan = True
-            else:
-                f_targets.append(fx)
-        f_dtype = np.float16 if b == "halffloat" else (np.float32 if b == "float" else np.float64)
-        cast_targets: list[Any] = []
-        with np.errstate(over="ignore", invalid="ignore"):
-            for fx in f_targets:
-                cx = f_dtype(fx)
-                if _math.isinf(fx) or not np.isinf(cx):
-                    cast_targets.append(cx)
-        if not cast_targets and not want_nan:
-            return finish_empty()
-        t_farr = np.unique(np.array(cast_targets, dtype=f_dtype)) if cast_targets else np.zeros(0, dtype=f_dtype)
-
-        def _match_float(arr: np.ndarray, nb: np.ndarray | None) -> np.ndarray:
-            if arr.dtype == np.int64:
-                if f.bits(idx):
-                    fv = arr.astype(np.uint16).view(np.float16) if b == "halffloat" else arr.astype(np.uint32).view(np.float32)
-                else:
-                    fv = arr.astype(np.float64) / (10.0 ** int(sl.scale))
-                    if f_dtype != np.float64:
-                        fv = fv.astype(f_dtype)
-            else:
-                fv = arr
-                if f_dtype != np.float64:
-                    fv = fv.astype(f_dtype)
-            if len(t_farr) == 0:
-                m = np.zeros(len(fv), np.bool_)
-            elif len(t_farr) == 1:
-                m = fv == t_farr[0]
-            else:
-                m = np.isin(fv, t_farr)
-            if want_nan:
-                m = m | np.isnan(fv)
-            return _apply_null_where(m, nb, want_null)
-
-        return _match_float, False
-
-    raise TypeError(f"where[{name!r}]: unsupported column type {lg!r}")
-
-
-def _compile_where_side(name: str, book: dict[str, Any], raw: Any) -> tuple[Callable[[np.ndarray], np.ndarray], bool]:
-    want_null, vals = _unpack_where_values(name, raw)
-    _ = want_null
-    sm = book["side_meta"]
-    lg = sm["type"]
-    b = T.base_type(lg)
-    bid_v = sm["bid"]
-    ask_v = sm["ask"]
-    if "binary" in T.dict_value_type(lg) or "binary" in lg:
-        bid_cmp: Any = str(bid_v).encode("utf-8")
-        ask_cmp: Any = str(ask_v).encode("utf-8")
-    elif b == "bool":
-        bid_cmp, ask_cmp = bool(bid_v), bool(ask_v)
-    else:
-        bid_cmp, ask_cmp = bid_v, ask_v
-    want_bid = want_ask = False
-    for x in vals:
-        if isinstance(bid_cmp, bytes):
-            if not isinstance(x, (bytes, bytearray, memoryview)):
-                raise TypeError(f"where[{name!r}]: expected bytes, got {type(x).__name__}")
-            bx = bytes(x)
-            want_bid = want_bid or (bx == bid_cmp)
-            want_ask = want_ask or (bx == ask_cmp)
-        elif isinstance(bid_cmp, bool):
-            if not isinstance(x, (bool, np.bool_)):
-                raise TypeError(f"where[{name!r}]: expected bool, got {type(x).__name__}")
-            want_bid = want_bid or (bool(x) == bid_cmp)
-            want_ask = want_ask or (bool(x) == ask_cmp)
-        elif isinstance(bid_cmp, str):
-            if not isinstance(x, str):
-                raise TypeError(f"where[{name!r}]: expected str, got {type(x).__name__}")
-            want_bid = want_bid or (x == bid_cmp)
-            want_ask = want_ask or (x == ask_cmp)
-        else:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating)):
-                raise TypeError(f"where[{name!r}]: expected number, got {type(x).__name__}")
-            want_bid = want_bid or (x == bid_cmp)
-            want_ask = want_ask or (x == ask_cmp)
-    if not want_bid and not want_ask:
-        return (lambda is_ask: np.zeros(len(is_ask), np.bool_)), True
-    if want_bid and want_ask:
-        return (lambda is_ask: np.ones(len(is_ask), np.bool_)), False
-    if want_ask:
-        return (lambda is_ask: is_ask), False
-    return (lambda is_ask: ~is_ask), False
-
-
-def _unfolded_ticks(f: _File, book: dict[str, Any], name: str, as_float: bool) -> tuple[int | None, bool]:
-    """(scale, nan_missing) for a where= filter on a level column of a wide book: the decimal scale of the
-    stored price or quantity when the column comes back as integer ticks of a float column (None when it
-    comes back in its own units), and whether a missing level stands for a NaN the caller wrote."""
-    px = any(d["px"] == name for d in book["bids"] + book["asks"])
-    i = f.names.index(book["price"] if px else book["qty"])
-    sl = f.sc.columns[i]
-    ticks = not _column_out_f64(f, i, as_float) and T.base_type(f.logical(i)) in ("double", "float", "halffloat") \
-        and sl.scale != 255
-    return (int(sl.scale) if ticks else None), book.get("missing") == "nan"
-
-
-def _compile_where_unfolded(name: str, raw: Any, scale: int | None = None,
-                            nan_missing: bool = False) -> tuple[Callable[[Any], np.ndarray], bool]:
-    """Filter on a level column of a wide book. Values are in the column's own units whatever `as_float`
-    is: with `scale` (the column comes back as ticks) the ticks are compared as the floats that
-    as_float=True returns, and a missing level as the NaN it stands for when `nan_missing`."""
-    want_null, vals = _unpack_where_values(name, raw)
-    want_nan = False
-    nums: list[float] = []
+    want_nan, nums = False, []
     for x in vals:
         if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal)):
             raise TypeError(f"where[{name!r}]: expected number, got {type(x).__name__}")
-        fx = float(x)
-        if _math.isnan(fx):
+        if _math.isnan(float(x)):
             want_nan = True
         else:
-            nums.append(fx)
-    if not nums and not want_nan and not want_null:
-        return (lambda col: np.zeros(len(col), np.bool_)), True
-    t_arr = np.unique(np.array(nums, dtype=np.float64)) if nums else np.zeros(0, dtype=np.float64)
-
-    def _match_unfolded(col: Any) -> np.ndarray:
-        is_masked = isinstance(col, np.ma.MaskedArray)
-        data = np.asarray(col.data if is_masked else col)
-        mask = np.asarray(np.ma.getmaskarray(col), dtype=np.bool_) if is_masked else None
-        dv = data.astype(np.float64) if data.dtype != np.float64 else data
-        if scale is not None and data.dtype.kind in "iu":
-            dv = dv / 10.0 ** scale  # ticks -> values, the division the core does for as_float=True
-            if nan_missing and mask is not None:
-                dv, mask = np.where(mask, np.nan, dv), None
-        m = np.zeros(len(dv), np.bool_) if len(t_arr) == 0 else (
-            (dv == t_arr[0]) if len(t_arr) == 1 else np.isin(dv, t_arr)
-        )
-        if want_nan and dv.dtype.kind == "f":
-            m = m | np.isnan(dv)
-        if mask is not None:
-            m = (m & ~mask) | mask if want_null else (m & ~mask)
-        return m
-
-    return _match_unfolded, False
-
-
-_POOL_MIN = 1 << 18  # bytes; smaller arrays come from NumPy, whose allocator reuses them anyway
-
-
-def _empty(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
-    """An uninitialised array for decoded values that the caller keeps.
-
-    Large ones come from pyarrow's memory pool when pyarrow is installed. The pool keeps freed memory
-    for the next allocation, while NumPy's (glibc's) large blocks go back to the kernel, which must then
-    fault in and zero fresh pages on the next read: on a busy Linux box that took 30-60% of the CPU time
-    of a read (most of it kernel time). The array owns its buffer (``.base``) and is writable."""
-    dt = np.dtype(dtype)
-    nbytes = (shape if isinstance(shape, int) else _math.prod(shape)) * dt.itemsize
-    if pa is None or nbytes < _POOL_MIN:
-        return np.empty(shape, dt)
-    return np.frombuffer(pa.allocate_buffer(nbytes), dt).reshape(shape)
-
-
-def _zeros(shape: int | tuple[int, ...], dtype: Any) -> np.ndarray:
-    a = _empty(shape, dtype)
-    a.fill(0)
-    return a
-
-
-def _alloc_column_outs(
-    f: _File,
-    columns: Iterable[int],
-    p_rows: int,
-    c_rows: int,
-    as_float: bool,
-    *,
-    aligned_axes: int = 0,
-    packed_vals: set[int] | None = None,
-    packed_nulls: set[int] | None = None,
-) -> tuple[Any, dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
-    outs = (AuraColOutC * AURA_MAX_COLUMNS)()
-    bufs: dict[int, np.ndarray] = {}
-    nullbufs: dict[int, np.ndarray] = {}
-    words_map: dict[int, np.ndarray] = {}
-    for i in sorted(columns):
-        sl = f.sc.columns[i]
-        nrows = p_rows if sl.axis == 0 else c_rows
-        kind = int(sl.phys_kind)
-        axis_aligned = bool(aligned_axes & (1 << int(sl.axis)))
-        out_flags = 0
-        if sl.column_flags & AURA_COL_NULLABLE:
-            text_needs_byte_nb = (kind == AURA_KIND_STR and T.base_type(f.logical(i)) != "dictionary") or \
-                bool(sl.text_form)
-            if axis_aligned and packed_nulls is not None and not text_needs_byte_nb:
-                nbuf = _empty((nrows + 7) >> 3, np.uint8)
-                nullbufs[i] = nbuf
-                outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
-                out_flags |= AURA_OUT_BITMAP_NULLS
-                packed_nulls.add(i)
-            else:
-                nbuf = _zeros(nrows, np.uint8)
-                nullbufs[i] = nbuf
-                outs[i].nulls = nbuf.ctypes.data_as(POINTER(c_uint8))
-        if kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
-            f64 = _column_out_f64(f, i, as_float)
-            if f64:
-                out_flags |= AURA_OUT_F64
-            outs[i].out_is_f64 = out_flags
-            if not f64 and kind == AURA_KIND_INT64 and sl.column_flags & AURA_COL_EXCEPTIONS:
-                words = _empty((2, nrows), np.int64)
-                outs[i].hi = words[1].ctypes.data_as(c_void_p)
-                bufs[i] = words.T
-                words_map[i] = words
-                outs[i].data = words[0].ctypes.data_as(c_void_p)
-                continue
-            arr = _empty(nrows, np.float64 if f64 else np.int64)
-        elif kind == AURA_KIND_BOOL:
-            if axis_aligned and packed_vals is not None and T.base_type(f.logical(i)) != "null":
-                arr = _empty((nrows + 7) >> 3, np.uint8)
-                out_flags |= AURA_OUT_BITMAP_VALS
-                packed_vals.add(i)
-            else:
-                arr = _empty(nrows, np.bool_)
-            outs[i].out_is_f64 = out_flags
-        elif kind == AURA_KIND_BYTES16 and sl.text_form:
-            # UUID text: 16 bytes per row in words[0:2], the exception words in words[2] (_join_uuid_words)
-            words = _empty((3, nrows), np.int64)
-            outs[i].data = words.ctypes.data_as(c_void_p)
-            outs[i].hi = words[2].ctypes.data_as(c_void_p)
-            outs[i].out_is_f64 = out_flags
-            words_map[i] = words
-            bufs[i] = words
-            continue
-        elif kind == AURA_KIND_BYTES16:
-            arr = _empty((nrows, 16), np.uint8)
-            outs[i].out_is_f64 = out_flags
-        elif kind == AURA_KIND_STR:
-            arr = _empty(nrows, np.int32)
-            outs[i].out_is_f64 = out_flags
-        else:
-            raise AuraError(f"column {f.names[i]!r} has an unknown physical kind {kind}")
-        bufs[i] = arr
-        outs[i].data = arr.ctypes.data_as(c_void_p)
-    return outs, bufs, nullbufs, words_map
-
-
-def _join_uuid_words(f: _File, bufs: dict[int, np.ndarray], words: dict[int, np.ndarray]) -> None:
-    """UUID-text columns as (n, 3) int64 rows (16 bytes, then the exception word) once the core wrote them."""
-    for i, w in words.items():
-        if f.sc.columns[i].phys_kind == AURA_KIND_BYTES16:
-            n = w.shape[1]
-            bufs[i] = np.concatenate([w[:2].reshape(n, 2), w[2][:, None]], axis=1)
-
-
-def _contiguous_runs(indices: list[int]) -> list[tuple[int, int]]:
-    if not indices:
-        return []
-    runs: list[tuple[int, int]] = []
-    s = e = indices[0]
-    for b in indices[1:]:
-        if b == e + 1:
-            e = b
-        else:
-            runs.append((s, e + 1))
-            s = e = b
-    runs.append((s, e + 1))
-    return runs
+            nums.append(float(x))
+    is_masked = isinstance(col, np.ma.MaskedArray)
+    data = np.asarray(col.data if is_masked else col)
+    mask = np.asarray(np.ma.getmaskarray(col), dtype=np.bool_) if is_masked else None
+    dv = data.astype(np.float64)
+    if scale is not None and data.dtype.kind in "iu":
+        dv = dv / 10.0 ** scale
+    if nan_missing and mask is not None and (data.dtype.kind == "f" or scale is not None):
+        dv, mask = np.where(mask, np.nan, dv), None
+    m = np.isin(dv, np.array(nums, np.float64)) if nums else np.zeros(len(dv), np.bool_)
+    if want_nan:
+        m |= np.isnan(dv)
+    if mask is not None:
+        m = np.where(mask, want_null, m)
+    return m
 
 
 def read(
@@ -2929,9 +2284,8 @@ def read(
                guessed from the size of the stored values, which is reliable for dates after 1973. Rows
                whose time is null are never in a range.
     where:     row equality / membership filters ``{column_name: value_or_values}`` (ANDed across keys).
-               A sequence, set or 1-D array matches any listed value; ``None`` matches nulls. String
-               columns resolve against the file's dictionary before decoding blocks, and non-matching
-               blocks are skipped before decoding the remaining columns.
+               A sequence, set or 1-D array matches any listed value; ``None`` matches nulls. Blocks
+               without a matching row are not decoded for the other columns.
     depth:     for order-book files, return the top ``depth`` (1..64) resting levels after every message
                instead of the update rows: the time column (under its own name; absent when the file
                has none) and ``bid_px``, ``bid_qty``, ``ask_px``, ``ask_qty`` as ``(messages, depth)``
@@ -2944,9 +2298,10 @@ def read(
                (a row that goes from ask back to bid starts a new one); for a wide snapshot table,
                every row.
     as_arrow:  return a ``pyarrow.Table`` (requires pyarrow).
-    as_float:  ``False`` returns decimal columns as their integer ticks (see ``aura.info`` for scales).
-               By default a float column comes back as floats and an Arrow decimal column as exact
-               ``decimal.Decimal`` objects (NumPy has no decimal type; ``as_arrow=True`` is the fast way).
+    as_float:  ``False`` returns columns stored at a decimal scale as their integer ticks and decimal
+               columns as their unscaled integers (see ``aura.info`` for scales). By default those come
+               back as floats; a decimal column comes back to NumPy as the nearest double (NumPy has no
+               decimal type) and exactly as a pyarrow decimal with ``as_arrow=True``.
     nested:    for order-book files, return message columns, level columns and ``_bids_count`` /
                ``_asks_count`` separately instead of the original flat table.
     replay:    for order-book files, return the replay arrays (docs/replay.md) of the blocks the time range
@@ -2965,17 +2320,12 @@ def read(
         columns = [columns]  # type: ignore[list-item]
     if where is not None and not isinstance(where, Mapping):
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
-    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 0:
-        raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
+    threads = _check_threads(threads)
     with _File(source, verify_crc) as f:
-        lib = f.lib
-        f.threads = int(threads)
-        t_lo, t_hi, b0_val, b1_val, p_rows, c_rows = f.select_time(start, end)
-
         if replay:
             if depth is not None or columns is not None or where is not None or nested or as_arrow:
                 raise ValueError("replay=True returns its own arrays and cannot be combined with other read options")
-            return _read_replay(f, b0_val, b1_val, threads, verify_crc)
+            return _read_replay(f, start, end, threads, verify_crc)
         if depth is not None:
             if isinstance(depth, bool) or not isinstance(depth, (int, np.integer)):
                 raise TypeError(f"depth must be a whole number of levels (1..64), got {depth!r}")
@@ -2983,507 +2333,45 @@ def read(
                 raise ValueError(
                     "depth= returns its own arrays and cannot be combined with columns=, where=, nested= or as_arrow="
                 )
-            return _read_depth(f, int(depth), b0_val, b1_val, p_rows, t_lo, t_hi, as_float, threads, verify_crc)
-
-        wide_book = f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2 and not nested
-        flat_book = f.book is not None and f.book.get("layout") == "flat" and f.ngroups == 2 and not nested
-        side_name = f.book["side"] if flat_book else None  # type: ignore[index]
-        name_to_idx = {nm: i for i, nm in enumerate(f.names)}
-        wide_msg: list[str] = []
-        wide_lvl: list[str] = []
-        wide_need: list[str] = []
-        if wide_book:
-            natural = list(f.book["order"])  # type: ignore[index]
-            req, wide_msg, wide_lvl = _wide_request(f.book, columns)  # type: ignore[arg-type]
-        else:
-            if flat_book:
-                natural = [n for n in f.book["order"] if n == side_name or n in f.names]  # type: ignore[index]
-            else:
-                natural = [f.names[i] for i in f.column_order()]
-
-            if columns is not None:
-                req = list(columns)
-                known = set(natural)
-                for nm in req:
-                    if nm not in known:
-                        raise KeyError(f"no column named {nm!r}; available: {natural}")
-                if len(set(req)) != len(req):
-                    raise ValueError("`columns` lists a name twice")
-            else:
-                req = natural
-
-        axis0_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
-        axis1_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
-        side_where: Callable[[np.ndarray], np.ndarray] | None = None
-        wide_lvl_where: list[tuple[str, Callable[[Any], np.ndarray]]] = []
-        impossible = False
-        if where:
-            known_set = set(natural)
-            wide_levels = _wide_level_names(f.book) if wide_book else set()  # type: ignore[arg-type]
-            for w_nm, w_val in where.items():
-                if w_nm not in known_set:
-                    raise KeyError(f"no column named {w_nm!r}; available: {natural}")
-                if wide_book and w_nm in wide_levels:
-                    tick = _unfolded_ticks(f, f.book, w_nm, as_float)  # type: ignore[arg-type]
-                    u_fn, imp = _compile_where_unfolded(w_nm, w_val, *tick)
-                    wide_lvl_where.append((w_nm, u_fn))
-                    impossible = impossible or imp
-                elif flat_book and w_nm == side_name:
-                    s_fn, imp = _compile_where_side(w_nm, f.book, w_val)  # type: ignore[arg-type]
-                    side_where = s_fn
-                    impossible = impossible or imp
-                else:
-                    w_idx = name_to_idx[w_nm]
-                    if f.sc.columns[w_idx].axis == 1:
-                        if not flat_book:
-                            raise ValueError(
-                                f"where cannot filter level column {w_nm!r} when reading a two-level book with nested=True"
-                            )
-                        fn1, imp = _compile_where_column(f, w_idx, w_val)
-                        axis1_where.append((w_idx, fn1))
-                        impossible = impossible or imp
-                    else:
-                        fn0, imp = _compile_where_column(f, w_idx, w_val)
-                        axis0_where.append((w_idx, fn0))
-                        impossible = impossible or imp
-
-        wide_unfold_cols = list(dict.fromkeys(wide_lvl + [nm for nm, _ in wide_lvl_where]))
-        wide_direct = False
-        if wide_book:
-            if wide_unfold_cols:
-                levels = f.book["bids"] + f.book["asks"]  # type: ignore[index]
-                wide_need = [f.book[k] for k, tag in (("price", "px"), ("qty", "qt"))  # type: ignore[index]
-                             if any(d[tag] in wide_unfold_cols for d in levels)]
-                # without filters on level or message columns, the core writes the level columns itself
-                wide_direct = not wide_lvl_where and not axis0_where and \
-                    _wide_direct_ok(f, [name_to_idx[nm] for nm in wide_need])
-            want = [name_to_idx[nm] for nm in wide_msg + ([] if wide_direct else wide_need)]
-        else:
-            want = [name_to_idx[nm] for nm in req if nm != side_name]
-
-        decode = set(want) | {idx for idx, _ in axis0_where} | {idx for idx, _ in axis1_where}
-        filtering = (t_lo is not None or t_hi is not None) and f.ts_idx is not None
-        if filtering:
-            decode.add(f.ts_idx)  # type: ignore[arg-type]
-
-        if impossible:
-            b1_val = b0_val
-            p_rows = c_rows = 0
-
-        p_mask: np.ndarray | None = None
-        c_mask: np.ndarray | None = None
-        packed_vals: set[int] = set()
-        packed_nulls: set[int] = set()
-        flat_bufs: dict[int, np.ndarray] = {}  # message columns already repeated on the level rows
-        flat_nulls: dict[int, np.ndarray] = {}
-        flat_group: np.ndarray | None = None  # group (0 bid, 1 ask) of each level row
-        phase1_columns = sorted({idx for idx, _ in axis0_where} | ({f.ts_idx} if (filtering and axis0_where) else set()))
-        other_columns = sorted(decode - set(phase1_columns))
-
-        if p_rows > 0 and phase1_columns and (other_columns or f.ngroups > 0):
-            # Two-phase block-pruned read: decode only axis-0 filter columns first, prune blocks with 0 matches,
-            # then decode the remaining requested columns only on blocks that survived.
-            outs1, bufs, nullbufs, words1 = _alloc_column_outs(f, phase1_columns, p_rows, 0, as_float)
-            _check(lib.aura_file_read_blocks(
-                f.ptr, b0_val, b1_val, byref(AuraMaskC.of(phase1_columns)), outs1, None, int(threads), int(verify_crc)
-            ), "read failed")
-            _join_uuid_words(f, bufs, words1)
-            pm = np.ones(p_rows, dtype=np.bool_)
-            if filtering:
-                tm = _time_mask(f, bufs[f.ts_idx], nullbufs.get(f.ts_idx), t_lo, t_hi)  # type: ignore[index, arg-type]
-                if tm is not None:
-                    pm &= tm
-            for w_idx, w_fn in axis0_where:
-                pm &= w_fn(bufs[w_idx], nullbufs.get(w_idx))
-
-            if not pm.any():
-                p_rows = c_rows = 0
-                _, bufs, nullbufs, words0 = _alloc_column_outs(f, decode, 0, 0, as_float)
-                _join_uuid_words(f, bufs, words0)
-                group_arrs = [np.zeros(0, dtype=np.int64) for _ in range(f.ngroups)]
-            else:
-                hit_blocks: list[int] = []
-                p_slices: list[slice] = []
-                p_off = 0
-                kept_p = 0
-                kept_c = 0
-                for b_idx in range(b0_val, b1_val):
-                    bi = lib.aura_file_block_info(f.ptr, b_idx).contents
-                    pr_b, cr_b = int(bi.parent_rows), int(bi.child_rows)
-                    slc = slice(p_off, p_off + pr_b)
-                    if pm[slc].any():
-                        hit_blocks.append(b_idx)
-                        p_slices.append(slc)
-                        kept_p += pr_b
-                        kept_c += cr_b
-                    p_off += pr_b
-
-                if len(hit_blocks) < (b1_val - b0_val):
-                    pm = np.concatenate([pm[s] for s in p_slices])
-                    for s_i in phase1_columns:
-                        bufs[s_i] = np.concatenate([bufs[s_i][s] for s in p_slices], axis=0)
-                        if s_i in nullbufs:
-                            nullbufs[s_i] = np.concatenate([nullbufs[s_i][s] for s in p_slices], axis=0)
-                    p_rows, c_rows = kept_p, kept_c
-
-                outs2, bufs2, nullbufs2, words2 = _alloc_column_outs(f, other_columns, p_rows, c_rows, as_float)
-                group_arrs = [_zeros(p_rows, np.int64) for _ in range(f.ngroups)]
-                runs = _contiguous_runs(hit_blocks)
-                if len(runs) == 1:
-                    rb0, rb1 = runs[0]
-                    gp2 = None
-                    if f.ngroups > 0:
-                        gp2 = (POINTER(c_int64) * f.ngroups)()
-                        for g in range(f.ngroups):
-                            gp2[g] = group_arrs[g].ctypes.data_as(POINTER(c_int64))
-                    _check(lib.aura_file_read_blocks(
-                        f.ptr, rb0, rb1, byref(AuraMaskC.of(other_columns)), outs2, gp2, int(threads), 0
-                    ), "read failed")
-                else:
-                    cur_p = cur_c = 0
-                    wmask2 = AuraMaskC.of(other_columns)
-                    for rb0, rb1 in runs:
-                        run_p = run_c = 0
-                        for b_idx in range(rb0, rb1):
-                            bi = lib.aura_file_block_info(f.ptr, b_idx).contents
-                            run_p += int(bi.parent_rows)
-                            run_c += int(bi.child_rows)
-                        run_outs = (AuraColOutC * AURA_MAX_COLUMNS)()
-                        for s_i in other_columns:
-                            sl = f.sc.columns[s_i]
-                            off = cur_p if sl.axis == 0 else cur_c
-                            run_outs[s_i].out_is_f64 = outs2[s_i].out_is_f64
-                            if s_i in nullbufs2:
-                                run_outs[s_i].nulls = nullbufs2[s_i][off:].ctypes.data_as(POINTER(c_uint8))
-                            if s_i in words2 and sl.phys_kind == AURA_KIND_BYTES16:  # UUID text
-                                w_arr = words2[s_i]
-                                run_outs[s_i].data = w_arr.reshape(-1)[2 * off:].ctypes.data_as(c_void_p)
-                                run_outs[s_i].hi = w_arr[2, off:].ctypes.data_as(c_void_p)
-                            elif s_i in words2:
-                                w_arr = words2[s_i]
-                                run_outs[s_i].data = w_arr[0, off:].ctypes.data_as(c_void_p)
-                                run_outs[s_i].hi = w_arr[1, off:].ctypes.data_as(c_void_p)
-                            else:
-                                run_outs[s_i].data = bufs2[s_i][off:].ctypes.data_as(c_void_p)
-                        run_gp = None
-                        if f.ngroups > 0:
-                            run_gp = (POINTER(c_int64) * f.ngroups)()
-                            for g in range(f.ngroups):
-                                run_gp[g] = group_arrs[g][cur_p:].ctypes.data_as(POINTER(c_int64))
-                        _check(lib.aura_file_read_blocks(
-                            f.ptr, rb0, rb1, byref(wmask2), run_outs, run_gp, int(threads), 0
-                        ), "read failed")
-                        cur_p += run_p
-                        cur_c += run_c
-
-                _join_uuid_words(f, bufs2, words2)
-                bufs.update(bufs2)
-                nullbufs.update(nullbufs2)
-                if not pm.all():
-                    p_mask = pm
-                    if f.ngroups > 0:
-                        c_mask = np.repeat(pm, sum(group_arrs)) if c_rows > 0 else np.zeros(0, np.bool_)
-                        group_arrs = [ga[pm] for ga in group_arrs]
-        else:
-            aligned_axes = (
-                int(lib.aura_file_blocks_aligned(f.ptr, b0_val, b1_val))
-                if as_arrow and p_rows > 0 and not filtering and not where and not flat_book
-                else 0
-            )
-            outs, bufs, nullbufs, words_all = _alloc_column_outs(
-                f, decode, p_rows, c_rows, as_float,
-                aligned_axes=aligned_axes, packed_vals=packed_vals, packed_nulls=packed_nulls,
-            )
-            group_arrs = []
-            gp = None
-            if f.ngroups > 0:
-                gp = (POINTER(c_int64) * f.ngroups)()
-                for g in range(f.ngroups):
-                    ga = _empty(p_rows, np.int64)  # the core writes the count of every message of the range
-                    group_arrs.append(ga)
-                    gp[g] = ga.ctypes.data_as(POINTER(c_int64))
-
-            # a flat book read whole: the decoder threads repeat the message columns on the level rows
-            # themselves and record each level row's side, block by block, instead of np.repeat over the
-            # whole file afterwards (a time window repeats only the rows it keeps, below)
-            flat_columns = [i for i in want if f.sc.columns[i].axis == 0] if flat_book else []
-            if flat_book and p_rows > 0 and not filtering and not axis0_where and hasattr(lib, "aura_file_read_flat"):
-                flat_outs, flat_bufs, flat_nulls, _ = _alloc_column_outs(f, flat_columns, c_rows, c_rows, as_float)
-                need_side = side_where is not None or side_name in req
-                flat_group = _empty(c_rows, np.uint8) if need_side else None
-                _check(lib.aura_file_read_flat(
-                    f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, flat_outs,
-                    flat_group.ctypes.data_as(POINTER(c_uint8)) if flat_group is not None else None, gp,
-                    int(threads), int(verify_crc)
-                ), "read failed")
-            elif p_rows > 0:
-                _check(lib.aura_file_read_blocks(
-                    f.ptr, b0_val, b1_val, byref(AuraMaskC.of(decode)), outs, gp, int(threads), int(verify_crc)
-                ), "read failed")
-            _join_uuid_words(f, bufs, words_all)
-
-            if p_rows > 0 and (filtering or axis0_where):
-                pm_single: np.ndarray | None = None
-                if filtering:
-                    pm_single = _time_mask(f, bufs[f.ts_idx], nullbufs.get(f.ts_idx), t_lo, t_hi)  # type: ignore[index, arg-type]
-                for w_idx, w_fn in axis0_where:
-                    wm = w_fn(bufs[w_idx], nullbufs.get(w_idx))
-                    pm_single = wm if pm_single is None else (pm_single & wm)
-                if pm_single is not None and not pm_single.all():
-                    p_mask = pm_single
-                    if f.ngroups > 0:
-                        c_mask = np.repeat(pm_single, sum(group_arrs)) if c_rows > 0 else np.zeros(0, np.bool_)
-                        group_arrs = [ga[pm_single] for ga in group_arrs]
-
-        if wide_book:
-            parts: dict[str, Any] = {}
-            lvl_unfolded_np: dict[str, Any] = {}
-            if wide_direct:
-                parts.update(_read_wide_direct(f, wide_lvl, b0_val, b1_val, p_rows, p_mask, as_float, as_arrow,
-                                               threads, verify_crc))
-            elif wide_unfold_cols:
-                lvl_raw: dict[str, np.ndarray] = {}
-                for nm in wide_need:
-                    i = name_to_idx[nm]
-                    arr = bufs[i]
-                    nb = nullbufs.get(i)
-                    if c_mask is not None:
-                        arr = arr[c_mask]
-                        nb = nb[c_mask] if nb is not None else None
-                    lvl_raw[nm] = np.asarray(_finish_numpy(f, i, arr, nb, as_float))
-                if wide_lvl_where:
-                    lvl_unfolded_np = _unfold_wide(
-                        f.book, wide_unfold_cols, lvl_raw.get(f.book["price"]), lvl_raw.get(f.book["qty"]),  # type: ignore[arg-type, index]
-                        group_arrs[0], group_arrs[1], False,
-                    )
-                    w_mask = np.ones(len(group_arrs[0]), dtype=np.bool_)
-                    for w_nm, u_fn in wide_lvl_where:
-                        w_mask &= u_fn(lvl_unfolded_np[w_nm])
-                    if not w_mask.all():
-                        for nm in wide_lvl:
-                            v_col = lvl_unfolded_np[nm][w_mask]
-                            if as_arrow:
-                                is_m = isinstance(v_col, np.ma.MaskedArray)
-                                vd = np.ascontiguousarray(v_col.data if is_m else v_col)
-                                vm = np.asarray(np.ma.getmaskarray(v_col), dtype=np.bool_) if is_m else None
-                                parts[nm] = pa.Array.from_buffers(
-                                    pa.from_numpy_dtype(vd.dtype), len(vd), [_validity(vm), pa.py_buffer(vd)]
-                                )
-                            else:
-                                parts[nm] = v_col
-                        if p_mask is None:
-                            p_mask = w_mask
-                        else:
-                            full_pm = p_mask.copy()
-                            full_pm[p_mask] = w_mask
-                            p_mask = full_pm
-                    else:
-                        for nm in wide_lvl:
-                            v_col = lvl_unfolded_np[nm]
-                            if as_arrow:
-                                is_m = isinstance(v_col, np.ma.MaskedArray)
-                                vd = np.ascontiguousarray(v_col.data if is_m else v_col)
-                                vm = np.asarray(np.ma.getmaskarray(v_col), dtype=np.bool_) if is_m else None
-                                parts[nm] = pa.Array.from_buffers(
-                                    pa.from_numpy_dtype(vd.dtype), len(vd), [_validity(vm), pa.py_buffer(vd)]
-                                )
-                            else:
-                                parts[nm] = v_col
-                else:
-                    parts.update(_unfold_wide(
-                        f.book, wide_lvl, lvl_raw.get(f.book["price"]), lvl_raw.get(f.book["qty"]),  # type: ignore[arg-type, index]
-                        group_arrs[0], group_arrs[1], as_arrow,
-                    ))
-            for nm in wide_msg:
-                i = name_to_idx[nm]
-                arr = bufs[i]
-                nb = nullbufs.get(i)
-                if p_mask is not None:
-                    arr = arr[p_mask]
-                    nb = nb[p_mask] if nb is not None else None
-                nrows_w = p_rows if p_mask is None else None
-                parts[nm] = (
-                    _finish_arrow(
-                        f, i, arr, nb,
-                        nrows=nrows_w,
-                        arr_is_bitmap=(i in packed_vals),
-                        nb_is_bitmap=(i in packed_nulls),
-                    )
-                    if as_arrow
-                    else _finish_numpy(f, i, arr, nb, as_float)
-                )
+            r = _core_read(f, None, start, end, view=AURA_VIEW_DEPTH, depth=int(depth), threads=threads,
+                           verify_crc=verify_crc, flags=_flags(False, as_float))
+            return _wrap(f, r, False)
+        book = f.book if (f.book is not None and f.ngroups == 2 and not nested) else None
+        layout = book.get("layout") if book else None
+        natural = f.natural() if book else [f.names[i] for i in f.order()]
+        req = _requested(f, natural, columns)
+        _check_where(f, natural, where)
+        flags = _flags(as_arrow, as_float)
+        if layout == "wide":
+            levels = _wide_level_names(book)  # type: ignore[arg-type]
+            msg = [nm for nm in req if nm not in levels]
+            lvl = [nm for nm in req if nm in levels]
+            rows = _wide_rows(f, where, start, end, as_float, threads, verify_crc) if where else None
+            r = _core_read(f, _wide_stored(book, msg, lvl), start, end, view=AURA_VIEW_LEVELS, flags=flags,  # type: ignore[arg-type]
+                           threads=threads, verify_crc=verify_crc, rows=rows)
+            parts = _wide_parts(f, r, msg, lvl, as_arrow)
             result = {nm: parts[nm] for nm in req}
             return (pa.table(result) if result else pa.table({})) if as_arrow else result
-
-        result = {}
-        per_row: np.ndarray | None = None
-        flat_cm: np.ndarray | None = None
-        is_ask_cached: np.ndarray | None = None
-        if flat_book:
-            per_row = group_arrs[0] + group_arrs[1]
-            if flat_group is not None:
-                is_ask_cached = flat_group.view(np.bool_)
-                if c_mask is not None:
-                    is_ask_cached = is_ask_cached[c_mask]
-            elif side_where is not None or (side_name is not None and side_name in req):
-                nb_, na_ = group_arrs[0], group_arrs[1]
-                reps = np.empty(2 * len(nb_), dtype=np.int64)
-                reps[0::2], reps[1::2] = nb_, na_
-                is_ask_cached = np.repeat(np.tile(np.array([False, True]), len(nb_)), reps)
-            if side_where is not None or axis1_where:
-                n_flat = int(per_row.sum())
-                flat_cm = np.ones(n_flat, dtype=np.bool_)
-                if side_where is not None and is_ask_cached is not None:
-                    flat_cm &= side_where(is_ask_cached)
-                for w_idx, w_fn in axis1_where:
-                    arr1 = bufs[w_idx][c_mask] if c_mask is not None else bufs[w_idx]
-                    nb1_raw = nullbufs.get(w_idx)
-                    nb1 = (nb1_raw[c_mask] if c_mask is not None else nb1_raw) if nb1_raw is not None else None
-                    flat_cm &= w_fn(arr1, nb1)
-                if flat_cm.all():
-                    flat_cm = None
-
-        for nm in req:
-            if nm == side_name:
-                assert is_ask_cached is not None
-                ia = is_ask_cached[flat_cm] if flat_cm is not None else is_ask_cached
-                result[nm] = _rebuild_side(f.book, ia, as_arrow, f)  # type: ignore[arg-type]
-                continue
-            i = name_to_idx[nm]
-            sl = f.sc.columns[i]
-            if i in flat_bufs:
-                arr, nb = flat_bufs[i], flat_nulls.get(i)
-                m = c_mask
-                if c_mask is not None:
-                    arr = arr[c_mask]
-                    nb = nb[c_mask] if nb is not None else None
-            else:
-                arr = bufs[i]
-                nb = nullbufs.get(i)
-                m = p_mask if sl.axis == 0 else c_mask
-                if m is not None:
-                    arr = arr[m]
-                    nb = nb[m] if nb is not None else None
-                if flat_book and sl.axis == 0:
-                    arr = np.repeat(arr, per_row, axis=0)
-                    nb = np.repeat(nb, per_row) if nb is not None else None
-            if flat_cm is not None:
-                arr = arr[flat_cm]
-                nb = nb[flat_cm] if nb is not None else None
-            nrows_i = (p_rows if sl.axis == 0 else c_rows) if (not flat_book and m is None and flat_cm is None) else None
-            result[nm] = (
-                _finish_arrow(
-                    f, i, arr, nb,
-                    nrows=nrows_i,
-                    arr_is_bitmap=(i in packed_vals),
-                    nb_is_bitmap=(i in packed_nulls),
-                )
-                if as_arrow
-                else _finish_numpy(f, i, arr, nb, as_float)
-            )
-
-        if f.ngroups > 0 and not flat_book and (columns is None or _counts):
+        side = book["side"] if layout == "flat" else None  # type: ignore[index]
+        view = AURA_VIEW_TABLE if (layout == "flat" or f.ngroups == 0) else AURA_VIEW_LEVELS
+        rows = _where_rows(f, where, view, start, end, threads, verify_crc) if where else None
+        r = _core_read(f, [nm for nm in req if nm != side], start, end, view=view, flags=flags, threads=threads,
+                       verify_crc=verify_crc, rows=rows)
+        cols = _wrap(f, r, as_arrow)
+        result = {nm: _rebuild_side(book, r.groups().view(np.bool_), as_arrow) if nm == side else cols[nm]  # type: ignore[arg-type]
+                  for nm in req}
+        if f.ngroups > 0 and layout != "flat" and (columns is None or _counts):
             for g in range(f.ngroups):
                 gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
-                result[f"_{gn}_count"] = pa.array(group_arrs[g]) if as_arrow else group_arrs[g]
-
+                result[f"_{gn}_count"] = pa.array(r.counts(g)) if as_arrow else r.counts(g)
         if as_arrow:
-            if f.ngroups > 0 and not flat_book:
-                lens = {len(v) for v in result.values()}
-                if len(lens) > 1:
-                    raise AuraError(
-                        "a two-level file read with nested=True has message and level columns of different "
-                        "lengths and cannot be one Arrow table; use as_arrow=False, or select columns of one level"
-                    )
+            if f.ngroups > 0 and layout != "flat" and len({len(v) for v in result.values()}) > 1:
+                raise AuraError(
+                    "a two-level file read with nested=True has message and level columns of different "
+                    "lengths and cannot be one Arrow table; use as_arrow=False, or select columns of one level"
+                )
             return pa.table(result) if result else pa.table({})
         return result
-
-
-_EMPTY = object()  # a time bound that leaves nothing in range
-
-
-def _double_toward(x: Any, up: bool) -> float:
-    """The double next to the exact number x on the side of the range: the smallest double >= x for a
-    start (up), the largest double <= x for an end."""
-    try:
-        d = float(x)
-    except OverflowError:
-        d = _math.inf if x > 0 else -_math.inf
-    if up and d < x:
-        d = _math.nextafter(d, _math.inf)
-    elif not up and d > x:
-        d = _math.nextafter(d, -_math.inf)
-    return d
-
-
-def _ts_values(f: _File, tv: np.ndarray) -> np.ndarray:
-    """A decoded time column in its own domain, ready to compare with bounds of _File.bound: floats for a
-    float column (from raw double, float32 or float16 bits, or decimal ticks), unsigned for uint64."""
-    order = f.ts_order()
-    sl = f.sc.columns[f.ts_idx]  # type: ignore[index]
-    if tv.dtype == np.float64:
-        return tv
-    if order == AURA_ORDER_F64:
-        return tv.view(np.float64)
-    if order == AURA_ORDER_F32:
-        return tv.astype(np.uint32).view(np.float32).astype(np.float64)
-    if order == AURA_ORDER_F16:
-        return tv.astype(np.uint16).view(np.float16).astype(np.float64)
-    if order == AURA_ORDER_UINT64:
-        return tv.view(np.uint64)
-    if sl.phys_kind == AURA_KIND_FLOAT64:
-        return tv / float(10 ** int(sl.scale))
-    return tv
-
-
-def _time_mask(f: _File, tv: np.ndarray, tnull: np.ndarray | None, t_lo: Any, t_hi: Any) -> np.ndarray | None:
-    """Rows whose time is inside [t_lo, t_hi] (bounds of _File.bound, in the column's own domain), compared
-    in the column's order; never a null or NaN time. None when all rows are."""
-    x = _ts_values(f, tv)
-    lo, hi = t_lo, t_hi
-    if x.dtype == np.float64 and not f.ts_is_float():  # integer ticks read as floats: compare floats
-        k = 10 ** int(f.sc.columns[f.ts_idx].scale)  # type: ignore[index]
-        lo = None if lo is None else lo / k
-        hi = None if hi is None else hi / k
-    cast = x.dtype.type
-    pm = np.ones(len(x), dtype=np.bool_)
-    if lo is not None:
-        pm &= x >= cast(lo)
-    if hi is not None:
-        pm &= x <= cast(hi)
-    if tnull is not None:
-        pm &= tnull == 0
-    return None if pm.all() else pm
-
-
-def _c_view(ptr: Any, ct: Any, shape: tuple[int, ...]) -> np.ndarray:
-    """A copy of `shape` items of C type `ct` at `ptr`; empty when there are none (the pointer may be NULL)."""
-    if shape[0] == 0 or not ptr:
-        return np.zeros(shape, dtype=np.dtype(ct))
-    src = np.ctypeslib.as_array(ctypes.cast(ptr, POINTER(ct)), shape=shape)
-    out = _empty(shape, src.dtype)  # a scan copies every block: reuse pool memory, not fresh pages
-    np.copyto(out, src)
-    return out
-
-
-def _wide_request(meta: dict[str, Any], columns: Iterable[str] | None) -> tuple[list[str], list[str], list[str]]:
-    """Requested names (in output order) split into message columns and level columns of a wide book."""
-    natural = list(meta["order"])
-    if columns is None:
-        req = natural
-    else:
-        req = list(columns)
-        for nm in req:
-            if nm not in natural:
-                raise KeyError(f"no column named {nm!r}; available: {natural}")
-        if len(set(req)) != len(req):
-            raise ValueError("`columns` lists a name twice")
-    levels = _wide_level_names(meta)
-    return req, [nm for nm in req if nm not in levels], [nm for nm in req if nm in levels]
-
-
-def _wide_level_names(meta: dict[str, Any]) -> set[str]:
-    return {d[k] for d in meta["bids"] + meta["asks"] for k in ("px", "qt")}
 
 
 def read_table(source: Any, **kwargs: Any) -> Any:
@@ -3519,12 +2407,16 @@ class _Replay:
         return a
 
 
-def _read_replay(f: _File, b0: int, b1: int, threads: int, verify_crc: bool) -> dict[str, Any]:
+def _read_replay(f: _File, start: Any, end: Any, threads: int, verify_crc: bool) -> dict[str, Any]:
     if f.ngroups != 2 or f.sc.key_mode != AURA_KEY_GROUP_PRICE:
         raise AuraError("replay=True needs an order-book file (written with aura.write_book)")
+    b0, b1 = c_int64(0), c_int64(int(f.lib.aura_file_num_blocks(f.ptr)))
+    if start is not None or end is not None:  # the blocks the window touches
+        r = _core_read(f, [], start, end, view=AURA_VIEW_LEVELS, threads=threads, verify_crc=verify_crc)
+        f.lib.aura_result_blocks(r.ptr, byref(b0), byref(b1))
     ptr = c_void_p()
-    _check(f.lib.aura_file_read_replay(f.ptr, b0, b1, int(threads), int(verify_crc), AURA_REPLAY_GROUP_COLUMNS,
-                                       byref(ptr)), "read failed")
+    _check(f.lib.aura_file_read_replay(f.ptr, b0.value, b1.value, int(threads), int(verify_crc),
+                                       AURA_REPLAY_GROUP_COLUMNS, byref(ptr)), "read failed")
     h, lib, blocks = _Replay(f.lib, ptr), f.lib, []
     for i in range(lib.aura_replay_num_blocks(ptr)):
         o = lib.aura_replay_block(ptr, i).contents
@@ -3538,47 +2430,6 @@ def _read_replay(f: _File, b0: int, b1: int, threads: int, verify_crc: bool) -> 
     cols = {f.names[i]: h.view(lib.aura_replay_group_column(ptr, i, None), ng, kinds.get(c.phys_kind, np.int64))
             for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
     return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols}
-
-
-def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | None, t_hi: int | None,
-                as_float: bool, threads: int, verify_crc: bool) -> dict[str, np.ndarray]:
-    if f.ngroups < 2 or f.sc.key_mode != AURA_KEY_GROUP_PRICE:
-        raise AuraError(
-            "depth= needs an order-book file (written with aura.write_book); this file is a plain table"
-        )
-    if not 1 <= k <= 64:
-        raise ValueError(f"depth must be between 1 and 64, got {k}")
-    px_column = next((i for i in range(f.ncolumns) if f.sc.columns[i].pred_op == AURA_OP_LADDER), None)
-    ts_arr = _zeros(p_rows, np.int64)
-    ts_nulls = _zeros(p_rows, np.uint8)
-    dt = np.float64 if as_float else np.int64
-    bid_px, bid_qty = _empty((p_rows, k), dt), _empty((p_rows, k), dt)
-    ask_px, ask_qty = _empty((p_rows, k), dt), _empty((p_rows, k), dt)
-    if p_rows > 0:
-        _check(f.lib.aura_file_read_depth_ex(
-            f.ptr, b0, b1, k, int(as_float), ts_arr.ctypes.data_as(POINTER(c_int64)),
-            ts_nulls.ctypes.data_as(POINTER(c_uint8)),
-            bid_px.ctypes.data_as(c_void_p), bid_qty.ctypes.data_as(c_void_p),
-            ask_px.ctypes.data_as(c_void_p), ask_qty.ctypes.data_as(c_void_p),
-            int(threads), int(verify_crc)), "read failed")
-    _ = px_column
-    books = {"bid_px": bid_px, "bid_qty": bid_qty, "ask_px": ask_px, "ask_qty": ask_qty}
-    if f.ts_idx is None:
-        return books  # no time column: one row per message, no time key
-    # The core hands out the time column's stored integers: ticks of a decimal float column, the bits of
-    # a raw float column. Bring them into the column's own domain before filtering and returning them.
-    sl = f.sc.columns[f.ts_idx]
-    tv: np.ndarray = ts_arr
-    if sl.phys_kind == AURA_KIND_FLOAT64:
-        tv = ts_arr.view(np.float64) if sl.scale == 255 else ts_arr / 10.0 ** int(sl.scale)
-    if (t_lo is not None or t_hi is not None) and p_rows > 0:
-        mask = _time_mask(f, ts_arr, ts_nulls, t_lo, t_hi)  # a null time is never in a range
-        if mask is not None:
-            ts_arr, tv, ts_nulls = ts_arr[mask], tv[mask], ts_nulls[mask]
-            books = {k: v[mask] for k, v in books.items()}
-    out_f64 = sl.phys_kind == AURA_KIND_FLOAT64 and (as_float or sl.scale == 255)
-    ts_out = _finish_numpy(f, f.ts_idx, tv if out_f64 else ts_arr, ts_nulls, as_float)
-    return {f.names[f.ts_idx]: ts_out, **books}
 
 
 def scan(
@@ -3610,279 +2461,104 @@ def scan(
         columns = [columns]  # type: ignore[list-item]
     if where is not None and not isinstance(where, Mapping):
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
-    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 0:
-        raise ValueError(f"threads must be a whole number of threads (0 = automatic), got {threads!r}")
-    cols = list(columns) if columns is not None else None
-    wdict = dict(where) if where else None
+    threads = _check_threads(threads)
     with _File(source, verify_crc) as f:  # fail now, not at the first next()
-        wide, _, _, _, _ = _scan_request(f, cols)
-        f.bound(start, "start")
-        f.bound(end, "end")
-        if wdict is not None:
-            _compile_scan_where(f, wide, wdict, as_float)
-    return _scan_blocks(source, cols, start, end, wdict, as_arrow, as_float, int(threads), verify_crc)
+        plan = _scan_plan(f, list(columns) if columns is not None else None, dict(where) if where else None)
+        keep: list[Any] = []
+        o = _options(plan[0], start, end, AURA_VIEW_LEVELS if f.ngroups else AURA_VIEW_TABLE, 0, 1, verify_crc, keep)
+        ptr = c_void_p()
+        rc = f.lib.aura_scan_open(byref(ptr), f.ptr, byref(o))
+        if rc != 0:
+            raise _read_error(rc)
+        f.lib.aura_scan_close(ptr)
+    return _scan_blocks(source, plan, start, end, dict(where) if where else None, as_arrow, as_float, threads,
+                        verify_crc)
 
 
-def _compile_scan_where(
-    f: _File, wide: dict[str, Any] | None, where: dict[str, Any], as_float: bool
-) -> tuple[
-    list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]],
-    list[tuple[str, Callable[[Any], np.ndarray]]],
-    bool,
-]:
-    natural = list(wide["order"]) if wide is not None else [f.names[i] for i in f.column_order()]
-    known = set(natural)
-    wide_levels = _wide_level_names(wide) if wide is not None else set()
-    name_to_idx = {nm: i for i, nm in enumerate(f.names)}
-    axis0_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
-    wide_lvl_where: list[tuple[str, Callable[[Any], np.ndarray]]] = []
-    impossible = False
-    for w_nm, w_val in where.items():
-        if w_nm not in known:
-            raise KeyError(f"no column named {w_nm!r}; available: {natural}")
-        if wide is not None and w_nm in wide_levels:
-            u_fn, imp = _compile_where_unfolded(w_nm, w_val, *_unfolded_ticks(f, wide, w_nm, as_float))
-            wide_lvl_where.append((w_nm, u_fn))
-            impossible = impossible or imp
-        else:
-            w_idx = name_to_idx[w_nm]
-            if f.sc.columns[w_idx].axis == 1:
-                raise ValueError(f"where cannot filter level column {w_nm!r} in scan() of a two-level book")
-            fn0, imp = _compile_where_column(f, w_idx, w_val)
-            axis0_where.append((w_idx, fn0))
-            impossible = impossible or imp
-    return axis0_where, wide_lvl_where, impossible
-
-
-def _scan_request(f: _File, columns: list[str] | None) -> tuple[dict[str, Any] | None, list[str], list[str], list[str], list[str]]:
-    """(wide-book metadata or None, stored columns to decode, output names, message names, level names)."""
-    natural = [f.names[i] for i in f.column_order()]
+def _scan_plan(f: _File, columns: list[str] | None, where: dict[str, Any] | None) \
+        -> tuple[list[str], list[str], list[str], list[str]]:
+    """(stored columns to decode, output names, message names, level names) of a scan."""
     wide = f.book if (f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2) else None
-    if wide is not None:
-        # a wide snapshot table stored as an order book: decode its level rows, yield the wide columns
-        final_req, msg, lvl = _wide_request(wide, columns)
-        levels = wide["bids"] + wide["asks"]
-        req = msg + [wide[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
-        return wide, req, final_req, msg, lvl
-    req = list(columns) if columns is not None else natural
-    for nm in req:
-        if nm not in natural:
-            raise KeyError(f"no column named {nm!r}; available: {natural}")
-    if len(set(req)) != len(req):
-        raise ValueError("`columns` lists a name twice")
-    return None, req, req, [], []
+    natural = list(wide["order"]) if wide is not None else [f.names[i] for i in f.order()]
+    req = _requested(f, natural, columns)
+    _check_where(f, natural, where)
+    levels = _wide_level_names(wide) if wide is not None else set()
+    for nm in where or ():
+        if nm not in levels and f.sc.columns[f.names.index(nm)].axis == 1:
+            raise ValueError(f"where cannot filter level column {nm!r} in scan() of a two-level book")
+    if wide is None:
+        return list(dict.fromkeys(req + list(where or ()))), req, [], []
+    msg = [nm for nm in req if nm not in levels]
+    lvl = [nm for nm in req if nm in levels]
+    wmsg = [nm for nm in where or () if nm not in levels]
+    wlvl = [nm for nm in where or () if nm in levels]
+    return _wide_stored(wide, list(dict.fromkeys(msg + wmsg)), lvl + wlvl), req, msg, lvl
 
 
-def _extract_block_column(f: _File, bc: Any, i: int, pr: int, cr: int) -> tuple[np.ndarray, np.ndarray | None]:
-    sl = f.sc.columns[i]
-    nr = pr if sl.axis == 0 else cr
-    kind = int(sl.phys_kind)
-    ptr = bc.cols[i]
-    if kind in (AURA_KIND_INT64, AURA_KIND_FLOAT64):
-        arr = _c_view(ptr, ctypes.c_double if bc.col_is_f64[i] else ctypes.c_int64, (nr,))
-        if bc.hi[i]:  # low and high words of a column with values beyond int64
-            arr = np.stack([arr, _c_view(bc.hi[i], ctypes.c_int64, (nr,))], axis=1)
-    elif kind == AURA_KIND_BOOL:
-        arr = _c_view(ptr, c_uint8, (nr,)).astype(np.bool_)
-    elif kind == AURA_KIND_BYTES16 and sl.text_form:  # UUID text: 16 bytes and the exception word per row
-        arr = np.concatenate([_c_view(ptr, ctypes.c_int64, (nr, 2)), _c_view(bc.hi[i], ctypes.c_int64, (nr, 1))],
-                             axis=1)
-    elif kind == AURA_KIND_BYTES16:
-        arr = _c_view(ptr, c_uint8, (nr, 16))
-    else:
-        arr = _c_view(ptr, ctypes.c_int32, (nr,))
-    nb = None
-    if sl.column_flags & AURA_COL_NULLABLE and bc.nulls[i]:
-        nb = _c_view(bc.nulls[i], c_uint8, (nr,))
-    return arr, nb
-
-
-def _scan_blocks(source: Any, columns: list[str] | None, start: Any, end: Any, where: dict[str, Any] | None,
-                 as_arrow: bool, as_float: bool, threads: int, verify_crc: bool) -> Iterator[Any]:
+def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[str]], start: Any, end: Any,
+                 where: dict[str, Any] | None, as_arrow: bool, as_float: bool, threads: int,
+                 verify_crc: bool) -> Iterator[Any]:
+    stored, req, msg, lvl = plan
     f = _File(source, verify_crc)
-    f.threads = threads
+    sc = c_void_p()
     try:
-        wide, req, final_req, msg, lvl = _scan_request(f, columns)
-        axis0_where: list[tuple[int, Callable[[np.ndarray, np.ndarray | None], np.ndarray]]] = []
-        wide_lvl_where: list[tuple[str, Callable[[Any], np.ndarray]]] = []
-        if where is not None:
-            axis0_where, wide_lvl_where, impossible = _compile_scan_where(f, wide, where, as_float)
-            if impossible:
-                return
-        wide_unfold_cols = list(dict.fromkeys(lvl + [nm for nm, _ in wide_lvl_where]))
-        if wide is not None and wide_unfold_cols and len(wide_unfold_cols) != len(lvl):
-            levels = wide["bids"] + wide["asks"]
-            req = msg + [wide[k] for k, tag in (("price", "px"), ("qty", "qt"))
-                         if any(d[tag] in wide_unfold_cols for d in levels)]
-
-        t_lo, t_hi, b0_val, b1_val, _, _ = f.select_time(start, end)
-        if b0_val >= b1_val:
-            return
-        filtering = t_lo is not None or t_hi is not None
-        name_to_idx = {nm: i for i, nm in enumerate(f.names)}
-        want = [name_to_idx[nm] for nm in req]
-        where_columns = {idx for idx, _ in axis0_where}
-        decode = sorted(set(want) | where_columns | ({f.ts_idx} if filtering else set()))  # type: ignore[arg-type]
-        phase1_columns = sorted(where_columns | ({f.ts_idx} if (filtering and axis0_where) else set()))
-        other_columns = sorted(set(decode) - set(phase1_columns))
-
-        fmask = AuraMaskC.of(i for i in decode if _column_out_f64(f, i, as_float))
-        wmask = AuraMaskC.of(decode)
-        wmask_p1 = AuraMaskC.of(phase1_columns) if phase1_columns else None
-        wmask_p2 = AuraMaskC.of(other_columns) if other_columns else None
-        use_ring_scanner = not phase1_columns
-        sc_ptr = c_void_p()
-        bbuf = None
-        if use_ring_scanner:
-            _check(f.lib.aura_scanner_open(
-                byref(sc_ptr), f.ptr, b0_val, b1_val, byref(wmask), byref(fmask), int(threads), int(verify_crc)
-            ), "scan failed")
-        else:
-            bbuf = f.lib.aura_block_buf_create(byref(f.sc), byref(fmask))
-            if not bbuf:
-                raise MemoryError("could not allocate a scan buffer")
-        consecutive_hits = 0
-        out_bbuf = POINTER(AuraBlockBufC)()
-        out_bidx = c_int64()
-        try:
-            for b in range(b0_val, b1_val):
-                raw: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
-                pm: np.ndarray | None = None
-                use_two_phase = bool(phase1_columns and (other_columns or f.ngroups > 0) and consecutive_hits < 2)
-
-                if use_two_phase:
-                    assert wmask_p1 is not None and bbuf is not None
-                    _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask_p1), bbuf, int(verify_crc)), "scan failed")
-                    bc = bbuf.contents
-                    pr, cr = int(bc.parent_rows), int(bc.child_rows)
-                    for i in phase1_columns:
-                        raw[i] = _extract_block_column(f, bc, i, pr, cr)
-                    pm = np.ones(pr, dtype=np.bool_)
-                    if filtering:
-                        tm = _time_mask(f, raw[f.ts_idx][0], raw[f.ts_idx][1], t_lo, t_hi)  # type: ignore[index]
-                        if tm is not None:
-                            pm &= tm
-                    for w_idx, w_fn in axis0_where:
-                        pm &= w_fn(raw[w_idx][0], raw[w_idx][1])
-                    if not pm.any():
-                        consecutive_hits = 0
-                        continue
-                    consecutive_hits += 1
-                    if other_columns or f.ngroups > 0:
-                        m2 = wmask_p2 if wmask_p2 is not None else AuraMaskC()
-                        _check(f.lib.aura_file_scan_block(f.ptr, b, byref(m2), bbuf, 0), "scan failed")
-                        bc = bbuf.contents
-                        for i in other_columns:
-                            raw[i] = _extract_block_column(f, bc, i, pr, cr)
-                    counts = [_c_view(bc.group_counts[g], c_int64, (pr,)) for g in range(f.ngroups)]
-                    if pm.all():
-                        pm = None
-                else:
-                    if use_ring_scanner:
-                        s_rc = int(f.lib.aura_scanner_next(sc_ptr, byref(out_bbuf), byref(out_bidx)))
-                        if s_rc < 0:
-                            _check(s_rc, "scan failed")
-                        if s_rc == 0:
-                            break
-                        bc = out_bbuf.contents
-                    else:
-                        assert bbuf is not None
-                        _check(f.lib.aura_file_scan_block(f.ptr, b, byref(wmask), bbuf, int(verify_crc)), "scan failed")
-                        bc = bbuf.contents
-                    pr, cr = int(bc.parent_rows), int(bc.child_rows)
-                    for i in decode:
-                        raw[i] = _extract_block_column(f, bc, i, pr, cr)
-                    counts = [_c_view(bc.group_counts[g], c_int64, (pr,)) for g in range(f.ngroups)]
-                    if filtering or axis0_where:
-                        pm_cur: np.ndarray | None = None
-                        if filtering:
-                            pm_cur = _time_mask(f, raw[f.ts_idx][0], raw[f.ts_idx][1], t_lo, t_hi)  # type: ignore[index]
-                        for w_idx, w_fn in axis0_where:
-                            wm = w_fn(raw[w_idx][0], raw[w_idx][1])
-                            pm_cur = wm if pm_cur is None else (pm_cur & wm)
-                        if pm_cur is not None:
-                            if not pm_cur.any():
-                                consecutive_hits = 0
-                                continue
-                            consecutive_hits += 1
-                            if not pm_cur.all():
-                                pm = pm_cur
-
-                if pm is not None:
-                    cm = np.repeat(pm, sum(counts)) if f.ngroups > 0 else None
-                    for i in want:
-                        arr, nb = raw[i]
-                        m = pm if f.sc.columns[i].axis == 0 else cm
-                        raw[i] = (arr[m], nb[m] if nb is not None else None)
-                    counts = [ga[pm] for ga in counts]
-
-                out: dict[str, Any] = {}
-                msg_set = set(msg) if wide is not None else set()
-                if wide is not None and wide_lvl_where:
-                    lvl_np: dict[str, Any] = {}
-                    for nm, i in zip(req, want):
-                        if nm not in msg_set:
-                            arr, nb = raw[i]
-                            lvl_np[nm] = np.asarray(_finish_numpy(f, i, arr, nb, as_float))
-                    unfolded = _unfold_wide(
-                        wide, wide_unfold_cols, lvl_np.get(wide["price"]), lvl_np.get(wide["qty"]),
-                        counts[0], counts[1], False,
-                    )
-                    w_mask = np.ones(len(counts[0]), dtype=np.bool_)
-                    for w_nm, u_fn in wide_lvl_where:
-                        w_mask &= u_fn(unfolded[w_nm])
-                    if not w_mask.any():
-                        continue
-                    parts = {}
-                    for nm in msg:
-                        i = name_to_idx[nm]
-                        arr, nb = raw[i]
-                        if not w_mask.all():
-                            arr = arr[w_mask]
-                            nb = nb[w_mask] if nb is not None else None
-                        parts[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
-                    for nm in lvl:
-                        v_col = unfolded[nm][w_mask] if not w_mask.all() else unfolded[nm]
+        keep: list[Any] = []
+        wide = f.book if msg or lvl else None
+        o = _options(stored, start, end, AURA_VIEW_LEVELS if f.ngroups else AURA_VIEW_TABLE, _flags(as_arrow, as_float),
+                     threads, verify_crc, keep)
+        rc = f.lib.aura_scan_open(byref(sc), f.ptr, byref(o))
+        if rc != 0:
+            raise _read_error(rc)
+        res, blk = c_void_p(), c_int64()
+        while True:
+            rc = f.lib.aura_scan_next(sc, byref(res), byref(blk))
+            if rc < 0:
+                raise _read_error(rc)
+            if rc == 0:
+                break
+            r = _Result(f.lib, res, o.out_flags, owned=False)
+            counts = [r.counts(g) for g in range(f.ngroups)]
+            if wide is not None:
+                parts = _wide_parts(f, r, list(dict.fromkeys(msg + [n for n in where or () if n in stored])),
+                                    list(dict.fromkeys(lvl + [n for n in where or () if n not in stored])), as_arrow)
+            else:
+                parts = _wrap(f, r, as_arrow)
+            if where:
+                m = np.ones(r.rows, np.bool_)
+                by = {c.name.decode("utf-8"): c for c in r.cols}
+                for nm, val in where.items():
+                    if wide is not None and nm not in by:
+                        col = parts[nm]
                         if as_arrow:
-                            is_m = isinstance(v_col, np.ma.MaskedArray)
-                            vd = np.ascontiguousarray(v_col.data if is_m else v_col)
-                            vm = np.asarray(np.ma.getmaskarray(v_col), dtype=np.bool_) if is_m else None
-                            parts[nm] = pa.Array.from_buffers(
-                                pa.from_numpy_dtype(vd.dtype), len(vd), [_validity(vm), pa.py_buffer(vd)]
-                            )
-                        else:
-                            parts[nm] = v_col
-                    final = {nm: parts[nm] for nm in final_req}
-                    yield pa.RecordBatch.from_arrays(list(final.values()), names=list(final.keys())) if as_arrow else final
-                    continue
-
-                for nm, i in zip(req, want):
-                    arr, nb = raw[i]
-                    if wide is not None and nm not in msg_set:
-                        out[nm] = np.asarray(_finish_numpy(f, i, arr, nb, as_float))
+                            col = np.ma.masked_array(col.to_numpy(zero_copy_only=False), mask=col.is_null().to_numpy())
+                        px = any(d["px"] == nm for d in wide["bids"] + wide["asks"])
+                        src = by[wide["price"] if px else wide["qty"]]
+                        ticks = src.values_type == T.T_INT64 and int(src.type.type) != T.T_INT64
+                        m &= _match_unfolded(nm, val, col, wide.get("missing") == "nan",
+                                             int(f.sc.columns[src.column].scale) if ticks else None)
                     else:
-                        out[nm] = _finish_arrow(f, i, arr, nb) if as_arrow else _finish_numpy(f, i, arr, nb, as_float)
-                if wide is not None:
-                    parts = {nm: out[nm] for nm in msg}
-                    if lvl:
-                        parts.update(_unfold_wide(wide, lvl, out.get(wide["price"]), out.get(wide["qty"]),
-                                                  counts[0], counts[1], as_arrow))
-                    final = {nm: parts[nm] for nm in final_req}
-                    yield pa.RecordBatch.from_arrays(list(final.values()), names=list(final.keys())) if as_arrow else final
+                        m &= _where_column(f, r, by[nm], val)
+                if not m.any():
                     continue
+                if not m.all():
+                    cm = np.repeat(m, sum(counts)) if f.ngroups else None
+                    for nm in list(parts):
+                        lv = wide is None and f.ngroups and f.sc.columns[f.names.index(nm)].axis == 1
+                        parts[nm] = parts[nm].filter(pa.array(cm if lv else m)) if as_arrow else \
+                            parts[nm][cm if lv else m]
+                    counts = [c[m] for c in counts]
+            out = {nm: parts[nm] for nm in req}
+            if wide is None:
                 for g in range(f.ngroups):
                     gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
                     out[f"_{gn}_count"] = pa.array(counts[g]) if as_arrow else counts[g]
-                if as_arrow and f.ngroups == 0:
-                    yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
-                else:
-                    yield out
-        finally:
-            if sc_ptr:
-                f.lib.aura_scanner_close(sc_ptr)
-            if bbuf is not None:
-                f.lib.aura_block_buf_destroy(bbuf)
+            if as_arrow and (f.ngroups == 0 or wide is not None):
+                yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
+            else:
+                yield out
     finally:
+        if sc:
+            f.lib.aura_scan_close(sc)
         f.close()
 
 
@@ -3913,12 +2589,17 @@ def _table_columns_info(f: _File, book: dict[str, Any], stored: list[dict[str, A
     return out
 
 
+def _value_of(v: Any) -> Any:
+    return int(v.i) if v.kind == AURA_V_INT else int(v.u) if v.kind == AURA_V_UINT else float(v.f)
+
+
 def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dict[str, Any]:
     """Describe a file without decoding it.
 
     Returns ``rows``, ``columns`` (name, original ``type``, physical ``storage``, ``decimals``,
     ``nullable``, chosen ``predictor``, what it ``refers_to`` and its ``compressed_bytes``), ``blocks``,
-    ``block_size``, the time column and its ``time_range``, user ``metadata`` and, for order books,
+    ``block_size``, the time column (the column ``start``/``end`` filter on: unless the writer was told,
+    the first timestamp column) and its ``time_range``, user ``metadata`` and, for order books,
     ``levels``. ``file_bytes`` is the whole file; ``overhead_bytes`` is the part that belongs to no
     column (header, block directory, row counts, order-book seeds).
 
@@ -3929,51 +2610,50 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
     """
     with _File(source, True) as f:
         lib = f.lib
-        cols = []
+        fi = AuraFileInfoC()
+        _check(lib.aura_file_info(f.ptr, byref(fi)), "info")
         sizes = (c_int64 * (f.ncolumns + 1))()
         _check(lib.aura_file_column_bytes(f.ptr, sizes), "info")
-        for i in f.column_order():
+        name = lib.aura_code_name
+        cols = []
+        for i in f.order():
             sl = f.sc.columns[i]
-            refs = [f.names[r] for r in (sl.ref_a, sl.ref_b) if r != 0xFF and r < f.ncolumns]
+            refs = [f.names[r] for r in (sl.ref_a, sl.ref_b) if r < f.ncolumns]
             cols.append({
                 "name": f.names[i],
-                "type": f.logical(i),
-                "storage": _KIND_NAMES.get(int(sl.phys_kind), str(sl.phys_kind)),
+                "type": f.logical(i)[0],
+                "storage": name(1, int(sl.phys_kind)).decode(),
                 "decimals": None if sl.scale == 255 or sl.phys_kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64)
                 or (sl.phys_kind == AURA_KIND_INT64 and sl.scale == 0) else int(sl.scale),
                 "nullable": bool(sl.column_flags & AURA_COL_NULLABLE),
                 "exceptions": bool(sl.column_flags & AURA_COL_EXCEPTIONS),
                 "level": "message" if sl.axis == 0 else "level",
-                "predictor": _OP_NAMES.get(int(sl.pred_op), str(sl.pred_op)),
+                "predictor": name(2, int(sl.pred_op)).decode(),
                 "refers_to": refs,
-                "context": _CTX_NAMES.get(int(sl.ctx_mode), str(sl.ctx_mode)),
+                "context": name(3, int(sl.ctx_mode)).decode(),
                 "compressed_bytes": int(sizes[i]),
             })
-        nblocks = int(lib.aura_file_num_blocks(f.ptr))
-        parent_rows = int(lib.aura_file_parent_rows(f.ptr))
-        child_rows = int(lib.aura_file_child_rows(f.ptr))
-        time_range = f.time_range() if f.ts_idx is not None else None
         flat_book = f.book is not None and f.book.get("layout") == "flat"
         stored = cols
         if f.book is not None and f.book.get("layout") in ("flat", "wide") and f.ngroups == 2:
             cols = _table_columns_info(f, f.book, cols)
         out = {
-            "rows": child_rows if flat_book else parent_rows,
+            "rows": int(fi.level_rows) if flat_book else int(fi.rows),
             "columns": cols,
-            "blocks": nblocks,
-            "block_size": int(f.sc.block_target),
-            "time_column": f.names[f.ts_idx] if f.ts_idx is not None else None,
-            "time_range": time_range,
+            "blocks": int(fi.blocks),
+            "block_size": int(fi.block_rows),
+            "time_column": f.names[fi.time_column] if fi.time_column >= 0 else None,
+            "time_range": (_value_of(fi.time_min), _value_of(fi.time_max)) if fi.has_time_range else None,
             "metadata": {k: v for k, v in f.meta.items() if not k.startswith("aura:")},
             "order_book": f.ngroups > 0,
-            "file_bytes": int(f.nbytes),
+            "file_bytes": int(fi.file_bytes),
         }
         out["overhead_bytes"] = out["file_bytes"] - sum(int(sizes[i]) for i in range(f.ncolumns))
         if f.ngroups > 0:
-            out["messages"] = parent_rows
-            out["levels"] = child_rows
+            out["messages"] = int(fi.rows)
+            out["levels"] = int(fi.level_rows)
             out["book_layout"] = (f.book or {}).get("layout", "nested")
             out["stored_columns"] = stored
         # Names kept for older callers
-        out["parent_rows"], out["child_rows"], out["num_blocks"] = parent_rows, child_rows, nblocks
+        out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out

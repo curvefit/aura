@@ -114,7 +114,8 @@ enum {
     AURA_ERR_SCHEMA    = -7,
     AURA_ERR_OVERFLOW  = -8,
     AURA_ERR_ISA       = -9, /* AURA_ISA names an instruction set this CPU or build does not have */
-    AURA_ERR_TYPE      = -10 /* a batch whose buffers do not fit the column types given at aura_writer_open */
+    AURA_ERR_TYPE      = -10, /* a batch whose buffers do not fit the column types given at aura_writer_open */
+    AURA_ERR_NOT_FOUND = -11  /* a read names a column the file does not have */
 };
 
 /* Logical types: what the caller's column was. Stored in every column description (docs/SPEC.md 3.3), so a
@@ -849,6 +850,146 @@ int  aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t
                        int32_t nthreads, int verify_crc);
 int  aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx);
 void aura_scanner_close(AuraScanner *sc);
+
+/* ---- Reading into typed results ---------------------------------------------------------------------------
+   aura_read decodes what a binding asks for and hands it back as one array per column in the column's own type and
+   width (Arrow layouts by default), in buffers the result owns: a binding wraps them without a copy and keeps the
+   result alive as their owner. aura_scan_* gives the same, one block at a time. After a failed call
+   aura_last_error() says why. */
+
+/* A value given by the caller: a time bound (start, end). The core converts it to the time column's own domain. */
+enum {
+    AURA_V_NONE  = 0, /* no bound */
+    AURA_V_INT   = 1, /* i: a number in the time column's own unit (a float column: its value) */
+    AURA_V_UINT  = 2, /* u: the same, unsigned */
+    AURA_V_FLOAT = 3, /* f: the same as a double (finite) */
+    AURA_V_TEXT  = 4, /* text/len: ISO 8601 ("2026-01-07T14:30:00Z", "2026-01-07T14:30:00.25+01:00"; no zone = UTC;
+                         "2026-01-07" alone is that day: midnight as a start, the whole day as an end) */
+    AURA_V_TIME  = 5, /* i seconds and nanos since the Unix epoch (a datetime of the binding) */
+    AURA_V_DATE  = 6  /* i days since the Unix epoch: midnight as a start, the whole day as an end */
+};
+typedef struct {
+    uint8_t     kind;  /* AURA_V_* */
+    uint32_t    nanos; /* AURA_V_TIME: 0 .. 999,999,999 */
+    int64_t     i;
+    uint64_t    u;
+    double      f;
+    const char *text;
+    int64_t     len;
+} AuraValue;
+
+/* What a read returns. A file written as an order book has message rows and level rows. */
+enum {
+    AURA_VIEW_TABLE  = 0, /* one row per row: a book's level rows, with its message columns repeated on them
+                             (aura_result_groups: the group of every row) */
+    AURA_VIEW_LEVELS = 1, /* a book's message columns (one row per message) and level columns (one row per level),
+                             with the levels of every message per group (aura_result_level_counts) */
+    AURA_VIEW_DEPTH  = 2  /* a book's top `depth` levels after every message: the time column, then bid_px, bid_qty,
+                             ask_px, ask_qty with `depth` values per message (list_size), best first; a level that
+                             is not there has price NaN (INT64_MIN with AURA_OUT_TICKS) and quantity 0 */
+};
+
+/* Output layouts (AuraReadOptions.out_flags); without them every column is in the Arrow layout of its type */
+enum {
+    AURA_OUT_BOOL_BYTES     = 0x100,  /* BOOL as one byte per row (0 / 1) instead of an LSB-first bitmap */
+    AURA_OUT_NULL_BYTES     = 0x200,  /* validity as one byte per row, 1 = null, instead of a bitmap (1 = valid) */
+    AURA_OUT_TICKS          = 0x400,  /* a double stored at a decimal scale (and without exceptions) as its int64
+                                         ticks (values_type INT64, the scale in the column description); a DECIMAL
+                                         stays its unscaled integer; the depth view's prices and quantities as ticks */
+    AURA_OUT_DEC_F64        = 0x800,  /* DECIMAL as the double nearest ticks / 10^scale (values_type FLOAT64) */
+    AURA_OUT_TEXT_DICT      = 0x1000, /* dictionary text (STRING, BINARY, FIXED_BINARY) as int32 ids + the file's
+                                         dictionary (a column with a text form: offsets + bytes all the same) */
+    AURA_OUT_TEXT_DICT_HELD = 0x2000, /* the same, only for the columns the caller held as a dictionary */
+    AURA_OUT_WIDE           = 0x4000  /* for bindings with wide value types only: every integer, date, time and
+                                         duration as int64 (uint64 as its bits), float16 and float32 as the equal
+                                         double, a DECIMAL of up to 8 bytes as int64 */
+};
+
+typedef struct {
+    const char *const *columns;   /* names in the order wanted; NULL = every column in the caller's order */
+    uint32_t           ncolumns;
+    const AuraValue   *start;     /* inclusive window on the time column; NULL (or AURA_V_NONE) = open */
+    const AuraValue   *end;
+    const uint8_t     *keep;      /* optional: the rows of this read (the same options without keep) to keep, one
+                                     byte each (non-zero = keep): a selection the caller made from an earlier read.
+                                     Blocks without a kept row are not decoded. */
+    int64_t            nkeep;
+    uint8_t            view;      /* AURA_VIEW_* */
+    uint32_t           depth;     /* AURA_VIEW_DEPTH: 1 .. 64 */
+    uint32_t           out_flags; /* AURA_OUT_* above */
+    int32_t            nthreads;  /* decoder threads; 0 = automatic */
+    uint8_t            verify_crc;
+} AuraReadOptions;
+
+/* One output column. Buffers belong to the AuraResult and stay valid until aura_result_free. */
+typedef struct {
+    const char    *name;
+    uint32_t       column;        /* the stored column (aura_file_schema); AURA_NO_COLUMN for the depth view's lists */
+    AuraLogical    type;          /* the column's type as written */
+    uint8_t        values_type;   /* AuraType of `values`: type.type, or INT64 (ticks), FLOAT64 (DECIMAL as doubles),
+                                     INT32 (dictionary ids) */
+    uint8_t        offsets_width; /* text: 4 when the bytes fit 2^31 - 1 and the column was not held with large
+                                     offsets, else 8 */
+    uint8_t        dict_offsets_width;
+    uint32_t       list_size;     /* AURA_VIEW_DEPTH lists: values per row; else 0 */
+    int64_t        length;
+    int64_t        null_count;
+    const void    *values;        /* fixed-width values in the type's own width (FIXED_BINARY: fixed_width bytes,
+                                     DECIMAL: dec_width bytes, two's complement); BOOL: a bitmap or bytes; text: the
+                                     bytes; NULL type: NULL */
+    const void    *offsets;       /* text: length + 1 offsets */
+    const uint8_t *validity;      /* NULL when null_count == 0; a bitmap, or bytes with AURA_OUT_NULL_BYTES */
+    const void    *dict_offsets;  /* AURA_OUT_TEXT_DICT: the dictionary, dict_len + 1 offsets and the bytes */
+    const uint8_t *dict_bytes;
+    int64_t        dict_len;
+} AuraArrayOut;
+
+typedef struct AuraResult AuraResult;
+/* opt NULL: every column, no window, the table view, 0 = automatic threads, no CRC check. Errors: AURA_ERR_NOT_FOUND
+   (a column name), AURA_ERR_ARGS (options, an unparsable bound), AURA_ERR_SCHEMA (a window on a file without a time
+   column, a book view of a plain table), AURA_ERR_CORRUPT, AURA_ERR_CRC, AURA_ERR_NOMEM. */
+int  aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
+int64_t             aura_result_rows(const AuraResult *r);       /* rows of the view (messages for LEVELS, DEPTH) */
+uint32_t            aura_result_ncolumns(const AuraResult *r);
+const AuraArrayOut *aura_result_column(const AuraResult *r, uint32_t i);
+const int64_t      *aura_result_level_counts(const AuraResult *r, uint32_t g); /* per message, group g; NULL: none */
+const uint8_t      *aura_result_groups(const AuraResult *r);     /* TABLE view of a book: the group of every row */
+void                aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t *b1); /* the blocks it read */
+void                aura_result_free(AuraResult *r);
+
+/* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); the result is
+   valid until the next call or aura_scan_close. A book is scanned in the levels view. No keep. */
+typedef struct AuraScan AuraScan;
+int  aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt);
+int  aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block); /* 1 a block, 0 done, < 0 error */
+void aura_scan_close(AuraScan *s);
+
+/* File facts */
+typedef struct {
+    uint32_t  ncolumns;
+    int64_t   rows;           /* rows (a book: messages) */
+    int64_t   level_rows;     /* a book's level rows, else 0 */
+    int64_t   blocks;
+    int32_t   groups;         /* a book's groups (sides), else 0 */
+    int64_t   file_bytes;
+    uint32_t  block_rows;     /* the writer's rows per block */
+    int32_t   time_column;    /* the stored column time windows filter on (aura_file_schema), -1 none. Unless stated,
+                                 the writer takes the first timestamp column in the caller's order. */
+    uint8_t   time_unit;      /* AURA_UNIT_* the time column counts: its type's, or guessed from its values for a plain
+                                 integer column; 4 = days (date32); 255 = none or a float column */
+    uint8_t   has_time_range; /* 1: some row has a time that is not null or NaN */
+    AuraValue time_min;       /* smallest and largest such time (AURA_V_INT, _UINT or _FLOAT in the column's domain) */
+    AuraValue time_max;
+} AuraFileInfo;
+int aura_file_info(const AuraFile *f, AuraFileInfo *out);
+/* The value of time column `column` (TIMESTAMP, DATE32/64, TIME32/64, DURATION) the moment v is exactly (for TIME and
+   DURATION columns v is a duration, AURA_V_TIME): 1 with *out; 0 when no value of the column equals it */
+int aura_file_time_ticks(const AuraFile *f, uint32_t column, const AuraValue *v, int64_t *out);
+/* out -> uint32_t[num_columns]: the stored columns in the caller's order */
+int aura_file_order(const AuraFile *f, uint32_t *out);
+enum { AURA_NAME_TYPE = 0, AURA_NAME_KIND = 1, AURA_NAME_PRED = 2, AURA_NAME_CTX = 3, AURA_NAME_TEXT_FORM = 4 };
+/* "timestamp", "int64", "step", "dt6", "template"; "?" for a code it does not know */
+const char *aura_code_name(int what, int code);
 
 /* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
 uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);

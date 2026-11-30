@@ -66,10 +66,9 @@ def test_raw_double_time_column(t):
 def test_raw_double_ranges_prune_blocks():
     t = -1000.0 + np.arange(160) * 1.5  # monotone, blocks of one sign except the one crossing zero
     b = aura.write_bytes(_table(t), ts="t", block_size=BS)
-    with aura._File(b, True) as f:
-        assert f.select_time(-950.0, -940.0)[2:4] == (2, 3)   # inside block 2 only
-        assert f.select_time(-1000.0, -999.0)[2:4] == (0, 1)
-        assert f.select_time(None, -1001.0)[2:6] == (0, 0, 0, 0)
+    assert capi.window(b, -950.0, -940.0)[:2] == (2, 3)   # inside block 2 only
+    assert capi.window(b, -1000.0, -999.0)[:2] == (0, 1)
+    assert capi.window(b, None, -1001.0) == (0, 0, 0)
     assert np.asarray(aura.read(b, start=-950.0, end=-940.0)["v"]).tolist() == [34, 35, 36, 37, 38, 39, 40]
 
 
@@ -196,11 +195,10 @@ def test_null_times_are_left_out_of_block_ranges():
     blocks = capi.parse(b, 0)["blocks"]
     assert (s64(blocks[0]["min_ts"]), s64(blocks[0]["min_ts"] + blocks[0]["span"])) == (capi.I64MAX, capi.I64MIN)
     assert (s64(blocks[2]["min_ts"]), blocks[2]["span"]) == (-3, 0)
-    with aura._File(b, True) as f:
-        assert f.block_time_range(0) is None and f.block_time_range(2) == (-3, -3)
-        for lo, hi, want in [(None, 0, (1, 3)), (-100, -30, (1, 2)), (capi.I64MIN, None, (1, 3)), (None, capi.I64MAX, (1, 3)),
-                             (-2, None, (0, 0))]:
-            assert f.select_time(lo, hi)[2:4] == want, (lo, hi)
+    assert capi.block_time_range(b, 0) is None and capi.block_time_range(b, 2) == (-3, -3)
+    for lo, hi, want in [(None, 0, (1, 3)), (-100, -30, (1, 2)), (capi.I64MIN, None, (1, 3)), (None, capi.I64MAX, (1, 3)),
+                         (-2, None, (0, 0))]:
+        assert capi.window(b, lo, hi)[:2] == want, (lo, hi)
     v = np.arange(48)
     tv = np.array([np.nan if x is None else x for x in ts])
     for lo, hi in [(None, 0), (-100, 100), (-3, -3), (-40, -40)]:
@@ -242,8 +240,7 @@ def test_a_directory_that_counts_null_times_still_reads_right():
         blk["min_ts"], blk["span"] = min(vals), max(vals) - min(vals)
     old = capi.build(c)
     assert capi.open_rc(old) == 0
-    with aura._File(old, True) as f:
-        assert f.block_time_range(0) == (0, 6)  # what the old directory says
+    assert capi.block_time_range(old, 0) == (0, 6)  # what the old directory says
     v = np.arange(len(ts))
     tv = np.array([np.nan if x is None else x for x in ts])
     for lo, hi in [(None, 4), (0, 0), (5, 6), (100, None), (7, 119), (-5, 200)]:

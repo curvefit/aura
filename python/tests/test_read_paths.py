@@ -13,19 +13,29 @@ from conftest import assert_tables_identical
 from test_book import wide_snapshots
 
 
-def _both(monkeypatch, raw, **kw):
-    """(core writes the level columns, Python unfolds the level rows) for the same read"""
-    direct = aura.read(raw, **kw)
-    with monkeypatch.context() as m:
-        m.setattr(aura, "_wide_direct_ok", lambda f, columns: False)
-        general = aura.read(raw, **kw)
-    return direct, general
+@pytest.mark.parametrize("missing,ints", [(None, False), ("nan", False), ("null", False), ("null", True), (None, True)])
+def test_wide_levels_come_back_in_every_read_form(missing, ints):
+    t = wide_snapshots(n=9000, depth=7, seed=11, missing=missing, ints=ints)
+    raw = aura.write_bytes(t, block_size=1024)
+    assert aura.info(raw)["book_layout"] == "wide"
+    ts = t["timestamp"].to_numpy()
+    lo, hi = int(ts[3000]), int(ts[5200])
+    level = [c for c in t.column_names if c not in ("timestamp", "seq")]
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    assert_tables_identical(aura.read(raw, as_arrow=True, threads=3), t)
+    win = pa.compute.and_(pa.compute.greater_equal(t["timestamp"], pa.scalar(lo, t["timestamp"].type)),
+                          pa.compute.less_equal(t["timestamp"], pa.scalar(hi, t["timestamp"].type)))
+    assert_tables_identical(aura.read(raw, start=lo, end=hi, as_arrow=True), t.filter(win))
+    cols = [level[5], "seq", level[0]]
+    assert_tables_identical(aura.read(raw, columns=cols, as_arrow=True), t.select(cols))
+    got = aura.read(raw, columns=[level[-1]], start=lo, end=hi)
+    want = t.filter(win)[level[-1]]
+    _same({"x": got[level[-1]]}, {"x": aura.read(raw, start=lo, end=hi)[level[-1]]})
+    assert np.ma.getdata(got[level[-1]]).tolist()[:5] == np.ma.getdata(
+        aura.read(raw, start=lo, end=hi)[level[-1]]).tolist()[:5] and len(got[level[-1]]) == len(want)
 
 
 def _same(a, b):
-    if isinstance(a, pa.Table):
-        assert_tables_identical(a, b)
-        return
     assert list(a) == list(b)
     for k in a:
         x, y = a[k], b[k]
@@ -34,23 +44,6 @@ def _same(a, b):
             assert np.array_equal(np.ma.getmaskarray(x), np.ma.getmaskarray(y)), k
             x, y = x.data, y.data
         assert np.array_equal(x, y, equal_nan=x.dtype.kind == "f"), k
-
-
-@pytest.mark.parametrize("missing,ints", [(None, False), ("nan", False), ("null", False), ("null", True), (None, True)])
-def test_wide_levels_written_by_the_core_match_the_python_unfold(monkeypatch, missing, ints):
-    t = wide_snapshots(n=9000, depth=7, seed=11, missing=missing, ints=ints)
-    raw = aura.write_bytes(t, block_size=1024)
-    assert aura.info(raw)["book_layout"] == "wide"
-    ts = t["timestamp"].to_numpy()
-    lo, hi = int(ts[3000]), int(ts[5200])
-    level = [c for c in t.column_names if c not in ("timestamp", "seq")]
-    for kw in (dict(), dict(as_arrow=True), dict(as_float=False), dict(as_float=False, as_arrow=True),
-               dict(start=lo, end=hi), dict(start=lo, end=hi, as_arrow=True), dict(threads=3),
-               dict(columns=[level[5], "seq", level[0]]), dict(columns=level[::-3], as_float=False),
-               dict(columns=[level[-1]], start=lo, end=hi, as_arrow=True)):
-        direct, general = _both(monkeypatch, raw, **kw)
-        _same(direct, general)
-    assert_tables_identical(aura.read(raw, as_arrow=True), t)
 
 
 def test_wide_levels_of_a_damaged_count_are_refused():
@@ -89,39 +82,34 @@ def test_integer_text_is_python_str_of_every_value():
 def test_dictionary_text_takes_entries_and_refuses_ids_outside_the_dictionary():
     import capi
     words = [b"", b"a", b"bid", b"\x00\xff", "€uro".encode()]
+    ids = [1, 0, 4, 3, 2, 2, 0, 4]
+    t = pa.table({"b": pa.array([None if k == 4 else words[i] for k, i in enumerate(ids)], pa.binary())})
+    raw = aura.write_bytes(t, ts=False)
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
+    assert aura.read(raw)["b"].tolist() == t["b"].to_pylist()
     f = capi.text_file(words, binary=True)
     try:
-        ids = np.array([1, 0, 4, 3, 2, 2, 0, 4], np.int32)
-        nb = np.array([0, 0, 0, 0, 1, 0, 0, 0], np.uint8)
-        valid = pa.py_buffer(np.packbits(nb == 0, bitorder="little"))
-        got = aura._file_text(f, 0, ids, nb, valid, True)
-        assert got.to_pylist() == [None if nb[k] else words[i] for k, i in enumerate(ids)]
-        got = aura._file_text(f, 0, ids[[0, 1, 2]], None, None, False)
-        assert got.type == pa.string() and got.to_pylist() == ["a", "", "€uro"]
-        with pytest.raises(aura.AuraError):
-            aura._file_text(f, 0, np.array([0, 5], np.int32), None, None, False)
         assert capi.form_text(f, np.array([-1], np.int32)) == -4  # AURA_ERR_CORRUPT
+        assert capi.form_text(f, np.array([0, 5], np.int32)) == -4
     finally:
         f.close()
 
 
-def test_text_offsets_switch_to_64_bits_past_two_gigabytes(monkeypatch):
-    """Arrow string arrays index bytes with int32: a column of more bytes needs large_string"""
+def test_text_offsets_are_64_bits_for_large_text_and_past_two_gigabytes():
+    """Arrow string arrays index bytes with int32: a column held with 64-bit offsets (or of more bytes) gets them"""
     import capi
-    calls = []
-    real = aura._text_buffers
-
-    def fake(call, n, total, valid, binary):
-        calls.append(total)
-        return real(call, n, total, valid, binary)
-    monkeypatch.setattr(aura, "_text_buffers", fake)
+    for typ, width in ((pa.string(), 4), (pa.large_string(), 8), (pa.large_binary(), 8)):
+        t = pa.table({"s": pa.array(["x%d" % (k % 7) for k in range(50)], typ)})
+        raw = aura.write_bytes(t, ts=False)
+        with aura._File(raw, True) as f:
+            r = aura._core_read(f, None, None, None, flags=aura._flags(True, True))
+            assert r.cols[0].offsets_width == width
+        assert_tables_identical(aura.read(raw, as_arrow=True), t)
     words = [str(x) for x in range(10)]
     f = capi.text_file(words)
     try:
         assert f.sc.columns[0].text_form == 1  # integer text
         v = np.arange(10, dtype=np.int64)
-        out = aura._file_text(f, 0, np.stack([v, np.zeros(10, np.int64)], axis=1), None, None, False)
-        assert out.to_pylist() == words and calls == [10]
         off64 = np.empty(11, np.int64)
         data = np.empty(10, np.uint8)
         assert capi.L.aura_file_text(f.ptr, 0, v.ctypes.data, None, None, 10, None, off64.ctypes.data,
