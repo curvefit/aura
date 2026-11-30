@@ -56,6 +56,7 @@ from ._core import (
     AURA_KIND_INT64,
     AURA_KIND_STR,
     AURA_MAX_COLUMNS,
+    AURA_REPLAY_GROUP_COLUMNS,
     AURA_TEXT_UUID,
     AURA_OP_AUTO,
     AURA_OP_CLAMP_HI,
@@ -3522,7 +3523,8 @@ def _read_replay(f: _File, b0: int, b1: int, threads: int, verify_crc: bool) -> 
     if f.ngroups != 2 or f.sc.key_mode != AURA_KEY_GROUP_PRICE:
         raise AuraError("replay=True needs an order-book file (written with aura.write_book)")
     ptr = c_void_p()
-    _check(f.lib.aura_file_read_replay(f.ptr, b0, b1, int(threads), int(verify_crc), byref(ptr)), "read failed")
+    _check(f.lib.aura_file_read_replay(f.ptr, b0, b1, int(threads), int(verify_crc), AURA_REPLAY_GROUP_COLUMNS,
+                                       byref(ptr)), "read failed")
     h, lib, blocks = _Replay(f.lib, ptr), f.lib, []
     for i in range(lib.aura_replay_num_blocks(ptr)):
         o = lib.aura_replay_block(ptr, i).contents

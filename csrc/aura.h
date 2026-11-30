@@ -640,10 +640,12 @@ typedef struct {
 } AuraReplayBlock;
 typedef struct AuraReplay AuraReplay;
 /* Blocks [b0, b1) of a two-sided book (AURA_KEY_GROUP_PRICE) as replay arrays, decoded by nthreads threads (0:
-   automatic). The message columns (parent axis) are decoded too, as aura_file_read_blocks writes them with
-   out_is_f64 = 0. Every buffer belongs to the result, 64-byte aligned, valid until aura_replay_free. */
+   automatic). With AURA_REPLAY_GROUP_COLUMNS in flags the message columns (parent axis) are decoded too, as
+   aura_file_read_blocks writes them with out_is_f64 = 0 (else aura_replay_group_column gives NULL). Every buffer
+   belongs to the result, 64-byte aligned, valid until aura_replay_free. */
+#define AURA_REPLAY_GROUP_COLUMNS 0x1u
 int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
-                          AuraReplay **out);
+                          uint32_t flags, AuraReplay **out);
 int64_t                aura_replay_num_blocks(const AuraReplay *r);
 const AuraReplayBlock *aura_replay_block(const AuraReplay *r, int64_t i);
 int64_t                aura_replay_groups(const AuraReplay *r);
@@ -674,6 +676,163 @@ int  aura_replay_book_best(const AuraReplayBook *b, AuraBest *out);
 int  aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_price, int64_t *bid_size,
                           int64_t *ask_price, int64_t *ask_size);
 void aura_replay_book_close(AuraReplayBook *b);
+
+/* One row at a time in the caller's own loop (docs/replay.md, "One row at a time"): the state of a block's book as
+   a small struct the caller keeps as a local variable, and an inline step that applies one row of the block's
+   arrays and keeps the best of both sides. Per row: one store, the row's side from its index, the sizes at the
+   bests by two selects, and one rare branch for a row that beats or empties its side's best. The struct is a value:
+   the calls between blocks and groups take it and return it, so its fields stay in registers across the caller's
+   loop. An empty side has index `levels` on both sides, and book[levels] is always 0, so book[bid] and book[ask]
+   are the sizes at the bests in every case.
+   The step does no checks: the arrays of aura_file_read_replay hold only indexes below the block's levels (the
+   reader refuses a file before handing out any other), and the book must have room for levels + 1 sizes.
+   AuraStep is for blocks with size_width 32, AuraStep64 for size_width 64. */
+typedef struct {
+    uint32_t *book;               /* levels + 1 sizes by index; book[levels] stays 0 */
+    int64_t   bid, ask;           /* the best indexes: bid < bid_levels <= ask < levels, or levels for an empty side */
+    int64_t   bid_size, ask_size; /* the sizes at them (0 for an empty side); kept by aura_step, not aura_step_levels */
+    int64_t   bid_levels, levels; /* index < bid_levels: a bid; bid_levels <= index < levels: an ask */
+} AuraStep;
+typedef struct {
+    int64_t *book;
+    int64_t  bid, ask;
+    int64_t  bid_size, ask_size;
+    int64_t  bid_levels, levels;
+} AuraStep64;
+#if defined(__GNUC__) || defined(__clang__)
+#define AURA_STEP_RARE_(x) __builtin_expect(!!(x), 0)
+#define AURA_STEP_COLD_ static __attribute__((noinline, cold, unused)) /* the rare walk out of the loop */
+#define AURA_STEP_FN_ static inline __attribute__((unused)) /* unused is no warning in a single-file build */
+#else
+#define AURA_STEP_RARE_(x) (x)
+#define AURA_STEP_COLD_ static inline
+#define AURA_STEP_FN_ static inline
+#endif
+/* The next resting level above k on its side (end: the side's end), or none. Eight levels per step across a run of
+   empty ones (a book whose table holds prices far from the touch has long runs) */
+AURA_STEP_COLD_ int64_t aura_step_walk_(const uint32_t *book, int64_t k, int64_t end, int64_t none) {
+    k++;
+    while (k + 8 <= end && !(book[k] | book[k + 1] | book[k + 2] | book[k + 3] | book[k + 4] | book[k + 5] |
+                             book[k + 6] | book[k + 7]))
+        k += 8;
+    while (k < end && book[k] == 0) k++;
+    return k < end ? k : none;
+}
+AURA_STEP_COLD_ int64_t aura_step64_walk_(const int64_t *book, int64_t k, int64_t end, int64_t none) {
+    k++;
+    while (k + 4 <= end && book[k] <= 0 && book[k + 1] <= 0 && book[k + 2] <= 0 && book[k + 3] <= 0) k += 4;
+    while (k < end && book[k] <= 0) k++;
+    return k < end ? k : none;
+}
+/* The state at the start of block o: book (room for o->levels + 1 sizes) loaded with o->start, the bests found.
+   A NULL argument or a block of the other size width gives a state with book NULL. Inline like the step, so the
+   state never leaves the caller's registers (a call that returned it through memory would keep it there). */
+AURA_STEP_FN_ AuraStep aura_step_start(const AuraReplayBlock *o, uint32_t *book) {
+    AuraStep s = {0, 0, 0, 0, 0, 0, 0};
+    if (!o || !book || o->size_width != 32) return s;
+    const uint32_t *st = (const uint32_t *)o->start;
+    const int64_t nb = o->bid_levels, nt = o->levels;
+    for (int64_t k = 0; k < nt; k++) book[k] = st[k];
+    book[nt] = 0;
+    s.book = book;
+    s.bid_levels = nb;
+    s.levels = nt;
+    s.bid = nb > 0 && book[0] ? 0 : aura_step_walk_(book, 0, nb, nt);
+    s.ask = nb < nt && book[nb] ? nb : aura_step_walk_(book, nb, nt, nt);
+    s.bid_size = (int64_t)book[s.bid];
+    s.ask_size = (int64_t)book[s.ask];
+    return s;
+}
+AURA_STEP_FN_ AuraStep64 aura_step64_start(const AuraReplayBlock *o, int64_t *book) {
+    AuraStep64 s = {0, 0, 0, 0, 0, 0, 0};
+    if (!o || !book || o->size_width != 64) return s;
+    const int64_t *st = (const int64_t *)o->start;
+    const int64_t nb = o->bid_levels, nt = o->levels;
+    for (int64_t k = 0; k < nt; k++) book[k] = st[k];
+    book[nt] = 0;
+    s.book = book;
+    s.bid_levels = nb;
+    s.levels = nt;
+    s.bid = nb > 0 && book[0] > 0 ? 0 : aura_step64_walk_(book, 0, nb, nt);
+    s.ask = nb < nt && book[nb] > 0 ? nb : aura_step64_walk_(book, nb, nt, nt);
+    s.bid_size = book[s.bid];
+    s.ask_size = book[s.ask];
+    return s;
+}
+/* After the rows of a group with clears: the n indexes of its clears (o->clear_index[k] for the group's entries) set
+   to 0. Clears only empty levels, so a best stays, or (emptied) walks upward from where it was. */
+AURA_STEP_FN_ AuraStep aura_step_clear(AuraStep s, const uint32_t *index, int64_t n) {
+    for (int64_t k = 0; k < n; k++) s.book[index[k]] = 0;
+    if (s.bid < s.levels && !s.book[s.bid]) s.bid = aura_step_walk_(s.book, s.bid, s.bid_levels, s.levels);
+    if (s.ask < s.levels && !s.book[s.ask]) s.ask = aura_step_walk_(s.book, s.ask, s.levels, s.levels);
+    s.bid_size = (int64_t)s.book[s.bid];
+    s.ask_size = (int64_t)s.book[s.ask];
+    return s;
+}
+AURA_STEP_FN_ AuraStep64 aura_step64_clear(AuraStep64 s, const uint32_t *index, int64_t n) {
+    for (int64_t k = 0; k < n; k++) s.book[index[k]] = 0;
+    if (s.bid < s.levels && s.book[s.bid] <= 0) s.bid = aura_step64_walk_(s.book, s.bid, s.bid_levels, s.levels);
+    if (s.ask < s.levels && s.book[s.ask] <= 0) s.ask = aura_step64_walk_(s.book, s.ask, s.levels, s.levels);
+    s.bid_size = s.book[s.bid];
+    s.ask_size = s.book[s.ask];
+    return s;
+}
+/* Apply one row (index, size of a size_width 32 block) and keep both bests and their sizes */
+AURA_STEP_FN_ void aura_step(AuraStep *s, uint32_t index, uint32_t size) {
+    const int64_t n = (int64_t)index;
+    const int ask = n >= s->bid_levels;
+    const int64_t cur = ask ? s->ask : s->bid;
+    s->book[n] = size;
+    s->bid_size = n == s->bid ? (int64_t)size : s->bid_size;
+    s->ask_size = n == s->ask ? (int64_t)size : s->ask_size;
+    /* a row that rests below its side's best, or that empties it. The one compare also takes a row that empties a
+       level below the best (one that was not resting): its walk finds the same best. Sending those back with a
+       second test costs one more instruction on every row (measured), more than the walks it saves. */
+    if (AURA_STEP_RARE_(n < cur + (size == 0))) {
+        const int64_t b = size ? n : aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+        const int64_t q = (int64_t)s->book[b];
+        if (ask) { s->ask = b; s->ask_size = q; }
+        else { s->bid = b; s->bid_size = q; }
+    }
+}
+/* The same without the sizes: bid_size and ask_size are not kept; the sizes at the bests are book[bid], book[ask] */
+AURA_STEP_FN_ void aura_step_levels(AuraStep *s, uint32_t index, uint32_t size) {
+    const int64_t n = (int64_t)index;
+    const int ask = n >= s->bid_levels;
+    const int64_t cur = ask ? s->ask : s->bid;
+    s->book[n] = size;
+    if (AURA_STEP_RARE_(n < cur + (size == 0))) {
+        const int64_t b = size ? n : aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+        if (ask) s->ask = b;
+        else s->bid = b;
+    }
+}
+/* aura_step for a size_width 64 block (a size above 0 rests) */
+AURA_STEP_FN_ void aura_step64(AuraStep64 *s, uint32_t index, int64_t size) {
+    const int64_t n = (int64_t)index;
+    const int ask = n >= s->bid_levels;
+    const int64_t cur = ask ? s->ask : s->bid;
+    s->book[n] = size;
+    s->bid_size = n == s->bid ? size : s->bid_size;
+    s->ask_size = n == s->ask ? size : s->ask_size;
+    if (AURA_STEP_RARE_(n < cur + (size <= 0))) {
+        const int64_t b = size > 0 ? n : aura_step64_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+        const int64_t q = s->book[b];
+        if (ask) { s->ask = b; s->ask_size = q; }
+        else { s->bid = b; s->bid_size = q; }
+    }
+}
+AURA_STEP_FN_ void aura_step64_levels(AuraStep64 *s, uint32_t index, int64_t size) {
+    const int64_t n = (int64_t)index;
+    const int ask = n >= s->bid_levels;
+    const int64_t cur = ask ? s->ask : s->bid;
+    s->book[n] = size;
+    if (AURA_STEP_RARE_(n < cur + (size <= 0))) {
+        const int64_t b = size > 0 ? n : aura_step64_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+        if (ask) s->ask = b;
+        else s->bid = b;
+    }
+}
 
 /* Zero-allocation L2-resident block scan & multi-core prefetching ring scanner */
 AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);
