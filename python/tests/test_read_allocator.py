@@ -47,6 +47,7 @@ class _Strict:
     def __init__(self) -> None:
         self.held: dict[int, pa.Buffer] = {}
         self.given = 0
+        self.nbytes = 0
         self.unknown: list[int] = []
 
     def make(self) -> C.AuraAllocatorC:
@@ -55,6 +56,7 @@ class _Strict:
             assert b.address % 64 == 0
             self.held[b.address] = b
             self.given += 1
+            self.nbytes += nbytes
             return b.address
 
         def free(_ctx, p):
@@ -105,6 +107,27 @@ def test_every_buffer_goes_back_to_the_allocator_that_gave_it(monkeypatch, which
     del got, want
     gc.collect()
     assert not strict.held and not strict.unknown, (len(strict.held), strict.unknown)
+
+
+def test_a_read_of_level_columns_alone_builds_no_list_of_messages(monkeypatch) -> None:
+    """The table view of an update book repeats a message's values on its level rows through a list of 8 bytes per
+    row (the message of every row). A read of level columns alone (one price column) does not need it: it was a
+    fifth of such a read. What the read takes from the allocator is then the column, the group of every row and
+    the two counts per message."""
+    t = _book(60_000)
+    data = aura.write_book(None, t)
+    rows, messages = 60_000, 30_000
+    took = {}
+    for cols in (["price"], ["price", "ts"]):
+        strict = _Strict()
+        monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+        got = aura.read(data, columns=cols, as_arrow=True)
+        assert got.num_rows == rows and np.array_equal(got["price"].to_numpy(), t["price"])
+        took[len(cols)] = strict.nbytes
+        del got
+    slack = 16 * 192  # every buffer is rounded up to 64 bytes and has 64 more
+    assert took[1] <= 8 * rows + rows + 2 * 8 * messages + slack, took
+    assert took[2] >= took[1] + 2 * 8 * rows, took  # the message column and the list
 
 
 def test_a_results_memory_is_in_arrows_pool_while_it_lives() -> None:

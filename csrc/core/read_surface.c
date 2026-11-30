@@ -1663,16 +1663,36 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
             /* messages of many level rows (snapshot books) repeat their values in runs; short ones (update books)
                gather them by row index, which costs less than a run per message */
             long_runs = !keep && nc >= 8 * np;
+            /* the message of every row is wanted by a message column of the read (gathered by it) and by the
+               caller's selection; a read of level columns alone (one price column of an update book) skips the
+               8 bytes per row, which cost it as much as a fifth of the whole read. The list is a temporary of
+               the caller's allocator: memory the size of a result column, fresh from the system on every read
+               otherwise. */
+            int need_msg = keep != NULL;
+            for (uint32_t k = 0; k < P->ncols && !need_msg; k++)
+                need_msg = P->cols[k] < DERIVED_REF && s->columns[P->cols[k]].axis == 0;
             fgrp = (uint8_t *)res_alloc(r, (size_t)(nc ? nc : 1));
-            fmsg = long_runs ? NULL : (int64_t *)malloc(sizeof(int64_t) * (size_t)(nc ? nc : 1));
-            if (!fgrp || (!long_runs && !fmsg)) { rc = AURA_ERR_NOMEM; goto done; }
+            fmsg = (long_runs || !need_msg) ? NULL : (int64_t *)ra_alloc(res_al(r), sizeof(int64_t) * (size_t)(nc ? nc : 1));
+            if (!fgrp || (!long_runs && need_msg && !fmsg)) { rc = AURA_ERR_NOMEM; goto done; }
             int64_t q = 0;
+            const int ng = s->num_groups;
+            const int64_t *cg[AURA_MAX_GROUPS]; /* local: the byte stores below may alias anything else */
+            for (int g = 0; g < ng; g++) cg[g] = r->counts[g];
             for (int64_t k2 = 0; k2 < np; k2++) {
-                int64_t m = pidx ? pidx[k2] : k2;
-                for (int g = 0; g < s->num_groups; g++) {
-                    int64_t cnt = r->counts[g][k2];
-                    if (cnt < 0 || cnt > nc - q) { rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
+                const int64_t m = pidx ? pidx[k2] : k2;
+                for (int g = 0; g < ng; g++) {
+                    const int64_t cnt = cg[g][k2];
+                    if ((uint64_t)cnt > (uint64_t)(nc - q)) { rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
                     if (long_runs) { memset(fgrp + q, g, (size_t)cnt); q += cnt; continue; }
+                    if (!fmsg) {
+                        /* a few rows a group: eight bytes at once (the buffer has 64 beyond its rows), the rest
+                           of a long group after them */
+                        const uint64_t pat = 0x0101010101010101ull * (uint64_t)g;
+                        memcpy(fgrp + q, &pat, 8);
+                        if (cnt > 8) memset(fgrp + q + 8, g, (size_t)(cnt - 8));
+                        q += cnt;
+                        continue;
+                    }
                     for (int64_t j = 0; j < cnt; j++) { fmsg[q] = m; fgrp[q] = (uint8_t)g; q++; }
                 }
             }
@@ -1727,7 +1747,7 @@ done:
     free(pk);
     free(pidx);
     free(cidx);
-    free(fmsg);
+    ra_free(res_al(r), fmsg);
     free(mstart);
     free(wbase[0]);
     free(wbase[1]);
