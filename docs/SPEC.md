@@ -870,7 +870,8 @@ column moves at most once and never behind a column that moves. A number column 
 columns `(a, b)` whose product lands within 1/16 of `x` on 6 of 8 spread rows (`PRODUCT` at the writer's scale
 shift for a decimal `x`, `FLOAT_EXPR a * b` for a raw float `x`), `a` or `b` stored after `x`: the 6 nearest pairs
 are priced and `x` moves behind the later of the two when the product is cheaper than `x` on its own by at least
-1% (tables of at most 64 number columns; the screen is cubic in their number). The file keeps every column's caller position (3.3), so the order is invisible to
+1% (the pairs found as the column planner's screens find them: a factor among the six whose ratio to `x` varies
+least, after a log test on the 8 rows; an `x` that varies by less than 1/16 there is not tried). The file keeps every column's caller position (3.3), so the order is invisible to
 a reader of the table. Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
