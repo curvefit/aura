@@ -1217,9 +1217,10 @@ typedef struct {
     uint32_t  ncols;
     AuraMask  want;    /* decode set: outputs plus the time column of a window */
     Window    W;
+    RowFilter *flt;    /* a scan's row filter (aura_scan_open) */
 } ReadPlan;
 
-static void plan_free(ReadPlan *P) { free(P->cols); P->cols = NULL; }
+static void plan_free(ReadPlan *P) { free(P->cols); P->cols = NULL; filter_free(P->flt); P->flt = NULL; }
 
 static int plan_open(const AuraFile *f, const AuraReadOptions *opt, ReadPlan *P, int64_t *b0, int64_t *b1) {
     memset(P, 0, sizeof *P);
@@ -1515,19 +1516,6 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
             }
         }
     }
-    if (rc == AURA_OK && P->o.keep) {
-        if (!pk && !(pk = (uint8_t *)malloc((size_t)(np ? np : 1)))) rc = AURA_ERR_NOMEM;
-        else {
-            int64_t cnt = 0;
-            for (int64_t i = 0; i < np && rc == AURA_OK; i++) {
-                if (P->W.active && !pk[i]) continue;
-                if (cnt >= P->o.nkeep) rc = terr(AURA_ERR_ARGS, "the row selection is shorter than the rows of the read");
-                else pk[i] = P->o.keep[cnt++] != 0;
-                if (!P->W.active) (void)0;
-            }
-            if (rc == AURA_OK && cnt != P->o.nkeep) rc = terr(AURA_ERR_ARGS, "the row selection is longer than the rows of the read");
-        }
-    }
     if (rc == AURA_OK) rc = keep_index(pk, np, &pidx, &n);
     const uint32_t nout = (ts >= 0 ? 1u : 0u) + 4u;
     if (rc == AURA_OK && !(r = result_new(P, nout))) rc = AURA_ERR_NOMEM;
@@ -1572,21 +1560,23 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
     return AURA_OK;
 }
 
-int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
-    if (!f || !out) return AURA_ERR_ARGS;
+/* A read of the blocks [lo, hi) of the window (the rows a filter keeps: keep, one byte per row of the same read
+   without it, NULL = all) */
+static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_t *keep, int64_t nkeep, int64_t lo,
+                     int64_t hi, AuraResult **out) {
     *out = NULL;
-    g_last_error[0] = 0;
     ReadPlan P;
     int64_t b0, b1;
     int rc = plan_open(f, opt, &P, &b0, &b1);
     if (rc != AURA_OK) { plan_free(&P); return rc; }
+    if (b0 < lo) b0 = lo;
+    if (b1 > hi) b1 = hi;
+    if (b1 < b0) b1 = b0;
     if (P.o.view == AURA_VIEW_DEPTH) { rc = read_depth(&P, b0, b1, out); plan_free(&P); return rc; }
     const AuraSchema *s = &f->schema;
     Dec d;
     uint8_t *run = NULL;
     if ((rc = dec_init(&d, s->num_columns, s->num_groups)) != AURA_OK) { plan_free(&P); return rc; }
-    const uint8_t *keep = P.o.keep;
-    int64_t nkeep = P.o.nkeep;
     uint8_t *keep2 = NULL;
     if (keep && b1 > b0) {
         /* the caller's selection: decode only the blocks that keep a row. The rows of the read come from the
@@ -1648,6 +1638,23 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     return rc;
 }
 
+int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
+    if (!f || !out) return AURA_ERR_ARGS;
+    *out = NULL;
+    g_last_error[0] = 0;
+    if (!opt || !opt->nwhere) return read_rows(f, opt, NULL, 0, 0, INT64_MAX, out);
+    /* the filter columns first; then the wanted columns of the blocks that keep a row */
+    RowFilter *F = NULL;
+    uint8_t *mask = NULL;
+    int64_t n = 0, kept = 0;
+    int rc = filter_open(f, opt, &F);
+    if (rc == AURA_OK) rc = filter_rows(F, 0, INT64_MAX, &mask, &n, &kept);
+    if (rc == AURA_OK) rc = read_rows(f, opt, kept == n ? NULL : mask, n, 0, INT64_MAX, out);
+    free(mask);
+    filter_free(F);
+    return rc;
+}
+
 /* ---- aura_scan: one result per block --------------------------------------------------------------------- */
 struct AuraScan {
     ReadPlan     P;
@@ -1663,10 +1670,11 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     AuraScan *s = (AuraScan *)calloc(1, sizeof(AuraScan));
     if (!s) return AURA_ERR_NOMEM;
     int rc = plan_open(f, opt, &s->P, &s->b0, &s->b1);
-    if (rc == AURA_OK && (s->P.o.view == AURA_VIEW_DEPTH || s->P.o.keep))
-        rc = terr(AURA_ERR_ARGS, "a scan reads the table or levels view without a row selection");
+    if (rc == AURA_OK && s->P.o.view == AURA_VIEW_DEPTH)
+        rc = terr(AURA_ERR_ARGS, "a scan reads the table or levels view");
     if (rc == AURA_OK && s->P.o.view == AURA_VIEW_TABLE && f->schema.num_groups)
         s->P.o.view = AURA_VIEW_LEVELS; /* a scan of a book hands out its blocks' messages and levels */
+    if (rc == AURA_OK && s->P.o.nwhere) rc = filter_open(f, &s->P.o, &s->P.flt);
     AuraMask fm = {{0}};
     for (uint32_t i = 0; rc == AURA_OK && i < f->schema.num_columns; i++)
         if (mask_has(&s->P.want, i) && decode_form(&f->schema.columns[i], s->P.o.out_flags)) mask_set(&fm, i);
@@ -1718,12 +1726,18 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
             else if (d.np) memcpy(d.gc[g], bb->group_counts[g], 8 * (size_t)d.np);
         }
         AuraResult *r = NULL;
-        if (rc == AURA_OK) rc = build_result(&s->P, &d, NULL, 0, 1, &r);
+        uint8_t *mask = NULL;
+        int64_t n = 0, kept = 0;
+        /* the filter: its columns of this block, read on their own (a block without a kept row is skipped) */
+        if (rc == AURA_OK && s->P.flt) rc = filter_rows(s->P.flt, b, b + 1, &mask, &n, &kept);
+        if (rc == AURA_OK && s->P.flt && kept == 0) { free(mask); dec_free(&d); continue; }
+        if (rc == AURA_OK) rc = build_result(&s->P, &d, s->P.flt && kept < n ? mask : NULL, n, 1, &r);
+        free(mask);
         dec_free(&d);
         if (rc != AURA_OK) return rc;
         r->b0 = b;
         r->b1 = b + 1;
-        if (s->P.W.active && r->rows == 0) { aura_result_free(r); continue; } /* no row of the window in it */
+        if ((s->P.W.active || s->P.flt) && r->rows == 0) { aura_result_free(r); continue; } /* no row of the window */
         s->cur = r;
         *out = r;
         if (out_block) *out_block = b;

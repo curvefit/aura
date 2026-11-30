@@ -315,3 +315,94 @@ def test_cross_binding_type_matrix_hashes():
     assert got == want["files"], json.dumps(got, indent=1)
     plans = {c["name"]: (c["predictor"], c["refers_to"]) for c in aura.info(aura.write_bytes(relations_table()))["columns"]}
     assert plans["side"] == ("follow", ["close"]) and plans["notional"][0] == "float_expr", plans
+
+
+# ------------------------------------------------------------------ cross-binding row filter
+
+def _filter_cases(t: dict) -> list:
+    """(column, values) where= cases on cross_binding_table: every type, nulls, misses, values of other kinds"""
+    return [
+        ("ts", [1_700_000_000_000 + 250 * 4, 1_700_000_000_000 + 250 * 299, 5]),
+        ("i64", [-500, 3, 7]), ("i64", [3.0, 3.5]), ("i64", [None]),
+        ("px", [0.37]), ("px", [1.0, 2.5, 3]), ("px", [decimal.Decimal("0.74")]), ("px", [float("nan")]),
+        ("raw", [3 * 0.1, 0.3]),
+        ("flag", [True]), ("flag", [False, None]),
+        ("sym", ["s3"]), ("sym", ["s0", "s6", "nope"]), ("sym", []),
+        ("blob", [bytes([5, 1, 2]), b"x"]),
+        ("id", [bytes([(7 + k) % 256 for k in range(16)]), b"short"]),
+        ("dec", [decimal.Decimal("0.06"), 0.09, decimal.Decimal("0.061"), 3]),
+        ("opt", [None]), ("opt", [4, None]), ("opt", [6]),
+        ("itext", ["n/a", str(5 * 7919 - 1_000_000), "0" + str(6 * 7919 - 1_000_000)]),
+        ("utext", ["?", t["utext"][11]]),
+        ("ttext", ["09:61", t["ttext"][12]]),
+    ]
+
+
+def _filter_brute(cols: dict, name: str, vals: list) -> list:
+    """The rows whose value equals one of vals, by Python equality on the values read back (a null equals only
+    None; the value is taken in the column's own type)"""
+    out = []
+    for r, v in enumerate(cols[name]):
+        hit = False
+        for x in vals:
+            if x is None or v is None:
+                hit |= x is None and v is None
+            elif isinstance(v, decimal.Decimal):
+                hit |= decimal.Decimal(str(x)) == v if isinstance(x, float) else decimal.Decimal(x) == v
+            elif isinstance(v, float):  # a number cast to the column's float
+                hit |= not isinstance(x, bool) and float(x) == v
+            elif isinstance(v, bool) or isinstance(x, bool):
+                hit |= type(v) is type(x) and v == x
+            else:
+                hit |= v == x
+        if hit:
+            out.append(r)
+    return out
+
+
+def _matrix_value(x) -> str:
+    if x is None:
+        return "null:"
+    if isinstance(x, bool):
+        return f"bool:{int(x)}"
+    if isinstance(x, int):
+        return f"int:{x}"
+    if isinstance(x, float):
+        return f"float:{x!r}"
+    if isinstance(x, decimal.Decimal):
+        return f"dec:{x}"
+    if isinstance(x, str):
+        return "text:" + x.encode("utf-8").hex()
+    return "bytes:" + bytes(x).hex()
+
+
+FILTER_MATRIX = Path(__file__).resolve().parents[2] / "tests" / "filter_matrix.txt"  # in a checkout
+
+
+def test_cross_binding_filter_matrix():
+    """where= on every type of the type matrix: the core's rows equal a brute-force filter of the values read back,
+    in read and scan; tests/filter_matrix.txt holds the rows and tests/type_matrix.rs gets the same through Rust."""
+    t = cross_binding_table()
+    raw = aura.write_bytes(t, block_size=64)
+    tbl = aura.read(raw, as_arrow=True)
+    cols = {k: tbl[k].to_pylist() for k in tbl.column_names}
+    lines = []
+    for name, vals in _filter_cases(t):
+        want = _filter_brute(cols, name, vals)
+        got = aura.read(raw, columns=["ts"], where={name: vals})["ts"]
+        rows = ((np.asarray(got) - 1_700_000_000_000) // 250).tolist()
+        assert rows == want, (name, vals)
+        sc = [x for b in aura.scan(raw, columns=["ts"], where={name: vals}) for x in b["ts"].tolist()]
+        assert [(x - 1_700_000_000_000) // 250 for x in sc] == want, (name, vals)
+        assert_tables_identical(aura.read(raw, where={name: vals}, as_arrow=True), tbl.take(pa.array(want, pa.int64())))
+        lines.append("\t".join([name, "|".join(_matrix_value(x) for x in vals), ",".join(map(str, want))]))
+    both = aura.read(raw, columns=["ts"], where={"sym": ["s1", "s4"], "flag": True, "opt": [None, 2, 8, 14]})["ts"]
+    want = sorted(set(_filter_brute(cols, "sym", ["s1", "s4"])) & set(_filter_brute(cols, "flag", [True]))
+                  & set(_filter_brute(cols, "opt", [None, 2, 8, 14])))
+    assert ((np.asarray(both) - 1_700_000_000_000) // 250).tolist() == want and want
+    with pytest.raises(TypeError, match=r"where\['sym'\]: expected str"):
+        aura.read(raw, where={"sym": 3})
+    with pytest.raises(TypeError, match=r"where\['flag'\]: expected bool"):
+        aura.read(raw, where={"flag": 1})
+    if FILTER_MATRIX.is_file():
+        assert FILTER_MATRIX.read_text().splitlines() == lines

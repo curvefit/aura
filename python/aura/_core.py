@@ -85,7 +85,10 @@ AURA_PROFILE_FAST = 0
 AURA_PROFILE_DEFAULT = 1
 AURA_PROFILE_SMALL = 2
 
-AURA_V_NONE, AURA_V_INT, AURA_V_UINT, AURA_V_FLOAT, AURA_V_TEXT, AURA_V_TIME, AURA_V_DATE = range(7)
+AURA_V_NONE, AURA_V_INT, AURA_V_UINT, AURA_V_FLOAT, AURA_V_TEXT, AURA_V_TIME, AURA_V_DATE, AURA_V_NULL, AURA_V_BOOL, \
+    AURA_V_BYTES, AURA_V_DECIMAL = range(11)
+AURA_PRED_VALUE, AURA_PRED_GROUP, AURA_PRED_LEVEL = range(3)
+AURA_PRED_ABSENT_NAN = 0x01
 AURA_VIEW_TABLE, AURA_VIEW_LEVELS, AURA_VIEW_DEPTH = range(3)
 AURA_OUT_BOOL_BYTES = 0x100
 AURA_OUT_NULL_BYTES = 0x200
@@ -209,9 +212,14 @@ class AuraValueC(Structure):
                 ("text", c_char_p), ("len", c_int64)]
 
 
+class AuraPredicateC(Structure):
+    _fields_ = [("column", c_char_p), ("values", POINTER(AuraValueC)), ("nvalues", c_uint32), ("kind", c_uint8),
+                ("flags", c_uint8), ("group", c_uint32), ("level", c_uint32)]
+
+
 class AuraReadOptionsC(Structure):
     _fields_ = [("columns", POINTER(c_char_p)), ("ncolumns", c_uint32), ("start", POINTER(AuraValueC)),
-                ("end", POINTER(AuraValueC)), ("keep", c_void_p), ("nkeep", c_int64), ("view", c_uint8),
+                ("end", POINTER(AuraValueC)), ("where", POINTER(AuraPredicateC)), ("nwhere", c_uint32), ("view", c_uint8),
                 ("depth", c_uint32), ("out_flags", c_uint32), ("nthreads", c_int32), ("verify_crc", c_uint8)]
 
 

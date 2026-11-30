@@ -98,7 +98,8 @@ mod writer;
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
 pub use read::{
-    read, BlockInfo, DepthBook, File, ReadBuilder, StrDict, TimeBound, TimeValue, MAX_DEPTH,
+    read, BlockInfo, DepthBook, File, FilterValue, ReadBuilder, StrDict, TimeBound, TimeValue,
+    MAX_DEPTH,
 };
 pub use replay::{Indexes, Replay, ReplayBlock, Sizes, Step, Step64};
 pub use scan::{scan, ScanBlock, Scanner};
