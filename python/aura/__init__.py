@@ -1490,7 +1490,8 @@ def write(
     Parameters
     ----------
     ts:          name of the time column that ``start=``/``end=`` filter on. Default: the first timestamp
-                 column, else an integer column named like ``ts``/``time``/``timestamp``. ``False`` = none.
+                 column in the order given, else the first integer or date column named like ``ts``/``time``/
+                 ``timestamp`` (``aura.info(path)["time_column"]`` and ``aura info`` name it). ``False`` = none.
     metadata:    ``{str: str | bytes}`` stored in the file and returned by ``aura.info``.
     block_size:  rows per independently decodable block (default 65536). Smaller blocks make narrow
                  time-range reads cheaper and files slightly larger.
