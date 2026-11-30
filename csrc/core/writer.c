@@ -808,7 +808,9 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 uint32_t *perm = own_order ? (uint32_t *)malloc(sizeof(uint32_t) * w->schema.num_columns) : NULL;
                 if (own_order && !perm) return AURA_ERR_NOMEM;
                 int reordered = 0;
-                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered);
+                /* not final: rows follow these, the table's size is not known and the plan gets the full sample */
+                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered,
+                                        final ? 0 : INT64_MAX);
                 if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
                 free(perm);
                 if (rc != AURA_OK) return rc;

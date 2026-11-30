@@ -767,12 +767,18 @@ static inline double f32_for_scale(uint32_t b, double p10) {
 }
 
 /* Rows of the sample a float32 column's two representations are coded on to compare them */
-#define PRICE_SAMPLE 16384
+/* The rows a representation is priced on: four times the planner's sample of the table (16,384 rows of a full
+   block, as before the planner's budget followed the table's size; table_rows as plan_auto_impl takes it) */
+static int64_t price_sample_rows(int64_t n, int64_t table_rows) {
+    int64_t m = 4 * plan_sample_rows(table_rows > n ? table_rows : n);
+    return m < n ? m : n;
+}
 
 /* Bytes of one column alone (kind, scale, flags, logical type ty) coded as a block of n rows, the predictors
-   planned by aura_plan_auto: the price of a representation. vals: doubles (as_f64) or int64. -1 on failure. */
+   planned like a table's (table_rows: plan_auto_impl): the price of a representation. vals: doubles (as_f64) or
+   int64. -1 on failure. */
 static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, uint8_t flags, const void *vals,
-                            int as_f64, const uint8_t *nulls, int64_t n) {
+                            int as_f64, const uint8_t *nulls, int64_t n, int64_t table_rows) {
     AuraSchema *ps = (AuraSchema *)malloc(sizeof(AuraSchema));
     if (!ps) return -1;
     aura_schema_init(ps);
@@ -785,7 +791,7 @@ static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, 
     AuraColIn cin = {vals, (flags & AURA_COL_NULLABLE) ? nulls : NULL, (uint8_t)as_f64, NULL};
     BufW out = {0};
     int64_t mn = 0, mx = 0, bytes = -1;
-    if (aura_plan_auto(ps, n, 0, NULL, &cin) == AURA_OK &&
+    if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, table_rows) == AURA_OK &&
         encode_block(ps, NULL, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
         bytes = out.len;
     free(out.data);
@@ -837,7 +843,8 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
         uint8_t s32 = n > 0 ? aura_f32_decimal_scale(f, skip, n) : 0;
         free(f);
         if (s32 != 255 && n > 0) {
-            int64_t m = n < PRICE_SAMPLE ? n : PRICE_SAMPLE;
+            int64_t table_rows = more ? INT64_MAX : n; /* rows follow: a table of unknown size */
+            int64_t m = price_sample_rows(n, table_rows);
             double *xd = (double *)a1;
             for (int64_t r = 0; r < m; r++) {
                 uint32_t b;
@@ -847,9 +854,9 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
             }
             uint8_t nul = (s->nulls || more) ? AURA_COL_NULLABLE : 0;
             int64_t c_dec = price_column(ty, AURA_KIND_FLOAT64, s32, (uint8_t)(nul | (p->has_nan ? AURA_COL_EXCEPTIONS : 0)),
-                                         xd, 1, s->nulls, m);
+                                         xd, 1, s->nulls, m, table_rows);
             int64_t c_bits = price_column(ty, AURA_KIND_INT64, 0, (uint8_t)(nul | AURA_COL_UNSIGNED | AURA_COL_F32), a2, 0,
-                                          s->nulls, m);
+                                          s->nulls, m, table_rows);
             if (c_dec < 0 || c_bits < 0) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
             scale = c_dec <= c_bits ? s32 : 255;
         } else if (n == 0) {
