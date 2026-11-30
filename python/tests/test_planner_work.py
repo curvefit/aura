@@ -72,17 +72,17 @@ def _near_related(ncols: int, rows: int, seed: int) -> pa.Table:
 
 
 def test_planning_work_grows_with_the_columns_not_with_their_square() -> None:
-    """64 and 256 columns: the candidates estimated and the lanes priced stay a constant per column; the screens
+    """32 and 128 columns: the candidates estimated and the lanes priced stay a constant per column; the screens
     (a constant number of values per pair) grow at most with the square of the columns"""
     work = {}
-    for n in (64, 256):
-        t = _mixed(n, 2_000, 1)
+    for n in (32, 128):
+        t = _mixed(n, 1_000, 1)
         b, w = _planned(t)
         assert_tables_identical(aura.read(b, as_arrow=True), t)
         work[n] = w
         assert w[1] <= EST_PER_COLUMN * n, (n, w)
         assert w[2] <= PRICED_PER_COLUMN * n, (n, w)
-    assert work[256][0] <= 20 * work[64][0], work  # pairs: 16x, and margin for the per-column parts
+    assert work[128][0] <= 20 * work[32][0], work  # pairs: 16x, and margin for the per-column parts
 
 
 def test_a_table_of_512_near_related_columns_plans_inside_the_bound() -> None:

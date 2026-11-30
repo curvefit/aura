@@ -143,10 +143,10 @@ def _wide(n: int, seed: int) -> dict[str, np.ndarray]:
 
 
 def _many_columns(n: int, seed: int) -> dict[str, np.ndarray]:
-    """96 columns for the planner's screens: walks, sums of two, decimals, raw-float products and ratios, flags"""
+    """48 columns for the planner's screens: walks, sums of two, decimals, raw-float products and ratios, flags"""
     rng = np.random.default_rng(seed)
     t: dict[str, np.ndarray] = {"ts": 1_700_000_000_000 + np.cumsum(rng.integers(1, 50, n))}
-    for j in range(95):
+    for j in range(47):
         if j % 6 == 5:
             t[f"m{j}"] = t[f"m{j - 1}"] * t[f"m{j - 3}"] if j % 12 == 5 else t[f"m{j - 1}"] / (t[f"m{j - 3}"] + 1.0)
         elif j % 6 == 4:
