@@ -74,7 +74,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install numpy pyarrow pytest
+      - run: pip install numpy pyarrow pytest pytest-xdist
       - name: Build the core with sanitizers
         run: |
           gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -88,7 +88,8 @@ jobs:
         run: |
           export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
-          PYTHONPATH=python python -m pytest -q -x python/tests
+          # four workers: the sanitized suite took 14 minutes on one, longer than the rest of the fast set together
+          PYTHONPATH=python python -m pytest -q -x -n 4 python/tests
 
   amalgamation:
     name: Single-file core (tools/amalgamate.py, gcc and clang)
