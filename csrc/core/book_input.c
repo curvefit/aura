@@ -1234,7 +1234,7 @@ static int book_flat(AuraWriter *w) {
     for (int r = 0; r < AURA_ROLE_COUNT; r++) S->column[r] = -1;
     char msg[512] = "";
     /* the time (7.9): stated, or stated none; else the one candidate by the values (a timestamp column, or an
-       integer or date column without nulls that rises: more than 9 rises in 10 changes), else the one candidate
+       integer or date column without nulls that rises: fewer than one fall per two rises), else the one candidate
        with a time word as its whole name (else as a word of it); else not decided */
     int32_t ts = -1;
     uint8_t *mono = (uint8_t *)calloc(t->n, 1); /* the time candidates: not prices or quantities */
@@ -1263,7 +1263,7 @@ static int book_flat(AuraWriter *w) {
                 default: MONO_LOOP(int64_t) break; /* INT64, DATE64 */
                 }
 #undef MONO_LOOP
-                if (!(up > 0 && 10 * down < up + down)) continue;
+                if (!(up > 0 && 2 * down < up)) continue; /* rises: fewer than one fall per two rises */
             }
             mono[c] = 1;
             cnt++;
@@ -1360,9 +1360,9 @@ static int book_flat(AuraWriter *w) {
     if (snap >= 0 && t->types[snap].type != AURA_T_BOOL)
         BOOK_FAIL("snapshot column '%s' must be boolean, is %s", t->names[snap], LT_NAMES[t->types[snap].type]);
     if (snap < 0 && !t->none_snapshot) {
-        /* the snapshot flag: a bool column constant within every message, true on some, whose true messages hold
-           more rows on average than its false ones (a snapshot lists whole sides); a snapshot word decides
-           between several */
+        /* the snapshot flag: of the bool columns (but the side), the one true on some row whose true messages hold
+           more rows on average than its false ones (a snapshot lists whole sides); else a snapshot word decides
+           among them; else not decided (a flag never true included) */
         uint8_t *cand = (uint8_t *)calloc(t->n, 1), *pass = (uint8_t *)calloc(t->n, 1);
         if (!cand || !pass) { free(cand); free(pass); rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
         int32_t pick = -1, cnt = 0;
@@ -1379,8 +1379,8 @@ static int book_flat(AuraWriter *w) {
                 if (on) { mt++; rt += r - r0; } else { mf++; rf += r - r0; }
                 r0 = r;
             }
+            cand[c] = 1; /* any flag could be the snapshot flag; one never true cannot be told from one that is not */
             if (!mt) continue;
-            cand[c] = 1;
             if (mf && rt * mf <= rf * mt) continue;
             pass[c] = 1;
             cnt++; pick = (int32_t)c;

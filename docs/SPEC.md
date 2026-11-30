@@ -1355,7 +1355,7 @@ without writing: per role the column, its evidence (stated, by values, by name) 
 open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wide table, every role).
 
 1. Time: the stated one, or none stated (`AURA_W_NO_TIME`); else the candidates: `TIMESTAMP` columns and integer
-   or date columns without nulls that rise (more than 9 rises in 10 changes between rows). One candidate is the
+   or date columns without nulls that rise (fewer than one fall per two rises between rows). One candidate is the
    time; of several (or, with none, of the integer, date and timestamp columns without nulls), the one whose
    whole name is a time word (`ts`, `time`, `timestamp`, `datetime`, `date`, or a word ending in `time` or
    `timestamp`), else the one with such a word in its name, each when there is exactly one; else not decided.
@@ -1382,11 +1382,11 @@ open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wid
    (`0` = bid); else the prices as in 2 (the lower side is the bid). A one-valued side gives the other side the
    word `ask` or `bid` (text), or the other value of `0` / `1` (`BOOL`, integers). A side found by the prices whose
    values say the other way round is an error.
-4. Snapshot flag: the candidates are the `BOOL` columns, other than the side, constant within every message and
-   true on some; one whose true messages hold more rows on average than its false ones (a snapshot lists whole
-   sides; the messages cut as in 7.2 with it as one more message column) is the flag when it is the only one;
-   of several (or, when none passes, of all candidates), the one with the word `snapshot`; no candidate: none
-   (by the values); else not decided. `AURA_ROLE_SNAPSHOT` with no column states that there is none.
+4. Snapshot flag: the candidates are the `BOOL` columns other than the side (a flag that is never true cannot be
+   told from a column that is not the flag); one true on some row whose true messages hold more rows on average
+   than its false ones (a snapshot lists whole sides; the messages cut as in 7.2 with it as one more message
+   column) is the flag when it is the only one; of several (or, when none passes, of all candidates), the one
+   with the word `snapshot`; no candidate: none (by the values); else not decided. `AURA_ROLE_SNAPSHOT` with no column states that there is none.
 
 A plain write (no `AURA_W_BOOK`) never stores level updates as a book; it folds a wide snapshot table (below),
 whose levels its names decide, with the table's time column (1.5). The table view always gives back the caller's
