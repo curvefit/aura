@@ -351,6 +351,10 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_writer_open.restype = c_int
     lib.aura_writer_write.argtypes = [c_void_p, POINTER(AuraArrayInC), c_int64]
     lib.aura_writer_write.restype = c_int
+    lib.aura_writer_write_named.argtypes = [
+        c_void_p, POINTER(AuraColumnSpecC), POINTER(AuraArrayInC), c_uint32, c_int64,
+    ]
+    lib.aura_writer_write_named.restype = c_int
     lib.aura_last_error.argtypes = []
     lib.aura_last_error.restype = c_char_p
     lib.aura_writer_open_file.argtypes = [POINTER(c_void_p), c_char_p, POINTER(AuraSchemaC)]

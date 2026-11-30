@@ -403,7 +403,8 @@ typedef struct {
     uint32_t            nrelations;
 } AuraWriteOptions;
 
-/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults.
+/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults. columns NULL with
+   ncolumns 0: the columns come from the first aura_writer_write_named.
    A path: the file is written as a hidden temporary file beside it (`.<name>.aura-tmp-<16 hex digits>`, created
    here) that aura_writer_finish syncs to the disk and renames over `path` in one step, so `path` holds the old
    file or the complete new one, never a part. aura_writer_close before a successful finish removes the
@@ -413,6 +414,15 @@ int  aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *
                       const AuraWriteOptions *opt);
 /* Append `rows` rows: one AuraArrayIn per column, in the order of the specs. A refused batch writes nothing. */
 int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
+/* Append a batch as a binding gets it: its columns by name and type, in any order. A writer opened without columns
+   (columns NULL, ncolumns 0) takes the file's columns from its first batch (the stated relations apply then); every
+   later batch must have the same names and types (AURA_ERR_TYPE: "every batch must have the same columns as the
+   file; missing: [...]; unexpected: [...]", "column 'x': this batch has type ... but the file was created with
+   ..."), except that a batch column of type NULL (every row null, no buffers) fits a column of any type. Rows are
+   held until a block is full, so the file does not depend on how the rows were cut into batches; text is interned
+   across batches. aura_writer_finish of a writer that never got a batch fails ("nothing was written"). */
+int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
+                             uint32_t ncolumns, int64_t rows);
 /* Text of the last failure on the calling thread ("" when the last call succeeded) */
 const char *aura_last_error(void);
 

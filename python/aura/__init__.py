@@ -215,30 +215,7 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
         keep.append(nb)
         a.validity = nb.ctypes.data
         a.flags |= 0x02  # AURA_IN_NULL_BYTES
-    if t == T.T_NULL or T.base_type(col.logical) == "null":
-        # an all-null batch (or column): every row null, the values zero
-        nb = np.ones(n, np.uint8)
-        keep.append(nb)
-        a.validity, a.flags = nb.ctypes.data, 0x02
-        if t == T.T_NULL:
-            return a
-        width = {T.T_BOOL: 1, T.T_DECIMAL: int(lg.dec_width), T.T_FIXED_BINARY: int(lg.fixed_width),
-                 T.T_UUID: 16}.get(t, 8 if t not in (T.T_STRING, T.T_BINARY) else 0)
-        if t in (T.T_INT8, T.T_UINT8):
-            width = 1
-        elif t in (T.T_INT16, T.T_UINT16, T.T_FLOAT16):
-            width = 2
-        elif t in (T.T_INT32, T.T_UINT32, T.T_FLOAT32, T.T_DATE32, T.T_TIME32):
-            width = 4
-        if t in (T.T_STRING, T.T_BINARY):
-            offs = np.zeros(n + 1, np.int64)
-            keep.append(offs)
-            a.offsets, a.values, a.flags = offs.ctypes.data, None, 0x02 | 0x04
-        else:
-            z = np.zeros(max(n * width, 1), np.uint8)
-            keep.append(z)
-            a.values = z.ctypes.data
-            a.flags |= 0x01 if t == T.T_BOOL else 0
+    if t == T.T_NULL:  # an all-null batch column: the core fills it in the file column's type
         return a
     v = col.values
     if t in (T.T_STRING, T.T_BINARY):
@@ -318,7 +295,7 @@ class Writer:
     ) -> None:
         self._lib = load_lib()
         self._path = None if path is None else os.fspath(path)
-        self._meta: list[tuple[bytes, bytes]] = []
+        items: list[tuple[bytes, bytes]] = []
         for k, v in (metadata or {}).items():
             if not isinstance(v, (str, bytes, bytearray, memoryview)):
                 raise TypeError(
@@ -327,87 +304,54 @@ class Writer:
                 )
             if not isinstance(k, str):
                 raise ValueError(f"invalid metadata key {k!r}: keys are non-empty strings not starting with 'aura:'")
-            self._meta.append((k.encode("utf-8"), v.encode("utf-8") if isinstance(v, str) else bytes(v)))
-        self._ts = ts
-        self._block_size = _check_block_size(block_size)
-        self._profile = _profile_code(profile)
+            items.append((k.encode("utf-8"), v.encode("utf-8") if isinstance(v, str) else bytes(v)))
         self._ptr = c_void_p()
-        self._names: list[str] | None = None
-        self._types: list[Any] = []
-        self._closed = False
-        self._finished = False
+        self._closed = self._finished = self._started = False
         self.rows = 0
-
-    def _open(self, cols: list[Column]) -> None:
-        n = len(cols)
-        specs = (AuraColumnSpecC * n)()
-        names = [c.name.encode("utf-8") for c in cols]
-        for i, c in enumerate(cols):
-            specs[i].name = names[i]
-            specs[i].type = T.spec(c.logical, c.outer)
         opt = AuraWriteOptionsC()
-        opt.block_rows = self._block_size
-        opt.profile = self._profile
-        meta = (AuraMetaC * max(len(self._meta), 1))()
-        bufs = []
-        for i, (k, v) in enumerate(self._meta):
+        opt.block_rows = _check_block_size(block_size)
+        opt.profile = _profile_code(profile)
+        meta = (AuraMetaC * max(len(items), 1))()
+        keep: list[Any] = [meta]
+        for i, (k, v) in enumerate(items):
             b = ctypes.create_string_buffer(v, len(v))
-            bufs.append(b)
+            keep.append(b)
             meta[i].key, meta[i].value, meta[i].value_len = k, ctypes.cast(b, c_void_p), len(v)
-        opt.meta, opt.nmeta = meta, len(self._meta)
+        opt.meta, opt.nmeta = meta, len(items)
         rel = (AuraRelationC * 1)()
-        if self._ts is False:
+        if ts is False:
             opt.flags |= 0x01  # AURA_W_NO_TIME
-        elif isinstance(self._ts, str):
-            tsb = self._ts.encode("utf-8")
-            rel[0].kind, rel[0].column = 1, tsb  # AURA_REL_TIME
+        elif isinstance(ts, str):
+            rel[0].kind, rel[0].column = 1, ts.encode("utf-8")  # AURA_REL_TIME
             opt.relations, opt.nrelations = rel, 1
+        # the columns come from the first batch; a file on a path is created now (hidden, beside the target)
         rc = self._lib.aura_writer_open(byref(self._ptr), None if self._path is None else os.fsencode(self._path),
-                                        specs, n, byref(opt))
+                                        None, 0, byref(opt))
         if rc != 0:
             raise _core_error(rc)
-        self._names = [c.name for c in cols]
-        self._types = [specs[i].type for i in range(n)]
 
     def write(self, data: Any) -> None:
         """Append one batch: any table-like object (see :func:`aura.write`)."""
         if self._closed or self._finished:
             raise AuraError("this Writer is already finished or closed")
-        cmap = T.table_columns(data)
-        cols = [T.normalize(n, c) for n, c in cmap.items()]
-        if not cols:
-            raise AuraTypeError("cannot write a table with no columns")
-        rows = len(cols[0])
+        cols = [T.normalize(n, c) for n, c in T.table_columns(data).items()]
+        rows = len(cols[0]) if cols else 0
         for c in cols:
             if len(c) != rows:
                 raise AuraTypeError(
                     f"columns have different lengths: {cols[0].name!r} has {rows} rows, {c.name!r} has {len(c)}")
-        if self._names is None:
-            self._open(cols)
-        assert self._names is not None
-        by = {c.name: c for c in cols}
-        if set(by) != set(self._names):
-            missing, extra = sorted(set(self._names) - set(by)), sorted(set(by) - set(self._names))
-            raise AuraTypeError(
-                "every batch must have the same columns as the file"
-                + (f"; missing: {missing}" if missing else "") + (f"; unexpected: {extra}" if extra else ""))
-        arr = (AuraArrayInC * len(self._names))()
+        n = len(cols)
+        specs, arr = (AuraColumnSpecC * max(n, 1))(), (AuraArrayInC * max(n, 1))()
         keep: list[Any] = []
-        for i, nm in enumerate(self._names):
-            c = by[nm]
-            lg = self._types[i]
-            if T.base_type(c.logical) != "null":
-                got = T.spec(c.logical, c.outer)
-                if (got.type, got.unit, got.dec_width, got.dec_precision, got.dec_scale, got.fixed_width, got.tz) != \
-                        (lg.type, lg.unit, lg.dec_width, lg.dec_precision, lg.dec_scale, lg.fixed_width, lg.tz):
-                    want = T.logical_of(lg)[0]
-                    raise AuraTypeError(
-                        f"column {nm!r}: this batch has type {c.logical} but the file was created with {want}; "
-                        "every batch must use the same column types")
-            arr[i] = _array_in(c, lg, keep)
-        rc = self._lib.aura_writer_write(self._ptr, arr, rows)
+        for i, c in enumerate(cols):
+            name = c.name.encode("utf-8")
+            keep.append(name)
+            specs[i].name, specs[i].type = name, T.spec(c.logical, c.outer)
+            arr[i] = _array_in(c, specs[i].type, keep)
+        rc = self._lib.aura_writer_write_named(self._ptr, specs, arr, n, rows)
         if rc != 0:
-            raise _core_error(rc, "write failed")
+            raise _core_error(rc)
+        self._started = True
         self.rows += rows
 
     def finish(self) -> bytes | None:
@@ -416,10 +360,10 @@ class Writer:
             return None
         if self._closed:
             raise AuraError("this Writer was closed without finishing")
-        if self._names is None:
-            self.close()
-            raise AuraError("nothing was written: call write() with at least one batch (an empty one is fine)")
         rc = self._lib.aura_writer_finish(self._ptr)
+        if rc != 0 and not self._started:
+            self.close()
+            raise AuraError(load_lib().aura_last_error().decode("utf-8", errors="replace"))
         if rc != 0:
             err = _core_error(rc, "cannot finish file")
             self.close()

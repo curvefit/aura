@@ -463,6 +463,13 @@ extern "C" {
         opt: *const AuraWriteOptions,
     ) -> c_int;
     pub fn aura_writer_write(w: *mut AuraWriter, columns: *const AuraArrayIn, rows: i64) -> c_int;
+    pub fn aura_writer_write_named(
+        w: *mut AuraWriter,
+        columns: *const AuraColumnSpec,
+        arrays: *const AuraArrayIn,
+        ncolumns: u32,
+        rows: i64,
+    ) -> c_int;
     pub fn aura_last_error() -> *const c_char;
 
     pub fn aura_writer_open_file(

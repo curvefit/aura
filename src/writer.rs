@@ -39,13 +39,10 @@ pub struct Writer {
     typed: Option<Typed>,
 }
 
-/// What a typed writer needs before the core writer exists, and the file's columns after.
+/// What a typed writer needs before the core writer exists (it is opened at the first batch).
 struct Typed {
     opts: WriteOptions,
     meta: Vec<(CString, Vec<u8>)>,
-    /// Column names and logical types, from the first batch.
-    names: Vec<String>,
-    types: Vec<ffi::AuraLogical>,
 }
 
 unsafe impl Send for Writer {}
@@ -665,8 +662,6 @@ impl Typed {
         Self {
             opts: opts.clone(),
             meta: Vec::new(),
-            names: Vec::new(),
-            types: Vec::new(),
         }
     }
 }
@@ -705,22 +700,6 @@ fn logical_of(name: &str, c: &Column) -> Result<ffi::AuraLogical> {
         }
     }
     Ok(t)
-}
-
-fn same_type(a: &ffi::AuraLogical, b: &ffi::AuraLogical) -> bool {
-    (
-        a.type_,
-        a.dec_width,
-        a.dec_precision,
-        a.dec_scale,
-        a.fixed_width,
-    ) == (
-        b.type_,
-        b.dec_width,
-        b.dec_precision,
-        b.dec_scale,
-        b.fixed_width,
-    )
 }
 
 /// Buffers that must live until the core has taken a batch.
@@ -830,25 +809,15 @@ impl Writer {
         Ok(())
     }
 
+    /// The core writer of a typed writer, at its first batch (its float scales are stated relations); the
+    /// columns themselves come with every batch ([`Writer::write_typed`]).
     fn open_typed(&mut self, batch: &Batch) -> Result<()> {
         let t = self.typed.as_mut().expect("typed writer");
-        let mut names = Vec::new();
         let mut cnames = Vec::new();
-        let mut specs = Vec::new();
         for bc in batch.columns() {
-            let lg = logical_of(bc.name(), bc.data())?;
-            let cn = CString::new(bc.name()).map_err(|_| {
+            cnames.push(CString::new(bc.name()).map_err(|_| {
                 Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
-            })?;
-            names.push(bc.name().to_string());
-            t.types.push(lg);
-            cnames.push(cn);
-        }
-        for (cn, lg) in cnames.iter().zip(&t.types) {
-            specs.push(ffi::AuraColumnSpec {
-                name: cn.as_ptr(),
-                type_: *lg,
-            });
+            })?);
         }
         let ts_name;
         let mut rels = Vec::new();
@@ -907,63 +876,58 @@ impl Writer {
             ffi::aura_writer_open(
                 &mut p,
                 cpath.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-                specs.as_ptr(),
-                specs.len() as u32,
+                ptr::null(),
+                0,
                 &opt,
             )
         };
         if rc != ffi::AURA_OK {
-            t.types.clear();
             return self.check_core(rc, "cannot create");
         }
-        t.names = names;
         self.ptr = p;
         Ok(())
     }
 
+    /// One batch to the core as it is: its columns by name and type (the core matches them to the file's)
     fn write_typed(&mut self, batch: &Batch) -> Result<()> {
         if !batch.groups().is_empty() {
             return Err(Error::custom(
                 "Writer::open takes flat batches; write an order book with Writer::create and Schema::book",
             ));
         }
+        let mut cnames = Vec::new();
+        let mut specs = Vec::new();
+        for bc in batch.columns() {
+            cnames.push(CString::new(bc.name()).map_err(|_| {
+                Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
+            })?);
+            specs.push(logical_of(bc.name(), bc.data())?);
+        }
         if self.ptr.is_null() {
             self.open_typed(batch)?;
         }
-        let t = self.typed.as_ref().expect("typed writer");
-        let mut by: Vec<Option<&BatchColumn>> = vec![None; t.names.len()];
-        for bc in batch.columns() {
-            let Some(i) = t.names.iter().position(|n| n == bc.name()) else {
-                return Err(Error::custom(format!(
-                    "batch column '{}' is not a column of the file (its columns: {})",
-                    bc.name(),
-                    t.names.join(", ")
-                )));
-            };
-            let lg = logical_of(bc.name(), bc.data())?;
-            if !same_type(&lg, &t.types[i]) {
-                return Err(Error::custom(format!(
-                    "column '{}': this batch has {}, the file's column has another type; every batch must \
-                     use the same column types",
-                    bc.name(),
-                    bc.data().variant_name()
-                )));
-            }
-            by[i] = Some(bc);
-        }
-        if let Some(i) = by.iter().position(Option::is_none) {
-            return Err(Error::custom(format!(
-                "batch is missing column '{}'",
-                t.names[i]
-            )));
-        }
-        let mut keep = Keep::default();
-        let arrays: Vec<ffi::AuraArrayIn> = by
+        let specs: Vec<ffi::AuraColumnSpec> = cnames
             .iter()
-            .map(|bc| array_in(bc.expect("checked above"), &mut keep))
+            .zip(specs)
+            .map(|(cn, lg)| ffi::AuraColumnSpec {
+                name: cn.as_ptr(),
+                type_: lg,
+            })
+            .collect();
+        let mut keep = Keep::default();
+        let arrays: Vec<ffi::AuraArrayIn> = batch
+            .columns()
+            .iter()
+            .map(|bc| array_in(bc, &mut keep))
             .collect();
         let rc = unsafe {
-            ffi::aura_writer_write(self.ptr, arrays.as_ptr(), batch.parent_rows() as i64)
+            ffi::aura_writer_write_named(
+                self.ptr,
+                specs.as_ptr(),
+                arrays.as_ptr(),
+                specs.len() as u32,
+                batch.parent_rows() as i64,
+            )
         };
         if batch.parent_rows() > 0 {
             self.started = true;

@@ -195,6 +195,8 @@ struct TypedIn {
     int16_t       *stated_scale;  /* per caller column, -1 none */
     AuraMeta      *meta;          /* copies */
     uint32_t       nmeta;
+    AuraRelation  *rel;           /* copies (columns strdup'd) */
+    uint32_t       nrel;
     int            planned;
     TPlan         *plan;          /* per caller column */
     uint32_t      *perm;          /* inner column j holds caller column perm[j] */
@@ -222,8 +224,10 @@ static void tstage_free(TStage *s) { free(s->data); free(s->offs); free(s->nulls
 static void typed_free(TypedIn *t) {
     if (!t) return;
     for (uint32_t i = 0; t->st && i < t->n; i++) tstage_free(&t->st[i]);
-    for (uint32_t i = 0; t->cv_buf && i < t->n; i++) { free(t->cv_buf[i]); free(t->cv_null[i]); free(t->cv_hi[i]); }
+    for (uint32_t i = 0; t->cv_buf && t->cv_null && t->cv_hi && i < t->n; i++) { free(t->cv_buf[i]); free(t->cv_null[i]); free(t->cv_hi[i]); }
     for (uint32_t m = 0; m < t->nmeta; m++) { free((void *)t->meta[m].key); free((void *)t->meta[m].value); }
+    for (uint32_t r = 0; r < t->nrel; r++) free((void *)t->rel[r].column);
+    free(t->rel);
     free(t->meta); free(t->names); free(t->types); free(t->stated_scale); free(t->plan); free(t->perm);
     free(t->st); free(t->cv_buf); free(t->cv_null); free(t->cv_hi);
     free(t->tx_offs); free(t->tx_ids); free(t->tx_map); free(t->tx_bytes);
@@ -243,16 +247,105 @@ static int grow(void **p, int64_t *cap, int64_t need, size_t esz) {
 }
 
 /* ---- Open ----------------------------------------------------------------------------------------------- */
+/* The columns of the file: names and types checked, the stated relations applied (at open, or at the first batch
+   of a writer opened without columns) */
+static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t n) {
+    if (!columns || n == 0) return terr(AURA_ERR_TYPE, "cannot write a table with no columns");
+    if (n > AURA_MAX_COLUMNS)
+        return terr(AURA_ERR_TYPE, "too many columns: %u; this build stores at most %d columns per file", n,
+                    AURA_MAX_COLUMNS);
+    t->n = n;
+    t->names = calloc(n, sizeof(*t->names));
+    t->types = (AuraLogical *)calloc(n, sizeof(AuraLogical));
+    t->stated_scale = (int16_t *)malloc(sizeof(int16_t) * n);
+    t->plan = (TPlan *)calloc(n, sizeof(TPlan));
+    t->perm = (uint32_t *)calloc(n, sizeof(uint32_t));
+    t->st = (TStage *)calloc(n, sizeof(TStage));
+    t->cv_buf = (void **)calloc(n, sizeof(void *));
+    t->cv_null = (uint8_t **)calloc(n, sizeof(uint8_t *));
+    t->cv_hi = (int64_t **)calloc(n, sizeof(int64_t *));
+    t->tf_prev = (int64_t *)calloc(n, sizeof(int64_t));
+    t->tf_prev16 = calloc(n, 16);
+    if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st || !t->cv_buf ||
+        !t->cv_null || !t->cv_hi || !t->tf_prev || !t->tf_prev16)
+        return terr(AURA_ERR_NOMEM, "out of memory");
+    int rc;
+    rc = AURA_ERR_TYPE; /* a column the file cannot hold: its name or its type */
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = columns[i].name;
+        size_t len = nm ? strlen(nm) : 0;
+        if (len == 0) { terr(rc, "column %u has no name; column names must be non-empty", i); return rc; }
+        if (len >= AURA_MAX_NAME) {
+            terr(rc, "column name '%.40s...' is too long (%zu bytes); the limit is %d bytes of UTF-8", nm, len,
+                 AURA_MAX_NAME - 1);
+            return rc;
+        }
+        if (utf8_bad((const uint8_t *)nm, (int64_t)len) >= 0) { terr(rc, "column name %u is not UTF-8", i); return rc; }
+        for (uint32_t k = 0; k < i; k++)
+            if (!strcmp(t->names[k], nm)) {
+                terr(rc, "duplicate column name '%s'; column names must be unique", nm);
+                return rc;
+            }
+        memcpy(t->names[i], nm, len + 1);
+        const char *why = lt_check(&columns[i].type);
+        if (why) { terr(rc, "column '%s': %s", nm, why); return rc; }
+        t->types[i] = columns[i].type;
+        t->stated_scale[i] = -1;
+    }
+    for (uint32_t r = 0; r < t->nrel; r++) {
+        const AuraRelation *rel = &t->rel[r];
+        int32_t c = -1;
+        for (uint32_t i = 0; rel->column && i < t->n; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
+        if (c < 0) {
+            rc = AURA_ERR_SCHEMA;
+            terr(rc, "no such column '%s' (stated as the %s column)", rel->column ? rel->column : "(null)",
+                 rel->kind == AURA_REL_TIME ? "time" : rel->kind == AURA_REL_SCALE ? "scaled" : "related");
+            return rc;
+        }
+        uint8_t ty = t->types[c].type;
+        if (rel->kind == AURA_REL_TIME) {
+            if (t->time_stated >= 0 || (t->flags & AURA_W_NO_TIME)) {
+                rc = terr(AURA_ERR_SCHEMA, "more than one time column stated");
+                return rc;
+            }
+            if (!(lt_int(ty) || ty == AURA_T_FLOAT16 || ty == AURA_T_FLOAT32 || ty == AURA_T_FLOAT64 ||
+                  ty == AURA_T_TIMESTAMP || ty == AURA_T_DATE32 || ty == AURA_T_DATE64)) {
+                rc = terr(AURA_ERR_SCHEMA, "the time column '%s' must be an integer, float, date or timestamp column, "
+                          "not %s", t->names[c], LT_NAMES[ty]);
+                return rc;
+            }
+            t->time_stated = c;
+        } else if (rel->kind == AURA_REL_SCALE) {
+            if (ty != AURA_T_FLOAT32 && ty != AURA_T_FLOAT64) {
+                rc = terr(AURA_ERR_SCHEMA, "a scale can be stated for float columns only; '%s' is %s", t->names[c],
+                          LT_NAMES[ty]);
+                return rc;
+            }
+            if (rel->code > 18 && rel->code != 255) {
+                rc = terr(AURA_ERR_SCHEMA, "column '%s': scale %u is not 0 .. 18 or 255 (raw)", t->names[c], rel->code);
+                return rc;
+            }
+            if (t->stated_scale[c] >= 0) { rc = terr(AURA_ERR_SCHEMA, "two scales stated for '%s'", t->names[c]); return rc; }
+            t->stated_scale[c] = rel->code;
+        } else {
+            rc = terr(AURA_ERR_SCHEMA, "relation %u: unknown kind %u", r, rel->kind);
+            return rc;
+        }
+    }
+
+    return AURA_OK;
+}
+
 int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *columns, uint32_t ncolumns,
                      const AuraWriteOptions *opt) {
     g_last_error[0] = 0;
     if (!out) return terr(AURA_ERR_ARGS, "aura_writer_open: no output pointer");
     *out = NULL;
     if (isa_check() != AURA_OK) return terr(AURA_ERR_ISA, "AURA_ISA names an instruction set this CPU or build lacks");
-    if (!columns || ncolumns == 0) return terr(AURA_ERR_TYPE, "cannot write a table with no columns");
-    if (ncolumns > AURA_MAX_COLUMNS)
+    if (columns && ncolumns > AURA_MAX_COLUMNS)
         return terr(AURA_ERR_TYPE, "too many columns: %u; this build stores at most %d columns per file",
                     ncolumns, AURA_MAX_COLUMNS);
+    if (columns && ncolumns == 0) return terr(AURA_ERR_TYPE, "cannot write a table with no columns");
     AuraWriteOptions o = {0};
     if (opt) o = *opt;
     if (o.block_rows && (o.block_rows < 16 || o.block_rows > (1u << 24)))
@@ -265,51 +358,14 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
 
     TypedIn *t = (TypedIn *)calloc(1, sizeof(TypedIn));
     if (!t) return terr(AURA_ERR_NOMEM, "out of memory");
-    t->n = ncolumns;
     t->block_rows = o.block_rows ? o.block_rows : AURA_DEFAULT_BLOCK;
     t->profile = o.profile;
     t->flags = o.flags;
     t->time_stated = -1;
-    t->names = calloc(ncolumns, sizeof(*t->names));
-    t->types = (AuraLogical *)calloc(ncolumns, sizeof(AuraLogical));
-    t->stated_scale = (int16_t *)malloc(sizeof(int16_t) * ncolumns);
-    t->plan = (TPlan *)calloc(ncolumns, sizeof(TPlan));
-    t->perm = (uint32_t *)calloc(ncolumns, sizeof(uint32_t));
-    t->st = (TStage *)calloc(ncolumns, sizeof(TStage));
-    t->cv_buf = (void **)calloc(ncolumns, sizeof(void *));
-    t->cv_null = (uint8_t **)calloc(ncolumns, sizeof(uint8_t *));
-    t->cv_hi = (int64_t **)calloc(ncolumns, sizeof(int64_t *));
     t->meta = (AuraMeta *)calloc(o.nmeta ? o.nmeta : 1, sizeof(AuraMeta));
-    t->tf_prev = (int64_t *)calloc(ncolumns, sizeof(int64_t));
-    t->tf_prev16 = calloc(ncolumns, 16);
+    t->rel = (AuraRelation *)calloc(o.nrelations ? o.nrelations : 1, sizeof(AuraRelation));
     int rc = AURA_ERR_NOMEM;
-    if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st || !t->cv_buf ||
-        !t->cv_null || !t->cv_hi || !t->meta || !t->tf_prev || !t->tf_prev16) {
-        terr(rc, "out of memory");
-        goto fail;
-    }
-    rc = AURA_ERR_TYPE; /* a column the file cannot hold: its name or its type */
-    for (uint32_t i = 0; i < ncolumns; i++) {
-        const char *nm = columns[i].name;
-        size_t len = nm ? strlen(nm) : 0;
-        if (len == 0) { terr(rc, "column %u has no name; column names must be non-empty", i); goto fail; }
-        if (len >= AURA_MAX_NAME) {
-            terr(rc, "column name '%.40s...' is too long (%zu bytes); the limit is %d bytes of UTF-8", nm, len,
-                 AURA_MAX_NAME - 1);
-            goto fail;
-        }
-        if (utf8_bad((const uint8_t *)nm, (int64_t)len) >= 0) { terr(rc, "column name %u is not UTF-8", i); goto fail; }
-        for (uint32_t k = 0; k < i; k++)
-            if (!strcmp(t->names[k], nm)) {
-                terr(rc, "duplicate column name '%s'; column names must be unique", nm);
-                goto fail;
-            }
-        memcpy(t->names[i], nm, len + 1);
-        const char *why = lt_check(&columns[i].type);
-        if (why) { terr(rc, "column '%s': %s", nm, why); goto fail; }
-        t->types[i] = columns[i].type;
-        t->stated_scale[i] = -1;
-    }
+    if (!t->meta || !t->rel) { terr(rc, "out of memory"); goto fail; }
     rc = AURA_ERR_ARGS;
     for (uint32_t m = 0; m < o.nmeta; m++) {
         const AuraMeta *e = &o.meta[m];
@@ -332,46 +388,14 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         if (e->value_len) memcpy((void *)t->meta[m].value, e->value, e->value_len);
         t->meta[m].value_len = e->value_len;
     }
+    /* the relations are kept (a writer opened without columns applies them at its first batch) */
     for (uint32_t r = 0; r < o.nrelations; r++) {
-        const AuraRelation *rel = &o.relations[r];
-        int32_t c = -1;
-        for (uint32_t i = 0; rel->column && i < ncolumns; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
-        if (c < 0) {
-            rc = AURA_ERR_SCHEMA;
-            terr(rc, "no such column '%s' (stated as the %s column)", rel->column ? rel->column : "(null)",
-                 rel->kind == AURA_REL_TIME ? "time" : rel->kind == AURA_REL_SCALE ? "scaled" : "related");
-            goto fail;
-        }
-        uint8_t ty = t->types[c].type;
-        if (rel->kind == AURA_REL_TIME) {
-            if (t->time_stated >= 0 || (o.flags & AURA_W_NO_TIME)) {
-                rc = terr(AURA_ERR_SCHEMA, "more than one time column stated");
-                goto fail;
-            }
-            if (!(lt_int(ty) || ty == AURA_T_FLOAT16 || ty == AURA_T_FLOAT32 || ty == AURA_T_FLOAT64 ||
-                  ty == AURA_T_TIMESTAMP || ty == AURA_T_DATE32 || ty == AURA_T_DATE64)) {
-                rc = terr(AURA_ERR_SCHEMA, "the time column '%s' must be an integer, float, date or timestamp column, "
-                          "not %s", t->names[c], LT_NAMES[ty]);
-                goto fail;
-            }
-            t->time_stated = c;
-        } else if (rel->kind == AURA_REL_SCALE) {
-            if (ty != AURA_T_FLOAT32 && ty != AURA_T_FLOAT64) {
-                rc = terr(AURA_ERR_SCHEMA, "a scale can be stated for float columns only; '%s' is %s", t->names[c],
-                          LT_NAMES[ty]);
-                goto fail;
-            }
-            if (rel->code > 18 && rel->code != 255) {
-                rc = terr(AURA_ERR_SCHEMA, "column '%s': scale %u is not 0 .. 18 or 255 (raw)", t->names[c], rel->code);
-                goto fail;
-            }
-            if (t->stated_scale[c] >= 0) { rc = terr(AURA_ERR_SCHEMA, "two scales stated for '%s'", t->names[c]); goto fail; }
-            t->stated_scale[c] = rel->code;
-        } else {
-            rc = terr(AURA_ERR_SCHEMA, "relation %u: unknown kind %u", r, rel->kind);
-            goto fail;
-        }
+        t->rel[r] = o.relations[r];
+        t->rel[r].column = o.relations[r].column ? strdup(o.relations[r].column) : NULL;
+        t->nrel = r + 1;
+        if (o.relations[r].column && !t->rel[r].column) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
     }
+    if (columns && (rc = typed_set_columns(t, columns, ncolumns)) != AURA_OK) goto fail;
 
     AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
     if (!w) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
@@ -1446,6 +1470,7 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     if (w->failed) return terr(w->failed, "an earlier write failed; the writer is unusable");
     if (!cols || rows < 0) return terr(AURA_ERR_ARGS, "aura_writer_write: no columns or a negative row count");
     TypedIn *t = w->typed;
+    if (!t->n) return terr(AURA_ERR_ARGS, "a writer opened without columns takes named batches (aura_writer_write_named)");
     int rc = typed_check_batch(t, cols, rows);
     if (rc != AURA_OK) return rc;
     int64_t r = 0;
@@ -1465,9 +1490,100 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     return rc;
 }
 
+/* The type fields a batch must repeat (the holding hint and the dictionary index type may differ per batch) */
+static int same_logical(const AuraLogical *a, const AuraLogical *b) {
+    return a->type == b->type && a->unit == b->unit && a->dec_width == b->dec_width &&
+           a->dec_precision == b->dec_precision && a->dec_scale == b->dec_scale && a->fixed_width == b->fixed_width &&
+           !strncmp(a->tz, b->tz, sizeof a->tz);
+}
+
+static void type_text(const AuraLogical *t, char *buf, size_t cap) {
+    if (t->type == AURA_T_DECIMAL) snprintf(buf, cap, "decimal(%u, %u)", t->dec_precision, t->dec_scale);
+    else if (t->type == AURA_T_FIXED_BINARY) snprintf(buf, cap, "fixed_binary(%u)", t->fixed_width);
+    else if (t->type == AURA_T_TIMESTAMP) snprintf(buf, cap, "timestamp(%s%s%s)", (const char *[]){"s", "ms", "us", "ns"}[t->unit & 3],
+                                                   t->tz[0] ? ", " : "", t->tz);
+    else snprintf(buf, cap, "%s", t->type < AURA_T_COUNT ? LT_NAMES[t->type] : "?");
+}
+
+int aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays, uint32_t ncolumns,
+                            int64_t rows) {
+    g_last_error[0] = 0;
+    if (!w || !w->typed) return terr(AURA_ERR_ARGS, "not a writer from aura_writer_open");
+    if (w->finished) return terr(AURA_ERR_ARGS, "this writer is already finished");
+    if (w->failed) return terr(w->failed, "an earlier write failed; the writer is unusable");
+    if ((ncolumns && (!columns || !arrays)) || rows < 0)
+        return terr(AURA_ERR_ARGS, "aura_writer_write_named: no columns or a negative row count");
+    TypedIn *t = w->typed;
+    if (!t->n) { /* the first batch names the file's columns */
+        int rc = typed_set_columns(t, columns, ncolumns);
+        if (rc != AURA_OK) return (w->failed = rc);
+        return aura_writer_write(w, arrays, rows);
+    }
+    /* later batches: the same names (in any order) and types; an all-null batch column (type NULL) fits any */
+    uint32_t *at = (uint32_t *)malloc(sizeof(uint32_t) * t->n);
+    uint8_t *seen = (uint8_t *)calloc(t->n, 1);
+    AuraArrayIn *in = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
+    void **fill = (void **)calloc(2 * (size_t)t->n, sizeof(void *));
+    int rc = at && seen && in && fill ? AURA_OK : terr(AURA_ERR_NOMEM, "out of memory");
+    char extra[512] = "", missing[512] = "";
+    size_t ne = 0, nm = 0;
+    for (uint32_t k = 0; rc == AURA_OK && k < ncolumns; k++) {
+        const char *name = columns[k].name ? columns[k].name : "";
+        uint32_t i = 0;
+        while (i < t->n && strcmp(t->names[i], name)) i++;
+        if (i == t->n || seen[i]) {
+            if (i < t->n) { rc = terr(AURA_ERR_TYPE, "the batch has column '%s' twice", name); break; }
+            if (ne < sizeof extra) ne += (size_t)snprintf(extra + ne, sizeof extra - ne, "%s'%s'", ne ? ", " : "", name);
+            continue;
+        }
+        seen[i] = 1;
+        at[i] = k;
+    }
+    for (uint32_t i = 0; rc == AURA_OK && i < t->n; i++)
+        if (!seen[i] && nm < sizeof missing)
+            nm += (size_t)snprintf(missing + nm, sizeof missing - nm, "%s'%s'", nm ? ", " : "", t->names[i]);
+    if (rc == AURA_OK && (ne || nm))
+        rc = terr(AURA_ERR_TYPE, "every batch must have the same columns as the file%s%s%s%s%s%s",
+                  nm ? "; missing: [" : "", missing, nm ? "]" : "", ne ? "; unexpected: [" : "", extra, ne ? "]" : "");
+    for (uint32_t i = 0; rc == AURA_OK && i < t->n; i++) {
+        const AuraColumnSpec *c = &columns[at[i]];
+        in[i] = arrays[at[i]];
+        if (c->type.type == AURA_T_NULL && t->types[i].type != AURA_T_NULL) {
+            /* every row null: zero values of the file's type */
+            const AuraLogical *ty = &t->types[i];
+            size_t nb = (size_t)(rows ? rows : 1);
+            memset(&in[i], 0, sizeof in[i]);
+            fill[2 * i] = malloc(nb);
+            if (lt_offsets(ty->type)) fill[2 * i + 1] = calloc(nb + 1, 8);
+            else fill[2 * i + 1] = calloc(nb, lt_width(ty) ? lt_width(ty) : 1);
+            if (!fill[2 * i] || !fill[2 * i + 1]) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
+            memset(fill[2 * i], 1, nb);
+            in[i].validity = (const uint8_t *)fill[2 * i];
+            in[i].flags = AURA_IN_NULL_BYTES | (ty->type == AURA_T_BOOL ? AURA_IN_BOOL_BYTES : 0);
+            if (lt_offsets(ty->type)) { in[i].offsets = fill[2 * i + 1]; in[i].flags |= AURA_IN_OFFSETS64; }
+            else in[i].values = fill[2 * i + 1];
+        } else if (!same_logical(&c->type, &t->types[i])) {
+            char got[96], want[96];
+            type_text(&c->type, got, sizeof got);
+            type_text(&t->types[i], want, sizeof want);
+            rc = terr(AURA_ERR_TYPE, "column '%s': this batch has type %s but the file was created with %s; every "
+                      "batch must use the same column types", t->names[i], got, want);
+        }
+    }
+    if (rc == AURA_OK) rc = aura_writer_write(w, in, rows);
+    for (uint32_t k = 0; fill && k < 2 * t->n; k++) free(fill[k]);
+    free(fill);
+    free(in);
+    free(seen);
+    free(at);
+    return rc;
+}
+
 static int typed_finish(AuraWriter *w) {
     g_last_error[0] = 0;
     TypedIn *t = w->typed;
+    if (!t->n)
+        return terr(AURA_ERR_ARGS, "nothing was written: call write() with at least one batch (an empty one is fine)");
     if (t->planned) return AURA_OK;
     return typed_plan_and_flush(w, 0);
 }

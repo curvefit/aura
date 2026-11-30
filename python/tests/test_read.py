@@ -179,6 +179,23 @@ def test_writer_rejects_inconsistent_batches(tmp_path: Path) -> None:
         w.finish()
 
 
+def test_the_core_matches_later_batches_by_name_and_fills_all_null_columns() -> None:
+    first = {"ts": np.arange(3), "s": np.array(["a", "b", "a"], dtype=object), "x": np.array([1.5, 2.0, 2.5])}
+    with aura.Writer(None) as w:
+        w.write(first)
+        w.write({"x": np.array([3.0]), "ts": np.array([3]), "s": np.array(["c"], dtype=object)})  # another order
+        w.write(pa.table({"ts": pa.array([4]), "s": pa.nulls(1), "x": pa.nulls(1)}))  # all-null batch columns
+        raw = w.finish()
+    got = aura.read(raw, as_arrow=True)
+    assert got.column_names == ["ts", "s", "x"]
+    assert got["s"].to_pylist() == ["a", "b", "a", "c", None] and got["x"].to_pylist() == [1.5, 2.0, 2.5, 3.0, None]
+    with aura.Writer(None) as w:
+        w.write(first)
+        with pytest.raises(aura.AuraTypeError, match=r"missing: \['x'\]; unexpected: \['y'\]"):
+            w.write({"ts": np.arange(1), "s": np.array(["a"], dtype=object), "y": np.zeros(1)})
+        w.close()
+
+
 def test_decimal_columns_with_off_grid_values_nan_and_nulls_round_trip() -> None:
     """No schema: the core finds the decimals, keeps a value off the grid and NaN as exceptions, and nulls."""
     r = np.random.default_rng(3)
