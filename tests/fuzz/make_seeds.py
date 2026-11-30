@@ -96,22 +96,21 @@ def _snapshot_book(n: int, seed: int) -> bytes:
             orders.append(int(rng.integers(0, 9)))
             snap.append(is_snap)
     t_ = pa.table({"ts": ts, "side": side, "price": px, "qty": qty, "seq": seq, "orders": orders, "is_snapshot": snap})
-    return aura.write_book(None, t_, message_columns=["seq"], block_size=64)
+    return aura.write_book(None, t_, ts="ts", side="side", price="price", qty="qty", snapshot="is_snapshot",
+                           message_columns=["seq"], block_size=64)
 
 
 def _book_case(seed: int) -> tuple[bytes, str]:
-    import tempfile
-
+    """A book of the test suite's generator: an update feed (roles stated in case.kw) or a wide snapshot table
+    stored as a book (the opt-in)"""
     case = book_gen.make_case(seed)
-    with tempfile.TemporaryDirectory() as d:
-        p = Path(d) / "b.aura"
-        if case.kind == "flat":
-            aura.write_book(p, case.table, **case.kw)
-        else:
-            aura.write(p, case.table, **case.kw)
-        d_ = case.desc
-        what = f"{case.kind} depth={d_.get('depth')} snap={d_.get('snap')} block={d_.get('block')} qty={d_.get('qty')}"
-        return p.read_bytes(), what
+    if case.kind == "flat":
+        data = aura.write_book(None, case.table, **case.kw)
+    else:
+        data = aura.write_bytes(case.table, fold=True, **case.kw)
+    d_ = case.desc
+    what = f"{case.kind} depth={d_.get('depth')} snap={d_.get('snap')} block={d_.get('block')} qty={d_.get('qty')}"
+    return data, what
 
 
 def seeds() -> dict[str, tuple[bytes, str]]:
@@ -154,10 +153,14 @@ def seeds() -> dict[str, tuple[bytes, str]]:
         add(f"bitlen_{kind}", K.bitlen_case(kind, 3000)[0], "escapes of every bit length")
 
     # order books
-    add("book_updates", K._book_bytes(K._book(6000, 20)), "an update book, text sides, decimal prices")
+    add("book_updates", aura.write_book(None, K._book(6000, 20), ts="ts", side="side", price="price", qty="qty",
+                                        snapshot=False), "an update book, roles stated, text sides, decimal prices")
+    add("book_found_roles", aura.write_book(None, K._book(2000, 24), block_size=256),
+        "an update book whose roles the core finds, 8 or more blocks")
     add("book_snapshots", _snapshot_book(600, 21), "an update book with snapshot messages, clears, a message column")
-    add("book_wide", aura.write_bytes(K._wide(1500, 22), block_size=256), "a wide snapshot table of 5 levels per side, stored as a book")
-    add("book_wide_unfolded", aura.write_bytes(K._wide(800, 23), fold=False), "the same table stored as plain columns")
+    add("book_wide", aura.write_bytes(K._wide(1500, 22), block_size=256, fold=True),
+        "a wide snapshot table of 5 levels per side, stored as a book (the opt-in)")
+    add("wide_plain", aura.write_bytes(K._wide(800, 23)), "the same kind of table stored as plain columns (the default)")
     for s in BOOK_SEEDS:
         data, what = _book_case(s)
         add(f"book_gen_{s:02d}", data, f"book_gen.make_case({s}): {what}")

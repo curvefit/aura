@@ -116,7 +116,7 @@ tests/fuzz/run.sh 600 avx2 4     # seconds, AURA_ISA, worker processes; exit sta
 tests/fuzz/run.sh 600 scalar 4
 ```
 
-The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (53 files, 1.2 MB) from the test
+The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (54 files, 1.2 MB) from the test
 suite's generators, so they change with the format. A run is repeatable: worker `w` uses seed number
 `AURA_FUZZ_SEED + w` (default 1), and the same number gives the same inputs and read options in the same order.
 A saved input is named `<why>-s<seed number>-e<execution>`; `fuzz_hostile --file <seed number> <input>` reads it

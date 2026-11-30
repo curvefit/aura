@@ -449,6 +449,14 @@ static void target(const uint8_t *data, size_t size) {
     if (aura_file_order(f, order) == 0)
         for (uint32_t i = 0; i < s->num_columns; i++)
             if (order[i] >= s->num_columns) fail("column order names a column the file does not have");
+    for (uint32_t k = 0; k <= (uint32_t)s->num_derived; k++) { /* the columns a book rebuilds; one past the end is NULL */
+        const AuraDerived *dv = aura_file_derived(f, k);
+        if (k == s->num_derived) { if (dv) fail("a derived column past the last"); break; }
+        if (!dv) fail("a derived column is NULL");
+        if (!memchr(dv->name, 0, AURA_MAX_NAME)) fail("a derived column name is not terminated");
+        if ((dv->role & AURA_ROLE_MASK) == AURA_ROLE_LEVEL_VALUE && dv->column >= s->num_columns) fail("a derived column comes from a column the file does not have");
+        if (dv->value_len[0] > AURA_MAX_NAME || dv->value_len[1] > AURA_MAX_NAME) fail("a side value longer than its buffer");
+    }
     AuraMask want, deps;
     memset(&want, 0xFF, sizeof want);
     aura_file_deps_mask(f, &want, &deps);
@@ -552,8 +560,8 @@ static void target(const uint8_t *data, size_t size) {
     /* 4. row filters: one or two predicates whose values come from the table's own rows */
     if (table && aura_result_ncolumns(table)) {
         const uint32_t ncol = aura_result_ncolumns(table);
-        AuraPredicate pr[3];
-        AuraValue vals[3][3];
+        AuraPredicate pr[2];
+        AuraValue vals[2][3];
         memset(pr, 0, sizeof pr);
         uint32_t npr = 1 + (uint32_t)orn(2);
         for (uint32_t k = 0; k < npr; k++) {
@@ -571,35 +579,9 @@ static void target(const uint8_t *data, size_t size) {
         opt.where = pr;
         opt.nwhere = npr;
         if (orn(4) == 0) opt.start = &t0;
-        if (book && orn(2)) { /* the side of a row, on the table view */
-            pr[npr].column = "side";
-            pr[npr].kind = AURA_PRED_GROUP;
-            pr[npr].values = vals[2];
-            pr[npr].nvalues = 1;
-            memset(&vals[2][0], 0, sizeof vals[2][0]);
-            vals[2][0].kind = AURA_V_INT;
-            vals[2][0].i = (int64_t)orn(3);
-            opt.nwhere = npr + 1;
-        }
         aura_result_free(read_view(f, &opt));
         scan_all(f, &opt);
-        if (book) { /* a level of a message, on the levels view */
-            uint32_t lc = (uint32_t)orn(s->num_columns);
-            for (uint32_t k = 0; k < s->num_columns && !s->columns[lc].axis; k++) lc = (lc + 1) % s->num_columns;
-            memset(pr, 0, sizeof pr);
-            pr[0].column = s->columns[lc].name;
-            pr[0].kind = AURA_PRED_LEVEL;
-            pr[0].flags = (uint8_t)orn(2);
-            pr[0].group = (uint32_t)orn(3);
-            pr[0].level = (uint32_t)orn(4);
-            pr[0].values = vals[0];
-            pr[0].nvalues = 2;
-            memset(vals[0], 0, sizeof vals[0]);
-            vals[0][0].kind = AURA_V_FLOAT;
-            vals[0][0].f = (double)orn(200) * 0.5;
-            vals[0][1].kind = orn(2) ? AURA_V_NULL : AURA_V_INT;
-            opt.where = pr;
-            opt.nwhere = 1;
+        if (book) { /* the same filter on the stored message and level columns */
             opt.view = AURA_VIEW_LEVELS;
             aura_result_free(read_view(f, &opt));
         }
