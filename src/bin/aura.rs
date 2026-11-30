@@ -30,7 +30,9 @@ rows prints once with empty child fields.
 
 write options: --book (the table is an order book of level updates, one row per level: the core finds the
 roles not given), --ts C, --side C, --price C, --qty C, --snapshot C, --no-snapshot, --message C (a column
-whose change starts a message; may repeat), --no-fold (keep a wide snapshot table as plain columns),
+whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one price and one
+quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
+every read replays the book; by default its level columns are stored as they are and read directly),
 --block-size N. A book whose roles the values and names do not decide is an error naming what to state;
 `aura info` lists each role as stated or found.";
 
@@ -142,7 +144,7 @@ fn write_cmd(rest: &[OsString]) -> CliResult {
         let b = || book.clone().unwrap_or_default();
         match a.as_str() {
             "--book" => book = Some(b()),
-            "--no-fold" => opts = opts.no_fold(),
+            "--fold" => opts = opts.fold_snapshots(),
             "--no-snapshot" => book = Some(b().no_snapshot()),
             "--ts" | "--side" | "--price" | "--qty" | "--snapshot" | "--message"
             | "--block-size" => {

@@ -223,7 +223,7 @@ def test_damaged_book_roles_are_reported_as_damage():
     book = aura.write_book(None, {"ts": np.repeat(np.arange(50), 2), "side": np.array(["bid", "ask"] * 50, dtype=object),
                                   "price": np.tile([99.0, 101.0], 50), "qty": np.ones(100), "n": np.arange(100)})
     wide = aura.write_bytes({"ts": np.arange(40), **{f"{s}_{k}_{w}": np.full(40, (100 - k if s == "bid" else 101 + k) if w == "price" else 1.0)
-                                                    for s in ("bid", "ask") for k in range(3) for w in ("price", "size")}})
+                                                    for s in ("bid", "ask") for k in range(3) for w in ("price", "size")}}, fold=True)
     assert aura.info(wide)["book_layout"] == "wide"
     names = aura._File(book, True).names
 
@@ -271,7 +271,7 @@ def test_found_and_stated_bits_do_not_change_what_is_read():
             "price": np.where(s == 0, 1000 - rng.integers(1, 20, n), 1000 + rng.integers(1, 20, n)).astype(np.int64),
             "qty": rng.integers(0, 50, n).astype(np.int64)}
     wide = aura.write_bytes({"ts": np.arange(40), **{f"{sd}_{k}_{w}": np.full(40, (100 - k if sd == "bid" else 101 + k) if w == "price" else 1.0)
-                                                    for sd in ("bid", "ask") for k in range(3) for w in ("price", "size")}})
+                                                    for sd in ("bid", "ask") for k in range(3) for w in ("price", "size")}}, fold=True)
     files = [aura.write_book(None, flat), aura.write_book(None, flat, ts="ts", side="side", price="price", qty="qty"), wide]
 
     def flip(h, ts, cols):

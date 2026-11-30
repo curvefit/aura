@@ -5,10 +5,10 @@
    grouped into messages (a new message where the time, the snapshot flag or a message column changes, or where the
    side goes from ask back to bid), every other column that is constant within each message is stored once per
    message, the side becomes the rows' groups (and a derived column that gives it back on read), and the two-level
-   schema is coded by the container writer. A table whose names and types lay out a wide snapshot table (one price
-   and one quantity column per level and side) is folded into a book the same way. When the roles cannot be found
-   (nothing stated) or the values break a book's rules (a wide table), the table is written as it is: a wrong or
-   missing role costs size, never data.
+   schema is coded by the container writer. With AURA_W_FOLD_SNAPSHOTS (or a book call with no flat role stated), a
+   table whose names and types lay out a wide snapshot table (one price and one quantity column per level and side)
+   is folded into a book the same way. Roles that cannot be decided, or values that break a book's rules, are an
+   error naming what to state: a book is only written when asked for, never a plain table instead.
    May call: everything before it (the typed writer's staging, planning and conversion, the container writer).
    docs/SPEC.md: 7.9. Included by the unity file csrc/aura.c. */
 
@@ -1250,7 +1250,8 @@ static int book_flat(AuraWriter *w) {
                 if (!(lt_int(ty) || ty == AURA_T_DATE32 || ty == AURA_T_DATE64) || n < 2) continue;
                 int64_t down = 0, up = 0;
                 const uint8_t *dd = t->st[c].data;
-#define MONO_LOOP(T) for (int64_t r = 1; r < n; r++) { T x, y; memcpy(&x, dd + sizeof(T) * (size_t)r, sizeof(T)); \
+                const int64_t ns = guess_rows(t, n); /* judged on the sample, like the side, price and quantity */
+#define MONO_LOOP(T) for (int64_t r = 1; r < ns; r++) { T x, y; memcpy(&x, dd + sizeof(T) * (size_t)r, sizeof(T)); \
                          memcpy(&y, dd + sizeof(T) * (size_t)(r - 1), sizeof(T)); down += x < y; up += x > y; }
                 switch (ty) {
                 case AURA_T_INT8: MONO_LOOP(int8_t) break;
@@ -1296,7 +1297,7 @@ static int book_flat(AuraWriter *w) {
                               "for a book without one)", l);
             else snprintf(msg, sizeof msg, "order book roles not found: no time column (a timestamp, or an integer column "
                           "that rises); state ts= (or ts=False for a book without one)");
-        } else mono[ts] = 0;
+        } else memset(mono, 0, t->n); /* decided: the other candidates may be prices or quantities */
     }
     S->column[AURA_ROLE_TIME] = ts;
     int rc = AURA_OK;
@@ -1768,9 +1769,9 @@ static int typed_is_book(const TypedIn *t) { return t && t->book; }
 static int book_finish(AuraWriter *w) {
     TypedIn *t = w->typed;
     int plain = 0, rc;
-    if (t->wide) { /* a wide snapshot table (laid out by its names), asked as a book or not */
+    if (t->wide) { /* a wide snapshot table (laid out by its names), asked for */
         rc = book_wide(w, &plain);
-        if (rc == AURA_OK && plain && (t->flags & AURA_W_BOOK))
+        if (rc == AURA_OK && plain)
             rc = terr(AURA_ERR_TYPE, "the wide snapshot table's values do not fit a book (missing levels in the middle "
                       "of a side, a negative quantity, a NaN that is not a missing level); write it with write");
     } else if (t->flags & AURA_W_BOOK) rc = book_flat(w);

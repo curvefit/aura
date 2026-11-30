@@ -319,14 +319,16 @@ print(top["bid_px"].shape)                       # (messages, 5): best five bids
 - **Roles.** Name the columns (`ts=`, `side=`, `price=`, `qty=`, `snapshot=`) or let the core find them
   from their types and values: the side holds two values whose prices lie below and above each other,
   the price is the column that splits them, the quantity is never negative; names only break ties.
-  When nothing is named and no book is found, the table is stored as it is; `aura.info` says which.
+  Named roles are what guarantees the depth view; a role the values and names do not decide is an error
+  that says what to name (`aura.suggest_book` shows the decision first), and `aura.info` lists each role as
+  stated or found.
 - **Messages.** A *message* is a run of rows with the same time in which bids come before asks; a row
   that goes from ask back to bid starts a new one.
 - **Snapshots in an update stream.** Rows with a true `is_snapshot` column replace the book.
 - **Wide snapshot tables.** A table with one price and one quantity column per level (`bid_0_price`,
-  `bid_0_size`, ... or `bids[0].price`, `bids[0].amount`, ...) needs nothing special. `aura.write`
-  recognises the layout, stores it as an order book, and `aura.read` returns the same wide table.
-  Pass `fold=False` to store the columns as they are.
+  `bid_0_size`, ... or `bids[0].price`, `bids[0].amount`, ...) is stored as plain columns, read directly.
+  `aura.write(..., fold=True)` (or `write_book`) stores it as an order book against the previous snapshot:
+  smaller files, slower reads (every read replays the book). `aura.read` returns the same wide table.
 
 In Rust, `WriteOptions::book` (with `Book::new().side(..)` and the other roles) and `ReadBuilder::depth` do the
 same, and the CLI rewrites a table as a book with `aura write in.aura out.aura --book`; see

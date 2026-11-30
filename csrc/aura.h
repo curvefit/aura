@@ -447,8 +447,11 @@ enum {
     AURA_W_BOOK     = 0x04, /* the table is a book of level updates (one row per level; docs/SPEC.md 7.9): every row is
                                held until aura_writer_finish, which finds the roles nobody stated, groups the rows into
                                messages and codes the book; roles that cannot be decided are an error naming them */
-    AURA_W_FOLD_OFF = 0x08, /* never store a wide snapshot table (one price and one quantity column per level) as a
-                               book; without it one is recognised from its column names and types and folded (7.9) */
+    AURA_W_FOLD_SNAPSHOTS = 0x08, /* opt-in: the table is a wide snapshot table (one price and one quantity column
+                               per level and side, laid out by its names; 7.9), stored as a book coded against the
+                               previous snapshot: smaller files, slower reads (every read replays the book). An error
+                               when the layout or its values do not fit. Without it (the default) the level columns
+                               are stored as ordinary columns and read directly */
     AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
     AURA_W_NO_FSYNC = 0x02  /* a writer on a path: finish renames without syncing the file and its folder to the disk
                                (the target is still replaced in one step, but a power cut may lose the new file) */

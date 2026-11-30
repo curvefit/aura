@@ -225,7 +225,7 @@ struct TypedIn {
     int64_t       *tf_prev;
     uint8_t      (*tf_prev16)[16];
     /* a book (docs/SPEC.md 7.9): every row is held until finish (book_input.c) */
-    int            hold_all;      /* AURA_W_BOOK, or a wide snapshot table to fold */
+    int            hold_all;      /* AURA_W_BOOK, or a wide snapshot table to fold (AURA_W_FOLD_SNAPSHOTS) */
     uint8_t       *role;          /* per caller column: the role stated for it (AURA_ROLE_*), 0 none */
     uint8_t        none_snapshot; /* AURA_REL_ROLE SNAPSHOT with no column: the book has no snapshot flag */
     AuraBookSuggestion *suggest;  /* aura_writer_book_suggest: decide the roles, write nothing */
@@ -479,9 +479,13 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
     int flat_stated = t->side_values != 0;
     for (uint32_t c = 0; c < t->n; c++)
         flat_stated |= t->role[c] == AURA_ROLE_SIDE || t->role[c] == AURA_ROLE_PRICE || t->role[c] == AURA_ROLE_QTY;
-    if (!(t->flags & AURA_W_FOLD_OFF) && !flat_stated && (rc = book_wide_detect(t)) != AURA_OK)
+    /* a plain write never searches for a book: the wide layout only when asked (the opt-in, or a book call) */
+    if ((t->flags & (AURA_W_FOLD_SNAPSHOTS | AURA_W_BOOK)) && !flat_stated && (rc = book_wide_detect(t)) != AURA_OK)
         return terr(rc, "out of memory");
     if (t->flags & AURA_W_BOOK) t->hold_all = 1;
+    if ((t->flags & AURA_W_FOLD_SNAPSHOTS) && !t->wide && !(t->flags & AURA_W_BOOK)) /* the opt-in, nothing to fold */
+        return terr(AURA_ERR_TYPE, "fold: the columns do not lay out a wide snapshot table (one price and one quantity "
+                    "column per level and side, e.g. bid_0_price, bid_0_size, ...)");
     return AURA_OK;
 }
 
@@ -500,7 +504,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     if (o.block_rows && (o.block_rows < 16 || o.block_rows > (1u << 24)))
         return terr(AURA_ERR_ARGS, "block_rows must be 16 .. 2^24, got %u", o.block_rows);
     if (o.profile > AURA_PROFILE_SMALL) return terr(AURA_ERR_ARGS, "unknown profile %u", o.profile);
-    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_OFF))
+    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS))
         return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
     if (o.nmeta > AURA_MAX_META || (o.nmeta && !o.meta))
         return terr(AURA_ERR_ARGS, "too many metadata entries: %u (at most %d)", o.nmeta, AURA_MAX_META);

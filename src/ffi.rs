@@ -102,7 +102,7 @@ pub const AURA_REL_SCALE: u8 = 2;
 pub const AURA_REL_ROLE: u8 = 3;
 pub const AURA_W_NO_TIME: u32 = 0x01;
 pub const AURA_W_BOOK: u32 = 0x04;
-pub const AURA_W_FOLD_OFF: u32 = 0x08;
+pub const AURA_W_FOLD_SNAPSHOTS: u32 = 0x08;
 
 /// Book roles (`AURA_ROLE_*` of aura.h, docs/SPEC.md 7.9).
 pub const AURA_ROLE_SIDE: u8 = 1;

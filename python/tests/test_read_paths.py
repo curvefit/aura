@@ -13,7 +13,7 @@ from test_book import wide_snapshots
 @pytest.mark.parametrize("missing,ints", [(None, False), ("nan", False), ("null", False), ("null", True), (None, True)])
 def test_wide_levels_come_back_in_every_read_form(missing, ints):
     t = wide_snapshots(n=9000, depth=7, seed=11, missing=missing, ints=ints)
-    raw = aura.write_bytes(t, block_size=1024)
+    raw = aura.write_bytes(t, fold=True, block_size=1024)
     assert aura.info(raw)["book_layout"] == "wide"
     ts = t["timestamp"].to_numpy()
     lo, hi = int(ts[3000]), int(ts[5200])

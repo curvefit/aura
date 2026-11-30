@@ -340,16 +340,39 @@ fn write_rewrites_a_table_as_a_book() {
     .unwrap();
     aura::write(&src, &b).unwrap();
     let out = d.join("book.aura");
-    let o = aura(&["write", s(&src), s(&out), "--book", "--side", "side"]);
+    let o = aura(&[
+        "write",
+        s(&src),
+        s(&out),
+        "--book",
+        "--ts",
+        "ts",
+        "--side",
+        "side",
+    ]);
     assert!(o.status.success(), "{}", stderr(&o));
     let f = aura::File::open(&out).unwrap();
     assert_eq!(f.schema().num_groups(), 2);
     let lib = aura::write_to_vec_with(
         &b,
-        &aura::WriteOptions::new().book(aura::Book::new().side("side")),
+        &aura::WriteOptions::new()
+            .time_column("ts")
+            .book(aura::Book::new().side("side")),
     )
     .unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), lib);
+    // `aura info` names each role, stated or found
+    let o = aura(&["info", s(&out)]);
+    let info = stdout(&o);
+    for want in [
+        "Book role:    time: 'ts' stated",
+        "Book role:    side: 'side' stated",
+        "Book role:    price: 'price' found",
+        "Book role:    quantity: 'qty' found",
+        "Book role:    snapshot flag: none found",
+    ] {
+        assert!(info.contains(want), "{want}\n{info}");
+    }
     let plain = d.join("plain.aura");
     let o = aura(&["write", s(&src), s(&plain)]);
     assert!(o.status.success(), "{}", stderr(&o));

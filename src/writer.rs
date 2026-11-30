@@ -651,7 +651,7 @@ pub struct WriteOptions {
     block_size: Option<u32>,
     profile: Option<Profile>,
     book: Option<Book>,
-    no_fold: bool,
+    fold_snapshots: bool,
 }
 
 impl WriteOptions {
@@ -692,10 +692,12 @@ impl WriteOptions {
         self
     }
 
-    /// Never store a wide snapshot table (one price and one quantity column per level and side) as a book; by
-    /// default the core recognises one from its column names and types and folds it (docs/SPEC.md 7.9).
-    pub fn no_fold(mut self) -> Self {
-        self.no_fold = true;
+    /// Opt-in: store a wide snapshot table (one price and one quantity column per level and side, laid out by
+    /// its names) as a book coded against the previous snapshot (docs/SPEC.md 7.9): smaller files, slower reads
+    /// (every read replays the book). By default the level columns are ordinary columns, read directly. An
+    /// error when the table does not have that layout or its values do not fit a book.
+    pub fn fold_snapshots(mut self) -> Self {
+        self.fold_snapshots = true;
         self
     }
 
@@ -942,8 +944,8 @@ impl Writer {
                 }
             }
         }
-        if t.opts.no_fold {
-            flags |= ffi::AURA_W_FOLD_OFF;
+        if t.opts.fold_snapshots {
+            flags |= ffi::AURA_W_FOLD_SNAPSHOTS;
         }
         // a book: its stated roles (the names and the side values live until the core has copied them)
         let mut role_names: Vec<CString> = Vec::new();

@@ -1355,11 +1355,11 @@ without writing: per role the column, its evidence (stated, by values, by name) 
 open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wide table, every role).
 
 1. Time: the stated one, or none stated (`AURA_W_NO_TIME`); else the candidates: `TIMESTAMP` columns and integer
-   or date columns without nulls that rise (fewer than one fall per two rises between rows). One candidate is the
+   or date columns without nulls that rise (fewer than one fall per two rises between rows, judged on the sample of item 2). One candidate is the
    time; of several (or, with none, of the integer, date and timestamp columns without nulls), the one whose
    whole name is a time word (`ts`, `time`, `timestamp`, `datetime`, `date`, or a word ending in `time` or
    `timestamp`), else the one with such a word in its name, each when there is exactly one; else not decided.
-   The other candidates are never prices or quantities.
+   While the time is not decided, its candidates are not prices or quantities.
 2. Side, price and quantity, together: a side candidate is a `BOOL`, integer, `STRING` or `BINARY` column without
    nulls that holds two values; a price candidate is a number column without nulls (integers, uint64 below 2^63,
    exact decimal floats, decimals within int64); a quantity candidate one whose values are all `>= 0`; judged on
@@ -1388,8 +1388,8 @@ open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wid
    column) is the flag when it is the only one; of several (or, when none passes, of all candidates), the one
    with the word `snapshot`; no candidate: none (by the values); else not decided. `AURA_ROLE_SNAPSHOT` with no column states that there is none.
 
-A plain write (no `AURA_W_BOOK`) never stores level updates as a book; it folds a wide snapshot table (below),
-whose levels its names decide, with the table's time column (1.5). The table view always gives back the caller's
+A plain write (neither `AURA_W_BOOK` nor `AURA_W_FOLD_SNAPSHOTS`) runs no role search and stores every table as
+plain columns, a wide snapshot table included (its level columns are ordinary columns, read directly). The table view always gives back the caller's
 table exactly; the depth view follows the roles the file holds, and stated roles are what guarantees it.
 
 **What a book needs.** Side: no nulls, at most two values (or the two stated ones; others are refused), the bid
@@ -1409,8 +1409,9 @@ quantity (`STATE` on the price, `DEPTH8`) and the other level columns (caller's 
 decimal scale without exceptions, the time without exceptions; the planner (5.4) chooses the rest, without
 reordering columns.
 
-**Wide snapshot tables.** A typed write without `AURA_W_FOLD_OFF` (with or without `AURA_W_BOOK`, when the latter
-states no side, price or quantity) whose column names lay out one price and one quantity column per level and side is folded into a book: names (lower case) of the form
+**Wide snapshot tables.** An opt-in: a typed write with `AURA_W_FOLD_SNAPSHOTS`, or with `AURA_W_BOOK` stating no
+side, price or quantity, whose column names lay out one price and one quantity column per level and side is
+folded into a book coded against the previous snapshot (smaller files; every read replays the book): names (lower case) of the form
 `<side>[s][sep]<n><seps><word>` (`bid_0_price`, `bids[0].price`, `bid0px`) or `<side>[s][sep]<word>[sep]<n>`
 (`bid_price_0`, `bp1`), side `bid`, `ask`, `b` or `a`, separators `[`, `]`, `.`, `_`, price words `price`, `px`,
 `p`, quantity words `size`, `qty`, `amount`, `quantity`, `volume`, `vol`, `sz`, `q`, `s`, `v`; the first form that
@@ -1418,8 +1419,8 @@ covers, per side, at least 2 levels with consecutive numbers, each with one pric
 prices of one type and all quantities of one type (`FLOAT64` or `INT64`, held plainly). Its rows are held until
 finish and folded when every missing level is null in price and quantity together (or, without any null, the
 canonical NaN `0x7FF8000000000000` in both), missing only at the deep end of its side, the quantities `>= 0`, and
-the present prices and quantities fit a book (as above; no price `INT64_MIN`); else the table is written as it is
-(a book call: an error).
+the present prices and quantities fit a book (as above; no price `INT64_MIN`); else, or when the columns do not lay
+out such a table, the write is an error (never a plain table instead).
 Then every row is a message: its other columns are message columns (in the caller's order; the time by 1.5's rule
 among them), then a hidden `BOOL` `SNAP_CLEAR` column `is_snapshot` (role `7`, true on every row), and on the
 child axis the present levels, bids then asks, best first, in a hidden price (`price`, role `2`) and quantity

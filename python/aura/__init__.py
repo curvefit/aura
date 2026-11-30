@@ -72,7 +72,7 @@ from ._core import (
     AURA_VIEW_LEVELS,
     AURA_VIEW_TABLE,
     AURA_W_BOOK,
-    AURA_W_FOLD_OFF,
+    AURA_W_FOLD_SNAPSHOTS,
     AURA_W_NO_TIME,
     BOOK_NO_SNAPSHOT,
     BOOK_NO_TIME,
@@ -287,8 +287,8 @@ class Writer:
     beside the target and :meth:`finish` syncs it and renames it into place, so the target name holds the old
     file or the complete new one, never a part, even after a crash; :meth:`close` removes the temporary file.
     Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes. A table whose columns lay
-    out a wide snapshot table (see :func:`write`) is held until :meth:`finish` and stored as an order book;
-    ``fold=False`` keeps its columns as they are and streams.
+    out a wide snapshot table (see :func:`write`) is stored as plain columns; ``fold=True`` holds it until
+    :meth:`finish` and stores it as an order book.
     """
 
     def __init__(
@@ -299,7 +299,7 @@ class Writer:
         ts: str | None | bool = None,
         block_size: int = AURA_DEFAULT_BLOCK,
         profile: str = "default",
-        fold: bool = True,
+        fold: bool = False,
         _roles: Sequence[tuple[int, str | None, Any]] | None = None,
     ) -> None:
         self._lib = load_lib()
@@ -332,8 +332,8 @@ class Writer:
             opt.flags |= AURA_W_NO_TIME
         elif isinstance(ts, str):
             rels.append((AURA_REL_TIME, 0, ts, None))
-        if not fold:
-            opt.flags |= AURA_W_FOLD_OFF
+        if fold:
+            opt.flags |= AURA_W_FOLD_SNAPSHOTS
         if _roles is not None:  # write_book: a book, with the roles the caller stated
             opt.flags |= AURA_W_BOOK
             rels += [(AURA_REL_ROLE, code, col, vals) for code, col, vals in _roles]
@@ -563,7 +563,7 @@ def write(
     metadata: Mapping[str, bytes | str] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
-    fold: bool = True,
+    fold: bool = False,
 ) -> None:
     """Write a table to ``path``. No configuration is needed.
 
@@ -589,12 +589,15 @@ def write(
     block_size:  rows per independently decodable block (default 65536). Smaller blocks make narrow
                  time-range reads cheaper and files slightly larger.
     profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort.
-    fold:        a table of order-book snapshots with one price and one quantity column per level
-                 (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...) is stored
-                 as an order book, which is usually much smaller; ``aura.read`` still returns the same
-                 table, and ``depth=K`` reads work on it. With ``as_float=False`` its level columns come
+    fold:        opt-in for a table of order-book snapshots with one price and one quantity column per level
+                 (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...): stored as
+                 an order book coded against the previous snapshot. Smaller files (plain ones measured 16-98% larger),
+                 slower reads (2.5-5x a full read, 17-90x one column: every read replays the book). The
+                 default (``False``) stores the level columns as they are and reads them directly; an error
+                 when the columns do not lay out such a table. ``aura.read`` returns the same table either
+                 way, and ``depth=K`` reads work on the book. With ``as_float=False`` its level columns come
                  back as ticks of the book's price and quantity scale (``aura.info`` lists it), with
-                 missing levels masked. ``False`` stores the columns as they are.
+                 missing levels masked.
 
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
@@ -609,7 +612,7 @@ def write_bytes(
     metadata: Mapping[str, bytes | str] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
-    fold: bool = True,
+    fold: bool = False,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
     out = _write_impl(None, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold)

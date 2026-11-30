@@ -284,7 +284,8 @@ def read_dbn(path, dtype) -> np.ndarray:
 
 def write_aura(api: str, path, table: pa.Table, entry: dict | None = None) -> None:
     """THE one place the harness writes an Aura file: `api` is the set entry's "aura_api" ("write" or
-    "write_book"), always with the library's defaults. An order book written with write_book states its roles
+    "write_book"), always with the library's defaults (a wide snapshot table: plain level columns, no fold
+    opt-in). An update book written with write_book states its roles
     (time, side, price, quantity, snapshot flag) from the entry's feed roles (bench/bookfeed.py), so the depth
     and replay views never rest on what the writer would find. When the order-book write call changes (its name
     or its arguments), this is the only function to edit."""
@@ -293,8 +294,8 @@ def write_aura(api: str, path, table: pa.Table, entry: dict | None = None) -> No
     spec = bookfeed.spec_for(entry) if entry is not None and api == "write_book" else None
     if spec is None:
         getattr(aura, api)(path, table)
-    elif spec["kind"] == "wide":  # a wide snapshot table: its levels by their names, the time stated
-        aura.write_book(path, table, ts=spec["ts"])
+    elif spec["kind"] == "wide":  # a wide snapshot table: the default (plain level columns), the line shown
+        aura.write(path, table)
     else:
         side_kind, side_col = spec["side"][0], spec["side"][1]
         kw = {"ts": spec["ts"], "side": side_col, "price": spec["price"], "qty": spec["qty"],

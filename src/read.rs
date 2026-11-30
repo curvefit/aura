@@ -233,7 +233,13 @@ impl File {
         if raw.num_derived == 0 {
             return out;
         }
-        let how = |role: u8| if role & ffi::AURA_ROLE_FOUND != 0 { "found" } else { "stated" };
+        let how = |role: u8| {
+            if role & ffi::AURA_ROLE_FOUND != 0 {
+                "found"
+            } else {
+                "stated"
+            }
+        };
         // SAFETY: 0 < num_derived; the core's derived columns live as long as the file
         let d0 = unsafe { &*ffi::aura_file_derived(self.ptr, 0) };
         let ncol = schema.num_columns();
@@ -245,19 +251,30 @@ impl File {
             None => ("time", "none found".into()),
         });
         if d0.role & ffi::AURA_ROLE_MASK == ffi::AURA_ROLE_SIDE {
-            out.push(("side", format!("'{}' {}", crate::schema::fixed_name(&d0.name), how(d0.role))));
-            for (r, k) in [(ffi::AURA_ROLE_PRICE, "price"), (ffi::AURA_ROLE_QTY, "quantity")] {
+            out.push((
+                "side",
+                format!("'{}' {}", crate::schema::fixed_name(&d0.name), how(d0.role)),
+            ));
+            for (r, k) in [
+                (ffi::AURA_ROLE_PRICE, "price"),
+                (ffi::AURA_ROLE_QTY, "quantity"),
+            ] {
                 if let Some(i) = col(r) {
                     out.push((k, named(i)));
                 }
             }
             out.push(match col(ffi::AURA_ROLE_SNAPSHOT) {
                 Some(i) => ("snapshot flag", named(i)),
-                None if raw.book_flags & ffi::AURA_BOOK_NO_SNAPSHOT != 0 => ("snapshot flag", "none stated".into()),
+                None if raw.book_flags & ffi::AURA_BOOK_NO_SNAPSHOT != 0 => {
+                    ("snapshot flag", "none stated".into())
+                }
                 None => ("snapshot flag", "none found".into()),
             });
         } else {
-            out.push(("levels", format!("{} level columns {}", raw.num_derived, how(d0.role))));
+            out.push((
+                "levels",
+                format!("{} level columns {}", raw.num_derived, how(d0.role)),
+            ));
         }
         out
     }

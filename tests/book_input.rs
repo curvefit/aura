@@ -49,24 +49,65 @@ fn stated_and_found_roles_give_the_same_book() {
         ),
     );
     let found = write(&b, &WriteOptions::new().book(Book::new()));
-    assert_eq!(stated.len(), found.len(), "the core finds the roles that were stated");
-    let (fs, ff) = (File::from_bytes(stated.clone()).unwrap(), File::from_bytes(found.clone()).unwrap());
     assert_eq!(
-        format!("{:?}", fs.query().finish().unwrap().column("price").unwrap().as_i64()),
-        format!("{:?}", ff.query().finish().unwrap().column("price").unwrap().as_i64())
+        stated.len(),
+        found.len(),
+        "the core finds the roles that were stated"
+    );
+    let (fs, ff) = (
+        File::from_bytes(stated.clone()).unwrap(),
+        File::from_bytes(found.clone()).unwrap(),
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            fs.query()
+                .finish()
+                .unwrap()
+                .column("price")
+                .unwrap()
+                .as_i64()
+        ),
+        format!(
+            "{:?}",
+            ff.query()
+                .finish()
+                .unwrap()
+                .column("price")
+                .unwrap()
+                .as_i64()
+        )
     );
     let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
-    assert_eq!(bits(fs.query().depth(3).unwrap().ask_px), bits(ff.query().depth(3).unwrap().ask_px));
-    let roles = |f: &File| f.book_roles().into_iter().map(|(r, h)| format!("{r}: {h}")).collect::<Vec<_>>();
+    assert_eq!(
+        bits(fs.query().depth(3).unwrap().ask_px),
+        bits(ff.query().depth(3).unwrap().ask_px)
+    );
+    let roles = |f: &File| {
+        f.book_roles()
+            .into_iter()
+            .map(|(r, h)| format!("{r}: {h}"))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
         roles(&fs),
-        ["time: 'ts' stated", "side: 'side' stated", "price: 'price' stated", "quantity: 'qty' stated",
-         "snapshot flag: none stated"]
+        [
+            "time: 'ts' stated",
+            "side: 'side' stated",
+            "price: 'price' stated",
+            "quantity: 'qty' stated",
+            "snapshot flag: none stated"
+        ]
     );
     assert_eq!(
         roles(&ff),
-        ["time: 'ts' found", "side: 'side' found", "price: 'price' found", "quantity: 'qty' found",
-         "snapshot flag: none found"]
+        [
+            "time: 'ts' found",
+            "side: 'side' found",
+            "price: 'price' found",
+            "quantity: 'qty' found",
+            "snapshot flag: none found"
+        ]
     );
     let values = write(
         &b,
@@ -76,7 +117,11 @@ fn stated_and_found_roles_give_the_same_book() {
                 .side_values(SideValue::Text("bid".into()), SideValue::Text("ask".into())),
         ),
     );
-    assert_eq!(stated.len(), values.len(), "the same book; only the found bits differ");
+    assert_eq!(
+        stated.len(),
+        values.len(),
+        "the same book; only the found bits differ"
+    );
     let f = File::from_bytes(stated).unwrap();
     assert_eq!(f.schema().num_groups(), 2, "a two-sided book");
     let top = f.query().depth(1).unwrap();
@@ -95,21 +140,22 @@ fn a_table_without_a_book_is_written_as_it_is_or_refused_as_a_book() {
     ])
     .unwrap();
     let plain = File::from_bytes(write(&b, &WriteOptions::new())).unwrap();
-    assert_eq!(plain.schema().num_groups(), 0, "a plain write never guesses a book");
+    assert_eq!(
+        plain.schema().num_groups(),
+        0,
+        "a plain write never guesses a book"
+    );
     // a book asked for whose roles nothing decides: an error naming what to state, never a plain table
     let e = aura::write_to_vec_with(&b, &WriteOptions::new().book(Book::new())).unwrap_err();
     assert!(e.to_string().contains("state "), "{e}");
     // a stated role the table cannot fill is an error with the reason
     let e =
         aura::write_to_vec_with(&b, &WriteOptions::new().book(Book::new().side("a"))).unwrap_err();
-    assert!(
-        e.to_string().contains("state "),
-        "{e}"
-    );
+    assert!(e.to_string().contains("state "), "{e}");
 }
 
 #[test]
-fn wide_snapshot_tables_fold_unless_told_not_to() {
+fn wide_snapshot_tables_fold_only_when_asked() {
     let mut cols = vec![("ts".to_string(), Column::Int64((0..50).collect()))];
     for s in ["bid", "ask"] {
         for k in 0..3i64 {
@@ -130,10 +176,14 @@ fn wide_snapshot_tables_fold_unless_told_not_to() {
         }
     }
     let b = Batch::new(cols).unwrap();
-    let folded = File::from_bytes(write(&b, &WriteOptions::new())).unwrap();
+    let plain = File::from_bytes(write(&b, &WriteOptions::new())).unwrap();
+    assert_eq!(plain.schema().num_groups(), 0, "plain columns by default");
+    let folded = File::from_bytes(write(&b, &WriteOptions::new().fold_snapshots())).unwrap();
     assert_eq!(folded.schema().num_groups(), 2);
-    let plain = File::from_bytes(write(&b, &WriteOptions::new().no_fold())).unwrap();
-    assert_eq!(plain.schema().num_groups(), 0);
+    // the opt-in on a table that is not a wide snapshot table: an error, never a plain table
+    let e =
+        aura::write_to_vec_with(&updates(10), &WriteOptions::new().fold_snapshots()).unwrap_err();
+    assert!(e.to_string().contains("wide snapshot table"), "{e}");
     assert_eq!(folded.query().depth(1).unwrap().bid_px[0], 1_000.0);
 }
 
