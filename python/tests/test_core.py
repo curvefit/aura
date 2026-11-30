@@ -10,6 +10,7 @@ import struct
 import numpy as np
 import pytest
 
+import aura
 import capi
 from capi import C, L, File, schema, write
 
@@ -352,7 +353,7 @@ def test_depth_view_needs_an_order_book_and_plain_columns_report_no_nulls():
     assert rc == 0
     f = File(data)
     out = [np.full(3, 0x7777, np.int64) for _ in range(4)]
-    assert L.aura_file_read_depth(f.f, 0, 1, 1, 0, None, *[o.ctypes.data for o in out], 1, 1) == ERR_SCHEMA
+    assert L.aura_file_read_depth_ex(f.f, 0, 1, 1, 0, None, None, *[o.ctypes.data for o in out], 1, 1) == ERR_SCHEMA
     f.close()
 
     S = schema([dict(name="id", kind=C.AURA_KIND_BYTES16), dict(name="v", kind=0)])
@@ -441,8 +442,8 @@ def test_header_pointing_the_time_column_outside_the_schema_is_refused():
             if f.rc == 0:
                 out = [np.zeros(4 * 3, np.int64) for _ in range(4)]
                 ts = np.zeros(4, np.int64)
-                L.aura_file_read_depth(f.f, 0, 1, 3, 0, ts.ctypes.data_as(capi.POINTER(capi.c_int64)),
-                                       *[o.ctypes.data for o in out], 1, 1)
+                L.aura_file_read_depth_ex(f.f, 0, 1, 3, 0, ts.ctypes.data_as(capi.POINTER(capi.c_int64)), None,
+                                          *[o.ctypes.data for o in out], 1, 1)
                 f.read({0: (np.int64, 4, False), 1: (np.int64, 8, False), 2: (np.int64, 8, False)}, with_gc=2)
             else:
                 hits += 1
@@ -476,12 +477,9 @@ def test_file_without_a_time_column_has_an_empty_time_index():
     blocks = capi.parse(data, 0)["blocks"]
     assert [b["pr"] for b in blocks] == [100, 100, 100, 50]
     assert all(b["min_ts"] == 0 and b["span"] == 0 for b in blocks)
-    f = File(data)
-    b0, b1 = capi.c_int64(), capi.c_int64()
-    assert L.aura_file_select_blocks(f.f, 1, 10, 0, 0, capi.byref(b0), capi.byref(b1), None, None) == ERR_ARGS
-    assert L.aura_file_select_blocks(f.f, 0, 0, 0, 0, capi.byref(b0), capi.byref(b1), None, None) == 0
-    assert (b0.value, b1.value) == (0, 4)
-    f.close()
+    with pytest.raises(aura.AuraError, match="no time column"):
+        capi.window(data, 10, None)
+    assert capi.window(data) == (0, 4, 350)
 
 
 def test_header_with_unknown_flags_unresolved_plan_or_absurd_block_size_is_refused():

@@ -57,13 +57,6 @@ pub const AURA_CTX_DEPTH8: u8 = 5;
 pub const AURA_CTX_PRICE_PATH5: u8 = 6;
 pub const AURA_CTX_AUTO: u8 = 255;
 
-pub const AURA_ORDER_AUTO: c_int = 0;
-pub const AURA_ORDER_INT64: c_int = 1;
-pub const AURA_ORDER_UINT64: c_int = 2;
-pub const AURA_ORDER_F64: c_int = 3;
-pub const AURA_ORDER_F32: c_int = 4;
-pub const AURA_ORDER_F16: c_int = 5;
-
 pub const AURA_KEY_NONE: u8 = 0;
 pub const AURA_KEY_GROUP_PRICE: u8 = 1;
 
@@ -259,19 +252,6 @@ pub struct AuraColOut {
     pub hi: *mut i64,
 }
 
-#[repr(C)]
-pub struct AuraBlockBuf {
-    pub parent_rows: i64,
-    pub child_rows: i64,
-    pub cap_parent: i64,
-    pub cap_child: i64,
-    pub group_counts: [*mut i64; AURA_MAX_GROUPS],
-    pub cols: [*mut c_void; AURA_MAX_COLUMNS],
-    pub nulls: [*mut u8; AURA_MAX_COLUMNS],
-    pub col_is_f64: [u8; AURA_MAX_COLUMNS],
-    pub hi: [*mut i64; AURA_MAX_COLUMNS],
-}
-
 impl AuraSchema {
     /// A zeroed schema on the heap: the struct holds `AURA_MAX_COLUMNS` columns (about 170 KB), too much
     /// to move around on a thread's stack.
@@ -314,7 +294,6 @@ impl AuraMask {
 
 pub enum AuraWriter {}
 pub enum AuraFile {}
-pub enum AuraScanner {}
 
 /// One block of replay arrays (`AuraReplayBlock` of aura.h, docs/replay.md).
 #[repr(C)]
@@ -531,55 +510,9 @@ extern "C" {
     ) -> c_int;
 
     #[allow(clippy::too_many_arguments)]
-    pub fn aura_file_text(
-        f: *const AuraFile,
-        column_idx: u32,
-        values: *const c_void,
-        exc: *const i64,
-        nulls: *const u8,
-        n: i64,
-        offs32: *mut i32,
-        offs64: *mut i64,
-        out: *mut u8,
-        nthreads: i32,
-    ) -> i64;
-
     pub fn aura_file_meta_count(f: *const AuraFile) -> u32;
     pub fn aura_file_meta_key(f: *const AuraFile, idx: u32) -> *const c_char;
     pub fn aura_file_meta_val(f: *const AuraFile, idx: u32, out_len: *mut u32) -> *const u8;
-
-    pub fn aura_file_select_blocks(
-        f: *const AuraFile,
-        has_start: c_int,
-        start_ts: i64,
-        has_end: c_int,
-        end_ts: i64,
-        out_b0: *mut i64,
-        out_b1: *mut i64,
-        out_parent_rows: *mut i64,
-        out_child_rows: *mut i64,
-    ) -> c_int;
-
-    pub fn aura_file_select_blocks_by(
-        f: *const AuraFile,
-        order: c_int,
-        has_start: c_int,
-        start_ts: i64,
-        has_end: c_int,
-        end_ts: i64,
-        out_b0: *mut i64,
-        out_b1: *mut i64,
-        out_parent_rows: *mut i64,
-        out_child_rows: *mut i64,
-    ) -> c_int;
-
-    pub fn aura_file_block_time_range(
-        f: *const AuraFile,
-        order: c_int,
-        block_idx: i64,
-        out_min: *mut i64,
-        out_max: *mut i64,
-    ) -> c_int;
 
     pub fn aura_file_read_blocks(
         f: *const AuraFile,
@@ -588,37 +521,6 @@ extern "C" {
         want_mask: *const AuraMask,
         out_cols: *mut AuraColOut,
         out_group_counts: *mut *mut i64,
-        nthreads: i32,
-        verify_crc: c_int,
-    ) -> c_int;
-
-    pub fn aura_file_read_depth(
-        f: *const AuraFile,
-        b0: i64,
-        b1: i64,
-        depth: i32,
-        as_float: c_int,
-        out_ts: *mut i64,
-        out_bid_px: *mut c_void,
-        out_bid_qty: *mut c_void,
-        out_ask_px: *mut c_void,
-        out_ask_qty: *mut c_void,
-        nthreads: i32,
-        verify_crc: c_int,
-    ) -> c_int;
-
-    pub fn aura_file_read_depth_ex(
-        f: *const AuraFile,
-        b0: i64,
-        b1: i64,
-        depth: i32,
-        as_float: c_int,
-        out_ts: *mut i64,
-        out_ts_nulls: *mut u8,
-        out_bid_px: *mut c_void,
-        out_bid_qty: *mut c_void,
-        out_ask_px: *mut c_void,
-        out_ask_qty: *mut c_void,
         nthreads: i32,
         verify_crc: c_int,
     ) -> c_int;
@@ -637,35 +539,6 @@ extern "C" {
     pub fn aura_replay_groups(r: *const c_void) -> i64;
     pub fn aura_replay_group_rows(r: *const c_void) -> *const i64;
     pub fn aura_replay_free(r: *mut c_void);
-
-    pub fn aura_block_buf_create(
-        s: *const AuraSchema,
-        float_mask: *const AuraMask,
-    ) -> *mut AuraBlockBuf;
-    pub fn aura_block_buf_destroy(b: *mut AuraBlockBuf);
-    pub fn aura_file_scan_block(
-        f: *const AuraFile,
-        block_idx: i64,
-        want_mask: *const AuraMask,
-        buf: *mut AuraBlockBuf,
-        verify_crc: c_int,
-    ) -> c_int;
-    pub fn aura_scanner_open(
-        out: *mut *mut AuraScanner,
-        f: *const AuraFile,
-        b0: i64,
-        b1: i64,
-        want_mask: *const AuraMask,
-        float_mask: *const AuraMask,
-        nthreads: i32,
-        verify_crc: c_int,
-    ) -> c_int;
-    pub fn aura_scanner_next(
-        sc: *mut AuraScanner,
-        out_buf: *mut *const AuraBlockBuf,
-        out_block_idx: *mut i64,
-    ) -> c_int;
-    pub fn aura_scanner_close(sc: *mut AuraScanner);
 
     pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
     pub fn aura_f32_decimal_scale(x: *const f32, nulls: *const u8, n: i64) -> u8;

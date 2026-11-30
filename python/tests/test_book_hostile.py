@@ -47,7 +47,7 @@ def reads(data, n_child):
         out.append(rc)
     n_par = L.aura_file_parent_rows(f.f)
     bufs = [np.zeros(n_par * 2, np.int64) for _ in range(4)]
-    rc = L.aura_file_read_depth(f.f, 0, L.aura_file_num_blocks(f.f), 2, 0, None,
+    rc = L.aura_file_read_depth_ex(f.f, 0, L.aura_file_num_blocks(f.f), 2, 0, None, None,
                                 *[c_void_p(b.ctypes.data) for b in bufs], 1, 1)
     out.append(rc)
     f.close()

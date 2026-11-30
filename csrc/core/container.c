@@ -233,6 +233,10 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
         if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
             return AURA_ERR_CORRUPT;
+    f->deps_mask = (AuraMask *)calloc(ncolumns, sizeof(AuraMask));
+    f->str_count = (int64_t *)calloc(ncolumns, sizeof(int64_t));
+    f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
+    if (!f->deps_mask || !f->str_count || !f->dicts) return AURA_ERR_NOMEM;
     compute_deps_masks(&f->schema, f->deps_mask);
 
     /* Locate the dictionary records (one per STR or text-form column, column order); bodies are decoded on
@@ -428,7 +432,10 @@ void aura_file_close(AuraFile *f) {
     if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
     free(f->blocks);
     for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
-    for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    for (uint32_t i = 0; f->dicts && i < f->schema.num_columns; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    free(f->dicts);
+    free(f->str_count);
+    free(f->deps_mask);
     pthread_mutex_destroy(&f->dict_mu);
     free(f);
 }
@@ -595,67 +602,4 @@ static int ts_resolve_order(const AuraFile *f, int order) {
     if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
     if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->column_flags & AURA_COL_F32)) return AURA_ORDER_F32;
     return AURA_ORDER_INT64;
-}
-
-int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx, int64_t *out_min, int64_t *out_max) {
-    if (!f || !out_min || !out_max || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16 || f->schema.ts_column < 0 ||
-        block_idx < 0 || block_idx >= f->nblocks)
-        return AURA_ERR_ARGS;
-    order = ts_resolve_order(f, order);
-    int64_t lo, hi;
-    int r = ts_block_keys(f, order, block_idx, 3, &lo, &hi);
-    if (r > 0) { *out_min = ts_unkey(order, lo); *out_max = ts_unkey(order, hi); }
-    return r;
-}
-
-int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
-                            int has_end, int64_t end_ts,
-                            int64_t *out_b0, int64_t *out_b1,
-                            int64_t *out_parent_rows, int64_t *out_child_rows) {
-    return aura_file_select_blocks_by(f, AURA_ORDER_AUTO, has_start, start_ts, has_end, end_ts,
-                                      out_b0, out_b1, out_parent_rows, out_child_rows);
-}
-
-int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
-                               int has_end, int64_t end_ts,
-                               int64_t *out_b0, int64_t *out_b1,
-                               int64_t *out_parent_rows, int64_t *out_child_rows) {
-    if (!f || !out_b0 || !out_b1 || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16) return AURA_ERR_ARGS;
-    if ((has_start || has_end) && f->schema.ts_column < 0) return AURA_ERR_ARGS; /* nothing to select on */
-    order = ts_resolve_order(f, order);
-    int64_t ks = 0, ke = 0;
-    if ((has_start && !ts_key(order, start_ts, &ks)) || (has_end && !ts_key(order, end_ts, &ke)))
-        return AURA_ERR_ARGS;
-    int64_t b0 = 0, b1 = f->nblocks;
-    if (has_start || has_end) {
-        b0 = f->nblocks;
-        b1 = 0;
-        for (int64_t b = 0; b < f->nblocks; b++) {
-            const AuraBlockInfo *bi = &f->blocks[b];
-            int64_t lo, hi;
-            if (bi->min_ts > bi->max_ts) continue; /* no time in the block (every time null) */
-            int open = ts_key_range(order, bi->min_ts, bi->max_ts, &lo, &hi);
-            if (has_start && hi < ks) continue;
-            if (has_end && lo > ke) continue;
-            int need = (has_end ? 1 : 0) | (has_start ? 2 : 0);
-            if (open & need) {
-                /* the directory cannot tell (times on both sides of the order's sign): look at the times */
-                int r = ts_block_keys(f, order, b, need, &lo, &hi);
-                if (r == 0 || (r > 0 && ((has_start && hi < ks) || (has_end && lo > ke)))) continue;
-            }
-            if (b < b0) b0 = b;
-            if (b + 1 > b1) b1 = b + 1;
-        }
-        if (b0 >= b1) { b0 = 0; b1 = 0; }
-    }
-    *out_b0 = b0;
-    *out_b1 = b1;
-    int64_t pr = 0, cr = 0;
-    for (int64_t b = b0; b < b1; b++) {
-        pr += f->blocks[b].parent_rows;
-        cr += f->blocks[b].child_rows;
-    }
-    if (out_parent_rows) *out_parent_rows = pr;
-    if (out_child_rows)  *out_child_rows  = cr;
-    return AURA_OK;
 }

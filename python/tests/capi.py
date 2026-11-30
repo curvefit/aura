@@ -17,12 +17,6 @@ L = C.load_lib()
 from ctypes import Structure, c_char_p, c_int, c_int32, c_uint32, c_uint64  # noqa: E402
 AURA_MAX_COLUMNS, AURA_MAX_GROUPS = C.AURA_MAX_COLUMNS, C.AURA_MAX_GROUPS
 AURA_MASK_WORDS = C.AURA_MAX_COLUMNS // 64
-AURA_ORDER_AUTO = 0
-AURA_ORDER_INT64 = 1
-AURA_ORDER_UINT64 = 2
-AURA_ORDER_F64 = 3
-AURA_ORDER_F32 = 4
-AURA_ORDER_F16 = 5
 AURA_TEXT_UUID = 3  # AuraColumn.text_form of UUID text (csrc/aura.h)
 AURA_OUT_F64 = 0x01
 AURA_OUT_BITMAP_VALS = 0x40
@@ -71,20 +65,6 @@ class AuraColOutC(Structure):
 
 
 
-class AuraBlockBufC(Structure):
-    _fields_ = [
-        ("parent_rows", c_int64),
-        ("child_rows", c_int64),
-        ("cap_parent", c_int64),
-        ("cap_child", c_int64),
-        ("group_counts", POINTER(c_int64) * AURA_MAX_GROUPS),
-        ("cols", c_void_p * AURA_MAX_COLUMNS),
-        ("nulls", POINTER(c_uint8) * AURA_MAX_COLUMNS),
-        ("col_is_f64", c_uint8 * AURA_MAX_COLUMNS),
-        ("hi", c_void_p * AURA_MAX_COLUMNS),
-    ]
-
-
 
 
 
@@ -102,77 +82,26 @@ def _declare(lib):
             c_void_p, c_uint32, POINTER(c_int64), POINTER(POINTER(c_int64)), POINTER(POINTER(c_uint8)),
         ]
         lib.aura_file_str_dict.restype = c_int
-    lib.aura_file_select_blocks.argtypes = [
-        c_void_p, c_int, c_int64, c_int, c_int64,
-        POINTER(c_int64), POINTER(c_int64), POINTER(c_int64), POINTER(c_int64),
-    ]
-    lib.aura_file_select_blocks.restype = c_int
-    lib.aura_file_select_blocks_by.argtypes = [
-        c_void_p, c_int, c_int, c_int64, c_int, c_int64,
-        POINTER(c_int64), POINTER(c_int64), POINTER(c_int64), POINTER(c_int64),
-    ]
-    lib.aura_file_select_blocks_by.restype = c_int
-    lib.aura_file_block_time_range.argtypes = [c_void_p, c_int, c_int64, POINTER(c_int64), POINTER(c_int64)]
-    lib.aura_file_block_time_range.restype = c_int
-    lib.aura_file_blocks_aligned.argtypes = [c_void_p, c_int64, c_int64]
-    lib.aura_file_blocks_aligned.restype = c_int
     lib.aura_file_read_blocks.argtypes = [
         c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
         POINTER(AuraColOutC), POINTER(POINTER(c_int64)), c_int32, c_int,
     ]
     lib.aura_file_read_blocks.restype = c_int
-    if hasattr(lib, "aura_file_read_flat"):
-        lib.aura_file_read_flat.argtypes = [
-            c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(AuraColOutC), POINTER(AuraColOutC),
-            POINTER(c_uint8), POINTER(POINTER(c_int64)), c_int32, c_int,
-        ]
-        lib.aura_file_read_flat.restype = c_int
     lib.aura_file_deps_mask.argtypes = [c_void_p, POINTER(AuraMaskC), POINTER(AuraMaskC)]
     lib.aura_file_deps_mask.restype = None
-    lib.aura_file_read_depth.argtypes = [
-        c_void_p, c_int64, c_int64, c_int32, c_int,
-        POINTER(c_int64), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
-    ]
-    lib.aura_file_read_depth.restype = c_int
     lib.aura_file_read_depth_ex.argtypes = [
         c_void_p, c_int64, c_int64, c_int32, c_int,
         POINTER(c_int64), POINTER(c_uint8), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
     ]
     lib.aura_file_read_depth_ex.restype = c_int
-    if hasattr(lib, "aura_file_read_wide"):
-        lib.aura_file_read_wide.argtypes = [
-            c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(c_int32), POINTER(c_uint8),
-            POINTER(POINTER(c_void_p)), POINTER(POINTER(POINTER(c_uint8))), c_int32, c_int,
-        ]
-        lib.aura_file_read_wide.restype = c_int
-    lib.aura_block_buf_create.argtypes = [POINTER(C.AuraSchemaC), POINTER(AuraMaskC)]
-    lib.aura_block_buf_create.restype = POINTER(AuraBlockBufC)
-    lib.aura_block_buf_destroy.argtypes = [POINTER(AuraBlockBufC)]
-    lib.aura_block_buf_destroy.restype = None
-    lib.aura_file_scan_block.argtypes = [
-        c_void_p, c_int64, POINTER(AuraMaskC), POINTER(AuraBlockBufC), c_int,
-    ]
-    lib.aura_file_scan_block.restype = c_int
-    lib.aura_scanner_open.argtypes = [
-        POINTER(c_void_p), c_void_p, c_int64, c_int64, POINTER(AuraMaskC), POINTER(AuraMaskC), c_int32, c_int,
-    ]
-    lib.aura_scanner_open.restype = c_int
-    lib.aura_scanner_next.argtypes = [c_void_p, POINTER(POINTER(AuraBlockBufC)), POINTER(c_int64)]
-    lib.aura_scanner_next.restype = c_int
-    lib.aura_scanner_close.argtypes = [c_void_p]
-    lib.aura_scanner_close.restype = None
     lib.aura_file_text.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
                                    c_void_p, c_int32]
     lib.aura_file_text.restype = c_int64
-    lib.aura_file_text_value.argtypes = [c_void_p, c_uint32, c_char_p, c_int64, POINTER(c_int64), c_void_p,
-                                         POINTER(c_int64)]
-    lib.aura_file_text_value.restype = c_int
 
 
 
 _declare(L)
-for _name in ("AuraMaskC", "AuraBlockInfoC", "AuraColOutC", "AuraBlockBufC", "AURA_MASK_WORDS", "AURA_ORDER_AUTO",
-              "AURA_ORDER_INT64", "AURA_ORDER_UINT64", "AURA_ORDER_F64", "AURA_ORDER_F32", "AURA_ORDER_F16",
+for _name in ("AuraMaskC", "AuraBlockInfoC", "AuraColOutC", "AURA_MASK_WORDS",
               "AURA_TEXT_UUID", "AURA_OUT_F64", "AURA_OUT_BITMAP_VALS", "AURA_OUT_BITMAP_NULLS"):
     setattr(C, _name, globals()[_name])  # tests refer to them as aura._core.<name>
 L.aura_writer_schema.argtypes = [c_void_p]
@@ -570,13 +499,3 @@ def window(data, start=None, end=None):
         b0, b1 = c_int64(), c_int64()
         L.aura_result_blocks(r.ptr, byref(b0), byref(b1))
         return b0.value, b1.value, r.rows
-
-
-def block_time_range(data, b):
-    """Smallest and largest stored time of block b (aura_file_block_time_range), or None"""
-    f = File(data)
-    lo, hi = c_int64(), c_int64()
-    rc = L.aura_file_block_time_range(f.f, 0, b, byref(lo), byref(hi))
-    f.close()
-    assert rc >= 0
-    return (lo.value, hi.value) if rc else None

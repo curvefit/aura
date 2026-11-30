@@ -60,8 +60,8 @@ group the rows keep the order the writer was given. Each group has a name and a 
 The header names at most one *time column* (`ts_column`): a parent-axis column of kind `INT64` or `FLOAT64`
 whose logical type is an integer, a float, a date or a timestamp.
 The block directory stores the minimum and maximum of its stored values for every block, which lets a
-reader select blocks by time range (`aura_file_select_blocks`, inclusive overlap test; `aura_read` turns time
-bounds of every kind into values of the column, 11.6).
+reader select blocks by time range (inclusive overlap test; `aura_read` turns time bounds of every kind into
+values of the column, 11.6).
 
 Times compare in the column's *order*, which is not always the order of the stored `int64` values:
 
@@ -80,7 +80,7 @@ have the same sign bit (float orders) or the same top bit (`UINT64`) has its ran
 ends of the directory's `int64` range (swapped for negative floats). A block with both has only one end
 there: the largest positive value (`F64`) or the most negative one (`F32`, `F16`); `UINT64` has neither.
 For such a block a reader that needs the other end looks at the block's times
-(`aura_file_select_blocks_by` and `aura_file_block_time_range` do), or keeps the block.
+(`aura_read` does), or keeps the block.
 
 ### 1.4 Blocks
 
@@ -407,7 +407,7 @@ block, compared as `int64` whatever the column's order (1.3), over the rows whos
 in which every time is null has `min_ts = INT64_MAX` and `max_ts = INT64_MIN`: a reader treats
 `min_ts > max_ts` as a block without a time, which no time bound selects. (Older writers counted a null
 row with its stored fill value, 4.4; their ranges can only be wider than the block's times, so a reader
-still selects every block it should.) Without a time column both are 0, and `aura_file_select_blocks`
+still selects every block it should.) Without a time column both are 0, and a time window
 refuses a time bound (`AURA_ERR_ARGS`). A row whose time is null is in no time range.
 
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
@@ -606,7 +606,7 @@ For `INT64` the section follows the value lane as for other columns; for `BYTES1
 lane inside the column's length-prefixed bytes (4.4), which end with it. A reader that hands out the stored
 values gives each row an exception word: 0 for a row of the form, `id + 1` for an exception row
 (`AuraColOut.hi`; without that buffer a block with an exception cannot be read, `AURA_ERR_ARGS`), and
-`aura_file_text` turns both into text (11.1).
+`aura_read` turns both into text (11.5).
 
 All lanes of the section have no contexts and no special codes. Every gap is non-negative and every row
 is less than `n`, so rows rise strictly. No exception is on a null row. The stored ticks `x[k]` are what predictors,
@@ -1277,7 +1277,7 @@ message empties the book. Levels that do not rest are left as they are.
 
 ### 7.8 Depth view
 
-`aura_file_read_depth` derives a per-message view from the replay; it is not stored in the file. It needs a
+The depth view of `aura_read` derives a per-message view from the replay; it is not stored in the file. It needs a
 `LADDER` column, a `STATE` column and book type 1. After each parent message (including its snapshot clearing),
 for `depth` in `1..64`, it outputs the `depth` best resting levels of group 0 (highest prices first) and of
 group 1 (lowest prices first): price = `price[n]`, quantity = `cur` of `ST[0]`. Missing levels are price
@@ -1497,19 +1497,14 @@ per row (`1` = null). With `AURA_OUT_BITMAP_VALS` a `BOOL` column is written as 
 bit `r & 7` of byte `r >> 3`, the Arrow layout), and with `AURA_OUT_BITMAP_NULLS` the nulls as an LSB-first
 validity bitmap (`1` = valid) whose unused bits in the last byte are `1`. A bitmap is written in whole bytes,
 so it is allowed only when every block of the range but the last holds a multiple of 8 rows on the column's
-axis (`aura_file_blocks_aligned`); otherwise the read fails with `AURA_ERR_ARGS`, as does
-`aura_file_read_flat` with any bitmap flag.
+axis; otherwise the read fails with `AURA_ERR_ARGS`.
 
-Text: `aura_file_text` writes the text of rows of a text column as Arrow offsets (`int32` or `int64`) and bytes
-from what the read gave: the strings of `STR` ids, and for a column with a text form the formatted values and,
-on exception rows, the dictionary entries (1.6). `aura_file_text_value` turns a text into what a column with a
-text form stores for it (its value, or its dictionary entry, or nothing), for row filters.
+### 11.2 Text
 
-### 11.2 Block scanner
-
-`aura_scanner_open` decodes blocks `[b0, b1)` ahead of the caller on worker threads, into a ring of one
-block buffer per worker plus two; `aura_scanner_next` hands them out in block order (each valid until the
-next call), returns 0 after the last block, and after an error returns that error on every later call.
+`aura_read` writes the text of a text column as Arrow offsets (`int32` or `int64`) and bytes from what the decode
+gave: the strings of `STR` ids, and for a column with a text form the formatted values and, on exception rows, the
+dictionary entries (1.6). `aura_scan_*` decodes the blocks ahead of the caller on worker threads, into a ring of
+one block buffer per worker plus two, and hands them out in block order.
 
 ### 11.3 Replay arrays
 

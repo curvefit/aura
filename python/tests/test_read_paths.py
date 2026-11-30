@@ -1,9 +1,6 @@
 """Fast read paths must give exactly what the general ones give."""
 from __future__ import annotations
 
-import ctypes
-from ctypes import POINTER, byref, c_int32, c_uint8, c_void_p
-
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -44,29 +41,6 @@ def _same(a, b):
             assert np.array_equal(np.ma.getmaskarray(x), np.ma.getmaskarray(y)), k
             x, y = x.data, y.data
         assert np.array_equal(x, y, equal_nan=x.dtype.kind == "f"), k
-
-
-def test_wide_levels_of_a_damaged_count_are_refused():
-    """A message claiming more levels than the table has columns is damage, not a crash"""
-    t = wide_snapshots(n=200, depth=3, seed=2)
-    raw = aura.write_bytes(t)
-    from aura import _core as C
-    lib = C.load_lib()
-    f = aura._File(raw, True)
-    try:
-        price = f.names.index(f.book["price"])
-        out = (POINTER(c_void_p) * C.AURA_MAX_COLUMNS)()
-        cols = (c_int32 * 2)(2, 3)            # one bid column fewer than the book has
-        arrs = [np.empty(200, np.float64) for _ in range(5)]
-        ptrs = (c_void_p * 5)(*[a.ctypes.data for a in arrs])
-        out[price] = ctypes.cast(ptrs, POINTER(c_void_p))
-        f64 = (c_uint8 * C.AURA_MAX_COLUMNS)()
-        f64[price] = 1
-        rc = lib.aura_file_read_wide(f.ptr, 0, lib.aura_file_num_blocks(f.ptr), byref(C.AuraMaskC.of([price])),
-                                     cols, f64, out, None, 1, 1)
-        assert rc == -4  # AURA_ERR_CORRUPT
-    finally:
-        f.close()
 
 
 def test_integer_text_is_python_str_of_every_value():

@@ -257,8 +257,8 @@ typedef struct {
    - AURA_OUT_BITMAP_VALS (0x40): BOOL column as an LSB-first 1-bit bitmap (ceil(N/8) bytes, Arrow layout)
    - AURA_OUT_BITMAP_NULLS (0x80): nulls as an LSB-first validity bitmap (1 = valid, 0 = null; the unused bits
      of the last byte are 1)
-   Bitmaps need every block of the range but the last to hold a multiple of 8 rows on the column's axis
-   (aura_file_blocks_aligned), else the read fails with AURA_ERR_ARGS; aura_file_read_flat refuses them. */
+   Bitmaps need every block of the range but the last to hold a multiple of 8 rows on the column's axis, else the
+   read fails with AURA_ERR_ARGS. */
 enum {
     AURA_OUT_F64          = 0x01,
     AURA_OUT_BITMAP_VALS  = 0x40,
@@ -278,7 +278,7 @@ enum {
      every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
      a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted.
      A column with a text form (INT64 or BYTES16): hi receives 0 for a row of the form and id + 1 for a row
-     whose text is dictionary entry id (aura_file_text turns both into text); without hi a block holding such
+     whose text is dictionary entry id (aura_read turns both into text); without hi a block holding such
      a row fails with AURA_ERR_ARGS. */
 typedef struct {
     void    *data;
@@ -294,21 +294,6 @@ typedef struct {
 
 typedef struct AuraWriter  AuraWriter;
 typedef struct AuraFile    AuraFile;
-typedef struct AuraScanner AuraScanner;
-
-/* Reusable L2-resident block buffer for zero-allocation aura_scan_block() */
-typedef struct AuraBlockBuf {
-    int64_t  parent_rows;
-    int64_t  child_rows;
-    int64_t  cap_parent;
-    int64_t  cap_child;
-    int64_t *group_counts[AURA_MAX_GROUPS];
-    void    *cols[AURA_MAX_COLUMNS];
-    uint8_t *nulls[AURA_MAX_COLUMNS];
-    uint8_t  col_is_f64[AURA_MAX_COLUMNS];
-    int64_t *hi[AURA_MAX_COLUMNS];  /* high words of INT64 columns with AURA_COL_EXCEPTIONS read as int64, the
-                                       exception words of text-form columns, else NULL */
-} AuraBlockBuf;
 
 /* Schema helpers */
 void aura_schema_init(AuraSchema *s);
@@ -499,7 +484,8 @@ int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_coun
                        const int64_t **out_offsets, const uint8_t **out_bytes);
 
 /* Text of a text column (STRING, BINARY, FIXED_BINARY stored as STR, or stored with a text form) as Arrow
-   offsets + bytes, from what aura_file_read_blocks or the scanner gave for rows [0, n) of the column:
+   offsets + bytes, from what aura_file_read_blocks gave for rows [0, n) of the column (aura_read does this for
+   bindings; this is its formatter for stored-form reads):
    - values: int32 ids (STR), int64 (AURA_TEXT_INT, AURA_TEXT_TEMPLATE), or 16 bytes per row (AURA_TEXT_UUID);
    - exc: the column's AuraColOut.hi (text form: 0 on a row of the form, id + 1 on a row whose text is entry id
      of the column's dictionary); NULL when the rows hold no exception; ignored for STR;
@@ -511,110 +497,28 @@ int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_coun
 int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
                        int32_t nthreads);
-/* The stored value a text (bytes s[0 .. len)) has in text-form column column_idx, for row filters: 1 with
-   *value (AURA_TEXT_INT, AURA_TEXT_TEMPLATE) or b16 (AURA_TEXT_UUID, 16 bytes) set and *exc = 0 when the text
-   has the column's form (it formats back to exactly these bytes); 1 with *exc = id + 1 when it is entry id of
-   the column's dictionary; 0 when no row can hold it. AURA_ERR_ARGS for a column without a text form. */
-int aura_file_text_value(const AuraFile *f, uint32_t column_idx, const uint8_t *s, int64_t len, int64_t *value,
-                         uint8_t *b16, int64_t *exc);
 
 /* Metadata inspection */
 uint32_t       aura_file_meta_count(const AuraFile *f);
 const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
 const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
 
-/* Query block range [b_start, b_end) overlapping [start_ts, end_ts] (inclusive).
-   Pass has_start=0 / has_end=0 for unbounded ends. Also outputs total parent/child rows in those blocks.
-   The bounds are stored values of the time column, compared in the column's order (AURA_ORDER_AUTO below):
-   ticks or integers as int64, a raw FLOAT64 column as doubles (bounds are double bit patterns), an INT64
-   column with AURA_COL_F32 as floats (bounds are float32 bit patterns). A block whose times are all null
-   (directory min_ts > max_ts) never matches a bound. Blocks in between that hold no row of the range may
-   be part of the span; the caller filters rows (a null time is in no range). */
-int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
-                            int has_end, int64_t end_ts,
-                            int64_t *out_b0, int64_t *out_b1,
-                            int64_t *out_parent_rows, int64_t *out_child_rows);
-
-/* How the stored int64 values of a time column compare, for aura_file_select_blocks_by. Float orders treat
-   +0.0 and -0.0 as equal. */
-enum {
-    AURA_ORDER_AUTO   = 0, /* from the column, as aura_file_select_blocks does */
-    AURA_ORDER_INT64  = 1, /* signed integers (ticks) */
-    AURA_ORDER_UINT64 = 2, /* unsigned 64-bit integers stored as their bits */
-    AURA_ORDER_F64    = 3, /* IEEE-754 double bit patterns */
-    AURA_ORDER_F32    = 4, /* float32 bit patterns, 0 .. 2^32 - 1 */
-    AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
-};
-
-/* aura_file_select_blocks with the order of the time column given by the caller (a binding that knows the
-   column holds unsigned or float16 values the column does not describe). AURA_ERR_ARGS for an unknown order
-   or a bound that is not a stored value of it. */
-int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
-                               int has_end, int64_t end_ts,
-                               int64_t *out_b0, int64_t *out_b1,
-                               int64_t *out_parent_rows, int64_t *out_child_rows);
-
-/* Smallest and largest non-null, non-NaN time of block block_idx in `order` (AURA_ORDER_*), as stored values
-   (+0.0 for a zero): from the block directory, or from the decoded time column where the directory cannot
-   tell (times on both sides of the order's sign). Returns 1, 0 when the block holds no such time, or an
-   error (AURA_ERR_ARGS: no time column, a bad order or block). */
-int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx,
-                               int64_t *out_min, int64_t *out_max);
-
-/* Bit 0 (parent axis) / bit 1 (child axis) set when every block of [b0, b1) but the last has a row count
-   divisible by 8 on that axis: then bitmap output (AURA_OUT_BITMAP_*) is allowed, also on many threads. */
-int aura_file_blocks_aligned(const AuraFile *f, int64_t b0, int64_t b1);
-
-/* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL) */
+/* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL): the container
+   decode under aura_read, in stored form (docs/SPEC.md 11.1); bindings read with aura_read */
 int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
                           const AuraMask *want_mask, AuraColOut *out_cols,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc);
 
-/* aura_file_read_blocks for a file with groups (an order book) read as one flat table of child rows:
-   besides what aura_file_read_blocks writes into out_cols and out_group_counts (every group required),
-   - every parent column i of want_mask with flat_cols[i].data (.nulls, .hi) set gets the values of
-     out_cols[i].data (.nulls, .hi) repeated on each child row of their parent row: child-row-length
-     buffers of the element type of out_cols[i] (flat_cols[i].out_is_f64 must equal out_cols[i]'s, and
-     out_cols[i] must have the buffer that is repeated). flat_cols may be NULL; a column whose flat_cols
-     entry has no buffer is not repeated.
-   - out_group (optional, uint8_t[child rows]) receives the group of each child row: the child rows of a
-     parent row are its group 0 rows, then its group 1 rows, and so on.
-   The repeating runs in the decoder threads, block by block. AURA_ERR_ARGS for a file without groups. */
-int aura_file_read_flat(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
-                        AuraColOut *out_cols, const AuraColOut *flat_cols, uint8_t *out_group,
-                        int64_t **out_group_counts, int32_t nthreads, int verify_crc);
-
-/* Materialized L2 Order Book Top-K View (depth >= 1, e.g. 1=BBO, 10=Top-10):
-   Outputs dense arrays of length (M_rows * depth) per parent event in [b0, b1):
-   - out_ts: int64_t[M_rows] (optional, NULL to skip)
-   - out_bid_px, out_bid_qty, out_ask_px, out_ask_qty:
-       double[M_rows * depth] if as_float != 0 (empty levels = NAN px, 0.0 qty),
-       or int64_t[M_rows * depth] if as_float == 0 (empty levels = INT64_MIN px, 0 qty). */
-int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
-                         int as_float, int64_t *out_ts,
-                         void *out_bid_px, void *out_bid_qty,
-                         void *out_ask_px, void *out_ask_qty,
-                         int32_t nthreads, int verify_crc);
-/* aura_file_read_depth that also outputs out_ts_nulls: uint8_t[M_rows] (optional, NULL to skip) with the
-   null mask of the time column (1 = null; all 0 when the time column is not nullable or there is none). On
-   a null row out_ts holds the column's stored fill value, not a time. */
+/* The depth view of blocks [b0, b1) of an order book (aura_read's AURA_VIEW_DEPTH reads it for a time window; book
+   tools that work on block ranges call it directly): per message the time column's stored value (out_ts, optional)
+   and its null byte (out_ts_nulls, optional), and the top `depth` (1 .. 64) levels of each side, best first, into
+   double[messages * depth] when as_float (a level that is not there: NaN price, 0 quantity) or int64 ticks
+   (INT64_MIN price, 0 quantity). AURA_ERR_SCHEMA for a file that is not a two-sided book. */
 int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
                             int as_float, int64_t *out_ts, uint8_t *out_ts_nulls,
                             void *out_bid_px, void *out_bid_qty,
                             void *out_ask_px, void *out_ask_qty,
                             int32_t nthreads, int verify_crc);
-
-/* Wide view of the level columns of a book with two groups (bids, asks), one column per level, for the
-   messages of blocks [b0, b1) (row 0 = first message of b0): column k of a column is bid level k for
-   k < cols[0], and ask level k - cols[0] after that; out[i][column] -> int64_t[rows] ticks, or double[rows]
-   when out_is_f64[i] (always for raw IEEE bits, scale 255), for every column i in want_mask (level columns of
-   kind INT64 or FLOAT64, not nullable, without exceptions; else AURA_ERR_ARGS). A level a message lacks is 0 (NaN as a
-   double), with out_absent[i][column][row] = 1 (0 where it exists) when out_absent and out_absent[i] are
-   given. A NULL column pointer (or absent pointer) skips that column. A message with more bid or ask
-   levels than cols[] is AURA_ERR_CORRUPT. */
-int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
-                        const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
-                        uint8_t **const *out_absent, int32_t nthreads, int verify_crc);
 
 /* Replay arrays (docs/replay.md): the in-memory form of an order book for replay. A book's blocks decoded into, per
    update row, an index (the price level number of the block, bids mirrored so that on both sides the best is the
@@ -834,22 +738,6 @@ AURA_STEP_FN_ void aura_step64_levels(AuraStep64 *s, uint32_t index, int64_t siz
         else s->bid = b;
     }
 }
-
-/* Zero-allocation L2-resident block scan & multi-core prefetching ring scanner */
-AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask);
-void          aura_block_buf_destroy(AuraBlockBuf *b);
-int           aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *want_mask,
-                                   AuraBlockBuf *buf, int verify_crc);
-
-/* Prefetching scan of blocks [b0, b1): nthreads worker threads (0: one per CPU, 1: decode on the caller's
-   thread at each next) decode the blocks ahead into a ring of nthreads + 2 block buffers (float_mask as for
-   aura_block_buf_create). aura_scanner_next returns 1 with the next block in order (valid until the next call
-   or close), 0 after the last one, or an error code; after an error every later call returns it. */
-int  aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t b1,
-                       const AuraMask *want_mask, const AuraMask *float_mask,
-                       int32_t nthreads, int verify_crc);
-int  aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx);
-void aura_scanner_close(AuraScanner *sc);
 
 /* ---- Reading into typed results ---------------------------------------------------------------------------
    aura_read decodes what a binding asks for and hands it back as one array per column in the column's own type and

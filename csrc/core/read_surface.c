@@ -1506,7 +1506,7 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     /* bitmaps from the decoder: an Arrow read of whole rows (no window, no selection, not the flat book view) */
     int bitmaps = 0;
     if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES) && !(P.o.view == AURA_VIEW_TABLE && s->num_groups))
-        bitmaps = aura_file_blocks_aligned(f, b0, b1);
+        bitmaps = blocks_aligned(f, b0, b1);
     if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc, &d);
     if (rc == AURA_OK) rc = build_result(&P, &d, keep, nkeep, P.o.nthreads, out);
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
@@ -1540,7 +1540,7 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     for (uint32_t i = 0; rc == AURA_OK && i < f->schema.num_columns; i++)
         if (mask_has(&s->P.want, i) && decode_form(&f->schema.columns[i], s->P.o.out_flags)) mask_set(&fm, i);
     if (rc == AURA_OK)
-        rc = aura_scanner_open(&s->sc, f, s->b0, s->b1, &s->P.want, &fm, s->P.o.nthreads, s->P.o.verify_crc);
+        rc = scanner_open(&s->sc, f, s->b0, s->b1, &s->P.want, &fm, s->P.o.nthreads, s->P.o.verify_crc);
     if (rc != AURA_OK) { plan_free(&s->P); free(s); return rc; }
     *out = s;
     return AURA_OK;
@@ -1554,8 +1554,8 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
     const AuraFile *f = s->P.f;
     for (;;) {
         const AuraBlockBuf *bb;
-        int64_t b;
-        int rc = aura_scanner_next(s->sc, &bb, &b);
+        int64_t b = 0;
+        int rc = scanner_next(s->sc, &bb, &b);
         if (rc <= 0) return rc;
         /* the ring's buffers, copied into the result where an output keeps them as they are (a block buffer is
            the ring's and is decoded into again) */
@@ -1602,7 +1602,7 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
 void aura_scan_close(AuraScan *s) {
     if (!s) return;
     aura_result_free(s->cur);
-    aura_scanner_close(s->sc);
+    scanner_close(s->sc);
     plan_free(&s->P);
     free(s);
 }
