@@ -19,6 +19,15 @@ import aura
 from aura import _core as C
 
 
+POOL_MIN_BYTES = aura._POOL_MIN_BYTES
+
+
+@pytest.fixture(autouse=True)
+def _pool_for_every_size(monkeypatch):
+    """The binding asks the pool from 1 MiB a column on (aura._POOL_MIN_BYTES); these tests use smaller tables"""
+    monkeypatch.setattr(aura, "_POOL_MIN_BYTES", 0)
+
+
 def _table(n: int = 50_000) -> pa.Table:
     rng = np.random.default_rng(11)
     ts = np.cumsum(rng.integers(1, 500, n)) + 1_700_000_000_000
@@ -161,7 +170,8 @@ def test_a_window_decodes_the_blocks_that_can_hold_its_rows(monkeypatch) -> None
         assert np.array_equal(got[k], t[k][keep]), k
 
 
-def test_a_results_memory_is_in_arrows_pool_while_it_lives() -> None:
+def test_a_results_memory_is_in_arrows_pool_while_it_lives(monkeypatch) -> None:
+    monkeypatch.setattr(aura, "_POOL_MIN_BYTES", POOL_MIN_BYTES)  # the binding's own rule
     t = _table(200_000)
     data = aura.write_bytes(t)
     gc.collect()
@@ -172,6 +182,13 @@ def test_a_results_memory_is_in_arrows_pool_while_it_lives() -> None:
     del got
     gc.collect()
     assert pa.total_allocated_bytes() == before
+    # a small table's buffers stay with the C library: the pool's two calls per buffer would cost more than they save
+    small = _table(2_000)
+    data = aura.write_bytes(small)
+    strict = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+    got = aura.read(data, as_arrow=True)
+    assert strict.given == 0 and got.equals(small)
 
 
 def test_an_allocator_that_fails_is_an_out_of_memory_error_not_a_crash() -> None:

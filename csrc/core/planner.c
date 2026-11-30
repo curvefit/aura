@@ -2078,12 +2078,17 @@ static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, cons
 /* The planner's budget. A plan is made once, from a sample of the rows it is made for (the table's rows when it
    is planned, at most one block), and every unit of its work is one pass of one candidate over that sample: per
    column at most 23 estimates (the own-history forms, PLAN_SCREEN_KEEP screened ones, FOLLOW), 9 lanes priced with
-   the coder, PLAN_CTX_KEEP context estimates and PLAN_CTX_TOPK context lanes priced, 62 passes. The sample is one
-   row in PLAN_SAMPLE_SHARE of the rows, so the whole search costs at most 62 / 16, under 4 passes over the table
-   itself whatever its size: a table of 9,000 rows gets a search of 560 rows, not the 4,096 of a full block.
+   the coder, PLAN_CTX_KEEP context estimates and PLAN_CTX_TOPK context lanes priced, 62 passes; the relation
+   order, FOLLOW's count and the typed writer's price of a float32 column (two plans on four times the sample)
+   bring the worst case to about 150. The sample is one row in PLAN_SAMPLE_SHARE of the rows, so the whole search
+   is bounded by about 150 / 16, under 10 passes over the table itself whatever its size (measured: 1.1 to 1.9
+   passes per cell on tables of mixed columns, python/tests/test_write_cost.py): a table of 9,000 rows gets a
+   search of 560 rows, not the 4,096 of a full block.
    DEBT(planner-constant): the share is a judgement, fixed by the sample a full block always had (4,096 rows of
    65,536, PLAN_SAMPLE_MAX: a larger table keeps exactly that search); PLAN_SAMPLE_MIN keeps enough rows for the
-   lane coder's own minimums (128 rows before it looks for copies, 64 per coded stream) on a table that has them. */
+   lane coder's own minimums (128 rows before it looks for copies, 64 per coded stream) on a table that has them.
+   Known effect: a lane's fixed header weighs more in a smaller sample, so a reference that saves a small lane
+   looks a little better (a chain of dependent columns is about one column longer on a table of 16,000 rows). */
 #define PLAN_SAMPLE_SHARE 16
 #define PLAN_SAMPLE_MAX   4096
 #define PLAN_SAMPLE_MIN   512

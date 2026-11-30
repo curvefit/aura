@@ -125,6 +125,19 @@ Reported by @lainlarp in #13 to #28.
 
 ### Speed
 
+- Writing a small table costs in proportion to its size. The planner's sample is one row in 16 of the table's
+  rows (at least 512, at most the 4,096 of a full block; a table whose size is not known when the plan is made
+  keeps the full sample), where it was 4,096 rows whatever the size; and the lane coder selects the at most
+  128 values of its dictionary instead of sorting every distinct value. Tables of a block or more are byte for
+  byte what they were; smaller ones may get a different plan (the three small tuning tables: -0.6%, -0.2%,
+  +1.7% bytes; 5 to 7 times fewer instructions to write).
+- `AuraReadOptions.allocator` (`AuraAllocator`): the buffers of a result can come from the caller's allocator.
+  The Python binding passes pyarrow's memory pool, so a read reuses the memory of results that were dropped
+  instead of faulting in fresh pages (more than half of a full read of a wide table).
+- A read of level columns alone from an update book no longer builds the message of every row; a time window
+  decodes only the blocks that can hold its rows (times out of order made it decode the span between the first
+  and the last such block); the level columns of a folded wide table are filled together, tile by tile, by the
+  read's threads.
 - Decimal columns read as doubles are scaled with an FMA sequence (`q0 = t * inv; r = t - q0 * 10^s;
   q = q0 + r * inv`, `inv` = the rounded reciprocal of 10^s) instead of a vector division, where the CPU has
   FMA. It gives exactly the correctly rounded quotient `t / 10^s` for every tick `|t| <= 2^51` and scale

@@ -988,30 +988,44 @@ def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags
     return o
 
 
+# The pool is asked through two Python calls per buffer, about 10 microseconds measured: a fifth of the read of a
+# 100-row table and 15% at 20,000 rows, where malloc's heap serves the buffers again anyway. From 1 MiB a column
+# (131,072 values) the calls are under 3% of the read, and that is where fresh pages from the system cost.
+_POOL_MIN_BYTES = 1 << 20
+_POOL: list[Any] = []
+
+
 def _pool_allocator() -> Any:
     """The core's allocator for a result's buffers, from pyarrow's memory pool: the pool hands back the memory of
-    results that were dropped, where the C library asks the system for fresh pages on every read."""
-    held: dict[int, Any] = {}
+    results that were dropped, where the C library asks the system for fresh pages on every read. One for the
+    process: its two callbacks and the buffers it has given."""
+    if not _POOL:
+        held: dict[int, Any] = {}
 
-    def alloc(_ctx: Any, nbytes: int) -> int | None:
-        try:
-            b = pa.allocate_buffer(nbytes)
-        except Exception:  # out of memory: NULL to the core, which reports it
-            return None
-        held[b.address] = b
-        return b.address
+        def alloc(_ctx: Any, nbytes: int) -> int | None:
+            try:
+                b = pa.allocate_buffer(nbytes)
+            except Exception:  # out of memory: NULL to the core, which reports it
+                return None
+            held[b.address] = b
+            return b.address
 
-    def free(_ctx: Any, p: int) -> None:
-        held.pop(p, None)
+        def free(_ctx: Any, p: int) -> None:
+            held.pop(p, None)
 
-    return AuraAllocatorC(ALLOC_FN(alloc), FREE_FN(free), None)
+        _POOL.append(AuraAllocatorC(ALLOC_FN(alloc), FREE_FN(free), None))
+    return _POOL[0]
 
 
 def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, view: int = 0, flags: int = 0,
                threads: int = 0, verify_crc: bool = True, depth: int = 0, where: Any = None) -> _Result:
     keep: list[Any] = []
     o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, where)
-    pool = _pool_allocator() if pa is not None else None
+    pool = None
+    if pa is not None:
+        fi = AuraFileInfoC()
+        if f.lib.aura_file_info(f.ptr, byref(fi)) == 0 and 8 * max(fi.rows, fi.level_rows) >= _POOL_MIN_BYTES:
+            pool = _pool_allocator()
     if pool is not None:
         o.allocator = ctypes.pointer(pool)
     ptr = c_void_p()
