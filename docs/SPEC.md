@@ -1276,8 +1276,9 @@ group 1 (lowest prices first): price = `price[n]`, quantity = `cur` of `ST[0]`. 
 `INT64_MIN` and quantity 0, or NaN and 0.0 when floats are requested; float output divides prices by `10^scale`
 of `L` and quantities by `10^scale` of `ST[0]`.
 
-The reference reader keeps the best bid and the best ask as level numbers while it replays, and walks the array
-of current values from them: what a view costs follows the depth and the empty level numbers it crosses in the
+The reference reader decodes the sizes of every row first (7.6, 7.7, with the levels a snapshot cleared listed),
+then applies them (the replay arrays of 11.3), keeping the best bid and the best ask as level numbers; it walks
+the array of current values from them: what a view costs follows the depth and the empty level numbers it crosses in the
 block's own table, never the number of resting levels.
 
 So that this view is never ambiguous, the reference writer (`aura_writer_write_batch`) refuses, in a
@@ -1500,7 +1501,14 @@ text form stores for it (its value, or its dictionary entry, or nothing), for ro
 block buffer per worker plus two; `aura_scanner_next` hands them out in block order (each valid until the
 next call), returns 0 after the last block, and after an error returns that error on every later call.
 
-### 11.3 Instruction sets
+### 11.3 Replay arrays
+
+`aura_file_read_replay` decodes book blocks into replay arrays (per row a level number and the size after the
+row, per block the price of every level number, the starting book and the snapshot clears), and
+`aura_replay_book_*` replay them; the depth-1 view of 7.8 runs on the same arrays. The arrays exist only in
+memory and are described in `docs/replay.md`.
+
+### 11.4 Instruction sets
 
 One build of the reference implementation holds every instruction-set variant of its CPU family (x86-64:
 `scalar`, `avx2`, `avx512`; arm64: `scalar`, `neon`) and uses the best one the CPU has, or the one the

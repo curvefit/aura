@@ -58,7 +58,10 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->bk_val);
     free(ws->bk_stamp);
     free(ws->bk_rest);
-    free(ws->bk_inrest);
+    free(ws->bk_clr);
+    free(ws->bk_view);
+    free(ws->msg_rows);
+    free(ws->sz32);
 }
 #endif
 
@@ -424,6 +427,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     for (int sc = 0; sc < n_state_cols; sc++)
         if (mask_has(exec_mask, (uint32_t)state_columns[sc])) last_needed_state = state_columns[sc];
 
+    int depth8_built = 0; /* ctx_buf holds the block's DEPTH8 contexts */
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         int64_t n   = (sl->axis == 0) ? n_parent : n_child;
@@ -491,7 +495,14 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
 
         int nctx = 1;
-        build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
+        /* the level contexts (DEPTH8) depend only on the counts and the snapshot flags: built once per block when
+           several level lanes use them (the level numbers and the sizes of a book) */
+        const int depth8 = sl->axis == 1 && sl->ctx_mode == AURA_CTX_DEPTH8 && s->num_groups > 0;
+        if (depth8 && depth8_built) nctx = ctx_count_for_mode(AURA_CTX_DEPTH8);
+        else {
+            build_column_ctx(s, i, n_parent, n_child, col_i64, gc_local, snap_column, ctx_buf, &nctx);
+            depth8_built = depth8 ? nctx > 1 : (nctx > 1 ? 0 : depth8_built); /* no context: ctx_buf untouched */
+        }
 
         if (!col_i64[i] && !(want_this && sl->phys_kind == AURA_KIND_BOOL && !column_needed_later[i] &&
                              sl->pred_op == AURA_OP_FLIP && !(sl->column_flags & (AURA_COL_OMIT_WHEN_ZERO | AURA_COL_EXCEPTIONS)))) {
@@ -823,12 +834,24 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             J.tab = ws->lvl_tab;
             J.idx = ws->lvl_idx;
             J.n_parent = n_parent;
-            J.gc = gc_local;
-            J.ng = s->num_groups;
+            J.n_child = n_child;
             J.S = n_state_cols;
             J.val = ws->bk_val;
             J.view = depth_view ? dsink : NULL;
             J.p_row0 = p_row0;
+            J.c_row0 = c_row0;
+            J.rep = dsink ? dsink->replay : NULL;
+            J.blk = ws->cur_block;
+            if (ws->mrows_cap < n_parent + 1) {
+                int64_t *nb = (int64_t *)realloc(ws->msg_rows, sizeof(int64_t) * (size_t)(n_parent + 1));
+                if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                ws->msg_rows = nb;
+                ws->mrows_cap = n_parent + 1;
+            }
+            for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] = 0;
+            for (int g = 0; g < s->num_groups; g++)
+                for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] += gc_local[g][m];
+            J.mrows = ws->msg_rows;
             const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
             for (int64_t m = 0; snapv && m < n_parent && !J.snap; m++)
                 if (snapv[m] != 0) J.snap = snapv;
@@ -837,17 +860,39 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     uint32_t *nb = (uint32_t *)realloc(ws->bk_stamp, sizeof(uint32_t) * (size_t)(lay.T + 1));
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_stamp = nb;
-                    nb = (uint32_t *)realloc(ws->bk_rest, sizeof(uint32_t) * (size_t)(lay.T + 1));
+                    ws->stamp_cap = lay.T + 1;
+                }
+                const int64_t rneed = lay.T + n_child + 1;
+                if (ws->rest_cap < rneed) {
+                    uint32_t *nb = (uint32_t *)realloc(ws->bk_rest, sizeof(uint32_t) * (size_t)rneed);
                     if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
                     ws->bk_rest = nb;
-                    uint8_t *nf = (uint8_t *)realloc(ws->bk_inrest, (size_t)(lay.T + 1));
-                    if (!nf) { rc = AURA_ERR_NOMEM; goto fail; }
-                    ws->bk_inrest = nf;
-                    ws->stamp_cap = lay.T + 1;
+                    nb = (uint32_t *)realloc(ws->bk_clr, 2 * sizeof(uint32_t) * (size_t)rneed);
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_clr = nb;
+                    ws->rest_cap = rneed;
                 }
                 J.stamp = ws->bk_stamp;
                 J.rest = ws->bk_rest;
-                J.inrest = ws->bk_inrest;
+                J.clr = ws->bk_clr;
+            }
+            if (J.view || J.rep) {
+                if (ws->view_cap < lay.T + 16) {
+                    int64_t *nb = (int64_t *)realloc(ws->bk_view, sizeof(int64_t) * (size_t)(lay.T + 16));
+                    if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                    ws->bk_view = nb;
+                    ws->view_cap = lay.T + 16;
+                }
+                J.bk = ws->bk_view;
+                if (J.view && dsink->depth_k == 1) {
+                    if (ws->sz32_cap < n_child + 8) {
+                        uint32_t *nb = (uint32_t *)realloc(ws->sz32, sizeof(uint32_t) * (size_t)(n_child + 8));
+                        if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
+                        ws->sz32 = nb;
+                        ws->sz32_cap = n_child + 8;
+                    }
+                    J.sz32 = ws->sz32;
+                }
             }
             for (int sc = 0; sc < n_state_cols; sc++) {
                 if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */
@@ -856,7 +901,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 J.sout[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
             }
             if (!J.sres[0]) goto fail;
-            book_replay(&J);
+            if (book_replay(&J) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
             if (depth_view && dsink->as_float) {
                 int px_scale = s->columns[ladder_column].scale, qty_scale = s->columns[state_columns[0]].scale;
                 book_view_f64(dsink, p_row0, n_parent, P10D[px_scale <= 22 ? px_scale : 0],

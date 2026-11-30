@@ -48,7 +48,7 @@ call and which sections of `docs/SPEC.md` it implements.
 | `predictors.c` | Predictors, contexts and the block context builder. |
 | `planner.c` | AUTO planning and the scale probes the bindings use. |
 | `block_encode.c` | Exceptions and `encode_block`. |
-| `book_replay.c` | Order books, the reader's side: level table and starting book, level numbers, the replay by level number and the depth view. |
+| `book_replay.c` | Order books, the reader's side: level table and starting book, level numbers, the sizes of every row, the replay arrays and their apply (docs/replay.md), the depth view. |
 | `block_decode.c` | `decode_block`, its scratch and the depth sinks; `decode_block_isa` picks the pass. |
 | `threading.c` | The persistent thread pool and the per-thread decode scratch. |
 | `writer.c` | The container writer (`AuraWriter`) and string dictionary encoding. |

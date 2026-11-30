@@ -2906,6 +2906,7 @@ def read(
     as_arrow: bool = False,
     as_float: bool = True,
     nested: bool = False,
+    replay: bool = False,
     threads: int = 0,
     verify_crc: bool = True,
     _counts: bool = False,
@@ -2947,6 +2948,10 @@ def read(
                ``decimal.Decimal`` objects (NumPy has no decimal type; ``as_arrow=True`` is the fast way).
     nested:    for order-book files, return message columns, level columns and ``_bids_count`` /
                ``_asks_count`` separately instead of the original flat table.
+    replay:    for order-book files, return the replay arrays (docs/replay.md) of the blocks the time range
+               touches: ``{"blocks": [per block: index, size, price, start, clear_group, clear_index arrays
+               and row0, group0, bid_levels], "group_rows": ..., "columns": {message column: stored values}}``,
+               NumPy views of the core's buffers. Not combinable with the other read options.
     threads:   decoder threads (0 = automatic).
     verify_crc: verify block checksums (default True).
 
@@ -2966,6 +2971,10 @@ def read(
         f.threads = int(threads)
         t_lo, t_hi, b0_val, b1_val, p_rows, c_rows = f.select_time(start, end)
 
+        if replay:
+            if depth is not None or columns is not None or where is not None or nested or as_arrow:
+                raise ValueError("replay=True returns its own arrays and cannot be combined with other read options")
+            return _read_replay(f, b0_val, b1_val, threads, verify_crc)
         if depth is not None:
             if isinstance(depth, bool) or not isinstance(depth, (int, np.integer)):
                 raise TypeError(f"depth must be a whole number of levels (1..64), got {depth!r}")
@@ -3489,6 +3498,44 @@ def read_pandas(source: Any, **kwargs: Any) -> Any:
     except ImportError:
         raise ImportError("aura.read_pandas needs pandas (pip install pandas)") from None
     return read_table(source, **kwargs).to_pandas()
+
+
+class _Replay:
+    """Owner of the core's replay result: the arrays handed out are views of its buffers."""
+    def __init__(self, lib: Any, ptr: c_void_p) -> None:
+        self.lib, self.ptr = lib, ptr
+
+    def __del__(self) -> None:
+        self.lib.aura_replay_free(self.ptr)
+
+    def view(self, addr: int | None, n: int, dt: Any) -> np.ndarray:
+        if not n:
+            return np.empty(0, dt)
+        buf = (ctypes.c_uint8 * (n * np.dtype(dt).itemsize)).from_address(addr)
+        buf._owner = self  # type: ignore[attr-defined]
+        a = np.frombuffer(buf, dtype=dt)
+        a.flags.writeable = False
+        return a
+
+
+def _read_replay(f: _File, b0: int, b1: int, threads: int, verify_crc: bool) -> dict[str, Any]:
+    if f.ngroups != 2 or f.sc.key_mode != AURA_KEY_GROUP_PRICE:
+        raise AuraError("replay=True needs an order-book file (written with aura.write_book)")
+    ptr = c_void_p()
+    _check(f.lib.aura_file_read_replay(f.ptr, b0, b1, int(threads), int(verify_crc), byref(ptr)), "read failed")
+    h, lib, blocks = _Replay(f.lib, ptr), f.lib, []
+    for i in range(lib.aura_replay_num_blocks(ptr)):
+        o = lib.aura_replay_block(ptr, i).contents
+        it, st = np.dtype(f"uint{o.index_width}"), np.dtype(np.uint32 if o.size_width == 32 else np.int64)
+        blocks.append({"row0": o.row0, "group0": o.group0, "bid_levels": o.bid_levels,
+                       "index": h.view(o.index, o.rows, it), "size": h.view(o.size, o.rows, st),
+                       "price": h.view(o.price, o.levels, np.int64), "start": h.view(o.start, o.levels, st),
+                       "clear_group": h.view(o.clear_group, o.clears, np.uint32),
+                       "clear_index": h.view(o.clear_index, o.clears, np.uint32)})
+    ng, kinds = lib.aura_replay_groups(ptr), {AURA_KIND_BOOL: np.uint8, AURA_KIND_STR: np.int32}
+    cols = {f.names[i]: h.view(lib.aura_replay_group_column(ptr, i, None), ng, kinds.get(c.phys_kind, np.int64))
+            for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
+    return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols}
 
 
 def _read_depth(f: _File, k: int, b0: int, b1: int, p_rows: int, t_lo: int | None, t_hi: int | None,

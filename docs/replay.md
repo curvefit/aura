@@ -1,0 +1,202 @@
+# Replay arrays: the in-memory form of an order book
+
+An Aura file stores an order book small (SPEC section 7). For replay the core decodes it into **replay arrays**:
+a plain, fixed-width form that exists only in memory, the way Parquet decodes into Arrow. Nothing here is part of
+the file format; the same file gives the same arrays with every instruction set.
+
+## What the arrays hold
+
+A read (`aura_file_read_replay`, Python `aura.read(path, replay=True)`) covers whole blocks. Per block
+(`AuraReplayBlock`):
+
+| Field | Length | Type | Meaning |
+|---|---|---|---|
+| `index` | rows | `uint16` or `uint32` (`index_width`) | the price level number of the row's level |
+| `size` | rows | `uint32` or `int64` (`size_width`) | the level's size after the row (exact; above 0 rests) |
+| `price` | levels | `int64` | the price of every index, in the stored ticks of the price column |
+| `start` | levels | as `size` | the book at the block's start, size by index (0: not resting) |
+| `clear_group`, `clear_index` | clears | `uint32` | snapshot clears: after the rows of group `clear_group` (counted from the block's first group), the size of `clear_index` becomes 0 |
+| `bid_levels`, `levels` | | | index `< bid_levels` is a bid, `bid_levels <= index < levels` an ask |
+| `row0`, `rows`, `group0`, `groups` | | | the block's rows and groups in the read |
+
+For the whole read: `group_rows` (the rows of every group, a group being one message: a run of rows with one
+timestamp and the same message columns) and the message columns as they decode (`aura_file_read_blocks` with
+`out_is_f64 = 0`: stored integers, ticks of a decimal column).
+
+**Numbering.** The index is the file's own price level number of the block (SPEC 7.4), with the bid side
+mirrored: on both sides the best level is the lowest resting index, so "better" points the same way and one loop
+serves both sides. A level is a price the block uses; an index between two resting levels is empty only when
+that price is in the block's table but has no size right now. A consumer needs the `price` table to turn an
+index into a price (one load); the arrays never hold a price per row.
+
+**Widths**, chosen per block from the block's own values and stated in its header: 16-bit indexes when the
+block has at most 65,536 levels (else 32), 32-bit sizes when every size and starting size of the block lies in
+`0 .. 2^32 - 1` (else `int64`). Sizes stay exact in both forms. The per-block choice is why a block, not the
+read, is the unit: each block starts from its own book and numbering.
+
+**Snapshots.** A snapshot message clears every resting level it does not list (SPEC 7.7). The arrays carry the
+result as a list of clears per block, so a consumer never needs the snapshot rule: apply the group's rows, then
+its clears.
+
+## Replaying them
+
+```
+book[i] = start[i]                       for every index
+for each group g of the block:
+    for each row r of g: book[index[r]] = size[r]
+    for each clear of g: book[clear_index] = 0
+best bid = lowest i < bid_levels with book[i] > 0,  price = price[i]
+best ask = lowest i >= bid_levels with book[i] > 0, price = price[i]
+```
+
+The core's own apply (`rarr_rows` in `csrc/core/book_replay.c`, used by the depth-1 view and by the stepping
+calls below) keeps both bests as indexes and gives them, with their sizes, after every row. In the AVX2 pass it
+takes 8 rows per step with both sides in one register of 16-bit lanes: a row that rests below its side's best
+lowers it through a running minimum, the size at the best after each row is a running maximum of positions, and
+the only branch is a row that empties a best (the walk upward then reads 8 sizes per load). Fewer than 8 rows, the
+scalar pass (`AURA_ISA=scalar`) and blocks with 32-bit indexes or 64-bit sizes go one row at a time: one store,
+the row's side from its index, one rare branch for a row that beats or empties its side's best.
+
+## Stepping calls (C)
+
+```c
+AuraReplay *r;     aura_file_read_replay(f, 0, aura_file_num_blocks(f), 0, 1, &r);
+AuraReplayBook *b; aura_replay_book_open(r, &b);            /* before row 0 of block 0 */
+aura_replay_book_rows(b, n, bid_i, ask_i, bid_q, ask_q);    /* n rows; best after every row (or NULLs) */
+aura_replay_book_groups(b, n);                              /* n whole groups */
+AuraBest best; aura_replay_book_best(b, &best);             /* best bid and ask: index, price, size */
+aura_replay_book_top(b, 10, bp, bq, ap, aq);                /* top 10 of each side */
+aura_replay_book_close(b); aura_replay_free(r);
+```
+
+A step stops at the end of a block; the next step loads the next block's starting book. Index outputs equal
+`bid_levels` (no bid) or `levels` (no ask) on an empty side, with size 0.
+
+## Worked example
+
+A block with the prices 100, 101 (bids) and 102, 103 (asks): `bid_levels = 2`, `levels = 4`, `price =
+[101, 100, 102, 103]` (bids mirrored: index 0 is the higher bid). Starting book: 101 x 5, 102 x 7, so
+`start = [5, 0, 7, 0]`. Three rows in two groups (`group_rows = [2, 1]`): 100 x 3, 101 x 0, then 103 x 2:
+
+| row | index | size | best bid (index, price, size) | best ask |
+|---|---|---|---|---|
+| 0 | 1 | 3 | 0, 101, 5 | 2, 102, 7 |
+| 1 | 0 | 0 | 1, 100, 3 | 2, 102, 7 |
+| 2 | 3 | 2 | 1, 100, 3 | 2, 102, 7 |
+
+`index = [1, 0, 3]`, `size = [3, 0, 2]`: 32-bit sizes and 16-bit indexes, 6 bytes per row.
+
+## Where the cycles go in a replay
+
+This section explains why replaying the arrays is cheap, by following one level update through three in-memory
+forms: a record stream such as DBN, columns such as Arrow, and Aura's replay arrays. DBN and Arrow are good
+formats built for wider jobs than this one. DBN carries every field of every message type of a feed in one
+self-describing record, and Arrow is a general layout for tables of any kind. The costs below come from that
+generality, not from weak engineering, and the comparison only says what a format gains by being built for one
+job: applying book updates.
+
+The task is the same for all three. For every update: put the new size at its price level, and know the best
+bid and best ask afterwards.
+
+### What a replay loop has to do per update
+
+1. **Fetch** the update from memory.
+2. **Find the level**: turn the update's price into a position in the book.
+3. **Pick the side**: bid or ask.
+4. **Store** the new size at that position.
+5. **Keep the best**: decide whether this update changed the best bid or ask, and if the best level was emptied,
+   find the next one.
+
+Steps 4 and 5 are the real work. Steps 1 to 3 are overhead that depends on the shape of the data in memory.
+
+### A record stream (DBN)
+
+A DBN book record is 56 bytes: a header, timestamps, an order or level price as a 64-bit integer, a size, the
+side and action as characters, flags and a sequence number. That is the right shape for a feed, where each
+message must stand on its own.
+
+For replay it has three costs:
+
+- **Fetch.** A replay uses about 13 of the 56 bytes (price, size, side). The other 43 still travel through the
+  cache with them. One million updates are 56 MB of memory traffic, so once the data no longer fits in the cache
+  the loop waits for memory more than it computes.
+- **Find the level.** The record holds a price, not a position, so every update needs a subtraction of a base
+  price and a division by the tick size (or a multiplication by its inverse), on every replay pass.
+- **Pick the side.** The side is a character in the record. Testing it with a branch mispredicts often, because
+  bids and asks alternate with no pattern: about one mispredicted branch for every four updates in our
+  measurement of the plain loop.
+
+Careful code removes much of this. Folding the side into the position without a branch, replacing the division
+by a multiplication and checking eight records at once brought the loop from about 19 to about 17 cycles per
+update with the records in RAM, and to about 11 when a block of records stays in the cache. What remains is
+mostly the 56 bytes per update.
+
+### Columns (Arrow)
+
+Decoding a Parquet file gives Arrow arrays: one array of prices, one of sizes, one of sides, one of timestamps.
+A loop that reads only the columns it needs fetches fewer bytes per update than a record stream does, which is
+the strength of a columnar layout.
+
+Two costs remain:
+
+- **Find the level.** The price column still holds prices, as floating-point numbers or decimals, one per
+  update. They have to be turned into positions before or during the replay. Done ahead of the loop this is a
+  pass of its own over the whole column, and the result is a second array that did not come out of the file.
+- **Width.** A price is 8 bytes and a size is usually 8 bytes, so with the side an update is 17 bytes or more.
+
+Neither is a flaw of Arrow. A general table cannot know that one column holds prices on a tick grid and that
+the reader wants a book.
+
+### Aura's replay arrays
+
+The file format already stores a book update as a level number inside its block (SPEC section 7), because small
+level numbers compress well. The replay arrays keep that form:
+
+- **Find the level: done when the file was written.** An update is a 16-bit level number. The price of every
+  level is in a small table per block, used only when a price is asked for.
+- **Pick the side: folded into the level number.** Bids take the low numbers and asks the high ones, and the
+  bid side is mirrored so that on both sides the best level is the lowest occupied number. One piece of code
+  serves both sides and there is no branch on the side.
+- **Fetch: 6 bytes.** A 16-bit level number and a 32-bit size (64-bit only in a block whose sizes need it).
+  A block of updates stays in the cache.
+
+That leaves steps 4 and 5, and two things keep them cheap:
+
+- **The best rarely changes.** On the public order-book sample used below, 98.5% of updates neither beat the
+  best level nor empty it. The loop is written so that this common case has no branch and no search: one store,
+  and a compare that almost never fires. The search for the next occupied level runs only when a best level is
+  emptied, and it reads eight sizes per step.
+- **Eight updates per step.** Because an update is small and regular, eight of them fit one AVX2 register. One
+  comparison tells whether any of the eight touches a best level. A running minimum over the eight gives the
+  best level after each of them, so the result is still known after every single update, not once per batch.
+
+The best bid and ask come out as level numbers with their sizes. Turning a level number into a price is one read
+from the block's table.
+
+### What it adds up to
+
+Cycles per update for "apply the update and know the best bid and ask afterwards", updates already in memory,
+one core of an AMD Ryzen 7 5800X, on the public sample `book_delta_v2_BINANCE_AVAX-USDT_2024-04-01` (3,943,331
+updates). These are development measurements from 2026-11-29 on a shared machine (load about 10 for the Aura
+line; the DBN lines on a quiet core), and cycle counts move with load: the same Aura loop took 7.9 cycles with
+the machine saturated, at an identical instruction count (16.6 per update). To measure the Aura line, read a
+file with `aura_file_read_replay`, call `aura_replay_book_rows` over all of it with a 4,096-row output buffer,
+and count user-space cycles around the calls. The DBN loops are `replay_mbo` and `replay_mbo_fast` in
+`bench/replay.c`.
+
+| In-memory form | Bytes per update | Cycles per update |
+|---|---|---|
+| DBN records, plain loop | 56 | about 19 |
+| DBN records, optimized loop (no side branch, multiply for divide, eight at a time) | 56 | about 17 from RAM, about 11 in cache |
+| Aura replay arrays, eight at a time, levels and sizes | 6 | 4.9 to 5.9 |
+
+Decoding is a separate step and is not in these numbers: a compressed DBN file is decompressed into records, a
+Parquet file is decoded into Arrow, and an Aura file is decoded into the replay arrays. Compare decode with
+decode and replay with replay.
+
+### Why not store the arrays as they are
+
+At 6 bytes per update the arrays are already smaller than most on-disk forms, but the file does better by
+storing each level number as a distance from the previous one and each size as a change from the level's last
+size (SPEC section 7). Decoding turns those back into the arrays once per block, and a replay can then run over
+the same arrays any number of times.
