@@ -619,6 +619,11 @@ static void rbook_cend(AuraReplayBook *b) {
 /* Apply the clears of the groups that end at the position and step over them (and over empty groups) */
 static void rbook_pass_groups(AuraReplayBook *b) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
+    if (b->ci >= o->clears && b->row >= o->rows) { /* no clears left, every row applied: all groups passed */
+        b->grp = o->groups;
+        b->gend = o->rows;
+        return;
+    }
     const int64_t *gr = b->r->group_rows + o->group0;
     int cleared = 0;
     while (b->grp < o->groups && b->gend <= b->row) {

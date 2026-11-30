@@ -546,95 +546,122 @@ static inline __attribute__((always_inline)) void rarr_rows_scalar(RArr *A, cons
    no branch. The size at the best after row j is the size of the last row k <= j that wrote the best of its own
    moment (that is also the last row that wrote the best after row j: a row that lowers the best writes that level
    itself), else the size before the step. The one branch is a row that empties the running best (a few percent of
-   steps): the rows up to it are stored (the later ones write the spare level), the walk runs on the book after
-   that row, and the next step starts at the row after it. */
+   steps): its path is out of line (rarr_rare_avx2), so the loop keeps its values in registers. */
+/* The rare step: row f is the first of the step at i whose size is 0 at its side's running best (em: the emptying
+   mask, 2 bits per row and half; bv: the bests after each row as if no row emptied one). Rows 0 .. f are stored
+   (the later ones write the spare level nt, which is reset: no loop on f), the side's best walks upward from the
+   emptied level on the book after row f, row f's outputs are written, the bests and their sizes after row f go to
+   A, and the step restarts at row f + 1. Returns f + 1. */
+__attribute__((noinline, cold)) static int64_t rarr_rare_avx2(RArr *A, int64_t i, unsigned em, __m256i bv, uint32_t *ob,
+                                                             uint32_t *oa, uint32_t *oq0, uint32_t *oq1) {
+    const uint16_t *ix = (const uint16_t *)A->idx + i;
+    const uint32_t *sz = (const uint32_t *)A->size + i;
+    uint32_t *bk = (uint32_t *)A->bk;
+    const int64_t nb = A->nb, nt = A->nt;
+    const int f = __builtin_ctz((em | (em >> 16)) & 0xFFFFu) >> 1;
+    for (int j = 0; j < 8; j++) bk[j <= f ? ix[j] : nt] = sz[j];
+    bk[nt] = 0;
+    _Alignas(32) uint16_t tb[16];
+    _mm256_store_si256((__m256i *)tb, bv);
+    const int ask = (int)((em >> 16 >> (2 * f)) & 1);
+    const int64_t t0 = tb[f], t1 = tb[8 + f];
+    const int64_t w = rarr_above(A, 32, ask ? t1 : t0, ask ? nt : nb);
+    const int64_t n0 = ask ? (t0 == 0xFFFF ? nb : t0) : w, n1 = ask ? w : t1;
+    const uint32_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
+    if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; oq0[f] = m0; oq1[f] = m1; }
+    A->b0 = n0; A->b1 = n1; A->q0 = m0; A->q1 = m1;
+    return f + 1;
+}
+
 static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_t i0, int64_t i1, uint32_t *ob,
                                                                   uint32_t *oa, uint32_t *oq0, uint32_t *oq1,
                                                                   const int out) {
-    const uint16_t *ix = (const uint16_t *)A->idx;
-    const uint32_t *sz = (const uint32_t *)A->size;
+    const uint16_t *ix = (const uint16_t *)A->idx + i0; /* row i0 + o at offset o, as the outputs */
+    const uint32_t *sz = (const uint32_t *)A->size + i0;
     uint32_t *bk = (uint32_t *)A->bk;
-    const int64_t nb = A->nb, nt = A->nt;
+    const int64_t nb = A->nb, n = i1 - i0;
     const __m256i ones = _mm256_set1_epi16(-1), zero = _mm256_setzero_si256();
-    const __m256i hi_ones = _mm256_setr_epi64x(0, 0, -1, -1); /* the ask half */
-    const __m256i vnbm1 = _mm256_set1_epi16((short)(nb - 1));
-    const __m256i pos1 = _mm256_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8);
+    const __m256i lo_ones = _mm256_setr_epi64x(-1, -1, 0, 0); /* the bid half */
+    const __m256i vnb16 = _mm256_set1_epi16((short)nb);
+    /* row j's position mark 0x8000 | j: sign-extended to 32 bits it is the vpermd index (low 3 bits) and the blend
+       mask (bit 31) at once */
+    const __m256i posm = _mm256_setr_epi16(-32768, -32767, -32766, -32765, -32764, -32763, -32762, -32761, -32768,
+                                           -32767, -32766, -32765, -32764, -32763, -32762, -32761);
     const __m256i last16 = _mm256_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
                                             14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
-    const __m256i seven = _mm256_set1_epi32(7), one32 = _mm256_set1_epi32(1);
+    const __m256i seven = _mm256_set1_epi32(7);
     const __m256i vnb32 = _mm256_set1_epi32((int)nb); /* no bid (0xFFFF in the lanes) is written as nb */
     /* the best of each side as 16-bit lanes; an empty bid side is 0xFFFF (above every index: nt < 65536) */
-#define RA_VBEST(b0_, b1_)                                                                                          \
-    _mm256_blend_epi32(_mm256_set1_epi16((short)(b1_)), _mm256_set1_epi16((short)((b0_) < nb ? (b0_) : 0xFFFF)), 0x0F)
-    __m256i vb = RA_VBEST(A->b0, A->b1);
+#define RA_VBEST() _mm256_blend_epi32(_mm256_set1_epi16((short)A->b1), _mm256_set1_epi16((short)(A->b0 < nb ? A->b0 : 0xFFFF)), 0x0F)
+    __m256i vb = RA_VBEST();
     __m256i vq0 = _mm256_set1_epi32((int)A->q0), vq1 = _mm256_set1_epi32((int)A->q1);
-    int64_t i = i0, adv = 8;
-    for (; i + 8 <= i1; i += adv) {
-        const int64_t o = i - i0;
-        const __m256i xi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(ix + i)));
-        const __m256i sv = _mm256_loadu_si256((const __m256i *)(sz + i));
+    int64_t o = 0;
+    while (o + 8 <= n) {
+        const __m256i xi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(ix + o)));
+        const __m256i sv = _mm256_loadu_si256((const __m256i *)(sz + o));
         const __m256i z32 = _mm256_cmpeq_epi32(sv, zero);
         const __m256i z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z32, z32), 0x88); /* size 0, both halves */
-        __m256i isbid = _mm256_cmpeq_epi16(_mm256_min_epu16(xi, vnbm1), xi);              /* index <= nb - 1 */
-        if (nb == 0) isbid = zero;
-        const __m256i side = _mm256_xor_si256(isbid, hi_ones); /* low half: bid rows; high half: ask rows */
-        /* candidates: rows that rest on the half's side; the running minimum as a running maximum of ~x */
-        const __m256i cand = _mm256_or_si256(xi, _mm256_or_si256(z16, _mm256_xor_si256(side, ones)));
-        __m256i y = _mm256_xor_si256(cand, ones);
+        const __m256i isask = _mm256_cmpeq_epi16(_mm256_subs_epu16(vnb16, xi), zero);  /* index >= nb (any nb) */
+        const __m256i side = _mm256_xor_si256(isask, lo_ones); /* low half: bid rows; high half: ask rows */
+        /* candidates: rows that rest on the half's side; the running minimum as a running maximum of ~index */
+        __m256i y = _mm256_andnot_si256(_mm256_or_si256(xi, z16), side);
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 2));
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 4));
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 8));
-        const __m256i bv = _mm256_min_epu16(_mm256_xor_si256(y, ones), vb);          /* best after each row */
-        const __m256i bp = _mm256_blend_epi16(_mm256_slli_si256(bv, 2), vb, 0x01);  /* best before each row */
-        const unsigned em = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(z16, _mm256_cmpeq_epi16(xi, bp)));
-        const int f = __builtin_ctz((em | (em >> 16) | 0x10000u) & 0x1FFFFu) >> 1; /* 8: no row empties a best */
-        __m256i pos = _mm256_and_si256(_mm256_cmpeq_epi16(xi, bv), pos1);
+        const __m256i bv = _mm256_min_epu16(_mm256_xor_si256(y, ones), vb); /* best after each row */
+        /* a row of size 0 is no candidate, so the best after it is the best before it: the row empties the best
+           when its index equals the best after it. The same compare marks the rows that wrote the best. */
+        const __m256i eqv = _mm256_cmpeq_epi16(xi, bv);
+        const unsigned em = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(z16, eqv));
+        __m256i pos = _mm256_and_si256(eqv, posm);
         pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 2));
         pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 4));
         pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 8));
-        const __m256i p0 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(pos));
-        const __m256i p1 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256(pos, 1));
-        vq0 = _mm256_blendv_epi8(_mm256_permutevar8x32_epi32(sv, _mm256_sub_epi32(p0, one32)), vq0, _mm256_cmpeq_epi32(p0, zero));
-        vq1 = _mm256_blendv_epi8(_mm256_permutevar8x32_epi32(sv, _mm256_sub_epi32(p1, one32)), vq1, _mm256_cmpeq_epi32(p1, zero));
+        const __m256i p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(pos)); /* 0xFFFF8000 | k, or 0: none */
+        const __m256i p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(pos, 1));
+        vq0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0),
+                                                   _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p0)),
+                                                   _mm256_castsi256_ps(p0)));
+        vq1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1),
+                                                   _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p1)),
+                                                   _mm256_castsi256_ps(p1)));
         if (out) {
             _mm256_storeu_si256((__m256i *)(oq0 + o), vq0);
             _mm256_storeu_si256((__m256i *)(oq1 + o), vq1);
             _mm256_storeu_si256((__m256i *)(ob + o), _mm256_min_epu32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)), vnb32));
             _mm256_storeu_si256((__m256i *)(oa + o), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(bv, 1)));
         }
-        if (__builtin_expect(f == 8, 1)) {
-            for (int j = 0; j < 8; j++) bk[ix[i + j]] = sz[i + j];
+        if (__builtin_expect(em == 0, 1)) {
+            for (int j = 0; j < 8; j++) bk[ix[o + j]] = sz[o + j];
             vb = _mm256_shuffle_epi8(bv, last16);
             vq0 = _mm256_permutevar8x32_epi32(vq0, seven);
             vq1 = _mm256_permutevar8x32_epi32(vq1, seven);
-            adv = 8;
+            o += 8;
         } else {
-            for (int j = 0; j < 8; j++) bk[j <= f ? ix[i + j] : nt] = sz[i + j];
-            bk[nt] = 0;
-            /* row f empties the best of one side: one walk from that level, on the book after row f */
-            _Alignas(32) uint16_t tb[16];
-            _mm256_store_si256((__m256i *)tb, bv);
-            const int ask = (int)((em >> 16 >> (2 * f)) & 1);
-            int64_t n0 = tb[f] == 0xFFFF ? nb : tb[f], n1 = tb[8 + f];
-            const int64_t w = rarr_above(A, 32, ask ? n1 : n0, ask ? nt : nb);
-            n0 = ask ? n0 : w;
-            n1 = ask ? w : n1;
-            const uint32_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
-            if (out) { ob[o + f] = (uint32_t)n0; oa[o + f] = (uint32_t)n1; oq0[o + f] = m0; oq1[o + f] = m1; }
-            vb = RA_VBEST(n0, n1);
-            vq0 = _mm256_set1_epi32((int)m0);
-            vq1 = _mm256_set1_epi32((int)m1);
-            adv = f + 1;
+            o += rarr_rare_avx2(A, i0 + o, em, bv, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
+                                out ? oq1 + o : NULL);
+            vb = RA_VBEST();
+            vq0 = _mm256_set1_epi32((int)A->q0);
+            vq1 = _mm256_set1_epi32((int)A->q1);
         }
     }
+#undef RA_VBEST
     const uint16_t l0 = (uint16_t)_mm256_extract_epi16(vb, 0), l1 = (uint16_t)_mm256_extract_epi16(vb, 8);
     A->b0 = l0 == 0xFFFF ? nb : l0;
     A->b1 = l1;
     A->q0 = (uint32_t)_mm256_cvtsi256_si32(vq0);
     A->q1 = (uint32_t)_mm256_cvtsi256_si32(vq1);
-#undef RA_VBEST
-    if (i < i1) rarr_rows_scalar(A, 16, 32, i, i1, ob ? ob + (i - i0) : NULL, oa ? oa + (i - i0) : NULL,
-                                 oq0 ? oq0 + (i - i0) : NULL, oq1 ? oq1 + (i - i0) : NULL, out);
+    if (o < n) rarr_rows_scalar(A, 16, 32, i0 + o, i1, ob ? ob + o : NULL, oa ? oa + o : NULL, oq0 ? oq0 + o : NULL,
+                                oq1 ? oq1 + o : NULL, out);
+}
+/* With and without the per-row outputs, each a function of its own: inlined into rarr_rows (with the scalar loops
+   of every width) gcc ran out of registers and kept the output pointers and the emptying mask on the stack */
+__attribute__((noinline)) static void rarr_rows_avx2_out(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                          uint32_t *oq0, uint32_t *oq1) {
+    rarr_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, 1);
+}
+__attribute__((noinline)) static void rarr_rows_avx2_noout(RArr *A, int64_t i0, int64_t i1) {
+    rarr_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, 0);
 }
 #endif
 
@@ -644,8 +671,8 @@ static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_
 static void rarr_rows(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1) {
 #if defined(AURA_X86) && defined(AURA_VARIANT)
     if (A->iw == 16 && A->vw == 32 && A->nt < 65536 && i1 - i0 >= 8) {
-        if (ob) rarr_rows_avx2(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, 1);
-        else rarr_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, 0);
+        if (ob) rarr_rows_avx2_out(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1);
+        else rarr_rows_avx2_noout(A, i0, i1);
         return;
     }
 #endif
