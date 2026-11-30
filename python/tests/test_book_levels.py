@@ -68,7 +68,7 @@ def check_same(flat: dict, b: bytes, threads: int = 1) -> None:
 def test_round_trip_and_depth(block_size: int, threads: int) -> None:
     flat, expect = simulate(4000, snap_every=700)
     b = aura.write_book(None, flat, block_size=block_size)
-    assert b[4] == 8 and b[5] & ~0x03 == 0  # format version 8; no prefix flag beyond the child axis and metadata
+    assert b[4] == 9 and b[5] & ~0x03 == 0  # format version 9; no prefix flag beyond the child axis and metadata
     check_same(flat, b, threads)
     for depth in (1, 5, 20):
         check_depth(aura.read(b, depth=depth, threads=threads), expect, depth)
@@ -231,7 +231,7 @@ def test_wide_snapshot_reads() -> None:
     from test_book import wide_snapshots
     for missing, ints in [(None, False), ("nan", False), ("null", True)]:
         t = wide_snapshots(n=2500, depth=6, seed=4, missing=missing, ints=ints)
-        b = aura.write_bytes(t, block_size=300)
+        b = aura.write_bytes(t, fold=True, block_size=300)
         assert aura.info(b)["book_layout"] == "wide"
         for threads in (1, 3):
             assert_tables_identical(aura.read(b, as_arrow=True, threads=threads), t)
@@ -253,7 +253,7 @@ def test_blocks_without_levels_then_levels() -> None:
             a[:700] = np.nan
         cols[nm] = a
     t = pa.table(cols)
-    b = aura.write_bytes(t, block_size=300)
+    b = aura.write_bytes(t, fold=True, block_size=300)
     assert aura.info(b)["book_layout"] == "wide"
     for threads in (1, 3):
         assert_tables_identical(aura.read(b, as_arrow=True, threads=threads), t)

@@ -17,7 +17,6 @@ import numpy as np
 
 from ._core import AuraLogicalC
 
-META_BOOK = "aura:book"
 
 _INT_TYPES = {"int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"}
 _STRINGY = {"string", "large_string", "binary", "large_binary"}

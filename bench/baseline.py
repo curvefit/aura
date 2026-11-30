@@ -282,11 +282,27 @@ def read_dbn(path, dtype) -> np.ndarray:
 # Writers
 
 
-def write_aura(api: str, path, table: pa.Table) -> None:
+def write_aura(api: str, path, table: pa.Table, entry: dict | None = None) -> None:
     """THE one place the harness writes an Aura file: `api` is the set entry's "aura_api" ("write" or
-    "write_book"), always with the library's defaults. When the order-book write call changes (its name or its
-    arguments), this is the only function to edit."""
-    getattr(aura, api)(path, table)
+    "write_book"), always with the library's defaults (a wide snapshot table: plain level columns, no fold
+    opt-in). An update book written with write_book states its roles
+    (time, side, price, quantity, snapshot flag) from the entry's feed roles (bench/bookfeed.py), so the depth
+    and replay views never rest on what the writer would find. When the order-book write call changes (its name
+    or its arguments), this is the only function to edit."""
+    import bookfeed
+
+    spec = bookfeed.spec_for(entry) if entry is not None and api == "write_book" else None
+    if spec is None:
+        getattr(aura, api)(path, table)
+    elif spec["kind"] == "wide":  # a wide snapshot table: the default (plain level columns), the line shown
+        aura.write(path, table)
+    else:
+        side_kind, side_col = spec["side"][0], spec["side"][1]
+        kw = {"ts": spec["ts"], "side": side_col, "price": spec["price"], "qty": spec["qty"],
+              "snapshot": spec["snap"] if spec.get("snap") else False}
+        if side_kind == "bool_bid":  # True = bid
+            kw["side_values"] = (True, False)
+        aura.write_book(path, table, **kw)
 
 
 def write_parquet_default(t: pa.Table, path) -> None:
@@ -403,7 +419,7 @@ def prepare_one(entry: dict, root: pathlib.Path, scratch: pathlib.Path, plugin_l
     api = entry.get("aura_api", "write")
     ap = d / f"{fid}.aura"
     res["aura_api"] = f"aura.{api}(path, table)"
-    fmt("aura", ap, lambda tb, p: write_aura(api, p, tb),
+    fmt("aura", ap, lambda tb, p: write_aura(api, p, tb, entry),
         lambda: formats.same_table(t, aura.read(ap, as_arrow=True, threads=1)))
     ts = None
     if "bytes" in res["formats"]["aura"]:

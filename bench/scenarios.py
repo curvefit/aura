@@ -77,6 +77,9 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--scratch", required=True)
     ap.add_argument("--rounds", type=int, default=5)
+    ap.add_argument("--core", type=int, help="pin the scenario program to this core (default: the quietest)")
+    ap.add_argument("--only-new", action="store_true",
+                    help="rerun only scenario 3 (variants a to f) and scenario 6 and replace those lines in an existing results file")
     a = ap.parse_args()
     entries = [e for e in json.load(open(a.set))["files"] if bookfeed.spec_for(e) and bookfeed.spec_for(e)["kind"] == "flat" and (not a.only or e["id"] in a.only)]
     out = pathlib.Path(a.out)
@@ -87,7 +90,28 @@ def main() -> None:
         print(f"=== {i}", flush=True)
         paths = {"aura": root / i / f"{i}.aura", "parquet_default": root / i / f"{i}.default.parquet",
                  "dbn": root / "mbo" / f"{i}.mbo.dbn", "dbn_zst": root / "mbo" / f"{i}.mbo.dbn.zst"}
-        res["files"][i] = {"id": i, "type": e["type"], **run_file(e, paths, pathlib.Path(a.scratch), a.rounds)}
+        if a.only_new:
+            d = pathlib.Path(a.scratch) / i
+            d.mkdir(parents=True, exist_ok=True)
+            local = {}
+            for k, p in paths.items():
+                if p.exists():
+                    dst = d / p.name
+                    if not dst.exists():
+                        subprocess.run(["cp", str(p), str(dst)], check=True)
+                    local[k] = str(dst)
+            new = replay_scenarios.run(d / "build", local["aura"], local["dbn"], local.get("dbn_zst"), a.rounds, core=a.core, only_new=True)
+            old = res["files"].get(i, {"id": i, "type": e["type"]})
+            keep = [r for r in old.get("scenarios", {}).get("results", []) if not r["scenario"].startswith(("s3", "s6"))]
+            if "error" in new:
+                old["scenarios_new_error"] = new["error"]
+            else:
+                new["results"] = keep + new["results"]
+                new["note"] = "scenarios 1, 2, 4, 5 from the first run of this file; scenarios 3 and 6 rerun with --only-new"
+                old["scenarios"] = new
+            res["files"][i] = old
+        else:
+            res["files"][i] = {"id": i, "type": e["type"], **run_file(e, paths, pathlib.Path(a.scratch), a.rounds)}
         res["date"] = time.strftime("%Y-%m-%d %H:%M:%S")
         out.write_text(json.dumps(res, indent=1).replace(str(pathlib.Path(a.scratch).resolve()), "$RAM_DIR"))
 

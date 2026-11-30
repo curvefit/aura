@@ -16,13 +16,10 @@ typedef struct {
 } FBytes;
 
 typedef struct {
-    uint8_t     kind;     /* AURA_PRED_* */
     uint8_t     cmp;      /* FV_*: how the column's values compare */
-    uint8_t     want_null, want_nan, want_false, want_true, absent_nan;
-    uint32_t    col;      /* the stored column (VALUE, LEVEL) */
+    uint8_t     want_null, want_nan, want_false, want_true;
+    uint32_t    col;      /* the column: stored, or DERIVED_REF + k (a book's derived column, 7.9) */
     uint32_t    out;      /* its output in the filter read */
-    uint32_t    group, level;
-    uint64_t    groups;   /* GROUP: the groups that match, one bit each */
     int64_t     n;        /* values to compare with, sorted */
     int64_t    *i64;
     uint64_t   *u64;
@@ -235,19 +232,19 @@ static int ptype(int rc, const char *nm, const char *want, const AuraValue *v) {
     return terr(rc, "where['%s']: expected %s, got %s", nm, want, vk_name(v->kind));
 }
 
-static int find_column(const AuraFile *f, const char *nm, uint32_t *out) {
-    const AuraSchema *s = &f->schema;
-    for (uint32_t j = 0; nm && j < s->num_columns; j++)
-        if (!strcmp(s->columns[j].name, nm)) { *out = j; return AURA_OK; }
-    uint32_t *order = (uint32_t *)malloc(sizeof(uint32_t) * (s->num_columns ? s->num_columns : 1));
-    if (!order) return AURA_ERR_NOMEM;
-    aura_file_order(f, order);
+/* The column named nm in the view's columns (a book's table view: its derived columns too, not its hidden ones) */
+static int find_column(const AuraFile *f, uint8_t view, const char *nm, uint32_t *out) {
+    uint32_t *cols = NULL, nv = 0;
+    int rc = view_columns(f, view, &cols, &nv);
+    if (rc != AURA_OK) return rc;
+    for (uint32_t j = 0; nm && j < nv; j++)
+        if (!strcmp(ref_name(f, cols[j]), nm)) { *out = cols[j]; free(cols); return AURA_OK; }
     char list[768];
     size_t p = 0;
     list[0] = 0;
-    for (uint32_t j = 0; j < s->num_columns && p + 4 < sizeof list; j++)
-        p += (size_t)snprintf(list + p, sizeof list - p, "%s'%s'", j ? ", " : "", s->columns[order[j]].name);
-    free(order);
+    for (uint32_t j = 0; j < nv && p + 4 < sizeof list; j++)
+        p += (size_t)snprintf(list + p, sizeof list - p, "%s'%s'", j ? ", " : "", ref_name(f, cols[j]));
+    free(cols);
     return terr(AURA_ERR_NOT_FOUND, "no column named '%s'; available: [%s]", nm ? nm : "(null)", list);
 }
 
@@ -259,14 +256,13 @@ static int is_float_type(uint8_t t) { return t == AURA_T_FLOAT16 || t == AURA_T_
 
 /* The values of one predicate in the column's domain */
 static int pred_values(const AuraFile *f, const AuraPredicate *q, FPred *P) {
-    const AuraColumn *c = &f->schema.columns[P->col];
-    const char *nm = c->name;
-    const AuraLogical *lg = &c->logical;
+    const char *nm = ref_name(f, P->col);
+    const AuraLogical *lg = P->col >= DERIVED_REF ? &f->derived[P->col - DERIVED_REF].logical : &f->schema.columns[P->col].logical;
     const uint8_t t = lg->type;
     const uint32_t nv = q->nvalues;
     int64_t n = 0;
     size_t cap = nv ? nv : 1;
-    if (P->kind == AURA_PRED_LEVEL || is_float_type(t)) {
+    if (is_float_type(t)) {
         P->cmp = FV_F64;
         if (!(P->f64 = (double *)malloc(8 * cap))) return AURA_ERR_NOMEM;
         for (uint32_t k = 0; k < nv; k++) {
@@ -280,7 +276,6 @@ static int pred_values(const AuraFile *f, const AuraPredicate *q, FPred *P) {
                 return ptype(AURA_ERR_TYPE, nm, "number", v);
             }
             if (x != x) { P->want_nan = 1; continue; }
-            if (P->kind == AURA_PRED_LEVEL) { P->f64[n++] = x; continue; } /* level values compare as doubles */
             double cx = t == AURA_T_FLOAT16 ? cast_f16(x) : t == AURA_T_FLOAT32 ? cast_f32(x) : x;
             if (isinf(x) || !isinf(cx)) P->f64[n++] = cx;
         }
@@ -423,41 +418,12 @@ static int pred_values(const AuraFile *f, const AuraPredicate *q, FPred *P) {
 static int pred_compile(const AuraFile *f, const AuraReadOptions *o, const AuraPredicate *q, FPred *P) {
     const AuraSchema *s = &f->schema;
     memset(P, 0, sizeof *P);
-    P->kind = q->kind;
-    P->group = q->group;
-    P->level = q->level;
-    P->absent_nan = (q->flags & AURA_PRED_ABSENT_NAN) != 0;
     if (q->nvalues && !q->values) return terr(AURA_ERR_ARGS, "where['%s']: nvalues without values", q->column ? q->column : "");
-    if (q->flags & ~(uint32_t)AURA_PRED_ABSENT_NAN) return terr(AURA_ERR_ARGS, "unknown predicate flags 0x%x", q->flags);
-    if (q->kind == AURA_PRED_GROUP) {
-        const char *nm = q->column ? q->column : "group";
-        if (o->view != AURA_VIEW_TABLE || s->num_groups == 0)
-            return terr(AURA_ERR_ARGS, "where['%s']: a filter on the group (the side of a book) needs the table view "
-                                       "of a book", nm);
-        P->cmp = FV_NONE;
-        for (uint32_t k = 0; k < q->nvalues; k++) {
-            const AuraValue *v = &q->values[k];
-            if (v->kind == AURA_V_NULL) continue; /* every row has a group */
-            if (v->kind != AURA_V_INT && v->kind != AURA_V_UINT) return ptype(AURA_ERR_TYPE, nm, "a group number", v);
-            uint64_t g = v->kind == AURA_V_UINT ? v->u : (uint64_t)v->i;
-            if (v->kind == AURA_V_INT && v->i < 0) continue;
-            if (g < (uint64_t)s->num_groups) P->groups |= 1ull << g;
-        }
-        return AURA_OK;
-    }
-    if (q->kind != AURA_PRED_VALUE && q->kind != AURA_PRED_LEVEL)
-        return terr(AURA_ERR_ARGS, "where['%s']: unknown predicate kind %u", q->column ? q->column : "", q->kind);
-    int rc = find_column(f, q->column, &P->col);
+    int rc = find_column(f, o->view, q->column, &P->col);
     if (rc != AURA_OK) return rc;
-    const AuraColumn *c = &s->columns[P->col];
-    if (q->kind == AURA_PRED_LEVEL) {
-        if (o->view != AURA_VIEW_LEVELS || c->axis != 1 || q->group >= (uint32_t)s->num_groups)
-            return terr(AURA_ERR_ARGS, "where['%s']: a filter on one price level number needs a level column of a "
-                                       "book and the levels view", c->name);
-    } else if (o->view == AURA_VIEW_LEVELS && c->axis == 1) {
+    if (P->col < DERIVED_REF && o->view == AURA_VIEW_LEVELS && s->columns[P->col].axis == 1)
         return terr(AURA_ERR_ARGS, "where cannot filter level column '%s' when a book is read as messages and levels "
-                                   "(nested=True, or a scan)", c->name);
-    }
+                                   "(nested=True, or a scan)", s->columns[P->col].name);
     return pred_values(f, q, P);
 }
 
@@ -476,10 +442,10 @@ static int filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **
         FPred *P = &F->p[k];
         rc = pred_compile(f, o, &o->where[k], P);
         F->np = k + 1;
-        if (rc != AURA_OK || P->kind == AURA_PRED_GROUP) continue;
+        if (rc != AURA_OK) continue;
         uint32_t j = 0;
-        while (j < F->ncols && strcmp(F->names[j], f->schema.columns[P->col].name)) j++;
-        if (j == F->ncols) F->names[F->ncols++] = f->schema.columns[P->col].name;
+        while (j < F->ncols && strcmp(F->names[j], ref_name(f, P->col))) j++;
+        if (j == F->ncols) F->names[F->ncols++] = ref_name(f, P->col);
         P->out = j;
     }
     if (rc != AURA_OK) { filter_free(F); return rc; }
@@ -675,54 +641,6 @@ static int match_value(FPred *P, const AuraArrayOut *o, uint8_t *m, int64_t n) {
 #undef FILTER_LOOP
 }
 
-/* A level column's value as a double; 0 for a null */
-static int level_value(const AuraArrayOut *o, int64_t j, double *x) {
-    if (o->null_count && o->validity[j]) return 0;
-    switch (o->values_type) {
-    case AURA_T_FLOAT64: *x = ((const double *)o->values)[j]; return 1;
-    case AURA_T_FLOAT32: *x = ((const float *)o->values)[j]; return 1;
-    case AURA_T_FLOAT16: *x = half_to_double(((const uint16_t *)o->values)[j]); return 1;
-    case AURA_T_UINT64: *x = (double)((const uint64_t *)o->values)[j]; return 1;
-    default: break;
-    }
-    switch (o->value_bytes) {
-    case 1: *x = o->values_type == AURA_T_UINT8 ? (double)((const uint8_t *)o->values)[j] : (double)((const int8_t *)o->values)[j]; return 1;
-    case 2: *x = o->values_type == AURA_T_UINT16 ? (double)((const uint16_t *)o->values)[j] : (double)((const int16_t *)o->values)[j]; return 1;
-    case 4: *x = o->values_type == AURA_T_UINT32 ? (double)((const uint32_t *)o->values)[j] : (double)((const int32_t *)o->values)[j]; return 1;
-    case 8: *x = (double)((const int64_t *)o->values)[j]; return 1;
-    default: return 0;
-    }
-}
-
-/* m[msg] &= the value at price level number `level` of group `group` of the message is one of the values; a level
-   the message does not have is null, or NaN with AURA_PRED_ABSENT_NAN on a float column */
-static int match_level(FPred *P, const AuraResult *r, const AuraArrayOut *o, uint8_t *m, int64_t n) {
-    const int ng = r->ngroups;
-    const int64_t *cnt[AURA_MAX_GROUPS];
-    for (int g = 0; g < ng; g++) {
-        cnt[g] = r->counts[g];
-        if (!cnt[g] && n) return terr(AURA_ERR_ARGS, "where: a level filter without level counts");
-    }
-    const int absent_nan = P->absent_nan && is_float_type(o->type.type);
-    int64_t base = 0;
-    for (int64_t j = 0; j < n; j++) {
-        int64_t at = base, tot = 0, have = 0;
-        for (int g = 0; g < ng; g++) {
-            if ((uint32_t)g < P->group) at += cnt[g][j];
-            if ((uint32_t)g == P->group) have = cnt[g][j];
-            tot += cnt[g][j];
-        }
-        base += tot;
-        if (!m[j]) continue;
-        double x;
-        int present = (int64_t)P->level < have && at + (int64_t)P->level < o->length;
-        if (!present && absent_nan) x = NAN;
-        else if (!present || !level_value(o, at + (int64_t)P->level, &x)) { m[j] = P->want_null; continue; }
-        m[j] = x != x ? P->want_nan : (uint8_t)has_f64(P, x);
-    }
-    return AURA_OK;
-}
-
 /* The rows of a read of blocks [lo, hi) (the caller's window and view) that every predicate holds on: *mask (one
    byte per row, caller frees), *n rows, *kept of them kept */
 static int filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int64_t *n, int64_t *kept) {
@@ -737,15 +655,9 @@ static int filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int
     memset(m, 1, (size_t)rows);
     for (uint32_t k = 0; k < F->np && rc == AURA_OK; k++) {
         FPred *P = &F->p[k];
-        if (P->kind == AURA_PRED_GROUP) {
-            for (int64_t j = 0; j < rows; j++) m[j] &= (uint8_t)((P->groups >> r->groups[j]) & 1);
-        } else if (P->kind == AURA_PRED_LEVEL) {
-            rc = match_level(P, r, &r->cols[P->out], m, rows);
-        } else {
-            const AuraArrayOut *o = &r->cols[P->out];
-            if (o->length != rows) rc = terr(AURA_ERR_ARGS, "where['%s']: not one value per row", o->name);
-            else rc = match_value(P, o, m, rows);
-        }
+        const AuraArrayOut *o = &r->cols[P->out];
+        if (o->length != rows) rc = terr(AURA_ERR_ARGS, "where['%s']: not one value per row", o->name);
+        else rc = match_value(P, o, m, rows);
     }
     aura_result_free(r);
     if (rc != AURA_OK) { free(m); return rc; }

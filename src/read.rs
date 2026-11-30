@@ -223,6 +223,62 @@ impl File {
         Schema { raw }
     }
 
+    /// The roles of a book (docs/SPEC.md 7.9) with how each came to be: `("time", "'ts' found")`,
+    /// `("side", "'side' stated")`, ..., `("snapshot flag", "none found")`; empty for a file that is not a
+    /// book written from a table (`write_book`, a folded wide snapshot table).
+    pub fn book_roles(&self) -> Vec<(&'static str, String)> {
+        let schema = self.schema();
+        let raw = schema.raw();
+        let mut out = Vec::new();
+        if raw.num_derived == 0 {
+            return out;
+        }
+        let how = |role: u8| {
+            if role & ffi::AURA_ROLE_FOUND != 0 {
+                "found"
+            } else {
+                "stated"
+            }
+        };
+        // SAFETY: 0 < num_derived; the core's derived columns live as long as the file
+        let d0 = unsafe { &*ffi::aura_file_derived(self.ptr, 0) };
+        let ncol = schema.num_columns();
+        let col = |r: u8| (0..ncol).find(|&i| raw.columns[i].role & ffi::AURA_ROLE_MASK == r);
+        let named = |i: usize| format!("'{}' {}", schema.column_name(i), how(raw.columns[i].role));
+        out.push(match schema.time_column_index() {
+            Some(i) => ("time", named(i)),
+            None if raw.book_flags & ffi::AURA_BOOK_NO_TIME != 0 => ("time", "none stated".into()),
+            None => ("time", "none found".into()),
+        });
+        if d0.role & ffi::AURA_ROLE_MASK == ffi::AURA_ROLE_SIDE {
+            out.push((
+                "side",
+                format!("'{}' {}", crate::schema::fixed_name(&d0.name), how(d0.role)),
+            ));
+            for (r, k) in [
+                (ffi::AURA_ROLE_PRICE, "price"),
+                (ffi::AURA_ROLE_QTY, "quantity"),
+            ] {
+                if let Some(i) = col(r) {
+                    out.push((k, named(i)));
+                }
+            }
+            out.push(match col(ffi::AURA_ROLE_SNAPSHOT) {
+                Some(i) => ("snapshot flag", named(i)),
+                None if raw.book_flags & ffi::AURA_BOOK_NO_SNAPSHOT != 0 => {
+                    ("snapshot flag", "none stated".into())
+                }
+                None => ("snapshot flag", "none found".into()),
+            });
+        } else {
+            out.push((
+                "levels",
+                format!("{} level columns {}", raw.num_derived, how(d0.role)),
+            ));
+        }
+        out
+    }
+
     /// Number of blocks.
     pub fn num_blocks(&self) -> usize {
         unsafe { ffi::aura_file_num_blocks(self.ptr) as usize }
@@ -650,10 +706,6 @@ pub(crate) fn predicates(filters: &[(String, Vec<FilterValue>)]) -> Result<Predi
             column: n.as_ptr(),
             values: v.as_ptr(),
             nvalues: v.len() as u32,
-            kind: ffi::AURA_PRED_VALUE,
-            flags: 0,
-            group: 0,
-            level: 0,
         })
         .collect();
     Ok(Predicates {
