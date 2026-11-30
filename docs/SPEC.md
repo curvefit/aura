@@ -1582,8 +1582,7 @@ when the column holds no null. A text form (1.6) is formatted back to its text, 
 dictionary. `AURA_OUT_WIDE` (for bindings with only wide value types) gives every integer, date and time as `int64`
 and the float bit lanes as the equal doubles. Views: the table (a book: its level rows with the message columns
 repeated, and the group of each row), the levels (message and level columns apart, the level counts per group) and
-the depth view of 7.8. `keep` takes a selection the caller made from an earlier read with the same options; the
-blocks without a kept row are not decoded. `aura_scan_*` gives the same outputs one block at a time.
+the depth view of 7.8. `where` filters the rows (11.7). `aura_scan_*` gives the same outputs one block at a time.
 
 ### 11.6 Time windows
 
