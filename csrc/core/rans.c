@@ -12,6 +12,11 @@ static void il_lut_init(void) {
             g_il_lut[m][j] = (uint32_t)__builtin_popcount((unsigned)m & ((1u << j) - 1));
 }
 #endif
+/* The decoders' table entry is one 32-bit word: symbol << 2tl | (frequency - 1) << tl | (slot - cumulative), so a
+   stream of table log tl has 32 - 2 tl bits for the symbol: up to 256 symbols at tl = 12, CDE_SMAX (1024) at
+   tl <= 11 (docs/SPEC.md 6.6) */
+static inline int il32_smax(int tl) { return 32 - 2 * tl >= 10 ? CDE_SMAX : 1 << (32 - 2 * tl); }
+
 static void quantize_freqs(const uint32_t *cnt, int S, uint32_t *f, uint32_t total) {
     uint64_t N = 0;
     for (int s = 0; s < S; s++) N += cnt[s];
@@ -104,11 +109,11 @@ typedef struct {
 /* 32-way Interleaved rANS Encoder (used by both CODER_SHUF32 and CODER_IL32) */
 static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
                          const uint8_t *ext, int nctx_in, int fixed_tl) {
-    if (S < 1 || S > 256) return -1;
+    if (S < 1 || S > CDE_SMAX || (fixed_tl && S > il32_smax(fixed_tl))) return -1;
     int nct = (ext && nctx_in > 1) ? nctx_in : 1;
     int64_t n2 = (n + IL_W - 1) / IL_W * IL_W;
     size_t ns = (size_t)nct * (size_t)S;
-    uint32_t cnt_stk[2048], F_row[256];
+    uint32_t cnt_stk[2048], F_row[CDE_SMAX];
     RansEncSym et_stk[2048];
     uint32_t *cnt = (ns <= 2048) ? cnt_stk : (uint32_t *)calloc(ns, sizeof(uint32_t));
     RansEncSym *et = (ns <= 2048) ? et_stk : (RansEncSym *)malloc(ns * sizeof(RansEncSym));
@@ -135,10 +140,11 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
         if (nct > 4) tl_cap = 10;
         else if (nct > 1 && S > 4) tl_cap = 11;
         else if (S > 16) tl_cap = 11;
+        while (S > il32_smax(tl_cap)) tl_cap--;
     }
     int tl = fixed_tl ? fixed_tl : tl_cap;
     if (!fixed_tl) {
-        uint32_t qt[256];
+        uint32_t qt[CDE_SMAX];
         double best = -1.0;
         for (int L2 = tl_cap; L2 >= IL_LMIN; L2--) {
             double bt = 0.0;
@@ -360,13 +366,13 @@ static int dec_rans_neon_small(int tl, const uint32_t *F, const uint32_t *C, int
     return 0;
 }
 
-/* Any alphabet: T[(c << tl) | slot] = symbol << 24 | (frequency - 1) << tl | (slot - cumulative), as built by
+/* Any alphabet: T[(c << tl) | slot] = symbol << 2tl | (frequency - 1) << tl | (slot - cumulative), as built by
    dec_rans_shuf32_body; NEON has no gather, so the four lookups of a vector are scalar loads. */
 static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
     pthread_once(&g_neon_rn_once, neon_rn_init);
     const uint32x4_t mk = vdupq_n_u32((1u << tl) - 1), one = vdupq_n_u32(1);
-    const int32x4_t shr = vdupq_n_s32(-tl), shl = vdupq_n_s32(tl);
+    const int32x4_t shr = vdupq_n_s32(-tl), shl = vdupq_n_s32(tl), shs = vdupq_n_s32(-2 * tl);
     uint32x4_t V[8];
     for (int q = 0; q < 8; q++) V[q] = vld1q_u32(X + 4 * q);
     for (int64_t s = 0; s < n2; s += IL_W) {
@@ -383,7 +389,7 @@ static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, in
                 e = vsetq_lane_u32(T[vgetq_lane_u32(iv, 3)], e, 3);
                 uint32x4_t fq = vaddq_u32(vandq_u32(vshlq_u32(e, shr), mk), one);
                 x = vmlaq_u32(vandq_u32(e, mk), fq, vshlq_u32(x, shr));
-                vst1_u16(sym + row + 4 * h, vmovn_u32(vshrq_n_u32(e, 24)));
+                vst1_u16(sym + row + 4 * h, vmovn_u32(vshlq_u32(e, shs)));
                 if (neon_renorm4(&x, &p[v], pend[v]) < 0) return -1;
                 V[2 * v + h] = x;
             }
@@ -764,7 +770,7 @@ static AURA_TGT_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const 
     const __m512i mk32 = _mm512_set1_epi32((int)mask);
     const __m512i one  = _mm512_set1_epi32(1);
     const __m512i lo16 = _mm512_set1_epi32(0xffff);
-    const __m128i sh   = _mm_cvtsi32_si128(tl);
+    const __m128i sh   = _mm_cvtsi32_si128(tl), shs = _mm_cvtsi32_si128(2 * tl);
     const __m512i perm_deint = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
     __m512i Z0 = _mm512_loadu_si512((const void *)(X + 0));
     __m512i Z1 = _mm512_loadu_si512((const void *)(X + 16));
@@ -785,7 +791,7 @@ static AURA_TGT_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const 
         Z0 = _mm512_add_epi32(_mm512_mullo_epi32(fq0, _mm512_srl_epi32(Z0, sh)), _mm512_and_si512(e0, mk32));
         Z1 = _mm512_add_epi32(_mm512_mullo_epi32(fq1, _mm512_srl_epi32(Z1, sh)), _mm512_and_si512(e1, mk32));
         __m512i sy16 = _mm512_permutexvar_epi64(perm_deint,
-            _mm512_packus_epi32(_mm512_srli_epi32(e0, 24), _mm512_srli_epi32(e1, 24)));
+            _mm512_packus_epi32(_mm512_srl_epi32(e0, shs), _mm512_srl_epi32(e1, shs)));
         _mm512_storeu_si512((void *)(sym + s), sy16);
 
         for (int z = 0; z < 2; z++) {
@@ -1071,7 +1077,7 @@ static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const u
     return 0;
 }
 
-/* AVX2 32-way rANS decoder over a full table T (symbol << 24 | (freq - 1) << tl | offset): 0, or -1 on a
+/* AVX2 32-way rANS decoder over a full table T (symbol << 2tl | (freq - 1) << tl | offset): 0, or -1 on a
    corrupt stream */
 static AURA_TGT_AVX2 int dec_rans_lut_avx2(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
                                            const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
@@ -1079,7 +1085,7 @@ static AURA_TGT_AVX2 int dec_rans_lut_avx2(int tl, const uint32_t *T, const uint
     __m256i V[4];
     for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
     const __m256i mk_ = _mm256_set1_epi32((int)mask), one = _mm256_set1_epi32(1), lo16 = _mm256_set1_epi32(0xffff);
-    const __m128i sh = _mm_cvtsi32_si128(tl);
+    const __m128i sh = _mm_cvtsi32_si128(tl), shs = _mm_cvtsi32_si128(2 * tl);
     for (int64_t s = 0; s < n2; s += IL_W) {
         for (int v = 0; v < 4; v++) {
             int64_t row = s + 8 * v;
@@ -1091,7 +1097,7 @@ static AURA_TGT_AVX2 int dec_rans_lut_avx2(int tl, const uint32_t *T, const uint
             __m256i e = _mm256_i32gather_epi32((const int *)T, idx_v, 4);
             __m256i fq = _mm256_add_epi32(_mm256_and_si256(_mm256_srl_epi32(e, sh), mk_), one);
             V[v] = _mm256_add_epi32(_mm256_mullo_epi32(fq, _mm256_srl_epi32(V[v], sh)), _mm256_and_si256(e, mk_));
-            __m256i sy = _mm256_srli_epi32(e, 24);
+            __m256i sy = _mm256_srl_epi32(e, shs);
             _mm_storeu_si128((__m128i *)(sym + row), _mm_packus_epi32(_mm256_castsi256_si128(sy), _mm256_extracti128_si256(sy, 1)));
             __m256i lt = _mm256_cmpeq_epi32(_mm256_min_epu32(V[v], lo16), V[v]);
             int m = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
@@ -1130,7 +1136,7 @@ static int dec_rans_lut_scalar(int tl, const uint32_t *T, const uint8_t *ctx, in
                 uint32_t c = ctx ? ctx[row] : 0;
                 uint32_t e = T[(c << tl) | (x & mask)];
                 x = (((e >> tl) & mask) + 1) * (x >> tl) + (e & mask);
-                sym[row] = (uint16_t)(e >> 24);
+                sym[row] = (uint16_t)(e >> (2 * tl));
                 if (x < (1u << 16)) {
                     if (pend[v] - q < 2) return -1;
                     x = (x << 16) | (uint32_t)q[0] | ((uint32_t)q[1] << 8);
@@ -1177,7 +1183,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
             if (!fs) continue;
             any_sym = 1;
             uint32_t cs = C[c * S + s];
-            uint32_t base = ((uint32_t)s << 24) | ((fs - 1) << tl);
+            uint32_t base = ((uint32_t)s << (2 * tl)) | ((fs - 1) << tl);
             for (uint32_t k = 0; k < fs; k++) Tc[cs + k] = base | k;
         }
         if (!any_sym) memset(Tc, 0, sizeof(uint32_t) << tl);
@@ -1217,7 +1223,7 @@ static AURA_TGT_AVX2 int64_t ctx_bad_avx2(const uint8_t *ext, int64_t n, int nct
 
 static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nctx_in) {
     int tl = br_u8(r);
-    if (r->err || tl < IL_LMIN || tl > IL_LMAX || S < 1 || S > 256) return -1;
+    if (r->err || tl < IL_LMIN || tl > IL_LMAX || S < 1 || S > il32_smax(tl)) return -1;
     int nct = (ext && nctx_in > 1) ? nctx_in : 1;
     if (nct > 64) return -1;
     uint32_t F_stk[2048], C_stk[2048];

@@ -88,6 +88,25 @@ static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
    checks already failed). */
 enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
 
+/* Symbols of an alphabet wider than 256 (docs/SPEC.md 6.4): either coder may hold them. Both are written and
+   the smaller is kept (CODER_IL32 on a tie: it decodes about five times faster and takes the lane's contexts).
+   The coder byte and the stream go to lw; -1 when neither could be written (lw->err set when out of memory). */
+static int enc_syms_wide(BufW *lw, const uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nct) {
+    BufW a = {0}, b = {0};
+    int ra = enc_rans_il32(&a, sym, n, S, ext, nct, 0);
+    int rb = enc_rans_static(&b, sym, n, S);
+    int rc = 0;
+    if (ra == 0 && (rb < 0 || a.len <= b.len)) { bw_u8(lw, CODER_IL32); bw_bytes(lw, a.data, a.len); }
+    else if (rb == 0) { bw_u8(lw, CODER_STATIC); bw_bytes(lw, b.data, b.len); }
+    else {
+        if (a.err || b.err) lw->err = a.err ? a.err : b.err;
+        rc = -1;
+    }
+    free(a.data);
+    free(b.data);
+    return rc;
+}
+
 /* Verbatim 64-bit fallback lane (L_RAW64, docs/SPEC.md 6.10) */
 static int enc_lane_raw64(BufW *out_w, const int64_t *vals, const uint8_t *spec, int n_spec, int64_t n) {
     int hs = 0;
@@ -705,7 +724,13 @@ replan:
             int S_cold = S_tot - H_hot;
             if (S_cold == 1) {
                 bw_u8(&lw, 3); /* single cold symbol = 0 */
-            } else if (ncold >= 64 && S_cold <= 256) {
+            } else if (ncold >= 64 && S_cold > 256) {
+                if (enc_syms_wide(&lw, csym, ncold, S_cold, NULL, 1) < 0) {
+                    free(hsym); free(csym); free(raw_w.data);
+                    if (lw.err) { out_w->err = lw.err; goto out; }
+                    goto fallback_raw64;
+                }
+            } else if (ncold >= 64) {
                 bw_u8(&lw, CODER_IL32);
                 if (enc_rans_il32(&lw, csym, ncold, S_cold, NULL, 1, 0) < 0) {
                     free(hsym); free(csym); free(raw_w.data);
@@ -724,7 +749,13 @@ replan:
         free(hsym); free(csym);
     } else if (S_tot == 1) {
         bw_u8(&lw, 3); /* single symbol = 0 */
-    } else if (n >= 64 && S_tot <= 256 && nc_eff <= 64) {
+    } else if (n >= 64 && S_tot > 256 && nc_eff <= 64) {
+        if (enc_syms_wide(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff) < 0) {
+            free(raw_w.data);
+            if (lw.err) { out_w->err = lw.err; goto out; }
+            goto fallback_raw64;
+        }
+    } else if (n >= 64 && nc_eff <= 64) {
         bw_u8(&lw, CODER_IL32);
         if (enc_rans_il32(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, 0) < 0) {
             free(raw_w.data);
