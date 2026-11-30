@@ -226,6 +226,13 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
     if t == T.T_NULL:  # an all-null batch column: the core fills it in the file column's type
         return a
     v = col.values
+    if t in (T.T_STRING, T.T_BINARY) and isinstance(v, T.Text):  # an Arrow array's own offsets and bytes
+        keep += [v.offs, v.data]
+        a.offsets = v.offs.ctypes.data
+        a.values = v.data.ctypes.data if v.data.size else None
+        if v.offs.dtype == np.int64:
+            a.flags |= 0x04  # AURA_IN_OFFSETS64
+        return a
     if t in (T.T_STRING, T.T_BINARY):
         ids, offs, data = v
         ids = np.ascontiguousarray(ids, dtype=np.int32)

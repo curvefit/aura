@@ -136,6 +136,19 @@ static inline int in_dec(const void *values, int64_t j, uint32_t w, int64_t *lo,
     return 1;
 }
 
+/* Every byte of s[0 .. n) is below 0x80 */
+static int ascii_only(const uint8_t *s, int64_t n) {
+    uint64_t acc = 0;
+    int64_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+        uint64_t v;
+        memcpy(&v, s + k, 8);
+        acc |= v;
+    }
+    for (; k < n; k++) acc |= s[k];
+    return !(acc & 0x8080808080808080ull);
+}
+
 /* RFC 3629 UTF-8 (no surrogates, no overlong forms, at most U+10FFFF); the index of the first bad byte or -1 */
 static int64_t utf8_bad(const uint8_t *s, int64_t n) {
     int64_t i = 0;
@@ -295,6 +308,10 @@ static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *t
         if (!emap) return AURA_ERR_NOMEM;
         for (int64_t k = 0; k <= a->dict_len; k++) emap[k] = -1;
     }
+    /* text given by offsets: a row that repeats the row before it (a constant column, the side of a book's level
+       rows, a symbol in runs) takes its id after one compare, without the hash */
+    const uint8_t *pp = NULL;
+    int64_t plen = -1, pid = 0;
     for (int64_t r = 0; r < n; r++) {
         if (in_null(a, j0 + r)) { s->ids[have + r] = 0; continue; }
         int32_t k = 0;
@@ -305,9 +322,11 @@ static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *t
         const uint8_t *p = NULL;
         int64_t len = 0;
         in_text(a, ty, j0 + r, &p, &len);
+        if (len == plen && text_same(p, pp, len)) { s->ids[have + r] = (int32_t)pid; continue; }
         int64_t id = tstage_text_id(s, p, len);
         if (id < 0) { free(emap); return AURA_ERR_NOMEM; }
         if (emap) emap[k] = id;
+        else { pp = p; plen = len; pid = id; }
         s->ids[have + r] = (int32_t)id;
     }
     free(emap);
@@ -637,16 +656,24 @@ static int typed_check_batch(const TypedIn *t, const AuraArrayIn *cols, int64_t 
                     int64_t o = in_off(a->offsets, wide, j + 1);
                     if (o < prev) return terr(AURA_ERR_ARGS, "column '%s': offsets decrease at row %lld", nm,
                                               (long long)(j - j0));
-                    if (ty->type == AURA_T_STRING && o > prev && !in_null(a, j)) {
-                        if (!a->values) return terr(AURA_ERR_ARGS, "column '%s': text offsets without bytes", nm);
-                        int64_t bad = utf8_bad((const uint8_t *)a->values + prev, o - prev);
-                        if (bad >= 0)
-                            return terr(AURA_ERR_TYPE, "column '%s': row %lld is not valid UTF-8 (byte %lld); store bytes "
-                                        "as a binary column", nm, (long long)(j - j0), (long long)bad);
-                    }
                     prev = o;
                 }
                 if (prev > first && !a->values) return terr(AURA_ERR_ARGS, "column '%s': text offsets without bytes", nm);
+                /* UTF-8: bytes that are all ASCII are valid in every row, wherever the rows are cut (one pass of
+                   8 bytes at a time instead of a walk per row); else row by row */
+                if (ty->type == AURA_T_STRING && prev > first && !ascii_only((const uint8_t *)a->values + first, prev - first)) {
+                    prev = first;
+                    for (int64_t j = j0; j < j1; j++) {
+                        int64_t o = in_off(a->offsets, wide, j + 1);
+                        if (o > prev && !in_null(a, j)) {
+                            int64_t bad = utf8_bad((const uint8_t *)a->values + prev, o - prev);
+                            if (bad >= 0)
+                                return terr(AURA_ERR_TYPE, "column '%s': row %lld is not valid UTF-8 (byte %lld); store bytes "
+                                            "as a binary column", nm, (long long)(j - j0), (long long)bad);
+                        }
+                        prev = o;
+                    }
+                }
             }
             continue;
         }

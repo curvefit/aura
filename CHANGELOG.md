@@ -134,6 +134,11 @@ Reported by @lainlarp in #13 to #28.
 - `AuraReadOptions.allocator` (`AuraAllocator`): the buffers of a result can come from the caller's allocator.
   The Python binding passes pyarrow's memory pool, so a read reuses the memory of results that were dropped
   instead of faulting in fresh pages (more than half of a full read of a wide table).
+- Text columns given as Arrow string or binary arrays go to the core as they are (offsets and bytes) instead of
+  being dictionary-encoded by the Python binding first. The core gives a row that repeats the row before it its
+  id after one compare, and accepts bytes that are all ASCII as UTF-8 without a walk per row. A text column
+  costs 40 to 70 instructions a row more than the same column given as a dictionary (it was 170 to 320), and a
+  row that is not UTF-8 is reported by its row number. Files are unchanged.
 - A read of level columns alone from an update book no longer builds the message of every row; a time window
   decodes only the blocks that can hold its rows (times out of order made it decode the span between the first
   and the last such block); the level columns of a folded wide table are filled together, tile by tile, by the
