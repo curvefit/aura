@@ -559,7 +559,9 @@ impl Drop for Writer {
 /// Time column choice of [`WriteOptions`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TimeColumn {
-    /// The writer picks the first parent integer column named like a time (the default).
+    /// The writer picks the time column (the default): the first timestamp column in the caller's order, else the
+    /// first integer or date column whose name holds a time word (`ts`, `time`, `timestamp`, `datetime`, `date`,
+    /// or a word ending in `time` or `timestamp`). `aura info` names the column a file has.
     #[default]
     Auto,
     /// This column is the time column.

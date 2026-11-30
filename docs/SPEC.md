@@ -813,16 +813,42 @@ The reference planner (`plan_column_unified`) gives every column the same candid
 whatever the column is called: its own history (`RAW`, `STEP`, `GRID`; `FLIP` for booleans), every earlier
 column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNED_STEP` against a column
 holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
-with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, and `KEY_STATE` for the two
-best keys), `FLOAT_EXPR` for raw float targets with every expression over every earlier number column
-or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (the product `a * b` also
-when it lands within 1/16 of the value on 4 of the 8, so the coder prices a wide residual; 64 at most),
-`CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
-earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
-order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
-and the six best others whose estimate is within 15% of the best, and a candidate replaces the current
-choice only when it is at least 1% smaller, simpler predictors first. Contexts are then searched the same way: every mode against every earlier
-column, ranked by the estimate per context class, the six best priced by the coder. A further level
+with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, `KEY_STATE`), `FLOAT_EXPR` for raw
+float targets with an expression over an earlier number column or ordered pair that comes within 64 ULP on at
+least 4 of 8 rows spread over the sample (the product `a * b` also when it lands within 1/16 of the value on 4
+of the 8, so the coder prices a wide residual; 64 at most), `CLAMP_HI` and `CLAMP_LO` over pairs of the six
+references whose `DIFF` screens best, and `PRODUCT` over pairs of earlier decimal columns whose product lands
+within 1/16 of the value on 3 of the first 64 rows in 4.
+
+The search is bounded in the number of columns. Every column has a sketch, made once: its values on 64 rows
+spread over the sample and on the row before each. Every candidate that reads another column is first priced on
+the sketches (its residual on those rows, by the lane coder's escape classes with repeated values as symbols),
+and a column estimates on the whole sample only the 16 that are cheapest there, and of those only the ones that,
+with their decode charge, are cheaper there than the column on its own. Products are tried only with the six
+columns whose ratio to the value varies least over 8 sketch rows, and only for a value that varies by more than
+1/16 there (a log test on those rows comes first); an expression of two columns finds its second column in an
+index of the columns' values on 5 of the 8 expression rows (the expression solved for it, the 8 nearest per row:
+a pair within 64 ULP on 4 of the 8 rows matches on one of any 5). Contexts are ranked on the sketch rows by how
+much the context code tells about the bit length of the residual, and the 24 best are estimated. The work for a
+table of N columns is then N times a constant per column, plus a constant number of values per pair of columns.
+An order-0 estimate (`score_residuals`) ranks the estimated candidates; the real lane coder prices the
+own-history ones and the six best others whose estimate is within 15% of the best, and a candidate replaces the
+current choice only when it is at least 1% smaller with its decode work, simpler predictors first. Contexts are
+then estimated the same way per context class, the six best priced by the coder.
+
+Decode work is weighed against size at one exchange rate, the planner's one knob between the two: 0.02 bits per
+row for one instruction per row of decode work (0.005 in the small profile, which values size four times more).
+A candidate's work is the sum of three entries of a measured table (`aura_plan_decode_ins`, instructions per row on
+x86-64 in the AVX2 pass; `python/tests/test_decode_cost.py` measures them again): its predictor form (DIFF -1.2,
+DIFF_PREV -1.3, DELTA_DIFF 1.5, CLAMP -0.5, FLOAT_EXPR 2.1, SIGNED_STEP 13.0, PRODUCT 13.9, KEY_STEP 16.6,
+KEY_STATE 28.3, FOLLOW changes 0.6, gaps 2.5, flags 9.4; the own history 0), its context mode (ZERO2 2.9, SIGN3 3.8,
+DT_FLIP4 6.6, DT6 12.2, PRICE_PATH5 20.9; DEPTH8 25, not measured) and every column a read of it alone decodes
+(25.3 for a number column, 10.1 for a dictionary-id or boolean one). The lane coder's choice of rANS coder for a lane
+of more than 256 symbols (6.4) is made at the same rate. The residual lane's own decode cost is not
+charged: it goes with its size. At 0.02 a number reference costs half a bit per row, the charge made by hand
+before. One form keeps its old charge because the rate disagrees with it: FOLLOW's gap form is charged no
+reference (its column read alone decodes it, 27 instructions per row more than the changes form, for the 0.2 to
+0.4 bits per row it saves on the trade files' side columns: kept only at rates up to 0.0066). A further level
 column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
 quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
 at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
@@ -835,9 +861,9 @@ and the rule on a reference (forms 2 and 3) found from values alone (`follow_par
 its axis with more than two values is screened on 64 rows spread over the sample (the rule is checked against
 the row before, so each row can be checked alone) and kept when the rule fails on fewer of them than the
 column changes on; the 6 with the fewest failures are counted on the whole sample and the one with the fewest
-exceptions is the reference. Form 2 is charged no dependency on the reference (a whole read already decodes it,
-and the column then decodes no lane item per row where the rule holds): it is chosen when its lane is smaller on
-the sample than the changes form, and the writer's per-block rule guards every block. Form 3 is charged as usual.
+exceptions is the reference. Form 2 is charged its form's work but not the reference (see the decode work above):
+it is chosen when its lane is smaller on the sample than the changes form, and the writer's per-block rule guards
+every block. Form 3 is charged as usual.
 
 A relation can be used in one direction only (a column refers to earlier columns), so before the columns are
 planned the reference planner sets the stored order of related pairs (`plan_relation_order`), when the writer
@@ -853,7 +879,8 @@ column moves at most once and never behind a column that moves. A number column 
 columns `(a, b)` whose product lands within 1/16 of `x` on 6 of 8 spread rows (`PRODUCT` at the writer's scale
 shift for a decimal `x`, `FLOAT_EXPR a * b` for a raw float `x`), `a` or `b` stored after `x`: the 6 nearest pairs
 are priced and `x` moves behind the later of the two when the product is cheaper than `x` on its own by at least
-1% (tables of at most 64 number columns; the screen is cubic in their number). The file keeps every column's caller position (3.3), so the order is invisible to
+1% (the pairs found as the column planner's screens find them: a factor among the six whose ratio to `x` varies
+least, after a log test on the 8 rows; an `x` that varies by less than 1/16 there is not tried). The file keeps every column's caller position (3.3), so the order is invisible to
 a reader of the table. Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
@@ -993,8 +1020,9 @@ The reference writer uses `CODER_SHUF32` when `n >= 64`, `S_tot > 16`, the lane 
 and at most a quarter of the items fall outside the `H` hottest symbols (`H = 15` with one context, 3 with
 2..4 contexts). Its hot stream always uses table log 11 (`SHUF_TL`). It uses `CODER_IL32` when
 `n >= 64`, `S_tot <= 256` and the lane has at most 64 contexts; when `n >= 64`, `S_tot > 256` and the lane has
-at most 64 contexts it writes both `CODER_IL32` (table log at most 11) and `CODER_STATIC` and keeps the smaller
-(`CODER_IL32` on a tie); otherwise `CODER_STATIC`. A cold stream of at least 64 symbols is chosen the same way
+at most 64 contexts it writes both `CODER_IL32` (table log at most 11) and `CODER_STATIC` and keeps
+`CODER_STATIC` only when it is smaller by more than its extra decode work is worth at the writer's rate (5.4: 25.6
+instructions per item more than `CODER_IL32`, measured), else `CODER_IL32`; in the other cases `CODER_STATIC`. A cold stream of at least 64 symbols is chosen the same way
 (without contexts). These choices are not part of the format.
 
 ### 6.5 `L_BYTES16`

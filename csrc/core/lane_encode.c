@@ -91,12 +91,19 @@ enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
 /* Symbols of an alphabet wider than 256 (docs/SPEC.md 6.4): either coder may hold them. Both are written and
    the smaller is kept (CODER_IL32 on a tie: it decodes about five times faster and takes the lane's contexts).
    The coder byte and the stream go to lw; -1 when neither could be written (lw->err set when out of memory). */
-static int enc_syms_wide(BufW *lw, const uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nct) {
+/* The single-stream coder decodes 25.6 more instructions per item than the 32-way coder (measured on x86-64, AVX2
+   pass: t08's three lanes of more than 256 symbols, 171,509 items, whole read 292.2 -> 255.2 instructions per row
+   when they are coded 32 ways, for 732 bytes more). It is chosen only where it saves more than that work is worth at
+   the writer's rate (work_rate, internal.h). */
+#define CODER_STATIC_EXTRA_INS 25.6
+
+static int enc_syms_wide(BufW *lw, const uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nct, int profile) {
     BufW a = {0}, b = {0};
     int ra = enc_rans_il32(&a, sym, n, S, ext, nct, 0);
     int rb = enc_rans_static(&b, sym, n, S);
     int rc = 0;
-    if (ra == 0 && (rb < 0 || a.len <= b.len)) { bw_u8(lw, CODER_IL32); bw_bytes(lw, a.data, a.len); }
+    double work_bytes = work_rate(profile) * CODER_STATIC_EXTRA_INS * (double)n / 8.0;
+    if (ra == 0 && (rb < 0 || (double)a.len <= (double)b.len + work_bytes)) { bw_u8(lw, CODER_IL32); bw_bytes(lw, a.data, a.len); }
     else if (rb == 0) { bw_u8(lw, CODER_STATIC); bw_bytes(lw, b.data, b.len); }
     else {
         if (a.err || b.err) lw->err = a.err ? a.err : b.err;
@@ -725,7 +732,7 @@ replan:
             if (S_cold == 1) {
                 bw_u8(&lw, 3); /* single cold symbol = 0 */
             } else if (ncold >= 64 && S_cold > 256) {
-                if (enc_syms_wide(&lw, csym, ncold, S_cold, NULL, 1) < 0) {
+                if (enc_syms_wide(&lw, csym, ncold, S_cold, NULL, 1, profile) < 0) {
                     free(hsym); free(csym); free(raw_w.data);
                     if (lw.err) { out_w->err = lw.err; goto out; }
                     goto fallback_raw64;
@@ -750,7 +757,7 @@ replan:
     } else if (S_tot == 1) {
         bw_u8(&lw, 3); /* single symbol = 0 */
     } else if (n >= 64 && S_tot > 256 && nc_eff <= 64) {
-        if (enc_syms_wide(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff) < 0) {
+        if (enc_syms_wide(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, profile) < 0) {
             free(raw_w.data);
             if (lw.err) { out_w->err = lw.err; goto out; }
             goto fallback_raw64;
