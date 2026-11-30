@@ -1,7 +1,7 @@
 //! Replay arrays through the crate (`File::replay`) and the one-by-one `Step`: every row's best bid and ask
 //! (number and size) against a plain scan of the book, and every message's book against the depth view.
 
-use aura::{Batch, Column, File, Indexes, Schema, Sizes, Step, Writer};
+use aura::{Batch, Column, File, Indexes, Schema, Sizes, Step, StepV, Value, Writer};
 
 /// A book of `n` messages with snapshot messages, empties of the best and repeated levels (a small LCG)
 fn book(n: usize, seed: u64) -> File {
@@ -155,4 +155,164 @@ fn a_block_of_the_other_width_is_refused() {
     let b = r.block(0).unwrap();
     assert!(aura::Step64::start(&b, Vec::new()).is_none());
     assert!(r.block(r.num_blocks()).is_none());
+}
+
+/// A book of `n` messages with three values per level (quantity, an order count that is 0 at times while the
+/// level rests, a second quantity past 32 bits in the first half), snapshots and removals
+fn value_book(n: usize, seed: u64) -> (File, Vec<[i64; 3]>) {
+    let mut x = seed;
+    let mut rnd = |m: u64| {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (x >> 33) % m
+    };
+    let (mut ts, mut snap, mut nb, mut na) = (vec![], vec![], vec![], vec![]);
+    let (mut px, mut qty, mut orders, mut qty2, mut rows) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    for m in 0..n {
+        ts.push(m as i64);
+        let s = m % 40 == 0;
+        snap.push(s);
+        let mut lv: Vec<i64> = (0..1 + rnd(3)).map(|_| 999 - rnd(7) as i64).collect();
+        lv.sort_unstable_by(|a, b| b.cmp(a));
+        lv.dedup();
+        let mut la: Vec<i64> = (0..1 + rnd(3)).map(|_| 1001 + rnd(7) as i64).collect();
+        la.sort_unstable();
+        la.dedup();
+        nb.push(lv.len() as i64);
+        na.push(la.len() as i64);
+        for p in lv.into_iter().chain(la) {
+            let q = if s { 1 + rnd(9) as i64 } else { rnd(4) as i64 };
+            let v = [
+                q,
+                rnd(3) as i64,
+                if m < n / 2 {
+                    (1 << 40) + rnd(100) as i64
+                } else {
+                    rnd(100) as i64
+                },
+            ];
+            px.push(p);
+            qty.push(v[0]);
+            orders.push(v[1]);
+            qty2.push(v[2]);
+            rows.push(v);
+        }
+    }
+    let fixed = |values, scale| Column::Fixed64 { values, scale };
+    let b = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(ts)),
+            ("is_snapshot", Column::Bool(snap)),
+        ],
+        vec![("bids", -1, nb), ("asks", 1, na)],
+        vec![
+            ("price", fixed(px, 2)),
+            ("qty", fixed(qty, 0)),
+            ("orders", Column::Int64(orders)),
+            ("qty2", Column::Int64(qty2)),
+        ],
+    )
+    .unwrap();
+    let schema = Schema::book_with_values(2, 0, &["orders", "qty2"])
+        .unwrap()
+        .with_block_size(500);
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&b).unwrap();
+    (
+        File::from_bytes(w.finish_into_vec().unwrap()).unwrap(),
+        rows,
+    )
+}
+
+#[test]
+fn values_step_matches_a_plain_scan_of_one_book_per_value() {
+    for seed in 1..5u64 {
+        let (f, want_rows) = value_book(2500, seed);
+        let r = f.replay(1).unwrap();
+        assert_eq!(r.value_names(), ["qty", "orders", "qty2"]);
+        assert!(r.not_carried().is_empty());
+        let (mut src_mem, mut row_all, mut wide, mut narrow, mut clears) =
+            (Vec::new(), 0usize, 0, 0, 0);
+        assert!(r.num_blocks() > 2, "seed {seed}");
+        for b in r.blocks() {
+            assert_eq!(b.values, 3);
+            let v: Vec<Value> = (0..3).map(|j| b.value[j].unwrap()).collect();
+            assert!(b.value[3].is_none());
+            match v[2].piece {
+                Sizes::I64(_) => wide += 1,
+                Sizes::U32(_) => narrow += 1,
+            }
+            let ix: Vec<usize> = match b.index {
+                Indexes::U16(i) => i.iter().map(|&k| k as usize).collect(),
+                Indexes::U32(i) => i.iter().map(|&k| k as usize).collect(),
+            };
+            /* the plain scan: one book per value, from each value's starting book */
+            let mut plain: Vec<[i64; 3]> = (0..b.levels)
+                .map(|k| std::array::from_fn(|j| v[j].at(k as i32 - b.levels as i32 - 1)))
+                .collect();
+            let mut s = StepV::start(&b, std::mem::take(&mut src_mem)).unwrap();
+            let (mut row, mut ci) = (0usize, 0usize);
+            for (g, &gr) in b.group_rows.iter().enumerate() {
+                for _ in 0..gr {
+                    let now: [i64; 3] = std::array::from_fn(|j| v[j].at(row as i32));
+                    assert_eq!(
+                        now, want_rows[row_all],
+                        "seed {seed} row {row_all}: the rows' values"
+                    );
+                    s.step(ix[row], now[0] > 0, row);
+                    plain[ix[row]] = now;
+                    let pb = (0..b.bid_levels).find(|&k| plain[k][0] > 0);
+                    let pa = (b.bid_levels..b.levels).find(|&k| plain[k][0] > 0);
+                    assert_eq!(
+                        (s.bid, s.ask),
+                        (pb.unwrap_or(b.levels), pa.unwrap_or(b.levels)),
+                        "seed {seed} row {row_all}"
+                    );
+                    for j in 0..3 {
+                        assert_eq!(
+                            v[j].at(s.bid_src),
+                            pb.map_or(0, |k| plain[k][j]),
+                            "seed {seed} row {row_all} value {j}"
+                        );
+                        assert_eq!(
+                            v[j].at(s.ask_src),
+                            pa.map_or(0, |k| plain[k][j]),
+                            "seed {seed} row {row_all} value {j}"
+                        );
+                    }
+                    row += 1;
+                    row_all += 1;
+                }
+                let c0 = ci;
+                while ci < b.clear_group.len() && b.clear_group[ci] as usize == g {
+                    plain[b.clear_index[ci] as usize] = [0; 3];
+                    ci += 1;
+                }
+                if ci > c0 {
+                    s.clear(&b.clear_index[c0..ci]);
+                    clears += ci - c0;
+                }
+            }
+            src_mem = s.src;
+        }
+        assert_eq!(row_all, f.child_rows());
+        assert!(
+            wide > 0 && narrow > 0 && clears > 0,
+            "seed {seed}: {wide} wide, {narrow} narrow blocks, {clears} clears"
+        );
+
+        /* the first value alone: one value, the same index and size arrays, no sources */
+        let r1 = f.replay_first_value(1).unwrap();
+        assert_eq!(r1.value_names(), ["qty"]);
+        for (a, b) in r1.blocks().zip(r.blocks()) {
+            assert_eq!(a.values, 1);
+            assert!(a.value[0].is_none() && StepV::start(&a, Vec::new()).is_none());
+            assert_eq!(
+                format!("{:?}{:?}{:?}", a.index, a.size, a.start),
+                format!("{:?}{:?}{:?}", b.index, b.size, b.start)
+            );
+        }
+    }
 }

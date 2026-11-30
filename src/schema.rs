@@ -504,7 +504,14 @@ impl Schema {
     /// `asks` (ascending) with child columns `price`, `qty`. Read it back with
     /// [`ReadBuilder::depth`](crate::ReadBuilder::depth).
     pub fn book(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
-        let mut s = Self::new([
+        Self::book_with_values(price_decimals, qty_decimals, &[])
+    }
+
+    /// The same layout with further integer value columns per level after `qty` (an order count, a second
+    /// quantity, ...; at most 7), each stored per level like the quantity. The replay arrays
+    /// ([`File::replay`](crate::File::replay)) carry every column stored this way as a value of the level.
+    pub fn book_with_values(price_decimals: u8, qty_decimals: u8, values: &[&str]) -> Result<Self> {
+        let mut cols = vec![
             Col::timestamp("ts"),
             Col {
                 pred_op: ffi::AURA_OP_FLIP,
@@ -522,8 +529,19 @@ impl Schema {
                 ctx_mode: ffi::AURA_CTX_DEPTH8,
                 ..Col::qty("qty", qty_decimals).child()
             },
-        ])?
-        .with_groups(&[("bids", -1), ("asks", 1)])?;
+        ];
+        if values.len() > 7 {
+            return Err(Error::schema("a book level has at most 8 values"));
+        }
+        for v in values {
+            cols.push(Col {
+                pred_op: ffi::AURA_OP_STATE,
+                ref_a: Some(2),
+                ctx_mode: ffi::AURA_CTX_DEPTH8,
+                ..Col::int(v).child()
+            });
+        }
+        let mut s = Self::new(cols)?.with_groups(&[("bids", -1), ("asks", 1)])?;
         s.raw.key_mode = ffi::AURA_KEY_GROUP_PRICE;
         Ok(s)
     }

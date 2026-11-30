@@ -352,6 +352,10 @@ pub struct AuraReplayBlock {
     pub clears: i64,
     pub clear_group: *const u32,
     pub clear_index: *const u32,
+    pub values: i32,
+    pub value_width: [i32; 8],
+    pub value: [*const c_void; 8],
+    pub value_start: [*const c_void; 8],
 }
 
 /// A value given to the core (`AuraValue` of aura.h): a time bound or a row filter value.
@@ -460,6 +464,10 @@ pub enum AuraScan {}
 
 /// `aura_file_read_replay` flag: decode the message columns too.
 pub const AURA_REPLAY_GROUP_COLUMNS: u32 = 0x1;
+/// `aura_file_read_replay` flag: only the first value per level (the quantity).
+pub const AURA_REPLAY_FIRST_VALUE: u32 = 0xFE00;
+/// `aura_replay_column_state`: a level column the file stores per update row; the arrays cannot carry it.
+pub const AURA_REPLAY_COL_PER_ROW: c_int = 3;
 
 extern "C" {
     pub fn aura_schema_init(s: *mut AuraSchema);
@@ -597,6 +605,9 @@ extern "C" {
     pub fn aura_replay_block(r: *const c_void, i: i64) -> *const AuraReplayBlock;
     pub fn aura_replay_groups(r: *const c_void) -> i64;
     pub fn aura_replay_group_rows(r: *const c_void) -> *const i64;
+    pub fn aura_replay_values(r: *const c_void) -> i32;
+    pub fn aura_replay_value_column(r: *const c_void, j: i32) -> i32;
+    pub fn aura_replay_column_state(r: *const c_void, column: u32) -> c_int;
     pub fn aura_replay_free(r: *mut c_void);
 
     pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
