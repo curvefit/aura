@@ -3,8 +3,8 @@
    - Causal Column DAG (256-bit deps_mask) + order books by price level number, per block (level table,
      starting book, replay into arrays indexed by level number)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
-   - Zero external dependencies (standard C11 + pthreads + optional x86_64 AVX2/BMI2/PCLMUL or AArch64 NEON
-     intrinsics)
+   - Zero external dependencies (C11 with GCC/Clang builtins + pthreads + optional x86_64 AVX2/BMI2/PCLMUL or
+     AArch64 NEON intrinsics)
 */
 
 /* The unity build: the core is one translation unit. Every function is static and the speed depends on inlining
