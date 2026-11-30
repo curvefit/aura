@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          6
+#define AURA_VERSION          7
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 /* Column numbers are two bytes in the file (0 .. 65,534; 0xFFFF means "no column"). AURA_MAX_COLUMNS is the
@@ -73,6 +73,7 @@ enum {
     AURA_OP_KEY_STATE   = 13,  /* STATE transitions per key (ref_a), kept per block */
     AURA_OP_DELTA_DIFF  = 14,  /* the step of x from the step of ref_a */
     AURA_OP_FLOAT_EXPR  = 15,  /* a float as an elementary expression of ref_a (and ref_b), coded in ULPs */
+    AURA_OP_FOLLOW      = 16,  /* a column of two values: as changes, or from the sign of ref_a's change plus exceptions */
     AURA_OP_AUTO        = 255
 };
 

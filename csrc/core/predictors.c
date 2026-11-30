@@ -18,6 +18,7 @@ static inline int column_null_lane(const AuraColumn *sl) {
         case AURA_OP_STEP: case AURA_OP_GRID: case AURA_OP_SIGNED_STEP: case AURA_OP_FLIP:
         case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
         case AURA_OP_KEY_STEP: case AURA_OP_KEY_STATE: case AURA_OP_DELTA_DIFF: case AURA_OP_FLOAT_EXPR:
+        case AURA_OP_FOLLOW:
             return 1;
         default:
             return 0;
@@ -323,6 +324,87 @@ static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, co
     kht_free(&h);
     return 0;
 }
+/* ---- FOLLOW (5.1): a column of at most two values in a block ----------------------------------------
+   The block's form: its steps (any values), its changes (two values), or the rule "the value `up` where ref_a rose
+   from the row before, `down` where it fell, the row before's value where it did not move" with the rows where the
+   rule fails listed as gaps (no entropy decode per row) or flagged in a 0/1 lane that takes contexts. */
+#ifndef AURA_VARIANT /* constants: once */
+enum { FOLLOW_STEPS = 0, FOLLOW_CHANGES = 1, FOLLOW_GAPS = 2, FOLLOW_FLAGS = 3 };
+#endif
+
+#ifndef AURA_VARIANT /* encoder only: the reader's follow_fill has the same compares */
+/* The rule's value on row k >= 1, from the reference and the row before's value */
+static inline int64_t follow_rule(const int64_t *a, int64_t k, int64_t prev, int64_t up, int64_t down) {
+    return a[k] > a[k - 1] ? up : (a[k] < a[k - 1] ? down : prev);
+}
+
+typedef struct { uint8_t form; int64_t x0, y, up, down, m, changes; } FollowBlock;
+
+/* The form of a block of n values x (reference a, or NULL) for the planned form `planned` (1, 2 or 3): steps when
+   the block holds more than two values; else the rule's form when it lists fewer rows than the changes do (a count
+   that falls out of one pass), else the changes. Which value goes with a rise is the assignment with fewer
+   exceptions, decided on the block itself. */
+static void follow_block(const int64_t *x, const int64_t *a, int64_t n, int planned, FollowBlock *fb) {
+    memset(fb, 0, sizeof(*fb));
+    fb->form = FOLLOW_CHANGES;
+    if (n <= 0) return;
+    int64_t x0 = x[0], y = x0;
+    for (int64_t k = 1; k < n; k++) {
+        if (x[k] == x0 || x[k] == y) continue;
+        if (y != x0) { fb->form = FOLLOW_STEPS; fb->x0 = x0; return; }
+        y = x[k];
+    }
+    fb->x0 = x0;
+    fb->y = y;
+    int64_t c = 0, e1 = 0, e2 = 0;
+    for (int64_t k = 1; k < n; k++) {
+        c += x[k] != x[k - 1];
+        if (a) {
+            e1 += x[k] != follow_rule(a, k, x[k - 1], x0, y);
+            e2 += x[k] != follow_rule(a, k, x[k - 1], y, x0);
+        }
+    }
+    fb->changes = c;
+    if (!a || planned < FOLLOW_GAPS) return;
+    fb->up = e2 < e1 ? y : x0;
+    fb->down = e2 < e1 ? x0 : y;
+    fb->m = e2 < e1 ? e2 : e1;
+    if (fb->m < c) fb->form = (uint8_t)planned;
+}
+
+/* The lane items of the block's form; returns their number */
+static int64_t follow_items(const int64_t *x, const int64_t *a, int64_t n, const FollowBlock *fb, int64_t *r) {
+    if (n <= 1) return 0;
+    int64_t j = 0, last = 0;
+    switch (fb->form) {
+    case FOLLOW_STEPS:
+        for (int64_t k = 1; k < n; k++) r[k - 1] = wdiff(x[k], x[k - 1]);
+        return n - 1;
+    case FOLLOW_CHANGES:
+        for (int64_t k = 1; k < n; k++) r[k - 1] = x[k] != x[k - 1];
+        return n - 1;
+    case FOLLOW_FLAGS:
+        for (int64_t k = 1; k < n; k++) r[k - 1] = x[k] != follow_rule(a, k, x[k - 1], fb->up, fb->down);
+        return n - 1;
+    default: /* FOLLOW_GAPS: row of exception e = row(e-1) + 1 + gap, row(-1) = 0 */
+        for (int64_t k = 1; k < n; k++)
+            if (x[k] != follow_rule(a, k, x[k - 1], fb->up, fb->down)) { r[j++] = k - last - 1; last = k; }
+        return j;
+    }
+}
+#endif
+
+/* Reader: rows 1 .. n-1 of a rule form from the reference and one 0/1 flag per row (flag[k] for row k), x[0] set */
+static inline void follow_fill(int64_t *restrict x, const int64_t *restrict a, int64_t n, const uint8_t *restrict flag,
+                               int64_t up, int64_t down) {
+    int64_t cur = x[0], t = up ^ down;
+    for (int64_t k = 1; k < n; k++) {
+        int64_t u = a[k] > a[k - 1] ? up : (a[k] < a[k - 1] ? down : cur);
+        cur = u ^ (t & (0 - (int64_t)(flag[k] & 1)));
+        x[k] = cur;
+    }
+}
+
 static inline uint64_t ord64(uint64_t u) { return (u >> 63) ? ~u : (u ^ (1ULL << 63)); }
 static inline uint64_t unord64(uint64_t o) { return (o >> 63) ? (o ^ (1ULL << 63)) : ~o; }
 static inline uint32_t ord32(uint32_t u) { return (u >> 31) ? ~u : (u ^ 0x80000000u); }
@@ -335,6 +417,7 @@ static inline int fexpr_target_ok(const AuraColumn *sl) {
 }
 #endif
 
+#ifndef AURA_VARIANT /* encoder only (the reader runs fexpr_block): not in the AVX2 pass */
 /* A column's stored value as a number: raw double bits, float32 bits, or ticks / 10^scale */
 static inline double fexpr_value(const AuraColumn *sl, int64_t v) {
     if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) { double d; memcpy(&d, &v, 8); return d; }
@@ -376,13 +459,8 @@ static inline int64_t fexpr_pred_ord(const AuraColumn *tsl, double p) {
     memcpy(&u, &p, 8);
     return (int64_t)ord64(u);
 }
-#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline int64_t fexpr_ord(const AuraColumn *tsl, int64_t x) {
     return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)ord32((uint32_t)x) : (int64_t)ord64((uint64_t)x);
-}
-#endif
-static inline int64_t fexpr_unord(const AuraColumn *tsl, int64_t o) {
-    return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)unord32((uint32_t)o) : (int64_t)unord64((uint64_t)o);
 }
 
 /* The ordinal prediction of row t for column sl with expression e over references va (column sa), vb (column sb) */
@@ -392,6 +470,77 @@ static inline int64_t fexpr_row(const AuraColumn *sl, int e, const AuraColumn *s
     double ap = t ? fexpr_value(sa, va[t - 1]) : NAN;
     double b = vb ? fexpr_value(sb, vb[t]) : 0.0;
     return fexpr_pred_ord(sl, fexpr_eval(e, a, ap, b));
+}
+#endif
+
+/* A reference column's values as doubles, rows [k0, k0 + m): one loop per storage, so the compiler can keep the
+   kind test out of it (each value is the same IEEE operation as fexpr_value) */
+static inline void fexpr_values(const AuraColumn *sl, const int64_t *restrict v, int64_t m, double *restrict out) {
+    if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) {
+        memcpy(out, v, sizeof(double) * (size_t)m);
+    } else if (sl->phys_kind == AURA_KIND_INT64 && (sl->column_flags & AURA_COL_F32)) {
+        for (int64_t k = 0; k < m; k++) {
+            uint32_t u = (uint32_t)v[k];
+            float f;
+            memcpy(&f, &u, 4);
+            out[k] = (double)f;
+        }
+    } else if (sl->scale >= 1 && sl->scale <= 18) {
+        const double d = P10D[sl->scale];
+        for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
+    } else {
+        for (int64_t k = 0; k < m; k++) out[k] = (double)v[k];
+    }
+}
+
+#define FEXPR_CHUNK 256 /* rows per pass: the doubles of a chunk stay in L1 (3 x 2 KB) */
+/* Reader: x[k] = unord(ord(pred_e(k)) + r[k]) for a block, in chunks: the references as doubles, the expression
+   (one loop per expression), then the ordinals. The same IEEE operations in the same order as fexpr_row, so the
+   same bits on every instruction set (no multiply-add pattern exists for a compiler to fuse). */
+static void fexpr_block(const AuraColumn *sl, int e, const AuraColumn *sa, const int64_t *va, const AuraColumn *sb,
+                        const int64_t *vb, int64_t n, const int64_t *res, int64_t *x) {
+    double ad[FEXPR_CHUNK + 1], bd[FEXPR_CHUNK], pd[FEXPR_CHUNK];
+    int f32 = sl->phys_kind == AURA_KIND_INT64;
+    for (int64_t k0 = 0; k0 < n; k0 += FEXPR_CHUNK) {
+        int64_t m = n - k0 < FEXPR_CHUNK ? n - k0 : FEXPR_CHUNK;
+        /* ad[0] is the row before the chunk (NaN before row 0), ad[1..m] the chunk */
+        if (k0) fexpr_values(sa, va + k0 - 1, 1, ad); else ad[0] = NAN;
+        fexpr_values(sa, va + k0, m, ad + 1);
+        if (vb) fexpr_values(sb, vb + k0, m, bd); else memset(bd, 0, sizeof(double) * (size_t)m);
+        const double *a = ad + 1, *ap = ad, *b = bd;
+        switch (e) {
+        case 0:  for (int64_t k = 0; k < m; k++) pd[k] = a[k]; break;
+        case 1:  for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - ap[k]) / ap[k]; break;
+        case 2:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 100.0; break;
+        case 3:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 10000.0; break;
+        case 4:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] + b[k]; break;
+        case 5:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] - b[k]; break;
+        case 6:  for (int64_t k = 0; k < m; k++) pd[k] = 0.5 * (a[k] + b[k]); break;
+        case 7:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] * b[k]; break;
+        case 8:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] / b[k]; break;
+        case 9:  for (int64_t k = 0; k < m; k++) pd[k] = b[k] / a[k]; break;
+        case 10: for (int64_t k = 0; k < m; k++) pd[k] = a[k] / (a[k] + b[k]); break;
+        default: for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - b[k]) / (a[k] + b[k]); break;
+        }
+        const int64_t *r = res + k0;
+        int64_t *o = x + k0;
+        if (f32) {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                float f = (float)p;
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                o[k] = (int64_t)unord32((uint32_t)((int64_t)ord32(u) + r[k]));
+            }
+        } else {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                uint64_t u;
+                memcpy(&u, &p, 8);
+                o[k] = (int64_t)unord64((uint64_t)wadd((int64_t)ord64(u), r[k]));
+            }
+        }
+    }
 }
 
 static int ctx_count_for_mode(uint8_t ctx_mode) {
@@ -444,7 +593,7 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
     const int64_t *cv = col_i64[sl->ctx_column];
     int seeded = (sl->pred_op == AURA_OP_STEP || sl->pred_op == AURA_OP_SIGNED_STEP ||
                   sl->pred_op == AURA_OP_FLIP || sl->pred_op == AURA_OP_DIFF_PREV ||
-                  sl->pred_op == AURA_OP_DELTA_DIFF) ? 1
+                  sl->pred_op == AURA_OP_DELTA_DIFF || sl->pred_op == AURA_OP_FOLLOW) ? 1
                : (sl->pred_op == AURA_OP_GRID ? 2 : 0);
     int64_t mlen = n - seeded;
     if (mlen <= 0) { *out_nctx = 1; return; }

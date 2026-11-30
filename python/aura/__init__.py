@@ -126,7 +126,7 @@ _PROFILES = {"fast": AURA_PROFILE_FAST, "default": AURA_PROFILE_DEFAULT, "small"
 _OP_NAMES = {
     0: "raw", 1: "step", 2: "grid", 3: "signed_step", 4: "flip", 5: "diff", 6: "diff_prev",
     7: "clamp_hi", 8: "clamp_lo", 9: "product", 10: "ladder", 11: "state", 12: "key_step", 13: "key_state",
-    14: "delta_diff", 15: "float_expr", 255: "auto",
+    14: "delta_diff", 15: "float_expr", 16: "follow", 255: "auto",
 }
 _CTX_NAMES = {0: "none", 1: "zero2", 2: "dt6", 3: "dt_flip4", 4: "sign3", 5: "depth8", 6: "price_path5", 255: "auto"}
 _KIND_NAMES = {0: "int64", 1: "float64", 2: "bool", 3: "bytes16", 4: "str"}
@@ -140,7 +140,7 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 6  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 7  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",

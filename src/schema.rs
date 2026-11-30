@@ -332,6 +332,7 @@ pub(crate) fn op_name(op: u8) -> &'static str {
         ffi::AURA_OP_KEY_STATE => "key_state",
         ffi::AURA_OP_DELTA_DIFF => "delta_diff",
         ffi::AURA_OP_FLOAT_EXPR => "float_expr",
+        ffi::AURA_OP_FOLLOW => "follow",
         ffi::AURA_OP_AUTO => "auto",
         _ => "unknown",
     }

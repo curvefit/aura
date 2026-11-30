@@ -348,9 +348,20 @@ static inline AuraMask cand_deps_mask(uint32_t i, uint16_t a, uint16_t b, uint16
 static inline int64_t plan_res_len(uint8_t op, int64_t n) {
     if (op == AURA_OP_GRID) return n > 2 ? n - 2 : 0;
     if (op == AURA_OP_STEP || op == AURA_OP_FLIP || op == AURA_OP_SIGNED_STEP ||
-        op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF)
+        op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF || op == AURA_OP_FOLLOW)
         return n > 1 ? n - 1 : 0;
     return n;
+}
+
+
+/* The columns a candidate's decode work is charged for. FOLLOW's rule form with the gap lane is charged no
+   dependency on its reference (it decodes no lane item per row where the rule holds): it is chosen when its lane
+   is smaller on the sample than the changes form, and the encoder's per-block rule (fewer exceptions than
+   changes) guards each block. The flags form decodes a lane item per row and is charged as usual.
+   DEBT(planner-constant): measured on t05, the rule form costs +0.5% instructions per row on a whole read and
+   2.1x on a read of the column alone; the charge rework (a measured decode-cost model) decides it finally. */
+static inline int plan_cand_nd(uint8_t op, uint8_t e, int nd) {
+    return (op == AURA_OP_FOLLOW && e == FOLLOW_GAPS) ? 1 : nd;
 }
 
 /* MDL decode-work cost (in bits over `m` rows) of upstream causal dependencies, per-row key hash tables,
@@ -376,6 +387,7 @@ static int plan_rank(uint8_t op) {
     switch (op) {
     case AURA_OP_RAW: return 0;
     case AURA_OP_STEP: case AURA_OP_FLIP: return 1;
+    case AURA_OP_FOLLOW: return 4;
     case AURA_OP_GRID: return 2;
     case AURA_OP_DIFF: case AURA_OP_KEY_STEP: return 3;
     case AURA_OP_DIFF_PREV: case AURA_OP_DELTA_DIFF: case AURA_OP_KEY_STATE: return 4;
@@ -411,8 +423,8 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint1
     case AURA_OP_DIFF: case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
     case AURA_OP_DELTA_DIFF: {
         /* the reference shift the writer would pick on this sample (choose_ref_shift) */
-        int shift0 = (op == AURA_OP_PRODUCT)
-            ? (int)s->columns[a].scale + (int)s->columns[b].scale - (int)s->columns[i].scale : 0;
+        const AuraColumn *cb = b < AURA_MAX_COLUMNS ? &s->columns[b] : &s->columns[i]; /* b is set for PRODUCT */
+        int shift0 = (op == AURA_OP_PRODUCT) ? (int)s->columns[a].scale + (int)cb->scale - (int)s->columns[i].scale : 0;
         int64_t ns_shift = (win_len > 0 && (op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF)) ? win_len : n;
         int k = choose_ref_shift(op, shift0, x, va, vb, ns_shift);
         int t0 = (op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF) ? 1 : 0;
@@ -441,6 +453,12 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint1
         }
         if (win_len > 0) for (int64_t k = win_len; k + 1 < n; k += win_len) r[k - 1] = r[k];
         return n - 1;
+    case AURA_OP_FOLLOW: {
+        /* the block's form as the encoder picks it (the 3 seams of a multi-window sample count as rows) */
+        FollowBlock fb;
+        follow_block(x, va, n, va ? e : FOLLOW_CHANGES, &fb);
+        return follow_items(x, va, n, &fb, r);
+    }
     default:
         return 0;
     }
@@ -501,9 +519,78 @@ static int plan_cmp_rank(const void *p, const void *q) {
     return (a->a != b->a) ? (int)a->a - (int)b->a : (int)a->b - (int)b->b;
 }
 
+/* ---- FOLLOW: the column whose moves a two-value column follows ------------------------------------
+   Found from values only: every numeric column on the axis with more than two values on the sample is tried as
+   the reference. A cheap screen on rows spread over the sample (the rule is checked row by row against the row
+   before, so any row can be checked on its own) keeps a reference only when the rule fails on fewer of them than
+   the column changes on; the best PLAN_TOPK of those are counted on the whole sample, and the one with the fewest
+   exceptions is kept when it also has fewer exceptions than the column has changes there. Work: at most
+   PLAN_FOLLOW_SCREEN rows per (column, reference) pair, then PLAN_TOPK full counts per column. */
+#define PLAN_FOLLOW_SCREEN 64 /* rows of the screen: DEBT(planner-constant), like PLAN_SCREEN of the products */
+static int follow_rule_ok(const AuraColumn *sa) {
+    return sa->phys_kind == AURA_KIND_INT64 || sa->phys_kind == AURA_KIND_FLOAT64;
+}
+static int follow_partner(const AuraSchema *s, uint32_t i, uint32_t lim, int64_t *const *sample, const uint8_t *few,
+                          int64_t n, int64_t *out_m) {
+    const int64_t *x = sample[i];
+    if (n < 4 || !x) return -1;
+    int64_t x0 = x[0], y = x0;
+    for (int64_t k = 1; k < n && y == x0; k++) y = x[k];
+    if (y == x0) return -1; /* one value: nothing to follow */
+    int64_t rows[PLAN_FOLLOW_SCREEN];
+    int nr = 0;
+    for (int j = 0; j < PLAN_FOLLOW_SCREEN; j++) {
+        int64_t k = 1 + (int64_t)j * (n - 1) / PLAN_FOLLOW_SCREEN;
+        if (nr == 0 || rows[nr - 1] != k) rows[nr++] = k;
+    }
+    int64_t c_scr = 0;
+    for (int j = 0; j < nr; j++) c_scr += x[rows[j]] != x[rows[j] - 1];
+    struct { int64_t e; uint32_t a; } top[PLAN_TOPK];
+    int ntop = 0;
+    for (uint32_t a = 0; a < lim; a++) {
+        if (a == i || !sample[a] || few[a] || s->columns[a].axis != s->columns[i].axis || !follow_rule_ok(&s->columns[a]))
+            continue;
+        const int64_t *va = sample[a];
+        int64_t e1 = 0, e2 = 0;
+        for (int j = 0; j < nr; j++) {
+            int64_t k = rows[j];
+            e1 += x[k] != follow_rule(va, k, x[k - 1], x0, y);
+            e2 += x[k] != follow_rule(va, k, x[k - 1], y, x0);
+        }
+        int64_t e = e1 < e2 ? e1 : e2;
+        if (e >= c_scr) continue;
+        int pos = ntop < PLAN_TOPK ? ntop++ : PLAN_TOPK;
+        if (pos == PLAN_TOPK) { if (e >= top[PLAN_TOPK - 1].e) continue; pos = PLAN_TOPK - 1; }
+        while (pos > 0 && top[pos - 1].e > e) { top[pos] = top[pos - 1]; pos--; }
+        top[pos].e = e; top[pos].a = a;
+    }
+    int best = -1;
+    int64_t best_m = 0;
+    for (int t = 0; t < ntop; t++) {
+        FollowBlock fb;
+        follow_block(x, sample[top[t].a], n, FOLLOW_GAPS, &fb);
+        if (fb.form != FOLLOW_GAPS) continue;
+        if (best < 0 || fb.m < best_m) { best = (int)top[t].a; best_m = fb.m; }
+    }
+    if (out_m) *out_m = best_m;
+    return best;
+}
+
+/* rows of rows8 where the product a*b of two float references is within 1/16 of the value */
+static int fexpr_near16(const AuraColumn *sl, const AuraColumn *sa, const AuraColumn *sb, const int64_t *x,
+                        const int64_t *va, const int64_t *vb, const int64_t *rows8) {
+    int near = 0;
+    for (int j = 0; j < 8; j++) {
+        int64_t k = rows8[j];
+        double v = fexpr_value(sl, x[k]), p = fexpr_value(sa, va[k]) * fexpr_value(sb, vb[k]);
+        near += isfinite(v) && isfinite(p) && fabs(v - p) * 16.0 <= fabs(v);
+    }
+    return near;
+}
+
 static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, int64_t win_p,
                              int64_t *const *sample, int64_t *const *group_counts, int snap_column,
-                             const uint8_t *is_flag, const uint8_t *is_key,
+                             const uint8_t *is_flag, const uint8_t *is_key, const uint8_t *few,
                              const AuraMask column_deps[AURA_MAX_COLUMNS],
                              HistHT *ht, int64_t *r, uint8_t *ctx, int64_t *out_bytes) {
     AuraColumn *sl = &s->columns[i];
@@ -522,7 +609,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
     int64_t nc = 0;
 #define PLAN_ADDE(OP, A, B, E) do { \
         AuraMask dm_ = cand_deps_mask(i, (A), (B), AURA_NO_COLUMN, column_deps); \
-        int nd_ = mask_count(&dm_); \
+        int nd_ = plan_cand_nd((OP), (E), mask_count(&dm_)); \
         int64_t m_ = plan_residuals(s, i, (OP), (A), (B), (E), sample, n, win_len, r, spc); \
         c[nc].proxy = plan_proxy(ht, r, (OP) == AURA_OP_KEY_STATE ? spc : NULL, m_, tmp) \
                     + plan_work_bits(s, (OP), (A), nd_, 1, is_bool, m_); \
@@ -652,10 +739,22 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                                                 fexpr_row(sl, e, sa, sample[a], sb, sb ? sample[b] : NULL, rows8[j])));
                         int small = 0;
                         for (int j = 0; j < 8; j++) small += d[j] <= 64;
+                        /* a product (a notional from a volume and a price of the bar) is priced by the coder when
+                           it lands within 1/16 of the value, as PRODUCT is screened: its residual may be wide */
+                        if (e == 7 && small < 4) small = fexpr_near16(sl, sa, sb, x, sample[a], sample[b], rows8);
                         if (small >= 4) { PLAN_ADDE(AURA_OP_FLOAT_EXPR, (uint16_t)a, (uint16_t)b, (uint8_t)e); kept_fx++; }
                     }
                 }
             }
+        }
+    }
+    /* A column of two values: as its changes, or following the moves of another column (FOLLOW) */
+    if (few[i]) {
+        if (!is_bool) PLAN_ADDE(AURA_OP_FOLLOW, AURA_NO_COLUMN, AURA_NO_COLUMN, FOLLOW_CHANGES);
+        int fp = follow_partner(s, i, i, sample, few, n, NULL);
+        if (fp >= 0) {
+            PLAN_ADDE(AURA_OP_FOLLOW, (uint16_t)fp, AURA_NO_COLUMN, FOLLOW_GAPS);
+            PLAN_ADDE(AURA_OP_FOLLOW, (uint16_t)fp, AURA_NO_COLUMN, FOLLOW_FLAGS);
         }
     }
 #undef PLAN_ADD
@@ -681,12 +780,13 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         qsort(c, (size_t)kept, sizeof(PlanCand), plan_cmp_rank);
         PlanCand best = c[0];
         AuraMask best_dm = cand_deps_mask(i, best.a, best.b, AURA_NO_COLUMN, column_deps);
-        int best_nd = mask_count(&best_dm);
+        int best_nd = plan_cand_nd(best.op, best.e, mask_count(&best_dm));
+        int ref_free = mask_count(&best_dm) - best_nd; /* dependencies the winner is not charged for */
         double best_eff = (double)best.bytes +
                           plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, plan_res_len(best.op, n)) / 8.0;
         for (int64_t k = 1; k < kept; k++) {
             AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, AURA_NO_COLUMN, column_deps);
-            int nd = mask_count(&dm);
+            int nd = plan_cand_nd(c[k].op, c[k].e, mask_count(&dm));
             double eff = (double)c[k].bytes +
                          plan_work_bits(s, c[k].op, c[k].a, nd, 1, is_bool, plan_res_len(c[k].op, n)) / 8.0;
             if (eff < best_eff * 0.99) {
@@ -699,10 +799,15 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         sl->pred_op = best.op;
         sl->ref_a = best.a;
         sl->ref_b = best.b;
-        sl->pred_param = best.op == AURA_OP_FLOAT_EXPR ? best.e : 0;
+        sl->pred_param = (best.op == AURA_OP_FLOAT_EXPR || best.op == AURA_OP_FOLLOW) ? best.e : 0;
         rc = AURA_OK;
         if (out_bytes) *out_bytes = best.bytes;
         if (sl->ctx_mode != AURA_CTX_AUTO) goto done;
+        if (best.op == AURA_OP_FOLLOW && best.e == FOLLOW_GAPS) { /* its items are not rows: no contexts */
+            sl->ctx_mode = AURA_CTX_NONE;
+            sl->ctx_column = AURA_NO_COLUMN;
+            goto done;
+        }
 
         /* Contexts for the winner: every mode against every earlier column on the axis, ranked by the
            per-context estimate; the best few are priced with the real coder like the predictors were */
@@ -731,7 +836,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                 if (cm != AURA_CTX_DEPTH8 && !PLAN_REF_OK(cs)) continue;
                 uint16_t ccolumn = (cm == AURA_CTX_DEPTH8) ? (uint16_t)AURA_NO_COLUMN : (uint16_t)cs;
                 AuraMask cdm = cand_deps_mask(i, best.a, best.b, ccolumn, column_deps);
-                int nd = mask_count(&cdm);
+                int nd = mask_count(&cdm) - ref_free;
                 sl->ctx_mode = cm;
                 sl->ctx_column = ccolumn;
                 int nctx = 1;
@@ -749,7 +854,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             sl->ctx_mode = cc[k].op;
             sl->ctx_column = cc[k].a;
             AuraMask cdm = cand_deps_mask(i, best.a, best.b, cc[k].a, column_deps);
-            int nd = mask_count(&cdm);
+            int nd = mask_count(&cdm) - ref_free;
             int nctx = 1;
             build_column_ctx(s, i, mp, mc, sample, group_counts, snap_column, ctx, &nctx);
             int64_t bb = plan_lane_bytes(r, spc, kst ? 3 : 0, m, ctx, nctx, s->profile);
@@ -820,13 +925,13 @@ static int64_t plan_state_residuals(const AuraSchema *s, uint32_t i, int prim, i
 
 static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, int state_ok, int64_t mp,
                             int64_t mc, int64_t *const *sample, int64_t *const *group_counts, int snap_column,
-                            const uint8_t *is_flag, const uint8_t *is_key, const AuraMask column_deps[AURA_MAX_COLUMNS],
-                            HistHT *ht, int64_t *r, uint8_t *ctx) {
+                            const uint8_t *is_flag, const uint8_t *is_key, const uint8_t *few,
+                            const AuraMask column_deps[AURA_MAX_COLUMNS], HistHT *ht, int64_t *r, uint8_t *ctx) {
     AuraColumn *sl = &s->columns[i];
     const AuraColumn orig = *sl;
     int64_t gen_bytes = INT64_MAX;
-    int rc = plan_column_unified(s, i, mp, mc, 0, sample, group_counts, snap_column, is_flag, is_key, column_deps, ht,
-                               r, ctx, &gen_bytes);
+    int rc = plan_column_unified(s, i, mp, mc, 0, sample, group_counts, snap_column, is_flag, is_key, few, column_deps,
+                               ht, r, ctx, &gen_bytes);
     if (rc != AURA_OK || orig.ctx_mode != AURA_CTX_AUTO || mc < 4) return rc;
     int64_t n = mc;
     const int64_t *x = sample[i], *pq = sample[prim];
@@ -888,8 +993,291 @@ static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, 
     return AURA_OK;
 }
 
-int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
-                   const int64_t *const *group_counts, const AuraColIn *cols) {
+/* ---- The stored order of related pairs ------------------------------------------------------------
+   A column refers only to earlier columns, so a relation between two columns can only be used in one direction:
+   the order decides which. For each pair found from the sample's values, the planner prices both orders on the
+   sample with the real lane coder and keeps the cheaper total for the two columns:
+   - a two-value column X and the column P whose moves it follows (follow_partner): X after P, coded by the rule
+     (FOLLOW), against X before P, coded on its own while P may be coded from X's sign (SIGNED_STEP).
+   The own-history plans (RAW, STEP; the changes for X) stand for each column's plan without the other: a lower
+   bound on what the column planner finds, so a move is made only where the relation wins against them. The
+   column planner then prices every candidate again in the new order. Work: one follow_partner search per column
+   of two values, and 7 lanes priced per pair found. */
+static void plan_price_cand2(const AuraSchema *s, uint32_t i, uint8_t op, uint16_t a, uint16_t rb, uint8_t e,
+                             int64_t *const *sample, int64_t n, int64_t win_len, int64_t *r, uint8_t *spc, double *best) {
+    int64_t m = plan_residuals(s, i, op, a, rb, e, sample, n, win_len, r, spc);
+    int64_t b = plan_lane_bytes(r, NULL, 0, m, NULL, 1, s->profile);
+    if (b == INT64_MAX) return;
+    int nd = 1 + (a != AURA_NO_COLUMN) + (rb != AURA_NO_COLUMN);
+    double eff = (double)b + plan_work_bits(s, op, a, nd, 1, s->columns[i].phys_kind == AURA_KIND_BOOL,
+                                            plan_res_len(op, n)) / 8.0;
+    if (eff < *best) *best = eff;
+}
+
+static void plan_price_cand(const AuraSchema *s, uint32_t i, uint8_t op, uint16_t a, uint8_t e, int64_t *const *sample,
+                            int64_t n, int64_t win_len, int64_t *r, uint8_t *spc, double *best) {
+    int64_t m = plan_residuals(s, i, op, a, AURA_NO_COLUMN, e, sample, n, win_len, r, spc);
+    int64_t b = plan_lane_bytes(r, NULL, 0, m, NULL, 1, s->profile);
+    if (b == INT64_MAX) return;
+    int nd = plan_cand_nd(op, e, a != AURA_NO_COLUMN ? 2 : 1);
+    double eff = (double)b + plan_work_bits(s, op, a, nd, 1, s->columns[i].phys_kind == AURA_KIND_BOOL,
+                                            plan_res_len(op, n)) / 8.0;
+    if (eff < *best) *best = eff;
+}
+
+/* - two number columns of one series (an open and a close): either may be coded from the other's previous row
+     (DIFF_PREV) or its own row (DIFF), so the order of two neighbours in a series is priced both ways. A series
+     is the columns of one kind and scale within 1/16 of each other on 12 of 16 rows spread over the sample
+     (DEBT(planner-constant): the "one series" screen of the typed writer's order); the neighbour of column i is
+     the first later column of its series. For i, its neighbour j and the series column h before i: i before j
+     costs i (on its own or from h) plus j (on its own or from i); j before i costs j (on its own or from h) plus
+     i (on its own or from j); i moves behind j when the second is cheaper by at least 1% of i's own cost. The
+     pairs are estimated first (order-0 on 512 rows, as the context search does on wide tables) and an estimated
+     win is priced by the lane coder, one lane per term: the plan the estimate picked. A column moves at most once and never behind a
+     column that moves. Work for N columns: at most N^2/2 screens of 16 rows (each column stops at its
+     neighbour), N pairs estimated (10 lanes each), the wins priced. */
+#define PLAN_LAG_SCREEN 16
+static int lag_near(const AuraSchema *s, int64_t *const *sample, const int64_t *rows, uint32_t i, uint32_t j) {
+    if (s->columns[j].phys_kind != s->columns[i].phys_kind || s->columns[j].scale != s->columns[i].scale) return 0;
+    const int64_t *x = sample[i], *y = sample[j];
+    int near = 0;
+    for (int q = 0; q < PLAN_LAG_SCREEN; q++) {
+        uint64_t d = uabs64(wdiff(x[rows[q]], y[rows[q]])), mx = uabs64(x[rows[q]]);
+        if (uabs64(y[rows[q]]) > mx) mx = uabs64(y[rows[q]]);
+        near += d <= mx / 16;
+    }
+    return near * 4 >= PLAN_LAG_SCREEN * 3;
+}
+
+/* The cheapest plan of column i by the order-0 estimate on m rows: on its own (RAW, STEP), or from column a (DIFF,
+   DIFF_PREV) when a is set; *op and *ref name it. With priced set, only that plan is priced by the lane coder on
+   the whole sample (the estimate picks, the coder confirms: one lane per term). */
+static double lag_cost(const AuraSchema *s, int64_t *const *sample, uint32_t i, int a, int64_t m_est, int64_t mp,
+                       int64_t win_p, int priced, HistHT *ht, int64_t *r, uint8_t *spc) {
+    static const uint8_t ops[4] = {AURA_OP_RAW, AURA_OP_STEP, AURA_OP_DIFF, AURA_OP_DIFF_PREV};
+    double best = INFINITY;
+    int bk = 0;
+    for (int k = 0; k < 4; k++) {
+        if (k >= 2 && a < 0) break;
+        uint16_t ra = k < 2 ? AURA_NO_COLUMN : (uint16_t)a;
+        plan_residuals(s, i, ops[k], ra, AURA_NO_COLUMN, 0, sample, m_est, 0, r, spc);
+        double e = score_residuals(ht, r, plan_res_len(ops[k], m_est));
+        if (e < best) { best = e; bk = k; }
+    }
+    if (!priced) return best;
+    double b = INFINITY;
+    plan_price_cand(s, i, ops[bk], bk < 2 ? AURA_NO_COLUMN : (uint16_t)a, 0, sample, mp, win_p, r, spc, &b);
+    return b;
+}
+
+static int plan_lag_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, int64_t mp, int64_t win_p,
+                          int64_t *r, uint8_t *spc, int32_t *after) {
+    uint32_t nc = s->num_columns;
+    if (mp < PLAN_LAG_SCREEN + 1) return 0;
+    int64_t m_est = mp > 512 ? 512 : mp; /* the estimate's rows, as the context search on wide tables */
+    int64_t rows[PLAN_LAG_SCREEN];
+    for (int j = 0; j < PLAN_LAG_SCREEN; j++) rows[j] = 1 + (int64_t)j * (mp - 1) / PLAN_LAG_SCREEN;
+    int32_t *next = (int32_t *)malloc(sizeof(int32_t) * nc), *prev = (int32_t *)malloc(sizeof(int32_t) * nc);
+    uint8_t *target = (uint8_t *)calloc(nc, 1);
+    HistHT ht = {0};
+    int changed = 0;
+    if (!next || !prev || !target || hht_reserve(&ht, mp + 8) < 0) { free(next); free(prev); free(target); hht_free(&ht); return -1; }
+#define LAG_OK(c) (sample[(c)] && !few[(c)] && s->columns[(c)].axis == 0 && \
+                   (s->columns[(c)].phys_kind == AURA_KIND_INT64 || s->columns[(c)].phys_kind == AURA_KIND_FLOAT64))
+    for (uint32_t i = 0; i < nc; i++) { next[i] = prev[i] = -1; if (after[i] >= 0) target[after[i]] = 1; }
+    for (uint32_t i = 0; i < nc; i++) {
+        if (!LAG_OK(i)) continue;
+        for (uint32_t j = i + 1; j < nc && next[i] < 0; j++)
+            if (LAG_OK(j) && lag_near(s, sample, rows, i, j)) next[i] = (int32_t)j;
+        if (next[i] >= 0 && prev[next[i]] < 0) prev[next[i]] = (int32_t)i;
+    }
+    for (uint32_t i = 0; i < nc; i++) {
+        int j = next[i], h = prev[i];
+        if (j < 0 || after[i] >= 0 || after[j] >= 0 || target[i]) continue;
+        double keep = 0, swap = 0, own_i = 0;
+        for (int priced = 0; priced < 2; priced++) {
+            double ci_h = lag_cost(s, sample, i, h, m_est, mp, win_p, priced, &ht, r, spc);
+            double cj_i = lag_cost(s, sample, (uint32_t)j, (int)i, m_est, mp, win_p, priced, &ht, r, spc);
+            double cj_h = lag_cost(s, sample, (uint32_t)j, h, m_est, mp, win_p, priced, &ht, r, spc);
+            double ci_j = lag_cost(s, sample, i, j, m_est, mp, win_p, priced, &ht, r, spc);
+            own_i = lag_cost(s, sample, i, -1, m_est, mp, win_p, priced, &ht, r, spc);
+            keep = ci_h + cj_i;
+            swap = cj_h + ci_j;
+            if (!(swap < keep - 0.01 * own_i)) break;
+        }
+        if (swap < keep - 0.01 * own_i) { after[i] = j; target[j] = 1; changed = 1; }
+    }
+#undef LAG_OK
+    free(next); free(prev); free(target); hht_free(&ht);
+    return changed;
+}
+
+/* - a product with a wide residual (a bar's notional from its volume and a price of the bar): x = a * b needs a
+     and b stored first. For every number column x and pair (a, b) of number columns, a product within 1/16 of x
+     on 6 of 8 rows spread over the sample (PRODUCT for decimals, at the scale shift the writer would choose;
+     FLOAT_EXPR a*b for a raw float x) is a candidate when a or b is stored after x; the PLAN_TOPK nearest are
+     priced by the lane coder against x on its own, and x moves behind the later of the two when the product is
+     cheaper by at least 1% (the two must not move themselves). Work bound: N^2/2 pairs of 8 rows per column,
+     so only for tables of at most PLAN_PRODUCT_COLS number columns (wider tables keep their order). */
+#define PLAN_PRODUCT_COLS 64 /* the cubic screen's bound: 64^3 * 8 = 2.1 M row tests at most */
+static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, int64_t mp,
+                              int64_t win_p, int64_t *r, uint8_t *spc, int32_t *after) {
+    uint32_t nc = s->num_columns, nnum = 0;
+#define PRD_OK(c) (sample[(c)] && !few[(c)] && s->columns[(c)].axis == 0 && \
+                   (s->columns[(c)].phys_kind == AURA_KIND_INT64 || s->columns[(c)].phys_kind == AURA_KIND_FLOAT64))
+    for (uint32_t c = 0; c < nc; c++) nnum += PRD_OK(c);
+    if (nnum > PLAN_PRODUCT_COLS || mp < 16) return 0;
+    uint8_t *target = (uint8_t *)calloc(nc, 1);
+    if (!target) return -1;
+    for (uint32_t c = 0; c < nc; c++) if (after[c] >= 0) target[after[c]] = 1;
+    int64_t rows[8];
+    for (int j = 0; j < 8; j++) rows[j] = 1 + (int64_t)j * (mp - 1) / 8;
+    int changed = 0;
+    typedef struct { int near; uint32_t a, b; } PrdPair;
+    PrdPair *tops = (PrdPair *)calloc((size_t)nc * PLAN_TOPK, sizeof(PrdPair));
+    int *ntops = (int *)calloc(nc, sizeof(int));
+    uint8_t *factor = (uint8_t *)calloc(nc, 1); /* a factor of another column's product: it stays where it is */
+    if (!tops || !ntops || !factor) { free(tops); free(ntops); free(factor); free(target); return -1; }
+    for (int pass = 0; pass < 2; pass++)
+    for (uint32_t x = 0; x < nc; x++) {
+        if (!PRD_OK(x) || after[x] >= 0 || target[x]) continue;
+        const AuraColumn *sx = &s->columns[x];
+        int fx = fexpr_target_ok(sx);
+        if (!fx && sx->scale == 255) continue;
+        PrdPair *top = tops + (size_t)x * PLAN_TOPK;
+        int ntop = ntops[x];
+        if (pass == 1) goto price;
+        for (uint32_t a = 0; a < nc; a++) {
+            if (a == x || !PRD_OK(a) || after[a] >= 0 || s->columns[a].scale == 255) continue;
+            for (uint32_t b = a; b < nc; b++) {
+                if (b == x || !PRD_OK(b) || after[b] >= 0 || s->columns[b].scale == 255) continue;
+                int near = 0;
+                if (fx) {
+                    near = fexpr_near16(sx, &s->columns[a], &s->columns[b], sample[x], sample[a], sample[b], rows);
+                } else {
+                    int shift = (int)s->columns[a].scale + (int)s->columns[b].scale - (int)sx->scale;
+                    if (shift < -18 || shift > 18) continue;
+                    int ks = choose_ref_shift(AURA_OP_PRODUCT, shift, sample[x], sample[a], sample[b], 64 < mp ? 64 : mp);
+                    for (int q = 0; q < 8; q++) {
+                        int64_t k = rows[q];
+                        uint64_t d = uabs64(wdiff(sample[x][k], eval_product_pred(sample[a][k], sample[b][k], shift - ks)));
+                        near += d <= uabs64(sample[x][k]) / 16;
+                    }
+                }
+                if (near < 6) continue;
+                int pos = ntop < PLAN_TOPK ? ntop++ : PLAN_TOPK;
+                if (pos == PLAN_TOPK) { if (near <= top[PLAN_TOPK - 1].near) continue; pos = PLAN_TOPK - 1; }
+                while (pos > 0 && top[pos - 1].near < near) { top[pos] = top[pos - 1]; pos--; }
+                top[pos].near = near; top[pos].a = a; top[pos].b = b;
+            }
+        }
+        ntops[x] = ntop;
+        for (int t = 0; t < ntop; t++) factor[top[t].a] = factor[top[t].b] = 1;
+        if (fx) {
+            /* the references of a float computed from others (an expression within 64 ULP on 4 of the 8 rows, the
+               column planner's screen) stay where they are too: moving one would break that relation */
+            for (uint32_t a = 0; a < nc; a++) {
+                if (a == x || !PRD_OK(a)) continue;
+                for (uint32_t b = AURA_NO_COLUMN; ; b = (b == AURA_NO_COLUMN) ? 0 : b + 1) {
+                    if (b != AURA_NO_COLUMN && b >= nc) break;
+                    if (b != AURA_NO_COLUMN && (b == a || b == x || !PRD_OK(b))) continue;
+                    const AuraColumn *sb = b != AURA_NO_COLUMN ? &s->columns[b] : NULL;
+                    for (int e = sb ? 4 : 0; e < (sb ? FEXPR_KERNELS : 4); e++) {
+                        int small = 0;
+                        for (int q = 0; q < 8; q++)
+                            small += uabs64(wdiff(fexpr_ord(sx, sample[x][rows[q]]),
+                                                  fexpr_row(sx, e, &s->columns[a], sample[a], sb, sb ? sample[b] : NULL,
+                                                            rows[q]))) <= 64;
+                        if (small >= 4) { factor[a] = 1; if (sb) factor[b] = 1; }
+                    }
+                }
+            }
+        }
+        continue;
+    price:
+        if (!ntop || factor[x]) continue;
+        int any_later = 0; /* only a pair stored after x needs a move */
+        for (int t = 0; t < ntop; t++) any_later |= top[t].a > x || top[t].b > x;
+        if (!any_later) continue;
+        double own = INFINITY, best = INFINITY;
+        int best_t = -1;
+        plan_price_cand(s, x, AURA_OP_RAW, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &own);
+        plan_price_cand(s, x, AURA_OP_STEP, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &own);
+        for (int t = 0; t < ntop; t++) {
+            double c = INFINITY;
+            if ((top[t].a < x && top[t].b < x) || after[top[t].a] >= 0 || after[top[t].b] >= 0) continue;
+            if (fx) plan_price_cand2(s, x, AURA_OP_FLOAT_EXPR, (uint16_t)top[t].a, (uint16_t)top[t].b, 7, sample, mp,
+                                     win_p, r, spc, &c);
+            else plan_price_cand2(s, x, AURA_OP_PRODUCT, (uint16_t)top[t].a, (uint16_t)top[t].b, 0, sample, mp, win_p,
+                                  r, spc, &c);
+            if (c < best) { best = c; best_t = t; }
+        }
+        if (best_t >= 0 && best < own * 0.99) {
+            uint32_t last = top[best_t].a > top[best_t].b ? top[best_t].a : top[best_t].b;
+            after[x] = (int32_t)last;
+            target[last] = 1;
+            changed = 1;
+        }
+    }
+#undef PRD_OK
+    free(target); free(tops); free(ntops); free(factor);
+    return changed;
+}
+
+static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, const uint8_t *is_flag,
+                               int64_t mp, int64_t win_p, uint32_t *perm) {
+    uint32_t nc = s->num_columns;
+    int64_t *r = (int64_t *)malloc(sizeof(int64_t) * (size_t)(mp + 8));
+    uint8_t *spc = (uint8_t *)malloc((size_t)(mp + 8));
+    int32_t *after = (int32_t *)malloc(sizeof(int32_t) * nc); /* the column a column is moved behind, or -1 */
+    int changed = 0;
+    if (!r || !spc || !after) { free(r); free(spc); free(after); return -1; }
+    for (uint32_t i = 0; i < nc; i++) after[i] = -1;
+    for (uint32_t x = 0; x < nc; x++) {
+        if (!few[x] || !sample[x] || s->columns[x].axis != 0) continue;
+        int p = follow_partner(s, x, nc, sample, few, mp, NULL);
+        if (p < 0 || (uint32_t)p < x) continue; /* no relation, or the order already allows the rule */
+        double x_plain = INFINITY, x_rule = INFINITY, p_own = INFINITY, p_signed = INFINITY;
+        int is_bool = s->columns[x].phys_kind == AURA_KIND_BOOL;
+        plan_price_cand(s, x, AURA_OP_RAW, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &x_plain);
+        plan_price_cand(s, x, is_bool ? AURA_OP_FLIP : AURA_OP_FOLLOW, AURA_NO_COLUMN, FOLLOW_CHANGES, sample, mp, win_p,
+                        r, spc, &x_plain);
+        if (!is_bool) plan_price_cand(s, x, AURA_OP_STEP, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &x_plain);
+        plan_price_cand(s, x, AURA_OP_FOLLOW, (uint16_t)p, FOLLOW_GAPS, sample, mp, win_p, r, spc, &x_rule);
+        plan_price_cand(s, x, AURA_OP_FOLLOW, (uint16_t)p, FOLLOW_FLAGS, sample, mp, win_p, r, spc, &x_rule);
+        plan_price_cand(s, (uint32_t)p, AURA_OP_RAW, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &p_own);
+        plan_price_cand(s, (uint32_t)p, AURA_OP_STEP, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &p_own);
+        if (is_flag[x])
+            plan_price_cand(s, (uint32_t)p, AURA_OP_SIGNED_STEP, (uint16_t)x, 0, sample, mp, win_p, r, spc, &p_signed);
+        double with_rule = x_rule + p_own, without = x_plain + (p_signed < p_own ? p_signed : p_own);
+        /* the 1% the column planner asks of a new plan, of the column whose plan the order decides */
+        if (with_rule < without && without - with_rule >= 0.01 * x_plain) { after[x] = p; changed = 1; }
+    }
+    int rc_b = plan_lag_order(s, sample, few, mp, win_p, r, spc, after);
+    if (rc_b < 0) { free(r); free(spc); free(after); return -1; }
+    changed |= rc_b;
+    int rc_c = plan_product_order(s, sample, few, mp, win_p, r, spc, after);
+    if (rc_c < 0) { free(r); free(spc); free(after); return -1; }
+    changed |= rc_c;
+    if (changed) {
+        /* the new order: every column in place, followed by the columns moved behind it (in their order) */
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < nc; i++) {
+            if (after[i] >= 0) continue;
+            perm[k++] = i;
+            for (uint32_t j = 0; j < nc; j++) if (after[j] == (int32_t)i) perm[k++] = j;
+        }
+    }
+    free(r); free(spc); free(after);
+    return changed;
+}
+
+/* aura_plan_auto with a reorder: when perm is not NULL and every column is AUTO without references (a writer
+   that owns the column order: the typed writer), the planner may change the stored order; perm[new] = old, and
+   the return tells whether it did (1) */
+static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
+                          const int64_t *const *group_counts, const AuraColIn *cols, uint32_t *perm, int *reordered) {
+    if (reordered) *reordered = 0;
     if (!s || !cols) return AURA_ERR_ARGS;
     int64_t span_p = parent_rows < (int64_t)s->block_target ? parent_rows : (int64_t)s->block_target;
     int64_t mp = span_p < 4096 ? span_p : 4096;
@@ -911,6 +1299,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
     uint8_t  dom[AURA_MAX_COLUMNS];
     uint8_t  is_flag[AURA_MAX_COLUMNS] = {0};
     uint8_t  is_key[AURA_MAX_COLUMNS]  = {0};
+    uint8_t  few[AURA_MAX_COLUMNS]     = {0}; /* at most two distinct values on the sample */
     AuraMask column_deps[AURA_MAX_COLUMNS] = {{{0}}};
     int      snap_column = -1, prc = AURA_OK;
     for (uint32_t i = 0; i < s->num_columns; i++) if (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) snap_column = (int)i;
@@ -951,6 +1340,45 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
             }
             hht_clear(&ht);
             is_key[i] = (uint8_t)(distinct >= 2 && distinct * 2 <= n);
+            few[i] = (uint8_t)(distinct <= 2);
+        }
+    }
+
+    int may_reorder = perm && s->num_groups == 0 && s->num_columns > 1;
+    for (uint32_t i = 0; i < s->num_columns && may_reorder; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (sl->pred_op != AURA_OP_AUTO || sl->ctx_mode != AURA_CTX_AUTO || sl->ref_a != AURA_NO_COLUMN ||
+            sl->ref_b != AURA_NO_COLUMN || sl->ctx_column != AURA_NO_COLUMN || sl->cond_column != AURA_NO_COLUMN ||
+            (sl->column_flags & (AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SNAP_CLEAR)))
+            may_reorder = 0;
+    }
+    if (may_reorder && mp >= 4) {
+        int ch = plan_relation_order(s, sample, few, is_flag, mp, win_p, perm);
+        if (ch < 0) prc = AURA_ERR_NOMEM;
+        if (ch > 0) {
+            /* apply perm to the columns and everything the planner keeps per column */
+            uint32_t nc = s->num_columns;
+            AuraColumn *oc = (AuraColumn *)malloc(sizeof(AuraColumn) * nc);
+            int64_t **os = (int64_t **)malloc(sizeof(int64_t *) * nc);
+            uint8_t *ob = (uint8_t *)malloc(4 * (size_t)nc);
+            if (!oc || !os || !ob) { prc = AURA_ERR_NOMEM; }
+            else {
+                memcpy(oc, s->columns, sizeof(AuraColumn) * nc);
+                memcpy(os, sample, sizeof(int64_t *) * nc);
+                memcpy(ob, few, nc); memcpy(ob + nc, is_flag, nc); memcpy(ob + 2 * (size_t)nc, is_key, nc);
+                memcpy(ob + 3 * (size_t)nc, dom, nc);
+                int32_t ts_new = s->ts_column;
+                for (uint32_t j = 0; j < nc; j++) {
+                    uint32_t o = perm[j];
+                    s->columns[j] = oc[o];
+                    sample[j] = os[o];
+                    few[j] = ob[o]; is_flag[j] = ob[nc + o]; is_key[j] = ob[2 * (size_t)nc + o]; dom[j] = ob[3 * (size_t)nc + o];
+                    if (s->ts_column >= 0 && (uint32_t)s->ts_column == o) ts_new = (int32_t)j;
+                }
+                s->ts_column = ts_new;
+                if (reordered) *reordered = 1;
+            }
+            free(oc); free(os); free(ob);
         }
     }
 
@@ -984,7 +1412,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
 
         if (sl->phys_kind == AURA_KIND_BOOL) {
             if (prc == AURA_OK) prc = plan_column_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
-                                                         snap_column, is_flag, is_key, column_deps, &ht, cand_r, ctx_s, NULL);
+                                                         snap_column, is_flag, is_key, few, column_deps, &ht, cand_r, ctx_s, NULL);
             column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_column, column_deps);
             continue;
         }
@@ -1010,8 +1438,8 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                                (s->columns[i - 1].pred_op == AURA_OP_STATE || s->columns[i - 1].pred_op == AURA_OP_LADDER);
                 if (prc == AURA_OK)
                     prc = plan_child_level(s, i, primary_child_qty, child_px_idx, state_ok, mp, mc, sample,
-                                           (int64_t *const *)group_counts, snap_column, is_flag, is_key, column_deps,
-                                           &ht, cand_r, ctx_s);
+                                           (int64_t *const *)group_counts, snap_column, is_flag, is_key, few,
+                                           column_deps, &ht, cand_r, ctx_s);
                 uint16_t dep = (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) ? sl->cond_column : (uint16_t)AURA_NO_COLUMN;
                 column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b == AURA_NO_COLUMN ? dep : sl->ref_b, sl->ctx_column, column_deps);
                 continue;
@@ -1028,7 +1456,7 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
         }
 
         if (prc == AURA_OK) prc = plan_column_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
-                                                     snap_column, is_flag, is_key, column_deps, &ht, cand_r, ctx_s, NULL);
+                                                     snap_column, is_flag, is_key, few, column_deps, &ht, cand_r, ctx_s, NULL);
         column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_column, column_deps);
     }
 
@@ -1037,4 +1465,9 @@ int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
     free(ctx_s);
     hht_free(&ht);
     return prc;
+}
+
+int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
+                   const int64_t *const *group_counts, const AuraColIn *cols) {
+    return plan_auto_impl(s, parent_rows, child_rows, group_counts, cols, NULL, NULL);
 }

@@ -190,7 +190,7 @@ static int validate_schema(const AuraSchema *s) {
         if (sl->axis > 1) return AURA_ERR_SCHEMA;
         if (sl->axis == 1) has_child = 1;
         if (sl->scale > 18 && sl->scale != 255) return AURA_ERR_SCHEMA;
-        if (sl->pred_op > AURA_OP_FLOAT_EXPR && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
+        if (sl->pred_op > AURA_OP_FOLLOW && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
         if (sl->ref_a != AURA_NO_COLUMN && sl->ref_a >= i) return AURA_ERR_SCHEMA;
         if (sl->ref_b != AURA_NO_COLUMN && sl->ref_b >= i) return AURA_ERR_SCHEMA;
         if (sl->ctx_column != AURA_NO_COLUMN && sl->ctx_column >= i) return AURA_ERR_SCHEMA;
@@ -248,6 +248,8 @@ static int validate_schema(const AuraSchema *s) {
         if (need_a && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
         if (need_b && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
         if (op == AURA_OP_FLOAT_EXPR && sl->ref_b != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
+        if (op == AURA_OP_FOLLOW && ((sl->ref_a != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_a)) || sl->ref_b != AURA_NO_COLUMN))
+            return AURA_ERR_SCHEMA;
         if ((op == AURA_OP_LADDER || op == AURA_OP_STATE) && (sl->axis != 1 || s->num_groups == 0)) return AURA_ERR_SCHEMA;
         if (sl->phys_kind == AURA_KIND_BYTES16 && op != AURA_OP_RAW && op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
         if (op == AURA_OP_FLIP && sl->phys_kind != AURA_KIND_BOOL) return AURA_ERR_SCHEMA; /* FLIP keeps one bit */

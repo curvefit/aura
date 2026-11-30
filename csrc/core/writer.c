@@ -546,6 +546,30 @@ static int writer_reserve_blocks(AuraWriter *w, int64_t extra) {
     return AURA_OK;
 }
 
+static int typed_apply_order(TypedIn *t, const uint32_t *perm);
+
+/* The planner changed the stored order (perm[new] = old) before the first block: move the rows in hand (an array
+   the writer owns: the typed writer's batch or the staged rows), the staged rows, the dictionaries and the typed
+   writer's per-column state to the new places */
+static int writer_apply_order(AuraWriter *w, const uint32_t *perm, AuraColIn *cols) {
+    uint32_t nc = w->schema.num_columns;
+    AuraColIn *oc = (AuraColIn *)malloc(sizeof(AuraColIn) * nc);
+    StageCol *os = (StageCol *)malloc(sizeof(StageCol) * nc);
+    WDict *od = (WDict *)malloc(sizeof(WDict) * nc);
+    if (!oc || !os || !od) { free(oc); free(os); free(od); return AURA_ERR_NOMEM; }
+    if (w->typed && typed_apply_order(w->typed, perm) != AURA_OK) { free(oc); free(os); free(od); return AURA_ERR_NOMEM; }
+    memcpy(oc, cols, sizeof(AuraColIn) * nc);
+    memcpy(os, w->st_col, sizeof(StageCol) * nc);
+    memcpy(od, w->dicts, sizeof(WDict) * nc);
+    for (uint32_t j = 0; j < nc; j++) {
+        cols[j] = oc[perm[j]];
+        w->st_col[j] = os[perm[j]];
+        w->dicts[j] = od[perm[j]];
+    }
+    free(oc); free(os); free(od);
+    return AURA_OK;
+}
+
 /* Code blocks from rows [p0, parent_rows) / [c0, child_rows) of the given arrays. A block is complete when it
    holds block_target messages or the next message would overflow the level budget. With final == 0 the last,
    incomplete block is left alone; *p_end / *c_end report where coding stopped. The first block triggers the
@@ -618,7 +642,14 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 if (w->schema.columns[i].pred_op == AURA_OP_AUTO || w->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
                     need_auto = 1;
             if (need_auto) {
-                int rc = aura_plan_auto(&w->schema, parent_rows, child_rows, group_counts, cols);
+                /* The typed writer owns the column order (the file keeps each column's position), so the planner
+                   may change it there; the rows given here, the staged rows and the per-column state follow */
+                uint32_t *perm = w->typed ? (uint32_t *)malloc(sizeof(uint32_t) * w->schema.num_columns) : NULL;
+                if (w->typed && !perm) return AURA_ERR_NOMEM;
+                int reordered = 0;
+                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered);
+                if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
+                free(perm);
                 if (rc != AURA_OK) return rc;
             }
             int rc = writer_write_header(w);
