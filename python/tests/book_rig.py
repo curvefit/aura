@@ -364,6 +364,55 @@ def loop_replay(rep: dict[str, Any]) -> tuple[list, list]:
     return rows, books
 
 
+_STEP_CHECKERS: dict[str, list] = {}
+
+
+def step_checkers(lib: Any) -> list[tuple[str, Any]]:
+    """book_step_check.c (the inline one-by-one step of aura.h on every row of a file) built as C11 and as C++17
+    into shared libraries linked to the core under test, once per process: [(language, step_check function)]. A
+    language whose compiler is missing is left out; C must build."""
+    import subprocess
+    import tempfile
+    lib_path = os.path.abspath(lib._name)
+    if lib_path in _STEP_CHECKERS:
+        return _STEP_CHECKERS[lib_path]
+    here = Path(__file__).resolve().parent
+    src, inc = here / "book_step_check.c", here.parent.parent / "csrc"
+    d = Path(tempfile.mkdtemp(prefix="aura_step_check_"))
+    out = []
+    for lang, cc, std in (("c11", os.environ.get("CC", "cc"), ["-std=c11", "-x", "c"]),
+                          ("c++17", os.environ.get("CXX", "c++"), ["-std=c++17", "-x", "c++"])):
+        so = d / f"step_check_{lang.replace('+', 'p')}.so"
+        cmd = [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", f"-I{inc}", *std, str(src), "-x", "none",
+               lib_path, f"-Wl,-rpath,{os.path.dirname(lib_path)}", "-o", str(so)]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+        except FileNotFoundError:
+            assert lang != "c11", f"no C compiler {cc!r} for book_step_check.c"
+            continue
+        assert r.returncode == 0, f"{lang} build of book_step_check.c failed: {' '.join(cmd)}\n{r.stderr}"
+        fn = ctypes.CDLL(str(so)).step_check
+        fn.argtypes = [ctypes.c_char_p, POINTER(c_int64)]
+        fn.restype = c_int64
+        out.append((lang, fn))
+    _STEP_CHECKERS[lib_path] = out
+    return out
+
+
+def check_step(f: CoreFile, path: Path, what: str) -> int:
+    """The inline step (both forms, every width) against the batched call and a plain scan on every row of the file,
+    in C and C++; returns the rows compared"""
+    rows = 0
+    for lang, fn in step_checkers(f.lib):
+        res = (c_int64 * 5)()
+        rc = fn(str(path).encode(), res)
+        assert rc == 0, f"{what}: step_check ({lang}) failed with {rc}"
+        assert res[1] == res[2] == res[3] == 0, (f"{what}: rows that differ from the batched call ({lang}): aura_step "
+                                                 f"{res[1]}, aura_step_levels {res[2]}, plain scan {res[3]} of {res[0]}")
+        rows = res[0]
+    return rows
+
+
 def check_replay(case: G.Case, path: Path, f: CoreFile, messages: list | None = None) -> None:
     """The replay arrays (aura.read(replay=True)) replayed by the core's helper and by an independent loop: the
     same best bid and ask after every row, and the loop's book after every message equals the naive book"""
@@ -400,6 +449,7 @@ def run_case(case: G.Case, d: Path, *, window: bool = True) -> dict[str, Any]:
     with CoreFile(path) as f:
         check_depth(case, path, f)
         check_replay(case, path, f)
+        check_step(f, path, f"seed {case.seed}")
         literal = check_blocks(case, f)
         if window:
             check_window(case, path, f, np.random.default_rng(abs(case.seed)))

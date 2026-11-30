@@ -1,6 +1,7 @@
 """Replay arrays (docs/replay.md): widths chosen per block, batches of 8 rows that repeat a level or empty the best
 in their middle, snapshots, crossed and empty books. Each case is replayed by the core's stepping helper and by
-the rig's independent loop (book_rig.check_replay), against the naive book."""
+the rig's independent loop (book_rig.check_replay), against the naive book, and by the inline step of aura.h built
+as C and as C++ (book_rig.check_step)."""
 from __future__ import annotations
 
 import sys
@@ -34,6 +35,7 @@ def _check(case, tmp_path, name):
     R.write_case(case, path)
     with R.CoreFile(path) as f:
         R.check_replay(case, path, f)
+        assert R.check_step(f, path, name) == sum(len(ev) for _, ev in case.messages)
     return aura.read(path, replay=True)
 
 

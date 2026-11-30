@@ -486,46 +486,44 @@ static inline __attribute__((always_inline)) void rarr_rebest(RArr *A, const int
 }
 
 /* One row at a time (the one-by-one apply: a caller stepping a row, the scalar pass, the rows a batch cannot take):
-   per row one store into the book; the row's side from its index (no branch on it); one rare branch for a row
-   that beats or empties the best of its side; the best levels and their sizes in registers, the size at a best
-   taken from the row when the row writes that level. With outputs, the best of each side after every row. */
+   the public inline step of aura.h (aura_step, aura_step64), so the library's one-by-one loop and a caller's own
+   loop are the same code. Its state marks an empty bid side with nt; the outputs and RArr use nb. With outputs,
+   the best of each side after every row. */
 static inline __attribute__((always_inline)) void rarr_rows_scalar(RArr *A, const int iw, const int vw, int64_t i0,
                                                                     int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
                                                                     void *oq1, const int out) {
-    const int64_t nb = A->nb, nt = A->nt;
-    int64_t b0 = A->b0, b1 = A->b1;
-    int64_t c0 = b0 < nb ? b0 : nt; /* where the best bid's size is read: the spare level nt for no bid */
-    /* everything the loop reads in locals, the outputs as pointers that move with the rows */
+    const int64_t nb = A->nb, nt = A->nt, len = i1 - i0;
     const uint16_t *ix16 = (const uint16_t *)A->idx + i0;
-    const uint32_t *ix32 = (const uint32_t *)A->idx + i0, *sz32 = (const uint32_t *)A->size + i0;
-    const int64_t *sz64 = (const int64_t *)A->size + i0;
-    uint32_t *bk32 = (uint32_t *)A->bk;
-    int64_t *bk64 = (int64_t *)A->bk;
-    uint32_t *p0 = (uint32_t *)oq0, *p1 = (uint32_t *)oq1;
-    int64_t *r0 = (int64_t *)oq0, *r1 = (int64_t *)oq1;
-    for (int64_t k = 0, len = i1 - i0; k < len; k++) {
-        const int64_t n = iw == 16 ? (int64_t)ix16[k] : (int64_t)ix32[k];
-        const int64_t v = vw == 32 ? (int64_t)sz32[k] : sz64[k];
-        if (vw == 32) bk32[n] = (uint32_t)v;
-        else bk64[n] = v;
-        const int ask = n >= nb, r = v > 0;
-        const int64_t cur = ask ? b1 : b0;
-        if (__builtin_expect((r & (n < cur)) | ((!r) & (n == cur)), 0)) {
-            /* the best of the row's side moves: to the row's level, or (emptied) up to the next resting one */
-            const int64_t nbest = r ? n : rarr_above(A, vw, n, ask ? nt : nb);
-            if (ask) b1 = nbest;
-            else { b0 = nbest; c0 = b0 < nb ? b0 : nt; }
+    const uint32_t *ix32 = (const uint32_t *)A->idx + i0;
+    if (vw == 32) {
+        AuraStep s = {(uint32_t *)A->bk, A->b0 < nb ? A->b0 : nt, A->b1, A->q0, A->q1, nb, nt};
+        const uint32_t *sz = (const uint32_t *)A->size + i0;
+        uint32_t *p0 = (uint32_t *)oq0, *p1 = (uint32_t *)oq1;
+        for (int64_t k = 0; k < len; k++) {
+            aura_step(&s, iw == 16 ? (uint32_t)ix16[k] : ix32[k], sz[k]);
+            if (out) {
+                ob[k] = (uint32_t)(s.bid < nb ? s.bid : nb);
+                oa[k] = (uint32_t)s.ask;
+                p0[k] = (uint32_t)s.bid_size;
+                p1[k] = (uint32_t)s.ask_size;
+            }
         }
-        if (out) { /* the sizes at the bests: two loads after the row's store (an empty side reads the spare level) */
-            ob[k] = (uint32_t)b0;
-            oa[k] = (uint32_t)b1;
-            if (vw == 32) { p0[k] = bk32[c0]; p1[k] = bk32[b1]; }
-            else { r0[k] = bk64[c0]; r1[k] = bk64[b1]; }
+        A->b0 = s.bid < nb ? s.bid : nb; A->b1 = s.ask; A->q0 = s.bid_size; A->q1 = s.ask_size;
+    } else {
+        AuraStep64 s = {(int64_t *)A->bk, A->b0 < nb ? A->b0 : nt, A->b1, A->q0, A->q1, nb, nt};
+        const int64_t *sz = (const int64_t *)A->size + i0;
+        int64_t *p0 = (int64_t *)oq0, *p1 = (int64_t *)oq1;
+        for (int64_t k = 0; k < len; k++) {
+            aura_step64(&s, iw == 16 ? (uint32_t)ix16[k] : ix32[k], sz[k]);
+            if (out) {
+                ob[k] = (uint32_t)(s.bid < nb ? s.bid : nb);
+                oa[k] = (uint32_t)s.ask;
+                p0[k] = s.bid_size;
+                p1[k] = s.ask_size;
+            }
         }
+        A->b0 = s.bid < nb ? s.bid : nb; A->b1 = s.ask; A->q0 = s.bid_size; A->q1 = s.ask_size;
     }
-    A->b0 = b0; A->b1 = b1;
-    A->q0 = b0 < nb ? RA_BK(A, vw, b0) : 0;
-    A->q1 = b1 < nt ? RA_BK(A, vw, b1) : 0;
 }
 
 #if defined(AURA_X86) && defined(AURA_VARIANT)
