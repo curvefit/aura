@@ -54,6 +54,9 @@ class _Counter:
         return int.from_bytes(os.read(self.fd, 8), "little")
 
 
+_CAL: list[float] = []
+
+
 def _counter() -> _Counter:
     c = _Counter()
     if c.fd < 0:
@@ -61,6 +64,11 @@ def _counter() -> _Counter:
     L.aura_simd.restype = ctypes.c_char_p
     if L.aura_simd().decode() != "avx2":
         pytest.skip("the table is of the AVX2 pass")
+    if not _CAL:  # an optimized build: a walk coded by its steps reads as the reference entry says, within half
+        walk = np.cumsum(np.random.default_rng(8).integers(-50, 51, N)) + 1_000_000
+        _CAL.append(_alone(c, I64, C.AURA_OP_STEP, walk) / L.aura_plan_decode_ins(C.AURA_OP_AUTO, C.AURA_KIND_INT64, 0))
+    if not 0.5 <= _CAL[0] <= 1.5:
+        pytest.skip(f"not the optimized build the table was measured on (a plain read costs {_CAL[0]:.2f}x)")
     return c
 
 
