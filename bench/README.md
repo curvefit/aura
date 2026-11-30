@@ -13,6 +13,7 @@ source before anything is timed. They differ in the question they answer.
 | `run.py` | **The driver.** One command: size, write, full decode, 1% window, one column, record iteration, order-book replay and the four book columns, Aura against Parquet (default and tuned), tparquet, DBN and DBN+zstd, on the files of a set. One results JSON. | any set file (`sets/public.json`) |
 | `report.py` | Markdown tables (tparquet's style), the order-book table with its four columns, the "where Aura loses" table and the README size chart, all from the results JSON. | results JSON |
 | `bookcols.py`, `book_step.c` | The four separate order-book columns (compressed size, decode cycles, in-memory bytes, replay cycles per update). Used by `run.py`. | |
+| `book_values.py` | Builds a book with generated value columns (2 to 8 values per level) from an update book's own rows, for the several-values modes of `book_step.c` (docs/replay.md). | any update book |
 | `mca.py` | llvm-mca reports of the replay and lane-decoder loops (`results/mca/`). | none |
 | `baseline.py` | Library of `run.py`: loaders, writers (every format) and the read timers. | |
 | `competitors.py` | Library of `run.py`: record iteration (records per second over data in RAM) and end-to-end book replay (file to book state after every message), with a native DBN iteration tool and one shared C replay. | |
