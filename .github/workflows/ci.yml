@@ -192,7 +192,9 @@ jobs:
   sanitizers-arm64:
     name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }}, AURA_ISA=${{ matrix.isa }})
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    # the whole suite under ASan on the hosted ARM runner took 38 minutes before the planner-relation tests
+    # were added and was cancelled at 40 with them; the fast/slow split of the suite will bring this down
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
