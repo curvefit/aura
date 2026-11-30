@@ -799,8 +799,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
                 const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != AURA_NO_COLUMN ? &s->columns[sl->ref_b] : NULL;
                 const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
-                for (int64_t k = 0; k < n; k++)
-                    xv[k] = fexpr_unord(sl, wadd(fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k), res_buf[k]));
+                fexpr_block(sl, fexpr_k[i], sa, va, sb, vb, n, res_buf, xv);
             }
             if (sl->column_flags & AURA_COL_EXCEPTIONS) {
                 int erc = dec_exceptions(&r, ws, i, n, col_null[i], 0, sl->phys_kind == AURA_KIND_INT64 && !sl->text_form);

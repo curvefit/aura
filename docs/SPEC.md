@@ -826,8 +826,8 @@ and the rule on a reference (forms 2 and 3) found from values alone (`follow_par
 its axis with more than two values is screened on 64 rows spread over the sample (the rule is checked against
 the row before, so each row can be checked alone) and kept when the rule fails on fewer of them than the
 column changes on; the 6 with the fewest failures are counted on the whole sample and the one with the fewest
-exceptions is the reference. A `FOLLOW` column in form 2 is charged no dependency for its reference: a read of
-it decodes the reference's lane in place of its own.
+exceptions is the reference. Like every predictor with a reference, a `FOLLOW` column with one is charged the
+decode work of that dependency (0.5 bit per row): a read of the column alone decodes the reference too.
 
 A relation can be used in one direction only (a column refers to earlier columns), so before the columns are
 planned the reference planner sets the stored order of related pairs (`plan_relation_order`), when the writer

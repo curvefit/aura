@@ -353,12 +353,6 @@ static inline int64_t plan_res_len(uint8_t op, int64_t n) {
     return n;
 }
 
-/* The columns a candidate's decode work counts. FOLLOW in the gaps form decodes no lane per row: it fills the
-   column with compares on its reference, so a read of it decodes the reference's lane in place of its own and
-   the reference is not charged as an extra dependency. */
-static inline int plan_cand_nd(uint8_t op, uint8_t e, int nd) {
-    return (op == AURA_OP_FOLLOW && e == FOLLOW_GAPS && nd > 1) ? nd - 1 : nd;
-}
 
 /* MDL decode-work cost (in bits over `m` rows) of upstream causal dependencies, per-row key hash tables,
    and multi-context rANS state tables. Naturally bounds DAG depth into shallow trees without hard cutoffs! */
@@ -605,7 +599,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
     int64_t nc = 0;
 #define PLAN_ADDE(OP, A, B, E) do { \
         AuraMask dm_ = cand_deps_mask(i, (A), (B), AURA_NO_COLUMN, column_deps); \
-        int nd_ = plan_cand_nd((OP), (E), mask_count(&dm_)); \
+        int nd_ = mask_count(&dm_); \
         int64_t m_ = plan_residuals(s, i, (OP), (A), (B), (E), sample, n, win_len, r, spc); \
         c[nc].proxy = plan_proxy(ht, r, (OP) == AURA_OP_KEY_STATE ? spc : NULL, m_, tmp) \
                     + plan_work_bits(s, (OP), (A), nd_, 1, is_bool, m_); \
@@ -776,12 +770,12 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         qsort(c, (size_t)kept, sizeof(PlanCand), plan_cmp_rank);
         PlanCand best = c[0];
         AuraMask best_dm = cand_deps_mask(i, best.a, best.b, AURA_NO_COLUMN, column_deps);
-        int best_nd = plan_cand_nd(best.op, best.e, mask_count(&best_dm));
+        int best_nd = mask_count(&best_dm);
         double best_eff = (double)best.bytes +
                           plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, plan_res_len(best.op, n)) / 8.0;
         for (int64_t k = 1; k < kept; k++) {
             AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, AURA_NO_COLUMN, column_deps);
-            int nd = plan_cand_nd(c[k].op, c[k].e, mask_count(&dm));
+            int nd = mask_count(&dm);
             double eff = (double)c[k].bytes +
                          plan_work_bits(s, c[k].op, c[k].a, nd, 1, is_bool, plan_res_len(c[k].op, n)) / 8.0;
             if (eff < best_eff * 0.99) {
@@ -1003,7 +997,7 @@ static void plan_price_cand2(const AuraSchema *s, uint32_t i, uint8_t op, uint16
     int64_t m = plan_residuals(s, i, op, a, rb, e, sample, n, win_len, r, spc);
     int64_t b = plan_lane_bytes(r, NULL, 0, m, NULL, 1, s->profile);
     if (b == INT64_MAX) return;
-    int nd = plan_cand_nd(op, e, 1 + (a != AURA_NO_COLUMN) + (rb != AURA_NO_COLUMN));
+    int nd = 1 + (a != AURA_NO_COLUMN) + (rb != AURA_NO_COLUMN);
     double eff = (double)b + plan_work_bits(s, op, a, nd, 1, s->columns[i].phys_kind == AURA_KIND_BOOL,
                                             plan_res_len(op, n)) / 8.0;
     if (eff < *best) *best = eff;
@@ -1014,7 +1008,7 @@ static void plan_price_cand(const AuraSchema *s, uint32_t i, uint8_t op, uint16_
     int64_t m = plan_residuals(s, i, op, a, AURA_NO_COLUMN, e, sample, n, win_len, r, spc);
     int64_t b = plan_lane_bytes(r, NULL, 0, m, NULL, 1, s->profile);
     if (b == INT64_MAX) return;
-    int nd = plan_cand_nd(op, e, a != AURA_NO_COLUMN ? 2 : 1);
+    int nd = a != AURA_NO_COLUMN ? 2 : 1;
     double eff = (double)b + plan_work_bits(s, op, a, nd, 1, s->columns[i].phys_kind == AURA_KIND_BOOL,
                                             plan_res_len(op, n)) / 8.0;
     if (eff < *best) *best = eff;

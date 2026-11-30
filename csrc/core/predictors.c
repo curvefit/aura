@@ -417,6 +417,7 @@ static inline int fexpr_target_ok(const AuraColumn *sl) {
 }
 #endif
 
+#ifndef AURA_VARIANT /* encoder only (the reader runs fexpr_block): not in the AVX2 pass */
 /* A column's stored value as a number: raw double bits, float32 bits, or ticks / 10^scale */
 static inline double fexpr_value(const AuraColumn *sl, int64_t v) {
     if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) { double d; memcpy(&d, &v, 8); return d; }
@@ -458,13 +459,8 @@ static inline int64_t fexpr_pred_ord(const AuraColumn *tsl, double p) {
     memcpy(&u, &p, 8);
     return (int64_t)ord64(u);
 }
-#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 static inline int64_t fexpr_ord(const AuraColumn *tsl, int64_t x) {
     return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)ord32((uint32_t)x) : (int64_t)ord64((uint64_t)x);
-}
-#endif
-static inline int64_t fexpr_unord(const AuraColumn *tsl, int64_t o) {
-    return tsl->phys_kind == AURA_KIND_INT64 ? (int64_t)unord32((uint32_t)o) : (int64_t)unord64((uint64_t)o);
 }
 
 /* The ordinal prediction of row t for column sl with expression e over references va (column sa), vb (column sb) */
@@ -474,6 +470,77 @@ static inline int64_t fexpr_row(const AuraColumn *sl, int e, const AuraColumn *s
     double ap = t ? fexpr_value(sa, va[t - 1]) : NAN;
     double b = vb ? fexpr_value(sb, vb[t]) : 0.0;
     return fexpr_pred_ord(sl, fexpr_eval(e, a, ap, b));
+}
+#endif
+
+/* A reference column's values as doubles, rows [k0, k0 + m): one loop per storage, so the compiler can keep the
+   kind test out of it (each value is the same IEEE operation as fexpr_value) */
+static inline void fexpr_values(const AuraColumn *sl, const int64_t *restrict v, int64_t m, double *restrict out) {
+    if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) {
+        memcpy(out, v, sizeof(double) * (size_t)m);
+    } else if (sl->phys_kind == AURA_KIND_INT64 && (sl->column_flags & AURA_COL_F32)) {
+        for (int64_t k = 0; k < m; k++) {
+            uint32_t u = (uint32_t)v[k];
+            float f;
+            memcpy(&f, &u, 4);
+            out[k] = (double)f;
+        }
+    } else if (sl->scale >= 1 && sl->scale <= 18) {
+        const double d = P10D[sl->scale];
+        for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
+    } else {
+        for (int64_t k = 0; k < m; k++) out[k] = (double)v[k];
+    }
+}
+
+#define FEXPR_CHUNK 256 /* rows per pass: the doubles of a chunk stay in L1 (3 x 2 KB) */
+/* Reader: x[k] = unord(ord(pred_e(k)) + r[k]) for a block, in chunks: the references as doubles, the expression
+   (one loop per expression), then the ordinals. The same IEEE operations in the same order as fexpr_row, so the
+   same bits on every instruction set (no multiply-add pattern exists for a compiler to fuse). */
+static void fexpr_block(const AuraColumn *sl, int e, const AuraColumn *sa, const int64_t *va, const AuraColumn *sb,
+                        const int64_t *vb, int64_t n, const int64_t *res, int64_t *x) {
+    double ad[FEXPR_CHUNK + 1], bd[FEXPR_CHUNK], pd[FEXPR_CHUNK];
+    int f32 = sl->phys_kind == AURA_KIND_INT64;
+    for (int64_t k0 = 0; k0 < n; k0 += FEXPR_CHUNK) {
+        int64_t m = n - k0 < FEXPR_CHUNK ? n - k0 : FEXPR_CHUNK;
+        /* ad[0] is the row before the chunk (NaN before row 0), ad[1..m] the chunk */
+        if (k0) fexpr_values(sa, va + k0 - 1, 1, ad); else ad[0] = NAN;
+        fexpr_values(sa, va + k0, m, ad + 1);
+        if (vb) fexpr_values(sb, vb + k0, m, bd); else memset(bd, 0, sizeof(double) * (size_t)m);
+        const double *a = ad + 1, *ap = ad, *b = bd;
+        switch (e) {
+        case 0:  for (int64_t k = 0; k < m; k++) pd[k] = a[k]; break;
+        case 1:  for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - ap[k]) / ap[k]; break;
+        case 2:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 100.0; break;
+        case 3:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 10000.0; break;
+        case 4:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] + b[k]; break;
+        case 5:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] - b[k]; break;
+        case 6:  for (int64_t k = 0; k < m; k++) pd[k] = 0.5 * (a[k] + b[k]); break;
+        case 7:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] * b[k]; break;
+        case 8:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] / b[k]; break;
+        case 9:  for (int64_t k = 0; k < m; k++) pd[k] = b[k] / a[k]; break;
+        case 10: for (int64_t k = 0; k < m; k++) pd[k] = a[k] / (a[k] + b[k]); break;
+        default: for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - b[k]) / (a[k] + b[k]); break;
+        }
+        const int64_t *r = res + k0;
+        int64_t *o = x + k0;
+        if (f32) {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                float f = (float)p;
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                o[k] = (int64_t)unord32((uint32_t)((int64_t)ord32(u) + r[k]));
+            }
+        } else {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                uint64_t u;
+                memcpy(&u, &p, 8);
+                o[k] = (int64_t)unord64((uint64_t)wadd((int64_t)ord64(u), r[k]));
+            }
+        }
+    }
 }
 
 static int ctx_count_for_mode(uint8_t ctx_mode) {
