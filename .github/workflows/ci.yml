@@ -91,6 +91,31 @@ jobs:
           # four workers: the sanitized suite took 14 minutes on one, longer than the rest of the fast set together
           PYTHONPATH=python python -m pytest -q -x -n 4 python/tests
 
+  fuzz-smoke:
+    # 30 seconds of the hostile-file fuzzer (tests/fuzz), so that the fuzzer, its seed script and the regression
+    # inputs keep building and a shallow reader bug stops a pull request; slow.yml runs it 10 minutes per instruction
+    # set. A job of its own beside longer ones: it adds nothing to the fast set's wall time.
+    name: Hostile-file fuzzer, 30 s smoke run (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - run: tests/fuzz/run.sh 30 avx2 4
+      - name: Upload the inputs it found
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings-smoke
+          path: |
+            build/fuzz/crashes-avx2/
+            build/fuzz/logs-avx2/
+          if-no-files-found: ignore
+          retention-days: 30
+
   amalgamation:
     name: Single-file core (tools/amalgamate.py, gcc and clang)
     runs-on: ubuntu-latest

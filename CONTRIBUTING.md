@@ -97,6 +97,33 @@ done
 `--param=asan-use-after-return=0` keeps ASan's fake stack (32-byte aligned frames) away from the AVX-512
 kernels' 64-byte stack columns.
 
+### Fuzzing the reader
+
+`tests/fuzz/fuzz_hostile.c` reads files nobody vouches for. It takes small valid files, changes bytes in them
+(flips, boundary values, cuts, inserts, bytes of another file, with extra weight on the header and the trailer)
+and reads every result through the whole read surface of a core built with ASan + UBSan: open with and without
+CRC verification, the file facts, `aura_read` in the table, levels and depth views with time windows and row
+filters, `aura_scan_*`, the replay arrays with the batched apply and the inline step, and the stored-form block
+and depth reads. It also checks that every buffer a result hands out is as long as the result says. A sanitizer
+report, a result that would mislead a binding, or a read of more than 30 seconds stops the worker and saves the
+input. One command from the repository root builds it (gcc by default, `CC=clang` for clang), makes the seeds and
+runs it:
+
+```bash
+tests/fuzz/run.sh 600 avx2 4     # seconds, AURA_ISA, worker processes; exit status 1 when something was found
+tests/fuzz/run.sh 600 scalar 4
+```
+
+The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (53 files, 1.2 MB) from the test
+suite's generators, so they change with the format. A run is repeatable: worker `w` uses seed number
+`AURA_FUZZ_SEED + w` (default 1), and the same number gives the same inputs and read options in the same order.
+A saved input is named `<why>-s<seed number>-e<execution>`; `fuzz_hostile --file <seed number> <input>` reads it
+again with that execution's options. Work files go to `build/fuzz/` (`AURA_FUZZ_DIR`).
+
+A finding is fixed in the reader with a check that fails cleanly, and gets a test that fails without the fix: a
+test in `python/tests/`, or the input itself (minimised) as `tests/fuzz/regress/<name>.bin`, which `run.sh`
+reads before every run.
+
 ### Continuous integration
 
 Two workflows run on GitHub's standard hosted runners.
@@ -104,11 +131,13 @@ Two workflows run on GitHub's standard hosted runners.
 - `ci.yml`, the fast set, runs on every push to `main` and every pull request (target: under 10 minutes):
   build and tests on Linux x86-64, Linux arm64 and `macos-latest` (Apple Silicon) with the Rust and Python
   bindings, gcc and clang with `-Werror`, the single-file build, `cargo fmt` and clippy, and one sanitizer build
-  (ASan + UBSan, x86-64, AVX2) so a memory error stops a pull request. It also prints the size of the Python
+  (ASan + UBSan, x86-64, AVX2) so a memory error stops a pull request. A 30-second run of the hostile-file
+  fuzzer (see "Fuzzing the reader" above) is a job of its own. It also prints the size of the Python
   package against its soft cap (`tools/python_line_cap.py`: warns above 600 lines, would fail above 800;
   warn only for now, set `ENFORCE = True` in that file to make it fail).
 - `slow.yml`, the slow set: the other sanitizer builds (x86-64 scalar and three on arm64), the hostile-file tests
-  under sanitizers, the whole suites on the scalar code and every instruction-set comparison, the order-book
+  under sanitizers, the hostile-file fuzzer for 10 minutes per instruction set (x86-64; a finding fails the job
+  and its inputs are uploaded as an artifact), the whole suites on the scalar code and every instruction-set comparison, the order-book
   sweep, wheels and a benchmark smoke run (`bench/run.py --only t01_pub_trades`, no timing claims). It runs
   nightly on `main`, by hand, and on a pull request that carries the label `run-slow`.
 
