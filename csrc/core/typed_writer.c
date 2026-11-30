@@ -936,21 +936,78 @@ static int stage_number(const TypedIn *t, uint32_t i, int64_t r, double *out) {
     return 0;
 }
 
-/* _slot_order: the stored order of the columns, from the data alone (the file keeps each column's position).
-   A predictor refers only to earlier columns, so: the time column; booleans, text, 16-byte ids and integer
-   codes of a few values (what other columns are predicted under); numbers, a column that lies between others
-   of its series (an open, a close) before one that bounds them (a high, a low); raw floats and float bit
-   patterns last, so a computed float can refer to every exact column. Ties keep the caller's order. */
 /* DEBT(planner-constant): the 256-row spread sample, "at most 8 distinct values" for a code, and "within
    1/16 of each other on 3 rows in 4" for one series are ported from the Python binding's _slot_order (design
    D13); phase 3 replaces them with priced choices */
 #define ORDER_SAMPLE 256
+/* The bytes of staged row r of caller column i (text: its bytes; else its fixed width), or NULL under a null */
+static const uint8_t *stage_row(const TypedIn *t, uint32_t i, int64_t r, int64_t *len) {
+    const TStage *s = &t->st[i];
+    if (t->types[i].type == AURA_T_NULL || (s->nulls && s->nulls[r])) { *len = 0; return NULL; }
+    if (s->offs) { *len = s->offs[r + 1] - s->offs[r]; return s->data + s->offs[r]; }
+    uint32_t w = lt_width(&t->types[i]);
+    *len = w;
+    return s->data + (size_t)r * w;
+}
+
+/* The order key of a column among the columns of its tier and series: what its own history costs on the first
+   ORDER_SAMPLE + 1 rows, so that a column that is cheap on its own comes first and a costlier one can refer to
+   it: for numbers the bits of each step in the column's stored units (ticks at its scale; for raw floats the
+   step in units of the last place of the larger value), for other columns the number of rows that differ from
+   the row before. A value of the data only, so the order does not depend on the caller's. */
+static double order_key(const TypedIn *t, uint32_t i, int64_t n, int tier) {
+    int64_t k = n < ORDER_SAMPLE + 1 ? n : ORDER_SAMPLE + 1;
+    double key = 0.0;
+    if (tier == 1) {
+        for (int64_t r = 1; r < k; r++) {
+            int64_t la, lb;
+            const uint8_t *pa = stage_row(t, i, r - 1, &la), *pb = stage_row(t, i, r, &lb);
+            key += (pa == NULL) != (pb == NULL) || la != lb || (pa && memcmp(pa, pb, (size_t)la) != 0);
+        }
+        return key;
+    }
+    const TPlan *p = &t->plan[i];
+    if (tier == 3) {
+        /* raw floats: the larger magnitudes first (a total before its parts, a volume before its share) */
+        for (int64_t r = 0; r < k; r++) {
+            double a;
+            if (stage_number(t, i, r, &a) && a != 0.0) key -= log2(fabs(a));
+        }
+        return key;
+    }
+    for (int64_t r = 1; r < k; r++) {
+        double a, b;
+        if (!stage_number(t, i, r - 1, &a) || !stage_number(t, i, r, &b)) continue;
+        double d = fabs(b - a), u;
+        if (tier == 3 || p->scale > 18) {
+            double m = fabs(a) > fabs(b) ? fabs(a) : fabs(b);
+            int ex = 0;
+            (void)frexp(m, &ex);
+            u = m > 0 ? ldexp(1.0, ex - 53) : 1.0;
+        } else {
+            u = 1.0 / P10D[p->scale];
+        }
+        key += log2(1.0 + d / u);
+    }
+    return key;
+}
+
+/* _slot_order: the stored order of the columns, from the data alone (the file keeps each column's position).
+   A predictor refers only to earlier columns, so: the time column; booleans, text, 16-byte ids and integer
+   codes of a few values (what other columns are predicted under); numbers, a column that lies between others
+   of its series (an open, a close) before one that bounds them (a high, a low); raw floats and float bit
+   patterns last, so a computed float can refer to every exact column. Ties are broken by order_key, then by
+   the caller's order. The planner may still move a column behind another for a relation (5.4). */
 static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
     uint32_t nc = t->n;
     int *tier = (int *)calloc(nc, sizeof(int)), *dom = (int *)calloc(nc, sizeof(int));
+    double *key = (double *)calloc(nc, sizeof(double));
     double *sv = (double *)malloc(sizeof(double) * nc * ORDER_SAMPLE);
     uint8_t *ok = (uint8_t *)calloc((size_t)nc * ORDER_SAMPLE, 1), *sampled = (uint8_t *)calloc(nc, 1);
-    if (!tier || !dom || !sv || !ok || !sampled) { free(tier); free(dom); free(sv); free(ok); free(sampled); return AURA_ERR_NOMEM; }
+    if (!tier || !dom || !sv || !ok || !sampled || !key) {
+        free(tier); free(dom); free(sv); free(ok); free(sampled); free(key);
+        return AURA_ERR_NOMEM;
+    }
     int64_t k = n < ORDER_SAMPLE ? n : ORDER_SAMPLE;
     int64_t rows[ORDER_SAMPLE];
     int64_t nr = 0;
@@ -1004,20 +1061,22 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
             if (m >= 8 && near * 4 >= m * 3 && (ge || le)) dom[i]++;
         }
     }
-    /* stable sort by (tier, dom, caller index) */
+    for (uint32_t i = 0; i < nc; i++) if ((int32_t)i != ts) key[i] = order_key(t, i, n, tier[i]);
+    /* stable sort by (tier, dom, key, caller index) */
     for (uint32_t i = 0; i < nc; i++) t->perm[i] = i;
     for (uint32_t i = 1; i < nc; i++) {
         uint32_t x = t->perm[i];
         int64_t j = (int64_t)i - 1;
         while (j >= 0) {
             uint32_t y = t->perm[j];
-            if (tier[y] < tier[x] || (tier[y] == tier[x] && dom[y] <= dom[x])) break;
+            if (tier[y] < tier[x] || (tier[y] == tier[x] && (dom[y] < dom[x] || (dom[y] == dom[x] && key[y] <= key[x]))))
+                break;
             t->perm[j + 1] = y;
             j--;
         }
         t->perm[j + 1] = x;
     }
-    free(tier); free(dom); free(sv); free(ok); free(sampled);
+    free(tier); free(dom); free(sv); free(ok); free(sampled); free(key);
     return AURA_OK;
 }
 
@@ -1341,6 +1400,31 @@ static int typed_feed(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_
         r0 += k;
         n -= k;
     }
+    return AURA_OK;
+}
+
+/* The container writer's planner moved inner column perm[j] to j: the inner columns' state follows */
+static int typed_apply_order(TypedIn *t, const uint32_t *perm) {
+    uint32_t nc = t->n;
+    uint32_t *op = (uint32_t *)malloc(sizeof(uint32_t) * nc);
+    void **ob = (void **)malloc(sizeof(void *) * nc * 3);
+    int64_t *otp = (int64_t *)malloc(sizeof(int64_t) * nc);
+    uint8_t (*ot16)[16] = (uint8_t (*)[16])malloc(16 * (size_t)nc);
+    if (!op || !ob || !otp || !ot16) { free(op); free(ob); free(otp); free(ot16); return AURA_ERR_NOMEM; }
+    for (uint32_t j = 0; j < nc; j++) {
+        op[j] = t->perm[j];
+        ob[j] = t->cv_buf[j]; ob[nc + j] = t->cv_null[j]; ob[2 * nc + j] = t->cv_hi[j];
+        if (t->tf_prev) otp[j] = t->tf_prev[j];
+        if (t->tf_prev16) memcpy(ot16[j], t->tf_prev16[j], 16);
+    }
+    for (uint32_t j = 0; j < nc; j++) {
+        uint32_t o = perm[j];
+        t->perm[j] = op[o];
+        t->cv_buf[j] = ob[o]; t->cv_null[j] = (uint8_t *)ob[nc + o]; t->cv_hi[j] = (int64_t *)ob[2 * nc + o];
+        if (t->tf_prev) t->tf_prev[j] = otp[o];
+        if (t->tf_prev16) memcpy(t->tf_prev16[j], ot16[o], 16);
+    }
+    free(op); free(ob); free(otp); free(ot16);
     return AURA_OK;
 }
 

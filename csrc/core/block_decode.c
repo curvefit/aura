@@ -369,6 +369,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     int8_t  ref_shift[AURA_MAX_COLUMNS] = {0};
     uint8_t fexpr_k[AURA_MAX_COLUMNS] = {0};
     int64_t seed0[AURA_MAX_COLUMNS] = {0}, seed1[AURA_MAX_COLUMNS] = {0};
+    int64_t fol_down[AURA_MAX_COLUMNS], fol_m[AURA_MAX_COLUMNS]; /* FOLLOW: seed0 x[0], seed1 up (or the other value) */
+    uint8_t fol_form[AURA_MAX_COLUMNS];
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
@@ -390,6 +392,19 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         } else if (op == AURA_OP_GRID) {
             seed0[i] = br_sv(&r);
             if (n >= 2) seed1[i] = br_sv(&r);
+        } else if (op == AURA_OP_FOLLOW) {
+            uint8_t f = br_u8(&r);
+            if (r.err || f > FOLLOW_FLAGS || (f >= FOLLOW_GAPS && sl->ref_a == AURA_NO_COLUMN)) goto fail;
+            fol_form[i] = f;
+            if (f >= FOLLOW_GAPS) { seed1[i] = br_sv(&r); fol_down[i] = br_sv(&r); }
+            seed0[i] = br_sv(&r);
+            if (f == FOLLOW_CHANGES) seed1[i] = br_sv(&r);
+            fol_m[i] = n - 1;
+            if (f == FOLLOW_GAPS) {
+                uint64_t m = br_uv(&r);
+                if (r.err || m > (uint64_t)(n - 1)) goto fail; /* at most one exception per row after the first */
+                fol_m[i] = (int64_t)m;
+            }
         }
         if (op_has_ref_shift(op)) {
             int64_t k = br_sv(&r);
@@ -743,6 +758,42 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     } else {
                         for (int64_t k = 0; k < n; k++) xv[k] = wadd(xv[k], scale10(va[k], ks));
                     }
+                }
+            } else if (op == AURA_OP_FOLLOW) {
+                uint8_t f = fol_form[i];
+                int64_t items = fol_m[i];
+                const uint8_t *lctx = (f != FOLLOW_GAPS && nctx > 1) ? ctx_buf : NULL;
+                int lnctx = f != FOLLOW_GAPS ? nctx : 1;
+                int64_t *dst = f == FOLLOW_STEPS ? xv + 1 : res_buf;
+                if (items > 0 && DEC_LANE(&r, dst, NULL, 0, lctx, lnctx, items, &is_const) < 0) goto fail;
+                else if (items <= 0 && skip_lane(&r) < 0) goto fail; /* the encoder writes a lane even for 0 items */
+                if (f == FOLLOW_STEPS) {
+                    simd_prefix_sum_i64(xv, n, seed0[i], items > 0 && is_const);
+                } else if (f == FOLLOW_CHANGES) {
+                    /* two values: a change swaps them */
+                    int64_t cur = seed0[i], t = seed0[i] ^ seed1[i];
+                    xv[0] = cur;
+                    for (int64_t k = 1; k < n; k++) {
+                        cur ^= t & (0 - (res_buf[k - 1] & 1));
+                        xv[k] = cur;
+                    }
+                } else {
+                    /* the rule from the reference's moves; flag[k] marks the rows where it fails */
+                    uint8_t *flag = spc_buf;
+                    if (f == FOLLOW_FLAGS) {
+                        for (int64_t k = 1; k < n; k++) flag[k] = (uint8_t)(res_buf[k - 1] & 1);
+                    } else {
+                        memset(flag, 0, (size_t)n);
+                        int64_t row = 0;
+                        for (int64_t e = 0; e < items; e++) {
+                            int64_t room = n - 2 - row; /* the largest gap that keeps the row inside the block */
+                            if (room < 0 || (uint64_t)res_buf[e] > (uint64_t)room) goto fail;
+                            row += 1 + res_buf[e];
+                            flag[row] = 1;
+                        }
+                    }
+                    xv[0] = seed0[i];
+                    follow_fill(xv, col_i64[sl->ref_a], n, flag, seed1[i], fol_down[i]);
                 }
             } else if (op == AURA_OP_FLOAT_EXPR) {
                 if (DEC_LANE(&r, res_buf, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;

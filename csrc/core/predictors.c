@@ -18,6 +18,7 @@ static inline int column_null_lane(const AuraColumn *sl) {
         case AURA_OP_STEP: case AURA_OP_GRID: case AURA_OP_SIGNED_STEP: case AURA_OP_FLIP:
         case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
         case AURA_OP_KEY_STEP: case AURA_OP_KEY_STATE: case AURA_OP_DELTA_DIFF: case AURA_OP_FLOAT_EXPR:
+        case AURA_OP_FOLLOW:
             return 1;
         default:
             return 0;
@@ -323,6 +324,87 @@ static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, co
     kht_free(&h);
     return 0;
 }
+/* ---- FOLLOW (5.1): a column of at most two values in a block ----------------------------------------
+   The block's form: its steps (any values), its changes (two values), or the rule "the value `up` where ref_a rose
+   from the row before, `down` where it fell, the row before's value where it did not move" with the rows where the
+   rule fails listed as gaps (no entropy decode per row) or flagged in a 0/1 lane that takes contexts. */
+#ifndef AURA_VARIANT /* constants: once */
+enum { FOLLOW_STEPS = 0, FOLLOW_CHANGES = 1, FOLLOW_GAPS = 2, FOLLOW_FLAGS = 3 };
+#endif
+
+/* The rule's value on row k >= 1, from the reference and the row before's value */
+static inline int64_t follow_rule(const int64_t *a, int64_t k, int64_t prev, int64_t up, int64_t down) {
+    return a[k] > a[k - 1] ? up : (a[k] < a[k - 1] ? down : prev);
+}
+
+#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
+typedef struct { uint8_t form; int64_t x0, y, up, down, m, changes; } FollowBlock;
+
+/* The form of a block of n values x (reference a, or NULL) for the planned form `planned` (1, 2 or 3): steps when
+   the block holds more than two values; else the rule's form when it lists fewer rows than the changes do (a count
+   that falls out of one pass), else the changes. Which value goes with a rise is the assignment with fewer
+   exceptions, decided on the block itself. */
+static void follow_block(const int64_t *x, const int64_t *a, int64_t n, int planned, FollowBlock *fb) {
+    memset(fb, 0, sizeof(*fb));
+    fb->form = FOLLOW_CHANGES;
+    if (n <= 0) return;
+    int64_t x0 = x[0], y = x0;
+    for (int64_t k = 1; k < n; k++) {
+        if (x[k] == x0 || x[k] == y) continue;
+        if (y != x0) { fb->form = FOLLOW_STEPS; fb->x0 = x0; return; }
+        y = x[k];
+    }
+    fb->x0 = x0;
+    fb->y = y;
+    int64_t c = 0, e1 = 0, e2 = 0;
+    for (int64_t k = 1; k < n; k++) {
+        c += x[k] != x[k - 1];
+        if (a) {
+            e1 += x[k] != follow_rule(a, k, x[k - 1], x0, y);
+            e2 += x[k] != follow_rule(a, k, x[k - 1], y, x0);
+        }
+    }
+    fb->changes = c;
+    if (!a || planned < FOLLOW_GAPS) return;
+    fb->up = e2 < e1 ? y : x0;
+    fb->down = e2 < e1 ? x0 : y;
+    fb->m = e2 < e1 ? e2 : e1;
+    if (fb->m < c) fb->form = (uint8_t)planned;
+}
+
+/* The lane items of the block's form; returns their number */
+static int64_t follow_items(const int64_t *x, const int64_t *a, int64_t n, const FollowBlock *fb, int64_t *r) {
+    if (n <= 1) return 0;
+    int64_t j = 0, last = 0;
+    switch (fb->form) {
+    case FOLLOW_STEPS:
+        for (int64_t k = 1; k < n; k++) r[k - 1] = wdiff(x[k], x[k - 1]);
+        return n - 1;
+    case FOLLOW_CHANGES:
+        for (int64_t k = 1; k < n; k++) r[k - 1] = x[k] != x[k - 1];
+        return n - 1;
+    case FOLLOW_FLAGS:
+        for (int64_t k = 1; k < n; k++) r[k - 1] = x[k] != follow_rule(a, k, x[k - 1], fb->up, fb->down);
+        return n - 1;
+    default: /* FOLLOW_GAPS: row of exception e = row(e-1) + 1 + gap, row(-1) = 0 */
+        for (int64_t k = 1; k < n; k++)
+            if (x[k] != follow_rule(a, k, x[k - 1], fb->up, fb->down)) { r[j++] = k - last - 1; last = k; }
+        return j;
+    }
+}
+#endif
+
+/* Reader: rows 1 .. n-1 of a rule form from the reference and one 0/1 flag per row (flag[k] for row k), x[0] set */
+static inline void follow_fill(int64_t *restrict x, const int64_t *restrict a, int64_t n, const uint8_t *restrict flag,
+                               int64_t up, int64_t down) {
+    int64_t cur = x[0], t = up ^ down;
+    for (int64_t k = 1; k < n; k++) {
+        int64_t u = a[k] > a[k - 1] ? up : (a[k] < a[k - 1] ? down : cur);
+        cur = u ^ (t & (0 - (int64_t)(flag[k] & 1)));
+        x[k] = cur;
+    }
+}
+
 static inline uint64_t ord64(uint64_t u) { return (u >> 63) ? ~u : (u ^ (1ULL << 63)); }
 static inline uint64_t unord64(uint64_t o) { return (o >> 63) ? (o ^ (1ULL << 63)) : ~o; }
 static inline uint32_t ord32(uint32_t u) { return (u >> 31) ? ~u : (u ^ 0x80000000u); }
@@ -444,7 +526,7 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
     const int64_t *cv = col_i64[sl->ctx_column];
     int seeded = (sl->pred_op == AURA_OP_STEP || sl->pred_op == AURA_OP_SIGNED_STEP ||
                   sl->pred_op == AURA_OP_FLIP || sl->pred_op == AURA_OP_DIFF_PREV ||
-                  sl->pred_op == AURA_OP_DELTA_DIFF) ? 1
+                  sl->pred_op == AURA_OP_DELTA_DIFF || sl->pred_op == AURA_OP_FOLLOW) ? 1
                : (sl->pred_op == AURA_OP_GRID ? 2 : 0);
     int64_t mlen = n - seeded;
     if (mlen <= 0) { *out_nctx = 1; return; }
