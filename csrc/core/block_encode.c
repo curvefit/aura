@@ -526,10 +526,11 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         } else if (op == AURA_OP_FOLLOW) {
             const int64_t *va = sl->ref_a != AURA_NO_COLUMN ? col_i64[sl->ref_a] : NULL;
             lane_n = follow_items(xv, va, n, &fol[i], res_buf);
-            /* the form changes from block to block, so the lane is coded without the first block's hint; a gap
-               lane has no contexts (its items are not rows) */
-            ih = NULL;
-            oh = NULL;
+            /* the first block's lane hint is kept for the blocks in the planned form (the form can change from
+               block to block); a gap lane has no contexts (its items are not rows) */
+            int planned = (sl->pred_param >= FOLLOW_CHANGES && sl->pred_param <= FOLLOW_FLAGS) ? sl->pred_param
+                        : (va ? FOLLOW_GAPS : FOLLOW_CHANGES);
+            if (fol[i].form != planned) { ih = NULL; oh = NULL; }
             if (fol[i].form == FOLLOW_GAPS) nctx = 1;
         }
 
