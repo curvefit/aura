@@ -582,8 +582,8 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
         const AuraLogical *ty = &t->types[i];
         TStage *s = &t->st[i];
         int64_t have = t->st_rows, j0 = a->offset + r0;
-        int has_null = 0;
-        for (int64_t r = 0; r < n && !has_null; r++) has_null = ty->type == AURA_T_NULL || in_null(a, j0 + r);
+        int has_null = ty->type == AURA_T_NULL;
+        for (int64_t r = 0; a->validity && r < n && !has_null; r++) has_null = in_null(a, j0 + r);
         if (has_null || s->nulls) {
             int fresh = s->nulls == NULL;
             if (grow((void **)&s->nulls, &s->ncap, have + n, 1) != AURA_OK) return AURA_ERR_NOMEM;
@@ -611,7 +611,7 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
             for (int64_t r = 0; r < n; r++) s->data[have + r] = (uint8_t)(!in_null(a, j0 + r) && in_bool(a, j0 + r));
         } else {
             memcpy(s->data + (size_t)have * w, (const uint8_t *)a->values + (size_t)j0 * w, (size_t)n * w);
-            for (int64_t r = 0; r < n; r++)  /* the value under a null is not the caller's: zero it */
+            for (int64_t r = 0; has_null && r < n; r++)  /* the value under a null is not the caller's: zero it */
                 if (in_null(a, j0 + r)) memset(s->data + (size_t)(have + r) * w, 0, w);
         }
     }

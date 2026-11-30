@@ -316,6 +316,10 @@ print(top["bid_px"].shape)                       # (messages, 5): best five bids
   It keeps the resting book while it encodes, and each block starts with a compact copy of the book,
   so `depth=K` works from any point in the file. `depth=` returns the time column plus `bid_px`,
   `bid_qty`, `ask_px` and `ask_qty`, best level first.
+- **Roles.** Name the columns (`ts=`, `side=`, `price=`, `qty=`, `snapshot=`) or let the core find them
+  from their types and values: the side holds two values whose prices lie below and above each other,
+  the price is the column that splits them, the quantity is never negative; names only break ties.
+  When nothing is named and no book is found, the table is stored as it is; `aura.info` says which.
 - **Messages.** A *message* is a run of rows with the same time in which bids come before asks; a row
   that goes from ask back to bid starts a new one.
 - **Snapshots in an update stream.** Rows with a true `is_snapshot` column replace the book.
@@ -324,7 +328,8 @@ print(top["bid_px"].shape)                       # (messages, 5): best five bids
   recognises the layout, stores it as an order book, and `aura.read` returns the same wide table.
   Pass `fold=False` to store the columns as they are.
 
-In Rust, `Schema::book` and `ReadBuilder::depth` do the same; see
+In Rust, `WriteOptions::book` (with `Book::new().side(..)` and the other roles) and `ReadBuilder::depth` do the
+same, and the CLI rewrites a table as a book with `aura write in.aura out.aura --book`; see
 [`examples/order_book.rs`](examples/order_book.rs).
 
 ## How it works

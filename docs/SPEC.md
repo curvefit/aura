@@ -1354,7 +1354,8 @@ name words are one table in `planner.c`, general words only):
    message columns (a sequence number and a time that grow together cut the same messages).
 2. Side and price, together: a side candidate is a `BOOL`, integer, `STRING` or `BINARY` column without nulls that
    holds two values; a price candidate is a number column without nulls (integers, uint64 below 2^63, exact
-   decimal floats, decimals within int64). On every row of the table, each row is compared
+   decimal floats, decimals within int64), judged on the first `max(block_rows, 65536)` rows (the default block; what is chosen
+   is then checked on every row). Each row is compared
    with the price of the latest row of the other side value (equal prices skipped); a pair splits the side values
    when more of the comparisons of one value put it below, and more of the other's put it above, than a fair coin
    would: by more than three of its standard deviations (`k / 2 + 1.5 * sqrt(k)` of `k` comparisons). Its score is the smaller of those two shares; of the pairs that leave a quantity candidate (4), the one
