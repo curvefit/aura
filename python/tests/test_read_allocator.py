@@ -130,6 +130,37 @@ def test_a_read_of_level_columns_alone_builds_no_list_of_messages(monkeypatch) -
     assert took[2] >= took[1] + 2 * 8 * rows, took  # the message column and the list
 
 
+def test_a_window_decodes_the_blocks_that_can_hold_its_rows(monkeypatch) -> None:
+    """Times out of order (two days appended, the later one first) give one block whose range spans every other
+    block's, so the first and the last block that meet a window lie far apart. The blocks between them that
+    cannot hold a row of the window are not decoded: the read takes from the allocator the rows of the blocks
+    that meet it (here three of forty), not the span (a window of 1% of the rows decoded half of such a file)."""
+    block, blocks = 4096, 40
+    n = block * blocks
+    half = n // 2
+    t0 = 1_700_000_000_000
+    later = t0 + 86_400_000 + np.arange(half, dtype=np.int64) * 100
+    earlier = t0 + np.arange(n - half, dtype=np.int64) * 100
+    ts = np.concatenate([later[: half - 7], earlier, later[half - 7:]])  # the step back is inside a block
+    rng = np.random.default_rng(5)
+    t = {"ts": ts, "px": np.round(100 + np.cumsum(rng.integers(-3, 4, n)) * 0.01, 2), "qty": rng.integers(0, 1000, n)}
+    data = aura.write_bytes(t, block_size=block)
+    assert aura.info(data)["blocks"] == blocks
+    lo, hi = int(earlier[len(earlier) // 2]), int(earlier[len(earlier) // 2 + block // 2])
+    sel = (ts >= lo) & (ts <= hi)
+    strict = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+    got = aura.read(data, start=lo, end=hi)
+    for k in t:
+        assert np.array_equal(got[k], t[k][sel]), k
+    # the block of the step back, and the one or two the window lies in: 3 columns of 8 bytes, decoded and gathered
+    assert strict.nbytes <= 3 * block * 3 * 8 * 2 + 64 * 192, strict.nbytes
+    got = aura.read(data, start=lo, end=hi, where={"qty": [int(v) for v in np.unique(t["qty"][sel])[:5]]})
+    keep = sel & np.isin(t["qty"], np.unique(t["qty"][sel])[:5])
+    for k in t:
+        assert np.array_equal(got[k], t[k][keep]), k
+
+
 def test_a_results_memory_is_in_arrows_pool_while_it_lives() -> None:
     t = _table(200_000)
     data = aura.write_bytes(t)

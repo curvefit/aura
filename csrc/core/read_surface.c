@@ -467,6 +467,16 @@ static int window_bound(const AuraFile *f, Window *W, const AuraValue *v, int up
 
 /* Bounds of a window, and the blocks [*b0, *b1) that may hold its rows (the span of the blocks whose time range
    meets it) */
+/* Block b can hold a row of the window (by the block's smallest and largest time): 1, 0, or an error */
+static int window_meets(const AuraFile *f, const Window *W, int64_t b) {
+    int64_t mn, mx;
+    int r = block_range(f, &W->t, b, &mn, &mx);
+    if (r <= 0) return r;
+    if (W->t.isf) return !(ts_stored_f(&W->t, mx) < W->lo.d) && !(ts_stored_f(&W->t, mn) > W->hi.d);
+    if (W->t.order == AURA_ORDER_UINT64) return (uint64_t)mx >= (uint64_t)W->ilo && (uint64_t)mn <= (uint64_t)W->ihi;
+    return mx >= W->ilo && mn <= W->ihi;
+}
+
 static int window_open(const AuraFile *f, const AuraValue *start, const AuraValue *end, Window *W, int64_t *b0,
                        int64_t *b1) {
     memset(W, 0, sizeof *W);
@@ -499,18 +509,33 @@ static int window_open(const AuraFile *f, const AuraValue *start, const AuraValu
     if (!W->active) return AURA_OK;
     int64_t first = -1, last = -1;
     for (int64_t b = 0; b < f->nblocks; b++) {
-        int64_t mn, mx;
-        int r = block_range(f, &W->t, b, &mn, &mx);
-        if (r < 0) return r;
-        if (!r) continue;
-        int meets;
-        if (W->t.isf) meets = !(ts_stored_f(&W->t, mx) < W->lo.d) && !(ts_stored_f(&W->t, mn) > W->hi.d);
-        else if (W->t.order == AURA_ORDER_UINT64) meets = (uint64_t)mx >= (uint64_t)W->ilo && (uint64_t)mn <= (uint64_t)W->ihi;
-        else meets = mx >= W->ilo && mn <= W->ihi;
+        int meets = window_meets(f, W, b);
+        if (meets < 0) return meets;
         if (meets) { if (first < 0) first = b; last = b; }
     }
     if (first < 0) { *b0 = *b1 = 0; W->empty = 1; }
     else { *b0 = first; *b1 = last + 1; }
+    return AURA_OK;
+}
+
+/* The blocks of [b0, b1) that can hold a row of the window, one byte each (*run, the caller's to free; NULL when
+   every one can). Times that are not in order (two days appended the later one first, a late snapshot) give a
+   block whose range spans the others': the window's first and last block then lie far apart, and the blocks
+   between them that cannot hold a row are not decoded (a window of 1% of the rows read half of such a file). */
+static int window_runs(const AuraFile *f, const Window *W, int64_t b0, int64_t b1, uint8_t **run) {
+    *run = NULL;
+    if (!W->active || b1 - b0 < 3) return AURA_OK; /* the first and the last block of the span meet it */
+    uint8_t *m = (uint8_t *)malloc((size_t)(b1 - b0));
+    if (!m) return AURA_ERR_NOMEM;
+    int all = 1;
+    for (int64_t b = b0; b < b1; b++) {
+        int meets = window_meets(f, W, b);
+        if (meets < 0) { free(m); return meets; }
+        m[b - b0] = (uint8_t)meets;
+        all &= meets;
+    }
+    if (all) free(m);
+    else *run = m;
     return AURA_OK;
 }
 
@@ -1912,6 +1937,7 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     int bitmaps = 0;
     if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES) && !(P.o.view == AURA_VIEW_TABLE && s->num_groups))
         bitmaps = blocks_aligned(f, b0, b1);
+    if (rc == AURA_OK && !run && b1 > b0) rc = window_runs(f, &P.W, b0, b1, &run);
     if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc, &d);
     if (rc == AURA_OK) rc = build_result(&P, &d, keep, nkeep, P.o.nthreads, out);
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
