@@ -29,6 +29,7 @@
 #include "core/threading.c"
 #include "core/writer.c"
 #include "core/typed_writer.c"
+#include "core/book_input.c"
 #include "core/container.c"
 #include "core/reader.c"
 #include "core/read_surface.c"

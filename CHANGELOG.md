@@ -6,6 +6,16 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Format
 
+- Format version 9: order books in the core. The typed writer takes a book as ordinary typed columns with the
+  roles the caller knows (`AURA_W_BOOK`, `AURA_REL_ROLE`: side, price, quantity, snapshot flag, message columns,
+  level fields) and finds the others from the types and values (names only as the last tie-break); it groups
+  the rows into messages, stores columns constant within each message once per message, and folds wide
+  snapshot tables (one price and one quantity column per level) unless `AURA_W_FOLD_OFF`. A table whose roles
+  cannot be found is written as a plain table. Every column description ends with its role byte; the header
+  lists the book's derived columns (the side, a wide table's level columns), which the table view rebuilds,
+  and row filters take them by name. The Python binding's `aura:book` JSON is gone, and so are the public
+  `AURA_PRED_GROUP` / `AURA_PRED_LEVEL` filters. Rust writes books (`WriteOptions::book`), and the CLI gained
+  `aura write` (`--book`, `--side`, ...). Files of versions 1 to 8 are refused.
 - Format version 8: a `CODER_IL32` stream (the 32-way rANS coder) may hold up to 1024 symbols when its table
   log is 11 or below (256 at table log 12, as before). A lane with more than 256 symbols used to fall back to
   the single-stream coder without contexts (about 28 cycles per item against about 4); the writer now writes

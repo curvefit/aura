@@ -1,0 +1,1284 @@
+/* book_input.c: order books written through the typed writer (docs/SPEC.md 7.9). A binding hands over the book as
+   ordinary typed columns and, for what it knows, the roles (AURA_REL_ROLE: side, price, quantity, snapshot flag,
+   message columns, level fields; AURA_REL_TIME: the time). With AURA_W_BOOK every row is held until finish; then
+   the roles nobody stated are found from the types and the values (names only as the last tie-break), the rows are
+   grouped into messages (a new message where the time, the snapshot flag or a message column changes, or where the
+   side goes from ask back to bid), every other column that is constant within each message is stored once per
+   message, the side becomes the rows' groups (and a derived column that gives it back on read), and the two-level
+   schema is coded by the container writer. A table whose names and types lay out a wide snapshot table (one price
+   and one quantity column per level and side) is folded into a book the same way. When the roles cannot be found
+   (nothing stated) or the values break a book's rules (a wide table), the table is written as it is: a wrong or
+   missing role costs size, never data.
+   May call: everything before it (the typed writer's staging, planning and conversion, the container writer).
+   docs/SPEC.md: 7.9. Included by the unity file csrc/aura.c. */
+
+/* ---- Wide snapshot tables: the layout from the names and types ------------------------------------------- */
+struct BookWide {
+    uint32_t  nlev[2];     /* levels per side */
+    uint32_t *px[2];       /* caller column of the price of level k of side g */
+    uint32_t *qt[2];
+    uint8_t  *is_level;    /* per caller column */
+};
+
+static void book_wide_free(struct BookWide *b) {
+    if (!b) return;
+    for (int g = 0; g < 2; g++) { free(b->px[g]); free(b->qt[g]); }
+    free(b->is_level);
+    free(b);
+}
+
+/* One level column name (lower case) against the two layouts: <side>[s][sep]<number><seps><word> ("bid_0_price",
+   "bids[0].price", "bid0px") and <side>[s][sep]<word>[sep]<number> ("bid_price_0", "bp1"), where side is bid, ask,
+   b or a. The first layout that matches wins, as in a regular expression with these alternatives in this order:
+   side words longest first, the optional 's' and separator taken when they fit. 1 with *side (0 bid, 1 ask), *idx
+   and the word. */
+static int wide_name(const char *nm, int pat, int *side, int64_t *idx, char *word) {
+    static const char *const SIDES[] = {"bid", "ask", "b", "a"};
+    for (int a = 0; a < 4; a++) {
+        size_t la = strlen(SIDES[a]);
+        if (strncmp(nm, SIDES[a], la)) continue;
+        for (int ws = 1; ws >= 0; ws--) {
+            const char *p0 = nm + la;
+            if (ws) { if (*p0 != 's') continue; p0++; }
+            for (int wsep = 1; wsep >= 0; wsep--) {
+                const char *p = p0;
+                if (wsep) {
+                    if (pat == 0 ? !(*p == '[' || *p == '.' || *p == '_') : !(*p == '.' || *p == '_')) continue;
+                    p++;
+                }
+                if (pat == 0) { /* digits, then any of "]._", then letters to the end */
+                    const char *d = p;
+                    while (*p >= '0' && *p <= '9') p++;
+                    if (p == d || p - d > 9) continue;
+                    int64_t v = 0;
+                    for (const char *q = d; q < p; q++) v = v * 10 + (*q - '0');
+                    while (*p == ']' || *p == '.' || *p == '_') p++;
+                    const char *l = p;
+                    while (*p >= 'a' && *p <= 'z') p++;
+                    if (p == l || *p || p - l >= AURA_MAX_NAME) continue;
+                    memcpy(word, l, (size_t)(p - l));
+                    word[p - l] = 0;
+                    *side = SIDES[a][0] == 'b' ? 0 : 1;
+                    *idx = v;
+                    return 1;
+                } else { /* letters, an optional separator, digits to the end */
+                    const char *l = p;
+                    while (*p >= 'a' && *p <= 'z') p++;
+                    if (p == l || p - l >= AURA_MAX_NAME) continue;
+                    const char *le = p;
+                    if (*p == '.' || *p == '_') p++;
+                    const char *d = p;
+                    while (*p >= '0' && *p <= '9') p++;
+                    if (p == d || *p || p - d > 9) continue;
+                    int64_t v = 0;
+                    for (const char *q = d; q < p; q++) v = v * 10 + (*q - '0');
+                    memcpy(word, l, (size_t)(le - l));
+                    word[le - l] = 0;
+                    *side = SIDES[a][0] == 'b' ? 0 : 1;
+                    *idx = v;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* A table is a wide snapshot table when one of the two name layouts covers, on both sides, at least 2 levels with
+   consecutive numbers, each with one price and one quantity column, the prices all of one type (FLOAT64 or INT64,
+   held plainly) and the quantities too. Then every row is held until finish (book_wide). */
+static int book_wide_detect(TypedIn *t) {
+    const uint32_t n = t->n;
+    int64_t *gi = (int64_t *)malloc(sizeof(int64_t) * n);
+    int8_t *gs = (int8_t *)malloc(n), *gk = (int8_t *)malloc(n);
+    if (!gi || !gs || !gk) { free(gi); free(gs); free(gk); return AURA_ERR_NOMEM; }
+    int rc = AURA_OK;
+    for (int pat = 0; pat < 2 && !t->wide; pat++) {
+        int any = 0, ok = 1;
+        for (uint32_t c = 0; c < n; c++) {
+            char low[AURA_MAX_NAME], word[AURA_MAX_NAME];
+            size_t k = 0;
+            for (; t->names[c][k] && k < AURA_MAX_NAME - 1; k++) {
+                char ch = t->names[c][k];
+                low[k] = (char)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+            }
+            low[k] = 0;
+            int side;
+            int64_t idx;
+            gk[c] = -1;
+            if (!wide_name(low, pat, &side, &idx, word)) continue;
+            int kind = word_in(word, W_WIDE_PRICE) ? 0 : word_in(word, W_WIDE_QTY) ? 1 : -1;
+            if (kind < 0) continue;
+            for (uint32_t q = 0; q < c; q++)
+                if (gk[q] == kind && gs[q] == side && gi[q] == idx) ok = 0; /* one level, two price columns */
+            gs[c] = (int8_t)side;
+            gi[c] = idx;
+            gk[c] = (int8_t)kind;
+            any = 1;
+        }
+        if (!any || !ok) continue;
+        /* per side: consecutive numbers from the smallest, a price and a quantity at each, at least 2 levels */
+        int64_t lo[2] = {INT64_MAX, INT64_MAX}, hi[2] = {-1, -1};
+        uint32_t cnt[2][2] = {{0, 0}, {0, 0}};
+        for (uint32_t c = 0; c < n; c++) {
+            if (gk[c] < 0) continue;
+            if (gi[c] < lo[gs[c]]) lo[gs[c]] = gi[c];
+            if (gi[c] > hi[gs[c]]) hi[gs[c]] = gi[c];
+            cnt[gs[c]][gk[c]]++;
+        }
+        for (int g = 0; g < 2 && ok; g++)
+            if (hi[g] < 0 || cnt[g][0] != cnt[g][1] || cnt[g][0] < 2 || (int64_t)cnt[g][0] != hi[g] - lo[g] + 1) ok = 0;
+        /* one type for all prices and one for all quantities, double or int64 held plainly */
+        int ty[2] = {-1, -1};
+        for (uint32_t c = 0; c < n && ok; c++) {
+            if (gk[c] < 0) continue;
+            const AuraLogical *lg = &t->types[c];
+            if ((lg->type != AURA_T_FLOAT64 && lg->type != AURA_T_INT64) || lg->hold != AURA_HOLD_PLAIN) ok = 0;
+            else if (ty[gk[c]] < 0) ty[gk[c]] = lg->type;
+            else if (ty[gk[c]] != lg->type) ok = 0;
+        }
+        if (!ok) continue;
+        struct BookWide *b = (struct BookWide *)calloc(1, sizeof(struct BookWide));
+        if (!b) { rc = AURA_ERR_NOMEM; break; }
+        b->is_level = (uint8_t *)calloc(n, 1);
+        for (int g = 0; g < 2; g++) {
+            b->nlev[g] = cnt[g][0];
+            b->px[g] = (uint32_t *)malloc(sizeof(uint32_t) * cnt[g][0]);
+            b->qt[g] = (uint32_t *)malloc(sizeof(uint32_t) * cnt[g][0]);
+        }
+        if (!b->is_level || !b->px[0] || !b->px[1] || !b->qt[0] || !b->qt[1]) { book_wide_free(b); rc = AURA_ERR_NOMEM; break; }
+        for (uint32_t c = 0; c < n; c++) {
+            if (gk[c] < 0) continue;
+            uint32_t k = (uint32_t)(gi[c] - lo[gs[c]]);
+            (gk[c] ? b->qt : b->px)[gs[c]][k] = c;
+            b->is_level[c] = 1;
+        }
+        t->wide = b;
+        t->hold_all = 1;
+    }
+    free(gi); free(gs); free(gk);
+    return rc;
+}
+
+/* ---- Staged values ---------------------------------------------------------------------------------------- */
+/* Rows a and b of staged column c hold the same value (bit patterns; text bytes; two nulls are the same) */
+static int st_same(const TypedIn *t, uint32_t c, int64_t a, int64_t b) {
+    const TStage *s = &t->st[c];
+    int na = s->nulls && s->nulls[a], nb = s->nulls && s->nulls[b];
+    if (na || nb) return na == nb;
+    if (t->types[c].type == AURA_T_NULL) return 1;
+    if (s->offs) {
+        int64_t la = s->offs[a + 1] - s->offs[a], lb = s->offs[b + 1] - s->offs[b];
+        return la == lb && (la == 0 || !memcmp(s->data + s->offs[a], s->data + s->offs[b], (size_t)la));
+    }
+    uint32_t w = lt_width(&t->types[c]);
+    return !memcmp(s->data + (size_t)a * w, s->data + (size_t)b * w, w);
+}
+
+/* Types whose int64 lane holds signed values */
+static int st_signed(uint8_t ty) {
+    return lt_signed_int(ty) || ty == AURA_T_TIMESTAMP || ty == AURA_T_DURATION || ty == AURA_T_DATE32 ||
+           ty == AURA_T_DATE64 || ty == AURA_T_TIME32 || ty == AURA_T_TIME64;
+}
+
+static int is_num_type(uint8_t ty) {
+    return lt_int(ty) || ty == AURA_T_FLOAT32 || ty == AURA_T_FLOAT64 || ty == AURA_T_DECIMAL;
+}
+
+/* Rows a and b of number column c compared exactly: -1, 0, 1 (no nulls; floats are exact decimals here) */
+static int st_cmp(const TypedIn *t, uint32_t c, int64_t a, int64_t b) {
+    const TStage *s = &t->st[c];
+    const AuraLogical *lg = &t->types[c];
+    const uint8_t ty = lg->type;
+    if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
+        double x, y;
+        if (ty == AURA_T_FLOAT64) { memcpy(&x, s->data + 8 * a, 8); memcpy(&y, s->data + 8 * b, 8); }
+        else { float fx, fy; memcpy(&fx, s->data + 4 * a, 4); memcpy(&fy, s->data + 4 * b, 4); x = fx; y = fy; }
+        return (x > y) - (x < y);
+    }
+    if (ty == AURA_T_UINT64) {
+        uint64_t x, y;
+        memcpy(&x, s->data + 8 * a, 8);
+        memcpy(&y, s->data + 8 * b, 8);
+        return (x > y) - (x < y);
+    }
+    if (ty == AURA_T_DECIMAL) {
+        int64_t xl, xh, yl, yh;
+        in_dec(s->data, a, lg->dec_width, &xl, &xh);
+        in_dec(s->data, b, lg->dec_width, &yl, &yh);
+        if (xh != yh) return xh < yh ? -1 : 1;
+        return ((uint64_t)xl > (uint64_t)yl) - ((uint64_t)xl < (uint64_t)yl);
+    }
+    int64_t x = in_int(s->data, a, lt_width(lg), st_signed(ty)), y = in_int(s->data, b, lt_width(lg), st_signed(ty));
+    return (x > y) - (x < y);
+}
+
+static int st_has_null(const TypedIn *t, uint32_t c, int64_t n) {
+    const TStage *s = &t->st[c];
+    if (t->types[c].type == AURA_T_NULL) return n > 0;
+    for (int64_t r = 0; s->nulls && r < n; r++) if (s->nulls[r]) return 1;
+    return 0;
+}
+
+/* Column c's rows [0, n) as prices or quantities of a book: integers (uint64 below 2^63), exact decimal floats
+   (no NaN, infinity or -0.0) or decimals within int64, no nulls; 0 when not, with the reason in why */
+static int st_book_number(const TypedIn *t, uint32_t c, int64_t n, int qty, char *why, size_t wcap) {
+    const TStage *s = &t->st[c];
+    const AuraLogical *lg = &t->types[c];
+    const uint8_t ty = lg->type;
+    const char *nm = t->names[c];
+    if (!is_num_type(ty) && ty != AURA_T_TIMESTAMP && ty != AURA_T_DURATION) {
+        snprintf(why, wcap, "'%s' must be a non-null integer or exact decimal column to build an order book (it is %s). "
+                 "Store this table with aura.write() instead.", nm, LT_NAMES[ty]);
+        return 0;
+    }
+    if (st_has_null(t, c, n)) {
+        snprintf(why, wcap, "'%s' must be a non-null integer or exact decimal column to build an order book (it has "
+                 "nulls). Store this table with aura.write() instead.", nm);
+        return 0;
+    }
+    if (ty == AURA_T_UINT64) {
+        for (int64_t r = 0; r < n; r++) {
+            uint64_t u;
+            memcpy(&u, s->data + 8 * r, 8);
+            if (u >> 63) {
+                snprintf(why, wcap, "'%s' holds uint64 values of 2**63 or more; order-book prices and quantities must "
+                         "fit int64. Store this table with aura.write() instead.", nm);
+                return 0;
+            }
+        }
+    } else if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
+        for (int64_t r = 0; r < n; r++) {
+            double x;
+            if (ty == AURA_T_FLOAT64) memcpy(&x, s->data + 8 * r, 8);
+            else { float f; memcpy(&f, s->data + 4 * r, 4); x = f; }
+            if (x == 0 && signbit(x)) {
+                snprintf(why, wcap, "'%s' holds -0.0 at row %lld; an order-book column stores exact decimals, which "
+                         "have no negative zero. Replace it with 0.0, or store the table with aura.write() to keep it.",
+                         nm, (long long)r);
+                return 0;
+            }
+        }
+        uint8_t sc = ty == AURA_T_FLOAT64 ? aura_f64_decimal_scale((const double *)(const void *)s->data, NULL, n)
+                                          : aura_f32_decimal_scale((const float *)(const void *)s->data, NULL, n);
+        if (sc == 255) {
+            uint8_t near = ty == AURA_T_FLOAT64 ? aura_f64_round_scale((const double *)(const void *)s->data, NULL, n, 4)
+                                                : aura_f32_round_scale((const float *)(const void *)s->data, NULL, n, 4);
+            if (near != 255) {
+                int64_t bad = ty == AURA_T_FLOAT64 ? aura_f64_first_inexact((const double *)(const void *)s->data, NULL, n, near)
+                                                   : aura_f32_first_inexact((const float *)(const void *)s->data, NULL, n, near);
+                double x = 0;
+                if (bad >= 0) {
+                    if (ty == AURA_T_FLOAT64) memcpy(&x, s->data + 8 * bad, 8);
+                    else { float f; memcpy(&f, s->data + 4 * bad, 4); x = f; }
+                }
+                snprintf(why, wcap, "'%s' must be a non-null integer or exact decimal column to build an order book "
+                         "(%.17g at row %lld is off the %u-decimal grid by floating-point rounding; round with "
+                         "np.round(..., %u), or store this table with aura.write() instead).", nm, x, (long long)bad,
+                         near, near);
+            } else {
+                snprintf(why, wcap, "'%s' must be a non-null integer or exact decimal column to build an order book (it "
+                         "is %s with values that are not exact decimals, or it has NaN). Store this table with "
+                         "aura.write() instead.", nm, LT_NAMES[ty]);
+            }
+            return 0;
+        }
+    } else if (ty == AURA_T_DECIMAL && lg->dec_width > 8) {
+        for (int64_t r = 0; r < n; r++) {
+            int64_t lo, hi;
+            if (!in_dec(s->data, r, lg->dec_width, &lo, &hi) || hi != (lo >> 63)) {
+                snprintf(why, wcap, "'%s' holds a decimal beyond int64 at row %lld; order-book prices and quantities "
+                         "must fit int64. Store this table with aura.write() instead.", nm, (long long)r);
+                return 0;
+            }
+        }
+    }
+    if (qty) {
+        for (int64_t r = 0; r < n; r++) {
+            int neg = 0;
+            if (ty == AURA_T_FLOAT64) { double x; memcpy(&x, s->data + 8 * r, 8); neg = x < 0; }
+            else if (ty == AURA_T_FLOAT32) { float x; memcpy(&x, s->data + 4 * r, 4); neg = x < 0; }
+            else if (ty == AURA_T_DECIMAL) { int64_t lo, hi; in_dec(s->data, r, lg->dec_width, &lo, &hi); neg = hi < 0; }
+            else if (st_signed(ty)) neg = in_int(s->data, r, lt_width(lg), 1) < 0;
+            if (neg) {
+                snprintf(why, wcap, "'%s' has negative values; an order book needs quantities >= 0", nm);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* ---- The side --------------------------------------------------------------------------------------------- */
+/* The value class of row r of side column c: the row's value compared with the two values in v (0 or 1), or -1 */
+typedef struct {
+    int      n;             /* distinct values seen, at most 2 */
+    int64_t  first[2];      /* the first row of each */
+} SideVals;
+
+static int side_type_ok(uint8_t ty) {
+    return ty == AURA_T_BOOL || lt_int(ty) || ty == AURA_T_STRING || ty == AURA_T_BINARY;
+}
+/* ... or NULL for a table without rows (a binding's type of an empty column of unknown type) */
+static int side_type_ok_n(uint8_t ty, int64_t n) { return side_type_ok(ty) || (ty == AURA_T_NULL && n == 0); }
+
+/* The distinct values of side column c (at most 2; 3 means more) and each row's class (0 or 1) */
+static int side_classes(const TypedIn *t, uint32_t c, int64_t n, uint8_t *cls, SideVals *v) {
+    v->n = 0;
+    for (int64_t r = 0; r < n; r++) {
+        int k = 0;
+        while (k < v->n && !st_same(t, c, r, v->first[k])) k++;
+        if (k == v->n) {
+            if (v->n == 2) { v->n = 3; return 0; }
+            v->first[v->n++] = r;
+        }
+        if (cls) cls[r] = (uint8_t)k;
+    }
+    return 1;
+}
+
+/* Row r's side value as an AuraDerived value (bool 1 byte, integers 8 bytes, text bytes); 0 when text is too long */
+static int side_value_of(const TypedIn *t, uint32_t c, int64_t r, uint8_t *out, uint8_t *len) {
+    const TStage *s = &t->st[c];
+    const AuraLogical *lg = &t->types[c];
+    if (lg->type == AURA_T_BOOL) { out[0] = s->data[r] ? 1 : 0; *len = 1; return 1; }
+    if (lt_int(lg->type)) {
+        uint64_t u = (uint64_t)in_int(s->data, r, lt_width(lg), lt_signed_int(lg->type));
+        for (int q = 0; q < 8; q++) out[q] = (uint8_t)(u >> (8 * q));
+        *len = 8;
+        return 1;
+    }
+    int64_t l = s->offs[r + 1] - s->offs[r];
+    if (l >= AURA_MAX_NAME) return 0;
+    memcpy(out, s->data + s->offs[r], (size_t)l);
+    *len = (uint8_t)l;
+    return 1;
+}
+
+/* A word list match of text (case-insensitive) */
+static int text_word(const uint8_t *p, int64_t len, const char *const *list) {
+    char w[AURA_MAX_NAME];
+    if (len <= 0 || len >= AURA_MAX_NAME) return 0;
+    for (int64_t k = 0; k < len; k++) w[k] = (char)(p[k] >= 'A' && p[k] <= 'Z' ? p[k] + 32 : p[k]);
+    w[len] = 0;
+    return word_in(w, list);
+}
+
+/* Which side the prices put each class on, over the first n rows: every row against the last row of the other
+   class (ties skipped). For "class 0 is the bid side" the share of class 0's comparisons that put it below, and the
+   share of class 1's that put it above, must both pass half; the other way round for class 1. +1: class 0 is bids,
+   -1: class 1 is bids, 0: neither. *score: the smaller of the two shares of the winner (0 .. 1). Both classes must
+   agree, so a column that only grows (a sequence number) or a class seen in bursts gives no side. */
+static int side_by_prices(const TypedIn *t, const uint8_t *cls, uint32_t px, int64_t n, double *score) {
+    int64_t last[2] = {-1, -1}, below[2] = {0, 0}, above[2] = {0, 0};
+    for (int64_t r = 0; r < n; r++) {
+        int k = cls[r];
+        int64_t o = last[1 - k];
+        last[k] = r;
+        if (o < 0) continue;
+        int c = st_cmp(t, px, r, o);
+        if (c < 0) below[k]++;
+        else if (c > 0) above[k]++;
+    }
+    if (score) *score = 0;
+    const int64_t n0 = below[0] + above[0], n1 = below[1] + above[1];
+    if (!n0 || !n1) return 0;
+    /* a share counts only when it passes one half by more than a coin would: three standard deviations of a fair
+       coin over that many comparisons (sqrt(n) / 2 each), so a column unrelated to the side (a quantity, an id)
+       passes about once in 740 tries per class. Not a value fitted to data: the bound of a fair coin. */
+    const double b0 = (double)below[0] / (double)n0, a1 = (double)above[1] / (double)n1;
+    const double a0 = (double)above[0] / (double)n0, b1 = (double)below[1] / (double)n1;
+#define BOOK_PASSES(x, k) ((double)(x) - (double)(k) / 2 > 1.5 * sqrt((double)(k)))
+    if (BOOK_PASSES(below[0], n0) && BOOK_PASSES(above[1], n1)) { if (score) *score = b0 < a1 ? b0 : a1; return 1; }
+    if (BOOK_PASSES(above[0], n0) && BOOK_PASSES(below[1], n1)) { if (score) *score = a0 < b1 ? a0 : b1; return -1; }
+#undef BOOK_PASSES
+    return 0;
+}
+
+/* The values that mean bid and ask, as AuraDerived values, and every row's side (is_ask). Rule (7.9): the stated
+   values; else text that is one bid word and one ask word; else a bool whose column name has an ask word (True =
+   ask) or a bid word (True = bid); else integers 0 and 1, 0 = bid; else the prices (side_by_prices); else none
+   (0 with the reason). */
+static int side_mapping(TypedIn *t, uint32_t c, int32_t px, int64_t n, uint8_t *is_ask, AuraDerived *d, char *why,
+                        size_t wcap) {
+    const AuraLogical *lg = &t->types[c];
+    const char *nm = t->names[c];
+    uint8_t *cls = (uint8_t *)malloc((size_t)(n ? n : 1));
+    if (!cls) { snprintf(why, wcap, "out of memory"); return -1; }
+    SideVals v;
+    int ok = 1, bid_class = -1; /* the class that is bids */
+    uint8_t val[2][AURA_MAX_NAME], vlen[2] = {0, 0};
+    side_classes(t, c, n, cls, &v);
+    if (v.n > 2 && !t->side_values) {
+        snprintf(why, wcap, "side column '%s' holds more than two values; pass side_values=(bid_value, ask_value)", nm);
+        ok = 0;
+    }
+    for (int k = 0; ok && k < v.n && k < 2; k++)
+        if (!side_value_of(t, c, v.first[k], val[k], &vlen[k])) {
+            snprintf(why, wcap, "side column '%s' holds a value longer than %d bytes", nm, AURA_MAX_NAME - 1);
+            ok = 0;
+        }
+    if (ok && v.n == 0 && !t->side_values) {
+        /* no rows: the type's plain pair */
+        memset(val, 0, sizeof val);
+        if (lg->type == AURA_T_BOOL) { val[1][0] = 1; vlen[0] = vlen[1] = 1; }
+        else if (lt_int(lg->type)) { val[1][0] = 1; vlen[0] = vlen[1] = 8; }
+        else { memcpy(val[0], "bid", 3); memcpy(val[1], "ask", 3); vlen[0] = vlen[1] = 3; }
+        bid_class = -2;
+    } else if (ok && t->side_values) {
+        /* the stated pair, in the column's type */
+        uint8_t sv[2][AURA_MAX_NAME], sl[2];
+        for (int q = 0; q < 2 && ok; q++) {
+            const AuraValue *x = &t->side_v[q];
+            if (lg->type == AURA_T_BOOL) {
+                if (x->kind == AURA_V_BOOL || ((x->kind == AURA_V_INT) && (x->i == 0 || x->i == 1)) ||
+                    (x->kind == AURA_V_UINT && x->u <= 1)) { sv[q][0] = (uint8_t)(x->kind == AURA_V_UINT ? x->u : (uint64_t)x->i) != 0; sl[q] = 1; }
+                else { snprintf(why, wcap, "side column '%s' holds booleans; side_values must be True / False", nm); ok = -2; }
+            } else if (lt_int(lg->type)) {
+                if (x->kind != AURA_V_INT && x->kind != AURA_V_UINT && x->kind != AURA_V_BOOL) {
+                    snprintf(why, wcap, "side column '%s' holds integers; side_values must be integers", nm);
+                    ok = -2;
+                    break;
+                }
+                uint64_t u = x->kind == AURA_V_UINT ? x->u : (uint64_t)x->i;
+                for (int b = 0; b < 8; b++) sv[q][b] = (uint8_t)(u >> (8 * b));
+                sl[q] = 8;
+            } else {
+                if (x->kind != AURA_V_TEXT && x->kind != AURA_V_BYTES) {
+                    snprintf(why, wcap, "side column '%s' holds text; side_values must be str or bytes", nm);
+                    ok = -2;
+                    break;
+                }
+                if (x->len) memcpy(sv[q], x->text, (size_t)x->len);
+                sl[q] = (uint8_t)x->len;
+            }
+        }
+        if (ok == 1 && sl[0] == sl[1] && !memcmp(sv[0], sv[1], sl[0])) {
+            snprintf(why, wcap, "side_values must be two different values");
+            ok = -3;
+        }
+        if (ok == 1) {
+            /* every row one of the two */
+            for (int64_t r = 0; r < n && ok == 1; r++) {
+                uint8_t rv[AURA_MAX_NAME], rl = 0;
+                int a = side_value_of(t, c, r, rv, &rl);
+                int isb = a && rl == sl[0] && !memcmp(rv, sv[0], rl), isa = a && rl == sl[1] && !memcmp(rv, sv[1], rl);
+                if (!isb && !isa) {
+                    snprintf(why, wcap, "side column '%s' has values other than the stated side values", nm);
+                    ok = -2;
+                }
+                is_ask[r] = (uint8_t)isa;
+            }
+            memcpy(val, sv, sizeof sv);
+            memcpy(vlen, sl, sizeof sl);
+            bid_class = -2; /* values given: is_ask set */
+        }
+    } else if (ok && (lg->type == AURA_T_STRING || lg->type == AURA_T_BINARY)) {
+        int wb = -1, wa = -1, other = 0;
+        for (int k = 0; k < v.n; k++) {
+            if (text_word(val[k], vlen[k], W_BID)) { if (wb >= 0) other = 1; wb = k; }
+            else if (text_word(val[k], vlen[k], W_ASK)) { if (wa >= 0) other = 1; wa = k; }
+            else other = 1;
+        }
+        if (!other && (wb >= 0 || wa >= 0)) {
+            bid_class = wb >= 0 ? wb : 1 - wa;
+            if (v.n < 2) { /* one side only: the other's word */
+                int k1 = 1 - (wb >= 0 ? wb : wa);
+                const char *dw = wb >= 0 ? "ask" : "bid";
+                memcpy(val[k1], dw, 3);
+                vlen[k1] = 3;
+                if (wb < 0) bid_class = k1;
+            }
+        }
+    } else if (ok && lg->type == AURA_T_BOOL) {
+        int ask_name = name_has_word(nm, W_ASK_NAME), bid_name = name_has_word(nm, W_BID_NAME);
+        if (ask_name || bid_name) {
+            /* class k holds value val[k][0]; True = ask (ask word) or True = bid */
+            uint8_t true_is_ask = (uint8_t)ask_name;
+            val[0][0] = 0; val[1][0] = 1; vlen[0] = vlen[1] = 1;
+            for (int64_t r = 0; r < n; r++) is_ask[r] = (uint8_t)((t->st[c].data[r] != 0) == true_is_ask);
+            /* bid value first */
+            if (true_is_ask) { val[0][0] = 0; val[1][0] = 1; } else { val[0][0] = 1; val[1][0] = 0; }
+            bid_class = -2;
+        }
+    } else if (ok && lt_int(lg->type)) {
+        int64_t x[2] = {0, 0};
+        int fits = 1;
+        for (int k = 0; k < v.n; k++) {
+            x[k] = in_int(t->st[c].data, v.first[k], lt_width(lg), lt_signed_int(lg->type));
+            if (x[k] != 0 && x[k] != 1) fits = 0;
+        }
+        if (fits) {
+            for (int64_t r = 0; r < n; r++)
+                is_ask[r] = (uint8_t)(in_int(t->st[c].data, r, lt_width(lg), lt_signed_int(lg->type)) != 0);
+            memset(val, 0, sizeof val);
+            val[1][0] = 1;
+            vlen[0] = vlen[1] = 8;
+            bid_class = -2;
+        }
+    }
+    if (ok == 1 && bid_class == -1 && v.n == 2 && px >= 0) {
+        int64_t ns = n < (int64_t)t->block_rows ? n : (int64_t)t->block_rows;
+        int dir = side_by_prices(t, cls, (uint32_t)px, ns, NULL);
+        if (dir) bid_class = dir > 0 ? 0 : 1;
+    }
+    if (ok == 1 && bid_class == -1 && lg->type == AURA_T_BOOL) {
+        snprintf(why, wcap, "side column '%s' is boolean, so it is unclear whether True means bid or ask; pass "
+                 "side_values=(bid_value, ask_value), e.g. side_values=(True, False)", nm);
+        ok = 0;
+    } else if (ok == 1 && bid_class == -1) {
+        snprintf(why, wcap, "side column '%s': which value is bid and which is ask is unclear; pass "
+                 "side_values=(bid_value, ask_value)", nm);
+        ok = 0;
+    }
+    if (ok == 1 && bid_class >= 0) {
+        for (int64_t r = 0; r < n; r++) is_ask[r] = (uint8_t)(cls[r] != bid_class);
+        if (bid_class == 1) { /* bid value first */
+            uint8_t tv[AURA_MAX_NAME], tl = vlen[0];
+            memcpy(tv, val[0], AURA_MAX_NAME);
+            memcpy(val[0], val[1], AURA_MAX_NAME);
+            vlen[0] = vlen[1];
+            memcpy(val[1], tv, AURA_MAX_NAME);
+            vlen[1] = tl;
+        }
+    }
+    if (ok == 1 && vlen[0] == vlen[1] && !memcmp(val[0], val[1], vlen[0])) {
+        snprintf(why, wcap, "side_values must be two different values");
+        ok = -3;
+    }
+    if (ok == 1) {
+        memset(d, 0, sizeof *d);
+        memcpy(d->name, nm, strlen(nm) + 1);
+        d->logical = *lg;
+        d->position = c;
+        d->role = AURA_ROLE_SIDE;
+        for (int q = 0; q < 2; q++) { d->value_len[q] = vlen[q]; memcpy(d->value[q], val[q], vlen[q]); }
+    }
+    free(cls);
+    return ok;
+}
+
+/* ---- The roles nobody stated (7.9) ------------------------------------------------------------------------- */
+/* Of the columns with ok[c], the one whose name is a word of the list, else the one whose name has such a word,
+   when there is exactly one at the best rank; -1 otherwise */
+static int32_t by_name(const TypedIn *t, const uint8_t *ok, const char *const *list) {
+    int32_t pick[3] = {-1, -1, -1}, cnt[3] = {0, 0, 0};
+    for (uint32_t c = 0; c < t->n; c++) {
+        if (!ok[c]) continue;
+        int r = name_has_word(t->names[c], list);
+        if (r) { pick[r] = (int32_t)c; cnt[r]++; }
+    }
+    if (cnt[2]) return cnt[2] == 1 ? pick[2] : -1;
+    return cnt[1] == 1 ? pick[1] : -1;
+}
+
+/* A candidate for the side: BOOL, an integer or text, no nulls, two values (or one, with a side word in its name) */
+static int side_candidate(const TypedIn *t, uint32_t c, int64_t n) {
+    if (!side_type_ok_n(t->types[c].type, n) || st_has_null(t, c, n)) return 0;
+    SideVals v;
+    side_classes(t, c, n, NULL, &v);
+    if (v.n > 2) return t->side_values && name_has_word(t->names[c], W_SIDE); /* the mapping reports the others */
+    return v.n == 2 || name_has_word(t->names[c], W_SIDE);
+}
+
+/* Find the side and the price nobody stated: of every pair (side candidate, number column), the one whose prices
+   split the two side values most clearly into a lower and a higher group (side_by_prices on the plan sample, the
+   first block of rows), when one pair does so strictly best; else the pair whose names have a side and a price
+   word, when there is exactly one. -1 left where nothing is found. */
+/* qok: the columns that can be the quantity (or NULL when it is stated); a pair that leaves none is no book */
+static void guess_side_price(const TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, const uint8_t *qok,
+                             int32_t *side, int32_t *px) {
+    const int64_t ns = n < (int64_t)t->block_rows ? n : (int64_t)t->block_rows;
+    uint8_t *cls = (uint8_t *)malloc((size_t)(ns ? ns : 1));
+    if (!cls) return;
+    double best = 0;
+    int32_t bs = -1, bp = -1, tie = 0;
+    for (uint32_t s = 0; s < t->n; s++) {
+        if ((*side >= 0 && (int32_t)s != *side) || (*side < 0 && (t->role[s] || (int32_t)s == ts || !side_candidate(t, s, n))))
+            continue;
+        SideVals v;
+        side_classes(t, s, ns, cls, &v);
+        if (v.n != 2) continue;
+        for (uint32_t p = 0; p < t->n; p++) {
+            if (p == s || (*px >= 0 && (int32_t)p != *px) || (*px < 0 && !numc[p])) continue;
+            int q = !qok;
+            for (uint32_t c = 0; !q && c < t->n; c++) q = qok[c] && c != s && c != p;
+            if (!q) continue;
+            double m;
+            side_by_prices(t, cls, p, ns, &m);
+            if (m > best) { best = m; bs = (int32_t)s; bp = (int32_t)p; tie = 0; }
+            else if (m == best && m > 0) tie = 1;
+        }
+    }
+    free(cls);
+    if (bs >= 0 && !tie) { *side = bs; *px = bp; return; }
+    /* the names, when the values do not decide */
+    uint8_t *ok = (uint8_t *)calloc(t->n, 1);
+    if (!ok) return;
+    if (*side < 0) {
+        for (uint32_t c = 0; c < t->n; c++) ok[c] = !t->role[c] && (int32_t)c != ts && side_candidate(t, c, n);
+        *side = by_name(t, ok, W_SIDE);
+    }
+    if (*px < 0) {
+        for (uint32_t c = 0; c < t->n; c++) ok[c] = numc[c] && (int32_t)c != *side;
+        *px = by_name(t, ok, W_BOOK_PRICE);
+    }
+    free(ok);
+}
+
+/* ---- Messages ---------------------------------------------------------------------------------------------- */
+/* Rows [0, n) cut into messages: row 0, a change of a key column (keys[c]), a row of the bid side after one of the
+   ask side. starts (n + 1 room) gets the first row of each; returns the number of messages */
+static int64_t book_cut(const TypedIn *t, int64_t n, const uint8_t *keys, const uint8_t *is_ask, int64_t *starts) {
+    int64_t m = 0;
+    for (int64_t r = 0; r < n; r++) {
+        int brk = r == 0 || (is_ask[r - 1] && !is_ask[r]);
+        for (uint32_t c = 0; c < t->n && !brk; c++) if (keys[c] && !st_same(t, c, r - 1, r)) brk = 1;
+        if (brk) starts[m++] = r;
+    }
+    starts[m] = n;
+    return m;
+}
+
+/* Column c is constant within every message */
+static int book_constant(const TypedIn *t, uint32_t c, const int64_t *starts, int64_t m) {
+    for (int64_t k = 0; k < m; k++)
+        for (int64_t r = starts[k] + 1; r < starts[k + 1]; r++)
+            if (!st_same(t, c, r - 1, r)) return 0;
+    return 1;
+}
+
+/* Staged column c reduced to the rows idx[0 .. m) (a message column: its value at the start of each message) */
+static int st_gather(TypedIn *t, uint32_t c, const int64_t *idx, int64_t m) {
+    TStage *s = &t->st[c];
+    const AuraLogical *lg = &t->types[c];
+    TStage o;
+    memset(&o, 0, sizeof o);
+    size_t cnt = (size_t)(m ? m : 1);
+    if (s->nulls) {
+        if (!(o.nulls = (uint8_t *)malloc(cnt))) return AURA_ERR_NOMEM;
+        o.ncap = m;
+        for (int64_t k = 0; k < m; k++) o.nulls[k] = s->nulls[idx[k]];
+    }
+    if (lg->type != AURA_T_NULL) {
+        if (s->offs) {
+            int64_t tot = 0;
+            for (int64_t k = 0; k < m; k++) tot += s->offs[idx[k] + 1] - s->offs[idx[k]];
+            o.offs = (int64_t *)malloc(sizeof(int64_t) * (cnt + 1));
+            o.data = (uint8_t *)malloc((size_t)(tot ? tot : 1));
+            if (!o.offs || !o.data) { tstage_free(&o); return AURA_ERR_NOMEM; }
+            o.ocap = m + 1;
+            o.cap = tot;
+            o.offs[0] = 0;
+            for (int64_t k = 0; k < m; k++) {
+                int64_t l = s->offs[idx[k] + 1] - s->offs[idx[k]];
+                if (l) memcpy(o.data + o.nbytes, s->data + s->offs[idx[k]], (size_t)l);
+                o.nbytes += l;
+                o.offs[k + 1] = o.nbytes;
+            }
+        } else {
+            uint32_t w = lt_width(lg);
+            if (!(o.data = (uint8_t *)malloc(cnt * w))) { tstage_free(&o); return AURA_ERR_NOMEM; }
+            o.cap = m * (int64_t)w;
+            for (int64_t k = 0; k < m; k++) memcpy(o.data + (size_t)k * w, s->data + (size_t)idx[k] * w, w);
+        }
+    }
+    tstage_free(s);
+    *s = o;
+    return AURA_OK;
+}
+
+/* ---- Coding the book --------------------------------------------------------------------------------------- */
+/* One stored column of the book: the caller column it comes from (or -1 for one the book adds: its values in
+   extra, BOOL bytes, one per message) */
+typedef struct {
+    int32_t        caller;
+    const uint8_t *extra;
+} BookCol;
+
+/* The schema's columns are set; code the book: messages [0, m) with counts gc[0], gc[1], parent columns from the
+   staged (gathered) arrays, child columns from the staged rows (rows of the child axis: idx NULL = the staged rows
+   in order, else the staged row of each level row: a wide table's levels) */
+static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const gc[2], const int64_t *crow,
+                     const uint8_t *cvals_px, const uint8_t *cvals_qt) {
+    TypedIn *t = w->typed;
+    const AuraSchema *sc = &w->schema;
+    AuraArrayIn *sa = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
+    AuraColIn *cin = (AuraColIn *)calloc(sc->num_columns, sizeof(AuraColIn));
+    if (!sa || !cin) { free(sa); free(cin); return terr(AURA_ERR_NOMEM, "out of memory"); }
+    tstage_arrays(t, sa);
+    /* chunks of whole messages: at most block_target messages and about a level budget of rows */
+    const int64_t mcap = (int64_t)t->block_rows, ccap = 4 * mcap > 262144 ? 4 * mcap : 262144;
+    int rc = AURA_OK;
+    int64_t m0 = 0, c0 = 0;
+    while (m0 < m && rc == AURA_OK) {
+        int64_t m1 = m0, c1 = c0;
+        while (m1 < m && m1 - m0 < mcap && (m1 == m0 || c1 - c0 + gc[0][m1] + gc[1][m1] <= ccap)) {
+            c1 += gc[0][m1] + gc[1][m1];
+            m1++;
+        }
+        int64_t nm = m1 - m0, nc = c1 - c0;
+        if ((rc = cv_reserve(t, nm > nc ? nm : nc)) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
+        memset(cin, 0, sizeof(AuraColIn) * sc->num_columns);
+        for (uint32_t j = 0; j < sc->num_columns && rc == AURA_OK; j++) {
+            const AuraColumn *col = &sc->columns[j];
+            if (bc[j].caller < 0) { /* a flag the book adds */
+                uint8_t *o = (uint8_t *)t->cv_buf[j];
+                memcpy(o, bc[j].extra + m0, (size_t)nm);
+                cin[j].data = o;
+                continue;
+            }
+            const uint32_t c = (uint32_t)bc[j].caller;
+            if (col->axis == 0) {
+                rc = convert_column(w, j, &sa[c], &t->types[c], t->names[c], m0, nm, m0, cin);
+            } else if (!crow) {
+                rc = convert_column(w, j, &sa[c], &t->types[c], t->names[c], c0, nc, c0, cin);
+            } else {
+                /* a wide table's level rows: their values gathered (price or quantity of each level) */
+                const uint8_t *src = col->role == (AURA_ROLE_PRICE | AURA_ROLE_HIDDEN) ? cvals_px : cvals_qt;
+                AuraArrayIn a;
+                memset(&a, 0, sizeof a);
+                a.values = src;
+                rc = convert_column(w, j, &a, &t->types[c], t->names[c], c0, nc, c0, cin);
+            }
+        }
+        if (rc != AURA_OK) break;
+        const int64_t *g[2] = {gc[0] + m0, gc[1] + m0};
+        rc = aura_writer_write_batch(w, nm, nc, g, cin);
+        if (rc != AURA_OK) { rc = terr(rc, "cannot code the book: %s", aura_strerror(rc)); break; }
+        m0 = m1;
+        c0 = c1;
+    }
+    free(sa);
+    free(cin);
+    return rc;
+}
+
+/* The schema of a book: groups, book type, the plain settings */
+static void book_schema_init(AuraWriter *w) {
+    TypedIn *t = w->typed;
+    AuraSchema *sc = &w->schema;
+    aura_schema_init(sc);
+    sc->block_target = t->block_rows;
+    sc->profile = t->profile;
+    sc->ts_column = AURA_TS_NONE;
+    sc->num_groups = 2;
+    memcpy(sc->group_names[0], "bids", 5);
+    memcpy(sc->group_names[1], "asks", 5);
+    sc->group_dirs[0] = -1;
+    sc->group_dirs[1] = 1;
+    sc->key_mode = AURA_KEY_GROUP_PRICE;
+}
+
+/* Add caller column c to the book's schema with its plan (axis, predictor), position and role */
+static int book_add(AuraWriter *w, uint32_t c, uint8_t axis, uint8_t op, uint8_t ctx, uint16_t ref, uint8_t role) {
+    TypedIn *t = w->typed;
+    const TPlan *p = &t->plan[c];
+    AuraSchema *sc = &w->schema;
+    uint8_t flags = p->flags;
+    int idx = aura_schema_add_column(sc, t->names[c], p->kind, axis, p->scale, flags, op, ref, AURA_NO_COLUMN, ctx,
+                                     AURA_NO_COLUMN);
+    if (idx < 0) return terr(AURA_ERR_SCHEMA, "column '%s' cannot be added", t->names[c]);
+    AuraColumn *col = &sc->columns[idx];
+    col->logical = t->types[c];
+    col->position = c;
+    col->unit_domain = p->domain;
+    col->role = role;
+    if (axis == 0) { /* text stored as numbers: message columns only (rule 19) */
+        col->text_form = p->text_form;
+        col->text_arg = p->text_arg;
+        col->text_ndig = p->text_ndig;
+        memcpy(col->text_pos, p->text_pos, sizeof(col->text_pos));
+        memcpy(col->text_lit, p->text_lit, sizeof(col->text_lit));
+    }
+    return idx;
+}
+
+/* A plan of a level column without a text form: the dictionary (rule 19) */
+static void plan_level(TypedIn *t, uint32_t c) {
+    TPlan *p = &t->plan[c];
+    if (!p->text_form) return;
+    p->text_form = p->text_arg = p->text_ndig = 0;
+    memset(p->text_pos, 0, sizeof p->text_pos);
+    memset(p->text_lit, 0, sizeof p->text_lit);
+    p->kind = AURA_KIND_STR;
+    p->flags &= (uint8_t)~AURA_COL_EXCEPTIONS;
+    if (t->types[c].type == AURA_T_FIXED_BINARY && t->types[c].fixed_width == 16) p->kind = AURA_KIND_BYTES16;
+}
+
+/* The plan of a price or quantity column: integers, or an exact decimal float at its smallest exact scale, never
+   exceptions (the book reads them as ticks) */
+static void plan_book_number(TypedIn *t, uint32_t c, int64_t n) {
+    TPlan *p = &t->plan[c];
+    const TStage *s = &t->st[c];
+    const uint8_t ty = t->types[c].type;
+    p->flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE | AURA_COL_F32);
+    if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
+        p->kind = AURA_KIND_FLOAT64;
+        p->scale = n == 0 ? 0 : ty == AURA_T_FLOAT64 ? aura_f64_decimal_scale((const double *)(const void *)s->data, NULL, n)
+                                                       : aura_f32_decimal_scale((const float *)(const void *)s->data, NULL, n);
+        p->flags &= (uint8_t)~AURA_COL_UNSIGNED;
+    }
+}
+
+/* The flat book (7.9): returns AURA_OK with *plain = 1 when nothing was stated and the roles cannot be found */
+static int book_flat(AuraWriter *w, int *plain) {
+    TypedIn *t = w->typed;
+    const int64_t n = t->st_rows;
+    char why[512] = "";
+    int32_t side = -1, px = -1, qt = -1, snap = -1;
+    int stated = 0;
+    for (uint32_t c = 0; c < t->n; c++) {
+        switch (t->role[c]) {
+        case AURA_ROLE_SIDE: side = (int32_t)c; stated = 1; break;
+        case AURA_ROLE_PRICE: px = (int32_t)c; stated = 1; break;
+        case AURA_ROLE_QTY: qt = (int32_t)c; stated = 1; break;
+        case AURA_ROLE_SNAPSHOT: snap = (int32_t)c; break;
+        default: break;
+        }
+    }
+    if (t->side_values) stated = 1;
+    int32_t ts = plan_time_column(t);
+    uint8_t *mono = NULL; /* integer columns that never decrease: the time when there is one, message keys */
+    if (ts < 0 && !(t->flags & AURA_W_NO_TIME)) {
+        if (!(mono = (uint8_t *)calloc(t->n, 1))) return terr(AURA_ERR_NOMEM, "out of memory");
+        int32_t cnt = 0, pick = -1;
+        for (uint32_t c = 0; c < t->n; c++) {
+            const uint8_t ty = t->types[c].type;
+            if (t->role[c] || !(lt_int(ty) || ty == AURA_T_DATE32 || ty == AURA_T_DATE64) || n < 2 || st_has_null(t, c, n))
+                continue;
+            int grows = 0, ok = 1;
+            for (int64_t r = 1; r < n && ok; r++) {
+                int k = st_cmp(t, c, r, r - 1);
+                if (k < 0) ok = 0;
+                grows |= k > 0;
+            }
+            if (!ok || !grows) continue;
+            mono[c] = 1;
+            cnt++;
+            pick = (int32_t)c;
+        }
+        if (cnt == 1) { ts = pick; mono[pick] = 0; }
+    }
+    int rc = AURA_OK;
+    uint8_t *numc = (uint8_t *)calloc(t->n, 1), *keys = (uint8_t *)calloc(t->n, 1), *parent = (uint8_t *)calloc(t->n, 1);
+    uint8_t *is_ask = (uint8_t *)malloc((size_t)(n ? n : 1)), *clear = NULL;
+    int64_t *starts = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1)), *gc[2] = {NULL, NULL};
+    BookCol *bc = (BookCol *)calloc(t->n + 1, sizeof(BookCol));
+    AuraDerived *d = (AuraDerived *)calloc(1, sizeof(AuraDerived));
+    if (!numc || !keys || !parent || !is_ask || !starts || !bc || !d) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+#define BOOK_FAIL(...) do { if (stated) { rc = terr(AURA_ERR_TYPE, __VA_ARGS__); } else { *plain = 1; } goto done; } while (0)
+    /* number columns that can be prices or quantities (unstated) */
+    for (uint32_t c = 0; c < t->n; c++)
+        if (!t->role[c] && (int32_t)c != ts && !(mono && mono[c]) && is_num_type(t->types[c].type) &&
+            st_book_number(t, c, n, 0, why, sizeof why))
+            numc[c] = 1;
+    why[0] = 0;
+    if (side < 0 || px < 0) {
+        uint8_t *qok = qt >= 0 ? NULL : (uint8_t *)calloc(t->n, 1);
+        if (qt < 0 && !qok) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+        for (uint32_t c = 0; qok && c < t->n; c++) qok[c] = numc[c] && st_book_number(t, c, n, 1, why, sizeof why);
+        why[0] = 0;
+        guess_side_price(t, n, ts, numc, qok, &side, &px);
+        free(qok);
+    }
+    if (side < 0) BOOK_FAIL("could not find the side column of the book (two values, bid and ask, whose prices lie "
+                            "below and above); pass side=...");
+    if (px < 0) BOOK_FAIL("could not find the price column of the book; pass price=...");
+    if (!side_type_ok_n(t->types[side].type, n))
+        BOOK_FAIL("side column '%s' has unsupported type %s", t->names[side], LT_NAMES[t->types[side].type]);
+    if (st_has_null(t, (uint32_t)side, n)) BOOK_FAIL("side column '%s' contains nulls", t->names[side]);
+    if (!st_book_number(t, (uint32_t)px, n, 0, why, sizeof why)) BOOK_FAIL("%s", why);
+    {
+        int ok = side_mapping(t, (uint32_t)side, px, n, is_ask, d, why, sizeof why);
+        if (ok < 0 && ok != -1) { rc = terr(ok == -3 ? AURA_ERR_ARGS : AURA_ERR_TYPE, "%s", why); goto done; }
+        if (ok == -1) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+        if (ok == 0) BOOK_FAIL("%s", why);
+    }
+    /* messages: the time, the snapshot flag and the stated message columns are keys */
+    if (ts >= 0) keys[ts] = 1;
+    for (uint32_t c = 0; c < t->n; c++)
+        if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT || (mono && mono[c])) keys[c] = 1;
+    int64_t m = book_cut(t, n, keys, is_ask, starts);
+    if (qt < 0) {
+        /* the quantity: a number column >= 0 that is not the price; one that changes within a message before one
+           that never does; then a quantity word in the name */
+        int32_t pick = -1, cnt = 0, pick_v = -1, cnt_v = 0;
+        for (uint32_t c = 0; c < t->n; c++) {
+            if (!numc[c] || (int32_t)c == px || (int32_t)c == side || !st_book_number(t, c, n, 1, why, sizeof why)) continue;
+            cnt++; pick = (int32_t)c;
+            if (!book_constant(t, c, starts, m)) { cnt_v++; pick_v = (int32_t)c; }
+        }
+        why[0] = 0;
+        if (cnt_v == 1) qt = pick_v;
+        else if (cnt == 1) qt = pick;
+        else {
+            uint8_t *ok = (uint8_t *)calloc(t->n, 1);
+            if (!ok) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+            for (uint32_t c = 0; c < t->n; c++)
+                ok[c] = numc[c] && (int32_t)c != px && (int32_t)c != side && (cnt_v == 0 || !book_constant(t, c, starts, m)) &&
+                        st_book_number(t, c, n, 1, why, sizeof why);
+            qt = by_name(t, ok, W_BOOK_QTY);
+            free(ok);
+        }
+        if (qt < 0) BOOK_FAIL("could not find the quantity column of the book; pass qty=...");
+    }
+    if (!st_book_number(t, (uint32_t)qt, n, 1, why, sizeof why)) BOOK_FAIL("%s", why);
+    if (ts >= 0 && st_has_null(t, (uint32_t)ts, n))
+        BOOK_FAIL("time column '%s' must be a non-null number or timestamp", t->names[ts]);
+    if (ts >= 0 && (t->types[ts].type == AURA_T_DECIMAL || t->types[ts].type == AURA_T_DURATION ||
+                    t->types[ts].type == AURA_T_TIME32 || t->types[ts].type == AURA_T_TIME64))
+        BOOK_FAIL("time column '%s' must be a non-null number or timestamp, is %s", t->names[ts], LT_NAMES[t->types[ts].type]);
+    if (snap >= 0 && t->types[snap].type != AURA_T_BOOL)
+        BOOK_FAIL("snapshot column '%s' must be boolean, is %s", t->names[snap], LT_NAMES[t->types[snap].type]);
+    if (snap < 0 && !t->none_snapshot) {
+        /* the snapshot flag: a bool column constant within every message, true on some, whose true messages hold
+           more rows on average than its false ones (a snapshot lists whole sides); a snapshot word decides
+           between several */
+        uint8_t *cand = (uint8_t *)calloc(t->n, 1), *pass = (uint8_t *)calloc(t->n, 1);
+        if (!cand || !pass) { free(cand); free(pass); rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+        int32_t pick = -1, cnt = 0;
+        for (uint32_t c = 0; c < t->n; c++) {
+            if (t->role[c] || (int32_t)c == side || t->types[c].type != AURA_T_BOOL || !book_constant(t, c, starts, m)) continue;
+            int64_t rt = 0, mt = 0, rf = 0, mf = 0;
+            for (int64_t k = 0; k < m; k++) {
+                int64_t r = starts[k];
+                int on = !(t->st[c].nulls && t->st[c].nulls[r]) && t->st[c].data[r];
+                if (on) { mt++; rt += starts[k + 1] - r; } else { mf++; rf += starts[k + 1] - r; }
+            }
+            if (!mt) continue;
+            cand[c] = 1;
+            if (mf && rt * mf <= rf * mt) continue;
+            pass[c] = 1;
+            cnt++; pick = (int32_t)c;
+        }
+        if (cnt == 1) snap = pick;
+        else snap = by_name(t, cnt ? pass : cand, W_SNAPSHOT);
+        free(cand);
+        free(pass);
+        if (snap >= 0) { keys[snap] = 1; m = book_cut(t, n, keys, is_ask, starts); }
+    }
+    /* message columns: the keys, then every other column constant within every message (not the side, price,
+       quantity or a stated level field) */
+    for (uint32_t c = 0; c < t->n; c++) parent[c] = keys[c];
+    for (uint32_t c = 0; c < t->n; c++)
+        if (!parent[c] && (int32_t)c != side && (int32_t)c != px && (int32_t)c != qt && t->role[c] != AURA_ROLE_LEVEL &&
+            n > 1 && book_constant(t, c, starts, m))
+            parent[c] = 2;
+    /* level counts per message and side */
+    gc[0] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m ? m : 1));
+    gc[1] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m ? m : 1));
+    if (!gc[0] || !gc[1]) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+    for (int64_t k = 0; k < m; k++) {
+        int64_t a = 0;
+        for (int64_t r = starts[k]; r < starts[k + 1]; r++) a += is_ask[r];
+        gc[1][k] = a;
+        gc[0][k] = starts[k + 1] - starts[k] - a;
+    }
+    /* message columns hold one row per message */
+    for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) if (parent[c]) rc = st_gather(t, c, starts, m);
+    if (rc != AURA_OK) { rc = terr(rc, "out of memory"); goto done; }
+    if (snap >= 0) {
+        /* which snapshot messages clear the book: the first of each run of snapshot messages with the same time
+           (a null flag is not a snapshot) */
+        if (!(clear = (uint8_t *)malloc((size_t)(m ? m : 1)))) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+        const TStage *s = &t->st[snap];
+        for (int64_t k = 0; k < m; k++) {
+            int on = !(s->nulls && s->nulls[k]) && s->data[k];
+            int prev = k > 0 && !(s->nulls && s->nulls[k - 1]) && s->data[k - 1];
+            clear[k] = (uint8_t)(on && !(prev && (ts < 0 || st_same(t, (uint32_t)ts, k - 1, k))));
+        }
+    }
+    /* plans: message columns on their message rows, level columns on all rows */
+    for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) {
+        if ((int32_t)c == side) continue;
+        rc = plan_column(t, c, parent[c] ? m : n, 0, (int32_t)c == ts);
+        if (!parent[c]) plan_level(t, c);
+    }
+    if (rc != AURA_OK) goto done;
+    plan_book_number(t, (uint32_t)px, n);
+    plan_book_number(t, (uint32_t)qt, n);
+    if (ts >= 0) t->plan[ts].flags &= (uint8_t)~AURA_COL_EXCEPTIONS;
+    /* the schema: message columns (time, snapshot flag, message columns as stated, then the others in the caller's
+       order), the clear flag, then price, quantity and the other level columns in the caller's order */
+    book_schema_init(w);
+    AuraSchema *sc = &w->schema;
+    {
+        uint32_t nb = 0;
+        int idx;
+        if (ts >= 0) {
+            if ((idx = book_add(w, (uint32_t)ts, 0, AURA_OP_STEP, AURA_CTX_NONE, AURA_NO_COLUMN, 0)) < 0) { rc = idx; goto done; }
+            sc->ts_column = idx;
+            sc->columns[idx].unit_domain = 1;
+            bc[nb++].caller = ts;
+        }
+        if (snap >= 0) {
+            if ((idx = book_add(w, (uint32_t)snap, 0, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN, AURA_ROLE_SNAPSHOT)) < 0) { rc = idx; goto done; }
+            bc[nb++].caller = snap;
+        }
+        for (int pass = 0; pass < 2; pass++)
+            for (uint32_t c = 0; c < t->n; c++) {
+                if ((int32_t)c == ts || (int32_t)c == snap || !parent[c]) continue;
+                if (pass == 0 ? t->role[c] != AURA_ROLE_MESSAGE : t->role[c] == AURA_ROLE_MESSAGE) continue;
+                if ((idx = book_add(w, c, 0, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN,
+                                    t->role[c] == AURA_ROLE_MESSAGE ? AURA_ROLE_MESSAGE : 0)) < 0) { rc = idx; goto done; }
+                bc[nb++].caller = (int32_t)c;
+            }
+        if (snap >= 0) {
+            idx = aura_schema_add_column(sc, "_snapshot_start", AURA_KIND_BOOL, 0, 0, AURA_COL_SNAP_CLEAR, AURA_OP_AUTO,
+                                         AURA_NO_COLUMN, AURA_NO_COLUMN, AURA_CTX_AUTO, AURA_NO_COLUMN);
+            if (idx < 0) { rc = terr(AURA_ERR_SCHEMA, "too many columns"); goto done; }
+            /* a name no caller column has */
+            for (int k = 2; ; k++) {
+                int taken = 0;
+                for (uint32_t c = 0; c < t->n; c++) if (!strcmp(t->names[c], sc->columns[idx].name)) taken = 1;
+                if (!taken) break;
+                snprintf(sc->columns[idx].name, AURA_MAX_NAME, "_snapshot_start_%d", k);
+            }
+            sc->columns[idx].position = t->n;
+            sc->columns[idx].role = AURA_ROLE_CLEAR | AURA_ROLE_HIDDEN;
+            bc[nb].caller = -1;
+            bc[nb++].extra = clear;
+        }
+        int pi = book_add(w, (uint32_t)px, 1, AURA_OP_LADDER, AURA_CTX_DEPTH8, AURA_NO_COLUMN, AURA_ROLE_PRICE);
+        if (pi < 0) { rc = pi; goto done; }
+        sc->columns[pi].unit_domain = 2;
+        bc[nb++].caller = px;
+        if ((idx = book_add(w, (uint32_t)qt, 1, AURA_OP_STATE, AURA_CTX_DEPTH8, (uint16_t)pi, AURA_ROLE_QTY)) < 0) { rc = idx; goto done; }
+        sc->columns[idx].unit_domain = 3;
+        bc[nb++].caller = qt;
+        for (uint32_t c = 0; c < t->n; c++) {
+            if (parent[c] || (int32_t)c == side || (int32_t)c == px || (int32_t)c == qt) continue;
+            if ((idx = book_add(w, c, 1, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN,
+                                t->role[c] == AURA_ROLE_LEVEL ? AURA_ROLE_LEVEL : 0)) < 0) { rc = idx; goto done; }
+            bc[nb++].caller = (int32_t)c;
+        }
+        /* positions: the caller's; the clear flag after them */
+        sc->num_derived = 1;
+        w->derived = d;
+        d = NULL;
+        rc = validate_schema(sc);
+        if (rc == AURA_OK) rc = validate_derived(sc, w->derived, 1);
+        if (rc != AURA_OK) { rc = terr(rc, "internal error: the book's columns do not form a valid schema"); goto done; }
+    }
+    for (uint32_t k = 0; k < t->nmeta && rc == AURA_OK; k++) {
+        rc = aura_writer_set_meta(w, t->meta[k].key, t->meta[k].value, t->meta[k].value_len);
+        if (rc != AURA_OK) rc = terr(rc, "metadata key '%s' cannot be stored", t->meta[k].key);
+    }
+    if (rc != AURA_OK) goto done;
+    t->book = 1;
+    t->planned = 1;
+    rc = book_feed(w, bc, m, gc, NULL, NULL, NULL);
+#undef BOOK_FAIL
+done:
+    free(mono);
+    free(numc); free(keys); free(parent); free(is_ask); free(clear); free(starts); free(gc[0]); free(gc[1]); free(bc);
+    free(d);
+    return rc;
+}
+
+/* A wide snapshot table (7.9): AURA_OK with *plain = 1 when its values do not fit a book */
+static int book_wide(AuraWriter *w, int *plain) {
+    TypedIn *t = w->typed;
+    const struct BookWide *L = t->wide;
+    const int64_t n = t->st_rows;
+    const uint32_t d = L->nlev[0] + L->nlev[1], db = L->nlev[0];
+    *plain = 1;
+    if (n == 0) return AURA_OK;
+    const int32_t ts = plan_time_column(t);
+    if (ts >= 0 && L->is_level[ts]) return AURA_OK;
+    /* missing levels: null in price and quantity together, or canonical NaN in both (no other NaN), only at the deep
+       end of a side; quantities >= 0 */
+    int has_null = 0, has_nan = 0;
+    const uint64_t QNAN = 0x7FF8000000000000ULL;
+    for (int g = 0; g < 2; g++)
+        for (uint32_t k = 0; k < L->nlev[g]; k++)
+            for (int q = 0; q < 2; q++) has_null |= st_has_null(t, (q ? L->qt : L->px)[g][k], n);
+    uint8_t *miss = (uint8_t *)malloc((size_t)n * d);
+    int64_t *cnt[2] = {(int64_t *)malloc(sizeof(int64_t) * (size_t)n), (int64_t *)malloc(sizeof(int64_t) * (size_t)n)};
+    int64_t *starts = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+    uint8_t *vpx = NULL, *vqt = NULL, *snap = NULL;
+    BookCol *bc = (BookCol *)calloc(t->n + 3, sizeof(BookCol));
+    AuraDerived *dv = (AuraDerived *)calloc(2 * (size_t)d, sizeof(AuraDerived));
+    int rc = AURA_OK;
+    if (!miss || !cnt[0] || !cnt[1] || !starts || !bc || !dv) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+    const int fpx = t->types[L->px[0][0]].type == AURA_T_FLOAT64, fqt = t->types[L->qt[0][0]].type == AURA_T_FLOAT64;
+    for (int64_t r = 0; r < n; r++)
+        for (int g = 0, j = 0; g < 2; g++)
+            for (uint32_t k = 0; k < L->nlev[g]; k++, j++) {
+                uint32_t cp = L->px[g][k], cq = L->qt[g][k];
+                const TStage *sp = &t->st[cp], *sq = &t->st[cq];
+                int np = sp->nulls && sp->nulls[r], nq = sq->nulls && sq->nulls[r];
+                uint64_t bp = 0, bq = 0;
+                if (!np) memcpy(&bp, sp->data + 8 * r, 8);
+                if (!nq) memcpy(&bq, sq->data + 8 * r, 8);
+                double xp, xq;
+                memcpy(&xp, &bp, 8);
+                memcpy(&xq, &bq, 8);
+                int nanp = !np && fpx && isnan(xp), nanq = !nq && fqt && isnan(xq);
+                if (has_null) {
+                    if (nanp || nanq || np != nq) goto done;
+                    miss[r * d + j] = (uint8_t)np;
+                } else {
+                    if (nanp != nanq || (nanp && (bp != QNAN || bq != QNAN))) goto done;
+                    miss[r * d + j] = (uint8_t)nanp;
+                    has_nan |= nanp;
+                }
+                if (!miss[r * d + j] && (fqt ? xq < 0 : (int64_t)bq < 0)) goto done;
+            }
+    for (int64_t r = 0; r < n; r++) {
+        for (int g = 0; g < 2; g++) {
+            const uint32_t j0 = g ? db : 0, nl = L->nlev[g];
+            int64_t c = 0;
+            for (uint32_t k = 0; k < nl; k++) {
+                if (k && miss[r * d + j0 + k - 1] && !miss[r * d + j0 + k]) goto done; /* a level below a missing one */
+                c += !miss[r * d + j0 + k];
+            }
+            cnt[g][r] = c;
+        }
+        starts[r] = r;
+    }
+    starts[n] = n;
+    /* the level rows: per row, the bids then the asks that are there; their prices and quantities must suit a book */
+    int64_t nc = 0;
+    for (int64_t r = 0; r < n; r++) nc += cnt[0][r] + cnt[1][r];
+    vpx = (uint8_t *)malloc(8 * (size_t)(nc ? nc : 1));
+    vqt = (uint8_t *)malloc(8 * (size_t)(nc ? nc : 1));
+    snap = (uint8_t *)malloc((size_t)n);
+    if (!vpx || !vqt || !snap) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+    memset(snap, 1, (size_t)n);
+    {
+        int64_t q = 0;
+        for (int64_t r = 0; r < n; r++)
+            for (int g = 0; g < 2; g++)
+                for (uint32_t k = 0; k < (uint32_t)cnt[g][r]; k++, q++) {
+                    memcpy(vpx + 8 * q, t->st[L->px[g][k]].data + 8 * r, 8);
+                    memcpy(vqt + 8 * q, t->st[L->qt[g][k]].data + 8 * r, 8);
+                }
+    }
+    /* the price and quantity rows as two staged columns: checked and planned like a flat book's */
+    {
+        uint8_t px_scale = 0, qt_scale = 0;
+        for (int q = 0; q < 2; q++) {
+            const uint8_t *v = q ? vqt : vpx;
+            const int f = q ? fqt : fpx;
+            uint8_t s = 0;
+            for (int64_t r = 0; r < nc; r++) {
+                if (f) {
+                    double x;
+                    memcpy(&x, v + 8 * r, 8);
+                    if (x == 0 && signbit(x)) goto done;
+                } else {
+                    int64_t x;
+                    memcpy(&x, v + 8 * r, 8);
+                    if (!q && x == INT64_MIN) goto done;
+                }
+            }
+            if (f) { s = nc ? aura_f64_decimal_scale((const double *)(const void *)v, NULL, nc) : 0; if (s == 255) goto done; }
+            if (q) qt_scale = s; else px_scale = s;
+        }
+        *plain = 0;
+        /* plans of the message columns (one row per message: the rows themselves) */
+        for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) if (!L->is_level[c]) rc = plan_column(t, c, n, 0, (int32_t)c == ts);
+        if (rc != AURA_OK) goto done;
+        if (ts >= 0) t->plan[ts].flags &= (uint8_t)~AURA_COL_EXCEPTIONS;
+        book_schema_init(w);
+        AuraSchema *sc = &w->schema;
+        uint32_t nb = 0;
+        int idx;
+        for (uint32_t c = 0; c < t->n; c++) {
+            if (L->is_level[c]) continue;
+            if ((int32_t)c == ts) {
+                if ((idx = book_add(w, c, 0, AURA_OP_STEP, AURA_CTX_NONE, AURA_NO_COLUMN, 0)) < 0) { rc = idx; goto done; }
+                sc->ts_column = idx;
+                sc->columns[idx].unit_domain = 1;
+            } else if ((idx = book_add(w, c, 0, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN, 0)) < 0) { rc = idx; goto done; }
+            bc[nb++].caller = (int32_t)c;
+        }
+        /* the names the book adds: free of the caller's */
+        const char *base[3] = {"is_snapshot", "price", "qty"};
+        char added[3][AURA_MAX_NAME];
+        for (int a = 0; a < 3; a++) {
+            snprintf(added[a], AURA_MAX_NAME, "%s", base[a]);
+            for (int k = 2; ; k++) {
+                int taken = 0;
+                for (uint32_t c = 0; c < t->n; c++) if (!L->is_level[c] && !strcmp(t->names[c], added[a])) taken = 1;
+                for (int b = 0; b < a; b++) if (!strcmp(added[b], added[a])) taken = 1;
+                if (!taken) break;
+                snprintf(added[a], AURA_MAX_NAME, "%s_%d", base[a], k);
+            }
+        }
+        idx = aura_schema_add_column(sc, added[0], AURA_KIND_BOOL, 0, 0, AURA_COL_SNAP_CLEAR, AURA_OP_AUTO, AURA_NO_COLUMN,
+                                     AURA_NO_COLUMN, AURA_CTX_AUTO, AURA_NO_COLUMN);
+        if (idx < 0) { rc = terr(AURA_ERR_SCHEMA, "too many columns"); goto done; }
+        sc->columns[idx].position = t->n;
+        sc->columns[idx].role = AURA_ROLE_CLEAR | AURA_ROLE_HIDDEN;
+        bc[nb].caller = -1;
+        bc[nb++].extra = snap;
+        /* price and quantity: the level columns' type, at the scale of their rows */
+        int pi = aura_schema_add_column(sc, added[1], fpx ? AURA_KIND_FLOAT64 : AURA_KIND_INT64, 1, px_scale, 0,
+                                        AURA_OP_LADDER, AURA_NO_COLUMN, AURA_NO_COLUMN, AURA_CTX_DEPTH8, AURA_NO_COLUMN);
+        if (pi < 0) { rc = terr(AURA_ERR_SCHEMA, "too many columns"); goto done; }
+        sc->columns[pi].logical = t->types[L->px[0][0]];
+        sc->columns[pi].position = t->n + 1;
+        sc->columns[pi].unit_domain = 2;
+        sc->columns[pi].role = AURA_ROLE_PRICE | AURA_ROLE_HIDDEN;
+        bc[nb++].caller = (int32_t)L->px[0][0];
+        idx = aura_schema_add_column(sc, added[2], fqt ? AURA_KIND_FLOAT64 : AURA_KIND_INT64, 1, qt_scale, 0,
+                                     AURA_OP_STATE, (uint16_t)pi, AURA_NO_COLUMN, AURA_CTX_DEPTH8, AURA_NO_COLUMN);
+        if (idx < 0) { rc = terr(AURA_ERR_SCHEMA, "too many columns"); goto done; }
+        sc->columns[idx].logical = t->types[L->qt[0][0]];
+        sc->columns[idx].position = t->n + 2;
+        sc->columns[idx].unit_domain = 3;
+        sc->columns[idx].role = AURA_ROLE_QTY | AURA_ROLE_HIDDEN;
+        bc[nb++].caller = (int32_t)L->qt[0][0];
+        /* the level columns as derived columns */
+        uint32_t k = 0;
+        for (int g = 0; g < 2; g++)
+            for (uint32_t l = 0; l < L->nlev[g]; l++)
+                for (int q = 0; q < 2; q++) {
+                    uint32_t c = (q ? L->qt : L->px)[g][l];
+                    AuraDerived *e = &dv[k++];
+                    memcpy(e->name, t->names[c], strlen(t->names[c]) + 1);
+                    e->logical = t->types[c];
+                    e->position = c;
+                    e->role = AURA_ROLE_LEVEL_VALUE;
+                    e->group = (uint8_t)g;
+                    e->level = l;
+                    e->column = (uint16_t)(q ? idx : pi);
+                    e->missing = has_null ? AURA_MISSING_NULL : has_nan ? AURA_MISSING_NAN : AURA_MISSING_NONE;
+                }
+        sc->num_derived = (uint16_t)(2 * d);
+        w->derived = dv;
+        dv = NULL;
+        rc = validate_schema(sc);
+        if (rc == AURA_OK) rc = validate_derived(sc, w->derived, sc->num_derived);
+        if (rc != AURA_OK) { rc = terr(rc, "internal error: the book's columns do not form a valid schema"); goto done; }
+        for (uint32_t q = 0; q < t->nmeta && rc == AURA_OK; q++) {
+            rc = aura_writer_set_meta(w, t->meta[q].key, t->meta[q].value, t->meta[q].value_len);
+            if (rc != AURA_OK) rc = terr(rc, "metadata key '%s' cannot be stored", t->meta[q].key);
+        }
+        if (rc != AURA_OK) goto done;
+        t->book = 1;
+        t->planned = 1;
+        rc = book_feed(w, bc, n, cnt, starts, vpx, vqt);
+    }
+done:
+    free(miss); free(cnt[0]); free(cnt[1]); free(starts); free(vpx); free(vqt); free(snap); free(bc); free(dv);
+    return rc;
+}
+
+static int typed_is_book(const TypedIn *t) { return t && t->book; }
+
+/* aura_writer_finish of a writer that held every row: the book, or the table as it is */
+static int book_finish(AuraWriter *w) {
+    TypedIn *t = w->typed;
+    int plain = 0, rc;
+    if (t->flags & AURA_W_BOOK) rc = book_flat(w, &plain);
+    else rc = book_wide(w, &plain);
+    if (rc != AURA_OK) return rc;
+    if (!plain) return AURA_OK;
+    /* the table as it is: planned from its first block of rows, as if it had been streamed */
+    t->hold_all = 0;
+    return typed_plan_and_flush(w, 0);
+}

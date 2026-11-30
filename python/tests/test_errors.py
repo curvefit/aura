@@ -121,21 +121,6 @@ def test_integers_and_floats_keep_their_own_type(tmp_path):
         assert assert_same.dtype == v.dtype and assert_same.tolist() == v.tolist()
 
 
-def _rewrite_meta(data: bytes, key: str, fn) -> bytes:
-    """Apply fn to one JSON metadata value of a file and rebuild it with valid offsets and CRCs."""
-    import json
-
-    import capi
-    c = capi.parse(data, aura.info(data)["blocks"] and (2 if aura.info(data)["order_book"] else 0))
-    h = bytes(c["header"])
-    kb = key.encode()
-    at = h.index(kb) + len(kb)
-    vlen, p = capi.uv(h, at)
-    new = json.dumps(fn(json.loads(h[p:p + vlen])), separators=(",", ":")).encode()
-    c["header"] = bytearray(h[:at] + capi.enc_uv(len(new)) + new + h[p + vlen:])
-    return capi.build(c)
-
-
 def _rewrite_header(data: bytes, fn) -> bytes:
     """Apply fn(header bytearray, ts offset, column field offsets) and rebuild the file with valid CRCs."""
     import capi
@@ -203,17 +188,73 @@ def test_damaged_column_descriptions_are_refused():
                 print(what)  # names the mutant that was accepted
 
 
-def test_damaged_book_metadata_is_reported_as_damage():
+def _derived_at(header: bytes, ncols: int) -> list[dict[str, int]]:
+    """Byte offsets of the derived columns of a header (docs/SPEC.md 7.9): name, position, type, role, values"""
+    import capi
+    h = bytes(header)
+    _, cols = capi.header_columns(h, ncols)
+    p = cols[-1]["role"] + 1
+    nd, p = capi.uv(h, p)
+    out = []
+    for _ in range(nd):
+        d = {}
+        ln, p = capi.uv(h, p); d["name"] = p; p += ln
+        d["position"] = p; _, p = capi.uv(h, p)
+        d["type"] = p; p += 1  # the books here: bool, int64, double or text (no type parameters)
+        d["hold"] = p; p += 1
+        d["role"] = p; role = h[p]; p += 1
+        if role == 1:
+            d["bid"] = p; ln, p = capi.uv(h, p); p += ln
+            d["ask"] = p; ln, p = capi.uv(h, p); p += ln
+        else:
+            d["column"] = p; p += 2
+            d["group"] = p; p += 1
+            d["level"] = p; _, p = capi.uv(h, p)
+            d["missing"] = p; p += 1
+        out.append(d)
+    return out
+
+
+def test_damaged_book_roles_are_reported_as_damage():
+    """The roles and derived columns of a book (docs/SPEC.md 7.9) are checked before use: a file whose roles lie is
+    refused as damaged, on every read path (each mutant has valid checksums)."""
     book = aura.write_book(None, {"ts": np.repeat(np.arange(50), 2), "side": np.array(["bid", "ask"] * 50, dtype=object),
-                                  "price": np.tile([99.0, 101.0], 50), "qty": np.ones(100)})
-    for fn in (lambda d: {**d, "side_meta": {"type": "int8", "bid": 0, "ask": 1000}},
-               lambda d: {**d, "layout": "sideways"},
-               lambda d: {**d, "order": 5}):
-        bad = _rewrite_meta(book, "aura:book", fn)
-        for _ in range(2):  # an accepted header is remembered (not checked again); a damaged one never is
-            assert len(aura.read(book)["ts"]) == 100
+                                  "price": np.tile([99.0, 101.0], 50), "qty": np.ones(100), "n": np.arange(100)})
+    wide = aura.write_bytes({"ts": np.arange(40), **{f"{s}_{k}_{w}": np.full(40, (100 - k if s == "bid" else 101 + k) if w == "price" else 1.0)
+                                                    for s in ("bid", "ask") for k in range(3) for w in ("price", "size")}})
+    assert aura.info(wide)["book_layout"] == "wide"
+    names = aura._File(book, True).names
+
+    def mutate(data, fn):
+        def edit(h, ts, cols):
+            fn(h, cols, _derived_at(h, struct_ncols(data)))
+        return _rewrite_header(data, edit)
+
+    def setb(at, v):
+        def fn(h, cols, der):
+            h[at(cols, der)] = v
+        return fn
+
+    mutants = {
+        "the side's two values made one": (book, lambda h, c, d: h.__setitem__(slice(d[0]["bid"] + 1, d[0]["bid"] + 4),
+                                                                              b"ask")),
+        "the side's type made a float": (book, setb(lambda c, d: d[0]["type"], 12)),
+        "the side made a level value": (book, setb(lambda c, d: d[0]["role"], 8)),
+        "a price role on the quantity": (book, setb(lambda c, d: c[names.index("qty")]["role"], 2)),
+        "a hidden plain column": (book, setb(lambda c, d: c[names.index("n")]["role"], 0x80)),
+        "a role value past the table": (book, setb(lambda c, d: c[names.index("n")]["role"], 9)),
+        "the side at a column's position": (book, setb(lambda c, d: d[0]["position"], 0)),
+        "a level value of another side": (wide, setb(lambda c, d: d[0]["group"], 1)),
+        "a level value past the table": (wide, setb(lambda c, d: d[0]["level"], 7)),
+        "a level value from a message column": (wide, setb(lambda c, d: d[0]["column"], 0)),
+        "a level value missing as 3": (wide, setb(lambda c, d: d[0]["missing"], 3)),
+    }
+    for what, (data, fn) in mutants.items():
+        bad = mutate(data, fn)
+        for call in (aura.info, aura.read, lambda b: aura.read(b, verify_crc=False), lambda b: list(aura.scan(b))):
             with pytest.raises(aura.AuraError, match="damaged"):
-                aura.read(bad)
+                call(bad)
+                print(what)  # names the mutant that was accepted
 
 
 def test_values_outside_a_narrow_type_are_refused():

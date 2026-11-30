@@ -212,9 +212,10 @@ def test_side_values_that_are_missing_or_not_text_are_refused():
     t = _sided(pa.array([b"B", b"A", b"B", b"X", b"B"]))
     with pytest.raises(aura.AuraTypeError, match="other than"):
         aura.write_book(None, t, side_values=(b"B", b"A"))
+    # bytes that are not text are side values of a binary column like any other (the file keeps them as bytes)
     t = _sided(pa.array([b"\xff", b"\xfe", b"\xff", b"\xfe", b"\xff"]))
-    with pytest.raises(aura.AuraTypeError, match="UTF-8"):
-        aura.write_book(None, t, side_values=(b"\xff", b"\xfe"))
+    raw = aura.write_book(None, t, side_values=(b"\xff", b"\xfe"))
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
     with pytest.raises(aura.AuraTypeError, match="str or bytes"):
         aura.write_book(None, _sided(pa.array(["B", "A", "B", "A", "B"])), side_values=(1, 0))
 

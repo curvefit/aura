@@ -104,36 +104,45 @@ static int text_parse(const AuraColumn *c, const uint8_t *s, int64_t len, int64_
    physical kind and scale the type allows, the holding hint, and the positions a permutation. */
 static int logical_index_type(uint8_t t) { return t >= AURA_T_INT8 && t <= AURA_T_UINT64; }
 
+/* A logical type's own fields: parameters in range and only the type's own set, the holding hint */
+static int logical_params_ok(const AuraLogical *lg) {
+    uint8_t t = lg->type;
+    if (t >= AURA_T_COUNT || lg->hold > AURA_HOLD_DICT) return 0;
+    if (lg->hold == AURA_HOLD_DICT ? (!logical_index_type(lg->dict_index) || lg->dict_ordered > 1)
+                                   : (lg->dict_index || lg->dict_ordered))
+        return 0;
+    if ((lg->hold == AURA_HOLD_LARGE || lg->hold == AURA_HOLD_VIEW) && t != AURA_T_STRING && t != AURA_T_BINARY)
+        return 0;
+    /* parameters: only the type's own may be set */
+    int has_unit = t == AURA_T_TIMESTAMP || t == AURA_T_TIME32 || t == AURA_T_TIME64 || t == AURA_T_DURATION;
+    if (!has_unit && lg->unit) return 0;
+    if (t == AURA_T_TIMESTAMP || t == AURA_T_DURATION) { if (lg->unit > AURA_UNIT_NS) return 0; }
+    if (t == AURA_T_TIME32 && lg->unit > AURA_UNIT_MS) return 0;
+    if (t == AURA_T_TIME64 && lg->unit != AURA_UNIT_US && lg->unit != AURA_UNIT_NS) return 0;
+    if (memchr(lg->tz, 0, sizeof(lg->tz)) == NULL || (t != AURA_T_TIMESTAMP && lg->tz[0])) return 0;
+    if (t == AURA_T_DECIMAL) {
+        if ((lg->dec_width != 4 && lg->dec_width != 8 && lg->dec_width != 16 && lg->dec_width != 32) ||
+            lg->dec_precision < 1 || lg->dec_precision > 76 || lg->dec_scale > 18)
+            return 0;
+    } else if (lg->dec_width || lg->dec_precision || lg->dec_scale) {
+        return 0;
+    }
+    if (t == AURA_T_FIXED_BINARY ? (lg->fixed_width < 1 || lg->fixed_width > (1u << 24)) : lg->fixed_width != 0)
+        return 0;
+    return 1;
+}
+
 static int validate_logical(const AuraSchema *s) {
-    uint64_t seen[AURA_MASK_WORDS] = {0};
+    uint64_t seen[2 * AURA_MASK_WORDS] = {0}; /* positions of the stored and the derived columns */
+    const uint32_t npos = s->num_columns + s->num_derived;
+    if (s->num_derived > AURA_MAX_COLUMNS) return 0;
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         const AuraLogical *lg = &sl->logical;
         uint8_t t = lg->type, k = sl->phys_kind, sc = sl->scale, fl = sl->column_flags;
-        if (sl->position >= s->num_columns || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return 0;
+        if (sl->position >= npos || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return 0;
         seen[sl->position >> 6] |= 1ULL << (sl->position & 63);
-        if (t >= AURA_T_COUNT || lg->hold > AURA_HOLD_DICT) return 0;
-        if (lg->hold == AURA_HOLD_DICT ? (!logical_index_type(lg->dict_index) || lg->dict_ordered > 1)
-                                       : (lg->dict_index || lg->dict_ordered))
-            return 0;
-        if ((lg->hold == AURA_HOLD_LARGE || lg->hold == AURA_HOLD_VIEW) && t != AURA_T_STRING && t != AURA_T_BINARY)
-            return 0;
-        /* parameters: only the type's own may be set */
-        int has_unit = t == AURA_T_TIMESTAMP || t == AURA_T_TIME32 || t == AURA_T_TIME64 || t == AURA_T_DURATION;
-        if (!has_unit && lg->unit) return 0;
-        if (t == AURA_T_TIMESTAMP || t == AURA_T_DURATION) { if (lg->unit > AURA_UNIT_NS) return 0; }
-        if (t == AURA_T_TIME32 && lg->unit > AURA_UNIT_MS) return 0;
-        if (t == AURA_T_TIME64 && lg->unit != AURA_UNIT_US && lg->unit != AURA_UNIT_NS) return 0;
-        if (memchr(lg->tz, 0, sizeof(lg->tz)) == NULL || (t != AURA_T_TIMESTAMP && lg->tz[0])) return 0;
-        if (t == AURA_T_DECIMAL) {
-            if ((lg->dec_width != 4 && lg->dec_width != 8 && lg->dec_width != 16 && lg->dec_width != 32) ||
-                lg->dec_precision < 1 || lg->dec_precision > 76 || lg->dec_scale > 18 || lg->dec_scale != sc)
-                return 0;
-        } else if (lg->dec_width || lg->dec_precision || lg->dec_scale) {
-            return 0;
-        }
-        if (t == AURA_T_FIXED_BINARY ? (lg->fixed_width < 1 || lg->fixed_width > (1u << 24)) : lg->fixed_width != 0)
-            return 0;
+        if (!logical_params_ok(lg) || (t == AURA_T_DECIMAL && lg->dec_scale != sc)) return 0;
         /* the stored kind the type allows */
         int ok;
         switch (t) {
@@ -291,6 +300,23 @@ static int validate_schema(const AuraSchema *s) {
             if (s->columns[i].pred_op == AURA_OP_STATE && (lad < 0 || s->columns[i].ref_a != (uint8_t)lad))
                 return AURA_ERR_SCHEMA;
     }
+    /* Book roles (7.9): only in a two-sided book; each on the column it describes */
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        uint8_t r = sl->role & (uint8_t)~AURA_ROLE_HIDDEN;
+        if (!sl->role) continue;
+        if (s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
+        switch (r) {
+        case AURA_ROLE_PRICE: if (sl->pred_op != AURA_OP_LADDER) return AURA_ERR_SCHEMA; break;
+        case AURA_ROLE_QTY: if (sl->pred_op != AURA_OP_STATE) return AURA_ERR_SCHEMA; break;
+        case AURA_ROLE_SNAPSHOT: case AURA_ROLE_MESSAGE: if (sl->axis != 0) return AURA_ERR_SCHEMA; break;
+        case AURA_ROLE_LEVEL: if (sl->axis != 1) return AURA_ERR_SCHEMA; break;
+        case AURA_ROLE_CLEAR: if (!(sl->column_flags & AURA_COL_SNAP_CLEAR)) return AURA_ERR_SCHEMA; break;
+        default: return AURA_ERR_SCHEMA; /* SIDE and LEVEL_VALUE are derived columns, never stored */
+        }
+        if ((sl->role & AURA_ROLE_HIDDEN) && r != AURA_ROLE_CLEAR && r != AURA_ROLE_PRICE && r != AURA_ROLE_QTY)
+            return AURA_ERR_SCHEMA;
+    }
     if (s->ts_column >= 0) {
         if ((uint32_t)s->ts_column >= s->num_columns) return AURA_ERR_SCHEMA;
         const AuraColumn *ts = &s->columns[s->ts_column];
@@ -303,6 +329,91 @@ static int validate_schema(const AuraSchema *s) {
             return AURA_ERR_SCHEMA;
     }
     return AURA_OK;
+}
+
+/* The derived columns of a book (docs/SPEC.md 7.9) against its schema (already valid): positions completing the
+   permutation, names unique, a side of a supported type with two different values, or level columns of a wide
+   snapshot table that describe, per side, the levels 0 .. L-1 of both the price and the quantity column once */
+static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t nd) {
+    if (nd != s->num_derived) return AURA_ERR_SCHEMA;
+    if (!nd) return AURA_OK;
+    if (!d || s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
+    const uint32_t npos = s->num_columns + nd;
+    uint8_t *seen = (uint8_t *)calloc(npos, 1);
+    if (!seen) return AURA_ERR_NOMEM;
+    for (uint32_t i = 0; i < s->num_columns; i++) seen[s->columns[i].position] = 1;
+    int rc = AURA_OK, sides = 0, levels = 0;
+    int64_t nlev[2][2] = {{0, 0}, {0, 0}}; /* [group][price 0 / qty 1]: entries */
+    int64_t maxlev[2][2] = {{-1, -1}, {-1, -1}};
+    int px = -1, qt = -1;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        if ((s->columns[i].role & ~AURA_ROLE_HIDDEN) == AURA_ROLE_PRICE) px = (int)i;
+        if ((s->columns[i].role & ~AURA_ROLE_HIDDEN) == AURA_ROLE_QTY) qt = (int)i;
+    }
+    for (uint32_t k = 0; k < nd && rc == AURA_OK; k++) {
+        const AuraDerived *e = &d[k];
+        size_t nl = strnlen(e->name, AURA_MAX_NAME);
+        if (nl == 0 || nl >= AURA_MAX_NAME || e->position >= npos || seen[e->position] || !logical_params_ok(&e->logical))
+            { rc = AURA_ERR_SCHEMA; break; }
+        seen[e->position] = 1;
+        for (uint32_t i = 0; i < s->num_columns && rc == AURA_OK; i++)
+            if (!strcmp(s->columns[i].name, e->name)) rc = AURA_ERR_SCHEMA;
+        for (uint32_t j = 0; j < k && rc == AURA_OK; j++)
+            if (!strcmp(d[j].name, e->name)) rc = AURA_ERR_SCHEMA;
+        if (rc != AURA_OK) break;
+        const uint8_t t = e->logical.type;
+        if (e->role == AURA_ROLE_SIDE) {
+            sides++;
+            int ok = e->logical.dec_width == 0;
+            if (t == AURA_T_BOOL) {
+                ok = ok && e->value_len[0] == 1 && e->value_len[1] == 1 && e->value[0][0] <= 1 && e->value[1][0] <= 1;
+            } else if (t >= AURA_T_INT8 && t <= AURA_T_UINT64) {
+                static const uint8_t bits[] = {8, 16, 32, 64, 8, 16, 32, 64};
+                const int b = bits[t - AURA_T_INT8], sgn = t <= AURA_T_INT64;
+                ok = ok && e->value_len[0] == 8 && e->value_len[1] == 8;
+                for (int v = 0; ok && v < 2; v++) {
+                    uint64_t u = 0;
+                    for (int q = 0; q < 8; q++) u |= (uint64_t)e->value[v][q] << (8 * q);
+                    if (b < 64) {
+                        int64_t x = (int64_t)u;
+                        ok = sgn ? (x >= -(INT64_C(1) << (b - 1)) && x < (INT64_C(1) << (b - 1))) : u < (UINT64_C(1) << b);
+                    }
+                }
+            } else if (t == AURA_T_STRING || t == AURA_T_BINARY || t == AURA_T_NULL) {
+                /* NULL: the side of a book without rows, whose column had no type of its own */
+                ok = ok && e->value_len[0] < AURA_MAX_NAME && e->value_len[1] < AURA_MAX_NAME;
+            } else {
+                ok = 0;
+            }
+            if (ok) ok = e->value_len[0] != e->value_len[1] || memcmp(e->value[0], e->value[1], e->value_len[0]) != 0;
+            if (!ok || e->group || e->missing || e->level || e->column) rc = AURA_ERR_SCHEMA;
+        } else if (e->role == AURA_ROLE_LEVEL_VALUE) {
+            levels++;
+            int which = (int)e->column == px ? 0 : (int)e->column == qt ? 1 : -1;
+            if (which < 0 || e->group > 1 || e->missing > AURA_MISSING_NONE || e->level >= AURA_MAX_MSG_LEVELS ||
+                (t != AURA_T_INT64 && t != AURA_T_FLOAT64) || e->logical.hold || e->value_len[0] || e->value_len[1])
+                { rc = AURA_ERR_SCHEMA; break; }
+            nlev[e->group][which]++;
+            if ((int64_t)e->level > maxlev[e->group][which]) maxlev[e->group][which] = e->level;
+        } else {
+            rc = AURA_ERR_SCHEMA;
+        }
+    }
+    if (rc == AURA_OK && (sides > 1 || (sides && levels))) rc = AURA_ERR_SCHEMA;
+    if (rc == AURA_OK && levels) {
+        /* per side, levels 0 .. L-1 of the price and of the quantity, each once (the count and the largest level
+           agree only then, as no two entries name one level twice: checked by the names' (group, level) below) */
+        for (int g = 0; g < 2; g++)
+            if (nlev[g][0] != maxlev[g][0] + 1 || nlev[g][1] != maxlev[g][1] + 1 || nlev[g][0] != nlev[g][1] ||
+                nlev[g][0] == 0)
+                rc = AURA_ERR_SCHEMA;
+        for (uint32_t k = 0; k < nd && rc == AURA_OK; k++)
+            for (uint32_t j = 0; j < k && rc == AURA_OK; j++)
+                if (d[j].column == d[k].column && d[j].group == d[k].group && d[j].level == d[k].level) rc = AURA_ERR_SCHEMA;
+    }
+    for (uint32_t p = 0; rc == AURA_OK && p < npos; p++) if (!seen[p]) rc = AURA_ERR_SCHEMA;
+    free(seen);
+    return rc;
 }
 
 static void compute_deps_masks(const AuraSchema *s, AuraMask *deps) {

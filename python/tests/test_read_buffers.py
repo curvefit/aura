@@ -140,7 +140,9 @@ def test_book_views_of_the_core():
     t = _book_table(400, seed=9)
     buf = aura.write_book(None, t, block_size=64)
     with aura._File(buf, True) as f:
-        msg = [nm for nm in f.names if f.sc.columns[f.names.index(nm)].axis == 0]
+        # the message columns of the caller's table (not the book's own hidden clear flag)
+        msg = [nm for nm in f.names if f.sc.columns[f.names.index(nm)].axis == 0 and
+               not f.sc.columns[f.names.index(nm)].role & aura.ROLE_HIDDEN]
         flags = aura._flags(False, True)
         flat = aura._core_read(f, msg + ["price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags)
         lev = aura._core_read(f, msg + ["price"], None, None, view=aura.AURA_VIEW_LEVELS, flags=flags)
@@ -152,21 +154,18 @@ def test_book_views_of_the_core():
         np.testing.assert_array_equal(a["price"], b["price"])
         want = np.concatenate([np.repeat([0, 1], [x, y]) for x, y in zip(lev.counts(0), lev.counts(1))])
         np.testing.assert_array_equal(flat.groups(), want)
-        # the core's filter in the table view: a message column and the group of each row (the side)
+        # the core's filter in the table view: a message column and the side (a derived column, docs/SPEC.md 7.9)
         seqs = np.unique(np.ma.getdata(a["seq"]))[::3]
         keep = np.isin(np.ma.getdata(a["seq"]), seqs) & (want == 1)
         k: list = []
-        preds = (aura.AuraPredicateC * 2)()
-        preds[0] = aura._predicates({"seq": seqs.tolist()}, k)[0]
-        one = (aura.AuraValueC * 1)(aura.AuraValueC(kind=aura.AURA_V_INT, i=1))
-        preds[1].kind, preds[1].values, preds[1].nvalues = aura.AURA_PRED_GROUP, one, 1
+        preds = aura._predicates({"seq": seqs.tolist(), "side": "ask"}, k)
         sel = aura._core_read(f, ["seq", "price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags, where=preds)
         c = aura._wrap(f, sel, False)
         assert keep.any() and not keep.all()
         np.testing.assert_array_equal(c["price"], a["price"][keep])
         np.testing.assert_array_equal(c["seq"], a["seq"][keep])
         np.testing.assert_array_equal(sel.groups(), want[keep])
-        with pytest.raises(ValueError, match="table view"):
+        with pytest.raises(KeyError, match="side"):  # the levels view has no side column
             aura._core_read(f, ["seq"], None, None, view=aura.AURA_VIEW_LEVELS, where=preds)
     with aura._File(aura.write_bytes(_table(1000)), True) as g:
         with pytest.raises(aura.AuraError, match="levels view"):

@@ -650,10 +650,6 @@ pub(crate) fn predicates(filters: &[(String, Vec<FilterValue>)]) -> Result<Predi
             column: n.as_ptr(),
             values: v.as_ptr(),
             nvalues: v.len() as u32,
-            kind: ffi::AURA_PRED_VALUE,
-            flags: 0,
-            group: 0,
-            level: 0,
         })
         .collect();
     Ok(Predicates {

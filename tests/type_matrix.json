@@ -1,21 +1,21 @@
 {
  "about": "SHA-256 of the files of the cross-binding type matrix (python/tests/test_typed.py::cross_binding_table, tests/type_matrix.rs): every binding must write these bytes for these rows. A format change updates them (regenerate with the Python test helper and check the Rust test agrees). 'relations' is relations_table / relations() (FOLLOW, a moved order, a product).",
- "format_version": 8,
+ "format_version": 9,
  "files": {
-  "all": "76fa4bc0327c0759720e2de3af32b7b5b7c71f4e83ae6165decc60fd57768432",
-  "ts": "dfff2ee437fe1d7f6b258c7f232c9ce09197eb44d98caec4c5f815a4d5f45cae",
-  "i64": "73dd37bb6ed3715be5a0836e2ef2352948bd55c40140300415d75ccb712431c2",
-  "px": "593bd4ff687a8572aaff44b67bf8d5304f675bf7b0059660fcb5dcbe7b5230fc",
-  "raw": "4e036370234c491ecc40fbfa7d52392d24b62f923725f614c66a1b4daef5001d",
-  "flag": "6c8b5a31453bcc4de9258857962c0ad45e96e715bf9a15d93d8aeeac488c1c70",
-  "sym": "2777b9fc3b69491a34236b60c944bb5619ae8a2dda1939e3d14091bea030fcd1",
-  "blob": "605d1e7af0771de6ff9c1d8a02c2d6ace3af9d434dec3a2a718239f129071811",
-  "id": "9e304d1fa5b98ff8295de8de9ee52d3c5f5f6c3d0e5b90dddbbcc1bdfba8f9e5",
-  "dec": "34de68006a151ac7be9c5122377a93270d37cfd248f2688a41c994a3141c2e69",
-  "opt": "aac884fd98a74d925f7df549b009de4df9c5915587b1b2fb68bf3e4fba552f08",
-  "itext": "17627a1ef42e59ce9ca4aa12f3a3683c28d9930f038e7772d5673d7c649daf94",
-  "utext": "50cee43e49cd4496ba6e8caa9ec4cf672ff64b1934a6ee18af95f26efc4b1a57",
-  "ttext": "cea5ce5d25fa7aad8044dd55e0a49a54bc3fbd446aae2928194dc2428f3fbbaa",
-  "relations": "03e905603505a55a3560171c281ee0602ad75d331da42b9214aad4669be1449f"
+  "all": "e377c8cd1ad6302f846e44ec5565c06ec628d48308ee8416b25e7c1217feeefc",
+  "ts": "38e0d6fe1e35676fd58de7ec248eb279415777012581f5bd63b62f4dcc95f915",
+  "i64": "f015c8b793d71bca3cd6fb28075d720c5a35c178612553c642fd356d4404d09e",
+  "px": "a91ca11a51da8bd2f835438b7fb56bb673ebaf69507575a7e938796602b5300e",
+  "raw": "5b9c2da870c6a03e584cc4d382d4a80706e59329c70add2a6d2e45e7e2c3de15",
+  "flag": "112effb8c667e4e8914af7c86c7a3b434ef03bf6ed50db50b3528b8857440331",
+  "sym": "4c0a85222dc3ac2c1d452005603b29cf4cda74b149399e7f67dfe70350b21f69",
+  "blob": "4cf404312ff6ad2a282427815624b07b481070b105abccf43df116822d078557",
+  "id": "84ade5eac6e41b7e0ac192a53a1da224f6291422f4e790a8fdf3c54936cd367c",
+  "dec": "61d5cbd658691cfdfcda08ade566b3092087507faf4635f524c5387aee9d6565",
+  "opt": "bf1c1a197249108377d6399390e571c7afda8e9c3d7848d8e8ebf091be33fc10",
+  "itext": "0acd378403651686b6cb8b2bb04321652e6266680f4eddb7061745d70573ae8f",
+  "utext": "102848d0e4b0c71dfed7ec3c7875e8bf5dc15059c8638e5f57000bc3ba8be661",
+  "ttext": "02de7b4c0dc274d2c47eb54ad62fd4a7f4ae4096ae95cbce41c16abe5513740e",
+  "relations": "aeb3d141f4674f92012c32f473877b180de985d3056a1eab2e770890efe8bdde"
  }
 }

@@ -1,0 +1,116 @@
+//! Order books written through the core's book input (docs/SPEC.md 7.9): roles stated or found by the core, the
+//! same bytes whichever of them were stated when the core finds the same ones, a plain table when it finds none.
+
+use aura::{Batch, Book, Column, File, SideValue, WriteOptions};
+
+/// A small book of level updates: per message one bid and one ask row, bids at 100 - k, asks at 101 + k
+fn updates(n: usize) -> Batch {
+    let mut ts = Vec::new();
+    let mut side = Vec::new();
+    let mut px = Vec::new();
+    let mut qty = Vec::new();
+    for m in 0..n as i64 {
+        for s in 0..2i64 {
+            ts.push(1_000 + m / 3);
+            side.push(if s == 0 { "bid" } else { "ask" });
+            px.push(if s == 0 {
+                10_000 - (m % 5) * 25
+            } else {
+                10_100 + (m % 7) * 25
+            });
+            qty.push(((m * 7 + s) % 9 + 1) as f64 * 0.5);
+        }
+    }
+    Batch::new(vec![
+        ("ts", Column::Int64(ts)),
+        ("side", Column::strings(side)),
+        ("price", Column::Int64(px)),
+        ("qty", Column::raw_f64(qty)),
+    ])
+    .unwrap()
+}
+
+fn write(b: &Batch, o: &WriteOptions) -> Vec<u8> {
+    aura::write_to_vec_with(b, o).unwrap()
+}
+
+#[test]
+fn stated_and_found_roles_give_the_same_book() {
+    let b = updates(500);
+    let stated = write(
+        &b,
+        &WriteOptions::new().time_column("ts").book(
+            Book::new()
+                .side("side")
+                .price("price")
+                .qty("qty")
+                .no_snapshot(),
+        ),
+    );
+    let found = write(&b, &WriteOptions::new().book(Book::new()));
+    assert_eq!(stated, found, "the core finds the roles that were stated");
+    let values = write(
+        &b,
+        &WriteOptions::new().book(
+            Book::new()
+                .side("side")
+                .side_values(SideValue::Text("bid".into()), SideValue::Text("ask".into())),
+        ),
+    );
+    assert_eq!(stated, values);
+    let f = File::from_bytes(stated).unwrap();
+    assert_eq!(f.schema().num_groups(), 2, "a two-sided book");
+    let top = f.query().depth(1).unwrap();
+    assert_eq!(top.bid_px[0], 10_000.0);
+    assert_eq!(top.ask_px[0], 10_100.0);
+}
+
+#[test]
+fn a_table_without_a_book_is_written_as_it_is() {
+    let b = Batch::new(vec![
+        ("a", Column::Int64((0..100).collect())),
+        (
+            "b",
+            Column::raw_f64((0..100).map(|i| i as f64 * 0.25).collect()),
+        ),
+    ])
+    .unwrap();
+    let plain = write(&b, &WriteOptions::new());
+    assert_eq!(write(&b, &WriteOptions::new().book(Book::new())), plain);
+    // a stated role the table cannot fill is an error with the reason
+    let e =
+        aura::write_to_vec_with(&b, &WriteOptions::new().book(Book::new().side("a"))).unwrap_err();
+    assert!(
+        e.to_string().contains("price") || e.to_string().contains("side"),
+        "{e}"
+    );
+}
+
+#[test]
+fn wide_snapshot_tables_fold_unless_told_not_to() {
+    let mut cols = vec![("ts".to_string(), Column::Int64((0..50).collect()))];
+    for s in ["bid", "ask"] {
+        for k in 0..3i64 {
+            let p: Vec<i64> = (0..50)
+                .map(|i| {
+                    if s == "bid" {
+                        1_000 - k - i % 3
+                    } else {
+                        1_001 + k + i % 3
+                    }
+                })
+                .collect();
+            cols.push((format!("{s}_{k}_price"), Column::Int64(p)));
+            cols.push((
+                format!("{s}_{k}_size"),
+                Column::Int64((0..50).map(|i| 1 + (i + k) % 4).collect()),
+            ));
+        }
+    }
+    let b = Batch::new(cols).unwrap();
+    let folded = File::from_bytes(write(&b, &WriteOptions::new())).unwrap();
+    assert_eq!(folded.schema().num_groups(), 2);
+    let plain = File::from_bytes(write(&b, &WriteOptions::new().no_fold())).unwrap();
+    assert_eq!(plain.schema().num_groups(), 0);
+    assert_eq!(folded.query().depth(1).unwrap().bid_px[0], 1_000.0);
+}

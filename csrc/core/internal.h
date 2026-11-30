@@ -430,6 +430,7 @@ struct AuraFile {
     int64_t       *str_count;
     RDict         *dicts;
     pthread_mutex_t dict_mu;
+    AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
 };
 
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
@@ -438,6 +439,7 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
    still holds, aura_writer_close frees it */
 typedef struct TypedIn TypedIn;
 static int  typed_finish(AuraWriter *w);
+static int  typed_is_book(const TypedIn *t);
 static void typed_free(TypedIn *t);
 /* The text of the last failure on this thread (aura_last_error, typed_writer.c): sets it, returns rc */
 static int  terr(int rc, const char *fmt, ...);

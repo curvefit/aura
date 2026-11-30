@@ -81,11 +81,7 @@ fail:
 }
 
 /* The fields bw_logical writes (writer.c); ranges are checked by validate_schema */
-static int br_logical(BufR *hr, AuraColumn *sl) {
-    AuraLogical *lg = &sl->logical;
-    uint64_t pos = br_uv(hr);
-    if (hr->err || pos >= AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
-    sl->position = (uint32_t)pos;
+static int br_logical_type(BufR *hr, AuraLogical *lg) {
     lg->type = br_u8(hr);
     switch (lg->type) {
     case AURA_T_TIMESTAMP: {
@@ -110,6 +106,14 @@ static int br_logical(BufR *hr, AuraColumn *sl) {
     }
     lg->hold = br_u8(hr);
     if (lg->hold == AURA_HOLD_DICT) { lg->dict_index = br_u8(hr); lg->dict_ordered = br_u8(hr); }
+    return hr->err ? AURA_ERR_CORRUPT : AURA_OK;
+}
+
+static int br_logical(BufR *hr, AuraColumn *sl) {
+    uint64_t pos = br_uv(hr);
+    if (hr->err || pos >= 2 * AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
+    sl->position = (uint32_t)pos;
+    if (br_logical_type(hr, &sl->logical) != AURA_OK) return AURA_ERR_CORRUPT;
     sl->text_form = br_u8(hr);
     if (sl->text_form == AURA_TEXT_TEMPLATE) {
         sl->text_arg = br_u8(hr);
@@ -227,12 +231,48 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         sl->ctx_mode   = br_u8(&hr);
         sl->ctx_column   = br_u16le(&hr);
         sl->cond_column  = br_u16le(&hr);
+        sl->role         = br_u8(&hr);
         if (hr.err) return AURA_ERR_CORRUPT;
         if (sl->logical.type == AURA_T_DECIMAL) sl->logical.dec_scale = sl->scale; /* checked by validate_schema */
+    }
+    /* the derived columns of a book (7.9) */
+    { uint64_t nd = br_uv(&hr);
+      if (hr.err || nd > AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
+      f->schema.num_derived = (uint16_t)nd;
+      if (nd && !(f->derived = (AuraDerived *)calloc((size_t)nd, sizeof(AuraDerived)))) return AURA_ERR_NOMEM; }
+    for (uint32_t k = 0; k < f->schema.num_derived; k++) {
+        AuraDerived *e = &f->derived[k];
+        uint64_t nl = br_uv(&hr);
+        if (hr.err || nl == 0 || nl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        memcpy(e->name, hr.p, (size_t)nl);
+        hr.p += nl;
+        uint64_t pos = br_uv(&hr);
+        if (hr.err || pos >= 2 * AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
+        e->position = (uint32_t)pos;
+        if (br_logical_type(&hr, &e->logical) != AURA_OK) return AURA_ERR_CORRUPT;
+        e->role = br_u8(&hr);
+        if (e->role == AURA_ROLE_SIDE) {
+            for (int v = 0; v < 2; v++) {
+                uint64_t vl = br_uv(&hr);
+                if (hr.err || vl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)vl) return AURA_ERR_CORRUPT;
+                e->value_len[v] = (uint8_t)vl;
+                memcpy(e->value[v], hr.p, (size_t)vl);
+                hr.p += vl;
+            }
+        } else {
+            e->column = br_u16le(&hr);
+            e->group = br_u8(&hr);
+            uint64_t lv = br_uv(&hr);
+            if (hr.err || lv >= AURA_MAX_MSG_LEVELS) return AURA_ERR_CORRUPT;
+            e->level = (uint32_t)lv;
+            e->missing = br_u8(&hr);
+        }
+        if (hr.err) return AURA_ERR_CORRUPT;
     }
 
     if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
     if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
+    if (validate_derived(&f->schema, f->derived, f->schema.num_derived) != AURA_OK) return AURA_ERR_CORRUPT;
     for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
         if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
             return AURA_ERR_CORRUPT;
@@ -439,11 +479,15 @@ void aura_file_close(AuraFile *f) {
     free(f->dicts);
     free(f->str_count);
     free(f->deps_mask);
+    free(f->derived);
     pthread_mutex_destroy(&f->dict_mu);
     free(f);
 }
 
 const AuraSchema    *aura_file_schema(const AuraFile *f) { return f ? &f->schema : NULL; }
+const AuraDerived   *aura_file_derived(const AuraFile *f, uint32_t k) {
+    return f && k < f->schema.num_derived ? &f->derived[k] : NULL;
+}
 int64_t              aura_file_num_blocks(const AuraFile *f) { return f ? f->nblocks : 0; }
 int64_t              aura_file_parent_rows(const AuraFile *f) { return f ? f->tot_parent : 0; }
 int64_t              aura_file_child_rows(const AuraFile *f) { return f ? f->tot_child : 0; }

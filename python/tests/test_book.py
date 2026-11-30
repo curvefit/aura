@@ -177,20 +177,28 @@ def test_empty_and_single_row_books() -> None:
 
 def test_book_errors() -> None:
     flat, _ = simulate(50)
-    with pytest.raises(ValueError, match="could not find the side"):
-        aura.write_book(None, {k: v for k, v in flat.items() if k != "side"})
-    with pytest.raises(aura.AuraTypeError, match="True means bid or ask"):
-        aura.write_book(None, {**flat, "side": flat["side"] == 1})
+    top = aura.read(aura.write_book(None, flat), depth=5)
+    # nothing stated and no side column: the core cannot find the book and writes the table as it is
+    no_side = {k: v for k, v in flat.items() if k != "side"}
+    plain = aura.write_book(None, no_side)
+    assert not aura.info(plain)["order_book"]
+    assert all(np.array_equal(aura.read(plain)[k], v) for k, v in no_side.items())
+    # a side the names do not explain: the prices say which value is the bid (docs/SPEC.md 7.9)
+    for side in (flat["side"] == 1, flat["side"] + 5):
+        b = aura.write_book(None, {**flat, "side": side})
+        assert aura.read(b)["side"].tolist() == side.tolist()
+        got = aura.read(b, depth=5)
+        assert all(np.array_equal(got[k], top[k], equal_nan=True) for k in top)
     with pytest.raises(aura.AuraTypeError, match="side_values"):
-        aura.write_book(None, {**flat, "side": flat["side"] + 5})
+        aura.write_book(None, {**flat, "side": np.full(len(flat["side"]), 7)}, side="side")
     with pytest.raises(aura.AuraTypeError, match="quantities >= 0"):
-        aura.write_book(None, {**flat, "qty": np.where(flat["qty"] > 0, -flat["qty"], 0.0)})
+        aura.write_book(None, {**flat, "qty": np.where(flat["qty"] > 0, -flat["qty"], 0.0)}, qty="qty")
     with pytest.raises(aura.AuraTypeError, match="exact decimal"):
-        aura.write_book(None, {**flat, "price": flat["price"] * math.pi})
+        aura.write_book(None, {**flat, "price": flat["price"] * math.pi}, price="price")
     # Classic `ticks * 0.01` lands 1 ULP off `ticks / 100.0`: refused with a scale-specific hint (round it first)
     ticks_px = (np.arange(len(flat["price"]), dtype=np.float64) % 50 + 10_000) * 0.01
     with pytest.raises(aura.AuraTypeError, match=r"exact decimal.*np\.round\(\.\.\., 2\)"):
-        aura.write_book(None, {**flat, "price": ticks_px})
+        aura.write_book(None, {**flat, "price": ticks_px}, price="price")
     b_round = aura.write_book(None, {**flat, "price": np.round(ticks_px, 2)})
     assert aura.read(b_round)["price"].tolist() == np.round(ticks_px, 2).tolist()
     b = aura.write_book(None, flat)
@@ -495,8 +503,10 @@ def test_a_null_snapshot_flag_is_not_a_snapshot_and_survives(tmp_path):
 
 
 def test_depth_on_a_float_time_column_and_on_a_book_without_time(tmp_path):
-    p = _book(tmp_path / "f.aura", ts=[1.5, 1.5, 2.25, 2.25], side=["bid", "ask"] * 2, price=[99.0, 101, 98, 102],
-              qty=[1.0, 1, 2, 2])
+    # a float time column is the time when stated (the core's time rule takes integers and timestamps, 1.5)
+    p = tmp_path / "f.aura"
+    aura.write_book(p, {"ts": np.array([1.5, 1.5, 2.25, 2.25]), "side": np.array(["bid", "ask"] * 2, dtype=object),
+                        "price": np.array([99.0, 101, 98, 102]), "qty": np.array([1.0, 1, 2, 2])}, ts="ts")
     d = aura.read(p, depth=1)
     assert d["ts"].dtype == np.float64 and d["ts"].tolist() == [1.5, 2.25]
     assert aura.read(p, depth=1, start=2.0)["ts"].tolist() == [2.25]
@@ -512,11 +522,12 @@ def test_book_values_an_order_book_cannot_hold_are_refused_clearly(tmp_path):
     base = dict(ts=np.array([1, 1, 2]), side=np.array(["bid", "ask", "bid"], dtype=object),
                 price=np.array([100, 101, 99], dtype=np.uint64))
     with pytest.raises(aura.AuraTypeError, match="2\\*\\*63"):
-        aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([2**63 + 5, 7, 1], dtype=np.uint64)})
+        aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([2**63 + 5, 7, 1], dtype=np.uint64)}, qty="qty")
     aura.write_book(tmp_path / "u.aura", {**base, "qty": np.array([5, 7, 1], dtype=np.uint64)})
     assert aura.read(tmp_path / "u.aura")["qty"].dtype == np.uint64
     with pytest.raises(aura.AuraTypeError, match="-0.0 at row 1"):
-        aura.write_book(tmp_path / "z.aura", {**base, "price": np.array([1.0, 2, 3]), "qty": np.array([1.0, -0.0, 1])})
+        aura.write_book(tmp_path / "z.aura", {**base, "price": np.array([1.0, 2, 3]), "qty": np.array([1.0, -0.0, 1])},
+                        qty="qty")
     with pytest.raises(ValueError, match="pair"):
         aura.write_book(tmp_path / "s.aura", {**base, "qty": np.ones(3)}, side_values=("bid",))
 

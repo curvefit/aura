@@ -1,5 +1,5 @@
 use std::ffi::CString;
-use std::os::raw::{c_int, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -567,12 +567,91 @@ pub enum TimeColumn {
     None,
 }
 
+/// A value of a book's side column that means bid or ask ([`Book::side_values`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SideValue {
+    /// A boolean side column's value.
+    Bool(bool),
+    /// An integer side column's value.
+    Int(i64),
+    /// An unsigned integer side column's value.
+    UInt(u64),
+    /// A text side column's value.
+    Text(String),
+    /// A binary side column's value.
+    Bytes(Vec<u8>),
+}
+
+/// The roles of an order book's columns, for [`WriteOptions::book`] (docs/SPEC.md 7.9): a flat table of level
+/// updates (one row per level: a time, a side, a price, a quantity and any other columns). A role left out is
+/// found by the core from the types and the values (names only as the last tie-break); when nothing is stated
+/// and the core cannot find the book, the table is written as it is.
+#[derive(Debug, Clone, Default)]
+pub struct Book {
+    side: Option<String>,
+    price: Option<String>,
+    qty: Option<String>,
+    snapshot: Option<Option<String>>,
+    message: Vec<String>,
+    level: Vec<String>,
+    side_values: Option<(SideValue, SideValue)>,
+}
+
+impl Book {
+    /// A book whose roles the core finds.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// The side column (bid or ask of every row).
+    pub fn side(mut self, name: &str) -> Self {
+        self.side = Some(name.to_string());
+        self
+    }
+    /// The price column.
+    pub fn price(mut self, name: &str) -> Self {
+        self.price = Some(name.to_string());
+        self
+    }
+    /// The quantity column (a level rests while its quantity is above 0).
+    pub fn qty(mut self, name: &str) -> Self {
+        self.qty = Some(name.to_string());
+        self
+    }
+    /// The snapshot flag: a message whose flag is true lists whole sides and replaces the book.
+    pub fn snapshot(mut self, name: &str) -> Self {
+        self.snapshot = Some(Some(name.to_string()));
+        self
+    }
+    /// The book has no snapshot flag (none is looked for).
+    pub fn no_snapshot(mut self) -> Self {
+        self.snapshot = Some(None);
+        self
+    }
+    /// A column whose change starts a new message (as the time's does).
+    pub fn message_column(mut self, name: &str) -> Self {
+        self.message.push(name.to_string());
+        self
+    }
+    /// A column stored per level row even when it is constant within each message.
+    pub fn level_column(mut self, name: &str) -> Self {
+        self.level.push(name.to_string());
+        self
+    }
+    /// The values of the side column that mean bid and ask.
+    pub fn side_values(mut self, bid: SideValue, ask: SideValue) -> Self {
+        self.side_values = Some((bid, ask));
+        self
+    }
+}
+
 /// Options for [`write_with`] and [`write_to_vec_with`], which infer the schema from the batch.
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     time_column: TimeColumn,
     block_size: Option<u32>,
     profile: Option<Profile>,
+    book: Option<Book>,
+    no_fold: bool,
 }
 
 impl WriteOptions {
@@ -604,6 +683,19 @@ impl WriteOptions {
     /// Encoder profile (see [`Schema::with_profile`]).
     pub fn profile(mut self, profile: Profile) -> Self {
         self.profile = Some(profile);
+        self
+    }
+
+    /// Write the batch as an order book of level updates, with these roles (the core finds the others).
+    pub fn book(mut self, book: Book) -> Self {
+        self.book = Some(book);
+        self
+    }
+
+    /// Never store a wide snapshot table (one price and one quantity column per level and side) as a book; by
+    /// default the core recognises one from its column names and types and folds it (docs/SPEC.md 7.9).
+    pub fn no_fold(mut self) -> Self {
+        self.no_fold = true;
         self
     }
 
@@ -832,6 +924,8 @@ impl Writer {
                     kind: ffi::AURA_REL_TIME,
                     code: 0,
                     column: ts_name.as_ptr(),
+                    values: ptr::null(),
+                    nvalues: 0,
                 });
             }
         }
@@ -842,9 +936,114 @@ impl Writer {
                         kind: ffi::AURA_REL_SCALE,
                         code: *scale,
                         column: cnames[i].as_ptr(),
+                        values: ptr::null(),
+                        nvalues: 0,
                     });
                 }
             }
+        }
+        if t.opts.no_fold {
+            flags |= ffi::AURA_W_FOLD_OFF;
+        }
+        // a book: its stated roles (the names and the side values live until the core has copied them)
+        let mut role_names: Vec<CString> = Vec::new();
+        let mut side_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut side_vals: Vec<ffi::AuraValue> = Vec::new();
+        let mut roles: Vec<(u8, Option<usize>)> = Vec::new();
+        if let Some(b) = &t.opts.book {
+            flags |= ffi::AURA_W_BOOK;
+            let mut name = |n: &str| -> Result<usize> {
+                role_names.push(CString::new(n).map_err(|_| {
+                    Error::custom(format!("column name {n:?} contains a NUL byte"))
+                })?);
+                Ok(role_names.len() - 1)
+            };
+            for (code, col) in [
+                (ffi::AURA_ROLE_SIDE, &b.side),
+                (ffi::AURA_ROLE_PRICE, &b.price),
+                (ffi::AURA_ROLE_QTY, &b.qty),
+            ] {
+                if let Some(c) = col {
+                    if code != ffi::AURA_ROLE_SIDE || b.side_values.is_none() {
+                        roles.push((code, Some(name(c)?)));
+                    }
+                }
+            }
+            if let Some((bid, ask)) = &b.side_values {
+                let col = match &b.side {
+                    Some(c) => Some(name(c)?),
+                    None => None,
+                };
+                roles.push((ffi::AURA_ROLE_SIDE, col));
+                for v in [bid, ask] {
+                    let mut a = ffi::AuraValue {
+                        kind: ffi::AURA_V_NONE,
+                        nanos: 0,
+                        i: 0,
+                        u: 0,
+                        f: 0.0,
+                        text: ptr::null(),
+                        len: 0,
+                    };
+                    match v {
+                        SideValue::Bool(x) => {
+                            a.kind = ffi::AURA_V_BOOL;
+                            a.i = *x as i64;
+                        }
+                        SideValue::Int(x) => {
+                            a.kind = ffi::AURA_V_INT;
+                            a.i = *x;
+                        }
+                        SideValue::UInt(x) => {
+                            a.kind = ffi::AURA_V_UINT;
+                            a.u = *x;
+                        }
+                        SideValue::Text(x) => {
+                            a.kind = ffi::AURA_V_TEXT;
+                            side_bytes.push(x.as_bytes().to_vec());
+                        }
+                        SideValue::Bytes(x) => {
+                            a.kind = ffi::AURA_V_BYTES;
+                            side_bytes.push(x.clone());
+                        }
+                    }
+                    side_vals.push(a);
+                }
+            }
+            match &b.snapshot {
+                Some(Some(c)) => roles.push((ffi::AURA_ROLE_SNAPSHOT, Some(name(c)?))),
+                Some(None) => roles.push((ffi::AURA_ROLE_SNAPSHOT, None)),
+                None => {}
+            }
+            for c in &b.message {
+                roles.push((ffi::AURA_ROLE_MESSAGE, Some(name(c)?)));
+            }
+            for c in &b.level {
+                roles.push((ffi::AURA_ROLE_LEVEL, Some(name(c)?)));
+            }
+        }
+        // text side values point into side_bytes (in order)
+        let mut tb = side_bytes.iter();
+        for a in side_vals.iter_mut() {
+            if a.kind == ffi::AURA_V_TEXT || a.kind == ffi::AURA_V_BYTES {
+                let b = tb.next().expect("one buffer per text value");
+                a.text = b.as_ptr() as *const c_char;
+                a.len = b.len() as i64;
+            }
+        }
+        for (code, col) in &roles {
+            let with_values = *code == ffi::AURA_ROLE_SIDE && !side_vals.is_empty();
+            rels.push(ffi::AuraRelation {
+                kind: ffi::AURA_REL_ROLE,
+                code: *code,
+                column: col.map_or(ptr::null(), |k| role_names[k].as_ptr()),
+                values: if with_values {
+                    side_vals.as_ptr()
+                } else {
+                    ptr::null()
+                },
+                nvalues: if with_values { 2 } else { 0 },
+            });
         }
         let meta: Vec<ffi::AuraMeta> = t
             .meta

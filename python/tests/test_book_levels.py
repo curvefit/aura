@@ -68,7 +68,7 @@ def check_same(flat: dict, b: bytes, threads: int = 1) -> None:
 def test_round_trip_and_depth(block_size: int, threads: int) -> None:
     flat, expect = simulate(4000, snap_every=700)
     b = aura.write_book(None, flat, block_size=block_size)
-    assert b[4] == 8 and b[5] & ~0x03 == 0  # format version 8; no prefix flag beyond the child axis and metadata
+    assert b[4] == 9 and b[5] & ~0x03 == 0  # format version 9; no prefix flag beyond the child axis and metadata
     check_same(flat, b, threads)
     for depth in (1, 5, 20):
         check_depth(aura.read(b, depth=depth, threads=threads), expect, depth)

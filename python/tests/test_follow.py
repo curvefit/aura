@@ -16,7 +16,7 @@ import capi
 from capi import enc_uv, schema, write, zz
 
 FOLLOW, RAW, STEP = 16, 0, 1
-PRODUCT_SHA = "0086d20989260e3e6029317efec4f678eb2ab0a5ff2a26daa0bf19d6d84d6935"  # notional_bars(5000), format 8
+PRODUCT_SHA = "c990979f11915b39fe41ba1cddc548b64617878a60746ebafa275d7601a28675"  # notional_bars(5000), format 9
 CORRUPT = -4
 L_CONST = 1
 
