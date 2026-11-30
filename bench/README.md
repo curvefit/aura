@@ -58,6 +58,14 @@ Cycles are user-space only (the counters exclude the kernel): the copy of a file
 in the times, not in the cycle counts. The machine is shared, so every result carries the load average and the
 spread of its rounds.
 
+## Realistic replay scenarios
+
+`scenarios.py` runs `replay_scenarios.c` (Aura replay arrays and DBN records) and `arrow_replay.c` (Arrow arrays) on the update books of a set:
+best case, full output arrays, scenario 3 (a stand-in strategy between updates) in variants 3a to 3f, one pass from the file, decode once and replay
+ten times, and scenario 6 (many books). `python bench/scenarios.py --set S --only IDS --files DIR --out OUT.json --scratch DIR2 --rounds 9 --core 5 --only-new`
+reruns scenarios 3 and 6 into an existing results file. Scenario 6 has two layouts: identical copies in strict round robin (flattering: the same update
+arrives K times in a row) and offset copies in a pseudo-random interleave (each symbol starts at a different place of the day, the order is a seeded stream).
+
 ## Data
 
 - **Provider samples.** Nine one-day files from Tardis.dev, Crypto Lake and NYSE TAQ (trades, quotes,
