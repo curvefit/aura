@@ -105,7 +105,8 @@ kernels' 64-byte stack columns.
 (flips, boundary values, cuts, inserts, bytes of another file, with extra weight on the header and the trailer)
 and reads every result through the whole read surface of a core built with ASan + UBSan: open with and without
 CRC verification, the file facts, `aura_read` in the table, levels and depth views with time windows and row
-filters, `aura_scan_*`, the replay arrays with the batched apply and the inline step, and the stored-form block
+filters, `aura_scan_*`, the replay arrays with one and with several values per level, the batched applies and the
+inline steps on them, and the stored-form block
 and depth reads. It also checks that every buffer a result hands out is as long as the result says. A sanitizer
 report, a result that would mislead a binding, or a read of more than 30 seconds stops the worker and saves the
 input. One command from the repository root builds it (gcc by default, `CC=clang` for clang), makes the seeds and
@@ -116,7 +117,7 @@ tests/fuzz/run.sh 600 avx2 4     # seconds, AURA_ISA, worker processes; exit sta
 tests/fuzz/run.sh 600 scalar 4
 ```
 
-The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (54 files, 1.2 MB) from the test
+The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (60 files, 1.4 MB) from the test
 suite's generators, so they change with the format. A run is repeatable: worker `w` uses seed number
 `AURA_FUZZ_SEED + w` (default 1), and the same number gives the same inputs and read options in the same order.
 A saved input is named `<why>-s<seed number>-e<execution>`; `fuzz_hostile --file <seed number> <input>` reads it
