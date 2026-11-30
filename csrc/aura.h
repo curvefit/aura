@@ -320,6 +320,10 @@ int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, 
 /* Resolve every AUTO predictor and context of s by trying the candidates on a sample batch */
 int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
+/* The planner's work on this thread since it started, in counted units (out[0] candidates screened on the column
+   sketches, out[1] candidates estimated on the whole sample, out[2] lanes priced with the lane coder): a measure of
+   planning cost that does not depend on the machine or its load */
+void aura_plan_work(uint64_t out[3]);
 
 /* Exact decimal-scale probes for float columns.
    A float column can be stored as fixed-point ticks at scale s only if every value survives
