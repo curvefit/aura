@@ -1256,6 +1256,96 @@ static int set_name(AuraResult *r, uint32_t k, const char *nm) {
     return AURA_OK;
 }
 
+/* Repeat every value of src (n_parent items of esz bytes) on the cnt[m] = sum of the group counts of its
+   row, into dst. The counts were checked by decode_block to add up to the block's child rows. */
+/* Message values repeated on their level rows, and each level row's group. Messages hold a few levels each
+   (and groups are empty at random), so a branch on every count mispredicts: each message (or group run)
+   writes 8 items without one, the next overwrites the spill, and only longer ones loop. The last 8 rows of
+   the block are written exactly, since the rows after them belong to a block another thread may write. */
+static void flat_repeat(const void *src, void *dst, size_t esz, int64_t n_parent, int n_groups,
+                        const int64_t *const *gc, int64_t n_child) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *sp = (const uint8_t *)src;
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        int64_t c = 0;
+        for (int g = 0; g < n_groups; g++) c += gc[g][m];
+        switch (esz) {
+            case 8: {
+                uint64_t v; memcpy(&v, sp + 8 * m, 8);
+                uint64_t *o = (uint64_t *)(d + 8 * (size_t)pos);
+                if (pos + 8 <= n_child) {
+                    for (int k = 0; k < 8; k++) o[k] = v;
+                    for (int64_t k = 8; k < c; k++) o[k] = v;
+                } else {
+                    for (int64_t k = 0; k < c; k++) o[k] = v;
+                }
+                break;
+            }
+            case 4: {
+                uint32_t v; memcpy(&v, sp + 4 * m, 4);
+                uint32_t *o = (uint32_t *)(d + 4 * (size_t)pos);
+                if (pos + 8 <= n_child) {
+                    for (int k = 0; k < 8; k++) o[k] = v;
+                    for (int64_t k = 8; k < c; k++) o[k] = v;
+                } else {
+                    for (int64_t k = 0; k < c; k++) o[k] = v;
+                }
+                break;
+            }
+            case 1:
+                if (pos + 8 <= n_child) {
+                    uint64_t v = 0x0101010101010101ULL * sp[m];
+                    memcpy(d + pos, &v, 8);
+                    if (c > 8) memset(d + pos + 8, sp[m], (size_t)(c - 8));
+                } else {
+                    memset(d + pos, sp[m], (size_t)c);
+                }
+                break;
+            default:
+                for (int64_t k = 0; k < c; k++) memcpy(d + esz * (size_t)(pos + k), sp + esz * (size_t)m, esz);
+                break;
+        }
+        pos += c;
+    }
+}
+
+/* A message column of the flat book view without a row selection, when messages have many level rows: the kept
+   messages' values repeated on their level rows by flat_repeat, then the output stage on those rows */
+static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *pidx, int64_t np,
+                        int64_t nc, uint32_t flags, int nthreads, AuraArrayOut *o) {
+    const AuraColumn *c = &f->schema.columns[i];
+    Dec t;
+    int rc = dec_init(&t, f->schema.num_columns, 0);
+    if (rc != AURA_OK) return rc;
+    t.np = nc;
+    t.form[i] = d->form[i];
+    const int64_t *gc[AURA_MAX_GROUPS];
+    for (int g = 0; g < f->schema.num_groups; g++) gc[g] = r->counts[g];
+    void *src[3] = {d->data[i], d->nulls[i], d->hi[i]};
+    void **dst[3] = {&t.data[i], (void **)&t.nulls[i], (void **)&t.hi[i]};
+    const size_t sz[3] = {dec_elem_size(c), 1, 8};
+    for (int k = 0; k < 3 && rc == AURA_OK; k++) {
+        if (!src[k]) continue;
+        const void *from = src[k];
+        void *tmp = NULL;
+        if (pidx && np) { /* the kept messages first */
+            tmp = rs_alloc(sz[k] * (size_t)np);
+            if (!tmp) { rc = AURA_ERR_NOMEM; break; }
+            for (int64_t m = 0; m < np; m++)
+                memcpy((uint8_t *)tmp + sz[k] * (size_t)m, (const uint8_t *)src[k] + sz[k] * (size_t)pidx[m], sz[k]);
+            from = tmp;
+        }
+        *dst[k] = rs_alloc(sz[k] * (size_t)nc);
+        if (!*dst[k]) rc = AURA_ERR_NOMEM;
+        else if (np) flat_repeat(from, *dst[k], sz[k], np, f->schema.num_groups, gc, nc);
+        free(tmp);
+    }
+    if (rc == AURA_OK) rc = out_column(f, r, &t, i, NULL, nc, flags, nthreads, o);
+    dec_free(&t);
+    return rc;
+}
+
 /* The outputs of a decoded set of rows (whole read, or one block of a scan). keep: the caller's selection over the
    rows of the view (NULL: all). */
 static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t nkeep, int nthreads, AuraResult **out) {
@@ -1267,6 +1357,7 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
     int64_t *pidx = NULL, np = d->np;
     int64_t *cidx = NULL, nc = d->nc;
     int64_t *fmsg = NULL;          /* flat view: the message of every row */
+    int long_runs = 0;             /* flat view: message values repeated in runs instead of gathered */
     uint8_t *fgrp = NULL;
     AuraResult *r = result_new(P, P->ncols);
     if (!r) return AURA_ERR_NOMEM;
@@ -1330,15 +1421,19 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         }
         if (flat) {
             /* every level row of the kept messages: its message and its group; then the caller's selection */
+            /* messages of many level rows (snapshot books) repeat their values in runs; short ones (update books)
+               gather them by row index, which costs less than a run per message */
+            long_runs = !keep && nc >= 8 * np;
             fgrp = (uint8_t *)res_alloc(r, (size_t)(nc ? nc : 1));
-            fmsg = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nc ? nc : 1));
-            if (!fgrp || !fmsg) { rc = AURA_ERR_NOMEM; goto done; }
+            fmsg = long_runs ? NULL : (int64_t *)malloc(sizeof(int64_t) * (size_t)(nc ? nc : 1));
+            if (!fgrp || (!long_runs && !fmsg)) { rc = AURA_ERR_NOMEM; goto done; }
             int64_t q = 0;
             for (int64_t k2 = 0; k2 < np; k2++) {
                 int64_t m = pidx ? pidx[k2] : k2;
                 for (int g = 0; g < s->num_groups; g++) {
                     int64_t cnt = r->counts[g][k2];
                     if (cnt < 0 || cnt > nc - q) { rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
+                    if (long_runs) { memset(fgrp + q, g, (size_t)cnt); q += cnt; continue; }
                     for (int64_t j = 0; j < cnt; j++) { fmsg[q] = m; fgrp[q] = (uint8_t)g; q++; }
                 }
             }
@@ -1363,7 +1458,8 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         uint32_t i = P->cols[k];
         const AuraColumn *c = &s->columns[i];
         if ((rc = set_name(r, k, c->name)) != AURA_OK) break;
-        if (flat && c->axis == 0) rc = out_column(f, r, d, i, fmsg, nc, flags, nthreads, &r->cols[k]);
+        if (flat && c->axis == 0 && long_runs) rc = out_repeated(f, r, d, i, pidx, np, nc, flags, nthreads, &r->cols[k]);
+        else if (flat && c->axis == 0) rc = out_column(f, r, d, i, fmsg, nc, flags, nthreads, &r->cols[k]);
         else if (c->axis) rc = out_column(f, r, d, i, cidx, nc, flags, nthreads, &r->cols[k]);
         else rc = out_column(f, r, d, i, pidx, np, flags, nthreads, &r->cols[k]);
     }

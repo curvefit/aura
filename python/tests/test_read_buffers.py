@@ -230,3 +230,28 @@ def test_scan_blocks_share_one_dictionary_and_own_their_rows(tmp_path):
     blocks[0]["px"][:] = -1  # writable and not shared with the next block
     assert blocks[1]["px"].min() >= 0
     assert pa.Table.from_batches(list(aura.scan(p, as_arrow=True))).equals(t)
+
+
+def test_flat_books_with_long_messages_repeat_their_message_columns(tmp_path):
+    # messages of many levels (snapshots) take the core's run-repeat path for the message columns, short ones the
+    # gather by row index: both give the source table, also with nulls in a message column and a time window
+    rng = np.random.default_rng(4)
+    rows = []
+    for m in range(300):
+        note = None if m % 7 == 0 else float(m)
+        for s_name, sign in (("bid", -1), ("ask", 1)):
+            for k in range(12 + m % 5):
+                rows.append((1_700_000_000_000 + m, m * 3, note, m % 2 == 0, s_name,
+                             round(100 + sign * 0.01 * (k + 1), 2), float(rng.integers(1, 9))))
+    ts, seq, note, flag, side, price, qty = map(list, zip(*rows))
+    t = pa.table({"ts": pa.array(ts, pa.timestamp("ms")), "seq": pa.array(seq, pa.int64()),
+                  "note": pa.array(note, pa.float64()), "flag": flag, "side": side, "price": price, "qty": qty})
+    raw = aura.write_book(None, t, block_size=64)
+    assert aura.read(raw, as_arrow=True).equals(t)
+    lo, hi = 1_700_000_000_050, 1_700_000_000_120
+    tv = np.array(ts, np.int64)
+    want = t.filter(pa.array((tv >= lo) & (tv <= hi)))
+    assert aura.read(raw, start=lo, end=hi, as_arrow=True).equals(want)
+    got = aura.read(raw, start=lo, end=hi)
+    np.testing.assert_array_equal(np.ma.getmaskarray(got["note"]), want["note"].is_null().to_numpy())
+    np.testing.assert_array_equal(got["seq"], want["seq"].to_numpy())
