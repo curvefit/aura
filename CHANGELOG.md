@@ -6,6 +6,11 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Format
 
+- Format version 8: a `CODER_IL32` stream (the 32-way rANS coder) may hold up to 1024 symbols when its table
+  log is 11 or below (256 at table log 12, as before). A lane with more than 256 symbols used to fall back to
+  the single-stream coder without contexts (about 28 cycles per item against about 4); the writer now writes
+  both and keeps the smaller. The reader's table entry keeps the symbol in the top `32 - 2 * table_log` bits.
+  Files of versions 1 to 7 are refused.
 - Format version 6: text stored as numbers, in the core. A text column whose values are canonical integers,
   UUIDs (one spelling) or fixed-width text that differs only in digits (clock times, zero-padded ids) is
   stored as those numbers (`INT64` or `BYTES16`), chosen by the typed writer from the shape of the plan
