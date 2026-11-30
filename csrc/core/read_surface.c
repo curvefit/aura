@@ -632,7 +632,8 @@ static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *ru
         /* Arrow bitmaps straight from the decoder (whole rows, no selection, every block but the last a multiple
            of 8 rows: bitmaps), except for text, whose builder takes null bytes */
         const int bm = ((bitmaps >> c->axis) & 1) && !c->text_form && c->phys_kind != AURA_KIND_STR;
-        if (bm && c->logical.type == AURA_T_BOOL) d->form[i] |= AURA_OUT_BITMAP_VALS;
+        /* not with AURA_OUT_BOOL_BYTES: the caller asked for a byte per row, whatever the validity is */
+        if (bm && c->logical.type == AURA_T_BOOL && !(flags & AURA_OUT_BOOL_BYTES)) d->form[i] |= AURA_OUT_BITMAP_VALS;
         if (bm && (c->column_flags & AURA_COL_NULLABLE)) d->form[i] |= AURA_OUT_BITMAP_NULLS;
         d->data[i] = rs_alloc((d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n);
         if (!d->data[i]) rc = AURA_ERR_NOMEM;
