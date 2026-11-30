@@ -246,35 +246,46 @@ typedef struct {
 static i128 floordiv128(i128 a, i128 b) { i128 q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
 static i128 ceildiv128(i128 a, i128 b) { return -floordiv128(-a, b); }
 
+typedef unsigned __int128 u128;
+
+static int bits128(u128 x) {
+    uint64_t hi = (uint64_t)(x >> 64), lo = (uint64_t)x;
+    return hi ? 128 - __builtin_clzll(hi) : lo ? 64 - __builtin_clzll(lo) : 0;
+}
+
+/* sign of a - n / D for a finite double a > 0, an integer n > 0 and D > 0, on magnitudes only (no shift of a
+   negative number) */
+static int cmp_pos(double a, u128 n, u128 D) {
+    int e;
+    double fr = frexp(a, &e); /* a = fr * 2^e, 0.5 <= fr < 1 */
+    u128 lhs = (u128)(uint64_t)ldexp(fr, 53) * D; /* a * D = lhs * 2^(e - 53); D < 2^64 here */
+    e -= 53;
+    if (e >= 0) {
+        if (bits128(lhs) + e > 127) return 1; /* a * D >= 2^127 > n */
+        lhs <<= e;
+        return lhs > n ? 1 : lhs < n ? -1 : 0;
+    }
+    int sh = -e;
+    if (bits128(n) + sh <= 127) {
+        u128 rhs = n << sh;
+        return lhs > rhs ? 1 : lhs < rhs ? -1 : 0;
+    }
+    /* compare lhs with n * 2^sh by shifting lhs right instead; the bits shifted out decide a tie */
+    if (sh >= 128) return lhs ? (n ? -1 : 1) : -1;
+    u128 q = lhs >> sh, rest = lhs - (q << sh);
+    if (q != n) return q > n ? 1 : -1;
+    return rest ? 1 : 0;
+}
+
 /* sign of d - N/D (D > 0), exactly */
 static int cmp_dbl_rat(double d, i128 N, i128 D) {
     if (isinf(d)) return d > 0 ? 1 : -1;
-    if (d == 0) return N > 0 ? -1 : N < 0 ? 1 : 0;
-    int e;
-    double fr = frexp(d, &e); /* d = fr * 2^e, 0.5 <= |fr| < 1 */
-    i128 m = (i128)ldexp(fr, 53);
-    e -= 53; /* d = m * 2^e exactly */
-    i128 lhs = m * D, rhs = N;
-    if (e >= 0) {
-        if (e > 60) return d > 0 ? 1 : -1; /* |d| >= 2^113 > any N/D here */
-        lhs <<= e;
-    } else {
-        if (-e > 120) { /* |d| tiny: compare signs and N against zero */
-            if (N == 0) return d > 0 ? 1 : -1;
-            return (N > 0) ? -1 : 1;
-        }
-        if (N > ((i128)1 << 100) || N < -((i128)1 << 100)) return N > 0 ? -1 : 1;
-        if (-e > 26) { /* N << -e could overflow: shift lhs right instead (exact when its low bits are 0) */
-            int s = -e;
-            i128 q = lhs >> (s > 126 ? 126 : s);
-            if (s > 126) return (lhs > 0) - (lhs < 0) - ((N > 0) - (N < 0)) > 0 ? 1 : -1;
-            i128 r = lhs - (q << s);
-            if (q != rhs) return q > rhs ? 1 : -1;
-            return r > 0 ? 1 : r < 0 ? -1 : 0;
-        }
-        rhs <<= -e;
-    }
-    return lhs > rhs ? 1 : lhs < rhs ? -1 : 0;
+    int sd = (d > 0) - (d < 0), sn = (N > 0) - (N < 0);
+    if (sd != sn) return sd > sn ? 1 : -1;
+    if (sd == 0) return 0;
+    u128 n = sn > 0 ? (u128)N : (u128)0 - (u128)N;
+    int c = cmp_pos(fabs(d), n, (u128)D);
+    return sd > 0 ? c : -c;
 }
 
 /* The double next to N/D on the side of the range: the smallest double >= N/D (up), the largest <= N/D */

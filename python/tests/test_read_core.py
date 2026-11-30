@@ -105,3 +105,13 @@ def test_open_failures_say_why(tmp_path):
         aura.read(tmp_path / "missing.aura")
     with pytest.raises(IsADirectoryError):
         aura.read(tmp_path)
+
+
+def test_bounds_before_1970_on_a_float_time_column():
+    """Moments before the epoch are negative rationals: the core's exact compare of a double with them (found by the
+    fuzzer: it shifted negative numbers) rounds toward the range on both signs."""
+    t = np.array([-3e8, -1.5, -0.25, 0.0, 2.5, 1.7e9])  # seconds
+    raw = aura.write_bytes({"t": t, "v": np.arange(6)}, ts="t")
+    assert aura.read(raw, start="1960-06-01", end="1969-12-31T23:59:59.75Z")["v"].tolist() == [0, 1, 2]
+    assert aura.read(raw, start=np.datetime64(-1_500_000_001, "ns"), end=-0.25)["v"].tolist() == [1, 2]
+    assert aura.read(raw, end=np.datetime64(-1_499_999_999, "ns"))["v"].tolist() == [0, 1]
