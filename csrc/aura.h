@@ -388,7 +388,9 @@ typedef struct {
 typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } AuraMeta;
 
 enum {
-    AURA_W_NO_TIME = 0x01  /* no time column (no guess) */
+    AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
+    AURA_W_NO_FSYNC = 0x02  /* a writer on a path: finish renames without syncing the file and its folder to the disk
+                               (the target is still replaced in one step, but a power cut may lose the new file) */
 };
 
 typedef struct {
@@ -401,11 +403,26 @@ typedef struct {
     uint32_t            nrelations;
 } AuraWriteOptions;
 
-/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults. */
+/* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults. columns NULL with
+   ncolumns 0: the columns come from the first aura_writer_write_named.
+   A path: the file is written as a hidden temporary file beside it (`.<name>.aura-tmp-<16 hex digits>`, created
+   here) that aura_writer_finish syncs to the disk and renames over `path` in one step, so `path` holds the old
+   file or the complete new one, never a part. aura_writer_close before a successful finish removes the
+   temporary file and leaves `path` as it was. Errors: AURA_ERR_IO with the path and the system's reason ("it is
+   a directory", "directory '...' does not exist", ...). The same holds for aura_writer_open_file. */
 int  aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *columns, uint32_t ncolumns,
                       const AuraWriteOptions *opt);
 /* Append `rows` rows: one AuraArrayIn per column, in the order of the specs. A refused batch writes nothing. */
 int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
+/* Append a batch as a binding gets it: its columns by name and type, in any order. A writer opened without columns
+   (columns NULL, ncolumns 0) takes the file's columns from its first batch (the stated relations apply then); every
+   later batch must have the same names and types (AURA_ERR_TYPE: "every batch must have the same columns as the
+   file; missing: [...]; unexpected: [...]", "column 'x': this batch has type ... but the file was created with
+   ..."), except that a batch column of type NULL (every row null, no buffers) fits a column of any type. Rows are
+   held until a block is full, so the file does not depend on how the rows were cut into batches; text is interned
+   across batches. aura_writer_finish of a writer that never got a batch fails ("nothing was written"). */
+int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
+                             uint32_t ncolumns, int64_t rows);
 /* Text of the last failure on the calling thread ("" when the last call succeeded) */
 const char *aura_last_error(void);
 
@@ -437,8 +454,10 @@ int  aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes
    on a row that is neither NULL nor omitted (AURA_COL_OMIT_WHEN_ZERO with a zero condition). */
 int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                              const int64_t *const *group_counts, const AuraColIn *cols);
-/* Writes the string dictionaries, the block directory and the trailer. AURA_ERR_OVERFLOW if a dictionary breaks
-   the decoder's memory bound (docs/SPEC.md section 2.2; needs a > 64 MiB dictionary compressing > ~4000x). */
+/* Writes the string dictionaries, the block directory and the trailer; a writer on a path then syncs its temporary
+   file and renames it over the target (see aura_writer_open). AURA_ERR_OVERFLOW if a dictionary breaks the decoder's
+   memory bound (docs/SPEC.md section 2.2; needs a > 64 MiB dictionary compressing > ~4000x); AURA_ERR_IO with the
+   reason when the file cannot be written, synced or renamed (the target is then left as it was). */
 int  aura_writer_finish(AuraWriter *w);
 /* For in-memory buffer writers: retrieve owned bytes (valid until aura_writer_close) */
 const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);
@@ -753,7 +772,8 @@ AURA_STEP_FN_ void aura_step64_levels(AuraStep64 *s, uint32_t index, int64_t siz
    result alive as their owner. aura_scan_* gives the same, one block at a time. After a failed call
    aura_last_error() says why. */
 
-/* A value given by the caller: a time bound (start, end). The core converts it to the time column's own domain. */
+/* A value given by the caller in its own type: a time bound (start, end; kinds INT .. DATE), or a value of a row
+   filter (any kind). The core converts it to the column's own domain. */
 enum {
     AURA_V_NONE  = 0, /* no bound */
     AURA_V_INT   = 1, /* i: a number in the time column's own unit (a float column: its value) */
@@ -762,7 +782,13 @@ enum {
     AURA_V_TEXT  = 4, /* text/len: ISO 8601 ("2026-01-07T14:30:00Z", "2026-01-07T14:30:00.25+01:00"; no zone = UTC;
                          "2026-01-07" alone is that day: midnight as a start, the whole day as an end) */
     AURA_V_TIME  = 5, /* i seconds and nanos since the Unix epoch (a datetime of the binding) */
-    AURA_V_DATE  = 6  /* i days since the Unix epoch: midnight as a start, the whole day as an end */
+    AURA_V_DATE  = 6, /* i days since the Unix epoch: midnight as a start, the whole day as an end */
+    /* row filter values only */
+    AURA_V_NULL    = 7,  /* matches the rows whose value is null */
+    AURA_V_BOOL    = 8,  /* i: 0 or 1 */
+    AURA_V_BYTES   = 9,  /* text/len: bytes (BINARY, FIXED_BINARY, UUID columns) */
+    AURA_V_DECIMAL = 10  /* text/len: an exact number as decimal text ("12.50", "-3e-2"; a binding's decimals and
+                            integers beyond 64 bits) */
 };
 typedef struct {
     uint8_t     kind;  /* AURA_V_* */
@@ -801,15 +827,45 @@ enum {
                                          double, a DECIMAL of up to 8 bytes as int64 */
 };
 
+/* Row filter: every predicate must hold on a row (AND); a predicate holds when the row's value equals one of its
+   values (OR). Values are converted per the column's logical type, once per read:
+   - integers: INT, UINT, an integral FLOAT or DECIMAL in the column's range (others match nothing)
+   - float16/32/64: INT, UINT, FLOAT, DECIMAL, cast to the column's width (a value that overflows it matches
+     nothing); a NaN value matches NaN rows (-0.0 equals 0.0)
+   - decimal: INT, UINT, FLOAT (its shortest decimal text), DECIMAL or TEXT, exact at the column's scale (more
+     decimals, or beyond 2^127 unscaled, match nothing)
+   - timestamp, date, time, duration: INT (the column's own value), TEXT / TIME / DATE (the moment, or for time
+     and duration columns the duration, the column's value equals exactly)
+   - string: TEXT; binary and fixed binary: BYTES; uuid and 16-byte fixed binary: BYTES of 16 bytes; bool: BOOL
+   A value of a kind the column cannot take is an error (AURA_ERR_TYPE, "where['col']: expected ..."). AURA_V_NULL
+   matches null rows; a null row matches nothing else. Blocks without a matching row are not decoded for the other
+   columns. */
+enum {
+    AURA_PRED_VALUE = 0, /* the column's value */
+    AURA_PRED_GROUP = 1, /* the table view of a book: the group (side) of each row; values INT group numbers; column
+                            is only a name for messages */
+    AURA_PRED_LEVEL = 2  /* the levels view of a book: per message, the value of level column `column` at price level
+                            number `level` (0 = the first level row) of group `group`, compared as a double; a level
+                            the message does not have is null (or NaN, AURA_PRED_ABSENT_NAN, on a float column) */
+};
+enum { AURA_PRED_ABSENT_NAN = 0x01 };
+typedef struct {
+    const char      *column;
+    const AuraValue *values;
+    uint32_t         nvalues;  /* 0: no row matches */
+    uint8_t          kind;     /* AURA_PRED_* */
+    uint8_t          flags;    /* AURA_PRED_ABSENT_NAN */
+    uint32_t         group;    /* AURA_PRED_LEVEL */
+    uint32_t         level;
+} AuraPredicate;
+
 typedef struct {
     const char *const *columns;   /* names in the order wanted; NULL = every column in the caller's order */
     uint32_t           ncolumns;
     const AuraValue   *start;     /* inclusive window on the time column; NULL (or AURA_V_NONE) = open */
     const AuraValue   *end;
-    const uint8_t     *keep;      /* optional: the rows of this read (the same options without keep) to keep, one
-                                     byte each (non-zero = keep): a selection the caller made from an earlier read.
-                                     Blocks without a kept row are not decoded. */
-    int64_t            nkeep;
+    const AuraPredicate *where;   /* row filter (see above); not with the depth view */
+    uint32_t           nwhere;
     uint8_t            view;      /* AURA_VIEW_* */
     uint32_t           depth;     /* AURA_VIEW_DEPTH: 1 .. 64 */
     uint32_t           out_flags; /* AURA_OUT_* above */
@@ -858,7 +914,8 @@ void                aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t
 void                aura_result_free(AuraResult *r);
 
 /* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); the result is
-   valid until the next call or aura_scan_close. A book is scanned in the levels view. No keep. */
+   valid until the next call or aura_scan_close. A book is scanned in the levels view. A block without a row in the
+   window or without a row the filter keeps is skipped. */
 typedef struct AuraScan AuraScan;
 int  aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt);
 int  aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block); /* 1 a block, 0 done, < 0 error */

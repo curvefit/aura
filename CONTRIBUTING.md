@@ -51,10 +51,11 @@ call and which sections of `docs/SPEC.md` it implements.
 | `book_replay.c` | Order books, the reader's side: level table and starting book, level numbers, the sizes of every row, the replay arrays and their apply (docs/replay.md), the depth view. |
 | `block_decode.c` | `decode_block`, its scratch and the depth sinks; `decode_block_isa` picks the pass. |
 | `threading.c` | The persistent thread pool and the per-thread decode scratch. |
-| `writer.c` | The container writer (`AuraWriter`) and string dictionary encoding. |
+| `writer.c` | The container writer (`AuraWriter`), string dictionary encoding, and the file of a writer on a path (hidden temporary file, sync, rename). |
 | `container.c` | Container parsing, file open (and why it failed), metadata, dictionaries, the time column's order. |
 | `reader.c` | The stored-form read paths (`aura_file_read_blocks`, the depth view, replay arrays), text materialization, the block buffer and the scanner. |
 | `read_surface.c` | The read surface of the bindings: `aura_read` / `aura_scan_*` (typed outputs in buffers the result owns), time windows, file facts. |
+| `row_filter.c` | The row filter of `aura_read` / `aura_scan_*` (`where`): values converted to each column's type, rows matched per block. |
 
 On x86-64 the unity file includes the decode modules (`predictors.c`, `simd.c`, `lane_decode.c`, `book_replay.c`,
 `block_decode.c`) a second time at its end, compiled for AVX2 (`#pragma GCC target`, `#pragma clang attribute`): `core/decode_names.h`

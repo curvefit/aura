@@ -152,14 +152,22 @@ def test_book_views_of_the_core():
         np.testing.assert_array_equal(a["price"], b["price"])
         want = np.concatenate([np.repeat([0, 1], [x, y]) for x, y in zip(lev.counts(0), lev.counts(1))])
         np.testing.assert_array_equal(flat.groups(), want)
-        keep = np.arange(flat.rows) % 3 == 0
-        sel = aura._core_read(f, ["seq", "price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags, rows=keep)
+        # the core's filter in the table view: a message column and the group of each row (the side)
+        seqs = np.unique(np.ma.getdata(a["seq"]))[::3]
+        keep = np.isin(np.ma.getdata(a["seq"]), seqs) & (want == 1)
+        k: list = []
+        preds = (aura.AuraPredicateC * 2)()
+        preds[0] = aura._predicates({"seq": seqs.tolist()}, k)[0]
+        one = (aura.AuraValueC * 1)(aura.AuraValueC(kind=aura.AURA_V_INT, i=1))
+        preds[1].kind, preds[1].values, preds[1].nvalues = aura.AURA_PRED_GROUP, one, 1
+        sel = aura._core_read(f, ["seq", "price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags, where=preds)
         c = aura._wrap(f, sel, False)
+        assert keep.any() and not keep.all()
         np.testing.assert_array_equal(c["price"], a["price"][keep])
         np.testing.assert_array_equal(c["seq"], a["seq"][keep])
         np.testing.assert_array_equal(sel.groups(), want[keep])
-        with pytest.raises(ValueError, match="row selection"):
-            aura._core_read(f, ["seq"], None, None, view=aura.AURA_VIEW_TABLE, rows=keep[:-1])
+        with pytest.raises(ValueError, match="table view"):
+            aura._core_read(f, ["seq"], None, None, view=aura.AURA_VIEW_LEVELS, where=preds)
     with aura._File(aura.write_bytes(_table(1000)), True) as g:
         with pytest.raises(aura.AuraError, match="levels view"):
             aura._core_read(g, ["ts"], None, None, view=aura.AURA_VIEW_LEVELS)

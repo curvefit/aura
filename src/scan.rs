@@ -5,7 +5,7 @@ use std::ptr;
 
 use crate::error::{check_last, last, Error, Result};
 use crate::ffi;
-use crate::read::{items, File};
+use crate::read::{items, predicates, File, FilterValue};
 use crate::schema::Schema;
 
 /// Block-by-block reader: the core decodes the blocks ahead on worker threads and hands out one block at a time.
@@ -36,6 +36,7 @@ pub struct Scanner {
     verify_crc: bool,
     threads: usize,
     done: bool,
+    filters: Vec<(String, Vec<FilterValue>)>,
 }
 
 unsafe impl Send for Scanner {}
@@ -193,6 +194,7 @@ impl File {
             verify_crc: true,
             threads: 0,
             done: false,
+            filters: Vec::new(),
         })
     }
 }
@@ -232,6 +234,21 @@ impl Scanner {
         Ok(self)
     }
 
+    /// Hand out only the rows whose value of `column` equals one of `values` (as
+    /// [`ReadBuilder::filter`](crate::ReadBuilder::filter)); a block without such a row is skipped.
+    pub fn filter<V: Into<FilterValue>>(
+        mut self,
+        column: &str,
+        values: impl IntoIterator<Item = V>,
+    ) -> Self {
+        self.reset();
+        self.filters.push((
+            column.to_string(),
+            values.into_iter().map(Into::into).collect(),
+        ));
+        self
+    }
+
     /// Whether block CRC32s are checked (default `true`).
     pub fn verify_crc(mut self, yes: bool) -> Self {
         self.reset();
@@ -264,6 +281,7 @@ impl Scanner {
         }
         if self.scan.is_null() {
             let ptrs: Vec<*const c_char> = self.cols.iter().flatten().map(|c| c.as_ptr()).collect();
+            let preds = predicates(&self.filters)?;
             let opt = ffi::AuraReadOptions {
                 columns: if self.cols.is_some() {
                     ptrs.as_ptr()
@@ -273,8 +291,8 @@ impl Scanner {
                 ncolumns: ptrs.len() as u32,
                 start: ptr::null(),
                 end: ptr::null(),
-                keep: ptr::null(),
-                nkeep: 0,
+                where_: preds.preds.as_ptr(),
+                nwhere: preds.preds.len() as u32,
                 view: if self.schema.num_groups() > 0 {
                     ffi::AURA_VIEW_LEVELS
                 } else {

@@ -70,19 +70,21 @@ def test_bounds_the_core_refuses():
         aura.read(aura.write_bytes({"a": np.arange(3)}, ts=False), end="2025-01-01")
 
 
-def test_a_row_selection_skips_blocks_and_keeps_rows():
+def test_the_core_filter_skips_blocks_and_keeps_rows():
     n = 4000
     raw = aura.write_bytes({"ts": np.arange(n, dtype=np.int64) + 10**12, "v": np.arange(n) * 3}, block_size=256)
-    keep = np.zeros(n, bool)
-    keep[[5, 6, 1000, 3999]] = True
     with aura._File(raw, True) as f:
-        r = aura._core_read(f, ["v"], None, None, rows=keep)
+        k: list = []
+        r = aura._core_read(f, ["v"], None, None, where=aura._predicates({"v": [15, 18, 3000, 11997, 1]}, k))
         assert aura._wrap(f, r, False)["v"].tolist() == [15, 18, 3000, 11997]
-        w = aura._core_read(f, ["v"], 10**12 + 100, 10**12 + 1099, rows=np.arange(1000) % 500 == 0)
+        w = aura._core_read(f, ["v"], 10**12 + 100, 10**12 + 1099, where=aura._predicates({"v": [300, 1800, 15]}, k))
         assert aura._wrap(f, w, False)["v"].tolist() == [300, 1800]
-        for bad in (keep[:-1], np.ones(n + 1, bool)):
-            with pytest.raises(ValueError, match="row selection"):
-                aura._core_read(f, ["v"], None, None, rows=bad)
+        none = aura._core_read(f, ["ts", "v"], None, None, where=aura._predicates({"v": [2]}, k))
+        assert none.rows == 0 and [o.length for o in none.cols] == [0, 0]
+        with pytest.raises(TypeError, match="expected number for integer column, got str"):
+            aura._core_read(f, ["v"], None, None, where=aura._predicates({"v": ["3"]}, k))
+        with pytest.raises(KeyError, match="available"):
+            aura._core_read(f, ["v"], None, None, where=aura._predicates({"w": [3]}, k))
 
 
 def test_open_failures_say_why(tmp_path):

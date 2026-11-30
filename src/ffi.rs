@@ -316,7 +316,7 @@ pub struct AuraReplayBlock {
     pub clear_index: *const u32,
 }
 
-/// A value given to the core (`AuraValue` of aura.h): a time bound.
+/// A value given to the core (`AuraValue` of aura.h): a time bound or a row filter value.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct AuraValue {
@@ -335,6 +335,28 @@ pub const AURA_V_FLOAT: u8 = 3;
 pub const AURA_V_TEXT: u8 = 4;
 pub const AURA_V_TIME: u8 = 5;
 pub const AURA_V_DATE: u8 = 6;
+pub const AURA_V_NULL: u8 = 7;
+pub const AURA_V_BOOL: u8 = 8;
+pub const AURA_V_BYTES: u8 = 9;
+pub const AURA_V_DECIMAL: u8 = 10;
+
+pub const AURA_PRED_VALUE: u8 = 0;
+pub const AURA_PRED_GROUP: u8 = 1;
+pub const AURA_PRED_LEVEL: u8 = 2;
+pub const AURA_PRED_ABSENT_NAN: u8 = 0x01;
+
+/// One predicate of a row filter (`AuraPredicate` of aura.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AuraPredicate {
+    pub column: *const c_char,
+    pub values: *const AuraValue,
+    pub nvalues: u32,
+    pub kind: u8,
+    pub flags: u8,
+    pub group: u32,
+    pub level: u32,
+}
 
 pub const AURA_VIEW_TABLE: u8 = 0;
 pub const AURA_VIEW_LEVELS: u8 = 1;
@@ -355,8 +377,8 @@ pub struct AuraReadOptions {
     pub ncolumns: u32,
     pub start: *const AuraValue,
     pub end: *const AuraValue,
-    pub keep: *const u8,
-    pub nkeep: i64,
+    pub where_: *const AuraPredicate,
+    pub nwhere: u32,
     pub view: u8,
     pub depth: u32,
     pub out_flags: u32,
@@ -441,6 +463,13 @@ extern "C" {
         opt: *const AuraWriteOptions,
     ) -> c_int;
     pub fn aura_writer_write(w: *mut AuraWriter, columns: *const AuraArrayIn, rows: i64) -> c_int;
+    pub fn aura_writer_write_named(
+        w: *mut AuraWriter,
+        columns: *const AuraColumnSpec,
+        arrays: *const AuraArrayIn,
+        ncolumns: u32,
+        rows: i64,
+    ) -> c_int;
     pub fn aura_last_error() -> *const c_char;
 
     pub fn aura_writer_open_file(

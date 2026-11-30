@@ -2,7 +2,7 @@
 //! with the same formulas, written with the typed writer, must give the files whose SHA-256 the Python test
 //! also checks (`tests/type_matrix.json`).
 
-use aura::{Batch, Column, WriteOptions, RAW_FLOAT_SCALE};
+use aura::{Batch, Column, File, FilterValue, WriteOptions, RAW_FLOAT_SCALE};
 
 const N: i64 = 300;
 
@@ -206,6 +206,82 @@ fn rust_writes_the_bytes_python_writes() {
     }
     let rel = aura::write_to_vec(&batch(relations())).unwrap();
     assert_eq!(sha256_hex(&rel), want("relations"), "the related columns");
+}
+
+fn unhex(h: &str) -> Vec<u8> {
+    (0..h.len() / 2)
+        .map(|k| u8::from_str_radix(&h[2 * k..2 * k + 2], 16).unwrap())
+        .collect()
+}
+
+/// tests/filter_matrix.txt (written and checked by python/tests/test_typed.py against a brute-force filter):
+/// the same file and values through Rust give the same rows, in a read and in a scan
+#[test]
+fn rust_filters_the_rows_python_filters() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/filter_matrix.txt"
+    ))
+    .unwrap();
+    let bytes =
+        aura::write_to_vec_with(&batch(columns()), &WriteOptions::new().block_size(64)).unwrap();
+    let f = File::from_bytes(bytes.clone()).unwrap();
+    let ts_of =
+        |v: &[i64]| -> Vec<i64> { v.iter().map(|&x| (x - 1_700_000_000_000) / 250).collect() };
+    let mut cases = 0;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        let (name, vals, rows) = (parts[0], parts[1], parts[2]);
+        let values: Vec<FilterValue> = vals
+            .split('|')
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                let (k, x) = v.split_once(':').unwrap();
+                match k {
+                    "null" => FilterValue::Null,
+                    "bool" => FilterValue::Bool(x == "1"),
+                    "int" => FilterValue::Int(x.parse().unwrap()),
+                    "float" => FilterValue::Float(x.parse().unwrap()),
+                    "dec" => FilterValue::Decimal(x.to_string()),
+                    "text" => FilterValue::Text(String::from_utf8(unhex(x)).unwrap()),
+                    "bytes" => FilterValue::Bytes(unhex(x)),
+                    _ => panic!("{v}"),
+                }
+            })
+            .collect();
+        let want: Vec<i64> = rows
+            .split(',')
+            .filter(|r| !r.is_empty())
+            .map(|r| r.parse().unwrap())
+            .collect();
+        let got = f
+            .query()
+            .columns(&["ts"])
+            .filter(name, values.clone())
+            .finish()
+            .unwrap();
+        let ts = match got.column("ts").unwrap() {
+            Column::Int64(v) => v.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ts_of(&ts), want, "{line}");
+        let mut sc = File::from_bytes(bytes.clone())
+            .unwrap()
+            .into_scanner()
+            .unwrap()
+            .with_columns(&["ts"])
+            .unwrap()
+            .filter(name, values);
+        let mut scanned = Vec::new();
+        while let Some(b) = sc.next_block().unwrap() {
+            scanned.extend_from_slice(b.i64_slice(0).unwrap());
+        }
+        assert_eq!(ts_of(&scanned), want, "scan {line}");
+        cases += 1;
+    }
+    assert!(cases >= 20);
+    let e = f.query().filter("sym", [3i64]).finish().err().unwrap();
+    assert!(e.to_string().contains("where['sym']: expected str"), "{e}");
 }
 
 /// SHA-256 (FIPS 180-4), for the test only: the crate has no dependencies.

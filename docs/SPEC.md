@@ -253,6 +253,14 @@ The header is written before the first block and never rewritten. Everything kno
 dictionaries and the block directory) follows the blocks and is written by `aura_writer_finish`. The
 smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 
+A file under its final name is complete. The core's writer (every binding writes through it) writes a file on a
+path as a hidden temporary file in the same folder, `.<name>.aura-tmp-<16 hex digits>`, and only
+`aura_writer_finish` syncs it to the disk and renames it over the name in one step (POSIX `rename`), then syncs
+the folder. A reader may therefore assume that a file it opens by its name was finished; a writer that was
+abandoned or failed removed its temporary file, and one that was killed leaves its temporary file (a partial file
+under the hidden name, never under the target's) and the target as it was. Files whose names start with `.` and
+contain `.aura-tmp-` are such leftovers and are not Aura files.
+
 ### 3.1 Prefix (16 bytes)
 
 | Offset | Field | Type | Meaning |
@@ -1574,8 +1582,7 @@ when the column holds no null. A text form (1.6) is formatted back to its text, 
 dictionary. `AURA_OUT_WIDE` (for bindings with only wide value types) gives every integer, date and time as `int64`
 and the float bit lanes as the equal doubles. Views: the table (a book: its level rows with the message columns
 repeated, and the group of each row), the levels (message and level columns apart, the level counts per group) and
-the depth view of 7.8. `keep` takes a selection the caller made from an earlier read with the same options; the
-blocks without a kept row are not decoded. `aura_scan_*` gives the same outputs one block at a time.
+the depth view of 7.8. `where` filters the rows (11.7). `aura_scan_*` gives the same outputs one block at a time.
 
 ### 11.6 Time windows
 
@@ -1590,3 +1597,22 @@ of the first block that has one: below `1e11` seconds, below `1e14` milliseconds
 nanoseconds; milliseconds when no block has one). A date alone (`AURA_V_DATE`, or `YYYY-MM-DD`) is its midnight as
 a start and the whole day (everything before the next midnight) as an end. Blocks are chosen by the directory's
 ranges in the column's order (1.3), rows by their decoded times; a null or NaN time is in no window.
+
+### 11.7 Row filter
+
+`where` (`AuraPredicate[]`) keeps the rows on which every predicate holds; a predicate holds when the row's value
+equals one of its values. The caller gives each value in its own type (`AuraValue`); the core converts it once per
+read against the column's logical type: integers take an integer, or an integral float or decimal text, in the
+type's range; floats take any number, cast to the column's width (a value that overflows the width matches
+nothing; NaN matches NaN rows; `-0.0` equals `0.0`); decimals take integers, decimal text, and floats as their
+shortest decimal text, exact at the column's scale; timestamp, date, time and duration columns take their own
+integer value, or a moment, a day or ISO 8601 text the column holds exactly (11.6's units); strings take text,
+binary columns bytes, UUID and 16-byte fixed binary columns 16 bytes; bool columns a bool. Text is compared as the
+bytes a read returns (a text form, 1.6, by its formatted text, so `"007"` does not match the stored number 7).
+`AURA_V_NULL` matches null rows; a null row matches nothing else. A value of a kind the column cannot take is an
+error (`AURA_ERR_TYPE`, text `where['<column>']: expected ...`). In a book, a predicate on the group (`AURA_PRED_GROUP`)
+filters the rows of the table view by their side, and `AURA_PRED_LEVEL` filters the messages of the levels view
+by the value at one price level number of a level column (a level the message does not have is null, or NaN on a
+float column with `AURA_PRED_ABSENT_NAN`); a plain predicate on a level column needs the table view. The filter
+columns are read first; the other columns are decoded only for the blocks that keep a row, and a scan skips such
+blocks. The file stores nothing for the filter (no per-block value statistics besides the time ranges).

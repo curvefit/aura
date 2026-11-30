@@ -25,13 +25,13 @@ fn non_utf8_file_name_is_used_as_given() {
     };
 
     // Some file systems (APFS on macOS) accept only UTF-8 names. There the core must fail with the
-    // OS error and write nothing, not create the file under another spelling.
+    // OS error (its text: the core's message carries strerror, without Rust's "(os error N)") and write
+    // nothing, not create the file under another spelling.
     if let Err(refused) = std::fs::write(&path, b"") {
         let e = aura::write(&path, &b).unwrap_err();
-        assert!(
-            e.to_string().contains(&refused.to_string()),
-            "{e} / {refused}"
-        );
+        let why = refused.to_string();
+        let why = why.split(" (os error").next().unwrap();
+        assert!(e.to_string().contains(why), "{e} / {refused}");
         assert!(entries(&dir).is_empty());
     } else {
         std::fs::remove_file(&path).unwrap();

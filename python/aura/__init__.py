@@ -28,7 +28,6 @@ import ctypes
 import datetime as _dt
 import decimal as _decimal
 import json
-import math as _math
 import os
 import re
 import uuid as _uuid
@@ -72,8 +71,16 @@ from ._core import (
     AURA_OUT_TEXT_DICT,
     AURA_OUT_TEXT_DICT_HELD,
     AURA_OUT_TICKS,
+    AURA_V_BOOL,
+    AURA_V_BYTES,
     AURA_V_DATE,
+    AURA_V_DECIMAL,
     AURA_V_FLOAT,
+    AURA_V_NULL,
+    AURA_PRED_ABSENT_NAN,
+    AURA_PRED_GROUP,
+    AURA_PRED_LEVEL,
+    AURA_PRED_VALUE,
     AURA_V_INT,
     AURA_V_TEXT,
     AURA_V_TIME,
@@ -85,6 +92,7 @@ from ._core import (
     AuraFileInfoC,
     AuraReadOptionsC,
     AuraValueC,
+    AuraPredicateC,
     AuraColInC,
     AuraColumnSpecC,
     AuraMetaC,
@@ -159,7 +167,7 @@ def _core_error(rc: int, what: str = "") -> Exception:
         msg = _ERR_HINTS.get(rc) or f"error {rc}"
     msg = f"{what}: {msg}" if what else msg
     if rc == -3:
-        return OSError(msg)
+        return _os_error(msg)
     if rc == -2:
         return MemoryError(msg)
     if rc in (-1, -7):
@@ -167,6 +175,13 @@ def _core_error(rc: int, what: str = "") -> Exception:
     if rc in _ERR_CLASS:
         return AuraTypeError(msg)
     return AuraError(msg)
+
+
+def _os_error(msg: str) -> OSError:
+    """The OSError subclass the core's I/O error text names."""
+    cls = FileNotFoundError if ("no such file" in msg or "does not exist" in msg) else \
+        IsADirectoryError if "is a directory" in msg else OSError
+    return cls(msg)
 
 
 def _column_name(sl: Any) -> str:
@@ -200,30 +215,7 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
         keep.append(nb)
         a.validity = nb.ctypes.data
         a.flags |= 0x02  # AURA_IN_NULL_BYTES
-    if t == T.T_NULL or T.base_type(col.logical) == "null":
-        # an all-null batch (or column): every row null, the values zero
-        nb = np.ones(n, np.uint8)
-        keep.append(nb)
-        a.validity, a.flags = nb.ctypes.data, 0x02
-        if t == T.T_NULL:
-            return a
-        width = {T.T_BOOL: 1, T.T_DECIMAL: int(lg.dec_width), T.T_FIXED_BINARY: int(lg.fixed_width),
-                 T.T_UUID: 16}.get(t, 8 if t not in (T.T_STRING, T.T_BINARY) else 0)
-        if t in (T.T_INT8, T.T_UINT8):
-            width = 1
-        elif t in (T.T_INT16, T.T_UINT16, T.T_FLOAT16):
-            width = 2
-        elif t in (T.T_INT32, T.T_UINT32, T.T_FLOAT32, T.T_DATE32, T.T_TIME32):
-            width = 4
-        if t in (T.T_STRING, T.T_BINARY):
-            offs = np.zeros(n + 1, np.int64)
-            keep.append(offs)
-            a.offsets, a.values, a.flags = offs.ctypes.data, None, 0x02 | 0x04
-        else:
-            z = np.zeros(max(n * width, 1), np.uint8)
-            keep.append(z)
-            a.values = z.ctypes.data
-            a.flags |= 0x01 if t == T.T_BOOL else 0
+    if t == T.T_NULL:  # an all-null batch column: the core fills it in the file column's type
         return a
     v = col.values
     if t in (T.T_STRING, T.T_BINARY):
@@ -263,34 +255,15 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
     return a
 
 
-def _land(lib: Any, ptr: Any, path: str | None, tmp: str | None) -> bytes | None:
-    """After aura_writer_finish: the bytes of an in-memory file, or the temporary file renamed to its target."""
+def _land(lib: Any, ptr: Any, in_memory: bool) -> bytes | None:
+    """After aura_writer_finish (which renamed a file into place): the bytes of an in-memory file."""
     out = None
-    if path is None:
+    if in_memory:
         length = c_int64()
         p = lib.aura_writer_buf_data(ptr, byref(length))
         out = ctypes.string_at(p, length.value)
     lib.aura_writer_close(ptr)
-    if tmp is not None:
-        try:
-            os.replace(tmp, path)  # type: ignore[arg-type]
-        except OSError as e:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise OSError(e.errno, f"cannot replace {path!r}: {e.strerror}") from None
     return out
-
-
-def _abandon(lib: Any, ptr: Any, tmp: str | None) -> None:
-    if ptr:
-        lib.aura_writer_close(ptr)
-    if tmp is not None:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
 
 
 class Writer:
@@ -305,8 +278,9 @@ class Writer:
     The file's column names and types come from the first batch; later batches must have the same columns
     and types, and may add new strings and nulls freely. How each column is stored is decided by the core
     from the first ``block_size`` rows, however they were split into batches; a later value that does not
-    fit that choice is stored exactly as well (it only costs space). Data is written to a temporary file and
-    renamed into place by :meth:`finish`, so a crash never leaves a half-written file under the target name.
+    fit that choice is stored exactly as well (it only costs space). The core writes a hidden temporary file
+    beside the target and :meth:`finish` syncs it and renames it into place, so the target name holds the old
+    file or the complete new one, never a part, even after a crash; :meth:`close` removes the temporary file.
     Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
     """
 
@@ -321,8 +295,7 @@ class Writer:
     ) -> None:
         self._lib = load_lib()
         self._path = None if path is None else os.fspath(path)
-        self._tmp: str | None = None
-        self._meta: list[tuple[bytes, bytes]] = []
+        items: list[tuple[bytes, bytes]] = []
         for k, v in (metadata or {}).items():
             if not isinstance(v, (str, bytes, bytearray, memoryview)):
                 raise TypeError(
@@ -331,97 +304,54 @@ class Writer:
                 )
             if not isinstance(k, str):
                 raise ValueError(f"invalid metadata key {k!r}: keys are non-empty strings not starting with 'aura:'")
-            self._meta.append((k.encode("utf-8"), v.encode("utf-8") if isinstance(v, str) else bytes(v)))
-        self._ts = ts
-        self._block_size = _check_block_size(block_size)
-        self._profile = _profile_code(profile)
+            items.append((k.encode("utf-8"), v.encode("utf-8") if isinstance(v, str) else bytes(v)))
         self._ptr = c_void_p()
-        self._names: list[str] | None = None
-        self._types: list[Any] = []
-        self._closed = False
-        self._finished = False
+        self._closed = self._finished = self._started = False
         self.rows = 0
-        if self._path is not None:
-            d = os.path.dirname(self._path) or "."
-            if not os.path.isdir(d):
-                raise FileNotFoundError(f"cannot write {self._path!r}: directory {d!r} does not exist")
-            if os.path.isdir(self._path):
-                raise IsADirectoryError(f"cannot write {self._path!r}: it is a directory")
-
-    def _open(self, cols: list[Column]) -> None:
-        n = len(cols)
-        specs = (AuraColumnSpecC * n)()
-        names = [c.name.encode("utf-8") for c in cols]
-        for i, c in enumerate(cols):
-            specs[i].name = names[i]
-            specs[i].type = T.spec(c.logical, c.outer)
         opt = AuraWriteOptionsC()
-        opt.block_rows = self._block_size
-        opt.profile = self._profile
-        meta = (AuraMetaC * max(len(self._meta), 1))()
-        bufs = []
-        for i, (k, v) in enumerate(self._meta):
+        opt.block_rows = _check_block_size(block_size)
+        opt.profile = _profile_code(profile)
+        meta = (AuraMetaC * max(len(items), 1))()
+        keep: list[Any] = [meta]
+        for i, (k, v) in enumerate(items):
             b = ctypes.create_string_buffer(v, len(v))
-            bufs.append(b)
+            keep.append(b)
             meta[i].key, meta[i].value, meta[i].value_len = k, ctypes.cast(b, c_void_p), len(v)
-        opt.meta, opt.nmeta = meta, len(self._meta)
+        opt.meta, opt.nmeta = meta, len(items)
         rel = (AuraRelationC * 1)()
-        if self._ts is False:
+        if ts is False:
             opt.flags |= 0x01  # AURA_W_NO_TIME
-        elif isinstance(self._ts, str):
-            tsb = self._ts.encode("utf-8")
-            rel[0].kind, rel[0].column = 1, tsb  # AURA_REL_TIME
+        elif isinstance(ts, str):
+            rel[0].kind, rel[0].column = 1, ts.encode("utf-8")  # AURA_REL_TIME
             opt.relations, opt.nrelations = rel, 1
-        target = self._path
-        if target is not None:
-            self._tmp = f"{target}.tmp-{os.getpid()}-{id(self) & 0xFFFF:04x}"
-        rc = self._lib.aura_writer_open(byref(self._ptr), None if self._tmp is None else os.fsencode(self._tmp),
-                                        specs, n, byref(opt))
+        # the columns come from the first batch; a file on a path is created now (hidden, beside the target)
+        rc = self._lib.aura_writer_open(byref(self._ptr), None if self._path is None else os.fsencode(self._path),
+                                        None, 0, byref(opt))
         if rc != 0:
-            self._tmp = None
-            raise _core_error(rc, f"cannot create {target!r}" if target is not None else "")
-        self._names = [c.name for c in cols]
-        self._types = [specs[i].type for i in range(n)]
+            raise _core_error(rc)
 
     def write(self, data: Any) -> None:
         """Append one batch: any table-like object (see :func:`aura.write`)."""
         if self._closed or self._finished:
             raise AuraError("this Writer is already finished or closed")
-        cmap = T.table_columns(data)
-        cols = [T.normalize(n, c) for n, c in cmap.items()]
-        if not cols:
-            raise AuraTypeError("cannot write a table with no columns")
-        rows = len(cols[0])
+        cols = [T.normalize(n, c) for n, c in T.table_columns(data).items()]
+        rows = len(cols[0]) if cols else 0
         for c in cols:
             if len(c) != rows:
                 raise AuraTypeError(
                     f"columns have different lengths: {cols[0].name!r} has {rows} rows, {c.name!r} has {len(c)}")
-        if self._names is None:
-            self._open(cols)
-        assert self._names is not None
-        by = {c.name: c for c in cols}
-        if set(by) != set(self._names):
-            missing, extra = sorted(set(self._names) - set(by)), sorted(set(by) - set(self._names))
-            raise AuraTypeError(
-                "every batch must have the same columns as the file"
-                + (f"; missing: {missing}" if missing else "") + (f"; unexpected: {extra}" if extra else ""))
-        arr = (AuraArrayInC * len(self._names))()
+        n = len(cols)
+        specs, arr = (AuraColumnSpecC * max(n, 1))(), (AuraArrayInC * max(n, 1))()
         keep: list[Any] = []
-        for i, nm in enumerate(self._names):
-            c = by[nm]
-            lg = self._types[i]
-            if T.base_type(c.logical) != "null":
-                got = T.spec(c.logical, c.outer)
-                if (got.type, got.unit, got.dec_width, got.dec_precision, got.dec_scale, got.fixed_width, got.tz) != \
-                        (lg.type, lg.unit, lg.dec_width, lg.dec_precision, lg.dec_scale, lg.fixed_width, lg.tz):
-                    want = T.logical_of(lg)[0]
-                    raise AuraTypeError(
-                        f"column {nm!r}: this batch has type {c.logical} but the file was created with {want}; "
-                        "every batch must use the same column types")
-            arr[i] = _array_in(c, lg, keep)
-        rc = self._lib.aura_writer_write(self._ptr, arr, rows)
+        for i, c in enumerate(cols):
+            name = c.name.encode("utf-8")
+            keep.append(name)
+            specs[i].name, specs[i].type = name, T.spec(c.logical, c.outer)
+            arr[i] = _array_in(c, specs[i].type, keep)
+        rc = self._lib.aura_writer_write_named(self._ptr, specs, arr, n, rows)
         if rc != 0:
-            raise _core_error(rc, "write failed")
+            raise _core_error(rc)
+        self._started = True
         self.rows += rows
 
     def finish(self) -> bytes | None:
@@ -430,10 +360,10 @@ class Writer:
             return None
         if self._closed:
             raise AuraError("this Writer was closed without finishing")
-        if self._names is None:
-            self.close()
-            raise AuraError("nothing was written: call write() with at least one batch (an empty one is fine)")
         rc = self._lib.aura_writer_finish(self._ptr)
+        if rc != 0 and not self._started:
+            self.close()
+            raise AuraError(load_lib().aura_last_error().decode("utf-8", errors="replace"))
         if rc != 0:
             err = _core_error(rc, "cannot finish file")
             self.close()
@@ -441,8 +371,8 @@ class Writer:
         return self._done()
 
     def _done(self) -> bytes | None:
-        out = _land(self._lib, self._ptr, self._path, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        out = _land(self._lib, self._ptr, self._path is None)
+        self._ptr = c_void_p()
         self._closed = self._finished = True
         return out
 
@@ -451,8 +381,9 @@ class Writer:
         if self._closed:
             return
         self._closed = True
-        _abandon(self._lib, self._ptr, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        if self._ptr:
+            self._lib.aura_writer_close(self._ptr)  # the core removes its temporary file
+        self._ptr = c_void_p()
 
     def __enter__(self) -> Writer:
         return self
@@ -612,7 +543,6 @@ class _BookWriter:
                  book_meta: dict[str, Any]) -> None:
         self._lib = load_lib()
         self._path = None if path is None else os.fspath(path)
-        self._tmp: str | None = None
         self._raw = raw
         self._plans = plans
         self._ptr = c_void_p()
@@ -626,21 +556,17 @@ class _BookWriter:
         if len(meta) > 32:
             raise ValueError("too many metadata entries (at most 31 user keys)")
         if self._path is not None:
-            d = os.path.dirname(self._path) or "."
-            if not os.path.isdir(d):
-                raise FileNotFoundError(f"cannot write {self._path!r}: directory {d!r} does not exist")
-            if os.path.isdir(self._path):
-                raise IsADirectoryError(f"cannot write {self._path!r}: it is a directory")
-            self._tmp = f"{self._path}.tmp-{os.getpid()}-{id(self) & 0xFFFF:04x}"
-            rc = self._lib.aura_writer_open_file(byref(self._ptr), os.fsencode(self._tmp), byref(raw))
+            rc = self._lib.aura_writer_open_file(byref(self._ptr), os.fsencode(self._path), byref(raw))
             if rc != 0:
-                self._tmp = None
-            _check(rc, f"cannot create {self._path!r}")
+                raise _core_error(rc)
         else:
             _check(self._lib.aura_writer_open_buf(byref(self._ptr), byref(raw)), "cannot create writer")
         for k, vb in meta.items():
             arr = (c_uint8 * len(vb)).from_buffer_copy(vb) if vb else None
-            _check(self._lib.aura_writer_set_meta(self._ptr, k.encode("utf-8"), arr, len(vb)), f"metadata key {k!r}")
+            rc = self._lib.aura_writer_set_meta(self._ptr, k.encode("utf-8"), arr, len(vb))
+            if rc != 0:
+                self.close()
+                _check(rc, f"metadata key {k!r}")
 
     def write(self, parent: list[Column], groups: Any, child: list[Column]) -> None:
         raw = self._raw
@@ -689,13 +615,14 @@ class _BookWriter:
 
     def finish(self) -> bytes | None:
         _check(self._lib.aura_writer_finish(self._ptr), "cannot finish file")
-        out = _land(self._lib, self._ptr, self._path, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        out = _land(self._lib, self._ptr, self._path is None)
+        self._ptr = c_void_p()
         return out
 
     def close(self) -> None:
-        _abandon(self._lib, self._ptr, self._tmp)
-        self._ptr, self._tmp = c_void_p(), None
+        if self._ptr:
+            self._lib.aura_writer_close(self._ptr)  # the core removes its temporary file
+        self._ptr = c_void_p()
 
 
 def _write_book_columns(path: Any, raw: AuraSchemaC, plans: list[_BookPlan], parent: list[Column], groups: Any,
@@ -1517,7 +1444,7 @@ def _read_error(rc: int, what: str = "") -> Exception:
     raw = load_lib().aura_last_error()
     msg = (raw.decode("utf-8", errors="replace") if raw else "") or _ERR_HINTS.get(rc) or f"error {rc}"
     msg = f"{what}: {msg}" if what else msg
-    cls = {-1: ValueError, -2: MemoryError, -11: KeyError}.get(rc, AuraError)
+    cls = {-1: ValueError, -2: MemoryError, -10: TypeError, -11: KeyError}.get(rc, AuraError)
     if rc == -3:
         cls = FileNotFoundError if msg.startswith("no such file") else \
             IsADirectoryError if "is a directory" in msg else OSError
@@ -1877,7 +1804,7 @@ def _check_threads(threads: Any) -> int:
 
 
 def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags: int, threads: int,
-             verify_crc: bool, keep: list[Any], depth: int = 0, rows: np.ndarray | None = None) -> Any:
+             verify_crc: bool, keep: list[Any], depth: int = 0, where: Any = None) -> Any:
     o = AuraReadOptionsC()
     if names is not None:
         arr = (c_char_p * max(len(names), 1))(*[n.encode("utf-8") for n in names])
@@ -1888,18 +1815,16 @@ def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags
         if v is not None:
             keep.append(v)
             setattr(o, field, ctypes.pointer(v))
-    if rows is not None:
-        rows = np.ascontiguousarray(rows, dtype=np.uint8)
-        keep.append(rows)
-        o.keep, o.nkeep = rows.ctypes.data, len(rows)
+    if where:
+        o.where, o.nwhere = where, len(where)
     o.view, o.depth, o.out_flags, o.nthreads, o.verify_crc = view, depth, flags, threads, int(verify_crc)
     return o
 
 
 def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, view: int = 0, flags: int = 0,
-               threads: int = 0, verify_crc: bool = True, depth: int = 0, rows: np.ndarray | None = None) -> _Result:
+               threads: int = 0, verify_crc: bool = True, depth: int = 0, where: Any = None) -> _Result:
     keep: list[Any] = []
-    o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, rows)
+    o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, where)
     ptr = c_void_p()
     rc = f.lib.aura_read(f.ptr, byref(o), byref(ptr))
     if rc != 0:
@@ -1915,188 +1840,91 @@ def _flags(as_arrow: bool, as_float: bool) -> int:
 
 
 # ------------------------------------------------------------------------------------------------------
-# where=: equality and membership on the values a read returns (moves into the core with step P-C)
+# where=: the values in their Python types to the core, which converts and filters
 # ------------------------------------------------------------------------------------------------------
 
-def _unpack_where_values(name: str, raw: Any) -> tuple[bool, list[Any]]:
+def _unpack_where_values(name: str, raw: Any) -> list[Any]:
     if isinstance(raw, np.ndarray):
         if raw.ndim == 0:
-            items = [raw.item()]
-        elif raw.ndim == 1:
-            items = raw.tolist()
-        else:
-            raise ValueError(f"where[{name!r}] array must be 1-dimensional")
-    elif isinstance(raw, (list, tuple, set, frozenset)):
-        items = list(raw)
-    else:
-        items = [raw]
-    return any(x is None for x in items), [x for x in items if x is not None]
+            return [raw.item()]
+        if raw.ndim == 1:
+            return raw.tolist()
+        raise ValueError(f"where[{name!r}] array must be 1-dimensional")
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return list(raw)
+    return [raw]
 
 
-def _where_column(f: _File, r: _Result, o: Any, raw: Any) -> np.ndarray:
-    """Rows of output column o (NumPy layouts: bytes for bools and nulls, ids + dictionary for text) whose value
-    is one of the values of where[name] (None: a null row)."""
-    i = int(o.column)
-    name = f.names[i]
-    lg = f.logical(i)[0]
-    t, n = int(o.type.type), int(o.length)
-    want_null, vals = _unpack_where_values(name, raw)
-    nulls = _null_bytes(r, o)
-    if t == T.T_NULL:
-        return np.full(n, want_null)
-    m = np.zeros(n, np.bool_)
-    text = t in (T.T_STRING, T.T_BINARY) or (t == T.T_FIXED_BINARY and int(o.type.fixed_width) != 16)
-    if text:
-        binary = t != T.T_STRING
-        enc = set()
-        for x in vals:
-            if binary:
-                if not isinstance(x, (bytes, bytearray, memoryview)):
-                    raise TypeError(f"where[{name!r}]: expected bytes for binary column, got {type(x).__name__}")
-                enc.add(bytes(x))
-            else:
-                if not isinstance(x, str):
-                    raise TypeError(f"where[{name!r}]: expected str for text column, got {type(x).__name__}")
-                enc.add(x.encode("utf-8"))
-        if enc and o.dict_offsets:
-            nd = int(o.dict_len)
-            offs = r.view(o.dict_offsets, nd + 1, np.int32 if o.dict_offsets_width == 4 else np.int64)
-            data = r.view(o.dict_bytes, int(offs[-1]) if nd else 0, np.uint8).tobytes()
-            lut = np.array([data[int(offs[k]):int(offs[k + 1])] in enc for k in range(nd)] + [False], np.bool_)
-            m = lut[r.view(o.values, n, np.int32)]
-        elif enc:
-            if t == T.T_FIXED_BINARY and not o.offsets:
-                rows = _values(r, o)
-                keys = np.frombuffer(b"".join(e for e in enc if len(e) == rows.shape[1]) or b"", f"V{rows.shape[1]}")
-                m = np.isin(np.ascontiguousarray(rows).view(f"V{rows.shape[1]}").ravel(), keys)
-            else:
-                objs = _text_objects(r, o, binary)
-                keys = enc if binary else {e.decode("utf-8") for e in enc}
-                m = np.fromiter((x in keys for x in objs), np.bool_, n)
-    elif t in (T.T_UUID, T.T_FIXED_BINARY):
-        b16 = []
-        for x in vals:
-            if isinstance(x, _uuid.UUID):
-                b16.append(x.bytes)
-            elif isinstance(x, (bytes, bytearray, memoryview)):
-                if len(bytes(x)) == 16:
-                    b16.append(bytes(x))
-            else:
-                raise TypeError(f"where[{name!r}]: expected 16-byte bytes or UUID, got {type(x).__name__}")
-        if b16:
-            keys = np.frombuffer(b"".join(sorted(set(b16))), "V16")
-            m = np.isin(np.ascontiguousarray(_values(r, o)).view("V16").ravel(), keys)
-    elif t == T.T_BOOL:
-        for x in vals:
-            if not isinstance(x, (bool, np.bool_)):
-                raise TypeError(f"where[{name!r}]: expected bool, got {type(x).__name__}")
-        v = r.view(o.values, n, np.uint8) != 0 if r.flags & AURA_OUT_BOOL_BYTES else \
-            np.unpackbits(r.view(o.values, (n + 7) // 8, np.uint8), bitorder="little")[:n].view(np.bool_)
-        for x in set(bool(x) for x in vals):
-            m |= v == x
-    elif t in (T.T_TIMESTAMP, T.T_DATE32, T.T_DATE64, T.T_TIME32, T.T_TIME64, T.T_DURATION):
-        targets = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)):
-                raise TypeError(f"where[{name!r}]: expected a time or an int, got bool")
-            if isinstance(x, (int, np.integer)):
-                targets.append(int(x))
-                continue
-            got = _exact_time(f, i, x, name)
-            if got is not None:
-                targets.append(got)
-        targets = [x for x in targets if -(2**63) <= x < 2**63]
-        if targets:
-            m = np.isin(_values(r, o).astype(np.int64), np.array(sorted(set(targets)), np.int64))
-    elif t in (T.T_FLOAT16, T.T_FLOAT32, T.T_FLOAT64):
-        dt = _NP_TYPE[t]
-        v = _values(r, o)
-        if o.values_type == T.T_INT64:  # a scan with as_float=False gives ticks (the row filter moves to the core: P-C)
-            v = (v / 10.0 ** int(f.sc.columns[i].scale)).astype(dt)
-        want_nan, cast = False, []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal)):
-                raise TypeError(f"where[{name!r}]: expected number, got {type(x).__name__}")
-            fx = float(x)
-            if _math.isnan(fx):
-                want_nan = True
-                continue
-            with np.errstate(over="ignore", invalid="ignore"):
-                cx = dt(fx)
-            if _math.isinf(fx) or not np.isinf(cx):
-                cast.append(cx)
-        if cast:
-            m = np.isin(v, np.unique(np.array(cast, dtype=dt)))
-        if want_nan:
-            m |= np.isnan(v)
-    elif t == T.T_DECIMAL:
-        scale = int(o.type.dec_scale)
-        pairs = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal, str)):
-                raise TypeError(f"where[{name!r}]: expected Decimal or number, got {type(x).__name__}")
-            try:
-                dx = _decimal.Decimal(str(x)) if isinstance(x, (float, np.floating)) else _decimal.Decimal(x)
-            except _decimal.InvalidOperation:
-                continue
-            if not dx.is_finite():
-                continue
-            scaled = dx.scaleb(scale)
-            if scaled == scaled.to_integral_value() and -(1 << 127) <= int(scaled) < (1 << 127):
-                pairs.append(int(scaled))
-        v = _values(r, o)
-        if pairs and o.values_type == T.T_FLOAT64:  # decimals read as doubles (a NumPy scan): the nearest double
-            m = np.isin(v, np.array([float(_decimal.Decimal(p).scaleb(-scale)) for p in set(pairs)], np.float64))
-        elif pairs and v.ndim == 1:
-            m = np.isin(v.astype(np.int64), np.array([p for p in set(pairs) if -(2**63) <= p < 2**63], np.int64))
-        elif pairs:
-            for p in set(pairs):
-                lo = (p & 0xFFFFFFFFFFFFFFFF) - ((p & (1 << 63)) << 1)
-                hi = ((p >> 64) & 0xFFFFFFFFFFFFFFFF) - (((p >> 64) & (1 << 63)) << 1)
-                m |= (v[:, 0] == lo) & (v[:, 1] == hi)
-    elif t in _NP_TYPE:  # integers
-        u64 = t == T.T_UINT64
-        targets = []
-        for x in vals:
-            if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating)):
-                raise TypeError(f"where[{name!r}]: expected number for integer column, got {type(x).__name__}")
-            if isinstance(x, (float, np.floating)):
-                if not _math.isfinite(float(x)) or float(x) != _math.trunc(float(x)):
-                    continue
-                x = int(x)
-            info_ = np.iinfo(_NP_TYPE[t])
-            if info_.min <= int(x) <= info_.max:
-                targets.append(int(x))
-        if targets:
-            m = np.isin(_values(r, o), np.array(sorted(set(targets)), np.uint64 if u64 else np.int64))
-    else:
-        raise TypeError(f"where[{name!r}]: unsupported column type {lg!r}")
-    if nulls is not None:
-        m = np.where(nulls != 0, want_null, m)
-    return m
-
-
-def _exact_time(f: _File, i: int, x: Any, name: str) -> int | None:
-    """The value of time column i that the moment (or duration) x is exactly, or None."""
-    keep: list[Any] = []
-    if isinstance(x, (np.timedelta64, _dt.timedelta)):
+def _where_value(name: str, x: Any, keep: list[Any]) -> Any:
+    """One where= value as the core's AuraValue, in its own type (the core converts it to the column's)."""
+    v = AuraValueC()
+    if x is None:
+        v.kind = AURA_V_NULL
+    elif isinstance(x, (bool, np.bool_)):
+        v.kind, v.i = AURA_V_BOOL, int(bool(x))
+    elif isinstance(x, (int, np.integer)):
+        iv = int(x)
+        if -(2**63) <= iv < 2**63:
+            v.kind, v.i = AURA_V_INT, iv
+        elif 0 <= iv < 2**64:
+            v.kind, v.u = AURA_V_UINT, iv
+        else:  # beyond 64 bits: exact, as decimal text
+            raw = str(iv).encode("ascii")
+            keep.append(raw)
+            v.kind, v.text, v.len = AURA_V_DECIMAL, raw, len(raw)
+    elif isinstance(x, (float, np.floating)):
+        v.kind, v.f = AURA_V_FLOAT, float(x)
+    elif isinstance(x, (str, _decimal.Decimal, bytes, bytearray, memoryview, _uuid.UUID)):
+        kind = AURA_V_TEXT if isinstance(x, str) else AURA_V_DECIMAL if isinstance(x, _decimal.Decimal) else AURA_V_BYTES
+        raw = x.encode("utf-8") if isinstance(x, str) else str(x).encode("ascii") if kind == AURA_V_DECIMAL else \
+            x.bytes if isinstance(x, _uuid.UUID) else bytes(x)
+        keep.append(raw)
+        v.kind, v.text, v.len = kind, raw, len(raw)
+    elif isinstance(x, (np.timedelta64, _dt.timedelta)):
         ns = int(x.astype("timedelta64[ns]").astype(np.int64)) if isinstance(x, np.timedelta64) else \
             ((x.days * 86400 + x.seconds) * 10**6 + x.microseconds) * 1000
-        v = AuraValueC(kind=AURA_V_TIME, i=ns // 10**9, nanos=ns % 10**9)
-    else:
-        if isinstance(x, (float, np.floating, str)) and not isinstance(x, str):
-            raise TypeError(f"where[{name!r}]: expected a time or an int, got {type(x).__name__}")
+        v.kind, v.i, v.nanos = AURA_V_TIME, ns // 10**9, ns % 10**9
+    elif isinstance(x, (np.datetime64, _dt.date)):
         v = _time_value(x, f"where[{name!r}]", keep)
-    out = c_int64()
-    rc = f.lib.aura_file_time_ticks(f.ptr, i, byref(v), byref(out))
-    if rc < 0:
-        raise _read_error(rc, f"where[{name!r}]")
-    return int(out.value) if rc == 1 else None
+    else:
+        raise TypeError(f"where[{name!r}]: unsupported value {x!r} of type {type(x).__name__}")
+    return v
 
 
-def _side_rows(name: str, book: dict[str, Any], raw: Any, groups: np.ndarray) -> np.ndarray:
-    """where= on the side column of a flat book: rows whose group (0 bid, 1 ask) has one of the side values."""
-    _, vals = _unpack_where_values(name, raw)
+def _predicates(where: Mapping[str, Any], keep: list[Any], book: dict[str, Any] | None = None,
+                view: int = AURA_VIEW_TABLE) -> Any:
+    """where= as the core's AuraPredicate list. A book's side (flat layout) and unfolded level columns (wide layout)
+    live in its aura:book description, so they are named here: the side as the group of each row, a level column as
+    one price level number of the stored level column."""
+    preds = (AuraPredicateC * max(len(where), 1))()
+    layout = book.get("layout") if book else None
+    levels = {}
+    if layout == "wide":
+        lv = book["bids"] + book["asks"]  # type: ignore[index]
+        db = len(book["bids"])  # type: ignore[index]
+        for j, d in enumerate(lv):
+            g, k = (0, j) if j < db else (1, j - db)
+            levels[d["px"]], levels[d["qt"]] = (book["price"], g, k), (book["qty"], g, k)  # type: ignore[index]
+    for q, (name, raw) in zip(preds, where.items()):
+        vals = _unpack_where_values(name, raw)
+        q.kind = AURA_PRED_VALUE
+        q.column = name.encode("utf-8")
+        if layout == "flat" and name == book["side"] and view == AURA_VIEW_TABLE:  # type: ignore[index]
+            vals = _side_groups(name, book, vals)  # type: ignore[arg-type]
+            q.kind = AURA_PRED_GROUP
+        elif name in levels:
+            col, q.group, q.level = levels[name]
+            q.kind, q.column = AURA_PRED_LEVEL, col.encode("utf-8")
+            q.flags = AURA_PRED_ABSENT_NAN if book.get("missing") != "null" else 0  # type: ignore[union-attr]
+        arr = (AuraValueC * max(len(vals), 1))(*[_where_value(name, x, keep) for x in vals])
+        keep += [arr, q.column]
+        q.values, q.nvalues = arr, len(vals)
+    keep.append(preds)
+    return preds
+
+
+def _side_groups(name: str, book: dict[str, Any], vals: list[Any]) -> list[int]:
+    """where= on the side column of a flat book: the groups (0 bid, 1 ask) whose side value is listed."""
     sm = book["side_meta"]
     lg = sm["type"]
     if "binary" in T.dict_value_type(lg) or "binary" in lg:
@@ -2107,14 +1935,15 @@ def _side_rows(name: str, book: dict[str, Any], raw: Any, groups: np.ndarray) ->
         words, typ = (sm["bid"], sm["ask"]), (str,)
     else:
         words, typ = (sm["bid"], sm["ask"]), (int, np.integer, float, np.floating)
-    want = [False, False]
+    want = set()
     for x in vals:
+        if x is None:
+            continue
         if not isinstance(x, typ) or (typ[0] is int and isinstance(x, (bool, np.bool_))):
             raise TypeError(f"where[{name!r}]: expected {typ[0].__name__}, got {type(x).__name__}")
         x = bytes(x) if typ[0] is bytes else (bool(x) if typ[0] is bool else x)
-        want[0] |= x == words[0]
-        want[1] |= x == words[1]
-    return np.array(want, np.bool_)[groups]
+        want |= {g for g in (0, 1) if x == words[g]}
+    return sorted(want)
 
 
 def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> Any:
@@ -2160,30 +1989,6 @@ def _requested(f: _File, natural: list[str], columns: Iterable[str] | None) -> l
     return req
 
 
-def _check_where(f: _File, natural: list[str], where: Mapping[str, Any] | None) -> None:
-    for nm in where or ():
-        if nm not in natural:
-            raise KeyError(f"no column named {nm!r}; available: {natural}")
-
-
-def _where_rows(f: _File, where: Mapping[str, Any], view: int, start: Any, end: Any, threads: int,
-                verify_crc: bool) -> np.ndarray:
-    """The rows of a read (view, window) that every where= entry matches."""
-    side = f.book["side"] if (f.book and f.book.get("layout") == "flat" and view == AURA_VIEW_TABLE) else None
-    stored = [nm for nm in where if nm != side]
-    for nm in stored:
-        if view == AURA_VIEW_LEVELS and f.sc.columns[f.names.index(nm)].axis == 1:
-            raise ValueError(f"where cannot filter level column {nm!r} when reading a two-level book with nested=True")
-    r = _core_read(f, stored, start, end, view=view, threads=threads, verify_crc=verify_crc,
-                   flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT)
-    m = np.ones(r.rows, np.bool_)
-    for nm, o in zip(stored, r.cols):
-        m &= _where_column(f, r, o, where[nm])
-    if side is not None and side in where:
-        m &= _side_rows(side, f.book, where[side], r.groups())  # type: ignore[arg-type]
-    return m
-
-
 def _wide_parts(f: _File, r: _Result, msg: list[str], lvl: list[str], as_arrow: bool) -> dict[str, Any]:
     """Message columns and the unfolded level columns of a wide book from a levels-view result."""
     meta = f.book
@@ -2203,53 +2008,6 @@ def _wide_parts(f: _File, r: _Result, msg: list[str], lvl: list[str], as_arrow: 
 def _wide_stored(meta: dict[str, Any], msg: list[str], lvl: list[str]) -> list[str]:
     levels = meta["bids"] + meta["asks"]
     return msg + [meta[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
-
-
-def _wide_rows(f: _File, where: Mapping[str, Any], start: Any, end: Any, threads: int, verify_crc: bool) -> np.ndarray:
-    meta = f.book
-    assert meta is not None
-    levels = _wide_level_names(meta)
-    msg = [nm for nm in where if nm not in levels]
-    lvl = [nm for nm in where if nm in levels]
-    r = _core_read(f, _wide_stored(meta, msg, lvl), start, end, view=AURA_VIEW_LEVELS, threads=threads,
-                   verify_crc=verify_crc, flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT)
-    m = np.ones(r.rows, np.bool_)
-    by = {o.name.decode("utf-8"): o for o in r.cols}
-    for nm in msg:
-        m &= _where_column(f, r, by[nm], where[nm])
-    if lvl:
-        unfolded = _wide_parts(f, r, [], lvl, False)  # values in the columns' own units, whatever as_float is
-        for nm in lvl:
-            m &= _match_unfolded(nm, where[nm], unfolded[nm], meta.get("missing") == "nan")
-    return m
-
-
-def _match_unfolded(name: str, raw: Any, col: Any, nan_missing: bool, scale: int | None = None) -> np.ndarray:
-    """where= on a level column of a wide book (values in the column's own units; `scale`: col holds the ticks of a
-    column stored at that scale)."""
-    want_null, vals = _unpack_where_values(name, raw)
-    want_nan, nums = False, []
-    for x in vals:
-        if isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer, float, np.floating, _decimal.Decimal)):
-            raise TypeError(f"where[{name!r}]: expected number, got {type(x).__name__}")
-        if _math.isnan(float(x)):
-            want_nan = True
-        else:
-            nums.append(float(x))
-    is_masked = isinstance(col, np.ma.MaskedArray)
-    data = np.asarray(col.data if is_masked else col)
-    mask = np.asarray(np.ma.getmaskarray(col), dtype=np.bool_) if is_masked else None
-    dv = data.astype(np.float64)
-    if scale is not None and data.dtype.kind in "iu":
-        dv = dv / 10.0 ** scale
-    if nan_missing and mask is not None and (data.dtype.kind == "f" or scale is not None):
-        dv, mask = np.where(mask, np.nan, dv), None
-    m = np.isin(dv, np.array(nums, np.float64)) if nums else np.zeros(len(dv), np.bool_)
-    if want_nan:
-        m |= np.isnan(dv)
-    if mask is not None:
-        m = np.where(mask, want_null, m)
-    return m
 
 
 def read(
@@ -2341,23 +2099,23 @@ def read(
         layout = book.get("layout") if book else None
         natural = f.natural() if book else [f.names[i] for i in f.order()]
         req = _requested(f, natural, columns)
-        _check_where(f, natural, where)
         flags = _flags(as_arrow, as_float)
+        keep: list[Any] = []
         if layout == "wide":
             levels = _wide_level_names(book)  # type: ignore[arg-type]
             msg = [nm for nm in req if nm not in levels]
             lvl = [nm for nm in req if nm in levels]
-            rows = _wide_rows(f, where, start, end, threads, verify_crc) if where else None
+            preds = _predicates(where, keep, book, AURA_VIEW_LEVELS) if where else None
             r = _core_read(f, _wide_stored(book, msg, lvl), start, end, view=AURA_VIEW_LEVELS, flags=flags,  # type: ignore[arg-type]
-                           threads=threads, verify_crc=verify_crc, rows=rows)
+                           threads=threads, verify_crc=verify_crc, where=preds)
             parts = _wide_parts(f, r, msg, lvl, as_arrow)
             result = {nm: parts[nm] for nm in req}
             return (pa.table(result) if result else pa.table({})) if as_arrow else result
         side = book["side"] if layout == "flat" else None  # type: ignore[index]
         view = AURA_VIEW_TABLE if (layout == "flat" or f.ngroups == 0) else AURA_VIEW_LEVELS
-        rows = _where_rows(f, where, view, start, end, threads, verify_crc) if where else None
+        preds = _predicates(where, keep, book, view) if where else None
         r = _core_read(f, [nm for nm in req if nm != side], start, end, view=view, flags=flags, threads=threads,
-                       verify_crc=verify_crc, rows=rows)
+                       verify_crc=verify_crc, where=preds)
         cols = _wrap(f, r, as_arrow)
         result = {nm: _rebuild_side(book, r.groups().view(np.bool_), as_arrow) if nm == side else cols[nm]  # type: ignore[arg-type]
                   for nm in req}
@@ -2463,37 +2221,36 @@ def scan(
     if where is not None and not isinstance(where, Mapping):
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
     threads = _check_threads(threads)
+    where = dict(where) if where else None
     with _File(source, verify_crc) as f:  # fail now, not at the first next()
-        plan = _scan_plan(f, list(columns) if columns is not None else None, dict(where) if where else None)
-        keep: list[Any] = []
-        o = _options(plan[0], start, end, AURA_VIEW_LEVELS if f.ngroups else AURA_VIEW_TABLE, 0, 1, verify_crc, keep)
-        ptr = c_void_p()
-        rc = f.lib.aura_scan_open(byref(ptr), f.ptr, byref(o))
-        if rc != 0:
-            raise _read_error(rc)
-        f.lib.aura_scan_close(ptr)
-    return _scan_blocks(source, plan, start, end, dict(where) if where else None, as_arrow, as_float, threads,
-                        verify_crc)
+        plan = _scan_plan(f, list(columns) if columns is not None else None)
+        f.lib.aura_scan_close(_scan_open(f, plan[0], start, end, where, 0, 1, verify_crc, []))
+    return _scan_blocks(source, plan, start, end, where, as_arrow, as_float, threads, verify_crc)
 
 
-def _scan_plan(f: _File, columns: list[str] | None, where: dict[str, Any] | None) \
-        -> tuple[list[str], list[str], list[str], list[str]]:
+def _scan_plan(f: _File, columns: list[str] | None) -> tuple[list[str], list[str], list[str], list[str]]:
     """(stored columns to decode, output names, message names, level names) of a scan."""
     wide = f.book if (f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2) else None
     natural = list(wide["order"]) if wide is not None else [f.names[i] for i in f.order()]
     req = _requested(f, natural, columns)
-    _check_where(f, natural, where)
-    levels = _wide_level_names(wide) if wide is not None else set()
-    for nm in where or ():
-        if nm not in levels and f.sc.columns[f.names.index(nm)].axis == 1:
-            raise ValueError(f"where cannot filter level column {nm!r} in scan() of a two-level book")
     if wide is None:
-        return list(dict.fromkeys(req + list(where or ()))), req, [], []
+        return req, req, [], []
+    levels = _wide_level_names(wide)
     msg = [nm for nm in req if nm not in levels]
     lvl = [nm for nm in req if nm in levels]
-    wmsg = [nm for nm in where or () if nm not in levels]
-    wlvl = [nm for nm in where or () if nm in levels]
-    return _wide_stored(wide, list(dict.fromkeys(msg + wmsg)), lvl + wlvl), req, msg, lvl
+    return _wide_stored(wide, msg, lvl), req, msg, lvl
+
+
+def _scan_open(f: _File, stored: list[str], start: Any, end: Any, where: dict[str, Any] | None, flags: int,
+               threads: int, verify_crc: bool, keep: list[Any]) -> c_void_p:
+    view = AURA_VIEW_LEVELS if f.ngroups else AURA_VIEW_TABLE
+    preds = _predicates(where, keep, f.book if f.ngroups == 2 else None, view) if where else None
+    o = _options(stored, start, end, view, flags, threads, verify_crc, keep, where=preds)
+    sc = c_void_p()
+    rc = f.lib.aura_scan_open(byref(sc), f.ptr, byref(o))
+    if rc != 0:
+        raise _read_error(rc)
+    return sc
 
 
 def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[str]], start: Any, end: Any,
@@ -2504,12 +2261,9 @@ def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[
     sc = c_void_p()
     try:
         keep: list[Any] = []
-        wide = f.book if msg or lvl else None
-        o = _options(stored, start, end, AURA_VIEW_LEVELS if f.ngroups else AURA_VIEW_TABLE, _flags(as_arrow, as_float),
-                     threads, verify_crc, keep)
-        rc = f.lib.aura_scan_open(byref(sc), f.ptr, byref(o))
-        if rc != 0:
-            raise _read_error(rc)
+        flags = _flags(as_arrow, as_float)
+        sc = _scan_open(f, stored, start, end, where, flags, threads, verify_crc, keep)
+        wide = msg or lvl
         res, blk = c_void_p(), c_int64()
         while True:
             rc = f.lib.aura_scan_next(sc, byref(res), byref(blk))
@@ -2517,43 +2271,14 @@ def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[
                 raise _read_error(rc)
             if rc == 0:
                 break
-            r = _Result(f.lib, res, o.out_flags, owned=False)
-            counts = [r.counts(g) for g in range(f.ngroups)]
-            if wide is not None:
-                parts = _wide_parts(f, r, list(dict.fromkeys(msg + [n for n in where or () if n in stored])),
-                                    list(dict.fromkeys(lvl + [n for n in where or () if n not in stored])), as_arrow)
-            else:
-                parts = _wrap(f, r, as_arrow)
-            if where:
-                m = np.ones(r.rows, np.bool_)
-                by = {c.name.decode("utf-8"): c for c in r.cols}
-                for nm, val in where.items():
-                    if wide is not None and nm not in by:
-                        col = parts[nm]
-                        if as_arrow:
-                            col = np.ma.masked_array(col.to_numpy(zero_copy_only=False), mask=col.is_null().to_numpy())
-                        px = any(d["px"] == nm for d in wide["bids"] + wide["asks"])
-                        src = by[wide["price"] if px else wide["qty"]]
-                        ticks = src.values_type == T.T_INT64 and int(src.type.type) != T.T_INT64
-                        m &= _match_unfolded(nm, val, col, wide.get("missing") == "nan",
-                                             int(f.sc.columns[src.column].scale) if ticks else None)
-                    else:
-                        m &= _where_column(f, r, by[nm], val)
-                if not m.any():
-                    continue
-                if not m.all():
-                    cm = np.repeat(m, sum(counts)) if f.ngroups else None
-                    for nm in list(parts):
-                        lv = wide is None and f.ngroups and f.sc.columns[f.names.index(nm)].axis == 1
-                        parts[nm] = parts[nm].filter(pa.array(cm if lv else m)) if as_arrow else \
-                            parts[nm][cm if lv else m]
-                    counts = [c[m] for c in counts]
+            r = _Result(f.lib, res, flags, owned=False)
+            parts = _wide_parts(f, r, msg, lvl, as_arrow) if wide else _wrap(f, r, as_arrow)
             out = {nm: parts[nm] for nm in req}
-            if wide is None:
+            if not wide:
                 for g in range(f.ngroups):
                     gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
-                    out[f"_{gn}_count"] = pa.array(counts[g]) if as_arrow else counts[g]
-            if as_arrow and (f.ngroups == 0 or wide is not None):
+                    out[f"_{gn}_count"] = pa.array(r.counts(g)) if as_arrow else r.counts(g)
+            if as_arrow and (f.ngroups == 0 or wide):
                 yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
             else:
                 yield out

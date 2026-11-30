@@ -1,20 +1,16 @@
-use std::ffi::{CString, OsString};
-use std::fs::OpenOptions;
-use std::io;
+use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::batch::{Batch, BatchColumn, Column};
-use crate::error::{check, Error, ErrorKind, Result};
+use crate::error::{check, last, Error, ErrorKind, Result};
 use crate::ffi;
 use crate::schema::{fixed_name, Axis, Profile, Schema};
 use crate::util::path_cstring;
 
-/// Temporary file a file writer writes to, renamed onto `dest` by [`Writer::finish`].
+/// The file a file writer replaces at [`Writer::finish`] (the core writes a temporary file beside it until then).
 struct Target {
-    tmp: PathBuf,
     dest: PathBuf,
 }
 
@@ -30,9 +26,10 @@ const MAX_BLOCK_ROWS: u32 = 1 << 24;
 
 /// Streaming writer for `.aura` files or in-memory buffers.
 ///
-/// A file writer writes to a temporary file in the target's directory and renames it onto the target in
-/// [`Writer::finish`], so the target is either left as it was or replaced by a complete file. A writer
-/// that is dropped without `finish`, or whose `finish` fails, removes its temporary file.
+/// A file writer writes a hidden temporary file in the target's directory, which the core syncs to the
+/// disk and renames onto the target in [`Writer::finish`], so the target is either left as it was or
+/// replaced by a complete file. A writer that is dropped without `finish`, or whose `finish` fails, removes
+/// its temporary file (the core does both).
 pub struct Writer {
     ptr: *mut ffi::AuraWriter,
     target: Option<Target>,
@@ -42,13 +39,10 @@ pub struct Writer {
     typed: Option<Typed>,
 }
 
-/// What a typed writer needs before the core writer exists, and the file's columns after.
+/// What a typed writer needs before the core writer exists (it is opened at the first batch).
 struct Typed {
     opts: WriteOptions,
     meta: Vec<(CString, Vec<u8>)>,
-    /// Column names and logical types, from the first batch.
-    names: Vec<String>,
-    types: Vec<ffi::AuraLogical>,
 }
 
 unsafe impl Send for Writer {}
@@ -63,67 +57,28 @@ fn check_writer_schema(schema: &Schema) -> Result<()> {
     Ok(())
 }
 
-/// Create a new, empty temporary file next to `dest`.
-fn create_temp(dest: &Path) -> Result<PathBuf> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = dest
-        .file_name()
-        .ok_or_else(|| Error::custom(format!("'{}' is not a file path", dest.display())))?;
-    let dir = match dest.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    loop {
-        let mut tmp_name = OsString::from(".");
-        tmp_name.push(name);
-        tmp_name.push(format!(
-            ".tmp-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let tmp = dir.join(tmp_name);
-        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
-            Ok(_) => return Ok(tmp),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::io("cannot create", dest, e)),
-        }
-    }
-}
-
 impl Writer {
     /// Writer for the file at `path`. An existing file is replaced only when [`Writer::finish`]
     /// succeeds.
     pub fn create(path: impl AsRef<Path>, schema: &Schema) -> Result<Self> {
         check_writer_schema(schema)?;
         let dest = path.as_ref();
-        if dest.is_dir() {
-            return Err(Error::io(
-                "cannot create",
-                dest,
-                io::Error::other("is a directory"),
-            ));
+        let cpath = path_cstring(dest)?;
+        let mut ptr = ptr::null_mut();
+        let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &*schema.raw) };
+        if rc == ffi::AURA_ERR_IO {
+            return Err(last(rc).with_path(dest));
         }
-        let tmp = create_temp(dest)?;
-        let mut w = Self {
-            ptr: ptr::null_mut(),
+        check(rc)?;
+        Ok(Self {
+            ptr,
             meta_count: 0,
             started: false,
             typed: None,
             target: Some(Target {
-                tmp,
                 dest: dest.to_path_buf(),
             }),
-        };
-        let tmp = &w.target.as_ref().expect("set above").tmp;
-        let cpath = path_cstring(tmp)?;
-        let mut ptr = ptr::null_mut();
-        let rc = unsafe { ffi::aura_writer_open_file(&mut ptr, cpath.as_ptr(), &*schema.raw) };
-        if rc == ffi::AURA_ERR_IO {
-            return Err(Error::io("cannot create", dest, io::Error::last_os_error()));
-        }
-        check(rc)?;
-        w.ptr = ptr;
-        Ok(w)
+        })
     }
 
     /// Writer into memory; get the bytes with [`Writer::finish_into_vec`].
@@ -146,23 +101,13 @@ impl Writer {
     /// Python binding writes for the same data. A [`Column::Float64`] with a decimal scale (not
     /// [`RAW_FLOAT_SCALE`](crate::RAW_FLOAT_SCALE)) states that scale; values off it are kept exactly.
     pub fn open(path: impl AsRef<Path>, opts: &WriteOptions) -> Result<Self> {
-        let dest = path.as_ref();
-        if dest.is_dir() {
-            return Err(Error::io(
-                "cannot create",
-                dest,
-                io::Error::other("is a directory"),
-            ));
-        }
-        let tmp = create_temp(dest)?;
         Ok(Self {
             ptr: ptr::null_mut(),
             meta_count: 0,
             started: false,
             typed: Some(Typed::new(opts)),
             target: Some(Target {
-                tmp,
-                dest: dest.to_path_buf(),
+                dest: path.as_ref().to_path_buf(),
             }),
         })
     }
@@ -178,11 +123,12 @@ impl Writer {
         })
     }
 
-    /// `check` for calls that write: an I/O error names the target file and the OS error.
-    fn check_io(&self, rc: c_int, what: &str) -> Result<()> {
+    /// `check` for calls that write: an I/O error carries the core's text (it names the file and the
+    /// system's reason).
+    fn check_io(&self, rc: c_int) -> Result<()> {
         if rc == ffi::AURA_ERR_IO {
             if let Some(t) = &self.target {
-                return Err(Error::io(what, &t.dest, io::Error::last_os_error()));
+                return Err(last(rc).with_path(&t.dest));
             }
         }
         check(rc)
@@ -557,11 +503,11 @@ impl Writer {
                 cin.as_ptr(),
             )
         };
-        self.check_io(rc, "cannot write")
+        self.check_io(rc)
     }
 
-    /// Write the dictionaries, the block directory and the trailer, then flush the temporary file to disk
-    /// and rename it onto the target path. An in-memory writer ([`Writer::create_memory`]) must be
+    /// Write the dictionaries, the block directory and the trailer; the core then syncs the temporary
+    /// file to the disk and renames it onto the target path. An in-memory writer ([`Writer::create_memory`]) must be
     /// finished with [`Writer::finish_into_vec`]; calling `finish` on one is an error and the bytes are
     /// dropped.
     pub fn finish(mut self) -> Result<()> {
@@ -575,14 +521,6 @@ impl Writer {
         self.check_core(rc, "cannot write")?;
         unsafe { ffi::aura_writer_close(self.ptr) };
         self.ptr = ptr::null_mut();
-        if let Some(t) = &self.target {
-            std::fs::File::open(&t.tmp)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| Error::io("cannot write", &t.dest, e))?;
-            std::fs::rename(&t.tmp, &t.dest)
-                .map_err(|e| Error::io("cannot replace", &t.dest, e))?;
-            self.target = None;
-        }
         Ok(())
     }
 
@@ -607,12 +545,10 @@ impl Writer {
 }
 
 impl Drop for Writer {
+    /// An unfinished file writer: the core removes its temporary file and leaves the target alone.
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { ffi::aura_writer_close(self.ptr) };
-        }
-        if let Some(t) = &self.target {
-            let _ = std::fs::remove_file(&t.tmp);
         }
     }
 }
@@ -726,8 +662,6 @@ impl Typed {
         Self {
             opts: opts.clone(),
             meta: Vec::new(),
-            names: Vec::new(),
-            types: Vec::new(),
         }
     }
 }
@@ -766,22 +700,6 @@ fn logical_of(name: &str, c: &Column) -> Result<ffi::AuraLogical> {
         }
     }
     Ok(t)
-}
-
-fn same_type(a: &ffi::AuraLogical, b: &ffi::AuraLogical) -> bool {
-    (
-        a.type_,
-        a.dec_width,
-        a.dec_precision,
-        a.dec_scale,
-        a.fixed_width,
-    ) == (
-        b.type_,
-        b.dec_width,
-        b.dec_precision,
-        b.dec_scale,
-        b.fixed_width,
-    )
 }
 
 /// Buffers that must live until the core has taken a batch.
@@ -862,7 +780,7 @@ impl Writer {
             return Ok(());
         }
         if self.typed.is_none() {
-            return self.check_io(rc, what);
+            return self.check_io(rc);
         }
         let msg = last_error();
         let mut e = if msg.is_empty() {
@@ -871,7 +789,12 @@ impl Writer {
             Error::new(ErrorKind::from_code(rc), msg)
         };
         if let Some(t) = &self.target {
-            e = e.at(what, &t.dest);
+            /* the core's I/O texts name the file already */
+            e = if rc == ffi::AURA_ERR_IO {
+                e.with_path(&t.dest)
+            } else {
+                e.at(what, &t.dest)
+            };
         }
         Err(e)
     }
@@ -886,25 +809,15 @@ impl Writer {
         Ok(())
     }
 
+    /// The core writer of a typed writer, at its first batch (its float scales are stated relations); the
+    /// columns themselves come with every batch ([`Writer::write_typed`]).
     fn open_typed(&mut self, batch: &Batch) -> Result<()> {
         let t = self.typed.as_mut().expect("typed writer");
-        let mut names = Vec::new();
         let mut cnames = Vec::new();
-        let mut specs = Vec::new();
         for bc in batch.columns() {
-            let lg = logical_of(bc.name(), bc.data())?;
-            let cn = CString::new(bc.name()).map_err(|_| {
+            cnames.push(CString::new(bc.name()).map_err(|_| {
                 Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
-            })?;
-            names.push(bc.name().to_string());
-            t.types.push(lg);
-            cnames.push(cn);
-        }
-        for (cn, lg) in cnames.iter().zip(&t.types) {
-            specs.push(ffi::AuraColumnSpec {
-                name: cn.as_ptr(),
-                type_: *lg,
-            });
+            })?);
         }
         let ts_name;
         let mut rels = Vec::new();
@@ -955,7 +868,7 @@ impl Writer {
             nrelations: rels.len() as u32,
         };
         let cpath = match &self.target {
-            Some(tg) => Some(path_cstring(&tg.tmp)?),
+            Some(tg) => Some(path_cstring(&tg.dest)?),
             None => None,
         };
         let mut p = ptr::null_mut();
@@ -963,63 +876,58 @@ impl Writer {
             ffi::aura_writer_open(
                 &mut p,
                 cpath.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
-                specs.as_ptr(),
-                specs.len() as u32,
+                ptr::null(),
+                0,
                 &opt,
             )
         };
         if rc != ffi::AURA_OK {
-            t.types.clear();
             return self.check_core(rc, "cannot create");
         }
-        t.names = names;
         self.ptr = p;
         Ok(())
     }
 
+    /// One batch to the core as it is: its columns by name and type (the core matches them to the file's)
     fn write_typed(&mut self, batch: &Batch) -> Result<()> {
         if !batch.groups().is_empty() {
             return Err(Error::custom(
                 "Writer::open takes flat batches; write an order book with Writer::create and Schema::book",
             ));
         }
+        let mut cnames = Vec::new();
+        let mut specs = Vec::new();
+        for bc in batch.columns() {
+            cnames.push(CString::new(bc.name()).map_err(|_| {
+                Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
+            })?);
+            specs.push(logical_of(bc.name(), bc.data())?);
+        }
         if self.ptr.is_null() {
             self.open_typed(batch)?;
         }
-        let t = self.typed.as_ref().expect("typed writer");
-        let mut by: Vec<Option<&BatchColumn>> = vec![None; t.names.len()];
-        for bc in batch.columns() {
-            let Some(i) = t.names.iter().position(|n| n == bc.name()) else {
-                return Err(Error::custom(format!(
-                    "batch column '{}' is not a column of the file (its columns: {})",
-                    bc.name(),
-                    t.names.join(", ")
-                )));
-            };
-            let lg = logical_of(bc.name(), bc.data())?;
-            if !same_type(&lg, &t.types[i]) {
-                return Err(Error::custom(format!(
-                    "column '{}': this batch has {}, the file's column has another type; every batch must \
-                     use the same column types",
-                    bc.name(),
-                    bc.data().variant_name()
-                )));
-            }
-            by[i] = Some(bc);
-        }
-        if let Some(i) = by.iter().position(Option::is_none) {
-            return Err(Error::custom(format!(
-                "batch is missing column '{}'",
-                t.names[i]
-            )));
-        }
-        let mut keep = Keep::default();
-        let arrays: Vec<ffi::AuraArrayIn> = by
+        let specs: Vec<ffi::AuraColumnSpec> = cnames
             .iter()
-            .map(|bc| array_in(bc.expect("checked above"), &mut keep))
+            .zip(specs)
+            .map(|(cn, lg)| ffi::AuraColumnSpec {
+                name: cn.as_ptr(),
+                type_: lg,
+            })
+            .collect();
+        let mut keep = Keep::default();
+        let arrays: Vec<ffi::AuraArrayIn> = batch
+            .columns()
+            .iter()
+            .map(|bc| array_in(bc, &mut keep))
             .collect();
         let rc = unsafe {
-            ffi::aura_writer_write(self.ptr, arrays.as_ptr(), batch.parent_rows() as i64)
+            ffi::aura_writer_write_named(
+                self.ptr,
+                specs.as_ptr(),
+                arrays.as_ptr(),
+                specs.len() as u32,
+                batch.parent_rows() as i64,
+            )
         };
         if batch.parent_rows() > 0 {
             self.started = true;

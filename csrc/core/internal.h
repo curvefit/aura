@@ -439,5 +439,13 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
 typedef struct TypedIn TypedIn;
 static int  typed_finish(AuraWriter *w);
 static void typed_free(TypedIn *t);
+/* The text of the last failure on this thread (aura_last_error, typed_writer.c): sets it, returns rc */
+static int  terr(int rc, const char *fmt, ...);
+
+/* The row filter of a read (row_filter.c, after read_surface.c, which runs it) */
+typedef struct RowFilter RowFilter;
+static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
+static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int64_t *n, int64_t *kept);
+static void filter_free(RowFilter *F);
 
 #endif /* AURA_CORE_INTERNAL_H */

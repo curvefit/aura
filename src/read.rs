@@ -328,6 +328,7 @@ impl File {
             as_float: false,
             threads: 0,
             verify_crc: true,
+            filters: Vec::new(),
         }
     }
 }
@@ -520,6 +521,148 @@ impl TimeBound {
     }
 }
 
+/// A value of a row filter ([`ReadBuilder::filter`], [`Scanner::filter`](crate::Scanner::filter)) in Rust's
+/// types. The core converts it to the column's type: numbers to integer, float (cast to the column's width) and
+/// decimal columns (exactly, at the column's scale), text to string columns, bytes to binary, fixed binary and
+/// UUID columns, a bool to bool columns, a moment, a day or ISO 8601 text to timestamp and date columns (the
+/// value the moment is exactly), an integer to a time column as its own value. [`FilterValue::Null`] matches
+/// nulls; a value of a kind the column cannot take is an error.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterValue {
+    /// Matches the rows whose value is null.
+    Null,
+    /// A bool.
+    Bool(bool),
+    /// A signed integer.
+    Int(i64),
+    /// An unsigned integer.
+    UInt(u64),
+    /// A float (NaN matches NaN rows).
+    Float(f64),
+    /// Text.
+    Text(String),
+    /// Bytes.
+    Bytes(Vec<u8>),
+    /// An exact number as decimal text (`"12.50"`).
+    Decimal(String),
+    /// Seconds and nanoseconds since the Unix epoch (for time and duration columns: a duration).
+    Moment {
+        /// Whole seconds.
+        secs: i64,
+        /// Nanoseconds, `0..1_000_000_000`.
+        nanos: u32,
+    },
+    /// Days since the Unix epoch.
+    Date(i64),
+}
+
+impl From<i64> for FilterValue {
+    fn from(x: i64) -> Self {
+        FilterValue::Int(x)
+    }
+}
+impl From<u64> for FilterValue {
+    fn from(x: u64) -> Self {
+        FilterValue::UInt(x)
+    }
+}
+impl From<f64> for FilterValue {
+    fn from(x: f64) -> Self {
+        FilterValue::Float(x)
+    }
+}
+impl From<bool> for FilterValue {
+    fn from(x: bool) -> Self {
+        FilterValue::Bool(x)
+    }
+}
+impl From<&str> for FilterValue {
+    fn from(x: &str) -> Self {
+        FilterValue::Text(x.to_string())
+    }
+}
+impl From<String> for FilterValue {
+    fn from(x: String) -> Self {
+        FilterValue::Text(x)
+    }
+}
+impl From<Vec<u8>> for FilterValue {
+    fn from(x: Vec<u8>) -> Self {
+        FilterValue::Bytes(x)
+    }
+}
+
+/// The filters of a read or scan as the core's predicates; `keep` holds what the pointers point into
+pub(crate) struct Predicates {
+    _names: Vec<std::ffi::CString>,
+    _values: Vec<Vec<ffi::AuraValue>>,
+    pub(crate) preds: Vec<ffi::AuraPredicate>,
+}
+
+pub(crate) fn predicates(filters: &[(String, Vec<FilterValue>)]) -> Result<Predicates> {
+    let mut names = Vec::new();
+    let mut values = Vec::new();
+    for (name, vals) in filters {
+        names.push(
+            std::ffi::CString::new(name.as_str())
+                .map_err(|_| Error::custom("a column name contains a NUL byte"))?,
+        );
+        values.push(
+            vals.iter()
+                .map(|v| {
+                    let mut a = ffi::AuraValue {
+                        kind: ffi::AURA_V_NULL,
+                        nanos: 0,
+                        i: 0,
+                        u: 0,
+                        f: 0.0,
+                        text: ptr::null(),
+                        len: 0,
+                    };
+                    let bytes = |a: &mut ffi::AuraValue, kind: u8, b: &[u8]| {
+                        a.kind = kind;
+                        a.text = b.as_ptr() as *const std::os::raw::c_char;
+                        a.len = b.len() as i64;
+                    };
+                    match v {
+                        FilterValue::Null => {}
+                        FilterValue::Bool(x) => (a.kind, a.i) = (ffi::AURA_V_BOOL, *x as i64),
+                        FilterValue::Int(x) => (a.kind, a.i) = (ffi::AURA_V_INT, *x),
+                        FilterValue::UInt(x) => (a.kind, a.u) = (ffi::AURA_V_UINT, *x),
+                        FilterValue::Float(x) => (a.kind, a.f) = (ffi::AURA_V_FLOAT, *x),
+                        FilterValue::Text(t) => bytes(&mut a, ffi::AURA_V_TEXT, t.as_bytes()),
+                        FilterValue::Bytes(b) => bytes(&mut a, ffi::AURA_V_BYTES, b),
+                        FilterValue::Decimal(t) => bytes(&mut a, ffi::AURA_V_DECIMAL, t.as_bytes()),
+                        FilterValue::Moment { secs, nanos } => {
+                            (a.kind, a.i, a.nanos) = (ffi::AURA_V_TIME, *secs, *nanos)
+                        }
+                        FilterValue::Date(d) => (a.kind, a.i) = (ffi::AURA_V_DATE, *d),
+                    }
+                    a
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let preds = names
+        .iter()
+        .zip(&values)
+        .map(|(n, v)| ffi::AuraPredicate {
+            column: n.as_ptr(),
+            values: v.as_ptr(),
+            nvalues: v.len() as u32,
+            kind: ffi::AURA_PRED_VALUE,
+            flags: 0,
+            group: 0,
+            level: 0,
+        })
+        .collect();
+    Ok(Predicates {
+        _names: names,
+        _values: values,
+        preds,
+    })
+}
+
 /// A read of a file, configured with chained calls and run with [`ReadBuilder::finish`] (columns) or
 /// [`ReadBuilder::depth`] (order-book view). Returned by [`read`] and [`File::query`].
 pub struct ReadBuilder<'a> {
@@ -531,6 +674,7 @@ pub struct ReadBuilder<'a> {
     as_float: bool,
     threads: usize,
     verify_crc: bool,
+    filters: Vec<(String, Vec<FilterValue>)>,
 }
 
 /// Start a read of the file at `path`; the file is opened when the read runs.
@@ -544,6 +688,7 @@ pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
         as_float: false,
         threads: 0,
         verify_crc: true,
+        filters: Vec::new(),
     }
 }
 
@@ -778,6 +923,21 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
+    /// Keep only the rows whose value of `column` equals one of `values` (see [`FilterValue`]); several
+    /// filters must all hold. Blocks without a matching row are not decoded for the other columns. A book is
+    /// filtered on its message columns.
+    pub fn filter<V: Into<FilterValue>>(
+        mut self,
+        column: &str,
+        values: impl IntoIterator<Item = V>,
+    ) -> Self {
+        self.filters.push((
+            column.to_string(),
+            values.into_iter().map(Into::into).collect(),
+        ));
+        self
+    }
+
     fn bound(b: &Bound<TimeBound>, start: bool) -> Result<Option<TimeBound>> {
         Ok(match b {
             Bound::Included(x) => Some(x.clone()),
@@ -806,6 +966,7 @@ impl<'a> ReadBuilder<'a> {
         let hi = Self::bound(&self.hi, false)?
             .map(|b| b.value(&mut keep))
             .transpose()?;
+        let preds = predicates(&self.filters)?;
         let opt = ffi::AuraReadOptions {
             columns: if self.cols.is_some() {
                 ptrs.as_ptr()
@@ -815,8 +976,8 @@ impl<'a> ReadBuilder<'a> {
             ncolumns: ptrs.len() as u32,
             start: lo.as_ref().map_or(ptr::null(), |v| v as *const _),
             end: hi.as_ref().map_or(ptr::null(), |v| v as *const _),
-            keep: ptr::null(),
-            nkeep: 0,
+            where_: preds.preds.as_ptr(),
+            nwhere: preds.preds.len() as u32,
             view,
             depth,
             out_flags: flags,
