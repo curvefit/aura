@@ -694,7 +694,8 @@ static int pt_first_line(PT *t, AuraSchema *s, char *ts_name, int *has_ts) {
                 int g = s->num_groups, neg = 0;
                 if (!pt_colname(t, s->group_names[g]) || !pt_eat(t, ':')) return pt_fail(t, "groups=<name>:<direction>,...");
                 if (pt_peek(t) == '-') { neg = 1; t->p++; }
-                if (!pt_get(t, w, sizeof w, NULL, NULL) || !pt_uint(t, (const char *)w, 1, &v, "group direction")) return 0;
+                /* -1 descending, 1 ascending; any int8 is a direction a file may hold (7.3) */
+                if (!pt_get(t, w, sizeof w, NULL, NULL) || !pt_uint(t, (const char *)w, neg ? 128 : 127, &v, "group direction")) return 0;
                 s->group_dirs[g] = (int8_t)(neg ? -(int)v : (int)v);
                 s->num_groups++;
             } while (pt_eat(t, ','));

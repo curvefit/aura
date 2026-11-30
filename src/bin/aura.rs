@@ -313,7 +313,27 @@ fn read_table(path: &Path) -> Result<aura::Batch, CliError> {
                 path.display()
             )));
         }
-        return Ok(file.query().finish()?);
+        // floats as raw doubles: how they are stored is decided again by this write (or by its plan)
+        let batch = file.query().floats(true).finish()?;
+        let mut cols = Vec::new();
+        let mut nulls = Vec::new();
+        for c in batch.columns() {
+            if let Some(n) = c.nulls() {
+                nulls.push((c.name().to_string(), n.to_vec()));
+            }
+            cols.push((
+                c.name().to_string(),
+                match c.data() {
+                    aura::Column::Float64 { values, .. } => aura::Column::raw_f64(values.clone()),
+                    other => other.clone(),
+                },
+            ));
+        }
+        let mut b = aura::Batch::new(cols)?;
+        for (name, n) in nulls {
+            b = b.with_nulls(&name, n)?;
+        }
+        return Ok(b);
     }
     read_csv(path)
 }
@@ -534,6 +554,12 @@ fn info(path: &Path) -> CliResult {
         o.push('\n');
     };
     line(format!("File:         {}", path.display()));
+    let (_, notes_ok) = file.notes();
+    if !notes_ok {
+        line("Notes:        damaged (the checksum line of the notes area does not match; the data is not affected; 'aura notes edit' writes it again)".to_string());
+    } else if let Some(d) = file.description() {
+        line(format!("Description:  {d}"));
+    }
     let per_row = if pr > 0 {
         format!(", {:.3} bytes/row", size as f64 / pr as f64)
     } else {

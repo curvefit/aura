@@ -15,6 +15,13 @@
    opened with and without CRC verification: without it a mutation reaches the decoders, which is what an
    attacker who recomputes the checksums gets.
 
+   The notes area and the plan are read on every opened file (aura_file_notes, aura_file_note, aura_file_plan,
+   aura_plan_text, aura_plan_parse: the text of a plan parses back to the same plan; a damaged notes area never
+   stops an open). The plan text parser also gets text nobody vouches for (`aura write --plan` takes a file from
+   the user): the text of the opened file's plan with bytes and words changed, and the plan text stored in the file.
+   Every plan the parser accepts for the fuzzer's own small table is used to write that table, and the file must
+   read back value for value: a wrong plan may cost size, never data.
+
    Not a memory test of the allocator: a file may honestly hold very many rows in few bytes, so inputs that claim
    more than MAX_ROWS rows or MAX_CELLS values are opened and inspected but not decoded. */
 #define _GNU_SOURCE
@@ -51,7 +58,7 @@ static volatile size_t cur_len;
 static char crash_dir[512];
 static volatile uint64_t exec_no;
 static int seed_number;
-static uint64_t cnt_open, cnt_decoded, cnt_too_big;
+static uint64_t cnt_open, cnt_decoded, cnt_too_big, cnt_plans, cnt_plan_writes;
 
 /* xorshift128+: one stream for the mutations, one for the read options of the current execution */
 typedef struct { uint64_t s[2]; } Rng;
@@ -420,6 +427,280 @@ static void read_stored(const AuraFile *f, const AuraSchema *s, int64_t np, int6
     }
 }
 
+/* ---- The notes area, the plan and the plan text parser ---------------------------------------------------- */
+/* The fuzzer's own table for writes with a plan: a clock, two decimal prices, integers with nulls, a flag, words,
+   integers as text. Every plan the parser accepts for these columns must store it exactly. */
+#define PT_ROWS 257
+static int64_t pt_ts[PT_ROWS], pt_n[PT_ROWS];
+static double pt_a[PT_ROWS], pt_b[PT_ROWS];
+static uint8_t pt_flag[PT_ROWS], pt_n_null[PT_ROWS], pt_w_null[PT_ROWS];
+static int32_t pt_w_off[PT_ROWS + 1], pt_d_off[PT_ROWS + 1];
+static char pt_w_bytes[PT_ROWS * 8], pt_d_bytes[PT_ROWS * 12];
+static char *pt_base; /* the plan text the writer chooses for the table */
+static const char *const pt_names[7] = {"ts", "a", "b", "n", "flag", "w", "d"};
+
+static void pt_arrays(AuraColumnSpec *spec, AuraArrayIn *arr, int64_t row0) {
+    static const uint8_t types[7] = {AURA_T_INT64, AURA_T_FLOAT64, AURA_T_FLOAT64, AURA_T_INT64, AURA_T_BOOL, AURA_T_STRING,
+                                     AURA_T_STRING};
+    memset(spec, 0, 7 * sizeof *spec);
+    memset(arr, 0, 7 * sizeof *arr);
+    for (int c = 0; c < 7; c++) {
+        spec[c].name = pt_names[c];
+        spec[c].type.type = types[c];
+        arr[c].offset = row0;
+        arr[c].flags = c == 4 ? AURA_IN_BOOL_BYTES : (c == 3 || c == 5) ? AURA_IN_NULL_BYTES : 0;
+    }
+    arr[0].values = pt_ts; arr[1].values = pt_a; arr[2].values = pt_b; arr[3].values = pt_n; arr[4].values = pt_flag;
+    arr[3].validity = pt_n_null;
+    arr[5].values = pt_w_bytes; arr[5].offsets = pt_w_off; arr[5].validity = pt_w_null;
+    arr[6].values = pt_d_bytes; arr[6].offsets = pt_d_off;
+}
+
+static void pt_init(void) {
+    static const char *const words[5] = {"", "bid", "ask", "a longer one", "7"};
+    uint64_t x = 88172645463325252ULL;
+    int64_t t = 1700000000000LL, px = 250000;
+    for (int r = 0; r < PT_ROWS; r++) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        t += (int64_t)(x % 50);
+        px += (int64_t)((x >> 8) % 5) - 2;
+        pt_ts[r] = t;
+        pt_a[r] = (double)px / 100.0;
+        pt_b[r] = (double)(px + 1 + (int64_t)((x >> 16) % 3)) / 100.0;
+        if (r % 61 == 60) pt_b[r] = 0.1 + 0.2;          /* off every short decimal scale */
+        if (r == 100) pt_a[r] = -0.0;
+        pt_n[r] = (int64_t)((x >> 24) % 1000) - 500;
+        pt_n_null[r] = (uint8_t)((x >> 40) % 13 == 0);
+        pt_flag[r] = (uint8_t)((x >> 44) & 1);
+        pt_w_null[r] = (uint8_t)((x >> 45) % 17 == 0);
+        const char *w = words[(x >> 50) % 5];
+        memcpy(pt_w_bytes + pt_w_off[r], w, strlen(w));
+        pt_w_off[r + 1] = pt_w_off[r] + (int32_t)strlen(w);
+        char d[16];
+        int dl = r % 37 == 36 ? snprintf(d, sizeof d, "n/a") : snprintf(d, sizeof d, "%lld", (long long)((x >> 20) % 100000) - 300);
+        memcpy(pt_d_bytes + pt_d_off[r], d, (size_t)dl);
+        pt_d_off[r + 1] = pt_d_off[r] + dl;
+    }
+    AuraColumnSpec spec[7];
+    AuraArrayIn arr[7];
+    AuraWriter *w = NULL;
+    uint8_t *plan = NULL;
+    int64_t plen = 0;
+    pt_arrays(spec, arr, 0);
+    if (aura_writer_open(&w, NULL, NULL, 0, NULL) != 0 || aura_writer_write_named(w, spec, arr, 7, PT_ROWS) != 0 ||
+        aura_writer_finish(w) != 0 || aura_writer_plan(w, &plan, &plen) != 0 || aura_plan_text(plan, plen, &pt_base) != 0) {
+        fprintf(stderr, "[fuzz] cannot write the plan table: %s\n", aura_last_error());
+        exit(2);
+    }
+    aura_free(plan);
+    aura_writer_close(w);
+}
+
+/* Write the table with `plan` (in one batch or two) and read it back: refused cleanly, or every value as written */
+static void plan_write(const uint8_t *plan, int64_t plen) {
+    AuraColumnSpec spec[7];
+    AuraArrayIn arr[7];
+    AuraWriter *w = NULL;
+    AuraWriteOptions o;
+    memset(&o, 0, sizeof o);
+    o.plan = plan;
+    o.plan_len = plen;
+    o.profile = AURA_PROFILE_DEFAULT;
+    snprintf(where, sizeof where, "writing the plan table with a parsed plan");
+    if (aura_writer_open(&w, NULL, NULL, 0, &o) != 0) { if (w) fail("a failed writer open left a writer"); return; }
+    const int64_t cut = orn(2) ? PT_ROWS : (int64_t)orn(PT_ROWS + 1);
+    int rc = 0;
+    pt_arrays(spec, arr, 0);
+    if (cut > 0 || cut == PT_ROWS) rc = aura_writer_write_named(w, spec, arr, 7, cut);
+    if (rc == 0 && cut < PT_ROWS) {
+        pt_arrays(spec, arr, cut);
+        rc = aura_writer_write_named(w, spec, arr, 7, PT_ROWS - cut);
+    }
+    if (rc == 0) rc = aura_writer_finish(w);
+    if (rc != 0) { (void)strlen(aura_last_error()); aura_writer_close(w); return; } /* a plan that does not fit */
+    cnt_plan_writes++;
+    int64_t flen = 0;
+    const uint8_t *fb = aura_writer_buf_data(w, &flen);
+    uint8_t *copy = (uint8_t *)malloc((size_t)flen);
+    if (!copy) { aura_writer_close(w); return; }
+    memcpy(copy, fb, (size_t)flen);
+    aura_writer_close(w);
+    AuraFile *f = NULL;
+    AuraResult *r = NULL;
+    AuraReadOptions ro;
+    memset(&ro, 0, sizeof ro);
+    ro.out_flags = AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES;
+    ro.nthreads = 1;
+    ro.verify_crc = 1;
+    if (aura_file_open_mem(&f, copy, flen, 1) != 0) fail("a file written with a plan does not open");
+    if (aura_read(f, &ro, &r) != 0 || !r) fail("a file written with a plan does not read");
+    if (aura_result_rows(r) != PT_ROWS || aura_result_ncolumns(r) != 7) fail("a file written with a plan lost rows or columns");
+    for (uint32_t c = 0; c < 7; c++) {
+        const AuraArrayOut *oc = aura_result_column(r, c);
+        snprintf(where, sizeof where, "column '%s' of the plan table written with a parsed plan", pt_names[c]);
+        if (!oc || strcmp(oc->name, pt_names[c]) || oc->length != PT_ROWS) fail("a column is missing or out of place");
+        const uint8_t *in_null = c == 3 ? pt_n_null : c == 5 ? pt_w_null : NULL;
+        for (int64_t k = 0; k < PT_ROWS; k++) {
+            const int isn = oc->validity ? oc->validity[k] != 0 : 0;
+            if (isn != (in_null ? in_null[k] != 0 : 0)) fail("a null moved");
+            if (isn) continue;
+            int same = 1;
+            if (c == 0 || c == 3) same = oc->values_type == AURA_T_INT64 && ((const int64_t *)oc->values)[k] == (c == 0 ? pt_ts : pt_n)[k];
+            else if (c == 1 || c == 2) same = oc->values_type == AURA_T_FLOAT64 && !memcmp((const double *)oc->values + k, (c == 1 ? pt_a : pt_b) + k, 8);
+            else if (c == 4) same = (((const uint8_t *)oc->values)[k] != 0) == (pt_flag[k] != 0);
+            else {
+                const int32_t *io = c == 5 ? pt_w_off : pt_d_off;
+                const char *ib = c == 5 ? pt_w_bytes : pt_d_bytes;
+                const int64_t a = offset_at(oc->offsets, oc->offsets_width, k), z = offset_at(oc->offsets, oc->offsets_width, k + 1);
+                same = oc->offsets && z - a == io[k + 1] - io[k] && !memcmp((const char *)oc->values + a, ib + io[k], (size_t)(z - a));
+            }
+            if (!same) fail("a value changed: a plan cost data");
+        }
+    }
+    where[0] = 0;
+    aura_result_free(r);
+    aura_file_close(f);
+    free(copy);
+}
+
+/* Change a plan text the way a person or an attacker would: bytes, and whole words of the plan's own vocabulary */
+static size_t plan_mutate(char *t, size_t len, size_t cap) {
+    static const char *const vocab[] = {
+        "pred=raw", "pred=step", "pred=grid", "pred=flip", "pred=diff(a)", "pred=diff(ts)", "pred=diff_prev(b)",
+        "pred=signed_step(flag)", "pred=clamp_hi(a,b)", "pred=clamp_lo(n,ts)", "pred=product(a,n)", "pred=key_step(flag)",
+        "pred=key_state(w)", "pred=delta_diff(ts)", "pred=float_expr(a)", "pred=float_expr(a,b)", "pred=follow",
+        "pred=follow(a)", "pred=ladder", "pred=state(a)", "form=changes", "form=gaps", "form=flags", "form=3", "form=11",
+        "kind=int64", "kind=float64", "kind=bool", "kind=str", "kind=bytes16", "scale=0", "scale=2", "scale=18", "scale=raw",
+        "flags=nullable", "flags=exceptions", "flags=nullable,exceptions", "flags=omit_when_zero", "flags=unsigned",
+        "flags=omit_when_zero,shift_m1", "flags=f32", "flags=snap_clear", "cond=flag", "cond=n", "ctx=zero2", "ctx=dt6",
+        "ctx=dt_flip4", "ctx=sign3(a)", "ctx=sign3(n)", "ctx=depth8", "ctx=price_path5", "text=int", "text=uuid(lower)",
+        "text=template(\"00:00\",0,1,3,4)", "axis=1", "role=price", "role=time,found", "hold=large", "hold=dict(int8)",
+        "time=ts", "time=n", "time=a", "time=w", "time=-", "block_rows=16", "block_rows=17", "block_rows=100",
+        "block_rows=16777216", "profile=fast", "profile=small", "book=price", "groups=bids:-1,asks:1", "pos=0", "pos=6",
+        "int64", "float64", "string", "bool", "timestamp(ns)", "decimal(18,2,8)", "derived x: string role=side pos=7 values=\"b\",\"a\"",
+    };
+    const int nm = 1 + (int)orn(4);
+    for (int m = 0; m < nm && len > 0; m++) {
+        switch (orn(8)) {
+        case 0: t[orn(len)] ^= (char)(1u << orn(8)); break;
+        case 1: t[orn(len)] = (char)rng_next(&opt_rng); break;
+        case 2: { /* cut */
+            const size_t p = orn(len), n = 1 + orn(12);
+            if (p + n < len) { memmove(t + p, t + p + n, len - p - n); len -= n; }
+            break;
+        }
+        case 3: { /* swap two lines */
+            char *l1 = memchr(t, '\n', len);
+            if (!l1) break;
+            const size_t p = (size_t)(l1 - t) + 1 + orn(len - (size_t)(l1 - t));
+            char *a = p < len ? memchr(t + p, '\n', len - p) : NULL, *b = a && a + 1 < t + len ? memchr(a + 1, '\n', len - (size_t)(a + 1 - t)) : NULL;
+            char *c = b && b + 1 < t + len ? memchr(b + 1, '\n', len - (size_t)(b + 1 - t)) : NULL;
+            if (!c) break;
+            const size_t n1 = (size_t)(b - a), n2 = (size_t)(c - b);
+            char tmp[512];
+            if (n1 > sizeof tmp) break;
+            memcpy(tmp, a + 1, n1);
+            memmove(a + 1, b + 1, n2);
+            memcpy(a + 1 + n2, tmp, n1);
+            break;
+        }
+        default: { /* a word of the vocabulary: over the word at a random place, or put in before it */
+            const char *v = vocab[orn(sizeof vocab / sizeof *vocab)];
+            const size_t vl = strlen(v);
+            size_t p = orn(len), e;
+            while (p > 0 && t[p - 1] != ' ' && t[p - 1] != '\n') p--;
+            e = p;
+            if (orn(4)) while (e < len && t[e] != ' ' && t[e] != '\n') e++;
+            if (len - (e - p) + vl + 1 >= cap) break;
+            memmove(t + p + vl + (e == p), t + e, len - e);
+            memcpy(t + p, v, vl);
+            if (e == p) t[p + vl] = ' ';
+            len = len - (e - p) + vl + (e == p);
+            break;
+        }
+        }
+    }
+    t[len] = 0;
+    return len;
+}
+
+/* Parse a text nobody vouches for; a plan it gives prints and parses back to itself */
+static void plan_parse_check(const char *text, int write_it) {
+    uint8_t *plan = NULL, *again = NULL;
+    int64_t plen = 0, alen = 0;
+    char *back = NULL;
+    cnt_plans++;
+    snprintf(where, sizeof where, "aura_plan_parse of a changed plan text");
+    if (aura_plan_parse(text, &plan, &plen) != 0) {
+        (void)strlen(aura_last_error());
+        if (plan) fail("a failed parse left a plan");
+        return;
+    }
+    touch(plan, plen, "plan bytes");
+    if (aura_plan_text(plan, plen, &back) != 0 || !back) fail("a parsed plan has no text");
+    if (aura_plan_parse(back, &again, &alen) != 0) fail("the text of a parsed plan does not parse");
+    if (alen != plen || memcmp(plan, again, (size_t)plen)) fail("a plan changed in a round trip through its text");
+    if (write_it) plan_write(plan, plen);
+    aura_free(plan);
+    aura_free(again);
+    aura_free(back);
+    where[0] = 0;
+}
+
+static void plan_surface(const AuraFile *f, size_t size) {
+    /* the notes area: always 512 bytes inside the file, damaged or not; a note's value lies inside it */
+    const char *notes = NULL, *val = NULL;
+    uint32_t nlen = 0, vlen = 0;
+    static const char *const keys[] = {"file", "about", "read", "description", "rows", "columns", "time", "plan", "crc32", "", "nothing"};
+    snprintf(where, sizeof where, "the notes area");
+    const int nrc = aura_file_notes(f, &notes, &nlen);
+    if ((nrc != 0 && nrc != AURA_ERR_CRC) || !notes || nlen != AURA_NOTES_BYTES || size < AURA_NOTES_OFFSET + AURA_NOTES_BYTES)
+        fail("aura_file_notes did not give the 512 bytes");
+    touch(notes, nlen, "notes");
+    for (size_t k = 0; k < sizeof keys / sizeof *keys; k++)
+        if (aura_file_note(f, keys[k], &val, &vlen) == 0) {
+            if (val < notes || val + vlen > notes + nlen) fail("a note's value lies outside the notes area");
+            touch(val, vlen, "note value");
+        }
+    /* the plan text stored after the notes area: bytes of the file, never parsed by a reader; the parser gets them */
+    const char *stored = NULL;
+    int64_t slen = 0;
+    snprintf(where, sizeof where, "the stored plan text");
+    if (aura_file_plan_text(f, &stored, &slen) != 0 || slen < 0 || (uint64_t)slen > size) fail("the stored plan text is outside the file");
+    touch(stored, slen, "stored plan text");
+    static char text[1 << 16];
+    if (slen > 0 && (size_t)slen < sizeof text && orn(4) == 0) {
+        memcpy(text, stored, (size_t)slen);
+        text[slen] = 0;
+        plan_parse_check(text, 1);
+    }
+    /* the file's plan: bytes, text, and back to the same bytes */
+    uint8_t *plan = NULL, *again = NULL;
+    int64_t plen = 0, alen = 0;
+    char *pt = NULL;
+    snprintf(where, sizeof where, "the plan of an opened file");
+    if (aura_file_plan(f, &plan, &plen) != 0) { (void)strlen(aura_last_error()); return; } /* out of memory */
+    if (aura_plan_text(plan, plen, &pt) != 0 || !pt) fail("the plan of an opened file has no text");
+    const size_t tl = strlen(pt);
+    if (aura_plan_parse(pt, &again, &alen) != 0) fail("the plan text of an opened file does not parse");
+    if (alen != plen || memcmp(plan, again, (size_t)plen)) fail("the plan of an opened file changed in a round trip through its text");
+    aura_free(again);
+    aura_free(plan);
+    /* that text, changed */
+    if (tl + 256 < sizeof text) {
+        memcpy(text, pt, tl + 1);
+        plan_mutate(text, tl, sizeof text - 1);
+        plan_parse_check(text, 0);
+    }
+    aura_free(pt);
+    /* the fuzzer's own table under a changed plan: refused, or written and read back exactly */
+    const size_t bl = strlen(pt_base);
+    memcpy(text, pt_base, bl + 1);
+    if (orn(8)) plan_mutate(text, bl, sizeof text - 1);
+    plan_parse_check(text, 1);
+    where[0] = 0;
+}
+
 static void target(const uint8_t *data, size_t size) {
     AuraFile *f = NULL;
     /* an exact-size heap copy: a read past the end of the file bytes is a sanitizer report */
@@ -434,6 +715,7 @@ static void target(const uint8_t *data, size_t size) {
         return;
     }
     cnt_open++;
+    plan_surface(f, size);
     const AuraSchema *s = aura_file_schema(f);
     const int64_t nb = aura_file_num_blocks(f), np = aura_file_parent_rows(f), nc = aura_file_child_rows(f);
     AuraFileInfo info;
@@ -645,7 +927,22 @@ static size_t mutate(uint8_t *b, size_t len, const uint8_t *other, size_t olen) 
             }
             break;
         case 9: { const size_t p = mrn(len); b[p] = (uint8_t)(b[p] + 1 + mrn(3)); break; }
-        case 10: { const size_t p = mrn(len > 160 ? 160 : len); b[p] ^= (uint8_t)(1u << mrn(8)); break; } /* the header */
+        case 10: { /* the prefix, the notes area, or the plan text and the header behind them */
+            size_t lo = 0, n = 16;
+            const uint64_t pick = mrn(8);
+            if (pick == 1) { lo = AURA_NOTES_OFFSET; n = AURA_NOTES_BYTES; }
+            else if (pick >= 2) {
+                uint32_t hl = 0;
+                if (len >= 12) memcpy(&hl, b + 8, 4);
+                lo = AURA_NOTES_OFFSET + AURA_NOTES_BYTES;
+                n = hl ? hl : 1;
+            }
+            if (lo >= len) { lo = 0; n = len; }
+            if (lo + n > len) n = len - lo;
+            const size_t p = lo + mrn(n);
+            b[p] = mrn(3) ? (uint8_t)(b[p] ^ (1u << mrn(8))) : (uint8_t)rng_next(&mut_rng);
+            break;
+        }
         case 11: { /* the trailer and the end of the block directory */
             const size_t span = len > 96 ? 96 : len, p = len - 1 - mrn(span);
             b[p] = mrn(2) ? (uint8_t)rng_next(&mut_rng) : (uint8_t)(b[p] ^ (1u << mrn(8)));
@@ -700,6 +997,7 @@ int main(int argc, char **argv) {
         seed_number = atoi(argv[2]);
         snprintf(crash_dir, sizeof crash_dir, "%s", getenv("AURA_FUZZ_CRASH_DIR") ? getenv("AURA_FUZZ_CRASH_DIR") : ".");
         install_handlers();
+        pt_init();
         for (int a = 3; a < argc; a++) {
             size_t n = 0;
             uint8_t *buf = load(argv[a], &n, MAX_FILE);
@@ -752,6 +1050,7 @@ int main(int argc, char **argv) {
     }
     if (!ns) { fprintf(stderr, "[fuzz] no seed files in %s\n", argv[1]); return 2; }
     install_handlers();
+    pt_init();
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     fprintf(stderr, "[fuzz] seed=%d isa=%s %d seed files, %.0f s\n", seed_number, aura_simd(), ns, secs);
@@ -770,9 +1069,11 @@ int main(int argc, char **argv) {
             const double el = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
             const int done = el >= secs;
             if (done || (exec_no & 4095) == 0)
-                fprintf(stderr, "[fuzz] seed=%d %s execs=%llu opened=%llu decoded=%llu too_big=%llu elapsed=%.0fs\n", seed_number,
+                fprintf(stderr, "[fuzz] seed=%d %s execs=%llu opened=%llu decoded=%llu too_big=%llu plan_texts=%llu "
+                        "plan_writes=%llu elapsed=%.0fs\n", seed_number,
                         done ? "DONE" : "at", (unsigned long long)exec_no, (unsigned long long)cnt_open,
-                        (unsigned long long)cnt_decoded, (unsigned long long)cnt_too_big, el);
+                        (unsigned long long)cnt_decoded, (unsigned long long)cnt_too_big, (unsigned long long)cnt_plans,
+                        (unsigned long long)cnt_plan_writes, el);
             if (done) return 0;
         }
     }
