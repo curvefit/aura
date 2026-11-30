@@ -550,8 +550,10 @@ static inline __attribute__((always_inline)) void rarr_rows_scalar(RArr *A, cons
 /* The rare step: row f is the first of the step at i whose size is 0 at its side's running best (em: the emptying
    mask, 2 bits per row and half; bv: the bests after each row as if no row emptied one). Rows 0 .. f are stored
    (the later ones write the spare level nt, which is reset: no loop on f), the side's best walks upward from the
-   emptied level on the book after row f, row f's outputs are written, the bests and their sizes after row f go to
-   A, and the step restarts at row f + 1. Returns f + 1. */
+   emptied level on the book after row f, and row f's outputs are written. The rows after f that each empty their
+   side's new best (a message that takes several best levels away, one after the other) are applied here too, one
+   by one. The bests and their sizes after the last row applied go to A; returns the rows applied (the step
+   restarts after them). */
 __attribute__((noinline, cold)) static int64_t rarr_rare_avx2(RArr *A, int64_t i, unsigned em, __m256i bv, uint32_t *ob,
                                                              uint32_t *oa, uint32_t *oq0, uint32_t *oq1) {
     const uint16_t *ix = (const uint16_t *)A->idx + i;
@@ -563,14 +565,22 @@ __attribute__((noinline, cold)) static int64_t rarr_rare_avx2(RArr *A, int64_t i
     bk[nt] = 0;
     _Alignas(32) uint16_t tb[16];
     _mm256_store_si256((__m256i *)tb, bv);
-    const int ask = (int)((em >> 16 >> (2 * f)) & 1);
-    const int64_t t0 = tb[f], t1 = tb[8 + f];
-    const int64_t w = rarr_above(A, 32, ask ? t1 : t0, ask ? nt : nb);
-    const int64_t n0 = ask ? (t0 == 0xFFFF ? nb : t0) : w, n1 = ask ? w : t1;
-    const uint32_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
+    int64_t n0 = tb[f] == 0xFFFF ? nb : tb[f], n1 = tb[8 + f];
+    if ((em >> 16 >> (2 * f)) & 1) n1 = rarr_above(A, 32, n1, nt);
+    else n0 = rarr_above(A, 32, n0, nb);
+    uint32_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
     if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; oq0[f] = m0; oq1[f] = m1; }
+    int k = f + 1;
+    for (; k < 8; k++) {
+        const int64_t x = ix[k];
+        if (sz[k] != 0 || (x != n0 && x != n1)) break;
+        bk[x] = 0;
+        if (x == n1) { n1 = rarr_above(A, 32, x, nt); m1 = bk[n1]; }
+        else { n0 = rarr_above(A, 32, x, nb); m0 = bk[n0 < nb ? n0 : nt]; }
+        if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; oq0[k] = m0; oq1[k] = m1; }
+    }
     A->b0 = n0; A->b1 = n1; A->q0 = m0; A->q1 = m1;
-    return f + 1;
+    return k;
 }
 
 static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_t i0, int64_t i1, uint32_t *ob,
