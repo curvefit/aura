@@ -159,7 +159,8 @@ def test_wide_snapshot_table_with_two_values(tmp_path):
     back = aura.read(path, as_float=False)
     for k, v in t.items():
         assert np.array_equal(np.asarray(back[k]), v), k
-    assert B.check_step(path, "wide") == sum(len(b["index"]) for b in rep["blocks"])
+    # None: no C check without the header of a source checkout (the tests copied elsewhere)
+    assert B.check_step(path, "wide") in (None, sum(len(b["index"]) for b in rep["blocks"]))
 
 
 def test_snapshot_only_book_with_values(tmp_path):
