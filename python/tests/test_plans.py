@@ -669,7 +669,7 @@ def test_plan_text_of_files_no_writer_makes():
         {"ts": np.repeat(np.arange(50) * 10, 4), "side": np.tile(np.array(["bid", "bid", "ask", "ask"], object), 50),
          "price": np.tile(np.array([99.5, 99.0, 100.5, 101.0]), 50), "qty": np.arange(200) % 7 + 1.0})
     text = aura.plan(book)
-    assert " groups=bids:-1,asks:1" in text
+    assert " groups=bids:-1,asks:1" in text and "role=price,found" in text  # the book decision, found roles marked
     # a group direction is any int8 (docs/SPEC.md 7.3): the header says -2, the text says -2 and parses back
     at = book.index(b"\x04bids") + 5
     assert book[at] == 0xFF
@@ -683,6 +683,17 @@ def test_plan_text_of_files_no_writer_makes():
     rc, err = _plan_text_round_trip(twice)
     assert rc == -12 and "two columns named 'aa'" in err
     assert _plan_text_round_trip(plain) == (0, "")
+
+
+def test_a_book_has_notes_and_a_description():
+    t = {"ts": np.repeat(np.arange(50) * 10, 4), "side": np.tile(np.array(["bid", "bid", "ask", "ask"], object), 50),
+         "price": np.tile(np.array([99.5, 99.0, 100.5, 101.0]), 50), "qty": np.arange(200) % 7 + 1.0}
+    b = aura.write_book(None, t, description="a book for the notes test")
+    i = aura.info(b)
+    assert i["notes_ok"] and i["description"] == "a book for the notes test" and i["order_book"]
+    assert "\nrows: 50 messages, 200 level rows (an order book)\n" in i["notes"]
+    plain = aura.write_book(None, t)
+    assert plain[:16] == b[:16] and plain[528:] == b[528:] and plain[16:528] != b[16:528]
 
 
 def test_discovery_is_the_default_and_can_be_asked_for():

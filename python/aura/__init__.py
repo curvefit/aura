@@ -516,6 +516,7 @@ def write_book(
     metadata: Mapping[str, bytes | str] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
+    description: str | None = None,
 ) -> bytes | None:
     """Store a table of level-2 order-book updates as an order book.
 
@@ -547,10 +548,13 @@ def write_book(
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
     ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
+    ``description`` is one line for the file's notes area, as in :func:`write`.
+
     Returns None, or the file bytes when ``path`` is None.
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
-    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles)
+    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles,
+               description=description)
     try:
         w.write(data)
         return w.finish()
