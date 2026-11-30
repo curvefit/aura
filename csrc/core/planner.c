@@ -364,33 +364,94 @@ static inline int64_t plan_res_len(uint8_t op, int64_t n) {
 }
 
 
-/* The columns a candidate's decode work is charged for. FOLLOW's rule form with the gap lane is charged no
-   dependency on its reference (it decodes no lane item per row where the rule holds): it is chosen when its lane
-   is smaller on the sample than the changes form, and the encoder's per-block rule (fewer exceptions than
-   changes) guards each block. The flags form decodes a lane item per row and is charged as usual.
-   DEBT(planner-constant): measured on t05, the rule form costs +0.5% instructions per row on a whole read and
-   2.1x on a read of the column alone; the charge rework (a measured decode-cost model) decides it finally. */
-static inline int plan_cand_nd(uint8_t op, uint8_t e, int nd) {
-    return (op == AURA_OP_FOLLOW && e == FOLLOW_GAPS) ? 1 : nd;
+/* ---- Decode work: one measured table and one rate ----------------------------------------------------
+   A candidate is charged the decode work it adds, in instructions per row, at one exchange rate: bits per row that
+   one instruction per row of decode work is worth (plan_rate, the planner's one knob between size and decode speed;
+   docs/SPEC.md 5.4). The work is the sum of three entries of a measured table:
+   - the predictor form's own work (plan_form_ins): a column coded with the form against the same residual lane
+     coded as STEP (the same lane, so only the predictor differs), read whole; a form without such a file (FOLLOW,
+     FLOAT_EXPR) against the column coded plain (STEP; RAW for a raw float);
+   - the context mode (plan_ctx_ins): a STEP column with and without the context (SIGNED_STEP for DT_FLIP4);
+   - every reference a read of the column alone decodes (plan_ref_one): a number column (a walk coded by its steps)
+     or a dictionary-id or boolean column (a key of 8 values, a flag), read alone.
+   Measured on x86-64 with the AVX2 pass (instructions are a property of the code, not of the machine's speed):
+   1,000,000-row files written with explicit plans, user-space instruction counter of the reading thread, median of
+   5 reads; python/tests/test_decode_cost.py measures every entry again and fails when one is off by more than 25%
+   (2 instructions near 0). The residual lane's own decode cost is not charged: it goes with its size, which the
+   lane coder prices. Entries in instructions per row. */
+static double plan_form_ins(uint8_t op, uint8_t e) {
+    switch (op) {
+    case AURA_OP_DIFF:        return -1.2; /* a reference added in place of a prefix sum */
+    case AURA_OP_DIFF_PREV:   return -1.3;
+    case AURA_OP_DELTA_DIFF:  return 1.5;
+    case AURA_OP_SIGNED_STEP: return 13.0;
+    case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: return -0.5;
+    case AURA_OP_PRODUCT:     return 13.9; /* 13.75 with an exact product, 14.0 with a wide residual */
+    case AURA_OP_FLOAT_EXPR:  return 2.1;  /* a * b with a 1% residual, against the column raw */
+    case AURA_OP_KEY_STEP:    return 16.6; /* the key's table per row */
+    case AURA_OP_KEY_STATE:   return 28.3;
+    case AURA_OP_FOLLOW:      return e == FOLLOW_GAPS ? 2.5 : e == FOLLOW_FLAGS ? 9.4 : 0.6; /* 2% exceptions */
+    default:                  return 0.0;  /* the own history (RAW, STEP, GRID, FLIP): the baseline */
+    }
+}
+static double plan_ctx_ins(uint8_t cm) {
+    switch (cm) {
+    case AURA_CTX_ZERO2:       return 2.9;
+    case AURA_CTX_SIGN3:       return 3.8;
+    case AURA_CTX_DT_FLIP4:    return 6.6;
+    case AURA_CTX_DT6:         return 12.2;
+    case AURA_CTX_PRICE_PATH5: return 20.9;
+    /* not measured (a book's level contexts): the old charge, half a bit per row at the default rate */
+    case AURA_CTX_DEPTH8:      return 25.0;
+    default:                   return 0.0;
+    }
+}
+#define PLAN_REF_INS       25.3 /* a number reference read for the column alone (a walk coded by its steps) */
+#define PLAN_REF_SMALL_INS 10.1 /* a dictionary-id or boolean reference (a key of 8 values 9.8, a flag 10.5) */
+static inline double plan_ref_kind(uint8_t kind) {
+    return (kind == AURA_KIND_STR || kind == AURA_KIND_BOOL) ? PLAN_REF_SMALL_INS : PLAN_REF_INS;
+}
+static inline double plan_ref_one(const AuraSchema *s, uint32_t d) {
+    return plan_ref_kind(d < s->num_columns ? s->columns[d].phys_kind : AURA_KIND_INT64);
+}
+/* the references a read of column i alone decodes: the dependency mask dm without i itself */
+static double plan_ref_ins(const AuraSchema *s, uint32_t i, const AuraMask *dm) {
+    double t = 0.0;
+    for (int w = 0; w < (int)(sizeof(dm->w) / sizeof(dm->w[0])); w++)
+        for (uint64_t b = dm->w[w]; b; b &= b - 1) {
+            uint32_t d = (uint32_t)(w * 64 + __builtin_ctzll(b));
+            if (d != i) t += plan_ref_one(s, d);
+        }
+    return t;
 }
 
-/* MDL decode-work cost (in bits over `m` rows) of upstream causal dependencies, per-row key hash tables,
-   and multi-context rANS state tables. Naturally bounds DAG depth into shallow trees without hard cutoffs! */
-static inline double plan_work_bits(const AuraSchema *s, uint8_t op, uint16_t a, int nd, int nctx,
-                                    int is_bool, int64_t m) {
-    double dep_w = (s->profile == AURA_PROFILE_SMALL) ? 0.125 : 0.5;
-    int upstream = nd > 1 ? (nd - 1) : 0;
-    double bits = dep_w * (double)upstream * (double)m;
-    if (s->profile != AURA_PROFILE_SMALL) {
-        if (op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE) {
-            int dense_key = (a < s->num_columns && s->columns[a].phys_kind == AURA_KIND_STR);
-            bits += (dense_key ? 0.25 : 1.0) * (double)m;
-        }
-        if (nctx > 1) {
-            bits += ((nctx <= 4 || is_bool) ? 0.25 : 0.5) * (double)m;
-        }
-    }
-    return bits;
+double aura_plan_decode_ins(uint8_t pred_op, uint8_t pred_param, uint8_t ctx_mode) {
+    if (pred_op == AURA_OP_AUTO) return plan_ref_kind(pred_param);
+    return plan_form_ins(pred_op, pred_param) + plan_ctx_ins(ctx_mode);
+}
+
+/* The exchange rate, bits per row per instruction per row. 0.02 by default: a number reference (25.3 instructions
+   per row on a read of the column alone) costs half a bit per row, the charge the planner made by hand before and
+   on which the shallow dependency trees rest (test_causal_dag_caps_transitive_fan_in). The small profile values
+   size four times more (its old charge was an eighth of a bit per reference). At this rate the planner keeps the
+   relations accepted so far: a bar's open from the previous close (10.7 bits per row saved for 24 instructions) and
+   its notional from volume and price (10.5 for about 60), the derived ticker's index price from the mark price
+   (0.93 for 26.8). */
+#define PLAN_RATE_DEFAULT 0.02
+#define PLAN_RATE_SMALL   0.005
+static inline double plan_rate(const AuraSchema *s) {
+    return s->profile == AURA_PROFILE_SMALL ? PLAN_RATE_SMALL : PLAN_RATE_DEFAULT;
+}
+
+/* The one form the rate disagrees with, which keeps its old charge: FOLLOW's rule form with the gap lane is charged
+   no reference. A read of the column alone decodes its reference (27.3 instructions per row against 0.6 for the
+   changes form), and the trade files' side columns save 0.36 (t05), 0.18 (t09) and 0.33 (t21) bits per row by it:
+   kept at rates up to 0.0066, not at 0.02. A whole read costs it 2.5 instructions per row (its form entry, charged). */
+static inline int plan_ref_free(uint8_t op, uint8_t e) { return op == AURA_OP_FOLLOW && e == FOLLOW_GAPS; }
+
+/* The decode work of a candidate in bits over m rows: its form, its context and the references (ref_ins) */
+static inline double plan_work_bits(const AuraSchema *s, uint8_t op, uint8_t e, double ref_ins, uint8_t cm, int64_t m) {
+    return plan_rate(s) * (double)m * (plan_form_ins(op, e) + plan_ctx_ins(cm) + (plan_ref_free(op, e) ? 0.0 : ref_ins));
 }
 
 static int plan_rank(uint8_t op) {
@@ -1041,7 +1102,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
     struct { double sc; uint16_t a; } top[PLAN_REFS];
     int ntop = 0;
     /* a candidate is kept only below the column's own bits (own) less its decode charge, one dependency at the least */
-    double lim = own - plan_work_bits(s, AURA_OP_DIFF, 0, 2, 1, 0, nq);
+    double lim = own - plan_work_bits(s, AURA_OP_DIFF_PREV, 0, PLAN_REF_SMALL_INS, 0, nq);
 #define SCR_OK(A) (scr_ref_ok(s, i, (A)) && sample[(A)] && scr->sk[(A)].ok)
 #define SCR_PUSH(SC, OP, A, B, E) do { if (scr_push(pool, (SC), (OP), (uint16_t)(A), (uint16_t)(B), (uint8_t)(E)) < 0) return -1; } while (0)
 #define SCR_TRY(OP, A, B, E) do { double sc_ = scr_bits_lim(rr, nq, lim); if (sc_ < lim) SCR_PUSH(sc_, OP, A, B, E); } while (0)
@@ -1255,10 +1316,9 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
     int64_t nc = 0;
 #define PLAN_ADDE(OP, A, B, E) do { \
         AuraMask dm_ = cand_deps_mask(i, (A), (B), AURA_NO_COLUMN, column_deps); \
-        int nd_ = plan_cand_nd((OP), (E), mask_count(&dm_)); \
         int64_t m_ = plan_residuals(s, i, (OP), (A), (B), (E), sample, n, win_len, r, spc); \
         c[nc].proxy = plan_proxy(ht, r, (OP) == AURA_OP_KEY_STATE ? spc : NULL, m_, tmp) \
-                    + plan_work_bits(s, (OP), (A), nd_, 1, is_bool, m_); \
+                    + plan_work_bits(s, (OP), (E), plan_ref_ins(s, i, &dm_), 0, m_); \
         c[nc].bytes = -1; g_plan_work.estimated++; \
         c[nc].op = (OP); c[nc].a = (A); c[nc].b = (B); c[nc].e = (E); nc++; \
     } while (0)
@@ -1293,7 +1353,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         for (int64_t k = 0; k < pool.n; k++) {
             ScrCand *pc = &pool.c[k];
             AuraMask dm = cand_deps_mask(i, pc->a, pc->b, AURA_NO_COLUMN, column_deps);
-            pc->score += plan_work_bits(s, pc->op, pc->a, plan_cand_nd(pc->op, pc->e, mask_count(&dm)), 1, is_bool, nq_i);
+            pc->score += plan_work_bits(s, pc->op, pc->e, plan_ref_ins(s, i, &dm), 0, nq_i);
         }
         if (pool.n) qsort(pool.c, (size_t)pool.n, sizeof(ScrCand), scr_cmp);
         for (int64_t k = 0, kept = 0; k < pool.n && kept < PLAN_SCREEN_KEEP; k++) {
@@ -1335,19 +1395,15 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         qsort(c, (size_t)kept, sizeof(PlanCand), plan_cmp_rank);
         PlanCand best = c[0];
         AuraMask best_dm = cand_deps_mask(i, best.a, best.b, AURA_NO_COLUMN, column_deps);
-        int best_nd = plan_cand_nd(best.op, best.e, mask_count(&best_dm));
-        int ref_free = mask_count(&best_dm) - best_nd; /* dependencies the winner is not charged for */
         double best_eff = (double)best.bytes +
-                          plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, plan_res_len(best.op, n)) / 8.0;
+                          plan_work_bits(s, best.op, best.e, plan_ref_ins(s, i, &best_dm), 0, plan_res_len(best.op, n)) / 8.0;
         for (int64_t k = 1; k < kept; k++) {
             AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, AURA_NO_COLUMN, column_deps);
-            int nd = plan_cand_nd(c[k].op, c[k].e, mask_count(&dm));
             double eff = (double)c[k].bytes +
-                         plan_work_bits(s, c[k].op, c[k].a, nd, 1, is_bool, plan_res_len(c[k].op, n)) / 8.0;
+                         plan_work_bits(s, c[k].op, c[k].e, plan_ref_ins(s, i, &dm), 0, plan_res_len(c[k].op, n)) / 8.0;
             if (eff < best_eff * 0.99) {
                 best = c[k];
                 best_dm = dm;
-                best_nd = nd;
                 best_eff = eff;
             }
         }
@@ -1370,7 +1426,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         int64_t m = plan_residuals(s, i, best.op, best.a, best.b, best.e, sample, n, win_len, r, spc);
         uint8_t best_cm = AURA_CTX_NONE;
         uint16_t best_cs = AURA_NO_COLUMN;
-        double best_ctx_eff = (double)best.bytes + plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, m) / 8.0;
+        double best_ctx_eff = (double)best.bytes + plan_work_bits(s, best.op, best.e, plan_ref_ins(s, i, &best_dm), 0, m) / 8.0;
         static const uint8_t modes[] = {AURA_CTX_ZERO2, AURA_CTX_DT6, AURA_CTX_SIGN3, AURA_CTX_PRICE_PATH5,
                                         AURA_CTX_DT_FLIP4, AURA_CTX_DEPTH8};
         /* the estimates see special codes as symbols of their own; pricing gets them as codes */
@@ -1381,7 +1437,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         int64_t m_est = (i >= 16 && m > 512) ? 512 : m;
         int64_t mp_est = (i >= 16 && sl->axis == 0 && mp > 514) ? (m_est + (mp - m)) : mp;
         double base = score_residuals(ht, rp, m_est) +
-                      plan_work_bits(s, best.op, best.a, best_nd, 1, is_bool, m_est);
+                      plan_work_bits(s, best.op, best.e, plan_ref_ins(s, i, &best_dm), 0, m_est);
         /* the screen: every mode against every earlier column, by how much the context code on the sketch rows tells
            about the bit length of the residual (with a penalty for the counts it adds); the PLAN_CTX_KEEP best */
         ScrPool cpool = {0};
@@ -1451,14 +1507,13 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                 uint8_t cm = cpool.c[kc].op;
                 uint16_t ccolumn = cpool.c[kc].a;
                 AuraMask cdm = cand_deps_mask(i, best.a, best.b, ccolumn, column_deps);
-                int nd = mask_count(&cdm) - ref_free;
                 sl->ctx_mode = cm;
                 sl->ctx_column = ccolumn;
                 int nctx = 1;
                 build_column_ctx(s, i, mp_est, mc, sample, group_counts, snap_column, ctx, &nctx);
                 if (nctx <= 1) continue;
                 double px = plan_ctx_proxy(ht, rp, m_est, ctx, nctx, tmp) +
-                            plan_work_bits(s, best.op, best.a, nd, nctx, is_bool, m_est);
+                            plan_work_bits(s, best.op, best.e, plan_ref_ins(s, i, &cdm), cm, m_est);
                 if (px >= base) continue;
                 cc[ncc].proxy = px; cc[ncc].op = cm; cc[ncc].a = ccolumn; cc[ncc].b = AURA_NO_COLUMN; ncc++;
             }
@@ -1470,11 +1525,10 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             sl->ctx_mode = cc[k].op;
             sl->ctx_column = cc[k].a;
             AuraMask cdm = cand_deps_mask(i, best.a, best.b, cc[k].a, column_deps);
-            int nd = mask_count(&cdm) - ref_free;
             int nctx = 1;
             build_column_ctx(s, i, mp, mc, sample, group_counts, snap_column, ctx, &nctx);
             int64_t bb = plan_lane_bytes(r, spc, kst ? 3 : 0, m, ctx, nctx, s->profile);
-            double eff = (double)bb + plan_work_bits(s, best.op, best.a, nd, nctx, is_bool, m) / 8.0;
+            double eff = (double)bb + plan_work_bits(s, best.op, best.e, plan_ref_ins(s, i, &cdm), cc[k].op, m) / 8.0;
             if (eff < best_ctx_eff * 0.99) {
                 best_ctx_eff = eff;
                 if (out_bytes) *out_bytes = bb;
@@ -1585,7 +1639,7 @@ static int plan_child_level(AuraSchema *s, uint32_t i, int prim, int px_column, 
         build_column_ctx(s, i, mp, mc, sample, group_counts, snap_column, ctx, &nctx);
         *sl = keep;
         int64_t bytes = plan_lane_bytes(rd, spc, 3, n, ctx, nctx, s->profile);
-        double eff = (double)bytes + plan_work_bits(s, AURA_OP_STATE, (uint16_t)px_column, 2, nctx, 0, n) / 8.0;
+        double eff = (double)bytes + plan_work_bits(s, AURA_OP_STATE, 0, plan_ref_one(s, (uint32_t)px_column), AURA_CTX_DEPTH8, n) / 8.0;
         if (bytes != INT64_MAX && eff < best * 0.99) { best = eff; choice = 3; }
     }
     if (choice) {
@@ -1625,9 +1679,8 @@ static void plan_price_cand2(const AuraSchema *s, uint32_t i, uint8_t op, uint16
     int64_t m = plan_residuals(s, i, op, a, rb, e, sample, n, win_len, r, spc);
     int64_t b = plan_lane_bytes(r, NULL, 0, m, NULL, 1, s->profile);
     if (b == INT64_MAX) return;
-    int nd = 1 + (a != AURA_NO_COLUMN) + (rb != AURA_NO_COLUMN);
-    double eff = (double)b + plan_work_bits(s, op, a, nd, 1, s->columns[i].phys_kind == AURA_KIND_BOOL,
-                                            plan_res_len(op, n)) / 8.0;
+    double ref = (a != AURA_NO_COLUMN ? plan_ref_one(s, a) : 0.0) + (rb != AURA_NO_COLUMN ? plan_ref_one(s, rb) : 0.0);
+    double eff = (double)b + plan_work_bits(s, op, e, ref, 0, plan_res_len(op, n)) / 8.0;
     if (eff < *best) *best = eff;
 }
 
@@ -1636,9 +1689,7 @@ static void plan_price_cand(const AuraSchema *s, uint32_t i, uint8_t op, uint16_
     int64_t m = plan_residuals(s, i, op, a, AURA_NO_COLUMN, e, sample, n, win_len, r, spc);
     int64_t b = plan_lane_bytes(r, NULL, 0, m, NULL, 1, s->profile);
     if (b == INT64_MAX) return;
-    int nd = plan_cand_nd(op, e, a != AURA_NO_COLUMN ? 2 : 1);
-    double eff = (double)b + plan_work_bits(s, op, a, nd, 1, s->columns[i].phys_kind == AURA_KIND_BOOL,
-                                            plan_res_len(op, n)) / 8.0;
+    double eff = (double)b + plan_work_bits(s, op, e, a != AURA_NO_COLUMN ? plan_ref_one(s, a) : 0.0, 0, plan_res_len(op, n)) / 8.0;
     if (eff < *best) *best = eff;
 }
 

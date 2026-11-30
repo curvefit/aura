@@ -824,8 +824,21 @@ much the context code tells about the bit length of the residual, and the 24 bes
 table of N columns is then N times a constant per column, plus a constant number of values per pair of columns.
 An order-0 estimate (`score_residuals`) ranks the estimated candidates; the real lane coder prices the
 own-history ones and the six best others whose estimate is within 15% of the best, and a candidate replaces the
-current choice only when it is at least 1% smaller, simpler predictors first. Contexts are then estimated the same
-way per context class, the six best priced by the coder. A further level
+current choice only when it is at least 1% smaller with its decode work, simpler predictors first. Contexts are
+then estimated the same way per context class, the six best priced by the coder.
+
+Decode work is weighed against size at one exchange rate, the planner's one knob between the two: 0.02 bits per
+row for one instruction per row of decode work (0.005 in the small profile, which values size four times more).
+A candidate's work is the sum of three entries of a measured table (`aura_plan_decode_ins`, instructions per row on
+x86-64 in the AVX2 pass; `python/tests/test_decode_cost.py` measures them again): its predictor form (DIFF -1.2,
+DIFF_PREV -1.3, DELTA_DIFF 1.5, CLAMP -0.5, FLOAT_EXPR 2.1, SIGNED_STEP 13.0, PRODUCT 13.9, KEY_STEP 16.6,
+KEY_STATE 28.3, FOLLOW changes 0.6, gaps 2.5, flags 9.4; the own history 0), its context mode (ZERO2 2.9, SIGN3 3.8,
+DT_FLIP4 6.6, DT6 12.2, PRICE_PATH5 20.9; DEPTH8 25, not measured) and every column a read of it alone decodes
+(25.3 for a number column, 10.1 for a dictionary-id or boolean one). The residual lane's own decode cost is not
+charged: it goes with its size. At 0.02 a number reference costs half a bit per row, the charge made by hand
+before. One form keeps its old charge because the rate disagrees with it: FOLLOW's gap form is charged no
+reference (its column read alone decodes it, 27 instructions per row more than the changes form, for the 0.2 to
+0.4 bits per row it saves on the trade files' side columns: kept only at rates up to 0.0066). A further level
 column of an order book (after its `LADDER` price and `STATE` quantity) that is 0 wherever the book
 quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SHIFT_M1` when they are all
 at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
@@ -838,9 +851,9 @@ and the rule on a reference (forms 2 and 3) found from values alone (`follow_par
 its axis with more than two values is screened on 64 rows spread over the sample (the rule is checked against
 the row before, so each row can be checked alone) and kept when the rule fails on fewer of them than the
 column changes on; the 6 with the fewest failures are counted on the whole sample and the one with the fewest
-exceptions is the reference. Form 2 is charged no dependency on the reference (a whole read already decodes it,
-and the column then decodes no lane item per row where the rule holds): it is chosen when its lane is smaller on
-the sample than the changes form, and the writer's per-block rule guards every block. Form 3 is charged as usual.
+exceptions is the reference. Form 2 is charged its form's work but not the reference (see the decode work above):
+it is chosen when its lane is smaller on the sample than the changes form, and the writer's per-block rule guards
+every block. Form 3 is charged as usual.
 
 A relation can be used in one direction only (a column refers to earlier columns), so before the columns are
 planned the reference planner sets the stored order of related pairs (`plan_relation_order`), when the writer
