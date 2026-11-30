@@ -326,8 +326,9 @@ def tables(files: dict, runs: dict) -> str:
     # ---- losses
     out += ["## Where Aura loses", "",
             "Every file and metric in which a competitor is smaller or faster than Aura. Ratio = Aura / best competitor "
-            "(above 1 is a loss). Uncompressed DBN is the largest file and reads fastest because it is the in-memory form; "
-            "it is listed like the others.", "",
+            "(above 1 is a loss). Uncompressed DBN and uncompressed Arrow IPC are the in-memory forms on disk: a read of them is a view of the bytes, so "
+            "they are left out of the read rows of this table (their reads are in the read tables, their size and write time are compared here). "
+            "The uses of Aura's default line only are compared; the opt-in book form is not a competitor.", "",
             "| File | Metric | Aura | Best competitor | Competitor | Aura / competitor |", "| :--- | :--- | ---: | ---: | :--- | ---: |"]
     losses = []
     names = dict(FORMATS)
@@ -344,7 +345,7 @@ def tables(files: dict, runs: dict) -> str:
         consider(k, "write", fm.get("aura", {}).get("write_s"), {f: fm.get(f, {}).get("write_s") for f, _ in FORMATS if f not in ("aura", "aura_fold")}, "ms", 1e3)
         for key, th in (("timing_1t", "1 thread"), ("timing_mt", "4 threads")):
             for op in ("full", "window", "column"):
-                v = {f: t_read(r, key, op, f, key == "timing_1t") for f, _ in FORMATS if f != "aura_fold"}
+                v = {f: t_read(r, key, op, f, key == "timing_1t") for f, _ in FORMATS if f not in ("aura_fold", "ipc_none", "dbn")}
                 consider(k, f"{op} read, {th}", v.pop("aura"), v, "ms", 1e3)
         for part in ("random", "filter"):
             rr = (r.get("access") or {}).get(part, {}).get("results", {})
