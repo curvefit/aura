@@ -93,6 +93,7 @@
 #define book_replay AURA_VNAME(book_replay, AURA_VARIANT)
 #define book_replay_out AURA_VNAME(book_replay_out, AURA_VARIANT)
 #define book_replay_values_out AURA_VNAME(book_replay_values_out, AURA_VARIANT)
+#define book_values_start AURA_VNAME(book_values_start, AURA_VARIANT)
 #define book_view_f64 AURA_VNAME(book_view_f64, AURA_VARIANT)
 #define lead_run8_scalar AURA_VNAME(lead_run8_scalar, AURA_VARIANT)
 #define book_lvl_lead_t AURA_VNAME(book_lvl_lead_t, AURA_VARIANT)

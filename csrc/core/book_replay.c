@@ -1033,9 +1033,7 @@ static void book_view1_arrays(BookJob *J, RArr *A) {
 
 /* The block's replay arrays into the read's result (aura_file_read_replay): one allocation per block, the sizes and
    the starting book (J->bk) in 32 bits when every one of them fits */
-static int book_replay_values_out(BookJob *J);
 static int book_replay_out(BookJob *J) {
-    if (J->rep->nv > 1) return book_replay_values_out(J);
     const LevelLayout *L = J->L;
     const int64_t T = L->T, R = J->n_child, nb = L->cnt[0];
     const int64_t *sz = J->sout[0] ? J->sout[0] : J->sres[0];
@@ -1085,10 +1083,20 @@ static int book_replay_out(BookJob *J) {
     return 0;
 }
 
+/* A read with several values: the starting book of each value, before pass 1 moves the slots */
+__attribute__((noinline)) static void book_values_start(BookJob *J) {
+    const int64_t T = J->L->T;
+    for (int j = 0; j < J->rep->nv; j++) {
+        const int64_t *v = J->val + BOOK_SLOTS * (int64_t)J->rep->vsc[j] * T;
+        int64_t *st = J->vstart + (int64_t)j * T;
+        for (int64_t n = 0; n < T; n++) st[n] = v[BOOK_SLOTS * n];
+    }
+}
+
 /* The same for a read with several values (docs/replay.md): per value the starting book (J->vstart), a zero and the
    rows in one piece, each in 32 bits when every one of its values fits; the rows of every value start 64-byte
    aligned */
-static int book_replay_values_out(BookJob *J) {
+__attribute__((noinline)) static int book_replay_values_out(BookJob *J) {
     const LevelLayout *L = J->L;
     const int64_t T = L->T, R = J->n_child, nb = L->cnt[0];
     const int nv = J->rep->nv, iw = L->wide ? 32 : 16;
@@ -1174,15 +1182,10 @@ static int book_replay(BookJob *J) {
     }
     if (J->view || J->rep) /* the starting book of column 0 (the arrays' start; the view's book) */
         for (int64_t n = 0; n < T; n++) J->bk[n] = J->val[BOOK_SLOTS * n];
-    if (J->rep && J->rep->nv > 1) /* ... and of every value of the arrays */
-        for (int j = 0; j < J->rep->nv; j++) {
-            const int64_t *v = J->val + BOOK_SLOTS * (int64_t)J->rep->vsc[j] * T;
-            int64_t *st = J->vstart + (int64_t)j * T;
-            for (int64_t n = 0; n < T; n++) st[n] = v[BOOK_SLOTS * n];
-        }
+    if (J->rep && J->rep->nv > 1) book_values_start(J); /* ... and of every value of the arrays */
     if (L->wide) book_sizes_t(J, 1);
     else book_sizes_t(J, 0);
-    if (J->rep) return book_replay_out(J);
+    if (J->rep) return J->rep->nv > 1 ? book_replay_values_out(J) : book_replay_out(J);
     if (J->view && J->view->depth_k == 1) {
         /* the depth-1 view on the replay arrays: sizes narrowed to 32 bits where the block's sizes fit */
         RArr A;
