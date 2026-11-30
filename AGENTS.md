@@ -42,3 +42,20 @@ agent. Build, test and layout details are in [CONTRIBUTING.md](CONTRIBUTING.md);
 - The instruction set never changes a byte: a file written with any SIMD variant reads identically
   with every other, and the scalar path is always available.
 - Every fix needs a test that fails without it.
+
+## Where things are and how to run them
+
+- Build and test: `pip install -e ".[dev]"`, `python -m pytest python/tests`, `cargo fmt --all --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test --release`. Run both test suites again with
+  `AURA_ISA=scalar` (the instruction set is chosen at run time). Sanitizer build: see CONTRIBUTING.md.
+- The core is C11 with GCC/Clang builtins, one translation unit: `csrc/aura.c` includes the modules in
+  `csrc/core/`. The format is `docs/SPEC.md`; the replay API is `docs/replay.md`.
+- Benchmarks: `python bench/run.py --set bench/sets/public.json --out <results.json> --ram-dir <folder in RAM>
+  [--only <file id>]`, then `bench/report.py` for the tables. Details and the public data are in
+  `bench/README.md` and `bench/datasets.md`.
+- CI: `ci.yml` is the fast set on every push and pull request; `slow.yml` is the slow set (nightly, by hand with
+  `gh workflow run slow.yml --ref <branch>`, or on a pull request labelled `run-slow`). Run the slow set before
+  merging a format change. See "Continuous integration" in CONTRIBUTING.md.
+- The Python package has a soft size cap, checked by `tools/python_line_cap.py` (warn only).
+- Opening a file: the path must be a regular file; a file that shrinks while it is open can still raise `SIGBUS`
+  (`docs/SPEC.md`, section 3.10).
