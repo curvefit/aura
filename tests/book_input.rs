@@ -114,3 +114,39 @@ fn wide_snapshot_tables_fold_unless_told_not_to() {
     assert_eq!(plain.schema().num_groups(), 0);
     assert_eq!(folded.query().depth(1).unwrap().bid_px[0], 1_000.0);
 }
+
+/// A row filter on a book written through the book input (the levels view Rust reads books in: message columns
+/// filter messages, with their levels): the same messages and levels as a brute-force filter of the whole read
+#[test]
+fn a_filter_on_a_book_keeps_whole_messages() {
+    let b = updates(800);
+    let bytes = write(&b, &WriteOptions::new().book(Book::new()));
+    let f = File::from_bytes(bytes).unwrap();
+    let all = f.query().finish().unwrap();
+    let ts = all.column("ts").unwrap().as_i64().unwrap().to_vec();
+    let px = all.column("price").unwrap().as_i64().unwrap().to_vec();
+    let want_ts: Vec<i64> = vec![1_005, 1_010, 1_100, 9_999];
+    let got = f.query().filter("ts", want_ts.clone()).finish().unwrap();
+    let keep: Vec<bool> = ts.iter().map(|t| want_ts.contains(t)).collect();
+    let exp_ts: Vec<i64> = ts
+        .iter()
+        .zip(&keep)
+        .filter(|(_, &k)| k)
+        .map(|(t, _)| *t)
+        .collect();
+    assert_eq!(got.column("ts").unwrap().as_i64().unwrap(), &exp_ts[..]);
+    // the level rows of the kept messages, in order
+    let counts: Vec<usize> = (0..all.parent_rows())
+        .map(|m| all.groups().iter().map(|g| g.counts()[m] as usize).sum())
+        .collect();
+    let mut exp_px = Vec::new();
+    let mut at = 0;
+    for (m, c) in counts.iter().enumerate() {
+        if keep[m] {
+            exp_px.extend_from_slice(&px[at..at + c]);
+        }
+        at += c;
+    }
+    assert_eq!(got.column("price").unwrap().as_i64().unwrap(), &exp_px[..]);
+    assert!(!exp_ts.is_empty() && exp_ts.len() < ts.len());
+}
