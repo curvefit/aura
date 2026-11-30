@@ -234,9 +234,10 @@ order books (`cargo run --release --example order_book`). `cargo doc --open` sho
 
 Every column description in a file holds the column's type and its place in the table ([section 3.3
 of the specification](docs/SPEC.md#33-column-descriptor)), and the core decides how each column is
-stored, so Python and Rust write the same file for the same data. The Rust reader and `aura head`
-return columns in the order written; `ReadBuilder::raw_columns(true)` reads the stored columns as
-they are.
+stored, so Python and Rust write the same file for the same data. Reading is the core's too (`aura_read`,
+[section 11.5](docs/SPEC.md#115-typed-results)): every binding gets each column back in its own type, in the
+order written, and time windows (`start`/`end`, `ReadBuilder::range`) are values of the time column that the
+core converts.
 
 ### Command line
 

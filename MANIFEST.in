@@ -1,4 +1,4 @@
 include LICENSE README.md
 include csrc/aura.c csrc/aura.h
 recursive-include csrc/core *.c *.h
-recursive-include python/tests *.py
+recursive-include python/tests *.py *.json

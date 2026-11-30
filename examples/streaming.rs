@@ -62,6 +62,7 @@ fn main() -> aura::Result<()> {
     );
 
     // Only the blocks that overlap the window are decoded
+    let (t0, t1) = (t0.as_i64().unwrap_or(0), t1.as_i64().unwrap_or(0));
     let mid = (t0 + t1) / 2;
     let window = read(&path)
         .columns(&["ts", "price"])

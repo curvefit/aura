@@ -10,6 +10,100 @@ import numpy as np
 from aura import _core as C
 
 L = C.load_lib()
+
+
+# ---------------------------------------------------------------- the container read API under the core's read surface
+# (aura_file_read_blocks and its kin: what aura_read is built on; the tests reach the decoder through them)
+from ctypes import Structure, c_char_p, c_int, c_int32, c_uint32, c_uint64  # noqa: E402
+AURA_MAX_COLUMNS, AURA_MAX_GROUPS = C.AURA_MAX_COLUMNS, C.AURA_MAX_GROUPS
+AURA_MASK_WORDS = C.AURA_MAX_COLUMNS // 64
+AURA_TEXT_UUID = 3  # AuraColumn.text_form of UUID text (csrc/aura.h)
+AURA_OUT_F64 = 0x01
+AURA_OUT_BITMAP_VALS = 0x40
+AURA_OUT_BITMAP_NULLS = 0x80
+
+
+class AuraMaskC(Structure):
+    """Set of columns: bit i of w[i // 64] selects column i."""
+
+    _fields_ = [("w", c_uint64 * AURA_MASK_WORDS)]
+
+    @classmethod
+    def of(cls, columns) -> "AuraMaskC":
+        m = cls()
+        for i in columns:
+            m.w[i >> 6] |= 1 << (i & 63)
+        return m
+
+
+
+
+class AuraBlockInfoC(Structure):
+    _fields_ = [
+        ("offset", c_uint64),
+        ("len", c_uint64),
+        ("parent_rows", c_int64),
+        ("child_rows", c_int64),
+        ("parent_row0", c_int64),
+        ("child_row0", c_int64),
+        ("min_ts", c_int64),
+        ("max_ts", c_int64),
+        ("crc32", c_uint32),
+    ]
+
+
+
+
+class AuraColOutC(Structure):
+    _fields_ = [
+        ("data", c_void_p),
+        ("nulls", POINTER(c_uint8)),
+        ("out_is_f64", c_uint8),
+        ("hi", c_void_p),
+    ]
+
+
+
+
+
+
+
+def _declare(lib):
+    lib.aura_file_parent_rows.argtypes = [c_void_p]
+    lib.aura_file_parent_rows.restype = c_int64
+    lib.aura_file_child_rows.argtypes = [c_void_p]
+    lib.aura_file_child_rows.restype = c_int64
+    lib.aura_file_block_info.argtypes = [c_void_p, c_int64]
+    lib.aura_file_block_info.restype = POINTER(AuraBlockInfoC)
+    lib.aura_file_str_count.argtypes = [c_void_p, c_uint32]
+    lib.aura_file_str_count.restype = c_uint32
+    if hasattr(lib, "aura_file_str_dict"):
+        lib.aura_file_str_dict.argtypes = [
+            c_void_p, c_uint32, POINTER(c_int64), POINTER(POINTER(c_int64)), POINTER(POINTER(c_uint8)),
+        ]
+        lib.aura_file_str_dict.restype = c_int
+    lib.aura_file_read_blocks.argtypes = [
+        c_void_p, c_int64, c_int64, POINTER(AuraMaskC),
+        POINTER(AuraColOutC), POINTER(POINTER(c_int64)), c_int32, c_int,
+    ]
+    lib.aura_file_read_blocks.restype = c_int
+    lib.aura_file_deps_mask.argtypes = [c_void_p, POINTER(AuraMaskC), POINTER(AuraMaskC)]
+    lib.aura_file_deps_mask.restype = None
+    lib.aura_file_read_depth_ex.argtypes = [
+        c_void_p, c_int64, c_int64, c_int32, c_int,
+        POINTER(c_int64), POINTER(c_uint8), c_void_p, c_void_p, c_void_p, c_void_p, c_int32, c_int,
+    ]
+    lib.aura_file_read_depth_ex.restype = c_int
+    lib.aura_file_text.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_void_p, c_int64, c_void_p, c_void_p,
+                                   c_void_p, c_int32]
+    lib.aura_file_text.restype = c_int64
+
+
+
+_declare(L)
+for _name in ("AuraMaskC", "AuraBlockInfoC", "AuraColOutC", "AURA_MASK_WORDS",
+              "AURA_TEXT_UUID", "AURA_OUT_F64", "AURA_OUT_BITMAP_VALS", "AURA_OUT_BITMAP_NULLS"):
+    setattr(C, _name, globals()[_name])  # tests refer to them as aura._core.<name>
 L.aura_writer_schema.argtypes = [c_void_p]
 L.aura_writer_schema.restype = POINTER(C.AuraSchemaC)
 L.aura_crc32.argtypes = [POINTER(c_uint8), c_int64, ctypes.c_uint32]
@@ -395,3 +489,13 @@ def int_text(v, threads=1):
         return [x.decode() for x in form_text(f, np.asarray(v, dtype=np.int64), threads=threads)]
     finally:
         f.close()
+
+
+def window(data, start=None, end=None):
+    """(b0, b1, rows): the blocks aura_read reads for a window on the time column of file `data`, and its rows"""
+    import aura
+    with aura._File(data, True) as f:
+        r = aura._core_read(f, [], start, end)
+        b0, b1 = c_int64(), c_int64()
+        L.aura_result_blocks(r.ptr, byref(b0), byref(b1))
+        return b0.value, b1.value, r.rows

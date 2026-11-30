@@ -167,7 +167,10 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
     /* Parse Schema Header */
     BufR hr = {p + 16, p + 16 + hlen, 0};
-    aura_schema_init(&f->schema);
+    /* f came zeroed from file_alloc: aura_schema_init's other fields, without clearing all of AuraSchema's columns
+       (sized by the build's limit) again */
+    f->schema.ts_column = -1;
+    f->schema.profile = AURA_PROFILE_DEFAULT;
     f->schema.num_columns    = ncolumns;
     { uint64_t bt = br_uv(&hr);
       if (hr.err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
@@ -233,6 +236,10 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
         if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
             return AURA_ERR_CORRUPT;
+    f->deps_mask = (AuraMask *)calloc(ncolumns, sizeof(AuraMask));
+    f->str_count = (int64_t *)calloc(ncolumns, sizeof(int64_t));
+    f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
+    if (!f->deps_mask || !f->str_count || !f->dicts) return AURA_ERR_NOMEM;
     compute_deps_masks(&f->schema, f->deps_mask);
 
     /* Locate the dictionary records (one per STR or text-form column, column order); bodies are decoded on
@@ -315,7 +322,7 @@ static AuraFile *file_alloc(void) {
     return f;
 }
 
-int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
+static int file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
     if (!out || !data || len < 0) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     if (len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
@@ -329,13 +336,14 @@ int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int ver
     return AURA_OK;
 }
 
-int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
+static int file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (!out || !path) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return AURA_ERR_IO;
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return AURA_ERR_IO; }
+    if (S_ISDIR(st.st_mode)) { close(fd); errno = EISDIR; return AURA_ERR_IO; }
     if (st.st_size < AURA_MIN_FILE) { close(fd); return AURA_ERR_CORRUPT; }
     void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
@@ -352,12 +360,85 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     return AURA_OK;
 }
 
+/* Why the core refused to open a file (aura_last_error): head = its first bytes (len of them), tail = its last 4 */
+static int open_failure(int rc, const uint8_t *head, int64_t len, const uint8_t *tail, const char *what,
+                        const char *hint) {
+    if (rc == AURA_ERR_ISA)
+        return terr(rc, "cannot read %s: AURA_ISA names an instruction set this CPU or build does not have (it has: "
+                        "%s)", what, aura_isa_list());
+    if (rc == AURA_ERR_NOMEM) return terr(rc, "cannot read %s: out of memory", what);
+    if (len < 16 || memcmp(head, "AURA", 4) != 0)
+        return terr(AURA_ERR_CORRUPT, len ? "%s is not an Aura file (it does not start with the bytes 'AURA')%s"
+                                          : "%s is empty, not an Aura file%s", what, hint);
+    if (rc == AURA_ERR_VERSION) {
+        int v = head[4];
+        if (v != AURA_VERSION)
+            return terr(rc, "cannot read %s: it is Aura format version %d, this release reads version %d.%s", what, v,
+                        AURA_VERSION, v < AURA_VERSION
+                        ? " Files of an older format version cannot be read by this release: write the data again "
+                          "from its source (re-encode)."
+                        : " It was written by a newer release of Aura: read it with that release or a later one.");
+        return terr(rc, "cannot read %s: it uses a format feature this release does not know (prefix flags 0x%02x); "
+                        "it was written by a newer release of Aura, read it with that release or a later one",
+                    what, head[5]);
+    }
+    if (rc == AURA_ERR_CORRUPT) {
+        if (memcmp(tail, "AIX1", 4) != 0)
+            return terr(rc, "cannot read %s: it is truncated or its end is damaged (no 'AIX1' trailer)", what);
+        return terr(rc, "cannot read %s: it is damaged (its header, block directory or dictionaries do not check out)",
+                    what);
+    }
+    if (rc == AURA_ERR_CRC) return terr(rc, "cannot read %s: checksum mismatch, the file is damaged", what);
+    return terr(rc, "cannot read %s: %s", what, aura_strerror(rc));
+}
+
+int aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
+    int rc = file_open_mem(out, data, len, verify_crc);
+    if (rc == AURA_OK || !out || !data || len < 0) return rc;
+    static const uint8_t none[4] = {0};
+    return open_failure(rc, data, len, len >= 4 ? data + len - 4 : none, "the buffer", "");
+}
+
+int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
+    int rc = file_open_path(out, path, verify_crc);
+    if (rc == AURA_OK || !out || !path) return rc;
+    char what[600];
+    snprintf(what, sizeof what, "'%.580s'", path);
+    if (rc == AURA_ERR_IO) {
+        int e = errno;
+        return terr(rc, e == ENOENT ? "no such file: %s" : e == EISDIR ? "%s is a directory, not an Aura file"
+                                                                       : "cannot read %s: %s", what, strerror(e));
+    }
+    uint8_t head[16] = {0}, tail[4] = {0};
+    int64_t len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (fp) {
+        len = (int64_t)fread(head, 1, sizeof head, fp);
+        if (len >= 4 && fseek(fp, -4, SEEK_END) == 0 && fread(tail, 1, 4, fp) != 4) memset(tail, 0, 4);
+        if (len == 16 && fseek(fp, 0, SEEK_END) == 0) len = (int64_t)ftell(fp);
+        fclose(fp);
+    }
+    /* a table file of another format: say how to bring it in */
+    static const char *const ext[] = {".csv", ".csv.gz", ".parquet", ".pq", ".arrow", ".feather", ".json"};
+    const char *hint = "";
+    size_t pl = strlen(path);
+    for (size_t k = 0; k < sizeof ext / sizeof ext[0]; k++) {
+        size_t el = strlen(ext[k]);
+        if (pl >= el && !strncasecmp(path + pl - el, ext[k], el))
+            hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)";
+    }
+    return open_failure(rc, head, len, tail, what, hint);
+}
+
 void aura_file_close(AuraFile *f) {
     if (!f) return;
     if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
     free(f->blocks);
     for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
-    for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    for (uint32_t i = 0; f->dicts && i < f->schema.num_columns; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    free(f->dicts);
+    free(f->str_count);
+    free(f->deps_mask);
     pthread_mutex_destroy(&f->dict_mu);
     free(f);
 }
@@ -524,67 +605,4 @@ static int ts_resolve_order(const AuraFile *f, int order) {
     if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
     if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->column_flags & AURA_COL_F32)) return AURA_ORDER_F32;
     return AURA_ORDER_INT64;
-}
-
-int aura_file_block_time_range(const AuraFile *f, int order, int64_t block_idx, int64_t *out_min, int64_t *out_max) {
-    if (!f || !out_min || !out_max || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16 || f->schema.ts_column < 0 ||
-        block_idx < 0 || block_idx >= f->nblocks)
-        return AURA_ERR_ARGS;
-    order = ts_resolve_order(f, order);
-    int64_t lo, hi;
-    int r = ts_block_keys(f, order, block_idx, 3, &lo, &hi);
-    if (r > 0) { *out_min = ts_unkey(order, lo); *out_max = ts_unkey(order, hi); }
-    return r;
-}
-
-int aura_file_select_blocks(const AuraFile *f, int has_start, int64_t start_ts,
-                            int has_end, int64_t end_ts,
-                            int64_t *out_b0, int64_t *out_b1,
-                            int64_t *out_parent_rows, int64_t *out_child_rows) {
-    return aura_file_select_blocks_by(f, AURA_ORDER_AUTO, has_start, start_ts, has_end, end_ts,
-                                      out_b0, out_b1, out_parent_rows, out_child_rows);
-}
-
-int aura_file_select_blocks_by(const AuraFile *f, int order, int has_start, int64_t start_ts,
-                               int has_end, int64_t end_ts,
-                               int64_t *out_b0, int64_t *out_b1,
-                               int64_t *out_parent_rows, int64_t *out_child_rows) {
-    if (!f || !out_b0 || !out_b1 || order < AURA_ORDER_AUTO || order > AURA_ORDER_F16) return AURA_ERR_ARGS;
-    if ((has_start || has_end) && f->schema.ts_column < 0) return AURA_ERR_ARGS; /* nothing to select on */
-    order = ts_resolve_order(f, order);
-    int64_t ks = 0, ke = 0;
-    if ((has_start && !ts_key(order, start_ts, &ks)) || (has_end && !ts_key(order, end_ts, &ke)))
-        return AURA_ERR_ARGS;
-    int64_t b0 = 0, b1 = f->nblocks;
-    if (has_start || has_end) {
-        b0 = f->nblocks;
-        b1 = 0;
-        for (int64_t b = 0; b < f->nblocks; b++) {
-            const AuraBlockInfo *bi = &f->blocks[b];
-            int64_t lo, hi;
-            if (bi->min_ts > bi->max_ts) continue; /* no time in the block (every time null) */
-            int open = ts_key_range(order, bi->min_ts, bi->max_ts, &lo, &hi);
-            if (has_start && hi < ks) continue;
-            if (has_end && lo > ke) continue;
-            int need = (has_end ? 1 : 0) | (has_start ? 2 : 0);
-            if (open & need) {
-                /* the directory cannot tell (times on both sides of the order's sign): look at the times */
-                int r = ts_block_keys(f, order, b, need, &lo, &hi);
-                if (r == 0 || (r > 0 && ((has_start && hi < ks) || (has_end && lo > ke)))) continue;
-            }
-            if (b < b0) b0 = b;
-            if (b + 1 > b1) b1 = b + 1;
-        }
-        if (b0 >= b1) { b0 = 0; b1 = 0; }
-    }
-    *out_b0 = b0;
-    *out_b1 = b1;
-    int64_t pr = 0, cr = 0;
-    for (int64_t b = b0; b < b1; b++) {
-        pr += f->blocks[b].parent_rows;
-        cr += f->blocks[b].child_rows;
-    }
-    if (out_parent_rows) *out_parent_rows = pr;
-    if (out_child_rows)  *out_child_rows  = cr;
-    return AURA_OK;
 }

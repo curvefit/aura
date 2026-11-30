@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import aura  # noqa: E402
 from aura import _core as C  # noqa: E402
+import capi  # noqa: E402,F401  (declares the container read API this rig calls)
 
 import book_gen as G  # noqa: E402
 import book_naive as N  # noqa: E402

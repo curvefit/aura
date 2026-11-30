@@ -146,6 +146,8 @@ const char *aura_strerror(int err) {
         case AURA_ERR_OVERFLOW: return "value out of range for the column";
         case AURA_ERR_ISA:      return "AURA_ISA names an instruction set that this CPU or build does not have "
                                        "(x86-64: scalar, avx2, avx512; arm64: scalar, neon)";
+        case AURA_ERR_TYPE:     return "a batch does not fit the column types of the writer";
+        case AURA_ERR_NOT_FOUND: return "no column of that name";
         default:                return "unknown error";
     }
 }
