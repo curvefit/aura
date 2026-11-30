@@ -45,6 +45,7 @@ pub const AURA_OP_KEY_STEP: u8 = 12;
 pub const AURA_OP_KEY_STATE: u8 = 13;
 pub const AURA_OP_DELTA_DIFF: u8 = 14;
 pub const AURA_OP_FLOAT_EXPR: u8 = 15;
+pub const AURA_OP_FOLLOW: u8 = 16;
 pub const AURA_OP_AUTO: u8 = 255;
 
 pub const AURA_CTX_NONE: u8 = 0;

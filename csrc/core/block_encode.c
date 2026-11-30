@@ -141,6 +141,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
     BufW lane2 = {0}, lane3 = {0}; /* the level lane coded in mode 2 and in mode 3 */
     int64_t *state_res[MAX_STATE_COLS] = {0};
     uint8_t *state_spc[MAX_STATE_COLS] = {0};
+    FollowBlock *fol = NULL; /* the block's FOLLOW form of each column, allocated when there is one */
     int rc = AURA_ERR_NOMEM;
     if (!res_buf || !spc_buf || !ctx_buf) goto fail;
 
@@ -305,6 +306,22 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         } else if (op == AURA_OP_GRID) {
             bw_sv(out_block, col_i64[i][0]);
             if (n >= 2) bw_sv(out_block, col_i64[i][1]);
+        } else if (op == AURA_OP_FOLLOW) {
+            if (!fol && !(fol = (FollowBlock *)calloc(s->num_columns, sizeof(FollowBlock)))) goto fail;
+            const int64_t *va = sl->ref_a != AURA_NO_COLUMN ? col_i64[sl->ref_a] : NULL;
+            /* the planned form (pred_param, writer side); a stated FOLLOW without one takes the gaps with a reference */
+            int planned = (sl->pred_param >= FOLLOW_CHANGES && sl->pred_param <= FOLLOW_FLAGS) ? sl->pred_param
+                        : (va ? FOLLOW_GAPS : FOLLOW_CHANGES);
+            FollowBlock *fb = &fol[i];
+            follow_block(col_i64[i], va, n, va ? planned : FOLLOW_CHANGES, fb);
+            bw_u8(out_block, fb->form);
+            if (fb->form == FOLLOW_GAPS || fb->form == FOLLOW_FLAGS) {
+                bw_sv(out_block, fb->up);
+                bw_sv(out_block, fb->down);
+            }
+            bw_sv(out_block, fb->x0);
+            if (fb->form == FOLLOW_CHANGES) bw_sv(out_block, fb->y);
+            if (fb->form == FOLLOW_GAPS) bw_uv(out_block, (uint64_t)fb->m);
         }
         if (op_has_ref_shift(op)) {
             int shift0 = (op == AURA_OP_PRODUCT)
@@ -506,6 +523,15 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
             const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
             for (int64_t k = 0; k < n; k++)
                 res_buf[k] = wdiff(fexpr_ord(sl, xv[k]), fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k));
+        } else if (op == AURA_OP_FOLLOW) {
+            const int64_t *va = sl->ref_a != AURA_NO_COLUMN ? col_i64[sl->ref_a] : NULL;
+            lane_n = follow_items(xv, va, n, &fol[i], res_buf);
+            /* the first block's lane hint is kept for the blocks in the planned form (the form can change from
+               block to block); a gap lane has no contexts (its items are not rows) */
+            int planned = (sl->pred_param >= FOLLOW_CHANGES && sl->pred_param <= FOLLOW_FLAGS) ? sl->pred_param
+                        : (va ? FOLLOW_GAPS : FOLLOW_CHANGES);
+            if (fol[i].form != planned) { ih = NULL; oh = NULL; }
+            if (fol[i].form == FOLLOW_GAPS) nctx = 1;
         }
 
         int allow_cp = 1; /* the lane coder keeps copy symbols only where they are cheaper */
@@ -526,6 +552,6 @@ fail:
     free(lvl); free(tab); free(res2); free(res3); free(bk_cur); free(bk_prv); free(stamp);
     free(lane2.data); free(lane3.data);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
-    free(res_buf); free(spc_buf); free(ctx_buf);
+    free(res_buf); free(spc_buf); free(ctx_buf); free(fol);
     return rc;
 }

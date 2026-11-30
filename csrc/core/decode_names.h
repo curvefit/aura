@@ -23,13 +23,11 @@
 #define unord64 AURA_VNAME(unord64, AURA_VARIANT)
 #define ord32 AURA_VNAME(ord32, AURA_VARIANT)
 #define unord32 AURA_VNAME(unord32, AURA_VARIANT)
-#define fexpr_value AURA_VNAME(fexpr_value, AURA_VARIANT)
-#define fexpr_eval AURA_VNAME(fexpr_eval, AURA_VARIANT)
-#define fexpr_pred_ord AURA_VNAME(fexpr_pred_ord, AURA_VARIANT)
-#define fexpr_unord AURA_VNAME(fexpr_unord, AURA_VARIANT)
-#define fexpr_row AURA_VNAME(fexpr_row, AURA_VARIANT)
+#define fexpr_values AURA_VNAME(fexpr_values, AURA_VARIANT)
+#define fexpr_block AURA_VNAME(fexpr_block, AURA_VARIANT)
 #define ctx_count_for_mode AURA_VNAME(ctx_count_for_mode, AURA_VARIANT)
 #define build_column_ctx AURA_VNAME(build_column_ctx, AURA_VARIANT)
+#define follow_fill AURA_VNAME(follow_fill, AURA_VARIANT)
 
 /* simd.c */
 #define simd_prefix_sum_i64 AURA_VNAME(simd_prefix_sum_i64, AURA_VARIANT)

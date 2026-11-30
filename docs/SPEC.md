@@ -1,4 +1,4 @@
-# Aura File Format Specification (format version 6)
+# Aura File Format Specification (format version 7)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
 in `csrc/` (`AURA_VERSION 6` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
@@ -149,7 +149,10 @@ The representation step, per column, on the plan sample:
   distinct values on a sample of 256 rows spread evenly over the plan sample; then the other number columns,
   ordered by how many others of their series they bound (two columns of one scale are one series when they
   are within 1/16 of each other on 3 of 4 sample rows where both are valid, and one is always `>=` or `<=`
-  the other); raw floats and float bit patterns last. Ties keep the caller's order.
+  the other); raw floats and float bit patterns last. Ties go to the column whose own history costs less on
+  the first 257 rows (the bits of each step in its stored units: ticks at its scale, for raw floats units of
+  the last place; for other columns the rows that differ from the row before), then to the caller's order.
+  The planner may then move a column behind another for a relation between the two (5.4).
 - `STRING`, `BINARY` and `FIXED_BINARY` (stored as `STR`): a text form when the sample fits one (1.6).
 - `AURA_REL_SCALE` states a float column's scale (`0..18`, values off it are exceptions; or 255, raw).
 - Then the predictors and contexts are planned (5.4) on the converted sample.
@@ -254,7 +257,7 @@ smallest valid file is 48 bytes (`AURA_MIN_FILE`).
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `6` (`AURA_VERSION`) |
+| 4 | version | `u8` | `7` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the header that follows |
@@ -293,7 +296,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `axis` | `u8` | `0` parent, `1` child |
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
 | `column_flags` | `u8` | 5.3 |
-| `pred_op` | `u8` | Predictor, `0 ..= 15` (5.1) |
+| `pred_op` | `u8` | Predictor, `0 ..= 16` (5.1) |
 | `ref_a` | `u16` | Reference column A, or `0xFFFF` |
 | `ref_b` | `u16` | Reference column B, or `0xFFFF` |
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
@@ -313,7 +316,7 @@ header. The reader checks the same rules on the header it parsed and refuses the
 not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is not `BYTES16`.
 
 1. `1 <= num_columns <= AURA_MAX_COLUMNS`, `num_groups <= 8`.
-2. For every column: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 15` or
+2. For every column: `phys_kind <= 4`; `axis <= 1`; `scale <= 18` or `scale == 255`; `pred_op <= 16` or
    `pred_op == 255` (AUTO); `ctx_mode <= 6` or `ctx_mode == 255` (AUTO); no flag bits other than `0x7F`; `F32` only on `INT64`.
 3. `ref_a`, `ref_b`, `ctx_column` and `cond_column` are each `0xFFFF` or less than `i`. A column only refers to
    earlier columns, so columns can be decoded in index order.
@@ -330,7 +333,8 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
 10. A `BYTES16` column has `pred_op` `RAW` (or AUTO before planning).
 11. A `FLIP` column has kind `BOOL`.
 12. If `ctx_mode` is not `NONE`, AUTO or `DEPTH8` and `ctx_column != 0xFFFF`, then `REF_OK(ctx_column)`.
-13. If `ctx_mode` is `DT_FLIP4` and `ref_a != 0xFFFF`, then `REF_OK(ref_a)`.
+13. If `ctx_mode` is `DT_FLIP4` and `ref_a != 0xFFFF`, then `REF_OK(ref_a)`. A `FOLLOW` column has `ref_b == 0xFFFF`
+    and `ref_a == 0xFFFF` or `REF_OK(ref_a)`.
 14. An `OMIT_WHEN_ZERO` column has `REF_OK(cond_column)`, `pred_op` `RAW` or `DIFF` (or AUTO before
     planning), and a kind other than `BYTES16`.
 15. If there is a time column, it is a valid column index, on the parent axis, of kind `INT64` or `FLOAT64`,
@@ -424,7 +428,7 @@ before it.
 A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 91 bytes:
 
 ```text
-00  41 55 52 41 06 00 01 00 1c 00 00 00 ed ba 15 4e   "AURA", version 6, flags 0, 1 column, header_len 28, header CRC
+00  41 55 52 41 07 00 01 00 1c 00 00 00 78 6e 65 db   "AURA", version 7, flags 0, 1 column, header_len 28, header CRC
 10  80 80 04                                          block_target = 65536
 13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
 18  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
@@ -484,6 +488,7 @@ messages still decide the book of the next block).
 | `STEP`, `SIGNED_STEP`, `DIFF_PREV`, `DELTA_DIFF` | `sv x[0]` |
 | `FLIP` | `u8 x[0]` (0 or 1) |
 | `GRID` | `sv x[0]`, then `sv x[1]` if `n(i) >= 2` |
+| `FOLLOW` | `u8 form` (`0 ..= 3`, 5.1), then by form: 0 `sv x[0]`; 1 `sv x[0]`, `sv y`; 2 `sv up`, `sv down`, `sv x[0]`, `uv m` (`m <= n(i) - 1`); 3 `sv up`, `sv down`, `sv x[0]`. Forms 2 and 3 need `ref_a != 0xFFFF` |
 | others | none |
 
 After them, a column whose `pred_op` is `DIFF`, `DIFF_PREV`, `CLAMP_HI`, `CLAMP_LO`, `PRODUCT` or
@@ -509,7 +514,7 @@ the length prefixes.
 How nulls are stored depends on the predictor (`column_null_lane`):
 
 - `NULLABLE` and `pred_op` one of `STEP`, `GRID`, `SIGNED_STEP`, `FLIP`, `DIFF_PREV`, `CLAMP_HI`,
-  `CLAMP_LO`, `PRODUCT`, `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF`, `FLOAT_EXPR` (and not `OMIT_WHEN_ZERO`): a separate
+  `CLAMP_LO`, `PRODUCT`, `KEY_STEP`, `KEY_STATE`, `DELTA_DIFF`, `FLOAT_EXPR`, `FOLLOW` (and not `OMIT_WHEN_ZERO`): a separate
   *null lane* of `n` items, each 0 (valid) or
   1 (null), comes right before the value lane. It has no contexts.
 - `RAW` and `DIFF` (not `OMIT_WHEN_ZERO`): nulls are in-band. The value lane is coded with one special
@@ -646,6 +651,7 @@ and `ref_b`. All operations wrap modulo 2^64. The *lane items* are the residuals
 | 13 | `KEY_STATE` | `n` | per key, as `STATE` (below) | per key, as `STATE` (below) |
 | 14 | `DELTA_DIFF` | `n-1` | `r[k-1] = (x[k] - x[k-1]) - (S(a[k]) - S(a[k-1]))`, `k >= 1` | `x[0]` = seed; `x[k] = x[k-1] + S(a[k]) - S(a[k-1]) + r[k-1]` |
 | 15 | `FLOAT_EXPR` | `n` | `r[k] = ord(x[k]) - ord(pred_e(k))` | `x[k] = unord(ord(pred_e(k)) + r[k])` |
+| 16 | `FOLLOW` | by form | below | below |
 
 Item counts are never negative: `n-1` and `n-2` mean `max(n-1, 0)` and `max(n-2, 0)`. `max` and `min`
 compare signed `int64` values. Seeded predictors restart at every block from the seeds of 4.3.
@@ -689,6 +695,28 @@ inverse); for `F32` the ordinals are 32-bit and the residual is their difference
 mapping is a bijection on all bit patterns, so every value, `-0.0`, infinities and NaN payloads included,
 comes back exactly.
 
+**Two values (`FOLLOW`).** A column that holds at most two values in a block (a trade's side, a flag, a
+dictionary column of two entries) is stored in one of four forms, chosen per block and named by the block's
+`form` seed (4.3). With `u(k)` the *rule* on row `k >= 1`: `up` if `a[k] > a[k-1]`, `down` if `a[k] < a[k-1]`,
+else `x[k-1]` (signed `int64` compares of `ref_a`'s stored values):
+
+| Form | Items | Residual (writer) | Reconstruction (reader) |
+|---:|---|---|---|
+| 0 steps | `n-1` | `r[k-1] = x[k] - x[k-1]` | as `STEP` |
+| 1 changes | `n-1` | `r[k-1] = (x[k] != x[k-1])` | `x[0]` = seed; `x[k] = x[k-1] XOR ((r[k-1] AND 1) ? x[0] XOR y : 0)` |
+| 2 gaps | `m` | the rows `k >= 1` with `x[k] != u(k)`, as gaps: `row(e) = row(e-1) + 1 + r[e]`, `row(-1) = 0` | `x[0]` = seed; `x[k] = u(k) XOR (f(k) ? up XOR down : 0)`, `f(k)` = row `k` is listed |
+| 3 flags | `n-1` | `r[k-1] = (x[k] != u(k))` | as form 2 with `f(k) = r[k-1] AND 1` |
+
+Every value of a block in forms 1 to 3 is one of two (`x[0]` and `y`; `up` and `down`), so a changed or listed
+row takes the other one. A form-2 gap is non-negative and every listed row is below `n`; the reader refuses a
+lane that breaks this. The lane of forms 0, 1 and 3 takes the column's contexts (5.2); the gap lane has none.
+Forms 2 and 3 decode no lane item per row of a block where the rule holds: the reader fills the column with
+compares on the already decoded reference and patches the listed rows.
+
+The reference writer (`follow_block`) takes form 0 when the block holds more than two values. Otherwise it
+takes the planned form (2 or 3 with a reference, else 1), with `up` and `down` the assignment of the two
+values that fails on fewer rows, when the rule fails on fewer rows than the column changes on; else form 1.
+
 **Reference shift.** Related columns are often related up to a power of ten: a notional is price times size
 at whatever tick sizes the source used, one timestamp is in milliseconds and another in microseconds. Each
 block therefore stores, for these five predictors, a decimal shift `k` (4.3) that moves the references into
@@ -719,7 +747,7 @@ A context mode splits a lane's items into a small number of classes, and the lan
 statistics per class (6.6). Contexts depend only on values the reader has already decoded, so they can
 always be rebuilt before the lane is decoded.
 
-The context of lane item `j` is computed from row `idx = j + seeded`, where `seeded` is 1 for `STEP`,
+The context of lane item `j` is computed from row `idx = j + seeded`, where `seeded` is 1 for `STEP`, `FOLLOW`,
 `SIGNED_STEP`, `FLIP`, `DIFF_PREV` and `DELTA_DIFF`, 2 for `GRID` and 0 otherwise. `c[k]` is the stored value of
 `ctx_column` at row `k` (after null filling). `build_column_ctx` defines the modes:
 
@@ -748,7 +776,7 @@ code is 2; otherwise the code is `last + 1` if `last < 4`, else 4. So the codes 
 down, flat after down, and no move yet (`td_step`).
 
 A lane gets one class (no contexts) when its mode needs `ctx_column` and `ctx_column == 0xFFFF`, when
-`DT_FLIP4` has `ref_a == 0xFFFF`, or when the lane has no items. Group-count lanes, null lanes, omit lanes,
+`DT_FLIP4` has `ref_a == 0xFFFF`, or when the lane has no items. A `FOLLOW` lane in form 2 has no contexts. Group-count lanes, null lanes, omit lanes,
 book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 
 ### 5.3 Column flags (`column_flags`)
@@ -778,7 +806,8 @@ column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNE
 holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
 with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, and `KEY_STATE` for the two
 best keys), `FLOAT_EXPR` for raw float targets with every expression over every earlier number column
-or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (64 at most),
+or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (the product `a * b` also
+when it lands within 1/16 of the value on 4 of the 8, so the coder prices a wide residual; 64 at most),
 `CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
 earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
 order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
@@ -790,7 +819,33 @@ quantity is 0 also gets `OMIT_WHEN_ZERO` candidates, its values (`RAW`, with `SH
 at least 1) or their difference from the book quantity (`DIFF`, of either sign); and, when it directly
 follows the book's columns and is not nullable, one more `STATE` column (replayed with the book, 7.6, so it
 is charged the decode work it adds to reads of the book quantity). These are priced by the coder against
-the plan above (`plan_child_level`). Column names are
+the plan above (`plan_child_level`).
+
+A column with at most two distinct values on the sample also gets `FOLLOW` candidates: its changes (form 1),
+and the rule on a reference (forms 2 and 3) found from values alone (`follow_partner`): every number column on
+its axis with more than two values is screened on 64 rows spread over the sample (the rule is checked against
+the row before, so each row can be checked alone) and kept when the rule fails on fewer of them than the
+column changes on; the 6 with the fewest failures are counted on the whole sample and the one with the fewest
+exceptions is the reference. Form 2 is charged no dependency on the reference (a whole read already decodes it,
+and the column then decodes no lane item per row where the rule holds): it is chosen when its lane is smaller on
+the sample than the changes form, and the writer's per-block rule guards every block. Form 3 is charged as usual.
+
+A relation can be used in one direction only (a column refers to earlier columns), so before the columns are
+planned the reference planner sets the stored order of related pairs (`plan_relation_order`), when the writer
+owns the order (the typed writer, every column AUTO, no groups): for a two-value column `X` and its reference
+`P` stored after it, it prices on the sample `X` by the rule after `P` against `X` on its own before `P`, with
+`P` on its own or as `SIGNED_STEP(X)`, and moves `X` directly behind `P` when the first total is smaller by at
+least 1% of `X`'s own cost. Two number columns of one series (the same kind and scale, within 1/16 of each other
+on 12 of 16 spread rows; an open and a close) are priced in both orders the same way: column `i`, its next
+series column `j` and the series column `h` before `i`, as `i` (alone or from `h`) plus `j` (alone or from `i`,
+by `DIFF` or `DIFF_PREV`) against `j` (alone or from `h`) plus `i` (alone or from `j`); `i` moves directly behind
+`j` when that is cheaper by at least 1% of `i`'s own cost (an order-0 estimate first, then the lane coder). A
+column moves at most once and never behind a column that moves. A number column `x` with a pair of number
+columns `(a, b)` whose product lands within 1/16 of `x` on 6 of 8 spread rows (`PRODUCT` at the writer's scale
+shift for a decimal `x`, `FLOAT_EXPR a * b` for a raw float `x`), `a` or `b` stored after `x`: the 6 nearest pairs
+are priced and `x` moves behind the later of the two when the product is cheaper than `x` on its own by at least
+1% (tables of at most 64 number columns; the screen is cubic in their number). The file keeps every column's caller position (3.3), so the order is invisible to
+a reader of the table. Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
 the format; any plan that satisfies 3.4 is valid.
@@ -1361,8 +1416,9 @@ A file with two groups and no `aura:book` key is read as a nested (message plus 
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 6. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 5
-are not readable by this implementation and must be written again from their source (re-encoded). Version 6
+The version byte is 7. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 6
+are not readable by this implementation and must be written again from their source (re-encoded). Version 7
+adds the predictor `FOLLOW` (16, 5.1) with its seeds (4.3). Version 6
 adds the `text_form` field to every column description (3.3), text stored as numbers (1.6) with its exception
 section (4.6), and a dictionary record for every text-form column (3.6). Version 4
 stores order books by price level number (section 7: a level table and a starting book by level number in every
@@ -1378,7 +1434,7 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 6 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+- file length at least 48; magic `"AURA"`; version 7 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
