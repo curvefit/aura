@@ -277,6 +277,13 @@ typedef struct {
 /* Decode one block:
    - Supports arbitrary column projection via `exec_mask` & `want_mask` (`skip_lane` on unset bits!)
    - Supports optional materialized `depth_k > 0` top-K L2 orderbook view emission per parent message! */
+/* aura_file_read_replay: the arrays of every block of the read (book_replay writes block ws->cur_block) */
+typedef struct ReplayOutT {
+    AuraReplayBlock *blk;
+    void           **mem;        /* per block: the one allocation that holds its arrays */
+    int64_t         *group_rows; /* rows of every group of the read */
+} ReplayOutT;
+
 typedef struct {
     int32_t  depth_k;
     int      as_float;
@@ -291,6 +298,7 @@ typedef struct {
     void    **wide_out[AURA_MAX_COLUMNS];
     uint8_t **wide_absent[AURA_MAX_COLUMNS];
     uint8_t   wide_f64[AURA_MAX_COLUMNS];
+    ReplayOutT *replay;          /* aura_file_read_replay, else NULL */
 } DepthSink;
 
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
@@ -328,9 +336,17 @@ typedef struct {
     int64_t  *bk_val;     /* per state column sc: current values at bk_val + 2 * sc * T, previous at + (2 * sc + 1) * T */
     int64_t   bk_cap;
     uint32_t *bk_stamp;   /* per level: the last message (+1) that listed it, in a block with snapshot messages */
-    uint32_t *bk_rest;    /* ... the list of resting levels, and per level whether it is in the list */
-    uint8_t  *bk_inrest;
     int64_t   stamp_cap;
+    uint32_t *bk_rest;    /* ... a list holding every resting level (T + rows) */
+    uint32_t *bk_clr;     /* ... the levels its snapshot messages cleared: (message, level) pairs */
+    int64_t   rest_cap;   /* entries of bk_rest; bk_clr has twice as many */
+    int64_t  *bk_view;    /* the depth view's book: T + 1 sizes by level number */
+    int64_t   view_cap;
+    int64_t  *msg_rows;   /* rows of every message of the block (all groups) */
+    int64_t   mrows_cap;
+    uint32_t *sz32;       /* the rows' sizes narrowed to 32 bits (the depth-1 view on the replay arrays) */
+    int64_t   sz32_cap;
+    int64_t   cur_block;  /* the block being decoded, counted from the read's first block (aura_file_read_replay) */
 } WorkerScratch;
 typedef struct {
     char    *key;
