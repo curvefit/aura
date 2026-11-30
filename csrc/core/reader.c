@@ -753,10 +753,12 @@ const void *aura_replay_group_column(const AuraReplay *r, uint32_t column, const
 AURA_TGT_AVX2_PASS static void rarr_rows_avx2_pass(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
                                                    void *oq0, void *oq1);
 #endif
-static void rarr_rows_isa(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1) {
+static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
+                          void *oq1) {
 #if defined(AURA_X86)
-    if (isa() >= ISA_AVX2) { rarr_rows_avx2_pass(A, i0, i1, ob, oa, oq0, oq1); return; }
+    if (avx2) { rarr_rows_avx2_pass(A, i0, i1, ob, oa, oq0, oq1); return; }
 #endif
+    (void)avx2;
     rarr_rows(A, i0, i1, ob, oa, oq0, oq1);
 }
 
@@ -766,19 +768,33 @@ struct AuraReplayBook {
     void             *bk;      /* the largest block's levels + 16 sizes */
     int64_t           blk;     /* the current block (nblocks: past the end) */
     int64_t           row, grp, gend, ci; /* next row, next group, end row of that group, next clear entry */
+    int64_t           cend;    /* the end row of the group of clear entry ci (the block's rows when none is left) */
+    int               avx2;    /* the instruction-set variant, read once */
 };
+
+/* cend for the clear entry ci, walking the groups from the position (each group once per block in all) */
+static void rbook_cend(AuraReplayBook *b) {
+    const AuraReplayBlock *o = &b->r->blk[b->blk];
+    if (b->ci >= o->clears) { b->cend = o->rows; return; }
+    const int64_t *gr = b->r->group_rows + o->group0;
+    int64_t g = b->grp, ge = b->gend;
+    while (g < (int64_t)o->clear_group[b->ci]) ge += gr[++g];
+    b->cend = ge;
+}
 
 /* Apply the clears of the groups that end at the position and step over them (and over empty groups) */
 static void rbook_pass_groups(AuraReplayBook *b) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int64_t *gr = b->r->group_rows + o->group0;
+    int cleared = 0;
     while (b->grp < o->groups && b->gend <= b->row) {
         int64_t k0 = b->ci;
         while (b->ci < o->clears && o->clear_group[b->ci] == (uint32_t)b->grp) b->ci++;
-        if (b->ci > k0) rarr_clear(&b->A, o->clear_index + k0, b->ci - k0);
+        if (b->ci > k0) { rarr_clear(&b->A, o->clear_index + k0, b->ci - k0); cleared = 1; }
         b->grp++;
         if (b->grp < o->groups) b->gend += gr[b->grp];
     }
+    if (cleared) rbook_cend(b);
 }
 
 static void rbook_load(AuraReplayBook *b, int64_t blk) {
@@ -796,6 +812,7 @@ static void rbook_load(AuraReplayBook *b, int64_t blk) {
     A->bk = b->bk;
     rarr_load(A, o->start);
     b->gend = o->groups ? b->r->group_rows[o->group0] : 0;
+    rbook_cend(b);
     rbook_pass_groups(b);
 }
 
@@ -808,6 +825,7 @@ int aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out) {
     b->bk = replay_alloc(8 * (size_t)(maxl + 16));
     if (!b->bk) { free(b); return AURA_ERR_NOMEM; }
     b->r = r;
+    b->avx2 = isa() >= ISA_AVX2;
     rbook_load(b, 0);
     *out = b;
     return AURA_OK;
@@ -831,24 +849,20 @@ int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index,
     if (!b || n < 0 || (bid_index && (!ask_index || !bid_size || !ask_size))) return AURA_ERR_ARGS;
     if (!rbook_next_block(b)) return 0;
     const AuraReplayBlock *o = &b->r->blk[b->blk];
-    const int64_t *gr = b->r->group_rows + o->group0;
     const size_t es = o->size_width == 32 ? 4 : 8;
     int64_t done = 0, end = b->row + n < o->rows ? b->row + n : o->rows;
     while (b->row < end) {
         /* to the end of the next group with clears at most */
-        int64_t e = end;
-        if (b->ci < o->clears) {
-            int64_t g = b->grp, ge = b->gend;
-            while (g < (int64_t)o->clear_group[b->ci]) ge += gr[++g];
-            if (ge < e) e = ge;
-        }
+        const int64_t e = b->cend < end ? b->cend : end;
         if (e > b->row)
-            rarr_rows_isa(&b->A, b->row, e, bid_index ? bid_index + done : NULL, ask_index ? ask_index + done : NULL,
+            rarr_rows_isa(&b->A, b->avx2, b->row, e, bid_index ? bid_index + done : NULL, ask_index ? ask_index + done : NULL,
                           bid_size ? (uint8_t *)bid_size + es * (size_t)done : NULL,
                           ask_size ? (uint8_t *)ask_size + es * (size_t)done : NULL);
         done += e - b->row;
         b->row = e;
-        rbook_pass_groups(b);
+        /* groups are passed only where one has clears (cend) or at the block's end; the position's group is
+           brought up to date when it is asked for (no group without clears is passed by then) */
+        if (b->row >= b->cend) rbook_pass_groups(b);
     }
     return done;
 }
@@ -856,17 +870,20 @@ int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index,
 int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n) {
     if (!b || n < 0) return AURA_ERR_ARGS;
     if (n == 0 || !rbook_next_block(b)) return 0;
+    rbook_pass_groups(b);
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int64_t *gr = b->r->group_rows + o->group0;
     const int64_t g0 = b->grp, gt = b->grp + n < o->groups ? b->grp + n : o->groups;
     int64_t e = b->gend; /* the end row of group gt - 1 */
     for (int64_t g = b->grp + 1; g < gt; g++) e += gr[g];
     if (e > b->row) aura_replay_book_rows(b, e - b->row, NULL, NULL, NULL, NULL);
+    rbook_pass_groups(b);
     return b->grp - g0;
 }
 
 int aura_replay_book_best(const AuraReplayBook *b, AuraBest *out) {
     if (!b || !out) return AURA_ERR_ARGS;
+    if (b->blk < b->r->nblocks) rbook_pass_groups((AuraReplayBook *)b); /* the position's group, lazily */
     memset(out, 0, sizeof(*out));
     out->block = b->blk;
     out->row = b->row;

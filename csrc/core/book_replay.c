@@ -485,36 +485,33 @@ static inline __attribute__((always_inline)) void rarr_rebest(RArr *A, const int
     A->q1 = A->b1 < A->nt ? RA_BK(A, vw, A->b1) : 0;
 }
 
-/* One row, scalar: the store, a select per side for a row that rests below the best, the rare branch when the row
-   empties a best (the walk upward). */
-#define RA_STEP(A, iw, vw, i, b0, b1, q0, q1)                                                                       \
-    do {                                                                                                            \
-        const int64_t n_ = RA_IDX(A, iw, i), v_ = RA_SZ(A, vw, i);                                                 \
-        RA_SET(A, vw, n_, v_);                                                                                      \
-        const int r_ = v_ > 0;                                                                                      \
-        if (__builtin_expect((!r_) & ((n_ == b0) | (n_ == b1)), 0)) {                                               \
-            if (n_ == b0 && n_ < nb) { b0 = rarr_above(A, vw, b0, nb); q0 = b0 < nb ? RA_BK(A, vw, b0) : 0; }       \
-            if (n_ == b1 && n_ < nt) { b1 = rarr_above(A, vw, b1, nt); q1 = b1 < nt ? RA_BK(A, vw, b1) : 0; }       \
-        }                                                                                                           \
-        /* selects as masks the compiler cannot turn into branches (it did: 0.3 mispredicts per row) */            \
-        int64_t mb_ = -(int64_t)(r_ & (n_ < b0)), ma_ = -(int64_t)(r_ & (n_ >= nb) & (n_ < b1));                    \
-        __asm__("" : "+r"(mb_), "+r"(ma_));                                                                         \
-        b0 ^= (b0 ^ n_) & mb_;                                                                                      \
-        b1 ^= (b1 ^ n_) & ma_;                                                                                      \
-        int64_t e0_ = -(int64_t)((n_ == b0) & (n_ < nb)), e1_ = -(int64_t)(n_ == b1);                               \
-        __asm__("" : "+r"(e0_), "+r"(e1_));                                                                         \
-        q0 ^= (q0 ^ v_) & e0_;                                                                                      \
-        q1 ^= (q1 ^ v_) & e1_;                                                                                      \
-    } while (0)
-
-/* Rows [i0, i1), any widths, one row at a time; with outputs, the best levels and sizes after every row */
+/* One row at a time (the one-by-one apply: a caller stepping a row, the scalar pass, the rows a batch cannot take):
+   per row one store into the book; the row's side from its index (no branch on it); one rare branch for a row
+   that beats or empties the best of its side; the best levels and their sizes in registers, the size at a best
+   taken from the row when the row writes that level. With outputs, the best of each side after every row. */
 static inline __attribute__((always_inline)) void rarr_rows_scalar(RArr *A, const int iw, const int vw, int64_t i0,
                                                                     int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
                                                                     void *oq1, const int out) {
     const int64_t nb = A->nb, nt = A->nt;
     int64_t b0 = A->b0, b1 = A->b1, q0 = A->q0, q1 = A->q1;
     for (int64_t i = i0; i < i1; i++) {
-        RA_STEP(A, iw, vw, i, b0, b1, q0, q1);
+        const int64_t n = RA_IDX(A, iw, i), v = RA_SZ(A, vw, i);
+        RA_SET(A, vw, n, v);
+        const int ask = n >= nb, r = v > 0;
+        const int64_t cur = ask ? b1 : b0;
+        if (__builtin_expect((r & (n < cur)) | ((!r) & (n == cur)), 0)) {
+            /* the best of the row's side moves: to the row's level, or (emptied) up to the next resting one */
+            const int64_t nbest = r ? n : rarr_above(A, vw, n, ask ? nt : nb);
+            const int64_t nq = r ? v : (nbest < (ask ? nt : nb) ? RA_BK(A, vw, nbest) : 0);
+            if (ask) { b1 = nbest; q1 = nq; } else { b0 = nbest; q0 = nq; }
+        } else {
+            /* a row on its side's best level sets that size (masks: the compiler made branches of selects here) */
+            int64_t e = -(int64_t)(n == cur), sa = -(int64_t)ask;
+            __asm__("" : "+r"(e), "+r"(sa));
+            const int64_t e1 = e & sa, e0 = e ^ e1;
+            q0 ^= (q0 ^ v) & e0;
+            q1 ^= (q1 ^ v) & e1;
+        }
         if (out) {
             const int64_t o = i - i0;
             ob[o] = (uint32_t)b0;
@@ -630,7 +627,7 @@ static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_
    or nt (no ask) on an empty side; the matching size is 0. */
 static void rarr_rows(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1) {
 #if defined(AURA_X86) && defined(AURA_VARIANT)
-    if (A->iw == 16 && A->vw == 32 && A->nt < 65536) {
+    if (A->iw == 16 && A->vw == 32 && A->nt < 65536 && i1 - i0 >= 8) {
         if (ob) rarr_rows_avx2(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, 1);
         else rarr_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, 0);
         return;
