@@ -791,6 +791,7 @@ static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, 
     AuraColIn cin = {vals, (flags & AURA_COL_NULLABLE) ? nulls : NULL, (uint8_t)as_f64, NULL};
     BufW out = {0};
     int64_t mn = 0, mx = 0, bytes = -1;
+    g_plan_work.rows += (uint64_t)(n > 0 ? n : 0); /* the rows coded below */
     if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, table_rows) == AURA_OK &&
         encode_block(ps, NULL, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
         bytes = out.len;

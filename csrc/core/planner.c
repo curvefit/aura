@@ -127,14 +127,15 @@ static int extract_col_i64(const AuraColumn *sl, const AuraColIn *in, int64_t of
     return 0;
 }
 
-typedef struct { uint64_t screened, estimated, priced; } PlanWork;
+typedef struct { uint64_t screened, estimated, priced, rows; } PlanWork;
 static _Thread_local PlanWork g_plan_work; /* counts since the thread started: aura_plan_work */
 
-void aura_plan_work(uint64_t out[3]) {
+void aura_plan_work(uint64_t out[4]) {
     if (!out) return;
     out[0] = g_plan_work.screened;
     out[1] = g_plan_work.estimated;
     out[2] = g_plan_work.priced;
+    out[3] = g_plan_work.rows;
 }
 
 /* Score order-0 bit cost (entropy + escape bits) of residual array r[0..n) in <20 us! */
@@ -143,6 +144,7 @@ void aura_plan_work(uint64_t out[3]) {
    top one) plus the raw bits below it */
 static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
     if (n <= 0) return 0.0;
+    g_plan_work.rows += (uint64_t)n;
     hht_clear(ht);
     int64_t raw_bits = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -559,6 +561,7 @@ static int64_t plan_lane_bytes(const int64_t *r, const uint8_t *spc, int nsp, in
     BufW w = {0};
     int64_t len = INT64_MAX;
     g_plan_work.priced++;
+    g_plan_work.rows += (uint64_t)(m > 0 ? m : 0);
     if (enc_lane_int(&w, r, nsp ? spc : NULL, nsp, nctx > 1 ? ctx : NULL, nctx, m, 1, profile) == 0 && !w.err) len = w.len;
     free(w.data);
     return len;
