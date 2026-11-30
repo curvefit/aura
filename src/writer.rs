@@ -784,7 +784,9 @@ impl WriteOptions {
     /// Write with a saved plan (the text of [`File::plan`](crate::File::plan) or [`suggest`]): the table is
     /// stored exactly the way the plan says and nothing is discovered. The plan must name the table's columns
     /// with their types. A plan made for other data stores every value exactly; it only costs size. The block
-    /// size and the profile come from the plan, and stated relations are not used.
+    /// size and the profile come from the plan, and stated relations are not used. The plan of an order book
+    /// carries its roles (time, side and its two values, price, quantity, snapshot flag, a folded wide table):
+    /// the file is that book again, with the coding of its columns planned from the rows.
     pub fn plan(mut self, text: &str) -> Self {
         self.plan = Some(text.to_string());
         self

@@ -17,7 +17,9 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   (`aura plan export FILE`, `aura.plan`, `aura_file_plan` / `aura_plan_text`), parsed back (`aura_plan_parse`)
   and used to write other tables with the same columns without discovery (`aura write --plan`, `plan=`,
   `WriteOptions::plan`): the same table gives the same bytes, a table the plan does not suit is stored exactly
-  and only larger. Relations can be stated per column (`relations=`, `--relation`, `WriteOptions::predict`:
+  and only larger. A book's plan carries the book decision (the roles, the side values, a folded wide table):
+  writing with it gives that book again, with the coding of its columns planned from the rows. A stored name
+  with a zero byte is refused when a file is opened. Relations can be stated per column (`relations=`, `--relation`, `WriteOptions::predict`:
   a predictor with its reference columns, plain, a scale, the time column), discovery can be switched off
   (`discover=False`, `--no-discover`: stated relations and plain columns only), and `aura suggest` /
   `aura.suggest` show what discovery finds, with the bytes per row each relation saves and the decode work it

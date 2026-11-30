@@ -49,7 +49,8 @@ not read by this tool: write them with the Python package.
 
 More write options: --plan FILE (a saved plan: an .aura file, whose plan is used, or the text of `aura plan
 export` or `aura suggest`; the table is stored the way the plan says and nothing is discovered; the plan must
-name the table's columns with their types; a plan made for other data costs size, never data),
+name the table's columns with their types; a plan made for other data costs size, never data; the plan of an
+order book carries its roles, so the output is that book again),
 --relation 'COL=PRED(REF,REF)' (a predictor you know, by the names `aura info` prints, like 'ask=diff(bid)' or
 'mid=float_expr(bid,ask)'; may repeat), --plain COL, --scale COL=N (a float column's decimals),
 --no-discover (only stated relations; every other column is stored plain; --discover asks for discovery, which

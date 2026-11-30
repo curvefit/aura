@@ -240,6 +240,10 @@ struct TypedIn {
     /* a saved plan (AuraWriteOptions.plan): the file is written with its column descriptions, nothing is discovered */
     AuraSchema    *saved;
     AuraDerived   *saved_derived;
+    /* a saved plan of an order book (saved_fit_book): its roles are taken as stated and the coding is planned again;
+       the plan is kept for the marks of who decided each role (book_plan_marks) */
+    AuraSchema    *book_plan;
+    AuraDerived   *book_plan_derived;
     uint32_t      *saved_at;      /* per caller column: its stored column in the plan */
     /* stated relations (AURA_REL_PREDICT, AURA_REL_PLAIN), per caller column */
     int16_t       *rel_op;        /* the stated predictor, or -1 */
@@ -347,6 +351,7 @@ static void typed_free(TypedIn *t) {
     free(t->tf_prev); free(t->tf_prev16);
     free(t->role);
     free(t->saved); free(t->saved_derived); free(t->saved_at);
+    free(t->book_plan); free(t->book_plan_derived);
     free(t->rel_op); free(t->rel_a); free(t->rel_b); free(t->rel_plain);
     free(t->bmemo);
     free(t->bscale);
@@ -515,11 +520,106 @@ static int saved_fit(TypedIn *t) {
     return rc;
 }
 
-/* A saved plan of an order book */
+/* A saved plan of an order book (docs/SPEC.md 5.5) carries the book decision, not the coding. The roles its file was
+   written with, stated or found then, are taken as stated: the time column (or that there is none), the side with
+   the two values that mean bid and ask, the price, the quantity, the snapshot flag (or that there is none), the
+   message and level columns; a wide snapshot table is folded. How the book's columns are coded is planned again
+   from the rows: the same rows give the same choices, so the plan's own table gives the plan's file byte for byte.
+   The table must have the plan's columns (by name, with their types); what the caller's flags and relations say
+   about a book is not used. */
 static int saved_fit_book(TypedIn *t) {
-    (void)t;
-    return terr(AURA_ERR_PLAN, "the saved plan is the plan of an order book: writing a book with a saved plan is not "
-                "supported; write it with its roles stated");
+    const AuraSchema *sv = t->saved;
+    const AuraDerived *sd = t->saved_derived;
+    int wide = 0, flat = 0, has_snapshot = 0;
+    for (uint32_t k = 0; k < sv->num_derived; k++) {
+        const uint8_t r = sd[k].role & AURA_ROLE_MASK;
+        wide |= r == AURA_ROLE_LEVEL_VALUE;
+        flat += r == AURA_ROLE_SIDE;
+    }
+    if (sv->num_groups != 2 || (wide != 0) == (flat != 0) || flat > 1)
+        return terr(AURA_ERR_PLAN, "the saved plan cannot be used: it is not the plan of an order book this release "
+                    "writes (two groups, and a side column or the level columns of a wide snapshot table)");
+    t->flags &= ~(uint32_t)(AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS | AURA_W_NO_TIME);
+    t->flags |= wide ? AURA_W_FOLD_SNAPSHOTS : AURA_W_BOOK;
+    uint32_t want = sv->num_derived, got = 0;
+    for (uint32_t j = 0; j < sv->num_columns; j++) want += !(sv->columns[j].role & AURA_ROLE_HIDDEN);
+    for (uint32_t c = 0; c < t->n; c++) {
+        const AuraLogical *lg = NULL;
+        uint8_t role = 0;
+        const AuraDerived *side = NULL;
+        for (uint32_t j = 0; j < sv->num_columns && !lg; j++)
+            if (!(sv->columns[j].role & AURA_ROLE_HIDDEN) && !strcmp(sv->columns[j].name, t->names[c])) {
+                lg = &sv->columns[j].logical;
+                role = sv->columns[j].role & AURA_ROLE_MASK;
+                if (sv->ts_column == (int32_t)j) role = AURA_ROLE_TIME;
+            }
+        for (uint32_t k = 0; k < sv->num_derived && !lg; k++)
+            if (!strcmp(sd[k].name, t->names[c])) {
+                lg = &sd[k].logical;
+                if ((sd[k].role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) side = &sd[k];
+            }
+        if (!lg)
+            return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' of the table is not in the plan", t->names[c]);
+        if (!same_logical(lg, &t->types[c])) {
+            char have[96], plan[96];
+            type_text(&t->types[c], have, sizeof have);
+            type_text(lg, plan, sizeof plan);
+            return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' is %s in the table and %s in the plan",
+                        t->names[c], have, plan);
+        }
+        got++;
+        if (role == AURA_ROLE_TIME) t->time_stated = (int32_t)c;
+        else if (!wide && role >= AURA_ROLE_PRICE && role <= AURA_ROLE_LEVEL) {
+            t->role[c] = role;
+            has_snapshot |= role == AURA_ROLE_SNAPSHOT;
+        }
+        if (side) {
+            /* the side and its two values, in the column's type (AuraDerived.value) */
+            const uint8_t ty = t->types[c].type;
+            t->role[c] = AURA_ROLE_SIDE;
+            for (int v = 0; v < 2; v++) {
+                AuraValue *x = &t->side_v[v];
+                memset(x, 0, sizeof *x);
+                const uint8_t len = side->value_len[v];
+                if (ty == AURA_T_BOOL) {
+                    x->kind = AURA_V_BOOL;
+                    x->i = len ? side->value[v][0] != 0 : 0;
+                } else if (lt_int(ty)) {
+                    uint64_t u = 0;
+                    for (int b = 0; b < 8 && b < len; b++) u |= (uint64_t)side->value[v][b] << (8 * b);
+                    x->kind = AURA_V_UINT;
+                    x->u = u;
+                } else {
+                    if (len >= AURA_MAX_NAME)
+                        return terr(AURA_ERR_PLAN, "the saved plan is damaged (a side value of %u bytes)", len);
+                    memcpy(t->side_text[v], side->value[v], len);
+                    x->kind = AURA_V_BYTES;
+                    x->text = (const char *)t->side_text[v];
+                    x->len = len;
+                }
+            }
+            t->side_values = 1;
+        }
+    }
+    if (got != want) {
+        /* the first column of the plan the table does not have */
+        for (uint32_t j = 0; j < sv->num_columns + sv->num_derived; j++) {
+            const char *nm = j < sv->num_columns ? sv->columns[j].name : sd[j - sv->num_columns].name;
+            uint32_t c = 0;
+            if (j < sv->num_columns && (sv->columns[j].role & AURA_ROLE_HIDDEN)) continue;
+            while (c < t->n && strcmp(t->names[c], nm)) c++;
+            if (c == t->n)
+                return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: the plan's column '%s' is not in the table", nm);
+        }
+        return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: the plan names a column twice");
+    }
+    if (t->time_stated < 0) t->flags |= AURA_W_NO_TIME; /* the plan's book has no time column */
+    if (!wide && !has_snapshot) t->none_snapshot = 1;    /* nor a snapshot flag: none is looked for */
+    t->book_plan = t->saved;
+    t->book_plan_derived = t->saved_derived;
+    t->saved = NULL;
+    t->saved_derived = NULL;
+    return AURA_OK;
 }
 
 /* ---- Open ----------------------------------------------------------------------------------------------- */
@@ -577,8 +677,9 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
         t->stated_scale[i] = -1;
     }
     /* a saved plan states everything: the relations are not used (precedence: plan > relation > discovery) */
-    if (t->saved && (rc = saved_fit(t)) != AURA_OK) return rc;
-    for (uint32_t r = 0; !t->saved && r < t->nrel; r++) {
+    const int planned = t->saved != NULL; /* a book's plan is not kept as t->saved (saved_fit_book) */
+    if (planned && (rc = saved_fit(t)) != AURA_OK) return rc;
+    for (uint32_t r = 0; !planned && r < t->nrel; r++) {
         const AuraRelation *rel = &t->rel[r];
         int32_t c = -1;
         for (uint32_t i = 0; rel->column && i < t->n; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
@@ -659,7 +760,7 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
             return rc;
         }
     }
-    if (!t->saved && (rc = stated_check(t)) != AURA_OK) return rc;
+    if (!planned && (rc = stated_check(t)) != AURA_OK) return rc;
     /* a book holds every row until finish; so does a table whose names and types lay out a wide snapshot table */
     int flat_stated = t->side_values != 0;
     for (uint32_t c = 0; c < t->n; c++)

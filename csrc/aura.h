@@ -495,7 +495,10 @@ typedef struct {
                                          control characters); NULL = none */
     const uint8_t      *plan;         /* a saved plan (aura_file_plan, aura_plan_parse, aura_writer_plan): the file is
                                          written with it and nothing is discovered. Its block rows and profile replace
-                                         the two fields above, and the relations are not used. NULL = none */
+                                         the two fields above, and the relations are not used. A book's plan gives the
+                                         book decision (the roles, the side values, a folded wide table: AURA_W_BOOK,
+                                         AURA_W_FOLD_SNAPSHOTS and AURA_W_NO_TIME come from it) and the coding of the
+                                         book's columns is planned again (docs/SPEC.md 5.5). NULL = none */
     int64_t             plan_len;
 } AuraWriteOptions;
 

@@ -237,6 +237,30 @@ fn rust_writes_the_bytes_python_writes() {
         want("book"),
         "a book through the book input"
     );
+    // the book's plan carries the book decision: a plain write call with it gives the same file
+    let plan = aura::File::from_bytes(bytes.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    let again = aura::write_to_vec_with(&book, &WriteOptions::new().plan(&plan)).unwrap();
+    assert_eq!(sha256_hex(&again), want("book"), "a book from its plan");
+    // and through the command line tool: the book file as input and as --plan
+    let dir = std::env::temp_dir().join(format!("aura-book-plan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::write(p("book.aura"), &bytes).unwrap();
+    cli(&[
+        "write",
+        &p("book.aura"),
+        &p("again.aura"),
+        "--plan",
+        &p("book.aura"),
+    ]);
+    assert_eq!(
+        sha256_hex(&std::fs::read(p("again.aura")).unwrap()),
+        want("book"),
+        "aura write --plan of a book"
+    );
 }
 
 /// `lcg` of python/tests/test_plans.py: n numbers 0 .. 2^31 - 1 from one linear congruential generator

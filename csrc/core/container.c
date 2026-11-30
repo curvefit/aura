@@ -148,6 +148,7 @@ static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *met
     for (int g = 0; g < s->num_groups; g++) {
         uint64_t gl = br_uv(hr);
         if (hr->err || gl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)gl) return AURA_ERR_CORRUPT;
+        if (gl && memchr(hr->p, 0, (size_t)gl)) return AURA_ERR_CORRUPT; /* a name holds no zero byte */
         memcpy(s->group_names[g], hr->p, (size_t)gl);
         s->group_names[g][gl] = '\0';
         hr->p += gl;
@@ -182,6 +183,7 @@ static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *met
         AuraColumn *sl = &s->columns[i];
         uint64_t nl = br_uv(hr);
         if (hr->err || nl == 0 || nl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        if (memchr(hr->p, 0, (size_t)nl)) return AURA_ERR_CORRUPT; /* a name holds no zero byte: it is a C string to every caller */
         memcpy(sl->name, hr->p, (size_t)nl);
         sl->name[nl] = '\0';
         hr->p += nl;
@@ -213,6 +215,7 @@ static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *met
         AuraDerived *e = &(*derived)[k];
         uint64_t nl = br_uv(hr);
         if (hr->err || nl == 0 || nl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        if (memchr(hr->p, 0, (size_t)nl)) return AURA_ERR_CORRUPT; /* a name holds no zero byte: it is a C string to every caller */
         memcpy(e->name, hr->p, (size_t)nl);
         hr->p += nl;
         uint64_t pos = br_uv(hr);

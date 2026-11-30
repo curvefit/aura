@@ -324,7 +324,7 @@ The header follows the plan text. Its fields, in order:
 |---|---|---|
 | `block_target` | `uv` | Maximum parent rows per block, `1 ..= 2^24` (default 65536) |
 | `num_groups` | `u8` | `0 ..= 8` |
-| groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes), direction (`u8`, read as `int8`) |
+| groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes, none of them zero), direction (`u8`, read as `int8`) |
 | `ts_column` | `u16` | Time column number, or `0xFFFF` for none |
 | `key_mode` | `u8` | The book type (7.1): `AURA_KEY_NONE` = 0 (no book), `AURA_KEY_GROUP_PRICE` = 1 (L2 price-level book) |
 | `profile` | `u8` | The encoder profile the file was written with: `0` fast, `1` default, `2` small. A reader does not need it (every lane states its coder); a saved plan carries it so that a table written with the plan gets the same bytes (5.5) |
@@ -344,7 +344,7 @@ not required to be unique. The header holds no string-dictionary data.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | `uv` length `1 ..= 63`, then the bytes | Column name |
+| `name` | `uv` length `1 ..= 63`, then the bytes | Column name; no zero byte (a reader refuses the file) |
 | `position` | `uv` | The column's place in the caller's table, `0 .. num_columns - 1`; the positions are a permutation |
 | `type` | `u8` | Logical type, `0 ..= 23` (1.5) |
 | type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. `FIXED_BINARY`: width `uv`. Other types: none |
@@ -1034,8 +1034,18 @@ decimal) or more rows may follow (`OMIT_WHEN_ZERO` and `SHIFT_M1` are dropped fr
 `EXCEPTIONS`, 3.4). For the table the plan was exported from both are already the plan's, so the file is the
 same, byte for byte. The writer refuses (`AURA_ERR_PLAN`) a plan that a table writer cannot make safe for any
 data: `omit_when_zero` on a text column (the text of the rows it omits would be lost, 4.5), a float time
-column at a decimal scale (a time column takes no exceptions, 3.4), book columns in a table plan, and a book's
-plan (a book is written from its stated roles, 7.9).
+column at a decimal scale (a time column takes no exceptions, 3.4), and book columns in a table plan.
+
+**A book's plan** (a plan with groups and derived columns) carries the book decision, not the coding. Its
+roles are taken as stated, whoever decided them when the plan's file was written: the time column (or that
+there is none), the side with the two values that mean bid and ask (the derived column's `values`), the price,
+the quantity, the snapshot flag (or that there is none), the message and level columns; a plan with derived
+level columns folds a wide snapshot table (7.9). The table must have the plan's columns, the derived ones
+included and the hidden ones not, by name and type. The file is a book whatever the write call says, and the
+book's rules hold as for stated roles (a value that is not one of the two side values, a negative quantity:
+an error, nothing written). How the book's columns are coded is planned again from the rows; the same rows
+give the same choices, and the found marks of the roles (3.3) and the book flags are the plan's, so the
+plan's own table gives the plan's file, byte for byte. Block size and profile are the plan's.
 
 **A wrong plan costs size, never data.** Every predictor is verified by the encoder per block or codes a
 residual that is exact whatever the reference holds (5.1); a scale that does not fit a value sends it to the
@@ -1601,7 +1611,7 @@ listed in the header after the column descriptors (3.2):
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | `uv` length `1 ..= 63`, then the bytes | unique among all columns |
+| `name` | `uv` length `1 ..= 63`, then the bytes | unique among all columns; no zero byte |
 | `position` | `uv` | its place in the caller's table (3.4 rule 18) |
 | type | | the logical type, its parameters and `hold`, as in 3.3 (no text form) |
 | `role` | `u8` | `1` side, `8` level value; with bit `0x40` when found (3.3) |

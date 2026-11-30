@@ -232,14 +232,134 @@ def test_plan_text_round_trips_and_a_saved_plan_gives_the_same_bytes(name, profi
     assert w.finish() == b
 
 
-def test_a_saved_plan_of_a_book_is_text_too_and_writing_a_book_with_it_is_refused():
-    from test_typed import book_table
-    b = aura.write_book(None, book_table())
+def _updates(n: int, seed: int, side: str = "text") -> dict:
+    """Level updates around a slowly moving mid: time, side, price, quantity"""
+    x = lcg(4 * n, seed)
+    is_ask = x[:n] % 2 == 1
+    mid = 10_000 + np.cumsum(x[n : 2 * n] % 3 - 1)
+    price = np.where(is_ask, mid + 1 + x[2 * n : 3 * n] % 6, mid - 1 - x[2 * n : 3 * n] % 6) / 100.0
+    t = {"ts": 1_700_000_000_000 + np.cumsum(x[3 * n :] % 4), "side": np.where(is_ask, "ask", "bid").astype(object),
+         "price": price, "qty": (x[2 * n : 3 * n] // 8 % 40) * 0.5}
+    if side == "bool":
+        t = {"ts": t["ts"], "is_ask": is_ask, "price": t["price"], "qty": t["qty"]}
+    elif side == "int":
+        t["side"] = is_ask.astype(np.int64)
+    elif side == "xy":
+        t["side"] = np.where(is_ask, "y", "x").astype(object)
+    return t
+
+
+def _with_snapshot(n: int, seed: int) -> dict:
+    t = _updates(n, seed)
+    t["is_snapshot"] = np.arange(n) < 40
+    t["seq"] = np.repeat(np.arange(n // 4 + 1), 4)[:n]
+    return t
+
+
+def _no_time(n: int, seed: int) -> dict:
+    t = _updates(n, seed)
+    del t["ts"]
+    return t
+
+
+BOOK_PLANS = {
+    "nothing stated": (lambda n, s: _updates(n, s), {}),
+    "every role stated": (lambda n, s: _updates(n, s), dict(ts="ts", side="side", price="price", qty="qty", snapshot=False)),
+    "a boolean side": (lambda n, s: _updates(n, s, "bool"), {}),
+    "an integer side": (lambda n, s: _updates(n, s, "int"), {}),
+    "stated side values": (lambda n, s: _updates(n, s, "xy"), dict(side_values=("x", "y"))),
+    "a snapshot flag and a message column": (_with_snapshot, dict(message_columns=["seq"])),
+    "no time column": (_no_time, dict(ts=False)),
+}
+
+
+@pytest.mark.parametrize("case", list(BOOK_PLANS))
+def test_a_book_plan_carries_the_book_decision(case):
+    """The plan of a book gives the same file for the same table, and a book with the plan's roles for other rows"""
+    make, stated = BOOK_PLANS[case]
+    t = make(5000, 1)
+    b = aura.write_book(None, t, **stated)
     text = aura.plan(b)
-    assert "book=price groups=bids:-1,asks:1" in text and 'derived side: string role=side,found pos=1 values="bid","ask"' in text
-    assert text_of(parse(text)) == text
-    with pytest.raises(aura.AuraError, match="plan of an order book"):
-        aura.write_bytes(book_table(), plan=text)
+    assert " book=price groups=bids:-1,asks:1" in text and "\nderived " in text and text_of(parse(text)) == text
+    assert aura.write_bytes(t, plan=text) == b                       # a plain write call: the plan says it is a book
+    assert aura.write_bytes(t, plan=text, fold=True, ts=False) == b  # what the call says about a book is not used
+    other = make(3000, 2)
+    o = aura.write_bytes(other, plan=text)
+    assert o == aura.write_book(None, other, **stated)
+    i, want = aura.info(o), aura.info(b)
+    assert i["order_book"] and i["book_roles"] == want["book_roles"]
+    assert_tables_identical(aura.read_table(o), aura.read_table(aura.write_bytes(other)))
+
+
+def test_a_changed_book_plan_costs_size_or_is_refused_never_data():
+    """Every line and word of a book's plan changed for another of its own: a plan the writer takes stores the
+    table exactly (as a book or not), the others are errors"""
+    t = _with_snapshot(600, 5)
+    base = aura.plan(aura.write_book(None, t, message_columns=["seq"]))
+    want = aura.read_table(aura.write_bytes(t))
+    words = sorted({w for ln in base.splitlines() for w in ln.split(" ")[1:] if "=" in w})
+    x = lcg(4000, 77)
+    written = refused = 0
+    for k in range(1000):
+        lines = base.splitlines()
+        for m in range(1 + int(x[4 * k]) % 2):
+            li = int(x[4 * k + 1 + m]) % len(lines)
+            parts = lines[li].split(" ")
+            wi = int(x[4 * k + 2 + m]) % len(parts)
+            new = words[int(x[4 * k + 3]) % len(words)]
+            if wi == 0 or int(x[4 * k + 3]) % 7 == 0:
+                parts.append(new)  # one more field
+            elif int(x[4 * k + 3]) % 7 == 1:
+                del parts[wi]
+            else:
+                parts[wi] = new
+            lines[li] = " ".join(parts)
+        try:
+            out = aura.write_bytes(t, plan="\n".join(lines) + "\n")
+        except Exception as e:
+            assert isinstance(e, (aura.AuraError, ValueError, TypeError)), repr(e)
+            refused += 1
+            continue
+        assert_tables_identical(aura.read_table(out), want)
+        written += 1
+    assert written > 20 and refused > 20, (written, refused)
+
+
+def test_a_wide_book_plan_folds_the_table():
+    import isa_cases
+
+    w = isa_cases._wide(3000, 21)
+    for b in (aura.write_bytes(w, fold=True), aura.write_book(None, w)):
+        text = aura.plan(b)
+        assert "role=level_value" in text and aura.write_bytes(w, plan=text) == b
+    other = isa_cases._wide(2000, 22)
+    o = aura.write_bytes(other, plan=text)
+    assert aura.info(o)["book_layout"] == "wide" and o == aura.write_bytes(other, fold=True)
+    assert_tables_identical(aura.read_table(o), aura.read_table(aura.write_bytes(other)))
+
+
+def test_a_book_plan_on_a_table_it_does_not_fit_is_refused():
+    """The first mismatch is named; a table that breaks a book rule under the plan's roles is an error, never a file"""
+    text = aura.plan(aura.write_book(None, _updates(5000, 1)))
+    assert 'derived side: string role=side,found pos=1 values="bid","ask"' in text
+    t = _updates(200, 3)
+    cases = {
+        "the plan's column 'qty' is not in the table": {k: v for k, v in t.items() if k != "qty"},
+        "column 'x' of the table is not in the plan": dict(t, x=np.arange(200)),
+        "column 'price' is int64 in the table and float64 in the plan": dict(t, price=np.arange(200)),
+        "column 'side' is int64 in the table and string in the plan": dict(t, side=np.arange(200) % 2),
+        "'qty' has negative values": dict(t, qty=-t["qty"] - 1),
+        "side column 'side' has values other than the stated side values": dict(t, side=np.array(["bid", "ask", "mid", "bid"] * 50, object)),
+    }
+    for message, table in cases.items():
+        with pytest.raises(Exception, match=re.escape(message)):
+            aura.write_bytes(table, plan=text)
+    # a table plan on the book's table, and a book plan cut down to a table plan with book columns
+    with pytest.raises(aura.AuraError, match="is not in the plan"):
+        aura.write_bytes(t, plan=aura.plan(aura.write_bytes({k: v for k, v in t.items() if k != "side"})))
+    cut = "\n".join(ln for ln in text.replace(" book=price groups=bids:-1,asks:1", "").splitlines() if not ln.startswith("derived")) + "\n"
+    with pytest.raises(aura.AuraError):
+        aura.write_bytes({k: v for k, v in t.items() if k != "side"}, plan=cut)
 
 
 def test_names_that_need_quotes_round_trip():
@@ -683,6 +803,16 @@ def test_plan_text_of_files_no_writer_makes():
     rc, err = _plan_text_round_trip(twice)
     assert rc == -12 and "two columns named 'aa'" in err
     assert _plan_text_round_trip(plain) == (0, "")
+    # a zero byte in a name (a third finding): the name every caller would see is not the stored one, and the
+    # plan of the file did not read back; such a file is refused when it is opened
+    for nul in (plain[:at] + b"\0" + plain[at + 1 :], plain[: at - 1] + b"\0" + plain[at:]):
+        buf = (ctypes.c_uint8 * len(nul)).from_buffer_copy(nul)
+        f = ctypes.c_void_p()
+        assert load_lib().aura_file_open_mem(ctypes.byref(f), buf, len(nul), 0) != 0
+    book_nul = book.replace(b"\x04bids", b"\x04b\0ds")
+    buf = (ctypes.c_uint8 * len(book_nul)).from_buffer_copy(book_nul)
+    f = ctypes.c_void_p()
+    assert book_nul != book and load_lib().aura_file_open_mem(ctypes.byref(f), buf, len(book_nul), 0) != 0
 
 
 def test_a_book_has_notes_and_a_description():
