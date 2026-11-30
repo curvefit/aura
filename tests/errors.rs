@@ -144,7 +144,11 @@ fn only_regular_files_open_and_short_files_are_truncated() {
     let d = tmp_dir("regular");
     // a FIFO would block a plain open() until a writer appears
     let fifo = d.join("pipe.aura");
-    let ok = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success();
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success();
     assert!(ok, "mkfifo");
     for p in [fifo.as_path(), std::path::Path::new("/dev/null")] {
         let e = File::open(p).unwrap_err();
