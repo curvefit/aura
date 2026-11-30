@@ -1734,16 +1734,40 @@ static int plan_lag_order(const AuraSchema *s, int64_t *const *sample, const uin
      on 6 of 8 rows spread over the sample (PRODUCT for decimals, at the scale shift the writer would choose;
      FLOAT_EXPR a*b for a raw float x) is a candidate when a or b is stored after x; the PLAN_TOPK nearest are
      priced by the lane coder against x on its own, and x moves behind the later of the two when the product is
-     cheaper by at least 1% (the two must not move themselves). Work bound: N^2/2 pairs of 8 rows per column,
-     so only for tables of at most PLAN_PRODUCT_COLS number columns (wider tables keep their order). */
-#define PLAN_PRODUCT_COLS 64 /* the cubic screen's bound: 64^3 * 8 = 2.1 M row tests at most */
+     cheaper by at least 1% (the two must not move themselves). The pairs are found as the column planner's screen
+     finds them: only for an x that varies by more than 1/16 over the 8 rows, a factor among the PLAN_FACTORS
+     columns whose ratio to x varies least there, with any other column, after a log test on the 8 rows; the
+     references of a raw float that is an expression of others (within 64 ULP on 4 of the 8 rows) are found through
+     the value index of 5 of the rows. Work per column: N ratio spreads, PLAN_FACTORS * N log tests of 8 rows, and
+     7 * 5 index lookups per float reference. */
+typedef struct { double lg[8]; uint8_t lz; } PrdLog;
+
+static int prd_rows_near(const PrdLog *x, const PrdLog *a, const PrdLog *b, int decades) {
+    const double RND = 6755399441055744.0; /* 1.5 * 2^52: (d + RND) - RND rounds d to an integer */
+    int kk[8], nk = 0, zero = 0;
+    for (int j = 0; j < 8; j++) {
+        if ((x->lz >> j) & 1) { zero += ((a->lz | b->lz) >> j) & 1; continue; }
+        double d = x->lg[j] - a->lg[j] - b->lg[j];
+        if (!(fabs(d) < 64.0)) continue;
+        double c = decades ? (d + RND) - RND : 0.0;
+        if (fabs(d - c) <= 0.03) kk[nk++] = (int)c;
+    }
+    int best = 0;
+    for (int u = 0; u < nk; u++) {
+        int m = 0;
+        for (int v = 0; v < nk; v++) m += kk[v] == kk[u];
+        if (m > best) best = m;
+    }
+    g_plan_work.screened++;
+    return best + zero;
+}
+
 static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, int64_t mp,
                               int64_t win_p, int64_t *r, uint8_t *spc, int32_t *after) {
-    uint32_t nc = s->num_columns, nnum = 0;
+    uint32_t nc = s->num_columns;
 #define PRD_OK(c) (sample[(c)] && !few[(c)] && s->columns[(c)].axis == 0 && \
                    (s->columns[(c)].phys_kind == AURA_KIND_INT64 || s->columns[(c)].phys_kind == AURA_KIND_FLOAT64))
-    for (uint32_t c = 0; c < nc; c++) nnum += PRD_OK(c);
-    if (nnum > PLAN_PRODUCT_COLS || mp < 16) return 0;
+    if (mp < 16) return 0;
     uint8_t *target = (uint8_t *)calloc(nc, 1);
     if (!target) return -1;
     for (uint32_t c = 0; c < nc; c++) if (after[c] >= 0) target[after[c]] = 1;
@@ -1754,7 +1778,35 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
     PrdPair *tops = (PrdPair *)calloc((size_t)nc * PLAN_TOPK, sizeof(PrdPair));
     int *ntops = (int *)calloc(nc, sizeof(int));
     uint8_t *factor = (uint8_t *)calloc(nc, 1); /* a factor of another column's product: it stays where it is */
-    if (!tops || !ntops || !factor) { free(tops); free(ntops); free(factor); free(target); return -1; }
+    PrdLog *lg = (PrdLog *)calloc(nc ? nc : 1, sizeof(PrdLog));
+    PlanIdx *ix[5] = {0};
+    int nix = 0;
+    int ok = tops && ntops && factor && lg;
+    for (int j = 0; j < 5 && ok; j++) ok = (ix[j] = (PlanIdx *)malloc(sizeof(PlanIdx) * (nc ? nc : 1))) != NULL;
+    if (!ok) {
+        free(tops); free(ntops); free(factor); free(target); free(lg);
+        for (int j = 0; j < 5; j++) free(ix[j]);
+        return -1;
+    }
+    for (uint32_t c = 0; c < nc; c++) {
+        if (!PRD_OK(c)) continue;
+        for (int j = 0; j < 8; j++) {
+            double v = fexpr_value(&s->columns[c], sample[c][rows[j]]);
+            lg[c].lg[j] = (v != 0.0 && isfinite(v)) ? log10(fabs(v)) : NAN;
+            if (v == 0.0) lg[c].lz |= (uint8_t)(1u << j);
+        }
+    }
+    for (int j = 0; j < 5; j++) {
+        int m = 0;
+        for (uint32_t c = 0; c < nc; c++) {
+            if (!PRD_OK(c)) continue;
+            double v = fexpr_value(&s->columns[c], sample[c][rows[j]]);
+            if (v != v) continue;
+            ix[j][m].v = v; ix[j][m].col = c; m++;
+        }
+        qsort(ix[j], (size_t)m, sizeof(PlanIdx), plan_idx_cmp);
+        nix = m;
+    }
     for (int pass = 0; pass < 2; pass++)
     for (uint32_t x = 0; x < nc; x++) {
         if (!PRD_OK(x) || after[x] >= 0 || target[x]) continue;
@@ -1764,51 +1816,111 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
         PrdPair *top = tops + (size_t)x * PLAN_TOPK;
         int ntop = ntops[x];
         if (pass == 1) goto price;
-        for (uint32_t a = 0; a < nc; a++) {
-            if (a == x || !PRD_OK(a) || after[a] >= 0 || s->columns[a].scale == 255) continue;
-            for (uint32_t b = a; b < nc; b++) {
-                if (b == x || !PRD_OK(b) || after[b] >= 0 || s->columns[b].scale == 255) continue;
-                int near = 0;
-                if (fx) {
-                    near = fexpr_near16(sx, &s->columns[a], &s->columns[b], sample[x], sample[a], sample[b], rows);
-                } else {
-                    int shift = (int)s->columns[a].scale + (int)s->columns[b].scale - (int)sx->scale;
-                    if (shift < -18 || shift > 18) continue;
-                    int ks = choose_ref_shift(AURA_OP_PRODUCT, shift, sample[x], sample[a], sample[b], 64 < mp ? 64 : mp);
-                    for (int q = 0; q < 8; q++) {
-                        int64_t k = rows[q];
-                        uint64_t d = uabs64(wdiff(sample[x][k], eval_product_pred(sample[a][k], sample[b][k], shift - ks)));
-                        near += d <= uabs64(sample[x][k]) / 16;
-                    }
-                }
-                if (near < 6) continue;
-                int pos = ntop < PLAN_TOPK ? ntop++ : PLAN_TOPK;
-                if (pos == PLAN_TOPK) { if (near <= top[PLAN_TOPK - 1].near) continue; pos = PLAN_TOPK - 1; }
-                while (pos > 0 && top[pos - 1].near < near) { top[pos] = top[pos - 1]; pos--; }
-                top[pos].near = near; top[pos].a = a; top[pos].b = b;
+        {
+            /* the factors: the columns whose ratio to x varies least over the 8 rows */
+            double lo = INFINITY, hi = -INFINITY;
+            for (int j = 0; j < 8; j++) {
+                double v = lg[x].lg[j];
+                if (v != v) continue;
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
             }
+            int varies = lg[x].lz || hi - lo > 0.0263;
+            struct { double sp; uint32_t a; } fac[PLAN_FACTORS];
+            int nf = 0;
+            for (uint32_t a = 0; a < nc && varies; a++) {
+                if (a == x || !PRD_OK(a) || after[a] >= 0 || s->columns[a].scale == 255) continue;
+                double flo = INFINITY, fhi = -INFINITY;
+                int nr = 0;
+                for (int j = 0; j < 8; j++) {
+                    double d = lg[x].lg[j] - lg[a].lg[j];
+                    if (d != d) continue;
+                    nr++;
+                    if (d < flo) flo = d;
+                    if (d > fhi) fhi = d;
+                }
+                if (nr < 4) continue;
+                double sp = fhi - flo;
+                int pos = nf < PLAN_FACTORS ? nf++ : PLAN_FACTORS;
+                if (pos == PLAN_FACTORS) { if (!(sp < fac[PLAN_FACTORS - 1].sp)) continue; pos = PLAN_FACTORS - 1; }
+                while (pos > 0 && sp < fac[pos - 1].sp) { fac[pos] = fac[pos - 1]; pos--; }
+                fac[pos].sp = sp; fac[pos].a = a;
+            }
+            for (int t = 0; t < nf; t++)
+                for (uint32_t o = 0; o < nc; o++) {
+                    if (o == x || !PRD_OK(o) || after[o] >= 0 || s->columns[o].scale == 255) continue;
+                    int dup = 0; /* a pair of two factors is tried from the smaller one */
+                    for (int u = 0; u < nf; u++) dup |= fac[u].a == o && o < fac[t].a;
+                    if (dup) continue;
+                    uint32_t a = fac[t].a < o ? fac[t].a : o, b = fac[t].a < o ? o : fac[t].a;
+                    if (prd_rows_near(&lg[x], &lg[a], &lg[b], !fx) < 6) continue;
+                    int near = 0;
+                    if (fx) {
+                        near = fexpr_near16(sx, &s->columns[a], &s->columns[b], sample[x], sample[a], sample[b], rows);
+                    } else {
+                        int shift = (int)s->columns[a].scale + (int)s->columns[b].scale - (int)sx->scale;
+                        if (shift < -18 || shift > 18) continue;
+                        int ks = choose_ref_shift(AURA_OP_PRODUCT, shift, sample[x], sample[a], sample[b], 64 < mp ? 64 : mp);
+                        for (int q = 0; q < 8; q++) {
+                            int64_t k = rows[q];
+                            uint64_t d = uabs64(wdiff(sample[x][k], eval_product_pred(sample[a][k], sample[b][k], shift - ks)));
+                            near += d <= uabs64(sample[x][k]) / 16;
+                        }
+                    }
+                    if (near < 6) continue;
+                    int pos = ntop < PLAN_TOPK ? ntop++ : PLAN_TOPK;
+                    if (pos == PLAN_TOPK) { if (near <= top[PLAN_TOPK - 1].near) continue; pos = PLAN_TOPK - 1; }
+                    while (pos > 0 && top[pos - 1].near < near) { top[pos] = top[pos - 1]; pos--; }
+                    top[pos].near = near; top[pos].a = a; top[pos].b = b;
+                }
         }
         ntops[x] = ntop;
         for (int t = 0; t < ntop; t++) factor[top[t].a] = factor[top[t].b] = 1;
         if (fx) {
             /* the references of a float computed from others (an expression within 64 ULP on 4 of the 8 rows, the
                column planner's screen) stay where they are too: moving one would break that relation */
+#define PRD_FX(A, B, E) do { \
+                const AuraColumn *sb_ = (B) != AURA_NO_COLUMN ? &s->columns[(B)] : NULL; \
+                int small_ = 0; \
+                for (int q_ = 0; q_ < 8; q_++) \
+                    small_ += uabs64(wdiff(fexpr_ord(sx, sample[x][rows[q_]]), \
+                                           fexpr_row(sx, (E), &s->columns[(A)], sample[(A)], sb_, sb_ ? sample[(B)] : NULL, \
+                                                     rows[q_]))) <= 64; \
+                g_plan_work.screened++; \
+                if (small_ >= 4) { factor[(A)] = 1; if (sb_) factor[(B)] = 1; } \
+            } while (0)
             for (uint32_t a = 0; a < nc; a++) {
                 if (a == x || !PRD_OK(a)) continue;
-                for (uint32_t b = AURA_NO_COLUMN; ; b = (b == AURA_NO_COLUMN) ? 0 : b + 1) {
-                    if (b != AURA_NO_COLUMN && b >= nc) break;
-                    if (b != AURA_NO_COLUMN && (b == a || b == x || !PRD_OK(b))) continue;
-                    const AuraColumn *sb = b != AURA_NO_COLUMN ? &s->columns[b] : NULL;
-                    for (int e = sb ? 4 : 0; e < (sb ? FEXPR_KERNELS : 4); e++) {
-                        int small = 0;
-                        for (int q = 0; q < 8; q++)
-                            small += uabs64(wdiff(fexpr_ord(sx, sample[x][rows[q]]),
-                                                  fexpr_row(sx, e, &s->columns[a], sample[a], sb, sb ? sample[b] : NULL,
-                                                            rows[q]))) <= 64;
-                        if (small >= 4) { factor[a] = 1; if (sb) factor[b] = 1; }
+                for (int e = 0; e < 4; e++) PRD_FX(a, AURA_NO_COLUMN, e);
+                for (int e = 4; e < FEXPR_KERNELS; e++) {
+                    uint32_t seen[5 * PLAN_FEXPR_NEAR];
+                    int nseen = 0;
+                    for (int j = 0; j < 5; j++) {
+                        double bx, w;
+                        if (!fexpr_solve(e, fexpr_value(sx, sample[x][rows[j]]), fexpr_value(&s->columns[a], sample[a][rows[j]]),
+                                         sx->phys_kind == AURA_KIND_INT64, &bx, &w)) {
+                            if (e != 7) continue;
+                            bx = fexpr_value(sx, sample[x][rows[j]]) / fexpr_value(&s->columns[a], sample[a][rows[j]]);
+                            if (!isfinite(bx)) continue;
+                            w = fabs(bx) * (1.0 / (1 << 24));
+                        }
+                        int lo = 0, hi = nix;
+                        while (lo < hi) { int mid = (lo + hi) / 2; if (ix[j][mid].v < bx - w) lo = mid + 1; else hi = mid; }
+                        for (int t = lo, got = 0; t < nix && t < lo + 8 * PLAN_FEXPR_NEAR && ix[j][t].v <= bx + w &&
+                                                  got < PLAN_FEXPR_NEAR; t++) {
+                            uint32_t b = ix[j][t].col;
+                            if (b == a || b == x) continue;
+                            got++;
+                            int dup = 0;
+                            for (int u = 0; u < nseen; u++) dup |= seen[u] == b;
+                            if (dup) continue;
+                            seen[nseen++] = b;
+                            PRD_FX(a, b, e);
+                        }
                     }
                 }
             }
+#undef PRD_FX
         }
         continue;
     price:
@@ -1837,7 +1949,8 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
         }
     }
 #undef PRD_OK
-    free(target); free(tops); free(ntops); free(factor);
+    free(target); free(tops); free(ntops); free(factor); free(lg);
+    for (int j = 0; j < 5; j++) free(ix[j]);
     return changed;
 }
 
