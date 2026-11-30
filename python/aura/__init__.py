@@ -1652,8 +1652,8 @@ _NP_TYPE = {T.T_BOOL: np.bool_, T.T_INT8: np.int8, T.T_INT16: np.int16, T.T_INT3
 def _values(r: _Result, o: Any) -> np.ndarray:
     """The values of a fixed-width output column as NumPy (in the type's own width)."""
     t, vt, n = int(o.type.type), int(o.values_type), int(o.length)
-    if t == T.T_DECIMAL and vt == t:
-        w = int(o.type.dec_width)
+    if vt == T.T_DECIMAL:  # a decimal's width, or 16 bytes of an int64 lane beyond 64 bits
+        w = int(o.type.dec_width) if t == T.T_DECIMAL and int(o.type.dec_width) > 8 else 16
         a = r.view(o.values, n * (w // 4 if w == 4 else w // 8), np.int32 if w == 4 else np.int64)
         return a if w <= 8 else a.reshape(n, w // 8)
     if t in (T.T_UUID, T.T_FIXED_BINARY):
@@ -1730,7 +1730,7 @@ def _to_numpy(r: _Result, o: Any, lg: str) -> Any:
         out: Any = np.array([None if nulls is not None and nulls[k] else bytes(rows[k]) for k in range(n)], dtype=object)
         return out
     out = _values(r, o)
-    if t == T.T_DECIMAL and o.values_type == t and out.ndim == 2:  # ticks of 128 / 256 bits
+    if o.values_type == T.T_DECIMAL and out.ndim == 2:  # ticks of 128 / 256 bits
         lo, hi = out[:, 0], out[:, 1]
         if (hi == (lo >> 63)).all() and (out.shape[1] == 2 or (out[:, 2:] == (hi >> 63)[:, None]).all()):
             out = np.ascontiguousarray(lo)
@@ -1776,6 +1776,10 @@ def _to_arrow(r: _Result, o: Any, lg: str, outer: str | None) -> Any:
     else:
         width = {T.T_DECIMAL: int(o.type.dec_width), T.T_FIXED_BINARY: int(o.type.fixed_width), T.T_UUID: 16}.get(
             t, np.dtype(_NP_TYPE.get(vt, np.int64)).itemsize)
+        if vt == T.T_DECIMAL and (t != T.T_DECIMAL or int(o.type.dec_width) <= 8):
+            # an int64 lane of an explicit-schema file with values beyond 64 bits: as a 128-bit decimal
+            scale = int(o.type.dec_scale) if t == T.T_DECIMAL else 0
+            return pa.Array.from_buffers(pa.decimal128(38, scale), n, [valid, r.buffer(o.values, 16 * n)])
         if vt != t:  # ticks or doubles of a decimal-stored column
             target = pa.int64() if vt == T.T_INT64 else pa.float64()
             width = 8

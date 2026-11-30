@@ -590,7 +590,7 @@ static uint8_t decode_form(const AuraColumn *c, uint32_t flags) {
 /* Decode the columns of `want` on the runs of blocks with run[b - b0] set, into fresh buffers of d (rows of the
    blocks that are left out are not there) */
 static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *run, const AuraMask *want,
-                    uint32_t flags, int nthreads, int verify_crc, Dec *d) {
+                    uint32_t flags, int bitmaps, int nthreads, int verify_crc, Dec *d) {
     const AuraSchema *s = &f->schema;
     int64_t np = 0, nc = 0;
     for (int64_t b = b0; b < b1; b++)
@@ -605,10 +605,16 @@ static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *ru
         const AuraColumn *c = &s->columns[i];
         int64_t n = c->axis ? nc : np;
         d->form[i] = decode_form(c, flags);
-        d->data[i] = rs_alloc(dec_elem_size(c) * (size_t)n);
+        /* Arrow bitmaps straight from the decoder (whole rows, no selection, every block but the last a multiple
+           of 8 rows: bitmaps), except for text, whose builder takes null bytes */
+        const int bm = ((bitmaps >> c->axis) & 1) && !c->text_form && c->phys_kind != AURA_KIND_STR;
+        if (bm && c->logical.type == AURA_T_BOOL) d->form[i] |= AURA_OUT_BITMAP_VALS;
+        if (bm && (c->column_flags & AURA_COL_NULLABLE)) d->form[i] |= AURA_OUT_BITMAP_NULLS;
+        d->data[i] = rs_alloc((d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n);
         if (!d->data[i]) rc = AURA_ERR_NOMEM;
-        if ((c->column_flags & AURA_COL_NULLABLE) && !(d->nulls[i] = (uint8_t *)rs_alloc((size_t)n))) rc = AURA_ERR_NOMEM;
-        if (col_has_words(c) && !d->form[i] && !(d->hi[i] = (int64_t *)rs_alloc(8 * (size_t)n))) rc = AURA_ERR_NOMEM;
+        size_t nb = (d->form[i] & AURA_OUT_BITMAP_NULLS) ? (size_t)(n + 7) / 8 : (size_t)n;
+        if ((c->column_flags & AURA_COL_NULLABLE) && !(d->nulls[i] = (uint8_t *)rs_alloc(nb))) rc = AURA_ERR_NOMEM;
+        if (col_has_words(c) && !(d->form[i] & AURA_OUT_F64) && !(d->hi[i] = (int64_t *)rs_alloc(8 * (size_t)n))) rc = AURA_ERR_NOMEM;
     }
     for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
         if (!(d->gc[g] = (int64_t *)rs_alloc(8 * (size_t)np))) rc = AURA_ERR_NOMEM;
@@ -745,24 +751,37 @@ static int64_t count_nonzero(const uint8_t *b, const int64_t *idx, int64_t n) {
     }
     for (; k < n; k++) any |= b[k];
     if (!any) return 0;
-    for (k = 0; k + 8 <= n; k += 8) {
-        uint64_t x;
-        memcpy(&x, b + k, 8);
-        cnt += __builtin_popcountll(pack8(x));
-    }
-    for (; k < n; k++) cnt += b[k] != 0;
+    for (k = 0; k < n; k++) cnt += b[k] != 0;
     return cnt;
 }
 
 /* Validity of n output rows from the decoded null bytes (gathered by idx): NULL when no row is null */
-static int out_validity(AuraResult *r, const uint8_t *nulls, const int64_t *idx, int64_t n, uint32_t flags,
+static int out_validity(AuraResult *r, uint8_t **slot, int bitmap, const int64_t *idx, int64_t n, uint32_t flags,
                         AuraArrayOut *o) {
+    const uint8_t *nulls = *slot;
     o->null_count = 0;
     o->validity = NULL;
     if (!nulls) return AURA_OK;
+    if (bitmap) { /* the decoder's validity bitmap (the unused bits of its last byte are 1) */
+        const int64_t nbytes = (n + 7) / 8;
+        int64_t valid = 0, k = 0;
+        for (; k + 8 <= nbytes; k += 8) {
+            uint64_t x;
+            memcpy(&x, nulls + k, 8);
+            valid += __builtin_popcountll(x);
+        }
+        for (; k < nbytes; k++) valid += __builtin_popcount(nulls[k]);
+        o->null_count = nbytes * 8 - valid;
+        if (o->null_count) o->validity = (const uint8_t *)steal(r, (void **)slot);
+        return !o->null_count || o->validity ? AURA_OK : AURA_ERR_NOMEM;
+    }
     int64_t cnt = count_nonzero(nulls, idx, n);
     o->null_count = cnt;
     if (!cnt) return AURA_OK;
+    if ((flags & AURA_OUT_NULL_BYTES) && !idx) { /* the decoder's bytes are 0 / 1 already: hand them over */
+        o->validity = (const uint8_t *)steal(r, (void **)slot);
+        return o->validity ? AURA_OK : AURA_ERR_NOMEM;
+    }
     if (flags & AURA_OUT_NULL_BYTES) {
         uint8_t *v = (uint8_t *)res_alloc(r, (size_t)n);
         if (!v) return AURA_ERR_NOMEM;
@@ -812,8 +831,8 @@ static void *rows_of(AuraResult *r, Dec *d, uint32_t i, void **slot, const int64
     return idx ? gather(r, *slot, idx, n, esz) : steal(r, slot);
 }
 
-static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *idx, int64_t n,
-                    uint32_t flags, int nthreads, AuraArrayOut *o);
+static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const uint8_t *nulls, const int64_t *idx,
+                    int64_t n, uint32_t flags, int nthreads, AuraArrayOut *o);
 
 /* Output column of stored column i: n rows (idx: the decoded rows they are, NULL = rows 0 .. n-1) */
 static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *idx, int64_t n,
@@ -824,7 +843,8 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
     o->type = *lg;
     o->values_type = lg->type;
     o->length = n;
-    int rc = out_validity(r, d->nulls[i], idx, n, flags, o);
+    const uint8_t *nulls = d->nulls[i]; /* still valid after out_validity hands the buffer to the result */
+    int rc = out_validity(r, &d->nulls[i], (d->form[i] & AURA_OUT_BITMAP_NULLS) != 0, idx, n, flags, o);
     if (rc != AURA_OK) return rc;
     if (lg->type == AURA_T_NULL) { o->null_count = n; o->values = NULL; if (!(flags & AURA_OUT_NULL_BYTES)) {
             uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n + 7) / 8);
@@ -839,8 +859,31 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
         }
         return AURA_OK;
     }
-    if (c->text_form || c->phys_kind == AURA_KIND_STR) return out_text(f, r, d, i, idx, n, flags, nthreads, o);
+    if (c->text_form || c->phys_kind == AURA_KIND_STR) return out_text(f, r, d, i, nulls, idx, n, flags, nthreads, o);
     const size_t esz = dec_elem_size(c);
+    if (c->phys_kind == AURA_KIND_INT64 && d->hi[i] && !(d->form[i] & AURA_OUT_F64) &&
+        (lg->type == AURA_T_INT64 || (lg->type == AURA_T_DECIMAL && lg->dec_width <= 8))) {
+        /* an int64 lane with high words (an explicit-schema column with exceptions): a value beyond 64 bits gives
+           the column 16 bytes per row, low and high word (values_type DECIMAL) */
+        const int64_t *lo = (const int64_t *)d->data[i], *hi = d->hi[i];
+        int wide = 0;
+        for (int64_t k = 0; k < n && !wide; k++) {
+            int64_t j = idx ? idx[k] : k;
+            wide = hi[j] != (lo[j] >> 63);
+        }
+        if (wide) {
+            int64_t *q = (int64_t *)res_alloc(r, 16 * (size_t)n);
+            if (!q) return AURA_ERR_NOMEM;
+            for (int64_t k = 0; k < n; k++) {
+                int64_t j = idx ? idx[k] : k;
+                q[2 * k] = lo[j];
+                q[2 * k + 1] = hi[j];
+            }
+            o->values_type = AURA_T_DECIMAL;
+            o->values = q;
+            return AURA_OK;
+        }
+    }
     if ((flags & AURA_OUT_WIDE) && c->phys_kind == AURA_KIND_INT64 && !(lg->type == AURA_T_DECIMAL && lg->dec_width > 8)) {
         if (lg->type == AURA_T_FLOAT16 || lg->type == AURA_T_FLOAT32) { /* the bit lane as the equal double */
             const int64_t *v = (const int64_t *)d->data[i];
@@ -855,13 +898,13 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
             o->values = q;
             return AURA_OK;
         }
-        if (!d->form[i]) {
+        if (!(d->form[i] & AURA_OUT_F64)) {
             o->values_type = AURA_T_INT64;
             o->values = rows_of(r, d, i, &d->data[i], idx, n, 8);
             return o->values ? AURA_OK : AURA_ERR_NOMEM;
         }
     }
-    if ((flags & AURA_OUT_WIDE) && lg->type == AURA_T_FLOAT32 && d->form[i]) { /* a decimal float32 as its double */
+    if ((flags & AURA_OUT_WIDE) && lg->type == AURA_T_FLOAT32 && (d->form[i] & AURA_OUT_F64)) { /* a decimal float32 as its double */
         o->values_type = AURA_T_FLOAT64;
         o->values = rows_of(r, d, i, &d->data[i], idx, n, 8);
         return o->values ? AURA_OK : AURA_ERR_NOMEM;
@@ -869,6 +912,10 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
     switch (lg->type) {
     case AURA_T_BOOL: {
         const uint8_t *v = (const uint8_t *)d->data[i];
+        if (d->form[i] & AURA_OUT_BITMAP_VALS) { /* the decoder wrote the bitmap */
+            o->values = steal(r, &d->data[i]);
+            return o->values ? AURA_OK : AURA_ERR_NOMEM;
+        }
         if (flags & AURA_OUT_BOOL_BYTES) {
             o->values = rows_of(r, d, i, &d->data[i], idx, n, 1);
             return o->values ? AURA_OK : AURA_ERR_NOMEM;
@@ -887,7 +934,7 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
         o->values = narrow_vals(r, (const int64_t *)d->data[i], idx, n, 4); break;
     case AURA_T_FLOAT32:
         if (c->phys_kind == AURA_KIND_INT64) { o->values = narrow_vals(r, (const int64_t *)d->data[i], idx, n, 4); break; }
-        if (!d->form[i]) { o->values_type = AURA_T_INT64; o->values = rows_of(r, d, i, &d->data[i], idx, n, 8); break; }
+        if (!(d->form[i] & AURA_OUT_F64)) { o->values_type = AURA_T_INT64; o->values = rows_of(r, d, i, &d->data[i], idx, n, 8); break; }
         {
             const double *v = (const double *)d->data[i];
             uint32_t *q = (uint32_t *)res_alloc(r, 4 * (size_t)n);
@@ -897,11 +944,11 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
         }
         break;
     case AURA_T_FLOAT64:
-        if (!d->form[i]) o->values_type = AURA_T_INT64; /* ticks (AURA_OUT_TICKS) */
+        if (!(d->form[i] & AURA_OUT_F64)) o->values_type = AURA_T_INT64; /* ticks (AURA_OUT_TICKS) */
         o->values = rows_of(r, d, i, &d->data[i], idx, n, 8);
         break;
     case AURA_T_DECIMAL: {
-        if (d->form[i]) { o->values_type = AURA_T_FLOAT64; o->values = rows_of(r, d, i, &d->data[i], idx, n, 8); break; }
+        if (d->form[i] & AURA_OUT_F64) { o->values_type = AURA_T_FLOAT64; o->values = rows_of(r, d, i, &d->data[i], idx, n, 8); break; }
         const int64_t *lo = (const int64_t *)d->data[i], *hi = d->hi[i];
         const int w = lg->dec_width;
         if (w == 8 && !hi) { o->values = rows_of(r, d, i, &d->data[i], idx, n, 8); break; }
@@ -935,8 +982,8 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
 /* Text columns: Arrow offsets + bytes (offsets of 4 bytes when the bytes fit 2^31 - 1 and the column was not held
    with large offsets), ids + the dictionary (AURA_OUT_TEXT_DICT, or AURA_OUT_TEXT_DICT_HELD for a column held as
    a dictionary), or fixed_width bytes per row (FIXED_BINARY) */
-static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *idx, int64_t n,
-                    uint32_t flags, int nthreads, AuraArrayOut *o) {
+static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const uint8_t *nulls, const int64_t *idx,
+                    int64_t n, uint32_t flags, int nthreads, AuraArrayOut *o) {
     const AuraColumn *c = &f->schema.columns[i];
     const AuraLogical *lg = &c->logical;
     const int fixed = lg->type == AURA_T_FIXED_BINARY;
@@ -952,18 +999,11 @@ static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const 
             if (offs[k + 1] - offs[k] != (int64_t)lg->fixed_width)
                 return terr(AURA_ERR_CORRUPT, "column '%s': a value is not %u bytes long (the file is damaged)", c->name,
                             lg->fixed_width);
-        /* ids of null rows are 0 (the writer's fill); any other id must name an entry */
+        /* the decoder checked every id: below the dictionary's size on a present row, and below it (or 0 for an
+           empty dictionary) on a null or omitted one */
         const int32_t *ids = (const int32_t *)d->data[i];
         int32_t *q = idx ? (int32_t *)gather(r, ids, idx, n, 4) : (int32_t *)steal(r, &d->data[i]);
         if (!q) return AURA_ERR_NOMEM;
-        const uint8_t *nl = d->nulls[i];
-        uint32_t bad = 0;
-        for (int64_t k = 0; k < n; k++) {
-            int nul = nl && (idx ? nl[idx[k]] : nl[k]);
-            if (nul) q[k] = 0;
-            else bad |= (uint32_t)((int64_t)(uint32_t)q[k] >= cnt);
-        }
-        if (bad) return terr(AURA_ERR_CORRUPT, "column '%s': an id outside the dictionary (the file is damaged)", c->name);
         int64_t total = offs[cnt];
         int w = (total <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
         void *dof = res_alloc(r, (size_t)w * (size_t)(cnt + 1));
@@ -983,7 +1023,7 @@ static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const 
     /* the rows' values, exception words and nulls, gathered to the output rows */
     const void *vals = d->data[i];
     const int64_t *exc = d->hi[i];
-    const uint8_t *nl = d->nulls[i];
+    const uint8_t *nl = nulls;
     const size_t esz = dec_elem_size(c);
     if (idx) {
         void *gv = gather(r, vals, idx, n, esz);
@@ -1179,7 +1219,7 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         if (!pk) { rc = AURA_ERR_NOMEM; goto done; }
         memset(pk, 1, (size_t)d->np);
         uint32_t t = (uint32_t)P->W.t.ts;
-        window_rows(&P->W, d->data[t], d->form[t] != 0, d->nulls[t], d->np, pk);
+        window_rows(&P->W, d->data[t], (d->form[t] & AURA_OUT_F64) != 0, d->nulls[t], d->np, pk);
     }
     if (keep && !flat) {
         int64_t cnt = 0;
@@ -1314,7 +1354,7 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
             if (!pk) rc = AURA_ERR_NOMEM;
             else {
                 memset(pk, 1, (size_t)np);
-                window_rows(&P->W, d.data[ts], d.form[ts] != 0, d.nulls[ts], np, pk);
+                window_rows(&P->W, d.data[ts], (d.form[ts] & AURA_OUT_F64) != 0, d.nulls[ts], np, pk);
             }
         }
     }
@@ -1399,7 +1439,7 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
         const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0;
         rc = dec_init(&t, s->num_columns, s->num_groups);
         if (rc == AURA_OK && (P.W.active || flat))
-            rc = dec_read(f, b0, b1, NULL, &tm, P.o.out_flags, P.o.nthreads, P.o.verify_crc, &t);
+            rc = dec_read(f, b0, b1, NULL, &tm, P.o.out_flags, 0, P.o.nthreads, P.o.verify_crc, &t);
         run = (uint8_t *)calloc((size_t)(b1 - b0), 1);
         keep2 = (uint8_t *)malloc((size_t)(nkeep ? nkeep : 1));
         if (rc == AURA_OK && (!run || !keep2)) rc = AURA_ERR_NOMEM;
@@ -1413,7 +1453,7 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
                 else {
                     memset(pk, 1, (size_t)t.np);
                     uint32_t ts = (uint32_t)P.W.t.ts;
-                    window_rows(&P.W, t.data[ts], t.form[ts] != 0, t.nulls[ts], t.np, pk);
+                    window_rows(&P.W, t.data[ts], (t.form[ts] & AURA_OUT_F64) != 0, t.nulls[ts], t.np, pk);
                 }
             }
             for (int64_t b = b0; b < b1 && rc == AURA_OK; b++) {
@@ -1436,7 +1476,11 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
         }
         dec_free(&t);
     }
-    if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, P.o.nthreads, P.o.verify_crc, &d);
+    /* bitmaps from the decoder: an Arrow read of whole rows (no window, no selection, not the flat book view) */
+    int bitmaps = 0;
+    if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES) && !(P.o.view == AURA_VIEW_TABLE && s->num_groups))
+        bitmaps = aura_file_blocks_aligned(f, b0, b1);
+    if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc, &d);
     if (rc == AURA_OK) rc = build_result(&P, &d, keep, nkeep, P.o.nthreads, out);
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
     free(run);

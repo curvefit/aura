@@ -98,5 +98,8 @@ fn thread_counts_and_block_info() {
     assert_eq!((bi.min_ts, bi.max_ts), (3000, 3999));
     assert!(f.block_info(10).is_none());
     assert!(f.block_info(usize::MAX).is_none());
-    assert_eq!(f.time_range(), Some((0, n - 1)));
+    assert_eq!(
+        f.time_range(),
+        Some((aura::TimeValue::Int(0), aura::TimeValue::Int(n - 1)))
+    );
 }

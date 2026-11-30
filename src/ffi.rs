@@ -82,12 +82,14 @@ pub const AURA_ERR_SCHEMA: c_int = -7;
 pub const AURA_ERR_OVERFLOW: c_int = -8;
 pub const AURA_ERR_ISA: c_int = -9;
 pub const AURA_ERR_TYPE: c_int = -10;
+pub const AURA_ERR_NOT_FOUND: c_int = -11;
 
 /* Logical types (AuraType) */
 pub const AURA_T_NULL: u8 = 0;
 pub const AURA_T_BOOL: u8 = 1;
 pub const AURA_T_INT64: u8 = 5;
 pub const AURA_T_UINT64: u8 = 9;
+pub const AURA_T_INT32: u8 = 4;
 pub const AURA_T_FLOAT16: u8 = 10;
 pub const AURA_T_FLOAT32: u8 = 11;
 pub const AURA_T_FLOAT64: u8 = 12;
@@ -334,6 +336,96 @@ pub struct AuraReplayBlock {
     pub clear_group: *const u32,
     pub clear_index: *const u32,
 }
+
+/// A value given to the core (`AuraValue` of aura.h): a time bound.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AuraValue {
+    pub kind: u8,
+    pub nanos: u32,
+    pub i: i64,
+    pub u: u64,
+    pub f: f64,
+    pub text: *const c_char,
+    pub len: i64,
+}
+pub const AURA_V_NONE: u8 = 0;
+pub const AURA_V_INT: u8 = 1;
+pub const AURA_V_UINT: u8 = 2;
+pub const AURA_V_FLOAT: u8 = 3;
+pub const AURA_V_TEXT: u8 = 4;
+pub const AURA_V_TIME: u8 = 5;
+pub const AURA_V_DATE: u8 = 6;
+
+pub const AURA_VIEW_TABLE: u8 = 0;
+pub const AURA_VIEW_LEVELS: u8 = 1;
+pub const AURA_VIEW_DEPTH: u8 = 2;
+pub const AURA_OUT_BOOL_BYTES: u32 = 0x100;
+pub const AURA_OUT_NULL_BYTES: u32 = 0x200;
+pub const AURA_OUT_TICKS: u32 = 0x400;
+pub const AURA_OUT_DEC_F64: u32 = 0x800;
+pub const AURA_OUT_TEXT_DICT: u32 = 0x1000;
+pub const AURA_OUT_TEXT_DICT_HELD: u32 = 0x2000;
+pub const AURA_OUT_WIDE: u32 = 0x4000;
+
+/// Options of `aura_read` / `aura_scan_open`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AuraReadOptions {
+    pub columns: *const *const c_char,
+    pub ncolumns: u32,
+    pub start: *const AuraValue,
+    pub end: *const AuraValue,
+    pub keep: *const u8,
+    pub nkeep: i64,
+    pub view: u8,
+    pub depth: u32,
+    pub out_flags: u32,
+    pub nthreads: i32,
+    pub verify_crc: u8,
+}
+
+/// One output column of a result (`AuraArrayOut`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraArrayOut {
+    pub name: *const c_char,
+    pub column: u32,
+    pub type_: AuraLogical,
+    pub values_type: u8,
+    pub offsets_width: u8,
+    pub dict_offsets_width: u8,
+    pub list_size: u32,
+    pub length: i64,
+    pub null_count: i64,
+    pub values: *const c_void,
+    pub offsets: *const c_void,
+    pub validity: *const u8,
+    pub dict_offsets: *const c_void,
+    pub dict_bytes: *const u8,
+    pub dict_len: i64,
+}
+
+/// `aura_file_info`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraFileInfo {
+    pub ncolumns: u32,
+    pub rows: i64,
+    pub level_rows: i64,
+    pub blocks: i64,
+    pub groups: i32,
+    pub file_bytes: i64,
+    pub block_rows: u32,
+    pub time_column: i32,
+    pub time_unit: u8,
+    pub has_time_range: u8,
+    pub time_min: AuraValue,
+    pub time_max: AuraValue,
+}
+
+pub enum AuraResult {}
+pub enum AuraScan {}
 
 /// `aura_file_read_replay` flag: decode the message columns too.
 pub const AURA_REPLAY_GROUP_COLUMNS: u32 = 0x1;
@@ -586,6 +678,32 @@ extern "C" {
 
     pub fn aura_crc32(p: *const u8, n: i64, seed: u32) -> u32;
     pub fn aura_strerror(err: c_int) -> *const c_char;
+
+    pub fn aura_read(
+        f: *const AuraFile,
+        opt: *const AuraReadOptions,
+        out: *mut *mut AuraResult,
+    ) -> c_int;
+    pub fn aura_result_rows(r: *const AuraResult) -> i64;
+    pub fn aura_result_ncolumns(r: *const AuraResult) -> u32;
+    pub fn aura_result_column(r: *const AuraResult, i: u32) -> *const AuraArrayOut;
+    pub fn aura_result_level_counts(r: *const AuraResult, g: u32) -> *const i64;
+    pub fn aura_result_groups(r: *const AuraResult) -> *const u8;
+    pub fn aura_result_free(r: *mut AuraResult);
+    pub fn aura_scan_open(
+        out: *mut *mut AuraScan,
+        f: *const AuraFile,
+        opt: *const AuraReadOptions,
+    ) -> c_int;
+    pub fn aura_scan_next(
+        s: *mut AuraScan,
+        out: *mut *const AuraResult,
+        out_block: *mut i64,
+    ) -> c_int;
+    pub fn aura_scan_close(s: *mut AuraScan);
+    pub fn aura_file_info(f: *const AuraFile, out: *mut AuraFileInfo) -> c_int;
+    pub fn aura_file_order(f: *const AuraFile, out: *mut u32) -> c_int;
+    pub fn aura_code_name(what: c_int, code: c_int) -> *const c_char;
     pub fn aura_simd() -> *const c_char;
     pub fn aura_isa_list() -> *const c_char;
 }

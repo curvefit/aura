@@ -1,14 +1,14 @@
-use std::os::raw::c_int;
+use std::ffi::CString;
+use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::ptr;
 
-use crate::error::{check, Error, Result};
+use crate::error::{check_last, last, Error, Result};
 use crate::ffi;
-use crate::read::File;
+use crate::read::{items, File};
 use crate::schema::Schema;
-use crate::util::unknown_column;
 
-/// Block-by-block reader that decodes into one reusable buffer (no allocation per block).
+/// Block-by-block reader: the core decodes the blocks ahead on worker threads and hands out one block at a time.
 ///
 /// Create it with [`scan`] or [`File::into_scanner`], choose columns with [`Scanner::with_columns`] and
 /// call [`Scanner::next_block`] until it returns `Ok(None)`:
@@ -18,7 +18,7 @@ use crate::util::unknown_column;
 /// let mut sc = aura::scan("trades.aura")?.with_columns(&["ts", "price"])?;
 /// let price = sc.schema().column_index("price").unwrap();
 /// while let Some(blk) = sc.next_block()? {
-///     let px = blk.i64_slice(price).unwrap();
+///     let px = blk.f64_slice(price).unwrap();
 ///     println!("{} rows, first price {}", blk.parent_rows(), px[0]);
 /// }
 /// # Ok(())
@@ -26,14 +26,13 @@ use crate::util::unknown_column;
 /// ```
 ///
 /// Slices are indexed by column position (see [`Schema::column_index`]) and borrow the scanner until the
-/// next call to `next_block`. Integer columns come as `i64` ticks, float columns as `f64`.
+/// next call to `next_block`. Integer, date and time columns come as `i64` (decimals as their unscaled
+/// integers), float columns as `f64`, booleans as bytes, text through [`ScanBlock::text`].
 pub struct Scanner {
     file: File,
     schema: Schema,
-    scanner: *mut ffi::AuraScanner,
-    float_mask: ffi::AuraMask,
-    want_mask: ffi::AuraMask,
-    end_block: usize,
+    scan: *mut ffi::AuraScan,
+    cols: Option<Vec<CString>>,
     verify_crc: bool,
     threads: usize,
     done: bool,
@@ -43,10 +42,13 @@ unsafe impl Send for Scanner {}
 
 /// One decoded block of a [`Scanner`].
 pub struct ScanBlock<'a> {
-    buf: &'a ffi::AuraBlockBuf,
-    schema: &'a Schema,
-    want: ffi::AuraMask,
+    res: *const ffi::AuraResult,
+    /// output column of every stored column (`None`: not read)
+    by_column: Vec<Option<&'a ffi::AuraArrayOut>>,
     index: usize,
+    parent_rows: usize,
+    child_rows: usize,
+    groups: usize,
 }
 
 impl<'a> ScanBlock<'a> {
@@ -57,142 +59,128 @@ impl<'a> ScanBlock<'a> {
 
     /// Number of parent rows in the block.
     pub fn parent_rows(&self) -> usize {
-        usize::try_from(self.buf.parent_rows).unwrap_or(0)
+        self.parent_rows
     }
 
-    /// Number of child rows in the block.
+    /// Number of child rows in the block (0 for a flat file).
     pub fn child_rows(&self) -> usize {
-        usize::try_from(self.buf.child_rows).unwrap_or(0)
+        self.child_rows
     }
 
-    /// Row count and raw column of column `column` if it was requested.
-    fn column(&self, column: usize) -> Option<(usize, &'a ffi::AuraColumn)> {
-        if column >= self.schema.num_columns() || !self.want.has(column) {
-            return None;
-        }
-        let sl = &self.schema.raw.columns[column];
-        let n = if sl.axis == 0 {
-            self.parent_rows()
-        } else {
-            self.child_rows()
-        };
-        Some((n, sl))
+    fn out(&self, column: usize) -> Option<&'a ffi::AuraArrayOut> {
+        self.by_column.get(column).copied().flatten()
     }
 
-    fn slice<T>(&self, column: usize, n: usize) -> Option<&'a [T]> {
-        let p = self.buf.cols[column] as *const T;
-        if p.is_null() {
-            None
-        } else {
-            /* The core sized the buffer for at least this block's rows of this column's kind */
-            Some(unsafe { std::slice::from_raw_parts(p, n) })
-        }
-    }
-
-    /// Values of a requested `Int64` column (ticks for fixed-point columns). For a column with exceptions
-    /// these are the low 64 bits of values that may be wider; see [`ScanBlock::hi_slice`] and
-    /// [`ScanBlock::i128_at`].
+    /// `i64` values of an integer, date, time, timestamp or decimal (of up to 8 bytes) column, `None` otherwise or
+    /// when the column was not read.
     pub fn i64_slice(&self, column: usize) -> Option<&'a [i64]> {
-        let (n, sl) = self.column(column)?;
-        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[column] != 0 {
-            return None;
-        }
-        self.slice(column, n)
+        let o = self.out(column)?;
+        (o.values_type == ffi::AURA_T_INT64).then(|| items::<i64>(o.values, o.length as usize))
     }
 
-    /// High words of a requested `Int64` column with exceptions (128-bit values, as the Python binding
-    /// stores a `decimal128`): row `r` is `hi[r] * 2^64 + (lo[r] as u64)` with `lo` from
-    /// [`ScanBlock::i64_slice`]. `None` for other columns, whose values all fit `i64`.
-    pub fn hi_slice(&self, column: usize) -> Option<&'a [i64]> {
-        let (n, sl) = self.column(column)?;
-        if sl.phys_kind != ffi::AURA_KIND_INT64 || self.buf.col_is_f64[column] != 0 {
-            return None;
-        }
-        let p = self.buf.hi[column] as *const i64;
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(p, n) })
-        }
-    }
-
-    /// Full value (ticks for fixed-point columns) of row `r` of a requested `Int64` column, including
-    /// values beyond `i64` in a column with exceptions.
+    /// Value of row `r` of an integer or decimal column as `i128` (a decimal of 16 or 32 bytes keeps its high
+    /// word), or `None` when the column is not one or `r` is out of range.
     pub fn i128_at(&self, column: usize, r: usize) -> Option<i128> {
-        let lo = *self.i64_slice(column)?.get(r)?;
-        Some(match self.hi_slice(column) {
-            Some(hi) => (i128::from(hi[r]) << 64) | i128::from(lo as u64),
-            None => i128::from(lo),
-        })
+        let o = self.out(column)?;
+        if r >= o.length as usize {
+            return None;
+        }
+        if o.values_type == ffi::AURA_T_INT64 {
+            return Some(i128::from(items::<i64>(o.values, o.length as usize)[r]));
+        }
+        if o.values_type == ffi::AURA_T_DECIMAL {
+            let w = if o.type_.dec_width > 8 {
+                usize::from(o.type_.dec_width) / 8
+            } else {
+                2
+            };
+            let words = items::<i64>(o.values, o.length as usize * w);
+            return Some((i128::from(words[r * w + 1]) << 64) | i128::from(words[r * w] as u64));
+        }
+        None
     }
 
-    /// Values of a requested `Float64` column.
+    /// `f64` values of a float column (float16 and float32 widened exactly; decimal floats as their values).
     pub fn f64_slice(&self, column: usize) -> Option<&'a [f64]> {
-        let (n, _) = self.column(column)?;
-        if self.buf.col_is_f64[column] == 0 {
-            return None;
-        }
-        self.slice(column, n)
+        let o = self.out(column)?;
+        (o.values_type == ffi::AURA_T_FLOAT64).then(|| items::<f64>(o.values, o.length as usize))
     }
 
-    /// Values of a requested `Bool` column, one byte per row (0 or 1).
+    /// Bytes (`0` / `1`) of a bool column.
     pub fn u8_slice(&self, column: usize) -> Option<&'a [u8]> {
-        let (n, sl) = self.column(column)?;
-        if sl.phys_kind != ffi::AURA_KIND_BOOL {
-            return None;
-        }
-        self.slice(column, n)
+        let o = self.out(column)?;
+        (o.type_.type_ == ffi::AURA_T_BOOL).then(|| items::<u8>(o.values, o.length as usize))
     }
 
-    /// Values of a requested `Bytes16` column.
+    /// The 16-byte values of a UUID or 16-byte binary column.
     pub fn bytes16_slice(&self, column: usize) -> Option<&'a [[u8; 16]]> {
-        let (n, sl) = self.column(column)?;
-        if sl.phys_kind != ffi::AURA_KIND_BYTES16 {
-            return None;
-        }
-        self.slice(column, n)
+        let o = self.out(column)?;
+        let t = o.type_.type_;
+        (t == ffi::AURA_T_UUID || (t == ffi::AURA_T_FIXED_BINARY && o.type_.fixed_width == 16))
+            .then(|| items::<[u8; 16]>(o.values, o.length as usize))
     }
 
-    /// Dictionary ids of a requested string column; resolve them with [`File::str_dict`] (for a
-    /// scanner, [`Scanner::file`]).
+    /// Dictionary ids of a dictionary text column (see [`File::str_dict`]); `None` for text stored as
+    /// numbers, which [`ScanBlock::text`] gives.
     pub fn str_ids(&self, column: usize) -> Option<&'a [i32]> {
-        let (n, sl) = self.column(column)?;
-        if sl.phys_kind != ffi::AURA_KIND_STR {
-            return None;
-        }
-        self.slice(column, n)
+        let o = self.out(column)?;
+        (!o.dict_offsets.is_null()).then(|| items::<i32>(o.values, o.length as usize))
     }
 
-    /// Null mask (1 = null) of a requested nullable column, or `None` for a column that is not
-    /// nullable or was not requested.
+    /// The text of row `r` of a text column (string, binary, fixed binary; dictionary text or text stored as
+    /// numbers, which the core formats back); empty for a null row.
+    pub fn text(&self, column: usize, r: usize) -> Option<&'a [u8]> {
+        let o = self.out(column)?;
+        let n = o.length as usize;
+        if r >= n {
+            return None;
+        }
+        let span =
+            |offs: *const c_void, w: u8, bytes: *const u8, k: usize, cnt: usize| -> &'a [u8] {
+                let (a, b) = if w == 4 {
+                    let s = items::<i32>(offs, cnt + 1);
+                    (s[k] as usize, s[k + 1] as usize)
+                } else {
+                    let s = items::<i64>(offs, cnt + 1);
+                    (s[k] as usize, s[k + 1] as usize)
+                };
+                &items::<u8>(bytes as *const c_void, b)[a..b]
+            };
+        if !o.dict_offsets.is_null() {
+            let id = items::<i32>(o.values, n)[r] as usize;
+            let cnt = o.dict_len as usize;
+            return (id < cnt)
+                .then(|| span(o.dict_offsets, o.dict_offsets_width, o.dict_bytes, id, cnt));
+        }
+        if !o.offsets.is_null() {
+            return Some(span(
+                o.offsets,
+                o.offsets_width,
+                o.values as *const u8,
+                r,
+                n,
+            ));
+        }
+        None
+    }
+
+    /// Null flags (`1` = null) of a column that holds a null in this block, `None` otherwise.
     pub fn nulls(&self, column: usize) -> Option<&'a [u8]> {
-        let (n, sl) = self.column(column)?;
-        if sl.column_flags & ffi::AURA_COL_NULLABLE == 0 {
-            return None;
-        }
-        let p = self.buf.nulls[column] as *const u8;
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(p, n) })
-        }
+        let o = self.out(column)?;
+        (o.null_count > 0).then(|| items::<u8>(o.validity as *const c_void, o.length as usize))
     }
 
-    /// Per-parent-row counts of child group `g` in this block.
+    /// Number of child rows of each parent row in group `g`.
     pub fn group_counts(&self, g: usize) -> Option<&'a [i64]> {
-        if g >= self.schema.num_groups() {
+        if g >= self.groups {
             return None;
         }
-        let p = self.buf.group_counts[g] as *const i64;
-        if p.is_null() {
-            None
-        } else {
-            Some(unsafe { std::slice::from_raw_parts(p, self.parent_rows()) })
-        }
+        let p = unsafe { ffi::aura_result_level_counts(self.res, g as u32) };
+        Some(items::<i64>(p as *const c_void, self.parent_rows))
     }
 }
 
-/// Open `path` for block-by-block reading of all columns.
+/// Open the file at `path` and scan it.
 pub fn scan(path: impl AsRef<Path>) -> Result<Scanner> {
     File::open(path)?.into_scanner()
 }
@@ -201,21 +189,11 @@ impl File {
     /// Turn the file into a [`Scanner`] over all columns.
     pub fn into_scanner(self) -> Result<Scanner> {
         let schema = self.schema();
-        let ncolumns = schema.num_columns();
-        let mut float_mask = ffi::AuraMask::default();
-        for (i, sl) in schema.raw.columns[..ncolumns].iter().enumerate() {
-            if sl.phys_kind == ffi::AURA_KIND_FLOAT64 {
-                float_mask.set(i);
-            }
-        }
-        let nb = self.num_blocks();
         Ok(Scanner {
             file: self,
             schema,
-            scanner: ptr::null_mut(),
-            float_mask,
-            want_mask: ffi::AuraMask::first(ncolumns),
-            end_block: nb,
+            scan: ptr::null_mut(),
+            cols: None,
             verify_crc: true,
             threads: 0,
             done: false,
@@ -224,37 +202,43 @@ impl File {
 }
 
 impl Scanner {
-    fn reset_scanner(&mut self) {
-        if !self.scanner.is_null() {
-            unsafe { ffi::aura_scanner_close(self.scanner) };
-            self.scanner = ptr::null_mut();
+    fn reset(&mut self) {
+        if !self.scan.is_null() {
+            unsafe { ffi::aura_scan_close(self.scan) };
+            self.scan = ptr::null_mut();
         }
     }
 
     /// Decode only these columns (plus whatever the decoder needs internally). Slices of other columns
     /// are `None`. Unknown and repeated names are errors.
     pub fn with_columns(mut self, cols: &[&str]) -> Result<Self> {
-        let mut m = ffi::AuraMask::default();
         for (k, &c) in cols.iter().enumerate() {
             if cols[..k].contains(&c) {
                 return Err(Error::custom(format!(
                     "column '{c}' is requested more than once"
                 )));
             }
-            let idx = self
-                .schema
-                .column_index(c)
-                .ok_or_else(|| unknown_column(&self.schema, c))?;
-            m.set(idx);
+            if self.schema.column_index(c).is_none() {
+                return Err(Error::custom(format!(
+                    "unknown column '{c}' (the file has: {})",
+                    self.schema.column_names().join(", ")
+                )));
+            }
         }
-        self.reset_scanner();
-        self.want_mask = m;
+        self.reset();
+        self.cols = Some(
+            cols.iter()
+                .map(|c| {
+                    CString::new(*c).map_err(|_| Error::custom("a column name contains a NUL byte"))
+                })
+                .collect::<Result<_>>()?,
+        );
         Ok(self)
     }
 
     /// Whether block CRC32s are checked (default `true`).
     pub fn verify_crc(mut self, yes: bool) -> Self {
-        self.reset_scanner();
+        self.reset();
         self.verify_crc = yes;
         self
     }
@@ -262,7 +246,7 @@ impl Scanner {
     /// Decoder prefetch threads: 0 (the default) chooses automatically; 1 decodes synchronously on the
     /// caller thread; > 1 prefetches blocks in background worker threads.
     pub fn threads(mut self, n: usize) -> Self {
-        self.reset_scanner();
+        self.reset();
         self.threads = n;
         self
     }
@@ -279,44 +263,94 @@ impl Scanner {
 
     /// Decode the next block, or return `Ok(None)` after the last one.
     pub fn next_block(&mut self) -> Result<Option<ScanBlock<'_>>> {
-        if self.done || self.end_block == 0 {
+        if self.done {
             return Ok(None);
         }
-        if self.scanner.is_null() {
-            check(unsafe {
-                ffi::aura_scanner_open(
-                    &mut self.scanner,
-                    self.file.ptr,
-                    0,
-                    self.end_block as i64,
-                    &self.want_mask,
-                    &self.float_mask,
-                    self.threads.min(64) as i32,
-                    self.verify_crc as c_int,
-                )
-            })?;
+        if self.scan.is_null() {
+            let ptrs: Vec<*const c_char> = self.cols.iter().flatten().map(|c| c.as_ptr()).collect();
+            let opt = ffi::AuraReadOptions {
+                columns: if self.cols.is_some() {
+                    ptrs.as_ptr()
+                } else {
+                    ptr::null()
+                },
+                ncolumns: ptrs.len() as u32,
+                start: ptr::null(),
+                end: ptr::null(),
+                keep: ptr::null(),
+                nkeep: 0,
+                view: if self.schema.num_groups() > 0 {
+                    ffi::AURA_VIEW_LEVELS
+                } else {
+                    ffi::AURA_VIEW_TABLE
+                },
+                depth: 0,
+                out_flags: ffi::AURA_OUT_WIDE
+                    | ffi::AURA_OUT_BOOL_BYTES
+                    | ffi::AURA_OUT_NULL_BYTES
+                    | ffi::AURA_OUT_TEXT_DICT,
+                nthreads: self.threads.min(64) as i32,
+                verify_crc: self.verify_crc as u8,
+            };
+            check_last(unsafe { ffi::aura_scan_open(&mut self.scan, self.file.ptr, &opt) })?;
         }
-        let mut out_buf: *const ffi::AuraBlockBuf = ptr::null();
-        let mut out_idx: i64 = 0;
-        let rc = unsafe { ffi::aura_scanner_next(self.scanner, &mut out_buf, &mut out_idx) };
+        let mut res: *const ffi::AuraResult = ptr::null();
+        let mut idx: i64 = 0;
+        let rc = unsafe { ffi::aura_scan_next(self.scan, &mut res, &mut idx) };
         if rc < 0 {
-            return Err(Error::from_code(rc));
+            return Err(last(rc));
         }
-        if rc == 0 || out_buf.is_null() {
+        if rc == 0 || res.is_null() {
             self.done = true;
             return Ok(None);
         }
+        let ncols = self.schema.num_columns();
+        let mut by_column = vec![None; ncols];
+        let mut child_rows = 0usize;
+        for k in 0..unsafe { ffi::aura_result_ncolumns(res) } {
+            let p = unsafe { ffi::aura_result_column(res, k) };
+            if p.is_null() {
+                continue;
+            }
+            let o: &ffi::AuraArrayOut = unsafe { &*p };
+            if (o.column as usize) < ncols {
+                if self.schema.raw.columns[o.column as usize].axis != 0 {
+                    child_rows = o.length as usize;
+                }
+                by_column[o.column as usize] = Some(o);
+            }
+        }
+        let parent_rows = unsafe { ffi::aura_result_rows(res) } as usize;
+        let groups = self.schema.num_groups();
+        if groups > 0
+            && by_column
+                .iter()
+                .flatten()
+                .all(|o| self.schema.raw.columns[o.column as usize].axis == 0)
+        {
+            child_rows = (0..groups)
+                .map(|g| {
+                    let p = unsafe { ffi::aura_result_level_counts(res, g as u32) };
+                    items::<i64>(p as *const c_void, parent_rows)
+                        .iter()
+                        .map(|&c| c as usize)
+                        .sum::<usize>()
+                })
+                .sum();
+        }
         Ok(Some(ScanBlock {
-            buf: unsafe { &*out_buf },
-            schema: &self.schema,
-            want: self.want_mask,
-            index: out_idx as usize,
+            res,
+            by_column,
+            index: idx as usize,
+            parent_rows,
+            child_rows,
+            groups,
         }))
     }
 }
 
 impl Drop for Scanner {
     fn drop(&mut self) {
-        self.reset_scanner();
+        self.reset();
     }
 }

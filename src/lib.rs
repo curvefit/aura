@@ -65,11 +65,10 @@
 //!   order written, `float32`/`float16` bit lanes come back as [`Column::Float64`], binary text as
 //!   [`Column::Binary`] (a `uint64` column reads as [`Column::Int64`] with the same bits, and `aura head`
 //!   prints it unsigned). A decimal whose values go beyond `i64` reads as [`Column::Fixed128`]
-//!   ([`ScanBlock::i128_at`] when scanning). Pass [`ReadBuilder::raw_columns`] to read the stored columns
-//!   in stored order.
+//!   ([`ScanBlock::i128_at`] when scanning). The core does this (`aura_read`, docs/SPEC.md 11.5): the
+//!   crate converts arguments and wraps what it returns.
 //!
-//! Streaming writes go through [`Writer`]; block-by-block reads without per-block allocation through
-//! [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string
+//! Streaming writes go through [`Writer`]; block-by-block reads through [`Scanner`]. The `examples/` directory has complete programs for both, for nullable and string
 //! columns, and for order books.
 //!
 //! # Building
@@ -86,9 +85,6 @@
 /// Raw bindings to the C API in `csrc/aura.h`. Not covered by semver; the safe API does not need it.
 #[doc(hidden)]
 pub mod ffi;
-/// Read-side helpers for the logical types of the column descriptions, shared with the `aura` CLI.
-#[doc(hidden)]
-pub mod py_types;
 
 mod batch;
 mod error;
@@ -96,13 +92,14 @@ mod read;
 mod replay;
 mod scan;
 mod schema;
-mod time_order;
 mod util;
 mod writer;
 
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
-pub use read::{read, BlockInfo, DepthBook, File, ReadBuilder, StrDict, MAX_DEPTH};
+pub use read::{
+    read, BlockInfo, DepthBook, File, ReadBuilder, StrDict, TimeBound, TimeValue, MAX_DEPTH,
+};
 pub use replay::{Indexes, Replay, ReplayBlock, Sizes, Step, Step64};
 pub use scan::{scan, ScanBlock, Scanner};
 pub use schema::{

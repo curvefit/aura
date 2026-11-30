@@ -6,12 +6,10 @@ use std::path::Path;
 use std::ptr;
 
 use crate::batch::{Batch, Column};
-use crate::error::{check, Error, Result};
+use crate::error::{check, check_last, last, Error, Result};
 use crate::ffi;
 use crate::schema::{Axis, Schema};
-use crate::time_order::KeyRange;
-use crate::util::unknown_column;
-use crate::util::{check_openable, open_error, path_cstring, try_zeroed_vec};
+use crate::util::{check_openable, path_cstring};
 
 /// Directory entry of one block, from [`File::block_info`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +154,7 @@ impl File {
         let mut ptr = ptr::null_mut();
         let rc = unsafe { ffi::aura_file_open_path(&mut ptr, cpath.as_ptr(), 1) };
         if rc != ffi::AURA_OK {
-            return Err(open_error(rc, path));
+            return Err(last(rc).with_path(path)); /* the core's text names the file and says why */
         }
         Ok(Self {
             ptr,
@@ -182,12 +180,7 @@ impl File {
                 verify_crc as c_int,
             )
         };
-        if rc == ffi::AURA_ERR_CORRUPT {
-            let tail = &bytes[bytes.len().saturating_sub(4)..];
-            let why = crate::util::corrupt_reason(&bytes, tail, bytes.len() as u64);
-            return Err(Error::new(crate::ErrorKind::from_code(rc), why));
-        }
-        check(rc)?;
+        check_last(rc)?;
         Ok(Self {
             ptr,
             _owned_bytes: Some(bytes),
@@ -308,11 +301,20 @@ impl File {
     }
 
     /// Smallest and largest value of the time column over all blocks, or `None` when the file has no
-    /// time column or no rows. Null (and NaN) times are left out. The values are stored values, compared
-    /// as the column's values compare: see [`ReadBuilder::range`] for raw float, float32, float16 and
-    /// `uint64` time columns.
-    pub fn time_range(&self) -> Option<(i64, i64)> {
-        crate::time_order::time_range(self)
+    /// time column or no rows. Null (and NaN) times are left out. The values are values of the column:
+    /// integers (unsigned for a `uint64` column), or floats for a float column, compared as such.
+    pub fn time_range(&self) -> Option<(TimeValue, TimeValue)> {
+        let info = self.info().ok()?;
+        if info.has_time_range == 0 {
+            return None;
+        }
+        Some((TimeValue::of(&info.time_min), TimeValue::of(&info.time_max)))
+    }
+
+    fn info(&self) -> Result<ffi::AuraFileInfo> {
+        let mut out = std::mem::MaybeUninit::<ffi::AuraFileInfo>::zeroed();
+        check(unsafe { ffi::aura_file_info(self.ptr, out.as_mut_ptr()) })?;
+        Ok(unsafe { out.assume_init() })
     }
 
     /// Start a read of this file.
@@ -324,7 +326,6 @@ impl File {
             lo: Bound::Unbounded,
             hi: Bound::Unbounded,
             as_float: false,
-            raw_columns: false,
             threads: 0,
             verify_crc: true,
         }
@@ -339,16 +340,195 @@ impl Drop for File {
     }
 }
 
+/// A value of a time column, from [`File::time_range`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimeValue {
+    /// An integer, date or timestamp column (in its own unit).
+    Int(i64),
+    /// A `uint64` column.
+    UInt(u64),
+    /// A float column.
+    Float(f64),
+}
+
+impl std::fmt::Display for TimeValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TimeValue::Int(x) => write!(f, "{x}"),
+            TimeValue::UInt(x) => write!(f, "{x}"),
+            TimeValue::Float(x) => write!(f, "{x}"),
+        }
+    }
+}
+
+impl TimeValue {
+    fn of(v: &ffi::AuraValue) -> Self {
+        match v.kind {
+            ffi::AURA_V_UINT => TimeValue::UInt(v.u),
+            ffi::AURA_V_FLOAT => TimeValue::Float(v.f),
+            _ => TimeValue::Int(v.i),
+        }
+    }
+
+    /// The value as an `i64` (the integer of an integer column; `None` for a float or a `uint64` beyond `i64`)
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            TimeValue::Int(x) => Some(x),
+            TimeValue::UInt(x) => i64::try_from(x).ok(),
+            TimeValue::Float(_) => None,
+        }
+    }
+
+    /// The value as an `f64` (exact for a float column)
+    pub fn as_f64(self) -> f64 {
+        match self {
+            TimeValue::Int(x) => x as f64,
+            TimeValue::UInt(x) => x as f64,
+            TimeValue::Float(x) => x,
+        }
+    }
+}
+
+/// A bound of [`ReadBuilder::range`]: a value of the time column in its own unit (an integer, or a float for a
+/// float column), a moment as ISO 8601 text (`"2026-01-07T14:30:00Z"`; no zone is UTC; `"2026-01-07"` alone is
+/// that day, the whole day as an end), seconds and nanoseconds since the Unix epoch, or days since it. The core
+/// turns it into a value of the column, rounding toward the range (docs/SPEC.md 11.6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimeBound {
+    /// A signed number in the column's unit.
+    Int(i64),
+    /// An unsigned number in the column's unit.
+    UInt(u64),
+    /// A number in the column's unit (finite).
+    Float(f64),
+    /// ISO 8601 text.
+    Text(String),
+    /// Seconds and nanoseconds since the Unix epoch.
+    Moment {
+        /// Whole seconds.
+        secs: i64,
+        /// Nanoseconds, `0..1_000_000_000`.
+        nanos: u32,
+    },
+    /// Days since the Unix epoch.
+    Date(i64),
+}
+
+impl From<i64> for TimeBound {
+    fn from(v: i64) -> Self {
+        TimeBound::Int(v)
+    }
+}
+impl From<u64> for TimeBound {
+    fn from(v: u64) -> Self {
+        TimeBound::UInt(v)
+    }
+}
+impl From<f64> for TimeBound {
+    fn from(v: f64) -> Self {
+        TimeBound::Float(v)
+    }
+}
+impl From<&str> for TimeBound {
+    fn from(v: &str) -> Self {
+        TimeBound::Text(v.to_string())
+    }
+}
+impl From<String> for TimeBound {
+    fn from(v: String) -> Self {
+        TimeBound::Text(v)
+    }
+}
+
+/// The next double above (`up`) or below `x`
+fn next_f64(x: f64, up: bool) -> f64 {
+    if x.is_nan() || (x.is_infinite() && (x > 0.0) == up) {
+        return x;
+    }
+    if x == 0.0 {
+        let tiny = f64::from_bits(1);
+        return if up { tiny } else { -tiny };
+    }
+    let b = x.to_bits();
+    let away = (x > 0.0) == up;
+    f64::from_bits(if away { b + 1 } else { b - 1 })
+}
+
+impl TimeBound {
+    /// The inclusive bound an excluded one is (`start`: the first value after it)
+    fn included(self, start: bool) -> Result<TimeBound> {
+        Ok(match self {
+            TimeBound::Int(x) => {
+                let y = i128::from(x) + if start { 1 } else { -1 };
+                if let Ok(v) = i64::try_from(y) {
+                    TimeBound::Int(v)
+                } else if let Ok(v) = u64::try_from(y) {
+                    TimeBound::UInt(v)
+                } else {
+                    TimeBound::Float(-1e19) /* below every value a column holds */
+                }
+            }
+            TimeBound::UInt(x) => {
+                if start {
+                    match x.checked_add(1) {
+                        Some(v) => TimeBound::UInt(v),
+                        None => TimeBound::Float(1e20),
+                    }
+                } else if x == 0 {
+                    TimeBound::Int(-1)
+                } else {
+                    TimeBound::UInt(x - 1)
+                }
+            }
+            TimeBound::Float(x) => TimeBound::Float(next_f64(x, start)),
+            other => {
+                return Err(Error::custom(format!(
+                    "an excluded time bound must be a number, not {other:?}"
+                )))
+            }
+        })
+    }
+
+    fn value(&self, keep: &mut Vec<std::ffi::CString>) -> Result<ffi::AuraValue> {
+        let mut v = ffi::AuraValue {
+            kind: ffi::AURA_V_NONE,
+            nanos: 0,
+            i: 0,
+            u: 0,
+            f: 0.0,
+            text: ptr::null(),
+            len: 0,
+        };
+        match self {
+            TimeBound::Int(x) => (v.kind, v.i) = (ffi::AURA_V_INT, *x),
+            TimeBound::UInt(x) => (v.kind, v.u) = (ffi::AURA_V_UINT, *x),
+            TimeBound::Float(x) => (v.kind, v.f) = (ffi::AURA_V_FLOAT, *x),
+            TimeBound::Moment { secs, nanos } => {
+                (v.kind, v.i, v.nanos) = (ffi::AURA_V_TIME, *secs, *nanos)
+            }
+            TimeBound::Date(d) => (v.kind, v.i) = (ffi::AURA_V_DATE, *d),
+            TimeBound::Text(t) => {
+                let c = std::ffi::CString::new(t.as_str())
+                    .map_err(|_| Error::custom("a time bound contains a NUL byte"))?;
+                v.kind = ffi::AURA_V_TEXT;
+                v.text = c.as_ptr();
+                v.len = t.len() as i64;
+                keep.push(c);
+            }
+        }
+        Ok(v)
+    }
+}
+
 /// A read of a file, configured with chained calls and run with [`ReadBuilder::finish`] (columns) or
 /// [`ReadBuilder::depth`] (order-book view). Returned by [`read`] and [`File::query`].
 pub struct ReadBuilder<'a> {
     file: Option<&'a File>,
     path: Option<std::path::PathBuf>,
     cols: Option<Vec<String>>,
-    lo: Bound<i64>,
-    hi: Bound<i64>,
+    lo: Bound<TimeBound>,
+    hi: Bound<TimeBound>,
     as_float: bool,
-    raw_columns: bool,
     threads: usize,
     verify_crc: bool,
 }
@@ -362,47 +542,230 @@ pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
         lo: Bound::Unbounded,
         hi: Bound::Unbounded,
         as_float: false,
-        raw_columns: false,
         threads: 0,
         verify_crc: true,
     }
 }
 
+/// A core result, freed on drop
+pub(crate) struct CoreResult(pub(crate) *mut ffi::AuraResult);
+
+impl Drop for CoreResult {
+    fn drop(&mut self) {
+        unsafe { ffi::aura_result_free(self.0) };
+    }
+}
+
+/// Output column `i` of a result
+pub(crate) fn result_column(
+    r: *const ffi::AuraResult,
+    i: u32,
+) -> Result<&'static ffi::AuraArrayOut> {
+    let p = unsafe { ffi::aura_result_column(r, i) };
+    if p.is_null() {
+        return Err(Error::from_code(ffi::AURA_ERR_ARGS));
+    }
+    Ok(unsafe { &*p })
+}
+
+/// `n` items of T at p (an empty slice for none)
+pub(crate) fn items<'a, T>(p: *const c_void, n: usize) -> &'a [T] {
+    if n == 0 || p.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(p as *const T, n) }
+    }
+}
+
+/// The rows of a text output (ids + dictionary, or offsets + bytes) as byte strings
+pub(crate) fn text_rows(o: &ffi::AuraArrayOut) -> Vec<Vec<u8>> {
+    let n = o.length as usize;
+    let cut = |offs: *const c_void, w: u8, bytes: *const u8, cnt: usize| -> Vec<Vec<u8>> {
+        let at = |k: usize| -> usize {
+            if w == 4 {
+                items::<i32>(offs, cnt + 1)[k] as usize
+            } else {
+                items::<i64>(offs, cnt + 1)[k] as usize
+            }
+        };
+        let total = if cnt == 0 { 0 } else { at(cnt) };
+        let data = items::<u8>(bytes as *const c_void, total);
+        (0..cnt).map(|k| data[at(k)..at(k + 1)].to_vec()).collect()
+    };
+    if !o.dict_offsets.is_null() {
+        let dict = cut(
+            o.dict_offsets,
+            o.dict_offsets_width,
+            o.dict_bytes,
+            o.dict_len as usize,
+        );
+        return items::<i32>(o.values, n)
+            .iter()
+            .map(|&id| dict.get(id as usize).cloned().unwrap_or_default())
+            .collect();
+    }
+    cut(o.offsets, o.offsets_width, o.values as *const u8, n)
+}
+
+/// One output column of the core as a [`Column`] and its null bytes (`Some` when the column may hold nulls)
+fn column_of(
+    o: &ffi::AuraArrayOut,
+    nullable: bool,
+    scale: u8,
+) -> Result<(Column, Option<Vec<u8>>)> {
+    let n = o.length as usize;
+    let t = o.type_.type_;
+    let nulls = if o.null_count > 0 {
+        Some(items::<u8>(o.validity as *const c_void, n).to_vec())
+    } else if nullable {
+        Some(vec![0u8; n])
+    } else {
+        None
+    };
+    let binary = t == ffi::AURA_T_BINARY || t == ffi::AURA_T_FIXED_BINARY;
+    let col = if t == ffi::AURA_T_NULL {
+        Column::Bool(vec![false; n])
+    } else if t == ffi::AURA_T_BOOL {
+        Column::Bool(items::<u8>(o.values, n).iter().map(|&b| b != 0).collect())
+    } else if t == ffi::AURA_T_UUID || (t == ffi::AURA_T_FIXED_BINARY && o.type_.fixed_width == 16)
+    {
+        Column::Bytes16(items::<[u8; 16]>(o.values, n).to_vec())
+    } else if !o.dict_offsets.is_null() || !o.offsets.is_null() {
+        if !o.dict_offsets.is_null() {
+            let ids = items::<i32>(o.values, n).to_vec();
+            let dict: Vec<Vec<u8>> = {
+                let cnt = o.dict_len as usize;
+                let at = |k: usize| -> usize {
+                    if o.dict_offsets_width == 4 {
+                        items::<i32>(o.dict_offsets, cnt + 1)[k] as usize
+                    } else {
+                        items::<i64>(o.dict_offsets, cnt + 1)[k] as usize
+                    }
+                };
+                let total = if cnt == 0 { 0 } else { at(cnt) };
+                let data = items::<u8>(o.dict_bytes as *const c_void, total);
+                (0..cnt).map(|k| data[at(k)..at(k + 1)].to_vec()).collect()
+            };
+            if !binary && dict.iter().all(|e| std::str::from_utf8(e).is_ok()) {
+                Column::Str {
+                    ids,
+                    dict: dict
+                        .into_iter()
+                        .map(|e| String::from_utf8(e).unwrap_or_default())
+                        .collect(),
+                }
+            } else {
+                Column::Binary { ids, dict }
+            }
+        } else {
+            text_column(text_rows(o), binary)
+        }
+    } else {
+        match o.values_type {
+            ffi::AURA_T_FLOAT64 => Column::Float64 {
+                values: items::<f64>(o.values, n).to_vec(),
+                scale,
+            },
+            ffi::AURA_T_DECIMAL => {
+                /* a decimal of 16 or 32 bytes: its low and high words */
+                let w = if t == ffi::AURA_T_DECIMAL && o.type_.dec_width > 8 {
+                    usize::from(o.type_.dec_width) / 8
+                } else {
+                    2 /* an int64 lane beyond 64 bits: low and high word */
+                };
+                let words = items::<i64>(o.values, n * w);
+                let vals: Vec<i128> = (0..n)
+                    .map(|r| (i128::from(words[r * w + 1]) << 64) | i128::from(words[r * w] as u64))
+                    .collect();
+                if vals.iter().all(|&v| i64::try_from(v).is_ok()) {
+                    let values = vals.into_iter().map(|v| v as i64).collect();
+                    if scale > 0 {
+                        Column::Fixed64 { values, scale }
+                    } else {
+                        Column::Int64(values)
+                    }
+                } else {
+                    Column::Fixed128 {
+                        values: vals,
+                        scale,
+                    }
+                }
+            }
+            _ => {
+                let values = items::<i64>(o.values, n).to_vec();
+                if scale > 0 && scale != crate::RAW_FLOAT_SCALE {
+                    Column::Fixed64 { values, scale }
+                } else {
+                    Column::Int64(values)
+                }
+            }
+        }
+    };
+    Ok((col, nulls))
+}
+
+/// The scale a column reads back with: a decimal's, the raw-float scale for float16 / float32 bit lanes, else the
+/// stored one
+pub(crate) fn column_scale(sl: &ffi::AuraColumn) -> u8 {
+    match sl.logical.type_ {
+        ffi::AURA_T_DECIMAL => sl.logical.dec_scale,
+        ffi::AURA_T_FLOAT16 | ffi::AURA_T_FLOAT32 if sl.phys_kind == ffi::AURA_KIND_INT64 => {
+            crate::RAW_FLOAT_SCALE
+        }
+        _ => sl.scale,
+    }
+}
+
+/// Text rows as a string column (a binary one for binary types or when a row is not UTF-8)
+fn text_column(rows: Vec<Vec<u8>>, binary: bool) -> Column {
+    if !binary && rows.iter().all(|r| std::str::from_utf8(r).is_ok()) {
+        Column::strings(
+            rows.iter()
+                .map(|r| std::str::from_utf8(r).unwrap_or_default()),
+        )
+    } else {
+        Column::Binary {
+            ids: (0..rows.len() as i32).collect(),
+            dict: rows,
+        }
+    }
+}
+
 impl<'a> ReadBuilder<'a> {
-    /// Read only these columns, in this order (default: all, in file order). An unknown or repeated
-    /// name makes the read fail.
+    /// Read only these columns, in this order (default: all, in the order they were written). An unknown or
+    /// repeated name makes the read fail.
     pub fn columns(mut self, cols: &[&str]) -> Self {
         self.cols = Some(cols.iter().map(|s| (*s).to_string()).collect());
         self
     }
 
-    /// Read only the rows whose time column value lies in `range` (for example `t0..t1` or `t0..=t1`).
-    /// Blocks outside the range are skipped without decoding. Rows whose time is null are never in a
-    /// range. The read fails if the file has no time column (see [`Schema::time_column`]).
-    ///
-    /// The bounds are stored values of the time column: integers or fixed-point ticks. A raw float time
-    /// column takes the bit pattern of an `f64` (`t.to_bits() as i64`), a `float32` / `float16` one
-    /// (written by the Python binding) its `u32` / `u16` bit pattern, and a Python `uint64` one the bits of
-    /// the `u64` (`t as i64`); rows and bounds then compare as those values do (`-0.0 == 0.0`, a NaN time
-    /// is never in a range), and an excluded bound moves to the next value.
-    pub fn range(mut self, range: impl RangeBounds<i64>) -> Self {
-        self.lo = range.start_bound().cloned();
-        self.hi = range.end_bound().cloned();
+    /// Read only the rows whose time lies in `range` (for example `t0..t1` or `t0..=t1`): integers in the time
+    /// column's own unit (see [`ReadBuilder::range_of`] for floats, text and moments). Blocks outside the range
+    /// are skipped without decoding; rows whose time is null (or NaN) are never in a range. The read fails if
+    /// the file has no time column (see [`Schema::time_column`]).
+    pub fn range(self, range: impl RangeBounds<i64>) -> Self {
+        self.range_of(range)
+    }
+
+    /// [`ReadBuilder::range`] with bounds of any kind ([`TimeBound`]): a number in the column's own unit (an
+    /// `f64` for a float column), ISO 8601 text (`"2026-01-07T14:30:00Z"`..=`"2026-01-08"`), seconds and
+    /// nanoseconds since the epoch, or days. The core turns them into values of the column, rounding toward the
+    /// range (docs/SPEC.md 11.6). An excluded bound must be a number.
+    pub fn range_of<T: Into<TimeBound> + Clone>(mut self, range: impl RangeBounds<T>) -> Self {
+        let conv = |b: Bound<&T>| match b {
+            Bound::Included(x) => Bound::Included(x.clone().into()),
+            Bound::Excluded(x) => Bound::Excluded(x.clone().into()),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        self.lo = conv(range.start_bound());
+        self.hi = conv(range.end_bound());
         self
     }
 
-    /// Return fixed-point integer columns (scale > 0) as `Column::Float64` with values
-    /// `ticks as f64 / 10^scale` instead of `Column::Fixed64` ticks (default `false`).
+    /// Return columns stored at a decimal scale as `Column::Float64` (`ticks / 10^scale`) instead of
+    /// `Column::Fixed64` ticks (default `false`; float columns are always floats).
     pub fn floats(mut self, yes: bool) -> Self {
         self.as_float = yes;
-        self
-    }
-
-    /// Skip the logical types (float bit lanes, binary text, the caller's order) and return the stored
-    /// columns as stored, in schema column order
-    /// (default `false`).
-    pub fn raw_columns(mut self, yes: bool) -> Self {
-        self.raw_columns = yes;
         self
     }
 
@@ -419,586 +782,174 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    fn has_range(&self) -> bool {
-        self.lo != Bound::Unbounded || self.hi != Bound::Unbounded
+    fn bound(b: &Bound<TimeBound>, start: bool) -> Result<Option<TimeBound>> {
+        Ok(match b {
+            Bound::Included(x) => Some(x.clone()),
+            Bound::Excluded(x) => Some(x.clone().included(start)?),
+            Bound::Unbounded => None,
+        })
     }
 
-    /// The range resolved for the file's time column `ts`: `None` without a range, `Some(None)` when no
-    /// row can be in it.
-    fn key_range(
-        &self,
-        f: &File,
-        schema: &Schema,
-        ts: Option<usize>,
-    ) -> Result<Option<Option<KeyRange>>> {
-        match ts {
-            Some(ti) if self.has_range() => {
-                let order = crate::time_order::ts_order(f, schema, ti);
-                Ok(Some(KeyRange::new(order, self.lo, self.hi)?))
-            }
-            _ => Ok(None),
-        }
+    /// The core's read of the options (view, output flags) on file f
+    fn run(&self, f: &File, view: u8, depth: u32, flags: u32) -> Result<CoreResult> {
+        let mut keep = Vec::new();
+        let names: Vec<std::ffi::CString> = match &self.cols {
+            Some(c) => c
+                .iter()
+                .map(|n| {
+                    std::ffi::CString::new(n.as_str())
+                        .map_err(|_| Error::custom("a column name contains a NUL byte"))
+                })
+                .collect::<Result<_>>()?,
+            None => Vec::new(),
+        };
+        let ptrs: Vec<*const std::os::raw::c_char> = names.iter().map(|c| c.as_ptr()).collect();
+        let lo = Self::bound(&self.lo, true)?
+            .map(|b| b.value(&mut keep))
+            .transpose()?;
+        let hi = Self::bound(&self.hi, false)?
+            .map(|b| b.value(&mut keep))
+            .transpose()?;
+        let opt = ffi::AuraReadOptions {
+            columns: if self.cols.is_some() {
+                ptrs.as_ptr()
+            } else {
+                ptr::null()
+            },
+            ncolumns: ptrs.len() as u32,
+            start: lo.as_ref().map_or(ptr::null(), |v| v as *const _),
+            end: hi.as_ref().map_or(ptr::null(), |v| v as *const _),
+            keep: ptr::null(),
+            nkeep: 0,
+            view,
+            depth,
+            out_flags: flags,
+            nthreads: self.threads.min(64) as i32,
+            verify_crc: self.verify_crc as u8,
+        };
+        let mut r = ptr::null_mut();
+        check_last(unsafe { ffi::aura_read(f.ptr, &opt, &mut r) })?;
+        Ok(CoreResult(r))
     }
 
-    /// Blocks `[b0, b1)` that may hold rows of the range, with their parent and child rows.
-    fn select(f: &File, range: &Option<Option<KeyRange>>) -> Result<(i64, i64, i64, i64)> {
-        match range {
-            Some(Some(r)) => r.select(f),
-            Some(None) => Ok((0, 0, 0, 0)),
-            None => KeyRange::unbounded().select(f),
+    fn open_file(&self) -> Result<Option<File>> {
+        match self.file {
+            Some(_) => Ok(None),
+            None => Ok(Some(File::open(self.path.as_ref().unwrap())?)),
         }
-    }
-
-    /// The file's time column, or an error when a range was requested and the file has none.
-    fn time_column_index(&self, schema: &Schema) -> Result<Option<usize>> {
-        let ts = schema.time_column_index();
-        if ts.is_none() && self.has_range() {
-            return Err(Error::custom(
-                "range() needs a time column and this file has none (name one when writing with \
-                 Schema::with_time_column or WriteOptions::time_column)",
-            ));
-        }
-        Ok(ts)
     }
 
     /// Rebuild the top-`k` order book after every message (`k = 1` gives best bid and offer). `k` must be
     /// in `1..=`[`MAX_DEPTH`] and the file must be an order book ([`Schema::is_order_book`]); a
     /// [`range`](ReadBuilder::range) selects the messages.
     pub fn depth(self, k: usize) -> Result<DepthBook> {
-        let owned;
-        let f = match self.file {
-            Some(f) => f,
-            None => {
-                owned = File::open(self.path.as_ref().unwrap())?;
-                &owned
-            }
-        };
+        let owned = self.open_file()?;
+        let f = owned.as_ref().or(self.file).unwrap();
         if !(1..=MAX_DEPTH).contains(&k) {
             return Err(Error::custom(format!(
                 "depth must be between 1 and {MAX_DEPTH}, got {k}"
             )));
         }
-        let schema = f.schema();
-        if !schema.is_order_book() {
-            return Err(Error::custom(
-                "depth() needs an order-book file (child groups, a ladder price column and a state \
-                 quantity column, as written with Schema::book)",
-            ));
-        }
-        let ts_idx = self.time_column_index(&schema)?;
-        let range = self.key_range(f, &schema, ts_idx)?;
-        let (b0, b1, pr, _) = Self::select(f, &range)?;
-        let rows = usize::try_from(pr).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT))?;
-        let cells = rows.checked_mul(k).ok_or_else(|| {
-            Error::custom(format!("depth view of {rows} rows x {k} is too large"))
-        })?;
-        let mut ts = try_zeroed_vec(rows)?;
-        let mut ts_nulls = try_zeroed_vec(rows)?;
-        let mut bid_px = try_zeroed_vec(cells)?;
-        let mut bid_qty = try_zeroed_vec(cells)?;
-        let mut ask_px = try_zeroed_vec(cells)?;
-        let mut ask_qty = try_zeroed_vec(cells)?;
-        check(unsafe {
-            ffi::aura_file_read_depth_ex(
-                f.ptr,
-                b0,
-                b1,
-                k as i32, /* k <= MAX_DEPTH */
-                1,
-                ts.as_mut_ptr(),
-                ts_nulls.as_mut_ptr(),
-                bid_px.as_mut_ptr() as *mut c_void,
-                bid_qty.as_mut_ptr() as *mut c_void,
-                ask_px.as_mut_ptr() as *mut c_void,
-                ask_qty.as_mut_ptr() as *mut c_void,
-                self.threads.min(64) as i32,
-                self.verify_crc as c_int,
-            )
-        })?;
-
-        /* Exact row-level timestamp trim if a range is given */
-        if let Some(Some(r)) = range {
-            let mut keep = Vec::new();
-            for (i, &t) in ts.iter().enumerate() {
-                if ts_nulls[i] == 0 && r.contains(t) {
-                    keep.push(i);
-                }
-            }
-            if keep.len() < rows {
-                let nr = keep.len();
-                let mut nts = Vec::with_capacity(nr);
-                let mut nbp = Vec::with_capacity(nr * k);
-                let mut nbq = Vec::with_capacity(nr * k);
-                let mut nap = Vec::with_capacity(nr * k);
-                let mut naq = Vec::with_capacity(nr * k);
-                for i in keep {
-                    nts.push(ts[i]);
-                    nbp.extend_from_slice(&bid_px[i * k..(i + 1) * k]);
-                    nbq.extend_from_slice(&bid_qty[i * k..(i + 1) * k]);
-                    nap.extend_from_slice(&ask_px[i * k..(i + 1) * k]);
-                    naq.extend_from_slice(&ask_qty[i * k..(i + 1) * k]);
-                }
-                return Ok(DepthBook {
-                    rows: nr,
-                    depth: k,
-                    ts: nts,
-                    bid_px: nbp,
-                    bid_qty: nbq,
-                    ask_px: nap,
-                    ask_qty: naq,
-                });
-            }
-        }
-
+        let r = self.run(
+            f,
+            ffi::AURA_VIEW_DEPTH,
+            k as u32,
+            ffi::AURA_OUT_WIDE | ffi::AURA_OUT_NULL_BYTES,
+        )?;
+        let rows = unsafe { ffi::aura_result_rows(r.0) } as usize;
+        let ncols = unsafe { ffi::aura_result_ncolumns(r.0) };
+        let mut ts = vec![0i64; rows];
+        let first = if ncols == 5 {
+            let o = result_column(r.0, 0)?;
+            ts = if o.values_type == ffi::AURA_T_FLOAT64 {
+                /* a float time column: the stored form the view always gave (raw bits) */
+                items::<f64>(o.values, rows)
+                    .iter()
+                    .map(|x| x.to_bits() as i64)
+                    .collect()
+            } else {
+                items::<i64>(o.values, rows).to_vec()
+            };
+            1
+        } else {
+            0
+        };
+        let list = |j: u32| -> Result<Vec<f64>> {
+            let o = result_column(r.0, first + j)?;
+            Ok(items::<f64>(o.values, rows * k).to_vec())
+        };
         Ok(DepthBook {
             rows,
             depth: k,
             ts,
-            bid_px,
-            bid_qty,
-            ask_px,
-            ask_qty,
+            bid_px: list(0)?,
+            bid_qty: list(1)?,
+            ask_px: list(2)?,
+            ask_qty: list(3)?,
         })
     }
 
     /// Run the read and return the selected rows and columns.
     pub fn finish(self) -> Result<Batch> {
-        let owned;
-        let f = match self.file {
-            Some(f) => f,
-            None => {
-                owned = File::open(self.path.as_ref().unwrap())?;
-                &owned
-            }
-        };
+        let owned = self.open_file()?;
+        let f = owned.as_ref().or(self.file).unwrap();
         let schema = f.schema();
-        let ncolumns = schema.num_columns();
-        let py_types = if self.raw_columns {
-            None
-        } else {
-            crate::py_types::PyTypes::from_file(f, &schema)?
-        };
-
-        let mut want_mask = ffi::AuraMask::default();
-        let mut order: Vec<usize> = Vec::new();
-        if let Some(ref names) = self.cols {
-            for (k, nm) in names.iter().enumerate() {
-                if names[..k].contains(nm) {
-                    return Err(Error::custom(format!(
-                        "column '{nm}' is requested more than once"
-                    )));
-                }
-                let mut found = None;
-                for i in 0..ncolumns {
-                    if schema.column_name(i) == nm {
-                        found = Some(i);
-                        break;
-                    }
-                }
-                let idx = found.ok_or_else(|| unknown_column(&schema, nm))?;
-                want_mask.set(idx);
-                order.push(idx);
-            }
-        } else if let Some(ref pt) = py_types {
-            order = pt.column_order(&schema);
-            for &i in &order {
-                want_mask.set(i);
-            }
-        } else {
-            for i in 0..ncolumns {
-                want_mask.set(i);
-                order.push(i);
-            }
-        }
-
-        /* If row-level timestamp filtering is active, ensure ts_column is also decoded */
-        let need_ts_filter = self.has_range();
-        let ts_idx = self.time_column_index(&schema)?;
-        let mut decode_mask = want_mask;
-        if need_ts_filter {
-            if let Some(ti) = ts_idx {
-                decode_mask.set(ti);
-            }
-        }
-
-        let range = self.key_range(f, &schema, ts_idx)?;
-        let (b0, b1, pr, cr) = Self::select(f, &range)?;
-        let corrupt = || Error::from_code(ffi::AURA_ERR_CORRUPT);
-        let p_rows = usize::try_from(pr).map_err(|_| corrupt())?;
-        let c_rows = usize::try_from(cr).map_err(|_| corrupt())?;
-
-        /* Allocate output buffers only for columns in decode_mask */
-        let mut i64_bufs: Vec<Option<Vec<i64>>> = (0..ncolumns).map(|_| None).collect();
-        let mut f64_bufs: Vec<Option<Vec<f64>>> = (0..ncolumns).map(|_| None).collect();
-        let mut u8_bufs: Vec<Option<Vec<u8>>> = (0..ncolumns).map(|_| None).collect();
-        let mut b16_bufs: Vec<Option<Vec<[u8; 16]>>> = (0..ncolumns).map(|_| None).collect();
-        let mut i32_bufs: Vec<Option<Vec<i32>>> = (0..ncolumns).map(|_| None).collect();
-        let mut null_bufs: Vec<Option<Vec<u8>>> = (0..ncolumns).map(|_| None).collect();
-        /* High words of Int64 columns with exceptions, which may hold values beyond i64 */
-        let mut hi_bufs: Vec<Option<Vec<i64>>> = (0..ncolumns).map(|_| None).collect();
-
-        let mut c_outs = [ffi::AuraColOut {
-            data: ptr::null_mut(),
-            nulls: ptr::null_mut(),
-            out_is_f64: 0,
-            hi: ptr::null_mut(),
-        }; ffi::AURA_MAX_COLUMNS];
-
-        for i in 0..ncolumns {
-            if !decode_mask.has(i) {
-                continue;
-            }
-            let sl = &schema.raw.columns[i];
-            let n = if sl.axis == 0 { p_rows } else { c_rows };
-            if (sl.column_flags & ffi::AURA_COL_NULLABLE) != 0 {
-                let mut nb = try_zeroed_vec(n)?;
-                c_outs[i].nulls = nb.as_mut_ptr();
-                null_bufs[i] = Some(nb);
-            }
-            let want_f64 = sl.phys_kind == ffi::AURA_KIND_FLOAT64
-                || (self.as_float && sl.phys_kind == ffi::AURA_KIND_INT64 && sl.scale > 0);
-            /* Keep ts_column as i64 if only decoded for filtering */
-            let want_f64 = if Some(i) == ts_idx && !want_mask.has(i) {
-                false
-            } else {
-                want_f64
-            };
-
-            match sl.phys_kind {
-                ffi::AURA_KIND_INT64 | ffi::AURA_KIND_FLOAT64 => {
-                    if want_f64 {
-                        let mut v = try_zeroed_vec(n)?;
-                        c_outs[i].data = v.as_mut_ptr() as *mut c_void;
-                        c_outs[i].out_is_f64 = 1;
-                        f64_bufs[i] = Some(v);
-                    } else {
-                        let mut v = try_zeroed_vec(n)?;
-                        c_outs[i].data = v.as_mut_ptr() as *mut c_void;
-                        c_outs[i].out_is_f64 = 0;
-                        i64_bufs[i] = Some(v);
-                        if sl.phys_kind == ffi::AURA_KIND_INT64
-                            && (sl.column_flags & ffi::AURA_COL_EXCEPTIONS) != 0
-                        {
-                            let mut h = try_zeroed_vec(n)?;
-                            c_outs[i].hi = h.as_mut_ptr();
-                            hi_bufs[i] = Some(h);
-                        }
-                    }
-                }
-                ffi::AURA_KIND_BOOL => {
-                    let mut v = try_zeroed_vec(n)?;
-                    c_outs[i].data = v.as_mut_ptr() as *mut c_void;
-                    u8_bufs[i] = Some(v);
-                }
-                ffi::AURA_KIND_BYTES16 => {
-                    let mut v = try_zeroed_vec(n)?;
-                    c_outs[i].data = v.as_mut_ptr() as *mut c_void;
-                    b16_bufs[i] = Some(v);
-                    if sl.text_form != ffi::AURA_TEXT_DICT {
-                        /* UUID text: the exception word of every row */
-                        let mut h = try_zeroed_vec(n)?;
-                        c_outs[i].hi = h.as_mut_ptr();
-                        hi_bufs[i] = Some(h);
-                    }
-                }
-                ffi::AURA_KIND_STR => {
-                    let mut v = try_zeroed_vec(n)?;
-                    c_outs[i].data = v.as_mut_ptr() as *mut c_void;
-                    i32_bufs[i] = Some(v);
-                }
-                _ => {}
-            }
-        }
-
         let ng = schema.num_groups();
-        let mut g_vecs: Vec<Vec<i64>> = (0..ng)
-            .map(|_| try_zeroed_vec(p_rows))
-            .collect::<Result<_>>()?;
-        let mut g_ptrs: Vec<*mut i64> = g_vecs.iter_mut().map(|v| v.as_mut_ptr()).collect();
-        let gp = if g_ptrs.is_empty() {
-            ptr::null_mut()
+        let view = if ng > 0 {
+            ffi::AURA_VIEW_LEVELS
         } else {
-            g_ptrs.as_mut_ptr()
+            ffi::AURA_VIEW_TABLE
         };
-
-        check(unsafe {
-            ffi::aura_file_read_blocks(
-                f.ptr,
-                b0,
-                b1,
-                &decode_mask,
-                c_outs.as_mut_ptr(),
-                gp,
-                self.threads.min(64) as i32,
-                self.verify_crc as c_int,
-            )
-        })?;
-
-        /* Group counts come from the file: each must be non-negative and together they must cover the
-        child rows exactly, or the per-row filtering below would index out of range */
-        let mut child_total: u64 = 0;
-        for gv in &g_vecs {
-            for &c in gv {
-                let c = u64::try_from(c).map_err(|_| corrupt())?;
-                child_total = child_total.checked_add(c).ok_or_else(corrupt)?;
-            }
-        }
-        if ng > 0 && child_total != c_rows as u64 {
-            return Err(corrupt());
-        }
-
-        /* Exact row-level timestamp filtering if start_ts / end_ts specified */
-        let mut p_keep: Option<Vec<bool>> = None;
-        let mut c_keep: Option<Vec<bool>> = None;
-        let mut out_p_rows = p_rows;
-        let mut out_c_rows = c_rows;
-
-        if let (Some(Some(range)), Some(ti)) = (range, ts_idx) {
-            if p_rows > 0 {
-                let mut pm = vec![true; p_rows];
-                let mut kept_p = 0usize;
-                if let Some(ref tv) = i64_bufs[ti] {
-                    for (r, &t) in tv.iter().enumerate() {
-                        pm[r] = range.contains(t);
-                        kept_p += pm[r] as usize;
-                    }
-                } else if let Some(ref tv) = f64_bufs[ti] {
-                    /* back to the stored value: the bits of a raw double, else ticks */
-                    let scale = schema.raw.columns[ti].scale;
-                    let raw = scale == crate::RAW_FLOAT_SCALE;
-                    let mul = if raw {
-                        1.0
-                    } else {
-                        10f64.powi(i32::from(scale))
-                    };
-                    for (r, &tf) in tv.iter().enumerate() {
-                        let t = if raw {
-                            tf.to_bits() as i64
-                        } else {
-                            (tf * mul).round() as i64
-                        };
-                        pm[r] = range.contains(t);
-                        kept_p += pm[r] as usize;
-                    }
-                }
-                if let Some(ref nb) = null_bufs[ti] {
-                    for (r, &is_null) in nb.iter().enumerate() {
-                        if is_null != 0 && pm[r] {
-                            pm[r] = false;
-                            kept_p -= 1;
-                        }
-                    }
-                }
-                if kept_p < p_rows {
-                    out_p_rows = kept_p;
-                    if ng > 0 && c_rows > 0 {
-                        let mut cm = Vec::with_capacity(c_rows);
-                        let mut kept_c = 0usize;
-                        for r in 0..p_rows {
-                            let msg_c: usize = g_vecs.iter().map(|gv| gv[r] as usize).sum();
-                            if pm[r] {
-                                kept_c += msg_c;
-                            }
-                            cm.extend(std::iter::repeat(pm[r]).take(msg_c));
-                        }
-                        out_c_rows = kept_c;
-                        c_keep = Some(cm);
-                    }
-                    for gv in &mut g_vecs {
-                        let mut idx = 0usize;
-                        gv.retain(|_| {
-                            let k = pm[idx];
-                            idx += 1;
-                            k
-                        });
-                    }
-                    p_keep = Some(pm);
-                }
-            }
-        }
-
-        fn filter_vec<T>(v: Vec<T>, keep: &Option<Vec<bool>>) -> Vec<T> {
-            match keep {
-                Some(m) => v
-                    .into_iter()
-                    .zip(m.iter())
-                    .filter_map(|(x, &k)| if k { Some(x) } else { None })
-                    .collect(),
-                None => v,
-            }
-        }
-
-        let mut columns = Vec::with_capacity(order.len());
-        for idx in order {
-            let sl = &schema.raw.columns[idx];
+        let flags = ffi::AURA_OUT_WIDE
+            | ffi::AURA_OUT_BOOL_BYTES
+            | ffi::AURA_OUT_NULL_BYTES
+            | ffi::AURA_OUT_TEXT_DICT
+            | if self.as_float {
+                ffi::AURA_OUT_DEC_F64
+            } else {
+                0
+            };
+        let r = self.run(f, view, 0, flags)?;
+        let rows = unsafe { ffi::aura_result_rows(r.0) } as usize;
+        let mut columns = Vec::new();
+        let mut child_rows = 0usize;
+        for k in 0..unsafe { ffi::aura_result_ncolumns(r.0) } {
+            let o = result_column(r.0, k)?;
+            let i = o.column as usize;
+            let sl = &schema.raw.columns[i];
+            let name = unsafe { CStr::from_ptr(o.name) }
+                .to_string_lossy()
+                .into_owned();
             let axis = if sl.axis == 0 {
                 Axis::Parent
             } else {
                 Axis::Child
             };
-            let mask_ref = if sl.axis == 0 { &p_keep } else { &c_keep };
-            let name = schema.column_name(idx).to_string();
-            let col = if sl.text_form != ffi::AURA_TEXT_DICT {
-                /* text stored as numbers: the core writes the text back */
-                let exc = hi_bufs[idx].take();
-                let (values, n) = if let Some(ref v) = i64_bufs[idx] {
-                    (v.as_ptr() as *const c_void, v.len())
-                } else if let Some(ref v) = b16_bufs[idx] {
-                    (v.as_ptr() as *const c_void, v.len())
-                } else {
-                    return Err(Error::custom("missing decoded buffer"));
-                };
-                let rows = form_text(
-                    f,
-                    idx,
-                    values,
-                    exc.as_deref(),
-                    null_bufs[idx].as_deref(),
-                    n,
-                    self.threads,
-                )?;
-                text_column(filter_vec(rows, mask_ref))
-            } else if let Some(v) = f64_bufs[idx].take() {
-                Column::Float64 {
-                    values: filter_vec(v, mask_ref),
-                    scale: sl.scale,
-                }
-            } else if let Some(v) = i64_bufs[idx].take() {
-                /* Some row needs its high word: the column is 128-bit */
-                let wide = hi_bufs[idx]
-                    .take()
-                    .filter(|h| h.iter().zip(&v).any(|(&hw, &lw)| hw != lw >> 63));
-                if let Some(h) = wide {
-                    let vals = v
-                        .iter()
-                        .zip(&h)
-                        .map(|(&lw, &hw)| (i128::from(hw) << 64) | i128::from(lw as u64))
-                        .collect();
-                    Column::Fixed128 {
-                        values: filter_vec(vals, mask_ref),
-                        scale: sl.scale,
-                    }
-                } else {
-                    let fv = filter_vec(v, mask_ref);
-                    if sl.scale > 0 {
-                        Column::Fixed64 {
-                            values: fv,
-                            scale: sl.scale,
-                        }
-                    } else {
-                        Column::Int64(fv)
-                    }
-                }
-            } else if let Some(v) = u8_bufs[idx].take() {
-                let fv = filter_vec(v, mask_ref);
-                Column::Bool(fv.into_iter().map(|b| b != 0).collect())
-            } else if let Some(v) = b16_bufs[idx].take() {
-                Column::Bytes16(filter_vec(v, mask_ref))
-            } else if let Some(ids) = i32_bufs[idx].take() {
-                let sd = f.str_dict(idx)?;
-                let ids = filter_vec(ids, mask_ref);
-                match sd.to_strings() {
-                    Ok(dict) => Column::Str { ids, dict },
-                    Err(_) => Column::Binary {
-                        ids,
-                        dict: sd.iter().map(<[u8]>::to_vec).collect(),
-                    },
-                }
-            } else {
-                return Err(Error::custom("missing decoded buffer"));
-            };
-            let mut nb = null_bufs[idx].take().map(|n| filter_vec(n, mask_ref));
-            let col = if let Some(ref pt) = py_types {
-                pt.convert_column(idx, sl.scale, col, &mut nb)?
-            } else {
-                col
-            };
-            columns.push((name, axis, col, nb));
+            if sl.axis != 0 {
+                child_rows = o.length as usize;
+            }
+            let scale = column_scale(sl);
+            let (col, nulls) =
+                column_of(o, (sl.column_flags & ffi::AURA_COL_NULLABLE) != 0, scale)?;
+            columns.push((name, axis, col, nulls));
         }
-
-        let groups = g_vecs
-            .into_iter()
-            .enumerate()
-            .map(|(g, counts)| {
-                let gname = unsafe {
-                    CStr::from_ptr(schema.raw.group_names[g].as_ptr())
-                        .to_string_lossy()
-                        .into_owned()
-                };
-                (gname, schema.raw.group_dirs[g], counts)
-            })
-            .collect();
-
-        Ok(Batch::from_parts(out_p_rows, out_c_rows, groups, columns))
-    }
-}
-
-/// Rows `0..n` of text-form column `idx` as text, formatted by the core from the decoded numbers and exception
-/// words (`aura_file_text`); a null row is empty.
-fn form_text(
-    f: &File,
-    idx: usize,
-    values: *const c_void,
-    exc: Option<&[i64]>,
-    nulls: Option<&[u8]>,
-    n: usize,
-    threads: usize,
-) -> Result<Vec<Vec<u8>>> {
-    let ep = exc.map_or(ptr::null(), <[i64]>::as_ptr);
-    let np = nulls.map_or(ptr::null(), <[u8]>::as_ptr);
-    let col = u32::try_from(idx).map_err(|_| Error::from_code(ffi::AURA_ERR_ARGS))?;
-    let nt = threads.min(64) as i32;
-    let total = unsafe {
-        ffi::aura_file_text(
-            f.ptr,
-            col,
-            values,
-            ep,
-            np,
-            n as i64,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            nt,
-        )
-    };
-    let len = usize::try_from(total).map_err(|_| Error::from_code(total as c_int))?;
-    let mut offs: Vec<i64> = try_zeroed_vec(n + 1)?;
-    let mut bytes: Vec<u8> = try_zeroed_vec(len.max(1))?;
-    let wrote = unsafe {
-        ffi::aura_file_text(
-            f.ptr,
-            col,
-            values,
-            ep,
-            np,
-            n as i64,
-            ptr::null_mut(),
-            offs.as_mut_ptr(),
-            bytes.as_mut_ptr(),
-            nt,
-        )
-    };
-    if wrote != total {
-        return Err(Error::from_code(ffi::AURA_ERR_CORRUPT));
-    }
-    Ok(offs
-        .windows(2)
-        .map(|w| bytes[w[0] as usize..w[1] as usize].to_vec())
-        .collect())
-}
-
-/// Text rows as a string column (a binary one when a row is not UTF-8)
-fn text_column(rows: Vec<Vec<u8>>) -> Column {
-    if rows.iter().all(|r| std::str::from_utf8(r).is_ok()) {
-        Column::strings(
-            rows.iter()
-                .map(|r| std::str::from_utf8(r).unwrap_or_default()),
-        )
-    } else {
-        Column::Binary {
-            ids: (0..rows.len() as i32).collect(),
-            dict: rows,
+        let mut groups = Vec::new();
+        for g in 0..ng {
+            let counts = items::<i64>(
+                unsafe { ffi::aura_result_level_counts(r.0, g as u32) } as *const c_void,
+                rows,
+            )
+            .to_vec();
+            if columns.iter().all(|c| c.1 != Axis::Child) {
+                child_rows += counts.iter().map(|&c| c as usize).sum::<usize>();
+            }
+            let gname = unsafe {
+                CStr::from_ptr(schema.raw.group_names[g].as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            groups.push((gname, schema.raw.group_dirs[g], counts));
         }
+        Ok(Batch::from_parts(rows, child_rows, groups, columns))
     }
 }

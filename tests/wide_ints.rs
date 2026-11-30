@@ -112,10 +112,7 @@ fn scanner_exposes_the_high_words() {
     let ts = sc.schema().column_index("ts").unwrap();
     let mut got = Vec::new();
     while let Some(blk) = sc.next_block().unwrap() {
-        let lo = blk.i64_slice(d).unwrap();
-        let hi = blk.hi_slice(d).unwrap();
-        assert_eq!(hi.len(), lo.len());
-        assert!(blk.hi_slice(ts).is_none());
+        /* a block with a value beyond 64 bits gives 16 bytes per row (i128_at), else i64 */
         for r in 0..blk.parent_rows() {
             got.push(blk.i128_at(d, r).unwrap());
             assert_eq!(

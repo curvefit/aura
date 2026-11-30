@@ -927,7 +927,9 @@ typedef struct {
     uint32_t       column;        /* the stored column (aura_file_schema); AURA_NO_COLUMN for the depth view's lists */
     AuraLogical    type;          /* the column's type as written */
     uint8_t        values_type;   /* AuraType of `values`: type.type, or INT64 (ticks), FLOAT64 (DECIMAL as doubles),
-                                     INT32 (dictionary ids) */
+                                     INT32 (dictionary ids); DECIMAL for an INT64 or DECIMAL(<= 8 bytes) column of
+                                     an explicit-schema file whose values go beyond 64 bits: 16 bytes per row (low
+                                     word, high word) */
     uint8_t        offsets_width; /* text: 4 when the bytes fit 2^31 - 1 and the column was not held with large
                                      offsets, else 8 */
     uint8_t        dict_offsets_width;

@@ -103,7 +103,7 @@ fn typed_file() -> Vec<u8> {
 }
 
 #[test]
-fn read_follows_the_logical_types_and_raw_columns_opts_out() {
+fn read_follows_the_logical_types() {
     let file = File::from_bytes(typed_file()).unwrap();
     let got = file.query().finish().unwrap();
     let names: Vec<&str> = got.columns().iter().map(|c| c.name()).collect();
@@ -135,12 +135,6 @@ fn read_follows_the_logical_types_and_raw_columns_opts_out() {
         got.column("payload").unwrap().bytes_at(0),
         Some(&b"hello"[..])
     );
-
-    // opt-out: stored column order and stored values
-    let raw = file.query().raw_columns(true).finish().unwrap();
-    let raw_names: Vec<&str> = raw.columns().iter().map(|c| c.name()).collect();
-    assert_eq!(raw_names[0], "f32_bits");
-    assert_eq!(raw.column("f16_bits").unwrap().as_i64().unwrap()[0], 0x3e00);
 }
 
 #[test]
