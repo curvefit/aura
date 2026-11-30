@@ -1547,11 +1547,53 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
     return AURA_OK;
 }
 
-/* One level column of a wide snapshot table (7.9): per kept message k, the value of level e->level of side e->group
-   of the stored level column (its levels start at row base[g][k] of the decoded level rows, have[g][k] of them); a
-   level the message does not have is null, or NaN in a float output when the table marked missing levels with NaN */
-static int out_level(AuraResult *r, Dec *d, const AuraDerived *e, int64_t *const base[2], int64_t *const have[2],
-                     const int64_t least[2], int64_t np, uint32_t flags, AuraArrayOut *o) {
+/* The level columns of a wide snapshot table (7.9): per kept message k, the value of level `lev` of a side of a
+   stored level column (the side's levels start at row b[k] of the decoded level rows, h[k] of them); a level the
+   message does not have is null, or NaN in a float output when the table marked missing levels with NaN.
+
+   All the level columns of a read are filled together, tile by tile: a tile is a run of messages whose level rows
+   (one stored column's) fit in LEVEL_TILE_BYTES, and every column takes its values of the tile before the next
+   tile is touched. One column at a time walked the decoded rows once per column, 100 times over 80 MB for a book
+   of 25 levels a side and 200,000 messages: 59% of that read. Tiles are independent, so the pool takes them. */
+#define LEVEL_TILE_BYTES (128 << 10) /* a quarter of a 512 KiB L2 cache: the tile of the prices and the tile of
+                                        the quantities stay in it while 2 x 2 x levels columns read them */
+#define LEVEL_POOL_MIN_BYTES (4 << 20)
+typedef struct {
+    const int64_t *src;   /* the stored level column, decoded */
+    const int64_t *b, *h; /* per kept message: the side's first level row, its number of levels */
+    int64_t       *v;     /* the output column */
+    int64_t        lev, fill;
+    int            plain; /* every kept message has the level */
+    uint32_t       out;   /* its place in the result */
+    const AuraDerived *e;
+} LevelCol;
+
+typedef struct {
+    LevelCol *c;
+    uint32_t  n;
+    int64_t   np, tile, ntiles, next;
+} LevelJob;
+
+static void *level_worker(void *arg) {
+    LevelJob *J = (LevelJob *)arg;
+    for (;;) {
+        int64_t t = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (t >= J->ntiles) break;
+        const int64_t k0 = t * J->tile, k1 = k0 + J->tile < J->np ? k0 + J->tile : J->np;
+        for (uint32_t j = 0; j < J->n; j++) {
+            const LevelCol *c = &J->c[j];
+            const int64_t *src = c->src, *b = c->b, *h = c->h, lev = c->lev, fill = c->fill;
+            int64_t *v = c->v;
+            if (c->plain) for (int64_t k = k0; k < k1; k++) v[k] = src[b[k] + lev];
+            else for (int64_t k = k0; k < k1; k++) v[k] = lev < h[k] ? src[b[k] + lev] : fill;
+        }
+    }
+    return NULL;
+}
+
+/* One level column: its output buffer and what the tiles need (*lc) */
+static int out_level_open(AuraResult *r, Dec *d, const AuraDerived *e, int64_t *const base[2], int64_t *const have[2],
+                          const int64_t least[2], int64_t np, AuraArrayOut *o, LevelCol *lc) {
     const uint32_t c = e->column;
     const int f64 = (d->form[c] & AURA_OUT_F64) != 0;
     o->type = e->logical;
@@ -1560,24 +1602,29 @@ static int out_level(AuraResult *r, Dec *d, const AuraDerived *e, int64_t *const
     o->length = np;
     int64_t *v = (int64_t *)res_alloc(r, 8 * (size_t)(np ? np : 1));
     if (!v) return AURA_ERR_NOMEM;
-    const int64_t *src = (const int64_t *)d->data[c], *b = base[e->group], *h = have[e->group];
-    const int64_t lev = e->level;
     const double qnan = NAN;
-    int64_t fill = 0, absent = 0; /* a missing level: NaN in a float output, else 0 (under a null) */
-    if (f64) memcpy(&fill, &qnan, 8);
-    if (lev < least[e->group]) { /* every message has this level: a plain gather */
-        for (int64_t k = 0; k < np; k++) v[k] = src[b[k] + lev];
-    } else {
-        for (int64_t k = 0; k < np; k++) {
-            const int there = lev < h[k];
-            v[k] = there ? src[b[k] + lev] : fill;
-            absent += !there;
-        }
-    }
+    lc->src = (const int64_t *)d->data[c];
+    lc->b = base[e->group];
+    lc->h = have[e->group];
+    lc->v = v;
+    lc->lev = e->level;
+    lc->fill = 0; /* a missing level: NaN in a float output, else 0 (under a null) */
+    if (f64) memcpy(&lc->fill, &qnan, 8);
+    lc->plain = e->level < least[e->group];
     o->values = v;
     o->null_count = 0;
     o->validity = NULL;
-    if (!absent || (f64 && e->missing == AURA_MISSING_NAN)) return AURA_OK;
+    return AURA_OK;
+}
+
+/* The nulls of a filled level column */
+static int out_level_nulls(AuraResult *r, const AuraDerived *e, const LevelCol *lc, int64_t np, uint32_t flags,
+                           AuraArrayOut *o) {
+    if (lc->plain || (o->values_type == AURA_T_FLOAT64 && e->missing == AURA_MISSING_NAN)) return AURA_OK;
+    const int64_t *h = lc->h, lev = lc->lev;
+    int64_t absent = 0;
+    for (int64_t k = 0; k < np; k++) absent += lev >= h[k];
+    if (!absent) return AURA_OK;
     uint8_t *nb = (uint8_t *)malloc((size_t)np);
     if (!nb) return AURA_ERR_NOMEM;
     for (int64_t k = 0; k < np; k++) nb[k] = (uint8_t)(lev >= h[k]);
@@ -1601,6 +1648,8 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
     uint8_t *fgrp = NULL;
     int64_t *mstart = NULL;        /* a wide snapshot table: the first level row of every decoded message */
     int64_t *wbase[2] = {NULL, NULL};
+    LevelCol *lcols = NULL;        /* a wide snapshot table: its level columns, filled together */
+    uint32_t nl = 0;
     int64_t wleast[2] = {INT64_MAX, INT64_MAX}; /* the fewest levels a kept message has on each side */
     AuraResult *r = result_new(P, P->ncols);
     if (!r) return AURA_ERR_NOMEM;
@@ -1756,7 +1805,13 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
             const AuraDerived *e = &f->derived[i - DERIVED_REF];
             if ((rc = set_name(r, k, e->name)) != AURA_OK) break;
             if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE && flat) rc = out_side(f, r, e, fgrp, nc, flags, &r->cols[k]);
-            else if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_LEVEL_VALUE && wide) rc = out_level(r, d, e, wbase, r->counts, wleast, np, flags, &r->cols[k]);
+            else if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_LEVEL_VALUE && wide) {
+                if (!lcols && !(lcols = (LevelCol *)malloc(sizeof(LevelCol) * P->ncols))) { rc = AURA_ERR_NOMEM; break; }
+                lcols[nl].out = k;
+                lcols[nl].e = e;
+                rc = out_level_open(r, d, e, wbase, r->counts, wleast, np, &r->cols[k], &lcols[nl]);
+                if (rc == AURA_OK) nl++;
+            }
             else rc = terr(AURA_ERR_ARGS, "column '%s' is in the table view only", e->name);
             r->cols[k].column = s->num_columns + (i - DERIVED_REF);
             continue;
@@ -1768,7 +1823,24 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         else if (c->axis) rc = out_column(f, r, d, i, cidx, nc, flags, nthreads, &r->cols[k]);
         else rc = out_column(f, r, d, i, pidx, np, flags, nthreads, &r->cols[k]);
     }
+    if (rc == AURA_OK && nl && np) {
+        /* the level columns, tile by tile (LEVEL_TILE_BYTES): the level rows of a message are d->nc / d->np on
+           average */
+        LevelJob J = {lcols, nl, np, 0, 0, 0};
+        const int64_t per = d->np > 0 ? (d->nc + d->np - 1) / d->np : 1;
+        J.tile = LEVEL_TILE_BYTES / (8 * (per > 0 ? per : 1));
+        if (J.tile < 16) J.tile = 16; /* a book of thousands of levels: still a few messages a tile */
+        J.ntiles = (np + J.tile - 1) / J.tile;
+        /* DEBT(read-constant): a judgement, not a measurement of this machine. Waking the pool costs tens of
+           microseconds a thread, and 4 MiB of level values are filled in about a millisecond: below that one
+           thread fills them. */
+        if (8 * np * (int64_t)nl < LEVEL_POOL_MIN_BYTES) level_worker(&J);
+        else run_pool_job(level_worker, &J, J.ntiles, nthreads);
+        for (uint32_t j = 0; j < nl && rc == AURA_OK; j++)
+            rc = out_level_nulls(r, lcols[j].e, &lcols[j], np, flags, &r->cols[lcols[j].out]);
+    }
 done:
+    free(lcols);
     free(pk);
     free(pidx);
     free(cidx);
