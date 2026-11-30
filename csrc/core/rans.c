@@ -1151,23 +1151,32 @@ static int dec_rans_lut_scalar(int tl, const uint32_t *T, const uint8_t *ctx, in
 }
 
 /* VPSHUFB-Native 32-way ANS Decoder (S <= 16 when nctx==1, or S <= 4 when nctx <= 4, or S==2 when nctx <= 8).
-   Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers. */
+   Zero vpgatherdd! Decodes symbols 0..S-1 across 32 interleaved states in registers.
+   Rows 0 .. n2 - 1 (a multiple of 32) with contexts ctx into sym, then, when tsym is not NULL, one more group of
+   32 rows with contexts tctx into tsym (the padded last group of a stream): the general path builds its table
+   once for both. */
 static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, int S,
                                 const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
-                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
+                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym,
+                                const uint8_t *tctx, uint16_t *tsym) {
     int v = isa();
 #if defined(AURA_X86)
     if (v == ISA_AVX512) {
-        int r512 = dec_rans_shuf32_avx512(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+        int r512 = n2 > 0 ? dec_rans_shuf32_avx512(tl, F, C, S, ctx, nct, n2, X, p, pend, sym) : 1;
+        if (r512 > 0 && tsym) r512 = dec_rans_shuf32_avx512(tl, F, C, S, tctx, nct, IL_W, X, p, pend, tsym);
         if (r512 != 0) return r512 > 0 ? 0 : -1;
     }
     if (v >= ISA_AVX2) {
-        int r2 = dec_rans_shuf32_avx2(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+        int r2 = n2 > 0 ? dec_rans_shuf32_avx2(tl, F, C, S, ctx, nct, n2, X, p, pend, sym) : 1;
+        if (r2 > 0 && tsym) r2 = dec_rans_shuf32_avx2(tl, F, C, S, tctx, nct, IL_W, X, p, pend, tsym);
         if (r2 != 0) return r2 > 0 ? 0 : -1;
     }
 #elif defined(AURA_ARM64)
-    if (v == ISA_NEON && ((S == 2 && nct <= 8) || (tl <= 14 && ((nct == 1 && S <= 16) || (nct <= 4 && S <= 4)))))
-        return dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym);
+    if (v == ISA_NEON && ((S == 2 && nct <= 8) || (tl <= 14 && ((nct == 1 && S <= 16) || (nct <= 4 && S <= 4))))) {
+        int rn = n2 > 0 ? dec_rans_neon_small(tl, F, C, S, ctx, nct, n2, X, p, pend, sym) : 0;
+        if (rn == 0 && tsym) rn = dec_rans_neon_small(tl, F, C, S, tctx, nct, IL_W, X, p, pend, tsym);
+        return rn;
+    }
 #endif
 
     /* General L1/L2 table path (per-thread cached heap buffer when <= 256 KB for zero per-block malloc/mmap!) */
@@ -1189,16 +1198,22 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         if (!any_sym) memset(Tc, 0, sizeof(uint32_t) << tl);
     }
 
-    int rc;
+    int rc = 0;
+    for (int part = 0; part < 2 && rc == 0; part++) {
+        const uint8_t *c = part ? tctx : ctx;
+        int64_t rows = part ? (tsym ? IL_W : 0) : n2;
+        uint16_t *out = part ? tsym : sym;
+        if (rows == 0) continue;
 #if defined(AURA_X86)
-    if (v == ISA_AVX512) rc = dec_rans_lut_avx512(tl, T, ctx, n2, X, p, pend, sym);
-    else if (v >= ISA_AVX2) rc = dec_rans_lut_avx2(tl, T, ctx, n2, X, p, pend, sym);
-    else
+        if (v == ISA_AVX512) rc = dec_rans_lut_avx512(tl, T, c, rows, X, p, pend, out);
+        else if (v >= ISA_AVX2) rc = dec_rans_lut_avx2(tl, T, c, rows, X, p, pend, out);
+        else
 #elif defined(AURA_ARM64)
-    if (v == ISA_NEON) rc = dec_rans_neon_table(tl, T, ctx, n2, X, p, pend, sym);
-    else
+        if (v == ISA_NEON) rc = dec_rans_neon_table(tl, T, c, rows, X, p, pend, out);
+        else
 #endif
-        rc = dec_rans_lut_scalar(tl, T, ctx, n2, X, p, pend, sym);
+            rc = dec_rans_lut_scalar(tl, T, c, rows, X, p, pend, out);
+    }
     if (T != tls_lut) free(T);
     return rc < 0 ? -1 : 0;
 }
@@ -1293,15 +1308,13 @@ static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t
     int64_t n2 = (n + IL_W - 1) / IL_W * IL_W;
     int64_t full = n / IL_W * IL_W;
     int rc = 0;
-    if (full > 0)
-        rc = dec_rans_shuf32_body(tl, F, C, S, nct > 1 ? ext : NULL, nct, full, X, p, pend, sym);
-    if (rc == 0 && n2 > full) {
-        uint8_t cpad[IL_W] = {0};
-        uint16_t spad[IL_W];
-        if (nct > 1) memcpy(cpad, ext + full, (size_t)(n - full));
-        rc = dec_rans_shuf32_body(tl, F, C, S, nct > 1 ? cpad : NULL, nct, IL_W, X, p, pend, spad);
-        if (rc == 0) memcpy(sym + full, spad, sizeof(uint16_t) * (size_t)(n - full));
-    }
+    uint8_t cpad[IL_W] = {0};
+    uint16_t spad[IL_W];
+    if (nct > 1 && n2 > full) memcpy(cpad, ext + full, (size_t)(n - full));
+    if (n2 > 0)
+        rc = dec_rans_shuf32_body(tl, F, C, S, nct > 1 ? ext : NULL, nct, full, X, p, pend, sym,
+                                  nct > 1 ? cpad : NULL, n2 > full ? spad : NULL);
+    if (rc == 0 && n2 > full) memcpy(sym + full, spad, sizeof(uint16_t) * (size_t)(n - full));
     if (F != F_stk) free(F);
     if (C != C_stk) free(C);
     if (rc < 0) return -1;
