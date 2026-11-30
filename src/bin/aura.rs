@@ -1,4 +1,4 @@
-//! `aura` command-line tool: inspect, verify, print and benchmark `.aura` files.
+//! `aura` command-line tool: inspect, verify, print, benchmark and write `.aura` files.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, Write};
@@ -16,7 +16,12 @@ Commands:
   verify <file>                Check every CRC and decode every block
   head <file> [-n N]           Print the first N rows (default 10) as tab-separated text
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
-  write <in> <out> [options]   Write the table of the file <in> again as <out> (see below)
+  write <in> <out> [options]   Write the table of <in> (an .aura file or a CSV file) as <out> (see below)
+  suggest <in> [options]       What write would choose for <in>, without writing: the plan and its relations
+  plan export <file>           Print the plan of a file as text (write --plan takes it)
+  notes show <file>            Print the notes area: the 512 bytes of text at the start of the file
+  notes edit <file> --description TEXT
+                               Rewrite the notes area in place with a new description (nothing else changes)
   help                         Show this help
 
 Options:
@@ -34,7 +39,21 @@ whose change starts a message; may repeat), --fold (opt-in: a wide snapshot tabl
 quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
 every read replays the book; by default its level columns are stored as they are and read directly),
 --block-size N. A book whose roles the values and names do not decide is an error naming what to state;
-`aura info` lists each role as stated or found.";
+`aura info` lists each role as stated or found.
+
+write and suggest read <in> as an .aura file (a plain table) or as CSV: a header line of column names, commas,
+double quotes around a field that holds a comma, a quote (doubled) or a line break. A CSV column is int64 when
+every cell is an integer, else float64 when every cell is a number, else bool when every cell is true or false,
+else text; an empty cell is a null (in a text column: the empty string). Other inputs (Arrow IPC, Parquet) are
+not read by this tool: write them with the Python package.
+
+More write options: --plan FILE (a saved plan: an .aura file, whose plan is used, or the text of `aura plan
+export` or `aura suggest`; the table is stored the way the plan says and nothing is discovered; the plan must
+name the table's columns with their types; a plan made for other data costs size, never data),
+--relation 'COL=PRED(REF,REF)' (a predictor you know, by the names `aura info` prints, like 'ask=diff(bid)' or
+'mid=float_expr(bid,ask)'; may repeat), --plain COL, --scale COL=N (a float column's decimals),
+--no-discover (only stated relations; every other column is stored plain), --description TEXT (one line for
+the notes area), --profile fast|default|small, --report (print what was chosen, as suggest does).";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
@@ -120,7 +139,29 @@ fn run(args: &[OsString]) -> CliResult {
             };
             bench(&file, threads)
         }
-        Some("write") => write_cmd(rest),
+        Some("write") => write_cmd(rest, false),
+        Some("suggest") => write_cmd(rest, true),
+        Some("plan") => match rest.first().and_then(|a| a.to_str()) {
+            Some("export") => {
+                let file = File::open(one_file(&rest[1..], "plan export")?)?;
+                print_text(&file.plan()?)
+            }
+            _ => Err(usage_error("'plan' needs a subcommand: plan export <file>")),
+        },
+        Some("notes") => match rest.first().and_then(|a| a.to_str()) {
+            Some("show") => notes_show(&one_file(&rest[1..], "notes show")?),
+            Some("edit") => {
+                let (file, opts) = file_and_options(&rest[1..], "notes edit", &["--description"])?;
+                let Some((_, text)) = opts.first() else {
+                    return Err(usage_error("'notes edit' needs --description TEXT"));
+                };
+                aura::edit_notes(&file, Some(text.as_str()))?;
+                Ok(())
+            }
+            _ => Err(usage_error(
+                "'notes' needs a subcommand: notes show <file>, notes edit <file> --description TEXT",
+            )),
+        },
         _ => Err(usage_error(format!(
             "unknown command '{}'",
             cmd.to_string_lossy()
@@ -128,11 +169,197 @@ fn run(args: &[OsString]) -> CliResult {
     }
 }
 
-/// `aura write <in> <out> [options]`: the table of `in` (a plain table) written again, as a book with --book
-fn write_cmd(rest: &[OsString]) -> CliResult {
+/// `aura notes show <file>`: the notes area as it is, and whether its checksum holds
+fn notes_show(path: &Path) -> CliResult {
+    let (text, ok) = File::open(path)?.notes();
+    print_text(&text)?;
+    if !ok {
+        return Err(cli_err(format!(
+            "the notes area of '{}' is damaged (its checksum line does not match); the data is not affected: \
+             'aura notes edit' writes it again",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// One CSV record from `text` at `*at` (RFC 4180: commas, double quotes, doubled quotes inside quotes)
+fn csv_record(text: &str, at: &mut usize) -> Option<Vec<(String, bool)>> {
+    let b = text.as_bytes();
+    if *at >= b.len() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let (mut cell, mut quoted) = (Vec::new(), false);
+    loop {
+        if *at < b.len() && b[*at] == b'"' && cell.is_empty() && !quoted {
+            quoted = true;
+            *at += 1;
+            while *at < b.len() {
+                if b[*at] == b'"' {
+                    *at += 1;
+                    if *at < b.len() && b[*at] == b'"' {
+                        cell.push(b'"');
+                        *at += 1;
+                        continue;
+                    }
+                    break;
+                }
+                cell.push(b[*at]);
+                *at += 1;
+            }
+            continue;
+        }
+        let end = *at >= b.len();
+        if end || b[*at] == b',' || b[*at] == b'\n' || b[*at] == b'\r' {
+            out.push((String::from_utf8_lossy(&cell).into_owned(), quoted));
+            cell.clear();
+            quoted = false;
+            if end {
+                return Some(out);
+            }
+            let c = b[*at];
+            *at += 1;
+            if c == b',' {
+                continue;
+            }
+            if c == b'\r' && *at < b.len() && b[*at] == b'\n' {
+                *at += 1;
+            }
+            return Some(out);
+        }
+        cell.push(b[*at]);
+        *at += 1;
+    }
+}
+
+/// A CSV file as a table: the column types are found from the cells (see USAGE)
+fn read_csv(path: &Path) -> Result<aura::Batch, CliError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| cli_err(format!("cannot read '{}': {e}", path.display())))?;
+    let mut at = 0;
+    let Some(header) = csv_record(&text, &mut at) else {
+        return Err(cli_err(format!(
+            "'{}' is empty: a CSV file starts with a line of column names",
+            path.display()
+        )));
+    };
+    let n = header.len();
+    let mut cells: Vec<Vec<(String, bool)>> = vec![Vec::new(); n];
+    let mut row = 1usize;
+    while let Some(rec) = csv_record(&text, &mut at) {
+        row += 1;
+        if rec.len() == 1 && rec[0].0.is_empty() && !rec[0].1 {
+            continue; // an empty line
+        }
+        if rec.len() != n {
+            return Err(cli_err(format!(
+                "'{}' line {row}: {} fields, the header has {n}",
+                path.display(),
+                rec.len()
+            )));
+        }
+        for (c, v) in cells.iter_mut().zip(rec) {
+            c.push(v);
+        }
+    }
+    let mut cols = Vec::new();
+    let mut nulls = Vec::new();
+    for ((name, _), col) in header.into_iter().zip(cells) {
+        let empty = |c: &(String, bool)| c.0.is_empty() && !c.1;
+        let filled = || col.iter().filter(|c| !empty(c));
+        let null: Vec<u8> = col.iter().map(|c| empty(c) as u8).collect();
+        let any = filled().next().is_some();
+        let data = if any && filled().all(|c| !c.1 && c.0.parse::<i64>().is_ok()) {
+            aura::Column::Int64(col.iter().map(|c| c.0.parse().unwrap_or(0)).collect())
+        } else if any && filled().all(|c| !c.1 && c.0.parse::<f64>().is_ok()) {
+            aura::Column::raw_f64(col.iter().map(|c| c.0.parse().unwrap_or(0.0)).collect())
+        } else if any && filled().all(|c| !c.1 && (c.0 == "true" || c.0 == "false")) {
+            aura::Column::Bool(col.iter().map(|c| c.0 == "true").collect())
+        } else {
+            cols.push((
+                name,
+                aura::Column::strings(col.iter().map(|c| c.0.as_str())),
+            ));
+            continue; // text: an empty cell is the empty string
+        };
+        if null.iter().any(|&x| x != 0) {
+            nulls.push((name.clone(), null));
+        }
+        cols.push((name, data));
+    }
+    let mut b = aura::Batch::new(cols)?;
+    for (name, null) in nulls {
+        b = b.with_nulls(&name, null)?;
+    }
+    Ok(b)
+}
+
+/// The table of an input file: an .aura file (by its first bytes) or CSV
+fn read_table(path: &Path) -> Result<aura::Batch, CliError> {
+    let mut magic = [0u8; 4];
+    let is_aura = std::fs::File::open(path)
+        .and_then(|mut f| io::Read::read_exact(&mut f, &mut magic))
+        .map(|_| &magic == b"AURA")
+        .map_err(|e| cli_err(format!("cannot open '{}': {e}", path.display())));
+    if !matches!(is_aura, Ok(true)) && path.extension().is_some_and(|e| e == "aura") {
+        File::open(path)?; // not an Aura file after all: the library's message says why
+    }
+    if is_aura? {
+        let file = File::open(path)?;
+        if file.schema().num_groups() > 0 {
+            return Err(cli_err(format!(
+                "'{}' holds messages and levels; 'write' takes a plain table",
+                path.display()
+            )));
+        }
+        return Ok(file.query().finish()?);
+    }
+    read_csv(path)
+}
+
+/// `--plan FILE`: the plan of an .aura file, or a plan text
+fn plan_of(path: &Path) -> Result<String, CliError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| cli_err(format!("cannot read the plan '{}': {e}", path.display())))?;
+    if bytes.starts_with(b"AURA") {
+        return Ok(File::open(path)?.plan()?);
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        cli_err(format!(
+            "the plan '{}' is neither an .aura file nor text",
+            path.display()
+        ))
+    })
+}
+
+/// `--relation 'COL=PRED(REF,REF)'`
+fn relation(opts: aura::WriteOptions, v: &str) -> Result<aura::WriteOptions, CliError> {
+    let bad = || {
+        usage_error(format!(
+            "--relation '{v}': expected COL=PRED or COL=PRED(REF) or COL=PRED(REF,REF)"
+        ))
+    };
+    let (col, how) = v.split_once('=').ok_or_else(bad)?;
+    let (pred, refs) = match how.split_once('(') {
+        Some((p, r)) => (p, r.strip_suffix(')').ok_or_else(bad)?),
+        None => (how, ""),
+    };
+    let refs: Vec<&str> = refs.split(',').filter(|r| !r.is_empty()).collect();
+    if col.is_empty() || pred.is_empty() {
+        return Err(bad());
+    }
+    Ok(opts.predict(col, pred, &refs))
+}
+
+/// `aura write <in> <out> [options]`: the table of `in` written through the library's writer; `aura suggest <in>
+/// [options]` (`suggest`): what that write would choose, nothing written
+fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
+    let cmd = if suggest { "suggest" } else { "write" };
     let mut files: Vec<PathBuf> = Vec::new();
     let mut opts = aura::WriteOptions::new();
     let mut book: Option<aura::Book> = None;
+    let mut report = suggest;
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].to_string_lossy().into_owned();
@@ -146,8 +373,11 @@ fn write_cmd(rest: &[OsString]) -> CliResult {
             "--book" => book = Some(b()),
             "--fold" => opts = opts.fold_snapshots(),
             "--no-snapshot" => book = Some(b().no_snapshot()),
+            "--no-discover" => opts = opts.no_discover(),
+            "--report" => report = true,
             "--ts" | "--side" | "--price" | "--qty" | "--snapshot" | "--message"
-            | "--block-size" => {
+            | "--block-size" | "--plan" | "--relation" | "--plain" | "--scale"
+            | "--description" | "--profile" => {
                 let v = value(i)?;
                 i += 1;
                 match a.as_str() {
@@ -157,35 +387,66 @@ fn write_cmd(rest: &[OsString]) -> CliResult {
                     "--qty" => book = Some(b().qty(&v)),
                     "--snapshot" => book = Some(b().snapshot(&v)),
                     "--message" => book = Some(b().message_column(&v)),
+                    "--plan" => opts = opts.plan(&plan_of(Path::new(&rest[i]))?),
+                    "--relation" => opts = relation(opts, &v)?,
+                    "--plain" => opts = opts.plain(&v),
+                    "--description" => opts = opts.description(&v),
+                    "--scale" => {
+                        let (col, d) = v
+                            .split_once('=')
+                            .ok_or_else(|| usage_error("--scale needs COL=N"))?;
+                        opts = opts.scale(col, parse_count(d, "--scale", 0, 18)? as u8);
+                    }
+                    "--profile" => {
+                        opts = opts.profile(match v.as_str() {
+                            "fast" => aura::Profile::Fast,
+                            "default" => aura::Profile::Default,
+                            "small" => aura::Profile::Small,
+                            _ => return Err(usage_error("--profile is fast, default or small")),
+                        })
+                    }
                     _ => {
                         opts = opts.block_size(parse_count(&v, "--block-size", 16, 1 << 24)? as u32)
                     }
                 }
             }
             s if s.starts_with('-') && s.len() > 1 => {
-                return Err(usage_error(format!("unknown option '{s}' for 'write'")))
+                return Err(usage_error(format!("unknown option '{s}' for '{cmd}'")))
             }
             _ => files.push(PathBuf::from(&rest[i])),
         }
         i += 1;
     }
-    if files.len() != 2 {
-        return Err(usage_error(
-            "'write' needs an input file and an output file",
-        ));
+    if files.len() != if suggest { 1 } else { 2 } {
+        return Err(usage_error(if suggest {
+            "'suggest' needs an input file"
+        } else {
+            "'write' needs an input file and an output file"
+        }));
     }
-    let file = File::open(&files[0])?;
-    if file.schema().num_groups() > 0 {
-        return Err(cli_err(format!(
-            "'{}' holds messages and levels; 'write' takes a plain table",
-            files[0].display()
-        )));
-    }
-    let batch = file.query().finish()?;
+    let batch = read_table(&files[0])?;
     if let Some(b) = book {
         opts = opts.book(b);
     }
+    if suggest {
+        return print_text(&aura::suggest(&batch, &opts)?.text);
+    }
+    if report {
+        let rep = aura::write_report(&files[1], &batch, &opts)?;
+        print_text(&rep.text)?;
+        return print_out(&format!(
+            "# planner work: {} candidates screened, {} estimated, {} lanes priced",
+            rep.work[0], rep.work[1], rep.work[2]
+        ));
+    }
     aura::write_with(&files[1], &batch, &opts)?;
+    Ok(())
+}
+
+/// Text that ends with its own line break
+fn print_text(text: &str) -> CliResult {
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
     Ok(())
 }
 

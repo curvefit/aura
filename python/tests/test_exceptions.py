@@ -111,7 +111,7 @@ def test_a_damaged_exception_section_is_refused() -> None:
     px = prices(2048)
     b = bytearray(aura.write_bytes({"px": px}))
     seen = set()
-    blocks = 16 + int.from_bytes(b[8:12], "little")  # the header names the column; flip only block bytes
+    blocks = 16 + 512 + int.from_bytes(b[8:12], "little")  # the header names the column; flip only block bytes
     for pos in range(blocks, len(b) - 64):
         orig = b[pos]
         b[pos] = orig ^ 0x5A
@@ -135,7 +135,7 @@ def test_damaged_wide_decimal_exceptions_are_refused() -> None:
         vals[r] = decimal.Decimal(10**25 + r).scaleb(-9)
     t = pa.table({"d": pa.array(vals, type=pa.decimal128(38, 9))})
     b = bytearray(aura.write_bytes(t))
-    blocks = 16 + int.from_bytes(b[8:12], "little")
+    blocks = 16 + 512 + int.from_bytes(b[8:12], "little")
     seen = set()
     for pos in range(blocks, len(b) - 64):
         orig = b[pos]

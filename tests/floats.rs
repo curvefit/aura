@@ -295,12 +295,10 @@ fn exceptions_keep_values_off_the_decimal_grid() {
     )
     .unwrap();
     let raw = w.finish_into_vec().unwrap();
-    assert!(
-        bytes.len() * 2 < raw.len(),
-        "{} vs {}",
-        bytes.len(),
-        raw.len()
-    );
+    // (the price column's own bytes: the notes area and the plan text are the same fixed start in both files)
+    let px = |b: Vec<u8>| File::from_bytes(b).unwrap().column_bytes().unwrap().0[1];
+    let (dec, raw) = (px(bytes), px(raw));
+    assert!(dec * 2 < raw, "{dec} vs {raw}");
     // exceptions are for decimal float columns only
     assert!(Schema::new([Col::int("n").with_exceptions()]).is_err());
     assert!(Schema::new([Col::float_raw("x").with_exceptions()]).is_err());

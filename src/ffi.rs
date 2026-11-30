@@ -76,6 +76,7 @@ pub const AURA_ERR_OVERFLOW: c_int = -8;
 pub const AURA_ERR_ISA: c_int = -9;
 pub const AURA_ERR_TYPE: c_int = -10;
 pub const AURA_ERR_NOT_FOUND: c_int = -11;
+pub const AURA_ERR_PLAN: c_int = -12;
 
 /* Logical types (AuraType) */
 pub const AURA_T_NULL: u8 = 0;
@@ -100,9 +101,13 @@ pub const AURA_IN_DICT: u32 = 0x08;
 pub const AURA_REL_TIME: u8 = 1;
 pub const AURA_REL_SCALE: u8 = 2;
 pub const AURA_REL_ROLE: u8 = 3;
+pub const AURA_REL_PREDICT: u8 = 4;
+pub const AURA_REL_PLAIN: u8 = 5;
 pub const AURA_W_NO_TIME: u32 = 0x01;
 pub const AURA_W_BOOK: u32 = 0x04;
 pub const AURA_W_FOLD_SNAPSHOTS: u32 = 0x08;
+pub const AURA_W_NO_DISCOVER: u32 = 0x10;
+pub const AURA_NOTES_BYTES: usize = 512;
 
 /// Book roles (`AURA_ROLE_*` of aura.h, docs/SPEC.md 7.9).
 pub const AURA_ROLE_SIDE: u8 = 1;
@@ -194,6 +199,8 @@ pub struct AuraRelation {
     pub column: *const c_char,
     pub values: *const AuraValue,
     pub nvalues: u32,
+    pub ref_a: *const c_char,
+    pub ref_b: *const c_char,
 }
 
 #[repr(C)]
@@ -212,6 +219,9 @@ pub struct AuraWriteOptions {
     pub nmeta: u32,
     pub relations: *const AuraRelation,
     pub nrelations: u32,
+    pub description: *const c_char,
+    pub plan: *const u8,
+    pub plan_len: i64,
 }
 
 #[repr(C)]
@@ -637,6 +647,21 @@ extern "C" {
     pub fn aura_file_info(f: *const AuraFile, out: *mut AuraFileInfo) -> c_int;
     pub fn aura_file_order(f: *const AuraFile, out: *mut u32) -> c_int;
     pub fn aura_code_name(what: c_int, code: c_int) -> *const c_char;
+    pub fn aura_file_notes(f: *const AuraFile, text: *mut *const c_char, len: *mut u32) -> c_int;
+    pub fn aura_file_note(
+        f: *const AuraFile,
+        key: *const c_char,
+        value: *mut *const c_char,
+        len: *mut u32,
+    ) -> c_int;
+    pub fn aura_notes_edit(path: *const c_char, description: *const c_char) -> c_int;
+    pub fn aura_file_plan(f: *const AuraFile, plan: *mut *mut u8, len: *mut i64) -> c_int;
+    pub fn aura_writer_plan(w: *const AuraWriter, plan: *mut *mut u8, len: *mut i64) -> c_int;
+    pub fn aura_plan_text(plan: *const u8, len: i64, text: *mut *mut c_char) -> c_int;
+    pub fn aura_plan_parse(text: *const c_char, plan: *mut *mut u8, len: *mut i64) -> c_int;
+    pub fn aura_writer_suggest(w: *const AuraWriter, text: *mut *mut c_char) -> c_int;
+    pub fn aura_plan_work(out: *mut u64);
+    pub fn aura_free(p: *mut std::ffi::c_void);
     pub fn aura_simd() -> *const c_char;
     pub fn aura_isa_list() -> *const c_char;
 }

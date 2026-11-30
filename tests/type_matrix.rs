@@ -239,6 +239,174 @@ fn rust_writes_the_bytes_python_writes() {
     );
 }
 
+/// `lcg` of python/tests/test_plans.py: n numbers 0 .. 2^31 - 1 from one linear congruential generator
+fn lcg(n: usize, seed: u64) -> Vec<i64> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) as i64
+        })
+        .collect()
+}
+
+fn cumsum(start: i64, steps: impl Iterator<Item = i64>) -> Vec<i64> {
+    let mut acc = start;
+    steps
+        .map(|d| {
+            acc += d;
+            acc
+        })
+        .collect()
+}
+
+/// `trades_table` of python/tests/test_plans.py
+fn trades(seed: u64) -> Batch {
+    let n = 6000;
+    let r = lcg(4 * n, seed);
+    let (r0, r1, r2, r3) = (&r[..n], &r[n..2 * n], &r[2 * n..3 * n], &r[3 * n..]);
+    let ts = cumsum(
+        1_700_000_000_000_000,
+        r0.iter().map(|x| if x % 5 == 0 { 0 } else { x % 1000 }),
+    );
+    let price: Vec<f64> = cumsum(2_000_000, r1.iter().map(|x| x % 5 - 2))
+        .iter()
+        .map(|&p| p as f64 / 100.0)
+        .collect();
+    Batch::new(vec![
+        ("ts", Column::Int64(ts)),
+        ("price", Column::raw_f64(price)),
+        (
+            "qty",
+            Column::raw_f64(r2.iter().map(|x| (x % 5000 + 1) as f64 / 1000.0).collect()),
+        ),
+        (
+            "buy",
+            Column::Bool(r1.iter().map(|x| x % 5 - 2 > 0).collect()),
+        ),
+        (
+            "id",
+            Column::Int64(cumsum(900_000, r3.iter().map(|x| x % 3 + 1))),
+        ),
+        (
+            "venue",
+            Column::strings(
+                r3.iter()
+                    .map(|x| ["XA", "XB", "XC"][((x >> 8) % 3) as usize]),
+            ),
+        ),
+    ])
+    .unwrap()
+}
+
+/// `quotes_table` of python/tests/test_plans.py
+fn quotes() -> Batch {
+    let n = 6000;
+    let r = lcg(4 * n, 2);
+    let (r0, r1, r2, r3) = (&r[..n], &r[n..2 * n], &r[2 * n..3 * n], &r[3 * n..]);
+    let bid_t = cumsum(500_000, r0.iter().map(|x| x % 3 - 1));
+    let bid: Vec<f64> = bid_t.iter().map(|&b| b as f64 / 1000.0).collect();
+    let ask: Vec<f64> = bid_t
+        .iter()
+        .zip(r1)
+        .map(|(b, x)| (b + 1 + x % 3) as f64 / 1000.0)
+        .collect();
+    let mid: Vec<f64> = bid.iter().zip(&ask).map(|(b, a)| (b + a) / 2.0).collect();
+    Batch::new(vec![
+        (
+            "ts",
+            Column::Int64(cumsum(1_700_000_000_000, r2.iter().map(|x| x % 50))),
+        ),
+        ("bid", Column::raw_f64(bid)),
+        ("ask", Column::raw_f64(ask)),
+        (
+            "bid_size",
+            Column::Int64(r3.iter().map(|x| (x % 400) * 25).collect()),
+        ),
+        (
+            "ask_size",
+            Column::Int64(r1.iter().map(|x| (x % 400) * 25).collect()),
+        ),
+        ("mid", Column::raw_f64(mid)),
+    ])
+    .unwrap()
+}
+
+/// The relations python/tests/test_plans.py states for the quotes (`QUOTE_RELATIONS`)
+fn quote_relations(o: WriteOptions) -> WriteOptions {
+    o.scale("bid", 3)
+        .predict("ask", "diff", &["bid"])
+        .predict("mid", "float_expr", &["bid", "ask"])
+        .plain("bid_size")
+}
+
+#[test]
+fn rust_writes_the_plans_notes_and_relations_python_writes() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/type_matrix.json"
+    ))
+    .unwrap();
+    let want = |name: &str| -> String {
+        let key = format!("\"{name}\": \"");
+        let at = text.find(&key).unwrap_or_else(|| panic!("{name} missing")) + key.len();
+        text[at..at + 64].to_string()
+    };
+    let write = |b: &Batch, o: WriteOptions| aura::write_to_vec_with(b, &o).unwrap();
+    let (q, tr) = (quotes(), trades(1));
+    let plain_trades = write(&tr, WriteOptions::new());
+    assert_eq!(sha256_hex(&plain_trades), want("trades"), "trades");
+    let plain_quotes = write(&q, WriteOptions::new());
+    assert_eq!(sha256_hex(&plain_quotes), want("quotes"), "quotes");
+    assert_eq!(
+        sha256_hex(&write(
+            &q,
+            WriteOptions::new().description("cross-binding quotes")
+        )),
+        want("notes"),
+        "a description in the notes area"
+    );
+    // the plan text is the same text in every binding; a saved plan of the same rows gives the automatic file
+    let plan = aura::File::from_bytes(plain_trades.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    assert_eq!(sha256_hex(plan.as_bytes()), want("trades_plan"), "{plan}");
+    assert_eq!(write(&tr, WriteOptions::new().plan(&plan)), plain_trades);
+    assert_eq!(
+        sha256_hex(&write(&trades(77), WriteOptions::new().plan(&plan))),
+        want("plan_other_rows"),
+        "a saved plan on other rows"
+    );
+    assert_eq!(
+        sha256_hex(&write(&q, quote_relations(WriteOptions::new()))),
+        want("stated"),
+        "stated relations"
+    );
+    assert_eq!(
+        sha256_hex(&write(&q, WriteOptions::new().no_discover())),
+        want("no_discover"),
+        "no discovery"
+    );
+    assert_eq!(
+        sha256_hex(&write(
+            &q,
+            quote_relations(WriteOptions::new().no_discover())
+        )),
+        want("stated_no_discover"),
+        "stated relations without discovery"
+    );
+    // what the writer found: the report's plan is the file's plan, and a saved plan costs the planner no work
+    let rep = aura::suggest(&q, &WriteOptions::new()).unwrap();
+    assert!(rep.text.starts_with(&rep.plan) && rep.text.contains("# mid: float_expr(bid,ask)"));
+    assert!(rep.work[2] > 0, "{:?}", rep.work);
+    let again = aura::suggest(&q, &WriteOptions::new().plan(&rep.plan)).unwrap();
+    assert_eq!(again.work, [0, 0, 0]);
+    assert_eq!(again.plan, rep.plan);
+}
+
 fn unhex(h: &str) -> Vec<u8> {
     (0..h.len() / 2)
         .map(|k| u8::from_str_radix(&h[2 * k..2 * k + 2], 16).unwrap())

@@ -1,22 +1,34 @@
 {
- "about": "SHA-256 of the files of the cross-binding type matrix (python/tests/test_typed.py::cross_binding_table, tests/type_matrix.rs): every binding must write these bytes for these rows. A format change updates them (regenerate with the Python test helper and check the Rust test agrees). 'relations' is relations_table / relations() (FOLLOW, a moved order, a product); 'book' is book_table written through the book input with no role stated.",
- "format_version": 9,
+ "about": "SHA-256 of the files of the cross-binding type matrix (python/tests/test_typed.py::cross_binding_table, tests/type_matrix.rs): every binding must write these bytes for these rows. A format change updates them (regenerate with the Python test helper and check the Rust test agrees). 'relations' is relations_table / relations() (FOLLOW, a moved order, a product); 'book' is book_table written through the book input with no role stated. 'plans' are the files of python/tests/test_plans.py::cross_binding_files (two more tables, a description, a saved plan on other rows, stated relations, no discovery; tests/type_matrix.rs writes the same with the crate and tests/cli.rs with the command line tool); 'texts' the plan text of the trades file.",
+ "format_version": 10,
  "files": {
-  "all": "e377c8cd1ad6302f846e44ec5565c06ec628d48308ee8416b25e7c1217feeefc",
-  "ts": "38e0d6fe1e35676fd58de7ec248eb279415777012581f5bd63b62f4dcc95f915",
-  "i64": "f015c8b793d71bca3cd6fb28075d720c5a35c178612553c642fd356d4404d09e",
-  "px": "a91ca11a51da8bd2f835438b7fb56bb673ebaf69507575a7e938796602b5300e",
-  "raw": "5b9c2da870c6a03e584cc4d382d4a80706e59329c70add2a6d2e45e7e2c3de15",
-  "flag": "112effb8c667e4e8914af7c86c7a3b434ef03bf6ed50db50b3528b8857440331",
-  "sym": "4c0a85222dc3ac2c1d452005603b29cf4cda74b149399e7f67dfe70350b21f69",
-  "blob": "4cf404312ff6ad2a282427815624b07b481070b105abccf43df116822d078557",
-  "id": "84ade5eac6e41b7e0ac192a53a1da224f6291422f4e790a8fdf3c54936cd367c",
-  "dec": "61d5cbd658691cfdfcda08ade566b3092087507faf4635f524c5387aee9d6565",
-  "opt": "bf1c1a197249108377d6399390e571c7afda8e9c3d7848d8e8ebf091be33fc10",
-  "itext": "0acd378403651686b6cb8b2bb04321652e6266680f4eddb7061745d70573ae8f",
-  "utext": "102848d0e4b0c71dfed7ec3c7875e8bf5dc15059c8638e5f57000bc3ba8be661",
-  "ttext": "02de7b4c0dc274d2c47eb54ad62fd4a7f4ae4096ae95cbce41c16abe5513740e",
-  "relations": "aeb3d141f4674f92012c32f473877b180de985d3056a1eab2e770890efe8bdde",
-  "book": "2e93642e534cd127fa52a4bd9e5c660d9bc333db4243a3c13043a214d85f40b5"
+  "all": "4d29f615f087b165cc0b3bac6d2def5a1a6b02f7a6093036aebd6b81f2900c94",
+  "ts": "b6db800f6720da5e11d5f7349b792f03b3eded98c87f11eb8fd6f1870a7d2f1b",
+  "i64": "53027e4f341e6ab5abeb974334aad69a2e7e827f491babb386aefbd755e69b4f",
+  "px": "09e43b51a7e937bef5a3e0d315156028dba0bc74c96d31e47f433e592477efc0",
+  "raw": "31f4f420e2133a8918f93183fc081c92c2bc49f8fdb04540c7b18ceea5abd4a9",
+  "flag": "4509bfc80044acab43a6a8715fbaeee103253537117a3864e7b36b3bd47c765f",
+  "sym": "897b5eafa5ffa04a586212771a7e59aaea8abfd253bc3189dc5dcefe84cee722",
+  "blob": "9a5f78e21a84bf7a64662a5b7f90c6eedb627afaf9e9eec8a590c18ce44ae113",
+  "id": "83c036be3ea31d08b3b7228b981bfdfeaaa16bdc7b9ebb7f13d963f5f684c343",
+  "dec": "4eb6f15028c7d8bc9961ea067bdcec8acdd6ae99918f6139c38701f9c81d367d",
+  "opt": "2b2e4b96bb0359af4a9bf8f04c3d13e9e45c7342272030eec47bd3716a657403",
+  "itext": "6e79b1c0c20cf1c9e59f2ddfda62d757e0c0b7665286991070835c57224a728b",
+  "utext": "4c77e81e0d75646cc8505eaabfd6a8cd32c9b115804d2988468ad96a5b0194f4",
+  "ttext": "890ff35674f96ed4c713be729645483533741c5d4b1030c895c887da82d6091a",
+  "relations": "2a37c92807010e243ba2e52513d4eea75914c6bdbbfb5a908b330a7a45026f4b",
+  "book": "049d4acd24b01d1d58e2a9e1a7d1c965fcf2ea488d7a55d2a624a1c06f8d6499"
+ },
+ "plans": {
+  "trades": "57535a380eb0a88bc988c7b722edca8c8ea7a70b47ca28eb9d6435303feed07c",
+  "quotes": "1e0c89f13c885a228f40910e8c8eb102d04f5898d6be895d13c3af2960501e50",
+  "notes": "f6efab9e309c0037d707bb4b64aa7ee2c0a7732753463f889ab9174d7135e2cc",
+  "plan_other_rows": "c4f2d4f14cf5a4a3eba059fe4499d2645920c6a4979d0cb13f1122bd533dba80",
+  "stated": "78b7a8d10afdaa135698a164fdf32b81ece30a1af9df7fee6b7174e2e4c1457a",
+  "no_discover": "98da00393149277fa07945ef764881c2eed0b32d6fc80dd172f90aa67b9438a0",
+  "stated_no_discover": "644d933468b16a07798157b92fbe65e104685c1dff04a7284309416767fc2ace"
+ },
+ "texts": {
+  "trades_plan": "01842d3d17a118c49a13bff1c38e5e1501b7ca9bf25c690abe00db8539a2e24b"
  }
 }

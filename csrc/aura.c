@@ -1,4 +1,4 @@
-/* Aura (.aura, format version 8) core
+/* Aura (.aura, format version 10) core
    - Two-axis relational model (Parent + optional Child groups)
    - Causal Column DAG (256-bit deps_mask) + order books by price level number, per block (level table,
      starting book, replay into arrays indexed by level number)
@@ -34,6 +34,7 @@
 #include "core/reader.c"
 #include "core/read_surface.c"
 #include "core/row_filter.c"
+#include "core/plan.c"
 
 /* The decode path once more, compiled for AVX2: the decode side of the predictors, the output strips, the lanes,
    the book replay and the blocks. Ordinary loops in them then use AVX2 instead of baseline x86-64 (SSE2), as a

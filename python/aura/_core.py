@@ -87,8 +87,9 @@ AURA_PROFILE_SMALL = 2
 
 AURA_V_NONE, AURA_V_INT, AURA_V_UINT, AURA_V_FLOAT, AURA_V_TEXT, AURA_V_TIME, AURA_V_DATE, AURA_V_NULL, AURA_V_BOOL, \
     AURA_V_BYTES, AURA_V_DECIMAL = range(11)
-AURA_REL_TIME, AURA_REL_SCALE, AURA_REL_ROLE = 1, 2, 3
-AURA_W_NO_TIME, AURA_W_BOOK, AURA_W_FOLD_SNAPSHOTS = 0x01, 0x04, 0x08
+AURA_REL_TIME, AURA_REL_SCALE, AURA_REL_ROLE, AURA_REL_PREDICT, AURA_REL_PLAIN = 1, 2, 3, 4, 5
+AURA_W_NO_TIME, AURA_W_BOOK, AURA_W_FOLD_SNAPSHOTS, AURA_W_NO_DISCOVER = 0x01, 0x04, 0x08, 0x10
+AURA_NOTES_BYTES = 512
 # book roles (docs/SPEC.md 7.9)
 ROLE_NONE, ROLE_SIDE, ROLE_PRICE, ROLE_QTY, ROLE_SNAPSHOT, ROLE_MESSAGE, ROLE_LEVEL, ROLE_CLEAR, ROLE_LEVEL_VALUE, \
     ROLE_TIME = range(10)
@@ -196,7 +197,7 @@ class AuraValueC(Structure):
 
 class AuraRelationC(Structure):
     _fields_ = [("kind", c_uint8), ("code", c_uint8), ("column", c_char_p), ("values", POINTER(AuraValueC)),
-                ("nvalues", c_uint32)]
+                ("nvalues", c_uint32), ("ref_a", c_char_p), ("ref_b", c_char_p)]
 
 
 class AuraMetaC(Structure):
@@ -212,6 +213,9 @@ class AuraWriteOptionsC(Structure):
         ("nmeta", c_uint32),
         ("relations", POINTER(AuraRelationC)),
         ("nrelations", c_uint32),
+        ("description", c_char_p),
+        ("plan", c_void_p),
+        ("plan_len", c_int64),
     ]
 
 
@@ -454,6 +458,26 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_order.restype = c_int
     lib.aura_code_name.argtypes = [c_int, c_int]
     lib.aura_code_name.restype = c_char_p
+
+    # notes, saved plans, what discovery found (docs/SPEC.md 3.1a, 5.5)
+    lib.aura_file_notes.argtypes = [c_void_p, POINTER(c_void_p), POINTER(c_uint32)]
+    lib.aura_file_notes.restype = c_int
+    lib.aura_file_note.argtypes = [c_void_p, c_char_p, POINTER(c_void_p), POINTER(c_uint32)]
+    lib.aura_file_note.restype = c_int
+    lib.aura_notes_edit.argtypes = [c_char_p, c_char_p]
+    lib.aura_notes_edit.restype = c_int
+    lib.aura_file_plan.argtypes = lib.aura_writer_plan.argtypes = [c_void_p, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_file_plan.restype = lib.aura_writer_plan.restype = c_int
+    lib.aura_plan_text.argtypes = [c_void_p, c_int64, POINTER(c_void_p)]
+    lib.aura_plan_text.restype = c_int
+    lib.aura_plan_parse.argtypes = [c_char_p, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_plan_parse.restype = c_int
+    lib.aura_writer_suggest.argtypes = [c_void_p, POINTER(c_void_p)]
+    lib.aura_writer_suggest.restype = c_int
+    lib.aura_plan_work.argtypes = [POINTER(ctypes.c_uint64)]
+    lib.aura_plan_work.restype = None
+    lib.aura_free.argtypes = [c_void_p]
+    lib.aura_free.restype = None
 
     lib.aura_strerror.argtypes = [c_int]
     lib.aura_strerror.restype = c_char_p

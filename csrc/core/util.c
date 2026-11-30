@@ -148,6 +148,7 @@ const char *aura_strerror(int err) {
                                        "(x86-64: scalar, avx2, avx512; arm64: scalar, neon)";
         case AURA_ERR_TYPE:     return "a batch does not fit the column types of the writer";
         case AURA_ERR_NOT_FOUND: return "no column of that name";
+        case AURA_ERR_PLAN:     return "a saved plan or a stated relation does not fit the table";
         default:                return "unknown error";
     }
 }

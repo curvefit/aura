@@ -34,6 +34,9 @@ pub enum ErrorKind {
     /// The `AURA_ISA` environment variable names an instruction set that this CPU or build does not have
     /// (`AURA_ERR_ISA`).
     InstructionSet,
+    /// A saved plan or a stated relation does not fit the table, or a plan text does not parse
+    /// (`AURA_ERR_PLAN`).
+    Plan,
     /// An error code this crate does not know.
     Other,
 }
@@ -52,6 +55,7 @@ impl ErrorKind {
             ffi::AURA_ERR_ISA => ErrorKind::InstructionSet,
             ffi::AURA_ERR_NOT_FOUND => ErrorKind::InvalidArgument,
             ffi::AURA_ERR_TYPE => ErrorKind::Schema,
+            ffi::AURA_ERR_PLAN => ErrorKind::Plan,
             _ => ErrorKind::Other,
         }
     }
@@ -67,6 +71,7 @@ impl ErrorKind {
             ErrorKind::Schema => ffi::AURA_ERR_SCHEMA,
             ErrorKind::OutOfRange => ffi::AURA_ERR_OVERFLOW,
             ErrorKind::InstructionSet => ffi::AURA_ERR_ISA,
+            ErrorKind::Plan => ffi::AURA_ERR_PLAN,
             ErrorKind::Other => -100,
         }
     }

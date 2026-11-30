@@ -1311,6 +1311,10 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
     return 0;
 }
 
+/* Where plan_column_unified records what it priced for the column it plans (plan_auto_impl sets it around its own
+   calls; the calls that only compare orders leave it NULL) */
+static _Thread_local PlanGain *g_plan_gain;
+
 static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc, int64_t win_p,
                              int64_t *const *sample, int64_t *const *group_counts, int snap_column,
                              const uint8_t *is_flag, const uint8_t *is_key, const uint8_t *few,
@@ -1346,6 +1350,24 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
 #define PLAN_VALUE_REF_OK(A) (PLAN_REF_OK(A) && (sl->phys_kind == AURA_KIND_STR || \
                               s->columns[(A)].phys_kind != AURA_KIND_STR))
 
+    /* a stated predictor (the typed writer's relations): the candidates are its forms, nothing else */
+    const int fixed = sl->pred_op != AURA_OP_AUTO;
+    if (fixed) {
+        const uint8_t op = sl->pred_op;
+        const uint16_t fa = sl->ref_a, fb = sl->ref_b;
+        if (op == AURA_OP_FOLLOW && fa != AURA_NO_COLUMN) {
+            PLAN_ADDE(op, fa, AURA_NO_COLUMN, FOLLOW_GAPS);
+            PLAN_ADDE(op, fa, AURA_NO_COLUMN, FOLLOW_FLAGS);
+        } else if (op == AURA_OP_FOLLOW) {
+            PLAN_ADDE(op, AURA_NO_COLUMN, AURA_NO_COLUMN, FOLLOW_CHANGES);
+        } else if (op == AURA_OP_FLOAT_EXPR) { /* expressions 0 .. 3 read one column, 4 .. 11 two */
+            for (uint8_t e = (uint8_t)(fb != AURA_NO_COLUMN ? 4 : 0); e < (fb != AURA_NO_COLUMN ? FEXPR_KERNELS : 4); e++)
+                PLAN_ADDE(op, fa, fb, e);
+        } else {
+            PLAN_ADD(op, fa, fb);
+        }
+        goto price;
+    }
     PLAN_ADD(AURA_OP_RAW, AURA_NO_COLUMN, AURA_NO_COLUMN);
     if (is_bool) {
         PLAN_ADD(AURA_OP_FLIP, AURA_NO_COLUMN, AURA_NO_COLUMN);
@@ -1394,8 +1416,9 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
     /* Price the own-history candidates (always: the estimate cannot see the runs and copies the coder finds)
        and the best of the rest with the real coder, skipping any of those whose estimate is more than 15%
        above the best estimate */
+price:
     {
-        int64_t n_base = is_bool ? 2 : (n >= 3 ? 3 : 2);
+        int64_t n_base = fixed ? nc : is_bool ? 2 : (n >= 3 ? 3 : 2);
         if (nc > n_base) qsort(c + n_base, (size_t)(nc - n_base), sizeof(PlanCand), plan_cmp_proxy);
         int64_t npriced = nc < n_base + PLAN_TOPK ? nc : n_base + PLAN_TOPK;
         double best_proxy = c[0].proxy;
@@ -1407,6 +1430,12 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             int ks = c[k].op == AURA_OP_KEY_STATE;
             c[k].bytes = plan_lane_bytes(r, spc, ks ? 3 : 0, m, NULL, 1, s->profile);
             c[kept++] = c[k];
+        }
+        if (g_plan_gain) { /* the column from its own history: the cheapest of the candidates without a reference */
+            g_plan_gain->own_bytes = (double)c[0].bytes;
+            for (int64_t k = 1; k < n_base && k < kept; k++)
+                if ((double)c[k].bytes < g_plan_gain->own_bytes) g_plan_gain->own_bytes = (double)c[k].bytes;
+            g_plan_gain->rows = n;
         }
         qsort(c, (size_t)kept, sizeof(PlanCand), plan_cmp_rank);
         PlanCand best = c[0];
@@ -1429,6 +1458,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         sl->pred_param = (best.op == AURA_OP_FLOAT_EXPR || best.op == AURA_OP_FOLLOW) ? best.e : 0;
         rc = AURA_OK;
         if (out_bytes) *out_bytes = best.bytes;
+        if (g_plan_gain) g_plan_gain->plan_bytes = (double)best.bytes;
         if (sl->ctx_mode != AURA_CTX_AUTO) goto done;
         if (best.op == AURA_OP_FOLLOW && best.e == FOLLOW_GAPS) { /* its items are not rows: no contexts */
             sl->ctx_mode = AURA_CTX_NONE;
@@ -1548,6 +1578,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             if (eff < best_ctx_eff * 0.99) {
                 best_ctx_eff = eff;
                 if (out_bytes) *out_bytes = bb;
+                if (g_plan_gain) g_plan_gain->plan_bytes = (double)bb;
                 best_cm = cc[k].op;
                 best_cs = cc[k].a;
             }
@@ -2071,11 +2102,14 @@ static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, cons
 
 /* aura_plan_auto with a reorder: when perm is not NULL and every column is AUTO without references (a writer
    that owns the column order: the typed writer), the planner may change the stored order; perm[new] = old, and
-   the return tells whether it did (1) */
+   the return tells whether it did (1). gain (optional): per column, what the planner priced. stated (optional): per
+   column, 1 = the predictor is a stated relation: the planner keeps it and chooses its form and its context */
 static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
-                          const int64_t *const *group_counts, const AuraColIn *cols, uint32_t *perm, int *reordered) {
+                          const int64_t *const *group_counts, const AuraColIn *cols, uint32_t *perm, int *reordered,
+                          PlanGain *gain, const uint8_t *stated) {
     if (reordered) *reordered = 0;
     if (!s || !cols) return AURA_ERR_ARGS;
+    for (uint32_t i = 0; gain && i < s->num_columns; i++) { gain[i].own_bytes = gain[i].plan_bytes = -1.0; gain[i].rows = 0; }
     int64_t span_p = parent_rows < (int64_t)s->block_target ? parent_rows : (int64_t)s->block_target;
     int64_t mp = span_p < 4096 ? span_p : 4096;
     int64_t win_p = (s->num_groups == 0 && span_p >= 8192) ? 1024 : 0;
@@ -2202,6 +2236,15 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
             continue;
         }
 
+        if (sl->pred_op != AURA_OP_AUTO && stated && stated[i] && sl->ctx_mode == AURA_CTX_AUTO) {
+            g_plan_gain = gain ? &gain[i] : NULL;
+            if (prc == AURA_OK) prc = plan_column_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
+                                                         snap_column, is_flag, is_key, few, column_deps, &scr, &ht, cand_r, ctx_s, NULL);
+            g_plan_gain = NULL;
+            if (gain) gain[i].own_bytes = -1.0; /* a stated predictor was not priced against the column alone */
+            column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_column, column_deps);
+            continue;
+        }
         if (sl->pred_op != AURA_OP_AUTO) {
             if (sl->axis == 1 && sl->pred_op == AURA_OP_LADDER && child_px_idx < 0) child_px_idx = (int)i;
             if (sl->axis == 1 && sl->pred_op == AURA_OP_STATE && primary_child_qty < 0) primary_child_qty = (int)i;
@@ -2211,8 +2254,10 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
         }
 
         if (sl->phys_kind == AURA_KIND_BOOL) {
+            g_plan_gain = gain ? &gain[i] : NULL;
             if (prc == AURA_OK) prc = plan_column_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
                                                          snap_column, is_flag, is_key, few, column_deps, &scr, &ht, cand_r, ctx_s, NULL);
+            g_plan_gain = NULL;
             column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_column, column_deps);
             continue;
         }
@@ -2255,8 +2300,10 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
             }
         }
 
+        g_plan_gain = gain ? &gain[i] : NULL;
         if (prc == AURA_OK) prc = plan_column_unified(s, i, mp, mc, win_p, sample, (int64_t *const *)group_counts,
                                                      snap_column, is_flag, is_key, few, column_deps, &scr, &ht, cand_r, ctx_s, NULL);
+        g_plan_gain = NULL;
         column_deps[i] = cand_deps_mask(i, sl->ref_a, sl->ref_b, sl->ctx_column, column_deps);
     }
 
@@ -2270,5 +2317,5 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
 
 int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                    const int64_t *const *group_counts, const AuraColIn *cols) {
-    return plan_auto_impl(s, parent_rows, child_rows, group_counts, cols, NULL, NULL);
+    return plan_auto_impl(s, parent_rows, child_rows, group_counts, cols, NULL, NULL, NULL, NULL);
 }

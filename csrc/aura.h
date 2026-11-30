@@ -8,7 +8,11 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          9
+#define AURA_VERSION          10
+/* The notes area: a fixed block of plain text at byte 16 of every file (docs/SPEC.md 3.1.1) */
+#define AURA_NOTES_OFFSET     16
+#define AURA_NOTES_BYTES      512
+#define AURA_MAX_DESCRIPTION  160  /* bytes of UTF-8 of a file's description line */
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 /* Column numbers are two bytes in the file (0 .. 65,534; 0xFFFF means "no column"). AURA_MAX_COLUMNS is the
@@ -115,7 +119,8 @@ enum {
     AURA_ERR_OVERFLOW  = -8,
     AURA_ERR_ISA       = -9, /* AURA_ISA names an instruction set this CPU or build does not have */
     AURA_ERR_TYPE      = -10, /* a batch whose buffers do not fit the column types given at aura_writer_open */
-    AURA_ERR_NOT_FOUND = -11  /* a read names a column the file does not have */
+    AURA_ERR_NOT_FOUND = -11, /* a read names a column the file does not have */
+    AURA_ERR_PLAN      = -12  /* a saved plan or a stated relation does not fit the table (aura_last_error says where) */
 };
 
 /* Logical types: what the caller's column was. Stored in every column description (docs/SPEC.md 3.3), so a
@@ -422,15 +427,23 @@ typedef struct {
     AuraLogical type;
 } AuraColumnSpec;
 
-/* A stated relationship; it wins over the core's guesses. Columns are named. */
+/* A stated relationship; it wins over what the core would find. Columns are named. Precedence: a saved plan
+   (AuraWriteOptions.plan) > a stated relation > discovery. A relation that does not fit the table (an unknown
+   column, a predictor its column kind cannot take) fails the open or the first batch with AURA_ERR_PLAN and the
+   first mismatch in aura_last_error(); one that fits but is wrong for the data costs size only. */
 enum {
     AURA_REL_TIME  = 1,  /* `column` is the time column time-range reads filter on */
     AURA_REL_SCALE = 2,  /* `column` (FLOAT32 / FLOAT64) is stored at `code` decimals (0 .. 18), values off that
                             grid kept exactly as exceptions; 255 = raw IEEE bits */
-    AURA_REL_ROLE  = 3   /* `column` has book role `code` (AURA_ROLE_SIDE, _PRICE, _QTY, _SNAPSHOT, _MESSAGE, _LEVEL);
+    AURA_REL_ROLE  = 3,  /* `column` has book role `code` (AURA_ROLE_SIDE, _PRICE, _QTY, _SNAPSHOT, _MESSAGE, _LEVEL);
                             needs AURA_W_BOOK. AURA_ROLE_SIDE may give the bid and the ask value in `values` (2), with
                             column NULL for the side the core finds; AURA_ROLE_SNAPSHOT with column NULL: the book has
                             no snapshot flag */
+    AURA_REL_PREDICT = 4, /* `column` is predicted with predictor `code` (AURA_OP_*; not LADDER, STATE or AUTO) from
+                            `ref_a` (and `ref_b`), named columns of the table: the core stores them before it and
+                            takes the predictor as given (it still chooses the context) */
+    AURA_REL_PLAIN = 5   /* `column` is stored as it is: no decimal scale search (a float keeps its IEEE bits), no
+                            text form (text keeps its dictionary), predictor RAW, no context */
 };
 typedef struct AuraValue AuraValue;
 typedef struct {
@@ -439,6 +452,8 @@ typedef struct {
     const char      *column;
     const AuraValue *values;  /* AURA_REL_ROLE with AURA_ROLE_SIDE: the bid value, then the ask value, or NULL */
     uint32_t         nvalues; /* 0 or 2 */
+    const char      *ref_a;   /* AURA_REL_PREDICT: the columns the predictor reads, NULL for none */
+    const char      *ref_b;
 } AuraRelation;
 
 typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } AuraMeta;
@@ -453,9 +468,17 @@ enum {
                                when the layout or its values do not fit. Without it (the default) the level columns
                                are stored as ordinary columns and read directly */
     AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
-    AURA_W_NO_FSYNC = 0x02  /* a writer on a path: finish renames without syncing the file and its folder to the disk
+    AURA_W_NO_FSYNC = 0x02, /* a writer on a path: finish renames without syncing the file and its folder to the disk
                                (the target is still replaced in one step, but a power cut may lose the new file) */
+    AURA_W_NO_DISCOVER = 0x10 /* no discovery: only what is stated. Every column without a stated relation is stored
+                               as AURA_REL_PLAIN stores it, in the caller's order; the time column is still the stated
+                               one or the first timestamp column. Discovery is ON unless this flag is given: the
+                               default lives in this one bit (AURA_W_DEFAULT_FLAGS below) */
 };
+/* The flags a writer opened with opt == NULL uses, and what a binding starts from: discovery on. Flipping the default
+   to "no discovery" is this one line (plus the bindings' own defaults: Python `discover=True`, Rust
+   WriteOptions::discover, CLI --no-discover). */
+#define AURA_W_DEFAULT_FLAGS 0u
 
 typedef struct {
     uint32_t            flags;        /* AURA_W_* */
@@ -465,6 +488,12 @@ typedef struct {
     uint32_t            nmeta;        /* <= AURA_MAX_META */
     const AuraRelation *relations;
     uint32_t            nrelations;
+    const char         *description;  /* one line of UTF-8 for the notes area (at most AURA_MAX_DESCRIPTION bytes, no
+                                         control characters); NULL = none */
+    const uint8_t      *plan;         /* a saved plan (aura_file_plan, aura_plan_parse, aura_writer_plan): the file is
+                                         written with it and nothing is discovered. Its block rows and profile replace
+                                         the two fields above, and the relations are not used. NULL = none */
+    int64_t             plan_len;
 } AuraWriteOptions;
 
 /* path NULL: the file is built in memory (aura_writer_buf_data after finish). opt NULL: defaults. columns NULL with
@@ -1030,6 +1059,52 @@ const AuraDerived *aura_file_derived(const AuraFile *f, uint32_t k);
 enum { AURA_NAME_TYPE = 0, AURA_NAME_KIND = 1, AURA_NAME_PRED = 2, AURA_NAME_CTX = 3, AURA_NAME_TEXT_FORM = 4 };
 /* "timestamp", "int64", "step", "dt6", "template"; "?" for a code it does not know */
 const char *aura_code_name(int what, int code);
+
+/* ---- Notes area and saved plans (docs/SPEC.md 3.1.1, 5.5) ------------------------------------------------------
+   The notes area is AURA_NOTES_BYTES bytes of plain UTF-8 at byte AURA_NOTES_OFFSET of every file: `key: value`
+   lines that tell a reader of a hex dump what the file is, where the format lives, how to read it, the writer's
+   description, the rows, the time range and a summary of the plan, padded with spaces, ending in a line
+   `crc32: xxxxxxxx` (the CRC-32 of the block's first 496 bytes). No other checksum covers the block and nothing a
+   reader needs is in it: a damaged block never stops a read. */
+/* *text -> the AURA_NOTES_BYTES bytes as they are in the file (not NUL-terminated; valid until aura_file_close).
+   AURA_OK, or AURA_ERR_CRC when the block's own checksum line is missing or wrong (the bytes are still given). */
+int aura_file_notes(const AuraFile *f, const char **text, uint32_t *len);
+/* The value of the notes line `key: value` ("description", "rows", "time", "plan", ...; not NUL-terminated, without
+   the line break), or AURA_ERR_NOT_FOUND. The notes are for people: nothing in the core reads them. */
+int aura_file_note(const AuraFile *f, const char *key, const char **value, uint32_t *len);
+/* Rewrite the notes area of the file at `path` in place with a new description (NULL or "": none): the block is
+   built again from the file's own facts, so this also repairs a damaged block. Only the AURA_NOTES_BYTES bytes
+   change; every other checksum of the file stays valid. AURA_ERR_ARGS for a description that is too long or holds
+   a control character, AURA_ERR_IO when the file cannot be opened for writing, the open errors of a file that is
+   not a readable Aura file. */
+int aura_notes_edit(const char *path, const char *description);
+
+/* A saved plan: everything the writer decided about how a table is stored (block rows, profile, the time column,
+   per column the stored order, kind, scale, flags, text form, predictor with its references, context, and for a
+   book its roles, groups and derived columns), as bytes: the file's own column descriptions. A plan is read from
+   a file, printed as text and parsed back; AuraWriteOptions.plan writes new data with it (the columns must have
+   the plan's names and types, in any order; AURA_ERR_PLAN names the first that does not). A plan that fits but is
+   wrong for the data costs size only: every value is still stored exactly.
+   aura_file_plan / aura_plan_parse / aura_writer_plan allocate *plan, aura_plan_text allocates *text
+   (NUL-terminated): release each with aura_free. */
+int aura_file_plan(const AuraFile *f, uint8_t **plan, int64_t *len);
+/* The plan as text: a first line `aura-plan ...` with block rows, profile and the time column, then one line per
+   stored column in stored order (`name: type kind=... pred=...(refs by name) ctx=... flags=... text=... pos=N`).
+   Lines starting with '#' and empty lines are comments. aura_plan_parse accepts exactly what aura_plan_text writes
+   (and comments); a text it cannot take is AURA_ERR_PLAN with the line and the reason in aura_last_error(). */
+int aura_plan_text(const uint8_t *plan, int64_t len, char **text);
+/* The plan text the writer stored after the notes area (not NUL-terminated; empty in a file of the small profile):
+   what aura_plan_text gives for aura_file_plan, as bytes a hex dump shows. A reader never parses it. */
+int aura_file_plan_text(const AuraFile *f, const char **text, int64_t *len);
+int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len);
+/* The plan a finished writer chose (what a later aura_file_plan of its file gives) */
+int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len);
+/* What discovery found, for a person to read and reuse: the plan text of a finished writer, followed by comment
+   lines: per column with a relation or a context what it saves (bytes per row against the column coded from its own
+   history, from the planner's pricing of its sample) and what it adds to a read (instructions per row from the
+   planner's decode-work table). The text is a valid plan text. */
+int aura_writer_suggest(const AuraWriter *w, char **text);
+void aura_free(void *p);
 
 /* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
 uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);

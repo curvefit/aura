@@ -133,23 +133,151 @@ static int br_logical(BufR *hr, AuraColumn *sl) {
     return hr->err ? AURA_ERR_CORRUPT : AURA_OK;
 }
 
+/* The header fields bw_header writes (writer.c; docs/SPEC.md 3.2, 3.3): block rows, groups, the time column, the
+   book type, the profile, the metadata, the column descriptions and a book's derived columns, into s (zeroed, with
+   num_columns set). meta NULL (a saved plan): the header must hold no metadata. *derived is allocated here and
+   belongs to the caller, also when this fails. */
+static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *meta, uint32_t *nmeta) {
+    const uint32_t ncolumns = s->num_columns;
+    s->ts_column = -1;
+    { uint64_t bt = br_uv(hr);
+      if (hr->err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
+      s->block_target = (uint32_t)bt; }
+    s->num_groups   = br_u8(hr);
+    if (hr->err || s->num_groups > AURA_MAX_GROUPS) return AURA_ERR_CORRUPT;
+    for (int g = 0; g < s->num_groups; g++) {
+        uint64_t gl = br_uv(hr);
+        if (hr->err || gl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)gl) return AURA_ERR_CORRUPT;
+        memcpy(s->group_names[g], hr->p, (size_t)gl);
+        s->group_names[g][gl] = '\0';
+        hr->p += gl;
+        s->group_dirs[g] = (int8_t)br_u8(hr);
+    }
+    { uint16_t tsc = br_u16le(hr); s->ts_column = (tsc == AURA_NO_COLUMN) ? -1 : (int32_t)tsc; }
+    s->key_mode = br_u8(hr);
+    s->profile  = br_u8(hr);
+    uint64_t nm     = br_uv(hr);
+    if (hr->err || nm > AURA_MAX_META || (nm && !meta)) return AURA_ERR_CORRUPT;
+    if (nmeta) *nmeta = (uint32_t)nm;
+    for (uint32_t m = 0; m < (uint32_t)nm; m++) {
+        uint64_t kl = br_uv(hr);
+        if (hr->err || kl > 4096 || hr->end - hr->p < (int64_t)kl) return AURA_ERR_CORRUPT;
+        meta[m].key = (char *)malloc((size_t)kl + 1);
+        if (!meta[m].key) return AURA_ERR_NOMEM;
+        memcpy(meta[m].key, hr->p, (size_t)kl);
+        meta[m].key[kl] = '\0';
+        hr->p += kl;
+        uint64_t vl = br_uv(hr);
+        if (hr->err || vl > (1ULL << 26) || hr->end - hr->p < (int64_t)vl) return AURA_ERR_CORRUPT;
+        meta[m].len = (uint32_t)vl;
+        if (vl) {
+            meta[m].val = (uint8_t *)malloc((size_t)vl);
+            if (!meta[m].val) return AURA_ERR_NOMEM;
+            memcpy(meta[m].val, hr->p, (size_t)vl);
+            hr->p += vl;
+        }
+    }
+
+    for (uint32_t i = 0; i < ncolumns; i++) {
+        AuraColumn *sl = &s->columns[i];
+        uint64_t nl = br_uv(hr);
+        if (hr->err || nl == 0 || nl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        memcpy(sl->name, hr->p, (size_t)nl);
+        sl->name[nl] = '\0';
+        hr->p += nl;
+        if (br_logical(hr, sl) != AURA_OK) return AURA_ERR_CORRUPT;
+        sl->phys_kind  = br_u8(hr);
+        sl->axis       = br_u8(hr);
+        sl->scale      = br_u8(hr);
+        sl->column_flags = br_u8(hr);
+        sl->pred_op    = br_u8(hr);
+        if (sl->pred_op == AURA_OP_FLOAT_EXPR || sl->pred_op == AURA_OP_FOLLOW) {
+            sl->pred_param = br_u8(hr); /* the planned form: FLOAT_EXPR's expression, FOLLOW's form (0 .. 3) */
+            if (hr->err || sl->pred_param >= (sl->pred_op == AURA_OP_FLOAT_EXPR ? FEXPR_KERNELS : 4)) return AURA_ERR_CORRUPT;
+        }
+        sl->ref_a      = br_u16le(hr);
+        sl->ref_b      = br_u16le(hr);
+        sl->ctx_mode   = br_u8(hr);
+        sl->ctx_column   = br_u16le(hr);
+        sl->cond_column  = br_u16le(hr);
+        sl->role         = br_u8(hr);
+        if (hr->err) return AURA_ERR_CORRUPT;
+        if (sl->logical.type == AURA_T_DECIMAL) sl->logical.dec_scale = sl->scale; /* checked by validate_schema */
+    }
+    /* the derived columns of a book (7.9) */
+    { uint64_t nd = br_uv(hr);
+      if (hr->err || nd > AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
+      s->num_derived = (uint16_t)nd;
+      if (nd && !(*derived = (AuraDerived *)calloc((size_t)nd, sizeof(AuraDerived)))) return AURA_ERR_NOMEM; }
+    for (uint32_t k = 0; k < s->num_derived; k++) {
+        AuraDerived *e = &(*derived)[k];
+        uint64_t nl = br_uv(hr);
+        if (hr->err || nl == 0 || nl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)nl) return AURA_ERR_CORRUPT;
+        memcpy(e->name, hr->p, (size_t)nl);
+        hr->p += nl;
+        uint64_t pos = br_uv(hr);
+        if (hr->err || pos >= 2 * AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
+        e->position = (uint32_t)pos;
+        if (br_logical_type(hr, &e->logical) != AURA_OK) return AURA_ERR_CORRUPT;
+        e->role = br_u8(hr);
+        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
+            for (int v = 0; v < 2; v++) {
+                uint64_t vl = br_uv(hr);
+                if (hr->err || vl >= AURA_MAX_NAME || hr->end - hr->p < (int64_t)vl) return AURA_ERR_CORRUPT;
+                e->value_len[v] = (uint8_t)vl;
+                memcpy(e->value[v], hr->p, (size_t)vl);
+                hr->p += vl;
+            }
+        } else {
+            e->column = br_u16le(hr);
+            e->group = br_u8(hr);
+            uint64_t lv = br_uv(hr);
+            if (hr->err || lv >= AURA_MAX_MSG_LEVELS) return AURA_ERR_CORRUPT;
+            e->level = (uint32_t)lv;
+            e->missing = br_u8(hr);
+        }
+        if (hr->err) return AURA_ERR_CORRUPT;
+    }
+    if (s->num_derived) s->book_flags = br_u8(hr);
+    if (hr->err || hr->p != hr->end) return AURA_ERR_CORRUPT;
+    if (s->profile > AURA_PROFILE_SMALL) return AURA_ERR_CORRUPT;
+    if (validate_schema(s) != AURA_OK) return AURA_ERR_CORRUPT;
+    if (validate_derived(s, *derived, s->num_derived) != AURA_OK) return AURA_ERR_CORRUPT;
+    for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
+        if (s->columns[i].pred_op == AURA_OP_AUTO || s->columns[i].ctx_mode == AURA_CTX_AUTO)
+            return AURA_ERR_CORRUPT;
+    return AURA_OK;
+}
+
+/* The notes area's own checksum line (3.1.1): its last 16 bytes are "crc32: " + 8 lower-case hex digits + "\n", the
+   CRC-32 of the 496 bytes before them */
+static int notes_crc_ok(const uint8_t *n) {
+    char want[17];
+    snprintf(want, sizeof want, "crc32: %08x\n", aura_crc32(n, AURA_NOTES_BYTES - 16, 0));
+    return memcmp(n + AURA_NOTES_BYTES - 16, want, 16) == 0;
+}
+
 /* Parse container from memory slice */
 static int parse_aura_container(AuraFile *f, int verify_crc) {
-    if (f->len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
+    if (f->len < 16) return AURA_ERR_CORRUPT;
     const uint8_t *p = f->data;
     if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
-    if (p[4] != AURA_VERSION) return AURA_ERR_VERSION;
+    if (p[4] != AURA_VERSION) return AURA_ERR_VERSION; /* before the length: a small file of an older version is shorter */
+    if (f->len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
     if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META))
         return AURA_ERR_VERSION; /* a feature this reader lacks */
     uint16_t ncolumns = rd16le(p + 6);
     uint32_t hlen   = rd32le(p + 8);
     uint32_t hcrc   = rd32le(p + 12);
-    if (ncolumns == 0 || ncolumns > AURA_MAX_COLUMNS || 16LL + (int64_t)hlen + AURA_TRAILER_LEN > f->len)
+    if (ncolumns == 0 || ncolumns > AURA_MAX_COLUMNS || (int64_t)AURA_HEADER_OFFSET + (int64_t)hlen + AURA_TRAILER_LEN > f->len)
         return AURA_ERR_CORRUPT;
+    const uint8_t *h0 = p + AURA_HEADER_OFFSET; /* the plan text and the header follow the notes area */
 
+    /* the header checksum covers the prefix, the plan text and the header: not the notes area, which has its own
+       (an edit of the notes can never make the file invalid) */
     if (verify_crc) {
         uint32_t calc = aura_crc32(p, 12, 0);
-        calc = aura_crc32(p + 16, hlen, calc);
+        calc = aura_crc32(h0, hlen, calc);
         if (calc != hcrc) return AURA_ERR_CRC;
     }
 
@@ -161,7 +289,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     uint64_t dict_off = rd64le(tr + 8);
     uint32_t nblocks  = rd32le(tr + 16);
     uint32_t fcrc     = rd32le(tr + 20);
-    uint64_t data0    = 16ULL + hlen;
+    uint64_t data0    = (uint64_t)AURA_HEADER_OFFSET + hlen;
     uint64_t foot_end = (uint64_t)(f->len - AURA_TRAILER_LEN);
     if (rd32le(tr + 24) != 0 || dict_off < data0 || dict_off > idx_off || idx_off > foot_end)
         return AURA_ERR_CORRUPT;
@@ -169,114 +297,18 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     if (verify_crc && aura_crc32(p + dict_off, (int64_t)(foot_end - dict_off), 0) != fcrc)
         return AURA_ERR_CRC;
 
-    /* Parse Schema Header */
-    BufR hr = {p + 16, p + 16 + hlen, 0};
-    /* f came zeroed from file_alloc: aura_schema_init's other fields, without clearing all of AuraSchema's columns
-       (sized by the build's limit) again */
-    f->schema.ts_column = -1;
-    f->schema.profile = AURA_PROFILE_DEFAULT;
+    /* The plan text (5.5): for people; skipped, never parsed (the column descriptions below are what a reader runs) */
+    BufR hr = {h0, h0 + hlen, 0};
+    { uint64_t tl = br_uv(&hr);
+      if (hr.err || tl > (uint64_t)(hr.end - hr.p)) return AURA_ERR_CORRUPT;
+      f->plan_text = hr.p;
+      f->plan_text_len = (int64_t)tl;
+      hr.p += tl; }
+    /* Parse Schema Header. f came zeroed from file_alloc: aura_schema_init's other fields, without clearing all of
+       AuraSchema's columns (sized by the build's limit) again */
     f->schema.num_columns    = ncolumns;
-    { uint64_t bt = br_uv(&hr);
-      if (hr.err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
-      f->schema.block_target = (uint32_t)bt; }
-    f->schema.num_groups   = br_u8(&hr);
-    if (hr.err || f->schema.num_groups > AURA_MAX_GROUPS) return AURA_ERR_CORRUPT;
-    for (int g = 0; g < f->schema.num_groups; g++) {
-        uint64_t gl = br_uv(&hr);
-        if (hr.err || gl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)gl) return AURA_ERR_CORRUPT;
-        memcpy(f->schema.group_names[g], hr.p, (size_t)gl);
-        f->schema.group_names[g][gl] = '\0';
-        hr.p += gl;
-        f->schema.group_dirs[g] = (int8_t)br_u8(&hr);
-    }
-    { uint16_t tsc = br_u16le(&hr); f->schema.ts_column = (tsc == AURA_NO_COLUMN) ? -1 : (int32_t)tsc; }
-    f->schema.key_mode = br_u8(&hr);
-    uint64_t nmeta     = br_uv(&hr);
-    if (hr.err || nmeta > AURA_MAX_META) return AURA_ERR_CORRUPT;
-    f->nmeta = (uint32_t)nmeta;
-    for (uint32_t m = 0; m < f->nmeta; m++) {
-        uint64_t kl = br_uv(&hr);
-        if (hr.err || kl > 4096 || hr.end - hr.p < (int64_t)kl) return AURA_ERR_CORRUPT;
-        f->meta[m].key = (char *)malloc((size_t)kl + 1);
-        if (!f->meta[m].key) return AURA_ERR_NOMEM;
-        memcpy(f->meta[m].key, hr.p, (size_t)kl);
-        f->meta[m].key[kl] = '\0';
-        hr.p += kl;
-        uint64_t vl = br_uv(&hr);
-        if (hr.err || vl > (1ULL << 26) || hr.end - hr.p < (int64_t)vl) return AURA_ERR_CORRUPT;
-        f->meta[m].len = (uint32_t)vl;
-        if (vl) {
-            f->meta[m].val = (uint8_t *)malloc((size_t)vl);
-            if (!f->meta[m].val) return AURA_ERR_NOMEM;
-            memcpy(f->meta[m].val, hr.p, (size_t)vl);
-            hr.p += vl;
-        }
-    }
-
-    for (uint32_t i = 0; i < ncolumns; i++) {
-        AuraColumn *sl = &f->schema.columns[i];
-        uint64_t nl = br_uv(&hr);
-        if (hr.err || nl == 0 || nl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)nl) return AURA_ERR_CORRUPT;
-        memcpy(sl->name, hr.p, (size_t)nl);
-        sl->name[nl] = '\0';
-        hr.p += nl;
-        if (br_logical(&hr, sl) != AURA_OK) return AURA_ERR_CORRUPT;
-        sl->phys_kind  = br_u8(&hr);
-        sl->axis       = br_u8(&hr);
-        sl->scale      = br_u8(&hr);
-        sl->column_flags = br_u8(&hr);
-        sl->pred_op    = br_u8(&hr);
-        sl->ref_a      = br_u16le(&hr);
-        sl->ref_b      = br_u16le(&hr);
-        sl->ctx_mode   = br_u8(&hr);
-        sl->ctx_column   = br_u16le(&hr);
-        sl->cond_column  = br_u16le(&hr);
-        sl->role         = br_u8(&hr);
-        if (hr.err) return AURA_ERR_CORRUPT;
-        if (sl->logical.type == AURA_T_DECIMAL) sl->logical.dec_scale = sl->scale; /* checked by validate_schema */
-    }
-    /* the derived columns of a book (7.9) */
-    { uint64_t nd = br_uv(&hr);
-      if (hr.err || nd > AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
-      f->schema.num_derived = (uint16_t)nd;
-      if (nd && !(f->derived = (AuraDerived *)calloc((size_t)nd, sizeof(AuraDerived)))) return AURA_ERR_NOMEM; }
-    for (uint32_t k = 0; k < f->schema.num_derived; k++) {
-        AuraDerived *e = &f->derived[k];
-        uint64_t nl = br_uv(&hr);
-        if (hr.err || nl == 0 || nl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)nl) return AURA_ERR_CORRUPT;
-        memcpy(e->name, hr.p, (size_t)nl);
-        hr.p += nl;
-        uint64_t pos = br_uv(&hr);
-        if (hr.err || pos >= 2 * AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
-        e->position = (uint32_t)pos;
-        if (br_logical_type(&hr, &e->logical) != AURA_OK) return AURA_ERR_CORRUPT;
-        e->role = br_u8(&hr);
-        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
-            for (int v = 0; v < 2; v++) {
-                uint64_t vl = br_uv(&hr);
-                if (hr.err || vl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)vl) return AURA_ERR_CORRUPT;
-                e->value_len[v] = (uint8_t)vl;
-                memcpy(e->value[v], hr.p, (size_t)vl);
-                hr.p += vl;
-            }
-        } else {
-            e->column = br_u16le(&hr);
-            e->group = br_u8(&hr);
-            uint64_t lv = br_uv(&hr);
-            if (hr.err || lv >= AURA_MAX_MSG_LEVELS) return AURA_ERR_CORRUPT;
-            e->level = (uint32_t)lv;
-            e->missing = br_u8(&hr);
-        }
-        if (hr.err) return AURA_ERR_CORRUPT;
-    }
-    if (f->schema.num_derived) f->schema.book_flags = br_u8(&hr);
-
-    if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
-    if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
-    if (validate_derived(&f->schema, f->derived, f->schema.num_derived) != AURA_OK) return AURA_ERR_CORRUPT;
-    for (uint32_t i = 0; i < ncolumns; i++) /* a file stores the plan the writer chose, never "choose for me" */
-        if (f->schema.columns[i].pred_op == AURA_OP_AUTO || f->schema.columns[i].ctx_mode == AURA_CTX_AUTO)
-            return AURA_ERR_CORRUPT;
+    { int rc = br_header(&hr, &f->schema, &f->derived, f->meta, &f->nmeta);
+      if (rc != AURA_OK) return rc; }
     f->deps_mask = (AuraMask *)calloc(ncolumns, sizeof(AuraMask));
     f->str_count = (int64_t *)calloc(ncolumns, sizeof(int64_t));
     f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
@@ -366,7 +398,7 @@ static AuraFile *file_alloc(void) {
 static int file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc) {
     if (!out || !data || len < 0) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
-    if (len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
+    if (len < 16) return AURA_ERR_CORRUPT;
     AuraFile *f = file_alloc();
     if (!f) return AURA_ERR_NOMEM;
     f->data = data;
@@ -392,7 +424,7 @@ static int file_open_path(AuraFile **out, const char *path, int verify_crc) {
     /* A file that another process truncates after this point makes reads of the mapped pages past the new end
        fail with SIGBUS: mmap cannot be made safe against that, and this code does not try (docs/SPEC.md, "Opening
        a file"). Bytes that change in place are caught by the block checksums; a file that shrinks is not. */
-    if (st.st_size < AURA_MIN_FILE) { close(fd); return AURA_ERR_CORRUPT; }
+    if (st.st_size < 16) { close(fd); return AURA_ERR_CORRUPT; }
     void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return AURA_ERR_IO;
@@ -416,8 +448,9 @@ static int open_failure(int rc, const uint8_t *head, int64_t len, const uint8_t 
                         "%s)", what, aura_isa_list());
     if (rc == AURA_ERR_NOMEM) return terr(rc, "cannot read %s: out of memory", what);
     if (rc == AURA_ERR_CORRUPT && len >= 4 && len < AURA_MIN_FILE && memcmp(head, "AURA", 4) == 0)
-        return terr(rc, "cannot read %s: it is truncated (%lld bytes; an Aura file has at least %d: the 16-byte prefix "
-                        "and the %d-byte trailer)", what, (long long)len, AURA_MIN_FILE, AURA_TRAILER_LEN);
+        return terr(rc, "cannot read %s: it is truncated (%lld bytes; an Aura file has at least %d: the 16-byte prefix, "
+                        "the %d-byte notes area and the %d-byte trailer)", what, (long long)len, AURA_MIN_FILE,
+                        AURA_NOTES_BYTES, AURA_TRAILER_LEN);
     if (len < 16 || memcmp(head, "AURA", 4) != 0)
         return terr(AURA_ERR_CORRUPT, len ? "%s is not an Aura file (it does not start with the bytes 'AURA')%s"
                                           : "%s is empty, not an Aura file%s", what, hint);

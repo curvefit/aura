@@ -91,7 +91,7 @@ def test_step_of_a_reference_in_other_units() -> None:
 def test_damaged_key_lanes_are_refused_or_caught() -> None:
     t = tape(9)
     b = bytearray(aura.write_bytes({k: t[k][:6000] for k in ("sym", "seq", "price")}))
-    blocks = 16 + int.from_bytes(b[8:12], "little")
+    blocks = 16 + 512 + int.from_bytes(b[8:12], "little")
     seen = set()
     for pos in range(blocks, len(b) - 64, 3):
         orig = b[pos]

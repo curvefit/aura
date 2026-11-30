@@ -49,15 +49,21 @@ fn stated_and_found_roles_give_the_same_book() {
         ),
     );
     let found = write(&b, &WriteOptions::new().book(Book::new()));
-    assert_eq!(
-        stated.len(),
-        found.len(),
-        "the core finds the roles that were stated"
-    );
     let (fs, ff) = (
         File::from_bytes(stated.clone()).unwrap(),
         File::from_bytes(found.clone()).unwrap(),
     );
+    // the files differ only in the found bits, which the plan text after the notes area spells out
+    assert_eq!(
+        stated.len() - fs.plan().unwrap().len(),
+        found.len() - ff.plan().unwrap().len(),
+        "the core finds the roles that were stated"
+    );
+    let roles = |p: String| {
+        p.replace(",found", "")
+            .replace(" book_flags=no_snapshot", "")
+    };
+    assert_eq!(roles(fs.plan().unwrap()), roles(ff.plan().unwrap()));
     assert_eq!(
         format!(
             "{:?}",
@@ -117,10 +123,11 @@ fn stated_and_found_roles_give_the_same_book() {
                 .side_values(SideValue::Text("bid".into()), SideValue::Text("ask".into())),
         ),
     );
+    let fv = File::from_bytes(values.clone()).unwrap();
     assert_eq!(
-        stated.len(),
-        values.len(),
-        "the same book; only the found bits differ"
+        stated.len() - fs.plan().unwrap().len(),
+        values.len() - fv.plan().unwrap().len(),
+        "the same book; only the found bits differ (the plan text spells them)"
     );
     let f = File::from_bytes(stated).unwrap();
     assert_eq!(f.schema().num_groups(), 2, "a two-sided book");
