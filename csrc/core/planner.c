@@ -419,8 +419,8 @@ static int64_t plan_residuals(const AuraSchema *s, uint32_t i, uint8_t op, uint1
     case AURA_OP_DIFF: case AURA_OP_DIFF_PREV: case AURA_OP_CLAMP_HI: case AURA_OP_CLAMP_LO: case AURA_OP_PRODUCT:
     case AURA_OP_DELTA_DIFF: {
         /* the reference shift the writer would pick on this sample (choose_ref_shift) */
-        int shift0 = (op == AURA_OP_PRODUCT)
-            ? (int)s->columns[a].scale + (int)s->columns[b].scale - (int)s->columns[i].scale : 0;
+        const AuraColumn *cb = b < AURA_MAX_COLUMNS ? &s->columns[b] : &s->columns[i]; /* b is set for PRODUCT */
+        int shift0 = (op == AURA_OP_PRODUCT) ? (int)s->columns[a].scale + (int)cb->scale - (int)s->columns[i].scale : 0;
         int64_t ns_shift = (win_len > 0 && (op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF)) ? win_len : n;
         int k = choose_ref_shift(op, shift0, x, va, vb, ns_shift);
         int t0 = (op == AURA_OP_DIFF_PREV || op == AURA_OP_DELTA_DIFF) ? 1 : 0;
@@ -994,6 +994,90 @@ static void plan_price_cand(const AuraSchema *s, uint32_t i, uint8_t op, uint16_
     if (eff < *best) *best = eff;
 }
 
+/* - two number columns of one series (an open and a close): either may be coded from the other's previous row
+     (DIFF_PREV) or its own row (DIFF), so the order of two neighbours in a series is priced both ways. A series
+     is the columns of one kind and scale within 1/16 of each other on 12 of 16 rows spread over the sample
+     (DEBT(planner-constant): the "one series" screen of the typed writer's order); the neighbour of column i is
+     the first later column of its series. For i, its neighbour j and the series column h before i: i before j
+     costs i (on its own or from h) plus j (on its own or from i); j before i costs j (on its own or from h) plus
+     i (on its own or from j); i moves behind j when the second is cheaper by at least 1% of i's own cost. The
+     pairs are estimated first (order-0, on 512 rows when the table has 16 columns or more, as the context search
+     does) and an estimated win is priced by the lane coder. A column moves at most once and never behind a
+     column that moves. Work for N columns: at most N^2/2 screens of 16 rows (each column stops at its
+     neighbour), N pairs estimated (10 lanes each), the wins priced. */
+#define PLAN_LAG_SCREEN 16
+static int lag_near(const AuraSchema *s, int64_t *const *sample, const int64_t *rows, uint32_t i, uint32_t j) {
+    if (s->columns[j].phys_kind != s->columns[i].phys_kind || s->columns[j].scale != s->columns[i].scale) return 0;
+    const int64_t *x = sample[i], *y = sample[j];
+    int near = 0;
+    for (int q = 0; q < PLAN_LAG_SCREEN; q++) {
+        uint64_t d = uabs64(wdiff(x[rows[q]], y[rows[q]])), mx = uabs64(x[rows[q]]);
+        if (uabs64(y[rows[q]]) > mx) mx = uabs64(y[rows[q]]);
+        near += d <= mx / 16;
+    }
+    return near * 4 >= PLAN_LAG_SCREEN * 3;
+}
+
+/* cost of column i on its own, or from column a (DIFF, DIFF_PREV) when a is set: the estimate, or the lane coder */
+static double lag_cost(const AuraSchema *s, int64_t *const *sample, uint32_t i, int a, int64_t m, int64_t win_p,
+                       int priced, HistHT *ht, int64_t *r, uint8_t *spc) {
+    static const uint8_t own_ops[2] = {AURA_OP_RAW, AURA_OP_STEP}, ref_ops[2] = {AURA_OP_DIFF, AURA_OP_DIFF_PREV};
+    double best = INFINITY;
+    for (int k = 0; k < 4; k++) {
+        if (k >= 2 && a < 0) break;
+        uint8_t op = k < 2 ? own_ops[k] : ref_ops[k - 2];
+        uint16_t ra = k < 2 ? AURA_NO_COLUMN : (uint16_t)a;
+        if (priced) { plan_price_cand(s, i, op, ra, 0, sample, m, win_p, r, spc, &best); continue; }
+        plan_residuals(s, i, op, ra, AURA_NO_COLUMN, 0, sample, m, 0, r, spc);
+        double e = score_residuals(ht, r, plan_res_len(op, m));
+        if (e < best) best = e;
+    }
+    return best;
+}
+
+static int plan_lag_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, int64_t mp, int64_t win_p,
+                          int64_t *r, uint8_t *spc, int32_t *after) {
+    uint32_t nc = s->num_columns;
+    if (mp < PLAN_LAG_SCREEN + 1) return 0;
+    int64_t m_est = (nc >= 16 && mp > 512) ? 512 : mp;
+    int64_t rows[PLAN_LAG_SCREEN];
+    for (int j = 0; j < PLAN_LAG_SCREEN; j++) rows[j] = 1 + (int64_t)j * (mp - 1) / PLAN_LAG_SCREEN;
+    int32_t *next = (int32_t *)malloc(sizeof(int32_t) * nc), *prev = (int32_t *)malloc(sizeof(int32_t) * nc);
+    uint8_t *target = (uint8_t *)calloc(nc, 1);
+    HistHT ht = {0};
+    int changed = 0;
+    if (!next || !prev || !target || hht_reserve(&ht, mp + 8) < 0) { free(next); free(prev); free(target); hht_free(&ht); return -1; }
+#define LAG_OK(c) (sample[(c)] && !few[(c)] && s->columns[(c)].axis == 0 && \
+                   (s->columns[(c)].phys_kind == AURA_KIND_INT64 || s->columns[(c)].phys_kind == AURA_KIND_FLOAT64))
+    for (uint32_t i = 0; i < nc; i++) { next[i] = prev[i] = -1; if (after[i] >= 0) target[after[i]] = 1; }
+    for (uint32_t i = 0; i < nc; i++) {
+        if (!LAG_OK(i)) continue;
+        for (uint32_t j = i + 1; j < nc && next[i] < 0; j++)
+            if (LAG_OK(j) && lag_near(s, sample, rows, i, j)) next[i] = (int32_t)j;
+        if (next[i] >= 0 && prev[next[i]] < 0) prev[next[i]] = (int32_t)i;
+    }
+    for (uint32_t i = 0; i < nc; i++) {
+        int j = next[i], h = prev[i];
+        if (j < 0 || after[i] >= 0 || after[j] >= 0 || target[i]) continue;
+        double keep = 0, swap = 0, own_i = 0;
+        for (int priced = 0; priced < 2; priced++) {
+            int64_t m = priced ? mp : m_est;
+            double ci_h = lag_cost(s, sample, i, h, m, win_p, priced, &ht, r, spc);
+            double cj_i = lag_cost(s, sample, (uint32_t)j, (int)i, m, win_p, priced, &ht, r, spc);
+            double cj_h = lag_cost(s, sample, (uint32_t)j, h, m, win_p, priced, &ht, r, spc);
+            double ci_j = lag_cost(s, sample, i, j, m, win_p, priced, &ht, r, spc);
+            own_i = lag_cost(s, sample, i, -1, m, win_p, priced, &ht, r, spc);
+            keep = ci_h + cj_i;
+            swap = cj_h + ci_j;
+            if (!(swap < keep - 0.01 * own_i)) break;
+        }
+        if (swap < keep - 0.01 * own_i) { after[i] = j; target[j] = 1; changed = 1; }
+    }
+#undef LAG_OK
+    free(next); free(prev); free(target); hht_free(&ht);
+    return changed;
+}
+
 static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, const uint8_t *is_flag,
                                int64_t mp, int64_t win_p, uint32_t *perm) {
     uint32_t nc = s->num_columns;
@@ -1023,6 +1107,9 @@ static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, cons
         /* the 1% the column planner asks of a new plan, of the column whose plan the order decides */
         if (with_rule < without && without - with_rule >= 0.01 * x_plain) { after[x] = p; changed = 1; }
     }
+    int rc_b = plan_lag_order(s, sample, few, mp, win_p, r, spc, after);
+    if (rc_b < 0) { free(r); free(spc); free(after); return -1; }
+    changed |= rc_b;
     if (changed) {
         /* the new order: every column in place, followed by the columns moved behind it (in their order) */
         uint32_t k = 0;

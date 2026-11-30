@@ -833,7 +833,12 @@ planned the reference planner sets the stored order of related pairs (`plan_rela
 owns the order (the typed writer, every column AUTO, no groups): for a two-value column `X` and its reference
 `P` stored after it, it prices on the sample `X` by the rule after `P` against `X` on its own before `P`, with
 `P` on its own or as `SIGNED_STEP(X)`, and moves `X` directly behind `P` when the first total is smaller by at
-least 1% of `X`'s own cost. The file keeps every column's caller position (3.3), so the order is invisible to
+least 1% of `X`'s own cost. Two number columns of one series (the same kind and scale, within 1/16 of each other
+on 12 of 16 spread rows; an open and a close) are priced in both orders the same way: column `i`, its next
+series column `j` and the series column `h` before `i`, as `i` (alone or from `h`) plus `j` (alone or from `i`,
+by `DIFF` or `DIFF_PREV`) against `j` (alone or from `h`) plus `i` (alone or from `j`); `i` moves directly behind
+`j` when that is cheaper by at least 1% of `i`'s own cost (an order-0 estimate first, then the lane coder). A
+column moves at most once and never behind a column that moves. The file keeps every column's caller position (3.3), so the order is invisible to
 a reader of the table. Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of

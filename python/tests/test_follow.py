@@ -203,3 +203,29 @@ def test_a_reference_to_itself_or_a_later_column_is_refused():
         S = schema([dict(name="p", kind=0), dict(name="x", kind=0, op=FOLLOW, ra=ra), dict(name="q", kind=0)])
         rc, _, _ = write(S, [(4, 0, None, [(np.arange(4), None, False)] * 3)])
         assert rc != 0
+
+
+# ---- relation B: a bar's open from the previous close, whatever order the columns come in
+
+
+def bars(n=20_000, seed=4):
+    rng = np.random.default_rng(seed)
+    close = 100_000 + np.cumsum(rng.integers(-20, 21, n))
+    close[256:] += 5000  # one large move early on: on its own, the open's history looks cheaper than the close's
+    open_ = np.concatenate([[close[0]], close[:-1]]) + (rng.random(n) < 0.3) * rng.integers(-1, 2, n)
+    hi = np.maximum(open_, close) + rng.integers(0, 10, n)
+    lo = np.minimum(open_, close) - rng.integers(0, 10, n)
+    return pa.table({"t": pa.array(np.arange(n) * 60, pa.timestamp("s")), "open": open_ / 100, "high": hi / 100,
+                     "low": lo / 100, "close": close / 100})
+
+
+def test_the_open_is_coded_from_the_previous_close():
+    t = bars()
+    data = aura.write_bytes(t)
+    assert aura.read(data, as_arrow=True).equals(t)
+    c = plan(data, "open")
+    assert c["predictor"] == "diff_prev" and c["refers_to"] == ["close"], c
+    assert aura.read(data, columns=["open"], as_arrow=True).column("open").equals(t.column("open"))
+    names = t.schema.names
+    s = pa.table({n: t.column(n) for n in reversed(names)})
+    assert len(aura.write_bytes(s)) == len(data)
