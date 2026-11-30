@@ -768,14 +768,20 @@ static int64_t count_nonzero(const uint8_t *b, const int64_t *idx, int64_t n) {
     }
     uint64_t any = 0;
     int64_t k = 0;
-    for (; k + 8 <= n; k += 8) {
-        uint64_t x;
-        memcpy(&x, b + k, 8);
-        any |= x;
-    }
-    for (; k < n; k++) any |= b[k];
+    for (; k + 64 <= n && !any; k += 64) /* stops at the first chunk with a null */
+        for (int j = 0; j < 64; j += 8) {
+            uint64_t x;
+            memcpy(&x, b + k + j, 8);
+            any |= x;
+        }
+    for (; k < n && !any; k++) any |= b[k];
     if (!any) return 0;
-    for (k = 0; k < n; k++) cnt += b[k] != 0;
+    for (k = 0; k < n;) { /* byte compares summed in 8-bit lanes, 255 bytes per lane at most: vectorizes */
+        int64_t e = k + 255 * 16 < n ? k + 255 * 16 : n;
+        uint32_t c = 0;
+        for (; k < e; k++) c += (uint8_t)(b[k] != 0);
+        cnt += c;
+    }
     return cnt;
 }
 
