@@ -310,6 +310,10 @@ int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
    sketches, out[1] candidates estimated on the whole sample, out[2] lanes priced with the lane coder): a measure of
    planning cost that does not depend on the machine or its load */
 void aura_plan_work(uint64_t out[3]);
+/* The planner's decode-work table (planner.c): the instructions per row a predictor form (pred_param: FOLLOW's form)
+   and a context mode add to a read, as measured; with pred_op AURA_OP_AUTO, those of a reference of physical kind
+   pred_param read for a column read alone. The planner charges them at one rate of bits per row (docs/SPEC.md 5.4). */
+double aura_plan_decode_ins(uint8_t pred_op, uint8_t pred_param, uint8_t ctx_mode);
 
 /* Exact decimal-scale probes for float columns.
    A float column can be stored as fixed-point ticks at scale s only if every value survives

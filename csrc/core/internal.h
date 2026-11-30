@@ -87,6 +87,15 @@
 #define CDE_SMAX   1024
 #define NT_THRESH  (16LL << 20) /* Use non-temporal stores above 16 MB total output */
 
+/* The exchange rate between size and decode work, the writer's one knob between the two (docs/SPEC.md 5.4): the bits
+   per row that one instruction per row of decode work is worth. 0.02 by default: a number reference (25.3
+   instructions per row on a read of the column alone, planner.c) costs half a bit per row, the charge the planner made
+   by hand before. The small profile values size four times more. The planner charges its candidates at this rate
+   (planner.c), and the lane coder its choice of rANS coder for a lane of more than 256 symbols (lane_encode.c). */
+#define AURA_RATE_DEFAULT 0.02
+#define AURA_RATE_SMALL   0.005
+static inline double work_rate(int profile) { return profile == AURA_PROFILE_SMALL ? AURA_RATE_SMALL : AURA_RATE_DEFAULT; }
+
 enum {
     L_EMPTY   = 0,
     L_CONST   = 1,
