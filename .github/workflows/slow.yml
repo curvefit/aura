@@ -1,0 +1,253 @@
+name: Slow
+
+# The slow set: the sanitizer builds not in ci.yml, the hostile-file tests, the instruction-set cross checks, the
+# order-book sweep, wheels and a benchmark smoke run. It runs
+#   - every night (default branch, 03:17 UTC),
+#   - by hand on any branch: Actions > Slow > Run workflow, or `gh workflow run slow.yml --ref <branch>`
+#     (the workflow file must be on the default branch for the button and the command to exist),
+#   - on a pull request that carries the label `run-slow` (and again on each push to it).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Number of synthetic books in the book sweep
+        default: "3000"
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+concurrency:
+  group: slow-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sanitizers-x86-scalar:
+    name: C core under ASan + UBSan (x86-64, AURA_ISA=scalar)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Build the core with sanitizers
+        run: |
+          gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+              -fno-omit-frame-pointer --param=asan-use-after-return=0 -Icsrc csrc/aura.c \
+              -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
+      - name: Run the test suite against it
+        env:
+          AURA_ISA: scalar
+          ASAN_OPTIONS: detect_leaks=0
+          PYTHONMALLOC: malloc
+        run: |
+          export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          PYTHONPATH=python python -m pytest -q -x python/tests
+
+  sanitizers-arm64:
+    name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }}, AURA_ISA=${{ matrix.isa }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-24.04-arm
+    # the whole suite under ASan on the hosted ARM runner took 38 minutes before the planner-relation tests were
+    # added and was cancelled at 40 with them
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: default
+            flags: ""
+            isa: neon
+          - build: crc32+pmull at compile time
+            flags: "-march=armv8.2-a+crypto"
+            isa: neon
+          - build: default
+            flags: ""
+            isa: scalar
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Build the core with sanitizers
+        run: |
+          gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+              -fno-omit-frame-pointer ${{ matrix.flags }} -Icsrc csrc/aura.c -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
+      - name: Run the test suite against it
+        env:
+          AURA_ISA: ${{ matrix.isa }}
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+          PYTHONMALLOC: malloc
+        run: |
+          export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          # --capture=sys: a sanitizer report (written to fd 2 just before the process exits) reaches the log
+          PYTHONUNBUFFERED=1 PYTHONPATH=python python -m pytest -v -x --capture=sys --durations=25 python/tests
+
+  # The hostile-file tests (damaged, truncated, flipped and garbage files, hostile headers, the random-schema fuzz)
+  # on their own, with the sanitized core for the Python ones. There is no separate fuzz driver: these tests are
+  # the fuzz run (fixed seeds).
+  hostile-files:
+    name: Hostile-file tests (ASan + UBSan; Rust)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install numpy pyarrow pytest
+      - name: Python hostile-file tests against the sanitized core
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          PYTHONMALLOC: malloc
+        run: |
+          gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+              -fno-omit-frame-pointer --param=asan-use-after-return=0 -Icsrc csrc/aura.c \
+              -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
+          export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
+          PYTHONPATH=python python -m pytest -q python/tests/test_errors.py python/tests/test_book_hostile.py \
+              python/tests/test_read_core.py python/tests/test_regressions.py
+      - name: Rust hostile-header, error and random-schema fuzz tests
+        run: cargo test --release --test hostile_header --test errors --test roundtrip_and_fuzz
+
+  # The same bytes from every instruction set, on each CPU family
+  isa-x86:
+    name: Instruction sets (x86-64)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Whole Rust suite on the scalar code (tests/isa.rs compares every variant)
+        env:
+          AURA_ISA: scalar
+        run: cargo test --release
+      - name: Whole Python suite on the scalar code
+        env:
+          AURA_ISA: scalar
+        run: PYTHONPATH=python python -m pytest -q python/tests
+      - name: Variants against each other, single-file build with clang
+        run: |
+          python tools/amalgamate.py
+          clang -O3 -std=c11 -Wall -Wextra -Werror -fPIC -shared dist/aura.c -o "$RUNNER_TEMP/libaura_clang.so" -lpthread -lm
+          AURA_LIB="$RUNNER_TEMP/libaura_clang.so" PYTHONPATH=python python -m pytest -q python/tests/test_isa.py
+      - name: Decode timing of the variants (for the log)
+        run: PYTHONPATH=python python python/tests/isa_bench.py --rows 1000000 --rounds 3
+
+  isa-arm64:
+    name: Instruction sets (${{ matrix.os }}${{ matrix.cflags && ', +crc +crypto' || '' }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+          - os: ubuntu-24.04-arm
+          - os: ubuntu-24.04-arm
+            cflags: "-march=armv8.2-a+crypto"
+    env:
+      CFLAGS: ${{ matrix.cflags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cflags }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Whole Rust suite with the compile-time CRC32/PMULL flags (when set) and on the scalar code
+        run: |
+          cargo test --release
+          AURA_ISA=scalar cargo test --release
+      - name: NEON against scalar
+        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_isa.py
+      - name: Decode timing, NEON against scalar (for the log)
+        run: PYTHONPATH=python python python/tests/isa_bench.py --rows 2000000 --rounds 5 --columns
+
+  # The order-book differential test on many more and larger synthetic books than a pull request runs: every book
+  # against the naive reference book
+  book-sweep:
+    name: Book sweep (AURA_ISA=${{ matrix.isa }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [scalar, avx2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Sweep
+        env:
+          AURA_ISA: ${{ matrix.isa }}
+          AURA_BOOK_SWEEP: ${{ github.event.inputs.seeds || '3000' }}
+        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_book_reference.py -k sweep
+
+  # Smoke run of the benchmark driver on one small public file: it checks that the driver still works and that
+  # the file reads back exactly; its times are not results and are not used for any claim
+  bench-smoke:
+    name: Benchmark smoke run (no timing claims)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest zstandard
+      - name: Download the public trades file (bench/datasets.md) and check its SHA-256
+        run: |
+          D=./data/binance-spot-trades-btcusdt-2024-03-01
+          mkdir -p $D
+          curl -sSf -o $D/BTCUSDT-trades-2024-03-01.zip https://data.binance.vision/data/spot/daily/trades/BTCUSDT/BTCUSDT-trades-2024-03-01.zip
+          echo "afea3b5039c0ab00998c3d5dfaffddece92f49a9b1582f305605a525fd289f5e  $D/BTCUSDT-trades-2024-03-01.zip" | sha256sum -c -
+      - name: bench/run.py on that file (write, read back, compare with the source; one repetition)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          PYTHONPATH=python python bench/run.py --set bench/sets/public.json --only t01_pub_trades \
+              --stages prepare,read --reps 1 --rounds 1 --threads 1 \
+              --out "$RUNNER_TEMP/smoke.json" --ram-dir "$RUNNER_TEMP/bench"
+
+  wheels-arm64:
+    name: Wheels (${{ matrix.os }}, ${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pypa/cibuildwheel@v4.3.5
+        env:
+          CIBW_ARCHS: ${{ matrix.arch }}
+          CIBW_BUILD: "cp310-* cp314-*"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+          retention-days: 7
