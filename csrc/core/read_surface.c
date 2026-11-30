@@ -1023,7 +1023,7 @@ static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const 
     /* the rows' values, exception words and nulls, gathered to the output rows */
     const void *vals = d->data[i];
     const int64_t *exc = d->hi[i];
-    const uint8_t *nl = nulls;
+    const uint8_t *nl = o->null_count ? nulls : NULL; /* a column without nulls: no test per row */
     const size_t esz = dec_elem_size(c);
     if (idx) {
         void *gv = gather(r, vals, idx, n, esz);
@@ -1272,14 +1272,17 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         }
         if (flat) {
             /* every level row of the kept messages: its message and its group; then the caller's selection */
-            fmsg = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nc ? nc : 1));
             fgrp = (uint8_t *)res_alloc(r, (size_t)(nc ? nc : 1));
-            if (!fmsg || !fgrp) { rc = AURA_ERR_NOMEM; goto done; }
+            fmsg = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nc ? nc : 1));
+            if (!fgrp || !fmsg) { rc = AURA_ERR_NOMEM; goto done; }
             int64_t q = 0;
             for (int64_t k2 = 0; k2 < np; k2++) {
                 int64_t m = pidx ? pidx[k2] : k2;
-                for (int g = 0; g < s->num_groups; g++)
-                    for (int64_t j = 0; j < r->counts[g][k2]; j++) { fmsg[q] = m; fgrp[q] = (uint8_t)g; q++; }
+                for (int g = 0; g < s->num_groups; g++) {
+                    int64_t cnt = r->counts[g][k2];
+                    if (cnt < 0 || cnt > nc - q) { rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
+                    for (int64_t j = 0; j < cnt; j++) { fmsg[q] = m; fgrp[q] = (uint8_t)g; q++; }
+                }
             }
             if (q != nc) { rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
             if (keep) {
