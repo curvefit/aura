@@ -248,14 +248,15 @@ static int dbn_open(const char *path, Dbn *d) {
 
 int main(int argc, char **argv) {
     const char *path = NULL, *dbn = NULL;
-    int rounds = 7;
+    int rounds = 7, json = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dbn") && i + 1 < argc) dbn = argv[++i];
+        else if (!strcmp(argv[i], "--json")) json = 1;
         else path = argv[i];
     }
     if (!path || rounds < 1 || rounds > 64) {
-        fprintf(stderr, "usage: book_step <file.aura> [--rounds N (1-64)] [--dbn records.dbn]\n");
+        fprintf(stderr, "usage: book_step <file.aura> [--rounds N (1-64)] [--dbn records.dbn] [--json]\n");
         return 2;
     }
     AuraFile *f = NULL;
@@ -328,6 +329,33 @@ int main(int argc, char **argv) {
         qsort(bm, (size_t)rounds, 8, cmp_u64);
         printf("%-46s %9.2f %9.2f %9.2f %9.2f %8.4f\n", MODE_NAME[m], cy[rounds / 2] / n, cy[0] / n, in[rounds / 2] / n,
                (double)in[rounds / 2] / (double)cy[rounds / 2], bm[rounds / 2] / n);
+    }
+    if (json) { /* one line for bench/run.py: per mode medians per row, the in-memory size of the replay arrays */
+        int64_t mem_rows = 0, mem_levels = 0, mem_clears = 0;
+        for (int64_t b = 0; b < NBLK; b++) {
+            const AuraReplayBlock *o = aura_replay_block(R, b);
+            mem_rows += o->rows * (o->index_width / 8 + o->size_width / 8);
+            mem_levels += o->levels * (8 + o->size_width / 8); /* price and start */
+            mem_clears += o->clears * 8;
+        }
+        printf("JSON {\"file\": \"%s\", \"rows\": %lld, \"groups\": %lld, \"blocks\": %lld, \"isa\": \"%s\", "
+               "\"rounds\": %d, \"mem_bytes\": {\"rows\": %lld, \"levels\": %lld, \"clears\": %lld, \"groups\": %lld}, \"modes\": {",
+               path, (long long)NROWS, (long long)aura_replay_groups(R), (long long)NBLK, aura_simd(), rounds,
+               (long long)mem_rows, (long long)mem_levels, (long long)mem_clears, (long long)(8 * aura_replay_groups(R)));
+        int first = 1;
+        for (int m = 0; m < NMODES; m++) {
+            if ((m == M_DBN_PLAIN || m == M_DBN_FAST) && !dbn) continue;
+            const double n = (double)(m >= M_DBN_PLAIN ? d.n : NROWS);
+            uint64_t cy[64], in[64], bm[64];
+            for (int k = 0; k < rounds; k++) { cy[k] = T[m][k][0]; in[k] = T[m][k][1]; bm[k] = T[m][k][2]; }
+            qsort(cy, (size_t)rounds, 8, cmp_u64);
+            qsort(in, (size_t)rounds, 8, cmp_u64);
+            qsort(bm, (size_t)rounds, 8, cmp_u64);
+            printf("%s\"%s\": {\"per\": %.0f, \"cycles\": %.3f, \"cycles_min\": %.3f, \"cycles_max\": %.3f, \"instructions\": %.3f, \"branch_misses\": %.5f}",
+                   first ? "" : ", ", MODE_NAME[m], n, cy[rounds / 2] / n, cy[0] / n, cy[rounds - 1] / n, in[rounds / 2] / n, bm[rounds / 2] / n);
+            first = 0;
+        }
+        printf("}}\n");
     }
     aura_replay_free(rp);
     aura_file_close(f);

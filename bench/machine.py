@@ -64,3 +64,10 @@ def pick_cores(n: int = 1, seconds: float = 2.0, exclude: tuple[int, ...] = ()) 
 
 def load() -> list[float]:
     return [round(x, 2) for x in os.getloadavg()]
+
+
+HOME: set[int] = set()  # the CPUs a driver keeps the run on (bench/run.py); empty: every CPU
+
+
+def home_cores() -> set[int]:
+    return set(HOME) or set(range(os.cpu_count() or 1))

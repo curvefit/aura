@@ -1,0 +1,205 @@
+# batched_apply_avx2: symbol rarr_rows_avx2_pass, loop 18 (lines 1373-1440 of the function), 63 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit c5e1772, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      12600
+Total Cycles:      2588
+Total uOps:        12800
+
+Dispatch Width:    6
+uOps Per Cycle:    4.95
+IPC:               4.87
+Block RThroughput: 12.7
+
+
+Cycles with backend pressure increase [ 61.36% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 60.74% ]
+  - Zn3AGU0  [ 20.02% ]
+  - Zn3AGU1  [ 20.02% ]
+  - Zn3AGU2  [ 20.02% ]
+  - Zn3ALU0  [ 11.44% ]
+  - Zn3ALU1  [ 0.04% ]
+  - Zn3ALU2  [ 0.04% ]
+  - Zn3ALU3  [ 0.04% ]
+  - Zn3BRU1  [ 11.40% ]
+  - Zn3FPSt  [ 0.04% ]
+  - Zn3LSU  [ 60.63% ]
+  - Zn3Load  [ 13.64% ]
+  - Zn3Store  [ 32.88% ]
+  Data Dependencies:      [ 57.53% ]
+  - Register Dependencies [ 57.53% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 55.   movq	120(%rsp), %r14
+ |
+ |    < loop carried > 
+ |
+ |      0.    movl	(%r9,%rdx,4), %r11d
+ |      1.    xorl	%r10d, %r10d
+ |      2.    movl	$-1, %r8d
+ |      3.    jmp	.L14225
+ |      4.    movzwl	2(%rcx,%rdx), %r8d
+ |      5.    movl	%r10d, (%r9,%r8,4)
+ |      6.    cmpl	$1, %eax
+ |      7.    je	.L14201
+ +----> 8.    movl	(%r13), %r10d                     ## RESOURCE interference:  Zn3LSU [ probability: 82% ]
+ |      9.    movzwl	4(%rcx,%rdx), %r8d
+ |      10.   movl	%r10d, (%r9,%r8,4)
+ |      11.   cmpl	$2, %eax
+ |      12.   je	.L14203
+ |      13.   movl	(%r12), %r10d
+ |      14.   movzwl	6(%rcx,%rdx), %r8d
+ |      15.   movl	%r10d, (%r9,%r8,4)
+ |      16.   cmpl	$3, %eax
+ |      17.   je	.L14205
+ +----> 18.   movl	(%rbx), %r10d                     ## RESOURCE interference:  Zn3LSU [ probability: 81% ]
+ |      19.   movzwl	8(%rcx,%rdx), %r8d
+ |      20.   movl	%r10d, (%r9,%r8,4)
+ |      21.   cmpl	$4, %eax
+ |      22.   je	.L14207
+ +----> 23.   movq	152(%rsp), %rbx                   ## RESOURCE interference:  Zn3LSU [ probability: 34% ]
+ |      24.   movzwl	10(%rcx,%rdx), %r8d
+ |      25.   movl	(%rbx), %r10d
+ |      26.   movl	%r10d, (%r9,%r8,4)
+ |      27.   cmpl	$5, %eax
+ |      28.   je	.L14209
+ +----> 29.   movq	144(%rsp), %rbx                   ## RESOURCE interference:  Zn3LSU [ probability: 95% ]
+ |      30.   movzwl	12(%rcx,%rdx), %edx
+ |      31.   movl	(%rbx), %r8d
+ |      32.   movl	%r8d, (%r9,%rdx,4)
+ |      33.   cmpl	$7, %eax
+ |      34.   jne	.L14212
+ +----> 35.   movzwl	(%rcx,%r15,2), %edx               ## RESOURCE interference:  Zn3LSU [ probability: 65% ]
+ |      36.   leaq	(%r9,%rdx,4), %rdx
+ |      37.   jmp	.L14211
+ +----> 38.   movq	120(%rsp), %rax                   ## RESOURCE interference:  Zn3LSU [ probability: 67% ]
+ |      39.   movq	%rax, %r10
+ |      40.   subq	%r11, %r10
+ |      41.   subq	$1, %r10
+ |      42.   testq	%r10, %r10
+ |      43.   jle	.L14332
+ |      44.   movq	%r11, %r12
+ |      45.   jmp	.L14173
+ |      46.   vpmovzxdq	%xmm2, %xmm7
+ |      47.   movq	%r8, 48(%rbx)
+ |      48.   vmovq	%xmm7, 64(%rbx)
+ |      49.   vpmovzxdq	%xmm6, %xmm7
+ |      50.   movq	%r15, 56(%rbx)
+ |      51.   vmovq	%xmm7, 72(%rbx)
+ +----> 52.   cmpq	%rdi, 96(%rsp)                    ## RESOURCE interference:  Zn3LSU [ probability: 65% ]
+ |      53.   jle	.L14418
+ +----> 54.   movq	96(%rsp), %rax                    ## RESOURCE interference:  Zn3LSU [ probability: 51% ]
+ +----> 55.   movq	120(%rsp), %r14                   ## RESOURCE interference:  Zn3LSU [ probability: 83% ]
+ |      56.   subq	%rdi, %rax
+ |      57.   jmp	.L14228
+ |      58.   leal	8(%rax), %edx
+ |      59.   movzwl	160(%rsp,%rdx,2), %r11d
+ |      60.   movq	%r11, %rdx
+ |      61.   testb	$1, %r12b
+ |      62.   je	.L14217
+ |
+ |    < loop carried > 
+ |
+ +----> 8.    movl	(%r13), %r10d                     ## RESOURCE interference:  Zn3LSU [ probability: 82% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+9.66   9.66   9.67   7.31   4.19   4.68   5.13   6.69    -     1.00   1.00    -     1.00   1.00   2.00   12.67  12.65  12.69  6.67   6.67   6.67   9.00   9.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.32   0.05   0.64    -      -     movl	(%r9,%rdx,4), %r11d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%r10d, %r10d
+ -      -      -      -     0.35   0.40   1.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$-1, %r8d
+ -      -      -     0.33    -      -      -     0.67    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14225
+0.79   0.19   0.03    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.18   0.49   0.33    -      -     movzwl	2(%rcx,%rdx), %r8d
+0.50   0.32   0.18    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.66   0.67    -      -      -     1.00   1.00   movl	%r10d, (%r9,%r8,4)
+ -      -      -     0.16   0.34   0.20   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$1, %eax
+ -      -      -     0.65    -      -      -     0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14201
+0.33   0.33   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.17   0.50   0.34    -      -     movl	(%r13), %r10d
+0.18   0.18   0.65    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.34   0.49   0.33   0.19    -      -     movzwl	4(%rcx,%rdx), %r8d
+0.18   0.03   0.80    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.67   0.67    -      -      -     1.00   1.00   movl	%r10d, (%r9,%r8,4)
+ -      -      -     0.17   0.20   0.31   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$2, %eax
+ -      -      -     0.36    -      -      -     0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14203
+0.03   0.50   0.48    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.33   0.33   0.19   0.49    -      -     movl	(%r12), %r10d
+0.65   0.34   0.02    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.19   0.49   0.33    -      -     movzwl	6(%rcx,%rdx), %r8d
+0.48   0.04   0.48    -      -      -      -      -      -      -      -      -      -      -      -     0.68   0.66   0.66    -      -      -     1.00   1.00   movl	%r10d, (%r9,%r8,4)
+ -      -      -     0.33   0.01   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$3, %eax
+ -      -      -     0.65    -      -      -     0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14205
+0.02   0.51   0.48    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.66   0.33   0.02    -      -     movl	(%rbx), %r10d
+0.19   0.33   0.49    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.49   0.34   0.18    -      -     movzwl	8(%rcx,%rdx), %r8d
+0.04   0.79   0.18    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.66   0.68    -      -      -     1.00   1.00   movl	%r10d, (%r9,%r8,4)
+ -      -      -     0.18   0.17   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$4, %eax
+ -      -      -     0.35    -      -      -     0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14207
+0.36   0.17   0.48    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.65   0.01   0.34    -      -     movq	152(%rsp), %rbx
+0.02   0.50   0.49    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.34   0.33   0.18   0.49    -      -     movzwl	10(%rcx,%rdx), %r8d
+0.35   0.48   0.17    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.35   0.33   0.17   0.20   0.64    -      -     movl	(%rbx), %r10d
+0.03   0.48   0.49    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     1.00   1.00   movl	%r10d, (%r9,%r8,4)
+ -      -      -      -     0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$5, %eax
+ -      -      -     0.66    -      -      -     0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14209
+0.17   0.65   0.19    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.01   0.33   0.66    -      -     movq	144(%rsp), %rbx
+0.65   0.33   0.03    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.19   0.49   0.33    -      -     movzwl	12(%rcx,%rdx), %edx
+0.64   0.01   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.35   0.34   0.49   0.18    -      -     movl	(%rbx), %r8d
+0.79   0.18   0.04    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     1.00   1.00   movl	%r8d, (%r9,%rdx,4)
+ -      -      -      -     0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$7, %eax
+ -      -      -     0.35    -      -      -     0.66    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L14212
+0.65   0.18   0.17    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.35   0.51   0.48   0.02    -      -     movzwl	(%rcx,%r15,2), %edx
+ -      -      -      -     0.49   0.33   0.19    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%r9,%rdx,4), %rdx
+ -      -      -     0.66    -      -      -     0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14211
+0.17   0.19   0.65    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.35   0.32   0.32   0.33   0.36    -      -     movq	120(%rsp), %rax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rax, %r10
+ -      -      -      -     0.34   0.63   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%r11, %r10
+ -      -      -      -     0.63   0.03   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	$1, %r10
+ -      -      -     0.16   0.33   0.35   0.17    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%r10, %r10
+ -      -      -     0.49    -      -      -     0.52    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L14332
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r11, %r12
+ -      -      -     0.18    -      -      -     0.83    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14173
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxdq	%xmm2, %xmm7
+0.17   0.50   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.66   0.67    -      -      -     1.00   1.00   movq	%r8, 48(%rbx)
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.33   0.34   0.33    -      -      -     0.50   0.50   vmovq	%xmm7, 64(%rbx)
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxdq	%xmm6, %xmm7
+0.49   0.33   0.19    -      -      -      -      -      -      -      -      -      -      -      -     0.69   0.66   0.65    -      -      -     1.00   1.00   movq	%r15, 56(%rbx)
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -     1.00   0.32   0.34   0.34    -      -      -     0.50   0.50   vmovq	%xmm7, 72(%rbx)
+0.18   0.33   0.49    -     0.33   0.19   0.49    -      -      -      -      -      -      -      -     0.33   0.33   0.34   0.34   0.34   0.33    -      -     cmpq	%rdi, 96(%rsp)
+ -      -      -     0.34    -      -      -     0.66    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L14418
+0.01   0.35   0.64    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.65   0.34   0.02    -      -     movq	96(%rsp), %rax
+0.49   0.35   0.17    -      -      -      -      -      -      -      -      -      -      -      -     0.32   0.34   0.35   0.34   0.01   0.66    -      -     movq	120(%rsp), %r14
+ -      -      -      -     0.04   0.47   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%rdi, %rax
+ -      -      -     0.67    -      -      -     0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14228
+0.79   0.02   0.20    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leal	8(%rax), %edx
+0.04   0.79   0.17    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.34   0.04   0.80   0.17    -      -     movzwl	160(%rsp,%rdx,2), %r11d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r11, %rdx
+ -      -      -      -     0.34   0.47   0.20    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	$1, %r12b
+ -      -      -     0.66    -      -      -     0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14217

@@ -1,0 +1,272 @@
+{
+ "cpu": "AMD Ryzen 7 5800X 8-Core Processor",
+ "core": 2,
+ "rounds": 9,
+ "loadavg_start": [
+  28.49,
+  23.15,
+  21.02
+ ],
+ "tests": [
+  {
+   "name": "store_l1_scalar",
+   "unit": "store",
+   "cycles_per_op": 0.7539,
+   "ops_per_cycle": 1.3264,
+   "instructions_per_op": 1.192,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 0.6137,
+   "cycles_max": 0.8003,
+   "spread_pct": 24.7,
+   "seconds_median": 0.07109,
+   "rounds": 9,
+   "bytes_per_op": 8,
+   "cycles_per_op_all_runs": [
+    0.7793,
+    0.5969,
+    0.7539
+   ]
+  },
+  {
+   "name": "store_l1_avx2",
+   "unit": "store",
+   "cycles_per_op": 1.1921,
+   "ops_per_cycle": 0.8388,
+   "instructions_per_op": 1.418,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 1.0859,
+   "cycles_max": 1.259,
+   "spread_pct": 14.5,
+   "seconds_median": 0.03557,
+   "rounds": 9,
+   "bytes_per_op": 32,
+   "cycles_per_op_all_runs": [
+    1.1921,
+    1.138,
+    1.2407
+   ]
+  },
+  {
+   "name": "store_rand_l1",
+   "unit": "store",
+   "cycles_per_op": 1.731,
+   "ops_per_cycle": 0.5777,
+   "instructions_per_op": 4.125,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 1.621,
+   "cycles_max": 1.7814,
+   "spread_pct": 9.3,
+   "seconds_median": 0.1659,
+   "rounds": 9,
+   "bytes_per_op": 8,
+   "cycles_per_op_all_runs": [
+    1.7315,
+    1.731,
+    1.6958
+   ]
+  },
+  {
+   "name": "store_rand_l2",
+   "unit": "store",
+   "cycles_per_op": 2.1171,
+   "ops_per_cycle": 0.4723,
+   "instructions_per_op": 4.125,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 2.0686,
+   "cycles_max": 2.1535,
+   "spread_pct": 4.0,
+   "seconds_median": 0.202,
+   "rounds": 9,
+   "bytes_per_op": 8,
+   "cycles_per_op_all_runs": [
+    2.0182,
+    2.1171,
+    2.1453
+   ]
+  },
+  {
+   "name": "store_rand_ram",
+   "unit": "store",
+   "cycles_per_op": 43.4237,
+   "ops_per_cycle": 0.023,
+   "instructions_per_op": 4.125,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 42.5076,
+   "cycles_max": 45.8323,
+   "spread_pct": 7.7,
+   "seconds_median": 0.45212,
+   "rounds": 9,
+   "bytes_per_op": 8,
+   "cycles_per_op_all_runs": [
+    48.5074,
+    44.5662,
+    43.4237
+   ]
+  },
+  {
+   "name": "load_l1_scalar",
+   "unit": "load",
+   "cycles_per_op": 0.6608,
+   "ops_per_cycle": 1.5133,
+   "instructions_per_op": 1.38,
+   "branch_misses_per_op": 0.001,
+   "cycles_min": 0.6282,
+   "cycles_max": 0.7089,
+   "spread_pct": 12.2,
+   "seconds_median": 0.0695,
+   "rounds": 9,
+   "bytes_per_op": 8,
+   "cycles_per_op_all_runs": [
+    0.6502,
+    0.6612,
+    0.6608
+   ]
+  },
+  {
+   "name": "load_l1_avx2",
+   "unit": "load",
+   "cycles_per_op": 0.759,
+   "ops_per_cycle": 1.3175,
+   "instructions_per_op": 1.395,
+   "branch_misses_per_op": 0.0028,
+   "cycles_min": 0.7405,
+   "cycles_max": 0.7653,
+   "spread_pct": 3.3,
+   "seconds_median": 0.01773,
+   "rounds": 9,
+   "bytes_per_op": 32,
+   "cycles_per_op_all_runs": [
+    0.5946,
+    0.6489,
+    0.759
+   ]
+  },
+  {
+   "name": "stream_ram_read",
+   "unit": "32-byte load",
+   "cycles_per_op": 7.7776,
+   "ops_per_cycle": 0.1286,
+   "instructions_per_op": 1.375,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 7.2631,
+   "cycles_max": 8.2549,
+   "spread_pct": 12.8,
+   "seconds_median": 0.06286,
+   "rounds": 9,
+   "bytes_per_op": 32,
+   "buffer_bytes": 1073741824,
+   "cycles_per_op_all_runs": [
+    10.0003,
+    7.7776,
+    7.9367
+   ]
+  },
+  {
+   "name": "branch_mispredict",
+   "unit": "mispredicted branch",
+   "cycles_per_op": 22.41,
+   "cycles_min": 21.599,
+   "cycles_max": 23.145,
+   "spread_pct": 6.9,
+   "miss_rate_random": 0.501,
+   "cycles_per_branch_predictable": 2.179,
+   "cycles_per_branch_random": 13.398,
+   "rounds": 9,
+   "cycles_per_op_all_runs": [
+    22.182,
+    22.201,
+    22.41
+   ]
+  },
+  {
+   "name": "dep_load_l1",
+   "unit": "dependent load",
+   "cycles_per_op": 5.6022,
+   "ops_per_cycle": 0.1785,
+   "instructions_per_op": 1.375,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 5.462,
+   "cycles_max": 5.7977,
+   "spread_pct": 6.0,
+   "seconds_median": 0.26392,
+   "rounds": 9,
+   "cycles_per_op_all_runs": [
+    5.6657,
+    5.6421,
+    5.6022
+   ]
+  },
+  {
+   "name": "dep_load_l2",
+   "unit": "dependent load",
+   "cycles_per_op": 20.1117,
+   "ops_per_cycle": 0.0497,
+   "instructions_per_op": 1.375,
+   "branch_misses_per_op": 0.0,
+   "cycles_min": 19.0089,
+   "cycles_max": 23.089,
+   "spread_pct": 20.3,
+   "seconds_median": 0.51777,
+   "rounds": 9,
+   "cycles_per_op_all_runs": [
+    20.8087,
+    20.1117,
+    21.2393
+   ]
+  },
+  {
+   "name": "dep_load_l3",
+   "unit": "dependent load",
+   "cycles_per_op": 456.2096,
+   "ops_per_cycle": 0.0022,
+   "instructions_per_op": 1.375,
+   "branch_misses_per_op": 0.0004,
+   "cycles_min": 386.5316,
+   "cycles_max": 486.0339,
+   "spread_pct": 21.8,
+   "seconds_median": 4.1826,
+   "rounds": 9,
+   "cycles_per_op_all_runs": [
+    486.649,
+    485.6453,
+    456.2096
+   ]
+  },
+  {
+   "name": "dep_load_ram",
+   "unit": "dependent load",
+   "cycles_per_op": 583.9077,
+   "ops_per_cycle": 0.0017,
+   "instructions_per_op": 1.375,
+   "branch_misses_per_op": 0.0004,
+   "cycles_min": 553.7095,
+   "cycles_max": 613.766,
+   "spread_pct": 10.3,
+   "seconds_median": 1.16438,
+   "rounds": 9,
+   "cycles_per_op_all_runs": [
+    509.6763,
+    583.9077,
+    522.8464
+   ]
+  }
+ ],
+ "loadavg_end": [
+  23.21,
+  22.91,
+  21.12
+ ],
+ "sink": 434041051839280480,
+ "core_busy_before": {
+  "(2, 10)": 0.83
+ },
+ "worst_spread_pct": 24.7,
+ "all_runs_worst_spread_pct": [
+  52.7,
+  43.5,
+  36.3
+ ],
+ "note": "user-space cycles from perf_event_open on one pinned core, median of 9 rounds; tests whose spread_pct is above 10 were disturbed by other jobs (shared machine); see bench/floors.c",
+ "git_commit": "ef057c3a6c5e0a77bbb04432a7e3e0f16d67a2c3",
+ "command": "python bench/floors.py --scratch $RAM_DIR/floors --out ./bench/results/run-2026-11-30-tuning-floors.json"
+}
