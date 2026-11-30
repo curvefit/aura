@@ -110,6 +110,10 @@ Reported by @lainlarp in #13 to #28.
 - `write_book(lossy=True)` rounds extra level columns onto their decimal grid like price and quantity
   (#23).
 - The `depth=` docs say that with `as_float=False` a missing level's price is `INT64_MIN` (#27).
+- `aura_read` with `AURA_OUT_BOOL_BYTES` but without `AURA_OUT_NULL_BYTES` described a nullable boolean column's
+  values as one byte per row while the buffer held a bitmap, so a C caller read past it. Found by the
+  hostile-file fuzzer that now lives in the repo (`tests/fuzz/`, run nightly in the slow CI set); the values are
+  bytes whenever bytes are asked for.
 
 ### Compression
 

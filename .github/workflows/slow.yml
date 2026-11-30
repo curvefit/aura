@@ -1,6 +1,6 @@
 name: Slow
 
-# The slow set: the sanitizer builds not in ci.yml, the hostile-file tests, the instruction-set cross checks, the
+# The slow set: the sanitizer builds not in ci.yml, the hostile-file tests and fuzzer, the instruction-set cross checks, the
 # order-book sweep, wheels and a benchmark smoke run. It runs
 #   - every night (default branch, 03:17 UTC),
 #   - by hand on any branch: Actions > Slow > Run workflow, or `gh workflow run slow.yml --ref <branch>`
@@ -91,8 +91,7 @@ jobs:
           PYTHONUNBUFFERED=1 PYTHONPATH=python python -m pytest -v -x --capture=sys --durations=25 python/tests
 
   # The hostile-file tests (damaged, truncated, flipped and garbage files, hostile headers, the random-schema fuzz)
-  # on their own, with the sanitized core for the Python ones. There is no separate fuzz driver: these tests are
-  # the fuzz run (fixed seeds).
+  # on their own, with the sanitized core for the Python ones. Fixed inputs; the fuzzer is the job after it.
   hostile-files:
     name: Hostile-file tests (ASan + UBSan; Rust)
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
@@ -119,6 +118,39 @@ jobs:
               python/tests/test_read_core.py python/tests/test_regressions.py
       - name: Rust hostile-header, error and random-schema fuzz tests
         run: cargo test --release --test hostile_header --test errors --test roundtrip_and_fuzz
+
+  # The hostile-file fuzzer (tests/fuzz): mutated seed files through every read entry point of a core built with
+  # ASan + UBSan, 10 minutes per instruction set. The seed number changes with every run, so the nightly runs cover
+  # new inputs; it is printed, and a finding is repeated with AURA_FUZZ_SEED=<number> tests/fuzz/run.sh.
+  fuzz:
+    name: Hostile-file fuzzer (ASan + UBSan, AURA_ISA=${{ matrix.isa }})
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [scalar, avx2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - name: Build the fuzzer, make the seeds, fuzz for 10 minutes on 4 workers
+        env:
+          AURA_FUZZ_SEED: ${{ github.run_number }}000
+        run: tests/fuzz/run.sh 600 ${{ matrix.isa }} 4
+      - name: Upload the inputs it found
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings-${{ matrix.isa }}
+          path: |
+            build/fuzz/crashes-${{ matrix.isa }}/
+            build/fuzz/logs-${{ matrix.isa }}/
+          if-no-files-found: ignore
+          retention-days: 30
 
   # The same bytes from every instruction set, on each CPU family
   isa-x86:
