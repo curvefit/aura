@@ -625,11 +625,11 @@ static int fexpr_near16(const AuraColumn *sl, const AuraColumn *sa, const AuraCo
 
 typedef struct {
     int64_t z[2 * PLAN_SKETCH]; /* z[2q] = x[row_q - 1], z[2q + 1] = x[row_q] */
-    uint8_t dg[2 * PLAN_SKETCH]; /* decimal digits of |z| (0 for 0) */
-    uint8_t ds[PLAN_SKETCH];     /* decimal digits of |z[2q + 1] - z[2q]| */
+    int     dv, dvp, dd;         /* most common decimal digit counts of the values, the rows before, the steps */
     int32_t pk[PLAN_SKETCH];    /* a key column: the last row before row_q with row_q's value, or -1 */
-    uint8_t pp[PLAN_SKETCH];    /* the PRICE_PATH5 context code of row_q */
-    double  lg[8];              /* log2 of |value| on 8 of the rows (NAN where 0 or not finite) */
+    uint64_t cmask[4][8];       /* the sketch rows (bit q) where the context code is c: ZERO2, DT6, SIGN3, PRICE_PATH5 */
+    double  zd[2 * PLAN_SKETCH]; /* z as doubles */
+    double  lg[8];              /* log10 of |value| on 8 of the rows (NAN where 0 or not finite) */
     uint8_t lz;                 /* bit j: the value of lg's row j is 0 */
     double  own;                /* screen bits of the column on its own (RAW or STEP) */
     int     ok;
@@ -667,16 +667,33 @@ static const double NLOG2[65] = {
 /* Bits of r[0..nq) as the lane coder codes them (score_residuals on few rows): a value seen more than twice is a
    symbol of its own (two values are tried: those of the first and the middle row), the others are coded by their
    bit length and the bits below the top one; the entropy of those classes plus the raw bits */
-static double scr_bits(const int64_t *r, int nq) {
+static double scr_bits_lim(const int64_t *r, int nq, double limit);
+static double scr_bits(const int64_t *r, int nq) { return scr_bits_lim(r, nq, INFINITY); }
+
+/* scr_bits, or INFINITY as soon as a lower bound of it (the raw bits of the rows that are not one of the two values
+   tried as symbols) reaches limit: an exact early end, the result below limit is scr_bits */
+static double scr_bits_lim(const int64_t *r, int nq, double limit) {
+    int64_t s1 = r[0], s2 = r[nq / 2];
+    uint8_t cl[PLAN_SKETCH];
+    int raw = 0, n1 = 0, n2 = 0;
+    g_plan_work.screened++;
+    for (int q = 0; q < nq; q++) {
+        int e1 = r[q] == s1, e2 = r[q] == s2, c = bitlen64(zz(r[q]));
+        n1 += e1;
+        n2 += e2;
+        cl[q] = (uint8_t)c;
+        if (e1 | e2) continue;
+        raw += c > 1 ? c - 1 : 0;
+        if ((double)raw >= limit) return INFINITY;
+    }
+    int u1 = n1 > 2 && s1 != 0, u2 = n2 > 2 && s2 != 0 && s2 != s1;
     uint8_t cnt[65];
     uint64_t used = 0; /* classes 1..64 as bits 0..63; class 0 counted apart */
-    int raw = 0, c0 = 0, n1 = 0, n2 = 0;
-    int64_t s1 = r[0], s2 = r[nq / 2];
-    for (int q = 0; q < nq; q++) { n1 += r[q] == s1; n2 += r[q] == s2; }
-    int u1 = n1 > 2 && s1 != 0, u2 = n2 > 2 && s2 != 0 && s2 != s1;
+    int c0 = 0;
+    raw = 0;
     for (int q = 0; q < nq; q++) {
         if ((u1 && r[q] == s1) || (u2 && r[q] == s2)) continue;
-        int c = bitlen64(zz(r[q]));
+        int c = cl[q];
         if (!c) { c0++; continue; }
         uint64_t bit = 1ULL << (c - 1);
         if (!(used & bit)) { used |= bit; cnt[c] = 0; }
@@ -685,40 +702,41 @@ static double scr_bits(const int64_t *r, int nq) {
     }
     double h = NLOG2[nq] - NLOG2[c0] - (u1 ? NLOG2[n1] : 0.0) - (u2 ? NLOG2[n2] : 0.0);
     for (; used; used &= used - 1) h -= NLOG2[cnt[__builtin_ctzll(used) + 1]];
-    g_plan_work.screened++;
     return h + raw;
 }
 
 static inline uint8_t scr_digits(int64_t v) { return v ? (uint8_t)dec_digits(uabs64(v)) : 0; }
 
-/* choose_ref_shift on the screen: targets y, predictions p at shift 0, and their decimal digits (0 for a 0) */
-static int scr_shift(const int64_t *y, const int64_t *p, const uint8_t *dy, const uint8_t *dp, int nq) {
-    int hist[41] = {0}, cnt = 0;
-    for (int q = 0; q < nq; q++) {
-        int a = dy[q], b = dp[q];
-        if (!a || !b) continue;
-        hist[a - b + 20]++;
-        cnt++;
+/* choose_ref_shift on the screen: targets y, predictions p at shift 0; kx, kp the most common decimal digit counts of
+   the two (0 when all are 0). The candidates are the digit gap +-1, kept where the shifted prediction lands within 1/16
+   on 3 rows of 4 (tested with an early end), then the cheapest of those and 0 by the summed bit lengths. */
+static int scr_shift(const int64_t *y, const int64_t *p, const double *yd, const double *pd, int kx, int kp, int nq) {
+    int gap = kx - kp;
+    if (!kx || !kp || gap == 0) return 0;
+    int cand[4] = {0}, nc = 1, fail_max = nq - (3 * nq + 3) / 4;
+    for (int dk = -1; dk <= 1; dk++) {
+        int k = gap + dk, fails = 0;
+        if (k == 0 || k < -AURA_MAX_REF_SHIFT || k > AURA_MAX_REF_SHIFT) continue;
+        double pw = k > 0 ? P10D[k] : 1.0 / P10D[-k]; /* the screen's near test in doubles */
+        for (int q = 0; q < nq && fails <= fail_max; q++) fails += !(fabs(yd[q] - pd[q] * pw) * 16.0 <= fabs(yd[q]));
+        if (fails <= fail_max) cand[nc++] = k;
     }
-    if (!cnt) return 0;
-    int mode = 0;
-    for (int d = 1; d < 41; d++) if (hist[d] > hist[mode]) mode = d;
-    if (mode == 20 && hist[19] == 0 && hist[21] == 0) return 0;
+    if (nc == 1) return 0;
     int best = 0;
     uint64_t best_cost = UINT64_MAX;
-    for (int dk = -2; dk <= 1; dk++) {
-        int k = dk == -2 ? 0 : mode - 20 + dk;
-        if ((dk > -2 && k == 0) || k < -AURA_MAX_REF_SHIFT || k > AURA_MAX_REF_SHIFT) continue;
+    for (int c = 0; c < nc; c++) {
         uint64_t cost = 0;
-        int near = 0;
-        for (int q = 0; q < nq; q++) {
-            uint64_t d = uabs64(wdiff(y[q], scale10(p[q], k)));
-            cost += (uint64_t)bitlen64(d) + 1;
-            near += d <= uabs64(y[q]) / 16;
-        }
-        if (k != 0 && near * 4 < nq * 3) continue;
-        if (cost < best_cost) { best_cost = cost; best = k; }
+        for (int q = 0; q < nq; q++) cost += (uint64_t)bitlen64(uabs64(wdiff(y[q], scale10(p[q], cand[c])))) + 1;
+        if (cost < best_cost) { best_cost = cost; best = cand[c]; }
     }
+    return best;
+}
+
+/* the most common of n digit counts (0 counts only when all are 0) */
+static int scr_digit_mode(const uint8_t *d, int n, int stride) {
+    int h[21] = {0}, best = 0;
+    for (int q = 0; q < n; q++) h[d[q * stride] < 21 ? d[q * stride] : 20]++;
+    for (int c = 1; c < 21; c++) if (h[c] && (!best || h[c] > h[best])) best = c;
     return best;
 }
 
@@ -775,8 +793,18 @@ static int plan_screen_build(const AuraSchema *s, int64_t *const *sample, const 
         k->ok = 1;
         int64_t n = ax ? mc : mp;
         for (int q = 0; q < nq; q++) { k->z[2 * q] = x[ps->row[ax][q] - 1]; k->z[2 * q + 1] = x[ps->row[ax][q]]; }
-        for (int q = 0; q < 2 * nq; q++) k->dg[q] = scr_digits(k->z[q]);
-        for (int q = 0; q < nq; q++) k->ds[q] = scr_digits(wdiff(k->z[2 * q + 1], k->z[2 * q]));
+        uint8_t dg[2 * PLAN_SKETCH], ds[PLAN_SKETCH];
+        for (int q = 0; q < 2 * nq; q++) { dg[q] = scr_digits(k->z[q]); k->zd[q] = (double)k->z[q]; }
+        for (int q = 0; q < nq; q++) {
+            int64_t c1 = k->z[2 * q + 1], c0 = k->z[2 * q];
+            ds[q] = scr_digits(wdiff(c1, c0));
+            k->cmask[0][c1 != c0] |= 1ULL << q;
+            k->cmask[1][dt_class(wdiff(c1, c0)) & 7] |= 1ULL << q;
+            k->cmask[2][c1 < 0 ? 0 : (c1 == 0 ? 1 : 2)] |= 1ULL << q;
+        }
+        k->dv = scr_digit_mode(dg + 1, nq, 2);
+        k->dvp = scr_digit_mode(dg, nq, 2);
+        k->dd = scr_digit_mode(ds, nq, 1);
         int64_t r[PLAN_SKETCH];
         for (int q = 0; q < nq; q++) r[q] = k->z[2 * q + 1];
         k->own = scr_bits(r, nq);
@@ -785,13 +813,13 @@ static int plan_screen_build(const AuraSchema *s, int64_t *const *sample, const 
         if (st < k->own) k->own = st;
         for (int j = 0; j < 8; j++) {
             double v = scr_num(sl) ? fexpr_value(sl, k->z[2 * ((2 * j + 1) * nq / 16) + 1]) : 0.0;
-            k->lg[j] = (v != 0.0 && isfinite(v)) ? log2(fabs(v)) : NAN;
+            k->lg[j] = (v != 0.0 && isfinite(v)) ? log10(fabs(v)) : NAN;
             if (v == 0.0) k->lz |= (uint8_t)(1u << j);
         }
         uint32_t last = 4;
         for (int64_t t = 0, q = 0; t < n && q < nq; t++) {
             uint8_t code = t == 0 ? 4 : (uint8_t)td_step(x[t - 1], x[t], &last);
-            if (t == ps->row[ax][q]) k->pp[q++] = code;
+            if (t == ps->row[ax][q]) { k->cmask[3][code & 7] |= 1ULL << q; q++; }
         }
         if (is_key[c]) {
             hht_clear(&ht);
@@ -872,7 +900,7 @@ static int scr_push(ScrPool *p, double score, uint8_t op, uint16_t a, uint16_t b
     return 0;
 }
 
-/* The columns whose ratio to x (log2 of |x / a| on the sketch's 8 rows) varies least: the factor candidates of a
+/* The columns whose ratio to x (log10 of |x / a| on the sketch's 8 rows) varies least: the factor candidates of a
    product, PLAN_FACTORS at most, ascending by that spread (ties by column). ok(a) says which columns qualify. */
 static int scr_factors(const PlanScreen *scr, uint32_t i, uint32_t lim, int (*ok)(const AuraSchema *, uint32_t, uint32_t),
                        const AuraSchema *s, uint16_t *out) {
@@ -903,17 +931,17 @@ static int scr_factors(const PlanScreen *scr, uint32_t i, uint32_t lim, int (*ok
     return nt;
 }
 
-/* Rows of the sketch's 8 where x is within 1/16 of a * b times one power of ten (decades) or exactly (not decades),
+/* Rows of the sketch's 8 where x is within 1/16 of a * b times one power of ten (decades) or of a * b itself,
    by the logs (a row of 0 holds where x and a factor are 0): the cheap test before a product's screen */
 static int scr_prod_rows(const PlanSketch *kx, const PlanSketch *ka, const PlanSketch *kb, int decades) {
-    const double L10 = 3.321928094887362; /* log2(10) */
+    const double RND = 6755399441055744.0; /* 1.5 * 2^52: (d + RND) - RND rounds d to an integer */
     int kk[8], nk = 0, zero = 0;
     for (int j = 0; j < 8; j++) {
         if ((kx->lz >> j) & 1) { zero += ((ka->lz | kb->lz) >> j) & 1; continue; }
         double d = kx->lg[j] - ka->lg[j] - kb->lg[j];
-        if (d != d) continue;
-        double c = decades ? floor(d / L10 + 0.5) : 0.0;
-        if (fabs(d - c * L10) <= 0.1) kk[nk++] = (int)c; /* log2(17/16) = 0.087, and a margin */
+        if (!(fabs(d) < 64.0)) continue; /* NAN (a 0) or no product of these */
+        double c = decades ? (d + RND) - RND : 0.0;
+        if (fabs(d - c) <= 0.03) kk[nk++] = (int)c; /* log10(17/16) = 0.026, and a margin */
     }
     int best = 0;
     for (int u = 0; u < nk; u++) {
@@ -923,6 +951,20 @@ static int scr_prod_rows(const PlanSketch *kx, const PlanSketch *ka, const PlanS
     }
     g_plan_work.screened++;
     return best + zero;
+}
+
+/* A product within 1/16 is tried only for a value that varies by more than that over the sample (log10 |x| on the 8
+   rows spans more than log10(17/16), or the value is 0 on some of them): a steadier value is coded cheaper by its
+   own steps than by a residual of up to 1/16 of itself */
+static int scr_varies(const PlanSketch *kx) {
+    double lo = INFINITY, hi = -INFINITY;
+    for (int j = 0; j < 8; j++) {
+        double v = kx->lg[j];
+        if (v != v) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    return kx->lz || hi - lo > 0.0263;
 }
 
 /* a reference of the column planner: earlier, sampled, sketched, on the axis, not 16-byte */
@@ -955,43 +997,48 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
     if (!ki->ok) return 0;
     const int64_t *zi = ki->z, *x = sample[i];
     int64_t y[PLAN_SKETCH], dy[PLAN_SKETCH], p[PLAN_SKETCH], rr[PLAN_SKETCH];
-    uint8_t gy[PLAN_SKETCH], gp[PLAN_SKETCH];
-    for (int q = 0; q < nq; q++) { y[q] = zi[2 * q + 1]; dy[q] = wdiff(zi[2 * q + 1], zi[2 * q]); gy[q] = ki->dg[2 * q + 1]; }
+    double yd[PLAN_SKETCH], dyd[PLAN_SKETCH], pd[PLAN_SKETCH];
+    for (int q = 0; q < nq; q++) {
+        y[q] = zi[2 * q + 1]; dy[q] = wdiff(zi[2 * q + 1], zi[2 * q]);
+        yd[q] = ki->zd[2 * q + 1]; dyd[q] = (double)dy[q];
+    }
     struct { double sc; uint16_t a; } top[PLAN_REFS];
     int ntop = 0;
+    /* a candidate is kept only below the column's own bits less its decode charge, one dependency at the least */
+    double lim = ki->own - plan_work_bits(s, AURA_OP_DIFF, 0, 2, 1, 0, nq);
 #define SCR_OK(A) (scr_ref_ok(s, i, (A)) && sample[(A)] && scr->sk[(A)].ok)
 #define SCR_PUSH(SC, OP, A, B, E) do { if (scr_push(pool, (SC), (OP), (uint16_t)(A), (uint16_t)(B), (uint8_t)(E)) < 0) return -1; } while (0)
+#define SCR_TRY(OP, A, B, E) do { double sc_ = scr_bits_lim(rr, nq, lim); if (sc_ < lim) SCR_PUSH(sc_, OP, A, B, E); } while (0)
     for (uint32_t a = 0; a < i; a++) {
         if (!SCR_OK(a)) continue;
         const int64_t *za = scr->sk[a].z;
         const AuraColumn *sa = &s->columns[a];
         if (sl->phys_kind == AURA_KIND_STR || sa->phys_kind != AURA_KIND_STR) {
-            const uint8_t *ga = scr->sk[a].dg;
-            for (int q = 0; q < nq; q++) { p[q] = za[2 * q + 1]; gp[q] = ga[2 * q + 1]; }
-            int k = scr_shift(y, p, gy, gp, nq);
+            const double *zad = scr->sk[a].zd;
+            for (int q = 0; q < nq; q++) { p[q] = za[2 * q + 1]; pd[q] = zad[2 * q + 1]; }
+            int k = scr_shift(y, p, yd, pd, ki->dv, scr->sk[a].dv, nq);
             for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], scale10(p[q], k));
-            double sd = scr_bits(rr, nq);
-            SCR_PUSH(sd, AURA_OP_DIFF, a, AURA_NO_COLUMN, 0);
-            int pos = ntop < PLAN_REFS ? ntop++ : PLAN_REFS;
-            if (pos < PLAN_REFS || sd < top[PLAN_REFS - 1].sc) {
-                if (pos == PLAN_REFS) pos = PLAN_REFS - 1;
+            double sd = scr_bits_lim(rr, nq, 2.0 * ki->own); /* also ranks the CLAMP references */
+            if (sd < lim) SCR_PUSH(sd, AURA_OP_DIFF, a, AURA_NO_COLUMN, 0);
+            if (sd < INFINITY && (ntop < PLAN_REFS || sd < top[PLAN_REFS - 1].sc)) {
+                int pos = ntop < PLAN_REFS ? ntop++ : PLAN_REFS - 1;
                 while (pos > 0 && sd < top[pos - 1].sc) { top[pos] = top[pos - 1]; pos--; }
                 top[pos].sc = sd; top[pos].a = (uint16_t)a;
             }
-            for (int q = 0; q < nq; q++) { p[q] = za[2 * q]; gp[q] = ga[2 * q]; }
-            k = scr_shift(y, p, gy, gp, nq);
+            for (int q = 0; q < nq; q++) { p[q] = za[2 * q]; pd[q] = zad[2 * q]; }
+            k = scr_shift(y, p, yd, pd, ki->dv, scr->sk[a].dvp, nq);
             for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], scale10(p[q], k));
-            SCR_PUSH(scr_bits(rr, nq), AURA_OP_DIFF_PREV, a, AURA_NO_COLUMN, 0);
+            SCR_TRY(AURA_OP_DIFF_PREV, a, AURA_NO_COLUMN, 0);
             if (sa->phys_kind != AURA_KIND_BOOL) {
-                for (int q = 0; q < nq; q++) p[q] = wdiff(za[2 * q + 1], za[2 * q]);
-                k = scr_shift(dy, p, ki->ds, scr->sk[a].ds, nq);
+                for (int q = 0; q < nq; q++) { p[q] = wdiff(za[2 * q + 1], za[2 * q]); pd[q] = (double)p[q]; }
+                k = scr_shift(dy, p, dyd, pd, ki->dd, scr->sk[a].dd, nq);
                 for (int q = 0; q < nq; q++) rr[q] = wdiff(dy[q], wdiff(scale10(za[2 * q + 1], k), scale10(za[2 * q], k)));
-                SCR_PUSH(scr_bits(rr, nq), AURA_OP_DELTA_DIFF, a, AURA_NO_COLUMN, 0);
+                SCR_TRY(AURA_OP_DELTA_DIFF, a, AURA_NO_COLUMN, 0);
             }
         }
         if (is_flag[a]) {
             for (int q = 0; q < nq; q++) rr[q] = za[2 * q + 1] ? (int64_t)(0ULL - (uint64_t)dy[q]) : dy[q];
-            SCR_PUSH(scr_bits(rr, nq), AURA_OP_SIGNED_STEP, a, AURA_NO_COLUMN, 0);
+            SCR_TRY(AURA_OP_SIGNED_STEP, a, AURA_NO_COLUMN, 0);
         }
         if (is_key[a]) {
             const int32_t *pk = scr->sk[a].pk;
@@ -999,7 +1046,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
                 int64_t t = scr->row[ax][q];
                 rr[q] = wdiff(x[t], pk[q] >= 0 ? x[pk[q]] : x[t - 1]);
             }
-            SCR_PUSH(scr_bits(rr, nq), AURA_OP_KEY_STEP, a, AURA_NO_COLUMN, 0);
+            SCR_TRY(AURA_OP_KEY_STEP, a, AURA_NO_COLUMN, 0);
         }
     }
     for (int u = 0; u < ntop; u++)
@@ -1009,19 +1056,18 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
             for (int lo = 0; lo < 2; lo++) {
                 for (int q = 0; q < nq; q++) {
                     int64_t va = za[2 * q + 1], vb = zb[2 * q + 1];
-                    int pick_a = lo ? va < vb : va > vb;
-                    p[q] = pick_a ? va : vb;
-                    gp[q] = pick_a ? scr->sk[a].dg[2 * q + 1] : scr->sk[b].dg[2 * q + 1];
+                    p[q] = (lo ? va < vb : va > vb) ? va : vb;
+                    pd[q] = (double)p[q];
                 }
-                int k = scr_shift(y, p, gy, gp, nq);
+                int k = scr_shift(y, p, yd, pd, ki->dv, scr->sk[a].dv, nq);
                 for (int q = 0; q < nq; q++) rr[q] = lo ? wdiff(scale10(p[q], k), y[q]) : wdiff(y[q], scale10(p[q], k));
-                SCR_PUSH(scr_bits(rr, nq), lo ? AURA_OP_CLAMP_LO : AURA_OP_CLAMP_HI, a, b, 0);
+                SCR_TRY(lo ? AURA_OP_CLAMP_LO : AURA_OP_CLAMP_HI, a, b, 0);
             }
         }
     if (sl->scale != 255) {
         /* products: a factor of the PLAN_FACTORS steadiest ratios with any other column (the screen of before) */
         uint16_t fac[PLAN_FACTORS];
-        int nf = scr_factors(scr, i, i, scr_prod_ok, s, fac);
+        int nf = scr_varies(ki) ? scr_factors(scr, i, i, scr_prod_ok, s, fac) : 0;
         uint8_t isf[AURA_MAX_COLUMNS];
         memset(isf, 0, i);
         for (int t = 0; t < nf; t++) isf[fac[t]] = 1;
@@ -1052,7 +1098,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
                 if (near * 4 < ns * 3) continue;
                 const int64_t *za = scr->sk[a].z, *zb = scr->sk[b].z;
                 for (int q = 0; q < nq; q++) rr[q] = wdiff(y[q], eval_product_pred(za[2 * q + 1], zb[2 * q + 1], shift - ks));
-                SCR_PUSH(scr_bits(rr, nq), AURA_OP_PRODUCT, a, b, 0);
+                SCR_TRY(AURA_OP_PRODUCT, a, b, 0);
             }
     }
     if (fexpr_target_ok(sl) && scr->n8[ax] == 8) {
@@ -1111,7 +1157,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
             }
         }
         uint16_t fac[PLAN_FACTORS];
-        int nf = scr_factors(scr, i, i, scr_fx_ok, s, fac);
+        int nf = scr_varies(ki) ? scr_factors(scr, i, i, scr_fx_ok, s, fac) : 0;
         uint8_t isf[AURA_MAX_COLUMNS];
         memset(isf, 0, i);
         for (int t = 0; t < nf; t++) isf[fac[t]] = 1;
@@ -1129,12 +1175,14 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
             const int64_t *za = scr->sk[hit[h].a].z, *zb = sb ? scr->sk[hit[h].b].z : NULL;
             for (int q = 0; q < nq; q++)
                 rr[q] = wdiff(fexpr_ord(sl, zi[2 * q + 1]), fexpr_row(sl, hit[h].e, sa, za + 2 * q, sb, zb ? zb + 2 * q : NULL, 1));
-            if (scr_push(pool, scr_bits(rr, nq), AURA_OP_FLOAT_EXPR, hit[h].a, hit[h].b, hit[h].e) < 0) { free(hit); return -1; }
+            double sc = scr_bits_lim(rr, nq, lim);
+            if (sc < lim && scr_push(pool, sc, AURA_OP_FLOAT_EXPR, hit[h].a, hit[h].b, hit[h].e) < 0) { free(hit); return -1; }
         }
         free(hit);
     }
 #undef SCR_OK
 #undef SCR_PUSH
+#undef SCR_TRY
     return 0;
 }
 
@@ -1296,25 +1344,20 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
         ScrPool cpool = {0};
         {
             int ax = sl->axis ? 1 : 0, nq = scr->nq[ax];
-            uint8_t cls[PLAN_SKETCH], code[PLAN_SKETCH];
-            int nv = 0;
+            /* the target's rows by the bit length of the residual there: masks over the sketch rows */
+            uint64_t vmask = 0, kmask[65] = {0};
+            int kcls[65], ncls = 0, nv = 0;
             for (int q = 0; q < nq && scr->sk[i].ok; q++) {
                 int64_t t = scr->row[ax][q] - (n - m);
                 if (t < 0 || t >= m) continue;
-                code[nv] = (uint8_t)q;
-                cls[nv++] = (uint8_t)bitlen64(zz(rp[t]));
+                int c = bitlen64(zz(rp[t]));
+                if (!kmask[c]) kcls[ncls++] = c;
+                kmask[c] |= 1ULL << q;
+                vmask |= 1ULL << q;
+                nv++;
             }
-            uint16_t cell[8 * 65] = {0}, ccnt[8] = {0};
-            int used[PLAN_SKETCH];
             double hbase = NLOG2[nv], pen = nv > 1 ? 0.5 * log2((double)nv) : 0.0;
-            int ncls = 0;
-            {
-                uint16_t c1[65] = {0};
-                for (int v = 0; v < nv; v++) c1[cls[v]]++;
-                for (int c = 0; c < 65; c++) if (c1[c]) { hbase -= NLOG2[c1[c]]; ncls++; }
-            }
-            uint8_t qrow[PLAN_SKETCH];
-            memcpy(qrow, code, (size_t)nv);
+            for (int l = 0; l < ncls; l++) hbase -= NLOG2[__builtin_popcountll(kmask[kcls[l]])];
             for (size_t mi = 0; mi < sizeof(modes); mi++) {
                 uint8_t cm = modes[mi];
                 if (cm == AURA_CTX_DEPTH8 && (sl->axis != 1 || s->num_groups == 0 || !group_counts)) continue;
@@ -1323,42 +1366,37 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                     if (scr_push(&cpool, -1.0, cm, AURA_NO_COLUMN, AURA_NO_COLUMN, (uint8_t)mi) < 0) { free(rp); free(cpool.c); rc = AURA_ERR_NOMEM; goto done; }
                     continue;
                 }
+                int mslot = cm == AURA_CTX_ZERO2 ? 0 : cm == AURA_CTX_DT6 ? 1 : cm == AURA_CTX_SIGN3 ? 2 :
+                            cm == AURA_CTX_PRICE_PATH5 ? 3 : -1;
                 for (uint32_t cs = 0; cs < i; cs++) {
                     if (!PLAN_REF_OK(cs) || !scr->sk[cs].ok) continue;
                     if (nv < 2) { /* nothing to screen on: every candidate goes to the estimate */
                         if (scr_push(&cpool, 0.0, cm, (uint16_t)cs, AURA_NO_COLUMN, (uint8_t)mi) < 0) { free(rp); free(cpool.c); rc = AURA_ERR_NOMEM; goto done; }
                         continue;
                     }
-                    const int64_t *zc = scr->sk[cs].z;
-                    const int64_t *zr = (cm == AURA_CTX_DT_FLIP4 && best.a < s->num_columns) ? scr->sk[best.a].z : NULL;
-                    for (int v = 0; v < nv; v++) {
-                        int q = qrow[v];
-                        int64_t c1 = zc[2 * q + 1], c0 = zc[2 * q];
-                        uint8_t cd;
-                        switch (cm) {
-                        case AURA_CTX_ZERO2: cd = c1 != c0; break;
-                        case AURA_CTX_DT6:   cd = dt_class(wdiff(c1, c0)); break;
-                        case AURA_CTX_SIGN3: cd = (uint8_t)(c1 < 0 ? 0 : (c1 == 0 ? 1 : 2)); break;
-                        case AURA_CTX_PRICE_PATH5: cd = scr->sk[cs].pp[q]; break;
-                        default: cd = (uint8_t)((c1 == c0) * 2 + (zr ? ((zr[2 * q + 1] != 0) ^ (zr[2 * q] != 0)) : 0)); break;
-                        }
-                        code[v] = cd & 7;
-                    }
-                    int nu = 0;
-                    for (int v = 0; v < nv; v++) {
-                        int ce = code[v] * 65 + cls[v];
-                        if (cell[ce]++ == 0) used[nu++] = ce;
-                        ccnt[code[v]]++;
+                    uint64_t cmk[8] = {0};
+                    if (mslot >= 0) memcpy(cmk, scr->sk[cs].cmask[mslot], sizeof(cmk));
+                    else { /* DT_FLIP4: the context column did not move (x2), the reference's flag flipped */
+                        const int64_t *zc = scr->sk[cs].z;
+                        const int64_t *zr = best.a < s->num_columns && scr->sk[best.a].ok ? scr->sk[best.a].z : NULL;
+                        for (int q = 0; q < nq; q++)
+                            cmk[(zc[2 * q + 1] == zc[2 * q]) * 2 + (zr ? ((zr[2 * q + 1] != 0) ^ (zr[2 * q] != 0)) : 0)] |= 1ULL << q;
                     }
                     double hc = 0.0;
-                    for (int u = 0; u < nu; u++) {
-                        int ce = used[u];
-                        hc -= NLOG2[cell[ce]];
-                        cell[ce] = 0;
+                    int nu = 0, ncode = 0;
+                    for (int c = 0; c < 8; c++) {
+                        uint64_t mc_ = cmk[c] & vmask;
+                        if (!mc_) continue;
+                        ncode++;
+                        hc += NLOG2[__builtin_popcountll(mc_)];
+                        for (int l = 0; l < ncls; l++) {
+                            int cnt = __builtin_popcountll(mc_ & kmask[kcls[l]]);
+                            if (cnt) { hc -= NLOG2[cnt]; nu++; }
+                        }
                     }
-                    for (int c = 0; c < 8; c++) { hc += NLOG2[ccnt[c]]; ccnt[c] = 0; }
-                    hc += pen * (double)(nu - ncls);
                     g_plan_work.screened++;
+                    if (ncode < 2) continue; /* one code on these rows: it tells nothing */
+                    hc += pen * (double)(nu - ncls);
                     if (!(hc < hbase)) continue;
                     if (scr_push(&cpool, hc, cm, (uint16_t)cs, AURA_NO_COLUMN, (uint8_t)mi) < 0) { free(rp); free(cpool.c); rc = AURA_ERR_NOMEM; goto done; }
                 }
