@@ -72,6 +72,43 @@ aura_replay_book_close(b); aura_replay_free(r);
 A step stops at the end of a block; the next step loads the next block's starting book. Index outputs equal
 `bid_levels` (no bid) or `levels` (no ask) on an empty side, with size 0.
 
+## One row at a time (C, inline)
+
+A caller who acts between two updates (a backtest's strategy, a matching check) steps the arrays in its own loop
+with the inline step of `aura.h`. The state is a small struct the caller keeps as a local variable: the block's
+book (a sizes array it provides, `levels + 1` entries), both best indexes with their sizes, and the side boundary.
+
+```c
+uint32_t *book = malloc(4 * (max_levels + 1));             /* max_levels: the largest o->levels of the read */
+const AuraReplayBlock *o = aura_replay_block(r, b);         /* a block with size_width 32 */
+const uint16_t *ix = o->index; const uint32_t *sz = o->size;  /* index_width 16 */
+AuraStep s = aura_step_start(o, book);                      /* the block's starting book, both bests */
+for (int64_t i = 0; i < o->rows; i++) {
+    aura_step(&s, ix[i], sz[i]);
+    /* here: s.bid, s.ask (indexes), s.bid_size, s.ask_size; o->price[s.bid] when s.bid < s.levels */
+}
+```
+
+Per row `aura_step` is one store into the book, the row's side from its index, the sizes at the bests by two
+selects, and one branch that is almost never taken: a row that rests below its side's best, or empties it (then
+the next resting level is found by a walk of 8 levels per step, out of the loop). `aura_step_levels` keeps the two
+indexes only; the sizes are then `s.book[s.bid]` and `s.book[s.ask]`. An empty side has index `levels` on both
+sides, and `book[levels]` stays 0, so both reads work for an empty side too. `AuraStep64` with `aura_step64` and
+`aura_step64_levels` serve blocks with `size_width` 64.
+
+Between blocks, `aura_step_start` loads the next block's starting book. In a block with snapshot clears, apply the
+rows of each group, then its clears: `s = aura_step_clear(s, o->clear_index + k0, k1 - k0)` for the entries
+`k0 .. k1` whose `clear_group` is that group. Both are inline and take and return the state by value, so nothing
+the loop uses has to leave registers (a library call that returned the state through memory made one compiler keep
+it in memory and branch on the sizes). The header compiles as C11 and as C++17.
+
+**What the library guarantees about the arrays.** The step itself checks nothing. `aura_file_read_replay` hands
+out arrays only for a file whose every block passed the reader's checks: every index is below its block's
+`levels` (checked once per block before the arrays are written), every `clear_index` is below `levels`, every
+`clear_group` is below the block's `groups` and the list is in group order, `start` has `levels` entries and
+`size` and `index` have `rows`. A damaged or hostile file is refused with an error before any array is handed out.
+A caller who builds or changes arrays itself takes over that check.
+
 ## Worked example
 
 A block with the prices 100, 101 (bids) and 102, 103 (asks): `bid_levels = 2`, `levels = 4`, `price =
@@ -126,10 +163,9 @@ For replay it has three costs:
   bids and asks alternate with no pattern: about one mispredicted branch for every four updates in our
   measurement of the plain loop.
 
-Careful code removes much of this. Folding the side into the position without a branch, replacing the division
-by a multiplication and checking eight records at once brought the loop from about 19 to about 17 cycles per
-update with the records in RAM, and to about 11 when a block of records stays in the cache. What remains is
-mostly the 56 bytes per update.
+Careful code removes the branch and the division: the side folded into the position, the division done as a
+multiplication, eight records checked at once. It cuts the branch misses by a factor of seven (the table below),
+but not the time: what remains is mostly the 56 bytes per update.
 
 ### Columns (Arrow)
 
@@ -175,20 +211,26 @@ from the block's table.
 
 ### What it adds up to
 
-Cycles per update for "apply the update and know the best bid and ask afterwards", updates already in memory,
-one core of an AMD Ryzen 7 5800X, on the public sample `book_delta_v2_BINANCE_AVAX-USDT_2024-04-01` (3,943,331
-updates). These are development measurements from 2026-11-29 on a shared machine (load about 10 for the Aura
-line; the DBN lines on a quiet core), and cycle counts move with load: the same Aura loop took 7.9 cycles with
-the machine saturated, at an identical instruction count (16.6 per update). To measure the Aura line, read a
-file with `aura_file_read_replay`, call `aura_replay_book_rows` over all of it with a 4,096-row output buffer,
-and count user-space cycles around the calls. The DBN loops are `replay_mbo` and `replay_mbo_fast` in
-`bench/replay.c`.
+`bench/book_step.c` measures this on any Aura book file (and on DBN records of the same book): user-space cycles,
+instructions and branch misses per update row from `perf_event_open`, one pinned thread, the file in RAM, every
+loop checked on every row against the batched call and a plain scan before it is timed. Run it with
+`python bench/book_step.py --scratch DIR BOOK.aura [--dbn RECORDS.dbn]`. What it printed on the public sample
+`book_delta_v2_BINANCE_AVAX-USDT_2024-04-01` (3,943,331 updates; commit c85f078, gcc 16.2, one core of an AMD
+Ryzen 7 5800X, 9 rounds, median, machine shared with other jobs at load average 7.6):
 
-| In-memory form | Bytes per update | Cycles per update |
-|---|---|---|
-| DBN records, plain loop | 56 | about 19 |
-| DBN records, optimized loop (no side branch, multiply for divide, eight at a time) | 56 | about 17 from RAM, about 11 in cache |
-| Aura replay arrays, eight at a time, levels and sizes | 6 | 4.9 to 5.9 |
+| In-memory form, loop | Bytes per update | Cycles per update | Instructions | Branch misses |
+|---|---|---|---|---|
+| DBN records, plain loop (`replay_mbo`) | 56 | 21.8 | 29.6 | 0.250 |
+| DBN records, no side branch, multiply for divide, eight at a time (`replay_mbo_fast`) | 56 | 23.1 | 67.0 | 0.036 |
+| Aura replay arrays, batched: `aura_replay_book_rows`, best bid and ask with sizes after every update | 6 | 6.1 | 18.7 | 0.019 |
+| Aura replay arrays, one by one: `aura_step`, then the four best values read and used | 6 | 4.9 | 24.4 | 0.021 |
+| Aura replay arrays, one by one, levels only (`aura_step_levels`) | 6 | 4.0 | 17.3 | 0.022 |
+| Aura replay arrays, apply only (`book[index] = size`) | 6 | 1.9 | 6.1 | 0.000 |
+
+Cycle counts move with the load of the machine; the instruction and miss counts do not. The DBN loops write the
+best bid and ask after every message into a small buffer, the Aura loops after every update. The library call
+for one row (`aura_replay_book_rows(b, 1, ...)`) costs 60 cycles and 242 instructions per call: a caller who acts
+between updates uses the inline step.
 
 Decoding is a separate step and is not in these numbers: a compressed DBN file is decompressed into records, a
 Parquet file is decoded into Arrow, and an Aura file is decoded into the replay arrays. Compare decode with
