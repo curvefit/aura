@@ -260,3 +260,40 @@ def test_the_product_gives_the_same_bytes_everywhere():
     import hashlib
     data = aura.write_bytes(notional_bars(5000))
     assert hashlib.sha256(data).hexdigest() == PRODUCT_SHA
+
+
+# ---- the moved order: the file keeps each column's caller position; positions that are not a permutation
+
+
+def test_a_moved_order_with_damaged_positions_is_refused():
+    from test_errors import _rewrite_header
+    t = trades(5000, 0.0, side_kind="bool")
+    good = aura.write_bytes(t, block_size=1024)
+    f = aura._File(good, True)
+    stored = list(f.names)
+    pos = [int(f.sc.columns[k].position) for k in range(len(stored))]
+    f.close()
+    assert stored != list(t.schema.names)  # the planner moved the side behind the price
+    assert aura.read(good, as_arrow=True).equals(t)
+    k = stored.index("side")
+
+    def set_pos(value):
+        return lambda h, ts, cols: h.__setitem__(cols[k]["position"], value)
+
+    mutants = {"a repeated position": set_pos(pos[(k + 1) % len(pos)]), "a position out of range": set_pos(len(pos)),
+               "a position far out of range": set_pos(127)}
+    for what, fn in mutants.items():
+        bad = _rewrite_header(good, fn)
+        for call in (aura.info, aura.read, lambda b: aura.read(b, verify_crc=False)):
+            with pytest.raises(aura.AuraError, match="damaged"):
+                call(bad)
+                print(what)
+    # a valid other permutation is a different table order, read back as stored: still the same columns
+    j = (k + 1) % len(pos)
+
+    def swap(h, ts, cols):
+        h[cols[k]["position"]], h[cols[j]["position"]] = pos[j], pos[k]
+    other = aura.read(_rewrite_header(good, swap), as_arrow=True)
+    assert sorted(other.schema.names) == sorted(t.schema.names)
+    for n in t.schema.names:
+        assert other.column(n).equals(t.column(n))

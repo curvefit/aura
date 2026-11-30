@@ -280,6 +280,23 @@ def cross_binding_table(n: int = 300) -> dict:
     }
 
 
+def relations_table(n: int = 4000) -> dict:
+    """Columns the planner relates (FOLLOW, a moved order, DIFF_PREV, a product); tests/type_matrix.rs builds the
+    same rows: a price walk, a flag that follows its moves (wrong on every 97th row), a bar's open as the previous
+    close, a volume and its notional"""
+    i = np.arange(n, dtype=np.int64)
+    p = 10_000 + np.cumsum((i * 2654435761) % 7 - 3)
+    side = np.zeros(n, bool)
+    for k in range(1, n):
+        side[k] = True if p[k] > p[k - 1] else False if p[k] < p[k - 1] else side[k - 1]
+        if k % 97 == 0:
+            side[k] = not side[k]
+    close = p / 100.0
+    vol = ((i * 40503) % 5000 + 1) / 1000.0
+    return {"ts": 1_700_000_000_000 + i * 60_000, "side": side, "open": np.concatenate([close[:1], close[:-1]]),
+            "close": close, "vol": vol, "notional": vol * close}
+
+
 MATRIX_HASHES = Path(__file__).resolve().parents[2] / "tests" / "type_matrix.json"  # in a checkout
 
 
@@ -294,4 +311,7 @@ def test_cross_binding_type_matrix_hashes():
     got["all"] = hashlib.sha256(aura.write_bytes(t)).hexdigest()
     for k in t:
         got[k] = hashlib.sha256(aura.write_bytes({k: t[k]}, block_size=64)).hexdigest()
+    got["relations"] = hashlib.sha256(aura.write_bytes(relations_table())).hexdigest()
     assert got == want["files"], json.dumps(got, indent=1)
+    plans = {c["name"]: (c["predictor"], c["refers_to"]) for c in aura.info(aura.write_bytes(relations_table()))["columns"]}
+    assert plans["side"] == ("follow", ["close"]) and plans["notional"][0] == "float_expr", plans

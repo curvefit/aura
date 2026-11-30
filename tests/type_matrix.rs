@@ -120,6 +120,54 @@ fn columns() -> Vec<(&'static str, Column, Option<Vec<u8>>)> {
     ]
 }
 
+/// `relations_table` of python/tests/test_typed.py: a price walk, a flag that follows its moves (wrong on every
+/// 97th row), a bar's open as the previous close, a volume and its notional
+fn relations() -> Vec<(&'static str, Column, Option<Vec<u8>>)> {
+    let n: i64 = 4000;
+    let mut p = Vec::with_capacity(n as usize);
+    let mut acc = 10_000i64;
+    for i in 0..n {
+        acc += (i * 2_654_435_761) % 7 - 3;
+        p.push(acc);
+    }
+    let mut side = vec![false; n as usize];
+    for k in 1..n as usize {
+        side[k] = if p[k] > p[k - 1] {
+            true
+        } else if p[k] < p[k - 1] {
+            false
+        } else {
+            side[k - 1]
+        };
+        if k % 97 == 0 {
+            side[k] = !side[k];
+        }
+    }
+    let close: Vec<f64> = p.iter().map(|&x| x as f64 / 100.0).collect();
+    let mut open = vec![close[0]];
+    open.extend_from_slice(&close[..close.len() - 1]);
+    let vol: Vec<f64> = (0..n)
+        .map(|i| ((i * 40503) % 5000 + 1) as f64 / 1000.0)
+        .collect();
+    let notional: Vec<f64> = vol.iter().zip(&close).map(|(v, c)| v * c).collect();
+    let raw = |values: Vec<f64>| Column::Float64 {
+        values,
+        scale: RAW_FLOAT_SCALE,
+    };
+    vec![
+        (
+            "ts",
+            Column::Int64((0..n).map(|i| 1_700_000_000_000 + i * 60_000).collect()),
+            None,
+        ),
+        ("side", Column::Bool(side), None),
+        ("open", raw(open), None),
+        ("close", raw(close), None),
+        ("vol", raw(vol), None),
+        ("notional", raw(notional), None),
+    ]
+}
+
 fn batch(cols: Vec<(&'static str, Column, Option<Vec<u8>>)>) -> Batch {
     let mut nulls = Vec::new();
     let mut plain = Vec::new();
@@ -156,6 +204,8 @@ fn rust_writes_the_bytes_python_writes() {
             .unwrap();
         assert_eq!(sha256_hex(&bytes), want(name), "column {name}");
     }
+    let rel = aura::write_to_vec(&batch(relations())).unwrap();
+    assert_eq!(sha256_hex(&rel), want("relations"), "the related columns");
 }
 
 /// SHA-256 (FIPS 180-4), for the test only: the crate has no dependencies.

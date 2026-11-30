@@ -1,5 +1,5 @@
 {
- "about": "SHA-256 of the files of the cross-binding type matrix (python/tests/test_typed.py::cross_binding_table, tests/type_matrix.rs): every binding must write these bytes for these rows. A format change updates them (regenerate with the Python test helper and check the Rust test agrees).",
+ "about": "SHA-256 of the files of the cross-binding type matrix (python/tests/test_typed.py::cross_binding_table, tests/type_matrix.rs): every binding must write these bytes for these rows. A format change updates them (regenerate with the Python test helper and check the Rust test agrees). 'relations' is relations_table / relations() (FOLLOW, a moved order, a product).",
  "format_version": 7,
  "files": {
   "all": "cabc3db4def75ddaa6ee7eff2370b0e38bb189d3c765472f919f7cda6070563f",
@@ -15,6 +15,7 @@
   "opt": "7a0d6847dcddfc1260e9c8c12ed0c272b58983a64254d099abe0aecd17860c7e",
   "itext": "454707455810852e579d70bb12ec5aebda826b3467b30432814c449241500c7c",
   "utext": "72c1dd485a863edf8539a3bd1d4903ee808b200dd97aa34457f751f0b9a9ad09",
-  "ttext": "2ccebbbed61b9f711a4534d2486a321407d1ad0d4710cd73514b75ccd59889f6"
+  "ttext": "2ccebbbed61b9f711a4534d2486a321407d1ad0d4710cd73514b75ccd59889f6",
+  "relations": "3d795ffa1a8c937876234d9c91eb1e8f5076130c8f2970d42b1f27e61ef4303a"
  }
 }
