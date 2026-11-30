@@ -598,7 +598,10 @@ int  aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out);
 /* Apply up to n rows of the current block (a step stops at the block's end; the next step loads the next
    block's starting book). With bid_index (then all four), the best bid and ask after every applied row: indexes as
    uint32_t, sizes in the block's size width. A group's clears are applied after its last row (and an empty
-   group's when the position passes it). Returns the rows applied, 0 at the end of the read, or an error. */
+   group's when the position passes it). Returns the rows applied, 0 at the end of the read, or an error. Called with
+   many rows (thousands) per call this is the fastest way to the bests after every row (8 rows per step under
+   AVX2); a caller that acts between single rows uses the inline step below instead (one call per row costs about
+   225 instructions). */
 int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
                               void *bid_size, void *ask_size);
 /* Apply the next n groups of the current block (to its end at most); returns the groups applied */

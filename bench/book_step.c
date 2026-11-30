@@ -13,6 +13,10 @@
  *   step_ix      aura_step_levels, the sum of ask - bid only (levels only, the output of the owner's loop J)
  *   apply        book[index] = size and nothing else (the floor of any apply)
  *   call_1       aura_replay_book_rows(b, 1, ...) once per row (the library call for one row)
+ *   groups       aura_replay_book_groups, 4,096 groups per call, no per-row outputs (the batched apply for a caller
+ *                that reads the book only between calls; aura_replay_book_best once per call)
+ *   groups_1     aura_replay_book_groups(b, 1) and aura_replay_book_best after every group (the bests at every
+ *                group boundary through the library calls)
  *   dbn_plain    replay_mbo of bench/replay.c on the DBN records (best bid and ask after every message)
  *   dbn_fast     replay_mbo_fast of bench/replay.c (no side branch, multiply for divide, 8 records at a time)
  * Per row = per update row of the Aura file; the DBN lines are per DBN record (one record per update row for an
@@ -84,12 +88,13 @@ static void *xal(size_t n) {
         }                                                                                                           \
     } while (0)
 
-enum { M_DECODE, M_BATCHED, M_STEP, M_STEP_LEVELS, M_STEP_IX, M_APPLY, M_CALL1, M_DBN_PLAIN, M_DBN_FAST, NMODES };
+enum { M_DECODE, M_BATCHED, M_STEP, M_STEP_LEVELS, M_STEP_IX, M_APPLY, M_CALL1, M_GROUPS, M_GROUPS1, M_DBN_PLAIN, M_DBN_FAST, NMODES };
 static const char *MODE_NAME[NMODES] = {
     "decode: aura_file_read_replay (not a replay)", "batched: aura_replay_book_rows x 4096",
     "one by one: aura_step + 4 bests read", "one by one: aura_step_levels + 2 book reads",
     "one by one: aura_step_levels, levels only", "apply only: book[index] = size",
-    "library call per row: book_rows(b, 1)", "DBN records: replay_mbo (plain)",
+    "library call per row: book_rows(b, 1)", "groups: book_groups x 4096, no outputs",
+    "groups: book_groups(b, 1) + book_best", "DBN records: replay_mbo (plain)",
     "DBN records: replay_mbo_fast (optimised)"};
 
 static const AuraReplay *R;
@@ -155,6 +160,21 @@ static uint64_t run_batched(int one) {
     return acc;
 }
 
+static uint64_t run_groups(int one) {
+    AuraReplayBook *bk = NULL;
+    if (aura_replay_book_open(R, &bk)) { fprintf(stderr, "aura_replay_book_open failed\n"); exit(3); }
+    uint64_t acc = 0;
+    AuraBest b;
+    for (;;) {
+        const int64_t got = aura_replay_book_groups(bk, one ? 1 : RING);
+        if (got <= 0) break;
+        aura_replay_book_best(bk, &b);
+        acc += (uint64_t)(b.ask_index - b.bid_index + b.bid_size - b.ask_size);
+    }
+    aura_replay_book_close(bk);
+    return acc;
+}
+
 /* Check: every row's bests (index, size) of the step loops against the batched call and a plain scan */
 static int64_t check(void) {
     uint32_t *hb = xal(4 * (size_t)NROWS), *ha = xal(4 * (size_t)NROWS);
@@ -201,11 +221,28 @@ static int64_t check(void) {
     } while (0)
         if (o->rows * (o->levels + 1) < (1LL << 36)) BLOCK_ANY(SCAN(!= 0), SCAN(> 0));
     }
+    /* aura_replay_book_groups one group at a time: the bests after every group equal the batched call's at the
+       group's last row (groups with clears left out: their bests are after the clears) */
+    int64_t badg = 0, ng = 0, cb = -1, cc = 0;
+    if (aura_replay_book_open(R, &rb)) exit(3);
+    for (AuraBest e; aura_replay_book_groups(rb, 1) > 0;) {
+        aura_replay_book_best(rb, &e);
+        if (e.block >= NBLK || e.row == 0) continue;
+        const AuraReplayBlock *o = aura_replay_block(R, e.block);
+        if (e.block != cb) { cb = e.block; cc = 0; }
+        while (cc < o->clears && o->clear_group[cc] < (uint32_t)(e.group - 1)) cc++;
+        if (cc < o->clears && o->clear_group[cc] == (uint32_t)(e.group - 1)) continue;
+        const int64_t i = o->row0 + e.row - 1;
+        badg += (e.bid_index < o->bid_levels ? e.bid_index : o->levels) != hb[i] || e.ask_index != ha[i] ||
+                e.bid_size != hq0[i] || e.ask_size != hq1[i];
+        ng++;
+    }
+    aura_replay_book_close(rb);
     printf("check: rows that differ from the batched call: aura_step %lld, aura_step_levels %lld, levels only %lld, "
-           "plain scan %lld (of %lld rows)\n", (long long)bad[0], (long long)bad[1], (long long)bad[2], (long long)bad[3],
-           (long long)NROWS);
+           "plain scan %lld (of %lld rows); groups that differ: book_groups %lld (of %lld)\n", (long long)bad[0],
+           (long long)bad[1], (long long)bad[2], (long long)bad[3], (long long)NROWS, (long long)badg, (long long)ng);
     free(hb); free(ha); free(hq0); free(hq1);
-    return bad[0] + bad[1] + bad[2] + bad[3];
+    return bad[0] + bad[1] + bad[2] + bad[3] + badg;
 }
 
 /* DBN records: the price grid (lowest price, tick = gcd of the differences) and the counters' records */
@@ -297,6 +334,10 @@ int main(int argc, char **argv) {
                 bu_perf_stop(c);
                 if (rc) return 3;
                 aura_replay_free(r2);
+            } else if (m == M_GROUPS || m == M_GROUPS1) {
+                bu_perf_start();
+                sink += run_groups(m == M_GROUPS1);
+                bu_perf_stop(c);
             } else if (m == M_BATCHED || m == M_CALL1) {
                 bu_perf_start();
                 sink += run_batched(m == M_CALL1);
