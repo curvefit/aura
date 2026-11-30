@@ -332,12 +332,12 @@ static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, co
 enum { FOLLOW_STEPS = 0, FOLLOW_CHANGES = 1, FOLLOW_GAPS = 2, FOLLOW_FLAGS = 3 };
 #endif
 
+#ifndef AURA_VARIANT /* encoder only: the reader's follow_fill has the same compares */
 /* The rule's value on row k >= 1, from the reference and the row before's value */
 static inline int64_t follow_rule(const int64_t *a, int64_t k, int64_t prev, int64_t up, int64_t down) {
     return a[k] > a[k - 1] ? up : (a[k] < a[k - 1] ? down : prev);
 }
 
-#ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
 typedef struct { uint8_t form; int64_t x0, y, up, down, m, changes; } FollowBlock;
 
 /* The form of a block of n values x (reference a, or NULL) for the planned form `planned` (1, 2 or 3): steps when

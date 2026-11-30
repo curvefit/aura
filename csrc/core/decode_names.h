@@ -30,7 +30,6 @@
 #define fexpr_row AURA_VNAME(fexpr_row, AURA_VARIANT)
 #define ctx_count_for_mode AURA_VNAME(ctx_count_for_mode, AURA_VARIANT)
 #define build_column_ctx AURA_VNAME(build_column_ctx, AURA_VARIANT)
-#define follow_rule AURA_VNAME(follow_rule, AURA_VARIANT)
 #define follow_fill AURA_VNAME(follow_fill, AURA_VARIANT)
 
 /* simd.c */
