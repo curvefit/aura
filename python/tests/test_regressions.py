@@ -262,3 +262,26 @@ def test_depth_ticks_mark_a_missing_level_with_int64_min_as_documented():
     assert np.isnan(f["bid_px"][0, 1:]).all() and f["bid_px"][1].tolist()[:2] == [99.0, 0.0]
     doc = " ".join(aura.read.__doc__.split())
     assert "INT64_MIN" in doc and "integer ticks and a 0 price" not in doc
+
+
+def test_bool_bytes_without_null_bytes_gives_a_byte_per_row():
+    """Found by tests/fuzz/fuzz_hostile.c on a valid file: aura_read with AURA_OUT_BOOL_BYTES but without
+    AURA_OUT_NULL_BYTES took the decoder's bitmap for a bool column of a whole-file read and still described it as
+    one byte per row (value_bytes 1), so a caller reading `length` bytes read ceil(length / 8) bytes of bits and
+    then past the end of the buffer. The bindings always pass both flags, so only a C caller could meet it."""
+    from aura import _core as core
+
+    n = 4000
+    flag = (np.arange(n) * 7 % 5 < 2)
+    data = aura.write_bytes({"ts": np.arange(n, dtype=np.int64), "flag": flag})
+    with aura._File(data, True) as f:
+        for flags in (core.AURA_OUT_BOOL_BYTES, core.AURA_OUT_BOOL_BYTES | core.AURA_OUT_NULL_BYTES):
+            r = aura._core_read(f, ["flag"], None, None, flags=flags)
+            o = r.cols[0]
+            assert (o.length, o.value_bytes) == (n, 1)
+            np.testing.assert_array_equal(r.view(o.values, n, np.uint8), flag.astype(np.uint8))
+        r = aura._core_read(f, ["flag"], None, None, flags=0)  # the Arrow layout: a bitmap, no bytes per value
+        o = r.cols[0]
+        assert o.value_bytes == 0
+        np.testing.assert_array_equal(np.unpackbits(r.view(o.values, (n + 7) // 8, np.uint8), bitorder="little")[:n],
+                                      flag.astype(np.uint8))
