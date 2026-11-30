@@ -1,6 +1,6 @@
 """The window matrix: time columns of every time type, bounds of every kind, and the rows each window keeps, worked
-out here with exact fractions (no Aura code). `python window_matrix.py` writes tests/window_matrix.json, which the
-Python test (test_read_core.py) and the Rust test (tests/window_matrix.rs) check the core's reads against.
+out here with exact fractions (no Aura code). `python window_matrix.py` writes window_matrix.json beside it, which
+the Python test (test_read_core.py) and the Rust test (tests/window_matrix.rs) check the core's reads against.
 
 A row is in [start, end] when its time t, an exact number in the column's unit, has start <= t <= end, where a
 number bound is itself, a moment is its nanoseconds over the unit's, and a date as the end is everything before the
@@ -125,6 +125,6 @@ def cases() -> list[dict]:
 
 
 if __name__ == "__main__":
-    p = pathlib.Path(__file__).resolve().parents[2] / "tests" / "window_matrix.json"
+    p = pathlib.Path(__file__).resolve().parent / "window_matrix.json"
     p.write_text(json.dumps({"cases": cases()}, indent=1) + "\n")
     print("wrote", p)

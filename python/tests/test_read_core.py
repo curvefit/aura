@@ -1,4 +1,4 @@
-"""The core's read surface (aura_read, aura_scan): the window matrix (tests/window_matrix.json, the expected rows
+"""The core's read surface (aura_read, aura_scan): the window matrix (window_matrix.json, the expected rows
 worked out with exact fractions by window_matrix.py; tests/window_matrix.rs checks the same through Rust), bound
 errors, the caller's row selection, and the open-failure texts."""
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pytest
 
 import aura
 
-MATRIX = json.loads((pathlib.Path(__file__).resolve().parents[2] / "tests" / "window_matrix.json").read_text())
+MATRIX = json.loads((pathlib.Path(__file__).resolve().parent / "window_matrix.json").read_text())
 
 
 def _column(c):

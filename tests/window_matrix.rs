@@ -1,4 +1,4 @@
-//! The window matrix (`tests/window_matrix.json`, written by `python/tests/window_matrix.py` with exact
+//! The window matrix (`python/tests/window_matrix.json`, written by `python/tests/window_matrix.py` with exact
 //! fractions): the same expected rows the Python test checks, here for the time columns the Rust writer can
 //! write (int64, float64), with every kind of bound.
 
@@ -135,7 +135,7 @@ fn bound(b: &J) -> Bound<TimeBound> {
 fn window_matrix_through_rust() {
     let text = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/tests/window_matrix.json"
+        "/python/tests/window_matrix.json"
     ))
     .unwrap();
     let mut p = 0;
