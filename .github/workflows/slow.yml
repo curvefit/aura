@@ -18,7 +18,8 @@ on:
     types: [labeled, synchronize, reopened]
 
 concurrency:
-  group: slow-${{ github.ref }}
+  # runs of an unlabelled pull request only skip: keep them out of the group of real runs
+  group: slow-${{ github.ref }}-${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow') }}
   cancel-in-progress: true
 
 jobs:
