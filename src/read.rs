@@ -362,7 +362,7 @@ impl File {
     pub fn notes(&self) -> (String, bool) {
         let (mut p, mut n) = (ptr::null(), 0u32);
         let rc = unsafe { ffi::aura_file_notes(self.ptr, &mut p, &mut n) };
-        let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) };
+        let bytes = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n as usize) };
         (
             String::from_utf8_lossy(bytes).into_owned(),
             rc == ffi::AURA_OK,
@@ -382,7 +382,7 @@ impl File {
             {
                 return None;
             }
-            let bytes = std::slice::from_raw_parts(p as *const u8, n as usize);
+            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), n as usize);
             Some(String::from_utf8_lossy(bytes).into_owned())
         }
     }

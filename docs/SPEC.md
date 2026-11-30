@@ -1041,7 +1041,8 @@ roles are taken as stated, whoever decided them when the plan's file was written
 there is none), the side with the two values that mean bid and ask (the derived column's `values`), the price,
 the quantity, the snapshot flag (or that there is none), the message and level columns; a plan with derived
 level columns folds a wide snapshot table (7.9). The table must have the plan's columns, the derived ones
-included and the hidden ones not, by name and type. The file is a book whatever the write call says, and the
+included and the hidden ones not, by name and type. The file is a book whatever the write call says (as a
+table's plan gives a table whatever the call says about a book or a fold), and the
 book's rules hold as for stated roles (a value that is not one of the two side values, a negative quantity:
 an error, nothing written). How the book's columns are coded is planned again from the rows; the same rows
 give the same choices, and the found marks of the roles (3.3) and the book flags are the plan's, so the

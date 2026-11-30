@@ -482,6 +482,8 @@ static int saved_fit(TypedIn *t) {
     const AuraSchema *sv = t->saved;
     if (sv->key_mode != AURA_KEY_NONE || sv->num_groups || sv->num_derived)
         return saved_fit_book(t);
+    /* a table's plan: the file is that table, whatever the call says about a book or a fold */
+    t->flags &= ~(uint32_t)(AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS);
     uint8_t *used = (uint8_t *)calloc(sv->num_columns, 1);
     if (!used) return terr(AURA_ERR_NOMEM, "out of memory");
     int rc = AURA_OK;

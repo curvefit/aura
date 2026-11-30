@@ -348,6 +348,9 @@ def test_a_wide_book_plan_folds_the_table():
     for b in (aura.write_bytes(w, fold=True), aura.write_book(None, w)):
         text = aura.plan(b)
         assert "role=level_value" in text and aura.write_bytes(w, plan=text) == b
+    # and the plan of the plain table keeps it plain, whatever the call says
+    plain = aura.write_bytes(w)
+    assert aura.write_bytes(w, plan=aura.plan(plain), fold=True) == plain
     other = isa_cases._wide(2000, 22)
     o = aura.write_bytes(other, plan=text)
     assert aura.info(o)["book_layout"] == "wide" and o == aura.write_bytes(other, fold=True)

@@ -244,6 +244,16 @@ fn rust_writes_the_bytes_python_writes() {
         .unwrap();
     let again = aura::write_to_vec_with(&book, &WriteOptions::new().plan(&plan)).unwrap();
     assert_eq!(sha256_hex(&again), want("book"), "a book from its plan");
+    // a table's plan keeps the table a table, whatever the call says about a book
+    let plain = aura::write_to_vec(&book).unwrap();
+    let plain_plan = aura::File::from_bytes(plain.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    let opts = WriteOptions::new()
+        .book(aura::Book::new())
+        .plan(&plain_plan);
+    assert_eq!(aura::write_to_vec_with(&book, &opts).unwrap(), plain);
     // and through the command line tool: the table as CSV, the book file as --plan
     let dir = std::env::temp_dir().join(format!("aura-book-plan-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
