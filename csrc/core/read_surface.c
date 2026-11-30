@@ -1600,19 +1600,20 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
             d.form[i] = bb->col_is_f64[i] ? AURA_OUT_F64 : 0;
             d.data[i] = rs_alloc(dec_elem_size(c) * (size_t)n);
             if (!d.data[i]) { rc = AURA_ERR_NOMEM; break; }
-            memcpy(d.data[i], bb->cols[i], dec_elem_size(c) * (size_t)n);
-            if (bb->nulls[i] && (c->column_flags & AURA_COL_NULLABLE)) {
+            if (n) memcpy(d.data[i], bb->cols[i], dec_elem_size(c) * (size_t)n); /* a block without level rows
+                                                                                  has no level buffers */
+            if (n && bb->nulls[i] && (c->column_flags & AURA_COL_NULLABLE)) {
                 if (!(d.nulls[i] = (uint8_t *)rs_alloc((size_t)n))) { rc = AURA_ERR_NOMEM; break; }
                 memcpy(d.nulls[i], bb->nulls[i], (size_t)n);
             }
-            if (bb->hi[i]) {
+            if (n && bb->hi[i]) {
                 if (!(d.hi[i] = (int64_t *)rs_alloc(8 * (size_t)n))) { rc = AURA_ERR_NOMEM; break; }
                 memcpy(d.hi[i], bb->hi[i], 8 * (size_t)n);
             }
         }
         for (int g = 0; g < f->schema.num_groups && rc == AURA_OK; g++) {
             if (!(d.gc[g] = (int64_t *)rs_alloc(8 * (size_t)d.np))) rc = AURA_ERR_NOMEM;
-            else memcpy(d.gc[g], bb->group_counts[g], 8 * (size_t)d.np);
+            else if (d.np) memcpy(d.gc[g], bb->group_counts[g], 8 * (size_t)d.np);
         }
         AuraResult *r = NULL;
         if (rc == AURA_OK) rc = build_result(&s->P, &d, NULL, 0, 1, &r);
