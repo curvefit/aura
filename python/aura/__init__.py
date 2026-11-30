@@ -274,7 +274,9 @@ class Writer:
     fit that choice is stored exactly as well (it only costs space). The core writes a hidden temporary file
     beside the target and :meth:`finish` syncs it and renames it into place, so the target name holds the old
     file or the complete new one, never a part, even after a crash; :meth:`close` removes the temporary file.
-    Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
+    Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes. A table whose columns lay
+    out a wide snapshot table (see :func:`write`) is held until :meth:`finish` and stored as an order book;
+    ``fold=False`` keeps its columns as they are and streams.
     """
 
     def __init__(
