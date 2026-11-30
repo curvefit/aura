@@ -6,12 +6,17 @@
 /* ---- Text materialization for bindings (aura_file_text): dictionary ids as their strings, and the text forms
    (1.6) formatted back: integers as decimal text, templates, UUIDs; exception rows from the dictionary ---- */
 
+/* Decimal digits of |x| plus the sign: the digit count from the bit length (bits * 1233 >> 12 is floor(bits *
+   log10(2)), one too small or exact), then one compare with the power of 10 it may reach; no loop, no branch */
 static inline int dec_len_i64(int64_t x) {
+    static const uint64_t P10[20] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+                                     100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL, 1000000000000ULL,
+                                     10000000000000ULL, 100000000000000ULL, 1000000000000000ULL,
+                                     10000000000000000ULL, 100000000000000000ULL, 1000000000000000000ULL,
+                                     10000000000000000000ULL};
     uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
-    int n = 1;
-    while (u >= 10000) { u /= 10000; n += 4; }
-    n += (u >= 10) + (u >= 100) + (u >= 1000);
-    return n + (x < 0);
+    int t = ((64 - __builtin_clzll(u | 1)) * 1233) >> 12;
+    return t + ((u | 1) >= P10[t]) + (x < 0); /* (u | 1): 0 has one digit */
 }
 #define TEXT_CHUNK 65536
 #define TEXT_TAB_W 16      /* dictionary entries up to this long are copied with one fixed-size store */
