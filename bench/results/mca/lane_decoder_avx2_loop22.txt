@@ -1,0 +1,93 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 22 (lines 3288-3300 of the function), 12 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit c5e1772, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      2400
+Total Cycles:      812
+Total uOps:        2400
+
+Dispatch Width:    6
+uOps Per Cycle:    2.96
+IPC:               2.96
+Block RThroughput: 4.0
+
+
+Cycles with backend pressure increase [ 94.21% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 94.09% ]
+  - Zn3FP45  [ 94.09% ]
+  - Zn3FPSt  [ 93.60% ]
+  Data Dependencies:      [ 24.63% ]
+  - Register Dependencies [ 24.63% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 5.    vmovdqu	96(%rcx,%rdi), %ymm0
+ |
+ |    < loop carried > 
+ |
+ |      0.    movl	%r8d, %edi
+ |      1.    subl	$-128, %r8d
+ +----> 2.    vmovdqu	(%rcx,%rdi), %ymm3                ## RESOURCE interference:  Zn3FP45 [ probability: 95% ]
+ +----> 3.    vmovdqu	32(%rcx,%rdi), %ymm2              ## RESOURCE interference:  Zn3FP45 [ probability: 95% ]
+ +----> 4.    vmovdqu	64(%rcx,%rdi), %ymm1              ## RESOURCE interference:  Zn3FP45 [ probability: 97% ]
+ +----> 5.    vmovdqu	96(%rcx,%rdi), %ymm0              ## RESOURCE interference:  Zn3FP45 [ probability: 97% ]
+ |      6.    vmovdqu	%ymm3, (%rsi,%rdi)
+ |      7.    vmovdqu	%ymm2, 32(%rsi,%rdi)
+ |      8.    vmovdqu	%ymm1, 64(%rsi,%rdi)
+ +----> 9.    vmovdqu	%ymm0, 96(%rsi,%rdi)              ## REGISTER dependency:  %ymm0
+ |      10.   cmpl	%edx, %r8d
+ |      11.   jb	.L18472
+ |
+ |    < loop carried > 
+ |
+ +----> 5.    vmovdqu	96(%rcx,%rdi), %ymm0              ## RESOURCE interference:  Zn3FP45 [ probability: 95% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+ -      -      -     0.60   0.60   0.60   0.60   0.60    -      -      -      -     4.00   4.00   4.00   2.67   2.67   2.67   1.33   1.34   1.34   2.00   2.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r8d, %edi
+ -      -      -     0.19   0.21   0.39   0.21    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subl	$-128, %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -     0.98   0.02    -     0.34   0.33   0.34   0.33   0.34   0.34    -      -     vmovdqu	(%rcx,%rdi), %ymm3
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -      -     0.33   0.34   0.33   0.34   0.34   0.33    -      -     vmovdqu	32(%rcx,%rdi), %ymm2
+ -      -      -      -      -      -      -      -      -      -      -      -     0.98   0.02    -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     vmovdqu	64(%rcx,%rdi), %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -      -     0.34   0.33   0.34   0.33   0.34   0.34    -      -     vmovdqu	96(%rcx,%rdi), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.33   0.34   0.34    -      -      -      -     1.00   vmovdqu	%ymm3, (%rsi,%rdi)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.98   1.00   0.33   0.34   0.34    -      -      -     1.00    -     vmovdqu	%ymm2, 32(%rsi,%rdi)
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.34   0.33   0.33    -      -      -      -     1.00   vmovdqu	%ymm1, 64(%rsi,%rdi)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.98   1.00   0.33   0.34   0.34    -      -      -     1.00    -     vmovdqu	%ymm0, 96(%rsi,%rdi)
+ -      -      -     0.01   0.39   0.21   0.39    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	%edx, %r8d
+ -      -      -     0.40    -      -      -     0.60    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jb	.L18472

@@ -26,10 +26,9 @@ Both cover the 21 public tuning files of `bench/sets/public.json` only.
 export AURA_BENCH_DATA=/path/to/aura-datasets
 python3 -m venv v && v/bin/pip install numpy pyarrow zstandard databento-dbn "./tparquet/python[pyarrow]"
 cargo build --release -j4
-PYTHONPATH=python taskset -c 9-12 v/bin/python bench/baseline.py prepare --sets bench/sets/public.json --scratch /dev/shm/x --out out.json
-PYTHONPATH=python v/bin/python bench/baseline.py time --sets bench/sets/public.json --scratch /dev/shm/x --out out.json --core 2 --mt-cores 1,2,3,5
+python bench/run.py --set bench/sets/public.json --out out.json --ram-dir /dev/shm/x   # the phase 4 driver; the phase 0 files below were made by its earlier form (bench/baseline.py prepare / time)
 ```
 
-`prepare` writes every format and checks Aura's round trip; `time` adds the timings (it waits for the 1-minute load to fall below 10, at most 40 minutes, then runs anyway).
+The `prepare` stage writes every format and checks Aura's round trip; `read` adds the timings.
 
 In the JSON files the name of the last text column of the NYSE quote file (`t14_nyse_bbo`) is replaced by `last_text_column`, and the data path by `$AURA_BENCH_DATA`.

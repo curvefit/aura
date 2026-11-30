@@ -1,0 +1,120 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 20 (lines 2871-2895 of the function), 22 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit c5e1772, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      4400
+Total Cycles:      1981
+Total uOps:        4400
+
+Dispatch Width:    6
+uOps Per Cycle:    2.22
+IPC:               2.22
+Block RThroughput: 4.7
+
+
+Cycles with backend pressure increase [ 39.42% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 32.96% ]
+  - Zn3AGU0  [ 15.24% ]
+  - Zn3AGU1  [ 15.24% ]
+  - Zn3AGU2  [ 15.24% ]
+  - Zn3FP45  [ 0.91% ]
+  - Zn3LSU  [ 29.33% ]
+  - Zn3Load  [ 3.69% ]
+  - Zn3Store  [ 16.56% ]
+  Data Dependencies:      [ 12.52% ]
+  - Register Dependencies [ 12.52% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 18.   popq	%rax
+ |
+ |    < loop carried > 
+ |
+ +----> 0.    movq	-35168(%rbp), %r12                ## RESOURCE interference:  Zn3LSU [ probability: 72% ]
+ +----> 1.    vmovdqa	-35056(%rbp), %xmm0               ## RESOURCE interference:  Zn3LSU [ probability: 80% ]
+ +----> 2.    movq	-35040(%rbp), %rax                ## RESOURCE interference:  Zn3LSU [ probability: 80% ]
+ |      3.    vmovdqa	%xmm0, -35088(%rbp)
+ |      4.    movq	%rax, -35072(%rbp)
+ |      5.    jmp	.L18483
+ +----> 6.    movl	-35160(%rbp), %eax                ## RESOURCE interference:  Zn3LSU [ probability: 80% ]
+ |      7.    movq	%rbx, %r9
+ |      8.    movq	%r14, %r8
+ |      9.    movq	%r15, %rcx
+ +----> 10.   movq	-35136(%rbp), %rdx                ## RESOURCE interference:  Zn3LSU [ probability: 80% ]
+ |      11.   leaq	-35024(%rbp), %rdi
+ |      12.   leaq	-35056(%rbp), %rsi
+ |      13.   addq	$16, %rbx
+ |      14.   pushq	%rax
+ |      15.   pushq	$16
+ |      16.   callq	cde_group_rt_avx2_pass
+ +----> 17.   popq	%r12                              ## RESOURCE interference:  Zn3LSU [ probability: 80% ]
+ +----> 18.   popq	%rax                              ## RESOURCE interference:  Zn3LSU [ probability: 81% ]
+ |      19.   cmpq	%rbx, %r13
+ |      20.   jg	.L18485
+ |      21.   jmp	.L18748
+ |
+ |    < loop carried > 
+ |
+ +----> 0.    movq	-35168(%rbp), %r12                ## RESOURCE interference:  Zn3LSU [ probability: 72% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+3.67   3.67   3.67   2.00   0.67   0.67   0.67   2.00    -      -      -      -     1.00   1.00   1.00   4.67   4.67   4.67   2.33   2.34   2.34   4.00   3.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     movq	-35168(%rbp), %r12
+ -      -      -      -      -      -      -      -      -      -      -      -     0.73   0.28    -     0.33   0.34   0.33   0.34   0.34   0.33    -      -     vmovdqa	-35056(%rbp), %xmm0
+0.34   0.35   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     movq	-35040(%rbp), %rax
+ -      -      -      -      -      -      -      -      -      -      -      -     0.28   0.73   1.00   0.33   0.33   0.34    -      -      -      -     1.00   vmovdqa	%xmm0, -35088(%rbp)
+0.32   0.33   0.36    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     2.00    -     movq	%rax, -35072(%rbp)
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L18483
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     movl	-35160(%rbp), %eax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rbx, %r9
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r14, %r8
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r15, %rcx
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.34   0.34   0.33    -      -     movq	-35136(%rbp), %rdx
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	-35024(%rbp), %rdi
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	-35056(%rbp), %rsi
+ -      -      -      -     0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$16, %rbx
+0.34   0.35   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.67   0.67    -      -      -      -     2.00   pushq	%rax
+0.34   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.68   0.66   0.66    -      -      -     2.00    -     pushq	$16
+ -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	cde_group_rt_avx2_pass
+0.34   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     popq	%r12
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     popq	%rax
+ -      -      -      -     0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rbx, %r13
+ -      -      -     0.94    -      -      -     0.06    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jg	.L18485
+ -      -      -     0.06    -      -      -     0.94    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L18748
+warning: found a call in the input assembly sequence.
+note: call instructions are not correctly modeled. Assume a latency of 100cy.

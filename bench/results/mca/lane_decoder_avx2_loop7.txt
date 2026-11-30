@@ -1,0 +1,86 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 7 (lines 1449-1461 of the function), 10 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit c5e1772, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      2000
+Total Cycles:      407
+Total uOps:        2000
+
+Dispatch Width:    6
+uOps Per Cycle:    4.91
+IPC:               4.91
+Block RThroughput: 2.0
+
+
+Cycles with backend pressure increase [ 23.10% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 21.62% ]
+  - Zn3ALU0  [ 21.38% ]
+  - Zn3BRU1  [ 21.38% ]
+  - Zn3Store  [ 20.88% ]
+  Data Dependencies:      [ 23.10% ]
+  - Register Dependencies [ 23.10% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 4.    addq	$1, %rax
+ |
+ |    < loop carried > 
+ |
+ |      0.    movb	%dl, (%r14,%rax)
+ |      1.    testb	%dl, %dl
+ |      2.    je	.L18354
+ |      3.    movq	$0, (%r15,%rax,8)
+ +----> 4.    addq	$1, %rax                          ## REGISTER dependency:  %rax
+ |      5.    cmpq	%rax, %r13
+ |      6.    je	.L18271
+ +----> 7.    movzbl	(%rsi,%rax), %edx                 ## REGISTER dependency:  %rax
+ +----> 8.    cmpb	%dl, %cl                          ## REGISTER dependency:  %edx
+ +----> 9.    jae	.L18787                           ## REGISTER dependency:  %flags
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+1.00   1.00   1.00   1.61   1.12   1.33   1.33   1.61    -      -      -      -      -      -      -     1.92   1.16   1.93   0.33   0.34   0.34   2.00   2.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.24   0.22   0.55    -      -      -      -      -      -      -      -      -      -      -      -     1.83   0.08   0.09    -      -      -      -     2.00   movb	%dl, (%r14,%rax)
+ -      -      -      -     0.34   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%dl, %dl
+ -      -      -     0.81    -      -      -     0.19    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L18354
+0.22   0.55   0.24    -      -      -      -      -      -      -      -      -      -      -      -     0.08   0.09   1.83    -      -      -     2.00    -     movq	$0, (%r15,%rax,8)
+ -      -      -     0.21   0.12   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$1, %rax
+ -      -      -     0.01   0.33   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rax, %r13
+ -      -      -     0.39    -      -      -     0.61    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L18271
+0.55   0.24   0.22    -      -      -      -      -      -      -      -      -      -      -      -     0.01   0.99   0.01   0.33   0.34   0.34    -      -     movzbl	(%rsi,%rax), %edx
+ -      -      -      -     0.34   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpb	%dl, %cl
+ -      -      -     0.19    -      -      -     0.81    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L18787

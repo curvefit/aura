@@ -62,6 +62,13 @@ BOOKS = {
 }
 
 
+def spec_for(entry: dict) -> dict | None:
+    """The column roles of an order-book file: the set entry's own "feed" key (the roles above, so a new set
+    can bring its own books), else the table for the public tuning files by id; None for a file that is not a
+    book feed."""
+    return entry.get("feed") or BOOKS.get(entry["id"])
+
+
 def _np(col) -> np.ndarray:
     a = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
     return a.to_numpy(zero_copy_only=False)
