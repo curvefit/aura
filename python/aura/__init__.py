@@ -2011,7 +2011,7 @@ def _where_column(f: _File, r: _Result, o: Any, raw: Any) -> np.ndarray:
     elif t in (T.T_FLOAT16, T.T_FLOAT32, T.T_FLOAT64):
         dt = _NP_TYPE[t]
         v = _values(r, o)
-        if o.values_type == T.T_INT64:  # ticks (as_float=False)
+        if o.values_type == T.T_INT64:  # a scan with as_float=False gives ticks (the row filter moves to the core: P-C)
             v = (v / 10.0 ** int(f.sc.columns[i].scale)).astype(dt)
         want_nan, cast = False, []
         for x in vals:
@@ -2175,7 +2175,7 @@ def _where_rows(f: _File, where: Mapping[str, Any], view: int, start: Any, end: 
         if view == AURA_VIEW_LEVELS and f.sc.columns[f.names.index(nm)].axis == 1:
             raise ValueError(f"where cannot filter level column {nm!r} when reading a two-level book with nested=True")
     r = _core_read(f, stored, start, end, view=view, threads=threads, verify_crc=verify_crc,
-                   flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT | AURA_OUT_TICKS)
+                   flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT)
     m = np.ones(r.rows, np.bool_)
     for nm, o in zip(stored, r.cols):
         m &= _where_column(f, r, o, where[nm])
@@ -2205,25 +2205,20 @@ def _wide_stored(meta: dict[str, Any], msg: list[str], lvl: list[str]) -> list[s
     return msg + [meta[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
 
 
-def _wide_rows(f: _File, where: Mapping[str, Any], start: Any, end: Any, as_float: bool, threads: int,
-               verify_crc: bool) -> np.ndarray:
+def _wide_rows(f: _File, where: Mapping[str, Any], start: Any, end: Any, threads: int, verify_crc: bool) -> np.ndarray:
     meta = f.book
     assert meta is not None
     levels = _wide_level_names(meta)
     msg = [nm for nm in where if nm not in levels]
     lvl = [nm for nm in where if nm in levels]
     r = _core_read(f, _wide_stored(meta, msg, lvl), start, end, view=AURA_VIEW_LEVELS, threads=threads,
-                   verify_crc=verify_crc, flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT |
-                   AURA_OUT_TICKS)
+                   verify_crc=verify_crc, flags=AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT)
     m = np.ones(r.rows, np.bool_)
     by = {o.name.decode("utf-8"): o for o in r.cols}
     for nm in msg:
         m &= _where_column(f, r, by[nm], where[nm])
     if lvl:
-        # level values are compared in the columns' own units (floats, not ticks), whatever as_float is
-        rf = _core_read(f, _wide_stored(meta, [], lvl), start, end, view=AURA_VIEW_LEVELS, threads=threads,
-                        verify_crc=verify_crc, flags=AURA_OUT_NULL_BYTES)
-        unfolded = _wide_parts(f, rf, [], lvl, False)
+        unfolded = _wide_parts(f, r, [], lvl, False)  # values in the columns' own units, whatever as_float is
         for nm in lvl:
             m &= _match_unfolded(nm, where[nm], unfolded[nm], meta.get("missing") == "nan")
     return m
@@ -2352,7 +2347,7 @@ def read(
             levels = _wide_level_names(book)  # type: ignore[arg-type]
             msg = [nm for nm in req if nm not in levels]
             lvl = [nm for nm in req if nm in levels]
-            rows = _wide_rows(f, where, start, end, as_float, threads, verify_crc) if where else None
+            rows = _wide_rows(f, where, start, end, threads, verify_crc) if where else None
             r = _core_read(f, _wide_stored(book, msg, lvl), start, end, view=AURA_VIEW_LEVELS, flags=flags,  # type: ignore[arg-type]
                            threads=threads, verify_crc=verify_crc, rows=rows)
             parts = _wide_parts(f, r, msg, lvl, as_arrow)
