@@ -24,8 +24,11 @@ fn range_without_a_time_column_is_an_error() {
     assert_eq!(f.schema().time_column(), None);
     assert_eq!(f.time_range(), None);
     let e = f.query().range(100..=200).finish().unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::InvalidArgument);
-    assert!(e.to_string().contains("range() needs a time column"), "{e}");
+    assert_eq!(e.kind(), ErrorKind::Schema);
+    assert!(
+        e.to_string().contains("this file has no time column"),
+        "{e}"
+    );
     // without a range the file reads normally
     assert_eq!(f.query().finish().unwrap().parent_rows(), 1000);
 }
@@ -35,7 +38,10 @@ fn time_column_can_be_named_when_writing() {
     let opts = WriteOptions::new().time_column("when");
     let f = open(aura::write_to_vec_with(&batch(["when", "v"]), &opts).unwrap());
     assert_eq!(f.schema().time_column(), Some("when"));
-    assert_eq!(f.time_range(), Some((0, 999)));
+    assert_eq!(
+        f.time_range(),
+        Some((aura::TimeValue::Int(0), aura::TimeValue::Int(999)))
+    );
     let got = f.query().range(100..=200).finish().unwrap();
     assert_eq!(got.parent_rows(), 101);
     assert_eq!(got.column("when").unwrap().as_i64().unwrap()[0], 100);

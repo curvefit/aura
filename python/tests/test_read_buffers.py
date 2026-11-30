@@ -6,6 +6,7 @@ import gc
 
 import numpy as np
 import pyarrow as pa
+import pytest
 
 import aura
 import capi
@@ -22,23 +23,25 @@ def _table(n: int) -> pa.Table:
                      "n": nullable})
 
 
-def test_large_outputs_come_from_the_arrow_pool(tmp_path):
-    # big decode outputs are pyarrow pool buffers (the pool keeps freed memory for the next read, so the
-    # kernel does not fault in and zero fresh pages every time); the arrays own them and release them
+def test_outputs_are_the_cores_buffers_without_a_copy(tmp_path):
+    # the core's result owns the buffers; NumPy and Arrow arrays wrap them (same address) and keep it alive
     p = tmp_path / "t.aura"
-    aura.write(p, _table(200_000))
+    t = _table(200_000)
+    aura.write(p, t)
+    with aura._File(p, True) as f:
+        r = aura._core_read(f, ["ts", "price", "side"], None, None, flags=aura._flags(True, True))
+        cols = {o.name.decode(): o for o in r.cols}
+        px = aura._to_arrow(r, cols["price"], "double", None)
+        assert px.buffers()[1].address == cols["price"].values
+        side = aura._to_arrow(r, cols["side"], "string", None)
+        assert side.buffers()[1].address == cols["side"].offsets and side.buffers()[2].address == cols["side"].values
+        r2 = aura._core_read(f, ["price"], None, None, flags=aura._flags(False, True))
+        arr = aura._to_numpy(r2, r2.cols[0], "double")
+        assert arr.ctypes.data == r2.cols[0].values and arr.ctypes.data % 64 == 0
+    del r, r2, cols
     gc.collect()
-    before = pa.total_allocated_bytes()
-    got = aura.read(p, columns=["price", "qty"], threads=1)
-    held = pa.total_allocated_bytes() - before
-    assert held >= 2 * 8 * 200_000
-    owner = got["price"]
-    while isinstance(owner, np.ndarray) and owner.base is not None:
-        owner = owner.base
-    assert isinstance(owner, pa.Buffer)
-    del got
-    gc.collect()
-    assert pa.total_allocated_bytes() - before < held
+    np.testing.assert_array_equal(px.to_numpy(), t["price"].to_numpy())  # the arrays still own the result
+    np.testing.assert_array_equal(arr, t["price"].to_numpy())
 
 
 def test_results_are_writable_and_independent(tmp_path):
@@ -63,7 +66,7 @@ def test_results_are_writable_and_independent(tmp_path):
     assert aura.read(p, as_arrow=True).equals(t)
 
 
-def test_depth_and_wide_reads_with_pool_buffers(tmp_path):
+def test_depth_and_wide_reads(tmp_path):
     n = 4000
     rng = np.random.default_rng(3)
     cols = {"timestamp": pa.array(np.arange(n, dtype=np.int64) * 1000, pa.timestamp("us"))}
@@ -131,54 +134,37 @@ def test_flat_book_reads_repeat_message_columns_in_the_core(tmp_path):
     assert sub.equals(t.select(["side", "venue", "ts"]).filter(pa.compute.equal(t["side"], "ask")))
 
 
-def test_read_flat_c_api():
-    from ctypes import POINTER, byref, c_int64, c_uint8
-    from aura import _core as C
-    lib = C.load_lib()
+def test_book_views_of_the_core():
+    # the table view of a book: its level rows with the message columns repeated and each row's group, the
+    # same rows as the levels view; a window and a row selection keep whole rows
     t = _book_table(400, seed=9)
     buf = aura.write_book(None, t, block_size=64)
-    f = aura._File(buf, True)
-    try:
-        names = f.names
-        np_, nc = int(lib.aura_file_parent_rows(f.ptr)), int(lib.aura_file_child_rows(f.ptr))
-        nb_ = int(lib.aura_file_num_blocks(f.ptr))
-        par = [i for i in range(f.ncolumns) if f.sc.columns[i].axis == 0]
-        outs, bufs, nulls, _ = aura._alloc_column_outs(f, par, np_, 0, True)
-        flat, fbufs, fnulls, _ = aura._alloc_column_outs(f, par, nc, nc, True)
-        gcs = [np.zeros(np_, np.int64) for _ in range(2)]
-        gp = (POINTER(c_int64) * 2)(*[g.ctypes.data_as(POINTER(c_int64)) for g in gcs])
-        grp = np.full(nc, 7, np.uint8)
-        mask = C.AuraMaskC.of(par)
-        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, flat, grp.ctypes.data_as(POINTER(c_uint8)),
-                                       gp, 3, 1) == 0
-        per = gcs[0] + gcs[1]
-        for i in par:
-            np.testing.assert_array_equal(fbufs[i], np.repeat(bufs[i], per, axis=0), err_msg=names[i])
-            if i in nulls:
-                np.testing.assert_array_equal(fnulls[i], np.repeat(nulls[i], per), err_msg=names[i])
-        want_grp = np.concatenate([np.repeat([0, 1], [a, b]) for a, b in zip(gcs[0], gcs[1])])
-        np.testing.assert_array_equal(grp, want_grp)
-        # bad arguments: a level column, a flat copy of another width, missing group counts, a plain file
-        lvl = next(i for i in range(f.ncolumns) if f.sc.columns[i].axis == 1)
-        bad = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
-        bad[lvl].data = fbufs[par[0]].ctypes.data
-        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(C.AuraMaskC.of(par + [lvl])), outs, bad, None, gp,
-                                       1, 1) == -1  # AURA_ERR_ARGS
-        ts = names.index("ts")
-        bad = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
-        bad[ts].data = fbufs[ts].ctypes.data
-        bad[ts].out_is_f64 = 1 - outs[ts].out_is_f64
-        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, bad, None, gp, 1, 1) == -1
-        gp_missing = (POINTER(c_int64) * 2)(gcs[0].ctypes.data_as(POINTER(c_int64)), None)
-        assert lib.aura_file_read_flat(f.ptr, 0, nb_, byref(mask), outs, None, None, gp_missing, 1, 1) == -1
-    finally:
-        f.close()
-    g = aura._File(aura.write_bytes(_table(1000)), True)
-    try:
-        o = (C.AuraColOutC * C.AURA_MAX_COLUMNS)()
-        assert lib.aura_file_read_flat(g.ptr, 0, 1, byref(C.AuraMaskC.of([0])), o, None, None, None, 1, 1) == -1
-    finally:
-        g.close()
+    with aura._File(buf, True) as f:
+        msg = [nm for nm in f.names if f.sc.columns[f.names.index(nm)].axis == 0]
+        flags = aura._flags(False, True)
+        flat = aura._core_read(f, msg + ["price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags)
+        lev = aura._core_read(f, msg + ["price"], None, None, view=aura.AURA_VIEW_LEVELS, flags=flags)
+        per = lev.counts(0) + lev.counts(1)
+        assert flat.rows == int(per.sum()) == t.num_rows and lev.rows == len(per)
+        a, b = aura._wrap(f, flat, False), aura._wrap(f, lev, False)
+        for nm in msg:
+            np.testing.assert_array_equal(np.ma.getdata(a[nm]), np.repeat(np.ma.getdata(b[nm]), per), err_msg=nm)
+        np.testing.assert_array_equal(a["price"], b["price"])
+        want = np.concatenate([np.repeat([0, 1], [x, y]) for x, y in zip(lev.counts(0), lev.counts(1))])
+        np.testing.assert_array_equal(flat.groups(), want)
+        keep = np.arange(flat.rows) % 3 == 0
+        sel = aura._core_read(f, ["seq", "price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags, rows=keep)
+        c = aura._wrap(f, sel, False)
+        np.testing.assert_array_equal(c["price"], a["price"][keep])
+        np.testing.assert_array_equal(c["seq"], a["seq"][keep])
+        np.testing.assert_array_equal(sel.groups(), want[keep])
+        with pytest.raises(ValueError, match="row selection"):
+            aura._core_read(f, ["seq"], None, None, view=aura.AURA_VIEW_TABLE, rows=keep[:-1])
+    with aura._File(aura.write_bytes(_table(1000)), True) as g:
+        with pytest.raises(aura.AuraError, match="levels view"):
+            aura._core_read(g, ["ts"], None, None, view=aura.AURA_VIEW_LEVELS)
+        with pytest.raises(aura.AuraError, match="order-book"):
+            aura._core_read(g, None, None, None, view=aura.AURA_VIEW_DEPTH, depth=1)
 
 
 def test_text_builders_in_chunks_and_threads():
@@ -244,11 +230,28 @@ def test_scan_blocks_share_one_dictionary_and_own_their_rows(tmp_path):
     blocks[0]["px"][:] = -1  # writable and not shared with the next block
     assert blocks[1]["px"].min() >= 0
     assert pa.Table.from_batches(list(aura.scan(p, as_arrow=True))).equals(t)
-    f = aura._File(p, True)
-    try:
-        i = f.names.index("venue")
-        o1, d1 = f.str_dict(i)
-        o2, _ = f.str_dict(i)
-        assert o1 is o2 and not o1.flags.writeable and not d1.flags.writeable
-    finally:
-        f.close()
+
+
+def test_flat_books_with_long_messages_repeat_their_message_columns(tmp_path):
+    # messages of many levels (snapshots) take the core's run-repeat path for the message columns, short ones the
+    # gather by row index: both give the source table, also with nulls in a message column and a time window
+    rng = np.random.default_rng(4)
+    rows = []
+    for m in range(300):
+        note = None if m % 7 == 0 else float(m)
+        for s_name, sign in (("bid", -1), ("ask", 1)):
+            for k in range(12 + m % 5):
+                rows.append((1_700_000_000_000 + m, m * 3, note, m % 2 == 0, s_name,
+                             round(100 + sign * 0.01 * (k + 1), 2), float(rng.integers(1, 9))))
+    ts, seq, note, flag, side, price, qty = map(list, zip(*rows))
+    t = pa.table({"ts": pa.array(ts, pa.timestamp("ms")), "seq": pa.array(seq, pa.int64()),
+                  "note": pa.array(note, pa.float64()), "flag": flag, "side": side, "price": price, "qty": qty})
+    raw = aura.write_book(None, t, block_size=64)
+    assert aura.read(raw, as_arrow=True).equals(t)
+    lo, hi = 1_700_000_000_050, 1_700_000_000_120
+    tv = np.array(ts, np.int64)
+    want = t.filter(pa.array((tv >= lo) & (tv <= hi)))
+    assert aura.read(raw, start=lo, end=hi, as_arrow=True).equals(want)
+    got = aura.read(raw, start=lo, end=hi)
+    np.testing.assert_array_equal(np.ma.getmaskarray(got["note"]), want["note"].is_null().to_numpy())
+    np.testing.assert_array_equal(got["seq"], want["seq"].to_numpy())

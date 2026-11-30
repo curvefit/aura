@@ -87,7 +87,6 @@
 #define book_lvl_lead AURA_VNAME(book_lvl_lead, AURA_VARIANT)
 
 /* block_decode.c */
-#define wide_scatter AURA_VNAME(wide_scatter, AURA_VARIANT)
 #define ws_ensure_rows AURA_VNAME(ws_ensure_rows, AURA_VARIANT)
 #define ws_get_col AURA_VNAME(ws_get_col, AURA_VARIANT)
 #define ws_get_null AURA_VNAME(ws_get_null, AURA_VARIANT)

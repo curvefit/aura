@@ -3,6 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pyarrow as pa
 
+import capi  # noqa: F401  (declares the container read API the tests call)
+
 
 def bits(a: np.ndarray) -> np.ndarray:
     """View floats as unsigned integers so NaN payloads and -0.0 compare exactly."""

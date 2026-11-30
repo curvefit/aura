@@ -6,14 +6,12 @@ before it prunes blocks, and filters rows in that order too.
 """
 from __future__ import annotations
 
-from ctypes import byref, c_int64
-
 import numpy as np
 import pytest
 
 import aura
 import capi
-from capi import C, L, schema, write
+from capi import C, schema, write
 
 BS = 16  # rows per block
 
@@ -66,10 +64,9 @@ def test_raw_double_time_column(t):
 def test_raw_double_ranges_prune_blocks():
     t = -1000.0 + np.arange(160) * 1.5  # monotone, blocks of one sign except the one crossing zero
     b = aura.write_bytes(_table(t), ts="t", block_size=BS)
-    with aura._File(b, True) as f:
-        assert f.select_time(-950.0, -940.0)[2:4] == (2, 3)   # inside block 2 only
-        assert f.select_time(-1000.0, -999.0)[2:4] == (0, 1)
-        assert f.select_time(None, -1001.0)[2:6] == (0, 0, 0, 0)
+    assert capi.window(b, -950.0, -940.0)[:2] == (2, 3)   # inside block 2 only
+    assert capi.window(b, -1000.0, -999.0)[:2] == (0, 1)
+    assert capi.window(b, None, -1001.0) == (0, 0, 0)
     assert np.asarray(aura.read(b, start=-950.0, end=-940.0)["v"]).tolist() == [34, 35, 36, 37, 38, 39, 40]
 
 
@@ -127,56 +124,26 @@ def test_integer_time_bounds_between_ticks_and_beyond_int64():
         _check_reads(b, t.astype(object), lo, hi, v)
 
 
-def _select(data, order, lo, hi):
-    f = capi.File(data)
-    assert f.rc == 0
-    b0, b1, pr, cr = c_int64(), c_int64(), c_int64(), c_int64()
-    rc = L.aura_file_select_blocks_by(f.f, order, int(lo is not None), lo or 0, int(hi is not None), hi or 0,
-                                      byref(b0), byref(b1), byref(pr), byref(cr))
-    f.close()
-    return rc, b0.value, b1.value
-
-
 def test_core_selects_blocks_in_the_order_of_the_time_column():
-    """aura_file_select_blocks (AUTO) compares a raw double time column as doubles, a float32 one as floats;
-    aura_file_select_blocks_by also takes the order from the caller (uint64, float16)."""
+    """aura_read compares a raw double time column as doubles and a float32 bit lane as floats when it chooses the
+    blocks of a window (files written through the C API, blocks of 4 rows)."""
     i64 = lambda a: (np.asarray(a, np.int64), None, False)  # noqa: E731
     t = -20.5 + np.arange(12) * 2.0  # blocks of 4: [-20.5, -14.5], [-12.5, -6.5], [-4.5, 1.5]
     S = schema([dict(name="t", kind=C.AURA_KIND_FLOAT64, scale=255)], block_target=4, ts_column=0)
     rc, data, _ = write(S, [(12, 0, None, [(t, None, True)])])
     assert rc == 0
-    bits = lambda x: int(np.float64(x).view(np.int64))  # noqa: E731
-    f = capi.File(data)
-    b0, b1, pr, cr = c_int64(), c_int64(), c_int64(), c_int64()
-    assert L.aura_file_select_blocks(f.f, 1, bits(-12.0), 1, bits(-7.0), byref(b0), byref(b1), byref(pr), byref(cr)) == 0
-    assert (b0.value, b1.value, pr.value) == (1, 2, 4)
-    f.close()
     for lo, hi, want in [(-12.0, -7.0, (1, 2)), (-13.0, -0.0, (1, 3)), (-30.0, -20.6, (0, 0)), (1.5, None, (2, 3)),
                          (None, -14.5, (0, 1)), (0.0, 0.0, (2, 3)), (-0.0, 1e300, (2, 3))]:
-        assert _select(data, 0, None if lo is None else bits(lo), None if hi is None else bits(hi))[1:] == want, (lo, hi)
-        assert _select(data, 3, None if lo is None else bits(lo), None if hi is None else bits(hi))[1:] == want, (lo, hi)
+        assert capi.window(data, lo, hi)[:2] == want, (lo, hi)
 
-    # uint64 values stored as int64 bits, crossing 2^63 inside block 1
-    u = [2**63 - 600 + 100 * i for i in range(12)]
-    S = schema([dict(name="t", kind=0)], block_target=4, ts_column=0)
-    rc, data, _ = write(S, [(12, 0, None, [i64([x - 2**64 if x >= 2**63 else x for x in u])])])
+    # float32 bits on an F32 column
+    vals = (-6.5 + np.arange(12)).astype(np.float32)  # [-6.5..-3.5], [-2.5..0.5], [1.5..4.5]
+    S = schema([dict(name="t", kind=0, flags=C.AURA_COL_F32, lt=11)], block_target=4, ts_column=0)
+    rc, data, _ = write(S, [(12, 0, None, [i64(vals.view(np.uint32).astype(np.int64))])])
     assert rc == 0
-    s64 = lambda x: x - 2**64 if x >= 2**63 else x  # noqa: E731
-    for lo, hi, want in [(u[0], u[3], (0, 1)), (u[8], None, (2, 3)), (u[7], None, (1, 3)), (u[9], u[11], (2, 3)),
-                         (u[5], u[6], (1, 2)), (None, u[3], (0, 1)), (2**64 - 1, None, (0, 0)), (None, 0, (0, 0))]:
-        assert _select(data, 2, None if lo is None else s64(lo), None if hi is None else s64(hi))[1:] == want, (lo, hi)
-
-    # float32 bits on an F32 column (AUTO) and float16 bits on a plain int64 column (by order)
-    for width, flags, order, dt, ut in [(32, C.AURA_COL_F32, 0, np.float32, np.uint32), (16, 0, 5, np.float16, np.uint16)]:
-        vals = (-6.5 + np.arange(12)).astype(dt)  # [-6.5..-3.5], [-2.5..0.5], [1.5..4.5]
-        S = schema([dict(name="t", kind=0, flags=flags, lt=11 if flags else 5)], block_target=4, ts_column=0)
-        rc, data, _ = write(S, [(12, 0, None, [i64(vals.view(ut).astype(np.int64))])])
-        assert rc == 0
-        fb = lambda x: int(np.array(x, dt).view(ut))  # noqa: E731
-        for lo, hi, want in [(-5.0, -4.0, (0, 1)), (-3.0, 0.0, (1, 2)), (-4.0, 0.0, (0, 2)), (-0.0, -0.0, (1, 2)), (2.0, None, (2, 3)),
-                             (None, -7.0, (0, 0))]:
-            assert _select(data, order, None if lo is None else fb(lo), None if hi is None else fb(hi))[1:] == want
-        assert _select(data, order, -1, None)[0] == -1  # not a bit pattern of the order: AURA_ERR_ARGS
+    for lo, hi, want in [(-5.0, -4.0, (0, 1)), (-3.0, 0.0, (1, 2)), (-4.0, 0.0, (0, 2)), (-0.0, -0.0, (1, 2)),
+                         (2.0, None, (2, 3)), (None, -7.0, (0, 0)), (-1, None, (1, 3))]:
+        assert capi.window(data, lo, hi)[:2] == want, (lo, hi)
 
 
 # ------------------------------------------------------------------------------------------- null times
@@ -196,11 +163,9 @@ def test_null_times_are_left_out_of_block_ranges():
     blocks = capi.parse(b, 0)["blocks"]
     assert (s64(blocks[0]["min_ts"]), s64(blocks[0]["min_ts"] + blocks[0]["span"])) == (capi.I64MAX, capi.I64MIN)
     assert (s64(blocks[2]["min_ts"]), blocks[2]["span"]) == (-3, 0)
-    with aura._File(b, True) as f:
-        assert f.block_time_range(0) is None and f.block_time_range(2) == (-3, -3)
-        for lo, hi, want in [(None, 0, (1, 3)), (-100, -30, (1, 2)), (capi.I64MIN, None, (1, 3)), (None, capi.I64MAX, (1, 3)),
-                             (-2, None, (0, 0))]:
-            assert f.select_time(lo, hi)[2:4] == want, (lo, hi)
+    for lo, hi, want in [(None, 0, (1, 3)), (-100, -30, (1, 2)), (capi.I64MIN, None, (1, 3)), (None, capi.I64MAX, (1, 3)),
+                         (-2, None, (0, 0))]:
+        assert capi.window(b, lo, hi)[:2] == want, (lo, hi)
     v = np.arange(48)
     tv = np.array([np.nan if x is None else x for x in ts])
     for lo, hi in [(None, 0), (-100, 100), (-3, -3), (-40, -40)]:
@@ -242,8 +207,6 @@ def test_a_directory_that_counts_null_times_still_reads_right():
         blk["min_ts"], blk["span"] = min(vals), max(vals) - min(vals)
     old = capi.build(c)
     assert capi.open_rc(old) == 0
-    with aura._File(old, True) as f:
-        assert f.block_time_range(0) == (0, 6)  # what the old directory says
     v = np.arange(len(ts))
     tv = np.array([np.nan if x is None else x for x in ts])
     for lo, hi in [(None, 4), (0, 0), (5, 6), (100, None), (7, 119), (-5, 200)]:

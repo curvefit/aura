@@ -129,14 +129,11 @@ fn duplicate_and_unknown_projection() {
     let f = File::from_bytes(aura::write_to_vec(&b).unwrap()).unwrap();
     let e = f.query().columns(&["v", "v"]).finish().unwrap_err();
     assert_eq!(e.kind(), ErrorKind::InvalidArgument);
-    assert!(
-        e.to_string().contains("'v' is requested more than once"),
-        "{e}"
-    );
+    assert!(e.to_string().contains("lists the name 'v' twice"), "{e}");
     let e = f.query().columns(&["w"]).finish().unwrap_err();
     assert!(
         e.to_string()
-            .contains("unknown column 'w' (the file has: ts, v)"),
+            .contains("no column named 'w'; available: ['ts', 'v']"),
         "{e}"
     );
 }

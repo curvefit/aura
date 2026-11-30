@@ -78,6 +78,7 @@ def child(files: list[str], columns: bool = False) -> None:
     import ctypes
     from ctypes import byref, c_void_p
 
+    import capi  # noqa: F401  (declares the stored-form read calls and their structs on aura._core)
     from aura import _core as C
 
     L = C.load_lib()

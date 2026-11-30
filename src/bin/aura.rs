@@ -223,14 +223,7 @@ fn info(path: &Path) -> CliResult {
     ));
     match (schema.time_column(), file.time_range()) {
         (Some(name), Some((lo, hi))) => {
-            let py = aura::py_types::PyTypes::from_file(&file, &schema)
-                .ok()
-                .flatten();
-            let ti = schema.time_column_index().unwrap_or(0);
-            let (lo, hi) = (
-                time_text(&schema, py.as_ref(), ti, lo),
-                time_text(&schema, py.as_ref(), ti, hi),
-            );
+            let (lo, hi) = (time_text(lo), time_text(hi));
             line(format!("Time column:  {name}, range {lo} .. {hi}"))
         }
         (Some(name), None) => line(format!("Time column:  {name} (no rows)")),
@@ -314,23 +307,12 @@ fn info(path: &Path) -> CliResult {
     print_out(o.trim_end())
 }
 
-/// A stored value of time column `ti` as text: the value of a raw float, float32, float16 or uint64
-/// column, else the integer (ticks).
-fn time_text(schema: &Schema, py: Option<&aura::py_types::PyTypes>, ti: usize, v: i64) -> String {
-    let sl = &schema.raw().columns[ti];
-    let ps = py.and_then(|p| p.column(ti));
-    if sl.phys_kind == aura::ffi::AURA_KIND_FLOAT64 && sl.scale == aura::RAW_FLOAT_SCALE {
-        format!("{}", f64::from_bits(v as u64))
-    } else if sl.column_flags & aura::ffi::AURA_COL_F32 != 0 {
-        format!("{}", f32::from_bits(v as u32))
-    } else if ps
-        .is_some_and(|s| matches!(s.encoding, Some(aura::py_types::PyEncoding::Float16Bits)))
-    {
-        format!("{}", aura::py_types::f16_to_f64(v as u16))
-    } else if ps.is_some_and(|s| s.is_uint64) {
-        (v as u64).to_string()
-    } else {
-        v.to_string()
+/// A time of the time column as text (the core gives it in the column's own domain)
+fn time_text(v: aura::TimeValue) -> String {
+    match v {
+        aura::TimeValue::Int(x) => x.to_string(),
+        aura::TimeValue::UInt(x) => x.to_string(),
+        aura::TimeValue::Float(x) => format!("{x}"),
     }
 }
 
@@ -359,21 +341,11 @@ fn bench(path: &Path, threads: usize) -> CliResult {
     let pr = f.parent_rows();
     let reps = if pr > 10_000_000 { 5 } else { 20 };
 
-    let _ = f
-        .query()
-        .raw_columns(true)
-        .threads(threads)
-        .verify_crc(false)
-        .finish()?;
+    let _ = f.query().threads(threads).verify_crc(false).finish()?;
     let mut best_mat = f64::MAX;
     for _ in 0..reps {
         let t0 = Instant::now();
-        let b = f
-            .query()
-            .raw_columns(true)
-            .threads(threads)
-            .verify_crc(false)
-            .finish()?;
+        let b = f.query().threads(threads).verify_crc(false).finish()?;
         std::hint::black_box(b.parent_rows());
         best_mat = best_mat.min(t0.elapsed().as_secs_f64());
     }
@@ -457,95 +429,44 @@ fn uuid(b: &[u8; 16]) -> String {
     )
 }
 
-/// Text of row `r` of column `column` in a scanned block.
-fn cell(
-    blk: &aura::ScanBlock<'_>,
-    schema: &Schema,
-    py: Option<&aura::py_types::PyTypes>,
-    dicts: &[Vec<String>],
-    column: usize,
-    r: usize,
-) -> String {
-    let ps = py.and_then(|p| p.column(column));
+/// Text of row `r` of column `column` in a scanned block (the core gives every column in its own type: text
+/// formatted, float bit lanes as floats)
+fn cell(blk: &aura::ScanBlock<'_>, schema: &Schema, column: usize, r: usize) -> String {
     if blk.nulls(column).is_some_and(|n| n[r] != 0) {
         return "\\N".to_string();
     }
-    let Some(c) = schema.column(column) else {
-        return String::new();
-    };
-    if let Some(s) = ps {
-        if let Some(ref enc) = s.encoding {
-            match enc {
-                aura::py_types::PyEncoding::Float32Bits => {
-                    return blk
-                        .i64_slice(column)
-                        .map(|v| format!("{}", f32::from_bits(v[r] as u32)))
-                        .unwrap_or_default();
-                }
-                aura::py_types::PyEncoding::Float16Bits => {
-                    return blk
-                        .i64_slice(column)
-                        .map(|v| format!("{}", aura::py_types::f16_to_f64(v[r] as u16)))
-                        .unwrap_or_default();
-                }
-            }
-        }
+    let sl = &schema.raw().columns[column];
+    let t = sl.logical.type_;
+    if let Some(b) = blk.text(column, r) {
+        return escape(b);
     }
-    match c.kind {
-        Kind::Int64 => blk
-            .i128_at(column, r)
-            .map(|v| {
-                let dec = c.decimals.unwrap_or(0);
-                if dec == 0 && ps.is_some_and(|s| s.is_uint64) {
-                    (v as u64).to_string()
-                } else {
-                    fixed(v, dec)
-                }
-            })
-            .unwrap_or_default(),
-        Kind::Float64 => blk
-            .f64_slice(column)
-            .map(|v| {
-                let fv = v[r];
-                if let Some(s) = ps {
-                    if s.is_float32 {
-                        return format!("{}", fv as f32);
-                    }
-                }
-                format!("{fv}")
-            })
-            .unwrap_or_default(),
-        Kind::Bool => blk
-            .u8_slice(column)
-            .map(|v| (if v[r] != 0 { "true" } else { "false" }).to_string())
-            .unwrap_or_default(),
-        Kind::Bytes16 => blk
-            .bytes16_slice(column)
-            .map(|v| uuid(&v[r]))
-            .unwrap_or_default(),
-        Kind::Str => blk
-            .str_ids(column)
-            .and_then(|v| usize::try_from(v[r]).ok())
-            .and_then(|id| dicts[column].get(id).cloned())
-            .unwrap_or_default(),
+    if let Some(v) = blk.f64_slice(column) {
+        return if t == aura::ffi::AURA_T_FLOAT32 {
+            format!("{}", v[r] as f32)
+        } else {
+            format!("{}", v[r])
+        };
+    }
+    if let Some(v) = blk.u8_slice(column) {
+        return (if v[r] != 0 { "true" } else { "false" }).to_string();
+    }
+    if let Some(v) = blk.bytes16_slice(column) {
+        return uuid(&v[r]);
+    }
+    match blk.i128_at(column, r) {
+        Some(v) if t == aura::ffi::AURA_T_UINT64 => (v as u64).to_string(),
+        Some(v) if t == aura::ffi::AURA_T_DECIMAL => fixed(v, sl.logical.dec_scale),
+        Some(v) => fixed(v, sl.scale),
+        None => String::new(),
     }
 }
 
 fn head(path: &Path, n: usize) -> CliResult {
     let mut sc = aura::scan(path)?;
     let schema = sc.schema().clone();
-    let py = aura::py_types::PyTypes::from_file(sc.file(), &schema)?;
     let ncolumns = schema.num_columns();
-    let mut dicts: Vec<Vec<String>> = vec![Vec::new(); ncolumns];
-    for (i, d) in dicts.iter_mut().enumerate() {
-        if schema.column(i).is_some_and(|c| c.kind == Kind::Str) {
-            *d = sc.file().str_dict(i)?.iter().map(escape).collect();
-        }
-    }
-    let ordered = py.as_ref().map_or_else(
-        || (0..ncolumns).collect::<Vec<usize>>(),
-        |p| p.column_order(&schema),
-    );
+    let mut ordered: Vec<usize> = (0..ncolumns).collect();
+    ordered.sort_by_key(|&i| schema.raw().columns[i].position);
     let parent: Vec<usize> = ordered
         .iter()
         .copied()
@@ -581,10 +502,8 @@ fn head(path: &Path, n: usize) -> CliResult {
                 if printed >= n {
                     break;
                 }
-                let pvals: Vec<String> = parent
-                    .iter()
-                    .map(|&i| cell(&blk, &schema, py.as_ref(), &dicts, i, m))
-                    .collect();
+                let pvals: Vec<String> =
+                    parent.iter().map(|&i| cell(&blk, &schema, i, m)).collect();
                 if !grouped {
                     emit(pvals)?;
                     printed += 1;
@@ -600,11 +519,7 @@ fn head(path: &Path, n: usize) -> CliResult {
                         if printed < n && c_pos < blk.child_rows() {
                             let mut row = pvals.clone();
                             row.push((*gname).to_string());
-                            row.extend(
-                                child
-                                    .iter()
-                                    .map(|&i| cell(&blk, &schema, py.as_ref(), &dicts, i, c_pos)),
-                            );
+                            row.extend(child.iter().map(|&i| cell(&blk, &schema, i, c_pos)));
                             emit(row)?;
                             printed += 1;
                         }

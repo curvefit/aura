@@ -643,7 +643,9 @@ impl WriteOptions {
         Self::default()
     }
 
-    /// Use column `name` as the time column (see [`Schema::with_time_column`]).
+    /// Use column `name` as the time column (see [`Schema::with_time_column`]). Without it the core takes the
+    /// first timestamp column in the batch's column order, else an integer column named like a time
+    /// (`ts`, `time`, `timestamp`); `aura info` and [`File::time_range`](crate::File::time_range) report it.
     pub fn time_column(mut self, name: &str) -> Self {
         self.time_column = TimeColumn::Named(name.to_string());
         self

@@ -6,12 +6,17 @@
 /* ---- Text materialization for bindings (aura_file_text): dictionary ids as their strings, and the text forms
    (1.6) formatted back: integers as decimal text, templates, UUIDs; exception rows from the dictionary ---- */
 
+/* Decimal digits of |x| plus the sign: the digit count from the bit length (bits * 1233 >> 12 is floor(bits *
+   log10(2)), one too small or exact), then one compare with the power of 10 it may reach; no loop, no branch */
 static inline int dec_len_i64(int64_t x) {
+    static const uint64_t P10[20] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+                                     100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL, 1000000000000ULL,
+                                     10000000000000ULL, 100000000000000ULL, 1000000000000000ULL,
+                                     10000000000000000ULL, 100000000000000000ULL, 1000000000000000000ULL,
+                                     10000000000000000000ULL};
     uint64_t u = x < 0 ? 0ULL - (uint64_t)x : (uint64_t)x;
-    int n = 1;
-    while (u >= 10000) { u /= 10000; n += 4; }
-    n += (u >= 10) + (u >= 100) + (u >= 1000);
-    return n + (x < 0);
+    int t = ((64 - __builtin_clzll(u | 1)) * 1233) >> 12;
+    return t + ((u | 1) >= P10[t]) + (x < 0); /* (u | 1): 0 has one digit */
 }
 #define TEXT_CHUNK 65536
 #define TEXT_TAB_W 16      /* dictionary entries up to this long are copied with one fixed-size store */
@@ -294,27 +299,6 @@ int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *value
     return text_build(&J, nthreads);
 }
 
-int aura_file_text_value(const AuraFile *f, uint32_t column_idx, const uint8_t *s, int64_t len, int64_t *value,
-                         uint8_t *b16, int64_t *exc) {
-    if (!f || column_idx >= f->schema.num_columns || len < 0 || (len && !s) || !value || !b16 || !exc)
-        return AURA_ERR_ARGS;
-    const AuraColumn *sl = &f->schema.columns[column_idx];
-    if (!sl->text_form) return AURA_ERR_ARGS;
-    *exc = 0;
-    if (text_parse(sl, s, len, value, b16)) return 1;
-    int64_t cnt;
-    const int64_t *offs;
-    const uint8_t *bytes;
-    int rc = aura_file_str_dict(f, column_idx, &cnt, &offs, &bytes);
-    if (rc != AURA_OK) return rc;
-    for (int64_t k = 0; k < cnt; k++)
-        if (offs[k + 1] - offs[k] == len && (len == 0 || !memcmp(bytes + offs[k], s, (size_t)len))) {
-            *exc = k + 1;
-            return 1;
-        }
-    return 0;
-}
-
 typedef struct {
     const AuraFile  *file;
     int64_t          b0, b1;
@@ -324,67 +308,11 @@ typedef struct {
     AuraColOut      *out_cols;
     int64_t        **out_gc;
     const DepthSink *dsink;
-    const AuraColOut *flat_cols;  /* aura_file_read_flat: parent columns repeated on their child rows */
-    uint8_t         *flat_group;  /* aura_file_read_flat: group of every child row */
     int              verify_crc;
     int              use_nt;
     int64_t          next_idx;
     int              rc;
 } ReadJob;
-
-/* Repeat every value of src (n_parent items of esz bytes) on the cnt[m] = sum of the group counts of its
-   row, into dst. The counts were checked by decode_block to add up to the block's child rows. */
-/* Message values repeated on their level rows, and each level row's group. Messages hold a few levels each
-   (and groups are empty at random), so a branch on every count mispredicts: each message (or group run)
-   writes 8 items without one, the next overwrites the spill, and only longer ones loop. The last 8 rows of
-   the block are written exactly, since the rows after them belong to a block another thread may write. */
-static void flat_repeat(const void *src, void *dst, size_t esz, int64_t n_parent, int n_groups,
-                        const int64_t *const *gc, int64_t n_child) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *sp = (const uint8_t *)src;
-    int64_t pos = 0;
-    for (int64_t m = 0; m < n_parent; m++) {
-        int64_t c = 0;
-        for (int g = 0; g < n_groups; g++) c += gc[g][m];
-        switch (esz) {
-            case 8: {
-                uint64_t v; memcpy(&v, sp + 8 * m, 8);
-                uint64_t *o = (uint64_t *)(d + 8 * (size_t)pos);
-                if (pos + 8 <= n_child) {
-                    for (int k = 0; k < 8; k++) o[k] = v;
-                    for (int64_t k = 8; k < c; k++) o[k] = v;
-                } else {
-                    for (int64_t k = 0; k < c; k++) o[k] = v;
-                }
-                break;
-            }
-            case 4: {
-                uint32_t v; memcpy(&v, sp + 4 * m, 4);
-                uint32_t *o = (uint32_t *)(d + 4 * (size_t)pos);
-                if (pos + 8 <= n_child) {
-                    for (int k = 0; k < 8; k++) o[k] = v;
-                    for (int64_t k = 8; k < c; k++) o[k] = v;
-                } else {
-                    for (int64_t k = 0; k < c; k++) o[k] = v;
-                }
-                break;
-            }
-            case 1:
-                if (pos + 8 <= n_child) {
-                    uint64_t v = 0x0101010101010101ULL * sp[m];
-                    memcpy(d + pos, &v, 8);
-                    if (c > 8) memset(d + pos + 8, sp[m], (size_t)(c - 8));
-                } else {
-                    memset(d + pos, sp[m], (size_t)c);
-                }
-                break;
-            default:
-                for (int64_t k = 0; k < c; k++) memcpy(d + esz * (size_t)(pos + k), sp + esz * (size_t)m, esz);
-                break;
-        }
-        pos += c;
-    }
-}
 
 static size_t out_elem_size(const AuraColumn *sl) {
     switch (sl->phys_kind) {
@@ -392,45 +320,6 @@ static size_t out_elem_size(const AuraColumn *sl) {
         case AURA_KIND_STR:     return 4;
         case AURA_KIND_BYTES16: return 16;
         default:                return 8;
-    }
-}
-
-/* aura_file_read_flat, after block b was decoded: its parent columns repeated on its child rows */
-static void flat_expand(const ReadJob *J, const AuraBlockInfo *bi) {
-    const AuraSchema *s = &J->file->schema;
-    int64_t p0 = bi->parent_row0 - J->base_p0, c0 = bi->child_row0 - J->base_c0, np = bi->parent_rows;
-    const int64_t *gc[AURA_MAX_GROUPS];
-    for (int g = 0; g < s->num_groups; g++) gc[g] = J->out_gc[g] + p0;
-    const int64_t nc = bi->child_rows;
-    if (J->flat_group) { /* as flat_repeat: 8 bytes per group run without a branch on its length */
-        uint8_t *d = J->flat_group + c0;
-        int64_t pos = 0;
-        for (int64_t m = 0; m < np; m++)
-            for (int g = 0; g < s->num_groups; g++) {
-                int64_t c = gc[g][m];
-                if (pos + 8 <= nc) {
-                    uint64_t v = 0x0101010101010101ULL * (uint64_t)g;
-                    memcpy(d + pos, &v, 8);
-                    if (c > 8) memset(d + pos + 8, g, (size_t)(c - 8));
-                } else {
-                    memset(d + pos, g, (size_t)c);
-                }
-                pos += c;
-            }
-    }
-    if (!J->flat_cols) return;
-    for (uint32_t i = 0; i < s->num_columns; i++) {
-        const AuraColumn *sl = &s->columns[i];
-        const AuraColOut *o = &J->out_cols[i], *fo = &J->flat_cols[i];
-        if (sl->axis != 0 || !mask_has(&J->want_mask, i)) continue;
-        size_t esz = out_elem_size(sl);
-        if (fo->data && o->data)
-            flat_repeat((const uint8_t *)o->data + esz * (size_t)p0, (uint8_t *)fo->data + esz * (size_t)c0,
-                        esz, np, s->num_groups, gc, nc);
-        if (fo->nulls && o->nulls)
-            flat_repeat(o->nulls + p0, fo->nulls + c0, 1, np, s->num_groups, gc, nc);
-        if (fo->hi && o->hi)
-            flat_repeat(o->hi + p0, fo->hi + c0, 8, np, s->num_groups, gc, nc);
     }
 }
 
@@ -460,7 +349,6 @@ static void *read_worker(void *arg) {
                               bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
                               &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
                               J->dsink, J->use_nt);
-        if (rc == AURA_OK && (J->flat_cols || J->flat_group)) flat_expand(J, bi);
         if (rc != AURA_OK) {
             int z = 0;
             __atomic_compare_exchange_n(&J->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -478,7 +366,7 @@ static int run_read_job(ReadJob *J, int32_t nthreads) {
 
 /* Bitmap output writes whole bytes, so every block but the last of the range must hold a multiple of 8 rows
    on the axis of a column read as a bitmap (else two blocks would share a byte) */
-int aura_file_blocks_aligned(const AuraFile *f, int64_t b0, int64_t b1) {
+static int blocks_aligned(const AuraFile *f, int64_t b0, int64_t b1) {
     if (!f || b0 < 0 || b1 < b0 || b1 > f->nblocks) return 0;
     int mask = 3; /* bit 0 = parent 8-row aligned, bit 1 = child 8-row aligned */
     for (int64_t b = b0; b + 1 < b1 && mask; b++) {
@@ -493,7 +381,7 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
     if (!f || !want_mask || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
     if (out_cols) {
-        int aligned = aura_file_blocks_aligned(f, b0, b1);
+        int aligned = blocks_aligned(f, b0, b1);
         for (uint32_t i = 0; i < f->schema.num_columns; i++)
             if (mask_has(want_mask, i) && (out_cols[i].out_is_f64 & OUT_BITMAPS) &&
                 !((aligned >> f->schema.columns[i].axis) & 1))
@@ -525,62 +413,6 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
         .rc         = AURA_OK
     };
     return run_read_job(&J, nthreads);
-}
-
-int aura_file_read_flat(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
-                        AuraColOut *out_cols, const AuraColOut *flat_cols, uint8_t *out_group,
-                        int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
-    if (!f || !want_mask || !out_cols || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
-    if (f->schema.num_groups == 0 || !out_group_counts) return AURA_ERR_ARGS;
-    for (int g = 0; g < f->schema.num_groups; g++)
-        if (!out_group_counts[g]) return AURA_ERR_ARGS;
-    for (uint32_t i = 0; i < f->schema.num_columns; i++) /* bitmaps only through aura_file_read_blocks */
-        if (mask_has(want_mask, i) && (out_cols[i].out_is_f64 & OUT_BITMAPS)) return AURA_ERR_ARGS;
-    if (flat_cols)
-        for (uint32_t i = 0; i < f->schema.num_columns; i++) {
-            const AuraColOut *o = &out_cols[i], *fo = &flat_cols[i];
-            if (!fo->data && !fo->nulls && !fo->hi) continue;
-            /* a flat copy repeats what the parent buffers hold: same columns, same element type */
-            if (f->schema.columns[i].axis != 0 || !mask_has(want_mask, i) || (fo->data && !o->data) ||
-                (fo->nulls && !o->nulls) || (fo->hi && !o->hi) || fo->out_is_f64 != o->out_is_f64)
-                return AURA_ERR_ARGS;
-        }
-    if (b0 == b1) return AURA_OK;
-
-    AuraMask exec_mask;
-    aura_file_deps_mask(f, want_mask, &exec_mask);
-    int64_t tot_p = 0, tot_c = 0;
-    for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
-    int n_out_cols = mask_count(want_mask);
-    int use_nt = ((tot_p + tot_c) * 8LL * (n_out_cols ? n_out_cols : 1)) >= NT_THRESH;
-    ReadJob J = {
-        .file       = f,
-        .b0         = b0,
-        .b1         = b1,
-        .base_p0    = f->blocks[b0].parent_row0,
-        .base_c0    = f->blocks[b0].child_row0,
-        .exec_mask  = exec_mask,
-        .want_mask  = *want_mask,
-        .out_cols   = out_cols,
-        .out_gc     = out_group_counts,
-        .dsink      = NULL,
-        .flat_cols  = flat_cols,
-        .flat_group = out_group,
-        .verify_crc = verify_crc,
-        .use_nt     = use_nt,
-        .next_idx   = b0,
-        .rc         = AURA_OK
-    };
-    return run_read_job(&J, nthreads);
-}
-
-int aura_file_read_depth(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
-                         int as_float, int64_t *out_ts,
-                         void *out_bid_px, void *out_bid_qty,
-                         void *out_ask_px, void *out_ask_qty,
-                         int32_t nthreads, int verify_crc) {
-    return aura_file_read_depth_ex(f, b0, b1, depth, as_float, out_ts, NULL, out_bid_px, out_bid_qty,
-                                   out_ask_px, out_ask_qty, nthreads, verify_crc);
 }
 
 int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
@@ -926,58 +758,7 @@ int aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_pr
     return AURA_OK;
 }
 
-int aura_file_read_wide(const AuraFile *f, int64_t b0, int64_t b1, const AuraMask *want_mask,
-                        const int32_t *cols, const uint8_t *out_is_f64, void **const *out,
-                        uint8_t **const *out_absent, int32_t nthreads, int verify_crc) {
-    if (!f || !want_mask || !cols || !out || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
-    if (cols[0] < 0 || cols[1] < 0 || cols[0] + cols[1] < 1) return AURA_ERR_ARGS;
-    const AuraSchema *s = &f->schema;
-    if (s->num_groups != 2) return AURA_ERR_SCHEMA;
-    DepthSink *ds = (DepthSink *)calloc(1, sizeof(DepthSink));
-    if (!ds) return AURA_ERR_NOMEM;
-    ds->wide_cols[0] = cols[0];
-    ds->wide_cols[1] = cols[1];
-    int any = 0, rc = AURA_OK;
-    for (uint32_t i = 0; i < s->num_columns; i++) {
-        if (!mask_has(want_mask, i)) continue;
-        const AuraColumn *sl = &s->columns[i];
-        int f64 = out_is_f64 && out_is_f64[i];
-        /* plain numbers only: no nulls, no exceptions; raw IEEE bits (scale 255) only as doubles */
-        if (sl->axis != 1 || !out[i] || (sl->phys_kind != AURA_KIND_INT64 && sl->phys_kind != AURA_KIND_FLOAT64) ||
-            (sl->column_flags & (AURA_COL_NULLABLE | AURA_COL_EXCEPTIONS)) || (sl->scale == 255 && !f64)) {
-            rc = AURA_ERR_ARGS;
-            break;
-        }
-        ds->wide_out[i] = out[i];
-        ds->wide_absent[i] = out_absent ? out_absent[i] : NULL;
-        ds->wide_f64[i] = (uint8_t)f64;
-        any = 1;
-    }
-    if (rc == AURA_OK && any && b0 < b1) {
-        AuraMask exec_mask;
-        aura_file_deps_mask(f, want_mask, &exec_mask);
-        ReadJob J = {
-            .file       = f,
-            .b0         = b0,
-            .b1         = b1,
-            .base_p0    = f->blocks[b0].parent_row0,
-            .base_c0    = f->blocks[b0].child_row0,
-            .exec_mask  = exec_mask,
-            .want_mask  = *want_mask,
-            .out_cols   = NULL,
-            .out_gc     = NULL,
-            .dsink      = ds,
-            .verify_crc = verify_crc,
-            .use_nt     = 0,
-            .next_idx   = b0,
-            .rc         = AURA_OK
-        };
-        rc = run_read_job(&J, nthreads);
-    }
-    free(ds);
-    return rc;
-}
-AuraBlockBuf *aura_block_buf_create(const AuraSchema *s, const AuraMask *float_mask) {
+static AuraBlockBuf *block_buf_create(const AuraSchema *s, const AuraMask *float_mask) {
     if (!s) return NULL;
     AuraBlockBuf *b = (AuraBlockBuf *)calloc(1, sizeof(AuraBlockBuf));
     if (!b) return NULL;
@@ -1062,42 +843,7 @@ int aura_file_column_bytes(const AuraFile *f, int64_t *out) {
     return AURA_OK;
 }
 
-int aura_file_scan_block(const AuraFile *f, int64_t block_idx, const AuraMask *want_mask,
-                         AuraBlockBuf *buf, int verify_crc) {
-    if (!f || !buf || !want_mask || block_idx < 0 || block_idx >= f->nblocks) return AURA_ERR_ARGS;
-    const AuraBlockInfo *bi = &f->blocks[block_idx];
-    int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
-    if (rc != AURA_OK) return rc;
-
-    const uint8_t *bptr = f->data + bi->offset;
-    if (verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
-        return AURA_ERR_CRC;
-
-    AuraColOut outs[AURA_MAX_COLUMNS] = {0};
-    for (uint32_t i = 0; i < f->schema.num_columns; i++) {
-        outs[i].data       = buf->cols[i];
-        outs[i].nulls      = buf->nulls[i];
-        outs[i].out_is_f64 = buf->col_is_f64[i];
-        outs[i].hi         = buf->hi[i];
-    }
-
-    AuraMask exec_mask;
-    aura_file_deps_mask(f, want_mask, &exec_mask);
-    WorkerScratch *ws = tls_ws_take();
-    if (!ws) return AURA_ERR_NOMEM;
-    rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
-                      bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
-                      &exec_mask, want_mask,
-                      outs, buf->group_counts, NULL, 0);
-    tls_ws_give(ws);
-    if (rc == AURA_OK) {
-        buf->parent_rows = bi->parent_rows;
-        buf->child_rows  = bi->child_rows;
-    }
-    return rc;
-}
-
-void aura_block_buf_destroy(AuraBlockBuf *b) {
+static void block_buf_destroy(AuraBlockBuf *b) {
     if (!b) return;
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(b->group_counts[g]);
     for (int i = 0; i < AURA_MAX_COLUMNS; i++) { free(b->cols[i]); free(b->nulls[i]); free(b->hi[i]); }
@@ -1187,7 +933,7 @@ static void *scanner_worker_main(void *arg) {
     return NULL;
 }
 
-int aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t b1,
+static int scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t b1,
                       const AuraMask *want_mask, const AuraMask *float_mask,
                       int32_t nthreads, int verify_crc) {
     if (!out || !f || !want_mask || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
@@ -1213,7 +959,7 @@ int aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t 
     if (nblocks <= 1 || nthreads == 1) {
         sc->ring_cap = 1;
         sc->nworkers = 0;
-        sc->ring[0] = aura_block_buf_create(&f->schema, float_mask);
+        sc->ring[0] = block_buf_create(&f->schema, float_mask);
         if (!sc->ring[0]) { free(sc); return AURA_ERR_NOMEM; }
         *out = sc;
         return AURA_OK;
@@ -1231,9 +977,9 @@ int aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t 
     pthread_cond_init(&sc->cv_ready, NULL);
 
     for (int i = 0; i < rcap; i++) {
-        sc->ring[i] = aura_block_buf_create(&f->schema, float_mask);
+        sc->ring[i] = block_buf_create(&f->schema, float_mask);
         if (!sc->ring[i]) {
-            for (int j = 0; j < i; j++) aura_block_buf_destroy(sc->ring[j]);
+            for (int j = 0; j < i; j++) block_buf_destroy(sc->ring[j]);
             pthread_mutex_destroy(&sc->mu);
             pthread_cond_destroy(&sc->cv_work);
             pthread_cond_destroy(&sc->cv_ready);
@@ -1248,7 +994,7 @@ int aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t 
             started++;
     }
     if (started == 0) {
-        for (int j = 1; j < rcap; j++) { aura_block_buf_destroy(sc->ring[j]); sc->ring[j] = NULL; }
+        for (int j = 1; j < rcap; j++) { block_buf_destroy(sc->ring[j]); sc->ring[j] = NULL; }
         sc->ring_cap = 1;
         pthread_mutex_destroy(&sc->mu);
         pthread_cond_destroy(&sc->cv_work);
@@ -1260,7 +1006,7 @@ int aura_scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_t 
     return AURA_OK;
 }
 
-int aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx) {
+static int scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *out_block_idx) {
     if (!sc || !out_buf) return AURA_ERR_ARGS;
     *out_buf = NULL;
     if (sc->err) return sc->err;
@@ -1310,7 +1056,7 @@ int aura_scanner_next(AuraScanner *sc, const AuraBlockBuf **out_buf, int64_t *ou
     return 1;
 }
 
-void aura_scanner_close(AuraScanner *sc) {
+static void scanner_close(AuraScanner *sc) {
     if (!sc) return;
     if (sc->nworkers > 0) {
         pthread_mutex_lock(&sc->mu);
@@ -1324,6 +1070,6 @@ void aura_scanner_close(AuraScanner *sc) {
         pthread_cond_destroy(&sc->cv_ready);
     }
     for (int i = 0; i < sc->ring_cap; i++)
-        aura_block_buf_destroy(sc->ring[i]);
+        block_buf_destroy(sc->ring[i]);
     free(sc);
 }
