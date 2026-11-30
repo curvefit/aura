@@ -89,6 +89,10 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Fixes
 
+- `aura_read` with `AURA_OUT_BOOL_BYTES` but without `AURA_OUT_NULL_BYTES` described a nullable boolean column's
+  values as one byte per row while the buffer held a bitmap, so a C caller read past it. Found by the
+  hostile-file fuzzer that now lives in the repo (`tests/fuzz/`, run nightly in the slow CI set); the values are
+  bytes whenever bytes are asked for.
 Reported by @lainlarp in #13 to #28.
 
 - Range reads (`start=` / `end=`) and `time_range` compare times in the time column's own order. Raw
