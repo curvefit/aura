@@ -103,7 +103,7 @@ fn typed_file() -> Vec<u8> {
 }
 
 #[test]
-fn read_follows_the_logical_types_and_raw_columns_opts_out() {
+fn read_follows_the_logical_types() {
     let file = File::from_bytes(typed_file()).unwrap();
     let got = file.query().finish().unwrap();
     let names: Vec<&str> = got.columns().iter().map(|c| c.name()).collect();
@@ -135,12 +135,6 @@ fn read_follows_the_logical_types_and_raw_columns_opts_out() {
         got.column("payload").unwrap().bytes_at(0),
         Some(&b"hello"[..])
     );
-
-    // opt-out: stored column order and stored values
-    let raw = file.query().raw_columns(true).finish().unwrap();
-    let raw_names: Vec<&str> = raw.columns().iter().map(|c| c.name()).collect();
-    assert_eq!(raw_names[0], "f32_bits");
-    assert_eq!(raw.column("f16_bits").unwrap().as_i64().unwrap()[0], 0x3e00);
 }
 
 #[test]
@@ -189,4 +183,59 @@ fn a_logical_type_that_does_not_fit_the_column_is_refused() {
         };
         assert_eq!(err.kind(), ErrorKind::Corrupt, "type {bad_type}: {err}");
     }
+}
+
+#[test]
+fn a_decimal_float32_column_reads_back_as_its_floats() {
+    // a float32 column stored at 2 decimals: reading gives the float32 values (ticks / 100 rounded to float32),
+    // widened exactly, not the doubles ticks / 100
+    let vals: [f32; 4] = [0.1, 1.17, -2.03, 33.33];
+    let ticks: Vec<i64> = vals
+        .iter()
+        .map(|v| (f64::from(*v) * 100.0).round() as i64)
+        .collect();
+    let bytes = unsafe {
+        let mut s = std::mem::zeroed::<ffi::AuraSchema>();
+        ffi::aura_schema_init(&mut s);
+        let n = std::ffi::CString::new("x").unwrap();
+        let no = ffi::AURA_NO_COLUMN;
+        assert!(
+            ffi::aura_schema_add_column(
+                &mut s,
+                n.as_ptr(),
+                ffi::AURA_KIND_FLOAT64,
+                0,
+                2,
+                0,
+                0,
+                no,
+                no,
+                0,
+                no
+            ) >= 0
+        );
+        s.columns[0].logical.type_ = ffi::AURA_T_FLOAT32;
+        s.ts_column = ffi::AURA_TS_NONE;
+        let mut w = std::ptr::null_mut();
+        assert_eq!(ffi::aura_writer_open_buf(&mut w, &s), 0);
+        let cols = [ffi::AuraColIn {
+            data: ticks.as_ptr() as *const _,
+            nulls: std::ptr::null(),
+            input_is_f64: 0,
+            hi: std::ptr::null(),
+        }];
+        assert_eq!(
+            ffi::aura_writer_write_batch(w, 4, 0, std::ptr::null(), cols.as_ptr()),
+            0
+        );
+        assert_eq!(ffi::aura_writer_finish(w), 0);
+        let mut len = 0i64;
+        let p = ffi::aura_writer_buf_data(w, &mut len);
+        let out = std::slice::from_raw_parts(p, len as usize).to_vec();
+        ffi::aura_writer_close(w);
+        out
+    };
+    let got = File::from_bytes(bytes).unwrap().query().finish().unwrap();
+    let want: Vec<f64> = vals.iter().map(|&v| f64::from(v)).collect();
+    assert_eq!(got.column("x").unwrap().as_f64().unwrap(), &want[..]);
 }

@@ -24,7 +24,9 @@ def test_book_message_decimals_beyond_64_bits_round_trip():
     raw = aura.write_book(None, t, message_columns=["notional"])
     assert [c["level"] for c in aura.info(raw)["stored_columns"] if c["name"] == "notional"] == ["message"]
     assert_tables_identical(aura.read(raw, as_arrow=True), t)
-    assert aura.read(raw)["notional"].tolist() == [big, big, D("1.00")]
+    # NumPy: the nearest doubles; as_float=False: the exact unscaled integers (Python ints beyond int64)
+    assert aura.read(raw)["notional"].tolist() == [float(big), float(big), 1.0]
+    assert aura.read(raw, as_float=False)["notional"].tolist() == [int(big * 100), int(big * 100), 100]
 
 
 def test_book_messages_split_on_the_high_word_of_a_decimal():

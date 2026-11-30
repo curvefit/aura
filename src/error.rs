@@ -50,6 +50,8 @@ impl ErrorKind {
             ffi::AURA_ERR_SCHEMA => ErrorKind::Schema,
             ffi::AURA_ERR_OVERFLOW => ErrorKind::OutOfRange,
             ffi::AURA_ERR_ISA => ErrorKind::InstructionSet,
+            ffi::AURA_ERR_NOT_FOUND => ErrorKind::InvalidArgument,
+            ffi::AURA_ERR_TYPE => ErrorKind::Schema,
             _ => ErrorKind::Other,
         }
     }
@@ -137,6 +139,11 @@ impl Error {
     }
 
     /// Prefix the message with `context` ("context: message").
+    pub(crate) fn with_path(mut self, path: &Path) -> Self {
+        self.path = Some(path.to_path_buf());
+        self
+    }
+
     pub(crate) fn context(mut self, context: impl fmt::Display) -> Self {
         self.message = format!("{context}: {}", self.message);
         self
@@ -189,6 +196,28 @@ impl std::error::Error for Error {
 
 /// `Result` with this crate's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The error of a failed call with the core's own text of it (`aura_last_error`), else the code's text.
+pub(crate) fn last(rc: c_int) -> Error {
+    let mut e = Error::from_code(rc);
+    let p = unsafe { ffi::aura_last_error() };
+    if !p.is_null() {
+        let text = unsafe { CStr::from_ptr(p) }.to_string_lossy();
+        if !text.is_empty() {
+            e.message = text.into_owned();
+        }
+    }
+    e
+}
+
+/// `Ok` for `AURA_OK`, else [`last`].
+pub(crate) fn check_last(rc: c_int) -> Result<()> {
+    if rc == ffi::AURA_OK {
+        Ok(())
+    } else {
+        Err(last(rc))
+    }
+}
 
 pub(crate) fn check(rc: c_int) -> Result<()> {
     if rc == ffi::AURA_OK {

@@ -4,44 +4,6 @@
    docs/SPEC.md: 4.2-4.6, 7.7.
    Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
 
-/* One block of level column values x (block order: per message, the bids then the asks) as one column per
-   level: level k of group g of message m goes to column (g ? cols[0] : 0) + k at row row0 + m, and the
-   columns of levels a message lacks get `empty` (and absent 1). Done 64 messages at a time, so the
-   reads of x stay in L1 and every column is written in runs. */
-static int wide_scatter(const uint64_t *x, int64_t n_parent, int64_t n_child, int64_t *const *gc,
-                        const int32_t cols[2], void *const *out, uint8_t *const *absent, int64_t row0,
-                        uint64_t empty) {
-    enum { CH = 64 };
-    int64_t pos = 0;
-    for (int64_t m0 = 0; m0 < n_parent; m0 += CH) {
-        int64_t nm = n_parent - m0 < CH ? n_parent - m0 : CH;
-        int64_t start[2][CH], cnt[2][CH];
-        for (int64_t j = 0; j < nm; j++) {
-            for (int g = 0; g < 2; g++) {
-                int64_t c = gc[g][m0 + j];
-                if (c < 0 || c > cols[g] || c > n_child - pos) return AURA_ERR_CORRUPT;
-                start[g][j] = pos;
-                cnt[g][j] = c;
-                pos += c;
-            }
-        }
-        for (int g = 0; g < 2; g++) {
-            for (int32_t k = 0; k < cols[g]; k++) {
-                int32_t col = (g ? cols[0] : 0) + k;
-                if (!out[col]) continue;
-                uint64_t *dst = (uint64_t *)out[col] + row0 + m0;
-                uint8_t *ab = (absent && absent[col]) ? absent[col] + row0 + m0 : NULL;
-                for (int64_t j = 0; j < nm; j++) {
-                    int have = k < cnt[g][j];
-                    dst[j] = have ? x[start[g][j] + k] : empty;
-                    if (ab) ab[j] = (uint8_t)!have;
-                }
-            }
-        }
-    }
-    return pos == n_child ? AURA_OK : AURA_ERR_CORRUPT;
-}
-
 #ifndef AURA_VARIANT /* used outside the decode path only */
 static void ws_free(WorkerScratch *ws) {
     if (!ws) return;
@@ -221,7 +183,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         AuraColOut *out_cols, int64_t **out_group_counts,
                         const DepthSink *dsink, int use_nt) {
     BufR r = {buf, buf + len, 0};
-    /* a depth view needs the book after every message; a wide read (aura_file_read_wide) only the level values */
+    /* a depth view needs the book after every message */
     const int depth_view = dsink != NULL && dsink->depth_k > 0;
     uint64_t stored_p = br_uv(&r);
     if (r.err || (int64_t)stored_p != exp_parent) return AURA_ERR_CORRUPT;
@@ -355,8 +317,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             if (prc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
             if (prc < 0) goto fail;
             /* the prices themselves: when the LADDER column is wanted or another column (not a STATE column) reads it */
-            px_needed = (out_cols && mask_has(want_mask, (uint32_t)ladder_column) && out_cols[ladder_column].data) ||
-                        (dsink && dsink->wide_out[ladder_column]);
+            px_needed = out_cols && mask_has(want_mask, (uint32_t)ladder_column) && out_cols[ladder_column].data;
             for (uint32_t j = (uint32_t)ladder_column + 1; j < s->num_columns && !px_needed; j++) {
                 const AuraColumn *sj = &s->columns[j];
                 if (!mask_has(exec_mask, j) || sj->pred_op == AURA_OP_STATE) continue;
@@ -988,25 +949,6 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     apply_exceptions(ws, i, col_i64[i], sl->scale, (double *)out_cols[i].data + off);
                 }
             }
-        }
-    }
-
-    /* Wide view: level columns as one column per level, converted in place first */
-    if (dsink && dsink->wide_cols[0] + dsink->wide_cols[1] > 0) {
-        for (uint32_t i = 0; i < s->num_columns; i++) {
-            if (!dsink->wide_out[i] || s->columns[i].axis != 1 || !col_i64[i]) continue;
-            const AuraColumn *sl = &s->columns[i];
-            const uint64_t *x = (const uint64_t *)col_i64[i];
-            uint64_t empty = 0;
-            if (dsink->wide_f64[i]) {
-                emit_numeric_col(col_i64[i], NULL, n_child, sl->scale, 1, res_buf, NULL, 0, 0);
-                x = (const uint64_t *)res_buf;
-                double nan = NAN;
-                memcpy(&empty, &nan, 8);
-            }
-            rc = wide_scatter(x, n_parent, n_child, gc_local, dsink->wide_cols, dsink->wide_out[i],
-                              dsink->wide_absent[i], p_row0, empty);
-            if (rc != AURA_OK) goto fail;
         }
     }
 

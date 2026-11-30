@@ -1,11 +1,12 @@
 //! `range()` and `time_range()` on time columns whose stored `i64`s do not sort like their values: raw
-//! `f64` bits, `float32` / `float16` bit lanes and `uint64` (issue #14).
+//! `f64` bits, `float32` / `float16` bit lanes and `uint64` (issue #14). Bounds and ranges are values of the
+//! column (the core converts them, docs/SPEC.md 11.6).
 
 use std::ffi::CString;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
 use std::ptr;
 
-use aura::{ffi, File};
+use aura::{ffi, File, TimeBound, TimeValue};
 
 const NO: u16 = ffi::AURA_NO_COLUMN;
 
@@ -62,10 +63,19 @@ fn file(kind: u8, scale: u8, flags: u8, t: &[i64], f64_input: bool, py_type: Opt
 
 /// Row numbers read for `range`, through the full read (time column decoded as values), a read of `v`
 /// only (time column decoded just for the filter) and the block selection the core makes.
-fn rows(f: &File, lo: Bound<i64>, hi: Bound<i64>) -> Vec<i64> {
-    let all = f.query().range((lo, hi)).finish().unwrap();
+fn rows<T: Into<TimeBound> + Clone>(f: &File, lo: Bound<T>, hi: Bound<T>) -> Vec<i64> {
+    let all = f
+        .query()
+        .range_of((lo.clone(), hi.clone()))
+        .finish()
+        .unwrap();
     let got = all.column("v").unwrap().as_i64().unwrap().to_vec();
-    let only_v = f.query().columns(&["v"]).range((lo, hi)).finish().unwrap();
+    let only_v = f
+        .query()
+        .columns(&["v"])
+        .range_of((lo, hi))
+        .finish()
+        .unwrap();
     assert_eq!(only_v.column("v").unwrap().as_i64().unwrap(), &got[..]);
     got
 }
@@ -102,10 +112,12 @@ fn raw_double_times_compare_as_doubles() {
         .collect();
     let bits: Vec<i64> = vals.iter().map(|x| x.to_bits() as i64).collect();
     let f = file(ffi::AURA_KIND_FLOAT64, 255, 0, &bits, false, None);
-    let (lo, hi) = f.time_range().unwrap();
     assert_eq!(
-        (f64::from_bits(lo as u64), f64::from_bits(hi as u64)),
-        (-20.123456789, -20.123456789 + 1.37 * 19.0)
+        f.time_range(),
+        Some((
+            TimeValue::Float(-20.123456789),
+            TimeValue::Float(-20.123456789 + 1.37 * 19.0)
+        ))
     );
     let pts = [
         -21.0,
@@ -121,11 +133,7 @@ fn raw_double_times_compare_as_doubles() {
     let bounds = |x: f64| [Included(x), Excluded(x)];
     for lo in pts.iter().flat_map(|&x| bounds(x)).chain([Unbounded]) {
         for hi in pts.iter().flat_map(|&x| bounds(x)).chain([Unbounded]) {
-            let got = rows(
-                &f,
-                map(lo, |x: f64| x.to_bits() as i64),
-                map(hi, |x: f64| x.to_bits() as i64),
-            );
+            let got = rows(&f, lo, hi);
             let mut want = expect(&vals, lo, hi);
             if lo == Unbounded && hi == Unbounded {
                 want = (0..vals.len() as i64).collect(); // no range: every row, NaN included
@@ -140,8 +148,10 @@ fn uint64_times_compare_unsigned() {
     let vals: Vec<u64> = (0..16).map(|i| (1u64 << 63) - 700 + 100 * i).collect();
     let stored: Vec<i64> = vals.iter().map(|&x| x as i64).collect();
     let f = file(ffi::AURA_KIND_INT64, 0, 0, &stored, false, Some("uint64"));
-    let (lo, hi) = f.time_range().unwrap();
-    assert_eq!((lo as u64, hi as u64), (vals[0], vals[15]));
+    assert_eq!(
+        f.time_range(),
+        Some((TimeValue::UInt(vals[0]), TimeValue::UInt(vals[15])))
+    );
     let pts = [
         0,
         vals[0],
@@ -155,7 +165,7 @@ fn uint64_times_compare_unsigned() {
     let bounds = |x: u64| [Included(x), Excluded(x)];
     for lo in pts.iter().flat_map(|&x| bounds(x)).chain([Unbounded]) {
         for hi in pts.iter().flat_map(|&x| bounds(x)).chain([Unbounded]) {
-            let got = rows(&f, map(lo, |x: u64| x as i64), map(hi, |x: u64| x as i64));
+            let got = rows(&f, lo, hi);
             assert_eq!(got, expect(&vals, lo, hi), "{lo:?} {hi:?}");
         }
     }
@@ -176,25 +186,25 @@ fn float32_and_float16_times_compare_as_floats() {
         false,
         Some("float"),
     );
-    let (lo, hi) = f.time_range().unwrap();
     assert_eq!(
-        (f32::from_bits(lo as u32), f32::from_bits(hi as u32)),
-        (f32s[0], f32s[15])
+        f.time_range(),
+        Some((
+            TimeValue::Float(f64::from(f32s[0])),
+            TimeValue::Float(f64::from(f32s[15]))
+        ))
     );
     let pts = [-7.0f32, -6.3, -3.0, -0.0, 0.0, 0.9, 5.0, 8.1];
     let bounds = |x: f32| [Included(x), Excluded(x)];
     for lo in pts.iter().flat_map(|&x| bounds(x)).chain([Unbounded]) {
         for hi in pts.iter().flat_map(|&x| bounds(x)).chain([Unbounded]) {
-            let got = rows(
-                &f,
-                map(lo, |x: f32| i64::from(x.to_bits())),
-                map(hi, |x: f32| i64::from(x.to_bits())),
-            );
+            /* an excluded float32 bound is the next double after it, which no float32 lies between */
+            let got = rows(&f, map(lo, f64::from), map(hi, f64::from));
             assert_eq!(got, expect(&f32s, lo, hi), "{lo:?} {hi:?}");
         }
     }
-    let e = f.query().range(-1..).finish().unwrap_err();
-    assert!(e.to_string().contains("float32 bit pattern"), "{e}");
+    /* an integer bound is a value of the column too */
+    let got = rows(&f, Included(-1i64), Unbounded);
+    assert_eq!(got, expect(&f32s, Included(-1.0), Unbounded));
 
     // float16: -6.5, -5.5, ..., 8.5 as bit patterns (exact in f16)
     let f16 = aura_f16_bits;
@@ -208,8 +218,10 @@ fn float32_and_float16_times_compare_as_floats() {
         false,
         Some("halffloat"),
     );
-    let (lo, hi) = f.time_range().unwrap();
-    assert_eq!((lo, hi), (stored[0], stored[15]));
+    assert_eq!(
+        f.time_range(),
+        Some((TimeValue::Float(-6.5), TimeValue::Float(8.5)))
+    );
     for (lo, hi) in [
         (-6.0, -2.0),
         (-3.0, 3.0),
@@ -217,11 +229,7 @@ fn float32_and_float16_times_compare_as_floats() {
         (-0.0, 8.5),
         (2.0, 100.0),
     ] {
-        let got = rows(
-            &f,
-            Included(i64::from(f16(lo))),
-            Included(i64::from(f16(hi))),
-        );
+        let got = rows(&f, Included(lo), Included(hi));
         assert_eq!(got, expect(&vals, Included(lo), Included(hi)), "{lo} {hi}");
     }
 }
@@ -242,7 +250,10 @@ fn aura_f16_bits(x: f64) -> u16 {
 fn plain_integer_times_keep_their_ranges() {
     let vals: Vec<i64> = (0..16).map(|i| -40 + 7 * i).collect();
     let f = file(ffi::AURA_KIND_INT64, 0, 0, &vals, false, None);
-    assert_eq!(f.time_range(), Some((-40, 65)));
+    assert_eq!(
+        f.time_range(),
+        Some((TimeValue::Int(-40), TimeValue::Int(65)))
+    );
     for (lo, hi) in [
         (Included(-40), Excluded(0)),
         (Excluded(-40), Included(i64::MAX)),
@@ -287,7 +298,10 @@ fn null_times_are_in_no_range_and_in_no_block_range() {
     .unwrap();
     let f = File::from_bytes(aura::write_to_vec(&b).unwrap()).unwrap();
     assert!(f.schema().is_order_book());
-    assert_eq!(f.time_range(), Some((10, 30)));
+    assert_eq!(
+        f.time_range(),
+        Some((TimeValue::Int(10), TimeValue::Int(30)))
+    );
     for range in [0..=30, 10..=10, i64::MIN..=i64::MAX] {
         let d = f.query().range(range.clone()).depth(1).unwrap();
         let want: Vec<i64> = [10, 30].into_iter().filter(|t| range.contains(t)).collect();
@@ -313,7 +327,7 @@ fn null_times_are_in_no_range_and_in_no_block_range() {
     let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
     let bi = f.block_info(0).unwrap();
     assert_eq!((bi.min_ts, bi.max_ts), (i64::MAX, i64::MIN));
-    assert_eq!(f.time_range(), Some((4, 6)));
+    assert_eq!(f.time_range(), Some((TimeValue::Int(4), TimeValue::Int(6))));
     let got = f.query().range(i64::MIN..).finish().unwrap();
     assert_eq!(got.column("v").unwrap().as_i64().unwrap(), &[4, 6]);
 }

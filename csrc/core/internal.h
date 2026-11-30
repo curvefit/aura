@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -220,6 +221,33 @@ typedef struct {
 
 /* Both text builders work in chunks of TEXT_CHUNK rows on the decoder pool: the bytes of every chunk
    (validating dictionary ids), then where each chunk starts, then the offsets and bytes of every chunk */
+/* The decoder's block buffer and prefetching ring scanner under aura_scan_* (reader.c) */
+typedef struct AuraScanner AuraScanner;
+/* Reusable L2-resident block buffer for zero-allocation aura_scan_block() */
+typedef struct AuraBlockBuf {
+    int64_t  parent_rows;
+    int64_t  child_rows;
+    int64_t  cap_parent;
+    int64_t  cap_child;
+    int64_t *group_counts[AURA_MAX_GROUPS];
+    void    *cols[AURA_MAX_COLUMNS];
+    uint8_t *nulls[AURA_MAX_COLUMNS];
+    uint8_t  col_is_f64[AURA_MAX_COLUMNS];
+    int64_t *hi[AURA_MAX_COLUMNS];  /* high words of INT64 columns with AURA_COL_EXCEPTIONS read as int64, the
+                                       exception words of text-form columns, else NULL */
+} AuraBlockBuf;
+
+
+/* How the stored int64 values of a time column compare (container.c). Float orders treat +0.0 and -0.0 as equal. */
+enum {
+    AURA_ORDER_AUTO   = 0, /* from the column (docs/SPEC.md 1.3) */
+    AURA_ORDER_INT64  = 1, /* signed integers (ticks) */
+    AURA_ORDER_UINT64 = 2, /* unsigned 64-bit integers stored as their bits */
+    AURA_ORDER_F64    = 3, /* IEEE-754 double bit patterns */
+    AURA_ORDER_F32    = 4, /* float32 bit patterns, 0 .. 2^32 - 1 */
+    AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
+};
+
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
 
 /* ---- Reference shift (docs/SPEC.md 5.1) ------------------------------------------------------------------
@@ -293,11 +321,6 @@ typedef struct {
     void    *bid_qty;
     void    *ask_px;
     void    *ask_qty;
-    /* aura_file_read_wide: level column i goes to wide_out[i][column][message] (NULL: not wanted) */
-    int32_t   wide_cols[2];
-    void    **wide_out[AURA_MAX_COLUMNS];
-    uint8_t **wide_absent[AURA_MAX_COLUMNS];
-    uint8_t   wide_f64[AURA_MAX_COLUMNS];
     ReplayOutT *replay;          /* aura_file_read_replay, else NULL */
 } DepthSink;
 
@@ -388,15 +411,15 @@ struct AuraFile {
     int64_t        len;
     int            is_mmap;
     AuraSchema     schema;
-    AuraMask       deps_mask[AURA_MAX_COLUMNS];
+    AuraMask      *deps_mask;  /* num_columns entries each (the file's own column count, not the build's limit) */
     AuraBlockInfo *blocks;
     int64_t        nblocks;
     int64_t        tot_parent;
     int64_t        tot_child;
     MetaKV         meta[AURA_MAX_META];
     uint32_t       nmeta;
-    int64_t        str_count[AURA_MAX_COLUMNS];
-    RDict          dicts[AURA_MAX_COLUMNS];
+    int64_t       *str_count;
+    RDict         *dicts;
     pthread_mutex_t dict_mu;
 };
 

@@ -305,7 +305,7 @@ static int validate_schema(const AuraSchema *s) {
     return AURA_OK;
 }
 
-static void compute_deps_masks(const AuraSchema *s, AuraMask deps[AURA_MAX_COLUMNS]) {
+static void compute_deps_masks(const AuraSchema *s, AuraMask *deps) {
     int ladder_column = -1, primary_state_column = -1, snap_column = -1;
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];

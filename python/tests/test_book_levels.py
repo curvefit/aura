@@ -227,8 +227,7 @@ def test_snapshot_books_take_mode_3_and_update_books_mode_2() -> None:
 
 
 def test_wide_snapshot_reads() -> None:
-    """A wide snapshot table stored as a book: each level column alone, the whole table and depth views. A
-    price-only read goes through aura_file_read_wide, which must not take its level sink for a depth view."""
+    """A wide snapshot table stored as a book: each level column alone, the whole table and depth views."""
     from test_book import wide_snapshots
     for missing, ints in [(None, False), ("nan", False), ("null", True)]:
         t = wide_snapshots(n=2500, depth=6, seed=4, missing=missing, ints=ints)

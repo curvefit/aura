@@ -580,8 +580,7 @@ def test_arrow_packed_boolean_and_validity_bitmaps_aligned_and_unaligned(block_s
 def test_bitmap_output_needs_blocks_of_whole_bytes() -> None:
     """The core writes bitmaps in whole bytes: a block of 17 rows followed by another would share a byte, so
     bitmap output on such a range is refused (AURA_ERR_ARGS) instead of writing past the caller's buffer."""
-    import ctypes
-    from ctypes import POINTER, byref, c_uint8
+    from ctypes import byref
 
     import capi
     from aura import _core as C
@@ -593,9 +592,6 @@ def test_bitmap_output_needs_blocks_of_whole_bytes() -> None:
     f = capi.File(data)
     try:
         nb = capi.L.aura_file_num_blocks(f.f)
-        capi.L.aura_file_blocks_aligned.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64]
-        assert capi.L.aura_file_blocks_aligned(f.f, 0, nb) & 1 == 0
-        assert capi.L.aura_file_blocks_aligned(f.f, nb - 1, nb) & 1 == 1  # one block: only the last
         bits = np.zeros((n + 7) // 8 + 64, np.uint8)
         outs = (C.AuraColOutC * 255)()
         outs[0].data = bits.ctypes.data
@@ -610,6 +606,9 @@ def test_bitmap_output_needs_blocks_of_whole_bytes() -> None:
         assert np.array_equal(got, (np.arange(n) % 3 == 0)[n - last_rows:])
     finally:
         f.close()
+    # aura_read gives the same bits whatever the blocks (it asks for decoder bitmaps only on aligned blocks)
+    got = aura.read(data, as_arrow=True)["flag"]
+    assert got.to_pylist() == (np.arange(n) % 3 == 0).tolist()
 
 
 def test_multithreaded_scan_prefetch_early_close_and_errors() -> None:
