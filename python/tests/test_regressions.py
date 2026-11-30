@@ -97,7 +97,7 @@ def _rows(parts) -> list:
 
 def test_where_on_wide_book_levels_is_in_user_units_whatever_as_float():
     for missing in (None, "null"):
-        raw = aura.write_bytes(_wide(missing))
+        raw = aura.write_bytes(_wide(missing), fold=True)
         assert aura.info(raw)["book_layout"] == "wide"
         for where, want in (({"bid_0_price": 105.5}, [1, 3]), ({"bid_0_size": [1.25, 3]}, [1, 3, 4]),
                             ({"ask_1_price": 106.5, "bid_0_price": 105.0}, [2]), ({"bid_0_price": 105.55}, []),
@@ -111,7 +111,7 @@ def test_where_on_wide_book_levels_is_in_user_units_whatever_as_float():
 
 
 def test_where_nan_on_wide_book_levels_matches_missing_levels_whatever_as_float():
-    raw = aura.write_bytes(_wide())
+    raw = aura.write_bytes(_wide(), fold=True)
     for as_float in (True, False):
         for where, want in (({"bid_1_price": np.nan}, [2]), ({"ask_1_size": [np.nan, 3.0]}, [3, 4]),
                             ({"bid_1_price": None}, [])):

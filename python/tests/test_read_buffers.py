@@ -110,7 +110,7 @@ def _book_table(n_msgs: int, seed: int = 5) -> pa.Table:
 def test_flat_book_reads_repeat_message_columns_in_the_core(tmp_path):
     t = _book_table(3000)
     p = tmp_path / "b.aura"
-    aura.write_book(p, t, block_size=256)
+    aura.write_book(p, t, block_size=256, snapshot=False)  # 'flag' is no snapshot flag
     assert aura.read(p, as_arrow=True).equals(t)
     for threads in (1, 3):
         got = aura.read(p, threads=threads)
@@ -138,7 +138,7 @@ def test_book_views_of_the_core():
     # the table view of a book: its level rows with the message columns repeated and each row's group, the
     # same rows as the levels view; a window and a row selection keep whole rows
     t = _book_table(400, seed=9)
-    buf = aura.write_book(None, t, block_size=64)
+    buf = aura.write_book(None, t, block_size=64, snapshot=False)
     with aura._File(buf, True) as f:
         # the message columns of the caller's table (not the book's own hidden clear flag)
         msg = [nm for nm in f.names if f.sc.columns[f.names.index(nm)].axis == 0 and
@@ -253,7 +253,7 @@ def test_flat_books_with_long_messages_repeat_their_message_columns(tmp_path):
     ts, seq, note, flag, side, price, qty = map(list, zip(*rows))
     t = pa.table({"ts": pa.array(ts, pa.timestamp("ms")), "seq": pa.array(seq, pa.int64()),
                   "note": pa.array(note, pa.float64()), "flag": flag, "side": side, "price": price, "qty": qty})
-    raw = aura.write_book(None, t, block_size=64)
+    raw = aura.write_book(None, t, block_size=64, snapshot=False)  # "flag" is no snapshot flag
     assert aura.read(raw, as_arrow=True).equals(t)
     lo, hi = 1_700_000_000_050, 1_700_000_000_120
     tv = np.array(ts, np.int64)

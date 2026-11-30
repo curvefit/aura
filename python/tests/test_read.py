@@ -593,7 +593,7 @@ def test_where_on_books_and_bad_arguments() -> None:
         "ask_0_size": np.array([1.0, 1.0, 2.0]),
         "ask_1_price": np.array([11.0, 21.0, 11.0]),
         "ask_1_size": np.array([1.0, 1.0, 1.0]),
-    })
+    }, fold=True)
     assert aura.info(wide)["book_layout"] == "wide"
     gw = aura.read(wide, where={"sym": "A", "ask_0_size": 2.0})
     assert gw["ts"].tolist() == [3] and gw["bid_0_size"].tolist() == [3.0]

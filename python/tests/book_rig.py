@@ -46,7 +46,7 @@ def write_case(case: G.Case, path: Path) -> None:
     if case.kind == "flat":
         aura.write_book(path, case.table, **case.kw)
     else:
-        aura.write(path, case.table, **case.kw)
+        aura.write(path, case.table, fold=True, **case.kw)  # the opt-in: plain columns by default
         assert aura.info(path).get("order_book"), f"seed {case.seed}: wide table was not stored as a book"
 
 
