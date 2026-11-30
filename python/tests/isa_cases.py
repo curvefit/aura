@@ -246,6 +246,45 @@ def lane_case(name: str, n: int = 140_000) -> tuple[bytes, np.ndarray, np.ndarra
     return data, x, nulls
 
 
+def _bitlen_values(rng: np.random.Generator, n: int, top: int) -> np.ndarray:
+    """n values whose bit lengths are spread evenly over 0..top (top <= 64), signs mixed, the extremes included"""
+    bl = rng.integers(0, top + 1, n)
+    mag = [((1 << (b - 1)) + int(rng.integers(0, 1 << min(b - 1, 62)))) if b else 0 for b in bl]
+    sgn = rng.random(n) < 0.5
+    out = np.array([(-int(m) if s else int(m)) for m, s in zip(mag, sgn)], dtype=object)
+    out = np.clip(out, -(1 << 63), (1 << 63) - 1).astype(np.int64)
+    if top >= 64 and n >= 4:
+        out[:4] = [np.iinfo(np.int64).min, np.iinfo(np.int64).max, 0, -1]
+    return out
+
+
+def bitlen_case(kind: str, n: int) -> tuple[bytes, np.ndarray, np.ndarray | None]:
+    """A one-column RAW file for the batched item path: escapes of every bit length next to dictionary items,
+    copies and nulls. kind: all_bits (0..64 bits: classes wider than one 64-bit load), narrow (0..50 bits),
+    escapes_only, dict_only, copies, nulls."""
+    rng = np.random.default_rng(sum(map(ord, kind)) * 1000 + n)
+    nullable = kind == "nulls"
+    if kind == "dict_only":
+        x = rng.choice(np.array([0, 3, -7, 12, 100, -1000, 5], np.int64), n)
+    elif kind == "escapes_only":
+        x = rng.integers(-(1 << 30), 1 << 30, n)
+    else:
+        x = _bitlen_values(rng, n, 50 if kind == "narrow" else 64)
+        d = rng.random(n) < 0.3
+        x[d] = rng.choice(np.array([0, 1, -2, 40, 777], np.int64), int(d.sum()))
+        if kind == "copies":
+            dist = rng.integers(1, 9, n)
+            for i in np.flatnonzero((rng.random(n) < 0.25) & (np.arange(n) >= 8)):
+                x[i] = x[i - dist[i]]
+    nulls = (rng.random(n) < 0.1).astype(np.uint8) if nullable else None
+    C = capi.C
+    S = capi.schema([dict(name="x", kind=C.AURA_KIND_INT64, flags=C.AURA_COL_NULLABLE if nullable else 0,
+                          op=C.AURA_OP_RAW)])
+    rc, data, _ = capi.write(S, [(n, 0, None, [(x, nulls, False)])])
+    assert rc == 0, rc
+    return data, x, nulls
+
+
 def run_case(nullable: bool, n: int = 150_000) -> tuple[bytes, np.ndarray, np.ndarray | None]:
     """A one-column file with L_RLE lanes: values held for 1 to 9 rows, with null runs"""
     rng = np.random.default_rng(21 + nullable)
@@ -309,6 +348,9 @@ def cases() -> dict[str, bytes]:
         out[f"lane_{name}"] = lane_case(name)[0]
     for nullable in (False, True):
         out[f"runs_{'nulls' if nullable else 'plain'}"] = run_case(nullable)[0]
+    for kind in ("all_bits", "narrow", "copies", "nulls"):
+        for m in (15, 33, 70_001):
+            out[f"bitlen_{kind}_n{m}"] = bitlen_case(kind, m)[0]
     return out
 
 
