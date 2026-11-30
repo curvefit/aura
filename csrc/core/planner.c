@@ -1217,7 +1217,7 @@ static int plan_screen_refs(const AuraSchema *s, uint32_t i, int64_t n, int64_t 
             }
 #undef FX_TEST
         /* the order of before (by reference, its pairs, the expression), PLAN_FEXPR_MAX at most */
-        qsort(hit, (size_t)nh, sizeof(FxHit), fx_hit_cmp);
+        if (nh) qsort(hit, (size_t)nh, sizeof(FxHit), fx_hit_cmp);
         for (int64_t h = 0; h < nh && h < PLAN_FEXPR_MAX; h++) {
             const AuraColumn *sa = &s->columns[hit[h].a], *sb = hit[h].b != AURA_NO_COLUMN ? &s->columns[hit[h].b] : NULL;
             const int64_t *za = scr->sk[hit[h].a].z, *zb = sb ? scr->sk[hit[h].b].z : NULL;
@@ -1295,7 +1295,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
             AuraMask dm = cand_deps_mask(i, pc->a, pc->b, AURA_NO_COLUMN, column_deps);
             pc->score += plan_work_bits(s, pc->op, pc->a, plan_cand_nd(pc->op, pc->e, mask_count(&dm)), 1, is_bool, nq_i);
         }
-        qsort(pool.c, (size_t)pool.n, sizeof(ScrCand), scr_cmp);
+        if (pool.n) qsort(pool.c, (size_t)pool.n, sizeof(ScrCand), scr_cmp);
         for (int64_t k = 0, kept = 0; k < pool.n && kept < PLAN_SCREEN_KEEP; k++) {
             if (!(pool.c[k].score < own)) break;
             PLAN_ADDE(pool.c[k].op, pool.c[k].a, pool.c[k].b, pool.c[k].e);
@@ -1444,7 +1444,7 @@ static int plan_column_unified(AuraSchema *s, uint32_t i, int64_t mp, int64_t mc
                     if (scr_push(&cpool, hc, cm, (uint16_t)cs, AURA_NO_COLUMN, (uint8_t)mi) < 0) { free(rp); free(cpool.c); rc = AURA_ERR_NOMEM; goto done; }
                 }
             }
-            qsort(cpool.c, (size_t)cpool.n, sizeof(ScrCand), scr_cmp);
+            if (cpool.n) qsort(cpool.c, (size_t)cpool.n, sizeof(ScrCand), scr_cmp);
         }
         for (int64_t kc = 0; kc < cpool.n && kc < PLAN_CTX_KEEP; kc++) {
             {
