@@ -1,7 +1,7 @@
-# Aura File Format Specification (format version 7)
+# Aura File Format Specification (format version 8)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 6` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 8` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
@@ -429,7 +429,7 @@ before it.
 A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 91 bytes:
 
 ```text
-00  41 55 52 41 07 00 01 00 1c 00 00 00 78 6e 65 db   "AURA", version 7, flags 0, 1 column, header_len 28, header CRC
+00  41 55 52 41 08 00 01 00 1c 00 00 00 3f fc 75 f7   "AURA", version 8, flags 0, 1 column, header_len 28, header CRC
 10  80 80 04                                          block_target = 65536
 13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
 18  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
@@ -963,7 +963,7 @@ The `coder` byte selects how the `n` symbols are stored:
 | Value | Name | Body |
 |---:|---|---|
 | 0 | `CODER_SHUF32` | hot/cold split, below |
-| 1 | `CODER_IL32` | one interleaved rANS stream over `S_tot` symbols (6.6), with the lane's contexts; requires `S_tot <= 256` |
+| 1 | `CODER_IL32` | one interleaved rANS stream over `S_tot` symbols (6.6), with the lane's contexts; `S_tot` within the limit of 6.6 for the stream's table log |
 | 2 | `CODER_STATIC` | one byte-wise rANS stream over `S_tot` symbols (6.7), no contexts |
 | 3 | (single symbol) | no body; valid only when `S_tot == 1`: every symbol is 0 |
 
@@ -984,8 +984,10 @@ whose symbol `s >= H`. The number of hot symbols equal to `H` must be exactly `n
 The reference writer uses `CODER_SHUF32` when `n >= 64`, `S_tot > 16`, the lane has at most 4 contexts,
 and at most a quarter of the items fall outside the `H` hottest symbols (`H = 15` with one context, 3 with
 2..4 contexts). Its hot stream always uses table log 11 (`SHUF_TL`). It uses `CODER_IL32` when
-`n >= 64`, `S_tot <= 256` and the lane has at most 64 contexts, and `CODER_STATIC` otherwise. These
-choices are not part of the format.
+`n >= 64`, `S_tot <= 256` and the lane has at most 64 contexts; when `n >= 64`, `S_tot > 256` and the lane has
+at most 64 contexts it writes both `CODER_IL32` (table log at most 11) and `CODER_STATIC` and keeps the smaller
+(`CODER_IL32` on a tie); otherwise `CODER_STATIC`. A cold stream of at least 64 symbols is chosen the same way
+(without contexts). These choices are not part of the format.
 
 ### 6.5 `L_BYTES16`
 
@@ -1010,8 +1012,12 @@ The writer picks mode 0 when fewer than 6 bits are shared or the masked form wou
 
 ### 6.6 `CODER_IL32`: 32-way interleaved rANS
 
-Used by `enc_rans_il32` and `dec_rans_il32`. Parameters: alphabet size `S` (`1..256`), context count
+Used by `enc_rans_il32` and `dec_rans_il32`. Parameters: alphabet size `S` (`1 ..= min(1024, 2^(32 - 2 tl))`:
+at most 256 symbols at table log 12, at most 1024 at table log 9 to 11), context count
 `nct` (the lane's context count if it has more than one, else 1; at most 64).
+The alphabet limit lets a reader keep a table slot's symbol, frequency and offset in one 32-bit word
+(`symbol << 2 tl | (f - 1) << tl | offset`, the reference reader's table); a stream with a larger `S` for its
+table log is corrupt.
 
 Stream layout:
 
@@ -1417,8 +1423,10 @@ A file with two groups and no `aura:book` key is read as a nested (message plus 
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 7. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 6
-are not readable by this implementation and must be written again from their source (re-encoded). Version 7
+The version byte is 8. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 7
+are not readable by this implementation and must be written again from their source (re-encoded). Version 8
+lets a `CODER_IL32` stream hold up to 1024 symbols at table log 11 or below (6.6; version 7 allowed 256), so a
+lane with more than 256 symbols can use the 32-way coder and its contexts. Version 7
 adds the predictor `FOLLOW` (16, 5.1) with its seeds (4.3). Version 6
 adds the `text_form` field to every column description (3.3), text stored as numbers (1.6) with its exception
 section (4.6), and a dictionary record for every text-form column (3.6). Version 4
@@ -1435,7 +1443,7 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 7 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+- file length at least 48; magic `"AURA"`; version 8 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;

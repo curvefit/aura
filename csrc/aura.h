@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          7
+#define AURA_VERSION          8
 /* Most child rows (levels) one parent row (message) may have; a reader refuses blocks beyond it */
 #define AURA_MAX_MSG_LEVELS   (1LL << 26)
 /* Column numbers are two bytes in the file (0 .. 65,534; 0xFFFF means "no column"). AURA_MAX_COLUMNS is the

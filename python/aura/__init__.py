@@ -120,7 +120,7 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 7  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 8  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
