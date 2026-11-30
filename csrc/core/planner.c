@@ -1020,7 +1020,6 @@ static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, cons
         if (is_flag[x])
             plan_price_cand(s, (uint32_t)p, AURA_OP_SIGNED_STEP, (uint16_t)x, 0, sample, mp, win_p, r, spc, &p_signed);
         double with_rule = x_rule + p_own, without = x_plain + (p_signed < p_own ? p_signed : p_own);
-        if (getenv("AURA_PLAN_DEBUG")) fprintf(stderr, "order x=%u p=%d x_plain %.0f x_rule %.0f p_own %.0f p_signed %.0f\n", x, p, x_plain, x_rule, p_own, p_signed);
         /* the 1% the column planner asks of a new plan, of the column whose plan the order decides */
         if (with_rule < without && without - with_rule >= 0.01 * x_plain) { after[x] = p; changed = 1; }
     }
