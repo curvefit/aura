@@ -1653,7 +1653,7 @@ def _values(r: _Result, o: Any) -> np.ndarray:
     """The values of a fixed-width output column as NumPy (in the type's own width)."""
     t, vt, n = int(o.type.type), int(o.values_type), int(o.length)
     if vt == T.T_DECIMAL:  # a decimal's width, or 16 bytes of an int64 lane beyond 64 bits
-        w = int(o.type.dec_width) if t == T.T_DECIMAL and int(o.type.dec_width) > 8 else 16
+        w = int(o.value_bytes)
         a = r.view(o.values, n * (w // 4 if w == 4 else w // 8), np.int32 if w == 4 else np.int64)
         return a if w <= 8 else a.reshape(n, w // 8)
     if t in (T.T_UUID, T.T_FIXED_BINARY):
@@ -1776,7 +1776,7 @@ def _to_arrow(r: _Result, o: Any, lg: str, outer: str | None) -> Any:
     else:
         width = {T.T_DECIMAL: int(o.type.dec_width), T.T_FIXED_BINARY: int(o.type.fixed_width), T.T_UUID: 16}.get(
             t, np.dtype(_NP_TYPE.get(vt, np.int64)).itemsize)
-        if vt == T.T_DECIMAL and (t != T.T_DECIMAL or int(o.type.dec_width) <= 8):
+        if vt == T.T_DECIMAL and int(o.value_bytes) != int(o.type.dec_width):
             # an int64 lane of an explicit-schema file with values beyond 64 bits: as a 128-bit decimal
             scale = int(o.type.dec_scale) if t == T.T_DECIMAL else 0
             return pa.Array.from_buffers(pa.decimal128(38, scale), n, [valid, r.buffer(o.values, 16 * n)])

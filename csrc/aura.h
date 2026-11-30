@@ -934,6 +934,8 @@ typedef struct {
                                      offsets, else 8 */
     uint8_t        dict_offsets_width;
     uint32_t       list_size;     /* AURA_VIEW_DEPTH lists: values per row; else 0 */
+    uint32_t       value_bytes;   /* bytes per value of a fixed-width output (a DECIMAL: its width, or 16 for an
+                                     int64 lane beyond 64 bits); 0 for text, bitmaps and the NULL type */
     int64_t        length;
     int64_t        null_count;
     const void    *values;        /* fixed-width values in the type's own width (FIXED_BINARY: fixed_width bytes,

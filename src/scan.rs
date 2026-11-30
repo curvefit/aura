@@ -88,12 +88,8 @@ impl<'a> ScanBlock<'a> {
         if o.values_type == ffi::AURA_T_INT64 {
             return Some(i128::from(items::<i64>(o.values, o.length as usize)[r]));
         }
-        if o.values_type == ffi::AURA_T_DECIMAL {
-            let w = if o.type_.dec_width > 8 {
-                usize::from(o.type_.dec_width) / 8
-            } else {
-                2
-            };
+        if o.values_type == ffi::AURA_T_DECIMAL && o.value_bytes >= 16 {
+            let w = o.value_bytes as usize / 8; /* the low word, the high word, sign words */
             let words = items::<i64>(o.values, o.length as usize * w);
             return Some((i128::from(words[r * w + 1]) << 64) | i128::from(words[r * w] as u64));
         }

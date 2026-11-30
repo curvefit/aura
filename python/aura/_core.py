@@ -217,7 +217,7 @@ class AuraReadOptionsC(Structure):
 
 class AuraArrayOutC(Structure):
     _fields_ = [("name", c_char_p), ("column", c_uint32), ("type", AuraLogicalC), ("values_type", c_uint8),
-                ("offsets_width", c_uint8), ("dict_offsets_width", c_uint8), ("list_size", c_uint32),
+                ("offsets_width", c_uint8), ("dict_offsets_width", c_uint8), ("list_size", c_uint32), ("value_bytes", c_uint32),
                 ("length", c_int64), ("null_count", c_int64), ("values", c_void_p), ("offsets", c_void_p),
                 ("validity", c_void_p), ("dict_offsets", c_void_p), ("dict_bytes", c_void_p), ("dict_len", c_int64)]
 

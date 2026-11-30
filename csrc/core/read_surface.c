@@ -834,8 +834,30 @@ static void *rows_of(AuraResult *r, Dec *d, uint32_t i, void **slot, const int64
 static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const uint8_t *nulls, const int64_t *idx,
                     int64_t n, uint32_t flags, int nthreads, AuraArrayOut *o);
 
+static int out_column_(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *idx, int64_t n,
+                       uint32_t flags, int nthreads, AuraArrayOut *o);
+
 /* Output column of stored column i: n rows (idx: the decoded rows they are, NULL = rows 0 .. n-1) */
 static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *idx, int64_t n,
+                      uint32_t flags, int nthreads, AuraArrayOut *o) {
+    int rc = out_column_(f, r, d, i, idx, n, flags, nthreads, o);
+    if (rc != AURA_OK || o->offsets || !o->values) return rc;
+    const AuraLogical *lg = &o->type;
+    switch (o->values_type) {
+    case AURA_T_BOOL: o->value_bytes = (flags & AURA_OUT_BOOL_BYTES) ? 1 : 0; break;
+    case AURA_T_INT8: case AURA_T_UINT8: o->value_bytes = 1; break;
+    case AURA_T_INT16: case AURA_T_UINT16: case AURA_T_FLOAT16: o->value_bytes = 2; break;
+    case AURA_T_INT32: case AURA_T_UINT32: case AURA_T_FLOAT32: case AURA_T_DATE32: case AURA_T_TIME32:
+        o->value_bytes = 4; break;
+    case AURA_T_DECIMAL: o->value_bytes = o->value_bytes ? o->value_bytes : lg->dec_width; break;
+    case AURA_T_FIXED_BINARY: o->value_bytes = lg->fixed_width; break;
+    case AURA_T_UUID: o->value_bytes = 16; break;
+    default: o->value_bytes = 8;
+    }
+    return AURA_OK;
+}
+
+static int out_column_(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *idx, int64_t n,
                       uint32_t flags, int nthreads, AuraArrayOut *o) {
     const AuraColumn *c = &f->schema.columns[i];
     const AuraLogical *lg = &c->logical;
@@ -880,6 +902,7 @@ static int out_column(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, cons
                 q[2 * k + 1] = hi[j];
             }
             o->values_type = AURA_T_DECIMAL;
+            o->value_bytes = 16;
             o->values = q;
             return AURA_OK;
         }
@@ -1397,6 +1420,7 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
             a->values_type = a->type.type;
             a->length = n;
             a->list_size = (uint32_t)k;
+            a->value_bytes = 8;
             if (pidx) {
                 a->values = gather(r, bk[j], pidx, n, 8 * (size_t)k);
                 if (!a->values) rc = AURA_ERR_NOMEM;

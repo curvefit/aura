@@ -668,11 +668,7 @@ fn column_of(
             },
             ffi::AURA_T_DECIMAL => {
                 /* a decimal of 16 or 32 bytes: its low and high words */
-                let w = if t == ffi::AURA_T_DECIMAL && o.type_.dec_width > 8 {
-                    usize::from(o.type_.dec_width) / 8
-                } else {
-                    2 /* an int64 lane beyond 64 bits: low and high word */
-                };
+                let w = o.value_bytes as usize / 8; /* the low word, the high word, sign words */
                 let words = items::<i64>(o.values, n * w);
                 let vals: Vec<i128> = (0..n)
                     .map(|r| (i128::from(words[r * w + 1]) << 64) | i128::from(words[r * w] as u64))

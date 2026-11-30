@@ -396,6 +396,7 @@ pub struct AuraArrayOut {
     pub offsets_width: u8,
     pub dict_offsets_width: u8,
     pub list_size: u32,
+    pub value_bytes: u32,
     pub length: i64,
     pub null_count: i64,
     pub values: *const c_void,
