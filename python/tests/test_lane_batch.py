@@ -89,3 +89,50 @@ def test_damaged_escape_classes_are_refused(kind, what, change):
     assert bad != data, what
     rc, _ = _read(bad, n)
     assert rc != 0, what
+
+
+def _copy_lane(n, dist_of, nulls_every=0, seed=5):
+    """A one-column file whose items repeat the item dist_of(i) back (1..8) wherever dist_of gives one, next to
+    escapes (random 40-bit values) and small dictionary values; nulls_every > 0 adds nulls (special codes)."""
+    rng = np.random.default_rng(seed)
+    x = np.where(rng.random(n) < 0.5, rng.integers(-(1 << 40), 1 << 40, n), rng.integers(0, 4, n)).astype(np.int64)
+    for i in range(8, n):
+        d = dist_of(i)
+        if d:
+            x[i] = x[i - d]
+    nulls = None
+    flags = 0
+    if nulls_every:
+        nulls = (np.arange(n) % nulls_every == 3).astype(np.uint8)
+        flags = capi.C.AURA_COL_NULLABLE
+    S = capi.schema([dict(name="x", kind=capi.C.AURA_KIND_INT64, flags=flags, op=capi.C.AURA_OP_RAW)])
+    rc, data, _ = capi.write(S, [(n, 0, None, [(x, nulls, False)])])
+    assert rc == 0, rc
+    return data, x, nulls
+
+
+@pytest.mark.parametrize(
+    "name,dist_of",
+    [
+        *[(f"distance_{d}", (lambda d: lambda i: d if (i * 2654435761) % 1000 < 300 else 0)(d)) for d in range(1, 9)],
+        ("copies_of_copies", lambda i: 1 if i % 16 in (4, 5, 6, 7) else 0),  # runs of 4 copies, each of the last
+        # a copy as the first item of a group (reaching into the group before), next to other copies
+        ("first_item_of_a_group", lambda i: (i // 16) % 8 + 1 if i % 16 == 0 else (2 if i % 3 == 0 else 0)),
+        ("whole_groups", lambda i: 2 if (i // 16) % 5 == 0 else 0),
+        ("mixed_shares", lambda i: (i % 7) + 1 if (i * 2654435761) % 97 < (i // 512) % 97 else 0),
+    ],
+)
+@pytest.mark.parametrize("nulls_every", [0, 11])
+def test_copy_symbols_read_back_exactly(name, dist_of, nulls_every):
+    n = 40_000
+    data, x, nulls = _copy_lane(n, dist_of, nulls_every)
+    body = capi.parse(data, 0)["blocks"][0]["bytes"]
+    _, cflags = _cde_classes(body) if body[capi.uv(body, capi.uv(body, 0)[1])[1]] == 5 else ([], 0)
+    assert cflags & 0x10, (name, hex(cflags))  # CF_COPY: the lane uses copy symbols
+    rc, got = _read(data, n)
+    assert rc == 0, rc
+    vals, got_nulls = got
+    valid = nulls == 0 if nulls is not None else np.ones(n, bool)
+    assert np.array_equal(vals[valid], x[valid]), name
+    if nulls is not None:
+        assert np.array_equal(got_nulls, nulls)

@@ -218,11 +218,19 @@ static inline void cde_group_rt(const CdeRun *R, CdeCur *c, const uint16_t *rest
     if (fl == 0) cde_group(R, c, sym, vals, spec, i, cnt, 0);
     else if (fl == CG_SPEC) cde_group(R, c, sym, vals, spec, i, cnt, CG_SPEC);
     else if (fl == CG_HOT) cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT);
+    else if (fl == (CG_HOT | CG_SPEC)) cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_SPEC);
     else if (fl & CG_SPEC) cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_COPY | CG_SPEC);
     else cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_COPY);
 }
 
 #if !defined(AURA_VARIANT) && (defined(AURA_X86) || defined(AURA_ARM64)) /* for the kernels, baseline pass */
+/* A group with at most this many items that are neither register hits nor copies takes the register lookups and
+   then those items one by one (cde_patch); with more, the whole group is a batch (cde_group). Not a property of
+   any data: the crossover of the two costs on this reader, measured on synthetic one-column lanes with 1/16 to
+   16/16 escapes, with special codes or with copies (whole reads, instructions per item, Ryzen 5800X, gcc -O3):
+   0 and 2 lose up to 50% on lanes with few escapes, 12 and 16 lose up to 30% on lanes with many, 6 to 8 are
+   within 1% of the best on every lane. */
+#define CDE_PATCH_MAX 8
 /* cde_group in a lane without copies or special codes (the plain SIMD kernels): two copies, not the four of
    cde_group_rt, so the compiler keeps every copy unrolled inside the kernel */
 static inline __attribute__((always_inline)) void cde_group_plain(const CdeRun *R, CdeCur *c,
@@ -236,8 +244,43 @@ static inline __attribute__((always_inline)) void cde_group_plain(const CdeRun *
 static inline __attribute__((always_inline)) void cde_group_full(const CdeRun *R, CdeCur *c,
                                                                 const uint16_t *restrict sym, int64_t *restrict vals,
                                                                 uint8_t *restrict spec, int64_t i, int cnt) {
-    if (spec) cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_COPY | CG_SPEC);
+    if (!R->ncopy) cde_group(R, c, sym, vals, spec, i, cnt, spec ? CG_HOT | CG_SPEC : CG_HOT);
+    else if (spec) cde_group(R, c, sym, vals, spec, i, cnt, CG_HOT | CG_COPY | CG_SPEC);
     else cde_group(R, c, sym, vals, NULL, i, cnt, CG_HOT | CG_COPY);
+}
+
+/* The items of the group at i listed in m (two bits per item, as VPMOVMSKB of 16-bit lanes gives them), in item
+   order, the other items of the group being register hits or copies, which take no escape bits: the running bit
+   position and the cold-symbol count advance only here. When the group starts at grp_lim or before, every load
+   lies inside the escape stream (as in cde_group); else the bounded reader. One item per set pair of m. */
+static inline __attribute__((always_inline)) void cde_patch(const CdeRun *R, CdeCur *c, const uint16_t *restrict sym,
+                                                           int64_t *restrict vals, int64_t i, uint32_t m,
+                                                           const int fl) {
+    int64_t ci = c->ci, bp = c->bpos;
+    const int fast = bp <= R->grp_lim;
+    while (m) {
+        int j = __builtin_ctz(m) >> 1;
+        m &= ~(3u << (2 * j));
+        int s = sym[i + j];
+        if (fl & CG_HOT) {
+            int h = (s == R->hot);
+            s += h ? (int)R->csym[ci] : 0;
+            ci += h;
+        }
+        const CdeSym *e = &R->t[s];
+        uint64_t bits;
+        if (fast) {
+            uint64_t w;
+            memcpy(&w, R->rb + (bp >> 3), 8);
+            bits = (w >> (bp & 7)) & e->mask;
+        } else {
+            bits = e->nb ? rb_bits_safe(R->rb, R->raw_len, R->tail_rb, bp, e->nb) : 0;
+        }
+        vals[i + j] = (int64_t)((e->base | bits) * e->mul);
+        bp += e->nb;
+    }
+    c->ci = ci;
+    c->bpos = bp;
 }
 #endif
 
@@ -342,6 +385,46 @@ static int cde_consts(const CdeRun *R, int64_t v[16], uint8_t sp[16], uint8_t ok
     return any ? (wide8 ? 8 : 16) : 0;
 }
 
+/* The 16-wide loop of cde_resolve_avx2; pre: the constant symbols are exactly 0 .. npre - 1 (a constant at both
+   calls, so each copy of the loop has one group test) */
+static AURA_TGT_AVX2 inline __attribute__((always_inline)) int64_t cde_avx2_loop16(
+    const CdeRun *R, CdeCur *cc, const uint16_t *restrict sym, int64_t *restrict vals, int64_t n, __m256i okv,
+    __m256i lut_lo, __m256i lut_hi, __m256i vlast, const int pre) {
+    const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
+    const __m256i m_even = _mm256_set1_epi16(0x0080);
+    const __m256i v15    = _mm256_set1_epi16(15);
+    int64_t i = 0;
+    CdeCur c = *cc;
+        for (; i + 16 <= n; i += 16) {
+            if (c.ci > R->ncold) { *cc = c; return -1; }
+            __m256i sv  = _mm256_loadu_si256((const __m256i *)(sym + i));
+            __m256i ilo = _mm256_or_si256(sv, m_odd);         /* low byte: symbol, high byte: zero result */
+            int all;
+            if (pre) {
+                all = _mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, vlast)) == 0;
+            } else {
+                __m256i inw = _mm256_cmpeq_epi16(_mm256_min_epu16(sv, v15), sv);
+                __m256i okb = _mm256_shuffle_epi8(okv, ilo);
+                __m256i ok  = _mm256_and_si256(inw, _mm256_or_si256(okb, _mm256_slli_epi16(okb, 8)));
+                all = _mm256_movemask_epi8(ok) == -1;
+            }
+            if (__builtin_expect(all, 1)) {
+                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
+                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
+                __m128i lo8 = _mm256_castsi256_si128(d16);
+                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
+                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+            } else {
+                cde_group_plain(R, &c, sym, vals, i, 16);
+            }
+        }
+    *cc = c;
+    return i;
+}
+
 /* AVX2 reconstruction of a prefix of the items of a lane without special or copy symbols: a group of 16
    (or 8) items whose symbols are all constant symbols of cde_consts is looked up in registers (VPSHUFB over
    16 int16 values, else VPERMD over 8 int32 values); any other group is resolved as a batch by cde_group.
@@ -365,29 +448,16 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
         }
         const __m256i lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dlo));
         const __m256i lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)dhi));
-        const __m256i m_odd  = _mm256_set1_epi16((short)0x8000);
-        const __m256i m_even = _mm256_set1_epi16(0x0080);
-        const __m256i v15    = _mm256_set1_epi16(15);
-        for (; i + 16 <= n; i += 16) {
-            if (c.ci > R->ncold) { *cur = c; return -1; }
-            __m256i sv  = _mm256_loadu_si256((const __m256i *)(sym + i));
-            __m256i inw = _mm256_cmpeq_epi16(_mm256_min_epu16(sv, v15), sv);
-            __m256i ilo = _mm256_or_si256(sv, m_odd);         /* low byte: symbol, high byte: zero result */
-            __m256i okb = _mm256_shuffle_epi8(okv, ilo);
-            __m256i ok  = _mm256_and_si256(inw, _mm256_or_si256(okb, _mm256_slli_epi16(okb, 8)));
-            if (__builtin_expect(_mm256_movemask_epi8(ok) == -1, 1)) {
-                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
-                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
-                __m128i lo8 = _mm256_castsi256_si128(d16);
-                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
-                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
-                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
-                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
-                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
-            } else {
-                cde_group_plain(R, &c, sym, vals, i, 16);
-            }
-        }
+        /* when the constant symbols are exactly 0 .. npre - 1 (a dictionary and nothing else, the common
+           case), one compare tests a group; else a VPSHUFB of the ok table */
+        int npre = 0, nok = 0;
+        while (npre < 16 && ok16[npre]) npre++;
+        for (int s = 0; s < 16; s++) nok += ok16[s] != 0;
+        const int pre = npre == nok;
+        const __m256i vlast = _mm256_set1_epi16((short)(npre - 1));
+        i = pre ? cde_avx2_loop16(R, &c, sym, vals, n, okv, lut_lo, lut_hi, vlast, 1)
+                : cde_avx2_loop16(R, &c, sym, vals, n, okv, lut_lo, lut_hi, vlast, 0);
+        if (i < 0) { *cur = c; return -1; }
     } else {
         int32_t d32[8] = {0};
         for (int j = 0; j < 8; j++) d32[j] = (int32_t)v[j];
@@ -418,17 +488,19 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
 /* AVX2 reconstruction of a prefix of the items of a lane with special or copy symbols, 16 at a time.
    A group whose symbols are all constant symbols of cde_consts is looked up in registers: values with VPSHUFB
    (int16) or VPERMD (int32, symbols 0..7), spec codes with VPSHUFB. A group with any other item (an escape, a rarer entry, a cold symbol, a copy) is resolved as a
-   batch by cde_group; in a lane without a hot symbol or copies its special codes still come from the register
-   lookup (a special code is a symbol below nsp <= 3) and cde_group computes only the values. Returns the items
-   done (the rest is left to the portable loop), or -1 for a corrupt item. */
+   batch by cde_group (without the copies: they are rewritten after the group from a vector compare of its
+   symbols, so a group without copies runs no copy code, and a group of register hits and copies stays on the
+   register path); its special codes still come from the register lookup (a special code is a symbol below
+   nsp <= 3) and cde_group computes only the values. Returns the items done (the rest is left to the portable
+   loop), or -1 for a corrupt item. */
 static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
                                        int64_t *restrict vals, uint8_t *restrict spec, int64_t n) {
     int64_t v[16] = {0};
     int16_t v16[16] = {0};
     int32_t v32[8] = {0};
     uint8_t sp16[16] = {0}, ok16[16] = {0};
-    const int width = cde_consts(R, v, sp16, ok16);
-    if (!width) return 0;
+    int width = cde_consts(R, v, sp16, ok16);
+    if (!width) width = 16; /* no register hits: every group is a batch, the copies still from the vector mask */
     for (int s = 0; s < 16; s++) {
         v16[s] = (int16_t)v[s];
         if (s < 8) v32[s] = (int32_t)v[s];
@@ -444,7 +516,15 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cu
     const __m256i lut32  = _mm256_loadu_si256((const __m256i *)v32);
     const __m256i vmax   = _mm256_set1_epi16((short)(width - 1));
     const __m256i m_odd  = _mm256_set1_epi16((short)0x8000), m_even = _mm256_set1_epi16(0x0080);
-    const int simple = R->hot < 0 && R->ncopy == 0;
+    /* Copies are known from the hot-stream symbols when no cold symbol can be one (no hot symbol, or one above
+       the copy range): then the copy mask of a group is one vector compare, a group without copies runs no copy
+       code, and the copies of a group are done after its other items, in item order, from the items before
+       them. The special codes come from the register lookup unless a cold symbol can be one (hot < nsp). */
+    const int nsp = R->nsp, hot = R->hot;
+    const int split = hot < 0 || hot >= nsp + R->ncopy;
+    const int vspec = spec != NULL; /* with split, no cold symbol is a special code either (hot >= nsp) */
+    const __m256i vnsp   = _mm256_set1_epi16((short)nsp);
+    const __m256i vcpmax = _mm256_set1_epi16((short)(R->ncopy ? R->ncopy - 1 : 0));
     int64_t i = 0;
     CdeCur c = *cur;
     for (; i + 16 <= n; i += 16) {
@@ -454,12 +534,20 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cu
         __m256i b16 = _mm256_or_si256(sv, m_odd);             /* low byte: symbol, high byte: zero result */
         __m256i okb = _mm256_shuffle_epi8(okv, b16);
         __m256i ok  = _mm256_and_si256(inw, _mm256_or_si256(okb, _mm256_slli_epi16(okb, 8)));
-        if (~(uint32_t)_mm256_movemask_epi8(ok)) {
-            if (!simple) {
-                cde_group_full(R, &c, sym, vals, spec, i, 16);
-                continue;
-            }
-            cde_group(R, &c, sym, vals, NULL, i, 16, 0);
+        uint32_t out = ~(uint32_t)_mm256_movemask_epi8(ok), cpm = 0;   /* two bits per item */
+        if (out && !split) {
+            cde_group_full(R, &c, sym, vals, spec, i, 16);
+            continue;
+        }
+        if (out && R->ncopy) {
+            __m256i cp = _mm256_sub_epi16(sv, vnsp);
+            cpm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(_mm256_min_epu16(cp, vcpmax), cp)) & out;
+            out &= ~cpm;
+        }
+        if (__builtin_popcount(out) > 2 * CDE_PATCH_MAX) {
+            /* many other items than register hits and copies: the whole group as a batch, copies below */
+            if (hot >= 0) cde_group(R, &c, sym, vals, NULL, i, 16, CG_HOT);
+            else cde_group(R, &c, sym, vals, NULL, i, 16, 0);
         } else if (width == 16) {
             __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
             __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, b16), _mm256_shuffle_epi8(lut_hi, ihi));
@@ -477,11 +565,24 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cu
             _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(hi)));
             _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(hi, 1)));
         }
-        if (spec) {
+        if (out && __builtin_popcount(out) <= 2 * CDE_PATCH_MAX) {
+            /* a few other items: register lookups for the group, then those items one by one */
+            if (hot >= 0) cde_patch(R, &c, sym, vals, i, out, CG_HOT);
+            else cde_patch(R, &c, sym, vals, i, out, 0);
+        }
+        if (vspec) {
             __m256i sp = _mm256_and_si256(_mm256_shuffle_epi8(spv, b16), inw);  /* spec code in the low byte */
             sp = _mm256_and_si256(sp, _mm256_set1_epi16(0xFF));
             _mm_storeu_si128((__m128i *)(spec + i),
                              _mm_packus_epi16(_mm256_castsi256_si128(sp), _mm256_extracti128_si256(sp, 1)));
+        }
+        while (cpm) {
+            int j = __builtin_ctz(cpm) >> 1;
+            int64_t k = i + j, d = (int64_t)(sym[k] - nsp) + 1;
+            if (d > k) { *cur = c; return -1; }
+            vals[k] = vals[k - d];
+            if (spec) spec[k] = 0;
+            cpm &= ~(3u << (2 * j));
         }
     }
     *cur = c;
