@@ -222,7 +222,7 @@ static int st_has_null(const TypedIn *t, uint32_t c, int64_t n) {
 
 /* Column c's rows [0, n) as prices or quantities of a book: integers (uint64 below 2^63), exact decimal floats
    (no NaN, infinity or -0.0) or decimals within int64, no nulls; 0 when not, with the reason in why */
-static int st_book_number(const TypedIn *t, uint32_t c, int64_t n, int qty, char *why, size_t wcap) {
+static int st_book_number_(TypedIn *t, uint32_t c, int64_t n, int qty, char *why, size_t wcap) {
     const TStage *s = &t->st[c];
     const AuraLogical *lg = &t->types[c];
     const uint8_t ty = lg->type;
@@ -261,6 +261,7 @@ static int st_book_number(const TypedIn *t, uint32_t c, int64_t n, int qty, char
         }
         uint8_t sc = ty == AURA_T_FLOAT64 ? aura_f64_decimal_scale((const double *)(const void *)s->data, NULL, n)
                                           : aura_f32_decimal_scale((const float *)(const void *)s->data, NULL, n);
+        if (t->bscale) t->bscale[c] = sc;
         if (sc == 255) {
             uint8_t near = ty == AURA_T_FLOAT64 ? aura_f64_round_scale((const double *)(const void *)s->data, NULL, n, 4)
                                                 : aura_f32_round_scale((const float *)(const void *)s->data, NULL, n, 4);
@@ -309,6 +310,22 @@ static int st_book_number(const TypedIn *t, uint32_t c, int64_t n, int qty, char
     return 1;
 }
 
+/* st_book_number once per column and question (the rows do not change while the book is built); the reason
+   of a refusal is worked out again when it is asked for */
+static int st_book_number(TypedIn *t, uint32_t c, int64_t n, int qty, char *why, size_t wcap) {
+    if (!t->bmemo) {
+        t->bmemo = (uint8_t *)calloc(t->n, 1);
+        t->bscale = (uint8_t *)calloc(t->n, 1);
+        if (!t->bmemo || !t->bscale) { snprintf(why, wcap, "out of memory"); return 0; }
+    }
+    uint8_t m = t->bmemo[c];
+    if (!(m & 3)) m |= st_book_number_(t, c, n, 0, why, wcap) ? 1 : 2;
+    if ((m & 2) || !qty) { t->bmemo[c] = m; return (m & 2) ? st_book_number_(t, c, n, 0, why, wcap) : 1; }
+    if (!(m & 12)) m |= st_book_number_(t, c, n, 1, why, wcap) ? 4 : 8;
+    t->bmemo[c] = m;
+    return (m & 8) ? st_book_number_(t, c, n, 1, why, wcap) : 1;
+}
+
 /* ---- The side --------------------------------------------------------------------------------------------- */
 /* The value class of row r of side column c: the row's value compared with the two values in v (0 or 1), or -1 */
 typedef struct {
@@ -325,6 +342,24 @@ static int side_type_ok_n(uint8_t ty, int64_t n) { return side_type_ok(ty) || (t
 /* The distinct values of side column c (at most 2; 3 means more) and each row's class (0 or 1) */
 static int side_classes(const TypedIn *t, uint32_t c, int64_t n, uint8_t *cls, SideVals *v) {
     v->n = 0;
+    const TStage *s = &t->st[c];
+    const uint32_t w = lt_width(&t->types[c]);
+    if (!s->offs && !s->nulls && (w == 1 || w == 2 || w == 4 || w == 8) && t->types[c].type != AURA_T_NULL) {
+        /* a fixed-width column without nulls: each row against the first two values seen, in one pass */
+        uint64_t x0 = 0, x1 = 0, x;
+        for (int64_t r = 0; r < n; r++) {
+            x = 0;
+            memcpy(&x, s->data + (size_t)r * w, w);
+            int k;
+            if (v->n && x == x0) k = 0;
+            else if (v->n > 1 && x == x1) k = 1;
+            else if (v->n == 0) { x0 = x; v->first[v->n++] = r; k = 0; }
+            else if (v->n == 1) { x1 = x; v->first[v->n++] = r; k = 1; }
+            else { v->n = 3; return 0; }
+            if (cls) cls[r] = (uint8_t)k;
+        }
+        return 1;
+    }
     for (int64_t r = 0; r < n; r++) {
         int k = 0;
         while (k < v->n && !st_same(t, c, r, v->first[k])) k++;
@@ -371,15 +406,43 @@ static int text_word(const uint8_t *p, int64_t len, const char *const *list) {
    agree, so a column that only grows (a sequence number) or a class seen in bursts gives no side. */
 static int side_by_prices(const TypedIn *t, const uint8_t *cls, uint32_t px, int64_t n, double *score) {
     int64_t last[2] = {-1, -1}, below[2] = {0, 0}, above[2] = {0, 0};
-    for (int64_t r = 0; r < n; r++) {
-        int k = cls[r];
-        int64_t o = last[1 - k];
-        last[k] = r;
-        if (o < 0) continue;
-        int c = st_cmp(t, px, r, o);
-        if (c < 0) below[k]++;
-        else if (c > 0) above[k]++;
+    const uint8_t *d = t->st[px].data;
+    /* the comparison in the column's own type (a loop per type: this runs over every row of every candidate) */
+#define SBP_LOOP(T)                                                                     \
+    for (int64_t r = 0; r < n; r++) {                                                   \
+        const int k = cls[r];                                                           \
+        const int64_t o = last[1 - k];                                                  \
+        last[k] = r;                                                                    \
+        if (o < 0) continue;                                                            \
+        T x, y;                                                                         \
+        memcpy(&x, d + sizeof(T) * (size_t)r, sizeof(T));                               \
+        memcpy(&y, d + sizeof(T) * (size_t)o, sizeof(T));                               \
+        below[k] += x < y;                                                              \
+        above[k] += x > y;                                                              \
     }
+    switch (t->types[px].type) {
+    case AURA_T_INT8: SBP_LOOP(int8_t) break;
+    case AURA_T_INT16: SBP_LOOP(int16_t) break;
+    case AURA_T_INT32: case AURA_T_DATE32: case AURA_T_TIME32: SBP_LOOP(int32_t) break;
+    case AURA_T_INT64: case AURA_T_TIMESTAMP: case AURA_T_DATE64: case AURA_T_TIME64: case AURA_T_DURATION: SBP_LOOP(int64_t) break;
+    case AURA_T_UINT8: SBP_LOOP(uint8_t) break;
+    case AURA_T_UINT16: SBP_LOOP(uint16_t) break;
+    case AURA_T_UINT32: SBP_LOOP(uint32_t) break;
+    case AURA_T_UINT64: SBP_LOOP(uint64_t) break;
+    case AURA_T_FLOAT32: SBP_LOOP(float) break;
+    case AURA_T_FLOAT64: SBP_LOOP(double) break;
+    default:
+        for (int64_t r = 0; r < n; r++) {
+            int k = cls[r];
+            int64_t o = last[1 - k];
+            last[k] = r;
+            if (o < 0) continue;
+            int c = st_cmp(t, px, r, o);
+            if (c < 0) below[k]++;
+            else if (c > 0) above[k]++;
+        }
+    }
+#undef SBP_LOOP
     if (score) *score = 0;
     const int64_t n0 = below[0] + above[0], n1 = below[1] + above[1];
     if (!n0 || !n1) return 0;
@@ -518,7 +581,7 @@ static int side_mapping(TypedIn *t, uint32_t c, int32_t px, int64_t n, uint8_t *
         }
     }
     if (ok == 1 && bid_class == -1 && v.n == 2 && px >= 0) {
-        int64_t ns = n < (int64_t)t->block_rows ? n : (int64_t)t->block_rows;
+        const int64_t ns = n; /* every row: the whole book is held, and its roles hold for all of it */
         int dir = side_by_prices(t, cls, (uint32_t)px, ns, NULL);
         if (dir) bid_class = dir > 0 ? 0 : 1;
     }
@@ -586,9 +649,9 @@ static int side_candidate(const TypedIn *t, uint32_t c, int64_t n) {
    first block of rows), when one pair does so strictly best; else the pair whose names have a side and a price
    word, when there is exactly one. -1 left where nothing is found. */
 /* qok: the columns that can be the quantity (or NULL when it is stated); a pair that leaves none is no book */
-static void guess_side_price(const TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, const uint8_t *qok,
+static void guess_side_price(TypedIn *t, int64_t n, int32_t ts, const uint8_t *numc, const uint8_t *qok,
                              int32_t *side, int32_t *px) {
-    const int64_t ns = n < (int64_t)t->block_rows ? n : (int64_t)t->block_rows;
+    const int64_t ns = n; /* every row (a book's first block of messages may hold few rows) */
     uint8_t *cls = (uint8_t *)malloc((size_t)(ns ? ns : 1));
     if (!cls) return;
     double best = 0;
@@ -627,25 +690,54 @@ static void guess_side_price(const TypedIn *t, int64_t n, int32_t ts, const uint
 }
 
 /* ---- Messages ---------------------------------------------------------------------------------------------- */
-/* Rows [0, n) cut into messages: row 0, a change of a key column (keys[c]), a row of the bid side after one of the
-   ask side. starts (n + 1 room) gets the first row of each; returns the number of messages */
-static int64_t book_cut(const TypedIn *t, int64_t n, const uint8_t *keys, const uint8_t *is_ask, int64_t *starts) {
-    int64_t m = 0;
-    for (int64_t r = 0; r < n; r++) {
-        int brk = r == 0 || (is_ask[r - 1] && !is_ask[r]);
-        for (uint32_t c = 0; c < t->n && !brk; c++) if (keys[c] && !st_same(t, c, r - 1, r)) brk = 1;
-        if (brk) starts[m++] = r;
+/* chg[r] |= row r differs from row r - 1 (1 <= r < n) in staged column c: values (bit patterns, text bytes) or
+   nulls; the staging holds zeros (empty text) under nulls, so two nulls are the same and a null differs from any
+   value but through its null byte */
+static void st_changes(const TypedIn *t, uint32_t c, int64_t n, uint8_t *chg) {
+    const TStage *s = &t->st[c];
+    if (t->types[c].type == AURA_T_NULL || n < 2) return;
+    if (s->offs) {
+        for (int64_t r = 1; r < n; r++) {
+            int64_t la = s->offs[r] - s->offs[r - 1], lb = s->offs[r + 1] - s->offs[r];
+            chg[r] |= (uint8_t)(la != lb || (la && memcmp(s->data + s->offs[r - 1], s->data + s->offs[r], (size_t)la)));
+        }
+    } else {
+        const uint32_t w = lt_width(&t->types[c]);
+        const uint8_t *d = s->data;
+        switch (w) {
+        case 1: for (int64_t r = 1; r < n; r++) chg[r] |= (uint8_t)(d[r] != d[r - 1]); break;
+        case 2: { const uint16_t *v = (const uint16_t *)(const void *)d; for (int64_t r = 1; r < n; r++) chg[r] |= (uint8_t)(v[r] != v[r - 1]); break; }
+        case 4: { const uint32_t *v = (const uint32_t *)(const void *)d; for (int64_t r = 1; r < n; r++) chg[r] |= (uint8_t)(v[r] != v[r - 1]); break; }
+        case 8: { const uint64_t *v = (const uint64_t *)(const void *)d; for (int64_t r = 1; r < n; r++) chg[r] |= (uint8_t)(v[r] != v[r - 1]); break; }
+        default: for (int64_t r = 1; r < n; r++) chg[r] |= (uint8_t)(memcmp(d + (size_t)r * w, d + (size_t)(r - 1) * w, w) != 0); break;
+        }
     }
+    if (s->nulls) for (int64_t r = 1; r < n; r++) chg[r] |= (uint8_t)(s->nulls[r] != s->nulls[r - 1]);
+}
+
+/* Rows [0, n) cut into messages: row 0, a change of a key column (keys[c]), a row of the bid side after one of the
+   ask side. cut[r] (n bytes) marks the first row of each message, starts (n + 1 room) lists them; returns the number
+   of messages */
+static int64_t book_cut(const TypedIn *t, int64_t n, const uint8_t *keys, const uint8_t *is_ask, uint8_t *cut,
+                        int64_t *starts) {
+    if (n == 0) { starts[0] = 0; return 0; }
+    cut[0] = 1;
+    for (int64_t r = 1; r < n; r++) cut[r] = (uint8_t)(is_ask[r - 1] & !is_ask[r]);
+    for (uint32_t c = 0; c < t->n; c++) if (keys[c]) st_changes(t, c, n, cut);
+    int64_t m = 0;
+    for (int64_t r = 0; r < n; r++) if (cut[r]) starts[m++] = r;
     starts[m] = n;
     return m;
 }
 
-/* Column c is constant within every message */
-static int book_constant(const TypedIn *t, uint32_t c, const int64_t *starts, int64_t m) {
-    for (int64_t k = 0; k < m; k++)
-        for (int64_t r = starts[k] + 1; r < starts[k + 1]; r++)
-            if (!st_same(t, c, r - 1, r)) return 0;
-    return 1;
+/* Column c is constant within every message (cut: the first row of each), with n bytes of scratch */
+static int book_constant(const TypedIn *t, uint32_t c, const uint8_t *cut, int64_t n, uint8_t *scratch) {
+    if (n < 2) return 1;
+    memset(scratch, 0, (size_t)n);
+    st_changes(t, c, n, scratch);
+    uint8_t bad = 0;
+    for (int64_t r = 1; r < n; r++) bad |= (uint8_t)(scratch[r] & !cut[r]);
+    return !bad;
 }
 
 /* Staged column c reduced to the rows idx[0 .. m) (a message column: its value at the start of each message) */
@@ -688,6 +780,10 @@ static int st_gather(TypedIn *t, uint32_t c, const int64_t *idx, int64_t m) {
     return AURA_OK;
 }
 
+/* Blocks per batch of book_feed: fewer calls against a larger conversion buffer (16 bytes per row and column).
+   Not a value of the data: it changes no byte of the file. */
+#define BOOK_CHUNK 8
+
 /* ---- Coding the book --------------------------------------------------------------------------------------- */
 /* One stored column of the book: the caller column it comes from (or -1 for one the book adds: its values in
    extra, BOOL bytes, one per message) */
@@ -707,15 +803,17 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
     AuraColIn *cin = (AuraColIn *)calloc(sc->num_columns, sizeof(AuraColIn));
     if (!sa || !cin) { free(sa); free(cin); return terr(AURA_ERR_NOMEM, "out of memory"); }
     tstage_arrays(t, sa);
-    /* chunks of whole messages: at most block_target messages and about a level budget of rows */
-    const int64_t mcap = (int64_t)t->block_rows, ccap = 4 * mcap > 262144 ? 4 * mcap : 262144;
+    /* batches of BOOK_CHUNK whole blocks, cut where the writer cuts its blocks (block_extent over all the messages),
+       so the writer codes each batch straight from the conversion buffers, which hold one batch */
     int rc = AURA_OK;
     int64_t m0 = 0, c0 = 0;
     while (m0 < m && rc == AURA_OK) {
         int64_t m1 = m0, c1 = c0;
-        while (m1 < m && m1 - m0 < mcap && (m1 == m0 || c1 - c0 + gc[0][m1] + gc[1][m1] <= ccap)) {
-            c1 += gc[0][m1] + gc[1][m1];
-            m1++;
+        for (int b = 0; b < BOOK_CHUNK && m1 < m; b++) {
+            int64_t bp, bcn;
+            block_extent(sc, m, (const int64_t *const *)gc, m1, &bp, &bcn);
+            m1 += bp;
+            c1 += bcn;
         }
         int64_t nm = m1 - m0, nc = c1 - c0;
         if ((rc = cv_reserve(t, nm > nc ? nm : nc)) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
@@ -744,7 +842,9 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
         }
         if (rc != AURA_OK) break;
         const int64_t *g[2] = {gc[0] + m0, gc[1] + m0};
+        w->batch_ends_block = m1 < m;
         rc = aura_writer_write_batch(w, nm, nc, g, cin);
+        w->batch_ends_block = 0;
         if (rc != AURA_OK) { rc = terr(rc, "cannot code the book: %s", aura_strerror(rc)); break; }
         m0 = m1;
         c0 = c1;
@@ -815,8 +915,9 @@ static void plan_book_number(TypedIn *t, uint32_t c, int64_t n) {
     p->flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE | AURA_COL_F32);
     if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
         p->kind = AURA_KIND_FLOAT64;
-        p->scale = n == 0 ? 0 : ty == AURA_T_FLOAT64 ? aura_f64_decimal_scale((const double *)(const void *)s->data, NULL, n)
-                                                       : aura_f32_decimal_scale((const float *)(const void *)s->data, NULL, n);
+        p->scale = n == 0 ? 0 : t->bmemo && (t->bmemo[c] & 1) ? t->bscale[c] /* st_book_number checked it */
+                 : ty == AURA_T_FLOAT64 ? aura_f64_decimal_scale((const double *)(const void *)s->data, NULL, n)
+                                        : aura_f32_decimal_scale((const float *)(const void *)s->data, NULL, n);
         p->flags &= (uint8_t)~AURA_COL_UNSIGNED;
     }
 }
@@ -863,13 +964,14 @@ static int book_flat(AuraWriter *w, int *plain) {
     int rc = AURA_OK;
     uint8_t *numc = (uint8_t *)calloc(t->n, 1), *keys = (uint8_t *)calloc(t->n, 1), *parent = (uint8_t *)calloc(t->n, 1);
     uint8_t *is_ask = (uint8_t *)malloc((size_t)(n ? n : 1)), *clear = NULL;
+    uint8_t *cut = (uint8_t *)malloc((size_t)(n ? n : 1)), *scratch = (uint8_t *)malloc((size_t)(n ? n : 1));
     int64_t *starts = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1)), *gc[2] = {NULL, NULL};
     BookCol *bc = (BookCol *)calloc(t->n + 1, sizeof(BookCol));
     AuraDerived *d = (AuraDerived *)calloc(1, sizeof(AuraDerived));
-    if (!numc || !keys || !parent || !is_ask || !starts || !bc || !d) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+    if (!numc || !keys || !parent || !is_ask || !cut || !scratch || !starts || !bc || !d) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
 #define BOOK_FAIL(...) do { if (stated) { rc = terr(AURA_ERR_TYPE, __VA_ARGS__); } else { *plain = 1; } goto done; } while (0)
     /* number columns that can be prices or quantities (unstated) */
-    for (uint32_t c = 0; c < t->n; c++)
+    for (uint32_t c = 0; (side < 0 || px < 0 || qt < 0) && c < t->n; c++)
         if (!t->role[c] && (int32_t)c != ts && !(mono && mono[c]) && is_num_type(t->types[c].type) &&
             st_book_number(t, c, n, 0, why, sizeof why))
             numc[c] = 1;
@@ -899,7 +1001,7 @@ static int book_flat(AuraWriter *w, int *plain) {
     if (ts >= 0) keys[ts] = 1;
     for (uint32_t c = 0; c < t->n; c++)
         if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT || (mono && mono[c])) keys[c] = 1;
-    int64_t m = book_cut(t, n, keys, is_ask, starts);
+    int64_t m = book_cut(t, n, keys, is_ask, cut, starts);
     if (qt < 0) {
         /* the quantity: a number column >= 0 that is not the price; one that changes within a message before one
            that never does; then a quantity word in the name */
@@ -907,7 +1009,7 @@ static int book_flat(AuraWriter *w, int *plain) {
         for (uint32_t c = 0; c < t->n; c++) {
             if (!numc[c] || (int32_t)c == px || (int32_t)c == side || !st_book_number(t, c, n, 1, why, sizeof why)) continue;
             cnt++; pick = (int32_t)c;
-            if (!book_constant(t, c, starts, m)) { cnt_v++; pick_v = (int32_t)c; }
+            if (!book_constant(t, c, cut, n, scratch)) { cnt_v++; pick_v = (int32_t)c; }
         }
         why[0] = 0;
         if (cnt_v == 1) qt = pick_v;
@@ -916,7 +1018,7 @@ static int book_flat(AuraWriter *w, int *plain) {
             uint8_t *ok = (uint8_t *)calloc(t->n, 1);
             if (!ok) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
             for (uint32_t c = 0; c < t->n; c++)
-                ok[c] = numc[c] && (int32_t)c != px && (int32_t)c != side && (cnt_v == 0 || !book_constant(t, c, starts, m)) &&
+                ok[c] = numc[c] && (int32_t)c != px && (int32_t)c != side && (cnt_v == 0 || !book_constant(t, c, cut, n, scratch)) &&
                         st_book_number(t, c, n, 1, why, sizeof why);
             qt = by_name(t, ok, W_BOOK_QTY);
             free(ok);
@@ -939,12 +1041,17 @@ static int book_flat(AuraWriter *w, int *plain) {
         if (!cand || !pass) { free(cand); free(pass); rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
         int32_t pick = -1, cnt = 0;
         for (uint32_t c = 0; c < t->n; c++) {
-            if (t->role[c] || (int32_t)c == side || t->types[c].type != AURA_T_BOOL || !book_constant(t, c, starts, m)) continue;
-            int64_t rt = 0, mt = 0, rf = 0, mf = 0;
-            for (int64_t k = 0; k < m; k++) {
-                int64_t r = starts[k];
-                int on = !(t->st[c].nulls && t->st[c].nulls[r]) && t->st[c].data[r];
-                if (on) { mt++; rt += starts[k + 1] - r; } else { mf++; rf += starts[k + 1] - r; }
+            if (t->role[c] || (int32_t)c == side || t->types[c].type != AURA_T_BOOL) continue;
+            /* the messages with this column as one more message column (a snapshot flag is one: a snapshot and an
+               update at one time are two messages) */
+            memcpy(scratch, cut, (size_t)n);
+            st_changes(t, c, n, scratch);
+            int64_t rt = 0, mt = 0, rf = 0, mf = 0, r0 = 0;
+            for (int64_t r = 1; r <= n; r++) {
+                if (r < n && !scratch[r]) continue;
+                int on = !(t->st[c].nulls && t->st[c].nulls[r0]) && t->st[c].data[r0];
+                if (on) { mt++; rt += r - r0; } else { mf++; rf += r - r0; }
+                r0 = r;
             }
             if (!mt) continue;
             cand[c] = 1;
@@ -956,14 +1063,14 @@ static int book_flat(AuraWriter *w, int *plain) {
         else snap = by_name(t, cnt ? pass : cand, W_SNAPSHOT);
         free(cand);
         free(pass);
-        if (snap >= 0) { keys[snap] = 1; m = book_cut(t, n, keys, is_ask, starts); }
+        if (snap >= 0) { keys[snap] = 1; m = book_cut(t, n, keys, is_ask, cut, starts); }
     }
     /* message columns: the keys, then every other column constant within every message (not the side, price,
        quantity or a stated level field) */
     for (uint32_t c = 0; c < t->n; c++) parent[c] = keys[c];
     for (uint32_t c = 0; c < t->n; c++)
         if (!parent[c] && (int32_t)c != side && (int32_t)c != px && (int32_t)c != qt && t->role[c] != AURA_ROLE_LEVEL &&
-            n > 1 && book_constant(t, c, starts, m))
+            n > 1 && book_constant(t, c, cut, n, scratch))
             parent[c] = 2;
     /* level counts per message and side */
     gc[0] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(m ? m : 1));
@@ -992,6 +1099,15 @@ static int book_flat(AuraWriter *w, int *plain) {
     /* plans: message columns on their message rows, level columns on all rows */
     for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) {
         if ((int32_t)c == side) continue;
+        if ((int32_t)c == px || (int32_t)c == qt) { /* plan_book_number below; plan_column's float search is not needed */
+            TPlan *pp = &t->plan[c];
+            memset(pp, 0, sizeof *pp);
+            pp->kind = AURA_KIND_INT64;
+            pp->flags = (t->types[c].type == AURA_T_UINT8 || t->types[c].type == AURA_T_UINT16 ||
+                         t->types[c].type == AURA_T_UINT32) ? AURA_COL_UNSIGNED : 0;
+            if (t->types[c].type == AURA_T_DECIMAL) pp->scale = t->types[c].dec_scale;
+            continue;
+        }
         rc = plan_column(t, c, parent[c] ? m : n, 0, (int32_t)c == ts);
         if (!parent[c]) plan_level(t, c);
     }
@@ -1071,7 +1187,7 @@ static int book_flat(AuraWriter *w, int *plain) {
     rc = book_feed(w, bc, m, gc, NULL, NULL, NULL);
 #undef BOOK_FAIL
 done:
-    free(mono);
+    free(mono); free(cut); free(scratch);
     free(numc); free(keys); free(parent); free(is_ask); free(clear); free(starts); free(gc[0]); free(gc[1]); free(bc);
     free(d);
     return rc;

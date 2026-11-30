@@ -1503,39 +1503,40 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
     return AURA_OK;
 }
 
-/* One level column of a wide snapshot table (7.9): per kept message k (message pidx[k] of the decoded rows, whose
-   level rows start at mstart), the value of level e->level of side e->group of the stored level column; a level the
-   message does not have is null, or NaN in a float output when the table marked missing levels with NaN */
-static int out_level(const AuraFile *f, AuraResult *r, Dec *d, const AuraDerived *e, const int64_t *pidx, int64_t np,
-                     const int64_t *mstart, uint32_t flags, AuraArrayOut *o) {
+/* One level column of a wide snapshot table (7.9): per kept message k, the value of level e->level of side e->group
+   of the stored level column (its levels start at row base[g][k] of the decoded level rows, have[g][k] of them); a
+   level the message does not have is null, or NaN in a float output when the table marked missing levels with NaN */
+static int out_level(AuraResult *r, Dec *d, const AuraDerived *e, int64_t *const base[2], int64_t *const have[2],
+                     const int64_t least[2], int64_t np, uint32_t flags, AuraArrayOut *o) {
     const uint32_t c = e->column;
     const int f64 = (d->form[c] & AURA_OUT_F64) != 0;
     o->type = e->logical;
     o->values_type = f64 ? AURA_T_FLOAT64 : AURA_T_INT64;
     o->value_bytes = 8;
     o->length = np;
-    (void)f;
-    uint8_t *v = (uint8_t *)res_alloc(r, 8 * (size_t)(np ? np : 1));
-    uint8_t *nb = (uint8_t *)malloc((size_t)(np ? np : 1));
-    if (!v || !nb) { free(nb); return AURA_ERR_NOMEM; }
-    const uint8_t *src = (const uint8_t *)d->data[c];
-    const int nan = f64 && e->missing == AURA_MISSING_NAN;
+    int64_t *v = (int64_t *)res_alloc(r, 8 * (size_t)(np ? np : 1));
+    if (!v) return AURA_ERR_NOMEM;
+    const int64_t *src = (const int64_t *)d->data[c], *b = base[e->group], *h = have[e->group];
+    const int64_t lev = e->level;
     const double qnan = NAN;
-    for (int64_t k = 0; k < np; k++) {
-        const int64_t m = pidx ? pidx[k] : k;
-        const int64_t have = r->counts[e->group][k];
-        nb[k] = 0;
-        if ((int64_t)e->level < have) {
-            memcpy(v + 8 * k, src + 8 * (size_t)(mstart[m] + (e->group ? r->counts[0][k] : 0) + e->level), 8);
-        } else if (nan) {
-            memcpy(v + 8 * k, &qnan, 8);
-        } else {
-            if (f64) memcpy(v + 8 * k, &qnan, 8);
-            else memset(v + 8 * k, 0, 8);
-            nb[k] = 1;
+    int64_t fill = 0, absent = 0; /* a missing level: NaN in a float output, else 0 (under a null) */
+    if (f64) memcpy(&fill, &qnan, 8);
+    if (lev < least[e->group]) { /* every message has this level: a plain gather */
+        for (int64_t k = 0; k < np; k++) v[k] = src[b[k] + lev];
+    } else {
+        for (int64_t k = 0; k < np; k++) {
+            const int there = lev < h[k];
+            v[k] = there ? src[b[k] + lev] : fill;
+            absent += !there;
         }
     }
     o->values = v;
+    o->null_count = 0;
+    o->validity = NULL;
+    if (!absent || (f64 && e->missing == AURA_MISSING_NAN)) return AURA_OK;
+    uint8_t *nb = (uint8_t *)malloc((size_t)np);
+    if (!nb) return AURA_ERR_NOMEM;
+    for (int64_t k = 0; k < np; k++) nb[k] = (uint8_t)(lev >= h[k]);
     int rc = out_nulls(r, nb, np, flags, o);
     free(nb);
     return rc;
@@ -1555,6 +1556,8 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
     int long_runs = 0;             /* flat view: message values repeated in runs instead of gathered */
     uint8_t *fgrp = NULL;
     int64_t *mstart = NULL;        /* a wide snapshot table: the first level row of every decoded message */
+    int64_t *wbase[2] = {NULL, NULL};
+    int64_t wleast[2] = {INT64_MAX, INT64_MAX}; /* the fewest levels a kept message has on each side */
     AuraResult *r = result_new(P, P->ncols);
     if (!r) return AURA_ERR_NOMEM;
     const int wide = P->o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
@@ -1671,13 +1674,25 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         }
     }
     r->rows = flat ? nc : np;
+    if (wide) {
+        /* the first level row of each kept message's sides, for the level columns */
+        wbase[0] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(np ? np : 1));
+        wbase[1] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(np ? np : 1));
+        if (!wbase[0] || !wbase[1]) { rc = AURA_ERR_NOMEM; goto done; }
+        for (int64_t k = 0; k < np; k++) {
+            const int64_t m = pidx ? pidx[k] : k;
+            wbase[0][k] = mstart[m];
+            wbase[1][k] = mstart[m] + r->counts[0][k];
+            for (int g = 0; g < 2; g++) if (r->counts[g][k] < wleast[g]) wleast[g] = r->counts[g][k];
+        }
+    }
     for (uint32_t k = 0; k < P->ncols && rc == AURA_OK; k++) {
         uint32_t i = P->cols[k];
         if (i >= DERIVED_REF) {
             const AuraDerived *e = &f->derived[i - DERIVED_REF];
             if ((rc = set_name(r, k, e->name)) != AURA_OK) break;
             if (e->role == AURA_ROLE_SIDE && flat) rc = out_side(f, r, e, fgrp, nc, flags, &r->cols[k]);
-            else if (e->role == AURA_ROLE_LEVEL_VALUE && wide) rc = out_level(f, r, d, e, pidx, np, mstart, flags, &r->cols[k]);
+            else if (e->role == AURA_ROLE_LEVEL_VALUE && wide) rc = out_level(r, d, e, wbase, r->counts, wleast, np, flags, &r->cols[k]);
             else rc = terr(AURA_ERR_ARGS, "column '%s' is in the table view only", e->name);
             r->cols[k].column = s->num_columns + (i - DERIVED_REF);
             continue;
@@ -1695,6 +1710,8 @@ done:
     free(cidx);
     free(fmsg);
     free(mstart);
+    free(wbase[0]);
+    free(wbase[1]);
     if (rc != AURA_OK) { aura_result_free(r); return rc; }
     *out = r;
     return AURA_OK;

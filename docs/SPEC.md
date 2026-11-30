@@ -1354,7 +1354,7 @@ name words are one table in `planner.c`, general words only):
    message columns (a sequence number and a time that grow together cut the same messages).
 2. Side and price, together: a side candidate is a `BOOL`, integer, `STRING` or `BINARY` column without nulls that
    holds two values; a price candidate is a number column without nulls (integers, uint64 below 2^63, exact
-   decimal floats, decimals within int64). On the plan sample (the first `block_rows` rows) every row is compared
+   decimal floats, decimals within int64). On every row of the table, each row is compared
    with the price of the latest row of the other side value (equal prices skipped); a pair splits the side values
    when more of the comparisons of one value put it below, and more of the other's put it above, than a fair coin
    would: by more than three of its standard deviations (`k / 2 + 1.5 * sqrt(k)` of `k` comparisons). Its score is the smaller of those two shares; of the pairs that leave a quantity candidate (4), the one
@@ -1368,9 +1368,10 @@ name words are one table in `planner.c`, general words only):
 4. Quantity: the number column, other than the price, whose values are all `>= 0`; of several, the ones that change
    within some message (5) before the ones that never do, then the one with a quantity word (`qty`, `size`,
    `amount`, `quantity`, `volume`, `sz`), when there is exactly one.
-5. Snapshot flag: a `BOOL` column that is constant within every message, true on some, and whose true messages hold
-   more rows on average than its false ones (a snapshot lists whole sides); of several, the one with the word
-   `snapshot`. `AURA_ROLE_SNAPSHOT` with no column states that there is none.
+5. Snapshot flag: a `BOOL` column, true on some row, whose true messages hold more rows on average than its false
+   ones (a snapshot lists whole sides), the messages cut as in 7.2 with it as one more message column; of several
+   (or, when none passes, of all), the one with the word `snapshot`. `AURA_ROLE_SNAPSHOT` with no column states
+   that there is none.
 
 When the side, the price or the quantity cannot be found, or a found or stated column breaks what a book needs
 (below), the writer refuses the table with the reason if the caller stated a side, price or quantity, and else

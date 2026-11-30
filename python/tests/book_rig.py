@@ -585,6 +585,12 @@ def rename_case(case: G.Case, d: Path) -> dict[str, Any]:
     want = _roles_of(b)
     got = _roles_of(c)
     found = "plain" if not aura.info(c)["order_book"] else ("same" if got == want else "other")
+    if found == "other":  # other roles; the same book when every message's depth view is the same
+        k = min(depths_for(case))
+        dw, dg = aura.read(b, depth=k), aura.read(c, depth=k)
+        if all(n in dg and np.array_equal(_bits(np.asarray(dw[n])), _bits(np.asarray(dg[n])))
+               for n in ("bid_px", "bid_qty", "ask_px", "ask_qty")):
+            found = "same view"
     return {**stated, "unstated": found, "exact": exact, "want": want, "got": got}
 
 
@@ -606,7 +612,7 @@ def rename_sweep(first: int, count: int, d: Path) -> dict[str, Any]:
         p = case.desc
         cls = (f"cross={p['cross']} snap={'yes' if 'f' in case.table else 'no'} extra={p['extra']} "
                f"seq={bool(p['seq'])} decimal={p['decimal']}")
-        c = res["classes"].setdefault(cls, {"same": 0, "other": 0, "plain": 0})
+        c = res["classes"].setdefault(cls, {"same": 0, "same view": 0, "other": 0, "plain": 0})
         c[r["unstated"]] += 1
         if r["unstated"] == "other" and len(res.setdefault("other_examples", [])) < 20:
             res["other_examples"].append((s, r["want"], r["got"]))

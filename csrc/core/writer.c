@@ -234,6 +234,7 @@ struct AuraWriter {
     char          *tmp;        /*   until then (NULL once renamed) */
     int            no_fsync;   /* AURA_W_NO_FSYNC */
     AuraDerived   *derived;    /* schema.num_derived columns a book rebuilds (docs/SPEC.md 7.9), set by the book input */
+    int            batch_ends_block; /* the book input's batch ends where a block ends (block_extent of all its rows) */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -719,11 +720,29 @@ static int writer_apply_order(AuraWriter *w, const uint32_t *perm, AuraColIn *co
    holds block_target messages or the next message would overflow the level budget. With final == 0 the last,
    incomplete block is left alone; *p_end / *c_end report where coding stopped. The first block triggers the
    AUTO plan (on these arrays, which start at row 0 in that case) and the header. */
+/* The block that starts at message p0: block_target messages, or fewer when the next message would take it over
+   the level budget (max(4 * block_target, 262144) level rows; a single message may exceed it); *bp messages, *bc
+   level rows. The book input cuts its batches with it (book_input.c), so that they end where blocks end. */
+static void block_extent(const AuraSchema *s, int64_t parent_rows, const int64_t *const *group_counts, int64_t p0,
+                         int64_t *bp_out, int64_t *bc_out) {
+    const int64_t target_p = (int64_t)s->block_target;
+    const int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
+    int64_t bp = 0, bc = 0;
+    while (p0 + bp < parent_rows && bp < target_p) {
+        int64_t msg_c = 0;
+        for (int g = 0; g < s->num_groups; g++) msg_c += group_counts[g][p0 + bp];
+        if (bp > 0 && bc + msg_c > target_c) break;
+        bp++;
+        bc += msg_c;
+    }
+    *bp_out = bp;
+    *bc_out = bc;
+}
+
 static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                        const int64_t *const *group_counts, const AuraColIn *cols,
                        int64_t p0, int64_t c0, int final, int64_t *p_end, int64_t *c_end) {
     int64_t target_p = (int64_t)w->schema.block_target;
-    int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
 
     while (p0 < parent_rows) {
         if (w->schema.num_groups == 0 && w->header_written && w->hints_ready) {
@@ -771,15 +790,10 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         if (w->schema.num_groups == 0) {
             bp = (parent_rows - p0 < target_p) ? (parent_rows - p0) : target_p;
         } else {
-            while (p0 + bp < parent_rows && bp < target_p) {
-                int64_t msg_c = 0;
-                for (int g = 0; g < w->schema.num_groups; g++) msg_c += group_counts[g][p0 + bp];
-                if (bp > 0 && bc + msg_c > target_c) break;
-                bp++;
-                bc += msg_c;
-            }
+            block_extent(&w->schema, parent_rows, group_counts, p0, &bp, &bc);
         }
-        if (!final && bp < target_p && p0 + bp == parent_rows) break;
+        /* a block that ends with the rows may grow with the next batch, unless the caller knows it ends there */
+        if (!final && bp < target_p && p0 + bp == parent_rows && !w->batch_ends_block) break;
 
         if (!w->header_written) {
             int need_auto = 0;

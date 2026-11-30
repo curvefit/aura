@@ -226,6 +226,9 @@ struct TypedIn {
     uint8_t        side_text[2][AURA_MAX_NAME];
     struct BookWide *wide;        /* the layout of a wide snapshot table, found from the names and types */
     int            book;          /* the file is written as a book: no column reordering by the planner */
+    uint8_t       *bmemo;         /* book_input.c: per caller column, what st_book_number found (1 number, 2 not;
+                                     4 quantity, 8 not) and the exact decimal scale of a float column */
+    uint8_t       *bscale;
 };
 
 static void tstage_free(TStage *s) { free(s->data); free(s->offs); free(s->nulls); memset(s, 0, sizeof(*s)); }
@@ -251,6 +254,8 @@ static void typed_free(TypedIn *t) {
     free(t->tx_offs); free(t->tx_ids); free(t->tx_map); free(t->tx_bytes);
     free(t->tf_prev); free(t->tf_prev16);
     free(t->role);
+    free(t->bmemo);
+    free(t->bscale);
     book_wide_free(t->wide);
     free(t);
 }
@@ -1447,8 +1452,9 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
             } else {
                 memcpy(&o[r], (const uint8_t *)a->values + 8 * (size_t)(j0 + r), 8);
             }
-            /* without exceptions every value was seen by the plan and is exact; never round one */
-            if (!(sl->column_flags & AURA_COL_EXCEPTIONS) && !f64_ticks_exact(o[r], p10))
+            /* without exceptions every value was seen by the plan and is exact; never round one (a book planned every
+               row of the column: its plan has seen each value already) */
+            if (!(sl->column_flags & AURA_COL_EXCEPTIONS) && !t->book && !f64_ticks_exact(o[r], p10))
                 return terr(AURA_ERR_OVERFLOW, "internal error: column '%s' row %lld is not exact at %u decimals",
                             nm, (long long)(r0 + r), sl->scale);
         }

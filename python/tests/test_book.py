@@ -731,3 +731,25 @@ def test_a_notional_level_column_stays_predicted_when_levels_are_removed(decimal
     by = stored(b)
     assert by["notional"]["predictor"] == ("float_expr" if decimals is None else "product")
     assert by["notional"]["refers_to"] == ["price", "qty"] and by["notional"]["compressed_bytes"] < 64
+
+
+def test_a_snapshot_flag_is_found_when_an_update_shares_its_time():
+    """The role rule judges a snapshot candidate on the messages cut with it as a key: a snapshot and an update with
+    the same time are two messages, so the flag changes inside the time's rows and is still the snapshot flag
+    (docs/SPEC.md 7.9). Neutral names: only the values say it."""
+    rows = []
+    for t in range(60):
+        if t % 10 == 0:  # a snapshot of 5 + 5 levels, then an update at the same time
+            rows += [(t, 0, 100 - k, 1 + k, True) for k in range(5)] + [(t, 1, 101 + k, 1 + k, True) for k in range(5)]
+            rows += [(t, 1, 101, 9, False)]  # an ask after the asks: the same message without the flag as a key
+        else:
+            rows += [(t, t % 2, 100 if t % 2 == 0 else 101, t % 7 + 1, False)]
+    c = list(zip(*rows))
+    t = {"a": np.array(c[0], np.int64), "b": np.array(c[1], np.int8), "c": np.array(c[2], np.int64),
+         "d": np.array(c[3], np.int64), "e": np.array(c[4])}
+    b = aura.write_book(None, t)
+    roles = {x["name"]: x["role"] for x in aura.info(b)["stored_columns"]}
+    assert roles["e"] == "snapshot" and roles["c"] == "price" and roles["d"] == "quantity", roles
+    stated = aura.write_book(None, t, ts="a", side="b", price="c", qty="d", snapshot="e")
+    for k in ("bid_px", "bid_qty", "ask_px", "ask_qty"):
+        np.testing.assert_array_equal(aura.read(b, depth=5)[k], aura.read(stated, depth=5)[k])
