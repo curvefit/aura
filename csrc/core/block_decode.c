@@ -770,13 +770,12 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (f == FOLLOW_STEPS) {
                     simd_prefix_sum_i64(xv, n, seed0[i], items > 0 && is_const);
                 } else if (f == FOLLOW_CHANGES) {
-                    /* two values: a change swaps them */
-                    int64_t cur = seed0[i], t = seed0[i] ^ seed1[i];
-                    xv[0] = cur;
-                    for (int64_t k = 1; k < n; k++) {
-                        cur ^= t & (0 - (res_buf[k - 1] & 1));
-                        xv[k] = cur;
-                    }
+                    /* two values: a change swaps them. The parity of the changes up to each row is the prefix
+                       XOR of FLIP's kernel; then a select per row */
+                    const int64_t v0 = seed0[i], v1 = seed1[i];
+                    if (n > 1) memmove(res_buf + 1, res_buf, sizeof(int64_t) * (size_t)(n - 1));
+                    simd_prefix_xor_u8(res_buf, spc_buf, n, 0);
+                    for (int64_t k = 0; k < n; k++) xv[k] = spc_buf[k] ? v1 : v0;
                 } else {
                     /* the rule from the reference's moves; flag[k] marks the rows where it fails */
                     uint8_t *flag = spc_buf;
