@@ -1021,8 +1021,8 @@ static void plan_price_cand(const AuraSchema *s, uint32_t i, uint8_t op, uint16_
      the first later column of its series. For i, its neighbour j and the series column h before i: i before j
      costs i (on its own or from h) plus j (on its own or from i); j before i costs j (on its own or from h) plus
      i (on its own or from j); i moves behind j when the second is cheaper by at least 1% of i's own cost. The
-     pairs are estimated first (order-0, on 512 rows when the table has 16 columns or more, as the context search
-     does) and an estimated win is priced by the lane coder. A column moves at most once and never behind a
+     pairs are estimated first (order-0 on 512 rows, as the context search does on wide tables) and an estimated
+     win is priced by the lane coder, one lane per term: the plan the estimate picked. A column moves at most once and never behind a
      column that moves. Work for N columns: at most N^2/2 screens of 16 rows (each column stops at its
      neighbour), N pairs estimated (10 lanes each), the wins priced. */
 #define PLAN_LAG_SCREEN 16
@@ -1038,28 +1038,32 @@ static int lag_near(const AuraSchema *s, int64_t *const *sample, const int64_t *
     return near * 4 >= PLAN_LAG_SCREEN * 3;
 }
 
-/* cost of column i on its own, or from column a (DIFF, DIFF_PREV) when a is set: the estimate, or the lane coder */
-static double lag_cost(const AuraSchema *s, int64_t *const *sample, uint32_t i, int a, int64_t m, int64_t win_p,
-                       int priced, HistHT *ht, int64_t *r, uint8_t *spc) {
-    static const uint8_t own_ops[2] = {AURA_OP_RAW, AURA_OP_STEP}, ref_ops[2] = {AURA_OP_DIFF, AURA_OP_DIFF_PREV};
+/* The cheapest plan of column i by the order-0 estimate on m rows: on its own (RAW, STEP), or from column a (DIFF,
+   DIFF_PREV) when a is set; *op and *ref name it. With priced set, only that plan is priced by the lane coder on
+   the whole sample (the estimate picks, the coder confirms: one lane per term). */
+static double lag_cost(const AuraSchema *s, int64_t *const *sample, uint32_t i, int a, int64_t m_est, int64_t mp,
+                       int64_t win_p, int priced, HistHT *ht, int64_t *r, uint8_t *spc) {
+    static const uint8_t ops[4] = {AURA_OP_RAW, AURA_OP_STEP, AURA_OP_DIFF, AURA_OP_DIFF_PREV};
     double best = INFINITY;
+    int bk = 0;
     for (int k = 0; k < 4; k++) {
         if (k >= 2 && a < 0) break;
-        uint8_t op = k < 2 ? own_ops[k] : ref_ops[k - 2];
         uint16_t ra = k < 2 ? AURA_NO_COLUMN : (uint16_t)a;
-        if (priced) { plan_price_cand(s, i, op, ra, 0, sample, m, win_p, r, spc, &best); continue; }
-        plan_residuals(s, i, op, ra, AURA_NO_COLUMN, 0, sample, m, 0, r, spc);
-        double e = score_residuals(ht, r, plan_res_len(op, m));
-        if (e < best) best = e;
+        plan_residuals(s, i, ops[k], ra, AURA_NO_COLUMN, 0, sample, m_est, 0, r, spc);
+        double e = score_residuals(ht, r, plan_res_len(ops[k], m_est));
+        if (e < best) { best = e; bk = k; }
     }
-    return best;
+    if (!priced) return best;
+    double b = INFINITY;
+    plan_price_cand(s, i, ops[bk], bk < 2 ? AURA_NO_COLUMN : (uint16_t)a, 0, sample, mp, win_p, r, spc, &b);
+    return b;
 }
 
 static int plan_lag_order(const AuraSchema *s, int64_t *const *sample, const uint8_t *few, int64_t mp, int64_t win_p,
                           int64_t *r, uint8_t *spc, int32_t *after) {
     uint32_t nc = s->num_columns;
     if (mp < PLAN_LAG_SCREEN + 1) return 0;
-    int64_t m_est = (nc >= 16 && mp > 512) ? 512 : mp;
+    int64_t m_est = mp > 512 ? 512 : mp; /* the estimate's rows, as the context search on wide tables */
     int64_t rows[PLAN_LAG_SCREEN];
     for (int j = 0; j < PLAN_LAG_SCREEN; j++) rows[j] = 1 + (int64_t)j * (mp - 1) / PLAN_LAG_SCREEN;
     int32_t *next = (int32_t *)malloc(sizeof(int32_t) * nc), *prev = (int32_t *)malloc(sizeof(int32_t) * nc);
@@ -1081,12 +1085,11 @@ static int plan_lag_order(const AuraSchema *s, int64_t *const *sample, const uin
         if (j < 0 || after[i] >= 0 || after[j] >= 0 || target[i]) continue;
         double keep = 0, swap = 0, own_i = 0;
         for (int priced = 0; priced < 2; priced++) {
-            int64_t m = priced ? mp : m_est;
-            double ci_h = lag_cost(s, sample, i, h, m, win_p, priced, &ht, r, spc);
-            double cj_i = lag_cost(s, sample, (uint32_t)j, (int)i, m, win_p, priced, &ht, r, spc);
-            double cj_h = lag_cost(s, sample, (uint32_t)j, h, m, win_p, priced, &ht, r, spc);
-            double ci_j = lag_cost(s, sample, i, j, m, win_p, priced, &ht, r, spc);
-            own_i = lag_cost(s, sample, i, -1, m, win_p, priced, &ht, r, spc);
+            double ci_h = lag_cost(s, sample, i, h, m_est, mp, win_p, priced, &ht, r, spc);
+            double cj_i = lag_cost(s, sample, (uint32_t)j, (int)i, m_est, mp, win_p, priced, &ht, r, spc);
+            double cj_h = lag_cost(s, sample, (uint32_t)j, h, m_est, mp, win_p, priced, &ht, r, spc);
+            double ci_j = lag_cost(s, sample, i, j, m_est, mp, win_p, priced, &ht, r, spc);
+            own_i = lag_cost(s, sample, i, -1, m_est, mp, win_p, priced, &ht, r, spc);
             keep = ci_h + cj_i;
             swap = cj_h + ci_j;
             if (!(swap < keep - 0.01 * own_i)) break;
