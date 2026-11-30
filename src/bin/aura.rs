@@ -31,7 +31,8 @@ rows prints once with empty child fields.
 write options: --book (the table is an order book of level updates, one row per level: the core finds the
 roles not given), --ts C, --side C, --price C, --qty C, --snapshot C, --no-snapshot, --message C (a column
 whose change starts a message; may repeat), --no-fold (keep a wide snapshot table as plain columns),
---block-size N. A book whose roles cannot be found is written as a plain table; `aura info` says which.";
+--block-size N. A book whose roles the values and names do not decide is an error naming what to state;
+`aura info` lists each role as stated or found.";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
@@ -312,6 +313,9 @@ fn info(path: &Path) -> CliResult {
             })
             .collect();
         line(format!("Groups:       {}", groups.join(", ")));
+    }
+    for (role, how) in file.book_roles() {
+        line(format!("Book role:    {role}: {how}"));
     }
     let mut keys: Vec<String> = file.metadata().into_keys().collect();
     keys.sort();

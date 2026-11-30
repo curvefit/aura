@@ -111,6 +111,14 @@ pub const AURA_ROLE_QTY: u8 = 3;
 pub const AURA_ROLE_SNAPSHOT: u8 = 4;
 pub const AURA_ROLE_MESSAGE: u8 = 5;
 pub const AURA_ROLE_LEVEL: u8 = 6;
+pub const AURA_ROLE_TIME: u8 = 9;
+/// Role bits: a column the writer added for the book, and a role the writer found (nobody stated it).
+pub const AURA_ROLE_HIDDEN: u8 = 0x80;
+pub const AURA_ROLE_FOUND: u8 = 0x40;
+pub const AURA_ROLE_MASK: u8 = 0x3F;
+/// `AuraSchema::book_flags`: the caller stated the book has no snapshot flag / no time column.
+pub const AURA_BOOK_NO_SNAPSHOT: u8 = 0x01;
+pub const AURA_BOOK_NO_TIME: u8 = 0x02;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -125,6 +133,21 @@ pub struct AuraLogical {
     pub dec_scale: u8,
     pub fixed_width: u32,
     pub tz: [c_char; AURA_MAX_TZ + 1],
+}
+
+/// A column of the caller's table that a book rebuilds (`AuraDerived` of aura.h).
+#[repr(C)]
+pub struct AuraDerived {
+    pub name: [c_char; AURA_MAX_NAME],
+    pub logical: AuraLogical,
+    pub position: u32,
+    pub role: u8,
+    pub group: u8,
+    pub missing: u8,
+    pub column: u16,
+    pub level: u32,
+    pub value_len: [u8; 2],
+    pub value: [[u8; AURA_MAX_NAME]; 2],
 }
 
 impl AuraLogical {
@@ -227,6 +250,7 @@ pub struct AuraSchema {
     pub key_mode: u8,
     pub profile: u8,
     pub num_derived: u16,
+    pub book_flags: u8,
     pub group_names: [[c_char; AURA_MAX_NAME]; AURA_MAX_GROUPS],
     pub group_dirs: [i8; AURA_MAX_GROUPS],
     pub columns: [AuraColumn; AURA_MAX_COLUMNS],
@@ -525,6 +549,7 @@ extern "C" {
     pub fn aura_file_close(f: *mut AuraFile);
 
     pub fn aura_file_schema(f: *const AuraFile) -> *const AuraSchema;
+    pub fn aura_file_derived(f: *const AuraFile, k: u32) -> *const AuraDerived;
     pub fn aura_file_num_blocks(f: *const AuraFile) -> i64;
     pub fn aura_file_column_bytes(f: *const AuraFile, out: *mut i64) -> c_int;
     pub fn aura_file_parent_rows(f: *const AuraFile) -> i64;

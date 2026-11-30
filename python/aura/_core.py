@@ -90,8 +90,14 @@ AURA_V_NONE, AURA_V_INT, AURA_V_UINT, AURA_V_FLOAT, AURA_V_TEXT, AURA_V_TIME, AU
 AURA_REL_TIME, AURA_REL_SCALE, AURA_REL_ROLE = 1, 2, 3
 AURA_W_NO_TIME, AURA_W_BOOK, AURA_W_FOLD_OFF = 0x01, 0x04, 0x08
 # book roles (docs/SPEC.md 7.9)
-ROLE_NONE, ROLE_SIDE, ROLE_PRICE, ROLE_QTY, ROLE_SNAPSHOT, ROLE_MESSAGE, ROLE_LEVEL, ROLE_CLEAR, ROLE_LEVEL_VALUE = range(9)
-ROLE_HIDDEN = 0x80
+ROLE_NONE, ROLE_SIDE, ROLE_PRICE, ROLE_QTY, ROLE_SNAPSHOT, ROLE_MESSAGE, ROLE_LEVEL, ROLE_CLEAR, ROLE_LEVEL_VALUE, \
+    ROLE_TIME = range(10)
+ROLE_COUNT = 10
+ROLE_HIDDEN, ROLE_FOUND, ROLE_MASK = 0x80, 0x40, 0x3F
+BOOK_NO_SNAPSHOT, BOOK_NO_TIME = 0x01, 0x02
+EVIDENCE_NONE, EVIDENCE_STATED, EVIDENCE_VALUES, EVIDENCE_NAME = range(4)
+LAYOUT_NONE, LAYOUT_FLAT, LAYOUT_WIDE = range(3)
+SUGGEST_CANDIDATES = 8
 AURA_MISSING_NULL, AURA_MISSING_NAN, AURA_MISSING_NONE = range(3)
 AURA_VIEW_TABLE, AURA_VIEW_LEVELS, AURA_VIEW_DEPTH = range(3)
 AURA_OUT_BOOL_BYTES = 0x100
@@ -153,6 +159,7 @@ class AuraSchemaC(Structure):
         ("key_mode", c_uint8),
         ("profile", c_uint8),
         ("num_derived", c_uint16),
+        ("book_flags", c_uint8),
         ("group_names", (c_char * AURA_MAX_NAME) * AURA_MAX_GROUPS),
         ("group_dirs", c_int8 * AURA_MAX_GROUPS),
         ("columns", AuraColumnC * AURA_MAX_COLUMNS),
@@ -332,6 +339,17 @@ def _locate_lib() -> Path:
     return _build_from_source(csrc)
 
 
+class AuraBookSuggestionC(Structure):
+    _fields_ = [
+        ("layout", c_uint8),
+        ("column", c_int32 * ROLE_COUNT),
+        ("evidence", c_uint8 * ROLE_COUNT),
+        ("ncandidates", c_uint32 * ROLE_COUNT),
+        ("candidates", (c_int32 * SUGGEST_CANDIDATES) * ROLE_COUNT),
+        ("message", c_char * 512),
+    ]
+
+
 def load_lib() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
@@ -352,6 +370,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_writer_write_named.restype = c_int
     lib.aura_last_error.argtypes = []
     lib.aura_last_error.restype = c_char_p
+    lib.aura_writer_book_suggest.argtypes = [c_void_p, POINTER(AuraBookSuggestionC)]
+    lib.aura_writer_book_suggest.restype = c_int
     lib.aura_writer_finish.argtypes = [c_void_p]
     lib.aura_writer_finish.restype = c_int
     lib.aura_writer_buf_data.argtypes = [c_void_p, POINTER(c_int64)]

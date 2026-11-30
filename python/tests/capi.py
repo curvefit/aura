@@ -463,12 +463,14 @@ def header_columns(header, ncolumns):
         hold = h[p]; p += 1
         if hold == 3:
             p += 2
-        role = h[p]; p += 1
+        role = h[p] & 0x3F; p += 1  # without the found bit (0x40)
         if role == 1:  # the side: the bid and the ask value
             for _ in range(2):
                 ln, p = uv(h, p); p += ln
         else:  # a level value: column, group, level, missing
             p += 3; _, p = uv(h, p); p += 1
+    if nd:
+        p += 1  # the book flags
     assert p == len(h), (p, len(h))
     return ts_at, cols
 

@@ -288,6 +288,7 @@ The header fields, in order:
 | columns | | `num_columns` column descriptors (3.3) |
 | `num_derived` | `uv` | `0 ..= AURA_MAX_COLUMNS`: the derived columns of a book (7.9) |
 | derived columns | | `num_derived` derived column descriptors (7.9) |
+| `book_flags` | `u8` | only when `num_derived > 0`: bit `0x01` the caller stated the book has no snapshot flag, `0x02` no time column; other bits `0` (information for `info`, 7.9) |
 
 The header must be consumed exactly. Metadata keys and values are arbitrary bytes to the core. The
 reference reader keeps a key as a NUL-terminated string, so a key should not contain a NUL byte. Keys are
@@ -313,7 +314,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
 | `ctx_column` | `u16` | Context source column, or `0xFFFF` |
 | `cond_column` | `u16` | Condition column for `OMIT_WHEN_ZERO`, or `0xFFFF` |
-| `role` | `u8` | The column's book role (7.9): `0` none; `2` price, `3` quantity, `4` snapshot flag, `5` message column, `6` level field, `7` clear flag; bit `0x80` (`AURA_ROLE_HIDDEN`): the column is the book's own, not a column of the caller's table |
+| `role` | `u8` | The column's book role (7.9): `0` none; `2` price, `3` quantity, `4` snapshot flag, `5` message column, `6` level field, `7` clear flag, `9` time; bit `0x80` (`AURA_ROLE_HIDDEN`): the column is the book's own, not a column of the caller's table; bit `0x40` (`AURA_ROLE_FOUND`): the writer found the role, nobody stated it (information only: no reader decision depends on it) |
 
 `u16` fields are little-endian.
 
@@ -377,9 +378,10 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     width `1 ..= 64` (equal to the fixed width of a `FIXED_BINARY` column), `1 ..= 18` digit positions strictly
     increasing below the width, `0x30` in the template at each; a UUID spelling `<= 3`.
 20. Roles (7.9): a column with a role (`role != 0`) is in a book with `key_mode == AURA_KEY_GROUP_PRICE` and
-    `num_groups == 2`; role (without `0x80`) `2` only on the `LADDER` column, `3` only on a `STATE` column, `4` and
-    `5` only on the parent axis, `6` only on the child axis, `7` only on the `SNAP_CLEAR` column; no other role
-    value; `0x80` only with roles `2`, `3` and `7`.
+    `num_groups == 2`; role (without `0x80` and `0x40`) `2` only on the `LADDER` column, `3` only on a `STATE`
+    column, `4` and `5` only on the parent axis, `6` only on the child axis, `7` only on the `SNAP_CLEAR` column,
+    `9` only on the time column; no other role value (`0x40` alone is none); `0x80` only with roles `2`, `3` and
+    `7`. `book_flags` has no bit but `0x01` and `0x02`, and is `0` without derived columns.
 21. Derived columns (7.9): as given there.
 
 `aura_schema_add_column` (the explicit-schema writer) gives a column the plain type of its kind: `INT64`
@@ -1345,40 +1347,50 @@ A binding writes a book through the typed writer (1.5) with `AURA_W_BOOK`: the c
 `AURA_REL_TIME`). The writer holds every row until `aura_writer_finish`, then builds the book stream of 7.2 and
 stores, per column, its role (3.3). Nothing about the book is metadata; a reader needs no binding convention.
 
-**Roles nobody stated.** Found on the whole table in this order, from types and values first and names last (the
-name words are one table in `planner.c`, general words only):
+**Roles nobody stated.** A book call (`AURA_W_BOOK`) states the roles it knows; the writer decides the others on
+the whole table, from the types and values first and the names last (the name words are one table in `planner.c`,
+general words only). A role neither the values nor the names decide is an error that names the candidates and
+what to state; a book call never stores a plain table. `aura_writer_book_suggest` returns the same decision
+without writing: per role the column, its evidence (stated, by values, by name) and the candidates of a role left
+open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wide table, every role).
 
-1. Time: the typed writer's rule (1.5: the stated one, else the first `TIMESTAMP` column, else an integer or date
-   column with a time word in its name); else, of the integer and date columns without nulls whose values never
-   decrease and change at least once, the only one. When there are several, none is the time, and all of them are
-   message columns (a sequence number and a time that grow together cut the same messages).
-2. Side and price, together: a side candidate is a `BOOL`, integer, `STRING` or `BINARY` column without nulls that
-   holds two values; a price candidate is a number column without nulls (integers, uint64 below 2^63, exact
-   decimal floats, decimals within int64), judged on the first `max(block_rows, 65536)` rows (the default block; what is chosen
-   is then checked on every row). Each row is compared
-   with the price of the latest row of the other side value (equal prices skipped); a pair splits the side values
-   when more of the comparisons of one value put it below, and more of the other's put it above, than a fair coin
-   would: by more than three of its standard deviations (`k / 2 + 1.5 * sqrt(k)` of `k` comparisons). Its score is the smaller of those two shares; of the pairs that leave a quantity candidate (4), the one
-   with the best score is the side and the price, when exactly one pair has it. Else a side candidate with a side word in its name (`side`, `bid`, `ask`, `buy`, `sell`; also one with
-   a single value or none) and a price candidate with a price word (`price`, `px`), each when there is exactly one.
+1. Time: the stated one, or none stated (`AURA_W_NO_TIME`); else the candidates: `TIMESTAMP` columns and integer
+   or date columns without nulls that rise (more than 9 rises in 10 changes between rows). One candidate is the
+   time; of several (or, with none, of the integer, date and timestamp columns without nulls), the one whose
+   whole name is a time word (`ts`, `time`, `timestamp`, `datetime`, `date`, or a word ending in `time` or
+   `timestamp`), else the one with such a word in its name, each when there is exactly one; else not decided.
+   The other candidates are never prices or quantities.
+2. Side, price and quantity, together: a side candidate is a `BOOL`, integer, `STRING` or `BINARY` column without
+   nulls that holds two values; a price candidate is a number column without nulls (integers, uint64 below 2^63,
+   exact decimal floats, decimals within int64); a quantity candidate one whose values are all `>= 0`; judged on
+   the first `max(block_rows, 65536)` rows (the default block; what is chosen is then checked on every row). An
+   assignment (side, price, quantity) holds by the values when (a) the prices split the side's values: each row
+   compared with the price of the latest row of the other side value (equal prices skipped), more of the
+   comparisons of one value put it below, and more of the other's put it above, than a fair coin would, by more
+   than three of its standard deviations (`k / 2 + 1.5 * sqrt(k)` of `k` comparisons), and (b) the book those
+   three columns build stays uncrossed: of the rows after which both sides rest, most have the best bid below the
+   best ask. Exactly one assignment that holds decides all three, unless its price column has two values and its
+   side is a number (the side and the price could be read the other way round): then a side word or a price word
+   in their names decides, else nothing does. Of several that hold, the one whose three columns all have their
+   role's word (side `side`, `bid`, `ask`, `buy`, `sell`; price `price`, `px`; quantity `qty`, `size`, `amount`,
+   `quantity`, `volume`, `sz`; stated columns count as the best match) and the best such match, when exactly
+   one; of none, a side, a price and a quantity candidate each with its word, each when exactly one (a book of
+   one side, a book that crosses throughout).
 3. Which side value is bid: the stated pair; else text values that are a bid word (`bid`, `bids`, `b`, `buy`,
    `buys`) and an ask word (`ask`, `asks`, `a`, `sell`, `sells`, `s`, `offer`, `offers`), case-insensitive; else a
    `BOOL` column whose name has an ask word (`True` = ask) or a bid word (`True` = bid); else integers `0` and `1`
    (`0` = bid); else the prices as in 2 (the lower side is the bid). A one-valued side gives the other side the
-   word `ask` or `bid` (text), or the other value of `0` / `1` (`BOOL`, integers).
-4. Quantity: the number column, other than the price, whose values are all `>= 0`; of several, the ones that change
-   within some message (5) before the ones that never do, then the one with a quantity word (`qty`, `size`,
-   `amount`, `quantity`, `volume`, `sz`), when there is exactly one.
-5. Snapshot flag: a `BOOL` column, true on some row, whose true messages hold more rows on average than its false
-   ones (a snapshot lists whole sides), the messages cut as in 7.2 with it as one more message column; of several
-   (or, when none passes, of all), the one with the word `snapshot`. `AURA_ROLE_SNAPSHOT` with no column states
-   that there is none.
+   word `ask` or `bid` (text), or the other value of `0` / `1` (`BOOL`, integers). A side found by the prices whose
+   values say the other way round is an error.
+4. Snapshot flag: the candidates are the `BOOL` columns, other than the side, constant within every message and
+   true on some; one whose true messages hold more rows on average than its false ones (a snapshot lists whole
+   sides; the messages cut as in 7.2 with it as one more message column) is the flag when it is the only one;
+   of several (or, when none passes, of all candidates), the one with the word `snapshot`; no candidate: none
+   (by the values); else not decided. `AURA_ROLE_SNAPSHOT` with no column states that there is none.
 
-When the side, the price or the quantity cannot be found, or a found or stated column breaks what a book needs
-(below), the writer refuses the table with the reason if the caller stated a side, price or quantity, and else
-writes it as a plain table (1.5, planned from its first block as if it had been streamed): a role it cannot find
-costs size, never data. The table view always gives back the caller's table exactly; the depth view follows the
-roles the file holds.
+A plain write (no `AURA_W_BOOK`) never stores level updates as a book; it folds a wide snapshot table (below),
+whose levels its names decide, with the table's time column (1.5). The table view always gives back the caller's
+table exactly; the depth view follows the roles the file holds, and stated roles are what guarantees it.
 
 **What a book needs.** Side: no nulls, at most two values (or the two stated ones; others are refused), the bid
 and ask values different and, for text, at most 63 bytes. Price and quantity: no nulls; integers, uint64 below
@@ -1397,8 +1409,8 @@ quantity (`STATE` on the price, `DEPTH8`) and the other level columns (caller's 
 decimal scale without exceptions, the time without exceptions; the planner (5.4) chooses the rest, without
 reordering columns.
 
-**Wide snapshot tables.** A typed write without `AURA_W_FOLD_OFF` and without `AURA_W_BOOK` whose column names lay
-out one price and one quantity column per level and side is folded into a book: names (lower case) of the form
+**Wide snapshot tables.** A typed write without `AURA_W_FOLD_OFF` (with or without `AURA_W_BOOK`, when the latter
+states no side, price or quantity) whose column names lay out one price and one quantity column per level and side is folded into a book: names (lower case) of the form
 `<side>[s][sep]<n><seps><word>` (`bid_0_price`, `bids[0].price`, `bid0px`) or `<side>[s][sep]<word>[sep]<n>`
 (`bid_price_0`, `bp1`), side `bid`, `ask`, `b` or `a`, separators `[`, `]`, `.`, `_`, price words `price`, `px`,
 `p`, quantity words `size`, `qty`, `amount`, `quantity`, `volume`, `vol`, `sz`, `q`, `s`, `v`; the first form that
@@ -1406,7 +1418,8 @@ covers, per side, at least 2 levels with consecutive numbers, each with one pric
 prices of one type and all quantities of one type (`FLOAT64` or `INT64`, held plainly). Its rows are held until
 finish and folded when every missing level is null in price and quantity together (or, without any null, the
 canonical NaN `0x7FF8000000000000` in both), missing only at the deep end of its side, the quantities `>= 0`, and
-the present prices and quantities fit a book (as above; no price `INT64_MIN`); else the table is written as it is.
+the present prices and quantities fit a book (as above; no price `INT64_MIN`); else the table is written as it is
+(a book call: an error).
 Then every row is a message: its other columns are message columns (in the caller's order; the time by 1.5's rule
 among them), then a hidden `BOOL` `SNAP_CLEAR` column `is_snapshot` (role `7`, true on every row), and on the
 child axis the present levels, bids then asks, best first, in a hidden price (`price`, role `2`) and quantity
@@ -1421,7 +1434,7 @@ listed in the header after the column descriptors (3.2):
 | `name` | `uv` length `1 ..= 63`, then the bytes | unique among all columns |
 | `position` | `uv` | its place in the caller's table (3.4 rule 18) |
 | type | | the logical type, its parameters and `hold`, as in 3.3 (no text form) |
-| `role` | `u8` | `1` side, `8` level value |
+| `role` | `u8` | `1` side, `8` level value; with bit `0x40` when found (3.3) |
 | side: values | 2 times `uv` length `0 ..= 63`, then the bytes | the bid value, then the ask value, in the column's type: `BOOL` one byte `0` / `1`, integers 8 bytes little-endian, `STRING` / `BINARY` their bytes |
 | level value: `column` | `u16` | the stored column it comes from: the price (role `2`) or the quantity (role `3`) |
 | level value: `group` | `u8` | `0` bids, `1` asks |
@@ -1524,8 +1537,9 @@ stay reserved: the writer refuses them.
 
 The version byte is 9. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 8
 are not readable by this implementation and must be written again from their source (re-encoded). Version 9
-moves order books into the core (7.9): every column description ends with its `role` (3.3), the header lists the
-derived columns of a book after the columns (3.2), and the `aura:book` JSON of the Python binding is gone. Version 8
+moves order books into the core (7.9): every column description ends with its `role` (3.3, with the found bit
+`0x40` for a role the writer found), the header lists the derived columns of a book and its `book_flags` after the
+columns (3.2), and the `aura:book` JSON of the Python binding is gone. Version 8
 lets a `CODER_IL32` stream hold up to 1024 symbols at table log 11 or below (6.6; version 7 allowed 256), so a
 lane with more than 256 symbols can use the 32-way coder and its contexts. Version 7
 adds the predictor `FOLLOW` (16, 5.1) with its seeds (4.3). Version 6

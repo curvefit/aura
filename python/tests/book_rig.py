@@ -553,7 +553,7 @@ def _roles_of(path: Path) -> dict[str, Any]:
 
 def rename_case(case: G.Case, d: Path) -> dict[str, Any]:
     """A flat case written as given, then with its columns renamed c0..cN and shuffled, roles stated (same size up to
-    the name bytes, same plans), and with nothing stated (the core finds the roles, or writes a plain table)."""
+    the name bytes, same plans), and with nothing stated (the core finds the roles, or refuses naming what to state)."""
     import random
     names = list(case.table)
     order = list(range(len(names)))
@@ -575,14 +575,24 @@ def rename_case(case: G.Case, d: Path) -> dict[str, Any]:
     pa_ = sorted((x["predictor"], x["context"], x["compressed_bytes"]) for x in ia["stored_columns"])
     pb_ = sorted((x["predictor"], x["context"], x["compressed_bytes"]) for x in ib["stored_columns"])
     stated = {"size_beyond_names": a.stat().st_size - b.stat().st_size - dn, "same_plans": pa_ == pb_}
-    # nothing stated: only the block size and the profile
-    aura.write_book(c, t2, block_size=kw["block_size"], profile=kw["profile"])
+    # nothing stated: only the block size and the profile; a book, or an error naming what to state
+    want = _roles_of(b)
+    try:
+        aura.write_book(c, t2, block_size=kw["block_size"], profile=kw["profile"])
+    except (aura.AuraError, ValueError, TypeError) as e:
+        msg = str(e)
+        sug = aura.suggest_book(t2)
+        assert sug["message"] and sug["message"] in msg, (msg, sug)
+        undecided = sorted(k for k, v in sug["roles"].items() if v["evidence"] is None)
+        if "disagree" in msg:
+            undecided = ["side direction"]
+        return {**stated, "unstated": "error", "exact": True, "want": want, "got": {}, "error": msg,
+                "undecided": ",".join(undecided)}
     try:
         compare_tables(aura.read(c), t2, "unstated")
         exact = True
     except AssertionError:
         exact = False
-    want = _roles_of(b)
     got = _roles_of(c)
     found = "plain" if not aura.info(c)["order_book"] else ("same" if got == want else "other")
     if found == "other":  # other roles; the same book when every message's depth view is the same
@@ -612,10 +622,17 @@ def rename_sweep(first: int, count: int, d: Path) -> dict[str, Any]:
         p = case.desc
         cls = (f"cross={p['cross']} snap={'yes' if 'f' in case.table else 'no'} extra={p['extra']} "
                f"seq={bool(p['seq'])} decimal={p['decimal']}")
-        c = res["classes"].setdefault(cls, {"same": 0, "same view": 0, "other": 0, "plain": 0})
+        c = res["classes"].setdefault(cls, {"same": 0, "same view": 0, "other": 0, "plain": 0, "error": 0})
         c[r["unstated"]] += 1
-        if r["unstated"] == "other" and len(res.setdefault("other_examples", [])) < 20:
-            res["other_examples"].append((s, r["want"], r["got"]))
+        if r["unstated"] == "error":  # which roles the values and names left open
+            errs = res.setdefault("errors", {})
+            errs[r["undecided"]] = errs.get(r["undecided"], 0) + 1
+        if r["unstated"] in ("other", "same view"):  # which roles differ from the stated write
+            cause = ",".join(sorted(k for k in set(r["want"]) | set(r["got"]) if r["want"].get(k) != r["got"].get(k)))
+            causes = res.setdefault("causes", {}).setdefault(r["unstated"], {})
+            causes[cause] = causes.get(cause, 0) + 1
+            if r["unstated"] == "other" and len(res.setdefault("other_examples", [])) < 20:
+                res["other_examples"].append((s, r["want"], r["got"]))
     return res
 
 

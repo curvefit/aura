@@ -1,5 +1,6 @@
 //! Order books written through the core's book input (docs/SPEC.md 7.9): roles stated or found by the core, the
-//! same bytes whichever of them were stated when the core finds the same ones, a plain table when it finds none.
+//! same book whichever of them were stated when the core finds the same ones (the bytes differ only in the found
+//! bits `info` reports), an error naming what to state when it cannot decide them.
 
 use aura::{Batch, Book, Column, File, SideValue, WriteOptions};
 
@@ -48,7 +49,25 @@ fn stated_and_found_roles_give_the_same_book() {
         ),
     );
     let found = write(&b, &WriteOptions::new().book(Book::new()));
-    assert_eq!(stated, found, "the core finds the roles that were stated");
+    assert_eq!(stated.len(), found.len(), "the core finds the roles that were stated");
+    let (fs, ff) = (File::from_bytes(stated.clone()).unwrap(), File::from_bytes(found.clone()).unwrap());
+    assert_eq!(
+        format!("{:?}", fs.query().finish().unwrap().column("price").unwrap().as_i64()),
+        format!("{:?}", ff.query().finish().unwrap().column("price").unwrap().as_i64())
+    );
+    let bits = |v: Vec<f64>| v.into_iter().map(f64::to_bits).collect::<Vec<_>>();
+    assert_eq!(bits(fs.query().depth(3).unwrap().ask_px), bits(ff.query().depth(3).unwrap().ask_px));
+    let roles = |f: &File| f.book_roles().into_iter().map(|(r, h)| format!("{r}: {h}")).collect::<Vec<_>>();
+    assert_eq!(
+        roles(&fs),
+        ["time: 'ts' stated", "side: 'side' stated", "price: 'price' stated", "quantity: 'qty' stated",
+         "snapshot flag: none stated"]
+    );
+    assert_eq!(
+        roles(&ff),
+        ["time: 'ts' found", "side: 'side' found", "price: 'price' found", "quantity: 'qty' found",
+         "snapshot flag: none found"]
+    );
     let values = write(
         &b,
         &WriteOptions::new().book(
@@ -57,7 +76,7 @@ fn stated_and_found_roles_give_the_same_book() {
                 .side_values(SideValue::Text("bid".into()), SideValue::Text("ask".into())),
         ),
     );
-    assert_eq!(stated, values);
+    assert_eq!(stated.len(), values.len(), "the same book; only the found bits differ");
     let f = File::from_bytes(stated).unwrap();
     assert_eq!(f.schema().num_groups(), 2, "a two-sided book");
     let top = f.query().depth(1).unwrap();
@@ -66,7 +85,7 @@ fn stated_and_found_roles_give_the_same_book() {
 }
 
 #[test]
-fn a_table_without_a_book_is_written_as_it_is() {
+fn a_table_without_a_book_is_written_as_it_is_or_refused_as_a_book() {
     let b = Batch::new(vec![
         ("a", Column::Int64((0..100).collect())),
         (
@@ -75,13 +94,16 @@ fn a_table_without_a_book_is_written_as_it_is() {
         ),
     ])
     .unwrap();
-    let plain = write(&b, &WriteOptions::new());
-    assert_eq!(write(&b, &WriteOptions::new().book(Book::new())), plain);
+    let plain = File::from_bytes(write(&b, &WriteOptions::new())).unwrap();
+    assert_eq!(plain.schema().num_groups(), 0, "a plain write never guesses a book");
+    // a book asked for whose roles nothing decides: an error naming what to state, never a plain table
+    let e = aura::write_to_vec_with(&b, &WriteOptions::new().book(Book::new())).unwrap_err();
+    assert!(e.to_string().contains("state "), "{e}");
     // a stated role the table cannot fill is an error with the reason
     let e =
         aura::write_to_vec_with(&b, &WriteOptions::new().book(Book::new().side("a"))).unwrap_err();
     assert!(
-        e.to_string().contains("price") || e.to_string().contains("side"),
+        e.to_string().contains("state "),
         "{e}"
     );
 }

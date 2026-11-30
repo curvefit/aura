@@ -204,9 +204,15 @@ enum {
     AURA_ROLE_LEVEL    = 6, /* a level field: stored per level row even when it is constant within each message */
     AURA_ROLE_CLEAR    = 7, /* stored only: the SNAP_CLEAR column, non-zero on the messages that clear the book */
     AURA_ROLE_LEVEL_VALUE = 8, /* derived only: the price or quantity of one level of a wide snapshot table */
+    AURA_ROLE_TIME     = 9, /* stored only: the book's time column (the header's ts_column) */
     AURA_ROLE_COUNT
 };
 #define AURA_ROLE_HIDDEN 0x80 /* AuraColumn.role: stored for the book, not a column of the caller's table */
+#define AURA_ROLE_FOUND  0x40 /* AuraColumn.role, AuraDerived.role: the writer found this role, nobody stated it (an
+                                 information bit: reading does not depend on it) */
+#define AURA_ROLE_MASK   0x3F /* the role without the two bits above */
+/* AuraSchema.book_flags: what a book's caller stated there is none of */
+enum { AURA_BOOK_NO_SNAPSHOT = 0x01, AURA_BOOK_NO_TIME = 0x02 };
 
 /* A column of the caller's table that a book file does not store as a column but rebuilds from the book
    (docs/SPEC.md 7.9): the side of an update table (from each row's group), or one level column of a wide snapshot
@@ -215,7 +221,7 @@ typedef struct {
     char        name[AURA_MAX_NAME];
     AuraLogical logical;     /* the caller's type */
     uint32_t    position;
-    uint8_t     role;        /* AURA_ROLE_SIDE or AURA_ROLE_LEVEL_VALUE */
+    uint8_t     role;        /* AURA_ROLE_SIDE or AURA_ROLE_LEVEL_VALUE, with AURA_ROLE_FOUND */
     uint8_t     group;       /* LEVEL_VALUE: the side, 0 bids, 1 asks */
     uint8_t     missing;     /* LEVEL_VALUE: a level the message does not have reads as AURA_MISSING_* */
     uint16_t    column;      /* LEVEL_VALUE: the stored level column it comes from (the price or the quantity) */
@@ -258,6 +264,7 @@ typedef struct {
     uint8_t  profile;      /* AURA_PROFILE_* */
     uint16_t num_derived;  /* columns of the caller's table that are rebuilt from the book (AuraDerived): the column
                               positions are a permutation of 0 .. num_columns + num_derived - 1 */
+    uint8_t  book_flags;   /* a book's AURA_BOOK_*: stated, no column of that role (stored when num_derived > 0) */
     char     group_names[AURA_MAX_GROUPS][AURA_MAX_NAME];
     int8_t   group_dirs[AURA_MAX_GROUPS]; /* -1 descending (bids), +1 ascending (asks), 0 unordered */
     AuraColumn columns[AURA_MAX_COLUMNS];
@@ -439,7 +446,7 @@ typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } Au
 enum {
     AURA_W_BOOK     = 0x04, /* the table is a book of level updates (one row per level; docs/SPEC.md 7.9): every row is
                                held until aura_writer_finish, which finds the roles nobody stated, groups the rows into
-                               messages and codes the book; a table whose roles cannot be found is written as it is */
+                               messages and codes the book; roles that cannot be decided are an error naming them */
     AURA_W_FOLD_OFF = 0x08, /* never store a wide snapshot table (one price and one quantity column per level) as a
                                book; without it one is recognised from its column names and types and folded (7.9) */
     AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
@@ -477,6 +484,29 @@ int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
    across batches. aura_writer_finish of a writer that never got a batch fails ("nothing was written"). */
 int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
                              uint32_t ncolumns, int64_t rows);
+/* The roles the book input would use (docs/SPEC.md 7.9), without writing: on a writer opened with AURA_W_BOOK after its
+   batches and before aura_writer_finish (which may still follow). Per role the caller's column, how it was decided
+   and, for a role that could not be decided, the columns it could be. AURA_OK when every role is decided; otherwise
+   the error aura_writer_finish would give, whose text (aura_last_error, and `message`) names what is ambiguous and
+   what to state. */
+enum {
+    AURA_EVIDENCE_NONE   = 0, /* not decided */
+    AURA_EVIDENCE_STATED = 1, /* stated by the caller (a column, or that there is none) */
+    AURA_EVIDENCE_VALUES = 2, /* found from the types and values (also: no column could have the role) */
+    AURA_EVIDENCE_NAME   = 3  /* found by a name when the values did not decide */
+};
+enum { AURA_LAYOUT_NONE = 0, AURA_LAYOUT_FLAT = 1, AURA_LAYOUT_WIDE = 2 };
+#define AURA_SUGGEST_CANDIDATES 8
+typedef struct {
+    uint8_t  layout;                       /* AURA_LAYOUT_*: a wide snapshot table is laid out by its names */
+    int32_t  column[AURA_ROLE_COUNT];      /* by role (AURA_ROLE_TIME, _SIDE, _PRICE, _QTY, _SNAPSHOT): the caller's
+                                              column number, -1 none */
+    uint8_t  evidence[AURA_ROLE_COUNT];    /* AURA_EVIDENCE_* */
+    uint32_t ncandidates[AURA_ROLE_COUNT]; /* a role not decided: the columns it could be (at most 8 listed) */
+    int32_t  candidates[AURA_ROLE_COUNT][AURA_SUGGEST_CANDIDATES];
+    char     message[512];                 /* "" when every role is decided */
+} AuraBookSuggestion;
+int aura_writer_book_suggest(AuraWriter *w, AuraBookSuggestion *out);
 /* Text of the last failure on the calling thread ("" when the last call succeeded) */
 const char *aura_last_error(void);
 

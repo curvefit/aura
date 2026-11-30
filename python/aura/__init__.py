@@ -74,8 +74,19 @@ from ._core import (
     AURA_W_BOOK,
     AURA_W_FOLD_OFF,
     AURA_W_NO_TIME,
+    BOOK_NO_SNAPSHOT,
+    BOOK_NO_TIME,
+    EVIDENCE_NAME,
+    EVIDENCE_STATED,
+    EVIDENCE_VALUES,
+    LAYOUT_FLAT,
+    LAYOUT_WIDE,
     ROLE_CLEAR,
+    ROLE_FOUND,
     ROLE_HIDDEN,
+    ROLE_MASK,
+    ROLE_TIME,
+    AuraBookSuggestionC,
     ROLE_LEVEL,
     ROLE_LEVEL_VALUE,
     ROLE_MESSAGE,
@@ -109,6 +120,7 @@ __all__ = [
     "scan",
     "write",
     "write_book",
+    "suggest_book",
     "write_bytes",
 ]
 
@@ -414,7 +426,7 @@ def write_book(
     path: str | os.PathLike[str] | None,
     data: Any,
     *,
-    ts: str | None = None,
+    ts: str | None | bool = None,
     side: str | None = None,
     price: str | None = None,
     qty: str | None = None,
@@ -437,8 +449,10 @@ def write_book(
         top5 = aura.read("book.aura", start=t0, end=t1, depth=5)
         # {"ts": (n,), "bid_px": (n, 5), "bid_qty": (n, 5), "ask_px": (n, 5), "ask_qty": (n, 5)}
 
-    Columns are found by name (``ts``/``timestamp``, ``side``/``is_bid``, ``price``, ``qty``/``size``/
-    ``amount``, optional boolean ``is_snapshot``) or given explicitly. The side column may hold
+    Roles you state (``ts``, ``side``, ``price``, ``qty``, ``snapshot``) are what guarantees the depth and
+    replay views; roles you do not state are found from the data and listed by ``aura.info`` as "found".
+    A role the values and names do not decide is an error that says what to state (``aura.suggest_book``
+    shows the roles without writing); ``ts=False`` and ``snapshot=False`` state that there is none. The side column may hold
     ``"bid"``/``"ask"`` (or buy/sell, b/a), ``0``/``1`` (0 = bid), or a boolean whose name says which side
     is True (``is_bid``, ``is_ask``); for anything else pass ``side_values=(bid_value, ask_value)``.
     Rows are grouped into messages: a message is a run of rows with the same time (and the same values
@@ -455,6 +469,18 @@ def write_book(
 
     Returns None, or the file bytes when ``path`` is None.
     """
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
+    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles)
+    try:
+        w.write(data)
+        return w.finish()
+    except BaseException:
+        w.close()
+        raise
+
+
+def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: Any,
+                  message_columns: Sequence[str]) -> list[tuple[int, str | None, Any]]:
     if side_values is not None and (isinstance(side_values, (str, bytes)) or len(side_values) != 2):
         raise ValueError(f"side_values must be a pair (bid_value, ask_value), got {side_values!r}")
     roles: list[tuple[int, str | None, Any]] = [(r, c, None) for r, c in ((ROLE_SIDE, side), (ROLE_PRICE, price),
@@ -464,13 +490,55 @@ def write_book(
     if snapshot is not None:
         roles.append((ROLE_SNAPSHOT, snapshot if snapshot is not False else None, None))
     roles += [(ROLE_MESSAGE, c, None) for c in message_columns]
-    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles)
+    return roles
+
+
+_EVIDENCE = {EVIDENCE_STATED: "stated", EVIDENCE_VALUES: "by values", EVIDENCE_NAME: "by name"}
+
+
+def suggest_book(
+    data: Any,
+    *,
+    ts: str | None | bool = None,
+    side: str | None = None,
+    price: str | None = None,
+    qty: str | None = None,
+    snapshot: str | None | bool = None,
+    side_values: tuple[Any, Any] | None = None,
+    message_columns: Sequence[str] = (),
+) -> dict[str, Any]:
+    """The roles ``write_book`` would use for ``data``, without writing anything.
+
+    Returns ``{"layout": "flat" | "wide" | None, "roles": {role: {"column", "evidence", "candidates"}},
+    "message": str | None}`` for the roles ``time``, ``side``, ``price``, ``quantity`` and ``snapshot``:
+    ``column`` is the column (None: the book has none), ``evidence`` is ``"stated"``, ``"by values"``,
+    ``"by name"`` or None when the role could not be decided, and ``candidates`` lists the columns it
+    could be then. ``message`` is the error ``write_book`` would raise (what is ambiguous and what to
+    state), None when every role is decided. The keyword arguments are ``write_book``'s.
+    """
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
+    w = Writer(None, ts=ts, _roles=roles)
     try:
         w.write(data)
-        return w.finish()
-    except BaseException:
+        names = list(T.table_columns(data))
+        res = AuraBookSuggestionC()
+        rc = w._lib.aura_writer_book_suggest(w._ptr, byref(res))
+    finally:
         w.close()
-        raise
+    out: dict[str, Any] = {"layout": {LAYOUT_FLAT: "flat", LAYOUT_WIDE: "wide"}.get(res.layout), "roles": {},
+                           "message": res.message.decode("utf-8", errors="replace") if rc else None}
+    for r, k in ((ROLE_TIME, "time"), (ROLE_SIDE, "side"), (ROLE_PRICE, "price"), (ROLE_QTY, "quantity"),
+                 (ROLE_SNAPSHOT, "snapshot")):
+        if res.layout == LAYOUT_WIDE and r not in (ROLE_TIME, ROLE_PRICE, ROLE_QTY):
+            continue
+        c = int(res.column[r])
+        nc = min(int(res.ncandidates[r]), 8)
+        ev = _EVIDENCE.get(int(res.evidence[r]))
+        out["roles"][k] = {"column": names[c] if c >= 0 else None, "evidence": ev,
+                           "candidates": [names[int(res.candidates[r][j])] for j in range(nc)]}
+        if res.layout == LAYOUT_WIDE and r != ROLE_TIME:
+            out["roles"][k]["column"] = "levels"
+    return out
 
 
 # ======================================================================================================
@@ -600,7 +668,7 @@ class _File:
         self.derived = [self.lib.aura_file_derived(self.ptr, k).contents for k in range(int(self.sc.num_derived))]
         self.layout = "nested" if self.ngroups else None
         if self.derived:
-            self.layout = "flat" if self.derived[0].role == ROLE_SIDE else "wide"
+            self.layout = "flat" if self.derived[0].role & ROLE_MASK == ROLE_SIDE else "wide"
 
     def close(self) -> None:
         if self.ptr:
@@ -1243,7 +1311,35 @@ def _scan_blocks(source: Any, cols: list[str] | None, start: Any, end: Any, wher
 
 
 _ROLE_NAMES = {ROLE_SIDE: "side", ROLE_PRICE: "price", ROLE_QTY: "quantity", ROLE_SNAPSHOT: "snapshot",
-               ROLE_MESSAGE: "message", ROLE_LEVEL: "level", ROLE_CLEAR: "clear", ROLE_LEVEL_VALUE: "level value"}
+               ROLE_MESSAGE: "message", ROLE_LEVEL: "level", ROLE_CLEAR: "clear", ROLE_LEVEL_VALUE: "level value",
+               ROLE_TIME: "time"}
+
+
+def _book_roles(f: _File) -> dict[str, str]:
+    """Each role of a book with how it came to be: "'col' stated", "'col' found", "none stated", "none found"."""
+    how = lambda role: "found" if role & ROLE_FOUND else "stated"  # noqa: E731
+    flags = int(f.sc.book_flags)
+    out: dict[str, str] = {}
+    cols = [f.sc.columns[i] for i in range(f.ncolumns)]
+    by_role = {c.role & ROLE_MASK: (i, c) for i, c in enumerate(cols) if c.role}
+    if f.ts_idx is not None:
+        out["time"] = f"'{f.names[f.ts_idx]}' {how(cols[f.ts_idx].role)}"
+    else:
+        out["time"] = "none stated" if flags & BOOK_NO_TIME else "none found"
+    if f.layout == "flat":
+        e = f.derived[0]
+        out["side"] = f"'{e.name.decode('utf-8', errors='replace')}' {how(e.role)}"
+        for r, k in ((ROLE_PRICE, "price"), (ROLE_QTY, "quantity")):
+            i, c = by_role[r]
+            out[k] = f"'{f.names[i]}' {how(c.role)}"
+        if ROLE_SNAPSHOT in by_role:
+            i, c = by_role[ROLE_SNAPSHOT]
+            out["snapshot flag"] = f"'{f.names[i]}' {how(c.role)}"
+        else:
+            out["snapshot flag"] = "none stated" if flags & BOOK_NO_SNAPSHOT else "none found"
+    else:  # a wide snapshot table: the level columns by their names
+        out["levels"] = f"{len(f.derived)} level columns " + ("found" if f.derived[0].role & ROLE_FOUND else "stated")
+    return out
 
 
 def _table_columns_info(f: _File, stored: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1257,7 +1353,7 @@ def _table_columns_info(f: _File, stored: list[dict[str, Any]]) -> list[dict[str
             entries.append((int(f.sc.columns[i].position), by[f.names[i]]))
     for e in f.derived:
         name = e.name.decode("utf-8", errors="replace")
-        if e.role == ROLE_SIDE:
+        if e.role & ROLE_MASK == ROLE_SIDE:
             d = {"name": name, "type": T.logical_of(e.logical)[0], "storage": "group", "decimals": None,
                  "nullable": False, "exceptions": False, "level": "level", "predictor": None, "refers_to": [],
                  "context": None, "stored_as": "group counts", "compressed_bytes": None, "role": "side"}
@@ -1313,7 +1409,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
                 "refers_to": refs,
                 "context": name(3, int(sl.ctx_mode)).decode(),
                 "compressed_bytes": int(sizes[i]),
-                "role": _ROLE_NAMES.get(sl.role & ~ROLE_HIDDEN),
+                "role": _ROLE_NAMES.get(sl.role & ROLE_MASK),
             })
         flat_book = f.layout == "flat"
         stored = cols
@@ -1336,6 +1432,8 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
             out["levels"] = int(fi.level_rows)
             out["book_layout"] = f.layout
             out["stored_columns"] = stored
+        if f.derived:
+            out["book_roles"] = _book_roles(f)
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out

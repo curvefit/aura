@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pickle
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -202,7 +204,7 @@ def _derived_at(header: bytes, ncols: int) -> list[dict[str, int]]:
         d["position"] = p; _, p = capi.uv(h, p)
         d["type"] = p; p += 1  # the books here: bool, int64, double or text (no type parameters)
         d["hold"] = p; p += 1
-        d["role"] = p; role = h[p]; p += 1
+        d["role"] = p; role = h[p] & 0x3F; p += 1
         if role == 1:
             d["bid"] = p; ln, p = capi.uv(h, p); p += ln
             d["ask"] = p; ln, p = capi.uv(h, p); p += ln
@@ -242,7 +244,9 @@ def test_damaged_book_roles_are_reported_as_damage():
         "the side made a level value": (book, setb(lambda c, d: d[0]["role"], 8)),
         "a price role on the quantity": (book, setb(lambda c, d: c[names.index("qty")]["role"], 2)),
         "a hidden plain column": (book, setb(lambda c, d: c[names.index("n")]["role"], 0x80)),
-        "a role value past the table": (book, setb(lambda c, d: c[names.index("n")]["role"], 9)),
+        "a role value past the table": (book, setb(lambda c, d: c[names.index("n")]["role"], 10)),
+        "a time role off the time column": (book, setb(lambda c, d: c[names.index("n")]["role"], 9)),
+        "a found bit without a role": (book, setb(lambda c, d: c[names.index("n")]["role"], 0x40)),
         "the side at a column's position": (book, setb(lambda c, d: d[0]["position"], 0)),
         "a level value of another side": (wide, setb(lambda c, d: d[0]["group"], 1)),
         "a level value past the table": (wide, setb(lambda c, d: d[0]["level"], 7)),
@@ -255,6 +259,40 @@ def test_damaged_book_roles_are_reported_as_damage():
             with pytest.raises(aura.AuraError, match="damaged"):
                 call(bad)
                 print(what)  # names the mutant that was accepted
+
+
+def test_found_and_stated_bits_do_not_change_what_is_read():
+    """The found bit of a role (AURA_ROLE_FOUND, docs/SPEC.md 3.3) only informs: a file with every found bit flipped
+    reads the same table, levels and depth; only `info`'s book_roles says stated for found and found for stated."""
+    rng = np.random.default_rng(3)
+    n = 3000
+    s = rng.integers(0, 2, n)
+    flat = {"ts": np.cumsum(rng.integers(0, 2, n)).astype(np.int64), "side": np.where(s == 0, "bid", "ask").astype(object),
+            "price": np.where(s == 0, 1000 - rng.integers(1, 20, n), 1000 + rng.integers(1, 20, n)).astype(np.int64),
+            "qty": rng.integers(0, 50, n).astype(np.int64)}
+    wide = aura.write_bytes({"ts": np.arange(40), **{f"{sd}_{k}_{w}": np.full(40, (100 - k if sd == "bid" else 101 + k) if w == "price" else 1.0)
+                                                    for sd in ("bid", "ask") for k in range(3) for w in ("price", "size")}})
+    files = [aura.write_book(None, flat), aura.write_book(None, flat, ts="ts", side="side", price="price", qty="qty"), wide]
+
+    def flip(h, ts, cols):
+        for c in cols:
+            if h[c["role"]]:
+                h[c["role"]] ^= 0x40
+        for d in _derived_at(bytes(h), len(cols)):
+            h[d["role"]] ^= 0x40
+
+    for f in files:
+        g = _rewrite_header(f, flip)
+        assert g != f
+        a, b = aura.info(f), aura.info(g)
+        assert set(a["book_roles"]) == set(b["book_roles"])
+        for k, v in a["book_roles"].items():
+            if not v.startswith("none"):
+                assert b["book_roles"][k] != v
+        for kw in ({}, {"depth": 3}, {"nested": True}, {"replay": True}):
+            ra, rb = aura.read(f, **kw), aura.read(g, **kw)
+            assert pickle.dumps(ra) == pickle.dumps(rb), kw
+        assert pickle.dumps(list(aura.scan(f))) == pickle.dumps(list(aura.scan(g)))
 
 
 def test_values_outside_a_narrow_type_are_refused():

@@ -303,7 +303,7 @@ static int validate_schema(const AuraSchema *s) {
     /* Book roles (7.9): only in a two-sided book; each on the column it describes */
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
-        uint8_t r = sl->role & (uint8_t)~AURA_ROLE_HIDDEN;
+        uint8_t r = sl->role & AURA_ROLE_MASK;
         if (!sl->role) continue;
         if (s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
         switch (r) {
@@ -312,6 +312,7 @@ static int validate_schema(const AuraSchema *s) {
         case AURA_ROLE_SNAPSHOT: case AURA_ROLE_MESSAGE: if (sl->axis != 0) return AURA_ERR_SCHEMA; break;
         case AURA_ROLE_LEVEL: if (sl->axis != 1) return AURA_ERR_SCHEMA; break;
         case AURA_ROLE_CLEAR: if (!(sl->column_flags & AURA_COL_SNAP_CLEAR)) return AURA_ERR_SCHEMA; break;
+        case AURA_ROLE_TIME: if (s->ts_column != (int32_t)i) return AURA_ERR_SCHEMA; break;
         default: return AURA_ERR_SCHEMA; /* SIDE and LEVEL_VALUE are derived columns, never stored */
         }
         if ((sl->role & AURA_ROLE_HIDDEN) && r != AURA_ROLE_CLEAR && r != AURA_ROLE_PRICE && r != AURA_ROLE_QTY)
@@ -336,7 +337,8 @@ static int validate_schema(const AuraSchema *s) {
    snapshot table that describe, per side, the levels 0 .. L-1 of both the price and the quantity column once */
 static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t nd) {
     if (nd != s->num_derived) return AURA_ERR_SCHEMA;
-    if (!nd) return AURA_OK;
+    if (s->book_flags & ~(AURA_BOOK_NO_SNAPSHOT | AURA_BOOK_NO_TIME)) return AURA_ERR_SCHEMA;
+    if (!nd) return s->book_flags ? AURA_ERR_SCHEMA : AURA_OK;
     if (!d || s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
     const uint32_t npos = s->num_columns + nd;
     uint8_t *seen = (uint8_t *)calloc(npos, 1);
@@ -347,8 +349,8 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
     int64_t maxlev[2][2] = {{-1, -1}, {-1, -1}};
     int px = -1, qt = -1;
     for (uint32_t i = 0; i < s->num_columns; i++) {
-        if ((s->columns[i].role & ~AURA_ROLE_HIDDEN) == AURA_ROLE_PRICE) px = (int)i;
-        if ((s->columns[i].role & ~AURA_ROLE_HIDDEN) == AURA_ROLE_QTY) qt = (int)i;
+        if ((s->columns[i].role & AURA_ROLE_MASK) == AURA_ROLE_PRICE) px = (int)i;
+        if ((s->columns[i].role & AURA_ROLE_MASK) == AURA_ROLE_QTY) qt = (int)i;
     }
     for (uint32_t k = 0; k < nd && rc == AURA_OK; k++) {
         const AuraDerived *e = &d[k];
@@ -362,7 +364,8 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
             if (!strcmp(d[j].name, e->name)) rc = AURA_ERR_SCHEMA;
         if (rc != AURA_OK) break;
         const uint8_t t = e->logical.type;
-        if (e->role == AURA_ROLE_SIDE) {
+        const uint8_t role = e->role & (uint8_t)~AURA_ROLE_FOUND;
+        if (role == AURA_ROLE_SIDE) {
             sides++;
             int ok = e->logical.dec_width == 0;
             if (t == AURA_T_BOOL) {
@@ -387,7 +390,7 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
             }
             if (ok) ok = e->value_len[0] != e->value_len[1] || memcmp(e->value[0], e->value[1], e->value_len[0]) != 0;
             if (!ok || e->group || e->missing || e->level || e->column) rc = AURA_ERR_SCHEMA;
-        } else if (e->role == AURA_ROLE_LEVEL_VALUE) {
+        } else if (role == AURA_ROLE_LEVEL_VALUE) {
             levels++;
             int which = (int)e->column == px ? 0 : (int)e->column == qt ? 1 : -1;
             if (which < 0 || e->group > 1 || e->missing > AURA_MISSING_NONE || e->level >= AURA_MAX_MSG_LEVELS ||

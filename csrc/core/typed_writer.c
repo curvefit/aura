@@ -163,15 +163,22 @@ static int64_t utf8_bad(const uint8_t *s, int64_t n) {
 
 /* ---- The typed writer's state ---------------------------------------------------------------------------- */
 /* Rows held until the plan is made: values in their own width (BOOL one byte), text as int64 offsets + bytes
-   (fixed binary in its width), a null byte per row once a null was seen */
+   (fixed binary in its width), a null byte per row once a null was seen. A writer that holds every row (a book)
+   stages STRING / BINARY columns as ids instead: ids[r] indexes a dictionary of distinct values (offs: dn + 1
+   offsets into data), so equal text is an equal id (0 under a null). */
 typedef struct {
     uint8_t *data;
     int64_t  cap;      /* bytes */
     int64_t  nbytes;   /* text bytes */
-    int64_t *offs;     /* text: rows + 1 */
+    int64_t *offs;     /* text: rows + 1, or with ids the dictionary's dn + 1 */
     int64_t  ocap;
     uint8_t *nulls;
     int64_t  ncap;
+    int32_t *ids;      /* text staged as ids (book): one per row */
+    int64_t  idcap;
+    int64_t  dn;       /* entries of the dictionary */
+    uint32_t *ht;      /* its hash table: entry + 1, 0 empty */
+    int64_t  hcap;
 } TStage;
 
 /* How one column is stored (the representation step) */
@@ -221,6 +228,7 @@ struct TypedIn {
     int            hold_all;      /* AURA_W_BOOK, or a wide snapshot table to fold */
     uint8_t       *role;          /* per caller column: the role stated for it (AURA_ROLE_*), 0 none */
     uint8_t        none_snapshot; /* AURA_REL_ROLE SNAPSHOT with no column: the book has no snapshot flag */
+    AuraBookSuggestion *suggest;  /* aura_writer_book_suggest: decide the roles, write nothing */
     uint8_t        side_values;   /* the bid and ask values of the side were stated */
     AuraValue      side_v[2];     /* copies (text in side_text) */
     uint8_t        side_text[2][AURA_MAX_NAME];
@@ -231,7 +239,80 @@ struct TypedIn {
     uint8_t       *bscale;
 };
 
-static void tstage_free(TStage *s) { free(s->data); free(s->offs); free(s->nulls); memset(s, 0, sizeof(*s)); }
+static void tstage_free(TStage *s) {
+    free(s->data); free(s->offs); free(s->nulls); free(s->ids); free(s->ht);
+    memset(s, 0, sizeof(*s));
+}
+
+static int grow(void **p, int64_t *cap, int64_t need, size_t esz);
+
+/* The id of text p[0 .. len) in staged column s's dictionary, added when new; -1 when out of memory */
+static int64_t tstage_text_id(TStage *s, const uint8_t *p, int64_t len) {
+    if (2 * (s->dn + 1) > s->hcap) { /* grow and rehash */
+        int64_t nc = s->hcap ? 2 * s->hcap : 1024;
+        uint32_t *nh = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+        if (!nh) return -1;
+        for (int64_t k = 0; k < s->dn; k++) {
+            uint64_t j = dict_hash(s->data + s->offs[k], s->offs[k + 1] - s->offs[k]) & (uint64_t)(nc - 1);
+            while (nh[j]) j = (j + 1) & (uint64_t)(nc - 1);
+            nh[j] = (uint32_t)(k + 1);
+        }
+        free(s->ht);
+        s->ht = nh;
+        s->hcap = nc;
+    }
+    uint64_t j = dict_hash(len ? p : NULL, len) & (uint64_t)(s->hcap - 1);
+    for (;;) {
+        uint32_t e = s->ht[j];
+        if (!e) break;
+        int64_t k = (int64_t)e - 1, l = s->offs[k + 1] - s->offs[k];
+        if (l == len && (len == 0 || !memcmp(s->data + s->offs[k], p, (size_t)len))) return k;
+        j = (j + 1) & (uint64_t)(s->hcap - 1);
+    }
+    if (s->dn >= INT32_MAX - 1) return -1;
+    if (grow((void **)&s->offs, &s->ocap, s->dn + 2, sizeof(int64_t)) != AURA_OK ||
+        grow((void **)&s->data, &s->cap, s->nbytes + len + 1, 1) != AURA_OK)
+        return -1;
+    if (s->dn == 0) s->offs[0] = 0;
+    if (len) memcpy(s->data + s->nbytes, p, (size_t)len);
+    s->nbytes += len;
+    s->offs[s->dn + 1] = s->nbytes;
+    s->ht[j] = (uint32_t)(s->dn + 1);
+    return s->dn++;
+}
+
+/* Rows [j0, j0 + n) of text array a appended to staged column s as ids (at row `have`); a dictionary input's
+   entries are looked up once each */
+static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *ty, int64_t j0, int64_t n, int64_t have) {
+    if (grow((void **)&s->ids, &s->idcap, have + n, sizeof(int32_t)) != AURA_OK) return AURA_ERR_NOMEM;
+    if (!s->offs) { /* an empty dictionary: offs[0] = 0 */
+        if (grow((void **)&s->offs, &s->ocap, 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
+        s->offs[0] = 0;
+    }
+    int64_t *emap = NULL;
+    if (a->flags & AURA_IN_DICT) {
+        emap = (int64_t *)malloc(sizeof(int64_t) * (size_t)(a->dict_len + 1));
+        if (!emap) return AURA_ERR_NOMEM;
+        for (int64_t k = 0; k <= a->dict_len; k++) emap[k] = -1;
+    }
+    for (int64_t r = 0; r < n; r++) {
+        if (in_null(a, j0 + r)) { s->ids[have + r] = 0; continue; }
+        int32_t k = 0;
+        if (emap) {
+            memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
+            if (emap[k] >= 0) { s->ids[have + r] = (int32_t)emap[k]; continue; }
+        }
+        const uint8_t *p = NULL;
+        int64_t len = 0;
+        in_text(a, ty, j0 + r, &p, &len);
+        int64_t id = tstage_text_id(s, p, len);
+        if (id < 0) { free(emap); return AURA_ERR_NOMEM; }
+        if (emap) emap[k] = id;
+        s->ids[have + r] = (int32_t)id;
+    }
+    free(emap);
+    return AURA_OK;
+}
 
 /* The book input (book_input.c, after this module) */
 struct BookWide;
@@ -395,8 +476,12 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
         }
     }
     /* a book holds every row until finish; so does a table whose names and types lay out a wide snapshot table */
+    int flat_stated = t->side_values != 0;
+    for (uint32_t c = 0; c < t->n; c++)
+        flat_stated |= t->role[c] == AURA_ROLE_SIDE || t->role[c] == AURA_ROLE_PRICE || t->role[c] == AURA_ROLE_QTY;
+    if (!(t->flags & AURA_W_FOLD_OFF) && !flat_stated && (rc = book_wide_detect(t)) != AURA_OK)
+        return terr(rc, "out of memory");
     if (t->flags & AURA_W_BOOK) t->hold_all = 1;
-    else if (!(t->flags & AURA_W_FOLD_OFF) && (rc = book_wide_detect(t)) != AURA_OK) return terr(rc, "out of memory");
     return AURA_OK;
 }
 
@@ -591,6 +676,10 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
             for (int64_t r = 0; r < n; r++) s->nulls[have + r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r));
         }
         if (ty->type == AURA_T_NULL) continue;
+        if (lt_offsets(ty->type) && t->hold_all) { /* a book: text as ids of its distinct values */
+            if (tstage_text_ids(s, a, ty, j0, n, have) != AURA_OK) return AURA_ERR_NOMEM;
+            continue;
+        }
         if (lt_offsets(ty->type)) {
             if (grow((void **)&s->offs, &s->ocap, have + n + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
             if (have == 0) s->offs[0] = 0;
@@ -629,6 +718,14 @@ static void tstage_arrays(const TypedIn *t, AuraArrayIn *out) {
         out[i].validity = s->nulls;
         out[i].flags = AURA_IN_NULL_BYTES | (t->types[i].type == AURA_T_BOOL ? AURA_IN_BOOL_BYTES : 0) |
                        (lt_offsets(t->types[i].type) ? AURA_IN_OFFSETS64 : 0);
+        if (s->ids) { /* text as ids into the staged dictionary */
+            out[i].values = s->ids;
+            out[i].offsets = NULL;
+            out[i].dict_offsets = s->offs;
+            out[i].dict_bytes = s->data;
+            out[i].dict_len = s->dn;
+            out[i].flags |= AURA_IN_DICT;
+        }
     }
 }
 
@@ -842,7 +939,8 @@ static void plan_harmonize(TypedIn *t, int64_t n, int more, int32_t ts) {
 
 /* Staged row r of a text column (fixed binary: its width, no offsets) */
 static inline void stage_text(const TStage *s, uint32_t fw, int64_t r, const uint8_t **p, int64_t *len) {
-    if (s->offs) { *p = s->data + s->offs[r]; *len = s->offs[r + 1] - s->offs[r]; }
+    if (s->ids) { const int64_t k = s->ids[r]; *p = s->data + s->offs[k]; *len = s->offs[k + 1] - s->offs[k]; }
+    else if (s->offs) { *p = s->data + s->offs[r]; *len = s->offs[r + 1] - s->offs[r]; }
     else { *p = s->data + (size_t)r * fw; *len = fw; }
 }
 
@@ -1050,6 +1148,7 @@ static int stage_number(const TypedIn *t, uint32_t i, int64_t r, double *out) {
 static const uint8_t *stage_row(const TypedIn *t, uint32_t i, int64_t r, int64_t *len) {
     const TStage *s = &t->st[i];
     if (t->types[i].type == AURA_T_NULL || (s->nulls && s->nulls[r])) { *len = 0; return NULL; }
+    if (s->ids) { const int64_t k = s->ids[r]; *len = s->offs[k + 1] - s->offs[k]; return s->data + s->offs[k]; }
     if (s->offs) { *len = s->offs[r + 1] - s->offs[r]; return s->data + s->offs[r]; }
     uint32_t w = lt_width(&t->types[i]);
     *len = w;
@@ -1294,8 +1393,11 @@ static int typed_intern(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const 
     TypedIn *t = w->typed;
     if (a->flags & AURA_IN_DICT) {
         /* the dictionary entries the rows use, in the order of their first row */
+        /* tx_map is all zeros between calls (the entries a call sets are cleared at its end), so a large dictionary
+           given with every batch costs its used entries, not its size */
+        const int64_t had = t->tx_map_cap;
         if (grow((void **)&t->tx_map, &t->tx_map_cap, a->dict_len + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
-        memset(t->tx_map, 0, sizeof(int64_t) * (size_t)(a->dict_len + 1));
+        if (t->tx_map_cap > had) memset(t->tx_map + had, 0, sizeof(int64_t) * (size_t)(t->tx_map_cap - had));
         int64_t used = 0, bytes = 0;
         for (int64_t r = 0; r < n; r++) {
             if (in_null(a, j0 + r)) continue;
@@ -1332,6 +1434,12 @@ static int typed_intern(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const 
             int32_t k;
             memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
             ids[r] = t->tx_ids[-t->tx_map[k] - 1];
+        }
+        for (int64_t r = 0; r < n; r++) {
+            if (in_null(a, j0 + r)) continue;
+            int32_t k;
+            memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
+            t->tx_map[k] = 0;
         }
         return AURA_OK;
     }

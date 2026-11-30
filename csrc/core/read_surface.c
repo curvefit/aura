@@ -1209,7 +1209,7 @@ static int resolve_columns(const AuraFile *f, const AuraReadOptions *o, uint32_t
    wide snapshot table */
 static int book_layout(const AuraFile *f) {
     if (!f->schema.num_derived) return 0;
-    return f->derived[0].role == AURA_ROLE_SIDE ? 1 : 2;
+    return (f->derived[0].role & AURA_ROLE_MASK) == AURA_ROLE_SIDE ? 1 : 2;
 }
 
 static int is_book(const AuraFile *f) {
@@ -1277,7 +1277,7 @@ static int plan_open(const AuraFile *f, const AuraReadOptions *opt, ReadPlan *P,
     for (uint32_t k = 0; k < P->ncols; k++) {
         uint32_t c = P->cols[k];
         if (c < DERIVED_REF) mask_set(&P->want, c);
-        else if (f->derived[c - DERIVED_REF].role == AURA_ROLE_LEVEL_VALUE) mask_set(&P->want, f->derived[c - DERIVED_REF].column);
+        else if ((f->derived[c - DERIVED_REF].role & AURA_ROLE_MASK) == AURA_ROLE_LEVEL_VALUE) mask_set(&P->want, f->derived[c - DERIVED_REF].column);
     }
     if (P->W.active) mask_set(&P->want, (uint32_t)P->W.t.ts);
     return AURA_OK;
@@ -1691,8 +1691,8 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         if (i >= DERIVED_REF) {
             const AuraDerived *e = &f->derived[i - DERIVED_REF];
             if ((rc = set_name(r, k, e->name)) != AURA_OK) break;
-            if (e->role == AURA_ROLE_SIDE && flat) rc = out_side(f, r, e, fgrp, nc, flags, &r->cols[k]);
-            else if (e->role == AURA_ROLE_LEVEL_VALUE && wide) rc = out_level(r, d, e, wbase, r->counts, wleast, np, flags, &r->cols[k]);
+            if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE && flat) rc = out_side(f, r, e, fgrp, nc, flags, &r->cols[k]);
+            else if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_LEVEL_VALUE && wide) rc = out_level(r, d, e, wbase, r->counts, wleast, np, flags, &r->cols[k]);
             else rc = terr(AURA_ERR_ARGS, "column '%s' is in the table view only", e->name);
             r->cols[k].column = s->num_columns + (i - DERIVED_REF);
             continue;

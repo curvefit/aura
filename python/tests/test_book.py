@@ -178,11 +178,11 @@ def test_empty_and_single_row_books() -> None:
 def test_book_errors() -> None:
     flat, _ = simulate(50)
     top = aura.read(aura.write_book(None, flat), depth=5)
-    # nothing stated and no side column: the core cannot find the book and writes the table as it is
+    # nothing stated and no side column: a book call never stores a plain table; the error says what to state
     no_side = {k: v for k, v in flat.items() if k != "side"}
-    plain = aura.write_book(None, no_side)
-    assert not aura.info(plain)["order_book"]
-    assert all(np.array_equal(aura.read(plain)[k], v) for k, v in no_side.items())
+    with pytest.raises(ValueError, match="state side="):
+        aura.write_book(None, no_side)
+    assert aura.suggest_book(no_side)["message"].startswith("order book roles not found")
     # a side the names do not explain: the prices say which value is the bid (docs/SPEC.md 7.9)
     for side in (flat["side"] == 1, flat["side"] + 5):
         b = aura.write_book(None, {**flat, "side": side})

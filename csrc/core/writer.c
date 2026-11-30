@@ -323,7 +323,7 @@ static int writer_write_header(AuraWriter *w) {
         bw_uv(&hw, e->position);
         bw_logical_type(&hw, &e->logical);
         bw_u8(&hw, e->role);
-        if (e->role == AURA_ROLE_SIDE) {
+        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
             for (int v = 0; v < 2; v++) { bw_uv(&hw, e->value_len[v]); bw_bytes(&hw, e->value[v], e->value_len[v]); }
         } else {
             bw_u16le(&hw, e->column);
@@ -332,6 +332,7 @@ static int writer_write_header(AuraWriter *w) {
             bw_u8(&hw, e->missing);
         }
     }
+    if (w->schema.num_derived) bw_u8(&hw, w->schema.book_flags); /* what the caller stated there is none of */
     if (hw.err) { free(hw.data); return hw.err; }
 
     uint8_t prefix[16];

@@ -251,7 +251,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         e->position = (uint32_t)pos;
         if (br_logical_type(&hr, &e->logical) != AURA_OK) return AURA_ERR_CORRUPT;
         e->role = br_u8(&hr);
-        if (e->role == AURA_ROLE_SIDE) {
+        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
             for (int v = 0; v < 2; v++) {
                 uint64_t vl = br_uv(&hr);
                 if (hr.err || vl >= AURA_MAX_NAME || hr.end - hr.p < (int64_t)vl) return AURA_ERR_CORRUPT;
@@ -269,6 +269,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         }
         if (hr.err) return AURA_ERR_CORRUPT;
     }
+    if (f->schema.num_derived) f->schema.book_flags = br_u8(&hr);
 
     if (hr.err || hr.p != hr.end) return AURA_ERR_CORRUPT;
     if (validate_schema(&f->schema) != AURA_OK) return AURA_ERR_CORRUPT;
