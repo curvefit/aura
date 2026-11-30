@@ -430,18 +430,10 @@ double aura_plan_decode_ins(uint8_t pred_op, uint8_t pred_param, uint8_t ctx_mod
     return plan_form_ins(pred_op, pred_param) + plan_ctx_ins(ctx_mode);
 }
 
-/* The exchange rate, bits per row per instruction per row. 0.02 by default: a number reference (25.3 instructions
-   per row on a read of the column alone) costs half a bit per row, the charge the planner made by hand before and
-   on which the shallow dependency trees rest (test_causal_dag_caps_transitive_fan_in). The small profile values
-   size four times more (its old charge was an eighth of a bit per reference). At this rate the planner keeps the
-   relations accepted so far: a bar's open from the previous close (10.7 bits per row saved for 24 instructions) and
-   its notional from volume and price (10.5 for about 60), the derived ticker's index price from the mark price
-   (0.93 for 26.8). */
-#define PLAN_RATE_DEFAULT 0.02
-#define PLAN_RATE_SMALL   0.005
-static inline double plan_rate(const AuraSchema *s) {
-    return s->profile == AURA_PROFILE_SMALL ? PLAN_RATE_SMALL : PLAN_RATE_DEFAULT;
-}
+/* The exchange rate (work_rate, internal.h). At its default the planner keeps the relations accepted so far: a bar's
+   open from the previous close (10.7 bits per row saved for 24 instructions) and its notional from volume and price
+   (10.5 for about 60), the derived ticker's index price from the mark price (0.93 for 26.8). */
+static inline double plan_rate(const AuraSchema *s) { return work_rate(s->profile); }
 
 /* The one form the rate disagrees with, which keeps its old charge: FOLLOW's rule form with the gap lane is charged
    no reference. A read of the column alone decodes its reference (27.3 instructions per row against 0.6 for the

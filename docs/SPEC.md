@@ -834,7 +834,8 @@ x86-64 in the AVX2 pass; `python/tests/test_decode_cost.py` measures them again)
 DIFF_PREV -1.3, DELTA_DIFF 1.5, CLAMP -0.5, FLOAT_EXPR 2.1, SIGNED_STEP 13.0, PRODUCT 13.9, KEY_STEP 16.6,
 KEY_STATE 28.3, FOLLOW changes 0.6, gaps 2.5, flags 9.4; the own history 0), its context mode (ZERO2 2.9, SIGN3 3.8,
 DT_FLIP4 6.6, DT6 12.2, PRICE_PATH5 20.9; DEPTH8 25, not measured) and every column a read of it alone decodes
-(25.3 for a number column, 10.1 for a dictionary-id or boolean one). The residual lane's own decode cost is not
+(25.3 for a number column, 10.1 for a dictionary-id or boolean one). The lane coder's choice of rANS coder for a lane
+of more than 256 symbols (6.4) is made at the same rate. The residual lane's own decode cost is not
 charged: it goes with its size. At 0.02 a number reference costs half a bit per row, the charge made by hand
 before. One form keeps its old charge because the rate disagrees with it: FOLLOW's gap form is charged no
 reference (its column read alone decodes it, 27 instructions per row more than the changes form, for the 0.2 to
@@ -1009,8 +1010,9 @@ The reference writer uses `CODER_SHUF32` when `n >= 64`, `S_tot > 16`, the lane 
 and at most a quarter of the items fall outside the `H` hottest symbols (`H = 15` with one context, 3 with
 2..4 contexts). Its hot stream always uses table log 11 (`SHUF_TL`). It uses `CODER_IL32` when
 `n >= 64`, `S_tot <= 256` and the lane has at most 64 contexts; when `n >= 64`, `S_tot > 256` and the lane has
-at most 64 contexts it writes both `CODER_IL32` (table log at most 11) and `CODER_STATIC` and keeps the smaller
-(`CODER_IL32` on a tie); otherwise `CODER_STATIC`. A cold stream of at least 64 symbols is chosen the same way
+at most 64 contexts it writes both `CODER_IL32` (table log at most 11) and `CODER_STATIC` and keeps
+`CODER_STATIC` only when it is smaller by more than its extra decode work is worth at the writer's rate (5.4: 25.6
+instructions per item more than `CODER_IL32`, measured), else `CODER_IL32`; in the other cases `CODER_STATIC`. A cold stream of at least 64 symbols is chosen the same way
 (without contexts). These choices are not part of the format.
 
 ### 6.5 `L_BYTES16`
