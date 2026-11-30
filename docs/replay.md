@@ -207,6 +207,45 @@ alone.
 **Limits.** A read with several values refuses a block of 2^30 rows or more (`AURA_ERR_ARGS`; a source is 32
 bits). The file format is the same: a value is a column the file already stores per level.
 
+**Measured.** `bench/book_values.py BOOK.aura OUT.aura --values N` writes an update book again with N - 1
+generated value columns beside its quantity (an order count that changes while the quantity does not, a second
+quantity that is 0 on some resting levels; every row's index and quantity as in the book), and
+`bench/book_step.c` measures the forms on it, each checked on every row against a plain scan that keeps one book
+per value. The update book of the table further down (3,943,331 updates, at most 3,497 levels in a block), commit
+0f5e4f8, gcc 16.2, one core of an AMD Ryzen 7 5800X, 9 rounds, the machine shared with other jobs at load average
+29 to 31 (so cycles are high and move by a cycle or more between runs; instructions and branch misses do not).
+Per update row: cycles median / smallest, instructions, branch misses.
+
+| Values per level | 1 | 2 | 3 |
+|---|---|---|---|
+| Bytes per update row in the arrays | 6 | 10 | 14 |
+| The caller's book, bytes | 13,988 (a size per level) | 13,992 (a source per level) | 13,992 |
+| Decode into the arrays, every value | 48.1 / 42.7, 92.2, 0.115 | 77.7 / 74.3, 133.1, 0.173 | 107.5 / 99.1, 175.9, 0.181 |
+| Decode, `AURA_REPLAY_FIRST_VALUE` | the same read | 64.9 / 56.7, 115.2, 0.173 | 79.2 / 72.6, 140.0, 0.180 |
+| One by one, levels only (`aura_step_levels`; `aura_stepv`) | 5.3 / 4.6, 17.3, 0.021 | 4.4 / 3.9, 16.3, 0.021 | 4.6 / 4.5, 16.3, 0.021 |
+| One by one, every value at both bests read and used (`aura_step`; `aura_stepv` + 2 loads per value) | 6.9 / 5.9, 24.4, 0.022 | 9.2 / 7.5, 30.3, 0.022 | 11.3 / 10.9, 36.3, 0.022 |
+| Batched, 4,096 rows per call: levels, sizes (`aura_replay_book_rows`) and sources (`aura_replay_book_rows_src`) | 6.1 / 5.1, 12.7, 0.019 | 7.5 / 6.3, 15.0, 0.020 | 7.4 / 6.4, 15.0, 0.020 |
+| Batched: levels, sources and every value as arrays (`aura_replay_book_rows_values`) | | 9.3 / 8.2, 18.7, 0.020 | 11.4 / 8.2, 21.0, 0.021 |
+| Batched with sources, then `aura_replay_values_at` for every further value | | 14.9 / 13.7, 29.5, 0.021 | 19.9 / 18.1, 41.6, 0.022 |
+
+What the numbers say. The apply itself does not depend on the number of values: one store per row, and the
+batched call with sources costs 2.3 instructions more than the one-value call for any number of values. A value
+costs where it is read: 6 instructions per further value in the one-by-one loop (two loads and their use, plus
+what the compiler spills once the loop holds more pointers than it has registers for), 3.0 to 3.7 instructions
+per further value and row in `aura_replay_book_rows_values`, 13 to 15 in a second pass with
+`aura_replay_values_at`. The one-by-one loop with three values runs at about four instructions per cycle, so its
+36 instructions are 8 to 9 cycles at best here and 11 in the busy run of the table (six more runs of the same
+program, 3 or 5 rounds each at load 23 to 39: median 8.7 to 11.5, smallest 7.9 to 9.1). The loads are not what
+bounds it: a variant that reads all six values from the first value's array, which the loop has in the cache
+(32 instructions), was 0.6 to 1.3 cycles faster in the same runs.
+A caller that needs the values only at some rows (when a best changes, or once per message) should take
+the sources and read there: that form is 7.4 cycles for any number of values. In decode, a further value is its
+lane (23 to 25 instructions per row, which a read of the first value alone also pays, because the per-level
+columns of a file are coded against one book and are decoded together) plus 18 for its pass and its array.
+A block with a 64-bit value among 32-bit ones takes the same paths with that value read at the sources
+(`aura_replay_book_rows_values` on the same book with one generated 64-bit value: 18.0 cycles, 30.7
+instructions).
+
 ## Worked example
 
 A block with the prices 100, 101 (bids) and 102, 103 (asks): `bid_levels = 2`, `levels = 4`, `price =
