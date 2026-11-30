@@ -1,5 +1,9 @@
 name: CI
 
+# The fast set: runs on every push to main and every pull request (target: under 10 minutes). The slow set
+# (more sanitizer builds, the hostile-file tests, instruction-set cross checks, book sweep, wheels, benchmark smoke
+# run) is slow.yml: nightly, by hand, or on a pull request labelled run-slow.
+
 on:
   push:
     branches: [main]
@@ -31,11 +35,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release
       - run: cargo run --release --example quickstart
-      - name: Tests on the scalar code (AURA_ISA=scalar; tests/isa.rs compares every variant)
-        if: matrix.cc == 'gcc'
-        env:
-          AURA_ISA: scalar
-        run: cargo test --release
 
   python:
     name: Python ${{ matrix.python }}
@@ -54,23 +53,28 @@ jobs:
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
           cd "$RUNNER_TEMP" && AURA_EXPECT_ISA=avx2 python -m pytest -q tests
-      - name: Instruction-set variants against each other (test_isa.py ran above; timing for the log)
-        if: matrix.python == '3.13'
-        run: python python/tests/isa_bench.py --rows 1000000 --rounds 3
+
+  lint:
+    name: Python line cap (warn only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/python_line_cap.py
 
   sanitizers:
+    # the one sanitizer job of the fast set (x86-64, AVX2); the scalar build and the arm64 builds are in slow.yml
     name: C core under ASan + UBSan (AURA_ISA=${{ matrix.isa }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        isa: [scalar, avx2]
+        isa: [avx2]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install numpy pyarrow pytest
+      - run: pip install numpy pyarrow pytest pytest-xdist
       - name: Build the core with sanitizers
         run: |
           gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
@@ -84,7 +88,8 @@ jobs:
         run: |
           export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
-          PYTHONPATH=python python -m pytest -q -x python/tests
+          # four workers: the sanitized suite took 14 minutes on one, longer than the rest of the fast set together
+          PYTHONPATH=python python -m pytest -q -x -n 4 python/tests
 
   amalgamation:
     name: Single-file core (tools/amalgamate.py, gcc and clang)
@@ -104,36 +109,28 @@ jobs:
           done
       - name: Python tests against the gcc build (test_isa.py compares every variant)
         run: AURA_LIB="$RUNNER_TEMP/libaura_gcc.so" PYTHONPATH=python python -m pytest -q python/tests
-      - name: Identical output across variants, clang build
-        run: AURA_LIB="$RUNNER_TEMP/libaura_clang.so" PYTHONPATH=python python -m pytest -q python/tests/test_isa.py
 
   # ---------------------------------------------------------------- arm64: Apple Silicon and Linux arm64
   # One build holds the scalar and NEON variants and picks NEON at run time (AURA_ISA=scalar forces the
   # scalar code). The CRC32 and PMULL kernels are compiled as they are for Apple targets and from functions
-  # with target attributes elsewhere; either way they run when the CPU reports them. One Linux row enables
-  # them at compile time (-march=armv8.2-a+crypto).
+  # with target attributes elsewhere; either way they run when the CPU reports them. The scalar re-runs, the
+  # row that enables them at compile time (-march=armv8.2-a+crypto) and the NEON timing are in slow.yml.
 
   rust-arm64:
-    name: Rust (${{ matrix.os }}, ${{ matrix.cc }}${{ matrix.cflags && ', +crc +crypto' || '' }})
+    name: Rust (${{ matrix.os }}, ${{ matrix.cc }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            cc: clang
-          - os: macos-26
+          - os: macos-latest
             cc: clang
           - os: ubuntu-24.04-arm
             cc: gcc
           - os: ubuntu-24.04-arm
             cc: clang
-          - os: ubuntu-24.04-arm
-            cc: gcc
-            cflags: "-march=armv8.2-a+crypto"
     env:
       CC: ${{ matrix.cc }}
-      CFLAGS: ${{ matrix.cflags }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -141,39 +138,24 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.cc }}-${{ matrix.cflags }}
-      - name: Compiler and target features
-        run: |
-          $CC --version
-          $CC $CFLAGS -dM -E -x c /dev/null | grep -E '__aarch64__|__ARM_NEON |__ARM_FEATURE_(CRC32|AES|CRYPTO) ' || true
+          key: ${{ matrix.cc }}
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --release
       - run: cargo run --release --example quickstart
-      - name: Tests on the scalar code (AURA_ISA=scalar)
-        env:
-          AURA_ISA: scalar
-        run: cargo test --release
 
   python-arm64:
-    name: Python ${{ matrix.python }} (${{ matrix.os }}${{ matrix.cflags && ', +crc +crypto' || '' }})
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            python: "3.10"
-          - os: macos-26
+          - os: macos-latest
             python: "3.13"
           - os: ubuntu-24.04-arm
             python: "3.10"
           - os: ubuntu-24.04-arm
             python: "3.13"
-          - os: ubuntu-24.04-arm
-            python: "3.13"
-            cflags: "-march=armv8.2-a+crypto"
-    env:
-      CFLAGS: ${{ matrix.cflags }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -184,71 +166,3 @@ jobs:
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
           cd "$RUNNER_TEMP" && python -m pytest -q tests
-      - name: Instruction-set variants, NEON against scalar
-        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_isa.py
-      - name: Decode benchmark, NEON against scalar
-        run: PYTHONPATH=python python python/tests/isa_bench.py --rows 2000000 --rounds 5 --columns
-
-  sanitizers-arm64:
-    name: C core under ASan + UBSan (Linux arm64, ${{ matrix.build }}, AURA_ISA=${{ matrix.isa }})
-    runs-on: ubuntu-24.04-arm
-    # the whole suite under ASan on the hosted ARM runner took 38 minutes before the planner-relation tests
-    # were added and was cancelled at 40 with them; the fast/slow split of the suite will bring this down
-    timeout-minutes: 80
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - build: default
-            flags: ""
-            isa: neon
-          - build: crc32+pmull at compile time
-            flags: "-march=armv8.2-a+crypto"
-            isa: neon
-          - build: default
-            flags: ""
-            isa: scalar
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - run: pip install numpy pyarrow pytest
-      - name: Build the core with sanitizers
-        run: |
-          gcc -O1 -g -std=c11 -fPIC -shared -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-              -fno-omit-frame-pointer ${{ matrix.flags }} -Icsrc csrc/aura.c -o "$RUNNER_TEMP/libaura_san.so" -lpthread -lm
-      - name: Run the test suite against it
-        env:
-          AURA_ISA: ${{ matrix.isa }}
-          ASAN_OPTIONS: detect_leaks=0
-          UBSAN_OPTIONS: print_stacktrace=1
-          PYTHONMALLOC: malloc
-        run: |
-          export AURA_LIB="$RUNNER_TEMP/libaura_san.so"
-          export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
-          # --capture=sys: a sanitizer report (written to fd 2 just before the process exits) reaches the log
-          PYTHONUNBUFFERED=1 PYTHONPATH=python python -m pytest -v -x --capture=sys --durations=25 python/tests
-
-  wheels-arm64:
-    name: Wheels (${{ matrix.os }}, ${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            arch: arm64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pypa/cibuildwheel@v4.3.5
-        env:
-          CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_BUILD: "cp310-* cp314-*"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheels-${{ matrix.os }}-${{ matrix.arch }}
-          path: wheelhouse/*.whl
-          retention-days: 7

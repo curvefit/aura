@@ -24,7 +24,7 @@ its own cannot see it. Aura's writer finds relationships like these in the data 
 column names or hints, and stores only what they fail to predict. Files are split into independent,
 checksummed blocks indexed by time, so a reader decodes only the blocks and columns it needs.
 
-The codec is one C11 file with no dependencies. On top of it sit a Python package, a Rust crate and
+The codec is one file of C11 with GCC/Clang builtins and no dependencies. On top of it sit a Python package, a Rust crate and
 an `aura` command-line tool.
 
 [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Features](#features) ·
@@ -152,7 +152,7 @@ little to exploit, so expect it to land close to Parquet there.
 
 ## Quickstart
 
-Aura is not on PyPI or crates.io yet. Build it from a clone; you need a C11 compiler (gcc or clang).
+Aura is not on PyPI or crates.io yet. Build it from a clone; you need gcc or clang (the core is C11 with GCC/Clang builtins).
 
 ```bash
 git clone https://github.com/curvefit/aura && cd aura

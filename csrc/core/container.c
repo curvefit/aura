@@ -380,11 +380,18 @@ static int file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int v
 static int file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (!out || !path) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
-    int fd = open(path, O_RDONLY);
+    /* O_NONBLOCK: opening a FIFO read-only would otherwise wait for a writer before the type could be checked;
+       it has no effect on a regular file */
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return AURA_ERR_IO;
     struct stat st;
-    if (fstat(fd, &st) != 0) { close(fd); return AURA_ERR_IO; }
+    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return AURA_ERR_IO; }
     if (S_ISDIR(st.st_mode)) { close(fd); errno = EISDIR; return AURA_ERR_IO; }
+    /* only a regular file can be mapped and has a size that means anything (a symlink to one is followed by open) */
+    if (!S_ISREG(st.st_mode)) { close(fd); errno = ENOTSUP; return AURA_ERR_IO; }
+    /* A file that another process truncates after this point makes reads of the mapped pages past the new end
+       fail with SIGBUS: mmap cannot be made safe against that, and this code does not try (docs/SPEC.md, "Opening
+       a file"). Bytes that change in place are caught by the block checksums; a file that shrinks is not. */
     if (st.st_size < AURA_MIN_FILE) { close(fd); return AURA_ERR_CORRUPT; }
     void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
@@ -408,6 +415,9 @@ static int open_failure(int rc, const uint8_t *head, int64_t len, const uint8_t 
         return terr(rc, "cannot read %s: AURA_ISA names an instruction set this CPU or build does not have (it has: "
                         "%s)", what, aura_isa_list());
     if (rc == AURA_ERR_NOMEM) return terr(rc, "cannot read %s: out of memory", what);
+    if (rc == AURA_ERR_CORRUPT && len >= 4 && len < AURA_MIN_FILE && memcmp(head, "AURA", 4) == 0)
+        return terr(rc, "cannot read %s: it is truncated (%lld bytes; an Aura file has at least %d: the 16-byte prefix "
+                        "and the %d-byte trailer)", what, (long long)len, AURA_MIN_FILE, AURA_TRAILER_LEN);
     if (len < 16 || memcmp(head, "AURA", 4) != 0)
         return terr(AURA_ERR_CORRUPT, len ? "%s is not an Aura file (it does not start with the bytes 'AURA')%s"
                                           : "%s is empty, not an Aura file%s", what, hint);
@@ -447,6 +457,8 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     snprintf(what, sizeof what, "'%.580s'", path);
     if (rc == AURA_ERR_IO) {
         int e = errno;
+        if (e == ENOTSUP)
+            return terr(rc, "%s is not a regular file (a FIFO, device or socket), not an Aura file", what);
         return terr(rc, e == ENOENT ? "no such file: %s" : e == EISDIR ? "%s is a directory, not an Aura file"
                                                                        : "cannot read %s: %s", what, strerror(e));
     }

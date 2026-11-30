@@ -18,7 +18,7 @@ file, is always a bug.
 | Path | What it is |
 | :--- | :--- |
 | `csrc/aura.h` | The public C API. |
-| `csrc/aura.c`, `csrc/core/` | The codec in C11, no dependencies: `aura.c` is a unity file that includes the modules under `core/` (see below). |
+| `csrc/aura.c`, `csrc/core/` | The codec in C11 with GCC/Clang builtins, no dependencies: `aura.c` is a unity file that includes the modules under `core/` (see below). |
 | `tools/amalgamate.py` | Writes the single-file core for distribution (`dist/aura.c` and `dist/aura.h`). |
 | `python/aura/` | Python binding (ctypes). Type mapping, Arrow and pandas input, order-book helpers. |
 | `python/tests/` | Python tests. `capi.py` and `test_core.py` drive the C API directly. |
@@ -99,6 +99,26 @@ done
 `--param=asan-use-after-return=0` keeps ASan's fake stack (32-byte aligned frames) away from the AVX-512
 kernels' 64-byte stack columns.
 
+### Continuous integration
+
+Two workflows run on GitHub's standard hosted runners.
+
+- `ci.yml`, the fast set, runs on every push to `main` and every pull request (target: under 10 minutes):
+  build and tests on Linux x86-64, Linux arm64 and `macos-latest` (Apple Silicon) with the Rust and Python
+  bindings, gcc and clang with `-Werror`, the single-file build, `cargo fmt` and clippy, and one sanitizer build
+  (ASan + UBSan, x86-64, AVX2) so a memory error stops a pull request. It also prints the size of the Python
+  package against its soft cap (`tools/python_line_cap.py`: warns above 600 lines, would fail above 800;
+  warn only for now, set `ENFORCE = True` in that file to make it fail).
+- `slow.yml`, the slow set: the other sanitizer builds (x86-64 scalar and three on arm64), the hostile-file tests
+  under sanitizers, the whole suites on the scalar code and every instruction-set comparison, the order-book
+  sweep, wheels and a benchmark smoke run (`bench/run.py --only t01_pub_trades`, no timing claims). It runs
+  nightly on `main`, by hand, and on a pull request that carries the label `run-slow`.
+
+To run the slow set on a branch before merging (for example after a format change): add the label `run-slow` to
+the pull request (each later push runs it again), or run `gh workflow run slow.yml --ref <branch>` (Actions >
+Slow > Run workflow). The by-hand route needs `slow.yml` to be on `main` already. A format change should have a
+green slow run before it is merged.
+
 ### Instruction sets
 
 One build of the core holds every instruction-set variant of its CPU family: scalar, AVX2 and AVX-512 on
@@ -112,7 +132,7 @@ A kernel must give exactly the result of the scalar code, for any input, includi
 `python/tests/test_isa.py` (and `tests/isa.rs` for the Rust binding) writes the same tables under every
 variant the machine runs, requires byte-identical files, and reads every file under every variant;
 `python/tests/isa_bench.py` times the variants against each other. CI runs them on x86-64, Linux arm64 and
-macOS arm64.
+macOS arm64 (`test_isa.py` and `tests/isa.rs` in the fast set; the scalar re-runs of the whole suites and the timing in the slow set).
 
 ## Changes
 
