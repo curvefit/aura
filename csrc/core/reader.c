@@ -515,9 +515,9 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     if (lad < 0 || st < 0 || s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
     AuraReplay *r = (AuraReplay *)calloc(1, sizeof(AuraReplay));
     if (!r) return AURA_ERR_NOMEM;
-    /* The values: the STATE columns in column order (the first is the quantity and always one), without the ones
-       the flags leave out and the ones whose stored numbers are not the whole column (exceptions). Every other
-       column of the level axis but the price is stored per row: the file has no starting value for it. */
+    /* The values: the STATE columns in column order (the first is the quantity and always one; a STATE column has
+       neither nulls nor exceptions, aura_schema_validate), without the ones the flags leave out. Every other column
+       of the level axis but the price is stored per row: the file has no starting value for it. */
     ReplayOutT ro;
     memset(&ro, 0, sizeof(ro));
     for (uint32_t i = 0, sc = 0; i < s->num_columns; i++) {
@@ -527,8 +527,7 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
             continue;
         }
         if (sc >= MAX_STATE_COLS) break; /* a schema holds at most MAX_STATE_COLS (aura_schema_validate) */
-        if (sc > 0 && (sl->column_flags & AURA_COL_EXCEPTIONS)) r->cstate[i] = AURA_REPLAY_COL_EXCEPTIONS;
-        else if (sc > 0 && (flags & AURA_REPLAY_SKIP_VALUE(sc))) r->cstate[i] = AURA_REPLAY_COL_SKIPPED;
+        if (sc > 0 && (flags & AURA_REPLAY_SKIP_VALUE(sc))) r->cstate[i] = AURA_REPLAY_COL_SKIPPED;
         else {
             r->cstate[i] = AURA_REPLAY_COL_VALUE;
             r->vcol[r->nv] = (int32_t)i;

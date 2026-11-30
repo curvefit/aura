@@ -696,11 +696,9 @@ enum {
     AURA_REPLAY_COL_OTHER      = 0, /* not a level value: a message column, the price */
     AURA_REPLAY_COL_VALUE      = 1, /* a value of the arrays (aura_replay_value_column gives its number) */
     AURA_REPLAY_COL_SKIPPED    = 2, /* could be one; the call's flags left it out */
-    AURA_REPLAY_COL_PER_ROW    = 3, /* a level column the file stores per update row, not per level (any nullable or
+    AURA_REPLAY_COL_PER_ROW    = 3  /* a level column the file stores per update row, not per level (any nullable or
                                        text column, and a number the writer coded another way): the file has no
                                        starting value for it, so the arrays cannot carry it; the table read has it */
-    AURA_REPLAY_COL_EXCEPTIONS = 4  /* stored per level, but some of its values are exceptions outside the stored
-                                       numbers: the arrays cannot carry it; the table read has it */
 };
 int                    aura_replay_column_state(const AuraReplay *r, uint32_t column);
 /* Value `value` of block o at n sources (the outputs of aura_replay_book_rows_src, or a step's bid_src / ask_src),

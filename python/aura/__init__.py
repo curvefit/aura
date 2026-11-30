@@ -1234,8 +1234,7 @@ def _read_replay(f: _File, start: Any, end: Any, threads: int, verify_crc: bool)
     ng, kinds = lib.aura_replay_groups(ptr), {AURA_KIND_BOOL: np.uint8, AURA_KIND_STR: np.int32}
     cols = {f.names[i]: h.view(lib.aura_replay_group_column(ptr, i, None), ng, kinds.get(c.phys_kind, np.int64))
             for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
-    why = {3: "stored per update row, not per level", 4: "has exceptions"}  # AURA_REPLAY_COL_PER_ROW, _EXCEPTIONS
-    left = {f.names[i]: why[k] for i in range(f.ncolumns) if (k := lib.aura_replay_column_state(ptr, i)) in why}
+    left = [f.names[i] for i in range(f.ncolumns) if lib.aura_replay_column_state(ptr, i) == 3]  # .._COL_PER_ROW
     return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols,
             "value_columns": vnames, "not_carried": left}
 
