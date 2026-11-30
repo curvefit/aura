@@ -313,6 +313,30 @@ pub enum AuraWriter {}
 pub enum AuraFile {}
 pub enum AuraScanner {}
 
+/// One block of replay arrays (`AuraReplayBlock` of aura.h, docs/replay.md).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AuraReplayBlock {
+    pub row0: i64,
+    pub rows: i64,
+    pub group0: i64,
+    pub groups: i64,
+    pub index_width: i32,
+    pub size_width: i32,
+    pub bid_levels: i64,
+    pub levels: i64,
+    pub index: *const c_void,
+    pub size: *const c_void,
+    pub price: *const i64,
+    pub start: *const c_void,
+    pub clears: i64,
+    pub clear_group: *const u32,
+    pub clear_index: *const u32,
+}
+
+/// `aura_file_read_replay` flag: decode the message columns too.
+pub const AURA_REPLAY_GROUP_COLUMNS: u32 = 0x1;
+
 extern "C" {
     pub fn aura_schema_init(s: *mut AuraSchema);
     pub fn aura_schema_add_column(
@@ -504,6 +528,21 @@ extern "C" {
         nthreads: i32,
         verify_crc: c_int,
     ) -> c_int;
+
+    pub fn aura_file_read_replay(
+        f: *const AuraFile,
+        b0: i64,
+        b1: i64,
+        nthreads: i32,
+        verify_crc: c_int,
+        flags: u32,
+        out: *mut *mut c_void,
+    ) -> c_int;
+    pub fn aura_replay_num_blocks(r: *const c_void) -> i64;
+    pub fn aura_replay_block(r: *const c_void, i: i64) -> *const AuraReplayBlock;
+    pub fn aura_replay_groups(r: *const c_void) -> i64;
+    pub fn aura_replay_group_rows(r: *const c_void) -> *const i64;
+    pub fn aura_replay_free(r: *mut c_void);
 
     pub fn aura_block_buf_create(
         s: *const AuraSchema,

@@ -103,6 +103,10 @@ rows of each group, then its clears: `s = aura_step_clear(s, o->clear_index + k0
 the loop uses has to leave registers (a library call that returned the state through memory made one compiler keep
 it in memory and branch on the sizes). The header compiles as C11 and as C++17.
 
+**Rust.** `File::replay(threads)` gives the arrays block by block as slices (`ReplayBlock`: `Indexes`, `Sizes`,
+the price table, the clears), and `Step` / `Step64` are the same step for the caller's loop (`Step::start`,
+`step`, `clear`), with the same numbering (an empty side is `levels`).
+
 **What the library guarantees about the arrays.** The step itself checks nothing. `aura_file_read_replay` hands
 out arrays only for a file whose every block passed the reader's checks: every index is below its block's
 `levels` (checked once per block before the arrays are written), every `clear_index` is below `levels`, every
