@@ -1125,18 +1125,24 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
     int64_t rows[8];
     for (int j = 0; j < 8; j++) rows[j] = 1 + (int64_t)j * (mp - 1) / 8;
     int changed = 0;
+    typedef struct { int near; uint32_t a, b; } PrdPair;
+    PrdPair *tops = (PrdPair *)calloc((size_t)nc * PLAN_TOPK, sizeof(PrdPair));
+    int *ntops = (int *)calloc(nc, sizeof(int));
+    uint8_t *factor = (uint8_t *)calloc(nc, 1); /* a factor of another column's product: it stays where it is */
+    if (!tops || !ntops || !factor) { free(tops); free(ntops); free(factor); free(target); return -1; }
+    for (int pass = 0; pass < 2; pass++)
     for (uint32_t x = 0; x < nc; x++) {
         if (!PRD_OK(x) || after[x] >= 0 || target[x]) continue;
         const AuraColumn *sx = &s->columns[x];
         int fx = fexpr_target_ok(sx);
         if (!fx && sx->scale == 255) continue;
-        struct { int near; uint32_t a, b; } top[PLAN_TOPK];
-        int ntop = 0;
+        PrdPair *top = tops + (size_t)x * PLAN_TOPK;
+        int ntop = ntops[x];
+        if (pass == 1) goto price;
         for (uint32_t a = 0; a < nc; a++) {
             if (a == x || !PRD_OK(a) || after[a] >= 0 || s->columns[a].scale == 255) continue;
             for (uint32_t b = a; b < nc; b++) {
                 if (b == x || !PRD_OK(b) || after[b] >= 0 || s->columns[b].scale == 255) continue;
-                if (a < x && b < x) continue; /* the order already allows it */
                 int near = 0;
                 if (fx) {
                     near = fexpr_near16(sx, &s->columns[a], &s->columns[b], sample[x], sample[a], sample[b], rows);
@@ -1157,13 +1163,41 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
                 top[pos].near = near; top[pos].a = a; top[pos].b = b;
             }
         }
-        if (!ntop) continue;
+        ntops[x] = ntop;
+        for (int t = 0; t < ntop; t++) factor[top[t].a] = factor[top[t].b] = 1;
+        if (fx) {
+            /* the references of a float computed from others (an expression within 64 ULP on 4 of the 8 rows, the
+               column planner's screen) stay where they are too: moving one would break that relation */
+            for (uint32_t a = 0; a < nc; a++) {
+                if (a == x || !PRD_OK(a)) continue;
+                for (uint32_t b = AURA_NO_COLUMN; ; b = (b == AURA_NO_COLUMN) ? 0 : b + 1) {
+                    if (b != AURA_NO_COLUMN && b >= nc) break;
+                    if (b != AURA_NO_COLUMN && (b == a || b == x || !PRD_OK(b))) continue;
+                    const AuraColumn *sb = b != AURA_NO_COLUMN ? &s->columns[b] : NULL;
+                    for (int e = sb ? 4 : 0; e < (sb ? FEXPR_KERNELS : 4); e++) {
+                        int small = 0;
+                        for (int q = 0; q < 8; q++)
+                            small += uabs64(wdiff(fexpr_ord(sx, sample[x][rows[q]]),
+                                                  fexpr_row(sx, e, &s->columns[a], sample[a], sb, sb ? sample[b] : NULL,
+                                                            rows[q]))) <= 64;
+                        if (small >= 4) { factor[a] = 1; if (sb) factor[b] = 1; }
+                    }
+                }
+            }
+        }
+        continue;
+    price:
+        if (!ntop || factor[x]) continue;
+        int any_later = 0; /* only a pair stored after x needs a move */
+        for (int t = 0; t < ntop; t++) any_later |= top[t].a > x || top[t].b > x;
+        if (!any_later) continue;
         double own = INFINITY, best = INFINITY;
         int best_t = -1;
         plan_price_cand(s, x, AURA_OP_RAW, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &own);
         plan_price_cand(s, x, AURA_OP_STEP, AURA_NO_COLUMN, 0, sample, mp, win_p, r, spc, &own);
         for (int t = 0; t < ntop; t++) {
             double c = INFINITY;
+            if ((top[t].a < x && top[t].b < x) || after[top[t].a] >= 0 || after[top[t].b] >= 0) continue;
             if (fx) plan_price_cand2(s, x, AURA_OP_FLOAT_EXPR, (uint16_t)top[t].a, (uint16_t)top[t].b, 7, sample, mp,
                                      win_p, r, spc, &c);
             else plan_price_cand2(s, x, AURA_OP_PRODUCT, (uint16_t)top[t].a, (uint16_t)top[t].b, 0, sample, mp, win_p,
@@ -1178,7 +1212,7 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
         }
     }
 #undef PRD_OK
-    free(target);
+    free(target); free(tops); free(ntops); free(factor);
     return changed;
 }
 
