@@ -1,0 +1,9 @@
+# Python packages of the benchmark driver (bench/run.py). Aura itself is imported from the checkout's python/ folder.
+numpy
+pyarrow
+zstandard
+databento-dbn
+tparquet
+# optional competitors: a line whose package is missing is skipped with one line in the log
+vortex-data==0.95.0
+pylance==15.0.0

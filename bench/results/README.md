@@ -32,3 +32,14 @@ python bench/run.py --set bench/sets/public.json --out out.json --ram-dir /dev/s
 The `prepare` stage writes every format and checks Aura's round trip; `read` adds the timings.
 
 In the JSON files the name of the last text column of the NYSE quote file (`t14_nyse_bbo`) is replaced by `last_text_column`, and the data path by `$AURA_BENCH_DATA`.
+
+## The competitor set run (run-2026-11-30-competitors-A.json and -B.json)
+
+The 21 public tuning files, written and read by the competitor set of `bench/fmtset.py` (see `bench/README.md`, "The competitor set"): the two files are two
+halves of one run (two processes on different cores, one result file each; `bench/report.py` merges them). One-thread rows were pinned to core 5 (half A) and
+core 4 (half B), four-thread rows used the cores named in each file's `runs[].cores`. Stages: prepare, read, access and, for the order books, book.
+Parquet zstd 19 tuned: a fixed recipe (byte-stream-split on every float column, dictionary on the others, 65,536-row groups) was tried first and was larger
+than plain zstd 19 on the trades file t01 (36.8 MB against 20.0 MB), so the tuned line chooses the encoding of each column by trial writes of the first
+262,144 rows (dictionary, plain, byte-stream-split for floats, delta for integers and times, delta byte array for text), the trials counted in its write
+time (t01: 16.8 MB). tparquet at its strongest setting (pcodec level 12, zstd 22) was 11.63 MB on t01 against 11.92 MB at its defaults, for about four times
+the write time.

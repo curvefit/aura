@@ -72,3 +72,26 @@ hold a handful of records each and are too small to compare sizes on; they were 
 - UCI household power: Georges Hebrail and Alice Berard, "Individual Household Electric Power
   Consumption", UCI Machine Learning Repository, 2006, https://doi.org/10.24432/C58K54, licensed
   CC BY 4.0.
+
+## Provider samples of the public set
+
+The files of `bench/sets/public.json` that are not in the four downloads above are one-day provider samples (Tardis.dev, Crypto Lake, NYSE
+TAQ). They live in `$AURA_BENCH_DATA` under the paths the set file names (`tardis.dev/`, `cryptolake/`, `nyse/`); the URLs, about 325 MB in all:
+
+```bash
+D=${AURA_BENCH_DATA:-./data}; mkdir -p $D/tardis.dev $D/cryptolake $D/nyse
+T=https://datasets.tardis.dev/v1/binance-futures; L=https://s3.eu-west-1.amazonaws.com/sample.crypto.lake
+N="https://ftp.nyse.com/Historical%20Data%20Samples/TAQ%20NYSE%20BBO"
+curl -sSfo $D/tardis.dev/binance-futures_trades_2025-06-01_BTCUSDT.csv.gz $T/trades/2025/06/01/BTCUSDT.csv.gz
+curl -sSfo $D/tardis.dev/binance-futures_quotes_2025-06-01_BTCUSDT.csv.gz $T/quotes/2025/06/01/BTCUSDT.csv.gz
+curl -sSfo $D/tardis.dev/binance-futures_book_snapshot_25_2025-06-01_BTCUSDT.csv.gz $T/book_snapshot_25/2025/06/01/BTCUSDT.csv.gz
+curl -sSfo $D/cryptolake/trades_BINANCE_BTC-USDT_2022-10-01.parquet "$L/trades/exchange=BINANCE/symbol=BTC-USDT/dt=2022-10-01/1.snappy.parquet"
+curl -sSfo $D/cryptolake/book_delta_v2_BINANCE_AVAX-USDT_2024-04-01.parquet "$L/book_delta_v2/exchange=BINANCE/symbol=AVAX-USDT/dt=2024-04-01/1.snappy.parquet"
+curl -sSfo $D/cryptolake/book_BINANCE_DOGE-USDT_2024-09-24.parquet "$L/book/exchange=BINANCE/symbol=DOGE-USDT/dt=2024-09-24/1.snappy.parquet"
+curl -sSfo $D/nyse/EQY_US_TAQ_NYSE_1_TRADES_20260701.gz "$N/EQY_US_TAQ_NYSE_1_TRADES_20260701.gz"
+curl -sSfo $D/nyse/EQY_US_TAQ_NYSE_1_BBO_20260701.gz "$N/EQY_US_TAQ_NYSE_1_BBO_20260701.gz"
+```
+
+The Crypto Lake level-1 file has a converted name in the bucket (`.../level_1/exchange=BINANCE/symbol=BTC-USDT/dt=2022-10-01/` followed by a generated
+file name): list that folder to find it. Files with no download here (Aperiodic metrics) come from the tparquet samples; see
+`run-log`-free instructions in tparquet's own benchmark README.
