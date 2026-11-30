@@ -167,7 +167,10 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
     /* Parse Schema Header */
     BufR hr = {p + 16, p + 16 + hlen, 0};
-    aura_schema_init(&f->schema);
+    /* f came zeroed from file_alloc: aura_schema_init's other fields, without clearing all of AuraSchema's columns
+       (sized by the build's limit) again */
+    f->schema.ts_column = -1;
+    f->schema.profile = AURA_PROFILE_DEFAULT;
     f->schema.num_columns    = ncolumns;
     { uint64_t bt = br_uv(&hr);
       if (hr.err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
