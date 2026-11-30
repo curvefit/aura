@@ -93,6 +93,7 @@ pub mod py_types;
 mod batch;
 mod error;
 mod read;
+mod replay;
 mod scan;
 mod schema;
 mod time_order;
@@ -102,6 +103,7 @@ mod writer;
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
 pub use read::{read, BlockInfo, DepthBook, File, ReadBuilder, StrDict, MAX_DEPTH};
+pub use replay::{Indexes, Replay, ReplayBlock, Sizes, Step, Step64};
 pub use scan::{scan, ScanBlock, Scanner};
 pub use schema::{
     Axis, Col, ColumnInfo, Kind, Profile, Schema, MAX_COLUMNS, MAX_GROUPS, MAX_NAME_LEN, MAX_SCALE,

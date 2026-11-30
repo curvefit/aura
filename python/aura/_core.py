@@ -32,6 +32,7 @@ AURA_MAX_TZ = 63
 AURA_TS_AUTO = -1
 AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
+AURA_REPLAY_GROUP_COLUMNS = 0x1  # aura_file_read_replay: decode the message columns too
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
 
@@ -475,7 +476,7 @@ def load_lib() -> ctypes.CDLL:
         ]
         lib.aura_file_read_wide.restype = c_int
 
-    lib.aura_file_read_replay.argtypes = [c_void_p, c_int64, c_int64, c_int32, c_int, POINTER(c_void_p)]
+    lib.aura_file_read_replay.argtypes = [c_void_p, c_int64, c_int64, c_int32, c_int, ctypes.c_uint32, POINTER(c_void_p)]
     lib.aura_file_read_replay.restype = c_int
     lib.aura_replay_num_blocks.argtypes = lib.aura_replay_groups.argtypes = [c_void_p]
     lib.aura_replay_num_blocks.restype = lib.aura_replay_groups.restype = c_int64
