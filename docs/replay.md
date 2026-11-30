@@ -20,8 +20,9 @@ A read (`aura_file_read_replay`, Python `aura.read(path, replay=True)`) covers w
 | `row0`, `rows`, `group0`, `groups` | | | the block's rows and groups in the read |
 
 For the whole read: `group_rows` (the rows of every group, a group being one message: a run of rows with one
-timestamp and the same message columns) and the message columns as they decode (`aura_file_read_blocks` with
-`out_is_f64 = 0`: stored integers, ticks of a decimal column).
+timestamp and the same message columns) and, when the call's flags hold `AURA_REPLAY_GROUP_COLUMNS` (Python
+always asks for them), the message columns as they decode (`aura_file_read_blocks` with `out_is_f64 = 0`: stored
+integers, ticks of a decimal column). Without the flag they are not decoded at all.
 
 **Numbering.** The index is the file's own price level number of the block (SPEC 7.4), with the bid side
 mirrored: on both sides the best level is the lowest resting index, so "better" points the same way and one loop
@@ -60,7 +61,7 @@ the row's side from its index, one rare branch for a row that beats or empties i
 ## Stepping calls (C)
 
 ```c
-AuraReplay *r;     aura_file_read_replay(f, 0, aura_file_num_blocks(f), 0, 1, &r);
+AuraReplay *r;     aura_file_read_replay(f, 0, aura_file_num_blocks(f), 0, 1, 0, &r); /* flags: 0 or AURA_REPLAY_GROUP_COLUMNS */
 AuraReplayBook *b; aura_replay_book_open(r, &b);            /* before row 0 of block 0 */
 aura_replay_book_rows(b, n, bid_i, ask_i, bid_q, ask_q);    /* n rows; best after every row (or NULLs) */
 aura_replay_book_groups(b, n);                              /* n whole groups */

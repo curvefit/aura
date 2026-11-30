@@ -261,7 +261,7 @@ int main(int argc, char **argv) {
     AuraFile *f = NULL;
     if (aura_file_open_path(&f, path, 0)) { fprintf(stderr, "cannot open %s\n", path); return 2; }
     AuraReplay *rp = NULL;
-    if (aura_file_read_replay(f, 0, aura_file_num_blocks(f), 1, 0, &rp)) { fprintf(stderr, "read_replay failed\n"); return 2; }
+    if (aura_file_read_replay(f, 0, aura_file_num_blocks(f), 1, 0, 0, &rp)) { fprintf(stderr, "read_replay failed\n"); return 2; }
     R = rp;
     grows = aura_replay_group_rows(R);
     NBLK = aura_replay_num_blocks(R);
@@ -292,7 +292,7 @@ int main(int argc, char **argv) {
             if (m == M_DECODE) {
                 AuraReplay *r2 = NULL;
                 bu_perf_start();
-                int rc = aura_file_read_replay(f, 0, aura_file_num_blocks(f), 1, 0, &r2);
+                int rc = aura_file_read_replay(f, 0, aura_file_num_blocks(f), 1, 0, 0, &r2);
                 bu_perf_stop(c);
                 if (rc) return 3;
                 aura_replay_free(r2);

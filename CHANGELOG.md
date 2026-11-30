@@ -33,6 +33,14 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### API
 
+- One row at a time in the caller's loop: `aura.h` has an inline step over a small state struct (`AuraStep`,
+  `AuraStep64`: the block's book, both bests and their sizes, the side boundary): `aura_step_start`, `aura_step`,
+  `aura_step_levels`, `aura_step_clear`, all inline (C11 and C++17); the library's own one-row loop is the same
+  step. `bench/book_step.c` (with `bench/book_step.py`) measures batched, one-by-one and apply-only replays and
+  DBN loops with cycle counters. `aura_file_read_replay` takes a `flags` argument: the message columns are
+  decoded only with `AURA_REPLAY_GROUP_COLUMNS` (Python asks for them). The book decode stages cost less: the
+  sizes from the state items by two slot loads per row (no selects), and the level numbers of a replay that
+  reads no prices go straight to the replay's index with the check in one function. Same bytes on disk.
 - Replay arrays (docs/replay.md): `aura_file_read_replay` decodes a book into per-row level numbers (bids
   mirrored) and sizes, 16/32-bit indexes and 32/64-bit sizes chosen per block, with per block the price of every
   level number, the starting book and the snapshot clears; `aura_replay_book_*` step through them row by row or

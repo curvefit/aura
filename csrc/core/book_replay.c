@@ -62,6 +62,12 @@ static int book_parse(BufR *r, WorkerScratch *ws, int ng, int64_t n_child, int64
     return r->err ? -1 : 0;
 }
 
+/* Pass 1's state per level and state column: BOOK_SLOTS values, [current, previous, 0, 0]. A row's new value is the
+   slot its kind selects plus its item, its previous value the slot its second selector picks (book_sizes_rows):
+   two loads at addresses from the row, no select. Slot 2 stays 0 (a wipe); slot 3 pads a level to 32 bytes so one
+   lea makes each address. */
+#define BOOK_SLOTS 4
+
 /* The starting book (7.4): one lane of T values per state column, into the current values of the replay arrays
    (the previous values start at 0). load == 0 steps over the lanes. -1: damaged, -2: no memory. */
 static int book_seed(BufR *r, WorkerScratch *ws, const LevelLayout *L, int S, int load) {
@@ -70,18 +76,15 @@ static int book_seed(BufR *r, WorkerScratch *ws, const LevelLayout *L, int S, in
         return 0;
     }
     const int64_t T = L->T;
-    int64_t need = 2 * (int64_t)S * (T ? T : 1);
+    int64_t need = BOOK_SLOTS * (int64_t)S * (T ? T : 1);
     if (ws->bk_cap < need) {
         int64_t *nb = (int64_t *)realloc(ws->bk_val, sizeof(int64_t) * (size_t)need);
         if (!nb) return -2;
         ws->bk_val = nb;
         ws->bk_cap = need;
     }
-    for (int sc = 0; sc < S; sc++) {
-        int64_t *cur = ws->bk_val + 2 * sc * T;
-        if (dec_lane_int(r, cur, NULL, 0, NULL, 1, T, NULL) < 0) return -1;
-        memset(cur + T, 0, sizeof(int64_t) * (size_t)T);
-    }
+    for (int sc = 0; sc < S; sc++) /* the current values first; book_replay spreads them to BOOK_SLOTS per level */
+        if (dec_lane_int(r, ws->bk_val + BOOK_SLOTS * sc * T, NULL, 0, NULL, 1, T, NULL) < 0) return -1;
     return 0;
 }
 
@@ -138,7 +141,7 @@ static int book_lvl_check(int ng, const LevelLayout *L, const int64_t *lvl, int6
 static void book_seed_mirror(int64_t *val, int S, const LevelLayout *L) {
     const int64_t T = L->T, end0 = L->cnt[0];
     for (int sc = 0; sc < S; sc++) {
-        int64_t *c = val + 2 * sc * T;
+        int64_t *c = val + BOOK_SLOTS * sc * T;
         for (int64_t a = 0, b = end0 - 1; a < b; a++, b--) { int64_t t = c[a]; c[a] = c[b]; c[b] = t; }
     }
 }
@@ -166,9 +169,10 @@ typedef struct {
     int                S;
     const int64_t     *snap;    /* the parent rows' snapshot flags, NULL when the block has no snapshot message */
     int64_t           *sres[MAX_STATE_COLS]; /* items; NULL: column sc > 0 not wanted (column 0 always runs) */
-    const uint8_t     *sspc[MAX_STATE_COLS];
+    uint8_t           *sspc[MAX_STATE_COLS]; /* the kinds (pass 1 writes its first selector over them) */
+    uint8_t           *sspc1[MAX_STATE_COLS]; /* room for pass 1's second selector */
     int64_t           *sout[MAX_STATE_COLS]; /* sizes per row, or NULL (they are then written over sres) */
-    int64_t           *val;     /* ws->bk_val: current and previous values per state column (mirrored group 0) */
+    int64_t           *val;     /* ws->bk_val: BOOK_SLOTS values per level and state column (mirrored group 0) */
     uint32_t          *stamp;   /* T stamps, when snap */
     uint32_t          *rest;    /* when snap: T + rows, a list holding every resting level (and maybe others) */
     uint32_t          *clr;     /* when snap: room for 2 (T + rows): the cleared (message, level) pairs */
@@ -218,25 +222,30 @@ static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end
 
 #define BOOK_IDX(idx, wide, k) ((wide) ? (int64_t)((const uint32_t *)(idx))[k] : (int64_t)((const uint16_t *)(idx))[k])
 
-/* Pass 1 for rows [i0, i1) of one state column: the transitions of 7.6 as selects (the kinds are mixed row by row,
-   so a branch would mispredict), plain stores; a level listed twice is still right, since the core commits stores
-   in order. The current and previous values sit side by side (cp[2n], cp[2n + 1]): one cache line per row. */
+/* Pass 1's selectors from the kinds (7.6: 0 delta, 1 wipe, 2 undo, 3 same; the lane gives item 0 for every kind but
+   a delta): s0 = the slot the new value starts from (delta and same: current; wipe: the zero slot; undo: previous),
+   written over the kinds; s1 = the slot the previous value is taken from (same: previous, else current). One pass
+   of byte compares that vectorizes. */
+static void book_kind_slots(uint8_t *k, uint8_t *s1, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        const uint8_t v = k[i];
+        s1[i] = (uint8_t)(v == 3);
+        k[i] = (uint8_t)(((v == 1) << 1) | (v == 2));
+    }
+}
+
+/* Pass 1 for rows [i0, i1) of one state column: per row two loads at slots the row selects, the item added, two stores
+   into the level's slots and one into the output. No branch and no select on the kind (mixed row by row); a level
+   listed twice is still right, since the core commits stores in order. */
 static inline __attribute__((always_inline)) void book_sizes_rows(const void *idx, const int wide, int64_t i0,
-                                                                   int64_t i1, const int64_t *rr, const uint8_t *cc,
-                                                                   int64_t *cp, int64_t *out) {
+                                                                   int64_t i1, const int64_t *rr, const uint8_t *s0,
+                                                                   const uint8_t *s1, int64_t *cp, int64_t *out) {
     for (int64_t i = i0; i < i1; i++) {
-        const int64_t n = BOOK_IDX(idx, wide, i);
-        const uint8_t k = cc[i];
-        const int64_t c = cp[2 * n], p = cp[2 * n + 1];
-        /* no branch on the kind (they are mixed row by row): undo starts from prv, every other kind from cur; only a
-           delta adds its item; a wipe gives 0 */
-        int64_t m0 = -(int64_t)(k == 0), m1 = -(int64_t)(k == 1), m2 = -(int64_t)(k == 2), m3 = -(int64_t)(k == 3);
-        /* the masks made opaque: otherwise the compiler turns this back into branches on the kind */
-        __asm__("" : "+r"(m0), "+r"(m1), "+r"(m2), "+r"(m3));
-        const int64_t cx = c ^ p;
-        const int64_t nv = (int64_t)((uint64_t)(c ^ (cx & m2)) + (uint64_t)(rr[i] & m0)) & ~m1;
-        cp[2 * n + 1] = c ^ (cx & m3);
-        cp[2 * n] = nv;
+        const int64_t n4 = BOOK_SLOTS * BOOK_IDX(idx, wide, i);
+        const int64_t nv = (int64_t)((uint64_t)cp[n4 + s0[i]] + (uint64_t)rr[i]);
+        const int64_t pv = cp[n4 + s1[i]];
+        cp[n4 + 1] = pv;
+        cp[n4] = nv;
         out[i] = nv;
     }
 }
@@ -248,17 +257,21 @@ static inline __attribute__((always_inline)) void book_sizes_rows(const void *id
 static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const int wide) {
     const int64_t T = J->L->T;
     int64_t *cp[MAX_STATE_COLS], *out[MAX_STATE_COLS];
+    uint8_t *s0[MAX_STATE_COLS], *s1[MAX_STATE_COLS];
     for (int sc = 0; sc < J->S; sc++) {
-        cp[sc] = J->val + 2 * sc * T;
+        cp[sc] = J->val + BOOK_SLOTS * sc * T;
         out[sc] = J->sout[sc] ? J->sout[sc] : J->sres[sc];
+        s0[sc] = J->sspc[sc];
+        s1[sc] = J->sspc1[sc];
+        if (J->sres[sc]) book_kind_slots(s0[sc], s1[sc], J->n_child);
     }
     if (!J->snap) {
         for (int sc = 0; sc < J->S; sc++)
-            if (J->sres[sc]) book_sizes_rows(J->idx, wide, 0, J->n_child, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
+            if (J->sres[sc]) book_sizes_rows(J->idx, wide, 0, J->n_child, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
         return;
     }
     int64_t nrest = 0;
-    for (int64_t n = 0; n < T; n++) if (cp[0][2 * n] > 0) J->rest[nrest++] = (uint32_t)n;
+    for (int64_t n = 0; n < T; n++) if (cp[0][BOOK_SLOTS * n] > 0) J->rest[nrest++] = (uint32_t)n;
     memset(J->stamp, 0, sizeof(uint32_t) * (size_t)(T ? T : 1));
     int64_t pos = 0, nclr = 0, last_s = 0, last_c = -1; /* last_c >= 0: rest equals the list of the clearing message
                                                            before, rows [last_s, last_s + last_c) */
@@ -269,7 +282,7 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         for (; mc < J->n_parent && J->snap[mc] == 0; mc++) run += J->mrows[mc];
         if (run > 0) {
             for (int sc = 0; sc < J->S; sc++)
-                if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + run, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
+                if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + run, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
             for (int64_t i = pos; i < pos + run; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
             pos += run;
             last_c = -1;
@@ -278,7 +291,7 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         m = mc;
         const int64_t cm = J->mrows[m];
         for (int sc = 0; sc < J->S; sc++)
-            if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + cm, J->sres[sc], J->sspc[sc], cp[sc], out[sc]);
+            if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + cm, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
         if (cm == last_c &&
                    !memcmp((const uint8_t *)J->idx + (wide ? 4 : 2) * pos, (const uint8_t *)J->idx + (wide ? 4 : 2) * last_s,
                            (size_t)cm * (wide ? 4 : 2))) {
@@ -288,11 +301,11 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
             for (int64_t i = pos; i < pos + cm; i++) J->stamp[BOOK_IDX(J->idx, wide, i)] = tag;
             for (int64_t j = 0; j < nrest; j++) {
                 const uint32_t n = J->rest[j];
-                if (J->stamp[n] == tag || cp[0][2 * (int64_t)n] <= 0) continue;
+                if (J->stamp[n] == tag || cp[0][BOOK_SLOTS * (int64_t)n] <= 0) continue;
                 for (int sc = 0; sc < J->S; sc++) {
                     if (sc > 0 && !J->sres[sc]) continue;
-                    cp[sc][2 * (int64_t)n + 1] = cp[sc][2 * (int64_t)n];
-                    cp[sc][2 * (int64_t)n] = 0;
+                    cp[sc][BOOK_SLOTS * (int64_t)n + 1] = cp[sc][BOOK_SLOTS * (int64_t)n];
+                    cp[sc][BOOK_SLOTS * (int64_t)n] = 0;
                 }
                 J->clr[2 * nclr] = (uint32_t)m;
                 J->clr[2 * nclr + 1] = n;
@@ -792,13 +805,16 @@ static int book_replay(BookJob *J) {
     const LevelLayout *L = J->L;
     const int64_t T = L->T;
     book_seed_mirror(J->val, J->S, L);
-    /* the current and previous values of each state column side by side (pass 1 reads both for every row) */
+    /* each level's slots of each state column side by side (pass 1 reads two of them for every row) */
     for (int sc = 0; sc < J->S; sc++) {
-        int64_t *v = J->val + 2 * sc * T;
-        for (int64_t n = T - 1; n >= 0; n--) { v[2 * n] = v[n]; v[2 * n + 1] = 0; } /* in place, top down */
+        int64_t *v = J->val + BOOK_SLOTS * sc * T;
+        for (int64_t n = T - 1; n >= 0; n--) { /* in place, top down */
+            const int64_t c = v[n];
+            v[BOOK_SLOTS * n] = c; v[BOOK_SLOTS * n + 1] = 0; v[BOOK_SLOTS * n + 2] = 0; v[BOOK_SLOTS * n + 3] = 0;
+        }
     }
     if (J->view || J->rep) /* the starting book of column 0 (the arrays' start; the view's book) */
-        for (int64_t n = 0; n < T; n++) J->bk[n] = J->val[2 * n];
+        for (int64_t n = 0; n < T; n++) J->bk[n] = J->val[BOOK_SLOTS * n];
     if (L->wide) book_sizes_t(J, 1);
     else book_sizes_t(J, 0);
     if (J->rep) return book_replay_out(J);
@@ -943,6 +959,129 @@ book_lvl_lead_t(const AuraSchema *s, const LevelLayout *L, const int64_t *res, i
             pos += cnt;
         }
     }
+}
+
+/* Mode 2 (7.5) straight to the replay's index, checked, in three passes over the block, in 32-bit arithmetic (no
+   int64 level numbers): for a book of two groups whose group 0 falls and group 1 rises. In the replay's numbering
+   (group 0 mirrored) a run's first index is the group's previous first index plus the run's first residual (a
+   chain over runs, not rows), and each later row adds its residual + 1 (wrapping: a run need not be sorted).
+   1. per row: E[k] = the running sum of residual + 1 over the rows before k (E[0] = 0), the low 32 bits, into e;
+      and the residual's range;
+   2. per run: d = lead - 1 - E[first row]; every row's index is d + E[row + 1] (the first row's is the new lead),
+      8 rows (32 bits) written whatever the run's length, with the row's group (the next run overwrites the rest);
+   3. per row: every index inside its group's range (bids [0, cnt0), asks [cnt0, cnt0 + cnt1)), one OR tested
+      once per block, then narrowed to 16 bits where the block has at most 65,536 levels.
+   Exact as the 64-bit numbers would be: every residual must lie in [-2^31, 2^31) (pass 1, one OR per row), so
+   from an index in range [0, T), T < 2^31, the next one's true value is within 2^31 of it, and the 32-bit value
+   in range is the true value (a multiple of 2^32 apart and closer than 2^32).
+   res has 8 readable items past n_child (0); e room for n_child + 9 values, idx (32 bits) and grp for n_child + 8.
+   -1: damaged. */
+/* Pass 2 of book_lvl_fused: 8 rows of one run (32-bit index d + e[row + 1], the group byte g8) */
+static inline __attribute__((always_inline)) void book_fused_8(uint32_t d, const uint32_t *e, uint32_t *idx,
+                                                                uint8_t *grp, uint64_t g8, int64_t p) {
+    memcpy(grp + p, &g8, 8);
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+    _mm256_storeu_si256((__m256i *)(idx + p),
+                        _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(e + p + 1)), _mm256_set1_epi32((int)d)));
+#else
+    for (int q = 0; q < 8; q++) idx[p + q] = d + e[p + q + 1];
+#endif
+}
+
+/* One run: 8 rows whatever its length (a loop only past 8). The lead moves only on a nonempty run. */
+static inline __attribute__((always_inline)) uint32_t book_fused_run(uint32_t lead, int64_t c, int64_t pos, uint64_t g8,
+                                                                      const uint32_t *e, uint32_t *idx, uint8_t *grp) {
+    const uint32_t d = lead - 1 - e[pos], f = d + e[pos + 1]; /* f: the run's first index (loaded unconditionally) */
+    book_fused_8(d, e, idx, grp, g8, pos);
+    if (__builtin_expect(c > 8, 0))
+        for (int64_t j = 8; j < c; j += 8) book_fused_8(d, e, idx, grp, g8, pos + j);
+    /* a select, not a branch (groups empty at random); the compilers turn the plain form into a branch here */
+#if defined(AURA_X86)
+    __asm__("testq %[c], %[c]\n\tcmovg %[f], %[l]" : [l] "+r"(lead) : [c] "r"(c), [f] "r"(f) : "cc");
+    return lead;
+#else
+    uint32_t keep = (uint32_t)(c > 0) - 1u;
+    __asm__("" : "+r"(keep));
+    return (f & ~keep) | (lead & keep);
+#endif
+}
+
+static __attribute__((noinline)) void book_fused_runs(int64_t *const *gc, int64_t n_parent, uint32_t cnt0,
+                                                      const uint32_t *e, uint32_t *idx, uint8_t *grp) {
+    const int64_t *g0 = gc[0], *g1 = gc[1];
+    uint32_t l0 = 0, l1 = cnt0; /* the leads (book_lead0) mirrored: group 0's highest number is 0, group 1's lowest cnt0 */
+    int64_t pos = 0;
+    for (int64_t m = 0; m < n_parent; m++) {
+        const int64_t c0 = g0[m], c1 = g1[m];
+        l0 = book_fused_run(l0, c0, pos, 0, e, idx, grp);
+        pos += c0;
+        l1 = book_fused_run(l1, c1, pos, 0x0101010101010101ULL, e, idx, grp);
+        pos += c1;
+    }
+}
+
+static __attribute__((noinline)) int book_lvl_fused(const LevelLayout *L, const int64_t *res, int64_t *const *gc,
+                                                    int64_t n_parent,
+                          int64_t n_child, uint32_t *e, void *idx, uint8_t *grp) {
+    const uint32_t cnt0 = (uint32_t)L->cnt[0], cnt1 = (uint32_t)L->cnt[1];
+    const int64_t nn = n_child + 8;
+    /* 1. the running sums (exclusive): e[k + 1] = e[k] + residual k + 1 */
+    e[0] = 0;
+    int64_t k = 0;
+    uint32_t run = 0;
+    uint64_t far = 0; /* the high half of residual + 2^31: every residual must lie in [-2^31, 2^31) */
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+    {
+        const __m256i one = _mm256_set1_epi64x(1), lo32 = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        const __m256i seven = _mm256_set1_epi32(7), three = _mm256_set1_epi32(3);
+        const __m256i bias = _mm256_set1_epi64x(1LL << 31);
+        __m256i acc = _mm256_setzero_si256(), big = _mm256_setzero_si256();
+        for (; k + 8 <= nn; k += 8) {
+            const __m256i ra = _mm256_loadu_si256((const __m256i *)(res + k)), rb = _mm256_loadu_si256((const __m256i *)(res + k + 4));
+            big = _mm256_or_si256(big, _mm256_or_si256(_mm256_add_epi64(ra, bias), _mm256_add_epi64(rb, bias)));
+            const __m256i a = _mm256_add_epi64(ra, one), b = _mm256_add_epi64(rb, one);
+            /* the low 32 bits of the 8 rows in order */
+            __m256i x = _mm256_permutevar8x32_epi32(_mm256_blend_epi32(a, _mm256_slli_epi64(b, 32), 0xAA), lo32);
+            x = _mm256_add_epi32(x, _mm256_slli_si256(x, 4));
+            x = _mm256_add_epi32(x, _mm256_slli_si256(x, 8));
+            x = _mm256_add_epi32(x, _mm256_blend_epi32(_mm256_setzero_si256(), _mm256_permutevar8x32_epi32(x, three), 0xF0));
+            x = _mm256_add_epi32(x, acc);
+            _mm256_storeu_si256((__m256i *)(e + k + 1), x);
+            acc = _mm256_permutevar8x32_epi32(x, seven);
+        }
+        run = e[k];
+        _Alignas(32) uint64_t b4[4];
+        _mm256_store_si256((__m256i *)b4, big);
+        far = b4[0] | b4[1] | b4[2] | b4[3];
+    }
+#endif
+    for (; k < nn; k++) {
+        far |= (uint64_t)res[k] + (1ULL << 31);
+        run += (uint32_t)res[k] + 1;
+        e[k + 1] = run;
+    }
+    if (far >> 32) return -1;
+    /* 2. the indexes and groups, a run at a time; no branch on a run's length up to 8 */
+    uint32_t *o32 = (uint32_t *)idx;
+    book_fused_runs(gc, n_parent, cnt0, e, o32, grp);
+    /* 3. every index inside its row's group, one OR tested once per block; narrowed to 16 bits in place (forward)
+       in a block of at most 65,536 levels */
+    uint32_t bad = 0;
+    if (L->wide) {
+        for (k = 0; k < n_child; k++) {
+            const int h = grp[k] != 0;
+            bad |= (uint32_t)(o32[k] - (h ? cnt0 : 0) >= (h ? cnt1 : cnt0));
+        }
+    } else {
+        uint16_t *o16 = (uint16_t *)idx;
+        for (k = 0; k < n_child; k++) {
+            const uint32_t v = o32[k];
+            const int h = grp[k] != 0;
+            bad |= (uint32_t)(v - (h ? cnt0 : 0) >= (h ? cnt1 : cnt0));
+            o16[k] = (uint16_t)v;
+        }
+    }
+    return bad ? -1 : 0;
 }
 
 /* book_lvl_lead_t compiled for each variant (lead_run8 is a constant there, so it inlines) */

@@ -44,7 +44,7 @@ int64_t step_check(const char *path, int64_t *out) {
     AuraReplayBook *rb = NULL;
     int64_t rc = 0;
     if (aura_file_open_path(&f, path, 1)) return -1;
-    if (aura_file_read_replay(f, 0, aura_file_num_blocks(f), 1, 1, &r)) { aura_file_close(f); return -2; }
+    if (aura_file_read_replay(f, 0, aura_file_num_blocks(f), 1, 1, 0, &r)) { aura_file_close(f); return -2; }
     const int64_t nblk = aura_replay_num_blocks(r);
     int64_t maxl = 0, maxr = 0;
     for (int64_t b = 0; b < nblk; b++) {

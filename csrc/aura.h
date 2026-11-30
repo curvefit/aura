@@ -639,10 +639,12 @@ typedef struct {
 } AuraReplayBlock;
 typedef struct AuraReplay AuraReplay;
 /* Blocks [b0, b1) of a two-sided book (AURA_KEY_GROUP_PRICE) as replay arrays, decoded by nthreads threads (0:
-   automatic). The message columns (parent axis) are decoded too, as aura_file_read_blocks writes them with
-   out_is_f64 = 0. Every buffer belongs to the result, 64-byte aligned, valid until aura_replay_free. */
+   automatic). With AURA_REPLAY_GROUP_COLUMNS in flags the message columns (parent axis) are decoded too, as
+   aura_file_read_blocks writes them with out_is_f64 = 0 (else aura_replay_group_column gives NULL). Every buffer
+   belongs to the result, 64-byte aligned, valid until aura_replay_free. */
+#define AURA_REPLAY_GROUP_COLUMNS 0x1u
 int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
-                          AuraReplay **out);
+                          uint32_t flags, AuraReplay **out);
 int64_t                aura_replay_num_blocks(const AuraReplay *r);
 const AuraReplayBlock *aura_replay_block(const AuraReplay *r, int64_t i);
 int64_t                aura_replay_groups(const AuraReplay *r);

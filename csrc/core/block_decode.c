@@ -523,21 +523,29 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             ladder_res = ws->ladder_res;
             if (DEC_LANE(&r, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
             memset(ladder_res + n, 0, 8 * sizeof(int64_t));
-            if (lay.mode == 2) {
-                book_lvl_lead(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent, n);
-            } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent) < 0) {
-                rc = AURA_ERR_NOMEM; goto fail;
+            if (lay.mode == 2 && need_replay && !px_needed && s->num_groups == 2 && book_dir(s, 0) < 0 &&
+                book_dir(s, 1) > 0 && lay.T < (1LL << 31)) {
+                /* a replay that reads no prices: the replay's index straight from the residuals, checked (lvl64 holds
+                   the running sums) */
+                if (book_lvl_fused(&lay, ladder_res, gc_local, n_parent, n, (uint32_t *)ws->lvl64, ws->lvl_idx, ws->lvl_grp) < 0) goto fail;
+            } else {
+                if (lay.mode == 2) {
+                    book_lvl_lead(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent, n);
+                } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent) < 0) {
+                    rc = AURA_ERR_NOMEM; goto fail;
+                }
+                if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_grp,
+                                   need_replay ? ws->lvl_idx : NULL) < 0)
+                    goto fail;
+                if (px_needed) book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
             }
-            if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_grp,
-                               need_replay ? ws->lvl_idx : NULL) < 0)
-                goto fail;
-            if (px_needed) book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
         } else if (state_ord[i] >= 0) {
             int sc = state_ord[i];
             int64_t sneed = n < 262144 ? 262144 : n;
             if (ws->state_cap[sc] < sneed) {
                 int64_t *sr = (int64_t *)realloc(ws->state_res[sc], sizeof(int64_t) * (size_t)sneed);
-                uint8_t *ss = (uint8_t *)realloc(ws->state_spc[sc], (size_t)sneed);
+                /* the kinds, then room for pass 1's second selector per row (book_sizes_t) */
+                uint8_t *ss = (uint8_t *)realloc(ws->state_spc[sc], 2 * (size_t)sneed);
                 if (!sr || !ss) {
                     if (sr) ws->state_res[sc] = sr;
                     if (ss) ws->state_spc[sc] = ss;
@@ -849,6 +857,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (sc > 0 && !keep_state_col[sc]) continue; /* column 0 decides what rests: it always runs */
                 J.sres[sc] = state_res[sc];
                 J.sspc[sc] = state_spc[sc];
+                J.sspc1[sc] = state_spc[sc] + (n_child < 262144 ? 262144 : n_child);
                 J.sout[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
             }
             if (!J.sres[0]) goto fail;

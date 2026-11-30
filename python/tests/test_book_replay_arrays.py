@@ -85,3 +85,45 @@ def test_snapshots_relist_and_change(tmp_path):
                 px = (99 - j - sh) if side == 0 else (101 + j + sh)
                 rows.append((t, side, px, 1 + int(rng.integers(0, 5)), True))
     _check(_case(rows, block_size=512, snapshot=True), tmp_path, "snapshots")
+
+
+def test_message_columns_only_when_asked(tmp_path):
+    """aura_file_read_replay decodes the message columns only with AURA_REPLAY_GROUP_COLUMNS; the arrays are the same
+    either way (snapshot clears included: the snapshot flags are decoded without the flag); unknown flags refused"""
+    import ctypes
+    from aura import _core as C
+    rng = np.random.default_rng(9)
+    rows, t = [], 0
+    for m in range(2000):
+        t += 1
+        snap = m % 9 == 0
+        for side in (0, 1):
+            for j in range(1 + int(rng.integers(0, 4))):
+                px = (99 - j) if side == 0 else (101 + j)
+                rows.append((t, side, px + int(rng.integers(0, 3)) * (1 if side else -1), int(rng.integers(0, 4)), snap))
+    case = _case(rows, block_size=1024, snapshot=True)
+    path = tmp_path / "flags.aura"
+    R.write_case(case, path)
+    with R.CoreFile(path) as f:
+        lib = f.lib
+        reps = []
+        for flags in (0, C.AURA_REPLAY_GROUP_COLUMNS):
+            rp = ctypes.c_void_p()
+            assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, flags, ctypes.byref(rp)) == 0
+            cols = [lib.aura_replay_group_column(rp, i, None) for i in range(4)]
+            blocks = []
+            for b in range(lib.aura_replay_num_blocks(rp)):
+                o = lib.aura_replay_block(rp, b).contents
+                iw, sw = o.index_width // 8, o.size_width // 8
+                blocks.append((ctypes.string_at(o.index, o.rows * iw), ctypes.string_at(o.size, o.rows * sw),
+                               ctypes.string_at(o.start, o.levels * sw), o.clears,
+                               ctypes.string_at(o.clear_index, 4 * o.clears) if o.clears else b""))
+            reps.append((cols, blocks))
+            lib.aura_replay_free(rp)
+        assert all(c is None for c in reps[0][0]), reps[0][0]
+        assert any(c is not None for c in reps[1][0])
+        assert reps[0][1] == reps[1][1]
+        assert sum(b[3] for b in reps[0][1]) > 0, "the case has no clears"
+        rp = ctypes.c_void_p()
+        assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, 0x2, ctypes.byref(rp)) == -1  # AURA_ERR_ARGS
+        R.check_replay(case, path, f)

@@ -309,7 +309,7 @@ def helper_rows(f: CoreFile, step: int) -> list[tuple[np.ndarray, ...]]:
     lib = f.lib
     _replay_api(lib)
     rp, bk, out = c_void_p(), c_void_p(), []
-    assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, byref(rp)) == 0, "aura_file_read_replay failed"
+    assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, 0, byref(rp)) == 0, "aura_file_read_replay failed"
     try:
         assert lib.aura_replay_book_open(rp, byref(bk)) == 0
         for b in range(lib.aura_replay_num_blocks(rp)):

@@ -666,8 +666,8 @@ static void *replay_alloc(size_t n) {
 }
 
 int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
-                          AuraReplay **out) {
-    if (!f || !out || b0 < 0 || b1 < b0 || b1 > f->nblocks) return AURA_ERR_ARGS;
+                          uint32_t flags, AuraReplay **out) {
+    if (!f || !out || b0 < 0 || b1 < b0 || b1 > f->nblocks || (flags & ~AURA_REPLAY_GROUP_COLUMNS)) return AURA_ERR_ARGS;
     *out = NULL;
     const AuraSchema *s = &f->schema;
     int lad = -1, st = -1;
@@ -685,11 +685,11 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     r->mem = (void **)calloc((size_t)(r->nblocks ? r->nblocks : 1), sizeof(void *));
     r->group_rows = (int64_t *)replay_alloc(8 * (size_t)r->ngroups);
     if (!r->blk || !r->mem || !r->group_rows) { aura_replay_free(r); return AURA_ERR_NOMEM; }
-    /* the message columns, as aura_file_read_blocks writes them with out_is_f64 = 0 */
+    /* the message columns when asked for, as aura_file_read_blocks writes them with out_is_f64 = 0 */
     AuraMask want = {{0}}, exec = {{0}};
     AuraColOut cols[AURA_MAX_COLUMNS];
     memset(cols, 0, sizeof(cols));
-    for (uint32_t i = 0; i < s->num_columns; i++) {
+    for (uint32_t i = 0; i < s->num_columns && (flags & AURA_REPLAY_GROUP_COLUMNS); i++) {
         const AuraColumn *sl = &s->columns[i];
         if (sl->axis != 0 || sl->phys_kind == AURA_KIND_BYTES16) continue;
         r->gcol[i] = replay_alloc(out_elem_size(sl) * (size_t)r->ngroups);
@@ -705,6 +705,8 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     AuraMask need = want;
     mask_set(&need, (uint32_t)lad);
     mask_set(&need, (uint32_t)st);
+    for (uint32_t i = 0; i < s->num_columns; i++) /* the snapshot flags decide the clears */
+        if (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) mask_set(&need, i);
     aura_file_deps_mask(f, &need, &exec);
     if (b0 == b1) { *out = r; return AURA_OK; }
     ReplayOutT ro = {r->blk, r->mem, r->group_rows};
