@@ -48,6 +48,19 @@ static inline uint32_t f64_to_f32_bits(double d) {
     return b;
 }
 
+/* float32 bits as the equal double; a NaN keeps its payload (widened on the bits, never quieted) */
+static inline double f32_bits_to_double(uint32_t b) {
+    if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x7FFFFFu)) {
+        uint64_t u = ((uint64_t)(b >> 31) << 63) | 0x7FF0000000000000ULL | ((uint64_t)(b & 0x7FFFFFu) << 29);
+        double d;
+        memcpy(&d, &u, 8);
+        return d;
+    }
+    float f;
+    memcpy(&f, &b, 4);
+    return (double)f;
+}
+
 /* ---- Names for `aura info` ---------------------------------------------------------------------------- */
 const char *aura_code_name(int what, int code) {
     static const char *const kinds[] = {"int64", "float64", "bool", "bytes16", "str"};
@@ -915,7 +928,7 @@ static int out_column_(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, con
             for (int64_t k = 0; k < n; k++) {
                 int64_t b = idx ? v[idx[k]] : v[k];
                 if (lg->type == AURA_T_FLOAT16) q[k] = half_to_double((uint16_t)b);
-                else { uint32_t u = (uint32_t)b; float x; memcpy(&x, &u, 4); q[k] = (double)x; }
+                else q[k] = f32_bits_to_double((uint32_t)b);
             }
             o->values_type = AURA_T_FLOAT64;
             o->values = q;
@@ -927,10 +940,15 @@ static int out_column_(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, con
             return o->values ? AURA_OK : AURA_ERR_NOMEM;
         }
     }
-    if ((flags & AURA_OUT_WIDE) && lg->type == AURA_T_FLOAT32 && (d->form[i] & AURA_OUT_F64)) { /* a decimal float32 as its double */
+    if ((flags & AURA_OUT_WIDE) && lg->type == AURA_T_FLOAT32 && (d->form[i] & AURA_OUT_F64)) {
+        /* a decimal float32: the float it was (ticks / 10^s rounded to float32), as the equal double */
+        const double *v = (const double *)d->data[i];
+        double *q = (double *)res_alloc(r, 8 * (size_t)n);
+        if (!q) return AURA_ERR_NOMEM;
+        for (int64_t k = 0; k < n; k++) q[k] = f32_bits_to_double(f64_to_f32_bits(idx ? v[idx[k]] : v[k]));
         o->values_type = AURA_T_FLOAT64;
-        o->values = rows_of(r, d, i, &d->data[i], idx, n, 8);
-        return o->values ? AURA_OK : AURA_ERR_NOMEM;
+        o->values = q;
+        return AURA_OK;
     }
     switch (lg->type) {
     case AURA_T_BOOL: {
