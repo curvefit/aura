@@ -737,6 +737,13 @@ typedef struct {
     int64_t     b0, b1;    /* best levels (nb: no bid, nt: no ask) */
     int64_t     s0, s1;    /* their sources (-1 on an empty side) */
 } RSrc;
+/* Further values wanted as arrays at both bests after every row of a call (32-bit values): value j's rows v[j]
+   (v[j][source]), and where its values at the best bid (o0) and ask (o1) go, row for row with the call's outputs */
+typedef struct {
+    int             n;
+    const uint32_t *v[MAX_STATE_COLS];
+    uint32_t       *o0[MAX_STATE_COLS], *o1[MAX_STATE_COLS];
+} RSrcX;
 #endif
 
 #define RS_V0(A, vw, s) ((vw) == 32 ? (int64_t)((const uint32_t *)(A)->v0)[s] : ((const int64_t *)(A)->v0)[s])
@@ -811,7 +818,15 @@ __attribute__((noinline, cold)) static int64_t rsrc_rare_avx2(RSrc *A, int64_t i
 
 static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob,
                                                                   uint32_t *oa, uint32_t *oq0, uint32_t *oq1,
-                                                                  int32_t *os0, int32_t *os1, const int out) {
+                                                                  int32_t *os0, int32_t *os1, const RSrcX *X,
+                                                                  const int nx, const int out) {
+    /* out: 0 nothing, 1 levels and sizes, 2 and sources, 3 and nx further values (X) at both bests. A further
+       value costs no state: after a row its value at a best is the row's own (the best was set in this step: the
+       step's 8 values permuted by position) or the one at the source the step started with (one load). */
+    const uint32_t *xv[MAX_STATE_COLS];
+    uint32_t *x0[MAX_STATE_COLS], *x1[MAX_STATE_COLS];
+    for (int j = 0; j < nx; j++) { xv[j] = X->v[j]; x0[j] = X->o0[j]; x1[j] = X->o1[j]; }
+    int64_t c0 = A->s0, c1 = A->s1; /* the sources at the step's start */
     const uint16_t *ix = (const uint16_t *)A->idx + i0; /* row i0 + o at offset o, as the outputs */
     const uint32_t *v0 = (const uint32_t *)A->v0, *sz = v0 + i0;
     int32_t *src = A->src;
@@ -869,9 +884,18 @@ static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_
             _mm256_storeu_si256((__m256i *)(ob + o), _mm256_min_epu32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)), vnb32));
             _mm256_storeu_si256((__m256i *)(oa + o), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(bv, 1)));
         }
-        if (out == 2) {
+        if (out >= 2) {
             _mm256_storeu_si256((__m256i *)(os0 + o), vs0);
             _mm256_storeu_si256((__m256i *)(os1 + o), vs1);
+        }
+        for (int j = 0; j < nx; j++) {
+            const __m256 xr = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(xv[j] + i0 + o)));
+            const __m256 q0 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c0])),
+                                               _mm256_permutevar8x32_ps(xr, p0), _mm256_castsi256_ps(p0));
+            const __m256 q1 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c1])),
+                                               _mm256_permutevar8x32_ps(xr, p1), _mm256_castsi256_ps(p1));
+            _mm256_storeu_ps((float *)(x0[j] + o), q0);
+            _mm256_storeu_ps((float *)(x1[j] + o), q1);
         }
         if (__builtin_expect(em == 0, 1)) {
             const int32_t rs = (int32_t)(i0 + o);
@@ -879,6 +903,10 @@ static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_
             vb = _mm256_shuffle_epi8(bv, last16);
             vs0 = _mm256_permutevar8x32_epi32(vs0, seven);
             vs1 = _mm256_permutevar8x32_epi32(vs1, seven);
+            if (nx) {
+                c0 = _mm256_cvtsi256_si32(vs0);
+                c1 = _mm256_cvtsi256_si32(vs1);
+            }
             if (out) {
                 vq0 = _mm256_permutevar8x32_epi32(vq0, seven);
                 vq1 = _mm256_permutevar8x32_epi32(vq1, seven);
@@ -886,8 +914,13 @@ static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_
             vrow = _mm256_add_epi32(vrow, eight);
             o += 8;
         } else {
-            o += rsrc_rare_avx2(A, i0 + o, em, bv, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
-                                out ? oq1 + o : NULL, out == 2 ? os0 + o : NULL, out == 2 ? os1 + o : NULL);
+            const int64_t k = rsrc_rare_avx2(A, i0 + o, em, bv, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
+                                             out ? oq1 + o : NULL, out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL);
+            for (int j = 0; j < nx; j++) /* the rows it applied: the values at their sources */
+                for (int64_t r = o; r < o + k; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
+            o += k;
+            c0 = A->s0;
+            c1 = A->s1;
             vb = RS_VBEST();
             vs0 = _mm256_set1_epi32((int)A->s0);
             vs1 = _mm256_set1_epi32((int)A->s1);
@@ -903,30 +936,42 @@ static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_
     A->s0 = _mm256_cvtsi256_si32(vs0);
     A->s1 = _mm256_cvtsi256_si32(vs1);
     if (o < n) rsrc_rows_scalar(A, 16, 32, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
-                                out ? oq1 + o : NULL, out == 2 ? os0 + o : NULL, out == 2 ? os1 + o : NULL, out);
+                                out ? oq1 + o : NULL, out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL, out > 2 ? 2 : out);
+    for (int j = 0; j < nx; j++)
+        for (int64_t r = o; r < n; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
 }
 /* One function per output form, as rarr_rows_avx2_out / _noout */
 __attribute__((noinline)) static void rsrc_rows_avx2_src(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
                                                           uint32_t *oq0, uint32_t *oq1, int32_t *os0, int32_t *os1) {
-    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, 2);
+    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 2);
+}
+/* ... and with further values: one and two of them as constants (the loops over them unroll), any number */
+__attribute__((noinline)) static void rsrc_rows_avx2_vals(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           uint32_t *oq0, uint32_t *oq1, int32_t *os0, int32_t *os1,
+                                                           const RSrcX *X) {
+    if (X->n == 1) rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 3);
+    else if (X->n == 2) rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 2, 3);
+    else rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 3);
 }
 __attribute__((noinline)) static void rsrc_rows_avx2_out(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
                                                           uint32_t *oq0, uint32_t *oq1) {
-    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, 1);
+    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 1);
 }
 __attribute__((noinline)) static void rsrc_rows_avx2_noout(RSrc *A, int64_t i0, int64_t i1) {
-    rsrc_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, 0);
+    rsrc_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0);
 }
 #endif
 
 /* Rows [i0, i1) applied to the book of sources; with ob (then oa, oq0, oq1) the best bid and ask level and their
-   sizes after every row, as rarr_rows gives them; with os0 (then os1, and the four before) their sources too. */
+   sizes after every row, as rarr_rows gives them; with os0 (then os1, and the four before) their sources too; with
+   X (then all of these) further values at both bests. */
 static void rsrc_rows(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1, int32_t *os0,
-                      int32_t *os1) {
+                      int32_t *os1, const RSrcX *X) {
     const int out = os0 ? 2 : ob ? 1 : 0;
 #if defined(AURA_X86) && defined(AURA_VARIANT)
     if (A->iw == 16 && A->vw == 32 && A->nt < 65536 && i1 - i0 >= 8) {
-        if (out == 2) rsrc_rows_avx2_src(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1);
+        if (out == 2 && X && X->n) rsrc_rows_avx2_vals(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1, X);
+        else if (out == 2) rsrc_rows_avx2_src(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1);
         else if (out == 1) rsrc_rows_avx2_out(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1);
         else rsrc_rows_avx2_noout(A, i0, i1);
         return;
@@ -937,6 +982,8 @@ static void rsrc_rows(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *o
     else if (w == 1) rsrc_rows_scalar(A, 16, 64, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
     else if (w == 2) rsrc_rows_scalar(A, 32, 32, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
     else rsrc_rows_scalar(A, 32, 64, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
+    for (int j = 0; X && j < X->n; j++) /* the values at the rows' sources */
+        for (int64_t r = 0; r < i1 - i0; r++) { X->o0[j][r] = X->v[j][os0[r]]; X->o1[j][r] = X->v[j][os1[r]]; }
 }
 
 #ifndef AURA_VARIANT /* used by the stepping helper (reader.c) only: once, in the baseline pass */

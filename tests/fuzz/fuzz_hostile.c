@@ -419,6 +419,7 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
         uint32_t bi[BATCH], ai[BATCH];
         int32_t s0[BATCH], s1[BATCH];
         int64_t bs[BATCH], as[BATCH], px[4][8], vals[BATCH], bv[8], av[8];
+        static int64_t xb[8][BATCH], xa[8][BATCH];
         AuraBest best;
         const int with_best = (int)orn(2);
         for (int64_t guard = 0; guard < 4 * MAX_ROWS; guard++) {
@@ -437,6 +438,14 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
                     aura_replay_values_at(o, j, orn(2) ? s0 : s1, did, vals);
                     value_sink += (uint64_t)vals[0];
                 }
+            } else if (how == 2 && nv > 1) { /* the values themselves, some left out */
+                void *ob[8], *oa[8];
+                const uint64_t leave = orn(256) & ~1ull;
+                for (int32_t j = 0; j < 8; j++) {
+                    ob[j] = j < nv && !((leave >> j) & 1) ? (void *)xb[j] : NULL;
+                    oa[j] = ob[j] ? (void *)xa[j] : NULL;
+                }
+                did = aura_replay_book_rows_values(bk, 1 + (int64_t)orn(BATCH), bi, ai, s0, s1, ob, oa);
             } else {
                 if (how == 1 && aura_replay_book_rows_src(bk, 1, bi, ai, bs, as, s0, s1) != AURA_ERR_ARGS)
                     fail("sources asked of a read with one value");

@@ -26,8 +26,10 @@
  *                  and adds them into the sum
  *   stepv_ix       aura_stepv, the sum of ask - bid only
  *   batched_src    aura_replay_book_rows_src, 4,096 rows per call: indexes, sizes and the source of each best
- *   batched_all    the same, then aura_replay_values_at for every further value at both bests (all values of both
- *                  bests after every row as arrays)
+ *   batched_vals   aura_replay_book_rows_values, 4,096 rows per call: indexes, sources and EVERY value at both bests
+ *                  after every row as arrays, written by the apply itself
+ *   batched_all    batched_src, then aura_replay_values_at for every further value at both bests (the same arrays
+ *                  by a second pass over the sources)
  * The lines above then run on the file's first value (the arrays' `size` and `start`), which is what a caller
  * that wants one value does.
  * Per row = per update row of the Aura file; the DBN lines are per DBN record (one record per update row for an
@@ -100,7 +102,7 @@ static void *xal(size_t n) {
     } while (0)
 
 enum { M_DECODE, M_BATCHED, M_STEP, M_STEP_LEVELS, M_STEP_IX, M_APPLY, M_CALL1, M_GROUPS, M_GROUPS1, M_DBN_PLAIN, M_DBN_FAST,
-       M_V_DECODE1, M_V_STEP, M_V_STEP_IX, M_V_BATCHED, M_V_BATCHED_ALL, NMODES };
+       M_V_DECODE1, M_V_STEP, M_V_STEP_IX, M_V_BATCHED, M_V_BATCHED_VALS, M_V_BATCHED_ALL, NMODES };
 static const char *MODE_NAME[NMODES] = {
     "decode: aura_file_read_replay (not a replay)", "batched: aura_replay_book_rows x 4096",
     "one by one: aura_step + 4 bests read", "one by one: aura_step_levels + 2 book reads",
@@ -110,7 +112,7 @@ static const char *MODE_NAME[NMODES] = {
     "DBN records: replay_mbo_fast (optimised)",
     "decode, first value only", "one by one: aura_stepv + every value read",
     "one by one: aura_stepv, levels only", "batched: book_rows_src x 4096 (sources)",
-    "batched: book_rows_src + every value gathered"};
+    "batched: book_rows_values x 4096, every value", "batched: book_rows_src + values_at, every value"};
 
 static const AuraReplay *R;
 static const int64_t *grows;
@@ -162,15 +164,16 @@ static uint64_t run_step(int mode) {
    value and best. NV values of 32 bits and 16-bit indexes (the usual block) get a loop with the count as a
    constant; any other block reads through aura_value_at. */
 #define VALS32(K) + (uint64_t)((const uint32_t *)o->value[K])[s.bid_src] - (uint64_t)((const uint32_t *)o->value[K])[s.ask_src]
+#define VAL0 + (uint64_t)sz[s.bid_src] - (uint64_t)sz[s.ask_src] /* value 0 is the loop's size array */
 #define STEPV_FN(NAME, IX_T, READS)                                                                                 \
     __attribute__((noinline)) static uint64_t NAME(const AuraReplayBlock *o, uint64_t acc) {                        \
         BLOCK_LOOP(AuraStepV, aura_stepv_start, aura_stepv_clear, srcbk, IX_T, uint32_t,                            \
                    (aura_stepv(&s, ix[row], sz[row] != 0, row), acc += (uint64_t)(s.ask - s.bid) READS));           \
         return acc;                                                                                                 \
     }
-STEPV_FN(loop_stepv2, uint16_t, VALS32(0) VALS32(1))
-STEPV_FN(loop_stepv3, uint16_t, VALS32(0) VALS32(1) VALS32(2))
-STEPV_FN(loop_stepv4, uint16_t, VALS32(0) VALS32(1) VALS32(2) VALS32(3))
+STEPV_FN(loop_stepv2, uint16_t, VAL0 VALS32(1))
+STEPV_FN(loop_stepv3, uint16_t, VAL0 VALS32(1) VALS32(2))
+STEPV_FN(loop_stepv4, uint16_t, VAL0 VALS32(1) VALS32(2) VALS32(3))
 STEPV_FN(loop_stepv_ix16, uint16_t, )
 STEPV_FN(loop_stepv_ix32, uint32_t, )
 __attribute__((noinline)) static uint64_t loop_stepv_any(const AuraReplayBlock *o, uint64_t acc, int read) {
@@ -212,7 +215,7 @@ static uint64_t run_batched_src(int all) {
     uint64_t acc = 0;
     AuraBest e;
     for (;;) {
-        int64_t got = aura_replay_book_rows_src(bk, RING, ring_b, ring_a, ring_q0, ring_q1, ring_s0, ring_s1);
+        int64_t got = aura_replay_book_rows_src(bk, all ? all : RING, ring_b, ring_a, ring_q0, ring_q1, ring_s0, ring_s1);
         if (got <= 0) break;
         acc += ring_b[got - 1] + (uint64_t)ring_s0[got - 1];
         if (all) {
@@ -224,6 +227,21 @@ static uint64_t run_batched_src(int all) {
                 acc += (uint64_t)ring_v[(2 * j - 2) * RING];
             }
         }
+    }
+    aura_replay_book_close(bk);
+    return acc;
+}
+
+static uint64_t run_batched_values(void) {
+    AuraReplayBook *bk = NULL;
+    if (aura_replay_book_open(R, &bk)) { fprintf(stderr, "aura_replay_book_open failed\n"); exit(3); }
+    uint64_t acc = 0;
+    void *vb[8] = {ring_q0}, *va[8] = {ring_q1};
+    for (int j = 1; j < NV; j++) { vb[j] = ring_v + (2 * j - 2) * RING; va[j] = ring_v + (2 * j - 1) * RING; }
+    for (;;) {
+        int64_t got = aura_replay_book_rows_values(bk, RING, ring_b, ring_a, ring_s0, ring_s1, vb, va);
+        if (got <= 0) break;
+        acc += ring_b[got - 1] + (uint64_t)ring_v[0];
     }
     aura_replay_book_close(bk);
     return acc;
@@ -341,12 +359,12 @@ static int64_t value_at(const void *p, int width, int64_t k) {
     return width == 32 ? (int64_t)((const uint32_t *)p)[k] : ((const int64_t *)p)[k];
 }
 static int64_t check_values(void) {
-    int64_t maxr = 0, bad[3] = {0, 0, 0}; /* the step, the batched call, a gathered value */
+    int64_t maxr = 0, bad[4] = {0, 0, 0, 0}; /* the step, the batched call, a gathered value, book_rows_values */
     for (int64_t b = 0; b < NBLK; b++) if (aura_replay_block(R, b)->rows > maxr) maxr = aura_replay_block(R, b)->rows;
     int64_t *bk = xal(8 * (size_t)(MAXL + 1) * (size_t)NV), *wv = xal(8 * 16 * (size_t)maxr);
     int64_t *wb = xal(8 * (size_t)maxr), *wa = xal(8 * (size_t)maxr);
-    AuraReplayBook *rb = NULL;
-    if (aura_replay_book_open(R, &rb)) exit(3);
+    AuraReplayBook *rb = NULL, *rb2 = NULL;
+    if (aura_replay_book_open(R, &rb) || aura_replay_book_open(R, &rb2)) exit(3);
     for (int64_t b = 0; b < NBLK; b++) {
         const AuraReplayBlock *o = aura_replay_block(R, b);
         const int64_t *gr = grows + o->group0, nb = o->bid_levels, nt = o->levels;
@@ -384,6 +402,20 @@ static int64_t check_values(void) {
                 }
             got += k;
         }
+        for (int64_t got = 0; got < o->rows;) { /* the call that writes the values itself */
+            void *vb[8] = {ring_q0}, *va[8] = {ring_q1};
+            for (int j = 1; j < NV; j++) { vb[j] = ring_v + (2 * j - 2) * RING; va[j] = ring_v + (2 * j - 1) * RING; }
+            const int64_t k = aura_replay_book_rows_values(rb2, RING, ring_b, ring_a, ring_s0, ring_s1, vb, va);
+            if (k <= 0) { fprintf(stderr, "aura_replay_book_rows_values returned %lld\n", (long long)k); exit(3); }
+            for (int64_t i = 0; i < k; i++) {
+                int d = (ring_b[i] < nb ? ring_b[i] : nt) != wb[got + i] || ring_a[i] != wa[got + i];
+                for (int j = 0; j < NV; j++)
+                    d |= value_at(vb[j], o->value_width[j], i) != wv[16 * (got + i) + j] ||
+                         value_at(va[j], o->value_width[j], i) != wv[16 * (got + i) + 8 + j];
+                bad[3] += d;
+            }
+            got += k;
+        }
         AuraStepV s = aura_stepv_start(o, srcbk);
         row = 0;
         ci = 0;
@@ -402,11 +434,12 @@ static int64_t check_values(void) {
         }
     }
     aura_replay_book_close(rb);
+    aura_replay_book_close(rb2);
     printf("check, %d values per level: rows that differ from a plain scan of one book per value: aura_stepv %lld, "
-           "book_rows_src %lld, gathered values %lld (of %lld rows)\n", NV, (long long)bad[0], (long long)bad[1],
-           (long long)bad[2], (long long)NROWS);
+           "book_rows_src %lld, values_at %lld, book_rows_values %lld (of %lld rows)\n", NV, (long long)bad[0],
+           (long long)bad[1], (long long)bad[2], (long long)bad[3], (long long)NROWS);
     free(bk); free(wv); free(wb); free(wa);
-    return bad[0] + bad[1] + bad[2];
+    return bad[0] + bad[1] + bad[2] + bad[3];
 }
 
 /* DBN records: the price grid (lowest price, tick = gcd of the differences) and the counters' records */
@@ -449,14 +482,15 @@ static int dbn_open(const char *path, Dbn *d) {
 
 int main(int argc, char **argv) {
     const char *path = NULL, *dbn = NULL;
-    int rounds = 7, json = 0;
+    int rounds = 7, json = 0, gather_rows = RING;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dbn") && i + 1 < argc) dbn = argv[++i];
         else if (!strcmp(argv[i], "--json")) json = 1;
+        else if (!strcmp(argv[i], "--gather-rows") && i + 1 < argc) gather_rows = atoi(argv[++i]);
         else path = argv[i];
     }
-    if (!path || rounds < 1 || rounds > 64) {
+    if (!path || rounds < 1 || rounds > 64 || gather_rows < 1 || gather_rows > RING) {
         fprintf(stderr, "usage: book_step <file.aura> [--rounds N (1-64)] [--dbn records.dbn] [--json]\n");
         return 2;
     }
@@ -509,9 +543,13 @@ int main(int argc, char **argv) {
                 bu_perf_start();
                 sink += run_stepv(m == M_V_STEP);
                 bu_perf_stop(c);
+            } else if (m == M_V_BATCHED_VALS) {
+                bu_perf_start();
+                sink += run_batched_values();
+                bu_perf_stop(c);
             } else if (m == M_V_BATCHED || m == M_V_BATCHED_ALL) {
                 bu_perf_start();
-                sink += run_batched_src(m == M_V_BATCHED_ALL);
+                sink += run_batched_src(m == M_V_BATCHED_ALL ? gather_rows : 0);
                 bu_perf_stop(c);
             } else if (m == M_GROUPS || m == M_GROUPS1) {
                 bu_perf_start();

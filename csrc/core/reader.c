@@ -646,15 +646,15 @@ static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *o
 /* the same for a block with several values (the book of sources) */
 #if defined(AURA_X86)
 AURA_TGT_AVX2_PASS static void rsrc_rows_avx2_pass(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
-                                                   void *oq0, void *oq1, int32_t *os0, int32_t *os1);
+                                                   void *oq0, void *oq1, int32_t *os0, int32_t *os1, const RSrcX *X);
 #endif
 static void rsrc_rows_isa(RSrc *A, int avx2, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
-                          void *oq1, int32_t *os0, int32_t *os1) {
+                          void *oq1, int32_t *os0, int32_t *os1, const RSrcX *X) {
 #if defined(AURA_X86)
-    if (avx2) { rsrc_rows_avx2_pass(A, i0, i1, ob, oa, oq0, oq1, os0, os1); return; }
+    if (avx2) { rsrc_rows_avx2_pass(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X); return; }
 #endif
     (void)avx2;
-    rsrc_rows(A, i0, i1, ob, oa, oq0, oq1, os0, os1);
+    rsrc_rows(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X);
 }
 
 struct AuraReplayBook {
@@ -763,20 +763,37 @@ static int rbook_next_block(AuraReplayBook *b) {
     return b->blk < b->r->nblocks;
 }
 
-/* the rows of a read with several values (aura_replay_book_rows below, with the sources as two more outputs) */
+/* the rows of a read with several values (aura_replay_book_rows below, with the sources as two more outputs, and
+   with bv / av, value j at both bests into bv[j] / av[j] where they are given: 32-bit values in the apply itself,
+   64-bit ones read at the sources afterwards) */
 __attribute__((noinline)) static int64_t rbook_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
-                                            void *bid_size, void *ask_size, int32_t *bid_src, int32_t *ask_src) {
+                                                        void *bid_size, void *ask_size, int32_t *bid_src, int32_t *ask_src,
+                                                        void *const *bv, void *const *av) {
     if (!rbook_next_block(b)) return 0;
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const size_t es = o->size_width == 32 ? 4 : 8;
     int64_t done = 0, end = b->row + n < o->rows ? b->row + n : o->rows;
     while (b->row < end) {
         const int64_t e = b->cend < end ? b->cend : end;
-        if (e > b->row)
+        if (e > b->row) {
+            RSrcX X;
+            X.n = 0;
+            for (int j = 1; bv && j < o->values; j++) {
+                if (!bv[j] || !av[j] || o->value_width[j] != 32) continue;
+                X.v[X.n] = (const uint32_t *)o->value[j];
+                X.o0[X.n] = (uint32_t *)bv[j] + done;
+                X.o1[X.n++] = (uint32_t *)av[j] + done;
+            }
             rsrc_rows_isa(&b->S, b->avx2, b->row, e, bid_index ? bid_index + done : NULL, ask_index ? ask_index + done : NULL,
                           bid_size ? (uint8_t *)bid_size + es * (size_t)done : NULL,
                           ask_size ? (uint8_t *)ask_size + es * (size_t)done : NULL, bid_src ? bid_src + done : NULL,
-                          ask_src ? ask_src + done : NULL);
+                          ask_src ? ask_src + done : NULL, bv ? &X : NULL);
+            for (int j = 1; bv && j < o->values; j++) {
+                if (!bv[j] || !av[j] || o->value_width[j] != 64) continue;
+                aura_replay_values_at(o, j, bid_src + done, e - b->row, (int64_t *)bv[j] + done);
+                aura_replay_values_at(o, j, ask_src + done, e - b->row, (int64_t *)av[j] + done);
+            }
+        }
         done += e - b->row;
         b->row = e;
         if (b->row >= b->cend) rbook_pass_groups(b);
@@ -810,7 +827,7 @@ static inline int64_t rbook_rows_one(AuraReplayBook *b, int64_t n, uint32_t *bid
 int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
                               void *bid_size, void *ask_size) {
     if (!b || n < 0 || (bid_index && (!ask_index || !bid_size || !ask_size))) return AURA_ERR_ARGS;
-    if (b->vals > 1) return rbook_rows_src(b, n, bid_index, ask_index, bid_size, ask_size, NULL, NULL);
+    if (b->vals > 1) return rbook_rows_src(b, n, bid_index, ask_index, bid_size, ask_size, NULL, NULL, NULL, NULL);
     return rbook_rows_one(b, n, bid_index, ask_index, bid_size, ask_size);
 }
 
@@ -818,7 +835,15 @@ int64_t aura_replay_book_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_in
                                   void *bid_size, void *ask_size, int32_t *bid_src, int32_t *ask_src) {
     if (!b || n < 0 || b->vals < 2 || !bid_index || !ask_index || !bid_size || !ask_size || !bid_src || !ask_src)
         return AURA_ERR_ARGS;
-    return rbook_rows_src(b, n, bid_index, ask_index, bid_size, ask_size, bid_src, ask_src);
+    return rbook_rows_src(b, n, bid_index, ask_index, bid_size, ask_size, bid_src, ask_src, NULL, NULL);
+}
+
+int64_t aura_replay_book_rows_values(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                                     int32_t *bid_src, int32_t *ask_src, void *const *bid_values, void *const *ask_values) {
+    if (!b || n < 0 || b->vals < 2 || !bid_index || !ask_index || !bid_src || !ask_src || !bid_values || !ask_values ||
+        !bid_values[0] || !ask_values[0])
+        return AURA_ERR_ARGS;
+    return rbook_rows_src(b, n, bid_index, ask_index, bid_values[0], ask_values[0], bid_src, ask_src, bid_values, ask_values);
 }
 
 int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n) {
@@ -830,7 +855,7 @@ int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n) {
     const int64_t g0 = b->grp, gt = b->grp + n < o->groups ? b->grp + n : o->groups;
     int64_t e = b->gend; /* the end row of group gt - 1 */
     for (int64_t g = b->grp + 1; g < gt; g++) e += gr[g];
-    if (e > b->row && b->vals > 1) rbook_rows_src(b, e - b->row, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (e > b->row && b->vals > 1) rbook_rows_src(b, e - b->row, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     else if (e > b->row) rbook_rows_one(b, e - b->row, NULL, NULL, NULL, NULL);
     rbook_pass_groups(b);
     return b->grp - g0;

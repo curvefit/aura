@@ -86,6 +86,7 @@
 #define rsrc_rare_avx2 AURA_VNAME(rsrc_rare_avx2, AURA_VARIANT)
 #define rsrc_rows_avx2 AURA_VNAME(rsrc_rows_avx2, AURA_VARIANT)
 #define rsrc_rows_avx2_src AURA_VNAME(rsrc_rows_avx2_src, AURA_VARIANT)
+#define rsrc_rows_avx2_vals AURA_VNAME(rsrc_rows_avx2_vals, AURA_VARIANT)
 #define rsrc_rows_avx2_out AURA_VNAME(rsrc_rows_avx2_out, AURA_VARIANT)
 #define rsrc_rows_avx2_noout AURA_VNAME(rsrc_rows_avx2_noout, AURA_VARIANT)
 #define rsrc_rows AURA_VNAME(rsrc_rows, AURA_VARIANT)

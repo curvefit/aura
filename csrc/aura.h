@@ -735,6 +735,12 @@ int64_t aura_replay_book_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_in
 /* Apply the next n groups of the current block (to its end at most); returns the groups applied */
 int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n);
 int  aura_replay_book_best(const AuraReplayBook *b, AuraBest *out);
+/* The same with the values themselves as arrays: after every applied row, value j at the best bid into
+   bid_values[j] and at the best ask into ask_values[j] (j < aura_replay_values; entry 0, the sizes, is required, a
+   NULL pair leaves that value out), each in the block's width of that value (value_width[j]). A 32-bit value is
+   written by the apply itself, 8 rows per step under AVX2, without a second pass over the sources. */
+int64_t aura_replay_book_rows_values(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                                     int32_t *bid_src, int32_t *ask_src, void *const *bid_values, void *const *ask_values);
 /* Every value at the best bid and at the best ask (aura_replay_values entries each, as int64_t; 0 on an empty side) */
 int  aura_replay_book_best_values(const AuraReplayBook *b, int64_t *bid_values, int64_t *ask_values);
 /* The top depth levels of each side (prices and sizes; INT64_MIN and 0 past the side's last level) */

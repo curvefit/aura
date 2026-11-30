@@ -1123,7 +1123,10 @@ def read(
     replay:    for order-book files, return the replay arrays (docs/replay.md) of the blocks the time range
                touches: ``{"blocks": [per block: index, size, price, start, clear_group, clear_index arrays
                and row0, group0, bid_levels], "group_rows": ..., "columns": {message column: stored values}}``,
-               NumPy views of the core's buffers. Not combinable with the other read options.
+               NumPy views of the core's buffers. Not combinable with the other read options. A book with
+               several values per level: ``"value_columns"`` names them (the first is the quantity), each
+               block has ``values[name]`` and ``value_start[name]``, and ``"not_carried"`` lists the level
+               columns the file stores per row, which the arrays do not carry.
     threads:   decoder threads (0 = automatic).
     verify_crc: verify block checksums (default True).
 
