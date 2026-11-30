@@ -470,15 +470,18 @@ enum {
     AURA_W_NO_TIME  = 0x01, /* no time column (no guess) */
     AURA_W_NO_FSYNC = 0x02, /* a writer on a path: finish renames without syncing the file and its folder to the disk
                                (the target is still replaced in one step, but a power cut may lose the new file) */
-    AURA_W_NO_DISCOVER = 0x10 /* no discovery: only what is stated. Every column without a stated relation is stored
+    AURA_W_NO_DISCOVER = 0x10, /* no discovery: only what is stated. Every column without a stated relation is stored
                                as AURA_REL_PLAIN stores it, in the caller's order; the time column is still the stated
-                               one or the first timestamp column. Discovery is ON unless this flag is given: the
-                               default lives in this one bit (AURA_W_DEFAULT_FLAGS below) */
+                               one or the first timestamp column */
+    AURA_W_DISCOVER = 0x20     /* discovery, whatever the default is (not together with AURA_W_NO_DISCOVER) */
 };
-/* The flags a writer opened with opt == NULL uses, and what a binding starts from: discovery on. Flipping the default
-   to "no discovery" is this one line (plus the bindings' own defaults: Python `discover=True`, Rust
-   WriteOptions::discover, CLI --no-discover). */
+/* What a writer does when its caller gives neither AURA_W_DISCOVER nor AURA_W_NO_DISCOVER (and with opt == NULL):
+   0 = discover, AURA_W_NO_DISCOVER = do not. The default of the core and of every binding is this one line: the
+   bindings pass a flag only when their caller chose (Python discover=True / False, Rust WriteOptions::discover /
+   no_discover, CLI --discover / --no-discover). */
+#ifndef AURA_W_DEFAULT_FLAGS
 #define AURA_W_DEFAULT_FLAGS 0u
+#endif
 
 typedef struct {
     uint32_t            flags;        /* AURA_W_* */

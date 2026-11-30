@@ -680,7 +680,12 @@ static void plan_surface(const AuraFile *f, size_t size) {
     char *pt = NULL;
     snprintf(where, sizeof where, "the plan of an opened file");
     if (aura_file_plan(f, &plan, &plen) != 0) { (void)strlen(aura_last_error()); return; } /* out of memory */
-    if (aura_plan_text(plan, plen, &pt) != 0 || !pt) fail("the plan of an opened file has no text");
+    if (aura_plan_text(plan, plen, &pt) != 0) { /* two columns of one name: a reader takes the file, a plan text cannot name them */
+        if (pt || !strstr(aura_last_error(), "two columns named")) fail("the plan of an opened file has no text");
+        aura_free(plan);
+        where[0] = 0;
+        goto own_table;
+    }
     const size_t tl = strlen(pt);
     if (aura_plan_parse(pt, &again, &alen) != 0) fail("the plan text of an opened file does not parse");
     if (alen != plen || memcmp(plan, again, (size_t)plen)) fail("the plan of an opened file changed in a round trip through its text");
@@ -693,6 +698,7 @@ static void plan_surface(const AuraFile *f, size_t size) {
         plan_parse_check(text, 0);
     }
     aura_free(pt);
+own_table:;
     /* the fuzzer's own table under a changed plan: refused, or written and read back exactly */
     const size_t bl = strlen(pt_base);
     memcpy(text, pt_base, bl + 1);

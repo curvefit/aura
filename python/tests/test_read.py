@@ -412,7 +412,8 @@ def test_time_bounds_round_toward_the_range_and_days_cover_the_day() -> None:
 
 def test_unreadable_files_say_why(tmp_path: Path) -> None:
     good = aura.write_bytes({"v": np.arange(1000)})
-    cases = {"truncated": good[: len(good) // 2], "damaged": good[:532] + b"\xff" * 8 + good[540:]}
+    header = 529 + good[528]  # behind the notes area and the plan text (a length byte and the text)
+    cases = {"truncated": good[: len(good) // 2], "damaged": good[:header] + b"\xff" * 8 + good[header + 8 :]}
     for name, data in cases.items():
         p = tmp_path / f"{name}.aura"
         p.write_bytes(data)

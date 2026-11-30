@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import re
 import zlib
 
 import numpy as np
@@ -14,6 +15,7 @@ import pyarrow as pa
 import pytest
 
 import aura
+from aura import _core as C
 from aura._core import load_lib
 from conftest import assert_tables_identical
 from test_typed import MATRIX_HASHES, cross_binding_table, relations_table
@@ -128,7 +130,7 @@ def test_the_notes_area_says_what_the_file_is():
     # without a description the line is there and empty; a small-profile file stores no plan text
     plain = aura.write_bytes(trades_table())
     assert aura.info(plain)["description"] == ""
-    assert "\ntime: 1700000000000000 .. " in plain[NOTES].decode()  # an integer time column: its numbers
+    assert re.search(r"\ntime: 1700000000\d{6} \.\. 17000000\d{8} \(column ts\)\n", plain[NOTES].decode())  # an integer time column: its numbers
     small = aura.write_bytes(stamped(trades_table()), profile="small")
     assert small.find(b"aura-plan") < 0 and "aura plan export" in small[NOTES].decode()
     assert aura.plan(small).startswith("aura-plan version=10 block_rows=65536 profile=small time=ts\n")
@@ -640,6 +642,59 @@ def test_no_discovery_stores_stated_relations_and_plain_columns():
     stated = aura.write_bytes(t, relations={"mid": ("float_expr", "bid", "ask")})
     assert_tables_identical(aura.read_table(stated), aura.read_table(auto))
     assert len(stated) <= len(auto) * 1.02
+
+
+def _plan_text_round_trip(data: bytes) -> tuple[int, str]:
+    """The plan of a file opened without checksum verification, as text, parsed back: (return code, the error)"""
+    lib = load_lib()
+    buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
+    f, p, n, t = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_int64(), ctypes.c_void_p()
+    assert lib.aura_file_open_mem(ctypes.byref(f), buf, len(data), 0) == 0
+    assert lib.aura_file_plan(f, ctypes.byref(p), ctypes.byref(n)) == 0
+    rc = lib.aura_plan_text(p, n, ctypes.byref(t))
+    if rc != 0:
+        return rc, lib.aura_last_error().decode()
+    p2, n2 = ctypes.c_void_p(), ctypes.c_int64()
+    rc = lib.aura_plan_parse(ctypes.string_at(t), ctypes.byref(p2), ctypes.byref(n2))
+    if rc != 0:
+        return rc, lib.aura_last_error().decode()
+    assert ctypes.string_at(p, n.value) == ctypes.string_at(p2, n2.value)
+    return 0, ""
+
+
+def test_plan_text_of_files_no_writer_makes():
+    """Two findings of the hostile-file fuzzer: files a reader takes whose plan had a text the parser refused"""
+    book = aura.write_book(
+        None,
+        {"ts": np.repeat(np.arange(50) * 10, 4), "side": np.tile(np.array(["bid", "bid", "ask", "ask"], object), 50),
+         "price": np.tile(np.array([99.5, 99.0, 100.5, 101.0]), 50), "qty": np.arange(200) % 7 + 1.0})
+    text = aura.plan(book)
+    assert " groups=bids:-1,asks:1" in text
+    # a group direction is any int8 (docs/SPEC.md 7.3): the header says -2, the text says -2 and parses back
+    at = book.index(b"\x04bids") + 5
+    assert book[at] == 0xFF
+    other = book[:at] + b"\xfe" + book[at + 1 :]
+    assert _plan_text_round_trip(book) == (0, "") and _plan_text_round_trip(other) == (0, "")
+    # two stored columns of one name: the reader takes the file; a plan text names every column once, so there is none
+    plain = aura.write_bytes({"aa": np.arange(100), "ab": np.arange(100) * 3}, discover=False)
+    header = 529 + plain[528]
+    at = plain.index(b"\x02ab", header) + 2
+    twice = plain[:at] + b"a" + plain[at + 1 :]
+    rc, err = _plan_text_round_trip(twice)
+    assert rc == -12 and "two columns named 'aa'" in err
+    assert _plan_text_round_trip(plain) == (0, "")
+
+
+def test_discovery_is_the_default_and_can_be_asked_for():
+    """discover=None passes no flag (the core's default, AURA_W_DEFAULT_FLAGS: discovery); True asks for it"""
+    t = quotes_table()
+    assert aura.write_bytes(t) == aura.write_bytes(t, discover=True) == aura.write_bytes(t, discover=None)
+    assert aura.write_bytes(t, discover=False) != aura.write_bytes(t)
+    opt = C.AuraWriteOptionsC()
+    opt.flags = C.AURA_W_DISCOVER | C.AURA_W_NO_DISCOVER
+    w = ctypes.c_void_p()
+    assert C.load_lib().aura_writer_open(ctypes.byref(w), None, None, 0, ctypes.byref(opt)) == -1  # AURA_ERR_ARGS
+    assert b"both given" in C.load_lib().aura_last_error()
 
 
 def test_zz_print_what_wrong_plans_cost(capsys):

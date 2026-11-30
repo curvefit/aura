@@ -77,6 +77,7 @@ from ._core import (
     AURA_VIEW_TABLE,
     AURA_W_BOOK,
     AURA_W_FOLD_SNAPSHOTS,
+    AURA_W_DISCOVER,
     AURA_W_NO_DISCOVER,
     AURA_W_NO_TIME,
     BOOK_NO_SNAPSHOT,
@@ -359,7 +360,7 @@ class Writer:
         description: str | None = None,
         plan: str | None = None,
         relations: Mapping[str, Any] | None = None,
-        discover: bool = True,
+        discover: bool | None = None,
         _roles: Sequence[tuple[int, str | None, Any]] | None = None,
     ) -> None:
         self._lib = load_lib()
@@ -395,8 +396,8 @@ class Writer:
             rels.append((AURA_REL_TIME, 0, ts, None, None, None))
         if fold:
             opt.flags |= AURA_W_FOLD_SNAPSHOTS
-        if not discover:
-            opt.flags |= AURA_W_NO_DISCOVER
+        if discover is not None:  # None: the core's default (AURA_W_DEFAULT_FLAGS in aura.h, discovery on)
+            opt.flags |= AURA_W_DISCOVER if discover else AURA_W_NO_DISCOVER
         if description is not None:
             opt.description = description.encode("utf-8")
         if plan is not None:
@@ -690,7 +691,7 @@ def write(
     description: str | None = None,
     plan: str | None = None,
     relations: Mapping[str, Any] | None = None,
-    discover: bool = True,
+    discover: bool | None = None,
     report: bool = False,
 ) -> dict[str, Any] | None:
     """Write a table to ``path``. No configuration is needed.
@@ -738,7 +739,8 @@ def write(
                  A list states several for one column (``[("scale", 2), ("diff", "bid")]``). A relation the
                  data does not follow costs size, never data. Ignored when ``plan`` is given.
     discover:    ``False`` skips discovery: only stated relations are used and every other column is stored
-                 plain (the time column is still found). Fast writes, larger files.
+                 plain (the time column is still found). Fast writes, larger files. ``True`` asks for
+                 discovery; ``None`` (the default) is the core's default, which is discovery.
     report:      ``True`` returns what the writer chose: ``{"plan": plan text, "text": the plan with one line
                  per relation, "work": the planner's work counted by the core}``.
 
@@ -761,7 +763,7 @@ def write_bytes(
     description: str | None = None,
     plan: str | None = None,
     relations: Mapping[str, Any] | None = None,
-    discover: bool = True,
+    discover: bool | None = None,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
     out = _write_impl(None, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold,

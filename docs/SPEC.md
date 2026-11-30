@@ -491,21 +491,40 @@ before it.
 
 ### 3.9 Worked example
 
-A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 91 bytes:
+A file with one `INT64` column `v` (`STEP`, no metadata, no time column, no description) and the rows 5, 6, 7 is
+705 bytes: 16 of prefix, 512 of notes, 98 of plan text, 31 of header, 6 of block, 10 of directory, 32 of trailer.
 
 ```text
-00  41 55 52 41 08 00 01 00 1c 00 00 00 3f fc 75 f7   "AURA", version 8, flags 0, 1 column, header_len 28, header CRC
-10  80 80 04                                          block_target = 65536
-13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
-18  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
-1e  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff         INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each)
-2c  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
-                                                      lane of 3 bytes: L_CONST, special 0, sv(1)
-32  2c 06 03 00 00 59 6f 9f 80                        directory: offset 44, len 6, 3 rows, min_ts 0, span 0
-                                                      (no time column), block CRC
-3b  32 00 00 00 00 00 00 00 32 00 00 00 00 00 00 00   trailer: index_offset 50, dict_offset 50
-4b  01 00 00 00 c3 af a4 9b 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
+000  41 55 52 41 0a 00 01 00 81 00 00 00 42 16 0a 68   "AURA", version 10, flags 0, 1 column, header_len 129, header CRC
+010  "file: Aura columnar market data, format version 10\n"          the notes area, 512 bytes of text:
+043  "about: https://github.com/curvefit/aura\n"
+06b  "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE\n"
+0cd  "description: \n"
+0db  "rows: 3\n"
+0e3  "columns: 1\n"
+0ee  "plan: 1 step (its text follows this block)\n"
+119  20 20 ... 20                                      spaces up to byte 495 of the area
+1ff  0a                                                a line feed
+200  "crc32: b80dfd2b\n"                               CRC-32 of the 496 bytes 0x010 .. 0x1ff
+210  61                                                plan text length 97
+211  "aura-plan version=10 block_rows=65536 profile=default time=-\n"
+24e  "v: int64 kind=int64 pred=step pos=0\n"
+272  80 80 04                                          block_target = 65536
+275  00 ff ff 00 01 00                                 0 groups, ts_column none (u16), key_mode 0, profile 1, 0 metadata entries
+27b  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
+281  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff 00      INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each),
+                                                       no context, no context column, no condition column, role 0
+290  00                                                0 derived columns
+291  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
+                                                       lane of 3 bytes: L_CONST, special 0, sv(1)
+297  91 05 06 03 00 00 59 6f 9f 80                     directory: offset 657, len 6, 3 rows, min_ts 0, span 0
+                                                       (no time column), block CRC
+2a1  97 02 00 00 00 00 00 00 97 02 00 00 00 00 00 00   trailer: index_offset 663, dict_offset 663
+2b1  01 00 00 00 34 04 1c 9e 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
 ```
+
+`header_len` 129 counts the plan text's length byte, its 97 bytes and the 31 header bytes; the header CRC covers
+bytes 0x000 .. 0x00b and 0x210 .. 0x290.
 
 ### 3.10 Opening a file (reader behavior)
 
@@ -1037,7 +1056,9 @@ a saved plan the relations are not used.
 
 **No discovery** (`AURA_W_NO_DISCOVER`, Python `discover=False`, CLI `--no-discover`). Columns without a
 stated relation are stored plain, in the caller's order; the time column is still chosen (1.3). Discovery is
-on by default: the default is the one definition `AURA_W_DEFAULT_FLAGS` in `csrc/aura.h`.
+on by default: the default of the core and of every binding is the one definition `AURA_W_DEFAULT_FLAGS` in
+`csrc/aura.h` (a binding passes a flag only when its caller chose), and `AURA_W_DISCOVER` (`discover=True`,
+`--discover`) asks for discovery whatever the default is.
 
 **What discovery found** (`aura_writer_suggest`, Python `aura.suggest`, CLI `aura suggest`): the plan text,
 then `#` comment lines, one per column that reads another column or has a context: the bytes per row the

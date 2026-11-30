@@ -6,6 +6,23 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### Format
 
+- Format version 10: a notes area, the plan as text, saved plans. Every file has a 512-byte notes area after the
+  prefix: lines of text that say what the file is, where the format lives, how to read it, a description the
+  writer's caller gives (`description=`), the rows, the columns, the time range and a one-line plan summary, for
+  a person who meets the file in a hex dump. It has its own checksum line and no other checksum covers it, so
+  `aura notes edit FILE --description TEXT` (`aura.edit_notes`, `aura_notes_edit`) rewrites it in place and
+  nothing else in the file changes; a damaged notes area never stops a read and is reported (`aura info`,
+  `aura notes show`). The plan follows as text (not for the small profile) before the header; the header gains
+  the profile byte and the planned form of `FLOAT_EXPR` and `FOLLOW` columns. A plan can be exported
+  (`aura plan export FILE`, `aura.plan`, `aura_file_plan` / `aura_plan_text`), parsed back (`aura_plan_parse`)
+  and used to write other tables with the same columns without discovery (`aura write --plan`, `plan=`,
+  `WriteOptions::plan`): the same table gives the same bytes, a table the plan does not suit is stored exactly
+  and only larger. Relations can be stated per column (`relations=`, `--relation`, `WriteOptions::predict`:
+  a predictor with its reference columns, plain, a scale, the time column), discovery can be switched off
+  (`discover=False`, `--no-discover`: stated relations and plain columns only), and `aura suggest` /
+  `aura.suggest` show what discovery finds, with the bytes per row each relation saves and the decode work it
+  adds, without writing. The CLI writes from CSV and from `.aura` files through the library's writer. Files of
+  versions 1 to 9 are refused.
 - Format version 9: order books in the core. The typed writer takes a book as ordinary typed columns with the
   roles the caller knows (`AURA_W_BOOK`, `AURA_REL_ROLE`: side, price, quantity, snapshot flag, message columns,
   level fields) and finds the others from the types and values (names only as the last tie-break); it groups

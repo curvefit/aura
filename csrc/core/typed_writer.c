@@ -689,8 +689,11 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     if (o.block_rows && (o.block_rows < 16 || o.block_rows > (1u << 24)))
         return terr(AURA_ERR_ARGS, "block_rows must be 16 .. 2^24, got %u", o.block_rows);
     if (o.profile > AURA_PROFILE_SMALL) return terr(AURA_ERR_ARGS, "unknown profile %u", o.profile);
-    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS | AURA_W_NO_DISCOVER))
+    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS | AURA_W_NO_DISCOVER |
+                               AURA_W_DISCOVER))
         return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
+    if ((o.flags & AURA_W_DISCOVER) && (o.flags & AURA_W_NO_DISCOVER))
+        return terr(AURA_ERR_ARGS, "AURA_W_DISCOVER and AURA_W_NO_DISCOVER are both given");
     if (o.description && !o.description[0]) o.description = NULL;
     { const char *why = description_check(o.description);
       if (why) return terr(AURA_ERR_ARGS, "%s", why); }
@@ -716,7 +719,8 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     t->block_rows = saved ? saved->block_target : o.block_rows ? o.block_rows : AURA_DEFAULT_BLOCK;
     t->profile = saved ? saved->profile : o.profile;
     t->flags = o.flags;
-    t->no_discover = (o.flags & AURA_W_NO_DISCOVER) != 0;
+    /* the caller's choice, else the default (aura.h: one line) */
+    t->no_discover = (o.flags & AURA_W_DISCOVER) ? 0 : ((o.flags | AURA_W_DEFAULT_FLAGS) & AURA_W_NO_DISCOVER) != 0;
     t->time_stated = -1;
     t->meta = (AuraMeta *)calloc(o.nmeta ? o.nmeta : 1, sizeof(AuraMeta));
     t->rel = (AuraRelation *)calloc(o.nrelations ? o.nrelations : 1, sizeof(AuraRelation));

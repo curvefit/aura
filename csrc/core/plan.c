@@ -267,6 +267,16 @@ int aura_plan_text(const uint8_t *plan, int64_t len, char **text) {
     AuraDerived *d;
     int rc = plan_bytes_read(plan, len, &s, &d);
     if (rc != AURA_OK) return rc;
+    /* the text refers to columns by name: a plan whose stored columns share a name (no writer makes one; a reader
+       takes such a file) has no text */
+    for (uint32_t i = 1; i < s->num_columns; i++)
+        for (uint32_t j = 0; j < i; j++)
+            if (!strcmp(s->columns[i].name, s->columns[j].name)) {
+                rc = terr(AURA_ERR_PLAN, "the plan has two columns named '%s': a plan text names every column once", s->columns[i].name);
+                free(s);
+                free(d);
+                return rc;
+            }
     BufW o = {0};
     plan_text_write(s, d, &o);
     bw_u8(&o, 0);

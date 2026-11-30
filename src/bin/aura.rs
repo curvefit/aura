@@ -52,7 +52,8 @@ export` or `aura suggest`; the table is stored the way the plan says and nothing
 name the table's columns with their types; a plan made for other data costs size, never data),
 --relation 'COL=PRED(REF,REF)' (a predictor you know, by the names `aura info` prints, like 'ask=diff(bid)' or
 'mid=float_expr(bid,ask)'; may repeat), --plain COL, --scale COL=N (a float column's decimals),
---no-discover (only stated relations; every other column is stored plain), --description TEXT (one line for
+--no-discover (only stated relations; every other column is stored plain; --discover asks for discovery, which
+is the default), --description TEXT (one line for
 the notes area), --profile fast|default|small, --report (print what was chosen, as suggest does).";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
@@ -394,6 +395,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
             "--fold" => opts = opts.fold_snapshots(),
             "--no-snapshot" => book = Some(b().no_snapshot()),
             "--no-discover" => opts = opts.no_discover(),
+            "--discover" => opts = opts.discover(),
             "--report" => report = true,
             "--ts" | "--side" | "--price" | "--qty" | "--snapshot" | "--message"
             | "--block-size" | "--plan" | "--relation" | "--plain" | "--scale"

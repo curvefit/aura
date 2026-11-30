@@ -655,7 +655,7 @@ pub struct WriteOptions {
     description: Option<String>,
     plan: Option<String>,
     relations: Vec<Stated>,
-    no_discover: bool,
+    discover: Option<bool>,
 }
 
 /// What a caller stated about one column ([`WriteOptions::plain`], [`WriteOptions::scale`],
@@ -818,7 +818,14 @@ impl WriteOptions {
     /// Skip discovery: only stated relations are used and every other column is stored plain (the time
     /// column is still found). Fast writes, larger files.
     pub fn no_discover(mut self) -> Self {
-        self.no_discover = true;
+        self.discover = Some(false);
+        self
+    }
+
+    /// Ask for discovery, whatever the core's default is (today the default is discovery:
+    /// `AURA_W_DEFAULT_FLAGS` in `csrc/aura.h`).
+    pub fn discover(mut self) -> Self {
+        self.discover = Some(true);
         self
     }
 
@@ -1254,8 +1261,10 @@ impl Writer {
                 ref_b: b.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
             });
         }
-        if t.opts.no_discover {
-            flags |= ffi::AURA_W_NO_DISCOVER;
+        match t.opts.discover {
+            Some(true) => flags |= ffi::AURA_W_DISCOVER,
+            Some(false) => flags |= ffi::AURA_W_NO_DISCOVER,
+            None => {} // the core's default
         }
         let description = t.opts.description.as_deref().map(cstr).transpose()?;
         let plan = t.opts.plan.as_deref().map(plan_bytes).transpose()?;
