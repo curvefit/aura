@@ -413,6 +413,8 @@ pub struct AuraReadOptions {
     pub out_flags: u32,
     pub nthreads: i32,
     pub verify_crc: u8,
+    /// `AuraAllocator` of the result's buffers; null = the C library's.
+    pub allocator: *const c_void,
 }
 
 /// One output column of a result (`AuraArrayOut`).

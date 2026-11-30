@@ -10,6 +10,16 @@
 static void *rs_alloc(size_t n) { /* 64-byte aligned (cache lines, AVX-512 loads), never NULL for n = 0 */
     return aligned_alloc(64, (n + 63) / 64 * 64 + 64);
 }
+/* The same from the caller's allocator (AuraReadOptions.allocator; NULL: the C library): every buffer that can
+   end up in a result, and its free */
+static void *ra_alloc(const AuraAllocator *a, size_t n) {
+    return a ? a->alloc(a->ctx, (n + 63) / 64 * 64 + 64) : rs_alloc(n);
+}
+static void ra_free(const AuraAllocator *a, void *p) {
+    if (!p) return;
+    if (a) a->free(a->ctx, p);
+    else free(p);
+}
 
 static size_t dec_elem_size(const AuraColumn *sl) {
     switch (sl->phys_kind) {
@@ -579,16 +589,18 @@ typedef struct {
     uint8_t  *form;            /* AuraColOut.out_is_f64 the column was decoded with */
     int64_t  *gc[AURA_MAX_GROUPS];
     int       owned;           /* the buffers belong to this struct (else to a scanner's ring) */
+    const AuraAllocator *al;   /* where the buffers come from and go back to (NULL: the C library); the result
+                                  they are handed to has the same */
 } Dec;
 
 static void dec_free(Dec *d) {
     if (d->owned) {
         for (uint32_t i = 0; i < d->ncols; i++) {
-            if (d->data) free(d->data[i]);
-            if (d->nulls) free(d->nulls[i]);
-            if (d->hi) free(d->hi[i]);
+            if (d->data) ra_free(d->al, d->data[i]);
+            if (d->nulls) ra_free(d->al, d->nulls[i]);
+            if (d->hi) ra_free(d->al, d->hi[i]);
         }
-        for (int g = 0; g < AURA_MAX_GROUPS; g++) free(d->gc[g]);
+        for (int g = 0; g < AURA_MAX_GROUPS; g++) ra_free(d->al, d->gc[g]);
     }
     free(d->data);
     free(d->nulls);
@@ -645,14 +657,14 @@ static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *ru
         const int bm = ((bitmaps >> c->axis) & 1) && !c->text_form && c->phys_kind != AURA_KIND_STR;
         if (bm && c->logical.type == AURA_T_BOOL) d->form[i] |= AURA_OUT_BITMAP_VALS;
         if (bm && (c->column_flags & AURA_COL_NULLABLE)) d->form[i] |= AURA_OUT_BITMAP_NULLS;
-        d->data[i] = rs_alloc((d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n);
+        d->data[i] = ra_alloc(d->al, (d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n);
         if (!d->data[i]) rc = AURA_ERR_NOMEM;
         size_t nb = (d->form[i] & AURA_OUT_BITMAP_NULLS) ? (size_t)(n + 7) / 8 : (size_t)n;
-        if ((c->column_flags & AURA_COL_NULLABLE) && !(d->nulls[i] = (uint8_t *)rs_alloc(nb))) rc = AURA_ERR_NOMEM;
-        if (col_has_words(c) && !(d->form[i] & AURA_OUT_F64) && !(d->hi[i] = (int64_t *)rs_alloc(8 * (size_t)n))) rc = AURA_ERR_NOMEM;
+        if ((c->column_flags & AURA_COL_NULLABLE) && !(d->nulls[i] = (uint8_t *)ra_alloc(d->al, nb))) rc = AURA_ERR_NOMEM;
+        if (col_has_words(c) && !(d->form[i] & AURA_OUT_F64) && !(d->hi[i] = (int64_t *)ra_alloc(d->al, 8 * (size_t)n))) rc = AURA_ERR_NOMEM;
     }
     for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
-        if (!(d->gc[g] = (int64_t *)rs_alloc(8 * (size_t)np))) rc = AURA_ERR_NOMEM;
+        if (!(d->gc[g] = (int64_t *)ra_alloc(d->al, 8 * (size_t)np))) rc = AURA_ERR_NOMEM;
     /* the runs of blocks, each into its place in the buffers */
     int64_t p0 = 0, c0 = 0;
     for (int64_t b = b0; b < b1 && rc == AURA_OK;) {
@@ -692,14 +704,17 @@ struct AuraResult {
     int64_t      *counts[AURA_MAX_GROUPS];
     uint8_t      *groups;
     int64_t       b0, b1;
+    AuraAllocator al;         /* a copy of the caller's allocator (has_al), which every buffer of mem came from */
+    int           has_al;
 };
+static inline const AuraAllocator *res_al(const AuraResult *r) { return r->has_al ? &r->al : NULL; }
 
 static int res_own(AuraResult *r, void *p) {
     if (!p) return AURA_ERR_NOMEM;
     if (r->nmem == r->capmem) {
         uint32_t cap = r->capmem ? 2 * r->capmem : 16;
         void **m = (void **)realloc(r->mem, sizeof(void *) * cap);
-        if (!m) { free(p); return AURA_ERR_NOMEM; }
+        if (!m) { ra_free(res_al(r), p); return AURA_ERR_NOMEM; }
         r->mem = m;
         r->capmem = cap;
     }
@@ -708,13 +723,13 @@ static int res_own(AuraResult *r, void *p) {
 }
 
 static void *res_alloc(AuraResult *r, size_t n) {
-    void *p = rs_alloc(n);
+    void *p = ra_alloc(res_al(r), n);
     return res_own(r, p) == AURA_OK ? p : NULL;
 }
 
 void aura_result_free(AuraResult *r) {
     if (!r) return;
-    for (uint32_t k = 0; k < r->nmem; k++) free(r->mem[k]);
+    for (uint32_t k = 0; k < r->nmem; k++) ra_free(res_al(r), r->mem[k]);
     free(r->mem);
     if (r->names) for (uint32_t k = 0; k < r->ncols; k++) free(r->names[k]);
     free(r->names);
@@ -1224,6 +1239,8 @@ static int is_book(const AuraFile *f) {
 static int check_options(const AuraFile *f, const AuraReadOptions *o) {
     if (o->view > AURA_VIEW_DEPTH) return terr(AURA_ERR_ARGS, "unknown view %u", o->view);
     if (o->nthreads < 0) return terr(AURA_ERR_ARGS, "threads must be 0 (automatic) or more");
+    if (o->allocator && (!o->allocator->alloc || !o->allocator->free))
+        return terr(AURA_ERR_ARGS, "the allocator needs both its alloc and its free function");
     if (o->view == AURA_VIEW_DEPTH) {
         if (!is_book(f))
             return terr(AURA_ERR_SCHEMA, "depth= needs an order-book file (written with aura.write_book); this file is "
@@ -1290,7 +1307,7 @@ static AuraResult *result_new(const ReadPlan *P, uint32_t ncols) {
     r->cols = (AuraArrayOut *)calloc(ncols ? ncols : 1, sizeof(AuraArrayOut));
     r->names = (char **)calloc(ncols ? ncols : 1, sizeof(char *));
     if (!r->cols || !r->names) { aura_result_free(r); return NULL; }
-    (void)P;
+    if (P->o.allocator) { r->al = *P->o.allocator; r->has_al = 1; }
     return r;
 }
 
@@ -1365,6 +1382,7 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
     Dec t;
     int rc = dec_init(&t, f->schema.num_columns, 0);
     if (rc != AURA_OK) return rc;
+    t.al = d->al;
     t.np = nc;
     t.form[i] = d->form[i];
     const int64_t *gc[AURA_MAX_GROUPS];
@@ -1383,7 +1401,7 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
                 memcpy((uint8_t *)tmp + sz[k] * (size_t)m, (const uint8_t *)src[k] + sz[k] * (size_t)pidx[m], sz[k]);
             from = tmp;
         }
-        *dst[k] = rs_alloc(sz[k] * (size_t)nc);
+        *dst[k] = ra_alloc(t.al, sz[k] * (size_t)nc);
         if (!*dst[k]) rc = AURA_ERR_NOMEM;
         else if (np) flat_repeat(from, *dst[k], sz[k], np, f->schema.num_groups, gc, nc);
         free(tmp);
@@ -1728,10 +1746,11 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
     int rc = dec_init(&d, f->schema.num_columns, 0);
     if (rc != AURA_OK) return rc;
     d.np = np;
+    d.al = P->o.allocator;
     void *bk[4];
-    int64_t *tsv = (int64_t *)rs_alloc(8 * (size_t)np);
-    uint8_t *tsn = (uint8_t *)rs_alloc((size_t)np);
-    for (int j = 0; j < 4; j++) bk[j] = rs_alloc(8 * (size_t)np * (size_t)k);
+    int64_t *tsv = (int64_t *)ra_alloc(d.al, 8 * (size_t)np);
+    uint8_t *tsn = (uint8_t *)ra_alloc(d.al, (size_t)np);
+    for (int j = 0; j < 4; j++) bk[j] = ra_alloc(d.al, 8 * (size_t)np * (size_t)k);
     if (!tsv || !tsn || !bk[0] || !bk[1] || !bk[2] || !bk[3]) rc = AURA_ERR_NOMEM;
     if (rc == AURA_OK && np)
         rc = aura_file_read_depth_ex(f, b0, b1, k, as_float, tsv, tsn, bk[0], bk[1], bk[2], bk[3], P->o.nthreads,
@@ -1792,9 +1811,9 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
             }
         }
     }
-    for (int j = 0; j < 4; j++) free(bk[j]);
-    free(tsv);
-    free(tsn);
+    for (int j = 0; j < 4; j++) ra_free(d.al, bk[j]);
+    ra_free(d.al, tsv);
+    ra_free(d.al, tsn);
     free(pk);
     free(pidx);
     dec_free(&d);
@@ -1820,6 +1839,7 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     Dec d;
     uint8_t *run = NULL;
     if ((rc = dec_init(&d, s->num_columns, s->num_groups)) != AURA_OK) { plan_free(&P); return rc; }
+    d.al = P.o.allocator;
     uint8_t *keep2 = NULL;
     if (keep && b1 > b0) {
         /* the caller's selection: decode only the blocks that keep a row. The rows of the read come from the
@@ -1913,6 +1933,7 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     AuraScan *s = (AuraScan *)calloc(1, sizeof(AuraScan));
     if (!s) return AURA_ERR_NOMEM;
     int rc = plan_open(f, opt, &s->P, &s->b0, &s->b1);
+    s->P.o.allocator = NULL; /* a block's result lives until the next block: the C library's memory */
     if (rc == AURA_OK && s->P.o.view == AURA_VIEW_DEPTH)
         rc = terr(AURA_ERR_ARGS, "a scan reads the table or levels view");
     if (rc == AURA_OK && s->P.o.view == AURA_VIEW_TABLE && f->schema.num_groups && book_layout(f) != 2) {
@@ -1922,6 +1943,7 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
         AuraReadOptions o2 = opt ? *opt : (AuraReadOptions){0};
         o2.view = AURA_VIEW_LEVELS;
         rc = plan_open(f, &o2, &s->P, &s->b0, &s->b1);
+        s->P.o.allocator = NULL;
     }
     if (rc == AURA_OK && s->P.o.nwhere) rc = filter_open(f, &s->P.o, &s->P.flt);
     AuraMask fm = {{0}};
