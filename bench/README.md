@@ -10,11 +10,53 @@ source before anything is timed. They differ in the question they answer.
 | `read_speed.py` | The read path in depth: NumPy against Arrow output, one column, time windows, the C decode and scan alone, and A/B runs of two builds of the core. | the nine provider samples |
 | `ab.py` | Aura alone, between two builds of the core (write and read). | the four public files |
 
-| `baseline.py` | The phase 0 baseline: size, write time, full, window and column reads of the 21 public tuning files, against Parquet (default and tuned), DBN and tparquet. | `sets/public.json` |
-| `competitors.py` | Record iteration (records per second over data in RAM) and end-to-end book replay (file to book state after every message), with a native DBN iteration tool and one shared C replay. | `sets/public.json` |
+| `run.py` | **The driver.** One command: size, write, full decode, 1% window, one column, record iteration, order-book replay and the four book columns, Aura against Parquet (default and tuned), tparquet, DBN and DBN+zstd, on the files of a set. One results JSON. | any set file (`sets/public.json`) |
+| `report.py` | Markdown tables (tparquet's style), the order-book table with its four columns, the "where Aura loses" table and the README size chart, all from the results JSON. | results JSON |
+| `bookcols.py`, `book_step.c` | The four separate order-book columns (compressed size, decode cycles, in-memory bytes, replay cycles per update). Used by `run.py`. | |
+| `mca.py` | llvm-mca reports of the replay and lane-decoder loops (`results/mca/`). | none |
+| `baseline.py` | Library of `run.py`: loaders, writers (every format) and the read timers. | |
+| `competitors.py` | Library of `run.py`: record iteration (records per second over data in RAM) and end-to-end book replay (file to book state after every message), with a native DBN iteration tool and one shared C replay. | |
 | `floors.py` | Hard floors of one core (stores and loads per cycle, bytes per cycle from RAM, branch and load latencies). | none |
 
 `datasets.py` loads the public files and `dbn.py` holds the DBN record mapping used by `compare.py`.
+
+## The final measurement: run.py and report.py
+
+```bash
+export AURA_BENCH_DATA=/path/to/aura-datasets           # read-only; default ./data
+python bench/run.py --set bench/sets/public.json --out bench/results/run-<date>.json \
+    --ram-dir /dev/shm/aura-bench [--only t01_pub_trades ...] [--stages prepare,verify,read,records,replay,book,floors] \
+    [--plugin loaders.py] [--archive DIR] [--threads 4]
+python bench/report.py bench/results/run-<date>.json --out tables.md --svg docs/benchmark-size.svg
+python bench/mca.py --scratch /dev/shm/aura-bench/mca      # llvm-mca reports, bench/results/mca/
+```
+
+The set is a file argument (a file for the hold-out set works the same way). `--only` takes file ids,
+`--stages` leaves stages out. The run keeps itself on `--threads` physical cores (the quietest at the start; one
+thread rows use one of them, the four thread rows all four), reads every file from the bytes in RAM, and writes
+one JSON in which every file carries its stage log, and the top carries the command line, git commit, machine,
+load average, library versions and a list of what could not be measured. The Python environment needs `numpy
+pyarrow zstandard databento-dbn tparquet`; `gcc` builds the C parts and `cargo` the Rust `dbn` crate tool (without
+`cargo` those rows are listed as not measured).
+
+What each stage records: `prepare` file size and write time of every format, with Aura and tparquet read back and
+compared with the source; `verify` order books against the naive reference book; `read` full, window and
+one-column reads, one thread (CPU time, wall time and, for the measuring thread, user-space cycles, instructions
+and branch misses from `perf_event_open`; marked incomplete when the library decoded on other threads) and four
+threads (wall); `records` record iteration; `replay` end-to-end book replay; `book` the four columns (below);
+`floors` the hard floors of one core. An order book entry of a set may carry its column roles in a `feed` key
+(`bookfeed.py`).
+
+The four order-book columns are never added together: **size** (compressed bytes per update), **decode** (cycles
+per update from the file's bytes in RAM to the in-memory form: Aura to replay arrays, DBN+zstd to DBN records,
+Parquet and tparquet to Arrow), **memory** (bytes per update of that form) and **replay** (cycles per update
+applying every update and having the best bid and ask after each). The unit is one update row (one level
+update = one DBN record). Batched and one by one replay are separate, labelled rows; the plain DBN loop and the
+optimised DBN loop (`replay_mbo_fast`) are both kept and labelled.
+
+Cycles are user-space only (the counters exclude the kernel): the copy of a file read from RAM by the kernel is
+in the times, not in the cycle counts. The machine is shared, so every result carries the load average and the
+spread of its rounds.
 
 ## Data
 
@@ -155,23 +197,18 @@ No `-m` flags: the library picks its instruction set at run time (`AURA_ISA` for
 
 ## competitors.py: record iteration and book replay
 
-Reproduce (needs `numpy pyarrow zstandard databento-dbn tparquet` in the Python environment, `gcc`, `cargo`):
+Run by `run.py` (stages `records` and `replay`; needs `numpy pyarrow zstandard databento-dbn tparquet` in the Python
+environment, `gcc`, `cargo`):
 
 ```bash
-export AURA_BENCH_DATA=/path/to/aura-datasets
-cargo build --release --manifest-path bench/dbn-iter/Cargo.toml        # CARGO_TARGET_DIR=... to keep it out of the tree
-export CARGO_TARGET_DIR=/path/to/target
-python bench/competitors.py prepare --scratch /dev/shm/x --big-dir /disk/x --out bench/results/competitors-iteration-replay.json
-python bench/competitors.py verify  --scratch /dev/shm/x --out bench/results/competitors-iteration-replay.json
-python bench/competitors.py time    --scratch /dev/shm/x --out bench/results/competitors-iteration-replay.json
-python bench/floors.py --scratch /dev/shm/x          # writes bench/results/floors-<cpu>.json
+python bench/run.py --set bench/sets/public.json --out results.json --ram-dir /dev/shm/x --stages prepare,verify,records,replay
 ```
 
-`prepare` runs `baseline.py`'s writers (Aura with its defaults, Parquet default and tuned, tparquet, DBN) and
+The `prepare` stage runs `baseline.py`'s writers (Aura with its defaults, Parquet default and tuned, tparquet, DBN) and
 adds, for the six order books, a DBN order-by-order file (`bookfeed.py` documents the mapping and what it
-loses). `verify` replays every book through every format and compares the first 20,000 messages with the
+loses). the `verify` stage replays every book through every format and compares the first 20,000 messages with the
 naive book of `python/tests/book_naive.py`: the top of book and the top 25 levels (top 20 for the 20 level
-file) must match exactly, and a format that does not match is not timed. `time` picks the quietest physical
+file) must match exactly, and a format that does not match is not timed. the timing picks the quietest physical
 core (both SMT siblings checked) for each file, pins to it, runs 7 timed rounds after a warm-up in a child
 process, and repeats a batch up to three times when the spread of its rounds is above 10%; the batch with the
 smallest spread is kept and every attempt's spread is in the JSON. Cycles are user-space cycles from
@@ -193,7 +230,7 @@ What is measured:
   public API of the commit named in the results (`aura_label`), and is meant to be run again unchanged except
   for those functions.
 
-- **DBN loops** (`python bench/competitors.py dbnfast ...`, update books): the best bid and ask replay on DBN
+- **DBN loops** (stage `replay`, update books): the best bid and ask replay on DBN
   records from RAM with the plain shared loop and with `replay_mbo_fast` (no side branch, one rare branch for a
   record that beats or empties the best, an 8 record AVX2 check against the best at the start of the batch),
   and end to end from the zstd file (read, decompress, replay). The optimised loop is verified against the naive

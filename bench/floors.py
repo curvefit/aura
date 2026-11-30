@@ -1,6 +1,10 @@
 """Build and run bench/floors.c on the quietest physical core; writes bench/results/floors-<cpu>.json.
 
-    python bench/floors.py --scratch /dev/shm/x [--out bench/results/floors-<cpu>.json]
+    python bench/floors.py --scratch /dev/shm/x [--out bench/results/floors-<cpu>.json] [--cc gcc]
+
+Needs only Python 3 (standard library, no NumPy) and a C compiler, so it runs on a server that has nothing else:
+copy bench/floors.py, bench/floors.c and bench/machine.py to one folder and run it there (it writes next to them
+when --out is not given). Needs Linux (perf_event_open for cycles, /sys for the cores).
 
 Up to three runs of the whole program; the run whose worst spread between rounds is smallest is kept (the
 other runs' spreads are in the file). A spread above 10% is reported as it is."""
@@ -23,11 +27,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--scratch", required=True)
     ap.add_argument("--out")
+    ap.add_argument("--cc", default="gcc")
     a = ap.parse_args()
     scratch = pathlib.Path(a.scratch)
     scratch.mkdir(parents=True, exist_ok=True)
     exe = scratch / "floors"
-    cmd = ["gcc", "-O2", "-march=native", "-Wall", "-o", str(exe), str(HERE / "floors.c")]
+    cmd = [a.cc, "-O2", "-march=native", "-Wall", "-o", str(exe), str(HERE / "floors.c")]
     subprocess.run(cmd, check=True)
     runs = []
     for attempt in range(3):  # the whole program, so a quiet moment can fix any test
@@ -53,9 +58,12 @@ def main() -> None:
     best["all_runs_worst_spread_pct"] = [r["worst_spread_pct"] for r in runs]
     best["note"] = ("user-space cycles from perf_event_open on one pinned core, median of 9 rounds; tests whose "
                     "spread_pct is above 10 were disturbed by other jobs (shared machine); see bench/floors.c")
-    best["git_commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, capture_output=True, text=True).stdout.strip()
+    try:  # a server copy of this folder has no git
+        best["git_commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        best["git_commit"] = ""
     best["command"] = "python bench/floors.py " + " ".join(sys.argv[1:])
-    out = pathlib.Path(a.out) if a.out else HERE / "results" / f"floors-{machine.cpu_slug()}.json"
+    out = pathlib.Path(a.out) if a.out else (HERE / "results" if (HERE / "results").is_dir() else HERE) / f"floors-{machine.cpu_slug()}.json"
     out.write_text(json.dumps(best, indent=1))
     print("wrote", out)
 

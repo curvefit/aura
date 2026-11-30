@@ -1,0 +1,134 @@
+# batched_apply_avx2: symbol rarr_rows_avx2_pass, loop 9 (lines 491-536 of the function), 33 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit c5e1772, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      6600
+Total Cycles:      1140
+Total uOps:        6600
+
+Dispatch Width:    6
+uOps Per Cycle:    5.79
+IPC:               5.79
+Block RThroughput: 5.5
+
+
+Cycles with backend pressure increase [ 47.72% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 47.63% ]
+  - Zn3ALU0  [ 47.63% ]
+  - Zn3ALU1  [ 6.40% ]
+  - Zn3ALU2  [ 6.40% ]
+  - Zn3ALU3  [ 24.82% ]
+  - Zn3BRU1  [ 47.54% ]
+  Data Dependencies:      [ 18.16% ]
+  - Register Dependencies [ 18.16% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 28.   cmovlq	%rax, %r15
+ |
+ |    < loop carried > 
+ |
+ |      0.    addq	$8, %r11
+ |      1.    addq	$4, %r12
+ |      2.    cmpq	%r10, %r11
+ |      3.    jne	.L14323
+ |      4.    jmp	.L14316
+ |      5.    testq	%rax, %rax
+ |      6.    jle	.L14405
+ |      7.    movq	%rsi, %rdx
+ +----> 8.    cmpq	%r8, %rsi                         ## REGISTER dependency:  %r15
+ +----> 9.    cmovlq	%rax, %r15                        ## REGISTER dependency:  %flags
+ |      10.   cmovlq	%rdx, %r9
+ |      11.   cmovgeq	%rax, %r14
+ |      12.   cmovgeq	%rdx, %r12
+ |      13.   jmp	.L14259
+ +----> 14.   testl	%ecx, %ecx                        ## REGISTER dependency:  %r15
+ +----> 15.   je	.L14406                                   ## REGISTER dependency:  %flags
+ |      16.   movq	%rsi, %rcx
+ |      17.   cmpq	%r8, %rsi
+ +----> 18.   jl	.L14274                                   ## RESOURCE interference:  Zn3ALU0 [ probability: 32% ]
+ |      19.   movl	%r15d, %esi
+ |      20.   movl	%eax, %edx
+ |      21.   movl	%eax, %r14d
+ |      22.   movq	%rcx, %r13
+ +----> 23.   jmp	.L14271                           ## RESOURCE interference:  Zn3ALU0 [ probability: 33% ]
+ |      24.   testq	%rax, %rax
+ +----> 25.   jle	.L14411                           ## RESOURCE interference:  Zn3ALU0 [ probability: 64% ]
+ |      26.   movq	%rsi, %rdx
+ |      27.   cmpq	%r8, %rsi
+ |      28.   cmovlq	%rax, %r15
+ |      29.   cmovlq	%rdx, %r9
+ |      30.   cmovgeq	%rax, %r13
+ |      31.   cmovgeq	%rdx, %r14
+ +----> 32.   jmp	.L14320                           ## RESOURCE interference:  Zn3ALU0 [ probability: 35% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+ -      -      -     5.68   4.48   4.49   5.68   5.68    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -     0.47   0.51   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$8, %r11
+ -      -      -      -     0.49   0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$4, %r12
+ -      -      -     0.01   0.50   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r10, %r11
+ -      -      -     0.34    -      -      -     0.67    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L14323
+ -      -      -     0.66    -      -      -     0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14316
+ -      -      -      -     0.49   0.52    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%rax, %rax
+ -      -      -     0.33    -      -      -     0.67    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L14405
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rsi, %rdx
+ -      -      -      -     0.53   0.47   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r8, %rsi
+ -      -      -     0.33    -      -     0.68    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovlq	%rax, %r15
+ -      -      -     0.01    -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovlq	%rdx, %r9
+ -      -      -     0.35    -      -     0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgeq	%rax, %r14
+ -      -      -     0.67    -      -     0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgeq	%rdx, %r12
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14259
+ -      -      -      -     0.52   0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testl	%ecx, %ecx
+ -      -      -     0.67    -      -      -     0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L14406
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rsi, %rcx
+ -      -      -      -     0.49   0.52    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r8, %rsi
+ -      -      -     0.33    -      -      -     0.67    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jl	.L14274
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r15d, %esi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%eax, %edx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%eax, %r14d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rcx, %r13
+ -      -      -     0.65    -      -      -     0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14271
+ -      -      -      -     0.49   0.52    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%rax, %rax
+ -      -      -     0.35    -      -      -     0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L14411
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rsi, %rdx
+ -      -      -      -     0.52   0.48    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r8, %rsi
+ -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovlq	%rax, %r15
+ -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovlq	%rdx, %r9
+ -      -      -     0.36    -      -     0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgeq	%rax, %r13
+ -      -      -     0.65    -      -     0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgeq	%rdx, %r14
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14320
