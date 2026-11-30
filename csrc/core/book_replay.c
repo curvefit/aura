@@ -493,34 +493,39 @@ static inline __attribute__((always_inline)) void rarr_rows_scalar(RArr *A, cons
                                                                     int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
                                                                     void *oq1, const int out) {
     const int64_t nb = A->nb, nt = A->nt;
-    int64_t b0 = A->b0, b1 = A->b1, q0 = A->q0, q1 = A->q1;
-    for (int64_t i = i0; i < i1; i++) {
-        const int64_t n = RA_IDX(A, iw, i), v = RA_SZ(A, vw, i);
-        RA_SET(A, vw, n, v);
+    int64_t b0 = A->b0, b1 = A->b1;
+    int64_t c0 = b0 < nb ? b0 : nt; /* where the best bid's size is read: the spare level nt for no bid */
+    /* everything the loop reads in locals, the outputs as pointers that move with the rows */
+    const uint16_t *ix16 = (const uint16_t *)A->idx + i0;
+    const uint32_t *ix32 = (const uint32_t *)A->idx + i0, *sz32 = (const uint32_t *)A->size + i0;
+    const int64_t *sz64 = (const int64_t *)A->size + i0;
+    uint32_t *bk32 = (uint32_t *)A->bk;
+    int64_t *bk64 = (int64_t *)A->bk;
+    uint32_t *p0 = (uint32_t *)oq0, *p1 = (uint32_t *)oq1;
+    int64_t *r0 = (int64_t *)oq0, *r1 = (int64_t *)oq1;
+    for (int64_t k = 0, len = i1 - i0; k < len; k++) {
+        const int64_t n = iw == 16 ? (int64_t)ix16[k] : (int64_t)ix32[k];
+        const int64_t v = vw == 32 ? (int64_t)sz32[k] : sz64[k];
+        if (vw == 32) bk32[n] = (uint32_t)v;
+        else bk64[n] = v;
         const int ask = n >= nb, r = v > 0;
         const int64_t cur = ask ? b1 : b0;
         if (__builtin_expect((r & (n < cur)) | ((!r) & (n == cur)), 0)) {
             /* the best of the row's side moves: to the row's level, or (emptied) up to the next resting one */
             const int64_t nbest = r ? n : rarr_above(A, vw, n, ask ? nt : nb);
-            const int64_t nq = r ? v : (nbest < (ask ? nt : nb) ? RA_BK(A, vw, nbest) : 0);
-            if (ask) { b1 = nbest; q1 = nq; } else { b0 = nbest; q0 = nq; }
-        } else {
-            /* a row on its side's best level sets that size (masks: the compiler made branches of selects here) */
-            int64_t e = -(int64_t)(n == cur), sa = -(int64_t)ask;
-            __asm__("" : "+r"(e), "+r"(sa));
-            const int64_t e1 = e & sa, e0 = e ^ e1;
-            q0 ^= (q0 ^ v) & e0;
-            q1 ^= (q1 ^ v) & e1;
+            if (ask) b1 = nbest;
+            else { b0 = nbest; c0 = b0 < nb ? b0 : nt; }
         }
-        if (out) {
-            const int64_t o = i - i0;
-            ob[o] = (uint32_t)b0;
-            oa[o] = (uint32_t)b1;
-            if (vw == 32) { ((uint32_t *)oq0)[o] = (uint32_t)q0; ((uint32_t *)oq1)[o] = (uint32_t)q1; }
-            else { ((int64_t *)oq0)[o] = q0; ((int64_t *)oq1)[o] = q1; }
+        if (out) { /* the sizes at the bests: two loads after the row's store (an empty side reads the spare level) */
+            ob[k] = (uint32_t)b0;
+            oa[k] = (uint32_t)b1;
+            if (vw == 32) { p0[k] = bk32[c0]; p1[k] = bk32[b1]; }
+            else { r0[k] = bk64[c0]; r1[k] = bk64[b1]; }
         }
     }
-    A->b0 = b0; A->b1 = b1; A->q0 = q0; A->q1 = q1;
+    A->b0 = b0; A->b1 = b1;
+    A->q0 = b0 < nb ? RA_BK(A, vw, b0) : 0;
+    A->q1 = b1 < nt ? RA_BK(A, vw, b1) : 0;
 }
 
 #if defined(AURA_X86) && defined(AURA_VARIANT)
