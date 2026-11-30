@@ -237,3 +237,39 @@ def test_values_outside_a_narrow_type_are_refused():
         assert aura.read(bad, columns=["w"])["w"].tolist() == list(range(300))  # other columns still read
     ok = _rewrite_header(good, relabel(4))  # int32 holds 300
     assert aura.read(ok)["v"].dtype == np.int32
+
+
+def test_open_checks_regular_file_and_truncation(tmp_path: Path) -> None:
+    import os
+
+    raw = sample()
+    good = tmp_path / "good.aura"
+    good.write_bytes(raw)
+    link = tmp_path / "link.aura"
+    link.symlink_to(good)
+    assert aura.read(link, as_arrow=True).equals(aura.read(raw, as_arrow=True))  # a symlink to a file is fine
+
+    fifo = tmp_path / "pipe.aura"
+    os.mkfifo(fifo)  # opening a FIFO for reading would block forever without the type check
+    for path in (fifo, Path("/dev/null")):
+        with pytest.raises(OSError, match="not a regular file"):
+            aura.read(path)
+        with pytest.raises(OSError, match="not a regular file"):
+            aura.info(path)
+
+    # a zero-length file, one shorter than prefix + trailer, and cuts everywhere: each fails, never crashes
+    n = len(raw)
+    cuts = sorted({0, 1, 3, 4, 15, 16, 47, 48, *(n * k // 64 for k in range(64)), n - 1, n - 8, n - 32, n - 33})
+    for cut in cuts:
+        t = tmp_path / f"cut{cut}.aura"
+        t.write_bytes(raw[:cut])
+        with pytest.raises(aura.AuraError) as ei:
+            aura.read(t)
+        msg = str(ei.value)
+        assert "truncated" in msg or "empty" in msg or "not an Aura file" in msg, (cut, msg)
+        if 4 <= cut < 48 and cut != 0:
+            assert "truncated" in msg, (cut, msg)
+        if cut >= 48:
+            assert "truncated" in msg, (cut, msg)
+        with pytest.raises(aura.AuraError):
+            aura.read(raw[:cut])

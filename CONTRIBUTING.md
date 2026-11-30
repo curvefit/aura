@@ -18,7 +18,7 @@ file, is always a bug.
 | Path | What it is |
 | :--- | :--- |
 | `csrc/aura.h` | The public C API. |
-| `csrc/aura.c`, `csrc/core/` | The codec in C11, no dependencies: `aura.c` is a unity file that includes the modules under `core/` (see below). |
+| `csrc/aura.c`, `csrc/core/` | The codec in C11 with GCC/Clang builtins, no dependencies: `aura.c` is a unity file that includes the modules under `core/` (see below). |
 | `tools/amalgamate.py` | Writes the single-file core for distribution (`dist/aura.c` and `dist/aura.h`). |
 | `python/aura/` | Python binding (ctypes). Type mapping, Arrow and pandas input, order-book helpers. |
 | `python/tests/` | Python tests. `capi.py` and `test_core.py` drive the C API directly. |

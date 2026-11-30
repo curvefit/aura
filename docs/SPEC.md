@@ -450,6 +450,17 @@ A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the
 4b  01 00 00 00 c3 af a4 9b 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
 ```
 
+### 3.10 Opening a file (reader behavior)
+
+`aura_file_open_path` opens the path, checks that it is a regular file (a symlink to one is followed; a
+directory, FIFO, device or socket fails with `AURA_ERR_IO` and a message that says it is not a regular file) and
+maps it read-only. A file shorter than 48 bytes (prefix plus trailer) or cut anywhere else fails with
+`AURA_ERR_CORRUPT` and a message that says it is truncated; nothing is read past the mapping. The file must not
+change while it is open: bytes changed in place are caught by the block checksums, but a file that another
+process shrinks after it was mapped makes a read of a page past the new end raise `SIGBUS` (a property of
+`mmap`; the reader does not try to guard against it). `aura_file_open_mem` takes a buffer the caller owns and
+keeps stable.
+
 ---
 
 ## 4. Block body

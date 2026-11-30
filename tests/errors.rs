@@ -137,3 +137,24 @@ fn duplicate_and_unknown_projection() {
         "{e}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn only_regular_files_open_and_short_files_are_truncated() {
+    let d = tmp_dir("regular");
+    // a FIFO would block a plain open() until a writer appears
+    let fifo = d.join("pipe.aura");
+    let ok = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success();
+    assert!(ok, "mkfifo");
+    for p in [fifo.as_path(), std::path::Path::new("/dev/null")] {
+        let e = File::open(p).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Io);
+        assert!(e.to_string().contains("not a regular file"), "{e}");
+    }
+    // prefix magic but shorter than prefix + trailer
+    let short = d.join("short.aura");
+    std::fs::write(&short, b"AURA\x08\x00\x01\x00 and then it ends").unwrap();
+    let e = File::open(&short).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Corrupt);
+    assert!(e.to_string().contains("truncated"), "{e}");
+}
