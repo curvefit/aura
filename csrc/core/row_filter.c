@@ -197,20 +197,32 @@ static int cmp_bytes(const void *a, const void *b) {
 }
 
 static int has_i64(const FPred *P, int64_t x) {
+    if (!P->n || x < P->i64[0] || x > P->i64[P->n - 1]) return 0; /* sorted: outside the values' range */
     if (P->n <= 8) { for (int64_t k = 0; k < P->n; k++) if (P->i64[k] == x) return 1; return 0; }
-    return bsearch(&x, P->i64, (size_t)P->n, 8, cmp_i64) != NULL;
+    int64_t a = 0, b = P->n; /* the first value >= x */
+    while (a < b) { int64_t m = (a + b) >> 1; if (P->i64[m] < x) a = m + 1; else b = m; }
+    return a < P->n && P->i64[a] == x;
 }
 static int has_u64(const FPred *P, uint64_t x) {
+    if (!P->n || x < P->u64[0] || x > P->u64[P->n - 1]) return 0; /* sorted: outside the values' range */
     if (P->n <= 8) { for (int64_t k = 0; k < P->n; k++) if (P->u64[k] == x) return 1; return 0; }
-    return bsearch(&x, P->u64, (size_t)P->n, 8, cmp_u64) != NULL;
+    int64_t a = 0, b = P->n; /* the first value >= x */
+    while (a < b) { int64_t m = (a + b) >> 1; if (P->u64[m] < x) a = m + 1; else b = m; }
+    return a < P->n && P->u64[a] == x;
 }
 static int has_f64(const FPred *P, double x) {
+    if (!P->n || x < P->f64[0] || x > P->f64[P->n - 1]) return 0; /* sorted: outside the values' range */
     if (P->n <= 8) { for (int64_t k = 0; k < P->n; k++) if (P->f64[k] == x) return 1; return 0; }
-    return x == x && bsearch(&x, P->f64, (size_t)P->n, 8, cmp_f64) != NULL;
+    int64_t a = 0, b = P->n; /* the first value >= x */
+    while (a < b) { int64_t m = (a + b) >> 1; if (P->f64[m] < x) a = m + 1; else b = m; }
+    return a < P->n && P->f64[a] == x;
 }
 static int has_i128(const FPred *P, i128 x) {
+    if (!P->n || x < P->i128v[0] || x > P->i128v[P->n - 1]) return 0; /* sorted: outside the values' range */
     if (P->n <= 8) { for (int64_t k = 0; k < P->n; k++) if (P->i128v[k] == x) return 1; return 0; }
-    return bsearch(&x, P->i128v, (size_t)P->n, 16, cmp_i128) != NULL;
+    int64_t a = 0, b = P->n; /* the first value >= x */
+    while (a < b) { int64_t m = (a + b) >> 1; if (P->i128v[m] < x) a = m + 1; else b = m; }
+    return a < P->n && P->i128v[a] == x;
 }
 static int has_bytes(const FPred *P, const uint8_t *p, int64_t n) {
     FBytes key = {p, n};
@@ -357,9 +369,10 @@ static int pred_values(const AuraFile *f, const AuraPredicate *q, FPred *P) {
                 int64_t x;
                 int rc = aura_file_time_ticks(f, P->col, v, &x);
                 if (rc < 0) {
-                    char why[512];
-                    snprintf(why, sizeof why, "%s", aura_last_error());
-                    return terr(rc, "where['%s']: %s", nm, why);
+                    char why[1024];
+                    memcpy(why, aura_last_error(), sizeof why); /* terr writes the same buffer */
+                    why[sizeof why - 1] = 0;
+                    return terr(rc, "where['%s']: %.900s", nm, why);
                 }
                 if (rc == 1) P->i64[n++] = x;
                 continue;
@@ -513,32 +526,95 @@ static int match_value(FPred *P, const AuraArrayOut *o, uint8_t *m, int64_t n) {
         FILTER_LOOP(v[j] ? P->want_true : P->want_false)
         return AURA_OK;
     }
-    case FV_F64: {
-        if (vt == AURA_T_FLOAT64) { const double *v = (const double *)o->values; FILTER_LOOP(v[j] != v[j] ? P->want_nan : has_f64(P, v[j])) }
-        else if (vt == AURA_T_FLOAT32) {
-            const float *v = (const float *)o->values;
-            FILTER_LOOP(v[j] != v[j] ? P->want_nan : has_f64(P, (double)v[j]))
-        } else if (vt == AURA_T_FLOAT16) {
-            const uint16_t *v = (const uint16_t *)o->values;
-            FILTER_LOOP((v[j] & 0x7FFF) > 0x7C00 ? P->want_nan : has_f64(P, half_to_double(v[j])))
-        } else {
+    case FV_F64: case FV_U64: case FV_I64: {
+        if (P->cmp == FV_I64 && o->value_bytes == 16) break; /* an int64 lane beyond 64 bits: below */
+        /* in strips of rows: the values widened to double / int64, then one vector pass per value to compare with
+           (a few values, as a membership test does), or a binary search per row (many) */
+        enum { STRIP = 2048 }; /* rows per strip: the widened values and the hits stay in the L1 cache */
+        union { double d[STRIP]; int64_t i[STRIP]; uint64_t u[STRIP]; } x;
+        uint8_t hit[STRIP];
+        const int f = P->cmp == FV_F64;
+        if (f && vt != AURA_T_FLOAT64 && vt != AURA_T_FLOAT32 && vt != AURA_T_FLOAT16)
             return terr(AURA_ERR_ARGS, "where: values of type %u are not floats", vt);
+        const int sgn = vt != AURA_T_UINT8 && vt != AURA_T_UINT16 && vt != AURA_T_UINT32;
+        for (int64_t j0 = 0; j0 < n; j0 += STRIP) {
+            const int64_t c = n - j0 < STRIP ? n - j0 : STRIP;
+            const double *xd = x.d; /* the strip's values: in place when they are already doubles / 64-bit */
+            const int64_t *xi = x.i;
+            const uint64_t *xu = x.u;
+            if (f) {
+                if (vt == AURA_T_FLOAT64) xd = (const double *)o->values + j0;
+                else if (vt == AURA_T_FLOAT32) { const float *v = (const float *)o->values + j0; for (int64_t k = 0; k < c; k++) x.d[k] = v[k]; }
+                else { const uint16_t *v = (const uint16_t *)o->values + j0; for (int64_t k = 0; k < c; k++) x.d[k] = half_to_double(v[k]); }
+            } else if (P->cmp == FV_U64 || o->value_bytes == 8) {
+                xi = (const int64_t *)o->values + j0;
+                xu = (const uint64_t *)o->values + j0;
+            } else {
+#define WIDEN(T) { const T *v = (const T *)o->values + j0; for (int64_t k = 0; k < c; k++) x.i[k] = v[k]; }
+                switch (o->value_bytes) {
+                case 1: if (sgn) WIDEN(int8_t) else WIDEN(uint8_t) break;
+                case 2: if (sgn) WIDEN(int16_t) else WIDEN(uint16_t) break;
+                case 4: if (sgn) WIDEN(int32_t) else WIDEN(uint32_t) break;
+                default: return terr(AURA_ERR_ARGS, "where: integer values of %u bytes", o->value_bytes);
+                }
+#undef WIDEN
+            }
+            uint8_t *restrict h = hit; /* restrict: the hit bytes do not alias the values, so the passes vectorize */
+            if (P->n <= 2) { /* one vector pass per value */
+                memset(h, 0, (size_t)c);
+                for (int64_t q = 0; q < P->n; q++) {
+                    if (f) { const double t = P->f64[q], *restrict xv = xd; for (int64_t k = 0; k < c; k++) h[k] |= (uint8_t)(xv[k] == t); }
+                    else if (P->cmp == FV_U64) { const uint64_t t = P->u64[q], *restrict xv = xu; for (int64_t k = 0; k < c; k++) h[k] |= (uint8_t)(xv[k] == t); }
+                    else { const int64_t t = P->i64[q], *restrict xv = xi; for (int64_t k = 0; k < c; k++) h[k] |= (uint8_t)(xv[k] == t); }
+                }
+            } else if (P->n) { /* a vector pass for the values' range, then a search for the rows inside it */
+                if (f) {
+                    const double lo = P->f64[0], hi = P->f64[P->n - 1], *restrict xv = xd;
+                    for (int64_t k = 0; k < c; k++) h[k] = (uint8_t)((xv[k] >= lo) & (xv[k] <= hi));
+                    for (int64_t k0 = 0; k0 < c; k0 += 8) { /* eight rows at a time: most strips have few in range */
+                        uint64_t w8 = 0;
+                        if (k0 + 8 <= c) memcpy(&w8, h + k0, 8); else w8 = 1;
+                        if (!w8) continue;
+                        for (int64_t k = k0; k < k0 + 8 && k < c; k++) if (h[k]) h[k] = (uint8_t)has_f64(P, xv[k]);
+                    }
+                } else if (P->cmp == FV_U64) {
+                    const uint64_t lo = P->u64[0], hi = P->u64[P->n - 1], *restrict xv = xu;
+                    for (int64_t k = 0; k < c; k++) h[k] = (uint8_t)((xv[k] >= lo) & (xv[k] <= hi));
+                    for (int64_t k0 = 0; k0 < c; k0 += 8) { /* eight rows at a time: most strips have few in range */
+                        uint64_t w8 = 0;
+                        if (k0 + 8 <= c) memcpy(&w8, h + k0, 8); else w8 = 1;
+                        if (!w8) continue;
+                        for (int64_t k = k0; k < k0 + 8 && k < c; k++) if (h[k]) h[k] = (uint8_t)has_u64(P, xv[k]);
+                    }
+                } else {
+                    const int64_t lo = P->i64[0], hi = P->i64[P->n - 1], *restrict xv = xi;
+                    for (int64_t k = 0; k < c; k++) h[k] = (uint8_t)((xv[k] >= lo) & (xv[k] <= hi));
+                    for (int64_t k0 = 0; k0 < c; k0 += 8) { /* eight rows at a time: most strips have few in range */
+                        uint64_t w8 = 0;
+                        if (k0 + 8 <= c) memcpy(&w8, h + k0, 8); else w8 = 1;
+                        if (!w8) continue;
+                        for (int64_t k = k0; k < k0 + 8 && k < c; k++) if (h[k]) h[k] = (uint8_t)has_i64(P, xv[k]);
+                    }
+                }
+            } else {
+                memset(h, 0, (size_t)c);
+            }
+            if (f && P->want_nan) for (int64_t k = 0; k < c; k++) h[k] |= (uint8_t)(xd[k] != xd[k]);
+            uint8_t *mm = m + j0;
+            if (nul) {
+                const uint8_t *nn = nul + j0, wn = P->want_null;
+                for (int64_t k = 0; k < c; k++) mm[k] &= nn[k] ? wn : hit[k];
+            } else {
+                for (int64_t k = 0; k < c; k++) mm[k] &= hit[k];
+            }
         }
         return AURA_OK;
     }
-    case FV_U64: { const uint64_t *v = (const uint64_t *)o->values; FILTER_LOOP(has_u64(P, v[j])) return AURA_OK; }
+    default: break;
+    }
+    switch (P->cmp) {
     case FV_I64:
         switch (o->value_bytes) {
-        case 1: if (vt == AURA_T_UINT8) { const uint8_t *v = (const uint8_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) }
-                else { const int8_t *v = (const int8_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) }
-                return AURA_OK;
-        case 2: if (vt == AURA_T_UINT16) { const uint16_t *v = (const uint16_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) }
-                else { const int16_t *v = (const int16_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) }
-                return AURA_OK;
-        case 4: if (vt == AURA_T_UINT32) { const uint32_t *v = (const uint32_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) }
-                else { const int32_t *v = (const int32_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) }
-                return AURA_OK;
-        case 8: { const int64_t *v = (const int64_t *)o->values; FILTER_LOOP(has_i64(P, v[j])) return AURA_OK; }
         case 16: {
             const uint8_t *v = (const uint8_t *)o->values;
             FILTER_LOOP(({ i128 x; memcpy(&x, v + 16 * j, 16); has_i128(P, x); }))
