@@ -1,0 +1,797 @@
+/* Hostile-file fuzzer for the Aura reader: file bytes nobody vouches for, through every read entry point.
+
+   fuzz_hostile <seed_dir> <seed_number> <seconds> <crash_dir>     mutate the seed files and read the mutants
+   fuzz_hostile --file <seed_number> <file>...                     read the given files as they are (regressions)
+
+   Build and run: tests/fuzz/run.sh (CONTRIBUTING.md, "Fuzzing the reader"). Built with ASan + UBSan, so a read or
+   write outside a buffer, an overflow or a bad shift inside the core stops the run; the fuzzer also checks that
+   every buffer a result hands out is as long as the result says (a binding wraps them without looking), that
+   offsets do not decrease and that dictionary ids are inside the dictionary. A read that takes longer than the
+   time limit counts as a hang. On any of these the input is written to <crash_dir> as
+   <why>-s<seed_number>-e<execution>, and the process exits non-zero.
+
+   The run is deterministic for a seed number: the same seed files (sorted by name) and number give the same
+   inputs and the same read options in the same order; only how far it gets depends on <seconds>. Each file is
+   opened with and without CRC verification: without it a mutation reaches the decoders, which is what an
+   attacker who recomputes the checksums gets.
+
+   Not a memory test of the allocator: a file may honestly hold very many rows in few bytes, so inputs that claim
+   more than MAX_ROWS rows or MAX_CELLS values are opened and inspected but not decoded. */
+#define _GNU_SOURCE
+#include "aura.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define FUZZ_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FUZZ_ASAN 1
+#endif
+#endif
+#ifdef FUZZ_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+
+#define MAX_ROWS   (1LL << 20)  /* rows (and level rows) of an input that is decoded */
+#define MAX_CELLS  (1LL << 24)  /* rows x columns of an input that is decoded */
+#define MAX_FILE  (1 << 22)
+#define MAX_SEEDS  512
+#define TIME_LIMIT 30           /* seconds per input, sanitizer build on a loaded machine; the seeds take well under 1 */
+
+static uint8_t cur[MAX_FILE];
+static volatile size_t cur_len;
+static char crash_dir[512];
+static volatile uint64_t exec_no;
+static int seed_number;
+static uint64_t cnt_open, cnt_decoded, cnt_too_big;
+
+/* xorshift128+: one stream for the mutations, one for the read options of the current execution */
+typedef struct { uint64_t s[2]; } Rng;
+static Rng mut_rng, opt_rng;
+static uint64_t rng_next(Rng *r) {
+    uint64_t s1 = r->s[0];
+    const uint64_t s0 = r->s[1];
+    r->s[0] = s0;
+    s1 ^= s1 << 23;
+    r->s[1] = s1 ^ s0 ^ (s1 >> 18) ^ (s0 >> 5);
+    return r->s[1] + s0;
+}
+static void rng_seed(Rng *r, uint64_t a, uint64_t b) {
+    r->s[0] = 0x9E3779B97F4A7C15ULL ^ (a * 0xBF58476D1CE4E5B9ULL);
+    r->s[1] = 0x94D049BB133111EBULL + b * 0xD6E8FEB86659FD93ULL + a;
+    for (int i = 0; i < 20; i++) rng_next(r);
+}
+static uint64_t mrn(uint64_t n) { return n ? rng_next(&mut_rng) % n : 0; }
+static uint64_t orn(uint64_t n) { return n ? rng_next(&opt_rng) % n : 0; }
+
+static char where[256]; /* what was being checked, for the report */
+
+static void dump(const char *why) {
+    char path[700], msg[800];
+    snprintf(path, sizeof path, "%s/%s-s%d-e%llu", crash_dir, why, seed_number, (unsigned long long)exec_no);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        ssize_t r = write(fd, cur, cur_len);
+        (void)r;
+        close(fd);
+    }
+    int n = snprintf(msg, sizeof msg, "\n[fuzz] %s: input saved to %s (%zu bytes); rerun: fuzz_hostile --file %d %s\n",
+                     why, path, (size_t)cur_len, seed_number, path);
+    ssize_t r = write(2, msg, (size_t)n);
+    (void)r;
+}
+static void on_abort(int sig) { (void)sig; dump("abort"); _exit(134); }
+static void on_fault(int sig) { (void)sig; dump("fault"); _exit(139); }
+static void on_alarm(int sig) { (void)sig; dump("timeout"); _exit(142); }
+
+/* A result that would mislead a binding: say what, then stop like a sanitizer report does */
+static void fail(const char *what) {
+    fprintf(stderr, "\n[fuzz] bad result: %s (%s)\n", what, where);
+    abort();
+}
+
+/* Every byte of [p, p + n) must be readable */
+static void touch(const void *p, int64_t n, const char *what) {
+    if (n < 0) fail(what);
+    if (n == 0) return;
+    if (!p) fail(what);
+#ifdef FUZZ_ASAN
+    if (__asan_region_is_poisoned((void *)(uintptr_t)p, (size_t)n)) {
+        fprintf(stderr, "\n[fuzz] %s: %lld bytes claimed, not all of them allocated (%s)\n", what, (long long)n, where);
+        volatile uint8_t x = ((const volatile uint8_t *)p)[n - 1]; /* the sanitizer's own report, when it is the end */
+        (void)x;
+        abort();
+    }
+#else
+    const volatile uint8_t *b = (const volatile uint8_t *)p;
+    uint8_t acc = 0;
+    for (int64_t i = 0; i < n; i++) acc ^= b[i];
+    (void)acc;
+#endif
+}
+
+static int64_t offset_at(const void *offs, int w, int64_t i) {
+    return w == 8 ? ((const int64_t *)offs)[i] : (int64_t)((const int32_t *)offs)[i];
+}
+/* n + 1 offsets of width w that start at or above 0 and never decrease; returns the last */
+static int64_t check_offsets(const void *offs, int w, int64_t n, const char *what) {
+    if (w != 4 && w != 8) fail("offsets width is neither 4 nor 8");
+    touch(offs, (n + 1) * w, what);
+    int64_t prev = offset_at(offs, w, 0);
+    if (prev < 0) fail("negative first offset");
+    for (int64_t i = 1; i <= n; i++) {
+        const int64_t o = offset_at(offs, w, i);
+        if (o < prev) fail("offsets decrease");
+        prev = o;
+    }
+    return prev;
+}
+
+static int row_is_null(const AuraArrayOut *o, uint32_t flags, int64_t r) {
+    if (!o->validity) return 0;
+    return (flags & AURA_OUT_NULL_BYTES) ? o->validity[r] != 0 : !((o->validity[r >> 3] >> (r & 7)) & 1);
+}
+
+/* levels: the result has one row per message (the levels view, a scanned book), so its level counts have `rows` entries */
+static void check_result(const AuraResult *r, uint32_t flags, int levels) {
+    const int64_t rows = aura_result_rows(r);
+    const uint32_t nc = aura_result_ncolumns(r);
+    if (rows < 0) fail("negative row count");
+    for (uint32_t i = 0; i < nc; i++) {
+        const AuraArrayOut *o = aura_result_column(r, i);
+        if (!o) fail("a result column is NULL");
+        snprintf(where, sizeof where, "result column %u '%.64s' type %u values_type %u length %lld list %u value_bytes %u flags 0x%x",
+                 i, o->name ? o->name : "", o->type.type, o->values_type, (long long)o->length, o->list_size, o->value_bytes, flags);
+        if (o->name) (void)strlen(o->name);
+        const int64_t n = o->length, per = o->list_size ? (int64_t)o->list_size : 1;
+        if (n < 0 || o->null_count < 0 || o->null_count > n * per) fail("length or null count out of range");
+        if (o->validity) touch(o->validity, (flags & AURA_OUT_NULL_BYTES) ? n : (n + 7) / 8, "validity");
+        if (o->offsets) {
+            const int64_t bytes = check_offsets(o->offsets, o->offsets_width, n, "text offsets");
+            touch(o->values, bytes, "text bytes");
+        } else if (o->value_bytes) {
+            touch(o->values, n * per * (int64_t)o->value_bytes, "values");
+        } else if (o->values_type == AURA_T_BOOL && o->values) {
+            touch(o->values, (n + 7) / 8, "bool bitmap");
+        }
+        if (o->dict_offsets) {
+            if (o->dict_len < 0) fail("negative dictionary length");
+            const int64_t bytes = check_offsets(o->dict_offsets, o->dict_offsets_width, o->dict_len, "dictionary offsets");
+            touch(o->dict_bytes, bytes, "dictionary bytes");
+            if (o->values_type == AURA_T_INT32 && o->value_bytes == 4 && o->values) {
+                const int32_t *ids = (const int32_t *)o->values;
+                for (int64_t k = 0; k < n; k++)
+                    if (!row_is_null(o, flags, k) && (ids[k] < 0 || ids[k] >= o->dict_len)) fail("dictionary id outside the dictionary");
+            }
+        }
+    }
+    where[0] = 0;
+    for (uint32_t g = 0; g < AURA_MAX_GROUPS; g++) {
+        const int64_t *c = aura_result_level_counts(r, g);
+        if (c && levels) touch(c, rows * 8, "level counts");
+    }
+    const uint8_t *grp = aura_result_groups(r);
+    if (grp) touch(grp, rows, "groups");
+    int64_t b0, b1;
+    aura_result_blocks(r, &b0, &b1);
+}
+
+/* A filter value of the kind column o takes: the value of its row `row` where that is simple, else a constant */
+static AuraValue value_for(const AuraArrayOut *o, uint32_t flags, int64_t row) {
+    AuraValue v;
+    memset(&v, 0, sizeof v);
+    static const char dec[] = "12.50", stamp[] = "2026-01-07T14:30:00Z";
+    static const uint8_t sixteen[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    const int have = row < o->length && !o->list_size && !row_is_null(o, flags, row);
+    const uint8_t *p = (const uint8_t *)o->values;
+    switch (o->type.type) {
+    case AURA_T_NULL: v.kind = AURA_V_NULL; break;
+    case AURA_T_BOOL: v.kind = AURA_V_BOOL; v.i = (int64_t)orn(2); break;
+    case AURA_T_FLOAT16: case AURA_T_FLOAT32: case AURA_T_FLOAT64:
+        v.kind = AURA_V_FLOAT;
+        v.f = 1.5;
+        if (have && p && o->values_type == AURA_T_FLOAT64 && o->value_bytes == 8) memcpy(&v.f, p + 8 * row, 8);
+        if (v.f != v.f || v.f - v.f != 0) v.f = 0.0; /* a bound must be finite */
+        break;
+    case AURA_T_DECIMAL: v.kind = AURA_V_DECIMAL; v.text = dec; v.len = (int64_t)sizeof dec - 1; break;
+    case AURA_T_STRING: case AURA_T_BINARY:
+        v.kind = o->type.type == AURA_T_STRING ? AURA_V_TEXT : AURA_V_BYTES;
+        v.text = stamp;
+        v.len = 4;
+        if (have && p && o->offsets) {
+            const int64_t a = offset_at(o->offsets, o->offsets_width, row), b = offset_at(o->offsets, o->offsets_width, row + 1);
+            v.text = (const char *)p + a;
+            v.len = b - a;
+        }
+        break;
+    case AURA_T_FIXED_BINARY: case AURA_T_UUID:
+        v.kind = AURA_V_BYTES;
+        v.text = (const char *)sixteen;
+        v.len = 16;
+        if (have && p && o->value_bytes && !o->offsets) { v.text = (const char *)p + (int64_t)o->value_bytes * row; v.len = o->value_bytes; }
+        break;
+    default: /* integers, timestamps, dates, times, durations */
+        v.kind = AURA_V_INT;
+        v.i = (int64_t)orn(5) - 2;
+        if (have && p && !o->offsets && o->value_bytes >= 1 && o->value_bytes <= 8 && o->values_type != AURA_T_DECIMAL) {
+            int64_t x = 0;
+            memcpy(&x, p + (int64_t)o->value_bytes * row, o->value_bytes);
+            const int sh = 64 - 8 * (int)o->value_bytes;
+            const int uns = o->values_type >= AURA_T_UINT8 && o->values_type <= AURA_T_UINT64;
+            v.i = uns ? (int64_t)((uint64_t)x) : (int64_t)((uint64_t)x << sh) >> sh;
+            if (o->values_type == AURA_T_UINT64) { v.kind = AURA_V_UINT; v.u = (uint64_t)x; }
+        }
+        if (orn(8) == 0) { v.kind = AURA_V_TEXT; v.text = stamp; v.len = (int64_t)sizeof stamp - 1; }
+    }
+    if (orn(10) == 0) v.kind = AURA_V_NULL;
+    return v;
+}
+
+static uint32_t pick_flags(void) {
+    static const uint32_t all[] = {AURA_OUT_BOOL_BYTES, AURA_OUT_NULL_BYTES, AURA_OUT_TICKS, AURA_OUT_DEC_F64,
+                                   AURA_OUT_TEXT_DICT, AURA_OUT_TEXT_DICT_HELD, AURA_OUT_WIDE};
+    uint32_t f = 0;
+    if (orn(3) == 0) return 0;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++)
+        if (orn(3) == 0) f |= all[i];
+    return f;
+}
+
+/* aura_read with opt; the result is checked and returned (NULL when the read failed, which is fine) */
+static AuraResult *read_view(const AuraFile *f, const AuraReadOptions *opt) {
+    AuraResult *r = NULL;
+    const int rc = aura_read(f, opt, &r);
+    if (rc != 0) {
+        (void)strlen(aura_last_error());
+        if (r) fail("a failed read left a result");
+        return NULL;
+    }
+    if (!r) fail("a successful read gave no result");
+    check_result(r, opt ? opt->out_flags : 0, opt && opt->view == AURA_VIEW_LEVELS);
+    return r;
+}
+
+static void scan_all(const AuraFile *f, const AuraReadOptions *opt) {
+    AuraScan *s = NULL;
+    if (aura_scan_open(&s, f, opt) != 0) return;
+    const AuraResult *r = NULL;
+    int64_t blk = -1;
+    int rc;
+    while ((rc = aura_scan_next(s, &r, &blk)) == 1) {
+        if (!r) fail("a scan step gave no result");
+        check_result(r, opt ? opt->out_flags : 0, aura_file_schema(f)->num_groups > 0);
+        if (orn(64) == 0) break; /* closing a scan that still has blocks decoding */
+    }
+    aura_scan_close(s);
+}
+
+/* The replay arrays: every array as long as its block says, then the core's batched apply and the inline step on
+   them. The inline step does no checks by contract (aura.h), so the arrays themselves must be safe. */
+static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) {
+    AuraReplay *rp = NULL;
+    const uint32_t flags = orn(2) ? AURA_REPLAY_GROUP_COLUMNS : 0;
+    int64_t b0 = 0, b1 = nb;
+    if (nb > 1 && orn(4) == 0) { b0 = (int64_t)orn((uint64_t)nb); b1 = b0 + 1 + (int64_t)orn((uint64_t)(nb - b0)); }
+    if (aura_file_read_replay(f, b0, b1, nthreads, verify, flags, &rp) != 0) {
+        if (rp) fail("a failed replay read left a result");
+        return;
+    }
+    if (!rp) fail("a successful replay read gave no result");
+    const int64_t nblk = aura_replay_num_blocks(rp), ngroups = aura_replay_groups(rp);
+    const int64_t *grows = aura_replay_group_rows(rp);
+    if (nblk < 0 || ngroups < 0) fail("negative replay counts");
+    touch(grows, ngroups * 8, "replay group rows");
+    const AuraSchema *s = aura_file_schema(f);
+    for (uint32_t c = 0; c < s->num_columns; c++) {
+        const uint8_t *nulls = NULL;
+        const void *col = aura_replay_group_column(rp, c, &nulls);
+        if (col && s->columns[c].phys_kind == AURA_KIND_INT64) touch(col, ngroups * 8, "replay group column");
+        if (nulls) touch(nulls, ngroups, "replay group column nulls");
+    }
+    int64_t total_rows = 0;
+    for (int64_t i = 0; i < nblk; i++) {
+        const AuraReplayBlock *o = aura_replay_block(rp, i);
+        if (!o) fail("a replay block is NULL");
+        if (o->rows < 0 || o->groups < 0 || o->levels < 0 || o->bid_levels < 0 || o->bid_levels > o->levels || o->clears < 0)
+            fail("replay block counts out of range");
+        if (o->group0 < 0 || o->group0 + o->groups > ngroups || o->row0 != total_rows) fail("replay block position out of range");
+        if (o->index_width != 16 && o->index_width != 32) fail("replay index width");
+        if (o->size_width != 32 && o->size_width != 64) fail("replay size width");
+        total_rows += o->rows;
+        touch(o->index, o->rows * (o->index_width / 8), "replay index");
+        touch(o->size, o->rows * (o->size_width / 8), "replay size");
+        touch(o->price, o->levels * 8, "replay price");
+        touch(o->start, o->levels * (o->size_width / 8), "replay start");
+        touch(o->clear_group, o->clears * 4, "replay clear groups");
+        touch(o->clear_index, o->clears * 4, "replay clear indexes");
+        int64_t in_groups = 0;
+        for (int64_t g = 0; g < o->groups; g++) {
+            if (grows[o->group0 + g] < 0) fail("negative replay group rows");
+            in_groups += grows[o->group0 + g];
+        }
+        if (in_groups != o->rows) fail("replay groups do not add up to the block's rows");
+        /* the inline step: one row at a time, the group's clears after its rows */
+        const uint16_t *i16 = (const uint16_t *)o->index;
+        const uint32_t *i32 = (const uint32_t *)o->index;
+        int64_t row = 0, cl = 0;
+        if (o->size_width == 32) {
+            uint32_t *book = (uint32_t *)malloc((size_t)(o->levels + 1) * sizeof *book);
+            if (!book) continue;
+            AuraStep st = aura_step_start(o, book);
+            const uint32_t *sz = (const uint32_t *)o->size;
+            for (int64_t g = 0; g < o->groups; g++) {
+                for (int64_t e = row + grows[o->group0 + g]; row < e; row++) {
+                    const uint32_t ix = o->index_width == 16 ? i16[row] : i32[row];
+                    if (g & 1) aura_step(&st, ix, sz[row]);
+                    else aura_step_levels(&st, ix, sz[row]);
+                }
+                const int64_t c0 = cl;
+                while (cl < o->clears && o->clear_group[cl] == (uint32_t)g) cl++;
+                if (cl > c0) st = aura_step_clear(st, o->clear_index + c0, cl - c0);
+            }
+            if (st.bid > st.levels || st.ask > st.levels) fail("inline step: best outside the book");
+            free(book);
+        } else {
+            int64_t *book = (int64_t *)malloc((size_t)(o->levels + 1) * sizeof *book);
+            if (!book) continue;
+            AuraStep64 st = aura_step64_start(o, book);
+            const int64_t *sz = (const int64_t *)o->size;
+            for (int64_t g = 0; g < o->groups; g++) {
+                for (int64_t e = row + grows[o->group0 + g]; row < e; row++) {
+                    const uint32_t ix = o->index_width == 16 ? i16[row] : i32[row];
+                    if (g & 1) aura_step64(&st, ix, sz[row]);
+                    else aura_step64_levels(&st, ix, sz[row]);
+                }
+                const int64_t c0 = cl;
+                while (cl < o->clears && o->clear_group[cl] == (uint32_t)g) cl++;
+                if (cl > c0) st = aura_step64_clear(st, o->clear_index + c0, cl - c0);
+            }
+            if (st.bid > st.levels || st.ask > st.levels) fail("inline step: best outside the book");
+            free(book);
+        }
+    }
+    /* the core's apply: batches of rows with the bests after every row, whole groups, the top of the book */
+    AuraReplayBook *bk = NULL;
+    if (aura_replay_book_open(rp, &bk) == 0 && bk) {
+        enum { BATCH = 512 };
+        uint32_t bi[BATCH], ai[BATCH];
+        int64_t bs[BATCH], as[BATCH], px[4][8];
+        AuraBest best;
+        const int with_best = (int)orn(2);
+        for (int64_t guard = 0; guard < 4 * MAX_ROWS; guard++) {
+            int64_t did;
+            if (orn(4) == 0) did = aura_replay_book_groups(bk, 1 + (int64_t)orn(40));
+            else did = aura_replay_book_rows(bk, 1 + (int64_t)orn(BATCH), with_best ? bi : NULL, with_best ? ai : NULL,
+                                             with_best ? (void *)bs : NULL, with_best ? (void *)as : NULL);
+            if (did < 0) break;
+            if (aura_replay_book_best(bk, &best) != 0) break;
+            if (did == 0 && best.block >= nblk) break; /* the end of the read */
+            if (orn(16) == 0) aura_replay_book_top(bk, 8, px[0], px[1], px[2], px[3]);
+            if (did == 0 && orn(8) == 0) break; /* empty groups and block ends give 0 too: do not spin on them */
+        }
+        aura_replay_book_close(bk);
+    }
+    aura_replay_free(rp);
+}
+
+/* The stored-form block read under aura_read, which book tools still call with their own buffers */
+static void read_stored(const AuraFile *f, const AuraSchema *s, int64_t np, int64_t nc, int64_t nb, int nthreads, int verify) {
+    static AuraColOut outs[AURA_MAX_COLUMNS];
+    static void *bufs[AURA_MAX_COLUMNS];
+    AuraMask m;
+    memset(&m, 0, sizeof m);
+    memset(outs, 0, sizeof outs);
+    memset(bufs, 0, sizeof bufs);
+    const uint64_t pick = rng_next(&opt_rng) | rng_next(&opt_rng);
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        if (!((pick >> (i & 63)) & 1)) continue;
+        m.w[i / 64] |= 1ULL << (i % 64);
+        const size_t n = (size_t)(s->columns[i].axis ? nc : np) + 1;
+        bufs[i] = malloc(n * 16);
+        outs[i].data = bufs[i];
+        outs[i].nulls = (uint8_t *)malloc(n);
+        outs[i].hi = (int64_t *)malloc(n * 8);
+        outs[i].out_is_f64 = (uint8_t)(orn(4) == 0);
+    }
+    int64_t *gc[AURA_MAX_GROUPS] = {0};
+    for (int g = 0; g < s->num_groups && g < AURA_MAX_GROUPS; g++) gc[g] = (int64_t *)malloc(sizeof(int64_t) * (size_t)(np + 1));
+    aura_file_read_blocks(f, 0, nb, &m, outs, s->num_groups ? gc : NULL, nthreads, verify);
+    for (uint32_t i = 0; i < s->num_columns; i++) { free(bufs[i]); free(outs[i].nulls); free(outs[i].hi); }
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc[g]);
+    if (s->num_groups > 0) {
+        const int32_t depth = 1 + (int32_t)orn(64);
+        const size_t n = (size_t)(np + 1) * (size_t)depth * 8;
+        int64_t *ts = (int64_t *)malloc(sizeof(int64_t) * (size_t)(np + 1));
+        uint8_t *tsn = (uint8_t *)malloc((size_t)np + 1);
+        void *o[4];
+        for (int k = 0; k < 4; k++) o[k] = malloc(n);
+        aura_file_read_depth_ex(f, 0, nb, depth, (int)orn(2), ts, tsn, o[0], o[1], o[2], o[3], nthreads, verify);
+        for (int k = 0; k < 4; k++) free(o[k]);
+        free(ts);
+        free(tsn);
+    }
+}
+
+static void target(const uint8_t *data, size_t size) {
+    AuraFile *f = NULL;
+    /* an exact-size heap copy: a read past the end of the file bytes is a sanitizer report */
+    uint8_t *copy = (uint8_t *)malloc(size ? size : 1);
+    if (!copy) return;
+    memcpy(copy, data, size);
+    const int verify_open = orn(4) == 0, verify = orn(4) == 0, nthreads = 1 + (int)orn(2);
+    if (aura_file_open_mem(&f, copy, (int64_t)size, verify_open) != 0) {
+        (void)strlen(aura_last_error());
+        if (f) fail("a failed open left a file");
+        free(copy);
+        return;
+    }
+    cnt_open++;
+    const AuraSchema *s = aura_file_schema(f);
+    const int64_t nb = aura_file_num_blocks(f), np = aura_file_parent_rows(f), nc = aura_file_child_rows(f);
+    AuraFileInfo info;
+    memset(&info, 0, sizeof info);
+    const int have_info = aura_file_info(f, &info) == 0;
+    if (s->num_columns > AURA_MAX_COLUMNS || s->num_groups > AURA_MAX_GROUPS || nb < 0 || np < 0 || nc < 0)
+        fail("schema or counts out of range");
+
+    /* what a tool looks at before it reads */
+    static int64_t col_bytes[AURA_MAX_COLUMNS + 1];
+    static uint32_t order[AURA_MAX_COLUMNS];
+    aura_file_column_bytes(f, col_bytes);
+    if (aura_file_order(f, order) == 0)
+        for (uint32_t i = 0; i < s->num_columns; i++)
+            if (order[i] >= s->num_columns) fail("column order names a column the file does not have");
+    AuraMask want, deps;
+    memset(&want, 0xFF, sizeof want);
+    aura_file_deps_mask(f, &want, &deps);
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        int64_t cnt = 0;
+        const int64_t *offs = NULL;
+        const uint8_t *bytes = NULL;
+        if (!memchr(s->columns[i].name, 0, AURA_MAX_NAME)) fail("a column name is not terminated");
+        (void)aura_code_name(AURA_NAME_TYPE, s->columns[i].logical.type);
+        (void)aura_file_str_count(f, i);
+        if (aura_file_str_dict(f, i, &cnt, &offs, &bytes) == 0 && cnt > 0) touch(bytes, check_offsets(offs, 8, cnt, "dictionary"), "dictionary bytes");
+    }
+    for (uint32_t m = 0; m < aura_file_meta_count(f); m++) {
+        uint32_t len = 0;
+        const char *k = aura_file_meta_key(f, m);
+        const uint8_t *v = aura_file_meta_val(f, m, &len);
+        if (k) (void)strlen(k);
+        touch(v, len, "metadata value");
+    }
+    for (int64_t b = 0; b < nb && b < 4096; b++) {
+        const AuraBlockInfo *bi = aura_file_block_info(f, b);
+        if (!bi) fail("a block has no info");
+        if (bi->offset > size || bi->len > size - bi->offset) fail("a block lies outside the file");
+        if (bi->parent_rows < 0 || bi->child_rows < 0) fail("negative block rows");
+    }
+    (void)aura_file_block_info(f, nb);
+    (void)aura_file_block_info(f, -1);
+    if (have_info && info.time_column >= 0) {
+        AuraValue tv;
+        int64_t ticks;
+        memset(&tv, 0, sizeof tv);
+        tv.kind = AURA_V_TEXT;
+        tv.text = "2026-01-07T14:30:00.25+01:00";
+        tv.len = 28;
+        aura_file_time_ticks(f, (uint32_t)info.time_column, &tv, &ticks);
+    }
+
+    const int64_t most = np > nc ? np : nc;
+    if (np > MAX_ROWS || nc > MAX_ROWS || most * (int64_t)(s->num_columns ? s->num_columns : 1) > MAX_CELLS) {
+        cnt_too_big++;
+        aura_file_close(f);
+        free(copy);
+        return;
+    }
+    cnt_decoded++;
+    const int book = s->num_groups > 0;
+
+    /* 1. the table view, every column; kept: the filter values below point into it */
+    AuraReadOptions opt;
+    memset(&opt, 0, sizeof opt);
+    opt.nthreads = nthreads;
+    opt.verify_crc = (uint8_t)verify;
+    opt.out_flags = pick_flags();
+    const uint32_t table_flags = opt.out_flags;
+    AuraResult *table = read_view(f, &opt);
+    if (orn(16) == 0) aura_result_free(read_view(f, NULL)); /* the defaults */
+
+    /* 2. the book views (on a plain table: the refusal) */
+    if (book || orn(8) == 0) {
+        opt.out_flags = pick_flags();
+        opt.view = AURA_VIEW_LEVELS;
+        aura_result_free(read_view(f, &opt));
+        opt.view = AURA_VIEW_DEPTH;
+        opt.depth = orn(8) ? 1 + (uint32_t)orn(64) : (uint32_t)orn(70);
+        if (np * (int64_t)opt.depth <= 4 * MAX_ROWS) aura_result_free(read_view(f, &opt));
+        opt.depth = 0;
+    }
+
+    /* 3. a time window and a column subset, read and scanned */
+    AuraValue t0, t1;
+    memset(&t0, 0, sizeof t0);
+    memset(&t1, 0, sizeof t1);
+    const char *names[4];
+    uint32_t nnames = 0;
+    if (s->num_columns && orn(2))
+        for (nnames = 0; nnames < 1 + orn(3); nnames++) names[nnames] = s->columns[orn(s->num_columns)].name;
+    if (have_info && info.has_time_range && orn(4)) {
+        t0 = info.time_min;
+        t1 = info.time_max;
+        if (t0.kind == AURA_V_INT && t1.kind == AURA_V_INT && orn(2)) t1.i = t0.i + (int64_t)(((uint64_t)t1.i - (uint64_t)t0.i) / 2);
+        if (orn(8) == 0) { t0.kind = AURA_V_TEXT; t0.text = "2023-11-14"; t0.len = 10; }
+    }
+    memset(&opt, 0, sizeof opt);
+    opt.nthreads = nthreads;
+    opt.verify_crc = (uint8_t)verify;
+    opt.out_flags = pick_flags();
+    opt.columns = nnames ? names : NULL;
+    opt.ncolumns = nnames;
+    opt.start = &t0;
+    opt.end = orn(4) ? &t1 : NULL;
+    opt.view = (uint8_t)(book ? orn(3) : 0);
+    if (opt.view == AURA_VIEW_DEPTH) { opt.depth = 1 + (uint32_t)orn(10); opt.columns = NULL; opt.ncolumns = 0; }
+    aura_result_free(read_view(f, &opt));
+    opt.view = 0;
+    opt.depth = 0;
+    opt.columns = nnames && orn(2) ? names : NULL;
+    opt.ncolumns = opt.columns ? nnames : 0;
+    scan_all(f, &opt);
+    if (orn(4) == 0) scan_all(f, NULL);
+
+    /* 4. row filters: one or two predicates whose values come from the table's own rows */
+    if (table && aura_result_ncolumns(table)) {
+        const uint32_t ncol = aura_result_ncolumns(table);
+        AuraPredicate pr[3];
+        AuraValue vals[3][3];
+        memset(pr, 0, sizeof pr);
+        uint32_t npr = 1 + (uint32_t)orn(2);
+        for (uint32_t k = 0; k < npr; k++) {
+            const AuraArrayOut *o = aura_result_column(table, (uint32_t)orn(ncol));
+            pr[k].column = o->name;
+            pr[k].values = vals[k];
+            pr[k].nvalues = (uint32_t)orn(4);
+            for (uint32_t j = 0; j < pr[k].nvalues; j++)
+                vals[k][j] = value_for(o, table_flags, o->length ? (int64_t)orn((uint64_t)o->length) : 0);
+        }
+        memset(&opt, 0, sizeof opt);
+        opt.nthreads = nthreads;
+        opt.verify_crc = (uint8_t)verify;
+        opt.out_flags = pick_flags();
+        opt.where = pr;
+        opt.nwhere = npr;
+        if (orn(4) == 0) opt.start = &t0;
+        if (book && orn(2)) { /* the side of a row, on the table view */
+            pr[npr].column = "side";
+            pr[npr].kind = AURA_PRED_GROUP;
+            pr[npr].values = vals[2];
+            pr[npr].nvalues = 1;
+            memset(&vals[2][0], 0, sizeof vals[2][0]);
+            vals[2][0].kind = AURA_V_INT;
+            vals[2][0].i = (int64_t)orn(3);
+            opt.nwhere = npr + 1;
+        }
+        aura_result_free(read_view(f, &opt));
+        scan_all(f, &opt);
+        if (book) { /* a level of a message, on the levels view */
+            uint32_t lc = (uint32_t)orn(s->num_columns);
+            for (uint32_t k = 0; k < s->num_columns && !s->columns[lc].axis; k++) lc = (lc + 1) % s->num_columns;
+            memset(pr, 0, sizeof pr);
+            pr[0].column = s->columns[lc].name;
+            pr[0].kind = AURA_PRED_LEVEL;
+            pr[0].flags = (uint8_t)orn(2);
+            pr[0].group = (uint32_t)orn(3);
+            pr[0].level = (uint32_t)orn(4);
+            pr[0].values = vals[0];
+            pr[0].nvalues = 2;
+            memset(vals[0], 0, sizeof vals[0]);
+            vals[0][0].kind = AURA_V_FLOAT;
+            vals[0][0].f = (double)orn(200) * 0.5;
+            vals[0][1].kind = orn(2) ? AURA_V_NULL : AURA_V_INT;
+            opt.where = pr;
+            opt.nwhere = 1;
+            opt.view = AURA_VIEW_LEVELS;
+            aura_result_free(read_view(f, &opt));
+        }
+    }
+    if (table) aura_result_free(table);
+
+    /* 5. replay arrays and both ways of stepping through them; 6. the stored-form reads */
+    if (book || orn(8) == 0) replay_all(f, nb, nthreads, verify);
+    read_stored(f, s, np, nc, nb, nthreads, verify);
+
+    aura_file_close(f);
+    free(copy);
+}
+
+static const int64_t interesting[] = {0, 1, 2, -1, 255, 256, 0x7f, 0x80, 0xffff, 0x10000, 0x7fffffff, 0x80000000LL,
+    0xffffffffLL, 1LL << 32, 1LL << 40, 1LL << 62, 0x7fffffffffffffffLL, (int64_t)0x8000000000000000ULL, 65536, 2048,
+    4096, 1 << 20, 1 << 26, 1 << 27};
+
+static size_t mutate(uint8_t *b, size_t len, const uint8_t *other, size_t olen) {
+    const int nm = 1 + (int)mrn(6);
+    for (int k = 0; k < nm; k++) {
+        if (len == 0) return 0;
+        switch (mrn(14)) {
+        case 0: b[mrn(len)] ^= (uint8_t)(1u << mrn(8)); break;
+        case 1: b[mrn(len)] = (uint8_t)rng_next(&mut_rng); break;
+        case 2: b[mrn(len)] = (rng_next(&mut_rng) & 1) ? 0 : 0xFF; break;
+        case 3: { /* a boundary value, 1 to 8 bytes wide */
+            const size_t p = mrn(len);
+            const int w = 1 << mrn(4);
+            const int64_t v = interesting[mrn(sizeof interesting / sizeof *interesting)];
+            for (int i = 0; i < w && p + (size_t)i < len; i++) b[p + (size_t)i] = (uint8_t)((uint64_t)v >> (8 * i));
+            break;
+        }
+        case 4: { /* a run of random bytes */
+            const size_t p = mrn(len), n = 1 + mrn(16);
+            for (size_t i = 0; i < n && p + i < len; i++) b[p + i] = (uint8_t)rng_next(&mut_rng);
+            break;
+        }
+        case 5: /* cut bytes out */
+            if (len > 64) {
+                const size_t p = mrn(len), n = 1 + mrn(32);
+                if (p + n < len) { memmove(b + p, b + p + n, len - p - n); len -= n; }
+            }
+            break;
+        case 6: { /* put random bytes in */
+            const size_t p = mrn(len), n = 1 + mrn(32);
+            if (len + n < MAX_FILE) {
+                memmove(b + p + n, b + p, len - p);
+                for (size_t i = 0; i < n; i++) b[p + i] = (uint8_t)rng_next(&mut_rng);
+                len += n;
+            }
+            break;
+        }
+        case 7: /* cut the end off */
+            if (mrn(8) == 0) len = 1 + mrn(len);
+            break;
+        case 8: /* bytes of another seed file, same place or anywhere */
+            if (olen > 16) {
+                const size_t p = mrn(len), q = mrn(2) ? mrn(olen - 8) : (p < olen ? p : 0), n = 1 + mrn(64);
+                for (size_t i = 0; i < n && p + i < len && q + i < olen; i++) b[p + i] = other[q + i];
+            }
+            break;
+        case 9: { const size_t p = mrn(len); b[p] = (uint8_t)(b[p] + 1 + mrn(3)); break; }
+        case 10: { const size_t p = mrn(len > 160 ? 160 : len); b[p] ^= (uint8_t)(1u << mrn(8)); break; } /* the header */
+        case 11: { /* the trailer and the end of the block directory */
+            const size_t span = len > 96 ? 96 : len, p = len - 1 - mrn(span);
+            b[p] = mrn(2) ? (uint8_t)rng_next(&mut_rng) : (uint8_t)(b[p] ^ (1u << mrn(8)));
+            break;
+        }
+        case 12: { /* add a small number to a little-endian field of 2 or 4 bytes (lengths, counts, offsets) */
+            const size_t p = mrn(len);
+            const int w = mrn(2) ? 2 : 4;
+            if (p + (size_t)w <= len) {
+                uint32_t v = 0;
+                memcpy(&v, b + p, (size_t)w);
+                v += (uint32_t)mrn(9) - 4;
+                memcpy(b + p, &v, (size_t)w);
+            }
+            break;
+        }
+        default: { const size_t p = mrn(len); b[p] = (uint8_t)(b[p] - 1 - mrn(3)); break; }
+        }
+    }
+    return len;
+}
+
+static int by_name(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+static uint8_t *load(const char *path, size_t *len, size_t max) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    uint8_t *buf = (uint8_t *)malloc(max + 1);
+    const size_t n = buf ? fread(buf, 1, max + 1, fp) : 0;
+    fclose(fp);
+    if (!buf || n > max) { free(buf); return NULL; }
+    *len = n;
+    return buf;
+}
+
+static void install_handlers(void) {
+    signal(SIGABRT, on_abort);
+    signal(SIGALRM, on_alarm);
+#ifndef FUZZ_ASAN /* with ASan its own handler prints the report for a bad address and then aborts */
+    signal(SIGSEGV, on_fault);
+    signal(SIGBUS, on_fault);
+    signal(SIGFPE, on_fault);
+    signal(SIGILL, on_fault);
+#else
+    (void)on_fault;
+#endif
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 4 && !strcmp(argv[1], "--file")) {
+        /* read the given files as they are, each under 16 draws of the read options (or the one given as s<n>:<e>) */
+        seed_number = atoi(argv[2]);
+        snprintf(crash_dir, sizeof crash_dir, "%s", getenv("AURA_FUZZ_CRASH_DIR") ? getenv("AURA_FUZZ_CRASH_DIR") : ".");
+        install_handlers();
+        for (int a = 3; a < argc; a++) {
+            size_t n = 0;
+            uint8_t *buf = load(argv[a], &n, MAX_FILE);
+            if (!buf) { fprintf(stderr, "[fuzz] cannot read %s\n", argv[a]); return 2; }
+            memcpy(cur, buf, n);
+            cur_len = n;
+            free(buf);
+            /* a saved input is named <why>-s<seed>-e<execution>: that execution's options first */
+            const char *e = strstr(argv[a], "-e");
+            const char *base = strrchr(argv[a], '/');
+            while (e && strstr(e + 1, "-e")) e = strstr(e + 1, "-e");
+            const uint64_t first = e && e > (base ? base : argv[a]) ? strtoull(e + 2, NULL, 10) : 0;
+            for (uint64_t k = 0; k <= 16; k++) {
+                exec_no = k == 0 ? first : k;
+                if (exec_no == 0) continue;
+                rng_seed(&opt_rng, (uint64_t)seed_number, exec_no);
+                alarm(TIME_LIMIT);
+                target(cur, cur_len);
+                alarm(0);
+            }
+            fprintf(stderr, "[fuzz] %s: read without a finding (isa %s)\n", argv[a], aura_simd());
+        }
+        return 0;
+    }
+    if (argc < 5) {
+        fprintf(stderr, "usage: fuzz_hostile <seed_dir> <seed_number> <seconds> <crash_dir>\n"
+                        "       fuzz_hostile --file <seed_number> <file>...\n");
+        return 2;
+    }
+    seed_number = atoi(argv[2]);
+    const double secs = atof(argv[3]);
+    snprintf(crash_dir, sizeof crash_dir, "%s", argv[4]);
+    rng_seed(&mut_rng, (uint64_t)seed_number, 0);
+
+    static char *names[MAX_SEEDS];
+    static uint8_t *seeds[MAX_SEEDS];
+    static size_t slen[MAX_SEEDS];
+    int nn = 0, ns = 0;
+    DIR *d = opendir(argv[1]);
+    struct dirent *e;
+    while (d && (e = readdir(d)) && nn < MAX_SEEDS)
+        if (e->d_name[0] != '.') names[nn++] = strdup(e->d_name);
+    if (d) closedir(d);
+    qsort(names, (size_t)nn, sizeof *names, by_name); /* readdir order is not stable: sorted, the run is repeatable */
+    for (int i = 0; i < nn; i++) {
+        char p[1024];
+        snprintf(p, sizeof p, "%s/%s", argv[1], names[i]);
+        seeds[ns] = load(p, &slen[ns], 1 << 20);
+        if (seeds[ns] && slen[ns] > 0) ns++;
+    }
+    if (!ns) { fprintf(stderr, "[fuzz] no seed files in %s\n", argv[1]); return 2; }
+    install_handlers();
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    fprintf(stderr, "[fuzz] seed=%d isa=%s %d seed files, %.0f s\n", seed_number, aura_simd(), ns, secs);
+    for (;;) {
+        const int si = (int)mrn((uint64_t)ns), oi = (int)mrn((uint64_t)ns);
+        memcpy(cur, seeds[si], slen[si]);
+        cur_len = slen[si];
+        if (mrn(16)) cur_len = mutate(cur, cur_len, seeds[oi], slen[oi]); /* one in 16 is a seed as it is */
+        exec_no++;
+        rng_seed(&opt_rng, (uint64_t)seed_number, exec_no);
+        alarm(TIME_LIMIT);
+        target(cur, cur_len);
+        alarm(0);
+        if ((exec_no & 63) == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            const double el = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+            const int done = el >= secs;
+            if (done || (exec_no & 4095) == 0)
+                fprintf(stderr, "[fuzz] seed=%d %s execs=%llu opened=%llu decoded=%llu too_big=%llu elapsed=%.0fs\n", seed_number,
+                        done ? "DONE" : "at", (unsigned long long)exec_no, (unsigned long long)cnt_open,
+                        (unsigned long long)cnt_decoded, (unsigned long long)cnt_too_big, el);
+            if (done) return 0;
+        }
+    }
+}
