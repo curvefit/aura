@@ -312,7 +312,7 @@ def write_aura_folded(path, table: pa.Table, entry: dict) -> None:
 
     spec = bookfeed.spec_for(entry)
     assert spec is not None and spec["kind"] == "wide"
-    aura.write_book(path, table, fold=True)
+    aura.write(path, table, fold=True)
 
 
 def timed_once(fn) -> float:
@@ -649,17 +649,19 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
 
     def reads_for(op: str) -> dict:
         r: dict = {}
-        if "aura" in ok:
-            ap = ok["aura"]["file"]
+        for ak in ("aura", "aura_fold"):
+            if ak not in ok:
+                continue
+            ap = ok[ak]["file"]
             if op == "full":
                 ab = memoryview(src(ap))
-                r["aura"] = lambda: aura.read(ab, as_arrow=True, threads=athr)
+                r[ak] = lambda ab=ab: aura.read(ab, as_arrow=True, threads=athr)
             elif op == "window" and w:
                 ab = memoryview(src(ap))
-                r["aura"] = lambda: aura.read(ab, start=w["lo"], end=w["hi"], as_arrow=True, threads=athr)
+                r[ak] = lambda ab=ab: aura.read(ab, start=w["lo"], end=w["hi"], as_arrow=True, threads=athr)
             elif op == "column":
                 ab = memoryview(src(ap))
-                r["aura"] = lambda: aura.read(ab, columns=[col], as_arrow=True, threads=athr)
+                r[ak] = lambda ab=ab: aura.read(ab, columns=[col], as_arrow=True, threads=athr)
         for f in fmtset.FORMATS:
             if f.key not in ok:
                 continue
@@ -713,7 +715,7 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
         for k, v in out[op].items():
             print(f"      {k}: " + (v["error"] if "error" in v else f"{v['median_s'] * 1e3:.1f} ms ({v['clock']})"), flush=True)
     if res.get("book") and "aura" in ok and not only:
-        ap = ok["aura"]["file"]
+        ap = ok["aura_fold" if "aura_fold" in ok else "aura"]["file"]  # a snapshot table has depth views in its opt-in book form only
         k = res["book"]["depth_full"]
         rep: dict = {}
         for name, depth in (("top_of_book", 1), ("full_depth", k)):

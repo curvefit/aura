@@ -37,13 +37,50 @@ def test_innermost_loop_is_the_inner_one():
 
 
 def _file(rows):
-    fm = {"aura": {"bytes": 100, "write_s": 0.2}, "parquet_default": {"bytes": 400, "write_s": 0.1}}
+    fm = {"aura": {"bytes": 100, "write_s": 0.2}, "parquet_zstd19": {"bytes": 400, "write_s": 0.1}}
     return {"id": "t", "type": "trades", "rows": rows, "arrow_bytes": 8 * rows, "formats": fm,
             "timing_1t": {"full": {"aura": {"median_s": 1.0, "cpu_median_s": 1.0, "wall_median_s": 1.0},
-                                   "parquet_default": {"median_s": 2.0, "cpu_median_s": 2.0, "wall_median_s": 2.0}}}}
+                                   "parquet_zstd19": {"median_s": 2.0, "cpu_median_s": 2.0, "wall_median_s": 2.0}}}}
 
 
 def test_tables_have_ratios_and_losses():
     text = report.tables({"t01": _file(1000)}, {"x.json": ({}, [], None)})
     assert "**0.250x**" in text  # Aura / Parquet size
     assert "| t01 | write |" in text  # Parquet writes faster: listed under "Where Aura loses"
+
+
+def test_every_competitor_line_round_trips_a_small_table(tmp_path):
+    """The writer and the reader of every line of bench/fmtset.py give a small market-data-like table back exactly."""
+    pa = pytest.importorskip("pyarrow")
+    pytest.importorskip("pyarrow.parquet")
+    import numpy as np
+    import common
+    import fmtset
+
+    n = 5000
+    rng = np.random.default_rng(1)
+    t = pa.table({
+        "time": pa.array(1_700_000_000_000 + np.arange(n) * 3, pa.timestamp("ms", tz="UTC")),
+        "price": pa.array(np.round(100 + np.cumsum(rng.normal(0, 0.01, n)), 2)),
+        "qty": pa.array(rng.integers(1, 1000, n).astype(np.int64)),
+        "side": pa.array(rng.choice(["buy", "sell"], n)),
+        "flag": pa.array(rng.random(n) > 0.5),
+    })
+    done = []
+    for f in fmtset.FORMATS:
+        if f.requires and not fmtset.available(f.requires):
+            continue
+        if f.key == "tparquet" or f.isolate:  # tparquet and the runtime-thread libraries are covered by the benchmark run itself
+            continue
+        p = tmp_path / ("x" + f.ext)
+        f.writer(t, p)
+        fmtset.set_csv_schema(str(p), t.schema)
+        back = fmtset.fix_types(f.read(str(p), False), t.schema)
+        assert not common.same_table(t, back), f.key
+        win = f.read(str(p), False, window=("time", 1_700_000_000_300, 1_700_000_000_600, t.schema.field("time").type))
+        assert win.num_rows == 101, f.key  # the rows with 300 <= time offset <= 600 at a step of 3
+        col = f.read(str(p), False, columns=["price"])
+        assert col.num_columns == 1 and col.num_rows == n, f.key
+        done.append(f.key)
+    assert {"parquet_zstd19", "parquet_zstd19_tuned", "csv_gz9", "ipc_zstd19", "orc_zstd"} <= set(done)
+    fmtset.drop_buffers()

@@ -131,10 +131,12 @@ def columns_for(res: dict, e: dict, files: dict, lib, exe: pathlib.Path, rounds:
                 "branch_misses": md["branch_misses"] / n_upd, "wall_s": md["wall_s"], "spread": m["spread"],
                 "rounds": m["rounds"], "attempt_spreads": m.get("attempt_spreads")}
 
+    import fmtset
     # size
     for k in ("aura", "parquet_default", "parquet_zstd19", "parquet_tuned", "tparquet", "vortex", "vortex_compact", "dbn", "dbn_zst"):
         if k in files:
-            fm.setdefault(k, {})["size_bytes_per_update"] = pathlib.Path(files[k]).stat().st_size / n_upd
+            fp_ = comp.aura_book_file(files, spec) if k == "aura" else files[k]
+            fm.setdefault(k, {})["size_bytes_per_update"] = fmtset.file_size(pathlib.Path(fp_)) / n_upd
 
     # decode and memory
     import fmtset
@@ -180,7 +182,9 @@ def columns_for(res: dict, e: dict, files: dict, lib, exe: pathlib.Path, rounds:
     del raw
 
     # Aura decode and both replays, and the DBN replay loops, from bench/book_step.c on the same core
-    bs = run_book_step(exe, files["aura"], files["dbn"], core, rounds)
+    bs = run_book_step(exe, comp.aura_book_file(files, spec), files["dbn"], core, rounds)
+    if spec["kind"] == "wide":
+        fm["aura"]["note"] = "the opt-in book form of the snapshot table (a plain snapshot table has no replay view)"
     out["book_step"] = bs
     if "error" in bs:
         fm["aura"]["error"] = bs["error"]
