@@ -275,6 +275,8 @@ def tables(files: dict, runs: dict) -> str:
         out.append("")
 
     out += scenario_tables(files_all, lab)
+    out += scen3_variants(files_all, lab)
+    out += many_books_tables(files_all, lab)
 
     # ---- losses
     out += ["## Where Aura loses", "",
@@ -331,7 +333,7 @@ def scenario_tables(files: dict, lab: dict) -> list[str]:
               "s3_strategy": "3. A strategy between updates (time column, spread, sizes at both bests, data-dependent branch, 64 KB state)",
               "s4_one_pass": "4. One pass from the file: decode and apply, end to end (its own line, not added to the others)",
               "s5_decode_once": "5. Decode once, replay 10 times: cycles per update row per pass of the whole",
-              "s6_many_books": "6. Many books at once (copies of the same day as K symbols, interleaved)"}
+              "s6_many_books": "6. Many books at once (copies of the same day as K symbols, interleaved; lines of the first run)"}
     for k in ids:
         sc = files[k]["scenarios"]
         sz = sc["sizes"]
@@ -373,6 +375,121 @@ def scenario_tables(files: dict, lab: dict) -> list[str]:
             "tuned replay written by someone who knows each format well. Arrow and DBN are good formats built for wider jobs than this one; "
             "the conversion pass of the Arrow variant is what a format built for books saves, and it is a one-time cost that can be amortised "
             "when the same day is replayed many times (scenario 5).", ""]
+    return out
+
+
+SCEN3_CODE = {
+    "3a": ["for each update row: apply it (inline step), then", "    strategy(best bid, best ask, both sizes, time)", "(the strategy runs once per update row)"],
+    "3b": ["answers = batch_apply(4096 rows)          # one library call", "for each answer: strategy(answer, time)   # a second loop over the buffers", "(same strategy calls as 3a, in two passes)"],
+    "3c": ["for each message: apply all its rows (no best needed in between)", "    strategy(best bid, best ask, sizes, time)   # once, at the message's last row", "(the book is only consistent at the end of a message)"],
+    "3d": ["for each update row: apply it; if bid level, ask level or a size at the best changed:", "    strategy(...)", "(from the step's outputs, or by comparing neighbours in the batch's answer buffers)"],
+    "3e": ["answers = batch_apply(4096 rows)", "mask_A, mask_B = condition(answers)   # no branches, compiler-vectorised, packed into bits", "for each set bit: do the strategy's state write   # (i) plus a branch-free write for the neither rows, (ii) triggers only"],
+    "3f": ["for each ask time (1 ms, 100 ms, 1 s):  apply the updates up to it with the cheapest loop", "    best = find_best(book)    # Aura: scan from the top of the block, or read the batch's best", "    strategy(best, sizes, ask time)"],
+}
+
+
+def scen3_variants(files: dict, lab: dict) -> list[str]:
+    ids = [k for k, r in files.items() if isinstance(r.get("scenarios"), dict) and any(x["scenario"].startswith("s3a") for x in r["scenarios"].get("results", []))]
+    if not ids:
+        return []
+    out = ["## Scenario 3 variants (the strategy made cheaper)", "",
+           "Same strategy code in every variant (the strategy is a stand-in: it reads the update's time, the spread and the sizes at both bests, takes a data-dependent branch and touches a 64 KB state array). "
+           "Every line is cycles per UPDATE ROW. **Book** is the same loop run with the strategy call left out (the apply and the answers consumed); **strategy** is the difference between the two runs. "
+           "Columns: cycles median (min), instructions and branch misses per row. A checksum of the strategy's state decides equality: it is equal across formats and, where stated, equal to 3a.", ""]
+    for k in ids:
+        sc = files[k]["scenarios"]
+        rows = sc["rows"]
+        res = {(x["scenario"], x["format"]): x for x in sc["results"]}
+        chk = sc.get("s3_checks_equal", {})
+        s3e, s3f = sc.get("s3e", {}), sc.get("s3f", {})
+        tc = sc.get("top_changed_rows", {})
+        msgs = sc["dbn_messages"]
+        out += [f"### {lab[k]}", "",
+                f"{rows:,} update rows in {msgs:,} messages ({rows / msgs:.2f} rows per message). Rows that change the top (best bid level, best ask level or a size at the best): "
+                f"{tc.get('aura', 0):,} ({100.0 * tc.get('aura', 0) / rows:.1f}% of rows; DBN counts {tc.get('dbn_plain', 0):,}). "
+                f"3e: the strategy's trigger outcome (A or B) occurs in {100 * s3e.get('trigger_share_of_rows', 0):.1f}% of rows. "
+                f"Checksums equal: 3a across formats {bool(chk.get('3a_across_formats'))}, 3b equals 3a {bool(chk.get('3b_equals_3a'))}, 3c across formats {bool(chk.get('3c_across_formats'))}, "
+                f"3d across formats and both Aura paths {bool(chk.get('3d_across_formats_and_paths'))}, 3e(i) equals 3a {bool(s3e.get('exact_equals_3a'))} (Aura) / {bool(s3e.get('dbn_equals_3a'))} (DBN), "
+                f"3f equal to the tracked-best reference at 1 ms / 100 ms / 1 s: {[bool(v) for v in s3f.get('equal_1ms_100ms_1s', [])]}. Snapshot books are replayed differently row by row (DBN clears first, Aura after the group), so equality can fail on them.", ""]
+
+        def line(variant: str, scen: str, fmt: str, base: tuple | None, label: str, per_ask: float | None = None) -> str | None:
+            x = res.get((scen, fmt))
+            if not x:
+                return None
+            b = res.get(base) if base else None
+            bcyc = b["cycles"] if b else None
+            book = f"{bcyc:,.1f}" if bcyc is not None else "-"
+            strat = f"{x['cycles'] - bcyc:,.1f}" if bcyc is not None else "-"
+            pa = f"{x['cycles'] * per_ask:,.0f}" if per_ask else "-"
+            return (f"| {variant} | {label} | {x['cycles']:,.2f} ({x['cycles_min']:,.2f}) | {x['instructions']:,.1f} | {x['branch_misses']:.4f} | {book} | {strat} | {pa} |")
+        for code, scen, items in (
+            ("3a", "s3a_each_row", [("aura", "Aura, inline step"), ("dbn_plain", "DBN, plain loop"), ("dbn_optimised", "DBN, optimised slots (scalar)")]),
+            ("3b", "s3b_batch_then_strategy", [("aura", "Aura, batch then strategy"), ("dbn_optimised", "DBN, optimised 8-record loop into a ring, then strategy")]),
+            ("3c", "s3c_per_message", [("aura", "Aura, once per message"), ("dbn_plain", "DBN, plain loop"), ("dbn_optimised", "DBN, optimised slots (scalar)")]),
+            ("3d", "s3d_top_changed", [("aura", "Aura, compare in the step loop"), ("aura_batch", "Aura, compare neighbours in the batch buffers"), ("dbn_plain", "DBN, plain loop"), ("dbn_optimised", "DBN, optimised slots (scalar)")]),
+        ):
+            out += [f"**{code}**", "", "```", *SCEN3_CODE[code], "```", "",
+                    "| Variant | Format | cycles / row (min) | instructions / row | branch misses / row | book part | strategy part | cycles per message |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for fmt, label in items:
+                ln = line(code, scen, fmt, (scen, fmt + "_nostrategy"), label, per_ask=(rows / msgs if code == "3c" else None))
+                if ln:
+                    out.append(ln)
+            out.append("")
+        out += ["**3e**", "", "```", *SCEN3_CODE["3e"], "```", "",
+                "| Variant | Format | cycles / row (min) | instructions / row | branch misses / row | book part (3b batch) | strategy part | - |", "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for fmt, label, base in (("aura_exact", "Aura, (i) same result as 3a", ("s3b_batch_then_strategy", "aura_nostrategy")), ("aura_triggers_only", "Aura, (ii) acts on triggers only", ("s3b_batch_then_strategy", "aura_nostrategy")),
+                                 ("dbn_optimised_exact", "DBN, (i)", ("s3b_batch_then_strategy", "dbn_optimised_nostrategy")), ("dbn_optimised_triggers_only", "DBN, (ii)", ("s3b_batch_then_strategy", "dbn_optimised_nostrategy"))):
+            ln = line("3e", "s3e_trigger_mask", fmt, base, label)
+            if ln:
+                out.append(ln)
+        out.append("")
+        asks = s3f.get("asks", [0, 0, 0])
+        out += ["**3f** (asks at fixed times of the file's time column; per-ask figures are cycles per ask)", "", "```", *SCEN3_CODE["3f"], "```", "",
+                "| Ask period | Asks | rows between asks | Format | cycles / row (min) | instructions / row | branch misses / row | book part | strategy part | cycles per ask |", "| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for t, (tag, nm) in enumerate((("1ms", "1 ms"), ("100ms", "100 ms"), ("1s", "1 s"))):
+            scen = f"s3f_ask_{tag}"
+            na = asks[t] if t < len(asks) else 0
+            for fmt, label in (("aura_apply_scan", "Aura apply only + scan"), ("aura_batch_best", "Aura batch call + best at the ask"), ("aura_step", "Aura inline step tracking the best"), ("dbn_plain", "DBN plain loop")):
+                x = res.get((scen, fmt))
+                if not x:
+                    continue
+                b = res.get((scen, fmt + "_nostrategy"))
+                pa = x["cycles"] * rows / na if na else 0
+                out.append(f"| {nm} | {na:,} | {rows / na if na else 0:.2f} | {label} | {x['cycles']:,.2f} ({x['cycles_min']:,.2f}) | {x['instructions']:,.1f} | {x['branch_misses']:.4f} | "
+                           f"{b['cycles'] if b else float('nan'):,.1f} | {(x['cycles'] - b['cycles']) if b else float('nan'):,.1f} | {pa:,.0f} |")
+        out.append("")
+    return out
+
+
+def many_books_tables(files: dict, lab: dict) -> list[str]:
+    ids = [k for k, r in files.items() if isinstance(r.get("scenarios"), dict) and any(x["scenario"] == "s6_many_books_offsets" for x in r["scenarios"].get("results", []))]
+    if not ids:
+        return []
+    out = ["## Scenario 6: many books at once, identical copies against offset copies", "",
+           "K symbols each replay a window of a quarter of the day (a quarter of its groups for Aura, messages for DBN) with their own book. "
+           "**Identical copies (flattering):** every symbol starts at the beginning of the day and the symbols alternate in strict round robin, so the same update arrives K times in a row and the branch predictor and the caches learn it "
+           "(this is why more books looked cheaper per row; that figure cannot be quoted). "
+           "**Offset copies:** symbol k starts at unit floor(k * U / K) of the day and wraps around the end, its book at its start is rebuilt before timing, and the symbols' units are interleaved by a fixed pseudo-random order "
+           "(a seeded xorshift stream, the same for every format), so adjacent updates are unrelated. The symbols are still the same day at different offsets, not different instruments. "
+           "Check: the answers of the interleaved run equal the answers of the same symbols replayed one after the other. Books' total bytes are in the last column against L2 0.5 MB and L3 32 MB.", ""]
+    names = {"aura": "Aura", "dbn_plain": "DBN, plain loop", "dbn_optimised": "DBN, optimised slots (scalar)"}
+    for k in ids:
+        sc = files[k]["scenarios"]
+        res = {(x["scenario"], x["format"], x["K"]): x for x in sc["results"]}
+        out += [f"### {lab[k]}", "", f"Interleaved equals one-after-the-other for every line: {bool(sc.get('many_books_check_equal'))}.", "",
+                "| Format | K | cycles identical (flattering) | cycles offsets | instr identical | instr offsets | branch misses identical | branch misses offsets | books total bytes |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"]
+        for fmt in ("aura", "dbn_plain", "dbn_optimised"):
+            for K in (1, 8, 64, 256):
+                a, b = res.get(("s6_many_books_identical", fmt, K)), res.get(("s6_many_books_offsets", fmt, K))
+                if not a or not b:
+                    continue
+                import re as _re
+                pat = {"aura": r"Aura \d+ B each = ([\d.]+) MB", "dbn_plain": r"DBN plain \d+ B each = ([\d.]+) MB", "dbn_optimised": r"DBN optimised \d+ B each = ([\d.]+) MB"}[fmt]
+                m = _re.search(pat, b["memory"])
+                seg = f"{m.group(1)} MB" if m else "-"
+                out.append(f"| {names[fmt]} | {K} | {a['cycles']:,.2f} | {b['cycles']:,.2f} | {a['instructions']:,.1f} | {b['instructions']:,.1f} | {a['branch_misses']:.4f} | {b['branch_misses']:.4f} | {seg} |")
+        out.append("")
     return out
 
 

@@ -332,87 +332,648 @@ static i64 FULLCH;
 static uint64_t dbn_plain_full(void) { return (uint64_t)dbn_replay_plain(drec, dn, FULLCH); }
 static uint64_t dbn_fast_full(void) { return (uint64_t)dbn_replay_fast(drec, dn, FULLCH); }
 
-/* ---- s6: K books of the same day, interleaved ---------------------------------------------------------------------------- */
-#define MAXK 64
-static uint64_t aura_many(int K) {
-    uint32_t *books[MAXK];
-    for (int k = 0; k < K; k++) books[k] = xal(4 * (size_t)(MAXL + 1));
+/* ---- s6: many books at once ---------------------------------------------------------------------------------------------------
+ * K symbols, each replaying a window of W = ceil(U / 4) units of the same day (a unit is a group for Aura, a message for DBN)
+ * with its own book. Two layouts:
+ *   identical copies (flattering): every symbol starts at unit 0 and the symbols alternate in strict round robin, so the same
+ *     update arrives K times in a row and the branch predictor and the caches learn it;
+ *   offset copies: symbol k starts at unit floor(k * U / K) and wraps around the end of the day (a symbol's book at its
+ *     start is rebuilt untimed: Aura applies the units of the block before it, DBN replays the messages before it), and the
+ *     symbols' units are interleaved in a fixed pseudo-random order (a seeded xorshift stream, the same for every format
+ *     whose window has the same length), so adjacent updates in the interleave are unrelated.
+ * Check (untimed): the interleaved run's answers (sum over every row of ask - bid + bid size - ask size) must equal the sum
+ * of the same symbols replayed one after another, which is the single-book run of each symbol's rows.
+ * The books' own state is reset from a saved copy before every timed round (untimed). */
+#define MAXK 256
+static int MK;
+static int64_t MU_AURA, MU_DBN;
+static const uint8_t *MSCHED; static int64_t MSTEPS;
+static void (*g_prep)(void);
+
+typedef struct { AuraStep s; const AuraReplayBlock *o; int64_t blk, g, row, ci; uint32_t *book; } ASym;
+static ASym *asym, *ainit; static uint32_t **abook_w, **abook_i;
+static inline uint64_t a_group(ASym *y) {
+    const AuraReplayBlock *o = y->o;
+    const uint16_t *ix = (const uint16_t *)o->index;
+    const uint32_t *sz = (const uint32_t *)o->size;
+    const int64_t gend = y->row + (grows + o->group0)[y->g];
+    AuraStep s = y->s;
     uint64_t acc = 0;
+    for (int64_t r = y->row; r < gend; r++) {
+        aura_step(&s, ix[r], sz[r]);
+        acc += (uint64_t)(s.ask - s.bid + s.bid_size - s.ask_size);
+    }
+    const int64_t c0 = y->ci;
+    int64_t ci = c0;
+    while (ci < o->clears && o->clear_group[ci] == (uint32_t)y->g) ci++;
+    if (ci > c0) s = aura_step_clear(s, o->clear_index + c0, ci - c0);
+    y->ci = ci; y->row = gend;
+    if (++y->g == o->groups) { /* the next block (the day wraps) starts from its own starting book */
+        y->blk = (y->blk + 1) % NBLK;
+        y->o = aura_replay_block(R, y->blk);
+        s = aura_step_start(y->o, y->book);
+        y->g = y->row = y->ci = 0;
+    }
+    y->s = s;
+    return acc;
+}
+static void a_setup(int K, const int64_t *start) { /* untimed: books at each symbol's start unit */
+    for (int k = 0; k < K; k++) {
+        ASym *y = &ainit[k];
+        int64_t b = 0;
+        while (b + 1 < NBLK && aura_replay_block(R, b + 1)->group0 <= start[k]) b++;
+        y->book = abook_i[k]; y->blk = b; y->o = aura_replay_block(R, b); y->g = y->row = y->ci = 0;
+        y->s = aura_step_start(y->o, y->book);
+        for (int64_t t = start[k] - y->o->group0; t > 0; t--) (void)a_group(y);
+    }
+}
+static int aK;
+static void a_prep(void) {
+    for (int k = 0; k < aK; k++) {
+        asym[k] = ainit[k];
+        asym[k].book = abook_w[k];
+        memcpy(abook_w[k], abook_i[k], 4 * (size_t)(MAXL + 1));
+        asym[k].s.book = abook_w[k];
+    }
+}
+static uint64_t aura_many2(void) {
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < MSTEPS; i++) acc += a_group(&asym[MSCHED[i]]);
+    return acc;
+}
+
+typedef struct { Book b; i64 m; } PSym;
+static PSym *psym; static i64 *pq_i[MAXK][2]; static i64 pbest_i[MAXK][2], pm_i[MAXK]; static int pK;
+static i64 *msg_start; /* record index of each message start (dmsgs + 1 entries) */
+static inline uint64_t p_msg(PSym *y) {
+    Book *b = &y->b;
+    uint64_t acc = 0;
+    for (i64 j = msg_start[y->m]; j < msg_start[y->m + 1]; j++) {
+        const uint8_t *r = drec + j * 56;
+        if (r[38] == 'R') { book_clear(b); continue; }
+        i64 p; uint32_t sz;
+        memcpy(&p, r + 24, 8); memcpy(&sz, r + 32, 4);
+        apply(b, r[39] == 'A', idx_i(&dcfg, p), (i64)sz);
+        const i64 b0 = b->best[0], b1 = b->best[1];
+        acc += (uint64_t)(b1 - b0) + (uint64_t)(b0 >= 0 ? b->q[0][b0] : 0) - (uint64_t)(b1 < dcfg.span ? b->q[1][b1] : 0);
+    }
+    if (++y->m == dmsgs) { y->m = 0; book_clear(b); }
+    return acc;
+}
+static void p_setup(int K, const int64_t *start) {
+    Book base;
+    if (book_init(&base, &dcfg)) exit(2);
+    i64 m = 0;
+    for (int k = 0; k < K; k++) {
+        while (m < start[k]) { PSym t = {base, m}; (void)p_msg(&t); base = t.b; m++; }
+        for (int s2 = 0; s2 < 2; s2++) { memcpy(pq_i[k][s2], base.q[s2], 8 * (size_t)dcfg.span); pbest_i[k][s2] = base.best[s2]; }
+        pm_i[k] = m;
+    }
+    book_free(&base);
+}
+static void p_prep(void) {
+    for (int k = 0; k < pK; k++) {
+        for (int s2 = 0; s2 < 2; s2++) { memcpy(psym[k].b.q[s2], pq_i[k][s2], 8 * (size_t)dcfg.span); psym[k].b.best[s2] = pbest_i[k][s2]; }
+        psym[k].m = pm_i[k];
+    }
+}
+static uint64_t plain_many2(void) {
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < MSTEPS; i++) acc += p_msg(&psym[MSCHED[i]]);
+    return acc;
+}
+
+typedef struct { Fx f; i64 m; } FSym;
+static FSym *fsym; static uint32_t *fq_i[MAXK]; static uint32_t fbest_i[MAXK][2]; static int fK;
+static inline uint64_t f_msg(FSym *y) {
+    Fx *f = &y->f;
+    uint64_t acc = 0;
+    for (i64 j = msg_start[y->m]; j < msg_start[y->m + 1]; j++) {
+        const uint8_t *r = drec + j * 56;
+        fx_rec(f, r);
+        if (r[38] == 'R') continue;
+        acc += (uint64_t)f->best[1] - f->best[0] + f->book[f->best[0]] - f->book[FSPAN + f->best[1]];
+    }
+    if (++y->m == dmsgs) { y->m = 0; memset(f->book, 0, 2 * FSPAN * 4); f->best[0] = f->best[1] = fx_span; }
+    return acc;
+}
+static void f_setup(int K, const int64_t *start) {
+    FSym base; fx_new(&base.f); base.m = 0;
+    for (int k = 0; k < K; k++) {
+        while (base.m < start[k]) { FSym t = base; (void)f_msg(&t); base = t; base.m = t.m; }
+        memcpy(fq_i[k], base.f.book, 2 * FSPAN * 4);
+        fbest_i[k][0] = base.f.best[0]; fbest_i[k][1] = base.f.best[1];
+    }
+    free(base.f.book);
+}
+static void f_prep(void) {
+    for (int k = 0; k < fK; k++) { memcpy(fsym[k].f.book, fq_i[k], 2 * FSPAN * 4); fsym[k].f.best[0] = fbest_i[k][0]; fsym[k].f.best[1] = fbest_i[k][1]; fsym[k].m = 0; }
+}
+static uint64_t fast_many2(void) {
+    uint64_t acc = 0;
+    for (int64_t i = 0; i < MSTEPS; i++) acc += f_msg(&fsym[MSCHED[i]]);
+    return acc;
+}
+/* the schedules */
+static uint64_t rng_state;
+static inline uint64_t xs(void) { rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17; return rng_state; }
+static uint8_t *make_sched(int K, int64_t W, int kind) { /* 0 round robin, 1 pseudo-random, 2 one symbol after the other */
+    uint8_t *sc = xal((size_t)(K * W) + 64);
+    int64_t *rem = xal(8 * (size_t)K);
+    for (int k = 0; k < K; k++) rem[k] = W;
+    rng_state = 0x9E3779B97F4A7C15ull;
+    for (int64_t i = 0; i < K * W; i++) {
+        int k;
+        if (kind == 0) k = (int)(i % K);
+        else if (kind == 2) k = (int)(i / W);
+        else { k = (int)(xs() % (uint64_t)K); while (!rem[k]) k = (k + 1) % K; rem[k]--; }
+        sc[i] = (uint8_t)k;
+    }
+    free(rem);
+    return sc;
+}
+
+
+/* ---- scenario 3, variants b, c, d (same strategy code as 3a; every loop also runs with the strategy call left out) -------------
+ * mode 1: strategy after every update row (3a)     mode 2: once per message, at its last row (3c)
+ * mode 3: only for rows after which the best bid level, best ask level or a size at the best differs from before the row (3d)
+ * use = 0 leaves the strategy call out (the rest of the loop, including the compare of mode 3 and the consumption of the
+ * answers, stays), so the difference of the two runs is the strategy's own cost.  16-bit indexes and 32-bit sizes only. */
+static i64 chg_rows[3]; /* rows that changed the top: Aura step loop, DBN plain, DBN optimised (counted by the mode 3 runs) */
+static i64 msgs_seen[3];
+
+static inline __attribute__((always_inline)) uint64_t aura_loop(const int mode, const int use, Strat *S) {
+    memset(S, 0, sizeof *S);
+    uint64_t acc = 0, n = 0, msgs = 0, chg = 0;
     for (int64_t b = 0; b < NBLK; b++) {
         const AuraReplayBlock *o = aura_replay_block(R, b);
-        AuraStep st[MAXK];
-        for (int k = 0; k < K; k++) st[k] = aura_step_start(o, books[k]);
+        AuraStep s = aura_step_start(o, bk32);
         const uint16_t *ix = (const uint16_t *)o->index;
         const uint32_t *sz = (const uint32_t *)o->size;
         const int64_t *gr = grows + o->group0;
         int64_t row = 0, ci = 0;
+        int64_t pb = s.bid, pa = s.ask, pq0 = s.bid_size, pq1 = s.ask_size; /* the state before the block's first row */
         for (int64_t g = 0; g < o->groups; g++) {
-            const int64_t g0 = row, gend = row + gr[g];
+            const uint64_t tsv = gts ? (uint64_t)gts[o->group0 + g] : 0;
+            const int64_t gend = row + gr[g];
+            for (; row < gend; row++) {
+                aura_step(&s, ix[row], sz[row]);
+                if (mode == 1) {
+                    const int ok = s.bid < s.bid_levels && s.ask < s.levels;
+                    if (use) strat(S, ok, ok ? o->price[s.ask] - o->price[s.bid] : 0, TICK, s.bid_size, s.ask_size, n, tsv);
+                    acc += (uint64_t)(s.ask - s.bid + s.bid_size - s.ask_size);
+                } else if (mode == 3) {
+                    if (s.bid != pb || s.ask != pa || s.bid_size != pq0 || s.ask_size != pq1) {
+                        pb = s.bid; pa = s.ask; pq0 = s.bid_size; pq1 = s.ask_size; chg++;
+                        const int ok = s.bid < s.bid_levels && s.ask < s.levels;
+                        if (use) strat(S, ok, ok ? o->price[s.ask] - o->price[s.bid] : 0, TICK, s.bid_size, s.ask_size, n, tsv);
+                        acc += (uint64_t)(s.ask - s.bid + s.bid_size - s.ask_size);
+                    }
+                }
+                n++;
+            }
             const int64_t c0 = ci;
             while (ci < o->clears && o->clear_group[ci] == (uint32_t)g) ci++;
-            for (int k = 0; k < K; k++) { /* this group of the day for symbol k */
-                AuraStep s = st[k];
-                for (int64_t r = g0; r < gend; r++) {
-                    aura_step(&s, ix[r], sz[r]);
-                    acc += (uint64_t)(s.ask - s.bid + s.bid_size - s.ask_size);
+            if (ci > c0) s = aura_step_clear(s, o->clear_index + c0, ci - c0);
+            if (mode == 2) {
+                const int ok = s.bid < s.bid_levels && s.ask < s.levels;
+                if (use) strat(S, ok, ok ? o->price[s.ask] - o->price[s.bid] : 0, TICK, s.bid_size, s.ask_size, msgs, tsv);
+                acc += (uint64_t)(s.ask - s.bid + s.bid_size - s.ask_size);
+                msgs++;
+            }
+        }
+    }
+    chg_rows[0] = (i64)chg; msgs_seen[0] = (i64)msgs;
+    return use ? strat_sum(S) : acc;
+}
+static Strat S3A, S3B;
+#define AURA_LOOP_FN(NAME, MODE, USE) static uint64_t NAME(void) { return aura_loop(MODE, USE, &S3A); }
+AURA_LOOP_FN(a_m1_s, 1, 1) AURA_LOOP_FN(a_m1_n, 1, 0) AURA_LOOP_FN(a_m2_s, 2, 1) AURA_LOOP_FN(a_m2_n, 2, 0) AURA_LOOP_FN(a_m3_s, 3, 1) AURA_LOOP_FN(a_m3_n, 3, 0)
+
+/* DBN plain loop's own book */
+static inline __attribute__((always_inline)) uint64_t dbn_plain_loop(const int mode, const int use, Strat *S) {
+    memset(S, 0, sizeof *S);
+    Book b;
+    if (book_init(&b, &dcfg)) exit(2);
+    uint64_t acc = 0, n = 0, msgs = 0, chg = 0;
+    i64 pb = -2, pa = -2, pq0 = 0, pq1 = 0;
+    for (i64 i = 0; i < dn; i++) {
+        const uint8_t *r = drec + i * 56;
+        if (r[38] == 'R') { book_clear(&b); continue; }
+        i64 p; uint32_t sz;
+        memcpy(&p, r + 24, 8); memcpy(&sz, r + 32, 4);
+        apply(&b, r[39] == 'A', idx_i(&dcfg, p), (i64)sz);
+        const i64 b0 = b.best[0], b1 = b.best[1];
+        const int ok = b0 >= 0 && b1 < dcfg.span;
+        const i64 q0 = ok ? b.q[0][b0] : 0, q1 = ok ? b.q[1][b1] : 0;
+        uint64_t ts = 0;
+        if (mode == 1) {
+            memcpy(&ts, r + 8, 8);
+            if (use) strat(S, ok, ok ? b1 - b0 : 0, 1, q0, q1, n, ts);
+            acc += (uint64_t)(b1 - b0 + q0 - q1);
+        } else if (mode == 3) {
+            if (b0 != pb || b1 != pa || q0 != pq0 || q1 != pq1) {
+                pb = b0; pa = b1; pq0 = q0; pq1 = q1; chg++;
+                memcpy(&ts, r + 8, 8);
+                if (use) strat(S, ok, ok ? b1 - b0 : 0, 1, q0, q1, n, ts);
+                acc += (uint64_t)(b1 - b0 + q0 - q1);
+            }
+        } else if (r[36] & 0x80) { /* mode 2: the last row of the message */
+            memcpy(&ts, r + 8, 8);
+            if (use) strat(S, ok, ok ? b1 - b0 : 0, 1, q0, q1, msgs, ts);
+            acc += (uint64_t)(b1 - b0 + q0 - q1);
+        }
+        n++;
+        msgs += (r[36] >> 7);
+    }
+    book_free(&b);
+    chg_rows[1] = (i64)chg; msgs_seen[1] = (i64)msgs;
+    return use ? strat_sum(S) : acc;
+}
+#define PLAIN_LOOP_FN(NAME, MODE, USE) static uint64_t NAME(void) { return dbn_plain_loop(MODE, USE, &S3B); }
+PLAIN_LOOP_FN(p_m1_s, 1, 1) PLAIN_LOOP_FN(p_m1_n, 1, 0) PLAIN_LOOP_FN(p_m2_s, 2, 1) PLAIN_LOOP_FN(p_m2_n, 2, 0) PLAIN_LOOP_FN(p_m3_s, 3, 1) PLAIN_LOOP_FN(p_m3_n, 3, 0)
+
+/* DBN optimised loop's slots, scalar form */
+static inline __attribute__((always_inline)) uint64_t dbn_fx_loop(const int mode, const int use, Strat *S) {
+    memset(S, 0, sizeof *S);
+    Fx f; fx_new(&f);
+    uint64_t acc = 0, n = 0, msgs = 0, chg = 0;
+    uint32_t pb = 1u << 31, pa = 1u << 31; uint32_t pq0 = 0, pq1 = 0;
+    for (i64 i = 0; i < dn; i++) {
+        const uint8_t *r = drec + i * 56;
+        fx_rec(&f, r);
+        if (r[38] == 'R') continue;
+        const uint32_t b0 = f.best[0], b1 = f.best[1];
+        const int ok = b0 < fx_span && b1 < fx_span;
+        const uint32_t q0 = f.book[b0], q1 = f.book[FSPAN + b1];
+        uint64_t ts = 0;
+        const i64 w = ok ? (i64)b1 - (i64)(fx_span - 1 - b0) : 0;
+        if (mode == 1) {
+            memcpy(&ts, r + 8, 8);
+            if (use) strat(S, ok, w, 1, ok ? q0 : 0, ok ? q1 : 0, n, ts);
+            acc += (uint64_t)b1 - b0 + q0 - q1;
+        } else if (mode == 3) {
+            if (b0 != pb || b1 != pa || q0 != pq0 || q1 != pq1) {
+                pb = b0; pa = b1; pq0 = q0; pq1 = q1; chg++;
+                memcpy(&ts, r + 8, 8);
+                if (use) strat(S, ok, w, 1, ok ? q0 : 0, ok ? q1 : 0, n, ts);
+                acc += (uint64_t)b1 - b0 + q0 - q1;
+            }
+        } else if (r[36] & 0x80) {
+            memcpy(&ts, r + 8, 8);
+            if (use) strat(S, ok, w, 1, ok ? q0 : 0, ok ? q1 : 0, msgs, ts);
+            acc += (uint64_t)b1 - b0 + q0 - q1;
+        }
+        n++;
+        msgs += (r[36] >> 7);
+    }
+    free(f.book);
+    chg_rows[2] = (i64)chg; msgs_seen[2] = (i64)msgs;
+    return use ? strat_sum(S) : acc;
+}
+static Strat S3C;
+#define FX_LOOP_FN(NAME, MODE, USE) static uint64_t NAME(void) { return dbn_fx_loop(MODE, USE, &S3C); }
+FX_LOOP_FN(f_m1_s, 1, 1) FX_LOOP_FN(f_m1_n, 1, 0) FX_LOOP_FN(f_m2_s, 2, 1) FX_LOOP_FN(f_m2_n, 2, 0) FX_LOOP_FN(f_m3_s, 3, 1) FX_LOOP_FN(f_m3_n, 3, 0)
+
+/* 3b: batch, then the strategy over the answers. Aura: aura_replay_book_rows over 4,096 rows into the reused buffers. */
+static uint8_t *chg_mask;
+static inline __attribute__((always_inline)) uint64_t aura_batch_loop(const int use, const int topchg, Strat *S) {
+    memset(S, 0, sizeof *S);
+    AuraReplayBook *bk = NULL;
+    if (aura_replay_book_open(R, &bk)) exit(3);
+    uint64_t acc = 0, n = 0, chg = 0;
+    for (int64_t b = 0; b < NBLK; b++) {
+        const AuraReplayBlock *o = aura_replay_block(R, b);
+        AuraStep s0 = aura_step_start(o, bk32); /* the answers' convention: bid_levels for an empty bid side */
+        uint32_t pb = s0.bid < o->bid_levels ? (uint32_t)s0.bid : (uint32_t)o->bid_levels, pa = (uint32_t)s0.ask;
+        uint32_t pq0 = (uint32_t)s0.bid_size, pq1 = (uint32_t)s0.ask_size;
+        int64_t lr = 0, g = 0, gend = (grows + o->group0)[0];
+        uint64_t tsv = gts ? (uint64_t)gts[o->group0] : 0;
+        while (lr < o->rows) {
+            const int64_t got = aura_replay_book_rows(bk, RING, ring_b, ring_a, ring_q0, ring_q1);
+            if (got <= 0) exit(3);
+            const uint32_t *q0 = (const uint32_t *)ring_q0, *q1 = (const uint32_t *)ring_q1;
+            if (topchg) {
+                chg_mask[0] = (uint8_t)((ring_b[0] != pb) | (ring_a[0] != pa) | (q0[0] != pq0) | (q1[0] != pq1));
+                for (int64_t i = 1; i < got; i++)
+                    chg_mask[i] = (uint8_t)((ring_b[i] != ring_b[i - 1]) | (ring_a[i] != ring_a[i - 1]) | (q0[i] != q0[i - 1]) | (q1[i] != q1[i - 1]));
+                pb = ring_b[got - 1]; pa = ring_a[got - 1]; pq0 = q0[got - 1]; pq1 = q1[got - 1];
+            }
+            for (int64_t i = 0; i < got; i++, lr++) {
+                while (lr >= gend) { g++; gend += (grows + o->group0)[g]; tsv = gts ? (uint64_t)gts[o->group0 + g] : 0; }
+                if (topchg && !chg_mask[i]) { n++; continue; }
+                chg += topchg;
+                const int ok = ring_b[i] < o->bid_levels && ring_a[i] < o->levels;
+                if (use) strat(S, ok, ok ? o->price[ring_a[i]] - o->price[ring_b[i]] : 0, TICK, q0[i], q1[i], n, tsv);
+                acc += (uint64_t)ring_a[i] - ring_b[i] + q0[i] - q1[i];
+                n++;
+            }
+        }
+    }
+    aura_replay_book_close(bk);
+    chg_rows[0] = topchg ? (i64)chg : chg_rows[0];
+    return use ? strat_sum(S) : acc;
+}
+#define ABATCH_FN(NAME, USE, TOP) static uint64_t NAME(void) { return aura_batch_loop(USE, TOP, &S3A); }
+ABATCH_FN(ab_s, 1, 0) ABATCH_FN(ab_n, 0, 0) ABATCH_FN(abt_s, 1, 1) ABATCH_FN(abt_n, 0, 1)
+
+/* DBN: the optimised 8-record loop (a resumable copy of replay_mbo_fast that writes an answer for every record) into a
+ * 4,096 record ring, then the strategy over the ring */
+static uint32_t (*fxo)[4];
+static void fxb_run(Fx *f, const uint8_t *rec, i64 n) {
+    const uint32_t span = fx_span;
+    uint32_t *book = f->book, best[2] = {f->best[0], f->best[1]};
+    const __m256i lo15 = _mm256_set1_epi32(0x7FFF), zero = _mm256_setzero_si256();
+#define FB_EMIT(J, ISR) do { fxo[J][0] = best[0] | ((ISR) ? 0x80000000u : 0); fxo[J][1] = book[best[0]]; fxo[J][2] = best[1]; fxo[J][3] = book[FSPAN + best[1]]; } while (0)
+#define FB_ONE(J, R, X, V)                                                                                           \
+    do {                                                                                                             \
+        if ((R)[38] == 'R') { memset(book, 0, 2 * FSPAN * 4); best[0] = best[1] = span; FB_EMIT(J, 1); }            \
+        else {                                                                                                       \
+            uint32_t x_ = (X), v_ = (V), s_ = x_ >> 15, k_ = x_ & 0x7FFF, cur_ = best[s_];                           \
+            book[x_] = v_;                                                                                           \
+            if ((k_ < cur_ && v_) || (k_ == cur_ && !v_)) {                                                          \
+                uint32_t nb_ = k_;                                                                                   \
+                if (!v_) { const uint32_t *zs_ = book + (s_ << 15); nb_ = k_ + 1; while (nb_ < span && !zs_[nb_]) nb_++; } \
+                best[s_] = nb_;                                                                                      \
+            }                                                                                                        \
+            FB_EMIT(J, 0);                                                                                           \
+        }                                                                                                            \
+    } while (0)
+    i64 i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint32_t xs8[8], vs[8], clr = 0;
+        for (int j = 0; j < 8; j++) {
+            const uint8_t *r = rec + (i + j) * 56;
+            xs8[j] = fx_slot(r, fx_pmin, fx_sh, fx_inv, span, (uint32_t)(r[39] == 'A'));
+            memcpy(&vs[j], r + 32, 4);
+            clr |= (uint32_t)(r[38] == 'R');
+        }
+        __m256i x = _mm256_loadu_si256((const __m256i *)xs8), v = _mm256_loadu_si256((const __m256i *)vs);
+        __m256i k = _mm256_and_si256(x, lo15);
+        __m256i sm = _mm256_srai_epi32(_mm256_slli_epi32(x, 16), 31);
+        __m256i cur = _mm256_blendv_epi8(_mm256_set1_epi32((int)best[0]), _mm256_set1_epi32((int)best[1]), sm);
+        __m256i vz = _mm256_cmpeq_epi32(v, zero);
+        __m256i hit = _mm256_or_si256(_mm256_andnot_si256(vz, _mm256_cmpgt_epi32(cur, k)), _mm256_and_si256(vz, _mm256_cmpeq_epi32(cur, k)));
+        if (__builtin_expect(_mm256_testz_si256(hit, hit) && !clr, 1)) {
+            for (int j = 0; j < 8; j++) { book[xs8[j]] = vs[j]; FB_EMIT(i + j, 0); }
+        } else {
+            for (int j = 0; j < 8; j++) FB_ONE(i + j, rec + (i + j) * 56, xs8[j], vs[j]);
+        }
+    }
+    for (; i < n; i++) {
+        const uint8_t *r = rec + i * 56;
+        uint32_t x = fx_slot(r, fx_pmin, fx_sh, fx_inv, span, (uint32_t)(r[39] == 'A')), v;
+        memcpy(&v, r + 32, 4);
+        FB_ONE(i, r, x, v);
+    }
+    f->best[0] = best[0]; f->best[1] = best[1];
+}
+static inline __attribute__((always_inline)) uint64_t dbn_fxbatch_loop(const int use, Strat *S) {
+    memset(S, 0, sizeof *S);
+    Fx f; fx_new(&f);
+    uint64_t acc = 0, n = 0;
+    for (i64 i = 0; i < dn; i += RING) {
+        const i64 c = dn - i < RING ? dn - i : RING;
+        fxb_run(&f, drec + i * 56, c);
+        for (i64 j = 0; j < c; j++) {
+            if (fxo[j][0] >> 31) continue;
+            const uint32_t b0 = fxo[j][0], b1 = fxo[j][2], q0 = fxo[j][1], q1 = fxo[j][3];
+            const int ok = b0 < fx_span && b1 < fx_span;
+            if (use) {
+                uint64_t ts; memcpy(&ts, drec + (i + j) * 56 + 8, 8);
+                strat(S, ok, ok ? (i64)b1 - (i64)(fx_span - 1 - b0) : 0, 1, ok ? q0 : 0, ok ? q1 : 0, n, ts);
+            }
+            acc += (uint64_t)b1 - b0 + q0 - q1;
+            n++;
+        }
+    }
+    free(f.book);
+    return use ? strat_sum(S) : acc;
+}
+static uint64_t fb_s(void) { return dbn_fxbatch_loop(1, &S3C); }
+static uint64_t fb_n(void) { return dbn_fxbatch_loop(0, &S3C); }
+
+
+/* ---- 3e: the strategy's condition for a whole buffer without branches, then only the rows that matter ---------------------
+ * The condition of strat(): both sides rest; k from the spread; A: bid size * 4 > ask size * (4 + 2k); B: the same the other
+ * way; neither: otherwise. Three byte masks per buffer (0 / 0xFF), packed into 64-bit words with movemask, then the set bits
+ * are walked with ctz. (i) the rows with neither outcome also do their `st[pos] += 1` in a branch-free loop (the same result
+ * as 3a); (ii) those rows are skipped (a lighter strategy that acts on triggers only: its own checksum). */
+static uint8_t mA[RING] __attribute__((aligned(32))), mB[RING] __attribute__((aligned(32))), mK[RING] __attribute__((aligned(32)));
+static uint64_t wA[RING / 64], wB[RING / 64];
+static i64 trig_rows, ok_rows;
+static inline uint32_t pos_of(uint64_t n) { return (uint32_t)((uint32_t)n * 0x9E3779B1u) >> 19; }
+static inline void pack_masks(int64_t got) {
+    const int64_t words = (got + 63) / 64;
+    for (int64_t i = got; i < words * 64; i++) mA[i] = mB[i] = 0; /* the tail of the last word */
+    for (int64_t w = 0; w < words; w++) {
+        const __m256i *a = (const __m256i *)(mA + w * 64), *b = (const __m256i *)(mB + w * 64);
+        wA[w] = (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_load_si256(a)) | ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_load_si256(a + 1)) << 32);
+        wB[w] = (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_load_si256(b)) | ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_load_si256(b + 1)) << 32);
+    }
+}
+static inline void visit_masks(Strat *S, int64_t got, uint64_t n0, const int exact) {
+    pack_masks(got);
+    const int64_t words = (got + 63) / 64;
+    for (int64_t w = 0; w < words; w++) {
+        for (uint64_t m = wA[w]; m; m &= m - 1) { S->cnt++; S->st[pos_of(n0 + (uint64_t)(w * 64 + __builtin_ctzll(m)))] += 3; }
+        for (uint64_t m = wB[w]; m; m &= m - 1) { S->cnt--; S->st[pos_of(n0 + (uint64_t)(w * 64 + __builtin_ctzll(m))) ^ 0x5A5] += 1; }
+    }
+    if (exact) for (int64_t i = 0; i < got; i++) S->st[pos_of(n0 + (uint64_t)i)] += (uint64_t)(mK[i] & ~mA[i] & ~mB[i] & 1); /* neither rows: branch free */
+    for (int64_t i = 0; i < got; i++) { trig_rows += (mA[i] | mB[i]) & 1; ok_rows += mK[i] & 1; }
+}
+/* Aura: indexes and sizes from the batched call's buffers, prices by a table lookup (gather) */
+__attribute__((optimize("O3"))) static void a_mask(const AuraReplayBlock *o, int64_t got, const uint32_t *b, const uint32_t *a, const uint32_t *q0, const uint32_t *q1) {
+    const int64_t *price = o->price;
+    const uint32_t bl = (uint32_t)o->bid_levels, lv = (uint32_t)o->levels;
+    const int64_t t1 = TICK;
+    for (int64_t i = 0; i < got; i++) {
+        const int ok = (b[i] < bl) & (a[i] < lv);
+        const uint32_t ib = ok ? b[i] : 0, ia = ok ? a[i] : 0;
+        const int64_t w = price[ia] - price[ib];
+        const int64_t k = (w > t1) + (w > 2 * t1) + (w > 3 * t1);
+        const int64_t th = 4 + 2 * k;
+        const int64_t bs = (int64_t)q0[i] * 4, as = (int64_t)q1[i] * 4;
+        const int64_t A = bs > (int64_t)q1[i] * th, B = as > (int64_t)q0[i] * th;
+        mK[i] = (uint8_t)-ok; mA[i] = (uint8_t)-(ok & A); mB[i] = (uint8_t)-(ok & !A & B);
+    }
+}
+static inline __attribute__((always_inline)) uint64_t aura_mask_loop(const int exact, Strat *S) {
+    memset(S, 0, sizeof *S);
+    trig_rows = ok_rows = 0;
+    AuraReplayBook *bk = NULL;
+    if (aura_replay_book_open(R, &bk)) exit(3);
+    uint64_t n = 0, tx = 0;
+    for (int64_t b = 0; b < NBLK; b++) {
+        const AuraReplayBlock *o = aura_replay_block(R, b);
+        int64_t lr = 0, g = 0, gend = (grows + o->group0)[0];
+        while (lr < o->rows) {
+            const int64_t got = aura_replay_book_rows(bk, RING, ring_b, ring_a, ring_q0, ring_q1);
+            if (got <= 0) exit(3);
+            a_mask(o, got, ring_b, ring_a, (const uint32_t *)ring_q0, (const uint32_t *)ring_q1);
+            visit_masks(S, got, n, exact);
+            /* the time column once per group the buffer covers (read as stored: one value per message) */
+            for (int64_t r = lr, end = lr + got; r < end;) {
+                while (r >= gend) { g++; gend += (grows + o->group0)[g]; }
+                const int64_t take = (gend < end ? gend : end) - r;
+                if (take & 1) tx ^= gts ? (uint64_t)gts[o->group0 + g] : 0;
+                r += take;
+            }
+            lr += got; n += (uint64_t)got;
+        }
+    }
+    aura_replay_book_close(bk);
+    S->tx = tx;
+    return strat_sum(S);
+}
+static Strat S3E;
+static uint64_t a_mask_exact(void) { return aura_mask_loop(1, &S3E); }
+static uint64_t a_mask_trig(void) { return aura_mask_loop(0, &S3E); }
+/* DBN: the optimised 8-record loop's ring (answers per record), condition over the ring */
+__attribute__((optimize("O3"))) static void d_mask(int64_t got) {
+    const int64_t span = fx_span;
+    for (int64_t i = 0; i < got; i++) {
+        const uint32_t b0 = fxo[i][0] & 0x7FFFFFFFu, b1 = fxo[i][2];
+        const int ok = (b0 < fx_span) & (b1 < fx_span) & !(fxo[i][0] >> 31);
+        const int64_t w = (int64_t)b1 + (int64_t)b0 - (span - 1);
+        const int64_t k = (w > 1) + (w > 2) + (w > 3);
+        const int64_t th = 4 + 2 * k;
+        const int64_t q0 = fxo[i][1], q1 = fxo[i][3];
+        const int64_t A = q0 * 4 > q1 * th, B = q1 * 4 > q0 * th;
+        mK[i] = (uint8_t)-ok; mA[i] = (uint8_t)-(ok & A); mB[i] = (uint8_t)-(ok & !A & B);
+    }
+}
+static inline __attribute__((always_inline)) uint64_t dbn_mask_loop(const int exact, Strat *S) {
+    memset(S, 0, sizeof *S);
+    trig_rows = ok_rows = 0;
+    Fx f; fx_new(&f);
+    uint64_t n = 0;
+    for (i64 i = 0; i < dn; i += RING) {
+        const i64 c = dn - i < RING ? dn - i : RING;
+        fxb_run(&f, drec + i * 56, c);
+        d_mask(c);
+        visit_masks(S, c, n, exact);
+        n += (uint64_t)c;
+        S->tx ^= *(const uint64_t *)(drec + i * 56 + 8);
+    }
+    free(f.book);
+    return strat_sum(S);
+}
+static uint64_t d_mask_exact(void) { return dbn_mask_loop(1, &S3E); }
+static uint64_t d_mask_trig(void) { return dbn_mask_loop(0, &S3E); }
+
+/* ---- 3f: advance to a time -------------------------------------------------------------------------------------------------------
+ * The strategy asks for the book every T of the file's time (T in the time column's own unit for Aura, in ns for DBN). Between
+ * asks the updates are applied by: (0) Aura apply only (book[index] = size, no best tracking) and a scan for the best at the
+ * ask (the scan starts at the block's top level of each side, 8 sizes per load; skipped when nothing changed since the last ask),
+ * (1) Aura's batched call without answer buffers, then aura_replay_book_best at the ask, (2) the inline step that tracks the
+ * best (the reference: its state at an ask is 3a's state at that row), and DBN's plain loop applying every record. */
+static i64 TS_MULT, ASK_T_UNITS, ASK_T_NS, asks_n[4];
+static inline i64 scan_first(const uint32_t *b, i64 lo, i64 hi) {
+    i64 i = lo;
+    for (; i + 8 <= hi; i += 8) {
+        const int z = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(b + i)), _mm256_setzero_si256())));
+        if (z != 0xFF) return i + __builtin_ctz(~z & 0xFF);
+    }
+    for (; i < hi; i++) if (b[i]) return i;
+    return hi;
+}
+static inline __attribute__((always_inline)) uint64_t aura_ask_loop(const int variant, const int use, Strat *S) {
+    memset(S, 0, sizeof *S);
+    AuraReplayBook *bk = NULL;
+    if (variant == 1 && aura_replay_book_open(R, &bk)) exit(3);
+    uint64_t acc = 0, nask = 0;
+    i64 next = gts ? gts[0] + ASK_T_UNITS : 0;
+    for (int64_t b = 0; b < NBLK; b++) {
+        const AuraReplayBlock *o = aura_replay_block(R, b);
+        AuraStep s = aura_step_start(o, bk32);
+        uint32_t *book = bk32;
+        const uint16_t *ix = (const uint16_t *)o->index;
+        const uint32_t *sz = (const uint32_t *)o->size;
+        const int64_t *gr = grows + o->group0;
+        int64_t row = 0, ci = 0, pend = 0;
+        int dirty = 1;
+        int64_t cb = 0, ca = 0, cq0 = 0, cq1 = 0, cw = 0; /* the last answer (variant 0: reused while nothing changed) */
+        for (int64_t g = 0; g < o->groups; g++) {
+            const i64 tsg = gts[o->group0 + g];
+            while (next < tsg) { /* asks before this message */
+                int ok; int64_t w, q0, q1;
+                if (variant == 2) {
+                    ok = s.bid < s.bid_levels && s.ask < s.levels; w = ok ? o->price[s.ask] - o->price[s.bid] : 0; q0 = s.bid_size; q1 = s.ask_size;
+                } else if (variant == 1) {
+                    if (pend) { if (aura_replay_book_rows(bk, pend, NULL, NULL, NULL, NULL) != pend) exit(3); pend = 0; }
+                    AuraBest bb; aura_replay_book_best(bk, &bb);
+                    ok = bb.bid_size > 0 && bb.ask_size > 0 && bb.bid_index < o->bid_levels && bb.ask_index < o->levels; w = ok ? bb.ask_price - bb.bid_price : 0; q0 = bb.bid_size; q1 = bb.ask_size;
+                } else {
+                    if (dirty) {
+                        const i64 ib = scan_first(book, 0, o->bid_levels), ia = scan_first(book, o->bid_levels, o->levels);
+                        cb = ib; ca = ia; cq0 = ib < o->bid_levels ? book[ib] : 0; cq1 = ia < o->levels ? book[ia] : 0;
+                        cw = (ib < o->bid_levels && ia < o->levels) ? o->price[ia] - o->price[ib] : 0; dirty = 0;
+                    }
+                    ok = cb < o->bid_levels && ca < o->levels; w = cw; q0 = cq0; q1 = cq1;
                 }
+                if (use) strat(S, ok, w, TICK, q0, q1, nask, (uint64_t)next);
+                acc += (uint64_t)(w + q0 - q1);
+                nask++;
+                next += ASK_T_UNITS;
+            }
+            const int64_t gend = row + gr[g];
+            if (variant == 2) {
+                for (; row < gend; row++) aura_step(&s, ix[row], sz[row]);
+                const int64_t c0 = ci;
+                while (ci < o->clears && o->clear_group[ci] == (uint32_t)g) ci++;
                 if (ci > c0) s = aura_step_clear(s, o->clear_index + c0, ci - c0);
-                st[k] = s;
-            }
-            row = gend;
-        }
-    }
-    for (int k = 0; k < K; k++) free(books[k]);
-    return acc;
-}
-static uint64_t dbn_many_plain(int K) {
-    Book bs[MAXK];
-    for (int k = 0; k < K; k++) if (book_init(&bs[k], &dcfg)) exit(2);
-    uint64_t acc = 0;
-    i64 i = 0;
-    while (i < dn) { /* one message: records up to F_LAST */
-        i64 e = i;
-        while (e < dn && !(drec[e * 56 + 36] & 0x80)) e++;
-        e = e < dn ? e + 1 : dn;
-        for (int k = 0; k < K; k++) {
-            Book *b = &bs[k];
-            for (i64 j = i; j < e; j++) {
-                const uint8_t *r = drec + j * 56;
-                if (r[38] == 'R') { book_clear(b); continue; }
-                i64 p; uint32_t sz;
-                memcpy(&p, r + 24, 8); memcpy(&sz, r + 32, 4);
-                apply(b, r[39] == 'A', idx_i(&dcfg, p), (i64)sz);
-                const i64 b0 = b->best[0], b1 = b->best[1];
-                acc += (uint64_t)(b1 - b0) + (uint64_t)(b0 >= 0 ? b->q[0][b0] : 0) - (uint64_t)(b1 < dcfg.span ? b->q[1][b1] : 0);
+            } else if (variant == 1) {
+                pend += gend - row; row = gend;
+            } else {
+                for (; row < gend; row++) book[ix[row]] = sz[row]; /* apply only */
+                const int64_t c0 = ci;
+                while (ci < o->clears && o->clear_group[ci] == (uint32_t)g) ci++;
+                for (int64_t e = c0; e < ci; e++) book[o->clear_index[e]] = 0;
+                dirty = 1;
             }
         }
-        i = e;
+        if (variant == 1 && pend) { if (aura_replay_book_rows(bk, pend, NULL, NULL, NULL, NULL) != pend) exit(3); }
     }
-    for (int k = 0; k < K; k++) book_free(&bs[k]);
-    return acc;
+    if (variant == 1) aura_replay_book_close(bk);
+    asks_n[variant] = (i64)nask;
+    return use ? strat_sum(S) : acc;
 }
-static uint64_t dbn_many_fast(int K) {
-    Fx fs[MAXK];
-    for (int k = 0; k < K; k++) fx_new(&fs[k]);
-    uint64_t acc = 0;
-    i64 i = 0;
-    while (i < dn) {
-        i64 e = i;
-        while (e < dn && !(drec[e * 56 + 36] & 0x80)) e++;
-        e = e < dn ? e + 1 : dn;
-        for (int k = 0; k < K; k++) {
-            Fx *f = &fs[k];
-            for (i64 j = i; j < e; j++) {
-                const uint8_t *r = drec + j * 56;
-                fx_rec(f, r);
-                acc += (uint64_t)f->best[1] - f->best[0] + f->book[f->best[0]] - f->book[FSPAN + f->best[1]];
-            }
+static Strat S3F;
+static void a_asks_ref(void);
+#define ASK_FN(NAME, V, USE) static uint64_t NAME(void) { return aura_ask_loop(V, USE, &S3F); }
+ASK_FN(ask0_s, 0, 1) ASK_FN(ask0_n, 0, 0) ASK_FN(ask1_s, 1, 1) ASK_FN(ask1_n, 1, 0) ASK_FN(ask2_s, 2, 1) ASK_FN(ask2_n, 2, 0)
+static inline __attribute__((always_inline)) uint64_t dbn_ask_loop(const int use, Strat *S) {
+    memset(S, 0, sizeof *S);
+    Book b;
+    if (book_init(&b, &dcfg)) exit(2);
+    uint64_t acc = 0, nask = 0;
+    uint64_t t0; memcpy(&t0, drec + 8, 8);
+    i64 next = (i64)t0 + ASK_T_NS;
+    for (i64 i = 0; i < dn; i++) {
+        const uint8_t *r = drec + i * 56;
+        uint64_t ts; memcpy(&ts, r + 8, 8);
+        while (next < (i64)ts) {
+            const i64 b0 = b.best[0], b1 = b.best[1];
+            const int ok = b0 >= 0 && b1 < dcfg.span;
+            const i64 q0 = ok ? b.q[0][b0] : 0, q1 = ok ? b.q[1][b1] : 0, w = ok ? b1 - b0 : 0;
+            if (use) strat(S, ok, w, 1, q0, q1, nask, (uint64_t)next);
+            acc += (uint64_t)(w + q0 - q1);
+            nask++;
+            next += ASK_T_NS;
         }
-        i = e;
+        if (r[38] == 'R') { book_clear(&b); continue; }
+        i64 p; uint32_t sz;
+        memcpy(&p, r + 24, 8); memcpy(&sz, r + 32, 4);
+        apply(&b, r[39] == 'A', idx_i(&dcfg, p), (i64)sz);
     }
-    for (int k = 0; k < K; k++) free(fs[k].book);
-    return acc;
+    book_free(&b);
+    asks_n[3] = (i64)nask;
+    return use ? strat_sum(S) : acc;
 }
+static void a_asks_ref(void) { (void)aura_ask_loop(2, 0, &S3F); }
+static uint64_t dask_s(void) { return dbn_ask_loop(1, &S3F); }
+static uint64_t dask_n(void) { return dbn_ask_loop(0, &S3F); }
 
 /* ---- the DBN file --------------------------------------------------------------------------------------------------------- */
 static uint8_t *slurp(const char *path, size_t *len) {
@@ -460,15 +1021,17 @@ static void dbn_open(const char *path) {
 }
 
 /* ---- the harness ---------------------------------------------------------------------------------------------------------------- */
-static int ROUNDS = 5;
+static int ROUNDS = 5, only_s6;
 static int first = 1;
 static void emit_line(const char *scen, const char *fmt, const char *label, uint64_t (*fn)(void), int64_t per, int K, uint64_t *check,
                  const char *mem_note) {
+    if (only_s6 && strncmp(scen, "s6", 2) && strncmp(scen, "s3", 2)) return; /* --only-new: scenarios 3 (all variants) and 6 */
     uint64_t T[16][4];
     volatile uint64_t sink = 0;
     int rounds = ROUNDS;
     for (int rd = -1; rd < rounds; rd++) {
         uint64_t c[4];
+        if (g_prep) g_prep(); /* untimed: the books start from their saved state */
         pc_start();
         uint64_t v = fn();
         pc_stop(c);
@@ -499,15 +1062,6 @@ static uint64_t w_dbn_plain_n(void) { return dbn_replay_n(0); }
 static uint64_t w_dbn_fast_n(void) { return dbn_replay_n(1); }
 static uint64_t w_zst_plain_n(void) { return dbn_zst_decode_once_replay_n(0); }
 static uint64_t w_zst_fast_n(void) { return dbn_zst_decode_once_replay_n(1); }
-static uint64_t w_aura_k1(void) { return aura_many(1); }
-static uint64_t w_aura_k8(void) { return aura_many(8); }
-static uint64_t w_aura_k64(void) { return aura_many(64); }
-static uint64_t w_plain_k1(void) { return dbn_many_plain(1); }
-static uint64_t w_plain_k8(void) { return dbn_many_plain(8); }
-static uint64_t w_plain_k64(void) { return dbn_many_plain(64); }
-static uint64_t w_fast_k1(void) { return dbn_many_fast(1); }
-static uint64_t w_fast_k8(void) { return dbn_many_fast(8); }
-static uint64_t w_fast_k64(void) { return dbn_many_fast(64); }
 
 int main(int argc, char **argv) {
     const char *path = NULL, *dbn = NULL, *dbnz = NULL;
@@ -515,6 +1069,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--dbn") && i + 1 < argc) dbn = argv[++i];
         else if (!strcmp(argv[i], "--dbn-zst") && i + 1 < argc) dbnz = argv[++i];
         else if (!strcmp(argv[i], "--rounds") && i + 1 < argc) ROUNDS = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--only-new")) only_s6 = 1;
         else path = argv[i];
     }
     if (!path || !dbn || ROUNDS < 1 || ROUNDS > 16) { fprintf(stderr, "usage: replay_scenarios file.aura --dbn records.dbn [--dbn-zst records.dbn.zst] [--rounds N]\n"); return 2; }
@@ -544,9 +1099,11 @@ int main(int argc, char **argv) {
         if (col) { gts = (const int64_t *)col; break; }
     }
     bk32 = xal(4 * (size_t)(MAXL + 1));
+    TS_MULT = 0;
     bk64 = xal(8 * (size_t)(MAXL + 1));
     ring_b = xal(4 * RING); ring_a = xal(4 * RING); ring_q0 = xal(8 * RING); ring_q1 = xal(8 * RING);
     dbn_open(dbn);
+    if (gts && gts[0] > 0) { uint64_t t0; memcpy(&t0, drec + 8, 8); if (t0 % (uint64_t)gts[0] == 0) TS_MULT = (i64)(t0 / (uint64_t)gts[0]); }
     if (dbnz) { zbuf = slurp(dbnz, &zlen); dec_out = xal(dec_cap); }
     if (pc_open()) { perror("perf_event_open"); return 2; }
     const int fast_ok = fx_init() == 0;
@@ -571,6 +1128,8 @@ int main(int argc, char **argv) {
            have_cm, ROUNDS, gts != NULL, all16_32, stream_aura, book_aura, (long long)(dn * 56), (long long)(16 * dcfg.span), 8 * FSPAN, sizeof(Strat));
     const int64_t A = NROWS, D = dupd;
     uint64_t ck[8] = {0};
+    int s3e_exact_equals_3a = 0, s3e_dbn_equals_3a = 0, s3f_equal[3] = {0, 0, 0}; double s3e_trig_share = 0, s3e_ok_share = 0; long long s3f_asks[3] = {0, 0, 0};
+    int s6_ok = 1, s3_check_3a = 0, s3_check_3b = 0, s3_check_3c = 0, s3_check_3d = 0;
     snprintf(nb, sizeof nb, "book %.0f B (L1 32 KB, L2 512 KB); arrays %.0f B streamed; answers: 64 KB ring", book_aura, stream_aura);
     emit_line("s1_best", "aura", "aura_replay_book_rows, 4096 rows per call, answers read while hot", w_aura_ring, A, 1, NULL, nb);
     snprintf(nb, sizeof nb, "DBN records %lld B streamed; plain book 2 x span x 8 B = %lld B; answers: 4096-message ring", (long long)(dn * 56), (long long)(16 * dcfg.span));
@@ -588,6 +1147,79 @@ int main(int argc, char **argv) {
     emit_line("s3_strategy", "aura", "inline aura_step + strategy after every update row (time column, spread, sizes, 64 KB state)", run_aura_strategy, A, 1, &ck[0], nb);
     emit_line("s3_strategy", "dbn_plain", "plain loop's book + the same strategy after every record", run_dbn_plain_strategy, D, 1, &ck[1], nb);
     if (fast_ok) emit_line("s3_strategy", "dbn_optimised", "optimised loop's slots, scalar form, + the same strategy", run_dbn_fast_strategy, D, 1, &ck[2], nb);
+    if (all16_32) {
+        chg_mask = xal(RING + 64); fxo = xal(16 * (size_t)RING + 64);
+        snprintf(nb, sizeof nb, "same loops as 3a; '(no strategy)' lines run the same loop with the strategy call left out");
+        const int64_t DR = D;
+        uint64_t k3[12] = {0};
+        emit_line("s3a_each_row", "aura_nostrategy", "3a without the strategy: inline step, answers consumed", a_m1_n, A, 1, NULL, nb);
+        emit_line("s3a_each_row", "dbn_plain_nostrategy", "3a without the strategy: plain loop", p_m1_n, DR, 1, NULL, nb);
+        if (fast_ok) emit_line("s3a_each_row", "dbn_optimised_nostrategy", "3a without the strategy: optimised slots (scalar)", f_m1_n, DR, 1, NULL, nb);
+        emit_line("s3a_each_row", "aura", "3a: strategy after every update row, inline step", a_m1_s, A, 1, &k3[0], nb);
+        emit_line("s3a_each_row", "dbn_plain", "3a: strategy after every record, plain loop", p_m1_s, DR, 1, &k3[1], nb);
+        if (fast_ok) emit_line("s3a_each_row", "dbn_optimised", "3a: strategy after every record, optimised slots (scalar)", f_m1_s, DR, 1, &k3[2], nb);
+        emit_line("s3b_batch_then_strategy", "aura_nostrategy", "3b without the strategy: aura_replay_book_rows over 4096 rows, answers consumed", ab_n, A, 1, NULL, nb);
+        emit_line("s3b_batch_then_strategy", "aura", "3b: aura_replay_book_rows over 4096 rows, then the strategy over the answers", ab_s, A, 1, &k3[3], nb);
+        if (fast_ok) {
+            emit_line("s3b_batch_then_strategy", "dbn_optimised_nostrategy", "3b without the strategy: optimised 8-record loop into a 4096 ring, answers consumed", fb_n, DR, 1, NULL, nb);
+            emit_line("s3b_batch_then_strategy", "dbn_optimised", "3b: optimised 8-record loop into a 4096 ring, then the strategy over the ring", fb_s, DR, 1, &k3[4], nb);
+        }
+        emit_line("s3c_per_message", "aura_nostrategy", "3c without the strategy: apply every row, answers consumed once per message", a_m2_n, A, 1, NULL, nb);
+        emit_line("s3c_per_message", "dbn_plain_nostrategy", "3c without the strategy: plain loop", p_m2_n, DR, 1, NULL, nb);
+        if (fast_ok) emit_line("s3c_per_message", "dbn_optimised_nostrategy", "3c without the strategy: optimised slots (scalar)", f_m2_n, DR, 1, NULL, nb);
+        emit_line("s3c_per_message", "aura", "3c: strategy once per message (group), inline step", a_m2_s, A, 1, &k3[5], nb);
+        emit_line("s3c_per_message", "dbn_plain", "3c: strategy once per message (F_LAST record), plain loop", p_m2_s, DR, 1, &k3[6], nb);
+        if (fast_ok) emit_line("s3c_per_message", "dbn_optimised", "3c: strategy once per message, optimised slots (scalar)", f_m2_s, DR, 1, &k3[7], nb);
+        emit_line("s3d_top_changed", "aura_nostrategy", "3d without the strategy: inline step, compare the four outputs", a_m3_n, A, 1, NULL, nb);
+        emit_line("s3d_top_changed", "aura_batch_nostrategy", "3d without the strategy: batched call, neighbour compare over the buffers", abt_n, A, 1, NULL, nb);
+        emit_line("s3d_top_changed", "dbn_plain_nostrategy", "3d without the strategy: plain loop, compare", p_m3_n, DR, 1, NULL, nb);
+        if (fast_ok) emit_line("s3d_top_changed", "dbn_optimised_nostrategy", "3d without the strategy: optimised slots (scalar), compare", f_m3_n, DR, 1, NULL, nb);
+        emit_line("s3d_top_changed", "aura", "3d: strategy only when the top changed, compare in the inline step loop", a_m3_s, A, 1, &k3[8], nb);
+        emit_line("s3d_top_changed", "aura_batch", "3d: strategy only when the top changed, neighbour compare over the batched call's buffers", abt_s, A, 1, &k3[9], nb);
+        emit_line("s3d_top_changed", "dbn_plain", "3d: strategy only when the top changed, plain loop", p_m3_s, DR, 1, &k3[10], nb);
+        if (fast_ok) emit_line("s3d_top_changed", "dbn_optimised", "3d: strategy only when the top changed, optimised slots (scalar)", f_m3_s, DR, 1, &k3[11], nb);
+        { /* 3e: trigger mask */
+            uint64_t k3e[4] = {0};
+            snprintf(nb, sizeof nb, "buffers of 4096 rows; masks packed with movemask; rows that do not matter are not visited");
+            emit_line("s3e_trigger_mask", "aura_exact", "3e(i): batch 4096 rows, condition by branch-free loops, bitmask walk for A and B, branch-free st[pos] += 1 for the neither rows (same result as 3a)", a_mask_exact, A, 1, &k3e[0], nb);
+            const i64 tr_a = trig_rows, ok_a = ok_rows;
+            emit_line("s3e_trigger_mask", "aura_triggers_only", "3e(ii): the same, acting only on the trigger rows (a lighter strategy; its own checksum)", a_mask_trig, A, 1, &k3e[1], nb);
+            if (fast_ok) {
+                emit_line("s3e_trigger_mask", "dbn_optimised_exact", "3e(i) over the optimised 8-record loop's ring", d_mask_exact, DR, 1, &k3e[2], nb);
+                emit_line("s3e_trigger_mask", "dbn_optimised_triggers_only", "3e(ii) over the ring", d_mask_trig, DR, 1, &k3e[3], nb);
+            }
+            s3e_exact_equals_3a = k3e[0] == k3[0];
+            s3e_dbn_equals_3a = fast_ok && k3e[2] == k3[2];
+            s3e_trig_share = ok_a ? (double)tr_a / (double)A : 0; s3e_ok_share = (double)ok_a / (double)A;
+        }
+        if (gts && TS_MULT > 0) { /* 3f: advance to a time */
+            static const char *tn[3] = {"1 ms", "100 ms", "1 s"};
+            static const i64 tns[3] = {1000000LL, 100000000LL, 1000000000LL};
+            for (int t = 0; t < 3; t++) {
+                ASK_T_NS = tns[t]; ASK_T_UNITS = tns[t] / TS_MULT;
+                a_asks_ref(); /* counts */
+                uint64_t kf[4] = {0};
+                snprintf(nb, sizeof nb, "asks every %s of the time column: %lld asks, %.2f update rows between two asks on average", tn[t], (long long)asks_n[2], asks_n[2] ? (double)A / (double)asks_n[2] : 0.0);
+                char pre[64]; snprintf(pre, sizeof pre, "s3f_ask_%s", t == 0 ? "1ms" : t == 1 ? "100ms" : "1s");
+                emit_line(pre, "aura_apply_scan_nostrategy", "3f(0) without the strategy: apply only (book[index] = size), scan for the best at each ask", ask0_n, A, 1, NULL, nb);
+                emit_line(pre, "aura_apply_scan", "3f(0): apply only, scan for the best at each ask, strategy at each ask", ask0_s, A, 1, &kf[0], nb);
+                emit_line(pre, "aura_batch_best_nostrategy", "3f(1) without the strategy: aura_replay_book_rows without answer buffers, best read at each ask", ask1_n, A, 1, NULL, nb);
+                emit_line(pre, "aura_batch_best", "3f(1): batched call without buffers, aura_replay_book_best at each ask, strategy", ask1_s, A, 1, &kf[1], nb);
+                emit_line(pre, "aura_step_nostrategy", "3f(2) without the strategy: inline step tracking the best, read at each ask", ask2_n, A, 1, NULL, nb);
+                emit_line(pre, "aura_step", "3f(2): inline step tracking the best (the reference), strategy at each ask", ask2_s, A, 1, &kf[2], nb);
+                emit_line(pre, "dbn_plain_nostrategy", "3f without the strategy: plain loop applying every record, best read at each ask", dask_n, DR, 1, NULL, nb);
+                emit_line(pre, "dbn_plain", "3f: plain loop applying every record, strategy at each ask", dask_s, DR, 1, &kf[3], nb);
+                s3f_equal[t] = kf[0] == kf[2] && kf[1] == kf[2] && kf[3] == kf[2];
+                s3f_asks[t] = asks_n[2];
+            }
+        }
+        /* the counts of the mode 3 runs (the last run of each loop) */
+        a_m3_n(); p_m3_n(); if (fast_ok) f_m3_n();
+        s3_check_3b = k3[0] == k3[3] && (!fast_ok || k3[1] == k3[4]);
+        s3_check_3c = k3[5] == k3[6] && (!fast_ok || k3[6] == k3[7]);
+        s3_check_3d = k3[8] == k3[9] && k3[9] == k3[10] && (!fast_ok || k3[10] == k3[11]);
+        s3_check_3a = k3[0] == k3[1] && (!fast_ok || k3[1] == k3[2]);
+    }
     snprintf(nb, sizeof nb, "file %s read into RAM first; arrays are made and dropped per call", "bytes");
     emit_line("s4_one_pass", "aura_whole", "whole-file decode, then replay (batched), one pass from the file", aura_whole_then_replay, A, 1, NULL, nb);
     emit_line("s4_one_pass", "aura_blocks", "block by block: decode a block, replay it, the next block", aura_block_by_block, A, 1, NULL, nb);
@@ -604,22 +1236,67 @@ int main(int argc, char **argv) {
         if (fast_ok) emit_line("s5_decode_once", "dbn_zst_optimised", "zstd decompress, then 10 optimised replays", w_zst_fast_n, D * NREP, 1, NULL, nb);
     }
     if (all16_32) {
-        const int Ks[3] = {1, 8, 64};
-        uint64_t (*af[3])(void) = {w_aura_k1, w_aura_k8, w_aura_k64};
-        uint64_t (*pf[3])(void) = {w_plain_k1, w_plain_k8, w_plain_k64};
-        uint64_t (*ff[3])(void) = {w_fast_k1, w_fast_k8, w_fast_k64};
-        for (int j = 0; j < 3; j++) {
-            snprintf(nb, sizeof nb, "K=%d copies of the same day (same data, not real symbols), round robin by group/message; Aura books %.0f B each = %.2f MB total; DBN plain books %lld B each = %.2f MB; optimised %d B each = %.2f MB",
-                     Ks[j], book_aura, book_aura * Ks[j] / 1e6, (long long)(16 * dcfg.span), 16.0 * (double)dcfg.span * Ks[j] / 1e6, 8 * FSPAN, 8.0 * FSPAN * Ks[j] / 1e6);
-            const int sv = ROUNDS;
-            if (Ks[j] > 1) ROUNDS = ROUNDS < 3 ? ROUNDS : 3;
-            emit_line("s6_many_books", "aura", "inline aura_step per symbol, one group at a time", af[j], A * Ks[j], Ks[j], NULL, nb);
-            emit_line("s6_many_books", "dbn_plain", "plain loop, one book per symbol, one message at a time", pf[j], D * Ks[j], Ks[j], NULL, nb);
-            if (fast_ok) emit_line("s6_many_books", "dbn_optimised", "optimised slots (scalar form), one book per symbol", ff[j], D * Ks[j], Ks[j], NULL, nb);
-            ROUNDS = sv;
+        /* message boundaries of the DBN stream, the symbols' state arrays (allocated once for the largest K) */
+        msg_start = xal(8 * (size_t)(dmsgs + 2));
+        { i64 m = 0; msg_start[0] = 0; for (i64 i = 0; i < dn; i++) if (drec[i * 56 + 36] & 0x80) msg_start[++m] = i + 1; if (m < dmsgs) msg_start[dmsgs] = dn; }
+        MU_AURA = NGROUPS; MU_DBN = dmsgs;
+        const int64_t WA = (MU_AURA + 3) / 4, WD = (MU_DBN + 3) / 4;
+        const int KMAX = 256;
+        asym = xal(sizeof(ASym) * KMAX); ainit = xal(sizeof(ASym) * KMAX); abook_w = xal(8 * KMAX); abook_i = xal(8 * KMAX);
+        psym = xal(sizeof(PSym) * KMAX); fsym = xal(sizeof(FSym) * KMAX);
+        for (int k = 0; k < KMAX; k++) {
+            abook_w[k] = xal(4 * (size_t)(MAXL + 1)); abook_i[k] = xal(4 * (size_t)(MAXL + 1));
+            if (book_init(&psym[k].b, &dcfg)) exit(2);
+            pq_i[k][0] = xal(8 * (size_t)dcfg.span); pq_i[k][1] = xal(8 * (size_t)dcfg.span);
+            if (fast_ok) { fx_new(&fsym[k].f); fq_i[k] = xal(2 * FSPAN * 4); }
         }
+        const int Ks[4] = {1, 8, 64, 256};
+        const int sv = ROUNDS;
+        for (int variant = 0; variant < 2; variant++) { /* 0: identical copies (flattering), 1: offsets + pseudo-random order */
+            const char *scen = variant ? "s6_many_books_offsets" : "s6_many_books_identical";
+            for (int j = 0; j < 4; j++) {
+                const int K = Ks[j];
+                int64_t sa[MAXK], sd[MAXK];
+                for (int k = 0; k < K; k++) { sa[k] = variant ? (int64_t)((__int128)k * MU_AURA / K) : 0; sd[k] = variant ? (int64_t)((__int128)k * MU_DBN / K) : 0; }
+                MK = K; aK = pK = fK = K;
+                snprintf(nb, sizeof nb, "K=%d, window %lld units each; books: Aura %.0f B each = %.2f MB, DBN plain %lld B each = %.2f MB, DBN optimised %d B each = %.2f MB (L2 0.5 MB, L3 32 MB)",
+                         K, (long long)WA, book_aura, book_aura * K / 1e6, (long long)(16 * dcfg.span), 16.0 * (double)dcfg.span * K / 1e6, 8 * FSPAN, 8.0 * FSPAN * K / 1e6);
+                const int sch = variant ? 1 : 0;
+                uint64_t cka = 0, ckp = 0, ckf = 0, seqa, seqp, seqf = 0;
+                /* aura */
+                a_setup(K, sa);
+                uint8_t *sc = make_sched(K, WA, sch), *sq = make_sched(K, WA, 2);
+                MSTEPS = (int64_t)K * WA; g_prep = a_prep;
+                MSCHED = sq; a_prep(); seqa = aura_many2();
+                MSCHED = sc;
+                emit_line(scen, "aura", variant ? "inline aura_step per symbol, one group at a time, offsets + pseudo-random order" : "inline aura_step per symbol, one group at a time, round robin of identical copies", aura_many2, (int64_t)K * ((WA * A) / MU_AURA), K, &cka, nb);
+                free(sc); free(sq);
+                /* dbn plain */
+                p_setup(K, sd);
+                sc = make_sched(K, WD, sch); sq = make_sched(K, WD, 2);
+                MSTEPS = (int64_t)K * WD; g_prep = p_prep; pK = K;
+                MSCHED = sq; p_prep(); seqp = plain_many2();
+                MSCHED = sc;
+                emit_line(scen, "dbn_plain", variant ? "plain loop, one book per symbol, one message at a time, offsets + pseudo-random order" : "plain loop, one book per symbol, round robin of identical copies", plain_many2, (int64_t)K * ((WD * D) / MU_DBN), K, &ckp, nb);
+                free(sc); free(sq);
+                if (fast_ok) {
+                    f_setup(K, sd);
+                    sc = make_sched(K, WD, sch); sq = make_sched(K, WD, 2);
+                    MSTEPS = (int64_t)K * WD; g_prep = f_prep; fK = K;
+                    MSCHED = sq; f_prep(); seqf = fast_many2();
+                    MSCHED = sc;
+                    emit_line(scen, "dbn_optimised", variant ? "optimised slots (scalar form), one book per symbol, offsets + pseudo-random order" : "optimised slots (scalar form), round robin of identical copies", fast_many2, (int64_t)K * ((WD * D) / MU_DBN), K, &ckf, nb);
+                    free(sc); free(sq);
+                }
+                g_prep = NULL;
+                fprintf(stderr, "          check %s K=%d: interleaved against one symbol after the other: aura %s, dbn_plain %s%s\n", scen, K, cka == seqa ? "equal" : "DIFFERENT",
+                        ckp == seqp ? "equal" : "DIFFERENT", fast_ok ? (ckf == seqf ? ", dbn_optimised equal" : ", dbn_optimised DIFFERENT") : "");
+                s6_ok &= cka == seqa && ckp == seqp && (!fast_ok || ckf == seqf);
+            }
+        }
+        ROUNDS = sv;
     }
-    printf("\n], \"strategy_checksums\": {\"aura\": %llu, \"dbn_plain\": %llu, \"dbn_optimised\": %llu, \"equal\": %d}}\n", (unsigned long long)ck[0],
-           (unsigned long long)ck[1], (unsigned long long)ck[2], ck[0] == ck[1] && (!fast_ok || ck[1] == ck[2]));
+    printf("\n], \"strategy_checksums\": {\"aura\": %llu, \"dbn_plain\": %llu, \"dbn_optimised\": %llu, \"equal\": %d}, \"many_books_check_equal\": %d, \"s3_checks_equal\": {\"3a_across_formats\": %d, \"3b_equals_3a\": %d, \"3c_across_formats\": %d, \"3d_across_formats_and_paths\": %d}, \"s3e\": {\"exact_equals_3a\": %d, \"dbn_equals_3a\": %d, \"trigger_share_of_rows\": %.4f, \"both_sides_rest_share\": %.4f}, \"s3f\": {\"ts_unit_ns\": %lld, \"equal_1ms_100ms_1s\": [%d, %d, %d], \"asks\": [%lld, %lld, %lld]}, \"top_changed_rows\": {\"aura\": %lld, \"dbn_plain\": %lld, \"dbn_optimised\": %lld}, \"messages_seen\": {\"aura\": %lld, \"dbn_plain\": %lld}, \"many_books_units\": {\"aura_groups\": %lld, \"dbn_messages\": %lld}}\n", (unsigned long long)ck[0],
+           (unsigned long long)ck[1], (unsigned long long)ck[2], ck[0] == ck[1] && (!fast_ok || ck[1] == ck[2]), s6_ok, s3_check_3a, s3_check_3b, s3_check_3c, s3_check_3d, s3e_exact_equals_3a, s3e_dbn_equals_3a, s3e_trig_share, s3e_ok_share, (long long)TS_MULT, s3f_equal[0], s3f_equal[1], s3f_equal[2], s3f_asks[0], s3f_asks[1], s3f_asks[2], (long long)chg_rows[0], (long long)chg_rows[1], (long long)chg_rows[2], (long long)msgs_seen[0], (long long)msgs_seen[1], (long long)NGROUPS, (long long)dmsgs);
     return 0;
 }
