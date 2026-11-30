@@ -35,7 +35,7 @@ fn uv(b: &[u8], p: &mut usize) -> u64 {
 
 /// Offsets of the header fields the tests mutate: (ts_column u16, per-column offset of the 14 bytes that
 /// follow the logical type and the text form: kind, axis, scale, flags, predictor, ref_a u16, ref_b u16, context, context
-/// column u16, condition column u16).
+/// column u16, condition column u16; the role byte follows them).
 fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
     let ncolumns = u16::from_le_bytes(file[6..8].try_into().unwrap()) as usize;
     let mut p = 16;
@@ -90,8 +90,13 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
             p += 1;
         }
         columns.push((name, p));
-        p += 14;
+        p += 15; // the 14 bytes and the role (docs/SPEC.md 3.3)
     }
+    assert_eq!(
+        uv(file, &mut p),
+        0,
+        "the test files hold no derived columns (docs/SPEC.md 7.9)"
+    );
     assert_eq!(p, 16 + hlen(file));
     (ts, columns)
 }

@@ -1,12 +1,12 @@
-# Aura File Format Specification (format version 8)
+# Aura File Format Specification (format version 9)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 8` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 9` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
-Sections 1 to 8 and 10 define the core format. Section 9 describes metadata conventions that the Python
-binding writes on top of it; the core neither reads nor checks them.
+Sections 1 to 8 and 10 define the core format. Section 9 is empty: no binding stores metadata of its own (an
+order book's roles are part of the column descriptions, 7.9).
 
 ---
 
@@ -266,7 +266,7 @@ contain `.aura-tmp-` are such leftovers and are not Aura files.
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `7` (`AURA_VERSION`) |
+| 4 | version | `u8` | `9` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the header that follows |
@@ -286,6 +286,9 @@ The header fields, in order:
 | `meta_count` | `uv` | `0 ..= 32` |
 | metadata | | `meta_count` times: key (`uv` length `0 ..= 4096`, then the bytes), value (`uv` length `0 ..= 2^26`, then the bytes) |
 | columns | | `num_columns` column descriptors (3.3) |
+| `num_derived` | `uv` | `0 ..= AURA_MAX_COLUMNS`: the derived columns of a book (7.9) |
+| derived columns | | `num_derived` derived column descriptors (7.9) |
+| `book_flags` | `u8` | only when `num_derived > 0`: bit `0x01` the caller stated the book has no snapshot flag, `0x02` no time column; other bits `0` (information for `info`, 7.9) |
 
 The header must be consumed exactly. Metadata keys and values are arbitrary bytes to the core. The
 reference reader keeps a key as a NUL-terminated string, so a key should not contain a NUL byte. Keys are
@@ -311,6 +314,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
 | `ctx_column` | `u16` | Context source column, or `0xFFFF` |
 | `cond_column` | `u16` | Condition column for `OMIT_WHEN_ZERO`, or `0xFFFF` |
+| `role` | `u8` | The column's book role (7.9): `0` none; `2` price, `3` quantity, `4` snapshot flag, `5` message column, `6` level field, `7` clear flag, `9` time; bit `0x80` (`AURA_ROLE_HIDDEN`): the column is the book's own, not a column of the caller's table; bit `0x40` (`AURA_ROLE_FOUND`): the writer found the role, nobody stated it (information only: no reader decision depends on it) |
 
 `u16` fields are little-endian.
 
@@ -358,7 +362,8 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     `pred_op` other than `LADDER` and `STATE`, and it is not the time column. These all read the column's
     ticks, which do not carry the exceptions (4.6).
 
-18. Logical types (`validate_logical`): the positions are a permutation of `0 .. num_columns - 1`; `type <= 23`;
+18. Logical types (`validate_logical`): the positions of the stored and the derived columns (7.9) together are a
+    permutation of `0 .. num_columns + num_derived - 1`; `type <= 23`;
     `hold <= 3`, index type and `ordered` set only with `hold 3` (index type an integer type, `ordered <= 1`),
     `hold` 1 or 2 only on `STRING` and `BINARY`; a unit only on `TIMESTAMP` (`0..3`), `TIME32` (`0..1`), `TIME64`
     (`2..3`) and `DURATION` (`0..3`); a zone only on `TIMESTAMP`; decimal width 4, 8, 16 or 32, precision
@@ -372,6 +377,12 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     kind `INT64` (integer, template) or `BYTES16` (UUID) in place of the kind rule 18 gives; a template's
     width `1 ..= 64` (equal to the fixed width of a `FIXED_BINARY` column), `1 ..= 18` digit positions strictly
     increasing below the width, `0x30` in the template at each; a UUID spelling `<= 3`.
+20. Roles (7.9): a column with a role (`role != 0`) is in a book with `key_mode == AURA_KEY_GROUP_PRICE` and
+    `num_groups == 2`; role (without `0x80` and `0x40`) `2` only on the `LADDER` column, `3` only on a `STATE`
+    column, `4` and `5` only on the parent axis, `6` only on the child axis, `7` only on the `SNAP_CLEAR` column,
+    `9` only on the time column; no other role value (`0x40` alone is none); `0x80` only with roles `2`, `3` and
+    `7`. `book_flags` has no bit but `0x01` and `0x02`, and is `0` without derived columns.
+21. Derived columns (7.9): as given there.
 
 `aura_schema_add_column` (the explicit-schema writer) gives a column the plain type of its kind: `INT64`
 (`DECIMAL` of width 8, precision 18 at a scale above 0), `FLOAT64`, `BOOL`, `FIXED_BINARY(16)`, `STRING`.
@@ -1211,8 +1222,7 @@ bytes (7.4, 7.5), and the book is needed only to rebuild the `STATE` values (7.6
 ### 7.2 Rules of the book-event stream
 
 The core codes what it is given, message by message and row by row, and keeps every update (nothing is dropped
-or merged). The following rules say what a writer hands it; the Python binding's `write_book` and wide-table
-folding follow them (section 9.2), and a Rust or C writer must follow them too to write the same file.
+or merged). The book input (7.9) turns a caller's table into this stream by these rules, for every binding.
 
 - **Messages.** A message is one parent row. A flat table of updates (one row per level) is cut into messages
   wherever the time, the snapshot flag (a null flag is different from false) or any message column changes,
@@ -1220,8 +1230,8 @@ folding follow them (section 9.2), and a Rust or C writer must follow them too t
   the order given.
 - **Which snapshot message clears the book.** A message whose `SNAP_CLEAR` value is non-zero replaces the book
   (7.7). A snapshot that a feed sends as a run of several snapshot messages with the same time clears the book
-  once: only the first message of such a run has a non-zero `SNAP_CLEAR` value (the binding stores the flag
-  the user gave as a separate column and this one as the hidden `clear` column of 9.2).
+  once: only the first message of such a run has a non-zero `SNAP_CLEAR` value (the book input stores the flag
+  the caller gave as a column of its own and this one as the hidden clear flag of 7.9).
 - **A level listed twice.** Rows apply in order, so when a message lists one level twice the later row is the
   level's value after the message; both rows are stored and read back. In a snapshot a level listed twice is
   one listed level. In a wide table (one price and one quantity column per level and side) a price that appears
@@ -1340,6 +1350,121 @@ So that this view is never ambiguous, the reference writer (`aura_writer_write_b
 schema with book type 1, a `LADDER` value of `INT64_MIN` and a negative value in the first `STATE` column
 (`AURA_ERR_ARGS`). The file format itself does not forbid them.
 
+### 7.9 Book input: roles, messages and derived columns
+
+A binding writes a book through the typed writer (1.5) with `AURA_W_BOOK`: the caller's table of level updates
+(one row per level of one side) as ordinary typed columns, and the roles it knows as stated relations
+(`AURA_REL_ROLE` with `AURA_ROLE_SIDE`, `_PRICE`, `_QTY`, `_SNAPSHOT`, `_MESSAGE`, `_LEVEL`; the time as
+`AURA_REL_TIME`). The writer holds every row until `aura_writer_finish`, then builds the book stream of 7.2 and
+stores, per column, its role (3.3). Nothing about the book is metadata; a reader needs no binding convention.
+
+**Roles nobody stated.** A book call (`AURA_W_BOOK`) states the roles it knows; the writer decides the others on
+the whole table, from the types and values first and the names last (the name words are one table in `planner.c`,
+general words only). A role neither the values nor the names decide is an error that names the candidates and
+what to state; a book call never stores a plain table. `aura_writer_book_suggest` returns the same decision
+without writing: per role the column, its evidence (stated, by values, by name) and the candidates of a role left
+open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wide table, every role).
+
+1. Time: the stated one, or none stated (`AURA_W_NO_TIME`); else the candidates: `TIMESTAMP` columns and integer
+   or date columns without nulls that rise (fewer than one fall per two rises between rows, judged on the sample of item 2). One candidate is the
+   time; of several (or, with none, of the integer, date and timestamp columns without nulls), the one whose
+   whole name is a time word (`ts`, `time`, `timestamp`, `datetime`, `date`, or a word ending in `time` or
+   `timestamp`), else the one with such a word in its name, each when there is exactly one; else not decided.
+   While the time is not decided, its candidates are not prices or quantities.
+2. Side, price and quantity, together: a side candidate is a `BOOL`, integer, `STRING` or `BINARY` column without
+   nulls that holds two values; a price candidate is a number column without nulls (integers, uint64 below 2^63,
+   exact decimal floats, decimals within int64); a quantity candidate one whose values are all `>= 0`; judged on
+   the first `max(block_rows, 65536)` rows (the default block; what is chosen is then checked on every row). An
+   assignment (side, price, quantity) holds by the values when (a) the prices split the side's values: each row
+   compared with the price of the latest row of the other side value (equal prices skipped), more of the
+   comparisons of one value put it below, and more of the other's put it above, than a fair coin would, by more
+   than three of its standard deviations (`k / 2 + 1.5 * sqrt(k)` of `k` comparisons), and (b) the book those
+   three columns build stays uncrossed: of the rows after which both sides rest, most have the best bid below the
+   best ask. Exactly one assignment that holds decides all three, unless its price column has two values and its
+   side is a number (the side and the price could be read the other way round): then a side word or a price word
+   in their names decides, else nothing does. Of several that hold, the one whose three columns all have their
+   role's word (side `side`, `bid`, `ask`, `buy`, `sell`; price `price`, `px`; quantity `qty`, `size`, `amount`,
+   `quantity`, `volume`, `sz`; stated columns count as the best match) and the best such match, when exactly
+   one; of none, a side, a price and a quantity candidate each with its word, each when exactly one (a book of
+   one side, a book that crosses throughout).
+3. Which side value is bid: the stated pair; else text values that are a bid word (`bid`, `bids`, `b`, `buy`,
+   `buys`) and an ask word (`ask`, `asks`, `a`, `sell`, `sells`, `s`, `offer`, `offers`), case-insensitive; else a
+   `BOOL` column whose name has an ask word (`True` = ask) or a bid word (`True` = bid); else integers `0` and `1`
+   (`0` = bid); else the prices as in 2 (the lower side is the bid). A one-valued side gives the other side the
+   word `ask` or `bid` (text), or the other value of `0` / `1` (`BOOL`, integers). A side found by the prices whose
+   values say the other way round is an error.
+4. Snapshot flag: the candidates are the `BOOL` columns other than the side (a flag that is never true cannot be
+   told from a column that is not the flag); one true on some row whose true messages hold more rows on average
+   than its false ones (a snapshot lists whole sides; the messages cut as in 7.2 with it as one more message
+   column) is the flag when it is the only one; of several (or, when none passes, of all candidates), the one
+   with the word `snapshot`; no candidate: none (by the values); else not decided. `AURA_ROLE_SNAPSHOT` with no column states that there is none.
+
+A plain write (neither `AURA_W_BOOK` nor `AURA_W_FOLD_SNAPSHOTS`) runs no role search and stores every table as
+plain columns, a wide snapshot table included (its level columns are ordinary columns, read directly). The table view always gives back the caller's
+table exactly; the depth view follows the roles the file holds, and stated roles are what guarantees it.
+
+**What a book needs.** Side: no nulls, at most two values (or the two stated ones; others are refused), the bid
+and ask values different and, for text, at most 63 bytes. Price and quantity: no nulls; integers, uint64 below
+2^63, decimals within int64, or floats that are exact decimals (no NaN, infinity or `-0.0`); quantities `>= 0`.
+Time: no nulls; not a decimal, time of day or duration.
+
+**Messages and columns.** Rows are cut into messages as 7.2 says (the time, the snapshot flag and the `MESSAGE`
+columns are its message columns). Every other column but the side, price, quantity and `LEVEL` columns that is
+constant within every message is stored once per message. Stored order: the time (`STEP`, no context), the
+snapshot flag, the `MESSAGE` columns, the other message columns (caller's order), the clear flag (a `BOOL`
+`SNAP_CLEAR` column named `_snapshot_start`, or `_snapshot_start_<k>` when the caller has that name, role `7` and
+hidden, its position after the caller's columns; only with a snapshot flag, 7.2); then the price (`LADDER`, `DEPTH8`), the
+quantity (`STATE` on the price, `DEPTH8`) and the other level columns (caller's order). Groups `bids` (direction
+-1) and `asks` (+1), book type 1. Message columns are planned on their message rows, level columns on all rows
+(1.5's representation step; no text form on the child axis), the price and the quantity at their smallest exact
+decimal scale without exceptions, the time without exceptions; the planner (5.4) chooses the rest, without
+reordering columns.
+
+**Wide snapshot tables.** An opt-in: a typed write with `AURA_W_FOLD_SNAPSHOTS`, or with `AURA_W_BOOK` stating no
+side, price or quantity, whose column names lay out one price and one quantity column per level and side is
+folded into a book coded against the previous snapshot (smaller files; every read replays the book): names (lower case) of the form
+`<side>[s][sep]<n><seps><word>` (`bid_0_price`, `bids[0].price`, `bid0px`) or `<side>[s][sep]<word>[sep]<n>`
+(`bid_price_0`, `bp1`), side `bid`, `ask`, `b` or `a`, separators `[`, `]`, `.`, `_`, price words `price`, `px`,
+`p`, quantity words `size`, `qty`, `amount`, `quantity`, `volume`, `vol`, `sz`, `q`, `s`, `v`; the first form that
+covers, per side, at least 2 levels with consecutive numbers, each with one price and one quantity column, all
+prices of one type and all quantities of one type (`FLOAT64` or `INT64`, held plainly). Its rows are held until
+finish and folded when every missing level is null in price and quantity together (or, without any null, the
+canonical NaN `0x7FF8000000000000` in both), missing only at the deep end of its side, the quantities `>= 0`, and
+the present prices and quantities fit a book (as above; no price `INT64_MIN`); else, or when the columns do not lay
+out such a table, the write is an error (never a plain table instead).
+Then every row is a message: its other columns are message columns (in the caller's order; the time by 1.5's rule
+among them), then a hidden `BOOL` `SNAP_CLEAR` column `is_snapshot` (role `7`, true on every row), and on the
+child axis the present levels, bids then asks, best first, in a hidden price (`price`, role `2`) and quantity
+(`qty`, role `3`) column of the level columns' types (names made free of the caller's with `_<k>`; positions
+after the caller's).
+
+**Derived columns.** A column of the caller's table that the book does not store as a column is a derived column,
+listed in the header after the column descriptors (3.2):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | `uv` length `1 ..= 63`, then the bytes | unique among all columns |
+| `position` | `uv` | its place in the caller's table (3.4 rule 18) |
+| type | | the logical type, its parameters and `hold`, as in 3.3 (no text form) |
+| `role` | `u8` | `1` side, `8` level value; with bit `0x40` when found (3.3) |
+| side: values | 2 times `uv` length `0 ..= 63`, then the bytes | the bid value, then the ask value, in the column's type: `BOOL` one byte `0` / `1`, integers 8 bytes little-endian, `STRING` / `BINARY` their bytes |
+| level value: `column` | `u16` | the stored column it comes from: the price (role `2`) or the quantity (role `3`) |
+| level value: `group` | `u8` | `0` bids, `1` asks |
+| level value: `level` | `uv` | the level's number on its side, `0` the best, `< 2^26` |
+| level value: `missing` | `u8` | a level a message does not have reads as `0` a null, `1` NaN (a float output; as ticks a null), `2` never (the table had every level: a message with fewer is damaged) |
+
+Rules (checked by the writer and, before any use, by the reader; a file that breaks one is damaged): derived
+columns only in a book with two groups; at most one side, of type `BOOL`, an integer type or `STRING` / `BINARY`,
+with two different values that fit the type; no file with both a side and level values; a level value is of type
+`INT64` or `FLOAT64`, held plainly; per side, the level values of the price and of the quantity column each name
+the levels `0 .. L-1` once (the same `L`, at least 1).
+
+**Reading.** The table view (11.5) gives the caller's table in its order: a book with a side gives its level rows,
+the message columns repeated, and the side from each row's group (group 0 the bid value); a wide snapshot table
+gives one row per message, every level column from its message's levels (a message with more levels on a side than
+the table has columns is damaged). Hidden columns are not in the table view; the levels view lists every stored
+column.
+
 ---
 
 ## 8. String dictionaries
@@ -1411,67 +1536,22 @@ the concatenated bytes (`aura_file_str_dict`).
 
 ---
 
-## 9. Metadata conventions of the Python binding
+## 9. (removed)
 
-This section is a convention layered on the core format, until the core's book mode takes it over. The
-core stores metadata as opaque key/value pairs (3.2); the Python binding (`python/aura`) writes and reads the
-key below on the order-book files it writes. Logical types are not metadata: every column description
-carries its type (3.3). User metadata keys may not start with `aura:`, and a file holds at most 32 entries in
-total.
-
-### 9.1 (removed)
-
-Format version 4 kept the logical types in an `aura:types` JSON entry of the Python binding. From version 5
-they are fields of the column descriptions (3.3), and the NaN mark and NaN as null of that entry are gone
-(NaN is an exception, 4.6). Text stored as numbers is a core feature from version 6 (1.6).
-
-### 9.2 `aura:book`
-
-UTF-8 JSON, written when the binding stores a table as an order book (`write_book`, or the automatic
-folding of wide snapshot tables). Such files have two groups, `bids` (direction -1) and `asks`
-(direction +1), `key_mode = AURA_KEY_GROUP_PRICE`, a child price column with `LADDER` and `DEPTH8`, and a
-child quantity column with `STATE`, `ref_a` = the price column and `DEPTH8`.
-
-Layout `"flat"`: a table of per-level updates, one row per level.
-
-| Field | Meaning |
-|---|---|
-| `version` | `1` |
-| `layout` | `"flat"` |
-| `side` | Name of the original side column (not stored as a column; rebuilt from the groups) |
-| `side_meta` | `{"type": logical type, "bid": value, "ask": value}`: the side column's type and the values that meant bid and ask; optional `"outer"`: the Arrow type to cast the rebuilt column back to (`string_view`, a dictionary type) |
-| `order` | All original column names, in the original order |
-| `message` | Columns stored once per message (parent columns) |
-| `price`, `qty` | Names of the price and quantity columns |
-| `snapshot` | Name of the snapshot column, or `null` |
-| `clear` | Name of the hidden parent column with `SNAP_CLEAR`: true on the first message of each run of snapshot messages with the same time (7.2); absent without a snapshot column |
-| `ts` | Name of the time column |
-
-A new message starts wherever a message column (the time and the snapshot flag among them; a null flag is not
-false) changes or the side goes from ask back to bid (7.2); the rows of a message are bids then asks, so the
-flat row order can be rebuilt exactly.
-
-Layout `"wide"`: a table with one row per snapshot and one price and one quantity column per level.
-
-| Field | Meaning |
-|---|---|
-| `version` | `1` |
-| `layout` | `"wide"` |
-| `order` | All original column names, in the original order |
-| `bids`, `asks` | Lists, best level first, of `{"px": price column name, "qt": quantity column name}` |
-| `price`, `qty` | Names given to the child price and quantity columns |
-| `snapshot` | Name of the added parent `BOOL` snapshot column (true on every row) |
-| `missing` | `null`, `"null"` or `"nan"`: how absent deep levels were marked in the original table |
-| `ts` | Name of the time column, or `null` |
-
-A file with two groups and no `aura:book` key is read as a nested (message plus level) table.
+Format versions 4 to 8 kept binding metadata in the header: logical types in an `aura:types` JSON entry (until
+version 5, now fields of the column descriptions, 3.3) and an order book's layout in an `aura:book` JSON entry of
+the Python binding (until version 8, now the roles and derived columns of 7.9). Metadata keys starting with `aura:`
+stay reserved: the writer refuses them.
 
 ---
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 8. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 7
-are not readable by this implementation and must be written again from their source (re-encoded). Version 8
+The version byte is 9. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 8
+are not readable by this implementation and must be written again from their source (re-encoded). Version 9
+moves order books into the core (7.9): every column description ends with its `role` (3.3, with the found bit
+`0x40` for a role the writer found), the header lists the derived columns of a book and its `book_flags` after the
+columns (3.2), and the `aura:book` JSON of the Python binding is gone. Version 8
 lets a `CODER_IL32` stream hold up to 1024 symbols at table log 11 or below (6.6; version 7 allowed 256), so a
 lane with more than 256 symbols can use the 32-way coder and its contexts. Version 7
 adds the predictor `FOLLOW` (16, 5.1) with its seeds (4.3). Version 6
@@ -1490,12 +1570,13 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 8 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+- file length at least 48; magic `"AURA"`; version 9 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `16 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
-- header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4 (the logical types included);
+- header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4 (the logical types, the roles and
+  the derived columns of 7.9 included);
 - dictionary records as in 8.4;
 - directory: `num_blocks <= directory_bytes / 9` (`/ 10` with groups); for each entry
   `parent_rows <= block_target`; `child_rows <= max(4 * block_target, 262144)` when `parent_rows > 1`,
@@ -1591,9 +1672,12 @@ the result owns (`AuraResult`, `AuraArrayOut`), so a binding wraps them without 
 Validity is an Arrow bitmap (`1` = valid), or one byte per row (`1` = null) with `AURA_OUT_NULL_BYTES`, and absent
 when the column holds no null. A text form (1.6) is formatted back to its text, exception rows from the column's
 dictionary. `AURA_OUT_WIDE` (for bindings with only wide value types) gives every integer, date and time as `int64`
-and the float bit lanes as the equal doubles. Views: the table (a book: its level rows with the message columns
-repeated, and the group of each row), the levels (message and level columns apart, the level counts per group) and
-the depth view of 7.8. `where` filters the rows (11.7). `aura_scan_*` gives the same outputs one block at a time.
+and the float bit lanes as the equal doubles. Views: the table (a book of level updates: its level rows with the
+message columns repeated, the side rebuilt and the group of each row; a wide snapshot table: one row per message
+with its level columns unfolded; never a hidden column, 7.9), the levels (the stored message and level columns
+apart, the level counts per group) and the depth view of 7.8. A derived column's output names column
+`num_columns + k` (derived column `k`). A scan of a book gives the levels view of each block, except for a wide
+snapshot table: its table view. `where` filters the rows (11.7). `aura_scan_*` gives the same outputs one block at a time.
 
 ### 11.6 Time windows
 
@@ -1621,9 +1705,9 @@ integer value, or a moment, a day or ISO 8601 text the column holds exactly (11.
 binary columns bytes, UUID and 16-byte fixed binary columns 16 bytes; bool columns a bool. Text is compared as the
 bytes a read returns (a text form, 1.6, by its formatted text, so `"007"` does not match the stored number 7).
 `AURA_V_NULL` matches null rows; a null row matches nothing else. A value of a kind the column cannot take is an
-error (`AURA_ERR_TYPE`, text `where['<column>']: expected ...`). In a book, a predicate on the group (`AURA_PRED_GROUP`)
-filters the rows of the table view by their side, and `AURA_PRED_LEVEL` filters the messages of the levels view
-by the value at one price level number of a level column (a level the message does not have is null, or NaN on a
-float column with `AURA_PRED_ABSENT_NAN`); a plain predicate on a level column needs the table view. The filter
+error (`AURA_ERR_TYPE`, text `where['<column>']: expected ...`). In a book's table view a predicate may name its
+derived columns (7.9): the side, by the side's values, and a wide table's level columns, by their unfolded values
+(a level a message does not have is null, or NaN where the table marked it so); a predicate on a level column
+needs the table view. The filter
 columns are read first; the other columns are decoded only for the blocks that keep a row, and a scan skips such
 blocks. The file stores nothing for the filter (no per-block value statistics besides the time ranges).

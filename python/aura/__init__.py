@@ -27,44 +27,31 @@ from __future__ import annotations
 import ctypes
 import datetime as _dt
 import decimal as _decimal
-import json
 import os
-import re
 import uuid as _uuid
 from ctypes import POINTER, byref, c_char_p, c_int64, c_uint8, c_uint32, c_void_p
-from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 import numpy as np
 
 from . import _types as T
 from ._core import (
-    AURA_CTX_AUTO,
-    AURA_CTX_DEPTH8,
-    AURA_CTX_NONE,
     AURA_DEFAULT_BLOCK,
-    AURA_KEY_GROUP_PRICE,
     AURA_KIND_BOOL,
     AURA_KIND_BYTES16,
     AURA_KIND_FLOAT64,
     AURA_KIND_INT64,
     AURA_KIND_STR,
-    AURA_MAX_COLUMNS,
+    AURA_KEY_GROUP_PRICE,
+    AURA_MISSING_NULL,
+    AURA_REL_ROLE,
+    AURA_REL_TIME,
     AURA_REPLAY_GROUP_COLUMNS,
-    AURA_OP_AUTO,
-    AURA_OP_LADDER,
-    AURA_OP_STATE,
-    AURA_OP_STEP,
     AURA_PROFILE_DEFAULT,
     AURA_PROFILE_FAST,
     AURA_PROFILE_SMALL,
     AURA_COL_NULLABLE,
-    AURA_COL_SNAP_CLEAR,
     AURA_COL_EXCEPTIONS,
-    AURA_COL_F32,
-    AURA_COL_UNSIGNED,
-    AURA_TS_NONE,
-    AURA_NO_COLUMN,
     AURA_OUT_BOOL_BYTES,
     AURA_OUT_DEC_F64,
     AURA_OUT_NULL_BYTES,
@@ -77,10 +64,6 @@ from ._core import (
     AURA_V_DECIMAL,
     AURA_V_FLOAT,
     AURA_V_NULL,
-    AURA_PRED_ABSENT_NAN,
-    AURA_PRED_GROUP,
-    AURA_PRED_LEVEL,
-    AURA_PRED_VALUE,
     AURA_V_INT,
     AURA_V_TEXT,
     AURA_V_TIME,
@@ -88,17 +71,38 @@ from ._core import (
     AURA_VIEW_DEPTH,
     AURA_VIEW_LEVELS,
     AURA_VIEW_TABLE,
+    AURA_W_BOOK,
+    AURA_W_FOLD_SNAPSHOTS,
+    AURA_W_NO_TIME,
+    BOOK_NO_SNAPSHOT,
+    BOOK_NO_TIME,
+    EVIDENCE_NAME,
+    EVIDENCE_STATED,
+    EVIDENCE_VALUES,
+    LAYOUT_FLAT,
+    LAYOUT_WIDE,
+    ROLE_CLEAR,
+    ROLE_FOUND,
+    ROLE_HIDDEN,
+    ROLE_MASK,
+    ROLE_TIME,
+    AuraBookSuggestionC,
+    ROLE_LEVEL,
+    ROLE_LEVEL_VALUE,
+    ROLE_MESSAGE,
+    ROLE_PRICE,
+    ROLE_QTY,
+    ROLE_SIDE,
+    ROLE_SNAPSHOT,
     AuraArrayInC,
     AuraFileInfoC,
     AuraReadOptionsC,
     AuraValueC,
     AuraPredicateC,
-    AuraColInC,
     AuraColumnSpecC,
     AuraMetaC,
     AuraRelationC,
     AuraWriteOptionsC,
-    AuraSchemaC,
     load_lib,
 )
 from ._types import AuraTypeError, Column
@@ -116,6 +120,7 @@ __all__ = [
     "scan",
     "write",
     "write_book",
+    "suggest_book",
     "write_bytes",
 ]
 
@@ -281,7 +286,9 @@ class Writer:
     fit that choice is stored exactly as well (it only costs space). The core writes a hidden temporary file
     beside the target and :meth:`finish` syncs it and renames it into place, so the target name holds the old
     file or the complete new one, never a part, even after a crash; :meth:`close` removes the temporary file.
-    Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes.
+    Pass ``path=None`` to build the file in memory; ``finish()`` then returns bytes. A table whose columns lay
+    out a wide snapshot table (see :func:`write`) is stored as plain columns; ``fold=True`` holds it until
+    :meth:`finish` and stores it as an order book.
     """
 
     def __init__(
@@ -292,6 +299,8 @@ class Writer:
         ts: str | None | bool = None,
         block_size: int = AURA_DEFAULT_BLOCK,
         profile: str = "default",
+        fold: bool = False,
+        _roles: Sequence[tuple[int, str | None, Any]] | None = None,
     ) -> None:
         self._lib = load_lib()
         self._path = None if path is None else os.fspath(path)
@@ -318,12 +327,24 @@ class Writer:
             keep.append(b)
             meta[i].key, meta[i].value, meta[i].value_len = k, ctypes.cast(b, c_void_p), len(v)
         opt.meta, opt.nmeta = meta, len(items)
-        rel = (AuraRelationC * 1)()
+        rels: list[tuple[int, int, str | None, Any]] = []
         if ts is False:
-            opt.flags |= 0x01  # AURA_W_NO_TIME
+            opt.flags |= AURA_W_NO_TIME
         elif isinstance(ts, str):
-            rel[0].kind, rel[0].column = 1, ts.encode("utf-8")  # AURA_REL_TIME
-            opt.relations, opt.nrelations = rel, 1
+            rels.append((AURA_REL_TIME, 0, ts, None))
+        if fold:
+            opt.flags |= AURA_W_FOLD_SNAPSHOTS
+        if _roles is not None:  # write_book: a book, with the roles the caller stated
+            opt.flags |= AURA_W_BOOK
+            rels += [(AURA_REL_ROLE, code, col, vals) for code, col, vals in _roles]
+        rel = (AuraRelationC * max(len(rels), 1))()
+        for q, (kind, code, col, vals) in zip(rel, rels):
+            q.kind, q.code, q.column = kind, code, None if col is None else col.encode("utf-8")
+            if vals is not None:
+                arr = (AuraValueC * 2)(*[_where_value("side_values", x, keep) for x in vals])
+                keep.append(arr)
+                q.values, q.nvalues = arr, 2
+        opt.relations, opt.nrelations = rel, len(rels)
         # the columns come from the first batch; a file on a path is created now (hidden, beside the target)
         rc = self._lib.aura_writer_open(byref(self._ptr), None if self._path is None else os.fsencode(self._path),
                                         None, 0, byref(opt))
@@ -401,846 +422,11 @@ class Writer:
             pass
 
 
-# ------------------------------------------------------------------------------------------------------
-# Order books: the explicit two-level schema path (until the core's book mode replaces it)
-# ------------------------------------------------------------------------------------------------------
-
-@dataclass
-class _BookPlan:
-    """How one column of a book file is stored."""
-
-    name: str
-    logical: str
-    kind: int
-    scale: int = 0
-    flags: int = 0
-    outer: str | None = None
-    bits: bool = False  # float16/float32 IEEE bit pattern stored in an integer lane
-
-
-def _add_column(raw: AuraSchemaC, col: Column, kind: int, axis: int, scale: int, flags: int,
-                pred_op: int = AURA_OP_AUTO, ref_a: int = AURA_NO_COLUMN, ref_b: int = AURA_NO_COLUMN,
-                ctx_mode: int = AURA_CTX_AUTO, ctx_column: int = AURA_NO_COLUMN) -> int:
-    nb = col.name.encode("utf-8")
-    if len(nb) > 63 or not nb or b"\x00" in nb:
-        raise AuraTypeError(f"column name {col.name!r} must be 1 .. 63 bytes of UTF-8 without NUL")
-    if raw.num_columns >= AURA_MAX_COLUMNS:
-        raise AuraTypeError(f"too many columns: this build stores at most {AURA_MAX_COLUMNS} columns per file")
-    idx = load_lib().aura_schema_add_column(byref(raw), nb, kind, axis, scale, flags,
-                                            pred_op, ref_a, ref_b, ctx_mode, ctx_column)
-    if idx < 0:
-        _check(idx, f"column {col.name!r}")
-    raw.columns[idx].logical = T.spec(col.logical, col.outer)
-    return idx
-
-
-def _probe_scale(arr: np.ndarray, skip: np.ndarray | None) -> int:
-    lib = load_lib()
-    sk = np.ascontiguousarray(skip, dtype=np.uint8) if skip is not None else None
-    fn = lib.aura_f64_decimal_scale if arr.dtype == np.float64 else lib.aura_f32_decimal_scale
-    return int(fn(arr.ctypes.data_as(c_void_p), _u8_ptr(sk), len(arr)))
-
-
-def _plan_column(col: Column, *, exceptions: bool = True) -> _BookPlan:
-    """How a column of a book file is stored (the whole column is known: books are written in one go).
-
-    exceptions=False: never AURA_COL_EXCEPTIONS (the time column, book prices and quantities)."""
-    b = T.base_type(col.logical)
-    p = _BookPlan(col.name, col.logical, AURA_KIND_INT64, 0, AURA_COL_NULLABLE if col.nulls is not None else 0)
-    p.outer = col.outer
-    if b in ("bool", "null"):
-        p.kind = AURA_KIND_BOOL
-        if b == "null":
-            p.flags |= AURA_COL_NULLABLE
-    elif b in T._INT_TYPES:
-        if b in ("uint8", "uint16", "uint32"):
-            p.flags |= AURA_COL_UNSIGNED
-    elif b == "halffloat":
-        p.flags |= AURA_COL_UNSIGNED
-        p.bits = True
-    elif b in ("float", "double"):
-        arr = col.values
-        skip = np.isnan(arr)
-        has_nan = bool((skip & ~col.nulls).any() if col.nulls is not None else skip.any())
-        if col.nulls is not None:
-            skip |= col.nulls
-        scale, miss = 255, 0
-        if b == "double" and exceptions:
-            m = c_int64(0)
-            a = np.ascontiguousarray(arr, dtype=np.float64)
-            scale = int(load_lib().aura_f64_plan_scale(a.ctypes.data_as(c_void_p), _u8_ptr(skip.view(np.uint8)),
-                                                        len(a), byref(m)))
-            miss = int(m.value)
-        elif not has_nan or exceptions:
-            scale = _probe_scale(arr, skip)
-        if scale != 255:
-            p.kind, p.scale = AURA_KIND_FLOAT64, scale
-            if exceptions and (miss or has_nan):
-                p.flags |= AURA_COL_EXCEPTIONS  # NaN and values off the grid, bit for bit
-        elif b == "double":
-            p.kind, p.scale = AURA_KIND_FLOAT64, 255
-        else:
-            p.flags |= AURA_COL_UNSIGNED | AURA_COL_F32  # float32 bit pattern in an int64 lane
-            p.bits = True
-    elif b == "decimal":
-        _, _prec, p.scale = T.decimal_params(col.logical)
-        if exceptions and col.hi is not None:
-            p.flags |= AURA_COL_EXCEPTIONS
-    elif col.logical == "fixed_size_binary[16]":
-        p.kind = AURA_KIND_BYTES16
-    elif b in T._STRINGY or b in ("dictionary", "fixed_size_binary"):
-        p.kind = AURA_KIND_STR
-    elif b not in ("timestamp", "date32", "date64", "duration", "time32", "time64"):
-        raise AuraTypeError(f"column {col.name!r}: unsupported type {col.logical}")
-    return p
-
-
-def _physical(col: Column, plan: _BookPlan) -> tuple[np.ndarray, int, np.ndarray | None]:
-    """A book column -> (contiguous buffer for the core, input_is_f64, null mask uint8 or None)."""
-    name = plan.name
-    nulls = col.nulls
-    v = col.values
-    is_f64 = 0
-    if plan.kind == AURA_KIND_BOOL:
-        buf = np.ascontiguousarray(np.asarray(v) != 0, dtype=np.uint8)
-    elif plan.kind == AURA_KIND_BYTES16:
-        buf = v
-    else:
-        arr = np.asarray(v)
-        kind = arr.dtype.kind
-        if kind == "f" and plan.kind == AURA_KIND_FLOAT64 and plan.scale == 255:
-            buf = np.ascontiguousarray(arr, dtype=np.float64).view(np.int64)
-        elif kind == "f" and plan.bits:
-            buf = arr.view(np.uint32 if arr.dtype == np.float32 else np.uint16).astype(np.int64)
-        elif kind == "f":
-            buf = np.ascontiguousarray(arr, dtype=np.float64)
-            is_f64 = 1
-            if arr.dtype == np.float32:
-                # on-grid float32 values become the exact double ticks / 10^scale, so only values off the
-                # float32 decimal grid (and -0.0, inf, NaN) are exceptions
-                p10 = np.float64(10 ** int(plan.scale))
-                with np.errstate(invalid="ignore", over="ignore"):
-                    ticks = np.rint(buf * p10)
-                    back = ticks / p10
-                    on_grid = np.isfinite(back) & (np.abs(ticks) <= 4503599627370496.0) & (
-                        back.astype(np.float32).view(np.uint32) == arr.view(np.uint32))
-                buf = np.where(on_grid, back, buf)
-                nan = np.isnan(arr)
-                if (buf[nan].astype(np.float32).view(np.uint32) != arr[nan].view(np.uint32)).any():
-                    raise AuraTypeError(f"column {name!r} holds a signaling NaN payload that a book column cannot keep")
-        elif arr.dtype == np.uint64:
-            buf = np.ascontiguousarray(arr).view(np.int64)
-        else:
-            buf = np.ascontiguousarray(arr, dtype=np.int64)
-    n8 = np.ascontiguousarray(nulls, dtype=np.uint8) if nulls is not None else None
-    return np.ascontiguousarray(buf), is_f64, n8
-
-
-class _BookWriter:
-    """One book file through an explicit two-level schema: write once, then finish."""
-
-    def __init__(self, path: Any, raw: AuraSchemaC, plans: list[_BookPlan], metadata: Any,
-                 book_meta: dict[str, Any]) -> None:
-        self._lib = load_lib()
-        self._path = None if path is None else os.fspath(path)
-        self._raw = raw
-        self._plans = plans
-        self._ptr = c_void_p()
-        meta = {T.META_BOOK: json.dumps(book_meta, separators=(",", ":")).encode("utf-8")}
-        for k, v in (metadata or {}).items():
-            if not isinstance(k, str) or not k or k.startswith("aura:"):
-                raise ValueError(f"invalid metadata key {k!r}: keys are non-empty strings not starting with 'aura:'")
-            if not isinstance(v, (str, bytes, bytearray, memoryview)):
-                raise TypeError(f"metadata value for {k!r} is a {type(v).__name__}; values are str or bytes")
-            meta[k] = v.encode("utf-8") if isinstance(v, str) else bytes(v)
-        if len(meta) > 32:
-            raise ValueError("too many metadata entries (at most 31 user keys)")
-        if self._path is not None:
-            rc = self._lib.aura_writer_open_file(byref(self._ptr), os.fsencode(self._path), byref(raw))
-            if rc != 0:
-                raise _core_error(rc)
-        else:
-            _check(self._lib.aura_writer_open_buf(byref(self._ptr), byref(raw)), "cannot create writer")
-        for k, vb in meta.items():
-            arr = (c_uint8 * len(vb)).from_buffer_copy(vb) if vb else None
-            rc = self._lib.aura_writer_set_meta(self._ptr, k.encode("utf-8"), arr, len(vb))
-            if rc != 0:
-                self.close()
-                _check(rc, f"metadata key {k!r}")
-
-    def write(self, parent: list[Column], groups: Any, child: list[Column]) -> None:
-        raw = self._raw
-        by = {c.name: c for c in parent + child}
-        p_rows = len(parent[0])
-        c_rows = len(child[0]) if child else 0
-        cin = (AuraColInC * raw.num_columns)()
-        keep: list[Any] = []
-        for i, plan in enumerate(self._plans):
-            col = by[plan.name]
-            if plan.kind == AURA_KIND_STR:
-                buf, n8 = self._intern(i, col)
-                is_f64 = 0
-            else:
-                buf, is_f64, n8 = _physical(col, plan)
-            keep.append(buf)
-            cin[i].data = buf.ctypes.data_as(c_void_p)
-            cin[i].input_is_f64 = is_f64
-            if col.hi is not None:
-                hiw = np.ascontiguousarray(col.hi, dtype=np.int64)
-                keep.append(hiw)
-                cin[i].hi = hiw.ctypes.data_as(c_void_p)
-            if n8 is not None:
-                keep.append(n8)
-                cin[i].nulls = n8.ctypes.data_as(POINTER(c_uint8))
-        garrs = [np.ascontiguousarray(g, dtype=np.int64) for _, _, g in groups]
-        gp = (POINTER(c_int64) * len(garrs))()
-        for g, ga in enumerate(garrs):
-            gp[g] = ga.ctypes.data_as(POINTER(c_int64))
-        _check(self._lib.aura_writer_write_batch(self._ptr, p_rows, c_rows, gp, cin), "write failed")
-
-    def _intern(self, column: int, col: Column) -> tuple[np.ndarray, np.ndarray | None]:
-        ids, offs, data = col.values
-        n8 = np.ascontiguousarray(col.nulls, dtype=np.uint8) if col.nulls is not None else None
-        n_dict = len(offs) - 1
-        if n_dict == 0:
-            return np.zeros(len(ids), dtype=np.int32), n8
-        gids = np.empty(n_dict, dtype=np.int32)
-        offs = np.ascontiguousarray(offs, dtype=np.int64)
-        data = np.ascontiguousarray(data, dtype=np.uint8)
-        dptr = data.ctypes.data_as(c_void_p) if data.size else ctypes.cast(ctypes.create_string_buffer(1), c_void_p)
-        _check(self._lib.aura_writer_intern(self._ptr, column, dptr, offs.ctypes.data_as(c_void_p),
-                                            n_dict, gids.ctypes.data_as(c_void_p)),
-               f"column {col.name!r}: cannot add strings")
-        return np.ascontiguousarray(gids[ids]), n8
-
-    def finish(self) -> bytes | None:
-        _check(self._lib.aura_writer_finish(self._ptr), "cannot finish file")
-        out = _land(self._lib, self._ptr, self._path is None)
-        self._ptr = c_void_p()
-        return out
-
-    def close(self) -> None:
-        if self._ptr:
-            self._lib.aura_writer_close(self._ptr)  # the core removes its temporary file
-        self._ptr = c_void_p()
-
-
-def _write_book_columns(path: Any, raw: AuraSchemaC, plans: list[_BookPlan], parent: list[Column], groups: Any,
-                        child: list[Column], metadata: Any, book_meta: dict[str, Any]) -> bytes | None:
-    w = _BookWriter(path, raw, plans, metadata, book_meta)
-    try:
-        w.write(parent, groups, child)
-        return w.finish()
-    except BaseException:
-        w.close()
-        raise
-
-
-# ------------------------------------------------------------------------------------------------------
-# Order-book tables
-# ------------------------------------------------------------------------------------------------------
-
-_BOOK_TS_WORDS = ("ts", "timestamp", "time", "ts_event", "event_time", "exchange_ts", "origin_time")
-_BID_WORDS = {"bid", "bids", "b", "buy", "buys"}
-_ASK_WORDS = {"ask", "asks", "a", "sell", "sells", "s", "offer", "offers"}
-
-
-def _first_name(names: Sequence[str], candidates: Sequence[str]) -> str | None:
-    low = {n.lower(): n for n in names}
-    for c in candidates:
-        if c in low:
-            return low[c]
-    return None
-
-
-def _side_is_ask(col: Column) -> tuple[np.ndarray, dict[str, Any]]:
-    """Side column -> (bool array True = ask, description needed to rebuild the original column)."""
-    if col.nulls is not None and col.nulls.any():
-        raise AuraTypeError(f"side column {col.name!r} contains nulls")
-    b = T.base_type(col.logical)
-    if len(col) == 0:
-        lg = col.logical if b not in ("null",) else "string"
-        if T.base_type(lg) == "bool":
-            return np.zeros(0, np.bool_), {"type": lg, "bid": False, "ask": True}
-        if T.base_type(lg) in T._INT_TYPES:
-            return np.zeros(0, np.bool_), {"type": lg, "bid": 0, "ask": 1}
-        return np.zeros(0, np.bool_), {"type": lg, "bid": "bid", "ask": "ask"}
-    name = col.name.lower()
-    if b == "bool":
-        vals = np.asarray(col.values) != 0
-        if "ask" in name or "sell" in name:
-            return vals, {"type": col.logical, "bid": False, "ask": True}
-        if "bid" in name or "buy" in name:
-            return ~vals, {"type": col.logical, "bid": True, "ask": False}
-        raise AuraTypeError(
-            f"side column {col.name!r} is boolean, so it is unclear whether True means bid or ask; "
-            "pass side_values=(bid_value, ask_value), e.g. side_values=(True, False)"
-        )
-    if b in T._INT_TYPES:
-        vals = np.asarray(col.values)
-        u = set(np.unique(vals).tolist())
-        if u <= {0, 1}:
-            return vals != 0, {"type": col.logical, "bid": 0, "ask": 1}
-        raise AuraTypeError(
-            f"side column {col.name!r} holds integers {sorted(u)[:6]}; only 0 = bid / 1 = ask is assumed. "
-            "Pass side_values=(bid_value, ask_value)."
-        )
-    if isinstance(col.values, tuple):
-        ids, offs, data = col.values
-        raw = data.tobytes()
-        try:
-            words = [raw[int(offs[i]):int(offs[i + 1])].decode("utf-8") for i in range(len(offs) - 1)]
-        except UnicodeDecodeError:
-            raise AuraTypeError(
-                f"side column {col.name!r} holds bytes that are not text; pass side_values=(bid_value, ask_value)"
-            ) from None
-        bid_ids = [i for i, w in enumerate(words) if w.lower() in _BID_WORDS]
-        ask_ids = [i for i, w in enumerate(words) if w.lower() in _ASK_WORDS]
-        used = set(np.unique(ids).tolist()) if len(ids) else set()
-        if len(set(bid_ids) & used) > 1 or len(set(ask_ids) & used) > 1 or not used <= set(bid_ids) | set(ask_ids):
-            raise AuraTypeError(
-                f"side column {col.name!r} has values {[words[i] for i in sorted(used)][:6]}; expected one "
-                "bid word (bid/buy/b) and one ask word (ask/sell/a/s). Pass side_values=(bid_value, ask_value)."
-            )
-        is_ask = np.isin(ids, ask_ids)
-        bw = next((words[i] for i in bid_ids if i in used), "bid")
-        aw = next((words[i] for i in ask_ids if i in used), "ask")
-        return is_ask, {"type": col.logical, "bid": bw, "ask": aw}
-    raise AuraTypeError(f"side column {col.name!r} has unsupported type {col.logical}")
-
-
-def _side_with_values(col: Column, side_values: tuple[Any, Any]) -> tuple[np.ndarray, dict[str, Any]]:
-    if isinstance(side_values, (str, bytes)) or len(side_values) != 2:
-        raise ValueError(f"side_values must be a pair (bid_value, ask_value), got {side_values!r}")
-    bid_v, ask_v = side_values
-    if col.nulls is not None:
-        raise AuraTypeError(f"side column {col.name!r} contains nulls")
-    if isinstance(col.values, tuple):
-        # compare the column's own bytes with the side values as bytes (str as UTF-8), so that str and bytes
-        # values both work on string and binary columns alike
-        pair = []
-        for v in (bid_v, ask_v):
-            if not isinstance(v, (str, bytes, bytearray, memoryview)):
-                raise AuraTypeError(f"side column {col.name!r} holds text; side_values must be str or bytes, got {v!r}")
-            pair.append(v.encode("utf-8") if isinstance(v, str) else bytes(v))
-        ids, offs, data = col.values
-        raw = data.tobytes()
-        words = [raw[int(offs[i]):int(offs[i + 1])] for i in range(len(offs) - 1)]
-        if set(words[i] for i in np.unique(ids).tolist()) - set(pair):
-            raise AuraTypeError(f"side column {col.name!r} has values other than {bid_v!r} / {ask_v!r}")
-        try:
-            bid_s, ask_s = pair[0].decode("utf-8"), pair[1].decode("utf-8")  # the file records them as text
-        except UnicodeDecodeError:
-            raise AuraTypeError(
-                f"side column {col.name!r}: side values {bid_v!r} / {ask_v!r} are not UTF-8 text, which an order "
-                "book file records them as; store this table with aura.write() instead"
-            ) from None
-        ask_ids = [i for i, w in enumerate(words) if w == pair[1]]
-        return np.isin(ids, ask_ids), {"type": col.logical, "bid": bid_s, "ask": ask_s}
-    vals = np.asarray(col.values)
-    if T.base_type(col.logical) == "bool":
-        vals = vals != 0
-    is_ask = vals == ask_v
-    if not (is_ask | (vals == bid_v)).all():
-        raise AuraTypeError(f"side column {col.name!r} has values other than {bid_v!r} / {ask_v!r}")
-    conv = bool if T.base_type(col.logical) == "bool" else int
-    return is_ask, {"type": col.logical, "bid": conv(bid_v), "ask": conv(ask_v)}
-
-
-def _changes(col: Column) -> np.ndarray:
-    """Bool array of length n - 1: True where row i + 1 differs from row i (bit patterns, nulls included)."""
-    v = col.values
-    if isinstance(v, tuple):
-        v = v[0]
-    elif col.logical == "fixed_size_binary[16]":
-        v = v.reshape(-1, 16)
-    elif v.dtype.kind == "f":
-        v = v.view(f"u{v.dtype.itemsize}")  # -0.0 != 0.0, NaN == the same NaN
-    d = v[1:] != v[:-1]
-    if d.ndim == 2:
-        d = d.any(axis=1)
-    if col.hi is not None:  # a decimal beyond int64: the high words are part of the value
-        d |= col.hi[1:] != col.hi[:-1]
-    if col.nulls is not None:
-        d = d & ~(col.nulls[1:] & col.nulls[:-1]) | (col.nulls[1:] != col.nulls[:-1])
-    return d
-
-
-def _take(col: Column, idx: np.ndarray) -> Column:
-    """The rows `idx` of a column: values, nulls, high words and outer type travel together."""
-    v = col.values
-    if isinstance(v, tuple):
-        nv: Any = (np.ascontiguousarray(v[0][idx]), v[1], v[2])
-    elif col.logical == "fixed_size_binary[16]":
-        nv = np.ascontiguousarray(v.reshape(-1, 16)[idx]).reshape(-1)
-    else:
-        nv = np.ascontiguousarray(v[idx])
-    hi = None
-    if col.hi is not None:
-        hi = np.ascontiguousarray(col.hi[idx])
-        if (hi == (nv >> 63)).all():
-            hi = None  # every value taken fits int64
-    return Column(col.name, col.logical, nv, None if col.nulls is None else np.ascontiguousarray(col.nulls[idx]),
-                  col.outer, hi=hi)
-
-
-def _split_book(
-    cols: dict[str, Column],
-    ts: str,
-    side: str,
-    snapshot: str | None,
-    parent_extra: Sequence[str],
-    side_values: tuple[Any, Any] | None,
-    level_only: Sequence[str] | None = None,
-) -> tuple[list[Column], list[tuple[str, int, np.ndarray]], list[Column], dict[str, Any]]:
-    """Flat update rows -> (message columns, group counts, level columns, metadata to rebuild the table).
-
-    A new message starts wherever a message column changes or the side goes from ask back to bid, so the
-    rows of a message are always "bids then asks" and the flat row order is reproduced exactly on read.
-    With `level_only` given, every other column that turns out to be constant within each message (a
-    sequence number, a receive time, a symbol) is stored once per message as well.
-    """
-    names = list(cols)
-    pkeys = [ts] + ([snapshot] if snapshot else []) + [p for p in parent_extra if p not in (ts, snapshot)]
-    for k in pkeys + [side]:
-        if k not in cols:
-            raise ValueError(f"no column named {k!r}; available: {names}")
-    scol = cols[side]
-    is_ask, side_meta = _side_with_values(scol, side_values) if side_values is not None else _side_is_ask(scol)
-    if side_meta["bid"] == side_meta["ask"]:  # one value for both sides: the file could not tell them apart
-        raise ValueError(f"side_values must be two different values, got {side_values!r}")
-    if scol.outer is not None:
-        side_meta["outer"] = scol.outer  # string_view, a numeric dictionary: given back on read
-    n = len(scol)
-    change = np.zeros(n, dtype=np.bool_)
-    if n:
-        change[0] = True
-        change[1:] |= is_ask[:-1] & ~is_ask[1:]
-        for k in pkeys:
-            change[1:] |= _changes(cols[k])
-    starts = np.flatnonzero(change)
-    if level_only is not None and n > 1:
-        inside = ~change[1:]
-        for k in names:
-            if k in pkeys or k == side or k in level_only:
-                continue
-            if not (_changes(cols[k]) & inside).any():
-                pkeys.append(k)
-    m = len(starts)
-    ends = np.append(starts[1:], n)
-    n_ask = np.add.reduceat(is_ask.astype(np.int64), starts) if m else np.zeros(0, np.int64)
-    n_bid = (ends - starts) - n_ask
-    parent = [_take(cols[k], starts) for k in pkeys]
-    child = [cols[k] for k in names if k not in pkeys and k != side]
-    meta = {"version": 1, "layout": "flat", "side": side, "side_meta": side_meta, "order": names, "message": pkeys}
-    return parent, [("bids", -1, n_bid), ("asks", 1, n_ask)], child, meta
-
-
-def _near_decimal_scale(arr: np.ndarray, max_ulps: int = 4) -> int:
-    """Smallest scale s <= 18 where every finite value is within `max_ulps` ULPs of an integer tick / 10^s
-    (such as `ticks * 0.01`, which lands 1 ULP off `ticks / 100.0`), or 255 when no decimal grid fits."""
-    v = np.asarray(arr)
-    if v.dtype not in (np.float32, np.float64) or v.size == 0:
-        return 255
-    lib = load_lib()
-    a = np.ascontiguousarray(v)
-    fn = lib.aura_f64_round_scale if a.dtype == np.float64 else lib.aura_f32_round_scale
-    return int(fn(a.ctypes.data_as(c_void_p), None, len(a), max_ulps))
-
-
-def _book_schema(parent: list[Column], child: list[Column], ts: str | None, price: str, qty: str,
-                 snapshot: str | None, block_size: int, profile: str, nullable_ts: bool = False,
-                 ) -> tuple[Any, list[_BookPlan], list[Column]]:
-    """Two-level schema for an order book: message columns, then price (ladder) and quantity (resting state)."""
-    lib = load_lib()
-    raw = AuraSchemaC()
-    lib.aura_schema_init(byref(raw))
-    raw.block_target = _check_block_size(block_size)
-    raw.profile = _profile_code(profile)
-    raw.ts_column = AURA_TS_NONE
-    raw.num_groups = 2
-    raw.group_names[0].value, raw.group_names[1].value = b"bids", b"asks"
-    raw.group_dirs[0], raw.group_dirs[1] = -1, 1
-    raw.key_mode = AURA_KEY_GROUP_PRICE
-    plans: list[_BookPlan] = []
-    for col in parent:
-        p = _plan_column(col, exceptions=not (ts is not None and col.name == ts))
-        fl = p.flags | (AURA_COL_SNAP_CLEAR if col.name == snapshot else 0)
-        if ts is not None and col.name == ts:
-            if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or (fl & AURA_COL_NULLABLE and not nullable_ts) \
-                    or T.base_type(col.logical) in ("decimal", "duration", "time32", "time64"):
-                raise AuraTypeError(f"time column {ts!r} must be a non-null number or timestamp, is {col.logical}")
-            idx = _add_column(raw, col, p.kind, 0, p.scale, fl, AURA_OP_STEP, AURA_NO_COLUMN, AURA_NO_COLUMN,
-                              AURA_CTX_NONE)
-            raw.ts_column = idx
-            raw.columns[idx].unit_domain = 1
-        else:
-            _add_column(raw, col, p.kind, 0, p.scale, fl)
-        plans.append(p)
-    by = {c.name: c for c in child}
-    for nm in (price, qty):
-        v = by[nm].values
-        if isinstance(v, np.ndarray) and v.dtype == np.uint64 and len(v) and (v > np.uint64(2**63 - 1)).any():
-            raise AuraTypeError(
-                f"{nm!r} holds uint64 values of 2**63 or more; order-book prices and quantities must fit int64. "
-                "Store this table with aura.write() instead."
-            )
-        if isinstance(v, np.ndarray) and v.dtype.kind == "f" and len(v) and (np.signbit(v) & (v == 0)).any():
-            r = int(np.flatnonzero(np.signbit(v) & (v == 0))[0])
-            raise AuraTypeError(
-                f"{nm!r} holds -0.0 at row {r}; an order-book column stores exact decimals, which have no "
-                "negative zero. Replace it with 0.0, or store the table with aura.write() to keep it."
-            )
-        p = _plan_column(by[nm], exceptions=False)
-        if p.kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64) or p.scale == 255 or p.flags & AURA_COL_NULLABLE \
-                or p.bits:
-            near_s = 255
-            if by[nm].nulls is None and isinstance(v, np.ndarray) and v.dtype in (np.float32, np.float64):
-                near_s = _near_decimal_scale(v)
-            if near_s != 255:
-                a_c = np.ascontiguousarray(v)
-                fn_bad = lib.aura_f32_first_inexact if v.dtype == np.float32 else lib.aura_f64_first_inexact
-                bad = int(fn_bad(a_c.ctypes.data_as(c_void_p), None, len(a_c), near_s))
-                row_info = f"{v[bad]!r} at row {bad} is off the {near_s}-decimal grid by floating-point rounding; " \
-                    if bad >= 0 else ""
-                raise AuraTypeError(
-                    f"{nm!r} must be a non-null integer or exact decimal column to build an order book "
-                    f"({row_info}round with np.round(..., {near_s}), or store this table with aura.write() instead)."
-                )
-            raise AuraTypeError(
-                f"{nm!r} must be a non-null integer or exact decimal column to build an order book "
-                f"(it is {by[nm].logical} with values that are not exact decimals, or it has nulls/NaN). "
-                "Store this table with aura.write() instead."
-            )
-        if nm == price:
-            px_idx = _add_column(raw, by[nm], p.kind, 1, p.scale, p.flags, AURA_OP_LADDER, AURA_NO_COLUMN,
-                                 AURA_NO_COLUMN, AURA_CTX_DEPTH8)
-            raw.columns[px_idx].unit_domain = 2
-        else:
-            neg = (np.asarray(by[nm].values) < 0).any()
-            if neg:
-                raise AuraTypeError(f"{nm!r} has negative values; an order book needs quantities >= 0")
-            qi = _add_column(raw, by[nm], p.kind, 1, p.scale, p.flags, AURA_OP_STATE, px_idx, AURA_NO_COLUMN,
-                             AURA_CTX_DEPTH8)
-            raw.columns[qi].unit_domain = 3
-        plans.append(p)
-    rest = [c for c in child if c.name not in (price, qty)]
-    for col in rest:
-        p = _plan_column(col)
-        _add_column(raw, col, p.kind, 1, p.scale, p.flags)
-        plans.append(p)
-    return raw, plans, [by[price], by[qty]] + rest
-
-
-def _book_writer(path: Any, data: Any, *, ts: str | None, side: str | None, price: str | None, qty: str | None,
-                 snapshot: str | None | bool, message_columns: Sequence[str], side_values: tuple[Any, Any] | None,
-                 metadata: Mapping[str, bytes | str] | None, block_size: int, profile: str) -> bytes | None:
-    raw_cols = T.table_columns(data)
-    names = list(raw_cols)
-    cols = {n: T.normalize(n, c) for n, c in raw_cols.items()}
-    lens = {len(c) for c in cols.values()}
-    if len(lens) > 1:
-        raise AuraTypeError("columns have different lengths")
-    ts = ts or _first_name(names, _BOOK_TS_WORDS)
-    side = side or _first_name(names, ("side", "is_bid", "side_is_bid", "is_buy", "is_ask", "bid_ask"))
-    price = price or _first_name(names, ("price", "px"))
-    qty = qty or _first_name(names, ("qty", "size", "amount", "quantity", "volume", "sz"))
-    if snapshot is None:
-        snapshot = _first_name(names, ("is_snapshot", "snapshot"))
-    elif snapshot is False:
-        snapshot = None
-    missing = [w for w, v in (("ts", ts), ("side", side), ("price", price), ("qty", qty)) if v is None]
-    if missing:
-        raise ValueError(
-            f"could not find the {'/'.join(missing)} column(s) by name among {names}; "
-            f"pass {', '.join(m + '=...' for m in missing)}"
-        )
-    assert ts and side and price and qty
-    if snapshot and T.base_type(cols[snapshot].logical) != "bool":
-        raise AuraTypeError(f"snapshot column {snapshot!r} must be boolean, is {cols[snapshot].logical}")
-    for k in message_columns:
-        if k in (price, qty, side):
-            raise ValueError(f"message_columns: {k!r} is the {'side' if k == side else 'price/quantity'} column")
-    parent, groups, child, meta = _split_book(cols, ts, side, snapshot, list(message_columns), side_values,
-                                              level_only=(price, qty))
-    meta.update({"price": price, "qty": qty, "snapshot": snapshot, "ts": ts})
-    clear = None
-    if snapshot:
-        # A snapshot can span several messages (a side that goes back from ask to bid starts a new one).
-        # Only the first message of a run of snapshot messages with the same time replaces the book; the
-        # rest add to it. That flag is stored in an internal column; the user's column (nulls included)
-        # is stored as it is, and a null flag is not a snapshot.
-        sc = next(c for c in parent if c.name == snapshot)
-        tc = next(c for c in parent if c.name == ts)
-        snap = np.asarray(sc.values) != 0
-        if sc.nulls is not None:
-            snap &= ~np.asarray(sc.nulls, dtype=np.bool_)
-        first = snap.copy()
-        if len(snap) > 1:
-            first[1:] &= ~(snap[:-1] & ~_changes(tc))
-        clear = _unique_name("_snapshot_start", names)
-        parent = parent + [Column(clear, "bool", first, None)]
-        meta["clear"] = clear
-
-    raw, plans, child = _book_schema(parent, child, ts, price, qty, clear, block_size, profile)
-    return _write_book_columns(path, raw, plans, parent, groups, child, metadata, meta)
-
-
-# ----------------------------------------------------------------------------------------------------------
-# Wide snapshot tables: one row per snapshot, one price and one quantity column per level and side
-# ----------------------------------------------------------------------------------------------------------
-
-_PX_WORDS = ("price", "px", "p")
-_QT_WORDS = ("size", "qty", "amount", "quantity", "volume", "vol", "sz", "q", "s", "v")
-_WIDE_PATTERNS = (
-    # bid_0_price, bids[0].price, bid0px, ask.3.size
-    re.compile(r"^(?P<side>bid|ask|b|a)s?[\[._]?(?P<idx>\d+)[\]._]*(?P<what>[a-z]+)$"),
-    # bid_price_0, bid_px1, ask_size_03, bp1 / av1
-    re.compile(r"^(?P<side>bid|ask|b|a)s?[._]?(?P<what>[a-z]+?)[._]?(?P<idx>\d+)$"),
-)
-
-
-def _wide_layout(names: Sequence[str]) -> dict[str, Any] | None:
-    """Recognise a per-level snapshot layout from the column names alone.
-
-    Returns the level columns of each side in depth order, or None. Every level of both sides must have
-    one price and one quantity column, the level numbers must be consecutive, and one naming pattern
-    must cover all of them; anything less regular is not treated as a book.
-    """
-    for pat in _WIDE_PATTERNS:
-        found: dict[tuple[int, int], dict[str, str]] = {}
-        ok = True
-        for nm in names:
-            m = pat.match(nm.lower())
-            if not m:
-                continue
-            what = m.group("what")
-            kind = "px" if what in _PX_WORDS else "qt" if what in _QT_WORDS else None
-            if kind is None:
-                continue
-            key = (0 if m.group("side").startswith("b") else 1, int(m.group("idx")))
-            if kind in found.setdefault(key, {}):
-                ok = False
-                break
-            found[key][kind] = nm
-        if not ok or not found:
-            continue
-        sides = []
-        for sd in (0, 1):
-            idx = sorted(i for (g, i) in found if g == sd)
-            if len(idx) < 2 or idx != list(range(idx[0], idx[0] + len(idx))):
-                break
-            lv = [found[(sd, i)] for i in idx]
-            if any("px" not in d or "qt" not in d for d in lv):
-                break
-            sides.append(lv)
-        if len(sides) == 2:
-            return {"bids": sides[0], "asks": sides[1]}
-    return None
-
-
-def _unique_name(base: str, taken: Iterable[str]) -> str:
-    taken = set(taken)
-    name = base
-    k = 2
-    while name in taken:
-        name = f"{base}_{k}"
-        k += 1
-    return name
-
-
-def _fold_wide(cols: dict[str, Column], layout: dict[str, Any]) \
-        -> tuple[list[Column], list[tuple[str, int, np.ndarray]], list[Column], dict[str, Any]] | None:
-    """Wide snapshot columns -> message columns, level counts and (price, quantity) level columns.
-
-    Returns None when the table cannot be rebuilt exactly from that form; the caller then stores it as it is.
-    A level may be missing (NaN, or null) only together in price and quantity and only at the deep end of
-    its side, which is how feeds pad a book that has fewer levels than the table has columns.
-    """
-    lv = layout["bids"] + layout["asks"]
-    db = len(layout["bids"])
-    pxn, qtn = [d["px"] for d in lv], [d["qt"] for d in lv]
-    kinds = []
-    for group in (pxn, qtn):
-        logical = {cols[n].logical for n in group}
-        if len(logical) != 1 or next(iter(logical)) not in ("double", "int64") \
-                or any(cols[n].outer is not None for n in group):  # a dictionary of numbers: kept as it is
-            return None
-        kinds.append(next(iter(logical)))
-    n = len(cols[pxn[0]].values)
-    if n == 0:
-        return None
-    has_null = any(cols[x].nulls is not None and cols[x].nulls.any() for x in pxn + qtn)
-
-    def stack(group: list[str], logical: str) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
-        v = np.stack([np.asarray(cols[x].values) for x in group], axis=1)
-        nl = None
-        if has_null:
-            nl = np.stack([cols[x].nulls if cols[x].nulls is not None else np.zeros(n, np.bool_) for x in group],
-                          axis=1).astype(np.bool_)
-        nan = np.isnan(v) if logical == "double" else None
-        if nan is not None and nl is not None:
-            nan &= ~nl
-        return v, nl, (nan if nan is not None and nan.any() else None)
-
-    P, pnull, pnan = stack(pxn, kinds[0])
-    Q, qnull, qnan = stack(qtn, kinds[1])
-    missing_kind = None
-    miss = None
-    if has_null:
-        if pnan is not None or qnan is not None or not np.array_equal(pnull, qnull):
-            return None
-        missing_kind, miss = "null", pnull
-    elif pnan is not None or qnan is not None:
-        if pnan is None or qnan is None or not np.array_equal(pnan, qnan):
-            return None
-        canon = np.float64("nan").view(np.uint64)
-        if (P.view(np.uint64)[pnan] != canon).any() or (Q.view(np.uint64)[pnan] != canon).any():
-            return None
-        missing_kind, miss = "nan", pnan
-    if miss is not None:
-        for blk in (miss[:, :db], miss[:, db:]):
-            if (blk[:, 1:] < blk[:, :-1]).any():   # a present level below a missing one
-                return None
-        nb = (db - miss[:, :db].sum(axis=1)).astype(np.int64)
-        na = (len(lv) - db - miss[:, db:].sum(axis=1)).astype(np.int64)
-        px, qt = P[~miss], Q[~miss]
-    else:
-        nb = np.full(n, db, np.int64)
-        na = np.full(n, len(lv) - db, np.int64)
-        px, qt = P.reshape(-1), Q.reshape(-1)
-    if (qt < 0).any():
-        return None
-
-    level_names = set(pxn + qtn)
-    parent = [c for nm, c in cols.items() if nm not in level_names]
-    taken = [c.name for c in parent]
-    price = _unique_name("price", taken)
-    qty = _unique_name("qty", taken + [price])
-    snap = _unique_name("is_snapshot", taken + [price, qty])
-    parent.append(Column(snap, "bool", np.ones(n, np.bool_), None))
-    child = [Column(price, kinds[0], np.ascontiguousarray(px), None), Column(qty, kinds[1], np.ascontiguousarray(qt), None)]
-    meta = {"version": 1, "layout": "wide", "order": list(cols), "bids": layout["bids"], "asks": layout["asks"],
-            "price": price, "qty": qty, "snapshot": snap, "missing": missing_kind}
-    return parent, [("bids", -1, nb), ("asks", 1, na)], child, meta
-
-
-def _write_wide_book(path: Any, data: Any, *, ts: Any, metadata: Any, block_size: int, profile: str,
-                     ) -> Any:
-    """Store a wide snapshot table as an order book. Returns NotImplemented when the table is not one."""
-    try:
-        raw_cols = T.table_columns(data)
-    except Exception:
-        return NotImplemented
-    names = list(raw_cols)
-    layout = _wide_layout(names)
-    if layout is None:
-        return NotImplemented
-    cols = {nm: T.normalize(nm, c) for nm, c in raw_cols.items()}
-    if len({len(c.values[0]) if isinstance(c.values, tuple) else len(c.values) for c in cols.values()}) > 1:
-        return NotImplemented  # the plain writer reports unequal lengths
-    folded = _fold_wide(cols, layout)
-    if folded is None:
-        return NotImplemented
-    parent, groups, child, meta = folded
-    msg_cols = [c for c in parent if c.name != meta["snapshot"]]
-    if ts is False:
-        tname = None
-    elif isinstance(ts, str):
-        if ts not in {c.name for c in msg_cols}:
-            return NotImplemented  # the plain writer reports a bad ts= argument
-        tname = ts
-    else:  # the first timestamp column, else one named like a time
-        stamps = [c.name for c in msg_cols if T.base_type(c.logical) == "timestamp"]
-        tname = stamps[0] if stamps else _first_name([c.name for c in msg_cols if T.base_type(c.logical) in
-                                                      T._INT_TYPES | {"date32", "date64"}], _BOOK_TS_WORDS)
-    try:
-        raw, plans, child = _book_schema(parent, child, tname, meta["price"], meta["qty"], meta["snapshot"],
-                                         block_size, profile, nullable_ts=True)
-    except AuraTypeError:
-        return NotImplemented  # e.g. prices that are not exact decimals: keep the table as plain columns
-    meta["ts"] = tname
-    return _write_book_columns(path, raw, plans, parent, groups, child, metadata, meta)
-
-
-def _unfold_wide(meta: dict[str, Any], want: Sequence[str], px: np.ndarray | None, qt: np.ndarray | None,
-                 nb: np.ndarray, na: np.ndarray, as_arrow: bool) -> dict[str, Any]:
-    """Level columns of a wide snapshot table from the stored level rows (bids then asks per message)."""
-    lv = meta["bids"] + meta["asks"]
-    db, d = len(meta["bids"]), len(meta["bids"]) + len(meta["asks"])
-    n = len(nb)
-    if n and (nb.max() > db or na.max() > d - db):
-        raise AuraError("the file is damaged: a snapshot holds more levels than its table has columns")
-    full = bool((nb == db).all() and (na == d - db).all())
-    where = None
-    if not full:
-        # position of every stored level inside its message's row of d columns
-        tot = nb + na
-        start = np.cumsum(tot) - tot
-        within = np.arange(int(tot.sum()), dtype=np.int64) - np.repeat(start, tot)
-        column = within + np.repeat(db - nb, tot) * (within >= np.repeat(nb, tot))
-        where = (np.repeat(np.arange(n, dtype=np.int64), tot), column)
-    out: dict[str, Any] = {}
-    grids: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
-    for key, flat in (("px", px), ("qt", qt)):
-        if flat is None:
-            continue
-        if full:
-            grids[key] = (flat.reshape(n, d), None)
-        else:
-            if flat.dtype.kind == "f":
-                g = np.full((n, d), np.nan, dtype=flat.dtype)
-            else:
-                g = np.zeros((n, d), dtype=flat.dtype)
-            g[where] = flat
-            absent = np.ones((n, d), np.bool_)
-            absent[where] = False
-            grids[key] = (g, absent)
-    col_of = {}
-    for j, names in enumerate(lv):
-        col_of[names["px"]] = ("px", j)
-        col_of[names["qt"]] = ("qt", j)
-    counts_by_key = {"px": 0, "qt": 0}
-    for nm in want:
-        counts_by_key[col_of[nm][0]] += 1
-    transposed: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
-    for key, (g, absent) in grids.items():
-        if counts_by_key[key] > 4 and n > 0:
-            transposed[key] = (
-                np.ascontiguousarray(g.T),
-                np.ascontiguousarray(absent.T) if absent is not None else None,
-            )
-    as_null = meta.get("missing") == "null"
-    for nm in want:
-        key, j = col_of[nm]
-        if key in transposed:
-            gt, at = transposed[key]
-            v = gt[j]
-            absent_j = at[j] if at is not None else None
-        else:
-            g, absent = grids[key]
-            v = np.ascontiguousarray(g[:, j])
-            absent_j = absent[:, j] if absent is not None else None
-        out[nm] = _wide_value(v, absent_j, as_null, as_arrow)
-    return out
-
-
-def _wide_value(v: np.ndarray, absent: np.ndarray | None, as_null: bool, as_arrow: bool) -> Any:
-    """One level column of a wide snapshot table, from its values and where the level is missing."""
-    # a missing level is a null, or a NaN; integer ticks (as_float=False) have no NaN, so they get a mask
-    mask = absent if (absent is not None and (as_null or v.dtype.kind != "f")) else None
-    if mask is not None and not mask.any():
-        mask = None
-    if as_arrow:
-        return pa.Array.from_buffers(pa.from_numpy_dtype(v.dtype), len(v), [_bitmap(None if mask is None else mask.view(np.uint8)), pa.py_buffer(v)])
-    return np.ma.MaskedArray(v, mask=mask) if mask is not None else v
-
-
 def write_book(
     path: str | os.PathLike[str] | None,
     data: Any,
     *,
-    ts: str | None = None,
+    ts: str | None | bool = None,
     side: str | None = None,
     price: str | None = None,
     qty: str | None = None,
@@ -1263,8 +449,10 @@ def write_book(
         top5 = aura.read("book.aura", start=t0, end=t1, depth=5)
         # {"ts": (n,), "bid_px": (n, 5), "bid_qty": (n, 5), "ask_px": (n, 5), "ask_qty": (n, 5)}
 
-    Columns are found by name (``ts``/``timestamp``, ``side``/``is_bid``, ``price``, ``qty``/``size``/
-    ``amount``, optional boolean ``is_snapshot``) or given explicitly. The side column may hold
+    Roles you state (``ts``, ``side``, ``price``, ``qty``, ``snapshot``) are what guarantees the depth and
+    replay views; roles you do not state are found from the data and listed by ``aura.info`` as "found".
+    A role the values and names do not decide is an error that says what to state (``aura.suggest_book``
+    shows the roles without writing); ``ts=False`` and ``snapshot=False`` state that there is none. The side column may hold
     ``"bid"``/``"ask"`` (or buy/sell, b/a), ``0``/``1`` (0 = bid), or a boolean whose name says which side
     is True (``is_bid``, ``is_ask``); for anything else pass ``side_values=(bid_value, ask_value)``.
     Rows are grouped into messages: a message is a run of rows with the same time (and the same values
@@ -1281,9 +469,76 @@ def write_book(
 
     Returns None, or the file bytes when ``path`` is None.
     """
-    return _book_writer(path, data, ts=ts, side=side, price=price, qty=qty, snapshot=snapshot,
-                        message_columns=message_columns, side_values=side_values, metadata=metadata,
-                        block_size=block_size, profile=profile)
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
+    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles)
+    try:
+        w.write(data)
+        return w.finish()
+    except BaseException:
+        w.close()
+        raise
+
+
+def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: Any,
+                  message_columns: Sequence[str]) -> list[tuple[int, str | None, Any]]:
+    if side_values is not None and (isinstance(side_values, (str, bytes)) or len(side_values) != 2):
+        raise ValueError(f"side_values must be a pair (bid_value, ask_value), got {side_values!r}")
+    roles: list[tuple[int, str | None, Any]] = [(r, c, None) for r, c in ((ROLE_SIDE, side), (ROLE_PRICE, price),
+                                                                       (ROLE_QTY, qty)) if c is not None]
+    if side_values is not None:
+        roles = [x for x in roles if x[0] != ROLE_SIDE] + [(ROLE_SIDE, side, tuple(side_values))]
+    if snapshot is not None:
+        roles.append((ROLE_SNAPSHOT, snapshot if snapshot is not False else None, None))
+    roles += [(ROLE_MESSAGE, c, None) for c in message_columns]
+    return roles
+
+
+_EVIDENCE = {EVIDENCE_STATED: "stated", EVIDENCE_VALUES: "by values", EVIDENCE_NAME: "by name"}
+
+
+def suggest_book(
+    data: Any,
+    *,
+    ts: str | None | bool = None,
+    side: str | None = None,
+    price: str | None = None,
+    qty: str | None = None,
+    snapshot: str | None | bool = None,
+    side_values: tuple[Any, Any] | None = None,
+    message_columns: Sequence[str] = (),
+) -> dict[str, Any]:
+    """The roles ``write_book`` would use for ``data``, without writing anything.
+
+    Returns ``{"layout": "flat" | "wide" | None, "roles": {role: {"column", "evidence", "candidates"}},
+    "message": str | None}`` for the roles ``time``, ``side``, ``price``, ``quantity`` and ``snapshot``:
+    ``column`` is the column (None: the book has none), ``evidence`` is ``"stated"``, ``"by values"``,
+    ``"by name"`` or None when the role could not be decided, and ``candidates`` lists the columns it
+    could be then. ``message`` is the error ``write_book`` would raise (what is ambiguous and what to
+    state), None when every role is decided. The keyword arguments are ``write_book``'s.
+    """
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
+    w = Writer(None, ts=ts, _roles=roles)
+    try:
+        w.write(data)
+        names = list(T.table_columns(data))
+        res = AuraBookSuggestionC()
+        rc = w._lib.aura_writer_book_suggest(w._ptr, byref(res))
+    finally:
+        w.close()
+    out: dict[str, Any] = {"layout": {LAYOUT_FLAT: "flat", LAYOUT_WIDE: "wide"}.get(res.layout), "roles": {},
+                           "message": res.message.decode("utf-8", errors="replace") if rc else None}
+    for r, k in ((ROLE_TIME, "time"), (ROLE_SIDE, "side"), (ROLE_PRICE, "price"), (ROLE_QTY, "quantity"),
+                 (ROLE_SNAPSHOT, "snapshot")):
+        if res.layout == LAYOUT_WIDE and r not in (ROLE_TIME, ROLE_PRICE, ROLE_QTY):
+            continue
+        c = int(res.column[r])
+        nc = min(int(res.ncandidates[r]), 8)
+        ev = _EVIDENCE.get(int(res.evidence[r]))
+        out["roles"][k] = {"column": names[c] if c >= 0 else None, "evidence": ev,
+                           "candidates": [names[int(res.candidates[r][j])] for j in range(nc)]}
+        if res.layout == LAYOUT_WIDE and r != ROLE_TIME:
+            out["roles"][k]["column"] = "levels"
+    return out
 
 
 # ======================================================================================================
@@ -1291,11 +546,7 @@ def write_book(
 # ======================================================================================================
 
 def _write_impl(path: Any, data: Any, *, ts: Any, metadata: Any, block_size: int, profile: str, fold: bool) -> bytes | None:
-    if fold:
-        out = _write_wide_book(path, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile)
-        if out is not NotImplemented:
-            return out
-    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile)
+    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, fold=fold)
     try:
         w.write(data)
         return w.finish()
@@ -1312,7 +563,7 @@ def write(
     metadata: Mapping[str, bytes | str] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
-    fold: bool = True,
+    fold: bool = False,
 ) -> None:
     """Write a table to ``path``. No configuration is needed.
 
@@ -1338,12 +589,15 @@ def write(
     block_size:  rows per independently decodable block (default 65536). Smaller blocks make narrow
                  time-range reads cheaper and files slightly larger.
     profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort.
-    fold:        a table of order-book snapshots with one price and one quantity column per level
-                 (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...) is stored
-                 as an order book, which is usually much smaller; ``aura.read`` still returns the same
-                 table, and ``depth=K`` reads work on it. With ``as_float=False`` its level columns come
+    fold:        opt-in for a table of order-book snapshots with one price and one quantity column per level
+                 (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...): stored as
+                 an order book coded against the previous snapshot. Smaller files (plain ones measured 16-98% larger),
+                 slower reads (2.5-5x a full read, 17-90x one column: every read replays the book). The
+                 default (``False``) stores the level columns as they are and reads them directly; an error
+                 when the columns do not lay out such a table. ``aura.read`` returns the same table either
+                 way, and ``depth=K`` reads work on the book. With ``as_float=False`` its level columns come
                  back as ticks of the book's price and quantity scale (``aura.info`` lists it), with
-                 missing levels masked. ``False`` stores the columns as they are.
+                 missing levels masked.
 
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
@@ -1358,7 +612,7 @@ def write_bytes(
     metadata: Mapping[str, bytes | str] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
-    fold: bool = True,
+    fold: bool = False,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
     out = _write_impl(None, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold)
@@ -1369,75 +623,6 @@ def write_bytes(
 # ======================================================================================================
 # Reading
 # ======================================================================================================
-
-_TEXT_BASES = T._STRINGY | {"dictionary", "fixed_size_binary", "null"}
-
-
-def _check_metadata(f: _File) -> None:
-    """Refuse order-book metadata (the JSON this binding stores in the header) that does not fit the file's
-    columns. The core checks the column descriptions; this keeps a damaged or hand-edited header from
-    reaching the code that rebuilds books from that metadata."""
-
-    def bad(key: str, why: str) -> None:
-        raise AuraError(f"the file's {key} metadata is damaged: {why}")
-
-    if f.book is None:
-        if T.META_BOOK in f.meta:
-            bad(T.META_BOOK, "not valid JSON")
-        return
-    bk = f.book
-    names = set(f.names)
-    axis = {f.names[i]: int(f.sc.columns[i].axis) for i in range(f.ncolumns)}
-
-    def strlist(v: Any) -> bool:
-        return isinstance(v, list) and all(isinstance(x, str) for x in v) and len(set(v)) == len(v)
-
-    if not isinstance(bk, dict) or bk.get("layout") not in ("flat", "wide") or f.ngroups != 2:
-        bad(T.META_BOOK, "unknown layout, or the file is not a two-sided book")
-    if not strlist(bk.get("order")):
-        bad(T.META_BOOK, "the column order is missing")
-    need = ("price", "qty") if bk["layout"] == "wide" else ()
-    for k in ("price", "qty", "clear"):
-        if (k in need or bk.get(k) is not None) and not (isinstance(bk.get(k), str) and bk[k] in names):
-            bad(T.META_BOOK, f"its {k} column is not a stored column")
-    if bk["layout"] == "flat":
-        sm = bk.get("side_meta")
-        if not isinstance(bk.get("side"), str) or bk["side"] in names or not strlist(bk.get("message")) \
-                or not isinstance(sm, dict) or not isinstance(sm.get("type"), str):
-            bad(T.META_BOOK, "side column description missing")
-        if "outer" in sm and not isinstance(sm["outer"], str):
-            bad(T.META_BOOK, "the side column's outer type is not a string")
-        sb = T.base_type(sm["type"])
-        vals = (sm.get("bid"), sm.get("ask"))
-        if sb == "bool":
-            good = all(isinstance(v, bool) for v in vals)
-        elif sb in T._INT_TYPES:
-            info = np.iinfo(np.dtype(sb))
-            good = all(type(v) is int and info.min <= v <= info.max for v in vals)
-        else:
-            good = sb in _TEXT_BASES and all(isinstance(v, str) for v in vals)
-        if not good or vals[0] == vals[1]:
-            bad(T.META_BOOK, "the side values do not fit the side column's type")
-        if not all(n in names or n == bk["side"] for n in bk["order"]):
-            bad(T.META_BOOK, "the column order names columns the file does not store")
-    else:
-        sides = (bk.get("bids"), bk.get("asks"))
-        good = all(isinstance(v, list) and 0 < len(v) <= 4096 and all(
-            isinstance(d, dict) and isinstance(d.get("px"), str) and isinstance(d.get("qt"), str) for d in v)
-            for v in sides)
-        if not good:
-            bad(T.META_BOOK, "the level columns are not described")
-        levels = [d[k] for v in sides for d in v for k in ("px", "qt")]
-        snap = bk.get("snapshot")
-        msg = [n for n in f.names if axis[n] == 0 and n != snap]
-        if len(set(levels)) != len(levels) or set(levels) & names or not isinstance(snap, str) \
-                or snap not in names or sorted(bk["order"]) != sorted(msg + levels) \
-                or bk.get("missing") not in (None, "nan", "null"):
-            bad(T.META_BOOK, "the level columns do not match the stored columns")
-
-
-_METADATA_OK: set[Any] = set()  # header metadata (and stored columns) that _check_metadata accepted
-
 
 def _read_error(rc: int, what: str = "") -> Exception:
     """The exception for a failed read call, with the core's message."""
@@ -1482,24 +667,11 @@ class _File:
             vp = self.lib.aura_file_meta_val(self.ptr, m, byref(vlen))
             self.meta[k] = ctypes.string_at(vp, vlen.value) if vlen.value else b""
         self.ts_idx = int(self.sc.ts_column) if self.sc.ts_column >= 0 else None
-        self.book: dict[str, Any] | None = None
-        mb = self.meta.get(T.META_BOOK)
-        if mb is not None:
-            try:
-                self.book = json.loads(mb.decode("utf-8"))
-            except ValueError:
-                self.book = None
-            key = (mb, self.ngroups, tuple((self.names[i], self.sc.columns[i].axis) for i in range(self.ncolumns)))
-            if key not in _METADATA_OK:
-                try:
-                    _check_metadata(self)
-                except BaseException:
-                    self.close()
-                    raise
-                if len(mb) <= 1 << 16:  # keep the remembered headers small
-                    if len(_METADATA_OK) >= 256:
-                        _METADATA_OK.clear()
-                    _METADATA_OK.add(key)
+        # a book's columns rebuilt from the book (the side, a wide table's level columns: docs/SPEC.md 7.9)
+        self.derived = [self.lib.aura_file_derived(self.ptr, k).contents for k in range(int(self.sc.num_derived))]
+        self.layout = "nested" if self.ngroups else None
+        if self.derived:
+            self.layout = "flat" if self.derived[0].role & ROLE_MASK == ROLE_SIDE else "wide"
 
     def close(self) -> None:
         if self.ptr:
@@ -1520,15 +692,6 @@ class _File:
         out = (c_uint32 * max(self.ncolumns, 1))()
         self.lib.aura_file_order(self.ptr, out)
         return list(out[:self.ncolumns])
-
-    def natural(self) -> list[str]:
-        """The names a read returns by default, in order."""
-        if self.book is not None and self.ngroups == 2:
-            if self.book.get("layout") == "wide":
-                return list(self.book["order"])
-            if self.book.get("layout") == "flat":
-                return [n for n in self.book["order"] if n == self.book["side"] or n in self.names]
-        return [self.names[i] for i in self.order()]
 
 
 # ------------------------------------------------------------------------------------------------------
@@ -1744,10 +907,10 @@ def _wrap(f: _File, r: _Result, as_arrow: bool) -> dict[str, Any]:
     out = {}
     for o in r.cols:
         name = o.name.decode("utf-8", errors="replace")
-        if o.column == AURA_NO_COLUMN:  # the depth view's lists
+        if o.list_size:  # the depth view's lists
             out[name] = _to_numpy(r, o, "double" if o.values_type == T.T_FLOAT64 else "int64")
             continue
-        lg, outer = f.logical(int(o.column))
+        lg, outer = T.logical_of(o.type)
         out[name] = _to_arrow(r, o, lg, outer) if as_arrow else _to_numpy(r, o, lg)
     return out
 
@@ -1891,123 +1054,17 @@ def _where_value(name: str, x: Any, keep: list[Any]) -> Any:
     return v
 
 
-def _predicates(where: Mapping[str, Any], keep: list[Any], book: dict[str, Any] | None = None,
-                view: int = AURA_VIEW_TABLE) -> Any:
-    """where= as the core's AuraPredicate list. A book's side (flat layout) and unfolded level columns (wide layout)
-    live in its aura:book description, so they are named here: the side as the group of each row, a level column as
-    one price level number of the stored level column."""
+def _predicates(where: Mapping[str, Any], keep: list[Any]) -> Any:
+    """where= as the core's AuraPredicate list"""
     preds = (AuraPredicateC * max(len(where), 1))()
-    layout = book.get("layout") if book else None
-    levels = {}
-    if layout == "wide":
-        lv = book["bids"] + book["asks"]  # type: ignore[index]
-        db = len(book["bids"])  # type: ignore[index]
-        for j, d in enumerate(lv):
-            g, k = (0, j) if j < db else (1, j - db)
-            levels[d["px"]], levels[d["qt"]] = (book["price"], g, k), (book["qty"], g, k)  # type: ignore[index]
     for q, (name, raw) in zip(preds, where.items()):
         vals = _unpack_where_values(name, raw)
-        q.kind = AURA_PRED_VALUE
         q.column = name.encode("utf-8")
-        if layout == "flat" and name == book["side"] and view == AURA_VIEW_TABLE:  # type: ignore[index]
-            vals = _side_groups(name, book, vals)  # type: ignore[arg-type]
-            q.kind = AURA_PRED_GROUP
-        elif name in levels:
-            col, q.group, q.level = levels[name]
-            q.kind, q.column = AURA_PRED_LEVEL, col.encode("utf-8")
-            q.flags = AURA_PRED_ABSENT_NAN if book.get("missing") != "null" else 0  # type: ignore[union-attr]
         arr = (AuraValueC * max(len(vals), 1))(*[_where_value(name, x, keep) for x in vals])
         keep += [arr, q.column]
         q.values, q.nvalues = arr, len(vals)
     keep.append(preds)
     return preds
-
-
-def _side_groups(name: str, book: dict[str, Any], vals: list[Any]) -> list[int]:
-    """where= on the side column of a flat book: the groups (0 bid, 1 ask) whose side value is listed."""
-    sm = book["side_meta"]
-    lg = sm["type"]
-    if "binary" in T.dict_value_type(lg) or "binary" in lg:
-        words, typ = (str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")), (bytes, bytearray, memoryview)
-    elif T.base_type(lg) == "bool":
-        words, typ = (bool(sm["bid"]), bool(sm["ask"])), (bool, np.bool_)
-    elif isinstance(sm["bid"], str):
-        words, typ = (sm["bid"], sm["ask"]), (str,)
-    else:
-        words, typ = (sm["bid"], sm["ask"]), (int, np.integer, float, np.floating)
-    want = set()
-    for x in vals:
-        if x is None:
-            continue
-        if not isinstance(x, typ) or (typ[0] is int and isinstance(x, (bool, np.bool_))):
-            raise TypeError(f"where[{name!r}]: expected {typ[0].__name__}, got {type(x).__name__}")
-        x = bytes(x) if typ[0] is bytes else (bool(x) if typ[0] is bool else x)
-        want |= {g for g in (0, 1) if x == words[g]}
-    return sorted(want)
-
-
-def _rebuild_side(meta: dict[str, Any], is_ask: np.ndarray, as_arrow: bool) -> Any:
-    sm = meta["side_meta"]
-    lg = sm["type"]
-    b = T.base_type(lg)
-    if b == "bool":
-        vals = np.where(is_ask, bool(sm["ask"]), bool(sm["bid"]))
-        return _cast_outer(pa.array(vals), sm.get("outer")) if as_arrow else vals
-    if b in T._INT_TYPES:
-        vals = np.where(is_ask, sm["ask"], sm["bid"]).astype(b)
-        return _cast_outer(pa.array(vals), sm.get("outer")) if as_arrow else vals
-    if "binary" in T.dict_value_type(lg) or "binary" in lg:
-        words = np.array([str(sm["bid"]).encode("utf-8"), str(sm["ask"]).encode("utf-8")], dtype=object)
-    else:
-        words = np.array([sm["bid"], sm["ask"]], dtype=object)
-    if as_arrow:
-        d = pa.array([sm["bid"], sm["ask"]], type=pa.string())
-        target = T.arrow_type(lg)
-        if not pa.types.is_dictionary(target):
-            out = d.take(pa.array(is_ask.astype(np.int8)))
-            return _cast_outer(out.cast(target) if out.type != target else out, sm.get("outer"))
-        out = pa.DictionaryArray.from_arrays(pa.array(is_ask.astype(np.int8)), d)
-        out = out.cast(target) if pa.types.is_dictionary(target) else out.cast(pa.string()).cast(target)
-        return _cast_outer(out, sm.get("outer"))
-    return words.take(is_ask.view(np.uint8) if is_ask.dtype == np.bool_ else is_ask.astype(np.intp))
-
-
-def _wide_level_names(meta: dict[str, Any]) -> set[str]:
-    return {d[k] for d in meta["bids"] + meta["asks"] for k in ("px", "qt")}
-
-
-def _requested(f: _File, natural: list[str], columns: Iterable[str] | None) -> list[str]:
-    if columns is None:
-        return natural
-    req = list(columns)
-    known = set(natural)
-    for nm in req:
-        if nm not in known:
-            raise KeyError(f"no column named {nm!r}; available: {natural}")
-    if len(set(req)) != len(req):
-        raise ValueError("`columns` lists a name twice")
-    return req
-
-
-def _wide_parts(f: _File, r: _Result, msg: list[str], lvl: list[str], as_arrow: bool) -> dict[str, Any]:
-    """Message columns and the unfolded level columns of a wide book from a levels-view result."""
-    meta = f.book
-    assert meta is not None
-    parts = {}
-    by = {o.name.decode("utf-8"): o for o in r.cols}
-    for nm in msg:
-        lg, outer = f.logical(int(by[nm].column))
-        parts[nm] = _to_arrow(r, by[nm], lg, outer) if as_arrow else _to_numpy(r, by[nm], lg)
-    if lvl:
-        px = _values(r, by[meta["price"]]) if meta["price"] in by else None
-        qt = _values(r, by[meta["qty"]]) if meta["qty"] in by else None
-        parts.update(_unfold_wide(meta, lvl, px, qt, r.counts(0), r.counts(1), as_arrow))
-    return parts
-
-
-def _wide_stored(meta: dict[str, Any], msg: list[str], lvl: list[str]) -> list[str]:
-    levels = meta["bids"] + meta["asks"]
-    return msg + [meta[k] for k, tag in (("price", "px"), ("qty", "qt")) if any(d[tag] in lvl for d in levels)]
 
 
 def read(
@@ -2095,36 +1152,21 @@ def read(
             r = _core_read(f, None, start, end, view=AURA_VIEW_DEPTH, depth=int(depth), threads=threads,
                            verify_crc=verify_crc, flags=_flags(False, as_float))
             return _wrap(f, r, False)
-        book = f.book if (f.book is not None and f.ngroups == 2 and not nested) else None
-        layout = book.get("layout") if book else None
-        natural = f.natural() if book else [f.names[i] for i in f.order()]
-        req = _requested(f, natural, columns)
-        flags = _flags(as_arrow, as_float)
+        # a book of updates or a wide snapshot table reads as the table it was (the core rebuilds it); a book's
+        # messages and levels apart with nested=True, or for a book written as messages and levels
+        levels = f.ngroups > 0 and (nested or f.layout == "nested")
+        view = AURA_VIEW_LEVELS if levels else AURA_VIEW_TABLE
         keep: list[Any] = []
-        if layout == "wide":
-            levels = _wide_level_names(book)  # type: ignore[arg-type]
-            msg = [nm for nm in req if nm not in levels]
-            lvl = [nm for nm in req if nm in levels]
-            preds = _predicates(where, keep, book, AURA_VIEW_LEVELS) if where else None
-            r = _core_read(f, _wide_stored(book, msg, lvl), start, end, view=AURA_VIEW_LEVELS, flags=flags,  # type: ignore[arg-type]
-                           threads=threads, verify_crc=verify_crc, where=preds)
-            parts = _wide_parts(f, r, msg, lvl, as_arrow)
-            result = {nm: parts[nm] for nm in req}
-            return (pa.table(result) if result else pa.table({})) if as_arrow else result
-        side = book["side"] if layout == "flat" else None  # type: ignore[index]
-        view = AURA_VIEW_TABLE if (layout == "flat" or f.ngroups == 0) else AURA_VIEW_LEVELS
-        preds = _predicates(where, keep, book, view) if where else None
-        r = _core_read(f, [nm for nm in req if nm != side], start, end, view=view, flags=flags, threads=threads,
-                       verify_crc=verify_crc, where=preds)
-        cols = _wrap(f, r, as_arrow)
-        result = {nm: _rebuild_side(book, r.groups().view(np.bool_), as_arrow) if nm == side else cols[nm]  # type: ignore[arg-type]
-                  for nm in req}
-        if f.ngroups > 0 and layout != "flat" and (columns is None or _counts):
+        preds = _predicates(where, keep) if where else None
+        r = _core_read(f, list(columns) if columns is not None else None, start, end, view=view,
+                       flags=_flags(as_arrow, as_float), threads=threads, verify_crc=verify_crc, where=preds)
+        result = _wrap(f, r, as_arrow)
+        if levels and (columns is None or _counts):
             for g in range(f.ngroups):
                 gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
                 result[f"_{gn}_count"] = pa.array(r.counts(g)) if as_arrow else r.counts(g)
         if as_arrow:
-            if f.ngroups > 0 and layout != "flat" and len({len(v) for v in result.values()}) > 1:
+            if levels and len({len(v) for v in result.values()}) > 1:
                 raise AuraError(
                     "a two-level file read with nested=True has message and level columns of different "
                     "lengths and cannot be one Arrow table; use as_arrow=False, or select columns of one level"
@@ -2222,30 +1264,16 @@ def scan(
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
     threads = _check_threads(threads)
     where = dict(where) if where else None
+    cols = list(columns) if columns is not None else None
     with _File(source, verify_crc) as f:  # fail now, not at the first next()
-        plan = _scan_plan(f, list(columns) if columns is not None else None)
-        f.lib.aura_scan_close(_scan_open(f, plan[0], start, end, where, 0, 1, verify_crc, []))
-    return _scan_blocks(source, plan, start, end, where, as_arrow, as_float, threads, verify_crc)
+        f.lib.aura_scan_close(_scan_open(f, cols, start, end, where, 0, 1, verify_crc, []))
+    return _scan_blocks(source, cols, start, end, where, as_arrow, as_float, threads, verify_crc)
 
 
-def _scan_plan(f: _File, columns: list[str] | None) -> tuple[list[str], list[str], list[str], list[str]]:
-    """(stored columns to decode, output names, message names, level names) of a scan."""
-    wide = f.book if (f.book is not None and f.book.get("layout") == "wide" and f.ngroups == 2) else None
-    natural = list(wide["order"]) if wide is not None else [f.names[i] for i in f.order()]
-    req = _requested(f, natural, columns)
-    if wide is None:
-        return req, req, [], []
-    levels = _wide_level_names(wide)
-    msg = [nm for nm in req if nm not in levels]
-    lvl = [nm for nm in req if nm in levels]
-    return _wide_stored(wide, msg, lvl), req, msg, lvl
-
-
-def _scan_open(f: _File, stored: list[str], start: Any, end: Any, where: dict[str, Any] | None, flags: int,
+def _scan_open(f: _File, cols: list[str] | None, start: Any, end: Any, where: dict[str, Any] | None, flags: int,
                threads: int, verify_crc: bool, keep: list[Any]) -> c_void_p:
-    view = AURA_VIEW_LEVELS if f.ngroups else AURA_VIEW_TABLE
-    preds = _predicates(where, keep, f.book if f.ngroups == 2 else None, view) if where else None
-    o = _options(stored, start, end, view, flags, threads, verify_crc, keep, where=preds)
+    preds = _predicates(where, keep) if where else None
+    o = _options(cols, start, end, AURA_VIEW_TABLE, flags, threads, verify_crc, keep, where=preds)
     sc = c_void_p()
     rc = f.lib.aura_scan_open(byref(sc), f.ptr, byref(o))
     if rc != 0:
@@ -2253,17 +1281,15 @@ def _scan_open(f: _File, stored: list[str], start: Any, end: Any, where: dict[st
     return sc
 
 
-def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[str]], start: Any, end: Any,
-                 where: dict[str, Any] | None, as_arrow: bool, as_float: bool, threads: int,
-                 verify_crc: bool) -> Iterator[Any]:
-    stored, req, msg, lvl = plan
+def _scan_blocks(source: Any, cols: list[str] | None, start: Any, end: Any, where: dict[str, Any] | None,
+                 as_arrow: bool, as_float: bool, threads: int, verify_crc: bool) -> Iterator[Any]:
     f = _File(source, verify_crc)
     sc = c_void_p()
     try:
         keep: list[Any] = []
         flags = _flags(as_arrow, as_float)
-        sc = _scan_open(f, stored, start, end, where, flags, threads, verify_crc, keep)
-        wide = msg or lvl
+        sc = _scan_open(f, cols, start, end, where, flags, threads, verify_crc, keep)
+        levels = f.ngroups > 0 and f.layout != "wide"  # a book's blocks as messages and levels (the core's scan)
         res, blk = c_void_p(), c_int64()
         while True:
             rc = f.lib.aura_scan_next(sc, byref(res), byref(blk))
@@ -2272,13 +1298,12 @@ def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[
             if rc == 0:
                 break
             r = _Result(f.lib, res, flags, owned=False)
-            parts = _wide_parts(f, r, msg, lvl, as_arrow) if wide else _wrap(f, r, as_arrow)
-            out = {nm: parts[nm] for nm in req}
-            if not wide:
+            out = _wrap(f, r, as_arrow)
+            if levels:
                 for g in range(f.ngroups):
                     gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
                     out[f"_{gn}_count"] = pa.array(r.counts(g)) if as_arrow else r.counts(g)
-            if as_arrow and (f.ngroups == 0 or wide):
+            if as_arrow and not levels:
                 yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
             else:
                 yield out
@@ -2288,31 +1313,60 @@ def _scan_blocks(source: Any, plan: tuple[list[str], list[str], list[str], list[
         f.close()
 
 
-def _table_columns_info(f: _File, book: dict[str, Any], stored: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Column descriptions of the table ``read`` returns from a book file, in its order. Columns that exist
-    only in the book's form (the side of a flat table, the level columns of a wide one) say what they are
-    rebuilt from and have no ``compressed_bytes`` of their own; ``stored_columns`` has those."""
-    by = {c["name"]: c for c in stored}
-    out: list[dict[str, Any]] = []
-    levels = {}
-    if book.get("layout") == "wide":
-        for g, side in (("bids", "bid"), ("asks", "ask")):
-            for j, d in enumerate(book[g]):
-                levels[d["px"]] = (book["price"], side, j)
-                levels[d["qt"]] = (book["qty"], side, j)
-    for nm in book["order"]:
-        if nm in levels:
-            src, side, j = levels[nm]
-            s = by[src]
-            out.append({**s, "name": nm, "stored_as": src, "side": side, "depth_index": j,
-                        "compressed_bytes": None, "nullable": book.get("missing") is not None})
-        elif book.get("layout") == "flat" and nm == book.get("side"):
-            out.append({"name": nm, "type": book["side_meta"]["type"], "storage": "group", "decimals": None,
-                        "nullable": False, "exceptions": False, "level": "level", "predictor": None, "refers_to": [],
-                        "context": None, "stored_as": "group counts", "compressed_bytes": None})
-        elif nm in by:
-            out.append(by[nm])
+_ROLE_NAMES = {ROLE_SIDE: "side", ROLE_PRICE: "price", ROLE_QTY: "quantity", ROLE_SNAPSHOT: "snapshot",
+               ROLE_MESSAGE: "message", ROLE_LEVEL: "level", ROLE_CLEAR: "clear", ROLE_LEVEL_VALUE: "level value",
+               ROLE_TIME: "time"}
+
+
+def _book_roles(f: _File) -> dict[str, str]:
+    """Each role of a book with how it came to be: "'col' stated", "'col' found", "none stated", "none found"."""
+    how = lambda role: "found" if role & ROLE_FOUND else "stated"  # noqa: E731
+    flags = int(f.sc.book_flags)
+    out: dict[str, str] = {}
+    cols = [f.sc.columns[i] for i in range(f.ncolumns)]
+    by_role = {c.role & ROLE_MASK: (i, c) for i, c in enumerate(cols) if c.role}
+    if f.ts_idx is not None:
+        out["time"] = f"'{f.names[f.ts_idx]}' {how(cols[f.ts_idx].role)}"
+    else:
+        out["time"] = "none stated" if flags & BOOK_NO_TIME else "none found"
+    if f.layout == "flat":
+        e = f.derived[0]
+        out["side"] = f"'{e.name.decode('utf-8', errors='replace')}' {how(e.role)}"
+        for r, k in ((ROLE_PRICE, "price"), (ROLE_QTY, "quantity")):
+            i, c = by_role[r]
+            out[k] = f"'{f.names[i]}' {how(c.role)}"
+        if ROLE_SNAPSHOT in by_role:
+            i, c = by_role[ROLE_SNAPSHOT]
+            out["snapshot flag"] = f"'{f.names[i]}' {how(c.role)}"
+        else:
+            out["snapshot flag"] = "none stated" if flags & BOOK_NO_SNAPSHOT else "none found"
+    else:  # a wide snapshot table: the level columns by their names
+        out["levels"] = f"{len(f.derived)} level columns " + ("found" if f.derived[0].role & ROLE_FOUND else "stated")
     return out
+
+
+def _table_columns_info(f: _File, stored: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Column descriptions of the table ``read`` returns from a book file, in its order. Columns rebuilt from the
+    book (the side of an update table, the level columns of a wide one) say what they are rebuilt from and have no
+    ``compressed_bytes`` of their own; ``stored_columns`` has those."""
+    by = {c["name"]: c for c in stored}
+    entries: list[tuple[int, dict[str, Any]]] = []
+    for i in range(f.ncolumns):
+        if not f.sc.columns[i].role & ROLE_HIDDEN:
+            entries.append((int(f.sc.columns[i].position), by[f.names[i]]))
+    for e in f.derived:
+        name = e.name.decode("utf-8", errors="replace")
+        if e.role & ROLE_MASK == ROLE_SIDE:
+            d = {"name": name, "type": T.logical_of(e.logical)[0], "storage": "group", "decimals": None,
+                 "nullable": False, "exceptions": False, "level": "level", "predictor": None, "refers_to": [],
+                 "context": None, "stored_as": "group counts", "compressed_bytes": None, "role": "side"}
+        else:
+            src = by[f.names[e.column]]
+            d = {**src, "name": name, "stored_as": src["name"], "side": "ask" if e.group else "bid",
+                 "depth_index": int(e.level), "compressed_bytes": None, "nullable": e.missing == AURA_MISSING_NULL,
+                 "role": "level value"}
+        entries.append((int(e.position), d))
+    return [d for _, d in sorted(entries, key=lambda x: x[0])]
 
 
 def _value_of(v: Any) -> Any:
@@ -2358,11 +1412,12 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
                 "refers_to": refs,
                 "context": name(3, int(sl.ctx_mode)).decode(),
                 "compressed_bytes": int(sizes[i]),
+                "role": _ROLE_NAMES.get(sl.role & ROLE_MASK),
             })
-        flat_book = f.book is not None and f.book.get("layout") == "flat"
+        flat_book = f.layout == "flat"
         stored = cols
-        if f.book is not None and f.book.get("layout") in ("flat", "wide") and f.ngroups == 2:
-            cols = _table_columns_info(f, f.book, cols)
+        if f.derived:
+            cols = _table_columns_info(f, cols)
         out = {
             "rows": int(fi.level_rows) if flat_book else int(fi.rows),
             "columns": cols,
@@ -2378,8 +1433,10 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         if f.ngroups > 0:
             out["messages"] = int(fi.rows)
             out["levels"] = int(fi.level_rows)
-            out["book_layout"] = (f.book or {}).get("layout", "nested")
+            out["book_layout"] = f.layout
             out["stored_columns"] = stored
+        if f.derived:
+            out["book_roles"] = _book_roles(f)
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out

@@ -182,7 +182,7 @@ def test_depth_reads_never_return_a_null_time():
         for i in range(2):
             w[f"{s}_{i}_price"] = pa.array(np.full(n, v + i) + (np.arange(n) % 2) * (0.5 if s == "ask" else -0.5))
             w[f"{s}_{i}_size"] = pa.array(np.arange(n) + 1.0)
-    b = aura.write_bytes(pa.table(w), ts="ts")
+    b = aura.write_bytes(pa.table(w), ts="ts", fold=True)
     assert aura.info(b)["order_book"]
     d = aura.read(b, depth=1, start=-5, end=12)
     assert d["ts"].tolist() == [-3, 2, 5, 9] and d["bid_px"].shape == (4, 1)

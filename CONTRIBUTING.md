@@ -52,6 +52,8 @@ call and which sections of `docs/SPEC.md` it implements.
 | `block_decode.c` | `decode_block`, its scratch and the depth sinks; `decode_block_isa` picks the pass. |
 | `threading.c` | The persistent thread pool and the per-thread decode scratch. |
 | `writer.c` | The container writer (`AuraWriter`), string dictionary encoding, and the file of a writer on a path (hidden temporary file, sync, rename). |
+| `typed_writer.c` | The typed writer (`aura_writer_open` / `aura_writer_write_named`): columns by name and logical type, the representation step, conversion to lanes. |
+| `book_input.c` | Order books through the typed writer: roles stated or found, messages, the wide fold, derived columns (docs/SPEC.md 7.9). |
 | `container.c` | Container parsing, file open (and why it failed), metadata, dictionaries, the time column's order. |
 | `reader.c` | The stored-form read paths (`aura_file_read_blocks`, the depth view, replay arrays), text materialization, the block buffer and the scanner. |
 | `read_surface.c` | The read surface of the bindings: `aura_read` / `aura_scan_*` (typed outputs in buffers the result owns), time windows, file facts. |

@@ -100,6 +100,63 @@ def _declare(lib):
 
 
 
+
+# ---------------------------------------------------------------- the explicit-schema writer (C users; no binding uses it)
+class AuraColInC(Structure):
+    _fields_ = [
+        ("data", c_void_p),
+        ("nulls", POINTER(c_uint8)),
+        ("input_is_f64", c_uint8),
+        ("hi", c_void_p),
+    ]
+
+
+def _declare_writer(lib):
+    from ctypes import c_uint16
+    AuraSchemaC = C.AuraSchemaC
+    lib.aura_schema_init.argtypes = [POINTER(AuraSchemaC)]
+    lib.aura_schema_init.restype = None
+
+    lib.aura_schema_add_column.argtypes = [
+        POINTER(AuraSchemaC), c_char_p, c_uint8, c_uint8, c_uint8,
+        c_uint8, c_uint8, c_uint16, c_uint16, c_uint8, c_uint16,
+    ]
+    lib.aura_schema_add_column.restype = c_int
+
+    lib.aura_writer_open_file.argtypes = [POINTER(c_void_p), c_char_p, POINTER(AuraSchemaC)]
+    lib.aura_writer_open_file.restype = c_int
+    lib.aura_writer_open_buf.argtypes = [POINTER(c_void_p), POINTER(AuraSchemaC)]
+    lib.aura_writer_open_buf.restype = c_int
+    lib.aura_writer_set_meta.argtypes = [c_void_p, c_char_p, POINTER(c_uint8), c_uint32]
+    lib.aura_writer_set_meta.restype = c_int
+    if hasattr(lib, "aura_writer_intern"):
+        lib.aura_writer_intern.argtypes = [c_void_p, c_uint32, c_void_p, c_void_p, c_int64, c_void_p]
+        lib.aura_writer_intern.restype = c_int
+    lib.aura_writer_write_batch.argtypes = [
+        c_void_p, c_int64, c_int64, POINTER(POINTER(c_int64)), POINTER(AuraColInC),
+    ]
+    lib.aura_writer_write_batch.restype = c_int
+    lib.aura_f64_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
+    lib.aura_f64_decimal_scale.restype = c_uint8
+    lib.aura_f32_decimal_scale.argtypes = [c_void_p, c_void_p, c_int64]
+    lib.aura_f32_decimal_scale.restype = c_uint8
+    lib.aura_f64_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
+    lib.aura_f64_first_inexact.restype = c_int64
+    lib.aura_f32_first_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
+    lib.aura_f32_first_inexact.restype = c_int64
+    lib.aura_f64_round_scale.argtypes = [c_void_p, c_void_p, c_int64, c_uint32]
+    lib.aura_f64_round_scale.restype = c_uint8
+    lib.aura_f32_round_scale.argtypes = [c_void_p, c_void_p, c_int64, c_uint32]
+    lib.aura_f32_round_scale.restype = c_uint8
+    lib.aura_f64_plan_scale.argtypes = [c_void_p, c_void_p, c_int64, POINTER(c_int64)]
+    lib.aura_f64_plan_scale.restype = c_uint8
+    lib.aura_f64_count_inexact.argtypes = [c_void_p, c_void_p, c_int64, c_uint8]
+    lib.aura_f64_count_inexact.restype = c_int64
+
+
+_declare_writer(L)
+C.AuraColInC = AuraColInC  # tests refer to it as aura._core.AuraColInC
+
 _declare(L)
 for _name in ("AuraMaskC", "AuraBlockInfoC", "AuraColOutC", "AURA_MASK_WORDS",
               "AURA_TEXT_UUID", "AURA_OUT_F64", "AURA_OUT_BITMAP_VALS", "AURA_OUT_BITMAP_NULLS"):
@@ -387,9 +444,33 @@ def header_columns(header, ncolumns):
         elif form == 3:  # UUID: the spelling
             p += 1
         for k, w in (("kind", 1), ("axis", 1), ("scale", 1), ("flags", 1), ("pred", 1), ("ref_a", 2), ("ref_b", 2),
-                     ("ctx", 1), ("ctx_column", 2), ("cond_column", 2)):
+                     ("ctx", 1), ("ctx_column", 2), ("cond_column", 2), ("role", 1)):
             c[k] = p; p += w
         cols.append(c)
+    nd, p = uv(h, p)  # the derived columns of a book (docs/SPEC.md 7.9)
+    for _ in range(nd):
+        ln, p = uv(h, p); p += ln
+        _, p = uv(h, p)
+        t = h[p]; p += 1
+        if t == 14:
+            p += 1; ln, p = uv(h, p); p += ln
+        elif t in (17, 18, 19):
+            p += 1
+        elif t == 13:
+            p += 2
+        elif t == 22:
+            _, p = uv(h, p)
+        hold = h[p]; p += 1
+        if hold == 3:
+            p += 2
+        role = h[p] & 0x3F; p += 1  # without the found bit (0x40)
+        if role == 1:  # the side: the bid and the ask value
+            for _ in range(2):
+                ln, p = uv(h, p); p += ln
+        else:  # a level value: column, group, level, missing
+            p += 3; _, p = uv(h, p); p += 1
+    if nd:
+        p += 1  # the book flags
     assert p == len(h), (p, len(h))
     return ts_at, cols
 

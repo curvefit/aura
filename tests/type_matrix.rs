@@ -206,6 +206,37 @@ fn rust_writes_the_bytes_python_writes() {
     }
     let rel = aura::write_to_vec(&batch(relations())).unwrap();
     assert_eq!(sha256_hex(&rel), want("relations"), "the related columns");
+    // a book through the book input, no role stated (python/tests/test_typed.py::book_table)
+    let n = 3000i64;
+    let side: Vec<&str> = (0..n)
+        .map(|m| if m % 2 == 0 { "bid" } else { "ask" })
+        .collect();
+    let price: Vec<f64> = (0..n)
+        .map(|m| {
+            if m % 2 == 0 {
+                100.0 - ((m * 7) % 13) as f64 * 0.25
+            } else {
+                101.0 + ((m * 5) % 11) as f64 * 0.25
+            }
+        })
+        .collect();
+    let book = Batch::new(vec![
+        (
+            "ts",
+            Column::Int64((0..n).map(|m| 1_700_000_000_000 + (m / 2) * 250).collect()),
+        ),
+        ("side", Column::strings(side)),
+        ("price", Column::raw_f64(price)),
+        ("qty", Column::Int64((0..n).map(|m| (m * 5) % 9).collect())),
+    ])
+    .unwrap();
+    let bytes =
+        aura::write_to_vec_with(&book, &WriteOptions::new().book(aura::Book::new())).unwrap();
+    assert_eq!(
+        sha256_hex(&bytes),
+        want("book"),
+        "a book through the book input"
+    );
 }
 
 fn unhex(h: &str) -> Vec<u8> {

@@ -233,6 +233,8 @@ struct AuraWriter {
     char          *target;     /* a writer on a path: the file finish replaces, and the temporary file written */
     char          *tmp;        /*   until then (NULL once renamed) */
     int            no_fsync;   /* AURA_W_NO_FSYNC */
+    AuraDerived   *derived;    /* schema.num_derived columns a book rebuilds (docs/SPEC.md 7.9), set by the book input */
+    int            batch_ends_block; /* the book input's batch ends where a block ends (block_extent of all its rows) */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -249,9 +251,7 @@ static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
 
 /* The caller's position and logical type of a column (docs/SPEC.md 3.3): position, type, the type's
    parameters, the holding hint. A decimal's scale is the column's scale field. */
-static void bw_logical(BufW *hw, const AuraColumn *sl) {
-    const AuraLogical *lg = &sl->logical;
-    bw_uv(hw, sl->position);
+static void bw_logical_type(BufW *hw, const AuraLogical *lg) {
     bw_u8(hw, lg->type);
     switch (lg->type) {
     case AURA_T_TIMESTAMP: bw_u8(hw, lg->unit); bw_str(hw, lg->tz); break;
@@ -262,6 +262,11 @@ static void bw_logical(BufW *hw, const AuraColumn *sl) {
     }
     bw_u8(hw, lg->hold);
     if (lg->hold == AURA_HOLD_DICT) { bw_u8(hw, lg->dict_index); bw_u8(hw, lg->dict_ordered); }
+}
+
+static void bw_logical(BufW *hw, const AuraColumn *sl) {
+    bw_uv(hw, sl->position);
+    bw_logical_type(hw, &sl->logical);
     /* text stored as numbers (1.6): the form and its parameters */
     bw_u8(hw, sl->text_form);
     if (sl->text_form == AURA_TEXT_TEMPLATE) {
@@ -276,6 +281,7 @@ static void bw_logical(BufW *hw, const AuraColumn *sl) {
 
 static int writer_write_header(AuraWriter *w) {
     int rc = validate_schema(&w->schema);
+    if (rc == AURA_OK) rc = validate_derived(&w->schema, w->derived, w->schema.num_derived);
     if (rc != AURA_OK) return rc;
 
     BufW hw = {0};
@@ -307,7 +313,26 @@ static int writer_write_header(AuraWriter *w) {
         bw_u8(&hw, sl->ctx_mode);
         bw_u16le(&hw, sl->ctx_column);
         bw_u16le(&hw, sl->cond_column);
+        bw_u8(&hw, sl->role);
     }
+    /* the derived columns of a book (7.9) */
+    bw_uv(&hw, w->schema.num_derived);
+    for (uint32_t k = 0; k < w->schema.num_derived; k++) {
+        const AuraDerived *e = &w->derived[k];
+        bw_str(&hw, e->name);
+        bw_uv(&hw, e->position);
+        bw_logical_type(&hw, &e->logical);
+        bw_u8(&hw, e->role);
+        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
+            for (int v = 0; v < 2; v++) { bw_uv(&hw, e->value_len[v]); bw_bytes(&hw, e->value[v], e->value_len[v]); }
+        } else {
+            bw_u16le(&hw, e->column);
+            bw_u8(&hw, e->group);
+            bw_uv(&hw, e->level);
+            bw_u8(&hw, e->missing);
+        }
+    }
+    if (w->schema.num_derived) bw_u8(&hw, w->schema.book_flags); /* what the caller stated there is none of */
     if (hw.err) { free(hw.data); return hw.err; }
 
     uint8_t prefix[16];
@@ -696,11 +721,29 @@ static int writer_apply_order(AuraWriter *w, const uint32_t *perm, AuraColIn *co
    holds block_target messages or the next message would overflow the level budget. With final == 0 the last,
    incomplete block is left alone; *p_end / *c_end report where coding stopped. The first block triggers the
    AUTO plan (on these arrays, which start at row 0 in that case) and the header. */
+/* The block that starts at message p0: block_target messages, or fewer when the next message would take it over
+   the level budget (max(4 * block_target, 262144) level rows; a single message may exceed it); *bp messages, *bc
+   level rows. The book input cuts its batches with it (book_input.c), so that they end where blocks end. */
+static void block_extent(const AuraSchema *s, int64_t parent_rows, const int64_t *const *group_counts, int64_t p0,
+                         int64_t *bp_out, int64_t *bc_out) {
+    const int64_t target_p = (int64_t)s->block_target;
+    const int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
+    int64_t bp = 0, bc = 0;
+    while (p0 + bp < parent_rows && bp < target_p) {
+        int64_t msg_c = 0;
+        for (int g = 0; g < s->num_groups; g++) msg_c += group_counts[g][p0 + bp];
+        if (bp > 0 && bc + msg_c > target_c) break;
+        bp++;
+        bc += msg_c;
+    }
+    *bp_out = bp;
+    *bc_out = bc;
+}
+
 static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                        const int64_t *const *group_counts, const AuraColIn *cols,
                        int64_t p0, int64_t c0, int final, int64_t *p_end, int64_t *c_end) {
     int64_t target_p = (int64_t)w->schema.block_target;
-    int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
 
     while (p0 < parent_rows) {
         if (w->schema.num_groups == 0 && w->header_written && w->hints_ready) {
@@ -748,15 +791,10 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         if (w->schema.num_groups == 0) {
             bp = (parent_rows - p0 < target_p) ? (parent_rows - p0) : target_p;
         } else {
-            while (p0 + bp < parent_rows && bp < target_p) {
-                int64_t msg_c = 0;
-                for (int g = 0; g < w->schema.num_groups; g++) msg_c += group_counts[g][p0 + bp];
-                if (bp > 0 && bc + msg_c > target_c) break;
-                bp++;
-                bc += msg_c;
-            }
+            block_extent(&w->schema, parent_rows, group_counts, p0, &bp, &bc);
         }
-        if (!final && bp < target_p && p0 + bp == parent_rows) break;
+        /* a block that ends with the rows may grow with the next batch, unless the caller knows it ends there */
+        if (!final && bp < target_p && p0 + bp == parent_rows && !w->batch_ends_block) break;
 
         if (!w->header_written) {
             int need_auto = 0;
@@ -766,8 +804,9 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
             if (need_auto) {
                 /* The typed writer owns the column order (the file keeps each column's position), so the planner
                    may change it there; the rows given here, the staged rows and the per-column state follow */
-                uint32_t *perm = w->typed ? (uint32_t *)malloc(sizeof(uint32_t) * w->schema.num_columns) : NULL;
-                if (w->typed && !perm) return AURA_ERR_NOMEM;
+                const int own_order = w->typed && !typed_is_book(w->typed); /* a book keeps its column order (7.9) */
+                uint32_t *perm = own_order ? (uint32_t *)malloc(sizeof(uint32_t) * w->schema.num_columns) : NULL;
+                if (own_order && !perm) return AURA_ERR_NOMEM;
                 int reordered = 0;
                 int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered);
                 if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
@@ -1154,6 +1193,7 @@ void aura_writer_close(AuraWriter *w) {
     free(w->blk_buf.data);
     for (int k = 0; k < WRITE_WAVE_MAX; k++) free(w->wave_bufs[k].data);
     free(w->blocks);
+    free(w->derived);
     wbook_free(&w->book);
     for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) wdict_free(&w->dicts[i]);

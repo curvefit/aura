@@ -208,7 +208,7 @@ def test_extreme_steps_and_prices_round_trip():
 
 def test_book_seed_with_levels_almost_2_64_ticks_apart():
     """The block-start seed stores resting prices as gaps; levels further apart than INT64_MAX must wrap, not
-    overflow (UBSan: signed integer overflow in bht_write_seed)."""
+    overflow (UBSan: signed integer overflow in the writer's starting-book encoder)."""
     S = schema([dict(name="ts", kind=0), dict(name="price", kind=0, axis=1, op=LADDER),
                 dict(name="qty", kind=0, axis=1, op=STATE, ra=1)], num_groups=2, key_mode=C.AURA_KEY_GROUP_PRICE,
                block_target=1)

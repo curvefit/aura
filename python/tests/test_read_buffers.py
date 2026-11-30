@@ -110,7 +110,7 @@ def _book_table(n_msgs: int, seed: int = 5) -> pa.Table:
 def test_flat_book_reads_repeat_message_columns_in_the_core(tmp_path):
     t = _book_table(3000)
     p = tmp_path / "b.aura"
-    aura.write_book(p, t, block_size=256)
+    aura.write_book(p, t, block_size=256, snapshot=False)  # 'flag' is no snapshot flag
     assert aura.read(p, as_arrow=True).equals(t)
     for threads in (1, 3):
         got = aura.read(p, threads=threads)
@@ -138,9 +138,11 @@ def test_book_views_of_the_core():
     # the table view of a book: its level rows with the message columns repeated and each row's group, the
     # same rows as the levels view; a window and a row selection keep whole rows
     t = _book_table(400, seed=9)
-    buf = aura.write_book(None, t, block_size=64)
+    buf = aura.write_book(None, t, block_size=64, snapshot=False)
     with aura._File(buf, True) as f:
-        msg = [nm for nm in f.names if f.sc.columns[f.names.index(nm)].axis == 0]
+        # the message columns of the caller's table (not the book's own hidden clear flag)
+        msg = [nm for nm in f.names if f.sc.columns[f.names.index(nm)].axis == 0 and
+               not f.sc.columns[f.names.index(nm)].role & aura.ROLE_HIDDEN]
         flags = aura._flags(False, True)
         flat = aura._core_read(f, msg + ["price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags)
         lev = aura._core_read(f, msg + ["price"], None, None, view=aura.AURA_VIEW_LEVELS, flags=flags)
@@ -152,21 +154,18 @@ def test_book_views_of_the_core():
         np.testing.assert_array_equal(a["price"], b["price"])
         want = np.concatenate([np.repeat([0, 1], [x, y]) for x, y in zip(lev.counts(0), lev.counts(1))])
         np.testing.assert_array_equal(flat.groups(), want)
-        # the core's filter in the table view: a message column and the group of each row (the side)
+        # the core's filter in the table view: a message column and the side (a derived column, docs/SPEC.md 7.9)
         seqs = np.unique(np.ma.getdata(a["seq"]))[::3]
         keep = np.isin(np.ma.getdata(a["seq"]), seqs) & (want == 1)
         k: list = []
-        preds = (aura.AuraPredicateC * 2)()
-        preds[0] = aura._predicates({"seq": seqs.tolist()}, k)[0]
-        one = (aura.AuraValueC * 1)(aura.AuraValueC(kind=aura.AURA_V_INT, i=1))
-        preds[1].kind, preds[1].values, preds[1].nvalues = aura.AURA_PRED_GROUP, one, 1
+        preds = aura._predicates({"seq": seqs.tolist(), "side": "ask"}, k)
         sel = aura._core_read(f, ["seq", "price"], None, None, view=aura.AURA_VIEW_TABLE, flags=flags, where=preds)
         c = aura._wrap(f, sel, False)
         assert keep.any() and not keep.all()
         np.testing.assert_array_equal(c["price"], a["price"][keep])
         np.testing.assert_array_equal(c["seq"], a["seq"][keep])
         np.testing.assert_array_equal(sel.groups(), want[keep])
-        with pytest.raises(ValueError, match="table view"):
+        with pytest.raises(KeyError, match="side"):  # the levels view has no side column
             aura._core_read(f, ["seq"], None, None, view=aura.AURA_VIEW_LEVELS, where=preds)
     with aura._File(aura.write_bytes(_table(1000)), True) as g:
         with pytest.raises(aura.AuraError, match="levels view"):
@@ -254,7 +253,7 @@ def test_flat_books_with_long_messages_repeat_their_message_columns(tmp_path):
     ts, seq, note, flag, side, price, qty = map(list, zip(*rows))
     t = pa.table({"ts": pa.array(ts, pa.timestamp("ms")), "seq": pa.array(seq, pa.int64()),
                   "note": pa.array(note, pa.float64()), "flag": flag, "side": side, "price": price, "qty": qty})
-    raw = aura.write_book(None, t, block_size=64)
+    raw = aura.write_book(None, t, block_size=64, snapshot=False)  # "flag" is no snapshot flag
     assert aura.read(raw, as_arrow=True).equals(t)
     lo, hi = 1_700_000_000_050, 1_700_000_000_120
     tv = np.array(ts, np.int64)

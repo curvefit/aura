@@ -54,7 +54,9 @@ The core's own apply (`rarr_rows` in `csrc/core/book_replay.c`, used by the dept
 calls below) keeps both bests as indexes and gives them, with their sizes, after every row. In the AVX2 pass it
 takes 8 rows per step with both sides in one register of 16-bit lanes: a row that rests below its side's best
 lowers it through a running minimum, the size at the best after each row is a running maximum of positions, and
-the only branch is a row that empties a best (the walk upward then reads 8 sizes per load). Fewer than 8 rows, the
+the only branch is a row that empties a best. That rare step is a function of its own, out of the loop: it walks
+upward (8 sizes per load), also applies the next rows of the step that each empty the new best, and the step
+restarts after them; the loop itself keeps everything in registers. Fewer than 8 rows, the
 scalar pass (`AURA_ISA=scalar`) and blocks with 32-bit indexes or 64-bit sizes go one row at a time: one store,
 the row's side from its index, one rare branch for a row that beats or empties its side's best.
 
@@ -227,14 +229,18 @@ Ryzen 7 5800X, 9 rounds, median, machine shared with other jobs at load average 
 |---|---|---|---|---|
 | DBN records, plain loop (`replay_mbo`) | 56 | 21.8 | 29.6 | 0.250 |
 | DBN records, no side branch, multiply for divide, eight at a time (`replay_mbo_fast`) | 56 | 23.1 | 67.0 | 0.036 |
-| Aura replay arrays, batched: `aura_replay_book_rows`, best bid and ask with sizes after every update | 6 | 6.1 | 18.7 | 0.019 |
+| Aura replay arrays, batched: `aura_replay_book_rows`, best bid and ask with sizes after every update (see below) | 6 | 6.6 | 12.7 | 0.020 |
 | Aura replay arrays, one by one: `aura_step`, then the four best values read and used | 6 | 4.9 | 24.4 | 0.021 |
 | Aura replay arrays, one by one, levels only (`aura_step_levels`) | 6 | 4.0 | 17.3 | 0.022 |
 | Aura replay arrays, apply only (`book[index] = size`) | 6 | 1.9 | 6.1 | 0.000 |
 
-Cycle counts move with the load of the machine; the instruction and miss counts do not. The DBN loops write the
+The batched line is from a later run (commit 6e19c7b, load average 28, the machine busier): in that same run the
+one-by-one `aura_step` line ran 7.2 cycles (24.4 instructions) and the apply alone 3.0, so the batched call is the
+fastest way to the bests after every update; on other update books of the tuning set it ran 0.76-0.91 of the
+one-by-one step's cycles at about half its instructions. Cycle counts move with the load of the machine; the
+instruction and miss counts do not. The DBN loops write the
 best bid and ask after every message into a small buffer, the Aura loops after every update. The library call
-for one row (`aura_replay_book_rows(b, 1, ...)`) costs 60 cycles and 242 instructions per call: a caller who acts
+for one row (`aura_replay_book_rows(b, 1, ...)`) costs 60-80 cycles and about 225 instructions per call: a caller who acts
 between updates uses the inline step.
 
 Decoding is a separate step and is not in these numbers: a compressed DBN file is decompressed into records, a

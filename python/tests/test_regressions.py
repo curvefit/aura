@@ -97,7 +97,7 @@ def _rows(parts) -> list:
 
 def test_where_on_wide_book_levels_is_in_user_units_whatever_as_float():
     for missing in (None, "null"):
-        raw = aura.write_bytes(_wide(missing))
+        raw = aura.write_bytes(_wide(missing), fold=True)
         assert aura.info(raw)["book_layout"] == "wide"
         for where, want in (({"bid_0_price": 105.5}, [1, 3]), ({"bid_0_size": [1.25, 3]}, [1, 3, 4]),
                             ({"ask_1_price": 106.5, "bid_0_price": 105.0}, [2]), ({"bid_0_price": 105.55}, []),
@@ -111,7 +111,7 @@ def test_where_on_wide_book_levels_is_in_user_units_whatever_as_float():
 
 
 def test_where_nan_on_wide_book_levels_matches_missing_levels_whatever_as_float():
-    raw = aura.write_bytes(_wide())
+    raw = aura.write_bytes(_wide(), fold=True)
     for as_float in (True, False):
         for where, want in (({"bid_1_price": np.nan}, [2]), ({"ask_1_size": [np.nan, 3.0]}, [3, 4]),
                             ({"bid_1_price": None}, [])):
@@ -212,9 +212,10 @@ def test_side_values_that_are_missing_or_not_text_are_refused():
     t = _sided(pa.array([b"B", b"A", b"B", b"X", b"B"]))
     with pytest.raises(aura.AuraTypeError, match="other than"):
         aura.write_book(None, t, side_values=(b"B", b"A"))
+    # bytes that are not text are side values of a binary column like any other (the file keeps them as bytes)
     t = _sided(pa.array([b"\xff", b"\xfe", b"\xff", b"\xfe", b"\xff"]))
-    with pytest.raises(aura.AuraTypeError, match="UTF-8"):
-        aura.write_book(None, t, side_values=(b"\xff", b"\xfe"))
+    raw = aura.write_book(None, t, side_values=(b"\xff", b"\xfe"))
+    assert_tables_identical(aura.read(raw, as_arrow=True), t)
     with pytest.raises(aura.AuraTypeError, match="str or bytes"):
         aura.write_book(None, _sided(pa.array(["B", "A", "B", "A", "B"])), side_values=(1, 0))
 

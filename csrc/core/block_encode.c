@@ -2,7 +2,7 @@
    May call: util, lane_encode, book, schema, predictors, planner.
    docs/SPEC.md: 4.2-4.6. Included by the unity file csrc/aura.c. */
 
-/* Encode one self-contained block (advancing writer's persistent BookHT state if 2-axis OP_STATE is used) */
+/* Encode one self-contained block (advancing the writer's book between blocks, 7.4, when the block holds a book) */
 /* The exception section that ends the payload of an AURA_COL_EXCEPTIONS column (docs/SPEC.md 4.6).
    FLOAT64: the rows whose double is not bit for bit (double)tick / 10^scale, the value every reader
    computes from the tick. INT64: the rows whose 128-bit value does not fit int64.

@@ -46,7 +46,7 @@ def write_case(case: G.Case, path: Path) -> None:
     if case.kind == "flat":
         aura.write_book(path, case.table, **case.kw)
     else:
-        aura.write(path, case.table, **case.kw)
+        aura.write(path, case.table, fold=True, **case.kw)  # the opt-in: plain columns by default
         assert aura.info(path).get("order_book"), f"seed {case.seed}: wide table was not stored as a book"
 
 
@@ -501,6 +501,141 @@ def isa_digests(seeds: list[int], d: Path, read_from: Path | None) -> dict[int, 
     return out
 
 
+# ------------------------------------------------------------------------------- read results across versions
+
+def read_digest(case: G.Case, path: Path) -> dict[str, Any]:
+    """Hashes of what reads give back (not the file bytes): the table, its Arrow form, every column alone, and the
+    depth views; for comparing two versions of the writer on the same case"""
+    out: dict[str, Any] = {"bytes": path.stat().st_size}
+    h = hashlib.sha256()
+    for n, v in aura.read(path).items():
+        h.update(n.encode())
+        a = np.asarray(v)
+        h.update(_bits(a).tobytes() if a.dtype != object else repr(a.tolist()).encode())
+        if np.ma.isMaskedArray(v):
+            h.update(np.ma.getmaskarray(v).tobytes())
+    out["rows"] = h.hexdigest()
+    t = aura.read(path, as_arrow=True)
+    out["arrow"] = hashlib.sha256(repr([(f.name, str(f.type)) for f in t.schema]).encode() +
+                                  b"".join(c.combine_chunks().to_string().encode() for c in t.columns)).hexdigest()
+    for k in sorted(set(depths_for(case)) | {1}):
+        for fl in (False, True):
+            h = hashlib.sha256()
+            for n, v in aura.read(path, depth=k, as_float=fl).items():
+                h.update(n.encode())
+                h.update(_bits(np.asarray(v)).tobytes())
+            out[f"depth{k}{'f' if fl else ''}"] = h.hexdigest()
+    return out
+
+
+def read_digests(first: int, count: int, d: Path) -> dict[int, dict[str, Any]]:
+    d.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for s in range(first, first + count):
+        case = G.make_case(s)
+        path = d / f"book_{s}.aura"
+        write_case(case, path)
+        out[s] = read_digest(case, path)
+    return out
+
+
+# ---------------------------------------------------------------------- rename and shuffle (docs/SPEC.md 7.9)
+
+def _roles_of(path: Path) -> dict[str, Any]:
+    """The roles a file holds: time, side, price, quantity, snapshot flag (names), and the layout"""
+    i = aura.info(path)
+    roles: dict[str, Any] = {"layout": i.get("book_layout"), "time": i.get("time_column")}
+    for c in i.get("stored_columns", []) + i["columns"]:
+        if c.get("role") in ("side", "price", "quantity", "snapshot"):
+            roles.setdefault(c["role"], c["name"])
+    return roles
+
+
+def rename_case(case: G.Case, d: Path) -> dict[str, Any]:
+    """A flat case written as given, then with its columns renamed c0..cN and shuffled, roles stated (same size up to
+    the name bytes, same plans), and with nothing stated (the core finds the roles, or refuses naming what to state)."""
+    import random
+    names = list(case.table)
+    order = list(range(len(names)))
+    random.Random(case.seed).shuffle(order)
+    new = {names[i]: f"c{j}" for j, i in enumerate(order)}
+    t2 = {new[names[i]]: case.table[names[i]] for i in order}
+    a, b, c = d / f"r{case.seed}a.aura", d / f"r{case.seed}b.aura", d / f"r{case.seed}c.aura"
+    write_case(case, a)
+    kw = dict(case.kw)
+    for k in ("ts", "side", "price", "qty"):
+        kw[k] = new[kw[k]]
+    if isinstance(kw.get("snapshot"), str):
+        kw["snapshot"] = new[kw["snapshot"]]
+    if kw.get("message_columns"):
+        kw["message_columns"] = [new[x] for x in kw["message_columns"]]
+    aura.write_book(b, t2, **kw)
+    dn = sum(len(n.encode()) for n in names) - sum(len(n) for n in t2)
+    ia, ib = aura.info(a), aura.info(b)
+    pa_ = sorted((x["predictor"], x["context"], x["compressed_bytes"]) for x in ia["stored_columns"])
+    pb_ = sorted((x["predictor"], x["context"], x["compressed_bytes"]) for x in ib["stored_columns"])
+    stated = {"size_beyond_names": a.stat().st_size - b.stat().st_size - dn, "same_plans": pa_ == pb_}
+    # nothing stated: only the block size and the profile; a book, or an error naming what to state
+    want = _roles_of(b)
+    try:
+        aura.write_book(c, t2, block_size=kw["block_size"], profile=kw["profile"])
+    except (aura.AuraError, ValueError, TypeError) as e:
+        msg = str(e)
+        sug = aura.suggest_book(t2)
+        assert sug["message"] and sug["message"] in msg, (msg, sug)
+        undecided = sorted(k for k, v in sug["roles"].items() if v["evidence"] is None)
+        if "disagree" in msg:
+            undecided = ["side direction"]
+        return {**stated, "unstated": "error", "exact": True, "want": want, "got": {}, "error": msg,
+                "undecided": ",".join(undecided)}
+    try:
+        compare_tables(aura.read(c), t2, "unstated")
+        exact = True
+    except AssertionError:
+        exact = False
+    got = _roles_of(c)
+    found = "plain" if not aura.info(c)["order_book"] else ("same" if got == want else "other")
+    if found == "other":  # other roles; the same book when every message's depth view is the same
+        k = min(depths_for(case))
+        dw, dg = aura.read(b, depth=k), aura.read(c, depth=k)
+        if all(n in dg and np.array_equal(_bits(np.asarray(dw[n])), _bits(np.asarray(dg[n])))
+               for n in ("bid_px", "bid_qty", "ask_px", "ask_qty")):
+            found = "same view"
+    return {**stated, "unstated": found, "exact": exact, "want": want, "got": got}
+
+
+def rename_sweep(first: int, count: int, d: Path) -> dict[str, Any]:
+    d.mkdir(parents=True, exist_ok=True)
+    res: dict[str, Any] = {"cases": 0, "size_differs": [], "plans_differ": [], "not_exact": [], "classes": {}}
+    for s in range(first, first + count):
+        case = G.make_case(s)
+        if case.kind != "flat":
+            continue
+        r = rename_case(case, d)
+        res["cases"] += 1
+        if r["size_beyond_names"]:
+            res["size_differs"].append((s, r["size_beyond_names"]))
+        if not r["same_plans"]:
+            res["plans_differ"].append(s)
+        if not r["exact"]:
+            res["not_exact"].append(s)
+        p = case.desc
+        cls = (f"cross={p['cross']} snap={'yes' if 'f' in case.table else 'no'} extra={p['extra']} "
+               f"seq={bool(p['seq'])} decimal={p['decimal']}")
+        c = res["classes"].setdefault(cls, {"same": 0, "same view": 0, "other": 0, "plain": 0, "error": 0})
+        c[r["unstated"]] += 1
+        if r["unstated"] == "error":  # which roles the values and names left open
+            errs = res.setdefault("errors", {})
+            errs[r["undecided"]] = errs.get(r["undecided"], 0) + 1
+        if r["unstated"] in ("other", "same view"):  # which roles differ from the stated write
+            cause = ",".join(sorted(k for k in set(r["want"]) | set(r["got"]) if r["want"].get(k) != r["got"].get(k)))
+            causes = res.setdefault("causes", {}).setdefault(r["unstated"], {})
+            causes[cause] = causes.get(cause, 0) + 1
+            if r["unstated"] == "other" and len(res.setdefault("other_examples", [])) < 20:
+                res["other_examples"].append((s, r["want"], r["got"]))
+    return res
+
+
 # ------------------------------------------------------------------------------------------------ sweep
 
 def _sweep_one(args: tuple[int, str]) -> tuple[int, str | None, dict[str, Any]]:
@@ -549,6 +684,10 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
         res = isa_digests(seeds, d, None if src == "-" else Path(src))
         print(json.dumps({"isa": os.environ.get("AURA_ISA", ""), "digests": res}))
+    elif cmd == "read-digest":  # read-digest <dir> <first-seed> <count>: what reads give back, per seed
+        print(json.dumps(read_digests(int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[2]))))
+    elif cmd == "rename":     # rename <dir> <first-seed> <count>
+        print(json.dumps(rename_sweep(int(sys.argv[3]), int(sys.argv[4]), Path(sys.argv[2])), default=str))
     elif cmd == "sweep":      # sweep <first-seed> <count> <scratch dir> [procs]
         procs = int(sys.argv[5]) if len(sys.argv) > 5 else 4
         fails = sweep(int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]), procs)

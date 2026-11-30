@@ -99,7 +99,26 @@ pub const AURA_IN_DICT: u32 = 0x08;
 
 pub const AURA_REL_TIME: u8 = 1;
 pub const AURA_REL_SCALE: u8 = 2;
+pub const AURA_REL_ROLE: u8 = 3;
 pub const AURA_W_NO_TIME: u32 = 0x01;
+pub const AURA_W_BOOK: u32 = 0x04;
+pub const AURA_W_FOLD_SNAPSHOTS: u32 = 0x08;
+
+/// Book roles (`AURA_ROLE_*` of aura.h, docs/SPEC.md 7.9).
+pub const AURA_ROLE_SIDE: u8 = 1;
+pub const AURA_ROLE_PRICE: u8 = 2;
+pub const AURA_ROLE_QTY: u8 = 3;
+pub const AURA_ROLE_SNAPSHOT: u8 = 4;
+pub const AURA_ROLE_MESSAGE: u8 = 5;
+pub const AURA_ROLE_LEVEL: u8 = 6;
+pub const AURA_ROLE_TIME: u8 = 9;
+/// Role bits: a column the writer added for the book, and a role the writer found (nobody stated it).
+pub const AURA_ROLE_HIDDEN: u8 = 0x80;
+pub const AURA_ROLE_FOUND: u8 = 0x40;
+pub const AURA_ROLE_MASK: u8 = 0x3F;
+/// `AuraSchema::book_flags`: the caller stated the book has no snapshot flag / no time column.
+pub const AURA_BOOK_NO_SNAPSHOT: u8 = 0x01;
+pub const AURA_BOOK_NO_TIME: u8 = 0x02;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -114,6 +133,21 @@ pub struct AuraLogical {
     pub dec_scale: u8,
     pub fixed_width: u32,
     pub tz: [c_char; AURA_MAX_TZ + 1],
+}
+
+/// A column of the caller's table that a book rebuilds (`AuraDerived` of aura.h).
+#[repr(C)]
+pub struct AuraDerived {
+    pub name: [c_char; AURA_MAX_NAME],
+    pub logical: AuraLogical,
+    pub position: u32,
+    pub role: u8,
+    pub group: u8,
+    pub missing: u8,
+    pub column: u16,
+    pub level: u32,
+    pub value_len: [u8; 2],
+    pub value: [[u8; AURA_MAX_NAME]; 2],
 }
 
 impl AuraLogical {
@@ -158,6 +192,8 @@ pub struct AuraRelation {
     pub kind: u8,
     pub code: u8,
     pub column: *const c_char,
+    pub values: *const AuraValue,
+    pub nvalues: u32,
 }
 
 #[repr(C)]
@@ -201,7 +237,7 @@ pub struct AuraColumn {
     pub text_ndig: u8,
     pub text_pos: [u8; 18],
     pub text_lit: [u8; 64],
-    pub _pad: [u8; 1],
+    pub role: u8,
 }
 
 #[repr(C)]
@@ -213,6 +249,8 @@ pub struct AuraSchema {
     pub ts_column: i32,
     pub key_mode: u8,
     pub profile: u8,
+    pub num_derived: u16,
+    pub book_flags: u8,
     pub group_names: [[c_char; AURA_MAX_NAME]; AURA_MAX_GROUPS],
     pub group_dirs: [i8; AURA_MAX_GROUPS],
     pub columns: [AuraColumn; AURA_MAX_COLUMNS],
@@ -340,11 +378,6 @@ pub const AURA_V_BOOL: u8 = 8;
 pub const AURA_V_BYTES: u8 = 9;
 pub const AURA_V_DECIMAL: u8 = 10;
 
-pub const AURA_PRED_VALUE: u8 = 0;
-pub const AURA_PRED_GROUP: u8 = 1;
-pub const AURA_PRED_LEVEL: u8 = 2;
-pub const AURA_PRED_ABSENT_NAN: u8 = 0x01;
-
 /// One predicate of a row filter (`AuraPredicate` of aura.h).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -352,10 +385,6 @@ pub struct AuraPredicate {
     pub column: *const c_char,
     pub values: *const AuraValue,
     pub nvalues: u32,
-    pub kind: u8,
-    pub flags: u8,
-    pub group: u32,
-    pub level: u32,
 }
 
 pub const AURA_VIEW_TABLE: u8 = 0;
@@ -520,6 +549,7 @@ extern "C" {
     pub fn aura_file_close(f: *mut AuraFile);
 
     pub fn aura_file_schema(f: *const AuraFile) -> *const AuraSchema;
+    pub fn aura_file_derived(f: *const AuraFile, k: u32) -> *const AuraDerived;
     pub fn aura_file_num_blocks(f: *const AuraFile) -> i64;
     pub fn aura_file_column_bytes(f: *const AuraFile, out: *mut i64) -> c_int;
     pub fn aura_file_parent_rows(f: *const AuraFile) -> i64;

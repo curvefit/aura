@@ -16,6 +16,7 @@ Commands:
   verify <file>                Check every CRC and decode every block
   head <file> [-n N]           Print the first N rows (default 10) as tab-separated text
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
+  write <in> <out> [options]   Write the table of the file <in> again as <out> (see below)
   help                         Show this help
 
 Options:
@@ -25,7 +26,15 @@ Options:
 head prints a header line with the column names, then one line per row. Nulls print as \\N; tabs,
 newlines and backslashes inside strings print as \\t, \\n and \\\\. In a 2-axis file (an order book)
 each line is one child row with its parent row's values and its group; a parent row without child
-rows prints once with empty child fields.";
+rows prints once with empty child fields.
+
+write options: --book (the table is an order book of level updates, one row per level: the core finds the
+roles not given), --ts C, --side C, --price C, --qty C, --snapshot C, --no-snapshot, --message C (a column
+whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one price and one
+quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
+every read replays the book; by default its level columns are stored as they are and read directly),
+--block-size N. A book whose roles the values and names do not decide is an error naming what to state;
+`aura info` lists each role as stated or found.";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
@@ -111,11 +120,73 @@ fn run(args: &[OsString]) -> CliResult {
             };
             bench(&file, threads)
         }
+        Some("write") => write_cmd(rest),
         _ => Err(usage_error(format!(
             "unknown command '{}'",
             cmd.to_string_lossy()
         ))),
     }
+}
+
+/// `aura write <in> <out> [options]`: the table of `in` (a plain table) written again, as a book with --book
+fn write_cmd(rest: &[OsString]) -> CliResult {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut opts = aura::WriteOptions::new();
+    let mut book: Option<aura::Book> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].to_string_lossy().into_owned();
+        let value = |i: usize| -> Result<String, CliError> {
+            rest.get(i + 1)
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok_or_else(|| usage_error(format!("option '{a}' needs a value")))
+        };
+        let b = || book.clone().unwrap_or_default();
+        match a.as_str() {
+            "--book" => book = Some(b()),
+            "--fold" => opts = opts.fold_snapshots(),
+            "--no-snapshot" => book = Some(b().no_snapshot()),
+            "--ts" | "--side" | "--price" | "--qty" | "--snapshot" | "--message"
+            | "--block-size" => {
+                let v = value(i)?;
+                i += 1;
+                match a.as_str() {
+                    "--ts" => opts = opts.time_column(&v),
+                    "--side" => book = Some(b().side(&v)),
+                    "--price" => book = Some(b().price(&v)),
+                    "--qty" => book = Some(b().qty(&v)),
+                    "--snapshot" => book = Some(b().snapshot(&v)),
+                    "--message" => book = Some(b().message_column(&v)),
+                    _ => {
+                        opts = opts.block_size(parse_count(&v, "--block-size", 16, 1 << 24)? as u32)
+                    }
+                }
+            }
+            s if s.starts_with('-') && s.len() > 1 => {
+                return Err(usage_error(format!("unknown option '{s}' for 'write'")))
+            }
+            _ => files.push(PathBuf::from(&rest[i])),
+        }
+        i += 1;
+    }
+    if files.len() != 2 {
+        return Err(usage_error(
+            "'write' needs an input file and an output file",
+        ));
+    }
+    let file = File::open(&files[0])?;
+    if file.schema().num_groups() > 0 {
+        return Err(cli_err(format!(
+            "'{}' holds messages and levels; 'write' takes a plain table",
+            files[0].display()
+        )));
+    }
+    let batch = file.query().finish()?;
+    if let Some(b) = book {
+        opts = opts.book(b);
+    }
+    aura::write_with(&files[1], &batch, &opts)?;
+    Ok(())
 }
 
 fn print_out(text: &str) -> CliResult {
@@ -244,6 +315,9 @@ fn info(path: &Path) -> CliResult {
             })
             .collect();
         line(format!("Groups:       {}", groups.join(", ")));
+    }
+    for (role, how) in file.book_roles() {
+        line(format!("Book role:    {role}: {how}"));
     }
     let mut keys: Vec<String> = file.metadata().into_keys().collect();
     keys.sort();

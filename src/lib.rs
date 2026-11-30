@@ -108,6 +108,6 @@ pub use schema::{
     RAW_FLOAT_SCALE,
 };
 pub use writer::{
-    write, write_to_vec, write_to_vec_with, write_with, TimeColumn, WriteOptions, Writer,
-    MAX_METADATA, MAX_METADATA_KEY, MAX_METADATA_VALUE,
+    write, write_to_vec, write_to_vec_with, write_with, Book, SideValue, TimeColumn, WriteOptions,
+    Writer, MAX_METADATA, MAX_METADATA_KEY, MAX_METADATA_VALUE,
 };

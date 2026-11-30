@@ -421,12 +421,12 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
         with pytest.raises(aura.AuraError, match=name):
             aura.read(data, verify_crc=False)
     old = bytearray(good)
-    for v in (1, 2, 3, 4, 5, 6, 7):
+    for v in (1, 2, 3, 4, 5, 6, 7, 8):
         old[4] = v
-        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 8.*re-encode"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 9.*re-encode"):
             aura.read(bytes(old))
-    old[4] = 9
-    with pytest.raises(aura.AuraError, match="version 9.*reads version 8.*newer release"):
+    old[4] = 10
+    with pytest.raises(aura.AuraError, match="version 10.*reads version 9.*newer release"):
         aura.read(bytes(old))
 
 
@@ -593,7 +593,7 @@ def test_where_on_books_and_bad_arguments() -> None:
         "ask_0_size": np.array([1.0, 1.0, 2.0]),
         "ask_1_price": np.array([11.0, 21.0, 11.0]),
         "ask_1_size": np.array([1.0, 1.0, 1.0]),
-    })
+    }, fold=True)
     assert aura.info(wide)["book_layout"] == "wide"
     gw = aura.read(wide, where={"sym": "A", "ask_0_size": 2.0})
     assert gw["ts"].tolist() == [3] and gw["bid_0_size"].tolist() == [3.0]
