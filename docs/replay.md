@@ -236,7 +236,7 @@ per further value and row in `aura_replay_book_rows_values`, 13 to 15 in a secon
 `aura_replay_values_at`. The one-by-one loop with three values runs at about four instructions per cycle, so its
 36 instructions are 8 to 9 cycles at best here and 11 in the busy run of the table (eight more runs of the same
 program, 3 to 9 rounds each at load 23 to 39: median 8.7 to 11.5, smallest 7.5 to 9.1; the one-value step ran
-at 5.8 to 7.0 in those runs, so three values cost 1.4 to 1.8 times one, as the instructions do: 1.49). The loads are not what
+at 6.0 to 7.2 in those runs, so three values cost 1.4 to 1.8 times one, as the instructions do: 1.49). The loads are not what
 bounds it: a variant that reads all six values from the first value's array, which the loop has in the cache
 (32 instructions), was 0.6 to 1.3 cycles faster in the same runs.
 A caller that needs the values only at some rows (when a best changes, or once per message) should take
