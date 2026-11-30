@@ -16,6 +16,7 @@ import capi
 from capi import enc_uv, schema, write, zz
 
 FOLLOW, RAW, STEP = 16, 0, 1
+PRODUCT_SHA = "85571c77b051eeca8035e25481c9ee65c5e312b6f3b56e7df6171861d7e43fee"  # notional_bars(5000), format 7
 CORRUPT = -4
 L_CONST = 1
 
@@ -229,3 +230,32 @@ def test_the_open_is_coded_from_the_previous_close():
     names = t.schema.names
     s = pa.table({n: t.column(n) for n in reversed(names)})
     assert len(aura.write_bytes(s)) == len(data)
+
+
+# ---- relation C: a notional from a volume and a price of the bar, with a wide residual
+
+
+def notional_bars(n=20_000):
+    t = bars(n)
+    rng = np.random.default_rng(9)
+    vol = rng.integers(1, 100_000, n) / 1000.0
+    hi, lo = np.asarray(t.column("high")), np.asarray(t.column("low"))
+    vwap = lo + (hi - lo) * rng.random(n)  # the bar's average price lies in [low, high]
+    return pa.table({"notional": pa.array((vol * vwap).astype(np.float32)), "volume": vol, **{c: t.column(c) for c in t.schema.names}})
+
+
+def test_the_notional_is_a_product_of_the_volume_and_a_price():
+    t = notional_bars()
+    data = aura.write_bytes(t)
+    assert aura.read(data, as_arrow=True).equals(t)
+    c = plan(data, "notional")
+    assert c["predictor"] == "float_expr" and "volume" in c["refers_to"], c
+    assert aura.read(data, columns=["notional"], as_arrow=True).column("notional").equals(t.column("notional"))
+
+
+def test_the_product_gives_the_same_bytes_everywhere():
+    """FLOAT_EXPR a*b is one IEEE multiply (no fused multiply-add can apply): every platform, instruction set and
+    compiler of CI writes these bytes"""
+    import hashlib
+    data = aura.write_bytes(notional_bars(5000))
+    assert hashlib.sha256(data).hexdigest() == PRODUCT_SHA

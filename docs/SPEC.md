@@ -806,7 +806,8 @@ column on its axis as a reference (`DIFF`, `DIFF_PREV`, `DELTA_DIFF`, and `SIGNE
 holding only 0 and 1; a number column never uses a string column's ids as values), every earlier column
 with between 2 and n/2 distinct values on the sample as a key (`KEY_STEP`, and `KEY_STATE` for the two
 best keys), `FLOAT_EXPR` for raw float targets with every expression over every earlier number column
-or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (64 at most),
+or ordered pair that comes within 64 ULP on at least 4 of 8 rows spread over the sample (the product `a * b` also
+when it lands within 1/16 of the value on 4 of the 8, so the coder prices a wide residual; 64 at most),
 `CLAMP_HI` and `CLAMP_LO` over pairs of the six best references, and `PRODUCT` over pairs of
 earlier decimal columns whose product lands within 1/16 of the value on 3 of the first 64 rows in 4. An
 order-0 estimate (`score_residuals`) ranks the candidates; the real lane coder prices the own-history ones
@@ -838,7 +839,11 @@ on 12 of 16 spread rows; an open and a close) are priced in both orders the same
 series column `j` and the series column `h` before `i`, as `i` (alone or from `h`) plus `j` (alone or from `i`,
 by `DIFF` or `DIFF_PREV`) against `j` (alone or from `h`) plus `i` (alone or from `j`); `i` moves directly behind
 `j` when that is cheaper by at least 1% of `i`'s own cost (an order-0 estimate first, then the lane coder). A
-column moves at most once and never behind a column that moves. The file keeps every column's caller position (3.3), so the order is invisible to
+column moves at most once and never behind a column that moves. A number column `x` with a pair of number
+columns `(a, b)` whose product lands within 1/16 of `x` on 6 of 8 spread rows (`PRODUCT` at the writer's scale
+shift for a decimal `x`, `FLOAT_EXPR a * b` for a raw float `x`), `a` or `b` stored after `x`: the 6 nearest pairs
+are priced and `x` moves behind the later of the two when the product is cheaper than `x` on its own by at least
+1% (tables of at most 64 number columns; the screen is cubic in their number). The file keeps every column's caller position (3.3), so the order is invisible to
 a reader of the table. Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
