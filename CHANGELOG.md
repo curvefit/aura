@@ -148,11 +148,6 @@ Reported by @lainlarp in #13 to #28.
 
 ### Compression
 
-- A lane's cold stream (the symbols outside the 15 hottest) keeps the smaller of its two coders. The 32-way coder
-  was always used from 64 cold symbols on, at a fixed cost of over 100 bytes: blocks of the same data differed by
-  that much, and one unusual value (an exception of a text form) could cost a file 400 bytes and change a
-  column's predictor. Files written by this version can differ in bytes from files written before; the format
-  does not change.
 - Level-column `DIFF` and omit-when-zero are chosen by estimated cost, not by the sign of the residual or
   the column's name (#24). A book with a derived notional level column: 37.4 MB -> 10.7 MB.
 - A further level column can be a `STATE` column of the book, up to `MAX_STATE_COLS` (#25).

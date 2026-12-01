@@ -1216,10 +1216,8 @@ and at most a quarter of the items fall outside the `H` hottest symbols (`H = 15
 `n >= 64`, `S_tot <= 256` and the lane has at most 64 contexts; when `n >= 64`, `S_tot > 256` and the lane has
 at most 64 contexts it writes both `CODER_IL32` (table log at most 11) and `CODER_STATIC` and keeps
 `CODER_STATIC` only when it is smaller by more than its extra decode work is worth at the writer's rate (5.4: 25.6
-instructions per item more than `CODER_IL32`, measured), else `CODER_IL32`; in the other cases `CODER_STATIC`. A
-cold stream of at least 64 symbols is written with both coders and kept by that same rule whatever its alphabet
-(the fixed cost of a 32-way stream is over 100 bytes, and the number of cold items depends on the values); a
-shorter one is `CODER_STATIC`. These choices are not part of the format.
+instructions per item more than `CODER_IL32`, measured), else `CODER_IL32`; in the other cases `CODER_STATIC`. A cold stream of at least 64 symbols is chosen the same way
+(without contexts). These choices are not part of the format.
 
 ### 6.5 `L_BYTES16`
 
