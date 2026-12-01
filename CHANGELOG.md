@@ -18,7 +18,7 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   and used to write other tables with the same columns without discovery (`aura write --plan`, `plan=`,
   `WriteOptions::plan`): the same table gives the same bytes, a table the plan does not suit is stored exactly
   and only larger. A book's plan carries the book decision (the roles, the side values, a folded wide table):
-  writing with it gives that book again, with the coding of its columns planned from the rows. A stored name
+  writing with it gives that book again, its columns coded as the plan says. A stored name
   with a zero byte is refused when a file is opened. Relations can be stated per column (`relations=`, `--relation`, `WriteOptions::predict`:
   a predictor with its reference columns, plain, a scale, the time column), discovery can be switched off
   (`discover=False`, `--no-discover`: stated relations and plain columns only), and `aura suggest` /
@@ -69,6 +69,18 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
   1 to 3 are refused with an error that says to write the data again from its source.
 
 ### API
+
+- What a first user tripped over (blind test 1). A book's time candidates include a float column of seconds
+  with fractions; two candidates the names do not decide are an error naming both (before, a rising id was
+  taken as the time). A plain write without a time column says so in the report and names the columns that
+  would qualify if stated. A book whose rows never remove a level, or that ends crossed, says so in one sentence
+  (`suggest_book`'s `note`, the report's `# book:` line, the notes area's `book:` line, `aura.info`'s
+  `book_note`, `aura info`). A book's saved plan codes its columns as it says, or the write is an error that
+  names the column (edits were silently planned again). An invalid plan names its column and the rule it breaks.
+  The report (`aura.suggest`, `report=True`, `aura suggest`) lists every column's predictor, context and bytes
+  per row. CLI: `aura write --help` shows the write options; `--names a,b,c` / `--no-header` read CSV without a
+  header line; booleans may be `True`, `TRUE`, `1` / `0` beside a word. New page `docs/planner-hints.md`: every
+  predictor and context by its plan-text name, how to state them, the rules of a plan, where the planner misses.
 
 - Read by row numbers: `aura.read(..., rows=[5, 17, 90])` (`AuraReadOptions.rows`, Rust `ReadBuilder::rows`)
   returns exactly those rows of the table the same read gives without the list, in the order asked; a number
