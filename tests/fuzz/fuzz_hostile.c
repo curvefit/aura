@@ -100,8 +100,10 @@ static void on_fault(int sig) { (void)sig; dump("fault"); _exit(139); }
 static void on_alarm(int sig) { (void)sig; dump("timeout"); _exit(142); }
 
 /* A result that would mislead a binding: say what, then stop like a sanitizer report does */
+static const char *fail_text; /* a text the failing check was given (a plan text), printed with the failure */
 static void fail(const char *what) {
     fprintf(stderr, "\n[fuzz] bad result: %s (%s)\n", what, where);
+    if (fail_text) fprintf(stderr, "[fuzz] the text:\n%s\n[fuzz] the core's last error: %s\n", fail_text, aura_last_error());
     abort();
 }
 
@@ -630,10 +632,12 @@ static void plan_parse_check(const char *text, int write_it) {
     int64_t plen = 0, alen = 0;
     char *back = NULL;
     cnt_plans++;
+    fail_text = text;
     snprintf(where, sizeof where, "aura_plan_parse of a changed plan text");
     if (aura_plan_parse(text, &plan, &plen) != 0) {
         (void)strlen(aura_last_error());
         if (plan) fail("a failed parse left a plan");
+        fail_text = NULL;
         return;
     }
     touch(plan, plen, "plan bytes");
@@ -644,6 +648,7 @@ static void plan_parse_check(const char *text, int write_it) {
     aura_free(plan);
     aura_free(again);
     aura_free(back);
+    fail_text = NULL;
     where[0] = 0;
 }
 

@@ -784,6 +784,17 @@ int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len) {
             terr(AURA_ERR_PLAN, "plan text: column '%s': the predictor flip is for kind=bool columns", c->name);
             goto done;
         }
+        /* form= is the planned form of a follow (four of them) or a float_expr column; a file stores it for those */
+        if (c->pred_param && c->pred_op != AURA_OP_FOLLOW && c->pred_op != AURA_OP_FLOAT_EXPR) {
+            terr(AURA_ERR_PLAN, "plan text: column '%s': form= goes with pred=follow or pred=float_expr, not with pred=%s",
+                 c->name, aura_code_name(AURA_NAME_PRED, c->pred_op));
+            goto done;
+        }
+        if (c->pred_op == AURA_OP_FOLLOW && c->pred_param >= 4) {
+            terr(AURA_ERR_PLAN, "plan text: column '%s': form=%u is not a form of follow (steps, changes, gaps, flags)",
+                 c->name, c->pred_param);
+            goto done;
+        }
     }
     if (validate_schema(s) != AURA_OK || validate_derived(s, derived, nd) != AURA_OK) {
         terr(AURA_ERR_PLAN, "plan text: the columns do not form a valid plan (the rules are in docs/SPEC.md 3.4: a kind its "
@@ -791,6 +802,19 @@ int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len) {
         goto done;
     }
     rc = plan_bytes_write(s, derived, plan, len);
+    if (rc == AURA_OK) {
+        /* what parses is a plan every other call takes: read the bytes back as a writer or aura_plan_text would */
+        AuraSchema *back = NULL;
+        AuraDerived *back_derived = NULL;
+        if (plan_bytes_read(*plan, *len, &back, &back_derived) != AURA_OK) {
+            free(*plan);
+            *plan = NULL;
+            *len = 0;
+            rc = terr(AURA_ERR_PLAN, "plan text: the columns do not form a valid plan (docs/SPEC.md 3.3, 3.4)");
+        }
+        free(back);
+        free(back_derived);
+    }
 done:
     free(s);
     free(derived);

@@ -845,6 +845,26 @@ def test_a_book_has_notes_and_a_description():
     assert plain[:16] == b[:16] and plain[528:] == b[528:] and plain[16:528] != b[16:528]
 
 
+def test_form_in_a_plan_text_goes_with_its_predictor():
+    """A finding of the hostile-file fuzzer (seed numbers 4 and 5 of the 10-minute run): the parser took a follow
+    column with a form number only float_expr has, and a form on a column that has none; the plan it gave then
+    had no text and no writer took it. The texts are the fuzzer's."""
+    head = "aura-plan version=10 block_rows=65536 profile=default time=ts\nts: int64 kind=int64 pred=grid pos=0\n"
+    close = "close: float64 kind=float64 scale=2 pred=step pos=1\n"
+    for line, message in (
+        ("notional: float64 kind=float64 scale=raw pred=follow form=7 pos=2\n", "form=7 is not a form of follow"),
+        ("side: bool kind=bool pred=follow(close) form=gaps form=11 pos=2\n", "form=11 is not a form of follow"),
+        ("vol: float64 kind=float64 form=gaps pred=step pos=2\n", "form= goes with pred=follow or pred=float_expr, not with pred=step"),
+    ):
+        p, n = ctypes.c_void_p(), ctypes.c_int64()
+        rc = load_lib().aura_plan_parse((head + close + line).encode(), ctypes.byref(p), ctypes.byref(n))
+        assert rc == -12 and not p.value and message in load_lib().aura_last_error().decode(), load_lib().aura_last_error()
+    # the forms a writer plans still parse and print back
+    for line in ("side: bool kind=bool pred=follow(close) form=gaps pos=2\n", "side: bool kind=bool pred=follow(close) pos=2\n",
+                 "mid: float64 kind=float64 scale=raw pred=float_expr(close) form=7 pos=2\n"):
+        assert text_of(parse(head + close + line)) == head + close + line
+
+
 def test_discovery_is_the_default_and_can_be_asked_for():
     """discover=None passes no flag (the core's default, AURA_W_DEFAULT_FLAGS: discovery); True asks for it"""
     t = quotes_table()
