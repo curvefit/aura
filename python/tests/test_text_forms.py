@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import struct
 import uuid
+import zlib
 
 import numpy as np
 import pyarrow as pa
@@ -17,14 +18,22 @@ import capi
 from conftest import assert_tables_identical
 
 N, BS = 5_000, 1_024  # five blocks
-rng = np.random.default_rng(61)
 
 
-def _ints(n: int = N) -> list[str]:
+def _rng(name: str, seed: int = 0) -> np.random.Generator:
+    """A new generator per call, seeded from the name of the data it makes: a test's values are the same in every
+    run, whichever tests ran before it (one generator shared by the module made them depend on the selection,
+    the order and the worker)."""
+    return np.random.default_rng([61, zlib.crc32(name.encode()), seed])
+
+
+def _ints(n: int = N, seed: int = 0) -> list[str]:
+    rng = _rng("int", seed)
     return [str(x) for x in 6_000_000_000 + np.cumsum(rng.integers(1, 50, n))]
 
 
-def _uuids(n: int = N, upper: bool = False, dashes: bool = True) -> list[str]:
+def _uuids(n: int = N, upper: bool = False, dashes: bool = True, seed: int = 0) -> list[str]:
+    rng = _rng("uuid", seed)
     out = []
     for _ in range(n):
         h = rng.bytes(16).hex()
@@ -33,7 +42,8 @@ def _uuids(n: int = N, upper: bool = False, dashes: bool = True) -> list[str]:
     return out
 
 
-def _clock(n: int = N) -> list[str]:
+def _clock(n: int = N, seed: int = 0) -> list[str]:
+    rng = _rng("clock", seed)
     ns = 9 * 3600 * 10**9 + np.cumsum(rng.integers(1, 10**6, n))
     return [f"{t // 3600 // 10**9:02d}:{t // 60 // 10**9 % 60:02d}:{t // 10**9 % 60:02d}.{t % 10**9:09d}" for t in ns]
 
@@ -41,7 +51,7 @@ def _clock(n: int = N) -> list[str]:
 FORMS = {  # values, the kind they are stored as, values that are not of the form
     "int": (_ints, "int64", ["007", "+5", "-0", "", "1e5", "9223372036854775808", " 12"]),
     "uuid": (_uuids, "bytes16", ["not a uuid", "", "{" + "0" * 34 + "}", str(uuid.UUID(int=7)).upper() + "x"]),
-    "hex32": (lambda n=N: _uuids(n, upper=True, dashes=False), "bytes16", ["a" * 32, "G" * 32, ""]),
+    "hex32": (lambda n=N, seed=0: _uuids(n, upper=True, dashes=False, seed=seed), "bytes16", ["a" * 32, "G" * 32, ""]),
     "clock": (_clock, "int64", ["09:61", "", "09:30:00,000000000", "xx:30:00.000000000"]),
 }
 
@@ -83,7 +93,45 @@ def test_one_value_not_of_the_form_is_an_exception(form, where):
         assert _col(b)["storage"] == storage, (bad, _col(b))
         assert aura.read(b)["s"].tolist() == v
         assert aura.read(b, as_arrow=True)["s"].to_pylist() == v
-        assert len(b) - len(clean) < 64 + len(bad), (bad, len(b), len(clean))  # only the exception costs
+        assert len(b) - len(clean) < _ONE_EXCEPTION + len(bad), (bad, len(b), len(clean))
+
+
+# What one exception adds to a file besides its own bytes, on the draws of this file (seed 0 of every form):
+#   - the column's dictionary record goes from 1 byte (empty) to one entry: count, total, body length, a chunk of
+#     three lanes (prefix, length, suffix bytes with their coder table) and the CRC, 37 bytes for a 3-byte text;
+#   - the block's exception lanes (count, row gaps, ids): 8 bytes more;
+#   - the block's value lane: the row repeats the value before it, so its difference 0 and the next row's
+#     difference (two steps in one) can each be a new escape class, 2 bytes each plus their symbols.
+# This is not a bound the format gives for every input: see _COLD_CODER_STEP below.
+_ONE_EXCEPTION = 64
+
+# The reference writer codes a lane's rare symbols as a cold stream, with the 32-way coder from 64 cold symbols on
+# and the single-stream coder below (docs/SPEC.md 6.4). The 32-way coder has a fixed cost of over 100 bytes (32
+# states and its tables), so a block whose cold count crosses 64 is that much larger: blocks of 1,024 rows of the
+# integer form's distribution (about 63 cold symbols) come out near 935 or near 1,050 bytes, 129 bytes apart at
+# most over 100 draws. An exception adds a cold symbol or two, so it can push its block across: up to 166 bytes
+# beyond its own length for one in a later block (100 draws). In the first block, which is the planner's sample,
+# the same step can make another predictor look smaller for the whole column, which then costs about that much
+# in every block: up to 401 bytes on these five blocks. Keeping the smaller coder for the cold stream removes the
+# step (61 bytes at most on the same draws) but changes sample prices and with them other plans; it is not done.
+_COLD_CODER_STEP = 136
+
+
+@pytest.mark.parametrize("where", ["first block", "later block"])
+def test_one_exception_cost_over_many_draws(where):
+    """The bound the writer really gives today for one value not of the form, over 30 draws of the integer form:
+    its own cost and one step of the cold stream's coder, in its block (a later block) or in every block (the
+    first block, where the planner may take another predictor)."""
+    at = 17 if where == "first block" else 3 * BS + 5
+    blocks = 1 if where == "later block" else -(-N // BS)
+    for seed in range(30):
+        vals = _ints(seed=seed)
+        clean = _write(vals)
+        v = list(vals)
+        v[at] = "1e5"
+        b = _write(v)
+        assert aura.read(b)["s"].tolist() == v
+        assert len(b) - len(clean) < _ONE_EXCEPTION + 3 + blocks * _COLD_CODER_STEP, (seed, len(b), len(clean))
 
 
 @pytest.mark.parametrize("form", sorted(FORMS))
@@ -110,7 +158,8 @@ def test_one_shot_and_streamed_writes_are_identical():
         t[k][4000] = None
     # and 16-byte ids with a null: a block's null lane is there only when the block holds a null, however the
     # batches cut it (a block once got one when an earlier batch of it had a null)
-    ids = [rng.bytes(16) for _ in range(N)]
+    ids_rng = _rng("ids")
+    ids = [ids_rng.bytes(16) for _ in range(N)]
     ids[4000] = None
 
     def tables(i, j):
@@ -129,15 +178,15 @@ def test_one_shot_and_streamed_writes_are_identical():
 
 def test_exact_bytes_at_the_edges():
     ints = ["0", "-1", "9223372036854775807", "-9223372036854775808", "10", "-10", "123456789012345678"]
-    ints += [str(x) for x in rng.integers(-2**63, 2**63 - 1, 300, dtype=np.int64)]
+    ints += [str(x) for x in _rng("edges").integers(-2**63, 2**63 - 1, 300, dtype=np.int64)]
     ints += ["9223372036854775808", "-9223372036854775809", "00", "-", "٣"]  # beyond int64, not canonical, not ASCII
     b = _write(ints)
     assert _col(b)["storage"] == "int64" and aura.read(b)["s"].tolist() == ints
     # digits only: either case fits, the spelling is chosen by the letters
-    uu = _uuids(300) + [f"{k:08d}-0000-0000-0000-{k:012d}" for k in range(20)] + [_uuids(1)[0].upper()]
+    uu = _uuids(300) + [f"{k:08d}-0000-0000-0000-{k:012d}" for k in range(20)] + [_uuids(1, seed=1)[0].upper()]
     b = _write(uu)
     assert _col(b)["storage"] == "bytes16" and aura.read(b)["s"].tolist() == uu
-    up = _uuids(300, upper=True)
+    up = _uuids(300, upper=True, seed=2)
     b = _write(up)
     assert aura.read(b)["s"].tolist() == up
 

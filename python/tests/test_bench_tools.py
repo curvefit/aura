@@ -77,10 +77,36 @@ def test_every_competitor_line_round_trips_a_small_table(tmp_path):
         fmtset.set_csv_schema(str(p), t.schema)
         back = fmtset.fix_types(f.read(str(p), False), t.schema)
         assert not common.same_table(t, back), f.key
-        win = f.read(str(p), False, window=("time", 1_700_000_000_300, 1_700_000_000_600, t.schema.field("time").type))
+        ty = t.schema.field("time").type
+        win = f.read(str(p), False, window=("time", 1_700_000_000_300, 1_700_000_000_600, ty, f.stored_time_type(str(p), "time", ty)))
         assert win.num_rows == 101, f.key  # the rows with 300 <= time offset <= 600 at a step of 3
         col = f.read(str(p), False, columns=["price"])
         assert col.num_columns == 1 and col.num_rows == n, f.key
         done.append(f.key)
     assert {"parquet_zstd19", "parquet_zstd19_tuned", "csv_gz9", "ipc_zstd19", "orc_zstd"} <= set(done)
     fmtset.drop_buffers()
+
+
+def test_window_bounds_take_the_unit_the_file_stores(tmp_path):
+    """Parquet has no seconds: a timestamp[s] column is stored as timestamp[ms]. The window's bounds are integers in
+    the source's unit; they are made scalars of the source type and cast to the type the file stores (an earlier
+    harness built them from the same integers with the stored type, so the window was in January 1970 and the
+    time was that of a read of no rows). The harness also stops when a format returns other rows than Aura."""
+    pa = pytest.importorskip("pyarrow")
+    import pyarrow.parquet as pq
+    import baseline
+    import fmtset
+    ty = pa.timestamp("s")
+    t = pa.table({"t": pa.array(range(1_000_000_000, 1_000_010_000), ty), "v": pa.array(range(10_000))})
+    path = str(tmp_path / "s.parquet")
+    pq.write_table(t, path)
+    fmt = next(f for f in fmtset.FORMATS if f.key == "parquet_default")
+    stored = fmt.stored_time_type(path, "t", ty)
+    assert stored == pa.timestamp("ms")
+    lo, hi = 1_000_002_000, 1_000_002_099
+    assert fmt.read(path, False, window=("t", lo, hi, ty, stored)).num_rows == 100
+    assert fmtset._filter_window(pq.read_table(path), "t", lo, hi, ty).num_rows == 100
+    assert fmtset.window_bounds(5, 7, pa.int64()) == (5, 7)
+    baseline.check_same_rows({"aura": {"rows": 100}, "parquet_default": {"rows": 100}, "x": {"error": "e"}}, "window")
+    with pytest.raises(SystemExit, match="Aura 100, parquet_default 0"):
+        baseline.check_same_rows({"aura": {"rows": 100}, "parquet_default": {"rows": 0}}, "window")

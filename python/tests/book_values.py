@@ -24,6 +24,7 @@ import aura  # noqa: E402
 from aura import _core as C  # noqa: E402
 
 import capi  # noqa: E402
+import sweep_guard  # noqa: E402
 
 FIRST_VALUE = C.AURA_REPLAY_FIRST_VALUE
 COL_VALUE, COL_SKIPPED, COL_PER_ROW = 1, 2, 3  # AURA_REPLAY_COL_*
@@ -452,22 +453,19 @@ def _one(args: tuple[int, str]) -> tuple[int, str | None, dict[str, Any]]:
 
 
 def sweep(first: int, count: int, d: Path, procs: int = 1) -> list[tuple[int, str]]:
-    import multiprocessing as mp
     d.mkdir(parents=True, exist_ok=True)
     jobs = [(s, str(d)) for s in range(first, first + count)]
-    bad, tot, by_v, done = [], {"rows": 0, "blocks": 0, "wide": 0, "clears": 0}, {}, 0
-    it = map(_one, jobs) if procs <= 1 else mp.get_context("spawn").Pool(procs).imap_unordered(_one, jobs, chunksize=8)
-    for seed, err, st in it:
-        done += 1
+    bad, tot, by_v = [], {"rows": 0, "blocks": 0, "wide": 0, "clears": 0}, {}
+    rerun = f"PYTHONPATH=python python python/tests/{Path(__file__).name} sweep {{seed}} 1 1"
+    for seed, err, st in sweep_guard.results(_one, jobs, max(1, procs), rerun, d, "value book sweep"):
         if err:
             bad.append((seed, err))
-            print(f"seed {seed}: FAIL {err}", flush=True)
         else:
             for k in tot:
                 tot[k] += st[k]
             by_v[st["nv"]] = by_v.get(st["nv"], 0) + 1
-        if done % 250 == 0 or done == count:
-            print(f"{done}/{count} seeds, {len(bad)} failing, {tot}, cases by values {dict(sorted(by_v.items()))}", flush=True)
+    print(f"[value book sweep] {count} seeds, {len(bad)} failing, {tot}, cases by values {dict(sorted(by_v.items()))}",
+          flush=True)
     return bad
 
 
