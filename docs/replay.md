@@ -305,20 +305,28 @@ median of a pass; two figures are the two passes. Commands: `python bench/book_s
 s3c,s3d,s3f`. The DBN records are the same book with the end-of-message flag set (`bench/bookfeed.py`). In
 `bench/book_step.c` the clock of `aura_replay_book_at` is the message number.
 
-The call alone, per update row (cycles in pass 1, pass 2; instructions; branch misses):
+The call alone, per update row: cycles (the medians of three passes of 7 rounds each, then the lowest round of
+all three), instructions, branch misses. Main (0fa9639) and the change that made the calls faster ran in turn on
+one core (`taskset -c 1 book_step BOOK.aura --rounds 7`, the program and the core built as `bench/book_step.py`
+builds them) at load average 17 to 20; in the first pass on t12 every line of the new build ran 14 to 47% slower
+than in its other two passes (the batched call 5.3 against 4.7 and 4.6), so that figure is a disturbed one.
 
-| Call, 4,096 per call | t12 | t03 |
-|---|---|---|
-| `aura_replay_book_rows`, for scale (the top after every row) | 4.7, 4.5; 12.70; 0.019 | 6.4, 4.3; 12.14; 0.014 |
-| `aura_replay_book_messages` | 5.7, 5.7; 16.39; 0.023 | 7.9, 5.1; 15.04; 0.018 |
-| `aura_replay_book_changes` | 7.2, 7.5; 18.81; 0.022 | 9.4, 7.3; 18.25; 0.017 |
-| `aura_replay_book_changes`, levels only | 7.3, 6.5; 17.80; 0.022 | 8.3, 6.1; 17.25; 0.017 |
-| `aura_replay_book_changes` with the message of each row | 9.6, 9.6; 23.50; 0.025 | 11.8, 9.5; 22.47; 0.019 |
-| `aura_replay_book_at`, an ask every 8 messages | 6.3, 6.6; 17.77; 0.025 | 8.3, 5.7; 16.08; 0.020 |
-| `aura_replay_book_at`, an ask every message | 8.5, 8.5; 24.47; 0.024 | 10.6, 7.2; 21.24; 0.019 |
+| Call, 4,096 per call | t12 main | t12 now | t03 main | t03 now |
+|---|---|---|---|---|
+| `aura_replay_book_rows`, for scale | 4.6, 4.5, 5.0 (4.35); 12.70; 0.019 | 5.3, 4.7, 4.6 (4.41); 12.70; 0.019 | 4.5, 4.2, 4.4 (4.07); 12.14; 0.014 | 4.2, 4.2, 4.3 (4.08); 12.14; 0.014 |
+| `aura_replay_book_messages` | 6.1, 5.8, 6.3 (5.65); 16.39; 0.023 | 6.3, 5.9, 6.0 (5.77); 15.85; 0.023 | 5.3, 5.3, 5.5 (5.06); 15.04; 0.018 | 5.4, 5.7, 5.4 (5.24); 14.64; 0.018 |
+| `aura_replay_book_changes` | 8.2, 7.6, 7.9 (7.04); 18.81; 0.022 | 6.7, 6.6, 6.6 (6.36); 17.21; 0.022 | 6.9, 6.9, 7.2 (6.64); 18.25; 0.017 | 6.0, 6.2, 6.1 (5.75); 16.65; 0.017 |
+| `aura_replay_book_changes`, levels only | 6.8, 6.6, 7.0 (6.41); 17.80; 0.022 | 7.8, 6.3, 6.0 (5.77); 16.46; 0.022 | 6.4, 6.2, 6.7 (6.14); 17.25; 0.017 | 5.9, 6.5, 5.7 (5.52); 15.90; 0.017 |
+| `aura_replay_book_changes` with the message of each row | 10.1, 9.8, 10.3 (9.19); 23.50; 0.025 | 9.5, 7.5, 7.4 (7.18); 20.30 (*); 0.023 | 9.1, 9.0, 9.9 (8.73); 22.47; 0.019 | 6.9, 7.2, 7.0 (6.63); 19.43 (*); 0.018 |
+| `aura_replay_book_at`, an ask every 8 messages | 6.9, 6.3, 6.8 (6.17); 17.77; 0.025 | 8.9, 6.6, 6.7 (6.40); 17.25; 0.025 | 5.9, 5.9, 5.8 (5.47); 16.08; 0.020 | 5.8, 6.8, 6.0 (5.65); 15.70; 0.020 |
+| `aura_replay_book_at`, an ask every message | 8.8, 8.7, 10.6 (8.22); 24.47; 0.024 | 10.5, 7.8, 8.3 (7.68); 20.05; 0.029 | 7.6, 7.3, 7.6 (7.09); 21.24; 0.019 | 7.0, 7.2, 6.9 (6.63); 17.99; 0.023 |
 
-The t03 pass 1 ran while the load rose from 11 to 16; its cycles are 2.1 to 3.4 above pass 2 on every line, the
-batched call included.
+(*) The cycles of this line are of a build whose marks loop ran one instruction a message fewer (20.13 and 19.30
+instructions per row); the instructions are those of the code as it stands.
+
+The inline step (`aura_step` and 4 bests read) ran 24.37 instructions per row on t12 and 24.24 on t03 in both
+builds, `aura_replay_book_groups` 13.34 and 12.13. The machine sets the cycle figures (the sections below quote
+earlier runs at another load); the instruction counts are the stable comparison.
 
 ### Once per message: `aura_replay_book_messages`
 
@@ -344,9 +352,12 @@ Python: `book = aura.ReplayBook(aura.read(path, replay=True))`, then `book.messa
 replay.book()?; let mut tops = Tops::new(); book.messages(4096, &mut tops)?;`, then `tops.bid_index()`,
 `tops.bid_size()` and the others.
 
-**Cost.** The call alone: 5.7 cycles per update row on t12 (16.39 instructions, 0.023 branch misses) and 5.1 to
-7.9 on t03 (15.04). With the toy strategy once per message (scenario 3c), cycles in pass 1, pass 2 and
-instructions per update row:
+**Cost.** The call alone: 5.8 to 6.3 cycles per update row on t12 (15.85 instructions, 0.023 branch misses) and
+5.4 to 5.7 on t03 (14.64), in the table above. The run of messages a step takes (their end rows from the group
+counts) is found 8 messages a step with AVX2 (a running sum in one register and a mask for the first end past the
+scratch), 0.5 fewer instructions per row on t12 than one message at a time. With the toy strategy once per message
+(scenario 3c, measured before that step, commit af4d5ec), cycles in pass 1, pass 2 and instructions per update
+row:
 
 | 3c, strategy once per message | t12 | t03 |
 |---|---|---|
@@ -386,10 +397,11 @@ for (int64_t k = 0; k < aura_replay_num_blocks(r); k++) {
 Python: `book.changes(4096, levels_only=False)` adds `row` and `group` to the arrays. Rust:
 `book.changes(4096, false, &mut tops)?` with `tops.row()` and `tops.group()`.
 
-**Cost.** The call alone: 7.2 to 7.5 cycles per update row on t12 (18.81 instructions) and 7.3 to 9.4 on t03
-(18.25); levels only 6.5 to 7.3 on t12 (17.80); with the message of each row 9.6 on t12 (23.50) and 9.5 to 11.8
-on t03 (22.47). On t12 the top changed after 563,875 of 3,943,331 rows (14.3%), on t03 after 457,010 of 5,853,409
-(7.8%). With the toy strategy on each change (scenario 3d, the call with the message of each row):
+**Cost.** The call alone (the table above): 6.6 to 6.7 cycles per update row on t12 (17.21 instructions) and 6.0 to
+6.2 on t03 (16.65); levels only 6.0 to 6.3 on t12 (16.46, one disturbed pass 7.8); with the message of each row
+7.4 to 7.5 on t12 (20.30, one disturbed pass 9.5) and 6.9 to 7.2 on t03 (19.43). On t12 the top changed after
+563,875 of 3,943,331 rows (14.3%), on t03 after 457,010 of 5,853,409 (7.8%). With the toy strategy on each change
+(scenario 3d, the call with the message of each row, measured before the faster pack, commit af4d5ec):
 
 | 3d, strategy when the top changed | t12 | t03 |
 |---|---|---|
@@ -401,17 +413,25 @@ on t03 (22.47). On t12 the top changed after 563,875 of 3,943,331 rows (14.3%), 
 Branch misses per row on t12: 0.353 in the step loop, 0.044 with the call.
 
 **Where the cycles go.** The call is the batched apply into a scratch of the book (the cost of
-`aura_replay_book_rows`: 4.5 to 4.7 cycles on t12 in the same runs) plus a pack of 8 rows per step: compare each
-row's top with the row before, take a permutation from a 256-entry table, and store each output once.
-`python bench/mca.py --only top_pack_avx2 top_sum_avx2` (llvm-mca 23, `-mcpu=znver3`, commit af4d5ec) puts the
-step with 4 compared arrays and 4 outputs at 46 instructions and 10.0 to 15.2 cycles per 8 rows (its throughput
-bound and its simulation), 1.3 to 1.9 per row; the busiest unit is the one that runs the permutes (one per output
-and one for the row numbers). The compiled step also loads its 12 array pointers from memory again on every step,
-because its stores could alias them; keeping them in registers has not been tried. The message of each row is a
-second pass: a mark at each message's end, a running sum 8 entries a step (15 instructions and 2.7 cycles per 8
-rows in the same model), and a fifth output. Measured, it adds 4.7 instructions and 2.1 to 2.4 cycles per row. An
-earlier form filled each message's entries: 0.083 branch misses and 28.1 instructions per row on t12, against
-0.025 and 23.5 now.
+`aura_replay_book_rows`) plus a pack of 8 rows per step: compare each row's top with the row before, take a
+permutation from a 256-entry table, and store each output once. The step finds every array of the scratch at a
+fixed offset from one base and gets its outputs as arguments, so all addresses stay in registers; it loads each
+array of tops once (the compare with the row before is a load at an offset) and makes the row numbers by adding
+the step's first row to the permutation, without a permute. The message of each row comes from a byte per row
+that is 1 where a message starts (one store per message): the step turns its 8 bytes into a mask (`pext`), takes
+the count up to each row from a second 256-entry table, adds the count so far and permutes it like the other
+outputs. Per update row on t12, from counters read around each stage of the call: the apply 12.93 instructions,
+the pack 4.27 (3.52 levels only, 5.90 with the message of each row), the marks 1.50; on t03 the apply 12.37 and the pack 4.27.
+`python bench/mca.py --only top_pack_avx2` (llvm-mca 23, `-mcpu=znver3`) puts the step with 4 compared arrays at
+27 to 33 instructions per 8 rows (46 to 50 before) with 4 to 5 permutes, which bound it (one a cycle). Messages
+without rows share a mark, so the count falls short after them: the call checks the count at the step's end
+against the walk over the group counts and, when they differ, takes each listed row's message from a fill of the
+step's rows (16 entries from each message's first row and 16 up to its end, chosen without a branch), which is
+also the path of `AURA_ISA=scalar` and of 64-bit sizes. Before (main 0fa9639): the pointers reloaded every step
+(12 of 46 instructions), the row numbers permuted, and the message of each row a second pass of marks and a
+running sum, 4.22 instructions per row; 23.50 per row in all on t12 against 20.30 now. A fill per message with a
+branch on the message's length instead of the select gave 0.044 branch misses per row on t12 (8% of its messages
+are longer than 16 rows).
 
 **When it does not pay off.** The pack has no branch per row, so it costs the same whatever share of rows
 changes the top. When most rows change it, the caller loops over nearly every row anyway, and a loop over
@@ -445,12 +465,21 @@ with `times[done:]`. Rust:
 The call places the asks without a branch per message: when the asks are many against the messages, one step per
 message counts the next 4 asks before it; when they are few (fewer than half the messages), each ask is placed by
 a search with a fixed number of steps. Then each ask loads its top from the scratch, or, with 8 or more asks per
-message, each message's asks are one fill.
+message, each message's asks are one fill. With AVX2 and about as many asks as messages (half to twice), the
+run's messages are cut into 4 lanes that each start at their first ask (a search) and take one message each per
+step, so 4 chains of "compare the next 4 asks, add their count" run side by side: the plain walk is one chain
+whose every step waits for the one before (a load, a compare, an add per message). The lanes are exact when every
+lane ends where the next one starts, which holds when the message times rise; the call checks it and takes the
+plain walk otherwise. On t12 with an ask every message, per update row: the walk over the asks 2.68 instructions
+(6.54 before), the per-ask loads 2.42 (3.11 before: the compiler stepped 6 pointers per ask; the index is now
+kept opaque to it).
 
-**Cost.** The call alone with an ask every 8 messages: 6.3 to 6.6 cycles per update row on t12 (17.77
-instructions) and 5.7 to 8.3 on t03 (16.08); with an ask every message 8.5 on t12 (24.47) and 7.2 to 10.6 on t03
-(21.24). With the toy strategy at each ask (scenario 3f, asks every 1 s, 100 ms and 1 ms of the time column),
-against the three caller-side loops of the scenario, cycles in pass 1, pass 2 and instructions per update row:
+**Cost.** The call alone (the table above) with an ask every 8 messages: 6.6 to 6.7 cycles per update row on t12
+(17.25 instructions, one disturbed pass 8.9) and 5.8 to 6.8 on t03 (15.70); with an ask every message 7.8 to 8.3
+on t12 (20.05, lowest round 7.68, one disturbed pass 10.5) and 6.9 to 7.2 on t03 (17.99). With the toy strategy at
+each ask (scenario 3f, asks every 1 s, 100 ms and 1 ms of the time column; measured before the lanes, commit
+af4d5ec), against the three caller-side loops of the scenario, cycles in pass 1, pass 2 and instructions per update
+row:
 
 | 3f on t12 | every 1 s | every 100 ms | every 1 ms |
 |---|---|---|---|
@@ -475,9 +504,11 @@ little at 100 ms. At 1 ms it loses on both books.
 the call costs about 30 instructions per ask without the strategy (665 per row), the loop that applies the rows
 and scans at each ask about 8.5 (186 per row). The call writes each answer as 24 bytes into arrays and the
 strategy reads them back; the loop keeps the top in registers and hands it to the strategy directly. When the asks
-are the message times themselves, `aura_replay_book_messages` gives the same answers for less (5.7 against 8.5
-cycles on t12). Tried before: one step per message for sparse asks too (21.4 instructions per row on t12 with an
-ask every 8 messages, now 17.8 with the search per ask).
+are the message times themselves, `aura_replay_book_messages` gives the same answers for less (15.85 against
+20.05 instructions and 5.8 to 6.3 against 7.8 to 8.3 cycles per row on t12). Tried before: one step per message for
+sparse asks too (21.4 instructions per row on t12 with an ask every 8 messages, 17.8 with the search per ask, 17.25
+now); 8 lanes instead of 4 (20.85 instructions against 20.05 with an ask every message, the lanes' positions no
+longer fit the registers, no cycles gained).
 
 ### Targets and results
 
@@ -485,12 +516,12 @@ The targets this work was measured against, with the numbers above:
 
 | Target | Result |
 |---|---|
-| The call alone under 8 cycles per update row on t12 and t03 | `aura_replay_book_messages`: **met** (5.7 on t12; 5.1 to 7.9 on t03). `aura_replay_book_changes`: **met on t12** (7.2 to 7.5), on t03 met in the quieter pass only (7.3; 9.4 at load 11 to 16); with the message of each row, the form scenario 3d uses: **missed** (9.6 on t12, 9.5 to 11.8 on t03). `aura_replay_book_at`: an ask every 8 messages **met on t12** (6.3 to 6.6), on t03 5.7 and 8.3; an ask every message **missed** (8.5 on t12, 7.2 to 10.6 on t03); at 1 ms asks far over (176 to 208 cycles per update row on t12 without the strategy, about 8 to 9.5 per ask). |
-| Branch misses under 0.05 per update row | **met** for every call alone (0.017 to 0.025) and in every scenario form without the strategy except asks every 1 ms (0.62 per update row on t12, 0.028 per ask) |
+| The call alone under 8 cycles per update row on t12 and t03 (the table at the top of this section: three passes at load 17 to 20, the median of each and the lowest round) | `aura_replay_book_messages`: **met** (5.8 to 6.3 on t12, 5.4 to 5.7 on t03). `aura_replay_book_changes`: **met** (6.6 to 6.7 on t12, 6.0 to 6.2 on t03; levels only 6.0 to 6.3 and 5.7 to 6.5); with the message of each row, the form scenario 3d uses: **met** on t03 (6.9 to 7.2) and on t12 in the two passes the machine did not disturb (7.4 to 7.5, lowest round 7.18; 9.5 in the disturbed pass); before 9.8 to 10.3 and 9.0 to 9.9. `aura_replay_book_at`: an ask every 8 messages **met** (6.6 to 6.7 on t12, 5.8 to 6.8 on t03); an ask every message **met on t03** (6.9 to 7.2, before 7.3 to 7.6) and **on the edge on t12**: 7.8 and 8.3 in the two undisturbed passes, lowest round 7.68 (before 8.7 to 10.6, lowest 8.22); at 1 ms asks far over (176 to 208 cycles per update row on t12 without the strategy, about 8 to 9.5 per ask, commit af4d5ec). |
+| Branch misses under 0.05 per update row | **met** for every call alone (0.017 to 0.029; an ask every message 0.029 on t12, 0.024 before: the lanes' searches) and in every scenario form without the strategy except asks every 1 ms (0.62 per update row on t12, 0.028 per ask, commit af4d5ec) |
 | With the strategy, per message faster than 3c before (14.6) | **met**: 8.4 to 8.5 on t12 (the loop before ran 12.1 to 13.0 in the same run) |
 | With the strategy, on changes faster than 3d before (24.8) | **met**: 13.2 to 13.4 on t12 (18.2 to 19.0 and 27.1 for the two loops before, same run) |
 | With the strategy, at times faster than 3f before at 1 s, 100 ms and 1 ms | **met at 1 s** (7.1 to 7.9 against 9.8 to 12.2 on t12) and **at 100 ms** (12.6 to 14.8 against 16.2 to 17.1 for the best loop before); **missed at 1 ms** (393 to 673 against 222 to 1,195 for the scan loop and 270 to 834 for the step loop; 1,368 instructions per row against 810 and 917; on t03 259 to 274 against 149 to 159) |
-| `aura_replay_book_rows` and the inline `aura_step` not slower: within 1% in instructions | **met**: `aura_replay_book_rows` 12.69 before, 12.70 after on t12 and 12.14 both on t03; `aura_step` 24.37 and 24.24 both before and after; `aura_replay_book_groups` 13.34 and 12.13 both (main 44a57fc against af4d5ec, same runs) |
+| `aura_replay_book_rows` and the inline `aura_step` not slower: within 1% in instructions | **met**: `aura_replay_book_rows` 12.70 on t12 and 12.14 on t03, `aura_step` 24.37 and 24.24, `aura_replay_book_groups` 13.34 and 12.13, the same before and after (main 0fa9639 against this change, same runs); the calls for backtest logic in fewer instructions than before in every form (messages 16.39 to 15.85, changes 18.81 to 17.21, levels only 17.80 to 16.46, an ask every 8 messages 17.77 to 17.25 on t12) |
 
 A check of the scenario program that compares formats reads 0 for 3d on t03 (1 on t12): the DBN loops count
 457,012 changed rows and the Aura loops 457,010. The DBN form of t03 has two clear records (snapshots): a DBN

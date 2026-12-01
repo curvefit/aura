@@ -13,6 +13,8 @@ import numpy as np
 import pytest
 
 import aura
+import book_gen as G
+import book_naive as N
 import book_rig as R
 from test_book_reference import _flat
 
@@ -118,6 +120,33 @@ def test_snapshot_message_the_top_after_its_clears(tmp_path):
     # row 2 rests behind the best bid 100; the message's last row carries its clears, which uncover 99 and 103
     assert r["row"].tolist() == [0, 1, 3] and _tops(rep, r) == [(100, 5, None, 0), (100, 5, 101, 5), (99, 1, 103, 2)]
     assert _all_at(rep, aura.ReplayBook(rep), rep["columns"]["t"], [1, 2, 3]) == [(100, 5, 101, 5), (99, 1, 103, 2), (99, 1, 103, 2)]
+
+
+def test_messages_without_rows_inside_a_step(tmp_path):
+    """Wide snapshots on fixed prices (no clears): snapshot 8 lists its levels with size 0 (the book empties by its
+    rows), snapshots 9 to 13 are empty (no rows, nothing to clear), then the levels come back. The empty messages
+    lie inside one step of aura_replay_book_changes, so the message of each changed row after them must skip 5
+    messages: with AVX2 the pack counts a mark per row where a message starts, which the empty messages share, and
+    the call takes the message numbers of that step from the walk over the group counts instead."""
+    n = 40
+    px, q = np.full(n, 5.0), np.array([2.0 + i % 3 for i in range(n)])
+    q[8] = 0.0
+    px[9:14] = q[9:14] = np.nan
+    tab = {"ts": np.arange(n, dtype=np.int64)}
+    for side, sgn in (("bid", -1), ("ask", 1)):
+        for i in range(2):
+            tab[f"{side}_{i}_price"] = px + (100 if side == "ask" else 0) + sgn * i
+            tab[f"{side}_{i}_size"] = q.copy()
+    lv = [[(int(p), float(s)), (int(p) - 1, float(s))] if not np.isnan(p) else [None, None] for p, s in zip(px, q)]
+    la = [[(int(p) + 100, float(s)), (int(p) + 101, float(s))] if not np.isnan(p) else [None, None] for p, s in zip(px, q)]
+    case = G.Case(-5, "wide", tab, {"block_size": 64}, 0, 0, N.messages_from_wide(lv, la), list(range(n)), {})
+    rep, book = _open(case, tmp_path)
+    gr = rep["group_rows"].tolist()
+    assert gr[8:15] == [4, 0, 0, 0, 0, 0, 4] and len(rep["blocks"]) == 1 and len(rep["blocks"][0]["clear_group"]) == 0
+    r = book.changes(4096)
+    msg = np.repeat(np.arange(n), gr)
+    assert r["done"] == sum(gr) and r["group"].tolist() == msg[r["row"]].tolist()
+    assert r["row"].tolist()[16:21] == [32, 33, 34, 35, 36] and r["group"].tolist()[16:21] == [8, 8, 8, 8, 14]
 
 
 @pytest.mark.parametrize("levels", [40, 1500])
