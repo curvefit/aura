@@ -131,6 +131,25 @@ A finding is fixed in the reader with a check that fails cleanly, and gets a tes
 test in `python/tests/`, or the input itself (minimised) as `tests/fuzz/regress/<name>.bin`, which `run.sh`
 reads before every run.
 
+### Reference files
+
+`tests/reference/` holds small `.aura` files, the synthetic inputs they were written from and the outputs a read of
+them gives (tables, time-window and row reads, an order book's replay arrays and best prices, the files a reader must
+refuse): one case per format feature, with a coverage table of the format's items in its `README.md`. They are what a
+second implementation of the format must reproduce. `python/tests/test_reference.py` and `tests/reference.rs` check
+that the writer still gives those bytes and the reader those outputs; a failure says which case changed.
+
+They change only with the format. After a deliberate format change (bump `AURA_VERSION`, update `docs/SPEC.md`),
+regenerate and commit the folder:
+
+```bash
+python3 tools/make_reference.py tests/reference
+```
+
+The generator makes every input from fixed seeds, so its output does not depend on the machine, the instruction set
+or the number of threads. `tools/aura_walk.py FILE` lists the format features a file holds, walking its bytes by
+`docs/SPEC.md` alone (the coverage table is made with it).
+
 ### Continuous integration
 
 Two workflows run on GitHub's standard hosted runners.

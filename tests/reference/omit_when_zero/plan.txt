@@ -1,0 +1,5 @@
+aura-plan version=10 block_rows=16 profile=default time=-
+cond: int64 kind=int64 pred=raw pos=0
+q: int64 kind=int64 pred=raw pos=1
+v: int64 kind=int64 pred=raw flags=omit_when_zero,shift_m1 cond=cond pos=2
+w: int64 kind=int64 pred=diff(q) flags=omit_when_zero cond=cond pos=3

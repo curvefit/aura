@@ -1,0 +1,15 @@
+aura-plan version=10 block_rows=65536 profile=default time=-
+sparse: int64 kind=int64 pred=raw pos=0
+runs: int64 kind=int64 pred=raw pos=1
+raw64: int64 kind=int64 pred=raw pos=2
+raw64_nulls: int64 kind=int64 pred=raw flags=nullable pos=3
+f32_bits: uint32 kind=int64 pred=raw flags=unsigned pos=4
+f64_bits: float64 kind=float64 scale=raw pred=raw pos=5
+shuf: int64 kind=int64 pred=raw pos=6
+copies: int64 kind=int64 pred=raw pos=7
+decimal_escapes: int64 kind=int64 pred=raw pos=8
+many_classes: int64 kind=int64 pred=raw pos=9
+one_class: int64 kind=int64 pred=raw pos=10
+masked16: uuid kind=bytes16 pred=raw pos=11
+const: int64 kind=int64 pred=raw pos=12
+f32_float: float32 kind=int64 pred=raw flags=unsigned,f32 pos=13
