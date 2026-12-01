@@ -330,11 +330,13 @@ def helper_rows(f: CoreFile, step: int) -> list[tuple[np.ndarray, ...]]:
     return out
 
 
-def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
+def loop_replay(rep: dict[str, Any], on_book: Any = None, tops: list | None = None) -> tuple[list, list]:
     """An independent replay of the arrays (heaps, no batches): the best (index, size) of each side after every
     row, per block, and the whole book after every group as ([(price, size)] bids, asks), best first. With on_book
     each book is handed to on_book(book) and not kept: the books of a deep case after every one of its messages
-    are gigabytes of tuples (1,200 levels a side after 15,000 messages held 5.6 GB in one sweep worker)."""
+    are gigabytes of tuples (1,200 levels a side after 15,000 messages held 5.6 GB in one sweep worker). With
+    tops, per block (the top before the block's first message, [the top after every message and its clears]) is
+    appended to it, each top as the rows are: (bid index, ask index, bid size, ask size)."""
     import heapq
     rows, books, gr = [], [], rep["group_rows"]
     for o in rep["blocks"]:
@@ -350,6 +352,10 @@ def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
             return h[0] if h else (nb if s == 0 else nt)
         idx, sz, out, r, ci = o["index"].tolist(), o["size"].tolist(), [], 0, 0
         cg, cx = o["clear_group"].tolist(), o["clear_index"].tolist()
+        top = lambda: (lambda b0, b1: (b0, b1, bk[b0] if b0 < nb else 0, bk[b1] if b1 < nt else 0))(best(0), best(1))  # noqa: E731
+        mt: list = []
+        if tops is not None:
+            tops.append((top(), mt))
         for g in range(int(o["group0"]), int(o["group0"]) + len(o["groups_rows"])):
             for _ in range(int(gr[g])):
                 n, bk[idx[r]] = idx[r], sz[r]
@@ -361,12 +367,78 @@ def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
             while ci < len(cg) and cg[ci] == g - int(o["group0"]):
                 bk[cx[ci]], ci = 0, ci + 1
             book = tuple([(int(px[i]), bk[i]) for i in sorted(i for i in set(h) if bk[i] > 0)] for h in heaps)
+            if tops is not None:   # the top is the first level of each side of the book the naive book is compared with
+                t = top()
+                assert [x[0] if x else None for x in book] == [(int(px[t[0]]), t[2]) if t[0] < nb else None,
+                                                               (int(px[t[1]]), t[3]) if t[1] < nt else None]
+                mt.append(t)
             if on_book is None:
                 books.append(book)
             else:
                 on_book(book)
         rows.append(out)
     return rows, books
+
+
+CALL_SIZES = (1, 7, 8, 9, 64, 4096)
+
+
+class _Outs:
+    """Output arrays for a call for backtest logic on block o (AuraTops), n entries each"""
+
+    def __init__(self, o: Any, n: int, nv: int) -> None:
+        st = np.uint32 if o.size_width == 32 else np.int64
+        self.a = [np.full(n, 0xDEAD, np.uint32), np.full(n, 0xDEAD, np.uint32), np.full(n, 0xDEAD, st),
+                  np.full(n, 0xDEAD, st)] + ([np.full(n, -7, np.int32), np.full(n, -7, np.int32)] if nv > 1 else [])
+
+    def at(self, k: int) -> Any:
+        p = [x[k:].ctypes.data_as(c_void_p) for x in self.a] + [None] * (6 - len(self.a))
+        return byref(C.AuraTopsC(*p))
+
+    def tops(self, n: int) -> list[tuple[int, ...]]:
+        return list(zip(*(x[:n].tolist() for x in self.a[:4])))
+
+    def check_sources(self, blk: dict[str, Any], n: int, what: str) -> None:
+        """several values: value 0 at each source is the size written beside it"""
+        if len(self.a) == 6:
+            name = next(iter(blk["values"]))
+            piece = np.concatenate([blk["values"][name], blk["value_start"][name], [0]]).astype(np.int64)
+            for src, sz in ((self.a[4], self.a[2]), (self.a[5], self.a[3])):
+                assert np.array_equal(piece[src[:n]], sz[:n].astype(np.int64)), f"{what}: sizes differ from value 0 at the sources"
+
+
+def check_backtest(f: CoreFile, rep: dict[str, Any], tops: list, what: str) -> None:
+    """The calls for backtest logic against the independent replay (loop_replay with tops, whose books the caller
+    compared with the naive book): aura_replay_book_messages gives the top after every message, with call sizes
+    that change"""
+    lib = f.lib
+    _replay_api(lib)
+    rp, bk = c_void_p(), c_void_p()
+    assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, 0, byref(rp)) == 0, "aura_file_read_replay failed"
+    nv = lib.aura_replay_values(rp)
+    try:
+        assert lib.aura_replay_book_open(rp, byref(bk)) == 0
+        calls = 0
+        for b, blk in enumerate(rep["blocks"]):
+            o = lib.aura_replay_block(rp, b).contents
+            want, ends = tops[b][1], np.cumsum(blk["groups_rows"]).tolist()
+            out, re_, got = _Outs(o, o.groups, nv), np.zeros(o.groups, np.int64), 0
+            while got < o.groups:
+                n = min(CALL_SIZES[calls % len(CALL_SIZES)], o.groups - got)
+                calls += 1
+                k = lib.aura_replay_book_messages(bk, n, out.at(got), re_[got:].ctypes.data_as(c_void_p))
+                assert k == n, f"{what} block {b}: aura_replay_book_messages gave {k} of {n} at message {got}"
+                got += k
+            have = out.tops(o.groups)
+            bad = next((m for m in range(o.groups) if have[m] != want[m]), None)
+            assert bad is None, f"{what} block {b} message {bad}: per-message top {have[bad]} vs replay {want[bad]}"
+            assert re_.tolist() == ends, f"{what} block {b}: row_end differs"
+            out.check_sources(blk, o.groups, f"{what} block {b} messages")
+        assert lib.aura_replay_book_messages(bk, 5, None, None) == 0, f"{what}: messages past the end of the read"
+    finally:
+        if bk:
+            lib.aura_replay_book_close(bk)
+        lib.aura_replay_free(rp)
 
 
 _STEP_CHECKERS: dict[str, list] = {}
@@ -444,8 +516,10 @@ def check_replay(case: G.Case, path: Path, f: CoreFile, messages: list | None = 
         assert got == want, f"seed {case.seed} message {m}: replay arrays {got[0][:3]}|{got[1][:3]} vs naive {want[0][:3]}|{want[1][:3]}"
         seen[0] = m + 1
 
-    rows, _ = loop_replay(rep, same_book)
+    tops: list = []
+    rows, _ = loop_replay(rep, same_book, tops)
     assert seen[0] == len(msgs), f"seed {case.seed}: {seen[0]} groups vs {len(msgs)} messages"
+    check_backtest(f, rep, tops, f"seed {case.seed}")
     for step in (1, 37, 1 << 20):
         core = helper_rows(f, step)
         for b, (got, want) in enumerate(zip(core, rows)):

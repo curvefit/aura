@@ -1010,6 +1010,132 @@ static void rsrc_clear(RSrc *A, const uint32_t *lv, int64_t n) {
 }
 #endif
 
+#if defined(AURA_X86)
+#ifndef AURA_VARIANT /* data: once, in the baseline pass */
+/* RTOP_PERM[m]: the positions of the set bits of m, lowest first, then the others, one per byte: the permutation
+   that moves the rows a mask marks to the front of a register of 8 */
+static const uint64_t RTOP_PERM[256] = {
+    0x0706050403020100ull, 0x0706050403020100ull, 0x0706050403020001ull, 0x0706050403020100ull,
+    0x0706050403010002ull, 0x0706050403010200ull, 0x0706050403000201ull, 0x0706050403020100ull,
+    0x0706050402010003ull, 0x0706050402010300ull, 0x0706050402000301ull, 0x0706050402030100ull,
+    0x0706050401000302ull, 0x0706050401030200ull, 0x0706050400030201ull, 0x0706050403020100ull,
+    0x0706050302010004ull, 0x0706050302010400ull, 0x0706050302000401ull, 0x0706050302040100ull,
+    0x0706050301000402ull, 0x0706050301040200ull, 0x0706050300040201ull, 0x0706050304020100ull,
+    0x0706050201000403ull, 0x0706050201040300ull, 0x0706050200040301ull, 0x0706050204030100ull,
+    0x0706050100040302ull, 0x0706050104030200ull, 0x0706050004030201ull, 0x0706050403020100ull,
+    0x0706040302010005ull, 0x0706040302010500ull, 0x0706040302000501ull, 0x0706040302050100ull,
+    0x0706040301000502ull, 0x0706040301050200ull, 0x0706040300050201ull, 0x0706040305020100ull,
+    0x0706040201000503ull, 0x0706040201050300ull, 0x0706040200050301ull, 0x0706040205030100ull,
+    0x0706040100050302ull, 0x0706040105030200ull, 0x0706040005030201ull, 0x0706040503020100ull,
+    0x0706030201000504ull, 0x0706030201050400ull, 0x0706030200050401ull, 0x0706030205040100ull,
+    0x0706030100050402ull, 0x0706030105040200ull, 0x0706030005040201ull, 0x0706030504020100ull,
+    0x0706020100050403ull, 0x0706020105040300ull, 0x0706020005040301ull, 0x0706020504030100ull,
+    0x0706010005040302ull, 0x0706010504030200ull, 0x0706000504030201ull, 0x0706050403020100ull,
+    0x0705040302010006ull, 0x0705040302010600ull, 0x0705040302000601ull, 0x0705040302060100ull,
+    0x0705040301000602ull, 0x0705040301060200ull, 0x0705040300060201ull, 0x0705040306020100ull,
+    0x0705040201000603ull, 0x0705040201060300ull, 0x0705040200060301ull, 0x0705040206030100ull,
+    0x0705040100060302ull, 0x0705040106030200ull, 0x0705040006030201ull, 0x0705040603020100ull,
+    0x0705030201000604ull, 0x0705030201060400ull, 0x0705030200060401ull, 0x0705030206040100ull,
+    0x0705030100060402ull, 0x0705030106040200ull, 0x0705030006040201ull, 0x0705030604020100ull,
+    0x0705020100060403ull, 0x0705020106040300ull, 0x0705020006040301ull, 0x0705020604030100ull,
+    0x0705010006040302ull, 0x0705010604030200ull, 0x0705000604030201ull, 0x0705060403020100ull,
+    0x0704030201000605ull, 0x0704030201060500ull, 0x0704030200060501ull, 0x0704030206050100ull,
+    0x0704030100060502ull, 0x0704030106050200ull, 0x0704030006050201ull, 0x0704030605020100ull,
+    0x0704020100060503ull, 0x0704020106050300ull, 0x0704020006050301ull, 0x0704020605030100ull,
+    0x0704010006050302ull, 0x0704010605030200ull, 0x0704000605030201ull, 0x0704060503020100ull,
+    0x0703020100060504ull, 0x0703020106050400ull, 0x0703020006050401ull, 0x0703020605040100ull,
+    0x0703010006050402ull, 0x0703010605040200ull, 0x0703000605040201ull, 0x0703060504020100ull,
+    0x0702010006050403ull, 0x0702010605040300ull, 0x0702000605040301ull, 0x0702060504030100ull,
+    0x0701000605040302ull, 0x0701060504030200ull, 0x0700060504030201ull, 0x0706050403020100ull,
+    0x0605040302010007ull, 0x0605040302010700ull, 0x0605040302000701ull, 0x0605040302070100ull,
+    0x0605040301000702ull, 0x0605040301070200ull, 0x0605040300070201ull, 0x0605040307020100ull,
+    0x0605040201000703ull, 0x0605040201070300ull, 0x0605040200070301ull, 0x0605040207030100ull,
+    0x0605040100070302ull, 0x0605040107030200ull, 0x0605040007030201ull, 0x0605040703020100ull,
+    0x0605030201000704ull, 0x0605030201070400ull, 0x0605030200070401ull, 0x0605030207040100ull,
+    0x0605030100070402ull, 0x0605030107040200ull, 0x0605030007040201ull, 0x0605030704020100ull,
+    0x0605020100070403ull, 0x0605020107040300ull, 0x0605020007040301ull, 0x0605020704030100ull,
+    0x0605010007040302ull, 0x0605010704030200ull, 0x0605000704030201ull, 0x0605070403020100ull,
+    0x0604030201000705ull, 0x0604030201070500ull, 0x0604030200070501ull, 0x0604030207050100ull,
+    0x0604030100070502ull, 0x0604030107050200ull, 0x0604030007050201ull, 0x0604030705020100ull,
+    0x0604020100070503ull, 0x0604020107050300ull, 0x0604020007050301ull, 0x0604020705030100ull,
+    0x0604010007050302ull, 0x0604010705030200ull, 0x0604000705030201ull, 0x0604070503020100ull,
+    0x0603020100070504ull, 0x0603020107050400ull, 0x0603020007050401ull, 0x0603020705040100ull,
+    0x0603010007050402ull, 0x0603010705040200ull, 0x0603000705040201ull, 0x0603070504020100ull,
+    0x0602010007050403ull, 0x0602010705040300ull, 0x0602000705040301ull, 0x0602070504030100ull,
+    0x0601000705040302ull, 0x0601070504030200ull, 0x0600070504030201ull, 0x0607050403020100ull,
+    0x0504030201000706ull, 0x0504030201070600ull, 0x0504030200070601ull, 0x0504030207060100ull,
+    0x0504030100070602ull, 0x0504030107060200ull, 0x0504030007060201ull, 0x0504030706020100ull,
+    0x0504020100070603ull, 0x0504020107060300ull, 0x0504020007060301ull, 0x0504020706030100ull,
+    0x0504010007060302ull, 0x0504010706030200ull, 0x0504000706030201ull, 0x0504070603020100ull,
+    0x0503020100070604ull, 0x0503020107060400ull, 0x0503020007060401ull, 0x0503020706040100ull,
+    0x0503010007060402ull, 0x0503010706040200ull, 0x0503000706040201ull, 0x0503070604020100ull,
+    0x0502010007060403ull, 0x0502010706040300ull, 0x0502000706040301ull, 0x0502070604030100ull,
+    0x0501000706040302ull, 0x0501070604030200ull, 0x0500070604030201ull, 0x0507060403020100ull,
+    0x0403020100070605ull, 0x0403020107060500ull, 0x0403020007060501ull, 0x0403020706050100ull,
+    0x0403010007060502ull, 0x0403010706050200ull, 0x0403000706050201ull, 0x0403070605020100ull,
+    0x0402010007060503ull, 0x0402010706050300ull, 0x0402000706050301ull, 0x0402070605030100ull,
+    0x0401000706050302ull, 0x0401070605030200ull, 0x0400070605030201ull, 0x0407060503020100ull,
+    0x0302010007060504ull, 0x0302010706050400ull, 0x0302000706050401ull, 0x0302070605040100ull,
+    0x0301000706050402ull, 0x0301070605040200ull, 0x0300070605040201ull, 0x0307060504020100ull,
+    0x0201000706050403ull, 0x0201070605040300ull, 0x0200070605040301ull, 0x0207060504030100ull,
+    0x0100070605040302ull, 0x0107060504030200ull, 0x0007060504030201ull, 0x0706050403020100ull
+};
+#endif
+#if defined(AURA_VARIANT)
+/* The rows that changed the top (aura_replay_book_changes), 8 rows per step: of rows 0 .. n - 1 the ones where one
+   of the nc arrays cmp[] (32-bit entries; entry -1 is the row before row 0) differs from the row before are packed
+   to the front: row0 + the row into orow, and each of the np arrays pk[] into po[]. One compare and one mask per
+   step, a permutation from the table, one store per output; the count moves by a population count, so no branch
+   depends on a row. Every output has room for n entries (a step writes 8 at the count, which is at most the rows
+   before the step). Returns the rows packed; the caller takes the rows after the last full step (the return in
+   *done). */
+static inline __attribute__((always_inline)) int64_t rtop_pack32_t(const uint32_t *const *cmp, const int nc,
+                                                                    const uint32_t *const *pk, uint32_t *const *po,
+                                                                    const int np, uint32_t row0, uint32_t *orow,
+                                                                    int64_t n, int64_t *done) {
+    int64_t k = 0, i = 0;
+    __m256i vrow = _mm256_add_epi32(_mm256_set1_epi32((int)row0), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    const __m256i eight = _mm256_set1_epi32(8);
+    for (; i + 8 <= n; i += 8) {
+        __m256i eq = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(cmp[0] + i)),
+                                        _mm256_loadu_si256((const __m256i *)(cmp[0] + i - 1)));
+        for (int c = 1; c < nc; c++)
+            eq = _mm256_and_si256(eq, _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(cmp[c] + i)),
+                                                         _mm256_loadu_si256((const __m256i *)(cmp[c] + i - 1))));
+        const unsigned m = ~(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(eq)) & 0xFFu;
+        const __m256i perm = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)&RTOP_PERM[m]));
+        _mm256_storeu_si256((__m256i *)(orow + k), _mm256_permutevar8x32_epi32(vrow, perm));
+        for (int j = 0; j < np; j++)
+            _mm256_storeu_si256((__m256i *)(po[j] + k),
+                                _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i *)(pk[j] + i)), perm));
+        k += __builtin_popcount(m);
+        vrow = _mm256_add_epi32(vrow, eight);
+    }
+    *done = i;
+    return k;
+}
+/* The forms the call has, each with its counts as constants (the loops over the arrays unroll): 2 or 4 arrays
+   compared (the indexes; with the sizes or the sources), 4 to 7 packed (indexes and sizes; the sources; the
+   message of the row) */
+__attribute__((noinline)) static int64_t rtop_pack32(const uint32_t *const *cmp, int nc, const uint32_t *const *pk,
+                                                     uint32_t *const *po, int np, uint32_t row0, uint32_t *orow,
+                                                     int64_t n, int64_t *done) {
+    if (nc == 4) {
+        if (np == 4) return rtop_pack32_t(cmp, 4, pk, po, 4, row0, orow, n, done);
+        if (np == 5) return rtop_pack32_t(cmp, 4, pk, po, 5, row0, orow, n, done);
+        if (np == 6) return rtop_pack32_t(cmp, 4, pk, po, 6, row0, orow, n, done);
+        if (np == 7) return rtop_pack32_t(cmp, 4, pk, po, 7, row0, orow, n, done);
+    } else if (nc == 2) {
+        if (np == 4) return rtop_pack32_t(cmp, 2, pk, po, 4, row0, orow, n, done);
+        if (np == 5) return rtop_pack32_t(cmp, 2, pk, po, 5, row0, orow, n, done);
+        if (np == 6) return rtop_pack32_t(cmp, 2, pk, po, 6, row0, orow, n, done);
+        if (np == 7) return rtop_pack32_t(cmp, 2, pk, po, 7, row0, orow, n, done);
+    }
+    return rtop_pack32_t(cmp, nc, pk, po, np, row0, orow, n, done);
+}
+#endif
+#endif
+
 /* Narrow a block's sizes to 32 bits when every one fits: 1, else 0 (nothing written) */
 static int rarr_narrow(const int64_t *v, int64_t n, uint32_t *o) {
     uint64_t hi = 0;
