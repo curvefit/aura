@@ -5,20 +5,19 @@ source before anything is timed. They differ in the question they answer.
 
 | Script | Question | Data |
 | :--- | :--- | :--- |
-| `formats.py` | The numbers in the top-level README: size, full reads and 1% time-window reads against Parquet, Arrow IPC, CSV.gz and DBN, on one and three threads. It also regenerates the README's tables and chart. | the nine provider samples and the four public files |
-| `compare.py` | Per dataset, in more detail: write time, read time, one column, more codecs (Parquet snappy, Arrow IPC lz4), and whether each format round-trips exactly. | the four public files |
 | `read_speed.py` | The read path in depth: NumPy against Arrow output, one column, time windows, the C decode and scan alone, and A/B runs of two builds of the core. | the nine provider samples |
 | `ab.py` | Aura alone, between two builds of the core (write and read). | the four public files |
 
 | `run.py` | **The driver.** One command: size, write, full decode, 1% window, one column, record iteration, order-book replay and the four book columns, Aura against Parquet (default and tuned), tparquet, DBN and DBN+zstd, on the files of a set. One results JSON. | any set file (`sets/public.json`) |
 | `report.py` | Markdown tables (tparquet's style), the order-book table with its four columns, the "where Aura loses" table and the README size chart, all from the results JSON. | results JSON |
 | `bookcols.py`, `book_step.c` | The four separate order-book columns (compressed size, decode cycles, in-memory bytes, replay cycles per update). Used by `run.py`. | |
+| `book_values.py` | Builds a book with generated value columns (2 to 8 values per level) from an update book's own rows, for the several-values modes of `book_step.c` (docs/replay.md). | any update book |
 | `mca.py` | llvm-mca reports of the replay and lane-decoder loops (`results/mca/`). | none |
 | `baseline.py` | Library of `run.py`: loaders, writers (every format) and the read timers. | |
 | `competitors.py` | Library of `run.py`: record iteration (records per second over data in RAM) and end-to-end book replay (file to book state after every message), with a native DBN iteration tool and one shared C replay. | |
 | `floors.py` | Hard floors of one core (stores and loads per cycle, bytes per cycle from RAM, branch and load latencies). | none |
 
-`datasets.py` loads the public files and `dbn.py` holds the DBN record mapping used by `compare.py`.
+`datasets.py` loads the public files and `dbn.py` holds the DBN record mapping.
 
 ## The final measurement: run.py and report.py
 
@@ -58,6 +57,17 @@ Cycles are user-space only (the counters exclude the kernel): the copy of a file
 in the times, not in the cycle counts. The machine is shared, so every result carries the load average and the
 spread of its rounds.
 
+## The competitor set
+
+`fmtset.py` holds one writer and one set of readers per format; `run.py` writes every line, reads it back with its own reader and compares it with the
+source bit for bit before anything is timed. The lines: Parquet (pyarrow default, snappy), **Parquet zstd 19** (the headline Parquet; every "x Parquet" ratio and
+the size chart use it), Parquet zstd 19 tuned (per-column encodings chosen by trial, 65,536-row groups), Parquet zstd 3 tuned (write-time context), tparquet at its
+strongest setting (pcodec level 12, zstd 22), CSV.gz at level 6 and 9, CSV.zst 19, Arrow IPC with zstd 19 and uncompressed, Vortex (default and compact, optional:
+`pip install vortex-data==0.95.0`), ORC zstd, Lance (optional: `pip install pylance==15.0.0`), and DBN, DBN+zstd (Databento's encoder, zstd level 3) and DBN+zstd 19
+where a record mapping exists. A format whose package is not installed is skipped with one line. `access.py` adds random access (1,000 random rows) and a
+filtered scan. Vortex and Lance start runtime threads, so their writers and exactness reads run in a forked child (`fmtset.isolated`): the timing loops fork,
+and a child does not inherit another process's threads.
+
 ## Realistic replay scenarios
 
 `scenarios.py` runs `replay_scenarios.c` (Aura replay arrays and DBN records) and `arrow_replay.c` (Arrow arrays) on the update books of a set:
@@ -69,8 +79,8 @@ arrives K times in a row) and offset copies in a pseudo-random interleave (each 
 ## Data
 
 - **Provider samples.** Nine one-day files from Tardis.dev, Crypto Lake and NYSE TAQ (trades, quotes,
-  book updates, 20- and 25-level book snapshots). `formats.py fetch --data DIR` downloads them, about
-  325 MB; their URLs are in `formats.py`. `read_speed.py` reads the same files (`--src`).
+  book updates, 20- and 25-level book snapshots). The download commands, about 325 MB, are in
+  [datasets.md](datasets.md). `read_speed.py` reads the same files (`--src`).
 - **Public files the project was not tuned on.** Binance trades and best bid/offer, Bybit 500-level book
   updates and UCI household power. [datasets.md](datasets.md) has the download commands, checksums and
   licenses. They live under `$AURA_BENCH_DATA` (default `./data`).
@@ -81,11 +91,11 @@ The files belong to their providers and are not in this repository.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install numpy pyarrow zstandard databento-dbn
+.venv/bin/pip install -r bench/requirements.txt              # numpy pyarrow zstandard databento-dbn tparquet; Vortex and Lance are optional
 cargo build --release -j3          # optional: the Python package builds the C core itself on first use
 ```
 
-The scripts import Aura from this checkout's `python/` (`compare.py` also takes `--aura-src DIR`). Run
+The scripts import Aura from this checkout's `python/`. Run
 them with `python -I` when the data directory is not trusted, so it stays off the import path.
 
 ## Method common to all of them
@@ -95,82 +105,11 @@ them with `python -I` when the data directory is not trusted, so it stays off th
 - **Interleaving.** Formats are timed round robin within each run after an untimed warm-up, so slow
   drift of the machine hits every format alike. The median over the runs is reported.
 - **Warm cache.** The page cache is warm for every read.
-- **Clocks.** `formats.py` and `read_speed.py` report process CPU time on one thread, which on a busy
+- **Clocks.** `run.py` and `read_speed.py` report process CPU time on one thread, which on a busy
   machine is much steadier than wall time, and wall time on several threads, where CPU time would add
-  the threads up. Both keep the other clock in their JSON. `compare.py` and `ab.py` report wall time.
-- **Allocator.** `formats.py` re-execs itself with glibc's malloc and pyarrow's mimalloc pool set to
-  keep freed memory, so no reader pays for faulting in fresh pages on every run. `read_speed.py` sets
-  glibc's malloc the same way.
-
-## formats.py: the README's numbers
-
-```bash
-.venv/bin/python bench/formats.py fetch --data /data/aura-bench           # provider samples
-taskset -c 2,3,4 .venv/bin/python bench/formats.py run --data /data/aura-bench --out /data/aura-bench/out
-.venv/bin/python bench/formats.py table --readme README.md --svg docs/benchmark-size.svg
-```
-
-`run` measures every dataset, or only those named (`nyse_trades pub_l2 ...`), and merges the results
-into `bench/results.json`. Run one dataset per process if a single command must stay short.
-`table --readme` rewrites the text between the README's `BENCHMARKS` markers, including the summary
-lines, which are computed from the numbers. `--svg` rewrites both chart files.
-
-What `formats.py` measures:
-
-- **Writing.** Aura uses `aura.write(path, table)` with no options, or `aura.write_book` for book
-  updates. Parquet zstd is written at pyarrow's default level and at level 19, with row groups of
-  1,048,576 rows. Arrow IPC is written with zstd and uncompressed, and CSV with gzip level 6.
-- **Full read.** The whole file into an Arrow table.
-- **1% time-window read.** The rows between the 49.5th and 50.5th percentile of the file's time column,
-  all columns, into an Arrow table. Aura uses `start=` / `end=`; Parquet uses `filters=`, which skips row
-  groups by their statistics. Both row counts are checked.
-- **Threads.** One thread, then `--threads` (default 3): Aura `threads=N`, pyarrow `use_threads=True`
-  with N CPU and I/O threads.
-- **DBN.** The trades and quotes samples are converted to `TradeMsg` / `MBP1Msg` records. The `.dbn.zst`
-  is written by databento-dbn's own encoder and checked with its decoder. The same record fields are
-  then written with Aura and Parquet, so all four files hold identical information. A DBN read is the
-  decompressed bytes viewed as a NumPy record array.
-
-## compare.py: the public files in detail
-
-```bash
-# one dataset, single-threaded, pinned to one core, five timed runs (median reported)
-.venv/bin/python -I bench/compare.py --dataset trades --threads 1 --cpus 4 --json results.json
-# the same with three threads on three cores
-.venv/bin/python -I bench/compare.py --dataset trades --threads 3 --cpus 4,5,6 --json results.json
-# Markdown tables of everything in results.json
-.venv/bin/python -I bench/compare.py --report results.json
-```
-
-Datasets: `trades`, `quotes`, `l2`, `power`. Files are written to `--work` (default
-`$AURA_BENCH_DATA/_work`, which should not be the RAM-backed `/tmp`) and deleted afterwards.
-
-### What compare.py measures
-
-| Format | How it is written | How it is read |
-| :--- | :--- | :--- |
-| Aura | `aura.write(path, table)`, no options; for `l2` also `aura.write_book(path, table)` | `aura.read(path, as_arrow=True)` |
-| Parquet zstd / snappy | `pyarrow.parquet.write_table`, row groups of 1,048,576 rows, default level and dictionary settings | `pyarrow.parquet.read_table` |
-| Arrow IPC lz4 / zstd | Arrow IPC file (Feather V2), record batches of 65,536 rows | `pyarrow.ipc.open_file(...).read_all()`, no memory map |
-| DBN, DBN zstd | `TradeMsg` / `Mbp1Msg` records (see `dbn.py`); zstd level 3, one frame | records as a NumPy structured array, converted to the table's columns |
-| CSV gzip | `pyarrow.csv.write_csv`, gzip level 6 | `pyarrow.csv.read_csv` with the table's column types |
-
-- **Bytes**: file size. Each file is read back once before timing; "Exact" says whether the result equals
-  the source table (names, order, types, values, nulls). Parquet has no second-resolution timestamp, so it
-  returns `power.ts` as milliseconds; that is reported as a type change.
-- **Write ms**: from the in-memory Arrow table to a closed file on disk.
-- **Read ms**: the whole file into memory as Arrow (or, for DBN, NumPy) columns, warm page cache.
-- **Read one column**: the column named in the table header (`price`, `best_bid_price`, `price`,
-  `Voltage`). DBN and CSV have to read every record for it.
-- Times are the median of `--runs` runs (default 5). The formats are timed round robin within each run
-  and one untimed run comes first, so slow drift of the machine hits every format alike.
-- `--threads N` sets pyarrow's CPU and I/O pools, Aura's decoder threads and zstd's workers to `N`;
-  `--cpus` pins the process (Aura's encoder starts one worker per online CPU, so pinning is what limits
-  it). `1 thread` rows are single-threaded; `3 threads` rows use three threads on three cores, because
-  the shared benchmark machine allows no more (the libraries' defaults would use every core).
-
-The DBN rows hold the columns DBN can represent. For `trades` that is fewer columns than the table, so
-Aura and Parquet are also written with exactly those columns, labelled "(DBN fields)".
+  the threads up. Both keep the other clock in their JSON. `ab.py` reports wall time.
+- **Allocator.** `read_speed.py` sets glibc's malloc to keep freed memory, so no reader pays for faulting
+  in fresh pages on every run.
 
 ## read_speed.py: the read path in depth
 

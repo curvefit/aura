@@ -22,10 +22,16 @@ sys.path.insert(0, str(ROOT / "python" / "tests"))
 
 import aura  # noqa: E402
 import book_gen  # noqa: E402
+import book_values  # noqa: E402
 import isa_cases as K  # noqa: E402
 from test_typed import relations_table  # noqa: E402
 
 MAX_BYTES = 200_000
+
+# book_values.make_case seeds: books with several values per level (2, 3 with 64-bit ones, 5 and 8 values, one
+# with a level column the arrays cannot carry; snapshot clears; blocks of 16 rows up), every value column stored
+# per level so the replay arrays carry all of them
+VALUE_SEEDS = (9, 15, 22, 28, 43, 44)
 
 # book_gen.make_case seeds, chosen for what they are (the script prints it): update feeds with few and with many
 # snapshot messages, with message columns, 64-bit sizes, tiny blocks, and top-N snapshot tables
@@ -179,6 +185,11 @@ def seeds() -> dict[str, tuple[bytes, str]]:
     for s in BOOK_SEEDS:
         data, what = _book_case(s)
         add(f"book_gen_{s:02d}", data, f"book_gen.make_case({s}): {what}")
+    for s in VALUE_SEEDS:
+        case = book_values.make_case(s)
+        data, names = book_values.case_bytes(case)
+        add(f"book_values_{s:02d}", data, f"book_values.make_case({s}): {len(names)} values per level "
+            f"({', '.join(case['kinds'])}), block={case['block']}")
     return out
 
 

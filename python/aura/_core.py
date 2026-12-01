@@ -32,6 +32,7 @@ AURA_TS_AUTO = -1
 AURA_TS_NONE = -2
 AURA_MAX_GROUPS = 8
 AURA_REPLAY_GROUP_COLUMNS = 0x1  # aura_file_read_replay: decode the message columns too
+AURA_REPLAY_FIRST_VALUE = 0xFE00  # ... and only the first value per level (the quantity)
 AURA_MAX_NAME = 64
 AURA_DEFAULT_BLOCK = 65536
 
@@ -223,7 +224,9 @@ class AuraReplayBlockC(Structure):
     _fields_ = [("row0", c_int64), ("rows", c_int64), ("group0", c_int64), ("groups", c_int64),
                 ("index_width", c_int32), ("size_width", c_int32), ("bid_levels", c_int64), ("levels", c_int64),
                 ("index", c_void_p), ("size", c_void_p), ("price", c_void_p), ("start", c_void_p),
-                ("clears", c_int64), ("clear_group", c_void_p), ("clear_index", c_void_p)]
+                ("clears", c_int64), ("clear_group", c_void_p), ("clear_index", c_void_p),
+                ("values", c_int32), ("value_width", c_int32 * 8), ("value", c_void_p * 8),
+                ("value_start", c_void_p * 8)]
 
 
 
@@ -425,6 +428,12 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_replay_group_column.restype = c_void_p
     lib.aura_replay_free.argtypes = [c_void_p]
     lib.aura_replay_free.restype = None
+    lib.aura_replay_values.argtypes = [c_void_p]
+    lib.aura_replay_values.restype = c_int32
+    lib.aura_replay_value_column.argtypes = [c_void_p, c_int32]
+    lib.aura_replay_value_column.restype = c_int32
+    lib.aura_replay_column_state.argtypes = [c_void_p, c_uint32]
+    lib.aura_replay_column_state.restype = c_int
 
 
 

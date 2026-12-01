@@ -235,6 +235,11 @@ jobs:
           AURA_ISA: ${{ matrix.isa }}
           AURA_BOOK_SWEEP: ${{ github.event.inputs.seeds || '3000' }}
         run: PYTHONPATH=python python -m pytest -q -s python/tests/test_book_reference.py -k sweep
+      - name: Sweep, several values per level
+        env:
+          AURA_ISA: ${{ matrix.isa }}
+          AURA_BOOK_SWEEP: ${{ github.event.inputs.seeds || '3000' }}
+        run: PYTHONPATH=python python -m pytest -q -s python/tests/test_book_values.py -k sweep
 
   # Smoke run of the benchmark driver on one small public file: it checks that the driver still works and that
   # the file reads back exactly; its times are not results and are not used for any claim
@@ -247,7 +252,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install numpy pyarrow pytest zstandard tparquet databento-dbn
+      - run: pip install pytest -r bench/requirements.txt
       - name: Download the public trades file (bench/datasets.md) and check its SHA-256
         run: |
           D=./data/binance-spot-trades-btcusdt-2024-03-01

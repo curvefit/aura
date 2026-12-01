@@ -283,10 +283,17 @@ static void scan_all(const AuraFile *f, const AuraReadOptions *opt) {
 }
 
 /* The replay arrays: every array as long as its block says, then the core's batched apply and the inline step on
-   them. The inline step does no checks by contract (aura.h), so the arrays themselves must be safe. */
+   them. The inline step does no checks by contract (aura.h), so the arrays themselves must be safe. A book with
+   several values per level: read with all of them, with the first alone or with a random choice; every value's
+   rows and the starting book in front of them, the step over the book of sources and the batched call with
+   sources, each value read at the sources they give. */
+static volatile uint64_t value_sink; /* the values read at the sources are used */
 static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) {
     AuraReplay *rp = NULL;
-    const uint32_t flags = orn(2) ? AURA_REPLAY_GROUP_COLUMNS : 0;
+    uint32_t flags = orn(2) ? AURA_REPLAY_GROUP_COLUMNS : 0;
+    const uint64_t pick = orn(4); /* all values, all, the first alone, a random choice */
+    if (pick == 2) flags |= AURA_REPLAY_FIRST_VALUE;
+    else if (pick == 3) flags |= (uint32_t)orn(128) << 9;
     int64_t b0 = 0, b1 = nb;
     if (nb > 1 && orn(4) == 0) { b0 = (int64_t)orn((uint64_t)nb); b1 = b0 + 1 + (int64_t)orn((uint64_t)(nb - b0)); }
     if (aura_file_read_replay(f, b0, b1, nthreads, verify, flags, &rp) != 0) {
@@ -305,6 +312,18 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
         if (col && s->columns[c].phys_kind == AURA_KIND_INT64) touch(col, ngroups * 8, "replay group column");
         if (nulls) touch(nulls, ngroups, "replay group column nulls");
     }
+    const int32_t nv = aura_replay_values(rp);
+    if (nv < 1 || nv > 8 || (pick == 2 && nv != 1)) fail("replay value count");
+    for (int32_t j = 0; j <= nv; j++) {
+        const int32_t c = aura_replay_value_column(rp, j);
+        if (j < nv ? (c < 0 || (uint32_t)c >= s->num_columns || aura_replay_column_state(rp, (uint32_t)c) != AURA_REPLAY_COL_VALUE)
+                   : c != -1)
+            fail("replay value column");
+    }
+    for (uint32_t c = 0; c <= s->num_columns; c++) {
+        const int st = aura_replay_column_state(rp, c);
+        if (st < AURA_REPLAY_COL_OTHER || st > AURA_REPLAY_COL_PER_ROW) fail("replay column state");
+    }
     int64_t total_rows = 0;
     for (int64_t i = 0; i < nblk; i++) {
         const AuraReplayBlock *o = aura_replay_block(rp, i);
@@ -321,6 +340,19 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
         touch(o->start, o->levels * (o->size_width / 8), "replay start");
         touch(o->clear_group, o->clears * 4, "replay clear groups");
         touch(o->clear_index, o->clears * 4, "replay clear indexes");
+        if (o->values != nv || o->value[0] != o->size || o->value_start[0] != o->start || o->value_width[0] != o->size_width)
+            fail("replay values of a block");
+        for (int32_t j = 0; j < nv; j++) {
+            if (o->value_width[j] != 32 && o->value_width[j] != 64) fail("replay value width");
+            touch(o->value[j], o->rows * (o->value_width[j] / 8), "replay value rows");
+            touch(o->value_start[j], o->levels * (o->value_width[j] / 8), "replay value starting book");
+            if (nv > 1) { /* the starting book and a zero sit right in front of the rows */
+                const int64_t es = o->value_width[j] / 8;
+                if ((const uint8_t *)o->value_start[j] + (o->levels + 1) * es != (const uint8_t *)o->value[j])
+                    fail("replay value starting book is not in front of its rows");
+                if (aura_value_at(o, j, -1) != 0) fail("replay value at source -1 is not 0");
+            }
+        }
         int64_t in_groups = 0;
         for (int64_t g = 0; g < o->groups; g++) {
             if (grows[o->group0 + g] < 0) fail("negative replay group rows");
@@ -331,6 +363,28 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
         const uint16_t *i16 = (const uint16_t *)o->index;
         const uint32_t *i32 = (const uint32_t *)o->index;
         int64_t row = 0, cl = 0;
+        if (nv > 1) { /* several values: the book of sources, every value read at both bests after every group */
+            int32_t *src = (int32_t *)malloc((size_t)(o->levels + 1) * sizeof *src);
+            if (src) {
+                AuraStepV st = aura_stepv_start(o, src);
+                uint64_t sum = 0;
+                for (int64_t g = 0; g < o->groups; g++) {
+                    for (int64_t e = row + grows[o->group0 + g]; row < e; row++)
+                        aura_stepv(&st, o->index_width == 16 ? i16[row] : i32[row], aura_value_at(o, 0, row) > 0, row);
+                    const int64_t c0 = cl;
+                    while (cl < o->clears && o->clear_group[cl] == (uint32_t)g) cl++;
+                    if (cl > c0) st = aura_stepv_clear(st, o->clear_index + c0, cl - c0);
+                    if (st.bid > st.levels || st.ask > st.levels || st.bid_src < -o->levels - 1 || st.bid_src >= o->rows ||
+                        st.ask_src < -o->levels - 1 || st.ask_src >= o->rows)
+                        fail("inline step with values: best or source outside the block");
+                    for (int32_t j = 0; j < nv; j++) sum += (uint64_t)(aura_value_at(o, j, st.bid_src) ^ aura_value_at(o, j, st.ask_src));
+                }
+                value_sink += sum;
+                free(src);
+            }
+            row = 0;
+            cl = 0;
+        }
         if (o->size_width == 32) {
             uint32_t *book = (uint32_t *)malloc((size_t)(o->levels + 1) * sizeof *book);
             if (!book) continue;
@@ -372,16 +426,44 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
     if (aura_replay_book_open(rp, &bk) == 0 && bk) {
         enum { BATCH = 512 };
         uint32_t bi[BATCH], ai[BATCH];
-        int64_t bs[BATCH], as[BATCH], px[4][8];
+        int32_t s0[BATCH], s1[BATCH];
+        int64_t bs[BATCH], as[BATCH], px[4][8], vals[BATCH], bv[8], av[8];
+        static int64_t xb[8][BATCH], xa[8][BATCH];
         AuraBest best;
         const int with_best = (int)orn(2);
         for (int64_t guard = 0; guard < 4 * MAX_ROWS; guard++) {
             int64_t did;
-            if (orn(4) == 0) did = aura_replay_book_groups(bk, 1 + (int64_t)orn(40));
-            else did = aura_replay_book_rows(bk, 1 + (int64_t)orn(BATCH), with_best ? bi : NULL, with_best ? ai : NULL,
-                                             with_best ? (void *)bs : NULL, with_best ? (void *)as : NULL);
+            const uint64_t how = orn(4);
+            if (how == 0) did = aura_replay_book_groups(bk, 1 + (int64_t)orn(40));
+            else if (how == 1 && nv > 1) {
+                did = aura_replay_book_rows_src(bk, 1 + (int64_t)orn(BATCH), bi, ai, bs, as, s0, s1);
+                if (did > 0) { /* the rows are of the block the position is in: its values at the sources */
+                    if (aura_replay_book_best(bk, &best) != 0 || best.block < 0 || best.block >= nblk) fail("replay position after rows");
+                    const AuraReplayBlock *o = aura_replay_block(rp, best.block);
+                    for (int64_t k = 0; k < did; k++)
+                        if (s0[k] < -o->levels - 1 || s0[k] >= o->rows || s1[k] < -o->levels - 1 || s1[k] >= o->rows)
+                            fail("batched apply: source outside the block");
+                    const int32_t j = (int32_t)orn((uint64_t)nv);
+                    aura_replay_values_at(o, j, orn(2) ? s0 : s1, did, vals);
+                    value_sink += (uint64_t)vals[0];
+                }
+            } else if (how == 2 && nv > 1) { /* the values themselves, some left out */
+                void *ob[8], *oa[8];
+                const uint64_t leave = orn(256) & ~1ull;
+                for (int32_t j = 0; j < 8; j++) {
+                    ob[j] = j < nv && !((leave >> j) & 1) ? (void *)xb[j] : NULL;
+                    oa[j] = ob[j] ? (void *)xa[j] : NULL;
+                }
+                did = aura_replay_book_rows_values(bk, 1 + (int64_t)orn(BATCH), bi, ai, s0, s1, ob, oa);
+            } else {
+                if (how == 1 && aura_replay_book_rows_src(bk, 1, bi, ai, bs, as, s0, s1) != AURA_ERR_ARGS)
+                    fail("sources asked of a read with one value");
+                did = aura_replay_book_rows(bk, 1 + (int64_t)orn(BATCH), with_best ? bi : NULL, with_best ? ai : NULL,
+                                            with_best ? (void *)bs : NULL, with_best ? (void *)as : NULL);
+            }
             if (did < 0) break;
             if (aura_replay_book_best(bk, &best) != 0) break;
+            if (orn(8) == 0 && aura_replay_book_best_values(bk, bv, av) != 0) fail("best values");
             if (did == 0 && best.block >= nblk) break; /* the end of the read */
             if (orn(16) == 0) aura_replay_book_top(bk, 8, px[0], px[1], px[2], px[3]);
             if (did == 0 && orn(8) == 0) break; /* empty groups and block ends give 0 too: do not spin on them */

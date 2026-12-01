@@ -414,13 +414,19 @@ def mbo_replay(lib, rec: np.ndarray, g: dict, K: int, chunk: int, limit: int, fa
     return {"replay_s": time.perf_counter() - t2, "messages": stats[0], "updates": stats[1]}, outs
 
 
+def aura_book_file(files: dict, spec: dict) -> str:
+    """The Aura file that has the depth and replay views: the file itself for an update book, the opt-in book form (`aura_fold`)
+    of a snapshot table (a plain snapshot table has no depth view: its top of book is its level columns)."""
+    return files["aura_fold"] if spec["kind"] == "wide" else files["aura"]
+
+
 def replay_pipeline(lib, fmt: str, files: dict, spec: dict, g: dict, K: int, chunk: int, limit: int, threads: int):
     """File to book state for one format. Returns (stage dict, output arrays or None)."""
     import tparquet
     kind = spec["kind"]
     if fmt == "aura":
         t0 = time.perf_counter()
-        d = aura_book(files["aura"], K, 0 if threads > 1 else 1)
+        d = aura_book(aura_book_file(files, spec), K, 0 if threads > 1 else 1)
         return {"decode_s": time.perf_counter() - t0}, d
     if fmt.startswith("dbn"):
         base = fmt.replace("_fast", "")
@@ -558,12 +564,12 @@ def phase_verify(a) -> None:
         out: dict = {"messages_checked": n, "top_k": K}
         fast_ok = spec["kind"] == "flat"  # the optimised loop is run on the update books
         for fmt in ("aura", "parquet_default", "parquet_tuned", "tparquet", "dbn", "dbn_zst") + (("dbn_fast", "dbn_zst_fast") if fast_ok else ()):
-            if fmt.replace("_fast", "") not in files:
+            if fmt.replace("_fast", "") not in files or (fmt == "aura" and spec["kind"] == "wide" and "aura_fold" not in files):
                 continue
             try:
                 ok = True
                 if fmt == "aura":
-                    d = aura_book(files[fmt], K, 1)
+                    d = aura_book(aura_book_file(files, spec), K, 1)
                     got = aura_outputs_to_numbers(d, g, n)
                     got = [x.reshape(n, K) for x in got]
                     ok = all(np.array_equal(x, y) for x, y in zip(got, want))

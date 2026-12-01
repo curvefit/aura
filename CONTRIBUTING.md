@@ -24,7 +24,7 @@ file, is always a bug.
 | `python/tests/` | Python tests. `capi.py` and `test_core.py` drive the C API directly. |
 | `src/`, `examples/`, `tests/` | Rust binding, command-line tool, examples and tests. |
 | `docs/SPEC.md` | The file format. |
-| `bench/` | Benchmarks against Parquet, Arrow IPC, CSV.gz and DBN on public data; `formats.py` regenerates the README's tables and chart. See [bench/README.md](bench/README.md). |
+| `bench/` | Benchmarks against Parquet, Arrow IPC, CSV.gz and DBN on public data; `run.py` measures and `report.py` writes the tables and the chart. See [bench/README.md](bench/README.md). |
 
 ### The C core
 
@@ -105,7 +105,8 @@ kernels' 64-byte stack columns.
 (flips, boundary values, cuts, inserts, bytes of another file, with extra weight on the header and the trailer)
 and reads every result through the whole read surface of a core built with ASan + UBSan: open with and without
 CRC verification, the file facts, `aura_read` in the table, levels and depth views with time windows and row
-filters, `aura_scan_*`, the replay arrays with the batched apply and the inline step, and the stored-form block
+filters, `aura_scan_*`, the replay arrays with one and with several values per level, the batched applies and the
+inline steps on them, and the stored-form block
 and depth reads. On every file that opens it reads the notes area and the plan (`aura_file_notes`,
 `aura_file_plan`, the plan's text parsed back to the same plan), gives the plan text parser text nobody vouches
 for (the file's plan text with bytes and words changed, and the plan text stored in the file), and writes its
@@ -120,7 +121,7 @@ tests/fuzz/run.sh 600 avx2 4     # seconds, AURA_ISA, worker processes; exit sta
 tests/fuzz/run.sh 600 scalar 4
 ```
 
-The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (58 files, 1.4 MB) from the test
+The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (64 files, 1.5 MB) from the test
 suite's generators, so they change with the format. A run is repeatable: worker `w` uses seed number
 `AURA_FUZZ_SEED + w` (default 1), and the same number gives the same inputs and read options in the same order.
 A saved input is named `<why>-s<seed number>-e<execution>`; `fuzz_hostile --file <seed number> <input>` reads it

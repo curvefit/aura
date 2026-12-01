@@ -18,6 +18,7 @@ Per file, in this order (each stage can be left out with --stages):
     records   record iteration: decode plus a pass over two fields, millions of records per second and cycles
               per record, and for DBN also the Rust `dbn` crate (decoder and raw walk) when it can be built
     replay    order books end to end, file to best bid and ask (and top 25) after every message, 1 and 4 cores
+    access    random access (1,000 random rows) and one equality filter: Parquet, Vortex, Lance, Aura (bench/access.py)
     scenarios update books: realistic replay (bench/scenarios.py): full output, a strategy between updates, one pass from
               the file, decode once and replay 10 times, many books at once; Aura, DBN, and the Arrow arrays
     book      order books: the four separate columns (bench/bookcols.py): compressed size, decode cycles,
@@ -59,10 +60,11 @@ import bookfeed  # noqa: E402
 import competitors as comp  # noqa: E402
 import machine  # noqa: E402
 import perf  # noqa: E402
+import access as access_mod  # noqa: E402
 import scenarios as scenarios_mod  # noqa: E402
 
 POOL: list[int] = []
-STAGES = ["prepare", "verify", "read", "records", "replay", "book", "scenarios", "floors"]
+STAGES = ["prepare", "verify", "read", "records", "replay", "book", "access", "scenarios", "floors"]
 
 
 def sh(cmd: list[str], cwd=None) -> str:
@@ -149,17 +151,21 @@ def scrub(path: pathlib.Path, pairs: list[tuple[str, str]]) -> None:
     path.write_text(text)
 
 
-def restrict_cores(n: int) -> list[int]:
+def restrict_cores(n: int, first: int | None = None, avoid: tuple[int, ...] = ()) -> list[int]:
     """Keep the whole run on `n` physical cores (the quietest at the start; the first logical CPU of each pair,
     so a sibling thread never shares them): the process is pinned to them, and every later pick of a quiet core
     by the other modules (machine.pick_cores) chooses within them. One thread rows use one of them, the
     multi-thread rows all of them, Aura's writer and reader start no more workers than there are CPUs."""
-    pool, _ = machine.pick_cores(n)
+    pool, _ = machine.pick_cores(n, exclude=tuple(avoid) + (() if first is None else (first,)))
+    if first is not None:  # the one-thread rows run on `first`, the multi-thread rows on it and the other quiet cores
+        pool = [first] + [c for c in pool if c != first][: n - 1]
     pairs = {c: machine.siblings(c) for c in range(os.cpu_count())}
     outside = tuple(c for c in pairs if not (set(pairs[c]) & set(pool)))
     orig = machine.pick_cores
 
     def pick(k: int = 1, seconds: float = 2.0, exclude: tuple[int, ...] = ()):
+        if first is not None and k == 1:
+            return [first], {}
         return orig(k, seconds, tuple(exclude) + outside)
     machine.pick_cores = pick
     machine.HOME.update(pool)
@@ -177,11 +183,14 @@ def main() -> None:
     ap.add_argument("--plugin", help="Python file with LOADERS = {name: fn(entry, root) -> pyarrow Table}")
     ap.add_argument("--reps", type=int, default=5, help="timed runs per read (median)")
     ap.add_argument("--rounds", type=int, default=7, help="timed rounds of the cycle-counted loops")
+    ap.add_argument("--first-core", type=int, help="the core of the one-thread rows (the others of the pool are the quietest)")
+    ap.add_argument("--avoid-cores", default="", help="cores another run of the same machine uses: never part of this run's pool")
+    ap.add_argument("--write-cores", default="", help="comma list of cores the prepare stage (the writers, level 19 is slow) may use")
     ap.add_argument("--threads", type=int, default=4, help="threads of the multi-thread rows (4 at most here)")
     ap.add_argument("--archive", help="move each finished file's folder here with mv (never deleted)")
     ap.add_argument("--redo", action="store_true", help="prepare again files that are in the JSON already")
     a = ap.parse_args()
-    pool = restrict_cores(a.threads)
+    pool = restrict_cores(a.threads, a.first_core, tuple(int(c) for c in a.avoid_cores.split(',') if c))
     POOL[:] = pool
     print(f"cores of this run: {pool}", flush=True)
     stages = a.stages.split(",")
@@ -199,7 +208,7 @@ def main() -> None:
     st["environment"] = run
     st["set_file"] = a.set
     run["cores"] = pool
-    note = build_dbn_iter(ram)
+    note = build_dbn_iter(ram) if "records" in stages else ""
     if note:
         st.setdefault("not_measured", []).append(note)
     comp.save_state(argparse.Namespace(out=str(out)), st)
@@ -213,7 +222,14 @@ def main() -> None:
         n = ns(a, out, [fid], scratch, big)
         log: list = []
         if "prepare" in stages:
-            stage(None, "prepare", lambda: comp.phase_prepare(n), log)
+            def prep() -> None:
+                if a.write_cores:  # level 19 writes are slow: they may use more cores than the timed reads
+                    os.sched_setaffinity(0, {int(c) for c in a.write_cores.split(",")})
+                try:
+                    comp.phase_prepare(n)
+                finally:
+                    os.sched_setaffinity(0, machine.home_cores())
+            stage(None, "prepare", prep, log)
         if "verify" in stages and bookfeed.spec_for(e):
             stage(None, "verify", lambda: comp.phase_verify(n), log)
         if "read" in stages:
@@ -230,6 +246,12 @@ def main() -> None:
                 res["book_columns"] = bookcols.columns_for(res, e, comp.file_paths(res), lib, exe, a.rounds)
                 comp.save_state(argparse.Namespace(out=str(out)), s2)
             stage(None, "book", book, log)
+        if "access" in stages:
+            def acc() -> None:
+                s3 = comp.load_state(argparse.Namespace(out=str(out)))
+                s3["files"][fid]["access"] = access_mod.measure(s3["files"][fid], a.reps)
+                comp.save_state(argparse.Namespace(out=str(out)), s3)
+            stage(None, "access", acc, log)
         if "scenarios" in stages and bookfeed.spec_for(e) and bookfeed.spec_for(e)["kind"] == "flat":
             def scen() -> None:
                 s3 = comp.load_state(argparse.Namespace(out=str(out)))

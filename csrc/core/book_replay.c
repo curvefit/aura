@@ -180,6 +180,7 @@ typedef struct {
     int64_t           *bk;      /* the view's book (T + 10 sizes of column 0, index T a spare nothing reads) */
     void              *sz32;    /* the depth-1 view: room for the rows' sizes narrowed to 32 bits */
     ReplayOutT        *rep;     /* aura_file_read_replay: where the block's arrays go (block blk), else NULL */
+    int64_t           *vstart;  /* with rep and several values: the starting book of value j at vstart + j * T */
     int64_t            blk, c_row0;
     const DepthSink   *view;    /* the depth view, or NULL */
     int64_t            p_row0;
@@ -721,6 +722,294 @@ static void rarr_clear(RArr *A, const uint32_t *lv, int64_t n) {
 }
 #endif
 
+/* ---- Replay arrays with several values per level: the apply on a book of sources ------------------------------
+   A block with values >= 2 (aura.h, AuraReplayBlock): every value array has the starting book in front of its
+   rows, and the book is one source per index: the entry of the value arrays that holds the level's values (a row
+   number, k - nt - 1 for the starting value of index k, -1 for nothing). A row is one store whatever the number of
+   values. A level rests while value 0 at its source is above 0. src has nt + 9 entries: index nt is the spare
+   level (-1 between steps), 8 readable entries follow it. */
+#ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
+typedef struct {
+    const void *idx, *v0;  /* the rows' indexes; value 0 (v0[source]) */
+    int         iw, vw;    /* 16 or 32; 32 or 64 */
+    int64_t     nb, nt;
+    int32_t    *src;
+    int64_t     b0, b1;    /* best levels (nb: no bid, nt: no ask) */
+    int64_t     s0, s1;    /* their sources (-1 on an empty side) */
+} RSrc;
+/* Further values wanted as arrays at both bests after every row of a call (32-bit values): value j's rows v[j]
+   (v[j][source]), and where its values at the best bid (o0) and ask (o1) go, row for row with the call's outputs */
+typedef struct {
+    int             n;
+    const uint32_t *v[MAX_STATE_COLS];
+    uint32_t       *o0[MAX_STATE_COLS], *o1[MAX_STATE_COLS];
+} RSrcX;
+#endif
+
+#define RS_V0(A, vw, s) ((vw) == 32 ? (int64_t)((const uint32_t *)(A)->v0)[s] : ((const int64_t *)(A)->v0)[s])
+
+/* the next resting level above k and below end (end if none) */
+static inline __attribute__((always_inline)) int64_t rsrc_above(const RSrc *A, const int vw, int64_t k, int64_t end) {
+    do k++; while (k < end && RS_V0(A, vw, A->src[k]) <= 0);
+    return k < end ? k : end;
+}
+
+/* One row at a time: the public inline step of aura.h (aura_stepv). out: 0 nothing, 1 the bests and their sizes,
+   2 their sources too. */
+static inline __attribute__((always_inline)) void rsrc_rows_scalar(RSrc *A, const int iw, const int vw, int64_t i0,
+                                                                    int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
+                                                                    void *oq1, int32_t *os0, int32_t *os1, const int out) {
+    const int64_t nb = A->nb, nt = A->nt;
+    const uint16_t *ix16 = (const uint16_t *)A->idx;
+    const uint32_t *ix32 = (const uint32_t *)A->idx;
+    const uint32_t *z32 = (const uint32_t *)A->v0;
+    const int64_t *z64 = (const int64_t *)A->v0;
+    AuraStepV s = {A->src, A->v0, A->b0 < nb ? A->b0 : nt, A->b1, A->s0, A->s1, nb, nt, vw == 64};
+    for (int64_t i = i0; i < i1; i++) {
+        aura_stepv(&s, iw == 16 ? (uint32_t)ix16[i] : ix32[i], vw == 32 ? z32[i] != 0 : z64[i] > 0, i);
+        if (out) {
+            const int64_t k = i - i0;
+            ob[k] = (uint32_t)(s.bid < nb ? s.bid : nb);
+            oa[k] = (uint32_t)s.ask;
+            if (vw == 32) { ((uint32_t *)oq0)[k] = z32[s.bid_src]; ((uint32_t *)oq1)[k] = z32[s.ask_src]; }
+            else { ((int64_t *)oq0)[k] = z64[s.bid_src]; ((int64_t *)oq1)[k] = z64[s.ask_src]; }
+            if (out == 2) { os0[k] = (int32_t)s.bid_src; os1[k] = (int32_t)s.ask_src; }
+        }
+    }
+    A->b0 = s.bid < nb ? s.bid : nb; A->b1 = s.ask; A->s0 = s.bid_src; A->s1 = s.ask_src;
+}
+
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+/* The 8-row step of rarr_rows_avx2 (16-bit indexes, 32-bit value 0, fewer than 65,536 levels) on the book of
+   sources: the levels, the emptying test and the sizes at the bests exactly as there; the source at each best after
+   every row comes from the same position vector (the step's first row number plus the position: an add and a
+   blend per side), and the 8 stores write row numbers. The rare step (rsrc_rare_avx2) is rarr_rare_avx2 with the
+   walk on value 0 at each level's source. */
+__attribute__((noinline, cold)) static int64_t rsrc_rare_avx2(RSrc *A, int64_t i, unsigned em, __m256i bv, uint32_t *ob,
+                                                             uint32_t *oa, uint32_t *oq0, uint32_t *oq1, int32_t *os0,
+                                                             int32_t *os1) {
+    const uint16_t *ix = (const uint16_t *)A->idx + i;
+    const uint32_t *v0 = (const uint32_t *)A->v0;
+    int32_t *src = A->src;
+    const int64_t nb = A->nb, nt = A->nt;
+    const int f = __builtin_ctz((em | (em >> 16)) & 0xFFFFu) >> 1;
+    for (int j = 0; j < 8; j++) src[j <= f ? ix[j] : nt] = (int32_t)(i + j);
+    src[nt] = -1;
+    _Alignas(32) uint16_t tb[16];
+    _mm256_store_si256((__m256i *)tb, bv);
+    int64_t n0 = tb[f] == 0xFFFF ? nb : tb[f], n1 = tb[8 + f];
+    if ((em >> 16 >> (2 * f)) & 1) n1 = rsrc_above(A, 32, n1, nt);
+    else n0 = rsrc_above(A, 32, n0, nb);
+    int32_t m0 = src[n0 < nb ? n0 : nt], m1 = src[n1];
+    int k = f;
+    for (;;) {
+        if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; oq0[k] = v0[m0]; oq1[k] = v0[m1]; }
+        if (os0) { os0[k] = m0; os1[k] = m1; }
+        if (++k == 8) break;
+        const int64_t x = ix[k];
+        if (v0[i + k] != 0 || (x != n0 && x != n1)) break;
+        src[x] = (int32_t)(i + k);
+        if (x == n1) { n1 = rsrc_above(A, 32, x, nt); m1 = src[n1]; }
+        else { n0 = rsrc_above(A, 32, x, nb); m0 = src[n0 < nb ? n0 : nt]; }
+    }
+    A->b0 = n0; A->b1 = n1; A->s0 = m0; A->s1 = m1;
+    return k;
+}
+
+static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob,
+                                                                  uint32_t *oa, uint32_t *oq0, uint32_t *oq1,
+                                                                  int32_t *os0, int32_t *os1, const RSrcX *X,
+                                                                  const int nx, const int out) {
+    /* out: 0 nothing, 1 levels and sizes, 2 and sources, 3 and nx further values (X) at both bests. A further
+       value costs no state: after a row its value at a best is the row's own (the best was set in this step: the
+       step's 8 values permuted by position) or the one at the source the step started with (one load). */
+    const uint32_t *xv[MAX_STATE_COLS];
+    uint32_t *x0[MAX_STATE_COLS], *x1[MAX_STATE_COLS];
+    for (int j = 0; j < nx; j++) { xv[j] = X->v[j]; x0[j] = X->o0[j]; x1[j] = X->o1[j]; }
+    int64_t c0 = A->s0, c1 = A->s1; /* the sources at the step's start */
+    const uint16_t *ix = (const uint16_t *)A->idx + i0; /* row i0 + o at offset o, as the outputs */
+    const uint32_t *v0 = (const uint32_t *)A->v0, *sz = v0 + i0;
+    int32_t *src = A->src;
+    const int64_t nb = A->nb, n = i1 - i0;
+    const __m256i ones = _mm256_set1_epi16(-1), zero = _mm256_setzero_si256();
+    const __m256i lo_ones = _mm256_setr_epi64x(-1, -1, 0, 0); /* the bid half */
+    const __m256i vnb16 = _mm256_set1_epi16((short)nb);
+    const __m256i posm = _mm256_setr_epi16(-32768, -32767, -32766, -32765, -32764, -32763, -32762, -32761, -32768,
+                                           -32767, -32766, -32765, -32764, -32763, -32762, -32761);
+    const __m256i last16 = _mm256_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+                                            14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
+    const __m256i seven = _mm256_set1_epi32(7), eight = _mm256_set1_epi32(8);
+    const __m256i vnb32 = _mm256_set1_epi32((int)nb);
+#define RS_VBEST() _mm256_blend_epi32(_mm256_set1_epi16((short)A->b1), _mm256_set1_epi16((short)(A->b0 < nb ? A->b0 : 0xFFFF)), 0x0F)
+    __m256i vb = RS_VBEST();
+    __m256i vq0 = _mm256_set1_epi32((int)v0[A->s0]), vq1 = _mm256_set1_epi32((int)v0[A->s1]);
+    __m256i vs0 = _mm256_set1_epi32((int)A->s0), vs1 = _mm256_set1_epi32((int)A->s1);
+    __m256i vrow = _mm256_set1_epi32((int)i0); /* the row number of the step's first row */
+    int64_t o = 0;
+    while (o + 8 <= n) {
+        const __m256i xi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(ix + o)));
+        const __m256i sv = _mm256_loadu_si256((const __m256i *)(sz + o));
+        const __m256i z32 = _mm256_cmpeq_epi32(sv, zero);
+        const __m256i z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z32, z32), 0x88);
+        const __m256i isask = _mm256_cmpeq_epi16(_mm256_subs_epu16(vnb16, xi), zero);
+        const __m256i side = _mm256_xor_si256(isask, lo_ones);
+        __m256i y = _mm256_andnot_si256(_mm256_or_si256(xi, z16), side);
+        y = _mm256_max_epu16(y, _mm256_slli_si256(y, 2));
+        y = _mm256_max_epu16(y, _mm256_slli_si256(y, 4));
+        y = _mm256_max_epu16(y, _mm256_slli_si256(y, 8));
+        const __m256i bv = _mm256_min_epu16(_mm256_xor_si256(y, ones), vb);
+        const __m256i eqv = _mm256_cmpeq_epi16(xi, bv);
+        const unsigned em = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(z16, eqv));
+        __m256i pos = _mm256_and_si256(eqv, posm);
+        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 2));
+        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 4));
+        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 8));
+        const __m256i p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(pos)); /* 0xFFFF8000 | k, or 0: none */
+        const __m256i p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(pos, 1));
+        vs0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vs0),
+                                                   _mm256_castsi256_ps(_mm256_add_epi32(vrow, _mm256_and_si256(p0, seven))),
+                                                   _mm256_castsi256_ps(p0)));
+        vs1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vs1),
+                                                   _mm256_castsi256_ps(_mm256_add_epi32(vrow, _mm256_and_si256(p1, seven))),
+                                                   _mm256_castsi256_ps(p1)));
+        if (out) {
+            vq0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0),
+                                                       _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p0)),
+                                                       _mm256_castsi256_ps(p0)));
+            vq1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1),
+                                                       _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p1)),
+                                                       _mm256_castsi256_ps(p1)));
+            _mm256_storeu_si256((__m256i *)(oq0 + o), vq0);
+            _mm256_storeu_si256((__m256i *)(oq1 + o), vq1);
+            _mm256_storeu_si256((__m256i *)(ob + o), _mm256_min_epu32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)), vnb32));
+            _mm256_storeu_si256((__m256i *)(oa + o), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(bv, 1)));
+        }
+        if (out >= 2) {
+            _mm256_storeu_si256((__m256i *)(os0 + o), vs0);
+            _mm256_storeu_si256((__m256i *)(os1 + o), vs1);
+        }
+        for (int j = 0; j < nx; j++) {
+            const __m256 xr = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(xv[j] + i0 + o)));
+            const __m256 q0 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c0])),
+                                               _mm256_permutevar8x32_ps(xr, p0), _mm256_castsi256_ps(p0));
+            const __m256 q1 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c1])),
+                                               _mm256_permutevar8x32_ps(xr, p1), _mm256_castsi256_ps(p1));
+            _mm256_storeu_ps((float *)(x0[j] + o), q0);
+            _mm256_storeu_ps((float *)(x1[j] + o), q1);
+        }
+        if (__builtin_expect(em == 0, 1)) {
+            const int32_t rs = (int32_t)(i0 + o);
+            for (int j = 0; j < 8; j++) src[ix[o + j]] = rs + j;
+            vb = _mm256_shuffle_epi8(bv, last16);
+            vs0 = _mm256_permutevar8x32_epi32(vs0, seven);
+            vs1 = _mm256_permutevar8x32_epi32(vs1, seven);
+            if (nx) {
+                c0 = _mm256_cvtsi256_si32(vs0);
+                c1 = _mm256_cvtsi256_si32(vs1);
+            }
+            if (out) {
+                vq0 = _mm256_permutevar8x32_epi32(vq0, seven);
+                vq1 = _mm256_permutevar8x32_epi32(vq1, seven);
+            }
+            vrow = _mm256_add_epi32(vrow, eight);
+            o += 8;
+        } else {
+            const int64_t k = rsrc_rare_avx2(A, i0 + o, em, bv, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
+                                             out ? oq1 + o : NULL, out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL);
+            for (int j = 0; j < nx; j++) /* the rows it applied: the values at their sources */
+                for (int64_t r = o; r < o + k; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
+            o += k;
+            c0 = A->s0;
+            c1 = A->s1;
+            vb = RS_VBEST();
+            vs0 = _mm256_set1_epi32((int)A->s0);
+            vs1 = _mm256_set1_epi32((int)A->s1);
+            vq0 = _mm256_set1_epi32((int)v0[A->s0]);
+            vq1 = _mm256_set1_epi32((int)v0[A->s1]);
+            vrow = _mm256_set1_epi32((int)(i0 + o));
+        }
+    }
+#undef RS_VBEST
+    const uint16_t l0 = (uint16_t)_mm256_extract_epi16(vb, 0), l1 = (uint16_t)_mm256_extract_epi16(vb, 8);
+    A->b0 = l0 == 0xFFFF ? nb : l0;
+    A->b1 = l1;
+    A->s0 = _mm256_cvtsi256_si32(vs0);
+    A->s1 = _mm256_cvtsi256_si32(vs1);
+    if (o < n) rsrc_rows_scalar(A, 16, 32, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
+                                out ? oq1 + o : NULL, out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL, out > 2 ? 2 : out);
+    for (int j = 0; j < nx; j++)
+        for (int64_t r = o; r < n; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
+}
+/* One function per output form, as rarr_rows_avx2_out / _noout */
+__attribute__((noinline)) static void rsrc_rows_avx2_src(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                          uint32_t *oq0, uint32_t *oq1, int32_t *os0, int32_t *os1) {
+    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 2);
+}
+/* ... and with further values: one and two of them as constants (the loops over them unroll), any number */
+__attribute__((noinline)) static void rsrc_rows_avx2_vals(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           uint32_t *oq0, uint32_t *oq1, int32_t *os0, int32_t *os1,
+                                                           const RSrcX *X) {
+    if (X->n == 1) rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 3);
+    else if (X->n == 2) rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 2, 3);
+    else rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 3);
+}
+__attribute__((noinline)) static void rsrc_rows_avx2_out(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                          uint32_t *oq0, uint32_t *oq1) {
+    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 1);
+}
+__attribute__((noinline)) static void rsrc_rows_avx2_noout(RSrc *A, int64_t i0, int64_t i1) {
+    rsrc_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0);
+}
+#endif
+
+/* Rows [i0, i1) applied to the book of sources; with ob (then oa, oq0, oq1) the best bid and ask level and their
+   sizes after every row, as rarr_rows gives them; with os0 (then os1, and the four before) their sources too; with
+   X (then all of these) further values at both bests. */
+static void rsrc_rows(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1, int32_t *os0,
+                      int32_t *os1, const RSrcX *X) {
+    const int out = os0 ? 2 : ob ? 1 : 0;
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+    if (A->iw == 16 && A->vw == 32 && A->nt < 65536 && i1 - i0 >= 8) {
+        if (out == 2 && X && X->n) rsrc_rows_avx2_vals(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1, X);
+        else if (out == 2) rsrc_rows_avx2_src(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1);
+        else if (out == 1) rsrc_rows_avx2_out(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1);
+        else rsrc_rows_avx2_noout(A, i0, i1);
+        return;
+    }
+#endif
+    const int w = (A->iw == 32) * 2 + (A->vw == 64);
+    if (w == 0) rsrc_rows_scalar(A, 16, 32, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
+    else if (w == 1) rsrc_rows_scalar(A, 16, 64, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
+    else if (w == 2) rsrc_rows_scalar(A, 32, 32, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
+    else rsrc_rows_scalar(A, 32, 64, i0, i1, ob, oa, oq0, oq1, os0, os1, out);
+    for (int j = 0; X && j < X->n; j++) /* the values at the rows' sources */
+        for (int64_t r = 0; r < i1 - i0; r++) { X->o0[j][r] = X->v[j][os0[r]]; X->o1[j][r] = X->v[j][os1[r]]; }
+}
+
+#ifndef AURA_VARIANT /* used by the stepping helper (reader.c) only: once, in the baseline pass */
+/* The best levels and their sources from the book as it stands */
+static void rsrc_rebest(RSrc *A, int from_best) {
+    const int64_t k0 = from_best ? A->b0 - 1 : -1, k1 = from_best ? A->b1 - 1 : A->nb - 1;
+    if (A->vw == 32) { A->b0 = rsrc_above(A, 32, k0, A->nb); A->b1 = rsrc_above(A, 32, k1, A->nt); }
+    else { A->b0 = rsrc_above(A, 64, k0, A->nb); A->b1 = rsrc_above(A, 64, k1, A->nt); }
+    A->s0 = A->b0 < A->nb ? A->src[A->b0] : -1;
+    A->s1 = A->src[A->b1];
+}
+
+/* The starting book: every index at its own starting value */
+static void rsrc_load(RSrc *A) {
+    for (int64_t k = 0; k < A->nt; k++) A->src[k] = (int32_t)(k - A->nt - 1);
+    for (int k = 0; k < 9; k++) A->src[A->nt + k] = -1;
+    rsrc_rebest(A, 0);
+}
+
+/* The levels a snapshot message cleared: nothing rests there (clears only empty levels: a best walks upward) */
+static void rsrc_clear(RSrc *A, const uint32_t *lv, int64_t n) {
+    for (int64_t k = 0; k < n; k++) A->src[lv[k]] = -1;
+    rsrc_rebest(A, 1);
+}
+#endif
+
 /* Narrow a block's sizes to 32 bits when every one fits: 1, else 0 (nothing written) */
 static int rarr_narrow(const int64_t *v, int64_t n, uint32_t *o) {
     uint64_t hi = 0;
@@ -833,6 +1122,94 @@ static int book_replay_out(BookJob *J) {
     o->clears = J->n_clr;
     o->clear_group = cg;
     o->clear_index = cx;
+    o->values = 1;
+    o->value_width[0] = vw;
+    o->value[0] = o->size;
+    o->value_start[0] = o->start;
+    for (int64_t m = 0; m < J->n_parent; m++) J->rep->group_rows[J->p_row0 + m] = J->mrows[m];
+    return 0;
+}
+
+/* A read with several values: the starting book of each value, before pass 1 moves the slots */
+__attribute__((noinline)) static void book_values_start(BookJob *J) {
+    const int64_t T = J->L->T;
+    for (int j = 0; j < J->rep->nv; j++) {
+        const int64_t *v = J->val + BOOK_SLOTS * (int64_t)J->rep->vsc[j] * T;
+        int64_t *st = J->vstart + (int64_t)j * T;
+        for (int64_t n = 0; n < T; n++) st[n] = v[BOOK_SLOTS * n];
+    }
+}
+
+/* The same for a read with several values (docs/replay.md): per value the starting book (J->vstart), a zero and the
+   rows in one piece, each in 32 bits when every one of its values fits; the rows of every value start 64-byte
+   aligned */
+__attribute__((noinline)) static int book_replay_values_out(BookJob *J) {
+    const LevelLayout *L = J->L;
+    const int64_t T = L->T, R = J->n_child, nb = L->cnt[0];
+    const int nv = J->rep->nv, iw = L->wide ? 32 : 16;
+    const int64_t *rows[MAX_STATE_COLS];
+    int vw[MAX_STATE_COLS];
+    size_t a_front[MAX_STATE_COLS], a_rows[MAX_STATE_COLS], total = 0;
+    for (int j = 0; j < nv; j++) {
+        const int sc = J->rep->vsc[j];
+        rows[j] = J->sout[sc] ? J->sout[sc] : J->sres[sc];
+        const int64_t *st = J->vstart + (int64_t)j * T;
+        uint64_t hi = 0;
+        for (int64_t k = 0; k < R; k++) hi |= (uint64_t)rows[j][k];
+        for (int64_t n = 0; n < T; n++) hi |= (uint64_t)st[n];
+        vw[j] = (hi >> 32) ? 64 : 32;
+        a_front[j] = ((size_t)(T + 1) * (size_t)(vw[j] / 8) + 63) & ~(size_t)63;
+        a_rows[j] = ((size_t)R * (size_t)(vw[j] / 8) + 63) & ~(size_t)63;
+        total += a_front[j] + a_rows[j];
+    }
+    const size_t a_idx = ((size_t)R * (size_t)(iw / 8) + 63) & ~(size_t)63;
+    const size_t a_px = ((size_t)T * 8 + 63) & ~(size_t)63;
+    const size_t a_cl = ((size_t)J->n_clr * 4 + 63) & ~(size_t)63;
+    uint8_t *mem = (uint8_t *)aligned_alloc(64, a_idx + total + a_px + 2 * a_cl + 64);
+    if (!mem) return -2;
+    J->rep->mem[J->blk] = mem;
+    AuraReplayBlock *o = &J->rep->blk[J->blk];
+    o->row0 = J->c_row0;
+    o->rows = R;
+    o->group0 = J->p_row0;
+    o->groups = J->n_parent;
+    o->index_width = iw;
+    o->size_width = vw[0];
+    o->bid_levels = nb;
+    o->levels = T;
+    o->values = nv;
+    uint8_t *p = mem;
+    memcpy(p, J->idx, (size_t)R * (size_t)(iw / 8));
+    o->index = p; p += a_idx;
+    for (int j = 0; j < nv; j++) {
+        const int64_t *st = J->vstart + (int64_t)j * T;
+        uint8_t *rw = p + a_front[j]; /* the rows; the zero and the starting book end right before them */
+        if (vw[j] == 32) {
+            uint32_t *q = (uint32_t *)rw;
+            for (int64_t k = 0; k < R; k++) q[k] = (uint32_t)rows[j][k];
+            q[-1] = 0;
+            for (int64_t n = 0; n < T; n++) q[n - T - 1] = (uint32_t)st[n];
+        } else {
+            int64_t *q = (int64_t *)rw;
+            memcpy(q, rows[j], (size_t)R * 8);
+            q[-1] = 0;
+            memcpy(q - T - 1, st, (size_t)T * 8);
+        }
+        o->value_width[j] = vw[j];
+        o->value[j] = rw;
+        o->value_start[j] = rw - (size_t)(T + 1) * (size_t)(vw[j] / 8);
+        p = rw + a_rows[j];
+    }
+    o->size = o->value[0];
+    o->start = o->value_start[0];
+    int64_t *px = (int64_t *)p;
+    for (int64_t n = 0; n < T; n++) px[n] = n < nb ? J->tab[nb - 1 - n] : J->tab[n];
+    o->price = px; p += a_px;
+    uint32_t *cg = (uint32_t *)p, *cx = (uint32_t *)(p + a_cl);
+    for (int64_t k = 0; k < J->n_clr; k++) { cg[k] = J->clr[2 * k]; cx[k] = J->clr[2 * k + 1]; }
+    o->clears = J->n_clr;
+    o->clear_group = cg;
+    o->clear_index = cx;
     for (int64_t m = 0; m < J->n_parent; m++) J->rep->group_rows[J->p_row0 + m] = J->mrows[m];
     return 0;
 }
@@ -852,9 +1229,10 @@ static int book_replay(BookJob *J) {
     }
     if (J->view || J->rep) /* the starting book of column 0 (the arrays' start; the view's book) */
         for (int64_t n = 0; n < T; n++) J->bk[n] = J->val[BOOK_SLOTS * n];
+    if (J->rep && J->rep->nv > 1) book_values_start(J); /* ... and of every value of the arrays */
     if (L->wide) book_sizes_t(J, 1);
     else book_sizes_t(J, 0);
-    if (J->rep) return book_replay_out(J);
+    if (J->rep) return J->rep->nv > 1 ? book_replay_values_out(J) : book_replay_out(J);
     if (J->view && J->view->depth_k == 1) {
         /* the depth-1 view on the replay arrays: sizes narrowed to 32 bits where the block's sizes fit */
         RArr A;

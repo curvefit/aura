@@ -116,6 +116,137 @@ out arrays only for a file whose every block passed the reader's checks: every i
 `size` and `index` have `rows`. A damaged or hostile file is refused with an error before any array is handed out.
 A caller who builds or changes arrays itself takes over that check.
 
+## Several values per level
+
+A book can hold more than one number per price level: the quantity and, say, an order count or a second quantity.
+The replay arrays carry up to 8 such *values* per level, and both applies give every value at the best bid and
+the best ask after every update row. Value 0 is the quantity: a level rests while its value 0 is above 0. The
+other values are carried and never interpreted (one may be 0 while its level rests, or change while the quantity
+does not). A book with one value per level has exactly the arrays and the code described above; nothing below
+applies to it.
+
+**Which columns are values.** A value needs a starting value for every level at a block's start, so the arrays
+carry the level columns the file stores per level (the `STATE` columns of `docs/SPEC.md` 7.1; the quantity is
+always one), in column order. Any other column of a level (one the writer stored per update row, a nullable or
+text column) is not carried, and the read says so per column: `aura_replay_column_state` (C), `not_carried`
+(Python, Rust). The table read returns those columns as always. `aura.write_book` lets the planner choose how
+each further level column is stored; a schema that states the value columns stores them per level
+(`Schema::book_with_values` in Rust, `AURA_OP_STATE` on the price column through the C API). The fold of a wide
+snapshot table takes one price and one quantity per level; further columns per level stay columns of the message.
+
+**Layout.** With two or more values, each value `j` of a block is one piece of memory: the block's starting book
+(`levels` entries by index), one 0, then the value after every row (`rows` entries, 64-byte aligned).
+`value[j]` points at the rows, so `value[j][-1]` is the 0 and `value[j][k - levels - 1]` is the starting value of
+index `k` (`value_start[j]` points at the first of them). Each value has its own width per block: `uint32_t` when
+every one of its row and starting values fits, else `int64_t` (`value_width[j]`). `size` and `start` are value 0.
+
+A **source** is an entry number of that piece, the same for every value: a row number (`0 .. rows - 1`),
+`k - levels - 1` for the starting value of index `k`, or -1 for nothing (an empty side, a cleared level). The
+book is one 32-bit source per index, whatever the number of values and their widths, so it is as large as the
+book of 32-bit sizes of a one-value block. Applying a row is one store (`src[index] = row`); nothing is copied per
+value. Value `j` of a level is `value[j][src[index]]`: one load.
+
+```python
+# the best bid's and best ask's values after every row, in plain Python (a clear sets src[index] = -1)
+src = [k - levels - 1 for k in range(levels)]
+at = lambda j, s: 0 if s == -1 else (value[j][s] if s >= 0 else value_start[j][s + levels + 1])
+for row in range(rows):
+    src[index[row]] = row
+    bid = next((k for k in range(0, bid_levels) if at(0, src[k]) > 0), None)       # lowest resting index
+    ask = next((k for k in range(bid_levels, levels) if at(0, src[k]) > 0), None)
+    bid_values = [at(j, src[bid]) for j in range(V)] if bid is not None else [0] * V
+```
+
+**Choosing values.** `aura_file_read_replay` takes every value by default. `AURA_REPLAY_SKIP_VALUE(c)` in its
+flags leaves out the c-th value (c = 1 .. 7), `AURA_REPLAY_FIRST_VALUE` all but the quantity: the read then
+decodes and returns exactly the arrays of a book with one value (the same bytes, the one-value code).
+`aura_replay_values` and `aura_replay_value_column` say which file column each value is.
+
+**Batched (C).** `aura_replay_book_rows_src` is `aura_replay_book_rows` with two more outputs per row: the source
+of the best bid and of the best ask. It costs the same for any number of values; the caller reads the values it
+wants as `value[j][bid_src[i]]`. `aura_replay_book_rows_values` also writes the values themselves: per value one
+array for the best bid and one for the best ask, each in the value's width, a NULL pair for a value the caller
+does not want. A 32-bit value is written by the apply itself, 8 rows per step: after a row, a best's value is
+either the row's own (the best was set in this step: the step's 8 values permuted by position) or the value at the
+source the step started with (one load), so no value is kept in a register across steps and none is gathered
+row by row. `aura_replay_values_at(o, j, bid_src, n, out)` reads one value at n sources (what the call does for
+a 64-bit value).
+`aura_replay_book_best_values` gives every value at both bests at the current position;
+`aura_replay_book_rows`, `aura_replay_book_groups`, `aura_replay_book_best` and `aura_replay_book_top` work on
+such a read too (sizes are value 0).
+
+**One row at a time (C, inline).** `AuraStepV` is the state for a block with several values: the book of sources
+the caller provides (`levels + 1` entries), both best indexes and their sources.
+
+```c
+int32_t *src = malloc(4 * (max_levels + 1));
+const AuraReplayBlock *o = aura_replay_block(r, b);            /* o->values == 3, all widths 32, index_width 16 */
+const uint16_t *ix = o->index;
+const uint32_t *qty = o->value[0], *orders = o->value[1], *qty2 = o->value[2];
+AuraStepV s = aura_stepv_start(o, src);
+for (int64_t i = 0; i < o->rows; i++) {
+    aura_stepv(&s, ix[i], qty[i] != 0, i);                     /* the row's index, whether it rests, its number */
+    /* here: s.bid, s.ask; qty[s.bid_src], orders[s.bid_src], qty2[s.bid_src]; the same with s.ask_src */
+}
+```
+
+The step is the one-value step with the store of the row's number in place of its size and the two sources carried
+in place of the two sizes: one store, the side, two selects and the same rare branch, for any number of values.
+Each value the caller reads is one load through `s.bid_src` or `s.ask_src` (0 on an empty side: source -1). The
+rare walk to the next resting level reads `value[0]` through each level's source (two loads per level where the
+one-value walk has one). `aura_stepv_clear` applies a group's clears. `aura_step` and `aura_step_levels` also run
+on such a block when the caller wants the quantity alone (`size`, `start`).
+
+**Python.** `aura.read(path, replay=True)` returns `value_columns` (the value column names in order) and
+`not_carried`, and per block `values[name]` (the rows) and `value_start[name]` (the starting book).
+`np.concatenate([values[name], value_start[name], [0]])[source]` is the value at a source, with Python's negative
+indexes doing the rest. **Rust.** `ReplayBlock::value[j]` is a `Value` (the piece and `at(source)`), `StepV` the
+step, `Replay::value_names()` and `not_carried()` the columns, `File::replay_first_value` the read of the quantity
+alone.
+
+**Limits.** A read with several values refuses a block of 2^30 rows or more (`AURA_ERR_ARGS`; a source is 32
+bits). The file format is the same: a value is a column the file already stores per level.
+
+**Measured.** `bench/book_values.py BOOK.aura OUT.aura --values N` writes an update book again with N - 1
+generated value columns beside its quantity (an order count that changes while the quantity does not, a second
+quantity that is 0 on some resting levels; every row's index and quantity as in the book), and
+`bench/book_step.c` measures the forms on it, each checked on every row against a plain scan that keeps one book
+per value. The update book of the table further down (3,943,331 updates, at most 3,497 levels in a block), commit
+0f5e4f8, gcc 16.2, one core of an AMD Ryzen 7 5800X, 9 rounds, the machine shared with other jobs at load average
+29 to 31 (so cycles are high and move by a cycle or more between runs; instructions and branch misses do not).
+Per update row: cycles median / smallest, instructions, branch misses.
+
+| Values per level | 1 | 2 | 3 |
+|---|---|---|---|
+| Bytes per update row in the arrays | 6 | 10 | 14 |
+| The caller's book, bytes | 13,988 (a size per level) | 13,992 (a source per level) | 13,992 |
+| Decode into the arrays, every value | 48.1 / 42.7, 92.2, 0.115 | 77.7 / 74.3, 133.1, 0.173 | 107.5 / 99.1, 175.9, 0.181 |
+| Decode, `AURA_REPLAY_FIRST_VALUE` | the same read | 64.9 / 56.7, 115.2, 0.173 | 79.2 / 72.6, 140.0, 0.180 |
+| One by one, levels only (`aura_step_levels`; `aura_stepv`) | 5.3 / 4.6, 17.3, 0.021 | 4.4 / 3.9, 16.3, 0.021 | 4.6 / 4.5, 16.3, 0.021 |
+| One by one, every value at both bests read and used (`aura_step`; `aura_stepv` + 2 loads per value) | 6.9 / 5.9, 24.4, 0.022 | 9.2 / 7.5, 30.3, 0.022 | 11.3 / 10.9, 36.3, 0.022 |
+| Batched, 4,096 rows per call: levels, sizes (`aura_replay_book_rows`) and sources (`aura_replay_book_rows_src`) | 6.1 / 5.1, 12.7, 0.019 | 7.5 / 6.3, 15.0, 0.020 | 7.4 / 6.4, 15.0, 0.020 |
+| Batched: levels, sources and every value as arrays (`aura_replay_book_rows_values`) | | 9.3 / 8.2, 18.7, 0.020 | 11.4 / 8.2, 21.0, 0.021 |
+| Batched with sources, then `aura_replay_values_at` for every further value | | 14.9 / 13.7, 29.5, 0.021 | 19.9 / 18.1, 41.6, 0.022 |
+
+What the numbers say. The apply itself does not depend on the number of values: one store per row, and the
+batched call with sources costs 2.3 instructions more than the one-value call for any number of values. A value
+costs where it is read: 6 instructions per further value in the one-by-one loop (two loads and their use, plus
+what the compiler spills once the loop holds more pointers than it has registers for), 3.0 to 3.7 instructions
+per further value and row in `aura_replay_book_rows_values`, 13 to 15 in a second pass with
+`aura_replay_values_at`. The one-by-one loop with three values runs at about four instructions per cycle, so its
+36 instructions are 8 to 9 cycles at best here and 11 in the busy run of the table (eight more runs of the same
+program, 3 to 9 rounds each at load 23 to 39: median 8.7 to 11.5, smallest 7.5 to 9.1; the one-value step ran
+at 6.0 to 7.2 in those runs, so three values cost 1.4 to 1.8 times one, as the instructions do: 1.49). The loads are not what
+bounds it: a variant that reads all six values from the first value's array, which the loop has in the cache
+(32 instructions), was 0.6 to 1.3 cycles faster in the same runs.
+A caller that needs the values only at some rows (when a best changes, or once per message) should take
+the sources and read there: that form is 7.4 cycles for any number of values. In decode, a further value is its
+lane (23 to 25 instructions per row, which a read of the first value alone also pays, because the per-level
+columns of a file are coded against one book and are decoded together) plus 18 for its pass and its array.
+A block with a 64-bit value among 32-bit ones takes the same paths with that value read at the sources
+(`aura_replay_book_rows_values` on the same book with one generated 64-bit value: 18.0 cycles, 30.7
+instructions).
+
 ## Worked example
 
 A block with the prices 100, 101 (bids) and 102, 103 (asks): `bid_levels = 2`, `levels = 4`, `price =
