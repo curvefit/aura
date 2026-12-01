@@ -614,8 +614,8 @@ row; DBN: per message into a reused buffer), one pinned core (draft, 0914d9e3; t
 
 Aura's bytes count the rows (6.0 bytes per update), the price tables, the starting books, the clears and the
 message rows. The DBN optimised loop (`replay_mbo_fast` in `bench/replay.c`) has no side branch, multiplies
-instead of dividing and checks 8 records at once against the best: it cuts the branch misses, not the cycles; what
-remains is mostly the 56 bytes per update. [replay.md](replay.md) walks through why.
+instead of dividing and checks 8 records at once against the best: it cuts the branch misses 8 to 20 times and the
+cycles far less (the table above); what remains is mostly the 56 bytes per update. [replay.md](replay.md) walks through why.
 
 The final run:
 
