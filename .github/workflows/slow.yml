@@ -220,6 +220,8 @@ jobs:
     name: Book sweep (AURA_ISA=${{ matrix.isa }})
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'run-slow')
     runs-on: ubuntu-latest
+    # both sweeps take about 12 minutes; each seed has its own limit and says where it hangs (sweep_guard.py)
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

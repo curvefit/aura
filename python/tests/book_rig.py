@@ -17,11 +17,9 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
-import io
 import json
 import os
 import sys
-import time
 from ctypes import POINTER, byref, c_int64, c_uint8, c_void_p
 from pathlib import Path
 from typing import Any
@@ -36,6 +34,7 @@ import capi  # noqa: E402,F401  (declares the container read API this rig calls)
 
 import book_gen as G  # noqa: E402
 import book_naive as N  # noqa: E402
+import sweep_guard  # noqa: E402
 
 MAX_DEPTH = 64  # the core's depth view stops at 64 levels (aura_file_read_depth_ex)
 
@@ -650,29 +649,20 @@ def _sweep_one(args: tuple[int, str]) -> tuple[int, str | None, dict[str, Any]]:
         return seed, f"{type(e).__name__}: {str(e)[:500]}", {}
 
 
-def sweep(first: int, count: int, d: Path, procs: int, log: io.TextIOBase | None = None) -> list[tuple[int, str]]:
-    import multiprocessing as mp
-
+def sweep(first: int, count: int, d: Path, procs: int) -> list[tuple[int, str]]:
     d.mkdir(parents=True, exist_ok=True)
     fails: list[tuple[int, str]] = []
-    t0 = time.time()
-    done = 0
     stats = {"blocks": 0, "literal_boundaries": 0, "messages": 0}
-    ctx = mp.get_context("spawn")
     work = [(s, str(d / f"w{s % procs}")) for s in range(first, first + count)]
     for _, wd in work[:procs]:
         Path(wd).mkdir(parents=True, exist_ok=True)
-    with ctx.Pool(procs) as pool:
-        for seed, err, info in pool.imap_unordered(_sweep_one, work, chunksize=4):
-            done += 1
-            for k in stats:
-                stats[k] += info.get(k, 0)
-            if err is not None:
-                fails.append((seed, err))
-                print(f"FAIL seed {seed}: {err}", file=log or sys.stdout, flush=True)
-            if done % 50 == 0 or done == count:
-                print(f"[sweep] {done}/{count} seeds, {len(fails)} failing, {time.time() - t0:.0f} s, "
-                      f"{stats}", file=log or sys.stdout, flush=True)
+    rerun = f"PYTHONPATH=python python python/tests/{Path(__file__).name} sweep {{seed}} 1 <scratch dir> 1"
+    for seed, err, info in sweep_guard.results(_sweep_one, work, procs, rerun, d, "book sweep"):
+        for k in stats:
+            stats[k] += info.get(k, 0)
+        if err is not None:
+            fails.append((seed, err))
+    print(f"[book sweep] {count} seeds, {len(fails)} failing, {stats}", flush=True)
     return sorted(fails)
 
 

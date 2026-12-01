@@ -223,4 +223,5 @@ def test_positive_control_a_wrong_value_is_caught(tmp_path):
 def test_value_book_sweep(tmp_path):
     count = int(os.environ["AURA_BOOK_SWEEP"])
     fails = B.sweep(200000, count, tmp_path, max(1, min(4, os.cpu_count() or 1)))
-    assert not fails, f"{len(fails)} of {count} seeds fail, first: {fails[:5]}"
+    assert not fails, (f"{len(fails)} of {count} seeds fail, first: {fails[:5]}; run one alone with "
+                       f"PYTHONPATH=python python python/tests/book_values.py sweep {fails[0][0]} 1 1")
