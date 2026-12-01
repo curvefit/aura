@@ -1083,10 +1083,10 @@ on by default: the default of the core and of every binding is the one definitio
 `--discover`) asks for discovery whatever the default is.
 
 **What discovery found** (`aura_writer_suggest`, Python `aura.suggest`, CLI `aura suggest`): the plan text,
-then `#` comment lines, one per column that reads another column or has a context: the bytes per row the
-relation saves on the planner's sample against the column coded from its own history (the planner's pricing,
-5.4), and the instructions per row the predictor's form and the context add to a read (the planner's decode-work
-table, 5.4). For a book it also lists the roles (7.9), each with who decided it (`found` by the writer,
+then `#` comment lines, one per column: its predictor with its references and form, its context, the bytes per
+row of that choice on the planner's sample (for a column that reads another column or has a context, the bytes
+per row that saves against the column coded from its own history; the planner's pricing, 5.4), and the
+instructions per row the predictor's form and the context add to a read (the planner's decode-work table, 5.4). For a book it also lists the roles (7.9), each with who decided it (`found` by the writer,
 `stated` by the caller). A plain table written without a time column gets a `# time:` line that says so and
 names the columns that would qualify if stated (no nulls, values that rise as in 7.9 item 1). The whole text is
 a valid plan text. A book that is not one of levels gets a `# book:` line with the notes area's `book` text

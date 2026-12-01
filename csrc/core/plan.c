@@ -1051,15 +1051,14 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
         if (s->book_flags & AURA_BOOK_NO_SNAPSHOT) pt_puts(&o, "# snapshot: none (stated)\n");
     }
     int any = 0;
+    pt_puts(&o, "# Columns as coded (bytes per row: the planner's pricing of its sample; a column that reads another or has "
+                "a context also\n# says what that saves against the column coded from its own history; instructions per "
+                "row: what the predictor\n# and the context add to a read, from the planner's decode-work table):\n");
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *c = &s->columns[i];
         int related = c->ref_a != AURA_NO_COLUMN || c->ref_b != AURA_NO_COLUMN || c->ctx_column != AURA_NO_COLUMN ||
                       c->ctx_mode != AURA_CTX_NONE;
-        if (!related) continue;
-        if (!any) pt_puts(&o, "# Relations (bytes per row: the planner's pricing of its sample, against the column coded from "
-                              "its own history;\n# instructions per row: what the predictor and the context add to a read, "
-                              "from the planner's decode-work table):\n");
-        any = 1;
+        any |= related;
         pt_puts(&o, "# ");
         pt_name(&o, c->name);
         pt_printf(&o, ": %s", aura_code_name(AURA_NAME_PRED, c->pred_op));
@@ -1073,11 +1072,14 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
             pt_printf(&o, " ctx=%s", aura_code_name(AURA_NAME_CTX, c->ctx_mode));
             if (c->ctx_column != AURA_NO_COLUMN) { bw_u8(&o, '('); pt_name(&o, s->columns[c->ctx_column].name); bw_u8(&o, ')'); }
         }
+        if (c->pred_op == AURA_OP_FOLLOW && c->pred_param) pt_printf(&o, " form=%s", PLAN_FOLLOW[c->pred_param & 3]);
         const PlanGain *g = w->gain ? &w->gain[i] : NULL;
-        if (g && g->own_bytes >= 0 && g->rows > 0)
+        if (g && related && g->own_bytes >= 0 && g->rows > 0)
             pt_printf(&o, " saves %.3f bytes/row (%.3f alone, %.3f with it, %lld sample rows)",
                       (g->own_bytes - g->plan_bytes) / (double)g->rows, g->own_bytes / (double)g->rows,
                       g->plan_bytes / (double)g->rows, (long long)g->rows);
+        else if (g && g->plan_bytes >= 0 && g->rows > 0)
+            pt_printf(&o, " %.3f bytes/row (%lld sample rows)", g->plan_bytes / (double)g->rows, (long long)g->rows);
         else pt_puts(&o, " (stated, a book's own coding, or taken from a saved plan: not priced)");
         pt_printf(&o, ", decode %+.1f instructions/row\n", aura_plan_decode_ins(c->pred_op, c->pred_param, c->ctx_mode));
     }

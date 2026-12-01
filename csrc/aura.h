@@ -1258,9 +1258,9 @@ int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len);
 /* The plan a finished writer chose (what a later aura_file_plan of its file gives) */
 int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len);
 /* What discovery found, for a person to read and reuse: the plan text of a finished writer, followed by comment
-   lines: per column with a relation or a context what it saves (bytes per row against the column coded from its own
-   history, from the planner's pricing of its sample) and what it adds to a read (instructions per row from the
-   planner's decode-work table). The text is a valid plan text. */
+   lines: per column its predictor and context with its bytes per row on the planner's sample (with a relation or a
+   context: what it saves against the column coded from its own history) and what it adds to a read (instructions
+   per row from the planner's decode-work table). The text is a valid plan text. */
 int aura_writer_suggest(const AuraWriter *w, char **text);
 void aura_free(void *p);
 

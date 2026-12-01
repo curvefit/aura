@@ -105,3 +105,14 @@ def test_an_invalid_plan_names_the_column_and_the_rule():
            "b: bool kind=bool pred=flip pos=2\na: int64 kind=int64 pred=step pos=1\n")
     with pytest.raises(aura.AuraError, match="column 't': exceptions are for"):
         aura.write_bytes(t, plan=exc)
+
+
+def test_the_report_shows_every_column_with_its_predictor_context_and_bytes():
+    """suggest / report=True: one line per column, the predictor and the context taken with their bytes per row,
+    so a user sees what there is to state."""
+    t = event_stream()
+    lines = {ln[2:].split(":")[0]: ln for ln in aura.suggest(t).splitlines() if "bytes/row" in ln}
+    assert set(lines) == set(t), lines
+    for name, ln in lines.items():
+        pred = next(x for x in aura.suggest(t).splitlines() if x.startswith(name + ":")).split("pred=")[1].split()[0]
+        assert ln.startswith(f"# {name}: {pred}"), (ln, pred)
