@@ -15,14 +15,15 @@ back bit for bit.
 - **A sample, then the blocks.** The plan is made when the first block (`block_size` rows, 65,536 by default;
   for a book, messages) is full, or, when the writer discovers the plan for a table, once it holds 2^23 values
   (8 columns: about a million rows). A sample of at most 4,096 rows in four windows of 1,024 spread over the first
-  block screens the candidates; a second stage then prices a short list per column with the real lane coder on
-  the first block and on the last full block held (the sample's choice, the choice on the same windows over that
-  later block, the candidates it rejected within 15%, the best keyed one, the best contexts) and keeps the
-  cheapest there, decode work charged, when it is also not larger. So a first block that is not like the rest (an
-  opening snapshot of an order book, a session's first minutes) no longer decides alone, and a keyed predictor or a
-  context that pays only over a block is taken. A book's columns (`write_book`) are planned from the first block's
-  sample alone, as before. What the second stage still cannot see: a candidate that is in no short list (for
-  example a context of the time column, which is stored first) and rows past the held ones.
+  block screens the candidates. When the writer holds 8 blocks or more, a second stage prices a short list per
+  column with the real lane coder on the first block and on the last full block held (the sample's choice, the
+  choice on the same windows over that later block, the best keyed candidate, the sample's and the best estimated
+  contexts) and keeps the cheapest there, decode work charged, when it is also not larger. So a first block that is
+  not like the rest (an opening snapshot of an order book, a session's first minutes) no longer decides alone, and a
+  keyed predictor or a context that pays only over a block is taken. Not seen by the second stage: tables of fewer
+  than 8 blocks held (small tables, and wide ones, where 2^23 values are about one block: its work would cost more
+  write time than allowed), a book's columns (`write_book`), candidates in no short list (for example a context of
+  the time column, which is stored first) and rows past the held ones.
 - **Fixed costs weigh more on the sample.** A context keeps a frequency table per class, and a keyed predictor
   (`key_step`, `key_state`) needs earlier rows with the same key; both look worse on 4,096 rows than over a block
   of 65,536. The second stage prices them on blocks, but only the short list.

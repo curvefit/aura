@@ -1334,21 +1334,22 @@ static _Thread_local PlanGain *g_plan_gain;
 
 /* ---- The second stage: a short list priced on real blocks --------------------------------------------------------
    The sample (at most 4,096 rows) is the screen; what it cannot see is the scale its decisions apply to. A lane's
-   frequency tables and headers are paid once per block, so on 4,096 rows a context's per-class tables, or the
-   tables of a wider residual alphabet, weigh 16 times what they weigh in a 65,536-row block; a keyed predictor
-   (KEY_STEP, KEY_STATE) finds an earlier row of most keys in a block and of few in a window of 1,024 rows; and a
-   table whose first block is unlike the rest (an opening snapshot, a session's first minutes) is planned for its
-   first block. So each column's choice on the sample, the candidates the sample rejected narrowly (within the band
-   in which the sample stage prices a candidate with the coder at all: 15% of the choice) and the context candidates
-   are priced again with the same lane coder on real blocks: the first block, and when the writer holds more rows
-   (the typed writer holds PLAN_HOLD_VALUES values before it plans), the last full block it holds, which stands for
-   every held row after the first block. The plan is the cheapest there, decode work charged at the writer's rate as
-   on the sample; it replaces the sample's choice only when it is cheaper by the planner's 1%, as everywhere, and not
-   larger in bytes: the second stage corrects what the sample misjudged about size, it does not trade size for
-   decode work the sample stage did not ask for (that trade is made where the rate was applied, on the sample). A table
-   smaller than a block is priced on all its rows. The prices are independent, so they run on the thread pool; their
+   frequency tables and headers are paid once per block, so on 4,096 rows a context's per-class tables weigh 16
+   times what they weigh in a 65,536-row block; a keyed predictor (KEY_STEP, KEY_STATE) finds an earlier row of most
+   keys in a block and of few in a window of 1,024 rows; and a table whose first block is unlike the rest (an opening
+   snapshot, a session's first minutes) is planned for its first block. So a short list per column is priced again
+   with the same lane coder on real blocks: the first block and, when the writer holds two or more (the typed writer
+   holds PLAN_HOLD_VALUES values before it plans), the last full block it holds, which stands for every held row
+   after the first. The list, in this order: the sample's choice; the choice on a second sample laid the same way over
+   the later block (plan_column_staged: what the rest proposes when the first block is unlike it); the keyed candidate
+   the coder priced cheapest on the sample within the band in which the sample stage prices at all (15% of the
+   choice), else the keyed candidate the screen found best (g_scr_key); then, for the chosen predictor, the sample's
+   context and the best estimated ones. The plan is the cheapest on the blocks, decode work charged at the writer's
+   rate as on the sample; it replaces the sample's choice only when it is cheaper by the planner's 1%, as everywhere,
+   and not larger in bytes: the second stage corrects what the sample misjudged about size, it does not trade size
+   for decode work the sample stage did not ask for (that trade is made where the rate was applied, on the sample).
+   Its work is bounded per column (scale_budget). The prices are independent, so they run on the thread pool; their
    sum is the same whatever the thread count. */
-#define PLAN_SCALE_ALTS 2 /* work bound: predictor candidates per column priced on the blocks besides the sample's choice */
 #define PLAN_SCALE_CTX  2 /* work bound: contexts per column priced on the blocks besides the sample's choice */
 #define PLAN_SCALE_BAND 1.15 /* the band of the sample stage's own pricing (plan_column_unified: 15% of the best) */
 
@@ -1387,6 +1388,19 @@ static int scale_need(PlanScale *ps, uint32_t c) {
 static void scale_free(PlanScale *ps) {
     for (int b = 0; b < 2; b++)
         for (uint32_t c = 0; c < AURA_MAX_COLUMNS; c++) free(ps->x[b][c]);
+}
+
+/* The second stage's work bound, in lanes per column: the stage prices a candidate on every priced block, and a
+   column may spend half a pass over the rows the plan is made for (scale_rows) on it. The writer's own pass codes each
+   row of each column once, so the stage adds at most about half of that work (less when the table is longer than
+   the rows held), which is what the time a discovered plan may add allows (write time at most 25% longer, the
+   encode being at most half of a write's time). A column that cannot price two lanes (its choice and one other)
+   keeps the sample's choice: wide tables (2^23 values hold about one block) and tables of less than a block of
+   rows. */
+static int scale_budget(const PlanScale *ps) {
+    int64_t per = 0;
+    for (int b = 0; b < ps->nblk; b++) per += ps->len[b];
+    return per > 0 ? (int)((ps->rows / 2) / per) : 0;
 }
 
 typedef struct {
@@ -1612,10 +1626,11 @@ price:
                 best_eff = eff;
             }
         }
-        /* the second stage: the choice and the narrowly rejected (the cheapest keyed one first) on the blocks */
+        /* the second stage: the choice, the later block's choice and the best keyed candidate, on the blocks */
         double scale_base = -1.0; /* the blocks' bytes of the chosen predictor without a context, -1: not priced */
-        if (g_plan_scale) {
-            PlanCand alt[2 + PLAN_SCALE_ALTS];
+        int scale_left = g_plan_scale ? scale_budget(g_plan_scale) : 0; /* lanes the column may still price */
+        if (scale_left >= 2) {
+            PlanCand alt[3];
             int nalt = 0;
             alt[nalt++] = best;
             if (g_plan_alt && !(g_plan_alt->op == best.op && g_plan_alt->a == best.a && g_plan_alt->b == best.b &&
@@ -1624,38 +1639,29 @@ price:
                 alt[nalt].e = g_plan_alt->e; alt[nalt].bytes = -1; alt[nalt].proxy = 0.0;
                 nalt++;
             }
-            const int nmax = nalt + PLAN_SCALE_ALTS;
-            for (int pass = 0; pass < 2 && nalt < nmax; pass++) {
-                for (int64_t k = 0; k < kept && nalt < nmax; k++) {
-                    int keyed = c[k].op == AURA_OP_KEY_STEP || c[k].op == AURA_OP_KEY_STATE;
-                    if ((pass == 0) != keyed || c[k].bytes < 0 || c[k].bytes == INT64_MAX) continue;
-                    int dup = 0;
-                    for (int q = 0; q < nalt; q++)
-                        dup |= alt[q].op == c[k].op && alt[q].a == c[k].a && alt[q].b == c[k].b && alt[q].e == c[k].e;
-                    if (dup) continue;
-                    AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, AURA_NO_COLUMN, column_deps);
-                    double eff = (double)c[k].bytes +
-                                 plan_work_bits(s, c[k].op, c[k].e, plan_ref_ins(s, i, &dm), 0, plan_res_len(c[k].op, n)) / 8.0;
-                    if (eff > best_eff * PLAN_SCALE_BAND) continue;
-                    if (pass == 0) { alt[nalt++] = c[k]; break; } /* one keyed candidate */
-                    alt[nalt++] = c[k];
-                }
-                if (pass == 0 && key_alt.a != AURA_NO_COLUMN && nalt < nmax) {
-                    /* no keyed candidate in the band: the screen's best keyed one (keys repeat more in a block) */
-                    int have = 0;
-                    for (int q = 0; q < nalt; q++)
-                        have |= alt[q].op == AURA_OP_KEY_STEP || alt[q].op == AURA_OP_KEY_STATE;
-                    if (!have) {
-                        alt[nalt].op = key_alt.op; alt[nalt].a = key_alt.a; alt[nalt].b = AURA_NO_COLUMN;
-                        alt[nalt].e = 0; alt[nalt].bytes = -1; alt[nalt].proxy = 0.0;
-                        nalt++;
-                    }
-                }
+            /* the keyed candidate: the cheapest the coder priced on the sample within the band, else the screen's best */
+            PlanCand kc = {0.0, -1, 0, 0, AURA_NO_COLUMN, AURA_NO_COLUMN};
+            for (int64_t k = 0; k < kept; k++) {
+                if ((c[k].op != AURA_OP_KEY_STEP && c[k].op != AURA_OP_KEY_STATE) || c[k].bytes < 0 || c[k].bytes == INT64_MAX)
+                    continue;
+                AuraMask dm = cand_deps_mask(i, c[k].a, c[k].b, AURA_NO_COLUMN, column_deps);
+                double eff = (double)c[k].bytes +
+                             plan_work_bits(s, c[k].op, c[k].e, plan_ref_ins(s, i, &dm), 0, plan_res_len(c[k].op, n)) / 8.0;
+                if (eff <= best_eff * PLAN_SCALE_BAND && (kc.a == AURA_NO_COLUMN || c[k].bytes < kc.bytes)) kc = c[k];
             }
+            if (kc.a == AURA_NO_COLUMN && key_alt.a != AURA_NO_COLUMN) {
+                kc.op = key_alt.op; kc.a = key_alt.a; kc.b = AURA_NO_COLUMN; kc.e = 0; kc.bytes = -1;
+            }
+            if (kc.a != AURA_NO_COLUMN && nalt < scale_left) {
+                int dup = 0;
+                for (int q = 0; q < nalt; q++) dup |= alt[q].op == kc.op && alt[q].a == kc.a && alt[q].b == kc.b;
+                if (!dup) alt[nalt++] = kc;
+            }
+            if (nalt > scale_left) nalt = scale_left;
             if (nalt > 1) {
                 PlanScale *ps = g_plan_scale;
-                ScaleTask tk[(2 + PLAN_SCALE_ALTS) * 2];
-                double sb[2 + PLAN_SCALE_ALTS];
+                ScaleTask tk[3 * 2];
+                double sb[3];
                 int ok = scale_need(ps, i) == 0;
                 for (int q = 0; q < nalt && ok; q++) {
                     ok = scale_need(ps, alt[q].a) == 0 && scale_need(ps, alt[q].b) == 0;
@@ -1664,8 +1670,9 @@ price:
                 }
                 if (!ok) { rc = AURA_ERR_NOMEM; goto done; }
                 scale_run(ps, tk, nalt, sb);
+                scale_left -= nalt;
                 int pick = 0;
-                double eff_s[2 + PLAN_SCALE_ALTS];
+                double eff_s[3];
                 for (int q = 0; q < nalt; q++) {
                     AuraMask dm = cand_deps_mask(i, alt[q].a, alt[q].b, AURA_NO_COLUMN, column_deps);
                     eff_s[q] = sb[q] < 0 ? INFINITY
@@ -1814,14 +1821,15 @@ price:
         }
         /* the second stage for the context: the sample's choice and the best estimated (whatever the sample's price
            said: a context's tables are what the sample overprices), against none, on the blocks */
-        if (g_plan_scale && nce > 0) {
+        int room = scale_left - (scale_base >= 0.0 ? 0 : 1); /* contexts the column may still price */
+        if (g_plan_scale && nce > 0 && room >= 1) {
             PlanScale *ps = g_plan_scale;
             qsort(ce, (size_t)nce, sizeof(PlanCand), plan_cmp_proxy);
             PlanCand cl[2 + PLAN_SCALE_CTX]; /* [0]: none */
             int ncl = 0, inc = 0;
             cl[ncl].op = AURA_CTX_NONE; cl[ncl].a = AURA_NO_COLUMN; ncl++;
             if (best_cm != AURA_CTX_NONE) { cl[ncl].op = best_cm; cl[ncl].a = best_cs; inc = ncl; ncl++; }
-            for (int64_t k = 0, more = 0; k < nce && more < PLAN_SCALE_CTX; k++) {
+            for (int64_t k = 0, more = 0; k < nce && more < PLAN_SCALE_CTX && ncl - 1 < room; k++) {
                 int dup = 0;
                 for (int q = 1; q < ncl; q++) dup |= ce[k].op == cl[q].op && ce[k].a == cl[q].a;
                 if (dup) continue;
@@ -2598,6 +2606,7 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
                 pscale->wt[0] = (double)scale_rows / (double)pscale->len[0];
             }
             pscale->rows = scale_rows;
+            if (scale_budget(pscale) < 2) { free(pscale); pscale = NULL; } /* not one alternative affordable */
         }
     }
 

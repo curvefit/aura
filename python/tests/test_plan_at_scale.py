@@ -1,9 +1,10 @@
 """The planner's second stage: decisions priced on real blocks, not only on the sample.
 
-The sample (at most 4,096 rows of the first block) screens the candidates; the choice, the narrowly rejected, the
-best keyed candidate, the contexts and the order of a related pair are priced again with the lane coder on the first
-block and on the last full block the writer holds (planner.c, "The second stage"). These tables are built so that the
-sample alone decides wrongly; each test fails with a planner that decides on the sample alone.
+The sample (at most 4,096 rows of the first block) screens the candidates; the choice, the choice on a sample of a
+later block, the best keyed candidate, the contexts and the order of a related pair are priced again with the lane
+coder on the first block and on the last full block the writer holds (planner.c, "The second stage"), for tables of
+8 blocks or more (the stage's work bound). These tables are built so that the sample alone decides wrongly; each
+test fails with a planner that decides on the sample alone.
 """
 from __future__ import annotations
 
@@ -37,10 +38,10 @@ def _levels(g: np.random.Generator, n: int, half: int, change: float, top: int) 
 
 
 def test_a_table_that_opens_with_a_snapshot_gets_the_plan_of_the_rest() -> None:
-    """50,000 rows of an opening snapshot (one time, prices one tick apart, one update id), then 400,000 updates
+    """50,000 rows of an opening snapshot (one time, prices one tick apart, one update id), then 600,000 updates
     whose quantity persists per price level: the first block is mostly snapshot, its sample sees no repeated level"""
     g = np.random.default_rng(1)
-    snap, upd = 50_000, 400_000
+    snap, upd = 50_000, 600_000
     rest = _levels(g, upd, 40, 0.3, 1000)
     t = {
         "ts": np.concatenate([np.full(snap, 1_700_000_000_000), rest["ts"]]),
@@ -60,7 +61,7 @@ def test_a_table_that_opens_with_a_snapshot_gets_the_plan_of_the_rest() -> None:
 def test_a_keyed_column_that_pays_only_at_block_scale_is_taken() -> None:
     """2,001 price levels: a window of 1,024 rows sees a level about once, a block about 30 times, so the quantity
     by its level (KEY_STATE) loses on the sample and wins on the block"""
-    t = _levels(np.random.default_rng(2), 300_000, 1000, 0.3, 64)
+    t = _levels(np.random.default_rng(2), 600_000, 1000, 0.3, 64)
     raw = aura.write_bytes(t)
     for k, v in t.items():
         assert_arrays_identical(aura.read(raw)[k], v, k)
@@ -72,11 +73,11 @@ def test_a_keyed_column_that_pays_only_at_block_scale_is_taken() -> None:
 
 
 def test_a_keyed_reference_that_wins_on_the_sample_and_loses_on_the_blocks_is_refused() -> None:
-    """The first block's levels keep their quantities (the sample takes the quantity by its level); the 300,000
+    """The first block's levels keep their quantities (the sample takes the quantity by its level); the 600,000
     rows after it draw a new quantity on every update, where the key only adds decode work"""
     g = np.random.default_rng(4)
     a = _levels(g, 65_536, 300, 0.3, 64)
-    b = _levels(np.random.default_rng(5), 300_000, 300, 1.0, 64)
+    b = _levels(np.random.default_rng(5), 600_000, 300, 1.0, 64)
     t = {k: np.concatenate([a[k], b[k]]) for k in a}
     t["ts"] = 1_700_000_000_000 + 2 * np.arange(len(t["ts"]))
     raw = aura.write_bytes(t)

@@ -939,16 +939,18 @@ lane's frequency tables are paid once per block, so on the sample a context's pe
 times what they weigh in a block of 65,536 rows; a keyed predictor finds an earlier row of most keys in a block
 and of few in a window of 1,024 rows; a first block unlike the rest (an opening snapshot) is planned for itself.
 So a second stage prices a short list with the same lane coder on real blocks: the first block and, when the
-writer holds two blocks or more, the last full block it holds, which stands for every held row after the first
-(a table of less than a block: all its rows). Per column the short list is the sample's choice, the choice on a
-second sample laid the same way over the later block (its predictor only), the candidates the coder priced on the
-sample within 15% of the choice (at most two, the cheapest keyed one first), the keyed candidate whose sketch
-residual is smallest (when none of those is keyed) and, for the chosen predictor, the sample's context and the two
-contexts with the best estimates (within 15% of none). The order of a two-value column and its reference is
-decided on the blocks the same way, the reference proposed on either sample. A choice replaces the sample's only
-when it is at least 1% cheaper on the blocks with its decode work, at the same rate, and not larger in bytes
-there. The blocks' prices are independent and run on the writer's thread pool; the result does not depend on the
-thread count.
+writer holds two blocks or more, the last full block it holds, which stands for every held row after the first.
+Per column the short list is the sample's choice, the choice on a second sample laid the same way over the later
+block (its predictor only), the keyed candidate the coder priced cheapest on the sample within 15% of the choice
+(else the keyed candidate whose sketch residual is smallest) and, for the chosen predictor, the sample's context
+and the two contexts with the best estimates (within 15% of none). The order of a two-value column and its
+reference is decided on the blocks the same way, the reference proposed by either sample. A choice replaces the
+sample's only when it is at least 1% cheaper on the blocks with its decode work, at the same rate, and not larger
+in bytes there. The stage's work is bounded: a column prices at most as many lanes as half a pass over the held
+rows allows (a lane costs one pass over the priced blocks), in that order of the list, and a column that cannot
+price its choice and one other keeps the sample's choice; so tables of fewer than 8 blocks held (a small table, a
+wide one: 2^23 values hold about one block) are planned on the sample alone. The blocks' prices are independent
+and run on the writer's thread pool; the result does not depend on the thread count.
 
 Decode work is weighed against size at one exchange rate, the planner's one knob between the two: 0.02 bits per
 row for one instruction per row of decode work (0.005 in the small profile, which values size four times more).
