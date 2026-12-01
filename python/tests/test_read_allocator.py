@@ -94,6 +94,12 @@ READS = [
     ("book", {"columns": ["price"]}),
     ("book", {"nested": True, "as_arrow": False}),
     ("book", {"depth": 5, "as_arrow": False}),
+    # by row numbers: the copied rows, the block buffers of the threads and the result
+    ("table", {"rows": [700, 3, 3, 0, 699]}),
+    ("table", {"rows": [5, 1], "columns": ["note", "px"], "threads": 3}),
+    ("table", {"rows": []}),
+    ("book", {"rows": [900, 2, 2, 0]}),
+    ("book", {"rows": [40, 1, 0], "nested": True, "as_arrow": False}),
 ]
 
 
@@ -212,6 +218,10 @@ def test_an_allocator_that_fails_is_an_out_of_memory_error_not_a_crash() -> None
     r = ctypes.c_void_p()
     rc = lib.aura_read(f, ctypes.byref(o), ctypes.byref(r))
     assert rc != 0 and not r.value and calls["alloc"] > 0 and calls["free"] == 0
+    rows = (ctypes.c_uint64 * 3)(4_999, 0, 7)  # the same for a read by row numbers
+    o.rows, o.nrows = rows, 3
+    assert lib.aura_read(f, ctypes.byref(o), ctypes.byref(r)) != 0 and not r.value and calls["free"] == 0
+    o.rows, o.nrows = None, 0
     half = C.AuraAllocatorC(C.ALLOC_FN(alloc), C.FREE_FN(), None)  # no free function: refused
     o.allocator = ctypes.pointer(half)
     assert lib.aura_read(f, ctypes.byref(o), ctypes.byref(r)) != 0 and not r.value

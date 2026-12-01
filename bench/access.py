@@ -3,9 +3,10 @@ rows) and a filtered scan (one equality filter), for Parquet, Vortex, Lance and 
 
     random   1,000 distinct rows at random positions (a fixed seed), returned in file order.
              Parquet: the row groups that hold them are read, then the rows are taken (the best pyarrow does without an index).
-             Vortex: `to_arrow(indices=...)`. Lance: `dataset.take`. Aura has no read by row number: it reads by time, so the
-             rows are fetched one by one with a point read (`start=end=` the row's time), every one decoding the block
-             that holds it; this is what the API offers and the table says so. Not available where the file has no time column.
+             Vortex: `to_arrow(indices=...)`. Lance: `dataset.take`. Aura: `aura.read(rows=...)`, which decodes the
+             blocks that hold the rows, each once and whole, and takes the rows. Next to the Aura line (`aura_detail`):
+             the same read of one column (the table's last), with four threads, and the full read of the file
+             (1,000 rows touch every block of a file of fewer than a few million rows).
     filter   one equality filter on a column and a value chosen by the data (the value whose share of rows is nearest 1%
              among integer, text and boolean columns): `filters=` (Parquet), an expression (Vortex), `filter=` (Lance), `where=` (Aura).
              The row counts of all lines must agree, else the line is not timed.
@@ -106,30 +107,29 @@ def measure(res: dict, reps: int, log=print) -> dict:
             import lance
             return lance.dataset(p).take([int(i) for i in idx])
         reads["lance"] = rl
-    if "aura" in ok and ts:
-        tv = want[ts].cast(pa.int64()) if pa.types.is_timestamp(want.schema.field(ts).type) else want[ts]
-        tvals = [int(x) for x in tv.to_pylist() if x is not None] if not pa.types.is_timestamp(want.schema.field(ts).type) else tv.to_pylist()
+    detail: dict = {}
+    if "aura" in ok:
         import aura
         ab = memoryview(fmtset.ram_buffer(ok["aura"]))
-        tt = want.schema.field(ts).type
-
-        def ra() -> int:
-            rows = 0
-            for v in tvals:
-                x = pa.scalar(v, tt).as_py() if pa.types.is_timestamp(tt) else v
-                rows += aura.read(ab, start=x, end=x, as_arrow=True, threads=1).num_rows
-            return rows
-        reads["aura"] = ra
-    out["random"]["note_aura"] = "Aura has no read by row number: one point read by time per row, each decoding the block that holds it" if ts else "no time column: not available"
+        reads["aura"] = lambda: aura.read(ab, rows=idx, as_arrow=True, threads=1)
+        info = aura.info(ab)
+        one = t.column_names[-1]
+        detail = {
+            "aura_one_column": lambda: aura.read(ab, rows=idx, columns=[one], as_arrow=True, threads=1),
+            "aura_full_read": lambda: aura.read(ab, as_arrow=True, threads=1),
+        }
+        detail_mt = {
+            "aura_4_threads": lambda: aura.read(ab, rows=idx, as_arrow=True, threads=4),
+            "aura_one_column_4_threads": lambda: aura.read(ab, rows=idx, columns=[one], as_arrow=True, threads=4),
+        }
+        out["random"]["aura_detail"] = {"column": one, "blocks": int(info["blocks"]), "block_size": int(info["block_size"])}
+    out["random"]["note_aura"] = "aura.read(rows=): the blocks that hold the rows are decoded whole, each once"
     # check before timing: every line returns the rows asked for
     good = {}
     for k, fn in reads.items():
         try:
-            if k == "aura":
-                good[k] = fn() >= len(idx)
-            else:
-                r = fmtset.fix_types(fn(), schema) if k != "lance" else fmtset.fix_types(fn(), schema)
-                good[k] = r.num_rows == len(idx) and not common.same_table(want, r)
+            r = fmtset.fix_types(fn(), schema)
+            good[k] = r.num_rows == len(idx) and not common.same_table(want, r)
         except Exception as e:  # noqa: BLE001
             good[k] = False
             out["random"].setdefault("errors", {})[k] = f"{type(e).__name__}: {str(e)[:200]}"
@@ -138,6 +138,9 @@ def measure(res: dict, reps: int, log=print) -> dict:
     if reads:
         log(f"    random {N_RANDOM} rows: {', '.join(reads)}")
         out["random"]["results"] = baseline.clock_reads(reads, reps, False)
+    if good.get("aura"):
+        out["random"]["aura_detail"]["results"] = baseline.clock_reads(detail, reps, False)
+        out["random"]["aura_detail"]["results"].update(baseline.clock_reads(detail_mt, reps, True))
 
     # ---- one equality filter
     cf = choose_filter(t, ts)

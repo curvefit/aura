@@ -467,6 +467,7 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
 /* The row filter of a read (row_filter.c, after read_surface.c, which runs it) */
 typedef struct RowFilter RowFilter;
 static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
+static int  cmp_i64(const void *a, const void *b);
 static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int64_t *n, int64_t *kept);
 static void filter_free(RowFilter *F);
 

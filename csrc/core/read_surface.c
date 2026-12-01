@@ -691,28 +691,23 @@ static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *ru
     }
     for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
         if (!(d->gc[g] = (int64_t *)ra_alloc(d->al, 8 * (size_t)np))) rc = AURA_ERR_NOMEM;
-    /* the runs of blocks, each into its place in the buffers */
-    int64_t p0 = 0, c0 = 0;
-    for (int64_t b = b0; b < b1 && rc == AURA_OK;) {
-        if (run && !run[b - b0]) { b++; continue; }
-        int64_t e = b;
-        int64_t rp = 0, rcn = 0;
-        while (e < b1 && (!run || run[e - b0])) { rp += f->blocks[e].parent_rows; rcn += f->blocks[e].child_rows; e++; }
-        for (uint32_t i = 0; i < s->num_columns; i++) {
-            if (!mask_has(want, i)) continue;
-            const AuraColumn *c = &s->columns[i];
-            int64_t off = c->axis ? c0 : p0;
-            outs[i].data = (uint8_t *)d->data[i] + dec_elem_size(c) * (size_t)off;
-            outs[i].nulls = d->nulls[i] ? d->nulls[i] + off : NULL;
-            outs[i].hi = d->hi[i] ? d->hi[i] + off : NULL;
-            outs[i].out_is_f64 = d->form[i];
-        }
-        int64_t *gp[AURA_MAX_GROUPS];
-        for (int g = 0; g < s->num_groups; g++) gp[g] = d->gc[g] + p0;
-        rc = aura_file_read_blocks(f, b, e, want, outs, s->num_groups ? gp : NULL, nthreads, verify_crc);
-        p0 += rp;
-        c0 += rcn;
-        b = e;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        if (!mask_has(want, i)) continue;
+        outs[i].data = d->data[i];
+        outs[i].nulls = d->nulls[i];
+        outs[i].hi = d->hi[i];
+        outs[i].out_is_f64 = d->form[i];
+    }
+    if (rc == AURA_OK && !run) {
+        rc = aura_file_read_blocks(f, b0, b1, want, outs, s->num_groups ? d->gc : NULL, nthreads, verify_crc);
+    } else if (rc == AURA_OK) {
+        /* the chosen blocks, one after the other in the buffers */
+        int64_t n = 0;
+        int64_t *list = (int64_t *)malloc(sizeof(int64_t) * (size_t)(b1 > b0 ? b1 - b0 : 1));
+        if (!list) rc = AURA_ERR_NOMEM;
+        for (int64_t b = b0; b < b1 && list; b++) if (run[b - b0]) list[n++] = b;
+        if (rc == AURA_OK) rc = read_block_list(f, list, n, want, outs, s->num_groups ? d->gc : NULL, nthreads, verify_crc);
+        free(list);
     }
     free(outs);
     return rc;
@@ -1276,6 +1271,19 @@ static int check_options(const AuraFile *f, const AuraReadOptions *o) {
     }
     if (o->view == AURA_VIEW_LEVELS && f->schema.num_groups == 0)
         return terr(AURA_ERR_SCHEMA, "the levels view needs a file with message and level rows (an order book)");
+    if (o->rows) {
+        /* row numbers count the rows of the read without them: with a window or a filter that count needs the
+           time or filter column of every block of the range first, which is the read this call is there to avoid */
+        if ((o->start && o->start->kind != AURA_V_NONE) || (o->end && o->end->kind != AURA_V_NONE))
+            return terr(AURA_ERR_ARGS, "rows= cannot be combined with start= / end=: row numbers count the rows of "
+                                       "the whole table, not of a time range");
+        if (o->nwhere)
+            return terr(AURA_ERR_ARGS, "rows= cannot be combined with where=: row numbers count the rows of the "
+                                       "whole table, not the rows a filter keeps");
+        if (o->view == AURA_VIEW_DEPTH)
+            return terr(AURA_ERR_ARGS, "rows= cannot be combined with depth=: the depth view has one row per "
+                                       "message, not per row of the table");
+    }
     return AURA_OK;
 }
 
@@ -1634,8 +1642,10 @@ static int out_level_nulls(AuraResult *r, const AuraDerived *e, const LevelCol *
 }
 
 /* The outputs of a decoded set of rows (whole read, or one block of a scan). keep: the caller's selection over the
-   rows of the view (NULL: all). */
-static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t nkeep, int nthreads, AuraResult **out) {
+   rows of the view (NULL: all). sel (not with keep or a window): the rows of the view to hand out, nsel numbers
+   in the decoded rows, in any order and with repeats (a read by row numbers; NULL: none). */
+static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t nkeep, const int64_t *sel,
+                        int64_t nsel, int nthreads, AuraResult **out) {
     const AuraFile *f = P->f;
     const AuraSchema *s = &f->schema;
     const uint32_t flags = P->o.out_flags;
@@ -1702,6 +1712,13 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         if (cnt != nkeep) { rc = terr(AURA_ERR_ARGS, "the row selection is longer than the rows of the read"); goto done; }
     }
     if ((rc = keep_index(pk, d->np, &pidx, &np)) != AURA_OK) goto done;
+    if (sel && !flat) {
+        /* the asked rows are messages (or rows of a plain table) */
+        pidx = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nsel ? nsel : 1));
+        if (!pidx) { rc = AURA_ERR_NOMEM; goto done; }
+        if (nsel) memcpy(pidx, sel, sizeof(int64_t) * (size_t)nsel);
+        np = nsel;
+    }
     r->ngroups = s->num_groups;
     if (s->num_groups) {
         /* level rows of the kept messages; their counts */
@@ -1713,14 +1730,11 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         if (pidx) {
             start = (int64_t *)malloc(sizeof(int64_t) * (size_t)(d->np + 1));
             if (!start) { rc = AURA_ERR_NOMEM; goto done; }
-            /* the kept counts were moved: rebuild the starts from the kept and dropped rows alike */
-            int64_t acc = 0, k = 0;
+            /* the first level row of every decoded message (the kept counts above are copies) */
+            int64_t acc = 0;
             for (int64_t m = 0; m < d->np; m++) {
                 start[m] = acc;
-                int64_t cm = 0;
-                if (k < np && pidx[k] == m) { for (int g = 0; g < s->num_groups; g++) cm += r->counts[g][k]; k++; }
-                else for (int g = 0; g < s->num_groups; g++) cm += d->gc[g] ? d->gc[g][m] : 0;
-                acc += cm;
+                for (int g = 0; g < s->num_groups; g++) acc += d->gc[g][m];
             }
             start[d->np] = acc;
             nc = 0;
@@ -1732,7 +1746,41 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
                 for (int64_t j = start[pidx[k2]]; j < start[pidx[k2] + 1]; j++) cidx[q++] = j;
             free(start);
         }
-        if (flat) {
+        if (flat && sel) {
+            /* the asked level rows: the message and the group of each, found in the first level rows of the
+               decoded messages (a message without levels starts where the next one does) */
+            int64_t *start = (int64_t *)malloc(sizeof(int64_t) * (size_t)(d->np + 1));
+            fgrp = (uint8_t *)res_alloc(r, (size_t)(nsel ? nsel : 1));
+            fmsg = (int64_t *)ra_alloc(res_al(r), sizeof(int64_t) * (size_t)(nsel ? nsel : 1));
+            cidx = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nsel ? nsel : 1));
+            if (!start || !fgrp || !fmsg || !cidx) { free(start); rc = AURA_ERR_NOMEM; goto done; }
+            const int ng = s->num_groups;
+            int64_t acc = 0;
+            for (int64_t m = 0; m < d->np; m++) {
+                start[m] = acc;
+                for (int g = 0; g < ng; g++) acc += r->counts[g][m];
+            }
+            start[d->np] = acc;
+            if (acc != d->nc) { free(start); rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
+            int64_t m = 0;
+            for (int64_t k2 = 0; k2 < nsel; k2++) {
+                const int64_t j = sel[k2];
+                if (!(m < d->np && start[m] <= j && j < start[m + 1])) { /* else the message of the row before */
+                    int64_t lo = 0, hi = d->np; /* the last message that starts at or before row j */
+                    while (hi - lo > 1) { const int64_t mid = lo + (hi - lo) / 2; if (start[mid] <= j) lo = mid; else hi = mid; }
+                    m = lo;
+                }
+                int64_t off = j - start[m];
+                int g = 0;
+                while (g + 1 < ng && off >= r->counts[g][m]) { off -= r->counts[g][m]; g++; }
+                cidx[k2] = j;
+                fmsg[k2] = m;
+                fgrp[k2] = (uint8_t)g;
+            }
+            free(start);
+            nc = nsel;
+            r->groups = fgrp;
+        } else if (flat) {
             /* every level row of the kept messages: its message and its group; then the caller's selection */
             /* messages of many level rows (snapshot books) repeat their values in runs; short ones (update books)
                gather them by row index, which costs less than a run per message */
@@ -2011,7 +2059,7 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
         bitmaps = blocks_aligned(f, b0, b1);
     if (rc == AURA_OK && !run && b1 > b0) rc = window_runs(f, &P.W, b0, b1, &run);
     if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc, &d);
-    if (rc == AURA_OK) rc = build_result(&P, &d, keep, nkeep, P.o.nthreads, out);
+    if (rc == AURA_OK) rc = build_result(&P, &d, keep, nkeep, NULL, 0, P.o.nthreads, out);
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
     free(run);
     free(keep2);
@@ -2020,10 +2068,377 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     return rc;
 }
 
+/* ---- A read by row numbers (AuraReadOptions.rows) ----------------------------------------------------------
+   The footer has the rows of every block, so no block is read to find a row. The blocks that hold an asked row
+   are decoded once each, on the reader's threads, into a block buffer of the thread, and only the asked rows
+   are copied out of it: the memory of the read is the asked rows and one block per thread, not the touched
+   blocks. What is copied is a small decoded table of its own (Dec), the asked rows of every touched block in
+   file order and each once, which build_result turns into the result with the order and the repeats of the
+   list:
+   - rows that are messages (a plain table, a wide snapshot table, the levels view): the asked messages with
+     their values and level counts, and all their level rows (kept per block until every block is done, since
+     their number is known only then);
+   - rows that are level rows (a book of level updates read as its table): the asked level rows; the messages
+     that own them, each with the counts of its asked rows per side. A block can own at most as many messages
+     as asked rows, so it has that many message places, and the ones it does not use hold no rows. */
+typedef struct {
+    const AuraFile *f;
+    AuraMask        want, exec, f64;
+    int             flat, verify_crc;
+    int64_t         nblk;
+    const int64_t  *blk;   /* the touched blocks, ascending */
+    const int64_t  *u0;    /* nblk + 1: where the asked rows of each start in u (and in the copied table) */
+    const int64_t  *u;     /* the asked rows of each block, counted in the block, ascending, each once */
+    Dec            *d;
+    void          **seg;   /* rows that are messages: 3 per block and column, the level rows of its asked messages */
+    int64_t        *seg_n; /* per block: how many */
+    AuraBlockBuf   *bufs;  /* a block buffer for each thread of the job, taken as the threads start */
+    int             nbufs, taken;
+    int64_t         next;
+    int             rc;
+} PickJob;
+
+/* The value, null and word buffers of the columns of `want` on the axes of `axes` (bit 0 messages, np rows; bit 1
+   level rows, nc rows), laid out one after the other in one allocation that starts at base: one request to the
+   caller's allocator instead of up to three per column, which a binding's allocator is slow at (the Python one
+   takes about 10 microseconds a buffer). Each buffer starts on a multiple of 64 and has 64 bytes after its rows,
+   as rs_alloc gives. base NULL: nothing is set. Returns the bytes of the allocation. */
+static size_t cols_layout(const AuraSchema *s, const AuraMask *want, const uint8_t *is_f64, int axes, int64_t np,
+                          int64_t nc, uint8_t *base, void **data, uint8_t **nulls, int64_t **hi) {
+    size_t off = 0;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *c = &s->columns[i];
+        if (!mask_has(want, i) || !((axes >> c->axis) & 1)) continue;
+        const size_t n = (size_t)(c->axis ? nc : np);
+        const size_t sz[3] = {dec_elem_size(c) * n, (c->column_flags & AURA_COL_NULLABLE) ? n : 0,
+                              col_has_words(c) && !is_f64[i] ? 8 * n : 0};
+        for (int q = 0; q < 3; q++) {
+            if (q && !sz[q]) continue;
+            if (base && q == 0) data[i] = base + off;
+            if (base && q == 1) nulls[i] = base + off;
+            if (base && q == 2) hi[i] = (int64_t *)(void *)(base + off);
+            off += (sz[q] + 63) / 64 * 64 + 64;
+        }
+    }
+    return off;
+}
+
+static inline void pick_copy(void *dst, int64_t at, const void *src, int64_t from, int64_t n, size_t esz) {
+    memcpy((uint8_t *)dst + esz * (size_t)at, (const uint8_t *)src + esz * (size_t)from, esz * (size_t)n);
+}
+
+/* The asked rows of block k of the job, out of its decoded buffer */
+static int pick_block(PickJob *J, int64_t k, const AuraBlockBuf *bb, int64_t *cs) {
+    const AuraSchema *s = &J->f->schema;
+    Dec *d = J->d;
+    const int64_t base = J->u0[k], cnt = J->u0[k + 1] - base, *rows = J->u + base;
+    const int ng = s->num_groups;
+    if (ng) {
+        /* the first level row of every message of the block; the counts come from the file */
+        int64_t acc = 0;
+        for (int64_t m = 0; m < bb->parent_rows; m++) {
+            cs[m] = acc;
+            for (int g = 0; g < ng; g++) {
+                const int64_t c = bb->group_counts[g][m];
+                if (c < 0 || c > bb->child_rows - acc) return terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)");
+                acc += c;
+            }
+        }
+        cs[bb->parent_rows] = acc;
+    }
+    if (!J->flat) {
+        int64_t total = 0;
+        for (int64_t j = 0; j < cnt && ng; j++) total += cs[rows[j] + 1] - cs[rows[j]];
+        if (ng) J->seg_n[k] = total;
+        for (uint32_t i = 0; i < s->num_columns; i++) {
+            if (!mask_has(&J->want, i)) continue;
+            const AuraColumn *c = &s->columns[i];
+            const size_t esz = dec_elem_size(c);
+            const void *src[3] = {bb->cols[i], bb->nulls[i], bb->hi[i]};
+            void *dst[3] = {d->data[i], d->nulls[i], d->hi[i]};
+            const size_t sz[3] = {esz, 1, 8};
+            /* values; null bytes of a nullable column; the words of a column that has them (as dec_read) */
+            const int have[3] = {1, (c->column_flags & AURA_COL_NULLABLE) != 0, col_has_words(c) && !d->form[i]};
+            for (int q = 0; q < 3; q++) {
+                if (!have[q]) continue;
+                if (!c->axis) {
+                    for (int64_t j = 0; j < cnt; j++) pick_copy(dst[q], base + j, src[q], rows[j], 1, sz[q]);
+                    continue;
+                }
+                void *seg = malloc(sz[q] * (size_t)(total ? total : 1));
+                if (!seg) return AURA_ERR_NOMEM;
+                J->seg[(k * (int64_t)s->num_columns + i) * 3 + q] = seg;
+                int64_t at = 0;
+                for (int64_t j = 0; j < cnt; j++) {
+                    const int64_t n = cs[rows[j] + 1] - cs[rows[j]];
+                    pick_copy(seg, at, src[q], cs[rows[j]], n, sz[q]);
+                    at += n;
+                }
+            }
+        }
+        for (int g = 0; g < ng; g++)
+            for (int64_t j = 0; j < cnt; j++) d->gc[g][base + j] = bb->group_counts[g][rows[j]];
+        return AURA_OK;
+    }
+    /* level rows: theirs, then the messages that own them, in the places of the block from `base` on */
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        if (!mask_has(&J->want, i) || !s->columns[i].axis) continue;
+        const size_t esz = dec_elem_size(&s->columns[i]);
+        for (int64_t j = 0; j < cnt; j++) pick_copy(d->data[i], base + j, bb->cols[i], rows[j], 1, esz);
+        if (d->nulls[i]) for (int64_t j = 0; j < cnt; j++) d->nulls[i][base + j] = bb->nulls[i][rows[j]];
+        if (d->hi[i]) for (int64_t j = 0; j < cnt; j++) d->hi[i][base + j] = bb->hi[i][rows[j]];
+    }
+    int64_t m = 0, used = 0;
+    for (int64_t j = 0; j < cnt;) {
+        /* the message of row j (rows ascend, so it is at or after the one before); a row past the last level
+           row the counts give is a damaged file */
+        while (m < bb->parent_rows && cs[m + 1] <= rows[j]) m++;
+        if (m >= bb->parent_rows) return terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)");
+        const int64_t at = base + used++;
+        int64_t g0 = cs[m];
+        for (int g = 0; g < ng; g++) {
+            const int64_t g1 = g0 + bb->group_counts[g][m];
+            int64_t n = 0;
+            while (j < cnt && rows[j] < g1) { n++; j++; }
+            d->gc[g][at] = n;
+            g0 = g1;
+        }
+        for (uint32_t i = 0; i < s->num_columns; i++) {
+            if (!mask_has(&J->want, i) || s->columns[i].axis) continue;
+            pick_copy(d->data[i], at, bb->cols[i], m, 1, dec_elem_size(&s->columns[i]));
+            if (d->nulls[i]) d->nulls[i][at] = bb->nulls[i][m];
+            if (d->hi[i]) d->hi[i][at] = bb->hi[i][m];
+        }
+    }
+    return AURA_OK;
+}
+
+static void *pick_worker(void *arg) {
+    PickJob *J = (PickJob *)arg;
+    const AuraFile *f = J->f;
+    WorkerScratch *ws = tls_ws_take();
+    const int slot = __atomic_fetch_add(&J->taken, 1, __ATOMIC_RELAXED);
+    AuraBlockBuf *bb = slot < J->nbufs ? &J->bufs[slot] : NULL; /* never more threads than the job asked for */
+    int64_t *cs = NULL, cap = 0;
+    int rc = ws && bb ? AURA_OK : AURA_ERR_NOMEM;
+    while (rc == AURA_OK && __atomic_load_n(&J->rc, __ATOMIC_RELAXED) == 0) {
+        const int64_t k = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (k >= J->nblk) break;
+        const int64_t np = f->blocks[J->blk[k]].parent_rows;
+        if (f->schema.num_groups && np + 1 > cap) {
+            free(cs);
+            cap = np + 1;
+            if (!(cs = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap))) { rc = AURA_ERR_NOMEM; break; }
+        }
+        rc = block_decode_into(f, J->blk[k], &J->exec, &J->want, J->verify_crc, 1, bb, ws);
+        if (rc == AURA_OK) rc = pick_block(J, k, bb, cs);
+    }
+    if (rc != AURA_OK) {
+        int z = 0;
+        __atomic_compare_exchange_n(&J->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    free(cs);
+    if (ws) tls_ws_give(ws);
+    return NULL;
+}
+
+static int read_row_list(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
+    ReadPlan P;
+    int64_t b0, b1;
+    int rc = plan_open(f, opt, &P, &b0, &b1);
+    if (rc != AURA_OK) { plan_free(&P); return rc; }
+    const AuraSchema *s = &f->schema;
+    const int64_t nb = f->nblocks, n = (int64_t)P.o.nrows;
+    /* the rows of the view: level rows for a book of level updates read as its table, else messages / rows */
+    const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && book_layout(f) != 2;
+    PickJob J;
+    memset(&J, 0, sizeof J);
+    Dec d;
+    memset(&d, 0, sizeof d);
+    int64_t *first = NULL, *sel = NULL, *u = NULL, *u0 = NULL, *blk = NULL, *fill = NULL;
+    uint8_t *slab = NULL, *slab2 = NULL; /* the buffers of the copied table: messages (and asked level rows); level rows */
+    void *bufmem[64] = {0};              /* the memory of each thread's block buffer */
+    if (P.o.nrows > (uint64_t)INT64_MAX / 64) rc = terr(AURA_ERR_ARGS, "rows= holds too many row numbers");
+    if (rc == AURA_OK) {
+        first = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nb + 1)); /* the first row of every block */
+        sel = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
+        u = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
+        u0 = (int64_t *)calloc((size_t)(nb + 2), sizeof(int64_t));
+        blk = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nb + 1));
+        fill = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nb + 1));
+        if (!first || !sel || !u || !u0 || !blk || !fill) rc = AURA_ERR_NOMEM;
+    }
+    int64_t nblk = 0, total = 0;
+    if (rc == AURA_OK) {
+        for (int64_t b = 0; b < nb; b++) { first[b] = total; total += flat ? f->blocks[b].child_rows : f->blocks[b].parent_rows; }
+        first[nb] = total;
+        /* the block of every asked row (sel, for now), and how many each block is asked for (u0[b + 1]) */
+        int64_t b = 0;
+        for (int64_t k = 0; k < n; k++) {
+            const uint64_t row = P.o.rows[k];
+            if (row >= (uint64_t)total) {
+                rc = terr(AURA_ERR_ARGS, "rows[%lld] is %llu, past the end: the table has %lld rows (numbers 0 to %lld)",
+                          (long long)k, (unsigned long long)row, (long long)total, (long long)total - 1);
+                break;
+            }
+            const int64_t j = (int64_t)row;
+            if (!(first[b] <= j && j < first[b + 1])) { /* else the block of the row before */
+                int64_t lo = 0, hi = nb; /* the last block that starts at or before row j (it is not empty) */
+                while (hi - lo > 1) { const int64_t mid = lo + (hi - lo) / 2; if (first[mid] <= j) lo = mid; else hi = mid; }
+                b = lo;
+            }
+            sel[k] = b;
+            u0[b + 1]++;
+        }
+    }
+    if (rc == AURA_OK) {
+        /* the asked rows of every block, counted in the block: gathered, sorted, each once */
+        for (int64_t b = 0; b < nb; b++) { u0[b + 1] += u0[b]; fill[b] = u0[b]; }
+        for (int64_t k = 0; k < n; k++) u[fill[sel[k]]++] = (int64_t)P.o.rows[k] - first[sel[k]];
+        int64_t w = 0;
+        for (int64_t b = 0; b < nb; b++) {
+            const int64_t a = u0[b], e = u0[b + 1];
+            if (a == e) { fill[b] = -1; continue; }
+            int sorted = 1;
+            for (int64_t q = a + 1; q < e && sorted; q++) sorted = u[q - 1] < u[q];
+            if (!sorted) qsort(u + a, (size_t)(e - a), sizeof(int64_t), cmp_i64);
+            /* each once, moved down to where the block's rows start in the copied table (w <= a) */
+            fill[b] = nblk;
+            blk[nblk] = b;
+            first[nblk] = first[b]; /* nblk <= b: from here on first[] is per touched block, as u0 becomes below */
+            const int64_t w0 = w;
+            for (int64_t q = a; q < e; q++) if (q == a || u[q] != u[q - 1]) u[w++] = u[q];
+            u0[nblk++] = w0;
+        }
+        u0[nblk] = w;
+        total = w;
+        /* where every asked row is in the copied table */
+        int64_t at = 0;
+        for (int64_t k = 0; k < n; k++) {
+            const int64_t t = fill[sel[k]], x = (int64_t)P.o.rows[k] - first[t];
+            int64_t lo = u0[t], hi = u0[t + 1]; /* u[lo] <= x: it is there */
+            if (at + 1 >= lo && at + 1 < hi && u[at + 1] == x) lo = at + 1; /* rows asked in order: the next one */
+            else while (hi - lo > 1) { const int64_t mid = lo + (hi - lo) / 2; if (u[mid] <= x) lo = mid; else hi = mid; }
+            sel[k] = at = lo;
+        }
+        b0 = nblk ? blk[0] : 0;
+        b1 = nblk ? blk[nblk - 1] + 1 : 0;
+        rc = dec_init(&d, s->num_columns, s->num_groups);
+    }
+    if (rc == AURA_OK) {
+        /* the copied table: `total` messages (or level rows and as many message places) */
+        d.al = P.o.allocator;
+        d.np = total;
+        d.nc = flat ? total : 0;
+        J.f = f;
+        J.want = P.want;
+        aura_file_deps_mask(f, &P.want, &J.exec);
+        J.flat = flat;
+        J.verify_crc = P.o.verify_crc;
+        J.nblk = nblk;
+        J.blk = blk;
+        J.u0 = u0;
+        J.u = u;
+        J.d = &d;
+        const size_t rows1 = (size_t)(total ? total : 1);
+        for (uint32_t i = 0; i < s->num_columns; i++)
+            if (mask_has(&P.want, i) && (d.form[i] = decode_form(&s->columns[i], P.o.out_flags)) != 0) mask_set(&J.f64, i);
+        /* the copied table: every buffer but the level counts (which a result may keep) in one allocation; the
+           level rows of asked messages come when every block is done */
+        d.owned = 0;
+        const int axes = flat ? 3 : 1;
+        slab = (uint8_t *)ra_alloc(d.al, cols_layout(s, &P.want, d.form, axes, total, total, NULL, NULL, NULL, NULL) + 64);
+        if (!slab) rc = AURA_ERR_NOMEM;
+        else cols_layout(s, &P.want, d.form, axes, total, total, slab, d.data, d.nulls, d.hi);
+        for (int g = 0; g < s->num_groups && rc == AURA_OK; g++) {
+            if (!(d.gc[g] = (int64_t *)ra_alloc(d.al, 8 * rows1))) rc = AURA_ERR_NOMEM;
+            else memset(d.gc[g], 0, 8 * rows1); /* a message place a block does not use holds no rows */
+        }
+        if (rc == AURA_OK && !flat && s->num_groups && nblk) {
+            J.seg = (void **)calloc((size_t)nblk * s->num_columns * 3, sizeof(void *));
+            J.seg_n = (int64_t *)calloc((size_t)nblk, sizeof(int64_t));
+            if (!J.seg || !J.seg_n) rc = AURA_ERR_NOMEM;
+        }
+        /* a block buffer for every thread the job can have (run_pool_job: no more than blocks, 64 at most), as
+           large as the largest touched block, from the caller's allocator: a memory pool hands the same memory
+           to the next read, where fresh pages from the system cost a read of a 100-column table half its time */
+        int64_t maxp = 1, maxc = 1;
+        for (int64_t k = 0; k < nblk; k++) {
+            if (f->blocks[blk[k]].parent_rows > maxp) maxp = f->blocks[blk[k]].parent_rows;
+            if (f->blocks[blk[k]].child_rows > maxc) maxc = f->blocks[blk[k]].child_rows;
+        }
+        long want_threads = P.o.nthreads > 0 ? P.o.nthreads : sysconf(_SC_NPROCESSORS_ONLN);
+        if (want_threads < 1) want_threads = 4;
+        if (want_threads > 64) want_threads = 64;
+        if (want_threads > nblk) want_threads = (long)nblk;
+        if (rc == AURA_OK && nblk) {
+            J.bufs = (AuraBlockBuf *)calloc((size_t)want_threads, sizeof(AuraBlockBuf));
+            if (!J.bufs) rc = AURA_ERR_NOMEM;
+            const size_t one = cols_layout(s, &P.want, d.form, 3, maxp, maxc, NULL, NULL, NULL, NULL);
+            const size_t counts = ((size_t)maxp * 8 + 63) / 64 * 64 + 64;
+            for (long w = 0; w < want_threads && rc == AURA_OK; w++) {
+                AuraBlockBuf *bb = &J.bufs[w];
+                uint8_t *m = (uint8_t *)ra_alloc(d.al, one + counts * (size_t)s->num_groups + 64);
+                if (!m) { rc = AURA_ERR_NOMEM; break; }
+                J.nbufs = (int)w + 1;
+                bb->cap_parent = maxp; /* block_buf_ensure: large enough for every block of the job */
+                bb->cap_child = maxc;
+                for (uint32_t i = 0; i < s->num_columns; i++) bb->col_is_f64[i] = d.form[i];
+                for (int g = 0; g < s->num_groups; g++) bb->group_counts[g] = (int64_t *)(void *)(m + counts * (size_t)g);
+                cols_layout(s, &P.want, d.form, 3, maxp, maxc, m + counts * (size_t)s->num_groups, bb->cols, bb->nulls, bb->hi);
+                bufmem[w] = m;
+            }
+        }
+    }
+    if (rc == AURA_OK && nblk) {
+        run_pool_job(pick_worker, &J, nblk, P.o.nthreads);
+        rc = J.rc;
+    }
+    if (rc == AURA_OK && J.seg) {
+        /* the level rows of the asked messages, block after block */
+        for (int64_t k = 0; k < nblk; k++) d.nc += J.seg_n[k];
+        slab2 = (uint8_t *)ra_alloc(d.al, cols_layout(s, &P.want, d.form, 2, 0, d.nc, NULL, NULL, NULL, NULL) + 64);
+        if (!slab2) rc = AURA_ERR_NOMEM;
+        else cols_layout(s, &P.want, d.form, 2, 0, d.nc, slab2, d.data, d.nulls, d.hi);
+        for (uint32_t i = 0; i < s->num_columns && rc == AURA_OK; i++) {
+            const AuraColumn *c = &s->columns[i];
+            if (!mask_has(&P.want, i) || !c->axis) continue;
+            void *dst[3] = {d.data[i], d.nulls[i], d.hi[i]};
+            const size_t sz[3] = {dec_elem_size(c), 1, 8};
+            int64_t at = 0;
+            for (int64_t k = 0; k < nblk; k++) {
+                for (int q = 0; q < 3; q++)
+                    if (dst[q]) pick_copy(dst[q], at, J.seg[(k * (int64_t)s->num_columns + i) * 3 + q], 0, J.seg_n[k], sz[q]);
+                at += J.seg_n[k];
+            }
+        }
+    }
+    if (rc == AURA_OK) rc = build_result(&P, &d, NULL, 0, sel, n, P.o.nthreads, out);
+    if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
+    for (int w = 0; w < J.nbufs; w++) ra_free(P.o.allocator, bufmem[w]);
+    free(J.bufs);
+    ra_free(P.o.allocator, slab);
+    ra_free(P.o.allocator, slab2);
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) ra_free(P.o.allocator, d.gc[g]); /* those the result did not keep */
+    if (J.seg) for (int64_t k = 0; k < nblk * (int64_t)s->num_columns * 3; k++) free(J.seg[k]);
+    free(J.seg);
+    free(J.seg_n);
+    free(first);
+    free(sel);
+    free(u);
+    free(u0);
+    free(blk);
+    free(fill);
+    if (d.data) dec_free(&d);
+    plan_free(&P);
+    return rc;
+}
+
 int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     if (!f || !out) return AURA_ERR_ARGS;
     *out = NULL;
     g_last_error[0] = 0;
+    if (opt && opt->rows) return read_row_list(f, opt, out);
     if (!opt || !opt->nwhere) return read_rows(f, opt, NULL, 0, 0, INT64_MAX, out);
     /* the filter columns first; then the wanted columns of the blocks that keep a row */
     RowFilter *F = NULL;
@@ -2055,6 +2470,8 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     s->P.o.allocator = NULL; /* a block's result lives until the next block: the C library's memory */
     if (rc == AURA_OK && s->P.o.view == AURA_VIEW_DEPTH)
         rc = terr(AURA_ERR_ARGS, "a scan reads the table or levels view");
+    if (rc == AURA_OK && s->P.o.rows)
+        rc = terr(AURA_ERR_ARGS, "a scan hands out blocks and takes no row numbers; read them with aura_read");
     if (rc == AURA_OK && s->P.o.view == AURA_VIEW_TABLE && f->schema.num_groups && book_layout(f) != 2) {
         /* a scan of a book hands out its blocks' messages and levels (a wide snapshot table: its rows) */
         s->P.o.view = AURA_VIEW_LEVELS;
@@ -2121,7 +2538,7 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
         /* the filter: its columns of this block, read on their own (a block without a kept row is skipped) */
         if (rc == AURA_OK && s->P.flt) rc = filter_rows(s->P.flt, b, b + 1, &mask, &n, &kept);
         if (rc == AURA_OK && s->P.flt && kept == 0) { free(mask); dec_free(&d); continue; }
-        if (rc == AURA_OK) rc = build_result(&s->P, &d, s->P.flt && kept < n ? mask : NULL, n, 1, &r);
+        if (rc == AURA_OK) rc = build_result(&s->P, &d, s->P.flt && kept < n ? mask : NULL, n, NULL, 0, 1, &r);
         free(mask);
         dec_free(&d);
         if (rc != AURA_OK) return rc;

@@ -68,6 +68,41 @@ where a record mapping exists. A format whose package is not installed is skippe
 filtered scan. Vortex and Lance start runtime threads, so their writers and exactness reads run in a forked child (`fmtset.isolated`): the timing loops fork,
 and a child does not inherit another process's threads.
 
+## Random rows and block size
+
+`aura.read(rows=...)` decodes every block that holds an asked row, whole, and takes the rows: a column of a block is one entropy stream and a book block is
+replayed from its first message, so a block cannot be decoded in part. The cost of a read by row numbers is therefore the decode of the blocks it touches, and
+1,000 random rows of a file of a few million rows touch all of them. Measured on four public files (commit 12e9f9e, AMD Ryzen 7 5800X, files in RAM, one
+pinned core, median of 7 interleaved runs; the machine was shared, load average 17 to 19, so single numbers move by 10% or more between runs):
+
+| file (rows) | block size | file bytes | blocks touched | 1,000 rows, ms | decode of those blocks alone, ms | 1,000 rows, 4 threads, ms |
+|---|---:|---:|---:|---:|---:|---:|
+| t01 trades (1,947,444) | 65,536 | 4,326,634 | 30 of 30 | 23.2 | 25.4 | 12.9 |
+| | 16,384 | 4,428,751 (+2.4%) | 119 of 119 | 26.0 | 24.7 | 9.8 |
+| | 4,096 | 4,770,265 (+10.3%) | 416 of 476 | 24.6 | 26.1 | 7.7 |
+| t03 book updates (5,853,409) | 65,536 | 11,680,388 | 23 of 23 | 92.7 | 84.4 | 52.8 |
+| | 16,384 | 11,777,926 (+0.8%) | 47 of 47 | 75.3 | 75.8 | 43.7 |
+| | 4,096 | 12,326,003 (+5.5%) | 183 of 185 | 75.2 | 69.1 | 25.2 |
+| t12 book updates (3,943,331) | 65,536 | 10,873,160 | 16 of 16 | 54.3 | 56.7 | 32.1 |
+| | 16,384 | 10,938,513 (+0.6%) | 41 of 41 | 58.2 | 49.7 | 23.3 |
+| | 4,096 | 11,969,438 (+10.1%) | 161 of 163 | 51.6 | 51.9 | 16.6 |
+| t07 snapshots, 104 columns (200,000) | 65,536 | 3,854,543 | 4 of 4 | 79.7 | 74.1 | 40.3 |
+| | 16,384 | 4,201,958 (+9.0%) | 13 of 13 | 98.0 | 82.9 | 41.8 |
+| | 4,096 | 5,332,265 (+38.3%) | 49 of 49 | 82.6 | 78.9 | 35.0 |
+
+"Decode of those blocks alone" calls the block decoder on each touched block into buffers that are reused, with no result built. What the table says:
+
+- At the default block size the read is within 10% of the decode of the blocks it touches (from 9% under to 10% over, which is the noise of this
+  machine); in two rows at 16,384 it is 17% and 18% over. It cannot be faster than that decode.
+- Smaller blocks did not make 1,000 random rows cheaper on one thread, because the rows still touch nearly every block; they made the file 1% to 38% larger.
+  With four threads smaller blocks helped the two books (more blocks to spread over the threads), not the wide table.
+- A smaller block size pays for random rows only when the rows asked for leave most blocks untouched: far fewer rows than the file has blocks, or rows that
+  lie close together. The default stays 65,536.
+- A format that can address single values wins this read: in the same harness run Vortex (default) took 5.2, 16.4, 9.3 and 14.4 ms on the four files where
+  Aura took 23.9, 84.3, 61.2 and 71.5 ms (4.6x, 5.1x, 6.6x and 5.0x), Vortex compact 19.0, 74.8, 45.5 and 54.9 ms, Parquet zstd 19 between 89 and 1,108 ms.
+- One column of 1,000 rows costs the decode of that column in the touched blocks: 1.4 ms (t01, a flag column), 55.0 and 37.1 ms (a quantity column of the
+  two books, which replays the book) and 2.0 ms (t07) in that run.
+
 ## Realistic replay scenarios
 
 `scenarios.py` runs `replay_scenarios.c` (Aura replay arrays and DBN records) and `arrow_replay.c` (Arrow arrays) on the update books of a set:

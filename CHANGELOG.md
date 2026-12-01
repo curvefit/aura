@@ -70,6 +70,16 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### API
 
+- Read by row numbers: `aura.read(..., rows=[5, 17, 90])` (`AuraReadOptions.rows`, Rust `ReadBuilder::rows`)
+  returns exactly those rows of the table the same read gives without the list, in the order asked; a number
+  may repeat, a number past the end is an error that names it. The core finds the blocks of the rows in the
+  footer and decodes only those, each once, for the asked columns, on the reader's threads; a block is decoded
+  whole, and the asked rows are copied out of it as it is decoded, so the memory of the read is the rows and one
+  block per thread. 1,000 random rows of the benchmark's files now take 24 to 84 ms on one thread where the 1,000
+  point reads by time that stood in for them took 1.3 to 25.6 s (`bench/README.md`, "Random rows and block size"). It combines with `columns` (and `as_arrow`, `as_float`, `nested`, where the numbers count messages) and
+  is refused with a time range, a row filter, the depth view and a scan, whose rows are not the rows of the
+  table. Blocks that a row filter keeps and that do not touch are now decoded side by side as well. No format
+  change. `aura_blocks_decoded` counts the blocks the reads of a process decoded (for tests).
 - Replay arrays with several values per level (docs/replay.md, "Several values per level"; no format change):
   every level column a book file stores per level (the `STATE` columns: the quantity and, say, an order count or a
   second quantity, up to 8) is a value of the arrays, each with its own width per block. With two or more values

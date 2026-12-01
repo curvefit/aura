@@ -429,6 +429,7 @@ impl File {
             threads: 0,
             verify_crc: true,
             filters: Vec::new(),
+            rows: None,
         }
     }
 }
@@ -793,6 +794,7 @@ pub struct ReadBuilder<'a> {
     threads: usize,
     verify_crc: bool,
     filters: Vec<(String, Vec<FilterValue>)>,
+    rows: Option<Vec<u64>>,
 }
 
 /// Start a read of the file at `path`; the file is opened when the read runs.
@@ -807,6 +809,7 @@ pub fn read(path: impl AsRef<Path>) -> ReadBuilder<'static> {
         threads: 0,
         verify_crc: true,
         filters: Vec::new(),
+        rows: None,
     }
 }
 
@@ -1056,6 +1059,16 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
+    /// Read exactly the rows with these numbers (counted from 0 in the table the read gives without them), in
+    /// the order asked; a number may repeat. Only the blocks that hold an asked row are decoded, each once and
+    /// whole. A number past the end is an error that names it. Combines with [`columns`](ReadBuilder::columns);
+    /// the core refuses it with a [`range`](ReadBuilder::range), a [`filter`](ReadBuilder::filter) and
+    /// [`depth`](ReadBuilder::depth), whose rows are not the rows of the table.
+    pub fn rows(mut self, rows: impl IntoIterator<Item = u64>) -> Self {
+        self.rows = Some(rows.into_iter().collect());
+        self
+    }
+
     fn bound(b: &Bound<TimeBound>, start: bool) -> Result<Option<TimeBound>> {
         Ok(match b {
             Bound::Included(x) => Some(x.clone()),
@@ -1102,6 +1115,15 @@ impl<'a> ReadBuilder<'a> {
             nthreads: self.threads.min(64) as i32,
             verify_crc: self.verify_crc as u8,
             allocator: ptr::null(),
+            // an empty list is still a list: a pointer that is not null
+            rows: self.rows.as_ref().map_or(ptr::null(), |r| {
+                if r.is_empty() {
+                    ptr::NonNull::dangling().as_ptr()
+                } else {
+                    r.as_ptr()
+                }
+            }),
+            nrows: self.rows.as_ref().map_or(0, |r| r.len() as u64),
         };
         let mut r = ptr::null_mut();
         check_last(unsafe { ffi::aura_read(f.ptr, &opt, &mut r) })?;

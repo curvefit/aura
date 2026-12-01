@@ -186,6 +186,9 @@ part = aura.read("ticks.aura", columns=["ts", "price"], where={"symbol": "ES"},
                  start="2023-11-14T22:14:00Z", end="2023-11-14T22:15:00Z")
 print(len(part["ts"]))                   # 121
 
+# Rows by number, in the order asked; only the blocks that hold them are decoded
+some = aura.read("ticks.aura", rows=[90, 5, 17], columns=["price"])
+
 # One block (65,536 rows) at a time, in bounded memory
 total = sum(int(block["qty"].sum()) for block in aura.scan("ticks.aura", columns=["qty"]))
 
@@ -272,6 +275,11 @@ $ aura notes edit ticks.aura --description "ES and NQ ticks, 2026-01-07"
   - `start=` / `end=` skip blocks outside a time range, using the block index.
   - `where={"symbol": "ES"}` resolves text against the dictionary and skips blocks with no match
     before it decodes the other columns.
+  - `rows=[5, 17, 90]` returns exactly those rows (by number, in the order asked) and decodes only
+    the blocks that hold one. A block is decoded whole, so the read costs the blocks it touches:
+    cheap for rows that lie close together, a full decode for 1,000 rows spread over a few million
+    (measured, with the effect of `block_size=`, in `bench/README.md`). Not combined with
+    `start=`/`end=`, `where=` or `depth=`.
   - `aura.scan()` yields one block at a time in bounded memory.
 - **Fits the Python data stack.** Write from dicts of NumPy arrays, Arrow tables, pandas or polars
   frames. Read to NumPy, Arrow or pandas.

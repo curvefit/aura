@@ -299,10 +299,17 @@ int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *value
     return text_build(&J, nthreads);
 }
 
+/* Blocks decoded by the reads of this process (aura_blocks_decoded) */
+static uint64_t g_blocks_decoded;
+uint64_t aura_blocks_decoded(void) { return __atomic_load_n(&g_blocks_decoded, __ATOMIC_RELAXED); }
+
 typedef struct {
     const AuraFile  *file;
     int64_t          b0, b1;
     int64_t          base_p0, base_c0;
+    const int64_t   *list;      /* a read of listed blocks: entry k of [b0, b1) is block list[k], whose rows go to */
+    const int64_t   *list_p0;   /* list_p0[k] / list_c0[k] of the output buffers */
+    const int64_t   *list_c0;
     AuraMask         exec_mask;
     AuraMask         want_mask;
     AuraColOut      *out_cols;
@@ -334,8 +341,9 @@ static void *read_worker(void *arg) {
     const AuraFile *f = J->file;
     for (;;) {
         if (__atomic_load_n(&J->rc, __ATOMIC_RELAXED) != 0) break;
-        int64_t b = __atomic_fetch_add(&J->next_idx, 1, __ATOMIC_RELAXED);
-        if (b >= J->b1) break;
+        const int64_t k = __atomic_fetch_add(&J->next_idx, 1, __ATOMIC_RELAXED);
+        if (k >= J->b1) break;
+        const int64_t b = J->list ? J->list[k] : k;
         const AuraBlockInfo *bi = &f->blocks[b];
         const uint8_t *bptr = f->data + bi->offset;
         if (J->verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32) {
@@ -343,10 +351,12 @@ static void *read_worker(void *arg) {
             __atomic_compare_exchange_n(&J->rc, &z, AURA_ERR_CRC, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
             break;
         }
-        ws->cur_block = b - J->b0;
+        ws->cur_block = k - J->b0;
+        __atomic_fetch_add(&g_blocks_decoded, 1, __ATOMIC_RELAXED);
         int rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                               bi->parent_rows, bi->child_rows, bi->child_row0,
-                              bi->parent_row0 - J->base_p0, bi->child_row0 - J->base_c0,
+                              J->list ? J->list_p0[k] : bi->parent_row0 - J->base_p0,
+                              J->list ? J->list_c0[k] : bi->child_row0 - J->base_c0,
                               &J->exec_mask, &J->want_mask, J->out_cols, J->out_gc,
                               J->dsink, J->use_nt);
         if (rc != AURA_OK) {
@@ -413,6 +423,43 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
         .rc         = AURA_OK
     };
     return run_read_job(&J, nthreads);
+}
+
+/* The same for the n blocks of `blocks` (ascending, each once), one after the other in the buffers: all of them
+   are one job of the pool, so blocks that do not touch decode side by side like a range does */
+static int read_block_list(const AuraFile *f, const int64_t *blocks, int64_t n, const AuraMask *want_mask,
+                           AuraColOut *out_cols, int64_t **out_group_counts, int32_t nthreads, int verify_crc) {
+    if (n <= 0) return AURA_OK;
+    int64_t *at = (int64_t *)malloc(sizeof(int64_t) * 2 * (size_t)n);
+    if (!at) return AURA_ERR_NOMEM;
+    int64_t tot_p = 0, tot_c = 0;
+    for (int64_t k = 0; k < n; k++) {
+        at[k] = tot_p;
+        at[n + k] = tot_c;
+        tot_p += f->blocks[blocks[k]].parent_rows;
+        tot_c += f->blocks[blocks[k]].child_rows;
+    }
+    int n_out_cols = mask_count(want_mask);
+    ReadJob J = {
+        .file       = f,
+        .b0         = 0,
+        .b1         = n,
+        .list       = blocks,
+        .list_p0    = at,
+        .list_c0    = at + n,
+        .want_mask  = *want_mask,
+        .out_cols   = out_cols,
+        .out_gc     = out_group_counts,
+        .dsink      = NULL,
+        .verify_crc = verify_crc,
+        .use_nt     = ((tot_p + tot_c) * 8LL * (n_out_cols ? n_out_cols : 1)) >= NT_THRESH,
+        .next_idx   = 0,
+        .rc         = AURA_OK
+    };
+    aura_file_deps_mask(f, want_mask, &J.exec_mask);
+    int rc = run_read_job(&J, nthreads);
+    free(at);
+    return rc;
 }
 
 int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
@@ -1060,13 +1107,16 @@ struct AuraScanner {
     pthread_cond_t  cv_ready;
 };
 
-static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlockBuf *buf, WorkerScratch *ws) {
-    const AuraFile *f = sc->file;
+/* Block block_idx decoded into buf (its buffers grown to the block), the columns of want_mask; exec_mask: those
+   and the columns they are predicted from (aura_file_deps_mask). big_nt: write the columns of a block of NT_THRESH
+   bytes or more past the cache, as a read of a block range does (for a caller that reads little of them back). */
+static int block_decode_into(const AuraFile *f, int64_t block_idx, const AuraMask *exec_mask, const AuraMask *want_mask,
+                             int verify_crc, int big_nt, AuraBlockBuf *buf, WorkerScratch *ws) {
     const AuraBlockInfo *bi = &f->blocks[block_idx];
     int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
     if (rc != AURA_OK) return rc;
     const uint8_t *bptr = f->data + bi->offset;
-    if (sc->verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
+    if (verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
         return AURA_ERR_CRC;
 
     AuraColOut outs[AURA_MAX_COLUMNS] = {0};
@@ -1076,14 +1126,20 @@ static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlo
         outs[i].out_is_f64 = buf->col_is_f64[i];
         outs[i].hi         = buf->hi[i];
     }
+    __atomic_fetch_add(&g_blocks_decoded, 1, __ATOMIC_RELAXED);
     rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                       bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
-                      &sc->exec_mask, &sc->want_mask, outs, buf->group_counts, NULL, 0);
+                      exec_mask, want_mask, outs, buf->group_counts, NULL,
+                      big_nt && (bi->parent_rows + bi->child_rows) * 8LL * (mask_count(want_mask) ? mask_count(want_mask) : 1) >= NT_THRESH);
     if (rc == AURA_OK) {
         buf->parent_rows = bi->parent_rows;
         buf->child_rows  = bi->child_rows;
     }
     return rc;
+}
+
+static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlockBuf *buf, WorkerScratch *ws) {
+    return block_decode_into(sc->file, block_idx, &sc->exec_mask, &sc->want_mask, sc->verify_crc, 0, buf, ws);
 }
 
 static void *scanner_worker_main(void *arg) {

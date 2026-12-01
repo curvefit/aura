@@ -247,7 +247,7 @@ class AuraReadOptionsC(Structure):
     _fields_ = [("columns", POINTER(c_char_p)), ("ncolumns", c_uint32), ("start", POINTER(AuraValueC)),
                 ("end", POINTER(AuraValueC)), ("where", POINTER(AuraPredicateC)), ("nwhere", c_uint32), ("view", c_uint8),
                 ("depth", c_uint32), ("out_flags", c_uint32), ("nthreads", c_int32), ("verify_crc", c_uint8),
-                ("allocator", POINTER(AuraAllocatorC))]
+                ("allocator", POINTER(AuraAllocatorC)), ("rows", POINTER(ctypes.c_uint64)), ("nrows", ctypes.c_uint64)]
 
 
 class AuraArrayOutC(Structure):

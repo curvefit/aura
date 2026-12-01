@@ -923,7 +923,8 @@ def _values(r: _Result, o: Any) -> np.ndarray:
         a = r.view(o.values, n * (w // 4 if w == 4 else w // 8), np.int32 if w == 4 else np.int64)
         return a if w <= 8 else a.reshape(n, w // 8)
     if t in (T.T_UUID, T.T_FIXED_BINARY):
-        return r.view(o.values, n * int(o.type.fixed_width or 16), np.uint8).reshape(n, -1)
+        w = int(o.type.fixed_width or 16)
+        return r.view(o.values, n * w, np.uint8).reshape(n, w)  # (n, w) also when n is 0
     return r.view(o.values, n * max(int(o.list_size), 1), _NP_TYPE.get(vt, np.int64))
 
 
@@ -1141,8 +1142,13 @@ def _check_threads(threads: Any) -> int:
 
 
 def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags: int, threads: int,
-             verify_crc: bool, keep: list[Any], depth: int = 0, where: Any = None) -> Any:
+             verify_crc: bool, keep: list[Any], depth: int = 0, where: Any = None, rows: Any = None) -> Any:
     o = AuraReadOptionsC()
+    if rows is not None:
+        keep.append(rows)
+        buf = (ctypes.c_uint64 * max(len(rows), 1)).from_buffer(rows) if len(rows) else (ctypes.c_uint64 * 1)()
+        keep.append(buf)
+        o.rows, o.nrows = buf, len(rows)
     if names is not None:
         arr = (c_char_p * max(len(names), 1))(*[n.encode("utf-8") for n in names])
         keep.append(arr)
@@ -1188,9 +1194,10 @@ def _pool_allocator() -> Any:
 
 
 def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, view: int = 0, flags: int = 0,
-               threads: int = 0, verify_crc: bool = True, depth: int = 0, where: Any = None) -> _Result:
+               threads: int = 0, verify_crc: bool = True, depth: int = 0, where: Any = None,
+               rows: Any = None) -> _Result:
     keep: list[Any] = []
-    o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, where)
+    o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, where, rows)
     pool = None
     if pa is not None:
         fi = AuraFileInfoC()
@@ -1203,6 +1210,20 @@ def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, v
     if rc != 0:
         raise _read_error(rc)
     return _Result(f.lib, ptr, flags, pool=pool)
+
+
+def _row_numbers(rows: Any) -> Any:
+    """rows= as the core's list: a writable uint64 array (a copy unless it already is one)."""
+    a = np.asarray(rows)
+    if a.ndim != 1:
+        raise TypeError("rows must be a 1-D sequence of row numbers")
+    if a.size == 0:
+        return np.zeros(0, dtype=np.uint64)
+    if a.dtype.kind not in "iu":
+        raise TypeError(f"rows must be whole numbers, got dtype {a.dtype}")
+    if a.dtype.kind == "i" and int(a.min()) < 0:
+        raise ValueError(f"rows must be 0 or more, got {int(a.min())} (row numbers do not count from the end)")
+    return np.array(a, dtype=np.uint64, order="C")
 
 
 def _flags(as_arrow: bool, as_float: bool) -> int:
@@ -1284,6 +1305,7 @@ def read(
     start: Any = None,
     end: Any = None,
     where: Mapping[str, Any] | None = None,
+    rows: Any = None,
     depth: int | None = None,
     as_arrow: bool = False,
     as_float: bool = True,
@@ -1312,6 +1334,13 @@ def read(
     where:     row equality / membership filters ``{column_name: value_or_values}`` (ANDed across keys).
                A sequence, set or 1-D array matches any listed value; ``None`` matches nulls. Blocks
                without a matching row are not decoded for the other columns.
+    rows:      row numbers to read (a list or a NumPy integer array, counted from 0): the result holds
+               exactly those rows of the table the same read returns without ``rows``, in the order asked;
+               a number may repeat. Only the blocks that hold an asked row are decoded, each once and
+               whole, so a read costs the blocks it touches (``block_size`` rows each, set at write time).
+               A number past the end raises ``ValueError``. Combines with ``columns``, ``as_arrow``,
+               ``as_float`` and ``nested`` (then the numbers count messages); not with ``start``/``end``,
+               ``where``, ``depth`` or ``replay``, whose rows are not the rows of the table.
     depth:     for order-book files, return the top ``depth`` (1..64) resting levels after every message
                instead of the update rows: the time column (under its own name; absent when the file
                has none) and ``bid_px``, ``bid_qty``, ``ask_px``, ``ask_qty`` as ``(messages, depth)``
@@ -1350,9 +1379,11 @@ def read(
     if where is not None and not isinstance(where, Mapping):
         raise TypeError("where must be a mapping of {column_name: value_or_values}")
     threads = _check_threads(threads)
+    if rows is not None:
+        rows = _row_numbers(rows)
     with _File(source, verify_crc) as f:
         if replay:
-            if depth is not None or columns is not None or where is not None or nested or as_arrow:
+            if depth is not None or columns is not None or where is not None or nested or as_arrow or rows is not None:
                 raise ValueError("replay=True returns its own arrays and cannot be combined with other read options")
             return _read_replay(f, start, end, threads, verify_crc)
         if depth is not None:
@@ -1363,7 +1394,7 @@ def read(
                     "depth= returns its own arrays and cannot be combined with columns=, where=, nested= or as_arrow="
                 )
             r = _core_read(f, None, start, end, view=AURA_VIEW_DEPTH, depth=int(depth), threads=threads,
-                           verify_crc=verify_crc, flags=_flags(False, as_float))
+                           verify_crc=verify_crc, flags=_flags(False, as_float), rows=rows)
             return _wrap(f, r, False)
         # a book of updates or a wide snapshot table reads as the table it was (the core rebuilds it); a book's
         # messages and levels apart with nested=True, or for a book written as messages and levels
@@ -1372,7 +1403,8 @@ def read(
         keep: list[Any] = []
         preds = _predicates(where, keep) if where else None
         r = _core_read(f, list(columns) if columns is not None else None, start, end, view=view,
-                       flags=_flags(as_arrow, as_float), threads=threads, verify_crc=verify_crc, where=preds)
+                       flags=_flags(as_arrow, as_float), threads=threads, verify_crc=verify_crc, where=preds,
+                       rows=rows)
         result = _wrap(f, r, as_arrow)
         if levels and (columns is None or _counts):
             for g in range(f.ngroups):
