@@ -1108,9 +1108,10 @@ struct AuraScanner {
 };
 
 /* Block block_idx decoded into buf (its buffers grown to the block), the columns of want_mask; exec_mask: those
-   and the columns they are predicted from (aura_file_deps_mask) */
+   and the columns they are predicted from (aura_file_deps_mask). big_nt: write the columns of a block of NT_THRESH
+   bytes or more past the cache, as a read of a block range does (for a caller that reads little of them back). */
 static int block_decode_into(const AuraFile *f, int64_t block_idx, const AuraMask *exec_mask, const AuraMask *want_mask,
-                             int verify_crc, AuraBlockBuf *buf, WorkerScratch *ws) {
+                             int verify_crc, int big_nt, AuraBlockBuf *buf, WorkerScratch *ws) {
     const AuraBlockInfo *bi = &f->blocks[block_idx];
     int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
     if (rc != AURA_OK) return rc;
@@ -1128,7 +1129,8 @@ static int block_decode_into(const AuraFile *f, int64_t block_idx, const AuraMas
     __atomic_fetch_add(&g_blocks_decoded, 1, __ATOMIC_RELAXED);
     rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                       bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
-                      exec_mask, want_mask, outs, buf->group_counts, NULL, 0);
+                      exec_mask, want_mask, outs, buf->group_counts, NULL,
+                      big_nt && (bi->parent_rows + bi->child_rows) * 8LL * (mask_count(want_mask) ? mask_count(want_mask) : 1) >= NT_THRESH);
     if (rc == AURA_OK) {
         buf->parent_rows = bi->parent_rows;
         buf->child_rows  = bi->child_rows;
@@ -1137,7 +1139,7 @@ static int block_decode_into(const AuraFile *f, int64_t block_idx, const AuraMas
 }
 
 static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlockBuf *buf, WorkerScratch *ws) {
-    return block_decode_into(sc->file, block_idx, &sc->exec_mask, &sc->want_mask, sc->verify_crc, buf, ws);
+    return block_decode_into(sc->file, block_idx, &sc->exec_mask, &sc->want_mask, sc->verify_crc, 0, buf, ws);
 }
 
 static void *scanner_worker_main(void *arg) {
