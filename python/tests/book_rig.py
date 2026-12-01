@@ -460,7 +460,7 @@ def _check_at(lib: Any, rp: Any, rep: dict[str, Any], tops: list, nv: int, clock
               skip: int, what: str) -> None:
     """aura_replay_book_at on a new book (after `skip` messages by aura_replay_book_messages): every ask against the
     top after the last message whose time is not above it, found by a plain walk"""
-    flat = [(b, t) for b, (_, mt) in enumerate(tops) for t in mt]
+    flat, asks = [(b, t) for b, (_, mt) in enumerate(tops) for t in mt], np.ascontiguousarray(asks, np.int64)
     skip = min(skip, len(rep["blocks"][0]["groups_rows"]))
     g, want = skip, []
     for t in asks.tolist():
@@ -591,6 +591,8 @@ def check_backtest(f: CoreFile, rep: dict[str, Any], tops: list, rows: list, wha
                     _check_at(lib, rp, rep, tops, nv, clock, asks, skip, f"{what} clock {ci} skip {skip}")
                 dense = np.sort(np.repeat(asks[: n // 16], 40))   # many asks per message: the fills
                 _check_at(lib, rp, rep, tops, nv, clock, dense, 0, f"{what} clock {ci} dense")
+                for step in (5, 23, 211):                          # few asks per message: the search per ask
+                    _check_at(lib, rp, rep, tops, nv, clock, asks[step // 2::step], step % 4, f"{what} clock {ci} one ask in {step}")
     finally:
         for bk in books:
             if bk:

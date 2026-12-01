@@ -734,6 +734,7 @@ struct AuraReplayBook {
     uint32_t         *sg;      /* the message of every row of a step (the changed rows with their messages) */
     uint32_t         *sc, *so; /* at a list of times: the asks before message j of a run; the run's messages at or
                                   before each ask */
+    int64_t          *sp;      /* at a list of times: the running maximum of a run's message times */
 };
 
 /* Rows of that scratch. 1,024 rows are 16 KB of tops for a book with one value (4 arrays of 4 bytes), half of a
@@ -815,7 +816,7 @@ int aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out) {
     b->bk = replay_alloc(8 * (size_t)(maxl + 16));
     /* the scratch: 6 arrays of tops and the message ends, each with 8 entries in front of entry 0 */
     const size_t sn = RB_CHUNK + 16;
-    b->smem = replay_alloc(48 * sn);
+    b->smem = replay_alloc(56 * sn);
     if (!b->bk || !b->smem) { free(b->bk); free(b->smem); free(b); return AURA_ERR_NOMEM; }
     uint8_t *sm = (uint8_t *)b->smem;
     b->sq0 = sm + 64;
@@ -828,6 +829,7 @@ int aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out) {
     b->sg = (uint32_t *)(sm + 36 * sn);
     b->sc = (uint32_t *)(sm + 40 * sn);
     b->so = (uint32_t *)(sm + 44 * sn);
+    b->sp = (int64_t *)(sm + 48 * sn);
     b->r = r;
     b->vals = r->nv;
     b->avx2 = isa() >= ISA_AVX2;
@@ -1355,6 +1357,37 @@ static int64_t rbook_merge(AuraReplayBook *b, const int64_t *tm, int64_t mm, con
     return x - a;
 }
 
+/* The same for asks that are few against the messages: so[i] by a search with a fixed number of steps for each ask
+   (one ask's search does not wait for another's), over the running maximum of the run's times: the walk stops at
+   the first message above the ask, so a time below an earlier one counts as the earlier one. An ask at or after
+   the run's last message is the next run's. *msgs: the messages at or before the last ask placed, or all. */
+static int64_t rbook_rank(AuraReplayBook *b, const int64_t *tm, int64_t mm, const int64_t *times, int64_t a, int64_t n,
+                          int64_t *msgs) {
+    int64_t *pm = b->sp, top = INT64_MIN;
+    for (int64_t j = 0; j < mm; j++) {
+        top = tm[j] > top ? tm[j] : top;
+        pm[j] = top;
+    }
+    const int64_t aend = n - a < RB_CHUNK ? n : a + RB_CHUNK;
+    uint32_t *so = b->so;
+    int64_t x = a, most = 0;
+    for (; x < aend; x++) {
+        const int64_t t = times[x];
+        int64_t lo = 0;
+        for (int64_t len = mm; len > 1;) { /* the count of messages at or before the ask is in lo .. lo + len */
+            const int64_t half = len >> 1;
+            lo += pm[lo + half - 1] <= t ? half : 0;
+            len -= half;
+        }
+        lo += pm[lo] <= t;
+        if (lo == mm) break;
+        so[x - a] = (uint32_t)lo;
+        most = lo > most ? lo : most; /* the last ask's when the asks are sorted */
+    }
+    *msgs = x < aend ? mm : most;
+    return x - a;
+}
+
 int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, const int64_t *times, int64_t n,
                             const AuraTops *out, int64_t *block) {
     if (!b || n < 0 || !message_time || (!times && n) || !out || !rtops_ok(b, out) || b->r->nblocks == 0)
@@ -1369,7 +1402,11 @@ int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, cons
     while (more && a < n && b->grp < o->groups) {
         int64_t mm = rbook_run(b, RB_CHUNK), J;
         const int single = mm == 0;
-        const int64_t A = rbook_merge(b, message_time + o->group0 + b->grp, single ? 1 : mm, times, a, n, &J);
+        const int64_t *tm = message_time + o->group0 + b->grp;
+        /* fewer asks than half the run's messages (the ask that far ahead is past the run): the search per ask,
+           else the step per message */
+        const int few = !single && (a + (mm >> 1) >= n || times[a + (mm >> 1)] >= tm[mm - 1]);
+        const int64_t A = few ? rbook_rank(b, tm, mm, times, a, n, &J) : rbook_merge(b, tm, single ? 1 : mm, times, a, n, &J);
         if (single) { /* a message applied alone: the asks before it, the message, the asks after it */
             const int64_t c0 = J ? (int64_t)b->sc[0] : A;
             rbook_state(b, b->sb, b->sa, b->sq0, b->sq1, b->ss0, b->ss1, -1, w64);
@@ -1382,7 +1419,7 @@ int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, cons
         } else {
             rbook_run_apply(b, J, 1); /* the scratch: the tops after every row of the first J messages */
             const uint32_t *se = b->se;
-            if (A >= 8 * J) { /* many asks per message: each message's asks are one fill (8 entries a store) */
+            if (!few && A >= 8 * J) { /* many asks per message: each message's asks are one fill (8 entries a store) */
                 int64_t prev = 0;
                 for (int64_t j = 0; j <= J; j++) {
                     const int64_t c = j < J ? (int64_t)b->sc[j] : A;
