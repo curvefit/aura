@@ -1616,6 +1616,7 @@ int main(int argc, char **argv) {
                     free(sc); free(sq);
                 }
                 g_prep = NULL;
+                if (!scen_wanted(scen, "aura") || !scen_wanted(scen, "dbn_plain") || !scen_wanted(scen, "dbn_optimised")) continue; /* --only left a line out: no check */
                 fprintf(stderr, "          check %s K=%d: interleaved against one symbol after the other: aura %s, dbn_plain %s%s\n", scen, K, cka == seqa ? "equal" : "DIFFERENT",
                         ckp == seqp ? "equal" : "DIFFERENT", fast_ok ? (ckf == seqf ? ", dbn_optimised equal" : ", dbn_optimised DIFFERENT") : "");
                 s6_ok &= cka == seqa && ckp == seqp && (!fast_ok || ckf == seqf);
