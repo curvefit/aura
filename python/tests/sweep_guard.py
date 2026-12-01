@@ -1,5 +1,6 @@
 """The loop of a seed sweep (book_rig.sweep, book_values.sweep): one seed per task in worker processes, a progress
-line every 100 seeds, and a time limit per seed, so a sweep that hangs or loses a worker says which seed it was on
+line every 100 seeds (with the memory the machine has left and the seeds whose worker held the most), and a time
+limit per seed, so a sweep that hangs or loses a worker says which seed it was on
 and how to run that seed alone instead of ending without a word.
 
 A worker that passes the limit prints the seed, the command that reruns it and the stack of every thread, then
@@ -46,11 +47,31 @@ class _Guarded:
         timer.start()
         # the backstop: a C thread that needs no interpreter lock prints the stacks and exits a little later
         faulthandler.dump_traceback_later(SEED_SECONDS + 15, exit=True, file=sys.stderr)
+        _peak_reset()
         try:
-            return self.fn(job)
+            return (*self.fn(job), _peak_mib())
         finally:
             timer.cancel()
             faulthandler.cancel_dump_traceback_later()
+
+
+def _peak_reset() -> None:
+    """Start this process's peak of resident memory again (Linux), so the next reading is one seed's own"""
+    try:
+        Path("/proc/self/clear_refs").write_text("5")
+    except OSError:
+        pass
+
+
+def _peak_mib() -> int:
+    """The peak of this process's resident memory since the last reset, in MiB (0 where /proc does not say)"""
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return 0
 
 
 def _machine(d: Path) -> str:
@@ -77,6 +98,7 @@ def results(fn: Callable[[tuple], tuple], jobs: list[tuple], procs: int, rerun: 
     t0 = time.time()
     left = {j[0] for j in jobs}
     done = failing = 0
+    heavy: list[tuple[int, int]] = []  # (peak MiB, seed) of the seeds whose worker held the most memory
     print(f"[{name}] {len(jobs)} seeds from {jobs[0][0] if jobs else '-'} on {procs} processes, "
           f"AURA_ISA={os.environ.get('AURA_ISA', 'auto')}, limit {SEED_SECONDS:.0f} s per seed, {_machine(d)}", flush=True)
     guarded = _Guarded(fn, rerun)
@@ -84,7 +106,7 @@ def results(fn: Callable[[tuple], tuple], jobs: list[tuple], procs: int, rerun: 
         it = pool.imap_unordered(guarded, jobs, chunksize=1)
         while left:
             try:
-                seed, err, info = it.next(timeout=SEED_SECONDS + 45)
+                seed, err, info, peak = it.next(timeout=SEED_SECONDS + 45)
             except mp.TimeoutError:
                 out = sorted(left)
                 msg = (f"[{name}] no seed finished for {SEED_SECONDS + 45:.0f} s after {done}/{len(jobs)} seeds and "
@@ -96,6 +118,7 @@ def results(fn: Callable[[tuple], tuple], jobs: list[tuple], procs: int, rerun: 
                 raise SystemExit(msg) from None
             left.discard(seed)
             done += 1
+            heavy = sorted(heavy + [(peak, seed)], reverse=True)[:5]
             if err is not None:
                 failing += 1
                 print(f"[{name}] FAIL seed {seed}: {err}\n[{name}]   run it alone with: {rerun.format(seed=seed)}",
@@ -103,4 +126,5 @@ def results(fn: Callable[[tuple], tuple], jobs: list[tuple], procs: int, rerun: 
             yield seed, err, info
             if done % PROGRESS_EVERY == 0 or done == len(jobs):
                 print(f"[{name}] {done}/{len(jobs)} seeds, {failing} failing, {time.time() - t0:.0f} s elapsed, "
-                      f"{_machine(d)}", flush=True)
+                      f"{_machine(d)}; most memory in one worker: "
+                      + ", ".join(f"seed {s_} {p_} MiB" for p_, s_ in heavy), flush=True)

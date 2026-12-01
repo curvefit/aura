@@ -330,9 +330,11 @@ def helper_rows(f: CoreFile, step: int) -> list[tuple[np.ndarray, ...]]:
     return out
 
 
-def loop_replay(rep: dict[str, Any]) -> tuple[list, list]:
+def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
     """An independent replay of the arrays (heaps, no batches): the best (index, size) of each side after every
-    row, per block, and the whole book after every group as ([(price, size)] bids, asks), best first."""
+    row, per block, and the whole book after every group as ([(price, size)] bids, asks), best first. With on_book
+    each book is handed to on_book(book) and not kept: the books of a deep case after every one of its messages
+    are gigabytes of tuples (1,200 levels a side after 15,000 messages held 5.6 GB in one sweep worker)."""
     import heapq
     rows, books, gr = [], [], rep["group_rows"]
     for o in rep["blocks"]:
@@ -358,8 +360,11 @@ def loop_replay(rep: dict[str, Any]) -> tuple[list, list]:
                 r += 1
             while ci < len(cg) and cg[ci] == g - int(o["group0"]):
                 bk[cx[ci]], ci = 0, ci + 1
-            books.append(tuple([(int(px[i]), bk[i]) for i in sorted(i for i in set(h) if bk[i] > 0)]
-                               for h in heaps))
+            book = tuple([(int(px[i]), bk[i]) for i in sorted(i for i in set(h) if bk[i] > 0)] for h in heaps)
+            if on_book is None:
+                books.append(book)
+            else:
+                on_book(book)
         rows.append(out)
     return rows, books
 
@@ -424,7 +429,23 @@ def check_replay(case: G.Case, path: Path, f: CoreFile, messages: list | None = 
     rep = aura.read(path, replay=True)
     for b, o in enumerate(rep["blocks"]):
         o["groups_rows"] = rep["group_rows"][int(o["group0"]):int(o["group0"]) + f.block_rows[b][1]]
-    rows, books = loop_replay(rep)
+    # the loop's book after every message against the naive book, one message at a time (neither list is kept)
+    fp, fq = 10 ** (case.scale_px - f.px_scale), 10 ** (case.scale_q - f.q_scale)
+    nb_ = N.NaiveBook()
+    seen = [0]
+
+    def same_book(book: tuple) -> None:
+        m = seen[0]
+        assert m < len(msgs), f"seed {case.seed}: more groups than the {len(msgs)} messages"
+        nb_.apply_message(*msgs[m])
+        nbids, nasks = nb_.levels()
+        got = ([(p * fp, q * fq) for p, q in book[0]], [(p * fp, q * fq) for p, q in book[1]])
+        want = ([x for x in nbids if x[1] > 0], [x for x in nasks if x[1] > 0])
+        assert got == want, f"seed {case.seed} message {m}: replay arrays {got[0][:3]}|{got[1][:3]} vs naive {want[0][:3]}|{want[1][:3]}"
+        seen[0] = m + 1
+
+    rows, _ = loop_replay(rep, same_book)
+    assert seen[0] == len(msgs), f"seed {case.seed}: {seen[0]} groups vs {len(msgs)} messages"
     for step in (1, 37, 1 << 20):
         core = helper_rows(f, step)
         for b, (got, want) in enumerate(zip(core, rows)):
@@ -433,17 +454,6 @@ def check_replay(case: G.Case, path: Path, f: CoreFile, messages: list | None = 
                 bad = np.nonzero(got[j].astype(np.int64) != w[:, j])[0]
                 assert not bad.size, (f"seed {case.seed} block {b} row {bad[0]} (step {step}): helper {name} "
                                       f"{got[j][bad[0]]} vs loop {w[bad[0], j]}")
-    fp, fq = 10 ** (case.scale_px - f.px_scale), 10 ** (case.scale_q - f.q_scale)
-    nb_ = N.NaiveBook()
-    naive = []
-    for clear, events in msgs:
-        nb_.apply_message(clear, events)
-        naive.append(nb_.levels())
-    assert len(books) == len(naive), f"seed {case.seed}: {len(books)} groups vs {len(naive)} messages"
-    for m, ((bids, asks), (nbids, nasks)) in enumerate(zip(books, naive)):
-        got = ([(p * fp, q * fq) for p, q in bids], [(p * fp, q * fq) for p, q in asks])
-        want = ([x for x in nbids if x[1] > 0], [x for x in nasks if x[1] > 0])
-        assert got == want, f"seed {case.seed} message {m}: replay arrays {got[0][:3]}|{got[1][:3]} vs naive {want[0][:3]}|{want[1][:3]}"
 
 
 def run_case(case: G.Case, d: Path, *, window: bool = True) -> dict[str, Any]:
