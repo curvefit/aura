@@ -796,9 +796,14 @@ int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len) {
             goto done;
         }
     }
-    if (validate_schema(s) != AURA_OK || validate_derived(s, derived, nd) != AURA_OK) {
-        terr(AURA_ERR_PLAN, "plan text: the columns do not form a valid plan (the rules are in docs/SPEC.md 3.4: a kind its "
-             "type allows, a predictor with the references it needs, references of a kind it can read)");
+    if (validate_schema(s) != AURA_OK) {
+        terr(AURA_ERR_PLAN, "plan text: the columns do not form a valid plan: %s (the rules are in docs/SPEC.md 3.4)",
+             g_schema_why[0] ? g_schema_why : "the schema does not hold");
+        goto done;
+    }
+    if (validate_derived(s, derived, nd) != AURA_OK) {
+        terr(AURA_ERR_PLAN, "plan text: the derived lines do not fit the book's columns (positions, names, the side's "
+             "two values, or the level columns of a wide snapshot table; docs/SPEC.md 7.9)");
         goto done;
     }
     rc = plan_bytes_write(s, derived, plan, len);

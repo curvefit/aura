@@ -132,17 +132,26 @@ static int logical_params_ok(const AuraLogical *lg) {
     return 1;
 }
 
+/* Why the last validate_schema on this thread failed: the column and the rule (plan text errors name them) */
+static _Thread_local char g_schema_why[240];
+static int vs_fail(const AuraSchema *s, int i, const char *rule) {
+    if (i >= 0 && s && (uint32_t)i < s->num_columns)
+        snprintf(g_schema_why, sizeof g_schema_why, "column '%.63s': %s", s->columns[i].name, rule);
+    else snprintf(g_schema_why, sizeof g_schema_why, "%s", rule);
+    return AURA_ERR_SCHEMA;
+}
+
 static int validate_logical(const AuraSchema *s) {
     uint64_t seen[2 * AURA_MASK_WORDS] = {0}; /* positions of the stored and the derived columns */
     const uint32_t npos = s->num_columns + s->num_derived;
-    if (s->num_derived > AURA_MAX_COLUMNS) return 0;
+    if (s->num_derived > AURA_MAX_COLUMNS) return !vs_fail(s, -1, "more derived columns than the format holds");
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         const AuraLogical *lg = &sl->logical;
         uint8_t t = lg->type, k = sl->phys_kind, sc = sl->scale, fl = sl->column_flags;
-        if (sl->position >= npos || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return 0;
+        if (sl->position >= npos || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return !vs_fail(s, (int)(i), "its pos= is out of range or used twice");
         seen[sl->position >> 6] |= 1ULL << (sl->position & 63);
-        if (!logical_params_ok(lg) || (t == AURA_T_DECIMAL && lg->dec_scale != sc)) return 0;
+        if (!logical_params_ok(lg) || (t == AURA_T_DECIMAL && lg->dec_scale != sc)) return !vs_fail(s, (int)(i), "its type's parameters are not valid (a decimal's scale must be its type's scale)");
         /* the stored kind the type allows */
         int ok;
         switch (t) {
@@ -165,55 +174,56 @@ static int validate_logical(const AuraSchema *s) {
             int text = t == AURA_T_STRING || t == AURA_T_BINARY || (t == AURA_T_FIXED_BINARY && lg->fixed_width != 16);
             if (!text || sl->text_form > AURA_TEXT_UUID || !(fl & AURA_COL_EXCEPTIONS) || sl->axis != 0 ||
                 (fl & ~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE)) || sc != 0)
-                return 0;
+                return !vs_fail(s, (int)(i), "a text form needs a text type, exceptions, the parent axis and scale 0");
             if (sl->text_form == AURA_TEXT_UUID ? (k != AURA_KIND_BYTES16 || sl->text_arg > AURA_UUID_HEX_UPPER)
                                                 : k != AURA_KIND_INT64)
-                return 0;
+                return !vs_fail(s, (int)(i), "a text form's kind: int64 for int and template, bytes16 for uuid");
             if (sl->text_form == AURA_TEXT_TEMPLATE) {
                 uint8_t w = sl->text_arg, nd = sl->text_ndig;
-                if (w < 1 || w > 64 || nd < 1 || nd > 18) return 0;
+                if (w < 1 || w > 64 || nd < 1 || nd > 18) return !vs_fail(s, (int)(i), "a template has 1 .. 64 bytes and 1 .. 18 digit positions");
                 for (uint8_t d = 0; d < nd; d++)
                     if (sl->text_pos[d] >= w || (d && sl->text_pos[d] <= sl->text_pos[d - 1]) ||
                         sl->text_lit[sl->text_pos[d]] != '0')
-                        return 0;
+                        return !vs_fail(s, (int)(i), "a template's digit positions rise inside the layout, each on a '0'");
             } else if (sl->text_ndig || (sl->text_form == AURA_TEXT_INT && sl->text_arg)) {
-                return 0;
+                return !vs_fail(s, (int)(i), "only a template has digit positions");
             }
             if (t == AURA_T_FIXED_BINARY && sl->text_form == AURA_TEXT_TEMPLATE && lg->fixed_width != sl->text_arg)
-                return 0;
+                return !vs_fail(s, (int)(i), "a fixed-width template is as wide as the type");
         } else if (!ok || sl->text_arg || sl->text_ndig) {
-            return 0;
+            return !vs_fail(s, (int)(i), "its kind or scale is not one its type allows (float64: kind=float64; float32: a decimal scale or the bits as int64 with f32; integers, dates, times: int64 at scale 0; text: str)");
         }
-        if ((fl & AURA_COL_F32) && t != AURA_T_FLOAT32) return 0;
+        if ((fl & AURA_COL_F32) && t != AURA_T_FLOAT32) return !vs_fail(s, (int)(i), "the flag f32 is for float32 columns");
     }
     return 1;
 }
 
 static int validate_schema(const AuraSchema *s) {
-    if (!s || s->num_columns == 0 || s->num_columns > AURA_MAX_COLUMNS) return AURA_ERR_SCHEMA;
-    if (s->num_groups > AURA_MAX_GROUPS) return AURA_ERR_SCHEMA;
+    g_schema_why[0] = 0;
+    if (!s || s->num_columns == 0 || s->num_columns > AURA_MAX_COLUMNS) return vs_fail(s, -1, "a plan has 1 to the format's maximum columns");
+    if (s->num_groups > AURA_MAX_GROUPS) return vs_fail(s, -1, "too many groups");
     int has_child = 0;
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
-        if (sl->phys_kind > AURA_KIND_STR) return AURA_ERR_SCHEMA;
-        if (sl->axis > 1) return AURA_ERR_SCHEMA;
+        if (sl->phys_kind > AURA_KIND_STR) return vs_fail(s, (int)(i), "unknown kind");
+        if (sl->axis > 1) return vs_fail(s, (int)(i), "axis is 0 or 1");
         if (sl->axis == 1) has_child = 1;
-        if (sl->scale > 18 && sl->scale != 255) return AURA_ERR_SCHEMA;
-        if (sl->pred_op > AURA_OP_FOLLOW && sl->pred_op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
-        if (sl->ref_a != AURA_NO_COLUMN && sl->ref_a >= i) return AURA_ERR_SCHEMA;
-        if (sl->ref_b != AURA_NO_COLUMN && sl->ref_b >= i) return AURA_ERR_SCHEMA;
-        if (sl->ctx_column != AURA_NO_COLUMN && sl->ctx_column >= i) return AURA_ERR_SCHEMA;
-        if (sl->cond_column != AURA_NO_COLUMN && sl->cond_column >= i) return AURA_ERR_SCHEMA;
+        if (sl->scale > 18 && sl->scale != 255) return vs_fail(s, (int)(i), "scale is 0 .. 18 or raw");
+        if (sl->pred_op > AURA_OP_FOLLOW && sl->pred_op != AURA_OP_AUTO) return vs_fail(s, (int)(i), "unknown predictor");
+        if (sl->ref_a != AURA_NO_COLUMN && sl->ref_a >= i) return vs_fail(s, (int)(i), "a predictor refers only to columns on earlier lines (a plan's line order is its storage order)");
+        if (sl->ref_b != AURA_NO_COLUMN && sl->ref_b >= i) return vs_fail(s, (int)(i), "a predictor refers only to columns on earlier lines (a plan's line order is its storage order)");
+        if (sl->ctx_column != AURA_NO_COLUMN && sl->ctx_column >= i) return vs_fail(s, (int)(i), "a context reads only a column on an earlier line (a plan's line order is its storage order)");
+        if (sl->cond_column != AURA_NO_COLUMN && sl->cond_column >= i) return vs_fail(s, (int)(i), "cond= names only a column on an earlier line");
         if ((sl->column_flags & AURA_COL_NULLABLE) && (sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE))
-            return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(i), "a ladder or state column cannot be nullable");
         if (sl->column_flags & ~(AURA_COL_UNSIGNED | AURA_COL_NULLABLE | AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1 |
                                AURA_COL_SNAP_CLEAR | AURA_COL_EXCEPTIONS | AURA_COL_F32))
-            return AURA_ERR_SCHEMA;
-        if ((sl->column_flags & AURA_COL_F32) && sl->phys_kind != AURA_KIND_INT64) return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(i), "unknown flag");
+        if ((sl->column_flags & AURA_COL_F32) && sl->phys_kind != AURA_KIND_INT64) return vs_fail(s, (int)(i), "the flag f32 is for kind=int64");
         if (sl->pred_op == AURA_OP_FLOAT_EXPR &&  /* a raw double, or float32 bits */
             !((sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale == 255) ||
               (sl->phys_kind == AURA_KIND_INT64 && (sl->column_flags & AURA_COL_F32))))
-            return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(i), "float_expr reads a raw double (kind=float64 scale=raw) or float32 bits");
         /* Exceptions patch the values of a decimal float or an integer column; a book, omit or time column
            reads ticks */
         if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
@@ -221,12 +231,12 @@ static int validate_schema(const AuraSchema *s) {
                (sl->phys_kind == AURA_KIND_BYTES16 && sl->text_form == AURA_TEXT_UUID)) ||
              (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) ||
              sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE || s->ts_column == (int32_t)i))
-            return AURA_ERR_SCHEMA;
-        if (sl->ctx_mode > AURA_CTX_PRICE_PATH5 && sl->ctx_mode != AURA_CTX_AUTO) return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(i), "exceptions are for an int64 column or a float64 at a decimal scale, never for a book, omit or time column");
+        if (sl->ctx_mode > AURA_CTX_PRICE_PATH5 && sl->ctx_mode != AURA_CTX_AUTO) return vs_fail(s, (int)(i), "unknown context");
     }
-    if (has_child && s->num_groups == 0) return AURA_ERR_SCHEMA;
-    if (s->key_mode > AURA_KEY_GROUP_PRICE || s->profile > AURA_PROFILE_SMALL) return AURA_ERR_SCHEMA;
-    if (s->block_target == 0 || s->block_target > (1u << 24)) return AURA_ERR_SCHEMA;
+    if (has_child && s->num_groups == 0) return vs_fail(s, -1, "a column on axis 1 needs the groups of a book");
+    if (s->key_mode > AURA_KEY_GROUP_PRICE || s->profile > AURA_PROFILE_SMALL) return vs_fail(s, -1, "unknown book key or profile");
+    if (s->block_target == 0 || s->block_target > (1u << 24)) return vs_fail(s, -1, "block_rows is 1 .. 16777216");
     if (!validate_logical(s)) return AURA_ERR_SCHEMA;
 
     /* Everything a predictor, context or condition reads must exist, lie on the same axis and hold integers:
@@ -235,15 +245,15 @@ static int validate_schema(const AuraSchema *s) {
     for (uint32_t i = 0; i < s->num_columns; i++) {
         if (s->columns[i].axis == 1 && first_child < 0) first_child = (int)i;
         if (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) {
-            if (snap >= 0) return AURA_ERR_SCHEMA;
+            if (snap >= 0) return vs_fail(s, (int)(i), "only one snap_clear column");
             snap = (int)i;
         }
     }
     if (snap >= 0) {
         /* The snapshot flag is read while the child columns are coded, so it is a parent column before them */
         const AuraColumn *sn = &s->columns[snap];
-        if (sn->axis != 0 || (sn->phys_kind != AURA_KIND_BOOL && sn->phys_kind != AURA_KIND_INT64)) return AURA_ERR_SCHEMA;
-        if (first_child >= 0 && snap > first_child) return AURA_ERR_SCHEMA;
+        if (sn->axis != 0 || (sn->phys_kind != AURA_KIND_BOOL && sn->phys_kind != AURA_KIND_INT64)) return vs_fail(s, (int)(snap), "the snap_clear column is a bool or int64 column on axis 0");
+        if (first_child >= 0 && snap > first_child) return vs_fail(s, (int)(snap), "the snap_clear column comes before the level columns");
     }
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
@@ -254,22 +264,22 @@ static int validate_schema(const AuraSchema *s) {
                       op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE || op == AURA_OP_DELTA_DIFF ||
                       op == AURA_OP_FLOAT_EXPR);
         int need_b = (op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT);
-        if (need_a && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
-        if (need_b && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
-        if (op == AURA_OP_FLOAT_EXPR && sl->ref_b != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_b)) return AURA_ERR_SCHEMA;
+        if (need_a && !AURA_REF_OK(sl->ref_a)) return vs_fail(s, (int)(i), "its predictor needs a reference: a column on the same axis, not a 16-byte id");
+        if (need_b && !AURA_REF_OK(sl->ref_b)) return vs_fail(s, (int)(i), "its predictor needs a second reference: a column on the same axis, not a 16-byte id");
+        if (op == AURA_OP_FLOAT_EXPR && sl->ref_b != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_b)) return vs_fail(s, (int)(i), "float_expr's second reference: a column on the same axis, not a 16-byte id");
         if (op == AURA_OP_FOLLOW && ((sl->ref_a != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_a)) || sl->ref_b != AURA_NO_COLUMN))
-            return AURA_ERR_SCHEMA;
-        if ((op == AURA_OP_LADDER || op == AURA_OP_STATE) && (sl->axis != 1 || s->num_groups == 0)) return AURA_ERR_SCHEMA;
-        if (sl->phys_kind == AURA_KIND_BYTES16 && op != AURA_OP_RAW && op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
-        if (op == AURA_OP_FLIP && sl->phys_kind != AURA_KIND_BOOL) return AURA_ERR_SCHEMA; /* FLIP keeps one bit */
+            return vs_fail(s, (int)(i), "follow reads one column on the same axis (or none)");
+        if ((op == AURA_OP_LADDER || op == AURA_OP_STATE) && (sl->axis != 1 || s->num_groups == 0)) return vs_fail(s, (int)(i), "ladder and state are for the level columns (axis 1) of a book");
+        if (sl->phys_kind == AURA_KIND_BYTES16 && op != AURA_OP_RAW && op != AURA_OP_AUTO) return vs_fail(s, (int)(i), "a 16-byte id is stored raw");
+        if (op == AURA_OP_FLIP && sl->phys_kind != AURA_KIND_BOOL) return vs_fail(s, (int)(i), "the predictor flip is for kind=bool columns"); /* FLIP keeps one bit */
         if (cm != AURA_CTX_NONE && cm != AURA_CTX_AUTO && cm != AURA_CTX_DEPTH8 && sl->ctx_column != AURA_NO_COLUMN &&
             !AURA_REF_OK(sl->ctx_column))
-            return AURA_ERR_SCHEMA;
-        if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_a)) return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(i), "its context column must be on the same axis and not a 16-byte id");
+        if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a != AURA_NO_COLUMN && !AURA_REF_OK(sl->ref_a)) return vs_fail(s, (int)(i), "dt_flip4 reads the predictor's reference: a column on the same axis");
         if (sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) {
-            if (!AURA_REF_OK(sl->cond_column)) return AURA_ERR_SCHEMA;
-            if (op != AURA_OP_RAW && op != AURA_OP_DIFF && op != AURA_OP_AUTO) return AURA_ERR_SCHEMA;
-            if (sl->phys_kind == AURA_KIND_BYTES16) return AURA_ERR_SCHEMA;
+            if (!AURA_REF_OK(sl->cond_column)) return vs_fail(s, (int)(i), "omit_when_zero needs cond= on the same axis");
+            if (op != AURA_OP_RAW && op != AURA_OP_DIFF && op != AURA_OP_AUTO) return vs_fail(s, (int)(i), "omit_when_zero takes the predictor raw or diff");
+            if (sl->phys_kind == AURA_KIND_BYTES16) return vs_fail(s, (int)(i), "omit_when_zero is not for 16-byte ids");
         }
 #undef AURA_REF_OK
     }
@@ -285,49 +295,49 @@ static int validate_schema(const AuraSchema *s) {
             if (first_book < 0) first_book = (int)i;
             last_book = (int)i;
         }
-        if (n_ladder > 1 || n_state > MAX_STATE_COLS) return AURA_ERR_SCHEMA;
+        if (n_ladder > 1 || n_state > MAX_STATE_COLS) return vs_fail(s, -1, "a book has one ladder column and at most the format's state columns");
         for (int i = first_book; i >= 0 && i <= last_book; i++) {
             uint8_t op = s->columns[i].pred_op;
-            if (op != AURA_OP_LADDER && op != AURA_OP_STATE) return AURA_ERR_SCHEMA;
+            if (op != AURA_OP_LADDER && op != AURA_OP_STATE) return vs_fail(s, (int)(i), "nothing but ladder and state columns between the book's first and last of them");
         }
         /* A book is an L2 price-level book (the book type is the header's key_mode): the LADDER column holds the
            prices, and every STATE column a value per price level, so it refers to the LADDER column */
         int lad = -1;
         for (uint32_t i = 0; i < s->num_columns; i++)
             if (s->columns[i].pred_op == AURA_OP_LADDER) lad = (int)i;
-        if (lad >= 0 && s->key_mode != AURA_KEY_GROUP_PRICE) return AURA_ERR_SCHEMA;
+        if (lad >= 0 && s->key_mode != AURA_KEY_GROUP_PRICE) return vs_fail(s, -1, "a ladder column needs book=price");
         for (uint32_t i = 0; i < s->num_columns; i++)
             if (s->columns[i].pred_op == AURA_OP_STATE && (lad < 0 || s->columns[i].ref_a != (uint8_t)lad))
-                return AURA_ERR_SCHEMA;
+                return vs_fail(s, (int)(i), "a state column refers to the ladder column");
     }
     /* Book roles (7.9): only in a two-sided book; each on the column it describes */
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         uint8_t r = sl->role & AURA_ROLE_MASK;
         if (!sl->role) continue;
-        if (s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
+        if (s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return vs_fail(s, (int)(i), "a role is only in a two-sided book with book=price");
         switch (r) {
-        case AURA_ROLE_PRICE: if (sl->pred_op != AURA_OP_LADDER) return AURA_ERR_SCHEMA; break;
-        case AURA_ROLE_QTY: if (sl->pred_op != AURA_OP_STATE) return AURA_ERR_SCHEMA; break;
-        case AURA_ROLE_SNAPSHOT: case AURA_ROLE_MESSAGE: if (sl->axis != 0) return AURA_ERR_SCHEMA; break;
-        case AURA_ROLE_LEVEL: if (sl->axis != 1) return AURA_ERR_SCHEMA; break;
-        case AURA_ROLE_CLEAR: if (!(sl->column_flags & AURA_COL_SNAP_CLEAR)) return AURA_ERR_SCHEMA; break;
-        case AURA_ROLE_TIME: if (s->ts_column != (int32_t)i) return AURA_ERR_SCHEMA; break;
-        default: return AURA_ERR_SCHEMA; /* SIDE and LEVEL_VALUE are derived columns, never stored */
+        case AURA_ROLE_PRICE: if (sl->pred_op != AURA_OP_LADDER) return vs_fail(s, (int)(i), "the price role is on the ladder column"); break;
+        case AURA_ROLE_QTY: if (sl->pred_op != AURA_OP_STATE) return vs_fail(s, (int)(i), "the quantity role is on a state column"); break;
+        case AURA_ROLE_SNAPSHOT: case AURA_ROLE_MESSAGE: if (sl->axis != 0) return vs_fail(s, (int)(i), "the snapshot and message roles are on axis 0"); break;
+        case AURA_ROLE_LEVEL: if (sl->axis != 1) return vs_fail(s, (int)(i), "the level role is on axis 1"); break;
+        case AURA_ROLE_CLEAR: if (!(sl->column_flags & AURA_COL_SNAP_CLEAR)) return vs_fail(s, (int)(i), "the clear role is on the snap_clear column"); break;
+        case AURA_ROLE_TIME: if (s->ts_column != (int32_t)i) return vs_fail(s, (int)(i), "the time role is on the time column"); break;
+        default: return vs_fail(s, (int)(i), "this role is never stored"); /* SIDE and LEVEL_VALUE are derived columns, never stored */
         }
         if ((sl->role & AURA_ROLE_HIDDEN) && r != AURA_ROLE_CLEAR && r != AURA_ROLE_PRICE && r != AURA_ROLE_QTY)
-            return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(i), "only the clear, price and quantity roles may be hidden");
     }
     if (s->ts_column >= 0) {
-        if ((uint32_t)s->ts_column >= s->num_columns) return AURA_ERR_SCHEMA;
+        if ((uint32_t)s->ts_column >= s->num_columns) return vs_fail(s, -1, "the time column is not a column");
         const AuraColumn *ts = &s->columns[s->ts_column];
         if (ts->axis != 0 || (ts->phys_kind != AURA_KIND_INT64 && ts->phys_kind != AURA_KIND_FLOAT64))
-            return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(s->ts_column), "the time column is on axis 0 with kind int64 or float64");
         /* the time column orders blocks by its values: numbers and times, not decimals or times of day */
         uint8_t t = ts->logical.type;
         if (!(logical_index_type(t) || t == AURA_T_FLOAT16 || t == AURA_T_FLOAT32 || t == AURA_T_FLOAT64 ||
               t == AURA_T_TIMESTAMP || t == AURA_T_DATE32 || t == AURA_T_DATE64))
-            return AURA_ERR_SCHEMA;
+            return vs_fail(s, (int)(s->ts_column), "the time column is a number, a date or a timestamp (not a decimal or a time of day)");
     }
     return AURA_OK;
 }
