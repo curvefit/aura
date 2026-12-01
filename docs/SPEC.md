@@ -132,7 +132,8 @@ The representation step, per column, on the plan sample:
   scale the column has `EXCEPTIONS` when some sample value is off the grid, the sample holds a NaN, or
   `more`: NaN (any payload), `-0.0`, infinities and every value off the grid are kept bit for bit (4.6).
 - `FLOAT32`: the smallest scale at which every non-null, non-NaN sample value is exact as a float32
-  (`aura_f32_decimal_scale`); it is kept when the first 16,384 sample rows, planned (5.4) and coded as one
+  (`aura_f32_decimal_scale`); it is kept when the first sample rows (four times the planner's sample of 5.4: 16,384 for a table of a block
+  or more), planned (5.4) and coded as one
   block of that column alone, take no more bytes that way than as 32-bit patterns (`price_column`), else the
   column stores the patterns. `EXCEPTIONS` as for `FLOAT64`. A NaN is widened to the double with the same
   payload bits.
@@ -893,7 +894,8 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 
 `pred_op == 255` (`AURA_OP_AUTO`) and `ctx_mode == 255` (`AURA_CTX_AUTO`) are requests to the writer. The
 writer resolves them once, with `aura_plan_auto`, when it codes the first block, on a sample taken from the
-first rows (at most 4096 parent rows and their child rows). With no rows at all, AUTO becomes `RAW` and
+first rows (at most 4096 parent rows and their child rows; when the writer holds the whole table as it plans,
+one row in 16 of the table's rows, at least 512, so the search costs a small table in proportion to its size). With no rows at all, AUTO becomes `RAW` and
 `NONE` at `aura_writer_finish`. The writer stores the resolved plan in the header, so the file holds only
 concrete values and a reader never plans anything. Planning may also set `ref_a`, `ref_b`, `ctx_column`, `cond_column`, the flags
 `OMIT_WHEN_ZERO` and `SHIFT_M1`, `key_mode`, and the time column (when it was left as `AURA_TS_AUTO`).

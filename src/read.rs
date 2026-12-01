@@ -1101,6 +1101,7 @@ impl<'a> ReadBuilder<'a> {
             out_flags: flags,
             nthreads: self.threads.min(64) as i32,
             verify_crc: self.verify_crc as u8,
+            allocator: ptr::null(),
         };
         let mut r = ptr::null_mut();
         check_last(unsafe { ffi::aura_read(f.ptr, &opt, &mut r) })?;

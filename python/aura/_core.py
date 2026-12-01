@@ -235,10 +235,19 @@ class AuraPredicateC(Structure):
     _fields_ = [("column", c_char_p), ("values", POINTER(AuraValueC)), ("nvalues", c_uint32)]
 
 
+ALLOC_FN = ctypes.CFUNCTYPE(c_void_p, c_void_p, ctypes.c_size_t)
+FREE_FN = ctypes.CFUNCTYPE(None, c_void_p, c_void_p)
+
+
+class AuraAllocatorC(Structure):
+    _fields_ = [("alloc", ALLOC_FN), ("free", FREE_FN), ("ctx", c_void_p)]
+
+
 class AuraReadOptionsC(Structure):
     _fields_ = [("columns", POINTER(c_char_p)), ("ncolumns", c_uint32), ("start", POINTER(AuraValueC)),
                 ("end", POINTER(AuraValueC)), ("where", POINTER(AuraPredicateC)), ("nwhere", c_uint32), ("view", c_uint8),
-                ("depth", c_uint32), ("out_flags", c_uint32), ("nthreads", c_int32), ("verify_crc", c_uint8)]
+                ("depth", c_uint32), ("out_flags", c_uint32), ("nthreads", c_int32), ("verify_crc", c_uint8),
+                ("allocator", POINTER(AuraAllocatorC))]
 
 
 class AuraArrayOutC(Structure):

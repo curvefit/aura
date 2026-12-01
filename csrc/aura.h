@@ -361,9 +361,10 @@ int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, 
 int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
 /* The planner's work on this thread since it started, in counted units (out[0] candidates screened on the column
-   sketches, out[1] candidates estimated on the whole sample, out[2] lanes priced with the lane coder): a measure of
-   planning cost that does not depend on the machine or its load */
-void aura_plan_work(uint64_t out[3]);
+   sketches, out[1] candidates estimated on the whole sample, out[2] lanes priced with the lane coder, out[3] the
+   rows those estimates and priced lanes passed over, with the rows the typed writer coded to price a column's
+   representation): a measure of planning cost that does not depend on the machine or its load */
+void aura_plan_work(uint64_t out[4]);
 /* The planner's decode-work table (planner.c): the instructions per row a predictor form (pred_param: FOLLOW's form)
    and a context mode add to a read, as measured; with pred_op AURA_OP_AUTO, those of a reference of physical kind
    pred_param read for a column read alone. The planner charges them at one rate of bits per row (docs/SPEC.md 5.4). */
@@ -1092,6 +1093,18 @@ typedef struct {
     uint32_t         nvalues;  /* 0: no row matches */
 } AuraPredicate;
 
+/* Where the buffers of a result come from (AuraReadOptions.allocator; NULL: the C library, aligned_alloc / free).
+   A caller that keeps a memory pool passes its functions (the Python binding: Arrow's pool), so a result reuses
+   the pool's memory instead of fresh pages from the system on every read: touching 166 MB of fresh pages was more
+   than half of a full read of a 104-column table. alloc returns at least `bytes` bytes aligned to 64, or NULL;
+   free takes a pointer alloc returned. Both are called only on the thread that calls aura_read (alloc, free) or
+   aura_result_free (free), and the three fields are copied into the result. A scan (aura_scan_open) does not use it. */
+typedef struct {
+    void *(*alloc)(void *ctx, size_t bytes);
+    void  (*free)(void *ctx, void *p);
+    void   *ctx;
+} AuraAllocator;
+
 typedef struct {
     const char *const *columns;   /* names in the order wanted; NULL = every column in the caller's order */
     uint32_t           ncolumns;
@@ -1104,6 +1117,7 @@ typedef struct {
     uint32_t           out_flags; /* AURA_OUT_* above */
     int32_t            nthreads;  /* decoder threads; 0 = automatic */
     uint8_t            verify_crc;
+    const AuraAllocator *allocator; /* the result's buffers; NULL = the C library's */
 } AuraReadOptions;
 
 /* One output column. Buffers belong to the AuraResult and stay valid until aura_result_free. */

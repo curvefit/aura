@@ -41,10 +41,41 @@ typedef struct {
     uint8_t  nbits;
 } DictCand;
 
-static int cmp_cand_cnt(const void *a, const void *b) {
-    const DictCand *p = (const DictCand *)a, *q = (const DictCand *)b;
-    if (p->cnt != q->cnt) return p->cnt > q->cnt ? -1 : 1;
-    return p->x < q->x ? -1 : (p->x > q->x ? 1 : 0);
+/* Dictionary order: the count down, then the value up */
+static inline int cand_before(const DictCand *p, const DictCand *q) {
+    return p->cnt != q->cnt ? p->cnt > q->cnt : p->x < q->x;
+}
+
+/* The first k of c[0..U) in dictionary order at the front, sorted; the others behind them in any order. A lane's
+   dictionary holds at most 128 values, so sorting every distinct value of a lane (most of a block's rows, for a
+   column of prices or sizes) was most of the coder's time: the k best are kept in a heap whose root is the last
+   of them, a value enters only when it comes before that root, and the heap is then sorted in place. */
+static inline void cand_sift(DictCand *c, int k, int j, DictCand v) {
+    for (;;) {
+        int l = 2 * j + 1;
+        if (l >= k) break;
+        if (l + 1 < k && cand_before(&c[l], &c[l + 1])) l++;
+        if (!cand_before(&v, &c[l])) break;
+        c[j] = c[l];
+        j = l;
+    }
+    c[j] = v;
+}
+
+static void cand_select(DictCand *c, int64_t U, int k) {
+    if (k > U) k = (int)U;
+    for (int i = k / 2 - 1; i >= 0; i--) cand_sift(c, k, i, c[i]);
+    for (int64_t m = k; m < U && k > 0; m++) {
+        if (!cand_before(&c[m], &c[0])) continue;
+        DictCand v = c[m];
+        c[m] = c[0];
+        cand_sift(c, k, 0, v);
+    }
+    for (int e = k - 1; e > 0; e--) { /* the last of the heap moves behind it */
+        DictCand v = c[e];
+        c[e] = c[0];
+        cand_sift(c, e, 0, v);
+    }
 }
 
 static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
@@ -523,35 +554,43 @@ replan:
             cand[k].nbits = (uint8_t)nb;
         }
     }
-    qsort(cand, (size_t)U, sizeof(DictCand), cmp_cand_cnt);
-
-    /* Choose dictionary size K by fast analytic order-0 bit cost */
+    /* Choose dictionary size K by fast analytic order-0 bit cost. Only the maxK most frequent values can be in
+       the dictionary: they are put first in dictionary order, the other values stay behind them unsorted (their
+       rows and raw bits are sums; the order of the escape classes is rebuilt from them below) */
     C_nsym = use_copy ? CDE_COPY : 0;
     S_pre  = (spec ? n_spec : 0) + C_nsym;
     maxK   = 128 - S_pre;
     if (maxK < 0) maxK = 0;
     if (maxK > (int)U) maxK = (int)U;
+    cand_select(cand, U, maxK);
 
     bestK = 0;
     best_bits = 1e300;
     {
         static const int k_grid[] = {0, 1, 2, 4, 7, 8, 12, 14, 15, 24, 32, 48, 64, 96, 128};
         int nc_eff = (ext && nctx > 1) ? nctx : 1;
+        int64_t all_rows = 0, all_raw = 0, top_rows = 0, top_raw = 0;
+        for (int64_t j = 0; j < U; j++) {
+            all_rows += cand[j].cnt;
+            all_raw += (int64_t)cand[j].nbits * cand[j].cnt;
+        }
+        /* the sum of count x log2(count) over the special codes, the copies and cand[0..top_k), added in that
+           order: the grid rises, so each size continues the sum of the one before */
+        double top_sum = 0.0;
+        for (int sp = 0; sp < (spec ? n_spec : 0); sp++)
+            if (spec_cnt[sp]) top_sum += (double)spec_cnt[sp] * log2((double)spec_cnt[sp]);
+        for (int d = 1; d <= C_nsym; d++)
+            if (copy_cnt[d]) top_sum += (double)copy_cnt[d] * log2((double)copy_cnt[d]);
+        int top_k = 0; /* cand[0..top_k) are summed in top_sum / top_rows / top_raw */
         for (size_t gi = 0; gi < sizeof(k_grid) / sizeof(k_grid[0]); gi++) {
             int K = k_grid[gi] > maxK ? maxK : k_grid[gi];
-            double sym_sum = 0.0;
-            for (int sp = 0; sp < (spec ? n_spec : 0); sp++)
-                if (spec_cnt[sp]) sym_sum += (double)spec_cnt[sp] * log2((double)spec_cnt[sp]);
-            for (int d = 1; d <= C_nsym; d++)
-                if (copy_cnt[d]) sym_sum += (double)copy_cnt[d] * log2((double)copy_cnt[d]);
-            for (int j = 0; j < K; j++)
-                sym_sum += (double)cand[j].cnt * log2((double)cand[j].cnt);
-
-            int64_t raw_bits = 0, esc_rows = 0;
-            for (int64_t j = K; j < U; j++) {
-                esc_rows += cand[j].cnt;
-                raw_bits += (int64_t)cand[j].nbits * cand[j].cnt;
+            for (; top_k < K; top_k++) {
+                top_sum += (double)cand[top_k].cnt * log2((double)cand[top_k].cnt);
+                top_rows += cand[top_k].cnt;
+                top_raw += (int64_t)cand[top_k].nbits * cand[top_k].cnt;
             }
+            double sym_sum = top_sum;
+            int64_t raw_bits = all_raw - top_raw, esc_rows = all_rows - top_rows;
             /* Approximate escape class entropy (~3.5 bits per escaped row beyond class frequency) */
             if (esc_rows > 0) sym_sum += (double)esc_rows * (log2((double)esc_rows) - 3.2);
             double bits = (double)n * log2((double)n) - sym_sum + (double)raw_bits;
@@ -615,25 +654,41 @@ replan:
     memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
     uint16_t clist[520];
     int E = 0;
-    for (int64_t j = K; j < U; j++) {
-        uint16_t c = cand[j].cls;
-        if (cls_map[c] < 0) {
-            if (use_dec && E >= 192) {
-                /* Re-classify without decimal exponent splitting -> guaranteed E <= 507! */
-                use_dec = 0;
-                for (int64_t m = K; m < U; m++) {
-                    uint64_t rb; int nb;
-                    cand[m].cls = cde_class(cand[m].x, is_unsigned, 0, &rb, &nb);
-                    cand[m].nbits = (uint8_t)nb;
+    {
+        /* The classes are numbered in the order their first value has in dictionary order (as if the values
+           behind the dictionary were sorted): per class the first of its values, then those sorted */
+        DictCand first[513];
+        int e_max = CDE_SMAX - S_pre - K < 512 ? CDE_SMAX - S_pre - K : 512;
+        for (int pass = 0; pass < 2; pass++) {
+            int over = 0;
+            E = 0;
+            for (int64_t j = K; j < U && !over; j++) {
+                uint16_t c = cand[j].cls;
+                int16_t e = cls_map[c];
+                if (e < 0) {
+                    if (E >= e_max || (use_dec && E >= 192)) { over = 1; break; }
+                    cls_map[c] = (int16_t)E;
+                    first[E++] = cand[j];
+                } else if (cand_before(&cand[j], &first[e])) {
+                    first[e] = cand[j];
                 }
-                memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
-                E = 0;
-                j = K - 1;
-                continue;
             }
-            if (E >= 512 || S_pre + K + E >= CDE_SMAX) { free(cls_map); goto fallback_raw64; }
-            cls_map[c] = (int16_t)E;
-            clist[E++] = c;
+            if (!over) break;
+            /* more classes than fit. With decimal exponents and room for 192: re-classify without them
+               (at most 507 classes); otherwise the lane is stored raw */
+            if (!use_dec || e_max < 192 || pass) { free(cls_map); goto fallback_raw64; }
+            use_dec = 0;
+            for (int64_t m = K; m < U; m++) {
+                uint64_t rb; int nb;
+                cand[m].cls = cde_class(cand[m].x, is_unsigned, 0, &rb, &nb);
+                cand[m].nbits = (uint8_t)nb;
+            }
+            memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+        }
+        cand_select(first, E, E);
+        for (int e = 0; e < E; e++) {
+            cls_map[first[e].cls] = (int16_t)e;
+            clist[e] = first[e].cls;
         }
     }
 

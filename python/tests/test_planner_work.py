@@ -27,7 +27,7 @@ PRICED_PER_COLUMN = 20
 
 
 def _work() -> np.ndarray:
-    out = (ctypes.c_uint64 * 3)()
+    out = (ctypes.c_uint64 * 4)()
     L.aura_plan_work(out)
     return np.array(list(out), dtype=np.int64)
 

@@ -205,9 +205,33 @@ class Column:
 
     def __len__(self) -> int:
         v = self.values
+        if isinstance(v, Text):
+            return len(v.offs) - 1
         if isinstance(v, tuple):
             return len(v[0])
         return len(v) // 16 if self.logical == "fixed_size_binary[16]" and v.ndim == 1 else len(v)
+
+
+class Text:
+    """An Arrow string or binary array as it is: its offsets (int32 or int64, rows + 1 of them) and its bytes,
+    which the core takes directly. The core finds the distinct values itself, with one compare for a row that
+    repeats the row before; Arrow's dictionary_encode of the same column cost about 170 instructions a row."""
+
+    __slots__ = ("offs", "data")
+
+    def __init__(self, offs: np.ndarray, data: np.ndarray) -> None:
+        self.offs, self.data = offs, data
+
+
+def _text_plain(arr: Any) -> Text | None:
+    bufs = arr.buffers()
+    if len(arr) == 0 or bufs[1] is None:
+        return None
+    big = pa.types.is_large_string(arr.type) or pa.types.is_large_binary(arr.type)
+    dt = np.dtype(np.int64 if big else np.int32)
+    offs = np.frombuffer(bufs[1], dtype=dt, count=len(arr) + 1, offset=arr.offset * dt.itemsize)
+    data = np.frombuffer(bufs[2], dtype=np.uint8) if bufs[2] is not None and bufs[2].size else np.zeros(0, np.uint8)
+    return Text(offs, data)
 
 
 def _string_parts(arr: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -236,7 +260,7 @@ def _string_parts(arr: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     data = np.ascontiguousarray(data[int(offs[0]):int(offs[-1])])
     offs = np.ascontiguousarray(offs - offs[0])
     idx = enc.indices
-    ids = np.asarray(idx.fill_null(0) if idx.null_count else idx).astype(np.int32)
+    ids = np.asarray(idx.fill_null(0) if idx.null_count else idx).astype(np.int32, copy=False)
     return np.ascontiguousarray(ids), offs, data
 
 
@@ -309,7 +333,8 @@ def _from_arrow(name: str, col: Any) -> Column:
     if (types.is_string(t) or types.is_large_string(t) or types.is_binary(t) or types.is_large_binary(t)
             or types.is_string_view(t) or types.is_binary_view(t)):
         view = str(t) if (types.is_string_view(t) or types.is_binary_view(t)) else None
-        return Column(name, logical, _string_parts(col), nulls, view)
+        plain = None if view else _text_plain(col)
+        return Column(name, logical, plain if plain is not None else _string_parts(col), nulls, view)
     if types.is_dictionary(t):
         vt = t.value_type
         if not (types.is_string(vt) or types.is_large_string(vt) or types.is_binary(vt) or types.is_large_binary(vt)):

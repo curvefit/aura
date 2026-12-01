@@ -466,6 +466,7 @@ static int filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **
     F->o.ncolumns = F->ncols;
     F->o.where = NULL;
     F->o.nwhere = 0;
+    F->o.allocator = NULL; /* the filter's own reads never reach the caller */
     F->o.out_flags = AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT;
     *out = F;
     return AURA_OK;

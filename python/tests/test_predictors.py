@@ -159,7 +159,12 @@ def test_causal_dag_caps_transitive_fan_in() -> None:
             want.w[idx >> 6] = 1 << (idx & 63)
             f.lib.aura_file_deps_mask(f.ptr, ctypes.byref(want), ctypes.byref(deps))
             fan_in = sum(int(deps.w[w]).bit_count() for w in range(4))
-            assert fan_in <= 7, (f.names[idx], fan_in)
+            # No hard cap: every reference is charged its decode work (planner.c, plan_ref_ins), so a chain stops
+            # where the charge passes the bytes it saves. A table of 16,000 rows is planned on a sample of 1,000
+            # rows (one row in 16), where a lane's fixed header weighs more than in 4,096 and a reference looks a
+            # little better: measured 7 to 8 over three seeds here (6 to 7 with the fixed sample of 4,096 rows,
+            # and still 6 for a table of a block or more).
+            assert fan_in <= 8, (f.names[idx], fan_in)
     info = {c["name"]: c for c in aura.info(b)["columns"]}
     assert info["c29"]["compressed_bytes"] < n
 

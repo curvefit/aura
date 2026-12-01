@@ -102,6 +102,9 @@ from ._core import (
     ROLE_SNAPSHOT,
     AuraArrayInC,
     AuraFileInfoC,
+    ALLOC_FN,
+    FREE_FN,
+    AuraAllocatorC,
     AuraReadOptionsC,
     AuraValueC,
     AuraPredicateC,
@@ -232,6 +235,13 @@ def _array_in(col: Column, lg: Any, keep: list[Any]) -> AuraArrayInC:
     if t == T.T_NULL:  # an all-null batch column: the core fills it in the file column's type
         return a
     v = col.values
+    if t in (T.T_STRING, T.T_BINARY) and isinstance(v, T.Text):  # an Arrow array's own offsets and bytes
+        keep += [v.offs, v.data]
+        a.offsets = v.offs.ctypes.data
+        a.values = v.data.ctypes.data if v.data.size else None
+        if v.offs.dtype == np.int64:
+            a.flags |= 0x04  # AURA_IN_OFFSETS64
+        return a
     if t in (T.T_STRING, T.T_BINARY):
         ids, offs, data = v
         ids = np.ascontiguousarray(ids, dtype=np.int32)
@@ -864,8 +874,9 @@ class _File:
 class _Result:
     """Owner of a core result (aura_read, or one block of aura_scan): arrays handed out are views of its buffers."""
 
-    def __init__(self, lib: Any, ptr: c_void_p, flags: int, owned: bool = True) -> None:
+    def __init__(self, lib: Any, ptr: c_void_p, flags: int, owned: bool = True, pool: Any = None) -> None:
         self.lib, self.ptr, self.flags, self.owned = lib, ptr, flags, owned
+        self.pool = pool  # the allocator its buffers came from: needed until the core frees them
         self.rows = int(lib.aura_result_rows(ptr))
         self.cols = [lib.aura_result_column(ptr, k).contents for k in range(lib.aura_result_ncolumns(ptr))]
 
@@ -1147,15 +1158,51 @@ def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags
     return o
 
 
+# The pool is asked through two Python calls per buffer, about 10 microseconds measured: a fifth of the read of a
+# 100-row table and 15% at 20,000 rows, where malloc's heap serves the buffers again anyway. From 1 MiB a column
+# (131,072 values) the calls are under 3% of the read, and that is where fresh pages from the system cost.
+_POOL_MIN_BYTES = 1 << 20
+_POOL: list[Any] = []
+
+
+def _pool_allocator() -> Any:
+    """The core's allocator for a result's buffers, from pyarrow's memory pool: the pool hands back the memory of
+    results that were dropped, where the C library asks the system for fresh pages on every read. One for the
+    process: its two callbacks and the buffers it has given."""
+    if not _POOL:
+        held: dict[int, Any] = {}
+
+        def alloc(_ctx: Any, nbytes: int) -> int | None:
+            try:
+                b = pa.allocate_buffer(nbytes)
+            except Exception:  # out of memory: NULL to the core, which reports it
+                return None
+            held[b.address] = b
+            return b.address
+
+        def free(_ctx: Any, p: int) -> None:
+            held.pop(p, None)
+
+        _POOL.append(AuraAllocatorC(ALLOC_FN(alloc), FREE_FN(free), None))
+    return _POOL[0]
+
+
 def _core_read(f: _File, names: Sequence[str] | None, start: Any, end: Any, *, view: int = 0, flags: int = 0,
                threads: int = 0, verify_crc: bool = True, depth: int = 0, where: Any = None) -> _Result:
     keep: list[Any] = []
     o = _options(names, start, end, view, flags, threads, verify_crc, keep, depth, where)
+    pool = None
+    if pa is not None:
+        fi = AuraFileInfoC()
+        if f.lib.aura_file_info(f.ptr, byref(fi)) == 0 and 8 * max(fi.rows, fi.level_rows) >= _POOL_MIN_BYTES:
+            pool = _pool_allocator()
+    if pool is not None:
+        o.allocator = ctypes.pointer(pool)
     ptr = c_void_p()
     rc = f.lib.aura_read(f.ptr, byref(o), byref(ptr))
     if rc != 0:
         raise _read_error(rc)
-    return _Result(f.lib, ptr, flags)
+    return _Result(f.lib, ptr, flags, pool=pool)
 
 
 def _flags(as_arrow: bool, as_float: bool) -> int:

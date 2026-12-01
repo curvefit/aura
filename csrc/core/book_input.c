@@ -1685,16 +1685,16 @@ static int book_wide(AuraWriter *w, int *plain) {
             const uint8_t *v = q ? vqt : vpx;
             const int f = q ? fqt : fpx;
             uint8_t s = 0;
-            for (int64_t r = 0; r < nc; r++) {
-                if (f) {
-                    double x;
-                    memcpy(&x, v + 8 * r, 8);
-                    if (x == 0 && signbit(x)) goto done;
-                } else {
-                    int64_t x;
-                    memcpy(&x, v + 8 * r, 8);
-                    if (!q && x == INT64_MIN) goto done;
+            /* not a book's value: -0.0 in a float column, INT64_MIN as an integer price: the same 8 bytes, so
+               one compare per value that the compiler takes several at a time */
+            if (f || !q) {
+                uint64_t hit = 0;
+                for (int64_t r = 0; r < nc; r++) {
+                    uint64_t u;
+                    memcpy(&u, v + 8 * r, 8);
+                    hit |= (uint64_t)(u == 0x8000000000000000ULL);
                 }
+                if (hit) goto done;
             }
             if (f) { s = nc ? aura_f64_decimal_scale((const double *)(const void *)v, NULL, nc) : 0; if (s == 255) goto done; }
             if (q) qt_scale = s; else px_scale = s;
