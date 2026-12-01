@@ -1490,7 +1490,7 @@ def _read_replay(f: _File, start: Any, end: Any, threads: int, verify_crc: bool)
             for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
     left = [f.names[i] for i in range(f.ncolumns) if lib.aura_replay_column_state(ptr, i) == 3]  # .._COL_PER_ROW
     return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols,
-            "value_columns": vnames, "not_carried": left, "handle": h}
+            "value_columns": vnames, "not_carried": left}
 
 
 class ReplayBook:
@@ -1500,11 +1500,14 @@ class ReplayBook:
     the tops as arrays: ``bid_index``, ``ask_index``, ``bid_size``, ``ask_size`` (several values: ``bid_src``, ``ask_src``)."""
 
     def __init__(self, rep: dict[str, Any]) -> None:
-        self._h, self._bk = rep["handle"], c_void_p()
+        self._h, self._bk = getattr(rep["group_rows"].base, "_owner", None), c_void_p()  # the arrays' owner
+        if self._h is None:  # not the result of read(..., replay=True), or a book without messages
+            raise ValueError("ReplayBook needs the result of read(..., replay=True) of a book with messages")
         _check(self._h.lib.aura_replay_book_open(self._h.ptr, byref(self._bk)), "the replay book could not be opened")
 
     def __del__(self) -> None:
-        self._h.lib.aura_replay_book_close(self._bk)
+        if self._h is not None:
+            self._h.lib.aura_replay_book_close(self._bk)
 
     def _run(self, n: int, more: dict[str, Any], call: Any, wide: bool = False) -> dict[str, Any]:
         lib, a = self._h.lib, {"bid_index": np.empty(n, np.uint32), "ask_index": np.empty(n, np.uint32),
