@@ -1,0 +1,577 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 21 (lines 3015-3285 of the function), 252 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      50400
+Total Cycles:      18746
+Total uOps:        50800
+
+Dispatch Width:    6
+uOps Per Cycle:    2.71
+IPC:               2.69
+Block RThroughput: 42.3
+
+
+Cycles with backend pressure increase [ 25.99% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 7.96% ]
+  - Zn3AGU0  [ 4.19% ]
+  - Zn3AGU1  [ 4.19% ]
+  - Zn3AGU2  [ 4.19% ]
+  - Zn3ALU0  [ 1.23% ]
+  - Zn3ALU1  [ 0.04% ]
+  - Zn3ALU2  [ 0.02% ]
+  - Zn3ALU3  [ 0.02% ]
+  - Zn3BRU1  [ 1.22% ]
+  - Zn3FPSt  [ 0.59% ]
+  - Zn3LSU  [ 3.64% ]
+  - Zn3Load  [ 0.03% ]
+  - Zn3Store  [ 4.31% ]
+  Data Dependencies:      [ 25.22% ]
+  - Register Dependencies [ 25.22% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+        0.    cmpq	$7, %r12
+        1.    jbe	.L25755
+        2.    testb	$1, -35184(%rbp)
+        3.    jne	.L25755
+        4.    movl	%ebx, %ecx
+        5.    leaq	-64(,%r12,8), %rdx
+        6.    shll	$4, %ecx
+        7.    subl	%ebx, %ecx
+        8.    subq	%rcx, %rdx
+        9.    jmp	.L25769
+        10.   movq	-35144(%rbp), %rdi
+        11.   callq	free@PLT
+        12.   jmp	.L25784
+        13.   movq	-35136(%rbp), %rdi
+        14.   callq	free@PLT
+        15.   jmp	.L25783
+        16.   movq	%rdi, %r9
+        17.   shrq	%rdi
+        18.   movq	%r8, %rbx
+        19.   andl	$1, %r9d
+        20.   negq	%r9
+        21.   movq	%r9, %rax
+        22.   xorq	%rdi, %rax
+        23.   jmp	.L25595
+        24.   movq	%rax, %r8
+        25.   addq	$10, %rbx
+        26.   shlq	$63, %r8
+        27.   orq	%rdi, %r8
+        28.   andl	$1, %edi
+        29.   negq	%rdi
+        30.   shrq	%r8
+        31.   movq	%rdi, %rax
+        32.   xorq	%r8, %rax
+        33.   jmp	.L25595
+        34.   xorl	%eax, %eax
+        35.   jmp	.L25587
+        36.   movl	$256, %edi
+        37.   vmovdqa	%xmm5, %xmm0
+        38.   movq	$0, -32880(%rbp)
+        39.   movw	%di, -32872(%rbp)
+        40.   vmovdqa	%xmm5, -32896(%rbp)
+        41.   cmpl	$1, %r10d
+        42.   jne	.L26107
+        43.   movl	$8, -35228(%rbp)
+        44.   movl	$8, %r9d
+        45.   movl	$1, %r11d
+        46.   jmp	.L25697
+        47.   movq	%r11, %rax
+        48.   movq	%rdx, %r8
+        49.   imulq	%r12, %rax
+        50.   jmp	.L25680
+        51.   shlq	$63, %rax
+        52.   addq	$10, %r8
+        53.   orq	%rdi, %rax
+        54.   andl	$1, %edi
+        55.   shrq	%rax
+        56.   negq	%rdi
+        57.   xorq	%rax, %rdi
+        58.   movq	%rdi, %rax
+        59.   imulq	%r12, %rax
+        60.   jmp	.L25676
+        61.   movq	-35136(%rbp), %rdx
+        62.   movq	%r13, %r8
+        63.   movq	%r15, %rcx
+        64.   callq	cde_resolve_avx2
+        65.   movq	%rax, %rbx
+        66.   jmp	.L25774
+        67.   imulq	%r12, %rax
+        68.   movq	%rdx, %r8
+        69.   jmp	.L25680
+        70.   cmpq	%r12, %r13
+        71.   jne	.L26048
+ +----< 72.   movq	-35112(%rbp), %rax
+ +----> 73.   cmpq	%rax, -35120(%rbp)                ## REGISTER dependency:  %rax
+ +----> 74.   setne	%al                               ## REGISTER dependency:  %flags
+ +----> 75.   movzbl	%al, %eax                         ## REGISTER dependency:  %al
+ +----> 76.   negl	%eax                              ## REGISTER dependency:  %eax
+ |      77.   movl	%eax, %r10d
+ |      78.   vzeroupper
+ |      79.   jmp	.L25626
+ +----> 80.   cmpq	%rax, %r12                        ## REGISTER dependency:  %eax
+ +----> 81.   setne	%al                               ## REGISTER dependency:  %flags
+ +----> 82.   movzbl	%al, %eax                         ## REGISTER dependency:  %al
+ +----> 83.   negl	%eax                              ## REGISTER dependency:  %eax
+ |      84.   movl	%eax, %r10d
+ |      85.   jmp	.L25564
+ |      86.   leaq	64(%r13,%r13), %rdi
+ |      87.   movl	%r10d, -35216(%rbp)
+ |      88.   movq	%rsi, -35200(%rbp)
+ |      89.   movq	%rcx, -35192(%rbp)
+ |      90.   movq	%rdx, -35168(%rbp)
+ |      91.   callq	malloc@PLT
+ +----> 92.   movq	%rax, -35136(%rbp)                ## REGISTER dependency:  %eax
+ |      93.   testq	%rax, %rax
+ |      94.   je	.L25590
+ |      95.   movq	-35168(%rbp), %rdx
+ +----> 96.   movq	-35192(%rbp), %rcx                ## RESOURCE interference:  Zn3LSU [ probability: 1% ]
+ |      97.   movl	$1, -35128(%rbp)
+ +----> 98.   movq	-35200(%rbp), %rsi                ## RESOURCE interference:  Zn3LSU [ probability: 23% ]
+ +----> 99.   movl	-35216(%rbp), %r10d               ## RESOURCE interference:  Zn3AGU0 [ probability: 1% ]
+ |      100.  jmp	.L25719
+ |      101.  leaq	2(%rdx), %rax
+ |      102.  movq	%rax, -35120(%rbp)
+ |      103.  movzbl	1(%rdx), %eax
+ |      104.  movl	%eax, -35192(%rbp)
+ |      105.  subl	$1, %eax
+ |      106.  cmpl	$14, %eax
+ |      107.  ja	.L26108
+ +----> 108.  movl	-35192(%rbp), %ecx                ## RESOURCE interference:  Zn3AGU1 [ probability: 0% ]
+ |      109.  movl	%ecx, -35168(%rbp)
+ +----> 110.  cmpl	-35204(%rbp), %ecx                ## REGISTER dependency:  %ecx
+ |      111.  jge	.L25726
+ +----> 112.  movl	-35160(%rbp), %r9d                ## RESOURCE interference:  Zn3LSU [ probability: 23% ]
+ |      113.  xorl	%eax, %eax
+ |      114.  movq	-35136(%rbp), %rsi
+ |      115.  movq	%r13, %rdx
+ |      116.  leaq	-35120(%rbp), %rdi
+ +----> 117.  cmpl	$1, %r9d                          ## REGISTER dependency:  %r9d
+ +----> 118.  cmovneq	-35152(%rbp), %rax                ## REGISTER dependency:  %flags
+ |      119.  addl	$1, %ecx
+ |      120.  movl	%r10d, -35152(%rbp)
+ |      121.  movq	%rax, %r8
+ |      122.  callq	dec_rans_il32
+ |      123.  testl	%eax, %eax
+ |      124.  jne	.L25728
+ |      125.  movq	-35112(%rbp), %rdx
+ +----> 126.  movq	-35120(%rbp), %rax                ## RESOURCE interference:  Zn3AGU2 [ probability: 0% ]
+ |      127.  cmpq	%rdx, %rax
+ |      128.  jae	.L25729
+ +----> 129.  leaq	1(%rax), %rcx                     ## REGISTER dependency:  %rax
+ |      130.  movl	-35152(%rbp), %r10d
+ |      131.  vpxor	%xmm5, %xmm5, %xmm5
+ +----> 132.  movq	%rcx, -35120(%rbp)                ## REGISTER dependency:  %rcx
+ |      133.  movzbl	(%rax), %esi
+ |      134.  movq	%rsi, %r11
+ |      135.  andl	$127, %r11d
+ |      136.  testb	%sil, %sil
+ |      137.  jns	.L25730
+ |      138.  cmpq	%rdx, %rcx
+ |      139.  jae	.L25729
+ |      140.  leaq	2(%rax), %rsi
+ |      141.  movq	%rsi, -35120(%rbp)
+ +----> 142.  movzbl	1(%rax), %r8d                     ## RESOURCE interference:  Zn3AGU1 [ probability: 28% ]
+ |      143.  movq	%r8, %rdi
+ |      144.  andl	$127, %edi
+ |      145.  shlq	$7, %rdi
+ |      146.  orq	%rdi, %r11
+ |      147.  testb	%r8b, %r8b
+ |      148.  jns	.L25856
+ |      149.  cmpq	%rdx, %rsi
+ |      150.  jae	.L25729
+ |      151.  leaq	3(%rax), %rcx
+ |      152.  movq	%rcx, -35120(%rbp)
+ +----> 153.  movzbl	2(%rax), %r8d                     ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      154.  movq	%r8, %rdi
+ |      155.  andl	$127, %edi
+ |      156.  shlq	$14, %rdi
+ |      157.  orq	%rdi, %r11
+ |      158.  testb	%r8b, %r8b
+ |      159.  jns	.L25857
+ |      160.  cmpq	%rdx, %rcx
+ |      161.  jae	.L25729
+ |      162.  leaq	4(%rax), %rsi
+ |      163.  movq	%rsi, -35120(%rbp)
+ +----> 164.  movzbl	3(%rax), %r8d                     ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      165.  movq	%r8, %rdi
+ |      166.  andl	$127, %edi
+ |      167.  shlq	$21, %rdi
+ |      168.  orq	%rdi, %r11
+ |      169.  testb	%r8b, %r8b
+ |      170.  jns	.L25856
+ |      171.  cmpq	%rdx, %rsi
+ |      172.  jae	.L25729
+ |      173.  leaq	5(%rax), %rcx
+ |      174.  movq	%rcx, -35120(%rbp)
+ +----> 175.  movzbl	4(%rax), %r8d                     ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      176.  movq	%r8, %rdi
+ +----> 177.  andl	$127, %edi                        ## REGISTER dependency:  %r8d
+ +----> 178.  shlq	$28, %rdi                         ## REGISTER dependency:  %edi
+ +----> 179.  orq	%rdi, %r11                        ## REGISTER dependency:  %rdi
+ |      180.  testb	%r8b, %r8b
+ |      181.  jns	.L25857
+ |      182.  cmpq	%rdx, %rcx
+ |      183.  jae	.L25729
+ |      184.  leaq	6(%rax), %rsi
+ |      185.  movq	%rsi, -35120(%rbp)
+ |      186.  movzbl	5(%rax), %r8d
+ |      187.  movq	%r8, %rdi
+ |      188.  andl	$127, %edi
+ |      189.  shlq	$35, %rdi
+ |      190.  orq	%rdi, %r11
+ +----> 191.  testb	%r8b, %r8b                        ## RESOURCE interference:  Zn3ALU2 [ probability: 25% ]
+ |      192.  jns	.L25856
+ |      193.  cmpq	%rdx, %rsi
+ |      194.  jae	.L25729
+ |      195.  leaq	7(%rax), %rcx
+ |      196.  movq	%rcx, -35120(%rbp)
+ |      197.  movzbl	6(%rax), %r8d
+ |      198.  movq	%r8, %rdi
+ |      199.  andl	$127, %edi
+ |      200.  shlq	$42, %rdi
+ |      201.  orq	%rdi, %r11
+ |      202.  testb	%r8b, %r8b
+ |      203.  jns	.L25857
+ +----> 204.  cmpq	%rdx, %rcx                        ## RESOURCE interference:  Zn3ALU0 [ probability: 37% ]
+ |      205.  jae	.L25729
+ |      206.  leaq	8(%rax), %rsi
+ |      207.  movq	%rsi, -35120(%rbp)
+ |      208.  movzbl	7(%rax), %r8d
+ |      209.  movq	%r8, %rdi
+ |      210.  andl	$127, %edi
+ |      211.  shlq	$49, %rdi
+ |      212.  orq	%rdi, %r11
+ |      213.  testb	%r8b, %r8b
+ |      214.  jns	.L25856
+ +----> 215.  cmpq	%rdx, %rsi                        ## RESOURCE interference:  Zn3ALU2 [ probability: 38% ]
+ +----> 216.  jae	.L25729                           ## REGISTER dependency:  %flags
+ |      217.  movzbl	8(%rax), %r8d
+ |      218.  leaq	9(%rax), %rcx
+ |      219.  movq	%rcx, -35120(%rbp)
+ |      220.  movq	%r8, %rdi
+ +----> 221.  andl	$127, %edi                        ## RESOURCE interference:  Zn3ALU0 [ probability: 11% ]
+ +----> 222.  shlq	$56, %rdi                         ## REGISTER dependency:  %edi
+ |      223.  orq	%rdi, %r11
+ +----> 224.  testb	%r8b, %r8b                        ## RESOURCE interference:  Zn3ALU2 [ probability: 0% ]
+ |      225.  jns	.L25857
+ +----> 226.  cmpq	%rdx, %rcx                        ## RESOURCE interference:  Zn3ALU2 [ probability: 38% ]
+ +----> 227.  jae	.L25729                           ## REGISTER dependency:  %flags
+ |      228.  leaq	10(%rax), %rsi
+ |      229.  movzbl	9(%rax), %eax
+ |      230.  movq	%rsi, -35120(%rbp)
+ |      231.  testb	%al, %al
+ |      232.  jns	.L26109
+ +----> 233.  cmpl	$0, -35128(%rbp)                  ## RESOURCE interference:  Zn3ALU0 [ probability: 41% ]
+ |      234.  je	.L25590
+ |      235.  movq	-35136(%rbp), %rdi
+ +----> 236.  callq	free@PLT                          ## RESOURCE interference:  Zn3ALU0 [ probability: 1% ]
+ +----> 237.  jmp	.L25590                           ## RESOURCE interference:  Zn3BRU1 [ probability: 64% ]
+ |      238.  movl	%edx, %edi
+ +----> 239.  subl	$1, %edx                          ## RESOURCE interference:  Zn3ALU0 [ probability: 0% ]
+ |      240.  leaq	(%rsi,%rdi), %r8
+ +----> 241.  addq	%rcx, %rdi                        ## REGISTER dependency:  %edx
+ +----> 242.  vmovdqu	-128(%rdi), %ymm0                 ## REGISTER dependency:  %rdi
+ |      243.  vmovdqu	%ymm0, -128(%r8)
+ |      244.  vmovdqu	-96(%rdi), %ymm0
+ |      245.  vmovdqu	%ymm0, -96(%r8)
+ +----> 246.  vmovdqu	-64(%rdi), %ymm0                  ## RESOURCE interference:  Zn3FP45 [ probability: 100% ]
+ |      247.  vmovdqu	%ymm0, -64(%r8)
+ +----> 248.  vmovdqu	-32(%rdi), %ymm0                  ## RESOURCE interference:  Zn3FP45 [ probability: 100% ]
+ +----> 249.  vmovdqu	%ymm0, -32(%r8)                   ## REGISTER dependency:  %ymm0
+        250.  cmpl	$128, %edx
+        251.  jb	.L25758
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+22.33  22.34  22.34  33.23  29.40  29.25  31.32  30.81  0.25   0.25   0.25   0.25   4.50   4.50   5.00   28.79  28.61  28.61  11.67  11.67  11.67  26.00  25.00  
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -     0.02   0.43   0.53   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	$7, %r12
+ -      -      -     0.65    -      -      -     0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jbe	.L25755
+0.34   0.33   0.34   0.31   0.53   0.04   0.13    -      -      -      -      -      -      -      -     0.32   0.40   0.28   0.34   0.33   0.34    -      -     testb	$1, -35184(%rbp)
+ -      -      -     0.64    -      -      -     0.37    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25755
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%ebx, %ecx
+ -      -      -      -     0.04   0.13   0.84    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	-64(,%r12,8), %rdx
+ -      -      -      -     0.57   0.43    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shll	$4, %ecx
+ -      -      -      -     0.40   0.44   0.17    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subl	%ebx, %ecx
+ -      -      -      -     0.04   0.13   0.84    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%rcx, %rdx
+ -      -      -     0.37    -      -      -     0.64    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25769
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.41   0.27   0.33   0.34   0.33    -      -     movq	-35144(%rbp), %rdi
+ -      -      -     0.64    -      -      -     0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	free@PLT
+ -      -      -     0.37    -      -      -     0.64    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25784
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.29   0.37   0.34   0.34   0.33    -      -     movq	-35136(%rbp), %rdi
+ -      -      -     0.45    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	free@PLT
+ -      -      -     0.56    -      -      -     0.45    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25783
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rdi, %r9
+ -      -      -      -     0.59   0.42    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shrq	%rdi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rbx
+ -      -      -      -     0.26   0.30   0.44    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$1, %r9d
+ -      -      -     0.16   0.20   0.46   0.18    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     negq	%r9
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r9, %rax
+ -      -      -     0.01   0.29   0.03   0.68    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorq	%rdi, %rax
+ -      -      -     0.37    -      -      -     0.64    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25595
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rax, %r8
+ -      -      -      -     0.11   0.42   0.48    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$10, %rbx
+ -      -      -      -     0.42   0.58    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$63, %r8
+ -      -      -     0.01   0.26   0.25   0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r8
+ -      -      -     0.06   0.56   0.38   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$1, %edi
+ -      -      -     0.04   0.01   0.68   0.28    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     negq	%rdi
+ -      -      -      -     0.35   0.66    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shrq	%r8
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rdi, %rax
+ -      -      -     0.31   0.11   0.32   0.27    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorq	%r8, %rax
+ -      -      -     0.57    -      -      -     0.43    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25595
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%eax, %eax
+ -      -      -     0.39    -      -      -     0.61    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25587
+ -      -      -     0.01   1.37   0.26   0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$256, %edi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     vmovdqa	%xmm5, %xmm0
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.80   0.55    -      -      -      -     2.00   movq	$0, -32880(%rbp)
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.79   0.57   0.64    -      -      -     2.00    -     movw	%di, -32872(%rbp)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50   1.00   0.28   0.33   0.39    -      -      -      -     1.00   vmovdqa	%xmm5, -32896(%rbp)
+ -      -      -     0.53   0.05   0.05   0.38    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$1, %r10d
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L26107
+0.33   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.64   0.78   0.58    -      -      -     2.00    -     movl	$8, -35228(%rbp)
+ -      -      -     0.93   0.20   0.11   0.76    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$8, %r9d
+ -      -      -     0.71   0.48   0.75   0.06    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$1, %r11d
+ -      -      -     0.21    -      -      -     0.79    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25697
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r11, %rax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rdx, %r8
+ -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     imulq	%r12, %rax
+ -      -      -     0.44    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25680
+ -      -      -      -     0.83   0.18    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$63, %rax
+ -      -      -     0.09    -     0.28   0.63    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$10, %r8
+ -      -      -     0.17   0.04   0.20   0.60    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %rax
+ -      -      -     0.49    -     0.01   0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$1, %edi
+ -      -      -      -     0.53   0.48    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shrq	%rax
+ -      -      -     0.20    -     0.37   0.44    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     negq	%rdi
+ -      -      -     0.20   0.21   0.22   0.38    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorq	%rax, %rdi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rdi, %rax
+ -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     imulq	%r12, %rax
+ -      -      -     0.26    -      -      -     0.75    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25676
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.40   0.27   0.33   0.34   0.33   0.34    -      -     movq	-35136(%rbp), %rdx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r13, %r8
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r15, %rcx
+ -      -      -     0.28    -      -      -     0.72    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	cde_resolve_avx2
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rax, %rbx
+ -      -      -     0.51    -      -      -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25774
+ -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     imulq	%r12, %rax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rdx, %r8
+ -      -      -     0.50    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25680
+ -      -      -      -     0.03   0.21   0.77    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r12, %r13
+ -      -      -     0.51    -      -      -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L26048
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.28   0.32   0.41   0.33   0.34   0.34    -      -     movq	-35112(%rbp), %rax
+0.34   0.33   0.34   0.04   0.01   0.78   0.18    -      -      -      -      -      -      -      -     0.32   0.41   0.28   0.34   0.34   0.33    -      -     cmpq	%rax, -35120(%rbp)
+ -      -      -     0.09    -      -     1.91    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     setne	%al
+ -      -      -      -     0.01   1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movzbl	%al, %eax
+ -      -      -     0.31   0.41   0.23   0.06    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     negl	%eax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%eax, %r10d
+ -      -      -      -      -      -      -      -     0.25   0.25   0.25   0.25    -      -      -      -      -      -      -      -      -      -      -     vzeroupper
+ -      -      -     0.46    -      -      -     0.55    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25626
+ -      -      -     0.04   0.27   0.39   0.30    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rax, %r12
+ -      -      -     0.62    -      -     1.38    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     setne	%al
+ -      -      -     0.09   0.19   0.64   0.09    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movzbl	%al, %eax
+ -      -      -     0.28   0.48   0.19   0.05    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     negl	%eax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%eax, %r10d
+ -      -      -     0.55    -      -      -     0.46    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25564
+ -      -      -      -     0.05   0.23   0.73    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	64(%r13,%r13), %rdi
+0.34   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.80   0.50   0.70    -      -      -      -     2.00   movl	%r10d, -35216(%rbp)
+0.34   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.70   0.80    -      -      -     2.00    -     movq	%rsi, -35200(%rbp)
+0.32   0.32   0.37    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.64   0.71    -      -      -      -     2.00   movq	%rcx, -35192(%rbp)
+0.32   0.37   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.64   0.71   0.65    -      -      -     2.00    -     movq	%rdx, -35168(%rbp)
+ -      -      -     0.46    -      -      -     0.55    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	malloc@PLT
+0.33   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.70   0.65    -      -      -      -     2.00   movq	%rax, -35136(%rbp)
+ -      -      -     0.27   0.22   0.26   0.26    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%rax, %rax
+ -      -      -     0.10    -      -      -     0.91    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L25590
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.35   0.33   0.34   0.33   0.34    -      -     movq	-35168(%rbp), %rdx
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.33   0.34   0.34    -      -     movq	-35192(%rbp), %rcx
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.54   0.79    -      -      -     2.00    -     movl	$1, -35128(%rbp)
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.39   0.28   0.34   0.34   0.33    -      -     movq	-35200(%rbp), %rsi
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.39   0.26   0.36   0.34   0.33   0.34    -      -     movl	-35216(%rbp), %r10d
+ -      -      -     0.45    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25719
+0.34   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	2(%rdx), %rax
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.59   0.62   0.79    -      -      -      -     2.00   movq	%rax, -35120(%rbp)
+0.34   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.38   0.38   0.25   0.34   0.33   0.33    -      -     movzbl	1(%rdx), %eax
+0.30   0.34   0.37    -      -      -      -      -      -      -      -      -      -      -      -     0.78   0.78   0.44    -      -      -     2.00    -     movl	%eax, -35192(%rbp)
+ -      -      -     0.06   0.57   0.35   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subl	$1, %eax
+ -      -      -     0.32   0.35   0.30   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$14, %eax
+ -      -      -     0.08    -      -      -     0.93    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     ja	.L26108
+0.32   0.35   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.25   0.38   0.37   0.33   0.34   0.34    -      -     movl	-35192(%rbp), %ecx
+0.36   0.34   0.31    -      -      -      -      -      -      -      -      -      -      -      -     0.83   0.42   0.75    -      -      -      -     2.00   movl	%ecx, -35168(%rbp)
+0.35   0.32   0.34   0.05   0.50   0.34   0.12    -      -      -      -      -      -      -      -     0.36   0.38   0.27   0.34   0.34   0.33    -      -     cmpl	-35204(%rbp), %ecx
+ -      -      -     0.44    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jge	.L25726
+0.33   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.42   0.25   0.34   0.34   0.33   0.34    -      -     movl	-35160(%rbp), %r9d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%eax, %eax
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.28   0.37   0.36   0.33   0.35   0.33    -      -     movq	-35136(%rbp), %rsi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r13, %rdx
+0.35   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	-35120(%rbp), %rdi
+ -      -      -     0.01   0.10   0.55   0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$1, %r9d
+0.36   0.34   0.31   0.14    -      -     0.86    -      -      -      -      -      -      -      -     0.30   0.37   0.34   0.35   0.32   0.33    -      -     cmovneq	-35152(%rbp), %rax
+ -      -      -     0.11   0.41   0.08   0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addl	$1, %ecx
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.59   0.74   0.67    -      -      -     2.00    -     movl	%r10d, -35152(%rbp)
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rax, %r8
+ -      -      -     0.38    -      -      -     0.62    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	dec_rans_il32
+ -      -      -     0.09   0.34   0.46   0.12    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testl	%eax, %eax
+ -      -      -     0.67    -      -      -     0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25728
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.37   0.36   0.28   0.33   0.33   0.35    -      -     movq	-35112(%rbp), %rdx
+0.31   0.36   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.37   0.33   0.31   0.34   0.35   0.32    -      -     movq	-35120(%rbp), %rax
+ -      -      -     0.04   0.40   0.28   0.29    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rax
+ -      -      -     0.44    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.35   0.35   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	1(%rax), %rcx
+0.35   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.29   0.36   0.36   0.32   0.34   0.34    -      -     movl	-35152(%rbp), %r10d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     vpxor	%xmm5, %xmm5, %xmm5
+0.35   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.71   0.52   0.77    -      -      -      -     2.00   movq	%rcx, -35120(%rbp)
+0.35   0.31   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.36   0.31   0.33   0.34   0.34    -      -     movzbl	(%rax), %esi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rsi, %r11
+ -      -      -      -     0.39   0.49   0.12    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %r11d
+ -      -      -      -     0.49   0.12   0.39    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%sil, %sil
+ -      -      -     0.45    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25730
+ -      -      -     0.01   0.24   0.29   0.47    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rcx
+ -      -      -     0.57    -      -      -     0.43    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.31   0.34   0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	2(%rax), %rsi
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.77   0.73   0.50    -      -      -     2.00    -     movq	%rsi, -35120(%rbp)
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.26   0.38   0.37   0.34   0.34   0.33    -      -     movzbl	1(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -      -     0.28   0.28   0.44    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.70   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$7, %rdi
+ -      -      -     0.01   0.54   0.29   0.16    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.10   0.28   0.44   0.19    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -     0.45    -      -      -     0.56    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25856
+ -      -      -      -     0.29   0.47   0.24    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rsi
+ -      -      -     0.38    -      -      -     0.63    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.35   0.35   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	3(%rax), %rcx
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.77   0.64   0.59    -      -      -      -     2.00   movq	%rcx, -35120(%rbp)
+0.35   0.31   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.25   0.39   0.37   0.34   0.33   0.34    -      -     movzbl	2(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -      -     0.25   0.12   0.64    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.36   0.64    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$14, %rdi
+ -      -      -     0.01   0.14   0.28   0.57    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.06   0.06   0.57   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -     0.41    -      -      -     0.59    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25857
+ -      -      -      -     0.55   0.16   0.30    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rcx
+ -      -      -     0.78    -      -      -     0.22    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.31   0.34   0.36    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	4(%rax), %rsi
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.59   0.79   0.62    -      -      -     2.00    -     movq	%rsi, -35120(%rbp)
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.32   0.28   0.40   0.33   0.34   0.34    -      -     movzbl	3(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -     0.03   0.10   0.06   0.81    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.75   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$21, %rdi
+ -      -      -     0.01   0.14   0.28   0.57    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.94   0.01   0.02   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25856
+ -      -      -      -     0.12   0.31   0.58    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rsi
+ -      -      -     0.17    -      -      -     0.84    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.35   0.35   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	5(%rax), %rcx
+0.35   0.35   0.30    -      -      -      -      -      -      -      -      -      -      -      -     0.57   0.68   0.75    -      -      -      -     2.00   movq	%rcx, -35120(%rbp)
+0.35   0.31   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.28   0.39   0.34   0.34   0.33    -      -     movzbl	4(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -     0.05   0.10   0.45   0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.75   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$28, %rdi
+ -      -      -     0.01   0.14   0.28   0.57    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.94   0.01   0.02   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25857
+ -      -      -      -     0.12   0.39   0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rcx
+ -      -      -     0.56    -      -      -     0.45    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.32   0.32   0.37    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	6(%rax), %rsi
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.75   0.59   0.66    -      -      -     2.00    -     movq	%rsi, -35120(%rbp)
+0.31   0.35   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.37   0.30   0.34   0.33   0.34    -      -     movzbl	5(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -     0.05   0.09   0.47   0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.76   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$35, %rdi
+ -      -      -     0.01   0.14   0.28   0.57    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.90   0.05   0.03   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25856
+ -      -      -     0.38   0.06   0.24   0.32    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rsi
+ -      -      -     0.51    -      -      -     0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.35   0.35   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	7(%rax), %rcx
+0.32   0.36   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.70   0.63   0.67    -      -      -      -     2.00   movq	%rcx, -35120(%rbp)
+0.36   0.31   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.36   0.30   0.33   0.34   0.34    -      -     movzbl	6(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -     0.16   0.32   0.49   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.71   0.30    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$42, %rdi
+ -      -      -     0.01   0.14   0.28   0.57    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.77   0.07   0.02   0.15    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -     0.01    -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25857
+ -      -      -     0.09   0.09   0.43   0.41    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rcx
+ -      -      -     0.48    -      -      -     0.53    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.32   0.35   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	8(%rax), %rsi
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.82   0.52    -      -      -     2.00    -     movq	%rsi, -35120(%rbp)
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.27   0.32   0.42   0.34   0.34   0.33    -      -     movzbl	7(%rax), %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -     0.21   0.27   0.50   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.58   0.42    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$49, %rdi
+ -      -      -     0.01   0.01   0.04   0.95    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.30   0.51   0.06   0.14    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -     0.01    -      -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25856
+ -      -      -     0.51   0.01   0.15   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rsi
+ -      -      -     0.55    -      -      -     0.45    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.35   0.34   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.41   0.28   0.31   0.34   0.33   0.34    -      -     movzbl	8(%rax), %r8d
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	9(%rax), %rcx
+0.33   0.36   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.56   0.62   0.82    -      -      -      -     2.00   movq	%rcx, -35120(%rbp)
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r8, %rdi
+ -      -      -     0.01   0.16   0.09   0.74    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$127, %edi
+ -      -      -      -     0.59   0.42    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$56, %rdi
+ -      -      -      -     0.34   0.14   0.52    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     orq	%rdi, %r11
+ -      -      -     0.13   0.32   0.52   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%r8b, %r8b
+ -      -      -     0.01    -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L25857
+ -      -      -     0.44   0.23   0.12   0.22    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rcx
+ -      -      -     0.85    -      -      -     0.15    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25729
+0.34   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	10(%rax), %rsi
+0.32   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.31   0.41   0.28   0.33   0.34   0.34    -      -     movzbl	9(%rax), %eax
+0.35   0.32   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.83   0.56   0.61    -      -      -     2.00    -     movq	%rsi, -35120(%rbp)
+ -      -      -     0.03   0.06   0.47   0.45    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%al, %al
+ -      -      -     0.39    -      -      -     0.62    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jns	.L26109
+0.35   0.31   0.35   0.14   0.05   0.51   0.31    -      -      -      -      -      -      -      -     0.33   0.35   0.33   0.33   0.32   0.36    -      -     cmpl	$0, -35128(%rbp)
+ -      -      -     0.60    -      -      -     0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L25590
+0.31   0.37   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.28   0.37   0.36   0.35   0.35   0.31    -      -     movq	-35136(%rbp), %rdi
+ -      -      -     0.34    -      -      -     0.66    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	free@PLT
+ -      -      -     0.71    -      -      -     0.30    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25590
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%edx, %edi
+ -      -      -      -     0.43   0.54   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subl	$1, %edx
+0.33   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%rsi,%rdi), %r8
+ -      -      -     0.01   0.52   0.04   0.44    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%rcx, %rdi
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50    -     0.41   0.28   0.32   0.33   0.33   0.34    -      -     vmovdqu	-128(%rdi), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50   1.00   0.33   0.28   0.40    -      -      -      -     1.00   vmovdqu	%ymm0, -128(%r8)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50    -     0.28   0.32   0.41   0.33   0.34   0.33    -      -     vmovdqu	-96(%rdi), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50   1.00   0.28   0.40   0.32    -      -      -     1.00    -     vmovdqu	%ymm0, -96(%r8)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50    -     0.40   0.28   0.33   0.34   0.33   0.33    -      -     vmovdqu	-64(%rdi), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50   1.00   0.40   0.32   0.28    -      -      -      -     1.00   vmovdqu	%ymm0, -64(%r8)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50    -     0.28   0.33   0.40   0.33   0.33   0.34    -      -     vmovdqu	-32(%rdi), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.50   0.50   1.00   0.32   0.32   0.36    -      -      -     1.00    -     vmovdqu	%ymm0, -32(%r8)
+ -      -      -      -     0.04   0.44   0.53    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$128, %edx
+ -      -      -     0.35    -      -      -     0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jb	.L25758
+warning: found a call in the input assembly sequence.
+note: call instructions are not correctly modeled. Assume a latency of 100cy.

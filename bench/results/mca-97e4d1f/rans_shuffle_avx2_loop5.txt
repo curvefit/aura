@@ -1,0 +1,306 @@
+# rans_shuffle_avx2: symbol dec_rans_shuf32_avx2, loop 5 (lines 717-841 of the function), 116 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      23200
+Total Cycles:      5242
+Total uOps:        24800
+
+Dispatch Width:    6
+uOps Per Cycle:    4.73
+IPC:               4.43
+Block RThroughput: 20.7
+
+
+Cycles with backend pressure increase [ 73.18% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 43.51% ]
+  - Zn3ALU0  [ 0.93% ]
+  - Zn3BRU1  [ 0.93% ]
+  - Zn3FP0  [ 11.33% ]
+  - Zn3FP1  [ 40.67% ]
+  - Zn3FP2  [ 34.99% ]
+  - Zn3FP3  [ 9.42% ]
+  - Zn3FP45  [ 6.58% ]
+  - Zn3FPSt  [ 1.89% ]
+  - Zn3LSU  [ 5.65% ]
+  - Zn3Load  [ 3.76% ]
+  - Zn3Store  [ 1.89% ]
+  Data Dependencies:      [ 65.60% ]
+  - Register Dependencies [ 65.60% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 62.   vpmovzxwd	(%rdi), %ymm14
+ |
+ |    < loop carried > 
+ |
+ |      0.    vpcmpgtw	384(%rsp), %ymm1, %ymm0
+ |      1.    cmpl	$2, %r11d
+ |      2.    jle	.L4063
+ +----> 3.    vpcmpgtw	416(%rsp), %ymm1, %ymm4           ## RESOURCE interference:  Zn3FP2 [ probability: 25% ]
+ |      4.    vpaddw	%ymm0, %ymm4, %ymm0
+ |      5.    cmpl	$3, %r11d
+ |      6.    je	.L4063
+ +----> 7.    vpcmpgtw	448(%rsp), %ymm1, %ymm4           ## RESOURCE interference:  Zn3FP45 [ probability: 50% ]
+ |      8.    vpaddw	%ymm4, %ymm0, %ymm0
+ |      9.    cmpl	$4, %r11d
+ |      10.   je	.L4063
+ +----> 11.   vpcmpgtw	480(%rsp), %ymm1, %ymm4           ## RESOURCE interference:  Zn3FP45 [ probability: 75% ]
+ |      12.   vpaddw	%ymm4, %ymm0, %ymm0
+ |      13.   cmpl	$5, %r11d
+ |      14.   je	.L4063
+ +----> 15.   vpcmpgtw	512(%rsp), %ymm1, %ymm4           ## RESOURCE interference:  Zn3FP45 [ probability: 99% ]
+ |      16.   vpaddw	%ymm4, %ymm0, %ymm0
+ |      17.   cmpl	$6, %r11d
+ |      18.   je	.L4063
+ +----> 19.   vpcmpgtw	544(%rsp), %ymm1, %ymm4           ## RESOURCE interference:  Zn3FP45 [ probability: 49% ]
+ |      20.   vpaddw	%ymm4, %ymm0, %ymm0
+ |      21.   cmpl	$8, %r11d
+ |      22.   jne	.L4063
+ +----> 23.   vpcmpgtw	576(%rsp), %ymm1, %ymm4           ## RESOURCE interference:  Zn3FP45 [ probability: 99% ]
+ +----> 24.   vpaddw	%ymm4, %ymm0, %ymm0               ## REGISTER dependency:  %ymm4
+ |      25.   vpxor	%xmm4, %xmm4, %xmm4
+ +----> 26.   vpsubw	%ymm0, %ymm4, %ymm4               ## REGISTER dependency:  %ymm0
+ |      27.   vpsllw	$8, %ymm4, %ymm0
+ |      28.   vmovdqa	%ymm4, %ymm15
+ +----> 29.   vpor	%ymm4, %ymm0, %ymm0               ## REGISTER dependency:  %ymm4
+ |      30.   vmovdqu	%ymm15, (%r10,%rcx,2)
+ |      31.   vpsrld	%xmm3, %ymm14, %ymm14
+ |      32.   vpsrld	%xmm3, %ymm13, %ymm13
+ |      33.   movq	(%rax,%rcx), %rdi
+ |      34.   vpshufb	%ymm0, %ymm12, %ymm15
+ |      35.   vpshufb	%ymm0, %ymm11, %ymm4
+ |      36.   movq	(%rdx,%rcx), %r12
+ |      37.   vmovdqa	192(%rsp), %ymm6
+ |      38.   vpblendvb	%ymm5, %ymm15, %ymm4, %ymm4
+ +----> 39.   vpshufb	%ymm0, %ymm10, %ymm15             ## REGISTER dependency:  %ymm0
+ |      40.   vpshufb	%ymm0, %ymm6, %ymm0
+ |      41.   subq	%rdi, %r12
+ +----> 42.   vpblendvb	%ymm5, %ymm15, %ymm0, %ymm0       ## REGISTER dependency:  %ymm15
+ +----> 43.   vpsubw	%ymm0, %ymm1, %ymm0               ## REGISTER dependency:  %ymm0
+ |      44.   vpmovzxwd	%xmm4, %ymm1
+ |      45.   vpmulld	%ymm14, %ymm1, %ymm1
+ |      46.   vpmovzxwd	%xmm0, %ymm15
+ +----> 47.   vextracti128	$1, %ymm0, %xmm0          ## REGISTER dependency:  %ymm0
+ |      48.   vpmovzxwd	%xmm0, %ymm14
+ +----> 49.   vextracti128	$1, %ymm4, %xmm0          ## RESOURCE interference:  Zn3FP0 [ probability: 49% ]
+ +----> 50.   vpmovzxwd	%xmm0, %ymm0                      ## REGISTER dependency:  %xmm0
+ |      51.   vpmulld	%ymm13, %ymm0, %ymm0
+ |      52.   vpaddd	%ymm1, %ymm15, %ymm1
+ |      53.   vpminud	%ymm7, %ymm1, %ymm4
+ |      54.   vmovdqa	%ymm1, (%rsi)
+ |      55.   vpcmpeqd	%ymm4, %ymm1, %ymm4
+ |      56.   vpaddd	%ymm0, %ymm14, %ymm0
+ |      57.   vmovdqa	%ymm0, 32(%rsi)
+ |      58.   vmovmskps	%ymm4, %r8d
+ |      59.   cmpq	$15, %r12
+ |      60.   jle	.L4291
+ |      61.   movslq	%r8d, %r12
+ +----> 62.   vpmovzxwd	(%rdi), %ymm14                    ## RESOURCE interference:  Zn3FP1 [ probability: 25% ]
+ |      63.   popcntl	%r8d, %r8d
+ |      64.   addl	%r8d, %r8d
+ |      65.   shlq	$5, %r12
+ |      66.   movl	%r8d, %r8d
+ |      67.   vmovdqa	(%rbx,%r12), %ymm13
+ |      68.   addq	%r8, %rdi
+ |      69.   movq	%rdi, (%rax,%rcx)
+ +----> 70.   vpermd	%ymm14, %ymm13, %ymm14            ## REGISTER dependency:  %ymm14
+ |      71.   vpslld	$16, %ymm1, %ymm13
+ +----> 72.   vpor	%ymm14, %ymm13, %ymm13            ## REGISTER dependency:  %ymm14
+        73.   vpblendvb	%ymm4, %ymm13, %ymm1, %ymm1
+        74.   vmovdqa	%ymm1, (%rsi)
+        75.   vpminud	%ymm7, %ymm0, %ymm1
+        76.   movq	8(%rax,%rcx), %rdi
+        77.   movq	8(%rdx,%rcx), %r12
+        78.   vpcmpeqd	%ymm1, %ymm0, %ymm1
+        79.   subq	%rdi, %r12
+        80.   vmovmskps	%ymm1, %r8d
+        81.   cmpq	$15, %r12
+        82.   jle	.L4292
+        83.   movslq	%r8d, %r12
+        84.   vpmovzxwd	(%rdi), %ymm13
+        85.   popcntl	%r8d, %r8d
+        86.   addl	%r8d, %r8d
+        87.   shlq	$5, %r12
+        88.   movl	%r8d, %r8d
+        89.   vmovdqa	(%rbx,%r12), %ymm4
+        90.   addq	%r8, %rdi
+        91.   movq	%rdi, 8(%rax,%rcx)
+        92.   vpermd	%ymm13, %ymm4, %ymm13
+        93.   vpslld	$16, %ymm0, %ymm4
+        94.   vpor	%ymm4, %ymm13, %ymm4
+        95.   vpblendvb	%ymm1, %ymm4, %ymm0, %ymm0
+        96.   vmovdqa	%ymm0, 32(%rsi)
+        97.   addq	$64, %rsi
+        98.   cmpq	$16, %rcx
+        99.   jne	.L4117
+        100.  addq	$32, %r13
+        101.  movq	248(%rsp), %r9
+        102.  cmpq	%r14, %r13
+        103.  je	.L4093
+        104.  movq	%r9, 248(%rsp)
+        105.  leaq	256(%rsp), %rsi
+        106.  leaq	(%r15,%r13,2), %r10
+        107.  xorl	%ecx, %ecx
+        108.  vmovdqa	32(%rsi), %ymm13
+        109.  vmovdqa	(%rsi), %ymm14
+        110.  vpand	%ymm2, %ymm13, %ymm0
+        111.  vpand	%ymm2, %ymm14, %ymm1
+        112.  vpackssdw	%ymm0, %ymm1, %ymm1
+        113.  vpermq	$216, %ymm1, %ymm1
+        114.  cmpl	$8, %r11d
+        115.  jle	.L4293
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+3.00   3.00   3.00   8.00   7.25   7.26   7.26   7.25   14.24  20.74  18.77  13.26  9.50   9.50   5.00   9.99   9.99   10.02  6.33   6.34   6.34   7.00   4.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -      -      -      -      -     0.50    -     0.25   0.26   0.75   0.25    -     0.33   0.34   0.33   0.34   0.33   0.34    -      -     vpcmpgtw	384(%rsp), %ymm1, %ymm0
+ -      -      -     0.50   0.01   0.25   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$2, %r11d
+ -      -      -     0.99    -      -      -     0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L4063
+ -      -      -      -      -      -      -      -     0.25   0.25   0.26   0.25   0.25   0.75    -     0.34   0.33   0.33   0.33   0.34   0.34    -      -     vpcmpgtw	416(%rsp), %ymm1, %ymm4
+ -      -      -      -      -      -      -      -     0.75    -     0.25   0.01    -      -      -      -      -      -      -      -      -      -      -     vpaddw	%ymm0, %ymm4, %ymm0
+ -      -      -      -     0.01   0.25   0.75    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$3, %r11d
+ -      -      -     0.01    -      -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L4063
+ -      -      -      -      -      -      -      -     0.01   0.50    -     0.50   0.50   0.51    -     0.33   0.34   0.34   0.34   0.34   0.33    -      -     vpcmpgtw	448(%rsp), %ymm1, %ymm4
+ -      -      -      -      -      -      -      -     0.50   0.25   0.25   0.01    -      -      -      -      -      -      -      -      -      -      -     vpaddw	%ymm4, %ymm0, %ymm0
+ -      -      -      -     0.50   0.25   0.26    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$4, %r11d
+ -      -      -     0.74    -      -      -     0.26    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L4063
+ -      -      -      -      -      -      -      -     0.26   0.01   0.25   0.50   0.50   0.51    -     0.33   0.34   0.34   0.33   0.33   0.35    -      -     vpcmpgtw	480(%rsp), %ymm1, %ymm4
+ -      -      -      -      -      -      -      -     0.50    -      -     0.50    -      -      -      -      -      -      -      -      -      -      -     vpaddw	%ymm4, %ymm0, %ymm0
+ -      -      -     0.50   0.25   0.01   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$5, %r11d
+ -      -      -     0.26    -      -      -     0.74    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L4063
+ -      -      -      -      -      -      -      -     0.26   0.25    -     0.50   0.75   0.26    -     0.34   0.33   0.34   0.33   0.34   0.33    -      -     vpcmpgtw	512(%rsp), %ymm1, %ymm4
+ -      -      -      -      -      -      -      -      -      -     0.25   0.75    -      -      -      -      -      -      -      -      -      -      -     vpaddw	%ymm4, %ymm0, %ymm0
+ -      -      -      -     0.26   0.25   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$6, %r11d
+ -      -      -     0.74    -      -      -     0.26    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L4063
+ -      -      -      -      -      -      -      -     0.50   0.25   0.25   0.01   0.51   0.50    -     0.34   0.33   0.34   0.34   0.34   0.33    -      -     vpcmpgtw	544(%rsp), %ymm1, %ymm4
+ -      -      -      -      -      -      -      -     0.26   0.50   0.25    -      -      -      -      -      -      -      -      -      -      -      -     vpaddw	%ymm4, %ymm0, %ymm0
+ -      -      -      -     0.25   0.75   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$8, %r11d
+ -      -      -     0.26    -      -      -     0.74    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L4063
+ -      -      -      -      -      -      -      -     0.50   0.01    -     0.50   0.50   0.51    -     0.33   0.33   0.34   0.34   0.33   0.34    -      -     vpcmpgtw	576(%rsp), %ymm1, %ymm4
+ -      -      -      -      -      -      -      -     0.75    -      -     0.26    -      -      -      -      -      -      -      -      -      -      -     vpaddw	%ymm4, %ymm0, %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     vpxor	%xmm4, %xmm4, %xmm4
+ -      -      -      -      -      -      -      -      -     0.25   0.26   0.50    -      -      -      -      -      -      -      -      -      -      -     vpsubw	%ymm0, %ymm4, %ymm4
+ -      -      -      -      -      -      -      -      -     0.50   0.51    -      -      -      -      -      -      -      -      -      -      -      -     vpsllw	$8, %ymm4, %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     vmovdqa	%ymm4, %ymm15
+ -      -      -      -      -      -      -      -     0.25   0.01   0.25   0.50    -      -      -      -      -      -      -      -      -      -      -     vpor	%ymm4, %ymm0, %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.51   0.50   1.00   0.33   0.34   0.34    -      -      -      -     1.00   vmovdqu	%ymm15, (%r10,%rcx,2)
+ -      -      -      -      -      -      -      -      -     0.25   0.76    -      -      -      -      -      -      -      -      -      -      -      -     vpsrld	%xmm3, %ymm14, %ymm14
+ -      -      -      -      -      -      -      -      -     0.01   0.99    -      -      -      -      -      -      -      -      -      -      -      -     vpsrld	%xmm3, %ymm13, %ymm13
+0.25   0.74   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.34   0.34   0.33    -      -     movq	(%rax,%rcx), %rdi
+ -      -      -      -      -      -      -      -      -     0.25   0.76    -      -      -      -      -      -      -      -      -      -      -      -     vpshufb	%ymm0, %ymm12, %ymm15
+ -      -      -      -      -      -      -      -      -     0.76   0.25    -      -      -      -      -      -      -      -      -      -      -      -     vpshufb	%ymm0, %ymm11, %ymm4
+0.74   0.01   0.25    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.33    -      -     movq	(%rdx,%rcx), %r12
+ -      -      -      -      -      -      -      -      -      -      -      -     0.01   1.00    -     0.33   0.34   0.34   0.33   0.33   0.34    -      -     vmovdqa	192(%rsp), %ymm6
+ -      -      -      -      -      -      -      -     0.01    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -     vpblendvb	%ymm5, %ymm15, %ymm4, %ymm4
+ -      -      -      -      -      -      -      -      -     0.25   0.76    -      -      -      -      -      -      -      -      -      -      -      -     vpshufb	%ymm0, %ymm10, %ymm15
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpshufb	%ymm0, %ymm6, %ymm0
+ -      -      -     0.01   0.99    -     0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%rdi, %r12
+ -      -      -      -      -      -      -      -     0.25    -      -     0.76    -      -      -      -      -      -      -      -      -      -      -     vpblendvb	%ymm5, %ymm15, %ymm0, %ymm0
+ -      -      -      -      -      -      -      -     0.99    -      -     0.01    -      -      -      -      -      -      -      -      -      -      -     vpsubw	%ymm0, %ymm1, %ymm0
+ -      -      -      -      -      -      -      -      -      -     3.00    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxwd	%xmm4, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -     vpmulld	%ymm14, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -     2.25   0.75    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxwd	%xmm0, %ymm15
+ -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -     vextracti128	$1, %ymm0, %xmm0
+ -      -      -      -      -      -      -      -      -     1.49   1.52    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxwd	%xmm0, %ymm14
+ -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -     vextracti128	$1, %ymm4, %xmm0
+ -      -      -      -      -      -      -      -      -     2.25   0.75    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxwd	%xmm0, %ymm0
+ -      -      -      -      -      -      -      -     0.25    -      -     0.76    -      -      -      -      -      -      -      -      -      -      -     vpmulld	%ymm13, %ymm0, %ymm0
+ -      -      -      -      -      -      -      -     0.75   0.01    -     0.25    -      -      -      -      -      -      -      -      -      -      -     vpaddd	%ymm1, %ymm15, %ymm1
+ -      -      -      -      -      -      -      -     0.26   0.01   0.25   0.50    -      -      -      -      -      -      -      -      -      -      -     vpminud	%ymm7, %ymm1, %ymm4
+ -      -      -      -      -      -      -      -      -      -      -      -     0.75   0.26   1.00   0.33   0.34   0.33    -      -      -     1.00    -     vmovdqa	%ymm1, (%rsi)
+ -      -      -      -      -      -      -      -     0.25   0.25    -     0.51    -      -      -      -      -      -      -      -      -      -      -     vpcmpeqd	%ymm4, %ymm1, %ymm4
+ -      -      -      -      -      -      -      -     0.51    -      -     0.50    -      -      -      -      -      -      -      -      -      -      -     vpaddd	%ymm0, %ymm14, %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.26   0.75   1.00   0.34   0.33   0.34    -      -      -      -     1.00   vmovdqa	%ymm0, 32(%rsi)
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vmovmskps	%ymm4, %r8d
+ -      -      -     0.25    -     0.01   0.75    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	$15, %r12
+ -      -      -     0.49    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L4291
+ -      -      -      -      -     0.51   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movslq	%r8d, %r12
+ -      -      -      -      -      -      -      -      -     2.22   0.78    -     0.25   0.75    -     0.34   0.33   0.33   0.33   0.35   0.33    -      -     vpmovzxwd	(%rdi), %ymm14
+ -      -      -      -     0.51   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     popcntl	%r8d, %r8d
+ -      -      -     0.26   0.25    -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addl	%r8d, %r8d
+ -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$5, %r12
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r8d, %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -     0.26   0.75    -     0.34   0.33   0.33   0.34   0.34   0.33    -      -     vmovdqa	(%rbx,%r12), %ymm13
+ -      -      -     0.25   0.25    -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%r8, %rdi
+0.25   0.25   0.50    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.68   0.66    -      -      -     2.00    -     movq	%rdi, (%rax,%rcx)
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermd	%ymm14, %ymm13, %ymm14
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vpslld	$16, %ymm1, %ymm13
+ -      -      -      -      -      -      -      -     0.26    -     0.25   0.50    -      -      -      -      -      -      -      -      -      -      -     vpor	%ymm14, %ymm13, %ymm13
+ -      -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -     vpblendvb	%ymm4, %ymm13, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00   0.01   1.00   0.35   0.32   0.34    -      -      -      -     1.00   vmovdqa	%ymm1, (%rsi)
+ -      -      -      -      -      -      -      -     0.75   0.26    -      -      -      -      -      -      -      -      -      -      -      -      -     vpminud	%ymm7, %ymm0, %ymm1
+0.75   0.25   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.34   0.34   0.33    -      -     movq	8(%rax,%rcx), %rdi
+0.25   0.01   0.75    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.33   0.33   0.33   0.35    -      -     movq	8(%rdx,%rcx), %r12
+ -      -      -      -      -      -      -      -     1.00    -      -     0.01    -      -      -      -      -      -      -      -      -      -      -     vpcmpeqd	%ymm1, %ymm0, %ymm1
+ -      -      -     0.25   0.75   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%rdi, %r12
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vmovmskps	%ymm1, %r8d
+ -      -      -      -     0.25   0.50   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	$15, %r12
+ -      -      -     0.01    -      -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L4292
+ -      -      -      -     0.25   0.26   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movslq	%r8d, %r12
+ -      -      -      -      -      -      -      -      -     1.52   1.49    -     0.25   0.75    -     0.34   0.33   0.34   0.33   0.33   0.34    -      -     vpmovzxwd	(%rdi), %ymm13
+ -      -      -     0.25   0.51   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     popcntl	%r8d, %r8d
+ -      -      -     0.26   0.25    -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addl	%r8d, %r8d
+ -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$5, %r12
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r8d, %r8d
+ -      -      -      -      -      -      -      -      -      -      -      -     0.76   0.25    -     0.35   0.33   0.33   0.33   0.34   0.34    -      -     vmovdqa	(%rbx,%r12), %ymm4
+ -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%r8, %rdi
+ -     0.26   0.74    -      -      -      -      -      -      -      -      -      -      -      -     0.64   0.67   0.69    -      -      -     2.00    -     movq	%rdi, 8(%rax,%rcx)
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermd	%ymm13, %ymm4, %ymm13
+ -      -      -      -      -      -      -      -      -     0.50   0.51    -      -      -      -      -      -      -      -      -      -      -      -     vpslld	$16, %ymm0, %ymm4
+ -      -      -      -      -      -      -      -     0.76    -      -     0.25    -      -      -      -      -      -      -      -      -      -      -     vpor	%ymm4, %ymm13, %ymm4
+ -      -      -      -      -      -      -      -     0.01    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -     vpblendvb	%ymm1, %ymm4, %ymm0, %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.75   0.25   1.00   0.34   0.34   0.33    -      -      -      -     1.00   vmovdqa	%ymm0, 32(%rsi)
+ -      -      -     0.25   0.51   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$64, %rsi
+ -      -      -     0.51   0.25    -     0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	$16, %rcx
+ -      -      -     0.01    -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L4117
+ -      -      -     0.25    -     0.75   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$32, %r13
+0.26   0.75    -      -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.35   0.33   0.34   0.34   0.33    -      -     movq	248(%rsp), %r9
+ -      -      -     0.50   0.50   0.01   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r14, %r13
+ -      -      -     0.25    -      -      -     0.76    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L4093
+0.01   0.75   0.25    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.66   0.67    -      -      -     2.00    -     movq	%r9, 248(%rsp)
+0.50    -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	256(%rsp), %rsi
+ -      -      -     0.26   0.01   0.49   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%r15,%r13,2), %r10
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%ecx, %ecx
+ -      -      -      -      -      -      -      -      -      -      -      -     0.75   0.25    -     0.34   0.34   0.33   0.34   0.33   0.33    -      -     vmovdqa	32(%rsi), %ymm13
+ -      -      -      -      -      -      -      -      -      -      -      -     0.25   0.75    -     0.34   0.33   0.34   0.33   0.33   0.34    -      -     vmovdqa	(%rsi), %ymm14
+ -      -      -      -      -      -      -      -     1.00    -      -     0.01    -      -      -      -      -      -      -      -      -      -      -     vpand	%ymm2, %ymm13, %ymm0
+ -      -      -      -      -      -      -      -      -     0.75    -     0.25    -      -      -      -      -      -      -      -      -      -      -     vpand	%ymm2, %ymm14, %ymm1
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpackssdw	%ymm0, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermq	$216, %ymm1, %ymm1
+ -      -      -      -     0.74   0.01   0.26    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$8, %r11d
+ -      -      -     0.01    -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L4293

@@ -1,0 +1,121 @@
+# batched_step_avx2_noout: symbol rarr_rows_avx2_noout_avx2_pass, loop 2 (lines 204-229 of the function), 22 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      4400
+Total Cycles:      808
+Total uOps:        4400
+
+Dispatch Width:    6
+uOps Per Cycle:    5.45
+IPC:               5.45
+Block RThroughput: 4.0
+
+
+Cycles with backend pressure increase [ 29.95% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 29.70% ]
+  - Zn3AGU0  [ 2.23% ]
+  - Zn3AGU1  [ 2.23% ]
+  - Zn3AGU2  [ 2.23% ]
+  - Zn3ALU0  [ 7.55% ]
+  - Zn3ALU1  [ 2.23% ]
+  - Zn3ALU2  [ 2.23% ]
+  - Zn3ALU3  [ 2.35% ]
+  - Zn3BRU1  [ 7.55% ]
+  - Zn3LSU  [ 15.10% ]
+  - Zn3Store  [ 29.33% ]
+  Data Dependencies:      [ 20.67% ]
+  - Register Dependencies [ 20.67% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 18.   cmovgq	%rdx, %r13
+ |
+ |    < loop carried > 
+ |
+ |      0.    addq	$4, %r8
+ |      1.    addq	$2, %rbx
+ |      2.    cmpq	%r12, %r8
+ |      3.    jne	.L11069
+ |      4.    movq	%r10, %rdi
+ |      5.    movq	-56(%rbp), %rax
+ |      6.    movq	%r14, 56(%rdi)
+ |      7.    movq	%r11, 64(%rdi)
+ +----> 8.    cmpq	%r13, %rax                        ## REGISTER dependency:  %r13
+ |      9.    movq	%r9, 72(%rdi)
+ +----> 10.   cmovleq	%rax, %r13                        ## REGISTER dependency:  %flags
+ |      11.   movq	%r13, 48(%rdi)
+ |      12.   jmp	.L11079
+ |      13.   testl	%ecx, %ecx
+ |      14.   je	.L11078
+ |      15.   movq	%rsi, %rdx
+ +----> 16.   cmpq	%rsi, %r15                        ## RESOURCE interference:  Zn3ALU3 [ probability: 18% ]
+ |      17.   cmovgq	%rax, %r11
+ +----> 18.   cmovgq	%rdx, %r13                        ## REGISTER dependency:  %flags
+ |      19.   cmovleq	%rax, %r9
+ |      20.   cmovleq	%rdx, %r14
+ |      21.   jmp	.L11066
+ |
+ |    < loop carried > 
+ |
+ +----> 8.    cmpq	%r13, %rax                        ## REGISTER dependency:  %r13
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+1.67   1.67   1.67   3.01   2.99   2.99   3.01   3.01    -      -      -      -      -      -      -     3.01   2.99   3.01   0.33   0.34   0.34   4.00   4.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -     0.02   0.98   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$4, %r8
+ -      -      -      -     0.98   0.02   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$2, %rbx
+ -      -      -      -     0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r12, %r8
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L11069
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r10, %rdi
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     movq	-56(%rbp), %rax
+0.33   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.66   0.68    -      -      -      -     2.00   movq	%r14, 56(%rdi)
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     2.00    -     movq	%r11, 64(%rdi)
+ -      -      -     0.01   0.98   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r13, %rax
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.66   0.67    -      -      -      -     2.00   movq	%r9, 72(%rdi)
+ -      -      -     0.02    -      -     0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovleq	%rax, %r13
+0.34   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.68   0.66   0.66    -      -      -     2.00    -     movq	%r13, 48(%rdi)
+ -      -      -     0.98    -      -      -     0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L11079
+ -      -      -      -     0.01   0.99   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testl	%ecx, %ecx
+ -      -      -     0.02    -      -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L11078
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rsi, %rdx
+ -      -      -      -     0.99   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rsi, %r15
+ -      -      -     0.02    -      -     0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgq	%rax, %r11
+ -      -      -     0.01    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgq	%rdx, %r13
+ -      -      -     0.98    -      -     0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovleq	%rax, %r9
+ -      -      -     0.98    -      -     0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovleq	%rdx, %r14
+ -      -      -     0.01    -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L11066

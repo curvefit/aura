@@ -1,0 +1,66 @@
+# resolve_avx2: symbol cde_resolve_avx2, loop 11 (lines 1626-1644 of the function), 16 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      3200
+Total Cycles:      550
+Total uOps:        3200
+
+Dispatch Width:    6
+uOps Per Cycle:    5.82
+IPC:               5.82
+Block RThroughput: 2.7
+
+
+No resource or data dependency bottlenecks discovered.
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+1.67   1.67   1.67   2.33   2.33   2.02   2.32   2.01    -      -      -      -      -      -      -     1.99   2.01   2.00   1.33   1.34   1.34   1.00   1.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.33   0.34   0.34   0.02   0.01   0.34   0.64    -      -      -      -      -      -      -      -     0.95   0.02   0.04   0.34   0.33   0.34    -      -     orq	(%rcx), %r10
+0.34   0.34   0.33    -     1.00    -      -      -      -      -      -      -      -      -      -     0.03   0.97   0.01   0.33   0.34   0.34    -      -     imulq	8(%rcx), %r10
+ -      -      -      -     0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%r8, %r13
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.07   1.91    -      -      -     1.00   1.00   movq	%r10, (%rax,%rsi,8)
+ -      -      -     0.33   0.63   0.02   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$1, %rsi
+ -      -      -     0.03   0.32   0.01   0.65    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	$16, %rsi
+ -      -      -     0.63    -      -      -     0.38    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L25556
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.96   0.01   0.03   0.34   0.33   0.34    -      -     movzwl	(%rdx,%rsi,2), %ecx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%r8d, %r8d
+ -      -      -      -     0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shlq	$5, %rcx
+ -      -      -     0.33   0.01   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%r15, %rcx
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.04   0.95   0.02   0.33   0.34   0.33    -      -     movzbl	24(%rcx), %edi
+ -      -      -     0.64    -     0.02   0.35    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testb	%dil, %dil
+ -      -      -     0.33    -      -      -     0.67    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25557
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%r10d, %r10d
+ -      -      -     0.04    -      -      -     0.97    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25436

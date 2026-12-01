@@ -1,0 +1,2240 @@
+{
+ "llvm_mca": "LLVM version 23.1.4",
+ "cpu": "znver3",
+ "commit": "97e4d1f",
+ "command": "python bench/mca.py --scratch /dev/shm/aura-run/docs/mca-scratch4 --out bench/results/mca-97e4d1f",
+ "loops": [
+  {
+   "target": "batched_step_avx2_out",
+   "symbol": "rarr_rows_avx2_out_avx2_pass",
+   "loop": 0,
+   "lines": [
+    72,
+    159
+   ],
+   "body_instructions": 86,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_out_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 17200.0,
+   "cycles": 4827.0,
+   "uops_per_cycle": 3.98,
+   "ipc": 3.56,
+   "rthroughput": 16.0,
+   "cycles_per_iteration": 24.135
+  },
+  {
+   "target": "batched_step_avx2_out",
+   "symbol": "rarr_rows_avx2_out_avx2_pass",
+   "loop": 1,
+   "lines": [
+    221,
+    252
+   ],
+   "body_instructions": 30,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_out_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 6000.0,
+   "cycles": 1076.0,
+   "uops_per_cycle": 5.58,
+   "ipc": 5.58,
+   "rthroughput": 5.3,
+   "cycles_per_iteration": 5.38
+  },
+  {
+   "target": "batched_step_avx2_out",
+   "symbol": "rarr_rows_avx2_out_avx2_pass",
+   "loop": 2,
+   "lines": [
+    239,
+    286
+   ],
+   "body_instructions": 39,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_out_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 7800.0,
+   "cycles": 2059.0,
+   "uops_per_cycle": 3.79,
+   "ipc": 3.79,
+   "rthroughput": 9.7,
+   "cycles_per_iteration": 10.295
+  },
+  {
+   "target": "batched_step_avx2_out",
+   "symbol": "rarr_rows_avx2_out_avx2_pass",
+   "loop": 3,
+   "lines": [
+    254,
+    297
+   ],
+   "body_instructions": 34,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_out_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 6800.0,
+   "cycles": 1807.0,
+   "uops_per_cycle": 3.76,
+   "ipc": 3.76,
+   "rthroughput": 5.7,
+   "cycles_per_iteration": 9.035
+  },
+  {
+   "target": "batched_step_avx2_out",
+   "symbol": "rarr_rows_avx2_out_avx2_pass",
+   "loop": 4,
+   "lines": [
+    279,
+    365
+   ],
+   "body_instructions": 68,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_out_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 13600.0,
+   "cycles": 5601.0,
+   "uops_per_cycle": 2.43,
+   "ipc": 2.43,
+   "rthroughput": 11.3,
+   "cycles_per_iteration": 28.005
+  },
+  {
+   "target": "batched_step_avx2_noout",
+   "symbol": "rarr_rows_avx2_noout_avx2_pass",
+   "loop": 0,
+   "lines": [
+    61,
+    132
+   ],
+   "body_instructions": 70,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_noout_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 14000.0,
+   "cycles": 3307.0,
+   "uops_per_cycle": 4.72,
+   "ipc": 4.23,
+   "rthroughput": 13.0,
+   "cycles_per_iteration": 16.535
+  },
+  {
+   "target": "batched_step_avx2_noout",
+   "symbol": "rarr_rows_avx2_noout_avx2_pass",
+   "loop": 1,
+   "lines": [
+    188,
+    208
+   ],
+   "body_instructions": 19,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_noout_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 3800.0,
+   "cycles": 779.0,
+   "uops_per_cycle": 4.88,
+   "ipc": 4.88,
+   "rthroughput": 3.2,
+   "cycles_per_iteration": 3.895
+  },
+  {
+   "target": "batched_step_avx2_noout",
+   "symbol": "rarr_rows_avx2_noout_avx2_pass",
+   "loop": 2,
+   "lines": [
+    204,
+    229
+   ],
+   "body_instructions": 22,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_noout_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 4400.0,
+   "cycles": 808.0,
+   "uops_per_cycle": 5.45,
+   "ipc": 5.45,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.04
+  },
+  {
+   "target": "batched_step_avx2_noout",
+   "symbol": "rarr_rows_avx2_noout_avx2_pass",
+   "loop": 3,
+   "lines": [
+    223,
+    275
+   ],
+   "body_instructions": 36,
+   "report": "bench/results/mca-97e4d1f/batched_step_avx2_noout_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 7200.0,
+   "cycles": 2983.0,
+   "uops_per_cycle": 2.48,
+   "ipc": 2.41,
+   "rthroughput": 6.2,
+   "cycles_per_iteration": 14.915
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 0,
+   "lines": [
+    61,
+    91
+   ],
+   "body_instructions": 29,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 5800.0,
+   "cycles": 1014.0,
+   "uops_per_cycle": 5.72,
+   "ipc": 5.72,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.07
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 1,
+   "lines": [
+    156,
+    186
+   ],
+   "body_instructions": 29,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 5800.0,
+   "cycles": 1014.0,
+   "uops_per_cycle": 5.72,
+   "ipc": 5.72,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.07
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 2,
+   "lines": [
+    241,
+    262
+   ],
+   "body_instructions": 20,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 4000.0,
+   "cycles": 716.0,
+   "uops_per_cycle": 5.59,
+   "ipc": 5.59,
+   "rthroughput": 3.3,
+   "cycles_per_iteration": 3.58
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 3,
+   "lines": [
+    321,
+    352
+   ],
+   "body_instructions": 30,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 6000.0,
+   "cycles": 1010.0,
+   "uops_per_cycle": 5.94,
+   "ipc": 5.94,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.05
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 4,
+   "lines": [
+    397,
+    428
+   ],
+   "body_instructions": 30,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 6000.0,
+   "cycles": 1010.0,
+   "uops_per_cycle": 5.94,
+   "ipc": 5.94,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.05
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 5,
+   "lines": [
+    525,
+    546
+   ],
+   "body_instructions": 20,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 4000.0,
+   "cycles": 716.0,
+   "uops_per_cycle": 5.59,
+   "ipc": 5.59,
+   "rthroughput": 3.3,
+   "cycles_per_iteration": 3.58
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 6,
+   "lines": [
+    611,
+    631
+   ],
+   "body_instructions": 19,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 3800.0,
+   "cycles": 779.0,
+   "uops_per_cycle": 4.88,
+   "ipc": 4.88,
+   "rthroughput": 3.2,
+   "cycles_per_iteration": 3.895
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 7,
+   "lines": [
+    627,
+    671
+   ],
+   "body_instructions": 27,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop7.txt",
+   "iterations": 200.0,
+   "instructions": 5400.0,
+   "cycles": 1010.0,
+   "uops_per_cycle": 5.35,
+   "ipc": 5.35,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.05
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 8,
+   "lines": [
+    782,
+    802
+   ],
+   "body_instructions": 19,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 3800.0,
+   "cycles": 779.0,
+   "uops_per_cycle": 4.88,
+   "ipc": 4.88,
+   "rthroughput": 3.2,
+   "cycles_per_iteration": 3.895
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 9,
+   "lines": [
+    798,
+    841
+   ],
+   "body_instructions": 29,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 5800.0,
+   "cycles": 1206.0,
+   "uops_per_cycle": 4.81,
+   "ipc": 4.81,
+   "rthroughput": 6.0,
+   "cycles_per_iteration": 6.03
+  },
+  {
+   "target": "batched_apply_avx2",
+   "symbol": "rarr_rows_avx2_pass",
+   "loop": 10,
+   "lines": [
+    835,
+    886
+   ],
+   "body_instructions": 28,
+   "report": "bench/results/mca-97e4d1f/batched_apply_avx2_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 5600.0,
+   "cycles": 2163.0,
+   "uops_per_cycle": 2.59,
+   "ipc": 2.59,
+   "rthroughput": 4.7,
+   "cycles_per_iteration": 10.815
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 0,
+   "lines": [
+    51,
+    82
+   ],
+   "body_instructions": 30,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 6000.0,
+   "cycles": 1015.0,
+   "uops_per_cycle": 5.91,
+   "ipc": 5.91,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.075
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 1,
+   "lines": [
+    117,
+    137
+   ],
+   "body_instructions": 19,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 3800.0,
+   "cycles": 779.0,
+   "uops_per_cycle": 4.88,
+   "ipc": 4.88,
+   "rthroughput": 3.2,
+   "cycles_per_iteration": 3.895
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 2,
+   "lines": [
+    142,
+    164
+   ],
+   "body_instructions": 19,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 3800.0,
+   "cycles": 1216.0,
+   "uops_per_cycle": 3.13,
+   "ipc": 3.13,
+   "rthroughput": 3.2,
+   "cycles_per_iteration": 6.08
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 3,
+   "lines": [
+    178,
+    208
+   ],
+   "body_instructions": 29,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 5800.0,
+   "cycles": 1014.0,
+   "uops_per_cycle": 5.72,
+   "ipc": 5.72,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.07
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 4,
+   "lines": [
+    245,
+    266
+   ],
+   "body_instructions": 20,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 4000.0,
+   "cycles": 716.0,
+   "uops_per_cycle": 5.59,
+   "ipc": 5.59,
+   "rthroughput": 3.3,
+   "cycles_per_iteration": 3.58
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 5,
+   "lines": [
+    301,
+    332
+   ],
+   "body_instructions": 30,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 6000.0,
+   "cycles": 1016.0,
+   "uops_per_cycle": 5.91,
+   "ipc": 5.91,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.08
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 6,
+   "lines": [
+    379,
+    409
+   ],
+   "body_instructions": 29,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 5800.0,
+   "cycles": 1014.0,
+   "uops_per_cycle": 5.72,
+   "ipc": 5.72,
+   "rthroughput": 5.0,
+   "cycles_per_iteration": 5.07
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 7,
+   "lines": [
+    435,
+    456
+   ],
+   "body_instructions": 20,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop7.txt",
+   "iterations": 200.0,
+   "instructions": 4000.0,
+   "cycles": 716.0,
+   "uops_per_cycle": 5.59,
+   "ipc": 5.59,
+   "rthroughput": 3.3,
+   "cycles_per_iteration": 3.58
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 8,
+   "lines": [
+    452,
+    497
+   ],
+   "body_instructions": 33,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 6600.0,
+   "cycles": 1139.0,
+   "uops_per_cycle": 5.79,
+   "ipc": 5.79,
+   "rthroughput": 5.5,
+   "cycles_per_iteration": 5.695
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 9,
+   "lines": [
+    534,
+    554
+   ],
+   "body_instructions": 19,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 3800.0,
+   "cycles": 779.0,
+   "uops_per_cycle": 4.88,
+   "ipc": 4.88,
+   "rthroughput": 3.2,
+   "cycles_per_iteration": 3.895
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 10,
+   "lines": [
+    550,
+    566
+   ],
+   "body_instructions": 14,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 2800.0,
+   "cycles": 538.0,
+   "uops_per_cycle": 5.2,
+   "ipc": 5.2,
+   "rthroughput": 2.3,
+   "cycles_per_iteration": 2.69
+  },
+  {
+   "target": "batched_apply_scalar",
+   "symbol": "rarr_rows",
+   "loop": 11,
+   "lines": [
+    560,
+    600
+   ],
+   "body_instructions": 25,
+   "report": "bench/results/mca-97e4d1f/batched_apply_scalar_loop11.txt",
+   "iterations": 200.0,
+   "instructions": 5000.0,
+   "cycles": 2051.0,
+   "uops_per_cycle": 2.44,
+   "ipc": 2.44,
+   "rthroughput": 4.2,
+   "cycles_per_iteration": 10.255
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 1,
+   "lines": [
+    98,
+    123
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 966.0,
+   "uops_per_cycle": 4.97,
+   "ipc": 4.97,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.83
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 4,
+   "lines": [
+    192,
+    217
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 966.0,
+   "uops_per_cycle": 4.97,
+   "ipc": 4.97,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.83
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 5,
+   "lines": [
+    221,
+    239
+   ],
+   "body_instructions": 12,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 2400.0,
+   "cycles": 547.0,
+   "uops_per_cycle": 4.39,
+   "ipc": 4.39,
+   "rthroughput": 2.7,
+   "cycles_per_iteration": 2.735
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 6,
+   "lines": [
+    247,
+    272
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 966.0,
+   "uops_per_cycle": 4.97,
+   "ipc": 4.97,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.83
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 8,
+   "lines": [
+    317,
+    395
+   ],
+   "body_instructions": 49,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 9800.0,
+   "cycles": 3718.0,
+   "uops_per_cycle": 2.64,
+   "ipc": 2.64,
+   "rthroughput": 8.2,
+   "cycles_per_iteration": 18.59
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 9,
+   "lines": [
+    335,
+    405
+   ],
+   "body_instructions": 47,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 9400.0,
+   "cycles": 3648.0,
+   "uops_per_cycle": 2.58,
+   "ipc": 2.58,
+   "rthroughput": 7.8,
+   "cycles_per_iteration": 18.24
+  },
+  {
+   "target": "inline_step_16_32",
+   "symbol": "loop_step_16_32",
+   "loop": 10,
+   "lines": [
+    347,
+    415
+   ],
+   "body_instructions": 48,
+   "report": "bench/results/mca-97e4d1f/inline_step_16_32_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 9600.0,
+   "cycles": 3830.0,
+   "uops_per_cycle": 2.51,
+   "ipc": 2.51,
+   "rthroughput": 8.0,
+   "cycles_per_iteration": 19.15
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 0,
+   "lines": [
+    151,
+    180
+   ],
+   "body_instructions": 20,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 4000.0,
+   "cycles": 1604.0,
+   "uops_per_cycle": 2.49,
+   "ipc": 2.49,
+   "rthroughput": 4.3,
+   "cycles_per_iteration": 8.02
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 1,
+   "lines": [
+    153,
+    226
+   ],
+   "body_instructions": 51,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 10200.0,
+   "cycles": 2014.0,
+   "uops_per_cycle": 5.06,
+   "ipc": 5.06,
+   "rthroughput": 8.5,
+   "cycles_per_iteration": 10.07
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 2,
+   "lines": [
+    290,
+    316
+   ],
+   "body_instructions": 26,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 5200.0,
+   "cycles": 914.0,
+   "uops_per_cycle": 5.91,
+   "ipc": 5.69,
+   "rthroughput": 4.5,
+   "cycles_per_iteration": 4.57
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 4,
+   "lines": [
+    867,
+    978
+   ],
+   "body_instructions": 109,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 21800.0,
+   "cycles": 3642.0,
+   "uops_per_cycle": 5.99,
+   "ipc": 5.99,
+   "rthroughput": 18.2,
+   "cycles_per_iteration": 18.21
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 5,
+   "lines": [
+    1210,
+    1235
+   ],
+   "body_instructions": 25,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 5000.0,
+   "cycles": 2411.0,
+   "uops_per_cycle": 2.07,
+   "ipc": 2.07,
+   "rthroughput": 12.0,
+   "cycles_per_iteration": 12.055
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 6,
+   "lines": [
+    1302,
+    1376
+   ],
+   "body_instructions": 71,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 14200.0,
+   "cycles": 2545.0,
+   "uops_per_cycle": 5.58,
+   "ipc": 5.58,
+   "rthroughput": 11.8,
+   "cycles_per_iteration": 12.725
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 7,
+   "lines": [
+    1449,
+    1461
+   ],
+   "body_instructions": 10,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop7.txt",
+   "iterations": 200.0,
+   "instructions": 2000.0,
+   "cycles": 407.0,
+   "uops_per_cycle": 4.91,
+   "ipc": 4.91,
+   "rthroughput": 2.0,
+   "cycles_per_iteration": 2.035
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 8,
+   "lines": [
+    1492,
+    1603
+   ],
+   "body_instructions": 109,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 21800.0,
+   "cycles": 3642.0,
+   "uops_per_cycle": 5.99,
+   "ipc": 5.99,
+   "rthroughput": 18.2,
+   "cycles_per_iteration": 18.21
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 9,
+   "lines": [
+    1728,
+    1736
+   ],
+   "body_instructions": 8,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 1600.0,
+   "cycles": 279.0,
+   "uops_per_cycle": 5.73,
+   "ipc": 5.73,
+   "rthroughput": 1.3,
+   "cycles_per_iteration": 1.395
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 10,
+   "lines": [
+    1746,
+    1975
+   ],
+   "body_instructions": 225,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 45000.0,
+   "cycles": 7544.0,
+   "uops_per_cycle": 5.99,
+   "ipc": 5.97,
+   "rthroughput": 37.7,
+   "cycles_per_iteration": 37.72
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 11,
+   "lines": [
+    1847,
+    1977
+   ],
+   "body_instructions": 127,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop11.txt",
+   "iterations": 200.0,
+   "instructions": 25400.0,
+   "cycles": 4277.0,
+   "uops_per_cycle": 5.99,
+   "ipc": 5.94,
+   "rthroughput": 21.3,
+   "cycles_per_iteration": 21.385
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 12,
+   "lines": [
+    2023,
+    2134
+   ],
+   "body_instructions": 109,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop12.txt",
+   "iterations": 200.0,
+   "instructions": 21800.0,
+   "cycles": 3642.0,
+   "uops_per_cycle": 5.99,
+   "ipc": 5.99,
+   "rthroughput": 18.2,
+   "cycles_per_iteration": 18.21
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 14,
+   "lines": [
+    2342,
+    2489
+   ],
+   "body_instructions": 130,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop14.txt",
+   "iterations": 200.0,
+   "instructions": 26000.0,
+   "cycles": 10343.0,
+   "uops_per_cycle": 2.53,
+   "ipc": 2.51,
+   "rthroughput": 25.5,
+   "cycles_per_iteration": 51.715
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 15,
+   "lines": [
+    2407,
+    2500
+   ],
+   "body_instructions": 79,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop15.txt",
+   "iterations": 200.0,
+   "instructions": 15800.0,
+   "cycles": 5645.0,
+   "uops_per_cycle": 2.8,
+   "ipc": 2.8,
+   "rthroughput": 13.2,
+   "cycles_per_iteration": 28.225
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 16,
+   "lines": [
+    2520,
+    2586
+   ],
+   "body_instructions": 61,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop16.txt",
+   "iterations": 200.0,
+   "instructions": 12200.0,
+   "cycles": 5142.0,
+   "uops_per_cycle": 2.49,
+   "ipc": 2.37,
+   "rthroughput": 11.0,
+   "cycles_per_iteration": 25.71
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 17,
+   "lines": [
+    2710,
+    2727
+   ],
+   "body_instructions": 13,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop17.txt",
+   "iterations": 200.0,
+   "instructions": 2600.0,
+   "cycles": 1960.0,
+   "uops_per_cycle": 1.33,
+   "ipc": 1.33,
+   "rthroughput": 2.5,
+   "cycles_per_iteration": 9.8
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 18,
+   "lines": [
+    2792,
+    2821
+   ],
+   "body_instructions": 25,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop18.txt",
+   "iterations": 200.0,
+   "instructions": 5000.0,
+   "cycles": 845.0,
+   "uops_per_cycle": 5.92,
+   "ipc": 5.92,
+   "rthroughput": 4.2,
+   "cycles_per_iteration": 4.225
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 19,
+   "lines": [
+    2842,
+    2870
+   ],
+   "body_instructions": 28,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop19.txt",
+   "iterations": 200.0,
+   "instructions": 5600.0,
+   "cycles": 2162.0,
+   "uops_per_cycle": 2.59,
+   "ipc": 2.59,
+   "rthroughput": 4.7,
+   "cycles_per_iteration": 10.81
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 20,
+   "lines": [
+    2871,
+    2895
+   ],
+   "body_instructions": 22,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop20.txt",
+   "iterations": 200.0,
+   "instructions": 4400.0,
+   "cycles": 1981.0,
+   "uops_per_cycle": 2.22,
+   "ipc": 2.22,
+   "rthroughput": 4.7,
+   "cycles_per_iteration": 9.905
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 21,
+   "lines": [
+    3015,
+    3285
+   ],
+   "body_instructions": 252,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop21.txt",
+   "iterations": 200.0,
+   "instructions": 50400.0,
+   "cycles": 18746.0,
+   "uops_per_cycle": 2.71,
+   "ipc": 2.69,
+   "rthroughput": 42.3,
+   "cycles_per_iteration": 93.73
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 22,
+   "lines": [
+    3288,
+    3300
+   ],
+   "body_instructions": 12,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop22.txt",
+   "iterations": 200.0,
+   "instructions": 2400.0,
+   "cycles": 812.0,
+   "uops_per_cycle": 2.96,
+   "ipc": 2.96,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.06
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 23,
+   "lines": [
+    3391,
+    3415
+   ],
+   "body_instructions": 22,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop23.txt",
+   "iterations": 200.0,
+   "instructions": 4400.0,
+   "cycles": 1783.0,
+   "uops_per_cycle": 2.47,
+   "ipc": 2.47,
+   "rthroughput": 3.7,
+   "cycles_per_iteration": 8.915
+  },
+  {
+   "target": "lane_decoder_avx2",
+   "symbol": "dec_lane_base_avx2_pass",
+   "loop": 24,
+   "lines": [
+    3411,
+    3472
+   ],
+   "body_instructions": 52,
+   "report": "bench/results/mca-97e4d1f/lane_decoder_avx2_loop24.txt",
+   "iterations": 200.0,
+   "instructions": 10400.0,
+   "cycles": 4163.0,
+   "uops_per_cycle": 2.5,
+   "ipc": 2.5,
+   "rthroughput": 9.3,
+   "cycles_per_iteration": 20.815
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 0,
+   "lines": [
+    58,
+    231
+   ],
+   "body_instructions": 168,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 33600.0,
+   "cycles": 7739.0,
+   "uops_per_cycle": 4.45,
+   "ipc": 4.34,
+   "rthroughput": 28.7,
+   "cycles_per_iteration": 38.695
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 1,
+   "lines": [
+    73,
+    233
+   ],
+   "body_instructions": 156,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 31200.0,
+   "cycles": 7012.0,
+   "uops_per_cycle": 4.54,
+   "ipc": 4.45,
+   "rthroughput": 26.5,
+   "cycles_per_iteration": 35.06
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 2,
+   "lines": [
+    249,
+    255
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 3,
+   "lines": [
+    293,
+    299
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 4,
+   "lines": [
+    337,
+    343
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 5,
+   "lines": [
+    381,
+    387
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 6,
+   "lines": [
+    410,
+    583
+   ],
+   "body_instructions": 160,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 32000.0,
+   "cycles": 7855.0,
+   "uops_per_cycle": 4.18,
+   "ipc": 4.07,
+   "rthroughput": 27.3,
+   "cycles_per_iteration": 39.275
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 7,
+   "lines": [
+    448,
+    608
+   ],
+   "body_instructions": 155,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop7.txt",
+   "iterations": 200.0,
+   "instructions": 31000.0,
+   "cycles": 18415.0,
+   "uops_per_cycle": 1.73,
+   "ipc": 1.68,
+   "rthroughput": 26.5,
+   "cycles_per_iteration": 92.075
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 8,
+   "lines": [
+    463,
+    610
+   ],
+   "body_instructions": 143,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 28600.0,
+   "cycles": 19207.0,
+   "uops_per_cycle": 1.52,
+   "ipc": 1.49,
+   "rthroughput": 24.3,
+   "cycles_per_iteration": 96.035
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 9,
+   "lines": [
+    623,
+    629
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 10,
+   "lines": [
+    658,
+    664
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 11,
+   "lines": [
+    693,
+    699
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop11.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_table_avx2",
+   "symbol": "dec_rans_lut_avx2",
+   "loop": 12,
+   "lines": [
+    728,
+    734
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_table_avx2_loop12.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 0,
+   "lines": [
+    96,
+    261
+   ],
+   "body_instructions": 160,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 32000.0,
+   "cycles": 7235.0,
+   "uops_per_cycle": 4.64,
+   "ipc": 4.42,
+   "rthroughput": 28.0,
+   "cycles_per_iteration": 36.175
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 1,
+   "lines": [
+    111,
+    263
+   ],
+   "body_instructions": 148,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 29600.0,
+   "cycles": 6804.0,
+   "uops_per_cycle": 4.56,
+   "ipc": 4.35,
+   "rthroughput": 25.8,
+   "cycles_per_iteration": 34.02
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 2,
+   "lines": [
+    274,
+    280
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 3,
+   "lines": [
+    309,
+    315
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 4,
+   "lines": [
+    344,
+    350
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 5,
+   "lines": [
+    717,
+    841
+   ],
+   "body_instructions": 116,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 23200.0,
+   "cycles": 5242.0,
+   "uops_per_cycle": 4.73,
+   "ipc": 4.43,
+   "rthroughput": 20.7,
+   "cycles_per_iteration": 26.21
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 6,
+   "lines": [
+    751,
+    878
+   ],
+   "body_instructions": 123,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 24600.0,
+   "cycles": 6335.0,
+   "uops_per_cycle": 4.14,
+   "ipc": 3.88,
+   "rthroughput": 21.8,
+   "cycles_per_iteration": 31.675
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 7,
+   "lines": [
+    894,
+    900
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop7.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 8,
+   "lines": [
+    981,
+    1054
+   ],
+   "body_instructions": 72,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 14400.0,
+   "cycles": 4711.0,
+   "uops_per_cycle": 3.06,
+   "ipc": 3.06,
+   "rthroughput": 23.5,
+   "cycles_per_iteration": 23.555
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 9,
+   "lines": [
+    1097,
+    1224
+   ],
+   "body_instructions": 122,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 24400.0,
+   "cycles": 10423.0,
+   "uops_per_cycle": 2.49,
+   "ipc": 2.34,
+   "rthroughput": 21.7,
+   "cycles_per_iteration": 52.115
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 10,
+   "lines": [
+    1114,
+    1226
+   ],
+   "body_instructions": 109,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 21800.0,
+   "cycles": 5690.0,
+   "uops_per_cycle": 4.08,
+   "ipc": 3.83,
+   "rthroughput": 19.3,
+   "cycles_per_iteration": 28.45
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 11,
+   "lines": [
+    1127,
+    1239
+   ],
+   "body_instructions": 105,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop11.txt",
+   "iterations": 200.0,
+   "instructions": 21000.0,
+   "cycles": 9276.0,
+   "uops_per_cycle": 2.39,
+   "ipc": 2.26,
+   "rthroughput": 18.5,
+   "cycles_per_iteration": 46.38
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 12,
+   "lines": [
+    1221,
+    1242
+   ],
+   "body_instructions": 15,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop12.txt",
+   "iterations": 200.0,
+   "instructions": 3000.0,
+   "cycles": 604.0,
+   "uops_per_cycle": 4.97,
+   "ipc": 4.97,
+   "rthroughput": 3.0,
+   "cycles_per_iteration": 3.02
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 13,
+   "lines": [
+    1259,
+    1265
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop13.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 275.0,
+   "uops_per_cycle": 4.36,
+   "ipc": 4.36,
+   "rthroughput": 1.3,
+   "cycles_per_iteration": 1.375
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 14,
+   "lines": [
+    1301,
+    1307
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop14.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 275.0,
+   "uops_per_cycle": 4.36,
+   "ipc": 4.36,
+   "rthroughput": 1.3,
+   "cycles_per_iteration": 1.375
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 15,
+   "lines": [
+    1340,
+    1492
+   ],
+   "body_instructions": 147,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop15.txt",
+   "iterations": 200.0,
+   "instructions": 29400.0,
+   "cycles": 5429.0,
+   "uops_per_cycle": 5.56,
+   "ipc": 5.42,
+   "rthroughput": 25.2,
+   "cycles_per_iteration": 27.145
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 16,
+   "lines": [
+    1355,
+    1494
+   ],
+   "body_instructions": 135,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop16.txt",
+   "iterations": 200.0,
+   "instructions": 27000.0,
+   "cycles": 4734.0,
+   "uops_per_cycle": 5.83,
+   "ipc": 5.7,
+   "rthroughput": 23.0,
+   "cycles_per_iteration": 23.67
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 17,
+   "lines": [
+    1505,
+    1511
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop17.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 18,
+   "lines": [
+    1539,
+    1545
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop18.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 19,
+   "lines": [
+    1572,
+    1578
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop19.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 20,
+   "lines": [
+    1606,
+    1612
+   ],
+   "body_instructions": 6,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop20.txt",
+   "iterations": 200.0,
+   "instructions": 1200.0,
+   "cycles": 209.0,
+   "uops_per_cycle": 5.74,
+   "ipc": 5.74,
+   "rthroughput": 1.0,
+   "cycles_per_iteration": 1.045
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 21,
+   "lines": [
+    1627,
+    1706
+   ],
+   "body_instructions": 65,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop21.txt",
+   "iterations": 200.0,
+   "instructions": 13000.0,
+   "cycles": 3611.0,
+   "uops_per_cycle": 3.6,
+   "ipc": 3.6,
+   "rthroughput": 13.5,
+   "cycles_per_iteration": 18.055
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 22,
+   "lines": [
+    1727,
+    1819
+   ],
+   "body_instructions": 88,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop22.txt",
+   "iterations": 200.0,
+   "instructions": 17600.0,
+   "cycles": 3225.0,
+   "uops_per_cycle": 5.64,
+   "ipc": 5.46,
+   "rthroughput": 16.0,
+   "cycles_per_iteration": 16.125
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 23,
+   "lines": [
+    1825,
+    1837
+   ],
+   "body_instructions": 12,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop23.txt",
+   "iterations": 200.0,
+   "instructions": 2400.0,
+   "cycles": 811.0,
+   "uops_per_cycle": 2.96,
+   "ipc": 2.96,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.055
+  },
+  {
+   "target": "rans_shuffle_avx2",
+   "symbol": "dec_rans_shuf32_avx2",
+   "loop": 24,
+   "lines": [
+    1872,
+    1884
+   ],
+   "body_instructions": 12,
+   "report": "bench/results/mca-97e4d1f/rans_shuffle_avx2_loop24.txt",
+   "iterations": 200.0,
+   "instructions": 2400.0,
+   "cycles": 811.0,
+   "uops_per_cycle": 2.96,
+   "ipc": 2.96,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 4.055
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 0,
+   "lines": [
+    73,
+    100
+   ],
+   "body_instructions": 25,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop0.txt",
+   "iterations": 200.0,
+   "instructions": 5000.0,
+   "cycles": 1333.0,
+   "uops_per_cycle": 4.35,
+   "ipc": 3.75,
+   "rthroughput": 5.5,
+   "cycles_per_iteration": 6.665
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 1,
+   "lines": [
+    118,
+    161
+   ],
+   "body_instructions": 40,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop1.txt",
+   "iterations": 200.0,
+   "instructions": 8000.0,
+   "cycles": 1920.0,
+   "uops_per_cycle": 4.17,
+   "ipc": 4.17,
+   "rthroughput": 6.7,
+   "cycles_per_iteration": 9.6
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 2,
+   "lines": [
+    137,
+    164
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop2.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 1612.0,
+   "uops_per_cycle": 2.98,
+   "ipc": 2.98,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 8.06
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 3,
+   "lines": [
+    167,
+    290
+   ],
+   "body_instructions": 109,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop3.txt",
+   "iterations": 200.0,
+   "instructions": 21800.0,
+   "cycles": 4721.0,
+   "uops_per_cycle": 4.83,
+   "ipc": 4.62,
+   "rthroughput": 21.0,
+   "cycles_per_iteration": 23.605
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 4,
+   "lines": [
+    267,
+    304
+   ],
+   "body_instructions": 35,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop4.txt",
+   "iterations": 200.0,
+   "instructions": 7000.0,
+   "cycles": 2021.0,
+   "uops_per_cycle": 3.86,
+   "ipc": 3.46,
+   "rthroughput": 9.5,
+   "cycles_per_iteration": 10.105
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 5,
+   "lines": [
+    285,
+    699
+   ],
+   "body_instructions": 397,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop5.txt",
+   "iterations": 200.0,
+   "instructions": 79400.0,
+   "cycles": 19099.0,
+   "uops_per_cycle": 4.16,
+   "ipc": 4.16,
+   "rthroughput": 66.2,
+   "cycles_per_iteration": 95.495
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 6,
+   "lines": [
+    967,
+    999
+   ],
+   "body_instructions": 30,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop6.txt",
+   "iterations": 200.0,
+   "instructions": 6000.0,
+   "cycles": 1821.0,
+   "uops_per_cycle": 3.73,
+   "ipc": 3.29,
+   "rthroughput": 8.5,
+   "cycles_per_iteration": 9.105
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 7,
+   "lines": [
+    986,
+    1393
+   ],
+   "body_instructions": 390,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop7.txt",
+   "iterations": 200.0,
+   "instructions": 78000.0,
+   "cycles": 19033.0,
+   "uops_per_cycle": 4.1,
+   "ipc": 4.1,
+   "rthroughput": 65.0,
+   "cycles_per_iteration": 95.165
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 8,
+   "lines": [
+    1538,
+    1572
+   ],
+   "body_instructions": 32,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop8.txt",
+   "iterations": 200.0,
+   "instructions": 6400.0,
+   "cycles": 1098.0,
+   "uops_per_cycle": 5.83,
+   "ipc": 5.83,
+   "rthroughput": 5.3,
+   "cycles_per_iteration": 5.49
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 9,
+   "lines": [
+    1557,
+    1575
+   ],
+   "body_instructions": 16,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop9.txt",
+   "iterations": 200.0,
+   "instructions": 3200.0,
+   "cycles": 550.0,
+   "uops_per_cycle": 5.82,
+   "ipc": 5.82,
+   "rthroughput": 2.7,
+   "cycles_per_iteration": 2.75
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 10,
+   "lines": [
+    1607,
+    1641
+   ],
+   "body_instructions": 32,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop10.txt",
+   "iterations": 200.0,
+   "instructions": 6400.0,
+   "cycles": 1098.0,
+   "uops_per_cycle": 5.83,
+   "ipc": 5.83,
+   "rthroughput": 5.3,
+   "cycles_per_iteration": 5.49
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 11,
+   "lines": [
+    1626,
+    1644
+   ],
+   "body_instructions": 16,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop11.txt",
+   "iterations": 200.0,
+   "instructions": 3200.0,
+   "cycles": 550.0,
+   "uops_per_cycle": 5.82,
+   "ipc": 5.82,
+   "rthroughput": 2.7,
+   "cycles_per_iteration": 2.75
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 12,
+   "lines": [
+    1654,
+    1698
+   ],
+   "body_instructions": 41,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop12.txt",
+   "iterations": 200.0,
+   "instructions": 8200.0,
+   "cycles": 1819.0,
+   "uops_per_cycle": 4.51,
+   "ipc": 4.51,
+   "rthroughput": 6.8,
+   "cycles_per_iteration": 9.095
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 13,
+   "lines": [
+    1674,
+    1701
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop13.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 1612.0,
+   "uops_per_cycle": 2.98,
+   "ipc": 2.98,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 8.06
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 14,
+   "lines": [
+    2204,
+    2231
+   ],
+   "body_instructions": 26,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop14.txt",
+   "iterations": 200.0,
+   "instructions": 5200.0,
+   "cycles": 971.0,
+   "uops_per_cycle": 5.77,
+   "ipc": 5.36,
+   "rthroughput": 4.7,
+   "cycles_per_iteration": 4.855
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 15,
+   "lines": [
+    2257,
+    2282
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop15.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 2209.0,
+   "uops_per_cycle": 2.35,
+   "ipc": 2.17,
+   "rthroughput": 4.3,
+   "cycles_per_iteration": 11.045
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 16,
+   "lines": [
+    2314,
+    2358
+   ],
+   "body_instructions": 41,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop16.txt",
+   "iterations": 200.0,
+   "instructions": 8200.0,
+   "cycles": 2015.0,
+   "uops_per_cycle": 4.07,
+   "ipc": 4.07,
+   "rthroughput": 6.8,
+   "cycles_per_iteration": 10.075
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 17,
+   "lines": [
+    2334,
+    2361
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop17.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 1612.0,
+   "uops_per_cycle": 2.98,
+   "ipc": 2.98,
+   "rthroughput": 4.0,
+   "cycles_per_iteration": 8.06
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 18,
+   "lines": [
+    2391,
+    2416
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop18.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 915.0,
+   "uops_per_cycle": 5.68,
+   "ipc": 5.25,
+   "rthroughput": 4.3,
+   "cycles_per_iteration": 4.575
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 19,
+   "lines": [
+    2425,
+    2459
+   ],
+   "body_instructions": 32,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop19.txt",
+   "iterations": 200.0,
+   "instructions": 6400.0,
+   "cycles": 1098.0,
+   "uops_per_cycle": 5.83,
+   "ipc": 5.83,
+   "rthroughput": 5.3,
+   "cycles_per_iteration": 5.49
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 20,
+   "lines": [
+    2444,
+    2462
+   ],
+   "body_instructions": 16,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop20.txt",
+   "iterations": 200.0,
+   "instructions": 3200.0,
+   "cycles": 550.0,
+   "uops_per_cycle": 5.82,
+   "ipc": 5.82,
+   "rthroughput": 2.7,
+   "cycles_per_iteration": 2.75
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 21,
+   "lines": [
+    2478,
+    2503
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop21.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 2209.0,
+   "uops_per_cycle": 2.35,
+   "ipc": 2.17,
+   "rthroughput": 4.3,
+   "cycles_per_iteration": 11.045
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 22,
+   "lines": [
+    2537,
+    2562
+   ],
+   "body_instructions": 24,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop22.txt",
+   "iterations": 200.0,
+   "instructions": 4800.0,
+   "cycles": 915.0,
+   "uops_per_cycle": 5.68,
+   "ipc": 5.25,
+   "rthroughput": 4.3,
+   "cycles_per_iteration": 4.575
+  },
+  {
+   "target": "resolve_avx2",
+   "symbol": "cde_resolve_avx2",
+   "loop": 23,
+   "lines": [
+    2596,
+    2624
+   ],
+   "body_instructions": 26,
+   "report": "bench/results/mca-97e4d1f/resolve_avx2_loop23.txt",
+   "iterations": 200.0,
+   "instructions": 5200.0,
+   "cycles": 2209.0,
+   "uops_per_cycle": 2.54,
+   "ipc": 2.35,
+   "rthroughput": 4.7,
+   "cycles_per_iteration": 11.045
+  }
+ ]
+}

@@ -1,0 +1,114 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 23 (lines 3391-3415 of the function), 22 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      4400
+Total Cycles:      1783
+Total uOps:        4400
+
+Dispatch Width:    6
+uOps Per Cycle:    2.47
+IPC:               2.47
+Block RThroughput: 3.7
+
+
+Cycles with backend pressure increase [ 19.35% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 11.67% ]
+  - Zn3AGU0  [ 1.57% ]
+  - Zn3AGU1  [ 1.57% ]
+  - Zn3AGU2  [ 1.57% ]
+  - Zn3ALU0  [ 0.90% ]
+  - Zn3BRU1  [ 0.90% ]
+  - Zn3FPSt  [ 1.51% ]
+  - Zn3LSU  [ 9.81% ]
+  - Zn3Load  [ 0.06% ]
+  - Zn3Store  [ 0.28% ]
+  Data Dependencies:      [ 18.45% ]
+  - Register Dependencies [ 18.45% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 0.    addq	-35144(%rbp), %r12
+ |      1.    movq	-35112(%rbp), %rdx
+ +----> 2.    vmovdqu	%ymm5, (%r12)                     ## REGISTER dependency:  %r12
+ |      3.    vmovdqu	%ymm5, 32(%r12)
+ |      4.    jmp	.L25732
+ |      5.    cmpb	$1, %r12b
+ |      6.    je	.L26111
+ |      7.    cmpb	$2, %r12b
+ |      8.    jne	.L25744
+ +----> 9.    movq	-35144(%rbp), %rsi                ## RESOURCE interference:  Zn3LSU [ probability: 3% ]
+ |      10.   movq	%r11, %rdx
+ |      11.   leaq	-35120(%rbp), %rdi
+ |      12.   movq	%r11, -35160(%rbp)
+ +----> 13.   movl	%r10d, -35176(%rbp)               ## RESOURCE interference:  Zn3LSU [ probability: 60% ]
+ |      14.   callq	dec_rans_static
+ +----> 15.   movl	-35176(%rbp), %r10d               ## RESOURCE interference:  Zn3LSU [ probability: 1% ]
+ +----> 16.   movq	-35160(%rbp), %r11                ## RESOURCE interference:  Zn3LSU [ probability: 68% ]
+ |      17.   vpxor	%xmm5, %xmm5, %xmm5
+ |      18.   testl	%eax, %eax
+ |      19.   jne	.L25744
+ +----> 20.   leaq	(%r11,%r11), %r12                 ## REGISTER dependency:  %r11
+        21.   jmp	.L25740
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+3.00   3.00   3.00   3.00   1.33   1.34   1.34   3.00    -      -      -      -     1.00   1.00   2.00   3.67   3.66   3.67   1.67   1.67   1.67   3.00   3.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.40   0.48   0.13    -     0.26   0.60   0.14    -      -      -      -      -      -      -      -     0.36   0.34   0.31   0.13   0.34   0.53    -      -     addq	-35144(%rbp), %r12
+0.52   0.37   0.11    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.35   0.31   0.54   0.13   0.34    -      -     movq	-35112(%rbp), %rdx
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.31   0.33   0.36    -      -      -      -     1.00   vmovdqu	%ymm5, (%r12)
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -     1.00   0.36   0.33   0.32    -      -      -     1.00    -     vmovdqu	%ymm5, 32(%r12)
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25732
+ -      -      -      -     0.40   0.14   0.46    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpb	$1, %r12b
+ -      -      -     0.90    -      -      -     0.10    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L26111
+ -      -      -      -     0.14   0.46   0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpb	$2, %r12b
+ -      -      -     0.10    -      -      -     0.90    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25744
+0.22   0.10   0.68    -      -      -      -      -      -      -      -      -      -      -      -     0.32   0.36   0.33   0.42   0.25   0.34    -      -     movq	-35144(%rbp), %rsi
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r11, %rdx
+0.10   0.71   0.20    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	-35120(%rbp), %rdi
+0.70   0.15   0.15    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.64   0.71    -      -      -      -     2.00   movq	%r11, -35160(%rbp)
+0.73   0.12   0.15    -      -      -      -      -      -      -      -      -      -      -      -     0.72   0.63   0.65    -      -      -     2.00    -     movl	%r10d, -35176(%rbp)
+ -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	dec_rans_static
+0.13   0.08   0.79    -      -      -      -      -      -      -      -      -      -      -      -     0.31   0.34   0.36   0.25   0.35   0.41    -      -     movl	-35176(%rbp), %r10d
+0.08   0.61   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.31   0.36   0.34   0.33   0.61   0.07    -      -     movq	-35160(%rbp), %r11
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     vpxor	%xmm5, %xmm5, %xmm5
+ -      -      -      -     0.53   0.14   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testl	%eax, %eax
+ -      -      -     0.87    -      -      -     0.14    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25744
+0.13   0.40   0.48    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%r11,%r11), %r12
+ -      -      -     0.14    -      -      -     0.87    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25740
+warning: found a call in the input assembly sequence.
+note: call instructions are not correctly modeled. Assume a latency of 100cy.

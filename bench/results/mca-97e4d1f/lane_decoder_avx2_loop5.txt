@@ -1,0 +1,117 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 5 (lines 1210-1235 of the function), 25 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      5000
+Total Cycles:      2411
+Total uOps:        5000
+
+Dispatch Width:    6
+uOps Per Cycle:    2.07
+IPC:               2.07
+Block RThroughput: 12.0
+
+
+Cycles with backend pressure increase [ 97.93% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 97.68% ]
+  - Zn3FP45  [ 32.73% ]
+  - Zn3FPSt  [ 56.95% ]
+  - Zn3LSU  [ 32.81% ]
+  - Zn3Store  [ 97.59% ]
+  Data Dependencies:      [ 8.46% ]
+  - Register Dependencies [ 8.46% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+        0.    vmovq	(%rdi), %xmm4
+        1.    subq	$-128, %rsi
+ +----< 2.    addq	$32, %rdi
+ |      3.    subq	$-128, %rax
+ +----> 4.    vmovq	-24(%rdi), %xmm3                  ## REGISTER dependency:  %rdi
+ +----> 5.    vmovq	-16(%rdi), %xmm2                  ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 6.    vmovq	-8(%rdi), %xmm1                   ## RESOURCE interference:  Zn3FP45 [ probability: 99% ]
+ |      7.    vmovq	%xmm4, -128(%rax)
+ |      8.    vmovq	%xmm0, -120(%rax)
+ |      9.    movq	$0, -112(%rax)
+ |      10.   vmovq	%xmm3, -96(%rax)
+ |      11.   vmovq	%xmm0, -88(%rax)
+ |      12.   movq	$0, -80(%rax)
+ |      13.   vmovq	%xmm2, -64(%rax)
+ |      14.   vmovq	%xmm0, -56(%rax)
+ |      15.   movq	$0, -48(%rax)
+ +----> 16.   vmovq	%xmm1, -32(%rax)                  ## REGISTER dependency:  %xmm1
+ |      17.   vmovq	%xmm0, -24(%rax)
+ |      18.   movq	$0, -16(%rax)
+ |      19.   movw	$0, -128(%rsi)
+ |      20.   movw	$0, -96(%rsi)
+ |      21.   movw	$0, -64(%rsi)
+ |      22.   movw	$0, -32(%rsi)
+ |      23.   cmpq	%r9, %rsi
+ |      24.   jne	.L25710
+ |
+ |    < loop carried > 
+ |
+ +----> 5.    vmovq	-16(%rdi), %xmm2                  ## RESOURCE interference:  Zn3LSU [ probability: 0% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+2.67   2.67   2.67   1.00   1.00   1.00   1.00   1.00    -      -      -      -     6.00   6.00   8.00   9.00   9.01   9.99   1.33   1.34   1.34   12.00  12.00  
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -      -      -      -      -      -      -      -      -     0.99   0.02    -     0.98   0.01   0.02   0.33   0.34   0.34    -      -     vmovq	(%rdi), %xmm4
+ -      -      -      -      -     0.01   1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	$-128, %rsi
+ -      -      -      -      -     1.00   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$32, %rdi
+ -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	$-128, %rax
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -      -     0.98   0.01   0.01   0.34   0.34   0.33    -      -     vmovq	-24(%rdi), %xmm3
+ -      -      -      -      -      -      -      -      -      -      -      -     0.99   0.02    -     0.98   0.01   0.02   0.34   0.33   0.34    -      -     vmovq	-16(%rdi), %xmm2
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00   0.01    -     0.98   0.01   0.02   0.33   0.34   0.34    -      -     vmovq	-8(%rdi), %xmm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.01   1.00   1.00   0.01   0.98   0.01    -      -      -      -     1.00   vmovq	%xmm4, -128(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00   0.01   1.00   0.99   0.01   0.01    -      -      -     1.00    -     vmovq	%xmm0, -120(%rax)
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.01   1.97    -      -      -      -     2.00   movq	$0, -112(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.01   0.99   0.01    -      -      -     1.00    -     vmovq	%xmm3, -96(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.98   1.00   0.01   0.01   0.98    -      -      -      -     1.00   vmovq	%xmm0, -88(%rax)
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.02   1.96   0.02    -      -      -     2.00    -     movq	$0, -80(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.01   0.02   0.98    -      -      -      -     1.00   vmovq	%xmm2, -64(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.98   1.00   0.01   0.01   0.98    -      -      -     1.00    -     vmovq	%xmm0, -56(%rax)
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.02   1.96   0.02    -      -      -      -     2.00   movq	$0, -48(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.01   0.02   0.98    -      -      -     1.00    -     vmovq	%xmm1, -32(%rax)
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00   0.01   1.00   0.01   0.99   0.01    -      -      -      -     1.00   vmovq	%xmm0, -24(%rax)
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     1.97   0.01   0.02    -      -      -     2.00    -     movq	$0, -16(%rax)
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.01   0.03   1.96    -      -      -      -     2.00   movw	$0, -128(%rsi)
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.03   1.96   0.01    -      -      -     2.00    -     movw	$0, -96(%rsi)
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     1.96   0.01   0.03    -      -      -      -     2.00   movw	$0, -64(%rsi)
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.02   1.96    -      -      -     2.00    -     movw	$0, -32(%rsi)
+ -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r9, %rsi
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25710

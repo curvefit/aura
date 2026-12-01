@@ -1,0 +1,110 @@
+# batched_apply_scalar: symbol rarr_rows, loop 2 (lines 142-164 of the function), 19 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      3800
+Total Cycles:      1216
+Total uOps:        3800
+
+Dispatch Width:    6
+uOps Per Cycle:    3.13
+IPC:               3.13
+Block RThroughput: 3.2
+
+
+Cycles with backend pressure increase [ 33.06% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 2.55% ]
+  - Zn3ALU0  [ 2.55% ]
+  - Zn3ALU1  [ 0.16% ]
+  - Zn3ALU2  [ 0.16% ]
+  - Zn3ALU3  [ 1.64% ]
+  - Zn3BRU1  [ 1.07% ]
+  Data Dependencies:      [ 32.98% ]
+  - Register Dependencies [ 32.98% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 13.   cmovleq	16(%rsp), %r9
+ |
+ |    < loop carried > 
+ |
+ |      0.    cmpq	%rbp, %r9
+ |      1.    movq	%rbp, %rax
+ |      2.    cmovleq	%r9, %rax
+ |      3.    jmp	.L14995
+ |      4.    cmpl	$64, %ecx
+ |      5.    sete	%cl
+ |      6.    movzbl	%cl, %ecx
+ |      7.    addl	$2, %ecx
+ |      8.    testq	%r14, %r14
+ |      9.    je	.L15118
+ +----> 10.   cmpq	%r9, %rbp                         ## REGISTER dependency:  %r9
+ |      11.   movq	56(%r12), %r11
+ |      12.   movq	64(%r12), %rbx
+ +----> 13.   cmovleq	16(%rsp), %r9                     ## REGISTER dependency:  %flags
+ |      14.   movq	72(%r12), %r8
+ |      15.   cmpl	$2, %ecx
+ |      16.   je	.L15119
+ |      17.   testq	%r15, %r15
+ |      18.   jle	.L15056
+ |
+ |    < loop carried > 
+ |
+ +----> 0.    cmpq	%rbp, %r9                         ## REGISTER dependency:  %r9
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+1.33   1.34   1.34   3.09   2.99   3.00   3.96   2.98    -      -      -      -      -      -      -     1.33   1.34   1.34   1.33   1.34   1.34    -      -     
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -     0.01   0.03   0.12   0.86    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rbp, %r9
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rbp, %rax
+ -      -      -     0.95    -      -     0.06    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovleq	%r9, %rax
+ -      -      -     0.87    -      -      -     0.14    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L14995
+ -      -      -     0.09   0.03   0.83   0.06    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$64, %ecx
+ -      -      -     0.08    -      -     1.92    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     sete	%cl
+ -      -      -      -     0.06   0.95    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movzbl	%cl, %ecx
+ -      -      -     0.03   0.87   0.06   0.05    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addl	$2, %ecx
+ -      -      -     0.01   0.89   0.09   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%r14, %r14
+ -      -      -     0.07    -      -      -     0.94    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L15118
+ -      -      -     0.02   0.12   0.86   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r9, %rbp
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     movq	56(%r12), %r11
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     movq	64(%r12), %rbx
+0.33   0.35   0.33   0.06    -      -     0.94    -      -      -      -      -      -      -      -     0.33   0.35   0.33   0.33   0.35   0.33    -      -     cmovleq	16(%rsp), %r9
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     movq	72(%r12), %r8
+ -      -      -     0.03   0.91   0.04   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$2, %ecx
+ -      -      -     0.04    -      -      -     0.96    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L15119
+ -      -      -     0.81   0.10   0.06   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testq	%r15, %r15
+ -      -      -     0.06    -      -      -     0.95    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L15056

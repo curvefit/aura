@@ -1,0 +1,58 @@
+# lane_decoder_avx2: symbol dec_lane_base_avx2_pass, loop 9 (lines 1728-1736 of the function), 8 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      1600
+Total Cycles:      279
+Total uOps:        1600
+
+Dispatch Width:    6
+uOps Per Cycle:    5.73
+IPC:               5.73
+Block RThroughput: 1.3
+
+
+No resource or data dependency bottlenecks discovered.
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+1.00   1.00   1.00   1.00   1.00   1.00   1.00   1.00    -      -      -      -      -      -      -     1.33   1.34   1.34   0.67   0.67   0.67   1.00   1.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.66   0.01   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.97   0.02   0.34   0.33   0.34    -      -     movzbl	(%r8,%rdx), %esi
+ -      -      -     0.01   0.66   0.34   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpb	%cl, %sil
+ -      -      -     1.00    -      -      -     0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jae	.L25590
+0.01   0.98   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.34   0.65   0.33   0.34   0.34    -      -     movq	-32896(%rbp,%rsi,8), %rsi
+0.34   0.01   0.66    -      -      -      -      -      -      -      -      -      -      -      -     1.30   0.03   0.67    -      -      -     1.00   1.00   movq	%rsi, (%r15,%rdx,8)
+ -      -      -      -     0.34   0.65   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$1, %rdx
+ -      -      -     0.01    -     0.01   0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %r13
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L25616

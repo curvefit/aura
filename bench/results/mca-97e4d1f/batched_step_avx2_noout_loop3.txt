@@ -1,0 +1,149 @@
+# batched_step_avx2_noout: symbol rarr_rows_avx2_noout_avx2_pass, loop 3 (lines 223-275 of the function), 36 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      7200
+Total Cycles:      2983
+Total uOps:        7400
+
+Dispatch Width:    6
+uOps Per Cycle:    2.48
+IPC:               2.41
+Block RThroughput: 6.2
+
+
+Cycles with backend pressure increase [ 20.11% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 11.26% ]
+  - Zn3AGU0  [ 4.59% ]
+  - Zn3AGU1  [ 4.59% ]
+  - Zn3AGU2  [ 4.59% ]
+  - Zn3ALU0  [ 0.13% ]
+  - Zn3ALU3  [ 0.03% ]
+  - Zn3BRU1  [ 0.13% ]
+  - Zn3LSU  [ 10.33% ]
+  - Zn3Store  [ 8.55% ]
+  Data Dependencies:      [ 20.11% ]
+  - Register Dependencies [ 20.11% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 14.   movq	32(%rdi), %r13
+ |
+ |    < loop carried > 
+ |
+ +----> 0.    cmpq	%rsi, %r15                        ## REGISTER dependency:  %r13
+ |      1.    cmovgq	%rax, %r11
+ |      2.    cmovgq	%rdx, %r13
+ +----> 3.    cmovleq	%rax, %r9                         ## REGISTER dependency:  %flags
+ |      4.    cmovleq	%rdx, %r14
+ |      5.    jmp	.L11066
+ |      6.    movq	-56(%rbp), %rcx
+ |      7.    vpextrw	$0, %xmm1, %r14d
+ |      8.    movq	%r11, 64(%rdi)
+ |      9.    movq	%r14, 56(%rdi)
+ |      10.   movq	%rcx, 48(%rdi)
+ +----> 11.   movq	%r9, 72(%rdi)                     ## REGISTER dependency:  %r9
+ |      12.   cmpq	%rbx, %r15
+ |      13.   jle	.L11079
+ +----> 14.   movq	32(%rdi), %r13                    ## RESOURCE interference:  Zn3LSU [ probability: 27% ]
+ |      15.   addq	%rsi, %rbx
+ |      16.   movq	%rdx, %rcx
+ |      17.   subq	%rbx, %rcx
+ |      18.   movq	%r13, %r15
+ |      19.   jmp	.L11061
+ |      20.   movl	%ebx, %r11d
+ |      21.   movl	%r8d, %r9d
+ |      22.   xorl	%ebx, %ebx
+ |      23.   jmp	.L11054
+ |      24.   movq	-64(%rbp), %rcx
+ +----> 25.   cmpq	%rsi, %r15                        ## REGISTER dependency:  %r13
+ |      26.   movq	%r8, -80(%rbp)
+ |      27.   movq	%rdi, -72(%rbp)
+ |      28.   movq	%rcx, %rdx
+ +----> 29.   cmovgq	%r15, %rdx                        ## REGISTER dependency:  %flags
+ |      30.   callq	aura_step_walk_
+ |      31.   movq	-72(%rbp), %rdi
+ |      32.   movq	-80(%rbp), %r8
+ |      33.   movq	%rax, %rdx
+ |      34.   movl	(%rdi,%rax,4), %eax
+ |      35.   jmp	.L11067
+ |
+ |    < loop carried > 
+ |
+ +----> 0.    cmpq	%rsi, %r15                        ## RESOURCE interference:  Zn3ALU3 [ probability: 56% ]
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+4.00   4.00   4.00   4.28   2.41   2.42   3.01   3.88    -      -      -      -     1.00   1.00    -     6.01   6.01   5.99   2.00   2.00   2.00   6.00   6.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -      -     0.43   0.56   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rsi, %r15
+ -      -      -     0.02    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgq	%rax, %r11
+ -      -      -     0.99    -      -     0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgq	%rdx, %r13
+ -      -      -     0.02    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovleq	%rax, %r9
+ -      -      -     0.99    -      -     0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovleq	%rdx, %r14
+ -      -      -     0.51    -      -      -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L11066
+0.85   0.01   0.14    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   1.00    -     0.01    -      -     movq	-56(%rbp), %rcx
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00    -      -      -      -      -      -      -      -      -     vpextrw	$0, %xmm1, %r14d
+0.02   0.29   0.70    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.65   0.68    -      -      -      -     2.00   movq	%r11, 64(%rdi)
+0.29   0.70   0.02    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.68   0.67    -      -      -     2.00    -     movq	%r14, 56(%rdi)
+0.44   0.42   0.14    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.67   0.68    -      -      -      -     2.00   movq	%rcx, 48(%rdi)
+0.42   0.14   0.44    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.68   0.65    -      -      -     2.00    -     movq	%r9, 72(%rdi)
+ -      -      -      -     0.68   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rbx, %r15
+ -      -      -     0.27    -      -      -     0.73    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jle	.L11079
+ -     0.31   0.70    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.28   0.44   0.29    -      -     movq	32(%rdi), %r13
+ -      -      -     0.14   0.31   0.54   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%rsi, %rbx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rdx, %rcx
+ -      -      -      -     0.54   0.46    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%rbx, %rcx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r13, %r15
+ -      -      -     0.18    -      -      -     0.82    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L11061
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%ebx, %r11d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r8d, %r9d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%ebx, %ebx
+ -      -      -     0.30    -      -      -     0.70    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L11054
+0.56   0.14   0.29    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.34   0.32   0.58    -     0.42    -      -     movq	-64(%rbp), %rcx
+ -      -      -     0.01   0.46   0.54    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rsi, %r15
+0.28   0.57   0.14    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.65   0.70    -      -      -      -     2.00   movq	%r8, -80(%rbp)
+0.57   0.14   0.28    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.70   0.65    -      -      -     2.00    -     movq	%rdi, -72(%rbp)
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rcx, %rdx
+ -      -      -     0.01    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovgq	%r15, %rdx
+ -      -      -     0.39    -      -      -     0.62    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     callq	aura_step_walk_
+0.14   0.28   0.58    -      -      -      -      -      -      -      -      -      -      -      -     0.36   0.32   0.33    -     0.14   0.86    -      -     movq	-72(%rbp), %rdi
+0.15   0.71   0.14    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34    -     1.00    -      -      -     movq	-80(%rbp), %r8
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rax, %rdx
+0.28   0.29   0.43    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.15   0.42   0.43    -      -     movl	(%rdi,%rax,4), %eax
+ -      -      -     0.48    -      -      -     0.52    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L11067
+warning: found a call in the input assembly sequence.
+note: call instructions are not correctly modeled. Assume a latency of 100cy.

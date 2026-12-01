@@ -1,0 +1,198 @@
+# rans_shuffle_avx2: symbol dec_rans_shuf32_avx2, loop 21 (lines 1627-1706 of the function), 65 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      13000
+Total Cycles:      3611
+Total uOps:        13000
+
+Dispatch Width:    6
+uOps Per Cycle:    3.60
+IPC:               3.60
+Block RThroughput: 13.5
+
+
+Cycles with backend pressure increase [ 92.22% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 92.05% ]
+  - Zn3AGU0  [ 5.34% ]
+  - Zn3AGU1  [ 5.34% ]
+  - Zn3AGU2  [ 5.34% ]
+  - Zn3FP1  [ 10.80% ]
+  - Zn3FP2  [ 10.80% ]
+  - Zn3FP45  [ 16.42% ]
+  - Zn3FPSt  [ 54.14% ]
+  - Zn3LSU  [ 27.28% ]
+  - Zn3Store  [ 43.31% ]
+  Data Dependencies:      [ 76.16% ]
+  - Register Dependencies [ 76.16% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+        0.    movl	$-1, %eax
+        1.    jmp	.L4000
+        2.    vmovdqa	384(%rsp), %ymm0
+        3.    movl	$1, %eax
+        4.    vmovdqu	%ymm0, (%r14)
+        5.    vmovdqa	416(%rsp), %ymm0
+        6.    vmovdqu	%ymm0, 32(%r14)
+        7.    vmovdqa	448(%rsp), %ymm0
+        8.    vmovdqu	%ymm0, 64(%r14)
+        9.    vmovdqa	480(%rsp), %ymm0
+        10.   vmovdqu	%ymm0, 96(%r14)
+        11.   jmp	.L4000
+        12.   cmpl	$1, %r11d
+        13.   jne	.L4046
+        14.   vpsrlw	$1, %ymm0, %ymm1
+        15.   vmovdqa	%ymm1, 384(%rsp)
+        16.   vpsrlw	$1, %ymm0, %ymm1
+        17.   vmovdqa	%ymm1, 416(%rsp)
+        18.   vpsrlw	$1, %ymm0, %ymm1
+        19.   vmovdqa	%ymm1, 448(%rsp)
+        20.   vpsrlw	$1, %ymm0, %ymm1
+        21.   vmovdqa	%ymm1, 480(%rsp)
+        22.   vpsrlw	$1, %ymm0, %ymm1
+        23.   vmovdqa	%ymm1, 512(%rsp)
+        24.   vpsrlw	$1, %ymm0, %ymm1
+        25.   vmovdqa	%ymm1, 544(%rsp)
+        26.   movl	$32767, %esi
+        27.   vmovd	%esi, %xmm1
+        28.   movl	$32767, %esi
+        29.   vpbroadcastw	%xmm1, %ymm1
+        30.   vmovdqa	%ymm1, 576(%rsp)
+        31.   jmp	.L4059
+        32.   movq	%r11, %rcx
+        33.   movb	%dl, 2(%r15)
+ +----< 34.   movl	12(%r10), %r8d
+ |      35.   movb	%dh, 2(%rcx)
+ |      36.   movq	128(%rsp), %rdx
+ +----> 37.   leal	-1(%r8), %ebx                     ## REGISTER dependency:  %r8d
+ |      38.   movl	%r8d, %r13d
+ |      39.   movb	%al, 2(%rdx)
+ |      40.   movq	160(%rsp), %rdx
+ |      41.   movb	%bl, 2(%rdi)
+ |      42.   movb	%ah, 2(%rdx)
+ |      43.   movq	%r12, %rax
+ +----> 44.   movb	%bh, 2(%rax)                      ## REGISTER dependency:  %ebx
+ +----> 45.   movl	64(%rsp), %eax                    ## RESOURCE interference:  Zn3LSU [ probability: 0% ]
+ |      46.   movq	8(%rsp), %rbx
+ +----> 47.   movl	(%rbx,%rax,4), %ebx               ## REGISTER dependency:  %eax
+ |      48.   movl	%r8d, %eax
+ |      49.   movzbl	%ah, %eax
+ |      50.   movl	%ebx, %r8d
+ |      51.   movl	%eax, 96(%rsp)
+ +----> 52.   movzbl	%bh, %ebx                         ## REGISTER dependency:  %ebx
+ |      53.   jmp	.L4095
+ |      54.   movl	$16, %ecx
+ |      55.   jmp	.L4092
+ |      56.   testl	%r8d, %r8d
+ |      57.   je	.L4080
+ |      58.   xorl	%r9d, %r9d
+ +----> 59.   popcntl	%r8d, %r9d                        ## REGISTER dependency:  %ebx
+ +----> 60.   addl	%r9d, %r9d                        ## REGISTER dependency:  %r9d
+ |      61.   movl	%r9d, %r9d
+ |      62.   movq	%r9, 32(%rsp)
+ +----> 63.   cmpq	%r9, %r12                         ## REGISTER dependency:  %r9d
+ +----> 64.   jl	.L4107                                    ## REGISTER dependency:  %flags
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+5.00   5.00   5.00   4.49   5.01   5.05   5.97   4.49    -     4.00   3.00    -     8.02   8.99   11.00  12.34  12.34  12.33  3.33   3.34   3.34   13.50  13.50  
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -     0.01    -     1.96   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$-1, %eax
+ -      -      -     0.50    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L4000
+ -      -      -      -      -      -      -      -      -      -      -      -     0.99   0.02    -     0.33   0.34   0.34   0.33   0.33   0.34    -      -     vmovdqa	384(%rsp), %ymm0
+ -      -      -      -     1.96   0.03   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$1, %eax
+ -      -      -      -      -      -      -      -      -      -      -      -     0.03   0.98   1.00   0.33   0.33   0.35    -      -      -     0.50   0.50   vmovdqu	%ymm0, (%r14)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.03   0.98    -     0.32   0.35   0.34   0.34   0.34   0.33    -      -     vmovdqa	416(%rsp), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.98   0.03   1.00   0.34   0.34   0.33    -      -      -     0.50   0.50   vmovdqu	%ymm0, 32(%r14)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.99   0.01    -     0.33   0.33   0.35   0.35   0.33   0.32    -      -     vmovdqa	448(%rsp), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.99   0.01   1.00   0.34   0.33   0.34    -      -      -     0.50   0.50   vmovdqu	%ymm0, 64(%r14)
+ -      -      -      -      -      -      -      -      -      -      -      -     0.03   0.98    -     0.34   0.33   0.34   0.32   0.34   0.35    -      -     vmovdqa	480(%rsp), %ymm0
+ -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.99   1.00   0.33   0.34   0.34    -      -      -     0.50   0.50   vmovdqu	%ymm0, 96(%r14)
+ -      -      -     0.51    -      -      -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L4000
+ -      -      -      -     0.02    -     0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$1, %r11d
+ -      -      -     0.50    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L4046
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vpsrlw	$1, %ymm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.98   0.03   1.00   0.34   0.33   0.33    -      -      -     0.50   0.50   vmovdqa	%ymm1, 384(%rsp)
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpsrlw	$1, %ymm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.01   0.99   1.00   0.34   0.33   0.34    -      -      -     0.50   0.50   vmovdqa	%ymm1, 416(%rsp)
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vpsrlw	$1, %ymm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.98   0.02   1.00   0.33   0.34   0.34    -      -      -     0.50   0.50   vmovdqa	%ymm1, 448(%rsp)
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpsrlw	$1, %ymm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.97   0.03   1.00   0.34   0.33   0.34    -      -      -     0.50   0.50   vmovdqa	%ymm1, 480(%rsp)
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vpsrlw	$1, %ymm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.03   0.98   1.00   0.34   0.34   0.33    -      -      -     0.50   0.50   vmovdqa	%ymm1, 512(%rsp)
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpsrlw	$1, %ymm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.98   0.02   1.00   0.33   0.34   0.34    -      -      -     0.50   0.50   vmovdqa	%ymm1, 544(%rsp)
+ -      -      -      -     1.92   0.05   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$32767, %esi
+ -      -      -      -      -      -      -      -      -      -      -      -     0.03   1.97    -      -      -      -      -      -      -      -      -     vmovd	%esi, %xmm1
+ -      -      -      -     0.05   0.03   1.92    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$32767, %esi
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpbroadcastw	%xmm1, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     0.02   0.99   1.00   0.33   0.34   0.34    -      -      -     0.50   0.50   vmovdqa	%ymm1, 576(%rsp)
+ -      -      -     0.03    -      -      -     0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L4059
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r11, %rcx
+0.01   0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     1.00   1.00   movb	%dl, 2(%r15)
+0.01   0.01   0.98    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.34   0.34   0.33    -      -     movl	12(%r10), %r8d
+0.01   0.98   0.02    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.67   0.67    -      -      -     1.00   1.00   movb	%dh, 2(%rcx)
+0.02   0.98   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.34   0.33   0.34    -      -     movq	128(%rsp), %rdx
+0.02   0.01   0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leal	-1(%r8), %ebx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r8d, %r13d
+0.98   0.02   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     1.00   1.00   movb	%al, 2(%rdx)
+0.98   0.01   0.02    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     movq	160(%rsp), %rdx
+0.97   0.01   0.02    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.67   0.66    -      -      -     1.00   1.00   movb	%bl, 2(%rdi)
+0.02   0.98   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.66   0.67    -      -      -     1.00   1.00   movb	%ah, 2(%rdx)
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r12, %rax
+0.98   0.01   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.68   0.66   0.66    -      -      -     1.00   1.00   movb	%bh, 2(%rax)
+0.02   0.97   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.34   0.34   0.33    -      -     movl	64(%rsp), %eax
+0.01   0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.34   0.33   0.34    -      -     movq	8(%rsp), %rbx
+0.99   0.01   0.01    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.33   0.34   0.34    -      -     movl	(%rbx,%rax,4), %ebx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r8d, %eax
+ -      -      -      -     0.98    -     0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movzbl	%ah, %eax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%ebx, %r8d
+0.01   0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.67   0.67    -      -      -     1.00   1.00   movl	%eax, 96(%rsp)
+ -      -      -      -     0.01   0.97   0.03    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movzbl	%bh, %ebx
+ -      -      -     0.49    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L4095
+ -      -      -      -     0.01   0.04   1.95    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$16, %ecx
+ -      -      -     0.51    -      -      -     0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L4092
+ -      -      -      -     0.01   0.98   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testl	%r8d, %r8d
+ -      -      -     0.49    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     je	.L4080
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     xorl	%r9d, %r9d
+ -      -      -     0.97   0.02   0.01   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     popcntl	%r8d, %r9d
+ -      -      -      -     0.01   0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addl	%r9d, %r9d
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r9d, %r9d
+0.01   0.98   0.02    -      -      -      -      -      -      -      -      -      -      -      -     0.69   0.66   0.65    -      -      -     1.00   1.00   movq	%r9, 32(%rsp)
+ -      -      -      -     0.03   0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r9, %r12
+ -      -      -     0.51    -      -      -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jl	.L4107

@@ -1,0 +1,125 @@
+# resolve_avx2: symbol cde_resolve_avx2, loop 23 (lines 2596-2624 of the function), 26 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      5200
+Total Cycles:      2209
+Total uOps:        5600
+
+Dispatch Width:    6
+uOps Per Cycle:    2.54
+IPC:               2.35
+Block RThroughput: 4.7
+
+
+Cycles with backend pressure increase [ 94.93% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 17.25% ]
+  - Zn3AGU0  [ 8.51% ]
+  - Zn3AGU1  [ 8.51% ]
+  - Zn3AGU2  [ 8.51% ]
+  - Zn3ALU0  [ 0.18% ]
+  - Zn3BRU1  [ 0.18% ]
+  - Zn3LSU  [ 17.07% ]
+  Data Dependencies:      [ 94.88% ]
+  - Register Dependencies [ 94.88% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 24.   subq	%rdx, %r12
+ |
+ |    < loop carried > 
+ |
+ |      0.    movq	32(%rbx), %rdx
+ |      1.    movl	%r12d, %r11d
+ |      2.    andl	$7, %r11d
+ |      3.    movq	%rdx, 24(%rsp)
+ |      4.    movq	%r12, %rdx
+ |      5.    movl	%r11d, 16(%rsp)
+ |      6.    movq	24(%rsp), %r11
+ +----> 7.    sarq	$3, %rdx                          ## REGISTER dependency:  %r12
+ +----> 8.    movq	(%r11,%rdx), %rdx                 ## REGISTER dependency:  %rdx
+ +----> 9.    movzbl	16(%rsp), %r11d                   ## RESOURCE interference:  Zn3AGU1 [ probability: 0% ]
+ +----> 10.   shrxq	%r11, %rdx, %rdx                  ## REGISTER dependency:  %r11d
+ |      11.   cmpl	$56, %r10d
+ |      12.   jg	.L25394
+ +----> 13.   bzhiq	%r8, %rdx, %rdx                   ## REGISTER dependency:  %rdx
+ |      14.   jmp	.L25389
+ |      15.   movl	$7, %eax
+ |      16.   jmp	.L25343
+ |      17.   movzbl	%r8b, %r9d
+ |      18.   leaq	(,%rdx,8), %r11
+ |      19.   leaq	(%r9,%r13), %r12
+ |      20.   cmpq	%r12, %r11
+ |      21.   jb	.L25385
+ +----> 22.   leaq	-320(,%rdx,8), %rdx               ## REGISTER dependency:  %rdx
+ |      23.   movq	%r13, %r12
+ +----> 24.   subq	%rdx, %r12                        ## REGISTER dependency:  %rdx
+ |      25.   jmp	.L25393
+ |
+ |    < loop carried > 
+ |
+ +----> 2.    andl	$7, %r11d                         ## REGISTER dependency:  %r12
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+2.33   2.34   2.34   3.50   3.03   3.04   3.98   3.46    -      -      -      -      -      -      -     2.65   2.68   2.68   1.33   1.34   1.34   2.00   2.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.35   0.33   0.34   0.34    -      -     movq	32(%rbx), %rdx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	%r12d, %r11d
+ -      -      -      -     0.02   0.04   0.95    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     andl	$7, %r11d
+0.38   0.31   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.66   0.64   0.70    -      -      -      -     2.00   movq	%rdx, 24(%rsp)
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r12, %rdx
+0.31   0.32   0.38    -      -      -      -      -      -      -      -      -      -      -      -     0.64   0.71   0.65    -      -      -     2.00    -     movl	%r11d, 16(%rsp)
+0.33   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.35   0.33   0.33   0.34   0.34    -      -     movq	24(%rsp), %r11
+ -      -      -      -     0.98   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     sarq	$3, %rdx
+0.32   0.37   0.31    -      -      -      -      -      -      -      -      -      -      -      -     0.36   0.33   0.32   0.34   0.34   0.33    -      -     movq	(%r11,%rdx), %rdx
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.34   0.33   0.34    -      -     movzbl	16(%rsp), %r11d
+ -      -      -      -     0.06   0.95    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     shrxq	%r11, %rdx, %rdx
+ -      -      -     0.47   0.02   0.02   0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$56, %r10d
+ -      -      -     0.03    -      -      -     0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jg	.L25394
+ -      -      -      -     0.96   0.05    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     bzhiq	%r8, %rdx, %rdx
+ -      -      -     0.51    -      -      -     0.50    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25389
+ -      -      -      -     0.04   0.03   1.93    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movl	$7, %eax
+ -      -      -     0.50    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25343
+ -      -      -     0.94   0.02   0.03   0.02    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movzbl	%r8b, %r9d
+ -      -      -     0.04    -     0.48   0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(,%rdx,8), %r11
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%r9,%r13), %r12
+ -      -      -     0.05   0.02   0.93   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r12, %r11
+ -      -      -     0.02    -      -      -     0.98    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jb	.L25385
+ -      -      -     0.47   0.01   0.49   0.04    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	-320(,%rdx,8), %rdx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r13, %r12
+ -      -      -      -     0.93   0.02   0.06    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     subq	%rdx, %r12
+ -      -      -     0.50    -      -      -     0.51    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jmp	.L25393

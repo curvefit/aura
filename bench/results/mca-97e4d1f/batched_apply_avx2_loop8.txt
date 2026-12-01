@@ -1,0 +1,106 @@
+# batched_apply_avx2: symbol rarr_rows_avx2_pass, loop 8 (lines 782-802 of the function), 19 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      3800
+Total Cycles:      779
+Total uOps:        3800
+
+Dispatch Width:    6
+uOps Per Cycle:    4.88
+IPC:               4.88
+Block RThroughput: 3.2
+
+
+Cycles with backend pressure increase [ 62.26% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 57.25% ]
+  - Zn3ALU0  [ 57.25% ]
+  - Zn3ALU1  [ 57.00% ]
+  - Zn3ALU2  [ 57.00% ]
+  - Zn3ALU3  [ 57.12% ]
+  - Zn3BRU1  [ 0.13% ]
+  Data Dependencies:      [ 26.96% ]
+  - Register Dependencies [ 26.96% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 16.   addq	$4, %rbp
+ |
+ |    < loop carried > 
+ |
+ +----> 0.    movl	(%rbp), %esi                      ## REGISTER dependency:  %rbp
+ |      1.    movl	(%rbx), %ecx
+ |      2.    movq	%r15, %rdx
+ +----> 3.    cmpq	%r11, %rsi                        ## REGISTER dependency:  %esi
+ |      4.    movl	%ecx, (%rdi,%rsi,4)
+ |      5.    movq	%rcx, %rax
+ +----> 6.    cmovlq	%r9, %rdx                         ## REGISTER dependency:  %flags
+ +----> 7.    cmpq	%rsi, %r9                         ## RESOURCE interference:  Zn3ALU0 [ probability: 9% ]
+ +----> 8.    cmoveq	%rcx, %r13                        ## REGISTER dependency:  %flags
+ +----> 9.    cmpq	%rsi, %r15                        ## RESOURCE interference:  Zn3ALU3 [ probability: 8% ]
+ +----> 10.   cmoveq	%rcx, %r12                        ## REGISTER dependency:  %flags
+ +----> 11.   cmpl	$1, %ecx                          ## RESOURCE interference:  Zn3ALU0 [ probability: 16% ]
+ +----> 12.   adcq	$0, %rdx                          ## REGISTER dependency:  %flags
+ +----> 13.   cmpq	%rdx, %rsi                        ## REGISTER dependency:  %rdx
+ |      14.   jl	.L13936
+ +----> 15.   addq	$4, %rbx                          ## RESOURCE interference:  Zn3ALU3 [ probability: 8% ]
+ |      16.   addq	$4, %rbp
+ +----> 17.   cmpq	%rbx, %r14                        ## REGISTER dependency:  %rbx
+ +----> 18.   jne	.L13858                           ## REGISTER dependency:  %flags
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+1.00   1.00   1.00   3.76   3.75   3.75   3.75   2.00    -      -      -      -      -      -      -     1.32   1.35   1.34   0.67   0.67   0.67   1.00   1.00   
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+0.50   0.25   0.26    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.33   0.42   0.26    -      -     movl	(%rbp), %esi
+0.17   0.26   0.57    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.34   0.25   0.42    -      -     movl	(%rbx), %ecx
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%r15, %rdx
+ -      -      -     0.34   0.17   0.27   0.24    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%r11, %rsi
+0.34   0.50   0.17    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.68   0.67    -      -      -     1.00   1.00   movl	%ecx, (%rdi,%rsi,4)
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     movq	%rcx, %rax
+ -      -      -     0.66    -      -     0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmovlq	%r9, %rdx
+ -      -      -     0.17   0.32   0.27   0.25    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rsi, %r9
+ -      -      -     0.51    -      -     0.49    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmoveq	%rcx, %r13
+ -      -      -     0.23   0.49   0.12   0.17    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rsi, %r15
+ -      -      -     0.57    -      -     0.43    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmoveq	%rcx, %r12
+ -      -      -     0.17   0.41   0.11   0.32    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpl	$1, %ecx
+ -      -      -     0.04   1.70   1.88   0.38    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     adcq	$0, %rdx
+ -      -      -     0.11   0.33   0.31   0.26    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rdx, %rsi
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jl	.L13936
+ -      -      -     0.32   0.16   0.35   0.18    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$4, %rbx
+ -      -      -     0.49   0.08   0.13   0.31    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$4, %rbp
+ -      -      -     0.17   0.11   0.34   0.39    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     cmpq	%rbx, %r14
+ -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L13858
