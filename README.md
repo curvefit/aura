@@ -276,9 +276,10 @@ $ aura notes edit ticks.aura --description "ES and NQ ticks, 2026-01-07"
   - `where={"symbol": "ES"}` resolves text against the dictionary and skips blocks with no match
     before it decodes the other columns.
   - `rows=[5, 17, 90]` returns exactly those rows (by number, in the order asked) and decodes only
-    the blocks that hold one. A block is decoded whole, so a read of scattered rows costs the blocks
-    it touches: smaller blocks (`block_size=` at write time) make it cheaper and the file larger.
-    Not combined with `start=`/`end=`, `where=` or `depth=`.
+    the blocks that hold one. A block is decoded whole, so the read costs the blocks it touches:
+    cheap for rows that lie close together, a full decode for 1,000 rows spread over a few million
+    (measured, with the effect of `block_size=`, in `bench/README.md`). Not combined with
+    `start=`/`end=`, `where=` or `depth=`.
   - `aura.scan()` yields one block at a time in bounded memory.
 - **Fits the Python data stack.** Write from dicts of NumPy arrays, Arrow tables, pandas or polars
   frames. Read to NumPy, Arrow or pandas.
