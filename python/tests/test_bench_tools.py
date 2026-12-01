@@ -110,3 +110,14 @@ def test_window_bounds_take_the_unit_the_file_stores(tmp_path):
     baseline.check_same_rows({"aura": {"rows": 100}, "parquet_default": {"rows": 100}, "x": {"error": "e"}}, "window")
     with pytest.raises(SystemExit, match="Aura 100, parquet_default 0"):
         baseline.check_same_rows({"aura": {"rows": 100}, "parquet_default": {"rows": 0}}, "window")
+    # a DBN file of a wide snapshot table holds several records per table row: it must return that multiple
+    per = baseline.dbn_records_per_row({"dbn_records": 5100, "rows": 100})
+    assert per == {"dbn": 51, "dbn_zst": 51, "dbn_zst19": 51}
+    baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 1020}, "dbn_zst": {"rows": 1020}}, "window", per)
+    with pytest.raises(SystemExit, match="dbn 20 .expected 1,020: 51 records per row"):
+        baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 20}}, "window", per)
+    assert baseline.dbn_records_per_row({"dbn_records": 100, "rows": 100}) == {}
+    # records per row that vary: not comparable, left out
+    per = baseline.dbn_records_per_row({"dbn_records": 5103, "rows": 100})
+    assert per["dbn"] is None
+    baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 999}}, "window", per)
