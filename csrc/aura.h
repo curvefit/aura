@@ -791,7 +791,8 @@ void aura_replay_book_close(AuraReplayBook *b);
    source of each best (value j there is value[j][source]; aura_replay_values_at fills an array). */
 typedef struct {
     uint32_t *bid_index, *ask_index; /* required */
-    void     *bid_size, *ask_size;   /* required: uint32_t or int64_t entries (the block's size_width) */
+    void     *bid_size, *ask_size;   /* required: uint32_t or int64_t entries (the block's size_width);
+                                        aura_replay_book_at writes int64_t in every block */
     int32_t  *bid_src, *ask_src;     /* both or neither, and only for a read with several values */
 } AuraTops;
 /* Once per message: apply the next n messages (groups) of the current block, to its end at most, and write the top
@@ -821,7 +822,8 @@ int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, 
    position while their time is not above the ask. An ask before the first message gets the top at the position
    (the read's starting book for a new book object), an ask after the last message the read's last top.
    Indexes belong to a block, so a call answers the asks that are settled inside the current block and stops at
-   its end: it returns the asks answered (entries 0 .. return - 1 of out) and *block (or NULL) gets their block;
+   its end: it returns the asks answered (entries 0 .. return - 1 of out; the sizes are int64_t here, whatever
+   the block's width, because the caller cannot know the block before the call) and *block (or NULL) gets their block;
    the caller goes on with times + return until all are answered (a return of 0 with n > 0 means the block held no
    answer, the next call starts the next block). The position ends after the last message applied. A read without
    blocks is AURA_ERR_ARGS. */

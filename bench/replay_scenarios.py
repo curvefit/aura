@@ -4,7 +4,9 @@
 
 Builds the core as the Python package builds it (-O3, run-time instruction set) and the program with -O2
 -march=native, runs it on the quietest physical core with the files in RAM, prints the program's lines and writes
-the JSON it prints (plus the command, commit and load average) to --json. Needs gcc and libzstd (zstd.h). `--only-new` runs scenario 3 (variants a to f) and scenario 6 only; `--core` pins to a given core."""
+the JSON it prints (plus the command, commit and load average) to --json. Needs gcc and libzstd (zstd.h). `--only-new` runs scenario 3 (variants a to f) and scenario 6 only; `--only s3c,s3f_ask_1s:aura_lib` runs the
+lines whose "scenario:format" starts with one of the given prefixes (scenario 6 only when one of them names it); `--ts-unit-ns N` states the time column's unit when the DBN records are those of
+another book (scenario 3f needs it); `--core` pins to a given core."""
 
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ ROOT = HERE.parent
 
 
 def run(scratch: pathlib.Path, aura_file: str, dbn: str, dbn_zst: str | None, rounds: int, cc: str = "gcc", core: int | None = None,
-        only_new: bool = False) -> dict:
+        only_new: bool = False, only: str | None = None, ts_unit_ns: int = 0) -> dict:
     scratch.mkdir(parents=True, exist_ok=True)
     obj, exe = scratch / f"aura_{cc}.o", scratch / f"replay_scenarios_{cc}"
     subprocess.run([cc, "-O3", "-std=c11", "-c", str(ROOT / "csrc" / "aura.c"), "-o", str(obj)], check=True)
@@ -30,6 +32,7 @@ def run(scratch: pathlib.Path, aura_file: str, dbn: str, dbn_zst: str | None, ro
                     str(HERE / "replay_scenarios.c"), str(obj), "-lpthread", "-lm", "-lzstd"], check=True)
     cores, busy = ([core], {}) if core is not None else machine.pick_cores(1)
     cmd = ["taskset", "-c", str(cores[0]), str(exe), aura_file, "--dbn", dbn, "--rounds", str(rounds)] + (["--dbn-zst", dbn_zst] if dbn_zst else []) + (["--only-new"] if only_new else [])
+    cmd += (["--only", only] if only else []) + (["--ts-unit-ns", str(ts_unit_ns)] if ts_unit_ns else [])
     la = machine.load()
     p = subprocess.run(cmd, capture_output=True, text=True)
     line = p.stdout.split("JSON ", 1)
@@ -52,8 +55,11 @@ def main() -> None:
     ap.add_argument("--json")
     ap.add_argument("--core", type=int)
     ap.add_argument("--only-new", action="store_true")
+    ap.add_argument("--only")
+    ap.add_argument("--ts-unit-ns", type=int, default=0)
     a = ap.parse_args()
-    r = run(pathlib.Path(a.scratch), a.book, a.dbn, a.dbn_zst, a.rounds, core=a.core, only_new=a.only_new)
+    r = run(pathlib.Path(a.scratch), a.book, a.dbn, a.dbn_zst, a.rounds, core=a.core, only_new=a.only_new, only=a.only,
+            ts_unit_ns=a.ts_unit_ns)
     print(r.get("program_log", r.get("error", "")))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps(r, indent=1))

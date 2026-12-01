@@ -1116,6 +1116,7 @@ static void rbook_run_apply(AuraReplayBook *b, int64_t k, int out) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int64_t e = b->row + b->se[k];
     rbook_apply(b, e, out);
+    if (k == 0) return; /* nothing applied: the position may be inside a message, whose end stays */
     b->grp += k;
     b->gend = b->grp < o->groups ? e + b->r->group_rows[o->group0 + b->grp] : o->rows;
 }
@@ -1188,9 +1189,11 @@ int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *
     return n;
 }
 
-/* The message of every row of rows [r0, e) into sg (8 entries are written per message, so sg has 8 spare ones):
-   one step per message, no branch on a row. grp and gend may lag behind r0 (a rows-type call does not walk the
-   messages); they end as the message of row e - 1 and its end. */
+/* The message of every row of rows [r0, e) into sg: one step per message, no branch on a row. A message of up to
+   16 rows is two stores of 8 entries (its first 8 rows and its last 8; they overlap or coincide when it is
+   shorter, and the entries past its end are written again by the next message), so the only branch that depends
+   on a message's length is the one for more than 16 rows; sg has 8 spare entries. grp and gend may lag behind r0
+   (a rows-type call does not walk the messages); they end as the message of row e - 1 and its end. */
 static void rbook_row_groups(AuraReplayBook *b, int64_t r0, int64_t e) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int64_t *gr = b->r->group_rows + o->group0;
@@ -1198,9 +1201,10 @@ static void rbook_row_groups(AuraReplayBook *b, int64_t r0, int64_t e) {
     int64_t g = b->grp, ge = b->gend, pos = r0;
     for (;;) {
         const int64_t c = (ge < e ? ge : e) - pos; /* rows of message g in the step (below 1: it ended before) */
-        uint32_t *w = sg + (pos - r0);
+        uint32_t *w = sg + (pos - r0), *w2 = w + (c > 16 ? 8 : c > 8 ? c - 8 : 0);
         for (int t = 0; t < 8; t++) w[t] = (uint32_t)g;
-        if (__builtin_expect(c > 8, 0)) for (int64_t t = 8; t < c; t++) w[t] = (uint32_t)g;
+        for (int t = 0; t < 8; t++) w2[t] = (uint32_t)g;
+        if (__builtin_expect(c > 16, 0)) for (int64_t t = 16; t < c; t++) w[t] = (uint32_t)g;
         pos += c > 0 ? c : 0;
         if (ge >= e || g + 1 >= o->groups) break;
         ge += gr[++g];
@@ -1294,20 +1298,16 @@ int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, 
     return b->row - start;
 }
 
-/* Entries i0 .. i1 - 1 of the outputs filled with entry p of the scratch */
+/* Entries i0 .. i1 - 1 of the outputs of aura_replay_book_at (sizes as int64_t in every block) filled with entry p
+   of the scratch */
 static void rtops_fill(const AuraReplayBook *b, const AuraTops *t, int64_t i0, int64_t i1, int64_t p, int w64) {
     const uint32_t vb = b->sb[p], va = b->sa[p];
+    const int64_t v0 = w64 ? ((const int64_t *)b->sq0)[p] : (int64_t)((const uint32_t *)b->sq0)[p];
+    const int64_t v1 = w64 ? ((const int64_t *)b->sq1)[p] : (int64_t)((const uint32_t *)b->sq1)[p];
     for (int64_t i = i0; i < i1; i++) t->bid_index[i] = vb;
     for (int64_t i = i0; i < i1; i++) t->ask_index[i] = va;
-    if (w64) {
-        const int64_t v0 = ((const int64_t *)b->sq0)[p], v1 = ((const int64_t *)b->sq1)[p];
-        for (int64_t i = i0; i < i1; i++) ((int64_t *)t->bid_size)[i] = v0;
-        for (int64_t i = i0; i < i1; i++) ((int64_t *)t->ask_size)[i] = v1;
-    } else {
-        const uint32_t v0 = ((const uint32_t *)b->sq0)[p], v1 = ((const uint32_t *)b->sq1)[p];
-        for (int64_t i = i0; i < i1; i++) ((uint32_t *)t->bid_size)[i] = v0;
-        for (int64_t i = i0; i < i1; i++) ((uint32_t *)t->ask_size)[i] = v1;
-    }
+    for (int64_t i = i0; i < i1; i++) ((int64_t *)t->bid_size)[i] = v0;
+    for (int64_t i = i0; i < i1; i++) ((int64_t *)t->ask_size)[i] = v1;
     if (t->bid_src) {
         const int32_t v0 = b->ss0[p], v1 = b->ss1[p];
         for (int64_t i = i0; i < i1; i++) t->bid_src[i] = v0;
@@ -1388,18 +1388,25 @@ int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, cons
             } else { /* else each ask loads its top: no branch that depends on where the asks fall */
                 const uint32_t *so = b->so;
                 uint32_t *ob = out->bid_index + a, *oa = out->ask_index + a;
-                for (int64_t i = 0; i < A; i++) {
-                    const int64_t p = (int64_t)se[so[i]] - 1;
-                    ob[i] = b->sb[p]; oa[i] = b->sa[p];
-                    if (w64) {
-                        ((int64_t *)out->bid_size)[a + i] = ((const int64_t *)b->sq0)[p];
-                        ((int64_t *)out->ask_size)[a + i] = ((const int64_t *)b->sq1)[p];
-                    } else {
-                        ((uint32_t *)out->bid_size)[a + i] = ((const uint32_t *)b->sq0)[p];
-                        ((uint32_t *)out->ask_size)[a + i] = ((const uint32_t *)b->sq1)[p];
+                int64_t *q0 = (int64_t *)out->bid_size + a, *q1 = (int64_t *)out->ask_size + a;
+                if (w64) {
+                    for (int64_t i = 0; i < A; i++) {
+                        const int64_t p = (int64_t)se[so[i]] - 1;
+                        ob[i] = b->sb[p]; oa[i] = b->sa[p];
+                        q0[i] = ((const int64_t *)b->sq0)[p]; q1[i] = ((const int64_t *)b->sq1)[p];
                     }
-                    if (out->bid_src) { out->bid_src[a + i] = b->ss0[p]; out->ask_src[a + i] = b->ss1[p]; }
+                } else {
+                    for (int64_t i = 0; i < A; i++) {
+                        const int64_t p = (int64_t)se[so[i]] - 1;
+                        ob[i] = b->sb[p]; oa[i] = b->sa[p];
+                        q0[i] = ((const uint32_t *)b->sq0)[p]; q1[i] = ((const uint32_t *)b->sq1)[p];
+                    }
                 }
+                if (out->bid_src)
+                    for (int64_t i = 0; i < A; i++) {
+                        const int64_t p = (int64_t)se[so[i]] - 1;
+                        out->bid_src[a + i] = b->ss0[p]; out->ask_src[a + i] = b->ss1[p];
+                    }
             }
         }
         a += A;

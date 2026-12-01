@@ -421,7 +421,15 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
             free(book);
         }
     }
-    /* the core's apply: batches of rows with the bests after every row, whole groups, the top of the book */
+    /* the core's apply: batches of rows with the bests after every row, whole groups, the top of the book, and the
+       calls for backtest logic (the top once per message, the rows that changed it, the top at a list of times: the
+       message times are a column of the file or the group counts, the asks random, neither sorted) */
+    const int64_t *clock = grows;
+    for (uint32_t c = 0; c < s->num_columns && (flags & AURA_REPLAY_GROUP_COLUMNS); c++)
+        if (s->columns[c].phys_kind == AURA_KIND_INT64 && aura_replay_group_column(rp, c, NULL)) {
+            clock = (const int64_t *)aura_replay_group_column(rp, c, NULL);
+            break;
+        }
     AuraReplayBook *bk = NULL;
     if (aura_replay_book_open(rp, &bk) == 0 && bk) {
         enum { BATCH = 512 };
@@ -430,11 +438,39 @@ static void replay_all(const AuraFile *f, int64_t nb, int nthreads, int verify) 
         int64_t bs[BATCH], as[BATCH], px[4][8], vals[BATCH], bv[8], av[8];
         static int64_t xb[8][BATCH], xa[8][BATCH];
         AuraBest best;
+        uint32_t crow[BATCH], cgrp[BATCH];
+        int64_t rend[BATCH], asks[BATCH];
+        const AuraTops tops = {bi, ai, bs, as, nv > 1 ? s0 : NULL, nv > 1 ? s1 : NULL};
         const int with_best = (int)orn(2);
         for (int64_t guard = 0; guard < 4 * MAX_ROWS; guard++) {
             int64_t did;
-            const uint64_t how = orn(4);
+            const uint64_t how = orn(7);
             if (how == 0) did = aura_replay_book_groups(bk, 1 + (int64_t)orn(40));
+            else if (how >= 4) { /* the calls for backtest logic: every answer inside the block they name */
+                const int64_t n = 1 + (int64_t)orn(BATCH);
+                int64_t k = 0, ablk = -1;
+                const AuraTops *tp = how == 4 && orn(8) == 0 ? NULL : &tops; /* messages applied without answers */
+                if (how == 4) k = did = aura_replay_book_messages(bk, n, tp, orn(2) ? rend : NULL);
+                else if (how == 5) did = aura_replay_book_changes(bk, n, (int)orn(2), &tops, crow, orn(2) ? cgrp : NULL, &k);
+                else {
+                    int64_t t0 = (int64_t)orn(1 << 16) - 256;
+                    const int64_t stride = (int64_t)orn(64);
+                    for (int64_t i = 0; i < n; i++) asks[i] = orn(16) ? (t0 += (int64_t)orn((uint64_t)stride + 1)) : (int64_t)orn(1 << 16);
+                    k = did = aura_replay_book_at(bk, clock, asks, n, &tops, &ablk);
+                }
+                if (did < 0 || k < 0 || k > n) { if (did >= 0) fail("backtest call: more answers than asked"); break; }
+                if (aura_replay_book_best(bk, &best) != 0) fail("replay position after a backtest call");
+                if (how == 6 ? (ablk < 0 || ablk >= nblk) : (did > 0 && best.block >= nblk)) fail("backtest call: block out of range");
+                const AuraReplayBlock *o = aura_replay_block(rp, how == 6 ? ablk : best.block);
+                for (int64_t i = 0; o && tp && i < k; i++) {
+                    if (bi[i] > (uint32_t)o->levels || ai[i] > (uint32_t)o->levels) fail("backtest call: best outside the block");
+                    if (nv > 1 && (s0[i] < -o->levels - 1 || s0[i] >= o->rows || s1[i] < -o->levels - 1 || s1[i] >= o->rows))
+                        fail("backtest call: source outside the block");
+                    if (how == 5 && (crow[i] >= (uint64_t)o->rows || (i && crow[i] <= crow[i - 1]))) fail("backtest call: changed rows out of order");
+                }
+                if (did == 0 && (best.block >= nblk || orn(8) == 0)) break;
+                continue;
+            }
             else if (how == 1 && nv > 1) {
                 did = aura_replay_book_rows_src(bk, 1 + (int64_t)orn(BATCH), bi, ai, bs, as, s0, s1);
                 if (did > 0) { /* the rows are of the block the position is in: its values at the sources */

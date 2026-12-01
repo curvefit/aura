@@ -111,6 +111,7 @@ from ._core import (
     AuraColumnSpecC,
     AuraMetaC,
     AuraRelationC,
+    AuraTopsC,
     AuraWriteOptionsC,
     load_lib,
 )
@@ -121,6 +122,7 @@ __version__ = "0.3.0"
 __all__ = [
     "AuraError",
     "AuraTypeError",
+    "ReplayBook",
     "Writer",
     "edit_notes",
     "info",
@@ -1481,7 +1483,56 @@ def _read_replay(f: _File, start: Any, end: Any, threads: int, verify_crc: bool)
             for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
     left = [f.names[i] for i in range(f.ncolumns) if lib.aura_replay_column_state(ptr, i) == 3]  # .._COL_PER_ROW
     return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols,
-            "value_columns": vnames, "not_carried": left}
+            "value_columns": vnames, "not_carried": left, "handle": h}
+
+
+class ReplayBook:
+    """The book of ``rep = read(path, replay=True)`` stepped by the core's calls for backtest logic
+    (docs/replay.md). A call works inside one block and returns ``block`` (index ``i`` is the price
+    ``rep["blocks"][block]["price"][i]``), ``done`` (messages or rows applied, times answered; 0 at the end) and
+    the tops as arrays: ``bid_index``, ``ask_index``, ``bid_size``, ``ask_size`` (several values: ``bid_src``, ``ask_src``)."""
+
+    def __init__(self, rep: dict[str, Any]) -> None:
+        self._h, self._bk = rep["handle"], c_void_p()
+        _check(self._h.lib.aura_replay_book_open(self._h.ptr, byref(self._bk)), "the replay book could not be opened")
+
+    def __del__(self) -> None:
+        self._h.lib.aura_replay_book_close(self._bk)
+
+    def _run(self, n: int, more: dict[str, Any], call: Any, wide: bool = False) -> dict[str, Any]:
+        lib, a = self._h.lib, {"bid_index": np.empty(n, np.uint32), "ask_index": np.empty(n, np.uint32),
+                               "bid_size": np.empty(n, np.int64), "ask_size": np.empty(n, np.int64)}
+        if lib.aura_replay_values(self._h.ptr) > 1:
+            a.update(bid_src=np.empty(n, np.int32), ask_src=np.empty(n, np.int32))
+        tops = AuraTopsC(*[v.ctypes.data for v in a.values()])
+        a.update(more)
+        done, k = call(lib, byref(tops), a)
+        _check(min(done, 0), "the replay call failed")
+        pos = (c_int64 * 9)()  # AuraBest: the block comes first
+        lib.aura_replay_book_best(self._bk, pos)
+        w32 = k and not wide and lib.aura_replay_block(self._h.ptr, pos[0]).contents.size_width == 32
+        out = {key: (v.view(np.uint32) if w32 and key.endswith("_size") else v)[:k] for key, v in a.items()}
+        return {**out, "block": pos[0], "done": done}
+
+    def messages(self, n: int) -> dict[str, Any]:
+        """The top after each of the next ``n`` messages of the block, and ``row_end`` (the block's rows applied)."""
+        return self._run(n, {"row_end": np.empty(n, np.int64)}, lambda lib, t, a: (
+            lib.aura_replay_book_messages(self._bk, n, t, a["row_end"].ctypes.data),) * 2)
+
+    def changes(self, n: int, levels_only: bool = False) -> dict[str, Any]:
+        """The next ``n`` rows of the block: those that changed the top (``row``, their message ``group``, the new top)."""
+        ch = c_int64()
+        return self._run(n, {"row": np.empty(n, np.uint32), "group": np.empty(n, np.uint32)}, lambda lib, t, a: (
+            lib.aura_replay_book_changes(self._bk, n, int(levels_only), t, a["row"].ctypes.data, a["group"].ctypes.data,
+                                         byref(ch)), ch.value))
+
+    def at(self, message_time: Any, times: Any) -> dict[str, Any]:
+        """The top as of each of the sorted ``times`` that the block settles (go on with ``times[done:]``)."""
+        mt, ts = np.ascontiguousarray(message_time, np.int64), np.ascontiguousarray(times, np.int64)
+        if mt.shape != (self._h.lib.aura_replay_groups(self._h.ptr),) or ts.ndim != 1:
+            raise ValueError("message_time needs one entry per message of the read, times one dimension")
+        return self._run(len(ts), {}, lambda lib, t, a: (
+            lib.aura_replay_book_at(self._bk, mt.ctypes.data, ts.ctypes.data, len(ts), t, None),) * 2, wide=True)
 
 
 def scan(
