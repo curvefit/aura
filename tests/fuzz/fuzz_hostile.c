@@ -961,6 +961,38 @@ static void target(const uint8_t *data, size_t size) {
             aura_result_free(read_view(f, &opt));
         }
     }
+    /* 4b. a read by row numbers, in each view that takes them: numbers in the rows of the view (repeats, any
+       order, both ends), sometimes one past the end or a refused combination (an error, never a crash) */
+    {
+        uint64_t rows[64];
+        memset(&opt, 0, sizeof opt);
+        opt.nthreads = nthreads;
+        opt.verify_crc = (uint8_t)verify;
+        opt.out_flags = pick_flags();
+        opt.view = (uint8_t)(book && orn(2) ? AURA_VIEW_LEVELS : AURA_VIEW_TABLE);
+        const uint64_t have = table && opt.view == AURA_VIEW_TABLE ? (uint64_t)aura_result_rows(table) : (uint64_t)np;
+        const uint32_t n = (uint32_t)orn(65);
+        for (uint32_t k = 0; k < n; k++) {
+            const uint64_t pick = orn(8);
+            rows[k] = !have ? 0 : pick == 0 ? have - 1 : pick == 1 ? 0 : pick == 2 && k ? rows[k - 1] + 1 : orn(have);
+            if (orn(64) == 0) rows[k] = have + orn(3);
+            if (orn(256) == 0) rows[k] = ~(uint64_t)0 - orn(4);
+        }
+        opt.rows = rows;
+        opt.nrows = n;
+        opt.columns = nnames && orn(2) ? names : NULL;
+        opt.ncolumns = opt.columns ? nnames : 0;
+        AuraResult *r = read_view(f, &opt);
+        if (r && aura_result_rows(r) != (int64_t)n)
+            fail("a read by row numbers does not have one row per number");
+        aura_result_free(r);
+        if (orn(8) == 0) {
+            if (orn(2)) opt.start = &t0;
+            else { opt.view = AURA_VIEW_DEPTH; opt.depth = 2; opt.columns = NULL; opt.ncolumns = 0; }
+            aura_result_free(read_view(f, &opt));
+            scan_all(f, &opt);
+        }
+    }
     if (table) aura_result_free(table);
 
     /* 5. replay arrays and both ways of stepping through them; 6. the stored-form reads */

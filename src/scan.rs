@@ -306,6 +306,8 @@ impl Scanner {
                 nthreads: self.threads.min(64) as i32,
                 verify_crc: self.verify_crc as u8,
                 allocator: ptr::null(),
+                rows: ptr::null(),
+                nrows: 0,
             };
             check_last(unsafe { ffi::aura_scan_open(&mut self.scan, self.file.ptr, &opt) })?;
         }

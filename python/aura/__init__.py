@@ -923,7 +923,8 @@ def _values(r: _Result, o: Any) -> np.ndarray:
         a = r.view(o.values, n * (w // 4 if w == 4 else w // 8), np.int32 if w == 4 else np.int64)
         return a if w <= 8 else a.reshape(n, w // 8)
     if t in (T.T_UUID, T.T_FIXED_BINARY):
-        return r.view(o.values, n * int(o.type.fixed_width or 16), np.uint8).reshape(n, -1)
+        w = int(o.type.fixed_width or 16)
+        return r.view(o.values, n * w, np.uint8).reshape(n, w)  # (n, w) also when n is 0
     return r.view(o.values, n * max(int(o.list_size), 1), _NP_TYPE.get(vt, np.int64))
 
 

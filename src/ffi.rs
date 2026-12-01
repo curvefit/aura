@@ -430,6 +430,9 @@ pub struct AuraReadOptions {
     pub verify_crc: u8,
     /// `AuraAllocator` of the result's buffers; null = the C library's.
     pub allocator: *const c_void,
+    /// Row numbers to read (`nrows` of them); null = every row.
+    pub rows: *const u64,
+    pub nrows: u64,
 }
 
 /// One output column of a result (`AuraArrayOut`).
