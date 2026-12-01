@@ -51,6 +51,18 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### API
 
+- Replay arrays with several values per level (docs/replay.md, "Several values per level"; no format change):
+  every level column a book file stores per level (the `STATE` columns: the quantity and, say, an order count or a
+  second quantity, up to 8) is a value of the arrays, each with its own width per block. With two or more values
+  each value's starting book sits in front of its rows, a level's values are read through one 32-bit *source*
+  per level, and a row is one store whatever the number of values. `aura_replay_book_rows_src` gives the source
+  of each best after every row, `aura_replay_book_rows_values` every value at both bests as arrays, the inline
+  `aura_stepv` (`AuraStepV`) steps one row at a time; `AURA_REPLAY_FIRST_VALUE` / `AURA_REPLAY_SKIP_VALUE(c)`
+  choose the values, `aura_replay_column_state` says why a column is or is not one. Python
+  `aura.read(replay=True)` returns `value_columns`, `values`, `value_start` and `not_carried`; Rust has `Value`,
+  `StepV`, `File::replay_first_value` and `Schema::book_with_values`. A book with one value per level has the same
+  arrays and the same code as before. `bench/book_step.c` measures the forms; `bench/book_values.py` builds a
+  book with generated value columns from an update book.
 - One row at a time in the caller's loop: `aura.h` has an inline step over a small state struct (`AuraStep`,
   `AuraStep64`: the block's book, both bests and their sizes, the side boundary): `aura_step_start`, `aura_step`,
   `aura_step_levels`, `aura_step_clear`, all inline (C11 and C++17); the library's own one-row loop is the same

@@ -101,7 +101,7 @@ pub use read::{
     read, BlockInfo, DepthBook, File, FilterValue, ReadBuilder, StrDict, TimeBound, TimeValue,
     MAX_DEPTH,
 };
-pub use replay::{Indexes, Replay, ReplayBlock, Sizes, Step, Step64};
+pub use replay::{Indexes, Replay, ReplayBlock, Sizes, Step, Step64, StepV, Value};
 pub use scan::{scan, ScanBlock, Scanner};
 pub use schema::{
     Axis, Col, ColumnInfo, Kind, Profile, Schema, MAX_COLUMNS, MAX_GROUPS, MAX_NAME_LEN, MAX_SCALE,

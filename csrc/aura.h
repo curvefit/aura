@@ -656,13 +656,30 @@ typedef struct {
     int64_t         clears;          /* entries of the two lists below, in group order */
     const uint32_t *clear_group;     /* the group (0-based within the block) after whose rows ... */
     const uint32_t *clear_index;     /* ... this index is cleared (its size becomes 0) */
+    /* Several values per level (docs/replay.md, "Several values per level"): value 0 is the size; the others are
+       the book's further per-level value columns, carried and never interpreted. With values >= 2 every value
+       array has the block's starting book in front of its rows, in one piece of memory: value[j][-1] is 0 and
+       value[j][k - levels - 1] is the starting value of index k (the same entry as value_start[j][k]). An entry
+       number of that piece is a *source*: a row number (0 .. rows - 1), k - levels - 1 for the starting value of
+       index k, or -1 (nothing: an empty side, a cleared level). value[j][source] is value j there. */
+    int32_t         values;          /* V, 1 .. 8; the same for every block of a read */
+    int32_t         value_width[8];  /* 32 or 64: value[j] and value_start[j] are uint32_t or int64_t */
+    const void     *value[8];        /* rows entries each; value[0] == size */
+    const void     *value_start[8];  /* levels entries each; value_start[0] == start */
 } AuraReplayBlock;
 typedef struct AuraReplay AuraReplay;
 /* Blocks [b0, b1) of a two-sided book (AURA_KEY_GROUP_PRICE) as replay arrays, decoded by nthreads threads (0:
    automatic). With AURA_REPLAY_GROUP_COLUMNS in flags the message columns (parent axis) are decoded too, as
    aura_file_read_blocks writes them with out_is_f64 = 0 (else aura_replay_group_column gives NULL). Every buffer
-   belongs to the result, 64-byte aligned, valid until aura_replay_free. */
+   belongs to the result, 64-byte aligned, valid until aura_replay_free.
+   Values: every per-level value column the file stores per level (the STATE columns, docs/SPEC.md 7.1) becomes a
+   value of the arrays, in column order; value 0 is the quantity. AURA_REPLAY_SKIP_VALUE(c) leaves out the c-th of
+   them (c = 1 .. 7; the quantity cannot be left out), AURA_REPLAY_FIRST_VALUE all but the quantity: the arrays and
+   the work are then exactly those of a book with one value. aura_replay_column_state says for every column why
+   it is or is not a value. AURA_ERR_ARGS for a read with several values and a block of 2^30 rows or more. */
 #define AURA_REPLAY_GROUP_COLUMNS 0x1u
+#define AURA_REPLAY_SKIP_VALUE(c) (1u << (8 + (c)))
+#define AURA_REPLAY_FIRST_VALUE   0xFE00u
 int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
                           uint32_t flags, AuraReplay **out);
 int64_t                aura_replay_num_blocks(const AuraReplay *r);
@@ -671,6 +688,23 @@ int64_t                aura_replay_groups(const AuraReplay *r);
 const int64_t         *aura_replay_group_rows(const AuraReplay *r); /* rows of every group of the read */
 /* A message column of the read (NULL for a column of the level axis); *nulls gets its null bytes or NULL */
 const void            *aura_replay_group_column(const AuraReplay *r, uint32_t column, const uint8_t **nulls);
+/* The values of the read: how many (every block's `values`), and the file column of value j (-1 past the last) */
+int32_t                aura_replay_values(const AuraReplay *r);
+int32_t                aura_replay_value_column(const AuraReplay *r, int32_t j);
+/* Why a column is or is not a value of the arrays */
+enum {
+    AURA_REPLAY_COL_OTHER      = 0, /* not a level value: a message column, the price */
+    AURA_REPLAY_COL_VALUE      = 1, /* a value of the arrays (aura_replay_value_column gives its number) */
+    AURA_REPLAY_COL_SKIPPED    = 2, /* could be one; the call's flags left it out */
+    AURA_REPLAY_COL_PER_ROW    = 3  /* a level column the file stores per update row, not per level (any nullable or
+                                       text column, and a number the writer coded another way): the file has no
+                                       starting value for it, so the arrays cannot carry it; the table read has it */
+};
+int                    aura_replay_column_state(const AuraReplay *r, uint32_t column);
+/* Value `value` of block o at n sources (the outputs of aura_replay_book_rows_src, or a step's bid_src / ask_src),
+   into out in the value's width (uint32_t or int64_t). The block must have values >= 2. */
+void                   aura_replay_values_at(const AuraReplayBlock *o, int32_t value, const int32_t *src, int64_t n,
+                                             void *out);
 void                   aura_replay_free(AuraReplay *r);
 
 /* Stepping through replay arrays with the core's apply: a book positioned before the first row of block 0. */
@@ -691,9 +725,24 @@ int  aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out);
    225 instructions). */
 int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
                               void *bid_size, void *ask_size);
+/* The same for a read with several values (aura_replay_values >= 2, else AURA_ERR_ARGS), with the source of each
+   best after every applied row (all six outputs): value j at the best bid after row i of the call is
+   value[j][bid_src[i]] of the block (0 through source -1 on an empty side), one load for each value a caller
+   wants; aura_replay_values_at fills an array of them. The cost of the call does not depend on the number of
+   values: a level's values stay where the arrays have them, and the book is one source per level. */
+int64_t aura_replay_book_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                                  void *bid_size, void *ask_size, int32_t *bid_src, int32_t *ask_src);
 /* Apply the next n groups of the current block (to its end at most); returns the groups applied */
 int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n);
 int  aura_replay_book_best(const AuraReplayBook *b, AuraBest *out);
+/* The same with the values themselves as arrays: after every applied row, value j at the best bid into
+   bid_values[j] and at the best ask into ask_values[j] (j < aura_replay_values; entry 0, the sizes, is required, a
+   NULL pair leaves that value out), each in the block's width of that value (value_width[j]). A 32-bit value is
+   written by the apply itself, 8 rows per step under AVX2, without a second pass over the sources. */
+int64_t aura_replay_book_rows_values(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+                                     int32_t *bid_src, int32_t *ask_src, void *const *bid_values, void *const *ask_values);
+/* Every value at the best bid and at the best ask (aura_replay_values entries each, as int64_t; 0 on an empty side) */
+int  aura_replay_book_best_values(const AuraReplayBook *b, int64_t *bid_values, int64_t *ask_values);
 /* The top depth levels of each side (prices and sizes; INT64_MIN and 0 past the side's last level) */
 int  aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_price, int64_t *bid_size,
                           int64_t *ask_price, int64_t *ask_size);
@@ -854,6 +903,75 @@ AURA_STEP_FN_ void aura_step64_levels(AuraStep64 *s, uint32_t index, int64_t siz
         if (ask) s->ask = b;
         else s->bid = b;
     }
+}
+
+/* One row at a time over a block with several values per level (values >= 2; docs/replay.md, "Several values per
+   level"). The book is one source per index (see AuraReplayBlock): a row's step is one store (the row's number at
+   its index), the row's side, two selects (the source at each best) and the one rare branch of aura_step, whatever
+   the number of values and their widths. Value j at the best bid is then value[j][s.bid_src], at the best ask
+   value[j][s.ask_src]: one load each, 0 on an empty side (source -1). A level rests while its value 0 is above 0. */
+typedef struct {
+    int32_t    *src;              /* levels + 1 sources by index; src[levels] stays -1 */
+    const void *size;             /* the block's value[0]: what rests (read by the rare walk only) */
+    int64_t     bid, ask;         /* the best indexes, or levels for an empty side */
+    int64_t     bid_src, ask_src; /* their sources: value[j][bid_src], value[j][ask_src] */
+    int64_t     bid_levels, levels;
+    int64_t     wide;             /* value 0 is int64_t (value_width[0] == 64) */
+} AuraStepV;
+AURA_STEP_COLD_ int64_t aura_stepv_walk_(const int32_t *src, const void *size, int64_t wide, int64_t k, int64_t end,
+                                         int64_t none) {
+    k++;
+    if (wide) while (k < end && ((const int64_t *)size)[src[k]] <= 0) k++;
+    else while (k < end && ((const uint32_t *)size)[src[k]] == 0) k++;
+    return k < end ? k : none;
+}
+/* The state at the start of block o (values >= 2): src (room for o->levels + 1 sources) set to the starting book,
+   the bests found. A NULL argument or a block with one value gives a state with src NULL. */
+AURA_STEP_FN_ AuraStepV aura_stepv_start(const AuraReplayBlock *o, int32_t *src) {
+    AuraStepV s = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (!o || !src || o->values < 2) return s;
+    const int64_t nb = o->bid_levels, nt = o->levels;
+    for (int64_t k = 0; k < nt; k++) src[k] = (int32_t)(k - nt - 1);
+    src[nt] = -1;
+    s.src = src;
+    s.size = o->value[0];
+    s.wide = o->value_width[0] == 64;
+    s.bid_levels = nb;
+    s.levels = nt;
+    s.bid = aura_stepv_walk_(src, s.size, s.wide, -1, nb, nt);
+    s.ask = aura_stepv_walk_(src, s.size, s.wide, nb - 1, nt, nt);
+    s.bid_src = src[s.bid];
+    s.ask_src = src[s.ask];
+    return s;
+}
+/* After the rows of a group with clears: its clear indexes hold nothing (every value 0) */
+AURA_STEP_FN_ AuraStepV aura_stepv_clear(AuraStepV s, const uint32_t *index, int64_t n) {
+    for (int64_t k = 0; k < n; k++) s.src[index[k]] = -1;
+    if (s.bid < s.levels && s.src[s.bid] == -1) s.bid = aura_stepv_walk_(s.src, s.size, s.wide, s.bid, s.bid_levels, s.levels);
+    if (s.ask < s.levels && s.src[s.ask] == -1) s.ask = aura_stepv_walk_(s.src, s.size, s.wide, s.ask, s.levels, s.levels);
+    s.bid_src = s.src[s.bid];
+    s.ask_src = s.src[s.ask];
+    return s;
+}
+/* Apply row `row` of the block: its index, and whether its value 0 rests (size != 0, or size > 0 for int64_t) */
+AURA_STEP_FN_ void aura_stepv(AuraStepV *s, uint32_t index, int rests, int64_t row) {
+    const int64_t n = (int64_t)index;
+    const int ask = n >= s->bid_levels;
+    const int64_t cur = ask ? s->ask : s->bid;
+    s->src[n] = (int32_t)row;
+    s->bid_src = n == s->bid ? row : s->bid_src;
+    s->ask_src = n == s->ask ? row : s->ask_src;
+    if (AURA_STEP_RARE_(n < cur + !rests)) {
+        const int64_t b = rests ? n : aura_stepv_walk_(s->src, s->size, s->wide, n, ask ? s->levels : s->bid_levels, s->levels);
+        const int64_t q = (int64_t)s->src[b];
+        if (ask) { s->ask = b; s->ask_src = q; }
+        else { s->bid = b; s->bid_src = q; }
+    }
+}
+/* Value j of block o at a source, widened (for code that does not know the block's widths; a loop that does reads
+   ((const uint32_t *)o->value[j])[source] itself) */
+AURA_STEP_FN_ int64_t aura_value_at(const AuraReplayBlock *o, int32_t j, int64_t source) {
+    return o->value_width[j] == 32 ? (int64_t)((const uint32_t *)o->value[j])[source] : ((const int64_t *)o->value[j])[source];
 }
 
 /* ---- Reading into typed results ---------------------------------------------------------------------------

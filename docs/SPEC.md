@@ -1638,8 +1638,9 @@ one block buffer per worker plus two, and hands them out in block order.
 
 `aura_file_read_replay` decodes book blocks into replay arrays (per row a level number and the size after the
 row, per block the price of every level number, the starting book and the snapshot clears), and
-`aura_replay_book_*` replay them; the depth-1 view of 7.8 runs on the same arrays. The arrays exist only in
-memory and are described in `docs/replay.md`.
+`aura_replay_book_*` replay them; the depth-1 view of 7.8 runs on the same arrays. A book with further `STATE`
+columns (7.1) gives each of them as a further value of every level. The arrays exist only in memory and are
+described in `docs/replay.md`.
 
 ### 11.4 Instruction sets
 
