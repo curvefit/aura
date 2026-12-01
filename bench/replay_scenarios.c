@@ -439,7 +439,7 @@ typedef struct { const uint32_t *p; int64_t n; const AuraReplayBlock *o; } MCtl;
 static uint64_t *mrec;   /* per row: symbol (8 bits), 0 (8 bits; not 0: take the next MCtl), index (16), size (32) */
 static uint16_t *mix; static uint32_t *msz, *mhdr; /* per row: index, size; per message: rows, bit 30 clears, bit 31 block end */
 static MCtl *mctl;
-static int64_t mrec_n, mrows_n, mctl_n;
+static int64_t mrec_n, mrows_n;
 static void merged_build(int K, int records) {
     typedef struct { int64_t blk, g, row, ci; } Cur;
     Cur cur[MAXK];
@@ -473,7 +473,7 @@ static void merged_build(int K, int records) {
             if (pass && !records) mhdr[i] = (uint32_t)n | flags;
         }
         if (!pass) {
-            mrows_n = nr; mctl_n = nc; mrec_n = nrec;
+            mrows_n = nr; mrec_n = nrec;
             mctl = xal(sizeof(MCtl) * (size_t)(nc + 1));
             if (records) mrec = xal(8 * (size_t)(nrec + 1));
             else { mix = xal(2 * (size_t)(nr + 1)); msz = xal(4 * (size_t)(nr + 1)); mhdr = xal(4 * (size_t)(MSTEPS + 1)); }
