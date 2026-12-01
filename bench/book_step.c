@@ -102,7 +102,7 @@ static void *xal(size_t n) {
     } while (0)
 
 enum { M_DECODE, M_BATCHED, M_STEP, M_STEP_LEVELS, M_STEP_IX, M_APPLY, M_CALL1, M_GROUPS, M_GROUPS1, M_DBN_PLAIN, M_DBN_FAST,
-       M_MESSAGES, M_CHANGES, M_CHANGES_LEVELS, M_AT8, M_AT1,
+       M_MESSAGES, M_CHANGES, M_CHANGES_MSG, M_CHANGES_LEVELS, M_AT8, M_AT1,
        M_V_DECODE1, M_V_STEP, M_V_STEP_IX, M_V_BATCHED, M_V_BATCHED_VALS, M_V_BATCHED_ALL, NMODES };
 static const char *MODE_NAME[NMODES] = {
     "decode: aura_file_read_replay (not a replay)", "batched: aura_replay_book_rows x 4096",
@@ -111,7 +111,8 @@ static const char *MODE_NAME[NMODES] = {
     "library call per row: book_rows(b, 1)", "groups: book_groups x 4096, no outputs",
     "groups: book_groups(b, 1) + book_best", "DBN records: replay_mbo (plain)",
     "DBN records: replay_mbo_fast (optimised)",
-    "per message: book_messages x 4096", "changed rows: book_changes x 4096 + message",
+    "per message: book_messages x 4096", "changed rows: book_changes x 4096",
+    "changed rows: book_changes x 4096 + message",
     "changed rows: book_changes, levels only", "at times: book_at, an ask every 8 messages",
     "at times: book_at, an ask every message",
     "decode, first value only", "one by one: aura_stepv + every value read",
@@ -287,11 +288,11 @@ static uint64_t run_backtest(int mode) {
             if (got <= 0) break;
             acc += ring_b[got - 1];
         }
-    } else if (mode == M_CHANGES || mode == M_CHANGES_LEVELS) {
+    } else if (mode == M_CHANGES || mode == M_CHANGES_MSG || mode == M_CHANGES_LEVELS) {
         for (;;) {
             int64_t k = 0;
             const int64_t got = aura_replay_book_changes(bk, RING, mode == M_CHANGES_LEVELS, &T, ring_row,
-                                                         mode == M_CHANGES ? ring_grp : NULL, &k);
+                                                         mode == M_CHANGES_MSG ? ring_grp : NULL, &k);
             if (got <= 0) break;
             acc += (uint64_t)k + (k ? ring_b[k - 1] : 0);
         }

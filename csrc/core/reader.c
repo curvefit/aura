@@ -694,6 +694,7 @@ static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *o
 AURA_TGT_AVX2_PASS static int64_t rtop_pack32_avx2_pass(const uint32_t *const *cmp, int nc, const uint32_t *const *pk,
                                                         uint32_t *const *po, int np, uint32_t row0, uint32_t *orow,
                                                         int64_t n, int64_t *done);
+AURA_TGT_AVX2_PASS static void rtop_sum32_avx2_pass(uint32_t *x, int64_t n, uint32_t start);
 #endif
 /* the same for a block with several values (the book of sources) */
 #if defined(AURA_X86)
@@ -1189,27 +1190,30 @@ int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *
     return n;
 }
 
-/* The message of every row of rows [r0, e) into sg: one step per message, no branch on a row. A message of up to
-   16 rows is two stores of 8 entries (its first 8 rows and its last 8; they overlap or coincide when it is
-   shorter, and the entries past its end are written again by the next message), so the only branch that depends
-   on a message's length is the one for more than 16 rows; sg has 8 spare entries. grp and gend may lag behind r0
-   (a rows-type call does not walk the messages); they end as the message of row e - 1 and its end. */
+/* The message of every row of rows [r0, e) into sg, with no step that depends on a message's length: a 1 at the row
+   after each message's last (more for the messages without rows there), then the running sum from the message of
+   row r0. grp and gend may lag behind r0 (a rows-type call does not walk the messages); they end as the message of
+   row e - 1 and its end. */
 static void rbook_row_groups(AuraReplayBook *b, int64_t r0, int64_t e) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int64_t *gr = b->r->group_rows + o->group0;
     uint32_t *sg = b->sg;
-    int64_t g = b->grp, ge = b->gend, pos = r0;
-    for (;;) {
-        const int64_t c = (ge < e ? ge : e) - pos; /* rows of message g in the step (below 1: it ended before) */
-        uint32_t *w = sg + (pos - r0), *w2 = w + (c > 16 ? 8 : c > 8 ? c - 8 : 0);
-        for (int t = 0; t < 8; t++) w[t] = (uint32_t)g;
-        for (int t = 0; t < 8; t++) w2[t] = (uint32_t)g;
-        if (__builtin_expect(c > 16, 0)) for (int64_t t = 16; t < c; t++) w[t] = (uint32_t)g;
-        pos += c > 0 ? c : 0;
-        if (ge >= e || g + 1 >= o->groups) break;
+    const int64_t n = e - r0;
+    memset(sg, 0, 4 * (size_t)n);
+    int64_t g = b->grp, ge = b->gend;
+    while (ge < e && g + 1 < o->groups) { /* message g ends before row e: the rows from its end on are a later one's */
+        const int64_t at = ge - r0;
+        sg[at > 0 ? at : 0]++;
         ge += gr[++g];
     }
-    for (; pos < e; pos++) sg[pos - r0] = (uint32_t)g; /* only when the group counts do not cover the rows */
+#if defined(AURA_X86)
+    if (b->avx2) rtop_sum32_avx2_pass(sg, n, (uint32_t)b->grp);
+    else
+#endif
+    {
+        uint32_t acc = (uint32_t)b->grp;
+        for (int64_t i = 0; i < n; i++) { acc += sg[i]; sg[i] = acc; }
+    }
     b->grp = g;
     b->gend = ge;
 }

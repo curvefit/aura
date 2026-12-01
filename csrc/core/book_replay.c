@@ -1133,6 +1133,24 @@ __attribute__((noinline)) static int64_t rtop_pack32(const uint32_t *const *cmp,
     }
     return rtop_pack32_t(cmp, nc, pk, po, np, row0, orow, n, done);
 }
+/* x[i] = start + x[0] + .. + x[i], in place: 8 entries a step (the sums inside each half, the lower half's total
+   onto the upper, the total so far onto all) */
+__attribute__((noinline)) static void rtop_sum32(uint32_t *x, int64_t n, uint32_t start) {
+    __m256i carry = _mm256_set1_epi32((int)start);
+    const __m256i last = _mm256_set1_epi32(7);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(x + i));
+        v = _mm256_add_epi32(v, _mm256_slli_si256(v, 4));
+        v = _mm256_add_epi32(v, _mm256_slli_si256(v, 8));
+        const __m256i low = _mm256_shuffle_epi32(_mm256_permute2x128_si256(v, v, 0x08), 0xFF);
+        v = _mm256_add_epi32(_mm256_add_epi32(v, low), carry);
+        _mm256_storeu_si256((__m256i *)(x + i), v);
+        carry = _mm256_permutevar8x32_epi32(v, last);
+    }
+    uint32_t acc = (uint32_t)_mm256_cvtsi256_si32(carry);
+    for (; i < n; i++) { acc += x[i]; x[i] = acc; }
+}
 #endif
 #endif
 
