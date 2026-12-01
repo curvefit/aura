@@ -246,6 +246,29 @@ static int st_nonneg(const TypedIn *t, uint32_t c, int64_t n, char *why, size_t 
     return 0;
 }
 
+/* Some value of number column c in rows [0, n) is zero (no nulls) */
+static int st_any_zero(const TypedIn *t, uint32_t c, int64_t n) {
+    const TStage *s = &t->st[c];
+    const AuraLogical *lg = &t->types[c];
+    const uint8_t ty = lg->type;
+    if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
+        for (int64_t r = 0; r < n; r++) {
+            double x;
+            if (ty == AURA_T_FLOAT64) memcpy(&x, s->data + 8 * (size_t)r, 8);
+            else { float f; memcpy(&f, s->data + 4 * (size_t)r, 4); x = f; }
+            if (x == 0.0) return 1;
+        }
+        return 0;
+    }
+    if (ty == AURA_T_DECIMAL) {
+        for (int64_t r = 0; r < n; r++) { int64_t lo, hi; in_dec(s->data, r, lg->dec_width, &lo, &hi); if (!lo && !hi) return 1; }
+        return 0;
+    }
+    const uint32_t wd = lt_width(lg);
+    for (int64_t r = 0; r < n; r++) if (!in_int(s->data, r, wd, 0)) return 1;
+    return 0;
+}
+
 /* Column c's rows [0, n) as prices or quantities of a book: integers (uint64 below 2^63), exact decimal floats
    (no NaN, infinity or -0.0) or decimals within int64, no nulls; 0 when not, with the reason in why */
 static int st_book_number_(TypedIn *t, uint32_t c, int64_t n, int qty, char *why, size_t wcap) {
@@ -1214,6 +1237,81 @@ static void plan_book_number(TypedIn *t, uint32_t c, int64_t n) {
     }
 }
 
+/* The column of a book's saved plan named like caller column c (not hidden), or NULL */
+static const AuraColumn *book_plan_column(const TypedIn *t, uint32_t c) {
+    const AuraSchema *pl = t->book_plan;
+    for (uint32_t j = 0; pl && j < pl->num_columns; j++)
+        if (!(pl->columns[j].role & AURA_ROLE_HIDDEN) && !strcmp(pl->columns[j].name, t->names[c])) return &pl->columns[j];
+    return NULL;
+}
+
+/* A book written with a saved plan (5.5) takes the plan's coding of its columns. The time, the price and the quantity
+   are exact (no exceptions): a scale the rows' values are exact at is taken, a smaller one (decimals lost) or another
+   kind is an error. Every other column is stored as the plan says (kind, scale, flags, text form; a value off its
+   grid is an exception). c: a caller column, rows: its staged rows. */
+static int book_plan_scale(TypedIn *t, uint32_t c, int64_t rows, int exact) {
+    const AuraColumn *pc = book_plan_column(t, c);
+    TPlan *p = &t->plan[c];
+    if (!pc) return AURA_OK;
+    if (!exact) { saved_column_plan(t, c, pc, rows, 0); return AURA_OK; }
+    if (pc->phys_kind == p->kind && pc->scale == p->scale) return AURA_OK;
+    const uint8_t ty = t->types[c].type;
+    int ok = (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) && p->kind == AURA_KIND_FLOAT64 && pc->phys_kind == p->kind &&
+             p->scale != 255 && pc->scale != 255 && pc->scale > p->scale && pc->scale <= 18;
+    if (ok) ok = (ty == AURA_T_FLOAT64 ? aura_f64_first_inexact((const double *)(const void *)t->st[c].data, NULL, rows, pc->scale)
+                                       : aura_f32_first_inexact((const float *)(const void *)t->st[c].data, NULL, rows, pc->scale)) < 0;
+    if (!ok)
+        return terr(AURA_ERR_PLAN, "the saved plan of an order book: column '%s' has kind=%s scale=%u in the plan, but a book "
+                    "stores its time, price and quantity exactly and the rows give kind=%s scale=%u (a larger scale the "
+                    "values are exact at is taken; a book's column coding is otherwise planned from the rows)", t->names[c],
+                    aura_code_name(AURA_NAME_KIND, pc->phys_kind), pc->scale, aura_code_name(AURA_NAME_KIND, p->kind), p->scale);
+    p->scale = pc->scale;
+    return AURA_OK;
+}
+
+/* ... and the plan's predictor, references and context of every column of the book's schema sc. The time, price
+   and quantity have the book's own coding: a plan that says otherwise is an error. */
+static int book_plan_coding(const TypedIn *t, AuraSchema *sc) {
+    const AuraSchema *pl = t->book_plan;
+    for (uint32_t j = 0; pl && j < sc->num_columns; j++) {
+        AuraColumn *c = &sc->columns[j];
+        const AuraColumn *pc = NULL;
+        for (uint32_t k = 0; k < pl->num_columns && !pc; k++) if (!strcmp(pl->columns[k].name, c->name)) pc = &pl->columns[k];
+        if (!pc) continue;
+        const uint8_t r = c->role & AURA_ROLE_MASK;
+        const int fixed = (int32_t)j == sc->ts_column || r == AURA_ROLE_PRICE || r == AURA_ROLE_QTY;
+        if (fixed) {
+            if (pc->pred_op != c->pred_op || pc->ctx_mode != (c->ctx_mode == AURA_CTX_AUTO ? AURA_CTX_NONE : c->ctx_mode) ||
+                pc->ctx_column != AURA_NO_COLUMN)
+                return terr(AURA_ERR_PLAN, "the saved plan of an order book: column '%s' has pred=%s ctx=%s in the plan, but "
+                            "a book codes its %s as pred=%s ctx=%s (a book's column coding is planned from the rows)",
+                            c->name, aura_code_name(AURA_NAME_PRED, pc->pred_op), aura_code_name(AURA_NAME_CTX, pc->ctx_mode),
+                            (int32_t)j == sc->ts_column ? "time" : r == AURA_ROLE_PRICE ? "price" : "quantity", aura_code_name(AURA_NAME_PRED, c->pred_op),
+                            aura_code_name(AURA_NAME_CTX, c->ctx_mode == AURA_CTX_AUTO ? AURA_CTX_NONE : c->ctx_mode));
+            continue;
+        }
+        uint16_t ref[3] = {pc->ref_a, pc->ref_b, pc->ctx_column};
+        for (int q = 0; q < 3; q++) {
+            if (ref[q] == AURA_NO_COLUMN) continue;
+            if (ref[q] >= pl->num_columns) return terr(AURA_ERR_PLAN, "the saved plan is damaged (column '%s')", c->name);
+            const char *nm = pl->columns[ref[q]].name;
+            uint16_t at = AURA_NO_COLUMN;
+            for (uint32_t k = 0; k < sc->num_columns; k++) if (!strcmp(sc->columns[k].name, nm)) at = (uint16_t)k;
+            if (at == AURA_NO_COLUMN || at >= j)
+                return terr(AURA_ERR_PLAN, "the saved plan of an order book: column '%s' refers to '%s', which the book does "
+                            "not store before it", c->name, nm);
+            ref[q] = at;
+        }
+        c->pred_op = pc->pred_op;
+        c->pred_param = pc->pred_param;
+        c->ref_a = ref[0];
+        c->ref_b = ref[1];
+        c->ctx_mode = pc->ctx_mode;
+        c->ctx_column = ref[2];
+    }
+    return AURA_OK;
+}
+
 /* The flat book (7.9): roles stated or decided (by the values, else by the names), or an error naming what to state */
 /* A book written with a saved plan (saved_fit_book): its roles were the plan's, taken as stated. Who decided each
    role when the plan's file was written (the found bits, what was stated to be absent) is information the plan
@@ -1261,8 +1359,8 @@ static int book_flat(AuraWriter *w) {
     memset(S, 0, sizeof *S);
     for (int r = 0; r < AURA_ROLE_COUNT; r++) S->column[r] = -1;
     char msg[512] = "";
-    /* the time (7.9): stated, or stated none; else the one candidate by the values (a timestamp column, or an
-       integer or date column without nulls that rises: fewer than one fall per two rises), else the one candidate
+    /* the time (7.9): stated, or stated none; else the one candidate by the values (time_by_values: a timestamp
+       column, an integer or date column without nulls that rises, a float column that never falls), else the one candidate
        with a time word as its whole name (else as a word of it); else not decided */
     int32_t ts = -1;
     uint8_t *mono = (uint8_t *)calloc(t->n, 1); /* the time candidates: not prices or quantities */
@@ -1272,28 +1370,8 @@ static int book_flat(AuraWriter *w) {
     else {
         int32_t cnt = 0, pick = -1;
         for (uint32_t c = 0; c < t->n; c++) {
-            const uint8_t ty = t->types[c].type;
-            if (t->role[c] || st_has_null(t, c, n)) continue;
-            if (ty != AURA_T_TIMESTAMP) {
-                if (!(lt_int(ty) || ty == AURA_T_DATE32 || ty == AURA_T_DATE64) || n < 2) continue;
-                int64_t down = 0, up = 0;
-                const uint8_t *dd = t->st[c].data;
-                const int64_t ns = guess_rows(t, n); /* judged on the sample, like the side, price and quantity */
-#define MONO_LOOP(T) for (int64_t r = 1; r < ns; r++) { T x, y; memcpy(&x, dd + sizeof(T) * (size_t)r, sizeof(T)); \
-                         memcpy(&y, dd + sizeof(T) * (size_t)(r - 1), sizeof(T)); down += x < y; up += x > y; }
-                switch (ty) {
-                case AURA_T_INT8: MONO_LOOP(int8_t) break;
-                case AURA_T_INT16: MONO_LOOP(int16_t) break;
-                case AURA_T_INT32: case AURA_T_DATE32: MONO_LOOP(int32_t) break;
-                case AURA_T_UINT8: MONO_LOOP(uint8_t) break;
-                case AURA_T_UINT16: MONO_LOOP(uint16_t) break;
-                case AURA_T_UINT32: MONO_LOOP(uint32_t) break;
-                case AURA_T_UINT64: MONO_LOOP(uint64_t) break;
-                default: MONO_LOOP(int64_t) break; /* INT64, DATE64 */
-                }
-#undef MONO_LOOP
-                if (!(up > 0 && 2 * down < up)) continue; /* rises: fewer than one fall per two rises */
-            }
+            /* judged on the sample, like the side, price and quantity */
+            if (t->role[c] || !time_by_values(t, c, n, guess_rows(t, n))) continue;
             mono[c] = 1;
             cnt++;
             pick = (int32_t)c;
@@ -1323,8 +1401,8 @@ static int book_flat(AuraWriter *w) {
             name_list(t, S->candidates[AURA_ROLE_TIME], (int)(cnt < AURA_SUGGEST_CANDIDATES ? cnt : AURA_SUGGEST_CANDIDATES), l, sizeof l);
             if (cnt) snprintf(msg, sizeof msg, "order book roles are ambiguous: the time could be %s; state ts= (or ts=False "
                               "for a book without one)", l);
-            else snprintf(msg, sizeof msg, "order book roles not found: no time column (a timestamp, or an integer column "
-                          "that rises); state ts= (or ts=False for a book without one)");
+            else snprintf(msg, sizeof msg, "order book roles not found: no time column (a timestamp, an integer column "
+                          "that rises, or a float column that never falls); state ts= (or ts=False for a book without one)");
         } else memset(mono, 0, t->n); /* decided: the other candidates may be prices or quantities */
     }
     S->column[AURA_ROLE_TIME] = ts;
@@ -1440,7 +1518,12 @@ static int book_flat(AuraWriter *w) {
         if (snap >= 0) { keys[snap] = 1; m = book_cut(t, n, keys, is_ask, cut, starts); }
     } else S->evidence[AURA_ROLE_SNAPSHOT] = AURA_EVIDENCE_STATED;
     S->column[AURA_ROLE_SNAPSHOT] = snap;
-    if (t->suggest) goto done; /* aura_book_suggest: the roles only */
+    /* a book of events, not of levels: without a snapshot flag, a level leaves the book only by a quantity of 0 */
+    if (snap < 0 && !st_any_zero(t, (uint32_t)qt, n)) {
+        snprintf(w->book_note, sizeof w->book_note, "no row removes a level (no quantity is 0)");
+        if (t->suggest) snprintf(S->message, sizeof S->message, "%s", w->book_note);
+    }
+    if (t->suggest) goto done; /* aura_book_suggest: the roles only (and the note above) */
     /* the found bit of each role nobody stated (an information bit, 3.3) */
     const uint8_t F_TS = S->evidence[AURA_ROLE_TIME] == AURA_EVIDENCE_STATED ? 0 : AURA_ROLE_FOUND,
                   F_SNAP = S->evidence[AURA_ROLE_SNAPSHOT] == AURA_EVIDENCE_STATED ? 0 : AURA_ROLE_FOUND,
@@ -1497,6 +1580,10 @@ static int book_flat(AuraWriter *w) {
     plan_book_number(t, (uint32_t)px, n);
     plan_book_number(t, (uint32_t)qt, n);
     if (ts >= 0) t->plan[ts].flags &= (uint8_t)~AURA_COL_EXCEPTIONS;
+    for (uint32_t c = 0; t->book_plan && c < t->n && rc == AURA_OK; c++) /* a saved plan's coding (5.5) */
+        if ((int32_t)c != side)
+            rc = book_plan_scale(t, c, parent[c] ? m : n, (int32_t)c == ts || (int32_t)c == px || (int32_t)c == qt);
+    if (rc != AURA_OK) goto done;
     /* the schema: message columns (time, snapshot flag, message columns as stated, then the others in the caller's
        order), the clear flag, then price, quantity and the other level columns in the caller's order */
     book_schema_init(w);
@@ -1557,8 +1644,10 @@ static int book_flat(AuraWriter *w) {
         w->derived = d;
         d = NULL;
         book_plan_marks(t, sc, w->derived);
+        if (t->book_plan && (rc = book_plan_coding(t, sc)) != AURA_OK) goto done;
         rc = validate_schema(sc);
         if (rc == AURA_OK) rc = validate_derived(sc, w->derived, 1);
+        if (rc != AURA_OK && t->book_plan) { rc = terr(rc, "the saved plan of an order book: %s", g_last_error); goto done; }
         if (rc != AURA_OK) { rc = terr(rc, "internal error: the book's columns do not form a valid schema"); goto done; }
     }
     for (uint32_t k = 0; k < t->nmeta && rc == AURA_OK; k++) {
@@ -1776,8 +1865,10 @@ static int book_wide(AuraWriter *w, int *plain) {
         w->derived = dv;
         dv = NULL;
         book_plan_marks(t, sc, w->derived);
+        if (t->book_plan && (rc = book_plan_coding(t, sc)) != AURA_OK) goto done;
         rc = validate_schema(sc);
         if (rc == AURA_OK) rc = validate_derived(sc, w->derived, sc->num_derived);
+        if (rc != AURA_OK && t->book_plan) { rc = terr(rc, "the saved plan of an order book: %s", g_last_error); goto done; }
         if (rc != AURA_OK) { rc = terr(rc, "internal error: the book's columns do not form a valid schema"); goto done; }
         for (uint32_t q = 0; q < t->nmeta && rc == AURA_OK; q++) {
             rc = aura_writer_set_meta(w, t->meta[q].key, t->meta[q].value, t->meta[q].value_len);

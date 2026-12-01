@@ -33,14 +33,16 @@ pub enum Axis {
     Child = 1,
 }
 
-/// Encoder effort profile.
+/// Encoder effort profile. Measured on six public tuning files (2026-12-01): `Small` took 1.4-1.9x the write
+/// time of `Default` and was 0.1-12% smaller on four of them, 0.9-1.5% larger on two (it is not always
+/// smaller); `Fast` was within 2% of `Default` in size and time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Profile {
-    /// Fastest writing, larger files.
+    /// Less search while planning.
     Fast = 0,
-    /// The default balance of speed and size.
+    /// The default.
     Default = 1,
-    /// Smallest files, slower writing.
+    /// More search and coder effort: usually smaller, slower to write, not always smaller.
     Small = 2,
 }
 

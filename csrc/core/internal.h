@@ -462,7 +462,7 @@ static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, Buf
 static int  plan_bytes_read(const uint8_t *plan, int64_t len, AuraSchema **s, AuraDerived **derived);
 static const char *description_check(const char *d);
 static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
-                        int64_t rows, int64_t level_rows, const char *description);
+                        int64_t rows, int64_t level_rows, const char *description, const char *book_note);
 
 /* The row filter of a read (row_filter.c, after read_surface.c, which runs it) */
 typedef struct RowFilter RowFilter;

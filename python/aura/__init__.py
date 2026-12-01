@@ -558,7 +558,8 @@ def write_book(
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
     ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
-    ``description`` is one line for the file's notes area, as in :func:`write`.
+    ``block_size`` counts messages, not rows: a block holds whole messages. ``description`` is one line for
+    the file's notes area, as in :func:`write`.
 
     Returns None, or the file bytes when ``path`` is None.
     """
@@ -608,7 +609,8 @@ def suggest_book(
     ``column`` is the column (None: the book has none), ``evidence`` is ``"stated"``, ``"by values"``,
     ``"by name"`` or None when the role could not be decided, and ``candidates`` lists the columns it
     could be then. ``message`` is the error ``write_book`` would raise (what is ambiguous and what to
-    state), None when every role is decided. The keyword arguments are ``write_book``'s.
+    state), None when every role is decided; ``note`` says when no row removes a level (a stream of events, not a
+    book of levels), else None. The keyword arguments are ``write_book``'s.
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
     w = Writer(None, ts=ts, _roles=roles)
@@ -620,7 +622,8 @@ def suggest_book(
     finally:
         w.close()
     out: dict[str, Any] = {"layout": {LAYOUT_FLAT: "flat", LAYOUT_WIDE: "wide"}.get(res.layout), "roles": {},
-                           "message": res.message.decode("utf-8", errors="replace") if rc else None}
+                           "message": res.message.decode("utf-8", errors="replace") if rc else None,
+                           "note": res.message.decode("utf-8", errors="replace") if not rc and res.message else None}
     for r, k in ((ROLE_TIME, "time"), (ROLE_SIDE, "side"), (ROLE_PRICE, "price"), (ROLE_QTY, "quantity"),
                  (ROLE_SNAPSHOT, "snapshot")):
         if res.layout == LAYOUT_WIDE and r not in (ROLE_TIME, ROLE_PRICE, ROLE_QTY):
@@ -736,7 +739,9 @@ def write(
     metadata:    ``{str: str | bytes}`` stored in the file and returned by ``aura.info``.
     block_size:  rows per independently decodable block (default 65536). Smaller blocks make narrow
                  time-range reads cheaper and files slightly larger.
-    profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort.
+    profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort. Measured on six public files:
+                 ``"small"`` took 1.4-1.9x the write time, 0.1-12% smaller on four, 0.9-1.5% larger on two;
+                 ``"fast"`` within 2% of ``"default"``.
     fold:        opt-in for a table of order-book snapshots with one price and one quantity column per level
                  (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...): stored as
                  an order book coded against the previous snapshot. Smaller files (plain ones measured 16-98% larger),
@@ -750,10 +755,12 @@ def write(
                  which a hex dump shows; ``aura.info`` returns it and :func:`edit_notes` changes it in place.
     plan:        a saved plan as text (:func:`plan` of a file, or :func:`suggest`): the table is stored exactly
                  the way the plan says and nothing is discovered. The plan must name the table's columns with
-                 their types (an error names the first that differs). A plan made for other data still stores
+                 their types (an error names the first that differs). Its line order is the storage order: a
+                 column refers (``pred=``, ``ctx=``, ``cond=``) only to columns on earlier lines. A plan made for other data still stores
                  every value exactly; it only costs size. ``block_size`` and ``profile`` come from the plan.
                  The plan of an order book carries its roles (and a folded wide table): the file is that
-                 book again, whatever this call says, with the coding of its columns planned from the rows.
+                 book again, whatever this call says, coded as the plan says (an edit a book cannot take
+                 is an error).
     relations:   what you know about columns, ``{column: relation}``, used instead of discovery for them:
                  ``"plain"`` (store as it is), ``"time"``, ``("scale", decimals)`` for a float column, or a
                  predictor with the columns it reads, like ``("diff", "bid")`` or ``("float_expr", "bid", "ask")``.
@@ -1638,6 +1645,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
     the table that ``read`` returns; columns rebuilt from the book (the side, the per-level columns) name
     the stored column they come from in ``stored_as`` and have ``compressed_bytes`` None.
     ``stored_columns`` lists what is stored, with sizes that add up to ``file_bytes - overhead_bytes``.
+    ``book_note`` (only when there is one) says when no row of a book removes a level or the book ends crossed.
     """
     with _File(source, True) as f:
         lib = f.lib
@@ -1686,6 +1694,8 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         out["description"] = None
         if out["notes_ok"] and lib.aura_file_note(f.ptr, b"description", byref(p), byref(n)) == 0:
             out["description"] = ctypes.string_at(p, n.value).decode("utf-8", errors="replace")
+        if out["notes_ok"] and lib.aura_file_note(f.ptr, b"book", byref(p), byref(n)) == 0:
+            out["book_note"] = ctypes.string_at(p, n.value).decode("utf-8", errors="replace")
         out["overhead_bytes"] = out["file_bytes"] - sum(int(sizes[i]) for i in range(f.ncolumns))
         if f.ngroups > 0:
             out["messages"] = int(fi.rows)

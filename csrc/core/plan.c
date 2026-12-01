@@ -796,9 +796,14 @@ int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len) {
             goto done;
         }
     }
-    if (validate_schema(s) != AURA_OK || validate_derived(s, derived, nd) != AURA_OK) {
-        terr(AURA_ERR_PLAN, "plan text: the columns do not form a valid plan (the rules are in docs/SPEC.md 3.4: a kind its "
-             "type allows, a predictor with the references it needs, references of a kind it can read)");
+    if (validate_schema(s) != AURA_OK) {
+        terr(AURA_ERR_PLAN, "plan text: the columns do not form a valid plan: %s (the rules are in docs/SPEC.md 3.4)",
+             g_schema_why[0] ? g_schema_why : "the schema does not hold");
+        goto done;
+    }
+    if (validate_derived(s, derived, nd) != AURA_OK) {
+        terr(AURA_ERR_PLAN, "plan text: the derived lines do not fit the book's columns (positions, names, the side's "
+             "two values, or the level columns of a wide snapshot table; docs/SPEC.md 7.9)");
         goto done;
     }
     rc = plan_bytes_write(s, derived, plan, len);
@@ -892,7 +897,7 @@ static int notes_line(uint8_t *out, size_t *at, size_t lim, const char *line, in
 }
 
 static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
-                        int64_t rows, int64_t level_rows, const char *description) {
+                        int64_t rows, int64_t level_rows, const char *description, const char *book_note) {
     const size_t lim = AURA_NOTES_BYTES - 17; /* the lines; then spaces, a line break and the checksum line */
     size_t at = 0;
     char line[1200];
@@ -930,6 +935,10 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
             snprintf(line, sizeof line, "time: column %.63s", ts->name);
         }
         notes_line(out, &at, lim, line, 1);
+    }
+    if (book_note && book_note[0]) { /* what the rows say about the book (7.9), when it fits whole */
+        snprintf(line, sizeof line, "book: %s", book_note);
+        notes_line(out, &at, lim, line, 0);
     }
     {   /* the plan in short: how many columns each predictor codes; the full text follows the block */
         int cnt[AURA_OP_FOLLOW + 1] = {0}, n = 0;
@@ -990,7 +999,12 @@ int aura_notes_edit(const char *path, const char *description) {
     int rc = aura_file_open_path(&f, path, 0);
     if (rc != AURA_OK) return rc;
     uint8_t notes[AURA_NOTES_BYTES];
-    notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description);
+    char book[192] = ""; /* the writer's book line is a fact of the rows: kept from the area when it holds */
+    const char *bv;
+    uint32_t bl;
+    if (notes_crc_ok(f->data + AURA_NOTES_OFFSET) && aura_file_note(f, "book", &bv, &bl) == AURA_OK && bl < sizeof book)
+        memcpy(book, bv, bl), book[bl] = 0;
+    notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description, book);
     aura_file_close(f);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));
@@ -1012,6 +1026,8 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
     BufW o = {0};
     plan_text_write(s, w->derived, &o);
     pt_puts(&o, "# The lines above are the plan: pass them as a saved plan to write other tables with these columns.\n");
+    if (w->time_note[0]) { pt_puts(&o, "# time: "); pt_puts(&o, w->time_note); pt_puts(&o, "\n"); }
+    if (w->book_note[0]) { pt_puts(&o, "# book: "); pt_puts(&o, w->book_note); pt_puts(&o, "\n"); }
     if (s->num_derived) {
         /* a book: who decided each role (7.9); a wide snapshot table's levels are found by its column names */
         pt_puts(&o, "# Roles of the order book (found: by the writer from the values, then the names; stated: by the caller):\n");
@@ -1035,15 +1051,14 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
         if (s->book_flags & AURA_BOOK_NO_SNAPSHOT) pt_puts(&o, "# snapshot: none (stated)\n");
     }
     int any = 0;
+    pt_puts(&o, "# Columns as coded (bytes per row: the planner's pricing of its sample; a column that reads another or has "
+                "a context also\n# says what that saves against the column coded from its own history; instructions per "
+                "row: what the predictor\n# and the context add to a read, from the planner's decode-work table):\n");
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *c = &s->columns[i];
         int related = c->ref_a != AURA_NO_COLUMN || c->ref_b != AURA_NO_COLUMN || c->ctx_column != AURA_NO_COLUMN ||
                       c->ctx_mode != AURA_CTX_NONE;
-        if (!related) continue;
-        if (!any) pt_puts(&o, "# Relations (bytes per row: the planner's pricing of its sample, against the column coded from "
-                              "its own history;\n# instructions per row: what the predictor and the context add to a read, "
-                              "from the planner's decode-work table):\n");
-        any = 1;
+        any |= related;
         pt_puts(&o, "# ");
         pt_name(&o, c->name);
         pt_printf(&o, ": %s", aura_code_name(AURA_NAME_PRED, c->pred_op));
@@ -1057,11 +1072,14 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
             pt_printf(&o, " ctx=%s", aura_code_name(AURA_NAME_CTX, c->ctx_mode));
             if (c->ctx_column != AURA_NO_COLUMN) { bw_u8(&o, '('); pt_name(&o, s->columns[c->ctx_column].name); bw_u8(&o, ')'); }
         }
+        if (c->pred_op == AURA_OP_FOLLOW && c->pred_param) pt_printf(&o, " form=%s", PLAN_FOLLOW[c->pred_param & 3]);
         const PlanGain *g = w->gain ? &w->gain[i] : NULL;
-        if (g && g->own_bytes >= 0 && g->rows > 0)
+        if (g && related && g->own_bytes >= 0 && g->rows > 0)
             pt_printf(&o, " saves %.3f bytes/row (%.3f alone, %.3f with it, %lld sample rows)",
                       (g->own_bytes - g->plan_bytes) / (double)g->rows, g->own_bytes / (double)g->rows,
                       g->plan_bytes / (double)g->rows, (long long)g->rows);
+        else if (g && g->plan_bytes >= 0 && g->rows > 0)
+            pt_printf(&o, " %.3f bytes/row (%lld sample rows)", g->plan_bytes / (double)g->rows, (long long)g->rows);
         else pt_puts(&o, " (stated, a book's own coding, or taken from a saved plan: not priced)");
         pt_printf(&o, ", decode %+.1f instructions/row\n", aura_plan_decode_ins(c->pred_op, c->pred_param, c->ctx_mode));
     }

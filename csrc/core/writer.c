@@ -239,6 +239,10 @@ struct AuraWriter {
     PlanGain      *gain;       /* per stored column, what the planner priced (aura_writer_suggest); NULL: not planned */
     uint8_t       *stated;     /* per stored column: 1 = its predictor is a stated relation (the planner chooses its form
                                   and context); NULL: none */
+    char           time_note[320]; /* a plain table written without a time column: the columns that would
+                                      qualify if stated (aura_writer_suggest), "" when none or not asked */
+    char           book_note[192]; /* a book: what its rows say about it as a book of levels (aura_writer_suggest,
+                                      the notes area's "book:" line), "" when nothing */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -1225,9 +1229,18 @@ int aura_writer_finish(AuraWriter *w) {
 
     rc = writer_emit_bytes(w, trailer, AURA_TRAILER_LEN);
     if (rc != AURA_OK) return rc;
+    if (w->schema.num_groups >= 2) { /* a book that ends crossed: its best bid above its best ask */
+        int gb = book_dir(&w->schema, 0) < 0 ? 0 : 1, ga = 1 - gb;
+        const WBook *b = &w->book;
+        if (b->n[gb] > 0 && b->n[ga] > 0 && b->px[gb][b->n[gb] - 1] > b->px[ga][0]) {
+            size_t k = strlen(w->book_note);
+            snprintf(w->book_note + k, sizeof w->book_note - k, "%sthe book ends crossed (best bid above best ask)",
+                     k ? "; " : "");
+        }
+    }
     {   /* the notes area (3.1.1), now that the rows and the time range are known */
         uint8_t notes[AURA_NOTES_BYTES];
-        notes_build(notes, &w->schema, w->blocks, w->nblocks, w->tot_parent, w->tot_child, w->description);
+        notes_build(notes, &w->schema, w->blocks, w->nblocks, w->tot_parent, w->tot_child, w->description, w->book_note);
         if (w->fp) {
             if (fseeko(w->fp, AURA_NOTES_OFFSET, SEEK_SET) != 0 || fwrite(notes, 1, sizeof notes, w->fp) != sizeof notes ||
                 fseeko(w->fp, 0, SEEK_END) != 0)

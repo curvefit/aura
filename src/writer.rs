@@ -747,7 +747,8 @@ impl WriteOptions {
         self
     }
 
-    /// Target parent rows per block (see [`Schema::with_block_size`]).
+    /// Target parent rows per block (see [`Schema::with_block_size`]); for an order book these are messages
+    /// (a block holds whole messages), not level rows.
     pub fn block_size(mut self, rows: u32) -> Self {
         self.block_size = Some(rows);
         self
@@ -785,8 +786,11 @@ impl WriteOptions {
     /// stored exactly the way the plan says and nothing is discovered. The plan must name the table's columns
     /// with their types. A plan made for other data stores every value exactly; it only costs size. The block
     /// size and the profile come from the plan, and stated relations are not used. The plan of an order book
+    /// A plan's line order is its storage order: a column refers (`pred=`, `ctx=`, `cond=`) only to columns on
+    /// earlier lines. The plan of an order book
     /// carries its roles (time, side and its two values, price, quantity, snapshot flag, a folded wide table):
-    /// the file is that book again, with the coding of its columns planned from the rows.
+    /// the file is that book again, its columns coded as the plan says (an edit the book cannot take, such as
+    /// another predictor for the price, is an error).
     pub fn plan(mut self, text: &str) -> Self {
         self.plan = Some(text.to_string());
         self
