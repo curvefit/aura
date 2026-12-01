@@ -241,6 +241,8 @@ struct AuraWriter {
                                   and context); NULL: none */
     char           time_note[320]; /* a plain table written without a time column: the columns that would
                                       qualify if stated (aura_writer_suggest), "" when none or not asked */
+    int64_t        plan_span;  /* rows of the batch being coded that the typed writer held for the plan (its second stage
+                                  prices on them), 0: the first block */
     char           book_note[192]; /* a book: what its rows say about it as a book of levels (aura_writer_suggest,
                                       the notes area's "book:" line), "" when nothing */
 };
@@ -874,7 +876,8 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 if (!w->gain) { free(perm); return AURA_ERR_NOMEM; }
                 /* not final: rows follow these, the table's size is not known and the plan gets the full sample */
                 int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered, w->gain,
-                                        w->stated, final ? 0 : INT64_MAX);
+                                        w->stated, final ? 0 : INT64_MAX,
+                                        w->plan_span > 0 ? w->plan_span : (parent_rows < target_p ? parent_rows : target_p));
                 if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
                 free(perm);
                 if (rc != AURA_OK) return rc;

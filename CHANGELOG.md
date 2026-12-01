@@ -189,6 +189,16 @@ Reported by @lainlarp in #13 to #28.
 
 ### Compression
 
+- The planner's decisions are priced at the scale they apply to. Its sample (4,096 rows of the first block) still
+  screens the candidates; a second stage prices a short list per column with the lane coder on the first block
+  and on the last full block the writer holds (the typed writer now holds 2^23 values before it plans when it
+  discovers the plan, the same rows however the batches split them): the sample's choice, the choice on a sample
+  of the later block, the best keyed candidate, the best contexts, and the order of a two-value column and its
+  reference. It replaces the sample's choice only when 1% cheaper there with its decode work and not larger. A
+  first block unlike the rest (an opening snapshot) no longer plans the table alone, and keyed predictors and
+  contexts that pay only over a block are taken. No format change; a saved plan writes exactly as before. Tables
+  of fewer than 8 blocks held (small or wide ones) keep the sample's plan: the stage's work would cost them more
+  write time than allowed.
 - Level-column `DIFF` and omit-when-zero are chosen by estimated cost, not by the sign of the residual or
   the column's name (#24). A book with a derived notional level column: 37.4 MB -> 10.7 MB.
 - A further level column can be a `STATE` column of the book, up to `MAX_STATE_COLS` (#25).
