@@ -29,7 +29,7 @@ an `aura` command-line tool.
 
 [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Features](#features) ·
 [Order books](#order-books) · [How it works](#how-it-works) · [Platforms](#platform-support) ·
-[Specification](docs/SPEC.md)
+[Specification](docs/SPEC.md) · [Planner hints](docs/planner-hints.md)
 
 ## Benchmarks
 
