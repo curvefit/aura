@@ -755,7 +755,8 @@ def write(
                  their types (an error names the first that differs). A plan made for other data still stores
                  every value exactly; it only costs size. ``block_size`` and ``profile`` come from the plan.
                  The plan of an order book carries its roles (and a folded wide table): the file is that
-                 book again, whatever this call says, with the coding of its columns planned from the rows.
+                 book again, whatever this call says, coded as the plan says (an edit a book cannot take
+                 is an error).
     relations:   what you know about columns, ``{column: relation}``, used instead of discovery for them:
                  ``"plain"`` (store as it is), ``"time"``, ``("scale", decimals)`` for a float column, or a
                  predictor with the columns it reads, like ``("diff", "bid")`` or ``("float_expr", "bid", "ask")``.

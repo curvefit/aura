@@ -1050,9 +1050,14 @@ level columns folds a wide snapshot table (7.9). The table must have the plan's 
 included and the hidden ones not, by name and type. The file is a book whatever the write call says (as a
 table's plan gives a table whatever the call says about a book or a fold), and the
 book's rules hold as for stated roles (a value that is not one of the two side values, a negative quantity:
-an error, nothing written). How the book's columns are coded is planned again from the rows; the same rows
-give the same choices, and the found marks of the roles (3.3) and the book flags are the plan's, so the
-plan's own table gives the plan's file, byte for byte. Block size and profile are the plan's.
+an error, nothing written). The book's columns are coded as the plan says: every column but the time, the
+price and the quantity takes the plan's kind, scale, flags, predictor, references and context
+(as a table's saved plan, a value off its grid is an exception); the time, the price and the quantity take a
+scale of the plan only when every value is exact at it (a book stores them exactly; a smaller scale or another
+kind is an error), and their predictor and context are the book's own (`step`; `ladder` with `depth8`;
+`state` with `depth8`): a plan that says otherwise is an error, never ignored. A reference the book does not
+store before its column is an error. The found marks of the roles (3.3) and the book flags are the plan's, so
+the plan's own table gives the plan's file, byte for byte. Block size and profile are the plan's.
 
 **A wrong plan costs size, never data.** Every predictor is verified by the encoder per block or codes a
 residual that is exact whatever the reference holds (5.1); a scale that does not fit a value sends it to the

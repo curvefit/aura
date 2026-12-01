@@ -786,7 +786,8 @@ impl WriteOptions {
     /// with their types. A plan made for other data stores every value exactly; it only costs size. The block
     /// size and the profile come from the plan, and stated relations are not used. The plan of an order book
     /// carries its roles (time, side and its two values, price, quantity, snapshot flag, a folded wide table):
-    /// the file is that book again, with the coding of its columns planned from the rows.
+    /// the file is that book again, its columns coded as the plan says (an edit the book cannot take, such as
+    /// another predictor for the price, is an error).
     pub fn plan(mut self, text: &str) -> Self {
         self.plan = Some(text.to_string());
         self

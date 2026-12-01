@@ -1753,58 +1753,61 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
 /* A saved plan on the first n staged rows: how each column is stored comes from the plan. Only the two flags that
    keep every value whatever the data is are widened from the rows (nulls; values off a decimal grid or beyond
    int64): on the data the plan was made from they are the plan's own, so the file is the same, byte for byte */
-static int saved_plan_columns(TypedIn *t, int64_t n, int more) {
-    const AuraSchema *sv = t->saved;
-    for (uint32_t c = 0; c < t->n; c++) {
-        const AuraColumn *pc = &sv->columns[t->saved_at[c]];
-        const AuraLogical *ty = &t->types[c];
-        const TStage *s = &t->st[c];
-        TPlan *p = &t->plan[c];
-        memset(p, 0, sizeof(*p));
-        p->exact_scale = -1;
-        p->stated_scale = -1;
-        for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
-        p->kind = pc->phys_kind;
-        p->scale = pc->scale;
-        p->flags = pc->column_flags;
-        p->text_form = pc->text_form;
-        p->text_arg = pc->text_arg;
-        p->text_ndig = pc->text_ndig;
-        memcpy(p->text_pos, pc->text_pos, sizeof(p->text_pos));
-        memcpy(p->text_lit, pc->text_lit, sizeof(p->text_lit));
-        if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
-        int exc = 0;
-        if (p->kind == AURA_KIND_FLOAT64 && p->scale != 255) {
-            const double p10 = P10D[p->scale];
-            const int f32 = ty->type == AURA_T_FLOAT32;
-            exc = more;
-            for (int64_t r = 0; r < n && !exc; r++) {
-                if (s->nulls && s->nulls[r]) continue;
-                double x;
-                if (f32) {
-                    uint32_t b;
-                    memcpy(&b, s->data + 4 * r, 4);
-                    if (f32_is_nan(b)) { exc = 1; break; }
-                    x = f32_for_scale(b, p10);
-                } else {
-                    memcpy(&x, s->data + 8 * r, 8);
-                }
-                exc = isnan(x) || !f64_ticks_exact(x, p10);
+/* Caller column c planned as the saved plan's column pc says (kind, scale, flags, text form) on its first n staged
+   rows: a value off the plan's decimal grid becomes an exception */
+static void saved_column_plan(TypedIn *t, uint32_t c, const AuraColumn *pc, int64_t n, int more) {
+    const AuraLogical *ty = &t->types[c];
+    const TStage *s = &t->st[c];
+    TPlan *p = &t->plan[c];
+    memset(p, 0, sizeof(*p));
+    p->exact_scale = -1;
+    p->stated_scale = -1;
+    for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
+    p->kind = pc->phys_kind;
+    p->scale = pc->scale;
+    p->flags = pc->column_flags;
+    p->text_form = pc->text_form;
+    p->text_arg = pc->text_arg;
+    p->text_ndig = pc->text_ndig;
+    memcpy(p->text_pos, pc->text_pos, sizeof(p->text_pos));
+    memcpy(p->text_lit, pc->text_lit, sizeof(p->text_lit));
+    if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
+    int exc = 0;
+    if (p->kind == AURA_KIND_FLOAT64 && p->scale != 255) {
+        const double p10 = P10D[p->scale];
+        const int f32 = ty->type == AURA_T_FLOAT32;
+        exc = more;
+        for (int64_t r = 0; r < n && !exc; r++) {
+            if (s->nulls && s->nulls[r]) continue;
+            double x;
+            if (f32) {
+                uint32_t b;
+                memcpy(&b, s->data + 4 * r, 4);
+                if (f32_is_nan(b)) { exc = 1; break; }
+                x = f32_for_scale(b, p10);
+            } else {
+                memcpy(&x, s->data + 8 * r, 8);
             }
-        } else if (ty->type == AURA_T_DECIMAL) {
-            exc = more && ty->dec_precision > 18;
-            for (int64_t r = 0; r < n && !exc && ty->dec_width > 8; r++) {
-                int64_t lo, hi;
-                if (s->nulls && s->nulls[r]) continue;
-                in_dec(s->data, r, ty->dec_width, &lo, &hi);
-                exc = hi != (lo >> 63);
-            }
+            exc = isnan(x) || !f64_ticks_exact(x, p10);
         }
-        if (exc) {
-            p->flags |= AURA_COL_EXCEPTIONS;
-            p->flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1); /* an omit column reads ticks (3.4) */
+    } else if (ty->type == AURA_T_DECIMAL) {
+        exc = more && ty->dec_precision > 18;
+        for (int64_t r = 0; r < n && !exc && ty->dec_width > 8; r++) {
+            int64_t lo, hi;
+            if (s->nulls && s->nulls[r]) continue;
+            in_dec(s->data, r, ty->dec_width, &lo, &hi);
+            exc = hi != (lo >> 63);
         }
     }
+    if (exc) {
+        p->flags |= AURA_COL_EXCEPTIONS;
+        p->flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1); /* an omit column reads ticks (3.4) */
+    }
+}
+
+static int saved_plan_columns(TypedIn *t, int64_t n, int more) {
+    const AuraSchema *sv = t->saved;
+    for (uint32_t c = 0; c < t->n; c++) saved_column_plan(t, c, &sv->columns[t->saved_at[c]], n, more);
     for (uint32_t c = 0; c < t->n; c++) t->perm[t->saved_at[c]] = c;
     return AURA_OK;
 }

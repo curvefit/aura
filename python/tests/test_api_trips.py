@@ -70,3 +70,24 @@ def test_a_book_that_never_removes_a_level_and_ends_crossed_says_so(tmp_path):
             "price": np.tile([99.0, 98.0, 101.0, 102.0], 4), "qty": np.array([1.0, 2, 3, 4] * 3 + [0, 2, 3, 0])}
     assert aura.suggest_book(book)["note"] is None
     assert "book_note" not in aura.info(aura.write_book(None, book))
+
+
+def test_a_book_plan_takes_its_coding_or_says_why_not():
+    """Edits of a book's saved plan are taken (a message or level column's predictor and context, a larger exact
+    scale) or refused with an error; never silently planned again (docs/SPEC.md 5.5)."""
+    t = event_stream()
+    b = aura.write_book(None, t, ts="ts")
+    text = aura.plan(b)
+    assert aura.write_bytes(t, plan=text) == b  # the plan's own table: the plan's file
+    edited = text.replace("n: int64 kind=int64 pred=raw axis=1", "n: int64 kind=int64 pred=step ctx=sign3(update_id) axis=1")
+    assert edited != text
+    cols = {c["name"]: c for c in aura.info(aura.write_bytes(t, plan=edited))["stored_columns"]}
+    assert cols["n"]["predictor"] == "step" and cols["n"]["context"] == "sign3"
+    wider = text.replace("qty: float64 kind=float64 scale=3", "qty: float64 kind=float64 scale=6")
+    out = aura.write_bytes(t, plan=wider)
+    assert {c["name"]: c for c in aura.info(out)["stored_columns"]}["qty"]["decimals"] == 6
+    assert aura.read(out)["qty"].tobytes() == t["qty"].tobytes()
+    with pytest.raises(aura.AuraError, match="column .qty. has kind=float64 scale=1 in the plan"):
+        aura.write_bytes(t, plan=text.replace("qty: float64 kind=float64 scale=3", "qty: float64 kind=float64 scale=1"))
+    with pytest.raises(aura.AuraError, match="a book codes its quantity as pred=state ctx=depth8"):
+        aura.write_bytes(t, plan=text.replace("pred=state(price) ctx=depth8", "pred=state(price) ctx=price_path5"))
