@@ -9,6 +9,9 @@ fn crc32(b: &[u8], seed: u32) -> u32 {
     unsafe { ffi::aura_crc32(b.as_ptr(), b.len() as i64, seed) }
 }
 
+/// Where the plan text and the header start: after the prefix and the 512-byte notes area (docs/SPEC.md 3)
+const HEADER: usize = 16 + 512;
+
 fn hlen(file: &[u8]) -> usize {
     u32::from_le_bytes(file[8..12].try_into().unwrap()) as usize
 }
@@ -16,7 +19,7 @@ fn hlen(file: &[u8]) -> usize {
 /// Recompute the header CRC (prefix bytes 0..12, then the header body) after a mutation.
 fn fix_header_crc(file: &mut [u8]) {
     let n = hlen(file);
-    let c = crc32(&file[16..16 + n], crc32(&file[..12], 0));
+    let c = crc32(&file[HEADER..HEADER + n], crc32(&file[..12], 0));
     file[12..16].copy_from_slice(&c.to_le_bytes());
 }
 
@@ -38,7 +41,9 @@ fn uv(b: &[u8], p: &mut usize) -> u64 {
 /// column u16, condition column u16; the role byte follows them).
 fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
     let ncolumns = u16::from_le_bytes(file[6..8].try_into().unwrap()) as usize;
-    let mut p = 16;
+    let mut p = HEADER;
+    let plan_text = uv(file, &mut p) as usize; // the plan text, skipped by a reader
+    p += plan_text;
     uv(file, &mut p); // block_target
     let ng = file[p] as usize;
     p += 1;
@@ -47,7 +52,7 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
         p += l + 1;
     }
     let ts = p;
-    p += 3; // ts_column u16, key_mode
+    p += 4; // ts_column u16, key_mode, profile
     let nmeta = uv(file, &mut p);
     for _ in 0..nmeta {
         let kl = uv(file, &mut p) as usize;
@@ -90,14 +95,15 @@ fn layout(file: &[u8]) -> (usize, Vec<(String, usize)>) {
             p += 1;
         }
         columns.push((name, p));
-        p += 15; // the 14 bytes and the role (docs/SPEC.md 3.3)
+        // the 14 bytes and the role (docs/SPEC.md 3.3); FLOAT_EXPR and FOLLOW have their form after the predictor
+        p += 15 + usize::from(file[p + 4] == 15 || file[p + 4] == 16);
     }
     assert_eq!(
         uv(file, &mut p),
         0,
         "the test files hold no derived columns (docs/SPEC.md 7.9)"
     );
-    assert_eq!(p, 16 + hlen(file));
+    assert_eq!(p, HEADER + hlen(file));
     (ts, columns)
 }
 

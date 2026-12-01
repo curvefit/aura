@@ -310,9 +310,15 @@ def unzz(u):
     return (u >> 1) ^ -(u & 1)
 
 
+HEADER = 16 + 512  # after the prefix and the notes area (docs/SPEC.md 3)
+
+
 def parse(data, num_groups):
-    """-> dict(prefix, header, blocks=[dict(off,len,pr,cr,min_ts,max_ts,crc,bytes)], trailer)"""
+    """-> dict(prefix, notes, plan, header, blocks=[dict(off,len,pr,cr,min_ts,max_ts,crc,bytes)], trailer); plan is the
+    plan text with its length field, header the fields after it (docs/SPEC.md 3.1.2, 3.2)"""
     hlen = struct.unpack_from("<I", data, 8)[0]
+    tlen, tp = uv(data, HEADER)
+    tp += tlen
     idx_off, dict_off, nb, icrc, _r = struct.unpack_from("<QQIII", data, len(data) - 32)
     p = idx_off
     blocks = []
@@ -328,18 +334,19 @@ def parse(data, num_groups):
         span, p = uv(data, p)
         crc = struct.unpack_from("<I", data, p)[0]; p += 4
         blocks.append(dict(off=off, len=ln, pr=pr, cr=cr, min_ts=ts, span=span, crc=crc, bytes=bytearray(data[off:off + ln])))
-    return dict(prefix=bytearray(data[:16]), header=bytearray(data[16:16 + hlen]), blocks=blocks, num_groups=num_groups,
+    return dict(prefix=bytearray(data[:16]), notes=bytearray(data[16:HEADER]), plan=bytes(data[HEADER:tp]),
+                header=bytearray(data[tp:HEADER + hlen]), blocks=blocks, num_groups=num_groups,
                 dicts=bytes(data[dict_off:idx_off]))
 
 
 def build(c, fix_block_crc=True, override=None):
     """Re-serialize with all CRCs recomputed (zlib.crc32 == aura_crc32). override(entry)->entry fields for the index."""
     pre = bytearray(c["prefix"])
-    hdr = bytes(c["header"])
+    hdr = bytes(c["plan"]) + bytes(c["header"])
     struct.pack_into("<I", pre, 8, len(hdr))
     hcrc = zlib.crc32(hdr, zlib.crc32(bytes(pre[:12])))
     struct.pack_into("<I", pre, 12, hcrc)
-    out = bytearray(pre + hdr)
+    out = bytearray(pre + bytes(c["notes"]) + hdr)
     idx = bytearray()
     prev_off = 0; prev_ts = 0
     for b in c["blocks"]:
@@ -414,7 +421,7 @@ def header_columns(header, ncolumns):
     ng = h[p]; p += 1
     for _ in range(ng):
         ln, p = uv(h, p); p += ln + 1
-    ts_at = p; p += 3  # time column u16, key mode u8
+    ts_at = p; p += 4  # time column u16, key mode u8, profile u8
     nmeta, p = uv(h, p)
     for _ in range(nmeta):
         ln, p = uv(h, p); p += ln
@@ -443,8 +450,10 @@ def header_columns(header, ncolumns):
             p += 1 + h[p]
         elif form == 3:  # UUID: the spelling
             p += 1
-        for k, w in (("kind", 1), ("axis", 1), ("scale", 1), ("flags", 1), ("pred", 1), ("ref_a", 2), ("ref_b", 2),
-                     ("ctx", 1), ("ctx_column", 2), ("cond_column", 2), ("role", 1)):
+        for k, w in (("kind", 1), ("axis", 1), ("scale", 1), ("flags", 1), ("pred", 1), ("form", 1), ("ref_a", 2),
+                     ("ref_b", 2), ("ctx", 1), ("ctx_column", 2), ("cond_column", 2), ("role", 1)):
+            if k == "form" and h[c["pred"]] not in (15, 16):  # only FLOAT_EXPR and FOLLOW store their form (3.3)
+                continue
             c[k] = p; p += w
         cols.append(c)
     nd, p = uv(h, p)  # the derived columns of a book (docs/SPEC.md 7.9)

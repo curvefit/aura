@@ -251,6 +251,12 @@ ts	symbol	price	qty
 1700000000250	NQ	5000.75	28
 1700000000500	ES	5000.75	6
 $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names the SIMD kernels
+$ aura write ticks.csv ticks.aura --description "ES and NQ ticks"   # from CSV or another .aura file
+$ aura suggest ticks.csv             # what write would choose, and what each relation saves; nothing written
+$ aura plan export ticks.aura > ticks.plan
+$ aura write monday.csv monday.aura --plan ticks.plan               # the same columns, the same way, no discovery
+$ aura notes show ticks.aura         # the 512 bytes of text at the start of the file
+$ aura notes edit ticks.aura --description "ES and NQ ticks, 2026-01-07"
 ```
 
 ## Features
@@ -283,6 +289,14 @@ $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names 
   (all cores by default).
 - **Introspection.** `aura.info()` and `aura info` show each column's type, storage, chosen predictor,
   the columns it refers to, and its compressed size.
+- **A file that says what it is.** The first 528 bytes are readable in a hex dump: what the file is, where the
+  format is described, how to read it, your description (`description=`), the rows, the time range. The plan
+  follows as text. `aura notes edit FILE --description TEXT` changes the description in place.
+- **Plans you can save and state.** `aura.plan(file)` (or `aura plan export`) gives the plan of a file as
+  text; `aura.write(path, table, plan=text)` (or `aura write --plan`) writes another table with the same
+  columns the same way, without discovery. `relations={"ask": ("diff", "bid")}` states what you know about a
+  column, `discover=False` skips discovery, and `aura.suggest(table)` shows what discovery finds and what each
+  relation saves. A plan or a relation that does not suit the data costs size, never data.
 
 **Time ranges.** `start=` and `end=` are inclusive and filter on the file's time column. That is the
 first timestamp column, or else an integer column named like `ts`/`time`/`timestamp` (choose it with

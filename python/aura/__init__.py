@@ -44,7 +44,11 @@ from ._core import (
     AURA_KIND_STR,
     AURA_KEY_GROUP_PRICE,
     AURA_MISSING_NULL,
+    AURA_NOTES_BYTES,
+    AURA_REL_PLAIN,
+    AURA_REL_PREDICT,
     AURA_REL_ROLE,
+    AURA_REL_SCALE,
     AURA_REL_TIME,
     AURA_REPLAY_GROUP_COLUMNS,
     AURA_PROFILE_DEFAULT,
@@ -73,6 +77,8 @@ from ._core import (
     AURA_VIEW_TABLE,
     AURA_W_BOOK,
     AURA_W_FOLD_SNAPSHOTS,
+    AURA_W_DISCOVER,
+    AURA_W_NO_DISCOVER,
     AURA_W_NO_TIME,
     BOOK_NO_SNAPSHOT,
     BOOK_NO_TIME,
@@ -116,13 +122,16 @@ __all__ = [
     "AuraError",
     "AuraTypeError",
     "Writer",
+    "edit_notes",
     "info",
+    "plan",
     "read",
     "read_pandas",
     "read_table",
     "scan",
     "write",
     "write_book",
+    "suggest",
     "suggest_book",
     "write_bytes",
 ]
@@ -136,7 +145,7 @@ class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 8  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 10  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -281,6 +290,54 @@ def _land(lib: Any, ptr: Any, in_memory: bool) -> bytes | None:
     return out
 
 
+def _take_text(lib: Any, p: c_void_p) -> str:
+    """A NUL-terminated text the core allocated: copy it and give the memory back."""
+    try:
+        return ctypes.string_at(p).decode("utf-8", errors="replace")
+    finally:
+        lib.aura_free(p)
+
+
+def _plan_bytes(lib: Any, plan: Any) -> bytes:
+    """``plan=``: a plan text (what :func:`plan` and :func:`suggest` return), parsed by the core."""
+    if not isinstance(plan, str):
+        raise TypeError("plan is the text of a saved plan (aura.plan(file) or aura.suggest(table))")
+    p, n = c_void_p(), c_int64()
+    rc = lib.aura_plan_parse(plan.encode("utf-8"), byref(p), byref(n))
+    if rc != 0:
+        raise _core_error(rc)
+    try:
+        return ctypes.string_at(p, n.value)
+    finally:
+        lib.aura_free(p)
+
+
+def _relations(lib: Any, relations: Mapping[str, Any]) -> list[tuple[int, int, str | None, Any, Any, Any]]:
+    """``relations=``: ``{column: "plain" | "time" | ("scale", decimals) | predictor | (predictor, ref[, ref])}``,
+    or a list of those for one column; the predictor names are the core's (aura_code_name)."""
+    out: list[tuple[int, int, str | None, Any, Any, Any]] = []
+    preds = {lib.aura_code_name(2, k).decode(): k for k in range(64)}
+    each = [(col, one) for col, how in relations.items() for one in (how if isinstance(how, list) else [how])]
+    for col, how in each:
+        parts = (how,) if isinstance(how, str) else tuple(how)
+        head = parts[0] if parts else None
+        if head == "plain" and len(parts) == 1:
+            out.append((AURA_REL_PLAIN, 0, col, None, None, None))
+        elif head == "time" and len(parts) == 1:
+            out.append((AURA_REL_TIME, 0, col, None, None, None))
+        elif head == "scale" and len(parts) == 2 and isinstance(parts[1], int) and 0 <= parts[1] <= 18:
+            out.append((AURA_REL_SCALE, parts[1], col, None, None, None))
+        elif head in preds and head not in ("?", "auto") and len(parts) <= 3 and all(
+                isinstance(x, str) for x in parts):
+            out.append((AURA_REL_PREDICT, preds[head], col, None, *(list(parts[1:]) + [None, None])[:2]))
+        else:
+            names = ", ".join(sorted(k for k in preds if k not in ("?", "auto")))
+            raise ValueError(
+                f"relations[{col!r}] = {how!r}: expected \"plain\", \"time\", (\"scale\", decimals) or a predictor "
+                f"with the columns it reads, like (\"diff\", \"other_column\"); the predictors are {names}")
+    return out
+
+
 class Writer:
     """Streaming writer: append batches, then finish.
 
@@ -310,9 +367,14 @@ class Writer:
         block_size: int = AURA_DEFAULT_BLOCK,
         profile: str = "default",
         fold: bool = False,
+        description: str | None = None,
+        plan: str | None = None,
+        relations: Mapping[str, Any] | None = None,
+        discover: bool | None = None,
         _roles: Sequence[tuple[int, str | None, Any]] | None = None,
     ) -> None:
         self._lib = load_lib()
+        self.report: dict[str, Any] | None = None
         self._path = None if path is None else os.fspath(path)
         items: list[tuple[bytes, bytes]] = []
         for k, v in (metadata or {}).items():
@@ -337,19 +399,32 @@ class Writer:
             keep.append(b)
             meta[i].key, meta[i].value, meta[i].value_len = k, ctypes.cast(b, c_void_p), len(v)
         opt.meta, opt.nmeta = meta, len(items)
-        rels: list[tuple[int, int, str | None, Any]] = []
+        rels: list[tuple[int, int, str | None, Any, Any, Any]] = []
         if ts is False:
             opt.flags |= AURA_W_NO_TIME
         elif isinstance(ts, str):
-            rels.append((AURA_REL_TIME, 0, ts, None))
+            rels.append((AURA_REL_TIME, 0, ts, None, None, None))
         if fold:
             opt.flags |= AURA_W_FOLD_SNAPSHOTS
+        if discover is not None:  # None: the core's default (AURA_W_DEFAULT_FLAGS in aura.h, discovery on)
+            opt.flags |= AURA_W_DISCOVER if discover else AURA_W_NO_DISCOVER
+        if description is not None:
+            opt.description = description.encode("utf-8")
+        if plan is not None:
+            pb = _plan_bytes(self._lib, plan)
+            buf = ctypes.create_string_buffer(pb, len(pb))
+            keep.append(buf)
+            opt.plan, opt.plan_len = ctypes.cast(buf, c_void_p), len(pb)
         if _roles is not None:  # write_book: a book, with the roles the caller stated
             opt.flags |= AURA_W_BOOK
-            rels += [(AURA_REL_ROLE, code, col, vals) for code, col, vals in _roles]
+            rels += [(AURA_REL_ROLE, code, col, vals, None, None) for code, col, vals in _roles]
+        if relations:
+            rels += _relations(self._lib, relations)
         rel = (AuraRelationC * max(len(rels), 1))()
-        for q, (kind, code, col, vals) in zip(rel, rels):
+        for q, (kind, code, col, vals, ra, rb) in zip(rel, rels):
             q.kind, q.code, q.column = kind, code, None if col is None else col.encode("utf-8")
+            q.ref_a = None if ra is None else ra.encode("utf-8")
+            q.ref_b = None if rb is None else rb.encode("utf-8")
             if vals is not None:
                 arr = (AuraValueC * 2)(*[_where_value("side_values", x, keep) for x in vals])
                 keep.append(arr)
@@ -399,6 +474,11 @@ class Writer:
             err = _core_error(rc, "cannot finish file")
             self.close()
             raise err
+        p = c_void_p()
+        if self._lib.aura_writer_suggest(self._ptr, byref(p)) == 0:  # what the core chose, with what it priced
+            text = _take_text(self._lib, p)
+            self.report = {"plan": "".join(ln + "\n" for ln in text.splitlines() if not ln.startswith("#")),
+                           "text": text}
         return self._done()
 
     def _done(self) -> bytes | None:
@@ -446,6 +526,7 @@ def write_book(
     metadata: Mapping[str, bytes | str] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
+    description: str | None = None,
 ) -> bytes | None:
     """Store a table of level-2 order-book updates as an order book.
 
@@ -477,10 +558,13 @@ def write_book(
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
     ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
+    ``description`` is one line for the file's notes area, as in :func:`write`.
+
     Returns None, or the file bytes when ``path`` is None.
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
-    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles)
+    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles,
+               description=description)
     try:
         w.write(data)
         return w.finish()
@@ -555,14 +639,63 @@ def suggest_book(
 # One-shot write
 # ======================================================================================================
 
-def _write_impl(path: Any, data: Any, *, ts: Any, metadata: Any, block_size: int, profile: str, fold: bool) -> bytes | None:
-    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, fold=fold)
+def _write_impl(path: Any, data: Any, report: bool = False, **options: Any) -> Any:
+    lib = load_lib()
+    work0 = (ctypes.c_uint64 * 4)()  # aura_plan_work fills four counters
+    lib.aura_plan_work(work0)
+    w = Writer(path, **options)
     try:
         w.write(data)
-        return w.finish()
+        out = w.finish()
     except BaseException:
         w.close()
         raise
+    if not report:
+        return out
+    work = (ctypes.c_uint64 * 4)()
+    lib.aura_plan_work(work)
+    rep = dict(w.report or {})
+    # the planner's work for this file, counted by the core: candidates screened, candidates priced, values read
+    rep["work"] = dict(zip(("screened", "priced", "values"), (int(b - a) for a, b in zip(work0, work))))
+    return out, rep
+
+
+def suggest(data: Any, *, book: bool = False, **options: Any) -> str:
+    """What the writer would choose for ``data``, without writing a file: the plan text (pass it as ``plan=`` to
+    write other tables with these columns and skip discovery), then one ``#`` line per relation between columns
+    with the bytes per row it saves (the planner's own pricing of its sample) and the instructions per row it
+    adds to a read (the planner's decode-work table). Takes the options of :func:`write`; with ``book=True`` those
+    of :func:`write_book`, and the plan then shows the book's roles (``role=price,found``: found, not stated).
+    :func:`suggest_book` explains a role that could not be decided."""
+    if book:
+        keys = ("side", "price", "qty", "snapshot", "side_values")
+        roles = _stated_roles(*(options.pop(k, None) for k in keys), options.pop("message_columns", ()))
+        options["_roles"] = roles
+    return _write_impl(None, data, report=True, **options)[1]["text"]
+
+
+def plan(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> str:
+    """The plan of a file as text: one line for the file (block rows, profile, time column), then one line per
+    stored column (type, kind, scale, predictor with the columns it reads by name, context, flags, text form,
+    position). Pass it as ``plan=`` to write a table with the same columns the same way, without discovery."""
+    with _File(source, True) as f:
+        p, n, t = c_void_p(), c_int64(), c_void_p()
+        _check(f.lib.aura_file_plan(f.ptr, byref(p), byref(n)), "plan")
+        try:
+            _check(f.lib.aura_plan_text(p, n, byref(t)), "plan")
+        finally:
+            f.lib.aura_free(p)
+        return _take_text(f.lib, t)
+
+
+def edit_notes(path: str | os.PathLike[str], *, description: str | None) -> None:
+    """Rewrite the notes area of the file at ``path`` in place with a new ``description`` (one line of at most
+    160 bytes of UTF-8; ``None`` or "" removes it). Only the 512 bytes of the notes area change: the data, the
+    plan and every other checksum stay as they are."""
+    lib = load_lib()
+    rc = lib.aura_notes_edit(os.fsencode(path), None if description is None else description.encode("utf-8"))
+    if rc != 0:
+        raise _core_error(rc)
 
 
 def write(
@@ -574,7 +707,12 @@ def write(
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     fold: bool = False,
-) -> None:
+    description: str | None = None,
+    plan: str | None = None,
+    relations: Mapping[str, Any] | None = None,
+    discover: bool | None = None,
+    report: bool = False,
+) -> dict[str, Any] | None:
     """Write a table to ``path``. No configuration is needed.
 
     ``data`` may be a dict of NumPy arrays or lists, a ``pyarrow`` Table or RecordBatch, a pandas or
@@ -608,11 +746,31 @@ def write(
                  way, and ``depth=K`` reads work on the book. With ``as_float=False`` its level columns come
                  back as ticks of the book's price and quantity scale (``aura.info`` lists it), with
                  missing levels masked.
+    description: one line of text (at most 160 bytes of UTF-8) for the notes area at the start of the file,
+                 which a hex dump shows; ``aura.info`` returns it and :func:`edit_notes` changes it in place.
+    plan:        a saved plan as text (:func:`plan` of a file, or :func:`suggest`): the table is stored exactly
+                 the way the plan says and nothing is discovered. The plan must name the table's columns with
+                 their types (an error names the first that differs). A plan made for other data still stores
+                 every value exactly; it only costs size. ``block_size`` and ``profile`` come from the plan.
+                 The plan of an order book carries its roles (and a folded wide table): the file is that
+                 book again, whatever this call says, with the coding of its columns planned from the rows.
+    relations:   what you know about columns, ``{column: relation}``, used instead of discovery for them:
+                 ``"plain"`` (store as it is), ``"time"``, ``("scale", decimals)`` for a float column, or a
+                 predictor with the columns it reads, like ``("diff", "bid")`` or ``("float_expr", "bid", "ask")``.
+                 A list states several for one column (``[("scale", 2), ("diff", "bid")]``). A relation the
+                 data does not follow costs size, never data. Ignored when ``plan`` is given.
+    discover:    ``False`` skips discovery: only stated relations are used and every other column is stored
+                 plain (the time column is still found). Fast writes, larger files. ``True`` asks for
+                 discovery; ``None`` (the default) is the core's default, which is discovery.
+    report:      ``True`` returns what the writer chose: ``{"plan": plan text, "text": the plan with one line
+                 per relation, "work": the planner's work counted by the core}``.
 
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
     """
-    _write_impl(path, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold)
+    out = _write_impl(path, data, report=report, ts=ts, metadata=metadata, block_size=block_size, profile=profile,
+                      fold=fold, description=description, plan=plan, relations=relations, discover=discover)
+    return out[1] if report else None
 
 
 def write_bytes(
@@ -623,9 +781,14 @@ def write_bytes(
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     fold: bool = False,
+    description: str | None = None,
+    plan: str | None = None,
+    relations: Mapping[str, Any] | None = None,
+    discover: bool | None = None,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
-    out = _write_impl(None, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold)
+    out = _write_impl(None, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold,
+                      description=description, plan=plan, relations=relations, discover=discover)
     assert out is not None
     return out
 
@@ -1485,6 +1648,12 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
             "order_book": f.ngroups > 0,
             "file_bytes": int(fi.file_bytes),
         }
+        p, n = c_void_p(), c_uint32()
+        out["notes_ok"] = lib.aura_file_notes(f.ptr, byref(p), byref(n)) == 0  # False: the notes area is damaged
+        out["notes"] = ctypes.string_at(p, n.value).decode("utf-8", errors="replace")
+        out["description"] = None
+        if out["notes_ok"] and lib.aura_file_note(f.ptr, b"description", byref(p), byref(n)) == 0:
+            out["description"] = ctypes.string_at(p, n.value).decode("utf-8", errors="replace")
         out["overhead_bytes"] = out["file_bytes"] - sum(int(sizes[i]) for i in range(f.ncolumns))
         if f.ngroups > 0:
             out["messages"] = int(fi.rows)

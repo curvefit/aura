@@ -306,7 +306,10 @@ def book_table(n: int = 3000) -> dict:
     return {"ts": 1_700_000_000_000 + (m // 2) * 250, "side": side, "price": price, "qty": (m * 5) % 9}
 
 
-MATRIX_HASHES = Path(__file__).resolve().parents[2] / "tests" / "type_matrix.json"  # in a checkout
+# next to a copied test folder (CI copies it there), else in a checkout
+MATRIX_HASHES = Path(__file__).resolve().parent / "type_matrix.json"
+if not MATRIX_HASHES.is_file():
+    MATRIX_HASHES = Path(__file__).resolve().parents[2] / "tests" / "type_matrix.json"
 
 
 def test_cross_binding_type_matrix_hashes():

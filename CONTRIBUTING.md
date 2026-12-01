@@ -107,7 +107,11 @@ and reads every result through the whole read surface of a core built with ASan 
 CRC verification, the file facts, `aura_read` in the table, levels and depth views with time windows and row
 filters, `aura_scan_*`, the replay arrays with one and with several values per level, the batched applies and the
 inline steps on them, and the stored-form block
-and depth reads. It also checks that every buffer a result hands out is as long as the result says. A sanitizer
+and depth reads. On every file that opens it reads the notes area and the plan (`aura_file_notes`,
+`aura_file_plan`, the plan's text parsed back to the same plan), gives the plan text parser text nobody vouches
+for (the file's plan text with bytes and words changed, and the plan text stored in the file), and writes its
+own small table with every plan the parser accepts: the file must read back value for value. It also checks that
+every buffer a result hands out is as long as the result says. A sanitizer
 report, a result that would mislead a binding, or a read of more than 30 seconds stops the worker and saves the
 input. One command from the repository root builds it (gcc by default, `CC=clang` for clang), makes the seeds and
 runs it:
@@ -117,7 +121,7 @@ tests/fuzz/run.sh 600 avx2 4     # seconds, AURA_ISA, worker processes; exit sta
 tests/fuzz/run.sh 600 scalar 4
 ```
 
-The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (60 files, 1.4 MB) from the test
+The seed files are not in the repository: `tests/fuzz/make_seeds.py` writes them (64 files, 1.5 MB) from the test
 suite's generators, so they change with the format. A run is repeatable: worker `w` uses seed number
 `AURA_FUZZ_SEED + w` (default 1), and the same number gives the same inputs and read options in the same order.
 A saved input is named `<why>-s<seed number>-e<execution>`; `fuzz_hostile --file <seed number> <input>` reads it

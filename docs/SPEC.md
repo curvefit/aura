@@ -1,7 +1,7 @@
-# Aura File Format Specification (format version 9)
+# Aura File Format Specification (format version 10)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 9` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 10` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
@@ -228,14 +228,16 @@ All checksums are CRC-32 as in zlib (`aura_crc32`): reflected polynomial `0xEDB8
 
 | Checksum | Stored in | Covers |
 |---|---|---|
-| `header_crc32` | prefix bytes 12..15 | prefix bytes 0..11, then the `header_len` header bytes |
+| `header_crc32` | prefix bytes 12..15 | prefix bytes 0..11, then the `header_len` bytes at offset 528: the plan text and the header (not the notes area) |
+| notes checksum | the last line of the notes area (3.1.1) | the first 496 bytes of the notes area |
 | `block_crc32` | block directory entry | the block's `byte_len` bytes |
 | `rec_crc32` | end of each dictionary record | the record from `count` through the end of `body` |
 | `footer_crc32` | trailer | `[dict_offset, file_len - 32)`: dictionary section, then block directory |
 
 The reference reader checks `header_crc32` and `footer_crc32` at open, and each `block_crc32` when the
 block is read, only when the caller asks for verification (`verify_crc`). It always checks a dictionary
-record's `rec_crc32` when it decodes that record.
+record's `rec_crc32` when it decodes that record. The notes checksum is never a reason to refuse a file
+(3.1.1).
 
 ---
 
@@ -243,16 +245,18 @@ record's `rec_crc32` when it decodes that record.
 
 ```text
 offset 0                 prefix (16 bytes)
-offset 16                header (header_len bytes)
-offset 16 + header_len   block 0, block 1, ..., block B-1
+offset 16                notes area (512 bytes of text, 3.1.1)
+offset 528               plan text, then the header (header_len bytes together, 3.1.2 and 3.2)
+offset 528 + header_len  block 0, block 1, ..., block B-1
 dict_offset              dictionary section: one record per STR column, in column order
 index_offset             block directory: one entry per block
 file_len - 32            trailer (32 bytes)
 ```
 
-The header is written before the first block and never rewritten. Everything known only at the end (the
-dictionaries and the block directory) follows the blocks and is written by `aura_writer_finish`. The
-smallest valid file is 48 bytes (`AURA_MIN_FILE`).
+The plan text and the header are written before the first block and never rewritten. Everything known only at
+the end (the dictionaries and the block directory) follows the blocks and is written by `aura_writer_finish`,
+which then fills the notes area. The smallest valid file is 560 bytes (`AURA_MIN_FILE`: prefix, notes area and
+trailer).
 
 A file under its final name is complete. The core's writer (every binding writes through it) writes a file on a
 path as a hidden temporary file in the same folder, `.<name>.aura-tmp-<16 hex digits>`, and only
@@ -267,23 +271,64 @@ contain `.aura-tmp-` are such leftovers and are not Aura files.
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `9` (`AURA_VERSION`) |
+| 4 | version | `u8` | `10` (`AURA_VERSION`) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
-| 8 | `header_len` | `u32` | Length of the header that follows |
+| 8 | `header_len` | `u32` | Length of the plan text and the header together (they start at offset 528, after the notes area) |
 | 12 | `header_crc32` | `u32` | See 2.4 |
+
+### 3.1.1 Notes area (512 bytes)
+
+Bytes 16 to 527 (`AURA_NOTES_OFFSET`, `AURA_NOTES_BYTES`) are text for a person who meets the file without the
+library, in a hex dump or with `head -c 600`: lines of UTF-8 of the form `key: value`, each ended by a line
+feed, then spaces (`0x20`) up to byte 495 of the area, a line feed at byte 495, and the 16 bytes
+`crc32: xxxxxxxx` plus a line feed, where `xxxxxxxx` is the CRC-32 (2.4) of the first 496 bytes of the area as
+eight lower-case hex digits. The reference writer writes these lines, in this order, each only if it fits whole
+(`description`, `time` and `plan` are cut at a character boundary and end in `...` when they do not):
+
+```text
+file: Aura columnar market data, format version 10
+about: https://github.com/curvefit/aura
+read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE
+description: <the writer's caller's text: one line, at most 160 bytes of UTF-8, no control characters; may be empty>
+rows: <rows>                          (a book: "<messages> messages, <level rows> level rows (an order book)")
+columns: <stored and derived columns>
+time: <smallest> .. <largest> (column <name>)    (only with a time column; ISO 8601 UTC for timestamps and dates)
+plan: <columns per predictor, as "2 raw, 2 step, 1 diff"> (its text follows this block)
+```
+
+The notes area is information only:
+
+- No checksum of the file covers it except its own, so it can be rewritten in place (`aura_notes_edit`, which
+  rebuilds the area from the file's own facts with a new description and writes exactly these 512 bytes) without
+  touching the header, a block, the footer or their checksums.
+- A reader must not use anything in it to decode: the row counts, the time range, the columns and the plan are
+  in the header, the block directory and the blocks. The reference reader never parses it.
+- A reader must not refuse a file because the area is damaged, whatever it holds, with or without checksum
+  verification. `aura_file_notes` returns the 512 bytes and tells whether the checksum line holds
+  (`AURA_ERR_CRC` with the bytes when it does not); `aura info` and `aura notes show` report the damage.
+
+### 3.1.2 Plan text
+
+At offset 528: a `uv` length `L`, then `L` bytes of UTF-8, the file's plan as text (5.5): what
+`aura_plan_text` gives for the file's column descriptions, written so that a person reading the bytes after the
+notes area sees how every column is stored. The reference writer stores it for the `fast` and `default`
+profiles and stores `L = 0` for `small`. It is covered by `header_crc32`. It is information only: a reader skips
+it (`L` must fit inside `header_len`), and `aura plan export` derives the text from the column descriptions of
+3.3, never from these bytes, so the two cannot disagree in what a saved plan does.
 
 ### 3.2 Header
 
-The header fields, in order:
+The header follows the plan text. Its fields, in order:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `block_target` | `uv` | Maximum parent rows per block, `1 ..= 2^24` (default 65536) |
 | `num_groups` | `u8` | `0 ..= 8` |
-| groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes), direction (`u8`, read as `int8`) |
+| groups | | `num_groups` times: name (`uv` length `0 ..= 63`, then the bytes, none of them zero), direction (`u8`, read as `int8`) |
 | `ts_column` | `u16` | Time column number, or `0xFFFF` for none |
 | `key_mode` | `u8` | The book type (7.1): `AURA_KEY_NONE` = 0 (no book), `AURA_KEY_GROUP_PRICE` = 1 (L2 price-level book) |
+| `profile` | `u8` | The encoder profile the file was written with: `0` fast, `1` default, `2` small. A reader does not need it (every lane states its coder); a saved plan carries it so that a table written with the plan gets the same bytes (5.5) |
 | `meta_count` | `uv` | `0 ..= 32` |
 | metadata | | `meta_count` times: key (`uv` length `0 ..= 4096`, then the bytes), value (`uv` length `0 ..= 2^26`, then the bytes) |
 | columns | | `num_columns` column descriptors (3.3) |
@@ -291,15 +336,16 @@ The header fields, in order:
 | derived columns | | `num_derived` derived column descriptors (7.9) |
 | `book_flags` | `u8` | only when `num_derived > 0`: bit `0x01` the caller stated the book has no snapshot flag, `0x02` no time column; other bits `0` (information for `info`, 7.9) |
 
-The header must be consumed exactly. Metadata keys and values are arbitrary bytes to the core. The
+The header must be consumed exactly (`header_len` is the plan text's length field, the plan text and these
+fields). Metadata keys and values are arbitrary bytes to the core. The
 reference reader keeps a key as a NUL-terminated string, so a key should not contain a NUL byte. Keys are
-not required to be unique. The header holds no string-dictionary data and no encoder profile.
+not required to be unique. The header holds no string-dictionary data.
 
 ### 3.3 Column descriptor
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | `uv` length `1 ..= 63`, then the bytes | Column name |
+| `name` | `uv` length `1 ..= 63`, then the bytes | Column name; no zero byte (a reader refuses the file) |
 | `position` | `uv` | The column's place in the caller's table, `0 .. num_columns - 1`; the positions are a permutation |
 | `type` | `u8` | Logical type, `0 ..= 23` (1.5) |
 | type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. `FIXED_BINARY`: width `uv`. Other types: none |
@@ -310,6 +356,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 | `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
 | `column_flags` | `u8` | 5.3 |
 | `pred_op` | `u8` | Predictor, `0 ..= 16` (5.1) |
+| `pred_param` | `u8` | Only for `FLOAT_EXPR` and `FOLLOW`: the form the writer planned, `0 ..= 11` for `FLOAT_EXPR` (the expression, 4.3) and `0 ..= 3` for `FOLLOW` (`0` steps, `1` changes, `2` gaps, `3` flags). Every block states the form it uses (4.3), so a reader of blocks does not use this field; a saved plan carries it (5.5) |
 | `ref_a` | `u16` | Reference column A, or `0xFFFF` |
 | `ref_b` | `u16` | Reference column B, or `0xFFFF` |
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
@@ -319,8 +366,7 @@ not required to be unique. The header holds no string-dictionary data and no enc
 
 `u16` fields are little-endian.
 
-The `AuraColumn` struct also has `unit_domain`, a writer-side planning hint that is not stored, and
-`pred_param`: for `FLOAT_EXPR` the expression the writer starts from (each block stores its own, 4.3).
+The `AuraColumn` struct also has `unit_domain`, a writer-side planning hint that is not stored.
 
 ### 3.4 Schema rules (`validate_schema`)
 
@@ -398,7 +444,7 @@ A written file never contains the AUTO value `255` (5.4). The reader refuses a h
 
 A block is the byte range `[offset, offset + byte_len)` given by its directory entry. Its content is
 defined in section 4. There is no separator or length inside the file around a block; the directory is
-the only index. The reference writer stores the blocks back to back, in order, from `16 + header_len` to
+the only index. The reference writer stores the blocks back to back, in order, from `528 + header_len` to
 `dict_offset`; the reference reader only requires each block to lie inside that range.
 
 ### 3.6 Dictionary section
@@ -446,27 +492,48 @@ before it.
 
 ### 3.9 Worked example
 
-A file with one `INT64` column `v` (`STEP`, no metadata, no time column) and the rows 5, 6, 7 is 91 bytes:
+A file with one `INT64` column `v` (`STEP`, no metadata, no time column, no description) and the rows 5, 6, 7 is
+705 bytes: 16 of prefix, 512 of notes, 98 of plan text, 31 of header, 6 of block, 10 of directory, 32 of trailer.
 
 ```text
-00  41 55 52 41 08 00 01 00 1c 00 00 00 3f fc 75 f7   "AURA", version 8, flags 0, 1 column, header_len 28, header CRC
-10  80 80 04                                          block_target = 65536
-13  00 ff ff 00 00                                    0 groups, ts_column none (u16), key_mode 0, 0 metadata entries
-18  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
-1e  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff         INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each)
-2c  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
-                                                      lane of 3 bytes: L_CONST, special 0, sv(1)
-32  2c 06 03 00 00 59 6f 9f 80                        directory: offset 44, len 6, 3 rows, min_ts 0, span 0
-                                                      (no time column), block CRC
-3b  32 00 00 00 00 00 00 00 32 00 00 00 00 00 00 00   trailer: index_offset 50, dict_offset 50
-4b  01 00 00 00 c3 af a4 9b 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
+000  41 55 52 41 0a 00 01 00 81 00 00 00 42 16 0a 68   "AURA", version 10, flags 0, 1 column, header_len 129, header CRC
+010  "file: Aura columnar market data, format version 10\n"          the notes area, 512 bytes of text:
+043  "about: https://github.com/curvefit/aura\n"
+06b  "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE\n"
+0cd  "description: \n"
+0db  "rows: 3\n"
+0e3  "columns: 1\n"
+0ee  "plan: 1 step (its text follows this block)\n"
+119  20 20 ... 20                                      spaces up to byte 495 of the area
+1ff  0a                                                a line feed
+200  "crc32: b80dfd2b\n"                               CRC-32 of the 496 bytes 0x010 .. 0x1ff
+210  61                                                plan text length 97
+211  "aura-plan version=10 block_rows=65536 profile=default time=-\n"
+24e  "v: int64 kind=int64 pred=step pos=0\n"
+272  80 80 04                                          block_target = 65536
+275  00 ff ff 00 01 00                                 0 groups, ts_column none (u16), key_mode 0, profile 1, 0 metadata entries
+27b  01 76 00 05 00 00                                 column "v": position 0, type INT64, hold plain, no text form
+281  00 00 00 00 01 ff ff ff ff 00 ff ff ff ff 00      INT64, axis 0, scale 0, flags 0, STEP, refs none (u16 each),
+                                                       no context, no context column, no condition column, role 0
+290  00                                                0 derived columns
+291  03 0a 03 01 00 02                                 block 0: 3 parent rows, seed sv(5),
+                                                       lane of 3 bytes: L_CONST, special 0, sv(1)
+297  91 05 06 03 00 00 59 6f 9f 80                     directory: offset 657, len 6, 3 rows, min_ts 0, span 0
+                                                       (no time column), block CRC
+2a1  97 02 00 00 00 00 00 00 97 02 00 00 00 00 00 00   trailer: index_offset 663, dict_offset 663
+2b1  01 00 00 00 34 04 1c 9e 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
 ```
+
+`header_len` 129 counts the plan text's length byte, its 97 bytes and the 31 header bytes; the header CRC covers
+bytes 0x000 .. 0x00b and 0x210 .. 0x290.
 
 ### 3.10 Opening a file (reader behavior)
 
 `aura_file_open_path` opens the path, checks that it is a regular file (a symlink to one is followed; a
 directory, FIFO, device or socket fails with `AURA_ERR_IO` and a message that says it is not a regular file) and
-maps it read-only. A file shorter than 48 bytes (prefix plus trailer) or cut anywhere else fails with
+maps it read-only. The magic and the version are checked first, on the first 16 bytes, so a file of another
+format version is reported as that (`AURA_ERR_VERSION`) whatever its length. A file shorter than 560 bytes
+(prefix, notes area and trailer) or cut anywhere else fails with
 `AURA_ERR_CORRUPT` and a message that says it is truncated; nothing is read past the mapping. The file must not
 change while it is open: bytes changed in place are caught by the block checksums, but a file that another
 process shrinks after it was mapped makes a read of a page past the new end raise `SIGBUS` (a property of
@@ -909,6 +976,109 @@ a reader of the table. Column names are
 used only to pick the time column when it is `AURA_TS_AUTO`, and, for a child column left on AUTO, to
 recognise an order-book price and quantity (`infer_domain`). All of this is writer behaviour, not part of
 the format; any plan that satisfies 3.4 is valid.
+
+### 5.5 Saved plans, stated relations and writing without discovery
+
+A **plan** is everything the writer decides before the first block: the block size, the profile, the time
+column, and for every stored column its type, kind, scale, text form, flags, predictor with its references and
+form, context, and its place in the stored order and in the caller's table. It is exactly the header of 3.2
+without metadata. `aura_file_plan` gives a file's plan as bytes (`"APLN"`, the format version, `num_columns` as
+`u16`, then the header fields of 3.2 with `meta_count` 0); `aura_plan_text` turns plan bytes into text and
+`aura_plan_parse` reads that text back into the same bytes.
+
+**Plan text.** UTF-8 lines. A line that is empty or starts with `#` is a comment. The first other line is the
+file line, then one line per stored column in stored order, then one line per derived column of a book (7.9):
+
+```text
+aura-plan version=10 block_rows=65536 profile=default time=ts
+ts: timestamp(ns) kind=int64 pred=step flags=nullable pos=0
+bid: float64 kind=float64 scale=2 pred=step flags=nullable,exceptions pos=1
+ask: float64 kind=float64 scale=2 pred=diff(bid) flags=nullable,exceptions pos=2
+mid: float64 kind=float64 scale=raw pred=float_expr(bid,ask) form=6 flags=nullable pos=3
+```
+
+- File line: `aura-plan`, then `version=` (must be this format version), `block_rows=`, `profile=fast|default|small`,
+  `time=<column>` or `time=-` for none; a book adds `book=price`, `groups=<name>:<direction>,...` and
+  `book_flags=no_snapshot,no_time`.
+- Column line: `<name>: <type>` then fields `key=value` separated by spaces. Needed: `kind=` (`int64`, `float64`,
+  `bool`, `bytes16`, `str`), `pred=<predictor>` with its references by column name in parentheses
+  (`pred=diff(bid)`, `pred=clamp_hi(a,b)`, `-` for an absent first reference), `pos=<place in the caller's table>`.
+  Optional: `scale=<0..18>` or `scale=raw`; `form=` (the `pred_param` of 3.3: a number for `float_expr`, `steps`,
+  `changes`, `gaps` or `flags` for `follow`); `ctx=<mode>` with its source column in parentheses; `flags=` (a
+  comma list of `unsigned`, `nullable`, `omit_when_zero`, `shift_m1`, `snap_clear`, `exceptions`, `f32`);
+  `cond=<column>`; `text=int`, `text=uuid(lower|upper|hex_lower|hex_upper)` or
+  `text=template("<layout>",<digit positions>)`; `axis=1`; `role=<role>[,hidden][,found]`;
+  `hold=large|view|dict(<index type>[,ordered])`. The predictor and context names are those of 5.1 and 5.2 in
+  lower case (`aura_code_name`).
+- Types: the names of 1.5 in lower case, with parameters: `timestamp(ns)` or `timestamp(us,"Europe/Paris")`,
+  `time32(ms)`, `time64(ns)`, `duration(us)`, `decimal(<precision>,<scale>,<width in bytes>)`,
+  `fixed_binary(<width>)`.
+- Derived column line: `derived <name>: <type> role=side[,found] pos=N values=<bid>,<ask>` (text values in
+  double quotes) or `derived <name>: <type> role=level_value[,found] pos=N column=<stored column> group=G level=N
+  missing=null|nan|none`.
+- A name made of letters, digits, `_`, `.`, and `-` or `+` after the first character is written bare; any other
+  name is in double quotes with `\\`, `\"` and `\xHH` escapes.
+- A column may only refer to a column on an earlier line. After parsing, the plan must satisfy the schema rules
+  of 3.4 exactly as a header must; `aura_plan_parse` fails with `AURA_ERR_PLAN` and names the line.
+
+`aura_plan_parse` accepts exactly what `aura_plan_text` writes (and comments, blank lines, fields in any
+order); `aura_plan_text(aura_plan_parse(text))` is `text` for every text `aura_plan_text` wrote.
+
+**Writing with a saved plan** (`AuraWriteOptions.plan`, Python `plan=`, Rust `WriteOptions::plan`, CLI
+`aura write --plan`). The writer checks at its first batch that the plan names exactly the table's columns with
+exactly their logical types (in any order of the caller's columns; the file keeps the caller's order) and
+fails with `AURA_ERR_PLAN` naming the first column that differs. It then writes the header from the plan and
+discovers nothing: kind, scale, text form, stored order, time column, predictors, forms and contexts are the
+plan's; block size and profile are the plan's. Two flags are widened from the table so that no value can be
+lost whatever the data: `NULLABLE` is set when the first block has a null or more rows may follow, and
+`EXCEPTIONS` when a value of the first block is off the plan's decimal scale (or beyond int64 for a wide
+decimal) or more rows may follow (`OMIT_WHEN_ZERO` and `SHIFT_M1` are dropped from a column that gains
+`EXCEPTIONS`, 3.4). For the table the plan was exported from both are already the plan's, so the file is the
+same, byte for byte. The writer refuses (`AURA_ERR_PLAN`) a plan that a table writer cannot make safe for any
+data: `omit_when_zero` on a text column (the text of the rows it omits would be lost, 4.5), a float time
+column at a decimal scale (a time column takes no exceptions, 3.4), and book columns in a table plan.
+
+**A book's plan** (a plan with groups and derived columns) carries the book decision, not the coding. Its
+roles are taken as stated, whoever decided them when the plan's file was written: the time column (or that
+there is none), the side with the two values that mean bid and ask (the derived column's `values`), the price,
+the quantity, the snapshot flag (or that there is none), the message and level columns; a plan with derived
+level columns folds a wide snapshot table (7.9). The table must have the plan's columns, the derived ones
+included and the hidden ones not, by name and type. The file is a book whatever the write call says (as a
+table's plan gives a table whatever the call says about a book or a fold), and the
+book's rules hold as for stated roles (a value that is not one of the two side values, a negative quantity:
+an error, nothing written). How the book's columns are coded is planned again from the rows; the same rows
+give the same choices, and the found marks of the roles (3.3) and the book flags are the plan's, so the
+plan's own table gives the plan's file, byte for byte. Block size and profile are the plan's.
+
+**A wrong plan costs size, never data.** Every predictor is verified by the encoder per block or codes a
+residual that is exact whatever the reference holds (5.1); a scale that does not fit a value sends it to the
+exception section (4.6); a text form that does not fit a string sends it there too (1.6); a `FOLLOW` whose
+column does not follow its reference falls back per block (4.3). `python/tests/test_plans.py` writes every
+kind of wrong plan and wrong relation and reads each file back bit for bit.
+
+**Stated relations** (`AuraWriteOptions.relations`, Python `relations=`, Rust `WriteOptions::predict`,
+`plain`, `scale`). Per column the caller may state: `AURA_REL_TIME` (it is the time column), `AURA_REL_SCALE`
+(a float column's decimal scale), `AURA_REL_PLAIN` (store it as it is: raw float bits, dictionary text, `RAW`,
+no context) or `AURA_REL_PREDICT` (a predictor of 5.1 other than `LADDER` and `STATE`, with its reference
+columns by name). A stated predictor is taken as given: the planner only chooses its form (`FLOAT_EXPR`'s
+expression, `FOLLOW`'s form) and its context, the column is stored after its references, and the planner's
+own reordering of columns (5.4) is skipped. References in a circle, a predictor that the column's type or its
+references' kinds cannot carry (3.4), and a second predictor for a column fail at open or at the first batch
+with `AURA_ERR_PLAN` naming the relation. Precedence: a saved plan, then stated relations, then discovery; with
+a saved plan the relations are not used.
+
+**No discovery** (`AURA_W_NO_DISCOVER`, Python `discover=False`, CLI `--no-discover`). Columns without a
+stated relation are stored plain, in the caller's order; the time column is still chosen (1.3). Discovery is
+on by default: the default of the core and of every binding is the one definition `AURA_W_DEFAULT_FLAGS` in
+`csrc/aura.h` (a binding passes a flag only when its caller chose), and `AURA_W_DISCOVER` (`discover=True`,
+`--discover`) asks for discovery whatever the default is.
+
+**What discovery found** (`aura_writer_suggest`, Python `aura.suggest`, CLI `aura suggest`): the plan text,
+then `#` comment lines, one per column that reads another column or has a context: the bytes per row the
+relation saves on the planner's sample against the column coded from its own history (the planner's pricing,
+5.4), and the instructions per row the predictor's form and the context add to a read (the planner's decode-work
+table, 5.4). For a book it also lists the roles (7.9), each with who decided it (`found` by the writer,
+`stated` by the caller). The whole text is a valid plan text.
 
 ---
 
@@ -1445,7 +1615,7 @@ listed in the header after the column descriptors (3.2):
 
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | `uv` length `1 ..= 63`, then the bytes | unique among all columns |
+| `name` | `uv` length `1 ..= 63`, then the bytes | unique among all columns; no zero byte |
 | `position` | `uv` | its place in the caller's table (3.4 rule 18) |
 | type | | the logical type, its parameters and `hold`, as in 3.3 (no text form) |
 | `role` | `u8` | `1` side, `8` level value; with bit `0x40` when found (3.3) |
@@ -1549,8 +1719,12 @@ stay reserved: the writer refuses them.
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 9. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 8
-are not readable by this implementation and must be written again from their source (re-encoded). Version 9
+The version byte is 10. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 9
+are not readable by this implementation and must be written again from their source (re-encoded). Version 10
+puts the 512-byte notes area after the prefix (3.1.1) and the plan text before the header (3.1.2), so the header
+starts later and `header_len` and `header_crc32` cover the plan text and the header; the header gains the
+`profile` byte (3.2) and the column description of a `FLOAT_EXPR` or `FOLLOW` column its `pred_param` byte (3.3).
+Blocks, dictionaries, the block directory and the trailer are those of version 9. Version 9
 moves order books into the core (7.9): every column description ends with its `role` (3.3, with the found bit
 `0x40` for a role the writer found), the header lists the derived columns of a book and its `book_flags` after the
 columns (3.2), and the `aura:book` JSON of the Python binding is gone. Version 8
@@ -1572,10 +1746,12 @@ reference reader checks all of them.
 
 Container:
 
-- file length at least 48; magic `"AURA"`; version 9 (`AURA_ERR_VERSION`); no prefix flag beyond the two of
+- magic `"AURA"`; version 10 (`AURA_ERR_VERSION`); file length at least 560; no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
-  `16 + header_len + 32 <= file_len`;
-- trailer magic `"AIX1"`, reserved word 0, `16 + header_len <= dict_offset <= index_offset <= file_len - 32`;
+  `528 + header_len + 32 <= file_len`;
+- trailer magic `"AIX1"`, reserved word 0, `528 + header_len <= dict_offset <= index_offset <= file_len - 32`;
+- the plan text's length inside `header_len`; `profile <= 2`; a `pred_param` in its range (3.3);
+- never the notes area (3.1.1): no content of it is a reason to refuse the file;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
 - header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4 (the logical types, the roles and
   the derived columns of 7.9 included);
@@ -1586,7 +1762,7 @@ Container:
   `parent_rows == 0` (these are the blocks the reference writer can produce: it closes a block before a
   message that would take it over the level budget, and refuses a message with more than 2^26 levels);
   no overflow of the running row totals,
-  `offset >= 16 + header_len`, `offset + byte_len <= dict_offset`; the directory consumed exactly.
+  `offset >= 528 + header_len`, `offset + byte_len <= dict_offset`; the directory consumed exactly.
 
 Block (when decoded):
 

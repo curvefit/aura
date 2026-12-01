@@ -235,6 +235,10 @@ struct AuraWriter {
     int            no_fsync;   /* AURA_W_NO_FSYNC */
     AuraDerived   *derived;    /* schema.num_derived columns a book rebuilds (docs/SPEC.md 7.9), set by the book input */
     int            batch_ends_block; /* the book input's batch ends where a block ends (block_extent of all its rows) */
+    char          *description; /* the notes area's description line (aura_writer_open), or NULL */
+    PlanGain      *gain;       /* per stored column, what the planner priced (aura_writer_suggest); NULL: not planned */
+    uint8_t       *stated;     /* per stored column: 1 = its predictor is a stated relation (the planner chooses its form
+                                  and context); NULL: none */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -279,61 +283,80 @@ static void bw_logical(BufW *hw, const AuraColumn *sl) {
     }
 }
 
+/* The header fields after the plan text (docs/SPEC.md 3.2, 3.3): block rows, groups, the time column, the book
+   type, the profile, the metadata, the column descriptions and a book's derived columns. A saved plan is the same
+   bytes without metadata (plan.c). br_header (container.c) reads them. */
+static void bw_header(BufW *hw, const AuraSchema *s, const AuraDerived *derived, const MetaKV *meta, uint32_t nmeta) {
+    bw_uv(hw, s->block_target ? s->block_target : AURA_DEFAULT_BLOCK);
+    bw_u8(hw, s->num_groups);
+    for (int g = 0; g < s->num_groups; g++) {
+        bw_str(hw, s->group_names[g]);
+        bw_u8(hw, (uint8_t)s->group_dirs[g]);
+    }
+    bw_u16le(hw, s->ts_column < 0 ? (uint16_t)AURA_NO_COLUMN : (uint16_t)s->ts_column);
+    bw_u8(hw, s->key_mode);
+    bw_u8(hw, s->profile);
+    bw_uv(hw, nmeta);
+    for (uint32_t m = 0; m < nmeta; m++) {
+        bw_str(hw, meta[m].key);
+        bw_uv(hw, meta[m].len);
+        bw_bytes(hw, meta[m].val, meta[m].len);
+    }
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        bw_str(hw, sl->name);
+        bw_logical(hw, sl);
+        bw_u8(hw, sl->phys_kind);
+        bw_u8(hw, sl->axis);
+        bw_u8(hw, sl->scale);
+        bw_u8(hw, sl->column_flags);
+        bw_u8(hw, sl->pred_op);
+        /* the form the writer planned for a predictor with forms: every block states its own (4.3), a reader of the
+           blocks does not use this one; a saved plan does */
+        if (sl->pred_op == AURA_OP_FLOAT_EXPR || sl->pred_op == AURA_OP_FOLLOW) bw_u8(hw, sl->pred_param);
+        bw_u16le(hw, sl->ref_a);
+        bw_u16le(hw, sl->ref_b);
+        bw_u8(hw, sl->ctx_mode);
+        bw_u16le(hw, sl->ctx_column);
+        bw_u16le(hw, sl->cond_column);
+        bw_u8(hw, sl->role);
+    }
+    /* the derived columns of a book (7.9) */
+    bw_uv(hw, s->num_derived);
+    for (uint32_t k = 0; k < s->num_derived; k++) {
+        const AuraDerived *e = &derived[k];
+        bw_str(hw, e->name);
+        bw_uv(hw, e->position);
+        bw_logical_type(hw, &e->logical);
+        bw_u8(hw, e->role);
+        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
+            for (int v = 0; v < 2; v++) { bw_uv(hw, e->value_len[v]); bw_bytes(hw, e->value[v], e->value_len[v]); }
+        } else {
+            bw_u16le(hw, e->column);
+            bw_u8(hw, e->group);
+            bw_uv(hw, e->level);
+            bw_u8(hw, e->missing);
+        }
+    }
+    if (s->num_derived) bw_u8(hw, s->book_flags); /* what the caller stated there is none of */
+}
+
 static int writer_write_header(AuraWriter *w) {
     int rc = validate_schema(&w->schema);
     if (rc == AURA_OK) rc = validate_derived(&w->schema, w->derived, w->schema.num_derived);
     if (rc != AURA_OK) return rc;
 
-    BufW hw = {0};
-    bw_uv(&hw, w->schema.block_target ? w->schema.block_target : AURA_DEFAULT_BLOCK);
-    bw_u8(&hw, w->schema.num_groups);
-    for (int g = 0; g < w->schema.num_groups; g++) {
-        bw_str(&hw, w->schema.group_names[g]);
-        bw_u8(&hw, (uint8_t)w->schema.group_dirs[g]);
-    }
-    bw_u16le(&hw, w->schema.ts_column < 0 ? (uint16_t)AURA_NO_COLUMN : (uint16_t)w->schema.ts_column);
-    bw_u8(&hw, w->schema.key_mode);
-    bw_uv(&hw, w->nmeta);
-    for (uint32_t m = 0; m < w->nmeta; m++) {
-        bw_str(&hw, w->meta[m].key);
-        bw_uv(&hw, w->meta[m].len);
-        bw_bytes(&hw, w->meta[m].val, w->meta[m].len);
-    }
-    for (uint32_t i = 0; i < w->schema.num_columns; i++) {
-        const AuraColumn *sl = &w->schema.columns[i];
-        bw_str(&hw, sl->name);
-        bw_logical(&hw, sl);
-        bw_u8(&hw, sl->phys_kind);
-        bw_u8(&hw, sl->axis);
-        bw_u8(&hw, sl->scale);
-        bw_u8(&hw, sl->column_flags);
-        bw_u8(&hw, sl->pred_op);
-        bw_u16le(&hw, sl->ref_a);
-        bw_u16le(&hw, sl->ref_b);
-        bw_u8(&hw, sl->ctx_mode);
-        bw_u16le(&hw, sl->ctx_column);
-        bw_u16le(&hw, sl->cond_column);
-        bw_u8(&hw, sl->role);
-    }
-    /* the derived columns of a book (7.9) */
-    bw_uv(&hw, w->schema.num_derived);
-    for (uint32_t k = 0; k < w->schema.num_derived; k++) {
-        const AuraDerived *e = &w->derived[k];
-        bw_str(&hw, e->name);
-        bw_uv(&hw, e->position);
-        bw_logical_type(&hw, &e->logical);
-        bw_u8(&hw, e->role);
-        if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
-            for (int v = 0; v < 2; v++) { bw_uv(&hw, e->value_len[v]); bw_bytes(&hw, e->value[v], e->value_len[v]); }
-        } else {
-            bw_u16le(&hw, e->column);
-            bw_u8(&hw, e->group);
-            bw_uv(&hw, e->level);
-            bw_u8(&hw, e->missing);
-        }
-    }
-    if (w->schema.num_derived) bw_u8(&hw, w->schema.book_flags); /* what the caller stated there is none of */
+    /* the plan text for people (5.5), then the header the reader runs. The small profile stores no text: it is
+       what `aura plan export` prints from the column descriptions either way */
+    BufW hw = {0}, pt = {0};
+    if (w->schema.profile != AURA_PROFILE_SMALL) plan_text_write(&w->schema, w->derived, &pt);
+    if (pt.err) { free(pt.data); return pt.err; }
+    bw_uv(&hw, (uint64_t)pt.len);
+    bw_bytes(&hw, pt.data, pt.len);
+    free(pt.data);
+    bw_header(&hw, &w->schema, w->derived, w->meta, w->nmeta);
     if (hw.err) { free(hw.data); return hw.err; }
+    if (hw.len > (int64_t)UINT32_MAX) { free(hw.data); return AURA_ERR_OVERFLOW; }
 
     uint8_t prefix[16];
     memcpy(prefix, "AURA", 4);
@@ -349,7 +372,11 @@ static int writer_write_header(AuraWriter *w) {
     prefix[12] = (uint8_t)hcrc; prefix[13] = (uint8_t)(hcrc >> 8);
     prefix[14] = (uint8_t)(hcrc >> 16); prefix[15] = (uint8_t)(hcrc >> 24);
 
+    /* the notes area is written at finish, when the rows and the time range are known: spaces until then */
+    uint8_t blank[AURA_NOTES_BYTES];
+    memset(blank, ' ', sizeof blank);
     rc = writer_emit_bytes(w, prefix, 16);
+    if (rc == AURA_OK) rc = writer_emit_bytes(w, blank, sizeof blank);
     if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
     free(hw.data);
     if (rc == AURA_OK) w->header_written = 1;
@@ -838,9 +865,12 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 uint32_t *perm = own_order ? (uint32_t *)malloc(sizeof(uint32_t) * w->schema.num_columns) : NULL;
                 if (own_order && !perm) return AURA_ERR_NOMEM;
                 int reordered = 0;
+                free(w->gain);
+                w->gain = (PlanGain *)malloc(sizeof(PlanGain) * w->schema.num_columns);
+                if (!w->gain) { free(perm); return AURA_ERR_NOMEM; }
                 /* not final: rows follow these, the table's size is not known and the plan gets the full sample */
-                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered,
-                                        final ? 0 : INT64_MAX);
+                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered, w->gain,
+                                        w->stated, final ? 0 : INT64_MAX);
                 if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
                 free(perm);
                 if (rc != AURA_OK) return rc;
@@ -1195,6 +1225,17 @@ int aura_writer_finish(AuraWriter *w) {
 
     rc = writer_emit_bytes(w, trailer, AURA_TRAILER_LEN);
     if (rc != AURA_OK) return rc;
+    {   /* the notes area (3.1.1), now that the rows and the time range are known */
+        uint8_t notes[AURA_NOTES_BYTES];
+        notes_build(notes, &w->schema, w->blocks, w->nblocks, w->tot_parent, w->tot_child, w->description);
+        if (w->fp) {
+            if (fseeko(w->fp, AURA_NOTES_OFFSET, SEEK_SET) != 0 || fwrite(notes, 1, sizeof notes, w->fp) != sizeof notes ||
+                fseeko(w->fp, 0, SEEK_END) != 0)
+                return (w->failed = terr(AURA_ERR_IO, "cannot write '%s': %s", w->target, strerror(errno)));
+        } else {
+            memcpy(w->mem_out.data + AURA_NOTES_OFFSET, notes, sizeof notes);
+        }
+    }
     if (w->fp && (rc = writer_land_file(w)) != AURA_OK) return (w->failed = rc);
     w->finished = 1;
     return AURA_OK;
@@ -1226,6 +1267,9 @@ void aura_writer_close(AuraWriter *w) {
     for (int k = 0; k < WRITE_WAVE_MAX; k++) free(w->wave_bufs[k].data);
     free(w->blocks);
     free(w->derived);
+    free(w->description);
+    free(w->gain);
+    free(w->stated);
     wbook_free(&w->book);
     for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) wdict_free(&w->dicts[i]);

@@ -164,7 +164,8 @@ fn cli_head_formats_logical_types_and_uint64() {
 fn a_logical_type_that_does_not_fit_the_column_is_refused() {
     let good = typed_file();
     // the type byte follows the name and the one-byte position of the first stored column (f32_bits)
-    let at = good.windows(8).position(|w| w == b"f32_bits").unwrap() + 8 + 1;
+    // (the last place the name stands: the plan text before the header spells it too)
+    let at = good.windows(8).rposition(|w| w == b"f32_bits").unwrap() + 8 + 1;
     assert_eq!(good[at], ffi::AURA_T_FLOAT32);
     for bad_type in [ffi::AURA_T_FLOAT64, ffi::AURA_T_STRING, 24, 0xFF] {
         let mut b = good.clone();
@@ -172,7 +173,7 @@ fn a_logical_type_that_does_not_fit_the_column_is_refused() {
         let hlen = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
         let c = unsafe {
             ffi::aura_crc32(
-                b[16..].as_ptr(),
+                b[16 + 512..].as_ptr(), // the plan text and the header, after the notes area
                 hlen as i64,
                 ffi::aura_crc32(b.as_ptr(), 12, 0),
             )

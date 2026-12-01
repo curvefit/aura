@@ -86,18 +86,24 @@ def test_bit_flips_never_crash_and_are_detected() -> None:
     want = aura.read(raw, as_arrow=True)
     r = np.random.default_rng(1)
     detected = 0
-    positions = list(range(0, min(400, len(raw)))) + r.integers(0, len(raw), 1200).tolist() \
+    positions = list(range(0, min(1000, len(raw)))) + r.integers(0, len(raw), 1200).tolist() \
         + list(range(len(raw) - 64, len(raw)))
+    notes = 0
     for pos in positions:
         bad = bytearray(raw)
         bad[pos] ^= 1 << int(r.integers(0, 8))
+        in_notes = 16 <= pos < 528  # the notes area: for people, under its own checksum, never a reason to refuse
+        notes += in_notes
         try:
             got = aura.read(bytes(bad), as_arrow=True)
         except aura.AuraError:
+            assert not in_notes, f"byte {pos}: a damaged notes area stopped the read"
             detected += 1
             continue
         assert got.equals(want), f"byte {pos}: silent corruption"
-    assert detected > len(positions) * 0.9
+        if in_notes:
+            assert aura.info(bytes(bad))["notes_ok"] is False
+    assert detected > (len(positions) - notes) * 0.9 and notes >= 512
 
 
 def test_garbage_after_valid_prefix_never_crashes() -> None:
@@ -338,7 +344,7 @@ def test_open_checks_regular_file_and_truncation(tmp_path: Path) -> None:
 
     # a zero-length file, one shorter than prefix + trailer, and cuts everywhere: each fails, never crashes
     n = len(raw)
-    cuts = sorted({0, 1, 3, 4, 15, 16, 47, 48, *(n * k // 64 for k in range(64)), n - 1, n - 8, n - 32, n - 33})
+    cuts = sorted({0, 1, 3, 4, 15, 16, 47, 48, 527, 528, 559, 560, *(n * k // 64 for k in range(64)), n - 1, n - 8, n - 32, n - 33})
     for cut in cuts:
         t = tmp_path / f"cut{cut}.aura"
         t.write_bytes(raw[:cut])

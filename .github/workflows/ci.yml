@@ -52,6 +52,7 @@ jobs:
       # Run from outside the checkout so the installed package (with its compiled core) is what gets tested
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
+          cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
           cd "$RUNNER_TEMP" && AURA_EXPECT_ISA=avx2 python -m pytest -q tests
 
   lint:
@@ -190,4 +191,5 @@ jobs:
       # Run from outside the checkout so the installed package (with its compiled core) is what gets tested
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
+          cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
           cd "$RUNNER_TEMP" && python -m pytest -q tests

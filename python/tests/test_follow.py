@@ -16,7 +16,7 @@ import capi
 from capi import enc_uv, schema, write, zz
 
 FOLLOW, RAW, STEP = 16, 0, 1
-PRODUCT_SHA = "e84249c5f832294cb4943cb181aa21120093c3f3ca11d9a155be0a311afddec9"  # notional_bars(5000), format 9
+PRODUCT_SHA = "001d29886e10307940dbd9c73cfb52ccc20e3a1af30f9997ed4d0dffb4138e66"  # notional_bars(5000), format 10
 CORRUPT = -4
 L_CONST = 1
 
@@ -103,7 +103,8 @@ def test_rename_and_shuffle_gives_the_same_file():
         s = pa.table({new[names[i]]: t.column(i) for i in order})
         b = aura.write_bytes(s, ts=new["ts"])
         names_bytes = sum(len(n) for n in names) - sum(len(new[n]) for n in names)
-        assert len(a) - len(b) == names_bytes
+        # (without the plan text after the notes area, which spells every name again where a column refers to it)
+        assert (len(a) - len(aura.plan(a))) - (len(b) - len(aura.plan(b))) == names_bytes
         pa_ = {c["name"]: c for c in aura.info(a)["columns"]}
         pb = {c["name"]: c for c in aura.info(b)["columns"]}
         for n in names:

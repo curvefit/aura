@@ -652,6 +652,79 @@ pub struct WriteOptions {
     profile: Option<Profile>,
     book: Option<Book>,
     fold_snapshots: bool,
+    description: Option<String>,
+    plan: Option<String>,
+    relations: Vec<Stated>,
+    discover: Option<bool>,
+}
+
+/// What a caller stated about one column ([`WriteOptions::plain`], [`WriteOptions::scale`],
+/// [`WriteOptions::predict`]).
+#[derive(Debug, Clone)]
+enum Stated {
+    Plain(String),
+    Scale(String, u8),
+    Predict(String, String, Vec<String>),
+}
+
+/// The core's code of a predictor name (`aura_code_name`: "diff", "follow", "float_expr", ...).
+fn predictor_code(name: &str) -> Result<u8> {
+    let mut known = Vec::new();
+    for code in 0..64 {
+        let p = unsafe { ffi::aura_code_name(2, code) };
+        let n = unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy();
+        if n == "?" {
+            continue;
+        }
+        if n == name {
+            return Ok(code as u8);
+        }
+        known.push(n.into_owned());
+    }
+    Err(Error::new(
+        ErrorKind::Plan,
+        format!(
+            "unknown predictor {name:?}; the predictors are {}",
+            known.join(", ")
+        ),
+    ))
+}
+
+/// A text the core allocated: copy it and give the memory back.
+pub(crate) fn take_text(p: *mut c_char) -> String {
+    let s = unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { ffi::aura_free(p as *mut std::ffi::c_void) };
+    s
+}
+
+/// A plan text as the bytes the core's writer takes (the core parses it).
+fn plan_bytes(text: &str) -> Result<Vec<u8>> {
+    let c = CString::new(text)
+        .map_err(|_| Error::new(ErrorKind::Plan, "the plan text contains a NUL byte"))?;
+    let (mut p, mut n) = (ptr::null_mut(), 0i64);
+    let rc = unsafe { ffi::aura_plan_parse(c.as_ptr(), &mut p, &mut n) };
+    if rc != ffi::AURA_OK {
+        return Err(Error::new(ErrorKind::from_code(rc), last_error()));
+    }
+    let v = unsafe { std::slice::from_raw_parts(p, n as usize) }.to_vec();
+    unsafe { ffi::aura_free(p as *mut std::ffi::c_void) };
+    Ok(v)
+}
+
+/// What a writer chose ([`write_report`], [`suggest`]).
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// The plan text: pass it to [`WriteOptions::plan`] to write other tables with these columns the same
+    /// way, without discovery.
+    pub plan: String,
+    /// The plan text followed by one `#` line per relation between columns: the bytes per row it saves (the
+    /// planner's own pricing of its sample) and the instructions per row it adds to a read.
+    pub text: String,
+    /// The planner's work for this file, counted by the core: candidates screened, candidates estimated,
+    /// lanes priced.
+    pub work: [u64; 3],
 }
 
 impl WriteOptions {
@@ -701,6 +774,63 @@ impl WriteOptions {
         self
     }
 
+    /// One line of text (at most 160 bytes of UTF-8) for the notes area at the start of the file, which a
+    /// hex dump shows ([`File::description`](crate::File::description), [`edit_notes`](crate::edit_notes)).
+    pub fn description(mut self, text: &str) -> Self {
+        self.description = Some(text.to_string());
+        self
+    }
+
+    /// Write with a saved plan (the text of [`File::plan`](crate::File::plan) or [`suggest`]): the table is
+    /// stored exactly the way the plan says and nothing is discovered. The plan must name the table's columns
+    /// with their types. A plan made for other data stores every value exactly; it only costs size. The block
+    /// size and the profile come from the plan, and stated relations are not used. The plan of an order book
+    /// carries its roles (time, side and its two values, price, quantity, snapshot flag, a folded wide table):
+    /// the file is that book again, with the coding of its columns planned from the rows.
+    pub fn plan(mut self, text: &str) -> Self {
+        self.plan = Some(text.to_string());
+        self
+    }
+
+    /// State that column `name` is stored as it is: no decimal scale, no text form, no predictor.
+    pub fn plain(mut self, name: &str) -> Self {
+        self.relations.push(Stated::Plain(name.to_string()));
+        self
+    }
+
+    /// State the decimal scale of float column `name` (values off it are kept exactly).
+    pub fn scale(mut self, name: &str, decimals: u8) -> Self {
+        self.relations
+            .push(Stated::Scale(name.to_string(), decimals));
+        self
+    }
+
+    /// State the predictor of column `name` and the columns it reads, by the names `aura info` prints:
+    /// `predict("ask", "diff", &["bid"])`, `predict("mid", "float_expr", &["bid", "ask"])`. Used instead of
+    /// discovery for that column; a relation the data does not follow costs size, never data.
+    pub fn predict(mut self, name: &str, predictor: &str, refs: &[&str]) -> Self {
+        self.relations.push(Stated::Predict(
+            name.to_string(),
+            predictor.to_string(),
+            refs.iter().map(|r| r.to_string()).collect(),
+        ));
+        self
+    }
+
+    /// Skip discovery: only stated relations are used and every other column is stored plain (the time
+    /// column is still found). Fast writes, larger files.
+    pub fn no_discover(mut self) -> Self {
+        self.discover = Some(false);
+        self
+    }
+
+    /// Ask for discovery, whatever the core's default is (today the default is discovery:
+    /// `AURA_W_DEFAULT_FLAGS` in `csrc/aura.h`).
+    pub fn discover(mut self) -> Self {
+        self.discover = Some(true);
+        self
+    }
+
     fn schema_for(&self, batch: &Batch) -> Result<Schema> {
         let mut s = batch.infer_schema()?;
         s = match &self.time_column {
@@ -738,6 +868,47 @@ pub fn write_with(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) ->
     };
     w.write_batch(batch)?;
     w.finish()
+}
+
+/// [`write_with`] for a flat batch, returning what the writer chose.
+pub fn write_report(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) -> Result<Report> {
+    let mut work0 = [0u64; 4];
+    unsafe { ffi::aura_plan_work(work0.as_mut_ptr()) };
+    let mut w = Writer::open(path, opts)?;
+    w.write_batch(batch)?;
+    w.typed_ready()?;
+    let rc = unsafe { ffi::aura_writer_finish(w.ptr) };
+    w.check_core(rc, "cannot write")?;
+    report_of(&w, work0)
+}
+
+/// What the writer would choose for `batch`, without writing a file: [`Report::text`].
+pub fn suggest(batch: &Batch, opts: &WriteOptions) -> Result<Report> {
+    let mut work0 = [0u64; 4];
+    unsafe { ffi::aura_plan_work(work0.as_mut_ptr()) };
+    let mut w = Writer::open_memory(opts)?;
+    w.write_batch(batch)?;
+    w.typed_ready()?;
+    let rc = unsafe { ffi::aura_writer_finish(w.ptr) };
+    w.check_core(rc, "cannot write")?;
+    report_of(&w, work0)
+}
+
+/// The report of a finished writer (its Drop closes it).
+fn report_of(w: &Writer, work0: [u64; 4]) -> Result<Report> {
+    let mut p = ptr::null_mut();
+    let rc = unsafe { ffi::aura_writer_suggest(w.ptr, &mut p) };
+    w.check_core(rc, "cannot describe")?;
+    let text = take_text(p);
+    let mut now = [0u64; 4]; // aura_plan_work fills four counters; the report keeps the first three
+    unsafe { ffi::aura_plan_work(now.as_mut_ptr()) };
+    let work = [now[0] - work0[0], now[1] - work0[1], now[2] - work0[2]];
+    let plan = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    Ok(Report { plan, text, work })
 }
 
 /// [`write_to_vec`] with options.
@@ -928,6 +1099,8 @@ impl Writer {
                     column: ts_name.as_ptr(),
                     values: ptr::null(),
                     nvalues: 0,
+                    ref_a: ptr::null(),
+                    ref_b: ptr::null(),
                 });
             }
         }
@@ -940,6 +1113,8 @@ impl Writer {
                         column: cnames[i].as_ptr(),
                         values: ptr::null(),
                         nvalues: 0,
+                        ref_a: ptr::null(),
+                        ref_b: ptr::null(),
                     });
                 }
             }
@@ -1045,8 +1220,56 @@ impl Writer {
                     ptr::null()
                 },
                 nvalues: if with_values { 2 } else { 0 },
+                ref_a: ptr::null(),
+                ref_b: ptr::null(),
             });
         }
+        // what the caller stated about columns, a description, a saved plan
+        let cstr = |n: &str| {
+            CString::new(n).map_err(|_| Error::custom(format!("{n:?} contains a NUL byte")))
+        };
+        // kind, code, the column, the columns its predictor reads
+        type StatedC = (u8, u8, CString, Option<CString>, Option<CString>);
+        let mut stated: Vec<StatedC> = Vec::new();
+        for r in &t.opts.relations {
+            stated.push(match r {
+                Stated::Plain(c) => (ffi::AURA_REL_PLAIN, 0, cstr(c)?, None, None),
+                Stated::Scale(c, d) => (ffi::AURA_REL_SCALE, *d, cstr(c)?, None, None),
+                Stated::Predict(c, pred, refs) => {
+                    if refs.len() > 2 {
+                        return Err(Error::new(
+                            ErrorKind::Plan,
+                            format!("column {c:?}: a predictor reads at most two columns"),
+                        ));
+                    }
+                    (
+                        ffi::AURA_REL_PREDICT,
+                        predictor_code(pred)?,
+                        cstr(c)?,
+                        refs.first().map(|x| cstr(x)).transpose()?,
+                        refs.get(1).map(|x| cstr(x)).transpose()?,
+                    )
+                }
+            });
+        }
+        for (kind, code, col, a, b) in &stated {
+            rels.push(ffi::AuraRelation {
+                kind: *kind,
+                code: *code,
+                column: col.as_ptr(),
+                values: ptr::null(),
+                nvalues: 0,
+                ref_a: a.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
+                ref_b: b.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
+            });
+        }
+        match t.opts.discover {
+            Some(true) => flags |= ffi::AURA_W_DISCOVER,
+            Some(false) => flags |= ffi::AURA_W_NO_DISCOVER,
+            None => {} // the core's default
+        }
+        let description = t.opts.description.as_deref().map(cstr).transpose()?;
+        let plan = t.opts.plan.as_deref().map(plan_bytes).transpose()?;
         let meta: Vec<ffi::AuraMeta> = t
             .meta
             .iter()
@@ -1067,6 +1290,9 @@ impl Writer {
             nmeta: meta.len() as u32,
             relations: rels.as_ptr(),
             nrelations: rels.len() as u32,
+            description: description.as_ref().map_or(ptr::null(), |d| d.as_ptr()),
+            plan: plan.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+            plan_len: plan.as_ref().map_or(0, |p| p.len() as i64),
         };
         let cpath = match &self.target {
             Some(tg) => Some(path_cstring(&tg.dest)?),

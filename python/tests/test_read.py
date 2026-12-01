@@ -412,7 +412,8 @@ def test_time_bounds_round_toward_the_range_and_days_cover_the_day() -> None:
 
 def test_unreadable_files_say_why(tmp_path: Path) -> None:
     good = aura.write_bytes({"v": np.arange(1000)})
-    cases = {"truncated": good[: len(good) // 2], "damaged": good[:20] + b"\xff" * 8 + good[28:]}
+    header = 529 + good[528]  # behind the notes area and the plan text (a length byte and the text)
+    cases = {"truncated": good[: len(good) // 2], "damaged": good[:header] + b"\xff" * 8 + good[header + 8 :]}
     for name, data in cases.items():
         p = tmp_path / f"{name}.aura"
         p.write_bytes(data)
@@ -421,12 +422,14 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
         with pytest.raises(aura.AuraError, match=name):
             aura.read(data, verify_crc=False)
     old = bytearray(good)
-    for v in (1, 2, 3, 4, 5, 6, 7, 8):
+    for v in (1, 2, 3, 4, 5, 6, 7, 8, 9):
         old[4] = v
-        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 9.*re-encode"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 10.*re-encode"):
             aura.read(bytes(old))
-    old[4] = 10
-    with pytest.raises(aura.AuraError, match="version 10.*reads version 9.*newer release"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 10.*re-encode"):
+            aura.read(bytes(old[:91]))  # a small file of an older version is shorter than the notes area
+    old[4] = 11
+    with pytest.raises(aura.AuraError, match="version 11.*reads version 10.*newer release"):
         aura.read(bytes(old))
 
 

@@ -620,7 +620,7 @@ def test_raw64_lane_roundtrips_and_caps_incompressible_expansion():
     rc2, res = f.read({0: (np.int64, 4096, False)})
     f.close()
     assert rc2 == 0 and np.array_equal(res[0][0][:4096], rnd)
-    assert len(data) < 4096 * 8 + 256
+    assert len(data) < 4096 * 8 + 256 + 512  # the values, the container, the notes area
 
 
 @pytest.mark.parametrize("lane", [

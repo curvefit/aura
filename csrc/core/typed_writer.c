@@ -250,6 +250,19 @@ struct TypedIn {
     uint8_t       *bmemo;         /* book_input.c: per caller column, what st_book_number found (1 number, 2 not;
                                      4 quantity, 8 not) and the exact decimal scale of a float column */
     uint8_t       *bscale;
+    /* a saved plan (AuraWriteOptions.plan): the file is written with its column descriptions, nothing is discovered */
+    AuraSchema    *saved;
+    AuraDerived   *saved_derived;
+    /* a saved plan of an order book (saved_fit_book): its roles are taken as stated and the coding is planned again;
+       the plan is kept for the marks of who decided each role (book_plan_marks) */
+    AuraSchema    *book_plan;
+    AuraDerived   *book_plan_derived;
+    uint32_t      *saved_at;      /* per caller column: its stored column in the plan */
+    /* stated relations (AURA_REL_PREDICT, AURA_REL_PLAIN), per caller column */
+    int16_t       *rel_op;        /* the stated predictor, or -1 */
+    int32_t       *rel_a, *rel_b; /* its references as caller columns, -1 none */
+    uint8_t       *rel_plain;
+    int            no_discover;   /* AURA_W_NO_DISCOVER: only what is stated */
 };
 
 static void tstage_free(TStage *s) {
@@ -346,6 +359,8 @@ static void typed_free(TypedIn *t) {
     for (uint32_t m = 0; m < t->nmeta; m++) { free((void *)t->meta[m].key); free((void *)t->meta[m].value); }
     for (uint32_t r = 0; r < t->nrel; r++) {
         free((void *)t->rel[r].column);
+        free((void *)t->rel[r].ref_a);
+        free((void *)t->rel[r].ref_b);
         if (t->rel[r].values) { for (int v = 0; v < 2; v++) free((void *)t->rel[r].values[v].text); free((void *)t->rel[r].values); }
     }
     free(t->rel);
@@ -354,6 +369,9 @@ static void typed_free(TypedIn *t) {
     free(t->tx_offs); free(t->tx_ids); free(t->tx_map); free(t->tx_bytes);
     free(t->tf_prev); free(t->tf_prev16);
     free(t->role);
+    free(t->saved); free(t->saved_derived); free(t->saved_at);
+    free(t->book_plan); free(t->book_plan_derived);
+    free(t->rel_op); free(t->rel_a); free(t->rel_b); free(t->rel_plain);
     free(t->bmemo);
     free(t->bscale);
     book_wide_free(t->wide);
@@ -368,6 +386,260 @@ static int grow(void **p, int64_t *cap, int64_t need, size_t esz) {
     if (!np) return AURA_ERR_NOMEM;
     *p = np;
     *cap = nc;
+    return AURA_OK;
+}
+
+/* ---- Stated relations and saved plans (docs/SPEC.md 5.5) --------------------------------------------------- */
+static int same_logical(const AuraLogical *a, const AuraLogical *b);
+static void type_text(const AuraLogical *t, char *buf, size_t cap);
+
+/* Relation r: a predictor for caller column c (AURA_REL_PREDICT), or "store it as it is" (AURA_REL_PLAIN) */
+static int stated_relation(TypedIn *t, uint32_t r, uint32_t c) {
+    const AuraRelation *rel = &t->rel[r];
+    const char *nm = t->names[c];
+    if (t->flags & (AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS))
+        return terr(AURA_ERR_PLAN, "relation %u: a predictor or a plain column cannot be stated for a book (its columns are "
+                    "coded against the book); state the book's roles", r);
+    if (t->rel_op[c] >= 0 || t->rel_plain[c])
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s' has two stated relations", r, nm);
+    if (rel->kind == AURA_REL_PLAIN) {
+        if (t->stated_scale[c] >= 0 && t->stated_scale[c] != 255)
+            return terr(AURA_ERR_PLAN, "relation %u: column '%s' is stated plain and with a decimal scale", r, nm);
+        t->rel_plain[c] = 1;
+        return AURA_OK;
+    }
+    const uint8_t op = rel->code;
+    if (op > AURA_OP_FOLLOW || op == AURA_OP_LADDER || op == AURA_OP_STATE)
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s': %u is not a predictor a table column can be stated with "
+                    "(AURA_OP_RAW .. AURA_OP_FOLLOW without LADDER and STATE, which are a book's)", r, nm, op);
+    const char *opn = aura_code_name(AURA_NAME_PRED, op);
+    int32_t ref[2] = {-1, -1};
+    const char *rn[2] = {rel->ref_a, rel->ref_b};
+    for (int k = 0; k < 2; k++) {
+        if (!rn[k]) continue;
+        for (uint32_t i = 0; i < t->n; i++) if (!strcmp(t->names[i], rn[k])) ref[k] = (int32_t)i;
+        if (ref[k] < 0)
+            return terr(AURA_ERR_PLAN, "relation %u: column '%s': its reference '%s' is not a column of the table", r, nm, rn[k]);
+        if (ref[k] == (int32_t)c)
+            return terr(AURA_ERR_PLAN, "relation %u: column '%s' cannot be predicted from itself", r, nm);
+    }
+    const int need_a = op == AURA_OP_SIGNED_STEP || op == AURA_OP_DIFF || op == AURA_OP_DIFF_PREV || op == AURA_OP_CLAMP_HI ||
+                       op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT || op == AURA_OP_KEY_STEP || op == AURA_OP_KEY_STATE ||
+                       op == AURA_OP_DELTA_DIFF || op == AURA_OP_FLOAT_EXPR;
+    const int need_b = op == AURA_OP_CLAMP_HI || op == AURA_OP_CLAMP_LO || op == AURA_OP_PRODUCT;
+    const int may_a = need_a || op == AURA_OP_FOLLOW, may_b = need_b || op == AURA_OP_FLOAT_EXPR;
+    if (need_a && ref[0] < 0)
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s': the predictor %s needs a reference column (ref_a)", r, nm, opn);
+    if (need_b && ref[1] < 0)
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s': the predictor %s needs two reference columns (ref_a, ref_b)", r, nm, opn);
+    if ((ref[0] >= 0 && !may_a) || (ref[1] >= 0 && !may_b))
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s': the predictor %s takes %s", r, nm, opn,
+                    may_a ? "one reference column" : "no reference column");
+    const uint8_t ty = t->types[c].type;
+    if (op == AURA_OP_FLOAT_EXPR) {
+        if (ty != AURA_T_FLOAT32 && ty != AURA_T_FLOAT64)
+            return terr(AURA_ERR_PLAN, "relation %u: column '%s': the predictor float_expr is for float columns, not %s", r, nm, LT_NAMES[ty]);
+        if (t->stated_scale[c] >= 0 && t->stated_scale[c] != 255)
+            return terr(AURA_ERR_PLAN, "relation %u: column '%s': float_expr codes raw floats; the column also has a stated "
+                        "decimal scale", r, nm);
+    }
+    if (op == AURA_OP_FLIP && ty != AURA_T_BOOL && ty != AURA_T_NULL)
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s': the predictor flip is for boolean columns, not %s", r, nm, LT_NAMES[ty]);
+    const int b16 = ty == AURA_T_UUID || (ty == AURA_T_FIXED_BINARY && t->types[c].fixed_width == 16);
+    if (b16 && op != AURA_OP_RAW)
+        return terr(AURA_ERR_PLAN, "relation %u: column '%s': a 16-byte column is stored raw; it takes no predictor", r, nm);
+    for (int k = 0; k < 2; k++) {
+        if (ref[k] < 0) continue;
+        const AuraLogical *rt = &t->types[ref[k]];
+        if (rt->type == AURA_T_UUID || (rt->type == AURA_T_FIXED_BINARY && rt->fixed_width == 16))
+            return terr(AURA_ERR_PLAN, "relation %u: column '%s': the 16-byte column '%s' cannot be a reference", r, nm, rn[k]);
+    }
+    t->rel_op[c] = op;
+    t->rel_a[c] = ref[0];
+    t->rel_b[c] = ref[1];
+    return AURA_OK;
+}
+
+/* The stated predictors together: a column's references are stored before it, so they must not form a circle */
+static int stated_check(TypedIn *t) {
+    for (uint32_t c = 0; c < t->n; c++) {
+        if (t->rel_op[c] == AURA_OP_FLOAT_EXPR && t->stated_scale[c] >= 0 && t->stated_scale[c] != 255)
+            return terr(AURA_ERR_PLAN, "column '%s': float_expr codes raw floats; the column also has a stated decimal scale", t->names[c]);
+        if (t->rel_plain[c] && t->stated_scale[c] >= 0 && t->stated_scale[c] != 255)
+            return terr(AURA_ERR_PLAN, "column '%s' is stated plain and with a decimal scale", t->names[c]);
+        if (t->rel_op[c] < 0) continue;
+        /* walk the references of references: more steps than columns is a circle */
+        uint32_t *stack = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(t->n + 1) * 2);
+        uint8_t *seen = (uint8_t *)calloc(t->n, 1);
+        if (!stack || !seen) { free(stack); free(seen); return terr(AURA_ERR_NOMEM, "out of memory"); }
+        uint32_t top = 0;
+        int loop = 0;
+        stack[top++] = c;
+        while (top && !loop) {
+            uint32_t x = stack[--top];
+            for (int k = 0; k < 2; k++) {
+                int32_t a = k ? t->rel_b[x] : t->rel_a[x];
+                if (a < 0 || t->rel_op[x] < 0) continue;
+                if ((uint32_t)a == c) { loop = 1; break; }
+                if (!seen[a]) { seen[a] = 1; stack[top++] = (uint32_t)a; }
+            }
+        }
+        free(stack);
+        free(seen);
+        if (loop)
+            return terr(AURA_ERR_PLAN, "the stated predictors refer to each other in a circle through column '%s': a column "
+                        "is predicted only from columns stored before it", t->names[c]);
+    }
+    return AURA_OK;
+}
+
+static int saved_fit_book(TypedIn *t);
+
+/* A saved plan against the table: exactly the table's columns with exactly their types, in any order; and only
+   what a table writer can store without losing a value whatever the data is. The first mismatch is the message. */
+static int saved_fit(TypedIn *t) {
+    const AuraSchema *sv = t->saved;
+    if (sv->key_mode != AURA_KEY_NONE || sv->num_groups || sv->num_derived)
+        return saved_fit_book(t);
+    /* a table's plan: the file is that table, whatever the call says about a book or a fold */
+    t->flags &= ~(uint32_t)(AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS);
+    uint8_t *used = (uint8_t *)calloc(sv->num_columns, 1);
+    if (!used) return terr(AURA_ERR_NOMEM, "out of memory");
+    int rc = AURA_OK;
+    for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) {
+        uint32_t j = 0;
+        while (j < sv->num_columns && strcmp(sv->columns[j].name, t->names[c])) j++;
+        if (j == sv->num_columns) {
+            rc = terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' of the table is not in the plan", t->names[c]);
+            break;
+        }
+        const AuraColumn *pc = &sv->columns[j];
+        if (!same_logical(&pc->logical, &t->types[c])) {
+            char got[96], want[96];
+            type_text(&t->types[c], got, sizeof got);
+            type_text(&pc->logical, want, sizeof want);
+            rc = terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' is %s in the table and %s in the plan",
+                      t->names[c], got, want);
+            break;
+        }
+        used[j] = 1;
+        t->saved_at[c] = j;
+        if (pc->axis || pc->role || (pc->column_flags & AURA_COL_SNAP_CLEAR) || pc->pred_op == AURA_OP_LADDER || pc->pred_op == AURA_OP_STATE)
+            rc = terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' is a book column in the plan", t->names[c]);
+        else if ((pc->column_flags & AURA_COL_OMIT_WHEN_ZERO) && (pc->phys_kind == AURA_KIND_STR || pc->text_form))
+            rc = terr(AURA_ERR_PLAN, "the saved plan cannot be used: column '%s' is text stored only where '%s' is not 0 "
+                      "(omit_when_zero), which would lose the text of the other rows; remove the flag", t->names[c],
+                      sv->columns[pc->cond_column].name);
+        else if (sv->ts_column == (int32_t)j && pc->phys_kind == AURA_KIND_FLOAT64 && pc->scale != 255)
+            rc = terr(AURA_ERR_PLAN, "the saved plan cannot be used: the time column '%s' is a float at %u decimals, and a "
+                      "time column cannot keep the values off that grid; store it raw (scale=raw)", t->names[c], pc->scale);
+    }
+    for (uint32_t j = 0; j < sv->num_columns && rc == AURA_OK; j++)
+        if (!used[j])
+            rc = terr(AURA_ERR_PLAN, "the saved plan does not fit the table: the plan's column '%s' is not in the table", sv->columns[j].name);
+    free(used);
+    return rc;
+}
+
+/* A saved plan of an order book (docs/SPEC.md 5.5) carries the book decision, not the coding. The roles its file was
+   written with, stated or found then, are taken as stated: the time column (or that there is none), the side with
+   the two values that mean bid and ask, the price, the quantity, the snapshot flag (or that there is none), the
+   message and level columns; a wide snapshot table is folded. How the book's columns are coded is planned again
+   from the rows: the same rows give the same choices, so the plan's own table gives the plan's file byte for byte.
+   The table must have the plan's columns (by name, with their types); what the caller's flags and relations say
+   about a book is not used. */
+static int saved_fit_book(TypedIn *t) {
+    const AuraSchema *sv = t->saved;
+    const AuraDerived *sd = t->saved_derived;
+    int wide = 0, flat = 0, has_snapshot = 0;
+    for (uint32_t k = 0; k < sv->num_derived; k++) {
+        const uint8_t r = sd[k].role & AURA_ROLE_MASK;
+        wide |= r == AURA_ROLE_LEVEL_VALUE;
+        flat += r == AURA_ROLE_SIDE;
+    }
+    if (sv->num_groups != 2 || (wide != 0) == (flat != 0) || flat > 1)
+        return terr(AURA_ERR_PLAN, "the saved plan cannot be used: it is not the plan of an order book this release "
+                    "writes (two groups, and a side column or the level columns of a wide snapshot table)");
+    t->flags &= ~(uint32_t)(AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS | AURA_W_NO_TIME);
+    t->flags |= wide ? AURA_W_FOLD_SNAPSHOTS : AURA_W_BOOK;
+    uint32_t want = sv->num_derived, got = 0;
+    for (uint32_t j = 0; j < sv->num_columns; j++) want += !(sv->columns[j].role & AURA_ROLE_HIDDEN);
+    for (uint32_t c = 0; c < t->n; c++) {
+        const AuraLogical *lg = NULL;
+        uint8_t role = 0;
+        const AuraDerived *side = NULL;
+        for (uint32_t j = 0; j < sv->num_columns && !lg; j++)
+            if (!(sv->columns[j].role & AURA_ROLE_HIDDEN) && !strcmp(sv->columns[j].name, t->names[c])) {
+                lg = &sv->columns[j].logical;
+                role = sv->columns[j].role & AURA_ROLE_MASK;
+                if (sv->ts_column == (int32_t)j) role = AURA_ROLE_TIME;
+            }
+        for (uint32_t k = 0; k < sv->num_derived && !lg; k++)
+            if (!strcmp(sd[k].name, t->names[c])) {
+                lg = &sd[k].logical;
+                if ((sd[k].role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) side = &sd[k];
+            }
+        if (!lg)
+            return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' of the table is not in the plan", t->names[c]);
+        if (!same_logical(lg, &t->types[c])) {
+            char have[96], plan[96];
+            type_text(&t->types[c], have, sizeof have);
+            type_text(lg, plan, sizeof plan);
+            return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: column '%s' is %s in the table and %s in the plan",
+                        t->names[c], have, plan);
+        }
+        got++;
+        if (role == AURA_ROLE_TIME) t->time_stated = (int32_t)c;
+        else if (!wide && role >= AURA_ROLE_PRICE && role <= AURA_ROLE_LEVEL) {
+            t->role[c] = role;
+            has_snapshot |= role == AURA_ROLE_SNAPSHOT;
+        }
+        if (side) {
+            /* the side and its two values, in the column's type (AuraDerived.value) */
+            const uint8_t ty = t->types[c].type;
+            t->role[c] = AURA_ROLE_SIDE;
+            for (int v = 0; v < 2; v++) {
+                AuraValue *x = &t->side_v[v];
+                memset(x, 0, sizeof *x);
+                const uint8_t len = side->value_len[v];
+                if (ty == AURA_T_BOOL) {
+                    x->kind = AURA_V_BOOL;
+                    x->i = len ? side->value[v][0] != 0 : 0;
+                } else if (lt_int(ty)) {
+                    uint64_t u = 0;
+                    for (int b = 0; b < 8 && b < len; b++) u |= (uint64_t)side->value[v][b] << (8 * b);
+                    x->kind = AURA_V_UINT;
+                    x->u = u;
+                } else {
+                    if (len >= AURA_MAX_NAME)
+                        return terr(AURA_ERR_PLAN, "the saved plan is damaged (a side value of %u bytes)", len);
+                    memcpy(t->side_text[v], side->value[v], len);
+                    x->kind = AURA_V_BYTES;
+                    x->text = (const char *)t->side_text[v];
+                    x->len = len;
+                }
+            }
+            t->side_values = 1;
+        }
+    }
+    if (got != want) {
+        /* the first column of the plan the table does not have */
+        for (uint32_t j = 0; j < sv->num_columns + sv->num_derived; j++) {
+            const char *nm = j < sv->num_columns ? sv->columns[j].name : sd[j - sv->num_columns].name;
+            uint32_t c = 0;
+            if (j < sv->num_columns && (sv->columns[j].role & AURA_ROLE_HIDDEN)) continue;
+            while (c < t->n && strcmp(t->names[c], nm)) c++;
+            if (c == t->n)
+                return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: the plan's column '%s' is not in the table", nm);
+        }
+        return terr(AURA_ERR_PLAN, "the saved plan does not fit the table: the plan names a column twice");
+    }
+    if (t->time_stated < 0) t->flags |= AURA_W_NO_TIME; /* the plan's book has no time column */
+    if (!wide && !has_snapshot) t->none_snapshot = 1;    /* nor a snapshot flag: none is looked for */
+    t->book_plan = t->saved;
+    t->book_plan_derived = t->saved_derived;
+    t->saved = NULL;
+    t->saved_derived = NULL;
     return AURA_OK;
 }
 
@@ -392,9 +664,16 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
     t->tf_prev = (int64_t *)calloc(n, sizeof(int64_t));
     t->tf_prev16 = calloc(n, 16);
     t->role = (uint8_t *)calloc(n, 1);
+    t->saved_at = (uint32_t *)calloc(n, sizeof(uint32_t));
+    t->rel_op = (int16_t *)malloc(sizeof(int16_t) * n);
+    t->rel_a = (int32_t *)malloc(sizeof(int32_t) * n);
+    t->rel_b = (int32_t *)malloc(sizeof(int32_t) * n);
+    t->rel_plain = (uint8_t *)calloc(n, 1);
     if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st || !t->cv_buf ||
-        !t->cv_null || !t->cv_hi || !t->tf_prev || !t->tf_prev16 || !t->role)
+        !t->cv_null || !t->cv_hi || !t->tf_prev || !t->tf_prev16 || !t->role || !t->saved_at || !t->rel_op ||
+        !t->rel_a || !t->rel_b || !t->rel_plain)
         return terr(AURA_ERR_NOMEM, "out of memory");
+    for (uint32_t i = 0; i < n; i++) { t->rel_op[i] = -1; t->rel_a[i] = t->rel_b[i] = -1; }
     int rc;
     rc = AURA_ERR_TYPE; /* a column the file cannot hold: its name or its type */
     for (uint32_t i = 0; i < n; i++) {
@@ -418,7 +697,10 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
         t->types[i] = columns[i].type;
         t->stated_scale[i] = -1;
     }
-    for (uint32_t r = 0; r < t->nrel; r++) {
+    /* a saved plan states everything: the relations are not used (precedence: plan > relation > discovery) */
+    const int planned = t->saved != NULL; /* a book's plan is not kept as t->saved (saved_fit_book) */
+    if (planned && (rc = saved_fit(t)) != AURA_OK) return rc;
+    for (uint32_t r = 0; !planned && r < t->nrel; r++) {
         const AuraRelation *rel = &t->rel[r];
         int32_t c = -1;
         for (uint32_t i = 0; rel->column && i < t->n; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
@@ -459,12 +741,17 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
             continue;
         }
         if (c < 0) {
-            rc = AURA_ERR_SCHEMA;
+            rc = rel->kind == AURA_REL_PREDICT || rel->kind == AURA_REL_PLAIN ? AURA_ERR_PLAN : AURA_ERR_SCHEMA;
             terr(rc, "no such column '%s' (stated as the %s column)", rel->column ? rel->column : "(null)",
-                 rel->kind == AURA_REL_TIME ? "time" : rel->kind == AURA_REL_SCALE ? "scaled" : "related");
+                 rel->kind == AURA_REL_TIME ? "time" : rel->kind == AURA_REL_SCALE ? "scaled" :
+                 rel->kind == AURA_REL_PREDICT ? "predicted" : rel->kind == AURA_REL_PLAIN ? "plain" : "related");
             return rc;
         }
         uint8_t ty = t->types[c].type;
+        if (rel->kind == AURA_REL_PREDICT || rel->kind == AURA_REL_PLAIN) {
+            if ((rc = stated_relation(t, r, (uint32_t)c)) != AURA_OK) return rc;
+            continue;
+        }
         if (rel->kind == AURA_REL_TIME) {
             if (t->time_stated >= 0 || (t->flags & AURA_W_NO_TIME)) {
                 rc = terr(AURA_ERR_SCHEMA, "more than one time column stated");
@@ -494,6 +781,7 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
             return rc;
         }
     }
+    if (!planned && (rc = stated_check(t)) != AURA_OK) return rc;
     /* a book holds every row until finish; so does a table whose names and types lay out a wide snapshot table */
     int flat_stated = t->side_values != 0;
     for (uint32_t c = 0; c < t->n; c++)
@@ -523,17 +811,38 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     if (o.block_rows && (o.block_rows < 16 || o.block_rows > (1u << 24)))
         return terr(AURA_ERR_ARGS, "block_rows must be 16 .. 2^24, got %u", o.block_rows);
     if (o.profile > AURA_PROFILE_SMALL) return terr(AURA_ERR_ARGS, "unknown profile %u", o.profile);
-    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS))
+    if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS | AURA_W_NO_DISCOVER |
+                               AURA_W_DISCOVER))
         return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
+    if ((o.flags & AURA_W_DISCOVER) && (o.flags & AURA_W_NO_DISCOVER))
+        return terr(AURA_ERR_ARGS, "AURA_W_DISCOVER and AURA_W_NO_DISCOVER are both given");
+    if (o.description && !o.description[0]) o.description = NULL;
+    { const char *why = description_check(o.description);
+      if (why) return terr(AURA_ERR_ARGS, "%s", why); }
+    if ((o.plan == NULL) != (o.plan_len == 0) || o.plan_len < 0) return terr(AURA_ERR_ARGS, "plan and plan_len go together");
+    AuraSchema *saved = NULL;
+    AuraDerived *saved_derived = NULL;
+    if (o.plan) {
+        int prc = plan_bytes_read(o.plan, o.plan_len, &saved, &saved_derived);
+        if (prc != AURA_OK) return prc;
+        if (saved->block_target < 16) {
+            free(saved); free(saved_derived);
+            return terr(AURA_ERR_PLAN, "the saved plan has block_rows below 16");
+        }
+    }
     if (o.nmeta > AURA_MAX_META || (o.nmeta && !o.meta))
         return terr(AURA_ERR_ARGS, "too many metadata entries: %u (at most %d)", o.nmeta, AURA_MAX_META);
     if (o.nrelations && !o.relations) return terr(AURA_ERR_ARGS, "nrelations without relations");
 
     TypedIn *t = (TypedIn *)calloc(1, sizeof(TypedIn));
-    if (!t) return terr(AURA_ERR_NOMEM, "out of memory");
-    t->block_rows = o.block_rows ? o.block_rows : AURA_DEFAULT_BLOCK;
-    t->profile = o.profile;
+    if (!t) { free(saved); free(saved_derived); return terr(AURA_ERR_NOMEM, "out of memory"); }
+    t->saved = saved;
+    t->saved_derived = saved_derived;
+    t->block_rows = saved ? saved->block_target : o.block_rows ? o.block_rows : AURA_DEFAULT_BLOCK;
+    t->profile = saved ? saved->profile : o.profile;
     t->flags = o.flags;
+    /* the caller's choice, else the default (aura.h: one line) */
+    t->no_discover = (o.flags & AURA_W_DISCOVER) ? 0 : ((o.flags | AURA_W_DEFAULT_FLAGS) & AURA_W_NO_DISCOVER) != 0;
     t->time_stated = -1;
     t->meta = (AuraMeta *)calloc(o.nmeta ? o.nmeta : 1, sizeof(AuraMeta));
     t->rel = (AuraRelation *)calloc(o.nrelations ? o.nrelations : 1, sizeof(AuraRelation));
@@ -567,8 +876,12 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         t->rel[r].column = o.relations[r].column ? strdup(o.relations[r].column) : NULL;
         t->rel[r].values = NULL;
         t->rel[r].nvalues = 0;
+        const int pred = o.relations[r].kind == AURA_REL_PREDICT;
+        t->rel[r].ref_a = pred && o.relations[r].ref_a ? strdup(o.relations[r].ref_a) : NULL;
+        t->rel[r].ref_b = pred && o.relations[r].ref_b ? strdup(o.relations[r].ref_b) : NULL;
         t->nrel = r + 1;
-        if (o.relations[r].column && !t->rel[r].column) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
+        if ((o.relations[r].column && !t->rel[r].column) || (pred && o.relations[r].ref_a && !t->rel[r].ref_a) ||
+            (pred && o.relations[r].ref_b && !t->rel[r].ref_b)) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
         const AuraRelation *q = &o.relations[r];
         if (q->nvalues) { /* the side's values (and their text): copied, the caller's may be gone at the first batch */
             if (q->nvalues != 2 || !q->values) { rc = terr(AURA_ERR_SCHEMA, "side values are a pair (bid value, ask value)"); goto fail; }
@@ -594,6 +907,10 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
     if (!w) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
     w->typed = t;
+    if (o.description && !(w->description = strdup(o.description))) {
+        aura_writer_close(w);
+        return terr(AURA_ERR_NOMEM, "out of memory");
+    }
     if (path && (rc = writer_create_file(w, path, (o.flags & AURA_W_NO_FSYNC) != 0)) != AURA_OK) {
         aura_writer_close(w); /* frees t with it */
         return rc;
@@ -819,7 +1136,7 @@ static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, 
     BufW out = {0};
     int64_t mn = 0, mx = 0, bytes = -1;
     g_plan_work.rows += (uint64_t)(n > 0 ? n : 0); /* the rows coded below */
-    if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, table_rows) == AURA_OK &&
+    if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, NULL, NULL, table_rows) == AURA_OK &&
         encode_block(ps, NULL, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
         bytes = out.len;
     free(out.data);
@@ -1332,6 +1649,9 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
     memset(p, 0, sizeof(*p));
     p->exact_scale = -1;
     p->stated_scale = t->stated_scale[i];
+    /* stated plain, a stated float_expr (it codes raw floats), or no discovery: no scale search, no text form */
+    const int plain = t->rel_plain[i] || t->no_discover || t->rel_op[i] == AURA_OP_FLOAT_EXPR;
+    if (plain && p->stated_scale < 0) p->stated_scale = 255;
     for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
     if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
     switch (ty->type) {
@@ -1364,7 +1684,7 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
     case AURA_T_STRING: case AURA_T_BINARY: case AURA_T_FIXED_BINARY:
         if (ty->type == AURA_T_FIXED_BINARY && ty->fixed_width == 16) { p->kind = AURA_KIND_BYTES16; break; }
         p->kind = AURA_KIND_STR;
-        if (plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
+        if (!plain && plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
         break;
     case AURA_T_UUID: p->kind = AURA_KIND_BYTES16; break;
     default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
@@ -1372,24 +1692,126 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
     return AURA_OK;
 }
 
+/* A saved plan on the first n staged rows: how each column is stored comes from the plan. Only the two flags that
+   keep every value whatever the data is are widened from the rows (nulls; values off a decimal grid or beyond
+   int64): on the data the plan was made from they are the plan's own, so the file is the same, byte for byte */
+static int saved_plan_columns(TypedIn *t, int64_t n, int more) {
+    const AuraSchema *sv = t->saved;
+    for (uint32_t c = 0; c < t->n; c++) {
+        const AuraColumn *pc = &sv->columns[t->saved_at[c]];
+        const AuraLogical *ty = &t->types[c];
+        const TStage *s = &t->st[c];
+        TPlan *p = &t->plan[c];
+        memset(p, 0, sizeof(*p));
+        p->exact_scale = -1;
+        p->stated_scale = -1;
+        for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
+        p->kind = pc->phys_kind;
+        p->scale = pc->scale;
+        p->flags = pc->column_flags;
+        p->text_form = pc->text_form;
+        p->text_arg = pc->text_arg;
+        p->text_ndig = pc->text_ndig;
+        memcpy(p->text_pos, pc->text_pos, sizeof(p->text_pos));
+        memcpy(p->text_lit, pc->text_lit, sizeof(p->text_lit));
+        if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
+        int exc = 0;
+        if (p->kind == AURA_KIND_FLOAT64 && p->scale != 255) {
+            const double p10 = P10D[p->scale];
+            const int f32 = ty->type == AURA_T_FLOAT32;
+            exc = more;
+            for (int64_t r = 0; r < n && !exc; r++) {
+                if (s->nulls && s->nulls[r]) continue;
+                double x;
+                if (f32) {
+                    uint32_t b;
+                    memcpy(&b, s->data + 4 * r, 4);
+                    if (f32_is_nan(b)) { exc = 1; break; }
+                    x = f32_for_scale(b, p10);
+                } else {
+                    memcpy(&x, s->data + 8 * r, 8);
+                }
+                exc = isnan(x) || !f64_ticks_exact(x, p10);
+            }
+        } else if (ty->type == AURA_T_DECIMAL) {
+            exc = more && ty->dec_precision > 18;
+            for (int64_t r = 0; r < n && !exc && ty->dec_width > 8; r++) {
+                int64_t lo, hi;
+                if (s->nulls && s->nulls[r]) continue;
+                in_dec(s->data, r, ty->dec_width, &lo, &hi);
+                exc = hi != (lo >> 63);
+            }
+        }
+        if (exc) {
+            p->flags |= AURA_COL_EXCEPTIONS;
+            p->flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1); /* an omit column reads ticks (3.4) */
+        }
+    }
+    for (uint32_t c = 0; c < t->n; c++) t->perm[t->saved_at[c]] = c;
+    return AURA_OK;
+}
+
+/* Stated predictors: every column after the columns it is predicted from (the order otherwise kept) */
+static int stated_order(TypedIn *t) {
+    uint32_t nc = t->n;
+    int any = 0;
+    for (uint32_t c = 0; c < nc; c++) any |= t->rel_op[c] >= 0 && (t->rel_a[c] >= 0 || t->rel_b[c] >= 0);
+    if (!any) return AURA_OK;
+    uint32_t *out = (uint32_t *)malloc(sizeof(uint32_t) * nc), *stack = (uint32_t *)malloc(sizeof(uint32_t) * nc * 3);
+    uint8_t *done = (uint8_t *)calloc(nc, 1);
+    if (!out || !stack || !done) { free(out); free(stack); free(done); return AURA_ERR_NOMEM; }
+    uint32_t k = 0;
+    for (uint32_t j = 0; j < nc; j++) {
+        /* depth first from perm[j]: a column is emitted once its references are (no circle: stated_check) */
+        uint32_t top = 0;
+        stack[top++] = t->perm[j];
+        while (top) {
+            uint32_t x = stack[top - 1];
+            if (done[x]) { top--; continue; }
+            int32_t a = t->rel_op[x] >= 0 ? t->rel_a[x] : -1, b = t->rel_op[x] >= 0 ? t->rel_b[x] : -1;
+            if (a >= 0 && !done[a]) { stack[top++] = (uint32_t)a; continue; }
+            if (b >= 0 && !done[b]) { stack[top++] = (uint32_t)b; continue; }
+            done[x] = 1;
+            out[k++] = x;
+            top--;
+        }
+    }
+    memcpy(t->perm, out, sizeof(uint32_t) * nc);
+    free(out); free(stack); free(done);
+    return AURA_OK;
+}
+
 /* Make the plan from the first n staged rows (the plan sample); `more`: rows beyond them may follow (D3) */
 static int typed_plan(AuraWriter *w, int64_t n, int more) {
     TypedIn *t = w->typed;
-    int32_t ts = plan_time_column(t);
-    for (uint32_t i = 0; i < t->n; i++) {
-        int rc = plan_column(t, i, n, more, (int32_t)i == ts);
-        if (rc != AURA_OK) return rc;
+    const AuraSchema *sv = t->saved;
+    int32_t ts = -1;
+    int rc;
+    if (sv) {
+        if ((rc = saved_plan_columns(t, n, more)) != AURA_OK) return rc;
+        if (sv->ts_column >= 0) ts = (int32_t)t->perm[sv->ts_column];
+    } else {
+        ts = plan_time_column(t);
+        for (uint32_t i = 0; i < t->n; i++) {
+            rc = plan_column(t, i, n, more, (int32_t)i == ts);
+            if (rc != AURA_OK) return rc;
+        }
+        if (ts >= 0) {
+            uint8_t ty = t->types[ts].type;
+            if (t->plan[ts].flags & AURA_COL_EXCEPTIONS)
+                return terr(AURA_ERR_SCHEMA, "the time column '%s' cannot take values beyond int64", t->names[ts]);
+            if (ty == AURA_T_DECIMAL) return terr(AURA_ERR_SCHEMA, "the time column '%s' cannot be a decimal", t->names[ts]);
+            t->plan[ts].domain = 1;
+        }
+        if (t->no_discover) {
+            for (uint32_t i = 0; i < t->n; i++) t->perm[i] = i; /* the caller's order */
+        } else {
+            plan_harmonize(t, n, more, ts);
+            rc = plan_order(t, n, ts);
+            if (rc != AURA_OK) return terr(rc, "out of memory");
+        }
+        if (stated_order(t) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
     }
-    if (ts >= 0) {
-        uint8_t ty = t->types[ts].type;
-        if (t->plan[ts].flags & AURA_COL_EXCEPTIONS)
-            return terr(AURA_ERR_SCHEMA, "the time column '%s' cannot take values beyond int64", t->names[ts]);
-        if (ty == AURA_T_DECIMAL) return terr(AURA_ERR_SCHEMA, "the time column '%s' cannot be a decimal", t->names[ts]);
-        t->plan[ts].domain = 1;
-    }
-    plan_harmonize(t, n, more, ts);
-    int rc = plan_order(t, n, ts);
-    if (rc != AURA_OK) return terr(rc, "out of memory");
 
     /* The container writer's schema: the columns in stored order, each with its caller position and type */
     AuraSchema *sc = &w->schema;
@@ -1397,12 +1819,17 @@ static int typed_plan(AuraWriter *w, int64_t n, int more) {
     sc->block_target = t->block_rows;
     sc->profile = t->profile;
     sc->ts_column = AURA_TS_NONE;
+    uint32_t *at = (uint32_t *)malloc(sizeof(uint32_t) * t->n); /* caller column -> stored column */
+    free(w->stated);
+    w->stated = (uint8_t *)calloc(t->n, 1);
+    if (!at || !w->stated) { free(at); return terr(AURA_ERR_NOMEM, "out of memory"); }
+    for (uint32_t j = 0; j < t->n; j++) at[t->perm[j]] = j;
     for (uint32_t j = 0; j < t->n; j++) {
         uint32_t c = t->perm[j];
         const TPlan *p = &t->plan[c];
         int idx = aura_schema_add_column(sc, t->names[c], p->kind, 0, p->scale, p->flags, AURA_OP_AUTO, AURA_NO_COLUMN,
                                          AURA_NO_COLUMN, AURA_CTX_AUTO, AURA_NO_COLUMN);
-        if (idx < 0) return terr(AURA_ERR_SCHEMA, "column '%s' cannot be added", t->names[c]);
+        if (idx < 0) { free(at); return terr(AURA_ERR_SCHEMA, "column '%s' cannot be added", t->names[c]); }
         AuraColumn *col = &sc->columns[idx];
         col->logical = t->types[c];
         col->text_form = p->text_form;
@@ -1413,9 +1840,38 @@ static int typed_plan(AuraWriter *w, int64_t n, int more) {
         col->position = c;
         col->unit_domain = p->domain;
         if ((int32_t)c == ts) sc->ts_column = idx;
+        if (sv) { /* the plan's predictor, references, context and omit condition (the same stored places) */
+            const AuraColumn *pc = &sv->columns[j];
+            col->pred_op = pc->pred_op;
+            col->pred_param = pc->pred_param;
+            col->ref_a = pc->ref_a;
+            col->ref_b = pc->ref_b;
+            col->ctx_mode = pc->ctx_mode;
+            col->ctx_column = pc->ctx_column;
+            col->cond_column = (p->flags & AURA_COL_OMIT_WHEN_ZERO) ? pc->cond_column : (uint16_t)AURA_NO_COLUMN;
+        } else if (t->rel_op[c] >= 0) { /* a stated predictor: taken as given; the planner chooses its form and context */
+            col->pred_op = (uint8_t)t->rel_op[c];
+            col->ref_a = t->rel_a[c] >= 0 ? (uint16_t)at[t->rel_a[c]] : (uint16_t)AURA_NO_COLUMN;
+            col->ref_b = t->rel_b[c] >= 0 ? (uint16_t)at[t->rel_b[c]] : (uint16_t)AURA_NO_COLUMN;
+            if (p->kind == AURA_KIND_BYTES16) col->ctx_mode = AURA_CTX_NONE;
+            else w->stated[idx] = 1;
+        } else if (t->rel_plain[c] || t->no_discover) {
+            col->pred_op = AURA_OP_RAW;
+            col->ctx_mode = AURA_CTX_NONE;
+        }
     }
+    free(at);
     rc = validate_schema(sc);
-    if (rc != AURA_OK) return terr(rc, "internal error: the planned columns do not form a valid schema");
+    if (rc != AURA_OK) {
+        if (sv) return terr(AURA_ERR_PLAN, "the saved plan cannot store this table (its columns do not form a valid schema with "
+                            "the table's nulls and values)");
+        for (uint32_t c = 0; c < t->n; c++)
+            if (t->rel_op[c] >= 0)
+                return terr(AURA_ERR_PLAN, "the stated predictors do not fit the table as it is stored (first stated column: "
+                            "'%s', predictor %s); docs/SPEC.md 3.4 has the rules", t->names[c],
+                            aura_code_name(AURA_NAME_PRED, t->rel_op[c]));
+        return terr(rc, "internal error: the planned columns do not form a valid schema");
+    }
     for (uint32_t m = 0; m < t->nmeta; m++) {
         rc = aura_writer_set_meta(w, t->meta[m].key, t->meta[m].value, t->meta[m].value_len);
         if (rc != AURA_OK) return terr(rc, "metadata key '%s' cannot be stored", t->meta[m].key);

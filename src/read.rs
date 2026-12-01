@@ -356,6 +356,50 @@ impl File {
         map
     }
 
+    /// The notes area: the 512 bytes of text at the start of the file that say what the file is (what a hex
+    /// dump shows), and whether its own checksum holds. A damaged notes area never stops a read of the data:
+    /// nothing a reader needs lives there.
+    pub fn notes(&self) -> (String, bool) {
+        let (mut p, mut n) = (ptr::null(), 0u32);
+        let rc = unsafe { ffi::aura_file_notes(self.ptr, &mut p, &mut n) };
+        let bytes = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), n as usize) };
+        (
+            String::from_utf8_lossy(bytes).into_owned(),
+            rc == ffi::AURA_OK,
+        )
+    }
+
+    /// The description line of the notes area ([`WriteOptions::description`](crate::WriteOptions::description),
+    /// [`edit_notes`]); `None` when there is none or the notes area is damaged.
+    pub fn description(&self) -> Option<String> {
+        let (mut p, mut n) = (ptr::null(), 0u32);
+        let (mut np, mut nn) = (ptr::null(), 0u32);
+        unsafe {
+            if ffi::aura_file_notes(self.ptr, &mut np, &mut nn) != ffi::AURA_OK
+                || ffi::aura_file_note(self.ptr, c"description".as_ptr(), &mut p, &mut n)
+                    != ffi::AURA_OK
+                || n == 0
+            {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), n as usize);
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        }
+    }
+
+    /// The plan of the file as text: one line for the file (block rows, profile, time column), then one line
+    /// per stored column (type, kind, scale, predictor with the columns it reads by name, context, flags,
+    /// text form, position). [`WriteOptions::plan`](crate::WriteOptions::plan) takes it.
+    pub fn plan(&self) -> Result<String> {
+        let (mut p, mut n) = (ptr::null_mut(), 0i64);
+        check_last(unsafe { ffi::aura_file_plan(self.ptr, &mut p, &mut n) })?;
+        let mut t = ptr::null_mut();
+        let rc = unsafe { ffi::aura_plan_text(p, n, &mut t) };
+        unsafe { ffi::aura_free(p as *mut c_void) };
+        check_last(rc)?;
+        Ok(crate::writer::take_text(t))
+    }
+
     /// Smallest and largest value of the time column over all blocks, or `None` when the file has no
     /// time column or no rows. Null (and NaN) times are left out. The values are values of the column:
     /// integers (unsigned for a `uint64` column), or floats for a float column, compared as such.
@@ -387,6 +431,28 @@ impl File {
             filters: Vec::new(),
         }
     }
+}
+
+/// Rewrite the notes area of the file at `path` in place with a new description (one line of at most 160
+/// bytes of UTF-8; `None` removes it). Only the 512 bytes of the notes area change: the data, the plan and
+/// every other checksum stay as they are.
+pub fn edit_notes(path: impl AsRef<Path>, description: Option<&str>) -> Result<()> {
+    let path = path.as_ref();
+    let cpath = path_cstring(path)?;
+    let d = description
+        .map(std::ffi::CString::new)
+        .transpose()
+        .map_err(|_| Error::custom("the description contains a NUL byte"))?;
+    let rc = unsafe {
+        ffi::aura_notes_edit(
+            cpath.as_ptr(),
+            d.as_ref().map_or(ptr::null(), |x| x.as_ptr()),
+        )
+    };
+    if rc != ffi::AURA_OK {
+        return Err(last(rc).with_path(path));
+    }
+    Ok(())
 }
 
 impl Drop for File {

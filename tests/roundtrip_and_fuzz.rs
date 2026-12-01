@@ -631,7 +631,7 @@ fn test_corrupt_and_crc_tamper_rejection() {
 
     // 2. Corrupt header byte (CRC mismatch)
     let mut bad_hdr = orig.clone();
-    bad_hdr[18] ^= 0x01;
+    bad_hdr[16 + 512 + 2] ^= 0x01; // after the notes area, which no other checksum covers
     assert!(File::from_bytes(bad_hdr).is_err());
 
     // 3. Corrupt trailer magic

@@ -237,6 +237,402 @@ fn rust_writes_the_bytes_python_writes() {
         want("book"),
         "a book through the book input"
     );
+    // the book's plan carries the book decision: a plain write call with it gives the same file
+    let plan = aura::File::from_bytes(bytes.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    let again = aura::write_to_vec_with(&book, &WriteOptions::new().plan(&plan)).unwrap();
+    assert_eq!(sha256_hex(&again), want("book"), "a book from its plan");
+    // a table's plan keeps the table a table, whatever the call says about a book
+    let plain = aura::write_to_vec(&book).unwrap();
+    let plain_plan = aura::File::from_bytes(plain.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    let opts = WriteOptions::new()
+        .book(aura::Book::new())
+        .plan(&plain_plan);
+    assert_eq!(aura::write_to_vec_with(&book, &opts).unwrap(), plain);
+    // and through the command line tool: the table as CSV, the book file as --plan
+    let dir = std::env::temp_dir().join(format!("aura-book-plan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    std::fs::write(p("book.aura"), &bytes).unwrap();
+    std::fs::write(p("book.csv"), csv(&book)).unwrap();
+    cli(&[
+        "write",
+        &p("book.csv"),
+        &p("again.aura"),
+        "--plan",
+        &p("book.aura"),
+    ]);
+    assert_eq!(
+        sha256_hex(&std::fs::read(p("again.aura")).unwrap()),
+        want("book"),
+        "aura write --plan of a book"
+    );
+}
+
+/// `lcg` of python/tests/test_plans.py: n numbers 0 .. 2^31 - 1 from one linear congruential generator
+fn lcg(n: usize, seed: u64) -> Vec<i64> {
+    let mut x = seed;
+    (0..n)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) as i64
+        })
+        .collect()
+}
+
+fn cumsum(start: i64, steps: impl Iterator<Item = i64>) -> Vec<i64> {
+    let mut acc = start;
+    steps
+        .map(|d| {
+            acc += d;
+            acc
+        })
+        .collect()
+}
+
+/// `trades_table` of python/tests/test_plans.py
+fn trades(seed: u64) -> Batch {
+    let n = 6000;
+    let r = lcg(4 * n, seed);
+    let (r0, r1, r2, r3) = (&r[..n], &r[n..2 * n], &r[2 * n..3 * n], &r[3 * n..]);
+    let ts = cumsum(
+        1_700_000_000_000_000,
+        r0.iter().map(|x| if x % 5 == 0 { 0 } else { x % 1000 }),
+    );
+    let price: Vec<f64> = cumsum(2_000_000, r1.iter().map(|x| x % 5 - 2))
+        .iter()
+        .map(|&p| p as f64 / 100.0)
+        .collect();
+    Batch::new(vec![
+        ("ts", Column::Int64(ts)),
+        ("price", Column::raw_f64(price)),
+        (
+            "qty",
+            Column::raw_f64(r2.iter().map(|x| (x % 5000 + 1) as f64 / 1000.0).collect()),
+        ),
+        (
+            "buy",
+            Column::Bool(r1.iter().map(|x| x % 5 - 2 > 0).collect()),
+        ),
+        (
+            "id",
+            Column::Int64(cumsum(900_000, r3.iter().map(|x| x % 3 + 1))),
+        ),
+        (
+            "venue",
+            Column::strings(
+                r3.iter()
+                    .map(|x| ["XA", "XB", "XC"][((x >> 8) % 3) as usize]),
+            ),
+        ),
+    ])
+    .unwrap()
+}
+
+/// `quotes_table` of python/tests/test_plans.py
+fn quotes() -> Batch {
+    let n = 6000;
+    let r = lcg(4 * n, 2);
+    let (r0, r1, r2, r3) = (&r[..n], &r[n..2 * n], &r[2 * n..3 * n], &r[3 * n..]);
+    let bid_t = cumsum(500_000, r0.iter().map(|x| x % 3 - 1));
+    let bid: Vec<f64> = bid_t.iter().map(|&b| b as f64 / 1000.0).collect();
+    let ask: Vec<f64> = bid_t
+        .iter()
+        .zip(r1)
+        .map(|(b, x)| (b + 1 + x % 3) as f64 / 1000.0)
+        .collect();
+    let mid: Vec<f64> = bid.iter().zip(&ask).map(|(b, a)| (b + a) / 2.0).collect();
+    Batch::new(vec![
+        (
+            "ts",
+            Column::Int64(cumsum(1_700_000_000_000, r2.iter().map(|x| x % 50))),
+        ),
+        ("bid", Column::raw_f64(bid)),
+        ("ask", Column::raw_f64(ask)),
+        (
+            "bid_size",
+            Column::Int64(r3.iter().map(|x| (x % 400) * 25).collect()),
+        ),
+        (
+            "ask_size",
+            Column::Int64(r1.iter().map(|x| (x % 400) * 25).collect()),
+        ),
+        ("mid", Column::raw_f64(mid)),
+    ])
+    .unwrap()
+}
+
+/// The relations python/tests/test_plans.py states for the quotes (`QUOTE_RELATIONS`)
+fn quote_relations(o: WriteOptions) -> WriteOptions {
+    o.scale("bid", 3)
+        .predict("ask", "diff", &["bid"])
+        .predict("mid", "float_expr", &["bid", "ask"])
+        .plain("bid_size")
+}
+
+#[test]
+fn rust_writes_the_plans_notes_and_relations_python_writes() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/type_matrix.json"
+    ))
+    .unwrap();
+    let want = |name: &str| -> String {
+        let key = format!("\"{name}\": \"");
+        let at = text.find(&key).unwrap_or_else(|| panic!("{name} missing")) + key.len();
+        text[at..at + 64].to_string()
+    };
+    let write = |b: &Batch, o: WriteOptions| aura::write_to_vec_with(b, &o).unwrap();
+    let (q, tr) = (quotes(), trades(1));
+    let plain_trades = write(&tr, WriteOptions::new());
+    assert_eq!(sha256_hex(&plain_trades), want("trades"), "trades");
+    let plain_quotes = write(&q, WriteOptions::new());
+    assert_eq!(sha256_hex(&plain_quotes), want("quotes"), "quotes");
+    assert_eq!(
+        sha256_hex(&write(
+            &q,
+            WriteOptions::new().description("cross-binding quotes")
+        )),
+        want("notes"),
+        "a description in the notes area"
+    );
+    // the plan text is the same text in every binding; a saved plan of the same rows gives the automatic file
+    let plan = aura::File::from_bytes(plain_trades.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    assert_eq!(sha256_hex(plan.as_bytes()), want("trades_plan"), "{plan}");
+    assert_eq!(write(&tr, WriteOptions::new().plan(&plan)), plain_trades);
+    assert_eq!(
+        sha256_hex(&write(&trades(77), WriteOptions::new().plan(&plan))),
+        want("plan_other_rows"),
+        "a saved plan on other rows"
+    );
+    assert_eq!(
+        sha256_hex(&write(&q, quote_relations(WriteOptions::new()))),
+        want("stated"),
+        "stated relations"
+    );
+    assert_eq!(
+        sha256_hex(&write(&q, WriteOptions::new().no_discover())),
+        want("no_discover"),
+        "no discovery"
+    );
+    assert_eq!(
+        sha256_hex(&write(
+            &q,
+            quote_relations(WriteOptions::new().no_discover())
+        )),
+        want("stated_no_discover"),
+        "stated relations without discovery"
+    );
+    // what the writer found: the report's plan is the file's plan, and a saved plan costs the planner no work
+    let rep = aura::suggest(&q, &WriteOptions::new()).unwrap();
+    assert!(rep.text.starts_with(&rep.plan) && rep.text.contains("# mid: float_expr(bid,ask)"));
+    assert!(rep.work[2] > 0, "{:?}", rep.work);
+    let again = aura::suggest(&q, &WriteOptions::new().plan(&rep.plan)).unwrap();
+    assert_eq!(again.work, [0, 0, 0]);
+    assert_eq!(again.plan, rep.plan);
+}
+
+fn cli(args: &[&str]) -> std::process::Output {
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_aura"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "aura {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    o
+}
+
+/// A batch as CSV text: numbers in their shortest form that reads back to the same value
+fn csv(b: &Batch) -> String {
+    let mut out: String = b
+        .columns()
+        .iter()
+        .map(|c| c.name())
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push('\n');
+    for r in 0..b.parent_rows() {
+        let cells: Vec<String> = b
+            .columns()
+            .iter()
+            .map(|c| match c.data() {
+                Column::Int64(v) => v[r].to_string(),
+                Column::Float64 { values, .. } => format!("{:?}", values[r]),
+                Column::Bool(v) => v[r].to_string(),
+                Column::Str { ids, dict } => dict[ids[r] as usize].clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn the_command_line_tool_writes_the_bytes_python_writes() {
+    let text = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/type_matrix.json"
+    ))
+    .unwrap();
+    let want = |name: &str| -> String {
+        let key = format!("\"{name}\": \"");
+        let at = text.find(&key).unwrap_or_else(|| panic!("{name} missing")) + key.len();
+        text[at..at + 64].to_string()
+    };
+    let dir = std::env::temp_dir().join(format!("aura-cli-identity-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let sha = |name: &str| sha256_hex(&std::fs::read(dir.join(name)).unwrap());
+    let (q, tr) = (quotes(), trades(1));
+
+    // from CSV and from an .aura file: the same table, the bytes of the automatic write
+    std::fs::write(p("trades.csv"), csv(&tr)).unwrap();
+    std::fs::write(p("trades77.csv"), csv(&trades(77))).unwrap();
+    std::fs::write(p("quotes.csv"), csv(&q)).unwrap();
+    cli(&["write", &p("trades.csv"), &p("trades.aura")]);
+    assert_eq!(sha("trades.aura"), want("trades"), "CSV in");
+    cli(&["write", &p("trades.aura"), &p("trades2.aura")]);
+    assert_eq!(sha("trades2.aura"), want("trades"), ".aura in");
+    cli(&["write", &p("quotes.csv"), &p("quotes.aura")]);
+    assert_eq!(sha("quotes.aura"), want("quotes"));
+
+    // a saved plan as an .aura file and as the text of `plan export`, on other rows
+    let plan = cli(&["plan", "export", &p("trades.aura")]).stdout;
+    assert_eq!(sha256_hex(&plan), want("trades_plan"));
+    std::fs::write(p("trades.plan"), &plan).unwrap();
+    for (k, plan_file) in ["trades.aura", "trades.plan"].iter().enumerate() {
+        let out = format!("planned{k}.aura");
+        cli(&[
+            "write",
+            &p("trades77.csv"),
+            &p(&out),
+            "--plan",
+            &p(plan_file),
+        ]);
+        assert_eq!(sha(&out), want("plan_other_rows"), "--plan {plan_file}");
+    }
+    // `suggest` prints the plan, then what it found; its whole output is a plan too
+    let found = cli(&["suggest", &p("quotes.csv")]).stdout;
+    let found_text = String::from_utf8(found.clone()).unwrap();
+    assert!(
+        found_text.contains("\n# mid: float_expr(bid,ask)") && found_text.contains("bytes/row"),
+        "{found_text}"
+    );
+    std::fs::write(p("quotes.suggested"), &found).unwrap();
+    cli(&[
+        "write",
+        &p("quotes.csv"),
+        &p("quotes_planned.aura"),
+        "--plan",
+        &p("quotes.suggested"),
+    ]);
+    assert_eq!(sha("quotes_planned.aura"), want("quotes"));
+
+    // a description, stated relations, no discovery
+    cli(&[
+        "write",
+        &p("quotes.csv"),
+        &p("notes.aura"),
+        "--description",
+        "cross-binding quotes",
+    ]);
+    assert_eq!(sha("notes.aura"), want("notes"));
+    let stated = [
+        "--scale",
+        "bid=3",
+        "--relation",
+        "ask=diff(bid)",
+        "--relation",
+        "mid=float_expr(bid,ask)",
+        "--plain",
+        "bid_size",
+    ];
+    let mut args = vec!["write".to_string(), p("quotes.csv"), p("stated.aura")];
+    args.extend(stated.iter().map(|x| x.to_string()));
+    cli(&args.iter().map(|x| x.as_str()).collect::<Vec<_>>());
+    assert_eq!(sha("stated.aura"), want("stated"));
+    cli(&["write", &p("quotes.csv"), &p("nd.aura"), "--no-discover"]);
+    assert_eq!(sha("nd.aura"), want("no_discover"));
+    args[2] = p("stated_nd.aura");
+    args.push("--no-discover".to_string());
+    cli(&args.iter().map(|x| x.as_str()).collect::<Vec<_>>());
+    assert_eq!(sha("stated_nd.aura"), want("stated_no_discover"));
+
+    // notes: shown, edited in place (only the 512 bytes change), reported by info
+    let shown = String::from_utf8(cli(&["notes", "show", &p("notes.aura")]).stdout).unwrap();
+    assert!(
+        shown.len() == 512 && shown.contains("\ndescription: cross-binding quotes\n"),
+        "{shown}"
+    );
+    let before = std::fs::read(p("notes.aura")).unwrap();
+    cli(&["notes", "edit", &p("notes.aura"), "--description", "edited"]);
+    let after = std::fs::read(p("notes.aura")).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert!(
+        before[..16] == after[..16]
+            && before[528..] == after[528..]
+            && before[16..528] != after[16..528]
+    );
+    let info = String::from_utf8(cli(&["info", &p("notes.aura")]).stdout).unwrap();
+    assert!(info.contains("Description:  edited"), "{info}");
+    cli(&["verify", &p("notes.aura")]);
+    cli(&[
+        "notes",
+        "edit",
+        &p("notes.aura"),
+        "--description",
+        "cross-binding quotes",
+    ]);
+    assert_eq!(
+        sha("notes.aura"),
+        want("notes"),
+        "the notes are a function of the file and the description"
+    );
+    // a damaged notes area: info says so, the data reads, `notes show` fails with the reason
+    let mut bad = after.clone();
+    bad[40] ^= 0x10;
+    std::fs::write(p("damaged.aura"), &bad).unwrap();
+    let info = String::from_utf8(cli(&["info", &p("damaged.aura")]).stdout).unwrap();
+    assert!(info.contains("Notes:        damaged"), "{info}");
+    cli(&["verify", &p("damaged.aura")]);
+    cli(&["head", &p("damaged.aura")]);
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_aura"))
+        .args(["notes", "show", &p("damaged.aura")])
+        .output()
+        .unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("is damaged"));
+    // a plan that does not fit: the first mismatch, exit status 1, nothing written
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_aura"))
+        .args([
+            "write",
+            &p("quotes.csv"),
+            &p("never.aura"),
+            "--plan",
+            &p("trades.plan"),
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        !o.status.success() && err.contains("the saved plan does not fit the table"),
+        "{err}"
+    );
+    assert!(!dir.join("never.aura").exists());
 }
 
 fn unhex(h: &str) -> Vec<u8> {

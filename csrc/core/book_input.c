@@ -1215,6 +1215,34 @@ static void plan_book_number(TypedIn *t, uint32_t c, int64_t n) {
 }
 
 /* The flat book (7.9): roles stated or decided (by the values, else by the names), or an error naming what to state */
+/* A book written with a saved plan (saved_fit_book): its roles were the plan's, taken as stated. Who decided each
+   role when the plan's file was written (the found bits, what was stated to be absent) is information the plan
+   carries, so the plan's own table gives the plan's file. */
+static void book_plan_marks(const TypedIn *t, AuraSchema *sc, AuraDerived *dv) {
+    const AuraSchema *pl = t->book_plan;
+    if (!pl) return;
+    int has_snapshot = 0;
+    for (uint32_t i = 0; i < sc->num_columns; i++) {
+        has_snapshot |= (sc->columns[i].role & AURA_ROLE_MASK) == AURA_ROLE_SNAPSHOT;
+        for (uint32_t j = 0; j < pl->num_columns; j++)
+            if (!strcmp(sc->columns[i].name, pl->columns[j].name) &&
+                !((sc->columns[i].role ^ pl->columns[j].role) & (uint8_t)~AURA_ROLE_FOUND)) {
+                sc->columns[i].role = pl->columns[j].role;
+                break;
+            }
+    }
+    for (uint32_t i = 0; i < sc->num_derived; i++)
+        for (uint32_t j = 0; j < pl->num_derived; j++)
+            if (!strcmp(dv[i].name, t->book_plan_derived[j].name) &&
+                !((dv[i].role ^ t->book_plan_derived[j].role) & (uint8_t)~AURA_ROLE_FOUND)) {
+                dv[i].role = t->book_plan_derived[j].role;
+                break;
+            }
+    sc->book_flags = 0;
+    if ((pl->book_flags & AURA_BOOK_NO_TIME) && sc->ts_column < 0) sc->book_flags |= AURA_BOOK_NO_TIME;
+    if ((pl->book_flags & AURA_BOOK_NO_SNAPSHOT) && !has_snapshot) sc->book_flags |= AURA_BOOK_NO_SNAPSHOT;
+}
+
 static int book_flat(AuraWriter *w) {
     TypedIn *t = w->typed;
     const int64_t n = t->st_rows;
@@ -1528,6 +1556,7 @@ static int book_flat(AuraWriter *w) {
         sc->book_flags = (uint8_t)((t->none_snapshot ? AURA_BOOK_NO_SNAPSHOT : 0) | ((t->flags & AURA_W_NO_TIME) ? AURA_BOOK_NO_TIME : 0));
         w->derived = d;
         d = NULL;
+        book_plan_marks(t, sc, w->derived);
         rc = validate_schema(sc);
         if (rc == AURA_OK) rc = validate_derived(sc, w->derived, 1);
         if (rc != AURA_OK) { rc = terr(rc, "internal error: the book's columns do not form a valid schema"); goto done; }
@@ -1746,6 +1775,7 @@ static int book_wide(AuraWriter *w, int *plain) {
         sc->book_flags = (t->flags & AURA_W_NO_TIME) ? AURA_BOOK_NO_TIME : 0;
         w->derived = dv;
         dv = NULL;
+        book_plan_marks(t, sc, w->derived);
         rc = validate_schema(sc);
         if (rc == AURA_OK) rc = validate_derived(sc, w->derived, sc->num_derived);
         if (rc != AURA_OK) { rc = terr(rc, "internal error: the book's columns do not form a valid schema"); goto done; }

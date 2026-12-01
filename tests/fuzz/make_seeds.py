@@ -158,6 +158,21 @@ def seeds() -> dict[str, tuple[bytes, str]]:
     for kind in ("all_bits", "copies", "nulls"):
         add(f"bitlen_{kind}", K.bitlen_case(kind, 3000)[0], "escapes of every bit length")
 
+    # the notes area and stated plans: a description, a file written with a saved plan made from other rows, with
+    # stated relations (a predictor per kind of reference), and with nothing discovered
+    quotes = K._quotes(3000, 31)
+    plan = aura.plan(aura.write_bytes(K._quotes(500, 32)))
+    add("notes_description", aura.write_bytes(quotes, description="quotes for the fuzzer: a description line, ünïcode"),
+        "a description in the notes area")
+    add("saved_plan", aura.write_bytes(quotes, plan=plan, description="written with a saved plan"),
+        "written with the plan of another file")
+    rel = relations_table(2000)
+    add("stated_relations", aura.write_bytes(rel, relations={"open": ("diff_prev", "close"), "side": ("follow", "close"),
+                                                           "notional": ("float_expr", "vol", "close"), "vol": "plain"},
+                                             block_size=512),
+        "stated relations: DIFF_PREV, FOLLOW, FLOAT_EXPR, a plain column")
+    add("no_discovery", aura.write_bytes(K._trades(2000, 33), discover=False), "nothing discovered: plain columns")
+
     # order books
     add("book_updates", aura.write_book(None, K._book(6000, 20), ts="ts", side="side", price="price", qty="qty",
                                         snapshot=False), "an update book, roles stated, text sides, decimal prices")

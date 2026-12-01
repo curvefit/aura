@@ -402,7 +402,9 @@ typedef struct {
 #define DICT_SLACK       (1ULL << 26)   /* decoder memory bound: total_bytes + 8 * count <= */
 #define DICT_RATIO       4096ULL        /*   DICT_SLACK + DICT_RATIO * body_len */
 #define AURA_TRAILER_LEN 32
-#define AURA_MIN_FILE    (16 + AURA_TRAILER_LEN)
+/* the plan text and the header start after the prefix and the notes area (docs/SPEC.md 3) */
+#define AURA_HEADER_OFFSET (AURA_NOTES_OFFSET + AURA_NOTES_BYTES)
+#define AURA_MIN_FILE    (AURA_HEADER_OFFSET + AURA_TRAILER_LEN)
 
 /* Reader side: located at open, decoded lazily by file_dict_load */
 typedef struct {
@@ -434,6 +436,8 @@ struct AuraFile {
     RDict         *dicts;
     pthread_mutex_t dict_mu;
     AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
+    const uint8_t *plan_text;  /* the plan text stored after the notes area (5.5); may be empty */
+    int64_t        plan_text_len;
 };
 
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
@@ -446,6 +450,19 @@ static int  typed_is_book(const TypedIn *t);
 static void typed_free(TypedIn *t);
 /* The text of the last failure on this thread (aura_last_error, typed_writer.c): sets it, returns rc */
 static int  terr(int rc, const char *fmt, ...);
+
+/* Saved plans and the notes area (plan.c, after the reader; the writer calls these) */
+typedef struct {
+    double own_bytes;    /* lane bytes of the column on the planner's sample, coded from its own history (the best of
+                            RAW, STEP / FLIP, GRID, no context); < 0: the planner did not price the column */
+    double plan_bytes;   /* ... with the predictor and context the planner chose */
+    int64_t rows;        /* rows of that sample */
+} PlanGain;
+static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, BufW *out);
+static int  plan_bytes_read(const uint8_t *plan, int64_t len, AuraSchema **s, AuraDerived **derived);
+static const char *description_check(const char *d);
+static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
+                        int64_t rows, int64_t level_rows, const char *description);
 
 /* The row filter of a read (row_filter.c, after read_surface.c, which runs it) */
 typedef struct RowFilter RowFilter;
