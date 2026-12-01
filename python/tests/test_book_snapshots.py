@@ -166,3 +166,26 @@ def test_snapshot_books_written_as_updates():
     got, want = aura.read(raw, depth=5), expected_views(t, 8, 5)
     for key, v in want.items():
         assert np.array_equal(np.asarray(got[key]), v, equal_nan=True), key
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_the_level_columns_of_a_large_wide_table_are_filled_in_tiles_by_the_pool(missing):
+    """The level columns of a folded wide table are filled together, a tile of messages at a time, by the read's
+    threads once the table is large enough (4 MiB of level values): every thread count gives the table back,
+    with levels a snapshot does not have, with a window and with a selection of columns."""
+    t = evolving_book(n=20_000, depth=8, seed=21, missing=missing)
+    assert 8 * t.num_rows * (t.num_columns - 1) >= 4 << 20
+    raw = aura.write_bytes(t, fold=True)
+    assert aura.info(raw)["order_book"]
+    for threads in (1, 2, 4, 7):
+        assert_tables_identical(aura.read(raw, as_arrow=True, threads=threads), t)
+    ts = t["timestamp"].to_numpy()
+    lo, hi = int(ts[4_000]), int(ts[19_500])
+    sel = pa.array((ts >= lo) & (ts <= hi))
+    assert_tables_identical(aura.read(raw, as_arrow=True, threads=4, start=lo, end=hi), t.filter(sel))
+    names = ["ask_7_size", "timestamp", "bid_0_price", "bid_7_price"]
+    assert_tables_identical(aura.read(raw, columns=names, as_arrow=True, threads=4), t.select(names))
+    got = aura.read(raw, threads=4)
+    for nm in t.column_names:
+        want = t[nm].to_numpy(zero_copy_only=False)
+        assert np.array_equal(np.asarray(got[nm], dtype=want.dtype), want, equal_nan=want.dtype.kind == "f"), nm

@@ -521,6 +521,27 @@ int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uin
     return AURA_OK;
 }
 
+/* a[0 .. n) == b[0 .. n), for the short strings of a text column (a call into the C library's memcmp costs more
+   than the compare of a symbol) */
+static inline int text_same(const uint8_t *a, const uint8_t *b, int64_t n) {
+    for (; n >= 8; a += 8, b += 8, n -= 8) {
+        uint64_t x, y;
+        memcpy(&x, a, 8);
+        memcpy(&y, b, 8);
+        if (x != y) return 0;
+    }
+    if (n >= 4) {
+        uint32_t x, y;
+        memcpy(&x, a, 4);
+        memcpy(&y, b, 4);
+        if (x != y) return 0;
+        a += 4; b += 4; n -= 4;
+    }
+    for (; n > 0; a++, b++, n--)
+        if (*a != *b) return 0;
+    return 1;
+}
+
 int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes, const int64_t *offsets,
                        int64_t count, int32_t *out_ids) {
     if (!w || w->finished || column_idx >= w->schema.num_columns ||
@@ -534,24 +555,32 @@ int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes,
 
     /* Memory-bound on the random table probe: hash INTERN_PF strings ahead and prefetch their table slot,
        and at half that distance prefetch the offsets of a hash hit (needed for the compare). */
+    /* A string that repeats the one before it (a constant column, a symbol or a side in runs) takes its id
+       after one compare: no hash, no probe (rep, set when the string's place in the ring is filled). */
     enum { INTERN_PF = 16 };
     uint64_t hring[INTERN_PF];
+    uint8_t rep[INTERN_PF];
     WDict *d = &w->dicts[column_idx];
-    for (int64_t i = 0; i < count && i < INTERN_PF; i++) {
-        int64_t len = offsets[i + 1] - offsets[i];
-        hring[i] = dict_hash(len ? bytes + offsets[i] : NULL, len) >> 32;
-        if (d->table) __builtin_prefetch(&d->table[hring[i] & d->tmask]);
-    }
+#define INTERN_FILL(A) do { \
+        const int64_t a_ = (A), alen_ = offsets[a_ + 1] - offsets[a_]; \
+        if (a_ > 0 && alen_ == offsets[a_] - offsets[a_ - 1] && \
+            text_same(bytes + offsets[a_], bytes + offsets[a_ - 1], alen_)) { \
+            hring[a_ % INTERN_PF] = hring[(a_ - 1) % INTERN_PF]; \
+            rep[a_ % INTERN_PF] = 1; \
+        } else { \
+            hring[a_ % INTERN_PF] = dict_hash(alen_ ? bytes + offsets[a_] : NULL, alen_) >> 32; \
+            rep[a_ % INTERN_PF] = 0; \
+            if (d->table) __builtin_prefetch(&d->table[hring[a_ % INTERN_PF] & d->tmask]); \
+        } \
+    } while (0)
+    for (int64_t i = 0; i < count && i < INTERN_PF; i++) INTERN_FILL(i);
     for (int64_t i = 0; i < count; i++) {
         int64_t len = offsets[i + 1] - offsets[i];
         const uint8_t *str = len ? bytes + offsets[i] : NULL;
         uint64_t h32 = hring[i % INTERN_PF];
-        if (i + INTERN_PF < count) {
-            int64_t a = i + INTERN_PF, alen = offsets[a + 1] - offsets[a];
-            uint64_t ha = dict_hash(alen ? bytes + offsets[a] : NULL, alen) >> 32;
-            hring[a % INTERN_PF] = ha;
-            if (d->table) __builtin_prefetch(&d->table[ha & d->tmask]);
-        }
+        const int same = rep[i % INTERN_PF];
+        if (i + INTERN_PF < count) INTERN_FILL(i + INTERN_PF);
+        if (same) { out_ids[i] = out_ids[i - 1]; continue; }
         if (d->table && i + INTERN_PF / 2 < count) {
             uint64_t hb = hring[(i + INTERN_PF / 2) % INTERN_PF];
             uint64_t e = d->table[hb & d->tmask];
@@ -587,6 +616,7 @@ int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes,
             j = (j + 1) & d->tmask;
         }
     }
+#undef INTERN_FILL
     return AURA_OK;
 }
 
@@ -808,7 +838,9 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 uint32_t *perm = own_order ? (uint32_t *)malloc(sizeof(uint32_t) * w->schema.num_columns) : NULL;
                 if (own_order && !perm) return AURA_ERR_NOMEM;
                 int reordered = 0;
-                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered);
+                /* not final: rows follow these, the table's size is not known and the plan gets the full sample */
+                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered,
+                                        final ? 0 : INT64_MAX);
                 if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
                 free(perm);
                 if (rc != AURA_OK) return rc;

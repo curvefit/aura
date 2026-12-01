@@ -127,14 +127,15 @@ static int extract_col_i64(const AuraColumn *sl, const AuraColIn *in, int64_t of
     return 0;
 }
 
-typedef struct { uint64_t screened, estimated, priced; } PlanWork;
+typedef struct { uint64_t screened, estimated, priced, rows; } PlanWork;
 static _Thread_local PlanWork g_plan_work; /* counts since the thread started: aura_plan_work */
 
-void aura_plan_work(uint64_t out[3]) {
+void aura_plan_work(uint64_t out[4]) {
     if (!out) return;
     out[0] = g_plan_work.screened;
     out[1] = g_plan_work.estimated;
     out[2] = g_plan_work.priced;
+    out[3] = g_plan_work.rows;
 }
 
 /* Score order-0 bit cost (entropy + escape bits) of residual array r[0..n) in <20 us! */
@@ -143,6 +144,7 @@ void aura_plan_work(uint64_t out[3]) {
    top one) plus the raw bits below it */
 static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
     if (n <= 0) return 0.0;
+    g_plan_work.rows += (uint64_t)n;
     hht_clear(ht);
     int64_t raw_bits = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -559,6 +561,7 @@ static int64_t plan_lane_bytes(const int64_t *r, const uint8_t *spc, int nsp, in
     BufW w = {0};
     int64_t len = INT64_MAX;
     g_plan_work.priced++;
+    g_plan_work.rows += (uint64_t)(m > 0 ? m : 0);
     if (enc_lane_int(&w, r, nsp ? spc : NULL, nsp, nctx > 1 ? ctx : NULL, nctx, m, 1, profile) == 0 && !w.err) len = w.len;
     free(w.data);
     return len;
@@ -2072,13 +2075,45 @@ static int plan_relation_order(const AuraSchema *s, int64_t *const *sample, cons
 /* aura_plan_auto with a reorder: when perm is not NULL and every column is AUTO without references (a writer
    that owns the column order: the typed writer), the planner may change the stored order; perm[new] = old, and
    the return tells whether it did (1) */
+/* The planner's budget. A plan is made once, from a sample of the rows it is made for (the table's rows when it
+   is planned, at most one block), and every unit of its work is one pass of one candidate over that sample: per
+   column at most 23 estimates (the own-history forms, PLAN_SCREEN_KEEP screened ones, FOLLOW), 9 lanes priced with
+   the coder, PLAN_CTX_KEEP context estimates and PLAN_CTX_TOPK context lanes priced, 62 passes; the relation
+   order, FOLLOW's count and the typed writer's price of a float32 column (two plans on four times the sample)
+   bring the worst case to about 150. The sample is one row in PLAN_SAMPLE_SHARE of the rows, so the whole search
+   is bounded by about 150 / 16, under 10 passes over the table itself whatever its size (measured: 1.1 to 1.9
+   passes per cell on tables of mixed columns, python/tests/test_write_cost.py): a table of 9,000 rows gets a
+   search of 560 rows, not the 4,096 of a full block.
+   DEBT(planner-constant): the share is a judgement, fixed by the sample a full block always had (4,096 rows of
+   65,536, PLAN_SAMPLE_MAX: a larger table keeps exactly that search); PLAN_SAMPLE_MIN keeps enough rows for the
+   lane coder's own minimums (128 rows before it looks for copies, 64 per coded stream) on a table that has them.
+   Known effect: a lane's fixed header weighs more in a smaller sample, so a reference that saves a small lane
+   looks a little better (a chain of dependent columns is about one column longer on a table of 16,000 rows). */
+#define PLAN_SAMPLE_SHARE 16
+#define PLAN_SAMPLE_MAX   4096
+#define PLAN_SAMPLE_MIN   512
+static int64_t plan_sample_rows(int64_t rows) {
+    int64_t m = rows / PLAN_SAMPLE_SHARE;
+    if (m < PLAN_SAMPLE_MIN) m = PLAN_SAMPLE_MIN;
+    if (m > PLAN_SAMPLE_MAX) m = PLAN_SAMPLE_MAX;
+    return m < rows ? m : rows;
+}
+
+/* table_rows: the rows the budget is taken from when they are more than the rows given (rows that follow the
+   first block: INT64_MAX, a table of unknown size gets the full sample; the typed writer's price of one column
+   on a part of the table: the table's rows), else 0 */
 static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
-                          const int64_t *const *group_counts, const AuraColIn *cols, uint32_t *perm, int *reordered) {
+                          const int64_t *const *group_counts, const AuraColIn *cols, uint32_t *perm, int *reordered,
+                          int64_t table_rows) {
     if (reordered) *reordered = 0;
     if (!s || !cols) return AURA_ERR_ARGS;
     int64_t span_p = parent_rows < (int64_t)s->block_target ? parent_rows : (int64_t)s->block_target;
-    int64_t mp = span_p < 4096 ? span_p : 4096;
-    int64_t win_p = (s->num_groups == 0 && span_p >= 8192) ? 1024 : 0;
+    int64_t mp = plan_sample_rows(table_rows > parent_rows ? table_rows : parent_rows);
+    if (mp > span_p) mp = span_p;
+    /* a sample that is a part of the rows is four windows spread over them (not their first rows: a session's
+       open is not its day); a book's rows (groups) are replayed from the first, so its sample is the first rows */
+    int64_t win_p = (s->num_groups == 0 && mp < span_p && mp >= 4) ? mp / 4 : 0;
+    if (win_p > 0) mp = 4 * win_p;
     int64_t mc = 0;
     if (s->num_groups > 0 && group_counts) {
         for (int64_t m = 0; m < mp; m++)
@@ -2097,8 +2132,9 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
     uint8_t  is_flag[AURA_MAX_COLUMNS] = {0};
     uint8_t  is_key[AURA_MAX_COLUMNS]  = {0};
     uint8_t  few[AURA_MAX_COLUMNS]     = {0}; /* at most two distinct values on the sample */
-    AuraMask column_deps[AURA_MAX_COLUMNS] = {{{0}}};
+    AuraMask column_deps[AURA_MAX_COLUMNS]; /* cleared below for this schema's columns (128 KB for all of them) */
     int      snap_column = -1, prc = AURA_OK;
+    memset(column_deps, 0, sizeof(AuraMask) * s->num_columns);
     for (uint32_t i = 0; i < s->num_columns; i++) if (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) snap_column = (int)i;
     if (!cand_r || !ctx_s || hht_reserve(&ht, max_n) < 0) { free(cand_r); free(ctx_s); hht_free(&ht); return AURA_ERR_NOMEM; }
 
@@ -2270,5 +2306,5 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
 
 int aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                    const int64_t *const *group_counts, const AuraColIn *cols) {
-    return plan_auto_impl(s, parent_rows, child_rows, group_counts, cols, NULL, NULL);
+    return plan_auto_impl(s, parent_rows, child_rows, group_counts, cols, NULL, NULL, 0);
 }

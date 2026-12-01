@@ -136,6 +136,19 @@ static inline int in_dec(const void *values, int64_t j, uint32_t w, int64_t *lo,
     return 1;
 }
 
+/* Every byte of s[0 .. n) is below 0x80 */
+static int ascii_only(const uint8_t *s, int64_t n) {
+    uint64_t acc = 0;
+    int64_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+        uint64_t v;
+        memcpy(&v, s + k, 8);
+        acc |= v;
+    }
+    for (; k < n; k++) acc |= s[k];
+    return !(acc & 0x8080808080808080ull);
+}
+
 /* RFC 3629 UTF-8 (no surrogates, no overlong forms, at most U+10FFFF); the index of the first bad byte or -1 */
 static int64_t utf8_bad(const uint8_t *s, int64_t n) {
     int64_t i = 0;
@@ -295,6 +308,10 @@ static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *t
         if (!emap) return AURA_ERR_NOMEM;
         for (int64_t k = 0; k <= a->dict_len; k++) emap[k] = -1;
     }
+    /* text given by offsets: a row that repeats the row before it (a constant column, the side of a book's level
+       rows, a symbol in runs) takes its id after one compare, without the hash */
+    const uint8_t *pp = NULL;
+    int64_t plen = -1, pid = 0;
     for (int64_t r = 0; r < n; r++) {
         if (in_null(a, j0 + r)) { s->ids[have + r] = 0; continue; }
         int32_t k = 0;
@@ -305,9 +322,11 @@ static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *t
         const uint8_t *p = NULL;
         int64_t len = 0;
         in_text(a, ty, j0 + r, &p, &len);
+        if (len == plen && text_same(p, pp, len)) { s->ids[have + r] = (int32_t)pid; continue; }
         int64_t id = tstage_text_id(s, p, len);
         if (id < 0) { free(emap); return AURA_ERR_NOMEM; }
         if (emap) emap[k] = id;
+        else { pp = p; plen = len; pid = id; }
         s->ids[have + r] = (int32_t)id;
     }
     free(emap);
@@ -637,16 +656,24 @@ static int typed_check_batch(const TypedIn *t, const AuraArrayIn *cols, int64_t 
                     int64_t o = in_off(a->offsets, wide, j + 1);
                     if (o < prev) return terr(AURA_ERR_ARGS, "column '%s': offsets decrease at row %lld", nm,
                                               (long long)(j - j0));
-                    if (ty->type == AURA_T_STRING && o > prev && !in_null(a, j)) {
-                        if (!a->values) return terr(AURA_ERR_ARGS, "column '%s': text offsets without bytes", nm);
-                        int64_t bad = utf8_bad((const uint8_t *)a->values + prev, o - prev);
-                        if (bad >= 0)
-                            return terr(AURA_ERR_TYPE, "column '%s': row %lld is not valid UTF-8 (byte %lld); store bytes "
-                                        "as a binary column", nm, (long long)(j - j0), (long long)bad);
-                    }
                     prev = o;
                 }
                 if (prev > first && !a->values) return terr(AURA_ERR_ARGS, "column '%s': text offsets without bytes", nm);
+                /* UTF-8: bytes that are all ASCII are valid in every row, wherever the rows are cut (one pass of
+                   8 bytes at a time instead of a walk per row); else row by row */
+                if (ty->type == AURA_T_STRING && prev > first && !ascii_only((const uint8_t *)a->values + first, prev - first)) {
+                    prev = first;
+                    for (int64_t j = j0; j < j1; j++) {
+                        int64_t o = in_off(a->offsets, wide, j + 1);
+                        if (o > prev && !in_null(a, j)) {
+                            int64_t bad = utf8_bad((const uint8_t *)a->values + prev, o - prev);
+                            if (bad >= 0)
+                                return terr(AURA_ERR_TYPE, "column '%s': row %lld is not valid UTF-8 (byte %lld); store bytes "
+                                            "as a binary column", nm, (long long)(j - j0), (long long)bad);
+                        }
+                        prev = o;
+                    }
+                }
             }
             continue;
         }
@@ -767,12 +794,18 @@ static inline double f32_for_scale(uint32_t b, double p10) {
 }
 
 /* Rows of the sample a float32 column's two representations are coded on to compare them */
-#define PRICE_SAMPLE 16384
+/* The rows a representation is priced on: four times the planner's sample of the table (16,384 rows of a full
+   block, as before the planner's budget followed the table's size; table_rows as plan_auto_impl takes it) */
+static int64_t price_sample_rows(int64_t n, int64_t table_rows) {
+    int64_t m = 4 * plan_sample_rows(table_rows > n ? table_rows : n);
+    return m < n ? m : n;
+}
 
 /* Bytes of one column alone (kind, scale, flags, logical type ty) coded as a block of n rows, the predictors
-   planned by aura_plan_auto: the price of a representation. vals: doubles (as_f64) or int64. -1 on failure. */
+   planned like a table's (table_rows: plan_auto_impl): the price of a representation. vals: doubles (as_f64) or
+   int64. -1 on failure. */
 static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, uint8_t flags, const void *vals,
-                            int as_f64, const uint8_t *nulls, int64_t n) {
+                            int as_f64, const uint8_t *nulls, int64_t n, int64_t table_rows) {
     AuraSchema *ps = (AuraSchema *)malloc(sizeof(AuraSchema));
     if (!ps) return -1;
     aura_schema_init(ps);
@@ -785,7 +818,8 @@ static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, 
     AuraColIn cin = {vals, (flags & AURA_COL_NULLABLE) ? nulls : NULL, (uint8_t)as_f64, NULL};
     BufW out = {0};
     int64_t mn = 0, mx = 0, bytes = -1;
-    if (aura_plan_auto(ps, n, 0, NULL, &cin) == AURA_OK &&
+    g_plan_work.rows += (uint64_t)(n > 0 ? n : 0); /* the rows coded below */
+    if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, table_rows) == AURA_OK &&
         encode_block(ps, NULL, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
         bytes = out.len;
     free(out.data);
@@ -837,7 +871,8 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
         uint8_t s32 = n > 0 ? aura_f32_decimal_scale(f, skip, n) : 0;
         free(f);
         if (s32 != 255 && n > 0) {
-            int64_t m = n < PRICE_SAMPLE ? n : PRICE_SAMPLE;
+            int64_t table_rows = more ? INT64_MAX : n; /* rows follow: a table of unknown size */
+            int64_t m = price_sample_rows(n, table_rows);
             double *xd = (double *)a1;
             for (int64_t r = 0; r < m; r++) {
                 uint32_t b;
@@ -847,9 +882,9 @@ static int plan_float_column(TypedIn *t, uint32_t i, int64_t n, int more, int is
             }
             uint8_t nul = (s->nulls || more) ? AURA_COL_NULLABLE : 0;
             int64_t c_dec = price_column(ty, AURA_KIND_FLOAT64, s32, (uint8_t)(nul | (p->has_nan ? AURA_COL_EXCEPTIONS : 0)),
-                                         xd, 1, s->nulls, m);
+                                         xd, 1, s->nulls, m, table_rows);
             int64_t c_bits = price_column(ty, AURA_KIND_INT64, 0, (uint8_t)(nul | AURA_COL_UNSIGNED | AURA_COL_F32), a2, 0,
-                                          s->nulls, m);
+                                          s->nulls, m, table_rows);
             if (c_dec < 0 || c_bits < 0) { free(x); free(skip); free(a1); free(a2); return AURA_ERR_NOMEM; }
             scale = c_dec <= c_bits ? s32 : 255;
         } else if (n == 0) {
