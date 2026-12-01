@@ -173,6 +173,10 @@ def measure(res: dict, reps: int, log=print) -> dict:
                 good[k] = False
                 out["filter"].setdefault("errors", {})[k] = f"{type(e).__name__}: {str(e)[:200]}"
         out["filter"]["exact_rows"] = good
+        wrong = sorted(k for k, g in good.items() if not g and k not in out["filter"].get("errors", {}))
+        if wrong:  # a read that raised is recorded above; one that returned other rows stops the run
+            raise SystemExit(f"bench: the filter read {col} == {val!r} of {res.get('id', '?')} must return {cnt:,} "
+                             f"rows and does not in: {', '.join(wrong)} (a value of another type or unit?)")
         reads = {k: v for k, v in reads.items() if good.get(k)}
         if reads:
             log(f"    filter {col} == {val!r} ({cnt:,} rows): {', '.join(reads)}")

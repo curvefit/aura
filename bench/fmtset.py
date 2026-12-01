@@ -233,17 +233,29 @@ def w_lance(t: pa.Table, path) -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 # readers: full(path, mt) -> table; column(path, mt, col) -> table; window(path, mt, ts, lo, hi, ts_type) -> table
 
+def window_bounds(lo, hi, ts_type: pa.DataType, stored: pa.DataType | None = None) -> tuple:
+    """The window's bounds as the scalars a filter on the stored time column takes. lo and hi are integers in the
+    unit of the source column (ts_type); a format may store the column in another unit (Parquet has no seconds:
+    timestamp[s] is stored as timestamp[ms]), and a bound of the wrong unit selects the wrong rows without an
+    error, so the bounds are cast to the type the file holds."""
+    if not pa.types.is_timestamp(ts_type):
+        return lo, hi
+    lo_s, hi_s = pa.scalar(lo, ts_type), pa.scalar(hi, ts_type)
+    if stored is not None and stored != ts_type:
+        lo_s, hi_s = lo_s.cast(stored), hi_s.cast(stored)
+    return lo_s, hi_s
+
+
 def _filter_window(t: pa.Table, ts: str, lo, hi, ts_type: pa.DataType) -> pa.Table:
     """Rows with lo <= ts <= hi, the way a user of a format without pushdown does it: read everything, then filter."""
     col = t[ts]
-    lo_s, hi_s = (pa.scalar(lo, ts_type), pa.scalar(hi, ts_type)) if pa.types.is_timestamp(ts_type) else (lo, hi)
+    lo_s, hi_s = window_bounds(lo, hi, ts_type, col.type)
     return t.filter(pc.and_(pc.greater_equal(col, lo_s), pc.less_equal(col, hi_s)))
 
 
-def parquet_filters(ts: str, lo: int, hi: int, ts_type: pa.DataType) -> list:
-    if pa.types.is_timestamp(ts_type):
-        return [(ts, ">=", pa.scalar(lo, ts_type)), (ts, "<=", pa.scalar(hi, ts_type))]
-    return [(ts, ">=", lo), (ts, "<=", hi)]
+def parquet_filters(ts: str, lo: int, hi: int, ts_type: pa.DataType, stored: pa.DataType | None = None) -> list:
+    lo_s, hi_s = window_bounds(lo, hi, ts_type, stored)
+    return [(ts, ">=", lo_s), (ts, "<=", hi_s)]
 
 
 def r_parquet(path: str, mt: bool, columns=None, filters=None) -> pa.Table:
@@ -339,17 +351,29 @@ class Fmt:
     cast_back: bool = True                 # cast the read table back to the source schema before the exactness check
     tags: list = field(default_factory=list)
 
+    def stored_time_type(self, path, ts: str, ts_type: pa.DataType) -> pa.DataType:
+        """The type the file at path holds for time column ts (looked up once, outside the timed read): the
+        window's bounds are built in it. Formats that filter after the read take it from the table they read."""
+        if not pa.types.is_timestamp(ts_type):
+            return ts_type
+        if self.pushdown == "parquet":
+            return pq.read_schema(path).field(ts).type
+        if self.pushdown == "lance":
+            import lance
+            return lance.dataset(path).schema.field(ts).type
+        return ts_type
+
     def read(self, path, mt: bool, columns=None, window=None):
-        """window: (ts, lo, hi, ts_type) or None."""
+        """window: (ts, lo, hi, ts_type, stored_type) or None; stored_type from stored_time_type."""
         if window is None:
             return self.reader(path, mt, columns=columns)
-        ts, lo, hi, ts_type = window
+        ts, lo, hi, ts_type, stored = window
         if self.pushdown == "parquet":
-            return self.reader(path, mt, columns=columns, filters=parquet_filters(ts, lo, hi, ts_type))
+            return self.reader(path, mt, columns=columns, filters=parquet_filters(ts, lo, hi, ts_type, stored))
         if self.pushdown == "vortex":
             return self.reader(path, mt, columns=columns, filters=vortex_range_expr(ts, lo, hi, ts_type))
         if self.pushdown == "lance":
-            lo_s, hi_s = (pa.scalar(lo, ts_type), pa.scalar(hi, ts_type)) if pa.types.is_timestamp(ts_type) else (lo, hi)
+            lo_s, hi_s = window_bounds(lo, hi, ts_type, stored)
             return self.reader(path, mt, columns=columns, filters=(pc.field(ts) >= lo_s) & (pc.field(ts) <= hi_s))
         return _filter_window(self.reader(path, mt, columns=columns), ts, lo, hi, ts_type)
 

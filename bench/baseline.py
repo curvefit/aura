@@ -605,6 +605,19 @@ def clock_reads(reads: dict, reps: int, wall_main: bool, post=None, limit: float
     return dead
 
 
+def check_same_rows(results: dict, what: str) -> None:
+    """Every format's read of the same selection returns as many rows as Aura's, or the run stops: a time for a
+    read that returned other rows (a filter built in the wrong unit returns none, quickly) is not a result."""
+    rows = {k: v["rows"] for k, v in results.items() if "rows" in v}
+    ref = next((rows[k] for k in ("aura", "aura_fold") if k in rows), None)
+    bad = {k: n for k, n in rows.items() if ref is not None and n != ref}
+    if bad:
+        raise SystemExit(f"bench: the {what} does not return the same rows in every format: Aura {ref:,}, "
+                         + ", ".join(f"{k} {n:,}" for k, n in sorted(bad.items()))
+                         + ". The selection of those formats is wrong (bounds or value of another type or unit?); "
+                         "the run stops here.")
+
+
 def window_rows_tparquet(path: str, ts: str, lo: int, hi: int) -> pa.Table:
     """tparquet has no predicate pushdown: read the time column, pick the row groups that hold the window,
     read those, filter."""
@@ -671,7 +684,7 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
             elif op == "full":
                 r[f.key] = lambda f=f, p=p: f.read(p, mt)
             elif op == "window" and w:
-                win = (ts, w["lo"], w["hi"], schema.field(ts).type)
+                win = (ts, w["lo"], w["hi"], schema.field(ts).type, f.stored_time_type(p, ts, schema.field(ts).type))
                 r[f.key] = lambda f=f, p=p, win=win: f.read(p, mt, window=win)
             elif op == "column":
                 r[f.key] = lambda f=f, p=p: f.read(p, mt, columns=[col])
@@ -711,9 +724,14 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
         if not reads:
             continue
         print(f"    {op} x{threads} threads: {', '.join(reads)}", flush=True)
-        out[op] = clock_reads(reads, reps, mt)
+        out[op] = clock_reads(reads, reps, mt, post=len if op == "window" else None)
         for k, v in out[op].items():
-            print(f"      {k}: " + (v["error"] if "error" in v else f"{v['median_s'] * 1e3:.1f} ms ({v['clock']})"), flush=True)
+            if "post" in v:
+                v["rows"] = v.pop("post")
+            print(f"      {k}: " + (v["error"] if "error" in v else f"{v['median_s'] * 1e3:.1f} ms ({v['clock']})")
+                  + (f", {v['rows']:,} rows" if "rows" in v else ""), flush=True)
+        if op == "window":
+            check_same_rows(out[op], f"window read of {res.get('id', '?')} ({ts} in [{w['lo']}, {w['hi']}])")
     if res.get("book") and "aura" in ok and not only:
         ap = ok["aura_fold" if "aura_fold" in ok else "aura"]["file"]  # a snapshot table has depth views in its opt-in book form only
         k = res["book"]["depth_full"]
