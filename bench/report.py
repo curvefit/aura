@@ -310,7 +310,7 @@ def tables(files: dict, runs: dict) -> str:
     acc = {k: r["access"] for k, r in files.items() if r.get("access")}
     if acc:
         names_a = {"parquet_zstd19": "Parquet zstd 19", "parquet_zstd19_tuned": "Parquet zstd 19 tuned", "vortex": "Vortex", "vortex_compact": "Vortex compact", "lance": "Lance", "aura": "Aura"}
-        for part, title, descr in (("random", "Random access: 1,000 random rows", "Parquet reads the row groups that hold the rows and takes them; Vortex and Lance take by row number; Aura has no read by row number and is asked for each row's time with a point read (each decoding the block that holds the row), which is what its API offers."),
+        for part, title, descr in (("random", "Random access: 1,000 random rows", "Parquet reads the row groups that hold the rows and takes them; Vortex and Lance take by row number; Aura reads by row number (`rows=`): the blocks that hold the rows are decoded whole, each once, and the rows taken."),
                                    ("filter", "One equality filter", "`filters=` (Parquet), an expression (Vortex), `filter=` (Lance), `where=` (Aura); the column and value are the ones whose share of rows is nearest 1% among the integer, text and boolean columns; every line returns the same number of rows or is not timed.")):
             out += [f"## {title}", "", descr + " One thread, files in RAM, CPU time in milliseconds.", "",
                     "| File | Filter | " + " | ".join(names_a.values()) + " | Aura / Vortex |", "| :--- | :--- | " + " | ".join("---:" for _ in names_a) + " | ---: |"]
