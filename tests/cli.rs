@@ -117,14 +117,26 @@ fn book_file(dir: &Path) -> PathBuf {
 
 #[test]
 fn help_and_version() {
-    for args in [&["--help"][..], &["-h"], &["help"], &["info", "--help"]] {
+    for args in [&["--help"][..], &["-h"], &["help"]] {
         let o = aura(args);
         assert!(o.status.success(), "{args:?}");
         assert!(stdout(&o).starts_with("Usage: aura <command>"), "{args:?}");
         assert!(stdout(&o).contains("head <file> [-n N]"));
         assert!(stdout(&o).contains("bench <file> [--threads N]"));
         assert!(!stdout(&o).contains("from-parquet"));
+        assert!(
+            !stdout(&o).contains("--relation"),
+            "the write options are in 'aura write --help'"
+        );
         assert!(stderr(&o).is_empty());
+    }
+    // a command's help: its own options
+    let o = aura(&["info", "--help"]);
+    assert!(o.status.success() && stdout(&o).starts_with("Usage: aura info <file>"));
+    for cmd in ["write", "suggest"] {
+        let o = aura(&[cmd, "--help"]);
+        assert!(o.status.success() && stdout(&o).starts_with("Usage: aura write <in> <out>"));
+        assert!(stdout(&o).contains("--relation") && stdout(&o).contains("--names a,b,c"));
     }
     for v in ["--version", "-V"] {
         let o = aura(&[v]);

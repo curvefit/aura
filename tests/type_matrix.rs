@@ -508,6 +508,22 @@ fn the_command_line_tool_writes_the_bytes_python_writes() {
     assert_eq!(sha("trades.aura"), want("trades"), "CSV in");
     cli(&["write", &p("trades.aura"), &p("trades2.aura")]);
     assert_eq!(sha("trades2.aura"), want("trades"), ".aura in");
+    // a CSV file without a header line, booleans written True / False: the same table, the same bytes
+    let body = csv(&tr)
+        .lines()
+        .skip(1)
+        .map(|l| l.replace("true", "True").replace("false", "FALSE") + "\n")
+        .collect::<String>();
+    std::fs::write(p("trades_nohead.csv"), body).unwrap();
+    let names: Vec<&str> = tr.columns().iter().map(|c| c.name()).collect();
+    cli(&[
+        "write",
+        &p("trades_nohead.csv"),
+        &p("trades3.aura"),
+        "--names",
+        &names.join(","),
+    ]);
+    assert_eq!(sha("trades3.aura"), want("trades"), "CSV without a header");
     cli(&["write", &p("quotes.csv"), &p("quotes.aura")]);
     assert_eq!(sha("quotes.aura"), want("quotes"));
 

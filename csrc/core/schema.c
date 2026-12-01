@@ -133,7 +133,7 @@ static int logical_params_ok(const AuraLogical *lg) {
 }
 
 /* Why the last validate_schema on this thread failed: the column and the rule (plan text errors name them) */
-static _Thread_local char g_schema_why[240];
+static _Thread_local char g_schema_why[320];
 static int vs_fail(const AuraSchema *s, int i, const char *rule) {
     if (i >= 0 && s && (uint32_t)i < s->num_columns)
         snprintf(g_schema_why, sizeof g_schema_why, "column '%.63s': %s", s->columns[i].name, rule);
