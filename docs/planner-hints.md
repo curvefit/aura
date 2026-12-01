@@ -12,13 +12,20 @@ back bit for bit.
 
 ## Where the planner looks, and where it can miss
 
-- **The first block only.** The plan is made when the first block (`block_size` rows, 65,536 by default; for a
-  book, messages) is full, from a sample of at most 4,096 rows in four windows of 1,024 spread over that block.
-  A first block that is not like the rest of the file (an opening snapshot of an order book, a session's first
-  minutes) gets a plan for itself. A larger `block_size` moves the windows further into the file.
-- **Fixed costs weigh more on the sample.** Every candidate is priced by the real lane coder on the 4,096 sample
-  rows. A context keeps a frequency table per class, and a keyed predictor (`key_step`, `key_state`) needs earlier
-  rows with the same key; both look worse on 4,096 rows than over a block of 65,536.
+- **A sample, then the blocks.** The plan is made when the first block (`block_size` rows, 65,536 by default;
+  for a book, messages) is full, or, when the writer discovers the plan for a table, once it holds 2^23 values
+  (8 columns: about a million rows). A sample of at most 4,096 rows in four windows of 1,024 spread over the first
+  block screens the candidates; a second stage then prices a short list per column with the real lane coder on
+  the first block and on the last full block held (the sample's choice, the choice on the same windows over that
+  later block, the candidates it rejected within 15%, the best keyed one, the best contexts) and keeps the
+  cheapest there, decode work charged, when it is also not larger. So a first block that is not like the rest (an
+  opening snapshot of an order book, a session's first minutes) no longer decides alone, and a keyed predictor or a
+  context that pays only over a block is taken. A book's columns (`write_book`) are planned from the first block's
+  sample alone, as before. What the second stage still cannot see: a candidate that is in no short list (for
+  example a context of the time column, which is stored first) and rows past the held ones.
+- **Fixed costs weigh more on the sample.** A context keeps a frequency table per class, and a keyed predictor
+  (`key_step`, `key_state`) needs earlier rows with the same key; both look worse on 4,096 rows than over a block
+  of 65,536. The second stage prices them on blocks, but only the short list.
 - **Decode work is charged.** Each predictor form and context adds instructions to every read; the planner pays
   for them at 0.02 bits per row per instruction per row (0.005 with `profile="small"`), and a candidate must also
   beat the current choice by 1%. A hand plan may choose to ignore that charge and buy size with read time.
@@ -95,7 +102,7 @@ pass it back as `plan=`.
 ## Block size and profile
 
 `block_size` sets the rows per block (messages for a book). Larger blocks compress better up to a point and make
-narrow time-range reads read more; they also move the planner's sample further into the file. `profile` sets
+narrow time-range reads read more; they also move the planner's sample and its blocks further into the file. `profile` sets
 the encoder's effort. Measured on six public tuning files (the bench set, `t01`, `t02`, `t03`, `t09`, `t13`,
 `t21`, written from their tables, 2026-12-01): `small` took 1.4-1.9x the write time of `default` and was 0.1-12%
 smaller on four of them and 0.9-1.5% larger on two; `fast` was within 2% of `default`. `small` is not always
