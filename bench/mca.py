@@ -104,7 +104,7 @@ def main() -> None:
     ap.add_argument("--cpu", default="znver3", help="llvm-mca -mcpu (this machine: Ryzen 7 5800X is Zen 3)")
     ap.add_argument("--out", default=str(HERE / "results" / "mca"))
     ap.add_argument("--cc", default="gcc")
-    ap.add_argument("--only", nargs="*", help="labels of TARGETS to run (default: all)")
+    ap.add_argument("--only", nargs="*")  # labels of TARGETS to run (default: all)
     a = ap.parse_args()
     mca = shutil.which("llvm-mca")
     if not mca:
