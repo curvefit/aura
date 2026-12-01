@@ -119,9 +119,10 @@ static int enc_lane_bytes16(BufW *w, const uint8_t *b16, int64_t n) {
    checks already failed). */
 enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
 
-/* Symbols of an alphabet wider than 256 (docs/SPEC.md 6.4): either coder may hold them. Both are written and
-   the smaller is kept (CODER_IL32 on a tie: it decodes about five times faster and takes the lane's contexts).
-   The coder byte and the stream go to lw; -1 when neither could be written (lw->err set when out of memory). */
+/* Symbols that either coder may hold (docs/SPEC.md 6.4: a lane's alphabet wider than 256, or a cold stream of at
+   least 64 items). Both are written and the smaller is kept (CODER_IL32 on a tie: it decodes about five times
+   faster and takes the lane's contexts). The coder byte and the stream go to lw; -1 when neither could be written
+   (lw->err set when out of memory). */
 /* The single-stream coder decodes 25.6 more instructions per item than the 32-way coder (measured on x86-64, AVX2
    pass: t08's three lanes of more than 256 symbols, 171,509 items, whole read 292.2 -> 255.2 instructions per row
    when they are coded 32 ways, for 732 bytes more). It is chosen only where it saves more than that work is worth at
@@ -786,15 +787,11 @@ replan:
             int S_cold = S_tot - H_hot;
             if (S_cold == 1) {
                 bw_u8(&lw, 3); /* single cold symbol = 0 */
-            } else if (ncold >= 64 && S_cold > 256) {
-                if (enc_syms_wide(&lw, csym, ncold, S_cold, NULL, 1, profile) < 0) {
-                    free(hsym); free(csym); free(raw_w.data);
-                    if (lw.err) { out_w->err = lw.err; goto out; }
-                    goto fallback_raw64;
-                }
             } else if (ncold >= 64) {
-                bw_u8(&lw, CODER_IL32);
-                if (enc_rans_il32(&lw, csym, ncold, S_cold, NULL, 1, 0) < 0) {
+                /* Both coders are written for a cold stream of any alphabet: how many items are cold depends on the
+                   values, and the 32-way coder's fixed cost (32 states and its tables, over 100 bytes) on a stream
+                   of 64 items made one more cold item cost the block over 100 bytes. */
+                if (enc_syms_wide(&lw, csym, ncold, S_cold, NULL, 1, profile) < 0) {
                     free(hsym); free(csym); free(raw_w.data);
                     if (lw.err) { out_w->err = lw.err; goto out; }
                     goto fallback_raw64;

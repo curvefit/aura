@@ -93,7 +93,39 @@ def test_one_value_not_of_the_form_is_an_exception(form, where):
         assert _col(b)["storage"] == storage, (bad, _col(b))
         assert aura.read(b)["s"].tolist() == v
         assert aura.read(b, as_arrow=True)["s"].to_pylist() == v
-        assert len(b) - len(clean) < 64 + len(bad), (bad, len(b), len(clean))  # only the exception costs
+        assert len(b) - len(clean) < _ONE_EXCEPTION + len(bad), (bad, len(b), len(clean))
+
+
+# What one exception adds to a file besides its own bytes. It is not a bound the format states, it is what these
+# files pay, the largest seen over 100 draws of every form being 61 bytes:
+#   - the column's dictionary record goes from 1 byte (empty) to one entry: count, total, body length, a chunk of
+#     three lanes (prefix, length, suffix bytes with their coder table) and the CRC, 37 bytes for a 3-byte text;
+#   - the block's exception lanes (count, row gaps, ids): 8 bytes more;
+#   - the block's value lane: the row repeats the value before it, so its difference 0 and the next row's
+#     difference (two steps in one) can each be a new escape class, 2 bytes each plus their symbols.
+# Nothing else may move: not the plan, not another block, not a coder.
+_ONE_EXCEPTION = 64
+
+
+@pytest.mark.parametrize("where", ["first block", "later block"])
+def test_one_exception_costs_the_same_in_every_draw(where):
+    """One value not of the form cost up to 400 bytes on some draws: the 32-way coder was always used for a cold
+    stream of 64 or more symbols, at a fixed cost of over 100 bytes, so one more cold symbol (the exception's
+    difference 0) made its block that much larger, and in the first block made the planner take another predictor
+    for the whole column. The cold stream now keeps the smaller coder (docs/SPEC.md 6.4)."""
+    at = 17 if where == "first block" else 3 * BS + 5
+    for seed in range(30):
+        vals = _ints(seed=seed)
+        clean = _write(vals)
+        full = [b["len"] for b in capi.parse(clean, 0)["blocks"][:-1]]
+        # blocks of the same number of rows from the same distribution: without the coder's cliff they differ by
+        # 16 bytes at most over 100 draws
+        assert max(full) - min(full) < 32, (seed, full)
+        v = list(vals)
+        v[at] = "1e5"
+        b = _write(v)
+        assert _col(b)["predictor"] == _col(clean)["predictor"] == "step", seed
+        assert len(b) - len(clean) < _ONE_EXCEPTION + 3, (seed, len(b), len(clean))
 
 
 @pytest.mark.parametrize("form", sorted(FORMS))
