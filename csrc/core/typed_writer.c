@@ -1136,7 +1136,7 @@ static int64_t price_column(const AuraLogical *ty, uint8_t kind, uint8_t scale, 
     BufW out = {0};
     int64_t mn = 0, mx = 0, bytes = -1;
     g_plan_work.rows += (uint64_t)(n > 0 ? n : 0); /* the rows coded below */
-    if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, NULL, NULL, table_rows) == AURA_OK &&
+    if (plan_auto_impl(ps, n, 0, NULL, &cin, NULL, NULL, NULL, NULL, table_rows, 0) == AURA_OK &&
         encode_block(ps, NULL, NULL, NULL, NULL, n, 0, NULL, &cin, 0, 0, &out, &mn, &mx) == AURA_OK)
         bytes = out.len;
     free(out.data);
@@ -2213,7 +2213,18 @@ static int typed_apply_order(TypedIn *t, const uint32_t *perm) {
     return AURA_OK;
 }
 
-/* Plan from the staged rows (at most block_rows of them: the plan sample), code them and drop them */
+/* The rows held before the plan is made: a table that is planned by discovery holds more than its first block, so the
+   planner's second stage prices its short list on a block past a first block that may not be like the rest (an
+   opening snapshot, a session's first minutes): PLAN_HOLD_VALUES values over its columns, at least one block. The
+   same rows are held however the batches split them, so the plan does not depend on the split. A saved plan, no
+   discovery and a book (which holds every row) plan from the first block. */
+#define PLAN_HOLD_VALUES (1 << 23) /* memory bound: 64 MiB of converted int64 values held before the first block */
+static int64_t typed_hold_rows(const TypedIn *t) {
+    const int64_t b = (int64_t)t->block_rows, h = t->n ? (int64_t)(PLAN_HOLD_VALUES / t->n) : b;
+    return t->saved || t->no_discover || t->hold_all || h <= b ? b : h;
+}
+
+/* Plan from the staged rows (the types from the first block_rows of them, the plan from all), code them and drop them */
 static int typed_plan_and_flush(AuraWriter *w, int more) {
     TypedIn *t = w->typed;
     int64_t n = t->st_rows < (int64_t)t->block_rows ? t->st_rows : (int64_t)t->block_rows;
@@ -2222,7 +2233,10 @@ static int typed_plan_and_flush(AuraWriter *w, int more) {
     AuraArrayIn *sa = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
     if (!sa) return terr(AURA_ERR_NOMEM, "out of memory");
     tstage_arrays(t, sa);
-    rc = typed_feed(w, sa, 0, t->st_rows);
+    /* more than a block held: the rows go in as one batch, so the planner's second stage sees all of them */
+    w->plan_span = t->st_rows > (int64_t)t->block_rows ? t->st_rows : 0;
+    rc = w->plan_span ? typed_feed_chunk(w, sa, 0, t->st_rows) : typed_feed(w, sa, 0, t->st_rows);
+    w->plan_span = 0;
     free(sa);
     for (uint32_t i = 0; i < t->n; i++) tstage_free(&t->st[i]);
     t->st_rows = 0;
@@ -2246,8 +2260,8 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
         return AURA_OK;
     }
     if (!t->planned) {
-        /* hold the first block_rows rows; the plan waits until a row beyond them arrives, or finish */
-        int64_t take = (int64_t)t->block_rows - t->st_rows;
+        /* hold the first typed_hold_rows rows; the plan waits until a row beyond them arrives, or finish */
+        int64_t take = typed_hold_rows(t) - t->st_rows;
         if (take > rows) take = rows;
         rc = tstage_append(t, cols, 0, take);
         if (rc != AURA_OK) return (w->failed = terr(rc, "out of memory"));
