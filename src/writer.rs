@@ -872,7 +872,7 @@ pub fn write_with(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) ->
 
 /// [`write_with`] for a flat batch, returning what the writer chose.
 pub fn write_report(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) -> Result<Report> {
-    let mut work0 = [0u64; 3];
+    let mut work0 = [0u64; 4];
     unsafe { ffi::aura_plan_work(work0.as_mut_ptr()) };
     let mut w = Writer::open(path, opts)?;
     w.write_batch(batch)?;
@@ -884,7 +884,7 @@ pub fn write_report(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) 
 
 /// What the writer would choose for `batch`, without writing a file: [`Report::text`].
 pub fn suggest(batch: &Batch, opts: &WriteOptions) -> Result<Report> {
-    let mut work0 = [0u64; 3];
+    let mut work0 = [0u64; 4];
     unsafe { ffi::aura_plan_work(work0.as_mut_ptr()) };
     let mut w = Writer::open_memory(opts)?;
     w.write_batch(batch)?;
@@ -895,16 +895,14 @@ pub fn suggest(batch: &Batch, opts: &WriteOptions) -> Result<Report> {
 }
 
 /// The report of a finished writer (its Drop closes it).
-fn report_of(w: &Writer, work0: [u64; 3]) -> Result<Report> {
+fn report_of(w: &Writer, work0: [u64; 4]) -> Result<Report> {
     let mut p = ptr::null_mut();
     let rc = unsafe { ffi::aura_writer_suggest(w.ptr, &mut p) };
     w.check_core(rc, "cannot describe")?;
     let text = take_text(p);
-    let mut work = [0u64; 3];
-    unsafe { ffi::aura_plan_work(work.as_mut_ptr()) };
-    for k in 0..3 {
-        work[k] -= work0[k];
-    }
+    let mut now = [0u64; 4]; // aura_plan_work fills four counters; the report keeps the first three
+    unsafe { ffi::aura_plan_work(now.as_mut_ptr()) };
+    let work = [now[0] - work0[0], now[1] - work0[1], now[2] - work0[2]];
     let plan = text
         .lines()
         .filter(|l| !l.starts_with('#'))

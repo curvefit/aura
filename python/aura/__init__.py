@@ -641,7 +641,7 @@ def suggest_book(
 
 def _write_impl(path: Any, data: Any, report: bool = False, **options: Any) -> Any:
     lib = load_lib()
-    work0 = (ctypes.c_uint64 * 3)()
+    work0 = (ctypes.c_uint64 * 4)()  # aura_plan_work fills four counters
     lib.aura_plan_work(work0)
     w = Writer(path, **options)
     try:
@@ -652,7 +652,7 @@ def _write_impl(path: Any, data: Any, report: bool = False, **options: Any) -> A
         raise
     if not report:
         return out
-    work = (ctypes.c_uint64 * 3)()
+    work = (ctypes.c_uint64 * 4)()
     lib.aura_plan_work(work)
     rep = dict(w.report or {})
     # the planner's work for this file, counted by the core: candidates screened, candidates priced, values read
