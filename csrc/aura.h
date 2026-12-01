@@ -1175,8 +1175,8 @@ const int64_t      *aura_result_level_counts(const AuraResult *r, uint32_t g); /
 const uint8_t      *aura_result_groups(const AuraResult *r);     /* TABLE view of a book: the group of every row */
 void                aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t *b1); /* the blocks it read */
 void                aura_result_free(AuraResult *r);
-/* Blocks decoded by aura_read and aura_file_read_blocks in this process since it started, on every thread (a
-   test's check of how much a read touched) */
+/* Blocks decoded by the reads and scans of this process since it started, on every thread (a test's check of how
+   much a read touched) */
 uint64_t            aura_blocks_decoded(void);
 
 /* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); the result is

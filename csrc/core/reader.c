@@ -1107,13 +1107,15 @@ struct AuraScanner {
     pthread_cond_t  cv_ready;
 };
 
-static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlockBuf *buf, WorkerScratch *ws) {
-    const AuraFile *f = sc->file;
+/* Block block_idx decoded into buf (its buffers grown to the block), the columns of want_mask; exec_mask: those
+   and the columns they are predicted from (aura_file_deps_mask) */
+static int block_decode_into(const AuraFile *f, int64_t block_idx, const AuraMask *exec_mask, const AuraMask *want_mask,
+                             int verify_crc, AuraBlockBuf *buf, WorkerScratch *ws) {
     const AuraBlockInfo *bi = &f->blocks[block_idx];
     int rc = block_buf_ensure(buf, &f->schema, bi->parent_rows, bi->child_rows);
     if (rc != AURA_OK) return rc;
     const uint8_t *bptr = f->data + bi->offset;
-    if (sc->verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
+    if (verify_crc && aura_crc32(bptr, (int64_t)bi->len, 0) != bi->crc32)
         return AURA_ERR_CRC;
 
     AuraColOut outs[AURA_MAX_COLUMNS] = {0};
@@ -1123,14 +1125,19 @@ static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlo
         outs[i].out_is_f64 = buf->col_is_f64[i];
         outs[i].hi         = buf->hi[i];
     }
+    __atomic_fetch_add(&g_blocks_decoded, 1, __ATOMIC_RELAXED);
     rc = decode_block_isa(&f->schema, f->str_count, ws, bptr, (int64_t)bi->len,
                       bi->parent_rows, bi->child_rows, bi->child_row0, 0, 0,
-                      &sc->exec_mask, &sc->want_mask, outs, buf->group_counts, NULL, 0);
+                      exec_mask, want_mask, outs, buf->group_counts, NULL, 0);
     if (rc == AURA_OK) {
         buf->parent_rows = bi->parent_rows;
         buf->child_rows  = bi->child_rows;
     }
     return rc;
+}
+
+static int scanner_decode_into(const AuraScanner *sc, int64_t block_idx, AuraBlockBuf *buf, WorkerScratch *ws) {
+    return block_decode_into(sc->file, block_idx, &sc->exec_mask, &sc->want_mask, sc->verify_crc, buf, ws);
 }
 
 static void *scanner_worker_main(void *arg) {
