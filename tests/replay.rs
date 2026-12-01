@@ -1,7 +1,7 @@
 //! Replay arrays through the crate (`File::replay`) and the one-by-one `Step`: every row's best bid and ask
 //! (number and size) against a plain scan of the book, and every message's book against the depth view.
 
-use aura::{Batch, Column, File, Indexes, Schema, Sizes, Step, StepV, Value, Writer};
+use aura::{Batch, Column, File, Indexes, Schema, Sizes, Step, StepV, Tops, Value, Writer};
 
 /// A book of `n` messages with snapshot messages, empties of the best and repeated levels (a small LCG)
 fn book(n: usize, seed: u64) -> File {
@@ -314,5 +314,145 @@ fn values_step_matches_a_plain_scan_of_one_book_per_value() {
                 format!("{:?}{:?}{:?}", b.index, b.size, b.start)
             );
         }
+    }
+}
+
+type Top = (u32, u32, i64, i64);
+
+fn tops_of(out: &Tops) -> Vec<Top> {
+    let wide = |s: Sizes<'_>| match s {
+        Sizes::U32(v) => v.iter().map(|&x| x as i64).collect::<Vec<_>>(),
+        Sizes::I64(v) => v.to_vec(),
+    };
+    let (q0, q1) = (wide(out.bid_size()), wide(out.ask_size()));
+    (0..out.len())
+        .map(|i| (out.bid_index()[i], out.ask_index()[i], q0[i], q1[i]))
+        .collect()
+}
+
+/// The calls for backtest logic (`Replay::book`) against the one-by-one `Step`: the top after every message, the
+/// rows that changed the top, and the top at a list of times.
+#[test]
+fn calls_for_backtest_logic_match_the_step() {
+    for seed in 1..4u64 {
+        let f = book(3000, seed);
+        let r = f.replay(1).unwrap();
+        let (mut bm, mut bc, mut ba) = (r.book().unwrap(), r.book().unwrap(), r.book().unwrap());
+        let (mut out, mut book_mem) = (Tops::new(), Vec::new());
+        let mut by_message: Vec<(usize, Top)> = Vec::new(); // (block, top) after every message of the read
+        let mut first: Option<Top> = None;
+        for (bi, b) in r.blocks().enumerate() {
+            let (ix, sz) = match (b.index, b.size) {
+                (Indexes::U16(i), Sizes::U32(s)) => (i, s),
+                other => panic!("seed {seed}: widths {other:?}"),
+            };
+            // the Step: the top after every row (a message's last row: after its clears) and after every message
+            let mut s = Step::start(&b, std::mem::take(&mut book_mem)).unwrap();
+            // the calls give an empty bid side the number `bid_levels`, the step gives it `levels`
+            let top = |s: &Step| {
+                (
+                    s.bid.min(b.bid_levels) as u32,
+                    s.ask as u32,
+                    s.bid_size as i64,
+                    s.ask_size as i64,
+                )
+            };
+            let start = top(&s);
+            first.get_or_insert(start);
+            let (mut rows, mut msgs, mut row_group, mut ends) = (vec![], vec![], vec![], vec![]);
+            let (mut row, mut ci) = (0usize, 0usize);
+            for (g, &gr) in b.group_rows.iter().enumerate() {
+                for _ in 0..gr {
+                    s.step(ix[row] as usize, sz[row]);
+                    rows.push(top(&s));
+                    row_group.push(g as u32);
+                    row += 1;
+                }
+                let c0 = ci;
+                while ci < b.clear_group.len() && b.clear_group[ci] as usize == g {
+                    ci += 1;
+                }
+                if ci > c0 {
+                    s.clear(&b.clear_index[c0..ci]);
+                    assert!(gr > 0, "seed {seed}: a clearing message without rows");
+                    *rows.last_mut().unwrap() = top(&s);
+                }
+                msgs.push(top(&s));
+                ends.push(row as i64);
+                by_message.push((bi, top(&s)));
+            }
+            book_mem = s.book;
+            // once per message, 7 messages a call
+            let (mut got, mut got_ends) = (vec![], vec![]);
+            while got.len() < msgs.len() {
+                let k = bm.messages(7, &mut out).unwrap();
+                assert!(
+                    k > 0 && k == out.len() && out.block() == bi,
+                    "seed {seed} block {bi}"
+                );
+                got.extend(tops_of(&out));
+                got_ends.extend_from_slice(out.row_end());
+            }
+            assert!(
+                got == msgs && got_ends == ends,
+                "seed {seed} block {bi}: tops per message"
+            );
+            // the rows that changed the top, 100 rows a call
+            let (mut done, mut listed) = (0usize, 0usize);
+            while done < rows.len() {
+                let k = bc.changes(100, false, &mut out).unwrap();
+                assert!(k > 0 && out.block() == bi, "seed {seed} block {bi}");
+                let want: Vec<usize> = (done..done + k)
+                    .filter(|&i| rows[i] != if i > 0 { rows[i - 1] } else { start })
+                    .collect();
+                let got: Vec<usize> = out.row().iter().map(|&x| x as usize).collect();
+                assert_eq!(got, want, "seed {seed} block {bi}: changed rows");
+                let want_tops: Vec<Top> = want.iter().map(|&i| rows[i]).collect();
+                let want_groups: Vec<u32> = want.iter().map(|&i| row_group[i]).collect();
+                assert!(
+                    tops_of(&out) == want_tops && out.group() == want_groups,
+                    "seed {seed} block {bi}"
+                );
+                done += k;
+                listed += want.len();
+            }
+            assert!(
+                listed > 0 && listed < rows.len(),
+                "seed {seed} block {bi}: {listed} changed rows"
+            );
+        }
+        assert_eq!(bm.messages(7, &mut out).unwrap(), 0);
+        assert_eq!(bc.changes(7, true, &mut out).unwrap(), 0);
+        // the top at times: message m has time 2 * m; asks every 3 from before the first to after the last
+        let n = by_message.len() as i64;
+        let clock: Vec<i64> = (0..n).map(|m| 2 * m).collect();
+        let asks: Vec<i64> = (-2..n).flat_map(|i| [3 * i, 3 * i]).collect();
+        let mut a = 0usize;
+        while a < asks.len() {
+            let k = ba.at(&clock, &asks[a..], &mut out).unwrap();
+            assert!(
+                matches!(out.bid_size(), Sizes::I64(_)),
+                "sizes of at are 64-bit"
+            );
+            for (i, got) in tops_of(&out).into_iter().enumerate() {
+                let t = asks[a + i];
+                let want = if t < 0 {
+                    (0, first.unwrap())
+                } else {
+                    by_message[(t / 2).min(n - 1) as usize]
+                };
+                assert_eq!(
+                    (out.block(), got),
+                    want,
+                    "seed {seed}: ask {} at time {t}",
+                    a + i
+                );
+            }
+            a += k;
+        }
+        assert!(
+            ba.at(&clock[1..], &asks, &mut out).is_err(),
+            "a clock of the wrong length"
+        );
     }
 }

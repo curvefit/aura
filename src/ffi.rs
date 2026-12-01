@@ -478,6 +478,32 @@ pub struct AuraFileInfo {
 pub enum AuraResult {}
 pub enum AuraScan {}
 
+/// The outputs of the replay calls for backtest logic (`AuraTops` of aura.h).
+#[repr(C)]
+pub struct AuraTops {
+    pub bid_index: *mut u32,
+    pub ask_index: *mut u32,
+    pub bid_size: *mut c_void,
+    pub ask_size: *mut c_void,
+    pub bid_src: *mut i32,
+    pub ask_src: *mut i32,
+}
+
+/// The position and best of a stepped replay book (`AuraBest` of aura.h).
+#[repr(C)]
+#[derive(Default)]
+pub struct AuraBest {
+    pub block: i64,
+    pub row: i64,
+    pub group: i64,
+    pub bid_index: i64,
+    pub ask_index: i64,
+    pub bid_price: i64,
+    pub bid_size: i64,
+    pub ask_price: i64,
+    pub ask_size: i64,
+}
+
 /// `aura_file_read_replay` flag: decode the message columns too.
 pub const AURA_REPLAY_GROUP_COLUMNS: u32 = 0x1;
 /// `aura_file_read_replay` flag: only the first value per level (the quantity).
@@ -625,6 +651,32 @@ extern "C" {
     pub fn aura_replay_value_column(r: *const c_void, j: i32) -> i32;
     pub fn aura_replay_column_state(r: *const c_void, column: u32) -> c_int;
     pub fn aura_replay_free(r: *mut c_void);
+    pub fn aura_replay_book_open(r: *const c_void, out: *mut *mut c_void) -> c_int;
+    pub fn aura_replay_book_close(b: *mut c_void);
+    pub fn aura_replay_book_best(b: *const c_void, out: *mut AuraBest) -> c_int;
+    pub fn aura_replay_book_messages(
+        b: *mut c_void,
+        n: i64,
+        out: *const AuraTops,
+        row_end: *mut i64,
+    ) -> i64;
+    pub fn aura_replay_book_changes(
+        b: *mut c_void,
+        n: i64,
+        levels_only: c_int,
+        out: *const AuraTops,
+        row: *mut u32,
+        group: *mut u32,
+        changes: *mut i64,
+    ) -> i64;
+    pub fn aura_replay_book_at(
+        b: *mut c_void,
+        message_time: *const i64,
+        times: *const i64,
+        n: i64,
+        out: *const AuraTops,
+        block: *mut i64,
+    ) -> i64;
 
     pub fn aura_f64_decimal_scale(x: *const f64, nulls: *const u8, n: i64) -> u8;
     pub fn aura_f32_decimal_scale(x: *const f32, nulls: *const u8, n: i64) -> u8;

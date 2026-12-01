@@ -205,6 +205,228 @@ impl Replay {
     }
 }
 
+/// The answers of a call for backtest logic ([`ReplayBook`]; docs/replay.md, "Calls for backtest logic"): arrays
+/// the caller keeps and hands to every call (they grow to the largest call and are then reused). After a call
+/// they hold [`Tops::len`] tops of block [`Tops::block`]: the level number of the best bid and of the best ask
+/// (`bid_levels` / `levels` of the block for an empty side) and the size at each (0 for an empty side).
+#[derive(Debug, Default)]
+pub struct Tops {
+    len: usize,
+    block: usize,
+    wide: bool,
+    bid_index: Vec<u32>,
+    ask_index: Vec<u32>,
+    bid_size: Vec<i64>,
+    ask_size: Vec<i64>,
+    bid_src: Vec<i32>,
+    ask_src: Vec<i32>,
+    row: Vec<u32>,
+    group: Vec<u32>,
+    row_end: Vec<i64>,
+}
+
+fn sizes(v: &[i64], n: usize, wide: bool) -> Sizes<'_> {
+    if wide {
+        Sizes::I64(&v[..n])
+    } else {
+        // the core wrote n 32-bit sizes into the front of the 64-bit array (n <= v.len())
+        Sizes::U32(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u32, n) })
+    }
+}
+
+impl Tops {
+    /// Empty arrays.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The tops the last call wrote.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when the last call wrote no top.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The block the tops belong to (their level numbers are numbers of this block).
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    /// The level number of the best bid of every top.
+    pub fn bid_index(&self) -> &[u32] {
+        &self.bid_index[..self.len]
+    }
+
+    /// The level number of the best ask of every top.
+    pub fn ask_index(&self) -> &[u32] {
+        &self.ask_index[..self.len]
+    }
+
+    /// The size at the best bid: the block's width, 64 bits after [`ReplayBook::at`].
+    pub fn bid_size(&self) -> Sizes<'_> {
+        sizes(&self.bid_size, self.len, self.wide)
+    }
+
+    /// The size at the best ask.
+    pub fn ask_size(&self) -> Sizes<'_> {
+        sizes(&self.ask_size, self.len, self.wide)
+    }
+
+    /// A read with several values: the source of the best bid ([`Value::at`]); empty for one value.
+    pub fn bid_src(&self) -> &[i32] {
+        &self.bid_src[..self.len.min(self.bid_src.len())]
+    }
+
+    /// A read with several values: the source of the best ask.
+    pub fn ask_src(&self) -> &[i32] {
+        &self.ask_src[..self.len.min(self.ask_src.len())]
+    }
+
+    /// After [`ReplayBook::changes`]: the row (within the block) of every top.
+    pub fn row(&self) -> &[u32] {
+        &self.row[..self.len.min(self.row.len())]
+    }
+
+    /// After [`ReplayBook::changes`]: the message (group within the block) of every top's row.
+    pub fn group(&self) -> &[u32] {
+        &self.group[..self.len.min(self.group.len())]
+    }
+
+    /// After [`ReplayBook::messages`]: the block's rows applied after every message.
+    pub fn row_end(&self) -> &[i64] {
+        &self.row_end[..self.len.min(self.row_end.len())]
+    }
+
+    fn room(&mut self, n: usize, src: bool) -> ffi::AuraTops {
+        for v in [
+            &mut self.bid_index,
+            &mut self.ask_index,
+            &mut self.row,
+            &mut self.group,
+        ] {
+            if v.len() < n {
+                v.resize(n, 0);
+            }
+        }
+        for v in [&mut self.bid_size, &mut self.ask_size, &mut self.row_end] {
+            if v.len() < n {
+                v.resize(n, 0);
+            }
+        }
+        if src && self.bid_src.len() < n {
+            self.bid_src.resize(n, 0);
+            self.ask_src.resize(n, 0);
+        }
+        let null = std::ptr::null_mut();
+        ffi::AuraTops {
+            bid_index: self.bid_index.as_mut_ptr(),
+            ask_index: self.ask_index.as_mut_ptr(),
+            bid_size: self.bid_size.as_mut_ptr() as *mut c_void,
+            ask_size: self.ask_size.as_mut_ptr() as *mut c_void,
+            bid_src: if src { self.bid_src.as_mut_ptr() } else { null },
+            ask_src: if src { self.ask_src.as_mut_ptr() } else { null },
+        }
+    }
+}
+
+/// The book of a [`Replay`] stepped by the core ([`Replay::book`]): the calls for backtest logic of
+/// docs/replay.md. A call works inside one block and stops at its end; 0 comes back at the end of the read.
+pub struct ReplayBook<'a> {
+    ptr: *mut c_void,
+    replay: &'a Replay,
+}
+
+impl Drop for ReplayBook<'_> {
+    fn drop(&mut self) {
+        unsafe { ffi::aura_replay_book_close(self.ptr) }
+    }
+}
+
+impl ReplayBook<'_> {
+    fn done(&self, ret: i64, len: i64, wide: bool, out: &mut Tops) -> Result<usize> {
+        if ret < 0 {
+            return Err(Error::from_code(ret as c_int));
+        }
+        let mut pos = ffi::AuraBest::default();
+        check(unsafe { ffi::aura_replay_book_best(self.ptr, &mut pos) })?;
+        out.len = len as usize;
+        out.block = pos.block as usize;
+        out.wide = wide
+            || self
+                .replay
+                .block(out.block)
+                .is_some_and(|b| matches!(b.size, Sizes::I64(_)));
+        Ok(ret as usize)
+    }
+
+    fn src(&self) -> bool {
+        self.replay.value_names.len() > 1
+    }
+
+    /// The top after each of the next `n` messages of the block (`aura_replay_book_messages`), with
+    /// [`Tops::row_end`]. Returns the messages applied.
+    pub fn messages(&mut self, n: usize, out: &mut Tops) -> Result<usize> {
+        let t = out.room(n, self.src());
+        let k = unsafe {
+            ffi::aura_replay_book_messages(self.ptr, n as i64, &t, out.row_end.as_mut_ptr())
+        };
+        self.done(k, k, false, out)
+    }
+
+    /// The next `n` rows of the block: the rows after which the top differs from the top before the row
+    /// (`aura_replay_book_changes`; `levels_only`: the best numbers alone), with [`Tops::row`] and
+    /// [`Tops::group`]. Returns the rows applied; [`Tops::len`] is the number of rows listed.
+    pub fn changes(&mut self, n: usize, levels_only: bool, out: &mut Tops) -> Result<usize> {
+        let t = out.room(n, self.src());
+        let mut changed = 0i64;
+        let k = unsafe {
+            ffi::aura_replay_book_changes(
+                self.ptr,
+                n as i64,
+                levels_only as c_int,
+                &t,
+                out.row.as_mut_ptr(),
+                out.group.as_mut_ptr(),
+                &mut changed,
+            )
+        };
+        self.done(k, changed, false, out)
+    }
+
+    /// The top as of each of the sorted `times`: after the last message whose time (`message_time`, one entry
+    /// per message of the read) is at or before it (`aura_replay_book_at`). Answers the times the block
+    /// settles and returns their count: go on with the rest of `times`. Sizes are 64-bit here.
+    pub fn at(&mut self, message_time: &[i64], times: &[i64], out: &mut Tops) -> Result<usize> {
+        if message_time.len() != unsafe { ffi::aura_replay_groups(self.replay.ptr) } as usize {
+            return Err(Error::from_code(ffi::AURA_ERR_ARGS));
+        }
+        let t = out.room(times.len(), self.src());
+        let k = unsafe {
+            ffi::aura_replay_book_at(
+                self.ptr,
+                message_time.as_ptr(),
+                times.as_ptr(),
+                times.len() as i64,
+                &t,
+                std::ptr::null_mut(),
+            )
+        };
+        self.done(k, k, true, out)
+    }
+}
+
+impl Replay {
+    /// A book positioned before the first row of the read, for the calls for backtest logic.
+    pub fn book(&self) -> Result<ReplayBook<'_>> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        check(unsafe { ffi::aura_replay_book_open(self.ptr, &mut ptr) })?;
+        Ok(ReplayBook { ptr, replay: self })
+    }
+}
+
 impl File {
     /// The replay arrays of every block of an order-book file (written as a book; see docs/replay.md),
     /// decoded on `threads` threads (0: automatic), with every value per level the file stores per level. The

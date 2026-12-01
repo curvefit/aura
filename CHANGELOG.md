@@ -70,6 +70,25 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ### API
 
+- Calls for backtest logic on the replay book (docs/replay.md, "Calls for backtest logic"; no format change).
+  `aura_replay_book_messages` writes the top of the book (both best indexes and the sizes there; for a read with
+  several values also the sources) once per message, at the message's end. `aura_replay_book_changes` writes the
+  packed list of rows after which the top changed, with the new top (best indexes only on request; the message of
+  each row if asked). `aura_replay_book_at` gives the top as of each of a sorted list of times, against one time
+  per message of the read. The three write into arrays the caller owns (`AuraTops`), allocate nothing per call,
+  work on the same book object as the stepping calls (calls of any kind can be mixed in one pass), stay inside one
+  block per call, and give the same answers with every instruction set. Python: `aura.ReplayBook(rep)` with
+  `messages()`, `changes()` and `at()`; Rust: `Replay::book()` gives a `ReplayBook`, answers in a reusable `Tops`.
+  Measured on the public update book t12 (cycles per update row, loaded machine): the calls alone 5.7 per
+  message, 7.2 to 7.5 for the changed rows (9.6 with the message of each row), 6.3 to 8.5 at times (an ask every
+  8 messages to every message). With the scenarios' toy strategy on top, the per-message form runs 8.4 to 8.5
+  against 12.1 to 13.0 for the inline-step loop it replaces, the changed-rows form 13.2 to 13.4 against 18.2 to
+  19.0, and the at-times form wins at asks every 1 s and 100 ms and loses at 1 ms, where the asks outnumber the
+  update rows. `aura_replay_book_rows` and the inline step are unchanged in instructions. Benchmarks:
+  `bench/book_step.c` times the calls; `bench/replay_scenarios.c` has them as library forms of scenarios 3c, 3d
+  and 3f, and the many-symbols scenario gains merged and prefetching forms (docs/replay.md, "Many symbols in one
+  pass"; its optimised DBN loop with offsets started every symbol at the first message, now at its own);
+  `bench/mca.py` covers the new loops (`--only`). A library call for a merged stream of many symbols is not built.
 - What a first user tripped over (blind test 1). A book's time candidates include a float column of seconds
   with fractions; two candidates the names do not decide are an error naming both (before, a rising id was
   taken as the time). A plain write without a time column says so in the report and names the columns that

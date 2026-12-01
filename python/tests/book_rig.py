@@ -330,11 +330,13 @@ def helper_rows(f: CoreFile, step: int) -> list[tuple[np.ndarray, ...]]:
     return out
 
 
-def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
+def loop_replay(rep: dict[str, Any], on_book: Any = None, tops: list | None = None) -> tuple[list, list]:
     """An independent replay of the arrays (heaps, no batches): the best (index, size) of each side after every
     row, per block, and the whole book after every group as ([(price, size)] bids, asks), best first. With on_book
     each book is handed to on_book(book) and not kept: the books of a deep case after every one of its messages
-    are gigabytes of tuples (1,200 levels a side after 15,000 messages held 5.6 GB in one sweep worker)."""
+    are gigabytes of tuples (1,200 levels a side after 15,000 messages held 5.6 GB in one sweep worker). With
+    tops, per block (the top before the block's first message, [the top after every message and its clears]) is
+    appended to it, each top as the rows are: (bid index, ask index, bid size, ask size)."""
     import heapq
     rows, books, gr = [], [], rep["group_rows"]
     for o in rep["blocks"]:
@@ -350,6 +352,10 @@ def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
             return h[0] if h else (nb if s == 0 else nt)
         idx, sz, out, r, ci = o["index"].tolist(), o["size"].tolist(), [], 0, 0
         cg, cx = o["clear_group"].tolist(), o["clear_index"].tolist()
+        top = lambda: (lambda b0, b1: (b0, b1, bk[b0] if b0 < nb else 0, bk[b1] if b1 < nt else 0))(best(0), best(1))  # noqa: E731
+        mt: list = []
+        if tops is not None:
+            tops.append((top(), mt))
         for g in range(int(o["group0"]), int(o["group0"]) + len(o["groups_rows"])):
             for _ in range(int(gr[g])):
                 n, bk[idx[r]] = idx[r], sz[r]
@@ -361,12 +367,248 @@ def loop_replay(rep: dict[str, Any], on_book: Any = None) -> tuple[list, list]:
             while ci < len(cg) and cg[ci] == g - int(o["group0"]):
                 bk[cx[ci]], ci = 0, ci + 1
             book = tuple([(int(px[i]), bk[i]) for i in sorted(i for i in set(h) if bk[i] > 0)] for h in heaps)
+            if tops is not None:   # the top is the first level of each side of the book the naive book is compared with
+                t = top()
+                assert [x[0] if x else None for x in book] == [(int(px[t[0]]), t[2]) if t[0] < nb else None,
+                                                               (int(px[t[1]]), t[3]) if t[1] < nt else None]
+                mt.append(t)
             if on_book is None:
                 books.append(book)
             else:
                 on_book(book)
         rows.append(out)
     return rows, books
+
+
+CALL_SIZES = (1, 7, 8, 9, 64, 4096)
+
+
+class _Outs:
+    """Output arrays for a call for backtest logic (AuraTops), n entries each; sizes of dtype st"""
+
+    def __init__(self, n: int, nv: int, st: Any) -> None:
+        self.a = [np.full(n, 0xDEAD, np.uint32), np.full(n, 0xDEAD, np.uint32), np.full(n, 0xDEAD, st),
+                  np.full(n, 0xDEAD, st)] + ([np.full(n, -7, np.int32), np.full(n, -7, np.int32)] if nv > 1 else [])
+
+    def at(self, k: int) -> Any:
+        p = [x[k:].ctypes.data_as(c_void_p) for x in self.a] + [None] * (6 - len(self.a))
+        return byref(C.AuraTopsC(*p))
+
+    def tops(self, i0: int, i1: int) -> list[tuple[int, ...]]:
+        return list(zip(*(x[i0:i1].tolist() for x in self.a[:4])))
+
+    def check_sources(self, blk: dict[str, Any], i0: int, i1: int, what: str) -> None:
+        """several values: value 0 at each source is the size written beside it"""
+        if len(self.a) == 6:
+            name = next(iter(blk["values"]))
+            piece = np.concatenate([blk["values"][name], blk["value_start"][name], [0]]).astype(np.int64)
+            for src, sz in ((self.a[4], self.a[2]), (self.a[5], self.a[3])):
+                assert np.array_equal(piece[src[i0:i1]], sz[i0:i1].astype(np.int64)), f"{what}: sizes differ from value 0 at the sources"
+
+
+def _size_type(o: Any) -> Any:
+    return np.uint32 if o.size_width == 32 else np.int64
+
+
+def _eager_rows(blk: dict[str, Any], rows_b: list, top_b: tuple) -> tuple[tuple, list]:
+    """The top before a block's first row and after every row as the rows-type calls leave the book: after a
+    message's last row the top is the one after its clears and after the clears of the messages without rows that
+    follow it"""
+    prev, e = top_b[0], list(rows_b)
+    ends = np.cumsum(blk["groups_rows"]).tolist()
+    for g in sorted(set(blk["clear_group"].tolist())):
+        if ends[g] == 0:
+            prev = top_b[1][g]
+        else:
+            e[ends[g] - 1] = top_b[1][g]
+    return prev, e
+
+
+def _want_changes(blk: dict[str, Any], prev: tuple, e: list, i0: int, i1: int, levels_only: bool) -> list[int]:
+    cut = 2 if levels_only else 4
+    return [i for i in range(i0, i1) if e[i][:cut] != (e[i - 1] if i else prev)[:cut]]
+
+
+def _check_changes_call(lib: Any, bk: Any, o: Any, blk: dict[str, Any], prev: tuple, e: list, row: int, m: int,
+                        nv: int, levels_only: bool, with_group: bool, what: str) -> None:
+    """One aura_replay_book_changes call of m rows at row `row` of the block against the tops e"""
+    out, rw, gp, ch = _Outs(m, nv, _size_type(o)), np.full(m, 0xDEAD, np.uint32), np.full(m, 0xDEAD, np.uint32), c_int64(-1)
+    k = lib.aura_replay_book_changes(bk, m, int(levels_only), out.at(0), rw.ctypes.data_as(c_void_p),
+                                     gp.ctypes.data_as(c_void_p) if with_group else None, byref(ch))
+    assert k == m, f"{what}: aura_replay_book_changes applied {k} of {m} rows at row {row}"
+    want, got = _want_changes(blk, prev, e, row, row + m, levels_only), rw[:ch.value].tolist()
+    if nv == 1:
+        assert got == want, f"{what} rows {row}..{row + m}: changed rows {got[:8]} vs replay {want[:8]}"
+    else:   # sources: every row that moved a best or wrote a best level, none that changed is missed
+        assert set(want) <= set(got) and got == sorted(set(got)), f"{what} rows {row}..{row + m}: a changed row is missing"
+        ix, ends = blk["index"], set((np.cumsum(blk["groups_rows"]) - 1).tolist())
+        if not levels_only:
+            assert all(int(ix[i]) in e[i][:2] or i in ends for i in set(got) - set(want)), f"{what}: a listed row did not touch a best"
+    assert out.tops(0, ch.value) == [e[i] for i in got], f"{what} rows {row}..{row + m}: a changed row's top differs"
+    out.check_sources(blk, 0, ch.value, what)
+    if with_group:
+        grp = np.repeat(np.arange(o.groups), blk["groups_rows"])
+        assert gp[:ch.value].tolist() == grp[got].tolist(), f"{what} rows {row}..{row + m}: the message of a changed row differs"
+
+
+def _price_top(blk: dict[str, Any], t: tuple) -> tuple:
+    nb, nt = int(blk["bid_levels"]), len(blk["start"])
+    return (int(blk["price"][t[0]]) if t[0] < nb else None, int(blk["price"][t[1]]) if t[1] < nt else None, int(t[2]), int(t[3]))
+
+
+def _check_at(lib: Any, rp: Any, rep: dict[str, Any], tops: list, nv: int, clock: np.ndarray, asks: np.ndarray,
+              skip: int, what: str) -> None:
+    """aura_replay_book_at on a new book (after `skip` messages by aura_replay_book_messages): every ask against the
+    top after the last message whose time is not above it, found by a plain walk"""
+    flat, asks = [(b, t) for b, (_, mt) in enumerate(tops) for t in mt], np.ascontiguousarray(asks, np.int64)
+    skip = min(skip, len(rep["blocks"][0]["groups_rows"]))
+    g, want = skip, []
+    for t in asks.tolist():
+        while g < len(flat) and clock[g] <= t:
+            g += 1
+        want.append(_price_top(rep["blocks"][flat[g - 1][0]], flat[g - 1][1]) if g else _price_top(rep["blocks"][0], tops[0][0]))
+    bk, n = c_void_p(), len(asks)
+    assert lib.aura_replay_book_open(rp, byref(bk)) == 0
+    try:
+        assert lib.aura_replay_book_messages(bk, skip, None, None) == skip
+        out, blocks, done, calls, bc = _Outs(n, nv, np.int64), np.zeros(n, np.int64), 0, 0, c_int64(-1)
+        while done < n:
+            m = min(3 * CALL_SIZES[calls % len(CALL_SIZES)] + 2, n - done)
+            k = lib.aura_replay_book_at(bk, clock.ctypes.data_as(c_void_p), asks[done:].ctypes.data_as(c_void_p), m,
+                                        out.at(done), byref(bc))
+            assert 0 <= k <= m and 0 <= bc.value < len(rep["blocks"]), f"{what}: aura_replay_book_at returned {k}, block {bc.value}"
+            blocks[done:done + k] = bc.value
+            done, calls = done + k, calls + 1
+            assert calls <= n + len(rep["blocks"]) + 8, f"{what}: aura_replay_book_at does not come to an end"
+        have = [_price_top(rep["blocks"][int(blocks[i])], t) for i, t in enumerate(out.tops(0, n))]
+        bad = next((i for i in range(n) if have[i] != want[i]), None)
+        assert bad is None, f"{what}: ask {bad} (time {asks[bad]}) got {have[bad]} vs {want[bad]}"
+        for b in set(blocks.tolist()):
+            i = np.nonzero(blocks == b)[0]
+            out.check_sources(rep["blocks"][b], int(i[0]), int(i[-1]) + 1, f"{what} block {b} asks")
+    finally:
+        lib.aura_replay_book_close(bk)
+
+
+def check_backtest(f: CoreFile, rep: dict[str, Any], tops: list, rows: list, what: str) -> None:
+    """The calls for backtest logic against the independent replay (loop_replay with tops, whose books the caller
+    compared with the naive book), each with call sizes that change: aura_replay_book_messages (the top after every
+    message), aura_replay_book_changes (the rows that changed the top, both forms, with and without the message of
+    the row), the three and aura_replay_book_rows mixed on one book in a random order, and aura_replay_book_at
+    (asks on, between, before and after the message times, repeated; on two clocks)"""
+    lib = f.lib
+    _replay_api(lib)
+    rp = c_void_p()
+    assert lib.aura_file_read_replay(f.ptr, 0, f.nblocks, 1, 1, 0, byref(rp)) == 0, "aura_file_read_replay failed"
+    nv, books, calls = lib.aura_replay_values(rp), [c_void_p() for _ in range(4)], 0
+    rng = np.random.default_rng(sum(len(t[1]) for t in tops))
+    clock10 = np.arange(len(rep["group_rows"]), dtype=np.int64) * 10
+    try:
+        for bk in books:
+            assert lib.aura_replay_book_open(rp, byref(bk)) == 0
+        for b, blk in enumerate(rep["blocks"]):
+            o = lib.aura_replay_block(rp, b).contents
+            (start, want), ends = tops[b], np.cumsum(blk["groups_rows"]).tolist()
+            prev, e = _eager_rows(blk, rows[b], tops[b])
+            # once per message
+            out, re_, got = _Outs(o.groups, nv, _size_type(o)), np.zeros(o.groups, np.int64), 0
+            while got < o.groups:
+                n = min(CALL_SIZES[calls % len(CALL_SIZES)], o.groups - got)
+                calls += 1
+                k = lib.aura_replay_book_messages(books[0], n, out.at(got), re_[got:].ctypes.data_as(c_void_p))
+                assert k == n, f"{what} block {b}: aura_replay_book_messages gave {k} of {n} at message {got}"
+                got += k
+            have = out.tops(0, o.groups)
+            bad = next((m for m in range(o.groups) if have[m] != want[m]), None)
+            assert bad is None, f"{what} block {b} message {bad}: per-message top {have[bad]} vs replay {want[bad]}"
+            assert re_.tolist() == ends, f"{what} block {b}: row_end differs"
+            out.check_sources(blk, 0, o.groups, f"{what} block {b} messages")
+            # the rows that changed the top
+            for bk, levels_only in ((books[1], False), (books[2], True)):
+                row = 0
+                while row < o.rows:
+                    n = min(CALL_SIZES[calls % len(CALL_SIZES)], o.rows - row)
+                    calls += 1
+                    _check_changes_call(lib, bk, o, blk, prev, e, row, n, nv, levels_only, not levels_only or calls % 2 == 0,
+                                        f"{what} block {b} changes")
+                    row += n
+            # mixed: rows, changed rows and messages in turn on one book; a rows-type call leaves the position
+            # after every message that ends at its last row, a message call steps whole messages
+            bk, row, g, stale = books[3], 0, 0, False
+            while True:
+                kind, n = int(rng.integers(0, 4)), int(rng.choice(CALL_SIZES[:5]))
+                if kind == 3:   # an ask before the next message: the top as the book stands (also inside a message)
+                    gn = int(np.searchsorted(ends, row, side="right")) if stale else g
+                    if gn < o.groups:
+                        now = (e[row - 1] if row else prev) if stale else (want[g - 1] if g else start)
+                        out, bc = _Outs(1, nv, np.int64), c_int64(-1)
+                        ask = np.array([10 * (int(blk["group0"]) + gn) - 5], np.int64)
+                        assert lib.aura_replay_book_at(bk, clock10.ctypes.data_as(c_void_p), ask.ctypes.data_as(c_void_p), 1,
+                                                       out.at(0), byref(bc)) == 1 and bc.value == b
+                        assert out.tops(0, 1) == [now], \
+                            f"{what} block {b}: mixed calls, the top at row {row} before message {gn}: {out.tops(0, 1)} vs {now}"
+                    continue    # the position is the same: inside a message it stays there
+                if stale and kind == 2:
+                    g, stale = int(np.searchsorted(ends, row, side="right")), False
+                if kind == 2 or row == o.rows:
+                    if stale:
+                        g, stale = int(np.searchsorted(ends, row, side="right")), False
+                    n = o.groups - g if row == o.rows else min(n, o.groups - g)
+                    if n == 0:
+                        break
+                    out, re_ = _Outs(n, nv, _size_type(o)), np.zeros(n, np.int64)
+                    assert lib.aura_replay_book_messages(bk, n, out.at(0), re_.ctypes.data_as(c_void_p)) == n
+                    assert out.tops(0, n) == want[g:g + n] and re_.tolist() == ends[g:g + n], \
+                        f"{what} block {b}: mixed calls, messages {g}..{g + n} differ"
+                    g, row = g + n, ends[g + n - 1]
+                    continue
+                n = min(n, o.rows - row)
+                if kind == 0:
+                    out = _Outs(n, 1, _size_type(o))
+                    assert lib.aura_replay_book_rows(bk, n, *(x.ctypes.data_as(c_void_p) for x in out.a)) == n
+                    assert out.tops(0, n) == rows[b][row:row + n], f"{what} block {b}: mixed calls, rows {row}..{row + n} differ"
+                else:
+                    _check_changes_call(lib, bk, o, blk, prev, e, row, n, nv, False, True, f"{what} block {b} mixed")
+                row, stale = row + n, True
+        assert lib.aura_replay_book_messages(books[0], 5, None, None) == 0, f"{what}: messages past the end of the read"
+        ch = c_int64(-1)
+        o1 = _Outs(4, nv, np.int64)
+        assert lib.aura_replay_book_changes(books[1], 4, 0, o1.at(0), o1.a[0].ctypes.data_as(c_void_p), None, byref(ch)) == 0 \
+            and ch.value == 0, f"{what}: changes past the end of the read"
+        # the top at a list of times: the message number as the clock, and the first message column the file has
+        ng = len(rep["group_rows"])
+        if rep["blocks"] and ng:
+            clocks = [np.arange(ng, dtype=np.int64) * 10]
+            clocks += [np.ascontiguousarray(c, np.int64) for c in rep["columns"].values() if c.dtype == np.int64][:1]
+            for ci, clock in enumerate(clocks):
+                lo, hi, n = int(clock.min()), int(clock.max()), min(3 * ng + 16, 6000)
+                span = max(hi - lo, 1)
+                asks = np.concatenate([clock[rng.integers(0, ng, n // 2)], clock[rng.integers(0, ng, n // 8)] + 1,
+                                       lo + (rng.random(n // 4) * span).astype(np.int64),
+                                       np.array([lo - 9, lo - 9, lo - 1, lo, hi, hi + 1, hi + 7, hi + 7], np.int64)])
+                asks = np.sort(asks if lo > -(1 << 62) and hi < (1 << 62) else clock[rng.integers(0, ng, n)])
+                for skip in (0, 3):
+                    _check_at(lib, rp, rep, tops, nv, clock, asks, skip, f"{what} clock {ci} skip {skip}")
+                dense = np.sort(np.repeat(asks[: n // 16], 40))   # many asks per message: the fills
+                _check_at(lib, rp, rep, tops, nv, clock, dense, 0, f"{what} clock {ci} dense")
+                for step in (5, 23, 211):                          # few asks per message: the search per ask
+                    _check_at(lib, rp, rep, tops, nv, clock, asks[step // 2::step], step % 4, f"{what} clock {ci} one ask in {step}")
+    finally:
+        for bk in books:
+            if bk:
+                lib.aura_replay_book_close(bk)
+        lib.aura_replay_free(rp)
+
+
+def check_backtest_file(path: Path, what: str) -> None:
+    """check_backtest for any book file (the replay arrays replayed by loop_replay, no naive book)"""
+    rep = aura.read(path, replay=True)
+    with CoreFile(path) as f:
+        for b, o in enumerate(rep["blocks"]):
+            o["groups_rows"] = rep["group_rows"][int(o["group0"]):int(o["group0"]) + f.block_rows[b][1]]
+        tops: list = []
+        rows, _ = loop_replay(rep, lambda book: None, tops)
+        check_backtest(f, rep, tops, rows, what)
 
 
 _STEP_CHECKERS: dict[str, list] = {}
@@ -444,8 +686,10 @@ def check_replay(case: G.Case, path: Path, f: CoreFile, messages: list | None = 
         assert got == want, f"seed {case.seed} message {m}: replay arrays {got[0][:3]}|{got[1][:3]} vs naive {want[0][:3]}|{want[1][:3]}"
         seen[0] = m + 1
 
-    rows, _ = loop_replay(rep, same_book)
+    tops: list = []
+    rows, _ = loop_replay(rep, same_book, tops)
     assert seen[0] == len(msgs), f"seed {case.seed}: {seen[0]} groups vs {len(msgs)} messages"
+    check_backtest(f, rep, tops, rows, f"seed {case.seed}")
     for step in (1, 37, 1 << 20):
         core = helper_rows(f, step)
         for b, (got, want) in enumerate(zip(core, rows)):

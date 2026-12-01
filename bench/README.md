@@ -12,7 +12,7 @@ source before anything is timed. They differ in the question they answer.
 | `report.py` | Markdown tables (tparquet's style), the order-book table with its four columns, the "where Aura loses" table and the README size chart, all from the results JSON. | results JSON |
 | `bookcols.py`, `book_step.c` | The four separate order-book columns (compressed size, decode cycles, in-memory bytes, replay cycles per update). Used by `run.py`. | |
 | `book_values.py` | Builds a book with generated value columns (2 to 8 values per level) from an update book's own rows, for the several-values modes of `book_step.c` (docs/replay.md). | any update book |
-| `mca.py` | llvm-mca reports of the replay and lane-decoder loops (`results/mca/`). | none |
+| `mca.py` | llvm-mca reports of the replay and lane-decoder loops (`results/mca/`), and of the loops of the calls for backtest logic (the pack of the changed rows, the running sum behind the message of each row, the per-message and at-times calls); `--only LABEL ...` runs some targets. | none |
 | `baseline.py` | Library of `run.py`: loaders, writers (every format) and the read timers. | |
 | `competitors.py` | Library of `run.py`: record iteration (records per second over data in RAM) and end-to-end book replay (file to book state after every message), with a native DBN iteration tool and one shared C replay. | |
 | `floors.py` | Hard floors of one core (stores and loads per cycle, bytes per cycle from RAM, branch and load latencies). | none |
@@ -110,6 +110,17 @@ best case, full output arrays, scenario 3 (a stand-in strategy between updates) 
 ten times, and scenario 6 (many books). `python bench/scenarios.py --set S --only IDS --files DIR --out OUT.json --scratch DIR2 --rounds 9 --core 5 --only-new`
 reruns scenarios 3 and 6 into an existing results file. Scenario 6 has two layouts: identical copies in strict round robin (flattering: the same update
 arrives K times in a row) and offset copies in a pseudo-random interleave (each symbol starts at a different place of the day, the order is a seeded stream).
+
+The calls for backtest logic (docs/replay.md, "Calls for backtest logic") are measured twice. `book_step.c` times each call alone, as
+modes next to the batched call (`python bench/book_step.py --scratch DIR BOOK.aura --rounds 9`): `per message: book_messages`, `changed rows:
+book_changes` (also levels only, and with the message of each row) and `at times: book_at` (an ask every 8 messages and every message, the clock
+being the message number). `replay_scenarios.c` has them as the `aura_lib` lines of scenarios 3c, 3d and 3f, with and without the strategy,
+next to the caller-side loops they replace: `python bench/replay_scenarios.py --scratch DIR BOOK.aura --dbn RECORDS.dbn --rounds 5 --only
+s3c,s3d,s3f --json OUT.json`. `--only` takes prefixes of `scenario:format` (`s3f_ask_1s:aura_lib`); `--ts-unit-ns N` states the time column's
+unit when the DBN records are those of another book (3f needs it). Scenario 6 with offsets (`--only s6_many_books_offsets`) also runs the forms
+behind docs/replay.md, "Many symbols in one pass": per-symbol arrays with prefetch, one merged stream of (symbol, index, size) records, merged
+index and size arrays with a header per message (with and without prefetch), and the optimised DBN loop over one merged record stream (built
+only up to 4 GiB); every form is checked against the same symbols replayed one after another.
 
 ## Data
 
