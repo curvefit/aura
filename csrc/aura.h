@@ -1118,7 +1118,23 @@ typedef struct {
     int32_t            nthreads;  /* decoder threads; 0 = automatic */
     uint8_t            verify_crc;
     const AuraAllocator *allocator; /* the result's buffers; NULL = the C library's */
+    const uint64_t    *rows;      /* read by row numbers (below); NULL = every row. An empty list is a pointer */
+    uint64_t           nrows;     /* with nrows 0 */
 } AuraReadOptions;
+
+/* Read by row numbers (AuraReadOptions.rows): the result holds exactly the rows rows[0 .. nrows) of the table the
+   same read gives without the list, in the order asked. A number may repeat and the order is free. Row numbers
+   count from 0 in the rows of the view: the rows of a table, the level rows of a book of level updates read as
+   its table, the messages of the levels view. A number at or past the end is AURA_ERR_ARGS and the message names
+   it. Only the blocks that hold an asked row are decoded, each once, for the asked columns and the columns they
+   are predicted from, on the reader's threads; a block is decoded whole (a column of a block is one entropy
+   stream, and a book block is replayed from its first message), so the cost of a read is the blocks it touches.
+   `columns` combines with it. Refused with AURA_ERR_ARGS:
+   - `start` / `end` and `where`: the row numbers would count the rows those keep, which only a read of the time
+     or filter column of every block of the range can tell. Read the numbers of the kept rows first, or filter
+     the result;
+   - the depth view: its rows are messages, not rows of the table, and every block is replayed whole for it;
+   - a scan (aura_scan_open), which hands out blocks. */
 
 /* One output column. Buffers belong to the AuraResult and stay valid until aura_result_free. */
 typedef struct {
@@ -1149,7 +1165,7 @@ typedef struct {
 
 typedef struct AuraResult AuraResult;
 /* opt NULL: every column, no window, the table view, 0 = automatic threads, no CRC check. Errors: AURA_ERR_NOT_FOUND
-   (a column name), AURA_ERR_ARGS (options, an unparsable bound), AURA_ERR_SCHEMA (a window on a file without a time
+   (a column name), AURA_ERR_ARGS (options, an unparsable bound, a row number past the end), AURA_ERR_SCHEMA (a window on a file without a time
    column, a book view of a plain table), AURA_ERR_CORRUPT, AURA_ERR_CRC, AURA_ERR_NOMEM. */
 int  aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
 int64_t             aura_result_rows(const AuraResult *r);       /* rows of the view (messages for LEVELS, DEPTH) */
@@ -1159,6 +1175,9 @@ const int64_t      *aura_result_level_counts(const AuraResult *r, uint32_t g); /
 const uint8_t      *aura_result_groups(const AuraResult *r);     /* TABLE view of a book: the group of every row */
 void                aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t *b1); /* the blocks it read */
 void                aura_result_free(AuraResult *r);
+/* Blocks decoded by aura_read and aura_file_read_blocks in this process since it started, on every thread (a
+   test's check of how much a read touched) */
+uint64_t            aura_blocks_decoded(void);
 
 /* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); the result is
    valid until the next call or aura_scan_close. A book is scanned in the levels view. A block without a row in the
