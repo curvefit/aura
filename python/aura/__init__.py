@@ -608,7 +608,8 @@ def suggest_book(
     ``column`` is the column (None: the book has none), ``evidence`` is ``"stated"``, ``"by values"``,
     ``"by name"`` or None when the role could not be decided, and ``candidates`` lists the columns it
     could be then. ``message`` is the error ``write_book`` would raise (what is ambiguous and what to
-    state), None when every role is decided. The keyword arguments are ``write_book``'s.
+    state), None when every role is decided; ``note`` says when no row removes a level (a stream of events, not a
+    book of levels), else None. The keyword arguments are ``write_book``'s.
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
     w = Writer(None, ts=ts, _roles=roles)
@@ -620,7 +621,8 @@ def suggest_book(
     finally:
         w.close()
     out: dict[str, Any] = {"layout": {LAYOUT_FLAT: "flat", LAYOUT_WIDE: "wide"}.get(res.layout), "roles": {},
-                           "message": res.message.decode("utf-8", errors="replace") if rc else None}
+                           "message": res.message.decode("utf-8", errors="replace") if rc else None,
+                           "note": res.message.decode("utf-8", errors="replace") if not rc and res.message else None}
     for r, k in ((ROLE_TIME, "time"), (ROLE_SIDE, "side"), (ROLE_PRICE, "price"), (ROLE_QTY, "quantity"),
                  (ROLE_SNAPSHOT, "snapshot")):
         if res.layout == LAYOUT_WIDE and r not in (ROLE_TIME, ROLE_PRICE, ROLE_QTY):
@@ -1638,6 +1640,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
     the table that ``read`` returns; columns rebuilt from the book (the side, the per-level columns) name
     the stored column they come from in ``stored_as`` and have ``compressed_bytes`` None.
     ``stored_columns`` lists what is stored, with sizes that add up to ``file_bytes - overhead_bytes``.
+    ``book_note`` (only when there is one) says when no row of a book removes a level or the book ends crossed.
     """
     with _File(source, True) as f:
         lib = f.lib
@@ -1686,6 +1689,8 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         out["description"] = None
         if out["notes_ok"] and lib.aura_file_note(f.ptr, b"description", byref(p), byref(n)) == 0:
             out["description"] = ctypes.string_at(p, n.value).decode("utf-8", errors="replace")
+        if out["notes_ok"] and lib.aura_file_note(f.ptr, b"book", byref(p), byref(n)) == 0:
+            out["book_note"] = ctypes.string_at(p, n.value).decode("utf-8", errors="replace")
         out["overhead_bytes"] = out["file_bytes"] - sum(int(sizes[i]) for i in range(f.ncolumns))
         if f.ngroups > 0:
             out["messages"] = int(fi.rows)

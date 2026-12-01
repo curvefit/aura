@@ -892,7 +892,7 @@ static int notes_line(uint8_t *out, size_t *at, size_t lim, const char *line, in
 }
 
 static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
-                        int64_t rows, int64_t level_rows, const char *description) {
+                        int64_t rows, int64_t level_rows, const char *description, const char *book_note) {
     const size_t lim = AURA_NOTES_BYTES - 17; /* the lines; then spaces, a line break and the checksum line */
     size_t at = 0;
     char line[1200];
@@ -930,6 +930,10 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
             snprintf(line, sizeof line, "time: column %.63s", ts->name);
         }
         notes_line(out, &at, lim, line, 1);
+    }
+    if (book_note && book_note[0]) { /* what the rows say about the book (7.9), when it fits whole */
+        snprintf(line, sizeof line, "book: %s", book_note);
+        notes_line(out, &at, lim, line, 0);
     }
     {   /* the plan in short: how many columns each predictor codes; the full text follows the block */
         int cnt[AURA_OP_FOLLOW + 1] = {0}, n = 0;
@@ -990,7 +994,12 @@ int aura_notes_edit(const char *path, const char *description) {
     int rc = aura_file_open_path(&f, path, 0);
     if (rc != AURA_OK) return rc;
     uint8_t notes[AURA_NOTES_BYTES];
-    notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description);
+    char book[192] = ""; /* the writer's book line is a fact of the rows: kept from the area when it holds */
+    const char *bv;
+    uint32_t bl;
+    if (notes_crc_ok(f->data + AURA_NOTES_OFFSET) && aura_file_note(f, "book", &bv, &bl) == AURA_OK && bl < sizeof book)
+        memcpy(book, bv, bl), book[bl] = 0;
+    notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description, book);
     aura_file_close(f);
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));
@@ -1012,6 +1021,8 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
     BufW o = {0};
     plan_text_write(s, w->derived, &o);
     pt_puts(&o, "# The lines above are the plan: pass them as a saved plan to write other tables with these columns.\n");
+    if (w->time_note[0]) { pt_puts(&o, "# time: "); pt_puts(&o, w->time_note); pt_puts(&o, "\n"); }
+    if (w->book_note[0]) { pt_puts(&o, "# book: "); pt_puts(&o, w->book_note); pt_puts(&o, "\n"); }
     if (s->num_derived) {
         /* a book: who decided each role (7.9); a wide snapshot table's levels are found by its column names */
         pt_puts(&o, "# Roles of the order book (found: by the writer from the values, then the names; stated: by the caller):\n");

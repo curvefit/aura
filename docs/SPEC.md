@@ -294,13 +294,17 @@ description: <the writer's caller's text: one line, at most 160 bytes of UTF-8, 
 rows: <rows>                          (a book: "<messages> messages, <level rows> level rows (an order book)")
 columns: <stored and derived columns>
 time: <smallest> .. <largest> (column <name>)    (only with a time column; ISO 8601 UTC for timestamps and dates)
+book: <what the rows say about a book>     (only for a book that is not one of levels, when it fits whole: "no row
+      removes a level (no quantity is 0)" without a snapshot flag, "the book ends crossed (best bid above best
+      ask)" when the writer's book after the last block has its best bid above its best ask, or both)
 plan: <columns per predictor, as "2 raw, 2 step, 1 diff"> (its text follows this block)
 ```
 
 The notes area is information only:
 
 - No checksum of the file covers it except its own, so it can be rewritten in place (`aura_notes_edit`, which
-  rebuilds the area from the file's own facts with a new description and writes exactly these 512 bytes) without
+  rebuilds the area from the file's own facts with a new description, keeping the `book` line of an area whose
+  checksum holds, and writes exactly these 512 bytes) without
   touching the header, a block, the footer or their checksums.
 - A reader must not use anything in it to decode: the row counts, the time range, the columns and the plan are
   in the header, the block directory and the blocks. The reference reader never parses it.
@@ -1078,7 +1082,10 @@ then `#` comment lines, one per column that reads another column or has a contex
 relation saves on the planner's sample against the column coded from its own history (the planner's pricing,
 5.4), and the instructions per row the predictor's form and the context add to a read (the planner's decode-work
 table, 5.4). For a book it also lists the roles (7.9), each with who decided it (`found` by the writer,
-`stated` by the caller). The whole text is a valid plan text.
+`stated` by the caller). A plain table written without a time column gets a `# time:` line that says so and
+names the columns that would qualify if stated (no nulls, values that rise as in 7.9 item 1). The whole text is
+a valid plan text. A book that is not one of levels gets a `# book:` line with the notes area's `book` text
+(3.1.1).
 
 ---
 
@@ -1537,8 +1544,11 @@ what to state; a book call never stores a plain table. `aura_writer_book_suggest
 without writing: per role the column, its evidence (stated, by values, by name) and the candidates of a role left
 open. A role decided by the writer carries the found bit (`0x40`, 3.3; for a wide table, every role).
 
-1. Time: the stated one, or none stated (`AURA_W_NO_TIME`); else the candidates: `TIMESTAMP` columns and integer
-   or date columns without nulls that rise (fewer than one fall per two rises between rows, judged on the sample of item 2). One candidate is the
+1. Time: the stated one, or none stated (`AURA_W_NO_TIME`); else the candidates: `TIMESTAMP` columns, integer
+   or date columns without nulls that rise (fewer than one fall per two rises between rows) and float columns
+   without nulls of finite values that never fall, rise at least once and hold a value with a fraction (seconds
+   with fractions), judged on the
+   sample of item 2. One candidate is the
    time; of several (or, with none, of the integer, date and timestamp columns without nulls), the one whose
    whole name is a time word (`ts`, `time`, `timestamp`, `datetime`, `date`, or a word ending in `time` or
    `timestamp`), else the one with such a word in its name, each when there is exactly one; else not decided.

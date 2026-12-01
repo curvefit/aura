@@ -1,0 +1,72 @@
+"""What a first user tripped over: book roles with a float time, a book of events that never removes a level, plans
+of a book, errors that name their column, what the writer's report shows. Generated data of the shapes met."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import aura
+
+
+def event_stream(n: int = 6000, seed: int = 1, names=("ts", "side", "action", "price", "qty", "update_id", "n")):
+    """A book of events (set / make / take), quantity never 0: float seconds with one decimal, side 1 / 2, an id
+    that rises by the row's count. Bids below asks on every row."""
+    r = np.random.default_rng(seed)
+    t = 1_700_000_000.0 + np.cumsum(r.integers(0, 3, n)) / 10.0
+    side = r.integers(1, 3, n)
+    mid = 50_000 + np.cumsum(r.integers(-1, 2, n))
+    off = r.integers(1, 30, n)
+    price = np.where(side == 2, mid - off, mid + off) / 10.0
+    qty = r.integers(1, 5000, n) / 1000.0
+    cnt = r.integers(0, 15, n)
+    uid = 24_000_000_000 + np.concatenate([[0], np.cumsum(cnt[:-1])])
+    action = np.array(["set", "make", "take"], dtype=object)[r.integers(0, 3, n)]
+    return dict(zip(names, (t, side, action, price, qty, uid, cnt)))
+
+
+def test_a_float_time_is_a_time_candidate_and_two_candidates_are_ambiguous():
+    """A sorted float column of seconds is a time candidate next to a rising integer id: with neutral names nothing
+    decides between them and the error names both; a time word as the whole name decides (docs/SPEC.md 7.9)."""
+    neutral = event_stream(names=("c0", "side", "action", "price", "qty", "c5", "n"))
+    s = aura.suggest_book(neutral)
+    assert s["roles"]["time"]["column"] is None and s["roles"]["time"]["candidates"] == ["c0", "c5"]
+    assert "the time could be 'c0' or 'c5'" in s["message"]
+    with pytest.raises(ValueError, match="the time could be 'c0' or 'c5'"):
+        aura.write_book(None, neutral)
+    s = aura.suggest_book(event_stream())
+    assert s["roles"]["time"] == {"column": "ts", "evidence": "by name", "candidates": []}
+    b = aura.write_book(None, event_stream())
+    assert aura.info(b)["time_column"] == "ts"
+
+
+def test_a_plain_write_says_no_time_column_was_taken_and_which_would_qualify():
+    """A plain table whose time is float seconds: the report says no time column was taken and names the columns
+    that would qualify if stated."""
+    t = event_stream()
+    text = aura.suggest(t)
+    line = [x for x in text.splitlines() if x.startswith("# time:")]
+    assert len(line) == 1 and "would qualify if stated" in line[0], text
+    assert "'ts'" in line[0] and "'update_id'" in line[0] and "'price'" not in line[0]
+    assert not [x for x in aura.suggest(t, ts="ts").splitlines() if x.startswith("# time:")]
+
+
+def test_a_book_that_never_removes_a_level_and_ends_crossed_says_so(tmp_path):
+    """Quantity never 0: no level ever leaves the book, the replayed book ends crossed. suggest_book, the report and
+    info say it in one sentence (a note, not an error); a book of levels gets no note."""
+    t = event_stream()
+    assert aura.suggest_book(t)["note"] == "no row removes a level (no quantity is 0)"
+    p = tmp_path / "events.aura"
+    aura.write_book(p, t)
+    note = "no row removes a level (no quantity is 0); the book ends crossed (best bid above best ask)"
+    assert aura.info(p)["book_note"] == note
+    assert f"# book: {note}" in aura.suggest(t, book=True).splitlines()
+    aura.edit_notes(p, description="kept")
+    assert aura.info(p)["book_note"] == note and aura.info(p)["description"] == "kept"
+    levels = dict(t, qty=np.where(np.arange(len(t["qty"])) % 7 == 0, 0.0, t["qty"]))
+    assert aura.suggest_book(levels)["note"] is None
+    assert "removes" not in aura.info(aura.write_book(None, levels)).get("book_note", "")
+    book = {"t": np.repeat(np.arange(4), 4), "side": np.tile([0, 0, 1, 1], 4),
+            "price": np.tile([99.0, 98.0, 101.0, 102.0], 4), "qty": np.array([1.0, 2, 3, 4] * 3 + [0, 2, 3, 0])}
+    assert aura.suggest_book(book)["note"] is None
+    assert "book_note" not in aura.info(aura.write_book(None, book))

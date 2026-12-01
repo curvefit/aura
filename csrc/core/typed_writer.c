@@ -1444,6 +1444,64 @@ static void tplan_text(const TPlan *p, AuraColumn *c) {
     memcpy(c->text_lit, p->text_lit, sizeof(c->text_lit));
 }
 
+/* Staged column c is a time by its values on its first ns rows (SPEC 7.9 item 1): a TIMESTAMP column; an
+   integer or date column that rises (fewer than one fall per two rises between rows); or a float column of finite
+   values that never falls, rises at least once and holds a value with a fraction (seconds with fractions; a
+   float column of whole numbers that rises in a small table is as likely a price). No nulls in its first n rows. */
+static int time_by_values(const TypedIn *t, uint32_t c, int64_t n, int64_t ns) {
+    const uint8_t ty = t->types[c].type;
+    const TStage *s = &t->st[c];
+    if (ty == AURA_T_NULL || n < 1) return 0;
+    for (int64_t r = 0; s->nulls && r < n; r++) if (s->nulls[r]) return 0;
+    if (ty == AURA_T_TIMESTAMP) return 1;
+    if (ns < 2) return 0;
+    const uint8_t *dd = s->data;
+    if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
+        int up = 0, frac = 0;
+        double y = 0.0;
+        for (int64_t r = 0; r < ns; r++) {
+            double x;
+            if (ty == AURA_T_FLOAT64) memcpy(&x, dd + 8 * (size_t)r, 8);
+            else { float f; memcpy(&f, dd + 4 * (size_t)r, 4); x = f; }
+            if (!isfinite(x) || (r && x < y)) return 0;
+            up |= r && x > y;
+            frac |= x != floor(x);
+            y = x;
+        }
+        return up && frac;
+    }
+    if (!(lt_int(ty) || ty == AURA_T_DATE32 || ty == AURA_T_DATE64)) return 0;
+    int64_t down = 0, up = 0;
+#define MONO_LOOP(T) for (int64_t r = 1; r < ns; r++) { T x, y; memcpy(&x, dd + sizeof(T) * (size_t)r, sizeof(T)); \
+                     memcpy(&y, dd + sizeof(T) * (size_t)(r - 1), sizeof(T)); down += x < y; up += x > y; }
+    switch (ty) {
+    case AURA_T_INT8: MONO_LOOP(int8_t) break;
+    case AURA_T_INT16: MONO_LOOP(int16_t) break;
+    case AURA_T_INT32: case AURA_T_DATE32: MONO_LOOP(int32_t) break;
+    case AURA_T_UINT8: MONO_LOOP(uint8_t) break;
+    case AURA_T_UINT16: MONO_LOOP(uint16_t) break;
+    case AURA_T_UINT32: MONO_LOOP(uint32_t) break;
+    case AURA_T_UINT64: MONO_LOOP(uint64_t) break;
+    default: MONO_LOOP(int64_t) break; /* INT64, DATE64 */
+    }
+#undef MONO_LOOP
+    return up > 0 && 2 * down < up;
+}
+
+/* A table planned without a time column (none stated, none found by plan_time_column): the columns that would
+   qualify if stated, by their values on the first n rows (time_by_values), for aura_writer_suggest */
+static void time_note(const TypedIn *t, int64_t n, char *out, size_t cap) {
+    size_t p = (size_t)snprintf(out, cap, "none (found: a timestamp column, or an integer or date column named like a "
+                                          "time)");
+    int k = 0;
+    for (uint32_t c = 0; c < t->n && p + 8 < cap; c++) {
+        if (!time_by_values(t, c, n, n)) continue;
+        p += (size_t)snprintf(out + p, cap - p, "%s'%s'", k++ ? ", " : "; would qualify if stated (ts=): ",
+                              t->names[c]);
+    }
+    if (!k && p + 8 < cap) snprintf(out + p, cap - p, "; no column would qualify (none rises without nulls)");
+}
+
 /* The time column (D10): the stated one; else the first timestamp column; else the first integer or date
    column whose name holds a time word (W_TIME, planner.c). -1 for none. */
 static int32_t plan_time_column(const TypedIn *t) {
@@ -1792,6 +1850,7 @@ static int typed_plan(AuraWriter *w, int64_t n, int more) {
         if (sv->ts_column >= 0) ts = (int32_t)t->perm[sv->ts_column];
     } else {
         ts = plan_time_column(t);
+        if (ts < 0 && !(t->flags & AURA_W_NO_TIME)) time_note(t, n, w->time_note, sizeof w->time_note);
         for (uint32_t i = 0; i < t->n; i++) {
             rc = plan_column(t, i, n, more, (int32_t)i == ts);
             if (rc != AURA_OK) return rc;

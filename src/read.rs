@@ -372,12 +372,21 @@ impl File {
     /// The description line of the notes area ([`WriteOptions::description`](crate::WriteOptions::description),
     /// [`edit_notes`]); `None` when there is none or the notes area is damaged.
     pub fn description(&self) -> Option<String> {
+        self.note(c"description")
+    }
+
+    /// The `book:` line of the notes area: what the rows say about an order book that is not a book of levels
+    /// (no row removes a level, or the book ends crossed); `None` when there is none.
+    pub fn book_note(&self) -> Option<String> {
+        self.note(c"book")
+    }
+
+    fn note(&self, key: &std::ffi::CStr) -> Option<String> {
         let (mut p, mut n) = (ptr::null(), 0u32);
         let (mut np, mut nn) = (ptr::null(), 0u32);
         unsafe {
             if ffi::aura_file_notes(self.ptr, &mut np, &mut nn) != ffi::AURA_OK
-                || ffi::aura_file_note(self.ptr, c"description".as_ptr(), &mut p, &mut n)
-                    != ffi::AURA_OK
+                || ffi::aura_file_note(self.ptr, key.as_ptr(), &mut p, &mut n) != ffi::AURA_OK
                 || n == 0
             {
                 return None;

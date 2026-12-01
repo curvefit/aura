@@ -563,6 +563,9 @@ fn info(path: &Path) -> CliResult {
     } else if let Some(d) = file.description() {
         line(format!("Description:  {d}"));
     }
+    if let Some(b) = file.book_note() {
+        line(format!("Book note:    {b}"));
+    }
     let per_row = if pr > 0 {
         format!(", {:.3} bytes/row", size as f64 / pr as f64)
     } else {

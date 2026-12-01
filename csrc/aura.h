@@ -543,7 +543,8 @@ typedef struct {
     uint8_t  evidence[AURA_ROLE_COUNT];    /* AURA_EVIDENCE_* */
     uint32_t ncandidates[AURA_ROLE_COUNT]; /* a role not decided: the columns it could be (at most 8 listed) */
     int32_t  candidates[AURA_ROLE_COUNT][AURA_SUGGEST_CANDIDATES];
-    char     message[512];                 /* "" when every role is decided */
+    char     message[512];                 /* what to state when a role is not decided; when all
+                                              are: a note on the rows (no row removes a level), else "" */
 } AuraBookSuggestion;
 int aura_writer_book_suggest(AuraWriter *w, AuraBookSuggestion *out);
 /* Text of the last failure on the calling thread ("" when the last call succeeded) */

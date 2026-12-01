@@ -246,6 +246,29 @@ static int st_nonneg(const TypedIn *t, uint32_t c, int64_t n, char *why, size_t 
     return 0;
 }
 
+/* Some value of number column c in rows [0, n) is zero (no nulls) */
+static int st_any_zero(const TypedIn *t, uint32_t c, int64_t n) {
+    const TStage *s = &t->st[c];
+    const AuraLogical *lg = &t->types[c];
+    const uint8_t ty = lg->type;
+    if (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) {
+        for (int64_t r = 0; r < n; r++) {
+            double x;
+            if (ty == AURA_T_FLOAT64) memcpy(&x, s->data + 8 * (size_t)r, 8);
+            else { float f; memcpy(&f, s->data + 4 * (size_t)r, 4); x = f; }
+            if (x == 0.0) return 1;
+        }
+        return 0;
+    }
+    if (ty == AURA_T_DECIMAL) {
+        for (int64_t r = 0; r < n; r++) { int64_t lo, hi; in_dec(s->data, r, lg->dec_width, &lo, &hi); if (!lo && !hi) return 1; }
+        return 0;
+    }
+    const uint32_t wd = lt_width(lg);
+    for (int64_t r = 0; r < n; r++) if (!in_int(s->data, r, wd, 0)) return 1;
+    return 0;
+}
+
 /* Column c's rows [0, n) as prices or quantities of a book: integers (uint64 below 2^63), exact decimal floats
    (no NaN, infinity or -0.0) or decimals within int64, no nulls; 0 when not, with the reason in why */
 static int st_book_number_(TypedIn *t, uint32_t c, int64_t n, int qty, char *why, size_t wcap) {
@@ -1261,8 +1284,8 @@ static int book_flat(AuraWriter *w) {
     memset(S, 0, sizeof *S);
     for (int r = 0; r < AURA_ROLE_COUNT; r++) S->column[r] = -1;
     char msg[512] = "";
-    /* the time (7.9): stated, or stated none; else the one candidate by the values (a timestamp column, or an
-       integer or date column without nulls that rises: fewer than one fall per two rises), else the one candidate
+    /* the time (7.9): stated, or stated none; else the one candidate by the values (time_by_values: a timestamp
+       column, an integer or date column without nulls that rises, a float column that never falls), else the one candidate
        with a time word as its whole name (else as a word of it); else not decided */
     int32_t ts = -1;
     uint8_t *mono = (uint8_t *)calloc(t->n, 1); /* the time candidates: not prices or quantities */
@@ -1272,28 +1295,8 @@ static int book_flat(AuraWriter *w) {
     else {
         int32_t cnt = 0, pick = -1;
         for (uint32_t c = 0; c < t->n; c++) {
-            const uint8_t ty = t->types[c].type;
-            if (t->role[c] || st_has_null(t, c, n)) continue;
-            if (ty != AURA_T_TIMESTAMP) {
-                if (!(lt_int(ty) || ty == AURA_T_DATE32 || ty == AURA_T_DATE64) || n < 2) continue;
-                int64_t down = 0, up = 0;
-                const uint8_t *dd = t->st[c].data;
-                const int64_t ns = guess_rows(t, n); /* judged on the sample, like the side, price and quantity */
-#define MONO_LOOP(T) for (int64_t r = 1; r < ns; r++) { T x, y; memcpy(&x, dd + sizeof(T) * (size_t)r, sizeof(T)); \
-                         memcpy(&y, dd + sizeof(T) * (size_t)(r - 1), sizeof(T)); down += x < y; up += x > y; }
-                switch (ty) {
-                case AURA_T_INT8: MONO_LOOP(int8_t) break;
-                case AURA_T_INT16: MONO_LOOP(int16_t) break;
-                case AURA_T_INT32: case AURA_T_DATE32: MONO_LOOP(int32_t) break;
-                case AURA_T_UINT8: MONO_LOOP(uint8_t) break;
-                case AURA_T_UINT16: MONO_LOOP(uint16_t) break;
-                case AURA_T_UINT32: MONO_LOOP(uint32_t) break;
-                case AURA_T_UINT64: MONO_LOOP(uint64_t) break;
-                default: MONO_LOOP(int64_t) break; /* INT64, DATE64 */
-                }
-#undef MONO_LOOP
-                if (!(up > 0 && 2 * down < up)) continue; /* rises: fewer than one fall per two rises */
-            }
+            /* judged on the sample, like the side, price and quantity */
+            if (t->role[c] || !time_by_values(t, c, n, guess_rows(t, n))) continue;
             mono[c] = 1;
             cnt++;
             pick = (int32_t)c;
@@ -1323,8 +1326,8 @@ static int book_flat(AuraWriter *w) {
             name_list(t, S->candidates[AURA_ROLE_TIME], (int)(cnt < AURA_SUGGEST_CANDIDATES ? cnt : AURA_SUGGEST_CANDIDATES), l, sizeof l);
             if (cnt) snprintf(msg, sizeof msg, "order book roles are ambiguous: the time could be %s; state ts= (or ts=False "
                               "for a book without one)", l);
-            else snprintf(msg, sizeof msg, "order book roles not found: no time column (a timestamp, or an integer column "
-                          "that rises); state ts= (or ts=False for a book without one)");
+            else snprintf(msg, sizeof msg, "order book roles not found: no time column (a timestamp, an integer column "
+                          "that rises, or a float column that never falls); state ts= (or ts=False for a book without one)");
         } else memset(mono, 0, t->n); /* decided: the other candidates may be prices or quantities */
     }
     S->column[AURA_ROLE_TIME] = ts;
@@ -1440,7 +1443,12 @@ static int book_flat(AuraWriter *w) {
         if (snap >= 0) { keys[snap] = 1; m = book_cut(t, n, keys, is_ask, cut, starts); }
     } else S->evidence[AURA_ROLE_SNAPSHOT] = AURA_EVIDENCE_STATED;
     S->column[AURA_ROLE_SNAPSHOT] = snap;
-    if (t->suggest) goto done; /* aura_book_suggest: the roles only */
+    /* a book of events, not of levels: without a snapshot flag, a level leaves the book only by a quantity of 0 */
+    if (snap < 0 && !st_any_zero(t, (uint32_t)qt, n)) {
+        snprintf(w->book_note, sizeof w->book_note, "no row removes a level (no quantity is 0)");
+        if (t->suggest) snprintf(S->message, sizeof S->message, "%s", w->book_note);
+    }
+    if (t->suggest) goto done; /* aura_book_suggest: the roles only (and the note above) */
     /* the found bit of each role nobody stated (an information bit, 3.3) */
     const uint8_t F_TS = S->evidence[AURA_ROLE_TIME] == AURA_EVIDENCE_STATED ? 0 : AURA_ROLE_FOUND,
                   F_SNAP = S->evidence[AURA_ROLE_SNAPSHOT] == AURA_EVIDENCE_STATED ? 0 : AURA_ROLE_FOUND,
