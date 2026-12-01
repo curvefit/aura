@@ -92,7 +92,8 @@ pinned core, median of 7 interleaved runs; the machine was shared, load average 
 
 "Decode of those blocks alone" calls the block decoder on each touched block into buffers that are reused, with no result built. What the table says:
 
-- The read stays within about 10% of the decode of the blocks it touches. It cannot be faster than that decode.
+- At the default block size the read is within 10% of the decode of the blocks it touches (from 9% under to 10% over, which is the noise of this
+  machine); in two rows at 16,384 it is 17% and 18% over. It cannot be faster than that decode.
 - Smaller blocks did not make 1,000 random rows cheaper on one thread, because the rows still touch nearly every block; they made the file 1% to 38% larger.
   With four threads smaller blocks helped the two books (more blocks to spread over the threads), not the wide table.
 - A smaller block size pays for random rows only when the rows asked for leave most blocks untouched: far fewer rows than the file has blocks, or rows that
