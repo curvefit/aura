@@ -558,7 +558,8 @@ def write_book(
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
     ``as_float=False`` use to mark a missing level. For anything else store the table with ``aura.write``.
 
-    ``description`` is one line for the file's notes area, as in :func:`write`.
+    ``block_size`` counts messages, not rows: a block holds whole messages. ``description`` is one line for
+    the file's notes area, as in :func:`write`.
 
     Returns None, or the file bytes when ``path`` is None.
     """
@@ -738,7 +739,9 @@ def write(
     metadata:    ``{str: str | bytes}`` stored in the file and returned by ``aura.info``.
     block_size:  rows per independently decodable block (default 65536). Smaller blocks make narrow
                  time-range reads cheaper and files slightly larger.
-    profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort.
+    profile:     ``"fast"``, ``"default"`` or ``"small"`` - encoder effort. Measured on six public files:
+                 ``"small"`` took 1.4-1.9x the write time, 0.1-12% smaller on four, 0.9-1.5% larger on two;
+                 ``"fast"`` within 2% of ``"default"``.
     fold:        opt-in for a table of order-book snapshots with one price and one quantity column per level
                  (``bid_0_price``, ``bid_0_size``, ... or ``bids[0].price``, ``bids[0].amount``, ...): stored as
                  an order book coded against the previous snapshot. Smaller files (plain ones measured 16-98% larger),
@@ -752,7 +755,8 @@ def write(
                  which a hex dump shows; ``aura.info`` returns it and :func:`edit_notes` changes it in place.
     plan:        a saved plan as text (:func:`plan` of a file, or :func:`suggest`): the table is stored exactly
                  the way the plan says and nothing is discovered. The plan must name the table's columns with
-                 their types (an error names the first that differs). A plan made for other data still stores
+                 their types (an error names the first that differs). Its line order is the storage order: a
+                 column refers (``pred=``, ``ctx=``, ``cond=``) only to columns on earlier lines. A plan made for other data still stores
                  every value exactly; it only costs size. ``block_size`` and ``profile`` come from the plan.
                  The plan of an order book carries its roles (and a folded wide table): the file is that
                  book again, whatever this call says, coded as the plan says (an edit a book cannot take

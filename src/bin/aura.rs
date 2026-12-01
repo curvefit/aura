@@ -44,7 +44,7 @@ roles not given), --ts C, --side C, --price C, --qty C, --snapshot C, --no-snaps
 whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one price and one
 quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
 every read replays the book; by default its level columns are stored as they are and read directly),
---block-size N. A book whose roles the values and names do not decide is an error naming what to state;
+--block-size N (rows per block; messages for a book). A book whose roles the values and names do not decide is an error naming what to state;
 `aura info` lists each role as stated or found.
 
 write and suggest read <in> as an .aura file (a plain table) or as CSV: a header line of column names, commas,
@@ -63,7 +63,8 @@ order book carries its roles, so the output is that book again),
 'mid=float_expr(bid,ask)'; may repeat), --plain COL, --scale COL=N (a float column's decimals),
 --no-discover (only stated relations; every other column is stored plain; --discover asks for discovery, which
 is the default), --description TEXT (one line for
-the notes area), --profile fast|default|small, --report (print what was chosen, as suggest does).";
+the notes area), --profile fast|default|small (encoder effort: small codes harder, usually but not always
+smaller), --report (print what was chosen, as suggest does).";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
@@ -300,10 +301,12 @@ fn read_csv(path: &Path, names: Option<&[String]>) -> Result<aura::Batch, CliErr
         }
         None => match csv_record(&text, &mut at) {
             Some(h) => h,
-            None => return Err(cli_err(format!(
+            None => {
+                return Err(cli_err(format!(
                 "'{}' is empty: a CSV file starts with a line of column names (or give --names)",
                 path.display()
-            ))),
+            )))
+            }
         },
     };
     let n = header.len();

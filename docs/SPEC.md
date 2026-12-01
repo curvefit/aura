@@ -1022,7 +1022,7 @@ mid: float64 kind=float64 scale=raw pred=float_expr(bid,ask) form=6 flags=nullab
   missing=null|nan|none`.
 - A name made of letters, digits, `_`, `.`, and `-` or `+` after the first character is written bare; any other
   name is in double quotes with `\\`, `\"` and `\xHH` escapes.
-- A column may only refer to a column on an earlier line. After parsing, the plan must satisfy the schema rules
+- A column may only refer to a column on an earlier line: the line order is the storage order. After parsing, the plan must satisfy the schema rules
   of 3.4 exactly as a header must; `aura_plan_parse` fails with `AURA_ERR_PLAN` and names the line.
 
 `aura_plan_parse` accepts exactly what `aura_plan_text` writes (and comments, blank lines, fields in any
