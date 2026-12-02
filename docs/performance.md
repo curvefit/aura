@@ -462,7 +462,8 @@ The final run's numbers, every update book, one pinned core:
 
 ## 5. Port analysis of the hot loops (llvm-mca)
 
-`python bench/mca.py --scratch DIR --out bench/results/mca-97e4d1f` compiles the core as the Python package
+The repository keeps `summary.json` and the seven listings this section links in `bench/results/mca-97e4d1f/`;
+`python bench/mca.py --scratch DIR --out bench/results/mca-97e4d1f` (at commit 97e4d1f) writes every listing again. It compiles the core as the Python package
 builds it (`gcc -O3 -std=c11`; the AVX2 functions carry their own target attribute) and the caller's step loop as
 a caller compiles it (`gcc -O2 -march=native`), cuts every innermost loop out of the assembly and runs
 `llvm-mca -mcpu=znver3 --iterations=200` on it. The model treats the loop body as straight-line code with every

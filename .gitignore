@@ -19,3 +19,13 @@ __pycache__/
 /dist/
 /run-log/
 /data/
+
+# llvm-mca listings: only the ones docs/performance.md links are committed; bench/mca.py regenerates the rest
+bench/results/mca-97e4d1f/*.txt
+!bench/results/mca-97e4d1f/batched_apply_scalar_loop0.txt
+!bench/results/mca-97e4d1f/batched_step_avx2_noout_loop0.txt
+!bench/results/mca-97e4d1f/batched_step_avx2_out_loop0.txt
+!bench/results/mca-97e4d1f/inline_step_16_32_loop1.txt
+!bench/results/mca-97e4d1f/rans_shuffle_avx2_loop0.txt
+!bench/results/mca-97e4d1f/rans_table_avx2_loop0.txt
+!bench/results/mca-97e4d1f/resolve_avx2_loop5.txt
