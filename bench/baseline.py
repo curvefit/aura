@@ -605,22 +605,47 @@ def clock_reads(reads: dict, reps: int, wall_main: bool, post=None, limit: float
     return dead
 
 
-def check_same_rows(results: dict, what: str, per_row: dict | None = None) -> None:
-    """Every format's read of the same selection returns as many rows as Aura's, or the run stops: a time for a
-    read that returned other rows (a filter built in the wrong unit returns none, quickly) is not a result.
+def check_same_rows(results: dict, what: str, per_row: dict | None = None, source_rows: int | None = None) -> dict:
+    """Every format's read of the same selection must return as many rows as Aura's. Aura's count is the
+    reference; an Aura count that differs from the source's (source_rows) stops the run, because then the reference
+    itself is wrong. Another format with a different count is marked invalid for this cell: a time for a read that
+    returned other rows (a filter built in the wrong unit returns none, quickly; a slice of an unsorted time column
+    returns too many) is not a result. Its timing moves to "dropped_timing", so no table shows it, both counts are
+    kept and a line is printed; the run goes on. Returns {format: entry} of the formats marked invalid.
     per_row: formats whose unit is not the table's row, with their records per table row (DBN of a wide snapshot
     table holds one record per level, 51 for 25 levels a side and the clear): such a format must return that
-    multiple. None for a format: its records per row are not constant, so it cannot be compared and is left out."""
+    multiple. None for a format: its records per row are not constant, so only a lower bound holds (every row is
+    at least one record): fewer records than Aura's rows is invalid."""
     per_row = per_row or {}
-    rows = {k: v["rows"] for k, v in results.items() if "rows" in v and not (k in per_row and per_row[k] is None)}
+    rows = {k: v["rows"] for k, v in results.items() if isinstance(v, dict) and "rows" in v}
     ref = next((rows[k] for k in ("aura", "aura_fold") if k in rows), None)
-    bad = {k: n for k, n in rows.items() if ref is not None and n != ref * per_row.get(k, 1)}
-    if bad:
-        raise SystemExit(f"bench: the {what} does not return the same rows in every format: Aura {ref:,}, "
-                         + ", ".join(f"{k} {n:,}" + (f" (expected {ref * per_row[k]:,}: {per_row[k]} records per row)"
-                                                     if k in per_row else "") for k, n in sorted(bad.items()))
-                         + ". The selection of those formats is wrong (bounds or value of another type or unit?); "
-                         "the run stops here.")
+    if ref is None:
+        return {}
+    for k in ("aura", "aura_fold"):
+        if k in rows and source_rows is not None and rows[k] != source_rows:
+            raise SystemExit(f"bench: the {what}: {k} returned {rows[k]:,} rows, the source holds {source_rows:,} in that "
+                             "selection. Aura's read is the reference and is wrong; the run stops here.")
+    bad: dict = {}
+    for k, n in rows.items():
+        if k in ("aura", "aura_fold"):
+            continue
+        if k in per_row and per_row[k] is None:
+            if n >= ref:
+                continue
+            expected = f"at least {ref:,}: one record or more per row"
+        elif n == ref * per_row.get(k, 1):
+            continue
+        else:
+            expected = f"{ref * per_row.get(k, 1):,}" + (f": {per_row[k]} records per row" if k in per_row else "")
+        v = results[k]
+        timing = {t: v.pop(t) for t in ("median_s", "clock", "cpu_median_s", "wall_median_s", "cpu_s", "wall_s") if t in v}
+        v["invalid"] = {"rows": n, "aura_rows": ref, "expected": expected}
+        v["dropped_timing"] = timing
+        v["error"] = f"invalid: returned {n:,} rows, expected {expected}"
+        bad[k] = v
+        print(f"      INVALID: {what}: {k} returned {n:,} rows, Aura {ref:,} (expected {expected}); its time is "
+              "dropped from every table, the run goes on", flush=True)
+    return bad
 
 
 def dbn_records_per_row(res: dict) -> dict:
@@ -747,7 +772,7 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
                   + (f", {v['rows']:,} rows" if "rows" in v else ""), flush=True)
         if op == "window":
             check_same_rows(out[op], f"window read of {res.get('id', '?')} ({ts} in [{w['lo']}, {w['hi']}])",
-                            dbn_records_per_row(res))
+                            dbn_records_per_row(res), w.get("rows"))
     if res.get("book") and "aura" in ok and not only:
         ap = ok["aura_fold" if "aura_fold" in ok else "aura"]["file"]  # a snapshot table has depth views in its opt-in book form only
         k = res["book"]["depth_full"]
