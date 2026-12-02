@@ -108,16 +108,27 @@ def test_window_bounds_take_the_unit_the_file_stores(tmp_path):
     assert fmtset._filter_window(pq.read_table(path), "t", lo, hi, ty).num_rows == 100
     assert fmtset.window_bounds(5, 7, pa.int64()) == (5, 7)
     baseline.check_same_rows({"aura": {"rows": 100}, "parquet_default": {"rows": 100}, "x": {"error": "e"}}, "window")
-    with pytest.raises(SystemExit, match="Aura 100, parquet_default 0"):
-        baseline.check_same_rows({"aura": {"rows": 100}, "parquet_default": {"rows": 0}}, "window")
+    # a format that returns other rows is marked invalid for that cell, its time leaves the tables, the run goes on
+    res = {"aura": {"rows": 100, "median_s": 0.1}, "parquet_default": {"rows": 0, "median_s": 0.001, "cpu_median_s": 0.001}}
+    bad = baseline.check_same_rows(res, "window", None, 100)
+    assert list(bad) == ["parquet_default"]
+    cell = res["parquet_default"]
+    assert "median_s" not in cell and "cpu_median_s" not in cell and cell["dropped_timing"]["median_s"] == 0.001
+    assert cell["invalid"] == {"rows": 0, "aura_rows": 100, "expected": "100"} and cell["error"].startswith("invalid")
+    assert "median_s" in res["aura"]
+    # Aura is the reference: an Aura read that disagrees with the source still stops the run
+    with pytest.raises(SystemExit, match="aura returned 99 rows, the source holds 100"):
+        baseline.check_same_rows({"aura": {"rows": 99}, "parquet_default": {"rows": 99}}, "window", None, 100)
     # a DBN file of a wide snapshot table holds several records per table row: it must return that multiple
     per = baseline.dbn_records_per_row({"dbn_records": 5100, "rows": 100})
     assert per == {"dbn": 51, "dbn_zst": 51, "dbn_zst19": 51}
     baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 1020}, "dbn_zst": {"rows": 1020}}, "window", per)
-    with pytest.raises(SystemExit, match="dbn 20 .expected 1,020: 51 records per row"):
-        baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 20}}, "window", per)
+    bad = baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 20}}, "window", per)
+    assert bad["dbn"]["error"] == "invalid: returned 20 rows, expected 1,020: 51 records per row"
     assert baseline.dbn_records_per_row({"dbn_records": 100, "rows": 100}) == {}
-    # records per row that vary: not comparable, left out
+    # records per row that vary (an update book's clears): only the lower bound of one record per row holds
     per = baseline.dbn_records_per_row({"dbn_records": 5103, "rows": 100})
     assert per["dbn"] is None
-    baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 999}}, "window", per)
+    assert baseline.check_same_rows({"aura": {"rows": 20}, "dbn": {"rows": 999}}, "window", per) == {}
+    bad = baseline.check_same_rows({"aura": {"rows": 241_875}, "dbn": {"rows": 238_071}}, "window", per)
+    assert bad["dbn"]["invalid"]["expected"] == "at least 241,875: one record or more per row"
