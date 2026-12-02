@@ -706,6 +706,33 @@ to 7.0 cycles per update row against 23 to 123 for the plain DBN loop over their
 
 Every case known from the measurements, plainly. The ratios are Aura's time or size over the best competitor's.
 
+**In the final run** (one thread, files in RAM, load 7-20; full tables in [benchmark-tuning.md](benchmark-tuning.md)
+and [benchmark-holdout.md](benchmark-holdout.md)):
+
+- **Full reads against Vortex and tparquet.** Over the 21 public files Vortex reads 3.0x as fast as Aura (2,392
+  against 788 MB/s of Arrow data), tparquet 1.3x; Aura is 1.06x as fast as Parquet zstd 19. On the hold-out set
+  Vortex is faster than Aura on 11 of 15 files.
+- **Full reads of order books.** The seven public order-book files read at 549 MB/s against Parquet zstd 19's 693:
+  t20 (wide snapshot table, 25 levels a side) reads 3x faster as Parquet zstd 19; t03 and t19 (update books) read
+  2.3x slower than at the start of this work (not explained yet). On the hold-out CME depth files (h08, h09)
+  Parquet default, Parquet zstd 19 tuned, Lance and IPC zstd 19 read faster than Aura (0.70 to 0.88 of its time).
+- **A single pass against raw DBN.** Decode plus one replay from RAM: 39 to 47 cycles per update on t03, t12, t19
+  (section 8.1); the loop over raw DBN records in memory: 22 to 37 (section 8.2). Raw DBN records are 56 bytes per
+  update against Aura's 2.0 to 2.8 on disk; from a disk Aura wins (section 8.1, cold rows).
+- **Wide snapshot tables.** Stored as plain columns by default: t07 and t20 are 1.7x and 2.0x their size at the
+  start of this work, when they were stored as books (opt-in `fold=True`).
+- **Writing.** Up to 1.4 s per file, 6 to 11x the time of uncompressed Arrow IPC on the larger files; on the
+  9,000-row tables 4 to 57 ms against 0.3 to 1 ms.
+- **Many symbols.** Replaying 256 books message by message with the per-symbol call slows from 14.7 to 33.1 cycles
+  per row on t12; the merged-stream call is not built ([replay.md](replay.md)).
+- **Decode of books.** 34 to 36 cycles per update on t03 and t12, 51 to 55 on t19 and the hold-out's private book
+  (over the 40-50 bar; section 4).
+- **The hold-out set's weakest size**: h03 (6 M update rows) is 0.89x Parquet zstd 19, against 0.31 to 0.59x
+  elsewhere in that set.
+- **Equality filters and random rows.** Vortex answers an equality filter on t01 13x and on t19 8x faster.
+
+Earlier measurements (drafts, each marked with its commit and load):
+
 - **Random single rows.** A format that can address single values wins: 1,000 random rows took Aura 23.9, 84.3,
   61.2 and 71.5 ms on t01, t03, t12 and t07, Vortex (default) 5.2, 16.4, 9.3 and 14.4 ms, 4.6x to 6.6x faster
   (draft, 12e9f9e, load 17-20; P4D). Aura decodes every block that holds an asked row whole: a column of a block is
@@ -757,7 +784,8 @@ Every case known from the measurements, plainly. The ratios are Aura's time or s
 The generated list of every file and metric in which a competitor is smaller or faster is the table "Where Aura
 loses" of `bench/report.py`:
 
-<!-- FINAL: source = python bench/report.py <final results JSON> --out tables.md: the section "Where Aura loses" (every file and metric; Aura / best competitor) -->
+[benchmark-tuning.md](benchmark-tuning.md#where-aura-loses) (tuning set) and
+[benchmark-holdout.md](benchmark-holdout.md#where-aura-loses) (hold-out set), generated from the final run.
 
 ## 10. Decode toward 30 cycles: what it would take
 
