@@ -324,6 +324,25 @@ than in its other two passes (the batched call 5.3 against 4.7 and 4.6), so that
 (*) The cycles of this line are of a build whose marks loop ran one instruction a message fewer (20.13 and 19.30
 instructions per row); the instructions are those of the code as it stands.
 
+Measured again on the merged code (the review of this change, 2026-12-01: 15 passes of 7 rounds per build and
+file, main 10c9a50 and the change in turn on CPU 1, t12 at load 9.3 to 12.3, t03 at 8.2 to 9.6; median of the
+pass medians, then the lowest round; instructions per update row):
+
+| Call, 4,096 per call | t12 main | t12 now | t03 main | t03 now |
+|---|---|---|---|---|
+| `aura_replay_book_messages` | 6.05, 5.54; 16.39 | 6.15, 5.73; 15.85 | 5.33, 5.01; 15.04 | 5.46, 5.18; 14.64 |
+| `aura_replay_book_changes` | 7.68, 6.94; 18.81 | 6.78, 6.06; 17.21 | 7.01, 6.51; 18.25 | 6.09, 5.55; 16.65 |
+| `aura_replay_book_changes`, levels only | 7.01, 6.26; 17.80 | 6.49, 5.68; 16.46 | 6.52, 5.99; 17.25 | 5.92, 5.39; 15.90 |
+| `aura_replay_book_changes` with the message of each row | 10.25, 9.08; 23.50 | 7.70, 6.99; 20.30 | 9.28, 8.66; 22.47 | 6.83, 6.31; 19.43 |
+| `aura_replay_book_at`, an ask every 8 messages | 6.79, 6.09; 17.77 | 6.87, 6.27; 17.25 | 5.83, 5.44; 16.08 | 6.02, 5.60; 15.71 |
+| `aura_replay_book_at`, an ask every message | 8.96, 8.17; 24.47 | 8.20, 7.45; 20.05 | 7.48, 7.07; 21.24 | 7.16, 6.56; 17.99 |
+
+These agree with the table above: with the message of each row is under 8 on both files; at, an ask every
+message, is under 8 on t03 and not reliably under 8 on t12 (5 of 15 pass medians under 8, median 8.20).
+`aura_replay_book_messages` and at with an ask every 8 messages run 2 to 3% more cycles than before in both
+sets and on both files although they run 3% fewer instructions (a longer dependency chain in the AVX2 pass that
+finds 8 message ends at once is the likely cause; not examined). Asks every 1 ms were not worked on.
+
 The inline step (`aura_step` and 4 bests read) ran 24.37 instructions per row on t12 and 24.24 on t03 in both
 builds, `aura_replay_book_groups` 13.34 and 12.13. The machine sets the cycle figures (the sections below quote
 earlier runs at another load); the instruction counts are the stable comparison.
