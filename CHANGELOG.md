@@ -207,6 +207,18 @@ Reported by @lainlarp in #13 to #28.
 
 ### Speed
 
+- The calls for backtest logic run in fewer instructions (docs/replay.md, "Calls for backtest logic"; no format
+  change, the same answers). `aura_replay_book_changes`: the pack of the changed rows keeps every address in
+  registers (the scratch's arrays at fixed offsets from one base), loads each array once and makes the row numbers
+  without a permute; the message of each row comes from a byte per row marking where a message starts, counted
+  in the pack, instead of a second pass with a running sum (messages without rows fall back to a fill per
+  message). `aura_replay_book_at` with about as many asks as messages places them in 4 lanes that run side by
+  side, exact when the message times rise (checked; the one-chain walk otherwise). The run of messages behind the
+  per-message and at-times calls is found 8 messages a step. On t12, instructions per update row: the changed rows
+  with the message of each row 23.50 to 20.30 (cycles 9.8 to 10.3 to 7.4 to 7.5 in two of three passes at load 17
+  to 20), at-times with an ask every message 24.47 to 20.05 (8.7 to 10.6 to 7.8 to 8.3), the changed rows alone
+  18.81 to 17.21, per message 16.39 to 15.85; `aura_replay_book_rows` and the inline step unchanged.
+  `bench/mca.py` covers the new loops.
 - Writing a small table costs in proportion to its size. The planner's sample is one row in 16 of the table's
   rows (at least 512, at most the 4,096 of a full block; a table whose size is not known when the plan is made
   keeps the full sample), where it was 4,096 rows whatever the size; and the lane coder selects the at most

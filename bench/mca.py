@@ -9,7 +9,8 @@ The loops (docs/replay.md, "Where the cycles go in a replay", and the lane decod
     inline step       loop_step_16_32       a caller's loop around the inline aura_step (bench/book_step.c, 16-bit
                                             indexes, 32-bit sizes), compiled as a caller compiles it (-O2 -march=native)
     lane decoder      dec_lane_base_avx2_pass  the AVX2 lane decoder, csrc/core/lane_decode.c
-    backtest calls    rtop_pack32_avx2_pass, rtop_sum32_avx2_pass, aura_replay_book_messages, aura_replay_book_at
+    backtest calls    rtop_pack32_avx2_pass, rtop_groups_avx2_pass, rtop_merge4_avx2_pass, aura_replay_book_messages,
+                      aura_replay_book_at
                                             (csrc/core/reader.c; the per-message gather and the two ways the at-times
                                             call places its asks are inlined into the public calls, so the public
                                             symbol is cut out); `--only LABEL ...` runs some targets
@@ -52,11 +53,13 @@ TARGETS = [
     ("batched_apply_scalar", "rarr_rows", "core", ["-O3", "-std=c11"]),
     ("inline_step_16_32", "loop_step_16_32", "step", ["-O2", "-march=native"]),
     ("lane_decoder_avx2", "dec_lane_base_avx2_pass", "core", ["-O3", "-std=c11"]),
-    # the calls for backtest logic (docs/replay.md): the pack of the changed rows, the running sum behind the
-    # message of each row, the per-message call (its gather rbook_gather is inlined) and the at-times call (its
+    # the calls for backtest logic (docs/replay.md): the pack of the changed rows (with the message of each row
+    # from the marks), the per-message fill behind the message of each row on the other paths, the merge of asks
+    # and messages in 4 lanes, the per-message call (its gather rbook_gather is inlined) and the at-times call (its
     # merge rbook_merge and per-ask search rbook_rank are inlined)
     ("top_pack_avx2", "rtop_pack32_avx2_pass", "core", ["-O3", "-std=c11"]),
-    ("top_sum_avx2", "rtop_sum32_avx2_pass", "core", ["-O3", "-std=c11"]),
+    ("top_groups_avx2", "rtop_groups_avx2_pass", "core", ["-O3", "-std=c11"]),
+    ("at_lanes_avx2", "rtop_merge4_avx2_pass", "core", ["-O3", "-std=c11"]),
     ("per_message", "aura_replay_book_messages", "core", ["-O3", "-std=c11"]),
     ("at_times", "aura_replay_book_at", "core", ["-O3", "-std=c11"]),
 ]
