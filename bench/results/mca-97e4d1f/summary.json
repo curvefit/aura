@@ -2,7 +2,7 @@
  "llvm_mca": "LLVM version 23.1.4",
  "cpu": "znver3",
  "commit": "97e4d1f",
- "command": "python bench/mca.py --scratch /dev/shm/aura-run/docs/mca-scratch4 --out bench/results/mca-97e4d1f",
+ "command": "python bench/mca.py --scratch $SCRATCH --out bench/results/mca-97e4d1f",
  "loops": [
   {
    "target": "batched_step_avx2_out",
