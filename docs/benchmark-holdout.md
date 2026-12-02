@@ -331,7 +331,7 @@ MB/s of Arrow data (higher is faster), totals over the files of the type; a `-` 
 | h08_cme_nq_depth | 54.5 / 73 | 49.4 / 84 | 22.6 / 137 | - | - | - | - | 41.9 / 104 | 111.1 / 39 |
 | h09_cme_es_depth | 46.9 / 84 | 49.0 / 85 | 17.0 / 182 | - | - | - | - | 32.5 / 132 | 72.9 / 61 |
 | h12_private_book_feed_D | 18.6 / 191 | 17.1 / 240 | 18.8 / 132 | 50.6 / 28 | 15.6 / 173 | 70.6 / 63 | 28.5 / 156 | 37.3 / 113 | 50.2 / 88 |
-| h13_private_book_feed_E | - | - | - | - | - | - | - | - | - |
+| h13_private_book_feed_E | 21.2 / 193 | 19.8 / 208 | 28.1 / 129 | 51.7 / 28 | 18.8 / 195 | 56.2 / 79 | 25.6 / 176 | 44.8 / 96 | 74.5 / 61 |
 
 ## Other
 
@@ -408,12 +408,30 @@ The unit is one update row (one level update = one DBN record). The four columns
 
 Core 2, load average [9.19, 9.32, 9.97] before; Aura memory counts rows, price tables, starting books, clears and group rows (6.0 bytes per update are the index and size arrays). Parquet and tparquet memory is the whole decoded table; the columns a replay reads are 31.5 bytes per update.
 
+### h13_private_book_feed_E (24,176,389 updates)
+
+| Format | Size (bytes/update) | Decode (cycles/update) | Memory (bytes/update) | Replay batched (cycles/update) | Replay one by one (cycles/update) | Replay instructions / branch misses (batched) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Parquet zstd 19 | 2.23 | 192.13 | 43.51 | 37.29 | - | 55.7 / 0.493 |
+| tparquet | 1.40 | 114.39 | 43.13 | 40.44 | - | 55.7 / 0.494 |
+| Vortex | 3.37 | 41.38 | 56.13 | 38.56 | - | 55.7 / 0.494 |
+| Vortex compact | 1.48 | 64.86 | 56.13 | 36.87 | - | 55.7 / 0.493 |
+| Parquet default (snappy) | 2.96 | 201.18 | 43.51 | 37.19 | - | 55.7 / 0.493 |
+| Parquet zstd 3 tuned | 1.95 | 204.31 | 43.51 | 36.79 | - | 55.7 / 0.493 |
+| DBN | 56.00 | 0.00 | 56.00 | - | - | - |
+| DBN zstd 3 | 3.73 | 182.14 | 56.00 | - | - | - |
+| Aura | 0.98 | - | - | - | - | - |
+
+Core 2, load average [10.6, 10.31, 11.38] before; Aura memory counts rows, price tables, starting books, clears and group rows (0.0 bytes per update are the index and size arrays). Parquet and tparquet memory is the whole decoded table; the columns a replay reads are 31.5 bytes per update.
+
 ### End-to-end replay (file to best bid and ask after every message), messages per second
 
 | File | threads | Aura | Parquet | Parquet tuned | tparquet | DBN | DBN zstd |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | h12_private_book_feed_D | 1t | 1.57 M | 0.32 M | 0.28 M | 0.29 M | 1.20 M | 0.31 M |
 | h12_private_book_feed_D | 4t | 3.75 M | 0.42 M | 0.40 M | 0.27 M | - | - |
+| h13_private_book_feed_E | 1t | 5.09 M | 0.64 M | 0.63 M | 0.83 M | 2.46 M | 0.76 M |
+| h13_private_book_feed_E | 4t | 7.35 M | 0.94 M | 1.01 M | 0.70 M | - | - |
 
 ## Realistic replay scenarios
 
@@ -626,6 +644,7 @@ Parquet reads the row groups that hold the rows and takes them; Vortex and Lance
 | h10_cme_nq_bbo | 1,000 rows | 134.3 | 68.1 | 11.6 | 63.4 | 46.1 | 41.9 | **3.617x** |
 | h11_databento_mgc_tbbo | 1,000 rows | 148.5 | 138.5 | 10.8 | 83.5 | 50.0 | 65.1 | **6.024x** |
 | h12_private_book_feed_D | 1,000 rows | 1,541.4 | 1,434.7 | 27.0 | 117.3 | 51.0 | 145.1 | **5.382x** |
+| h13_private_book_feed_E | 1,000 rows | 3,686.7 | 3,094.8 | 58.5 | 257.6 | 78.6 | 260.6 | **4.454x** |
 | h14_coinbase_trades | 1,000 rows | 482.2 | 231.9 | 16.4 | 128.5 | 86.3 | 88.8 | **5.407x** |
 | h15_owner_archive_candles | 1,000 rows | 139.6 | 93.6 | 4.2 | 18.0 | 96.4 | 13.3 | **3.131x** |
 
@@ -647,6 +666,7 @@ Parquet reads the row groups that hold the rows and takes them; Vortex and Lance
 | h10_cme_nq_bbo | vol == 10 (1.01% of rows) | 175.0 | 94.1 | 21.2 | 87.6 | - | 81.2 | **3.826x** |
 | h11_databento_mgc_tbbo | bid_sz_00 == 10 (1.06% of rows) | 190.1 | 197.0 | 21.7 | 92.9 | - | 123.4 | **5.692x** |
 | h12_private_book_feed_D | qty == 4 (1.02% of rows) | 614.0 | 689.5 | 57.6 | 163.0 | 134.7 | 330.5 | **5.736x** |
+| h13_private_book_feed_E | symbol == 'EVAAUSDTM' (0.98% of rows) | 64.1 | 20.4 | 9.4 | 12.4 | 336.0 | 86.3 | **9.158x** |
 | h14_coinbase_trades | is_buy == True (40.29% of rows) | 656.7 | 497.9 | 81.6 | 174.7 | 256.0 | 961.8 | **11.782x** |
 | h15_owner_archive_candles | number_of_taker_buy_trades == 17 (1.00% of rows) | 139.7 | 98.4 | 6.1 | 21.2 | 65.8 | 18.6 | **3.030x** |
 
@@ -665,6 +685,7 @@ Every file and metric in which a competitor is smaller or faster than Aura. Rati
 | h01_deribit_book_updates | write | 1,745.17 ms | 182.90 ms | Arrow IPC | 9.54x |
 | h10_cme_nq_bbo | write | 472.85 ms | 49.84 ms | Arrow IPC | 9.49x |
 | h03_coinbase_book_updates | access: 1,000 random rows | 243.64 ms | 26.23 ms | Vortex | 9.29x |
+| h13_private_book_feed_E | access: equality filter | 86.26 ms | 9.42 ms | Vortex | 9.16x |
 | h01_deribit_book_updates | column read, 4 threads | 68.93 ms | 7.63 ms | Vortex | 9.03x |
 | h14_coinbase_trades | write | 1,337.78 ms | 152.91 ms | Arrow IPC | 8.75x |
 | h11_databento_mgc_tbbo | write | 667.99 ms | 79.79 ms | Arrow IPC | 8.37x |
@@ -693,6 +714,7 @@ Every file and metric in which a competitor is smaller or faster than Aura. Rati
 | h12_private_book_feed_D | column read, 4 threads | 51.04 ms | 10.98 ms | Vortex | 4.65x |
 | h15_owner_archive_candles | full read, 4 threads | 53.24 ms | 11.55 ms | Vortex | 4.61x |
 | h08_cme_nq_depth | full read, 4 threads | 158.13 ms | 35.30 ms | Vortex | 4.48x |
+| h13_private_book_feed_E | access: 1,000 random rows | 260.58 ms | 58.51 ms | Vortex | 4.45x |
 | h09_cme_es_depth | full read, 4 threads | 103.61 ms | 25.46 ms | Vortex | 4.07x |
 | h13_private_book_feed_E | column read, 4 threads | 82.46 ms | 20.49 ms | Vortex | 4.02x |
 | h05_bitfinex_book25 | write | 830.28 ms | 209.96 ms | Arrow IPC | 3.95x |
