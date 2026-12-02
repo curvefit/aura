@@ -57,6 +57,15 @@ agent. Build, test and layout details are in [CONTRIBUTING.md](CONTRIBUTING.md);
   `gh workflow run slow.yml --ref <branch>`, or on a pull request labelled `run-slow`). Run the slow set before
   merging a format change. See "Continuous integration" in CONTRIBUTING.md.
 - The Python package has a soft size cap, checked by `tools/python_line_cap.py` (warn only).
+- Reference files for a second implementation: `tests/reference/` (inputs, `.aura` files, expected outputs, a
+  coverage table), checked by `python/tests/test_reference.py` and `tests/reference.rs`; regenerate with
+  `python3 tools/make_reference.py tests/reference` after a format change or a change of the writer's choices
+  (CONTRIBUTING.md, "Reference files").
+- Replay calls for backtest logic (step through a book message by message or row by row): `docs/replay.md`
+  (Python `aura.read(path, replay=True)` and `aura.ReplayBook`, Rust `File::replay`).
+- Reading by row numbers: `aura.read(path, rows=[...])` (Rust `ReadBuilder::rows`); only the blocks holding those
+  rows are decoded.
+- Cold-cache order-book replay from a real disk: `bench/cold_read.py` (its docstring has the command).
 - Opening a file: the path must be a regular file; a file that shrinks while it is open can still raise `SIGBUS`
   (`docs/SPEC.md`, section 3.10).
 - Order-book roles (time, side, price, quantity, snapshot flag) are stated by the caller or found without

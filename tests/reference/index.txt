@@ -1,0 +1,603 @@
+# tests/reference/index.txt: written by tools/make_reference.py, the same facts as manifest.json
+# case NAME CALL; options FLAGS BLOCK_ROWS PROFILE PLAN DESCRIPTION; meta KEY VALUE; rel KIND CODE COLUMN
+# REF_A REF_B NVALUES [VKIND VALUE]...; input|expected|read BLOB ROWS NCOLS + col lines; read args;
+# aura FILE; book BLOB MESSAGES BLOCKS + grouprows, values, top, final, block and array lines;
+# refused FILE ERROR STAGE; text is hex, '-' none, '=' empty
+case types_integers write
+options 1 65536 1 - -
+input types_integers/input.bin 40 8
+col 6938 int8 - plain - 0 0 0 0 0 - 5 0 40 40 5 - - 0
+col 693136 int16 - plain - 0 0 0 0 0 - 0 48 80 - - - - 0
+col 693332 int32 - plain - 0 0 0 0 0 - 5 128 160 288 5 - - 0
+col 693634 int64 - plain - 0 0 0 0 0 - 0 296 320 - - - - 0
+col 7538 uint8 - plain - 0 0 0 0 0 - 0 616 40 - - - - 0
+col 753136 uint16 - plain - 0 0 0 0 0 - 5 656 80 736 5 - - 0
+col 753332 uint32 - plain - 0 0 0 0 0 - 0 744 160 - - - - 0
+col 753634 uint64 - plain - 0 0 0 0 0 - 5 904 320 1224 5 - - 0
+aura types_integers/file.aura
+expected input
+end
+case types_floats write
+options 1 65536 1 - -
+input types_floats/input.bin 64 5
+col 663136 float16 - plain - 0 0 0 0 0 - 6 0 128 128 8 - - 0
+col 6633325f646563 float32 - plain - 0 0 0 0 0 - 0 136 256 - - - - 0
+col 6633325f62697473 float32 - plain - 0 0 0 0 0 - 6 392 256 648 8 - - 0
+col 6636345f646563 float64 - plain - 0 0 0 0 0 - 0 656 512 - - - - 0
+col 6636345f726177 float64 - plain - 0 0 0 0 0 - 6 1168 512 1680 8 - - 0
+aura types_floats/file.aura
+expected input
+end
+case types_decimals write
+options 1 65536 1 - -
+input types_decimals/input.bin 24 4
+col 643332 decimal - plain - 0 4 9 2 0 - 4 0 96 96 3 - - 0
+col 643634 decimal - plain - 0 8 18 4 0 - 0 104 192 - - - - 0
+col 64313238 decimal - plain - 0 16 38 6 0 - 4 296 384 680 3 - - 0
+col 64323536 decimal - plain - 0 32 76 3 0 - 0 688 768 - - - - 0
+aura types_decimals/file.aura
+expected input
+end
+case types_times write
+options 0 65536 1 - -
+input types_times/input.bin 20 14
+col 745f73 timestamp s plain - 0 0 0 0 0 4575726f70652f5061726973 0 0 160 - - - - 0
+col 745f6d73 timestamp ms plain - 0 0 0 0 0 555443 4 160 160 320 3 - - 0
+col 745f7573 timestamp us plain - 0 0 0 0 0 - 0 328 160 - - - - 0
+col 745f6e73 timestamp ns plain - 0 0 0 0 0 - 4 488 160 648 3 - - 0
+col 643332 date32 - plain - 0 0 0 0 0 - 0 656 80 - - - - 0
+col 643634 date64 - plain - 0 0 0 0 0 - 4 736 160 896 3 - - 0
+col 746d33325f73 time32 s plain - 0 0 0 0 0 - 0 904 80 - - - - 0
+col 746d33325f6d73 time32 ms plain - 0 0 0 0 0 - 4 984 80 1064 3 - - 0
+col 746d36345f7573 time64 us plain - 0 0 0 0 0 - 0 1072 160 - - - - 0
+col 746d36345f6e73 time64 ns plain - 0 0 0 0 0 - 0 1232 160 - - - - 0
+col 6475725f73 duration s plain - 0 0 0 0 0 - 0 1392 160 - - - - 0
+col 6475725f6d73 duration ms plain - 0 0 0 0 0 - 4 1552 160 1712 3 - - 0
+col 6475725f7573 duration us plain - 0 0 0 0 0 - 0 1720 160 - - - - 0
+col 6475725f6e73 duration ns plain - 0 0 0 0 0 - 0 1880 160 - - - - 0
+aura types_times/file.aura
+expected input
+end
+case types_text write
+options 1 65536 1 - -
+input types_text/input.bin 32 11
+col 73 string - plain - 0 0 0 0 0 - 4 0 94 96 4 104 132 4
+col 62 binary - plain - 0 0 0 0 0 - 0 240 96 - - 336 132 4
+col 735f6c61726765 string - large - 0 0 0 0 0 - 0 472 108 - - 584 264 8
+col 735f76696577 string - view - 0 0 0 0 0 - 4 848 94 944 4 952 132 4
+col 735f64696374 string - dict int8 0 0 0 0 0 - 0 1088 108 - - 1200 132 4
+col 695f64696374 int64 - dict int16 1 0 0 0 0 - 0 1336 256 - - - - 0
+col 666235 fixed_binary - plain - 0 0 0 0 5 - 4 1592 160 1752 4 - - 0
+col 66623136 fixed_binary - plain - 0 0 0 0 16 - 0 1760 512 - - - - 0
+col 75756964 uuid - plain - 0 0 0 0 0 - 4 2272 512 2784 4 - - 0
+col 6e6f7468696e67 null - plain - 0 0 0 0 0 - 32 2792 0 - - - - 0
+col 666c6167 bool - plain - 0 0 0 0 0 - 4 2792 4 2800 4 - - 0
+aura types_text/file.aura
+expected input
+end
+case text_forms write
+options 1 65536 1 - -
+input text_forms/input.bin 64 6
+col 696e745f74657874 string - plain - 0 0 0 0 0 - 3 0 739 744 8 752 260 4
+col 746d706c5f74657874 string - plain - 0 0 0 0 0 - 0 1016 636 - - 1656 260 4
+col 757569645f6c6f776572 string - plain - 0 0 0 0 0 - 3 1920 2170 4096 8 4104 260 4
+col 757569645f7570706572 binary - plain - 0 0 0 0 0 - 0 4368 2304 - - 6672 260 4
+col 757569645f6865785f6c6f776572 string - plain - 0 0 0 0 0 - 0 6936 2048 - - 8984 260 4
+col 757569645f6865785f7570706572 fixed_binary - plain - 0 0 0 0 32 - 0 9248 2048 - - - - 0
+aura text_forms/file.aura
+expected input
+end
+case predictors_stated write
+options 1 65536 1 - -
+rel 4 2 67726964 - - 0
+rel 4 3 7373 7367 - 0
+rel 4 4 666c - - 0
+rel 4 5 64 61 - 0
+rel 4 6 6470 61 - 0
+rel 4 7 6869 61 62 0
+rel 4 8 6c6f 61 62 0
+rel 4 9 6e6f74696f6e616c 7078 717479 0
+rel 4 12 6b73 6b6579 - 0
+rel 4 13 6b7374 6b6579 - 0
+rel 4 14 7573 6d73 - 0
+rel 4 16 73696465 7078 - 0
+rel 4 1 61 - - 0
+rel 4 5 62 61 - 0
+input predictors_stated/input.bin 96 19
+col 61 int64 - plain - 0 0 0 0 0 - 0 0 768 - - - - 0
+col 62 int64 - plain - 0 0 0 0 0 - 0 768 768 - - - - 0
+col 67726964 int64 - plain - 0 0 0 0 0 - 0 1536 768 - - - - 0
+col 7367 int64 - plain - 0 0 0 0 0 - 0 2304 768 - - - - 0
+col 7373 int64 - plain - 0 0 0 0 0 - 0 3072 768 - - - - 0
+col 666c bool - plain - 0 0 0 0 0 - 0 3840 12 - - - - 0
+col 64 int64 - plain - 0 0 0 0 0 - 0 3856 768 - - - - 0
+col 6470 int64 - plain - 0 0 0 0 0 - 0 4624 768 - - - - 0
+col 6869 int64 - plain - 0 0 0 0 0 - 0 5392 768 - - - - 0
+col 6c6f int64 - plain - 0 0 0 0 0 - 0 6160 768 - - - - 0
+col 7078 float64 - plain - 0 0 0 0 0 - 0 6928 768 - - - - 0
+col 717479 int64 - plain - 0 0 0 0 0 - 0 7696 768 - - - - 0
+col 6e6f74696f6e616c float64 - plain - 0 0 0 0 0 - 0 8464 768 - - - - 0
+col 6b6579 int64 - plain - 0 0 0 0 0 - 0 9232 768 - - - - 0
+col 6b73 int64 - plain - 0 0 0 0 0 - 0 10000 768 - - - - 0
+col 6b7374 int64 - plain - 0 0 0 0 0 - 0 10768 768 - - - - 0
+col 6d73 int64 - plain - 0 0 0 0 0 - 0 11536 768 - - - - 0
+col 7573 int64 - plain - 0 0 0 0 0 - 0 12304 768 - - - - 0
+col 73696465 int8 - plain - 0 0 0 0 0 - 0 13072 96 - - - - 0
+aura predictors_stated/file.aura
+expected input
+end
+case float_expressions write
+options 1 65536 1 - -
+rel 5 0 61 - - 0
+rel 5 0 62 - - 0
+rel 4 15 6530 61 - 0
+rel 4 15 6531 61 - 0
+rel 4 15 6532 61 - 0
+rel 4 15 6533 61 - 0
+rel 4 15 6534 61 62 0
+rel 4 15 6535 61 62 0
+rel 4 15 6536 61 62 0
+rel 4 15 6537 61 62 0
+rel 4 15 6538 61 62 0
+rel 4 15 6539 61 62 0
+rel 4 15 653130 61 62 0
+rel 4 15 653131 61 62 0
+rel 4 15 663332 61 62 0
+input float_expressions/input.bin 64 15
+col 61 float64 - plain - 0 0 0 0 0 - 0 0 512 - - - - 0
+col 62 float64 - plain - 0 0 0 0 0 - 0 512 512 - - - - 0
+col 6530 float64 - plain - 0 0 0 0 0 - 0 1024 512 - - - - 0
+col 6531 float64 - plain - 0 0 0 0 0 - 0 1536 512 - - - - 0
+col 6532 float64 - plain - 0 0 0 0 0 - 0 2048 512 - - - - 0
+col 6533 float64 - plain - 0 0 0 0 0 - 0 2560 512 - - - - 0
+col 6534 float64 - plain - 0 0 0 0 0 - 0 3072 512 - - - - 0
+col 6535 float64 - plain - 0 0 0 0 0 - 0 3584 512 - - - - 0
+col 6536 float64 - plain - 0 0 0 0 0 - 0 4096 512 - - - - 0
+col 6537 float64 - plain - 0 0 0 0 0 - 0 4608 512 - - - - 0
+col 6538 float64 - plain - 0 0 0 0 0 - 0 5120 512 - - - - 0
+col 6539 float64 - plain - 0 0 0 0 0 - 0 5632 512 - - - - 0
+col 653130 float64 - plain - 0 0 0 0 0 - 0 6144 512 - - - - 0
+col 653131 float64 - plain - 0 0 0 0 0 - 0 6656 512 - - - - 0
+col 663332 float32 - plain - 0 0 0 0 0 - 0 7168 256 - - - - 0
+aura float_expressions/file.aura
+expected input
+end
+case follow_forms write
+options 0 65536 1 follow_forms/plan.txt -
+input follow_forms/input.bin 64 4
+col 7078 int64 - plain - 0 0 0 0 0 - 0 0 512 - - - - 0
+col 67 int64 - plain - 0 0 0 0 0 - 0 512 512 - - - - 0
+col 66 int64 - plain - 0 0 0 0 0 - 0 1024 512 - - - - 0
+col 63 int64 - plain - 0 0 0 0 0 - 0 1536 512 - - - - 0
+aura follow_forms/file.aura
+expected input
+end
+case contexts write
+options 0 65536 1 contexts/plan.txt -
+input contexts/input.bin 256 10
+col 74 int64 - plain - 0 0 0 0 0 - 0 0 2048 - - - - 0
+col 63 int64 - plain - 0 0 0 0 0 - 0 2048 2048 - - - - 0
+col 666c6167 int64 - plain - 0 0 0 0 0 - 0 4096 2048 - - - - 0
+col 7a32 int64 - plain - 0 0 0 0 0 - 0 6144 2048 - - - - 0
+col 647436 int64 - plain - 0 0 0 0 0 - 0 8192 2048 - - - - 0
+col 646634 int64 - plain - 0 0 0 0 0 - 0 10240 2048 - - - - 0
+col 7333 int64 - plain - 0 0 0 0 0 - 0 12288 2048 - - - - 0
+col 707035 int64 - plain - 0 0 0 0 0 - 0 14336 2048 - - - - 0
+col 6438 int64 - plain - 0 0 0 0 0 - 0 16384 2048 - - - - 0
+col 737032 int64 - plain - 0 0 0 0 0 - 0 18432 2048 - - - - 0
+aura contexts/file.aura
+expected input
+end
+case omit_when_zero write
+options 0 65536 1 omit_when_zero/plan.txt -
+input omit_when_zero/input.bin 48 4
+col 636f6e64 int64 - plain - 0 0 0 0 0 - 0 0 384 - - - - 0
+col 71 int64 - plain - 0 0 0 0 0 - 0 384 384 - - - - 0
+col 76 int64 - plain - 0 0 0 0 0 - 0 768 384 - - - - 0
+col 77 int64 - plain - 0 0 0 0 0 - 0 1152 384 - - - - 0
+aura omit_when_zero/file.aura
+expected input
+end
+case lanes write
+options 0 65536 1 lanes/plan.txt -
+input lanes/input.bin 512 14
+col 737061727365 int64 - plain - 0 0 0 0 0 - 0 0 4096 - - - - 0
+col 72756e73 int64 - plain - 0 0 0 0 0 - 0 4096 4096 - - - - 0
+col 7261773634 int64 - plain - 0 0 0 0 0 - 0 8192 4096 - - - - 0
+col 72617736345f6e756c6c73 int64 - plain - 0 0 0 0 0 - 53 12288 4096 16384 64 - - 0
+col 6633325f62697473 uint32 - plain - 0 0 0 0 0 - 0 16448 2048 - - - - 0
+col 6636345f62697473 float64 - plain - 0 0 0 0 0 - 0 18496 4096 - - - - 0
+col 73687566 int64 - plain - 0 0 0 0 0 - 0 22592 4096 - - - - 0
+col 636f70696573 int64 - plain - 0 0 0 0 0 - 0 26688 4096 - - - - 0
+col 646563696d616c5f65736361706573 int64 - plain - 0 0 0 0 0 - 0 30784 4096 - - - - 0
+col 6d616e795f636c6173736573 int64 - plain - 0 0 0 0 0 - 0 34880 4096 - - - - 0
+col 6f6e655f636c617373 int64 - plain - 0 0 0 0 0 - 0 38976 4096 - - - - 0
+col 6d61736b65643136 uuid - plain - 0 0 0 0 0 - 0 43072 8192 - - - - 0
+col 636f6e7374 int64 - plain - 0 0 0 0 0 - 0 51264 4096 - - - - 0
+col 6633325f666c6f6174 float32 - plain - 0 0 0 0 0 - 0 55360 2048 - - - - 0
+aura lanes/file.aura
+expected input
+end
+case lanes_wide_alphabet write
+options 0 65536 1 lanes_wide_alphabet/plan.txt -
+input lanes_wide_alphabet/input.bin 2048 2
+col 77696465 int64 - plain - 0 0 0 0 0 - 0 0 16384 - - - - 0
+col 636c61737365735f6e756c6c73 int64 - plain - 0 0 0 0 0 - 258 16384 16384 32768 256 - - 0
+aura lanes_wide_alphabet/file.aura
+expected input
+end
+case lanes_small_blocks write
+options 0 65536 1 lanes_small_blocks/plan.txt -
+input lanes_small_blocks/input.bin 34 3
+col 76 int64 - plain - 0 0 0 0 0 - 0 0 272 - - - - 0
+col 67 int64 - plain - 0 0 0 0 0 - 0 272 272 - - - - 0
+col 72 int64 - plain - 0 0 0 0 0 - 2 544 272 816 5 - - 0
+aura lanes_small_blocks/file.aura
+expected input
+end
+case dictionary_chunks write
+options 1 65536 1 - -
+rel 5 0 6b6579 - - 0
+input dictionary_chunks/input.bin 65537 1
+col 6b6579 binary - plain - 0 0 0 0 0 - 0 0 196611 - - 196616 262152 4
+aura dictionary_chunks/file.aura
+expected input
+end
+case book_flat write_book
+options 4 16 1 - -
+rel 3 1 73696465 - - 0
+rel 3 5 736571 - - 0
+input book_flat/input.bin 128 7
+col 7473 timestamp ms plain - 0 0 0 0 0 - 0 0 1024 - - - - 0
+col 73696465 string - plain - 0 0 0 0 0 - 0 1024 384 - - 1408 516 4
+col 7072696365 float64 - plain - 0 0 0 0 0 - 0 1928 1024 - - - - 0
+col 717479 int64 - plain - 0 0 0 0 0 - 0 2952 1024 - - - - 0
+col 6f7264657273 int64 - plain - 0 0 0 0 0 - 0 3976 1024 - - - - 0
+col 69735f736e617073686f74 bool - plain - 0 0 0 0 0 - 0 5000 16 - - - - 0
+col 736571 int64 - plain - 0 0 0 0 0 - 0 5016 1024 - - - - 0
+aura book_flat/file.aura
+expected input
+book book_flat/book.bin 60 4
+grouprows 5240 480
+values 717479
+top bid_px 2984 480
+top bid_qty 3464 480
+top ask_px 3944 480
+top ask_qty 4424 480
+final side 4904 112
+final price 5016 112
+final qty 5128 112
+block 0 0 13 24
+array index <u2 0 66
+array size <u4 72 132
+array price <i8 208 192
+array start <u4 400 96
+array clear_group <u4 496 0
+array clear_index <u4 496 0
+array value:qty <u4 496 132
+array value_start:qty <u4 632 96
+block 33 16 16 29
+array index <u2 728 72
+array size <u4 800 144
+array price <i8 944 232
+array start <u4 1176 116
+array clear_group <u4 1296 76
+array clear_index <u4 1376 76
+array value:qty <u4 1456 144
+array value_start:qty <u4 1600 116
+block 69 32 10 20
+array index <u2 1720 82
+array size <u4 1808 164
+array price <i8 1976 160
+array start <u4 2136 80
+array clear_group <u4 2216 40
+array clear_index <u4 2256 40
+array value:qty <u4 2296 164
+array value_start:qty <u4 2464 80
+block 110 48 9 16
+array index <u2 2544 36
+array size <u4 2584 72
+array price <i8 2656 128
+array start <u4 2784 64
+array clear_group <u4 2848 0
+array clear_index <u4 2848 0
+array value:qty <u4 2848 72
+array value_start:qty <u4 2920 64
+end
+case book_no_time_no_snapshot write_book
+options 5 65536 1 - -
+rel 3 2 7078 - - 0
+rel 3 3 73697a65 - - 0
+rel 3 4 - - - 0
+input book_no_time_no_snapshot/input.bin 91 3
+col 69735f61736b bool - plain - 0 0 0 0 0 - 0 0 12 - - - - 0
+col 7078 int64 - plain - 0 0 0 0 0 - 0 16 728 - - - - 0
+col 73697a65 int64 - plain - 0 0 0 0 0 - 0 744 728 - - - - 0
+aura book_no_time_no_snapshot/file.aura
+expected input
+book book_no_time_no_snapshot/book.bin 25 1
+grouprows 2720 200
+values 73697a65
+top bid_px 1392 200
+top bid_qty 1592 200
+top ask_px 1792 200
+top ask_qty 1992 200
+final side 2192 176
+final price 2368 176
+final qty 2544 176
+block 0 0 14 29
+array index <u2 0 182
+array size <u4 184 364
+array price <i8 552 232
+array start <u4 784 116
+array clear_group <u4 904 0
+array clear_index <u4 904 0
+array value:size <u4 904 364
+array value_start:size <u4 1272 116
+end
+case book_wide_fold_nulls write
+options 8 65536 1 - -
+input book_wide_fold_nulls/input.bin 24 13
+col 7473 int64 - plain - 0 0 0 0 0 - 0 0 192 - - - - 0
+col 6269645f305f7072696365 float64 - plain - 0 0 0 0 0 - 0 192 192 - - - - 0
+col 6269645f305f73697a65 float64 - plain - 0 0 0 0 0 - 0 384 192 - - - - 0
+col 6269645f315f7072696365 float64 - plain - 0 0 0 0 0 - 3 576 192 768 3 - - 0
+col 6269645f315f73697a65 float64 - plain - 0 0 0 0 0 - 3 776 192 968 3 - - 0
+col 6269645f325f7072696365 float64 - plain - 0 0 0 0 0 - 12 976 192 1168 3 - - 0
+col 6269645f325f73697a65 float64 - plain - 0 0 0 0 0 - 12 1176 192 1368 3 - - 0
+col 61736b5f305f7072696365 float64 - plain - 0 0 0 0 0 - 0 1376 192 - - - - 0
+col 61736b5f305f73697a65 float64 - plain - 0 0 0 0 0 - 0 1568 192 - - - - 0
+col 61736b5f315f7072696365 float64 - plain - 0 0 0 0 0 - 3 1760 192 1952 3 - - 0
+col 61736b5f315f73697a65 float64 - plain - 0 0 0 0 0 - 3 1960 192 2152 3 - - 0
+col 61736b5f325f7072696365 float64 - plain - 0 0 0 0 0 - 12 2160 192 2352 3 - - 0
+col 61736b5f325f73697a65 float64 - plain - 0 0 0 0 0 - 12 2360 192 2552 3 - - 0
+aura book_wide_fold_nulls/file.aura
+expected input
+book book_wide_fold_nulls/book.bin 24 1
+grouprows 2344 192
+values 717479
+top bid_px 1528 192
+top bid_qty 1720 192
+top ask_px 1912 192
+top ask_qty 2104 192
+final side 2296 16
+final price 2312 16
+final qty 2328 16
+block 0 0 6 12
+array index <u2 0 228
+array size <u4 232 456
+array price <i8 688 96
+array start <u4 784 48
+array clear_group <u4 832 96
+array clear_index <u4 928 96
+array value:qty <u4 1024 456
+array value_start:qty <u4 1480 48
+end
+case book_wide_fold_nan write
+options 8 65536 1 - -
+input book_wide_fold_nan/input.bin 24 9
+col 7473 int64 - plain - 0 0 0 0 0 - 0 0 192 - - - - 0
+col 6269645f305f7072696365 float64 - plain - 0 0 0 0 0 - 0 192 192 - - - - 0
+col 6269645f305f73697a65 float64 - plain - 0 0 0 0 0 - 0 384 192 - - - - 0
+col 6269645f315f7072696365 float64 - plain - 0 0 0 0 0 - 0 576 192 - - - - 0
+col 6269645f315f73697a65 float64 - plain - 0 0 0 0 0 - 0 768 192 - - - - 0
+col 61736b5f305f7072696365 float64 - plain - 0 0 0 0 0 - 0 960 192 - - - - 0
+col 61736b5f305f73697a65 float64 - plain - 0 0 0 0 0 - 0 1152 192 - - - - 0
+col 61736b5f315f7072696365 float64 - plain - 0 0 0 0 0 - 0 1344 192 - - - - 0
+col 61736b5f315f73697a65 float64 - plain - 0 0 0 0 0 - 0 1536 192 - - - - 0
+aura book_wide_fold_nan/file.aura
+expected input
+book book_wide_fold_nan/book.bin 24 1
+grouprows 1792 192
+values 717479
+top bid_px 976 192
+top bid_qty 1168 192
+top ask_px 1360 192
+top ask_qty 1552 192
+final side 1744 16
+final price 1760 16
+final qty 1776 16
+block 0 0 4 8
+array index <u2 0 144
+array size <u4 144 288
+array price <i8 432 64
+array start <u4 496 32
+array clear_group <u4 528 64
+array clear_index <u4 592 64
+array value:qty <u4 656 288
+array value_start:qty <u4 944 32
+end
+case book_wide_fold_full write
+options 8 65536 1 - -
+input book_wide_fold_full/input.bin 8 9
+col 7473 int64 - plain - 0 0 0 0 0 - 0 0 64 - - - - 0
+col 6269645f305f7072696365 float64 - plain - 0 0 0 0 0 - 0 64 64 - - - - 0
+col 6269645f305f73697a65 float64 - plain - 0 0 0 0 0 - 0 128 64 - - - - 0
+col 6269645f315f7072696365 float64 - plain - 0 0 0 0 0 - 0 192 64 - - - - 0
+col 6269645f315f73697a65 float64 - plain - 0 0 0 0 0 - 0 256 64 - - - - 0
+col 61736b5f305f7072696365 float64 - plain - 0 0 0 0 0 - 0 320 64 - - - - 0
+col 61736b5f305f73697a65 float64 - plain - 0 0 0 0 0 - 0 384 64 - - - - 0
+col 61736b5f315f7072696365 float64 - plain - 0 0 0 0 0 - 0 448 64 - - - - 0
+col 61736b5f315f73697a65 float64 - plain - 0 0 0 0 0 - 0 512 64 - - - - 0
+aura book_wide_fold_full/file.aura
+expected input
+book book_wide_fold_full/book.bin 8 1
+grouprows 832 64
+values 717479
+top bid_px 480 64
+top bid_qty 544 64
+top ask_px 608 64
+top ask_qty 672 64
+final side 736 32
+final price 768 32
+final qty 800 32
+block 0 0 4 8
+array index <u2 0 64
+array size <u4 64 128
+array price <i8 192 64
+array start <u4 256 32
+array clear_group <u4 288 16
+array clear_index <u4 304 16
+array value:qty <u4 320 128
+array value_start:qty <u4 448 32
+end
+case book_from_plan write
+options 0 65536 1 book_from_plan/plan.txt -
+input book_from_plan/input.bin 70 7
+col 7473 int64 - plain - 0 0 0 0 0 - 0 0 560 - - - - 0
+col 73696465 int8 - plain - 0 0 0 0 0 - 0 560 70 - - - - 0
+col 7072696365 int64 - plain - 0 0 0 0 0 - 0 632 560 - - - - 0
+col 717479 int64 - plain - 0 0 0 0 0 - 0 1192 560 - - - - 0
+col 6f7264657273 int64 - plain - 0 0 0 0 0 - 0 1752 560 - - - - 0
+col 736e6170 bool - plain - 0 0 0 0 0 - 0 2312 9 - - - - 0
+col 76656e7565 string - plain - 0 0 0 0 0 - 0 2328 70 - - 2400 284 4
+aura book_from_plan/file.aura
+expected input
+book book_from_plan/book.bin 30 2
+grouprows 3112 240
+values 717479 6f7264657273
+top bid_px 1864 240
+top bid_qty 2104 240
+top ask_px 2344 240
+top ask_qty 2584 240
+final side 2824 96
+final price 2920 96
+final qty 3016 96
+block 0 0 10 21
+array index <u2 0 80
+array size <u4 80 160
+array price <i8 240 168
+array start <u4 408 84
+array clear_group <u4 496 60
+array clear_index <u4 560 60
+array value:qty <u4 624 160
+array value_start:qty <u4 784 84
+array value:orders <u4 872 160
+array value_start:orders <u4 1032 84
+block 40 16 10 16
+array index <u2 1120 60
+array size <u4 1184 120
+array price <i8 1304 128
+array start <u4 1432 64
+array clear_group <u4 1496 0
+array clear_index <u4 1496 0
+array value:qty <u4 1496 120
+array value_start:qty <u4 1616 64
+array value:orders <u4 1680 120
+array value_start:orders <u4 1800 64
+end
+case windows_and_rows write
+options 0 65536 1 windows_and_rows/plan.txt -
+input windows_and_rows/input.bin 80 2
+col 7473 timestamp ms plain - 0 0 0 0 0 - 0 0 640 - - - - 0
+col 76 float64 - plain - 0 0 0 0 0 - 0 640 640 - - - - 0
+aura windows_and_rows/file.aura
+expected input
+read window int 1767225612066 int 1767225624920
+readtable windows_and_rows/expected.bin 26 2
+col 7473 timestamp ms plain - 0 0 0 0 0 - 0 0 208 - - - - 0
+col 76 float64 - plain - 0 0 0 0 0 - 0 208 208 - - - - 0
+read rows 79 0 33 33 16 15
+readtable windows_and_rows/expected.bin 6 2
+col 7473 timestamp ms plain - 0 0 0 0 0 - 0 416 48 - - - - 0
+col 76 float64 - plain - 0 0 0 0 0 - 0 464 48 - - - - 0
+end
+case time_float64 write
+options 0 16 1 - -
+rel 1 0 74 - - 0
+input time_float64/input.bin 48 2
+col 74 float64 - plain - 0 0 0 0 0 - 0 0 384 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 384 384 - - - - 0
+aura time_float64/file.aura
+expected input
+read window float 00000000007a71c0 float 0000000000a05540
+readtable time_float64/expected.bin 21 2
+col 74 float64 - plain - 0 0 0 0 0 - 0 0 168 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 168 168 - - - - 0
+end
+case time_float32 write
+options 0 16 1 - -
+rel 1 0 74 - - 0
+input time_float32/input.bin 48 2
+col 74 float32 - plain - 0 0 0 0 0 - 0 0 192 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 192 384 - - - - 0
+aura time_float32/file.aura
+expected input
+read window float 0000000000ec77c0 float 0000000000f27140
+readtable time_float32/expected.bin 36 2
+col 74 float32 - plain - 0 0 0 0 0 - 0 0 144 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 144 288 - - - - 0
+end
+case time_float16 write
+options 0 16 1 - -
+rel 1 0 74 - - 0
+input time_float16/input.bin 48 2
+col 74 float16 - plain - 0 0 0 0 0 - 0 0 96 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 96 384 - - - - 0
+aura time_float16/file.aura
+expected input
+read window float 0000000000a041c0 float 00000000008025c0
+readtable time_float16/expected.bin 9 2
+col 74 float16 - plain - 0 0 0 0 0 - 0 0 18 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 24 72 - - - - 0
+end
+case time_uint64 write
+options 0 16 1 - -
+rel 1 0 74 - - 0
+input time_uint64/input.bin 48 2
+col 74 uint64 - plain - 0 0 0 0 0 - 0 0 384 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 384 384 - - - - 0
+aura time_uint64/file.aura
+expected input
+read window int 2183786890357461423 uint 16988175029610397625
+readtable time_uint64/expected.bin 37 2
+col 74 uint64 - plain - 0 0 0 0 0 - 0 0 296 - - - - 0
+col 78 int64 - plain - 0 0 0 0 0 - 0 296 296 - - - - 0
+end
+case notes_and_metadata write
+options 0 65536 1 - 7265666572656e63652066696c653a206e6f746573206172656120776974682061206465736372697074696f6e
+meta 736f75726365 73796e746865746963
+meta 6b c3a9
+input notes_and_metadata/input.bin 12 2
+col 74696d65 int64 - plain - 0 0 0 0 0 - 0 0 96 - - - - 0
+col 78 float64 - plain - 0 0 0 0 0 - 0 96 96 - - - - 0
+aura notes_and_metadata/file.aura
+expected input
+end
+case saved_plan write
+options 0 65536 1 saved_plan/plan.txt -
+input saved_plan/input.bin 300 4
+col 7473 timestamp us plain - 0 0 0 0 0 - 0 0 2400 - - - - 0
+col 626964 float64 - plain - 0 0 0 0 0 - 0 2400 2400 - - - - 0
+col 61736b float64 - plain - 0 0 0 0 0 - 0 4800 2400 - - - - 0
+col 76656e7565 string - plain - 0 0 0 0 0 - 0 7200 300 - - 7504 1204 4
+aura saved_plan/file.aura
+expected input
+end
+case profile_small write
+options 1 65536 2 - -
+input profile_small/input.bin 200 2
+col 76 int64 - plain - 0 0 0 0 0 - 0 0 1600 - - - - 0
+col 77 int64 - plain - 0 0 0 0 0 - 0 1600 1600 - - - - 0
+aura profile_small/file.aura
+expected input
+end
+case profile_fast write
+options 1 65536 0 - -
+input profile_fast/input.bin 200 1
+col 76 int64 - plain - 0 0 0 0 0 - 0 0 1600 - - - - 0
+aura profile_fast/file.aura
+expected input
+end
+case no_discovery write
+options 16 65536 1 - -
+input no_discovery/input.bin 50 3
+col 7473 timestamp s plain - 0 0 0 0 0 - 0 0 400 - - - - 0
+col 70 float64 - plain - 0 0 0 0 0 - 0 400 400 - - - - 0
+col 6964 string - plain - 0 0 0 0 0 - 0 800 150 - - 952 204 4
+aura no_discovery/file.aura
+expected input
+end
+refused refused/old_version.aura AURA_ERR_VERSION open
+refused refused/bad_checksum.aura AURA_ERR_CRC read
+refused refused/truncated.aura AURA_ERR_CORRUPT open

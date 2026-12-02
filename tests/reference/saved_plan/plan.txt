@@ -1,0 +1,5 @@
+aura-plan version=10 block_rows=65536 profile=default time=ts
+ts: timestamp(us) kind=int64 pred=step pos=0
+venue: string kind=str pred=raw pos=3
+bid: float64 kind=float64 scale=2 pred=step pos=1
+ask: float64 kind=float64 scale=2 pred=diff(bid) pos=2
