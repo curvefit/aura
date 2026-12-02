@@ -247,10 +247,10 @@ def write_readme(out: Path, manifest: dict[str, Any]) -> None:
     a("")
     a("## Regenerating")
     a("")
-    a("The files change only when the format changes. After a deliberate format change (bump `AURA_VERSION`, update "
-      "`docs/SPEC.md`), run `python3 tools/make_reference.py tests/reference` from the repository root and commit "
-      "the folder. The output does not depend on the machine, the instruction set (`AURA_ISA`) or the number of "
-      "threads.")
+    a("The files change when the format changes (bump `AURA_VERSION` and update `docs/SPEC.md` first) or when the "
+      "writer makes other choices for the same input (a planner or coder change: no version bump). Then run "
+      "`python3 tools/make_reference.py tests/reference` from the repository root and commit the folder. The output "
+      "does not depend on the machine, the instruction set (`AURA_ISA`) or the number of threads.")
     (out / "README.md").write_text("\n".join(lines) + "\n")
 
 

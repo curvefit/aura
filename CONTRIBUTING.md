@@ -139,8 +139,8 @@ refuse): one case per format feature, with a coverage table of the format's item
 second implementation of the format must reproduce. `python/tests/test_reference.py` and `tests/reference.rs` check
 that the writer still gives those bytes and the reader those outputs; a failure says which case changed.
 
-They change only with the format. After a deliberate format change (bump `AURA_VERSION`, update `docs/SPEC.md`),
-regenerate and commit the folder:
+They change when the format changes (bump `AURA_VERSION` and update `docs/SPEC.md` first) or when the writer makes
+other choices for the same input (a planner or coder change: no version bump). Then regenerate and commit the folder:
 
 ```bash
 python3 tools/make_reference.py tests/reference

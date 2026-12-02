@@ -16,8 +16,9 @@ use aura::ffi;
 use aura::{ErrorKind, File, Indexes, Sizes};
 
 const REGENERATE: &str =
-    "if the format changed on purpose, bump AURA_VERSION, update docs/SPEC.md, then \
-regenerate with tools/make_reference.py and commit; if not, this is a bug";
+    "if the format or the writer's choices changed on purpose, regenerate with \
+tools/make_reference.py and commit (a format change also bumps AURA_VERSION and updates docs/SPEC.md); \
+if not, this is a bug";
 
 /// `tests/reference/`, or the folder `AURA_REFERENCE_DIR` names (a changed copy, to see a check fail)
 fn folder() -> PathBuf {

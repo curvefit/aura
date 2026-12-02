@@ -33,8 +33,8 @@ MANIFEST: dict[str, Any] = json.loads((REF / "manifest.json").read_text()) if RE
 CASES = {c["name"]: c for c in MANIFEST["cases"]}
 pytestmark = pytest.mark.skipif(REF is None, reason="tests/reference/ not found (CI copies it beside the tests)")
 
-REGENERATE = ("if the format changed on purpose, bump AURA_VERSION, update docs/SPEC.md, then regenerate with "
-              "tools/make_reference.py and commit; if not, this is a bug")
+REGENERATE = ("if the format or the writer's choices changed on purpose, regenerate with tools/make_reference.py "
+              "and commit (a format change also bumps AURA_VERSION and updates docs/SPEC.md); if not, this is a bug")
 ERRORS = {"AURA_ERR_CORRUPT": -4, "AURA_ERR_CRC": -5, "AURA_ERR_VERSION": -6}
 
 

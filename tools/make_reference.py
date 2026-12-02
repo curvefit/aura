@@ -8,7 +8,8 @@ the same bytes. Per case it writes the input table, the .aura file the writer ma
 and the expected outputs of a read; tests/reference/manifest.json lists them with their SHA-256, index.txt is the
 same list in lines for the Rust test, and the coverage table of README.md is made from tools/aura_walk.py, which
 walks each file by the spec alone. Regenerate after a deliberate format change (bump AURA_VERSION and update
-docs/SPEC.md first) and commit the folder; test_reference.py and tests/reference.rs then hold the core to it.
+docs/SPEC.md first) or a change of the writer's choices (no version bump) and commit the folder;
+test_reference.py and tests/reference.rs then hold the core to it.
 """
 from __future__ import annotations
 
