@@ -1,0 +1,9 @@
+aura-plan version=10 block_rows=16 profile=default time=ts book=price groups=bids:-1,asks:1
+ts: int64 kind=int64 pred=step role=time pos=0
+snap: bool kind=bool pred=follow(ts) form=gaps role=snapshot pos=5
+_snapshot_start: bool kind=bool pred=follow(ts) form=gaps flags=snap_clear role=clear,hidden pos=7
+price: int64 kind=int64 pred=ladder ctx=depth8 axis=1 role=price pos=2
+qty: int64 kind=int64 pred=state(price) ctx=depth8 axis=1 role=quantity pos=3
+orders: int64 kind=int64 pred=state(price) ctx=depth8 axis=1 pos=4
+venue: string kind=str pred=raw axis=1 role=level pos=6
+derived side: int8 role=side pos=1 values=0,1

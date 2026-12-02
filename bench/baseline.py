@@ -605,17 +605,32 @@ def clock_reads(reads: dict, reps: int, wall_main: bool, post=None, limit: float
     return dead
 
 
-def check_same_rows(results: dict, what: str) -> None:
+def check_same_rows(results: dict, what: str, per_row: dict | None = None) -> None:
     """Every format's read of the same selection returns as many rows as Aura's, or the run stops: a time for a
-    read that returned other rows (a filter built in the wrong unit returns none, quickly) is not a result."""
-    rows = {k: v["rows"] for k, v in results.items() if "rows" in v}
+    read that returned other rows (a filter built in the wrong unit returns none, quickly) is not a result.
+    per_row: formats whose unit is not the table's row, with their records per table row (DBN of a wide snapshot
+    table holds one record per level, 51 for 25 levels a side and the clear): such a format must return that
+    multiple. None for a format: its records per row are not constant, so it cannot be compared and is left out."""
+    per_row = per_row or {}
+    rows = {k: v["rows"] for k, v in results.items() if "rows" in v and not (k in per_row and per_row[k] is None)}
     ref = next((rows[k] for k in ("aura", "aura_fold") if k in rows), None)
-    bad = {k: n for k, n in rows.items() if ref is not None and n != ref}
+    bad = {k: n for k, n in rows.items() if ref is not None and n != ref * per_row.get(k, 1)}
     if bad:
         raise SystemExit(f"bench: the {what} does not return the same rows in every format: Aura {ref:,}, "
-                         + ", ".join(f"{k} {n:,}" for k, n in sorted(bad.items()))
+                         + ", ".join(f"{k} {n:,}" + (f" (expected {ref * per_row[k]:,}: {per_row[k]} records per row)"
+                                                     if k in per_row else "") for k, n in sorted(bad.items()))
                          + ". The selection of those formats is wrong (bounds or value of another type or unit?); "
                          "the run stops here.")
+
+
+def dbn_records_per_row(res: dict) -> dict:
+    """The records a DBN file holds per table row, for check_same_rows: {} when it is one (trades, quotes, update
+    books), the whole number when every row became the same number of records, None when the number varies."""
+    nrec, nrow = res.get("dbn_records"), res.get("rows")
+    if not nrec or not nrow or nrec == nrow:
+        return {}
+    per = nrec // nrow if nrec % nrow == 0 else None
+    return {k: per for k in ("dbn", "dbn_zst", "dbn_zst19")}
 
 
 def window_rows_tparquet(path: str, ts: str, lo: int, hi: int) -> pa.Table:
@@ -731,7 +746,8 @@ def time_one(res: dict, threads: int, ncores_label: str, reps: int, only: list |
             print(f"      {k}: " + (v["error"] if "error" in v else f"{v['median_s'] * 1e3:.1f} ms ({v['clock']})")
                   + (f", {v['rows']:,} rows" if "rows" in v else ""), flush=True)
         if op == "window":
-            check_same_rows(out[op], f"window read of {res.get('id', '?')} ({ts} in [{w['lo']}, {w['hi']}])")
+            check_same_rows(out[op], f"window read of {res.get('id', '?')} ({ts} in [{w['lo']}, {w['hi']}])",
+                            dbn_records_per_row(res))
     if res.get("book") and "aura" in ok and not only:
         ap = ok["aura_fold" if "aura_fold" in ok else "aura"]["file"]  # a snapshot table has depth views in its opt-in book form only
         k = res["book"]["depth_full"]

@@ -53,6 +53,7 @@ jobs:
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
           cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
+          cp -r tests/reference "$RUNNER_TEMP/tests/reference"  # the reference files (test_reference.py)
           cd "$RUNNER_TEMP" && AURA_EXPECT_ISA=avx2 python -m pytest -q tests
 
   lint:
@@ -192,4 +193,5 @@ jobs:
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
           cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
+          cp -r tests/reference "$RUNNER_TEMP/tests/reference"  # the reference files (test_reference.py)
           cd "$RUNNER_TEMP" && python -m pytest -q tests

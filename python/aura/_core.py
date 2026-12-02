@@ -231,6 +231,10 @@ class AuraReplayBlockC(Structure):
 
 
 
+class AuraTopsC(Structure):  # the outputs of the calls for backtest logic (docs/replay.md)
+    _fields_ = [(n, c_void_p) for n in ("bid_index", "ask_index", "bid_size", "ask_size", "bid_src", "ask_src")]
+
+
 class AuraPredicateC(Structure):
     _fields_ = [("column", c_char_p), ("values", POINTER(AuraValueC)), ("nvalues", c_uint32)]
 
@@ -442,6 +446,13 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_replay_value_column.argtypes = [c_void_p, c_int32]
     lib.aura_replay_value_column.restype = c_int32
     lib.aura_replay_column_state.argtypes = [c_void_p, c_uint32]
+    lib.aura_replay_book_open.argtypes = [c_void_p, POINTER(c_void_p)]
+    lib.aura_replay_book_close.argtypes, lib.aura_replay_book_close.restype = [c_void_p], None
+    lib.aura_replay_book_messages.argtypes = [c_void_p, c_int64, POINTER(AuraTopsC), c_void_p]
+    lib.aura_replay_book_messages.restype = lib.aura_replay_book_changes.restype = lib.aura_replay_book_at.restype = c_int64
+    lib.aura_replay_book_changes.argtypes = [c_void_p, c_int64, c_int, POINTER(AuraTopsC)] + [c_void_p] * 3
+    lib.aura_replay_book_at.argtypes = [c_void_p, c_void_p, c_void_p, c_int64, POINTER(AuraTopsC), c_void_p]
+    lib.aura_replay_book_best.argtypes = [c_void_p, c_void_p]
     lib.aura_replay_column_state.restype = c_int
 
 

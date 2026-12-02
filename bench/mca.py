@@ -14,6 +14,11 @@ The loops (docs/replay.md, "Where the cycles go in a replay", and the lane decod
     rANS, table       dec_rans_lut_avx2     the 32-way rANS symbol decode with a table and contexts, csrc/core/rans.c
     rANS, shuffle     dec_rans_shuf32_avx2  the 32-way rANS symbol decode for small alphabets (VPSHUFB), csrc/core/rans.c
     resolve           cde_resolve_avx2      symbols to values a group of 16 at a time, csrc/core/lane_decode.c
+    backtest calls    rtop_pack32_avx2_pass, rtop_groups_avx2_pass, rtop_merge4_avx2_pass, aura_replay_book_messages,
+                      aura_replay_book_at
+                                            (csrc/core/reader.c; the per-message gather and the two ways the at-times
+                                            call places its asks are inlined into the public calls, so the public
+                                            symbol is cut out); `--only LABEL ...` runs some targets
 
 How: the C is compiled to assembly (the core as the Python package builds it: -O3 -std=c11, no instruction-set
 flags: the AVX2 passes carry their own target attribute), the function's assembly is cut out, every innermost
@@ -63,11 +68,22 @@ TARGETS = [
     ("rans_table_avx2", "dec_rans_lut_avx2", "core", ["-O3", "-std=c11"]),
     ("rans_shuffle_avx2", "dec_rans_shuf32_avx2", "core", ["-O3", "-std=c11"]),
     ("resolve_avx2", "cde_resolve_avx2", "core", ["-O3", "-std=c11"]),
+    # the calls for backtest logic (docs/replay.md): the pack of the changed rows (with the message of each row
+    # from the marks), the per-message fill behind the message of each row on the other paths, the merge of asks
+    # and messages in 4 lanes, the per-message call (its gather rbook_gather is inlined) and the at-times call (its
+    # merge rbook_merge and per-ask search rbook_rank are inlined)
+    ("top_pack_avx2", "rtop_pack32_avx2_pass", "core", ["-O3", "-std=c11"]),
+    ("top_groups_avx2", "rtop_groups_avx2_pass", "core", ["-O3", "-std=c11"]),
+    ("at_lanes_avx2", "rtop_merge4_avx2_pass", "core", ["-O3", "-std=c11"]),
+    ("per_message", "aura_replay_book_messages", "core", ["-O3", "-std=c11"]),
+    ("at_times", "aura_replay_book_at", "core", ["-O3", "-std=c11"]),
 ]
 
 
 def function_lines(asm: list[str], sym: str) -> list[str]:
-    start = next((i for i, x in enumerate(asm) if x.startswith(sym + ":")), None)
+    """The assembly of `sym`, or of the compiler's clone of it (`sym.constprop.0`, `sym.isra.0`, `sym.part.0`)."""
+    head = re.compile(re.escape(sym) + r"(\.(constprop|isra|part)\.\d+)*:")
+    start = next((i for i, x in enumerate(asm) if head.match(x)), None)
     if start is None:
         return []
     out = []
@@ -106,6 +122,7 @@ def main() -> None:
     ap.add_argument("--cpu", default="znver3", help="llvm-mca -mcpu (this machine: Ryzen 7 5800X is Zen 3)")
     ap.add_argument("--out", default=str(HERE / "results" / "mca"))
     ap.add_argument("--cc", default="gcc")
+    ap.add_argument("--only", nargs="*")  # labels of TARGETS to run (default: all)
     a = ap.parse_args()
     mca = shutil.which("llvm-mca")
     if not mca:
@@ -119,6 +136,8 @@ def main() -> None:
     summary = []
     cache: dict = {}
     for label, sym, src, flags in TARGETS:
+        if a.only and label not in a.only:
+            continue
         key = (src, tuple(flags))
         if key not in cache:
             path, extra = sources[src]

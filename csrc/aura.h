@@ -785,6 +785,52 @@ int  aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_p
                           int64_t *ask_price, int64_t *ask_size);
 void aura_replay_book_close(AuraReplayBook *b);
 
+/* Calls for backtest logic (docs/replay.md, "Calls for backtest logic"): the top of the book where a strategy
+   wants it, written into arrays the caller owns, on the same book object as the calls above (they can be mixed in
+   one pass). A top is the index of the best bid and of the best ask (bid_levels / levels on an empty side) and
+   the size at each (0 on an empty side), in the block's size width; for a read with several values also the
+   source of each best (value j there is value[j][source]; aura_replay_values_at fills an array). */
+typedef struct {
+    uint32_t *bid_index, *ask_index; /* required */
+    void     *bid_size, *ask_size;   /* required: uint32_t or int64_t entries (the block's size_width);
+                                        aura_replay_book_at writes int64_t in every block */
+    int32_t  *bid_src, *ask_src;     /* both or neither, and only for a read with several values */
+} AuraTops;
+/* Once per message: apply the next n messages (groups) of the current block, to its end at most, and write the top
+   after each message's last row and clears: entry i is the block's message g + i, g being the position's message
+   (AuraBest.group before the call; the messages of a block are counted by the calls' return values when only
+   this call moves the book), so its time is entry group0 + g + i of a message column. A message without rows is
+   an entry of its own (the top before it, or after its clears). row_end (or NULL) gets the block's rows applied
+   after each message. out may be NULL (the messages are applied, nothing is written). Returns the messages
+   applied, 0 at the end of the read, or an error.
+   The rows calls above step by rows: they leave the position after every message that ends at their last row,
+   messages without rows included; this call and aura_replay_book_at step by whole messages. A position inside a
+   message (after a rows call) makes the rest of that message the first entry. */
+int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *out, int64_t *row_end);
+/* The rows that changed the top: apply up to n rows of the current block (as aura_replay_book_rows does) and write,
+   packed, the rows after which the top differs from the top before the row: the row's number in the block into
+   row, the new top into out, and with group (or NULL) the block's message the row belongs to (its time is entry
+   group0 + group of a message column). A top differs when a best index or a size at a best does; for a read with
+   several values when a best index or the source at a best does (every row that moved a best or wrote a best
+   level: a value may then be the same as before, and none that changed is missed). levels_only != 0: the best
+   indexes alone. The top after a message's last row is the top after its clears. Every output needs room for n
+   entries. *changes gets the rows written; returns the rows applied, 0 at the end of the read, or an error. */
+int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, const AuraTops *out, uint32_t *row,
+                                 uint32_t *group, int64_t *changes);
+/* The top at a list of times. message_time: one time per message of the read (aura_replay_groups entries: a message
+   column from aura_replay_group_column, or any int64 clock of the caller's); times: the n asks, sorted upward. The
+   answer to an ask is the top after the last message whose time is at or before it: messages are applied from the
+   position while their time is not above the ask. An ask before the first message gets the top at the position
+   (the read's starting book for a new book object), an ask after the last message the read's last top.
+   Indexes belong to a block, so a call answers the asks that are settled inside the current block and stops at
+   its end: it returns the asks answered (entries 0 .. return - 1 of out; the sizes are int64_t here, whatever
+   the block's width, because the caller cannot know the block before the call) and *block (or NULL) gets their block;
+   the caller goes on with times + return until all are answered (a return of 0 with n > 0 means the block held no
+   answer, the next call starts the next block). The position ends after the last message applied. A read without
+   blocks is AURA_ERR_ARGS. */
+int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, const int64_t *times, int64_t n,
+                            const AuraTops *out, int64_t *block);
+
 /* One row at a time in the caller's own loop (docs/replay.md, "One row at a time"): the state of a block's book as
    a small struct the caller keeps as a local variable, and an inline step that applies one row of the block's
    arrays and keeps the best of both sides. Per row: one store, the row's side from its index, the sizes at the

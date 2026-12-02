@@ -1,0 +1,11 @@
+aura-plan version=10 block_rows=65536 profile=default time=-
+t: int64 kind=int64 pred=step pos=0
+c: int64 kind=int64 pred=step pos=1
+flag: int64 kind=int64 pred=raw pos=2
+z2: int64 kind=int64 pred=step ctx=zero2(t) pos=3
+dt6: int64 kind=int64 pred=step ctx=dt6(t) pos=4
+df4: int64 kind=int64 pred=raw(flag) ctx=dt_flip4(t) pos=5
+s3: int64 kind=int64 pred=raw ctx=sign3(c) pos=6
+pp5: int64 kind=int64 pred=step ctx=price_path5(c) pos=7
+d8: int64 kind=int64 pred=step ctx=depth8 pos=8
+sp2: int64 kind=int64 pred=raw ctx=zero2(t) pos=9

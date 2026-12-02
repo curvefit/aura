@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aura  # noqa: E402
 from aura import _core as C  # noqa: E402
 
+import book_rig  # noqa: E402
 import capi  # noqa: E402
 import sweep_guard  # noqa: E402
 
@@ -439,6 +440,7 @@ def check_case(case: dict[str, Any], path: Path) -> dict[str, Any]:
             assert g == w1, f"seed {seed} row {i}: first value only gives {g}, the naive book {w1}"
     rows = check_step(path, f"seed {seed}")
     assert rows is None or rows == len(want_rows)
+    book_rig.check_backtest_file(path, f"seed {seed}")   # the calls for backtest logic, tops with sources
     return {"rows": len(want_rows), "nv": case["nv"], "blocks": len(rep["blocks"]),
             "wide": sum(1 for o in rep["blocks"] for n in names if o["values"][n].dtype == np.int64),
             "clears": sum(len(o["clear_index"]) for o in rep["blocks"])}

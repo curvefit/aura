@@ -102,6 +102,7 @@ static void *xal(size_t n) {
     } while (0)
 
 enum { M_DECODE, M_BATCHED, M_STEP, M_STEP_LEVELS, M_STEP_IX, M_APPLY, M_CALL1, M_GROUPS, M_GROUPS1, M_DBN_PLAIN, M_DBN_FAST,
+       M_MESSAGES, M_CHANGES, M_CHANGES_MSG, M_CHANGES_LEVELS, M_AT8, M_AT1,
        M_V_DECODE1, M_V_STEP, M_V_STEP_IX, M_V_BATCHED, M_V_BATCHED_VALS, M_V_BATCHED_ALL, NMODES };
 static const char *MODE_NAME[NMODES] = {
     "decode: aura_file_read_replay (not a replay)", "batched: aura_replay_book_rows x 4096",
@@ -110,6 +111,10 @@ static const char *MODE_NAME[NMODES] = {
     "library call per row: book_rows(b, 1)", "groups: book_groups x 4096, no outputs",
     "groups: book_groups(b, 1) + book_best", "DBN records: replay_mbo (plain)",
     "DBN records: replay_mbo_fast (optimised)",
+    "per message: book_messages x 4096", "changed rows: book_changes x 4096",
+    "changed rows: book_changes x 4096 + message",
+    "changed rows: book_changes, levels only", "at times: book_at, an ask every 8 messages",
+    "at times: book_at, an ask every message",
     "decode, first value only", "one by one: aura_stepv + every value read",
     "one by one: aura_stepv, levels only", "batched: book_rows_src x 4096 (sources)",
     "batched: book_rows_values x 4096, every value", "batched: book_rows_src + values_at, every value"};
@@ -262,6 +267,48 @@ static uint64_t run_batched(int one) {
             int64_t got = aura_replay_book_rows(bk, 1, ring_b + k, ring_a + k, ring_q0 + k, ring_q1 + k);
             if (got <= 0) break;
             acc += ring_a[k] - ring_b[k];
+        }
+    }
+    aura_replay_book_close(bk);
+    return acc;
+}
+
+/* The calls for backtest logic alone (the book part: the answers are written, the last one of a call is read).
+   Sources too for a read with several values. The clock of the at-times call is the message number. */
+static uint32_t *ring_row, *ring_grp;
+static int64_t *msg_clock, *ask_t;
+static uint64_t run_backtest(int mode) {
+    AuraReplayBook *bk = NULL;
+    if (aura_replay_book_open(R, &bk)) { fprintf(stderr, "aura_replay_book_open failed\n"); exit(3); }
+    const AuraTops T = {ring_b, ring_a, ring_q0, ring_q1, NV > 1 ? ring_s0 : NULL, NV > 1 ? ring_s1 : NULL};
+    uint64_t acc = 0;
+    if (mode == M_MESSAGES) {
+        for (;;) {
+            const int64_t got = aura_replay_book_messages(bk, RING, &T, NULL);
+            if (got <= 0) break;
+            acc += ring_b[got - 1];
+        }
+    } else if (mode == M_CHANGES || mode == M_CHANGES_MSG || mode == M_CHANGES_LEVELS) {
+        for (;;) {
+            int64_t k = 0;
+            const int64_t got = aura_replay_book_changes(bk, RING, mode == M_CHANGES_LEVELS, &T, ring_row,
+                                                         mode == M_CHANGES_MSG ? ring_grp : NULL, &k);
+            if (got <= 0) break;
+            acc += (uint64_t)k + (k ? ring_b[k - 1] : 0);
+        }
+    } else {
+        const int64_t ng = aura_replay_groups(R), step = mode == M_AT8 ? 8 : 1;
+        for (int64_t t = 0; t < ng;) {
+            int64_t m = 0;
+            for (; m < RING && t < ng; m++, t += step) ask_t[m] = t;
+            for (int64_t done = 0; done < m;) {
+                const AuraTops T2 = {ring_b + done, ring_a + done, ring_q0 + done, ring_q1 + done,
+                                     NV > 1 ? ring_s0 + done : NULL, NV > 1 ? ring_s1 + done : NULL};
+                const int64_t k = aura_replay_book_at(bk, msg_clock, ask_t + done, m - done, &T2, NULL);
+                if (k < 0) { fprintf(stderr, "aura_replay_book_at failed\n"); exit(3); }
+                done += k;
+            }
+            acc += ring_b[m - 1];
         }
     }
     aura_replay_book_close(bk);
@@ -515,6 +562,10 @@ int main(int argc, char **argv) {
     srcbk = xal(4 * (size_t)(MAXL + 1));
     ring_s0 = xal(4 * RING); ring_s1 = xal(4 * RING);
     ring_v = xal(8 * 14 * RING);
+    ring_row = xal(4 * RING); ring_grp = xal(4 * RING);
+    ask_t = xal(8 * RING);
+    msg_clock = xal(8 * (size_t)(aura_replay_groups(R) + 1));
+    for (int64_t g = 0; g < aura_replay_groups(R); g++) msg_clock[g] = g;
     Dbn d;
     if (dbn && dbn_open(dbn, &d)) { fprintf(stderr, "cannot read %s\n", dbn); return 2; }
     if (bu_perf_open()) { perror("perf_event_open"); return 2; }
@@ -550,6 +601,10 @@ int main(int argc, char **argv) {
             } else if (m == M_V_BATCHED || m == M_V_BATCHED_ALL) {
                 bu_perf_start();
                 sink += run_batched_src(m == M_V_BATCHED_ALL ? gather_rows : 0);
+                bu_perf_stop(c);
+            } else if (m >= M_MESSAGES && m <= M_AT1) {
+                bu_perf_start();
+                sink += run_backtest(m);
                 bu_perf_stop(c);
             } else if (m == M_GROUPS || m == M_GROUPS1) {
                 bu_perf_start();

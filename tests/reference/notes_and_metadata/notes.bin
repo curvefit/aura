@@ -1,0 +1,10 @@
+file: Aura columnar market data, format version 10
+about: https://github.com/curvefit/aura
+read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE
+description: reference file: notes area with a description
+rows: 12
+columns: 2
+time: 1002 .. 1018 (column time)
+plan: 1 raw, 1 grid (its text follows this block)
+                                                                                                                                                
+crc32: 62415c54

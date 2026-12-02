@@ -1010,6 +1010,421 @@ static void rsrc_clear(RSrc *A, const uint32_t *lv, int64_t n) {
 }
 #endif
 
+/* The scratch of the calls for backtest logic (reader.c, AuraReplayBook): RB_CHUNK rows of per-row tops and the
+   arrays of a run of messages, at fixed offsets from one base (RB_SN entries per array; the arrays of tops have 16
+   entries in front of entry 0, entry -1 being the top before a step's first row). 1,024 rows are 16 KB of tops for a
+   book with one value (4 arrays of 4 bytes), half of a 32 KB L1 data cache: the pass that reads them back (a
+   message's end row, the rows that changed) finds them there. The offsets are in bytes. */
+#ifndef RB_CHUNK
+#define RB_CHUNK 1024
+#define RB_SN (RB_CHUNK + 16)
+#define RB_OFF_Q0 64                 /* bid size (8 bytes an entry: room for either width) */
+#define RB_OFF_Q1 (8 * RB_SN + 64)   /* ask size */
+#define RB_OFF_B (16 * RB_SN + 64)   /* best bid index */
+#define RB_OFF_A (20 * RB_SN + 64)   /* best ask index */
+#define RB_OFF_S0 (24 * RB_SN + 64)  /* bid source (several values) */
+#define RB_OFF_S1 (28 * RB_SN + 64)  /* ask source */
+#define RB_OFF_E (32 * RB_SN)        /* se */
+#define RB_OFF_G (36 * RB_SN)        /* sg */
+#define RB_OFF_C (40 * RB_SN)        /* sc */
+#define RB_OFF_O (44 * RB_SN)        /* so */
+#define RB_OFF_P (48 * RB_SN)        /* sp (8 bytes an entry) */
+#define RB_OFF_M (56 * RB_SN)        /* sm: a byte per row, 1 at a message's first row (RB_SN + 8 bytes) */
+#define RB_SMEM (58 * RB_SN)
+#endif
+#if defined(AURA_X86)
+#ifndef AURA_VARIANT /* data: once, in the baseline pass */
+/* RTOP_PERM[m]: the positions of the set bits of m, lowest first, then the others, one per byte: the permutation
+   that moves the rows a mask marks to the front of a register of 8 */
+static const uint64_t RTOP_PERM[256] = {
+    0x0706050403020100ull, 0x0706050403020100ull, 0x0706050403020001ull, 0x0706050403020100ull,
+    0x0706050403010002ull, 0x0706050403010200ull, 0x0706050403000201ull, 0x0706050403020100ull,
+    0x0706050402010003ull, 0x0706050402010300ull, 0x0706050402000301ull, 0x0706050402030100ull,
+    0x0706050401000302ull, 0x0706050401030200ull, 0x0706050400030201ull, 0x0706050403020100ull,
+    0x0706050302010004ull, 0x0706050302010400ull, 0x0706050302000401ull, 0x0706050302040100ull,
+    0x0706050301000402ull, 0x0706050301040200ull, 0x0706050300040201ull, 0x0706050304020100ull,
+    0x0706050201000403ull, 0x0706050201040300ull, 0x0706050200040301ull, 0x0706050204030100ull,
+    0x0706050100040302ull, 0x0706050104030200ull, 0x0706050004030201ull, 0x0706050403020100ull,
+    0x0706040302010005ull, 0x0706040302010500ull, 0x0706040302000501ull, 0x0706040302050100ull,
+    0x0706040301000502ull, 0x0706040301050200ull, 0x0706040300050201ull, 0x0706040305020100ull,
+    0x0706040201000503ull, 0x0706040201050300ull, 0x0706040200050301ull, 0x0706040205030100ull,
+    0x0706040100050302ull, 0x0706040105030200ull, 0x0706040005030201ull, 0x0706040503020100ull,
+    0x0706030201000504ull, 0x0706030201050400ull, 0x0706030200050401ull, 0x0706030205040100ull,
+    0x0706030100050402ull, 0x0706030105040200ull, 0x0706030005040201ull, 0x0706030504020100ull,
+    0x0706020100050403ull, 0x0706020105040300ull, 0x0706020005040301ull, 0x0706020504030100ull,
+    0x0706010005040302ull, 0x0706010504030200ull, 0x0706000504030201ull, 0x0706050403020100ull,
+    0x0705040302010006ull, 0x0705040302010600ull, 0x0705040302000601ull, 0x0705040302060100ull,
+    0x0705040301000602ull, 0x0705040301060200ull, 0x0705040300060201ull, 0x0705040306020100ull,
+    0x0705040201000603ull, 0x0705040201060300ull, 0x0705040200060301ull, 0x0705040206030100ull,
+    0x0705040100060302ull, 0x0705040106030200ull, 0x0705040006030201ull, 0x0705040603020100ull,
+    0x0705030201000604ull, 0x0705030201060400ull, 0x0705030200060401ull, 0x0705030206040100ull,
+    0x0705030100060402ull, 0x0705030106040200ull, 0x0705030006040201ull, 0x0705030604020100ull,
+    0x0705020100060403ull, 0x0705020106040300ull, 0x0705020006040301ull, 0x0705020604030100ull,
+    0x0705010006040302ull, 0x0705010604030200ull, 0x0705000604030201ull, 0x0705060403020100ull,
+    0x0704030201000605ull, 0x0704030201060500ull, 0x0704030200060501ull, 0x0704030206050100ull,
+    0x0704030100060502ull, 0x0704030106050200ull, 0x0704030006050201ull, 0x0704030605020100ull,
+    0x0704020100060503ull, 0x0704020106050300ull, 0x0704020006050301ull, 0x0704020605030100ull,
+    0x0704010006050302ull, 0x0704010605030200ull, 0x0704000605030201ull, 0x0704060503020100ull,
+    0x0703020100060504ull, 0x0703020106050400ull, 0x0703020006050401ull, 0x0703020605040100ull,
+    0x0703010006050402ull, 0x0703010605040200ull, 0x0703000605040201ull, 0x0703060504020100ull,
+    0x0702010006050403ull, 0x0702010605040300ull, 0x0702000605040301ull, 0x0702060504030100ull,
+    0x0701000605040302ull, 0x0701060504030200ull, 0x0700060504030201ull, 0x0706050403020100ull,
+    0x0605040302010007ull, 0x0605040302010700ull, 0x0605040302000701ull, 0x0605040302070100ull,
+    0x0605040301000702ull, 0x0605040301070200ull, 0x0605040300070201ull, 0x0605040307020100ull,
+    0x0605040201000703ull, 0x0605040201070300ull, 0x0605040200070301ull, 0x0605040207030100ull,
+    0x0605040100070302ull, 0x0605040107030200ull, 0x0605040007030201ull, 0x0605040703020100ull,
+    0x0605030201000704ull, 0x0605030201070400ull, 0x0605030200070401ull, 0x0605030207040100ull,
+    0x0605030100070402ull, 0x0605030107040200ull, 0x0605030007040201ull, 0x0605030704020100ull,
+    0x0605020100070403ull, 0x0605020107040300ull, 0x0605020007040301ull, 0x0605020704030100ull,
+    0x0605010007040302ull, 0x0605010704030200ull, 0x0605000704030201ull, 0x0605070403020100ull,
+    0x0604030201000705ull, 0x0604030201070500ull, 0x0604030200070501ull, 0x0604030207050100ull,
+    0x0604030100070502ull, 0x0604030107050200ull, 0x0604030007050201ull, 0x0604030705020100ull,
+    0x0604020100070503ull, 0x0604020107050300ull, 0x0604020007050301ull, 0x0604020705030100ull,
+    0x0604010007050302ull, 0x0604010705030200ull, 0x0604000705030201ull, 0x0604070503020100ull,
+    0x0603020100070504ull, 0x0603020107050400ull, 0x0603020007050401ull, 0x0603020705040100ull,
+    0x0603010007050402ull, 0x0603010705040200ull, 0x0603000705040201ull, 0x0603070504020100ull,
+    0x0602010007050403ull, 0x0602010705040300ull, 0x0602000705040301ull, 0x0602070504030100ull,
+    0x0601000705040302ull, 0x0601070504030200ull, 0x0600070504030201ull, 0x0607050403020100ull,
+    0x0504030201000706ull, 0x0504030201070600ull, 0x0504030200070601ull, 0x0504030207060100ull,
+    0x0504030100070602ull, 0x0504030107060200ull, 0x0504030007060201ull, 0x0504030706020100ull,
+    0x0504020100070603ull, 0x0504020107060300ull, 0x0504020007060301ull, 0x0504020706030100ull,
+    0x0504010007060302ull, 0x0504010706030200ull, 0x0504000706030201ull, 0x0504070603020100ull,
+    0x0503020100070604ull, 0x0503020107060400ull, 0x0503020007060401ull, 0x0503020706040100ull,
+    0x0503010007060402ull, 0x0503010706040200ull, 0x0503000706040201ull, 0x0503070604020100ull,
+    0x0502010007060403ull, 0x0502010706040300ull, 0x0502000706040301ull, 0x0502070604030100ull,
+    0x0501000706040302ull, 0x0501070604030200ull, 0x0500070604030201ull, 0x0507060403020100ull,
+    0x0403020100070605ull, 0x0403020107060500ull, 0x0403020007060501ull, 0x0403020706050100ull,
+    0x0403010007060502ull, 0x0403010706050200ull, 0x0403000706050201ull, 0x0403070605020100ull,
+    0x0402010007060503ull, 0x0402010706050300ull, 0x0402000706050301ull, 0x0402070605030100ull,
+    0x0401000706050302ull, 0x0401070605030200ull, 0x0400070605030201ull, 0x0407060503020100ull,
+    0x0302010007060504ull, 0x0302010706050400ull, 0x0302000706050401ull, 0x0302070605040100ull,
+    0x0301000706050402ull, 0x0301070605040200ull, 0x0300070605040201ull, 0x0307060504020100ull,
+    0x0201000706050403ull, 0x0201070605040300ull, 0x0200070605040301ull, 0x0207060504030100ull,
+    0x0100070605040302ull, 0x0107060504030200ull, 0x0007060504030201ull, 0x0706050403020100ull
+};
+/* RTOP_PCNT[m]: byte j is the number of set bits of m at positions 0 .. j (the messages that start at or before
+   row j of a step of 8, from the step's mark mask) */
+static const uint64_t RTOP_PCNT[256] = {
+    0x0000000000000000ull, 0x0101010101010101ull, 0x0101010101010100ull, 0x0202020202020201ull,
+    0x0101010101010000ull, 0x0202020202020101ull, 0x0202020202020100ull, 0x0303030303030201ull,
+    0x0101010101000000ull, 0x0202020202010101ull, 0x0202020202010100ull, 0x0303030303020201ull,
+    0x0202020202010000ull, 0x0303030303020101ull, 0x0303030303020100ull, 0x0404040404030201ull,
+    0x0101010100000000ull, 0x0202020201010101ull, 0x0202020201010100ull, 0x0303030302020201ull,
+    0x0202020201010000ull, 0x0303030302020101ull, 0x0303030302020100ull, 0x0404040403030201ull,
+    0x0202020201000000ull, 0x0303030302010101ull, 0x0303030302010100ull, 0x0404040403020201ull,
+    0x0303030302010000ull, 0x0404040403020101ull, 0x0404040403020100ull, 0x0505050504030201ull,
+    0x0101010000000000ull, 0x0202020101010101ull, 0x0202020101010100ull, 0x0303030202020201ull,
+    0x0202020101010000ull, 0x0303030202020101ull, 0x0303030202020100ull, 0x0404040303030201ull,
+    0x0202020101000000ull, 0x0303030202010101ull, 0x0303030202010100ull, 0x0404040303020201ull,
+    0x0303030202010000ull, 0x0404040303020101ull, 0x0404040303020100ull, 0x0505050404030201ull,
+    0x0202020100000000ull, 0x0303030201010101ull, 0x0303030201010100ull, 0x0404040302020201ull,
+    0x0303030201010000ull, 0x0404040302020101ull, 0x0404040302020100ull, 0x0505050403030201ull,
+    0x0303030201000000ull, 0x0404040302010101ull, 0x0404040302010100ull, 0x0505050403020201ull,
+    0x0404040302010000ull, 0x0505050403020101ull, 0x0505050403020100ull, 0x0606060504030201ull,
+    0x0101000000000000ull, 0x0202010101010101ull, 0x0202010101010100ull, 0x0303020202020201ull,
+    0x0202010101010000ull, 0x0303020202020101ull, 0x0303020202020100ull, 0x0404030303030201ull,
+    0x0202010101000000ull, 0x0303020202010101ull, 0x0303020202010100ull, 0x0404030303020201ull,
+    0x0303020202010000ull, 0x0404030303020101ull, 0x0404030303020100ull, 0x0505040404030201ull,
+    0x0202010100000000ull, 0x0303020201010101ull, 0x0303020201010100ull, 0x0404030302020201ull,
+    0x0303020201010000ull, 0x0404030302020101ull, 0x0404030302020100ull, 0x0505040403030201ull,
+    0x0303020201000000ull, 0x0404030302010101ull, 0x0404030302010100ull, 0x0505040403020201ull,
+    0x0404030302010000ull, 0x0505040403020101ull, 0x0505040403020100ull, 0x0606050504030201ull,
+    0x0202010000000000ull, 0x0303020101010101ull, 0x0303020101010100ull, 0x0404030202020201ull,
+    0x0303020101010000ull, 0x0404030202020101ull, 0x0404030202020100ull, 0x0505040303030201ull,
+    0x0303020101000000ull, 0x0404030202010101ull, 0x0404030202010100ull, 0x0505040303020201ull,
+    0x0404030202010000ull, 0x0505040303020101ull, 0x0505040303020100ull, 0x0606050404030201ull,
+    0x0303020100000000ull, 0x0404030201010101ull, 0x0404030201010100ull, 0x0505040302020201ull,
+    0x0404030201010000ull, 0x0505040302020101ull, 0x0505040302020100ull, 0x0606050403030201ull,
+    0x0404030201000000ull, 0x0505040302010101ull, 0x0505040302010100ull, 0x0606050403020201ull,
+    0x0505040302010000ull, 0x0606050403020101ull, 0x0606050403020100ull, 0x0707060504030201ull,
+    0x0100000000000000ull, 0x0201010101010101ull, 0x0201010101010100ull, 0x0302020202020201ull,
+    0x0201010101010000ull, 0x0302020202020101ull, 0x0302020202020100ull, 0x0403030303030201ull,
+    0x0201010101000000ull, 0x0302020202010101ull, 0x0302020202010100ull, 0x0403030303020201ull,
+    0x0302020202010000ull, 0x0403030303020101ull, 0x0403030303020100ull, 0x0504040404030201ull,
+    0x0201010100000000ull, 0x0302020201010101ull, 0x0302020201010100ull, 0x0403030302020201ull,
+    0x0302020201010000ull, 0x0403030302020101ull, 0x0403030302020100ull, 0x0504040403030201ull,
+    0x0302020201000000ull, 0x0403030302010101ull, 0x0403030302010100ull, 0x0504040403020201ull,
+    0x0403030302010000ull, 0x0504040403020101ull, 0x0504040403020100ull, 0x0605050504030201ull,
+    0x0201010000000000ull, 0x0302020101010101ull, 0x0302020101010100ull, 0x0403030202020201ull,
+    0x0302020101010000ull, 0x0403030202020101ull, 0x0403030202020100ull, 0x0504040303030201ull,
+    0x0302020101000000ull, 0x0403030202010101ull, 0x0403030202010100ull, 0x0504040303020201ull,
+    0x0403030202010000ull, 0x0504040303020101ull, 0x0504040303020100ull, 0x0605050404030201ull,
+    0x0302020100000000ull, 0x0403030201010101ull, 0x0403030201010100ull, 0x0504040302020201ull,
+    0x0403030201010000ull, 0x0504040302020101ull, 0x0504040302020100ull, 0x0605050403030201ull,
+    0x0403030201000000ull, 0x0504040302010101ull, 0x0504040302010100ull, 0x0605050403020201ull,
+    0x0504040302010000ull, 0x0605050403020101ull, 0x0605050403020100ull, 0x0706060504030201ull,
+    0x0201000000000000ull, 0x0302010101010101ull, 0x0302010101010100ull, 0x0403020202020201ull,
+    0x0302010101010000ull, 0x0403020202020101ull, 0x0403020202020100ull, 0x0504030303030201ull,
+    0x0302010101000000ull, 0x0403020202010101ull, 0x0403020202010100ull, 0x0504030303020201ull,
+    0x0403020202010000ull, 0x0504030303020101ull, 0x0504030303020100ull, 0x0605040404030201ull,
+    0x0302010100000000ull, 0x0403020201010101ull, 0x0403020201010100ull, 0x0504030302020201ull,
+    0x0403020201010000ull, 0x0504030302020101ull, 0x0504030302020100ull, 0x0605040403030201ull,
+    0x0403020201000000ull, 0x0504030302010101ull, 0x0504030302010100ull, 0x0605040403020201ull,
+    0x0504030302010000ull, 0x0605040403020101ull, 0x0605040403020100ull, 0x0706050504030201ull,
+    0x0302010000000000ull, 0x0403020101010101ull, 0x0403020101010100ull, 0x0504030202020201ull,
+    0x0403020101010000ull, 0x0504030202020101ull, 0x0504030202020100ull, 0x0605040303030201ull,
+    0x0403020101000000ull, 0x0504030202010101ull, 0x0504030202010100ull, 0x0605040303020201ull,
+    0x0504030202010000ull, 0x0605040303020101ull, 0x0605040303020100ull, 0x0706050404030201ull,
+    0x0403020100000000ull, 0x0504030201010101ull, 0x0504030201010100ull, 0x0605040302020201ull,
+    0x0504030201010000ull, 0x0605040302020101ull, 0x0605040302020100ull, 0x0706050403030201ull,
+    0x0504030201000000ull, 0x0605040302010101ull, 0x0605040302010100ull, 0x0706050403020201ull,
+    0x0605040302010000ull, 0x0706050403020101ull, 0x0706050403020100ull, 0x0807060504030201ull
+};
+#endif
+#if defined(AURA_VARIANT)
+/* The rows that changed the top (aura_replay_book_changes), 8 rows per step, from the book's scratch at sm (the layout
+   is RB_OFF_*, reader.c): of rows 0 .. n - 1 the ones where a compared array differs from the row before (entry -1
+   is the row before row 0) are packed to the front: row0 + the row into orow, the top (ob, oa, oq0, oq1), with ns the
+   sources (os0, os1), with ng the message of the row (og): *gm (the message of row 0) plus the marks at or before
+   the row (the scratch's byte marks, 1 at a message's first row; per step 8 marks to a mask, the count up to each
+   row from RTOP_PCNT; *gm moves by the step's marks). Compared: the indexes, and with
+   nc == 4 the sizes (srccmp 0) or the sources (srccmp 1). Each array is loaded once a step and compared with the
+   row before by a load at an offset; one mask, a permutation from the table, one store per output; the row numbers
+   are the permutation plus the step's first row (no permute). The count moves by a population count, so no branch
+   depends on a row. Every array address is the scratch's base plus a constant and every output pointer is an
+   argument, so the loop keeps them in registers (an earlier form took arrays of pointers and loaded 12 to 15 of
+   them again every step, since its stores could alias them). Every output has room for n entries (a step writes 8
+   at the count, which is at most the rows before the step). Returns the rows packed; the caller takes the rows
+   after the last full step (the return in *done). */
+#define RT_LD(OFF, i) _mm256_loadu_si256((const __m256i *)(sm + (OFF) + 4 * (i)))
+static inline __attribute__((always_inline)) int64_t
+rtop_pack32_t(const uint8_t *sm, const int nc, const int srccmp, const int ns, const int ng, uint32_t *restrict ob,
+              uint32_t *restrict oa, uint32_t *restrict oq0, uint32_t *restrict oq1, uint32_t *restrict os0,
+              uint32_t *restrict os1, uint32_t *restrict og, uint32_t *restrict orow, uint32_t row0, int64_t n,
+              int64_t *done, uint32_t *gm) {
+    int64_t k = 0, i = 0;
+    uint32_t gc = *gm;
+    __m256i base = _mm256_set1_epi32((int)row0);
+    const __m256i eight = _mm256_set1_epi32(8);
+    for (; i + 8 <= n; i += 8) {
+        const __m256i vb = RT_LD(RB_OFF_B, i), va = RT_LD(RB_OFF_A, i);
+        const __m256i v0 = RT_LD(RB_OFF_Q0, i), v1 = RT_LD(RB_OFF_Q1, i);
+        __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi32(vb, RT_LD(RB_OFF_B, i - 1)),
+                                      _mm256_cmpeq_epi32(va, RT_LD(RB_OFF_A, i - 1)));
+        __m256i s0 = eight, s1 = eight;
+        if (srccmp || ns) { s0 = RT_LD(RB_OFF_S0, i); s1 = RT_LD(RB_OFF_S1, i); }
+        if (nc == 4 && srccmp)
+            eq = _mm256_and_si256(eq, _mm256_and_si256(_mm256_cmpeq_epi32(s0, RT_LD(RB_OFF_S0, i - 1)),
+                                                       _mm256_cmpeq_epi32(s1, RT_LD(RB_OFF_S1, i - 1))));
+        else if (nc == 4)
+            eq = _mm256_and_si256(eq, _mm256_and_si256(_mm256_cmpeq_epi32(v0, RT_LD(RB_OFF_Q0, i - 1)),
+                                                       _mm256_cmpeq_epi32(v1, RT_LD(RB_OFF_Q1, i - 1))));
+        const unsigned m = ~(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(eq)) & 0xFFu;
+        const __m256i perm = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)&RTOP_PERM[m]));
+        _mm256_storeu_si256((__m256i *)(orow + k), _mm256_add_epi32(perm, base));
+        _mm256_storeu_si256((__m256i *)(ob + k), _mm256_permutevar8x32_epi32(vb, perm));
+        _mm256_storeu_si256((__m256i *)(oa + k), _mm256_permutevar8x32_epi32(va, perm));
+        _mm256_storeu_si256((__m256i *)(oq0 + k), _mm256_permutevar8x32_epi32(v0, perm));
+        _mm256_storeu_si256((__m256i *)(oq1 + k), _mm256_permutevar8x32_epi32(v1, perm));
+        if (ns) {
+            _mm256_storeu_si256((__m256i *)(os0 + k), _mm256_permutevar8x32_epi32(s0, perm));
+            _mm256_storeu_si256((__m256i *)(os1 + k), _mm256_permutevar8x32_epi32(s1, perm));
+        }
+        if (ng) {
+            uint64_t w;
+            memcpy(&w, sm + RB_OFF_M + i, 8);
+            const unsigned mk = (unsigned)_pext_u64(w, 0x0101010101010101ull);
+            const __m256i up = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)&RTOP_PCNT[mk]));
+            _mm256_storeu_si256((__m256i *)(og + k),
+                                _mm256_permutevar8x32_epi32(_mm256_add_epi32(up, _mm256_set1_epi32((int)gc)), perm));
+            gc += (uint32_t)__builtin_popcount(mk);
+        }
+        k += __builtin_popcount(m);
+        base = _mm256_add_epi32(base, eight);
+    }
+    *done = i;
+    *gm = gc;
+    return k;
+}
+#undef RT_LD
+/* The asks of a run of messages placed in 4 lanes (aura_replay_book_at, when the asks are about as many as the
+   messages): the plain merge (rbook_merge, reader.c) walks the messages and the asks together, one chain whose every
+   step waits for the last (load the next ask, compare, add: about 10 cycles a message). Here the run's mm messages
+   are cut into 4 lanes, lane k starts at the first ask not below the time of the message before it (a search), and
+   the 4 lanes take a message each per step, so 4 chains run side by side. A step compares the next 4 asks with the
+   message's time in one register and adds their count. ta: the asks from the first one of the call on (ta[0 ..
+   cap + 3] readable); se: the run's message ends (rbook_run); so[x + 4 * k] = se[j] for ask x of lane k, j being the
+   first message after the ask: the end of the scratch rows before the ask's top (the lanes' entries 4 apart, so the
+   4 entries a step writes past its lane's end never reach the next lane's; lx relative to ta). No count of asks per
+   message (sc of the plain merge): the per-message fills that need it are for runs with more asks. The lanes are
+   exact only when every lane starts where the one before ends, which holds when the message times rise (an earlier
+   time later in the run would make the search start a lane at a different ask): that is checked, and 0 is returned
+   (the caller takes the plain merge) when it fails, or when the asks are more than twice the messages (the plain
+   merge's 8-ask steps and the per-message fills are better there). When the asks end inside the run, the lanes take
+   the run's messages up to the time of the last ask they may read only (the rest is the next run's). Returns the
+   messages placed against (every ask before the last one's time placed, lx[k] lane k's first ask, lx[4] the asks
+   placed), or 0. */
+#define RT_RANK(A, N, T, LE, OUT)                                                                                     \
+    do { /* OUT = the entries of A[0 .. N) below T (LE: at or below), N > 0; a search with a fixed number of steps */ \
+        int64_t lo_ = 0;                                                                                               \
+        for (int64_t len_ = (N); len_ > 1;) { /* the count is in lo_ .. lo_ + len_ */                                  \
+            const int64_t half_ = len_ >> 1;                                                                           \
+            lo_ += ((LE) ? (A)[lo_ + half_ - 1] <= (T) : (A)[lo_ + half_ - 1] < (T)) ? half_ : 0;                      \
+            len_ -= half_;                                                                                             \
+        }                                                                                                              \
+        (OUT) = lo_ + ((LE) ? (A)[lo_] <= (T) : (A)[lo_] < (T));                                                       \
+    } while (0)
+static int64_t rtop_merge4(const int64_t *tm, int64_t mm, const int64_t *ta, int64_t cap, const uint32_t *se,
+                           uint32_t *so, int64_t *lx) {
+    if (mm < 32) return 0;
+    /* a step of fewer than 4 asks adds at most 3 to its lane's position, so lanes that start below lim stay at or
+       below cap without a check per step; the steps of 4 or more (rare here) check lim themselves */
+    const int64_t lim = cap - 3 * (mm - 3 * (mm >> 2));
+    if (lim < 8) return 0;
+    int64_t x[5];
+    RT_RANK(ta, lim, tm[mm - 1], 0, x[4]);
+    if (x[4] >= lim) { /* the asks end inside the run: only its messages up to the time of the ask at lim usable */
+        RT_RANK(tm, mm, ta[lim - 1], 1, mm);
+        if (mm < 32) return 0;
+        RT_RANK(ta, lim, tm[mm - 1], 0, x[4]);
+    }
+    const int64_t q = mm >> 2, m3 = 3 * q;
+    for (int k = 1; k < 4; k++) RT_RANK(ta, lim, tm[k * q - 1], 0, x[k]); /* lane k: the first ask not below the time
+                                                                              of the message before it */
+    x[0] = 0;
+    if (x[4] >= lim || x[1] >= lim || x[2] >= lim || x[3] >= lim || x[4] > 2 * mm) return 0;
+    for (int k = 0; k <= 4; k++) lx[k] = x[k];
+    int64_t x0 = 0, x1 = x[1], x2 = x[2], x3 = x[3];
+    int bad = 0;
+#define RT_LANE(X, K, J)                                                                                               \
+    do {                                                                                                               \
+        const __m256i t_ = _mm256_set1_epi64x(tm[J]);                                                                  \
+        const __m128i e_ = _mm_set1_epi32((int)se[J]);                                                                 \
+        _mm_storeu_si128((__m128i *)(so + (X) + 4 * (K)), e_);                                                         \
+        int c_ = __builtin_popcount((unsigned)_mm256_movemask_pd(                                                      \
+            _mm256_castsi256_pd(_mm256_cmpgt_epi64(t_, _mm256_loadu_si256((const __m256i *)(ta + (X)))))));           \
+        while (__builtin_expect(c_ == 4, 0)) { /* 4 or more asks before the message */                                 \
+            if ((X) + 4 > lim) { bad = 1; break; }                                                                     \
+            (X) += 4;                                                                                                  \
+            _mm_storeu_si128((__m128i *)(so + (X) + 4 * (K)), e_);                                                     \
+            c_ = __builtin_popcount((unsigned)_mm256_movemask_pd(                                                      \
+                _mm256_castsi256_pd(_mm256_cmpgt_epi64(t_, _mm256_loadu_si256((const __m256i *)(ta + (X)))))));       \
+        }                                                                                                              \
+        (X) += c_ & 3;                                                                                                 \
+    } while (0)
+    for (int64_t j = 0; j < q; j++) {
+        RT_LANE(x0, 0, j);
+        RT_LANE(x1, 1, q + j);
+        RT_LANE(x2, 2, 2 * q + j);
+        RT_LANE(x3, 3, m3 + j);
+    }
+    for (int64_t j = m3 + q; j < mm; j++) RT_LANE(x3, 3, j);
+#undef RT_LANE
+    return !bad && x0 == x[1] && x1 == x[2] && x2 == x[3] && x3 == x[4] ? mm : 0;
+}
+#undef RT_RANK
+/* The message ends of a run (rbook_run, reader.c), 8 messages a step: se[k + 1 + i] = e + gr[k + 1] + .. + gr[k + i]
+   (the end of message k + i, from the run's first row) for i = 0 .. 7, while every one of them is at most RB_CHUNK
+   and k + 8 <= lim; the first end above RB_CHUNK stops it (a mask, not a branch per message). The counts are below
+   2^30 (a block has fewer rows), so they are exact in 32 bits, and each is capped at RB_CHUNK + 1 before the sums
+   (8 of them cannot overflow). *k and *e: the messages done and the end of message *k, as the scalar loop keeps
+   them; returns 1 when the run stopped at RB_CHUNK (the scalar loop takes the rest otherwise). */
+static int rtop_run(const int64_t *gr, int64_t lim, uint32_t *se, int64_t *kp, int64_t *ep) {
+    int64_t k = *kp, e = *ep;
+    const __m256i cap1 = _mm256_set1_epi32(RB_CHUNK + 1), chunk = _mm256_set1_epi32(RB_CHUNK);
+    while (k + 8 <= lim) {
+        const __m256 lo = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(gr + k)));
+        const __m256 hi = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(gr + k + 4)));
+        /* the low 32 bits of the 8 counts in order, message k's own (already in e) as 0 */
+        __m256i v = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(lo, hi, 0x88)), 0xD8);
+        v = _mm256_blend_epi32(_mm256_min_epu32(v, cap1), _mm256_setzero_si256(), 0x01);
+        v = _mm256_add_epi32(v, _mm256_slli_si256(v, 4));
+        v = _mm256_add_epi32(v, _mm256_slli_si256(v, 8));
+        v = _mm256_add_epi32(v, _mm256_shuffle_epi32(_mm256_permute2x128_si256(v, v, 0x08), 0xFF));
+        v = _mm256_add_epi32(v, _mm256_set1_epi32((int)e));
+        _mm256_storeu_si256((__m256i *)(se + k + 1), v);
+        const unsigned over = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, chunk)));
+        if (over) { *kp = k + __builtin_ctz(over); return 1; }
+        k += 8;
+        e = (int64_t)(uint32_t)_mm256_extract_epi32(v, 7) + (k < lim ? gr[k] : 0);
+    }
+    *kp = k;
+    *ep = e;
+    return 0;
+}
+/* The forms the call has, each with its flags as constants: one value (indexes, or indexes and sizes compared), or
+   several (indexes, or indexes and sources compared; the sources packed or not); the message of the row or not */
+__attribute__((noinline)) static int64_t rtop_pack32(const uint8_t *sm, int nc, int vals, int ns, int ng, uint32_t *ob,
+                                                     uint32_t *oa, uint32_t *oq0, uint32_t *oq1, uint32_t *os0,
+                                                     uint32_t *os1, uint32_t *og, uint32_t *orow, uint32_t row0,
+                                                     int64_t n, int64_t *done, uint32_t *gm) {
+#define RT_FORM(NC, SC, NS, NG)                                                                                        \
+    return rtop_pack32_t(sm, NC, SC, NS, NG, ob, oa, oq0, oq1, os0, os1, og, orow, row0, n, done, gm)
+    if (vals < 2) {
+        if (nc == 4) { if (ng) RT_FORM(4, 0, 0, 1); RT_FORM(4, 0, 0, 0); }
+        if (ng) RT_FORM(2, 0, 0, 1);
+        RT_FORM(2, 0, 0, 0);
+    }
+    if (nc == 4) {
+        if (ns) { if (ng) RT_FORM(4, 1, 1, 1); RT_FORM(4, 1, 1, 0); }
+        if (ng) RT_FORM(4, 1, 0, 1);
+        RT_FORM(4, 1, 0, 0);
+    }
+    if (ns) { if (ng) RT_FORM(2, 0, 1, 1); RT_FORM(2, 0, 1, 0); }
+    if (ng) RT_FORM(2, 0, 0, 1);
+    RT_FORM(2, 0, 0, 0);
+#undef RT_FORM
+}
+#endif
+#endif
+
+/* The message of every row of rows [r0, e) of a block into sg[0 .. e - r0) (aura_replay_book_changes with the message
+   of each row, on the paths without the AVX2 marks: AURA_ISA=scalar, 64-bit sizes, a step with messages without
+   rows): per message, the 16 entries from its first row and the 16 up to its end (or from its first row again: a
+   select, not a branch) get its number; the next message's fill overwrites what lies past a message's end. Only a
+   message of more than 32 rows takes a branch (fills the rest 8 entries a store); update books have few (0.8% of
+   the messages of t12 and 3.2% of t03 in docs/replay.md). The step's last message fills to the step's end. *grp and
+   *gend: the message of row r0 or one before it, and its end row; on return the message of row e - 1 and its end.
+   last: the block's last message. sg has room for e - r0 + 16 entries. Compiled in both passes: the AVX2 one stores
+   8 entries a store. */
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+#define RT_G8_T __m256i
+#define RT_G8_SET(g) _mm256_set1_epi32((int)(g))
+#define RT_G8_INC(v) _mm256_add_epi32((v), _mm256_set1_epi32(1))
+#define RT_G8_PUT(p, v) _mm256_storeu_si256((__m256i *)(p), (v))
+#else
+#define RT_G8_T uint32_t
+#define RT_G8_SET(g) ((uint32_t)(g))
+#define RT_G8_INC(v) ((v) + 1)
+#define RT_G8_PUT(p, v)                                                                                                \
+    do {                                                                                                               \
+        for (int j_ = 0; j_ < 8; j_++) (p)[j_] = (v);                                                                  \
+    } while (0)
+#endif
+static void rtop_groups(uint32_t *sg, const int64_t *gr, int64_t r0, int64_t e, int64_t last, int64_t *grp,
+                        int64_t *gend) {
+    const int64_t n = e - r0;
+    int64_t g = *grp, ge = *gend;
+    while (ge <= r0 && g < last) ge += gr[++g]; /* messages that end at or before row r0 */
+    int64_t end = ge - r0;                      /* message g's end, from r0 */
+    uint32_t *pa = sg;                          /* its first row's entry */
+    RT_G8_T v = RT_G8_SET(g);
+    for (;;) {
+        RT_G8_PUT(pa, v);
+        RT_G8_PUT(pa + 8, v);
+        if (end >= n || g >= last) { /* the step's last message */
+            for (uint32_t *p = pa + 16; p < sg + n; p += 8) RT_G8_PUT(p, v);
+            break;
+        }
+        uint32_t *pe = sg + end, *p2 = pe - 16;
+        __asm__("" : "+r"(p2)); /* opaque to gcc: else it turns the select below into a branch on the length */
+        p2 = p2 > pa ? p2 : pa;
+        RT_G8_PUT(p2, v);
+        RT_G8_PUT(p2 + 8, v);
+        if (__builtin_expect(pe - pa > 32, 0))
+            for (uint32_t *p = pa + 16; p < pe - 16; p += 8) RT_G8_PUT(p, v);
+        pa = pe;
+        end += gr[++g];
+        v = RT_G8_INC(v);
+    }
+    *grp = g;
+    *gend = end + r0;
+}
+#undef RT_G8_T
+#undef RT_G8_SET
+#undef RT_G8_INC
+#undef RT_G8_PUT
+
 /* Narrow a block's sizes to 32 bits when every one fits: 1, else 0 (nothing written) */
 static int rarr_narrow(const int64_t *v, int64_t n, uint32_t *o) {
     uint64_t hi = 0;

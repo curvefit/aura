@@ -1,0 +1,7407 @@
+{
+ "format_version": 10,
+ "layout": "README.md",
+ "cases": [
+  {
+   "name": "types_integers",
+   "covers": [
+    "1.5",
+    "4.4",
+    "10"
+   ],
+   "why": "every integer width, signed and unsigned, their extreme values and nulls",
+   "call": "write",
+   "python_options": {
+    "ts": false
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 40,
+   "columns": 8,
+   "file_rows": 40,
+   "blocks": 1,
+   "input": {
+    "rows": 40,
+    "blob": "types_integers/input.bin",
+    "columns": [
+     {
+      "name": "i8",
+      "type": {
+       "type": "int8"
+      },
+      "null_count": 5,
+      "values": [
+       0,
+       40
+      ],
+      "validity": [
+       40,
+       5
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "i16",
+      "type": {
+       "type": "int16"
+      },
+      "null_count": 0,
+      "values": [
+       48,
+       80
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "i32",
+      "type": {
+       "type": "int32"
+      },
+      "null_count": 5,
+      "values": [
+       128,
+       160
+      ],
+      "validity": [
+       288,
+       5
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "i64",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       296,
+       320
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "u8",
+      "type": {
+       "type": "uint8"
+      },
+      "null_count": 0,
+      "values": [
+       616,
+       40
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "u16",
+      "type": {
+       "type": "uint16"
+      },
+      "null_count": 5,
+      "values": [
+       656,
+       80
+      ],
+      "validity": [
+       736,
+       5
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "u32",
+      "type": {
+       "type": "uint32"
+      },
+      "null_count": 0,
+      "values": [
+       744,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "u64",
+      "type": {
+       "type": "uint64"
+      },
+      "null_count": 5,
+      "values": [
+       904,
+       320
+      ],
+      "validity": [
+       1224,
+       5
+      ],
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "types_integers/file.aura": {
+     "bytes": 3078,
+     "sha256": "7a17bcbcb17417ee9e33e9e8c1c55a9e2909e1e5cf885722a9eef758325b0487"
+    },
+    "types_integers/input.bin": {
+     "bytes": 1229,
+     "sha256": "89520250de037de37b596c78cf74a142ee586e7cf66727fa5358d01347a5fbac"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int8": 1,
+    "kind int64": 8,
+    "pred raw": 2,
+    "ctx none": 7,
+    "flag nullable": 4,
+    "type uint8": 1,
+    "pred diff_prev": 2,
+    "flag unsigned": 3,
+    "type uint16": 1,
+    "type int16": 1,
+    "type int32": 1,
+    "pred step": 1,
+    "ctx dt6": 1,
+    "type uint32": 1,
+    "pred grid": 3,
+    "type uint64": 1,
+    "type int64": 1,
+    "blocks 1": 1,
+    "reference shift 0": 2,
+    "nulls in-band (special code)": 2,
+    "lane L_CDE": 8,
+    "CF_SENTINEL": 2,
+    "CF_SUB2": 8,
+    "CODER_STATIC": 8,
+    "CF_UNSIGNED": 3,
+    "null lane": 2,
+    "context classes in a lane: dt6": 1,
+    "CF_DECIMAL": 1,
+    "lane L_RAW64": 2
+   }
+  },
+  {
+   "name": "types_floats",
+   "covers": [
+    "1.1",
+    "1.5",
+    "4.6"
+   ],
+   "why": "float16 bits, float32 at a decimal scale and as bit patterns, float64 at a decimal scale with exceptions (-0.0, inf, NaN, a value off the grid) and as raw bits",
+   "call": "write",
+   "python_options": {
+    "ts": false
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 64,
+   "columns": 5,
+   "file_rows": 64,
+   "blocks": 1,
+   "input": {
+    "rows": 64,
+    "blob": "types_floats/input.bin",
+    "columns": [
+     {
+      "name": "f16",
+      "type": {
+       "type": "float16"
+      },
+      "null_count": 6,
+      "values": [
+       0,
+       128
+      ],
+      "validity": [
+       128,
+       8
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f32_dec",
+      "type": {
+       "type": "float32"
+      },
+      "null_count": 0,
+      "values": [
+       136,
+       256
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f32_bits",
+      "type": {
+       "type": "float32"
+      },
+      "null_count": 6,
+      "values": [
+       392,
+       256
+      ],
+      "validity": [
+       648,
+       8
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f64_dec",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       656,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f64_raw",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 6,
+      "values": [
+       1168,
+       512
+      ],
+      "validity": [
+       1680,
+       8
+      ],
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "types_floats/file.aura": {
+     "bytes": 3080,
+     "sha256": "0668f36b73559e6a530c23ed206d326e9dba565d0f8f8d3719dbb8b58874ead5"
+    },
+    "types_floats/input.bin": {
+     "bytes": 1688,
+     "sha256": "5b66500f34e926e8e6220ea5b0fb213a31b3d154d7e3e95e9b4e601aa261a3e4"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type float64": 2,
+    "kind float64": 3,
+    "pred step": 2,
+    "ctx none": 5,
+    "flag exceptions": 1,
+    "float64 decimal scale": 2,
+    "type float32": 2,
+    "pred diff_prev": 1,
+    "kind int64": 2,
+    "pred raw": 1,
+    "flag unsigned": 2,
+    "flag nullable": 3,
+    "flag f32": 1,
+    "type float16": 1,
+    "pred grid": 1,
+    "float64 raw bits (scale 255)": 1,
+    "blocks 1": 1,
+    "reference shift 0": 1,
+    "lane L_CDE": 9,
+    "CF_SUB2": 9,
+    "CODER_STATIC": 8,
+    "exception section": 1,
+    "exceptions float64": 1,
+    "CF_UNSIGNED": 6,
+    "lane L_RAW64": 2,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 6,
+    "nulls in-band (special code)": 1,
+    "CF_SENTINEL": 1,
+    "CODER_IL32": 1,
+    "il32 table log 9": 1,
+    "lane L_RLE": 2,
+    "null lane": 2
+   }
+  },
+  {
+   "name": "types_decimals",
+   "covers": [
+    "1.5",
+    "4.6",
+    "11.5"
+   ],
+   "why": "decimals of 4, 8, 16 and 32 bytes; 128-bit values beyond int64 as exceptions",
+   "call": "write",
+   "python_options": {
+    "ts": false
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 24,
+   "columns": 4,
+   "file_rows": 24,
+   "blocks": 1,
+   "input": {
+    "rows": 24,
+    "blob": "types_decimals/input.bin",
+    "columns": [
+     {
+      "name": "d32",
+      "type": {
+       "type": "decimal",
+       "width": 4,
+       "precision": 9,
+       "scale": 2
+      },
+      "null_count": 4,
+      "values": [
+       0,
+       96
+      ],
+      "validity": [
+       96,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d64",
+      "type": {
+       "type": "decimal",
+       "width": 8,
+       "precision": 18,
+       "scale": 4
+      },
+      "null_count": 0,
+      "values": [
+       104,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d128",
+      "type": {
+       "type": "decimal",
+       "width": 16,
+       "precision": 38,
+       "scale": 6
+      },
+      "null_count": 4,
+      "values": [
+       296,
+       384
+      ],
+      "validity": [
+       680,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d256",
+      "type": {
+       "type": "decimal",
+       "width": 32,
+       "precision": 76,
+       "scale": 3
+      },
+      "null_count": 0,
+      "values": [
+       688,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "types_decimals/file.aura": {
+     "bytes": 1801,
+     "sha256": "bcaba2579eef0b7c06714ae148fe2d2eb9d878c300565777908638cd51baac45"
+    },
+    "types_decimals/input.bin": {
+     "bytes": 1456,
+     "sha256": "b24903b841e1f7e1bc12d1f592d67df8c32a072df7c2455734a9eb9e715b437a"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type decimal": 4,
+    "kind int64": 4,
+    "pred raw": 2,
+    "ctx none": 4,
+    "flag nullable": 2,
+    "decimal width 4": 1,
+    "int64 decimal scale": 4,
+    "flag exceptions": 1,
+    "decimal width 16": 1,
+    "pred grid": 2,
+    "decimal width 32": 1,
+    "decimal width 8": 1,
+    "blocks 1": 1,
+    "nulls in-band (special code)": 2,
+    "lane L_CDE": 3,
+    "CF_SENTINEL": 2,
+    "CF_SUB2": 3,
+    "CODER_STATIC": 3,
+    "exception section": 1,
+    "exceptions int64": 1,
+    "CF_UNSIGNED": 1,
+    "lane L_RAW64": 4
+   }
+  },
+  {
+   "name": "types_times",
+   "covers": [
+    "1.3",
+    "1.5",
+    "3.3"
+   ],
+   "why": "timestamps of every unit with and without a zone (the first one is the time column), dates, times of day and durations of every unit",
+   "call": "write",
+   "python_options": {},
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 20,
+   "columns": 14,
+   "file_rows": 20,
+   "blocks": 1,
+   "input": {
+    "rows": 20,
+    "blob": "types_times/input.bin",
+    "columns": [
+     {
+      "name": "t_s",
+      "type": {
+       "type": "timestamp",
+       "unit": "s",
+       "tz": "Europe/Paris"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "t_ms",
+      "type": {
+       "type": "timestamp",
+       "unit": "ms",
+       "tz": "UTC"
+      },
+      "null_count": 4,
+      "values": [
+       160,
+       160
+      ],
+      "validity": [
+       320,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "t_us",
+      "type": {
+       "type": "timestamp",
+       "unit": "us"
+      },
+      "null_count": 0,
+      "values": [
+       328,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "t_ns",
+      "type": {
+       "type": "timestamp",
+       "unit": "ns"
+      },
+      "null_count": 4,
+      "values": [
+       488,
+       160
+      ],
+      "validity": [
+       648,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d32",
+      "type": {
+       "type": "date32"
+      },
+      "null_count": 0,
+      "values": [
+       656,
+       80
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d64",
+      "type": {
+       "type": "date64"
+      },
+      "null_count": 4,
+      "values": [
+       736,
+       160
+      ],
+      "validity": [
+       896,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "tm32_s",
+      "type": {
+       "type": "time32",
+       "unit": "s"
+      },
+      "null_count": 0,
+      "values": [
+       904,
+       80
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "tm32_ms",
+      "type": {
+       "type": "time32",
+       "unit": "ms"
+      },
+      "null_count": 4,
+      "values": [
+       984,
+       80
+      ],
+      "validity": [
+       1064,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "tm64_us",
+      "type": {
+       "type": "time64",
+       "unit": "us"
+      },
+      "null_count": 0,
+      "values": [
+       1072,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "tm64_ns",
+      "type": {
+       "type": "time64",
+       "unit": "ns"
+      },
+      "null_count": 0,
+      "values": [
+       1232,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "dur_s",
+      "type": {
+       "type": "duration",
+       "unit": "s"
+      },
+      "null_count": 0,
+      "values": [
+       1392,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "dur_ms",
+      "type": {
+       "type": "duration",
+       "unit": "ms"
+      },
+      "null_count": 4,
+      "values": [
+       1552,
+       160
+      ],
+      "validity": [
+       1712,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "dur_us",
+      "type": {
+       "type": "duration",
+       "unit": "us"
+      },
+      "null_count": 0,
+      "values": [
+       1720,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "dur_ns",
+      "type": {
+       "type": "duration",
+       "unit": "ns"
+      },
+      "null_count": 0,
+      "values": [
+       1880,
+       160
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "types_times/file.aura": {
+     "bytes": 3362,
+     "sha256": "91746388e97746607507d868168bd7c20f7cf5f2ebc8c02a4b9c670c863dff69"
+    },
+    "types_times/input.bin": {
+     "bytes": 2040,
+     "sha256": "2432212e2edfd495f405eedfd1d52d431343739ebcb634cea1a66dbcbf325613"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type timestamp": 4,
+    "kind int64": 14,
+    "pred step": 5,
+    "ctx none": 13,
+    "timestamp unit 0": 1,
+    "timestamp zone": 2,
+    "type date32": 1,
+    "type date64": 1,
+    "flag nullable": 5,
+    "type duration": 4,
+    "pred diff_prev": 2,
+    "duration unit 0": 1,
+    "timestamp unit 1": 1,
+    "duration unit 1": 1,
+    "type time32": 2,
+    "pred raw": 1,
+    "time32 unit 0": 1,
+    "time32 unit 1": 1,
+    "pred diff": 2,
+    "timestamp unit 3": 1,
+    "timestamp unit 2": 1,
+    "pred grid": 4,
+    "ctx price_path5": 1,
+    "duration unit 2": 1,
+    "type time64": 2,
+    "time64 unit 2": 1,
+    "duration unit 3": 1,
+    "time64 unit 3": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "reference shift 0": 2,
+    "reference shift not 0": 2,
+    "lane L_CDE": 13,
+    "CF_UNSIGNED": 9,
+    "CF_SUB2": 13,
+    "CODER_STATIC": 13,
+    "lane L_CONST": 2,
+    "null lane": 4,
+    "CF_DECIMAL": 3,
+    "CDE escape with decimal exponent": 7,
+    "nulls in-band (special code)": 1,
+    "CF_SENTINEL": 1,
+    "context classes in a lane: price_path5": 1,
+    "lane L_RAW64": 3
+   }
+  },
+  {
+   "name": "types_text",
+   "covers": [
+    "1.5",
+    "3.3",
+    "8"
+   ],
+   "why": "text and bytes in every holding (plain, large, view, dictionary), fixed binary of 5 and 16 bytes, UUIDs, the NULL type, booleans; few distinct values: dictionaries",
+   "call": "write",
+   "python_options": {
+    "ts": false
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 32,
+   "columns": 11,
+   "file_rows": 32,
+   "blocks": 1,
+   "input": {
+    "rows": 32,
+    "blob": "types_text/input.bin",
+    "columns": [
+     {
+      "name": "s",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 4,
+      "values": [
+       0,
+       94
+      ],
+      "validity": [
+       96,
+       4
+      ],
+      "offsets": [
+       104,
+       132
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "b",
+      "type": {
+       "type": "binary"
+      },
+      "null_count": 0,
+      "values": [
+       240,
+       96
+      ],
+      "validity": null,
+      "offsets": [
+       336,
+       132
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "s_large",
+      "type": {
+       "type": "string",
+       "hold": "large"
+      },
+      "null_count": 0,
+      "values": [
+       472,
+       108
+      ],
+      "validity": null,
+      "offsets": [
+       584,
+       264
+      ],
+      "offset_width": 8
+     },
+     {
+      "name": "s_view",
+      "type": {
+       "type": "string",
+       "hold": "view"
+      },
+      "null_count": 4,
+      "values": [
+       848,
+       94
+      ],
+      "validity": [
+       944,
+       4
+      ],
+      "offsets": [
+       952,
+       132
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "s_dict",
+      "type": {
+       "type": "string",
+       "hold": "dict",
+       "index_type": "int8",
+       "ordered": false
+      },
+      "null_count": 0,
+      "values": [
+       1088,
+       108
+      ],
+      "validity": null,
+      "offsets": [
+       1200,
+       132
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "i_dict",
+      "type": {
+       "type": "int64",
+       "hold": "dict",
+       "index_type": "int16",
+       "ordered": true
+      },
+      "null_count": 0,
+      "values": [
+       1336,
+       256
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "fb5",
+      "type": {
+       "type": "fixed_binary",
+       "fixed_width": 5
+      },
+      "null_count": 4,
+      "values": [
+       1592,
+       160
+      ],
+      "validity": [
+       1752,
+       4
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "fb16",
+      "type": {
+       "type": "fixed_binary",
+       "fixed_width": 16
+      },
+      "null_count": 0,
+      "values": [
+       1760,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "uuid",
+      "type": {
+       "type": "uuid"
+      },
+      "null_count": 4,
+      "values": [
+       2272,
+       512
+      ],
+      "validity": [
+       2784,
+       4
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "nothing",
+      "type": {
+       "type": "null"
+      },
+      "null_count": 32,
+      "values": [
+       2792,
+       0
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "flag",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 4,
+      "values": [
+       2792,
+       4
+      ],
+      "validity": [
+       2800,
+       4
+      ],
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "types_text/file.aura": {
+     "bytes": 2623,
+     "sha256": "3cbf6f1f93105f75b3c0fdf8fd95b13cc5b555e0463efe473a6340bda923f2ef"
+    },
+    "types_text/input.bin": {
+     "bytes": 2804,
+     "sha256": "1c08f54fab64a0b73f7eff3684c727b35c2b779b0b7f32e80ea9db7995bb70f2"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type null": 1,
+    "kind bool": 2,
+    "pred raw": 7,
+    "ctx none": 11,
+    "flag nullable": 6,
+    "type int64": 1,
+    "kind int64": 1,
+    "hold dict": 2,
+    "type fixed_binary": 2,
+    "kind bytes16": 2,
+    "type bool": 1,
+    "pred flip": 1,
+    "type binary": 1,
+    "kind str": 6,
+    "type uuid": 1,
+    "type string": 4,
+    "hold large": 1,
+    "pred diff": 3,
+    "hold view": 1,
+    "blocks 1": 1,
+    "dictionary byte_mode 0": 6,
+    "lane L_CDE": 22,
+    "CF_UNSIGNED": 18,
+    "CF_SUB2": 22,
+    "CODER_STATIC": 22,
+    "CDE common divisor > 1": 3,
+    "dictionary record": 6,
+    "lane L_CONST": 7,
+    "CF_DECIMAL": 4,
+    "CDE escape with decimal exponent": 8,
+    "reference shift 0": 3,
+    "nulls in-band (special code)": 4,
+    "L_BYTES16 mode masked": 2,
+    "null lane": 2,
+    "CF_SENTINEL": 3
+   }
+  },
+  {
+   "name": "text_forms",
+   "covers": [
+    "1.6",
+    "4.6",
+    "8"
+   ],
+   "why": "text stored as numbers: integer, template and the four UUID spellings, each with rows that do not have the form (exceptions in the column's dictionary) and nulls",
+   "call": "write",
+   "python_options": {
+    "ts": false
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 64,
+   "columns": 6,
+   "file_rows": 64,
+   "blocks": 1,
+   "input": {
+    "rows": 64,
+    "blob": "text_forms/input.bin",
+    "columns": [
+     {
+      "name": "int_text",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 3,
+      "values": [
+       0,
+       739
+      ],
+      "validity": [
+       744,
+       8
+      ],
+      "offsets": [
+       752,
+       260
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "tmpl_text",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       1016,
+       636
+      ],
+      "validity": null,
+      "offsets": [
+       1656,
+       260
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "uuid_lower",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 3,
+      "values": [
+       1920,
+       2170
+      ],
+      "validity": [
+       4096,
+       8
+      ],
+      "offsets": [
+       4104,
+       260
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "uuid_upper",
+      "type": {
+       "type": "binary"
+      },
+      "null_count": 0,
+      "values": [
+       4368,
+       2304
+      ],
+      "validity": null,
+      "offsets": [
+       6672,
+       260
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "uuid_hex_lower",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       6936,
+       2048
+      ],
+      "validity": null,
+      "offsets": [
+       8984,
+       260
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "uuid_hex_upper",
+      "type": {
+       "type": "fixed_binary",
+       "fixed_width": 32
+      },
+      "null_count": 0,
+      "values": [
+       9248,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "text_forms/file.aura": {
+     "bytes": 6513,
+     "sha256": "79d781edffc728d2dd0b02a88935f0f9b1ec4b6ff15ccd49de331e8266be200b"
+    },
+    "text_forms/input.bin": {
+     "bytes": 11296,
+     "sha256": "bfd11dce60e081f586342ec4cc3f6a43cff2cd534b73aba2b685ef7fa84cff7d"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type string": 4,
+    "kind bytes16": 4,
+    "pred raw": 4,
+    "ctx none": 6,
+    "flag nullable": 2,
+    "flag exceptions": 6,
+    "text form uuid": 4,
+    "text form uuid spelling 0": 1,
+    "type binary": 1,
+    "text form uuid spelling 1": 1,
+    "text form uuid spelling 2": 1,
+    "type fixed_binary": 1,
+    "text form uuid spelling 3": 1,
+    "kind int64": 2,
+    "pred step": 1,
+    "text form template": 1,
+    "pred grid": 1,
+    "text form integer": 1,
+    "blocks 1": 1,
+    "dictionary byte_mode 0": 4,
+    "lane L_CONST": 14,
+    "lane L_CDE": 8,
+    "CF_UNSIGNED": 8,
+    "CF_DECIMAL": 2,
+    "CF_SUB2": 8,
+    "CDE escape with decimal exponent": 4,
+    "CODER_STATIC": 8,
+    "dictionary record": 4,
+    "dictionary of text-form exceptions": 4,
+    "dictionary empty record": 2,
+    "lane L_RAW64": 4,
+    "lane L_RLE": 2,
+    "null lane": 2,
+    "L_BYTES16 mode raw": 4,
+    "exception section": 6,
+    "exceptions text": 4
+   }
+  },
+  {
+   "name": "predictors_stated",
+   "covers": [
+    "5.1",
+    "5.5",
+    "4.3"
+   ],
+   "why": "stated relations (5.5): every predictor of 5.1 but LADDER, STATE and FLOAT_EXPR (own case) on columns it fits, with a non-zero reference shift (us from ms)",
+   "call": "write",
+   "python_options": {
+    "ts": false,
+    "relations": {
+     "grid": "grid",
+     "ss": [
+      "signed_step",
+      "sg"
+     ],
+     "fl": "flip",
+     "d": [
+      "diff",
+      "a"
+     ],
+     "dp": [
+      "diff_prev",
+      "a"
+     ],
+     "hi": [
+      "clamp_hi",
+      "a",
+      "b"
+     ],
+     "lo": [
+      "clamp_lo",
+      "a",
+      "b"
+     ],
+     "notional": [
+      "product",
+      "px",
+      "qty"
+     ],
+     "ks": [
+      "key_step",
+      "key"
+     ],
+     "kst": [
+      "key_state",
+      "key"
+     ],
+     "us": [
+      "delta_diff",
+      "ms"
+     ],
+     "side": [
+      "follow",
+      "px"
+     ],
+     "a": "step",
+     "b": [
+      "diff",
+      "a"
+     ]
+    }
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 4,
+      "code": 2,
+      "column": "grid"
+     },
+     {
+      "kind": 4,
+      "code": 3,
+      "column": "ss",
+      "ref_a": "sg"
+     },
+     {
+      "kind": 4,
+      "code": 4,
+      "column": "fl"
+     },
+     {
+      "kind": 4,
+      "code": 5,
+      "column": "d",
+      "ref_a": "a"
+     },
+     {
+      "kind": 4,
+      "code": 6,
+      "column": "dp",
+      "ref_a": "a"
+     },
+     {
+      "kind": 4,
+      "code": 7,
+      "column": "hi",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 8,
+      "column": "lo",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 9,
+      "column": "notional",
+      "ref_a": "px",
+      "ref_b": "qty"
+     },
+     {
+      "kind": 4,
+      "code": 12,
+      "column": "ks",
+      "ref_a": "key"
+     },
+     {
+      "kind": 4,
+      "code": 13,
+      "column": "kst",
+      "ref_a": "key"
+     },
+     {
+      "kind": 4,
+      "code": 14,
+      "column": "us",
+      "ref_a": "ms"
+     },
+     {
+      "kind": 4,
+      "code": 16,
+      "column": "side",
+      "ref_a": "px"
+     },
+     {
+      "kind": 4,
+      "code": 1,
+      "column": "a"
+     },
+     {
+      "kind": 4,
+      "code": 5,
+      "column": "b",
+      "ref_a": "a"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 96,
+   "columns": 19,
+   "file_rows": 96,
+   "blocks": 1,
+   "input": {
+    "rows": 96,
+    "blob": "predictors_stated/input.bin",
+    "columns": [
+     {
+      "name": "a",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "b",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       768,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "grid",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1536,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "sg",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       2304,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ss",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       3072,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "fl",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       3840,
+       12
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       3856,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "dp",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       4624,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "hi",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       5392,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "lo",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       6160,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "px",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       6928,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "qty",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       7696,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "notional",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       8464,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "key",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       9232,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ks",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       10000,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "kst",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       10768,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ms",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       11536,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "us",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       12304,
+       768
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "side",
+      "type": {
+       "type": "int8"
+      },
+      "null_count": 0,
+      "values": [
+       13072,
+       96
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "predictors_stated/file.aura": {
+     "bytes": 5073,
+     "sha256": "248edd03a478fffc1e7d8cd94fe84f2851933c303cb0c5050cde0dda8e7c00e1"
+    },
+    "predictors_stated/input.bin": {
+     "bytes": 13168,
+     "sha256": "106ff51c34b60b868b71a34eb1b7292ce156f7b36e1d36e104eb065e965909db"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type bool": 1,
+    "kind bool": 1,
+    "pred flip": 1,
+    "ctx none": 19,
+    "type float64": 2,
+    "kind float64": 2,
+    "pred step": 3,
+    "float64 decimal scale": 2,
+    "type int8": 1,
+    "kind int64": 16,
+    "pred follow": 2,
+    "follow planned form 2": 2,
+    "type int64": 15,
+    "pred raw": 2,
+    "pred signed_step": 1,
+    "pred grid": 1,
+    "pred diff_prev": 1,
+    "pred diff": 2,
+    "pred delta_diff": 1,
+    "pred product": 1,
+    "pred key_step": 1,
+    "pred key_state": 1,
+    "pred clamp_hi": 1,
+    "pred clamp_lo": 1,
+    "blocks 1": 1,
+    "follow block form 2": 2,
+    "reference shift 0": 6,
+    "reference shift not 0": 1,
+    "product with reference shift 0": 1,
+    "lane L_RLE": 1,
+    "lane L_CDE": 19,
+    "CF_UNSIGNED": 11,
+    "CF_SUB2": 19,
+    "CODER_STATIC": 4,
+    "CODER_IL32": 14,
+    "il32 table log 9": 14,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 1,
+    "CODER_SHUF32": 1,
+    "CODER_SHUF32 hot table log 11": 1,
+    "il32 table log 11": 1,
+    "CODER_SHUF32 cold coder CODER_STATIC": 1,
+    "lane L_CONST": 1,
+    "CF_SENTINEL": 1
+   }
+  },
+  {
+   "name": "float_expressions",
+   "covers": [
+    "5.1"
+   ],
+   "why": "FLOAT_EXPR with each of the twelve expressions of 5.1 (one column computed by each), on raw doubles and on float32 bit patterns",
+   "call": "write",
+   "python_options": {
+    "ts": false,
+    "relations": {
+     "a": "plain",
+     "b": "plain",
+     "e0": [
+      "float_expr",
+      "a"
+     ],
+     "e1": [
+      "float_expr",
+      "a"
+     ],
+     "e2": [
+      "float_expr",
+      "a"
+     ],
+     "e3": [
+      "float_expr",
+      "a"
+     ],
+     "e4": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e5": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e6": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e7": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e8": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e9": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e10": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "e11": [
+      "float_expr",
+      "a",
+      "b"
+     ],
+     "f32": [
+      "float_expr",
+      "a",
+      "b"
+     ]
+    }
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 5,
+      "code": 0,
+      "column": "a"
+     },
+     {
+      "kind": 5,
+      "code": 0,
+      "column": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e0",
+      "ref_a": "a"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e1",
+      "ref_a": "a"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e2",
+      "ref_a": "a"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e3",
+      "ref_a": "a"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e4",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e5",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e6",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e7",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e8",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e9",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e10",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "e11",
+      "ref_a": "a",
+      "ref_b": "b"
+     },
+     {
+      "kind": 4,
+      "code": 15,
+      "column": "f32",
+      "ref_a": "a",
+      "ref_b": "b"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 64,
+   "columns": 15,
+   "file_rows": 64,
+   "blocks": 1,
+   "input": {
+    "rows": 64,
+    "blob": "float_expressions/input.bin",
+    "columns": [
+     {
+      "name": "a",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "b",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       512,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e0",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1024,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e1",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1536,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e2",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       2048,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e3",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       2560,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e4",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       3072,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e5",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       3584,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e6",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       4096,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e7",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       4608,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e8",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       5120,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e9",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       5632,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e10",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       6144,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "e11",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       6656,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f32",
+      "type": {
+       "type": "float32"
+      },
+      "null_count": 0,
+      "values": [
+       7168,
+       256
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "float_expressions/file.aura": {
+     "bytes": 2992,
+     "sha256": "f770e834383d6757c1f554bcbe6ffb2470a1d3abfad6839dca291da66efae2f8"
+    },
+    "float_expressions/input.bin": {
+     "bytes": 7424,
+     "sha256": "35343043053fa8f380e4a88b63f36e2a376d4fbf2a3f8c919c13371d99fe0005"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type float64": 14,
+    "kind float64": 14,
+    "pred raw": 2,
+    "ctx none": 15,
+    "float64 raw bits (scale 255)": 14,
+    "pred float_expr": 13,
+    "type float32": 1,
+    "kind int64": 1,
+    "flag unsigned": 1,
+    "flag f32": 1,
+    "blocks 1": 1,
+    "float_expr expression 7": 1,
+    "float_expr expression 3": 1,
+    "float_expr expression 4": 1,
+    "float_expr expression 0": 1,
+    "float_expr expression 5": 1,
+    "float_expr expression 6": 1,
+    "float_expr expression 2": 1,
+    "float_expr expression 8": 2,
+    "float_expr expression 10": 1,
+    "float_expr expression 11": 1,
+    "float_expr expression 9": 1,
+    "float_expr expression 1": 1,
+    "lane L_RAW64": 1,
+    "lane L_SPLIT": 1,
+    "L_SPLIT B=52": 1,
+    "lane L_CONST": 14
+   }
+  },
+  {
+   "name": "follow_forms",
+   "covers": [
+    "5.1",
+    "4.3",
+    "5.5"
+   ],
+   "why": "FOLLOW in its four block forms (steps in a block of three values, changes, gaps, flags), written from a saved plan that names the forms",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 64,
+   "columns": 4,
+   "file_rows": 64,
+   "blocks": 4,
+   "input": {
+    "rows": 64,
+    "blob": "follow_forms/input.bin",
+    "columns": [
+     {
+      "name": "px",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "g",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       512,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1024,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "c",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1536,
+       512
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "follow_forms/file.aura": {
+     "bytes": 1472,
+     "sha256": "2588fe9a0e85eb3d1a96df8852dea913b9a479096962219da4b80394ab88a649"
+    },
+    "follow_forms/input.bin": {
+     "bytes": 2048,
+     "sha256": "14f662ab49fccb908e677efb0a286aa22dde7b4cd6ec57647a19754c6bf06eab"
+    },
+    "follow_forms/plan.txt": {
+     "bytes": 251,
+     "sha256": "538792fac0edb07b5fe7476efaa28c23cdc8a4fa223f8d775b85b929d62fe084"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int64": 4,
+    "kind int64": 4,
+    "pred step": 1,
+    "ctx none": 4,
+    "flag nullable": 4,
+    "pred follow": 3,
+    "follow planned form 2": 1,
+    "follow planned form 3": 1,
+    "follow planned form 1": 1,
+    "blocks several": 1,
+    "follow block form 2": 3,
+    "follow block form 3": 4,
+    "follow block form 1": 4,
+    "lane L_CONST": 20,
+    "null lane": 16,
+    "lane L_CDE": 10,
+    "CF_SUB2": 10,
+    "CODER_STATIC": 10,
+    "CF_UNSIGNED": 5,
+    "lane L_EMPTY": 2,
+    "follow block form 0": 1
+   }
+  },
+  {
+   "name": "contexts",
+   "covers": [
+    "5.2",
+    "6.6",
+    "5.5"
+   ],
+   "why": "every context mode of 5.2 on a lane long enough to be coded with its classes (DEPTH8 on a parent column: one class), from a saved plan",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 256,
+   "columns": 10,
+   "file_rows": 256,
+   "blocks": 1,
+   "input": {
+    "rows": 256,
+    "blob": "contexts/input.bin",
+    "columns": [
+     {
+      "name": "t",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "c",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       2048,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "flag",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       4096,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "z2",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       6144,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "dt6",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       8192,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "df4",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       10240,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "s3",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       12288,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "pp5",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       14336,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "d8",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       16384,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "sp2",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       18432,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "contexts/file.aura": {
+     "bytes": 3496,
+     "sha256": "a819167afd4972999cdb9cbfcab403d15f4e1fc91687ee1d807c9f4331023806"
+    },
+    "contexts/input.bin": {
+     "bytes": 20480,
+     "sha256": "898e7b30b303b69606b095f87f4f988d6b982f4c85ab20fd33942e69c1baf444"
+    },
+    "contexts/plan.txt": {
+     "bytes": 533,
+     "sha256": "5f14b6b2df4f41b3c0f9c4873aa546b7eaf191d243d864ae68efcf47795f9d20"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int64": 10,
+    "kind int64": 10,
+    "pred step": 6,
+    "ctx none": 3,
+    "pred raw": 4,
+    "ctx zero2": 2,
+    "ctx dt6": 1,
+    "ctx dt_flip4": 1,
+    "ctx sign3": 1,
+    "ctx price_path5": 1,
+    "ctx depth8": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 9,
+    "CF_DECIMAL": 1,
+    "CF_SUB2": 9,
+    "CODER_IL32": 9,
+    "il32 table log 9": 9,
+    "CF_UNSIGNED": 2,
+    "context classes in a lane: zero2": 2,
+    "CODER_IL32 with contexts": 5,
+    "context classes in a lane: dt6": 1,
+    "context classes in a lane: dt_flip4": 1,
+    "context classes in a lane: sign3": 1,
+    "context classes in a lane: price_path5": 1,
+    "lane L_SPARSE": 1,
+    "L_SPARSE with contexts": 1
+   }
+  },
+  {
+   "name": "omit_when_zero",
+   "covers": [
+    "4.5",
+    "5.3",
+    "5.5"
+   ],
+   "why": "OMIT_WHEN_ZERO with SHIFT_M1 (omit flag 1), a block with a present 0 (flag 0) and a block that breaks the rule (flag 2, dense); DIFF under omit",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 48,
+   "columns": 4,
+   "file_rows": 48,
+   "blocks": 3,
+   "input": {
+    "rows": 48,
+    "blob": "omit_when_zero/input.bin",
+    "columns": [
+     {
+      "name": "cond",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "q",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       384,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "v",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       768,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "w",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1152,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "omit_when_zero/file.aura": {
+     "bytes": 1423,
+     "sha256": "35d6f8c81e7d45ecb4e4c75774d0b646f09f7343729684678f0f8e7973d8901c"
+    },
+    "omit_when_zero/input.bin": {
+     "bytes": 1536,
+     "sha256": "f6e2b8f8b8c9907632399c1b71a491284b0db8ed13cd540f88417b36a0860527"
+    },
+    "omit_when_zero/plan.txt": {
+     "bytes": 276,
+     "sha256": "1f5eef129d5000ee5183d52c4508633a33d9293846c8ef086a3dbd50425e023a"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int64": 4,
+    "kind int64": 4,
+    "pred raw": 3,
+    "ctx none": 4,
+    "flag nullable": 4,
+    "flag omit_when_zero": 2,
+    "flag shift_m1": 1,
+    "pred diff": 1,
+    "blocks several": 1,
+    "omit_flags 1": 1,
+    "omit_flags 0": 4,
+    "reference shift 0": 3,
+    "nulls in-band (special code)": 6,
+    "lane L_CDE": 12,
+    "CF_UNSIGNED": 9,
+    "CF_SUB2": 12,
+    "CODER_STATIC": 12,
+    "CF_DECIMAL": 3,
+    "CDE escape with decimal exponent": 3,
+    "omit_flags 2": 1
+   }
+  },
+  {
+   "name": "lanes",
+   "covers": [
+    "6.1",
+    "6.2",
+    "6.3",
+    "6.4",
+    "6.5",
+    "6.8",
+    "6.9",
+    "6.10"
+   ],
+   "why": "one RAW column per lane mode and coder of section 6, written from a saved plan so that the predictor does not hide the shape",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 512,
+   "columns": 14,
+   "file_rows": 512,
+   "blocks": 1,
+   "input": {
+    "rows": 512,
+    "blob": "lanes/input.bin",
+    "columns": [
+     {
+      "name": "sparse",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "runs",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       4096,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "raw64",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       8192,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "raw64_nulls",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 53,
+      "values": [
+       12288,
+       4096
+      ],
+      "validity": [
+       16384,
+       64
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f32_bits",
+      "type": {
+       "type": "uint32"
+      },
+      "null_count": 0,
+      "values": [
+       16448,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f64_bits",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       18496,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "shuf",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       22592,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "copies",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       26688,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "decimal_escapes",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       30784,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "many_classes",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       34880,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "one_class",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       38976,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "masked16",
+      "type": {
+       "type": "uuid"
+      },
+      "null_count": 0,
+      "values": [
+       43072,
+       8192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "const",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       51264,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "f32_float",
+      "type": {
+       "type": "float32"
+      },
+      "null_count": 0,
+      "values": [
+       55360,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "lanes/file.aura": {
+     "bytes": 25979,
+     "sha256": "51108028ac5c0fe41bf0900fb5954ed68e8202b235abaf46364a7e97d1211dde"
+    },
+    "lanes/input.bin": {
+     "bytes": 57408,
+     "sha256": "587bb45c912ed16d7baea0e5d856b6b6a17a9eef22e12be39c5d492daf59ce36"
+    },
+    "lanes/plan.txt": {
+     "bytes": 718,
+     "sha256": "3cb79b3e13ef17cc545abd97a5ba80b7a80a107eb752557490efe53161f88bb3"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int64": 10,
+    "kind int64": 12,
+    "pred raw": 14,
+    "ctx none": 14,
+    "flag nullable": 1,
+    "type uint32": 1,
+    "flag unsigned": 2,
+    "type float64": 1,
+    "kind float64": 1,
+    "float64 raw bits (scale 255)": 1,
+    "type uuid": 1,
+    "kind bytes16": 1,
+    "type float32": 1,
+    "flag f32": 1,
+    "blocks 1": 1,
+    "lane L_SPARSE": 1,
+    "lane L_RLE": 1,
+    "lane L_CDE": 9,
+    "CF_SUB2": 9,
+    "CODER_STATIC": 1,
+    "lane L_CONST": 2,
+    "lane L_RAW64": 2,
+    "nulls in-band (special code)": 1,
+    "CF_SENTINEL": 1,
+    "CODER_IL32": 5,
+    "il32 table log 9": 6,
+    "lane L_SPLIT": 3,
+    "L_SPLIT B=23": 2,
+    "CF_UNSIGNED": 6,
+    "CODER_SHUF32": 2,
+    "CODER_SHUF32 hot table log 11": 2,
+    "il32 table log 11": 2,
+    "CODER_SHUF32 cold coder CODER_IL32": 1,
+    "CF_COPY": 1,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 87,
+    "L_SPLIT B=52": 1,
+    "CODER_SHUF32 cold coder CODER_STATIC": 1,
+    "single symbol": 1,
+    "L_BYTES16 mode masked": 1
+   }
+  },
+  {
+   "name": "lanes_wide_alphabet",
+   "covers": [
+    "6.3",
+    "6.4",
+    "6.6",
+    "6.10"
+   ],
+   "why": "a lane of more than 256 symbols (escape classes of every bit length, sign and mantissa: the 32-way coder at table log 11 or less, or the static coder) and one whose escape classes pass the limit, with nulls: L_RAW64 with special codes",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 2048,
+   "columns": 2,
+   "file_rows": 2048,
+   "blocks": 1,
+   "input": {
+    "rows": 2048,
+    "blob": "lanes_wide_alphabet/input.bin",
+    "columns": [
+     {
+      "name": "wide",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       16384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "classes_nulls",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 258,
+      "values": [
+       16384,
+       16384
+      ],
+      "validity": [
+       32768,
+       256
+      ],
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "large_because": "more than 512 escape classes need more than 512 rows",
+   "expected": "input",
+   "files": {
+    "lanes_wide_alphabet/file.aura": {
+     "bytes": 23580,
+     "sha256": "0863c7402def38daac3ded86dfbc6d5d9a13e60de3894846fa192cf941abbddd"
+    },
+    "lanes_wide_alphabet/input.bin": {
+     "bytes": 33024,
+     "sha256": "78e14c86f9da316337f59d00f0a3126bf253fac75c6856cc2a136d943919dfa3"
+    },
+    "lanes_wide_alphabet/plan.txt": {
+     "bytes": 161,
+     "sha256": "970b10a537819dced7ded4ef0b3064dbf157c23001544e0f8875d7b97fe9585e"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int64": 2,
+    "kind int64": 2,
+    "pred raw": 2,
+    "ctx none": 2,
+    "flag nullable": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 2,
+    "CF_SUB2": 2,
+    "CODER_IL32": 2,
+    "il32 table log 11": 1,
+    "il32 more than 256 symbols": 2,
+    "nulls in-band (special code)": 1,
+    "CF_SENTINEL": 1,
+    "il32 table log 10": 1
+   }
+  },
+  {
+   "name": "lanes_small_blocks",
+   "covers": [
+    "6.1",
+    "6.10",
+    "4.3",
+    "1.4"
+   ],
+   "why": "blocks of 16, 16 and 2 rows: a GRID lane with no items (L_EMPTY), seeds of a two-row block, and a last block of one null and one 64-bit value (L_RAW64 with special codes)",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 34,
+   "columns": 3,
+   "file_rows": 34,
+   "blocks": 3,
+   "input": {
+    "rows": 34,
+    "blob": "lanes_small_blocks/input.bin",
+    "columns": [
+     {
+      "name": "v",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       272
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "g",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       272,
+       272
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 2,
+      "values": [
+       544,
+       272
+      ],
+      "validity": [
+       816,
+       5
+      ],
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "lanes_small_blocks/file.aura": {
+     "bytes": 1387,
+     "sha256": "1982d82e9d79cbcbc6437ea5d6a9cf5c983c35d8556cb814144a22f02b8cc16d"
+    },
+    "lanes_small_blocks/input.bin": {
+     "bytes": 821,
+     "sha256": "a99a9482b90184e58e25627d102656d9c228bcbf782c32b6ad423f24df849c2a"
+    },
+    "lanes_small_blocks/plan.txt": {
+     "bytes": 180,
+     "sha256": "bcdd63d9afa0433c14df4c48026174477d9000ae903d030bc15e71c050cc1d5a"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type int64": 3,
+    "kind int64": 3,
+    "pred step": 1,
+    "ctx none": 3,
+    "flag nullable": 3,
+    "pred grid": 1,
+    "pred raw": 1,
+    "blocks several": 1,
+    "lane L_CONST": 7,
+    "null lane": 6,
+    "lane L_CDE": 4,
+    "CF_SUB2": 4,
+    "CODER_STATIC": 4,
+    "nulls in-band (special code)": 3,
+    "lane L_RAW64": 3,
+    "L_RAW64 with special codes": 2,
+    "lane L_EMPTY": 1
+   }
+  },
+  {
+   "name": "dictionary_chunks",
+   "covers": [
+    "8.2",
+    "8.3",
+    "8.4"
+   ],
+   "why": "65,537 distinct entries: a dictionary of two chunks (8.3 starts a chunk after 65,536 entries)",
+   "call": "write",
+   "python_options": {
+    "ts": false,
+    "relations": {
+     "key": "plain"
+    }
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 5,
+      "code": 0,
+      "column": "key"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 65537,
+   "columns": 1,
+   "file_rows": 65537,
+   "blocks": 2,
+   "input": {
+    "rows": 65537,
+    "blob": "dictionary_chunks/input.bin",
+    "columns": [
+     {
+      "name": "key",
+      "type": {
+       "type": "binary"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       196611
+      ],
+      "validity": null,
+      "offsets": [
+       196616,
+       262152
+      ],
+      "offset_width": 4
+     }
+    ]
+   },
+   "large_because": "a second dictionary chunk needs more than 65,536 distinct entries",
+   "expected": "input",
+   "files": {
+    "dictionary_chunks/file.aura": {
+     "bytes": 135663,
+     "sha256": "c0142622192b006d2cd76108aa9b427df472d04798fac867237738b0b2641dd0"
+    },
+    "dictionary_chunks/input.bin": {
+     "bytes": 458768,
+     "sha256": "a6683096e5bc38bb7ad83dcedb83edccf9110d9715ea77653eacef7eaf4f1380"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type binary": 1,
+    "kind str": 1,
+    "pred raw": 1,
+    "ctx none": 1,
+    "flag nullable": 1,
+    "blocks several": 1,
+    "dictionary byte_mode 1": 1,
+    "lane L_CDE": 3,
+    "CF_UNSIGNED": 3,
+    "CF_SUB2": 3,
+    "CODER_IL32": 2,
+    "il32 table log 11": 2,
+    "lane L_SPARSE": 2,
+    "dictionary byte_mode 0": 1,
+    "lane L_CONST": 3,
+    "CODER_STATIC": 1,
+    "dictionary record": 1,
+    "dictionary several chunks": 1,
+    "nulls in-band (special code)": 2,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 105
+   }
+  },
+  {
+   "name": "book_flat",
+   "covers": [
+    "7",
+    "4.2",
+    "5.2",
+    "11.3"
+   ],
+   "why": "a flat book of level updates: text side stated, time, price, quantity and snapshot flag found, a message column, a further level column (a second STATE value), snapshot messages, several blocks with starting books",
+   "call": "write_book",
+   "python_options": {
+    "side": "side",
+    "message_columns": [
+     "seq"
+    ],
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 4,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 3,
+      "code": 1,
+      "column": "side"
+     },
+     {
+      "kind": 3,
+      "code": 5,
+      "column": "seq"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 128,
+   "columns": 7,
+   "file_rows": 128,
+   "blocks": 4,
+   "input": {
+    "rows": 128,
+    "blob": "book_flat/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "ms"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       1024
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "side",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       1024,
+       384
+      ],
+      "validity": null,
+      "offsets": [
+       1408,
+       516
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1928,
+       1024
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "qty",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       2952,
+       1024
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "orders",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       3976,
+       1024
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "is_snapshot",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       5000,
+       16
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "seq",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       5016,
+       1024
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "book": {
+    "blob": "book_flat/book.bin",
+    "messages": 60,
+    "value_columns": [
+     "qty"
+    ],
+    "group_rows": [
+     5240,
+     480
+    ],
+    "replay_blocks": [
+     {
+      "row0": 0,
+      "group0": 0,
+      "bid_levels": 13,
+      "levels": 24,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         0,
+         66
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         72,
+         132
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         208,
+         192
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         400,
+         96
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         496,
+         0
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         496,
+         0
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         496,
+         132
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         632,
+         96
+        ]
+       }
+      ]
+     },
+     {
+      "row0": 33,
+      "group0": 16,
+      "bid_levels": 16,
+      "levels": 29,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         728,
+         72
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         800,
+         144
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         944,
+         232
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         1176,
+         116
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         1296,
+         76
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         1376,
+         76
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         1456,
+         144
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         1600,
+         116
+        ]
+       }
+      ]
+     },
+     {
+      "row0": 69,
+      "group0": 32,
+      "bid_levels": 10,
+      "levels": 20,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         1720,
+         82
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         1808,
+         164
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         1976,
+         160
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         2136,
+         80
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         2216,
+         40
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         2256,
+         40
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         2296,
+         164
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         2464,
+         80
+        ]
+       }
+      ]
+     },
+     {
+      "row0": 110,
+      "group0": 48,
+      "bid_levels": 9,
+      "levels": 16,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         2544,
+         36
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         2584,
+         72
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         2656,
+         128
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         2784,
+         64
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         2848,
+         0
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         2848,
+         0
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         2848,
+         72
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         2920,
+         64
+        ]
+       }
+      ]
+     }
+    ],
+    "best_after_each_message": [
+     {
+      "name": "bid_px",
+      "dtype": "<i8",
+      "at": [
+       2984,
+       480
+      ]
+     },
+     {
+      "name": "bid_qty",
+      "dtype": "<i8",
+      "at": [
+       3464,
+       480
+      ]
+     },
+     {
+      "name": "ask_px",
+      "dtype": "<i8",
+      "at": [
+       3944,
+       480
+      ]
+     },
+     {
+      "name": "ask_qty",
+      "dtype": "<i8",
+      "at": [
+       4424,
+       480
+      ]
+     }
+    ],
+    "book_after_last_message": [
+     {
+      "name": "side",
+      "dtype": "<i8",
+      "at": [
+       4904,
+       112
+      ]
+     },
+     {
+      "name": "price",
+      "dtype": "<i8",
+      "at": [
+       5016,
+       112
+      ]
+     },
+     {
+      "name": "qty",
+      "dtype": "<i8",
+      "at": [
+       5128,
+       112
+      ]
+     }
+    ],
+    "checked_against": "python/tests/book_naive.py"
+   },
+   "files": {
+    "book_flat/book.bin": {
+     "bytes": 5720,
+     "sha256": "6aae400a591b275cf7ba9b28ad7d17b8740c7cbeddcb2913d21a744c67813aeb"
+    },
+    "book_flat/file.aura": {
+     "bytes": 3045,
+     "sha256": "8cc7aecad8b17b9b8dc1d006bdb5c4698573d36177d81f33b5e32e79b2998875"
+    },
+    "book_flat/input.bin": {
+     "bytes": 6040,
+     "sha256": "e13a9998c85d7a3f09ff3622b3cef2b7f78df2911ea8b8a5d6e8aee9729ae099"
+    }
+   },
+   "features": {
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line book": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 0": 1,
+    "type timestamp": 1,
+    "kind int64": 4,
+    "pred step": 2,
+    "ctx none": 5,
+    "timestamp unit 1": 1,
+    "role time": 1,
+    "role found": 4,
+    "type bool": 2,
+    "kind bool": 2,
+    "pred follow": 2,
+    "role snapshot flag": 1,
+    "follow planned form 2": 2,
+    "type int64": 3,
+    "role message column": 1,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "float64 decimal scale": 1,
+    "child axis column": 3,
+    "role price": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "pred raw": 1,
+    "flag omit_when_zero": 1,
+    "flag shift_m1": 1,
+    "derived side": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks several": 1,
+    "lane L_CDE": 33,
+    "CF_UNSIGNED": 25,
+    "CF_SUB2": 33,
+    "CODER_STATIC": 33,
+    "book level_mode 2": 4,
+    "book level_width 16": 4,
+    "CDE common divisor > 1": 1,
+    "lane L_CONST": 13,
+    "book starting book (constant lane)": 1,
+    "follow block form 2": 6,
+    "omit_flags 1": 4,
+    "lane L_EMPTY": 2,
+    "context classes in a lane: depth8": 8,
+    "CF_SENTINEL": 4,
+    "book starting book not empty": 3,
+    "follow block form 1": 2
+   }
+  },
+  {
+   "name": "book_no_time_no_snapshot",
+   "covers": [
+    "7",
+    "7.9"
+   ],
+   "why": "a book stated to have no time column and no snapshot flag (book_flags), a boolean side found by its name; without a time every row of a side run is one message",
+   "call": "write_book",
+   "python_options": {
+    "ts": false,
+    "snapshot": false,
+    "price": "px",
+    "qty": "size"
+   },
+   "core_options": {
+    "flags": 5,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 3,
+      "code": 2,
+      "column": "px"
+     },
+     {
+      "kind": 3,
+      "code": 3,
+      "column": "size"
+     },
+     {
+      "kind": 3,
+      "code": 4,
+      "column": null
+     }
+    ],
+    "plan": null
+   },
+   "rows": 91,
+   "columns": 3,
+   "file_rows": 91,
+   "blocks": 1,
+   "input": {
+    "rows": 91,
+    "blob": "book_no_time_no_snapshot/input.bin",
+    "columns": [
+     {
+      "name": "is_ask",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       12
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "px",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       16,
+       728
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "size",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       744,
+       728
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "book": {
+    "blob": "book_no_time_no_snapshot/book.bin",
+    "messages": 25,
+    "value_columns": [
+     "size"
+    ],
+    "group_rows": [
+     2720,
+     200
+    ],
+    "replay_blocks": [
+     {
+      "row0": 0,
+      "group0": 0,
+      "bid_levels": 14,
+      "levels": 29,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         0,
+         182
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         184,
+         364
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         552,
+         232
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         784,
+         116
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         904,
+         0
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         904,
+         0
+        ]
+       },
+       {
+        "name": "value:size",
+        "dtype": "<u4",
+        "at": [
+         904,
+         364
+        ]
+       },
+       {
+        "name": "value_start:size",
+        "dtype": "<u4",
+        "at": [
+         1272,
+         116
+        ]
+       }
+      ]
+     }
+    ],
+    "best_after_each_message": [
+     {
+      "name": "bid_px",
+      "dtype": "<i8",
+      "at": [
+       1392,
+       200
+      ]
+     },
+     {
+      "name": "bid_qty",
+      "dtype": "<i8",
+      "at": [
+       1592,
+       200
+      ]
+     },
+     {
+      "name": "ask_px",
+      "dtype": "<i8",
+      "at": [
+       1792,
+       200
+      ]
+     },
+     {
+      "name": "ask_qty",
+      "dtype": "<i8",
+      "at": [
+       1992,
+       200
+      ]
+     }
+    ],
+    "book_after_last_message": [
+     {
+      "name": "side",
+      "dtype": "<i8",
+      "at": [
+       2192,
+       176
+      ]
+     },
+     {
+      "name": "price",
+      "dtype": "<i8",
+      "at": [
+       2368,
+       176
+      ]
+     },
+     {
+      "name": "qty",
+      "dtype": "<i8",
+      "at": [
+       2544,
+       176
+      ]
+     }
+    ],
+    "checked_against": "python/tests/book_naive.py"
+   },
+   "files": {
+    "book_no_time_no_snapshot/book.bin": {
+     "bytes": 2920,
+     "sha256": "a3dc87ca3d42bd5ccbbf359cb7b7f433027bfa8386bdaef0d69e3a9209edbe43"
+    },
+    "book_no_time_no_snapshot/file.aura": {
+     "bytes": 1557,
+     "sha256": "630140bbacda439f69501a460436ba2830cbde9e9c71e293fe42aaa2fcd1867b"
+    },
+    "book_no_time_no_snapshot/input.bin": {
+     "bytes": 1472,
+     "sha256": "1ce5064f6f3762ab63cbb38c1afe1e1163251c93e50ee72457ed82cbc7fd9d63"
+    }
+   },
+   "features": {
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line book": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 3": 1,
+    "book_flags no snapshot": 1,
+    "book_flags no time": 1,
+    "type int64": 2,
+    "kind int64": 2,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "child axis column": 2,
+    "role price": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "derived side": 1,
+    "derived role found": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 5,
+    "CF_UNSIGNED": 3,
+    "CF_SUB2": 5,
+    "CODER_STATIC": 3,
+    "book level_mode 2": 1,
+    "book level_width 16": 1,
+    "lane L_CONST": 2,
+    "book starting book (constant lane)": 1,
+    "context classes in a lane: depth8": 2,
+    "CODER_IL32": 2,
+    "il32 table log 9": 2,
+    "CODER_IL32 with contexts": 2,
+    "CF_SENTINEL": 1
+   }
+  },
+  {
+   "name": "book_wide_fold_nulls",
+   "covers": [
+    "7.9"
+   ],
+   "why": "a wide snapshot table folded into a book (fold=True): level 0 always present (missing none), deeper levels missing as nulls (missing null); hidden price, quantity and clear flag columns",
+   "call": "write",
+   "python_options": {
+    "fold": true
+   },
+   "core_options": {
+    "flags": 8,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 24,
+   "columns": 13,
+   "file_rows": 24,
+   "blocks": 1,
+   "input": {
+    "rows": 24,
+    "blob": "book_wide_fold_nulls/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_0_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       192,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_0_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       384,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_1_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 3,
+      "values": [
+       576,
+       192
+      ],
+      "validity": [
+       768,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_1_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 3,
+      "values": [
+       776,
+       192
+      ],
+      "validity": [
+       968,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_2_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 12,
+      "values": [
+       976,
+       192
+      ],
+      "validity": [
+       1168,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_2_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 12,
+      "values": [
+       1176,
+       192
+      ],
+      "validity": [
+       1368,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_0_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1376,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_0_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1568,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_1_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 3,
+      "values": [
+       1760,
+       192
+      ],
+      "validity": [
+       1952,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_1_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 3,
+      "values": [
+       1960,
+       192
+      ],
+      "validity": [
+       2152,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_2_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 12,
+      "values": [
+       2160,
+       192
+      ],
+      "validity": [
+       2352,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_2_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 12,
+      "values": [
+       2360,
+       192
+      ],
+      "validity": [
+       2552,
+       3
+      ],
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "book": {
+    "blob": "book_wide_fold_nulls/book.bin",
+    "messages": 24,
+    "value_columns": [
+     "qty"
+    ],
+    "group_rows": [
+     2344,
+     192
+    ],
+    "replay_blocks": [
+     {
+      "row0": 0,
+      "group0": 0,
+      "bid_levels": 6,
+      "levels": 12,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         0,
+         228
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         232,
+         456
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         688,
+         96
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         784,
+         48
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         832,
+         96
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         928,
+         96
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         1024,
+         456
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         1480,
+         48
+        ]
+       }
+      ]
+     }
+    ],
+    "best_after_each_message": [
+     {
+      "name": "bid_px",
+      "dtype": "<i8",
+      "at": [
+       1528,
+       192
+      ]
+     },
+     {
+      "name": "bid_qty",
+      "dtype": "<i8",
+      "at": [
+       1720,
+       192
+      ]
+     },
+     {
+      "name": "ask_px",
+      "dtype": "<i8",
+      "at": [
+       1912,
+       192
+      ]
+     },
+     {
+      "name": "ask_qty",
+      "dtype": "<i8",
+      "at": [
+       2104,
+       192
+      ]
+     }
+    ],
+    "book_after_last_message": [
+     {
+      "name": "side",
+      "dtype": "<i8",
+      "at": [
+       2296,
+       16
+      ]
+     },
+     {
+      "name": "price",
+      "dtype": "<i8",
+      "at": [
+       2312,
+       16
+      ]
+     },
+     {
+      "name": "qty",
+      "dtype": "<i8",
+      "at": [
+       2328,
+       16
+      ]
+     }
+    ],
+    "checked_against": "python/tests/book_naive.py"
+   },
+   "files": {
+    "book_wide_fold_nulls/book.bin": {
+     "bytes": 2536,
+     "sha256": "5f4afb5ece3f0acd89ffd475501cfd242081be83a9668a7ac3815da8cdfa7a12"
+    },
+    "book_wide_fold_nulls/file.aura": {
+     "bytes": 3139,
+     "sha256": "bf7d1d9ff4157c52c7ad147dea54adc93283953a29dd5a407ebdc764a76a6ed3"
+    },
+    "book_wide_fold_nulls/input.bin": {
+     "bytes": 2555,
+     "sha256": "fbfe2c214432563fad9319cc000e3eb4395603c6dedd139f44d75459a5e4303f"
+    }
+   },
+   "features": {
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 0": 1,
+    "type int64": 1,
+    "kind int64": 1,
+    "pred step": 1,
+    "ctx none": 2,
+    "role time": 1,
+    "role found": 3,
+    "type bool": 1,
+    "kind bool": 1,
+    "pred raw": 1,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 3,
+    "type float64": 2,
+    "kind float64": 2,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "float64 decimal scale": 2,
+    "child axis column": 2,
+    "role price": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "derived level value": 12,
+    "derived level value missing null": 12,
+    "derived role found": 12,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 6,
+    "CF_UNSIGNED": 4,
+    "CF_SUB2": 6,
+    "CODER_STATIC": 5,
+    "book level_mode 3": 1,
+    "book level_width 16": 1,
+    "lane L_CONST": 4,
+    "book starting book (constant lane)": 1,
+    "context classes in a lane: depth8": 2,
+    "lane L_RLE": 1,
+    "CF_SENTINEL": 1,
+    "CODER_IL32": 1,
+    "il32 table log 9": 1,
+    "CODER_IL32 with contexts": 1
+   }
+  },
+  {
+   "name": "book_wide_fold_nan",
+   "covers": [
+    "7.9"
+   ],
+   "why": "a wide snapshot table whose missing levels are the canonical NaN (missing nan)",
+   "call": "write",
+   "python_options": {
+    "fold": true
+   },
+   "core_options": {
+    "flags": 8,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 24,
+   "columns": 9,
+   "file_rows": 24,
+   "blocks": 1,
+   "input": {
+    "rows": 24,
+    "blob": "book_wide_fold_nan/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_0_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       192,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_0_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       384,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_1_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       576,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_1_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       768,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_0_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       960,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_0_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1152,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_1_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1344,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_1_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1536,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "book": {
+    "blob": "book_wide_fold_nan/book.bin",
+    "messages": 24,
+    "value_columns": [
+     "qty"
+    ],
+    "group_rows": [
+     1792,
+     192
+    ],
+    "replay_blocks": [
+     {
+      "row0": 0,
+      "group0": 0,
+      "bid_levels": 4,
+      "levels": 8,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         0,
+         144
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         144,
+         288
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         432,
+         64
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         496,
+         32
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         528,
+         64
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         592,
+         64
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         656,
+         288
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         944,
+         32
+        ]
+       }
+      ]
+     }
+    ],
+    "best_after_each_message": [
+     {
+      "name": "bid_px",
+      "dtype": "<i8",
+      "at": [
+       976,
+       192
+      ]
+     },
+     {
+      "name": "bid_qty",
+      "dtype": "<i8",
+      "at": [
+       1168,
+       192
+      ]
+     },
+     {
+      "name": "ask_px",
+      "dtype": "<i8",
+      "at": [
+       1360,
+       192
+      ]
+     },
+     {
+      "name": "ask_qty",
+      "dtype": "<i8",
+      "at": [
+       1552,
+       192
+      ]
+     }
+    ],
+    "book_after_last_message": [
+     {
+      "name": "side",
+      "dtype": "<i8",
+      "at": [
+       1744,
+       16
+      ]
+     },
+     {
+      "name": "price",
+      "dtype": "<i8",
+      "at": [
+       1760,
+       16
+      ]
+     },
+     {
+      "name": "qty",
+      "dtype": "<i8",
+      "at": [
+       1776,
+       16
+      ]
+     }
+    ],
+    "checked_against": "python/tests/book_naive.py"
+   },
+   "files": {
+    "book_wide_fold_nan/book.bin": {
+     "bytes": 1984,
+     "sha256": "fa531225c6c4fec38183fdb11b733b3e3255e69913ede7277895bc1f7abd4507"
+    },
+    "book_wide_fold_nan/file.aura": {
+     "bytes": 2555,
+     "sha256": "568af44327dc7de207589bfe35f858badfb4627f4aa58824451fdd0b5edfdb54"
+    },
+    "book_wide_fold_nan/input.bin": {
+     "bytes": 1728,
+     "sha256": "4b40e4f049ebe546479dad311387ddcd78af7fa6670dbb1bf45cc720c38f538e"
+    }
+   },
+   "features": {
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 0": 1,
+    "type int64": 1,
+    "kind int64": 1,
+    "pred step": 1,
+    "ctx none": 2,
+    "role time": 1,
+    "role found": 3,
+    "type bool": 1,
+    "kind bool": 1,
+    "pred raw": 1,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 3,
+    "type float64": 2,
+    "kind float64": 2,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "float64 decimal scale": 2,
+    "child axis column": 2,
+    "role price": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "derived level value": 8,
+    "derived level value missing nan": 8,
+    "derived role found": 8,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 6,
+    "CF_UNSIGNED": 4,
+    "CF_SUB2": 6,
+    "CODER_STATIC": 5,
+    "book level_mode 2": 1,
+    "book level_width 16": 1,
+    "lane L_CONST": 4,
+    "book starting book (constant lane)": 1,
+    "context classes in a lane: depth8": 2,
+    "lane L_RLE": 1,
+    "CF_SENTINEL": 1,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 8,
+    "CODER_IL32": 1,
+    "il32 table log 9": 1,
+    "CODER_IL32 with contexts": 1
+   }
+  },
+  {
+   "name": "book_wide_fold_full",
+   "covers": [
+    "7.9"
+   ],
+   "why": "a wide snapshot table with every level on every row (missing none)",
+   "call": "write",
+   "python_options": {
+    "fold": true
+   },
+   "core_options": {
+    "flags": 8,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 8,
+   "columns": 9,
+   "file_rows": 8,
+   "blocks": 1,
+   "input": {
+    "rows": 8,
+    "blob": "book_wide_fold_full/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_0_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       64,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_0_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       128,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_1_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       192,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid_1_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       256,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_0_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       320,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_0_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       384,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_1_price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       448,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask_1_size",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       512,
+       64
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "book": {
+    "blob": "book_wide_fold_full/book.bin",
+    "messages": 8,
+    "value_columns": [
+     "qty"
+    ],
+    "group_rows": [
+     832,
+     64
+    ],
+    "replay_blocks": [
+     {
+      "row0": 0,
+      "group0": 0,
+      "bid_levels": 4,
+      "levels": 8,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         0,
+         64
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         64,
+         128
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         192,
+         64
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         256,
+         32
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         288,
+         16
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         304,
+         16
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         320,
+         128
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         448,
+         32
+        ]
+       }
+      ]
+     }
+    ],
+    "best_after_each_message": [
+     {
+      "name": "bid_px",
+      "dtype": "<i8",
+      "at": [
+       480,
+       64
+      ]
+     },
+     {
+      "name": "bid_qty",
+      "dtype": "<i8",
+      "at": [
+       544,
+       64
+      ]
+     },
+     {
+      "name": "ask_px",
+      "dtype": "<i8",
+      "at": [
+       608,
+       64
+      ]
+     },
+     {
+      "name": "ask_qty",
+      "dtype": "<i8",
+      "at": [
+       672,
+       64
+      ]
+     }
+    ],
+    "book_after_last_message": [
+     {
+      "name": "side",
+      "dtype": "<i8",
+      "at": [
+       736,
+       32
+      ]
+     },
+     {
+      "name": "price",
+      "dtype": "<i8",
+      "at": [
+       768,
+       32
+      ]
+     },
+     {
+      "name": "qty",
+      "dtype": "<i8",
+      "at": [
+       800,
+       32
+      ]
+     }
+    ],
+    "checked_against": "python/tests/book_naive.py"
+   },
+   "files": {
+    "book_wide_fold_full/book.bin": {
+     "bytes": 896,
+     "sha256": "1da780055563f8fc370ffaccb2cec72473a64eeee8ee2e25f772d5de2d01269c"
+    },
+    "book_wide_fold_full/file.aura": {
+     "bytes": 2286,
+     "sha256": "95d973fae8e0e1eceb36dba0fbaa856625923cce4341b6df9bfc90804301e111"
+    },
+    "book_wide_fold_full/input.bin": {
+     "bytes": 576,
+     "sha256": "e84297c78b47eb14e73a5b8f34031ef4db9daa1407f918a207d847837b2f5aaf"
+    }
+   },
+   "features": {
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 0": 1,
+    "type int64": 1,
+    "kind int64": 1,
+    "pred step": 1,
+    "ctx none": 2,
+    "role time": 1,
+    "role found": 3,
+    "type bool": 1,
+    "kind bool": 1,
+    "pred raw": 1,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 3,
+    "type float64": 2,
+    "kind float64": 2,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "float64 decimal scale": 2,
+    "child axis column": 2,
+    "role price": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "derived level value": 8,
+    "derived level value missing none": 8,
+    "derived role found": 8,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "lane L_CONST": 6,
+    "book level_mode 2": 1,
+    "book level_width 16": 1,
+    "book starting book (constant lane)": 1,
+    "lane L_CDE": 3,
+    "CF_UNSIGNED": 1,
+    "CF_SUB2": 3,
+    "CODER_STATIC": 3,
+    "context classes in a lane: depth8": 2,
+    "CF_SENTINEL": 1
+   }
+  },
+  {
+   "name": "book_from_plan",
+   "covers": [
+    "5.5",
+    "7.6",
+    "7.9",
+    "11.3"
+   ],
+   "why": "a book written with a plain write call and the saved plan of another book: the plan carries the roles and the integer side values, states a second STATE column (orders: two values per level in the replay arrays) and a level field",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 70,
+   "columns": 7,
+   "file_rows": 70,
+   "blocks": 2,
+   "input": {
+    "rows": 70,
+    "blob": "book_from_plan/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       560
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "side",
+      "type": {
+       "type": "int8"
+      },
+      "null_count": 0,
+      "values": [
+       560,
+       70
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "price",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       632,
+       560
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "qty",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1192,
+       560
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "orders",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1752,
+       560
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "snap",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       2312,
+       9
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "venue",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       2328,
+       70
+      ],
+      "validity": null,
+      "offsets": [
+       2400,
+       284
+      ],
+      "offset_width": 4
+     }
+    ]
+   },
+   "expected": "input",
+   "book": {
+    "blob": "book_from_plan/book.bin",
+    "messages": 30,
+    "value_columns": [
+     "qty",
+     "orders"
+    ],
+    "group_rows": [
+     3112,
+     240
+    ],
+    "replay_blocks": [
+     {
+      "row0": 0,
+      "group0": 0,
+      "bid_levels": 10,
+      "levels": 21,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         0,
+         80
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         80,
+         160
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         240,
+         168
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         408,
+         84
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         496,
+         60
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         560,
+         60
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         624,
+         160
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         784,
+         84
+        ]
+       },
+       {
+        "name": "value:orders",
+        "dtype": "<u4",
+        "at": [
+         872,
+         160
+        ]
+       },
+       {
+        "name": "value_start:orders",
+        "dtype": "<u4",
+        "at": [
+         1032,
+         84
+        ]
+       }
+      ]
+     },
+     {
+      "row0": 40,
+      "group0": 16,
+      "bid_levels": 10,
+      "levels": 16,
+      "arrays": [
+       {
+        "name": "index",
+        "dtype": "<u2",
+        "at": [
+         1120,
+         60
+        ]
+       },
+       {
+        "name": "size",
+        "dtype": "<u4",
+        "at": [
+         1184,
+         120
+        ]
+       },
+       {
+        "name": "price",
+        "dtype": "<i8",
+        "at": [
+         1304,
+         128
+        ]
+       },
+       {
+        "name": "start",
+        "dtype": "<u4",
+        "at": [
+         1432,
+         64
+        ]
+       },
+       {
+        "name": "clear_group",
+        "dtype": "<u4",
+        "at": [
+         1496,
+         0
+        ]
+       },
+       {
+        "name": "clear_index",
+        "dtype": "<u4",
+        "at": [
+         1496,
+         0
+        ]
+       },
+       {
+        "name": "value:qty",
+        "dtype": "<u4",
+        "at": [
+         1496,
+         120
+        ]
+       },
+       {
+        "name": "value_start:qty",
+        "dtype": "<u4",
+        "at": [
+         1616,
+         64
+        ]
+       },
+       {
+        "name": "value:orders",
+        "dtype": "<u4",
+        "at": [
+         1680,
+         120
+        ]
+       },
+       {
+        "name": "value_start:orders",
+        "dtype": "<u4",
+        "at": [
+         1800,
+         64
+        ]
+       }
+      ]
+     }
+    ],
+    "best_after_each_message": [
+     {
+      "name": "bid_px",
+      "dtype": "<i8",
+      "at": [
+       1864,
+       240
+      ]
+     },
+     {
+      "name": "bid_qty",
+      "dtype": "<i8",
+      "at": [
+       2104,
+       240
+      ]
+     },
+     {
+      "name": "ask_px",
+      "dtype": "<i8",
+      "at": [
+       2344,
+       240
+      ]
+     },
+     {
+      "name": "ask_qty",
+      "dtype": "<i8",
+      "at": [
+       2584,
+       240
+      ]
+     }
+    ],
+    "book_after_last_message": [
+     {
+      "name": "side",
+      "dtype": "<i8",
+      "at": [
+       2824,
+       96
+      ]
+     },
+     {
+      "name": "price",
+      "dtype": "<i8",
+      "at": [
+       2920,
+       96
+      ]
+     },
+     {
+      "name": "qty",
+      "dtype": "<i8",
+      "at": [
+       3016,
+       96
+      ]
+     }
+    ],
+    "checked_against": "python/tests/book_naive.py"
+   },
+   "files": {
+    "book_from_plan/book.bin": {
+     "bytes": 3352,
+     "sha256": "7691dbefbf18b69fe7767c806b56d4d28f9a4cf659b850d766b7987808633f83"
+    },
+    "book_from_plan/file.aura": {
+     "bytes": 2281,
+     "sha256": "3299bf664a4f21d788eaf21c17467829648bcb0aeebf6045290217f6455912e4"
+    },
+    "book_from_plan/input.bin": {
+     "bytes": 2684,
+     "sha256": "d5c71ad9809cf0d35d5871dd4152aa73ab7394ee6912310adf863ff772cc7aa0"
+    },
+    "book_from_plan/plan.txt": {
+     "bytes": 623,
+     "sha256": "bcfeacf67b5a4a16565f82a14317119df64c7e20651977276be6dfba14db1615"
+    }
+   },
+   "features": {
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line book": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 0": 1,
+    "type int64": 4,
+    "kind int64": 4,
+    "pred step": 1,
+    "ctx none": 4,
+    "role time": 1,
+    "type bool": 2,
+    "kind bool": 2,
+    "pred follow": 2,
+    "role snapshot flag": 1,
+    "follow planned form 2": 2,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 1,
+    "pred ladder": 1,
+    "ctx depth8": 3,
+    "child axis column": 4,
+    "role price": 1,
+    "pred state": 2,
+    "role quantity": 1,
+    "type string": 1,
+    "kind str": 1,
+    "pred raw": 1,
+    "role level field": 1,
+    "derived side": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks several": 1,
+    "dictionary byte_mode 0": 1,
+    "lane L_CONST": 9,
+    "lane L_RAW64": 2,
+    "dictionary record": 1,
+    "lane L_CDE": 18,
+    "CF_UNSIGNED": 12,
+    "CF_SUB2": 18,
+    "CODER_STATIC": 18,
+    "book level_mode 2": 2,
+    "book level_width 16": 2,
+    "CDE common divisor > 1": 1,
+    "book starting book (constant lane)": 2,
+    "book several STATE columns": 2,
+    "follow block form 2": 2,
+    "context classes in a lane: depth8": 6,
+    "CF_SENTINEL": 4,
+    "book starting book not empty": 2,
+    "follow block form 1": 2
+   }
+  },
+  {
+   "name": "windows_and_rows",
+   "covers": [
+    "3.7",
+    "11.6",
+    "1.3"
+   ],
+   "why": "five blocks of 16 rows: a time-window read (inclusive, in the column's unit) and a read by row numbers (repeated and out of order); the expected rows of both are stored",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 80,
+   "columns": 2,
+   "file_rows": 80,
+   "blocks": 5,
+   "input": {
+    "rows": 80,
+    "blob": "windows_and_rows/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "ms"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       640
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "v",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       640,
+       640
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "reads": [
+    {
+     "name": "window",
+     "start": 1767225612066,
+     "end": 1767225624920,
+     "table": {
+      "rows": 26,
+      "blob": "windows_and_rows/expected.bin",
+      "columns": [
+       {
+        "name": "ts",
+        "type": {
+         "type": "timestamp",
+         "unit": "ms"
+        },
+        "null_count": 0,
+        "values": [
+         0,
+         208
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       },
+       {
+        "name": "v",
+        "type": {
+         "type": "float64"
+        },
+        "null_count": 0,
+        "values": [
+         208,
+         208
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       }
+      ]
+     }
+    },
+    {
+     "name": "rows",
+     "rows": [
+      79,
+      0,
+      33,
+      33,
+      16,
+      15
+     ],
+     "table": {
+      "rows": 6,
+      "blob": "windows_and_rows/expected.bin",
+      "columns": [
+       {
+        "name": "ts",
+        "type": {
+         "type": "timestamp",
+         "unit": "ms"
+        },
+        "null_count": 0,
+        "values": [
+         416,
+         48
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       },
+       {
+        "name": "v",
+        "type": {
+         "type": "float64"
+        },
+        "null_count": 0,
+        "values": [
+         464,
+         48
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       }
+      ]
+     }
+    }
+   ],
+   "files": {
+    "windows_and_rows/expected.bin": {
+     "bytes": 512,
+     "sha256": "3529605709cd9e2b600e26dbd59f8ec136dbe401987bcc258e45e5ffd511407d"
+    },
+    "windows_and_rows/file.aura": {
+     "bytes": 1611,
+     "sha256": "e34d747567c732d6bde682f3b76cf627d1ee5eecbae5182087a576c599d815bb"
+    },
+    "windows_and_rows/input.bin": {
+     "bytes": 1280,
+     "sha256": "86f3a9692115868e8e1c38b85c2babfcd07b5f885c38cbc25b01bfea23593db1"
+    },
+    "windows_and_rows/plan.txt": {
+     "bytes": 152,
+     "sha256": "72937b5409786d07a1719332b7365775ed5a533aac041d7290a949900d683de8"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type timestamp": 1,
+    "kind int64": 1,
+    "pred step": 2,
+    "ctx none": 2,
+    "flag nullable": 2,
+    "timestamp unit 1": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "flag exceptions": 1,
+    "float64 decimal scale": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks several": 1,
+    "lane L_CONST": 10,
+    "null lane": 10,
+    "lane L_CDE": 10,
+    "CF_UNSIGNED": 5,
+    "CF_SUB2": 10,
+    "CODER_STATIC": 10,
+    "exception section": 5
+   }
+  },
+  {
+   "name": "time_float64",
+   "covers": [
+    "1.3",
+    "3.7",
+    "11.6"
+   ],
+   "why": "a float64 time column (stored raw, order F64): negative and positive times in one block",
+   "call": "write",
+   "python_options": {
+    "ts": "t",
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 1,
+      "code": 0,
+      "column": "t"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 48,
+   "columns": 2,
+   "file_rows": 48,
+   "blocks": 3,
+   "input": {
+    "rows": 48,
+    "blob": "time_float64/input.bin",
+    "columns": [
+     {
+      "name": "t",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "x",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       384,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "reads": [
+    {
+     "name": "window",
+     "start": -279.625,
+     "end": 86.5,
+     "table": {
+      "rows": 21,
+      "blob": "time_float64/expected.bin",
+      "columns": [
+       {
+        "name": "t",
+        "type": {
+         "type": "float64"
+        },
+        "null_count": 0,
+        "values": [
+         0,
+         168
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       },
+       {
+        "name": "x",
+        "type": {
+         "type": "int64"
+        },
+        "null_count": 0,
+        "values": [
+         168,
+         168
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       }
+      ]
+     }
+    }
+   ],
+   "files": {
+    "time_float64/expected.bin": {
+     "bytes": 336,
+     "sha256": "cd29abfb773a7afed959b835cec81d0fbb8cddcf3978bcae899378a39a63506a"
+    },
+    "time_float64/file.aura": {
+     "bytes": 1340,
+     "sha256": "19988e58d95757a6c409d41af1d5c0b637745169514a46a198830574c28656ae"
+    },
+    "time_float64/input.bin": {
+     "bytes": 768,
+     "sha256": "facacaf2e91169a3d4ae4e0bf10c8f041b7adc6f98ff67e9942ec294cc263f24"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "pred grid": 1,
+    "ctx none": 2,
+    "flag nullable": 2,
+    "float64 raw bits (scale 255)": 1,
+    "type int64": 1,
+    "kind int64": 1,
+    "pred raw": 1,
+    "time column": 1,
+    "time order F64": 1,
+    "blocks several": 1,
+    "lane L_CONST": 3,
+    "null lane": 3,
+    "lane L_CDE": 6,
+    "CF_DECIMAL": 3,
+    "CF_SUB2": 6,
+    "CDE common divisor > 1": 3,
+    "CDE escape with decimal exponent": 6,
+    "CODER_STATIC": 6,
+    "nulls in-band (special code)": 3,
+    "CF_UNSIGNED": 3
+   }
+  },
+  {
+   "name": "time_float32",
+   "covers": [
+    "1.3",
+    "3.7",
+    "11.6"
+   ],
+   "why": "a float32 time column (order F32: float bit patterns), signs mixed",
+   "call": "write",
+   "python_options": {
+    "ts": "t",
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 1,
+      "code": 0,
+      "column": "t"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 48,
+   "columns": 2,
+   "file_rows": 48,
+   "blocks": 3,
+   "input": {
+    "rows": 48,
+    "blob": "time_float32/input.bin",
+    "columns": [
+     {
+      "name": "t",
+      "type": {
+       "type": "float32"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       192
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "x",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       192,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "reads": [
+    {
+     "name": "window",
+     "start": -382.75,
+     "end": 287.125,
+     "table": {
+      "rows": 36,
+      "blob": "time_float32/expected.bin",
+      "columns": [
+       {
+        "name": "t",
+        "type": {
+         "type": "float32"
+        },
+        "null_count": 0,
+        "values": [
+         0,
+         144
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       },
+       {
+        "name": "x",
+        "type": {
+         "type": "int64"
+        },
+        "null_count": 0,
+        "values": [
+         144,
+         288
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       }
+      ]
+     }
+    }
+   ],
+   "files": {
+    "time_float32/expected.bin": {
+     "bytes": 432,
+     "sha256": "efa5000794de7fc3b1626558c0fd954ac516f35242d1328a46d4a4420538baa4"
+    },
+    "time_float32/file.aura": {
+     "bytes": 1178,
+     "sha256": "f2b521fbb0d60cfd1214a4dfcbb0529d38eeb4ba0f09c30ab9b7fc43d03fcc26"
+    },
+    "time_float32/input.bin": {
+     "bytes": 576,
+     "sha256": "00fa786b3b6ef98d4436808708c179a9e06c3fe7b69c4111b8602f4271c278c1"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type float32": 1,
+    "kind int64": 2,
+    "pred raw": 2,
+    "ctx none": 2,
+    "flag unsigned": 1,
+    "flag nullable": 2,
+    "flag f32": 1,
+    "type int64": 1,
+    "time column": 1,
+    "time order F32": 1,
+    "blocks several": 1,
+    "nulls in-band (special code)": 6,
+    "lane L_CDE": 6,
+    "CF_UNSIGNED": 6,
+    "CF_DECIMAL": 3,
+    "CF_SUB2": 6,
+    "CDE common divisor > 1": 3,
+    "CDE escape with decimal exponent": 7,
+    "CODER_STATIC": 6
+   }
+  },
+  {
+   "name": "time_float16",
+   "covers": [
+    "1.3",
+    "3.7",
+    "11.6"
+   ],
+   "why": "a float16 time column (order F16)",
+   "call": "write",
+   "python_options": {
+    "ts": "t",
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 1,
+      "code": 0,
+      "column": "t"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 48,
+   "columns": 2,
+   "file_rows": 48,
+   "blocks": 3,
+   "input": {
+    "rows": 48,
+    "blob": "time_float16/input.bin",
+    "columns": [
+     {
+      "name": "t",
+      "type": {
+       "type": "float16"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       96
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "x",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       96,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "reads": [
+    {
+     "name": "window",
+     "start": -35.25,
+     "end": -10.75,
+     "table": {
+      "rows": 9,
+      "blob": "time_float16/expected.bin",
+      "columns": [
+       {
+        "name": "t",
+        "type": {
+         "type": "float16"
+        },
+        "null_count": 0,
+        "values": [
+         0,
+         18
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       },
+       {
+        "name": "x",
+        "type": {
+         "type": "int64"
+        },
+        "null_count": 0,
+        "values": [
+         24,
+         72
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       }
+      ]
+     }
+    }
+   ],
+   "files": {
+    "time_float16/expected.bin": {
+     "bytes": 96,
+     "sha256": "a3a7b33e894042b10011f4d05bd529a9382ebb44e42ee3f6e6fb55078ba3ca3c"
+    },
+    "time_float16/file.aura": {
+     "bytes": 1141,
+     "sha256": "d1d4b4ae828ac734ce5d40b218dfa677d1ad899750454f826075f80a4c1b961d"
+    },
+    "time_float16/input.bin": {
+     "bytes": 480,
+     "sha256": "ef41fbdb1ed504a22179ff903b818e6b50047aa594b7382a9887cef36bdf3a59"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type float16": 1,
+    "kind int64": 2,
+    "pred raw": 2,
+    "ctx none": 2,
+    "flag unsigned": 1,
+    "flag nullable": 2,
+    "type int64": 1,
+    "time column": 1,
+    "time order F16": 1,
+    "blocks several": 1,
+    "nulls in-band (special code)": 6,
+    "lane L_CDE": 6,
+    "CF_UNSIGNED": 6,
+    "CF_DECIMAL": 3,
+    "CF_SUB2": 6,
+    "CDE common divisor > 1": 3,
+    "CDE escape with decimal exponent": 8,
+    "CODER_STATIC": 6
+   }
+  },
+  {
+   "name": "time_uint64",
+   "covers": [
+    "1.3",
+    "3.7",
+    "11.6"
+   ],
+   "why": "a uint64 time column (order UINT64): values with and without the top bit in one block",
+   "call": "write",
+   "python_options": {
+    "ts": "t",
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 1,
+      "code": 0,
+      "column": "t"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 48,
+   "columns": 2,
+   "file_rows": 48,
+   "blocks": 3,
+   "input": {
+    "rows": 48,
+    "blob": "time_uint64/input.bin",
+    "columns": [
+     {
+      "name": "t",
+      "type": {
+       "type": "uint64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "x",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       384,
+       384
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "reads": [
+    {
+     "name": "window",
+     "start": 2183786890357461423,
+     "end": 16988175029610397625,
+     "table": {
+      "rows": 37,
+      "blob": "time_uint64/expected.bin",
+      "columns": [
+       {
+        "name": "t",
+        "type": {
+         "type": "uint64"
+        },
+        "null_count": 0,
+        "values": [
+         0,
+         296
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       },
+       {
+        "name": "x",
+        "type": {
+         "type": "int64"
+        },
+        "null_count": 0,
+        "values": [
+         296,
+         296
+        ],
+        "validity": null,
+        "offsets": null,
+        "offset_width": null
+       }
+      ]
+     }
+    }
+   ],
+   "files": {
+    "time_uint64/expected.bin": {
+     "bytes": 592,
+     "sha256": "f6cc5a3ecc272063ec36080f74a3bf9b7f9af5caf8eaae3141281971f1b14018"
+    },
+    "time_uint64/file.aura": {
+     "bytes": 1409,
+     "sha256": "125ae805e8fdec8b2a38814217424c7b3e64a2404ee84c1ae4f658c991776135"
+    },
+    "time_uint64/input.bin": {
+     "bytes": 768,
+     "sha256": "5f537bed8e1fd8a0428cc0e6773f0af72ddf1e64a40a22b01bd4136d10c9687f"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type uint64": 1,
+    "kind int64": 2,
+    "pred grid": 1,
+    "ctx none": 2,
+    "flag nullable": 2,
+    "type int64": 1,
+    "pred raw": 1,
+    "time column": 1,
+    "time order UINT64": 1,
+    "blocks several": 1,
+    "lane L_CONST": 3,
+    "null lane": 3,
+    "lane L_RAW64": 3,
+    "nulls in-band (special code)": 3,
+    "lane L_CDE": 3,
+    "CF_UNSIGNED": 3,
+    "CF_SUB2": 3,
+    "CODER_STATIC": 3
+   }
+  },
+  {
+   "name": "notes_and_metadata",
+   "covers": [
+    "3.1.1",
+    "3.2"
+   ],
+   "why": "the notes area with a description and a time line (its 512 bytes stored as notes.bin), metadata entries (prefix flag 0x02), a time column found by its name",
+   "call": "write",
+   "python_options": {
+    "description": "reference file: notes area with a description",
+    "metadata": {
+     "source": "synthetic",
+     "k": "é"
+    }
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": "reference file: notes area with a description",
+    "meta": [
+     [
+      "source",
+      "synthetic"
+     ],
+     [
+      "k",
+      "é"
+     ]
+    ],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 12,
+   "columns": 2,
+   "file_rows": 12,
+   "blocks": 1,
+   "input": {
+    "rows": 12,
+    "blob": "notes_and_metadata/input.bin",
+    "columns": [
+     {
+      "name": "time",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       96
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "x",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       96,
+       96
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "notes": "notes.bin",
+   "files": {
+    "notes_and_metadata/file.aura": {
+     "bytes": 878,
+     "sha256": "0028372df704b92377d132cb8e60946d26967d8073f8709917fc1b0548e5dbd6"
+    },
+    "notes_and_metadata/input.bin": {
+     "bytes": 192,
+     "sha256": "32e490c7c3c0383c0cab166555853a74ca24bf8b26fcddfe51d385b731e60515"
+    },
+    "notes_and_metadata/notes.bin": {
+     "bytes": 512,
+     "sha256": "d60c81795b2cabc7687aadb893874cb86c5658824bc11bab8b1495a4885c0741"
+    }
+   },
+   "features": {
+    "prefix flag metadata": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "metadata entries": 1,
+    "type int64": 1,
+    "kind int64": 1,
+    "pred raw": 1,
+    "ctx none": 2,
+    "type float64": 1,
+    "kind float64": 1,
+    "pred grid": 1,
+    "float64 decimal scale": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 2,
+    "CF_UNSIGNED": 1,
+    "CF_SUB2": 2,
+    "single symbol": 1,
+    "CDE common divisor > 1": 1,
+    "CODER_STATIC": 1
+   }
+  },
+  {
+   "name": "saved_plan",
+   "covers": [
+    "5.5",
+    "3.1.2"
+   ],
+   "why": "a table written with the saved plan of another table of the same columns: nothing is discovered",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 300,
+   "columns": 4,
+   "file_rows": 300,
+   "blocks": 1,
+   "input": {
+    "rows": 300,
+    "blob": "saved_plan/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "us"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       2400
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "bid",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       2400,
+       2400
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "ask",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       4800,
+       2400
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "venue",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       7200,
+       300
+      ],
+      "validity": null,
+      "offsets": [
+       7504,
+       1204
+      ],
+      "offset_width": 4
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "saved_plan/file.aura": {
+     "bytes": 2159,
+     "sha256": "81b1bc046f654d27c7409dec51d58c054498d17937b2e9a366ef4bd5cbbde2d9"
+    },
+    "saved_plan/input.bin": {
+     "bytes": 8708,
+     "sha256": "56387cedcf9b755c8aef0f5f052fc24e16b76ef93eb8a4066e39fddee8d7a820"
+    },
+    "saved_plan/plan.txt": {
+     "bytes": 250,
+     "sha256": "1f99975bf0d07a4382a532390797cda75524f794cb8e9c6c3f15ecf4c26a4859"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type timestamp": 1,
+    "kind int64": 1,
+    "pred step": 2,
+    "ctx none": 4,
+    "timestamp unit 2": 1,
+    "type string": 1,
+    "kind str": 1,
+    "pred raw": 1,
+    "type float64": 2,
+    "kind float64": 2,
+    "float64 decimal scale": 2,
+    "pred diff": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "dictionary byte_mode 0": 1,
+    "lane L_CONST": 1,
+    "lane L_CDE": 6,
+    "CF_UNSIGNED": 5,
+    "CF_SUB2": 6,
+    "CODER_STATIC": 2,
+    "CF_DECIMAL": 1,
+    "dictionary record": 1,
+    "reference shift 0": 1,
+    "CODER_SHUF32": 1,
+    "CODER_SHUF32 hot table log 11": 1,
+    "il32 table log 11": 1,
+    "CODER_SHUF32 cold coder CODER_STATIC": 1,
+    "CODER_IL32": 3,
+    "il32 table log 9": 3
+   }
+  },
+  {
+   "name": "profile_small",
+   "covers": [
+    "3.1.2",
+    "3.2",
+    "6.3"
+   ],
+   "why": "the small profile: the plan text is not stored (L = 0)",
+   "call": "write",
+   "python_options": {
+    "ts": false,
+    "profile": "small"
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 2,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 200,
+   "columns": 2,
+   "file_rows": 200,
+   "blocks": 1,
+   "input": {
+    "rows": 200,
+    "blob": "profile_small/input.bin",
+    "columns": [
+     {
+      "name": "v",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       1600
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "w",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       1600,
+       1600
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "profile_small/file.aura": {
+     "bytes": 1196,
+     "sha256": "8c825b8271fa2c9922056c955858418960402b2df445a3b82bd4117dddce6c85"
+    },
+    "profile_small/input.bin": {
+     "bytes": 3200,
+     "sha256": "3327e8c93a03b645dd53766f1dba1e22183a662d844c94b467c7bf70f6aaba1e"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text empty (L = 0)": 1,
+    "profile small": 1,
+    "type int64": 2,
+    "kind int64": 2,
+    "pred step": 1,
+    "ctx none": 2,
+    "pred raw": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 2,
+    "CF_SUB2": 2,
+    "CODER_SHUF32": 1,
+    "CODER_SHUF32 hot table log 11": 1,
+    "il32 table log 11": 1,
+    "CODER_SHUF32 cold coder CODER_STATIC": 1,
+    "CF_UNSIGNED": 1,
+    "CODER_IL32": 1,
+    "il32 table log 9": 1
+   }
+  },
+  {
+   "name": "profile_fast",
+   "covers": [
+    "3.2",
+    "6.3"
+   ],
+   "why": "the fast profile (no copy symbols)",
+   "call": "write",
+   "python_options": {
+    "ts": false,
+    "profile": "fast"
+   },
+   "core_options": {
+    "flags": 1,
+    "block_rows": 65536,
+    "profile": 0,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 200,
+   "columns": 1,
+   "file_rows": 200,
+   "blocks": 1,
+   "input": {
+    "rows": 200,
+    "blob": "profile_fast/input.bin",
+    "columns": [
+     {
+      "name": "v",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       1600
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "profile_fast/file.aura": {
+     "bytes": 990,
+     "sha256": "acb7fe8cfe87b76d8deafb85126ee76e8e1108665cd11dafe4889324c416323a"
+    },
+    "profile_fast/input.bin": {
+     "bytes": 1600,
+     "sha256": "ab759a0a91745ec652d1625edb11883f68b519e0e549630f8c660b2887eea317"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile fast": 1,
+    "type int64": 1,
+    "kind int64": 1,
+    "pred raw": 1,
+    "ctx none": 1,
+    "blocks 1": 1,
+    "lane L_CDE": 1,
+    "CF_UNSIGNED": 1,
+    "CF_SUB2": 1,
+    "CDE common divisor > 1": 1,
+    "CODER_IL32": 1,
+    "il32 table log 9": 1
+   }
+  },
+  {
+   "name": "no_discovery",
+   "covers": [
+    "5.5"
+   ],
+   "why": "discover=False: every column plain in the caller's order (raw float bits, dictionary text), the time column still chosen",
+   "call": "write",
+   "python_options": {
+    "discover": false
+   },
+   "core_options": {
+    "flags": 16,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 50,
+   "columns": 3,
+   "file_rows": 50,
+   "blocks": 1,
+   "input": {
+    "rows": 50,
+    "blob": "no_discovery/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "s"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       400
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "p",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       400,
+       400
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "id",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       800,
+       150
+      ],
+      "validity": null,
+      "offsets": [
+       952,
+       204
+      ],
+      "offset_width": 4
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "no_discovery/file.aura": {
+     "bytes": 1790,
+     "sha256": "5c2e56721bd3d35670fd1d06b59cac08559f359993e4c46a64a8fd28ff1a9d5e"
+    },
+    "no_discovery/input.bin": {
+     "bytes": 1156,
+     "sha256": "d0a2899aeb219aa25fd74dbead3b4e7607d71425b7cf4d3fe62a3c5978547c0b"
+    }
+   },
+   "features": {
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type timestamp": 1,
+    "kind int64": 1,
+    "pred raw": 3,
+    "ctx none": 3,
+    "timestamp unit 0": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "float64 raw bits (scale 255)": 1,
+    "type string": 1,
+    "kind str": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks 1": 1,
+    "dictionary byte_mode 0": 1,
+    "lane L_CDE": 6,
+    "CF_UNSIGNED": 6,
+    "CF_SUB2": 6,
+    "CODER_STATIC": 5,
+    "CDE common divisor > 1": 1,
+    "CF_DECIMAL": 1,
+    "CODER_IL32": 1,
+    "il32 table log 9": 1,
+    "dictionary record": 1
+   }
+  }
+ ],
+ "refused": [
+  {
+   "file": "refused/old_version.aura",
+   "error": "AURA_ERR_VERSION",
+   "stage": "open",
+   "verify_crc": true,
+   "why": "the version byte says 9 (10.0: refused)",
+   "made_from": "profile_fast/file.aura",
+   "bytes": 990,
+   "sha256": "e9cf0a12eebe000d20f74d31d8d5de82c0874331fe02e4923cbd7f6c9be240e3"
+  },
+  {
+   "file": "refused/bad_checksum.aura",
+   "error": "AURA_ERR_CRC",
+   "stage": "read",
+   "verify_crc": true,
+   "why": "one bit of block 0 flipped: its block_crc32 fails",
+   "made_from": "profile_fast/file.aura",
+   "bytes": 990,
+   "sha256": "a80ad4e5f6367a4e0ecb8b6718bca5afebdb318100009b406ce9bc5225f2a20b"
+  },
+  {
+   "file": "refused/truncated.aura",
+   "error": "AURA_ERR_CORRUPT",
+   "stage": "open",
+   "verify_crc": true,
+   "why": "the last 7 bytes cut off (3.10: truncated)",
+   "made_from": "profile_fast/file.aura",
+   "bytes": 983,
+   "sha256": "0f9adc0330adc139ad9fc51155d8a625b4ab9b7d464dec008ee33465ccc8fbd8"
+  }
+ ]
+}
