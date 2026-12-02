@@ -68,6 +68,16 @@ def labels(files: dict) -> dict:
     return out
 
 
+NOISY = 1.5  # a read cell whose timed runs spread (slowest / fastest) over 1.5x is marked noisy (`*`)
+
+
+def noisy(res: dict, key: str, op: str | None, f: str, one: bool = True) -> bool:
+    """True when the timed runs of this read cell spread over NOISY: on a shared machine its median is unsure."""
+    r = res.get(key, {}).get(op, {}).get(f) if op else None
+    runs = (r or {}).get("cpu_s" if one else "wall_s") or []
+    return bool(runs) and min(runs) > 0 and max(runs) / min(runs) > NOISY
+
+
 def ratio(x: float | None, y: float | None) -> str:
     return f"**{x / y:.3f}x**" if x and y else "-"
 
@@ -162,7 +172,7 @@ def tables(files: dict, runs: dict) -> str:
                 got = [v for v in vals if v]
                 if len(got) == len(ks) and got:
                     secs[f] = sum(got)
-                    cells.append(f"{nb / secs[f] / 1e6:,.0f}")
+                    cells.append(f"{nb / secs[f] / 1e6:,.0f}" + ("*" if op and any(noisy(files[k], key, op, f, one) for k in ks) else ""))
                 else:
                     cells.append("-")
             out.append(f"| {g} | {mb(nb)} MB | " + " | ".join(cells) + f" | {ratio(secs.get('aura'), secs.get(BASE))} | "
@@ -201,7 +211,7 @@ def tables(files: dict, runs: dict) -> str:
                 v = {}
                 for f in cols:
                     v[f] = files[k]["formats"].get(f, {}).get("write_s") if op is None else t_read(files[k], key, op, f, one)
-                out.append(f"| {lab[k]} | " + " | ".join(f"{v[f] * 1e3:,.1f}" if v[f] else "-" for f in cols) +
+                out.append(f"| {lab[k]} | " + " | ".join((f"{v[f] * 1e3:,.1f}" + ("*" if noisy(files[k], key, op, f, one) else "")) if v[f] else "-" for f in cols) +
                            f" | {ratio(v['aura'], v.get(BASE))} | {ratio(v['aura'], v.get('tparquet'))} | {ratio(v['aura'], v.get('vortex'))} |")
             out.append("")
         # cycles, one thread
@@ -303,7 +313,7 @@ def tables(files: dict, runs: dict) -> str:
             "- **Vortex / Vortex compact**: `vortex-data` 0.95.0, `VortexWriteOptions.default()` and `.compact()`; reads through `to_arrow`, the file memory-mapped (it lives in RAM); worker threads set with `vortex.set_worker_threads` (1 and 4); string columns come back as string views and are cast back before the exactness check.",
             "- **ORC zstd**: `pyarrow.orc`, one thread (ORC has no thread setting in pyarrow); timestamps come back in nanoseconds and are cast back (a cast that would lose data counts as a difference). **Lance**: `pylance` 15.0.0 default settings; its thread count cannot be set, so its one-thread rows are CPU time.",
             "- **DBN**: records as `bench/dbn.py` maps them. **DBN zstd 3**: the file Databento's own encoder writes with zstd (the zstd library's default level, 3). **DBN zstd 19**: the same bytes compressed by the zstandard library at level 19.",
-            "- Every line is read back with its own reader and compared with the source bit for bit before it is timed; a `-` in a table means the format could not hold the file or that no figure exists. Window reads use the format's own pushdown where it has one (Parquet row-group filters, a Vortex expression on the stored timestamps, a Lance filter), otherwise the whole file is read and filtered (CSV, IPC, ORC), and tparquet reads the time column and then the row groups that hold the window.", ""]
+            "- Every line is read back with its own reader and compared with the source bit for bit before it is timed; a `-` in a table means the format could not hold the file, that no figure exists, or that its read returned other rows than Aura's (marked invalid in the results JSON); a `*` marks a read whose five timed runs spread over 1.5x (slowest / fastest; for a type total: any of its files), measured on a shared machine, so the median is unsure. Window reads use the format's own pushdown where it has one (Parquet row-group filters, a Vortex expression on the stored timestamps, a Lance filter), otherwise the whole file is read and filtered (CSV, IPC, ORC), and tparquet reads the time column and then the row groups that hold the window.", ""]
     exact_bad = sorted({f"{lab[k]}: {f}" for k, r in files.items() for f, v in r["formats"].items() if v.get("exact") is False})
     if exact_bad:
         out += ["Lines that did not give the source back exactly (timed anyway, flagged here): " + "; ".join(exact_bad), ""]
