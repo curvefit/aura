@@ -786,6 +786,11 @@ loses" of `bench/report.py`:
 
 [benchmark-tuning.md](benchmark-tuning.md#where-aura-loses) (tuning set) and
 [benchmark-holdout.md](benchmark-holdout.md#where-aura-loses) (hold-out set), generated from the final run.
+The hold-out set was sealed until this run and is reported apart from the tuning set. Its private files are named
+private book feed D and E and "owner archive candles"; the tuning set's private files are private feed A, B, C. The
+replay scenarios were not run on private files or on books of more than 20 million update rows (memory of the
+shared machine), and the hold-out set's public books (h01-h05) have no book roles in its set file, so they have
+size and read figures but no replay figures.
 
 ## 10. Decode toward 30 cycles: what it would take
 
