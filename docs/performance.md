@@ -517,7 +517,12 @@ The final run measures the floors again on both machines:
 
 | Machine | `store_l1_scalar` ops/cycle | `store_rand_l1` ops/cycle | `stream_ram_read` cycles per 32 bytes | `branch_mispredict` cycles | `dep_load_l1` cycles |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-<!-- FINAL: source = python bench/floors.py --scratch DIR on each machine: bench/results/floors-<cpu>.json, tests[].ops_per_cycle / cycles_per_op -->
+| Ryzen 7 5800X (final run, core 2, load 15-17, 9 rounds) | 1.91 | 0.95 | 6.36 | 21.6 | 5.15 |
+| EPYC 9645 server (wall ns per op, not cycles: no counters there; reduced 128 MiB buffers; load 5.5-9) | 0.157 ns per store | 0.358 ns per store | 1.15 ns | not measured | 1.57 ns |
+
+Source: `bench/floors.py` in the final run (Ryzen, round spread 4 to 14% except `dep_load_l3`, 106%) and a
+reduced copy of `bench/floors.c` on the server (first of three runs; spread 8 to 82% per cell). The Ryzen figures
+in the bullets above are from earlier runs at other loads.
 
 ## 7. Both machines, every instruction set
 
