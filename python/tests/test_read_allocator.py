@@ -524,3 +524,71 @@ def test_linux_mimalloc_pool_disables_hugepage_advice(monkeypatch) -> None:
                 break
     assert vmflags is not None, f"VMA for {hex(addr)} not found in /proc/self/smaps"
     assert "nh" in vmflags and "hg" not in vmflags, vmflags
+
+
+def test_full_read_uses_single_result_slab_and_direct_bool_bitmap(monkeypatch) -> None:
+    """Full reads of plain tables and flat books pre-allocate one contiguous backing slab so the result's buffers
+    come from one allocator call (preventing mimalloc's lazy arena purge on multi-buffer reads), and non-null bool
+    message columns on flat books pack straight into the bitmap without an nc-byte intermediate buffer."""
+    # Plain table with 20 numeric columns + 1 constant string column: 1 backing slab for all 21 output columns
+    # (+ 1 small temp dict-id buffer for the string column).
+    n = 40_000
+    rng = np.random.default_rng(23)
+    cols: dict[str, Any] = {
+        "ts": pa.array(1_700_000_000_000 + np.arange(n, dtype=np.int64) * 10, pa.timestamp("us")),
+        "ex": pa.array(["bybit"] * n, pa.string()),
+    }
+    for k in range(20):
+        cols[f"c{k}"] = pa.array(np.round(100.0 + rng.normal(0, 1, n), 2), pa.float64())
+    plain = pa.table(cols)
+    pdata = aura.write_bytes(plain)
+    strict = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+    got = aura.read(pdata, as_arrow=True, threads=1)
+    assert got.equals(plain)
+    _inside(got, strict)
+    # Without the single result slab, 20+ numeric columns make >= 21 separate allocations; with it, only 1 slab lives.
+    assert len(strict.held) == 1, len(strict.held)
+    del got
+    gc.collect()
+    assert not strict.held and not strict.unknown
+
+    # Flat book with mixed/sparse bool message column (true runs crossing byte boundaries + odd counts)
+    np_msg = 35_000
+    counts = np.where(np.arange(np_msg) % 7 == 0, 5, 3)
+    nc = int(counts.sum())
+    m = np.repeat(np.arange(np_msg, dtype=np.int64), counts)
+    is_snap = (m == 0) | (m % 11 == 3) | (m == np_msg - 1)
+    # Put bids before asks within each message so every message stays intact (nc / np = 3.28 >= 3 -> long_runs)
+    within = np.arange(nc) - np.repeat(np.concatenate([[0], np.cumsum(counts)[:-1]]), counts)
+    side = np.where(within < 2, "bid", "ask")
+    book = pa.table({
+        "ts": pa.array(1_700_000_000_000 + m * 100, pa.timestamp("ms")),
+        "is_snapshot": pa.array(is_snap, pa.bool_()),
+        "side": pa.array(side, pa.string()),
+        "price": pa.array(100.0 + (np.arange(nc) % 13) * 0.5, pa.float64()),
+        "qty": pa.array(1.0 + (np.arange(nc) % 5), pa.float64()),
+    })
+    bdata = aura.write_book(None, book)
+    strict = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+    bgot = aura.read(bdata, as_arrow=True, threads=4)
+    assert bgot.equals(book)
+    _inside(bgot, strict)
+    # The entire flat-book result lives in 1 single slab (no separate per-column allocations left live).
+    assert len(strict.held) == 1, len(strict.held)
+    del bgot
+    gc.collect()
+    assert not strict.held and not strict.unknown
+
+    # Reading is_snapshot alone must NOT allocate an nc-byte temporary bool array (~125 KB)
+    strict2 = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict2.make)
+    sgot = aura.read(bdata, columns=["is_snapshot"], as_arrow=True, threads=1)
+    assert sgot.equals(book.select(["is_snapshot"]))
+    # Expected: 1 slab (counts 2*8*np + fgrp nc + bitmap nc/8) + axis-0 bool temp (np)
+    want_max = 2 * 8 * np_msg + nc + (nc + 7) // 8 + np_msg + 32 * 256
+    assert strict2.nbytes <= want_max, (strict2.nbytes, want_max)
+    del sgot
+    gc.collect()
+    assert not strict2.held and not strict2.unknown

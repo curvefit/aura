@@ -605,27 +605,36 @@ int aura_file_time_ticks(const AuraFile *f, uint32_t column, const AuraValue *v,
 
 /* ---- Decoded rows: the stored values of the columns a read needs ------------------------------------------- */
 typedef struct {
-    uint32_t  ncols;
-    int64_t   np, nc;          /* parent (message) and child (level) rows */
-    int       ngroups;
-    void    **data;            /* per stored column; NULL when not decoded */
-    uint8_t **nulls;
-    int64_t **hi;
-    uint8_t  *form;            /* AuraColOut.out_is_f64 the column was decoded with */
-    int64_t  *gc[AURA_MAX_GROUPS];
-    int       owned;           /* the buffers belong to this struct (else to a scanner's ring) */
-    const AuraAllocator *al;   /* where the buffers come from and go back to (NULL: the C library); the result
-                                  they are handed to has the same */
+    uint32_t       ncols;
+    int64_t        np, nc;          /* parent (message) and child (level) rows */
+    int            ngroups;
+    void         **data;            /* per stored column; NULL when not decoded */
+    uint8_t      **nulls;
+    int64_t      **hi;
+    uint8_t       *form;            /* AuraColOut.out_is_f64 the column was decoded with */
+    int64_t       *gc[AURA_MAX_GROUPS];
+    int            owned;           /* the buffers belong to this struct (else to a scanner's ring) */
+    const AuraAllocator *al;        /* where the buffers come from and go back to (NULL: the C library); the result
+                                       they are handed to has the same */
+    const uint8_t *slab_lo;         /* optional result slab [slab_lo, slab_lo + slab_cap): owned by AuraResult */
+    size_t         slab_cap;
 } Dec;
+
+static inline int dec_in_slab(const Dec *d, const void *p) {
+    if (!d->slab_lo || !p) return 0;
+    uintptr_t a = (uintptr_t)p, lo = (uintptr_t)d->slab_lo;
+    return a >= lo && a < lo + d->slab_cap;
+}
 
 static void dec_free(Dec *d) {
     if (d->owned) {
         for (uint32_t i = 0; i < d->ncols; i++) {
-            if (d->data) ra_free(d->al, d->data[i]);
-            if (d->nulls) ra_free(d->al, d->nulls[i]);
-            if (d->hi) ra_free(d->al, d->hi[i]);
+            if (d->data && !dec_in_slab(d, d->data[i])) ra_free(d->al, d->data[i]);
+            if (d->nulls && !dec_in_slab(d, d->nulls[i])) ra_free(d->al, d->nulls[i]);
+            if (d->hi && !dec_in_slab(d, d->hi[i])) ra_free(d->al, d->hi[i]);
         }
-        for (int g = 0; g < AURA_MAX_GROUPS; g++) ra_free(d->al, d->gc[g]);
+        for (int g = 0; g < AURA_MAX_GROUPS; g++)
+            if (!dec_in_slab(d, d->gc[g])) ra_free(d->al, d->gc[g]);
     }
     free(d->data);
     free(d->nulls);
@@ -659,10 +668,55 @@ static uint8_t decode_form(const AuraColumn *c, uint32_t flags) {
     return 0;
 }
 
+/* Does out_column_ directly steal d->data[i] without copying/narrowing when idx == NULL? */
+static int col_steals_data(const AuraColumn *c, uint8_t form, uint32_t flags, int has_hi) {
+    const AuraLogical *lg = &c->logical;
+    if (lg->type == AURA_T_NULL) return 0;
+    if (c->text_form || c->phys_kind == AURA_KIND_STR)
+        return !c->text_form && c->phys_kind == AURA_KIND_STR &&
+               ((flags & AURA_OUT_TEXT_DICT) || ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
+    if (c->phys_kind == AURA_KIND_INT64 && has_hi && !(form & AURA_OUT_F64) &&
+        (lg->type == AURA_T_INT64 || (lg->type == AURA_T_DECIMAL && lg->dec_width <= 8)))
+        return 0;
+    if ((flags & AURA_OUT_WIDE) && c->phys_kind == AURA_KIND_INT64 && !(lg->type == AURA_T_DECIMAL && lg->dec_width > 8)) {
+        if (lg->type == AURA_T_FLOAT16 || lg->type == AURA_T_FLOAT32) return 0;
+        if (!(form & AURA_OUT_F64)) return 1;
+    }
+    if ((flags & AURA_OUT_WIDE) && lg->type == AURA_T_FLOAT32 && (form & AURA_OUT_F64)) return 0;
+    switch (lg->type) {
+    case AURA_T_BOOL: return ((form & AURA_OUT_BITMAP_VALS) || (flags & AURA_OUT_BOOL_BYTES)) != 0;
+    case AURA_T_INT8: case AURA_T_UINT8: case AURA_T_INT16: case AURA_T_UINT16: case AURA_T_FLOAT16:
+    case AURA_T_INT32: case AURA_T_UINT32: case AURA_T_DATE32: case AURA_T_TIME32: return 0;
+    case AURA_T_FLOAT32: return c->phys_kind != AURA_KIND_INT64 && !(form & AURA_OUT_F64);
+    case AURA_T_FLOAT64: return 1;
+    case AURA_T_DECIMAL: return (form & AURA_OUT_F64) || (lg->dec_width == 8 && !has_hi);
+    case AURA_T_FIXED_BINARY: case AURA_T_UUID: return 1;
+    default: return 1;
+    }
+}
+
+static size_t slab_step(size_t n) {
+    size_t z = n ? n : 1;
+    if (z > SIZE_MAX - 128) return SIZE_MAX;
+    return ((z + 63) / 64) * 64 + 64;
+}
+
+static int slab_add(size_t *acc, size_t n) {
+    size_t st = slab_step(n);
+    if (st == SIZE_MAX || st > SIZE_MAX - *acc) return 0;
+    *acc += st;
+    return 1;
+}
+
+static void *res_slab_alloc(AuraResult *r, size_t n);
+
 /* Decode the columns of `want` on the runs of blocks with run[b - b0] set, into fresh buffers of d (rows of the
-   blocks that are left out are not there) */
+   blocks that are left out are not there). When slab_r is set (full read with pre-sized result slab), buffers that
+   will be stolen directly into the result are bump-allocated from slab_r; slab_axes bitmask selects which axes
+   (bit 0 = parent, bit 1 = child) may place their buffers in slab_r. */
 static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *run, const AuraMask *want,
-                    uint32_t flags, int bitmaps, int nthreads, int verify_crc, Dec *d) {
+                    uint32_t flags, int bitmaps, int nthreads, int verify_crc, AuraResult *slab_r, int slab_axes,
+                    Dec *d) {
     const AuraSchema *s = &f->schema;
     int64_t np = 0, nc = 0;
     for (int64_t b = b0; b < b1; b++)
@@ -683,14 +737,26 @@ static int dec_read(const AuraFile *f, int64_t b0, int64_t b1, const uint8_t *ru
         /* not with AURA_OUT_BOOL_BYTES: the caller asked for a byte per row, whatever the validity is */
         if (bm && c->logical.type == AURA_T_BOOL && !(flags & AURA_OUT_BOOL_BYTES)) d->form[i] |= AURA_OUT_BITMAP_VALS;
         if (bm && (c->column_flags & AURA_COL_NULLABLE)) d->form[i] |= AURA_OUT_BITMAP_NULLS;
-        d->data[i] = ra_alloc(d->al, (d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n);
+        const int has_hi = col_has_words(c) && !(d->form[i] & AURA_OUT_F64);
+        const int use_slab = slab_r && ((slab_axes >> c->axis) & 1);
+        const size_t dsz = (d->form[i] & AURA_OUT_BITMAP_VALS) ? (size_t)(n + 7) / 8 : dec_elem_size(c) * (size_t)n;
+        if (use_slab && col_steals_data(c, d->form[i], flags, has_hi)) d->data[i] = res_slab_alloc(slab_r, dsz);
+        if (!d->data[i]) d->data[i] = ra_alloc(d->al, dsz);
         if (!d->data[i]) rc = AURA_ERR_NOMEM;
         size_t nb = (d->form[i] & AURA_OUT_BITMAP_NULLS) ? (size_t)(n + 7) / 8 : (size_t)n;
-        if ((c->column_flags & AURA_COL_NULLABLE) && !(d->nulls[i] = (uint8_t *)ra_alloc(d->al, nb))) rc = AURA_ERR_NOMEM;
-        if (col_has_words(c) && !(d->form[i] & AURA_OUT_F64) && !(d->hi[i] = (int64_t *)ra_alloc(d->al, 8 * (size_t)n))) rc = AURA_ERR_NOMEM;
+        if (rc == AURA_OK && (c->column_flags & AURA_COL_NULLABLE)) {
+            if (use_slab && ((d->form[i] & AURA_OUT_BITMAP_NULLS) || (flags & AURA_OUT_NULL_BYTES)))
+                d->nulls[i] = (uint8_t *)res_slab_alloc(slab_r, nb);
+            if (!d->nulls[i]) d->nulls[i] = (uint8_t *)ra_alloc(d->al, nb);
+            if (!d->nulls[i]) rc = AURA_ERR_NOMEM;
+        }
+        if (rc == AURA_OK && has_hi && !(d->hi[i] = (int64_t *)ra_alloc(d->al, 8 * (size_t)n))) rc = AURA_ERR_NOMEM;
     }
-    for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
-        if (!(d->gc[g] = (int64_t *)ra_alloc(d->al, 8 * (size_t)np))) rc = AURA_ERR_NOMEM;
+    for (int g = 0; g < s->num_groups && rc == AURA_OK; g++) {
+        if (slab_r) d->gc[g] = (int64_t *)res_slab_alloc(slab_r, 8 * (size_t)np);
+        if (!d->gc[g]) d->gc[g] = (int64_t *)ra_alloc(d->al, 8 * (size_t)np);
+        if (!d->gc[g]) rc = AURA_ERR_NOMEM;
+    }
     for (uint32_t i = 0; i < s->num_columns; i++) {
         if (!mask_has(want, i)) continue;
         outs[i].data = d->data[i];
@@ -727,8 +793,25 @@ struct AuraResult {
     int64_t       b0, b1;
     AuraAllocator al;         /* a copy of the caller's allocator (has_al), which every buffer of mem came from */
     int           has_al;
+    uint8_t      *slab;       /* optional single contiguous backing slab (owned via mem[0]) */
+    size_t        slab_cap, slab_off;
 };
 static inline const AuraAllocator *res_al(const AuraResult *r) { return r->has_al ? &r->al : NULL; }
+
+static inline int res_in_slab(const AuraResult *r, const void *p) {
+    if (!r || !r->slab || !p) return 0;
+    uintptr_t a = (uintptr_t)p, lo = (uintptr_t)r->slab;
+    return a >= lo && a < lo + r->slab_cap;
+}
+
+static void *res_slab_alloc(AuraResult *r, size_t n) {
+    if (!r || !r->slab) return NULL;
+    size_t st = slab_step(n);
+    if (st == SIZE_MAX || st > r->slab_cap - r->slab_off) return NULL;
+    void *p = r->slab + r->slab_off;
+    r->slab_off += st;
+    return p;
+}
 
 static int res_own(AuraResult *r, void *p) {
     if (!p) return AURA_ERR_NOMEM;
@@ -743,8 +826,21 @@ static int res_own(AuraResult *r, void *p) {
     return AURA_OK;
 }
 
+static int res_slab_init(AuraResult *r, size_t cap) {
+    if (!cap) return AURA_OK;
+    uint8_t *p = (uint8_t *)ra_alloc(res_al(r), cap);
+    if (!p) return AURA_ERR_NOMEM;
+    if (res_own(r, p) != AURA_OK) return AURA_ERR_NOMEM;
+    r->slab = p;
+    r->slab_cap = cap;
+    r->slab_off = 0;
+    return AURA_OK;
+}
+
 static void *res_alloc(AuraResult *r, size_t n) {
-    void *p = ra_alloc(res_al(r), n);
+    void *p = res_slab_alloc(r, n);
+    if (p) return p;
+    p = ra_alloc(res_al(r), n);
     return res_own(r, p) == AURA_OK ? p : NULL;
 }
 
@@ -776,6 +872,8 @@ void aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t *b1) {
 static void *steal(AuraResult *r, void **slot) {
     void *p = *slot;
     *slot = NULL;
+    if (!p) return NULL;
+    if (res_in_slab(r, p)) return p;
     return res_own(r, p) == AURA_OK ? p : NULL;
 }
 
@@ -1680,10 +1778,50 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
             }
         }
     }
+    /* Non-null bool on axis 0 (e.g. is_snapshot) -> packed Arrow bitmap directly in r->slab without an nc-byte temp */
+    if (lg->type == AURA_T_BOOL && !(flags & AURA_OUT_BOOL_BYTES)) {
+        const int no_nulls = !d->nulls[i] ||
+                             (!(d->form[i] & AURA_OUT_BITMAP_NULLS) && count_nonzero(d->nulls[i], pidx, np) == 0);
+        if (no_nulls) {
+            const size_t nb = (size_t)(nc + 7) / 8;
+            uint8_t *bm = (uint8_t *)res_alloc(r, nb);
+            if (!bm) return AURA_ERR_NOMEM;
+            if (nb) memset(bm, 0, nb);
+            const uint8_t *bv = (const uint8_t *)d->data[i];
+            const int ng = f->schema.num_groups;
+            int64_t pos = 0;
+            for (int64_t m = 0; m < np; m++) {
+                int64_t cnt = 0;
+                for (int g = 0; g < ng; g++) cnt += r->counts[g][m];
+                if (bv[pidx ? pidx[m] : m]) {
+                    int64_t p = pos, e = pos + cnt;
+                    while (p < e && (p & 7)) { bm[p >> 3] |= (uint8_t)(1u << (p & 7)); p++; }
+                    if (e - p >= 8) {
+                        size_t fb = (size_t)((e - p) >> 3);
+                        memset(bm + (p >> 3), 0xFF, fb);
+                        p += (int64_t)fb * 8;
+                    }
+                    while (p < e) { bm[p >> 3] |= (uint8_t)(1u << (p & 7)); p++; }
+                }
+                pos += cnt;
+            }
+            o->column = i;
+            o->type = *lg;
+            o->values_type = lg->type;
+            o->value_bytes = 0;
+            o->length = nc;
+            o->null_count = 0;
+            o->validity = NULL;
+            o->values = bm;
+            return AURA_OK;
+        }
+    }
     Dec t;
     int rc = dec_init(&t, f->schema.num_columns, 0);
     if (rc != AURA_OK) return rc;
     t.al = d->al;
+    t.slab_lo = r->slab;
+    t.slab_cap = r->slab_cap;
     t.np = nc;
     t.form[i] = d->form[i];
     const int64_t *gc[AURA_MAX_GROUPS];
@@ -1691,6 +1829,7 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
     void *src[3] = {d->data[i], d->nulls[i], d->hi[i]};
     void **dst[3] = {&t.data[i], (void **)&t.nulls[i], (void **)&t.hi[i]};
     const size_t sz[3] = {dec_elem_size(c), 1, 8};
+    const int steal_data = col_steals_data(c, t.form[i], flags, d->hi[i] != NULL);
     for (int k = 0; k < 3 && rc == AURA_OK; k++) {
         if (!src[k]) continue;
         const void *from = src[k];
@@ -1702,7 +1841,8 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
                 memcpy((uint8_t *)tmp + sz[k] * (size_t)m, (const uint8_t *)src[k] + sz[k] * (size_t)pidx[m], sz[k]);
             from = tmp;
         }
-        *dst[k] = ra_alloc(t.al, sz[k] * (size_t)nc);
+        if (k == 0 && steal_data) *dst[k] = res_slab_alloc(r, sz[k] * (size_t)nc);
+        if (!*dst[k]) *dst[k] = ra_alloc(t.al, sz[k] * (size_t)nc);
         if (!*dst[k]) rc = AURA_ERR_NOMEM;
         else if (np) flat_repeat_mt(from, *dst[k], sz[k], np, f->schema.num_groups, gc, nc, moff, nmchunks, nthreads);
         free(tmp);
@@ -2046,7 +2186,7 @@ static int out_level_nulls(AuraResult *r, const AuraDerived *e, const LevelCol *
    rows of the view (NULL: all). sel (not with keep or a window): the rows of the view to hand out, nsel numbers
    in the decoded rows, in any order and with repeats (a read by row numbers; NULL: none). */
 static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t nkeep, const int64_t *sel,
-                        int64_t nsel, int nthreads, AuraResult **out) {
+                        int64_t nsel, int nthreads, AuraResult *pre, AuraResult **out) {
     const AuraFile *f = P->f;
     const AuraSchema *s = &f->schema;
     const uint32_t flags = P->o.out_flags;
@@ -2064,7 +2204,7 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
     LevelCol *lcols = NULL;        /* a wide snapshot table: its level columns, filled together */
     uint32_t nl = 0;
     int64_t wleast[2] = {INT64_MAX, INT64_MAX}; /* the fewest levels a kept message has on each side */
-    AuraResult *r = result_new(P, P->ncols);
+    AuraResult *r = pre ? pre : result_new(P, P->ncols);
     if (!r) return AURA_ERR_NOMEM;
     const int wide = P->o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
     const int flat = P->o.view == AURA_VIEW_TABLE && s->num_groups > 0 && !wide;
@@ -2528,7 +2668,7 @@ static void *wide_fused_worker(void *arg) {
         if (rc != AURA_OK) break;
         const int64_t *gc0 = J->r->counts[0] + p_off;
         const int64_t *gc1 = J->r->counts[1] + p_off;
-        int64_t acc = 0, lmin0 = INT64_MAX, lmin1 = INT64_MAX;
+        int64_t acc = 0, lmin0 = INT64_MAX, lmin1 = INT64_MAX, lmax0 = -1, lmax1 = -1;
         for (int64_t m = 0; m < pr; m++) {
             const int64_t c0 = gc0[m], c1 = gc1[m];
             if (c0 < 0 || c1 < 0 || c0 > J->lev[0] || c1 > J->lev[1] ||
@@ -2541,31 +2681,71 @@ static void *wide_fused_worker(void *arg) {
             b1_loc[m] = acc + c0;
             acc += c0 + c1;
             if (c0 < lmin0) lmin0 = c0;
+            if (c0 > lmax0) lmax0 = c0;
             if (c1 < lmin1) lmin1 = c1;
+            if (c1 > lmax1) lmax1 = c1;
         }
         if (rc == AURA_OK && acc != cr) rc = AURA_ERR_CORRUPT;
         if (rc != AURA_OK) break;
         J->blk_least0[b - J->b0] = lmin0;
         J->blk_least1[b - J->b0] = lmin1;
+        const int uniform = (pr > 0 && lmin0 == lmax0 && lmin1 == lmax1);
+        const int64_t ustride = uniform ? (lmin0 + lmin1) : 0;
         const int64_t per = pr > 0 ? (cr + pr - 1) / pr : 1;
         int64_t tile = LEVEL_TILE_BYTES / (8 * (per > 0 ? per : 1));
         if (tile < 16) tile = 16;
         for (int64_t t0 = 0; t0 < pr; t0 += tile) {
             const int64_t t1 = t0 + tile < pr ? t0 + tile : pr;
-            for (uint32_t j = 0; j < J->nl; j++) {
+            for (uint32_t j = 0; j < J->nl; ) {
                 const LevelCol *lc = &J->lcols[j];
                 const AuraDerived *e = lc->e;
                 const int64_t *src = (const int64_t *)outs[e->column].data;
+                const int64_t lmin = e->group ? lmin1 : lmin0;
+                /* Group up to 4 levels of the same (column, group) that are present on every row of the block:
+                   reads each source cache line once instead of 4 times and eliminates bo[m] loads when uniform. */
+                if (lc->lev < lmin && j + 3 < J->nl &&
+                    J->lcols[j + 3].e->column == e->column && J->lcols[j + 3].e->group == e->group &&
+                    J->lcols[j + 3].lev < lmin) {
+                    const int64_t l0 = J->lcols[j].lev, l1 = J->lcols[j + 1].lev;
+                    const int64_t l2 = J->lcols[j + 2].lev, l3 = J->lcols[j + 3].lev;
+                    int64_t *d0 = J->lcols[j].v + p_off, *d1 = J->lcols[j + 1].v + p_off;
+                    int64_t *d2 = J->lcols[j + 2].v + p_off, *d3 = J->lcols[j + 3].v + p_off;
+                    if (uniform) {
+                        const int64_t *sp = src + (e->group ? lmin0 : 0) + t0 * ustride;
+                        for (int64_t m = t0; m < t1; m++, sp += ustride) {
+                            d0[m] = sp[l0];
+                            d1[m] = sp[l1];
+                            d2[m] = sp[l2];
+                            d3[m] = sp[l3];
+                        }
+                    } else {
+                        const int64_t *bo = e->group ? b1_loc : b0_loc;
+                        for (int64_t m = t0; m < t1; m++) {
+                            const int64_t *sp = src + bo[m];
+                            d0[m] = sp[l0];
+                            d1[m] = sp[l1];
+                            d2[m] = sp[l2];
+                            d3[m] = sp[l3];
+                        }
+                    }
+                    j += 4;
+                    continue;
+                }
                 const int64_t *bo = e->group ? b1_loc : b0_loc;
                 const int64_t *ho = e->group ? gc1 : gc0;
                 int64_t *dst = lc->v + p_off;
                 const int64_t lev_i = lc->lev, fill = lc->fill;
-                const int64_t lmin = e->group ? lmin1 : lmin0;
-                if (lev_i < lmin) {
-                    for (int64_t m = t0; m < t1; m++) dst[m] = src[bo[m] + lev_i];
+                if (lc->lev < lmin) {
+                    if (uniform) {
+                        const int64_t *sp = src + (e->group ? lmin0 : 0) + lev_i + t0 * ustride;
+                        for (int64_t m = t0; m < t1; m++, sp += ustride) dst[m] = *sp;
+                    } else {
+                        for (int64_t m = t0; m < t1; m++) dst[m] = src[bo[m] + lev_i];
+                    }
                 } else {
                     for (int64_t m = t0; m < t1; m++) dst[m] = lev_i < ho[m] ? src[bo[m] + lev_i] : fill;
                 }
+                j++;
             }
         }
     }
@@ -2579,6 +2759,142 @@ static void *wide_fused_worker(void *arg) {
     return NULL;
 }
 
+/* Estimate the contiguous backing slab size for a full read (!window, !keep) so the entire result can be claimed
+   in one allocation before any temporary scratch is allocated. Returns 0 on overflow (caller skips slab). */
+static size_t plan_result_bytes(const ReadPlan *P, int64_t np, int64_t nc, int bitmaps) {
+    const AuraFile *f = P->f;
+    const AuraSchema *s = &f->schema;
+    const uint32_t flags = P->o.out_flags;
+    const int wide = P->o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
+    const int flat = P->o.view == AURA_VIEW_TABLE && s->num_groups > 0 && !wide;
+    size_t est = 0;
+    if (s->num_groups) {
+        for (int g = 0; g < s->num_groups; g++)
+            if (!slab_add(&est, 8 * (size_t)(np ? np : 1))) return 0;
+        if (!wide && !slab_add(&est, (size_t)(nc ? nc : 1))) return 0; /* r->groups (fgrp) */
+    }
+    for (uint32_t k = 0; k < P->ncols; k++) {
+        uint32_t ref = P->cols[k];
+        if (ref >= DERIVED_REF) {
+            const AuraDerived *e = &f->derived[ref - DERIVED_REF];
+            const uint8_t role = e->role & AURA_ROLE_MASK;
+            if (role == AURA_ROLE_LEVEL_VALUE && wide) {
+                if (!slab_add(&est, 8 * (size_t)(np ? np : 1))) return 0;
+                if (e->missing == AURA_MISSING_NULL) {
+                    size_t vb = (flags & AURA_OUT_NULL_BYTES) ? (size_t)np : (size_t)(np + 7) / 8;
+                    if (!slab_add(&est, vb)) return 0;
+                }
+            } else if (role == AURA_ROLE_SIDE && flat) {
+                const AuraLogical *lg = &e->logical;
+                const uint8_t t = lg->type;
+                if (t == AURA_T_BOOL) {
+                    if (!slab_add(&est, (flags & AURA_OUT_BOOL_BYTES) ? (size_t)nc : (size_t)(nc + 7) / 8)) return 0;
+                } else if (t == AURA_T_STRING || t == AURA_T_BINARY) {
+                    const int want_dict = (flags & AURA_OUT_TEXT_DICT) ||
+                                          ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT);
+                    const int w = lg->hold == AURA_HOLD_LARGE ? 8 : 4;
+                    if (want_dict) {
+                        if (!slab_add(&est, 4 * (size_t)nc) || !slab_add(&est, (size_t)w * 3) ||
+                            !slab_add(&est, (size_t)e->value_len[0] + (size_t)e->value_len[1]))
+                            return 0;
+                    } else if (e->value_len[0] == e->value_len[1]) {
+                        int64_t l0 = e->value_len[0];
+                        if (l0 > 0 && nc > INT64_MAX / l0) return 0;
+                        int64_t tot = nc * l0;
+                        int ow = (tot <= INT32_MAX && w == 4) ? 4 : 8;
+                        if (!slab_add(&est, (size_t)ow * (size_t)(nc + 1)) || !slab_add(&est, (size_t)(tot ? tot : 1)))
+                            return 0;
+                    } else {
+                        int64_t lmax = e->value_len[0] > e->value_len[1] ? e->value_len[0] : e->value_len[1];
+                        if (lmax > 0 && lmax <= 32 && nc <= INT64_MAX / lmax) {
+                            int64_t tot = nc * lmax;
+                            int ow = (tot <= INT32_MAX && w == 4) ? 4 : 8;
+                            if (!slab_add(&est, (size_t)ow * (size_t)(nc + 1)) || !slab_add(&est, (size_t)(tot ? tot : 1)))
+                                return 0;
+                        }
+                    }
+                } else {
+                    size_t w = (t == AURA_T_INT8 || t == AURA_T_UINT8) ? 1 :
+                               (t == AURA_T_INT16 || t == AURA_T_UINT16) ? 2 :
+                               (t == AURA_T_INT32 || t == AURA_T_UINT32) ? 4 : 8;
+                    if (!slab_add(&est, w * (size_t)nc)) return 0;
+                }
+            }
+            continue;
+        }
+        const AuraColumn *c = &s->columns[ref];
+        const AuraLogical *lg = &c->logical;
+        const int64_t n = (flat || c->axis) ? nc : np;
+        const uint8_t form = decode_form(c, flags);
+        if (lg->type == AURA_T_NULL) {
+            if (!slab_add(&est, (flags & AURA_OUT_NULL_BYTES) ? (size_t)n : (size_t)(n + 7) / 8)) return 0;
+            continue;
+        }
+        if (c->text_form || c->phys_kind == AURA_KIND_STR) {
+            const int want_dict = !c->text_form && c->phys_kind == AURA_KIND_STR &&
+                                  ((flags & AURA_OUT_TEXT_DICT) ||
+                                   ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
+            if (want_dict) {
+                if (!slab_add(&est, 4 * (size_t)n)) return 0;
+                int64_t cnt = 0;
+                const int64_t *doffs = NULL;
+                const uint8_t *dbytes = NULL;
+                if (aura_file_str_dict(f, ref, &cnt, &doffs, &dbytes) == AURA_OK && cnt >= 0) {
+                    int64_t tot = doffs[cnt];
+                    int w = (tot <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
+                    if (!slab_add(&est, (size_t)w * (size_t)(cnt + 1)) || !slab_add(&est, (size_t)tot)) return 0;
+                }
+            } else if (!c->text_form && c->phys_kind == AURA_KIND_STR) {
+                int64_t cnt = 0;
+                const int64_t *doffs = NULL;
+                const uint8_t *dbytes = NULL;
+                if (aura_file_str_dict(f, ref, &cnt, &doffs, &dbytes) == AURA_OK && cnt == 1) {
+                    int64_t len = doffs[1] - doffs[0];
+                    if (len >= 0 && (len == 0 || n <= INT64_MAX / len)) {
+                        int64_t tot = n * len;
+                        if (lg->type == AURA_T_FIXED_BINARY) {
+                            if (!slab_add(&est, (size_t)lg->fixed_width * (size_t)n)) return 0;
+                        } else {
+                            int w = (tot <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
+                            if (!slab_add(&est, (size_t)w * (size_t)(n + 1)) || !slab_add(&est, (size_t)tot)) return 0;
+                        }
+                    }
+                }
+            }
+            if (c->column_flags & AURA_COL_NULLABLE) {
+                size_t vb = (flags & AURA_OUT_NULL_BYTES) ? (size_t)n : (size_t)(n + 7) / 8;
+                if (!slab_add(&est, vb)) return 0;
+            }
+            continue;
+        }
+        size_t vsz = 0;
+        switch (lg->type) {
+        case AURA_T_BOOL: vsz = (flags & AURA_OUT_BOOL_BYTES) ? (size_t)n : (size_t)(n + 7) / 8; break;
+        case AURA_T_INT8: case AURA_T_UINT8: vsz = (flags & AURA_OUT_WIDE) ? 8 * (size_t)n : (size_t)n; break;
+        case AURA_T_INT16: case AURA_T_UINT16: case AURA_T_FLOAT16:
+            vsz = (flags & AURA_OUT_WIDE) ? 8 * (size_t)n : 2 * (size_t)n; break;
+        case AURA_T_INT32: case AURA_T_UINT32: case AURA_T_DATE32: case AURA_T_TIME32:
+            vsz = (flags & AURA_OUT_WIDE) ? 8 * (size_t)n : 4 * (size_t)n; break;
+        case AURA_T_FLOAT32:
+            vsz = ((flags & AURA_OUT_WIDE) || (c->phys_kind != AURA_KIND_INT64 && !(form & AURA_OUT_F64)))
+                      ? 8 * (size_t)n : 4 * (size_t)n;
+            break;
+        case AURA_T_DECIMAL:
+            vsz = (form & AURA_OUT_F64) ? 8 * (size_t)n : (size_t)lg->dec_width * (size_t)n; break;
+        case AURA_T_FIXED_BINARY: vsz = (size_t)lg->fixed_width * (size_t)n; break;
+        case AURA_T_UUID: vsz = 16 * (size_t)n; break;
+        default: vsz = 8 * (size_t)n; break;
+        }
+        if (!slab_add(&est, vsz)) return 0;
+        if (c->column_flags & AURA_COL_NULLABLE) {
+            const int bm = ((bitmaps >> c->axis) & 1) != 0;
+            size_t vb = bm ? (size_t)(n + 7) / 8 : ((flags & AURA_OUT_NULL_BYTES) ? (size_t)n : (size_t)(n + 7) / 8);
+            if (!slab_add(&est, vb)) return 0;
+        }
+    }
+    return est;
+}
+
 static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **out) {
     const AuraFile *f = P->f;
     const AuraSchema *s = &f->schema;
@@ -2590,10 +2906,15 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
     }
     AuraResult *r = result_new(P, P->ncols);
     if (!r) return AURA_ERR_NOMEM;
+    size_t slab_est = plan_result_bytes(P, np, 0, 0);
+    int rc = slab_est ? res_slab_init(r, slab_est) : AURA_OK;
+    if (rc != AURA_OK) { aura_result_free(r); return rc; }
     Dec d;
-    int rc = dec_init(&d, s->num_columns, 0);
+    rc = dec_init(&d, s->num_columns, 0);
     if (rc != AURA_OK) { aura_result_free(r); return rc; }
     d.al = P->o.allocator;
+    d.slab_lo = r->slab;
+    d.slab_cap = r->slab_cap;
     d.np = np;
     r->rows = np;
     r->ngroups = s->num_groups;
@@ -2617,21 +2938,18 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
         d.form[i] = decode_form(c, P->o.out_flags);
         if (c->axis) { mask_set(&want_c, i); continue; }
         mask_set(&want_p, i);
-        d.data[i] = ra_alloc(d.al, dec_elem_size(c) * (size_t)(np ? np : 1));
+        const int has_hi = col_has_words(c) && !(d.form[i] & AURA_OUT_F64);
+        const size_t dsz = dec_elem_size(c) * (size_t)(np ? np : 1);
+        if (col_steals_data(c, d.form[i], P->o.out_flags, has_hi)) d.data[i] = res_slab_alloc(r, dsz);
+        if (!d.data[i]) d.data[i] = ra_alloc(d.al, dsz);
         if (!d.data[i]) rc = AURA_ERR_NOMEM;
-        if (rc == AURA_OK && (c->column_flags & AURA_COL_NULLABLE) &&
-            !(d.nulls[i] = (uint8_t *)ra_alloc(d.al, (size_t)(np ? np : 1)))) rc = AURA_ERR_NOMEM;
-        if (rc == AURA_OK && col_has_words(c) && !(d.form[i] & AURA_OUT_F64) &&
-            !(d.hi[i] = (int64_t *)ra_alloc(d.al, 8 * (size_t)(np ? np : 1)))) rc = AURA_ERR_NOMEM;
-    }
-    uint32_t nl_want = 0;
-    for (uint32_t k = 0; k < P->ncols; k++)
-        if (P->cols[k] >= DERIVED_REF) nl_want++;
-    const size_t lstride = ((8 * (size_t)(np ? np : 1) + 63) / 64) * 64 + 64;
-    uint8_t *lslab = NULL;
-    if (rc == AURA_OK && nl_want) {
-        if (nl_want > SIZE_MAX / lstride) rc = AURA_ERR_NOMEM;
-        else if (!(lslab = (uint8_t *)res_alloc(r, (size_t)nl_want * lstride))) rc = AURA_ERR_NOMEM;
+        if (rc == AURA_OK && (c->column_flags & AURA_COL_NULLABLE)) {
+            if (P->o.out_flags & AURA_OUT_NULL_BYTES) d.nulls[i] = (uint8_t *)res_slab_alloc(r, (size_t)(np ? np : 1));
+            if (!d.nulls[i]) d.nulls[i] = (uint8_t *)ra_alloc(d.al, (size_t)(np ? np : 1));
+            if (!d.nulls[i]) rc = AURA_ERR_NOMEM;
+        }
+        if (rc == AURA_OK && has_hi && !(d.hi[i] = (int64_t *)ra_alloc(d.al, 8 * (size_t)(np ? np : 1))))
+            rc = AURA_ERR_NOMEM;
     }
     const double qnan = NAN;
     int64_t qnan_bits = 0;
@@ -2654,7 +2972,8 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
         o->length = np;
         o->null_count = 0;
         o->validity = NULL;
-        int64_t *v = (int64_t *)(void *)(lslab + (size_t)nl * lstride);
+        int64_t *v = (int64_t *)res_alloc(r, 8 * (size_t)(np ? np : 1));
+        if (!v) { rc = AURA_ERR_NOMEM; break; }
         o->values = v;
         lcols[nl].src = NULL;
         lcols[nl].b = NULL;
@@ -2666,6 +2985,19 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
         lcols[nl].out = k;
         lcols[nl].e = e;
         nl++;
+    }
+    /* Sort level descriptors by (column, group, level) so wide_fused_worker transposes 4 adjacent levels per cache line */
+    for (uint32_t a = 1; a < nl; a++) {
+        LevelCol tmp = lcols[a];
+        uint32_t b = a;
+        while (b > 0) {
+            const AuraDerived *pa = lcols[b - 1].e, *pb = tmp.e;
+            if (pa->column < pb->column || (pa->column == pb->column && (pa->group < pb->group ||
+                (pa->group == pb->group && pa->level <= pb->level)))) break;
+            lcols[b] = lcols[b - 1];
+            b--;
+        }
+        lcols[b] = tmp;
     }
     int32_t want_threads = P->o.nthreads > 0 ? P->o.nthreads : aura_cpu_count();
     if (want_threads < 1) want_threads = 1;
@@ -2782,7 +3114,7 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
         const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && book_layout(f) != 2;
         rc = dec_init(&t, s->num_columns, s->num_groups);
         if (rc == AURA_OK && (P.W.active || flat))
-            rc = dec_read(f, b0, b1, NULL, &tm, P.o.out_flags, 0, P.o.nthreads, P.o.verify_crc, &t);
+            rc = dec_read(f, b0, b1, NULL, &tm, P.o.out_flags, 0, P.o.nthreads, P.o.verify_crc, NULL, 0, &t);
         run = (uint8_t *)calloc((size_t)(b1 - b0), 1);
         keep2 = (uint8_t *)malloc((size_t)(nkeep ? nkeep : 1));
         if (rc == AURA_OK && (!run || !keep2)) rc = AURA_ERR_NOMEM;
@@ -2824,12 +3156,39 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES) && !(P.o.view == AURA_VIEW_TABLE && s->num_groups))
         bitmaps = blocks_aligned(f, b0, b1);
     if (rc == AURA_OK && !run && b1 > b0) rc = window_runs(f, &P.W, b0, b1, &run);
-    if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc, &d);
-    if (rc == AURA_OK) rc = build_result(&P, &d, keep, nkeep, NULL, 0, P.o.nthreads, out);
+    /* Full read without window or filter: claim one contiguous backing slab for the entire result first, before
+       decoding allocates any smaller scratch buffers (keeps mimalloc from purging previously hot large arenas
+       and reduces allocator calls and VMA splits from O(ncols) to 1). */
+    AuraResult *pre = NULL;
+    int slab_axes = 0;
+    if (rc == AURA_OK && !P.W.active && !keep && !run && b1 > b0) {
+        int64_t tot_p = 0, tot_c = 0;
+        for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
+        size_t est = plan_result_bytes(&P, tot_p, tot_c, bitmaps);
+        if (est) {
+            pre = result_new(&P, P.ncols);
+            if (!pre) rc = AURA_ERR_NOMEM;
+            else rc = res_slab_init(pre, est);
+            if (rc == AURA_OK) {
+                d.slab_lo = pre->slab;
+                d.slab_cap = pre->slab_cap;
+                const int wide = P.o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
+                const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && !wide;
+                slab_axes = flat ? 2 : (wide ? 1 : 3);
+            }
+        }
+    }
+    if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc,
+                                     pre, slab_axes, &d);
+    if (rc == AURA_OK) {
+        rc = build_result(&P, &d, keep, nkeep, NULL, 0, P.o.nthreads, pre, out);
+        pre = NULL; /* build_result took ownership (freed on error or returned in *out) */
+    }
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
+    dec_free(&d);
+    if (pre) aura_result_free(pre);
     free(run);
     free(keep2);
-    dec_free(&d);
     plan_free(&P);
     return rc;
 }
@@ -3156,7 +3515,7 @@ static int read_row_list(const AuraFile *f, const AuraReadOptions *opt, AuraResu
             }
         }
     }
-    if (rc == AURA_OK) rc = build_result(&P, &d, NULL, 0, sel, n, P.o.nthreads, out);
+    if (rc == AURA_OK) rc = build_result(&P, &d, NULL, 0, sel, n, P.o.nthreads, NULL, out);
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
     for (int w = 0; w < J.nbufs; w++) ra_free(P.o.allocator, bufmem[w]);
     free(J.bufs);
@@ -3281,7 +3640,7 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
         /* the filter: its columns of this block, read on their own (a block without a kept row is skipped) */
         if (rc == AURA_OK && s->P.flt) rc = filter_rows(s->P.flt, b, b + 1, &mask, &n, &kept);
         if (rc == AURA_OK && s->P.flt && kept == 0) { free(mask); dec_free(&d); continue; }
-        if (rc == AURA_OK) rc = build_result(&s->P, &d, s->P.flt && kept < n ? mask : NULL, n, NULL, 0, 1, &r);
+        if (rc == AURA_OK) rc = build_result(&s->P, &d, s->P.flt && kept < n ? mask : NULL, n, NULL, 0, 1, NULL, &r);
         free(mask);
         dec_free(&d);
         if (rc != AURA_OK) return rc;
