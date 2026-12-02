@@ -1,0 +1,247 @@
+# batched_step_avx2_out: symbol rarr_rows_avx2_out_avx2_pass, loop 0 (lines 72-159 of the function), 86 instructions
+# LLVM version 23.1.4, -mcpu=znver3, commit 97e4d1f, compiled with: gcc -O3 -std=c11
+# llvm-mca model: straight-line loop body, L1 hits, branches not predicted
+
+Iterations:        200
+Instructions:      17200
+Total Cycles:      4827
+Total uOps:        19200
+
+Dispatch Width:    6
+uOps Per Cycle:    3.98
+IPC:               3.56
+Block RThroughput: 16.0
+
+
+Cycles with backend pressure increase [ 82.25% ]
+Throughput Bottlenecks: 
+  Resource Pressure       [ 45.33% ]
+  - Zn3AGU0  [ 12.39% ]
+  - Zn3AGU1  [ 12.39% ]
+  - Zn3AGU2  [ 12.39% ]
+  - Zn3FP0  [ 0.19% ]
+  - Zn3FP1  [ 28.51% ]
+  - Zn3FP2  [ 12.47% ]
+  - Zn3FP3  [ 0.10% ]
+  - Zn3FP45  [ 0.02% ]
+  - Zn3FPSt  [ 4.12% ]
+  - Zn3LSU  [ 36.61% ]
+  - Zn3Load  [ 16.12% ]
+  - Zn3Store  [ 20.51% ]
+  Data Dependencies:      [ 82.12% ]
+  - Register Dependencies [ 82.12% ]
+  - Memory Dependencies   [ 0.00% ]
+
+Critical sequence based on the simulation:
+
+              Instruction                                 Dependency Information
+ +----< 66.   movl	%esi, (%rbx,%rcx,4)
+ |
+ |    < loop carried > 
+ |
+ |      0.    leaq	(,%r10,4), %rax
+ |      1.    vpxor	%xmm13, %xmm13, %xmm13
+ |      2.    movq	-72(%rbp), %rdi
+ |      3.    movq	-64(%rbp), %r8
+ |      4.    leaq	(%r12,%rax), %rcx
+ |      5.    vbroadcasti128	(%r11,%r10,2), %ymm1
+ |      6.    leaq	(%r13,%rax), %r14
+ |      7.    vmovdqu	(%rcx), %ymm2
+ |      8.    leaq	(%rdi,%rax), %r9
+ |      9.    movq	-56(%rbp), %rdi
+ |      10.   addq	%rax, %r8
+ |      11.   vpminuw	%ymm1, %ymm6, %ymm14
+ |      12.   vpcmpeqd	%ymm2, %ymm13, %ymm13
+ |      13.   vpcmpeqw	%ymm6, %ymm14, %ymm14
+ |      14.   addq	%rax, %rdi
+ |      15.   vpackssdw	%ymm13, %ymm13, %ymm13
+ |      16.   vpxor	%ymm9, %ymm14, %ymm14
+ |      17.   vpermq	$136, %ymm13, %ymm13
+ |      18.   vpor	%ymm1, %ymm13, %ymm12
+ |      19.   vpandn	%ymm14, %ymm12, %ymm12
+ |      20.   vpslldq	$2, %ymm12, %ymm14
+ |      21.   vpmaxuw	%ymm14, %ymm12, %ymm12
+ |      22.   vpslldq	$4, %ymm12, %ymm14
+ |      23.   vpmaxuw	%ymm14, %ymm12, %ymm12
+ |      24.   vpslldq	$8, %ymm12, %ymm14
+ |      25.   vpmaxuw	%ymm14, %ymm12, %ymm12
+ |      26.   vpxor	%ymm7, %ymm12, %ymm12
+ |      27.   vpminuw	%ymm0, %ymm12, %ymm0
+ |      28.   vpcmpeqw	%ymm0, %ymm1, %ymm1
+ |      29.   vpand	%ymm1, %ymm13, %ymm13
+ |      30.   vpand	%ymm1, %ymm10, %ymm1
+ |      31.   vpmovmskb	%ymm13, %esi
+ |      32.   vpslldq	$2, %ymm1, %ymm13
+ |      33.   vpmaxuw	%ymm13, %ymm1, %ymm1
+ |      34.   vpslldq	$4, %ymm1, %ymm13
+ |      35.   vpmaxuw	%ymm13, %ymm1, %ymm1
+ |      36.   vpslldq	$8, %ymm1, %ymm13
+ |      37.   vpmaxuw	%ymm13, %ymm1, %ymm1
+ |      38.   vpmovsxwd	%xmm1, %ymm13
+ |      39.   vextracti128	$1, %ymm1, %xmm1
+ |      40.   vpmovsxwd	%xmm1, %ymm1
+ |      41.   vpermd	%ymm2, %ymm13, %ymm14
+ |      42.   vpermd	%ymm2, %ymm1, %ymm2
+ |      43.   vblendvps	%ymm13, %ymm14, %ymm4, %ymm4
+ |      44.   vblendvps	%ymm1, %ymm2, %ymm3, %ymm3
+ |      45.   vpmovzxwd	%xmm0, %ymm1
+ |      46.   vmovdqu	%ymm4, (%r9)
+ |      47.   vpminud	%ymm11, %ymm1, %ymm1
+ |      48.   vmovdqu	%ymm3, (%r14)
+ |      49.   vmovdqu	%ymm1, (%rdi)
+ |      50.   vextracti128	$1, %ymm0, %xmm1
+ |      51.   vpmovzxwd	%xmm1, %ymm1
+ |      52.   vmovdqu	%ymm1, (%r8)
+ |      53.   testl	%esi, %esi
+ |      54.   jne	.L11086
+ |      55.   movl	(%rcx), %esi
+ +----> 56.   movzwl	(%r11,%r10,2), %ecx               ## RESOURCE interference:  Zn3LSU [ probability: 95% ]
+ |      57.   vpshufb	%ymm8, %ymm0, %ymm0
+ |      58.   vpermd	%ymm4, %ymm5, %ymm4
+ |      59.   vpermd	%ymm3, %ymm5, %ymm3
+ |      60.   movl	%esi, (%rbx,%rcx,4)
+ +----> 61.   movzwl	2(%r11,%r10,2), %ecx              ## RESOURCE interference:  Zn3LSU [ probability: 96% ]
+ +----> 62.   movl	4(%r12,%rax), %esi                ## RESOURCE interference:  Zn3LSU [ probability: 97% ]
+ |      63.   movl	%esi, (%rbx,%rcx,4)
+ +----> 64.   movzwl	4(%r11,%r10,2), %ecx              ## RESOURCE interference:  Zn3LSU [ probability: 97% ]
+ +----> 65.   movl	8(%r12,%rax), %esi                ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ |      66.   movl	%esi, (%rbx,%rcx,4)
+ +----> 67.   movzwl	6(%r11,%r10,2), %ecx              ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 68.   movl	12(%r12,%rax), %esi               ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ |      69.   movl	%esi, (%rbx,%rcx,4)
+ +----> 70.   movzwl	8(%r11,%r10,2), %ecx              ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 71.   movl	16(%r12,%rax), %esi               ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ |      72.   movl	%esi, (%rbx,%rcx,4)
+ +----> 73.   movzwl	10(%r11,%r10,2), %ecx             ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 74.   movl	20(%r12,%rax), %esi               ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      75.   movl	%esi, (%rbx,%rcx,4)
+ +----> 76.   movl	24(%r12,%rax), %ecx               ## RESOURCE interference:  Zn3LSU [ probability: 99% ]
+ +----> 77.   movzwl	12(%r11,%r10,2), %eax             ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      78.   addq	$8, %r10
+ |      79.   movl	%ecx, (%rbx,%rax,4)
+ +----> 80.   movzwl	(%r11,%rdx,2), %eax               ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ +----> 81.   movl	(%r12,%rdx,4), %ecx               ## RESOURCE interference:  Zn3LSU [ probability: 100% ]
+ |      82.   movl	%ecx, (%rbx,%rax,4)
+ |      83.   leaq	7(%r10), %rdx
+ +----> 84.   cmpq	%rdx, -80(%rbp)                   ## RESOURCE interference:  Zn3LSU [ probability: 98% ]
+ +----> 85.   jg	.L11089                                   ## REGISTER dependency:  %flags
+
+
+Resources:
+[0]   - Zn3AGU0
+[1]   - Zn3AGU1
+[2]   - Zn3AGU2
+[3]   - Zn3ALU0
+[4]   - Zn3ALU1
+[5]   - Zn3ALU2
+[6]   - Zn3ALU3
+[7]   - Zn3BRU1
+[8]   - Zn3FP0
+[9]   - Zn3FP1
+[10]  - Zn3FP2
+[11]  - Zn3FP3
+[12.0] - Zn3FP45
+[12.1] - Zn3FP45
+[13]  - Zn3FPSt
+[14.0] - Zn3LSU
+[14.1] - Zn3LSU
+[14.2] - Zn3LSU
+[15.0] - Zn3Load
+[15.1] - Zn3Load
+[15.2] - Zn3Load
+[16.0] - Zn3Store
+[16.1] - Zn3Store
+
+
+Resource pressure per iteration:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] 
+10.67  10.67  10.67  1.60   1.60   1.60   1.60   1.60   9.03   16.01  14.96  9.01   3.00   3.00   4.00   14.00  14.01  14.00  7.33   7.34   7.34   10.00  10.00  
+
+Resource pressure by instruction:
+[0]    [1]    [2]    [3]    [4]    [5]    [6]    [7]    [8]    [9]    [10]   [11]   [12.0] [12.1] [13]   [14.0] [14.1] [14.2] [15.0] [15.1] [15.2] [16.0] [16.1] Instructions:
+ -      -      -     0.20   0.21   0.39   0.21    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(,%r10,4), %rax
+ -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     vpxor	%xmm13, %xmm13, %xmm13
+0.35   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.33   0.35   0.33    -      -     movq	-72(%rbp), %rdi
+0.33   0.33   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.35   0.33   0.33    -      -     movq	-64(%rbp), %r8
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%r12,%rax), %rcx
+ -      -      -      -      -      -      -      -      -     0.98   0.03    -     0.96   0.04    -     0.34   0.33   0.34   0.34   0.33   0.34    -      -     vbroadcasti128	(%r11,%r10,2), %ymm1
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%r13,%rax), %r14
+ -      -      -      -      -      -      -      -      -      -      -      -     0.04   0.96    -     0.34   0.33   0.33   0.34   0.34   0.33    -      -     vmovdqu	(%rcx), %ymm2
+0.34   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	(%rdi,%rax), %r9
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.32   0.34   0.34   0.33   0.33   0.35    -      -     movq	-56(%rbp), %rdi
+ -      -      -     0.20   0.21   0.20   0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%rax, %r8
+ -      -      -      -      -      -      -      -     0.01   0.01   0.95   0.04    -      -      -      -      -      -      -      -      -      -      -     vpminuw	%ymm1, %ymm6, %ymm14
+ -      -      -      -      -      -      -      -     0.02   0.95   0.01   0.03    -      -      -      -      -      -      -      -      -      -      -     vpcmpeqd	%ymm2, %ymm13, %ymm13
+ -      -      -      -      -      -      -      -     0.02   0.01   0.01   0.97    -      -      -      -      -      -      -      -      -      -      -     vpcmpeqw	%ymm6, %ymm14, %ymm14
+ -      -      -     0.21   0.20   0.40   0.20    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	%rax, %rdi
+ -      -      -      -      -      -      -      -      -     0.97   0.04    -      -      -      -      -      -      -      -      -      -      -      -     vpackssdw	%ymm13, %ymm13, %ymm13
+ -      -      -      -      -      -      -      -     0.01   0.01   0.01   0.98    -      -      -      -      -      -      -      -      -      -      -     vpxor	%ymm9, %ymm14, %ymm14
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermq	$136, %ymm13, %ymm13
+ -      -      -      -      -      -      -      -     0.01    -     0.01   0.99    -      -      -      -      -      -      -      -      -      -      -     vpor	%ymm1, %ymm13, %ymm12
+ -      -      -      -      -      -      -      -     0.02    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -     vpandn	%ymm14, %ymm12, %ymm12
+ -      -      -      -      -      -      -      -      -     0.01   0.99    -      -      -      -      -      -      -      -      -      -      -      -     vpslldq	$2, %ymm12, %ymm14
+ -      -      -      -      -      -      -      -     0.99    -      -     0.02    -      -      -      -      -      -      -      -      -      -      -     vpmaxuw	%ymm14, %ymm12, %ymm12
+ -      -      -      -      -      -      -      -      -     0.01   0.99    -      -      -      -      -      -      -      -      -      -      -      -     vpslldq	$4, %ymm12, %ymm14
+ -      -      -      -      -      -      -      -     0.01    -      -     1.00    -      -      -      -      -      -      -      -      -      -      -     vpmaxuw	%ymm14, %ymm12, %ymm12
+ -      -      -      -      -      -      -      -      -     0.02   0.99    -      -      -      -      -      -      -      -      -      -      -      -     vpslldq	$8, %ymm12, %ymm14
+ -      -      -      -      -      -      -      -     0.03    -      -     0.98    -      -      -      -      -      -      -      -      -      -      -     vpmaxuw	%ymm14, %ymm12, %ymm12
+ -      -      -      -      -      -      -      -     0.01   0.02   0.01   0.97    -      -      -      -      -      -      -      -      -      -      -     vpxor	%ymm7, %ymm12, %ymm12
+ -      -      -      -      -      -      -      -     0.98    -     0.01   0.02    -      -      -      -      -      -      -      -      -      -      -     vpminuw	%ymm0, %ymm12, %ymm0
+ -      -      -      -      -      -      -      -     0.01    -     0.98   0.01    -      -      -      -      -      -      -      -      -      -      -     vpcmpeqw	%ymm0, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -      -     0.96   0.04    -      -      -      -      -      -      -      -      -      -      -     vpand	%ymm1, %ymm13, %ymm13
+ -      -      -      -      -      -      -      -     0.98   0.01   0.02    -      -      -      -      -      -      -      -      -      -      -      -     vpand	%ymm1, %ymm10, %ymm1
+ -      -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -     vpmovmskb	%ymm13, %esi
+ -      -      -      -      -      -      -      -      -     1.00   0.01    -      -      -      -      -      -      -      -      -      -      -      -     vpslldq	$2, %ymm1, %ymm13
+ -      -      -      -      -      -      -      -     0.02    -      -     0.99    -      -      -      -      -      -      -      -      -      -      -     vpmaxuw	%ymm13, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -     0.01   0.99    -      -      -      -      -      -      -      -      -      -      -      -     vpslldq	$4, %ymm1, %ymm13
+ -      -      -      -      -      -      -      -     0.03    -     0.01   0.97    -      -      -      -      -      -      -      -      -      -      -     vpmaxuw	%ymm13, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -     0.98   0.02    -      -      -      -      -      -      -      -      -      -      -      -     vpslldq	$8, %ymm1, %ymm13
+ -      -      -      -      -      -      -      -     0.97    -      -     0.03    -      -      -      -      -      -      -      -      -      -      -     vpmaxuw	%ymm13, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -     0.09   2.91    -      -      -      -      -      -      -      -      -      -      -      -     vpmovsxwd	%xmm1, %ymm13
+ -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -     vextracti128	$1, %ymm1, %xmm1
+ -      -      -      -      -      -      -      -      -     0.03   2.97    -      -      -      -      -      -      -      -      -      -      -      -     vpmovsxwd	%xmm1, %ymm1
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermd	%ymm2, %ymm13, %ymm14
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermd	%ymm2, %ymm1, %ymm2
+ -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -     vblendvps	%ymm13, %ymm14, %ymm4, %ymm4
+ -      -      -      -      -      -      -      -     0.99   0.01    -      -      -      -      -      -      -      -      -      -      -      -      -     vblendvps	%ymm1, %ymm2, %ymm3, %ymm3
+ -      -      -      -      -      -      -      -      -     2.93   0.08    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxwd	%xmm0, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.33   0.33   0.35    -      -      -      -     1.00   vmovdqu	%ymm4, (%r9)
+ -      -      -      -      -      -      -      -     0.97    -      -     0.04    -      -      -      -      -      -      -      -      -      -      -     vpminud	%ymm11, %ymm1, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -     1.00   0.33   0.35   0.33    -      -      -     1.00    -     vmovdqu	%ymm3, (%r14)
+ -      -      -      -      -      -      -      -      -      -      -      -      -     1.00   1.00   0.34   0.33   0.34    -      -      -      -     1.00   vmovdqu	%ymm1, (%rdi)
+ -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -      -     vextracti128	$1, %ymm0, %xmm1
+ -      -      -      -      -      -      -      -      -     2.97   0.03    -      -      -      -      -      -      -      -      -      -      -      -     vpmovzxwd	%xmm1, %ymm1
+ -      -      -      -      -      -      -      -      -      -      -      -     1.00    -     1.00   0.33   0.33   0.35    -      -      -     1.00    -     vmovdqu	%ymm1, (%r8)
+ -      -      -     0.20   0.41   0.20   0.21    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     testl	%esi, %esi
+ -      -      -     0.21    -      -      -     0.80    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jne	.L11086
+0.32   0.33   0.36    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.32   0.34   0.34   0.33   0.34    -      -     movl	(%rcx), %esi
+0.36   0.33   0.32    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.33   0.35   0.33   0.34   0.34    -      -     movzwl	(%r11,%r10,2), %ecx
+ -      -      -      -      -      -      -      -      -     0.02   0.98    -      -      -      -      -      -      -      -      -      -      -      -     vpshufb	%ymm8, %ymm0, %ymm0
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermd	%ymm4, %ymm5, %ymm4
+ -      -      -      -      -      -      -      -      -     1.00    -      -      -      -      -      -      -      -      -      -      -      -      -     vpermd	%ymm3, %ymm5, %ymm3
+0.35   0.32   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.70   0.65    -      -      -      -     2.00   movl	%esi, (%rbx,%rcx,4)
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.34   0.34   0.33    -      -     movzwl	2(%r11,%r10,2), %ecx
+0.33   0.33   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.34   0.33   0.34    -      -     movl	4(%r12,%rax), %esi
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.64   0.69    -      -      -     2.00    -     movl	%esi, (%rbx,%rcx,4)
+0.35   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.34   0.33   0.34   0.34    -      -     movzwl	4(%r11,%r10,2), %ecx
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.34   0.34   0.33    -      -     movl	8(%r12,%rax), %esi
+0.33   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.64   0.70   0.66    -      -      -      -     2.00   movl	%esi, (%rbx,%rcx,4)
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.34   0.33   0.34    -      -     movzwl	6(%r11,%r10,2), %ecx
+0.33   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.33   0.34   0.34    -      -     movl	12(%r12,%rax), %esi
+0.34   0.32   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.65   0.68    -      -      -     2.00    -     movl	%esi, (%rbx,%rcx,4)
+0.34   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.34   0.34   0.33    -      -     movzwl	8(%r11,%r10,2), %ecx
+0.34   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.34   0.33   0.34    -      -     movl	16(%r12,%rax), %esi
+0.33   0.35   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.65   0.70   0.65    -      -      -      -     2.00   movl	%esi, (%rbx,%rcx,4)
+0.33   0.34   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.33   0.34   0.34    -      -     movzwl	10(%r11,%r10,2), %ecx
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.34   0.34   0.33    -      -     movl	20(%r12,%rax), %esi
+0.34   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.67   0.64   0.69    -      -      -     2.00    -     movl	%esi, (%rbx,%rcx,4)
+0.33   0.33   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.35   0.33   0.33   0.34   0.33   0.34    -      -     movl	24(%r12,%rax), %ecx
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.34   0.33   0.33   0.34   0.34    -      -     movzwl	12(%r11,%r10,2), %eax
+ -      -      -     0.21   0.20   0.21   0.40    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     addq	$8, %r10
+0.34   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.63   0.72   0.65    -      -      -      -     2.00   movl	%ecx, (%rbx,%rax,4)
+0.35   0.33   0.33    -      -      -      -      -      -      -      -      -      -      -      -     0.34   0.33   0.33   0.34   0.34   0.33    -      -     movzwl	(%r11,%rdx,2), %eax
+0.33   0.33   0.35    -      -      -      -      -      -      -      -      -      -      -      -     0.33   0.34   0.34   0.34   0.33   0.34    -      -     movl	(%r12,%rdx,4), %ecx
+0.33   0.34   0.34    -      -      -      -      -      -      -      -      -      -      -      -     0.69   0.64   0.67    -      -      -     2.00    -     movl	%ecx, (%rbx,%rax,4)
+0.34   0.33   0.34    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     leaq	7(%r10), %rdx
+0.33   0.35   0.33   0.21   0.39   0.21   0.20    -      -      -      -      -      -      -      -     0.33   0.34   0.33   0.32   0.34   0.35    -      -     cmpq	%rdx, -80(%rbp)
+ -      -      -     0.20    -      -      -     0.81    -      -      -      -      -      -      -      -      -      -      -      -      -      -      -     jg	.L11089

@@ -2,6 +2,7 @@
 
 Every script here writes the same table in each format, reads each file back, and checks it against the
 source before anything is timed. They differ in the question they answer.
+How the read gets its speed, cycle by cycle, and every case where Aura loses: [docs/performance.md](../docs/performance.md).
 
 | Script | Question | Data |
 | :--- | :--- | :--- |

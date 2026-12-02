@@ -4,11 +4,16 @@
 
 The loops (docs/replay.md, "Where the cycles go in a replay", and the lane decoder):
 
-    batched apply     rarr_rows_avx2_pass   the AVX2 pass of aura_replay_book_rows (8 rows per step), csrc/core/book_replay.c
+    batched step      rarr_rows_avx2_out_avx2_pass, rarr_rows_avx2_noout_avx2_pass   the 8-row AVX2 step of
+                                            aura_replay_book_rows (with and without per-row outputs), csrc/core/book_replay.c
+    batched apply     rarr_rows_avx2_pass   the AVX2 pass's dispatch: the one-row loops of the other widths
     batched, scalar   rarr_rows             the one-row-at-a-time pass (AURA_ISA=scalar, 32-bit indexes, 64-bit sizes)
     inline step       loop_step_16_32       a caller's loop around the inline aura_step (bench/book_step.c, 16-bit
                                             indexes, 32-bit sizes), compiled as a caller compiles it (-O2 -march=native)
-    lane decoder      dec_lane_base_avx2_pass  the AVX2 lane decoder, csrc/core/lane_decode.c
+    lane decoder      dec_lane_base_avx2_pass  the AVX2 lane decoder, csrc/core/lane_decode.c (mostly its header parsing)
+    rANS, table       dec_rans_lut_avx2     the 32-way rANS symbol decode with a table and contexts, csrc/core/rans.c
+    rANS, shuffle     dec_rans_shuf32_avx2  the 32-way rANS symbol decode for small alphabets (VPSHUFB), csrc/core/rans.c
+    resolve           cde_resolve_avx2      symbols to values a group of 16 at a time, csrc/core/lane_decode.c
     backtest calls    rtop_pack32_avx2_pass, rtop_groups_avx2_pass, rtop_merge4_avx2_pass, aura_replay_book_messages,
                       aura_replay_book_at
                                             (csrc/core/reader.c; the per-message gather and the two ways the at-times
@@ -49,10 +54,20 @@ MIN_INSNS = 6
 
 TARGETS = [
     # (label, symbol, source, compile flags)
+    # The 8-row AVX2 step of aura_replay_book_rows is rarr_rows_avx2 in book_replay.c, compiled into two noinline
+    # functions of the AVX2 pass (with and without the per-row outputs); rarr_rows_avx2_pass itself holds only the
+    # one-row loops of the other widths, which it calls when a block cannot take the 8-row step.
+    ("batched_step_avx2_out", "rarr_rows_avx2_out_avx2_pass", "core", ["-O3", "-std=c11"]),
+    ("batched_step_avx2_noout", "rarr_rows_avx2_noout_avx2_pass", "core", ["-O3", "-std=c11"]),
     ("batched_apply_avx2", "rarr_rows_avx2_pass", "core", ["-O3", "-std=c11"]),
     ("batched_apply_scalar", "rarr_rows", "core", ["-O3", "-std=c11"]),
     ("inline_step_16_32", "loop_step_16_32", "step", ["-O2", "-march=native"]),
     ("lane_decoder_avx2", "dec_lane_base_avx2_pass", "core", ["-O3", "-std=c11"]),
+    # The per-item kernels the lane decoder calls (rans.c, lane_decode.c): dec_lane_base's own innermost loops are
+    # mostly its header parsing, so the symbol decode and the resolve are named here directly.
+    ("rans_table_avx2", "dec_rans_lut_avx2", "core", ["-O3", "-std=c11"]),
+    ("rans_shuffle_avx2", "dec_rans_shuf32_avx2", "core", ["-O3", "-std=c11"]),
+    ("resolve_avx2", "cde_resolve_avx2", "core", ["-O3", "-std=c11"]),
     # the calls for backtest logic (docs/replay.md): the pack of the changed rows (with the message of each row
     # from the marks), the per-message fill behind the message of each row on the other paths, the merge of asks
     # and messages in 4 lanes, the per-message call (its gather rbook_gather is inlined) and the at-times call (its
