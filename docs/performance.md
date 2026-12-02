@@ -624,18 +624,35 @@ scenario 4)
 | t12 | 55.71 | 58.20 | 314.24 | 304.54 |
 | t19 | 67.08 | 71.03 | 264.22 | 252.58 |
 
-The same pass for Parquet zstd 19, tparquet, Vortex and CSV.gz is a row of the final run:
+The final run (commit 10c9a50, one pinned core, cycles per update row, median of 7 rounds; load at the start
+of each file's scenarios beside it):
 
-| Book | Aura | DBN zstd 3 | Parquet zstd 19 | tparquet | Vortex | CSV.gz 6 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-<!-- FINAL: source = results JSON files.<id>.scenarios.results, scenario "s4_one_pass" (Aura, DBN zstd); the Arrow formats' one-pass line is not yet a scenario of bench/scenarios.py (decode to Arrow + the plain C replay of bench/replay.c, both counted) -->
+| Book | Aura, block by block | Aura, whole file then replay | DBN zstd 3, plain loop | DBN zstd 3, optimised loop | Load |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| t03 | 46.1 | 43.9 | 221.7 | 242.3 | 13.8 |
+| t12 | 38.9 | 48.9 | 198.1 | 184.4 | 16.5 |
+| t19 | 47.1 | 48.1 | 198.6 | 188.3 | 15.8 |
+| private book feed D (hold-out) | 55.2 | 54.4 | 133.5 | 144.4 | 9.2 |
+
+The same pass for Parquet zstd 19, tparquet, Vortex and CSV.gz (decode to Arrow, then the plain C replay) is not a
+scenario of `bench/scenarios.py` and was not measured. Section 8.2 shows their decode and replay cycles separately.
 
 A cold read from a real disk (file read from the disk with the page cache dropped, decode, replay; wall time),
 where the size of the file counts:
 
-| Book | Aura | DBN zstd 3 | Parquet zstd 19 | tparquet | Vortex | CSV.gz 6 | Disk |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-<!-- FINAL: source = the final run's cold-read script (file on a real disk, page cache dropped before each read; wall time of read + decode + replay) -->
+Wall milliseconds for read + decode + replay with best bid and ask (median of 5 cold rounds; cycles per update row
+in brackets), `bench/cold_read.py` in the final run. tparquet, Vortex and CSV.gz were not in the cold run.
+
+| Book | Disk | Aura | DBN zstd 3 | DBN (raw records) | Parquet zstd 19 |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| t03 | NVMe | 76 (58) | 457 (350) | 298 (228) | 304 (233) |
+| t12 | NVMe | 54 (62) | 316 (358) | 194 (221) | 132 (150) |
+| t19 | NVMe | 97 (73) | 468 (350) | 289 (216) | 397 (297) |
+| t03 | HDD | 184 (142) | 872 (668) | 2,625 (2,014) | 596 (458) |
+| t12 | HDD | 127 (145) | 555 (630) | 1,122 (1,273) | 304 (346) |
+| t19 | HDD | 197 (148) | 728 (540) | 2,321 (1,731) | 837 (627) |
+
+From disk the file's size counts: raw DBN records (56 bytes per update) are the slowest on the hard disk.
 
 ### 8.2 The in-memory form
 
