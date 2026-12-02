@@ -538,11 +538,42 @@ Draft, Ryzen 7 5800X: the apply, batched against one row at a time, the same cor
 
 The scalar one-row loop is now the inline step (24 instructions with the caller's sum; section 3.11).
 
-The final run, per machine and variant:
+The final run on the second machine: a shared server with an AMD EPYC 9645 (4 virtual CPUs, AVX-512), commit
+0fa9639 (the file bytes of the final run; before PR #77 made the three calls for backtest logic faster), 2026-12-01, one pinned core, load average 5.5
+to 9 from its own production jobs. **Wall clock only**: the server refuses hardware counters
+(`perf_event_paranoid` 3), so there are no cycles or instructions here, and its memory limit kept `bench/run.py`
+from running there; the programs are `bench/book_step.c` and a read loop with the same window and column choice
+as `bench/run.py`. Two passes per variant (pass 1 / pass 2).
 
-| Machine | Variant | Decode cycles per update (t12 / t03 / t19) | Apply batched cycles per update | Full read of the 21 public files, MB/s of Arrow data |
+Nanoseconds per update row on t12 (3,943,331 update rows), median of 9 rounds:
+
+| Call | scalar | AVX2 | AVX-512 |
+| :--- | ---: | ---: | ---: |
+| decode to the replay arrays | 21.48 / 21.97 | 8.76 / 8.69 | 10.37 / 9.16 |
+| batched apply, `aura_replay_book_rows` x 4096 | 1.79 / 1.85 | 1.11 / 1.11 | 1.25 / 1.12 |
+| one by one, `aura_step` + 4 bests | 1.57 / 1.55 | 1.48 / 1.49 | 1.68 / 1.47 |
+| per message, `aura_replay_book_messages` x 4096 | 2.06 / 2.12 | 1.50 / 1.45 | 1.63 / 1.46 |
+| changed rows, `aura_replay_book_changes` x 4096 | 4.09 / 4.13 | 1.65 / 1.65 | 1.88 / 1.66 |
+| at times, an ask every message | 2.93 / 3.04 | 2.36 / 2.33 | 2.44 / 2.38 |
+
+Reads, wall milliseconds, median of 9 runs, one thread, file bytes in RAM:
+
+| File | Read | scalar | AVX2 | AVX-512 |
 | :--- | :--- | ---: | ---: | ---: |
-<!-- FINAL: source = bench/run.py with AURA_ISA=scalar, avx2 (Ryzen 7 5800X) and scalar, avx2, avx512 (EPYC server) on bench/sets/public.json: files.<id>.book_columns.formats.aura.decode.cycles, .replay_batched.cycles; the summary "Full read, one thread" of bench/report.py -->
+| t01 | full, Arrow | 62.49 / 63.15 | 32.65 / 33.21 | 34.20 / 31.56 |
+| t01 | 1% window | 4.93 / 5.50 | 2.71 / 2.80 | 2.63 / 2.76 |
+| t01 | one column | 17.00 / 19.21 | 8.77 / 8.61 | 9.89 / 10.80 |
+| t02 | full, Arrow | 139.20 / 134.91 | 71.68 / 69.61 | 73.00 / 68.94 |
+| t02 | 1% window | 8.23 / 8.55 | 5.26 / 4.33 | 5.08 / 4.31 |
+| t02 | one column | 17.16 / 17.83 | 6.41 / 6.67 | 7.63 / 6.98 |
+| t12 | full, Arrow | 163.65 / 170.19 | 82.75 / 80.18 | 80.42 / 79.29 |
+| t12 | 1% window | 10.31 / 10.09 | 5.72 / 5.44 | 4.58 / 4.48 |
+| t12 | one column | 70.17 / 72.90 | 32.68 / 32.36 | 32.30 / 35.21 |
+
+**AVX-512 was not faster than AVX2 on this server.** The two passes of one variant differ by more than the gap
+between AVX2 and AVX-512 in many rows (spread per cell 3 to 145%, median 23%); what these numbers do show is
+SIMD against scalar, about 2x on the reads and 2.5x on the decode. The three files written under each of
+`AURA_ISA=scalar`, `avx2` and `avx512` there were byte-identical.
 
 ## 8. Against other formats, like with like
 
