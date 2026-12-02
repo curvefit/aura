@@ -762,8 +762,8 @@ faster and free in bytes. The known ways to 30 and below are format changes that
 ## 11. Method
 
 - **Machine.** AMD Ryzen 7 5800X (Zen 3, 8 cores, 16 threads, AVX2), Linux 7.2, gcc 16.2, shared with other jobs;
-  the server for the final run is an AMD EPYC with AVX-512 (its model and the run's details go here:
-  <!-- FINAL: source = the final run's machine record (bench/machine.py, environment.machine of the results JSON) -->).
+  the second machine of the final run is a shared server with an AMD EPYC 9645 (4 virtual CPUs, AVX-512, no
+  hardware counters for user programs: wall clock only; section 7).
 - **Where the data was.** Every draft number here was measured with the files in RAM (`/dev/shm`) and the page
   cache warm: the times are decode and replay, not disk. The cold-disk row of section 8.1 is the only disk number.
 - **Pinning and repetition.** One pinned core; the harness picks the quietest physical core (both SMT siblings
@@ -788,8 +788,15 @@ python bench/floors.py --scratch /dev/shm/x                                     
 python bench/mca.py --scratch /dev/shm/x --out bench/results/mca-<commit>                          # llvm-mca reports
 ```
 
-- **The final run.** Its commit, machines, load and commands:
-  <!-- FINAL: source = environment.{git_commit,command,loadavg_at_start,machine} of the final results JSON files -->
+- **The final run.** Ryzen 7 5800X, Python 3.14.8, pyarrow 26.0.1, NumPy 2.5.5, databento-dbn 0.75.0, tparquet
+  1.0.0, zstandard 0.25.0, gcc 16.2.1, files in RAM (tmpfs), page cache warm. Two parts: commit 0fa9639 from
+  2026-12-01 16:11 (load at start 8.1) and, for the files the first part's row check stopped, commit 10c9a50 from
+  22:15 (load at start 11 to 17; both commits write the same file bytes); the hold-out files the second part's row
+  check stopped were run with the harness of PR #78 (cells whose row count disagrees with Aura's are marked
+  invalid). Load averages during the run were 7 to 20 on 16 threads: the machine was shared with production jobs.
+  Command per set: `python bench/run.py --set <set> --out <results.json> --ram-dir <RAM folder> --archive <disk
+  folder> --only <ids>`; `bench/cold_read.py` for section 8.1's cold rows. A read cell whose five runs spread over
+  1.5x was timed again once (`--stages read`, load under 14); a cell still over 1.5x is marked noisy.
 
 ## 12. Blind tests: an agent that knows only the repository
 
