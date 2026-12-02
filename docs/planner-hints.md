@@ -109,6 +109,19 @@ the encoder's effort. Measured on six public tuning files (the bench set, `t01`,
 smaller on four of them and 0.9-1.5% larger on two; `fast` was within 2% of `default`. `small` is not always
 smaller: try both.
 
+How the three settings meet:
+- **The rate is not a parameter.** The charge of 0.02 bits per row per instruction per row is fixed in the core;
+  `profile="small"` is the only switch, and lowers it to 0.005, so the planner takes contexts and references that
+  save less per instruction. To buy more size with read time than that, state the choice (`pred=`, `ctx=`, or a
+  whole `plan=` text): a stated choice is not charged.
+- **Block size moves what a context costs.** A context's frequency tables are paid once per block, so a larger
+  `block_size` makes a context with many classes cheaper per row; the planner's second stage prices its short list
+  on blocks of the size you set, so set `block_size` first, then compare profiles and contexts at that size.
+- **A saved plan carries all three.** Its first line holds `block_rows=` and `profile=`; the column lines hold
+  the contexts. Changing one by hand changes only that one.
+- **The time column takes no exceptions**: `flags=exceptions` on it is refused, and a float time column is stored
+  raw ([SPEC.md](SPEC.md) 1.5). A time off a decimal grid costs size there, never data.
+
 ## Worked examples
 
 Two public files of the benchmark set ([bench/datasets.md](../bench/datasets.md)), measured 2026-12-01 on an

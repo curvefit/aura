@@ -74,6 +74,7 @@ $ aura verify ticks.aura             # check every checksum and decode every blo
 $ aura head ticks.aura -n 3          # first rows as tab-separated text
 $ aura bench ticks.aura --threads 3  # time a full read and a block scan; names the SIMD kernels
 $ aura write ticks.csv ticks.aura    # from CSV or another .aura file
+$ aura write --names t,open,high,low,close kline.csv kline.aura   # a CSV without a header line
 $ aura suggest ticks.csv             # what write would choose, and what each relation saves
 $ aura plan export ticks.aura > ticks.plan && aura write monday.csv monday.aura --plan ticks.plan
 ```

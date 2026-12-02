@@ -737,3 +737,13 @@ python bench/mca.py --scratch /dev/shm/x --out bench/results/mca-<commit>       
 
 - **The final run.** Its commit, machines, load and commands:
   <!-- FINAL: source = environment.{git_commit,command,loadavg_at_start,machine} of the final results JSON files -->
+
+## 12. Blind tests: an agent that knows only the repository
+
+Two rounds, each a fresh agent given the repository link and files it had never seen, nothing else; it was to
+write each file as small as it could, read it back and report what tripped it.
+
+| Round | Date | Agent | Files | Result | What tripped it, and what changed |
+|---|---|---|---|---|---|
+| 1 | 2026-12-01 | Sonnet 5.5, default effort | one day of an exchange's public spot trades (5,277,581 rows, CSV, no header line); one hour of another exchange's public order-book updates (1,028,779 rows) | both written and read back exactly, from the docs alone; by hand it beat the automatic plan by 4.9% (trades) and 21% (book updates written plain) | 13 trips: stale version numbers, undocumented predictor names, book-plan edits applied silently, unclear errors, CSV without a header line, a book file taking the update id as its time. Fixed in PR #71; `docs/planner-hints.md` written from it; planner changes followed |
+| 2 | 2026-12-01 | Haiku 5.5, low effort | four public files of one day: perpetual trades (2,746,103 rows), 1 s candles (86,400 rows, no header line), order-book depth (27,610 rows), aggregated trades (457,114 rows) | all four written and read back exactly; its own tuning gained 0.13-0.52% over the automatic plan | the candle CSV has no header line and its loader took the first row as names (86,399 rows read; the `aura` CLI's `--names` / `--no-header` handle this: now shown in the README); how block size, profile and contexts interact, and whether the decode-work rate can be set (no: `profile="small"` is the only switch): now in `docs/planner-hints.md`. The trades file is 52.5 MB mostly because of a random 36-character trade id per row (about 122 random bits, a floor near 42 MB) |
