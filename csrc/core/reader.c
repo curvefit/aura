@@ -1718,10 +1718,7 @@ static int scanner_open(AuraScanner **out, const AuraFile *f, int64_t b0, int64_
     aura_file_deps_mask(f, want_mask, &sc->exec_mask);
 
     int64_t nblocks = b1 - b0;
-    if (nthreads <= 0) { /* as the parallel reads choose: one per CPU */
-        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        nthreads = ncpu > 0 ? (int32_t)ncpu : 4;
-    }
+    if (nthreads <= 0) nthreads = aura_cpu_count(); /* as the parallel reads choose: one per available CPU */
 
     if (nblocks <= 1 || nthreads == 1) {
         sc->ring_cap = 1;

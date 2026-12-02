@@ -10,6 +10,11 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import os
+import subprocess
+import sys
+
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -57,6 +62,8 @@ class _Strict:
         self.held: dict[int, pa.Buffer] = {}
         self.given = 0
         self.nbytes = 0
+        self.live_bytes = 0
+        self.peak_bytes = 0
         self.unknown: list[int] = []
 
     def make(self) -> C.AuraAllocatorC:
@@ -66,11 +73,17 @@ class _Strict:
             self.held[b.address] = b
             self.given += 1
             self.nbytes += nbytes
+            self.live_bytes += nbytes
+            if self.live_bytes > self.peak_bytes:
+                self.peak_bytes = self.live_bytes
             return b.address
 
         def free(_ctx, p):
-            if self.held.pop(p, None) is None:
+            b = self.held.pop(p, None)
+            if b is None:
                 self.unknown.append(p)
+            else:
+                self.live_bytes -= b.size
 
         return C.AuraAllocatorC(C.ALLOC_FN(alloc), C.FREE_FN(free), None)
 
@@ -226,3 +239,288 @@ def test_an_allocator_that_fails_is_an_out_of_memory_error_not_a_crash() -> None
     o.allocator = ctypes.pointer(half)
     assert lib.aura_read(f, ctypes.byref(o), ctypes.byref(r)) != 0 and not r.value
     lib.aura_file_close(f)
+
+
+def _arrow_buffer_bytes(t: pa.Table) -> int:
+    seen: set[tuple[int, int]] = set()
+    for col in t.columns:
+        for chunk in col.chunks:
+            for b in chunk.buffers():
+                if b is not None and b.size:
+                    seen.add((b.address, b.size))
+    return sum(sz for _, sz in seen)
+
+
+def test_out_text_frees_gathered_id_buffers(monkeypatch) -> None:
+    """Gathering a multi-value text column under a filter/window frees its temporary id and null arrays rather than
+    keeping them pinned on the result until the result is dropped."""
+    t = _table(60_000)
+    data = aura.write_bytes(t)
+    strict = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+    got = aura.read(data, columns=["note"], where={"venue": "X"}, as_arrow=True)
+    n = got.num_rows
+    assert n > 10_000
+    # Output holds only offsets + bytes + validity (plus 64-byte alignment padding), NOT a 4*n gathered id buffer
+    # or 1*n gathered null-byte buffer pinned on r->mem.
+    actual = _arrow_buffer_bytes(got)
+    assert strict.live_bytes < actual + 2 * n, (strict.live_bytes, actual, n)
+    del got
+    gc.collect()
+    assert not strict.held and not strict.unknown
+
+
+def test_const_text_plain_and_flat_book_parallel(monkeypatch) -> None:
+    """Constant non-null dictionary text fills offsets and tiled bytes in parallel on both plain tables and flat
+    books (single-entry dicts, multi-entry dicts constant over a window, empty strings, large strings, fixed binary)
+    without repeating a 4-byte-per-row dictionary id buffer."""
+    n = 150_000  # > 2 * TEXT_CHUNK (131,072) so the parallel worker path runs
+    ts = 1_700_000_000_000 + np.arange(n, dtype=np.int64) * 10
+    plain = pa.table({
+        "ts": pa.array(ts, pa.timestamp("ms")),
+        "ex": pa.array(["bybit"] * n, pa.string()),
+        "empty": pa.array([""] * n, pa.string()),
+        "big": pa.array(["BTCUSDT"] * n, pa.large_string()),
+        "fix": pa.array([b"01234567"] * n, pa.binary(8)),
+    })
+    pdata = aura.write_bytes(plain)
+    for thr in (1, 4):
+        got = aura.read(pdata, as_arrow=True, threads=thr)
+        assert got.equals(plain), thr
+
+    # Flat update book with 4 levels/message (35k messages -> 140k level rows, triggers long_runs)
+    np_msg, k_per = 35_000, 4
+    nc = np_msg * k_per
+    m = np.repeat(np.arange(np_msg, dtype=np.int64), k_per)
+    sym = np.where(m < np_msg // 2, "BTCUSDT", "ETHUSDT")
+    book = pa.table({
+        "ts": pa.array(1_700_000_000_000 + m * 100, pa.timestamp("ms")),
+        "ex": pa.array(["bybit"] * nc, pa.string()),
+        "sym": pa.array(sym, pa.string()),
+        "side": pa.array(np.where(np.arange(nc) % k_per < 2, "bid", "ask"), pa.string()),
+        "price": pa.array(100.0 + (np.arange(nc) % k_per) * 0.5, pa.float64()),
+        "qty": pa.array(1.0 + (np.arange(nc) % 7), pa.float64()),
+    })
+    bdata = aura.write_book(None, book)
+    for thr in (1, 4):
+        got = aura.read(bdata, as_arrow=True, threads=thr)
+        assert got.equals(book), thr
+        # Window covering only the first half: sym has 2 dict entries but is constant over the kept messages
+        w_end = 1_700_000_000_000 + (np_msg // 2 - 1) * 100
+        wgot = aura.read(bdata, start=1_700_000_000_000, end=w_end, as_arrow=True, threads=thr)
+        assert wgot.equals(book.slice(0, (np_msg // 2) * k_per)), thr
+
+    # Reading the constant axis-0 string column alone must not allocate a 4*nc repeated dictionary id buffer
+    strict = _Strict()
+    monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+    ex_only = aura.read(bdata, columns=["ex"], as_arrow=True, threads=4)
+    assert ex_only.equals(book.select(["ex"]))
+    # Expected allocations: message counts (2*8*np) + axis-0 ids (4*np) + fgrp (nc) + offsets (4*(nc+1)) + bytes (5*nc)
+    # Without out_const_text, out_repeated allocates an extra 4*nc repeated id buffer (~560 KB).
+    want_max = 2 * 8 * np_msg + 4 * np_msg + nc + 4 * (nc + 1) + 5 * nc + 32 * 256
+    assert strict.nbytes <= want_max, (strict.nbytes, want_max)
+    del ex_only
+    gc.collect()
+    assert not strict.held and not strict.unknown
+
+
+@pytest.mark.parametrize("pair", [
+    ("bid", "ask"),
+    ("buy", "sell"),
+    ("", "ask"),
+    ("long_bid_side_label_01", "long_ask_side_label_02"),
+])
+def test_side_text_parallel_equal_and_variable_widths(pair) -> None:
+    """Derived side text handles equal-length, unequal-length, empty, and >16-byte labels identically on 1 and 4
+    threads across chunk boundaries (> 2 * TEXT_CHUNK rows)."""
+    np_msg, k_per = 35_000, 4
+    nc = np_msg * k_per
+    m = np.repeat(np.arange(np_msg, dtype=np.int64), k_per)
+    side_vals = np.where((np.arange(nc) % k_per) < 2, pair[0], pair[1])
+    book = pa.table({
+        "ts": pa.array(1_700_000_000_000 + m * 100, pa.timestamp("ms")),
+        "side": pa.array(side_vals, pa.string()),
+        "price": pa.array(100.0 + (np.arange(nc) % k_per) * 0.5, pa.float64()),
+        "qty": pa.array(1.0 + (np.arange(nc) % 5), pa.float64()),
+    })
+    bdata = aura.write_book(None, book)
+    for thr in (1, 4):
+        got = aura.read(bdata, columns=["side", "price"], as_arrow=True, threads=thr)
+        assert got.equals(book.select(["side", "price"])), (pair, thr)
+
+
+def test_flat_book_long_runs_skips_fmsg_at_three_levels_per_message(monkeypatch) -> None:
+    """Update books with >= 3 levels/message (e.g. 4 levels/msg) take the long_runs path and avoid allocating an
+    8-byte-per-row message index array, while producing identical output on 1 and 4 threads."""
+    np_msg, k_per = 35_000, 4
+    nc = np_msg * k_per
+    m = np.repeat(np.arange(np_msg, dtype=np.int64), k_per)
+    book = pa.table({
+        "ts": pa.array(1_700_000_000_000 + m * 100, pa.timestamp("ms")),
+        "seq": pa.array(m * 3 + 7, pa.int64()),
+        "side": pa.array(np.where(np.arange(nc) % k_per < 2, "bid", "ask"), pa.string()),
+        "price": pa.array(100.0 + (np.arange(nc) % k_per) * 0.5, pa.float64()),
+        "qty": pa.array(1.0 + (np.arange(nc) % 5), pa.float64()),
+    })
+    bdata = aura.write_book(None, book)
+    for thr in (1, 4):
+        strict = _Strict()
+        monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+        got = aura.read(bdata, columns=["ts", "price"], as_arrow=True, threads=thr)
+        assert got.equals(book.select(["ts", "price"])), thr
+        # Without long_runs (threshold 8*np), fmsg adds an extra 8*nc = 1.12 MB temporary allocation.
+        # With long_runs: counts (2*8*np) + ts_msg (8*np) + price (8*nc) + fgrp (nc) + ts_out (8*nc).
+        want_max = 3 * 8 * np_msg + 2 * 8 * nc + nc + 64 * 256
+        assert strict.nbytes <= want_max, (thr, strict.nbytes, want_max)
+        del got
+        gc.collect()
+        assert not strict.held and not strict.unknown
+
+
+@pytest.mark.parametrize("missing", ["none", "nan", "null"])
+def test_wide_snapshot_book_fused_read_and_single_slab(monkeypatch, missing: str) -> None:
+    """Fused block-by-block wide snapshot reads decode each block into small per-thread scratch and scatter into one
+    level slab, avoiding a full-file intermediate child array and 100 separate per-column allocations."""
+    np_msg, depth = 12_000, 25
+    rng = np.random.default_rng(17)
+    cols: dict[str, Any] = {
+        "exchange": pa.array(["bybit"] * np_msg, pa.string()),
+        "timestamp": pa.array(1_700_000_000_000 + np.arange(np_msg, dtype=np.int64) * 50, pa.timestamp("us")),
+    }
+    mid = 1000.0 + np.cumsum(rng.integers(-2, 3, np_msg)) * 0.1
+    bid_n = np.full(np_msg, depth) if missing == "none" else rng.integers(15, depth + 1, np_msg)
+    ask_n = np.full(np_msg, depth) if missing == "none" else rng.integers(15, depth + 1, np_msg)
+    for lv in range(depth):
+        bp = np.round(mid - (lv + 1) * 0.1, 1)
+        bq = np.round(1.0 + rng.integers(1, 50, np_msg) * 0.01, 2)
+        ap = np.round(mid + (lv + 1) * 0.1, 1)
+        aq = np.round(1.0 + rng.integers(1, 50, np_msg) * 0.01, 2)
+        if missing == "nan":
+            bp = np.where(lv < bid_n, bp, np.nan)
+            bq = np.where(lv < bid_n, bq, np.nan)
+            ap = np.where(lv < ask_n, ap, np.nan)
+            aq = np.where(lv < ask_n, aq, np.nan)
+            cols[f"bids[{lv}].price"] = pa.array(bp, pa.float64())
+            cols[f"bids[{lv}].amount"] = pa.array(bq, pa.float64())
+            cols[f"asks[{lv}].price"] = pa.array(ap, pa.float64())
+            cols[f"asks[{lv}].amount"] = pa.array(aq, pa.float64())
+        elif missing == "null":
+            cols[f"bids[{lv}].price"] = pa.array(bp, pa.float64(), mask=(lv >= bid_n))
+            cols[f"bids[{lv}].amount"] = pa.array(bq, pa.float64(), mask=(lv >= bid_n))
+            cols[f"asks[{lv}].price"] = pa.array(ap, pa.float64(), mask=(lv >= ask_n))
+            cols[f"asks[{lv}].amount"] = pa.array(aq, pa.float64(), mask=(lv >= ask_n))
+        else:
+            cols[f"bids[{lv}].price"] = pa.array(bp, pa.float64())
+            cols[f"bids[{lv}].amount"] = pa.array(bq, pa.float64())
+            cols[f"asks[{lv}].price"] = pa.array(ap, pa.float64())
+            cols[f"asks[{lv}].amount"] = pa.array(aq, pa.float64())
+    tbl = pa.table(cols)
+    bdata = aura.write_book(None, tbl, block_size=2048)
+    assert aura.info(bdata)["blocks"] >= 6
+
+    for thr in (1, 4):
+        strict = _Strict()
+        monkeypatch.setattr(aura, "_pool_allocator", strict.make)
+        got = aura.read(bdata, as_arrow=True, threads=thr)
+        assert got.schema.equals(tbl.schema), (missing, thr)
+        for name in tbl.column_names:
+            gc_col, tc_col = got[name].combine_chunks(), tbl[name].combine_chunks()
+            if pa.types.is_floating(tc_col.type):
+                gn = gc_col.to_numpy(zero_copy_only=False)
+                tn = tc_col.to_numpy(zero_copy_only=False)
+                assert np.array_equal(gn, tn, equal_nan=True), (missing, thr, name)
+                assert gc_col.is_null().equals(tc_col.is_null()), (missing, thr, name)
+            else:
+                assert gc_col.equals(tc_col), (missing, thr, name)
+        _inside(got, strict)
+        # Single-slab level output + small per-thread child scratch: far fewer allocations than 100 level columns
+        # and peak memory well below output (~9.6 MB) + full-file intermediate levels (~9.6 MB).
+        if missing != "null":
+            assert strict.given <= 20, (missing, thr, strict.given)
+        if thr == 1:
+            out_bytes = np_msg * depth * 4 * 8
+            # Peak without read_wide_fused is >= 2 * out_bytes (~19.2 MB); with fusion it is ~out_bytes + 1 block (~11.5 MB).
+            assert strict.peak_bytes < int(out_bytes * 1.45), (missing, strict.peak_bytes, out_bytes)
+        del got
+        gc.collect()
+        assert not strict.held and not strict.unknown
+
+    # Partial column subset and ticks mode (as_float=False) also match the unfused reference path
+    sub = ["timestamp", "bids[0].price", "asks[24].amount"]
+    sub_got = aura.read(bdata, columns=sub, as_arrow=True, threads=4)
+    for name in sub:
+        gc_col, tc_col = sub_got[name].combine_chunks(), tbl[name].combine_chunks()
+        if pa.types.is_floating(tc_col.type):
+            assert np.array_equal(gc_col.to_numpy(zero_copy_only=False), tc_col.to_numpy(zero_copy_only=False), equal_nan=True)
+            assert gc_col.is_null().equals(tc_col.is_null())
+        else:
+            assert gc_col.equals(tc_col)
+    ticks_1 = aura.read(bdata, as_arrow=True, as_float=False, threads=1)
+    ticks_4 = aura.read(bdata, as_arrow=True, as_float=False, threads=4)
+    assert ticks_1.equals(ticks_4)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux sched_getaffinity check")
+def test_default_threads_respects_linux_cpu_affinity() -> None:
+    """When threads=0 (automatic), the core uses the process's CPU affinity mask rather than all online CPUs."""
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 2:
+        pytest.skip("host exposes fewer than 2 CPUs")
+    t = _table(20_000)
+    data = aura.write_bytes(t, block_size=2048)
+    assert aura.info(data)["blocks"] >= 8
+    script = (
+        "import os, aura\n"
+        f"os.sched_setaffinity(0, {{{cpus[0]}}})\n"
+        "def nth():\n"
+        "    for ln in open('/proc/self/status'):\n"
+        "        if ln.startswith('Threads:'): return int(ln.split()[1])\n"
+        "data = open(os.environ['AURA_TEST_FILE'], 'rb').read()\n"
+        "b = nth()\n"
+        "r = aura.read(data, as_arrow=True, threads=0)\n"
+        "a = nth()\n"
+        "assert r.num_rows == 20000 and a == b, (b, a)\n"
+    )
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".aura") as tf:
+        tf.write(data)
+        tf.flush()
+        env = dict(os.environ, AURA_TEST_FILE=tf.name)
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(aura.__file__)) + (
+            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+        )
+        res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr + res.stdout
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc/self/smaps THP check")
+def test_linux_mimalloc_pool_disables_hugepage_advice(monkeypatch) -> None:
+    """On Linux with PyArrow's mimalloc pool, >= 1 MiB result buffers are advised MADV_NOHUGEPAGE so faulting them
+    on fragmented RAM does not trigger synchronous kernel compaction stalls."""
+    if pa.default_memory_pool().backend_name != "mimalloc":
+        pytest.skip("default Arrow pool is not mimalloc")
+    try:
+        defrag = open("/sys/kernel/mm/transparent_hugepage/defrag").read()
+    except OSError:
+        defrag = ""
+    if "[never]" in defrag or "[defer]" in defrag:
+        pytest.skip(f"THP defrag does not synchronously compact madvise VMAs: {defrag.strip()}")
+    monkeypatch.setattr(aura, "_POOL_MIN_BYTES", POOL_MIN_BYTES)
+    n = 200_000  # 1.6 MiB per float64/int64 column (> 1 MiB threshold)
+    t = _table(n)
+    data = aura.write_bytes(t)
+    got = aura.read(data, as_arrow=True)
+    buf = got["px"].chunks[0].buffers()[1]
+    addr = buf.address
+    vmflags = None
+    with open("/proc/self/smaps") as f:
+        in_vma = False
+        for line in f:
+            if "-" in line[:30] and " " in line:
+                lo, hi = (int(x, 16) for x in line.split()[0].split("-"))
+                in_vma = lo <= addr < hi
+            elif in_vma and line.startswith("VmFlags:"):
+                vmflags = set(line.split()[1:])
+                break
+    assert vmflags is not None, f"VMA for {hex(addr)} not found in /proc/self/smaps"
+    assert "nh" in vmflags and "hg" not in vmflags, vmflags

@@ -4,7 +4,12 @@
 #ifndef AURA_CORE_INTERNAL_H
 #define AURA_CORE_INTERNAL_H
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1 /* sysconf(_SC_NPROCESSORS_ONLN) is outside POSIX */
 #endif
@@ -17,6 +22,9 @@
 #include <math.h>
 #include <stdarg.h>
 #include <pthread.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

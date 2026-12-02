@@ -364,3 +364,17 @@ static inline HistEnt *hht_find(HistHT *h, uint64_t k) {
         i = (i + 1) & h->mask;
     }
 }
+
+/* CPUs this process is allowed to run on (respects Linux affinity masks / taskset / container limits) */
+static int32_t aura_cpu_count(void) {
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) == 0) {
+        int n = CPU_COUNT(&set);
+        if (n > 0) return (int32_t)n;
+    }
+#endif
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    return ncpu > 0 ? (int32_t)ncpu : 4;
+}

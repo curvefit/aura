@@ -67,10 +67,7 @@ static void *pool_thread_main(void *unused) {
 
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads) {
     if (nitems <= 0) return;
-    if (nthreads <= 0) {
-        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        nthreads = ncpu > 0 ? (int32_t)ncpu : 4;
-    }
+    if (nthreads <= 0) nthreads = aura_cpu_count();
     if (nthreads > nitems) nthreads = (int32_t)nitems;
     if (nthreads > 64) nthreads = 64;
     if (nthreads <= 1) {

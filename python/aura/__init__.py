@@ -27,7 +27,9 @@ from __future__ import annotations
 import ctypes
 import datetime as _dt
 import decimal as _decimal
+import mmap as _mmap
 import os
+import sys
 import uuid as _uuid
 from ctypes import POINTER, byref, c_char_p, c_int64, c_uint8, c_uint32, c_void_p
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -1186,12 +1188,34 @@ def _pool_allocator() -> Any:
     process: its two callbacks and the buffers it has given."""
     if not _POOL:
         held: dict[int, Any] = {}
+        madvise, nohuge, pgmask = None, getattr(_mmap, "MADV_NOHUGEPAGE", 0), 0
+        if sys.platform == "linux" and nohuge:
+            defrag = ""
+            try:
+                with open("/sys/kernel/mm/transparent_hugepage/defrag") as _f:
+                    defrag = _f.read()
+            except OSError:
+                pass
+            if "[never]" not in defrag and "[defer]" not in defrag:
+                try:
+                    _libc = ctypes.CDLL(None)
+                    _libc.madvise.argtypes = [c_void_p, ctypes.c_size_t, ctypes.c_int]
+                    _libc.madvise.restype = ctypes.c_int
+                    pgmask = os.sysconf("SC_PAGE_SIZE") - 1
+                    madvise = _libc.madvise
+                except (OSError, ValueError):
+                    madvise = None
 
         def alloc(_ctx: Any, nbytes: int) -> int | None:
             try:
                 b = pa.allocate_buffer(nbytes)
             except Exception:  # out of memory: NULL to the core, which reports it
                 return None
+            # PyArrow's default mimalloc backend marks OS segments MADV_HUGEPAGE; on Linux with THP
+            # defrag=madvise, faulting large buffers on fragmented RAM causes synchronous compaction stalls.
+            if madvise is not None and nbytes >= (1 << 20) and pa.default_memory_pool().backend_name == "mimalloc":
+                a = b.address & ~pgmask
+                madvise(a, (b.address + nbytes - a + pgmask) & ~pgmask, nohuge)
             held[b.address] = b
             return b.address
 
