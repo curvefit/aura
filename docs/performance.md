@@ -456,9 +456,28 @@ B4 table P2-a, "after")
 
 The final run's numbers, every update book, one pinned core:
 
-| Book | Stage | Cycles per row | Instructions per row | IPC | Branch misses per row |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-<!-- FINAL: source = results JSON files.<id>.book_columns.formats.aura: decode.cycles (decode), replay_batched.{cycles,instructions,branch_misses} (apply, batched), replay_one_by_one (apply, one by one); IPC = instructions / cycles of the same entry; top of book: files.<id>.timing_1t.full.aura.counters of a depth=1 read (not yet a key of run.py: to be added or measured with bench/book_step.py) -->
+| Book | Stage | Cycles per row | Instructions per row | IPC | Branch misses per row | Load |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| t03 | decode | 35.69 | 91.42 | 2.56 | 0.116 | 13.8 |
+| t03 | apply, batched | 4.41 | 12.14 | 2.75 | 0.014 | 13.8 |
+| t03 | apply, one by one | 4.90 | 24.24 | 4.95 | 0.016 | 13.8 |
+| t12 | decode | 34.21 | 92.17 | 2.69 | 0.113 | 16.5 |
+| t12 | apply, batched | 4.50 | 12.70 | 2.82 | 0.019 | 16.5 |
+| t12 | apply, one by one | 5.09 | 24.38 | 4.78 | 0.022 | 16.5 |
+| t19 | decode | 54.65 | 109.11 | 2.00 | 0.145 | 15.8 |
+| t19 | apply, batched | 4.49 | 12.28 | 2.74 | 0.010 | 15.8 |
+| t19 | apply, one by one | 5.78 | 24.75 | 4.28 | 0.024 | 15.8 |
+| private book feed D (hold-out) | decode | 51.05 | 105.78 | 2.07 | 0.588 | 9.2 |
+| private book feed D (hold-out) | apply, batched | 3.78 | 11.41 | 3.02 | 0.002 | 9.2 |
+| private book feed D (hold-out) | apply, one by one | 5.39 | 24.89 | 4.61 | 0.016 | 9.2 |
+
+Commit 10c9a50 (t03, t12, t19) and 0fa9639 (private book feed D; same core code for these stages), `bench/book_step.c`
+inside `bench/run.py`'s `book` stage, one pinned core, median of 7 rounds, load average at the start beside each.
+The private tuning books (private feed A, B) and private book feed E have no figures here: `book_step` stops when
+the optimised DBN loop it also times refuses a book whose price span is 32,768 ticks or more (`replay_mbo_fast`
+returns -2; their spans are 779,136 and 14,999,991 ticks), and with it the Aura figures of that run are lost. The
+hold-out set's public books (h01-h05) have no book roles in the set file and were not measured here. The
+depth-1 read of the table above was not measured again.
 
 ## 5. Port analysis of the hot loops (llvm-mca)
 
@@ -675,7 +694,13 @@ The final run:
 
 | Book | Aura bytes | DBN bytes | Aura batched cycles | Aura one by one cycles | DBN plain cycles | DBN optimised cycles |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-<!-- FINAL: source = results JSON files.<id>.book_columns.formats.{aura,dbn}: memory_bytes_per_update, replay_batched.cycles, replay_one_by_one.cycles, dbn.replay_batched_optimised.cycles -->
+| t03 | 7.09 | 56.00 | 4.41 | 4.90 | 24.32 | 21.87 |
+| t12 | 7.48 | 56.00 | 4.50 | 5.09 | 23.13 | 22.21 |
+| t19 | 8.49 | 56.00 | 4.49 | 5.78 | 37.01 | 30.58 |
+| private book feed D (hold-out) | 6.30 | 56.00 | 3.78 | 5.39 | 19.86 | 20.03 |
+
+Same runs as section 4. On the wide snapshot tables in their book form (t07, t11, t20) the batched apply runs 4.3
+to 7.0 cycles per update row against 23 to 123 for the plain DBN loop over their records.
 
 ## 9. Where Aura loses
 
