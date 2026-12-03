@@ -155,12 +155,17 @@ fn user_errors_exit_1_with_a_message_and_no_panic() {
     std::fs::write(&text, "not an aura file").unwrap();
     let good = flat_file(&d);
     let missing = d.join("missing.aura");
+    let not_found = if cfg!(windows) {
+        "cannot find the file"
+    } else {
+        "No such file or directory"
+    };
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (vec![], "missing command"),
         (vec!["frob"], "unknown command 'frob'"),
         (vec!["info"], "'info' needs a file"),
-        (vec!["info", s(&missing)], "No such file or directory"),
-        (vec!["verify", s(&missing)], "No such file or directory"),
+        (vec!["info", s(&missing)], not_found),
+        (vec!["verify", s(&missing)], not_found),
         (vec!["info", s(&d)], "is a directory"),
         (vec!["info", s(&text)], "not an Aura file"),
         (

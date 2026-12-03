@@ -244,7 +244,10 @@ for k in range(8):
     w.write({"ts": np.arange(k * 1000, (k + 1) * 1000), "v": np.arange(1000) * k})
 sys.stdout.write("written\\n")
 sys.stdout.flush()
-os.kill(os.getpid(), signal.SIGKILL)
+if hasattr(signal, "SIGKILL"):
+    os.kill(os.getpid(), signal.SIGKILL)
+else:
+    os._exit(99)
 """
 
 
@@ -259,7 +262,7 @@ def test_killed_abandoned_and_failed_writers_leave_the_target_alone(tmp_path: Pa
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(aura.__file__).parent.parent),
                                                         os.environ.get("PYTHONPATH", "")]))
     r = subprocess.run([sys.executable, "-c", _KILLED_WRITER, str(p)], env=env, capture_output=True, text=True)
-    assert r.returncode == -9 and r.stdout == "written\n", (r.returncode, r.stdout, r.stderr)
+    assert r.returncode in (-9, 99) and r.stdout == "written\n", (r.returncode, r.stdout, r.stderr)
     assert p.read_bytes() == old
     left = sorted(x.name for x in tmp_path.iterdir())
     assert len(left) == 2 and left[1] == "a.aura" and left[0].startswith(".a.aura.aura-tmp-"), left

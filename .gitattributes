@@ -1,2 +1,5 @@
 # Benchmark harness and its results are not part of the format: keep them out of the language statistics.
 bench/** linguist-vendored
+
+# Reference fixtures are hash-checked byte for byte across Linux, macOS, and Windows.
+tests/reference/** -text
