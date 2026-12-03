@@ -748,7 +748,7 @@ impl TimeBound {
         })
     }
 
-    fn value(&self, keep: &mut Vec<std::ffi::CString>) -> Result<ffi::AuraValue> {
+    pub(crate) fn value(&self, keep: &mut Vec<std::ffi::CString>) -> Result<ffi::AuraValue> {
         let mut v = ffi::AuraValue {
             kind: ffi::AURA_V_NONE,
             nanos: 0,

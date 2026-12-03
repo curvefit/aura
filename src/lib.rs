@@ -86,6 +86,11 @@
 #[doc(hidden)]
 pub mod ffi;
 
+/// Arrow schema inference and streaming `RecordBatch` scanner over Aura files
+/// (enabled with the `arrow` feature).
+#[cfg(feature = "arrow")]
+pub mod arrow_bridge;
+
 mod batch;
 mod error;
 mod port_revert;

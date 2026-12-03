@@ -1,0 +1,804 @@
+//! Arrow schema inference and streaming [`RecordBatch`] scanning over Aura files.
+//!
+//! Enabled via the `arrow` Cargo feature (also implied by `parquet`). Used directly by Rust
+//! callers and by the DataFusion `TableProvider` in `integrations/datafusion/`.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::Arc;
+
+use arrow_array::{
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
+    DurationMicrosecondArray, DurationMillisecondArray, DurationNanosecondArray,
+    DurationSecondArray, FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
+    LargeStringArray, NullArray, RecordBatch, StringArray, Time32MillisecondArray,
+    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
+    UInt32Array, UInt64Array, UInt8Array,
+};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+
+use crate::error::{check_last, Error, Result};
+use crate::ffi;
+use crate::read::{predicates, File, FilterValue, TimeBound, MAX_DEPTH};
+
+/// Convert an Aura logical type descriptor into an Arrow [`DataType`].
+pub fn aura_logical_to_arrow(l: &ffi::AuraLogical) -> Result<DataType> {
+    let unit = match l.unit {
+        0 => TimeUnit::Second,
+        1 => TimeUnit::Millisecond,
+        2 => TimeUnit::Microsecond,
+        _ => TimeUnit::Nanosecond,
+    };
+    Ok(match l.type_ {
+        ffi::AURA_T_NULL => DataType::Null,
+        ffi::AURA_T_BOOL => DataType::Boolean,
+        ffi::AURA_T_INT8 => DataType::Int8,
+        ffi::AURA_T_INT16 => DataType::Int16,
+        ffi::AURA_T_INT32 => DataType::Int32,
+        ffi::AURA_T_INT64 => DataType::Int64,
+        ffi::AURA_T_UINT8 => DataType::UInt8,
+        ffi::AURA_T_UINT16 => DataType::UInt16,
+        ffi::AURA_T_UINT32 => DataType::UInt32,
+        ffi::AURA_T_UINT64 => DataType::UInt64,
+        ffi::AURA_T_FLOAT16 => DataType::Float16,
+        ffi::AURA_T_FLOAT32 => DataType::Float32,
+        ffi::AURA_T_FLOAT64 => DataType::Float64,
+        ffi::AURA_T_DATE32 => DataType::Date32,
+        ffi::AURA_T_DATE64 => DataType::Date64,
+        ffi::AURA_T_TIME32 => DataType::Time32(unit),
+        ffi::AURA_T_TIME64 => DataType::Time64(unit),
+        ffi::AURA_T_TIMESTAMP => {
+            let tz_bytes: Vec<u8> =
+                l.tz.iter()
+                    .take_while(|&&c| c != 0)
+                    .map(|&c| c as u8)
+                    .collect();
+            let tz = if tz_bytes.is_empty() {
+                None
+            } else {
+                Some(Arc::from(String::from_utf8_lossy(&tz_bytes).as_ref()))
+            };
+            DataType::Timestamp(unit, tz)
+        }
+        ffi::AURA_T_DURATION => DataType::Duration(unit),
+        ffi::AURA_T_DECIMAL => DataType::Decimal128(l.dec_precision, l.dec_scale as i8),
+        ffi::AURA_T_STRING => DataType::Utf8,
+        ffi::AURA_T_BINARY => DataType::Binary,
+        ffi::AURA_T_FIXED_BINARY => DataType::FixedSizeBinary(l.fixed_width as i32),
+        ffi::AURA_T_UUID => DataType::FixedSizeBinary(16),
+        _ => DataType::Binary,
+    })
+}
+
+/// Infer the Arrow [`SchemaRef`] of an open Aura [`File`] without decoding any data blocks.
+///
+/// When `depth` is `Some(k)` (`1..=64`), returns the top-`k` order-book snapshot schema
+/// (the time column if present, plus fixed-size list columns `bid_px`, `bid_qty`, `ask_px`, `ask_qty`).
+pub fn file_arrow_schema(file: &File, depth: Option<usize>) -> Result<SchemaRef> {
+    let sc = unsafe { ffi::aura_file_schema(file.raw_ptr()) };
+    if sc.is_null() {
+        return Err(Error::custom("aura_file_schema returned null"));
+    }
+    let sc_ref = unsafe { &*sc };
+
+    if let Some(k) = depth {
+        if k == 0 || k > MAX_DEPTH {
+            return Err(Error::custom(format!(
+                "depth must be between 1 and {MAX_DEPTH}, got {k}"
+            )));
+        }
+        if sc_ref.num_groups == 0 {
+            return Err(Error::custom(
+                "depth= requires an Aura order-book file (written with Schema::book / write_book)",
+            ));
+        }
+        let mut fields = Vec::with_capacity(5);
+        if sc_ref.ts_column >= 0 && (sc_ref.ts_column as usize) < sc_ref.num_columns as usize {
+            let tc = &sc_ref.columns[sc_ref.ts_column as usize];
+            let tname = unsafe { CStr::from_ptr(tc.name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let tdt = aura_logical_to_arrow(&tc.logical)?;
+            fields.push(Field::new(
+                tname,
+                tdt,
+                (tc.column_flags & ffi::AURA_COL_NULLABLE) != 0,
+            ));
+        }
+        let item = Arc::new(Field::new("item", DataType::Float64, false));
+        let list_dt = DataType::FixedSizeList(item, k as i32);
+        for name in ["bid_px", "bid_qty", "ask_px", "ask_qty"] {
+            fields.push(Field::new(name, list_dt.clone(), false));
+        }
+        return Ok(Arc::new(Schema::new(fields)));
+    }
+
+    let ncols = sc_ref.num_columns as usize;
+    let nderived = sc_ref.num_derived as usize;
+    let mut entries: Vec<(u32, Field)> = Vec::with_capacity(ncols + nderived);
+    for c in sc_ref.columns.iter().take(ncols) {
+        if (c.role & ffi::AURA_ROLE_HIDDEN) != 0 {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(c.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let dt = aura_logical_to_arrow(&c.logical)?;
+        let nullable = (c.column_flags & ffi::AURA_COL_NULLABLE) != 0;
+        entries.push((c.position, Field::new(name, dt, nullable)));
+    }
+    for i in 0..nderived {
+        let d_ptr = unsafe { ffi::aura_file_derived(file.raw_ptr(), i as u32) };
+        if d_ptr.is_null() {
+            continue;
+        }
+        let d = unsafe { &*d_ptr };
+        let name = unsafe { CStr::from_ptr(d.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        let (dt, nullable) = if (d.role & ffi::AURA_ROLE_MASK) == ffi::AURA_ROLE_SIDE {
+            (aura_logical_to_arrow(&d.logical)?, false)
+        } else {
+            let src = &sc_ref.columns[d.column as usize];
+            (aura_logical_to_arrow(&src.logical)?, d.missing == 1)
+        };
+        entries.push((d.position, Field::new(name, dt, nullable)));
+    }
+    entries.sort_by_key(|(pos, _)| *pos);
+    let fields: Vec<Field> = entries.into_iter().map(|(_, f)| f).collect();
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+/// Name of the file's designated time column (the column `start`/`end` range pushdown applies to).
+pub fn file_time_column(file: &File) -> Option<String> {
+    let sc = unsafe { ffi::aura_file_schema(file.raw_ptr()) };
+    if sc.is_null() {
+        return None;
+    }
+    let sc_ref = unsafe { &*sc };
+    if sc_ref.ts_column < 0 || (sc_ref.ts_column as usize) >= sc_ref.num_columns as usize {
+        return None;
+    }
+    let tc = &sc_ref.columns[sc_ref.ts_column as usize];
+    Some(
+        unsafe { CStr::from_ptr(tc.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Convert one Aura C output column (`AuraArrayOut`) into an Arrow [`ArrayRef`].
+pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<ArrayRef> {
+    let n = col.length as usize;
+    let nulls = if col.validity.is_null() || col.null_count == 0 {
+        None
+    } else {
+        let nb = n.div_ceil(8);
+        let bytes = unsafe { std::slice::from_raw_parts(col.validity, nb) };
+        Some(NullBuffer::new(BooleanBuffer::new(
+            Buffer::from_slice_ref(bytes),
+            0,
+            n,
+        )))
+    };
+
+    if col.list_size > 0 {
+        let k = col.list_size as usize;
+        let total = n * k;
+        let child: ArrayRef = if col.values_type == ffi::AURA_T_FLOAT64 {
+            let s = if total > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const f64, total) }
+            } else {
+                &[]
+            };
+            Arc::new(Float64Array::new(ScalarBuffer::from(s.to_vec()), None))
+        } else {
+            let s = if total > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const i64, total) }
+            } else {
+                &[]
+            };
+            Arc::new(Int64Array::new(ScalarBuffer::from(s.to_vec()), None))
+        };
+        let field = Arc::new(Field::new("item", child.data_type().clone(), false));
+        return Ok(Arc::new(
+            FixedSizeListArray::try_new(field, k as i32, child, nulls)
+                .map_err(|e| Error::custom(format!("fixed_size_list build failed: {e}")))?,
+        ));
+    }
+
+    macro_rules! prim_arr {
+        ($arr_ty:ty, $prim:ty) => {{
+            let slice = if n > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const $prim, n) }
+            } else {
+                &[]
+            };
+            Arc::new(<$arr_ty>::new(ScalarBuffer::from(slice.to_vec()), nulls)) as ArrayRef
+        }};
+    }
+
+    Ok(match dt {
+        DataType::Null => Arc::new(NullArray::new(n)),
+        DataType::Boolean => {
+            let nb = n.div_ceil(8);
+            let bytes = if nb > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const u8, nb) }
+            } else {
+                &[]
+            };
+            Arc::new(BooleanArray::new(
+                BooleanBuffer::new(Buffer::from_slice_ref(bytes), 0, n),
+                nulls,
+            ))
+        }
+        DataType::Int8 => prim_arr!(Int8Array, i8),
+        DataType::Int16 => prim_arr!(Int16Array, i16),
+        DataType::Int32 => prim_arr!(Int32Array, i32),
+        DataType::Int64 => prim_arr!(Int64Array, i64),
+        DataType::UInt8 => prim_arr!(UInt8Array, u8),
+        DataType::UInt16 => prim_arr!(UInt16Array, u16),
+        DataType::UInt32 => prim_arr!(UInt32Array, u32),
+        DataType::UInt64 => prim_arr!(UInt64Array, u64),
+        DataType::Float16 => prim_arr!(Float16Array, half::f16),
+        DataType::Float32 => prim_arr!(Float32Array, f32),
+        DataType::Float64 => prim_arr!(Float64Array, f64),
+        DataType::Date32 => prim_arr!(Date32Array, i32),
+        DataType::Date64 => prim_arr!(Date64Array, i64),
+        DataType::Time32(TimeUnit::Second) => prim_arr!(Time32SecondArray, i32),
+        DataType::Time32(TimeUnit::Millisecond) => prim_arr!(Time32MillisecondArray, i32),
+        DataType::Time64(TimeUnit::Microsecond) => prim_arr!(Time64MicrosecondArray, i64),
+        DataType::Time64(TimeUnit::Nanosecond) => prim_arr!(Time64NanosecondArray, i64),
+        DataType::Timestamp(u, tz) => {
+            let slice = if n > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const i64, n) }
+            } else {
+                &[]
+            };
+            let sb = ScalarBuffer::from(slice.to_vec());
+            match u {
+                TimeUnit::Second => {
+                    Arc::new(TimestampSecondArray::new(sb, nulls).with_timezone_opt(tz.clone()))
+                }
+                TimeUnit::Millisecond => Arc::new(
+                    TimestampMillisecondArray::new(sb, nulls).with_timezone_opt(tz.clone()),
+                ),
+                TimeUnit::Microsecond => Arc::new(
+                    TimestampMicrosecondArray::new(sb, nulls).with_timezone_opt(tz.clone()),
+                ),
+                TimeUnit::Nanosecond => {
+                    Arc::new(TimestampNanosecondArray::new(sb, nulls).with_timezone_opt(tz.clone()))
+                }
+            }
+        }
+        DataType::Duration(u) => match u {
+            TimeUnit::Second => prim_arr!(DurationSecondArray, i64),
+            TimeUnit::Millisecond => prim_arr!(DurationMillisecondArray, i64),
+            TimeUnit::Microsecond => prim_arr!(DurationMicrosecondArray, i64),
+            TimeUnit::Nanosecond => prim_arr!(DurationNanosecondArray, i64),
+        },
+        DataType::Decimal128(p, s) => {
+            let slice = if n > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const i128, n) }
+            } else {
+                &[]
+            };
+            Arc::new(
+                Decimal128Array::new(ScalarBuffer::from(slice.to_vec()), nulls)
+                    .with_precision_and_scale(*p, *s)
+                    .map_err(|e| Error::custom(format!("decimal128 build failed: {e}")))?,
+            )
+        }
+        DataType::FixedSizeBinary(w) => {
+            let bytes = if n > 0 && *w > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const u8, n * (*w as usize)) }
+            } else {
+                &[]
+            };
+            Arc::new(
+                FixedSizeBinaryArray::try_new(*w, Buffer::from_slice_ref(bytes), nulls)
+                    .map_err(|e| Error::custom(format!("fixed_size_binary build failed: {e}")))?,
+            )
+        }
+        DataType::Utf8 => {
+            let offs: Vec<i32> = if col.offsets_width == 4 {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }.to_vec()
+            } else {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }
+                    .iter()
+                    .map(|&v| v as i32)
+                    .collect()
+            };
+            let blen = *offs.last().unwrap_or(&0) as usize;
+            let bytes = if blen > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
+            } else {
+                &[]
+            };
+            Arc::new(
+                StringArray::try_new(
+                    OffsetBuffer::new(ScalarBuffer::from(offs)),
+                    Buffer::from_slice_ref(bytes),
+                    nulls,
+                )
+                .map_err(|e| Error::custom(format!("utf8 build failed: {e}")))?,
+            )
+        }
+        DataType::LargeUtf8 => {
+            let offs: Vec<i64> = if col.offsets_width == 8 {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }.to_vec()
+            } else {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }
+                    .iter()
+                    .map(|&v| v as i64)
+                    .collect()
+            };
+            let blen = *offs.last().unwrap_or(&0) as usize;
+            let bytes = if blen > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
+            } else {
+                &[]
+            };
+            Arc::new(
+                LargeStringArray::try_new(
+                    OffsetBuffer::new(ScalarBuffer::from(offs)),
+                    Buffer::from_slice_ref(bytes),
+                    nulls,
+                )
+                .map_err(|e| Error::custom(format!("large_utf8 build failed: {e}")))?,
+            )
+        }
+        DataType::Binary => {
+            let offs: Vec<i32> = if col.offsets_width == 4 {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }.to_vec()
+            } else {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }
+                    .iter()
+                    .map(|&v| v as i32)
+                    .collect()
+            };
+            let blen = *offs.last().unwrap_or(&0) as usize;
+            let bytes = if blen > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
+            } else {
+                &[]
+            };
+            Arc::new(
+                BinaryArray::try_new(
+                    OffsetBuffer::new(ScalarBuffer::from(offs)),
+                    Buffer::from_slice_ref(bytes),
+                    nulls,
+                )
+                .map_err(|e| Error::custom(format!("binary build failed: {e}")))?,
+            )
+        }
+        DataType::LargeBinary => {
+            let offs: Vec<i64> = if col.offsets_width == 8 {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }.to_vec()
+            } else {
+                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }
+                    .iter()
+                    .map(|&v| v as i64)
+                    .collect()
+            };
+            let blen = *offs.last().unwrap_or(&0) as usize;
+            let bytes = if blen > 0 {
+                unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
+            } else {
+                &[]
+            };
+            Arc::new(
+                LargeBinaryArray::try_new(
+                    OffsetBuffer::new(ScalarBuffer::from(offs)),
+                    Buffer::from_slice_ref(bytes),
+                    nulls,
+                )
+                .map_err(|e| Error::custom(format!("large_binary build failed: {e}")))?,
+            )
+        }
+        other => {
+            return Err(Error::custom(format!(
+                "unsupported Arrow DataType {other:?}"
+            )))
+        }
+    })
+}
+
+/// Pushdown and execution options for [`AuraArrowScanner`].
+#[derive(Debug, Clone, Default)]
+pub struct ArrowScanOptions {
+    /// Column indices into the table schema to project (`None` = all columns).
+    pub projection: Option<Vec<usize>>,
+    /// Inclusive lower bound on the file's time column.
+    pub start: Option<TimeBound>,
+    /// Inclusive upper bound on the file's time column.
+    pub end: Option<TimeBound>,
+    /// Row equality / IN filters (`(column_name, allowed_values)`), ANDed across entries.
+    pub filters: Vec<(String, Vec<FilterValue>)>,
+    /// Maximum number of rows to emit across all files (stops decoding remaining blocks early).
+    pub limit: Option<usize>,
+    /// Optional order-book depth (`1..=64`) to materialize top-K book snapshots.
+    pub depth: Option<usize>,
+    /// Verify block CRC-32 checksums on read (default `true`).
+    pub verify_crc: bool,
+    /// Decoder threads (`0` = automatic; `1` = single-threaded streaming).
+    pub threads: i32,
+}
+
+impl ArrowScanOptions {
+    /// Default options with CRC verification enabled and single-threaded block scanning.
+    pub fn new() -> Self {
+        Self {
+            projection: None,
+            start: None,
+            end: None,
+            filters: Vec::new(),
+            limit: None,
+            depth: None,
+            verify_crc: true,
+            threads: 1,
+        }
+    }
+}
+
+/// Result of converting an `AuraResult` into a [`RecordBatch`].
+fn result_to_record_batch(
+    res: *const ffi::AuraResult,
+    target_schema: &SchemaRef,
+) -> Result<RecordBatch> {
+    let ncols = unsafe { ffi::aura_result_ncolumns(res) } as usize;
+    let mut by_name: std::collections::HashMap<String, *const ffi::AuraArrayOut> =
+        std::collections::HashMap::with_capacity(ncols);
+    for i in 0..ncols {
+        let out = unsafe { ffi::aura_result_column(res, i as u32) };
+        if out.is_null() {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr((*out).name) }
+            .to_string_lossy()
+            .into_owned();
+        by_name.insert(name, out);
+    }
+
+    if target_schema.fields().is_empty() {
+        let nrows = by_name
+            .values()
+            .next()
+            .map(|&p| unsafe { (*p).length as usize })
+            .unwrap_or(0);
+        return RecordBatch::try_new_with_options(
+            target_schema.clone(),
+            Vec::new(),
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(nrows)),
+        )
+        .map_err(|e| Error::custom(format!("empty-projection RecordBatch failed: {e}")));
+    }
+
+    let mut arrays = Vec::with_capacity(target_schema.fields().len());
+    for field in target_schema.fields() {
+        let &col_ptr = by_name.get(field.name()).ok_or_else(|| {
+            Error::custom(format!(
+                "column '{}' missing from Aura result",
+                field.name()
+            ))
+        })?;
+        let col = unsafe { &*col_ptr };
+        arrays.push(aura_col_to_arrow(col, field.data_type())?);
+    }
+    RecordBatch::try_new(target_schema.clone(), arrays)
+        .map_err(|e| Error::custom(format!("RecordBatch build failed: {e}")))
+}
+
+struct ActiveScan {
+    _file: File,
+    scan: *mut ffi::AuraScan,
+}
+
+impl Drop for ActiveScan {
+    fn drop(&mut self) {
+        if !self.scan.is_null() {
+            unsafe { ffi::aura_scan_close(self.scan) };
+        }
+    }
+}
+
+// ActiveScan owns the File and AuraScan exclusively and is only polled sequentially.
+unsafe impl Send for ActiveScan {}
+
+/// Streaming block-by-block Arrow [`RecordBatch`] iterator over one or more Aura files.
+///
+/// Supports projection pushdown, block-level time-range pushdown (`start`/`end`), row equality
+/// pushdown (`filters`), early `limit` termination (skipping remaining blocks and files), and
+/// top-K L2 order-book snapshots (`depth`).
+pub struct AuraArrowScanner {
+    paths: Vec<PathBuf>,
+    file_idx: usize,
+    full_schema: SchemaRef,
+    projected_schema: SchemaRef,
+    opts: ArrowScanOptions,
+    rows_emitted: usize,
+    active: Option<ActiveScan>,
+    blocks_decoded: usize,
+}
+
+impl AuraArrowScanner {
+    /// Open a streaming Arrow scanner across `paths` with the given schema and pushdown options.
+    pub fn try_new(
+        paths: Vec<PathBuf>,
+        full_schema: SchemaRef,
+        opts: ArrowScanOptions,
+    ) -> Result<Self> {
+        let projected_schema = match &opts.projection {
+            Some(indices) => Arc::new(
+                full_schema
+                    .project(indices)
+                    .map_err(|e| Error::custom(format!("invalid projection: {e}")))?,
+            ),
+            None => full_schema.clone(),
+        };
+        Ok(Self {
+            paths,
+            file_idx: 0,
+            full_schema,
+            projected_schema,
+            opts,
+            rows_emitted: 0,
+            active: None,
+            blocks_decoded: 0,
+        })
+    }
+
+    /// The output Arrow schema after applying projection.
+    pub fn schema(&self) -> SchemaRef {
+        self.projected_schema.clone()
+    }
+
+    /// Number of Aura blocks decoded so far (useful for verifying pushdown and early limit stop).
+    pub fn blocks_decoded(&self) -> usize {
+        self.blocks_decoded
+    }
+
+    fn read_whole_file_as_batch(&mut self, path: &PathBuf) -> Result<Option<RecordBatch>> {
+        let file = File::open(path)?;
+        let mut keep_cstr: Vec<CString> = Vec::new();
+        let mut col_ptrs: Vec<*const c_char> = Vec::new();
+
+        let is_depth = self.opts.depth.is_some();
+        if !is_depth {
+            if self.projected_schema.fields().is_empty() {
+                if let Some(first) = self.full_schema.fields().first() {
+                    let c = CString::new(first.name().as_str())
+                        .map_err(|_| Error::custom("column name contains NUL"))?;
+                    col_ptrs.push(c.as_ptr());
+                    keep_cstr.push(c);
+                }
+            } else {
+                for f in self.projected_schema.fields() {
+                    let c = CString::new(f.name().as_str())
+                        .map_err(|_| Error::custom("column name contains NUL"))?;
+                    col_ptrs.push(c.as_ptr());
+                    keep_cstr.push(c);
+                }
+            }
+        }
+
+        let start_val = self
+            .opts
+            .start
+            .as_ref()
+            .map(|b| b.value(&mut keep_cstr))
+            .transpose()?;
+        let end_val = self
+            .opts
+            .end
+            .as_ref()
+            .map(|b| b.value(&mut keep_cstr))
+            .transpose()?;
+        let preds = if !is_depth && !self.opts.filters.is_empty() {
+            Some(predicates(&self.opts.filters)?)
+        } else {
+            None
+        };
+
+        let ro = ffi::AuraReadOptions {
+            columns: if col_ptrs.is_empty() {
+                ptr::null()
+            } else {
+                col_ptrs.as_ptr()
+            },
+            ncolumns: col_ptrs.len() as u32,
+            start: start_val.as_ref().map_or(ptr::null(), |v| v as *const _),
+            end: end_val.as_ref().map_or(ptr::null(), |v| v as *const _),
+            view: if is_depth {
+                ffi::AURA_VIEW_DEPTH
+            } else {
+                ffi::AURA_VIEW_TABLE
+            },
+            depth: self.opts.depth.unwrap_or(0) as u32,
+            out_flags: 0,
+            nthreads: self.opts.threads,
+            verify_crc: u8::from(self.opts.verify_crc),
+            allocator: ptr::null(),
+            where_: preds.as_ref().map_or(ptr::null(), |p| p.preds.as_ptr()),
+            nwhere: preds.as_ref().map_or(0, |p| p.preds.len() as u32),
+            rows: ptr::null(),
+            nrows: 0,
+        };
+
+        let mut res = ptr::null_mut();
+        check_last(unsafe { ffi::aura_read(file.raw_ptr(), &ro, &mut res) })?;
+        self.blocks_decoded += file.num_blocks();
+        let batch = result_to_record_batch(res, &self.projected_schema);
+        unsafe { ffi::aura_result_free(res) };
+        let batch = batch?;
+        if batch.num_rows() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(batch))
+    }
+
+    fn open_streaming_scan(&self, path: &PathBuf) -> Result<Option<ActiveScan>> {
+        let file = File::open(path)?;
+        let sc = unsafe { ffi::aura_file_schema(file.raw_ptr()) };
+        if sc.is_null() {
+            return Err(Error::custom("aura_file_schema returned null"));
+        }
+        // Flat order books (num_groups > 0 with non-wide layout) need aura_read(AURA_VIEW_TABLE).
+        let sc_ref = unsafe { &*sc };
+        let first_derived_is_side = if sc_ref.num_derived > 0 {
+            let d0 = unsafe { ffi::aura_file_derived(file.raw_ptr(), 0) };
+            !d0.is_null() && unsafe { (*d0).role & ffi::AURA_ROLE_MASK } == ffi::AURA_ROLE_SIDE
+        } else {
+            true
+        };
+        let is_flat_book = sc_ref.num_groups > 0 && first_derived_is_side;
+        if is_flat_book {
+            return Ok(None);
+        }
+
+        let mut keep_cstr: Vec<CString> = Vec::new();
+        let mut col_ptrs: Vec<*const c_char> = Vec::new();
+        if self.projected_schema.fields().is_empty() {
+            if let Some(first) = self.full_schema.fields().first() {
+                let c = CString::new(first.name().as_str())
+                    .map_err(|_| Error::custom("column name contains NUL"))?;
+                col_ptrs.push(c.as_ptr());
+                keep_cstr.push(c);
+            }
+        } else {
+            for f in self.projected_schema.fields() {
+                let c = CString::new(f.name().as_str())
+                    .map_err(|_| Error::custom("column name contains NUL"))?;
+                col_ptrs.push(c.as_ptr());
+                keep_cstr.push(c);
+            }
+        }
+
+        let start_val = self
+            .opts
+            .start
+            .as_ref()
+            .map(|b| b.value(&mut keep_cstr))
+            .transpose()?;
+        let end_val = self
+            .opts
+            .end
+            .as_ref()
+            .map(|b| b.value(&mut keep_cstr))
+            .transpose()?;
+        let preds = if !self.opts.filters.is_empty() {
+            Some(predicates(&self.opts.filters)?)
+        } else {
+            None
+        };
+
+        let ro = ffi::AuraReadOptions {
+            columns: if col_ptrs.is_empty() {
+                ptr::null()
+            } else {
+                col_ptrs.as_ptr()
+            },
+            ncolumns: col_ptrs.len() as u32,
+            start: start_val.as_ref().map_or(ptr::null(), |v| v as *const _),
+            end: end_val.as_ref().map_or(ptr::null(), |v| v as *const _),
+            view: ffi::AURA_VIEW_TABLE,
+            depth: 0,
+            out_flags: 0,
+            nthreads: self.opts.threads,
+            verify_crc: u8::from(self.opts.verify_crc),
+            allocator: ptr::null(),
+            where_: preds.as_ref().map_or(ptr::null(), |p| p.preds.as_ptr()),
+            nwhere: preds.as_ref().map_or(0, |p| p.preds.len() as u32),
+            rows: ptr::null(),
+            nrows: 0,
+        };
+
+        let mut scan_ptr = ptr::null_mut();
+        check_last(unsafe { ffi::aura_scan_open(&mut scan_ptr, file.raw_ptr(), &ro) })?;
+        Ok(Some(ActiveScan {
+            _file: file,
+            scan: scan_ptr,
+        }))
+    }
+
+    fn apply_limit(&mut self, batch: RecordBatch) -> RecordBatch {
+        if let Some(lim) = self.opts.limit {
+            let rem = lim.saturating_sub(self.rows_emitted);
+            if batch.num_rows() > rem {
+                self.rows_emitted += rem;
+                return batch.slice(0, rem);
+            }
+        }
+        self.rows_emitted += batch.num_rows();
+        batch
+    }
+}
+
+impl Iterator for AuraArrowScanner {
+    type Item = Result<RecordBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(lim) = self.opts.limit {
+                if self.rows_emitted >= lim {
+                    self.active = None;
+                    return None;
+                }
+            }
+
+            if let Some(active) = &mut self.active {
+                let mut res: *const ffi::AuraResult = ptr::null();
+                let mut blk = 0i64;
+                let rc = unsafe { ffi::aura_scan_next(active.scan, &mut res, &mut blk) };
+                if rc < 0 {
+                    self.active = None;
+                    return Some(Err(check_last(rc).unwrap_err()));
+                }
+                if rc == 0 {
+                    self.active = None;
+                    continue;
+                }
+                self.blocks_decoded += 1;
+                let batch = match result_to_record_batch(res, &self.projected_schema) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                return Some(Ok(self.apply_limit(batch)));
+            }
+
+            if self.file_idx >= self.paths.len() {
+                return None;
+            }
+            let path = self.paths[self.file_idx].clone();
+            self.file_idx += 1;
+
+            if self.opts.depth.is_some() {
+                match self.read_whole_file_as_batch(&path) {
+                    Ok(Some(b)) => return Some(Ok(self.apply_limit(b))),
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+
+            match self.open_streaming_scan(&path) {
+                Ok(Some(scan)) => {
+                    self.active = Some(scan);
+                }
+                Ok(None) => match self.read_whole_file_as_batch(&path) {
+                    Ok(Some(b)) => return Some(Ok(self.apply_limit(b))),
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                },
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+}

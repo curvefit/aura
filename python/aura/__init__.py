@@ -131,14 +131,19 @@ __all__ = [
     "ReplayBook",
     "Writer",
     "attachments",
+    "canonical_content_hash",
     "edit_notes",
     "info",
     "plan",
+    "port",
     "read",
     "read_attachment",
     "read_pandas",
+    "read_polars",
     "read_table",
+    "revert",
     "scan",
+    "scan_polars",
     "write",
     "write_book",
     "suggest",
@@ -1937,4 +1942,5 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         return out
 
 
+from .polars import read_polars, scan_polars  # noqa: E402, F401
 from .port import canonical_content_hash, port, revert  # noqa: E402, F401
