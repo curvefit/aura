@@ -19,5 +19,22 @@ path = "src/lib.rs"
 name = "aura"
 path = "src/bin/aura.rs"
 
+[features]
+default = ["compression"]
+compression = ["dep:flate2", "dep:zstd"]
+arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:half"]
+parquet = ["arrow", "dep:arrow-ipc", "dep:bytes", "dep:parquet"]
+
+[dependencies]
+flate2 = { version = "1.1", optional = true }
+zstd = { version = "0.13", optional = true }
+arrow-array = { version = "54", optional = true }
+arrow-buffer = { version = "54", optional = true }
+arrow-ipc = { version = "54", optional = true }
+arrow-schema = { version = "54", optional = true }
+bytes = { version = "1", optional = true }
+half = { version = "2", optional = true }
+parquet = { version = "54", optional = true }
+
 [build-dependencies]
 cc = "1.2"

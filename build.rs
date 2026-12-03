@@ -9,6 +9,29 @@
 //! same bytes.
 
 use std::env;
+use std::path::Path;
+
+fn find_windows_clang() -> Option<String> {
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for name in ["clang-cl.exe", "clang-cl", "clang.exe", "clang"] {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    for fixed in [
+        r"C:\Program Files\LLVM\bin\clang-cl.exe",
+        r"C:\Program Files\LLVM\bin\clang.exe",
+    ] {
+        if Path::new(fixed).is_file() {
+            return Some(fixed.to_string());
+        }
+    }
+    None
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/aura.h");
@@ -23,14 +46,28 @@ fn main() {
         );
     }
 
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .file("csrc/aura.c")
         .include("csrc")
         .std("c11")
         .opt_level(3)
         .warnings(true)
-        .extra_warnings(true)
-        .compile("aura_core");
+        .extra_warnings(true);
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target = env::var("TARGET").unwrap_or_default();
+    if target_os == "windows" && target_env == "msvc" {
+        let target_cc = format!("CC_{}", target.replace('-', "_"));
+        if env::var_os("CC").is_none() && env::var_os(&target_cc).is_none() {
+            if let Some(cc) = find_windows_clang() {
+                build.compiler(cc);
+            }
+        }
+    }
+
+    build.compile("aura_core");
 
     let family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
     if family.split(',').any(|f| f == "unix") {

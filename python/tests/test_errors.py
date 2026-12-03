@@ -326,21 +326,24 @@ def test_values_outside_a_narrow_type_are_refused():
 
 def test_open_checks_regular_file_and_truncation(tmp_path: Path) -> None:
     import os
+    import sys
 
     raw = sample()
     good = tmp_path / "good.aura"
     good.write_bytes(raw)
-    link = tmp_path / "link.aura"
-    link.symlink_to(good)
-    assert aura.read(link, as_arrow=True).equals(aura.read(raw, as_arrow=True))  # a symlink to a file is fine
+    if sys.platform != "win32":
+        link = tmp_path / "link.aura"
+        link.symlink_to(good)
+        assert aura.read(link, as_arrow=True).equals(aura.read(raw, as_arrow=True))  # a symlink to a file is fine
 
-    fifo = tmp_path / "pipe.aura"
-    os.mkfifo(fifo)  # opening a FIFO for reading would block forever without the type check
-    for path in (fifo, Path("/dev/null")):
-        with pytest.raises(OSError, match="not a regular file"):
-            aura.read(path)
-        with pytest.raises(OSError, match="not a regular file"):
-            aura.info(path)
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "pipe.aura"
+        os.mkfifo(fifo)  # opening a FIFO for reading would block forever without the type check
+        for path in (fifo, Path("/dev/null")):
+            with pytest.raises(OSError, match="not a regular file"):
+                aura.read(path)
+            with pytest.raises(OSError, match="not a regular file"):
+                aura.info(path)
 
     # a zero-length file, one shorter than prefix + trailer, and cuts everywhere: each fails, never crashes
     n = len(raw)

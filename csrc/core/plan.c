@@ -852,11 +852,20 @@ static void civil_from_days(int64_t z, int64_t *y, unsigned *m, unsigned *d) {
 }
 
 /* A stored time of the time column as text: ISO 8601 in UTC for a timestamp or a date, else the number */
-static void notes_time(char *buf, size_t cap, const AuraLogical *lg, int64_t v) {
+static void notes_time(char *buf, size_t cap, const AuraColumn *col, int64_t v) {
+    const AuraLogical *lg = &col->logical;
     static const int64_t per[4] = {1, 1000, 1000000, 1000000000};
     int64_t days, sub = 0, secs = 0, y;
     unsigned m, d;
     int digits = 0;
+    if (col->phys_kind == AURA_KIND_FLOAT64 && col->scale <= 18) {
+        if (col->scale == 0) { snprintf(buf, cap, "%lld", (long long)v); return; }
+        uint64_t u = v < 0 ? 0ULL - (uint64_t)v : (uint64_t)v;
+        uint64_t p = P10U[col->scale];
+        snprintf(buf, cap, "%s%llu.%0*llu", v < 0 ? "-" : "", (unsigned long long)(u / p),
+                 (int)col->scale, (unsigned long long)(u % p));
+        return;
+    }
     if (lg->type == AURA_T_DATE32) days = v;
     else if (lg->type == AURA_T_TIMESTAMP || lg->type == AURA_T_DATE64) {
         int u = lg->type == AURA_T_DATE64 ? 1 : (lg->unit & 3);
@@ -902,7 +911,7 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
     size_t at = 0;
     char line[1200];
     memset(out, ' ', AURA_NOTES_BYTES);
-    snprintf(line, sizeof line, "file: Aura columnar market data, format version %d", AURA_VERSION);
+    snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)", AURA_FORMAT_STR, AURA_VERSION);
     notes_line(out, &at, lim, line, 0);
     notes_line(out, &at, lim, "about: https://github.com/curvefit/aura", 0);
     notes_line(out, &at, lim, "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE", 0);
@@ -915,9 +924,10 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
     notes_line(out, &at, lim, line, 0);
     if (s->ts_column >= 0 && (uint32_t)s->ts_column < s->num_columns) {
         const AuraColumn *ts = &s->columns[s->ts_column];
-        /* the range from the block directory, for a time column whose stored values order as int64 */
-        int int_order = ts->phys_kind == AURA_KIND_INT64 && !(ts->column_flags & AURA_COL_F32) &&
-                        ts->logical.type != AURA_T_UINT64 && ts->logical.type != AURA_T_FLOAT16;
+        /* the range from the block directory, for a time column whose stored values order as int64 (SPEC 1.3) */
+        int int_order = ((ts->phys_kind == AURA_KIND_INT64 && !(ts->column_flags & AURA_COL_F32) &&
+                          ts->logical.type != AURA_T_UINT64 && ts->logical.type != AURA_T_FLOAT16) ||
+                         (ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale <= 18));
         int got = 0;
         int64_t lo = 0, hi = 0;
         for (int64_t b = 0; int_order && b < nblocks; b++) {
@@ -928,8 +938,8 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
         }
         if (got) {
             char a[48], z[48];
-            notes_time(a, sizeof a, &ts->logical, lo);
-            notes_time(z, sizeof z, &ts->logical, hi);
+            notes_time(a, sizeof a, ts, lo);
+            notes_time(z, sizeof z, ts, hi);
             snprintf(line, sizeof line, "time: %s .. %s (column %.63s)", a, z, ts->name);
         } else {
             snprintf(line, sizeof line, "time: column %.63s", ts->name);
@@ -1006,13 +1016,8 @@ int aura_notes_edit(const char *path, const char *description) {
         memcpy(book, bv, bl), book[bl] = 0;
     notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description, book);
     aura_file_close(f);
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));
-    ssize_t n = pwrite(fd, notes, sizeof notes, AURA_NOTES_OFFSET);
-    int e = errno;
-    if (n == (ssize_t)sizeof notes && sync_fd(fd) != 0) { n = -1; e = errno; }
-    close(fd);
-    if (n != (ssize_t)sizeof notes) return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(e));
+    if (aura_os_write_at(path, AURA_NOTES_OFFSET, notes, sizeof notes) != 0)
+        return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));
     return AURA_OK;
 }
 

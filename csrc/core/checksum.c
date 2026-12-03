@@ -4,7 +4,7 @@
    docs/SPEC.md: 2.4. Included by the unity file csrc/aura.c. */
 
 static uint32_t g_crc_tab[8][256];
-static pthread_once_t g_crc_once = PTHREAD_ONCE_INIT;
+static aura_once_t g_crc_once = AURA_ONCE_INIT;
 
 static void crc_init(void) {
     for (uint32_t i = 0; i < 256; i++) {
@@ -133,7 +133,7 @@ AURA_CRC_FN static uint32_t crc_arm(uint32_t c, const uint8_t *p, int64_t n) {
 #endif
 
 uint32_t aura_crc32(const uint8_t *p, int64_t n, uint32_t seed) {
-    pthread_once(&g_crc_once, crc_init);
+    aura_once(&g_crc_once, crc_init);
     int v = isa();
     uint32_t c = ~seed;
     (void)v;

@@ -8,7 +8,20 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          10
+/* Export public symbols when building a Windows DLL (-DAURA_BUILD_DLL). */
+#ifndef AURA_API
+#if defined(_WIN32) && defined(AURA_BUILD_DLL)
+#define AURA_API __declspec(dllexport)
+#else
+#define AURA_API
+#endif
+#endif
+
+#define AURA_VERSION          11
+#define AURA_FORMAT_MAJOR     1
+#define AURA_FORMAT_MINOR     0
+#define AURA_FORMAT_STR       "1.0"
+#define AURA_MIN_COMPAT_VERSION 11
 /* The notes area: a fixed block of plain text at byte 16 of every file (docs/SPEC.md 3.1.1) */
 #define AURA_NOTES_OFFSET     16
 #define AURA_NOTES_BYTES      512
@@ -26,8 +39,26 @@ extern "C" {
 #define AURA_MAX_GROUPS       8
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
+#define AURA_MAX_ATTACHMENTS 64
 #define AURA_MAX_TZ          63  /* bytes of a time zone name */
 #define AURA_DEFAULT_BLOCK 65536
+
+/* Optional named attachment codecs (docs/SPEC.md 3.8). Unknown codecs are skipped by normal readers. */
+enum {
+    AURA_ATTACH_RAW  = 0,  /* stored verbatim (stored_len == raw_len) */
+    AURA_ATTACH_RANS = 1,  /* chunked Aura lane/rANS compression */
+    AURA_ATTACH_AUTO = 255 /* writer hint: pick smaller of RAW and RANS */
+};
+
+typedef struct {
+    char     name[AURA_MAX_NAME];
+    uint8_t  codec;
+    uint8_t  flags;
+    uint32_t crc32;        /* CRC-32 of the stored payload bytes */
+    uint64_t offset;       /* absolute byte offset of the payload in the file */
+    uint64_t stored_len;   /* payload bytes on disk */
+    uint64_t raw_len;      /* uncompressed byte length */
+} AuraAttachmentInfo;
 
 /* Container header flags */
 enum {
@@ -350,25 +381,25 @@ typedef struct AuraWriter  AuraWriter;
 typedef struct AuraFile    AuraFile;
 
 /* Schema helpers */
-void aura_schema_init(AuraSchema *s);
+AURA_API void aura_schema_init(AuraSchema *s);
 /* Adds a column with the plain logical type of its kind (INT64, or DECIMAL(8 bytes, 18) at a scale above 0; FLOAT64,
    BOOL, FIXED_BINARY(16), STRING) at
    position num_columns; set AuraColumn.logical (and .position) afterwards for another type. */
-int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
+AURA_API int  aura_schema_add_column(AuraSchema *s, const char *name, uint8_t phys_kind, uint8_t axis,
                           uint8_t scale, uint8_t column_flags, uint8_t pred_op,
                           uint16_t ref_a, uint16_t ref_b, uint8_t ctx_mode, uint16_t ctx_column);
 /* Resolve every AUTO predictor and context of s by trying the candidates on a sample batch */
-int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
+AURA_API int  aura_plan_auto(AuraSchema *s, int64_t parent_rows, int64_t child_rows,
                     const int64_t *const *group_counts, const AuraColIn *cols);
 /* The planner's work on this thread since it started, in counted units (out[0] candidates screened on the column
    sketches, out[1] candidates estimated on the whole sample, out[2] lanes priced with the lane coder, out[3] the
    rows those estimates and priced lanes passed over, with the rows the typed writer coded to price a column's
    representation): a measure of planning cost that does not depend on the machine or its load */
-void aura_plan_work(uint64_t out[4]);
+AURA_API void aura_plan_work(uint64_t out[4]);
 /* The planner's decode-work table (planner.c): the instructions per row a predictor form (pred_param: FOLLOW's form)
    and a context mode add to a read, as measured; with pred_op AURA_OP_AUTO, those of a reference of physical kind
    pred_param read for a column read alone. The planner charges them at one rate of bits per row (docs/SPEC.md 5.4). */
-double aura_plan_decode_ins(uint8_t pred_op, uint8_t pred_param, uint8_t ctx_mode);
+AURA_API double aura_plan_decode_ins(uint8_t pred_op, uint8_t pred_param, uint8_t ctx_mode);
 
 /* Exact decimal-scale probes for float columns.
    A float column can be stored as fixed-point ticks at scale s only if every value survives
@@ -378,24 +409,24 @@ double aura_plan_decode_ins(uint8_t pred_op, uint8_t pred_param, uint8_t ctx_mod
      (float)((double)ticks / 10^s) == x, i.e. exactness after narrowing back to float.
    - aura_f64_first_inexact / aura_f32_first_inexact: index of the first non-null value that is NOT
      exact at `scale`, or -1 when the whole column is. */
-uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n);
-uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n);
-int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
-int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+AURA_API uint8_t aura_f64_decimal_scale(const double *x, const uint8_t *nulls, int64_t n);
+AURA_API uint8_t aura_f32_decimal_scale(const float *x, const uint8_t *nulls, int64_t n);
+AURA_API int64_t aura_f64_first_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+AURA_API int64_t aura_f32_first_inexact(const float *x, const uint8_t *nulls, int64_t n, uint8_t scale);
 /* Smallest decimal scale s (0..18 for double, 0..7 for float) where every non-null value is finite,
    not -0.0, within the decimal precision window, and within `max_ulps` IEEE ULPs of ticks / 10^s
    (e.g. values computed as `ticks * 0.01`), or 255 when no decimal grid fits. */
-uint8_t aura_f64_round_scale(const double *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
-uint8_t aura_f32_round_scale(const float *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
+AURA_API uint8_t aura_f64_round_scale(const double *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
+AURA_API uint8_t aura_f32_round_scale(const float *x, const uint8_t *nulls, int64_t n, uint32_t max_ulps);
 
 /* Scale for a double column whose column may carry AURA_COL_EXCEPTIONS: the decimal scale (0..18), or 255
    for raw bits, with the smallest estimated size when the few values that miss the grid are stored as
    exceptions. Never larger than aura_f64_decimal_scale of the same data. Estimated on the first 65536
    rows. *out_exceptions (optional) receives how many of the n non-null values miss the returned scale;
    0 means the column is exact there and needs no exceptions. */
-uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions);
+AURA_API uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions);
 /* Number of non-null values that are not exact at `scale` (0..18), or -1 for bad arguments */
-int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
+AURA_API int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n, uint8_t scale);
 /* ---- Typed writer: columns by name and logical type, Arrow-layout buffers -------------------------------
    A binding passes each column's name and logical type at aura_writer_open and Arrow-layout buffers to
    aura_writer_write; the core decides how every column is stored (kind, decimal scale, exceptions, nulls, the
@@ -510,10 +541,10 @@ typedef struct {
    file or the complete new one, never a part. aura_writer_close before a successful finish removes the
    temporary file and leaves `path` as it was. Errors: AURA_ERR_IO with the path and the system's reason ("it is
    a directory", "directory '...' does not exist", ...). The same holds for aura_writer_open_file. */
-int  aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *columns, uint32_t ncolumns,
+AURA_API int  aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *columns, uint32_t ncolumns,
                       const AuraWriteOptions *opt);
 /* Append `rows` rows: one AuraArrayIn per column, in the order of the specs. A refused batch writes nothing. */
-int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
+AURA_API int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
 /* Append a batch as a binding gets it: its columns by name and type, in any order. A writer opened without columns
    (columns NULL, ncolumns 0) takes the file's columns from its first batch (the stated relations apply then); every
    later batch must have the same names and types (AURA_ERR_TYPE: "every batch must have the same columns as the
@@ -521,7 +552,7 @@ int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64_t rows);
    ..."), except that a batch column of type NULL (every row null, no buffers) fits a column of any type. Rows are
    held until a block is full, so the file does not depend on how the rows were cut into batches; text is interned
    across batches. aura_writer_finish of a writer that never got a batch fails ("nothing was written"). */
-int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
+AURA_API int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
                              uint32_t ncolumns, int64_t rows);
 /* The roles the book input would use (docs/SPEC.md 7.9), without writing: on a writer opened with AURA_W_BOOK after its
    batches and before aura_writer_finish (which may still follow). Per role the caller's column, how it was decided
@@ -546,15 +577,20 @@ typedef struct {
     char     message[512];                 /* what to state when a role is not decided; when all
                                               are: a note on the rows (no row removes a level), else "" */
 } AuraBookSuggestion;
-int aura_writer_book_suggest(AuraWriter *w, AuraBookSuggestion *out);
+AURA_API int aura_writer_book_suggest(AuraWriter *w, AuraBookSuggestion *out);
 /* Text of the last failure on the calling thread ("" when the last call succeeded) */
-const char *aura_last_error(void);
+AURA_API const char *aura_last_error(void);
 
 /* ---- Container writer on an explicit schema (order books; the typed writer above uses it underneath) ---- */
 /* Writer API (file or in-memory buffer) */
-int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
-int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
-int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
+AURA_API int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
+AURA_API int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
+AURA_API int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
+/* Attach a named optional payload (docs/SPEC.md 3.8). Skipped by normal readers. May be called before or after
+   writing batches, any time before aura_writer_finish (at most AURA_MAX_ATTACHMENTS entries, unique names of
+   1..63 UTF-8 bytes without NUL). codec: AURA_ATTACH_RAW, AURA_ATTACH_RANS, or AURA_ATTACH_AUTO. */
+AURA_API int  aura_writer_add_attachment(AuraWriter *w, const char *name, uint8_t codec,
+                                const uint8_t *data, int64_t len);
 /* Intern `count` byte strings into the dictionary of STR column `column_idx`. String i is bytes[offsets[i] .. offsets[i+1]).
    out_ids[i] receives its dictionary id: the existing id if an equal string was interned before, else the next free id
    (ids are dense, assigned in first-seen order). Any bytes are allowed, including NUL and the empty string.
@@ -562,7 +598,7 @@ int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, ui
    written at finish. Errors: AURA_ERR_ARGS (not a STR column, offsets negative or decreasing, writer finished),
    AURA_ERR_OVERFLOW (more than INT32_MAX distinct strings), AURA_ERR_NOMEM. On an error, strings before the
    offending one may already be interned. */
-int  aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes, const int64_t *offsets,
+AURA_API int  aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes, const int64_t *offsets,
                         int64_t count, int32_t *out_ids);
 /* Append rows. Batches may be of any size: rows are gathered into blocks of block_target messages, so block
    boundaries (and the AUTO plan, made when the first block is complete or at finish) do not depend on how
@@ -576,16 +612,16 @@ int  aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes
    quantity that is NaN or infinite. AURA_ERR_SCHEMA problems are reported when the writer is opened. */
 /* Rejects (AURA_ERR_ARGS, nothing written) a batch whose STR column holds an id outside [0, dictionary size)
    on a row that is neither NULL nor omitted (AURA_COL_OMIT_WHEN_ZERO with a zero condition). */
-int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
+AURA_API int  aura_writer_write_batch(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                              const int64_t *const *group_counts, const AuraColIn *cols);
 /* Writes the string dictionaries, the block directory and the trailer; a writer on a path then syncs its temporary
    file and renames it over the target (see aura_writer_open). AURA_ERR_OVERFLOW if a dictionary breaks the decoder's
    memory bound (docs/SPEC.md section 2.2; needs a > 64 MiB dictionary compressing > ~4000x); AURA_ERR_IO with the
    reason when the file cannot be written, synced or renamed (the target is then left as it was). */
-int  aura_writer_finish(AuraWriter *w);
+AURA_API int  aura_writer_finish(AuraWriter *w);
 /* For in-memory buffer writers: retrieve owned bytes (valid until aura_writer_close) */
-const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);
-const AuraSchema *aura_writer_schema(const AuraWriter *w);
+AURA_API const uint8_t *aura_writer_buf_data(const AuraWriter *w, int64_t *out_len);
+AURA_API const AuraSchema *aura_writer_schema(const AuraWriter *w);
 /* What left the common path of book mode in the blocks written so far (all of them after aura_writer_finish) */
 typedef struct {
     int64_t blocks;          /* blocks with a level table (docs/SPEC.md 7.4) */
@@ -597,32 +633,32 @@ typedef struct {
     int64_t messages_repeat; /* ... that list one level twice (a batch of the message's rows must be cut) */
     int64_t runs_unsorted;   /* mode 3 runs whose previous run is not in book order (the reader sorts a copy) */
 } AuraBookCounts;
-int  aura_writer_book_counts(const AuraWriter *w, AuraBookCounts *out);
-void aura_writer_close(AuraWriter *w);
+AURA_API int  aura_writer_book_counts(const AuraWriter *w, AuraBookCounts *out);
+AURA_API void aura_writer_close(AuraWriter *w);
 
 /* Reader API */
-int  aura_file_open_path(AuraFile **out, const char *path, int verify_crc);
-int  aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc);
-void aura_file_close(AuraFile *f);
+AURA_API int  aura_file_open_path(AuraFile **out, const char *path, int verify_crc);
+AURA_API int  aura_file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int verify_crc);
+AURA_API void aura_file_close(AuraFile *f);
 
-const AuraSchema    *aura_file_schema(const AuraFile *f);
-int64_t              aura_file_num_blocks(const AuraFile *f);
-int64_t              aura_file_parent_rows(const AuraFile *f);
-int64_t              aura_file_child_rows(const AuraFile *f);
-const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
+AURA_API const AuraSchema    *aura_file_schema(const AuraFile *f);
+AURA_API int64_t              aura_file_num_blocks(const AuraFile *f);
+AURA_API int64_t              aura_file_parent_rows(const AuraFile *f);
+AURA_API int64_t              aura_file_child_rows(const AuraFile *f);
+AURA_API const AuraBlockInfo *aura_file_block_info(const AuraFile *f, int64_t block_idx);
 /* out = want plus every column the wanted columns are predicted from (what the decoder must execute) */
-void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want, AuraMask *out);
+AURA_API void                 aura_file_deps_mask(const AuraFile *f, const AuraMask *want, AuraMask *out);
 
 /* String dictionaries.
    aura_file_str_count: number of entries of STR column `column_idx` (or of the exception dictionary of a column with
    a text form; 0 for other columns); read from the dictionary
    section header at open, never decodes. */
-uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx);
+AURA_API uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx);
 /* Stored (compressed) size of every column, summed over all blocks, without decoding values.
    out -> int64_t[num_columns + 1]: out[i] = bytes of column i's lanes (plus its dictionary record for a STR
    column); out[num_columns] = block overhead that belongs to no single column (row and group counts, seeds,
    order-book seeds). Header, directory and trailer are not included. */
-int aura_file_column_bytes(const AuraFile *f, int64_t *out);
+AURA_API int aura_file_column_bytes(const AuraFile *f, int64_t *out);
 
 /* Whole dictionary of STR column `column_idx`; pointers stay valid until aura_file_close.
    *out_offsets -> int64_t[count + 1] (out_offsets[0] == 0), *out_bytes -> concatenated entry bytes.
@@ -631,7 +667,7 @@ int aura_file_column_bytes(const AuraFile *f, int64_t *out);
    checked, whatever verify_crc was at open. Errors: AURA_ERR_ARGS (not a STR column), AURA_ERR_CORRUPT,
    AURA_ERR_CRC, AURA_ERR_NOMEM; an error is sticky for that column. A column with a text form has the
    dictionary of its exceptions. */
-int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
+AURA_API int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_count,
                        const int64_t **out_offsets, const uint8_t **out_bytes);
 
 /* Text of a text column (STRING, BINARY, FIXED_BINARY stored as STR, or stored with a text form) as Arrow
@@ -645,18 +681,29 @@ int aura_file_str_dict(const AuraFile *f, uint32_t column_idx, int64_t *out_coun
    (int64_t[n + 1]), exactly one of them, and the bytes to out, and returns the bytes written. nthreads: threads
    of the decoder pool (0 = automatic, 1 = the calling thread). Negative: an error code (AURA_ERR_ARGS for bad
    arguments or a column that is not text; AURA_ERR_CORRUPT for an id outside the dictionary). */
-int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
+AURA_API int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
                        int32_t nthreads);
 
 /* Metadata inspection */
-uint32_t       aura_file_meta_count(const AuraFile *f);
-const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
-const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
+AURA_API uint32_t       aura_file_meta_count(const AuraFile *f);
+AURA_API const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
+AURA_API const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
+
+/* Named attachments (docs/SPEC.md 3.8). Skipped by normal table reads; decoded lazily on request. */
+AURA_API uint32_t aura_file_num_attachments(const AuraFile *f);
+AURA_API int      aura_file_attachment_info(const AuraFile *f, uint32_t idx, AuraAttachmentInfo *out);
+AURA_API int      aura_file_find_attachment(const AuraFile *f, const char *name, AuraAttachmentInfo *out);
+/* Zero-copy pointer to stored bytes (valid until aura_file_close); checks crc32 when verify_crc != 0. */
+AURA_API int      aura_file_attachment_stored(const AuraFile *f, const char *name, int verify_crc,
+                                     const uint8_t **out_data, int64_t *out_len);
+/* Decode attachment into a freshly allocated buffer (release with aura_free); checks crc32 when verify_crc != 0. */
+AURA_API int      aura_file_read_attachment(const AuraFile *f, const char *name, int verify_crc,
+                                   uint8_t **out_data, int64_t *out_len);
 
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL): the container
    decode under aura_read, in stored form (docs/SPEC.md 11.1); bindings read with aura_read */
-int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
+AURA_API int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
                           const AuraMask *want_mask, AuraColOut *out_cols,
                           int64_t **out_group_counts, int32_t nthreads, int verify_crc);
 
@@ -665,7 +712,7 @@ int aura_file_read_blocks(const AuraFile *f, int64_t b0, int64_t b1,
    and its null byte (out_ts_nulls, optional), and the top `depth` (1 .. 64) levels of each side, best first, into
    double[messages * depth] when as_float (a level that is not there: NaN price, 0 quantity) or int64 ticks
    (INT64_MIN price, 0 quantity). AURA_ERR_SCHEMA for a file that is not a two-sided book. */
-int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
+AURA_API int aura_file_read_depth_ex(const AuraFile *f, int64_t b0, int64_t b1, int32_t depth,
                             int as_float, int64_t *out_ts, uint8_t *out_ts_nulls,
                             void *out_bid_px, void *out_bid_qty,
                             void *out_ask_px, void *out_ask_qty,
@@ -717,17 +764,17 @@ typedef struct AuraReplay AuraReplay;
 #define AURA_REPLAY_GROUP_COLUMNS 0x1u
 #define AURA_REPLAY_SKIP_VALUE(c) (1u << (8 + (c)))
 #define AURA_REPLAY_FIRST_VALUE   0xFE00u
-int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
+AURA_API int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nthreads, int verify_crc,
                           uint32_t flags, AuraReplay **out);
-int64_t                aura_replay_num_blocks(const AuraReplay *r);
-const AuraReplayBlock *aura_replay_block(const AuraReplay *r, int64_t i);
-int64_t                aura_replay_groups(const AuraReplay *r);
-const int64_t         *aura_replay_group_rows(const AuraReplay *r); /* rows of every group of the read */
+AURA_API int64_t                aura_replay_num_blocks(const AuraReplay *r);
+AURA_API const AuraReplayBlock *aura_replay_block(const AuraReplay *r, int64_t i);
+AURA_API int64_t                aura_replay_groups(const AuraReplay *r);
+AURA_API const int64_t         *aura_replay_group_rows(const AuraReplay *r); /* rows of every group of the read */
 /* A message column of the read (NULL for a column of the level axis); *nulls gets its null bytes or NULL */
-const void            *aura_replay_group_column(const AuraReplay *r, uint32_t column, const uint8_t **nulls);
+AURA_API const void            *aura_replay_group_column(const AuraReplay *r, uint32_t column, const uint8_t **nulls);
 /* The values of the read: how many (every block's `values`), and the file column of value j (-1 past the last) */
-int32_t                aura_replay_values(const AuraReplay *r);
-int32_t                aura_replay_value_column(const AuraReplay *r, int32_t j);
+AURA_API int32_t                aura_replay_values(const AuraReplay *r);
+AURA_API int32_t                aura_replay_value_column(const AuraReplay *r, int32_t j);
 /* Why a column is or is not a value of the arrays */
 enum {
     AURA_REPLAY_COL_OTHER      = 0, /* not a level value: a message column, the price */
@@ -737,12 +784,12 @@ enum {
                                        text column, and a number the writer coded another way): the file has no
                                        starting value for it, so the arrays cannot carry it; the table read has it */
 };
-int                    aura_replay_column_state(const AuraReplay *r, uint32_t column);
+AURA_API int                    aura_replay_column_state(const AuraReplay *r, uint32_t column);
 /* Value `value` of block o at n sources (the outputs of aura_replay_book_rows_src, or a step's bid_src / ask_src),
    into out in the value's width (uint32_t or int64_t). The block must have values >= 2. */
-void                   aura_replay_values_at(const AuraReplayBlock *o, int32_t value, const int32_t *src, int64_t n,
+AURA_API void                   aura_replay_values_at(const AuraReplayBlock *o, int32_t value, const int32_t *src, int64_t n,
                                              void *out);
-void                   aura_replay_free(AuraReplay *r);
+AURA_API void                   aura_replay_free(AuraReplay *r);
 
 /* Stepping through replay arrays with the core's apply: a book positioned before the first row of block 0. */
 typedef struct AuraReplayBook AuraReplayBook;
@@ -752,7 +799,7 @@ typedef struct {
     int64_t bid_price, bid_size;    /* INT64_MIN and 0 when the side is empty */
     int64_t ask_price, ask_size;
 } AuraBest;
-int  aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out);
+AURA_API int  aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out);
 /* Apply up to n rows of the current block (a step stops at the block's end; the next step loads the next
    block's starting book). With bid_index (then all four), the best bid and ask after every applied row: indexes as
    uint32_t, sizes in the block's size width. A group's clears are applied after its last row (and an empty
@@ -760,30 +807,30 @@ int  aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out);
    many rows (thousands) per call this is the fastest way to the bests after every row (8 rows per step under
    AVX2); a caller that acts between single rows uses the inline step below instead (one call per row costs about
    225 instructions). */
-int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+AURA_API int64_t aura_replay_book_rows(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
                               void *bid_size, void *ask_size);
 /* The same for a read with several values (aura_replay_values >= 2, else AURA_ERR_ARGS), with the source of each
    best after every applied row (all six outputs): value j at the best bid after row i of the call is
    value[j][bid_src[i]] of the block (0 through source -1 on an empty side), one load for each value a caller
    wants; aura_replay_values_at fills an array of them. The cost of the call does not depend on the number of
    values: a level's values stay where the arrays have them, and the book is one source per level. */
-int64_t aura_replay_book_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+AURA_API int64_t aura_replay_book_rows_src(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
                                   void *bid_size, void *ask_size, int32_t *bid_src, int32_t *ask_src);
 /* Apply the next n groups of the current block (to its end at most); returns the groups applied */
-int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n);
-int  aura_replay_book_best(const AuraReplayBook *b, AuraBest *out);
+AURA_API int64_t aura_replay_book_groups(AuraReplayBook *b, int64_t n);
+AURA_API int  aura_replay_book_best(const AuraReplayBook *b, AuraBest *out);
 /* The same with the values themselves as arrays: after every applied row, value j at the best bid into
    bid_values[j] and at the best ask into ask_values[j] (j < aura_replay_values; entry 0, the sizes, is required, a
    NULL pair leaves that value out), each in the block's width of that value (value_width[j]). A 32-bit value is
    written by the apply itself, 8 rows per step under AVX2, without a second pass over the sources. */
-int64_t aura_replay_book_rows_values(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
+AURA_API int64_t aura_replay_book_rows_values(AuraReplayBook *b, int64_t n, uint32_t *bid_index, uint32_t *ask_index,
                                      int32_t *bid_src, int32_t *ask_src, void *const *bid_values, void *const *ask_values);
 /* Every value at the best bid and at the best ask (aura_replay_values entries each, as int64_t; 0 on an empty side) */
-int  aura_replay_book_best_values(const AuraReplayBook *b, int64_t *bid_values, int64_t *ask_values);
+AURA_API int  aura_replay_book_best_values(const AuraReplayBook *b, int64_t *bid_values, int64_t *ask_values);
 /* The top depth levels of each side (prices and sizes; INT64_MIN and 0 past the side's last level) */
-int  aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_price, int64_t *bid_size,
+AURA_API int  aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_price, int64_t *bid_size,
                           int64_t *ask_price, int64_t *ask_size);
-void aura_replay_book_close(AuraReplayBook *b);
+AURA_API void aura_replay_book_close(AuraReplayBook *b);
 
 /* Calls for backtest logic (docs/replay.md, "Calls for backtest logic"): the top of the book where a strategy
    wants it, written into arrays the caller owns, on the same book object as the calls above (they can be mixed in
@@ -806,7 +853,7 @@ typedef struct {
    The rows calls above step by rows: they leave the position after every message that ends at their last row,
    messages without rows included; this call and aura_replay_book_at step by whole messages. A position inside a
    message (after a rows call) makes the rest of that message the first entry. */
-int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *out, int64_t *row_end);
+AURA_API int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *out, int64_t *row_end);
 /* The rows that changed the top: apply up to n rows of the current block (as aura_replay_book_rows does) and write,
    packed, the rows after which the top differs from the top before the row: the row's number in the block into
    row, the new top into out, and with group (or NULL) the block's message the row belongs to (its time is entry
@@ -815,7 +862,7 @@ int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *
    level: a value may then be the same as before, and none that changed is missed). levels_only != 0: the best
    indexes alone. The top after a message's last row is the top after its clears. Every output needs room for n
    entries. *changes gets the rows written; returns the rows applied, 0 at the end of the read, or an error. */
-int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, const AuraTops *out, uint32_t *row,
+AURA_API int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, const AuraTops *out, uint32_t *row,
                                  uint32_t *group, int64_t *changes);
 /* The top at a list of times. message_time: one time per message of the read (aura_replay_groups entries: a message
    column from aura_replay_group_column, or any int64 clock of the caller's); times: the n asks, sorted upward. The
@@ -828,7 +875,7 @@ int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, 
    the caller goes on with times + return until all are answered (a return of 0 with n > 0 means the block held no
    answer, the next call starts the next block). The position ends after the last message applied. A read without
    blocks is AURA_ERR_ARGS. */
-int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, const int64_t *times, int64_t n,
+AURA_API int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, const int64_t *times, int64_t n,
                             const AuraTops *out, int64_t *block);
 
 /* One row at a time in the caller's own loop (docs/replay.md, "One row at a time"): the state of a block's book as
@@ -1214,25 +1261,25 @@ typedef struct AuraResult AuraResult;
 /* opt NULL: every column, no window, the table view, 0 = automatic threads, no CRC check. Errors: AURA_ERR_NOT_FOUND
    (a column name), AURA_ERR_ARGS (options, an unparsable bound, a row number past the end), AURA_ERR_SCHEMA (a window on a file without a time
    column, a book view of a plain table), AURA_ERR_CORRUPT, AURA_ERR_CRC, AURA_ERR_NOMEM. */
-int  aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
-int64_t             aura_result_rows(const AuraResult *r);       /* rows of the view (messages for LEVELS, DEPTH) */
-uint32_t            aura_result_ncolumns(const AuraResult *r);
-const AuraArrayOut *aura_result_column(const AuraResult *r, uint32_t i);
-const int64_t      *aura_result_level_counts(const AuraResult *r, uint32_t g); /* per message, group g; NULL: none */
-const uint8_t      *aura_result_groups(const AuraResult *r);     /* TABLE view of a book: the group of every row */
-void                aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t *b1); /* the blocks it read */
-void                aura_result_free(AuraResult *r);
+AURA_API int  aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
+AURA_API int64_t             aura_result_rows(const AuraResult *r);       /* rows of the view (messages for LEVELS, DEPTH) */
+AURA_API uint32_t            aura_result_ncolumns(const AuraResult *r);
+AURA_API const AuraArrayOut *aura_result_column(const AuraResult *r, uint32_t i);
+AURA_API const int64_t      *aura_result_level_counts(const AuraResult *r, uint32_t g); /* per message, group g; NULL: none */
+AURA_API const uint8_t      *aura_result_groups(const AuraResult *r);     /* TABLE view of a book: the group of every row */
+AURA_API void                aura_result_blocks(const AuraResult *r, int64_t *b0, int64_t *b1); /* the blocks it read */
+AURA_API void                aura_result_free(AuraResult *r);
 /* Blocks decoded by the reads and scans of this process since it started, on every thread (a test's check of how
    much a read touched) */
-uint64_t            aura_blocks_decoded(void);
+AURA_API uint64_t            aura_blocks_decoded(void);
 
 /* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); the result is
    valid until the next call or aura_scan_close. A book is scanned in the levels view. A block without a row in the
    window or without a row the filter keeps is skipped. */
 typedef struct AuraScan AuraScan;
-int  aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt);
-int  aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block); /* 1 a block, 0 done, < 0 error */
-void aura_scan_close(AuraScan *s);
+AURA_API int  aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt);
+AURA_API int  aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block); /* 1 a block, 0 done, < 0 error */
+AURA_API void aura_scan_close(AuraScan *s);
 
 /* File facts */
 typedef struct {
@@ -1251,18 +1298,18 @@ typedef struct {
     AuraValue time_min;       /* smallest and largest such time (AURA_V_INT, _UINT or _FLOAT in the column's domain) */
     AuraValue time_max;
 } AuraFileInfo;
-int aura_file_info(const AuraFile *f, AuraFileInfo *out);
+AURA_API int aura_file_info(const AuraFile *f, AuraFileInfo *out);
 /* The value of time column `column` (TIMESTAMP, DATE32/64, TIME32/64, DURATION) the moment v is exactly (for TIME and
    DURATION columns v is a duration, AURA_V_TIME): 1 with *out; 0 when no value of the column equals it */
-int aura_file_time_ticks(const AuraFile *f, uint32_t column, const AuraValue *v, int64_t *out);
+AURA_API int aura_file_time_ticks(const AuraFile *f, uint32_t column, const AuraValue *v, int64_t *out);
 /* out -> uint32_t[num_columns]: the stored columns in the caller's order */
-int aura_file_order(const AuraFile *f, uint32_t *out);
+AURA_API int aura_file_order(const AuraFile *f, uint32_t *out);
 /* Derived column k (k < aura_file_schema(f)->num_derived) of a book: a column of the caller's table the file rebuilds
    from the book (docs/SPEC.md 7.9); NULL for another k */
-const AuraDerived *aura_file_derived(const AuraFile *f, uint32_t k);
+AURA_API const AuraDerived *aura_file_derived(const AuraFile *f, uint32_t k);
 enum { AURA_NAME_TYPE = 0, AURA_NAME_KIND = 1, AURA_NAME_PRED = 2, AURA_NAME_CTX = 3, AURA_NAME_TEXT_FORM = 4 };
 /* "timestamp", "int64", "step", "dt6", "template"; "?" for a code it does not know */
-const char *aura_code_name(int what, int code);
+AURA_API const char *aura_code_name(int what, int code);
 
 /* ---- Notes area and saved plans (docs/SPEC.md 3.1.1, 5.5) ------------------------------------------------------
    The notes area is AURA_NOTES_BYTES bytes of plain UTF-8 at byte AURA_NOTES_OFFSET of every file: `key: value`
@@ -1272,16 +1319,16 @@ const char *aura_code_name(int what, int code);
    reader needs is in it: a damaged block never stops a read. */
 /* *text -> the AURA_NOTES_BYTES bytes as they are in the file (not NUL-terminated; valid until aura_file_close).
    AURA_OK, or AURA_ERR_CRC when the block's own checksum line is missing or wrong (the bytes are still given). */
-int aura_file_notes(const AuraFile *f, const char **text, uint32_t *len);
+AURA_API int aura_file_notes(const AuraFile *f, const char **text, uint32_t *len);
 /* The value of the notes line `key: value` ("description", "rows", "time", "plan", ...; not NUL-terminated, without
    the line break), or AURA_ERR_NOT_FOUND. The notes are for people: nothing in the core reads them. */
-int aura_file_note(const AuraFile *f, const char *key, const char **value, uint32_t *len);
+AURA_API int aura_file_note(const AuraFile *f, const char *key, const char **value, uint32_t *len);
 /* Rewrite the notes area of the file at `path` in place with a new description (NULL or "": none): the block is
    built again from the file's own facts, so this also repairs a damaged block. Only the AURA_NOTES_BYTES bytes
    change; every other checksum of the file stays valid. AURA_ERR_ARGS for a description that is too long or holds
    a control character, AURA_ERR_IO when the file cannot be opened for writing, the open errors of a file that is
    not a readable Aura file. */
-int aura_notes_edit(const char *path, const char *description);
+AURA_API int aura_notes_edit(const char *path, const char *description);
 
 /* A saved plan: everything the writer decided about how a table is stored (block rows, profile, the time column,
    per column the stored order, kind, scale, flags, text form, predictor with its references, context, and for a
@@ -1291,36 +1338,36 @@ int aura_notes_edit(const char *path, const char *description);
    wrong for the data costs size only: every value is still stored exactly.
    aura_file_plan / aura_plan_parse / aura_writer_plan allocate *plan, aura_plan_text allocates *text
    (NUL-terminated): release each with aura_free. */
-int aura_file_plan(const AuraFile *f, uint8_t **plan, int64_t *len);
+AURA_API int aura_file_plan(const AuraFile *f, uint8_t **plan, int64_t *len);
 /* The plan as text: a first line `aura-plan ...` with block rows, profile and the time column, then one line per
    stored column in stored order (`name: type kind=... pred=...(refs by name) ctx=... flags=... text=... pos=N`).
    Lines starting with '#' and empty lines are comments. aura_plan_parse accepts exactly what aura_plan_text writes
    (and comments); a text it cannot take is AURA_ERR_PLAN with the line and the reason in aura_last_error(). */
-int aura_plan_text(const uint8_t *plan, int64_t len, char **text);
+AURA_API int aura_plan_text(const uint8_t *plan, int64_t len, char **text);
 /* The plan text the writer stored after the notes area (not NUL-terminated; empty in a file of the small profile):
    what aura_plan_text gives for aura_file_plan, as bytes a hex dump shows. A reader never parses it. */
-int aura_file_plan_text(const AuraFile *f, const char **text, int64_t *len);
-int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len);
+AURA_API int aura_file_plan_text(const AuraFile *f, const char **text, int64_t *len);
+AURA_API int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len);
 /* The plan a finished writer chose (what a later aura_file_plan of its file gives) */
-int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len);
+AURA_API int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len);
 /* What discovery found, for a person to read and reuse: the plan text of a finished writer, followed by comment
    lines: per column its predictor and context with its bytes per row on the planner's sample (with a relation or a
    context: what it saves against the column coded from its own history) and what it adds to a read (instructions
    per row from the planner's decode-work table). The text is a valid plan text. */
-int aura_writer_suggest(const AuraWriter *w, char **text);
-void aura_free(void *p);
+AURA_API int aura_writer_suggest(const AuraWriter *w, char **text);
+AURA_API void aura_free(void *p);
 
 /* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
-uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);
-const char *aura_strerror(int err);
+AURA_API uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);
+AURA_API const char *aura_strerror(int err);
 /* Instruction sets. One build holds every variant of its CPU family and uses the best the CPU has, or the one the
    AURA_ISA environment variable names (scalar, avx2, avx512 on x86-64; scalar, neon on arm64), chosen at the
    first call into the library. Every variant writes and reads the same bytes. An AURA_ISA value that is unknown
    or not available makes every file and writer open fail with AURA_ERR_ISA.
    aura_simd: the variant in use ("scalar", "avx2", "avx512", "neon", "neon+crc32+pmull", ...), or
    "invalid AURA_ISA". aura_isa_list: the variants this CPU and build can run, comma separated. */
-const char *aura_simd(void);
-const char *aura_isa_list(void);
+AURA_API const char *aura_simd(void);
+AURA_API const char *aura_isa_list(void);
 
 #ifdef __cplusplus
 }

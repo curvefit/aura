@@ -172,6 +172,11 @@ def seeds() -> dict[str, tuple[bytes, str]]:
                                              block_size=512),
         "stated relations: DIFF_PREV, FOLLOW, FLOAT_EXPR, a plain column")
     add("no_discovery", aura.write_bytes(K._trades(2000, 33), discover=False), "nothing discovered: plain columns")
+    add("attachments", aura.write_bytes(K._trades(500, 34), attachments={
+        "empty": (b"", "raw"),
+        "note.txt": (b"hello attachment world", "raw"),
+        "source.revert": (b'{"kind":"csv","sep":","}\n' * 80, "rans"),
+    }), "optional named attachments (empty, raw, rANS)")
 
     # order books
     add("book_updates", aura.write_book(None, K._book(6000, 20), ts="ts", side="side", price="price", qty="qty",

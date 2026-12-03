@@ -1,0 +1,19 @@
+[package]
+name = "aura-datafusion"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.78"
+license = "Apache-2.0"
+description = "Apache DataFusion TableProvider for Aura columnar and order-book files"
+repository = "https://github.com/curvefit/aura"
+
+[dependencies]
+aura = { path = "../..", features = ["arrow"] }
+arrow-array = "54"
+arrow-schema = "54"
+async-trait = "0.1"
+datafusion = { version = "46", default-features = false }
+futures = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -96,7 +96,7 @@ def test_a_book_plan_takes_its_coding_or_says_why_not():
 def test_an_invalid_plan_names_the_column_and_the_rule():
     """The plan-text error says which column breaks which rule (a plan's line order is its storage order)."""
     t = {"t": np.arange(100) / 10.0 + 1.0, "a": np.arange(100, dtype=np.int64), "b": np.arange(100) % 2 == 0}
-    head = "aura-plan version=10 block_rows=65536 profile=default time=t\n"
+    head = "aura-plan version=11 block_rows=65536 profile=default time=t\n"
     noref = (head + "t: float64 kind=float64 scale=raw pred=grid pos=0\n"
              "a: int64 kind=int64 pred=diff pos=1\nb: bool kind=bool pred=flip pos=2\n")
     with pytest.raises(aura.AuraError, match="column 'a': its predictor needs a reference"):

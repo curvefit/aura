@@ -1,4 +1,4 @@
-aura-plan version=10 block_rows=65536 profile=default time=-
+aura-plan version=11 block_rows=65536 profile=default time=-
 sparse: int64 kind=int64 pred=raw pos=0
 runs: int64 kind=int64 pred=raw pos=1
 raw64: int64 kind=int64 pred=raw pos=2

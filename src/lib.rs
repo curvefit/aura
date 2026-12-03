@@ -86,8 +86,14 @@
 #[doc(hidden)]
 pub mod ffi;
 
+/// Arrow schema inference and streaming `RecordBatch` scanner over Aura files
+/// (enabled with the `arrow` feature).
+#[cfg(feature = "arrow")]
+pub mod arrow_bridge;
+
 mod batch;
 mod error;
+mod port_revert;
 mod read;
 mod replay;
 mod scan;
@@ -97,9 +103,13 @@ mod writer;
 
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
+pub use port_revert::{
+    hex_sha256, port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, OuterKind,
+    PortOptions, PortReport, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
+};
 pub use read::{
-    edit_notes, read, BlockInfo, DepthBook, File, FilterValue, ReadBuilder, StrDict, TimeBound,
-    TimeValue, MAX_DEPTH,
+    edit_notes, read, AttachmentInfo, BlockInfo, DepthBook, File, FilterValue, ReadBuilder,
+    StrDict, TimeBound, TimeValue, MAX_DEPTH,
 };
 pub use replay::{
     Indexes, Replay, ReplayBlock, ReplayBook, Sizes, Step, Step64, StepV, Tops, Value,
@@ -110,7 +120,7 @@ pub use schema::{
     RAW_FLOAT_SCALE,
 };
 pub use writer::{
-    suggest, write, write_report, write_to_vec, write_to_vec_with, write_with, Book, Report,
-    SideValue, TimeColumn, WriteOptions, Writer, MAX_METADATA, MAX_METADATA_KEY,
-    MAX_METADATA_VALUE,
+    suggest, write, write_report, write_to_vec, write_to_vec_with, write_with, AttachmentCodec,
+    Book, Report, SideValue, TimeColumn, WriteOptions, Writer, MAX_ATTACHMENTS, MAX_METADATA,
+    MAX_METADATA_KEY, MAX_METADATA_VALUE,
 };

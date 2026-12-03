@@ -195,3 +195,39 @@ jobs:
           cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
           cp -r tests/reference "$RUNNER_TEMP/tests/reference"  # the reference files (test_reference.py)
           cd "$RUNNER_TEMP" && python -m pytest -q tests
+
+  # ---------------------------------------------------------------- Windows (x86-64, clang-cl / clang)
+  rust-windows:
+    name: Rust (windows-latest, clang-cl)
+    runs-on: windows-latest
+    env:
+      CC: clang-cl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-clang-cl
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --release
+      - run: cargo run --release --example quickstart
+
+  python-windows:
+    name: Python 3.13 (windows-latest)
+    runs-on: windows-latest
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install ".[dev]"
+      - shell: bash
+        run: |
+          cp -r python/tests "$RUNNER_TEMP/tests"
+          cp tests/type_matrix.json "$RUNNER_TEMP/tests/"
+          cp -r tests/reference "$RUNNER_TEMP/tests/reference"
+          cd "$RUNNER_TEMP" && python -m pytest -q tests

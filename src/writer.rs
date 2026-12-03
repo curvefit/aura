@@ -16,10 +16,33 @@ struct Target {
 
 /// Most metadata entries per file.
 pub const MAX_METADATA: usize = ffi::AURA_MAX_META;
+/// Most optional named attachments per file.
+pub const MAX_ATTACHMENTS: usize = ffi::AURA_MAX_ATTACHMENTS;
 /// Longest metadata key, in bytes.
 pub const MAX_METADATA_KEY: usize = 4096;
 /// Largest metadata value, in bytes (64 MiB).
 pub const MAX_METADATA_VALUE: usize = 1 << 26;
+
+/// Compression codec for an optional named attachment ([`Writer::add_attachment`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentCodec {
+    /// Store attachment bytes verbatim.
+    Raw,
+    /// Compress with Aura's native chunked rANS lane coder.
+    Rans,
+    /// Choose the smaller of [`AttachmentCodec::Raw`] and [`AttachmentCodec::Rans`].
+    Auto,
+}
+
+impl AttachmentCodec {
+    fn code(self) -> u8 {
+        match self {
+            AttachmentCodec::Raw => ffi::AURA_ATTACH_RAW,
+            AttachmentCodec::Rans => ffi::AURA_ATTACH_RANS,
+            AttachmentCodec::Auto => ffi::AURA_ATTACH_AUTO,
+        }
+    }
+}
 
 /// Largest block size the format accepts.
 const MAX_BLOCK_ROWS: u32 = 1 << 24;
@@ -43,6 +66,7 @@ pub struct Writer {
 struct Typed {
     opts: WriteOptions,
     meta: Vec<(CString, Vec<u8>)>,
+    attachments: Vec<(CString, u8, Vec<u8>)>,
 }
 
 unsafe impl Send for Writer {}
@@ -180,6 +204,55 @@ impl Writer {
         })?;
         self.meta_count += 1;
         Ok(())
+    }
+
+    /// Attach a named optional payload (skipped by normal readers) before [`Writer::finish`].
+    ///
+    /// May be called before or after writing batches. Names must be unique UTF-8 strings of 1 to 63
+    /// bytes without NUL; at most [`MAX_ATTACHMENTS`] entries per file.
+    pub fn add_attachment(
+        &mut self,
+        name: &str,
+        codec: AttachmentCodec,
+        data: &[u8],
+    ) -> Result<()> {
+        if name.is_empty() || name.len() >= ffi::AURA_MAX_NAME {
+            return Err(Error::custom(format!(
+                "attachment name must be 1 to {} bytes, got {}",
+                ffi::AURA_MAX_NAME - 1,
+                name.len()
+            )));
+        }
+        let cname = CString::new(name)
+            .map_err(|_| Error::custom(format!("attachment name '{name}' contains a NUL byte")))?;
+        if let Some(t) = &mut self.typed {
+            if self.ptr.is_null() {
+                if t.attachments.iter().any(|(n, _, _)| n == &cname) {
+                    return Err(Error::custom(format!("duplicate attachment name '{name}'")));
+                }
+                if t.attachments.len() >= MAX_ATTACHMENTS {
+                    return Err(Error::custom(format!(
+                        "too many attachments (max {MAX_ATTACHMENTS})"
+                    )));
+                }
+                t.attachments.push((cname, codec.code(), data.to_vec()));
+                return Ok(());
+            }
+        }
+        let ptr = if data.is_empty() {
+            ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        check(unsafe {
+            ffi::aura_writer_add_attachment(
+                self.ptr,
+                cname.as_ptr(),
+                codec.code(),
+                ptr,
+                data.len() as i64,
+            )
+        })
     }
 
     /// Intern `strings` into the dictionary of string column `column_idx` and return their file-wide ids.
@@ -648,14 +721,15 @@ impl Book {
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     time_column: TimeColumn,
-    block_size: Option<u32>,
-    profile: Option<Profile>,
+    pub(crate) block_size: Option<u32>,
+    pub(crate) profile: Option<Profile>,
     book: Option<Book>,
     fold_snapshots: bool,
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     plan: Option<String>,
     relations: Vec<Stated>,
     discover: Option<bool>,
+    attachments: Vec<(String, AttachmentCodec, Vec<u8>)>,
 }
 
 /// What a caller stated about one column ([`WriteOptions::plain`], [`WriteOptions::scale`],
@@ -835,6 +909,17 @@ impl WriteOptions {
         self
     }
 
+    /// Attach a named optional payload (skipped by normal readers).
+    pub fn attachment(
+        mut self,
+        name: impl Into<String>,
+        codec: AttachmentCodec,
+        data: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.attachments.push((name.into(), codec, data.into()));
+        self
+    }
+
     fn schema_for(&self, batch: &Batch) -> Result<Schema> {
         let mut s = batch.infer_schema()?;
         s = match &self.time_column {
@@ -920,7 +1005,11 @@ pub fn write_to_vec_with(batch: &Batch, opts: &WriteOptions) -> Result<Vec<u8>> 
     let mut w = if batch.groups().is_empty() {
         Writer::open_memory(opts)?
     } else {
-        Writer::create_memory(&opts.schema_for(batch)?)?
+        let mut w = Writer::create_memory(&opts.schema_for(batch)?)?;
+        for (name, codec, data) in &opts.attachments {
+            w.add_attachment(name, *codec, data)?;
+        }
+        w
     };
     w.write_batch(batch)?;
     w.finish_into_vec()
@@ -931,6 +1020,7 @@ impl Typed {
         Self {
             opts: opts.clone(),
             meta: Vec::new(),
+            attachments: Vec::new(),
         }
     }
 }
@@ -1316,6 +1406,28 @@ impl Writer {
             return self.check_core(rc, "cannot create");
         }
         self.ptr = p;
+        let queued: Vec<(CString, u8, Vec<u8>)> = {
+            let t = self.typed.as_mut().expect("typed writer");
+            let mut out = Vec::new();
+            for (name, codec, data) in &t.opts.attachments {
+                let cn = CString::new(name.as_str()).map_err(|_| {
+                    Error::custom(format!("attachment name '{name}' contains a NUL byte"))
+                })?;
+                out.push((cn, codec.code(), data.clone()));
+            }
+            out.append(&mut t.attachments);
+            out
+        };
+        for (cn, code, data) in queued {
+            let ptr = if data.is_empty() {
+                ptr::null()
+            } else {
+                data.as_ptr()
+            };
+            check(unsafe {
+                ffi::aura_writer_add_attachment(self.ptr, cn.as_ptr(), code, ptr, data.len() as i64)
+            })?;
+        }
         Ok(())
     }
 

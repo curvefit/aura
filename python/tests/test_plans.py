@@ -114,7 +114,7 @@ def test_the_notes_area_says_what_the_file_is():
     b = aura.write_bytes(stamped(trades_table()), description="trades of one day, synthetic")
     n = b[NOTES].decode("utf-8")
     lines = dict(ln.split(": ", 1) for ln in n.split("\n") if ": " in ln)
-    assert lines["file"] == "Aura columnar market data, format version 10"
+    assert lines["file"] == "Aura columnar market data, format 1.0 (v11)"
     assert lines["about"] == "https://github.com/curvefit/aura"
     assert "aura.read" in lines["read"] and "aura head" in lines["read"]
     assert lines["description"] == "trades of one day, synthetic"
@@ -133,7 +133,7 @@ def test_the_notes_area_says_what_the_file_is():
     assert re.search(r"\ntime: 1700000000\d{6} \.\. 17000000\d{8} \(column ts\)\n", plain[NOTES].decode())  # an integer time column: its numbers
     small = aura.write_bytes(stamped(trades_table()), profile="small")
     assert small.find(b"aura-plan") < 0 and "aura plan export" in small[NOTES].decode()
-    assert aura.plan(small).startswith("aura-plan version=10 block_rows=65536 profile=small time=ts\n")
+    assert aura.plan(small).startswith("aura-plan version=11 block_rows=65536 profile=small time=ts\n")
 
 
 def test_a_book_has_notes_too():
@@ -393,21 +393,21 @@ def test_names_that_need_quotes_round_trip():
 @pytest.mark.parametrize("text, why", [
     ("", "empty"),
     ("hello\n", "starts with the line"),
-    ("aura-plan version=9 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=0\n", "format version 9"),
-    ("aura-plan version=10 block_rows=16 profile=fast\na: int64 kind=int64 pred=raw pos=0\n", "needs version="),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\n", "no column"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw\n", "line 2.*pos="),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int65 kind=int64 pred=raw pos=0\n", "line 2.*unknown type"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=diff(b) pos=0\n"
+    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=0\n", "format version 10"),
+    ("aura-plan version=11 block_rows=16 profile=fast\na: int64 kind=int64 pred=raw pos=0\n", "needs version="),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\n", "no column"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw\n", "line 2.*pos="),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int65 kind=int64 pred=raw pos=0\n", "line 2.*unknown type"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=diff(b) pos=0\n"
      "b: int64 kind=int64 pred=raw pos=1\n", "line 2.*earlier lines"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=zz\na: int64 kind=int64 pred=raw pos=0\n", "time column 'zz'"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=0\n"
+    ("aura-plan version=11 block_rows=16 profile=fast time=zz\na: int64 kind=int64 pred=raw pos=0\n", "time column 'zz'"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=0\n"
      "a: int64 kind=int64 pred=raw pos=1\n", "line 3.*twice"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=5\n", "valid plan"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: string kind=int64 pred=raw pos=0\n", "valid plan"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=0 wat=1\n", "unknown field 'wat'"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=float_expr(a) pos=0\n", "line 2"),
-    ("aura-plan version=10 block_rows=16 profile=fast time=-\n\"a: int64 kind=int64 pred=raw pos=0\n", "line 2"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=5\n", "valid plan"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: string kind=int64 pred=raw pos=0\n", "valid plan"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=raw pos=0 wat=1\n", "unknown field 'wat'"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\na: int64 kind=int64 pred=float_expr(a) pos=0\n", "line 2"),
+    ("aura-plan version=11 block_rows=16 profile=fast time=-\n\"a: int64 kind=int64 pred=raw pos=0\n", "line 2"),
 ])
 def test_a_plan_text_that_is_wrong_is_refused_with_its_line(text, why):
     with pytest.raises(aura.AuraError, match=why):
@@ -849,7 +849,7 @@ def test_form_in_a_plan_text_goes_with_its_predictor():
     """A finding of the hostile-file fuzzer (seed numbers 4 and 5 of the 10-minute run): the parser took a follow
     column with a form number only float_expr has, and a form on a column that has none; the plan it gave then
     had no text and no writer took it. The texts are the fuzzer's."""
-    head = "aura-plan version=10 block_rows=65536 profile=default time=ts\nts: int64 kind=int64 pred=grid pos=0\n"
+    head = "aura-plan version=11 block_rows=65536 profile=default time=ts\nts: int64 kind=int64 pred=grid pos=0\n"
     close = "close: float64 kind=float64 scale=2 pred=step pos=1\n"
     for line, message in (
         ("notional: float64 kind=float64 scale=raw pred=follow form=7 pos=2\n", "form=7 is not a form of follow"),

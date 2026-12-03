@@ -200,6 +200,17 @@ typedef struct {
     uint8_t  is_f64;
 } StageCol;
 
+typedef struct {
+    char     name[AURA_MAX_NAME];
+    uint8_t  codec;
+    uint8_t  flags;
+    uint32_t crc32;
+    uint64_t offset;
+    uint64_t raw_len;
+    uint8_t *stored;
+    int64_t  stored_len;
+} WAttach;
+
 #define WRITE_WAVE_MAX 16
 
 struct AuraWriter {
@@ -222,6 +233,8 @@ struct AuraWriter {
     int64_t        tot_child;
     MetaKV         meta[AURA_MAX_META];
     uint32_t       nmeta;
+    WAttach       *attach;     /* optional named attachments written before dict_offset (SPEC 3.8) */
+    uint32_t       nattach;
     WDict          dicts[AURA_MAX_COLUMNS];
     /* Rows that do not fill a block yet. Batches of any size are gathered here so that block boundaries, and
        the AUTO plan made on the first block, do not depend on how the caller sliced the input. */
@@ -392,12 +405,11 @@ static int writer_write_header(AuraWriter *w) {
 /* ---- The file of a writer on a path: written beside the target, renamed over it at finish ---------------
    The rows go to a hidden temporary file in the target's folder, `.<name>.aura-tmp-<16 hex digits>` (the same
    folder, so the rename stays on one file system), created exclusively: a name that exists already takes new
-   digits, at most 16 times. aura_writer_finish flushes it, syncs it to the disk (fsync; F_FULLFSYNC on macOS,
-   where fsync leaves the data in the drive's cache), closes it, renames it over the target (POSIX rename
-   replaces the target in one step) and syncs the folder, so the new name is on the disk too. A reader that
-   opens the target finds the old file or the complete new one, also after a crash or a power cut. A writer
-   closed before a successful finish (abandoned, or failed) removes its temporary file and leaves the target
-   alone. Windows is not supported. */
+   digits, at most 16 times. aura_writer_finish flushes it, syncs it to the disk (fsync; F_FULLFSYNC on macOS;
+   FlushFileBuffers on Windows), closes it, renames it over the target (POSIX rename / MoveFileExW replace in
+   one step) and syncs the folder on POSIX. A reader that opens the target finds the old file or the complete
+   new one, also after a crash or a power cut. A writer closed before a successful finish (abandoned, or failed)
+   removes its temporary file and leaves the target alone. */
 static uint64_t tmp_mix(uint64_t x) { /* splitmix64: spreads the bits of the seed over the 16 digits */
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -405,32 +417,34 @@ static uint64_t tmp_mix(uint64_t x) { /* splitmix64: spreads the bits of the see
     return x ^ (x >> 31);
 }
 
-static int sync_fd(int fd) {
-#if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(fd, F_FULLFSYNC) == 0) return 0; /* not every file system takes it; fsync then */
-#endif
-    return fsync(fd);
-}
-
 static int writer_create_file(AuraWriter *w, const char *path, int no_fsync) {
     size_t len = path ? strlen(path) : 0;
     if (len == 0) return terr(AURA_ERR_ARGS, "cannot create a file with an empty name");
-    struct stat st;
-    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+    int found = 0;
+    if (aura_os_is_dir(path, &found))
         return terr(AURA_ERR_IO, "cannot create '%s': it is a directory", path);
-    const char *slash = strrchr(path, '/');
+    const char *slash = aura_os_last_sep(path);
     size_t dlen = slash ? (size_t)(slash - path) : 0;
     const char *base = slash ? slash + 1 : path;
     if (!*base) return terr(AURA_ERR_IO, "cannot create '%s': it is a directory", path);
-    char *dir = (char *)malloc(dlen + 2);
+    char *dir = (char *)malloc(dlen + 3);
     char *tmp = (char *)malloc(len + 32);
     w->target = (char *)malloc(len + 1);
     if (!dir || !tmp || !w->target) { free(dir); free(tmp); return terr(AURA_ERR_NOMEM, "out of memory"); }
     memcpy(w->target, path, len + 1);
-    if (slash) { memcpy(dir, path, dlen ? dlen : 1); dir[dlen ? dlen : 1] = 0; } /* "/x": the folder is "/" */
-    else memcpy(dir, ".", 2);
-    int found = stat(dir, &st) == 0;
-    if (!found || !S_ISDIR(st.st_mode)) {
+    if (slash) {
+        size_t clen = dlen ? dlen : 1; /* "/x": the folder is "/" */
+#if defined(_WIN32)
+        if (dlen == 2 && path[1] == ':') clen = 3; /* "C:\x": keep drive root "C:\" */
+#endif
+        memcpy(dir, path, clen);
+        dir[clen] = 0;
+    } else {
+        memcpy(dir, ".", 2);
+    }
+    found = 0;
+    int is_dir = aura_os_is_dir(dir, &found);
+    if (!found || !is_dir) {
         int e = found ? ENOTDIR : errno;
         int rc = terr(AURA_ERR_IO, "cannot create '%s': %s (directory '%s' does not exist)", path, strerror(e), dir);
         free(dir);
@@ -438,31 +452,21 @@ static int writer_create_file(AuraWriter *w, const char *path, int no_fsync) {
         return rc;
     }
     free(dir);
-    struct timespec ts = {0, 0};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t seed = ((uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec) ^ ((uint64_t)getpid() << 40) ^
-                    (uint64_t)(uintptr_t)w;
-    int fd = -1, err = 0;
-    for (int attempt = 0; attempt < 16 && fd < 0; attempt++) {
+    uint64_t seed = aura_os_seed() ^ (uint64_t)(uintptr_t)w;
+    FILE *fp = NULL;
+    int err = 0;
+    for (int attempt = 0; attempt < 16 && !fp; attempt++) {
         snprintf(tmp, len + 32, "%.*s.%s.aura-tmp-%016llx", (int)(base - path), path, base,
                  (unsigned long long)tmp_mix(seed + (uint64_t)attempt));
-        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
-        err = fd < 0 ? errno : 0;
-        if (fd < 0 && err != EEXIST) break;
+        fp = aura_os_create_tmp(tmp, &err);
+        if (!fp && err != EEXIST) break;
     }
-    if (fd < 0) {
+    if (!fp) {
         int rc = terr(AURA_ERR_IO, "cannot create '%s': %s (temporary file '%s')", path, strerror(err), tmp);
         free(tmp);
         return rc;
     }
-    w->fp = fdopen(fd, "wb");
-    if (!w->fp) {
-        int rc = terr(AURA_ERR_IO, "cannot create '%s': %s", path, strerror(errno));
-        close(fd);
-        remove(tmp);
-        free(tmp);
-        return rc;
-    }
+    w->fp = fp;
     w->tmp = tmp;
     w->no_fsync = no_fsync;
     return AURA_OK;
@@ -474,36 +478,16 @@ static int writer_land_file(AuraWriter *w) {
     w->fp = NULL;
     int bad = fflush(fp) != 0;
     int err = bad ? errno : 0;
-    if (!bad && !w->no_fsync && sync_fd(fileno(fp)) != 0) { bad = 1; err = errno; }
+    if (!bad && !w->no_fsync && aura_os_sync_fp(fp) != 0) { bad = 1; err = errno; }
     if (fclose(fp) != 0 && !bad) { bad = 1; err = errno; }
     if (bad) return terr(AURA_ERR_IO, "cannot write '%s': %s", w->target, strerror(err));
-    if (rename(w->tmp, w->target) != 0)
+    if (aura_os_replace_file(w->tmp, w->target) != 0)
         return terr(AURA_ERR_IO, "cannot replace '%s' with '%s': %s", w->target, w->tmp, strerror(errno));
     free(w->tmp);
     w->tmp = NULL;
-    if (!w->no_fsync) {
-        /* the folder holds the new name: sync it too. A folder that cannot be opened or synced (some file systems
-           refuse) leaves the rename in the kernel's hands; the file itself is complete either way. */
-        const char *slash = strrchr(w->target, '/');
-        size_t dlen = slash ? (size_t)(slash - w->target) : 0;
-        char *dir = (char *)malloc(dlen + 2);
-        if (dir) {
-            if (slash) { memcpy(dir, w->target, dlen ? dlen : 1); dir[dlen ? dlen : 1] = 0; }
-            else memcpy(dir, ".", 2);
-            int fd = open(dir, O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
-                int rc = sync_fd(fd);
-                int e = errno;
-                close(fd);
-                if (rc != 0 && e == EIO) {
-                    free(dir);
-                    return terr(AURA_ERR_IO, "'%s' is complete, but its folder could not be synced: %s", w->target,
-                                strerror(e));
-                }
-            }
-            free(dir);
-        }
-    }
+    if (!w->no_fsync && aura_os_sync_dir(w->target) != 0)
+        return terr(AURA_ERR_IO, "'%s' is complete, but its folder could not be synced: %s", w->target,
+                    strerror(errno));
     return AURA_OK;
 }
 
@@ -551,6 +535,82 @@ int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uin
     if (len) memcpy(w->meta[idx].val, val, len);
     w->meta[idx].len = len;
     w->nmeta++;
+    return AURA_OK;
+}
+
+static int attach_encode_rans(const uint8_t *data, int64_t len, BufW *out, int profile) {
+    if (len == 0) return AURA_OK;
+    int64_t cmax = len < ATTACH_CHUNK_MAX ? len : ATTACH_CHUNK_MAX;
+    int64_t *vals = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+    if (!vals) return AURA_ERR_NOMEM;
+    int rc = AURA_OK;
+    for (int64_t pos = 0; pos < len;) {
+        int64_t n = len - pos < ATTACH_CHUNK_MAX ? len - pos : ATTACH_CHUNK_MAX;
+        for (int64_t i = 0; i < n; i++) vals[i] = data[pos + i];
+        bw_uv(out, (uint64_t)n);
+        if (enc_lane_int(out, vals, NULL, 0, NULL, 1, n, 1, profile) < 0 || out->err) {
+            rc = out->err ? out->err : AURA_ERR_NOMEM;
+            break;
+        }
+        pos += n;
+    }
+    free(vals);
+    if (rc != AURA_OK) return rc;
+    uint64_t blen = (uint64_t)out->len;
+    uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
+    if ((uint64_t)len > budget) return AURA_ERR_OVERFLOW;
+    return AURA_OK;
+}
+
+int aura_writer_add_attachment(AuraWriter *w, const char *name, uint8_t codec,
+                               const uint8_t *data, int64_t len) {
+    if (!w || !name || w->finished || len < 0 || (len > 0 && !data)) return AURA_ERR_ARGS;
+    if (w->failed) return w->failed;
+    size_t nl = strlen(name);
+    if (nl == 0 || nl >= AURA_MAX_NAME) return AURA_ERR_ARGS;
+    if (utf8_bad((const uint8_t *)name, (int64_t)nl) >= 0) return AURA_ERR_ARGS;
+    if (codec != AURA_ATTACH_RAW && codec != AURA_ATTACH_RANS && codec != AURA_ATTACH_AUTO)
+        return AURA_ERR_ARGS;
+    if (w->nattach >= AURA_MAX_ATTACHMENTS) return AURA_ERR_ARGS;
+    for (uint32_t k = 0; k < w->nattach; k++)
+        if (strcmp(w->attach[k].name, name) == 0) return AURA_ERR_ARGS;
+
+    WAttach *na = (WAttach *)realloc(w->attach, sizeof(WAttach) * (size_t)(w->nattach + 1));
+    if (!na) return AURA_ERR_NOMEM;
+    w->attach = na;
+    WAttach *a = &w->attach[w->nattach];
+    memset(a, 0, sizeof(*a));
+    memcpy(a->name, name, nl + 1);
+    a->flags = 0;
+    a->raw_len = (uint64_t)len;
+
+    if (codec == AURA_ATTACH_RAW || len == 0) {
+        a->codec = (codec == AURA_ATTACH_RANS) ? AURA_ATTACH_RANS : AURA_ATTACH_RAW;
+        if (len > 0) {
+            a->stored = (uint8_t *)malloc((size_t)len);
+            if (!a->stored) return AURA_ERR_NOMEM;
+            memcpy(a->stored, data, (size_t)len);
+        }
+        a->stored_len = len;
+    } else {
+        BufW cw = {0};
+        int rc = attach_encode_rans(data, len, &cw, w->schema.profile);
+        if (rc == AURA_OK && (codec == AURA_ATTACH_RANS || cw.len < len)) {
+            a->codec = AURA_ATTACH_RANS;
+            a->stored = cw.data;
+            a->stored_len = cw.len;
+        } else {
+            free(cw.data);
+            if (codec == AURA_ATTACH_RANS) return rc != AURA_OK ? rc : AURA_ERR_OVERFLOW;
+            a->codec = AURA_ATTACH_RAW;
+            a->stored = (uint8_t *)malloc((size_t)len);
+            if (!a->stored) return AURA_ERR_NOMEM;
+            memcpy(a->stored, data, (size_t)len);
+            a->stored_len = len;
+        }
+    }
+    a->crc32 = aura_crc32(a->stored, a->stored_len, 0);
+    w->nattach++;
     return AURA_OK;
 }
 
@@ -613,7 +673,7 @@ int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes,
         uint64_t h32 = hring[i % INTERN_PF];
         const int same = rep[i % INTERN_PF];
         if (i + INTERN_PF < count) INTERN_FILL(i + INTERN_PF);
-        if (same) { out_ids[i] = out_ids[i - 1]; continue; }
+        if (same && i > 0) { out_ids[i] = out_ids[i - 1]; continue; }
         if (d->table && i + INTERN_PF / 2 < count) {
             uint64_t hb = hring[(i + INTERN_PF / 2) % INTERN_PF];
             uint64_t e = d->table[hb & d->tmask];
@@ -1183,6 +1243,15 @@ int aura_writer_finish(AuraWriter *w) {
 
     if (w->nblocks > (int64_t)UINT32_MAX) return AURA_ERR_OVERFLOW;
 
+    /* Optional named attachment payloads: stored between the last block and dict_offset, each with its own
+       CRC-32 verified on read; normal table readers never touch these bytes (docs/SPEC.md 3.8). */
+    for (uint32_t k = 0; k < w->nattach; k++) {
+        WAttach *a = &w->attach[k];
+        a->offset = w->file_pos;
+        int rc = writer_emit_bytes(w, a->stored, a->stored_len);
+        if (rc != AURA_OK) return rc;
+    }
+
     /* Dictionary section: one record per STR column and per text-form column, in column order */
     uint64_t dict_offset = w->file_pos;
     BufW dw = {0};
@@ -1221,13 +1290,38 @@ int aura_writer_finish(AuraWriter *w) {
     free(iw.data);
     if (rc != AURA_OK) return rc;
 
-    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | reserved = 0 | "AIX1" */
+    /* Optional attachment directory: follows the block directory when nattach > 0, covered by footer_crc32 */
+    uint32_t attach_dir_len = 0;
+    if (w->nattach > 0) {
+        BufW aw = {0};
+        bw_uv(&aw, (uint64_t)w->nattach);
+        for (uint32_t k = 0; k < w->nattach; k++) {
+            const WAttach *a = &w->attach[k];
+            bw_str(&aw, a->name);
+            bw_u8(&aw, a->codec);
+            bw_u8(&aw, a->flags);
+            bw_uv(&aw, a->offset);
+            bw_uv(&aw, (uint64_t)a->stored_len);
+            bw_uv(&aw, a->raw_len);
+            bw_u32le(&aw, a->crc32);
+        }
+        if (aw.err) { free(aw.data); return aw.err; }
+        if (aw.len > (int64_t)UINT32_MAX) { free(aw.data); return AURA_ERR_OVERFLOW; }
+        attach_dir_len = (uint32_t)aw.len;
+        fcrc = aura_crc32(aw.data, aw.len, fcrc);
+        rc = writer_emit_bytes(w, aw.data, aw.len);
+        free(aw.data);
+        if (rc != AURA_OK) return rc;
+    }
+
+    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | attach_dir_len | "AIX1" */
     uint8_t trailer[AURA_TRAILER_LEN] = {0};
     for (int i = 0; i < 8; i++) trailer[i] = (uint8_t)(index_offset >> (8 * i));
     for (int i = 0; i < 8; i++) trailer[8 + i] = (uint8_t)(dict_offset >> (8 * i));
     uint32_t nb = (uint32_t)w->nblocks;
     for (int i = 0; i < 4; i++) trailer[16 + i] = (uint8_t)(nb >> (8 * i));
     for (int i = 0; i < 4; i++) trailer[20 + i] = (uint8_t)(fcrc >> (8 * i));
+    for (int i = 0; i < 4; i++) trailer[24 + i] = (uint8_t)(attach_dir_len >> (8 * i));
     memcpy(trailer + 28, "AIX1", 4);
 
     rc = writer_emit_bytes(w, trailer, AURA_TRAILER_LEN);
@@ -1245,8 +1339,9 @@ int aura_writer_finish(AuraWriter *w) {
         uint8_t notes[AURA_NOTES_BYTES];
         notes_build(notes, &w->schema, w->blocks, w->nblocks, w->tot_parent, w->tot_child, w->description, w->book_note);
         if (w->fp) {
-            if (fseeko(w->fp, AURA_NOTES_OFFSET, SEEK_SET) != 0 || fwrite(notes, 1, sizeof notes, w->fp) != sizeof notes ||
-                fseeko(w->fp, 0, SEEK_END) != 0)
+            if (aura_os_fseek64(w->fp, AURA_NOTES_OFFSET, SEEK_SET) != 0 ||
+                fwrite(notes, 1, sizeof notes, w->fp) != sizeof notes ||
+                aura_os_fseek64(w->fp, 0, SEEK_END) != 0)
                 return (w->failed = terr(AURA_ERR_IO, "cannot write '%s': %s", w->target, strerror(errno)));
         } else {
             memcpy(w->mem_out.data + AURA_NOTES_OFFSET, notes, sizeof notes);
@@ -1275,7 +1370,7 @@ void aura_writer_close(AuraWriter *w) {
     if (!w) return;
     typed_free(w->typed);
     if (w->fp) fclose(w->fp);
-    if (w->tmp) remove(w->tmp); /* never finished: the core's own temporary file goes, the target stays */
+    if (w->tmp) aura_os_remove(w->tmp); /* never finished: the core's own temporary file goes, the target stays */
     free(w->tmp);
     free(w->target);
     free(w->mem_out.data);
@@ -1288,6 +1383,8 @@ void aura_writer_close(AuraWriter *w) {
     free(w->stated);
     wbook_free(&w->book);
     for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
+    for (uint32_t k = 0; k < w->nattach; k++) free(w->attach[k].stored);
+    free(w->attach);
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) wdict_free(&w->dicts[i]);
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(w->st_col[i].data); free(w->st_col[i].nulls); free(w->st_col[i].hi); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(w->st_gc[g]);

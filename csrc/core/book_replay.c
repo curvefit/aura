@@ -1508,7 +1508,7 @@ static int book_replay_out(BookJob *J) {
     const size_t a_px = ((size_t)T * 8 + 63) & ~(size_t)63;
     const size_t a_st = ((size_t)T * (size_t)(vw / 8) + 63) & ~(size_t)63;
     const size_t a_cl = ((size_t)J->n_clr * 4 + 63) & ~(size_t)63;
-    uint8_t *mem = (uint8_t *)aligned_alloc(64, a_idx + a_sz + a_px + a_st + 2 * a_cl + 64);
+    uint8_t *mem = (uint8_t *)aura_aligned_alloc(64, a_idx + a_sz + a_px + a_st + 2 * a_cl + 64);
     if (!mem) return -2;
     J->rep->mem[J->blk] = mem;
     AuraReplayBlock *o = &J->rep->blk[J->blk];
@@ -1580,7 +1580,7 @@ __attribute__((noinline)) static int book_replay_values_out(BookJob *J) {
     const size_t a_idx = ((size_t)R * (size_t)(iw / 8) + 63) & ~(size_t)63;
     const size_t a_px = ((size_t)T * 8 + 63) & ~(size_t)63;
     const size_t a_cl = ((size_t)J->n_clr * 4 + 63) & ~(size_t)63;
-    uint8_t *mem = (uint8_t *)aligned_alloc(64, a_idx + total + a_px + 2 * a_cl + 64);
+    uint8_t *mem = (uint8_t *)aura_aligned_alloc(64, a_idx + total + a_px + 2 * a_cl + 64);
     if (!mem) return -2;
     J->rep->mem[J->blk] = mem;
     AuraReplayBlock *o = &J->rep->blk[J->blk];

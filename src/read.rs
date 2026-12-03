@@ -11,6 +11,42 @@ use crate::ffi;
 use crate::schema::{Axis, Schema};
 use crate::util::{check_openable, path_cstring};
 
+/// Directory entry of one optional named attachment ([`File::attachments`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentInfo {
+    /// Attachment name (unique UTF-8 string within the file).
+    pub name: String,
+    /// Storage codec (`0` = raw, `1` = Aura rANS, others reserved).
+    pub codec: u8,
+    /// Reserved per-attachment flags byte.
+    pub flags: u8,
+    /// CRC-32 of the stored payload bytes.
+    pub crc32: u32,
+    /// Absolute byte offset of the stored payload in the file.
+    pub offset: u64,
+    /// Stored (compressed) byte length in the file.
+    pub stored_len: u64,
+    /// Uncompressed byte length.
+    pub raw_len: u64,
+}
+
+impl AttachmentInfo {
+    fn from_raw(a: &ffi::AuraAttachmentInfo) -> Self {
+        let name = unsafe { CStr::from_ptr(a.name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            name,
+            codec: a.codec,
+            flags: a.flags,
+            crc32: a.crc32,
+            offset: a.offset,
+            stored_len: a.stored_len,
+            raw_len: a.raw_len,
+        }
+    }
+}
+
 /// Directory entry of one block, from [`File::block_info`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockInfo {
@@ -187,6 +223,10 @@ impl File {
         })
     }
 
+    pub(crate) fn raw_ptr(&self) -> *const ffi::AuraFile {
+        self.ptr
+    }
+
     /// Raw dictionary of string column `column_idx` (decoded on first use, shared by later calls and threads).
     pub fn str_dict(&self, column_idx: usize) -> Result<StrDict<'_>> {
         if column_idx >= ffi::AURA_MAX_COLUMNS {
@@ -354,6 +394,92 @@ impl File {
             }
         }
         map
+    }
+
+    /// List optional named attachments stored in the file without decoding their payloads.
+    pub fn attachments(&self) -> Vec<AttachmentInfo> {
+        let n = unsafe { ffi::aura_file_num_attachments(self.ptr) };
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let mut raw = std::mem::MaybeUninit::<ffi::AuraAttachmentInfo>::uninit();
+            let rc = unsafe { ffi::aura_file_attachment_info(self.ptr, i, raw.as_mut_ptr()) };
+            if rc == ffi::AURA_OK {
+                out.push(AttachmentInfo::from_raw(unsafe { &raw.assume_init() }));
+            }
+        }
+        out
+    }
+
+    /// Look up one attachment's metadata by name.
+    pub fn attachment_info(&self, name: &str) -> Result<Option<AttachmentInfo>> {
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| Error::custom(format!("attachment name '{name}' contains a NUL byte")))?;
+        let mut raw = std::mem::MaybeUninit::<ffi::AuraAttachmentInfo>::uninit();
+        let rc =
+            unsafe { ffi::aura_file_find_attachment(self.ptr, cname.as_ptr(), raw.as_mut_ptr()) };
+        if rc == ffi::AURA_ERR_NOT_FOUND {
+            return Ok(None);
+        }
+        check_last(rc)?;
+        Ok(Some(AttachmentInfo::from_raw(unsafe {
+            &raw.assume_init()
+        })))
+    }
+
+    /// Zero-copy slice of an attachment's stored (possibly compressed) bytes, verifying its CRC-32.
+    pub fn attachment_stored(&self, name: &str, verify_crc: bool) -> Result<&[u8]> {
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| Error::custom(format!("attachment name '{name}' contains a NUL byte")))?;
+        let mut ptr: *const u8 = ptr::null();
+        let mut len: i64 = 0;
+        let rc = unsafe {
+            ffi::aura_file_attachment_stored(
+                self.ptr,
+                cname.as_ptr(),
+                verify_crc as c_int,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        check_last(rc)?;
+        let len = usize::try_from(len).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT))?;
+        if len == 0 || ptr.is_null() {
+            return Ok(&[]);
+        }
+        Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+
+    /// Read and decode a named attachment, verifying its CRC-32.
+    pub fn read_attachment(&self, name: &str) -> Result<Vec<u8>> {
+        self.read_attachment_opts(name, true)
+    }
+
+    /// Like [`File::read_attachment`], choosing whether to verify its CRC-32.
+    pub fn read_attachment_opts(&self, name: &str, verify_crc: bool) -> Result<Vec<u8>> {
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| Error::custom(format!("attachment name '{name}' contains a NUL byte")))?;
+        let mut ptr: *mut u8 = ptr::null_mut();
+        let mut len: i64 = 0;
+        let rc = unsafe {
+            ffi::aura_file_read_attachment(
+                self.ptr,
+                cname.as_ptr(),
+                verify_crc as c_int,
+                &mut ptr,
+                &mut len,
+            )
+        };
+        check_last(rc)?;
+        let n = usize::try_from(len).map_err(|_| Error::from_code(ffi::AURA_ERR_CORRUPT))?;
+        let out = if n == 0 || ptr.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, n) }.to_vec()
+        };
+        if !ptr.is_null() {
+            unsafe { ffi::aura_free(ptr as *mut c_void) };
+        }
+        Ok(out)
     }
 
     /// The notes area: the 512 bytes of text at the start of the file that say what the file is (what a hex
@@ -622,7 +748,7 @@ impl TimeBound {
         })
     }
 
-    fn value(&self, keep: &mut Vec<std::ffi::CString>) -> Result<ffi::AuraValue> {
+    pub(crate) fn value(&self, keep: &mut Vec<std::ffi::CString>) -> Result<ffi::AuraValue> {
         let mut v = ffi::AuraValue {
             kind: ffi::AURA_V_NONE,
             nanos: 0,

@@ -547,11 +547,17 @@ def test_linux_mimalloc_pool_adapts_hugepage_advice(monkeypatch) -> None:
     t = _table(n)
     data = aura.write_bytes(t)
 
-    # 1. Unfragmented RAM: keep mimalloc's MADV_HUGEPAGE so faulting purged slabs uses 2 MiB huge pages.
+    # 1. Unfragmented RAM: do not advise MADV_NOHUGEPAGE; keep mimalloc's initial huge-page advice intact
+    # (note: under LD_PRELOAD=libasan.so, mimalloc's initial VMA may lack 'hg' before any explicit madvise).
+    probe = pa.allocate_buffer(2 << 20)
+    probe_has_hg = "hg" in _vma_flags_for(probe.address)
+    del probe
     monkeypatch.setattr(aura, "_free_thp_pages", lambda _order: 10_000)
     got = aura.read(data, as_arrow=True)
     vmflags = _vma_flags_for(got["px"].chunks[0].buffers()[1].address)
-    assert "hg" in vmflags and "nh" not in vmflags, vmflags
+    assert "nh" not in vmflags, vmflags
+    if probe_has_hg:
+        assert "hg" in vmflags, vmflags
     del got
     gc.collect()
 

@@ -7,6 +7,7 @@ import hashlib
 import os
 import platform
 import shlex
+import shutil
 import subprocess
 from ctypes import (
     POINTER,
@@ -34,7 +35,12 @@ AURA_MAX_GROUPS = 8
 AURA_REPLAY_GROUP_COLUMNS = 0x1  # aura_file_read_replay: decode the message columns too
 AURA_REPLAY_FIRST_VALUE = 0xFE00  # ... and only the first value per level (the quantity)
 AURA_MAX_NAME = 64
+AURA_MAX_ATTACHMENTS = 64
 AURA_DEFAULT_BLOCK = 65536
+
+AURA_ATTACH_RAW = 0
+AURA_ATTACH_RANS = 1
+AURA_ATTACH_AUTO = 255
 
 
 AURA_KIND_INT64 = 0
@@ -268,6 +274,11 @@ class AuraFileInfoC(Structure):
                 ("time_max", AuraValueC)]
 
 
+class AuraAttachmentInfoC(Structure):
+    _fields_ = [("name", c_char * AURA_MAX_NAME), ("codec", c_uint8), ("flags", c_uint8),
+                ("crc32", c_uint32), ("offset", c_uint64), ("stored_len", c_uint64), ("raw_len", c_uint64)]
+
+
 _LIB: ctypes.CDLL | None = None
 
 
@@ -311,27 +322,45 @@ def _build_from_source(csrc: Path) -> Path:
             "arm64/aarch64"
         )
     flags = shlex.split(os.environ.get("CFLAGS", ""))
-    cc = os.environ.get("CC", "cc")
+    is_win = platform.system() == "Windows"
+    cc = os.environ.get("CC")
+    if not cc:
+        if is_win:
+            cc = next(
+                (p for p in (shutil.which("clang"), shutil.which("clang-cl"), shutil.which("gcc"),
+                             r"C:\Program Files\LLVM\bin\clang.exe", r"C:\Program Files\LLVM\bin\clang-cl.exe")
+                 if p and os.path.isfile(p)),
+                "clang",
+            )
+        else:
+            cc = "cc"
     # the unity file aura.c includes the modules under core/: every source byte is part of the key
     sources = [csrc / "aura.h", csrc / "aura.c", *sorted((csrc / "core").glob("*.[ch]"))]
     key = b"\0".join(p.read_bytes() for p in sources) + b"\0" + "\0".join([arch, cc, *flags]).encode()
     digest = hashlib.sha256(key).hexdigest()[:16]
     cache_dir = _cache_dir()
-    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    ext = ".dll" if is_win else (".dylib" if platform.system() == "Darwin" else ".so")
     so_path = cache_dir / f"libaura_{digest}{ext}"
     if so_path.is_file():
         return so_path
-    cmd = [cc, "-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}", *flags,
-           str(csrc / "aura.c"), "-o", "", "-lpthread", "-lm"]
     tmp_so = cache_dir / f".tmp_{os.getpid()}_{so_path.name}"
-    cmd[cmd.index("")] = str(tmp_so)
+    if is_win and "clang-cl" in Path(cc).stem.lower():
+        cmd = [cc, "/nologo", "/O2", "/std:c11", "/DAURA_BUILD_DLL", "/LD", f"/I{csrc}", *flags,
+               str(csrc / "aura.c"), f"/Fe:{tmp_so}"]
+    elif is_win:
+        extra = ["-static-libgcc"] if "gcc" in Path(cc).stem.lower() else []
+        cmd = [cc, "-O3", "-std=c11", "-DAURA_BUILD_DLL", "-shared", *extra, f"-I{csrc}", *flags,
+               str(csrc / "aura.c"), "-o", str(tmp_so)]
+    else:
+        cmd = [cc, "-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}", *flags,
+               str(csrc / "aura.c"), "-o", str(tmp_so), "-lpthread", "-lm"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True)
     except FileNotFoundError:
         raise RuntimeError(
             f"aura: cannot build the native library: C compiler {cc!r} not found. Install gcc or clang "
             "(or set CC), or install a prebuilt package with `pip install .` from the repository root, "
-            "or set AURA_LIB=/path/to/libaura.so."
+            "or set AURA_LIB=/path/to/libaura."
         ) from None
     if res.returncode != 0:
         raise RuntimeError(f"aura: compiling the C core failed ({' '.join(cmd)}):\n{res.stderr}")
@@ -347,7 +376,12 @@ def _locate_lib() -> Path:
             raise RuntimeError(f"aura: AURA_LIB is set to {env_lib!r}, which does not exist")
         return Path(env_lib)
     here = Path(__file__).resolve().parent
-    built = sorted(here.glob("_libaura*.so")) + sorted(here.glob("_libaura*.dylib"))
+    built = (
+        sorted(here.glob("_libaura*.so"))
+        + sorted(here.glob("_libaura*.dylib"))
+        + sorted(here.glob("_libaura*.pyd"))
+        + sorted(here.glob("_libaura*.dll"))
+    )
     if built:
         return built[0]
     csrc = _find_csrc()
@@ -423,6 +457,19 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_meta_key.restype = c_char_p
     lib.aura_file_meta_val.argtypes = [c_void_p, c_uint32, POINTER(c_uint32)]
     lib.aura_file_meta_val.restype = POINTER(c_uint8)
+
+    lib.aura_writer_add_attachment.argtypes = [c_void_p, c_char_p, c_uint8, POINTER(c_uint8), c_int64]
+    lib.aura_writer_add_attachment.restype = c_int
+    lib.aura_file_num_attachments.argtypes = [c_void_p]
+    lib.aura_file_num_attachments.restype = c_uint32
+    lib.aura_file_attachment_info.argtypes = [c_void_p, c_uint32, POINTER(AuraAttachmentInfoC)]
+    lib.aura_file_attachment_info.restype = c_int
+    lib.aura_file_find_attachment.argtypes = [c_void_p, c_char_p, POINTER(AuraAttachmentInfoC)]
+    lib.aura_file_find_attachment.restype = c_int
+    lib.aura_file_attachment_stored.argtypes = [c_void_p, c_char_p, c_int, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_file_attachment_stored.restype = c_int
+    lib.aura_file_read_attachment.argtypes = [c_void_p, c_char_p, c_int, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_file_read_attachment.restype = c_int
 
 
 

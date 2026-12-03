@@ -2,7 +2,7 @@
 
 Small `.aura` files, the inputs they were written from and what a read of them gives, one case per format feature. A new implementation of the format (a reader, a writer, or both) must reproduce them exactly; `python/tests/test_reference.py` and `tests/reference.rs` hold this implementation to them. Everything here is synthetic, made by `tools/make_reference.py` from fixed seeds; this file is written by it too.
 
-Format version 10: 31 cases, 3 files that must be refused, 202 of 204 format items covered (table below).
+Format version 11: 31 cases, 3 files that must be refused, 202 of 204 format items covered (table below).
 
 ## Folder
 

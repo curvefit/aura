@@ -117,7 +117,7 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
     RansEncSym et_stk[2048];
     uint32_t *cnt = (ns <= 2048) ? cnt_stk : (uint32_t *)calloc(ns, sizeof(uint32_t));
     RansEncSym *et = (ns <= 2048) ? et_stk : (RansEncSym *)malloc(ns * sizeof(RansEncSym));
-    if (cnt == cnt_stk) memset(cnt, 0, ns * sizeof(uint32_t));
+    if (ns <= 2048) memset(cnt_stk, 0, ns * sizeof(uint32_t));
     uint16_t *wb[4] = {0}, *wp[4];
     int rc = -1;
     if (!cnt || !et) goto out;
@@ -241,7 +241,7 @@ out:
    in lane order, exactly as the scalar loop does. */
 static uint8_t g_neon_rn_idx[16][16]; /* lane mask m -> TBL byte indices that spread the next words to its lanes */
 static uint8_t g_neon_rn_len[16];     /* lane mask m -> bytes consumed (2 per renormalizing lane) */
-static pthread_once_t g_neon_rn_once = PTHREAD_ONCE_INIT;
+static aura_once_t g_neon_rn_once = AURA_ONCE_INIT;
 static void neon_rn_init(void) {
     for (int m = 0; m < 16; m++) {
         int w = 0;
@@ -301,7 +301,7 @@ static inline uint8x16x2_t neon_tab16(const uint16_t *t) {
 static int dec_rans_neon_small(int tl, const uint32_t *F, const uint32_t *C, int S, const uint8_t *ctx, int nct,
                                int64_t n2, uint32_t *X, const uint8_t **p, const uint8_t *const *pend,
                                uint16_t *sym) {
-    pthread_once(&g_neon_rn_once, neon_rn_init);
+    aura_once(&g_neon_rn_once, neon_rn_init);
     const int binary = (S == 2 && nct <= 8), single = !binary && nct == 1;
     uint16_t f0_t[16] = {0}, fq_t[16] = {0}, cum_t[16] = {0}, th_t[3][16];
     uint16x8_t thr[15];
@@ -370,7 +370,7 @@ static int dec_rans_neon_small(int tl, const uint32_t *F, const uint32_t *C, int
    dec_rans_shuf32_body; NEON has no gather, so the four lookups of a vector are scalar loads. */
 static int dec_rans_neon_table(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
                                const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
-    pthread_once(&g_neon_rn_once, neon_rn_init);
+    aura_once(&g_neon_rn_once, neon_rn_init);
     const uint32x4_t mk = vdupq_n_u32((1u << tl) - 1), one = vdupq_n_u32(1);
     const int32x4_t shr = vdupq_n_s32(-tl), shl = vdupq_n_s32(tl), shs = vdupq_n_s32(-2 * tl);
     uint32x4_t V[8];
@@ -837,15 +837,16 @@ static AURA_TGT_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const 
 }
 #endif
 
-static pthread_key_t g_rans_lut_key;
-static pthread_once_t g_rans_lut_once = PTHREAD_ONCE_INIT;
-static void rans_lut_key_init(void) { pthread_key_create(&g_rans_lut_key, free); }
+static aura_tls_t g_rans_lut_key;
+static aura_once_t g_rans_lut_once = AURA_ONCE_INIT;
+static void AURA_TLS_CC rans_lut_free(void *p) { free(p); }
+static void rans_lut_key_init(void) { aura_tls_create(&g_rans_lut_key, rans_lut_free); }
 static uint32_t *get_tls_rans_lut(void) {
-    pthread_once(&g_rans_lut_once, rans_lut_key_init);
-    uint32_t *p = (uint32_t *)pthread_getspecific(g_rans_lut_key);
+    aura_once(&g_rans_lut_once, rans_lut_key_init);
+    uint32_t *p = (uint32_t *)aura_tls_get(g_rans_lut_key);
     if (!p) {
         p = (uint32_t *)malloc(sizeof(uint32_t) * 65536);
-        if (p) pthread_setspecific(g_rans_lut_key, p);
+        if (p) aura_tls_set(g_rans_lut_key, p);
     }
     return p;
 }

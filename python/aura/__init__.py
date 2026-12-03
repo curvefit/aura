@@ -38,6 +38,9 @@ import numpy as np
 
 from . import _types as T
 from ._core import (
+    AURA_ATTACH_AUTO,
+    AURA_ATTACH_RANS,
+    AURA_ATTACH_RAW,
     AURA_DEFAULT_BLOCK,
     AURA_KIND_BOOL,
     AURA_KIND_BYTES16,
@@ -103,6 +106,7 @@ from ._core import (
     ROLE_SIDE,
     ROLE_SNAPSHOT,
     AuraArrayInC,
+    AuraAttachmentInfoC,
     AuraFileInfoC,
     ALLOC_FN,
     FREE_FN,
@@ -126,13 +130,20 @@ __all__ = [
     "AuraTypeError",
     "ReplayBook",
     "Writer",
+    "attachments",
+    "canonical_content_hash",
     "edit_notes",
     "info",
     "plan",
+    "port",
     "read",
+    "read_attachment",
     "read_pandas",
+    "read_polars",
     "read_table",
+    "revert",
     "scan",
+    "scan_polars",
     "write",
     "write_book",
     "suggest",
@@ -144,12 +155,14 @@ pa = T.pa
 pc = T.pc
 
 _PROFILES = {"fast": AURA_PROFILE_FAST, "default": AURA_PROFILE_DEFAULT, "small": AURA_PROFILE_SMALL}
+_ATTACH_CODECS = {"raw": AURA_ATTACH_RAW, "rans": AURA_ATTACH_RANS, "auto": AURA_ATTACH_AUTO}
+_ATTACH_CODEC_NAMES = {AURA_ATTACH_RAW: "raw", AURA_ATTACH_RANS: "rans"}
 
 class AuraError(RuntimeError):
     """A file is corrupt or not an Aura file, a schema is invalid, or an I/O call failed."""
 
 
-AURA_VERSION = 10  # the format version this release reads and writes (AURA_VERSION in csrc/aura.h)
+AURA_VERSION = 11  # Format 1.0 (wire version 11; AURA_VERSION in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -367,6 +380,7 @@ class Writer:
         path: str | os.PathLike[str] | None,
         *,
         metadata: Mapping[str, bytes | str] | None = None,
+        attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
         ts: str | None | bool = None,
         block_size: int = AURA_DEFAULT_BLOCK,
         profile: str = "default",
@@ -437,6 +451,32 @@ class Writer:
         # the columns come from the first batch; a file on a path is created now (hidden, beside the target)
         rc = self._lib.aura_writer_open(byref(self._ptr), None if self._path is None else os.fsencode(self._path),
                                         None, 0, byref(opt))
+        if rc != 0:
+            raise _core_error(rc)
+        if attachments:
+            try:
+                for aname, aval in attachments.items():
+                    if isinstance(aval, tuple) and len(aval) == 2:
+                        self.add_attachment(aname, aval[0], codec=aval[1])
+                    else:
+                        self.add_attachment(aname, aval)
+            except BaseException:
+                self.close()
+                raise
+
+    def add_attachment(self, name: str, data: bytes | bytearray | memoryview | str, *, codec: str = "auto") -> None:
+        """Attach a named optional payload (skipped by normal readers) before :meth:`finish`."""
+        if self._closed or self._finished:
+            raise AuraError("this Writer is already finished or closed")
+        if not isinstance(name, str) or not name:
+            raise ValueError("attachment name must be a non-empty string")
+        code = _ATTACH_CODECS.get(codec)
+        if code is None:
+            raise ValueError(f"unknown attachment codec {codec!r}; expected 'auto', 'raw' or 'rans'")
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        ptr = buf.ctypes.data_as(POINTER(c_uint8)) if buf.size else None
+        rc = self._lib.aura_writer_add_attachment(self._ptr, name.encode("utf-8"), code, ptr, buf.size)
         if rc != 0:
             raise _core_error(rc)
 
@@ -528,6 +568,7 @@ def write_book(
     side_values: tuple[Any, Any] | None = None,
     message_columns: Sequence[str] = (),
     metadata: Mapping[str, bytes | str] | None = None,
+    attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     description: str | None = None,
@@ -568,8 +609,8 @@ def write_book(
     Returns None, or the file bytes when ``path`` is None.
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
-    w = Writer(path, metadata=metadata, ts=ts, block_size=block_size, profile=profile, _roles=roles,
-               description=description)
+    w = Writer(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size, profile=profile,
+               _roles=roles, description=description)
     try:
         w.write(data)
         return w.finish()
@@ -711,6 +752,7 @@ def write(
     *,
     ts: str | None | bool = None,
     metadata: Mapping[str, bytes | str] | None = None,
+    attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     fold: bool = False,
@@ -779,8 +821,9 @@ def write(
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
     """
-    out = _write_impl(path, data, report=report, ts=ts, metadata=metadata, block_size=block_size, profile=profile,
-                      fold=fold, description=description, plan=plan, relations=relations, discover=discover)
+    out = _write_impl(path, data, report=report, ts=ts, metadata=metadata, attachments=attachments,
+                      block_size=block_size, profile=profile, fold=fold, description=description, plan=plan,
+                      relations=relations, discover=discover)
     return out[1] if report else None
 
 
@@ -789,6 +832,7 @@ def write_bytes(
     *,
     ts: str | None | bool = None,
     metadata: Mapping[str, bytes | str] | None = None,
+    attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     fold: bool = False,
@@ -798,10 +842,55 @@ def write_bytes(
     discover: bool | None = None,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
-    out = _write_impl(None, data, ts=ts, metadata=metadata, block_size=block_size, profile=profile, fold=fold,
-                      description=description, plan=plan, relations=relations, discover=discover)
+    out = _write_impl(None, data, ts=ts, metadata=metadata, attachments=attachments, block_size=block_size,
+                      profile=profile, fold=fold, description=description, plan=plan, relations=relations,
+                      discover=discover)
     assert out is not None
     return out
+
+
+def _attachments_list(f: _File) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    n = f.lib.aura_file_num_attachments(f.ptr)
+    ai = AuraAttachmentInfoC()
+    for k in range(n):
+        _check(f.lib.aura_file_attachment_info(f.ptr, k, byref(ai)), "attachments")
+        out.append({
+            "name": ai.name.decode("utf-8", errors="replace"),
+            "codec": _ATTACH_CODEC_NAMES.get(int(ai.codec), int(ai.codec)),
+            "flags": int(ai.flags),
+            "crc32": int(ai.crc32),
+            "offset": int(ai.offset),
+            "stored_bytes": int(ai.stored_len),
+            "raw_bytes": int(ai.raw_len),
+        })
+    return out
+
+
+def attachments(source: str | os.PathLike[str] | bytes | bytearray | memoryview, *, verify_crc: bool = True) -> list[dict[str, Any]]:
+    """List the optional named attachments stored in an Aura file without decoding their payloads."""
+    with _File(source, verify_crc) as f:
+        return _attachments_list(f)
+
+
+def read_attachment(source: str | os.PathLike[str] | bytes | bytearray | memoryview, name: str, *,
+                    verify_crc: bool = True, raw: bool = False) -> bytes:
+    """Read and decode a named attachment from an Aura file (or return its stored bytes when ``raw=True``)."""
+    with _File(source, verify_crc) as f:
+        p, n = c_void_p(), c_int64()
+        bname = name.encode("utf-8")
+        if raw:
+            rc = f.lib.aura_file_attachment_stored(f.ptr, bname, int(verify_crc), byref(p), byref(n))
+            if rc != 0:
+                raise _read_error(rc)
+            return ctypes.string_at(p, n.value) if n.value else b""
+        rc = f.lib.aura_file_read_attachment(f.ptr, bname, int(verify_crc), byref(p), byref(n))
+        if rc != 0:
+            raise _read_error(rc)
+        try:
+            return ctypes.string_at(p, n.value) if n.value else b""
+        finally:
+            f.lib.aura_free(p)
 
 
 # ======================================================================================================
@@ -1845,6 +1934,13 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
             out["stored_columns"] = stored
         if f.derived:
             out["book_roles"] = _book_roles(f)
+        att = _attachments_list(f)
+        if att:
+            out["attachments"] = att
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out
+
+
+from .polars import read_polars, scan_polars  # noqa: E402, F401
+from .port import canonical_content_hash, port, revert  # noqa: E402, F401

@@ -284,19 +284,23 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         if (calc != hcrc) return AURA_ERR_CRC;
     }
 
-    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | reserved | "AIX1".
-       Footer = dictionary section [dict_off, idx_off) + block directory [idx_off, foot_end). */
+    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | attach_dir_len | "AIX1".
+       Footer = dictionary section [dict_off, idx_off) + block directory [idx_off, attach_dir_off)
+              + optional attachment directory [attach_dir_off, foot_end). */
     const uint8_t *tr = p + f->len - AURA_TRAILER_LEN;
     if (memcmp(tr + 28, "AIX1", 4) != 0) return AURA_ERR_CORRUPT;
     uint64_t idx_off  = rd64le(tr);
     uint64_t dict_off = rd64le(tr + 8);
     uint32_t nblocks  = rd32le(tr + 16);
     uint32_t fcrc     = rd32le(tr + 20);
+    uint32_t adir_len = rd32le(tr + 24);
     uint64_t data0    = (uint64_t)AURA_HEADER_OFFSET + hlen;
     uint64_t foot_end = (uint64_t)(f->len - AURA_TRAILER_LEN);
-    if (rd32le(tr + 24) != 0 || dict_off < data0 || dict_off > idx_off || idx_off > foot_end)
+    if (dict_off < data0 || dict_off > idx_off || idx_off > foot_end ||
+        (uint64_t)adir_len > foot_end - idx_off)
         return AURA_ERR_CORRUPT;
-    int64_t idx_len = (int64_t)(foot_end - idx_off);
+    uint64_t attach_dir_off = foot_end - (uint64_t)adir_len;
+    int64_t idx_len = (int64_t)(attach_dir_off - idx_off);
     if (verify_crc && aura_crc32(p + dict_off, (int64_t)(foot_end - dict_off), 0) != fcrc)
         return AURA_ERR_CRC;
 
@@ -358,7 +362,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
         if (!f->blocks) return AURA_ERR_NOMEM;
     }
     BufR ir = {p + idx_off, p + idx_off + idx_len, 0};
-    uint64_t cur_off = 0;
+    uint64_t cur_off = 0, blocks_end = data0;
     int64_t  cur_ts = 0, p_acc = 0, c_acc = 0;
     for (uint32_t b = 0; b < nblocks; b++) {
         AuraBlockInfo *bi = &f->blocks[b];
@@ -383,18 +387,64 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
             bi->parent_rows > INT64_MAX - p_acc || bi->child_rows > INT64_MAX - c_acc ||
             bi->offset < data0 || bi->len > dict_off || bi->offset > dict_off - bi->len)
             return AURA_ERR_CORRUPT;
+        if (bi->offset + bi->len > blocks_end) blocks_end = bi->offset + bi->len;
         p_acc += bi->parent_rows;
         c_acc += bi->child_rows;
     }
     if (ir.err || ir.p != ir.end) return AURA_ERR_CORRUPT;
     f->tot_parent = p_acc;
     f->tot_child  = c_acc;
+
+    /* Parse optional attachment directory (docs/SPEC.md 3.8). Unknown codecs are accepted here so normal readers
+       skip attachments cleanly; payloads lie in [blocks_end, dict_off), non-overlapping and in order. */
+    if (adir_len > 0) {
+        BufR ar = {p + attach_dir_off, p + foot_end, 0};
+        uint64_t na = br_uv(&ar);
+        if (ar.err || na == 0 || na > AURA_MAX_ATTACHMENTS) return AURA_ERR_CORRUPT;
+        f->attachments = (AuraAttachmentInfo *)calloc((size_t)na, sizeof(AuraAttachmentInfo));
+        if (!f->attachments) return AURA_ERR_NOMEM;
+        f->nattachments = (uint32_t)na;
+        uint64_t prev_end = blocks_end;
+        for (uint32_t k = 0; k < (uint32_t)na; k++) {
+            AuraAttachmentInfo *a = &f->attachments[k];
+            uint64_t nl = br_uv(&ar);
+            if (ar.err || nl == 0 || nl >= AURA_MAX_NAME || ar.end - ar.p < (int64_t)nl) return AURA_ERR_CORRUPT;
+            if (memchr(ar.p, 0, (size_t)nl) || utf8_bad(ar.p, (int64_t)nl) >= 0) return AURA_ERR_CORRUPT;
+            memcpy(a->name, ar.p, (size_t)nl);
+            a->name[nl] = '\0';
+            ar.p += nl;
+            for (uint32_t j = 0; j < k; j++)
+                if (strcmp(f->attachments[j].name, a->name) == 0) return AURA_ERR_CORRUPT;
+            a->codec      = br_u8(&ar);
+            a->flags      = br_u8(&ar);
+            a->offset     = br_uv(&ar);
+            a->stored_len = br_uv(&ar);
+            a->raw_len    = br_uv(&ar);
+            a->crc32      = br_u32le(&ar);
+            if (ar.err) return AURA_ERR_CORRUPT;
+            if (a->offset < prev_end || a->stored_len > dict_off || a->offset > dict_off - a->stored_len)
+                return AURA_ERR_CORRUPT;
+            if (a->codec == AURA_ATTACH_RAW && a->stored_len != a->raw_len) return AURA_ERR_CORRUPT;
+            if (a->codec == AURA_ATTACH_RANS) {
+                if (a->raw_len == 0) {
+                    if (a->stored_len != 0) return AURA_ERR_CORRUPT;
+                } else {
+                    uint64_t budget = a->stored_len > (UINT64_MAX - DICT_SLACK) / DICT_RATIO
+                                    ? UINT64_MAX : DICT_SLACK + DICT_RATIO * a->stored_len;
+                    if (a->stored_len == 0 || a->raw_len > budget || a->raw_len > (uint64_t)INT64_MAX)
+                        return AURA_ERR_CORRUPT;
+                }
+            }
+            prev_end = a->offset + a->stored_len;
+        }
+        if (ar.err || ar.p != ar.end) return AURA_ERR_CORRUPT;
+    }
     return AURA_OK;
 }
 
 static AuraFile *file_alloc(void) {
     AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
-    if (f && pthread_mutex_init(&f->dict_mu, NULL) != 0) { free(f); return NULL; }
+    if (f && aura_mutex_init(&f->dict_mu) != 0) { free(f); return NULL; }
     return f;
 }
 
@@ -415,29 +465,17 @@ static int file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int v
 static int file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (!out || !path) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
-    /* O_NONBLOCK: opening a FIFO read-only would otherwise wait for a writer before the type could be checked;
-       it has no effect on a regular file */
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0) return AURA_ERR_IO;
-    struct stat st;
-    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return AURA_ERR_IO; }
-    if (S_ISDIR(st.st_mode)) { close(fd); errno = EISDIR; return AURA_ERR_IO; }
-    /* only a regular file can be mapped and has a size that means anything (a symlink to one is followed by open) */
-    if (!S_ISREG(st.st_mode)) { close(fd); errno = ENOTSUP; return AURA_ERR_IO; }
-    /* A file that another process truncates after this point makes reads of the mapped pages past the new end
-       fail with SIGBUS: mmap cannot be made safe against that, and this code does not try (docs/SPEC.md, "Opening
-       a file"). Bytes that change in place are caught by the block checksums; a file that shrinks is not. */
-    if (st.st_size < 16) { close(fd); return AURA_ERR_CORRUPT; }
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return AURA_ERR_IO;
+    const uint8_t *map = NULL;
+    int64_t len = 0;
+    int rc = aura_os_mmap_ro(path, &map, &len);
+    if (rc != AURA_OK) return rc;
 
     AuraFile *f = file_alloc();
-    if (!f) { munmap(map, (size_t)st.st_size); return AURA_ERR_NOMEM; }
-    f->data    = (const uint8_t *)map;
-    f->len     = (int64_t)st.st_size;
+    if (!f) { aura_os_munmap_ro(map, len); return AURA_ERR_NOMEM; }
+    f->data    = map;
+    f->len     = len;
     f->is_mmap = 1;
-    int rc = parse_aura_container(f, verify_crc);
+    rc = parse_aura_container(f, verify_crc);
     if (rc != AURA_OK) { aura_file_close(f); return rc; }
     *out = f;
     return AURA_OK;
@@ -460,9 +498,9 @@ static int open_failure(int rc, const uint8_t *head, int64_t len, const uint8_t 
     if (rc == AURA_ERR_VERSION) {
         int v = head[4];
         if (v != AURA_VERSION)
-            return terr(rc, "cannot read %s: it is Aura format version %d, this release reads version %d.%s", what, v,
-                        AURA_VERSION, v < AURA_VERSION
-                        ? " Files of an older format version cannot be read by this release: write the data again "
+            return terr(rc, "cannot read %s: it is Aura format version %d, this release reads version %d (format %s).%s",
+                        what, v, AURA_VERSION, AURA_FORMAT_STR, v < AURA_VERSION
+                        ? " Files of a pre-1.0 format version cannot be read by this release: write the data again "
                           "from its source (re-encode)."
                         : " It was written by a newer release of Aura: read it with that release or a later one.");
         return terr(rc, "cannot read %s: it uses a format feature this release does not know (prefix flags 0x%02x); "
@@ -500,11 +538,11 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     }
     uint8_t head[16] = {0}, tail[4] = {0};
     int64_t len = 0;
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = aura_os_fopen_rb(path);
     if (fp) {
         len = (int64_t)fread(head, 1, sizeof head, fp);
-        if (len >= 4 && fseek(fp, -4, SEEK_END) == 0 && fread(tail, 1, 4, fp) != 4) memset(tail, 0, 4);
-        if (len == 16 && fseek(fp, 0, SEEK_END) == 0) len = (int64_t)ftell(fp);
+        if (len >= 4 && aura_os_fseek64(fp, -4, SEEK_END) == 0 && fread(tail, 1, 4, fp) != 4) memset(tail, 0, 4);
+        if (len == 16 && aura_os_fseek64(fp, 0, SEEK_END) == 0) len = aura_os_ftell64(fp);
         fclose(fp);
     }
     /* a table file of another format: say how to bring it in */
@@ -513,7 +551,7 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     size_t pl = strlen(path);
     for (size_t k = 0; k < sizeof ext / sizeof ext[0]; k++) {
         size_t el = strlen(ext[k]);
-        if (pl >= el && !strncasecmp(path + pl - el, ext[k], el))
+        if (pl >= el && !aura_strncasecmp(path + pl - el, ext[k], el))
             hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)";
     }
     return open_failure(rc, head, len, tail, what, hint);
@@ -521,7 +559,7 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
 
 void aura_file_close(AuraFile *f) {
     if (!f) return;
-    if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
+    if (f->is_mmap && f->data) aura_os_munmap_ro(f->data, f->len);
     free(f->blocks);
     for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
     for (uint32_t i = 0; f->dicts && i < f->schema.num_columns; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
@@ -529,7 +567,8 @@ void aura_file_close(AuraFile *f) {
     free(f->str_count);
     free(f->deps_mask);
     free(f->derived);
-    pthread_mutex_destroy(&f->dict_mu);
+    free(f->attachments);
+    aura_mutex_destroy(&f->dict_mu);
     free(f);
 }
 
@@ -563,14 +602,14 @@ static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
     RDict *d = &f->dicts[column_idx];
     int st = __atomic_load_n(&d->state, __ATOMIC_ACQUIRE);
     if (st == 0) {
-        pthread_mutex_lock(&f->dict_mu);
+        aura_mutex_lock(&f->dict_mu);
         st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
         if (st == 0) {
             int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
             st = (rc == AURA_OK) ? 1 : rc;
             __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
         }
-        pthread_mutex_unlock(&f->dict_mu);
+        aura_mutex_unlock(&f->dict_mu);
     }
     return st > 0 ? AURA_OK : st;
 }
@@ -698,4 +737,108 @@ static int ts_resolve_order(const AuraFile *f, int order) {
     if (ts && ts->phys_kind == AURA_KIND_FLOAT64 && ts->scale == 255) return AURA_ORDER_F64;
     if (ts && ts->phys_kind == AURA_KIND_INT64 && (ts->column_flags & AURA_COL_F32)) return AURA_ORDER_F32;
     return AURA_ORDER_INT64;
+}
+
+/* ---- Optional named attachments (docs/SPEC.md 3.8) --------------------------------------------------------- */
+
+uint32_t aura_file_num_attachments(const AuraFile *f) {
+    return f ? f->nattachments : 0;
+}
+
+int aura_file_attachment_info(const AuraFile *f, uint32_t idx, AuraAttachmentInfo *out) {
+    if (!f || !out || idx >= f->nattachments) return AURA_ERR_ARGS;
+    *out = f->attachments[idx];
+    return AURA_OK;
+}
+
+static const AuraAttachmentInfo *find_attachment_ptr(const AuraFile *f, const char *name) {
+    if (!f || !name) return NULL;
+    for (uint32_t k = 0; k < f->nattachments; k++)
+        if (strcmp(f->attachments[k].name, name) == 0) return &f->attachments[k];
+    return NULL;
+}
+
+int aura_file_find_attachment(const AuraFile *f, const char *name, AuraAttachmentInfo *out) {
+    if (!f || !name || !out) return AURA_ERR_ARGS;
+    const AuraAttachmentInfo *a = find_attachment_ptr(f, name);
+    if (!a) return AURA_ERR_NOT_FOUND;
+    *out = *a;
+    return AURA_OK;
+}
+
+int aura_file_attachment_stored(const AuraFile *f, const char *name, int verify_crc,
+                                const uint8_t **out_data, int64_t *out_len) {
+    if (!f || !name || !out_data || !out_len) return AURA_ERR_ARGS;
+    const AuraAttachmentInfo *a = find_attachment_ptr(f, name);
+    if (!a) return AURA_ERR_NOT_FOUND;
+    const uint8_t *ptr = f->data + a->offset;
+    int64_t len = (int64_t)a->stored_len;
+    if (verify_crc && aura_crc32(ptr, len, 0) != a->crc32)
+        return terr(AURA_ERR_CRC, "attachment '%s': CRC-32 mismatch", a->name);
+    *out_data = ptr;
+    *out_len = len;
+    return AURA_OK;
+}
+
+static int attach_decode_rans(const uint8_t *stored, int64_t stored_len, int64_t raw_len, uint8_t **out_data) {
+    if (raw_len == 0) {
+        if (stored_len != 0) return AURA_ERR_CORRUPT;
+        uint8_t *empty = (uint8_t *)malloc(1);
+        if (!empty) return AURA_ERR_NOMEM;
+        *out_data = empty;
+        return AURA_OK;
+    }
+    int64_t cmax = raw_len < ATTACH_CHUNK_MAX ? raw_len : ATTACH_CHUNK_MAX;
+    uint8_t *out = (uint8_t *)malloc((size_t)raw_len);
+    int64_t *vals = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+    if (!out || !vals) { free(out); free(vals); return AURA_ERR_NOMEM; }
+    BufR r = {stored, stored + stored_len, 0};
+    int64_t done = 0;
+    while (done < raw_len) {
+        uint64_t n = br_uv(&r);
+        if (r.err || n == 0 || n > ATTACH_CHUNK_MAX || n > (uint64_t)(raw_len - done)) goto corrupt;
+        if (dec_lane_int(&r, vals, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto corrupt;
+        for (uint64_t i = 0; i < n; i++) {
+            if ((uint64_t)vals[i] > 255) goto corrupt;
+            out[done + (int64_t)i] = (uint8_t)vals[i];
+        }
+        done += (int64_t)n;
+    }
+    if (r.err || r.p != r.end || done != raw_len) goto corrupt;
+    free(vals);
+    *out_data = out;
+    return AURA_OK;
+corrupt:
+    free(out);
+    free(vals);
+    return AURA_ERR_CORRUPT;
+}
+
+int aura_file_read_attachment(const AuraFile *f, const char *name, int verify_crc,
+                              uint8_t **out_data, int64_t *out_len) {
+    if (!f || !name || !out_data || !out_len) return AURA_ERR_ARGS;
+    *out_data = NULL;
+    *out_len = 0;
+    const AuraAttachmentInfo *a = find_attachment_ptr(f, name);
+    if (!a) return AURA_ERR_NOT_FOUND;
+    const uint8_t *stored = f->data + a->offset;
+    int64_t slen = (int64_t)a->stored_len;
+    if (verify_crc && aura_crc32(stored, slen, 0) != a->crc32)
+        return terr(AURA_ERR_CRC, "attachment '%s': CRC-32 mismatch", a->name);
+    if (a->codec == AURA_ATTACH_RAW) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)(a->raw_len ? a->raw_len : 1));
+        if (!buf) return AURA_ERR_NOMEM;
+        if (a->raw_len) memcpy(buf, stored, (size_t)a->raw_len);
+        *out_data = buf;
+        *out_len = (int64_t)a->raw_len;
+        return AURA_OK;
+    }
+    if (a->codec == AURA_ATTACH_RANS) {
+        int rc = attach_decode_rans(stored, slen, (int64_t)a->raw_len, out_data);
+        if (rc != AURA_OK)
+            return terr(rc, "attachment '%s': cannot decode rANS payload", a->name);
+        *out_len = (int64_t)a->raw_len;
+        return AURA_OK;
+    }
+    return terr(AURA_ERR_VERSION, "attachment '%s': unknown codec %u", a->name, (unsigned)a->codec);
 }

@@ -157,7 +157,7 @@ fn only_regular_files_open_and_short_files_are_truncated() {
     }
     // prefix magic but shorter than prefix + trailer
     let short = d.join("short.aura");
-    std::fs::write(&short, b"AURA\x0a\x00\x01\x00 and then it ends").unwrap();
+    std::fs::write(&short, b"AURA\x0b\x00\x01\x00 and then it ends").unwrap();
     let e = File::open(&short).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Corrupt);
     assert!(e.to_string().contains("truncated"), "{e}");

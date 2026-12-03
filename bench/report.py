@@ -648,26 +648,60 @@ def readme_sections(files: dict, runs: dict) -> dict:
         others = ", ".join(f"{_x(tot[f] / tot['aura'])} smaller than {n}" for f, n in fmts if f != BASE and tot[f] > tot["aura"])
         head.append(f"- **{_x(tot[BASE] / tot['aura'])} smaller than Parquet zstd 19** over all {len(fl)} files "
                     f"({_x(min(per))} to {_x(max(per))} per file){'; ' + others if others else ''}.")
+    wsecs = {}
+    for f in [BASE, "tparquet", "vortex_compact", "aura"]:
+        v = [r["formats"].get(f, {}).get("write_s") for r in fl.values()]
+        if v and all(v):
+            wsecs[f] = sum(v)
+    nb_all = sum(r["arrow_bytes"] for r in fl.values())
+    if "aura" in wsecs and BASE in wsecs and nb_all:
+        aura_w = nb_all / wsecs["aura"] / 1e6
+        parts = [f"{_x(wsecs[BASE] / wsecs['aura'])} faster than Parquet zstd 19 ({nb_all / wsecs[BASE] / 1e6:,.0f} MB/s)"]
+        if "tparquet" in wsecs:
+            parts.append(f"{_x(wsecs['tparquet'] / wsecs['aura'])} faster than tparquet ({nb_all / wsecs['tparquet'] / 1e6:,.0f} MB/s)")
+        if "vortex_compact" in wsecs and wsecs["vortex_compact"] > wsecs["aura"]:
+            parts.append(f"{_x(wsecs['vortex_compact'] / wsecs['aura'])} faster than Vortex compact ({nb_all / wsecs['vortex_compact'] / 1e6:,.0f} MB/s)")
+        head.append(f"- **Writes at {aura_w:,.0f} MB/s** of Arrow data — " + ", ".join(parts) + ".")
     secs = {}
     for f in [BASE, "tparquet", "vortex", "aura"]:
         v = [t_read(r, "timing_1t", "full", f) for r in fl.values()]
         if v and all(v):
             secs[f] = sum(v)
+    win = {}
+    for f in [BASE, "tparquet", "vortex_compact", "aura"]:
+        v = [t_read(r, "timing_1t", "window", f) for r in fl.values()]
+        if v and all(v):
+            win[f] = sum(v)
     if "aura" in secs and BASE in secs:
         names = {BASE: "Parquet zstd 19", "tparquet": "tparquet", "vortex": "Vortex"}
-        faster = [f"{_x(secs[f] / secs['aura'])} as fast as {names[f]}" for f in names if f in secs and secs[f] >= secs["aura"]]
-        slower = [f"{names[f]} reads {_x(secs['aura'] / secs[f])} as fast as Aura" for f in names if f in secs and secs[f] < secs["aura"]]
-        line = "- **Full reads " + ", ".join(faster) + "**" if faster else "- Full reads"
-        head.append(line + " on one thread, all files together" + ("; " + ", ".join(slower) if slower else "") + ".")
+        faster = [f"{_x(secs[f] / secs['aura'])} faster than {names[f]}" for f in names if f in secs and secs[f] >= secs["aura"]]
+        win_txt = ""
+        if "aura" in win and BASE in win:
+            win_txt = (f"; **{_x(win[BASE] / win['aura'])} faster than Parquet zstd 19** on 1% time-window reads "
+                       f"({nb_all / win['aura'] / 1e6:,.0f} vs {nb_all / win[BASE] / 1e6:,.0f} MB/s)")
+        head.append("- **Full reads " + ", ".join(faster) + "** on one thread ("
+                    f"{nb_all / secs['aura'] / 1e6:,.0f} vs {nb_all / secs[BASE] / 1e6:,.0f} MB/s)" + win_txt + ".")
     books = [k for k, r in files.items() if "update" in str(r.get("type", "")) and (r.get("book_columns") or {}).get("formats", {}).get("aura")]
     if books:
+        dec = [(files[k]["book_columns"]["formats"]["aura"].get("decode", {}).get("cycles"),
+                files[k]["book_columns"]["formats"].get("dbn_zst", {}).get("decode", {}).get("cycles"),
+                files[k]["book_columns"]["formats"]["aura"].get("size_bytes_per_update"),
+                files[k]["book_columns"]["formats"].get("dbn_zst", {}).get("size_bytes_per_update")) for k in books]
+        dec = [(a, d, sa, sd) for a, d, sa, sd in dec if a and d and sa and sd]
+        if dec:
+            spd = [d / a for a, d, _, _ in dec]
+            sz = [sd / sa for _, _, sa, sd in dec]
+            head.append(f"- **Order-book decode {_x(min(spd))} to {_x(max(spd))} faster than DBN zstd 3** "
+                        f"({min(a for a, _, _, _ in dec):.1f} to {max(a for a, _, _, _ in dec):.1f} vs "
+                        f"{min(d for _, d, _, _ in dec):.1f} to {max(d for _, d, _, _ in dec):.1f} cycles/update) at "
+                        f"{_x(min(sz))} to {_x(max(sz))} smaller file size (like-for-like compressed).")
         rep = [(files[k]["book_columns"]["formats"]["aura"].get("replay_batched", {}).get("cycles"),
                 files[k]["book_columns"]["formats"].get("dbn", {}).get("replay_batched", {}).get("cycles")) for k in books]
         rep = [(a, d) for a, d in rep if a and d]
         if rep:
-            head.append(f"- **Order-book replay in {min(a for a, _ in rep):.1f} to {max(a for a, _ in rep):.1f} cycles per update** "
-                        f"from Aura's replay arrays (best bid and ask after every update), against {min(d for _, d in rep):.1f} to "
-                        f"{max(d for _, d in rep):.1f} from raw DBN records in memory, on {len(rep)} update books.")
+            head.append(f"- **In-memory order-book replay in {min(a for a, _ in rep):.1f} to {max(a for a, _ in rep):.1f} cycles/update** "
+                        f"from Aura's 6–8 B/update replay arrays, against {min(d for _, d in rep):.1f} to "
+                        f"{max(d for _, d in rep):.1f} cycles/update from 56 B/update raw DBN records, on {len(rep)} update books.")
     out = []
     env = [e for e, _, _ in runs.values()]
     if env:

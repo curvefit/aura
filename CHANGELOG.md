@@ -4,7 +4,34 @@ Notable changes to the file format, the C core and the Python and Rust bindings.
 
 ## Unreleased
 
-### Format
+### Format 1.0 (wire version 11)
+
+- **Format 1.0 freeze & backwards-compatibility guarantee:** Updated wire version `10 -> 11` (`format 1.0 (v11)` in the 512-byte plaintext notes header) and froze Format 1.0 with the guarantee that all v1.0+ files remain readable by future versions (`docs/SPEC.md`). Pre-1.0 files (versions 1..10) are refused cleanly.
+- **Optional named attachment section:** Added an optional `(name, codec, crc32, bytes)` attachment directory between the block directory and the footer, supporting `raw` (0), `rans` (1), and `auto` codecs with per-attachment CRC-32 verification and strict hostile-input bounds checks. Skipped completely by normal readers (`aura_writer_add_attachment`, `aura_file_num_attachments`, `aura_file_find_attachment`, `aura_file_read_attachment`; Python `attachments=` / `aura.attachments()` / `aura.read_attachment()`; Rust `WriteOptions::attach` / `File::attachments()` / `File::read_attachment()`; CLI `aura info` / `aura verify`).
+
+### One-shot `aura port` and byte-exact SHA-256 `aura revert`
+
+- Defined the `source.revert` v1 binary attachment schema and `ACAN1` canonical content hash (`docs/port-revert.md`).
+- **Tier 1 (byte-exact SHA-256):** CSV / TSV, flat JSON / NDJSON, and nested order-book NDJSON (Bybit `ob500`, Binance `depthUpdate`, Tardis `book_change`). Reconstructed bytes are verified against `source_sha256` on write and on `aura revert`.
+- **Tier 2 (byte-exact SHA-256):** Raw DBN (v1/v2/v3: Trades, MBO, MBP-1, MBP-10, OHLCV, Generic + `ts_out`) and uncompressed Arrow IPC (File & Stream).
+- **Tier 3:** Compressed archives (`.csv.gz`, `.csv.zst`, `.dbn.zst`, `.zip`) restore the byte-exact inner payload with inner SHA-256 verification and record outer archive SHA-256 in metadata; Parquet / `tparquet` / Vortex port losslessly and revert via `aura revert --to parquet|vortex` preserving Arrow schema and metadata with `ACAN1` canonical hash verification.
+- Exposed in CLI (`aura port`, `aura revert`), Rust (`aura::port_file`, `aura::revert_file`, `--features parquet`), and Python (`aura.port`, `aura.revert`, `aura.canonical_content_hash`) with wire-compatible cross-language interop.
+
+### Native engine integrations
+
+- **DuckDB C Extension (`integrations/duckdb/`):** Pure C11 loadable extension wrapping `dist/aura.c` exposing `read_aura(path_or_glob [, start, end, where, verify_crc])` and `read_aura_book(path_or_glob [, depth, start, end, as_ticks, verify_crc])` with projection, time-range, and equality pushdown, CMake build, standalone C/ASan test suite, and Community Extensions `description.yml`.
+- **Polars IO plugin (`python/aura/polars.py`):** `aura.scan_polars` / `aura.read_polars` built on `polars.io.plugins.register_io_source` with projection pushdown, early `n_rows` block termination, metadata-only `pl.len()`, `start`/`end`/`where` pushdown, globs, and `depth=N` fixed-size `Array` snapshots.
+- **Apache DataFusion (`integrations/datafusion/` + `aura::arrow_bridge`):** Added optional `--features arrow` streaming `AuraArrowScanner` and standalone `aura-datafusion` crate implementing DataFusion `TableProvider` and `ExecutionPlan` (`AuraTableProvider`).
+
+### Windows support
+
+- Added native Win32 OS abstraction (`csrc/core/os.h`: `SRWLOCK`, `CONDITION_VARIABLE`, `INIT_ONCE`, `_beginthreadex`, FLS TLS, UTF-16 `CreateFileW`/`CreateFileMappingW`/`MoveFileExW`/`FlushFileBuffers`, paired `_aligned_malloc`/`_aligned_free`), `AURA_API` DLL exports across all 106 public C functions, Win32 x86-64 `cpuid`/`xgetbv` and ARM64 ISA detection, Windows `setup.py`/`build.rs`/`_core.py` builds (`clang-cl`/`clang`/MinGW-w64), and Windows CI jobs.
+
+### Documentation
+
+- Overhauled `README.md` and `bench/report.py` to present fair, like-for-like benchmark comparisons (compressed vs compressed, in-memory vs in-memory, cold disk end-to-end, write throughput, and 1% time-window reads), fixed the stale column-limit note (`255 -> 1,024`), and documented Format 1.0, attachments, `aura port`/`revert`, engine integrations, and Windows support.
+
+### Earlier pre-1.0 format milestones
 
 - Format version 10: a notes area, the plan as text, saved plans. Every file has a 512-byte notes area after the
   prefix: lines of text that say what the file is, where the format lives, how to read it, a description the

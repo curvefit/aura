@@ -1,0 +1,35 @@
+# Ready-to-submit DuckDB Community Extensions manifest (hold off submitting until release tag).
+extension:
+  name: aura
+  description: Read Aura (.aura) columnar market-data and L2 order-book files directly in DuckDB with projection, time-range, and equality pushdown
+  version: 1.0.0
+  language: C
+  build: cmake
+  license: Apache-2.0
+  maintainers:
+    - curvefit
+
+repo:
+  github: curvefit/aura
+  ref: v1.0.0
+  subdir: integrations/duckdb
+
+docs:
+  hello_world: |
+    SELECT ts, price, qty
+    FROM read_aura('trades_*.aura', start='2026-01-07T14:30:00Z', end='2026-01-07T15:00:00Z')
+    LIMIT 10;
+
+    SELECT ts, bid_px[1] AS best_bid, ask_px[1] AS best_ask
+    FROM read_aura_book('book.aura', depth=10)
+    LIMIT 10;
+  extended_description: |
+    Aura is a compact columnar file format for sequential financial and order-book data (Format 1.0).
+    This C extension wraps Aura's single-file zero-dependency C core (dist/aura.c) via the DuckDB
+    C Extension API and exposes:
+
+    - `read_aura(path_or_glob [, start, end, where, verify_crc])`: scans one or more `.aura` files
+      with DuckDB projection pushdown (unprojected lanes are skipped on disk), block-level time-range
+      pruning via `start`/`end`, and block-skipping equality pushdown via `where`.
+    - `read_aura_book(path_or_glob [, depth=10, start, end, as_ticks=false, verify_crc=false])`:
+      materializes top-K L2 order-book snapshots per message into fixed-size `ARRAY` columns.

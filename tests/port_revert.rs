@@ -1,0 +1,519 @@
+//! End-to-end tests for Tier 1, Tier 2, and Tier 3 `aura port` / `aura revert` with SHA-256 verification.
+
+#[cfg(feature = "compression")]
+use std::io::Write;
+use std::process::Command;
+
+#[cfg(feature = "compression")]
+use aura::{hex_sha256, OuterKind};
+use aura::{
+    port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, File, PortOptions,
+    RevertOptions, SourceKind, REVERT_ATTACHMENT_NAME,
+};
+
+fn build_synthetic_dbn(rtype: u8, n: usize, with_ts_out: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    // DBN v2 header: magic "DBN" + ver 2 + meta_len (56 bytes)
+    let meta = vec![0u8; 56];
+    out.extend_from_slice(b"DBN");
+    out.push(2);
+    out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(&meta);
+
+    for i in 0..n {
+        let base_len: usize = match rtype {
+            0x00 => 48,  // Trades
+            0xA0 => 56,  // MBO
+            0x01 => 80,  // MBP-1
+            0x0A => 368, // MBP-10
+            0x20 => 56,  // OHLCV-1s
+            _ => 32,
+        };
+        let total = base_len + if with_ts_out { 8 } else { 0 };
+        let mut rec = vec![0u8; total];
+        rec[0] = (total / 4) as u8;
+        rec[1] = rtype;
+        rec[2..4].copy_from_slice(&1u16.to_le_bytes()); // publisher_id
+        rec[4..8].copy_from_slice(&42u32.to_le_bytes()); // instrument_id
+        let ts = 1_704_067_200_000_000_000i64 + (i as i64) * 1_000_000;
+        rec[8..16].copy_from_slice(&ts.to_le_bytes());
+        match rtype {
+            0x00 => {
+                let px = 42_150_000_000_000i64 + (i as i64) * 500_000_000;
+                rec[16..24].copy_from_slice(&px.to_le_bytes());
+                rec[24..28].copy_from_slice(&(10u32 + i as u32).to_le_bytes());
+                rec[28] = b'T';
+                rec[29] = if i % 2 == 0 { b'A' } else { b'B' };
+                rec[32..40].copy_from_slice(&(ts + 500).to_le_bytes());
+                rec[40..44].copy_from_slice(&500i32.to_le_bytes());
+                rec[44..48].copy_from_slice(&(1000u32 + i as u32).to_le_bytes());
+            }
+            0xA0 => {
+                rec[16..24].copy_from_slice(&(900_000i64 + i as i64).to_le_bytes());
+                rec[24..32].copy_from_slice(&42_150_000_000_000i64.to_le_bytes());
+                rec[32..36].copy_from_slice(&25u32.to_le_bytes());
+                rec[38] = b'A';
+                rec[39] = b'B';
+                rec[40..48].copy_from_slice(&(ts + 250).to_le_bytes());
+                rec[52..56].copy_from_slice(&(i as u32).to_le_bytes());
+            }
+            0x01 | 0x0A => {
+                let nlevels = if rtype == 0x01 { 1 } else { 10 };
+                rec[16..24].copy_from_slice(&42_150_000_000_000i64.to_le_bytes());
+                rec[24..28].copy_from_slice(&5u32.to_le_bytes());
+                rec[28] = b'M';
+                rec[29] = b'A';
+                rec[32..40].copy_from_slice(&(ts + 100).to_le_bytes());
+                for l in 0..nlevels {
+                    let lo = 48 + l * 32;
+                    let bp = 42_149_000_000_000i64 - (l as i64) * 100_000_000;
+                    let ap = 42_150_000_000_000i64 + (l as i64) * 100_000_000;
+                    rec[lo..lo + 8].copy_from_slice(&bp.to_le_bytes());
+                    rec[lo + 8..lo + 16].copy_from_slice(&ap.to_le_bytes());
+                    rec[lo + 16..lo + 20].copy_from_slice(&(100u32 + l as u32).to_le_bytes());
+                    rec[lo + 20..lo + 24].copy_from_slice(&(200u32 + l as u32).to_le_bytes());
+                    rec[lo + 24..lo + 28].copy_from_slice(&3u32.to_le_bytes());
+                    rec[lo + 28..lo + 32].copy_from_slice(&4u32.to_le_bytes());
+                }
+            }
+            0x20 => {
+                rec[16..24].copy_from_slice(&100_000_000_000i64.to_le_bytes());
+                rec[24..32].copy_from_slice(&105_000_000_000i64.to_le_bytes());
+                rec[32..40].copy_from_slice(&99_000_000_000i64.to_le_bytes());
+                rec[40..48].copy_from_slice(&102_000_000_000i64.to_le_bytes());
+                rec[48..56].copy_from_slice(&5000i64.to_le_bytes());
+            }
+            _ => {}
+        }
+        if with_ts_out {
+            rec[base_len..base_len + 8].copy_from_slice(&(ts + 1234).to_le_bytes());
+        }
+        out.extend_from_slice(&rec);
+    }
+    out
+}
+
+/// Build a valid Stored (method=0) or Deflate (method=8) single-entry ZIP archive in pure Rust.
+#[cfg(feature = "compression")]
+fn make_zip(entry_name: &str, payload: &[u8], deflate: bool) -> Vec<u8> {
+    let comp: Vec<u8> = if deflate {
+        #[cfg(feature = "compression")]
+        {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(payload).unwrap();
+            enc.finish().unwrap()
+        }
+        #[cfg(not(feature = "compression"))]
+        payload.to_vec()
+    } else {
+        payload.to_vec()
+    };
+    let method: u16 = if deflate && cfg!(feature = "compression") {
+        8
+    } else {
+        0
+    };
+    let crc = unsafe { aura::ffi::aura_crc32(payload.as_ptr(), payload.len() as i64, 0) };
+    let name_b = entry_name.as_bytes();
+    let mut out = Vec::new();
+    // Local file header
+    out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&method.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name_b);
+    out.extend_from_slice(&comp);
+    let cd_off = out.len() as u32;
+    // Central directory header
+    out.extend_from_slice(&0x02014b50u32.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&method.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // local_off = 0
+    out.extend_from_slice(name_b);
+    let cd_size = (out.len() as u32) - cd_off;
+    // EOCD
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn tier1_csv_and_tsv_byte_exact() {
+    // Clean Binance-style CSV: expects 0 exceptions!
+    let mut clean = String::from("ts,symbol,price,qty,is_buyer_maker\n");
+    for i in 0..200 {
+        clean.push_str(&format!(
+            "{},BTCUSDT,{:.2},{:.5},{}\n",
+            1704067200000i64 + i * 100,
+            42150.0 + (i as f64) * 0.25,
+            0.01 + (i as f64) * 0.00125,
+            if i % 2 == 0 { "true" } else { "false" }
+        ));
+    }
+    let (aura_b, rep) = port_bytes(
+        clean.as_bytes(),
+        Some("trades.csv"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.source_kind, SourceKind::Csv);
+    assert_eq!(rep.exceptions, 0, "clean CSV should need zero exceptions");
+    assert!(rep.verified);
+    let (rebuilt, rrep) = revert_bytes(&aura_b, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt, clean.as_bytes());
+    assert_eq!(rrep.sha256, sha256_bytes(clean.as_bytes()));
+
+    // Normal Aura query works transparently (skips attachment)!
+    let f = File::from_bytes(aura_b).unwrap();
+    let got = f
+        .query()
+        .columns(&["ts", "price"])
+        .floats(true)
+        .finish()
+        .unwrap();
+    assert_eq!(got.parent_rows(), 200);
+    assert_eq!(got.column("price").unwrap().as_f64().unwrap()[0], 42150.0);
+
+    // Messy CSV with BOM, CRLF, quoted commas, scientific notation outlier, mixed nulls, no trailing newline!
+    let messy = b"\xef\xbb\xbfid,note,val,flag\r\n1,\"hello, world\",12.50,True\r\n2,,1e-5,False\r\n3,NULL,13.00,TRUE\r\n4,\"a\"\"b\",14.25,False";
+    let (aura_m, rep_m) = port_bytes(messy, Some("messy.csv"), &PortOptions::default()).unwrap();
+    assert!(rep_m.verified);
+    let (rebuilt_m, _) = revert_bytes(&aura_m, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_m, messy);
+
+    // TSV
+    let tsv = b"ts\tsym\tpx\n100\tETHUSDT\t2300.50\n101\tETHUSDT\t2301.00\n";
+    let (aura_t, rep_t) = port_bytes(tsv, Some("quotes.tsv"), &PortOptions::default()).unwrap();
+    assert_eq!(rep_t.exceptions, 0);
+    let (rebuilt_t, _) = revert_bytes(&aura_t, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_t, tsv);
+    let ft = File::from_bytes(aura_t).unwrap();
+    assert_eq!(
+        ft.metadata().get("source.kind").map(|v| v.as_slice()),
+        Some(&b"tsv"[..])
+    );
+}
+
+#[test]
+fn tier1_json_flat_and_market_data_book_ndjson_byte_exact() {
+    // 1. Flat Binance trades NDJSON with quoted numeric strings
+    let mut flat = String::new();
+    for i in 0..100 {
+        flat.push_str(&format!(
+            "{{\"e\":\"trade\",\"E\":{},\"s\":\"BTCUSDT\",\"t\":{},\"p\":\"{:.2}\",\"q\":\"{:.5}\",\"m\":{}}}\n",
+            1704067200000i64 + i * 50,
+            10000 + i,
+            42150.50 + (i as f64) * 0.10,
+            0.01500 + (i as f64) * 0.00010,
+            if i % 3 == 0 { "true" } else { "false" }
+        ));
+    }
+    let (aura_f, rep_f) = port_bytes(
+        flat.as_bytes(),
+        Some("binance_trades.ndjson"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_f.source_kind, SourceKind::JsonFlat);
+    assert_eq!(rep_f.exceptions, 0);
+    let (rebuilt_f, _) = revert_bytes(&aura_f, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_f, flat.as_bytes());
+    // Quoted price/qty are queryable natively as float64 in Aura!
+    let ff = File::from_bytes(aura_f).unwrap();
+    let bf = ff
+        .query()
+        .columns(&["p", "q"])
+        .floats(true)
+        .finish()
+        .unwrap();
+    assert_eq!(bf.parent_rows(), 100);
+    assert!((bf.column("p").unwrap().as_f64().unwrap()[0] - 42150.50).abs() < 1e-9);
+
+    // 2. Pretty JSON array
+    let arr = b"[\n  {\"a\": 1, \"b\": \"x\"},\n  {\"a\": 2, \"b\": \"y\"}\n]\n";
+    let (aura_a, _) = port_bytes(arr, Some("records.json"), &PortOptions::default()).unwrap();
+    let (rebuilt_a, _) = revert_bytes(&aura_a, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_a, arr);
+
+    // 3. Bybit ob500 nested order-book NDJSON (snapshot + delta + empty message + irregular trailing zero)
+    let bybit = concat!(
+        "{\"topic\":\"orderbook.500.BTCUSDT\",\"type\":\"snapshot\",\"ts\":1704067200100,\"data\":{\"s\":\"BTCUSDT\",\"b\":[[\"42150.5\",\"1.25\"],[\"42149.0\",\"0.5\"]],\"a\":[[\"42151.0\",\"2.0\"],[\"42152.5\",\"3.75\"]],\"u\":9001,\"seq\":100001},\"cts\":1704067200098}\n",
+        "{\"topic\":\"orderbook.500.BTCUSDT\",\"type\":\"delta\",\"ts\":1704067200200,\"data\":{\"s\":\"BTCUSDT\",\"b\":[[\"42150.50\",\"0\"]],\"a\":[[\"42151.0\",\"1.5\"]],\"u\":9002,\"seq\":100002},\"cts\":1704067200199}\n",
+        "{\"topic\":\"orderbook.500.BTCUSDT\",\"type\":\"delta\",\"ts\":1704067200300,\"data\":{\"s\":\"BTCUSDT\",\"b\":[],\"a\":[],\"u\":9003,\"seq\":100003},\"cts\":1704067200299}\n"
+    );
+    let (aura_by, rep_by) = port_bytes(
+        bybit.as_bytes(),
+        Some("bybit_ob500.ndjson"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_by.source_kind, SourceKind::JsonBook);
+    assert!(rep_by.verified);
+    let (rebuilt_by, _) = revert_bytes(&aura_by, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_by, bybit.as_bytes());
+    let fby = File::from_bytes(aura_by).unwrap();
+    let qby = fby
+        .query()
+        .columns(&["msg_idx", "side", "price", "qty"])
+        .floats(true)
+        .finish()
+        .unwrap();
+    assert_eq!(qby.parent_rows(), 6); // 4 snapshot levels + 2 delta levels
+
+    // 4. Binance depthUpdate NDJSON
+    let binance = concat!(
+        "{\"e\":\"depthUpdate\",\"E\":1704067200100,\"s\":\"BTCUSDT\",\"U\":1001,\"u\":1002,\"b\":[[\"42150.50\",\"1.25000\"]],\"a\":[[\"42151.00\",\"2.00000\"]]}\n",
+        "{\"e\":\"depthUpdate\",\"E\":1704067200200,\"s\":\"BTCUSDT\",\"U\":1003,\"u\":1004,\"b\":[[\"42150.00\",\"0.50000\"]],\"a\":[]}\n"
+    );
+    let (aura_bn, rep_bn) = port_bytes(
+        binance.as_bytes(),
+        Some("binance_depth.ndjson"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_bn.source_kind, SourceKind::JsonBook);
+    assert_eq!(rep_bn.exceptions, 0);
+    let (rebuilt_bn, _) = revert_bytes(&aura_bn, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_bn, binance.as_bytes());
+
+    // 5. Tardis book_change NDJSON (unquoted numeric price/qty)
+    let tardis = concat!(
+        "{\"type\":\"book_change\",\"symbol\":\"BTCUSDT\",\"timestamp\":\"2024-01-01T00:00:00.100Z\",\"bids\":[[42150.5,1.25],[42149.0,0.5]],\"asks\":[[42151.0,2.0]]}\n",
+        "{\"type\":\"book_change\",\"symbol\":\"BTCUSDT\",\"timestamp\":\"2024-01-01T00:00:00.200Z\",\"bids\":[[42150.5,0.0]],\"asks\":[[42151.5,1.75]]}\n"
+    );
+    let (aura_td, rep_td) = port_bytes(
+        tardis.as_bytes(),
+        Some("tardis_book.ndjson"),
+        &PortOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep_td.source_kind, SourceKind::JsonBook);
+    let (rebuilt_td, _) = revert_bytes(&aura_td, &RevertOptions::default()).unwrap();
+    assert_eq!(rebuilt_td, tardis.as_bytes());
+}
+
+#[test]
+fn tier2_raw_dbn_all_schemas_byte_exact() {
+    for &(rtype, with_ts_out) in &[
+        (0x00u8, false),
+        (0x00u8, true),
+        (0xA0u8, false),
+        (0xA0u8, true),
+        (0x01u8, false),
+        (0x0Au8, false),
+        (0x20u8, false),
+    ] {
+        let raw = build_synthetic_dbn(rtype, 50, with_ts_out);
+        let (aura_b, rep) = port_bytes(&raw, Some("feed.dbn"), &PortOptions::default()).unwrap();
+        assert_eq!(rep.source_kind, SourceKind::Dbn);
+        assert_eq!(rep.exceptions, 0);
+        assert!(rep.verified);
+        let (rebuilt, rrep) = revert_bytes(&aura_b, &RevertOptions::default()).unwrap();
+        assert_eq!(rebuilt, raw);
+        assert_eq!(rrep.sha256, sha256_bytes(&raw));
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn tier3_compressed_gz_zst_zip_inner_exact_and_outer_metadata() {
+    let csv = b"ts,price,qty\n1000,100.25,5\n1001,100.50,8\n1002,100.75,12\n";
+    let inner_sha = sha256_bytes(csv);
+
+    // .csv.gz
+    let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz_enc.write_all(csv).unwrap();
+    let gz_bytes = gz_enc.finish().unwrap();
+    let gz_sha = sha256_bytes(&gz_bytes);
+    let (aura_gz, rep_gz) =
+        port_bytes(&gz_bytes, Some("trades.csv.gz"), &PortOptions::default()).unwrap();
+    assert_eq!(rep_gz.outer_kind, OuterKind::Gzip);
+    assert_eq!(rep_gz.payload_sha256, inner_sha);
+    assert_eq!(rep_gz.outer_sha256, Some(gz_sha));
+    assert_eq!(rep_gz.inner_name.as_deref(), Some("trades.csv"));
+    let (rev_gz, rrep_gz) = revert_bytes(&aura_gz, &RevertOptions::default()).unwrap();
+    assert_eq!(rev_gz, csv);
+    assert_eq!(rrep_gz.outer_sha256, Some(gz_sha));
+    let fgz = File::from_bytes(aura_gz).unwrap();
+    assert_eq!(
+        fgz.metadata()
+            .get("source.outer_sha256")
+            .map(|v| v.as_slice()),
+        Some(hex_sha256(&gz_sha).as_bytes())
+    );
+
+    // .dbn.zst
+    let dbn = build_synthetic_dbn(0x00, 40, false);
+    let zst_bytes = zstd::stream::encode_all(dbn.as_slice(), 3).unwrap();
+    let zst_sha = sha256_bytes(&zst_bytes);
+    let (aura_zst, rep_zst) =
+        port_bytes(&zst_bytes, Some("mbo.dbn.zst"), &PortOptions::default()).unwrap();
+    assert_eq!(rep_zst.source_kind, SourceKind::Dbn);
+    assert_eq!(rep_zst.outer_kind, OuterKind::Zstd);
+    assert_eq!(rep_zst.outer_sha256, Some(zst_sha));
+    let (rev_zst, _) = revert_bytes(&aura_zst, &RevertOptions::default()).unwrap();
+    assert_eq!(rev_zst, dbn);
+
+    // .zip (Deflate)
+    let zip_bytes = make_zip("binance/trades.csv", csv, true);
+    let zip_sha = sha256_bytes(&zip_bytes);
+    let (aura_zip, rep_zip) =
+        port_bytes(&zip_bytes, Some("archive.zip"), &PortOptions::default()).unwrap();
+    assert_eq!(rep_zip.outer_kind, OuterKind::Zip);
+    assert_eq!(rep_zip.outer_sha256, Some(zip_sha));
+    assert_eq!(rep_zip.inner_name.as_deref(), Some("binance/trades.csv"));
+    let (rev_zip, _) = revert_bytes(&aura_zip, &RevertOptions::default()).unwrap();
+    assert_eq!(rev_zip, csv);
+}
+
+#[test]
+fn cli_port_and_revert_and_tamper_detection() {
+    let dir = std::env::temp_dir().join(format!("aura_port_cli_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let src = dir.join("input.csv");
+    let aura_p = dir.join("out.aura");
+    let dst = dir.join("restored.csv");
+    let data = b"ts,price,qty\n100,42.50,10\n200,43.00,20\n";
+    std::fs::write(&src, data).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_aura");
+    let st = Command::new(bin)
+        .args(["port", src.to_str().unwrap(), aura_p.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "aura port failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let st2 = Command::new(bin)
+        .args(["revert", aura_p.to_str().unwrap(), dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        st2.status.success(),
+        "aura revert failed: {}",
+        String::from_utf8_lossy(&st2.stderr)
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), data);
+
+    // Tamper with one byte of the source.revert attachment payload: revert MUST refuse!
+    let mut corrupted = std::fs::read(&aura_p).unwrap();
+    let f = File::from_bytes(corrupted.clone()).unwrap();
+    let att = f.attachment_info(REVERT_ATTACHMENT_NAME).unwrap().unwrap();
+    let flip_at = att.offset as usize;
+    corrupted[flip_at] ^= 0x01;
+    let err = revert_bytes(&corrupted, &RevertOptions::default()).unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("crc")
+            || err.to_string().to_lowercase().contains("checksum")
+            || err.to_string().to_lowercase().contains("sha"),
+        "unexpected error: {err}"
+    );
+
+    // Direct API file round-trip
+    let aura_p2 = dir.join("out2.aura");
+    let dst2 = dir.join("restored2.csv");
+    let prep = port_file(&src, &aura_p2, &PortOptions::default()).unwrap();
+    assert!(prep.verified);
+    let rrep = revert_file(&aura_p2, &dst2, &RevertOptions::default()).unwrap();
+    assert!(rrep.verified);
+    assert_eq!(std::fs::read(&dst2).unwrap(), data);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "parquet")]
+#[test]
+fn tier3_parquet_lossless_and_acan1_hash() {
+    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let mut fmeta = HashMap::new();
+    fmeta.insert("venue".to_string(), "CME".to_string());
+    let mut smeta = HashMap::new();
+    smeta.insert("dataset".to_string(), "GLBX.MDP3".to_string());
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("price", DataType::Float64, true).with_metadata(fmeta),
+            Field::new("sym", DataType::Utf8, true),
+        ])
+        .with_metadata(smeta),
+    );
+    let rb = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![100, 200, 300, 400])),
+            Arc::new(Float64Array::from(vec![
+                Some(4500.25),
+                None,
+                Some(4500.75),
+                Some(4501.0),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("ES"),
+                Some("NQ"),
+                None,
+                Some("ES"),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut pq_bytes = Vec::new();
+    {
+        let mut pw = ArrowWriter::try_new(&mut pq_bytes, schema.clone(), None).unwrap();
+        pw.write(&rb).unwrap();
+        pw.close().unwrap();
+    }
+
+    let (aura_b, prep) =
+        port_bytes(&pq_bytes, Some("quotes.parquet"), &PortOptions::default()).unwrap();
+    assert_eq!(prep.source_kind, SourceKind::Columnar);
+    assert!(prep.verified);
+
+    let (rev_pq, rrep) = revert_bytes(
+        &aura_b,
+        &RevertOptions {
+            target_format: Some("parquet".into()),
+            verify: true,
+        },
+    )
+    .unwrap();
+    assert!(rrep.verified);
+    assert_eq!(rrep.sha256, prep.payload_sha256);
+    assert!(rev_pq.starts_with(b"PAR1"));
+}

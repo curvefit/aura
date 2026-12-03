@@ -1,3 +1,3 @@
-aura-plan version=10 block_rows=16 profile=default time=ts
+aura-plan version=11 block_rows=16 profile=default time=ts
 ts: timestamp(ms) kind=int64 pred=step pos=0
 v: float64 kind=float64 scale=2 pred=step pos=1
