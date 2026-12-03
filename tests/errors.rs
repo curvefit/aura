@@ -22,7 +22,10 @@ fn missing_file_names_the_path_and_the_os_error() {
     assert_eq!(e.path(), Some(p.as_path()));
     let msg = e.to_string();
     assert!(msg.contains("nope.aura"), "{msg}");
-    assert!(msg.contains("No such file or directory"), "{msg}");
+    assert!(
+        msg.contains("No such file or directory") || msg.contains("cannot find the file"),
+        "{msg}"
+    );
     let src = e.source().expect("OS error as source");
     let io = src.downcast_ref::<std::io::Error>().unwrap();
     assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
@@ -59,7 +62,13 @@ fn writer_in_missing_directory() {
     let schema = Schema::new([Col::int("v")]).unwrap();
     let e = Writer::create(&p, &schema).err().unwrap();
     assert_eq!(e.kind(), ErrorKind::Io);
-    assert!(e.to_string().contains("No such file or directory"), "{e}");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("No such file or directory")
+            || msg.contains("cannot find the file")
+            || msg.contains("cannot find the path"),
+        "{msg}"
+    );
     assert!(e.path().is_some());
     let _ = std::fs::remove_dir_all(&d);
 }

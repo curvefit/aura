@@ -173,8 +173,9 @@ def test_python_tier3_parquet_lossless_schema_and_metadata(tmp_path: Path) -> No
 
 
 def test_cross_language_rust_python_interop(tmp_path: Path) -> None:
+    import sys
     repo = Path(__file__).resolve().parents[2]
-    aura_bin = repo / "target" / "release" / "aura"
+    aura_bin = repo / "target" / "release" / ("aura.exe" if sys.platform == "win32" else "aura")
     if not aura_bin.is_file():
         pytest.skip("Rust release CLI not built yet")
 

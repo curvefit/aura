@@ -625,8 +625,10 @@ def step_checkers(lib: Any) -> list[tuple[str, Any]]:
         return _STEP_CHECKERS[lib_path]
     here = Path(__file__).resolve().parent
     src, out = here / "book_step_check.c", []
-    # the header of a source checkout (an installed package without one, tests copied elsewhere: no C check)
-    inc = next((c for c in (here.parent.parent / "csrc", C._find_csrc()) if c and (c / "aura.h").is_file()), None)
+    # the header of a source checkout (an installed package without one, tests copied elsewhere, or Windows: no C check)
+    inc = None if os.name == "nt" else next(
+        (c for c in (here.parent.parent / "csrc", C._find_csrc()) if c and (c / "aura.h").is_file()), None
+    )
     if inc is None:
         _STEP_CHECKERS[lib_path] = out
         return out

@@ -71,6 +71,9 @@ class _AuraBuildExt(build_ext):
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise SystemExit(f"aura: compiling C core failed ({' '.join(cmd)}):\n{res.stdout}\n{res.stderr}")
+        for sidecar in (out.with_suffix(".lib"), out.with_suffix(".exp")):
+            if sidecar.is_file():
+                sidecar.unlink()
 
 
 def _compile_args() -> list:

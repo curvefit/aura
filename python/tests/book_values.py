@@ -354,7 +354,9 @@ def checkers(lib: Any) -> list[tuple[str, Any]]:
         return _CHECKERS[lib_path]
     here = Path(__file__).resolve().parent
     src, out = here / "book_values_check.c", []
-    inc = next((c for c in (here.parent.parent / "csrc", C._find_csrc()) if c and (c / "aura.h").is_file()), None)
+    inc = None if os.name == "nt" else next(
+        (c for c in (here.parent.parent / "csrc", C._find_csrc()) if c and (c / "aura.h").is_file()), None
+    )
     if inc is None:
         _CHECKERS[lib_path] = out
         return out

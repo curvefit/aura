@@ -546,4 +546,116 @@ static int32_t aura_os_cpu_count(void) {
 }
 #endif
 
+/* Standalone MSVC-ABI clang DLL builds link against the Windows CRT, which lacks LLVM compiler-rt's
+   128-bit integer builtins (__divti3, __udivti3, __fixdfti, __floattidf). Provide exact pure-C11
+   implementations here so DLLs (Python wheels, C consumers, DuckDB extension) need no extra .lib.
+   Guarded by AURA_BUILD_DLL so static Rust builds keep using Rust's own compiler_builtins. */
+#if defined(_WIN32) && defined(_MSC_VER) && defined(__clang__) && defined(AURA_BUILD_DLL)
+static unsigned __int128 aura_udivmodti4(unsigned __int128 n, unsigned __int128 d, unsigned __int128 *rem) {
+    uint64_t nh = (uint64_t)(n >> 64), nl = (uint64_t)n;
+    uint64_t dh = (uint64_t)(d >> 64), dl = (uint64_t)d;
+    if (nh == 0 && dh == 0) {
+        if (rem) *rem = (unsigned __int128)(nl % dl);
+        return (unsigned __int128)(nl / dl);
+    }
+    if (d > n) {
+        if (rem) *rem = n;
+        return 0;
+    }
+    if (d == n) {
+        if (rem) *rem = 0;
+        return 1;
+    }
+    int n_msb = nh ? (127 - __builtin_clzll(nh)) : (63 - __builtin_clzll(nl));
+    int d_msb = dh ? (127 - __builtin_clzll(dh)) : (63 - __builtin_clzll(dl));
+    int shift = n_msb - d_msb;
+    unsigned __int128 q = 0, r = n, dd = d << shift;
+    for (int i = shift; i >= 0; i--) {
+        if (r >= dd) {
+            r -= dd;
+            q |= ((unsigned __int128)1 << i);
+        }
+        dd >>= 1;
+    }
+    if (rem) *rem = r;
+    return q;
+}
+
+unsigned __int128 __udivti3(unsigned __int128 a, unsigned __int128 b) {
+    return aura_udivmodti4(a, b, NULL);
+}
+
+unsigned __int128 __umodti3(unsigned __int128 a, unsigned __int128 b) {
+    unsigned __int128 r = 0;
+    (void)aura_udivmodti4(a, b, &r);
+    return r;
+}
+
+__int128 __divti3(__int128 a, __int128 b) {
+    int neg = (a < 0) ^ (b < 0);
+    unsigned __int128 ua = a < 0 ? ((unsigned __int128)0 - (unsigned __int128)a) : (unsigned __int128)a;
+    unsigned __int128 ub = b < 0 ? ((unsigned __int128)0 - (unsigned __int128)b) : (unsigned __int128)b;
+    unsigned __int128 uq = aura_udivmodti4(ua, ub, NULL);
+    return neg ? (__int128)((unsigned __int128)0 - uq) : (__int128)uq;
+}
+
+__int128 __modti3(__int128 a, __int128 b) {
+    int neg = a < 0;
+    unsigned __int128 ua = a < 0 ? ((unsigned __int128)0 - (unsigned __int128)a) : (unsigned __int128)a;
+    unsigned __int128 ub = b < 0 ? ((unsigned __int128)0 - (unsigned __int128)b) : (unsigned __int128)b;
+    unsigned __int128 ur = 0;
+    (void)aura_udivmodti4(ua, ub, &ur);
+    return neg ? (__int128)((unsigned __int128)0 - ur) : (__int128)ur;
+}
+
+__int128 __fixdfti(double a) {
+    uint64_t bits;
+    memcpy(&bits, &a, 8);
+    uint64_t sign = bits >> 63;
+    int exp = (int)((bits >> 52) & 0x7FFu) - 1023;
+    if (exp < 0) return 0;
+    if (exp >= 127) {
+        unsigned __int128 lim = ((unsigned __int128)1 << 127);
+        return sign ? (__int128)lim : (__int128)(lim - 1);
+    }
+    uint64_t frac = (bits & ((1ULL << 52) - 1)) | (1ULL << 52);
+    unsigned __int128 r = (exp >= 52) ? ((unsigned __int128)frac << (exp - 52)) : (unsigned __int128)(frac >> (52 - exp));
+    return sign ? (__int128)((unsigned __int128)0 - r) : (__int128)r;
+}
+
+static double aura_floatuntidf_sign(unsigned __int128 ua, uint64_t sign) {
+    if (ua == 0) return 0.0;
+    uint64_t hi = (uint64_t)(ua >> 64), lo = (uint64_t)ua;
+    int msb = hi ? (127 - __builtin_clzll(hi)) : (63 - __builtin_clzll(lo));
+    uint64_t mant;
+    if (msb <= 52) {
+        mant = lo << (52 - msb);
+    } else {
+        int shift = msb - 52;
+        mant = (uint64_t)(ua >> shift);
+        uint64_t g = (uint64_t)((ua >> (shift - 1)) & 1);
+        int s = (shift > 1) && ((ua & (((unsigned __int128)1 << (shift - 1)) - 1)) != 0);
+        if (g && (s || (mant & 1))) {
+            mant++;
+            if (mant == (1ULL << 53)) { mant >>= 1; msb++; }
+        }
+    }
+    uint64_t bits = sign | ((uint64_t)(msb + 1023) << 52) | (mant & ((1ULL << 52) - 1));
+    double out;
+    memcpy(&out, &bits, 8);
+    return out;
+}
+
+double __floatuntidf(unsigned __int128 a) {
+    return aura_floatuntidf_sign(a, 0);
+}
+
+double __floattidf(__int128 a) {
+    if (a == 0) return 0.0;
+    uint64_t sign = (a < 0) ? (1ULL << 63) : 0;
+    unsigned __int128 ua = (a < 0) ? ((unsigned __int128)0 - (unsigned __int128)a) : (unsigned __int128)a;
+    return aura_floatuntidf_sign(ua, sign);
+}
+#endif
+
 #endif /* AURA_CORE_OS_H */
