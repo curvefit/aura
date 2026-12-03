@@ -8,10 +8,13 @@ variant reads and writes the same bytes.
 import os
 import platform
 import re
+import shutil
+import subprocess
 import sysconfig
 from pathlib import Path
 
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
 
 
 def _norm_arch(a: str) -> str:
@@ -30,6 +33,46 @@ def _target_archs() -> set:
     return {_norm_arch(platform.machine())}
 
 
+def _find_win_cc() -> str:
+    cc = os.environ.get("CC")
+    if cc:
+        return cc
+    for cand in ("clang", "clang-cl", "gcc"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    for extra in (
+        r"C:\Program Files\LLVM\bin\clang.exe",
+        r"C:\Program Files\LLVM\bin\clang-cl.exe",
+    ):
+        if Path(extra).is_file():
+            return extra
+    raise SystemExit(
+        "aura: building from source on Windows requires clang / clang-cl (LLVM or Visual Studio Clang) "
+        "or MinGW-w64 gcc on PATH (or set CC)."
+    )
+
+
+class _AuraBuildExt(build_ext):
+    def build_extension(self, ext):
+        if platform.system() != "Windows":
+            return super().build_extension(ext)
+        _compile_args()  # validate architecture
+        cc = _find_win_cc()
+        out = Path(self.get_ext_fullpath(ext.name))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        src = str(Path("csrc/aura.c").resolve())
+        inc = str(Path("csrc").resolve())
+        if "clang-cl" in Path(cc).stem.lower():
+            cmd = [cc, "/nologo", "/O2", "/std:c11", "/DAURA_BUILD_DLL", "/LD", f"/I{inc}", src, f"/Fe:{out}"]
+        else:
+            extra = ["-static-libgcc"] if "gcc" in Path(cc).stem.lower() else []
+            cmd = [cc, "-O3", "-std=c11", "-DAURA_BUILD_DLL", "-shared", *extra, f"-I{inc}", src, "-o", str(out)]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise SystemExit(f"aura: compiling C core failed ({' '.join(cmd)}):\n{res.stdout}\n{res.stderr}")
+
+
 def _compile_args() -> list:
     archs = _target_archs()
     bad = sorted(archs - {"x86_64", "aarch64"})
@@ -41,15 +84,18 @@ def _compile_args() -> list:
     return ["-O3", "-std=c11"]
 
 
+_IS_WIN = platform.system() == "Windows"
+
 setup(
+    cmdclass={"build_ext": _AuraBuildExt},
     ext_modules=[
         Extension(
             "aura._libaura",
             sources=["csrc/aura.c"],
             depends=["csrc/aura.h", *sorted(str(p) for p in Path("csrc/core").glob("*.[ch]"))],
             include_dirs=["csrc"],
-            extra_compile_args=_compile_args(),
-            libraries=["m", "pthread"],
+            extra_compile_args=[] if _IS_WIN else _compile_args(),
+            libraries=[] if _IS_WIN else ["m", "pthread"],
         )
-    ]
+    ],
 )

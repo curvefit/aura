@@ -1016,13 +1016,8 @@ int aura_notes_edit(const char *path, const char *description) {
         memcpy(book, bv, bl), book[bl] = 0;
     notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description, book);
     aura_file_close(f);
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));
-    ssize_t n = pwrite(fd, notes, sizeof notes, AURA_NOTES_OFFSET);
-    int e = errno;
-    if (n == (ssize_t)sizeof notes && sync_fd(fd) != 0) { n = -1; e = errno; }
-    close(fd);
-    if (n != (ssize_t)sizeof notes) return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(e));
+    if (aura_os_write_at(path, AURA_NOTES_OFFSET, notes, sizeof notes) != 0)
+        return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));
     return AURA_OK;
 }
 

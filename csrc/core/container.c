@@ -444,7 +444,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
 static AuraFile *file_alloc(void) {
     AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
-    if (f && pthread_mutex_init(&f->dict_mu, NULL) != 0) { free(f); return NULL; }
+    if (f && aura_mutex_init(&f->dict_mu) != 0) { free(f); return NULL; }
     return f;
 }
 
@@ -465,29 +465,17 @@ static int file_open_mem(AuraFile **out, const uint8_t *data, int64_t len, int v
 static int file_open_path(AuraFile **out, const char *path, int verify_crc) {
     if (!out || !path) return AURA_ERR_ARGS;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
-    /* O_NONBLOCK: opening a FIFO read-only would otherwise wait for a writer before the type could be checked;
-       it has no effect on a regular file */
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0) return AURA_ERR_IO;
-    struct stat st;
-    if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return AURA_ERR_IO; }
-    if (S_ISDIR(st.st_mode)) { close(fd); errno = EISDIR; return AURA_ERR_IO; }
-    /* only a regular file can be mapped and has a size that means anything (a symlink to one is followed by open) */
-    if (!S_ISREG(st.st_mode)) { close(fd); errno = ENOTSUP; return AURA_ERR_IO; }
-    /* A file that another process truncates after this point makes reads of the mapped pages past the new end
-       fail with SIGBUS: mmap cannot be made safe against that, and this code does not try (docs/SPEC.md, "Opening
-       a file"). Bytes that change in place are caught by the block checksums; a file that shrinks is not. */
-    if (st.st_size < 16) { close(fd); return AURA_ERR_CORRUPT; }
-    void *map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (map == MAP_FAILED) return AURA_ERR_IO;
+    const uint8_t *map = NULL;
+    int64_t len = 0;
+    int rc = aura_os_mmap_ro(path, &map, &len);
+    if (rc != AURA_OK) return rc;
 
     AuraFile *f = file_alloc();
-    if (!f) { munmap(map, (size_t)st.st_size); return AURA_ERR_NOMEM; }
-    f->data    = (const uint8_t *)map;
-    f->len     = (int64_t)st.st_size;
+    if (!f) { aura_os_munmap_ro(map, len); return AURA_ERR_NOMEM; }
+    f->data    = map;
+    f->len     = len;
     f->is_mmap = 1;
-    int rc = parse_aura_container(f, verify_crc);
+    rc = parse_aura_container(f, verify_crc);
     if (rc != AURA_OK) { aura_file_close(f); return rc; }
     *out = f;
     return AURA_OK;
@@ -550,11 +538,11 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     }
     uint8_t head[16] = {0}, tail[4] = {0};
     int64_t len = 0;
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = aura_os_fopen_rb(path);
     if (fp) {
         len = (int64_t)fread(head, 1, sizeof head, fp);
-        if (len >= 4 && fseek(fp, -4, SEEK_END) == 0 && fread(tail, 1, 4, fp) != 4) memset(tail, 0, 4);
-        if (len == 16 && fseek(fp, 0, SEEK_END) == 0) len = (int64_t)ftell(fp);
+        if (len >= 4 && aura_os_fseek64(fp, -4, SEEK_END) == 0 && fread(tail, 1, 4, fp) != 4) memset(tail, 0, 4);
+        if (len == 16 && aura_os_fseek64(fp, 0, SEEK_END) == 0) len = aura_os_ftell64(fp);
         fclose(fp);
     }
     /* a table file of another format: say how to bring it in */
@@ -563,7 +551,7 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
     size_t pl = strlen(path);
     for (size_t k = 0; k < sizeof ext / sizeof ext[0]; k++) {
         size_t el = strlen(ext[k]);
-        if (pl >= el && !strncasecmp(path + pl - el, ext[k], el))
+        if (pl >= el && !aura_strncasecmp(path + pl - el, ext[k], el))
             hint = " - load it with pandas/pyarrow/polars and store it with aura.write(path, table)";
     }
     return open_failure(rc, head, len, tail, what, hint);
@@ -571,7 +559,7 @@ int aura_file_open_path(AuraFile **out, const char *path, int verify_crc) {
 
 void aura_file_close(AuraFile *f) {
     if (!f) return;
-    if (f->is_mmap && f->data) munmap((void *)f->data, (size_t)f->len);
+    if (f->is_mmap && f->data) aura_os_munmap_ro(f->data, f->len);
     free(f->blocks);
     for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
     for (uint32_t i = 0; f->dicts && i < f->schema.num_columns; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
@@ -580,7 +568,7 @@ void aura_file_close(AuraFile *f) {
     free(f->deps_mask);
     free(f->derived);
     free(f->attachments);
-    pthread_mutex_destroy(&f->dict_mu);
+    aura_mutex_destroy(&f->dict_mu);
     free(f);
 }
 
@@ -614,14 +602,14 @@ static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
     RDict *d = &f->dicts[column_idx];
     int st = __atomic_load_n(&d->state, __ATOMIC_ACQUIRE);
     if (st == 0) {
-        pthread_mutex_lock(&f->dict_mu);
+        aura_mutex_lock(&f->dict_mu);
         st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
         if (st == 0) {
             int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
             st = (rc == AURA_OK) ? 1 : rc;
             __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
         }
-        pthread_mutex_unlock(&f->dict_mu);
+        aura_mutex_unlock(&f->dict_mu);
     }
     return st > 0 ? AURA_OK : st;
 }

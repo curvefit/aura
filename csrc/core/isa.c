@@ -7,7 +7,20 @@ static const char *const g_isa_names[ISA_COUNT] = {"scalar", "avx2", "avx512", "
 static int g_isa = ISA_SCALAR;  /* the variant the kernels run */
 static int g_isa_avail = 1;     /* bit v: variant v runs on this CPU and build */
 static int g_isa_bad = 0;       /* AURA_ISA names no available variant: every open fails with AURA_ERR_ISA */
-static pthread_once_t g_isa_once = PTHREAD_ONCE_INIT;
+static aura_once_t g_isa_once = AURA_ONCE_INIT;
+
+#if defined(AURA_X86) && defined(_WIN32)
+static void aura_x86_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
+    __asm__ volatile("cpuid"
+                     : "=a"(out[0]), "=b"(out[1]), "=c"(out[2]), "=d"(out[3])
+                     : "a"(leaf), "c"(subleaf));
+}
+static uint64_t aura_x86_xgetbv0(void) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
+    return ((uint64_t)hi << 32) | lo;
+}
+#endif
 
 #if defined(AURA_ARM64) && defined(__APPLE__)
 static int sysctl_flag(const char *name) {
@@ -20,6 +33,36 @@ static int sysctl_flag(const char *name) {
 static void isa_init(void) {
     int avail = 1 << ISA_SCALAR, best = ISA_SCALAR;
 #if defined(AURA_X86)
+#if defined(_WIN32)
+    int avx2 = 0, avx512 = 0;
+    uint32_t r[4] = {0};
+    aura_x86_cpuid(0, 0, r);
+    if (r[0] >= 7) {
+        aura_x86_cpuid(1, 0, r);
+        int osxsave = (r[2] >> 27) & 1;
+        int sse41   = (r[2] >> 19) & 1;
+        int pclmul  = (r[2] >> 1)  & 1;
+        int popcnt  = (r[2] >> 23) & 1;
+        int fma     = (r[2] >> 12) & 1;
+        int avx     = (r[2] >> 28) & 1;
+        if (osxsave && avx) {
+            uint64_t xcr0 = aura_x86_xgetbv0();
+            int os_avx    = (xcr0 & 0x6u) == 0x6u;
+            int os_avx512 = os_avx && ((xcr0 & 0xE0u) == 0xE0u);
+            aura_x86_cpuid(7, 0, r);
+            int bmi1 = (r[1] >> 3)  & 1;
+            int has_avx2 = (r[1] >> 5) & 1;
+            int bmi2 = (r[1] >> 8)  & 1;
+            int f512 = (r[1] >> 16) & 1;
+            int dq   = (r[1] >> 17) & 1;
+            int bw   = (r[1] >> 30) & 1;
+            int vl   = (r[1] >> 31) & 1;
+            int vbmi = (r[2] >> 1)  & 1;
+            avx2   = os_avx && sse41 && pclmul && popcnt && fma && bmi1 && has_avx2 && bmi2;
+            avx512 = avx2 && os_avx512 && f512 && bw && dq && vl && vbmi;
+        }
+    }
+#else
     __builtin_cpu_init();
     int avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
                __builtin_cpu_supports("popcnt") && __builtin_cpu_supports("pclmul") &&
@@ -27,6 +70,7 @@ static void isa_init(void) {
     int avx512 = avx2 && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
                  __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
                  __builtin_cpu_supports("avx512vbmi");
+#endif
     if (avx2) { avail |= 1 << ISA_AVX2; best = ISA_AVX2; }
     if (avx512) { avail |= 1 << ISA_AVX512; best = ISA_AVX512; }
     il_lut_init();
@@ -38,6 +82,9 @@ static void isa_init(void) {
     int crc = (hw >> 7) & 1, pmull = (hw >> 4) & 1;
 #elif defined(__APPLE__)
     int crc = sysctl_flag("hw.optional.armv8_crc32"), pmull = sysctl_flag("hw.optional.arm.FEAT_PMULL");
+#elif defined(_WIN32)
+    int crc = IsProcessorFeaturePresent(31) != 0;   /* PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE */
+    int pmull = IsProcessorFeaturePresent(30) != 0; /* PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE */
 #else
     int crc = 0, pmull = 0;
 #endif
@@ -67,7 +114,7 @@ static void isa_init(void) {
 }
 
 static inline int isa(void) {
-    pthread_once(&g_isa_once, isa_init);
+    aura_once(&g_isa_once, isa_init);
     return g_isa;
 }
 

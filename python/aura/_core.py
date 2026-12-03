@@ -7,6 +7,7 @@ import hashlib
 import os
 import platform
 import shlex
+import shutil
 import subprocess
 from ctypes import (
     POINTER,
@@ -321,27 +322,45 @@ def _build_from_source(csrc: Path) -> Path:
             "arm64/aarch64"
         )
     flags = shlex.split(os.environ.get("CFLAGS", ""))
-    cc = os.environ.get("CC", "cc")
+    is_win = platform.system() == "Windows"
+    cc = os.environ.get("CC")
+    if not cc:
+        if is_win:
+            cc = next(
+                (p for p in (shutil.which("clang"), shutil.which("clang-cl"), shutil.which("gcc"),
+                             r"C:\Program Files\LLVM\bin\clang.exe", r"C:\Program Files\LLVM\bin\clang-cl.exe")
+                 if p and os.path.isfile(p)),
+                "clang",
+            )
+        else:
+            cc = "cc"
     # the unity file aura.c includes the modules under core/: every source byte is part of the key
     sources = [csrc / "aura.h", csrc / "aura.c", *sorted((csrc / "core").glob("*.[ch]"))]
     key = b"\0".join(p.read_bytes() for p in sources) + b"\0" + "\0".join([arch, cc, *flags]).encode()
     digest = hashlib.sha256(key).hexdigest()[:16]
     cache_dir = _cache_dir()
-    ext = ".dylib" if platform.system() == "Darwin" else ".so"
+    ext = ".dll" if is_win else (".dylib" if platform.system() == "Darwin" else ".so")
     so_path = cache_dir / f"libaura_{digest}{ext}"
     if so_path.is_file():
         return so_path
-    cmd = [cc, "-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}", *flags,
-           str(csrc / "aura.c"), "-o", "", "-lpthread", "-lm"]
     tmp_so = cache_dir / f".tmp_{os.getpid()}_{so_path.name}"
-    cmd[cmd.index("")] = str(tmp_so)
+    if is_win and "clang-cl" in Path(cc).stem.lower():
+        cmd = [cc, "/nologo", "/O2", "/std:c11", "/DAURA_BUILD_DLL", "/LD", f"/I{csrc}", *flags,
+               str(csrc / "aura.c"), f"/Fe:{tmp_so}"]
+    elif is_win:
+        extra = ["-static-libgcc"] if "gcc" in Path(cc).stem.lower() else []
+        cmd = [cc, "-O3", "-std=c11", "-DAURA_BUILD_DLL", "-shared", *extra, f"-I{csrc}", *flags,
+               str(csrc / "aura.c"), "-o", str(tmp_so)]
+    else:
+        cmd = [cc, "-O3", "-std=c11", "-fPIC", "-shared", f"-I{csrc}", *flags,
+               str(csrc / "aura.c"), "-o", str(tmp_so), "-lpthread", "-lm"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True)
     except FileNotFoundError:
         raise RuntimeError(
             f"aura: cannot build the native library: C compiler {cc!r} not found. Install gcc or clang "
             "(or set CC), or install a prebuilt package with `pip install .` from the repository root, "
-            "or set AURA_LIB=/path/to/libaura.so."
+            "or set AURA_LIB=/path/to/libaura."
         ) from None
     if res.returncode != 0:
         raise RuntimeError(f"aura: compiling the C core failed ({' '.join(cmd)}):\n{res.stderr}")
@@ -357,7 +376,12 @@ def _locate_lib() -> Path:
             raise RuntimeError(f"aura: AURA_LIB is set to {env_lib!r}, which does not exist")
         return Path(env_lib)
     here = Path(__file__).resolve().parent
-    built = sorted(here.glob("_libaura*.so")) + sorted(here.glob("_libaura*.dylib"))
+    built = (
+        sorted(here.glob("_libaura*.so"))
+        + sorted(here.glob("_libaura*.dylib"))
+        + sorted(here.glob("_libaura*.pyd"))
+        + sorted(here.glob("_libaura*.dll"))
+    )
     if built:
         return built[0]
     csrc = _find_csrc()

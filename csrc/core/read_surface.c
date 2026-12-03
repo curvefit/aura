@@ -8,7 +8,7 @@
 
 /* ---- Small helpers ------------------------------------------------------------------------------------ */
 static void *rs_alloc(size_t n) { /* 64-byte aligned (cache lines, AVX-512 loads), never NULL for n = 0 */
-    return aligned_alloc(64, (n + 63) / 64 * 64 + 64);
+    return aura_aligned_alloc(64, (n + 63) / 64 * 64 + 64);
 }
 /* The same from the caller's allocator (AuraReadOptions.allocator; NULL: the C library): every buffer that can
    end up in a result, and its free */
@@ -18,7 +18,7 @@ static void *ra_alloc(const AuraAllocator *a, size_t n) {
 static void ra_free(const AuraAllocator *a, void *p) {
     if (!p) return;
     if (a) a->free(a->ctx, p);
-    else free(p);
+    else aura_aligned_free(p);
 }
 
 static size_t dec_elem_size(const AuraColumn *sl) {
@@ -1403,8 +1403,8 @@ static int out_text(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const 
                           lg->fixed_width);
             else memcpy(row, tmp + offs[k], lg->fixed_width);
         }
-        free(offs);
-        free(tmp);
+        aura_aligned_free(offs);
+        aura_aligned_free(tmp);
         if (rc == AURA_OK) o->values = q;
         goto done;
     }
@@ -1845,7 +1845,7 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
         if (!*dst[k]) *dst[k] = ra_alloc(t.al, sz[k] * (size_t)nc);
         if (!*dst[k]) rc = AURA_ERR_NOMEM;
         else if (np) flat_repeat_mt(from, *dst[k], sz[k], np, f->schema.num_groups, gc, nc, moff, nmchunks, nthreads);
-        free(tmp);
+        aura_aligned_free(tmp);
     }
     if (rc == AURA_OK) rc = out_column(f, r, &t, i, NULL, nc, flags, nthreads, o);
     dec_free(&t);

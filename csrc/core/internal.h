@@ -15,23 +15,7 @@
 #endif
 
 #include "../aura.h"
-
-#include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <math.h>
-#include <stdarg.h>
-#include <pthread.h>
-#if defined(__linux__)
-#include <sched.h>
-#endif
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <strings.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "os.h"
 
 /* Instruction sets. One build holds every variant of its CPU family and picks one when the library is first
    used (isa_init): on x86-64 scalar, avx2 (AVX2 with BMI1/2, POPCNT, PCLMUL, SSE4.1 and FMA) and avx512 (avx2
@@ -41,7 +25,7 @@
    AURA_ISA=scalar|avx2|avx512|neon forces one, and a name that is unknown or that this CPU or build lacks makes
    every file and writer open fail with AURA_ERR_ISA. A variant never changes a byte or a decoded bit: every
    kernel must give exactly the result of the scalar C code (python/tests/test_isa.py). */
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define AURA_X86 1
 #define AURA_TGT_AVX2   __attribute__((target("avx2,bmi,bmi2,popcnt,pclmul,sse4.1,fma")))
@@ -50,7 +34,7 @@
 #define AURA_TGT_AVX2_PASS __attribute__((target("avx2,bmi,bmi2,popcnt")))
 #define AURA_TGT_AVX512 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vbmi,avx2,bmi,bmi2,popcnt," \
                                               "pclmul,sse4.1,fma")))
-#elif defined(__aarch64__) && !defined(__ARM_BIG_ENDIAN)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__ARM_BIG_ENDIAN)
 #include <arm_neon.h>
 #define AURA_ARM64 1
 /* CRC32 and PMULL: compiled as they are where the compiler targets them (__ARM_FEATURE_CRC32, __ARM_FEATURE_AES,
@@ -443,7 +427,7 @@ struct AuraFile {
     uint32_t       nmeta;
     int64_t       *str_count;
     RDict         *dicts;
-    pthread_mutex_t dict_mu;
+    aura_mutex_t   dict_mu;
     AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
     const uint8_t *plan_text;  /* the plan text stored after the notes area (5.5); may be empty */
     int64_t        plan_text_len;
