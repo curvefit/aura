@@ -706,16 +706,19 @@ to 7.0 cycles per update row against 23 to 123 for the plain DBN loop over their
 
 Every case known from the measurements, plainly. The ratios are Aura's time or size over the best competitor's.
 
-**In the final run** (one thread, files in RAM, load 7-20; full tables in [benchmark-tuning.md](benchmark-tuning.md)
-and [benchmark-holdout.md](benchmark-holdout.md)):
+**In the final run** (one thread, files in RAM; read/access stages updated at commit `a04062d9`, load 14-37; full
+tables in [benchmark-tuning.md](benchmark-tuning.md) and [benchmark-holdout.md](benchmark-holdout.md)):
 
-- **Full reads against Vortex and tparquet.** Over the 21 public files Vortex reads 3.0x as fast as Aura (2,392
-  against 788 MB/s of Arrow data), tparquet 1.3x; Aura is 1.06x as fast as Parquet zstd 19. On the hold-out set
-  Vortex is faster than Aura on 11 of 15 files.
-- **Full reads of order books.** The seven public order-book files read at 549 MB/s against Parquet zstd 19's 693:
-  t20 (wide snapshot table, 25 levels a side) reads 3x faster as Parquet zstd 19; t03 and t19 (update books) read
-  2.3x slower than at the start of this work (not explained yet). On the hold-out CME depth files (h08, h09)
-  Parquet default, Parquet zstd 19 tuned, Lance and IPC zstd 19 read faster than Aura (0.70 to 0.88 of its time).
+- **Full reads against Vortex.** Over the 21 public files Vortex reads 1.95x as fast as Aura (2,051 against
+  1,052 MB/s of Arrow data); Aura is 1.41x as fast as Parquet zstd 19 (747 MB/s) and 1.22x as fast as tparquet
+  (861 MB/s). On the hold-out set Vortex is faster than Aura on all 15 files (2,691 against 1,039 MB/s; Aura is
+  1.67x Parquet zstd 19 and 1.06x tparquet).
+- **Full reads of wide snapshot tables and CME depth.** Over the seven public order-book files Aura beats Parquet
+  zstd 19 and tparquet overall (1,029 against 775 and 830 MB/s) after the read-path fixes in `cd85aea`..`a04062d`,
+  including update books t03 (321 vs 458 ms) and t19 (330 vs 801 ms), while the 25-level wide snapshot tables t07
+  and t20 remain 1.24x slower than Parquet zstd 19 on one thread. On the hold-out CME depth files (h08, h09),
+  Parquet zstd 19, Parquet zstd 19 tuned, tparquet, Lance and IPC zstd 19 read faster than Aura (0.41 to 0.76 of
+  its time).
 - **A single pass against raw DBN.** Decode plus one replay from RAM: 39 to 47 cycles per update on t03, t12, t19
   (section 8.1); the loop over raw DBN records in memory: 22 to 37 (section 8.2). Raw DBN records are 56 bytes per
   update against Aura's 2.0 to 2.8 on disk; from a disk Aura wins (section 8.1, cold rows).
@@ -729,7 +732,7 @@ and [benchmark-holdout.md](benchmark-holdout.md)):
   (over the 40-50 bar; section 4).
 - **The hold-out set's weakest size**: h03 (6 M update rows) is 0.89x Parquet zstd 19, against 0.31 to 0.59x
   elsewhere in that set.
-- **Equality filters and random rows.** Vortex answers an equality filter on t01 13x and on t19 8x faster.
+- **Equality filters and random rows.** Vortex answers an equality filter on t01 4.7x and on t19 3.9x faster.
 
 Earlier measurements (drafts, each marked with its commit and load):
 
@@ -856,6 +859,10 @@ python bench/mca.py --scratch /dev/shm/x --out bench/results/mca-<commit>       
   Command per set: `python bench/run.py --set <set> --out <results.json> --ram-dir <RAM folder> --archive <disk
   folder> --only <ids>`; `bench/cold_read.py` for section 8.1's cold rows. A read cell whose five runs spread over
   1.5x was timed again once (`--stages read`, load under 14); a cell still over 1.5x is marked noisy.
+  Following the read-path fixes in `cd85aea`, `169cee1` and `a04062d` (no format v10 byte changes), the `read` and
+  `access` stages were re-timed across all 39 archived format files on 2026-12-03 at commit `a04062d9` (`databento-dbn`
+  0.76.0, same machine, load averages 14 to 37 on 16 threads, one dataset at a time in tmpfs), and the benchmark
+  tables and `bench/results/run-2026-12-03-final-tuning.json` were regenerated from that run.
 
 ## 12. Blind tests: an agent that knows only the repository
 
