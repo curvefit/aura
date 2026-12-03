@@ -493,26 +493,30 @@ def test_default_threads_respects_linux_cpu_affinity() -> None:
         assert res.returncode == 0, res.stderr + res.stdout
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc/self/smaps THP check")
-def test_linux_mimalloc_pool_disables_hugepage_advice(monkeypatch) -> None:
-    """On Linux with PyArrow's mimalloc pool, >= 1 MiB result buffers are advised MADV_NOHUGEPAGE so faulting them
-    on fragmented RAM does not trigger synchronous kernel compaction stalls."""
-    if pa.default_memory_pool().backend_name != "mimalloc":
-        pytest.skip("default Arrow pool is not mimalloc")
-    try:
-        defrag = open("/sys/kernel/mm/transparent_hugepage/defrag").read()
-    except OSError:
-        defrag = ""
-    if "[never]" in defrag or "[defer]" in defrag:
-        pytest.skip(f"THP defrag does not synchronously compact madvise VMAs: {defrag.strip()}")
-    monkeypatch.setattr(aura, "_POOL_MIN_BYTES", POOL_MIN_BYTES)
-    n = 200_000  # 1.6 MiB per float64/int64 column (> 1 MiB threshold)
-    t = _table(n)
-    data = aura.write_bytes(t)
-    got = aura.read(data, as_arrow=True)
-    buf = got["px"].chunks[0].buffers()[1]
-    addr = buf.address
-    vmflags = None
+def test_free_thp_pages_parses_buddyinfo(tmp_path) -> None:
+    """_free_thp_pages sums order >= thp_order blocks in unprotected Normal/HighMem/Movable zones (ignoring
+    DMA and lowmem-reserved DMA32 when Normal exists), falls back to DMA32 on <4 GiB hosts, and returns None if unavailable."""
+    buddy = tmp_path / "buddyinfo"
+    buddy.write_text(
+        "Node 0, zone      DMA      1      0      0      0      0      0      0      0      1      5      2\n"
+        "Node 0, zone    DMA32   1000    500    250    100     50     25     10      5      3     10      4\n"
+        "Node 0, zone   Normal   2000   1000    500    200    100     50     20     10      5     30      6\n"
+        "Node 1, zone   Normal    100     50     25     10      5      2      1      0      0      7      1\n"
+    )
+    # DMA and lowmem-reserved DMA32 are ignored when Normal exists: (30 + 2*6) + (7 + 2*1) = 51.
+    assert aura._free_thp_pages(9, str(buddy)) == 51
+    assert aura._free_thp_pages(10, str(buddy)) == 7
+    # On small <4 GiB hosts with only DMA + DMA32, fall back to DMA32: 10 + 2*4 = 18.
+    small = tmp_path / "buddyinfo_small"
+    small.write_text(
+        "Node 0, zone      DMA      1      0      0      0      0      0      0      0      1      5      2\n"
+        "Node 0, zone    DMA32   1000    500    250    100     50     25     10      5      3     10      4\n"
+    )
+    assert aura._free_thp_pages(9, str(small)) == 18
+    assert aura._free_thp_pages(9, str(tmp_path / "missing")) is None
+
+
+def _vma_flags_for(addr: int) -> set[str]:
     with open("/proc/self/smaps") as f:
         in_vma = False
         for line in f:
@@ -520,10 +524,52 @@ def test_linux_mimalloc_pool_disables_hugepage_advice(monkeypatch) -> None:
                 lo, hi = (int(x, 16) for x in line.split()[0].split("-"))
                 in_vma = lo <= addr < hi
             elif in_vma and line.startswith("VmFlags:"):
-                vmflags = set(line.split()[1:])
-                break
-    assert vmflags is not None, f"VMA for {hex(addr)} not found in /proc/self/smaps"
+                return set(line.split()[1:])
+    raise AssertionError(f"VMA for {hex(addr)} not found in /proc/self/smaps")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc/self/smaps THP check")
+def test_linux_mimalloc_pool_adapts_hugepage_advice(monkeypatch) -> None:
+    """On Linux with PyArrow's mimalloc pool, >= 1 MiB buffers keep huge-page advice when free THP buddy blocks
+    are plentiful (avoiding 4 KiB minor-fault storms), advise MADV_NOHUGEPAGE when free THP blocks are scarce
+    (avoiding synchronous compaction stalls), and restore MADV_HUGEPAGE once free THP blocks recover."""
+    if pa.default_memory_pool().backend_name != "mimalloc":
+        pytest.skip("default Arrow pool is not mimalloc")
+    try:
+        enabled = open("/sys/kernel/mm/transparent_hugepage/enabled").read()
+        defrag = open("/sys/kernel/mm/transparent_hugepage/defrag").read()
+    except OSError:
+        enabled, defrag = "[never]", "[never]"
+    if "[never]" in enabled or "[never]" in defrag or "[defer]" in defrag:
+        pytest.skip(f"THP defrag does not synchronously compact madvise VMAs: {enabled.strip()} / {defrag.strip()}")
+    monkeypatch.setattr(aura, "_POOL_MIN_BYTES", POOL_MIN_BYTES)
+    n = 200_000  # 1.6 MiB per float64/int64 column (> 1 MiB threshold)
+    t = _table(n)
+    data = aura.write_bytes(t)
+
+    # 1. Unfragmented RAM: keep mimalloc's MADV_HUGEPAGE so faulting purged slabs uses 2 MiB huge pages.
+    monkeypatch.setattr(aura, "_free_thp_pages", lambda _order: 10_000)
+    got = aura.read(data, as_arrow=True)
+    vmflags = _vma_flags_for(got["px"].chunks[0].buffers()[1].address)
+    assert "hg" in vmflags and "nh" not in vmflags, vmflags
+    del got
+    gc.collect()
+
+    # 2. Fragmented RAM: advise MADV_NOHUGEPAGE so faulting does not trigger synchronous compaction stalls.
+    monkeypatch.setattr(aura, "_free_thp_pages", lambda _order: 0)
+    got = aura.read(data, as_arrow=True)
+    vmflags = _vma_flags_for(got["px"].chunks[0].buffers()[1].address)
     assert "nh" in vmflags and "hg" not in vmflags, vmflags
+    del got
+    gc.collect()
+
+    # 3. Recovery: once free THP buddy blocks return, reused mimalloc regions are restored to MADV_HUGEPAGE.
+    monkeypatch.setattr(aura, "_free_thp_pages", lambda _order: 10_000)
+    got = aura.read(data, as_arrow=True)
+    vmflags = _vma_flags_for(got["px"].chunks[0].buffers()[1].address)
+    assert "hg" in vmflags and "nh" not in vmflags, vmflags
+    del got
+    gc.collect()
 
 
 def test_full_read_uses_single_result_slab_and_direct_bool_bitmap(monkeypatch) -> None:

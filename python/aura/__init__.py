@@ -1179,7 +1179,43 @@ def _options(names: Sequence[str] | None, start: Any, end: Any, view: int, flags
 # 100-row table and 15% at 20,000 rows, where malloc's heap serves the buffers again anyway. From 1 MiB a column
 # (131,072 values) the calls are under 3% of the read, and that is where fresh pages from the system cost.
 _POOL_MIN_BYTES = 1 << 20
+# Headroom in THP-sized buddy blocks kept untouched so concurrent allocations and zone watermarks do not push
+# an MADV_HUGEPAGE fault into synchronous direct compaction (64 x 2 MiB = 128 MiB on 4 KiB-page Linux systems).
+_THP_HEADROOM_PAGES = 64
 _POOL: list[Any] = []
+
+
+def _free_thp_pages(thp_order: int, path: str = "/proc/buddyinfo") -> int | None:
+    """Count free contiguous buddy blocks of at least THP order in unprotected Linux zones (Normal/HighMem/Movable;
+    falls back to DMA32 only on hosts without those zones, since DMA32 sits behind lowmem_reserve on >=4 GiB hosts)."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return None
+    normal = dma32 = 0
+    has_normal = False
+    for line in text.splitlines():
+        if "zone" not in line:
+            continue
+        parts = line.split("zone", 1)[1].split()
+        if len(parts) <= thp_order + 1:
+            continue
+        zone = parts[0]
+        if zone not in ("Normal", "HighMem", "Movable", "DMA32"):
+            continue
+        cnt = 0
+        for k in range(thp_order, len(parts) - 1):
+            try:
+                cnt += int(parts[1 + k]) << (k - thp_order)
+            except ValueError:
+                return None
+        if zone == "DMA32":
+            dma32 += cnt
+        else:
+            normal += cnt
+            has_normal = True
+    return normal if has_normal else dma32
 
 
 def _pool_allocator() -> Any:
@@ -1188,34 +1224,61 @@ def _pool_allocator() -> Any:
     process: its two callbacks and the buffers it has given."""
     if not _POOL:
         held: dict[int, Any] = {}
-        madvise, nohuge, pgmask = None, getattr(_mmap, "MADV_NOHUGEPAGE", 0), 0
+        madvise = None
+        nohuge, huge = getattr(_mmap, "MADV_NOHUGEPAGE", 0), getattr(_mmap, "MADV_HUGEPAGE", 0)
+        pgmask, thp_size, thp_order = 0, 2 << 20, 9
+        nohuge_used = False
         if sys.platform == "linux" and nohuge:
-            defrag = ""
+            enabled = defrag = ""
             try:
+                with open("/sys/kernel/mm/transparent_hugepage/enabled") as _f:
+                    enabled = _f.read()
                 with open("/sys/kernel/mm/transparent_hugepage/defrag") as _f:
                     defrag = _f.read()
             except OSError:
-                pass
-            if "[never]" not in defrag and "[defer]" not in defrag:
+                enabled = "[never]"
+            if "[never]" not in enabled and "[never]" not in defrag and "[defer]" not in defrag:
                 try:
                     _libc = ctypes.CDLL(None)
                     _libc.madvise.argtypes = [c_void_p, ctypes.c_size_t, ctypes.c_int]
                     _libc.madvise.restype = ctypes.c_int
-                    pgmask = os.sysconf("SC_PAGE_SIZE") - 1
-                    madvise = _libc.madvise
+                    page_size = os.sysconf("SC_PAGE_SIZE")
+                    pgmask = page_size - 1
+                    try:
+                        with open("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size") as _f:
+                            thp_size = int(_f.read().strip())
+                    except (OSError, ValueError):
+                        thp_size = 2 << 20
+                    if thp_size >= page_size and (thp_size & (thp_size - 1)) == 0:
+                        thp_order = (thp_size // page_size).bit_length() - 1
+                        madvise = _libc.madvise
                 except (OSError, ValueError):
                     madvise = None
 
         def alloc(_ctx: Any, nbytes: int) -> int | None:
+            nonlocal nohuge_used
             try:
                 b = pa.allocate_buffer(nbytes)
             except Exception:  # out of memory: NULL to the core, which reports it
                 return None
-            # PyArrow's default mimalloc backend marks OS segments MADV_HUGEPAGE; on Linux with THP
-            # defrag=madvise, faulting large buffers on fragmented RAM causes synchronous compaction stalls.
+            # PyArrow's default mimalloc backend marks OS segments MADV_HUGEPAGE. On Linux with THP
+            # defrag=madvise, faulting purged large buffers triggers synchronous compaction stalls only when
+            # free order-9+ buddy blocks cannot cover the buffer; advising MADV_NOHUGEPAGE unconditionally
+            # instead forces 512x as many 4 KiB minor faults on unfragmented RAM. Check /proc/buddyinfo and
+            # advise MADV_NOHUGEPAGE only when free huge pages are short, restoring MADV_HUGEPAGE once RAM
+            # recovers.
             if madvise is not None and nbytes >= (1 << 20) and pa.default_memory_pool().backend_name == "mimalloc":
-                a = b.address & ~pgmask
-                madvise(a, (b.address + nbytes - a + pgmask) & ~pgmask, nohuge)
+                free_thp = _free_thp_pages(thp_order)
+                if free_thp is not None:
+                    a = b.address & ~pgmask
+                    end = (b.address + nbytes + pgmask) & ~pgmask
+                    need = ((end + thp_size - 1) // thp_size) - (a // thp_size)
+                    safe = max(0, free_thp - _THP_HEADROOM_PAGES) * 3 // 4
+                    if safe < need:
+                        madvise(a, end - a, nohuge)
+                        nohuge_used = True
+                    elif nohuge_used and huge:
+                        madvise(a, end - a, huge)
             held[b.address] = b
             return b.address
 
