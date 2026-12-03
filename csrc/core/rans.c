@@ -117,7 +117,7 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
     RansEncSym et_stk[2048];
     uint32_t *cnt = (ns <= 2048) ? cnt_stk : (uint32_t *)calloc(ns, sizeof(uint32_t));
     RansEncSym *et = (ns <= 2048) ? et_stk : (RansEncSym *)malloc(ns * sizeof(RansEncSym));
-    if (cnt == cnt_stk) memset(cnt, 0, ns * sizeof(uint32_t));
+    if (ns <= 2048) memset(cnt_stk, 0, ns * sizeof(uint32_t));
     uint16_t *wb[4] = {0}, *wp[4];
     int rc = -1;
     if (!cnt || !et) goto out;
