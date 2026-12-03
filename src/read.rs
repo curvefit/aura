@@ -223,6 +223,10 @@ impl File {
         })
     }
 
+    pub(crate) fn raw_ptr(&self) -> *const ffi::AuraFile {
+        self.ptr
+    }
+
     /// Raw dictionary of string column `column_idx` (decoded on first use, shared by later calls and threads).
     pub fn str_dict(&self, column_idx: usize) -> Result<StrDict<'_>> {
         if column_idx >= ffi::AURA_MAX_COLUMNS {

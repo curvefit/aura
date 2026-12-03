@@ -721,11 +721,11 @@ impl Book {
 #[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     time_column: TimeColumn,
-    block_size: Option<u32>,
-    profile: Option<Profile>,
+    pub(crate) block_size: Option<u32>,
+    pub(crate) profile: Option<Profile>,
     book: Option<Book>,
     fold_snapshots: bool,
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     plan: Option<String>,
     relations: Vec<Stated>,
     discover: Option<bool>,

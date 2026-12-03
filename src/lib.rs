@@ -88,6 +88,7 @@ pub mod ffi;
 
 mod batch;
 mod error;
+mod port_revert;
 mod read;
 mod replay;
 mod scan;
@@ -97,6 +98,10 @@ mod writer;
 
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
+pub use port_revert::{
+    hex_sha256, port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, OuterKind,
+    PortOptions, PortReport, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
+};
 pub use read::{
     edit_notes, read, AttachmentInfo, BlockInfo, DepthBook, File, FilterValue, ReadBuilder,
     StrDict, TimeBound, TimeValue, MAX_DEPTH,

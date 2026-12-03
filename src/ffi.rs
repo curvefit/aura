@@ -98,17 +98,31 @@ pub const AURA_ERR_PLAN: c_int = -12;
 /* Logical types (AuraType) */
 pub const AURA_T_NULL: u8 = 0;
 pub const AURA_T_BOOL: u8 = 1;
-pub const AURA_T_INT64: u8 = 5;
-pub const AURA_T_UINT64: u8 = 9;
+pub const AURA_T_INT8: u8 = 2;
+pub const AURA_T_INT16: u8 = 3;
 pub const AURA_T_INT32: u8 = 4;
+pub const AURA_T_INT64: u8 = 5;
+pub const AURA_T_UINT8: u8 = 6;
+pub const AURA_T_UINT16: u8 = 7;
+pub const AURA_T_UINT32: u8 = 8;
+pub const AURA_T_UINT64: u8 = 9;
 pub const AURA_T_FLOAT16: u8 = 10;
 pub const AURA_T_FLOAT32: u8 = 11;
 pub const AURA_T_FLOAT64: u8 = 12;
 pub const AURA_T_DECIMAL: u8 = 13;
+pub const AURA_T_TIMESTAMP: u8 = 14;
+pub const AURA_T_DATE32: u8 = 15;
+pub const AURA_T_DATE64: u8 = 16;
+pub const AURA_T_TIME32: u8 = 17;
+pub const AURA_T_TIME64: u8 = 18;
+pub const AURA_T_DURATION: u8 = 19;
 pub const AURA_T_STRING: u8 = 20;
 pub const AURA_T_BINARY: u8 = 21;
 pub const AURA_T_FIXED_BINARY: u8 = 22;
 pub const AURA_T_UUID: u8 = 23;
+
+pub const AURA_HOLD_PLAIN: u8 = 0;
+pub const AURA_HOLD_LARGE: u8 = 1;
 
 pub const AURA_IN_BOOL_BYTES: u32 = 0x01;
 pub const AURA_IN_NULL_BYTES: u32 = 0x02;

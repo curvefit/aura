@@ -17,6 +17,9 @@ Commands:
   head <file> [-n N]           Print the first N rows (default 10) as tab-separated text
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
   write <in> <out> [options]   Write the table of <in> (an .aura file or a CSV file) as <out> (see below)
+  port <in> <out> [options]    Losslessly port CSV/TSV/JSON/NDJSON/DBN/Arrow/Parquet (or .gz/.zst/.zip) with SHA-256 revert recipe
+  revert <in.aura> <out> [--to parquet|vortex]
+                               Restore original payload from source.revert attachment and verify SHA-256
   suggest <in> [options]       What write would choose for <in>, without writing: the plan and its relations
   plan export <file>           Print the plan of a file as text (write --plan takes it)
   notes show <file>            Print the notes area: the 512 bytes of text at the start of the file
@@ -174,6 +177,8 @@ fn run(args: &[OsString]) -> CliResult {
         }
         Some("write") => write_cmd(rest, false),
         Some("suggest") => write_cmd(rest, true),
+        Some("port") => port_cmd(rest),
+        Some("revert") => revert_cmd(rest),
         Some("plan") => match rest.first().and_then(|a| a.to_str()) {
             Some("export") => {
                 let file = File::open(one_file(&rest[1..], "plan export")?)?;
@@ -1018,4 +1023,124 @@ fn head(path: &Path, n: usize) -> CliResult {
     result?;
     out.flush()?;
     Ok(())
+}
+
+fn port_cmd(args: &[OsString]) -> CliResult {
+    let mut pos: Vec<PathBuf> = Vec::new();
+    let mut opts = aura::PortOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].to_string_lossy();
+        match a.as_ref() {
+            "--entry" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--entry needs an archive entry name"))?;
+                opts.entry = Some(v.to_string_lossy().into_owned());
+            }
+            "--profile" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--profile needs fast|default|small"))?;
+                let p = match v.to_string_lossy().as_ref() {
+                    "fast" => aura::Profile::Fast,
+                    "default" => aura::Profile::Default,
+                    "small" => aura::Profile::Small,
+                    other => return Err(usage_error(format!("unknown profile '{other}'"))),
+                };
+                opts.write = opts.write.profile(p);
+            }
+            "--block-size" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--block-size needs a row count"))?;
+                let n = parse_count(&v.to_string_lossy(), "--block-size", 16, 1 << 24)? as u32;
+                opts.write = opts.write.block_size(n);
+            }
+            "--description" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--description needs text"))?;
+                opts.write = opts.write.description(&v.to_string_lossy());
+            }
+            s if s.starts_with('-') => {
+                return Err(usage_error(format!("unknown option '{s}' for 'port'")));
+            }
+            _ => pos.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err(usage_error(
+            "usage: aura port <input> <output.aura> [options]",
+        ));
+    }
+    let rep = aura::port_file(&pos[0], &pos[1], &opts)?;
+    let mut msg = format!(
+        "ported {} -> {} (kind={}, sha256={}, aura={} B, exceptions={}, verified={})",
+        pos[0].display(),
+        pos[1].display(),
+        rep.source_kind.label(),
+        aura::hex_sha256(&rep.payload_sha256),
+        rep.aura_bytes,
+        rep.exceptions,
+        rep.verified
+    );
+    if let Some(osha) = rep.outer_sha256 {
+        msg.push_str(&format!(
+            ", outer={} sha256={}",
+            rep.outer_kind.label().unwrap_or("archive"),
+            aura::hex_sha256(&osha)
+        ));
+    }
+    print_out(&msg)
+}
+
+fn revert_cmd(args: &[OsString]) -> CliResult {
+    let mut pos: Vec<PathBuf> = Vec::new();
+    let mut opts = aura::RevertOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].to_string_lossy();
+        match a.as_ref() {
+            "--to" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--to needs a target format (parquet|vortex)"))?;
+                opts.target_format = Some(v.to_string_lossy().into_owned());
+            }
+            "--no-verify" => {
+                opts.verify = false;
+            }
+            s if s.starts_with('-') => {
+                return Err(usage_error(format!("unknown option '{s}' for 'revert'")));
+            }
+            _ => pos.push(PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err(usage_error(
+            "usage: aura revert <input.aura> <output> [--to parquet|vortex]",
+        ));
+    }
+    let rep = aura::revert_file(&pos[0], &pos[1], &opts)?;
+    let mut msg = format!(
+        "reverted {} -> {} (kind={}, bytes={}, sha256={}, verified={})",
+        pos[0].display(),
+        pos[1].display(),
+        rep.source_kind.label(),
+        rep.bytes_written,
+        aura::hex_sha256(&rep.sha256),
+        rep.verified
+    );
+    if let Some(osha) = rep.outer_sha256 {
+        msg.push_str(&format!(", outer_sha256={}", aura::hex_sha256(&osha)));
+    }
+    print_out(&msg)
 }

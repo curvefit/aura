@@ -1935,3 +1935,6 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out
+
+
+from .port import canonical_content_hash, port, revert  # noqa: E402, F401
