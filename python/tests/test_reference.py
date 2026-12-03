@@ -29,7 +29,7 @@ def _folder() -> Path | None:
 
 
 REF = _folder()
-MANIFEST: dict[str, Any] = json.loads((REF / "manifest.json").read_text()) if REF else {"cases": [], "refused": []}
+MANIFEST: dict[str, Any] = json.loads((REF / "manifest.json").read_text(encoding="utf-8")) if REF else {"cases": [], "refused": []}
 CASES = {c["name"]: c for c in MANIFEST["cases"]}
 pytestmark = pytest.mark.skipif(REF is None, reason="tests/reference/ not found (CI copies it beside the tests)")
 
