@@ -11,6 +11,7 @@ mod json;
 mod parquet_io;
 
 use std::fs;
+#[cfg(feature = "compression")]
 use std::io::Read;
 use std::path::Path;
 

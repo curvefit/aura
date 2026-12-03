@@ -1,11 +1,14 @@
 //! End-to-end tests for Tier 1, Tier 2, and Tier 3 `aura port` / `aura revert` with SHA-256 verification.
 
+#[cfg(feature = "compression")]
 use std::io::Write;
 use std::process::Command;
 
+#[cfg(feature = "compression")]
+use aura::{hex_sha256, OuterKind};
 use aura::{
-    hex_sha256, port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, File, OuterKind,
-    PortOptions, RevertOptions, SourceKind, REVERT_ATTACHMENT_NAME,
+    port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, File, PortOptions,
+    RevertOptions, SourceKind, REVERT_ATTACHMENT_NAME,
 };
 
 fn build_synthetic_dbn(rtype: u8, n: usize, with_ts_out: bool) -> Vec<u8> {
@@ -91,6 +94,7 @@ fn build_synthetic_dbn(rtype: u8, n: usize, with_ts_out: bool) -> Vec<u8> {
 }
 
 /// Build a valid Stored (method=0) or Deflate (method=8) single-entry ZIP archive in pure Rust.
+#[cfg(feature = "compression")]
 fn make_zip(entry_name: &str, payload: &[u8], deflate: bool) -> Vec<u8> {
     let comp: Vec<u8> = if deflate {
         #[cfg(feature = "compression")]
