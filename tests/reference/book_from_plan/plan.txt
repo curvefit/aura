@@ -1,4 +1,4 @@
-aura-plan version=10 block_rows=16 profile=default time=ts book=price groups=bids:-1,asks:1
+aura-plan version=11 block_rows=16 profile=default time=ts book=price groups=bids:-1,asks:1
 ts: int64 kind=int64 pred=step role=time pos=0
 snap: bool kind=bool pred=follow(ts) form=gaps role=snapshot pos=5
 _snapshot_start: bool kind=bool pred=follow(ts) form=gaps flags=snap_clear role=clear,hidden pos=7

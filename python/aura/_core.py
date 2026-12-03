@@ -34,7 +34,12 @@ AURA_MAX_GROUPS = 8
 AURA_REPLAY_GROUP_COLUMNS = 0x1  # aura_file_read_replay: decode the message columns too
 AURA_REPLAY_FIRST_VALUE = 0xFE00  # ... and only the first value per level (the quantity)
 AURA_MAX_NAME = 64
+AURA_MAX_ATTACHMENTS = 64
 AURA_DEFAULT_BLOCK = 65536
+
+AURA_ATTACH_RAW = 0
+AURA_ATTACH_RANS = 1
+AURA_ATTACH_AUTO = 255
 
 
 AURA_KIND_INT64 = 0
@@ -268,6 +273,11 @@ class AuraFileInfoC(Structure):
                 ("time_max", AuraValueC)]
 
 
+class AuraAttachmentInfoC(Structure):
+    _fields_ = [("name", c_char * AURA_MAX_NAME), ("codec", c_uint8), ("flags", c_uint8),
+                ("crc32", c_uint32), ("offset", c_uint64), ("stored_len", c_uint64), ("raw_len", c_uint64)]
+
+
 _LIB: ctypes.CDLL | None = None
 
 
@@ -423,6 +433,19 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_file_meta_key.restype = c_char_p
     lib.aura_file_meta_val.argtypes = [c_void_p, c_uint32, POINTER(c_uint32)]
     lib.aura_file_meta_val.restype = POINTER(c_uint8)
+
+    lib.aura_writer_add_attachment.argtypes = [c_void_p, c_char_p, c_uint8, POINTER(c_uint8), c_int64]
+    lib.aura_writer_add_attachment.restype = c_int
+    lib.aura_file_num_attachments.argtypes = [c_void_p]
+    lib.aura_file_num_attachments.restype = c_uint32
+    lib.aura_file_attachment_info.argtypes = [c_void_p, c_uint32, POINTER(AuraAttachmentInfoC)]
+    lib.aura_file_attachment_info.restype = c_int
+    lib.aura_file_find_attachment.argtypes = [c_void_p, c_char_p, POINTER(AuraAttachmentInfoC)]
+    lib.aura_file_find_attachment.restype = c_int
+    lib.aura_file_attachment_stored.argtypes = [c_void_p, c_char_p, c_int, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_file_attachment_stored.restype = c_int
+    lib.aura_file_read_attachment.argtypes = [c_void_p, c_char_p, c_int, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_file_read_attachment.restype = c_int
 
 
 

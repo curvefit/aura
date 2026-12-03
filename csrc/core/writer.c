@@ -200,6 +200,17 @@ typedef struct {
     uint8_t  is_f64;
 } StageCol;
 
+typedef struct {
+    char     name[AURA_MAX_NAME];
+    uint8_t  codec;
+    uint8_t  flags;
+    uint32_t crc32;
+    uint64_t offset;
+    uint64_t raw_len;
+    uint8_t *stored;
+    int64_t  stored_len;
+} WAttach;
+
 #define WRITE_WAVE_MAX 16
 
 struct AuraWriter {
@@ -222,6 +233,8 @@ struct AuraWriter {
     int64_t        tot_child;
     MetaKV         meta[AURA_MAX_META];
     uint32_t       nmeta;
+    WAttach       *attach;     /* optional named attachments written before dict_offset (SPEC 3.8) */
+    uint32_t       nattach;
     WDict          dicts[AURA_MAX_COLUMNS];
     /* Rows that do not fill a block yet. Batches of any size are gathered here so that block boundaries, and
        the AUTO plan made on the first block, do not depend on how the caller sliced the input. */
@@ -551,6 +564,82 @@ int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uin
     if (len) memcpy(w->meta[idx].val, val, len);
     w->meta[idx].len = len;
     w->nmeta++;
+    return AURA_OK;
+}
+
+static int attach_encode_rans(const uint8_t *data, int64_t len, BufW *out, int profile) {
+    if (len == 0) return AURA_OK;
+    int64_t cmax = len < ATTACH_CHUNK_MAX ? len : ATTACH_CHUNK_MAX;
+    int64_t *vals = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+    if (!vals) return AURA_ERR_NOMEM;
+    int rc = AURA_OK;
+    for (int64_t pos = 0; pos < len;) {
+        int64_t n = len - pos < ATTACH_CHUNK_MAX ? len - pos : ATTACH_CHUNK_MAX;
+        for (int64_t i = 0; i < n; i++) vals[i] = data[pos + i];
+        bw_uv(out, (uint64_t)n);
+        if (enc_lane_int(out, vals, NULL, 0, NULL, 1, n, 1, profile) < 0 || out->err) {
+            rc = out->err ? out->err : AURA_ERR_NOMEM;
+            break;
+        }
+        pos += n;
+    }
+    free(vals);
+    if (rc != AURA_OK) return rc;
+    uint64_t blen = (uint64_t)out->len;
+    uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
+    if ((uint64_t)len > budget) return AURA_ERR_OVERFLOW;
+    return AURA_OK;
+}
+
+int aura_writer_add_attachment(AuraWriter *w, const char *name, uint8_t codec,
+                               const uint8_t *data, int64_t len) {
+    if (!w || !name || w->finished || len < 0 || (len > 0 && !data)) return AURA_ERR_ARGS;
+    if (w->failed) return w->failed;
+    size_t nl = strlen(name);
+    if (nl == 0 || nl >= AURA_MAX_NAME) return AURA_ERR_ARGS;
+    if (utf8_bad((const uint8_t *)name, (int64_t)nl) >= 0) return AURA_ERR_ARGS;
+    if (codec != AURA_ATTACH_RAW && codec != AURA_ATTACH_RANS && codec != AURA_ATTACH_AUTO)
+        return AURA_ERR_ARGS;
+    if (w->nattach >= AURA_MAX_ATTACHMENTS) return AURA_ERR_ARGS;
+    for (uint32_t k = 0; k < w->nattach; k++)
+        if (strcmp(w->attach[k].name, name) == 0) return AURA_ERR_ARGS;
+
+    WAttach *na = (WAttach *)realloc(w->attach, sizeof(WAttach) * (size_t)(w->nattach + 1));
+    if (!na) return AURA_ERR_NOMEM;
+    w->attach = na;
+    WAttach *a = &w->attach[w->nattach];
+    memset(a, 0, sizeof(*a));
+    memcpy(a->name, name, nl + 1);
+    a->flags = 0;
+    a->raw_len = (uint64_t)len;
+
+    if (codec == AURA_ATTACH_RAW || len == 0) {
+        a->codec = (codec == AURA_ATTACH_RANS) ? AURA_ATTACH_RANS : AURA_ATTACH_RAW;
+        if (len > 0) {
+            a->stored = (uint8_t *)malloc((size_t)len);
+            if (!a->stored) return AURA_ERR_NOMEM;
+            memcpy(a->stored, data, (size_t)len);
+        }
+        a->stored_len = len;
+    } else {
+        BufW cw = {0};
+        int rc = attach_encode_rans(data, len, &cw, w->schema.profile);
+        if (rc == AURA_OK && (codec == AURA_ATTACH_RANS || cw.len < len)) {
+            a->codec = AURA_ATTACH_RANS;
+            a->stored = cw.data;
+            a->stored_len = cw.len;
+        } else {
+            free(cw.data);
+            if (codec == AURA_ATTACH_RANS) return rc != AURA_OK ? rc : AURA_ERR_OVERFLOW;
+            a->codec = AURA_ATTACH_RAW;
+            a->stored = (uint8_t *)malloc((size_t)len);
+            if (!a->stored) return AURA_ERR_NOMEM;
+            memcpy(a->stored, data, (size_t)len);
+            a->stored_len = len;
+        }
+    }
+    a->crc32 = aura_crc32(a->stored, a->stored_len, 0);
+    w->nattach++;
     return AURA_OK;
 }
 
@@ -1183,6 +1272,15 @@ int aura_writer_finish(AuraWriter *w) {
 
     if (w->nblocks > (int64_t)UINT32_MAX) return AURA_ERR_OVERFLOW;
 
+    /* Optional named attachment payloads: stored between the last block and dict_offset, each with its own
+       CRC-32 verified on read; normal table readers never touch these bytes (docs/SPEC.md 3.8). */
+    for (uint32_t k = 0; k < w->nattach; k++) {
+        WAttach *a = &w->attach[k];
+        a->offset = w->file_pos;
+        int rc = writer_emit_bytes(w, a->stored, a->stored_len);
+        if (rc != AURA_OK) return rc;
+    }
+
     /* Dictionary section: one record per STR column and per text-form column, in column order */
     uint64_t dict_offset = w->file_pos;
     BufW dw = {0};
@@ -1221,13 +1319,38 @@ int aura_writer_finish(AuraWriter *w) {
     free(iw.data);
     if (rc != AURA_OK) return rc;
 
-    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | reserved = 0 | "AIX1" */
+    /* Optional attachment directory: follows the block directory when nattach > 0, covered by footer_crc32 */
+    uint32_t attach_dir_len = 0;
+    if (w->nattach > 0) {
+        BufW aw = {0};
+        bw_uv(&aw, (uint64_t)w->nattach);
+        for (uint32_t k = 0; k < w->nattach; k++) {
+            const WAttach *a = &w->attach[k];
+            bw_str(&aw, a->name);
+            bw_u8(&aw, a->codec);
+            bw_u8(&aw, a->flags);
+            bw_uv(&aw, a->offset);
+            bw_uv(&aw, (uint64_t)a->stored_len);
+            bw_uv(&aw, a->raw_len);
+            bw_u32le(&aw, a->crc32);
+        }
+        if (aw.err) { free(aw.data); return aw.err; }
+        if (aw.len > (int64_t)UINT32_MAX) { free(aw.data); return AURA_ERR_OVERFLOW; }
+        attach_dir_len = (uint32_t)aw.len;
+        fcrc = aura_crc32(aw.data, aw.len, fcrc);
+        rc = writer_emit_bytes(w, aw.data, aw.len);
+        free(aw.data);
+        if (rc != AURA_OK) return rc;
+    }
+
+    /* Trailer: index_offset | dict_offset | num_blocks | footer_crc32 | attach_dir_len | "AIX1" */
     uint8_t trailer[AURA_TRAILER_LEN] = {0};
     for (int i = 0; i < 8; i++) trailer[i] = (uint8_t)(index_offset >> (8 * i));
     for (int i = 0; i < 8; i++) trailer[8 + i] = (uint8_t)(dict_offset >> (8 * i));
     uint32_t nb = (uint32_t)w->nblocks;
     for (int i = 0; i < 4; i++) trailer[16 + i] = (uint8_t)(nb >> (8 * i));
     for (int i = 0; i < 4; i++) trailer[20 + i] = (uint8_t)(fcrc >> (8 * i));
+    for (int i = 0; i < 4; i++) trailer[24 + i] = (uint8_t)(attach_dir_len >> (8 * i));
     memcpy(trailer + 28, "AIX1", 4);
 
     rc = writer_emit_bytes(w, trailer, AURA_TRAILER_LEN);
@@ -1288,6 +1411,8 @@ void aura_writer_close(AuraWriter *w) {
     free(w->stated);
     wbook_free(&w->book);
     for (uint32_t m = 0; m < w->nmeta; m++) { free(w->meta[m].key); free(w->meta[m].val); }
+    for (uint32_t k = 0; k < w->nattach; k++) free(w->attach[k].stored);
+    free(w->attach);
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) wdict_free(&w->dicts[i]);
     for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) { free(w->st_col[i].data); free(w->st_col[i].nulls); free(w->st_col[i].hi); }
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(w->st_gc[g]);

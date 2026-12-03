@@ -112,7 +112,7 @@ def case(fn: Callable[[], Case]) -> Callable[[], Case]:
 
 
 def plan_text(block_rows: int, time: str, lines: list[str], profile: str = "default") -> str:
-    return f"aura-plan version=10 block_rows={block_rows} profile={profile} time={time}\n" + \
+    return f"aura-plan version=11 block_rows={block_rows} profile={profile} time={time}\n" + \
         "".join(ln + "\n" for ln in lines)
 
 

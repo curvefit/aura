@@ -11,7 +11,24 @@ pub const AURA_TS_NONE: i32 = -2;
 pub const AURA_MAX_GROUPS: usize = 8;
 pub const AURA_MAX_NAME: usize = 64;
 pub const AURA_MAX_META: usize = 32;
+pub const AURA_MAX_ATTACHMENTS: usize = 64;
 pub const AURA_DEFAULT_BLOCK: u32 = 65536;
+
+pub const AURA_ATTACH_RAW: u8 = 0;
+pub const AURA_ATTACH_RANS: u8 = 1;
+pub const AURA_ATTACH_AUTO: u8 = 255;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraAttachmentInfo {
+    pub name: [c_char; AURA_MAX_NAME],
+    pub codec: u8,
+    pub flags: u8,
+    pub crc32: u32,
+    pub offset: u64,
+    pub stored_len: u64,
+    pub raw_len: u64,
+}
 
 pub const AURA_KIND_INT64: u8 = 0;
 pub const AURA_KIND_FLOAT64: u8 = 1;
@@ -622,6 +639,39 @@ extern "C" {
     pub fn aura_file_meta_count(f: *const AuraFile) -> u32;
     pub fn aura_file_meta_key(f: *const AuraFile, idx: u32) -> *const c_char;
     pub fn aura_file_meta_val(f: *const AuraFile, idx: u32, out_len: *mut u32) -> *const u8;
+
+    pub fn aura_writer_add_attachment(
+        w: *mut AuraWriter,
+        name: *const c_char,
+        codec: u8,
+        data: *const u8,
+        len: i64,
+    ) -> c_int;
+    pub fn aura_file_num_attachments(f: *const AuraFile) -> u32;
+    pub fn aura_file_attachment_info(
+        f: *const AuraFile,
+        idx: u32,
+        out: *mut AuraAttachmentInfo,
+    ) -> c_int;
+    pub fn aura_file_find_attachment(
+        f: *const AuraFile,
+        name: *const c_char,
+        out: *mut AuraAttachmentInfo,
+    ) -> c_int;
+    pub fn aura_file_attachment_stored(
+        f: *const AuraFile,
+        name: *const c_char,
+        verify_crc: c_int,
+        out_data: *mut *const u8,
+        out_len: *mut i64,
+    ) -> c_int;
+    pub fn aura_file_read_attachment(
+        f: *const AuraFile,
+        name: *const c_char,
+        verify_crc: c_int,
+        out_data: *mut *mut u8,
+        out_len: *mut i64,
+    ) -> c_int;
 
     pub fn aura_file_read_blocks(
         f: *const AuraFile,

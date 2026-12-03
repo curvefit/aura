@@ -422,14 +422,14 @@ def test_unreadable_files_say_why(tmp_path: Path) -> None:
         with pytest.raises(aura.AuraError, match=name):
             aura.read(data, verify_crc=False)
     old = bytearray(good)
-    for v in (1, 2, 3, 4, 5, 6, 7, 8, 9):
+    for v in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
         old[4] = v
-        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 10.*re-encode"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 11.*re-encode"):
             aura.read(bytes(old))
-        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 10.*re-encode"):
+        with pytest.raises(aura.AuraError, match=f"version {v}.*reads version 11.*re-encode"):
             aura.read(bytes(old[:91]))  # a small file of an older version is shorter than the notes area
-    old[4] = 11
-    with pytest.raises(aura.AuraError, match="version 11.*reads version 10.*newer release"):
+    old[4] = 12
+    with pytest.raises(aura.AuraError, match="version 12.*reads version 11.*newer release"):
         aura.read(bytes(old))
 
 

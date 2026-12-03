@@ -797,6 +797,36 @@ static void plan_surface(const AuraFile *f, size_t size) {
         text[slen] = 0;
         plan_parse_check(text, 1);
     }
+    /* optional named attachments: inspect every entry, touch stored bytes, decode known codecs within budget */
+    uint32_t na = aura_file_num_attachments(f);
+    if (na > AURA_MAX_ATTACHMENTS) fail("too many attachments");
+    for (uint32_t k = 0; k < na; k++) {
+        AuraAttachmentInfo ai;
+        snprintf(where, sizeof where, "attachment %u info", k);
+        if (aura_file_attachment_info(f, k, &ai) != 0) fail("attachment_info failed for valid index");
+        if (ai.offset > size || ai.stored_len > size - ai.offset) fail("attachment range outside file");
+        AuraAttachmentInfo found;
+        if (aura_file_find_attachment(f, ai.name, &found) != 0) fail("find_attachment missed listed entry");
+        const uint8_t *sp = NULL;
+        int64_t sn = 0;
+        snprintf(where, sizeof where, "attachment '%s' stored", ai.name);
+        if (aura_file_attachment_stored(f, ai.name, 0, &sp, &sn) == 0) {
+            if (sn != (int64_t)ai.stored_len) fail("stored attachment length mismatch");
+            touch(sp, sn, "attachment stored");
+        }
+        (void)aura_file_attachment_stored(f, ai.name, 1, &sp, &sn);
+        if (ai.raw_len <= (1ULL << 22)) {
+            uint8_t *dec = NULL;
+            int64_t dn = 0;
+            snprintf(where, sizeof where, "attachment '%s' decode", ai.name);
+            int rc = aura_file_read_attachment(f, ai.name, (int)orn(2), &dec, &dn);
+            if (rc == 0) {
+                if (dn != (int64_t)ai.raw_len) fail("decoded attachment length mismatch");
+                touch(dec, dn, "attachment decoded");
+                aura_free(dec);
+            }
+        }
+    }
     /* the file's plan: bytes, text, and back to the same bytes */
     uint8_t *plan = NULL, *again = NULL;
     int64_t plen = 0, alen = 0;

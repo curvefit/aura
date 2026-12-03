@@ -1,10 +1,10 @@
-/* Aura (.aura, format version 10) core
+/* Aura (.aura, format 1.0 / wire version 11) core
    - Two-axis relational model (Parent + optional Child groups)
-   - Causal Column DAG (256-bit deps_mask) + order books by price level number, per block (level table,
-     starting book, replay into arrays indexed by level number)
+   - Causal Column DAG (dynamic deps_mask, up to AURA_MAX_COLUMNS) + order books by price level number, per block
+     (level table, starting book, replay into arrays indexed by level number)
+   - Optional named attachment section (skipped by normal readers)
    - VPSHUFB (15+1 Hot/Cold 32-way ANS) + VPCLMULQDQ Prefix-XOR + Bias-Magic Float64 + Streaming Stores
-   - Zero external dependencies (C11 with GCC/Clang builtins + pthreads + optional x86_64 AVX2/BMI2/PCLMUL or
-     AArch64 NEON intrinsics)
+   - Zero external dependencies (C11 + optional x86_64 AVX2/AVX-512 or AArch64 NEON intrinsics)
 */
 
 /* The unity build: the core is one translation unit. Every function is static and the speed depends on inlining

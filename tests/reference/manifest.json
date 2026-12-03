@@ -1,5 +1,5 @@
 {
- "format_version": 10,
+ "format_version": 11,
  "layout": "README.md",
  "cases": [
   {
@@ -161,7 +161,7 @@
    "files": {
     "types_integers/file.aura": {
      "bytes": 3078,
-     "sha256": "7a17bcbcb17417ee9e33e9e8c1c55a9e2909e1e5cf885722a9eef758325b0487"
+     "sha256": "cd3f883ec4a42959e3457ce058d5346f3e8b857c39398aa89d71ed3c2e5bd113"
     },
     "types_integers/input.bin": {
      "bytes": 1229,
@@ -324,7 +324,7 @@
    "files": {
     "types_floats/file.aura": {
      "bytes": 3080,
-     "sha256": "0668f36b73559e6a530c23ed206d326e9dba565d0f8f8d3719dbb8b58874ead5"
+     "sha256": "bc77ac2a90966bb8aa8d66604324a7c97a860124565eb9258fe05b6a53828b73"
     },
     "types_floats/input.bin": {
      "bytes": 1688,
@@ -486,7 +486,7 @@
    "files": {
     "types_decimals/file.aura": {
      "bytes": 1801,
-     "sha256": "bcaba2579eef0b7c06714ae148fe2d2eb9d878c300565777908638cd51baac45"
+     "sha256": "a8985037b326c9a4d915a2edea6afa88d209b195e4d9207b687899ba5cddb34c"
     },
     "types_decimals/input.bin": {
      "bytes": 1456,
@@ -786,7 +786,7 @@
    "files": {
     "types_times/file.aura": {
      "bytes": 3362,
-     "sha256": "91746388e97746607507d868168bd7c20f7cf5f2ebc8c02a4b9c670c863dff69"
+     "sha256": "df73a5a0feef976f2b6aee427dbd829ba4ec40180e18773cb81108635b0b9ec6"
     },
     "types_times/input.bin": {
      "bytes": 2040,
@@ -1081,7 +1081,7 @@
    "files": {
     "types_text/file.aura": {
      "bytes": 2623,
-     "sha256": "3cbf6f1f93105f75b3c0fdf8fd95b13cc5b555e0463efe473a6340bda923f2ef"
+     "sha256": "49b418a9500085c1aea9b276232aa619383c4702906f1fce2c423f5c87b68964"
     },
     "types_text/input.bin": {
      "bytes": 2804,
@@ -1277,7 +1277,7 @@
    "files": {
     "text_forms/file.aura": {
      "bytes": 6513,
-     "sha256": "79d781edffc728d2dd0b02a88935f0f9b1ec4b6ff15ccd49de331e8266be200b"
+     "sha256": "b3c49ef41df6c59f0a7e6b1049259de59c602525ef24756d1f6c7dfeda966651"
     },
     "text_forms/input.bin": {
      "bytes": 11296,
@@ -1771,7 +1771,7 @@
    "files": {
     "predictors_stated/file.aura": {
      "bytes": 5073,
-     "sha256": "248edd03a478fffc1e7d8cd94fe84f2851933c303cb0c5050cde0dda8e7c00e1"
+     "sha256": "b2a5162e547bdd85c191198e777be9caab426065ea62938f0b47f623a0879cdf"
     },
     "predictors_stated/input.bin": {
      "bytes": 13168,
@@ -2241,7 +2241,7 @@
    "files": {
     "float_expressions/file.aura": {
      "bytes": 2992,
-     "sha256": "f770e834383d6757c1f554bcbe6ffb2470a1d3abfad6839dca291da66efae2f8"
+     "sha256": "a6aadb0870397a8faa508c1818dc0b5cdb91d8e1bfd5e86196321eca79524030"
     },
     "float_expressions/input.bin": {
      "bytes": 7424,
@@ -2379,7 +2379,7 @@
    "files": {
     "follow_forms/file.aura": {
      "bytes": 1472,
-     "sha256": "2588fe9a0e85eb3d1a96df8852dea913b9a479096962219da4b80394ab88a649"
+     "sha256": "479594a124ebc3428c8c304845174deb9a464307626e80ebdbc35d7d5cf78f69"
     },
     "follow_forms/input.bin": {
      "bytes": 2048,
@@ -2387,7 +2387,7 @@
     },
     "follow_forms/plan.txt": {
      "bytes": 251,
-     "sha256": "538792fac0edb07b5fe7476efaa28c23cdc8a4fa223f8d775b85b929d62fe084"
+     "sha256": "d4fe8ff5eee95c78a889f240209a8b1569b8127f99384b527543a66573001a8a"
     }
    },
    "features": {
@@ -2599,7 +2599,7 @@
    "files": {
     "contexts/file.aura": {
      "bytes": 3496,
-     "sha256": "a819167afd4972999cdb9cbfcab403d15f4e1fc91687ee1d807c9f4331023806"
+     "sha256": "5ebd7037b2ca39f8810d45c243d8df157e779a64468647b8553cf9147d1aeccb"
     },
     "contexts/input.bin": {
      "bytes": 20480,
@@ -2607,7 +2607,7 @@
     },
     "contexts/plan.txt": {
      "bytes": 533,
-     "sha256": "5f14b6b2df4f41b3c0f9c4873aa546b7eaf191d243d864ae68efcf47795f9d20"
+     "sha256": "0b2a81da502f96d45481875378fa1d45957697b93cfdabe5c3fb80a20303f860"
     }
    },
    "features": {
@@ -2740,7 +2740,7 @@
    "files": {
     "omit_when_zero/file.aura": {
      "bytes": 1423,
-     "sha256": "35d6f8c81e7d45ecb4e4c75774d0b646f09f7343729684678f0f8e7973d8901c"
+     "sha256": "25ddd1f088a3ac2e7ed87d7467be73ad88b6e90f3f602488d3a3ab6b781f9a2d"
     },
     "omit_when_zero/input.bin": {
      "bytes": 1536,
@@ -2748,7 +2748,7 @@
     },
     "omit_when_zero/plan.txt": {
      "bytes": 276,
-     "sha256": "1f5eef129d5000ee5183d52c4508633a33d9293846c8ef086a3dbd50425e023a"
+     "sha256": "51fbf387b522691bfc721da0c64d95efbed3c33d8fa90920aef17f5e4bd58655"
     }
    },
    "features": {
@@ -3023,7 +3023,7 @@
    "files": {
     "lanes/file.aura": {
      "bytes": 25979,
-     "sha256": "51108028ac5c0fe41bf0900fb5954ed68e8202b235abaf46364a7e97d1211dde"
+     "sha256": "213793e2d07b31d2f1ae2522383cffebca5489bb8e1b27a893fa6854e6388ff5"
     },
     "lanes/input.bin": {
      "bytes": 57408,
@@ -3031,7 +3031,7 @@
     },
     "lanes/plan.txt": {
      "bytes": 718,
-     "sha256": "3cb79b3e13ef17cc545abd97a5ba80b7a80a107eb752557490efe53161f88bb3"
+     "sha256": "d92602c189e7c83bd2bf903483edfcf2266f41aa36f06434d280b4a25672f054"
     }
    },
    "features": {
@@ -3155,7 +3155,7 @@
    "files": {
     "lanes_wide_alphabet/file.aura": {
      "bytes": 23580,
-     "sha256": "0863c7402def38daac3ded86dfbc6d5d9a13e60de3894846fa192cf941abbddd"
+     "sha256": "b29c9f54a2bdcdbb7f43c86004170a2d5204d371f0ee6b8072d0a7a2358fe5b9"
     },
     "lanes_wide_alphabet/input.bin": {
      "bytes": 33024,
@@ -3163,7 +3163,7 @@
     },
     "lanes_wide_alphabet/plan.txt": {
      "bytes": 161,
-     "sha256": "970b10a537819dced7ded4ef0b3064dbf157c23001544e0f8875d7b97fe9585e"
+     "sha256": "3a858ee6e45e8f094d45d98ce0bcfbcce6de22ab96f5b9635e9de484a38744e6"
     }
    },
    "features": {
@@ -3274,7 +3274,7 @@
    "files": {
     "lanes_small_blocks/file.aura": {
      "bytes": 1387,
-     "sha256": "1982d82e9d79cbcbc6437ea5d6a9cf5c983c35d8556cb814144a22f02b8cc16d"
+     "sha256": "ee99caf71fbd3174efb43adddedeae16d1d3d1be882cdf0f8827bdebbcce72e1"
     },
     "lanes_small_blocks/input.bin": {
      "bytes": 821,
@@ -3282,7 +3282,7 @@
     },
     "lanes_small_blocks/plan.txt": {
      "bytes": 180,
-     "sha256": "bcdd63d9afa0433c14df4c48026174477d9000ae903d030bc15e71c050cc1d5a"
+     "sha256": "549e679dbfbae8e9e1abd1056eadc9dbea49f9e6c98920d2845da7655a023df3"
     }
    },
    "features": {
@@ -3377,7 +3377,7 @@
    "files": {
     "dictionary_chunks/file.aura": {
      "bytes": 135663,
-     "sha256": "c0142622192b006d2cd76108aa9b427df472d04798fac867237738b0b2641dd0"
+     "sha256": "b9d88a859184a135e0f26b4420a11f2a53bee8c0a087a9c015d31b5a3844e41c"
     },
     "dictionary_chunks/input.bin": {
      "bytes": 458768,
@@ -3937,7 +3937,7 @@
     },
     "book_flat/file.aura": {
      "bytes": 3045,
-     "sha256": "8cc7aecad8b17b9b8dc1d006bdb5c4698573d36177d81f33b5e32e79b2998875"
+     "sha256": "9ef882cbb48f0cc28805d92f628992d626edc33e6bcd2086516ccba0740e68eb"
     },
     "book_flat/input.bin": {
      "bytes": 6040,
@@ -4257,7 +4257,7 @@
     },
     "book_no_time_no_snapshot/file.aura": {
      "bytes": 1557,
-     "sha256": "630140bbacda439f69501a460436ba2830cbde9e9c71e293fe42aaa2fcd1867b"
+     "sha256": "127fa9d0b70e99dba7eccbb94085ca35ee6ccbca26d313fd197e476c7c5f3121"
     },
     "book_no_time_no_snapshot/input.bin": {
      "bytes": 1472,
@@ -4697,7 +4697,7 @@
     },
     "book_wide_fold_nulls/file.aura": {
      "bytes": 3139,
-     "sha256": "bf7d1d9ff4157c52c7ad147dea54adc93283953a29dd5a407ebdc764a76a6ed3"
+     "sha256": "f9544b3a913d0570b39127be4d10c23288057638887ca76630dbbad61c5de319"
     },
     "book_wide_fold_nulls/input.bin": {
      "bytes": 2555,
@@ -5072,7 +5072,7 @@
     },
     "book_wide_fold_nan/file.aura": {
      "bytes": 2555,
-     "sha256": "568af44327dc7de207589bfe35f858badfb4627f4aa58824451fdd0b5edfdb54"
+     "sha256": "00d63e3b92b07efe3081ec010a6b0fbb3f643aeb156be10b808c816c9ed9dac9"
     },
     "book_wide_fold_nan/input.bin": {
      "bytes": 1728,
@@ -5449,7 +5449,7 @@
     },
     "book_wide_fold_full/file.aura": {
      "bytes": 2286,
-     "sha256": "95d973fae8e0e1eceb36dba0fbaa856625923cce4341b6df9bfc90804301e111"
+     "sha256": "3b5b53bc46a24257cb0c8f7978d3f13530a4358549d848be560d36acbb901bfd"
     },
     "book_wide_fold_full/input.bin": {
      "bytes": 576,
@@ -5903,7 +5903,7 @@
     },
     "book_from_plan/file.aura": {
      "bytes": 2281,
-     "sha256": "3299bf664a4f21d788eaf21c17467829648bcb0aeebf6045290217f6455912e4"
+     "sha256": "086cc9942a65ac60d0d30c57f052d8e9f138c4ec3b9c3b1af99926482698572d"
     },
     "book_from_plan/input.bin": {
      "bytes": 2684,
@@ -5911,7 +5911,7 @@
     },
     "book_from_plan/plan.txt": {
      "bytes": 623,
-     "sha256": "bcfeacf67b5a4a16565f82a14317119df64c7e20651977276be6dfba14db1615"
+     "sha256": "da67f2186166f386f5e583e4514e9fde72f94b59e066f5e08e9cd6d7db3f0ea9"
     }
    },
    "features": {
@@ -6134,7 +6134,7 @@
     },
     "windows_and_rows/file.aura": {
      "bytes": 1611,
-     "sha256": "e34d747567c732d6bde682f3b76cf627d1ee5eecbae5182087a576c599d815bb"
+     "sha256": "e2234f7eebd38294fa2e19359a7f029b232e14a3c03375fc3bc7bf3234cdd30a"
     },
     "windows_and_rows/input.bin": {
      "bytes": 1280,
@@ -6142,7 +6142,7 @@
     },
     "windows_and_rows/plan.txt": {
      "bytes": 152,
-     "sha256": "72937b5409786d07a1719332b7365775ed5a533aac041d7290a949900d683de8"
+     "sha256": "6126dea24a1ed48beae364e739fdadd3888fbe51cff3935f2f27bfe2fcd46bf6"
     }
    },
    "features": {
@@ -6294,7 +6294,7 @@
     },
     "time_float64/file.aura": {
      "bytes": 1340,
-     "sha256": "19988e58d95757a6c409d41af1d5c0b637745169514a46a198830574c28656ae"
+     "sha256": "0bb58688227c5c530a9cb26666ed305e1095c2abb303db67498f961ff366a787"
     },
     "time_float64/input.bin": {
      "bytes": 768,
@@ -6452,7 +6452,7 @@
     },
     "time_float32/file.aura": {
      "bytes": 1178,
-     "sha256": "f2b521fbb0d60cfd1214a4dfcbb0529d38eeb4ba0f09c30ab9b7fc43d03fcc26"
+     "sha256": "899c40163d763a0df599d48f68fbdc1f34c3b2d902d257586fa74f9f7d90c3af"
     },
     "time_float32/input.bin": {
      "bytes": 576,
@@ -6607,7 +6607,7 @@
     },
     "time_float16/file.aura": {
      "bytes": 1141,
-     "sha256": "d1d4b4ae828ac734ce5d40b218dfa677d1ad899750454f826075f80a4c1b961d"
+     "sha256": "049d7085a9dc1c8fea3c2632e5087fc327b566b5e39b9154bcacd21c8ed68862"
     },
     "time_float16/input.bin": {
      "bytes": 480,
@@ -6761,7 +6761,7 @@
     },
     "time_uint64/file.aura": {
      "bytes": 1409,
-     "sha256": "125ae805e8fdec8b2a38814217424c7b3e64a2404ee84c1ae4f658c991776135"
+     "sha256": "e81c9d69af7f368a2c41c71dbd156975455be56ac04dc0664a40a78ff359e3b4"
     },
     "time_uint64/input.bin": {
      "bytes": 768,
@@ -6876,7 +6876,7 @@
    "files": {
     "notes_and_metadata/file.aura": {
      "bytes": 878,
-     "sha256": "0028372df704b92377d132cb8e60946d26967d8073f8709917fc1b0548e5dbd6"
+     "sha256": "645f678747fca8d584d76e14a5993778f54f25ba6c5dbc533acfe3b7198a942d"
     },
     "notes_and_metadata/input.bin": {
      "bytes": 192,
@@ -6884,7 +6884,7 @@
     },
     "notes_and_metadata/notes.bin": {
      "bytes": 512,
-     "sha256": "d60c81795b2cabc7687aadb893874cb86c5658824bc11bab8b1495a4885c0741"
+     "sha256": "ff792ee990c66027b57a4a83e23081d9fd24d03e69a38d85721aa87ac172e0b5"
     }
    },
    "features": {
@@ -7014,7 +7014,7 @@
    "files": {
     "saved_plan/file.aura": {
      "bytes": 2159,
-     "sha256": "81b1bc046f654d27c7409dec51d58c054498d17937b2e9a366ef4bd5cbbde2d9"
+     "sha256": "0ff3dd97d570b8c8a40f252d7099708fec5048ca7084abdab48df819e6875a40"
     },
     "saved_plan/input.bin": {
      "bytes": 8708,
@@ -7022,7 +7022,7 @@
     },
     "saved_plan/plan.txt": {
      "bytes": 250,
-     "sha256": "1f99975bf0d07a4382a532390797cda75524f794cb8e9c6c3f15ecf4c26a4859"
+     "sha256": "846ad3e8a11742e0c1c247bfcfc3f54ce6720b4af41b4fb048c2f53eca5f66df"
     }
    },
    "features": {
@@ -7133,7 +7133,7 @@
    "files": {
     "profile_small/file.aura": {
      "bytes": 1196,
-     "sha256": "8c825b8271fa2c9922056c955858418960402b2df445a3b82bd4117dddce6c85"
+     "sha256": "252a85715d8eb23cbd8eed169dbb6a4b80e9b73d8b74884e6aad25e2334c3071"
     },
     "profile_small/input.bin": {
      "bytes": 3200,
@@ -7217,7 +7217,7 @@
    "files": {
     "profile_fast/file.aura": {
      "bytes": 990,
-     "sha256": "acb7fe8cfe87b76d8deafb85126ee76e8e1108665cd11dafe4889324c416323a"
+     "sha256": "90b6651b882da58d68a8f1cf9723c7b80f046d643c89e37ec5309ea38ed27378"
     },
     "profile_fast/input.bin": {
      "bytes": 1600,
@@ -7327,7 +7327,7 @@
    "files": {
     "no_discovery/file.aura": {
      "bytes": 1790,
-     "sha256": "5c2e56721bd3d35670fd1d06b59cac08559f359993e4c46a64a8fd28ff1a9d5e"
+     "sha256": "aae6d3f381f24a1804ffef1e68eef689d84bee5e4bd86abaaf76a49290060386"
     },
     "no_discovery/input.bin": {
      "bytes": 1156,
@@ -7381,7 +7381,7 @@
    "why": "the version byte says 9 (10.0: refused)",
    "made_from": "profile_fast/file.aura",
    "bytes": 990,
-   "sha256": "e9cf0a12eebe000d20f74d31d8d5de82c0874331fe02e4923cbd7f6c9be240e3"
+   "sha256": "1a703074cf0ea5f26a680df19ba3f6547513a0df27c03d8ea8aca8649b117b55"
   },
   {
    "file": "refused/bad_checksum.aura",
@@ -7391,7 +7391,7 @@
    "why": "one bit of block 0 flipped: its block_crc32 fails",
    "made_from": "profile_fast/file.aura",
    "bytes": 990,
-   "sha256": "a80ad4e5f6367a4e0ecb8b6718bca5afebdb318100009b406ce9bc5225f2a20b"
+   "sha256": "029c5bc853700cdc698e1693a2fbf5c7f763d76cb4892343c1af2002d6a47ccb"
   },
   {
    "file": "refused/truncated.aura",
@@ -7401,7 +7401,7 @@
    "why": "the last 7 bytes cut off (3.10: truncated)",
    "made_from": "profile_fast/file.aura",
    "bytes": 983,
-   "sha256": "0f9adc0330adc139ad9fc51155d8a625b4ab9b7d464dec008ee33465ccc8fbd8"
+   "sha256": "10407a212314a1413a53c887fbcc58154226559abe1a14fb2b832d67930fca82"
   }
  ]
 }

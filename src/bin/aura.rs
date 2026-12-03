@@ -693,6 +693,21 @@ fn info(path: &Path) -> CliResult {
             keys.join(", ")
         }
     ));
+    let atts = file.attachments();
+    if !atts.is_empty() {
+        let summary: Vec<String> = atts
+            .iter()
+            .map(|a| {
+                let codec = match a.codec {
+                    0 => "raw".to_string(),
+                    1 => "rans".to_string(),
+                    c => format!("codec({c})"),
+                };
+                format!("{} ({codec}, {} -> {} B)", a.name, a.raw_len, a.stored_len)
+            })
+            .collect();
+        line(format!("Attachments:  {}", summary.join(", ")));
+    }
     let (col_bytes, _) = file.column_bytes()?;
     let other = size.saturating_sub(col_bytes.iter().sum::<u64>());
     line(format!(
@@ -762,8 +777,32 @@ fn verify(path: &Path) -> CliResult {
         .verify_crc(true)
         .finish()
         .map_err(|e| cli_err(format!("'{}' failed verification: {e}", path.display())))?;
+    let atts = f.attachments();
+    for a in &atts {
+        f.attachment_stored(&a.name, true).map_err(|e| {
+            cli_err(format!(
+                "'{}' failed verification on attachment '{}': {e}",
+                path.display(),
+                a.name
+            ))
+        })?;
+        if a.codec <= 1 {
+            f.read_attachment(&a.name).map_err(|e| {
+                cli_err(format!(
+                    "'{}' failed decoding attachment '{}': {e}",
+                    path.display(),
+                    a.name
+                ))
+            })?;
+        }
+    }
+    let att_note = if atts.is_empty() {
+        String::new()
+    } else {
+        format!(", {} attachment(s)", atts.len())
+    };
     print_out(&format!(
-        "OK: {} parent rows, {} child rows, {} blocks verified in {:.2} ms",
+        "OK: {} parent rows, {} child rows, {} blocks{att_note} verified in {:.2} ms",
         b.parent_rows(),
         b.child_rows(),
         f.num_blocks(),

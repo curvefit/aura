@@ -8,7 +8,11 @@
 extern "C" {
 #endif
 
-#define AURA_VERSION          10
+#define AURA_VERSION          11
+#define AURA_FORMAT_MAJOR     1
+#define AURA_FORMAT_MINOR     0
+#define AURA_FORMAT_STR       "1.0"
+#define AURA_MIN_COMPAT_VERSION 11
 /* The notes area: a fixed block of plain text at byte 16 of every file (docs/SPEC.md 3.1.1) */
 #define AURA_NOTES_OFFSET     16
 #define AURA_NOTES_BYTES      512
@@ -26,8 +30,26 @@ extern "C" {
 #define AURA_MAX_GROUPS       8
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
+#define AURA_MAX_ATTACHMENTS 64
 #define AURA_MAX_TZ          63  /* bytes of a time zone name */
 #define AURA_DEFAULT_BLOCK 65536
+
+/* Optional named attachment codecs (docs/SPEC.md 3.8). Unknown codecs are skipped by normal readers. */
+enum {
+    AURA_ATTACH_RAW  = 0,  /* stored verbatim (stored_len == raw_len) */
+    AURA_ATTACH_RANS = 1,  /* chunked Aura lane/rANS compression */
+    AURA_ATTACH_AUTO = 255 /* writer hint: pick smaller of RAW and RANS */
+};
+
+typedef struct {
+    char     name[AURA_MAX_NAME];
+    uint8_t  codec;
+    uint8_t  flags;
+    uint32_t crc32;        /* CRC-32 of the stored payload bytes */
+    uint64_t offset;       /* absolute byte offset of the payload in the file */
+    uint64_t stored_len;   /* payload bytes on disk */
+    uint64_t raw_len;      /* uncompressed byte length */
+} AuraAttachmentInfo;
 
 /* Container header flags */
 enum {
@@ -555,6 +577,11 @@ const char *aura_last_error(void);
 int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
 int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
+/* Attach a named optional payload (docs/SPEC.md 3.8). Skipped by normal readers. May be called before or after
+   writing batches, any time before aura_writer_finish (at most AURA_MAX_ATTACHMENTS entries, unique names of
+   1..63 UTF-8 bytes without NUL). codec: AURA_ATTACH_RAW, AURA_ATTACH_RANS, or AURA_ATTACH_AUTO. */
+int  aura_writer_add_attachment(AuraWriter *w, const char *name, uint8_t codec,
+                                const uint8_t *data, int64_t len);
 /* Intern `count` byte strings into the dictionary of STR column `column_idx`. String i is bytes[offsets[i] .. offsets[i+1]).
    out_ids[i] receives its dictionary id: the existing id if an equal string was interned before, else the next free id
    (ids are dense, assigned in first-seen order). Any bytes are allowed, including NUL and the empty string.
@@ -653,6 +680,17 @@ int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *value
 uint32_t       aura_file_meta_count(const AuraFile *f);
 const char    *aura_file_meta_key(const AuraFile *f, uint32_t idx);
 const uint8_t *aura_file_meta_val(const AuraFile *f, uint32_t idx, uint32_t *out_len);
+
+/* Named attachments (docs/SPEC.md 3.8). Skipped by normal table reads; decoded lazily on request. */
+uint32_t aura_file_num_attachments(const AuraFile *f);
+int      aura_file_attachment_info(const AuraFile *f, uint32_t idx, AuraAttachmentInfo *out);
+int      aura_file_find_attachment(const AuraFile *f, const char *name, AuraAttachmentInfo *out);
+/* Zero-copy pointer to stored bytes (valid until aura_file_close); checks crc32 when verify_crc != 0. */
+int      aura_file_attachment_stored(const AuraFile *f, const char *name, int verify_crc,
+                                     const uint8_t **out_data, int64_t *out_len);
+/* Decode attachment into a freshly allocated buffer (release with aura_free); checks crc32 when verify_crc != 0. */
+int      aura_file_read_attachment(const AuraFile *f, const char *name, int verify_crc,
+                                   uint8_t **out_data, int64_t *out_len);
 
 /* Parallel block-range decode into caller buffers (columns with bit=0 in want_mask may be NULL): the container
    decode under aura_read, in stored form (docs/SPEC.md 11.1); bindings read with aura_read */

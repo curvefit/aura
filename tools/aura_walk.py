@@ -297,7 +297,7 @@ def walk(data: bytes) -> dict[str, Any]:
     if top.take(4) != b"AURA":
         raise WalkError("magic")
     ver = top.u8()
-    if ver != 10:
+    if ver != 11:
         raise WalkError(f"version {ver}")
     flags, ncol, hlen, hcrc = top.u8(), top.u16(), top.u32(), top.u32()
     if flags & ~0x03:
@@ -439,17 +439,20 @@ def walk(data: bytes) -> dict[str, Any]:
         order = "UINT64" if tc["type"] == 9 else "F16" if tc["type"] == 10 else \
             "F32" if tc["flags"] & 0x40 else "F64" if tc["kind"] == 1 and tc["scale"] == 255 else "INT64"
         w.add(f"time order {order}")
-    # trailer, directory, dictionaries
+    # trailer, directory, optional attachment directory, dictionaries
     tr = R(data, len(data) - 32, len(data), "trailer")
-    idx_off, dict_off, nblocks, fcrc, resv = tr.u64(), tr.u64(), tr.u32(), tr.u32(), tr.u32()
-    if tr.take(4) != b"AIX1" or resv:
+    idx_off, dict_off, nblocks, fcrc, adir_len = tr.u64(), tr.u64(), tr.u32(), tr.u32(), tr.u32()
+    if tr.take(4) != b"AIX1":
         raise WalkError("trailer")
-    if not 528 + hlen <= dict_off <= idx_off <= len(data) - 32:
+    foot_end = len(data) - 32
+    if not 528 + hlen <= dict_off <= idx_off <= foot_end or adir_len > foot_end - idx_off:
         raise WalkError("trailer offsets")
-    if zlib.crc32(data[dict_off:len(data) - 32]) != fcrc:
+    if zlib.crc32(data[dict_off:foot_end]) != fcrc:
         raise WalkError("footer_crc32")
-    d = R(data, idx_off, len(data) - 32, "directory")
+    attach_dir_off = foot_end - adir_len
+    d = R(data, idx_off, attach_dir_off, "directory")
     blocks, off, mts = [], 0, 0
+    blocks_end = 528 + hlen
     for _ in range(nblocks):
         off += d.uv()
         ln, pr = d.uv(), d.uv()
@@ -459,9 +462,54 @@ def walk(data: bytes) -> dict[str, Any]:
         crc = d.u32()
         if zlib.crc32(data[off:off + ln]) != crc:
             raise WalkError(f"block_crc32 of block {len(blocks)}")
+        blocks_end = max(blocks_end, off + ln)
         blocks.append((off, ln, pr, cr))
     d.done()
     w.add(f"blocks {'1' if nblocks == 1 else 'several'}" if nblocks else "no blocks")
+    attachments = []
+    if adir_len > 0:
+        ar = R(data, attach_dir_off, foot_end, "attachment directory")
+        na = ar.uv()
+        if not 1 <= na <= 64:
+            raise WalkError(f"attachment count {na}")
+        seen_names: set[str] = set()
+        prev_end = blocks_end
+        for _ in range(na):
+            nl = ar.uv()
+            if not 1 <= nl <= 63:
+                raise WalkError(f"attachment name length {nl}")
+            raw_name = ar.take(nl)
+            if b"\x00" in raw_name:
+                raise WalkError("attachment name contains NUL")
+            name = raw_name.decode("utf-8")
+            if name in seen_names:
+                raise WalkError(f"duplicate attachment {name!r}")
+            seen_names.add(name)
+            codec, aflags = ar.u8(), ar.u8()
+            aoff, slen, rlen, acrc = ar.uv(), ar.uv(), ar.uv(), ar.u32()
+            if aoff < prev_end or aoff + slen > dict_off:
+                raise WalkError(f"attachment {name!r} range out of bounds")
+            if zlib.crc32(data[aoff:aoff + slen]) != acrc:
+                raise WalkError(f"attachment {name!r} crc32")
+            w.add(f"attachment codec {codec}")
+            if codec == 0:
+                if slen != rlen:
+                    raise WalkError(f"raw attachment {name!r} len mismatch")
+            elif codec == 1:
+                pr_att = R(data, aoff, aoff + slen, f"attachment {name!r}")
+                done = 0
+                while done < rlen:
+                    cn = pr_att.uv()
+                    if not 1 <= cn <= 65536 or done + cn > rlen:
+                        raise WalkError(f"attachment {name!r} chunk length {cn}")
+                    w.lane(pr_att, 1, f"attachment {name!r} chunk")
+                    done += cn
+                pr_att.done()
+            prev_end = aoff + slen
+            attachments.append({"name": name, "codec": codec, "flags": aflags,
+                                "offset": aoff, "stored_len": slen, "raw_len": rlen, "crc32": acrc})
+        ar.done()
+        w.add("attachments")
     # dictionaries (8.2, 8.3): one record per STR or text-form column, in column order
     dr = R(data, dict_off, idx_off, "dictionary section")
     for c in cols:

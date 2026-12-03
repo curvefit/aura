@@ -409,6 +409,7 @@ typedef struct {
 #define DICT_MIN_CHUNK   8              /* smallest possible chunk: uv n + mode + three 2-byte lanes */
 #define DICT_SLACK       (1ULL << 26)   /* decoder memory bound: total_bytes + 8 * count <= */
 #define DICT_RATIO       4096ULL        /*   DICT_SLACK + DICT_RATIO * body_len */
+#define ATTACH_CHUNK_MAX 65536          /* raw bytes per AURA_ATTACH_RANS chunk */
 #define AURA_TRAILER_LEN 32
 /* the plan text and the header start after the prefix and the notes area (docs/SPEC.md 3) */
 #define AURA_HEADER_OFFSET (AURA_NOTES_OFFSET + AURA_NOTES_BYTES)
@@ -446,6 +447,8 @@ struct AuraFile {
     AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
     const uint8_t *plan_text;  /* the plan text stored after the notes area (5.5); may be empty */
     int64_t        plan_text_len;
+    AuraAttachmentInfo *attachments; /* optional named attachments (docs/SPEC.md 3.8); NULL when none */
+    uint32_t            nattachments;
 };
 
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
@@ -458,6 +461,7 @@ static int  typed_is_book(const TypedIn *t);
 static void typed_free(TypedIn *t);
 /* The text of the last failure on this thread (aura_last_error, typed_writer.c): sets it, returns rc */
 static int  terr(int rc, const char *fmt, ...);
+static int64_t utf8_bad(const uint8_t *s, int64_t n);
 
 /* Saved plans and the notes area (plan.c, after the reader; the writer calls these) */
 typedef struct {

@@ -1,9 +1,12 @@
-# Aura File Format Specification (format version 10)
+# Aura File Format Specification (Format 1.0, wire version 11)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 10` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 11`, `AURA_FORMAT_STR "1.0"` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
+
+**Compatibility guarantee:** Format 1.0 (wire version 11) is the first stable format. Every future Aura release
+will remain able to read valid Format 1.0 files. Pre-1.0 files (wire versions 1 to 10) are refused.
 
 Sections 1 to 8 and 10 define the core format. Section 9 is empty: no binding stores metadata of its own (an
 order book's roles are part of the column descriptions, 7.9).
@@ -235,7 +238,8 @@ All checksums are CRC-32 as in zlib (`aura_crc32`): reflected polynomial `0xEDB8
 | notes checksum | the last line of the notes area (3.1.1) | the first 496 bytes of the notes area |
 | `block_crc32` | block directory entry | the block's `byte_len` bytes |
 | `rec_crc32` | end of each dictionary record | the record from `count` through the end of `body` |
-| `footer_crc32` | trailer | `[dict_offset, file_len - 32)`: dictionary section, then block directory |
+| `attach_crc32` | attachment directory entry (3.8) | the attachment's `stored_len` payload bytes |
+| `footer_crc32` | trailer | `[dict_offset, file_len - 32)`: dictionary section, block directory, and optional attachment directory |
 
 The reference reader checks `header_crc32` and `footer_crc32` at open, and each `block_crc32` when the
 block is read, only when the caller asks for verification (`verify_crc`). It always checks a dictionary
@@ -251,8 +255,10 @@ offset 0                 prefix (16 bytes)
 offset 16                notes area (512 bytes of text, 3.1.1)
 offset 528               plan text, then the header (header_len bytes together, 3.1.2 and 3.2)
 offset 528 + header_len  block 0, block 1, ..., block B-1
+[optional]               attachment payloads (3.8): skipped by normal readers
 dict_offset              dictionary section: one record per STR column, in column order
 index_offset             block directory: one entry per block
+attach_dir_offset        optional attachment directory (attach_dir_len bytes, 3.8; 0 when none)
 file_len - 32            trailer (32 bytes)
 ```
 
@@ -274,7 +280,7 @@ contain `.aura-tmp-` are such leftovers and are not Aura files.
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `10` (`AURA_VERSION`) |
+| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the plan text and the header together (they start at offset 528, after the notes area) |
@@ -290,7 +296,7 @@ eight lower-case hex digits. The reference writer writes these lines, in this or
 (`description`, `time` and `plan` are cut at a character boundary and end in `...` when they do not):
 
 ```text
-file: Aura columnar market data, format version 10
+file: Aura columnar market data, format 1.0 (v11)
 about: https://github.com/curvefit/aura
 read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE
 description: <the writer's caller's text: one line, at most 160 bytes of UTF-8, no control characters; may be empty>
@@ -462,7 +468,7 @@ record format is in section 8.
 
 ### 3.7 Block directory
 
-`[index_offset, file_len - 32)` holds `num_blocks` entries. Offsets and minimum timestamps are delta-coded
+`[index_offset, file_len - 32 - attach_dir_len)` holds `num_blocks` entries. Offsets and minimum timestamps are delta-coded
 against the previous entry; both start from 0.
 
 | Field | Type | Meaning |
@@ -486,7 +492,37 @@ refuses a time bound (`AURA_ERR_ARGS`). A row whose time is null is in no time r
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
 before it.
 
-### 3.8 Trailer (32 bytes)
+### 3.8 Optional named attachments
+
+A file may carry up to `AURA_MAX_ATTACHMENTS` (64) named optional payloads (for example `source.revert` recipes,
+provenance, or secondary indexes) without changing how table data is read. Normal readers skip attachment
+payloads completely, and unknown attachment codecs are accepted at open so future attachment formats never break
+Format 1.0 readers.
+
+When `attach_dir_len == 0` in the trailer, the file has no attachments and zero bytes are added. When
+`attach_dir_len > 0`, the attachment directory occupies `[file_len - 32 - attach_dir_len, file_len - 32)` (covered
+by `footer_crc32`) and contains:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `num_attachments` | `uv` | `1 ..= 64` |
+| entries | | `num_attachments` entries in non-overlapping payload offset order |
+
+Each attachment directory entry has:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | `uv` length `1 ..= 63`, then UTF-8 bytes | Unique within the file; no NUL byte |
+| `codec` | `u8` | `0` (`AURA_ATTACH_RAW`): raw bytes (`stored_len == raw_len`). `1` (`AURA_ATTACH_RANS`): chunked Aura integer lanes (`uv chunk_raw_len` in `1 ..= 65536` followed by one section-6 integer lane of `chunk_raw_len` byte values `0 ..= 255`; empty payload has `stored_len == 0`). Other values are reserved for future codecs and skipped unless explicitly read. |
+| `flags` | `u8` | Reserved (`0` for v1.0 writers; ignored by normal readers) |
+| `offset` | `uv` | Absolute byte offset of payload; must satisfy `offset >= prev_end` (starting from the end of the last block, or `528 + header_len` when `num_blocks == 0`) and `offset + stored_len <= dict_offset` |
+| `stored_len` | `uv` | Payload length on disk |
+| `raw_len` | `uv` | Uncompressed payload length; for `AURA_ATTACH_RANS` with `raw_len > 0`, bounded by `DICT_SLACK + DICT_RATIO * stored_len` |
+| `crc32` | `u32` | CRC-32 of the `stored_len` payload bytes at `[offset, offset + stored_len)`, checked lazily on read or `aura verify` |
+
+The attachment directory must be consumed exactly.
+
+### 3.9 Trailer (32 bytes)
 
 | Offset in trailer | Field | Type | Meaning |
 |---:|---|---|---|
@@ -494,28 +530,28 @@ before it.
 | 8 | `dict_offset` | `u64` | Absolute offset of the dictionary section (start of the footer) |
 | 16 | `num_blocks` | `u32` | Number of directory entries |
 | 20 | `footer_crc32` | `u32` | See 2.4 |
-| 24 | reserved | `u32` | `0` |
+| 24 | `attach_dir_len` | `u32` | Byte length of the optional attachment directory immediately preceding the trailer (`0` when no attachments) |
 | 28 | magic | 4 bytes | `"AIX1"` |
 
-### 3.9 Worked example
+### 3.10 Worked example
 
-A file with one `INT64` column `v` (`STEP`, no metadata, no time column, no description) and the rows 5, 6, 7 is
+A file with one `INT64` column `v` (`STEP`, no metadata, no attachments, no time column, no description) and the rows 5, 6, 7 is
 705 bytes: 16 of prefix, 512 of notes, 98 of plan text, 31 of header, 6 of block, 10 of directory, 32 of trailer.
 
 ```text
-000  41 55 52 41 0a 00 01 00 81 00 00 00 42 16 0a 68   "AURA", version 10, flags 0, 1 column, header_len 129, header CRC
-010  "file: Aura columnar market data, format version 10\n"          the notes area, 512 bytes of text:
-043  "about: https://github.com/curvefit/aura\n"
-06b  "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE\n"
-0cd  "description: \n"
-0db  "rows: 3\n"
-0e3  "columns: 1\n"
-0ee  "plan: 1 step (its text follows this block)\n"
-119  20 20 ... 20                                      spaces up to byte 495 of the area
+000  41 55 52 41 0b 00 01 00 81 00 00 00 ...           "AURA", version 11 (Format 1.0), flags 0, 1 column, header_len 129, header CRC
+010  "file: Aura columnar market data, format 1.0 (v11)\n"      the notes area, 512 bytes of text:
+042  "about: https://github.com/curvefit/aura\n"
+06a  "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE\n"
+0cc  "description: \n"
+0da  "rows: 3\n"
+0e2  "columns: 1\n"
+0ed  "plan: 1 step (its text follows this block)\n"
+118  20 20 ... 20                                      spaces up to byte 495 of the area
 1ff  0a                                                a line feed
-200  "crc32: b80dfd2b\n"                               CRC-32 of the 496 bytes 0x010 .. 0x1ff
+200  "crc32: ........\n"                               CRC-32 of the 496 bytes 0x010 .. 0x1ff
 210  61                                                plan text length 97
-211  "aura-plan version=10 block_rows=65536 profile=default time=-\n"
+211  "aura-plan version=11 block_rows=65536 profile=default time=-\n"
 24e  "v: int64 kind=int64 pred=step pos=0\n"
 272  80 80 04                                          block_target = 65536
 275  00 ff ff 00 01 00                                 0 groups, ts_column none (u16), key_mode 0, profile 1, 0 metadata entries
@@ -528,13 +564,13 @@ A file with one `INT64` column `v` (`STEP`, no metadata, no time column, no desc
 297  91 05 06 03 00 00 59 6f 9f 80                     directory: offset 657, len 6, 3 rows, min_ts 0, span 0
                                                        (no time column), block CRC
 2a1  97 02 00 00 00 00 00 00 97 02 00 00 00 00 00 00   trailer: index_offset 663, dict_offset 663
-2b1  01 00 00 00 34 04 1c 9e 00 00 00 00 41 49 58 31   1 block, footer CRC, reserved, "AIX1"
+2b1  01 00 00 00 34 04 1c 9e 00 00 00 00 41 49 58 31   1 block, footer CRC, attach_dir_len 0, "AIX1"
 ```
 
 `header_len` 129 counts the plan text's length byte, its 97 bytes and the 31 header bytes; the header CRC covers
 bytes 0x000 .. 0x00b and 0x210 .. 0x290.
 
-### 3.10 Opening a file (reader behavior)
+### 3.11 Opening a file (reader behavior)
 
 `aura_file_open_path` opens the path, checks that it is a regular file (a symlink to one is followed; a
 directory, FIFO, device or socket fails with `AURA_ERR_IO` and a message that says it is not a regular file) and
@@ -1015,7 +1051,7 @@ without metadata. `aura_file_plan` gives a file's plan as bytes (`"APLN"`, the f
 file line, then one line per stored column in stored order, then one line per derived column of a book (7.9):
 
 ```text
-aura-plan version=10 block_rows=65536 profile=default time=ts
+aura-plan version=11 block_rows=65536 profile=default time=ts
 ts: timestamp(ns) kind=int64 pred=step flags=nullable pos=0
 bid: float64 kind=float64 scale=2 pred=step flags=nullable,exceptions pos=1
 ask: float64 kind=float64 scale=2 pred=diff(bid) flags=nullable,exceptions pos=2
@@ -1782,10 +1818,14 @@ reference reader checks all of them.
 
 Container:
 
-- magic `"AURA"`; version 10 (`AURA_ERR_VERSION`); file length at least 560; no prefix flag beyond the two of
+- magic `"AURA"`; version 11 (Format 1.0, `AURA_ERR_VERSION`); file length at least 560; no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `528 + header_len + 32 <= file_len`;
-- trailer magic `"AIX1"`, reserved word 0, `528 + header_len <= dict_offset <= index_offset <= file_len - 32`;
+- trailer magic `"AIX1"`, `528 + header_len <= dict_offset <= index_offset <= file_len - 32`,
+  `attach_dir_len <= file_len - 32 - index_offset`;
+- if `attach_dir_len > 0`: attachment directory of 3.8 well formed, `1 <= num_attachments <= 64`, unique UTF-8 names
+  of `1..63` bytes without NUL, non-overlapping payloads inside `[blocks_end, dict_offset)`, memory-budget and length
+  rules for known codecs, directory consumed exactly;
 - the plan text's length inside `header_len`; `profile <= 2`; a `pred_param` in its range (3.3);
 - never the notes area (3.1.1): no content of it is a reason to refuse the file;
 - with verification: `header_crc32` and `footer_crc32` (`AURA_ERR_CRC`);
