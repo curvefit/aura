@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "aura"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

@@ -2,7 +2,7 @@
 
 Notable changes to the file format, the C core and the Python and Rust bindings.
 
-## Unreleased
+## 1.0.0
 
 ### Format 1.0 (wire version 11)
 
