@@ -347,9 +347,11 @@ static int validate_schema(const AuraSchema *s) {
    snapshot table that describe, per side, the levels 0 .. L-1 of both the price and the quantity column once */
 static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t nd) {
     if (nd != s->num_derived) return AURA_ERR_SCHEMA;
-    if (s->book_flags & ~(AURA_BOOK_NO_SNAPSHOT | AURA_BOOK_NO_TIME)) return AURA_ERR_SCHEMA;
+    if (s->book_flags & ~(AURA_BOOK_NO_SNAPSHOT | AURA_BOOK_NO_TIME | AURA_BOOK_EMPTY_ROWS)) return AURA_ERR_SCHEMA;
     if (!nd) return s->book_flags ? AURA_ERR_SCHEMA : AURA_OK;
     if (!d || s->key_mode != AURA_KEY_GROUP_PRICE || s->num_groups != 2) return AURA_ERR_SCHEMA;
+    /* messages without levels as rows of the table: a book of level updates (a side), not a wide table */
+    if ((s->book_flags & AURA_BOOK_EMPTY_ROWS) && (d[0].role & AURA_ROLE_MASK) != AURA_ROLE_SIDE) return AURA_ERR_SCHEMA;
     const uint32_t npos = s->num_columns + nd;
     uint8_t *seen = (uint8_t *)calloc(npos, 1);
     if (!seen) return AURA_ERR_NOMEM;
@@ -427,6 +429,20 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
     for (uint32_t p = 0; rc == AURA_OK && p < npos; p++) if (!seen[p]) rc = AURA_ERR_SCHEMA;
     free(seen);
     return rc;
+}
+
+/* The version a plan needs (its coding: the column descriptions, 5.5). A fact of the rows (AURA_BOOK_EMPTY_ROWS) is
+   not part of a plan: a plan says how to code a table, and the next table may not have that fact. */
+static uint8_t plan_version(const AuraSchema *s) {
+    (void)s;
+    return AURA_VERSION;
+}
+
+/* The version byte a file of schema s needs (docs/SPEC.md 10): AURA_VERSION_MAX when it uses a feature of Format
+   1.1, else AURA_VERSION, which a Format 1.0 reader reads */
+static uint8_t schema_version(const AuraSchema *s) {
+    if (s->num_derived && (s->book_flags & AURA_BOOK_EMPTY_ROWS)) return AURA_VERSION_MAX;
+    return plan_version(s);
 }
 
 static void compute_deps_masks(const AuraSchema *s, AuraMask *deps) {

@@ -425,6 +425,7 @@ struct AuraFile {
     const uint8_t *data;
     int64_t        len;
     int            is_mmap;
+    uint8_t        version;    /* the prefix's version byte: AURA_VERSION .. AURA_VERSION_MAX */
     AuraSchema     schema;
     AuraMask      *deps_mask;  /* num_columns entries each (the file's own column count, not the build's limit) */
     AuraBlockInfo *blocks;

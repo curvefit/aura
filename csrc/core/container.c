@@ -265,7 +265,9 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     if (f->len < 16) return AURA_ERR_CORRUPT;
     const uint8_t *p = f->data;
     if (memcmp(p, "AURA", 4) != 0) return AURA_ERR_CORRUPT;
-    if (p[4] != AURA_VERSION) return AURA_ERR_VERSION; /* before the length: a small file of an older version is shorter */
+    /* before the length: a small file of an older version is shorter */
+    if (p[4] < AURA_VERSION || p[4] > AURA_VERSION_MAX) return AURA_ERR_VERSION;
+    f->version = p[4];
     if (f->len < AURA_MIN_FILE) return AURA_ERR_CORRUPT;
     if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META))
         return AURA_ERR_VERSION; /* a feature this reader lacks */
@@ -316,6 +318,8 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     f->schema.num_columns    = ncolumns;
     { int rc = br_header(&hr, &f->schema, &f->derived, f->meta, &f->nmeta);
       if (rc != AURA_OK) return rc; }
+    /* a feature of Format 1.1 needs the version byte 12: a file of version 11 that holds one is damaged */
+    if (schema_version(&f->schema) > f->version) return AURA_ERR_CORRUPT;
     f->deps_mask = (AuraMask *)calloc(ncolumns, sizeof(AuraMask));
     f->str_count = (int64_t *)calloc(ncolumns, sizeof(int64_t));
     f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
@@ -497,9 +501,10 @@ static int open_failure(int rc, const uint8_t *head, int64_t len, const uint8_t 
                                           : "%s is empty, not an Aura file%s", what, hint);
     if (rc == AURA_ERR_VERSION) {
         int v = head[4];
-        if (v != AURA_VERSION)
-            return terr(rc, "cannot read %s: it is Aura format version %d, this release reads version %d (format %s).%s",
-                        what, v, AURA_VERSION, AURA_FORMAT_STR, v < AURA_VERSION
+        if (v < AURA_VERSION || v > AURA_VERSION_MAX)
+            return terr(rc, "cannot read %s: it is Aura format version %d, this release reads versions %d to %d (formats "
+                        "%s to %s).%s", what, v, AURA_VERSION, AURA_VERSION_MAX, AURA_FORMAT_STR, AURA_FORMAT_MAX_STR,
+                        v < AURA_VERSION
                         ? " Files of a pre-1.0 format version cannot be read by this release: write the data again "
                           "from its source (re-encode)."
                         : " It was written by a newer release of Aura: read it with that release or a later one.");

@@ -1,12 +1,16 @@
-# Aura File Format Specification (Format 1.0, wire version 11)
+# Aura File Format Specification (Format 1.1, wire versions 11 and 12)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 11`, `AURA_FORMAT_STR "1.0"` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 11`, `AURA_VERSION_MAX 12`, `AURA_FORMAT_STR "1.0"`, `AURA_FORMAT_MAX_STR "1.1"` in
+`csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
 **Compatibility guarantee:** Format 1.0 (wire version 11) is the first stable format. Every future Aura release
-will remain able to read valid Format 1.0 files. Pre-1.0 files (wire versions 1 to 10) are refused.
+will remain able to read valid Format 1.0 files. Pre-1.0 files (wire versions 1 to 10) are refused. Format 1.1
+(wire version 12) adds features a file uses only when its data needs them (section 10 lists them); a writer gives
+every other file the version byte 11, so a Format 1.0 reader reads it, and refuses (`AURA_ERR_VERSION`) a file of
+version 12 instead of misreading it.
 
 Sections 1 to 8 and 10 define the core format. Section 9 is empty: no binding stores metadata of its own (an
 order book's roles are part of the column descriptions, 7.9).
@@ -280,7 +284,7 @@ contain `.aura-tmp-` are such leftovers and are not Aura files.
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0) |
+| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0), or `12` (`AURA_VERSION_MAX`, Format 1.1) when the file uses a feature of Format 1.1 (10) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the plan text and the header together (they start at offset 528, after the notes area) |
@@ -308,6 +312,8 @@ book: <what the rows say about a book>     (only for a book that is not one of l
       ask)" when the writer's book after the last block has its best bid above its best ask, or both)
 plan: <columns per predictor, as "2 raw, 2 step, 1 diff"> (its text follows this block)
 ```
+
+A file of version 12 has `file: Aura columnar market data, format 1.1 (v12)` as its first line.
 
 The notes area is information only:
 
@@ -347,7 +353,7 @@ The header follows the plan text. Its fields, in order:
 | columns | | `num_columns` column descriptors (3.3) |
 | `num_derived` | `uv` | `0 ..= AURA_MAX_COLUMNS`: the derived columns of a book (7.9) |
 | derived columns | | `num_derived` derived column descriptors (7.9) |
-| `book_flags` | `u8` | only when `num_derived > 0`: bit `0x01` the caller stated the book has no snapshot flag, `0x02` no time column; other bits `0` (information for `info`, 7.9) |
+| `book_flags` | `u8` | only when `num_derived > 0`: bit `0x01` the caller stated the book has no snapshot flag, `0x02` no time column (information for `info`, 7.9); bit `0x04` (`AURA_BOOK_EMPTY_ROWS`, Format 1.1, only in a book of level updates): a message without levels is a row of the table (7.9); other bits `0` |
 
 The header must be consumed exactly (`header_len` is the plan text's length field, the plan text and these
 fields). Metadata keys and values are arbitrary bytes to the core. The
@@ -1468,7 +1474,9 @@ or merged). The book input (7.9) turns a caller's table into this stream by thes
 - **Messages.** A message is one parent row. A flat table of updates (one row per level) is cut into messages
   wherever the time, the snapshot flag (a null flag is different from false) or any message column changes,
   and wherever the side goes from ask back to bid; inside a message the bids come first, then the asks, each in
-  the order given.
+  the order given. A row whose price is null (its side, its quantity and its level columns null too) is a message
+  of its own without levels: an update that changes no level, or, with the snapshot flag, an empty snapshot,
+  which empties the book (7.7).
 - **Which snapshot message clears the book.** A message whose `SNAP_CLEAR` value is non-zero replaces the book
   (7.7). A snapshot that a feed sends as a run of several snapshot messages with the same time clears the book
   once: only the first message of such a run has a non-zero `SNAP_CLEAR` value (the book input stores the flag
@@ -1664,7 +1672,12 @@ table exactly; the depth view follows the roles the file holds, and stated roles
 **What a book needs.** Side: no nulls, at most two values (or the two stated ones; others are refused), the bid
 and ask values different and, for text, at most 63 bytes. Price and quantity: no nulls; integers, uint64 below
 2^63, decimals within int64, or floats that are exact decimals (no NaN, infinity or `-0.0`); quantities `>= 0`.
-Time: no nulls; not a decimal, time of day or duration.
+Time: no nulls; not a decimal, time of day or duration. The one exception to "no nulls" is a message without
+levels (7.2): a row whose price is null, with a null side and quantity and null level columns (anything else on
+it is an error); the side, the price and the quantity must then be stated, since a column with nulls is not a
+candidate for them. A book that has such a message gets `AURA_BOOK_EMPTY_ROWS` (3.2) and the version byte 12; a
+writer that finds one only after it wrote the header writes the header again at finish (it differs in that byte,
+the plan text leaves the flag out: it is a fact of the rows, not a coding a saved plan carries).
 
 **Messages and columns.** Rows are cut into messages as 7.2 says (the time, the snapshot flag and the `MESSAGE`
 columns are its message columns). Every other column but the side, price, quantity and `LEVEL` columns that is
@@ -1718,7 +1731,10 @@ with two different values that fit the type; no file with both a side and level 
 the levels `0 .. L-1` once (the same `L`, at least 1).
 
 **Reading.** The table view (11.5) gives the caller's table in its order: a book with a side gives its level rows,
-the message columns repeated, and the side from each row's group (group 0 the bid value); a wide snapshot table
+the message columns repeated, and the side from each row's group (group 0 the bid value), and, with
+`AURA_BOOK_EMPTY_ROWS`, one row for each message without levels where its level rows would be: its message columns,
+and nulls in the side, the price, the quantity and the level columns (row numbers, `rows=`, the row filter and
+time windows count it; `rows=` then takes ascending numbers, each once); a wide snapshot table
 gives one row per message, every level column from its message's levels (a message with more levels on a side than
 the table has columns is damaged). Hidden columns are not in the table view; the levels view lists every stored
 column.
@@ -1805,8 +1821,17 @@ stay reserved: the writer refuses them.
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 10. A reader refuses any other value with `AURA_ERR_VERSION`: files of versions 1 to 9
-are not readable by this implementation and must be written again from their source (re-encoded). Version 10
+The version byte is 11 (Format 1.0) or 12 (Format 1.1). A reader refuses any other value with `AURA_ERR_VERSION`:
+files of versions 1 to 10 are not readable by this implementation and must be written again from their source
+(re-encoded). Version 12 is the version 11 layout with these features, each used only when the data needs it, so
+the writer gives the version byte 12 only to a file that holds one of them (`schema_version`), and a reader refuses
+a file of version 11 that holds one (`AURA_ERR_CORRUPT`):
+
+- `book_flags` bit `0x04`, `AURA_BOOK_EMPTY_ROWS`: messages without levels are rows of the table (3.2, 7.9).
+
+A saved plan (5.5) carries the version its coding needs, which a fact of the rows such as `AURA_BOOK_EMPTY_ROWS`
+does not raise. Version 11 freezes Format 1.0 and adds the optional named attachments (3.8, the trailer's
+`attach_dir_len`). Version 10
 puts the 512-byte notes area after the prefix (3.1.1) and the plan text before the header (3.1.2), so the header
 starts later and `header_len` and `header_crc32` cover the plan text and the header; the header gains the
 `profile` byte (3.2) and the column description of a `FLOAT_EXPR` or `FOLLOW` column its `pred_param` byte (3.3).
@@ -1832,7 +1857,7 @@ reference reader checks all of them.
 
 Container:
 
-- magic `"AURA"`; version 11 (Format 1.0, `AURA_ERR_VERSION`); file length at least 560; no prefix flag beyond the two of
+- magic `"AURA"`; version 11 or 12 (`AURA_ERR_VERSION`), and no feature of version 12 in a file of version 11; file length at least 560; no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `528 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, `528 + header_len <= dict_offset <= index_offset <= file_len - 32`,

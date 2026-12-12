@@ -10,12 +10,18 @@ void aura_free(void *p) { free(p); }
    metadata (bw_header): what a reader of the file runs, and nothing else. */
 #define PLAN_MAGIC "APLN"
 
-static int plan_bytes_write(const AuraSchema *s, const AuraDerived *derived, uint8_t **plan, int64_t *len) {
+static int plan_bytes_write(const AuraSchema *s0, const AuraDerived *derived, uint8_t **plan, int64_t *len) {
     BufW w = {0};
+    /* the coding alone: a fact of the rows is not a plan's (plan_version) */
+    AuraSchema *s = (AuraSchema *)malloc(sizeof(AuraSchema));
+    if (!s) return terr(AURA_ERR_NOMEM, "out of memory");
+    memcpy(s, s0, sizeof(AuraSchema));
+    s->book_flags &= (uint8_t)~AURA_BOOK_EMPTY_ROWS;
     bw_bytes(&w, PLAN_MAGIC, 4);
-    bw_u8(&w, AURA_VERSION);
+    bw_u8(&w, plan_version(s));
     bw_u16le(&w, (uint16_t)s->num_columns);
     bw_header(&w, s, derived, NULL, 0);
+    free(s);
     if (w.err) { free(w.data); return terr(AURA_ERR_NOMEM, "out of memory"); }
     *plan = w.data;
     *len = w.len;
@@ -29,9 +35,9 @@ static int plan_bytes_read(const uint8_t *plan, int64_t len, AuraSchema **s, Aur
     if (!plan || len < 7 || memcmp(plan, PLAN_MAGIC, 4) != 0)
         return terr(AURA_ERR_PLAN, "not a saved plan (it does not start with the bytes 'APLN'): pass the bytes of "
                     "aura_file_plan or aura_plan_parse");
-    if (plan[4] != AURA_VERSION)
-        return terr(AURA_ERR_PLAN, "the saved plan is of format version %d, this release writes version %d: export it "
-                    "again from a file of this version", plan[4], AURA_VERSION);
+    if (plan[4] < AURA_VERSION || plan[4] > AURA_VERSION_MAX)
+        return terr(AURA_ERR_PLAN, "the saved plan is of format version %d, this release writes versions %d to %d: "
+                    "export it again from a file of this release", plan[4], AURA_VERSION, AURA_VERSION_MAX);
     uint32_t nc = rd16le(plan + 5);
     if (nc == 0 || nc > AURA_MAX_COLUMNS) return terr(AURA_ERR_PLAN, "the saved plan is damaged (%u columns)", nc);
     AuraSchema *sc = (AuraSchema *)calloc(1, sizeof(AuraSchema));
@@ -159,7 +165,7 @@ static void pt_side_value(BufW *o, const AuraDerived *e, int v) {
 }
 
 static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, BufW *o) {
-    pt_printf(o, "aura-plan version=%d block_rows=%u profile=%s time=", AURA_VERSION,
+    pt_printf(o, "aura-plan version=%d block_rows=%u profile=%s time=", (int)plan_version(s),
               s->block_target ? s->block_target : AURA_DEFAULT_BLOCK, PLAN_PROFILES[s->profile <= 2 ? s->profile : 1]);
     if (s->ts_column >= 0 && (uint32_t)s->ts_column < s->num_columns) pt_name(o, s->columns[s->ts_column].name);
     else bw_u8(o, '-');
@@ -172,7 +178,7 @@ static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, Buf
             pt_printf(o, ":%d", (int)s->group_dirs[g]);
         }
     }
-    if (s->book_flags) {
+    if (s->book_flags & (AURA_BOOK_NO_SNAPSHOT | AURA_BOOK_NO_TIME)) { /* not AURA_BOOK_EMPTY_ROWS: not a plan's */
         pt_puts(o, " book_flags=");
         int any = 0;
         if (s->book_flags & AURA_BOOK_NO_SNAPSHOT) { pt_puts(o, "no_snapshot"); any = 1; }
@@ -676,9 +682,9 @@ static int pt_first_line(PT *t, AuraSchema *s, char *ts_name, int *has_ts) {
         uint64_t v;
         if (!strcmp(k, "version")) {
             if (!pt_get(t, w, sizeof w, NULL, NULL) || !pt_uint(t, (const char *)w, 255, &v, "version")) return 0;
-            if (v != AURA_VERSION)
-                return pt_fail(t, "the plan is of format version %llu, this release writes version %d: export it again from "
-                               "a file of this version", (unsigned long long)v, AURA_VERSION);
+            if (v < AURA_VERSION || v > AURA_VERSION_MAX)
+                return pt_fail(t, "the plan is of format version %llu, this release writes versions %d to %d: export it "
+                               "again from a file of this release", (unsigned long long)v, AURA_VERSION, AURA_VERSION_MAX);
             have |= 1;
         } else if (!strcmp(k, "block_rows")) {
             if (!pt_get(t, w, sizeof w, NULL, NULL) || !pt_uint(t, (const char *)w, 1u << 24, &v, "block_rows")) return 0;
@@ -911,7 +917,11 @@ static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *
     size_t at = 0;
     char line[1200];
     memset(out, ' ', AURA_NOTES_BYTES);
-    snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)", AURA_FORMAT_STR, AURA_VERSION);
+    {
+        const int v = schema_version(s);
+        snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)",
+                 v > AURA_VERSION ? AURA_FORMAT_MAX_STR : AURA_FORMAT_STR, v);
+    }
     notes_line(out, &at, lim, line, 0);
     notes_line(out, &at, lim, "about: https://github.com/curvefit/aura", 0);
     notes_line(out, &at, lim, "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE", 0);

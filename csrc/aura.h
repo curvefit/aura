@@ -17,11 +17,15 @@ extern "C" {
 #endif
 #endif
 
-#define AURA_VERSION          11
+#define AURA_VERSION          11   /* Format 1.0: the version byte of every file that uses no feature of Format 1.1 */
 #define AURA_FORMAT_MAJOR     1
 #define AURA_FORMAT_MINOR     0
 #define AURA_FORMAT_STR       "1.0"
 #define AURA_MIN_COMPAT_VERSION 11
+/* Format 1.1: the version byte of a file that uses one of its features (docs/SPEC.md 10); this build reads both
+   versions and writes the lower one whenever a file allows it, so a Format 1.0 reader reads it */
+#define AURA_VERSION_MAX      12
+#define AURA_FORMAT_MAX_STR   "1.1"
 /* The notes area: a fixed block of plain text at byte 16 of every file (docs/SPEC.md 3.1.1) */
 #define AURA_NOTES_OFFSET     16
 #define AURA_NOTES_BYTES      512
@@ -247,8 +251,9 @@ enum {
 #define AURA_ROLE_FOUND  0x40 /* AuraColumn.role, AuraDerived.role: the writer found this role, nobody stated it (an
                                  information bit: reading does not depend on it) */
 #define AURA_ROLE_MASK   0x3F /* the role without the two bits above */
-/* AuraSchema.book_flags: what a book's caller stated there is none of */
-enum { AURA_BOOK_NO_SNAPSHOT = 0x01, AURA_BOOK_NO_TIME = 0x02 };
+/* AuraSchema.book_flags: what a book's caller stated there is none of, and (Format 1.1) that a message without
+   levels is a row of the table (a row whose price is null in the caller's table, docs/SPEC.md 7.9) */
+enum { AURA_BOOK_NO_SNAPSHOT = 0x01, AURA_BOOK_NO_TIME = 0x02, AURA_BOOK_EMPTY_ROWS = 0x04 };
 
 /* A column of the caller's table that a book file does not store as a column but rebuilds from the book
    (docs/SPEC.md 7.9): the side of an update table (from each row's group), or one level column of a wide snapshot

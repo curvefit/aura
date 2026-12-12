@@ -164,6 +164,7 @@ class AuraError(RuntimeError):
 
 
 AURA_VERSION = 11  # Format 1.0 (wire version 11; AURA_VERSION in csrc/aura.h)
+AURA_VERSION_MAX = 12  # Format 1.1: a file that uses one of its features (AURA_VERSION_MAX in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",

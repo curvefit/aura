@@ -258,6 +258,8 @@ struct AuraWriter {
                                   prices on them), 0: the first block */
     char           book_note[192]; /* a book: what its rows say about it as a book of levels (aura_writer_suggest,
                                       the notes area's "book:" line), "" when nothing */
+    uint8_t        header_book_flags; /* schema.book_flags as the written header holds them (a fact of the rows found
+                                         after it, AURA_BOOK_EMPTY_ROWS, is written into it at finish) */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -360,7 +362,8 @@ static void bw_header(BufW *hw, const AuraSchema *s, const AuraDerived *derived,
     if (s->num_derived) bw_u8(hw, s->book_flags); /* what the caller stated there is none of */
 }
 
-static int writer_write_header(AuraWriter *w) {
+/* The prefix and the header (with the plan text before it) of the writer's schema */
+static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
     int rc = validate_schema(&w->schema);
     if (rc == AURA_OK) rc = validate_derived(&w->schema, w->derived, w->schema.num_derived);
     if (rc != AURA_OK) return rc;
@@ -377,9 +380,8 @@ static int writer_write_header(AuraWriter *w) {
     if (hw.err) { free(hw.data); return hw.err; }
     if (hw.len > (int64_t)UINT32_MAX) { free(hw.data); return AURA_ERR_OVERFLOW; }
 
-    uint8_t prefix[16];
     memcpy(prefix, "AURA", 4);
-    prefix[4] = AURA_VERSION;
+    prefix[4] = schema_version(&w->schema); /* 11 unless a feature of Format 1.1 is used */
     prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0));
     uint16_t ns = (uint16_t)w->schema.num_columns;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
@@ -390,7 +392,16 @@ static int writer_write_header(AuraWriter *w) {
     hcrc = aura_crc32(hw.data, hw.len, hcrc);
     prefix[12] = (uint8_t)hcrc; prefix[13] = (uint8_t)(hcrc >> 8);
     prefix[14] = (uint8_t)(hcrc >> 16); prefix[15] = (uint8_t)(hcrc >> 24);
+    *out = hw;
+    return AURA_OK;
+}
 
+static int writer_write_header(AuraWriter *w) {
+    uint8_t prefix[16];
+    BufW hw = {0};
+    int rc = writer_header_bytes(w, prefix, &hw);
+    if (rc != AURA_OK) return rc;
+    w->header_book_flags = w->schema.book_flags;
     /* the notes area is written at finish, when the rows and the time range are known: spaces until then */
     uint8_t blank[AURA_NOTES_BYTES];
     memset(blank, ' ', sizeof blank);
@@ -1334,6 +1345,28 @@ int aura_writer_finish(AuraWriter *w) {
             snprintf(w->book_note + k, sizeof w->book_note - k, "%sthe book ends crossed (best bid above best ask)",
                      k ? "; " : "");
         }
+    }
+    if (w->schema.book_flags != w->header_book_flags) {
+        /* a fact of the rows found after the header was written (a message without levels, AURA_BOOK_EMPTY_ROWS):
+           the header again, with the version it needs. It differs in that byte alone (the plan text leaves the fact
+           out), so it has the same length; the prefix gets the version and the header's checksum. */
+        uint8_t prefix[16];
+        BufW hw = {0};
+        rc = writer_header_bytes(w, prefix, &hw);
+        if (rc != AURA_OK) { free(hw.data); return (w->failed = rc); }
+        if (w->fp) {
+            if (aura_os_fseek64(w->fp, 0, SEEK_SET) != 0 || fwrite(prefix, 1, 16, w->fp) != 16 ||
+                aura_os_fseek64(w->fp, AURA_HEADER_OFFSET, SEEK_SET) != 0 ||
+                fwrite(hw.data, 1, (size_t)hw.len, w->fp) != (size_t)hw.len || aura_os_fseek64(w->fp, 0, SEEK_END) != 0) {
+                free(hw.data);
+                return (w->failed = terr(AURA_ERR_IO, "cannot write '%s': %s", w->target, strerror(errno)));
+            }
+        } else {
+            memcpy(w->mem_out.data, prefix, 16);
+            memcpy(w->mem_out.data + AURA_HEADER_OFFSET, hw.data, (size_t)hw.len);
+        }
+        free(hw.data);
+        w->header_book_flags = w->schema.book_flags;
     }
     {   /* the notes area (3.1.1), now that the rows and the time range are known */
         uint8_t notes[AURA_NOTES_BYTES];
