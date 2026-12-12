@@ -128,6 +128,7 @@ __version__ = "1.0.0"
 __all__ = [
     "AuraError",
     "AuraTypeError",
+    "BookWriter",
     "ReplayBook",
     "Writer",
     "attachments",
@@ -567,11 +568,13 @@ def write_book(
     snapshot: str | None | bool = None,
     side_values: tuple[Any, Any] | None = None,
     message_columns: Sequence[str] = (),
+    level_columns: Sequence[str] = (),
     metadata: Mapping[str, bytes | str] | None = None,
     attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
     profile: str = "default",
     description: str | None = None,
+    relations: Mapping[str, Any] | None = None,
 ) -> bytes | None:
     """Store a table of level-2 order-book updates as an order book.
 
@@ -597,7 +600,17 @@ def write_book(
     the book: the first message of a run of snapshot messages with the same time clears it, and the
     rest of the run adds to it, so a snapshot may list its levels in any side order. A null
     ``is_snapshot`` is not a snapshot. ``message_columns`` lists extra columns that are constant within a
-    message (e.g. a sequence number) to store once per message.
+    message (e.g. a sequence number) to store once per message; ``level_columns`` lists columns stored per
+    level row (an order count, a second quantity) even when they happen to be constant within a message.
+
+    **Memory.** When every column has a role (``ts``, ``side``, ``price``, ``qty``, ``snapshot`` and every
+    other column in ``message_columns`` or ``level_columns``; ``ts=False`` and ``snapshot=False`` count),
+    nothing is found from the whole table: the book is written as its rows arrive, holding only its first
+    rows (to plan how each column is stored) and then one message. Use :class:`BookWriter` to hand it the
+    rows batch by batch. A float price or quantity is then stored at the decimals of its first rows; a later
+    value with more decimals is an error unless its scale is stated
+    (``relations={"price": ("scale", 8)}``). Otherwise the whole table is held until the end, up to
+    2**30 values (rows times columns), and a larger table is an error that says which roles to state.
 
     Prices and quantities must be integers or exact decimals that fit int64 (no NaN, nulls or -0.0), and
     quantities must not be negative; a price cannot be ``INT64_MIN``, which ``depth=`` reads with
@@ -608,9 +621,9 @@ def write_book(
 
     Returns None, or the file bytes when ``path`` is None.
     """
-    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns)
     w = Writer(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size, profile=profile,
-               _roles=roles, description=description)
+               _roles=roles, description=description, relations=relations)
     try:
         w.write(data)
         return w.finish()
@@ -619,8 +632,49 @@ def write_book(
         raise
 
 
+class BookWriter(Writer):
+    """Streaming order-book writer: the rows of :func:`write_book`, batch by batch.
+
+    ::
+
+        with aura.BookWriter("book.aura", ts="ts", side="side", price="price", qty="qty",
+                             snapshot="is_snapshot", message_columns=["seq"],
+                             level_columns=["orders"]) as w:
+            for batch in source:        # any table-like object, one row per level update
+                w.write(batch)
+
+    The arguments are :func:`write_book`'s. When every column has a role (as above), the file is written as
+    the rows arrive: the writer holds its first rows (to plan how each column is stored) and then one
+    message, whatever the size of the batches, and the bytes do not depend on how the rows were split. A
+    message may go on from one batch into the next. Otherwise every row is held until :meth:`finish`.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str] | None,
+        *,
+        ts: str | None | bool = None,
+        side: str | None = None,
+        price: str | None = None,
+        qty: str | None = None,
+        snapshot: str | None | bool = None,
+        side_values: tuple[Any, Any] | None = None,
+        message_columns: Sequence[str] = (),
+        level_columns: Sequence[str] = (),
+        metadata: Mapping[str, bytes | str] | None = None,
+        attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
+        block_size: int = AURA_DEFAULT_BLOCK,
+        profile: str = "default",
+        description: str | None = None,
+        relations: Mapping[str, Any] | None = None,
+    ) -> None:
+        roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns)
+        super().__init__(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size,
+                         profile=profile, _roles=roles, description=description, relations=relations)
+
+
 def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: Any,
-                  message_columns: Sequence[str]) -> list[tuple[int, str | None, Any]]:
+                  message_columns: Sequence[str], level_columns: Sequence[str] = ()) -> list[tuple[int, str | None, Any]]:
     if side_values is not None and (isinstance(side_values, (str, bytes)) or len(side_values) != 2):
         raise ValueError(f"side_values must be a pair (bid_value, ask_value), got {side_values!r}")
     roles: list[tuple[int, str | None, Any]] = [(r, c, None) for r, c in ((ROLE_SIDE, side), (ROLE_PRICE, price),
@@ -629,7 +683,11 @@ def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: A
         roles = [x for x in roles if x[0] != ROLE_SIDE] + [(ROLE_SIDE, side, tuple(side_values))]
     if snapshot is not None:
         roles.append((ROLE_SNAPSHOT, snapshot if snapshot is not False else None, None))
+    for what, cols in (("message_columns", message_columns), ("level_columns", level_columns)):
+        if isinstance(cols, (str, bytes)):
+            raise TypeError(f"{what} is a list of column names, got {cols!r}")
     roles += [(ROLE_MESSAGE, c, None) for c in message_columns]
+    roles += [(ROLE_LEVEL, c, None) for c in level_columns]
     return roles
 
 
@@ -646,6 +704,7 @@ def suggest_book(
     snapshot: str | None | bool = None,
     side_values: tuple[Any, Any] | None = None,
     message_columns: Sequence[str] = (),
+    level_columns: Sequence[str] = (),
 ) -> dict[str, Any]:
     """The roles ``write_book`` would use for ``data``, without writing anything.
 
@@ -657,7 +716,7 @@ def suggest_book(
     state), None when every role is decided; ``note`` says when no row removes a level (a stream of events, not a
     book of levels), else None. The keyword arguments are ``write_book``'s.
     """
-    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns)
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns)
     w = Writer(None, ts=ts, _roles=roles)
     try:
         w.write(data)

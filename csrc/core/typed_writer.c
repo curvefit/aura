@@ -237,8 +237,10 @@ struct TypedIn {
        lane stays smooth whatever the batches were) */
     int64_t       *tf_prev;
     uint8_t      (*tf_prev16)[16];
-    /* a book (docs/SPEC.md 7.9): every row is held until finish (book_input.c) */
+    /* a book (docs/SPEC.md 7.9): every row is held until finish (book_input.c), unless every role is stated */
     int            hold_all;      /* AURA_W_BOOK, or a wide snapshot table to fold (AURA_W_FOLD_SNAPSHOTS) */
+    int            stream;        /* AURA_W_BOOK with every role stated: written as its messages complete */
+    struct BookStream *bs;        /* its state once planned (book_input.c) */
     uint8_t       *role;          /* per caller column: the role stated for it (AURA_ROLE_*), 0 none */
     uint8_t        none_snapshot; /* AURA_REL_ROLE SNAPSHOT with no column: the book has no snapshot flag */
     AuraBookSuggestion *suggest;  /* aura_writer_book_suggest: decide the roles, write nothing */
@@ -348,9 +350,14 @@ static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *t
 
 /* The book input (book_input.c, after this module) */
 struct BookWide;
+struct BookStream;
 static void book_wide_free(struct BookWide *b);
 static int  book_wide_detect(TypedIn *t);
 static int  book_finish(AuraWriter *w);
+static void book_stream_free(struct BookStream *bs);
+static int  book_stream_eligible(const TypedIn *t);
+static int  book_stream_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows);
+static int  book_stream_finish(AuraWriter *w);
 
 static void typed_free(TypedIn *t) {
     if (!t) return;
@@ -375,6 +382,7 @@ static void typed_free(TypedIn *t) {
     free(t->bmemo);
     free(t->bscale);
     book_wide_free(t->wide);
+    book_stream_free(t->bs);
     free(t);
 }
 
@@ -789,7 +797,10 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
     /* a plain write never searches for a book: the wide layout only when asked (the opt-in, or a book call) */
     if ((t->flags & (AURA_W_FOLD_SNAPSHOTS | AURA_W_BOOK)) && !flat_stated && (rc = book_wide_detect(t)) != AURA_OK)
         return terr(rc, "out of memory");
-    if (t->flags & AURA_W_BOOK) t->hold_all = 1;
+    if (t->flags & AURA_W_BOOK) {
+        if (book_stream_eligible(t)) t->stream = 1; /* nothing to find from all the rows: written as it streams */
+        else t->hold_all = 1;
+    }
     if ((t->flags & AURA_W_FOLD_SNAPSHOTS) && !t->wide && !(t->flags & AURA_W_BOOK)) /* the opt-in, nothing to fold */
         return terr(AURA_ERR_TYPE, "fold: the columns do not lay out a wide snapshot table (one price and one quantity "
                     "column per level and side, e.g. bid_0_price, bid_0_size, ...)");
@@ -2119,7 +2130,7 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
             }
             /* without exceptions every value was seen by the plan and is exact; never round one (a book planned every
                row of the column: its plan has seen each value already) */
-            if (!(sl->column_flags & AURA_COL_EXCEPTIONS) && !t->book && !f64_ticks_exact(o[r], p10))
+            if (!(sl->column_flags & AURA_COL_EXCEPTIONS) && (!t->book || t->stream) && !f64_ticks_exact(o[r], p10))
                 return terr(AURA_ERR_OVERFLOW, "internal error: column '%s' row %lld is not exact at %u decimals",
                             nm, (long long)(r0 + r), sl->scale);
         }
@@ -2243,6 +2254,27 @@ static int typed_plan_and_flush(AuraWriter *w, int more) {
     return rc;
 }
 
+/* A book whose roles are not all stated, and a wide snapshot table to fold, hold every row until finish (the roles,
+   the message columns and the fold are decided on all of them). BOOK_HOLD_VALUES bounds what they hold, as a memory
+   bound and not a value of the data: 2^30 values over the table's columns, 8 GiB as int64, beyond which the write
+   ends in an error that says how to write the book instead (state every role: it then streams). */
+#define BOOK_HOLD_VALUES (INT64_C(1) << 30)
+static int64_t book_hold_rows(const TypedIn *t) { return BOOK_HOLD_VALUES / (t->n ? t->n : 1); }
+static int book_hold_error(const TypedIn *t, int64_t rows) {
+    const long long lim = (long long)book_hold_rows(t), have = (long long)t->st_rows;
+    if (t->wide)
+        return terr(AURA_ERR_ARGS, "a wide snapshot table is held until finish to be folded into a book; %lld rows of %u "
+                    "columns would pass the %lld rows it may hold (2^30 values, 8 GiB as int64; %lld held, %lld in this "
+                    "batch): write it as several files of at most %lld rows", (long long)(have + rows), t->n, lim, have,
+                    (long long)rows, lim);
+    return terr(AURA_ERR_ARGS, "an order book whose roles are not all stated is held until finish (its roles and message "
+                "columns are found from all of its rows); %lld rows of %u columns would pass the %lld rows it may hold "
+                "(2^30 values, 8 GiB as int64; %lld held, %lld in this batch). State every role (ts=, side=, price=, "
+                "qty=, snapshot= and each other column in message_columns= or level_columns=) and the book is written "
+                "as its rows arrive, in batches of any size; or write it as several files of at most %lld rows",
+                (long long)(have + rows), t->n, lim, have, (long long)rows, lim);
+}
+
 int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     g_last_error[0] = 0;
     if (!w || !w->typed) return terr(AURA_ERR_ARGS, "not a writer from aura_writer_open");
@@ -2251,9 +2283,15 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     if (!cols || rows < 0) return terr(AURA_ERR_ARGS, "aura_writer_write: no columns or a negative row count");
     TypedIn *t = w->typed;
     if (!t->n) return terr(AURA_ERR_ARGS, "a writer opened without columns takes named batches (aura_writer_write_named)");
+    if (t->hold_all && rows > book_hold_rows(t) - t->st_rows) return (w->failed = book_hold_error(t, rows));
     int rc = typed_check_batch(t, cols, rows);
     if (rc != AURA_OK) return rc;
     int64_t r = 0;
+    if (t->stream) { /* a book with every role stated: its messages are coded as they complete */
+        rc = book_stream_write(w, cols, rows);
+        if (rc != AURA_OK) w->failed = rc;
+        return rc;
+    }
     if (t->hold_all) { /* a book: every row until finish */
         rc = tstage_append(t, cols, 0, rows);
         if (rc != AURA_OK) return (w->failed = terr(rc, "out of memory"));
@@ -2369,6 +2407,7 @@ static int typed_finish(AuraWriter *w) {
     TypedIn *t = w->typed;
     if (!t->n)
         return terr(AURA_ERR_ARGS, "nothing was written: call write() with at least one batch (an empty one is fine)");
+    if (t->stream) return book_stream_finish(w);
     if (t->planned) return AURA_OK;
     if (t->hold_all) return book_finish(w);
     return typed_plan_and_flush(w, 0);

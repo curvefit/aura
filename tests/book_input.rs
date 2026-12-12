@@ -229,3 +229,146 @@ fn a_filter_on_a_book_keeps_whole_messages() {
     assert_eq!(got.column("price").unwrap().as_i64().unwrap(), &exp_px[..]);
     assert!(!exp_ts.is_empty() && exp_ts.len() < ts.len());
 }
+
+/// Messages `m0 .. m1` of a book: per message one or two bids and one ask, a sequence number per message, an order
+/// count per level
+fn stream_part(m0: usize, m1: usize) -> Batch {
+    let (mut ts, mut side, mut px, mut qty, mut seq, mut orders) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for m in m0 as i64..m1 as i64 {
+        let nb = 1 + m % 2;
+        for s in 0..nb + 1 {
+            let ask = s == nb;
+            ts.push(1_000 + m / 3);
+            side.push(if ask { "ask" } else { "bid" });
+            px.push(if ask {
+                10_100 + (m % 7) * 25
+            } else {
+                10_000 - ((m + s) % 5) * 25
+            });
+            qty.push((m * 7 + s) % 9);
+            seq.push(m);
+            orders.push((m + s) % 4 + 1);
+        }
+    }
+    Batch::new(vec![
+        ("ts", Column::Int64(ts)),
+        ("side", Column::strings(side)),
+        ("price", Column::Int64(px)),
+        ("qty", Column::Int64(qty)),
+        ("seq", Column::Int64(seq)),
+        ("orders", Column::Int64(orders)),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn a_book_with_every_role_stated_streams_the_same_bytes_from_any_batches() {
+    let opts = WriteOptions::new().time_column("ts").block_size(512).book(
+        Book::new()
+            .side("side")
+            .price("price")
+            .qty("qty")
+            .no_snapshot()
+            .message_column("seq")
+            .level_column("orders"),
+    );
+    let n = 40_000; // 100,000 rows: more than the rows the plan is made from
+    let write = |cuts: &[usize]| {
+        let mut w = aura::Writer::open_memory(&opts).unwrap();
+        let mut prev = 0;
+        for &c in cuts.iter().chain([n].iter()) {
+            w.write_batch(&stream_part(prev, c)).unwrap();
+            prev = c;
+        }
+        w.finish_into_vec().unwrap()
+    };
+    let whole = write(&[]);
+    assert_eq!(write(&[1, 2, 3, 17_000, 33_333]), whole);
+    assert_eq!(write(&[20_000, 20_001]), whole);
+    let f = File::from_bytes(whole).unwrap();
+    let t = f.query().finish().unwrap(); // the levels view: message columns once per message
+    let want = stream_part(0, n);
+    for c in ["price", "qty", "orders"] {
+        assert_eq!(
+            t.column(c).unwrap().as_i64(),
+            want.column(c).unwrap().as_i64(),
+            "{c}"
+        );
+    }
+    let msgs: Vec<i64> = (0..n as i64).collect();
+    let ts: Vec<i64> = msgs.iter().map(|m| 1_000 + m / 3).collect();
+    assert_eq!(t.column("seq").unwrap().as_i64().unwrap(), &msgs[..]);
+    assert_eq!(t.column("ts").unwrap().as_i64().unwrap(), &ts[..]);
+}
+
+#[test]
+fn the_book_preset_takes_message_columns() {
+    use aura::{Col, Schema, Writer};
+    let schema = Schema::book_with_columns(0, 0, vec![Col::seq("update_id")], &["orders"])
+        .unwrap()
+        .with_block_size(64);
+    let names: Vec<_> = schema.columns().into_iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        ["ts", "is_snapshot", "update_id", "price", "qty", "orders"]
+    );
+    let (mut ts, mut snap, mut uid, mut nb, mut na) = (vec![], vec![], vec![], vec![], vec![]);
+    let (mut px, mut qty, mut orders) = (vec![], vec![], vec![]);
+    for m in 0..300i64 {
+        ts.push(m * 10);
+        snap.push(m == 0);
+        uid.push(1_000_000 + 3 * m);
+        // a message without levels every 50 messages: the preset stores it as it is
+        let (b, a) = if m % 50 == 7 { (0, 0) } else { (1, 1) };
+        nb.push(b);
+        na.push(a);
+        for k in 0..b + a {
+            let ask = k >= b;
+            px.push(if ask { 101 + m % 3 } else { 99 - m % 3 });
+            qty.push(1 + (m + k) % 5);
+            orders.push(1 + k);
+        }
+    }
+    let batch = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(ts)),
+            ("is_snapshot", Column::Bool(snap)),
+            ("update_id", Column::Int64(uid.clone())),
+        ],
+        vec![("bids", -1, nb), ("asks", 1, na)],
+        vec![
+            (
+                "price",
+                Column::Fixed64 {
+                    values: px,
+                    scale: 0,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: qty,
+                    scale: 0,
+                },
+            ),
+            ("orders", Column::Int64(orders)),
+        ],
+    )
+    .unwrap();
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&batch).unwrap();
+    let f = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
+    let r = f.query().columns(&["update_id"]).finish().unwrap();
+    assert_eq!(r.column("update_id").unwrap().as_i64().unwrap(), &uid[..]);
+    let d = f.query().depth(1).unwrap();
+    assert_eq!(d.bid_px.len(), 300);
+    assert_eq!((d.bid_px[0], d.ask_px[0]), (99.0, 101.0));
+    assert!(Schema::book_with_columns(0, 0, vec![Col::int("x").child()], &[]).is_err());
+}

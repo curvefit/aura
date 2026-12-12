@@ -491,9 +491,12 @@ typedef struct {
 typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } AuraMeta;
 
 enum {
-    AURA_W_BOOK     = 0x04, /* the table is a book of level updates (one row per level; docs/SPEC.md 7.9): every row is
-                               held until aura_writer_finish, which finds the roles nobody stated, groups the rows into
-                               messages and codes the book; roles that cannot be decided are an error naming them */
+    AURA_W_BOOK     = 0x04, /* the table is a book of level updates (one row per level; docs/SPEC.md 7.9). With every
+                               role stated (time or AURA_W_NO_TIME, side, price, quantity, snapshot flag or none, and
+                               each other column MESSAGE or LEVEL) its messages are coded as they complete, in bounded
+                               memory; otherwise every row (at most 2^30 values) is held until aura_writer_finish,
+                               which finds the roles nobody stated, groups the rows into messages and codes the book;
+                               roles that cannot be decided are an error naming them */
     AURA_W_FOLD_SNAPSHOTS = 0x08, /* opt-in: the table is a wide snapshot table (one price and one quantity column
                                per level and side, laid out by its names; 7.9), stored as a book coded against the
                                previous snapshot: smaller files, slower reads (every read replays the book). An error

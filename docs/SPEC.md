@@ -1596,8 +1596,22 @@ schema with book type 1, a `LADDER` value of `INT64_MIN` and a negative value in
 A binding writes a book through the typed writer (1.5) with `AURA_W_BOOK`: the caller's table of level updates
 (one row per level of one side) as ordinary typed columns, and the roles it knows as stated relations
 (`AURA_REL_ROLE` with `AURA_ROLE_SIDE`, `_PRICE`, `_QTY`, `_SNAPSHOT`, `_MESSAGE`, `_LEVEL`; the time as
-`AURA_REL_TIME`). The writer holds every row until `aura_writer_finish`, then builds the book stream of 7.2 and
-stores, per column, its role (3.3). Nothing about the book is metadata; a reader needs no binding convention.
+`AURA_REL_TIME`). The writer builds the book stream of 7.2 and stores, per column, its role (3.3). Nothing about the
+book is metadata; a reader needs no binding convention.
+
+**When the rows are coded.** When every role is stated (the time, or `AURA_W_NO_TIME`; the side, the price and the
+quantity; the snapshot flag, or that there is none; and every other column as a `MESSAGE` or a `LEVEL` column) and no
+saved plan is given, nothing is found from all the rows: the writer holds the first `max(block_rows, 65536)` rows (the
+sample of item 2 below), plans every column on them as 1.5 does for a streamed table (with rows to follow: `NULLABLE`
+on every column but the time, the price and the quantity, `EXCEPTIONS` on decimal floats; message columns on the
+messages of those rows, level columns on the rows, the price and the quantity at their smallest exact scale or the
+stated one, `AURA_REL_SCALE`), and from then on codes each message once the next one starts (the message of the
+last row given may go on in the next batch). It holds those rows and one message, whatever the batches; the same rows
+give the same bytes however they were split, and every batch is checked as the first rows were (a later price or
+quantity that is not exact at the planned scale is an error that names the scale to state). Otherwise the writer
+holds every row until `aura_writer_finish` and decides there; it holds at most `2^30` values (rows times columns,
+`BOOK_HOLD_VALUES`, a memory bound: 8 GiB as int64), and a batch that would pass that is refused before any of its
+rows is read (`AURA_ERR_ARGS`, with what to state). A wide snapshot table (below) is held the same way.
 
 **Roles nobody stated.** A book call (`AURA_W_BOOK`) states the roles it knows; the writer decides the others on
 the whole table, from the types and values first and the names last (the name words are one table in `planner.c`,

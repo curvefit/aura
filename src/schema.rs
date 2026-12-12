@@ -513,6 +513,30 @@ impl Schema {
     /// quantity, ...; at most 7), each stored per level like the quantity. The replay arrays
     /// ([`File::replay`](crate::File::replay)) carry every column stored this way as a value of the level.
     pub fn book_with_values(price_decimals: u8, qty_decimals: u8, values: &[&str]) -> Result<Self> {
+        Self::book_with_columns(price_decimals, qty_decimals, Vec::new(), values)
+    }
+
+    /// The book layout with further per-message columns after `is_snapshot` (a sequence number, an exchange
+    /// time, an update id: one value per message, given in the batch's parent columns) and further integer
+    /// value columns per level after `qty` (as in [`Schema::book_with_values`]).
+    ///
+    /// Each message column must be a parent column; its predictor and context are the writer's choice unless
+    /// set on the [`Col`] (its references, if any, count the columns of the finished layout: `ts` 0,
+    /// `is_snapshot` 1, then the message columns in order). Names must differ from `ts`, `is_snapshot`,
+    /// `price`, `qty` and the value columns.
+    ///
+    /// ```
+    /// use aura::{Col, Schema};
+    /// let s = Schema::book_with_columns(2, 4, vec![Col::seq("update_id"), Col::int("event_ts")], &["orders"]).unwrap();
+    /// let names: Vec<_> = s.columns().into_iter().map(|c| c.name).collect();
+    /// assert_eq!(names, ["ts", "is_snapshot", "update_id", "event_ts", "price", "qty", "orders"]);
+    /// ```
+    pub fn book_with_columns(
+        price_decimals: u8,
+        qty_decimals: u8,
+        message: Vec<Col>,
+        values: &[&str],
+    ) -> Result<Self> {
         let mut cols = vec![
             Col::timestamp("ts"),
             Col {
@@ -520,25 +544,42 @@ impl Schema {
                 ctx_mode: ffi::AURA_CTX_NONE,
                 ..Col::flag("is_snapshot").snapshot_flag()
             },
-            Col {
-                pred_op: ffi::AURA_OP_LADDER,
-                ctx_mode: ffi::AURA_CTX_DEPTH8,
-                ..Col::price("price", price_decimals).child()
-            },
-            Col {
-                pred_op: ffi::AURA_OP_STATE,
-                ref_a: Some(2),
-                ctx_mode: ffi::AURA_CTX_DEPTH8,
-                ..Col::qty("qty", qty_decimals).child()
-            },
         ];
+        for c in message {
+            if c.axis != Axis::Parent {
+                return Err(Error::schema(format!(
+                    "message column '{}' must be on the parent axis (one value per message)",
+                    c.name
+                )));
+            }
+            if c.flags & ffi::AURA_COL_SNAP_CLEAR != 0 {
+                return Err(Error::schema(format!(
+                    "message column '{}': the book's snapshot flag is 'is_snapshot'",
+                    c.name
+                )));
+            }
+            cols.push(c);
+        }
+        let px = u16::try_from(cols.len())
+            .map_err(|_| Error::schema("too many message columns for a book"))?;
+        cols.push(Col {
+            pred_op: ffi::AURA_OP_LADDER,
+            ctx_mode: ffi::AURA_CTX_DEPTH8,
+            ..Col::price("price", price_decimals).child()
+        });
+        cols.push(Col {
+            pred_op: ffi::AURA_OP_STATE,
+            ref_a: Some(px),
+            ctx_mode: ffi::AURA_CTX_DEPTH8,
+            ..Col::qty("qty", qty_decimals).child()
+        });
         if values.len() > 7 {
             return Err(Error::schema("a book level has at most 8 values"));
         }
         for v in values {
             cols.push(Col {
                 pred_op: ffi::AURA_OP_STATE,
-                ref_a: Some(2),
+                ref_a: Some(px),
                 ctx_mode: ffi::AURA_CTX_DEPTH8,
                 ..Col::int(v).child()
             });
