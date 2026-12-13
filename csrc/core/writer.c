@@ -285,7 +285,7 @@ static void bw_logical_type(BufW *hw, const AuraLogical *lg) {
     case AURA_T_FIXED_BINARY: bw_uv(hw, lg->fixed_width); break;
     default: break;
     }
-    bw_u8(hw, lg->hold);
+    bw_u8(hw, (uint8_t)(lg->hold | (lg->not_null ? AURA_HOLD_NOT_NULL : 0))); /* bit 0x80: Format 1.1 */
     if (lg->hold == AURA_HOLD_DICT) { bw_u8(hw, lg->dict_index); bw_u8(hw, lg->dict_ordered); }
 }
 
@@ -381,7 +381,7 @@ static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
     if (hw.len > (int64_t)UINT32_MAX) { free(hw.data); return AURA_ERR_OVERFLOW; }
 
     memcpy(prefix, "AURA", 4);
-    prefix[4] = schema_version(&w->schema); /* 11 unless a feature of Format 1.1 is used */
+    prefix[4] = schema_version(&w->schema, w->derived); /* 11 unless a feature of Format 1.1 is used */
     prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0));
     uint16_t ns = (uint16_t)w->schema.num_columns;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
@@ -1370,7 +1370,8 @@ int aura_writer_finish(AuraWriter *w) {
     }
     {   /* the notes area (3.1.1), now that the rows and the time range are known */
         uint8_t notes[AURA_NOTES_BYTES];
-        notes_build(notes, &w->schema, w->blocks, w->nblocks, w->tot_parent, w->tot_child, w->description, w->book_note);
+        notes_build(notes, schema_version(&w->schema, w->derived), &w->schema, w->blocks, w->nblocks, w->tot_parent,
+                    w->tot_child, w->description, w->book_note);
         if (w->fp) {
             if (aura_os_fseek64(w->fp, AURA_NOTES_OFFSET, SEEK_SET) != 0 ||
                 fwrite(notes, 1, sizeof notes, w->fp) != sizeof notes ||

@@ -202,6 +202,9 @@ typedef struct {
     uint8_t  dec_scale;     /* DECIMAL: 0 .. 18 */
     uint32_t fixed_width;   /* FIXED_BINARY: 1 .. 2^24 */
     char     tz[AURA_MAX_TZ + 1]; /* TIMESTAMP zone, NUL-terminated */
+    uint8_t  not_null;      /* Format 1.1: 1 when the caller declared that the column holds no null (an Arrow field
+                               with nullable=False): the writer refuses a null and a reader gives the field back
+                               non-nullable; stored as bit 0x80 of the hold byte (docs/SPEC.md 3.3) */
 } AuraLogical;
 
 typedef struct {

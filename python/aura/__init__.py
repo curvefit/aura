@@ -489,6 +489,7 @@ class Writer:
         if self._closed or self._finished:
             raise AuraError("this Writer is already finished or closed")
         cols = [T.normalize(n, c) for n, c in T.table_columns(data).items()]
+        not_null = T.not_null_names(data)  # Arrow fields with nullable=False stay so (Format 1.1)
         rows = len(cols[0]) if cols else 0
         for c in cols:
             if len(c) != rows:
@@ -501,6 +502,7 @@ class Writer:
             name = c.name.encode("utf-8")
             keep.append(name)
             specs[i].name, specs[i].type = name, T.spec(c.logical, c.outer)
+            specs[i].type.not_null = c.name in not_null
             arr[i] = _array_in(c, specs[i].type, keep)
         rc = self._lib.aura_writer_write_named(self._ptr, specs, arr, n, rows)
         if rc != 0:
@@ -1676,7 +1678,14 @@ def read(
                     "a two-level file read with nested=True has message and level columns of different "
                     "lengths and cannot be one Arrow table; use as_arrow=False, or select columns of one level"
                 )
-            return pa.table(result) if result else pa.table({})
+            if not result:
+                return pa.table({})
+            # a column declared not null (Format 1.1) is a non-nullable field
+            nn = {o.name.decode("utf-8", errors="replace") for o in r.cols if o.type.not_null and not o.list_size}
+            if nn:
+                return pa.table(result, schema=pa.schema(
+                    [pa.field(k, v.type, nullable=k not in nn) for k, v in result.items()]))
+            return pa.table(result)
         return result
 
 

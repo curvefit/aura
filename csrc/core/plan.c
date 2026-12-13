@@ -18,7 +18,7 @@ static int plan_bytes_write(const AuraSchema *s0, const AuraDerived *derived, ui
     memcpy(s, s0, sizeof(AuraSchema));
     s->book_flags &= (uint8_t)~AURA_BOOK_EMPTY_ROWS;
     bw_bytes(&w, PLAN_MAGIC, 4);
-    bw_u8(&w, plan_version(s));
+    bw_u8(&w, plan_version(s, derived));
     bw_u16le(&w, (uint16_t)s->num_columns);
     bw_header(&w, s, derived, NULL, 0);
     free(s);
@@ -129,10 +129,12 @@ static void pt_type(BufW *o, const AuraLogical *lg) {
 }
 
 static void pt_hold(BufW *o, const AuraLogical *lg) {
-    if (lg->hold == AURA_HOLD_PLAIN) return;
-    pt_printf(o, " hold=%s", PLAN_HOLDS[lg->hold & 3]);
-    if (lg->hold == AURA_HOLD_DICT)
-        pt_printf(o, "(%s%s)", lg->dict_index < AURA_T_COUNT ? LT_NAMES[lg->dict_index] : "?", lg->dict_ordered ? ",ordered" : "");
+    if (lg->hold != AURA_HOLD_PLAIN) {
+        pt_printf(o, " hold=%s", PLAN_HOLDS[lg->hold & 3]);
+        if (lg->hold == AURA_HOLD_DICT)
+            pt_printf(o, "(%s%s)", lg->dict_index < AURA_T_COUNT ? LT_NAMES[lg->dict_index] : "?", lg->dict_ordered ? ",ordered" : "");
+    }
+    if (lg->not_null) pt_puts(o, " null=never"); /* declared not null (Format 1.1) */
 }
 
 static void pt_role(BufW *o, uint8_t role) {
@@ -165,7 +167,7 @@ static void pt_side_value(BufW *o, const AuraDerived *e, int v) {
 }
 
 static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, BufW *o) {
-    pt_printf(o, "aura-plan version=%d block_rows=%u profile=%s time=", (int)plan_version(s),
+    pt_printf(o, "aura-plan version=%d block_rows=%u profile=%s time=", (int)plan_version(s, derived),
               s->block_target ? s->block_target : AURA_DEFAULT_BLOCK, PLAN_PROFILES[s->profile <= 2 ? s->profile : 1]);
     if (s->ts_column >= 0 && (uint32_t)s->ts_column < s->num_columns) pt_name(o, s->columns[s->ts_column].name);
     else bw_u8(o, '-');
@@ -579,6 +581,9 @@ static int pt_column_line(PT *t, AuraSchema *s, const char *name) {
             c->axis = (uint8_t)v;
         } else if (!strcmp(k, "role")) {
             if (!pt_parse_role(t, &c->role)) return 0;
+        } else if (!strcmp(k, "null")) {
+            if (!pt_get(t, w, sizeof w, NULL, NULL) || strcmp((const char *)w, "never")) return pt_fail(t, "null=never is the one form");
+            c->logical.not_null = 1;
         } else if (!strcmp(k, "hold")) {
             if (!pt_parse_hold(t, &c->logical)) return 0;
         } else if (!strcmp(k, "pos")) {
@@ -616,6 +621,9 @@ static int pt_derived_line(PT *t, const AuraSchema *s, AuraDerived **derived, ui
         uint64_t v;
         if (!strcmp(k, "role")) {
             if (!pt_parse_role(t, &e->role)) return 0;
+        } else if (!strcmp(k, "null")) {
+            if (!pt_get(t, w, sizeof w, NULL, NULL) || strcmp((const char *)w, "never")) return pt_fail(t, "null=never is the one form");
+            e->logical.not_null = 1;
         } else if (!strcmp(k, "hold")) {
             if (!pt_parse_hold(t, &e->logical)) return 0;
         } else if (!strcmp(k, "pos")) {
@@ -911,14 +919,14 @@ static int notes_line(uint8_t *out, size_t *at, size_t lim, const char *line, in
     return 1;
 }
 
-static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
+static void notes_build(uint8_t *out, int version, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
                         int64_t rows, int64_t level_rows, const char *description, const char *book_note) {
     const size_t lim = AURA_NOTES_BYTES - 17; /* the lines; then spaces, a line break and the checksum line */
     size_t at = 0;
     char line[1200];
     memset(out, ' ', AURA_NOTES_BYTES);
     {
-        const int v = schema_version(s);
+        const int v = version;
         snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)",
                  v > AURA_VERSION ? AURA_FORMAT_MAX_STR : AURA_FORMAT_STR, v);
     }
@@ -1024,7 +1032,7 @@ int aura_notes_edit(const char *path, const char *description) {
     uint32_t bl;
     if (notes_crc_ok(f->data + AURA_NOTES_OFFSET) && aura_file_note(f, "book", &bv, &bl) == AURA_OK && bl < sizeof book)
         memcpy(book, bv, bl), book[bl] = 0;
-    notes_build(notes, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description, book);
+    notes_build(notes, f->version, &f->schema, f->blocks, f->nblocks, f->tot_parent, f->tot_child, description, book);
     aura_file_close(f);
     if (aura_os_write_at(path, AURA_NOTES_OFFSET, notes, sizeof notes) != 0)
         return terr(AURA_ERR_IO, "cannot write the notes of '%s': %s", path, strerror(errno));

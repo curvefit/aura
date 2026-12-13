@@ -946,6 +946,11 @@ static int typed_check_batch(const TypedIn *t, const AuraArrayIn *cols, int64_t 
                                              nm, a->flags, LT_NAMES[ty->type]);
         if (a->offset < 0 || a->offset > INT64_MAX / 64 - rows)
             return terr(AURA_ERR_ARGS, "column '%s': negative or too large array offset", nm);
+        if (ty->not_null && a->validity)
+            for (int64_t r = 0; r < rows; r++)
+                if (in_null(a, a->offset + r))
+                    return terr(AURA_ERR_TYPE, "column '%s' is declared not null (nullable=False) but row %lld of this "
+                                "batch is null", nm, (long long)r);
         if (rows == 0 || ty->type == AURA_T_NULL) continue;
         int64_t j0 = a->offset, j1 = a->offset + rows;
         if (lt_offsets(ty->type)) {
@@ -1723,7 +1728,8 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
     const int plain = t->rel_plain[i] || t->no_discover || t->rel_op[i] == AURA_OP_FLOAT_EXPR;
     if (plain && p->stated_scale < 0) p->stated_scale = 255;
     for (int64_t r = 0; s->nulls && r < n && !p->has_null; r++) p->has_null = s->nulls[r] != 0;
-    if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
+    /* declared not null: never nullable (a null is refused when it comes, typed_check_batch) */
+    if ((p->has_null || more || ty->type == AURA_T_NULL) && !ty->not_null) p->flags |= AURA_COL_NULLABLE;
     switch (ty->type) {
     case AURA_T_NULL: case AURA_T_BOOL: p->kind = AURA_KIND_BOOL; break;
     case AURA_T_UINT8: case AURA_T_UINT16: case AURA_T_UINT32: case AURA_T_FLOAT16:
@@ -1783,7 +1789,8 @@ static void saved_column_plan(TypedIn *t, uint32_t c, const AuraColumn *pc, int6
     p->text_ndig = pc->text_ndig;
     memcpy(p->text_pos, pc->text_pos, sizeof(p->text_pos));
     memcpy(p->text_lit, pc->text_lit, sizeof(p->text_lit));
-    if (p->has_null || more || ty->type == AURA_T_NULL) p->flags |= AURA_COL_NULLABLE;
+    if ((p->has_null || more || ty->type == AURA_T_NULL) && !ty->not_null) p->flags |= AURA_COL_NULLABLE;
+    else if (ty->not_null) p->flags &= (uint8_t)~AURA_COL_NULLABLE;
     int exc = 0;
     if (p->kind == AURA_KIND_FLOAT64 && p->scale != 255) {
         const double p10 = P10D[p->scale];

@@ -130,6 +130,7 @@ class AuraLogicalC(Structure):
         ("dec_scale", c_uint8),
         ("fixed_width", c_uint32),
         ("tz", c_char * (AURA_MAX_TZ + 1)),
+        ("not_null", c_uint8),  # Format 1.1: declared not null (an Arrow field with nullable=False)
     ]
 
 

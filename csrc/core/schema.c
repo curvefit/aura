@@ -108,6 +108,7 @@ static int logical_index_type(uint8_t t) { return t >= AURA_T_INT8 && t <= AURA_
 static int logical_params_ok(const AuraLogical *lg) {
     uint8_t t = lg->type;
     if (t >= AURA_T_COUNT || lg->hold > AURA_HOLD_DICT) return 0;
+    if (lg->not_null > 1 || (lg->not_null && t == AURA_T_NULL)) return 0; /* a column of nulls is not "not null" */
     if (lg->hold == AURA_HOLD_DICT ? (!logical_index_type(lg->dict_index) || lg->dict_ordered > 1)
                                    : (lg->dict_index || lg->dict_ordered))
         return 0;
@@ -152,6 +153,7 @@ static int validate_logical(const AuraSchema *s) {
         if (sl->position >= npos || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return !vs_fail(s, (int)(i), "its pos= is out of range or used twice");
         seen[sl->position >> 6] |= 1ULL << (sl->position & 63);
         if (!logical_params_ok(lg) || (t == AURA_T_DECIMAL && lg->dec_scale != sc)) return !vs_fail(s, (int)(i), "its type's parameters are not valid (a decimal's scale must be its type's scale)");
+        if (lg->not_null && (fl & AURA_COL_NULLABLE)) return !vs_fail(s, (int)(i), "a column declared not null is not nullable");
         /* the stored kind the type allows */
         int ok;
         switch (t) {
@@ -448,19 +450,22 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
 
 /* The version a plan needs (its coding: the column descriptions, 5.5). A fact of the rows (AURA_BOOK_EMPTY_ROWS) is
    not part of a plan: a plan says how to code a table, and the next table may not have that fact. */
-static uint8_t plan_version(const AuraSchema *s) {
+static uint8_t plan_version(const AuraSchema *s, const AuraDerived *derived) {
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const uint8_t r = s->columns[i].role & AURA_ROLE_MASK;
         if (r == AURA_ROLE_GAP || r == AURA_ROLE_UNKNOWN) return AURA_VERSION_MAX; /* gaps (7.10) */
+        if (s->columns[i].logical.not_null) return AURA_VERSION_MAX;           /* declared not null (3.3) */
     }
+    for (uint32_t k = 0; derived && k < s->num_derived; k++)
+        if (derived[k].logical.not_null) return AURA_VERSION_MAX;
     return AURA_VERSION;
 }
 
 /* The version byte a file of schema s needs (docs/SPEC.md 10): AURA_VERSION_MAX when it uses a feature of Format
    1.1, else AURA_VERSION, which a Format 1.0 reader reads */
-static uint8_t schema_version(const AuraSchema *s) {
+static uint8_t schema_version(const AuraSchema *s, const AuraDerived *derived) {
     if (s->num_derived && (s->book_flags & AURA_BOOK_EMPTY_ROWS)) return AURA_VERSION_MAX;
-    return plan_version(s);
+    return plan_version(s, derived);
 }
 
 static void compute_deps_masks(const AuraSchema *s, AuraMask *deps) {

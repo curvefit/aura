@@ -175,6 +175,8 @@ pub struct AuraLogical {
     pub dec_scale: u8,
     pub fixed_width: u32,
     pub tz: [c_char; AURA_MAX_TZ + 1],
+    /// Format 1.1: the column was declared not null (an Arrow field with nullable=false).
+    pub not_null: u8,
 }
 
 /// A column of the caller's table that a book rebuilds (`AuraDerived` of aura.h).
@@ -206,6 +208,7 @@ impl AuraLogical {
             dec_scale: 0,
             fixed_width: 0,
             tz: [0; AURA_MAX_TZ + 1],
+            not_null: 0,
         }
     }
 }

@@ -120,6 +120,9 @@ pub fn file_arrow_schema(file: &File, depth: Option<usize>) -> Result<SchemaRef>
 
     let ncols = sc_ref.num_columns as usize;
     let nderived = sc_ref.num_derived as usize;
+    /* a book whose messages without levels are rows of the table: those rows are null in its level columns and
+    its side (Format 1.1) */
+    let empty_rows = (sc_ref.book_flags & ffi::AURA_BOOK_EMPTY_ROWS) != 0;
     let mut entries: Vec<(u32, Field)> = Vec::with_capacity(ncols + nderived);
     for c in sc_ref.columns.iter().take(ncols) {
         if (c.role & ffi::AURA_ROLE_HIDDEN) != 0 {
@@ -129,7 +132,8 @@ pub fn file_arrow_schema(file: &File, depth: Option<usize>) -> Result<SchemaRef>
             .to_string_lossy()
             .into_owned();
         let dt = aura_logical_to_arrow(&c.logical)?;
-        let nullable = (c.column_flags & ffi::AURA_COL_NULLABLE) != 0;
+        let nullable =
+            (c.column_flags & ffi::AURA_COL_NULLABLE) != 0 || (empty_rows && c.axis == 1);
         entries.push((c.position, Field::new(name, dt, nullable)));
     }
     for i in 0..nderived {
@@ -142,7 +146,7 @@ pub fn file_arrow_schema(file: &File, depth: Option<usize>) -> Result<SchemaRef>
             .to_string_lossy()
             .into_owned();
         let (dt, nullable) = if (d.role & ffi::AURA_ROLE_MASK) == ffi::AURA_ROLE_SIDE {
-            (aura_logical_to_arrow(&d.logical)?, false)
+            (aura_logical_to_arrow(&d.logical)?, empty_rows)
         } else {
             let src = &sc_ref.columns[d.column as usize];
             (aura_logical_to_arrow(&src.logical)?, d.missing == 1)

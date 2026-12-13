@@ -405,6 +405,8 @@ typedef struct {
 #define AURA_TRAILER_LEN 32
 /* the plan text and the header start after the prefix and the notes area (docs/SPEC.md 3) */
 #define AURA_HEADER_OFFSET (AURA_NOTES_OFFSET + AURA_NOTES_BYTES)
+/* Format 1.1: the hold byte of a column description (3.3) with this bit is a column declared not null */
+#define AURA_HOLD_NOT_NULL 0x80
 #define AURA_MIN_FILE    (AURA_HEADER_OFFSET + AURA_TRAILER_LEN)
 
 /* Reader side: located at open, decoded lazily by file_dict_load */
@@ -466,7 +468,7 @@ typedef struct {
 static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, BufW *out);
 static int  plan_bytes_read(const uint8_t *plan, int64_t len, AuraSchema **s, AuraDerived **derived);
 static const char *description_check(const char *d);
-static void notes_build(uint8_t *out, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
+static void notes_build(uint8_t *out, int version, const AuraSchema *s, const AuraBlockInfo *blocks, int64_t nblocks,
                         int64_t rows, int64_t level_rows, const char *description, const char *book_note);
 
 /* The row filter of a read (row_filter.c, after read_surface.c, which runs it) */

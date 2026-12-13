@@ -136,7 +136,8 @@ plan was made because rows beyond the sample arrived.
 
 The representation step, per column, on the plan sample:
 
-- `NULLABLE` when the sample holds a null, or `more`.
+- `NULLABLE` when the sample holds a null, or `more`; never for a column declared not null (Format 1.1, 3.3), whose
+  nulls are refused (`AURA_ERR_TYPE`) in every batch.
 - `FLOAT64`: the scale is `aura_f64_plan_scale` over the non-null, non-NaN rows (the decimal scale with the
   smallest estimated size when the few values off its grid are exceptions; 255 for raw bits). At a decimal
   scale the column has `EXCEPTIONS` when some sample value is off the grid, the sample holds a NaN, or
@@ -368,7 +369,7 @@ not required to be unique. The header holds no string-dictionary data.
 | `position` | `uv` | The column's place in the caller's table, `0 .. num_columns - 1`; the positions are a permutation |
 | `type` | `u8` | Logical type, `0 ..= 23` (1.5) |
 | type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. `FIXED_BINARY`: width `uv`. Other types: none |
-| `hold` | `u8` | How the caller's Arrow array held the column: `0` plain, `1` large (64-bit offsets), `2` view, `3` dictionary, then the index type `u8` (`INT8` .. `UINT64`) and `ordered` `u8`. Only for a reader that rebuilds the same Arrow container; the values do not depend on it |
+| `hold` | `u8` | How the caller's Arrow array held the column: `0` plain, `1` large (64-bit offsets), `2` view, `3` dictionary, then the index type `u8` (`INT8` .. `UINT64`) and `ordered` `u8`. Only for a reader that rebuilds the same Arrow container; the values do not depend on it. Format 1.1: bit `0x80` (`AURA_HOLD_NOT_NULL`, `AuraLogical.not_null`) the caller declared that the column holds no null (an Arrow field with `nullable=False`): the writer refuses a null in it and never makes it `NULLABLE`, and a reader gives the field back non-nullable; the holding is the other seven bits |
 | `text_form` | `u8` | Text stored as numbers (1.6): `0` none; `1` integer; `2` template, then its width `u8` (`1 ..= 64`), the template's `width` bytes (`0x30` at every digit position), the number of digit positions `u8` (`1 ..= 18`) and the positions, one `u8` each, strictly increasing, each `< width`; `3` UUID, then the spelling `u8` (`0 ..= 3`) |
 | `phys_kind` | `u8` | 1.1 |
 | `axis` | `u8` | `0` parent, `1` child |
@@ -429,7 +430,8 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     ticks, which do not carry the exceptions (4.6).
 
 18. Logical types (`validate_logical`): the positions of the stored and the derived columns (7.9) together are a
-    permutation of `0 .. num_columns + num_derived - 1`; `type <= 23`;
+    permutation of `0 .. num_columns + num_derived - 1`; `type <= 23`; the not-null bit (Format 1.1, 3.3) not on
+    `NULL` and not on a `NULLABLE` column;
     `hold <= 3`, index type and `ordered` set only with `hold 3` (index type an integer type, `ordered <= 1`),
     `hold` 1 or 2 only on `STRING` and `BINARY`; a unit only on `TIMESTAMP` (`0..3`), `TIME32` (`0..1`), `TIME64`
     (`2..3`) and `DURATION` (`0..3`); a zone only on `TIMESTAMP`; decimal width 4, 8, 16 or 32, precision
@@ -1854,6 +1856,7 @@ a file of version 11 that holds one (`AURA_ERR_CORRUPT`):
 
 - `book_flags` bit `0x04`, `AURA_BOOK_EMPTY_ROWS`: messages without levels are rows of the table (3.2, 7.9).
 - the column roles `10` (gap flag) and `11` (unknown flag) of a book with gaps (3.3, 7.10).
+- bit `0x80` of a column's or a derived column's `hold` byte: declared not null (3.3).
 
 A saved plan (5.5) carries the version its coding needs, which a fact of the rows such as `AURA_BOOK_EMPTY_ROWS`
 does not raise. Version 11 freezes Format 1.0 and adds the optional named attachments (3.8, the trailer's

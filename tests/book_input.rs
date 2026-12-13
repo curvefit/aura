@@ -422,3 +422,30 @@ fn a_gap_clears_the_book_and_leaves_it_unknown_until_a_snapshot() {
         File::from_bytes(write(&updates(10), &WriteOptions::new().book(Book::new()))).unwrap();
     assert!(plain.query().depth(1).unwrap().book_unknown.is_empty());
 }
+
+#[test]
+fn a_column_declared_not_null_stays_so() {
+    let b = Batch::new(vec![
+        ("ts", Column::Int64(vec![1, 2, 3])),
+        ("x", Column::Int64(vec![4, 5, 6])),
+    ])
+    .unwrap();
+    let declared = aura::write_to_vec_with(&b, &WriteOptions::new().not_null("x")).unwrap();
+    assert_eq!(declared[4], 12, "a declared not-null column is Format 1.1");
+    assert!(File::from_bytes(declared)
+        .unwrap()
+        .plan()
+        .unwrap()
+        .contains("null=never"));
+    let plain = aura::write_to_vec_with(&b, &WriteOptions::new()).unwrap();
+    assert_eq!(plain[4], 11);
+    let with_null = Batch::new(vec![
+        ("ts", Column::Int64(vec![1, 2, 3])),
+        ("x", Column::Int64(vec![4, 5, 6])),
+    ])
+    .unwrap()
+    .with_nulls("x", vec![0, 1, 0])
+    .unwrap();
+    let e = aura::write_to_vec_with(&with_null, &WriteOptions::new().not_null("x")).unwrap_err();
+    assert!(e.to_string().contains("declared not null"), "{e}");
+}

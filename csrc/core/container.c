@@ -105,6 +105,8 @@ static int br_logical_type(BufR *hr, AuraLogical *lg) {
     default: break;
     }
     lg->hold = br_u8(hr);
+    lg->not_null = (uint8_t)((lg->hold & AURA_HOLD_NOT_NULL) != 0); /* Format 1.1 */
+    lg->hold &= (uint8_t)~AURA_HOLD_NOT_NULL;
     if (lg->hold == AURA_HOLD_DICT) { lg->dict_index = br_u8(hr); lg->dict_ordered = br_u8(hr); }
     return hr->err ? AURA_ERR_CORRUPT : AURA_OK;
 }
@@ -319,7 +321,7 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     { int rc = br_header(&hr, &f->schema, &f->derived, f->meta, &f->nmeta);
       if (rc != AURA_OK) return rc; }
     /* a feature of Format 1.1 needs the version byte 12: a file of version 11 that holds one is damaged */
-    if (schema_version(&f->schema) > f->version) return AURA_ERR_CORRUPT;
+    if (schema_version(&f->schema, f->derived) > f->version) return AURA_ERR_CORRUPT;
     f->deps_mask = (AuraMask *)calloc(ncolumns, sizeof(AuraMask));
     f->str_count = (int64_t *)calloc(ncolumns, sizeof(int64_t));
     f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));

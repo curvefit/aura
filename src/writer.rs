@@ -738,6 +738,7 @@ pub struct WriteOptions {
     relations: Vec<Stated>,
     discover: Option<bool>,
     attachments: Vec<(String, AttachmentCodec, Vec<u8>)>,
+    not_null: Vec<String>,
 }
 
 /// What a caller stated about one column ([`WriteOptions::plain`], [`WriteOptions::scale`],
@@ -875,6 +876,14 @@ impl WriteOptions {
     /// another predictor for the price, is an error).
     pub fn plan(mut self, text: &str) -> Self {
         self.plan = Some(text.to_string());
+        self
+    }
+
+    /// Declare that column `name` holds no null (as an Arrow field with `nullable: false`): a batch with a null
+    /// in it is an error, and a reader gives the column back as non-nullable. A file with such a column is Aura
+    /// Format 1.1 (version byte 12), which Aura 1.0 cannot read.
+    pub fn not_null(mut self, name: &str) -> Self {
+        self.not_null.push(name.to_string());
         self
     }
 
@@ -1455,7 +1464,11 @@ impl Writer {
             cnames.push(CString::new(bc.name()).map_err(|_| {
                 Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
             })?);
-            specs.push(logical_of(bc.name(), bc.data())?);
+            let mut lg = logical_of(bc.name(), bc.data())?;
+            if let Some(t) = &self.typed {
+                lg.not_null = t.opts.not_null.iter().any(|n| n == bc.name()) as u8;
+            }
+            specs.push(lg);
         }
         if self.ptr.is_null() {
             self.open_typed(batch)?;

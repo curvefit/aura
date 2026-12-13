@@ -507,6 +507,13 @@ def table_columns(data: Any) -> dict[str, Any]:
     )
 
 
+def not_null_names(data: Any) -> set[str]:
+    """The columns of a table-like object that its schema declares not null (Arrow fields with nullable=False)."""
+    if pa is not None and isinstance(data, (pa.Table, pa.RecordBatch)):
+        return {f.name for f in data.schema if not f.nullable}
+    return set()
+
+
 def _check_names(names: list[str]) -> None:
     seen: set[str] = set()
     for n in names:
