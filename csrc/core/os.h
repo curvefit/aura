@@ -330,7 +330,16 @@ static int aura_os_replace_file(const char *tmp, const char *target) {
     wchar_t *wt = aura_win_wpath(tmp);
     wchar_t *wd = aura_win_wpath(target);
     if (!wt || !wd) { int e = errno; free(wt); free(wd); errno = e; return -1; }
-    BOOL ok = MoveFileExW(wt, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    /* the temporary file is hidden while it is written (aura_os_create_tmp) and a rename keeps its attributes: the
+       file lands visible. A hidden file is also one CreateFile(CREATE_ALWAYS) refuses to replace, so a program
+       that rewrites it with fopen("wb") would get "access denied". It is closed here, so the attribute can change. */
+    DWORD attrs = GetFileAttributesW(wt);
+    BOOL ok = attrs != INVALID_FILE_ATTRIBUTES;
+    if (ok && (attrs & FILE_ATTRIBUTE_HIDDEN)) {
+        attrs &= ~(DWORD)FILE_ATTRIBUTE_HIDDEN;
+        ok = SetFileAttributesW(wt, attrs ? attrs : FILE_ATTRIBUTE_NORMAL);
+    }
+    if (ok) ok = MoveFileExW(wt, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     DWORD we = GetLastError();
     free(wt);
     free(wd);

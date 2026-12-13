@@ -292,6 +292,22 @@ def test_killed_abandoned_and_failed_writers_leave_the_target_alone(tmp_path: Pa
     assert sorted(x.name for x in tmp_path.iterdir()) == ["a.aura", "killed.part"]
 
 
+def test_a_written_file_is_visible_and_can_be_overwritten(tmp_path: Path) -> None:
+    # Windows: the temporary file is hidden while it is written; the file it becomes is not (a hidden file is one
+    # that open(..., "wb") cannot replace: "access denied")
+    import os
+    import stat
+    p = tmp_path / "a.aura"
+    aura.write(p, {"ts": np.arange(5), "v": np.arange(5)})
+    if os.name == "nt":
+        assert not os.stat(p).st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN
+    p.write_bytes(p.read_bytes())
+    with aura.Writer(p) as w:
+        w.write({"ts": np.arange(3), "v": np.arange(3)})
+    p.write_bytes(p.read_bytes())
+    assert aura.read(p)["v"].tolist() == [0, 1, 2]
+
+
 def test_small_batches_fill_whole_blocks():
     """Block boundaries depend on the row count, not on how the rows were sliced into batches."""
     g = np.random.default_rng(11)

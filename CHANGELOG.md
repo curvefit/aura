@@ -34,6 +34,12 @@ section 10). This release reads both.
   killed writer left, as a new file (3.13).
 - `docs/SPEC.md` section 10 no longer says the version byte is 10.
 
+### Fixed
+
+- **Windows:** a written file kept the hidden attribute of the temporary file it was written as, so it did not show
+  in Explorer and `open(path, "wb")` (and other programs replacing it) failed with "access denied". It is cleared
+  before the rename.
+
 ## 1.0.0
 
 ### Format 1.0 (wire version 11)
