@@ -2,6 +2,38 @@
 
 Notable changes to the file format, the C core and the Python and Rust bindings.
 
+## Unreleased
+
+### Format 1.1 (wire version 12)
+
+Files keep the version byte 11 (Format 1.0, readable by Aura 1.0) byte for byte unless they use one of these
+features; a file that does gets the version byte 12, which Aura 1.0 refuses instead of misreading (`docs/SPEC.md`
+section 10). This release reads both.
+
+- **Messages without levels:** a row of a flat book whose price, side and quantity are null is a message with no
+  level rows (an empty update, or with the snapshot flag an empty snapshot that empties the book); the table view,
+  `rows=`, `where=` and time windows give it back (`book_flags` bit `0x04`, 7.9).
+- **Gap marker:** a stated boolean gap column (Python `gap=`, Rust `Book::gap`) clears the book at the first message
+  after a recording gap; a hidden per-message flag marks the book unknown until the next snapshot, which the depth
+  view (`book_unknown`, no levels) and the replay (`read(..., replay=True)["unknown"]`) honour (7.10).
+- **Not-null columns:** an Arrow field with `nullable=False` (Rust `WriteOptions::not_null`) reads back non-nullable;
+  a null in it is refused (bit `0x80` of the column's hold byte, 3.3).
+- **LZ text dictionaries:** a dictionary chunk may store its bytes as LZ sequences over the column's earlier values
+  (byte mode 2, 8.3). Funding and liquidation files with raw JSON payloads went from 1.4–5.4x the size of their
+  Parquet to 0.3–0.6x.
+
+### Writing and maintenance
+
+- **Books in bounded memory:** with every role and column stated, `write_book` / `aura.BookWriter` / Rust `Book`
+  write the book as its messages complete, holding the first rows (for the plan) and one message; a book whose
+  roles are found holds at most 2^30 values and refuses more with what to state. `level_columns=` in Python;
+  `Schema::book_with_columns` adds message columns to the Rust book preset.
+- **Join and append:** `aura.join` / `aura.append`, Rust `join` / `append`, `aura join` / `aura append` combine files
+  coded alike block by block, without re-encoding (3.12).
+- **Repair:** `aura.repair`, Rust `repair`, `aura repair` write what can be read of a damaged file, or of the file a
+  killed writer left, as a new file (3.13).
+- `docs/SPEC.md` section 10 no longer says the version byte is 10.
+
 ## 1.0.0
 
 ### Format 1.0 (wire version 11)

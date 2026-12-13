@@ -4013,6 +4013,590 @@
    }
   },
   {
+   "name": "book_empty_messages",
+   "covers": [
+    "7.2",
+    "7.9",
+    "10"
+   ],
+   "why": "Format 1.1 (version 12): book_flags AURA_BOOK_EMPTY_ROWS, messages without level rows that read back as rows with a null side, price and quantity; an empty snapshot empties the book",
+   "call": "write_book",
+   "python_options": {
+    "ts": "ts",
+    "side": "side",
+    "price": "price",
+    "qty": "qty",
+    "snapshot": "is_snapshot",
+    "message_columns": [
+     "seq"
+    ],
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 4,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 1,
+      "code": 0,
+      "column": "ts"
+     },
+     {
+      "kind": 3,
+      "code": 1,
+      "column": "side"
+     },
+     {
+      "kind": 3,
+      "code": 2,
+      "column": "price"
+     },
+     {
+      "kind": 3,
+      "code": 3,
+      "column": "qty"
+     },
+     {
+      "kind": 3,
+      "code": 4,
+      "column": "is_snapshot"
+     },
+     {
+      "kind": 3,
+      "code": 5,
+      "column": "seq"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 80,
+   "columns": 6,
+   "file_rows": 77,
+   "blocks": 5,
+   "input": {
+    "rows": 80,
+    "blob": "book_empty_messages/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "ms"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       640
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "side",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 3,
+      "values": [
+       640,
+       231
+      ],
+      "validity": [
+       872,
+       10
+      ],
+      "offsets": [
+       888,
+       324
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 3,
+      "values": [
+       1216,
+       640
+      ],
+      "validity": [
+       1856,
+       10
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "qty",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 3,
+      "values": [
+       1872,
+       640
+      ],
+      "validity": [
+       2512,
+       10
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "is_snapshot",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       2528,
+       10
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "seq",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       2544,
+       640
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "book_empty_messages/file.aura": {
+     "bytes": 2765,
+     "sha256": "c1e7b87083829806a1515c0d42c21ddf6dd3e7fa1e22bc0af43591b22435079c"
+    },
+    "book_empty_messages/input.bin": {
+     "bytes": 3184,
+     "sha256": "b2b192e92783bc0cfa113da52058e3e247f5f569c7b796ad4bbf8fa41339eb49"
+    }
+   },
+   "features": {
+    "version 12": 1,
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 4": 1,
+    "book_flags empty rows": 1,
+    "type timestamp": 1,
+    "kind int64": 3,
+    "pred step": 2,
+    "ctx none": 4,
+    "timestamp unit 1": 1,
+    "role time": 1,
+    "type bool": 2,
+    "kind bool": 2,
+    "pred follow": 2,
+    "role snapshot flag": 1,
+    "follow planned form 2": 2,
+    "type int64": 2,
+    "role message column": 1,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "float64 decimal scale": 1,
+    "child axis column": 2,
+    "role price": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "derived side": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks several": 1,
+    "lane L_CDE": 37,
+    "CF_UNSIGNED": 27,
+    "CF_SUB2": 37,
+    "CODER_STATIC": 37,
+    "book level_mode 2": 5,
+    "book level_width 16": 5,
+    "lane L_CONST": 14,
+    "book starting book (constant lane)": 1,
+    "follow block form 2": 6,
+    "lane L_EMPTY": 3,
+    "context classes in a lane: depth8": 10,
+    "CF_SENTINEL": 5,
+    "book starting book not empty": 4,
+    "follow block form 1": 4,
+    "CDE common divisor > 1": 2,
+    "lane L_RAW64": 1,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 2
+   }
+  },
+  {
+   "name": "book_gaps",
+   "covers": [
+    "7.10",
+    "3.3",
+    "10"
+   ],
+   "why": "Format 1.1 (version 12): the gap role (10) on a message column, the hidden unknown flag (role 11) and the clear flag set on every message after a gap",
+   "call": "write_book",
+   "python_options": {
+    "ts": "ts",
+    "side": "side",
+    "price": "price",
+    "qty": "qty",
+    "snapshot": "is_snapshot",
+    "gap": "gap",
+    "block_size": 16
+   },
+   "core_options": {
+    "flags": 4,
+    "block_rows": 16,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 1,
+      "code": 0,
+      "column": "ts"
+     },
+     {
+      "kind": 3,
+      "code": 1,
+      "column": "side"
+     },
+     {
+      "kind": 3,
+      "code": 2,
+      "column": "price"
+     },
+     {
+      "kind": 3,
+      "code": 3,
+      "column": "qty"
+     },
+     {
+      "kind": 3,
+      "code": 4,
+      "column": "is_snapshot"
+     },
+     {
+      "kind": 3,
+      "code": 10,
+      "column": "gap"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 102,
+   "columns": 6,
+   "file_rows": 102,
+   "blocks": 3,
+   "input": {
+    "rows": 102,
+    "blob": "book_gaps/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "ms"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       816
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "side",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       816,
+       306
+      ],
+      "validity": null,
+      "offsets": [
+       1128,
+       412
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "price",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       1544,
+       816
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "qty",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       2360,
+       816
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "is_snapshot",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       3176,
+       13
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "gap",
+      "type": {
+       "type": "bool"
+      },
+      "null_count": 0,
+      "values": [
+       3192,
+       13
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "book_gaps/file.aura": {
+     "bytes": 2571,
+     "sha256": "1cd4e3e38ab1e17f2e8cfd3418ec99ac2bedbbbc3a3e047c8582154b3d2261e5"
+    },
+    "book_gaps/input.bin": {
+     "bytes": 3205,
+     "sha256": "767d3ed24b2ed5e9fc06636144f6bd91b6b46a07035726422877408d714eea53"
+    }
+   },
+   "features": {
+    "version 12": 1,
+    "prefix flag child axis": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line book": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "groups 2": 1,
+    "profile default": 1,
+    "key_mode 1": 1,
+    "book_flags 0": 1,
+    "type timestamp": 1,
+    "kind int64": 2,
+    "pred step": 1,
+    "ctx none": 5,
+    "timestamp unit 1": 1,
+    "role time": 1,
+    "type bool": 4,
+    "kind bool": 4,
+    "pred follow": 2,
+    "role snapshot flag": 1,
+    "follow planned form 2": 2,
+    "pred raw": 1,
+    "role gap flag": 1,
+    "flag snap_clear": 1,
+    "role clear flag": 1,
+    "role hidden": 2,
+    "pred flip": 1,
+    "role unknown flag": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "pred ladder": 1,
+    "ctx depth8": 2,
+    "float64 decimal scale": 1,
+    "child axis column": 2,
+    "role price": 1,
+    "type int64": 1,
+    "pred state": 1,
+    "role quantity": 1,
+    "derived side": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "blocks several": 1,
+    "lane L_CDE": 24,
+    "CF_UNSIGNED": 18,
+    "CF_SUB2": 24,
+    "CODER_STATIC": 24,
+    "book level_mode 2": 3,
+    "book level_width 16": 3,
+    "lane L_CONST": 6,
+    "book starting book (constant lane)": 1,
+    "follow block form 2": 6,
+    "lane L_EMPTY": 4,
+    "lane L_RAW64": 2,
+    "context classes in a lane: depth8": 6,
+    "CF_SENTINEL": 3,
+    "CF_DECIMAL": 3,
+    "CDE escape with decimal exponent": 5,
+    "book starting book not empty": 2
+   }
+  },
+  {
+   "name": "dictionary_lz",
+   "covers": [
+    "8.3",
+    "10"
+   ],
+   "why": "Format 1.1 (version 12): a dictionary whose chunk takes byte mode 2, LZ sequences with repeat offsets reaching back over earlier entries",
+   "call": "write",
+   "python_options": {},
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": null
+   },
+   "rows": 3000,
+   "columns": 2,
+   "file_rows": 3000,
+   "blocks": 1,
+   "input": {
+    "rows": 3000,
+    "blob": "dictionary_lz/input.bin",
+    "columns": [
+     {
+      "name": "k",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       24000
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "payload",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 0,
+      "values": [
+       24000,
+       369292
+      ],
+      "validity": null,
+      "offsets": [
+       393296,
+       12004
+      ],
+      "offset_width": 4
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "dictionary_lz/file.aura": {
+     "bytes": 42280,
+     "sha256": "c318104546507f20c15f7181a1e499ae11d3803ad08250080d7f9b99386f48ca"
+    },
+    "dictionary_lz/input.bin": {
+     "bytes": 405300,
+     "sha256": "d7586f4af2afa8adb4a9f39bd847a0c6307ae1891e8b094acd8f362aa4f53b5b"
+    }
+   },
+   "features": {
+    "version 12": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type string": 1,
+    "kind str": 1,
+    "pred step": 2,
+    "ctx none": 2,
+    "type int64": 1,
+    "kind int64": 1,
+    "blocks 1": 1,
+    "dictionary byte_mode 2": 1,
+    "lane L_CONST": 3,
+    "lane L_CDE": 5,
+    "CF_SUB2": 5,
+    "CODER_IL32": 3,
+    "il32 table log 9": 4,
+    "CF_UNSIGNED": 4,
+    "CODER_SHUF32": 2,
+    "CODER_SHUF32 hot table log 11": 2,
+    "il32 table log 11": 2,
+    "CODER_SHUF32 cold coder CODER_IL32": 1,
+    "CODER_SHUF32 cold coder CODER_STATIC": 1,
+    "dictionary record": 1
+   }
+  },
+  {
    "name": "book_no_time_no_snapshot",
    "covers": [
     "7",

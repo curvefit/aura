@@ -556,6 +556,65 @@ def book_flat() -> Case:
 
 
 @case
+def book_empty_messages() -> Case:
+    """Format 1.1: rows whose price, side and quantity are null are messages without levels"""
+    b = _flat_book(30, 191, snapshot_every=12)
+    ts, side, px, qty, snap = list(b["ts"]), ["bid" if s == 0 else "ask" for s in b["side"]], list(b["px"] / 100), \
+        list(b["qty"]), list(b["snap"])
+    for at, is_snap in ((9, False), (40, True), (77, False)):  # an empty update, an empty snapshot, another update
+        ts.insert(at, ts[at]); side.insert(at, None); px.insert(at, None); qty.insert(at, None); snap.insert(at, is_snap)
+    seq = list(range(len(ts)))
+    return Case("book_empty_messages", ["7.2", "7.9", "10"], [
+        ("ts", T("timestamp", unit="ms"), arr(np.array(ts, np.int64), T("timestamp", unit="ms"))),
+        ("side", T("string"), arr(side, T("string"))),
+        ("price", T("float64"), arr(px, T("float64"))),
+        ("qty", T("int64"), arr(qty, T("int64"))),
+        ("is_snapshot", T("bool"), arr(snap, T("bool"))),
+        ("seq", T("int64"), arr(seq, T("int64")))],
+        call="write_book", opts={"ts": "ts", "side": "side", "price": "price", "qty": "qty", "snapshot": "is_snapshot",
+                                 "message_columns": ["seq"], "block_size": 16},
+        why="Format 1.1 (version 12): book_flags AURA_BOOK_EMPTY_ROWS, messages without level rows that read back as "
+            "rows with a null side, price and quantity; an empty snapshot empties the book")
+
+
+@case
+def book_gaps() -> Case:
+    """Format 1.1: a gap flag clears the book, a hidden flag marks it unknown until the next snapshot"""
+    b = _flat_book(40, 201, snapshot_every=15)
+    sides = ["bid" if s == 0 else "ask" for s in b["side"]]
+    ts = b["ts"]
+    first = np.concatenate([[True], np.diff(ts) != 0])
+    msg = np.cumsum(first) - 1
+    gap = [bool(first[k] and msg[k] in (6, 22)) for k in range(len(ts))]
+    return Case("book_gaps", ["7.10", "3.3", "10"], [
+        ("ts", T("timestamp", unit="ms"), arr(ts, T("timestamp", unit="ms"))),
+        ("side", T("string"), arr(sides, T("string"))),
+        ("price", T("float64"), arr(b["px"] / 100, T("float64"))),
+        ("qty", T("int64"), arr(b["qty"], T("int64"))),
+        ("is_snapshot", T("bool"), arr(b["snap"], T("bool"))),
+        ("gap", T("bool"), arr(gap, T("bool")))],
+        call="write_book", opts={"ts": "ts", "side": "side", "price": "price", "qty": "qty", "snapshot": "is_snapshot",
+                                 "gap": "gap", "block_size": 16},
+        why="Format 1.1 (version 12): the gap role (10) on a message column, the hidden unknown flag (role 11) and the "
+            "clear flag set on every message after a gap")
+
+
+@case
+def dictionary_lz() -> Case:
+    """Format 1.1: text whose values repeat pieces of earlier ones, as LZ sequences (byte mode 2)"""
+    n = 3000
+    sym = ints(211, n, 0, 25)
+    num = ints(212, n, 0, 10**9)
+    vals = [f'{{"stream":"s{int(s)}@markPrice","data":{{"e":"markPriceUpdate","E":{1797033600000 + 7 * k},'
+            f'"s":"S{int(s)}USDT","p":"{int(v) / 1e4:.4f}","T":1797062400000}}}}' for k, (s, v) in enumerate(zip(sym, num))]
+    return Case("dictionary_lz", ["8.3", "10"], [
+        ("k", T("int64"), arr(np.arange(n), T("int64"))),
+        ("payload", T("string"), arr(vals, T("string")))],
+        why="Format 1.1 (version 12): a dictionary whose chunk takes byte mode 2, LZ sequences with repeat offsets "
+            "reaching back over earlier entries")
+
+
+@case
 def book_no_time_no_snapshot() -> Case:
     b = _flat_book(40, 181)
     return Case("book_no_time_no_snapshot", ["7", "7.9"], [
@@ -768,7 +827,7 @@ REFUSED_FROM = "profile_fast"
 
 # ------------------------------------------------------------------------------------------------ the core form of a call
 REL = {"time": 1, "scale": 2, "role": 3, "predict": 4, "plain": 5}
-ROLE = {"side": 1, "price": 2, "qty": 3, "snapshot": 4, "message": 5}
+ROLE = {"side": 1, "price": 2, "qty": 3, "snapshot": 4, "message": 5, "gap": 10}
 W_FLAG = {"no_time": 0x01, "book": 0x04, "fold": 0x08, "no_discover": 0x10, "discover": 0x20}
 PROFILES = {"fast": 0, "default": 1, "small": 2}
 PRED_CODE = {n: k for k, n in enumerate(["raw", "step", "grid", "signed_step", "flip", "diff", "diff_prev", "clamp_hi",
@@ -808,6 +867,8 @@ def core_call(c: Case) -> dict[str, Any]:
             roles.append({"kind": REL["role"], "code": ROLE["snapshot"],
                           "column": o["snapshot"] if o["snapshot"] is not False else None})
         roles += [{"kind": REL["role"], "code": ROLE["message"], "column": m} for m in o.get("message_columns", [])]
+        if o.get("gap"):
+            roles.append({"kind": REL["role"], "code": ROLE["gap"], "column": o["gap"]})
         rels += roles
     for col, how in (o.get("relations") or {}).items():
         for one in (how if isinstance(how, list) else [how]):

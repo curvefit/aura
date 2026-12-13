@@ -2,7 +2,7 @@
 
 Small `.aura` files, the inputs they were written from and what a read of them gives, one case per format feature. A new implementation of the format (a reader, a writer, or both) must reproduce them exactly; `python/tests/test_reference.py` and `tests/reference.rs` hold this implementation to them. Everything here is synthetic, made by `tools/make_reference.py` from fixed seeds; this file is written by it too.
 
-Format version 11: 31 cases, 3 files that must be refused, 202 of 204 format items covered (table below).
+Format version 11: 34 cases, 3 files that must be refused, 202 of 204 format items covered (table below).
 
 ## Folder
 
@@ -63,6 +63,9 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | `lanes_small_blocks` | 34 | 3 | 2388 | blocks of 16, 16 and 2 rows: a GRID lane with no items (L_EMPTY), seeds of a two-row block, and a last block of one null and one 64-bit value (L_RAW64 with special codes) |
 | `dictionary_chunks` | 65537 | 2 | 594431 | 65,537 distinct entries: a dictionary of two chunks (8.3 starts a chunk after 65,536 entries) *Large:* a second dictionary chunk needs more than 65,536 distinct entries. |
 | `book_flat` | 128 | 4 | 14805 | a flat book of level updates: text side stated, time, price, quantity and snapshot flag found, a message column, a further level column (a second STATE value), snapshot messages, several blocks with starting books |
+| `book_empty_messages` | 80 | 5 | 5949 | Format 1.1 (version 12): book_flags AURA_BOOK_EMPTY_ROWS, messages without level rows that read back as rows with a null side, price and quantity; an empty snapshot empties the book |
+| `book_gaps` | 102 | 3 | 5776 | Format 1.1 (version 12): the gap role (10) on a message column, the hidden unknown flag (role 11) and the clear flag set on every message after a gap |
+| `dictionary_lz` | 3000 | 1 | 447580 | Format 1.1 (version 12): a dictionary whose chunk takes byte mode 2, LZ sequences with repeat offsets reaching back over earlier entries |
 | `book_no_time_no_snapshot` | 91 | 1 | 5949 | a book stated to have no time column and no snapshot flag (book_flags), a boolean side found by its name; without a time every row of a side run is one message |
 | `book_wide_fold_nulls` | 24 | 1 | 8230 | a wide snapshot table folded into a book (fold=True): level 0 always present (missing none), deeper levels missing as nulls (missing null); hidden price, quantity and clear flag columns |
 | `book_wide_fold_nan` | 24 | 1 | 6267 | a wide snapshot table whose missing levels are the canonical NaN (missing nan) |
@@ -88,45 +91,45 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 
 | Section | Item | Cases |
 | :--- | :--- | :--- |
-| 1.1 | kind int64 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 26 more |
-| 1.1 | kind float64 | `types_floats`, `predictors_stated`, `float_expressions`, `lanes` and 9 more |
-| 1.1 | kind bool | `types_text`, `predictors_stated`, `book_flat`, `book_wide_fold_nulls` and 3 more |
+| 1.1 | kind int64 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 29 more |
+| 1.1 | kind float64 | `types_floats`, `predictors_stated`, `float_expressions`, `lanes` and 11 more |
+| 1.1 | kind bool | `types_text`, `predictors_stated`, `book_flat`, `book_empty_messages` and 5 more |
 | 1.1 | kind bytes16 | `types_text`, `text_forms`, `lanes` |
-| 1.1 | kind str | `types_text`, `dictionary_chunks`, `book_from_plan`, `saved_plan` and 1 more |
-| 1.1 | float64 at a decimal scale | `types_floats`, `predictors_stated`, `book_flat`, `book_wide_fold_nulls` and 5 more |
+| 1.1 | kind str | `types_text`, `dictionary_chunks`, `dictionary_lz`, `book_from_plan` and 2 more |
+| 1.1 | float64 at a decimal scale | `types_floats`, `predictors_stated`, `book_flat`, `book_empty_messages` and 7 more |
 | 1.1 | float64 raw bits (scale 255) | `types_floats`, `float_expressions`, `lanes`, `time_float64` and 1 more |
 | 1.1 | int64 at a decimal scale | `types_decimals` |
-| 1.3 | time column order INT64 | `types_times`, `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 6 more |
+| 1.3 | time column order INT64 | `types_times`, `book_flat`, `book_empty_messages`, `book_gaps` and 8 more |
 | 1.3 | time column order F64 | `time_float64` |
 | 1.3 | time column order F32 | `time_float32` |
 | 1.3 | time column order UINT64 | `time_uint64` |
 | 1.3 | time column order F16 | `time_float16` |
 | 1.5, 3.3 | logical type null | `types_text` |
-| 1.5, 3.3 | logical type bool | `types_text`, `predictors_stated`, `book_flat`, `book_wide_fold_nulls` and 3 more |
+| 1.5, 3.3 | logical type bool | `types_text`, `predictors_stated`, `book_flat`, `book_empty_messages` and 5 more |
 | 1.5, 3.3 | logical type int8 | `types_integers`, `predictors_stated` |
 | 1.5, 3.3 | logical type int16 | `types_integers` |
 | 1.5, 3.3 | logical type int32 | `types_integers` |
-| 1.5, 3.3 | logical type int64 | `types_integers`, `types_text`, `predictors_stated`, `follow_forms` and 18 more |
+| 1.5, 3.3 | logical type int64 | `types_integers`, `types_text`, `predictors_stated`, `follow_forms` and 21 more |
 | 1.5, 3.3 | logical type uint8 | `types_integers` |
 | 1.5, 3.3 | logical type uint16 | `types_integers` |
 | 1.5, 3.3 | logical type uint32 | `types_integers`, `lanes` |
 | 1.5, 3.3 | logical type uint64 | `types_integers`, `time_uint64` |
 | 1.5, 3.3 | logical type float16 | `types_floats`, `time_float16` |
 | 1.5, 3.3 | logical type float32 | `types_floats`, `float_expressions`, `lanes`, `time_float32` |
-| 1.5, 3.3 | logical type float64 | `types_floats`, `predictors_stated`, `float_expressions`, `lanes` and 9 more |
+| 1.5, 3.3 | logical type float64 | `types_floats`, `predictors_stated`, `float_expressions`, `lanes` and 11 more |
 | 1.5, 3.3 | logical type decimal | `types_decimals` |
-| 1.5, 3.3 | logical type timestamp | `types_times`, `book_flat`, `windows_and_rows`, `saved_plan` and 1 more |
+| 1.5, 3.3 | logical type timestamp | `types_times`, `book_flat`, `book_empty_messages`, `book_gaps` and 3 more |
 | 1.5, 3.3 | logical type date32 | `types_times` |
 | 1.5, 3.3 | logical type date64 | `types_times` |
 | 1.5, 3.3 | logical type time32 | `types_times` |
 | 1.5, 3.3 | logical type time64 | `types_times` |
 | 1.5, 3.3 | logical type duration | `types_times` |
-| 1.5, 3.3 | logical type string | `types_text`, `text_forms`, `book_from_plan`, `saved_plan` and 1 more |
+| 1.5, 3.3 | logical type string | `types_text`, `text_forms`, `dictionary_lz`, `book_from_plan` and 2 more |
 | 1.5, 3.3 | logical type binary | `types_text`, `text_forms`, `dictionary_chunks` |
 | 1.5, 3.3 | logical type fixed_binary | `types_text`, `text_forms` |
 | 1.5, 3.3 | logical type uuid | `types_text`, `lanes` |
 | 3.3 | timestamp unit s | `types_times`, `no_discovery` |
-| 3.3 | timestamp unit ms | `types_times`, `book_flat`, `windows_and_rows` |
+| 3.3 | timestamp unit ms | `types_times`, `book_flat`, `book_empty_messages`, `book_gaps` and 1 more |
 | 3.3 | timestamp unit us | `types_times`, `saved_plan` |
 | 3.3 | timestamp unit ns | `types_times` |
 | 3.3 | timestamp zone | `types_times` |
@@ -152,20 +155,20 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | 1.6 | UUID spelling upper | `text_forms` |
 | 1.6 | UUID spelling hex_lower | `text_forms` |
 | 1.6 | UUID spelling hex_upper | `text_forms` |
-| 3.1 | prefix flag 0x01 (child axis) | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
+| 3.1 | prefix flag 0x01 (child axis) | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
 | 3.1 | prefix flag 0x02 (metadata) | `notes_and_metadata` |
-| 3.1.1 | notes area | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 27 more |
-| 3.1.1 | notes line time | `types_times`, `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 10 more |
-| 3.1.1 | notes line book | `book_flat`, `book_no_time_no_snapshot`, `book_from_plan` |
-| 3.1.2 | plan text | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 26 more |
+| 3.1.1 | notes area | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 30 more |
+| 3.1.1 | notes line time | `types_times`, `book_flat`, `book_empty_messages`, `book_gaps` and 12 more |
+| 3.1.1 | notes line book | `book_flat`, `book_gaps`, `book_no_time_no_snapshot`, `book_from_plan` |
+| 3.1.2 | plan text | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 29 more |
 | 3.1.2 | plan text empty (L = 0, small profile) | `profile_small` |
 | 3.2 | profile fast | `profile_fast` |
-| 3.2 | profile default | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 25 more |
+| 3.2 | profile default | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 28 more |
 | 3.2 | profile small | `profile_small` |
 | 3.2 | metadata entries | `notes_and_metadata` |
 | 3.2, 7.9 | book_flags no snapshot | `book_no_time_no_snapshot` |
 | 3.2, 7.9 | book_flags no time | `book_no_time_no_snapshot` |
-| 3.7 | several blocks | `follow_forms`, `omit_when_zero`, `lanes_small_blocks`, `dictionary_chunks` and 7 more |
+| 3.7 | several blocks | `follow_forms`, `omit_when_zero`, `lanes_small_blocks`, `dictionary_chunks` and 9 more |
 | 4.4 | null lane | `types_integers`, `types_floats`, `types_times`, `types_text` and 6 more |
 | 4.4 | nulls in-band (special code 1) | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 10 more |
 | 4.5 | omit flags byte 0 | `omit_when_zero` |
@@ -176,8 +179,8 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | 4.6 | exceptions of an INT64 column (high words) | `types_decimals` |
 | 4.6 | exceptions of a text form (dictionary ids) | `text_forms` |
 | 4.3, 5.1 | FOLLOW block form 0 | `follow_forms` |
-| 4.3, 5.1 | FOLLOW block form 1 | `follow_forms`, `book_flat`, `book_from_plan` |
-| 4.3, 5.1 | FOLLOW block form 2 | `predictors_stated`, `follow_forms`, `book_flat`, `book_from_plan` |
+| 4.3, 5.1 | FOLLOW block form 1 | `follow_forms`, `book_flat`, `book_empty_messages`, `book_from_plan` |
+| 4.3, 5.1 | FOLLOW block form 2 | `predictors_stated`, `follow_forms`, `book_flat`, `book_empty_messages` and 2 more |
 | 4.3, 5.1 | FOLLOW block form 3 | `follow_forms` |
 | 4.3, 5.1 | reference shift 0 | `types_integers`, `types_floats`, `types_times`, `types_text` and 3 more |
 | 4.3, 5.1 | reference shift not 0 | `types_times`, `predictors_stated` |
@@ -193,48 +196,48 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | 4.3, 5.1 | FLOAT_EXPR expression 9 | `float_expressions` |
 | 4.3, 5.1 | FLOAT_EXPR expression 10 | `float_expressions` |
 | 4.3, 5.1 | FLOAT_EXPR expression 11 | `float_expressions` |
-| 5.1 | pred_op 0 RAW | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 24 more |
-| 5.1 | pred_op 1 STEP | `types_integers`, `types_floats`, `types_times`, `text_forms` and 12 more |
+| 5.1 | pred_op 0 RAW | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 25 more |
+| 5.1 | pred_op 1 STEP | `types_integers`, `types_floats`, `types_times`, `text_forms` and 15 more |
 | 5.1 | pred_op 2 GRID | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 6 more |
 | 5.1 | pred_op 3 SIGNED_STEP | `predictors_stated` |
-| 5.1 | pred_op 4 FLIP | `types_text`, `predictors_stated` |
+| 5.1 | pred_op 4 FLIP | `types_text`, `predictors_stated`, `book_gaps` |
 | 5.1 | pred_op 5 DIFF | `types_times`, `types_text`, `predictors_stated`, `omit_when_zero` and 1 more |
 | 5.1 | pred_op 6 DIFF_PREV | `types_integers`, `types_floats`, `types_times`, `predictors_stated` |
 | 5.1 | pred_op 7 CLAMP_HI | `predictors_stated` |
 | 5.1 | pred_op 8 CLAMP_LO | `predictors_stated` |
 | 5.1 | pred_op 9 PRODUCT | `predictors_stated` |
-| 5.1 | pred_op 10 LADDER | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
-| 5.1 | pred_op 11 STATE | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
+| 5.1 | pred_op 10 LADDER | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
+| 5.1 | pred_op 11 STATE | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
 | 5.1 | pred_op 12 KEY_STEP | `predictors_stated` |
 | 5.1 | pred_op 13 KEY_STATE | `predictors_stated` |
 | 5.1 | pred_op 14 DELTA_DIFF | `predictors_stated` |
 | 5.1 | pred_op 15 FLOAT_EXPR | `float_expressions` |
-| 5.1 | pred_op 16 FOLLOW | `predictors_stated`, `follow_forms`, `book_flat`, `book_from_plan` |
-| 5.2 | ctx_mode 0 NONE | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 26 more |
+| 5.1 | pred_op 16 FOLLOW | `predictors_stated`, `follow_forms`, `book_flat`, `book_empty_messages` and 2 more |
+| 5.2 | ctx_mode 0 NONE | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 29 more |
 | 5.2 | ctx_mode 1 ZERO2 | `contexts` |
 | 5.2 | ctx_mode 2 DT6 | `types_integers`, `contexts` |
 | 5.2 | ctx_mode 3 DT_FLIP4 | `contexts` |
 | 5.2 | ctx_mode 4 SIGN3 | `contexts` |
-| 5.2 | ctx_mode 5 DEPTH8 | `contexts`, `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls` and 3 more |
+| 5.2 | ctx_mode 5 DEPTH8 | `contexts`, `book_flat`, `book_empty_messages`, `book_gaps` and 5 more |
 | 5.2 | ctx_mode 6 PRICE_PATH5 | `types_times`, `contexts` |
 | 5.2, 6.6 | ZERO2 classes in a coded lane | `contexts` |
 | 5.2, 6.6 | DT6 classes in a coded lane | `types_integers`, `contexts` |
 | 5.2, 6.6 | DT_FLIP4 classes in a coded lane | `contexts` |
 | 5.2, 6.6 | SIGN3 classes in a coded lane | `contexts` |
-| 5.2, 6.6 | DEPTH8 classes in a coded lane | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
+| 5.2, 6.6 | DEPTH8 classes in a coded lane | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
 | 5.2, 6.6 | PRICE_PATH5 classes in a coded lane | `types_times`, `contexts` |
 | 5.3 | column flag unsigned | `types_integers`, `types_floats`, `float_expressions`, `lanes` and 2 more |
 | 5.3 | column flag nullable | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 13 more |
 | 5.3 | column flag omit_when_zero | `omit_when_zero`, `book_flat` |
 | 5.3 | column flag shift_m1 | `omit_when_zero`, `book_flat` |
-| 5.3 | column flag snap_clear | `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` and 1 more |
+| 5.3 | column flag snap_clear | `book_flat`, `book_empty_messages`, `book_gaps`, `book_wide_fold_nulls` and 3 more |
 | 5.3 | column flag exceptions | `types_floats`, `types_decimals`, `text_forms`, `windows_and_rows` |
 | 5.3 | column flag f32 | `types_floats`, `float_expressions`, `lanes`, `time_float32` |
-| 6.1 | lane mode L_EMPTY | `follow_forms`, `lanes_small_blocks`, `book_flat` |
-| 6.1 | lane mode L_CONST | `types_times`, `types_text`, `text_forms`, `predictors_stated` and 15 more |
+| 6.1 | lane mode L_EMPTY | `follow_forms`, `lanes_small_blocks`, `book_flat`, `book_empty_messages` and 1 more |
+| 6.1 | lane mode L_CONST | `types_times`, `types_text`, `text_forms`, `predictors_stated` and 18 more |
 | 6.1 | lane mode L_SPARSE | `contexts`, `lanes`, `dictionary_chunks` |
-| 6.1 | lane mode L_RAW64 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 6 more |
-| 6.1 | lane mode L_CDE | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 26 more |
+| 6.1 | lane mode L_RAW64 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 8 more |
+| 6.1 | lane mode L_CDE | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 29 more |
 | 6.1 | lane mode L_RLE | `types_floats`, `text_forms`, `predictors_stated`, `lanes` and 2 more |
 | 6.1 | lane mode L_SPLIT | `float_expressions`, `lanes` |
 | 6.2 | L_SPARSE with contexts (nc > 1) | `contexts` |
@@ -243,46 +246,46 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | 6.9 | L_SPLIT B = 23 | `lanes` |
 | 6.9 | L_SPLIT B = 52 | `float_expressions`, `lanes` |
 | 6.10 | L_RAW64 with special codes | `lanes_small_blocks` |
-| 6.3 | CDE flag CF_UNSIGNED | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 24 more |
-| 6.3 | CDE flag CF_SENTINEL | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 10 more |
-| 6.3 | CDE flag CF_DECIMAL | `types_integers`, `types_floats`, `types_times`, `types_text` and 12 more |
-| 6.3 | CDE flag CF_SUB2 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 26 more |
+| 6.3 | CDE flag CF_UNSIGNED | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 27 more |
+| 6.3 | CDE flag CF_SENTINEL | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 12 more |
+| 6.3 | CDE flag CF_DECIMAL | `types_integers`, `types_floats`, `types_times`, `types_text` and 14 more |
+| 6.3 | CDE flag CF_SUB2 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 29 more |
 | 6.3 | CDE flag CF_COPY | `lanes` |
-| 6.3 | CDE common divisor g > 1 | `types_text`, `book_flat`, `book_from_plan`, `time_float64` and 5 more |
-| 6.3 | CDE escape with a decimal exponent | `types_floats`, `types_times`, `types_text`, `text_forms` and 8 more |
-| 6.4 | coder CODER_SHUF32 | `predictors_stated`, `lanes`, `saved_plan`, `profile_small` |
-| 6.4 | coder CODER_IL32 | `types_floats`, `predictors_stated`, `contexts`, `lanes` and 9 more |
-| 6.4 | coder CODER_STATIC | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 22 more |
+| 6.3 | CDE common divisor g > 1 | `types_text`, `book_flat`, `book_empty_messages`, `book_from_plan` and 6 more |
+| 6.3 | CDE escape with a decimal exponent | `types_floats`, `types_times`, `types_text`, `text_forms` and 10 more |
+| 6.4 | coder CODER_SHUF32 | `predictors_stated`, `lanes`, `dictionary_lz`, `saved_plan` and 1 more |
+| 6.4 | coder CODER_IL32 | `types_floats`, `predictors_stated`, `contexts`, `lanes` and 10 more |
+| 6.4 | coder CODER_STATIC | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 24 more |
 | 6.4 | coder single symbol | `lanes`, `notes_and_metadata` |
-| 6.4 | CODER_SHUF32 cold stream CODER_IL32 | `lanes` |
-| 6.4 | CODER_SHUF32 cold stream CODER_STATIC | `predictors_stated`, `lanes`, `saved_plan`, `profile_small` |
+| 6.4 | CODER_SHUF32 cold stream CODER_IL32 | `lanes`, `dictionary_lz` |
+| 6.4 | CODER_SHUF32 cold stream CODER_STATIC | `predictors_stated`, `lanes`, `dictionary_lz`, `saved_plan` and 1 more |
 | 6.4 | CODER_SHUF32 cold stream single symbol | **not covered** |
 | 6.6 | CODER_IL32 with contexts | `contexts`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` |
 | 6.6 | CODER_IL32 over more than 256 symbols | `lanes_wide_alphabet` |
-| 7.1 | book type 1 (key_mode) | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
-| 7.1 | two groups | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
-| 7.4 | starting book not empty | `book_flat`, `book_from_plan` |
-| 7.4 | level_width 16 | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
+| 7.1 | book type 1 (key_mode) | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
+| 7.1 | two groups | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
+| 7.4 | starting book not empty | `book_flat`, `book_empty_messages`, `book_gaps`, `book_from_plan` |
+| 7.4 | level_width 16 | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
 | 7.4 | level_width 32 | **not covered** |
-| 7.5 | level_mode 2 | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nan`, `book_wide_fold_full` and 1 more |
+| 7.5 | level_mode 2 | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 3 more |
 | 7.5 | level_mode 3 | `book_wide_fold_nulls` |
 | 7.6 | several STATE columns | `book_from_plan` |
-| 3.3, 7.9 | role price | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
-| 3.3, 7.9 | role quantity | `book_flat`, `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan` and 2 more |
-| 3.3, 7.9 | role snapshot flag | `book_flat`, `book_from_plan` |
-| 3.3, 7.9 | role message column | `book_flat` |
+| 3.3, 7.9 | role price | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
+| 3.3, 7.9 | role quantity | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 4 more |
+| 3.3, 7.9 | role snapshot flag | `book_flat`, `book_empty_messages`, `book_gaps`, `book_from_plan` |
+| 3.3, 7.9 | role message column | `book_flat`, `book_empty_messages` |
 | 3.3, 7.9 | role level field | `book_from_plan` |
-| 3.3, 7.9 | role clear flag | `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` and 1 more |
-| 3.3, 7.9 | role time | `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` and 1 more |
-| 3.3, 7.9 | role bit hidden (0x80) | `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` and 1 more |
+| 3.3, 7.9 | role clear flag | `book_flat`, `book_empty_messages`, `book_gaps`, `book_wide_fold_nulls` and 3 more |
+| 3.3, 7.9 | role time | `book_flat`, `book_empty_messages`, `book_gaps`, `book_wide_fold_nulls` and 3 more |
+| 3.3, 7.9 | role bit hidden (0x80) | `book_flat`, `book_empty_messages`, `book_gaps`, `book_wide_fold_nulls` and 3 more |
 | 3.3, 7.9 | role bit found (0x40) | `book_flat`, `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` |
-| 7.9 | derived column: side | `book_flat`, `book_no_time_no_snapshot`, `book_from_plan` |
+| 7.9 | derived column: side | `book_flat`, `book_empty_messages`, `book_gaps`, `book_no_time_no_snapshot` and 1 more |
 | 7.9 | derived column: level value | `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` |
 | 7.9 | derived side or level found (0x40) | `book_no_time_no_snapshot`, `book_wide_fold_nulls`, `book_wide_fold_nan`, `book_wide_fold_full` |
 | 7.9 | level value missing null | `book_wide_fold_nulls` |
 | 7.9 | level value missing nan | `book_wide_fold_nan` |
 | 7.9 | level value missing none | `book_wide_fold_full` |
-| 8.2 | dictionary record | `types_text`, `text_forms`, `dictionary_chunks`, `book_from_plan` and 2 more |
+| 8.2 | dictionary record | `types_text`, `text_forms`, `dictionary_chunks`, `dictionary_lz` and 3 more |
 | 8.2 | empty dictionary record | `text_forms` |
 | 8.3 | dictionary byte_mode 0 | `types_text`, `text_forms`, `dictionary_chunks`, `book_from_plan` and 2 more |
 | 8.3 | dictionary byte_mode 1 | `dictionary_chunks` |

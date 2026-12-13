@@ -304,6 +304,50 @@ array clear_index <u4 2848 0
 array value:qty <u4 2848 72
 array value_start:qty <u4 2920 64
 end
+case book_empty_messages write_book
+options 4 16 1 - -
+rel 1 0 7473 - - 0
+rel 3 1 73696465 - - 0
+rel 3 2 7072696365 - - 0
+rel 3 3 717479 - - 0
+rel 3 4 69735f736e617073686f74 - - 0
+rel 3 5 736571 - - 0
+input book_empty_messages/input.bin 80 6
+col 7473 timestamp ms plain - 0 0 0 0 0 - 0 0 640 - - - - 0
+col 73696465 string - plain - 0 0 0 0 0 - 3 640 231 872 10 888 324 4
+col 7072696365 float64 - plain - 0 0 0 0 0 - 3 1216 640 1856 10 - - 0
+col 717479 int64 - plain - 0 0 0 0 0 - 3 1872 640 2512 10 - - 0
+col 69735f736e617073686f74 bool - plain - 0 0 0 0 0 - 0 2528 10 - - - - 0
+col 736571 int64 - plain - 0 0 0 0 0 - 0 2544 640 - - - - 0
+aura book_empty_messages/file.aura
+expected input
+end
+case book_gaps write_book
+options 4 16 1 - -
+rel 1 0 7473 - - 0
+rel 3 1 73696465 - - 0
+rel 3 2 7072696365 - - 0
+rel 3 3 717479 - - 0
+rel 3 4 69735f736e617073686f74 - - 0
+rel 3 10 676170 - - 0
+input book_gaps/input.bin 102 6
+col 7473 timestamp ms plain - 0 0 0 0 0 - 0 0 816 - - - - 0
+col 73696465 string - plain - 0 0 0 0 0 - 0 816 306 - - 1128 412 4
+col 7072696365 float64 - plain - 0 0 0 0 0 - 0 1544 816 - - - - 0
+col 717479 int64 - plain - 0 0 0 0 0 - 0 2360 816 - - - - 0
+col 69735f736e617073686f74 bool - plain - 0 0 0 0 0 - 0 3176 13 - - - - 0
+col 676170 bool - plain - 0 0 0 0 0 - 0 3192 13 - - - - 0
+aura book_gaps/file.aura
+expected input
+end
+case dictionary_lz write
+options 0 65536 1 - -
+input dictionary_lz/input.bin 3000 2
+col 6b int64 - plain - 0 0 0 0 0 - 0 0 24000 - - - - 0
+col 7061796c6f6164 string - plain - 0 0 0 0 0 - 0 24000 369292 - - 393296 12004 4
+aura dictionary_lz/file.aura
+expected input
+end
 case book_no_time_no_snapshot write_book
 options 5 65536 1 - -
 rel 3 2 7078 - - 0

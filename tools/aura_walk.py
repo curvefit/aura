@@ -531,11 +531,18 @@ def walk(data: bytes) -> dict[str, Any]:
         while body.p < body.end:
             n = body.uv()
             bm = body.u8()
-            if not 1 <= n <= 65536 or bm > 1:
+            if not 1 <= n <= 65536 or bm > (2 if ver == 12 else 1):
                 raise WalkError(f"dictionary chunk n {n} byte_mode {bm}")
             w.add(f"dictionary byte_mode {bm}")
-            for what in ("prefix", "len_delta", "suffix"):
-                w.lane(body, 1, f"dictionary {what} of {c['name']}")
+            if bm == 2:  # Format 1.1: LZ sequences (8.3)
+                for what in ("prefix", "len_delta"):
+                    w.lane(body, 1, f"dictionary {what} of {c['name']}")
+                body.uv()  # nseq
+                for what in ("ll", "ml", "of", "lit"):
+                    w.lane(body, 1, f"dictionary lz {what} of {c['name']}")
+            else:
+                for what in ("prefix", "len_delta", "suffix"):
+                    w.lane(body, 1, f"dictionary {what} of {c['name']}")
             nchunks += 1
             seen += n
         if seen != cnt:

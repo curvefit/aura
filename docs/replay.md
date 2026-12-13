@@ -39,6 +39,12 @@ read, is the unit: each block starts from its own book and numbering.
 result as a list of clears per block, so a consumer never needs the snapshot rule: apply the group's rows, then
 its clears.
 
+**Gaps (Format 1.1).** In a book with a gap column (SPEC 7.10) the first message after a gap in the recording clears
+the book like an empty snapshot (its clears are in the list), and the book stays unknown until the next snapshot
+message. The message columns carry a hidden flag per group, `_book_unknown`; Python gives it as
+`read(path, replay=True)["unknown"]` (one value per group, `None` for a book without gaps). A consumer that keeps a
+book should not trust its tops while that flag is set; the depth view gives no levels for those messages.
+
 ## Replaying them
 
 ```
