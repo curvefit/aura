@@ -39,6 +39,8 @@ section 10). This release reads both.
 - **Windows:** a written file kept the hidden attribute of the temporary file it was written as, so it did not show
   in Explorer and `open(path, "wb")` (and other programs replacing it) failed with "access denied". It is cleared
   before the rename.
+- An error message that quotes the one before it (a book's saved plan, join, repair) was formatted into the buffer
+  it read from: on aarch64 its prefix came out repeated and the reason was cut off.
 
 ## 1.0.0
 

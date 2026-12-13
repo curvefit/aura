@@ -12,11 +12,16 @@ static _Thread_local char g_last_error[1024];
 
 const char *aura_last_error(void) { return g_last_error; }
 
+/* the message may quote the one before it (terr(rc, "cannot join '%s': %s", path, g_last_error)): it is formatted
+   apart and then copied, since vsnprintf into the buffer it reads from is undefined (on aarch64 glibc the prefix
+   came out repeated and the reason was cut off) */
 static int terr(int rc, const char *fmt, ...) {
+    char msg[sizeof(g_last_error)];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_last_error, sizeof(g_last_error), fmt, ap);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
+    memcpy(g_last_error, msg, sizeof(msg));
     return rc;
 }
 

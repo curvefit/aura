@@ -106,5 +106,20 @@ def test_join_refuses_files_coded_differently_or_damaged(tmp_path):
     raw[600] ^= 0xFF  # a byte of the first block
     bad = str(tmp_path / "bad.aura")
     open(bad, "wb").write(bytes(raw))
-    with pytest.raises(aura.AuraError, match="damaged"):
+    with pytest.raises(aura.AuraError, match="damaged") as e:
         aura.join(None, [p1, bad])
+    assert str(e.value).count("cannot join") == 1  # the reason is quoted once, not the prefix again
+
+
+def test_a_long_path_keeps_the_reason(tmp_path):
+    # the message quotes the open's own error: with a long path the reason still ends it
+    d = tmp_path / ("d" * 120) / ("e" * 120)
+    d.mkdir(parents=True)
+    p1, bad = str(d / "a.aura"), str(d / "bad.aura")
+    aura.write(p1, day(0, "buy"), block_size=8192)
+    raw = bytearray(open(p1, "rb").read())
+    raw[600] ^= 0xFF
+    open(bad, "wb").write(bytes(raw))
+    with pytest.raises(aura.AuraError) as e:
+        aura.join(None, [p1, bad])
+    assert str(e.value).count("cannot join") == 1 and str(e.value).endswith("damaged"), str(e.value)
