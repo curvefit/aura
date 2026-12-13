@@ -135,3 +135,53 @@ fn arrow_scanner_order_book_depth() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn arrow_scanner_depth_of_a_book_with_gaps() {
+    use arrow_array::BooleanArray;
+    let dir = tmp_dir("gaps");
+    let p = dir.join("gaps.aura");
+    // 1 snapshot, 2 the first message after a gap, 3 a snapshot
+    let batch = Batch::new(vec![
+        ("ts", Column::Int64(vec![1, 1, 2, 3, 3])),
+        ("side", Column::strings(["bid", "ask", "bid", "bid", "ask"])),
+        ("price", Column::Int64(vec![90, 110, 85, 95, 100])),
+        ("qty", Column::Int64(vec![1, 1, 4, 3, 3])),
+        (
+            "is_snapshot",
+            Column::Bool(vec![true, true, false, true, true]),
+        ),
+        ("gap", Column::Bool(vec![false, false, true, false, false])),
+    ])
+    .unwrap();
+    let opts = WriteOptions::new().time_column("ts").book(
+        aura::Book::new()
+            .side("side")
+            .price("price")
+            .qty("qty")
+            .snapshot("is_snapshot")
+            .gap("gap"),
+    );
+    write_with(&p, &batch, &opts).unwrap();
+    let f = File::open(&p).unwrap();
+    let schema = file_arrow_schema(&f, Some(1)).unwrap();
+    let names: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
+    assert_eq!(names.last().unwrap(), "book_unknown");
+    let mut scan_opts = ArrowScanOptions::new();
+    scan_opts.depth = Some(1);
+    let scanner = AuraArrowScanner::try_new(vec![p], schema, scan_opts).unwrap();
+    let batches: Vec<_> = scanner.collect::<aura::Result<Vec<_>>>().unwrap();
+    let b = &batches[0];
+    let unknown = b
+        .column(b.num_columns() - 1)
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .unwrap();
+    assert_eq!(
+        (0..unknown.len())
+            .map(|i| unknown.value(i))
+            .collect::<Vec<_>>(),
+        [false, true, false]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

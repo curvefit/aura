@@ -115,6 +115,15 @@ pub fn file_arrow_schema(file: &File, depth: Option<usize>) -> Result<SchemaRef>
         for name in ["bid_px", "bid_qty", "ask_px", "ask_qty"] {
             fields.push(Field::new(name, list_dt.clone(), false));
         }
+        /* a book with gaps (Format 1.1): whether each message's book is unknown */
+        let gaps = sc_ref
+            .columns
+            .iter()
+            .take(sc_ref.num_columns as usize)
+            .any(|c| c.role & ffi::AURA_ROLE_MASK == ffi::AURA_ROLE_UNKNOWN);
+        if gaps {
+            fields.push(Field::new("book_unknown", DataType::Boolean, false));
+        }
         return Ok(Arc::new(Schema::new(fields)));
     }
 
