@@ -555,6 +555,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_plan_work.argtypes = [POINTER(ctypes.c_uint64)]
     lib.aura_plan_work.restype = None
     lib.aura_free.argtypes = [c_void_p]
+    lib.aura_join.argtypes = [c_char_p, POINTER(c_char_p), c_uint32, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_join.restype = c_int
     lib.aura_free.restype = None
 
     lib.aura_strerror.argtypes = [c_int]

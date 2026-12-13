@@ -135,8 +135,10 @@ __all__ = [
     "Writer",
     "attachments",
     "canonical_content_hash",
+    "append",
     "edit_notes",
     "info",
+    "join",
     "plan",
     "port",
     "read",
@@ -811,6 +813,40 @@ def plan(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> str
         finally:
             f.lib.aura_free(p)
         return _take_text(f.lib, t)
+
+
+def join(out: str | os.PathLike[str] | None, inputs: Sequence[str | os.PathLike[str]]) -> bytes | None:
+    """Join Aura files into one, block by block: every read of the result gives the rows of the files one after
+    the other (``aura.join("month.aura", sorted(daily_files))``).
+
+    The files must be coded alike: the same saved plan (``aura.plan``) and metadata, as files written with
+    ``plan=aura.plan(first)`` are; write the others that way first if they are not. Blocks are copied byte for byte,
+    nothing is re-encoded, except the blocks of a later file whose text column numbers its values differently from
+    the merged dictionary (a table; for an order book that is an error). The result is written like any file (a
+    hidden temporary file renamed over ``out``), so ``out`` may be one of the inputs; ``out=None`` returns the bytes.
+    Files with attachments are refused.
+    """
+    lib = load_lib()
+    paths = [os.fsencode(os.fspath(p)) for p in inputs]
+    if not paths:
+        raise ValueError("join needs at least one file")
+    arr = (c_char_p * len(paths))(*paths)
+    buf, n = c_void_p(), ctypes.c_int64()
+    rc = lib.aura_join(None if out is None else os.fsencode(os.fspath(out)), arr, len(paths), byref(buf), byref(n))
+    if rc != 0:
+        raise _core_error(rc)
+    if out is not None:
+        return None
+    try:
+        return ctypes.string_at(buf, n.value)
+    finally:
+        lib.aura_free(buf)
+
+
+def append(path: str | os.PathLike[str], *more: str | os.PathLike[str]) -> None:
+    """Append Aura files to the file at ``path`` block by block (``aura.join(path, [path, *more])``): the file is
+    replaced by the joined one in one step, so a reader sees the old file or the whole new one."""
+    join(path, [path, *more])
 
 
 def edit_notes(path: str | os.PathLike[str], *, description: str | None) -> None:

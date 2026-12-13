@@ -594,6 +594,63 @@ pub fn edit_notes(path: impl AsRef<Path>, description: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// Join Aura files into one, block by block: every read of the result gives the rows of the files one after the
+/// other. The files must be coded alike (the same saved plan, [`File::plan`], and the same metadata: write the
+/// others with [`WriteOptions::plan`](crate::WriteOptions::plan) of the first). Blocks are copied byte for byte,
+/// nothing is re-encoded, except the blocks of a later file whose text column numbers its values differently from
+/// the merged dictionary (a table; for an order book that is an error). The result is written like any file (a
+/// hidden temporary file renamed over `out`), so `out` may be one of `inputs`. Files with attachments are refused.
+pub fn join<P: AsRef<Path>>(out: impl AsRef<Path>, inputs: &[P]) -> Result<()> {
+    let out = out.as_ref();
+    join_impl(Some(out), inputs).map_err(|e| e.with_path(out))?;
+    Ok(())
+}
+
+/// [`join`] into memory: the joined file's bytes.
+pub fn join_to_vec<P: AsRef<Path>>(inputs: &[P]) -> Result<Vec<u8>> {
+    join_impl(None, inputs)
+}
+
+/// Append Aura files to the file at `path` block by block (`join(path, [path, more...])`): the file is replaced by
+/// the joined one in one step.
+pub fn append<P: AsRef<Path>>(path: impl AsRef<Path>, more: &[P]) -> Result<()> {
+    let path = path.as_ref();
+    let mut all: Vec<&Path> = vec![path];
+    all.extend(more.iter().map(|p| p.as_ref()));
+    join(path, &all)
+}
+
+fn join_impl<P: AsRef<Path>>(out: Option<&Path>, inputs: &[P]) -> Result<Vec<u8>> {
+    if inputs.is_empty() {
+        return Err(Error::custom("join needs at least one file"));
+    }
+    let cins = inputs
+        .iter()
+        .map(|p| path_cstring(p.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let ptrs: Vec<*const std::ffi::c_char> = cins.iter().map(|c| c.as_ptr()).collect();
+    let cout = out.map(path_cstring).transpose()?;
+    let (mut buf, mut len) = (ptr::null_mut(), 0i64);
+    let rc = unsafe {
+        ffi::aura_join(
+            cout.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+            ptrs.as_ptr(),
+            ptrs.len() as u32,
+            &mut buf,
+            &mut len,
+        )
+    };
+    if rc != ffi::AURA_OK {
+        return Err(last(rc));
+    }
+    if buf.is_null() {
+        return Ok(Vec::new());
+    }
+    let v = unsafe { std::slice::from_raw_parts(buf, len as usize) }.to_vec();
+    unsafe { ffi::aura_free(buf as *mut std::ffi::c_void) };
+    Ok(v)
+}
+
 impl Drop for File {
     fn drop(&mut self) {
         if !self.ptr.is_null() {

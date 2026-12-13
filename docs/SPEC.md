@@ -593,6 +593,27 @@ process shrinks after it was mapped makes a read of a page past the new end rais
 `mmap`; the reader does not try to guard against it). `aura_file_open_mem` takes a buffer the caller owns and
 keeps stable.
 
+### 3.12 Joining files block by block
+
+Nothing in a block depends on the blocks before it (1.4: predictor state, an order book's level table and starting
+book are the block's own) or on where it lies in the file (3.5: the directory is the only index; the level-table
+bound of 7.4 only grows with the child rows before a block). So a file can be made of the blocks of other files.
+`aura_join` (Python `aura.join` / `aura.append`, Rust `join` / `append`, `aura join` / `aura append`) writes files
+`F0, F1, ...` as one file whose every read gives the rows of their reads one after the other:
+
+- the files must be coded alike: equal saved plans (5.5, which leave out a fact of the rows such as
+  `AURA_BOOK_EMPTY_ROWS`) and equal metadata; files with attachments (3.8) are refused;
+- the header is `F0`'s, with `AURA_BOOK_EMPTY_ROWS` when any file has it (and so the version it needs);
+- each dictionary (8) is merged: `F0`'s entries, then the entries of `F1` not in it, in `F1`'s order, and so on;
+- the blocks follow in file order, each copied byte for byte with its checksum, row counts and time range, except
+  where a file's dictionary of a column is not the start of the merged one in the same order: that file's blocks are
+  decoded and coded again with the same column descriptions, their ids mapped (a table; an order book is refused,
+  since a book block's starting book would have to be carried over), one block for each;
+- a block whose checksum does not hold is an error.
+
+An order book joined this way starts every file's book where that file's book started (each block from its own
+starting book), so a depth view of the joined file is the depth views of the files one after the other.
+
 ---
 
 ## 4. Block body

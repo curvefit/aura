@@ -25,6 +25,8 @@ Commands:
   notes show <file>            Print the notes area: the 512 bytes of text at the start of the file
   notes edit <file> --description TEXT
                                Rewrite the notes area in place with a new description (nothing else changes)
+  join <out> <in>...           Join files coded alike into <out>, block by block (no re-encoding)
+  append <file> <in>...        Append files to <file> block by block (it is replaced in one step)
   help                         Show this help
 
 Options:
@@ -178,6 +180,23 @@ fn run(args: &[OsString]) -> CliResult {
         Some("write") => write_cmd(rest, false),
         Some("suggest") => write_cmd(rest, true),
         Some("port") => port_cmd(rest),
+        Some("join") | Some("append") => {
+            if rest.len() < 2 {
+                return Err(usage_error(format!(
+                    "'{}' needs a file and at least one file to add",
+                    cmd.to_string_lossy()
+                )));
+            }
+            let first = std::path::PathBuf::from(&rest[0]);
+            let ins: Vec<std::path::PathBuf> =
+                rest[1..].iter().map(std::path::PathBuf::from).collect();
+            if cmd == "join" {
+                aura::join(&first, &ins)?;
+            } else {
+                aura::append(&first, &ins)?;
+            }
+            Ok(())
+        }
         Some("revert") => revert_cmd(rest),
         Some("plan") => match rest.first().and_then(|a| a.to_str()) {
             Some("export") => {

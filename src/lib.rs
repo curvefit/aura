@@ -108,8 +108,8 @@ pub use port_revert::{
     PortOptions, PortReport, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
 };
 pub use read::{
-    edit_notes, read, AttachmentInfo, BlockInfo, DepthBook, File, FilterValue, ReadBuilder,
-    StrDict, TimeBound, TimeValue, MAX_DEPTH,
+    append, edit_notes, join, join_to_vec, read, AttachmentInfo, BlockInfo, DepthBook, File,
+    FilterValue, ReadBuilder, StrDict, TimeBound, TimeValue, MAX_DEPTH,
 };
 pub use replay::{
     Indexes, Replay, ReplayBlock, ReplayBook, Sizes, Step, Step64, StepV, Tops, Value,

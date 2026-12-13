@@ -1337,6 +1337,20 @@ AURA_API const char *aura_code_name(int what, int code);
 /* *text -> the AURA_NOTES_BYTES bytes as they are in the file (not NUL-terminated; valid until aura_file_close).
    AURA_OK, or AURA_ERR_CRC when the block's own checksum line is missing or wrong (the bytes are still given). */
 AURA_API int aura_file_notes(const AuraFile *f, const char **text, uint32_t *len);
+
+/* ---- Joining files block by block (docs/SPEC.md 3.12) ----------------------------------------------------------
+   aura_join writes the files in_paths[0 .. n_in) one after the other as one file: every read of it gives the rows of
+   the files' reads one after the other (an order book: each block starts from its own starting book, so each file's
+   book starts where it started). The files must be coded alike (the same saved plan, aura_file_plan, and the same
+   metadata) and hold no attachments. Their blocks are copied byte for byte with their checksums, nothing re-encoded,
+   except where a text column's dictionary of a later file numbers its values differently from the merged dictionary
+   (the entries of the first file, then the new entries of each later file in its order): such a file's blocks are
+   decoded and coded again with the same plan (a table; an order book is refused). A damaged block (its checksum)
+   is an error. out_path: the joined file, written like any file of the writer (a hidden temporary file renamed over
+   the path at the end, so out_path may be one of the inputs: an append); NULL: in memory, *out_buf (free it with
+   aura_free) and *out_len. The notes area takes the first file's description. */
+AURA_API int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, uint8_t **out_buf,
+                       int64_t *out_len);
 /* The value of the notes line `key: value` ("description", "rows", "time", "plan", ...; not NUL-terminated, without
    the line break), or AURA_ERR_NOT_FOUND. The notes are for people: nothing in the core reads them. */
 AURA_API int aura_file_note(const AuraFile *f, const char *key, const char **value, uint32_t *len);

@@ -796,6 +796,13 @@ extern "C" {
         len: *mut u32,
     ) -> c_int;
     pub fn aura_notes_edit(path: *const c_char, description: *const c_char) -> c_int;
+    pub fn aura_join(
+        out_path: *const c_char,
+        in_paths: *const *const c_char,
+        n_in: u32,
+        out_buf: *mut *mut u8,
+        out_len: *mut i64,
+    ) -> c_int;
     pub fn aura_file_plan(f: *const AuraFile, plan: *mut *mut u8, len: *mut i64) -> c_int;
     pub fn aura_writer_plan(w: *const AuraWriter, plan: *mut *mut u8, len: *mut i64) -> c_int;
     pub fn aura_plan_text(plan: *const u8, len: i64, text: *mut *mut c_char) -> c_int;
