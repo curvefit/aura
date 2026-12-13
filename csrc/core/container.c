@@ -4,6 +4,74 @@
    docs/SPEC.md: 3, 8, 10. Included by the unity file csrc/aura.c. */
 
 /* Decode a located record into flat buffers. count / total / body_len were bounds-checked at open. */
+/* A chunk of byte_mode 2 (8.3): its clen bytes written at arena[at ..) from LZ sequences, whose matches reach back
+   into the bytes of the record decoded before them (arena[0 .. at + bytes written so far)). Every length, offset and
+   literal is checked against what is there before it is used. */
+static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, int64_t **buf, int64_t *cap) {
+    const uint64_t nseq = br_uv(r);
+    /* a sequence writes at least DICT_LZ_MIN bytes: no more sequences than that allows */
+    if (r->err || nseq > (uint64_t)clen / DICT_LZ_MIN) return AURA_ERR_CORRUPT;
+    const int64_t ns = (int64_t)nseq, need = 3 * ns + 1;
+    if (need > *cap) {
+        int64_t *nb = (int64_t *)realloc(*buf, sizeof(int64_t) * (size_t)(need > clen ? need : clen));
+        if (!nb) return AURA_ERR_NOMEM;
+        *buf = nb;
+        *cap = need > clen ? need : clen;
+    }
+    int64_t *ll = *buf, *ml = ll + ns + 1, *of = ml + ns;
+    if (dec_lane_int(r, ll, NULL, 0, NULL, 1, ns + 1, NULL) < 0 || dec_lane_int(r, ml, NULL, 0, NULL, 1, ns, NULL) < 0 ||
+        dec_lane_int(r, of, NULL, 0, NULL, 1, ns, NULL) < 0)
+        return AURA_ERR_CORRUPT;
+    int64_t nlit = 0;
+    for (int64_t k = 0; k <= ns; k++) {
+        if (ll[k] < 0 || ll[k] > clen - nlit) return AURA_ERR_CORRUPT;
+        nlit += ll[k];
+    }
+    uint8_t *lit = (uint8_t *)malloc((size_t)(nlit ? nlit : 1));
+    int64_t *lv = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nlit ? nlit : 1));
+    int rc = lit && lv ? AURA_OK : AURA_ERR_NOMEM;
+    if (rc == AURA_OK && dec_lane_int(r, lv, NULL, 0, NULL, 1, nlit, NULL) < 0) rc = AURA_ERR_CORRUPT;
+    for (int64_t k = 0; rc == AURA_OK && k < nlit; k++) {
+        if ((uint64_t)lv[k] > 255) rc = AURA_ERR_CORRUPT;
+        else lit[k] = (uint8_t)lv[k];
+    }
+    int64_t pos = at, li = 0, rep[3] = {1, 4, 8};
+    const int64_t end = at + clen;
+    for (int64_t k = 0; rc == AURA_OK && k <= ns; k++) {
+        if (ll[k] > end - pos) { rc = AURA_ERR_CORRUPT; break; }
+        memcpy(arena + pos, lit + li, (size_t)ll[k]);
+        pos += ll[k];
+        li += ll[k];
+        if (k == ns) break;
+        /* the offset: codes 0 .. 2 repeat one of the last three, else code - 2 is a new one */
+        int64_t o;
+        const int64_t c = of[k];
+        if (c < 0) { rc = AURA_ERR_CORRUPT; break; }
+        if (c < 3) {
+            o = rep[c];
+            for (int64_t q = c; q > 0; q--) rep[q] = rep[q - 1];
+        } else {
+            if (c - 2 > pos) { rc = AURA_ERR_CORRUPT; break; }
+            o = c - 2;
+            rep[2] = rep[1];
+            rep[1] = rep[0];
+        }
+        rep[0] = o;
+        const int64_t m = ml[k];
+        if (m < 0 || m > end - pos - DICT_LZ_MIN || o < 1 || o > pos) { rc = AURA_ERR_CORRUPT; break; }
+        const int64_t mlen = m + DICT_LZ_MIN;
+        const uint8_t *src = arena + pos - o;
+        uint8_t *dst = arena + pos;
+        if (o >= mlen) memcpy(dst, src, (size_t)mlen);
+        else for (int64_t q = 0; q < mlen; q++) dst[q] = src[q]; /* overlapping: a run */
+        pos += mlen;
+    }
+    if (rc == AURA_OK && (pos != end || li != nlit)) rc = AURA_ERR_CORRUPT;
+    free(lit);
+    free(lv);
+    return rc;
+}
+
 static int rdict_decode(RDict *d) {
     int64_t count = d->count, total = d->total;
     int64_t *offs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(count + 1));
@@ -25,7 +93,7 @@ static int rdict_decode(RDict *d) {
     while (done < count) {
         uint64_t n = br_uv(&r);
         uint8_t mode = br_u8(&r);
-        if (r.err || n == 0 || n > DICT_CHUNK_MAX || n > (uint64_t)(count - done) || mode > 1) goto fail;
+        if (r.err || n == 0 || n > DICT_CHUNK_MAX || n > (uint64_t)(count - done) || mode > (d->lz_ok ? 2 : 1)) goto fail;
         if (dec_lane_int(&r, pre, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto fail;
         if (dec_lane_int(&r, len, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto fail;
         /* Resolve lengths and check them all before touching the arena:
@@ -40,6 +108,15 @@ static int rdict_decode(RDict *d) {
             clen += el;
             sb += el - p;
             prev_len = el;
+        }
+        if (mode == 2) { /* LZ sequences over the record's bytes (8.3): no front coding */
+            for (uint64_t j = 0; j < n; j++) if (pre[j]) goto fail;
+            if (rdict_lz(&r, arena, used, clen, &bv, &bv_cap) != AURA_OK) goto fail;
+            int64_t pos = used;
+            for (uint64_t j = 0; j < n; j++) { pos += len[j]; offs[done + (int64_t)j + 1] = pos; }
+            used = pos;
+            done += (int64_t)n;
+            continue;
         }
         if (sb > bv_cap) {
             int64_t *nb = (int64_t *)realloc(bv, sizeof(int64_t) * (size_t)sb);
@@ -270,6 +347,7 @@ static int dict_section_parse(AuraFile *f, const uint8_t *d0, const uint8_t *d1)
     for (uint32_t i = 0; i < ncolumns; i++) {
         if (!col_has_dict(&f->schema.columns[i])) continue;
         RDict *d = &f->dicts[i];
+        d->lz_ok = f->version >= AURA_VERSION_MAX;
         const uint8_t *rec = dr.p;
         uint64_t cnt  = br_uv(&dr);
         if (dr.err) return AURA_ERR_CORRUPT;

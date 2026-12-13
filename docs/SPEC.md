@@ -1842,7 +1842,7 @@ chunk after 65,536 entries (`DICT_CHUNK_MAX`) or once the chunk's suffix bytes r
 | Field | Type | Meaning |
 |---|---|---|
 | `n` | `uv` | Entries in the chunk, `1 ..= 65536` and no more than are left |
-| `byte_mode` | `u8` | `0` raw suffix bytes, `1` suffix bytes as differences |
+| `byte_mode` | `u8` | `0` raw suffix bytes, `1` suffix bytes as differences, Format 1.1: `2` LZ sequences (below) |
 | `prefix_len` | lane of `n` items | `P[j]`: bytes entry `j` shares with entry `j-1` |
 | `len_delta` | lane of `n` items | `D[j] = len(j) - len(j-1)` |
 | `suffix_bytes` | lane of `sum(len(j) - P[j])` items | the bytes `P[j] .. len(j)-1` of each entry, entry after entry |
@@ -1853,6 +1853,29 @@ entry `j` is stored as its value. With `byte_mode = 1`, it is stored as
 `e_j[q] - (q < len(j-1) ? e_{j-1}[q] : 0)`. The writer codes the suffix lane both ways and keeps the
 shorter. All three lanes are integer lanes (section 6) without contexts or special codes; the writer does
 not use copy symbols in them.
+
+**Byte mode 2 (Format 1.1, version 12 only).** The chunk is not front coded (every `P[j]` is 0) and its bytes, the
+entries one after the other (`sum(len(j))` bytes), are stored as LZ sequences instead of the suffix lane:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `nseq` | `uv` | sequences, at most `floor(bytes / 4)` |
+| `ll` | lane of `nseq + 1` items | literal bytes before each sequence, and after the last one |
+| `ml` | lane of `nseq` items | each sequence's match length minus 4 (`DICT_LZ_MIN`) |
+| `of` | lane of `nseq` items | each sequence's offset code |
+| `lit` | lane of `sum(ll)` items | the literal bytes, `0..255` |
+
+The bytes are written in order: `ll[k]` literals, then `ml[k] + 4` bytes copied one by one from `o` bytes back
+(so a copy may overlap what it writes: a run), then after the last sequence `ll[nseq]` literals. A copy reaches back
+into every byte of the record written before it, in earlier chunks too. The offset `o` of code `c`: codes `0 .. 2`
+take the offset `rep[c]` and move it to the front of `rep`; a code `c >= 3` is the offset `c - 2`, which goes to the
+front (`rep[2] = rep[1]`, `rep[1] = rep[0]`). `rep` starts as `1, 4, 8` in every chunk. A reader refuses a negative
+item, an offset of 0 or beyond the bytes written, a length or literal count beyond the chunk's bytes, and a chunk
+whose sequences do not write exactly its bytes. The writer (`lz_encode_chunk`) finds matches with a hash chain over
+the record (at most `LZ_WINDOW` = 16 MiB back, a memory bound of the writer), and keeps byte mode 2 for a chunk only
+when it takes fewer bytes than byte modes 0 and 1; the `fast` profile does not try it. A file with a chunk of byte
+mode 2 has the version byte 12 (the writer sets it at finish, when the dictionaries are coded, as for
+`AURA_BOOK_EMPTY_ROWS`).
 
 ### 8.4 Compression bound and validation
 
@@ -1867,7 +1890,8 @@ At open the reader requires, for each record (`parse_aura_container`):
 - the records consume the section exactly.
 
 When it decodes a record that is not empty (lazily, on first use), the reader requires that `rec_crc32` matches; that every
-chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1`; that every length is `>= 0`, every
+chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1` (`<= 2` in a file of version 12, with the checks of
+byte mode 2 in 8.3); that every length is `>= 0`, every
 `P[j] <= min(len(j-1), len(j))`, the lengths never exceed what is left of `total_bytes` and add up to it
 exactly; that every decoded byte is in `0..255`; and that the chunks consume `body` exactly.
 
@@ -1896,6 +1920,7 @@ a file of version 11 that holds one (`AURA_ERR_CORRUPT`):
 - `book_flags` bit `0x04`, `AURA_BOOK_EMPTY_ROWS`: messages without levels are rows of the table (3.2, 7.9).
 - the column roles `10` (gap flag) and `11` (unknown flag) of a book with gaps (3.3, 7.10).
 - bit `0x80` of a column's or a derived column's `hold` byte: declared not null (3.3).
+- byte mode 2 of a dictionary chunk: LZ sequences (8.3).
 
 A saved plan (5.5) carries the version its coding needs, which a fact of the rows such as `AURA_BOOK_EMPTY_ROWS`
 does not raise. Version 11 freezes Format 1.0 and adds the optional named attachments (3.8, the trailer's

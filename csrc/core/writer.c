@@ -89,16 +89,146 @@ static int wdict_reserve(WDict *d, int64_t add_bytes) {
    bytes either raw (mode 0) or as byte - previous entry's byte at the same position, 0 past its end (mode 1).
    The encoder codes both byte lanes and keeps the smaller. No CF_COPY anywhere: in text, short-distance
    repeats are frequent enough to switch copies on and the copy symbols then cost more than they save. */
-static int wdict_encode(const WDict *d, BufW *out, int profile) {
-    BufW body = {0}, lw0 = {0}, lw1 = {0};
-    int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL;
+/* ---- Byte mode 2 of a dictionary chunk: LZ sequences (docs/SPEC.md 8.3, Format 1.1) ---------------------------
+   The entries of a text column are often long and differ from earlier ones only here and there (the messages of a
+   feed: the same keys, symbols and layouts, other numbers), which front coding against the previous entry alone
+   does not see. A chunk in byte mode 2 stores its bytes as sequences: so many literal bytes, then a copy of so many
+   bytes from so far back in the record's bytes decoded before (any earlier chunk too). The four kinds of numbers go
+   to integer lanes, so the lane coders (6) find their statistics; nothing else models the bytes.
+   The match finder is a hash chain over the record's bytes: LZ_WINDOW back at most (a memory bound of the writer,
+   4 bytes per byte of window; the reader has the whole record and needs no bound), LZ_DEPTH[profile] candidates a
+   position, one step of lazy matching. */
+#define LZ_HASH_BITS 18
+#define LZ_WINDOW    (INT64_C(1) << 24) /* memory bound: 64 MiB of chain for 16 MiB of history */
+static const int LZ_DEPTH[3] = {0, 8, 128}; /* fast: no LZ; default; small */
+
+typedef struct {
+    int64_t *head;    /* per hash of 4 bytes: the last position + 1 (0: none) */
+    int32_t *chain;   /* per position (mod window): how far back the previous position of its hash is (0: none) */
+    int64_t  window;  /* positions the chain holds */
+    int64_t  next;    /* positions [0, next) are in the chain */
+    int      depth;
+} LZState;
+
+static uint32_t lz_hash(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return (v * 2654435761u) >> (32 - LZ_HASH_BITS);
+}
+
+/* Positions [z->next, upto) of b (total bytes in all) into the chain */
+static void lz_insert(LZState *z, const uint8_t *b, int64_t upto, int64_t total) {
+    for (int64_t p = z->next; p < upto && p + 4 <= total; p++) {
+        const uint32_t h = lz_hash(b + p);
+        const int64_t prev = z->head[h] - 1;
+        z->chain[p % z->window] = prev >= 0 && p - prev < z->window ? (int32_t)(p - prev) : 0;
+        z->head[h] = p + 1;
+    }
+    if (upto > z->next) z->next = upto;
+}
+
+/* The longest match for position p (bytes up to lim may be copied) among the chain's candidates: its length (0:
+   none of DICT_LZ_MIN or more) and how far back it starts */
+static int64_t lz_find(const LZState *z, const uint8_t *b, int64_t p, int64_t lim, int64_t total, int64_t *off) {
+    if (p + 4 > total || lim - p < DICT_LZ_MIN) return 0;
+    int64_t best = 0, cand = z->head[lz_hash(b + p)] - 1;
+    /* the head may be p itself or later (inserted ahead of the parse): walk back to before p */
+    while (cand >= p) {
+        const int32_t d = z->chain[cand % z->window];
+        if (!d) return 0;
+        cand -= d;
+    }
+    for (int k = 0; k < z->depth && cand >= 0 && p - cand < z->window; k++) {
+        if (b[cand + best] == b[p + best]) {
+            int64_t n = 0;
+            const int64_t max = lim - p;
+            while (n < max && b[cand + n] == b[p + n]) n++;
+            if (n > best) { best = n; *off = p - cand; if (n == max) break; }
+        }
+        const int32_t d = z->chain[cand % z->window];
+        if (!d) break;
+        cand -= d;
+    }
+    return best >= DICT_LZ_MIN ? best : 0;
+}
+
+/* How long a match at p from `o` back is (0 when shorter than DICT_LZ_MIN) */
+static int64_t lz_at(const uint8_t *b, int64_t p, int64_t o, int64_t lim) {
+    if (o < 1 || o > p) return 0;
+    int64_t n = 0;
+    while (p + n < lim && b[p + n - o] == b[p + n]) n++;
+    return n >= DICT_LZ_MIN ? n : 0;
+}
+
+/* Bytes b[c0, c1) of a record (total bytes in all) as byte mode 2's sequences into out: uv nseq, the lanes ll, ml,
+   of and lit. The chain holds the record's positions before c0 and takes this chunk's. */
+static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1, int64_t total, int profile, BufW *out) {
+    const int64_t n = c1 - c0, cap = n / DICT_LZ_MIN + 1;
+    int64_t *ll = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cap + 1)), *ml = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
+    int64_t *of = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap), *lit = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
+    if (!ll || !ml || !of || !lit) { free(ll); free(ml); free(of); free(lit); return AURA_ERR_NOMEM; }
+    int64_t ns = 0, nl = 0, run = 0, rep[3] = {1, 4, 8}, p = c0;
+    while (p < c1) {
+        lz_insert(z, b, p + 1, total); /* every position before p + 1 is a candidate source */
+        int64_t o = 0, len = lz_find(z, b, p, c1, total, &o), code = -1;
+        /* a repeat of one of the last three offsets costs less: taken when about as long */
+        for (int r = 0; r < 3; r++) {
+            const int64_t rl = lz_at(b, p, rep[r], c1);
+            if (rl && rl + 1 >= len) { len = rl; o = rep[r]; code = r; break; }
+        }
+        if (len && p + 1 < c1 && code < 0) { /* lazy: a longer match one byte on leaves this byte a literal */
+            lz_insert(z, b, p + 2, total);
+            int64_t o2 = 0;
+            const int64_t len2 = lz_find(z, b, p + 1, c1, total, &o2);
+            if (len2 > len + 1) len = 0;
+        }
+        if (!len) { lit[nl++] = b[p]; run++; p++; continue; }
+        if (code < 0) {
+            code = o + 2;
+            rep[2] = rep[1];
+            rep[1] = rep[0];
+        } else {
+            for (int64_t q = code; q > 0; q--) rep[q] = rep[q - 1];
+        }
+        rep[0] = o;
+        ll[ns] = run;
+        ml[ns] = len - DICT_LZ_MIN;
+        of[ns] = code;
+        ns++;
+        run = 0;
+        p += len;
+    }
+    lz_insert(z, b, c1, total);
+    ll[ns] = run;
+    bw_uv(out, (uint64_t)ns);
+    int rc = AURA_OK;
+    if (enc_lane_int(out, ll, NULL, 0, NULL, 1, ns + 1, 0, profile) < 0 || enc_lane_int(out, ml, NULL, 0, NULL, 1, ns, 0, profile) < 0 ||
+        enc_lane_int(out, of, NULL, 0, NULL, 1, ns, 0, profile) < 0 || enc_lane_int(out, lit, NULL, 0, NULL, 1, nl, 0, profile) < 0)
+        rc = out->err ? out->err : AURA_ERR_NOMEM;
+    free(ll); free(ml); free(of); free(lit);
+    return rc;
+}
+
+static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
+    BufW body = {0}, lw0 = {0}, lw1 = {0}, lz = {0}, pz = {0}, pl = {0};
+    int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL, *zeros = NULL;
     int64_t bv_cap = 0;
     int rc = AURA_OK;
+    LZState z = {NULL, NULL, 0, 0, LZ_DEPTH[profile <= 2 ? profile : 1]};
+    if (z.depth && d->nbytes >= 1024) { /* byte mode 2 is worth a try */
+        z.window = d->nbytes < LZ_WINDOW ? d->nbytes : LZ_WINDOW;
+        z.head = (int64_t *)calloc((size_t)1 << LZ_HASH_BITS, sizeof(int64_t));
+        z.chain = (int32_t *)malloc(sizeof(int32_t) * (size_t)z.window);
+        if (!z.head || !z.chain) { free(z.head); free(z.chain); z.head = NULL; z.chain = NULL; z.depth = 0; }
+    } else {
+        z.depth = 0;
+    }
     if (d->count > 0) {
         int64_t cmax = d->count < DICT_CHUNK_MAX ? d->count : DICT_CHUNK_MAX;
         pre  = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
         dlen = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
-        if (!pre || !dlen) { rc = AURA_ERR_NOMEM; goto out; }
+        zeros = (int64_t *)calloc((size_t)cmax, sizeof(int64_t));
+        if (!pre || !dlen || !zeros) { rc = AURA_ERR_NOMEM; goto out; }
     }
     for (int64_t i = 0; i < d->count;) {
         int64_t n = 0, sb = 0, prev_len = 0;
@@ -157,14 +287,30 @@ static int wdict_encode(const WDict *d, BufW *out, int profile) {
             goto out;
         }
         int mode = !try0 ? 1 : (!try1 ? 0 : (lw1.len < lw0.len));
+        /* byte mode 2 when its sequences (and a prefix lane of zeros) take fewer bytes than the suffix lane and the
+           front coding's prefix lane */
+        const int64_t c0 = d->offs[i], c1 = d->offs[i + n];
+        if (z.depth && c1 - c0 >= 256) {
+            lz.len = pz.len = pl.len = 0;
+            if (lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, &lz) != AURA_OK ||
+                enc_lane_int(&pz, zeros, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
+                enc_lane_int(&pl, pre, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+                rc = lz.err ? lz.err : AURA_ERR_NOMEM;
+                goto out;
+            }
+            if (pz.len + lz.len < pl.len + (mode ? lw1.len : lw0.len)) mode = 2;
+        } else if (z.depth) {
+            lz_insert(&z, d->bytes, c1, d->nbytes); /* the next chunks' matches may reach back into these bytes */
+        }
         bw_uv(&body, (uint64_t)n);
         bw_u8(&body, (uint8_t)mode);
-        if (enc_lane_int(&body, pre, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
+        if (enc_lane_int(&body, mode == 2 ? zeros : pre, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
             enc_lane_int(&body, dlen, NULL, 0, NULL, 1, n, 0, profile) < 0) {
             rc = body.err ? body.err : AURA_ERR_NOMEM;
             goto out;
         }
-        bw_bytes(&body, mode ? lw1.data : lw0.data, mode ? lw1.len : lw0.len);
+        if (mode == 2) { bw_bytes(&body, lz.data, lz.len); *used_lz = 1; }
+        else bw_bytes(&body, mode ? lw1.data : lw0.data, mode ? lw1.len : lw0.len);
         i += n;
     }
     if (body.err) { rc = body.err; goto out; }
@@ -188,8 +334,9 @@ static int wdict_encode(const WDict *d, BufW *out, int profile) {
     if (out->err) rc = out->err;
 
 out:
-    free(body.data); free(lw0.data); free(lw1.data);
-    free(pre); free(dlen); free(bv0); free(bv1);
+    free(body.data); free(lw0.data); free(lw1.data); free(lz.data); free(pz.data); free(pl.data);
+    free(pre); free(dlen); free(bv0); free(bv1); free(zeros);
+    free(z.head); free(z.chain);
     return rc;
 }
 
@@ -260,6 +407,8 @@ struct AuraWriter {
                                       the notes area's "book:" line), "" when nothing */
     uint8_t        header_book_flags; /* schema.book_flags as the written header holds them (a fact of the rows found
                                          after it, AURA_BOOK_EMPTY_ROWS, is written into it at finish) */
+    uint8_t        header_version;    /* the version byte the written prefix holds */
+    int            dict_lz;           /* a dictionary chunk took byte mode 2 (Format 1.1): the file is version 12 */
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -362,6 +511,12 @@ static void bw_header(BufW *hw, const AuraSchema *s, const AuraDerived *derived,
     if (s->num_derived) bw_u8(hw, s->book_flags); /* what the caller stated there is none of */
 }
 
+/* The version byte of the writer's file: its schema's, or 12 when a dictionary took byte mode 2 */
+static uint8_t writer_version(const AuraWriter *w) {
+    const uint8_t v = schema_version(&w->schema, w->derived);
+    return w->dict_lz && v < AURA_VERSION_MAX ? AURA_VERSION_MAX : v;
+}
+
 /* The prefix and the header (with the plan text before it) of the writer's schema */
 static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
     int rc = validate_schema(&w->schema);
@@ -381,7 +536,7 @@ static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
     if (hw.len > (int64_t)UINT32_MAX) { free(hw.data); return AURA_ERR_OVERFLOW; }
 
     memcpy(prefix, "AURA", 4);
-    prefix[4] = schema_version(&w->schema, w->derived); /* 11 unless a feature of Format 1.1 is used */
+    prefix[4] = writer_version(w); /* 11 unless a feature of Format 1.1 is used */
     prefix[5] = (uint8_t)((w->schema.num_groups > 0 ? AURA_F_CHILD_AXIS : 0) | (w->nmeta > 0 ? AURA_F_HAS_META : 0));
     uint16_t ns = (uint16_t)w->schema.num_columns;
     prefix[6] = (uint8_t)ns; prefix[7] = (uint8_t)(ns >> 8);
@@ -402,6 +557,7 @@ static int writer_write_header(AuraWriter *w) {
     int rc = writer_header_bytes(w, prefix, &hw);
     if (rc != AURA_OK) return rc;
     w->header_book_flags = w->schema.book_flags;
+    w->header_version = prefix[4];
     /* the notes area is written at finish, when the rows and the time range are known: spaces until then */
     uint8_t blank[AURA_NOTES_BYTES];
     memset(blank, ' ', sizeof blank);
@@ -1268,7 +1424,7 @@ int aura_writer_finish(AuraWriter *w) {
     BufW dw = {0};
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
         if (!col_has_dict(&w->schema.columns[i])) continue;
-        int rc = wdict_encode(&w->dicts[i], &dw, w->schema.profile);
+        int rc = wdict_encode(&w->dicts[i], &dw, w->schema.profile, &w->dict_lz);
         if (rc != AURA_OK) { free(dw.data); return rc; }
     }
     if (dw.err) { free(dw.data); return dw.err; }
@@ -1346,7 +1502,7 @@ int aura_writer_finish(AuraWriter *w) {
                      k ? "; " : "");
         }
     }
-    if (w->schema.book_flags != w->header_book_flags) {
+    if (w->schema.book_flags != w->header_book_flags || writer_version(w) != w->header_version) {
         /* a fact of the rows found after the header was written (a message without levels, AURA_BOOK_EMPTY_ROWS):
            the header again, with the version it needs. It differs in that byte alone (the plan text leaves the fact
            out), so it has the same length; the prefix gets the version and the header's checksum. */
@@ -1367,10 +1523,11 @@ int aura_writer_finish(AuraWriter *w) {
         }
         free(hw.data);
         w->header_book_flags = w->schema.book_flags;
+        w->header_version = prefix[4];
     }
     {   /* the notes area (3.1.1), now that the rows and the time range are known */
         uint8_t notes[AURA_NOTES_BYTES];
-        notes_build(notes, schema_version(&w->schema, w->derived), &w->schema, w->blocks, w->nblocks, w->tot_parent,
+        notes_build(notes, writer_version(w), &w->schema, w->blocks, w->nblocks, w->tot_parent,
                     w->tot_child, w->description, w->book_note);
         if (w->fp) {
             if (aura_os_fseek64(w->fp, AURA_NOTES_OFFSET, SEEK_SET) != 0 ||

@@ -395,8 +395,10 @@ typedef struct {
 /* ---- String dictionaries ------------------------------------------------------------------------
    Layout of one STR column's dictionary record in the dictionary section (docs/SPEC.md 2.2):
      uv count | uv total_bytes | uv body_len | body | u32 rec_crc32 (CRC-32 of everything before it)
-     body = chunks, each: uv n (1..DICT_CHUNK_MAX) | u8 byte_mode (0/1) |
+     body = chunks, each: uv n (1..DICT_CHUNK_MAX) | u8 byte_mode (0/1, Format 1.1: 2) |
                           lane prefix_len[n] | lane len_delta[n] | lane suffix_bytes[sum of suffix lengths]
+                          (byte_mode 2: prefix_len all 0, and the chunk's bytes as LZ sequences instead of the
+                          suffix lane: uv nseq | lane ll[nseq + 1] | lane ml[nseq] | lane of[nseq] | lane lit)
    Entries are front-coded against the previous entry of the same chunk (the first one against "");
    wdict_encode below defines the lanes. */
 
@@ -404,6 +406,7 @@ typedef struct {
 #define DICT_MIN_CHUNK   8              /* smallest possible chunk: uv n + mode + three 2-byte lanes */
 #define DICT_SLACK       (1ULL << 26)   /* decoder memory bound: total_bytes + 8 * count <= */
 #define DICT_RATIO       4096ULL        /*   DICT_SLACK + DICT_RATIO * body_len */
+#define DICT_LZ_MIN      4              /* byte_mode 2: the shortest match (shorter ones cost more than literals) */
 #define ATTACH_CHUNK_MAX 65536          /* raw bytes per AURA_ATTACH_RANS chunk */
 #define AURA_TRAILER_LEN 32
 /* the plan text and the header start after the prefix and the notes area (docs/SPEC.md 3) */
@@ -424,6 +427,7 @@ typedef struct {
     int            state;     /* 0 = not decoded, 1 = ready, < 0 = sticky error code (atomic) */
     int64_t       *offs;
     uint8_t       *bytes;
+    uint8_t        lz_ok;     /* the file is of version 12: its chunks may use byte_mode 2 (LZ, Format 1.1) */
 } RDict;
 
 struct AuraFile {
