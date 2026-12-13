@@ -118,6 +118,12 @@ AURA_OUT_TEXT_DICT_HELD = 0x2000
 
 
 
+class AuraRepairReportC(Structure):
+    _fields_ = [("blocks_kept", c_int64), ("blocks_dropped", c_int64), ("rows_kept", c_int64), ("rows_dropped", c_int64),
+                ("level_rows_kept", c_int64), ("level_rows_dropped", c_int64), ("bytes_unread", c_int64),
+                ("scanned", ctypes.c_int32), ("attachments_dropped", ctypes.c_int32)]
+
+
 class AuraLogicalC(Structure):
     _fields_ = [
         ("type", c_uint8),
@@ -557,6 +563,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_free.argtypes = [c_void_p]
     lib.aura_join.argtypes = [c_char_p, POINTER(c_char_p), c_uint32, POINTER(c_void_p), POINTER(c_int64)]
     lib.aura_join.restype = c_int
+    lib.aura_repair.argtypes = [c_char_p, c_char_p, POINTER(AuraRepairReportC), POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_repair.restype = c_int
     lib.aura_free.restype = None
 
     lib.aura_strerror.argtypes = [c_int]

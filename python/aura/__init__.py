@@ -145,6 +145,7 @@ __all__ = [
     "read_attachment",
     "read_pandas",
     "read_polars",
+    "repair",
     "read_table",
     "revert",
     "scan",
@@ -841,6 +842,36 @@ def join(out: str | os.PathLike[str] | None, inputs: Sequence[str | os.PathLike[
         return ctypes.string_at(buf, n.value)
     finally:
         lib.aura_free(buf)
+
+
+def repair(source: str | os.PathLike[str], out: str | os.PathLike[str] | None) -> dict[str, Any]:
+    """Write what can be read of a damaged Aura file as a new file (``out``; ``None``: the bytes are in the result's
+    ``"data"``) and say what was kept and dropped.
+
+    When the file's directory holds, every block whose checksum holds and that decodes whole is copied byte for byte
+    and the others are dropped. An unfinished file (the hidden ``.<name>.aura-tmp-...`` a killed writer leaves) or a
+    cut one has no directory: its blocks are found one after the other from the header on, until one does not
+    decode. Nothing is invented: a file whose header is damaged cannot be repaired, nor the text columns of a file
+    whose dictionaries (written at the end) are lost, which is then an error naming them.
+
+    Returns ``{"blocks_kept", "blocks_dropped", "rows_kept", "rows_dropped", "level_rows_kept",
+    "level_rows_dropped", "bytes_unread", "scanned", "attachments_dropped"}`` (and ``"data"``).
+    """
+    from ._core import AuraRepairReportC
+    lib = load_lib()
+    rep, buf, n = AuraRepairReportC(), c_void_p(), ctypes.c_int64()
+    rc = lib.aura_repair(None if out is None else os.fsencode(os.fspath(out)), os.fsencode(os.fspath(source)),
+                         byref(rep), byref(buf), byref(n))
+    if rc != 0:
+        raise _core_error(rc)
+    res: dict[str, Any] = {k: int(getattr(rep, k)) for k, _ in AuraRepairReportC._fields_}
+    res["scanned"] = bool(res["scanned"])
+    if out is None:
+        try:
+            res["data"] = ctypes.string_at(buf, n.value)
+        finally:
+            lib.aura_free(buf)
+    return res
 
 
 def append(path: str | os.PathLike[str], *more: str | os.PathLike[str]) -> None:

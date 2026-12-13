@@ -252,3 +252,264 @@ done:
     free(fs); free(map); free(recode); free(plan0);
     return rc;
 }
+
+/* ---- Repair (docs/SPEC.md 3.13) ---------------------------------------------------------------------------- */
+
+/* An attachment of a file that exists, its stored bytes as they are (any codec), as one of the writer's */
+static int writer_add_stored_attachment(AuraWriter *w, const AuraAttachmentInfo *ai, const uint8_t *stored) {
+    WAttach *na = (WAttach *)realloc(w->attach, sizeof(WAttach) * (size_t)(w->nattach + 1));
+    if (!na) return AURA_ERR_NOMEM;
+    w->attach = na;
+    WAttach *a = &w->attach[w->nattach];
+    memset(a, 0, sizeof(*a));
+    memcpy(a->name, ai->name, sizeof a->name);
+    a->codec = ai->codec;
+    a->flags = ai->flags;
+    a->raw_len = ai->raw_len;
+    a->stored_len = (int64_t)ai->stored_len;
+    if (ai->stored_len) {
+        if (!(a->stored = (uint8_t *)malloc((size_t)ai->stored_len))) return AURA_ERR_NOMEM;
+        memcpy(a->stored, stored, (size_t)ai->stored_len);
+    }
+    a->crc32 = ai->crc32;
+    w->nattach++;
+    return AURA_OK;
+}
+
+/* The prefix, the plan text and the header of a file whose footer may be lost: the header's checksum must hold,
+   since nothing can be read safely without the header. *data0: where the blocks start. */
+static int repair_header(AuraFile *f, uint64_t *data0) {
+    const uint8_t *p = f->data;
+    if (f->len < 16 || memcmp(p, "AURA", 4)) return terr(AURA_ERR_CORRUPT, "it is not an Aura file (no 'AURA' at its start)");
+    if (p[4] < AURA_VERSION || p[4] > AURA_VERSION_MAX)
+        return terr(AURA_ERR_VERSION, "it is Aura format version %d, this release reads versions %d to %d", p[4],
+                    AURA_VERSION, AURA_VERSION_MAX);
+    f->version = p[4];
+    if (p[5] & ~(AURA_F_CHILD_AXIS | AURA_F_HAS_META))
+        return terr(AURA_ERR_VERSION, "it uses a format feature this release does not know (prefix flags 0x%02x)", p[5]);
+    const uint16_t ncolumns = rd16le(p + 6);
+    const uint32_t hlen = rd32le(p + 8), hcrc = rd32le(p + 12);
+    if (ncolumns == 0 || ncolumns > AURA_MAX_COLUMNS || (int64_t)AURA_HEADER_OFFSET + (int64_t)hlen > f->len)
+        return terr(AURA_ERR_CORRUPT, "its header is cut or damaged: nothing can be recovered safely");
+    const uint8_t *h0 = p + AURA_HEADER_OFFSET;
+    if (aura_crc32(h0, hlen, aura_crc32(p, 12, 0)) != hcrc)
+        return terr(AURA_ERR_CRC, "its header is damaged (its checksum does not hold): nothing can be recovered safely");
+    BufR hr = {h0, h0 + hlen, 0};
+    const uint64_t tl = br_uv(&hr);
+    if (hr.err || tl > (uint64_t)(hr.end - hr.p)) return terr(AURA_ERR_CORRUPT, "its header is damaged");
+    hr.p += tl;
+    f->schema.num_columns = ncolumns;
+    if (br_header(&hr, &f->schema, &f->derived, f->meta, &f->nmeta) != AURA_OK ||
+        schema_version(&f->schema, f->derived) > f->version)
+        return terr(AURA_ERR_CORRUPT, "its header is damaged");
+    f->deps_mask = (AuraMask *)calloc(ncolumns, sizeof(AuraMask));
+    f->str_count = (int64_t *)calloc(ncolumns, sizeof(int64_t));
+    f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
+    if (!f->deps_mask || !f->str_count || !f->dicts) return terr(AURA_ERR_NOMEM, "out of memory");
+    compute_deps_masks(&f->schema, f->deps_mask);
+    *data0 = (uint64_t)AURA_HEADER_OFFSET + hlen;
+    return AURA_OK;
+}
+
+/* Block bytes p[0 .. len) decoded whole (every column, every check of 4 to 8; len < 0: the block's length is not
+   known and *used gets it), its rows (*np, *nc) read from its start, its time range into bi */
+static int repair_block(const AuraFile *f, WorkerScratch *ws, const uint8_t *p, int64_t len, int scan,
+                        int64_t child_before, AuraBlockInfo *bi, int64_t *used, int *empty) {
+    const AuraSchema *s = &f->schema;
+    BufR r = {p, p + len, 0};
+    const uint64_t np = br_uv(&r), nc = s->num_groups ? br_uv(&r) : 0;
+    const uint64_t cap_c = (uint64_t)s->block_target * 4 > 262144 ? (uint64_t)s->block_target * 4 : 262144;
+    if (r.err || np == 0 || np > s->block_target || (np > 1 ? nc > cap_c : nc > (uint64_t)AURA_MAX_MSG_LEVELS))
+        return AURA_ERR_CORRUPT;
+    AuraMask all = {{0}}, want = {{0}};
+    for (uint32_t i = 0; i < s->num_columns; i++) mask_set(&all, i);
+    AuraColOut *outs = (AuraColOut *)calloc(s->num_columns, sizeof(AuraColOut));
+    int64_t *tsv = NULL, *gc[AURA_MAX_GROUPS] = {0};
+    uint8_t *tsn = NULL;
+    int rc = outs ? AURA_OK : AURA_ERR_NOMEM;
+    for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
+        if (!(gc[g] = (int64_t *)malloc(8 * (size_t)np))) rc = AURA_ERR_NOMEM;
+    if (rc == AURA_OK && s->ts_column >= 0) {
+        const int t = s->ts_column;
+        mask_set(&want, (uint32_t)t);
+        tsv = (int64_t *)malloc(8 * (size_t)np);
+        tsn = (uint8_t *)malloc((size_t)np);
+        if (!tsv || !tsn) rc = AURA_ERR_NOMEM;
+        outs[t].data = tsv;
+        outs[t].nulls = (s->columns[t].column_flags & AURA_COL_NULLABLE) ? tsn : NULL;
+    }
+    ws->scan = scan;
+    ws->scan_len = 0;
+    if (rc == AURA_OK)
+        rc = decode_block_isa(s, f->str_count, ws, p, len, (int64_t)np, (int64_t)nc, child_before, 0, 0, &all, &want,
+                              outs, s->num_groups ? gc : NULL, NULL, 0);
+    /* a message without levels (a killed writer may not have marked AURA_BOOK_EMPTY_ROWS in its header yet) */
+    for (uint64_t k = 0; rc == AURA_OK && s->num_groups && k < np; k++) {
+        int64_t lv = 0;
+        for (int g = 0; g < s->num_groups; g++) lv += gc[g][k];
+        if (!lv) *empty = 1;
+    }
+    ws->scan = 0;
+    if (rc == AURA_OK) {
+        *used = ws->scan_len;
+        memset(bi, 0, sizeof *bi);
+        bi->len = (uint64_t)ws->scan_len;
+        bi->parent_rows = (int64_t)np;
+        bi->child_rows = (int64_t)nc;
+        bi->crc32 = aura_crc32(p, ws->scan_len, 0);
+        bi->min_ts = 0;
+        bi->max_ts = 0;
+        if (tsv) { /* the stored values compared as int64, over the rows whose time is not null (3.7) */
+            int64_t mn = INT64_MAX, mx = INT64_MIN;
+            for (uint64_t k = 0; k < np; k++) {
+                if (outs[s->ts_column].nulls && tsn[k]) continue;
+                if (tsv[k] < mn) mn = tsv[k];
+                if (tsv[k] > mx) mx = tsv[k];
+            }
+            bi->min_ts = mn;
+            bi->max_ts = mx;
+        }
+    }
+    free(outs);
+    free(tsv);
+    free(tsn);
+    for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc[g]);
+    return rc;
+}
+
+int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *report, uint8_t **out_buf,
+                int64_t *out_len) {
+    g_last_error[0] = 0;
+    if (!in_path || (!out_path && (!out_buf || !out_len)))
+        return terr(AURA_ERR_ARGS, "aura_repair: no file to repair, or nowhere to put the result");
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    AuraRepairReport R;
+    memset(&R, 0, sizeof R);
+    if (isa_check() != AURA_OK) return AURA_ERR_ISA;
+    const uint8_t *map = NULL;
+    int64_t len = 0;
+    int rc = aura_os_mmap_ro(in_path, &map, &len);
+    if (rc != AURA_OK) return terr(rc, "cannot read '%s': %s", in_path, strerror(errno));
+    AuraFile *f = file_alloc();
+    AuraWriter *w = NULL;
+    WorkerScratch ws;
+    memset(&ws, 0, sizeof ws);
+    if (!f) { aura_os_munmap_ro(map, len); return terr(AURA_ERR_NOMEM, "out of memory"); }
+    f->data = map;
+    f->len = len;
+    f->is_mmap = 1;
+    /* the directory: trusted when the file opens and the checksums of its header and footer hold */
+    uint64_t data0 = 0, dict_off = 0;
+    int directory = parse_aura_container(f, 1) == AURA_OK;
+    if (directory) data0 = (uint64_t)AURA_HEADER_OFFSET + rd32le(map + 8);
+    else {
+        /* the blocks one after the other from the header on; the dictionaries, when the trailer still says where */
+        f->data = NULL; /* the mapping stays: a fresh state for the same bytes */
+        aura_file_close(f);
+        if (!(f = file_alloc())) { aura_os_munmap_ro(map, len); return terr(AURA_ERR_NOMEM, "out of memory"); }
+        f->data = map;
+        f->len = len;
+        f->is_mmap = 1;
+        if ((rc = repair_header(f, &data0)) != AURA_OK) { rc = terr(rc, "cannot repair '%s': %s", in_path, g_last_error); goto done; }
+        R.scanned = 1;
+        int dicts = 0;
+        for (uint32_t i = 0; i < f->schema.num_columns; i++) dicts |= col_has_dict(&f->schema.columns[i]);
+        const uint8_t *tr = map + len - AURA_TRAILER_LEN;
+        if (len >= (int64_t)(data0 + AURA_TRAILER_LEN) && !memcmp(tr + 28, "AIX1", 4)) {
+            const uint64_t io = rd64le(tr), d = rd64le(tr + 8);
+            if (d >= data0 && d <= io && io <= (uint64_t)len - AURA_TRAILER_LEN) dict_off = d;
+            if (dict_off && dicts && dict_section_parse(f, map + dict_off, map + io) != AURA_OK) dict_off = 0;
+        }
+        if (dicts && !dict_off) {
+            char names[300] = "";
+            size_t at = 0;
+            for (uint32_t i = 0; i < f->schema.num_columns && at < sizeof names; i++)
+                if (col_has_dict(&f->schema.columns[i]))
+                    at += (size_t)snprintf(names + at, sizeof names - at, "%s'%s'", at ? ", " : "", f->schema.columns[i].name);
+            rc = terr(AURA_ERR_CORRUPT, "cannot repair '%s': its end is lost (an unfinished or cut file), and with it the "
+                      "dictionaries of its text columns %s, which are written last; the text of those columns cannot be "
+                      "recovered", in_path, names);
+            goto done;
+        }
+    }
+    if ((rc = join_writer_open(&w, out_path, &f->schema, f->derived)) != AURA_OK) {
+        if (!g_last_error[0]) rc = terr(rc, "cannot write '%s'", out_path ? out_path : "(memory)");
+        goto done;
+    }
+    for (uint32_t m = 0; m < f->nmeta && rc == AURA_OK; m++) rc = aura_writer_set_meta(w, f->meta[m].key, f->meta[m].val, f->meta[m].len);
+    if (rc != AURA_OK) goto done;
+    if (directory) w->description = notes_description(f);
+    w->schema.book_flags |= (uint8_t)(f->schema.book_flags & AURA_BOOK_EMPTY_ROWS);
+    for (uint32_t i = 0; i < f->schema.num_columns && rc == AURA_OK; i++) {
+        if (!col_has_dict(&f->schema.columns[i])) continue;
+        int64_t cnt = 0;
+        const int64_t *offs = NULL;
+        const uint8_t *bytes = NULL;
+        if ((rc = aura_file_str_dict(f, i, &cnt, &offs, &bytes)) != AURA_OK) {
+            rc = terr(rc, "cannot repair '%s': the dictionary of the text column '%s' is damaged, so its text cannot be "
+                      "recovered", in_path, f->schema.columns[i].name);
+            break;
+        }
+        int32_t *ids = (int32_t *)malloc(sizeof(int32_t) * (size_t)(cnt ? cnt : 1));
+        if (!ids) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
+        rc = aura_writer_intern(w, i, bytes, offs, cnt, ids); /* the same ids: the blocks keep their bytes */
+        free(ids);
+    }
+    if (rc != AURA_OK) goto done;
+    int empty = 0;
+    if (directory) {
+        for (int64_t b = 0; b < f->nblocks && rc == AURA_OK; b++) {
+            const AuraBlockInfo *src = &f->blocks[b];
+            const uint8_t *p = map + src->offset;
+            AuraBlockInfo bi;
+            int64_t used = 0;
+            const int good = aura_crc32(p, src->len, 0) == src->crc32 &&
+                             repair_block(f, &ws, p, (int64_t)src->len, 0, w->tot_child, &bi, &used, &empty) == AURA_OK &&
+                             bi.parent_rows == src->parent_rows && bi.child_rows == src->child_rows;
+            if (good) {
+                rc = writer_add_block(w, p, src->len, src);
+                R.blocks_kept++; R.rows_kept += src->parent_rows; R.level_rows_kept += src->child_rows;
+            } else {
+                R.blocks_dropped++; R.rows_dropped += src->parent_rows; R.level_rows_dropped += src->child_rows;
+            }
+        }
+        for (uint32_t k = 0; k < f->nattachments && rc == AURA_OK; k++) {
+            const uint8_t *st = NULL;
+            int64_t sl = 0;
+            if (aura_file_attachment_stored(f, f->attachments[k].name, 1, &st, &sl) == AURA_OK)
+                rc = writer_add_stored_attachment(w, &f->attachments[k], st);
+            else R.attachments_dropped++;
+        }
+    } else {
+        /* scan: each block decoded whole tells where it ends; the first that does not decode ends the scan (what
+           follows it cannot be found: blocks carry no length of their own) */
+        const uint64_t end = dict_off ? dict_off : (uint64_t)len;
+        uint64_t at = data0;
+        while (at < end && rc == AURA_OK) {
+            AuraBlockInfo bi;
+            int64_t used = 0;
+            if (repair_block(f, &ws, map + at, (int64_t)(end - at), 1, w->tot_child, &bi, &used, &empty) != AURA_OK || used <= 0) break;
+            rc = writer_add_block(w, map + at, (uint64_t)used, &bi);
+            R.blocks_kept++; R.rows_kept += bi.parent_rows; R.level_rows_kept += bi.child_rows;
+            at += (uint64_t)used;
+        }
+        R.bytes_unread = (int64_t)(end - at);
+    }
+    /* a book of level updates whose blocks hold a message without levels: its row of the table (7.9) */
+    if (empty && f->schema.num_derived && (f->derived[0].role & AURA_ROLE_MASK) == AURA_ROLE_SIDE)
+        w->schema.book_flags |= AURA_BOOK_EMPTY_ROWS;
+    if (rc == AURA_OK) rc = aura_writer_finish(w);
+    if (rc == AURA_OK && !out_path) {
+        int64_t n = 0;
+        const uint8_t *d = aura_writer_buf_data(w, &n);
+        if (!(*out_buf = (uint8_t *)malloc((size_t)(n ? n : 1)))) rc = terr(AURA_ERR_NOMEM, "out of memory");
+        else { memcpy(*out_buf, d, (size_t)n); *out_len = n; }
+    }
+done:
+    if (w) aura_writer_close(w);
+    ws_free(&ws);
+    aura_file_close(f); /* unmaps */
+    if (report) *report = R;
+    return rc;
+}

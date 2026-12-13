@@ -262,6 +262,42 @@ static int notes_crc_ok(const uint8_t *n) {
     return memcmp(n + AURA_NOTES_BYTES - 16, want, 16) == 0;
 }
 
+/* The dictionary section [d0, d1) of file f (3.6, 8.2): one record per STR or text-form column, located (bodies are
+   decoded and their checksums checked on first use); the section must hold them exactly */
+static int dict_section_parse(AuraFile *f, const uint8_t *d0, const uint8_t *d1) {
+    const uint32_t ncolumns = f->schema.num_columns;
+    BufR dr = {d0, d1, 0};
+    for (uint32_t i = 0; i < ncolumns; i++) {
+        if (!col_has_dict(&f->schema.columns[i])) continue;
+        RDict *d = &f->dicts[i];
+        const uint8_t *rec = dr.p;
+        uint64_t cnt  = br_uv(&dr);
+        if (dr.err) return AURA_ERR_CORRUPT;
+        if (cnt == 0) continue; /* an empty dictionary is its count alone (8.2): nothing to decode or check */
+        uint64_t tot  = br_uv(&dr);
+        uint64_t blen = br_uv(&dr);
+        if (dr.err || blen > (uint64_t)(dr.end - dr.p)) return AURA_ERR_CORRUPT;
+        d->body     = dr.p;
+        d->body_len = (int64_t)blen;
+        dr.p += blen;
+        d->rec      = rec;
+        d->rec_len  = dr.p - rec;
+        d->rec_crc  = br_u32le(&dr);
+        if (dr.err) return AURA_ERR_CORRUPT;
+        /* Bounds: ids are int32; every chunk takes >= DICT_MIN_CHUNK bytes and holds <= DICT_CHUNK_MAX entries;
+           decoded memory (bytes + 8 B per offset) stays within DICT_SLACK + DICT_RATIO * body_len. */
+        uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
+        if (cnt > INT32_MAX || cnt > (blen / DICT_MIN_CHUNK) * DICT_CHUNK_MAX ||
+            tot > budget || 8 * cnt > budget - tot)
+            return AURA_ERR_CORRUPT;
+        d->count = (int64_t)cnt;
+        d->total = (int64_t)tot;
+        f->str_count[i] = (int64_t)cnt;
+    }
+    if (dr.err || dr.p != dr.end) return AURA_ERR_CORRUPT;
+    return AURA_OK;
+}
+
 /* Parse container from memory slice */
 static int parse_aura_container(AuraFile *f, int verify_crc) {
     if (f->len < 16) return AURA_ERR_CORRUPT;
@@ -330,35 +366,8 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
     /* Locate the dictionary records (one per STR or text-form column, column order); bodies are decoded on
        first use */
-    BufR dr = {p + dict_off, p + idx_off, 0};
-    for (uint32_t i = 0; i < ncolumns; i++) {
-        if (!col_has_dict(&f->schema.columns[i])) continue;
-        RDict *d = &f->dicts[i];
-        const uint8_t *rec = dr.p;
-        uint64_t cnt  = br_uv(&dr);
-        if (dr.err) return AURA_ERR_CORRUPT;
-        if (cnt == 0) continue; /* an empty dictionary is its count alone (8.2): nothing to decode or check */
-        uint64_t tot  = br_uv(&dr);
-        uint64_t blen = br_uv(&dr);
-        if (dr.err || blen > (uint64_t)(dr.end - dr.p)) return AURA_ERR_CORRUPT;
-        d->body     = dr.p;
-        d->body_len = (int64_t)blen;
-        dr.p += blen;
-        d->rec      = rec;
-        d->rec_len  = dr.p - rec;
-        d->rec_crc  = br_u32le(&dr);
-        if (dr.err) return AURA_ERR_CORRUPT;
-        /* Bounds: ids are int32; every chunk takes >= DICT_MIN_CHUNK bytes and holds <= DICT_CHUNK_MAX entries;
-           decoded memory (bytes + 8 B per offset) stays within DICT_SLACK + DICT_RATIO * body_len. */
-        uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
-        if (cnt > INT32_MAX || cnt > (blen / DICT_MIN_CHUNK) * DICT_CHUNK_MAX ||
-            tot > budget || 8 * cnt > budget - tot)
-            return AURA_ERR_CORRUPT;
-        d->count = (int64_t)cnt;
-        d->total = (int64_t)tot;
-        f->str_count[i] = (int64_t)cnt;
-    }
-    if (dr.err || dr.p != dr.end) return AURA_ERR_CORRUPT;
+    { int rc = dict_section_parse(f, p + dict_off, p + idx_off);
+      if (rc != AURA_OK) return rc; }
 
     /* Parse Block Directory (an entry takes >= 9 bytes, 10 with child rows) */
     if ((uint64_t)nblocks > (uint64_t)idx_len / (f->schema.num_groups > 0 ? 10 : 9)) return AURA_ERR_CORRUPT;

@@ -886,7 +886,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         }
     }
 
-    if (r.err || r.p != r.end) goto fail;
+    if (r.err || (r.p != r.end && !ws->scan)) goto fail;
+    ws->scan_len = r.p - buf; /* aura_repair: where the block ends */
 
     /* Emit requested columns into caller buffers */
     if (out_cols) {

@@ -1351,6 +1351,25 @@ AURA_API int aura_file_notes(const AuraFile *f, const char **text, uint32_t *len
    aura_free) and *out_len. The notes area takes the first file's description. */
 AURA_API int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, uint8_t **out_buf,
                        int64_t *out_len);
+
+/* ---- Repair (docs/SPEC.md 3.13) ------------------------------------------------------------------------------
+   aura_repair writes what can be read of a damaged file in_path as a new file (out_path, or in memory when NULL as
+   aura_join does): when its directory holds (the file opens and the checksums of its header and footer hold), every
+   block whose checksum holds and that decodes whole is copied byte for byte and the others are dropped; else (an
+   unfinished file a killed writer left, or a cut one) its blocks are found one after the other from the header on,
+   each decoded whole, until one does not decode. Nothing is invented: a file whose header is damaged cannot be
+   repaired, nor the text columns of a file whose dictionaries (written last) are lost, which is then an error naming
+   them. The report counts what was kept and dropped. */
+typedef struct {
+    int64_t blocks_kept, blocks_dropped;
+    int64_t rows_kept, rows_dropped;             /* rows (messages of an order book) */
+    int64_t level_rows_kept, level_rows_dropped; /* level rows of an order book */
+    int64_t bytes_unread;                        /* a file without its directory: the bytes after the last block found */
+    int32_t scanned;                             /* 1: the directory was lost and the blocks were found by reading */
+    int32_t attachments_dropped;                 /* attachments whose checksum did not hold */
+} AuraRepairReport;
+AURA_API int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *report, uint8_t **out_buf,
+                         int64_t *out_len);
 /* The value of the notes line `key: value` ("description", "rows", "time", "plan", ...; not NUL-terminated, without
    the line break), or AURA_ERR_NOT_FOUND. The notes are for people: nothing in the core reads them. */
 AURA_API int aura_file_note(const AuraFile *f, const char *key, const char **value, uint32_t *len);

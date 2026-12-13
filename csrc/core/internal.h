@@ -382,6 +382,9 @@ typedef struct {
     uint32_t *sz32;       /* the rows' sizes narrowed to 32 bits (the depth-1 view on the replay arrays) */
     int64_t   sz32_cap;
     int64_t   cur_block;  /* the block being decoded, counted from the read's first block (aura_file_read_replay) */
+    int       scan;       /* aura_repair: the block's length is not known; decode_block gives it in scan_len instead
+                             of refusing bytes after the block */
+    int64_t   scan_len;
 } WorkerScratch;
 typedef struct {
     char    *key;

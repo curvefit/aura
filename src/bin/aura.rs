@@ -27,6 +27,7 @@ Commands:
                                Rewrite the notes area in place with a new description (nothing else changes)
   join <out> <in>...           Join files coded alike into <out>, block by block (no re-encoding)
   append <file> <in>...        Append files to <file> block by block (it is replaced in one step)
+  repair <in> <out>            Write what can be read of a damaged or unfinished file as <out>
   help                         Show this help
 
 Options:
@@ -180,6 +181,24 @@ fn run(args: &[OsString]) -> CliResult {
         Some("write") => write_cmd(rest, false),
         Some("suggest") => write_cmd(rest, true),
         Some("port") => port_cmd(rest),
+        Some("repair") => {
+            if rest.len() != 2 {
+                return Err(usage_error("'repair' needs the damaged file and the file to write"));
+            }
+            let r = aura::repair(std::path::PathBuf::from(&rest[0]), std::path::PathBuf::from(&rest[1]))?;
+            print_out(&format!(
+                "{}: kept {} blocks ({} rows, {} level rows), dropped {} blocks ({} rows, {} level rows){}{}",
+                if r.scanned != 0 { "directory lost, blocks found by reading" } else { "directory intact" },
+                r.blocks_kept,
+                r.rows_kept,
+                r.level_rows_kept,
+                r.blocks_dropped,
+                r.rows_dropped,
+                r.level_rows_dropped,
+                if r.bytes_unread > 0 { format!(", {} bytes after the last block unread", r.bytes_unread) } else { String::new() },
+                if r.attachments_dropped > 0 { format!(", {} attachments dropped", r.attachments_dropped) } else { String::new() },
+            ))
+        }
         Some("join") | Some("append") => {
             if rest.len() < 2 {
                 return Err(usage_error(format!(

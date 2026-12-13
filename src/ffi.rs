@@ -179,6 +179,21 @@ pub struct AuraLogical {
     pub not_null: u8,
 }
 
+/// `AuraRepairReport` of aura.h: what `aura_repair` kept and dropped.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AuraRepairReport {
+    pub blocks_kept: i64,
+    pub blocks_dropped: i64,
+    pub rows_kept: i64,
+    pub rows_dropped: i64,
+    pub level_rows_kept: i64,
+    pub level_rows_dropped: i64,
+    pub bytes_unread: i64,
+    pub scanned: i32,
+    pub attachments_dropped: i32,
+}
+
 /// A column of the caller's table that a book rebuilds (`AuraDerived` of aura.h).
 #[repr(C)]
 pub struct AuraDerived {
@@ -796,6 +811,13 @@ extern "C" {
         len: *mut u32,
     ) -> c_int;
     pub fn aura_notes_edit(path: *const c_char, description: *const c_char) -> c_int;
+    pub fn aura_repair(
+        out_path: *const c_char,
+        in_path: *const c_char,
+        report: *mut AuraRepairReport,
+        out_buf: *mut *mut u8,
+        out_len: *mut i64,
+    ) -> c_int;
     pub fn aura_join(
         out_path: *const c_char,
         in_paths: *const *const c_char,

@@ -620,6 +620,26 @@ pub fn append<P: AsRef<Path>>(path: impl AsRef<Path>, more: &[P]) -> Result<()> 
     join(path, &all)
 }
 
+/// What [`repair`] kept and dropped (`AuraRepairReport` of aura.h).
+pub type RepairReport = ffi::AuraRepairReport;
+
+/// Write what can be read of the damaged file at `input` as a new file at `output`, and say what was kept and
+/// dropped. When its directory holds, every block whose checksum holds and that decodes whole is copied byte for
+/// byte and the others are dropped; an unfinished or cut file (no directory) has its blocks found one after the
+/// other until one does not decode. A damaged header, or lost dictionaries of text columns, are errors: nothing is
+/// invented.
+pub fn repair(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<RepairReport> {
+    let (input, output) = (input.as_ref(), output.as_ref());
+    let (ci, co) = (path_cstring(input)?, path_cstring(output)?);
+    let mut rep = RepairReport::default();
+    let (mut buf, mut len) = (ptr::null_mut(), 0i64);
+    let rc = unsafe { ffi::aura_repair(co.as_ptr(), ci.as_ptr(), &mut rep, &mut buf, &mut len) };
+    if rc != ffi::AURA_OK {
+        return Err(last(rc).with_path(input));
+    }
+    Ok(rep)
+}
+
 fn join_impl<P: AsRef<Path>>(out: Option<&Path>, inputs: &[P]) -> Result<Vec<u8>> {
     if inputs.is_empty() {
         return Err(Error::custom("join needs at least one file"));

@@ -614,6 +614,24 @@ bound of 7.4 only grows with the child rows before a block). So a file can be ma
 An order book joined this way starts every file's book where that file's book started (each block from its own
 starting book), so a depth view of the joined file is the depth views of the files one after the other.
 
+### 3.13 Repairing a damaged file
+
+`aura_repair` (Python `aura.repair`, Rust `repair`, `aura repair`) writes what can be read of a damaged file as a
+new file, by the same means as 3.12, and reports what it kept and dropped. It never invents a value:
+
+- the header's checksum must hold (nothing can be read safely without the header);
+- when the file opens and the checksums of its header and footer hold (the directory is whole), every block whose
+  checksum holds and that decodes whole (sections 4 to 8 for every column) is copied byte for byte and every other
+  block is dropped; attachments whose checksum holds are kept;
+- otherwise (a file whose writer was killed: the hidden temporary file of 3, with the header and the blocks it wrote;
+  or a file cut short, or whose directory is damaged) the blocks are found one after the other from
+  `528 + header_len`: a block carries no length of its own, so each is decoded whole (`decode_block` then gives where
+  it ends) and the first that does not decode ends the search; each block found gets its checksum and its time range
+  computed again. Text columns need their dictionaries, which are written last: when the trailer still names a
+  dictionary section whose records hold, it is used; else a file with text columns is refused, naming them;
+- a book whose kept blocks hold a message without levels gets `AURA_BOOK_EMPTY_ROWS` (a killed writer may not have
+  set it yet).
+
 ---
 
 ## 4. Block body
