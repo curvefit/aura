@@ -1836,8 +1836,9 @@ One record per `STR` or text-form column, in column order, in the dictionary sec
 ### 8.3 Chunks and front coding
 
 The entries, in id order, are split into chunks (`wdict_encode`, `rdict_decode`). The writer starts a new
-chunk after 65,536 entries (`DICT_CHUNK_MAX`) or once the chunk's suffix bytes reach 1 MiB
-(`DICT_CHUNK_BYTES`). A chunk:
+chunk after 65,536 entries (`DICT_CHUNK_MAX`) or once the chunk's suffix bytes reach 4 MiB
+(`DICT_CHUNK_BYTES`; 1 MiB in Aura 1.0: the size of a chunk is the writer's choice, a reader of either reads both).
+A chunk:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -1872,8 +1873,14 @@ take the offset `rep[c]` and move it to the front of `rep`; a code `c >= 3` is t
 front (`rep[2] = rep[1]`, `rep[1] = rep[0]`). `rep` starts as `1, 4, 8` in every chunk. A reader refuses a negative
 item, an offset of 0 or beyond the bytes written, a length or literal count beyond the chunk's bytes, and a chunk
 whose sequences do not write exactly its bytes. The writer (`lz_encode_chunk`) finds matches with a hash chain over
-the record (at most `LZ_WINDOW` = 16 MiB back, a memory bound of the writer), and keeps byte mode 2 for a chunk only
-when it takes fewer bytes than byte modes 0 and 1; the `fast` profile does not try it. A file with a chunk of byte
+the record (at most `LZ_WINDOW` = 16 MiB back, a memory bound of the writer) and parses as zstd's lazy parser does
+(each candidate priced at 4 a byte copied less the bits of its offset code, a repeat offset about 1; a candidate one
+or two bytes on taken when it gains more than a literal costs). A match from a new offset is at least 8 bytes long in
+one parse of the chunk and at least 16 in another (`LZ_MIN_NEW`), and the smaller one is kept: a short match from far
+away costs about what its bytes cost as literals and moves the repeat offsets away from where later matches are, so
+text that repeats earlier entries field by field gains from the longer minimum. Byte mode 2 is kept for a chunk only
+when it takes fewer bytes than byte modes 0 and 1; the `fast` profile does not try it. None of these choices is part
+of the format. A file with a chunk of byte
 mode 2 has the version byte 12 (the writer sets it at finish, when the dictionaries are coded, as for
 `AURA_BOOK_EMPTY_ROWS`).
 

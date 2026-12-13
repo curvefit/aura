@@ -65,7 +65,7 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | `book_flat` | 128 | 4 | 14805 | a flat book of level updates: text side stated, time, price, quantity and snapshot flag found, a message column, a further level column (a second STATE value), snapshot messages, several blocks with starting books |
 | `book_empty_messages` | 80 | 5 | 5949 | Format 1.1 (version 12): book_flags AURA_BOOK_EMPTY_ROWS, messages without level rows that read back as rows with a null side, price and quantity; an empty snapshot empties the book |
 | `book_gaps` | 102 | 3 | 5776 | Format 1.1 (version 12): the gap role (10) on a message column, the hidden unknown flag (role 11) and the clear flag set on every message after a gap |
-| `dictionary_lz` | 3000 | 1 | 447580 | Format 1.1 (version 12): a dictionary whose chunk takes byte mode 2, LZ sequences with repeat offsets reaching back over earlier entries |
+| `dictionary_lz` | 3000 | 1 | 442458 | Format 1.1 (version 12): a dictionary whose chunk takes byte mode 2, LZ sequences with repeat offsets reaching back over earlier entries |
 | `book_no_time_no_snapshot` | 91 | 1 | 5949 | a book stated to have no time column and no snapshot flag (book_flags), a boolean side found by its name; without a time every row of a side run is one message |
 | `book_wide_fold_nulls` | 24 | 1 | 8230 | a wide snapshot table folded into a book (fold=True): level 0 always present (missing none), deeper levels missing as nulls (missing null); hidden price, quantity and clear flag columns |
 | `book_wide_fold_nan` | 24 | 1 | 6267 | a wide snapshot table whose missing levels are the canonical NaN (missing nan) |

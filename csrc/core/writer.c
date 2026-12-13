@@ -3,7 +3,8 @@
    May call: util, isa, checksum, lane_encode, book, schema, planner, block_encode, threading.
    docs/SPEC.md: 3.1-3.8, 8. Included by the unity file csrc/aura.c. */
 
-#define DICT_CHUNK_BYTES (1LL << 20)    /* a chunk also ends once its suffix bytes reach 1 MiB */
+#define DICT_CHUNK_BYTES (INT64_C(4) << 20) /* a chunk also ends once its suffix bytes reach 4 MiB (fewer lane tables;
+                                              a memory bound of writer and reader: lanes of that many items) */
 
 /* Writer side: entries in one byte arena + int64 offsets (Arrow layout), open-addressing hash table. */
 typedef struct {
@@ -101,6 +102,7 @@ static int wdict_reserve(WDict *d, int64_t add_bytes) {
 #define LZ_HASH_BITS 18
 #define LZ_WINDOW    (INT64_C(1) << 24) /* memory bound: 64 MiB of chain for 16 MiB of history */
 static const int LZ_DEPTH[3] = {0, 8, 128}; /* fast: no LZ; default; small */
+static const int64_t LZ_MIN_NEW[2] = {8, 16}; /* the two shortest matches from a new offset the writer tries */
 
 typedef struct {
     int64_t *head;    /* per hash of 4 bytes: the last position + 1 (0: none) */
@@ -127,42 +129,57 @@ static void lz_insert(LZState *z, const uint8_t *b, int64_t upto, int64_t total)
     if (upto > z->next) z->next = upto;
 }
 
-/* The longest match for position p (bytes up to lim may be copied) among the chain's candidates: its length (0:
-   none of DICT_LZ_MIN or more) and how far back it starts */
-static int64_t lz_find(const LZState *z, const uint8_t *b, int64_t p, int64_t lim, int64_t total, int64_t *off) {
-    if (p + 4 > total || lim - p < DICT_LZ_MIN) return 0;
-    int64_t best = 0, cand = z->head[lz_hash(b + p)] - 1;
-    /* the head may be p itself or later (inserted ahead of the parse): walk back to before p */
-    while (cand >= p) {
+/* What a candidate is worth, in quarters of a byte saved (as zstd's lazy parser counts): 4 a byte copied, less what
+   its offset code costs, about its bit length (a repeat, code 0 .. 2, about one) */
+static int64_t lz_gain(int64_t len, int64_t code) {
+    return 4 * len - (code < 3 ? 1 : 64 - __builtin_clzll((uint64_t)code));
+}
+
+/* The best candidate for position p (bytes up to lim may be copied), by gain: the three repeat offsets, then the
+   chain's matches, nearest first (a farther one wins only by being longer, so a candidate that cannot be longer is
+   skipped). *len 0 when none saves anything. */
+static int64_t lz_best(const LZState *z, const uint8_t *b, int64_t p, int64_t lim, int64_t total, const int64_t rep[3],
+                       int64_t min_new, int64_t *len, int64_t *code) {
+    int64_t gain = 0, best_len = 0;
+    *len = 0;
+    *code = -1;
+    if (lim - p < DICT_LZ_MIN) return 0;
+    for (int r = 0; r < 3; r++) {
+        const int64_t o = rep[r];
+        if (o < 1 || o > p) continue;
+        int64_t n = 0;
+        while (p + n < lim && b[p + n - o] == b[p + n]) n++;
+        if (n >= DICT_LZ_MIN && lz_gain(n, r) > gain) { gain = lz_gain(n, r); *len = best_len = n; *code = r; }
+    }
+    if (p + 4 > total) return gain;
+    int64_t cand = z->head[lz_hash(b + p)] - 1;
+    while (cand >= p) { /* the head may be p itself or later (inserted ahead of the parse): walk back before p */
         const int32_t d = z->chain[cand % z->window];
-        if (!d) return 0;
+        if (!d) return gain;
         cand -= d;
     }
     for (int k = 0; k < z->depth && cand >= 0 && p - cand < z->window; k++) {
-        if (b[cand + best] == b[p + best]) {
+        if (best_len < lim - p && b[cand + best_len] == b[p + best_len]) {
             int64_t n = 0;
             const int64_t max = lim - p;
             while (n < max && b[cand + n] == b[p + n]) n++;
-            if (n > best) { best = n; *off = p - cand; if (n == max) break; }
+            const int64_t c = p - cand + 2;
+            if (n >= min_new && lz_gain(n, c) > gain) { gain = lz_gain(n, c); *len = n; *code = c; best_len = n; }
+            if (n == max) break;
         }
         const int32_t d = z->chain[cand % z->window];
         if (!d) break;
         cand -= d;
     }
-    return best >= DICT_LZ_MIN ? best : 0;
-}
-
-/* How long a match at p from `o` back is (0 when shorter than DICT_LZ_MIN) */
-static int64_t lz_at(const uint8_t *b, int64_t p, int64_t o, int64_t lim) {
-    if (o < 1 || o > p) return 0;
-    int64_t n = 0;
-    while (p + n < lim && b[p + n - o] == b[p + n]) n++;
-    return n >= DICT_LZ_MIN ? n : 0;
+    return gain;
 }
 
 /* Bytes b[c0, c1) of a record (total bytes in all) as byte mode 2's sequences into out: uv nseq, the lanes ll, ml,
-   of and lit. The chain holds the record's positions before c0 and takes this chunk's. */
-static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1, int64_t total, int profile, BufW *out) {
+   of and lit. The chain holds the record's positions before c0 and takes this chunk's. The parse is zstd's lazy one:
+   the best candidate at a position by gain, kept unless the next position's best gains more than a literal costs
+   (two steps on); a match from a new offset is at least min_new bytes long (a repeat offset at least DICT_LZ_MIN). */
+static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1, int64_t total, int profile,
+                           int64_t min_new, BufW *out) {
     const int64_t n = c1 - c0, cap = n / DICT_LZ_MIN + 1;
     int64_t *ll = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cap + 1)), *ml = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
     int64_t *of = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap), *lit = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
@@ -170,25 +187,26 @@ static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1,
     int64_t ns = 0, nl = 0, run = 0, rep[3] = {1, 4, 8}, p = c0;
     while (p < c1) {
         lz_insert(z, b, p + 1, total); /* every position before p + 1 is a candidate source */
-        int64_t o = 0, len = lz_find(z, b, p, c1, total, &o), code = -1;
-        /* a repeat of one of the last three offsets costs less: taken when about as long */
-        for (int r = 0; r < 3; r++) {
-            const int64_t rl = lz_at(b, p, rep[r], c1);
-            if (rl && rl + 1 >= len) { len = rl; o = rep[r]; code = r; break; }
-        }
-        if (len && p + 1 < c1 && code < 0) { /* lazy: a longer match one byte on leaves this byte a literal */
-            lz_insert(z, b, p + 2, total);
-            int64_t o2 = 0;
-            const int64_t len2 = lz_find(z, b, p + 1, c1, total, &o2);
-            if (len2 > len + 1) len = 0;
-        }
+        int64_t len, code, gain = lz_best(z, b, p, c1, total, rep, min_new, &len, &code);
         if (!len) { lit[nl++] = b[p]; run++; p++; continue; }
-        if (code < 0) {
-            code = o + 2;
+        for (int step = 0; step < 2 && p + 1 < c1; step++) { /* lazy: the next position's best, against this one's */
+            lz_insert(z, b, p + 2, total);
+            int64_t len2, code2;
+            const int64_t gain2 = lz_best(z, b, p + 1, c1, total, rep, min_new, &len2, &code2);
+            if (!len2 || gain2 <= gain + 4) break;
+            lit[nl++] = b[p]; /* this byte a literal; the match from the next */
+            run++;
+            p++;
+            len = len2;
+            code = code2;
+            gain = gain2;
+        }
+        const int64_t o = code < 3 ? rep[code] : code - 2;
+        if (code < 3) {
+            for (int64_t q = code; q > 0; q--) rep[q] = rep[q - 1];
+        } else {
             rep[2] = rep[1];
             rep[1] = rep[0];
-        } else {
-            for (int64_t q = code; q > 0; q--) rep[q] = rep[q - 1];
         }
         rep[0] = o;
         ll[ns] = run;
@@ -210,16 +228,21 @@ static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1,
 }
 
 static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
-    BufW body = {0}, lw0 = {0}, lw1 = {0}, lz = {0}, pz = {0}, pl = {0};
+    BufW body = {0}, lw0 = {0}, lw1 = {0}, lz = {0}, lz2 = {0}, pz = {0}, pl = {0};
     int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL, *zeros = NULL;
     int64_t bv_cap = 0;
     int rc = AURA_OK;
     LZState z = {NULL, NULL, 0, 0, LZ_DEPTH[profile <= 2 ? profile : 1]};
+    int64_t *head0 = NULL; /* the chain's heads at a chunk's start (two parses of it) */
     if (z.depth && d->nbytes >= 1024) { /* byte mode 2 is worth a try */
         z.window = d->nbytes < LZ_WINDOW ? d->nbytes : LZ_WINDOW;
         z.head = (int64_t *)calloc((size_t)1 << LZ_HASH_BITS, sizeof(int64_t));
         z.chain = (int32_t *)malloc(sizeof(int32_t) * (size_t)z.window);
-        if (!z.head || !z.chain) { free(z.head); free(z.chain); z.head = NULL; z.chain = NULL; z.depth = 0; }
+        head0 = (int64_t *)malloc(sizeof(int64_t) << LZ_HASH_BITS);
+        if (!z.head || !z.chain || !head0) {
+            free(z.head); free(z.chain); free(head0);
+            z.head = NULL; z.chain = NULL; head0 = NULL; z.depth = 0;
+        }
     } else {
         z.depth = 0;
     }
@@ -291,13 +314,26 @@ static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
            front coding's prefix lane */
         const int64_t c0 = d->offs[i], c1 = d->offs[i + n];
         if (z.depth && c1 - c0 >= 256) {
-            lz.len = pz.len = pl.len = 0;
-            if (lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, &lz) != AURA_OK ||
+            /* two shortest matches from a new offset, the smaller chunk kept: a short match from far away costs about
+               what its bytes cost as literals, and it moves the repeat offsets away from where the next matches are
+               (text that repeats whole earlier entries field by field gains from the longer minimum, other text
+               from the shorter: which one is a property of the data) */
+            lz.len = lz2.len = pz.len = pl.len = 0;
+            /* the second parse starts from the chain as the first found it (the heads restored; the chunk's positions
+               go in again as the parse moves, so no lookup walks over positions ahead of it) */
+            const int64_t next0 = z.next;
+            memcpy(head0, z.head, sizeof(int64_t) << LZ_HASH_BITS);
+            const int lz1rc = lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[0], &lz);
+            memcpy(z.head, head0, sizeof(int64_t) << LZ_HASH_BITS);
+            z.next = next0;
+            if (lz1rc != AURA_OK ||
+                lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[1], &lz2) != AURA_OK ||
                 enc_lane_int(&pz, zeros, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
                 enc_lane_int(&pl, pre, NULL, 0, NULL, 1, n, 0, profile) < 0) {
-                rc = lz.err ? lz.err : AURA_ERR_NOMEM;
+                rc = lz.err ? lz.err : lz2.err ? lz2.err : AURA_ERR_NOMEM;
                 goto out;
             }
+            if (lz2.len < lz.len) { BufW t = lz; lz = lz2; lz2 = t; }
             if (pz.len + lz.len < pl.len + (mode ? lw1.len : lw0.len)) mode = 2;
         } else if (z.depth) {
             lz_insert(&z, d->bytes, c1, d->nbytes); /* the next chunks' matches may reach back into these bytes */
@@ -334,9 +370,9 @@ static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
     if (out->err) rc = out->err;
 
 out:
-    free(body.data); free(lw0.data); free(lw1.data); free(lz.data); free(pz.data); free(pl.data);
+    free(body.data); free(lw0.data); free(lw1.data); free(lz.data); free(lz2.data); free(pz.data); free(pl.data);
     free(pre); free(dlen); free(bv0); free(bv1); free(zeros);
-    free(z.head); free(z.chain);
+    free(z.head); free(z.chain); free(head0);
     return rc;
 }
 

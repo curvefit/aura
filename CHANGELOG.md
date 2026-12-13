@@ -19,8 +19,8 @@ section 10). This release reads both.
 - **Not-null columns:** an Arrow field with `nullable=False` (Rust `WriteOptions::not_null`) reads back non-nullable;
   a null in it is refused (bit `0x80` of the column's hold byte, 3.3).
 - **LZ text dictionaries:** a dictionary chunk may store its bytes as LZ sequences over the column's earlier values
-  (byte mode 2, 8.3). Funding and liquidation files with raw JSON payloads went from 1.4–5.4x the size of their
-  Parquet to 0.3–0.6x.
+  (byte mode 2, 8.3). Funding and liquidation files with raw JSON payloads went from 1.2–9.5x the size of their
+  Parquet to 0.28–0.61x.
 
 ### Writing and maintenance
 

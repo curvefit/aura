@@ -4554,8 +4554,8 @@
    "expected": "input",
    "files": {
     "dictionary_lz/file.aura": {
-     "bytes": 42280,
-     "sha256": "c318104546507f20c15f7181a1e499ae11d3803ad08250080d7f9b99386f48ca"
+     "bytes": 37158,
+     "sha256": "3053dd9600b8a6db44dbcad764c387fd1482ac88a18bb99c64d467c627ee9697"
     },
     "dictionary_lz/input.bin": {
      "bytes": 405300,
@@ -4585,14 +4585,14 @@
     "lane L_CONST": 3,
     "lane L_CDE": 5,
     "CF_SUB2": 5,
-    "CODER_IL32": 3,
+    "CODER_IL32": 2,
     "il32 table log 9": 4,
     "CF_UNSIGNED": 4,
-    "CODER_SHUF32": 2,
-    "CODER_SHUF32 hot table log 11": 2,
-    "il32 table log 11": 2,
-    "CODER_SHUF32 cold coder CODER_IL32": 1,
+    "CODER_SHUF32": 3,
+    "CODER_SHUF32 hot table log 11": 3,
+    "il32 table log 11": 3,
     "CODER_SHUF32 cold coder CODER_STATIC": 1,
+    "CODER_SHUF32 cold coder CODER_IL32": 2,
     "dictionary record": 1
    }
   },
