@@ -372,3 +372,53 @@ fn the_book_preset_takes_message_columns() {
     assert_eq!((d.bid_px[0], d.ask_px[0]), (99.0, 101.0));
     assert!(Schema::book_with_columns(0, 0, vec![Col::int("x").child()], &[]).is_err());
 }
+
+#[test]
+fn a_gap_clears_the_book_and_leaves_it_unknown_until_a_snapshot() {
+    // messages: 1 snapshot, 2 update, 3 the first after a gap, 4 update, 5 snapshot, 6 update
+    let b = Batch::new(vec![
+        ("ts", Column::Int64(vec![1, 1, 2, 3, 4, 5, 5, 6])),
+        (
+            "side",
+            Column::strings(vec!["bid", "ask", "bid", "bid", "ask", "bid", "ask", "ask"]),
+        ),
+        (
+            "price",
+            Column::Int64(vec![90, 110, 80, 85, 105, 95, 100, 102]),
+        ),
+        ("qty", Column::Int64(vec![1, 1, 2, 4, 4, 3, 3, 1])),
+        (
+            "is_snapshot",
+            Column::Bool(vec![true, true, false, false, false, true, true, false]),
+        ),
+        (
+            "gap",
+            Column::Bool(vec![false, false, false, true, false, false, false, false]),
+        ),
+    ])
+    .unwrap();
+    let opts = WriteOptions::new().time_column("ts").book(
+        Book::new()
+            .side("side")
+            .price("price")
+            .qty("qty")
+            .snapshot("is_snapshot")
+            .gap("gap"),
+    );
+    let bytes = write(&b, &opts);
+    assert_eq!(bytes[4], 12, "a book with gaps is Format 1.1");
+    let f = File::from_bytes(bytes).unwrap();
+    let d = f.query().depth(1).unwrap();
+    assert_eq!(
+        d.book_unknown,
+        [false, false, true, true, false, false],
+        "unknown from the gap to the snapshot"
+    );
+    assert_eq!(d.bid_px[1], 90.0);
+    assert!(d.bid_px[2].is_nan() && d.bid_px[3].is_nan() && d.ask_px[3].is_nan());
+    assert_eq!((d.bid_px[4], d.ask_px[4]), (95.0, 100.0));
+    // a book without a gap column has no flags
+    let plain =
+        File::from_bytes(write(&updates(10), &WriteOptions::new().book(Book::new()))).unwrap();
+    assert!(plain.query().depth(1).unwrap().book_unknown.is_empty());
+}

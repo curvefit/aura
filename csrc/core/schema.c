@@ -323,10 +323,25 @@ static int validate_schema(const AuraSchema *s) {
         case AURA_ROLE_LEVEL: if (sl->axis != 1) return vs_fail(s, (int)(i), "the level role is on axis 1"); break;
         case AURA_ROLE_CLEAR: if (!(sl->column_flags & AURA_COL_SNAP_CLEAR)) return vs_fail(s, (int)(i), "the clear role is on the snap_clear column"); break;
         case AURA_ROLE_TIME: if (s->ts_column != (int32_t)i) return vs_fail(s, (int)(i), "the time role is on the time column"); break;
+        case AURA_ROLE_GAP: case AURA_ROLE_UNKNOWN: /* Format 1.1 (7.10): BOOL message columns */
+            if (sl->axis != 0 || sl->phys_kind != AURA_KIND_BOOL) return vs_fail(s, (int)(i), "the gap and unknown roles are on boolean columns of axis 0");
+            if ((r == AURA_ROLE_UNKNOWN) != ((sl->role & AURA_ROLE_HIDDEN) != 0)) return vs_fail(s, (int)(i), "the unknown role is hidden, the gap role is not");
+            break;
         default: return vs_fail(s, (int)(i), "this role is never stored"); /* SIDE and LEVEL_VALUE are derived columns, never stored */
         }
-        if ((sl->role & AURA_ROLE_HIDDEN) && r != AURA_ROLE_CLEAR && r != AURA_ROLE_PRICE && r != AURA_ROLE_QTY)
-            return vs_fail(s, (int)(i), "only the clear, price and quantity roles may be hidden");
+        if ((sl->role & AURA_ROLE_HIDDEN) && r != AURA_ROLE_CLEAR && r != AURA_ROLE_PRICE && r != AURA_ROLE_QTY &&
+            r != AURA_ROLE_UNKNOWN)
+            return vs_fail(s, (int)(i), "only the clear, unknown, price and quantity roles may be hidden");
+    }
+    {   /* a gap (7.10): one gap column, the unknown column with it, and the clear column the gaps clear the book with */
+        int gap = 0, unk = 0, clr = 0;
+        for (uint32_t i = 0; i < s->num_columns; i++) {
+            const uint8_t r = s->columns[i].role & AURA_ROLE_MASK;
+            gap += r == AURA_ROLE_GAP;
+            unk += r == AURA_ROLE_UNKNOWN;
+            clr += (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) != 0;
+        }
+        if (gap > 1 || gap != unk || (gap && !clr)) return vs_fail(s, -1, "a book with gaps has one gap column, one unknown column and a clear column");
     }
     if (s->ts_column >= 0) {
         if ((uint32_t)s->ts_column >= s->num_columns) return vs_fail(s, -1, "the time column is not a column");
@@ -434,7 +449,10 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
 /* The version a plan needs (its coding: the column descriptions, 5.5). A fact of the rows (AURA_BOOK_EMPTY_ROWS) is
    not part of a plan: a plan says how to code a table, and the next table may not have that fact. */
 static uint8_t plan_version(const AuraSchema *s) {
-    (void)s;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const uint8_t r = s->columns[i].role & AURA_ROLE_MASK;
+        if (r == AURA_ROLE_GAP || r == AURA_ROLE_UNKNOWN) return AURA_VERSION_MAX; /* gaps (7.10) */
+    }
     return AURA_VERSION;
 }
 

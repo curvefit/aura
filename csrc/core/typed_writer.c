@@ -598,7 +598,7 @@ static int saved_fit_book(TypedIn *t) {
         }
         got++;
         if (role == AURA_ROLE_TIME) t->time_stated = (int32_t)c;
-        else if (!wide && role >= AURA_ROLE_PRICE && role <= AURA_ROLE_LEVEL) {
+        else if (!wide && ((role >= AURA_ROLE_PRICE && role <= AURA_ROLE_LEVEL) || role == AURA_ROLE_GAP)) {
             t->role[c] = role;
             has_snapshot |= role == AURA_ROLE_SNAPSHOT;
         }
@@ -714,10 +714,11 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
         for (uint32_t i = 0; rel->column && i < t->n; i++) if (!strcmp(t->names[i], rel->column)) c = (int32_t)i;
         if (rel->kind == AURA_REL_ROLE) {
             const uint8_t code = rel->code;
-            static const char *const RN[] = {"", "side", "price", "quantity", "snapshot", "message", "level"};
+            static const char *const RN[] = {"", "side", "price", "quantity", "snapshot", "message", "level", "", "",
+                                             "", "gap"};
             if (!(t->flags & AURA_W_BOOK))
                 return terr(AURA_ERR_SCHEMA, "a book role is stated, but the writer was not opened for a book (AURA_W_BOOK)");
-            if (code < AURA_ROLE_SIDE || code > AURA_ROLE_LEVEL)
+            if ((code < AURA_ROLE_SIDE || code > AURA_ROLE_LEVEL) && code != AURA_ROLE_GAP)
                 return terr(AURA_ERR_SCHEMA, "relation %u: unknown book role %u", r, code);
             if ((rel->nvalues && (code != AURA_ROLE_SIDE || rel->nvalues != 2 || !rel->values)))
                 return terr(AURA_ERR_SCHEMA, "side values are a pair (bid value, ask value) stated with the side");
@@ -728,7 +729,7 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
                 if (c < 0) return terr(AURA_ERR_SCHEMA, "no such column '%s' (stated as the %s column)", rel->column, RN[code]);
                 if (t->role[c]) return terr(AURA_ERR_SCHEMA, "column '%s' is stated with two roles", t->names[c]);
                 for (uint32_t i = 0; i < t->n; i++)
-                    if (t->role[i] == code && code <= AURA_ROLE_SNAPSHOT)
+                    if (t->role[i] == code && (code <= AURA_ROLE_SNAPSHOT || code == AURA_ROLE_GAP))
                         return terr(AURA_ERR_SCHEMA, "two %s columns stated: '%s' and '%s'", RN[code], t->names[i], t->names[c]);
                 if (code == AURA_ROLE_SNAPSHOT && t->none_snapshot)
                     return terr(AURA_ERR_SCHEMA, "a snapshot column and no snapshot column are both stated");

@@ -667,6 +667,7 @@ pub struct Book {
     snapshot: Option<Option<String>>,
     message: Vec<String>,
     level: Vec<String>,
+    gap: Option<String>,
     side_values: Option<(SideValue, SideValue)>,
 }
 
@@ -708,6 +709,13 @@ impl Book {
     /// A column stored per level row even when it is constant within each message.
     pub fn level_column(mut self, name: &str) -> Self {
         self.level.push(name.to_string());
+        self
+    }
+    /// A boolean column, true on the first message after a gap in the recording (the recorder was down): the book
+    /// is cleared there, and until the next snapshot it is unknown, which the depth view (`book_unknown`, no levels)
+    /// and the replay honour (docs/SPEC.md 7.10). A file with a gap column is Format 1.1.
+    pub fn gap(mut self, name: &str) -> Self {
+        self.gap = Some(name.to_string());
         self
     }
     /// The values of the side column that mean bid and ask.
@@ -1291,6 +1299,9 @@ impl Writer {
             }
             for c in &b.level {
                 roles.push((ffi::AURA_ROLE_LEVEL, Some(name(c)?)));
+            }
+            if let Some(c) = &b.gap {
+                roles.push((ffi::AURA_ROLE_GAP, Some(name(c)?)));
             }
         }
         // text side values point into side_bytes (in order)

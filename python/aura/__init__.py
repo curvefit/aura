@@ -96,6 +96,8 @@ from ._core import (
     ROLE_FOUND,
     ROLE_HIDDEN,
     ROLE_MASK,
+    ROLE_GAP,
+    ROLE_UNKNOWN,
     ROLE_TIME,
     AuraBookSuggestionC,
     ROLE_LEVEL,
@@ -570,6 +572,7 @@ def write_book(
     side_values: tuple[Any, Any] | None = None,
     message_columns: Sequence[str] = (),
     level_columns: Sequence[str] = (),
+    gap: str | None = None,
     metadata: Mapping[str, bytes | str] | None = None,
     attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
@@ -604,6 +607,14 @@ def write_book(
     message (e.g. a sequence number) to store once per message; ``level_columns`` lists columns stored per
     level row (an order count, a second quantity) even when they happen to be constant within a message.
 
+    **Messages without levels and gaps.** A row whose ``price``, ``side`` and ``qty`` are null (and its level
+    columns too) is a message without levels: an update that changes nothing, or, flagged as a snapshot, an empty
+    snapshot that empties the book; it reads back as that row. ``gap`` names a boolean column that is true on the
+    first message after the recorder was down: the book is cleared there, nothing of the old book is carried, and
+    until the next snapshot the book is unknown, so ``depth=`` gives no levels for those messages and a
+    ``book_unknown`` flag per message, and ``read(path, replay=True)["unknown"]`` marks them. A file with such
+    messages or a gap column is Aura Format 1.1 (version byte 12), which Aura 1.0 cannot read.
+
     **Memory.** When every column has a role (``ts``, ``side``, ``price``, ``qty``, ``snapshot`` and every
     other column in ``message_columns`` or ``level_columns``; ``ts=False`` and ``snapshot=False`` count),
     nothing is found from the whole table: the book is written as its rows arrive, holding only its first
@@ -622,7 +633,7 @@ def write_book(
 
     Returns None, or the file bytes when ``path`` is None.
     """
-    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns)
+    roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
     w = Writer(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size, profile=profile,
                _roles=roles, description=description, relations=relations)
     try:
@@ -662,6 +673,7 @@ class BookWriter(Writer):
         side_values: tuple[Any, Any] | None = None,
         message_columns: Sequence[str] = (),
         level_columns: Sequence[str] = (),
+        gap: str | None = None,
         metadata: Mapping[str, bytes | str] | None = None,
         attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
         block_size: int = AURA_DEFAULT_BLOCK,
@@ -669,13 +681,14 @@ class BookWriter(Writer):
         description: str | None = None,
         relations: Mapping[str, Any] | None = None,
     ) -> None:
-        roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns)
+        roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
         super().__init__(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size,
                          profile=profile, _roles=roles, description=description, relations=relations)
 
 
 def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: Any,
-                  message_columns: Sequence[str], level_columns: Sequence[str] = ()) -> list[tuple[int, str | None, Any]]:
+                  message_columns: Sequence[str], level_columns: Sequence[str] = (),
+                  gap: str | None = None) -> list[tuple[int, str | None, Any]]:
     if side_values is not None and (isinstance(side_values, (str, bytes)) or len(side_values) != 2):
         raise ValueError(f"side_values must be a pair (bid_value, ask_value), got {side_values!r}")
     roles: list[tuple[int, str | None, Any]] = [(r, c, None) for r, c in ((ROLE_SIDE, side), (ROLE_PRICE, price),
@@ -689,6 +702,8 @@ def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: A
             raise TypeError(f"{what} is a list of column names, got {cols!r}")
     roles += [(ROLE_MESSAGE, c, None) for c in message_columns]
     roles += [(ROLE_LEVEL, c, None) for c in level_columns]
+    if gap is not None:
+        roles.append((ROLE_GAP, gap, None))
     return roles
 
 
@@ -1725,8 +1740,11 @@ def _read_replay(f: _File, start: Any, end: Any, threads: int, verify_crc: bool)
     cols = {f.names[i]: h.view(lib.aura_replay_group_column(ptr, i, None), ng, kinds.get(c.phys_kind, np.int64))
             for i, c in enumerate(f.sc.columns[:f.ncolumns]) if c.axis == 0 and c.phys_kind != AURA_KIND_BYTES16}
     left = [f.names[i] for i in range(f.ncolumns) if lib.aura_replay_column_state(ptr, i) == 3]  # .._COL_PER_ROW
+    # a book with gaps (docs/SPEC.md 7.10): per message, whether the book is unknown (a gap without a snapshot since)
+    unknown = next((cols[f.names[i]] for i, c in enumerate(f.sc.columns[:f.ncolumns])
+                    if (c.role & 0x3F) == ROLE_UNKNOWN and f.names[i] in cols), None)
     return {"blocks": blocks, "group_rows": h.view(lib.aura_replay_group_rows(ptr), ng, np.int64), "columns": cols,
-            "value_columns": vnames, "not_carried": left}
+            "value_columns": vnames, "not_carried": left, "unknown": unknown}
 
 
 class ReplayBook:
@@ -1863,6 +1881,7 @@ def _scan_blocks(source: Any, cols: list[str] | None, start: Any, end: Any, wher
 
 _ROLE_NAMES = {ROLE_SIDE: "side", ROLE_PRICE: "price", ROLE_QTY: "quantity", ROLE_SNAPSHOT: "snapshot",
                ROLE_MESSAGE: "message", ROLE_LEVEL: "level", ROLE_CLEAR: "clear", ROLE_LEVEL_VALUE: "level value",
+               ROLE_GAP: "gap", ROLE_UNKNOWN: "unknown",
                ROLE_TIME: "time"}
 
 

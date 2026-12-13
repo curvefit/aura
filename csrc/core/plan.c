@@ -70,8 +70,8 @@ int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len) {
 /* ---- Plan text ---------------------------------------------------------------------------------------------- */
 static const char *const PLAN_FLAGS[7] = {"unsigned", "nullable", "omit_when_zero", "shift_m1", "snap_clear",
                                           "exceptions", "f32"};
-static const char *const PLAN_ROLES[AURA_ROLE_COUNT] = {"none", "side", "price", "quantity", "snapshot", "message",
-                                                        "level", "clear", "level_value", "time"};
+static const char *const PLAN_ROLES[AURA_ROLE_ALL] = {"none", "side", "price", "quantity", "snapshot", "message",
+                                                      "level", "clear", "level_value", "time", "gap", "unknown"};
 static const char *const PLAN_PROFILES[3] = {"fast", "default", "small"};
 static const char *const PLAN_HOLDS[4] = {"plain", "large", "view", "dict"};
 static const char *const PLAN_UNITS[4] = {"s", "ms", "us", "ns"};
@@ -138,7 +138,7 @@ static void pt_hold(BufW *o, const AuraLogical *lg) {
 static void pt_role(BufW *o, uint8_t role) {
     if (!role) return;
     uint8_t r = role & AURA_ROLE_MASK;
-    pt_printf(o, " role=%s%s%s", r < AURA_ROLE_COUNT ? PLAN_ROLES[r] : "?", (role & AURA_ROLE_HIDDEN) ? ",hidden" : "",
+    pt_printf(o, " role=%s%s%s", r < AURA_ROLE_ALL ? PLAN_ROLES[r] : "?", (role & AURA_ROLE_HIDDEN) ? ",hidden" : "",
               (role & AURA_ROLE_FOUND) ? ",found" : "");
 }
 
@@ -431,7 +431,7 @@ static int pt_parse_type(PT *t, AuraLogical *lg) {
 static int pt_parse_role(PT *t, uint8_t *role) {
     uint8_t w[40];
     if (!pt_get(t, w, sizeof w, NULL, NULL)) return 0;
-    int r = pt_index((const char *)w, PLAN_ROLES, AURA_ROLE_COUNT);
+    int r = pt_index((const char *)w, PLAN_ROLES, AURA_ROLE_ALL);
     if (r < 0) return pt_fail(t, "unknown role '%s'", w);
     *role = (uint8_t)r;
     while (pt_eat(t, ',')) {
@@ -1048,7 +1048,7 @@ int aura_writer_suggest(const AuraWriter *w, char **text) {
         pt_puts(&o, "# Roles of the order book (found: by the writer from the values, then the names; stated: by the caller):\n");
         for (uint32_t i = 0; i < s->num_columns; i++) {
             const uint8_t r = s->columns[i].role;
-            if (!(r & AURA_ROLE_MASK) || (r & AURA_ROLE_HIDDEN) || (r & AURA_ROLE_MASK) >= AURA_ROLE_COUNT) continue;
+            if (!(r & AURA_ROLE_MASK) || (r & AURA_ROLE_HIDDEN) || (r & AURA_ROLE_MASK) >= AURA_ROLE_ALL) continue;
             pt_printf(&o, "# %s: ", PLAN_ROLES[r & AURA_ROLE_MASK]);
             pt_name(&o, s->columns[i].name);
             pt_printf(&o, " (%s)\n", (r & AURA_ROLE_FOUND) ? "found" : "stated");

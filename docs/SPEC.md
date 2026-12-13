@@ -381,7 +381,7 @@ not required to be unique. The header holds no string-dictionary data.
 | `ctx_mode` | `u8` | Context mode, `0 ..= 6` (5.2) |
 | `ctx_column` | `u16` | Context source column, or `0xFFFF` |
 | `cond_column` | `u16` | Condition column for `OMIT_WHEN_ZERO`, or `0xFFFF` |
-| `role` | `u8` | The column's book role (7.9): `0` none; `2` price, `3` quantity, `4` snapshot flag, `5` message column, `6` level field, `7` clear flag, `9` time; bit `0x80` (`AURA_ROLE_HIDDEN`): the column is the book's own, not a column of the caller's table; bit `0x40` (`AURA_ROLE_FOUND`): the writer found the role, nobody stated it (information only: no reader decision depends on it) |
+| `role` | `u8` | The column's book role (7.9): `0` none; `2` price, `3` quantity, `4` snapshot flag, `5` message column, `6` level field, `7` clear flag, `9` time; Format 1.1: `10` gap flag, `11` unknown flag (7.10); bit `0x80` (`AURA_ROLE_HIDDEN`): the column is the book's own, not a column of the caller's table; bit `0x40` (`AURA_ROLE_FOUND`): the writer found the role, nobody stated it (information only: no reader decision depends on it) |
 
 `u16` fields are little-endian.
 
@@ -446,8 +446,10 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
 20. Roles (7.9): a column with a role (`role != 0`) is in a book with `key_mode == AURA_KEY_GROUP_PRICE` and
     `num_groups == 2`; role (without `0x80` and `0x40`) `2` only on the `LADDER` column, `3` only on a `STATE`
     column, `4` and `5` only on the parent axis, `6` only on the child axis, `7` only on the `SNAP_CLEAR` column,
-    `9` only on the time column; no other role value (`0x40` alone is none); `0x80` only with roles `2`, `3` and
-    `7`. `book_flags` has no bit but `0x01` and `0x02`, and is `0` without derived columns.
+    `9` only on the time column, `10` and `11` (Format 1.1) only on `BOOL` columns of the parent axis, `11` hidden
+    and `10` not; no other role value (`0x40` alone is none); `0x80` only with roles `2`, `3`, `7` and `11`; a
+    book with a role-`10` column has exactly one, exactly one role-`11` column and a `SNAP_CLEAR` column (7.10).
+    `book_flags` has no bit but `0x01`, `0x02` and (Format 1.1) `0x04`, and is `0` without derived columns.
 21. Derived columns (7.9): as given there.
 
 `aura_schema_add_column` (the explicit-schema writer) gives a column the plain type of its kind: `INT64`
@@ -1595,6 +1597,9 @@ then applies them (the replay arrays of 11.3), keeping the best bid and the best
 the array of current values from them: what a view costs follows the depth and the empty level numbers it crosses in the
 block's own table, never the number of resting levels.
 
+In a book with gaps (7.10) the view gives every level of a message whose unknown flag is set as missing, and one
+more column, `book_unknown`, with that flag of every message.
+
 So that this view is never ambiguous, the reference writer (`aura_writer_write_batch`) refuses, in a
 schema with book type 1, a `LADDER` value of `INT64_MIN` and a negative value in the first `STATE` column
 (`AURA_ERR_ARGS`). The file format itself does not forbid them.
@@ -1739,6 +1744,26 @@ gives one row per message, every level column from its message's levels (a messa
 the table has columns is damaged). Hidden columns are not in the table view; the levels view lists every stored
 column.
 
+### 7.10 Gaps in the recording (Format 1.1)
+
+A recorder that was down for a while lost the updates of that time, so the book it rebuilds after the gap is wrong
+until the feed sends a snapshot. The caller states a `BOOL` column as the *gap flag* (`AURA_REL_ROLE` with
+`AURA_ROLE_GAP`; Python `gap=`, Rust `Book::gap`), true on the first message after a gap. It is a message column and
+a key of the message cut (7.2), stored with role `10`. The writer then
+
+- sets the clear flag (the `SNAP_CLEAR` column, which a book with a gap flag has also without a snapshot flag) on
+  every message whose gap flag is true, so the book is cleared there (7.7) and nothing of it is carried past the gap;
+- stores a hidden `BOOL` column `_book_unknown` (role `11` with `0x80`, named free of the caller's names like the clear
+  flag, its position after the caller's and after the clear flag's), true on the messages whose book is unknown:
+  `unknown[m] = 0` when message `m` is a snapshot message (its snapshot flag true), else `1` when its gap flag is
+  true, else `unknown[m - 1]` (`0` before the first message). So a message after a gap is unknown until the next
+  snapshot message, and a book without a snapshot flag stays unknown after its first gap.
+
+The unknown flag is stored per message, not derived from earlier blocks, so every block keeps decoding on its own
+(1.4). Readers honour it: the depth view gives no levels for an unknown message and the flag as `book_unknown`
+(7.8); the replay arrays (11.3) clear the book at a gap (the clear flag) and carry the flag with the message columns
+(Python: `read(path, replay=True)["unknown"]`). A file with a gap flag gets the version byte 12.
+
 ---
 
 ## 8. String dictionaries
@@ -1828,6 +1853,7 @@ the writer gives the version byte 12 only to a file that holds one of them (`sch
 a file of version 11 that holds one (`AURA_ERR_CORRUPT`):
 
 - `book_flags` bit `0x04`, `AURA_BOOK_EMPTY_ROWS`: messages without levels are rows of the table (3.2, 7.9).
+- the column roles `10` (gap flag) and `11` (unknown flag) of a book with gaps (3.3, 7.10).
 
 A saved plan (5.5) carries the version its coding needs, which a fact of the rows such as `AURA_BOOK_EMPTY_ROWS`
 does not raise. Version 11 freezes Format 1.0 and adds the optional named attachments (3.8, the trailer's

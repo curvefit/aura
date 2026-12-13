@@ -98,6 +98,9 @@ pub struct DepthBook {
     pub ask_px: Vec<f64>,
     /// Ask quantities.
     pub ask_qty: Vec<f64>,
+    /// A book with gaps (Format 1.1, [`Book::gap`](crate::Book::gap)): per message, whether the book is unknown
+    /// (from a gap to the next snapshot; its levels are then missing). Empty for a book without gaps.
+    pub book_unknown: Vec<bool>,
 }
 
 /// Borrowed view of one string column's dictionary in Arrow layout: entry `i` is
@@ -1287,12 +1290,13 @@ impl<'a> ReadBuilder<'a> {
             f,
             ffi::AURA_VIEW_DEPTH,
             k as u32,
-            ffi::AURA_OUT_WIDE | ffi::AURA_OUT_NULL_BYTES,
+            ffi::AURA_OUT_WIDE | ffi::AURA_OUT_NULL_BYTES | ffi::AURA_OUT_BOOL_BYTES,
         )?;
         let rows = unsafe { ffi::aura_result_rows(r.0) } as usize;
         let ncols = unsafe { ffi::aura_result_ncolumns(r.0) };
         let mut ts = vec![0i64; rows];
-        let first = if ncols == 5 {
+        /* the time column comes first when there is one; the levels are lists */
+        let first = if ncols > 0 && result_column(r.0, 0)?.list_size == 0 {
             let o = result_column(r.0, 0)?;
             ts = if o.values_type == ffi::AURA_T_FLOAT64 {
                 /* a float time column: the stored form the view always gave (raw bits) */
@@ -1311,6 +1315,15 @@ impl<'a> ReadBuilder<'a> {
             let o = result_column(r.0, first + j)?;
             Ok(items::<f64>(o.values, rows * k).to_vec())
         };
+        let book_unknown = if ncols > first + 4 {
+            let o = result_column(r.0, first + 4)?;
+            items::<u8>(o.values, rows)
+                .iter()
+                .map(|&b| b != 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(DepthBook {
             rows,
             depth: k,
@@ -1319,6 +1332,7 @@ impl<'a> ReadBuilder<'a> {
             bid_qty: list(1)?,
             ask_px: list(2)?,
             ask_qty: list(3)?,
+            book_unknown,
         })
     }
 

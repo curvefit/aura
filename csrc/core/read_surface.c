@@ -2578,6 +2578,40 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
     if (rc == AURA_OK && np)
         rc = aura_file_read_depth_ex(f, b0, b1, k, as_float, tsv, tsn, bk[0], bk[1], bk[2], bk[3], P->o.nthreads,
                                      P->o.verify_crc);
+    /* a book with gaps (7.10): on a message whose book is unknown every level is missing, and the view has the
+       unknown flag of every message (column book_unknown) */
+    int32_t uc = -1;
+    for (uint32_t i = 0; i < f->schema.num_columns; i++)
+        if ((f->schema.columns[i].role & AURA_ROLE_MASK) == AURA_ROLE_UNKNOWN) uc = (int32_t)i;
+    if (rc == AURA_OK && uc >= 0) {
+        Dec u;
+        AuraMask um = {{0}};
+        mask_set(&um, (uint32_t)uc);
+        rc = dec_init(&u, f->schema.num_columns, f->schema.num_groups);
+        u.al = d.al; /* the flags may go to the result: the read's allocator */
+        if (rc == AURA_OK) rc = dec_read(f, b0, b1, NULL, &um, AURA_OUT_BOOL_BYTES, 0, P->o.nthreads, P->o.verify_crc, NULL, 0, &u);
+        if (rc == AURA_OK && u.np != np) rc = terr(AURA_ERR_CORRUPT, "the file is damaged: the unknown flags do not cover the messages");
+        if (rc == AURA_OK) {
+            const uint8_t *uv = (const uint8_t *)u.data[uc];
+            const int64_t miss = INT64_MIN;
+            const double nan = NAN, zero = 0.0;
+            for (int64_t m = 0; m < np; m++) {
+                if (!uv[m]) continue;
+                for (int j = 0; j < 4; j++) {
+                    uint8_t *row = (uint8_t *)bk[j] + 8 * (size_t)m * (size_t)k;
+                    for (int q = 0; q < k; q++) {
+                        if (j & 1) { if (as_float) memcpy(row + 8 * q, &zero, 8); else memset(row + 8 * q, 0, 8); }
+                        else if (as_float) memcpy(row + 8 * q, &nan, 8);
+                        else memcpy(row + 8 * q, &miss, 8);
+                    }
+                }
+            }
+            d.data[uc] = u.data[uc];
+            u.data[uc] = NULL;
+            d.form[uc] = u.form[uc];
+        }
+        dec_free(&u);
+    }
     AuraResult *r = NULL;
     uint8_t *pk = NULL;
     int64_t *pidx = NULL, n = np;
@@ -2602,7 +2636,7 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
         }
     }
     if (rc == AURA_OK) rc = keep_index(pk, np, &pidx, &n);
-    const uint32_t nout = (ts >= 0 ? 1u : 0u) + 4u;
+    const uint32_t nout = (ts >= 0 ? 1u : 0u) + 4u + (uc >= 0 ? 1u : 0u);
     if (rc == AURA_OK && !(r = result_new(P, nout))) rc = AURA_ERR_NOMEM;
     if (rc == AURA_OK) {
         uint32_t o = 0;
@@ -2632,6 +2666,10 @@ static int read_depth(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult **ou
                 a->values = steal(r, &bk[j]);
                 if (!a->values) rc = AURA_ERR_NOMEM;
             }
+        }
+        if (rc == AURA_OK && uc >= 0) {
+            rc = set_name(r, o + 4, "book_unknown");
+            if (rc == AURA_OK) rc = out_column(f, r, &d, (uint32_t)uc, pidx, n, P->o.out_flags, P->o.nthreads, &r->cols[o + 4]);
         }
     }
     for (int j = 0; j < 4; j++) ra_free(d.al, bk[j]);

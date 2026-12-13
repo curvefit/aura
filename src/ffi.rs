@@ -149,6 +149,11 @@ pub const AURA_ROLE_SNAPSHOT: u8 = 4;
 pub const AURA_ROLE_MESSAGE: u8 = 5;
 pub const AURA_ROLE_LEVEL: u8 = 6;
 pub const AURA_ROLE_TIME: u8 = 9;
+/// Format 1.1: a book's gap flag (stated), and the hidden flag of the messages whose book is unknown (docs/SPEC.md 7.10).
+pub const AURA_ROLE_GAP: u8 = 10;
+pub const AURA_ROLE_UNKNOWN: u8 = 11;
+/// AuraSchema.book_flags of Format 1.1: a message without levels is a row of the table (docs/SPEC.md 7.9).
+pub const AURA_BOOK_EMPTY_ROWS: u8 = 0x04;
 /// Role bits: a column the writer added for the book, and a role the writer found (nobody stated it).
 pub const AURA_ROLE_HIDDEN: u8 = 0x80;
 pub const AURA_ROLE_FOUND: u8 = 0x40;

@@ -1384,8 +1384,38 @@ static void book_plan_marks(const TypedIn *t, AuraSchema *sc, AuraDerived *dv);
    time, the snapshot flag, the price and the quantity. bc[j] gets stored column j's source (caller -1: the clear
    flag, its values set by the caller of this function); the side *d moves to the writer. *clear_at: the clear flag's
    stored column, or -1. */
+/* A hidden column of the book: a name no caller column has (base, then base_<k>), its position after the caller's
+   (and the hidden columns before it) */
+static int book_hidden(AuraWriter *w, const char *base, uint8_t flags, uint8_t role, uint32_t pos) {
+    TypedIn *t = w->typed;
+    AuraSchema *sc = &w->schema;
+    const int idx = aura_schema_add_column(sc, base, AURA_KIND_BOOL, 0, 0, flags, AURA_OP_AUTO, AURA_NO_COLUMN,
+                                           AURA_NO_COLUMN, AURA_CTX_AUTO, AURA_NO_COLUMN);
+    if (idx < 0) return terr(AURA_ERR_SCHEMA, "too many columns");
+    for (int k = 2; ; k++) {
+        int taken = 0;
+        for (uint32_t c = 0; c < t->n; c++) if (!strcmp(t->names[c], sc->columns[idx].name)) taken = 1;
+        if (!taken) break;
+        snprintf(sc->columns[idx].name, AURA_MAX_NAME, "%s_%d", base, k);
+    }
+    sc->columns[idx].position = pos;
+    sc->columns[idx].role = (uint8_t)(role | AURA_ROLE_HIDDEN);
+    return idx;
+}
+
+/* The values of the book's hidden columns for the messages coded next: the clear flag and the unknown flag (7.10) */
+static void book_set_extras(const AuraWriter *w, BookCol *bc, const uint8_t *clear, const uint8_t *unknown) {
+    for (uint32_t j = 0; j < w->schema.num_columns; j++) {
+        if (bc[j].caller >= 0) continue;
+        const uint8_t r = w->schema.columns[j].role & AURA_ROLE_MASK;
+        bc[j].extra = r == AURA_ROLE_UNKNOWN ? unknown : clear;
+    }
+}
+
 static int book_flat_schema(AuraWriter *w, int32_t ts, int32_t snap, int32_t side, int32_t px, int32_t qt,
                             const uint8_t *parent, const uint8_t found[4], BookCol *bc, AuraDerived **d, int *clear_at) {
+    int32_t gap = -1; /* the gap flag (7.10), stated only */
+    for (uint32_t c = 0; c < w->typed->n; c++) if (w->typed->role[c] == AURA_ROLE_GAP) gap = (int32_t)c;
     TypedIn *t = w->typed;
     book_schema_init(w);
     AuraSchema *sc = &w->schema;
@@ -1402,28 +1432,27 @@ static int book_flat_schema(AuraWriter *w, int32_t ts, int32_t snap, int32_t sid
         if ((idx = book_add(w, (uint32_t)snap, 0, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN, AURA_ROLE_SNAPSHOT | found[1])) < 0) return idx;
         bc[nb++].caller = snap;
     }
+    if (gap >= 0) {
+        if ((idx = book_add(w, (uint32_t)gap, 0, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN, AURA_ROLE_GAP)) < 0) return idx;
+        bc[nb++].caller = gap;
+    }
     for (int pass = 0; pass < 2; pass++)
         for (uint32_t c = 0; c < t->n; c++) {
-            if ((int32_t)c == ts || (int32_t)c == snap || !parent[c]) continue;
+            if ((int32_t)c == ts || (int32_t)c == snap || (int32_t)c == gap || !parent[c]) continue;
             if (pass == 0 ? t->role[c] != AURA_ROLE_MESSAGE : t->role[c] == AURA_ROLE_MESSAGE) continue;
             if ((idx = book_add(w, c, 0, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN,
                                 t->role[c] == AURA_ROLE_MESSAGE ? AURA_ROLE_MESSAGE : 0)) < 0) return idx;
             bc[nb++].caller = (int32_t)c;
         }
-    if (snap >= 0) {
-        idx = aura_schema_add_column(sc, "_snapshot_start", AURA_KIND_BOOL, 0, 0, AURA_COL_SNAP_CLEAR, AURA_OP_AUTO,
-                                     AURA_NO_COLUMN, AURA_NO_COLUMN, AURA_CTX_AUTO, AURA_NO_COLUMN);
-        if (idx < 0) return terr(AURA_ERR_SCHEMA, "too many columns");
-        /* a name no caller column has */
-        for (int k = 2; ; k++) {
-            int taken = 0;
-            for (uint32_t c = 0; c < t->n; c++) if (!strcmp(t->names[c], sc->columns[idx].name)) taken = 1;
-            if (!taken) break;
-            snprintf(sc->columns[idx].name, AURA_MAX_NAME, "_snapshot_start_%d", k);
-        }
-        sc->columns[idx].position = t->n;
-        sc->columns[idx].role = AURA_ROLE_CLEAR | AURA_ROLE_HIDDEN;
+    uint32_t hpos = t->n; /* hidden columns: positions after the caller's */
+    if (snap >= 0 || gap >= 0) { /* the clear flag: snapshots and gaps clear the book */
+        if ((idx = book_hidden(w, "_snapshot_start", AURA_COL_SNAP_CLEAR, AURA_ROLE_CLEAR, hpos++)) < 0) return idx;
         if (clear_at) *clear_at = idx;
+        bc[nb].caller = -1;
+        bc[nb++].extra = NULL;
+    }
+    if (gap >= 0) { /* the unknown flag: from a gap to the next snapshot (7.10) */
+        if ((idx = book_hidden(w, "_book_unknown", 0, AURA_ROLE_UNKNOWN, hpos++)) < 0) return idx;
         bc[nb].caller = -1;
         bc[nb++].extra = NULL;
     }
@@ -1554,7 +1583,7 @@ static int book_flat(AuraWriter *w) {
     S->column[AURA_ROLE_TIME] = ts;
     int rc = AURA_OK;
     uint8_t *numc = (uint8_t *)calloc(t->n, 1), *keys = (uint8_t *)calloc(t->n, 1), *parent = (uint8_t *)calloc(t->n, 1);
-    uint8_t *is_ask = (uint8_t *)malloc((size_t)(n ? n : 1)), *clear = NULL;
+    uint8_t *is_ask = (uint8_t *)malloc((size_t)(n ? n : 1)), *clear = NULL, *unknown = NULL;
     uint8_t *cut = (uint8_t *)malloc((size_t)(n ? n : 1)), *scratch = (uint8_t *)malloc((size_t)(n ? n : 1));
     int64_t *starts = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1)), *gc[2] = {NULL, NULL};
     BookCol *bc = (BookCol *)calloc(t->n + 1, sizeof(BookCol));
@@ -1611,10 +1640,15 @@ static int book_flat(AuraWriter *w) {
             BOOK_FAIL("side column '%s': its values and its prices disagree on which is the bid", t->names[side]);
     }
     if (mo) for (int64_t r = 0, k = 0; r < n; r++) is_ask[r] = mo[r] ? 0 : is_ask_l[k++];
-    /* messages: the time, the snapshot flag and the stated message columns are keys */
+    /* messages: the time, the snapshot flag, the gap flag and the stated message columns are keys */
     if (ts >= 0) keys[ts] = 1;
-    for (uint32_t c = 0; c < t->n; c++)
-        if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT) keys[c] = 1;
+    int32_t gap = -1;
+    for (uint32_t c = 0; c < t->n; c++) {
+        if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT || t->role[c] == AURA_ROLE_GAP) keys[c] = 1;
+        if (t->role[c] == AURA_ROLE_GAP) gap = (int32_t)c;
+    }
+    if (gap >= 0 && t->types[gap].type != AURA_T_BOOL)
+        BOOK_FAIL("gap column '%s' must be boolean, is %s", t->names[gap], LT_NAMES[t->types[gap].type]);
     int64_t m = book_cut(t, n, keys, is_ask, mo, cut, starts);
     if (!st_book_number(t, (uint32_t)qt, nl, 1, why, sizeof why)) BOOK_FAIL("%s", why);
     if (ts >= 0 && st_has_null(t, (uint32_t)ts, n))
@@ -1714,15 +1748,22 @@ static int book_flat(AuraWriter *w) {
     /* message columns hold one row per message */
     for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) if (parent[c]) rc = st_gather(t, c, starts, m);
     if (rc != AURA_OK) { rc = terr(rc, "out of memory"); goto done; }
-    if (snap >= 0) {
-        /* which snapshot messages clear the book: the first of each run of snapshot messages with the same time
-           (a null flag is not a snapshot) */
-        if (!(clear = (uint8_t *)malloc((size_t)(m ? m : 1)))) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
-        const TStage *s = &t->st[snap];
+    if (snap >= 0 || gap >= 0) {
+        /* which messages clear the book: the first of each run of snapshot messages with the same time (a null flag
+           is not a snapshot), and every message after a gap (7.10); from a gap to the next snapshot the book is
+           unknown */
+        if (!(clear = (uint8_t *)calloc((size_t)(m ? m : 1), 1))) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+        if (gap >= 0 && !(unknown = (uint8_t *)calloc((size_t)(m ? m : 1), 1))) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+        const TStage *s = snap >= 0 ? &t->st[snap] : NULL, *gs = gap >= 0 ? &t->st[gap] : NULL;
+        uint8_t state = 0;
         for (int64_t k = 0; k < m; k++) {
-            int on = !(s->nulls && s->nulls[k]) && s->data[k];
-            int prev = k > 0 && !(s->nulls && s->nulls[k - 1]) && s->data[k - 1];
-            clear[k] = (uint8_t)(on && !(prev && (ts < 0 || st_same(t, (uint32_t)ts, k - 1, k))));
+            const int on = s && !(s->nulls && s->nulls[k]) && s->data[k];
+            const int prev = s && k > 0 && !(s->nulls && s->nulls[k - 1]) && s->data[k - 1];
+            const int g = gs && !(gs->nulls && gs->nulls[k]) && gs->data[k];
+            clear[k] = (uint8_t)((on && !(prev && (ts < 0 || st_same(t, (uint32_t)ts, k - 1, k)))) || g);
+            if (on) state = 0;
+            else if (g) state = 1;
+            if (unknown) unknown[k] = state;
         }
     }
     /* plans: message columns on their message rows, level columns on all rows */
@@ -1750,7 +1791,7 @@ static int book_flat(AuraWriter *w) {
     {
         const uint8_t found[4] = {F_TS, F_SNAP, F_PX, F_QT};
         if ((rc = book_flat_schema(w, ts, snap, side, px, qt, parent, found, bc, &d, NULL)) != AURA_OK) goto done;
-        for (uint32_t j = 0; j < w->schema.num_columns; j++) if (bc[j].caller < 0) bc[j].extra = clear;
+        book_set_extras(w, bc, clear, unknown);
         if (mo) w->schema.book_flags |= AURA_BOOK_EMPTY_ROWS; /* a message without levels is a row of the table */
     }
     t->book = 1;
@@ -1760,6 +1801,7 @@ static int book_flat(AuraWriter *w) {
 done:
     free(mono); free(cut); free(scratch);
     if (is_ask_l != is_ask) free(is_ask_l);
+    free(unknown);
     free(numc); free(keys); free(parent); free(is_ask); free(clear); free(starts); free(gc[0]); free(gc[1]); free(bc);
     free(d);
     free(mo); free(lvl);
@@ -1782,6 +1824,8 @@ struct BookStream {
     uint8_t  last_on, fed_on;
     uint8_t  last_ts[8], fed_ts[8]; /* fed_*: those of the last message being coded */
     int      any_zero;  /* a quantity of 0 was seen */
+    int32_t  gap;       /* the gap flag (7.10), or -1 */
+    uint8_t  unk, fed_unk; /* the book is unknown after the messages coded (a gap without a snapshot since) */
 };
 
 static void book_stream_free(struct BookStream *bs) {
@@ -1802,7 +1846,7 @@ static int book_stream_eligible(const TypedIn *t) {
         case AURA_ROLE_PRICE: px = 1; break;
         case AURA_ROLE_QTY: qt = 1; break;
         case AURA_ROLE_SNAPSHOT: snap = 1; break;
-        case AURA_ROLE_MESSAGE: case AURA_ROLE_LEVEL: break;
+        case AURA_ROLE_MESSAGE: case AURA_ROLE_LEVEL: case AURA_ROLE_GAP: break;
         default: if ((int32_t)c != t->time_stated) return 0;
         }
     }
@@ -1962,9 +2006,14 @@ static int book_stream_plan(AuraWriter *w, int more) {
 #define BS_FAIL(...) do { rc = terr(AURA_ERR_TYPE, __VA_ARGS__); goto done; } while (0)
     /* message columns: the time, the snapshot flag and the message columns (the keys); the others are level rows */
     if (ts >= 0) bs->parent[ts] = 1;
-    for (uint32_t c = 0; c < t->n; c++)
-        if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT) bs->parent[c] = 1;
+    bs->gap = -1;
+    for (uint32_t c = 0; c < t->n; c++) {
+        if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT || t->role[c] == AURA_ROLE_GAP) bs->parent[c] = 1;
+        if (t->role[c] == AURA_ROLE_GAP) bs->gap = (int32_t)c;
+    }
     for (uint32_t c = 0; c < t->n; c++) child[c] = !bs->parent[c];
+    if (bs->gap >= 0 && t->types[bs->gap].type != AURA_T_BOOL)
+        BS_FAIL("gap column '%s' must be boolean, is %s", t->names[bs->gap], LT_NAMES[t->types[bs->gap].type]);
     /* messages without levels (null price); the level columns hold nothing there */
     if ((rc = book_empty_rows(t, side, px, qt, n, &mo, &lvl, &nl)) != AURA_OK) goto done;
     for (uint32_t c = 0; mo && c < t->n; c++)
@@ -2042,7 +2091,7 @@ static int book_stream_flush(AuraWriter *w, int final) {
     char why[512] = "";
     int rc = AURA_OK;
     const int32_t ts = bs->ts, side = bs->side, px = bs->px, qt = bs->qt, snap = bs->snap;
-    uint8_t *is_ask = (uint8_t *)malloc((size_t)n), *cut = (uint8_t *)malloc((size_t)n), *clear = NULL;
+    uint8_t *is_ask = (uint8_t *)malloc((size_t)n), *cut = (uint8_t *)malloc((size_t)n), *clear = NULL, *unknown = NULL;
     int64_t *starts = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1)), *gc[2] = {NULL, NULL}, *lvl = NULL, nl = n;
     TStage *kept = (TStage *)calloc(t->n, sizeof(TStage));
     uint8_t *swapped = (uint8_t *)calloc(t->n, 1), *child = (uint8_t *)calloc(t->n, 1), *mo = NULL, *is_ask_l = is_ask;
@@ -2078,8 +2127,13 @@ static int book_stream_flush(AuraWriter *w, int final) {
     if (lvl) { nl_done = 0; while (nl_done < nl && lvl[nl_done] < nr) nl_done++; }
     gc[0] = (int64_t *)malloc(sizeof(int64_t) * (size_t)done);
     gc[1] = (int64_t *)malloc(sizeof(int64_t) * (size_t)done);
-    if (snap >= 0) clear = (uint8_t *)malloc((size_t)done);
-    if (!gc[0] || !gc[1] || (snap >= 0 && !clear)) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
+    const int32_t gap = bs->gap;
+    if (snap >= 0 || gap >= 0) clear = (uint8_t *)calloc((size_t)done, 1);
+    if (gap >= 0) unknown = (uint8_t *)calloc((size_t)done, 1);
+    if (!gc[0] || !gc[1] || ((snap >= 0 || gap >= 0) && !clear) || (gap >= 0 && !unknown)) {
+        rc = terr(AURA_ERR_NOMEM, "out of memory");
+        goto done;
+    }
     int empty = 0;
     for (int64_t k = 0; k < done; k++) {
         int64_t a = 0, rows = 0;
@@ -2089,22 +2143,28 @@ static int book_stream_flush(AuraWriter *w, int final) {
         empty |= rows == 0;
     }
     const uint32_t tw = ts >= 0 ? lt_width(&t->types[ts]) : 0;
-    if (snap >= 0) {
-        /* the first of each run of snapshot messages with the same time clears the book, across batches too */
-        const TStage *s = &t->st[snap];
+    bs->fed_unk = bs->unk;
+    if (snap >= 0 || gap >= 0) {
+        /* the first of each run of snapshot messages with the same time clears the book, across batches too, and so
+           does every message after a gap; the book is unknown from a gap to the next snapshot (7.10) */
+        const TStage *s = snap >= 0 ? &t->st[snap] : NULL, *gs = gap >= 0 ? &t->st[gap] : NULL;
         for (int64_t k = 0; k < done; k++) {
             const int64_t r = starts[k];
-            const int on = !(s->nulls && s->nulls[r]) && s->data[r];
+            const int on = s && !(s->nulls && s->nulls[r]) && s->data[r];
+            const int g = gs && !(gs->nulls && gs->nulls[r]) && gs->data[r];
             int prev, same;
             if (k == 0) {
                 prev = bs->fed && bs->last_on;
                 same = ts < 0 || (bs->fed && !memcmp(bs->last_ts, t->st[ts].data + (size_t)r * tw, tw));
             } else {
                 const int64_t q = starts[k - 1];
-                prev = !(s->nulls && s->nulls[q]) && s->data[q];
+                prev = s && !(s->nulls && s->nulls[q]) && s->data[q];
                 same = ts < 0 || st_same(t, (uint32_t)ts, q, r);
             }
-            clear[k] = (uint8_t)(on && !(prev && same));
+            clear[k] = (uint8_t)((on && !(prev && same)) || g);
+            if (on) bs->fed_unk = 0;
+            else if (g) bs->fed_unk = 1;
+            if (unknown) unknown[k] = bs->fed_unk;
         }
     }
     {
@@ -2122,20 +2182,21 @@ static int book_stream_flush(AuraWriter *w, int final) {
         swapped[c] = 1;
     }
     if ((rc = book_rows_levels(t, child, lvl, nl_done, kept, swapped)) != AURA_OK) goto done;
-    for (uint32_t j = 0; j < w->schema.num_columns; j++) if (bs->bc[j].caller < 0) bs->bc[j].extra = clear;
+    book_set_extras(w, bs->bc, clear, unknown);
     rc = book_feed(w, bs->bc, done, gc, NULL, NULL, NULL, 1);
     book_rows_back(t, kept, swapped);
     if (rc != AURA_OK) goto done;
     if (empty) w->schema.book_flags |= AURA_BOOK_EMPTY_ROWS; /* a message without levels is a row of the table */
     bs->last_on = bs->fed_on;
     if (ts >= 0) memcpy(bs->last_ts, bs->fed_ts, tw);
+    bs->unk = bs->fed_unk;
     bs->fed = 1;
     tstage_drop_front(t, nr);
 #undef BS_FAIL
 done:
     if (swapped) book_rows_back(t, kept, swapped);
     if (is_ask_l != is_ask) free(is_ask_l);
-    free(is_ask); free(cut); free(clear); free(starts); free(gc[0]); free(gc[1]); free(kept); free(swapped);
+    free(is_ask); free(cut); free(clear); free(unknown); free(starts); free(gc[0]); free(gc[1]); free(kept); free(swapped);
     free(child); free(mo); free(lvl);
     return rc;
 }

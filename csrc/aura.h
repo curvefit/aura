@@ -245,7 +245,13 @@ enum {
     AURA_ROLE_CLEAR    = 7, /* stored only: the SNAP_CLEAR column, non-zero on the messages that clear the book */
     AURA_ROLE_LEVEL_VALUE = 8, /* derived only: the price or quantity of one level of a wide snapshot table */
     AURA_ROLE_TIME     = 9, /* stored only: the book's time column (the header's ts_column) */
-    AURA_ROLE_COUNT
+    AURA_ROLE_COUNT,        /* 10: the roles of AuraBookSuggestion (0 .. 9) */
+    AURA_ROLE_GAP      = 10, /* Format 1.1: the caller's BOOL message column, true on the first message after a gap in
+                                the recording (the book before it is lost): the book is cleared there and is unknown until
+                                the next snapshot message (docs/SPEC.md 7.10) */
+    AURA_ROLE_UNKNOWN  = 11, /* Format 1.1, stored only (hidden): per message, 1 while the book is unknown (from a gap to
+                                the next snapshot message); the depth view and the replay honour it */
+    AURA_ROLE_ALL           /* 12: every role value */
 };
 #define AURA_ROLE_HIDDEN 0x80 /* AuraColumn.role: stored for the book, not a column of the caller's table */
 #define AURA_ROLE_FOUND  0x40 /* AuraColumn.role, AuraDerived.role: the writer found this role, nobody stated it (an

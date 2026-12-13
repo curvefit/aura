@@ -30,7 +30,7 @@ LANE_MODES = ["L_EMPTY", "L_CONST", "L_SPARSE", "L_BYTES16", "L_RAW64", "L_CDE",
 CODERS = ["CODER_SHUF32", "CODER_IL32", "CODER_STATIC", "single symbol"]
 CF = [(0x01, "CF_UNSIGNED"), (0x02, "CF_SENTINEL"), (0x04, "CF_DECIMAL"), (0x08, "CF_SUB2"), (0x10, "CF_COPY")]
 ROLES = {1: "side", 2: "price", 3: "quantity", 4: "snapshot flag", 5: "message column", 6: "level field",
-         7: "clear flag", 8: "level value", 9: "time"}
+         7: "clear flag", 8: "level value", 9: "time", 10: "gap flag", 11: "unknown flag"}
 NULL_LANE_PREDS = {1, 2, 3, 4, 6, 7, 8, 9, 12, 13, 14, 15, 16}
 SEED_SV = {1, 3, 6, 14}            # STEP, SIGNED_STEP, DIFF_PREV, DELTA_DIFF
 SHIFT_PREDS = {5, 6, 7, 8, 9, 14}  # carry the reference shift k (5.1)
@@ -297,8 +297,10 @@ def walk(data: bytes) -> dict[str, Any]:
     if top.take(4) != b"AURA":
         raise WalkError("magic")
     ver = top.u8()
-    if ver != 11:
+    if ver not in (11, 12):  # Format 1.0, and Format 1.1 (docs/SPEC.md 10)
         raise WalkError(f"version {ver}")
+    if ver == 12:
+        w.add("version 12")
     flags, ncol, hlen, hcrc = top.u8(), top.u16(), top.u32(), top.u32()
     if flags & ~0x03:
         raise WalkError(f"prefix flags {flags:#x}")
@@ -385,7 +387,7 @@ def walk(data: bytes) -> dict[str, Any]:
     if nder:
         bf = h.u8()
         w.add(f"book_flags {bf}")
-        for bit, name in ((1, "no snapshot"), (2, "no time")):
+        for bit, name in ((1, "no snapshot"), (2, "no time"), (4, "empty rows")):
             if bf & bit:
                 w.add(f"book_flags {name}")
     h.done()
