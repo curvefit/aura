@@ -1176,7 +1176,7 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
             c1 += bcn;
         }
         int64_t nm = m1 - m0, nc = c1 - c0;
-        if ((rc = cv_reserve(t, nm > nc ? nm : nc)) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
+        if ((rc = cv_reserve(t, sc->num_columns, nm > nc ? nm : nc)) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
         memset(cin, 0, sizeof(AuraColIn) * sc->num_columns);
         for (uint32_t j = 0; j < sc->num_columns && rc == AURA_OK; j++) {
             const AuraColumn *col = &sc->columns[j];
@@ -1192,7 +1192,7 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
                 /* the staged 8-byte values are the lane's already (no nulls): handed over as they are */
                 const uint8_t *base = crow && col->axis ? ((col->role & (AURA_ROLE_MASK | AURA_ROLE_HIDDEN)) == (AURA_ROLE_PRICE | AURA_ROLE_HIDDEN) ? cvals_px : cvals_qt)
                                                         : t->st[c].data;
-                cin[j].data = base + 8 * (size_t)at;
+                cin[j].data = base ? base + 8 * (size_t)at : NULL;
                 cin[j].input_is_f64 = col->phys_kind == AURA_KIND_FLOAT64 && col->scale != 255;
                 continue;
             }

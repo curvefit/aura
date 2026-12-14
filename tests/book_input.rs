@@ -424,6 +424,146 @@ fn a_gap_clears_the_book_and_leaves_it_unknown_until_a_snapshot() {
 }
 
 #[test]
+fn a_gap_with_nullable_level_and_message_columns_round_trips() {
+    // Messages: 0 gap+delta (unknown), 1 snapshot (known), 2 gap right after snapshot (unknown),
+    // 3 delta (unknown), 4 snapshot (known), 5 gap on last message (unknown).
+    let n_msgs = 6usize;
+    let mut ts = Vec::new();
+    let mut side = Vec::new();
+    let mut price = Vec::new();
+    let mut qty = Vec::new();
+    let mut is_snapshot = Vec::new();
+    let mut gap = Vec::new();
+    let mut seq = Vec::new();
+    let mut seq_null = Vec::new();
+    let mut count = Vec::new();
+    let mut count_null = Vec::new();
+    let mut all_null = Vec::new();
+    let mut all_null_mask = Vec::new();
+    for m in 0..n_msgs {
+        for (s, p) in [(0i64, 100 - (m as i64 % 3)), (1i64, 101 + (m as i64 % 3))] {
+            ts.push(1000 + m as i64);
+            side.push(s);
+            price.push(p);
+            qty.push(5 + m as i64);
+            is_snapshot.push(m == 1 || m == 4);
+            gap.push(m == 0 || m == 2 || m == 5);
+            seq.push(m as i64);
+            seq_null.push(u8::from(m % 2 == 1));
+            count.push((m as i64) * 10 + s);
+            count_null.push(u8::from((m + s as usize) % 2 == 0));
+            all_null.push(0i64);
+            all_null_mask.push(1u8);
+        }
+    }
+    let msg_seq: Vec<i64> = (0..n_msgs as i64).collect();
+    let msg_seq_null: Vec<u8> = (0..n_msgs).map(|m| u8::from(m % 2 == 1)).collect();
+    let total_rows = ts.len();
+    let make_batch = |lo: usize, hi: usize| {
+        Batch::new(vec![
+            ("ts", Column::Int64(ts[lo..hi].to_vec())),
+            ("side", Column::Int64(side[lo..hi].to_vec())),
+            ("price", Column::Int64(price[lo..hi].to_vec())),
+            ("qty", Column::Int64(qty[lo..hi].to_vec())),
+            ("is_snapshot", Column::Bool(is_snapshot[lo..hi].to_vec())),
+            ("gap", Column::Bool(gap[lo..hi].to_vec())),
+            ("seq", Column::Int64(seq[lo..hi].to_vec())),
+            ("count", Column::Int64(count[lo..hi].to_vec())),
+            ("all_null", Column::Int64(all_null[lo..hi].to_vec())),
+        ])
+        .unwrap()
+        .with_nulls("seq", seq_null[lo..hi].to_vec())
+        .unwrap()
+        .with_nulls("count", count_null[lo..hi].to_vec())
+        .unwrap()
+        .with_nulls("all_null", all_null_mask[lo..hi].to_vec())
+        .unwrap()
+    };
+    let batch = make_batch(0, total_rows);
+
+    // Streamed (every role stated, including all-null and partly-null level columns and nullable message column)
+    let streamed_opts = WriteOptions::new().time_column("ts").book(
+        Book::new()
+            .side("side")
+            .side_values(SideValue::Int(0), SideValue::Int(1))
+            .price("price")
+            .qty("qty")
+            .snapshot("is_snapshot")
+            .gap("gap")
+            .message_column("seq")
+            .level_column("count")
+            .level_column("all_null"),
+    );
+    // Held (level columns not all stated; partly-null `count` still sits at inner slot t->n)
+    let held_opts = WriteOptions::new().time_column("ts").book(
+        Book::new()
+            .side("side")
+            .side_values(SideValue::Int(0), SideValue::Int(1))
+            .price("price")
+            .qty("qty")
+            .snapshot("is_snapshot")
+            .gap("gap"),
+    );
+
+    // Also stream through Writer::open_memory in multiple batches (splitting messages)
+    let mut w = aura::Writer::open_memory(&streamed_opts).unwrap();
+    w.write_batch(&make_batch(0, 5)).unwrap();
+    w.write_batch(&make_batch(5, total_rows)).unwrap();
+    let multi_batch_bytes = w.finish_into_vec().unwrap();
+    let single_streamed = write(&batch, &streamed_opts);
+    assert_eq!(multi_batch_bytes, single_streamed);
+
+    for (label, bytes, all_null_is_level) in [
+        ("streamed", single_streamed, true),
+        ("held", write(&batch, &held_opts), false),
+    ] {
+        let f = File::from_bytes(bytes).unwrap();
+        let got = f.query().finish().unwrap(); // levels view: message cols per message, level cols per level
+        assert_eq!(got.parent_rows(), n_msgs, "{label}: message count");
+        assert_eq!(
+            got.nulls("seq"),
+            Some(&msg_seq_null[..]),
+            "{label}: seq nulls"
+        );
+        let got_seq = got.column("seq").unwrap().as_i64().unwrap();
+        for m in 0..n_msgs {
+            if msg_seq_null[m] == 0 {
+                assert_eq!(got_seq[m], msg_seq[m], "{label}: seq[{m}]");
+            }
+        }
+        assert_eq!(
+            got.nulls("count"),
+            Some(&count_null[..]),
+            "{label}: count nulls"
+        );
+        let got_count = got.column("count").unwrap().as_i64().unwrap();
+        for r in 0..count.len() {
+            if count_null[r] == 0 {
+                assert_eq!(got_count[r], count[r], "{label}: count[{r}]");
+            }
+        }
+        let want_all_null = if all_null_is_level {
+            all_null_mask.as_slice()
+        } else {
+            &all_null_mask[..n_msgs]
+        };
+        assert_eq!(
+            got.nulls("all_null"),
+            Some(want_all_null),
+            "{label}: all_null nulls"
+        );
+        let d = f.query().depth(1).unwrap();
+        assert_eq!(
+            d.book_unknown,
+            [true, false, true, true, false, true],
+            "{label}: book_unknown"
+        );
+        assert!(d.bid_px[0].is_nan() && d.bid_px[2].is_nan() && d.bid_px[5].is_nan());
+        assert!(!d.bid_px[1].is_nan() && !d.bid_px[4].is_nan());
+    }
+}
+
+#[test]
 fn a_column_declared_not_null_stays_so() {
     let b = Batch::new(vec![
         ("ts", Column::Int64(vec![1, 2, 3])),

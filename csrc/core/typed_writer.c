@@ -227,7 +227,9 @@ struct TypedIn {
     uint32_t      *perm;          /* inner column j holds caller column perm[j] */
     TStage        *st;
     int64_t        st_rows;
-    /* conversion scratch, block_rows rows */
+    /* conversion scratch, block_rows rows (cv_cols: inner columns, w->schema.num_columns; a book with gaps
+       stores two hidden columns while omitting the derived side, so cv_cols can exceed t->n) */
+    uint32_t       cv_cols;
     void         **cv_buf;        /* per inner column: 8, 1, 16 or 4 bytes per row */
     uint8_t      **cv_null;
     int64_t      **cv_hi;
@@ -367,7 +369,7 @@ static int  book_stream_finish(AuraWriter *w);
 static void typed_free(TypedIn *t) {
     if (!t) return;
     for (uint32_t i = 0; t->st && i < t->n; i++) tstage_free(&t->st[i]);
-    for (uint32_t i = 0; t->cv_buf && t->cv_null && t->cv_hi && i < t->n; i++) { free(t->cv_buf[i]); free(t->cv_null[i]); free(t->cv_hi[i]); }
+    for (uint32_t i = 0; t->cv_buf && t->cv_null && t->cv_hi && i < t->cv_cols; i++) { free(t->cv_buf[i]); free(t->cv_null[i]); free(t->cv_hi[i]); }
     for (uint32_t m = 0; m < t->nmeta; m++) { free((void *)t->meta[m].key); free((void *)t->meta[m].value); }
     for (uint32_t r = 0; r < t->nrel; r++) {
         free((void *)t->rel[r].column);
@@ -671,19 +673,14 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
     t->plan = (TPlan *)calloc(n, sizeof(TPlan));
     t->perm = (uint32_t *)calloc(n, sizeof(uint32_t));
     t->st = (TStage *)calloc(n, sizeof(TStage));
-    t->cv_buf = (void **)calloc(n, sizeof(void *));
-    t->cv_null = (uint8_t **)calloc(n, sizeof(uint8_t *));
-    t->cv_hi = (int64_t **)calloc(n, sizeof(int64_t *));
-    t->tf_prev = (int64_t *)calloc(n, sizeof(int64_t));
-    t->tf_prev16 = calloc(n, 16);
     t->role = (uint8_t *)calloc(n, 1);
     t->saved_at = (uint32_t *)calloc(n, sizeof(uint32_t));
     t->rel_op = (int16_t *)malloc(sizeof(int16_t) * n);
     t->rel_a = (int32_t *)malloc(sizeof(int32_t) * n);
     t->rel_b = (int32_t *)malloc(sizeof(int32_t) * n);
     t->rel_plain = (uint8_t *)calloc(n, 1);
-    if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st || !t->cv_buf ||
-        !t->cv_null || !t->cv_hi || !t->tf_prev || !t->tf_prev16 || !t->role || !t->saved_at || !t->rel_op ||
+    if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st ||
+        !t->role || !t->saved_at || !t->rel_op ||
         !t->rel_a || !t->rel_b || !t->rel_plain)
         return terr(AURA_ERR_NOMEM, "out of memory");
     for (uint32_t i = 0; i < n; i++) { t->rel_op[i] = -1; t->rel_a[i] = t->rel_b[i] = -1; }
@@ -795,6 +792,8 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
             return rc;
         }
     }
+    if (!planned && t->time_stated >= 0 && t->role[t->time_stated] && t->role[t->time_stated] != AURA_ROLE_MESSAGE)
+        return terr(AURA_ERR_SCHEMA, "column '%s' is stated with two roles", t->names[t->time_stated]);
     if (!planned && (rc = stated_check(t)) != AURA_OK) return rc;
     /* a book holds every row until finish; so does a table whose names and types lay out a wide snapshot table */
     int flat_stated = t->side_values != 0;
@@ -2087,10 +2086,31 @@ static int typed_text_form(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, con
     return AURA_OK;
 }
 
-/* The conversion buffers of every inner column hold n rows */
-static int cv_reserve(TypedIn *t, int64_t n) {
+/* The conversion buffers of every inner column (ncols: w->schema.num_columns) hold n rows */
+static int cv_reserve(TypedIn *t, uint32_t ncols, int64_t n) {
+    if (ncols == 0) return AURA_OK;
+    if (n < 1) n = 1;
+    if (ncols > t->cv_cols) {
+        void **nb = (void **)calloc(ncols, sizeof(void *));
+        uint8_t **nn = (uint8_t **)calloc(ncols, sizeof(uint8_t *));
+        int64_t **nh = (int64_t **)calloc(ncols, sizeof(int64_t *));
+        int64_t *np = (int64_t *)calloc(ncols, sizeof(int64_t));
+        uint8_t (*np16)[16] = (uint8_t (*)[16])calloc(ncols, 16);
+        if (!nb || !nn || !nh || !np || !np16) {
+            free(nb); free(nn); free(nh); free(np); free(np16);
+            return AURA_ERR_NOMEM;
+        }
+        for (uint32_t j = 0; j < t->cv_cols; j++) {
+            nb[j] = t->cv_buf[j]; nn[j] = t->cv_null[j]; nh[j] = t->cv_hi[j];
+            np[j] = t->tf_prev[j]; memcpy(np16[j], t->tf_prev16[j], 16);
+        }
+        free(t->cv_buf); free(t->cv_null); free(t->cv_hi); free(t->tf_prev); free(t->tf_prev16);
+        t->cv_buf = nb; t->cv_null = nn; t->cv_hi = nh; t->tf_prev = np; t->tf_prev16 = np16;
+        t->cv_cols = ncols;
+        t->cv_cap = 0;
+    }
     if (n <= t->cv_cap) return AURA_OK;
-    for (uint32_t j = 0; j < t->n; j++) {
+    for (uint32_t j = 0; j < t->cv_cols; j++) {
         free(t->cv_buf[j]); free(t->cv_null[j]); free(t->cv_hi[j]);
         t->cv_buf[j] = malloc(16 * (size_t)n);
         t->cv_null[j] = (uint8_t *)malloc((size_t)n);
@@ -2124,7 +2144,7 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
         for (int64_t r = 0; r < n; r++) o[r] = (uint8_t)(!nl[r] && in_bool(a, j0 + r));
     } else if (sl->phys_kind == AURA_KIND_BYTES16) {
         uint8_t *o = (uint8_t *)t->cv_buf[j];
-        memcpy(o, (const uint8_t *)a->values + 16 * (size_t)j0, 16 * (size_t)n);
+        if (n) memcpy(o, (const uint8_t *)a->values + 16 * (size_t)j0, 16 * (size_t)n);
         for (int64_t r = 0; r < n; r++) if (nl[r]) memset(o + 16 * r, 0, 16);
     } else if (sl->phys_kind == AURA_KIND_STR) {
         rc = typed_intern(w, j, a, ty, j0, n, (int32_t *)t->cv_buf[j]);
@@ -2174,7 +2194,7 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
         int64_t *o = (int64_t *)t->cv_buf[j];
         uint32_t wd = lt_width(ty);
         int sgn = lt_signed_int(ty->type) || ty->type == AURA_T_DATE32 || ty->type == AURA_T_TIME32;
-        if (wd == 8) memcpy(o, (const uint8_t *)a->values + 8 * (size_t)j0, 8 * (size_t)n);
+        if (wd == 8) { if (n) memcpy(o, (const uint8_t *)a->values + 8 * (size_t)j0, 8 * (size_t)n); }
         else for (int64_t r = 0; r < n; r++) o[r] = in_int(a->values, j0 + r, wd, sgn);
         for (int64_t r = 0; r < n; r++) if (nl[r]) o[r] = 0;
     }
@@ -2184,7 +2204,7 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
 /* Rows [r0, r0 + n) of the caller's arrays to the container writer, n <= block_rows */
 static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n) {
     TypedIn *t = w->typed;
-    if (cv_reserve(t, n) != AURA_OK) return AURA_ERR_NOMEM;
+    if (cv_reserve(t, w->schema.num_columns, n) != AURA_OK) return AURA_ERR_NOMEM;
     AuraColIn *cin = (AuraColIn *)calloc(t->n, sizeof(AuraColIn));
     if (!cin) return AURA_ERR_NOMEM;
     int rc = AURA_OK;
@@ -2215,6 +2235,14 @@ static int typed_feed(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_
 /* The container writer's planner moved inner column perm[j] to j: the inner columns' state follows */
 static int typed_apply_order(TypedIn *t, const uint32_t *perm) {
     uint32_t nc = t->n;
+    if (!t->cv_buf || t->cv_cols < nc) {
+        uint32_t *op = (uint32_t *)malloc(sizeof(uint32_t) * nc);
+        if (!op) return AURA_ERR_NOMEM;
+        memcpy(op, t->perm, sizeof(uint32_t) * nc);
+        for (uint32_t j = 0; j < nc; j++) t->perm[j] = op[perm[j]];
+        free(op);
+        return AURA_OK;
+    }
     uint32_t *op = (uint32_t *)malloc(sizeof(uint32_t) * nc);
     void **ob = (void **)malloc(sizeof(void *) * nc * 3);
     int64_t *otp = (int64_t *)malloc(sizeof(int64_t) * nc);
