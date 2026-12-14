@@ -487,12 +487,7 @@ class Writer:
         if rc != 0:
             raise _core_error(rc)
 
-    def write(self, data: Any) -> None:
-        """Append one batch: any table-like object (see :func:`aura.write`)."""
-        if self._closed or self._finished:
-            raise AuraError("this Writer is already finished or closed")
-        cols = [T.normalize(n, c) for n, c in T.table_columns(data).items()]
-        not_null = T.not_null_names(data)  # Arrow fields with nullable=False stay so (Format 1.1)
+    def _write_normalized(self, cols: list[T.Column], not_null: set[str]) -> None:
         rows = len(cols[0]) if cols else 0
         for c in cols:
             if len(c) != rows:
@@ -512,6 +507,31 @@ class Writer:
             raise _core_error(rc)
         self._started = True
         self.rows += rows
+
+    def write(self, data: Any) -> None:
+        """Append one batch: any table-like object (see :func:`aura.write`)."""
+        if self._closed or self._finished:
+            raise AuraError("this Writer is already finished or closed")
+        arrow = T.arrow_batch_info(data)
+        if arrow is not None:
+            names, types, not_null, rows, chunks = arrow
+            n = len(names)
+            specs = (AuraColumnSpecC * max(n, 1))()
+            keep: list[bytes] = []
+            for i, (nm, lg) in enumerate(zip(names, types)):
+                b = nm.encode("utf-8")
+                keep.append(b)
+                specs[i].name, specs[i].type = b, lg
+                specs[i].type.not_null = nm in not_null
+            rc = self._lib.aura_writer_check_batch(self._ptr, specs, n, rows)
+            if rc != 0:
+                raise _core_error(rc)
+            if chunks is not None:
+                for batch in chunks:
+                    self._write_normalized([T.normalize(n, c) for n, c in T.table_columns(batch).items()], not_null)
+                return
+        cols = [T.normalize(n, c) for n, c in T.table_columns(data).items()]
+        self._write_normalized(cols, T.not_null_names(data))
 
     def finish(self) -> bytes | None:
         """Write the footer and close. Returns the file bytes for an in-memory writer, else None."""
@@ -584,6 +604,7 @@ def write_book(
     profile: str = "default",
     description: str | None = None,
     relations: Mapping[str, Any] | None = None,
+    plan: str | bytes | None = None,
 ) -> bytes | None:
     """Store a table of level-2 order-book updates as an order book.
 
@@ -622,11 +643,12 @@ def write_book(
 
     **Memory.** When every column has a role (``ts``, ``side``, ``price``, ``qty``, ``snapshot`` and every
     other column in ``message_columns`` or ``level_columns``; ``ts=False`` and ``snapshot=False`` count),
+    or when a saved ``plan`` of a flat book is given,
     nothing is found from the whole table: the book is written as its rows arrive, holding only its first
     rows (to plan how each column is stored) and then one message. Use :class:`BookWriter` to hand it the
     rows batch by batch. A float price or quantity is then stored at the decimals of its first rows; a later
     value with more decimals is an error unless its scale is stated
-    (``relations={"price": ("scale", 8)}``). Otherwise the whole table is held until the end, up to
+    (``relations={"price": ("scale", 8)}``) or given by ``plan``. Otherwise the whole table is held until the end, up to
     2**30 values (rows times columns), and a larger table is an error that says which roles to state.
 
     Prices and quantities must be integers or exact decimals that fit int64 (no NaN, nulls or -0.0), and
@@ -640,7 +662,7 @@ def write_book(
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
     w = Writer(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size, profile=profile,
-               _roles=roles, description=description, relations=relations)
+               _roles=roles, description=description, relations=relations, plan=plan)
     try:
         w.write(data)
         return w.finish()
@@ -660,7 +682,8 @@ class BookWriter(Writer):
             for batch in source:        # any table-like object, one row per level update
                 w.write(batch)
 
-    The arguments are :func:`write_book`'s. When every column has a role (as above), the file is written as
+    The arguments are :func:`write_book`'s. When every column has a role (as above), or when ``plan`` is
+    a saved plan of a flat book, the file is written as
     the rows arrive: the writer holds its first rows (to plan how each column is stored) and then one
     message, whatever the size of the batches, and the bytes do not depend on how the rows were split. A
     message may go on from one batch into the next. Otherwise every row is held until :meth:`finish`.
@@ -685,10 +708,11 @@ class BookWriter(Writer):
         profile: str = "default",
         description: str | None = None,
         relations: Mapping[str, Any] | None = None,
+        plan: str | bytes | None = None,
     ) -> None:
         roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
         super().__init__(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size,
-                         profile=profile, _roles=roles, description=description, relations=relations)
+                         profile=profile, _roles=roles, description=description, relations=relations, plan=plan)
 
 
 def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: Any,

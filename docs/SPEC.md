@@ -1662,12 +1662,14 @@ A binding writes a book through the typed writer (1.5) with `AURA_W_BOOK`: the c
 book is metadata; a reader needs no binding convention.
 
 **When the rows are coded.** When every role is stated (the time, or `AURA_W_NO_TIME`; the side, the price and the
-quantity; the snapshot flag, or that there is none; and every other column as a `MESSAGE` or a `LEVEL` column) and no
-saved plan is given, nothing is found from all the rows: the writer holds the first `max(block_rows, 65536)` rows (the
+quantity; the snapshot flag, or that there is none; and every other column as a `MESSAGE` or a `LEVEL` column), or
+when a saved plan of a flat book is given, nothing is found from all the rows: the writer holds the first
+`max(block_rows, 65536)` rows (the
 sample of item 2 below), plans every column on them as 1.5 does for a streamed table (with rows to follow: `NULLABLE`
 on every column but the time, the price and the quantity, `EXCEPTIONS` on decimal floats; message columns on the
-messages of those rows, level columns on the rows, the price and the quantity at their smallest exact scale or the
-stated one, `AURA_REL_SCALE`), and from then on codes each message once the next one starts (the message of the
+messages of those rows, level columns on the rows, the price and the quantity at their smallest exact scale, the
+stated one `AURA_REL_SCALE`, or the saved plan's scale), and from then on codes each message once the next one starts
+(the message of the
 last row given may go on in the next batch). It holds those rows and one message, whatever the batches; the same rows
 give the same bytes however they were split, and every batch is checked as the first rows were (a later price or
 quantity that is not exact at the planned scale is an error that names the scale to state). Otherwise the writer

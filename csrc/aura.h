@@ -507,10 +507,10 @@ typedef struct { const char *key; const uint8_t *value; uint32_t value_len; } Au
 enum {
     AURA_W_BOOK     = 0x04, /* the table is a book of level updates (one row per level; docs/SPEC.md 7.9). With every
                                role stated (time or AURA_W_NO_TIME, side, price, quantity, snapshot flag or none, and
-                               each other column MESSAGE or LEVEL) its messages are coded as they complete, in bounded
-                               memory; otherwise every row (at most 2^30 values) is held until aura_writer_finish,
-                               which finds the roles nobody stated, groups the rows into messages and codes the book;
-                               roles that cannot be decided are an error naming them */
+                               each other column MESSAGE or LEVEL), or with a saved plan of a flat book, its messages
+                               are coded as they complete, in bounded memory; otherwise every row (at most 2^30 values)
+                               is held until aura_writer_finish, which finds the roles nobody stated, groups the rows
+                               into messages and codes the book; roles that cannot be decided are an error naming them */
     AURA_W_FOLD_SNAPSHOTS = 0x08, /* opt-in: the table is a wide snapshot table (one price and one quantity column
                                per level and side, laid out by its names; 7.9), stored as a book coded against the
                                previous snapshot: smaller files, slower reads (every read replays the book). An error
@@ -571,6 +571,11 @@ AURA_API int  aura_writer_write(AuraWriter *w, const AuraArrayIn *columns, int64
    across batches. aura_writer_finish of a writer that never got a batch fails ("nothing was written"). */
 AURA_API int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const AuraArrayIn *arrays,
                              uint32_t ncolumns, int64_t rows);
+/* Check whether a batch of `rows` rows with `columns[0 .. ncolumns)` can be accepted before materialising or
+   combining its buffers (e.g. a chunked Arrow table that would pass the held-book 2^30 value limit). On the first
+   call of a writer opened without columns, learns the columns and checks the hold bound; returns AURA_OK if the
+   batch can proceed, or the same error aura_writer_write_named would return. */
+AURA_API int  aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *columns, uint32_t ncolumns, int64_t rows);
 /* The roles the book input would use (docs/SPEC.md 7.9), without writing: on a writer opened with AURA_W_BOOK after its
    batches and before aura_writer_finish (which may still follow). Per role the caller's column, how it was decided
    and, for a role that could not be decided, the columns it could be. AURA_OK when every role is decided; otherwise

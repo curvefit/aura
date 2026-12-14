@@ -589,3 +589,139 @@ fn a_column_declared_not_null_stays_so() {
     let e = aura::write_to_vec_with(&with_null, &WriteOptions::new().not_null("x")).unwrap_err();
     assert!(e.to_string().contains("declared not null"), "{e}");
 }
+
+#[test]
+fn streaming_book_with_saved_plan_flushes_incrementally_and_round_trips() {
+    let dir = std::env::temp_dir().join(format!("aura-book-stream-plan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Build > 80,000 rows (past guess_rows = 65,536) with message text + nullable level column
+    let make_rows = |n_msgs: usize, t0: i64, tag_off: usize| -> Batch {
+        let mut ts = Vec::with_capacity(n_msgs * 3);
+        let mut side = Vec::with_capacity(n_msgs * 3);
+        let mut px = Vec::with_capacity(n_msgs * 3);
+        let mut qty = Vec::with_capacity(n_msgs * 3);
+        let mut snap = Vec::with_capacity(n_msgs * 3);
+        let mut feed = Vec::with_capacity(n_msgs * 3);
+        let mut orders = Vec::with_capacity(n_msgs * 3);
+        let mut orders_null = Vec::with_capacity(n_msgs * 3);
+        let tags = ["alpha", "beta", "gamma", "delta"];
+        for m in 0..n_msgs {
+            let is_snap = m % 200 == 0;
+            let f = tags[(m + tag_off) % tags.len()];
+            for (s, p, q, idx) in [
+                (0i64, 10000 - (m as i64 % 5), 10 + (m as i64 % 7), 0usize),
+                (
+                    0i64,
+                    9995 - (m as i64 % 4),
+                    if m % 5 == 0 { 0 } else { 5 },
+                    1,
+                ),
+                (1i64, 10005 + (m as i64 % 5), 8 + (m as i64 % 6), 2),
+            ] {
+                ts.push(t0 + m as i64);
+                side.push(s);
+                px.push(p);
+                qty.push(q);
+                snap.push(is_snap);
+                feed.push(f);
+                orders.push((m * 3 + idx) as i64);
+                orders_null.push(u8::from(m > 25_000 && idx == 2));
+            }
+        }
+        Batch::new(vec![
+            ("ts", Column::Int64(ts)),
+            ("side", Column::Int64(side)),
+            ("price", Column::Int64(px)),
+            ("qty", Column::Int64(qty)),
+            ("is_snapshot", Column::Bool(snap)),
+            ("feed", Column::strings(feed)),
+            ("orders", Column::Int64(orders)),
+        ])
+        .unwrap()
+        .with_nulls("orders", orders_null)
+        .unwrap()
+    };
+
+    let seed = make_rows(2_000, 1_000, 0);
+    let book_opts = WriteOptions::new().time_column("ts").block_size(256).book(
+        Book::new()
+            .side("side")
+            .side_values(SideValue::Int(0), SideValue::Int(1))
+            .price("price")
+            .qty("qty")
+            .snapshot("is_snapshot")
+            .message_column("feed")
+            .level_column("orders"),
+    );
+    let seed_bytes = write(&seed, &book_opts);
+    let plan = File::from_bytes(seed_bytes).unwrap().plan().unwrap();
+
+    // Stream 30,000 messages = 90,000 rows through Writer::open with WriteOptions::plan
+    let full = make_rows(30_000, 100_000, 1);
+    let one = write(&full, &WriteOptions::new().plan(&plan));
+
+    let out_path = dir.join("streamed.aura");
+    let mut w = aura::Writer::open(&out_path, &WriteOptions::new().plan(&plan)).unwrap();
+    let total = full.parent_rows();
+    let mut flushed_during_write = false;
+    let slice_batch = |lo: usize, hi: usize| -> Batch {
+        let ts = full.column("ts").unwrap().as_i64().unwrap()[lo..hi].to_vec();
+        let side = full.column("side").unwrap().as_i64().unwrap()[lo..hi].to_vec();
+        let px = full.column("price").unwrap().as_i64().unwrap()[lo..hi].to_vec();
+        let qty = full.column("qty").unwrap().as_i64().unwrap()[lo..hi].to_vec();
+        let snap = full.column("is_snapshot").unwrap().as_bool().unwrap()[lo..hi].to_vec();
+        let feed_col = full.column("feed").unwrap();
+        let feed: Vec<String> = (lo..hi)
+            .map(|r| feed_col.str_at(r).unwrap().to_string())
+            .collect();
+        let orders = full.column("orders").unwrap().as_i64().unwrap()[lo..hi].to_vec();
+        let orders_null = full.nulls("orders").unwrap()[lo..hi].to_vec();
+        Batch::new(vec![
+            ("ts", Column::Int64(ts)),
+            ("side", Column::Int64(side)),
+            ("price", Column::Int64(px)),
+            ("qty", Column::Int64(qty)),
+            ("is_snapshot", Column::Bool(snap)),
+            ("feed", Column::strings(feed)),
+            ("orders", Column::Int64(orders)),
+        ])
+        .unwrap()
+        .with_nulls("orders", orders_null)
+        .unwrap()
+    };
+    let mut lo = 0;
+    let step = 11_111; // cuts across messages
+    while lo < total {
+        let hi = (lo + step).min(total);
+        w.write_batch(&slice_batch(lo, hi)).unwrap();
+        for ent in std::fs::read_dir(&dir).unwrap().flatten() {
+            if ent.file_name().to_string_lossy().contains(".aura-tmp-")
+                && ent.metadata().unwrap().len() > 0
+            {
+                flushed_during_write = true;
+            }
+        }
+        lo = hi;
+    }
+    assert!(
+        flushed_during_write,
+        "expected streamed book with saved plan to flush blocks to disk before finish()"
+    );
+    w.finish().unwrap();
+
+    let disk_bytes = std::fs::read(&out_path).unwrap();
+    assert_eq!(
+        disk_bytes, one,
+        "streamed batches with saved plan must match single-batch write byte-for-byte"
+    );
+
+    let f = File::from_bytes(disk_bytes).unwrap();
+    let d = f.query().depth(2).unwrap();
+    assert_eq!(d.rows, 30_000);
+    let r = f.query().finish().unwrap();
+    assert_eq!(r.parent_rows(), 30_000);
+    assert_eq!(r.child_rows(), total);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

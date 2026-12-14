@@ -145,3 +145,122 @@ def test_book_held_until_finish_is_bounded():
     w.close()
     assert rc != 0
     assert "level_columns" in msg and "message_columns" in msg and "2^30" in msg
+
+
+def test_book_writer_streams_with_saved_plan(tmp_path):
+    """BookWriter(plan=...) and write_book(..., plan=...) stream flat books in bounded memory without the 2^30 cap."""
+    tab1 = flat_book(15000, 11, snap_every=200)
+    feeds1 = pa.array([f"feed_{i % 3}" for i in range(tab1.num_rows)], pa.string())
+    # Make feed constant per message (same seq => same feed)
+    seq1 = tab1["seq"].to_numpy()
+    feeds1 = pa.array([f"feed_{int(s) % 3}" for s in seq1], pa.string())
+    tab1 = tab1.append_column("feed", feeds1)
+    roles = {**ROLES, "message_columns": ["seq", "feed"]}
+
+    base_path = tmp_path / "base.aura"
+    aura.write_book(base_path, tab1, **roles, block_size=256)
+    plan = aura.plan(base_path)
+
+    tab2 = flat_book(15000, 12, snap_every=200)
+    seq2 = tab2["seq"].to_numpy()
+    feeds2 = pa.array([f"feed_{(int(s) % 3) + 2}" for s in seq2], pa.string())
+    tab2 = tab2.append_column("feed", feeds2)
+
+    # Single-call write_book(..., plan=plan) and Writer(..., plan=plan) match BookWriter(..., plan=plan)
+    one = aura.write_book(None, tab2, plan=plan)
+    assert aura.write_bytes(tab2, plan=plan) == one
+    assert_tables_identical(aura.read_table(one), tab2)
+
+    # Multi-batch streaming to disk flushes blocks before finish() and is byte-identical across arbitrary splits
+    out_path = tmp_path / "streamed.aura"
+    with aura.BookWriter(out_path, plan=plan) as w:
+        step = 13_333  # deliberately cuts across messages
+        tmp_sizes = []
+        for lo in range(0, tab2.num_rows, step):
+            w.write(tab2.slice(lo, min(step, tab2.num_rows - lo)))
+            tmps = [p.stat().st_size for p in tmp_path.iterdir() if ".aura-tmp-" in p.name]
+            if tmps:
+                tmp_sizes.append(max(tmps))
+        assert tmp_sizes and max(tmp_sizes) > 0, "expected streamed book blocks flushed to disk before finish()"
+        # Also verify the 2^30 held-book cap does not apply when streaming with a saved plan
+        specs = (C.AuraColumnSpecC * tab2.num_columns)()
+        keep = []
+        for i, f in enumerate(tab2.schema):
+            b = f.name.encode("utf-8")
+            keep.append(b)
+            specs[i].name = b
+            specs[i].type = aura._types._arrow_type_spec(f.name, f.type)
+        huge_rows = (1 << 30) // tab2.num_columns + 1000
+        assert w._lib.aura_writer_check_batch(w._ptr, specs, tab2.num_columns, huge_rows) == 0
+
+    assert out_path.read_bytes() == one
+    # Joined result across the two books with differing text dictionaries is exact
+    joined = tmp_path / "joined.aura"
+    aura.join(joined, [base_path, out_path])
+    assert_tables_identical(aura.read_table(joined), pa.concat_tables([tab1, tab2]))
+
+    # 0-row table with a saved book plan works
+    empty = tab2.slice(0, 0)
+    empty_bytes = aura.write_book(None, empty, plan=plan)
+    assert aura.read_table(empty_bytes).num_rows == 0
+
+    # Later batch with finer decimals than the saved plan's scale is refused
+    finer = tab2.set_column(
+        2, "price", pa.array(tab2["price"].to_numpy()[: tab2.num_rows - 1].tolist() + [100.123])
+    )
+    with pytest.raises(aura.AuraTypeError, match="saved plan"):
+        with aura.BookWriter(None, plan=plan) as w:
+            for lo in range(0, finer.num_rows, 20_000):
+                w.write(finer.slice(lo, min(20_000, finer.num_rows - lo)))
+
+
+def test_book_writer_saved_plan_with_secondary_state_and_later_nulls():
+    """A saved book plan with a non-null secondary level column stays valid and exact when streamed batches add nulls."""
+    tab1 = flat_book(4000, 21, snap_every=100)
+    plan = aura.plan(aura.write_book(None, tab1, **ROLES, block_size=128))
+    tab2 = flat_book(15000, 22, snap_every=200)
+    # Introduce nulls only past the first 70,000 rows (after streaming plan has been finalized)
+    orders = tab2["orders"].to_pylist()
+    assert len(orders) > 70_000
+    orders[-1] = None
+    orders[-5] = None
+    tab2 = tab2.set_column(6, "orders", pa.array(orders, pa.int64()))
+    with aura.BookWriter(None, plan=plan) as w:
+        for lo in range(0, tab2.num_rows, 25_000):
+            w.write(tab2.slice(lo, min(25_000, tab2.num_rows - lo)))
+        out = w.finish()
+    assert_tables_identical(aura.read_table(out), tab2)
+
+
+def test_chunked_arrow_table_over_hold_cap_refused_before_copy():
+    """A huge chunked Arrow table exceeding 2^30 values is refused before combine_chunks() copies it."""
+    import time
+
+    n_chunk = 100_000
+    n_rep = 2_000  # 200M rows x 6 cols = 1.2e9 > 2^30 values, but ~5 MB actual Arrow buffers
+    ts = pa.chunked_array([pa.array(np.arange(n_chunk, dtype=np.int64))] * n_rep)
+    side = pa.chunked_array([pa.array(np.zeros(n_chunk, dtype=np.int8))] * n_rep)
+    px = pa.chunked_array([pa.array(np.full(n_chunk, 100, dtype=np.int64))] * n_rep)
+    qty = pa.chunked_array([pa.array(np.ones(n_chunk, dtype=np.int64))] * n_rep)
+    snap = pa.chunked_array([pa.array(np.zeros(n_chunk, dtype=np.bool_))] * n_rep)
+    seq = pa.chunked_array([pa.array(np.arange(n_chunk, dtype=np.int64))] * n_rep)
+
+    big_tbl = pa.table({"ts": ts, "side": side, "price": px, "qty": qty, "is_snapshot": snap, "seq": seq})
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="2\\^30"):
+        aura.write_book(None, big_tbl)
+    assert time.monotonic() - t0 < 5.0
+
+    # Same for a dict of ChunkedArrays
+    big_dict = {"ts": ts, "side": side, "price": px, "qty": qty, "is_snapshot": snap, "seq": seq}
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="2\\^30"):
+        aura.write_book(None, big_dict)
+    assert time.monotonic() - t0 < 5.0
+
+    # Multi-chunk table within bounds streams chunk-by-chunk and round-trips identically
+    small = flat_book(400, 31)
+    chunked = pa.concat_tables([small.slice(i, min(97, small.num_rows - i)) for i in range(0, small.num_rows, 97)])
+    assert chunked.column(0).num_chunks > 1
+    out = aura.write_book(None, chunked, **ROLES, block_size=64)
+    assert_tables_identical(aura.read_table(out), small)
