@@ -514,6 +514,66 @@ def not_null_names(data: Any) -> set[str]:
     return set()
 
 
+def _arrow_type_spec(name: str, t: Any) -> AuraLogicalC:
+    """Arrow DataType -> AuraLogicalC without touching array buffers (matches _from_arrow)."""
+    outer = None
+    if isinstance(t, pa.BaseExtensionType):
+        if t.extension_name != "arrow.uuid":
+            raise AuraTypeError(
+                f"column {name!r} has the Arrow extension type {t.extension_name!r}; store its storage array "
+                f"({t.storage_type}) instead"
+            )
+        t, outer = t.storage_type, "uuid"
+    elif pa.types.is_string_view(t) or pa.types.is_binary_view(t):
+        outer = str(t)
+    elif pa.types.is_dictionary(t):
+        vt = t.value_type
+        if not (pa.types.is_string(vt) or pa.types.is_large_string(vt) or pa.types.is_binary(vt) or pa.types.is_large_binary(vt)):
+            outer, t = _arrow_type_string(t), vt
+    if pa.types.is_decimal(t) and (t.scale < 0 or t.scale > 18):
+        raise AuraTypeError(f"column {name!r}: {t} has a scale outside 0..18, which Aura cannot store")
+    if isinstance(t, pa.BaseExtensionType) or pa.types.is_nested(t):
+        hint = "flatten it first (pyarrow: table.flatten())" if pa.types.is_struct(t) else \
+            "store it as separate columns or serialise it to a string/binary column"
+        raise AuraTypeError(f"column {name!r} has type {t}; Aura stores flat scalar columns only - {hint}")
+    try:
+        return spec(_arrow_type_string(t), outer)
+    except AuraTypeError:
+        raise AuraTypeError(
+            f"column {name!r} has type {t}; Aura stores flat scalar columns only - "
+            "store it as separate columns or serialise it to a string/binary column"
+        ) from None
+
+
+def arrow_batch_info(data: Any) -> tuple[list[str], list[AuraLogicalC], set[str], int, Any] | None:
+    """Zero-copy schema + row count for Arrow Table/RecordBatch (or dict of Arrow arrays), plus an optional batch
+    iterator when any column has multiple chunks (so callers never combine a huge chunked table before checking)."""
+    if pa is None:
+        return None
+    if isinstance(data, (pa.Table, pa.RecordBatch)):
+        names = data.schema.names
+        _check_names(names)
+        types = [_arrow_type_spec(f.name, f.type) for f in data.schema]
+        nn = {f.name for f in data.schema if not f.nullable}
+        rows = data.num_rows
+        multi = isinstance(data, pa.Table) and rows > 0 and any(data.column(i).num_chunks > 1 for i in range(data.num_columns))
+        return names, types, nn, rows, data.to_batches() if multi else None
+    if isinstance(data, dict) and data and all(isinstance(v, (pa.ChunkedArray, pa.Array)) for v in data.values()):
+        names = list(data.keys())
+        for k in names:
+            if not isinstance(k, str):
+                raise AuraTypeError(f"column names must be str, got {type(k).__name__}: {k!r}")
+        vals = list(data.values())
+        rows = len(vals[0])
+        for k, v in zip(names, vals):
+            if len(v) != rows:
+                raise AuraTypeError(f"columns have different lengths: {names[0]!r} has {rows} rows, {k!r} has {len(v)}")
+        types = [_arrow_type_spec(k, v.type) for k, v in zip(names, vals)]
+        multi = rows > 0 and any(isinstance(v, pa.ChunkedArray) and v.num_chunks > 1 for v in vals)
+        return names, types, set(), rows, pa.table(data).to_batches() if multi else None
+    return None
+
+
 def _check_names(names: list[str]) -> None:
     seen: set[str] = set()
     for n in names:

@@ -272,6 +272,7 @@ struct TypedIn {
     int32_t       *rel_a, *rel_b; /* its references as caller columns, -1 none */
     uint8_t       *rel_plain;
     int            no_discover;   /* AURA_W_NO_DISCOVER: only what is stated */
+    int            wrote;         /* at least one batch was written (or columns were given at aura_writer_open) */
 };
 
 static void tstage_free(TStage *s) {
@@ -919,6 +920,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         }
     }
     if (columns && (rc = typed_set_columns(t, columns, ncolumns)) != AURA_OK) goto fail;
+    if (columns) t->wrote = 1;
 
     AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
     if (!w) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto fail; }
@@ -2327,6 +2329,7 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     if (t->hold_all && rows > book_hold_rows(t) - t->st_rows) return (w->failed = book_hold_error(t, rows));
     int rc = typed_check_batch(t, cols, rows);
     if (rc != AURA_OK) return rc;
+    t->wrote = 1;
     int64_t r = 0;
     if (t->stream) { /* a book with every role stated: its messages are coded as they complete */
         rc = book_stream_write(w, cols, rows);
@@ -2443,10 +2446,59 @@ int aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const 
     return rc;
 }
 
+int aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *columns, uint32_t ncolumns, int64_t rows) {
+    g_last_error[0] = 0;
+    if (!w || !w->typed) return terr(AURA_ERR_ARGS, "not a writer from aura_writer_open");
+    if (w->finished) return terr(AURA_ERR_ARGS, "this writer is already finished");
+    if (w->failed) return terr(w->failed, "an earlier write failed; the writer is unusable");
+    if ((ncolumns && !columns) || rows < 0)
+        return terr(AURA_ERR_ARGS, "aura_writer_check_batch: no columns or a negative row count");
+    TypedIn *t = w->typed;
+    if (!t->n) {
+        int rc = typed_set_columns(t, columns, ncolumns);
+        if (rc != AURA_OK) return (w->failed = rc);
+    } else {
+        uint8_t *seen = (uint8_t *)calloc(t->n, 1);
+        if (!seen) return terr(AURA_ERR_NOMEM, "out of memory");
+        char extra[512] = "", missing[512] = "";
+        size_t ne = 0, nm = 0;
+        int rc = AURA_OK;
+        for (uint32_t k = 0; rc == AURA_OK && k < ncolumns; k++) {
+            const char *name = columns[k].name ? columns[k].name : "";
+            uint32_t i = 0;
+            while (i < t->n && strcmp(t->names[i], name)) i++;
+            if (i == t->n || seen[i]) {
+                if (i < t->n) { rc = terr(AURA_ERR_TYPE, "the batch has column '%s' twice", name); break; }
+                if (ne < sizeof extra) ne += (size_t)snprintf(extra + ne, sizeof extra - ne, "%s'%s'", ne ? ", " : "", name);
+                continue;
+            }
+            seen[i] = 1;
+            const AuraColumnSpec *c = &columns[k];
+            if (c->type.type != AURA_T_NULL && !same_logical(&c->type, &t->types[i])) {
+                char got[96], want[96];
+                type_text(&c->type, got, sizeof got);
+                type_text(&t->types[i], want, sizeof want);
+                rc = terr(AURA_ERR_TYPE, "column '%s': this batch has type %s but the file was created with %s; every "
+                          "batch must use the same column types", t->names[i], got, want);
+            }
+        }
+        for (uint32_t i = 0; rc == AURA_OK && i < t->n; i++)
+            if (!seen[i] && nm < sizeof missing)
+                nm += (size_t)snprintf(missing + nm, sizeof missing - nm, "%s'%s'", nm ? ", " : "", t->names[i]);
+        if (rc == AURA_OK && (ne || nm))
+            rc = terr(AURA_ERR_TYPE, "every batch must have the same columns as the file%s%s%s%s%s%s",
+                      nm ? "; missing: [" : "", missing, nm ? "]" : "", ne ? "; unexpected: [" : "", extra, ne ? "]" : "");
+        free(seen);
+        if (rc != AURA_OK) return rc;
+    }
+    if (t->hold_all && rows > book_hold_rows(t) - t->st_rows) return (w->failed = book_hold_error(t, rows));
+    return AURA_OK;
+}
+
 static int typed_finish(AuraWriter *w) {
     g_last_error[0] = 0;
     TypedIn *t = w->typed;
-    if (!t->n)
+    if (!t->n || !t->wrote)
         return terr(AURA_ERR_ARGS, "nothing was written: call write() with at least one batch (an empty one is fine)");
     if (t->stream) return book_stream_finish(w);
     if (t->planned) return AURA_OK;

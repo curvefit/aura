@@ -1312,18 +1312,19 @@ static const AuraColumn *book_plan_column(const TypedIn *t, uint32_t c) {
 /* A book written with a saved plan (5.5) takes the plan's coding of its columns. The time, the price and the quantity
    are exact (no exceptions): a scale the rows' values are exact at is taken, a smaller one (decimals lost) or another
    kind is an error. Every other column is stored as the plan says (kind, scale, flags, text form; a value off its
-   grid is an exception). c: a caller column, rows: its staged rows. */
-static int book_plan_scale(TypedIn *t, uint32_t c, int64_t rows, int exact) {
+   grid is an exception; `more` widens NULLABLE and EXCEPTIONS when further batches may follow). c: a caller column,
+   rows: its staged rows. */
+static int book_plan_scale(TypedIn *t, uint32_t c, int64_t rows, int exact, int more) {
     const AuraColumn *pc = book_plan_column(t, c);
     TPlan *p = &t->plan[c];
     if (!pc) return AURA_OK;
-    if (!exact) { saved_column_plan(t, c, pc, rows, 0); return AURA_OK; }
+    if (!exact) { saved_column_plan(t, c, pc, rows, more); return AURA_OK; }
     if (pc->phys_kind == p->kind && pc->scale == p->scale) return AURA_OK;
     const uint8_t ty = t->types[c].type;
     int ok = (ty == AURA_T_FLOAT64 || ty == AURA_T_FLOAT32) && p->kind == AURA_KIND_FLOAT64 && pc->phys_kind == p->kind &&
              p->scale != 255 && pc->scale != 255 && pc->scale > p->scale && pc->scale <= 18;
-    if (ok) ok = (ty == AURA_T_FLOAT64 ? aura_f64_first_inexact((const double *)(const void *)t->st[c].data, NULL, rows, pc->scale)
-                                       : aura_f32_first_inexact((const float *)(const void *)t->st[c].data, NULL, rows, pc->scale)) < 0;
+    if (ok && rows > 0) ok = (ty == AURA_T_FLOAT64 ? aura_f64_first_inexact((const double *)(const void *)t->st[c].data, NULL, rows, pc->scale)
+                                                   : aura_f32_first_inexact((const float *)(const void *)t->st[c].data, NULL, rows, pc->scale)) < 0;
     if (!ok)
         return terr(AURA_ERR_PLAN, "the saved plan of an order book: column '%s' has kind=%s scale=%u in the plan, but a book "
                     "stores its time, price and quantity exactly and the rows give kind=%s scale=%u (a larger scale the "
@@ -1337,6 +1338,7 @@ static int book_plan_scale(TypedIn *t, uint32_t c, int64_t rows, int exact) {
    and quantity have the book's own coding: a plan that says otherwise is an error. */
 static int book_plan_coding(const TypedIn *t, AuraSchema *sc) {
     const AuraSchema *pl = t->book_plan;
+    int demote_state = 0;
     for (uint32_t j = 0; pl && j < sc->num_columns; j++) {
         AuraColumn *c = &sc->columns[j];
         const AuraColumn *pc = NULL;
@@ -1354,8 +1356,23 @@ static int book_plan_coding(const TypedIn *t, AuraSchema *sc) {
                             aura_code_name(AURA_NAME_CTX, c->ctx_mode == AURA_CTX_AUTO ? AURA_CTX_NONE : c->ctx_mode));
             continue;
         }
-        uint16_t ref[3] = {pc->ref_a, pc->ref_b, pc->ctx_column};
-        for (int q = 0; q < 3; q++) {
+        if ((c->column_flags & AURA_COL_OMIT_WHEN_ZERO) && (c->phys_kind == AURA_KIND_STR || c->text_form))
+            return terr(AURA_ERR_PLAN, "the saved plan cannot be used: column '%s' is text stored only where '%s' is "
+                        "not 0 (omit_when_zero), which would lose the text of the other rows; remove the flag",
+                        c->name, pc->cond_column < pl->num_columns ? pl->columns[pc->cond_column].name : "?");
+        if (pc->pred_op == AURA_OP_STATE && (c->column_flags & (AURA_COL_NULLABLE | AURA_COL_EXCEPTIONS)) &&
+            !(pc->column_flags & (AURA_COL_NULLABLE | AURA_COL_EXCEPTIONS)))
+            demote_state = 1;
+        if (pc->pred_op == AURA_OP_STATE && demote_state) {
+            c->pred_op = AURA_OP_RAW;
+            c->pred_param = 0;
+            c->ref_a = c->ref_b = c->ctx_column = c->cond_column = AURA_NO_COLUMN;
+            c->ctx_mode = AURA_CTX_NONE;
+            continue;
+        }
+        uint16_t ref[4] = {pc->ref_a, pc->ref_b, pc->ctx_column,
+                           (c->column_flags & AURA_COL_OMIT_WHEN_ZERO) ? pc->cond_column : (uint16_t)AURA_NO_COLUMN};
+        for (int q = 0; q < 4; q++) {
             if (ref[q] == AURA_NO_COLUMN) continue;
             if (ref[q] >= pl->num_columns) return terr(AURA_ERR_PLAN, "the saved plan is damaged (column '%s')", c->name);
             const char *nm = pl->columns[ref[q]].name;
@@ -1372,6 +1389,7 @@ static int book_plan_coding(const TypedIn *t, AuraSchema *sc) {
         c->ref_b = ref[1];
         c->ctx_mode = pc->ctx_mode;
         c->ctx_column = ref[2];
+        c->cond_column = ref[3];
     }
     return AURA_OK;
 }
@@ -1786,7 +1804,7 @@ static int book_flat(AuraWriter *w) {
     if (ts >= 0) t->plan[ts].flags &= (uint8_t)~AURA_COL_EXCEPTIONS;
     for (uint32_t c = 0; t->book_plan && c < t->n && rc == AURA_OK; c++) /* a saved plan's coding (5.5) */
         if ((int32_t)c != side)
-            rc = book_plan_scale(t, c, parent[c] ? m : nl, (int32_t)c == ts || (int32_t)c == px || (int32_t)c == qt);
+            rc = book_plan_scale(t, c, parent[c] ? m : nl, (int32_t)c == ts || (int32_t)c == px || (int32_t)c == qt, 0);
     if (rc != AURA_OK) goto done;
     {
         const uint8_t found[4] = {F_TS, F_SNAP, F_PX, F_QT};
@@ -1835,9 +1853,9 @@ static void book_stream_free(struct BookStream *bs) {
     free(bs);
 }
 
-/* Every role stated: the book can be written as it streams (decided when the writer learns its columns) */
+/* Every role stated (or given by a flat book's saved plan): the book can be written as it streams */
 static int book_stream_eligible(const TypedIn *t) {
-    if (!(t->flags & AURA_W_BOOK) || t->wide || t->book_plan) return 0;
+    if (!(t->flags & AURA_W_BOOK) || t->wide) return 0;
     if (t->time_stated < 0 && !(t->flags & AURA_W_NO_TIME)) return 0;
     int side = 0, px = 0, qt = 0, snap = t->none_snapshot;
     for (uint32_t c = 0; c < t->n; c++) {
@@ -1847,7 +1865,9 @@ static int book_stream_eligible(const TypedIn *t) {
         case AURA_ROLE_QTY: qt = 1; break;
         case AURA_ROLE_SNAPSHOT: snap = 1; break;
         case AURA_ROLE_MESSAGE: case AURA_ROLE_LEVEL: case AURA_ROLE_GAP: break;
-        default: if ((int32_t)c != t->time_stated) return 0;
+        default:
+            if ((int32_t)c != t->time_stated && !(t->book_plan && book_plan_column(t, c))) return 0;
+            break;
         }
     }
     return side && px && qt && snap;
@@ -1945,9 +1965,13 @@ static int book_stream_exact(const TypedIn *t, uint32_t c, int64_t n, char *why,
     double x;
     if (ty == AURA_T_FLOAT64) memcpy(&x, d + 8 * (size_t)bad, 8);
     else { float f; memcpy(&f, d + 4 * (size_t)bad, 4); x = f; }
-    snprintf(why, wcap, "'%s': %.17g is not exact at %u decimals, the scale planned on the book's first rows; a book "
-             "written as its rows arrive plans its price and quantity scales on its first rows, so state the scale of "
-             "'%s' (the decimals of its finest value)", t->names[c], x, sc, t->names[c]);
+    if (t->book_plan)
+        snprintf(why, wcap, "'%s': %.17g is not exact at %u decimals, the scale of the saved plan; a book stores its "
+                 "price and quantity exactly", t->names[c], x, sc);
+    else
+        snprintf(why, wcap, "'%s': %.17g is not exact at %u decimals, the scale planned on the book's first rows; a book "
+                 "written as its rows arrive plans its price and quantity scales on its first rows, so state the scale of "
+                 "'%s' (the decimals of its finest value)", t->names[c], x, sc, t->names[c]);
     return 0;
 }
 
@@ -2004,11 +2028,15 @@ static int book_stream_plan(AuraWriter *w, int more) {
         goto done;
     }
 #define BS_FAIL(...) do { rc = terr(AURA_ERR_TYPE, __VA_ARGS__); goto done; } while (0)
-    /* message columns: the time, the snapshot flag and the message columns (the keys); the others are level rows */
+    /* message columns: the time, the snapshot flag, the gap flag and the message columns (or axis 0 of a saved plan) */
     if (ts >= 0) bs->parent[ts] = 1;
     bs->gap = -1;
     for (uint32_t c = 0; c < t->n; c++) {
         if (t->role[c] == AURA_ROLE_MESSAGE || t->role[c] == AURA_ROLE_SNAPSHOT || t->role[c] == AURA_ROLE_GAP) bs->parent[c] = 1;
+        if (t->book_plan) {
+            const AuraColumn *pc = book_plan_column(t, c);
+            if (pc && pc->axis == 0) bs->parent[c] = 1;
+        }
         if (t->role[c] == AURA_ROLE_GAP) bs->gap = (int32_t)c;
     }
     for (uint32_t c = 0; c < t->n; c++) child[c] = !bs->parent[c];
@@ -2058,15 +2086,24 @@ static int book_stream_plan(AuraWriter *w, int more) {
             if ((rc = st_gather_copy(t, c, starts, m, &g)) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
             t->st[c] = g;
             rc = plan_column(t, c, m, more, (int32_t)c == ts);
+            if (rc == AURA_OK && t->book_plan) rc = book_plan_scale(t, c, m, (int32_t)c == ts, more);
             t->st[c] = keep;
             tstage_free(&g);
         } else {
             rc = plan_column(t, c, nl, more, 0);
             plan_level(t, c);
+            if (rc == AURA_OK && t->book_plan) {
+                rc = book_plan_scale(t, c, nl, 0, more);
+                if (rc == AURA_OK) plan_level(t, c);
+            }
         }
     }
     if (rc != AURA_OK) goto done;
     if ((rc = plan_book_number(t, (uint32_t)px, nl)) != AURA_OK || (rc = plan_book_number(t, (uint32_t)qt, nl)) != AURA_OK) goto done;
+    if (t->book_plan) {
+        if ((rc = book_plan_scale(t, (uint32_t)px, nl, 1, more)) != AURA_OK ||
+            (rc = book_plan_scale(t, (uint32_t)qt, nl, 1, more)) != AURA_OK) goto done;
+    }
     if (ts >= 0) t->plan[ts].flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE); /* never null (checked) */
     {
         static const uint8_t stated[4] = {0, 0, 0, 0};
