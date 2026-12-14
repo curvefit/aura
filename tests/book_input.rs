@@ -606,6 +606,7 @@ fn streaming_book_with_saved_plan_flushes_incrementally_and_round_trips() {
         let mut orders = Vec::with_capacity(n_msgs * 3);
         let mut orders_null = Vec::with_capacity(n_msgs * 3);
         let tags = ["alpha", "beta", "gamma", "delta"];
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15 ^ (t0 as u64);
         for m in 0..n_msgs {
             let is_snap = m % 200 == 0;
             let f = tags[(m + tag_off) % tags.len()];
@@ -619,13 +620,16 @@ fn streaming_book_with_saved_plan_flushes_incrementally_and_round_trips() {
                 ),
                 (1i64, 10005 + (m as i64 % 5), 8 + (m as i64 % 6), 2),
             ] {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 ts.push(t0 + m as i64);
                 side.push(s);
                 px.push(p);
                 qty.push(q);
                 snap.push(is_snap);
                 feed.push(f);
-                orders.push((m * 3 + idx) as i64);
+                orders.push(((rng >> 33) as i64) + idx as i64);
                 orders_null.push(u8::from(m > 25_000 && idx == 2));
             }
         }
@@ -696,10 +700,14 @@ fn streaming_book_with_saved_plan_flushes_incrementally_and_round_trips() {
         let hi = (lo + step).min(total);
         w.write_batch(&slice_batch(lo, hi)).unwrap();
         for ent in std::fs::read_dir(&dir).unwrap().flatten() {
-            if ent.file_name().to_string_lossy().contains(".aura-tmp-")
-                && ent.metadata().unwrap().len() > 0
-            {
-                flushed_during_write = true;
+            if ent.file_name().to_string_lossy().contains(".aura-tmp-") {
+                let len = std::fs::File::open(ent.path())
+                    .and_then(|f| f.metadata())
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if len > 0 {
+                    flushed_during_write = true;
+                }
             }
         }
         lo = hi;
