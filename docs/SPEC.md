@@ -601,14 +601,22 @@ bound of 7.4 only grows with the child rows before a block). So a file can be ma
 `aura_join` (Python `aura.join` / `aura.append`, Rust `join` / `append`, `aura join` / `aura append`) writes files
 `F0, F1, ...` as one file whose every read gives the rows of their reads one after the other:
 
-- the files must be coded alike: equal saved plans (5.5, which leave out a fact of the rows such as
-  `AURA_BOOK_EMPTY_ROWS`) and equal metadata; files with attachments (3.8) are refused;
-- the header is `F0`'s, with `AURA_BOOK_EMPTY_ROWS` when any file has it (and so the version it needs);
+- the files must be compatible in shape and carry equal metadata; files with attachments (3.8) are refused.
+  Compatible in shape means the same container kind (groups, names, directions, key mode, book flags other than
+  `AURA_BOOK_EMPTY_ROWS`), the same columns by name, caller position, axis, logical type (including holding hint
+  and `not_null`), order-book role (ignoring the information-only `AURA_ROLE_FOUND` bit), time column, and
+  matching derived columns (same bid/ask values or wide-snapshot mapping, compatible missing-level markers).
+  Differences in predictors, contexts, stored column order, `block_target`, profile, nullability, exceptions,
+  text forms, or float scales are unified into a target schema derived from `F0` (widening `block_target`,
+  nullability, exceptions, or book decimal scale when exact, falling back mixed text forms to dictionary `STR`
+  and mixed non-book float scales to raw float bits);
+- the header is the unified schema, with `AURA_BOOK_EMPTY_ROWS` when any file has it (and so the version it needs);
 - each dictionary (8) is merged: `F0`'s entries, then the entries of `F1` not in it, in `F1`'s order, and so on;
-- the blocks follow in file order, each copied byte for byte with its checksum, row counts and time range, except
-  where a file's dictionary of a column is not the start of the merged one in the same order: that file's blocks are
-  decoded and coded again with the same column descriptions, their ids mapped (a table; an order book is refused,
-  since a book block's starting book would have to be carried over), one block for each;
+- the blocks follow in file order, each copied byte for byte with its checksum, row counts and time range whenever
+  the file's block coding matches the unified schema and every dictionary of the file is a prefix of the merged
+  one in the same order; otherwise that file's blocks are decoded and coded again under the unified schema with
+  their dictionary ids mapped (and for an order book, each block initialised from its own decoded starting book
+  seed), one block for each;
 - a block whose checksum does not hold is an error.
 
 An order book joined this way starts every file's book where that file's book started (each block from its own
