@@ -72,64 +72,560 @@ static char *notes_description(const AuraFile *f) {
     return NULL;
 }
 
-/* Block b of file f coded again into w with its text ids mapped (map[i]: per dictionary column, the new id of
-   every old id; NULL for the other columns): the stored values decoded, the ids changed, one block coded */
-static int join_recode_block(AuraWriter *w, const AuraFile *f, int64_t b, int32_t *const *map) {
-    const AuraSchema *s = &f->schema;
+/* Exact logical-type equality (including holding hints and not_null, unlike same_logical which allows batch hints
+   to differ). Returns 0 on match, or 1 (type/params), 2 (not_null), 3 (holding hint). */
+static int join_logical_diff(const AuraLogical *a, const AuraLogical *b) {
+    if (!same_logical(a, b)) return 1;
+    if (a->not_null != b->not_null) return 2;
+    if (a->hold != b->hold || a->dict_index != b->dict_index || a->dict_ordered != b->dict_ordered) return 3;
+    return 0;
+}
+
+static int join_same_text_form(const AuraColumn *a, const AuraColumn *b) {
+    if (a->text_form != b->text_form) return 0;
+    if (!a->text_form) return 1;
+    if (a->text_arg != b->text_arg || a->text_ndig != b->text_ndig) return 0;
+    if (a->text_form == AURA_TEXT_TEMPLATE &&
+        (memcmp(a->text_pos, b->text_pos, a->text_ndig) || memcmp(a->text_lit, b->text_lit, a->text_arg)))
+        return 0;
+    return 1;
+}
+
+/* Reset a non-LADDER, non-primary-STATE column's predictor/context/omit to safe RAW/NONE when its own
+   representation or a column it refers to changed while unifying compatible plans */
+static void join_reset_col(AuraSchema *s, uint32_t j, int primary_state) {
+    AuraColumn *c = &s->columns[j];
+    if (c->pred_op == AURA_OP_LADDER || (int)j == primary_state) return;
+    const int was_state = (c->pred_op == AURA_OP_STATE);
+    c->pred_op = AURA_OP_RAW;
+    c->pred_param = 0;
+    c->ref_a = c->ref_b = c->ctx_column = c->cond_column = AURA_NO_COLUMN;
+    c->ctx_mode = AURA_CTX_NONE;
+    c->column_flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1);
+    if (was_state) {
+        for (uint32_t k = j + 1; k < s->num_columns; k++) {
+            if ((int)k == primary_state || s->columns[k].pred_op != AURA_OP_STATE) continue;
+            AuraColumn *ck = &s->columns[k];
+            ck->pred_op = AURA_OP_RAW;
+            ck->pred_param = 0;
+            ck->ref_a = ck->ref_b = ck->ctx_column = ck->cond_column = AURA_NO_COLUMN;
+            ck->ctx_mode = AURA_CTX_NONE;
+            ck->column_flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1);
+        }
+    }
+}
+
+/* Reset any later column whose predictor, context or omit condition refers to column i */
+static void join_reset_dependents(AuraSchema *s, uint32_t i, int primary_state) {
+    for (uint32_t j = i + 1; j < s->num_columns; j++) {
+        const AuraColumn *c = &s->columns[j];
+        if (c->pred_op == AURA_OP_LADDER || (int)j == primary_state) continue;
+        if (c->ref_a == i || c->ref_b == i || c->ctx_column == i ||
+            ((c->column_flags & AURA_COL_OMIT_WHEN_ZERO) && c->cond_column == i))
+            join_reset_col(s, j, primary_state);
+    }
+}
+
+/* Demote a secondary STATE column (and any STATE column after it, keeping ladder+state contiguous per 3.4) to RAW */
+static void join_demote_state(AuraSchema *s, uint32_t i, int primary_state) {
+    for (uint32_t j = i; j < s->num_columns; j++) {
+        if ((int)j == primary_state || s->columns[j].pred_op != AURA_OP_STATE) continue;
+        join_reset_col(s, j, primary_state);
+        join_reset_dependents(s, j, primary_state);
+    }
+}
+
+/* Check whether a block encoded under f->schema decodes identically byte-for-byte under target_s (when its text
+   dictionaries also have identity id maps). block_target <= target_s->block_target, profile, pred_param and
+   AURA_ROLE_FOUND do not change how any block decodes. */
+static int join_blocks_match(const AuraSchema *fs, const AuraSchema *ts, const uint32_t *src_col) {
+    if (fs->num_columns != ts->num_columns || fs->num_groups != ts->num_groups) return 0;
+    for (uint32_t i = 0; i < ts->num_columns; i++) {
+        if (src_col[i] != i) return 0;
+        const AuraColumn *a = &fs->columns[i], *b = &ts->columns[i];
+        if (a->phys_kind != b->phys_kind || a->axis != b->axis || a->scale != b->scale ||
+            a->column_flags != b->column_flags || a->pred_op != b->pred_op ||
+            a->ref_a != b->ref_a || a->ref_b != b->ref_b || a->ctx_mode != b->ctx_mode ||
+            a->ctx_column != b->ctx_column || a->cond_column != b->cond_column ||
+            !join_same_text_form(a, b))
+            return 0;
+    }
+    return 1;
+}
+
+/* Check shape compatibility of file f against the base file f0, filling src_col[0 .. s0->num_columns) with the
+   matching column index in f->schema, and widening target_s / target_d in place so they can represent every file
+   bit-exactly. Any un-joinable mismatch fails with an exact message naming the reason. */
+static int join_unify_file(const AuraFile *f0, const char *p0, const AuraFile *f, const char *pk,
+                           AuraSchema *ts, AuraDerived *td, uint32_t *src_col) {
+    const AuraSchema *s0 = &f0->schema, *sk = &f->schema;
+    if (sk->num_groups != s0->num_groups)
+        return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (order-book groups: %u vs %u)",
+                    pk, p0, sk->num_groups, s0->num_groups);
+    for (int g = 0; g < s0->num_groups; g++)
+        if (strcmp(sk->group_names[g], s0->group_names[g]) || sk->group_dirs[g] != s0->group_dirs[g])
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (order-book group %d "
+                        "is '%s' dir=%d in '%s' and '%s' dir=%d in '%s')", pk, p0, g, sk->group_names[g],
+                        (int)sk->group_dirs[g], pk, s0->group_names[g], (int)s0->group_dirs[g], p0);
+    if (sk->key_mode != s0->key_mode)
+        return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (order-book key mode "
+                    "differs)", pk, p0);
+    if ((sk->book_flags & (uint8_t)~AURA_BOOK_EMPTY_ROWS) != (s0->book_flags & (uint8_t)~AURA_BOOK_EMPTY_ROWS))
+        return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (book flags differ: "
+                    "snapshot or time presence does not match)", pk, p0);
+    if (sk->num_columns != s0->num_columns)
+        return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (%u stored columns vs %u)",
+                    pk, p0, sk->num_columns, s0->num_columns);
+    if (sk->num_derived != s0->num_derived)
+        return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (%u derived columns vs %u)",
+                    pk, p0, sk->num_derived, s0->num_derived);
+
+    int lad0 = -1, pstate0 = -1, ladk = -1, pstatek = -1;
+    for (uint32_t i = 0; i < s0->num_columns; i++) {
+        if (s0->columns[i].pred_op == AURA_OP_LADDER && lad0 < 0) lad0 = (int)i;
+        if (s0->columns[i].pred_op == AURA_OP_STATE && pstate0 < 0) pstate0 = (int)i;
+        if (sk->columns[i].pred_op == AURA_OP_LADDER && ladk < 0) ladk = (int)i;
+        if (sk->columns[i].pred_op == AURA_OP_STATE && pstatek < 0) pstatek = (int)i;
+    }
+
+    uint8_t used[AURA_MAX_COLUMNS] = {0};
+    for (uint32_t i = 0; i < s0->num_columns; i++) {
+        const AuraColumn *c0 = &s0->columns[i];
+        int32_t m = -1;
+        for (uint32_t j = 0; j < sk->num_columns; j++) {
+            if (used[j]) continue;
+            const AuraColumn *ck = &sk->columns[j];
+            if (c0->role & AURA_ROLE_HIDDEN) {
+                if ((ck->role & (uint8_t)~AURA_ROLE_FOUND) == (c0->role & (uint8_t)~AURA_ROLE_FOUND)) { m = (int32_t)j; break; }
+            } else {
+                if (!(ck->role & AURA_ROLE_HIDDEN) && !strcmp(ck->name, c0->name)) { m = (int32_t)j; break; }
+            }
+        }
+        if (m < 0)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' is missing "
+                        "in '%s')", pk, p0, c0->name, pk);
+        used[m] = 1;
+        src_col[i] = (uint32_t)m;
+        const AuraColumn *ck = &sk->columns[m];
+        const int ld = join_logical_diff(&c0->logical, &ck->logical);
+        if (ld == 1) {
+            char t0[96], tk[96];
+            type_text(&c0->logical, t0, sizeof t0);
+            type_text(&ck->logical, tk, sizeof tk);
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' is %s in "
+                        "'%s' and %s in '%s')", pk, p0, c0->name, tk, pk, t0, p0);
+        }
+        if (ld == 2)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' is declared "
+                        "not null in one file and nullable in the other)", pk, p0, c0->name);
+        if (ld == 3)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' has a "
+                        "different Arrow holding hint)", pk, p0, c0->name);
+        if (!(c0->role & AURA_ROLE_HIDDEN) && c0->position != ck->position)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' is at "
+                        "position %u in '%s' and %u in '%s')", pk, p0, c0->name, ck->position, pk, c0->position, p0);
+        if (c0->axis != ck->axis)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' is a %s "
+                        "column in '%s' and a %s column in '%s'; state message_columns= and level_columns=)", pk, p0,
+                        c0->name, ck->axis ? "level" : "message", pk, c0->axis ? "level" : "message", p0);
+        if ((c0->role & (uint8_t)~AURA_ROLE_FOUND) != (ck->role & (uint8_t)~AURA_ROLE_FOUND) ||
+            ((c0->column_flags ^ ck->column_flags) & AURA_COL_SNAP_CLEAR))
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' has a "
+                        "different order-book role)", pk, p0, c0->name);
+        if ((s0->ts_column == (int32_t)i) != (sk->ts_column == m))
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (the time column "
+                        "differs)", pk, p0);
+        if (((int)i == lad0) != (m == ladk) || ((int)i == pstate0) != (m == pstatek))
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' has a "
+                        "different order-book price/quantity role)", pk, p0, c0->name);
+    }
+
+    /* Derived columns (book side or wide-snapshot levels) */
+    uint8_t dused[AURA_MAX_COLUMNS] = {0};
+    for (uint32_t d = 0; d < s0->num_derived; d++) {
+        const AuraDerived *d0 = &f0->derived[d];
+        int32_t dm = -1;
+        for (uint32_t j = 0; j < sk->num_derived; j++) {
+            if (!dused[j] && !strcmp(f->derived[j].name, d0->name)) { dm = (int32_t)j; break; }
+        }
+        if (dm < 0)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (derived column '%s' is "
+                        "missing in '%s')", pk, p0, d0->name, pk);
+        dused[dm] = 1;
+        const AuraDerived *dk = &f->derived[dm];
+        const int ld = join_logical_diff(&d0->logical, &dk->logical);
+        if (ld)
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (derived column '%s' has "
+                        "a different type or nullability)", pk, p0, d0->name);
+        if (d0->position != dk->position || (d0->role & (uint8_t)~AURA_ROLE_FOUND) != (dk->role & (uint8_t)~AURA_ROLE_FOUND))
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (derived column '%s' has "
+                        "a different position or role)", pk, p0, d0->name);
+        if ((d0->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
+            if (d0->value_len[0] != dk->value_len[0] || d0->value_len[1] != dk->value_len[1] ||
+                memcmp(d0->value[0], dk->value[0], d0->value_len[0]) ||
+                memcmp(d0->value[1], dk->value[1], d0->value_len[1]))
+                return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (side column '%s' "
+                            "has different bid/ask values)", pk, p0, d0->name);
+        } else {
+            if (d0->group != dk->group || d0->level != dk->level || src_col[d0->column] != dk->column)
+                return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (derived level "
+                            "column '%s' maps differently)", pk, p0, d0->name);
+            if (td[d].missing != dk->missing) {
+                if (td[d].missing == AURA_MISSING_NONE) td[d].missing = dk->missing;
+                else if (dk->missing != AURA_MISSING_NONE)
+                    return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (derived column "
+                                "'%s' uses different missing-level markers)", pk, p0, d0->name);
+            }
+        }
+    }
+
+    /* Widen target_s so every column can store both f0 and f bit-exactly */
+    if (sk->block_target > ts->block_target) ts->block_target = sk->block_target;
+    ts->book_flags |= (uint8_t)(sk->book_flags & AURA_BOOK_EMPTY_ROWS);
+    for (uint32_t i = 0; i < ts->num_columns; i++) {
+        AuraColumn *ct = &ts->columns[i];
+        const AuraColumn *ck = &sk->columns[src_col[i]];
+        const int is_book_key = ((int)i == lad0 || (int)i == pstate0);
+        /* Secondary STATE columns must be STATE in every file, otherwise demote to RAW so no starting book is needed */
+        if (ct->pred_op == AURA_OP_STATE && (int)i != pstate0 && ck->pred_op != AURA_OP_STATE)
+            join_demote_state(ts, i, pstate0);
+        if ((ck->column_flags & AURA_COL_NULLABLE) && !(ct->column_flags & AURA_COL_NULLABLE)) {
+            if (is_book_key)
+                return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (book column '%s' "
+                            "is nullable in '%s')", pk, p0, ct->name, pk);
+            if (ct->pred_op == AURA_OP_STATE) join_demote_state(ts, i, pstate0);
+            ct->column_flags |= AURA_COL_NULLABLE;
+        }
+        /* Text columns: if text_form differs, unify as plain AURA_KIND_STR dictionary */
+        if (ct->text_form != ck->text_form || !join_same_text_form(ct, ck)) {
+            ct->phys_kind = AURA_KIND_STR;
+            ct->scale = 0;
+            ct->text_form = ct->text_arg = ct->text_ndig = 0;
+            memset(ct->text_pos, 0, sizeof ct->text_pos);
+            memset(ct->text_lit, 0, sizeof ct->text_lit);
+            ct->column_flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1 |
+                                           AURA_COL_UNSIGNED | AURA_COL_F32);
+            join_reset_col(ts, i, pstate0);
+            join_reset_dependents(ts, i, pstate0);
+            continue;
+        }
+        /* Float columns: different decimal scale or f32/raw representation */
+        if (ct->logical.type == AURA_T_FLOAT64 || ct->logical.type == AURA_T_FLOAT32) {
+            if (ct->phys_kind != ck->phys_kind || ct->scale != ck->scale ||
+                ((ct->column_flags ^ ck->column_flags) & AURA_COL_F32)) {
+                if (is_book_key) {
+                    if (ct->phys_kind != AURA_KIND_FLOAT64 || ck->phys_kind != AURA_KIND_FLOAT64 ||
+                        ct->scale > 18 || ck->scale > 18)
+                        return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (order-book "
+                                    "column '%s' has incompatible float storage)", pk, p0, ct->name);
+                    if (ck->scale > ct->scale) {
+                        ct->scale = ck->scale;
+                        join_reset_dependents(ts, i, pstate0);
+                    }
+                } else if (ct->logical.type == AURA_T_FLOAT64) {
+                    ct->phys_kind = AURA_KIND_FLOAT64;
+                    ct->scale = 255;
+                    ct->column_flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1 |
+                                                   AURA_COL_F32);
+                    join_reset_col(ts, i, pstate0);
+                    join_reset_dependents(ts, i, pstate0);
+                } else {
+                    ct->phys_kind = AURA_KIND_INT64;
+                    ct->scale = 0;
+                    ct->column_flags = (uint8_t)((ct->column_flags & AURA_COL_NULLABLE) | AURA_COL_F32);
+                    join_reset_col(ts, i, pstate0);
+                    join_reset_dependents(ts, i, pstate0);
+                }
+                continue;
+            }
+        }
+        if (ct->phys_kind != ck->phys_kind || ct->scale != ck->scale ||
+            ((ct->column_flags ^ ck->column_flags) & AURA_COL_UNSIGNED))
+            return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' has "
+                        "incompatible physical storage: kind=%s scale=%u vs kind=%s scale=%u)", pk, p0, ct->name,
+                        aura_code_name(AURA_NAME_KIND, ck->phys_kind), ck->scale,
+                        aura_code_name(AURA_NAME_KIND, ct->phys_kind), ct->scale);
+        if ((ck->column_flags & AURA_COL_EXCEPTIONS) && !(ct->column_flags & AURA_COL_EXCEPTIONS)) {
+            if (is_book_key || ts->ts_column == (int32_t)i)
+                return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' has "
+                            "exceptions in '%s')", pk, p0, ct->name, pk);
+            if (ct->pred_op == AURA_OP_STATE) join_demote_state(ts, i, pstate0);
+            ct->column_flags |= AURA_COL_EXCEPTIONS;
+            ct->column_flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1);
+            ct->cond_column = AURA_NO_COLUMN;
+        }
+        /* OMIT_WHEN_ZERO on a text column drops strings where cond==0 (setting id=0); clear it unless every file
+           has the same flag, cond_column, and entry 0 of the dictionary */
+        if ((ct->column_flags & AURA_COL_OMIT_WHEN_ZERO) && (ct->phys_kind == AURA_KIND_STR || ct->text_form)) {
+            int keep_omit = (ck->column_flags & AURA_COL_OMIT_WHEN_ZERO) && ct->cond_column < ts->num_columns &&
+                            src_col[ct->cond_column] == ck->cond_column;
+            if (keep_omit && ct->phys_kind == AURA_KIND_STR) {
+                int64_t c0 = 0, ck_cnt = 0;
+                const int64_t *o0 = NULL, *ok = NULL;
+                const uint8_t *b0 = NULL, *bk = NULL;
+                if (aura_file_str_dict(f0, i, &c0, &o0, &b0) != AURA_OK ||
+                    aura_file_str_dict(f, src_col[i], &ck_cnt, &ok, &bk) != AURA_OK ||
+                    c0 == 0 || ck_cnt == 0 || (o0[1] - o0[0]) != (ok[1] - ok[0]) ||
+                    memcmp(b0 + o0[0], bk + ok[0], (size_t)(o0[1] - o0[0])) != 0)
+                    keep_omit = 0;
+            }
+            if (!keep_omit) {
+                ct->column_flags &= (uint8_t)~(AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1);
+                ct->cond_column = AURA_NO_COLUMN;
+                if (ct->pred_op == AURA_OP_DIFF) join_reset_col(ts, i, pstate0);
+            }
+        }
+    }
+    return AURA_OK;
+}
+
+/* Rescale an exact decimal tick t from scale s0 to s1 (0 <= s0 < s1 <= 18), verifying no overflow and IEEE-754
+   bit-exactness for the logical float type (FLOAT64 or FLOAT32). Returns 0 on failure. */
+static int join_rescale_tick(int64_t t, uint8_t s0, uint8_t s1, uint8_t log_type, int64_t *out) {
+    static const int64_t P10I[19] = {
+        1LL, 10LL, 100LL, 1000LL, 10000LL, 100000LL, 1000000LL, 10000000LL, 100000000LL, 1000000000LL,
+        10000000000LL, 100000000000LL, 1000000000000LL, 10000000000000LL, 100000000000000LL,
+        1000000000000000LL, 10000000000000000LL, 100000000000000000LL, 1000000000000000000LL
+    };
+    const int64_t mul = P10I[s1 - s0];
+    if (t > INT64_MAX / mul || t < INT64_MIN / mul) return 0;
+    const int64_t nt = t * mul;
+    if (nt == INT64_MIN) return 0; /* INT64_MIN is reserved for missing price in depth views */
+    const double d0 = (double)t / P10D[s0], d1 = (double)nt / P10D[s1];
+    if (log_type == AURA_T_FLOAT32) {
+        if (f64_to_f32_bits(d0) != f64_to_f32_bits(d1)) return 0;
+    } else {
+        if (memcmp(&d0, &d1, sizeof(double)) != 0) return 0;
+    }
+    *out = nt;
+    return 1;
+}
+
+/* Load block b's own starting book seed from f into w->book before recoding block b, mapping any string STATE
+   column ids and rescaling price/quantity ticks if target_s widened their decimal scale. */
+static int join_load_block_book(AuraWriter *w, const AuraFile *f, int64_t b, const uint32_t *src_col,
+                                int32_t *const *map, WorkerScratch *ws) {
+    const AuraSchema *ts = &w->schema, *fs = &f->schema;
+    if (ts->num_groups == 0) return AURA_OK;
+    int dst_lad = -1, src_lad = -1, dst_S = 0, src_S = 0;
+    int dst_scol[MAX_STATE_COLS], src_scol[MAX_STATE_COLS];
+    for (uint32_t i = 0; i < ts->num_columns; i++) {
+        if (ts->columns[i].pred_op == AURA_OP_LADDER && dst_lad < 0) dst_lad = (int)i;
+        if (ts->columns[i].pred_op == AURA_OP_STATE && dst_S < MAX_STATE_COLS) dst_scol[dst_S++] = (int)i;
+    }
+    for (uint32_t i = 0; i < fs->num_columns; i++) {
+        if (fs->columns[i].pred_op == AURA_OP_LADDER && src_lad < 0) src_lad = (int)i;
+        if (fs->columns[i].pred_op == AURA_OP_STATE && src_S < MAX_STATE_COLS) src_scol[src_S++] = (int)i;
+    }
+    for (int g = 0; g < ts->num_groups; g++) w->book.n[g] = 0;
+    const AuraBlockInfo *bi = &f->blocks[b];
+    if (dst_lad < 0 || src_lad < 0 || dst_S == 0 || bi->parent_rows == 0) return AURA_OK;
+    BufR r = {f->data + bi->offset, f->data + bi->offset + bi->len, 0};
+    const uint64_t np = br_uv(&r), nc = br_uv(&r);
+    if (r.err || (int64_t)np != bi->parent_rows || (int64_t)nc != bi->child_rows)
+        return terr(AURA_ERR_CORRUPT, "block %lld is damaged", (long long)b);
+    for (int g = 0; g < fs->num_groups; g++)
+        if (skip_lane(&r) < 0) return terr(AURA_ERR_CORRUPT, "block %lld is damaged", (long long)b);
+
+    LevelLayout lay = {{0}, {0}, 0, 2, 0};
+    int prc = book_parse(&r, ws, fs->num_groups, bi->child_rows, bi->child_row0, 1, &lay);
+    if (prc == -2) return terr(AURA_ERR_NOMEM, "out of memory");
+    if (prc < 0) return terr(AURA_ERR_CORRUPT, "block %lld book table is damaged", (long long)b);
+    prc = book_seed(&r, ws, &lay, src_S, 1);
+    if (prc == -2) return terr(AURA_ERR_NOMEM, "out of memory");
+    if (prc < 0) return terr(AURA_ERR_CORRUPT, "block %lld starting book is damaged", (long long)b);
+    if (lay.T == 0) return AURA_OK;
+
+    const AuraColumn *s_lad = &fs->columns[src_lad], *t_lad = &ts->columns[dst_lad];
+    if (t_lad->phys_kind == AURA_KIND_FLOAT64 && s_lad->scale < t_lad->scale) {
+        for (int64_t n = 0; n < lay.T; n++) {
+            int64_t nt;
+            if (!join_rescale_tick(ws->lvl_tab[n], s_lad->scale, t_lad->scale, t_lad->logical.type, &nt))
+                return terr(AURA_ERR_PLAN, "column '%s' cannot be rescaled exactly from scale %u to %u (write the files "
+                            "with the same stated scale)", t_lad->name, s_lad->scale, t_lad->scale);
+            ws->lvl_tab[n] = nt;
+        }
+    }
+
+    int64_t *cur = (int64_t *)malloc(sizeof(int64_t) * (size_t)dst_S * (size_t)lay.T);
+    if (!cur) return terr(AURA_ERR_NOMEM, "out of memory");
+    int rc = AURA_OK;
+    for (int ds = 0; ds < dst_S && rc == AURA_OK; ds++) {
+        const uint32_t ti = (uint32_t)dst_scol[ds], si = src_col[ti];
+        int ss = -1;
+        for (int q = 0; q < src_S; q++) if ((uint32_t)src_scol[q] == si) { ss = q; break; }
+        if (ss < 0) { rc = terr(AURA_ERR_CORRUPT, "internal error: missing source state column"); break; }
+        const int64_t *sv = ws->bk_val + BOOK_SLOTS * (int64_t)ss * lay.T;
+        const int64_t *s0v = ws->bk_val; /* primary state column (qty > 0 means level rests) */
+        int64_t *dv = cur + (size_t)ds * (size_t)lay.T;
+        const AuraColumn *sc = &fs->columns[si], *tc = &ts->columns[ti];
+        if (tc->phys_kind == AURA_KIND_STR && map[ti]) {
+            for (int64_t n = 0; n < lay.T; n++) {
+                if (s0v[n] <= 0) { dv[n] = 0; continue; }
+                if (sv[n] < 0 || sv[n] >= f->str_count[si]) { rc = terr(AURA_ERR_CORRUPT, "block %lld has a bad string id", (long long)b); break; }
+                dv[n] = map[ti][sv[n]];
+            }
+        } else if (tc->phys_kind == AURA_KIND_FLOAT64 && sc->scale < tc->scale) {
+            for (int64_t n = 0; n < lay.T; n++) {
+                if (s0v[n] <= 0) { dv[n] = 0; continue; }
+                if (!join_rescale_tick(sv[n], sc->scale, tc->scale, tc->logical.type, &dv[n])) {
+                    rc = terr(AURA_ERR_PLAN, "column '%s' cannot be rescaled exactly from scale %u to %u (write the files "
+                              "with the same stated scale)", tc->name, sc->scale, tc->scale);
+                    break;
+                }
+            }
+        } else {
+            memcpy(dv, sv, sizeof(int64_t) * (size_t)lay.T);
+        }
+    }
+    if (rc == AURA_OK && wbook_from_levels(&w->book, ts->num_groups, dst_S, &lay, ws->lvl_tab, cur) < 0)
+        rc = terr(AURA_ERR_NOMEM, "out of memory");
+    free(cur);
+    return rc;
+}
+
+/* Materialize a source text_form column's n rows into plain AURA_KIND_STR ids interned in w's column ti */
+static int join_text_form_to_str(AuraWriter *w, uint32_t ti, const AuraFile *f, uint32_t si,
+                                 const void *vals, const int64_t *exc, const uint8_t *nulls, int64_t n,
+                                 int32_t **out_ids) {
+    *out_ids = NULL;
+    int32_t *ids = (int32_t *)calloc((size_t)(n ? n : 1), sizeof(int32_t));
+    if (!ids) return terr(AURA_ERR_NOMEM, "out of memory");
+    if (n == 0) { *out_ids = ids; return AURA_OK; }
+    int64_t tot = aura_file_text(f, si, vals, exc, nulls, n, NULL, NULL, NULL, 1);
+    if (tot < 0) { free(ids); return terr((int)tot, "cannot materialize text column '%s'", f->schema.columns[si].name); }
+    int64_t *offs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+    int64_t *roffs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+    uint8_t *buf = (uint8_t *)malloc((size_t)(tot ? tot : 1));
+    if (!offs || !roffs || !buf) { free(ids); free(offs); free(roffs); free(buf); return terr(AURA_ERR_NOMEM, "out of memory"); }
+    int64_t tot2 = aura_file_text(f, si, vals, exc, nulls, n, NULL, offs, buf, 1);
+    int rc = tot2 < 0 ? terr((int)tot2, "cannot materialize text column '%s'", f->schema.columns[si].name) : AURA_OK;
+    for (int64_t r = 0; rc == AURA_OK && r < n;) {
+        if (nulls && nulls[r]) { ids[r++] = 0; continue; }
+        int64_t e = r;
+        while (e < n && !(nulls && nulls[e])) e++;
+        const int64_t base = offs[r];
+        for (int64_t q = r; q <= e; q++) roffs[q - r] = offs[q] - base;
+        rc = aura_writer_intern(w, ti, buf + base, roffs, e - r, ids + r);
+        if (rc != AURA_OK) rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", w->schema.columns[ti].name);
+        r = e;
+    }
+    free(offs); free(roffs); free(buf);
+    if (rc != AURA_OK) { free(ids); return rc; }
+    *out_ids = ids;
+    return AURA_OK;
+}
+
+/* Block b of file f coded again into w (schema ts = &w->schema) with its text ids mapped (map[ti]: per dictionary
+   column of w, the new id of every old id; NULL when identity) and any compatible representation conversions
+   (text_form -> STR, float scale widening / raw float, column order, book starting seed). */
+static int join_recode_block(AuraWriter *w, const AuraFile *f, int64_t b, const uint32_t *src_col,
+                             int32_t *const *map, WorkerScratch *ws) {
+    const AuraSchema *ts = &w->schema, *fs = &f->schema;
     const AuraBlockInfo *bi = &f->blocks[b];
     const int64_t np = bi->parent_rows, nc = bi->child_rows;
-    AuraColOut *outs = (AuraColOut *)calloc(s->num_columns, sizeof(AuraColOut));
-    AuraColIn *cin = (AuraColIn *)calloc(s->num_columns, sizeof(AuraColIn));
+    AuraColOut *outs = (AuraColOut *)calloc(fs->num_columns, sizeof(AuraColOut));
+    AuraColIn *cin = (AuraColIn *)calloc(ts->num_columns, sizeof(AuraColIn));
+    void **extra_buf = (void **)calloc(ts->num_columns, sizeof(void *));
     int64_t *gc[AURA_MAX_GROUPS] = {0};
     AuraMask want = {{0}};
-    int rc = outs && cin ? AURA_OK : terr(AURA_ERR_NOMEM, "out of memory");
-    for (uint32_t i = 0; i < s->num_columns && rc == AURA_OK; i++) {
-        const AuraColumn *c = &s->columns[i];
-        const int64_t n = c->axis ? nc : np;
-        /* the values the writer takes back: a float with exceptions as doubles (its exceptions kept exactly),
-           everything else as stored */
-        const int f64 = c->phys_kind == AURA_KIND_FLOAT64 && c->scale != 255 && (c->column_flags & AURA_COL_EXCEPTIONS);
-        outs[i].out_is_f64 = f64 ? AURA_OUT_F64 : 0;
-        outs[i].data = malloc((size_t)(n ? n : 1) * dec_elem_size(c));
-        if (c->column_flags & AURA_COL_NULLABLE) outs[i].nulls = (uint8_t *)malloc((size_t)(n ? n : 1));
-        if (col_has_words(c) && !f64) outs[i].hi = (int64_t *)malloc(8 * (size_t)(n ? n : 1));
-        if (!outs[i].data || ((c->column_flags & AURA_COL_NULLABLE) && !outs[i].nulls) ||
-            (col_has_words(c) && !f64 && !outs[i].hi))
+    int rc = outs && cin && extra_buf ? AURA_OK : terr(AURA_ERR_NOMEM, "out of memory");
+    if (rc == AURA_OK && ts->num_groups > 0) rc = join_load_block_book(w, f, b, src_col, map, ws);
+    for (uint32_t i = 0; i < ts->num_columns && rc == AURA_OK; i++) {
+        const uint32_t si = src_col[i];
+        const AuraColumn *sc = &fs->columns[si], *tc = &ts->columns[i];
+        const int64_t n = sc->axis ? nc : np;
+        /* Decode as doubles when: (a) source float has exceptions and target keeps decimal scale,
+           (b) target is raw float64 and source is scaled float64, or (c) target is raw f32 and source is scaled float64 */
+        const int f64_exc = sc->phys_kind == AURA_KIND_FLOAT64 && sc->scale != 255 && (sc->column_flags & AURA_COL_EXCEPTIONS);
+        const int to_raw_f64 = tc->phys_kind == AURA_KIND_FLOAT64 && tc->scale == 255 &&
+                               sc->phys_kind == AURA_KIND_FLOAT64 && sc->scale != 255;
+        const int to_raw_f32 = (tc->column_flags & AURA_COL_F32) && sc->phys_kind == AURA_KIND_FLOAT64;
+        const int f64 = f64_exc || to_raw_f64 || to_raw_f32;
+        outs[si].out_is_f64 = f64 ? AURA_OUT_F64 : 0;
+        outs[si].data = malloc((size_t)(n ? n : 1) * dec_elem_size(sc));
+        if (sc->column_flags & AURA_COL_NULLABLE) outs[si].nulls = (uint8_t *)malloc((size_t)(n ? n : 1));
+        if (col_has_words(sc) && !f64) outs[si].hi = (int64_t *)malloc(8 * (size_t)(n ? n : 1));
+        if (!outs[si].data || ((sc->column_flags & AURA_COL_NULLABLE) && !outs[si].nulls) ||
+            (col_has_words(sc) && !f64 && !outs[si].hi))
             rc = terr(AURA_ERR_NOMEM, "out of memory");
-        mask_set(&want, i);
+        mask_set(&want, si);
     }
-    for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
+    for (int g = 0; g < fs->num_groups && rc == AURA_OK; g++)
         if (!(gc[g] = (int64_t *)malloc(8 * (size_t)(np ? np : 1)))) rc = terr(AURA_ERR_NOMEM, "out of memory");
-    if (rc == AURA_OK) rc = aura_file_read_blocks(f, b, b + 1, &want, outs, s->num_groups ? gc : NULL, 1, 1);
-    for (uint32_t i = 0; i < s->num_columns && rc == AURA_OK; i++) {
-        const AuraColumn *c = &s->columns[i];
-        const int64_t n = c->axis ? nc : np;
-        if (map[i] && c->phys_kind == AURA_KIND_STR) {
-            int32_t *v = (int32_t *)outs[i].data;
-            for (int64_t r = 0; r < n; r++)
-                if (!(outs[i].nulls && outs[i].nulls[r])) v[r] = map[i][v[r]];
-                else v[r] = 0;
+    if (rc == AURA_OK) rc = aura_file_read_blocks(f, b, b + 1, &want, outs, fs->num_groups ? gc : NULL, 1, 1);
+    for (uint32_t i = 0; i < ts->num_columns && rc == AURA_OK; i++) {
+        const uint32_t si = src_col[i];
+        const AuraColumn *sc = &fs->columns[si], *tc = &ts->columns[i];
+        const int64_t n = tc->axis ? nc : np;
+        if (sc->text_form && tc->phys_kind == AURA_KIND_STR) {
+            int32_t *ids = NULL;
+            rc = join_text_form_to_str(w, i, f, si, outs[si].data, outs[si].hi, outs[si].nulls, n, &ids);
+            extra_buf[i] = ids;
+            cin[i].data = ids;
+            cin[i].nulls = outs[si].nulls;
+            continue;
         }
-        if (map[i] && c->text_form && outs[i].hi)
-            for (int64_t r = 0; r < n; r++) if (outs[i].hi[r] > 0) outs[i].hi[r] = (int64_t)map[i][outs[i].hi[r] - 1] + 1;
-        cin[i].data = outs[i].data;
-        cin[i].nulls = outs[i].nulls;
-        cin[i].input_is_f64 = outs[i].out_is_f64 ? 1 : 0;
-        cin[i].hi = outs[i].hi;
+        if ((tc->column_flags & AURA_COL_F32) && sc->phys_kind == AURA_KIND_FLOAT64) {
+            int64_t *bits = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
+            if (!bits) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
+            const double *dv = (const double *)outs[si].data;
+            for (int64_t r = 0; r < n; r++)
+                bits[r] = (outs[si].nulls && outs[si].nulls[r]) ? 0 : (int64_t)f64_to_f32_bits(dv[r]);
+            extra_buf[i] = bits;
+            cin[i].data = bits;
+            cin[i].nulls = outs[si].nulls;
+            continue;
+        }
+        if (tc->phys_kind == AURA_KIND_FLOAT64 && tc->scale <= 18 && sc->phys_kind == AURA_KIND_FLOAT64 && sc->scale < tc->scale) {
+            int64_t *v = (int64_t *)outs[si].data;
+            for (int64_t r = 0; r < n; r++) {
+                if (outs[si].nulls && outs[si].nulls[r]) { v[r] = 0; continue; }
+                if (!join_rescale_tick(v[r], sc->scale, tc->scale, tc->logical.type, &v[r])) {
+                    rc = terr(AURA_ERR_PLAN, "column '%s' cannot be rescaled exactly from scale %u to %u (write the files "
+                              "with the same stated scale)", tc->name, sc->scale, tc->scale);
+                    break;
+                }
+            }
+        }
+        if (rc != AURA_OK) break;
+        if (map[i] && tc->phys_kind == AURA_KIND_STR) {
+            int32_t *v = (int32_t *)outs[si].data;
+            const int64_t lim = f->str_count[si];
+            for (int64_t r = 0; r < n; r++) {
+                if (outs[si].nulls && outs[si].nulls[r]) { v[r] = 0; continue; }
+                if (v[r] < 0 || v[r] >= lim) { rc = terr(AURA_ERR_CORRUPT, "block %lld has a bad string id", (long long)b); break; }
+                v[r] = map[i][v[r]];
+            }
+        }
+        if (rc == AURA_OK && map[i] && tc->text_form && outs[si].hi) {
+            const int64_t lim = f->str_count[si];
+            for (int64_t r = 0; r < n; r++) {
+                if (outs[si].hi[r] <= 0) continue;
+                if (outs[si].hi[r] - 1 >= lim) { rc = terr(AURA_ERR_CORRUPT, "block %lld has a bad text exception id", (long long)b); break; }
+                outs[si].hi[r] = (int64_t)map[i][outs[si].hi[r] - 1] + 1;
+            }
+        }
+        cin[i].data = outs[si].data;
+        cin[i].nulls = outs[si].nulls;
+        cin[i].input_is_f64 = (outs[si].out_is_f64 && tc->scale != 255) ? 1 : 0;
+        cin[i].hi = outs[si].hi;
     }
     if (rc == AURA_OK) {
         if (!w->header_written && (rc = writer_write_header(w)) != AURA_OK) goto done;
         w->batch_ends_block = 1; /* the block ends with these rows: one block as the file had it */
-        rc = aura_writer_write_batch(w, np, nc, s->num_groups ? (const int64_t *const *)gc : NULL, cin);
+        rc = aura_writer_write_batch(w, np, nc, ts->num_groups ? (const int64_t *const *)gc : NULL, cin);
         w->batch_ends_block = 0;
         if (rc == AURA_OK && w->st_p) rc = writer_flush_stage(w, 1);
         if (rc != AURA_OK) rc = terr(rc, "cannot code block %lld again: %s", (long long)b, aura_strerror(rc));
     }
 done:
-    for (uint32_t i = 0; outs && i < s->num_columns; i++) { free(outs[i].data); free(outs[i].nulls); free(outs[i].hi); }
+    for (uint32_t i = 0; outs && i < fs->num_columns; i++) { free(outs[i].data); free(outs[i].nulls); free(outs[i].hi); }
+    for (uint32_t i = 0; extra_buf && i < ts->num_columns; i++) free(extra_buf[i]);
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc[g]);
     free(outs);
     free(cin);
+    free(extra_buf);
     return rc;
 }
 
@@ -141,10 +637,14 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
     if (out_len) *out_len = 0;
     AuraFile **fs = (AuraFile **)calloc(n_in, sizeof(AuraFile *));
     int32_t **map = (int32_t **)calloc(AURA_MAX_COLUMNS, sizeof(int32_t *));
-    uint8_t *recode = (uint8_t *)calloc(n_in, 1), *plan0 = NULL;
-    int64_t plan0_len = 0;
+    uint32_t **src_cols = (uint32_t **)calloc(n_in, sizeof(uint32_t *));
+    uint8_t *recode = (uint8_t *)calloc(n_in, 1);
+    AuraSchema *target_s = (AuraSchema *)calloc(1, sizeof(AuraSchema));
+    AuraDerived *target_d = NULL;
     AuraWriter *w = NULL;
-    int rc = fs && map && recode ? AURA_OK : terr(AURA_ERR_NOMEM, "out of memory");
+    WorkerScratch ws;
+    memset(&ws, 0, sizeof ws);
+    int rc = fs && map && src_cols && recode && target_s ? AURA_OK : terr(AURA_ERR_NOMEM, "out of memory");
     for (uint32_t k = 0; k < n_in && rc == AURA_OK; k++) {
         if (!in_paths[k]) { rc = terr(AURA_ERR_ARGS, "aura_join: file %u has no path", k); break; }
         if ((rc = aura_file_open_path(&fs[k], in_paths[k], 1)) != AURA_OK) {
@@ -154,22 +654,18 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
         const AuraFile *f = fs[k];
         if (f->nattachments)
             { rc = terr(AURA_ERR_ARGS, "cannot join '%s': it has attachments, which belong to one file", in_paths[k]); break; }
-        /* the same coding: the same saved plan (5.5; a fact of the rows such as AURA_BOOK_EMPTY_ROWS is not part of
-           it), and the same metadata */
-        uint8_t *pb = NULL;
-        int64_t pl = 0;
-        if ((rc = plan_bytes_write(&f->schema, f->derived, &pb, &pl)) != AURA_OK) break;
-        if (k == 0) { plan0 = pb; plan0_len = pl; }
-        else {
-            const int same = pl == plan0_len && !memcmp(pb, plan0, (size_t)pl);
-            free(pb);
-            if (!same) {
-                rc = terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (their saved plans "
-                          "differ: aura plan export shows both); write the second with the plan of the first "
-                          "(aura.write(..., plan=aura.plan(first)), Rust WriteOptions::plan) to join them block by block",
-                          in_paths[k], in_paths[0]);
-                break;
+        if (k == 0) {
+            *target_s = f->schema;
+            target_s->book_flags &= (uint8_t)~AURA_BOOK_EMPTY_ROWS;
+            if (target_s->num_derived) {
+                target_d = (AuraDerived *)malloc(sizeof(AuraDerived) * target_s->num_derived);
+                if (!target_d) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
+                memcpy(target_d, f->derived, sizeof(AuraDerived) * target_s->num_derived);
             }
+            src_cols[0] = (uint32_t *)malloc(sizeof(uint32_t) * target_s->num_columns);
+            if (!src_cols[0]) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
+            for (uint32_t i = 0; i < target_s->num_columns; i++) src_cols[0][i] = i;
+        } else {
             int meta = f->nmeta == fs[0]->nmeta;
             for (uint32_t m = 0; meta && m < f->nmeta; m++)
                 meta = !strcmp(f->meta[m].key, fs[0]->meta[m].key) && f->meta[m].len == fs[0]->meta[m].len &&
@@ -179,11 +675,17 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
                           "header)", in_paths[k], in_paths[0]);
                 break;
             }
+            src_cols[k] = (uint32_t *)malloc(sizeof(uint32_t) * target_s->num_columns);
+            if (!src_cols[k]) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
+            rc = join_unify_file(fs[0], in_paths[0], f, in_paths[k], target_s, target_d, src_cols[k]);
         }
     }
+    if (rc == AURA_OK) {
+        if (validate_schema(target_s) != AURA_OK || validate_derived(target_s, target_d, target_s->num_derived) != AURA_OK)
+            rc = terr(AURA_ERR_PLAN, "cannot join files: unified schema is invalid (%s)", g_schema_why);
+    }
     if (rc != AURA_OK) goto done;
-    const AuraSchema *s = &fs[0]->schema;
-    if ((rc = join_writer_open(&w, out_path, s, fs[0]->derived)) != AURA_OK) {
+    if ((rc = join_writer_open(&w, out_path, target_s, target_d)) != AURA_OK) {
         if (!g_last_error[0]) rc = terr(rc, "cannot write '%s'", out_path ? out_path : "(memory)");
         goto done;
     }
@@ -191,41 +693,39 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
         rc = aura_writer_set_meta(w, fs[0]->meta[m].key, fs[0]->meta[m].val, fs[0]->meta[m].len);
     w->description = notes_description(fs[0]);
     for (uint32_t k = 0; k < n_in; k++) w->schema.book_flags |= (uint8_t)(fs[k]->schema.book_flags & AURA_BOOK_EMPTY_ROWS);
-    /* the merged dictionaries: the first file's entries, then each later file's new entries in its order; a file
-       whose entries land elsewhere has its blocks coded again with the ids mapped */
+    /* Each file: copy its blocks byte-for-byte when its column descriptions match target_s and its dictionaries are
+       prefixes of the merged dictionaries; otherwise recode its blocks (preserving each book block's own starting
+       book seed) with dictionary ids mapped and any compatible column conversions applied. */
     for (uint32_t k = 0; k < n_in && rc == AURA_OK; k++) {
-        for (uint32_t i = 0; i < s->num_columns && rc == AURA_OK; i++) {
-            if (!col_has_dict(&s->columns[i])) continue;
+        const AuraFile *f = fs[k];
+        if (!join_blocks_match(&f->schema, target_s, src_cols[k])) recode[k] = 1;
+        for (uint32_t i = 0; i < target_s->num_columns && rc == AURA_OK; i++) {
+            const uint32_t si = src_cols[k][i];
+            const AuraColumn *tc = &target_s->columns[i], *sc = &f->schema.columns[si];
+            if (!col_has_dict(tc)) continue;
+            if (sc->text_form != tc->text_form) { recode[k] = 1; continue; } /* text_form -> STR: interned per block */
             int64_t cnt = 0;
             const int64_t *offs = NULL;
             const uint8_t *bytes = NULL;
-            if ((rc = aura_file_str_dict(fs[k], i, &cnt, &offs, &bytes)) != AURA_OK) {
-                rc = terr(rc, "cannot join '%s': the dictionary of column '%s' is damaged", in_paths[k], s->columns[i].name);
+            if ((rc = aura_file_str_dict(f, si, &cnt, &offs, &bytes)) != AURA_OK) {
+                rc = terr(rc, "cannot join '%s': the dictionary of column '%s' is damaged", in_paths[k], sc->name);
                 break;
             }
             int32_t *ids = (int32_t *)malloc(sizeof(int32_t) * (size_t)(cnt ? cnt : 1));
             if (!ids) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
             if ((rc = aura_writer_intern(w, i, bytes, offs, cnt, ids)) != AURA_OK) {
                 free(ids);
-                rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", s->columns[i].name);
+                rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", tc->name);
                 break;
             }
             int identity = 1;
             for (int64_t j = 0; j < cnt && identity; j++) identity = ids[j] == (int32_t)j;
             if (identity) { free(ids); continue; }
-            if (s->num_groups) {
-                free(ids);
-                rc = terr(AURA_ERR_ARGS, "cannot join '%s' to '%s' block by block: the text column '%s' numbers its "
-                          "values differently, and an order book's blocks are not coded again (write the files as one "
-                          "book)", in_paths[k], in_paths[0], s->columns[i].name);
-                break;
-            }
             recode[k] = 1;
             free(map[i]);
-            map[i] = ids; /* kept for this file's blocks; freed when the next file's map of the column comes */
+            map[i] = ids; /* kept for this file's blocks; freed after file k */
         }
         /* the blocks of file k: copied, or coded again with this file's maps */
-        const AuraFile *f = fs[k];
         for (int64_t b = 0; b < f->nblocks && rc == AURA_OK; b++) {
             const AuraBlockInfo *bi = &f->blocks[b];
             const uint8_t *p = f->data + bi->offset;
@@ -234,9 +734,9 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
                           "aura repair writes the file without it", in_paths[k], (long long)b);
                 break;
             }
-            rc = recode[k] ? join_recode_block(w, f, b, map) : writer_add_block(w, p, bi->len, bi);
+            rc = recode[k] ? join_recode_block(w, f, b, src_cols[k], map, &ws) : writer_add_block(w, p, bi->len, bi);
         }
-        for (uint32_t i = 0; i < s->num_columns; i++) { free(map[i]); map[i] = NULL; }
+        for (uint32_t i = 0; i < target_s->num_columns; i++) { free(map[i]); map[i] = NULL; }
     }
     if (rc == AURA_OK) rc = aura_writer_finish(w);
     if (rc == AURA_OK && !out_path) {
@@ -247,9 +747,10 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
     }
 done:
     if (w) aura_writer_close(w);
-    for (uint32_t k = 0; fs && k < n_in; k++) if (fs[k]) aura_file_close(fs[k]);
+    ws_free(&ws);
+    for (uint32_t k = 0; fs && k < n_in; k++) { if (fs[k]) aura_file_close(fs[k]); if (src_cols) free(src_cols[k]); }
     for (uint32_t i = 0; map && i < AURA_MAX_COLUMNS; i++) free(map[i]);
-    free(fs); free(map); free(recode); free(plan0);
+    free(fs); free(map); free(src_cols); free(recode); free(target_s); free(target_d);
     return rc;
 }
 
