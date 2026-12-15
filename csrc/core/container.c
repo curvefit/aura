@@ -347,7 +347,7 @@ static int dict_section_parse(AuraFile *f, const uint8_t *d0, const uint8_t *d1)
     for (uint32_t i = 0; i < ncolumns; i++) {
         if (!col_has_dict(&f->schema.columns[i])) continue;
         RDict *d = &f->dicts[i];
-        d->lz_ok = f->version >= AURA_VERSION_MAX;
+        d->lz_ok = f->version >= AURA_VERSION_11;
         const uint8_t *rec = dr.p;
         uint64_t cnt  = br_uv(&dr);
         if (dr.err) return AURA_ERR_CORRUPT;
@@ -441,19 +441,32 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
     f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
     if (!f->deps_mask || !f->str_count || !f->dicts) return AURA_ERR_NOMEM;
     compute_deps_masks(&f->schema, f->deps_mask);
+    memset(f->key_slot, -1, sizeof f->key_slot);
+    f->nkey_cols = 0;
+    for (uint32_t i = 0; i < ncolumns; i++)
+        if (f->schema.columns[i].column_flags & AURA_COL_KEY_STATS) {
+            f->key_slot[i] = (int8_t)f->nkey_cols;
+            f->key_cols[f->nkey_cols++] = i;
+        }
 
     /* Locate the dictionary records (one per STR or text-form column, column order); bodies are decoded on
        first use */
     { int rc = dict_section_parse(f, p + dict_off, p + idx_off);
       if (rc != AURA_OK) return rc; }
 
-    /* Parse Block Directory (an entry takes >= 9 bytes, 10 with child rows) */
-    if ((uint64_t)nblocks > (uint64_t)idx_len / (f->schema.num_groups > 0 ? 10 : 9)) return AURA_ERR_CORRUPT;
+    /* Parse Block Directory (an entry takes >= 9 bytes, 10 with child rows, plus 1 byte per key_stats column) */
+    uint64_t min_entry = (uint64_t)(f->schema.num_groups > 0 ? 10 : 9) + (uint64_t)f->nkey_cols;
+    if ((uint64_t)nblocks > (uint64_t)idx_len / min_entry) return AURA_ERR_CORRUPT;
     f->nblocks = nblocks;
     if (nblocks > 0) {
         f->blocks = (AuraBlockInfo *)calloc(nblocks, sizeof(AuraBlockInfo));
         if (!f->blocks) return AURA_ERR_NOMEM;
+        if (f->nkey_cols > 0) {
+            f->key_stats = (KeyBlkStat *)calloc((size_t)nblocks * f->nkey_cols, sizeof(KeyBlkStat));
+            if (!f->key_stats) return AURA_ERR_NOMEM;
+        }
     }
+    uint64_t kset_cap = 0;
     BufR ir = {p + idx_off, p + idx_off + idx_len, 0};
     uint64_t cur_off = 0, blocks_end = data0;
     int64_t  cur_ts = 0, p_acc = 0, c_acc = 0;
@@ -480,6 +493,62 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
             bi->parent_rows > INT64_MAX - p_acc || bi->child_rows > INT64_MAX - c_acc ||
             bi->offset < data0 || bi->len > dict_off || bi->offset > dict_off - bi->len)
             return AURA_ERR_CORRUPT;
+        for (uint32_t k = 0; k < f->nkey_cols; k++) {
+            const uint32_t col = f->key_cols[k];
+            const AuraColumn *kc = &f->schema.columns[col];
+            KeyBlkStat *ks = &f->key_stats[(size_t)b * f->nkey_cols + k];
+            const uint8_t tag = br_u8(&ir);
+            if (ir.err) return AURA_ERR_CORRUPT;
+            ks->has_null = (uint8_t)(tag & 1u);
+            ks->is_range = (uint8_t)((tag >> 1) & 1u);
+            const uint8_t cnt = (uint8_t)(tag >> 2);
+            if (ks->has_null && !(kc->column_flags & AURA_COL_NULLABLE)) return AURA_ERR_CORRUPT;
+            if (ks->is_range && cnt != 0) return AURA_ERR_CORRUPT;
+            if (!ks->is_range && cnt > AURA_KEY_SET_MAX) return AURA_ERR_CORRUPT;
+            if (bi->parent_rows == 0 && (ks->has_null || ks->is_range || cnt > 0)) return AURA_ERR_CORRUPT;
+            if (bi->parent_rows > 0 && !ks->has_null && !ks->is_range && cnt == 0) return AURA_ERR_CORRUPT;
+            const int is_str = kc->phys_kind == AURA_KIND_STR;
+            const int is_u = col_key_is_unsigned(kc);
+            const uint64_t bias = is_u ? 0 : (UINT64_C(1) << 63);
+            const uint64_t max_u = is_str ? (f->str_count[col] > 0 ? (uint64_t)f->str_count[col] - 1 : 0) : UINT64_MAX;
+            if (ks->is_range) {
+                if (is_str && f->str_count[col] == 0) return AURA_ERR_CORRUPT;
+                uint64_t lo_raw = is_u ? br_uv(&ir) : (uint64_t)br_sv(&ir);
+                uint64_t span = br_uv(&ir);
+                if (ir.err) return AURA_ERR_CORRUPT;
+                uint64_t lo_u = lo_raw ^ bias;
+                if (lo_u > max_u || span > max_u - lo_u) return AURA_ERR_CORRUPT;
+                ks->lo = lo_raw;
+                ks->hi = (lo_u + span) ^ bias;
+            } else if (cnt > 0) {
+                if (is_str && f->str_count[col] == 0) return AURA_ERR_CORRUPT;
+                if (f->key_set_len + cnt > kset_cap) {
+                    uint64_t nc = kset_cap ? kset_cap * 2 : 256;
+                    while (nc < f->key_set_len + cnt) nc *= 2;
+                    uint64_t *nv = (uint64_t *)realloc(f->key_set_vals, sizeof(uint64_t) * (size_t)nc);
+                    if (!nv) return AURA_ERR_NOMEM;
+                    f->key_set_vals = nv;
+                    kset_cap = nc;
+                }
+                ks->count = cnt;
+                ks->set_off = f->key_set_len;
+                uint64_t first_raw = is_u ? br_uv(&ir) : (uint64_t)br_sv(&ir);
+                if (ir.err) return AURA_ERR_CORRUPT;
+                uint64_t prev_u = first_raw ^ bias;
+                if (prev_u > max_u) return AURA_ERR_CORRUPT;
+                f->key_set_vals[f->key_set_len++] = first_raw;
+                for (uint8_t j = 1; j < cnt; j++) {
+                    uint64_t gap = br_uv(&ir);
+                    if (ir.err || gap == UINT64_MAX) return AURA_ERR_CORRUPT;
+                    uint64_t step = gap + 1;
+                    if (step > max_u - prev_u) return AURA_ERR_CORRUPT;
+                    prev_u += step;
+                    f->key_set_vals[f->key_set_len++] = prev_u ^ bias;
+                }
+                ks->lo = first_raw;
+                ks->hi = prev_u ^ bias;
+            }
+        }
         if (bi->offset + bi->len > blocks_end) blocks_end = bi->offset + bi->len;
         p_acc += bi->parent_rows;
         c_acc += bi->child_rows;
@@ -537,7 +606,10 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 
 static AuraFile *file_alloc(void) {
     AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
-    if (f && aura_mutex_init(&f->dict_mu) != 0) { free(f); return NULL; }
+    if (f) {
+        if (aura_mutex_init(&f->dict_mu) != 0) { free(f); return NULL; }
+        memset(f->key_slot, -1, sizeof f->key_slot);
+    }
     return f;
 }
 
@@ -662,6 +734,8 @@ void aura_file_close(AuraFile *f) {
     free(f->deps_mask);
     free(f->derived);
     free(f->attachments);
+    free(f->key_stats);
+    free(f->key_set_vals);
     aura_mutex_destroy(&f->dict_mu);
     free(f);
 }

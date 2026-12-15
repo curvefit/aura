@@ -26,12 +26,32 @@ static int join_writer_open(AuraWriter **out, const char *path, const AuraSchema
     return AURA_OK;
 }
 
-/* Block bytes p[0 .. len) of a file that exist, with their directory entry src, as the writer's next block */
-static int writer_add_block(AuraWriter *w, const uint8_t *p, uint64_t len, const AuraBlockInfo *src) {
+/* Extract block b's stored key statistics from an opened file into KeyStatTmp[0 .. f->nkey_cols). */
+static void file_block_key_stats(const AuraFile *f, int64_t b, KeyStatTmp *out) {
+    for (uint32_t k = 0; k < f->nkey_cols; k++) {
+        const KeyBlkStat *ks = &f->key_stats[b * (int64_t)f->nkey_cols + k];
+        memset(&out[k], 0, sizeof out[k]);
+        out[k].has_null = ks->has_null;
+        out[k].is_range = ks->is_range;
+        out[k].count = ks->count;
+        if (ks->is_range) {
+            out[k].vals[0] = ks->lo;
+            out[k].vals[1] = ks->hi;
+        } else if (ks->count > 0) {
+            memcpy(out[k].vals, f->key_set_vals + ks->set_off, sizeof(uint64_t) * ks->count);
+        }
+    }
+}
+
+/* Block bytes p[0 .. len) of a file that exist, with their directory entry src (and key stats when w has key
+   columns), as the writer's next block */
+static int writer_add_block(AuraWriter *w, const uint8_t *p, uint64_t len, const AuraBlockInfo *src,
+                            const KeyStatTmp *kstats) {
     int rc = w->header_written ? AURA_OK : writer_write_header(w);
     if (rc != AURA_OK) return rc;
     if ((rc = writer_reserve_blocks(w, 1)) != AURA_OK) return rc;
-    AuraBlockInfo *bi = &w->blocks[w->nblocks++];
+    const int64_t bidx = w->nblocks++;
+    AuraBlockInfo *bi = &w->blocks[bidx];
     bi->offset      = w->file_pos;
     bi->len         = len;
     bi->parent_rows = src->parent_rows;
@@ -41,6 +61,10 @@ static int writer_add_block(AuraWriter *w, const uint8_t *p, uint64_t len, const
     bi->min_ts      = src->min_ts;
     bi->max_ts      = src->max_ts;
     bi->crc32       = src->crc32;
+    if (w->nkey_cols > 0) {
+        if (!kstats) return terr(AURA_ERR_CORRUPT, "internal error: missing block key statistics");
+        if ((rc = writer_store_key_stats(w, bidx, kstats)) != AURA_OK) return rc;
+    }
     if ((rc = writer_emit_bytes(w, p, (int64_t)len)) != AURA_OK) return rc;
     w->tot_parent += src->parent_rows;
     w->tot_child  += src->child_rows;
@@ -286,6 +310,7 @@ static int join_unify_file(const AuraFile *f0, const char *p0, const AuraFile *f
         AuraColumn *ct = &ts->columns[i];
         const AuraColumn *ck = &sk->columns[src_col[i]];
         const int is_book_key = ((int)i == lad0 || (int)i == pstate0);
+        if (ck->column_flags & AURA_COL_KEY_STATS) ct->column_flags |= AURA_COL_KEY_STATS;
         /* Secondary STATE columns must be STATE in every file, otherwise demote to RAW so no starting book is needed */
         if (ct->pred_op == AURA_OP_STATE && (int)i != pstate0 && ck->pred_op != AURA_OP_STATE)
             join_demote_state(ts, i, pstate0);
@@ -734,7 +759,13 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
                           "aura repair writes the file without it", in_paths[k], (long long)b);
                 break;
             }
-            rc = recode[k] ? join_recode_block(w, f, b, src_cols[k], map, &ws) : writer_add_block(w, p, bi->len, bi);
+            if (recode[k]) {
+                rc = join_recode_block(w, f, b, src_cols[k], map, &ws);
+            } else {
+                KeyStatTmp ktmp[AURA_MAX_KEY_COLS];
+                if (f->nkey_cols > 0) file_block_key_stats(f, b, ktmp);
+                rc = writer_add_block(w, p, bi->len, bi, f->nkey_cols > 0 ? ktmp : NULL);
+            }
         }
         for (uint32_t i = 0; i < target_s->num_columns; i++) { free(map[i]); map[i] = NULL; }
     }
@@ -808,14 +839,23 @@ static int repair_header(AuraFile *f, uint64_t *data0) {
     f->dicts = (RDict *)calloc(ncolumns, sizeof(RDict));
     if (!f->deps_mask || !f->str_count || !f->dicts) return terr(AURA_ERR_NOMEM, "out of memory");
     compute_deps_masks(&f->schema, f->deps_mask);
+    for (uint32_t i = 0; i < AURA_MAX_COLUMNS; i++) f->key_slot[i] = -1;
+    f->nkey_cols = 0;
+    for (uint32_t i = 0; i < ncolumns && f->nkey_cols < AURA_MAX_KEY_COLS; i++) {
+        if (f->schema.columns[i].column_flags & AURA_COL_KEY_STATS) {
+            f->key_slot[i] = (int8_t)f->nkey_cols;
+            f->key_cols[f->nkey_cols++] = i;
+        }
+    }
     *data0 = (uint64_t)AURA_HEADER_OFFSET + hlen;
     return AURA_OK;
 }
 
 /* Block bytes p[0 .. len) decoded whole (every column, every check of 4 to 8; len < 0: the block's length is not
-   known and *used gets it), its rows (*np, *nc) read from its start, its time range into bi */
+   known and *used gets it), its rows (*np, *nc) read from its start, its time range into bi and any key-column
+   statistics into kstats[0 .. f->nkey_cols). */
 static int repair_block(const AuraFile *f, WorkerScratch *ws, const uint8_t *p, int64_t len, int scan,
-                        int64_t child_before, AuraBlockInfo *bi, int64_t *used, int *empty) {
+                        int64_t child_before, AuraBlockInfo *bi, KeyStatTmp *kstats, int64_t *used, int *empty) {
     const AuraSchema *s = &f->schema;
     BufR r = {p, p + len, 0};
     const uint64_t np = br_uv(&r), nc = s->num_groups ? br_uv(&r) : 0;
@@ -825,19 +865,32 @@ static int repair_block(const AuraFile *f, WorkerScratch *ws, const uint8_t *p, 
     AuraMask all = {{0}}, want = {{0}};
     for (uint32_t i = 0; i < s->num_columns; i++) mask_set(&all, i);
     AuraColOut *outs = (AuraColOut *)calloc(s->num_columns, sizeof(AuraColOut));
-    int64_t *tsv = NULL, *gc[AURA_MAX_GROUPS] = {0};
-    uint8_t *tsn = NULL;
+    int64_t *gc[AURA_MAX_GROUPS] = {0};
     int rc = outs ? AURA_OK : AURA_ERR_NOMEM;
     for (int g = 0; g < s->num_groups && rc == AURA_OK; g++)
         if (!(gc[g] = (int64_t *)malloc(8 * (size_t)np))) rc = AURA_ERR_NOMEM;
     if (rc == AURA_OK && s->ts_column >= 0) {
-        const int t = s->ts_column;
-        mask_set(&want, (uint32_t)t);
-        tsv = (int64_t *)malloc(8 * (size_t)np);
-        tsn = (uint8_t *)malloc((size_t)np);
-        if (!tsv || !tsn) rc = AURA_ERR_NOMEM;
-        outs[t].data = tsv;
-        outs[t].nulls = (s->columns[t].column_flags & AURA_COL_NULLABLE) ? tsn : NULL;
+        const uint32_t t = (uint32_t)s->ts_column;
+        mask_set(&want, t);
+        outs[t].data = malloc(8 * (size_t)np);
+        if (!outs[t].data) rc = AURA_ERR_NOMEM;
+        if (rc == AURA_OK && (s->columns[t].column_flags & AURA_COL_NULLABLE)) {
+            outs[t].nulls = (uint8_t *)malloc((size_t)np);
+            if (!outs[t].nulls) rc = AURA_ERR_NOMEM;
+        }
+    }
+    for (uint32_t k = 0; rc == AURA_OK && k < f->nkey_cols; k++) {
+        const uint32_t col = f->key_cols[k];
+        const AuraColumn *sl = &s->columns[col];
+        mask_set(&want, col);
+        if (!outs[col].data) {
+            outs[col].data = malloc(dec_elem_size(sl) * (size_t)np);
+            if (!outs[col].data) rc = AURA_ERR_NOMEM;
+        }
+        if (rc == AURA_OK && (sl->column_flags & AURA_COL_NULLABLE) && !outs[col].nulls) {
+            outs[col].nulls = (uint8_t *)malloc((size_t)np);
+            if (!outs[col].nulls) rc = AURA_ERR_NOMEM;
+        }
     }
     ws->scan = scan;
     ws->scan_len = 0;
@@ -860,20 +913,27 @@ static int repair_block(const AuraFile *f, WorkerScratch *ws, const uint8_t *p, 
         bi->crc32 = aura_crc32(p, ws->scan_len, 0);
         bi->min_ts = 0;
         bi->max_ts = 0;
-        if (tsv) { /* the stored values compared as int64, over the rows whose time is not null (3.7) */
+        if (s->ts_column >= 0) { /* the stored values compared as int64, over the rows whose time is not null (3.7) */
+            const int64_t *tsv = (const int64_t *)outs[s->ts_column].data;
+            const uint8_t *tsn = outs[s->ts_column].nulls;
             int64_t mn = INT64_MAX, mx = INT64_MIN;
             for (uint64_t k = 0; k < np; k++) {
-                if (outs[s->ts_column].nulls && tsn[k]) continue;
+                if (tsn && tsn[k]) continue;
                 if (tsv[k] < mn) mn = tsv[k];
                 if (tsv[k] > mx) mx = tsv[k];
             }
             bi->min_ts = mn;
             bi->max_ts = mx;
         }
+        if (kstats) {
+            for (uint32_t k = 0; k < f->nkey_cols; k++) {
+                const uint32_t col = f->key_cols[k];
+                key_stat_compute(&s->columns[col], outs[col].data, outs[col].nulls, 0, (int64_t)np, &kstats[k]);
+            }
+        }
     }
+    for (uint32_t i = 0; outs && i < s->num_columns; i++) { free(outs[i].data); free(outs[i].nulls); }
     free(outs);
-    free(tsv);
-    free(tsn);
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc[g]);
     return rc;
 }
@@ -964,12 +1024,14 @@ int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *rep
             const AuraBlockInfo *src = &f->blocks[b];
             const uint8_t *p = map + src->offset;
             AuraBlockInfo bi;
+            KeyStatTmp kstats[AURA_MAX_KEY_COLS];
             int64_t used = 0;
             const int good = aura_crc32(p, src->len, 0) == src->crc32 &&
-                             repair_block(f, &ws, p, (int64_t)src->len, 0, w->tot_child, &bi, &used, &empty) == AURA_OK &&
+                             repair_block(f, &ws, p, (int64_t)src->len, 0, w->tot_child, &bi,
+                                          f->nkey_cols ? kstats : NULL, &used, &empty) == AURA_OK &&
                              bi.parent_rows == src->parent_rows && bi.child_rows == src->child_rows;
             if (good) {
-                rc = writer_add_block(w, p, src->len, src);
+                rc = writer_add_block(w, p, src->len, src, f->nkey_cols ? kstats : NULL);
                 R.blocks_kept++; R.rows_kept += src->parent_rows; R.level_rows_kept += src->child_rows;
             } else {
                 R.blocks_dropped++; R.rows_dropped += src->parent_rows; R.level_rows_dropped += src->child_rows;
@@ -989,9 +1051,11 @@ int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *rep
         uint64_t at = data0;
         while (at < end && rc == AURA_OK) {
             AuraBlockInfo bi;
+            KeyStatTmp kstats[AURA_MAX_KEY_COLS];
             int64_t used = 0;
-            if (repair_block(f, &ws, map + at, (int64_t)(end - at), 1, w->tot_child, &bi, &used, &empty) != AURA_OK || used <= 0) break;
-            rc = writer_add_block(w, map + at, (uint64_t)used, &bi);
+            if (repair_block(f, &ws, map + at, (int64_t)(end - at), 1, w->tot_child, &bi,
+                             f->nkey_cols ? kstats : NULL, &used, &empty) != AURA_OK || used <= 0) break;
+            rc = writer_add_block(w, map + at, (uint64_t)used, &bi, f->nkey_cols ? kstats : NULL);
             R.blocks_kept++; R.rows_kept += bi.parent_rows; R.level_rows_kept += bi.child_rows;
             at += (uint64_t)used;
         }

@@ -445,6 +445,12 @@ struct AuraWriter {
                                          after it, AURA_BOOK_EMPTY_ROWS, is written into it at finish) */
     uint8_t        header_version;    /* the version byte the written prefix holds */
     int            dict_lz;           /* a dictionary chunk took byte mode 2 (Format 1.1): the file is version 12 */
+    /* Format 1.2 per-block key statistics (nblocks * nkey_cols entries when nkey_cols > 0) */
+    uint32_t       nkey_cols;
+    uint32_t       key_cols[AURA_MAX_KEY_COLS];
+    KeyBlkStat    *key_stats;
+    uint64_t      *key_set_vals;
+    uint64_t       key_set_len, key_set_cap;
 };
 
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
@@ -550,7 +556,7 @@ static void bw_header(BufW *hw, const AuraSchema *s, const AuraDerived *derived,
 /* The version byte of the writer's file: its schema's, or 12 when a dictionary took byte mode 2 */
 static uint8_t writer_version(const AuraWriter *w) {
     const uint8_t v = schema_version(&w->schema, w->derived);
-    return w->dict_lz && v < AURA_VERSION_MAX ? AURA_VERSION_MAX : v;
+    return w->dict_lz && v < AURA_VERSION_11 ? AURA_VERSION_11 : v;
 }
 
 /* The prefix and the header (with the plan text before it) of the writer's schema */
@@ -601,7 +607,12 @@ static int writer_write_header(AuraWriter *w) {
     if (rc == AURA_OK) rc = writer_emit_bytes(w, blank, sizeof blank);
     if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
     free(hw.data);
-    if (rc == AURA_OK) w->header_written = 1;
+    if (rc == AURA_OK) {
+        w->header_written = 1;
+        w->nkey_cols = 0;
+        for (uint32_t i = 0; i < w->schema.num_columns && w->nkey_cols < AURA_MAX_KEY_COLS; i++)
+            if (w->schema.columns[i].column_flags & AURA_COL_KEY_STATS) w->key_cols[w->nkey_cols++] = i;
+    }
     return rc;
 }
 
@@ -969,6 +980,94 @@ static inline size_t stage_esz(const AuraColumn *sl) {
          : sl->phys_kind == AURA_KIND_STR ? 4 : 8;
 }
 
+/* Compute per-block key statistics (Format 1.2) for one key column over rows [p0, p0 + n): exact sorted set when
+   <= AURA_KEY_SET_MAX distinct non-null values exist, else inclusive [min, max] range, plus has_null. */
+static void key_stat_compute(const AuraColumn *c, const void *data, const uint8_t *nulls, int64_t p0, int64_t n,
+                             KeyStatTmp *out) {
+    memset(out, 0, sizeof *out);
+    if (n <= 0) return;
+    const uint8_t *nl = (nulls && (c->column_flags & AURA_COL_NULLABLE)) ? nulls + p0 : NULL;
+    const int is_str = c->phys_kind == AURA_KIND_STR;
+    const int is_u = col_key_is_unsigned(c);
+    const uint64_t bias = is_u ? 0 : (UINT64_C(1) << 63);
+    const int32_t *sv = (is_str && data) ? (const int32_t *)data + p0 : NULL;
+    const int64_t *iv = (!is_str && data) ? (const int64_t *)data + p0 : NULL;
+    uint64_t vals[AURA_KEY_SET_MAX];
+    int cnt = 0, is_range = 0;
+    uint64_t lo_u = 0, hi_u = 0, last_u = 0;
+    int have_last = 0;
+    for (int64_t r = 0; r < n; r++) {
+        if (nl && nl[r]) { out->has_null = 1; continue; }
+        uint64_t raw = is_str ? (sv ? (uint64_t)(uint32_t)sv[r] : 0) : (iv ? (uint64_t)iv[r] : 0);
+        uint64_t u = raw ^ bias;
+        if (have_last && u == last_u) continue;
+        last_u = u;
+        have_last = 1;
+        if (!is_range) {
+            int lo = 0, hi = cnt;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (vals[mid] < u) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < cnt && vals[lo] == u) continue;
+            if (cnt < AURA_KEY_SET_MAX) {
+                if (lo < cnt) memmove(vals + lo + 1, vals + lo, sizeof(uint64_t) * (size_t)(cnt - lo));
+                vals[lo] = u;
+                cnt++;
+            } else {
+                is_range = 1;
+                lo_u = vals[0];
+                hi_u = vals[AURA_KEY_SET_MAX - 1];
+                if (u < lo_u) lo_u = u;
+                if (u > hi_u) hi_u = u;
+            }
+        } else {
+            if (u < lo_u) lo_u = u;
+            if (u > hi_u) hi_u = u;
+        }
+    }
+    out->is_range = (uint8_t)is_range;
+    if (is_range) {
+        out->count = 0;
+        out->vals[0] = lo_u ^ bias;
+        out->vals[1] = hi_u ^ bias;
+    } else {
+        out->count = (uint8_t)cnt;
+        for (int j = 0; j < cnt; j++) out->vals[j] = vals[j] ^ bias;
+    }
+}
+
+static int writer_store_key_stats(AuraWriter *w, int64_t blk_idx, const KeyStatTmp *tmp) {
+    if (w->nkey_cols == 0) return AURA_OK;
+    for (uint32_t k = 0; k < w->nkey_cols; k++) {
+        KeyBlkStat *ks = &w->key_stats[blk_idx * (int64_t)w->nkey_cols + k];
+        memset(ks, 0, sizeof *ks);
+        ks->has_null = tmp[k].has_null;
+        ks->is_range = tmp[k].is_range;
+        ks->count = tmp[k].count;
+        if (ks->is_range) {
+            ks->lo = tmp[k].vals[0];
+            ks->hi = tmp[k].vals[1];
+        } else if (ks->count > 0) {
+            if (w->key_set_len + ks->count > w->key_set_cap) {
+                uint64_t ncap = w->key_set_cap ? w->key_set_cap * 2 : 256;
+                while (ncap < w->key_set_len + ks->count) ncap *= 2;
+                uint64_t *nv = (uint64_t *)realloc(w->key_set_vals, sizeof(uint64_t) * (size_t)ncap);
+                if (!nv) return AURA_ERR_NOMEM;
+                w->key_set_vals = nv;
+                w->key_set_cap = ncap;
+            }
+            ks->set_off = w->key_set_len;
+            memcpy(w->key_set_vals + w->key_set_len, tmp[k].vals, sizeof(uint64_t) * ks->count);
+            w->key_set_len += ks->count;
+            ks->lo = tmp[k].vals[0];
+            ks->hi = tmp[k].vals[ks->count - 1];
+        }
+    }
+    return AURA_OK;
+}
+
 typedef struct {
     const AuraSchema *schema;
     const ColumnHint   *hints;
@@ -982,6 +1081,9 @@ typedef struct {
     int64_t           min_ts[WRITE_WAVE_MAX];
     int64_t           max_ts[WRITE_WAVE_MAX];
     uint32_t          crcs[WRITE_WAVE_MAX];
+    uint32_t          nkey_cols;
+    const uint32_t   *key_cols;
+    KeyStatTmp       *key_tmp; /* nb * nkey_cols entries when nkey_cols > 0 */
     int64_t           next_idx;
     int               rc;
 } WriteJob;
@@ -1004,6 +1106,11 @@ static void *write_worker(void *arg) {
             break;
         }
         W->crcs[k] = aura_crc32(W->bufs[k].data, W->bufs[k].len, 0);
+        for (uint32_t s = 0; s < W->nkey_cols; s++) {
+            uint32_t col = W->key_cols[s];
+            key_stat_compute(&W->schema->columns[col], W->cols[col].data, W->cols[col].nulls, blk_p0, bp,
+                             &W->key_tmp[k * (int64_t)W->nkey_cols + s]);
+        }
     }
     return NULL;
 }
@@ -1015,6 +1122,11 @@ static int writer_reserve_blocks(AuraWriter *w, int64_t extra) {
     AuraBlockInfo *nb = (AuraBlockInfo *)realloc(w->blocks, sizeof(AuraBlockInfo) * (size_t)ncap);
     if (!nb) return AURA_ERR_NOMEM;
     w->blocks = nb;
+    if (w->nkey_cols > 0) {
+        KeyBlkStat *nk = (KeyBlkStat *)realloc(w->key_stats, sizeof(KeyBlkStat) * (size_t)ncap * w->nkey_cols);
+        if (!nk) return AURA_ERR_NOMEM;
+        w->key_stats = nk;
+    }
     w->cap_blocks = ncap;
     return AURA_OK;
 }
@@ -1079,6 +1191,11 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 int64_t wave = avail < WRITE_WAVE_MAX ? avail : WRITE_WAVE_MAX;
                 int rc = writer_reserve_blocks(w, wave);
                 if (rc != AURA_OK) return rc;
+                KeyStatTmp *ktmp = NULL;
+                if (w->nkey_cols > 0) {
+                    ktmp = (KeyStatTmp *)malloc(sizeof(KeyStatTmp) * (size_t)wave * w->nkey_cols);
+                    if (!ktmp) return AURA_ERR_NOMEM;
+                }
                 WriteJob W = {
                     .schema      = &w->schema,
                     .hints       = w->hints,
@@ -1088,13 +1205,17 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                     .target_p    = target_p,
                     .nb          = wave,
                     .bufs        = w->wave_bufs,
+                    .nkey_cols   = w->nkey_cols,
+                    .key_cols    = w->key_cols,
+                    .key_tmp     = ktmp,
                     .next_idx    = 0,
                     .rc          = AURA_OK
                 };
                 run_pool_job(write_worker, &W, wave, 0);
-                if (W.rc != AURA_OK) return W.rc;
+                if (W.rc != AURA_OK) { free(ktmp); return W.rc; }
                 for (int64_t k = 0; k < wave; k++) {
-                    AuraBlockInfo *bi = &w->blocks[w->nblocks++];
+                    int64_t bidx = w->nblocks++;
+                    AuraBlockInfo *bi = &w->blocks[bidx];
                     bi->offset      = w->file_pos;
                     bi->len         = (uint64_t)w->wave_bufs[k].len;
                     bi->parent_rows = W.bps[k];
@@ -1104,11 +1225,16 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                     bi->min_ts      = W.min_ts[k];
                     bi->max_ts      = W.max_ts[k];
                     bi->crc32       = W.crcs[k];
+                    if (ktmp && (rc = writer_store_key_stats(w, bidx, ktmp + k * (int64_t)w->nkey_cols)) != AURA_OK) {
+                        free(ktmp);
+                        return rc;
+                    }
                     rc = writer_emit_bytes(w, w->wave_bufs[k].data, w->wave_bufs[k].len);
-                    if (rc != AURA_OK) return rc;
+                    if (rc != AURA_OK) { free(ktmp); return rc; }
                     w->tot_parent += W.bps[k];
                     p0 += W.bps[k];
                 }
+                free(ktmp);
                 continue;
             }
         }
@@ -1158,7 +1284,8 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         rc = writer_reserve_blocks(w, 1);
         if (rc != AURA_OK) return rc;
 
-        AuraBlockInfo *bi = &w->blocks[w->nblocks++];
+        int64_t bidx = w->nblocks++;
+        AuraBlockInfo *bi = &w->blocks[bidx];
         bi->offset      = w->file_pos;
         bi->len         = (uint64_t)w->blk_buf.len;
         bi->parent_rows = bp;
@@ -1168,6 +1295,15 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         bi->min_ts      = min_ts;
         bi->max_ts      = max_ts;
         bi->crc32       = aura_crc32(w->blk_buf.data, w->blk_buf.len, 0);
+        if (w->nkey_cols > 0) {
+            KeyStatTmp ktmp[AURA_MAX_KEY_COLS];
+            for (uint32_t s = 0; s < w->nkey_cols; s++) {
+                uint32_t col = w->key_cols[s];
+                key_stat_compute(&w->schema.columns[col], cols[col].data, cols[col].nulls, p0, bp, &ktmp[s]);
+            }
+            rc = writer_store_key_stats(w, bidx, ktmp);
+            if (rc != AURA_OK) return rc;
+        }
 
         rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
         if (rc != AURA_OK) return rc;
@@ -1484,6 +1620,29 @@ int aura_writer_finish(AuraWriter *w) {
         bw_sv(&iw, wdiff(bi->min_ts, prev_ts));
         bw_uv(&iw, (uint64_t)wdiff(bi->max_ts, bi->min_ts));
         bw_u32le(&iw, bi->crc32);
+        for (uint32_t k = 0; k < w->nkey_cols; k++) {
+            const AuraColumn *kc = &w->schema.columns[w->key_cols[k]];
+            const KeyBlkStat *ks = &w->key_stats[b * (int64_t)w->nkey_cols + k];
+            const int is_u = col_key_is_unsigned(kc);
+            const uint64_t bias = is_u ? 0 : (UINT64_C(1) << 63);
+            const uint8_t tag = (uint8_t)((ks->has_null ? 1u : 0u) | (ks->is_range ? 2u : ((uint32_t)ks->count << 2)));
+            bw_u8(&iw, tag);
+            if (ks->is_range) {
+                if (is_u) bw_uv(&iw, ks->lo);
+                else bw_sv(&iw, (int64_t)ks->lo);
+                bw_uv(&iw, (ks->hi ^ bias) - (ks->lo ^ bias));
+            } else if (ks->count > 0) {
+                const uint64_t *vs = w->key_set_vals + ks->set_off;
+                if (is_u) bw_uv(&iw, vs[0]);
+                else bw_sv(&iw, (int64_t)vs[0]);
+                uint64_t prev_u = vs[0] ^ bias;
+                for (uint8_t j = 1; j < ks->count; j++) {
+                    uint64_t cur_u = vs[j] ^ bias;
+                    bw_uv(&iw, cur_u - prev_u - 1);
+                    prev_u = cur_u;
+                }
+            }
+        }
         prev_off = bi->offset;
         prev_ts  = bi->min_ts;
     }
@@ -1604,6 +1763,8 @@ void aura_writer_close(AuraWriter *w) {
     free(w->blk_buf.data);
     for (int k = 0; k < WRITE_WAVE_MAX; k++) free(w->wave_bufs[k].data);
     free(w->blocks);
+    free(w->key_stats);
+    free(w->key_set_vals);
     free(w->derived);
     free(w->description);
     free(w->gain);

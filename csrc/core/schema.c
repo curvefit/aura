@@ -219,7 +219,7 @@ static int validate_schema(const AuraSchema *s) {
         if ((sl->column_flags & AURA_COL_NULLABLE) && (sl->pred_op == AURA_OP_LADDER || sl->pred_op == AURA_OP_STATE))
             return vs_fail(s, (int)(i), "a ladder or state column cannot be nullable");
         if (sl->column_flags & ~(AURA_COL_UNSIGNED | AURA_COL_NULLABLE | AURA_COL_OMIT_WHEN_ZERO | AURA_COL_SHIFT_M1 |
-                               AURA_COL_SNAP_CLEAR | AURA_COL_EXCEPTIONS | AURA_COL_F32))
+                               AURA_COL_SNAP_CLEAR | AURA_COL_EXCEPTIONS | AURA_COL_F32 | AURA_COL_KEY_STATS))
             return vs_fail(s, (int)(i), "unknown flag");
         if ((sl->column_flags & AURA_COL_F32) && sl->phys_kind != AURA_KIND_INT64) return vs_fail(s, (int)(i), "the flag f32 is for kind=int64");
         if (sl->pred_op == AURA_OP_FLOAT_EXPR &&  /* a raw double, or float32 bits */
@@ -240,6 +240,29 @@ static int validate_schema(const AuraSchema *s) {
     if (s->key_mode > AURA_KEY_GROUP_PRICE || s->profile > AURA_PROFILE_SMALL) return vs_fail(s, -1, "unknown book key or profile");
     if (s->block_target == 0 || s->block_target > (1u << 24)) return vs_fail(s, -1, "block_rows is 1 .. 16777216");
     if (!validate_logical(s)) return AURA_ERR_SCHEMA;
+    /* Format 1.2 key_stats columns (docs/SPEC.md 3.4, 3.7): at most AURA_MAX_KEY_COLS parent-axis integer/time or
+       dictionary-text columns, without omit_when_zero, f32, exceptions, or text_form. */
+    uint32_t nkey = 0;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (!(sl->column_flags & AURA_COL_KEY_STATS)) continue;
+        if (++nkey > AURA_MAX_KEY_COLS)
+            return vs_fail(s, (int)(i), "at most 8 key_stats columns per file");
+        if (sl->axis != 0)
+            return vs_fail(s, (int)(i), "key_stats is allowed on axis 0 (parent) columns only");
+        if (sl->column_flags & (AURA_COL_OMIT_WHEN_ZERO | AURA_COL_F32 | AURA_COL_EXCEPTIONS))
+            return vs_fail(s, (int)(i), "key_stats cannot be combined with omit_when_zero, f32 or exceptions");
+        if (sl->text_form != 0)
+            return vs_fail(s, (int)(i), "key_stats requires dictionary storage for text columns (not a text form)");
+        const uint8_t ty = sl->logical.type;
+        const int int_ok = sl->phys_kind == AURA_KIND_INT64 && sl->scale == 0 &&
+                           (logical_index_type(ty) || ty == AURA_T_TIMESTAMP || ty == AURA_T_DATE32 ||
+                            ty == AURA_T_DATE64 || ty == AURA_T_TIME32 || ty == AURA_T_TIME64 ||
+                            ty == AURA_T_DURATION);
+        const int str_ok = sl->phys_kind == AURA_KIND_STR;
+        if (!int_ok && !str_ok)
+            return vs_fail(s, (int)(i), "key_stats is for integer, date/time or dictionary text/binary columns");
+    }
 
     /* Everything a predictor, context or condition reads must exist, lie on the same axis and hold integers:
        the encoder and decoder index these columns row by row without further checks. */
@@ -448,24 +471,32 @@ static int validate_derived(const AuraSchema *s, const AuraDerived *d, uint32_t 
     return rc;
 }
 
+/* Helper: whether a key_stats column compares values unsigned (uint64 / dict id) vs signed int64 */
+static inline int col_key_is_unsigned(const AuraColumn *c) {
+    return c->phys_kind == AURA_KIND_STR || c->logical.type == AURA_T_UINT64;
+}
+
 /* The version a plan needs (its coding: the column descriptions, 5.5). A fact of the rows (AURA_BOOK_EMPTY_ROWS) is
    not part of a plan: a plan says how to code a table, and the next table may not have that fact. */
 static uint8_t plan_version(const AuraSchema *s, const AuraDerived *derived) {
+    uint8_t v = AURA_VERSION;
     for (uint32_t i = 0; i < s->num_columns; i++) {
+        if (s->columns[i].column_flags & AURA_COL_KEY_STATS) return AURA_VERSION_MAX; /* Format 1.2 (3.7) */
         const uint8_t r = s->columns[i].role & AURA_ROLE_MASK;
-        if (r == AURA_ROLE_GAP || r == AURA_ROLE_UNKNOWN) return AURA_VERSION_MAX; /* gaps (7.10) */
-        if (s->columns[i].logical.not_null) return AURA_VERSION_MAX;           /* declared not null (3.3) */
+        if (r == AURA_ROLE_GAP || r == AURA_ROLE_UNKNOWN) v = AURA_VERSION_11; /* gaps (7.10) */
+        if (s->columns[i].logical.not_null) v = AURA_VERSION_11;               /* declared not null (3.3) */
     }
     for (uint32_t k = 0; derived && k < s->num_derived; k++)
-        if (derived[k].logical.not_null) return AURA_VERSION_MAX;
-    return AURA_VERSION;
+        if (derived[k].logical.not_null && v < AURA_VERSION_11) v = AURA_VERSION_11;
+    return v;
 }
 
-/* The version byte a file of schema s needs (docs/SPEC.md 10): AURA_VERSION_MAX when it uses a feature of Format
-   1.1, else AURA_VERSION, which a Format 1.0 reader reads */
+/* The version byte a file of schema s needs (docs/SPEC.md 10): AURA_VERSION_MAX (13) when it uses Format 1.2
+   features, AURA_VERSION_11 (12) for Format 1.1 features, else AURA_VERSION (11), which a Format 1.0 reader reads */
 static uint8_t schema_version(const AuraSchema *s, const AuraDerived *derived) {
-    if (s->num_derived && (s->book_flags & AURA_BOOK_EMPTY_ROWS)) return AURA_VERSION_MAX;
-    return plan_version(s, derived);
+    uint8_t v = plan_version(s, derived);
+    if (s->num_derived && (s->book_flags & AURA_BOOK_EMPTY_ROWS) && v < AURA_VERSION_11) v = AURA_VERSION_11;
+    return v;
 }
 
 static void compute_deps_masks(const AuraSchema *s, AuraMask *deps) {

@@ -1435,6 +1435,10 @@ static int book_flat_schema(AuraWriter *w, int32_t ts, int32_t snap, int32_t sid
     int32_t gap = -1; /* the gap flag (7.10), stated only */
     for (uint32_t c = 0; c < w->typed->n; c++) if (w->typed->role[c] == AURA_ROLE_GAP) gap = (int32_t)c;
     TypedIn *t = w->typed;
+    for (uint32_t c = 0; c < t->n; c++)
+        if (t->rel_key[c] && !parent[c])
+            return terr(AURA_ERR_SCHEMA, "key column '%s' must be a message column (axis 0), not a level or side column",
+                        t->names[c]);
     book_schema_init(w);
     AuraSchema *sc = &w->schema;
     uint32_t nb = 0;
@@ -2397,6 +2401,12 @@ static int book_wide(AuraWriter *w, int *plain) {
             if (q) qt_scale = s; else px_scale = s;
         }
         *plain = 0;
+        for (uint32_t c = 0; c < t->n; c++)
+            if (t->rel_key[c] && L->is_level[c]) {
+                rc = terr(AURA_ERR_SCHEMA, "key column '%s' must be a message column (axis 0), not a folded level column",
+                          t->names[c]);
+                goto done;
+            }
         /* plans of the message columns (one row per message: the rows themselves) */
         for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) if (!L->is_level[c]) rc = plan_column(t, c, n, 0, (int32_t)c == ts);
         if (rc != AURA_OK) goto done;

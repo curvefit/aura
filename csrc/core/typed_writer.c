@@ -271,6 +271,7 @@ struct TypedIn {
     int16_t       *rel_op;        /* the stated predictor, or -1 */
     int32_t       *rel_a, *rel_b; /* its references as caller columns, -1 none */
     uint8_t       *rel_plain;
+    uint8_t       *rel_key;       /* 1 when AURA_REL_KEY stated for caller column c (Format 1.2) */
     int            no_discover;   /* AURA_W_NO_DISCOVER: only what is stated */
     int            wrote;         /* at least one batch was written (or columns were given at aura_writer_open) */
 };
@@ -386,7 +387,7 @@ static void typed_free(TypedIn *t) {
     free(t->role);
     free(t->saved); free(t->saved_derived); free(t->saved_at);
     free(t->book_plan); free(t->book_plan_derived);
-    free(t->rel_op); free(t->rel_a); free(t->rel_b); free(t->rel_plain);
+    free(t->rel_op); free(t->rel_a); free(t->rel_b); free(t->rel_plain); free(t->rel_key);
     free(t->bmemo);
     free(t->bscale);
     book_wide_free(t->wide);
@@ -589,6 +590,7 @@ static int saved_fit_book(TypedIn *t) {
                 lg = &sv->columns[j].logical;
                 role = sv->columns[j].role & AURA_ROLE_MASK;
                 if (sv->ts_column == (int32_t)j) role = AURA_ROLE_TIME;
+                if (sv->columns[j].column_flags & AURA_COL_KEY_STATS) t->rel_key[c] = 1;
             }
         for (uint32_t k = 0; k < sv->num_derived && !lg; k++)
             if (!strcmp(sd[k].name, t->names[c])) {
@@ -680,9 +682,10 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
     t->rel_a = (int32_t *)malloc(sizeof(int32_t) * n);
     t->rel_b = (int32_t *)malloc(sizeof(int32_t) * n);
     t->rel_plain = (uint8_t *)calloc(n, 1);
+    t->rel_key = (uint8_t *)calloc(n, 1);
     if (!t->names || !t->types || !t->stated_scale || !t->plan || !t->perm || !t->st ||
         !t->role || !t->saved_at || !t->rel_op ||
-        !t->rel_a || !t->rel_b || !t->rel_plain)
+        !t->rel_a || !t->rel_b || !t->rel_plain || !t->rel_key)
         return terr(AURA_ERR_NOMEM, "out of memory");
     for (uint32_t i = 0; i < n; i++) { t->rel_op[i] = -1; t->rel_a[i] = t->rel_b[i] = -1; }
     int rc;
@@ -756,10 +759,30 @@ static int typed_set_columns(TypedIn *t, const AuraColumnSpec *columns, uint32_t
             rc = rel->kind == AURA_REL_PREDICT || rel->kind == AURA_REL_PLAIN ? AURA_ERR_PLAN : AURA_ERR_SCHEMA;
             terr(rc, "no such column '%s' (stated as the %s column)", rel->column ? rel->column : "(null)",
                  rel->kind == AURA_REL_TIME ? "time" : rel->kind == AURA_REL_SCALE ? "scaled" :
+                 rel->kind == AURA_REL_KEY ? "key" :
                  rel->kind == AURA_REL_PREDICT ? "predicted" : rel->kind == AURA_REL_PLAIN ? "plain" : "related");
             return rc;
         }
         uint8_t ty = t->types[c].type;
+        if (rel->kind == AURA_REL_KEY) {
+            const int key_ok = lt_int(ty) || ty == AURA_T_TIMESTAMP || ty == AURA_T_DATE32 || ty == AURA_T_DATE64 ||
+                               ty == AURA_T_TIME32 || ty == AURA_T_TIME64 || ty == AURA_T_DURATION ||
+                               ty == AURA_T_STRING || ty == AURA_T_BINARY ||
+                               (ty == AURA_T_FIXED_BINARY && t->types[c].fixed_width != 16);
+            if (!key_ok) {
+                rc = terr(AURA_ERR_SCHEMA, "key column '%s' must be an integer, date/time or dictionary text/binary "
+                          "column, not %s", t->names[c], LT_NAMES[ty]);
+                return rc;
+            }
+            uint32_t nkey = 0;
+            for (uint32_t i = 0; i < t->n; i++) nkey += t->rel_key[i] != 0;
+            if (!t->rel_key[c] && nkey >= AURA_MAX_KEY_COLS) {
+                rc = terr(AURA_ERR_SCHEMA, "at most %d key columns may be stated", AURA_MAX_KEY_COLS);
+                return rc;
+            }
+            t->rel_key[c] = 1;
+            continue;
+        }
         if (rel->kind == AURA_REL_PREDICT || rel->kind == AURA_REL_PLAIN) {
             if ((rc = stated_relation(t, r, (uint32_t)c)) != AURA_OK) return rc;
             continue;
@@ -1766,11 +1789,12 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
     case AURA_T_STRING: case AURA_T_BINARY: case AURA_T_FIXED_BINARY:
         if (ty->type == AURA_T_FIXED_BINARY && ty->fixed_width == 16) { p->kind = AURA_KIND_BYTES16; break; }
         p->kind = AURA_KIND_STR;
-        if (!plain && plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
+        if (!plain && !t->rel_key[i] && plan_text_column(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
         break;
     case AURA_T_UUID: p->kind = AURA_KIND_BYTES16; break;
     default: p->kind = AURA_KIND_INT64; break; /* integers, times of day, durations */
     }
+    if (t->rel_key[i]) p->flags |= AURA_COL_KEY_STATS;
     return AURA_OK;
 }
 

@@ -59,7 +59,11 @@ REQUIRED += [("5.1", f"pred_op {k} {p.upper()}", f"pred {p}") for k, p in enumer
 REQUIRED += [("5.2", f"ctx_mode {k} {c.upper()}", f"ctx {c}") for k, c in enumerate(CTXS)]
 REQUIRED += [("5.2, 6.6", f"{c.upper()} classes in a coded lane", f"context classes in a lane: {c}") for c in CTXS[1:]]
 REQUIRED += [("5.3", f"column flag {f}", f"flag {f}") for f in ("unsigned", "nullable", "omit_when_zero", "shift_m1",
-                                                               "snap_clear", "exceptions", "f32")]
+                                                               "snap_clear", "exceptions", "f32", "key_stats")]
+REQUIRED += [("3.7", "block key stats (set)", "key stats (set)"),
+             ("3.7", "block key stats (range)", "key stats (range)"),
+             ("3.7", "block key stats (nulls)", "key stats (nulls)"),
+             ("3.7", "block key stats (all null)", "key stats (all null)")]
 REQUIRED += [("6.1", f"lane mode {m}", f"lane {m}") for m in ("L_EMPTY", "L_CONST", "L_SPARSE", "L_RAW64", "L_CDE",
                                                              "L_RLE", "L_SPLIT")]
 REQUIRED += [("6.2", "L_SPARSE with contexts (nc > 1)", "L_SPARSE with contexts"),

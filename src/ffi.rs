@@ -45,6 +45,7 @@ pub const AURA_COL_SHIFT_M1: u8 = 0x08;
 pub const AURA_COL_SNAP_CLEAR: u8 = 0x10;
 pub const AURA_COL_EXCEPTIONS: u8 = 0x20;
 pub const AURA_COL_F32: u8 = 0x40;
+pub const AURA_COL_KEY_STATS: u8 = 0x80;
 
 pub const AURA_OP_RAW: u8 = 0;
 pub const AURA_OP_STEP: u8 = 1;
@@ -134,6 +135,7 @@ pub const AURA_REL_SCALE: u8 = 2;
 pub const AURA_REL_ROLE: u8 = 3;
 pub const AURA_REL_PREDICT: u8 = 4;
 pub const AURA_REL_PLAIN: u8 = 5;
+pub const AURA_REL_KEY: u8 = 6;
 pub const AURA_W_NO_TIME: u32 = 0x01;
 pub const AURA_W_BOOK: u32 = 0x04;
 pub const AURA_W_FOLD_SNAPSHOTS: u32 = 0x08;

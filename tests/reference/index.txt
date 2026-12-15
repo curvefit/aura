@@ -642,6 +642,20 @@ col 6964 string - plain - 0 0 0 0 0 - 0 800 150 - - 952 204 4
 aura no_discovery/file.aura
 expected input
 end
+case key_stats write
+options 0 40 1 - -
+rel 6 0 73796d - - 0
+rel 6 0 736964 - - 0
+rel 6 0 756964 - - 0
+input key_stats/input.bin 140 5
+col 7473 timestamp ns plain - 0 0 0 0 0 - 0 0 1120 - - - - 0
+col 73796d string - plain - 0 0 0 0 0 - 30 1120 330 1456 18 1480 564 4
+col 736964 int64 - plain - 0 0 0 0 0 - 30 2048 1120 3168 18 - - 0
+col 756964 uint64 - plain - 0 0 0 0 0 - 0 3192 1120 - - - - 0
+col 76616c float64 - plain - 0 0 0 0 0 - 0 4312 1120 - - - - 0
+aura key_stats/file.aura
+expected input
+end
 refused refused/old_version.aura AURA_ERR_VERSION open
 refused refused/bad_checksum.aura AURA_ERR_CRC read
 refused refused/truncated.aura AURA_ERR_CORRUPT open
