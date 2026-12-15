@@ -272,3 +272,124 @@ fn multithreaded_ring_scanner_wraparound_early_drop_and_crc_error() {
     // the error stays: a later call reports it again instead of waiting for a worker that has stopped
     assert!(sc.next_block().is_err());
 }
+
+#[test]
+fn multithreaded_scan_with_text_filter_and_deep_book() {
+    // Plain table with text filter across many blocks: workers evaluate the dictionary LUT concurrently
+    let n_blocks = 12usize;
+    let per_blk = 256usize;
+    let n = n_blocks * per_blk;
+    let dict: Vec<String> = (0..n_blocks).map(|b| format!("SYM_{b:02}")).collect();
+    let ids: Vec<i32> = (0..n).map(|i| (i / per_blk) as i32).collect();
+    let schema = Schema::new([
+        Col::timestamp("ts"),
+        Col::string("sym"),
+        Col::int("v").nullable(),
+    ])
+    .unwrap()
+    .with_block_size(per_blk as u32);
+    let nulls: Vec<u8> = (0..n).map(|i| (i % 7 == 0) as u8).collect();
+    let b = Batch::new(vec![
+        ("ts", Column::Int64((0..n as i64).collect())),
+        (
+            "sym",
+            Column::Str {
+                ids,
+                dict: dict.clone(),
+            },
+        ),
+        ("v", Column::Int64((0..n as i64).map(|i| i * 5).collect())),
+    ])
+    .unwrap()
+    .with_nulls("v", nulls)
+    .unwrap();
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&b).unwrap();
+    let raw = w.finish_into_vec().unwrap();
+
+    for threads in [1usize, 3] {
+        let f = File::from_bytes(raw.clone()).unwrap();
+        let mut sc = f
+            .into_scanner()
+            .unwrap()
+            .threads(threads)
+            .filter("sym", ["SYM_04"]);
+        let mut got = Vec::new();
+        let mut blocks = 0usize;
+        while let Some(blk) = sc.next_block().unwrap() {
+            assert_eq!(blk.block_index(), 4);
+            blocks += 1;
+            got.extend_from_slice(blk.i64_slice(0).unwrap());
+        }
+        assert_eq!(blocks, 1);
+        let want: Vec<i64> = ((4 * per_blk) as i64..(5 * per_blk) as i64).collect();
+        assert_eq!(got, want);
+    }
+
+    // Grouped book with multiple blocks scanned on 1 and 3 threads
+    let n_msgs = 200usize;
+    let per_side = 32usize;
+    let mut ts = Vec::with_capacity(n_msgs);
+    let mut snap = Vec::with_capacity(n_msgs);
+    let mut bc = Vec::with_capacity(n_msgs);
+    let mut ac = Vec::with_capacity(n_msgs);
+    let mut px = Vec::with_capacity(n_msgs * per_side * 2);
+    let mut qty = Vec::with_capacity(n_msgs * per_side * 2);
+    for m in 0..n_msgs {
+        ts.push(1_000_000 + m as i64 * 10);
+        snap.push(m % 40 == 0);
+        bc.push(per_side as i64);
+        ac.push(per_side as i64);
+        for k in 0..per_side {
+            px.push(10_000 - k as i64 - (m % 3) as i64);
+            qty.push(100 + ((m + k) % 17) as i64);
+        }
+        for k in 0..per_side {
+            px.push(10_001 + k as i64 + (m % 3) as i64);
+            qty.push(200 + ((m + k) % 19) as i64);
+        }
+    }
+    let b = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(ts.clone())),
+            ("is_snapshot", Column::Bool(snap)),
+        ],
+        vec![("bids", -1, bc), ("asks", 1, ac)],
+        vec![
+            (
+                "price",
+                Column::Fixed64 {
+                    values: px.clone(),
+                    scale: 2,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: qty.clone(),
+                    scale: 2,
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let schema = Schema::book(2, 2).unwrap().with_block_size(32);
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&b).unwrap();
+    let book_raw = w.finish_into_vec().unwrap();
+    for threads in [1usize, 3] {
+        let f = File::from_bytes(book_raw.clone()).unwrap();
+        let mut sc = f.into_scanner().unwrap().threads(threads);
+        let mut got_px = Vec::new();
+        let mut got_qty = Vec::new();
+        let mut got_ts = Vec::new();
+        while let Some(blk) = sc.next_block().unwrap() {
+            got_ts.extend_from_slice(blk.i64_slice(0).unwrap());
+            got_px.extend_from_slice(blk.i64_slice(2).unwrap());
+            got_qty.extend_from_slice(blk.i64_slice(3).unwrap());
+        }
+        assert_eq!(got_ts, ts);
+        assert_eq!(got_px, px);
+        assert_eq!(got_qty, qty);
+    }
+}

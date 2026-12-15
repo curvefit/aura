@@ -799,6 +799,11 @@ extern "C" {
         out: *mut *const AuraResult,
         out_block: *mut i64,
     ) -> c_int;
+    pub fn aura_scan_take(
+        s: *mut AuraScan,
+        out: *mut *mut AuraResult,
+        out_block: *mut i64,
+    ) -> c_int;
     pub fn aura_scan_close(s: *mut AuraScan);
     pub fn aura_file_info(f: *const AuraFile, out: *mut AuraFileInfo) -> c_int;
     pub fn aura_file_order(f: *const AuraFile, out: *mut u32) -> c_int;

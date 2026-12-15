@@ -1956,19 +1956,27 @@ def _scan_blocks(source: Any, cols: list[str] | None, start: Any, end: Any, wher
         flags = _flags(as_arrow, as_float)
         sc = _scan_open(f, cols, start, end, where, flags, threads, verify_crc, keep)
         levels = f.ngroups > 0 and f.layout != "wide"  # a book's blocks as messages and levels (the core's scan)
-        res, blk = c_void_p(), c_int64()
+        blk = c_int64()
         while True:
-            rc = f.lib.aura_scan_next(sc, byref(res), byref(blk))
+            res = c_void_p()
+            rc = f.lib.aura_scan_take(sc, byref(res), byref(blk))
             if rc < 0:
                 raise _read_error(rc)
             if rc == 0:
                 break
-            r = _Result(f.lib, res, flags, owned=False)
+            r = _Result(f.lib, res, flags, owned=True)
             out = _wrap(f, r, as_arrow)
             if levels:
                 for g in range(f.ngroups):
                     gn = f.sc.group_names[g].value.decode("utf-8", errors="replace")
-                    out[f"_{gn}_count"] = pa.array(r.counts(g)) if as_arrow else r.counts(g)
+                    if as_arrow:
+                        cp = f.lib.aura_result_level_counts(r.ptr, g)
+                        out[f"_{gn}_count"] = (
+                            pa.Array.from_buffers(pa.int64(), r.rows, [None, r.buffer(cp, r.rows * 8)])
+                            if r.rows else pa.array([], type=pa.int64())
+                        )
+                    else:
+                        out[f"_{gn}_count"] = r.counts(g)
             if as_arrow and not levels:
                 yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
             else:

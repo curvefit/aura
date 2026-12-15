@@ -187,12 +187,14 @@ static int check_ref_shift(uint8_t op, int shift0, int k, const int64_t *x, cons
 #ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
 typedef struct { int64_t key, curr, prev; uint8_t used; } KeyEnt;
 typedef struct { KeyEnt *t; uint64_t cap, n; } KeyHT;
+typedef struct { int64_t key, curr; } KeyStepSlot;
+typedef struct { KeyStepSlot *s; uint8_t *used; uint64_t cap, n; } KeyStepHT;
 #endif
 
 static void kht_free(KeyHT *h) { free(h->t); h->t = NULL; h->cap = h->n = 0; }
 
-static int kht_grow(KeyHT *h) {
-    uint64_t ncap = h->cap ? h->cap * 2 : 256;
+static int kht_grow_to(KeyHT *h, uint64_t min_cap) {
+    uint64_t ncap = h->cap ? h->cap * 2 : (min_cap ? min_cap : 256);
     KeyEnt *nt = (KeyEnt *)calloc((size_t)ncap, sizeof(KeyEnt));
     if (!nt) return -1;
     for (uint64_t j = 0; j < h->cap; j++) {
@@ -207,6 +209,30 @@ static int kht_grow(KeyHT *h) {
     return 0;
 }
 
+static int kht_grow(KeyHT *h) { return kht_grow_to(h, 256); }
+
+static void ksht_free(KeyStepHT *h) { free(h->s); free(h->used); h->s = NULL; h->used = NULL; h->cap = h->n = 0; }
+
+static int ksht_grow(KeyStepHT *h, uint64_t min_cap) {
+    uint64_t ncap = h->cap ? h->cap * 2 : (min_cap ? min_cap : 256);
+    KeyStepSlot *ns = (KeyStepSlot *)malloc(sizeof(KeyStepSlot) * (size_t)ncap);
+    uint8_t *nu = (uint8_t *)calloc((size_t)ncap, 1);
+    if (!ns || !nu) { free(ns); free(nu); return -1; }
+    for (uint64_t j = 0; j < h->cap; j++) {
+        if (!h->used[j]) continue;
+        uint64_t q = hmix64((uint64_t)h->s[j].key) & (ncap - 1);
+        while (nu[q]) q = (q + 1) & (ncap - 1);
+        nu[q] = 1;
+        ns[q] = h->s[j];
+    }
+    free(h->s);
+    free(h->used);
+    h->s = ns;
+    h->used = nu;
+    h->cap = ncap;
+    return 0;
+}
+
 /* The entry of key (*fresh = 1 when it was just made, with curr and prev 0), or NULL without memory */
 static KeyEnt *kht_get(KeyHT *h, int64_t key, int *fresh) {
     if ((h->n + 1) * 2 > h->cap && kht_grow(h) < 0) return NULL;
@@ -217,24 +243,29 @@ static KeyEnt *kht_get(KeyHT *h, int64_t key, int *fresh) {
     return &h->t[q];
 }
 
-/* Keys of a block that fit a short range (dictionary ids of a string column, small integer codes) index a
-   flat array from the smallest one instead of the hash table: one load a row, no probing. The array is no
-   larger than a hash table of the block would be, so the choice changes speed only, never the result. */
-#define KEY_DIRECT_SPAN 65536
-static KeyEnt *key_direct(const int64_t *key, int64_t n, int64_t *base) {
-    if (n <= 0) return NULL;
+/* Keys of a block that fit a bounded range (dictionary ids, small integer codes, ticks) index a compact flat
+   array from the smallest one instead of a hash table: one load a row, no probing, no rehashing. The choice
+   changes speed only, never the result. */
+#define KEY_DIRECT_SPAN 262144
+static uint64_t key_direct_span(const int64_t *key, int64_t n, int64_t *base) {
+    if (n <= 0) return 0;
     int64_t lo = key[0], hi = key[0];
     for (int64_t t = 1; t < n; t++) {
         lo = key[t] < lo ? key[t] : lo;
         hi = key[t] > hi ? key[t] : hi;
     }
     uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
-    if (span == 0 || span > KEY_DIRECT_SPAN || span > 2 * (uint64_t)n + 256) return NULL;
+    if (span == 0 || span > KEY_DIRECT_SPAN || span > 4 * (uint64_t)n + 256) return 0;
     *base = lo;
-    return (KeyEnt *)calloc((size_t)span, sizeof(KeyEnt));
+    return span;
 }
 
 #ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
+static KeyEnt *key_direct(const int64_t *key, int64_t n, int64_t *base) {
+    uint64_t span = key_direct_span(key, n, base);
+    return span ? (KeyEnt *)calloc((size_t)span, sizeof(KeyEnt)) : NULL;
+}
+
 static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *x, int64_t t, int64_t *r,
                                uint8_t *spc) {
     if (fresh) e->curr = t ? x[t - 1] : 0;
@@ -302,20 +333,121 @@ static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64
 
 /* Reader side: rebuild x[0, n) from residuals r and special codes spc */
 static int key_rebuild(uint8_t op, int64_t *x, const int64_t *key, int64_t n, const int64_t *r, const uint8_t *spc) {
+    if (n <= 0) return 0;
     int64_t base = 0;
-    KeyEnt *dir = key_direct(key, n, &base);
-    if (dir) {
-        for (int64_t t = 0; t < n; t++) {
-            KeyEnt *e = &dir[(uint64_t)key[t] - (uint64_t)base];
-            int fresh = !e->used;
-            e->used = 1;
-            key_rebuild_row(op, e, fresh, x, t, r, spc);
+    uint64_t span = key_direct_span(key, n, &base);
+    if (span) {
+        const int do_pf = span > 2048;
+        const int64_t n_pf = (do_pf && n > 16) ? n - 16 : 0;
+        if (op == AURA_OP_KEY_STEP) {
+            int64_t *curr = (int64_t *)calloc((size_t)span, sizeof(int64_t));
+            uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
+            if (!curr || !used) { free(curr); free(used); return -2; }
+            int64_t prev_x = 0, t = 0;
+            for (; t < n_pf; t++) {
+                uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
+                __builtin_prefetch(used + pidx, 1, 3);
+                __builtin_prefetch(curr + pidx, 1, 3);
+                uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                int64_t cur = prev_x;
+                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
+                else used[idx] = 1;
+                int64_t v = wadd(cur, r[t]);
+                curr[idx] = v;
+                x[t] = v;
+                prev_x = v;
+            }
+            for (; t < n; t++) {
+                uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                int64_t cur = prev_x;
+                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
+                else used[idx] = 1;
+                int64_t v = wadd(cur, r[t]);
+                curr[idx] = v;
+                x[t] = v;
+                prev_x = v;
+            }
+            free(curr);
+            free(used);
+            return 0;
         }
-        free(dir);
+        int64_t *cp = (int64_t *)calloc((size_t)(2 * span), sizeof(int64_t));
+        uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
+        if (!cp || !used) { free(cp); free(used); return -2; }
+        int64_t prev_x = 0, t = 0;
+        for (; t < n_pf; t++) {
+            uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
+            __builtin_prefetch(used + pidx, 1, 3);
+            __builtin_prefetch(cp + 2 * pidx, 1, 3);
+            uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            int64_t cur = prev_x, prv = 0;
+            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
+            else used[idx] = 1;
+            uint8_t c = spc[t];
+            int64_t v0 = wadd(cur, r[t]);
+            int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
+            x[t] = v;
+            cp[2 * idx + 1] = (c == 3) ? prv : cur;
+            cp[2 * idx] = v;
+            prev_x = v;
+        }
+        for (; t < n; t++) {
+            uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            int64_t cur = prev_x, prv = 0;
+            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
+            else used[idx] = 1;
+            uint8_t c = spc[t];
+            int64_t v0 = wadd(cur, r[t]);
+            int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
+            x[t] = v;
+            cp[2 * idx + 1] = (c == 3) ? prv : cur;
+            cp[2 * idx] = v;
+            prev_x = v;
+        }
+        free(cp);
+        free(used);
+        return 0;
+    }
+    const uint64_t cap0 = n >= 4096 ? 1024 : 256;
+    if (op == AURA_OP_KEY_STEP) {
+        KeyStepHT h = {0};
+        if (ksht_grow(&h, cap0) < 0) return -2;
+        int64_t prev_x = 0;
+        for (int64_t t = 0; t < n; t++) {
+            if ((h.n + 1) * 2 > h.cap && ksht_grow(&h, 0) < 0) { ksht_free(&h); return -2; }
+            if (t + 16 < n) {
+                uint64_t pq = hmix64((uint64_t)key[t + 16]) & (h.cap - 1);
+                __builtin_prefetch(h.used + pq, 1, 3);
+                __builtin_prefetch(h.s + pq, 1, 3);
+            }
+            int64_t k = key[t];
+            uint64_t q = hmix64((uint64_t)k) & (h.cap - 1);
+            while (h.used[q] && h.s[q].key != k) q = (q + 1) & (h.cap - 1);
+            int64_t cur;
+            if (!h.used[q]) {
+                h.used[q] = 1;
+                h.s[q].key = k;
+                h.n++;
+                cur = prev_x;
+            } else {
+                cur = h.s[q].curr;
+            }
+            int64_t v = wadd(cur, r[t]);
+            h.s[q].curr = v;
+            x[t] = v;
+            prev_x = v;
+        }
+        ksht_free(&h);
         return 0;
     }
     KeyHT h = {0};
+    if (kht_grow_to(&h, cap0) < 0) return -2;
     for (int64_t t = 0; t < n; t++) {
+        if ((h.n + 1) * 2 > h.cap && kht_grow(&h) < 0) { kht_free(&h); return -2; }
+        if (t + 16 < n) {
+            uint64_t pq = hmix64((uint64_t)key[t + 16]) & (h.cap - 1);
+            __builtin_prefetch(&h.t[pq], 1, 1);
+        }
         int fresh;
         KeyEnt *e = kht_get(&h, key[t], &fresh);
         if (!e) { kht_free(&h); return -2; }

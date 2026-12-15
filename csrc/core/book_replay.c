@@ -151,6 +151,10 @@ static void book_prices(const int64_t *tab, const int64_t *lvl, int64_t n, int64
     for (int64_t k = 0; k < n; k++) px[k] = tab[lvl[k]];
 }
 
+static void book_prices_f64(const double *tab, const int64_t *lvl, int64_t n, double *px) {
+    for (int64_t k = 0; k < n; k++) px[k] = tab[lvl[k]];
+}
+
 /* ---- Replay (7.6) ----------------------------------------------------------------------------------------
    Two passes over a block, both on the replay arrays (docs/replay.md): an index per row (the price level number in
    the replay's numbering, book_lvl_check) and a size per row.
@@ -272,6 +276,7 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         return;
     }
     int64_t nrest = 0;
+    int all_rest = 0; /* 1 when candidate resting set grew past T: scan 0..T once instead of tracking duplicates */
     for (int64_t n = 0; n < T; n++) if (cp[0][BOOK_SLOTS * n] > 0) J->rest[nrest++] = (uint32_t)n;
     memset(J->stamp, 0, sizeof(uint32_t) * (size_t)(T ? T : 1));
     int64_t pos = 0, nclr = 0, last_s = 0, last_c = -1; /* last_c >= 0: rest equals the list of the clearing message
@@ -284,7 +289,10 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         if (run > 0) {
             for (int sc = 0; sc < J->S; sc++)
                 if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + run, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
-            for (int64_t i = pos; i < pos + run; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
+            if (!all_rest) {
+                if (!J->rep && nrest + run >= T) all_rest = 1;
+                else for (int64_t i = pos; i < pos + run; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
+            }
             pos += run;
             last_c = -1;
         }
@@ -300,20 +308,36 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         } else {
             const uint32_t tag = (uint32_t)(m + 1); /* a block has at most 2^24 messages */
             for (int64_t i = pos; i < pos + cm; i++) J->stamp[BOOK_IDX(J->idx, wide, i)] = tag;
-            for (int64_t j = 0; j < nrest; j++) {
-                const uint32_t n = J->rest[j];
-                if (J->stamp[n] == tag || cp[0][BOOK_SLOTS * (int64_t)n] <= 0) continue;
-                for (int sc = 0; sc < J->S; sc++) {
-                    if (sc > 0 && !J->sres[sc]) continue;
-                    cp[sc][BOOK_SLOTS * (int64_t)n + 1] = cp[sc][BOOK_SLOTS * (int64_t)n];
-                    cp[sc][BOOK_SLOTS * (int64_t)n] = 0;
+            if (all_rest) {
+                for (int64_t n = 0; n < T; n++) {
+                    if (J->stamp[n] == tag || cp[0][BOOK_SLOTS * n] <= 0) continue;
+                    for (int sc = 0; sc < J->S; sc++) {
+                        if (sc > 0 && !J->sres[sc]) continue;
+                        cp[sc][BOOK_SLOTS * n + 1] = cp[sc][BOOK_SLOTS * n];
+                        cp[sc][BOOK_SLOTS * n] = 0;
+                    }
+                    J->clr[2 * nclr] = (uint32_t)m;
+                    J->clr[2 * nclr + 1] = (uint32_t)n;
+                    nclr++;
                 }
-                J->clr[2 * nclr] = (uint32_t)m;
-                J->clr[2 * nclr + 1] = n;
-                nclr++;
+            } else {
+                for (int64_t j = 0; j < nrest; j++) {
+                    const uint32_t n = J->rest[j];
+                    if (J->stamp[n] == tag || cp[0][BOOK_SLOTS * (int64_t)n] <= 0) continue;
+                    for (int sc = 0; sc < J->S; sc++) {
+                        if (sc > 0 && !J->sres[sc]) continue;
+                        cp[sc][BOOK_SLOTS * (int64_t)n + 1] = cp[sc][BOOK_SLOTS * (int64_t)n];
+                        cp[sc][BOOK_SLOTS * (int64_t)n] = 0;
+                    }
+                    J->clr[2 * nclr] = (uint32_t)m;
+                    J->clr[2 * nclr + 1] = n;
+                    nclr++;
+                }
             }
             nrest = 0; /* the levels that rest now are among the message's own */
-            for (int64_t i = pos; i < pos + cm; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
+            all_rest = !J->rep && cm >= T;
+            if (!all_rest)
+                for (int64_t i = pos; i < pos + cm; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
             last_s = pos;
             last_c = cm;
         }

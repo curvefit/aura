@@ -1295,12 +1295,14 @@ AURA_API void                aura_result_free(AuraResult *r);
    much a read touched) */
 AURA_API uint64_t            aura_blocks_decoded(void);
 
-/* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); the result is
-   valid until the next call or aura_scan_close. A book is scanned in the levels view. A block without a row in the
+/* One result per block that has rows in the window, decoded ahead on worker threads (nthreads); aura_scan_next
+   keeps ownership of the result until the next call or aura_scan_close, while aura_scan_take hands ownership
+   to the caller (free with aura_result_free). A book is scanned in the levels view. A block without a row in the
    window or without a row the filter keeps is skipped. */
 typedef struct AuraScan AuraScan;
 AURA_API int  aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt);
 AURA_API int  aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block); /* 1 a block, 0 done, < 0 error */
+AURA_API int  aura_scan_take(AuraScan *s, AuraResult **out, int64_t *out_block);       /* 1 a block (caller frees), 0 done, < 0 error */
 AURA_API void aura_scan_close(AuraScan *s);
 
 /* File facts */

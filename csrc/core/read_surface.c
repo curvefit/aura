@@ -943,30 +943,63 @@ static void *steal(AuraResult *r, void **slot) {
     return res_own(r, p) == AURA_OK ? p : NULL;
 }
 
-/* Bytes to an LSB-first bitmap, 8 rows per step: bit k is (b[k] != 0), or (b[k] == 0) with `invert`. The fold makes
-   bit 0 of every byte the OR of its 8 bits, and the multiply gathers those 8 bits into the top byte (each lands on
-   its own bit, so nothing carries). */
-static inline uint8_t pack8(uint64_t x) {
-    uint64_t y = x | x >> 4;
-    y |= y >> 2;
-    y |= y >> 1;
-    y &= 0x0101010101010101ULL;
-    return (uint8_t)((y * 0x0102040810204080ULL) >> 56);
-}
+/* Bytes to an LSB-first bitmap: bit k is (b[k] != 0), or (b[k] == 0) with `invert`, trailing unused bits 0 */
 static void pack_bits(const uint8_t *b, const int64_t *idx, int64_t n, int invert, uint8_t *out) {
+    if (!idx) {
+        pack_u8_to_bitmap(b, n, out, invert, 0);
+        return;
+    }
     memset(out, 0, (size_t)(n + 7) / 8);
-    int64_t k = 0;
-    if (!idx)
-        for (; k + 8 <= n; k += 8) {
-            uint64_t x;
-            memcpy(&x, b + k, 8);
-            uint8_t v = pack8(x);
-            out[k >> 3] = invert ? (uint8_t)~v : v;
-        }
-    for (; k < n; k++) {
-        int nz = (idx ? b[idx[k]] : b[k]) != 0;
+    for (int64_t k = 0; k < n; k++) {
+        int nz = b[idx[k]] != 0;
         out[k >> 3] |= (uint8_t)((nz ^ invert) << (k & 7));
     }
+}
+
+/* First 64-byte-aligned offset of b[0 .. n) containing a non-zero byte, or n when every byte is 0 */
+static int64_t first_nonzero_chunk64(const uint8_t *b, int64_t n) {
+    int64_t k = 0;
+    for (; k + 64 <= n; k += 64) {
+        uint64_t any = 0;
+        for (int j = 0; j < 64; j += 8) {
+            uint64_t x;
+            memcpy(&x, b + k + j, 8);
+            any |= x;
+        }
+        if (any) return k;
+    }
+    for (int64_t j = k; j < n; j++) if (b[j]) return k;
+    return n;
+}
+
+typedef struct {
+    const uint8_t *src;
+    uint8_t       *dst;
+    int64_t        n, nchunks, next, nulls;
+} PackNullJob;
+
+static void *pack_null_worker(void *arg) {
+    PackNullJob *J = (PackNullJob *)arg;
+    int64_t local = 0;
+    for (;;) {
+        int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (c >= J->nchunks) break;
+        const int64_t r0 = c * TEXT_CHUNK;
+        const int64_t r1 = r0 + TEXT_CHUNK < J->n ? r0 + TEXT_CHUNK : J->n;
+        local += pack_u8_to_bitmap_count(J->src + r0, r1 - r0, J->dst + (r0 >> 3));
+    }
+    __atomic_fetch_add(&J->nulls, local, __ATOMIC_RELAXED);
+    return NULL;
+}
+
+static int64_t pack_nulls_mt(const uint8_t *nb, int64_t n, uint8_t *out_bm, int nthreads) {
+    if (n <= 0) return 0;
+    if (nthreads != 1 && n >= 2 * TEXT_CHUNK) {
+        PackNullJob J = {nb, out_bm, n, (n + TEXT_CHUNK - 1) / TEXT_CHUNK, 0, 0};
+        run_pool_job(pack_null_worker, &J, J.nchunks, nthreads);
+        return J.nulls;
+    }
+    return pack_u8_to_bitmap_count(nb, n, out_bm);
 }
 
 /* Rows of b[0 .. n) (or b[idx[k]]) that are not 0: a word-wide test first (a column without nulls costs a pass
@@ -977,17 +1010,9 @@ static int64_t count_nonzero(const uint8_t *b, const int64_t *idx, int64_t n) {
         for (int64_t k = 0; k < n; k++) cnt += b[idx[k]] != 0;
         return cnt;
     }
-    uint64_t any = 0;
-    int64_t k = 0;
-    for (; k + 64 <= n && !any; k += 64) /* stops at the first chunk with a null */
-        for (int j = 0; j < 64; j += 8) {
-            uint64_t x;
-            memcpy(&x, b + k + j, 8);
-            any |= x;
-        }
-    for (; k < n && !any; k++) any |= b[k];
-    if (!any) return 0;
-    for (k = 0; k < n;) { /* byte compares summed in 8-bit lanes, 255 bytes per lane at most: vectorizes */
+    int64_t k = first_nonzero_chunk64(b, n);
+    if (k == n) return 0;
+    for (; k < n;) { /* byte compares summed in 8-bit lanes, 255 bytes per lane at most: vectorizes */
         int64_t e = k + 255 * 16 < n ? k + 255 * 16 : n;
         uint32_t c = 0;
         for (; k < e; k++) c += (uint8_t)(b[k] != 0);
@@ -998,7 +1023,7 @@ static int64_t count_nonzero(const uint8_t *b, const int64_t *idx, int64_t n) {
 
 /* Validity of n output rows from the decoded null bytes (gathered by idx): NULL when no row is null */
 static int out_validity(AuraResult *r, uint8_t **slot, int bitmap, const int64_t *idx, int64_t n, uint32_t flags,
-                        AuraArrayOut *o) {
+                        int nthreads, AuraArrayOut *o) {
     const uint8_t *nulls = *slot;
     o->null_count = 0;
     o->validity = NULL;
@@ -1015,6 +1040,17 @@ static int out_validity(AuraResult *r, uint8_t **slot, int bitmap, const int64_t
         o->null_count = nbytes * 8 - valid;
         if (o->null_count) o->validity = (const uint8_t *)steal(r, (void **)slot);
         return !o->null_count || o->validity ? AURA_OK : AURA_ERR_NOMEM;
+    }
+    if (!idx && !(flags & AURA_OUT_NULL_BYTES)) {
+        /* One-pass AVX2/parallel pack + popcount: skip leading zero chunks, allocate only if any null exists */
+        int64_t k0 = first_nonzero_chunk64(nulls, n);
+        if (k0 == n) return AURA_OK;
+        uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n + 7) / 8);
+        if (!v) return AURA_ERR_NOMEM;
+        if (k0 > 0) memset(v, 0xFF, (size_t)(k0 >> 3));
+        o->null_count = pack_nulls_mt(nulls + k0, n - k0, v + (k0 >> 3), nthreads);
+        o->validity = v;
+        return AURA_OK;
     }
     int64_t cnt = count_nonzero(nulls, idx, n);
     o->null_count = cnt;
@@ -1140,7 +1176,7 @@ static int out_column_(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, con
     o->values_type = lg->type;
     o->length = n;
     const uint8_t *nulls = d->nulls[i]; /* still valid after out_validity hands the buffer to the result */
-    int rc = out_validity(r, &d->nulls[i], (d->form[i] & AURA_OUT_BITMAP_NULLS) != 0, idx, n, flags, o);
+    int rc = out_validity(r, &d->nulls[i], (d->form[i] & AURA_OUT_BITMAP_NULLS) != 0, idx, n, flags, nthreads, o);
     if (rc != AURA_OK) return rc;
     if (lg->type == AURA_T_NULL) { o->null_count = n; o->values = NULL; if (!(flags & AURA_OUT_NULL_BYTES)) {
             uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n + 7) / 8);
@@ -1722,6 +1758,18 @@ static void flat_repeat(const void *src, void *dst, size_t esz, int64_t n_parent
 }
 
 #define REPEAT_MCHUNK 4096
+#define REPEAT_CCHUNK 131072
+
+static inline void fill_repeat_bytes(uint8_t *dst, const uint8_t *src, int64_t slen, int64_t cnt) {
+    if (cnt <= 0 || slen <= 0) return;
+    size_t have = (size_t)slen, tot = (size_t)cnt * (size_t)slen;
+    memcpy(dst, src, have);
+    while (have < tot) {
+        size_t step = have < tot - have ? have : tot - have;
+        memcpy(dst + have, dst, step);
+        have += step;
+    }
+}
 
 typedef struct {
     const uint8_t  *src;
@@ -1730,6 +1778,7 @@ typedef struct {
     int64_t         np;
     int             ng;
     const int64_t  *gc[AURA_MAX_GROUPS];
+    const int64_t  *mm;
     const int64_t  *moff;
     int64_t         nmchunks, next;
 } RepeatJob;
@@ -1739,8 +1788,7 @@ static void *repeat_worker(void *arg) {
     for (;;) {
         int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
         if (c >= J->nmchunks) break;
-        const int64_t m0 = c * REPEAT_MCHUNK;
-        const int64_t m1 = m0 + REPEAT_MCHUNK < J->np ? m0 + REPEAT_MCHUNK : J->np;
+        const int64_t m0 = J->mm[c], m1 = J->mm[c + 1];
         const int64_t c0 = J->moff[c], cn = J->moff[c + 1] - c0;
         const int64_t *gc_c[AURA_MAX_GROUPS];
         for (int g = 0; g < J->ng; g++) gc_c[g] = J->gc[g] + m0;
@@ -1750,10 +1798,10 @@ static void *repeat_worker(void *arg) {
 }
 
 static void flat_repeat_mt(const void *src, void *dst, size_t esz, int64_t np, int ng, const int64_t *const *gc,
-                           int64_t nc, const int64_t *moff, int64_t nmchunks, int nthreads) {
+                           int64_t nc, const int64_t *mm, const int64_t *moff, int64_t nmchunks, int nthreads) {
     if (np <= 0 || nc <= 0) return;
-    if (nthreads != 1 && moff && nmchunks > 1 && nc >= 2 * TEXT_CHUNK) {
-        RepeatJob J = {(const uint8_t *)src, (uint8_t *)dst, esz, np, ng, {0}, moff, nmchunks, 0};
+    if (nthreads != 1 && mm && moff && nmchunks > 1 && nc >= 2 * TEXT_CHUNK) {
+        RepeatJob J = {(const uint8_t *)src, (uint8_t *)dst, esz, np, ng, {0}, mm, moff, nmchunks, 0};
         for (int g = 0; g < ng; g++) J.gc[g] = gc[g];
         run_pool_job(repeat_worker, &J, nmchunks, nthreads);
     } else {
@@ -1766,6 +1814,7 @@ typedef struct {
     int64_t         np;
     int             ng;
     const int64_t  *gc[AURA_MAX_GROUPS];
+    const int64_t  *mm;
     const int64_t  *moff;
     int64_t         nmchunks, next;
 } FgrpJob;
@@ -1775,8 +1824,7 @@ static void *fgrp_worker(void *arg) {
     for (;;) {
         int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
         if (c >= J->nmchunks) break;
-        const int64_t m0 = c * REPEAT_MCHUNK;
-        const int64_t m1 = m0 + REPEAT_MCHUNK < J->np ? m0 + REPEAT_MCHUNK : J->np;
+        const int64_t m0 = J->mm[c], m1 = J->mm[c + 1];
         const int64_t end = J->moff[c + 1];
         int64_t q = J->moff[c];
         for (int64_t m = m0; m < m1; m++) {
@@ -1796,52 +1844,263 @@ static void *fgrp_worker(void *arg) {
     return NULL;
 }
 
+/* Multi-value dictionary text on axis 0 repeated across level rows: validate and sum per message once (instead of
+   repeating 4*nc ids and looking up every level row), then fill Arrow offsets and doubling-memcpy runs in parallel. */
+typedef struct {
+    const int32_t  *ids;
+    const uint8_t  *mnl;
+    const int64_t  *pidx;
+    const int64_t  *doffs;
+    const uint8_t  *dbytes;
+    int             ng, fixed;
+    uint32_t        fixed_width;
+    const int64_t  *gc[AURA_MAX_GROUPS];
+    const int64_t  *mm;
+    const int64_t  *moff;
+    const int64_t  *boff;
+    int64_t         nmchunks, next;
+    int32_t        *o32;
+    int64_t        *o64;
+    uint8_t        *out;
+} RepTextJob;
+
+static void *rep_text_worker(void *arg) {
+    RepTextJob *J = (RepTextJob *)arg;
+    const int ng = J->ng, fixed = J->fixed;
+    const int64_t fw = (int64_t)J->fixed_width;
+    for (;;) {
+        int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (c >= J->nmchunks) break;
+        const int64_t m0 = J->mm[c], m1 = J->mm[c + 1];
+        int64_t q = J->moff[c], bpos = J->boff[c];
+        int32_t *o32 = J->o32;
+        int64_t *o64 = J->o64;
+        uint8_t *out = J->out;
+        for (int64_t m = m0; m < m1; m++) {
+            int64_t cnt = 0;
+            for (int g = 0; g < ng; g++) cnt += J->gc[g][m];
+            if (cnt <= 0) continue;
+            const int64_t sm = J->pidx ? J->pidx[m] : m;
+            if (J->mnl && J->mnl[sm]) {
+                if (fixed) {
+                    if (fw > 0) memset(out + bpos, 0, (size_t)cnt * (size_t)fw);
+                    bpos += cnt * fw;
+                } else if (o32) {
+                    const int32_t p32 = (int32_t)bpos;
+                    for (int64_t k = 0; k < cnt; k++) o32[q + k] = p32;
+                } else {
+                    for (int64_t k = 0; k < cnt; k++) o64[q + k] = bpos;
+                }
+                q += cnt;
+                continue;
+            }
+            const int32_t id = J->ids[sm];
+            const int64_t slen = J->doffs[id + 1] - J->doffs[id];
+            const uint8_t *sp = J->dbytes + J->doffs[id];
+            if (!fixed) {
+                if (o32) {
+                    int32_t p32 = (int32_t)bpos, step = (int32_t)slen;
+                    for (int64_t k = 0; k < cnt; k++, p32 += step) o32[q + k] = p32;
+                } else {
+                    int64_t p64 = bpos;
+                    for (int64_t k = 0; k < cnt; k++, p64 += slen) o64[q + k] = p64;
+                }
+            }
+            fill_repeat_bytes(out + bpos, sp, slen, cnt);
+            bpos += cnt * slen;
+            q += cnt;
+        }
+    }
+    return NULL;
+}
+
+static int out_repeated_text(const AuraFile *f, AuraResult *r, const Dec *d, uint32_t i, const int64_t *pidx,
+                             int64_t np, int64_t nc, const int64_t *mm, const int64_t *moff, int64_t nmchunks,
+                             uint32_t flags, int nthreads, AuraArrayOut *o) {
+    const AuraColumn *c = &f->schema.columns[i];
+    const AuraLogical *lg = &c->logical;
+    const int fixed = lg->type == AURA_T_FIXED_BINARY;
+    const int ng = f->schema.num_groups;
+    int64_t dcnt = 0;
+    const int64_t *doffs = NULL;
+    const uint8_t *dbytes = NULL;
+    int rc = aura_file_str_dict(f, i, &dcnt, &doffs, &dbytes);
+    if (rc != AURA_OK) return rc;
+    const int32_t *ids = (const int32_t *)d->data[i];
+    const uint8_t *mnl = d->nulls[i];
+    int64_t one[2] = {0, 0};
+    int64_t *boff = nmchunks > 1 ? (int64_t *)malloc(sizeof(int64_t) * (size_t)(nmchunks + 1)) : one;
+    if (!boff) return AURA_ERR_NOMEM;
+    int64_t tot_bytes = 0, null_cnt = 0;
+    for (int64_t ch = 0; ch < nmchunks; ch++) {
+        boff[ch] = tot_bytes;
+        const int64_t m0 = mm[ch], m1 = mm[ch + 1];
+        for (int64_t m = m0; m < m1; m++) {
+            int64_t cnt = 0;
+            for (int g = 0; g < ng; g++) cnt += r->counts[g][m];
+            const int64_t sm = pidx ? pidx[m] : m;
+            if (mnl && mnl[sm]) {
+                null_cnt += cnt;
+                if (fixed) {
+                    const int64_t fw = (int64_t)lg->fixed_width;
+                    if (fw > 0 && cnt > (INT64_MAX - tot_bytes) / fw) {
+                        if (boff != one) free(boff);
+                        return AURA_ERR_CORRUPT;
+                    }
+                    tot_bytes += cnt * fw;
+                }
+                continue;
+            }
+            const int32_t id = ids[sm];
+            if ((uint64_t)(int64_t)id >= (uint64_t)dcnt) {
+                if (boff != one) free(boff);
+                return AURA_ERR_CORRUPT;
+            }
+            const int64_t slen = doffs[id + 1] - doffs[id];
+            if (slen < 0) { if (boff != one) free(boff); return AURA_ERR_CORRUPT; }
+            if (fixed && cnt > 0 && slen != (int64_t)lg->fixed_width) {
+                if (boff != one) free(boff);
+                return terr(AURA_ERR_CORRUPT, "column '%s': a value is not %u bytes long (the file is damaged)",
+                            c->name, lg->fixed_width);
+            }
+            if (slen > 0 && cnt > (INT64_MAX - tot_bytes) / slen) {
+                if (boff != one) free(boff);
+                return AURA_ERR_CORRUPT;
+            }
+            tot_bytes += cnt * slen;
+        }
+    }
+    if (nmchunks > 0) boff[nmchunks] = tot_bytes;
+
+    o->column = i;
+    o->type = *lg;
+    o->values_type = lg->type;
+    o->length = nc;
+    o->null_count = null_cnt;
+    o->validity = NULL;
+    if (null_cnt > 0) {
+        if (flags & AURA_OUT_NULL_BYTES) {
+            uint8_t *v = (uint8_t *)res_alloc(r, (size_t)nc);
+            if (!v) { if (boff != one) free(boff); return AURA_ERR_NOMEM; }
+            int64_t pos = 0;
+            for (int64_t m = 0; m < np; m++) {
+                int64_t cnt = 0;
+                for (int g = 0; g < ng; g++) cnt += r->counts[g][m];
+                if (cnt > 0) memset(v + pos, mnl[pidx ? pidx[m] : m] != 0, (size_t)cnt);
+                pos += cnt;
+            }
+            o->validity = v;
+        } else {
+            const size_t nb = (size_t)(nc + 7) / 8;
+            uint8_t *bm = (uint8_t *)res_alloc(r, nb);
+            if (!bm) { if (boff != one) free(boff); return AURA_ERR_NOMEM; }
+            if (nb) memset(bm, 0, nb);
+            int64_t pos = 0;
+            for (int64_t m = 0; m < np; m++) {
+                int64_t cnt = 0;
+                for (int g = 0; g < ng; g++) cnt += r->counts[g][m];
+                if (cnt > 0 && !mnl[pidx ? pidx[m] : m]) {
+                    int64_t p = pos, e = pos + cnt;
+                    while (p < e && (p & 7)) { bm[p >> 3] |= (uint8_t)(1u << (p & 7)); p++; }
+                    if (e - p >= 8) {
+                        size_t fb = (size_t)((e - p) >> 3);
+                        memset(bm + (p >> 3), 0xFF, fb);
+                        p += (int64_t)fb * 8;
+                    }
+                    while (p < e) { bm[p >> 3] |= (uint8_t)(1u << (p & 7)); p++; }
+                }
+                pos += cnt;
+            }
+            o->validity = bm;
+        }
+    }
+
+    if (fixed) {
+        uint8_t *bytes = (uint8_t *)res_alloc(r, (size_t)lg->fixed_width * (size_t)nc);
+        if (!bytes) { if (boff != one) free(boff); return AURA_ERR_NOMEM; }
+        if (nc > 0 && nmchunks > 0) {
+            RepTextJob J = {ids, mnl, pidx, doffs, dbytes, ng, 1, lg->fixed_width, {0},
+                            mm, moff, boff, nmchunks, 0, NULL, NULL, bytes};
+            for (int g = 0; g < ng; g++) J.gc[g] = r->counts[g];
+            if (nthreads != 1 && nmchunks > 1 && nc >= 2 * TEXT_CHUNK)
+                run_pool_job(rep_text_worker, &J, nmchunks, nthreads);
+            else rep_text_worker(&J);
+        }
+        if (boff != one) free(boff);
+        o->values = bytes;
+        o->value_bytes = lg->fixed_width;
+        return AURA_OK;
+    }
+
+    const int ow = (tot_bytes <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
+    void *offs = res_alloc(r, (size_t)ow * (size_t)(nc + 1));
+    uint8_t *bytes = (uint8_t *)res_alloc(r, (size_t)(tot_bytes ? tot_bytes : 1));
+    if (!offs || !bytes) { if (boff != one) free(boff); return AURA_ERR_NOMEM; }
+    if (nc > 0 && nmchunks > 0) {
+        RepTextJob J = {ids, mnl, pidx, doffs, dbytes, ng, 0, 0, {0}, mm, moff, boff, nmchunks, 0,
+                        ow == 4 ? (int32_t *)offs : NULL, ow == 8 ? (int64_t *)offs : NULL, bytes};
+        for (int g = 0; g < ng; g++) J.gc[g] = r->counts[g];
+        if (nthreads != 1 && nmchunks > 1 && nc >= 2 * TEXT_CHUNK)
+            run_pool_job(rep_text_worker, &J, nmchunks, nthreads);
+        else rep_text_worker(&J);
+    }
+    if (ow == 4) ((int32_t *)offs)[nc] = (int32_t)tot_bytes;
+    else ((int64_t *)offs)[nc] = tot_bytes;
+    if (boff != one) free(boff);
+    o->values = bytes;
+    o->offsets = offs;
+    o->offsets_width = (uint8_t)ow;
+    return AURA_OK;
+}
+
 /* A message column of the flat book view without a row selection, when messages have several level rows: the kept
    messages' values repeated on their level rows by flat_repeat_mt, then the output stage on those rows */
 static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, const int64_t *pidx, int64_t np,
-                        int64_t nc, const int64_t *moff, int64_t nmchunks, uint32_t flags, int nthreads,
-                        AuraArrayOut *o) {
+                        int64_t nc, const int64_t *mm, const int64_t *moff, int64_t nmchunks, uint32_t flags,
+                        int nthreads, AuraArrayOut *o) {
     const AuraColumn *c = &f->schema.columns[i];
     const AuraLogical *lg = &c->logical;
-    /* Constant non-null dictionary text on axis 0 (e.g. exchange/symbol): bypass repeating 4*nc dictionary ids */
-    if (!c->text_form && c->phys_kind == AURA_KIND_STR) {
+    /* Dictionary text on axis 0 (e.g. exchange/symbol/feed/kind): bypass repeating 4*nc dictionary ids */
+    if (!c->text_form && c->phys_kind == AURA_KIND_STR && !(d->form[i] & AURA_OUT_BITMAP_NULLS)) {
         const int want_dict = (flags & AURA_OUT_TEXT_DICT) ||
                               ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT);
-        const int no_nulls = !d->nulls[i] ||
-                             (!(d->form[i] & AURA_OUT_BITMAP_NULLS) && count_nonzero(d->nulls[i], pidx, np) == 0);
-        if (!want_dict && no_nulls) {
-            int64_t cnt;
-            const int64_t *doffs;
-            const uint8_t *dbytes;
-            int drc = aura_file_str_dict(f, i, &cnt, &doffs, &dbytes);
-            if (drc != AURA_OK) return drc;
-            int64_t cid = -1;
-            if (cnt == 1) {
-                cid = 0;
-            } else if (cnt > 1 && np > 0) {
-                const int32_t *ids = (const int32_t *)d->data[i];
-                const int32_t v0 = ids[pidx ? pidx[0] : 0];
-                if ((uint64_t)(int64_t)v0 < (uint64_t)cnt) {
-                    int same = 1;
-                    if (pidx) {
-                        for (int64_t m = 1; m < np; m++) if (ids[pidx[m]] != v0) { same = 0; break; }
-                    } else {
-                        for (int64_t m = 1; m < np; m++) if (ids[m] != v0) { same = 0; break; }
+        if (!want_dict) {
+            const int no_nulls = !d->nulls[i] || count_nonzero(d->nulls[i], pidx, np) == 0;
+            if (no_nulls) {
+                int64_t cnt;
+                const int64_t *doffs;
+                const uint8_t *dbytes;
+                int drc = aura_file_str_dict(f, i, &cnt, &doffs, &dbytes);
+                if (drc != AURA_OK) return drc;
+                int64_t cid = -1;
+                if (cnt == 1) {
+                    cid = 0;
+                } else if (cnt > 1 && np > 0) {
+                    const int32_t *ids = (const int32_t *)d->data[i];
+                    const int32_t v0 = ids[pidx ? pidx[0] : 0];
+                    if ((uint64_t)(int64_t)v0 < (uint64_t)cnt) {
+                        int same = 1;
+                        if (pidx) {
+                            for (int64_t m = 1; m < np; m++) if (ids[pidx[m]] != v0) { same = 0; break; }
+                        } else {
+                            for (int64_t m = 1; m < np; m++) if (ids[m] != v0) { same = 0; break; }
+                        }
+                        if (same) cid = v0;
                     }
-                    if (same) cid = v0;
+                }
+                if (cid >= 0) {
+                    o->column = i;
+                    o->type = *lg;
+                    o->values_type = lg->type;
+                    o->length = nc;
+                    o->null_count = 0;
+                    o->validity = NULL;
+                    return out_const_text(r, c->name, dbytes + doffs[cid], doffs[cid + 1] - doffs[cid], nc,
+                                          lg->hold == AURA_HOLD_LARGE, lg->type == AURA_T_FIXED_BINARY,
+                                          lg->fixed_width, nthreads, o);
                 }
             }
-            if (cid >= 0) {
-                o->column = i;
-                o->type = *lg;
-                o->values_type = lg->type;
-                o->length = nc;
-                o->null_count = 0;
-                o->validity = NULL;
-                return out_const_text(r, c->name, dbytes + doffs[cid], doffs[cid + 1] - doffs[cid], nc,
-                                      lg->hold == AURA_HOLD_LARGE, lg->type == AURA_T_FIXED_BINARY, lg->fixed_width,
-                                      nthreads, o);
-            }
+            return out_repeated_text(f, r, d, i, pidx, np, nc, mm, moff, nmchunks, flags, nthreads, o);
         }
     }
     /* Non-null bool on axis 0 (e.g. is_snapshot) -> packed Arrow bitmap directly in r->slab without an nc-byte temp */
@@ -1910,7 +2169,7 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
         if (k == 0 && steal_data) *dst[k] = res_slab_alloc(r, sz[k] * (size_t)nc);
         if (!*dst[k]) *dst[k] = ra_alloc(t.al, sz[k] * (size_t)nc);
         if (!*dst[k]) rc = AURA_ERR_NOMEM;
-        else if (np) flat_repeat_mt(from, *dst[k], sz[k], np, f->schema.num_groups, gc, nc, moff, nmchunks, nthreads);
+        else if (np) flat_repeat_mt(from, *dst[k], sz[k], np, f->schema.num_groups, gc, nc, mm, moff, nmchunks, nthreads);
         aura_aligned_free(tmp);
     }
     if (rc == AURA_OK) rc = out_column(f, r, &t, i, NULL, nc, flags, nthreads, o);
@@ -1919,22 +2178,25 @@ static int out_repeated(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, co
 }
 
 /* Null bytes (1 = null, n of them) as an output's validity, in the layout flags ask for */
-static int out_nulls(AuraResult *r, const uint8_t *nb, int64_t n, uint32_t flags, AuraArrayOut *o) {
-    int64_t cnt = 0;
-    for (int64_t k = 0; k < n; k++) cnt += nb[k] != 0;
-    o->null_count = cnt;
+static int out_nulls(AuraResult *r, const uint8_t *nb, int64_t n, uint32_t flags, int nthreads, AuraArrayOut *o) {
+    o->null_count = 0;
     o->validity = NULL;
-    if (!cnt) return AURA_OK;
-    if (flags & AURA_OUT_NULL_BYTES) {
-        uint8_t *v = (uint8_t *)res_alloc(r, (size_t)n);
+    if (!(flags & AURA_OUT_NULL_BYTES)) {
+        int64_t k0 = first_nonzero_chunk64(nb, n);
+        if (k0 == n) return AURA_OK;
+        uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n + 7) / 8);
         if (!v) return AURA_ERR_NOMEM;
-        memcpy(v, nb, (size_t)n);
+        if (k0 > 0) memset(v, 0xFF, (size_t)(k0 >> 3));
+        o->null_count = pack_nulls_mt(nb + k0, n - k0, v + (k0 >> 3), nthreads);
         o->validity = v;
         return AURA_OK;
     }
-    uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n + 7) / 8);
+    int64_t cnt = count_nonzero(nb, NULL, n);
+    o->null_count = cnt;
+    if (!cnt) return AURA_OK;
+    uint8_t *v = (uint8_t *)res_alloc(r, (size_t)n);
     if (!v) return AURA_ERR_NOMEM;
-    pack_bits(nb, NULL, n, 1, v);
+    memcpy(v, nb, (size_t)n);
     o->validity = v;
     return AURA_OK;
 }
@@ -2041,9 +2303,102 @@ static void *side_var_worker(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    const uint8_t *grp;
+    uint8_t       *dst;
+    uint64_t       v0, v1;
+    uint32_t       w;
+    int            identity_u8;
+    int64_t        n, nchunks, next;
+} SideIntJob;
+
+static void *side_int_worker(void *arg) {
+    SideIntJob *J = (SideIntJob *)arg;
+    const uint8_t *grp = J->grp;
+    for (;;) {
+        int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (c >= J->nchunks) break;
+        const int64_t r0 = c * TEXT_CHUNK, r1 = r0 + TEXT_CHUNK < J->n ? r0 + TEXT_CHUNK : J->n;
+        switch (J->w) {
+        case 1:
+            if (J->identity_u8) {
+                memcpy(J->dst + r0, grp + r0, (size_t)(r1 - r0));
+            } else {
+                uint8_t *q = J->dst, a = (uint8_t)J->v0, b = (uint8_t)J->v1;
+                for (int64_t k = r0; k < r1; k++) q[k] = grp[k] ? b : a;
+            }
+            break;
+        case 2: {
+            uint16_t *q = (uint16_t *)(void *)J->dst, a = (uint16_t)J->v0, b = (uint16_t)J->v1;
+            for (int64_t k = r0; k < r1; k++) q[k] = grp[k] ? b : a;
+            break;
+        }
+        case 4: {
+            uint32_t *q = (uint32_t *)(void *)J->dst, a = (uint32_t)J->v0, b = (uint32_t)J->v1;
+            for (int64_t k = r0; k < r1; k++) q[k] = grp[k] ? b : a;
+            break;
+        }
+        default: {
+            uint64_t *q = (uint64_t *)(void *)J->dst, a = J->v0, b = J->v1;
+            for (int64_t k = r0; k < r1; k++) q[k] = grp[k] ? b : a;
+            break;
+        }
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    const AuraDerived *e;
+    int                ng;
+    const int64_t     *gc[AURA_MAX_GROUPS];
+    const int64_t     *mm;
+    const int64_t     *moff;
+    const int64_t     *boff;
+    int64_t            nmchunks, next;
+    int32_t           *o32;
+    int64_t           *o64;
+    uint8_t           *out;
+} SideRunTextJob;
+
+static void *side_run_text_worker(void *arg) {
+    SideRunTextJob *J = (SideRunTextJob *)arg;
+    const AuraDerived *e = J->e;
+    const int ng = J->ng;
+    for (;;) {
+        int64_t c = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (c >= J->nmchunks) break;
+        const int64_t m0 = J->mm[c], m1 = J->mm[c + 1];
+        int64_t q = J->moff[c], bpos = J->boff[c];
+        int32_t *o32 = J->o32;
+        int64_t *o64 = J->o64;
+        uint8_t *out = J->out;
+        for (int64_t m = m0; m < m1; m++) {
+            for (int g = 0; g < ng; g++) {
+                const int64_t cnt = J->gc[g][m];
+                if (cnt <= 0) continue;
+                const int s = g != 0;
+                const int64_t slen = e->value_len[s];
+                if (o32) {
+                    int32_t p32 = (int32_t)bpos, step = (int32_t)slen;
+                    for (int64_t k = 0; k < cnt; k++, p32 += step) o32[q + k] = p32;
+                } else {
+                    int64_t p64 = bpos;
+                    for (int64_t k = 0; k < cnt; k++, p64 += slen) o64[q + k] = p64;
+                }
+                fill_repeat_bytes(out + bpos, e->value[s], slen, cnt);
+                bpos += cnt * slen;
+                q += cnt;
+            }
+        }
+    }
+    return NULL;
+}
+
 /* The side of a book of level updates (7.9): each row's value from its group (0 bid, 1 ask), in the column's type */
 static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, const uint8_t *grp, int64_t n,
-                    uint32_t flags, int nthreads, AuraArrayOut *o) {
+                    const int64_t *mm, const int64_t *moff, int64_t nmchunks, int ng, uint32_t flags, int nthreads,
+                    AuraArrayOut *o) {
     const AuraLogical *lg = &e->logical;
     const uint8_t t = lg->type;
     o->type = *lg;
@@ -2054,24 +2409,29 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
         uint8_t *nb = (uint8_t *)malloc((size_t)(n ? n : 1));
         if (!nb) return AURA_ERR_NOMEM;
         memset(nb, 1, (size_t)(n ? n : 1));
-        int rc = out_nulls(r, nb, n, flags, o);
+        int rc = out_nulls(r, nb, n, flags, nthreads, o);
         free(nb);
         return rc;
     }
     if (t == AURA_T_BOOL) {
         o->value_bytes = 1;
+        const uint8_t b0 = e->value[0][0] != 0, b1 = e->value[1][0] != 0;
         if (flags & AURA_OUT_BOOL_BYTES) {
             uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n ? n : 1));
             if (!v) return AURA_ERR_NOMEM;
-            for (int64_t k = 0; k < n; k++) v[k] = e->value[grp[k] != 0][0];
+            for (int64_t k = 0; k < n; k++) v[k] = grp[k] ? b1 : b0;
             o->values = v;
             return AURA_OK;
         }
-        uint8_t *tmp = (uint8_t *)malloc((size_t)(n ? n : 1)), *bm = (uint8_t *)res_alloc(r, (size_t)(n + 7) / 8 + 1);
-        if (!tmp || !bm) { free(tmp); return AURA_ERR_NOMEM; }
-        for (int64_t k = 0; k < n; k++) tmp[k] = e->value[grp[k] != 0][0];
-        pack_bits(tmp, NULL, n, 0, bm);
-        free(tmp);
+        const size_t nb = (size_t)(n + 7) / 8;
+        uint8_t *bm = (uint8_t *)res_alloc(r, nb + 1);
+        if (!bm) return AURA_ERR_NOMEM;
+        if (b0 == b1) {
+            if (nb) memset(bm, b0 ? 0xFF : 0x00, nb);
+            if (b0 && (n & 7)) bm[nb - 1] = (uint8_t)((1u << (n & 7)) - 1u);
+        } else {
+            pack_u8_to_bitmap(grp, n, bm, b0 != 0, 0);
+        }
         o->values = bm;
         return AURA_OK;
     }
@@ -2080,7 +2440,17 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
         const uint32_t w = W[t - AURA_T_INT8];
         uint8_t *v = (uint8_t *)res_alloc(r, (size_t)w * (size_t)(n ? n : 1));
         if (!v) return AURA_ERR_NOMEM;
-        for (int64_t k = 0; k < n; k++) memcpy(v + (size_t)w * (size_t)k, e->value[grp[k] != 0], w); /* little-endian */
+        uint64_t v0 = 0, v1 = 0;
+        memcpy(&v0, e->value[0], w);
+        memcpy(&v1, e->value[1], w);
+        const int id_u8 = (w == 1 && v0 == 0 && v1 == 1 && mm != NULL && ng == 2);
+        if (n > 0) {
+            const int64_t nchunks = (n + TEXT_CHUNK - 1) / TEXT_CHUNK;
+            SideIntJob J = {grp, v, v0, v1, w, id_u8, n, nchunks, 0};
+            if (nthreads != 1 && nchunks > 1 && n >= 2 * TEXT_CHUNK)
+                run_pool_job(side_int_worker, &J, nchunks, nthreads);
+            else side_int_worker(&J);
+        }
         o->value_bytes = w;
         o->values = v;
         return AURA_OK;
@@ -2107,6 +2477,48 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
         o->dict_bytes = db;
         o->dict_len = 2;
         o->dict_offsets_width = (uint8_t)w;
+        return AURA_OK;
+    }
+    /* Long runs per side (deep books with >= 32 levels/message): doubling-memcpy run fill in parallel;
+       shorter books stay on branchless side_eq_worker/side_var_worker. */
+    if (mm && moff && nmchunks > 0 && n > 0 && n >= 32 * mm[nmchunks]) {
+        int64_t one_b[2] = {0, 0};
+        int64_t *boff = nmchunks > 1 ? (int64_t *)malloc(sizeof(int64_t) * (size_t)(nmchunks + 1)) : one_b;
+        if (!boff) return AURA_ERR_NOMEM;
+        int64_t total = 0;
+        for (int64_t ch = 0; ch < nmchunks; ch++) {
+            boff[ch] = total;
+            const int64_t m0 = mm[ch], m1 = mm[ch + 1];
+            int64_t c0 = 0, c1 = 0;
+            for (int64_t m = m0; m < m1; m++) {
+                c0 += r->counts[0][m];
+                for (int g = 1; g < ng; g++) c1 += r->counts[g][m];
+            }
+            const int64_t l0 = e->value_len[0], l1 = e->value_len[1];
+            if ((l0 > 0 && c0 > (INT64_MAX - total) / l0) ||
+                (l1 > 0 && c1 > (INT64_MAX - total - c0 * l0) / l1)) {
+                if (boff != one_b) free(boff);
+                return AURA_ERR_CORRUPT;
+            }
+            total += c0 * l0 + c1 * l1;
+        }
+        boff[nmchunks] = total;
+        const int ow = (total <= INT32_MAX && w == 4) ? 4 : 8;
+        void *offs = res_alloc(r, (size_t)ow * (size_t)(n + 1));
+        uint8_t *bytes = (uint8_t *)res_alloc(r, (size_t)(total ? total : 1));
+        if (!offs || !bytes) { if (boff != one_b) free(boff); return AURA_ERR_NOMEM; }
+        SideRunTextJob J = {e, ng, {0}, mm, moff, boff, nmchunks, 0,
+                            ow == 4 ? (int32_t *)offs : NULL, ow == 8 ? (int64_t *)offs : NULL, bytes};
+        for (int g = 0; g < ng; g++) J.gc[g] = r->counts[g];
+        if (nthreads != 1 && nmchunks > 1 && n >= 2 * TEXT_CHUNK)
+            run_pool_job(side_run_text_worker, &J, nmchunks, nthreads);
+        else side_run_text_worker(&J);
+        if (ow == 4) ((int32_t *)offs)[n] = (int32_t)total;
+        else ((int64_t *)offs)[n] = total;
+        if (boff != one_b) free(boff);
+        o->values = bytes;
+        o->offsets = offs;
+        o->offsets_width = (uint8_t)ow;
         return AURA_OK;
     }
     const int64_t nchunks = (n + TEXT_CHUNK - 1) / TEXT_CHUNK;
@@ -2234,7 +2646,7 @@ static int out_level_open(AuraResult *r, Dec *d, const AuraDerived *e, int64_t *
 
 /* The nulls of a filled level column */
 static int out_level_nulls(AuraResult *r, const AuraDerived *e, const LevelCol *lc, int64_t np, uint32_t flags,
-                           AuraArrayOut *o) {
+                           int nthreads, AuraArrayOut *o) {
     if (lc->plain || (o->values_type == AURA_T_FLOAT64 && e->missing == AURA_MISSING_NAN)) return AURA_OK;
     const int64_t *h = lc->h, lev = lc->lev;
     int64_t absent = 0;
@@ -2243,7 +2655,7 @@ static int out_level_nulls(AuraResult *r, const AuraDerived *e, const LevelCol *
     uint8_t *nb = (uint8_t *)malloc((size_t)np);
     if (!nb) return AURA_ERR_NOMEM;
     for (int64_t k = 0; k < np; k++) nb[k] = (uint8_t)(lev >= h[k]);
-    int rc = out_nulls(r, nb, np, flags, o);
+    int rc = out_nulls(r, nb, np, flags, nthreads, o);
     free(nb);
     return rc;
 }
@@ -2261,7 +2673,8 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
     int64_t *pidx = NULL, np = d->np;
     int64_t *cidx = NULL, nc = d->nc;
     int64_t *fmsg = NULL;          /* flat view: the message of every row */
-    int64_t *mchunk_off = NULL;    /* flat view with long_runs: starting level row of each REPEAT_MCHUNK messages */
+    int64_t *mchunk_m = NULL;      /* flat view with long_runs: starting message of each balanced chunk */
+    int64_t *mchunk_off = NULL;    /* flat view with long_runs: starting level row of each balanced chunk */
     int64_t nmchunks = 0;
     int long_runs = 0;             /* flat view: message values repeated in runs instead of gathered */
     uint8_t *fgrp = NULL;
@@ -2412,29 +2825,56 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
             const int64_t *cg[AURA_MAX_GROUPS]; /* local: the byte stores below may alias anything else */
             for (int g = 0; g < ng; g++) cg[g] = r->counts[g];
             if (long_runs) {
-                nmchunks = (np + REPEAT_MCHUNK - 1) / REPEAT_MCHUNK;
-                mchunk_off = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nmchunks + 1));
-                if (!mchunk_off) { rc = AURA_ERR_NOMEM; goto done; }
-                int64_t acc = 0;
-                for (int64_t c = 0; c < nmchunks; c++) {
-                    mchunk_off[c] = acc;
-                    const int64_t m0 = c * REPEAT_MCHUNK;
-                    const int64_t m1 = m0 + REPEAT_MCHUNK < np ? m0 + REPEAT_MCHUNK : np;
-                    for (int64_t k2 = m0; k2 < m1; k2++) {
-                        for (int g = 0; g < ng; g++) {
-                            const int64_t cnt = cg[g][k2];
-                            if (cnt < 0 || (uint64_t)cnt > (uint64_t)(nc - acc)) {
-                                rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)");
+                /* Chunk by both message cap (REPEAT_MCHUNK) and child-row target (REPEAT_CCHUNK) so deep books
+                   with ~580 levels/message produce dozens of evenly balanced chunks instead of a handful. */
+                int64_t cap_ch = (np + REPEAT_MCHUNK - 1) / REPEAT_MCHUNK + (nc / REPEAT_CCHUNK) + 2;
+                mchunk_m = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap_ch);
+                mchunk_off = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap_ch);
+                if (!mchunk_m || !mchunk_off) { rc = AURA_ERR_NOMEM; goto done; }
+                int64_t acc = 0, ch = 0, cm0 = 0, cc0 = 0;
+                if (np > 0) {
+                    mchunk_m[0] = 0;
+                    mchunk_off[0] = 0;
+                }
+                for (int64_t k2 = 0; k2 < np; k2++) {
+                    if (k2 > cm0 && (k2 - cm0 >= REPEAT_MCHUNK || acc - cc0 >= REPEAT_CCHUNK)) {
+                        ch++;
+                        if (ch + 1 >= cap_ch) {
+                            int64_t ncap = cap_ch * 2;
+                            int64_t *nm = (int64_t *)realloc(mchunk_m, sizeof(int64_t) * (size_t)ncap);
+                            int64_t *no = (int64_t *)realloc(mchunk_off, sizeof(int64_t) * (size_t)ncap);
+                            if (!nm || !no) {
+                                if (nm) mchunk_m = nm;
+                                if (no) mchunk_off = no;
+                                rc = AURA_ERR_NOMEM;
                                 goto done;
                             }
-                            acc += cnt;
+                            mchunk_m = nm;
+                            mchunk_off = no;
+                            cap_ch = ncap;
                         }
+                        mchunk_m[ch] = k2;
+                        mchunk_off[ch] = acc;
+                        cm0 = k2;
+                        cc0 = acc;
+                    }
+                    for (int g = 0; g < ng; g++) {
+                        const int64_t cnt = cg[g][k2];
+                        if (cnt < 0 || (uint64_t)cnt > (uint64_t)(nc - acc)) {
+                            rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)");
+                            goto done;
+                        }
+                        acc += cnt;
                     }
                 }
-                mchunk_off[nmchunks] = acc;
                 if (acc != nc) { rc = terr(AURA_ERR_CORRUPT, "the level counts do not add up (the file is damaged)"); goto done; }
+                if (np > 0) {
+                    nmchunks = ch + 1;
+                    mchunk_m[nmchunks] = np;
+                    mchunk_off[nmchunks] = acc;
+                }
                 if (nmchunks > 0 && nc > 0) {
-                    FgrpJob FJ = {fgrp, np, ng, {0}, mchunk_off, nmchunks, 0};
+                    FgrpJob FJ = {fgrp, np, ng, {0}, mchunk_m, mchunk_off, nmchunks, 0};
                     for (int g = 0; g < ng; g++) FJ.gc[g] = cg[g];
                     if (nthreads != 1 && nmchunks > 1 && nc >= 2 * TEXT_CHUNK)
                         run_pool_job(fgrp_worker, &FJ, nmchunks, nthreads);
@@ -2500,12 +2940,13 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
             const AuraDerived *e = &f->derived[i - DERIVED_REF];
             if ((rc = set_name(r, k, e->name)) != AURA_OK) break;
             if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE && flat) {
-                rc = out_side(f, r, e, fgrp, nc, flags, nthreads, &r->cols[k]);
+                rc = out_side(f, r, e, fgrp, nc, long_runs ? mchunk_m : NULL, long_runs ? mchunk_off : NULL,
+                              long_runs ? nmchunks : 0, s->num_groups, flags, nthreads, &r->cols[k]);
                 if (rc == AURA_OK && d->vz) { /* the rows of messages without levels: a null side */
                     uint8_t *nb = (uint8_t *)malloc((size_t)(nc ? nc : 1));
                     if (!nb) rc = AURA_ERR_NOMEM;
                     for (int64_t q = 0; nb && q < nc; q++) nb[q] = fgrp[q] == 0xFF;
-                    if (nb) rc = out_nulls(r, nb, nc, flags, &r->cols[k]);
+                    if (nb) rc = out_nulls(r, nb, nc, flags, nthreads, &r->cols[k]);
                     free(nb);
                 }
             }
@@ -2522,7 +2963,7 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         }
         const AuraColumn *c = &s->columns[i];
         if ((rc = set_name(r, k, c->name)) != AURA_OK) break;
-        if (flat && c->axis == 0 && long_runs) rc = out_repeated(f, r, d, i, pidx, np, nc, mchunk_off, nmchunks, flags, nthreads, &r->cols[k]);
+        if (flat && c->axis == 0 && long_runs) rc = out_repeated(f, r, d, i, pidx, np, nc, mchunk_m, mchunk_off, nmchunks, flags, nthreads, &r->cols[k]);
         else if (flat && c->axis == 0) rc = out_column(f, r, d, i, fmsg, nc, flags, nthreads, &r->cols[k]);
         else if (c->axis) rc = out_column(f, r, d, i, cidx, nc, flags, nthreads, &r->cols[k]);
         else rc = out_column(f, r, d, i, pidx, np, flags, nthreads, &r->cols[k]);
@@ -2541,9 +2982,10 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
         if (8 * np * (int64_t)nl < LEVEL_POOL_MIN_BYTES) level_worker(&J);
         else run_pool_job(level_worker, &J, J.ntiles, nthreads);
         for (uint32_t j = 0; j < nl && rc == AURA_OK; j++)
-            rc = out_level_nulls(r, lcols[j].e, &lcols[j], np, flags, &r->cols[lcols[j].out]);
+            rc = out_level_nulls(r, lcols[j].e, &lcols[j], np, flags, nthreads, &r->cols[lcols[j].out]);
     }
 done:
+    free(mchunk_m);
     free(mchunk_off);
     free(lcols);
     free(pk);
@@ -3154,7 +3596,7 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
         }
         for (uint32_t j = 0; j < nl && rc == AURA_OK; j++) {
             lcols[j].plain = lcols[j].lev < wleast[lcols[j].e->group];
-            rc = out_level_nulls(r, lcols[j].e, &lcols[j], np, P->o.out_flags, &r->cols[lcols[j].out]);
+            rc = out_level_nulls(r, lcols[j].e, &lcols[j], np, P->o.out_flags, P->o.nthreads, &r->cols[lcols[j].out]);
         }
         for (uint32_t k = 0; k < P->ncols && rc == AURA_OK; k++) {
             uint32_t i = P->cols[k];
@@ -3276,17 +3718,20 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
         }
         dec_free(&t);
     }
-    /* bitmaps from the decoder: an Arrow read of whole rows (no window, no selection, not the flat book view) */
+    /* bitmaps from the decoder: an Arrow read of whole rows (no window, no selection). For a flat book without
+       empty-row injection, axis-1 (level) columns still emit directly without repeating so they can use bitmaps. */
+    const int empty_rows = P.o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
     int bitmaps = 0;
-    if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES) && !(P.o.view == AURA_VIEW_TABLE && s->num_groups))
-        bitmaps = blocks_aligned(f, b0, b1);
+    if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES)) {
+        if (!(P.o.view == AURA_VIEW_TABLE && s->num_groups)) bitmaps = blocks_aligned(f, b0, b1);
+        else if (book_layout(f) != 2 && !empty_rows) bitmaps = blocks_aligned(f, b0, b1) & 2;
+    }
     if (rc == AURA_OK && !run && b1 > b0) rc = window_runs(f, &P.W, b0, b1, &run);
     /* Full read without window or filter: claim one contiguous backing slab for the entire result first, before
        decoding allocates any smaller scratch buffers (keeps mimalloc from purging previously hot large arenas
        and reduces allocator calls and VMA splits from O(ncols) to 1). */
     AuraResult *pre = NULL;
     int slab_axes = 0;
-    const int empty_rows = P.o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
     if (rc == AURA_OK && !P.W.active && !keep && !run && b1 > b0 && !empty_rows) {
         int64_t tot_p = 0, tot_c = 0;
         for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
@@ -3721,13 +4166,126 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     return rc;
 }
 
-/* ---- aura_scan: one result per block --------------------------------------------------------------------- */
+/* ---- aura_scan: one result per block, built directly on worker threads ----------------------------------- */
 struct AuraScan {
-    ReadPlan     P;
-    AuraScanner *sc;
-    AuraResult  *cur;
-    int64_t      b0, b1;
+    ReadPlan      P;
+    AuraResult   *cur;             /* owned by aura_scan_next until next call / close */
+    int64_t       b0, b1;
+    int64_t       next_submit;
+    int64_t       next_yield;
+    int64_t       released_up_to;
+    int           ring_cap;
+    int           nworkers;
+    int           stop;
+    int           err;
+    char          err_msg[1024];
+    AuraResult   *ring[SCAN_MAX_RING];
+    int           state[SCAN_MAX_RING]; /* 0 = free, 1 = working, 2 = ready */
+    int           slot_rc[SCAN_MAX_RING];
+    char         *slot_err[SCAN_MAX_RING];
+    aura_thread_t workers[SCAN_MAX_WORKERS];
+    aura_mutex_t  mu;
+    aura_cond_t   cv_work;
+    aura_cond_t   cv_ready;
 };
+
+/* Decode and build one block's AuraResult directly into a single backing slab (zero ring-to-Dec copies).
+   When a row filter is active, evaluate it first so non-matching blocks never decode non-filter columns.
+   Returns AURA_OK with *out = NULL if the block had no kept rows; *out != NULL on a yielded block. */
+static int scan_build_block(const AuraScan *s, int64_t b, AuraResult **out) {
+    *out = NULL;
+    g_last_error[0] = 0;
+    const AuraFile *f = s->P.f;
+    const AuraSchema *sc = &f->schema;
+    uint8_t *mask = NULL;
+    int64_t n = 0, kept = 0;
+    if (s->P.flt) {
+        int rc = filter_rows(s->P.flt, b, b + 1, &mask, &n, &kept);
+        if (rc != AURA_OK) return rc;
+        if (kept == 0) { free(mask); return AURA_OK; }
+    }
+    const int empty_rows = s->P.o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
+    int bitmaps = 0;
+    if (!s->P.W.active && !s->P.flt && !(s->P.o.out_flags & AURA_OUT_NULL_BYTES) &&
+        !(s->P.o.view == AURA_VIEW_TABLE && sc->num_groups))
+        bitmaps = 3; /* single block starts at offset 0 on both axes */
+    Dec d;
+    int rc = dec_init(&d, sc->num_columns, sc->num_groups);
+    if (rc != AURA_OK) { free(mask); return rc; }
+    AuraResult *pre = NULL;
+    int slab_axes = 0;
+    if (!s->P.W.active && !s->P.flt && !empty_rows) {
+        size_t est = plan_result_bytes(&s->P, f->blocks[b].parent_rows, f->blocks[b].child_rows, bitmaps);
+        if (est) {
+            pre = result_new(&s->P, s->P.ncols);
+            if (!pre) rc = AURA_ERR_NOMEM;
+            else rc = res_slab_init(pre, est);
+            if (rc == AURA_OK) {
+                d.slab_lo = pre->slab;
+                d.slab_cap = pre->slab_cap;
+                const int wide = s->P.o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
+                slab_axes = wide ? 1 : 3;
+            }
+        }
+    }
+    if (rc == AURA_OK)
+        rc = dec_read(f, b, b + 1, NULL, &s->P.want, s->P.o.out_flags, bitmaps, 1, s->P.o.verify_crc,
+                      pre, slab_axes, &d);
+    if (rc == AURA_OK && empty_rows) rc = dec_empty_rows(f, &d);
+    AuraResult *r = NULL;
+    if (rc == AURA_OK) {
+        rc = build_result(&s->P, &d, (s->P.flt && kept < n) ? mask : NULL, n, NULL, 0, 1, pre, &r);
+        pre = NULL; /* build_result took ownership */
+    }
+    free(mask);
+    dec_free(&d);
+    if (pre) aura_result_free(pre);
+    if (rc != AURA_OK) return rc;
+    r->b0 = b;
+    r->b1 = b + 1;
+    if ((s->P.W.active || s->P.flt) && r->rows == 0) { aura_result_free(r); return AURA_OK; }
+    *out = r;
+    return AURA_OK;
+}
+
+static void *scan_worker_main(void *arg) {
+    AuraScan *s = (AuraScan *)arg;
+    for (;;) {
+        aura_mutex_lock(&s->mu);
+        while (!s->stop && !(s->next_submit < s->b1 && s->next_submit < s->released_up_to))
+            aura_cond_wait(&s->cv_work, &s->mu);
+        if (s->stop || s->next_submit >= s->b1) {
+            aura_mutex_unlock(&s->mu);
+            break;
+        }
+        int64_t b = s->next_submit++;
+        int slot = (int)((b - s->b0) % s->ring_cap);
+        s->state[slot] = 1;
+        aura_mutex_unlock(&s->mu);
+
+        AuraResult *r = NULL;
+        int rc = scan_build_block(s, b, &r);
+        char *em = NULL;
+        if (rc != AURA_OK && g_last_error[0]) {
+            size_t elen = strlen(g_last_error) + 1;
+            em = (char *)malloc(elen);
+            if (em) memcpy(em, g_last_error, elen);
+        }
+
+        aura_mutex_lock(&s->mu);
+        s->ring[slot] = r;
+        s->slot_rc[slot] = rc;
+        s->slot_err[slot] = em;
+        s->state[slot] = 2;
+        if (rc != AURA_OK) {
+            s->stop = 1;
+            aura_cond_broadcast(&s->cv_work);
+        }
+        if (b == s->next_yield) aura_cond_signal(&s->cv_ready);
+        aura_mutex_unlock(&s->mu);
+    }
+    return NULL;
+}
 
 int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt) {
     if (!out || !f) return AURA_ERR_ARGS;
@@ -3736,7 +4294,7 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     AuraScan *s = (AuraScan *)calloc(1, sizeof(AuraScan));
     if (!s) return AURA_ERR_NOMEM;
     int rc = plan_open(f, opt, &s->P, &s->b0, &s->b1);
-    s->P.o.allocator = NULL; /* a block's result lives until the next block: the C library's memory */
+    s->P.o.allocator = NULL;
     if (rc == AURA_OK && s->P.o.view == AURA_VIEW_DEPTH)
         rc = terr(AURA_ERR_ARGS, "a scan reads the table or levels view");
     if (rc == AURA_OK && s->P.o.rows)
@@ -3750,15 +4308,107 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
         rc = plan_open(f, &o2, &s->P, &s->b0, &s->b1);
         s->P.o.allocator = NULL;
     }
-    if (rc == AURA_OK && s->P.o.nwhere) rc = filter_open(f, &s->P.o, &s->P.flt);
-    AuraMask fm = {{0}};
-    for (uint32_t i = 0; rc == AURA_OK && i < f->schema.num_columns; i++)
-        if (mask_has(&s->P.want, i) && decode_form(&f->schema.columns[i], s->P.o.out_flags)) mask_set(&fm, i);
-    if (rc == AURA_OK)
-        rc = scanner_open(&s->sc, f, s->b0, s->b1, &s->P.want, &fm, s->P.o.nthreads, s->P.o.verify_crc);
+    if (rc == AURA_OK && s->P.o.nwhere) {
+        rc = filter_open(f, &s->P.o, &s->P.flt);
+        if (rc == AURA_OK) filter_set_nthreads(s->P.flt, 1);
+    }
     if (rc != AURA_OK) { plan_free(&s->P); free(s); return rc; }
+
+    s->next_submit = s->b0;
+    s->next_yield  = s->b0;
+    int64_t nblocks = s->b1 - s->b0;
+    int32_t nt = s->P.o.nthreads > 0 ? s->P.o.nthreads : aura_cpu_count();
+    if (nblocks <= 1 || nt <= 1) {
+        s->nworkers = 0;
+        s->ring_cap = 1;
+        *out = s;
+        return AURA_OK;
+    }
+    int nw = nt < SCAN_MAX_WORKERS ? (int)nt : SCAN_MAX_WORKERS;
+    if ((int64_t)nw > nblocks) nw = (int)nblocks;
+    int rcap = nw + 2;
+    if ((int64_t)rcap > nblocks) rcap = (int)nblocks;
+    s->ring_cap = rcap;
+    s->released_up_to = s->b0 + rcap;
+    aura_mutex_init(&s->mu);
+    aura_cond_init(&s->cv_work);
+    aura_cond_init(&s->cv_ready);
+    int started = 0;
+    for (int i = 0; i < nw; i++) {
+        if (aura_thread_create(&s->workers[started], scan_worker_main, s) == 0)
+            started++;
+    }
+    if (started == 0) {
+        s->ring_cap = 1;
+        aura_mutex_destroy(&s->mu);
+        aura_cond_destroy(&s->cv_work);
+        aura_cond_destroy(&s->cv_ready);
+    } else {
+        s->nworkers = started;
+    }
     *out = s;
     return AURA_OK;
+}
+
+int aura_scan_take(AuraScan *s, AuraResult **out, int64_t *out_block) {
+    if (!s || !out) return AURA_ERR_ARGS;
+    *out = NULL;
+    if (s->err) {
+        if (s->err_msg[0]) memcpy(g_last_error, s->err_msg, sizeof g_last_error);
+        return s->err;
+    }
+    if (s->nworkers == 0) {
+        while (s->next_yield < s->b1) {
+            int64_t b = s->next_yield++;
+            AuraResult *r = NULL;
+            int rc = scan_build_block(s, b, &r);
+            if (rc != AURA_OK) {
+                s->err = rc;
+                memcpy(s->err_msg, g_last_error, sizeof s->err_msg);
+                return rc;
+            }
+            if (!r) continue;
+            *out = r;
+            if (out_block) *out_block = b;
+            return 1;
+        }
+        return 0;
+    }
+    for (;;) {
+        aura_mutex_lock(&s->mu);
+        if (s->next_yield >= s->b1) {
+            aura_mutex_unlock(&s->mu);
+            return 0;
+        }
+        int64_t b = s->next_yield;
+        int slot = (int)((b - s->b0) % s->ring_cap);
+        while (s->state[slot] != 2) aura_cond_wait(&s->cv_ready, &s->mu);
+        AuraResult *r = s->ring[slot];
+        int rc = s->slot_rc[slot];
+        char *em = s->slot_err[slot];
+        s->ring[slot] = NULL;
+        s->slot_err[slot] = NULL;
+        s->state[slot] = 0;
+        s->next_yield++;
+        s->released_up_to++;
+        aura_cond_signal(&s->cv_work);
+        aura_mutex_unlock(&s->mu);
+        if (rc != AURA_OK) {
+            aura_result_free(r);
+            s->err = rc;
+            if (em) {
+                snprintf(s->err_msg, sizeof s->err_msg, "%s", em);
+                memcpy(g_last_error, s->err_msg, sizeof g_last_error);
+                free(em);
+            }
+            return rc;
+        }
+        if (em) free(em);
+        if (!r) continue;
+        *out = r;
+        if (out_block) *out_block = b;
+        return 1;
+    }
 }
 
 int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
@@ -3766,65 +4416,31 @@ int aura_scan_next(AuraScan *s, const AuraResult **out, int64_t *out_block) {
     *out = NULL;
     aura_result_free(s->cur);
     s->cur = NULL;
-    const AuraFile *f = s->P.f;
-    for (;;) {
-        const AuraBlockBuf *bb;
-        int64_t b = 0;
-        int rc = scanner_next(s->sc, &bb, &b);
-        if (rc <= 0) return rc;
-        /* the ring's buffers, copied into the result where an output keeps them as they are (a block buffer is
-           the ring's and is decoded into again) */
-        Dec d;
-        rc = dec_init(&d, f->schema.num_columns, f->schema.num_groups);
-        if (rc != AURA_OK) return rc;
-        d.np = bb->parent_rows;
-        d.nc = bb->child_rows;
-        for (uint32_t i = 0; i < f->schema.num_columns && rc == AURA_OK; i++) {
-            if (!mask_has(&s->P.want, i)) continue;
-            const AuraColumn *c = &f->schema.columns[i];
-            int64_t n = c->axis ? d.nc : d.np;
-            d.form[i] = bb->col_is_f64[i] ? AURA_OUT_F64 : 0;
-            d.data[i] = rs_alloc(dec_elem_size(c) * (size_t)n);
-            if (!d.data[i]) { rc = AURA_ERR_NOMEM; break; }
-            if (n) memcpy(d.data[i], bb->cols[i], dec_elem_size(c) * (size_t)n); /* a block without level rows
-                                                                                  has no level buffers */
-            if (n && bb->nulls[i] && (c->column_flags & AURA_COL_NULLABLE)) {
-                if (!(d.nulls[i] = (uint8_t *)rs_alloc((size_t)n))) { rc = AURA_ERR_NOMEM; break; }
-                memcpy(d.nulls[i], bb->nulls[i], (size_t)n);
-            }
-            if (n && bb->hi[i]) {
-                if (!(d.hi[i] = (int64_t *)rs_alloc(8 * (size_t)n))) { rc = AURA_ERR_NOMEM; break; }
-                memcpy(d.hi[i], bb->hi[i], 8 * (size_t)n);
-            }
-        }
-        for (int g = 0; g < f->schema.num_groups && rc == AURA_OK; g++) {
-            if (!(d.gc[g] = (int64_t *)rs_alloc(8 * (size_t)d.np))) rc = AURA_ERR_NOMEM;
-            else if (d.np) memcpy(d.gc[g], bb->group_counts[g], 8 * (size_t)d.np);
-        }
-        AuraResult *r = NULL;
-        uint8_t *mask = NULL;
-        int64_t n = 0, kept = 0;
-        /* the filter: its columns of this block, read on their own (a block without a kept row is skipped) */
-        if (rc == AURA_OK && s->P.flt) rc = filter_rows(s->P.flt, b, b + 1, &mask, &n, &kept);
-        if (rc == AURA_OK && s->P.flt && kept == 0) { free(mask); dec_free(&d); continue; }
-        if (rc == AURA_OK) rc = build_result(&s->P, &d, s->P.flt && kept < n ? mask : NULL, n, NULL, 0, 1, NULL, &r);
-        free(mask);
-        dec_free(&d);
-        if (rc != AURA_OK) return rc;
-        r->b0 = b;
-        r->b1 = b + 1;
-        if ((s->P.W.active || s->P.flt) && r->rows == 0) { aura_result_free(r); continue; } /* no row of the window */
-        s->cur = r;
-        *out = r;
-        if (out_block) *out_block = b;
-        return 1;
-    }
+    AuraResult *r = NULL;
+    int rc = aura_scan_take(s, &r, out_block);
+    if (rc <= 0) return rc;
+    s->cur = r;
+    *out = r;
+    return 1;
 }
 
 void aura_scan_close(AuraScan *s) {
     if (!s) return;
+    if (s->nworkers > 0) {
+        aura_mutex_lock(&s->mu);
+        s->stop = 1;
+        aura_cond_broadcast(&s->cv_work);
+        aura_mutex_unlock(&s->mu);
+        for (int i = 0; i < s->nworkers; i++) aura_thread_join(s->workers[i]);
+        for (int i = 0; i < s->ring_cap; i++) {
+            aura_result_free(s->ring[i]);
+            free(s->slot_err[i]);
+        }
+        aura_mutex_destroy(&s->mu);
+        aura_cond_destroy(&s->cv_work);
+        aura_cond_destroy(&s->cv_ready);
+    }
     aura_result_free(s->cur);
-    scanner_close(s->sc);
     plan_free(&s->P);
     free(s);
 }

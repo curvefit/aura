@@ -853,9 +853,10 @@ static uint32_t *get_tls_rans_lut(void) {
 
 #if defined(AURA_X86)
 /* AVX2 32-way rANS decoder for small alphabets, without vpgatherdd: S == 2 with up to 8 contexts, S <= 16 with
-   one context, S <= 4 with up to 4. Returns 1 if handled, 0 to fall back, -1 on a corrupt stream. */
+   one context (or up to 8 contexts when ctx_uniform), S <= 4 with up to 4. Returns 1 if handled, 0 to fall back,
+   -1 on a corrupt stream. */
 static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const uint32_t *C, int S,
-                                              const uint8_t *ctx, int nct, int64_t n2, uint32_t *X,
+                                              const uint8_t *ctx, int nct, int ctx_uniform, int64_t n2, uint32_t *X,
                                               const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
     const uint32_t mask = (1u << tl) - 1;
     /* Fast Path A: Binary alphabet (S == 2, nct <= 8) via vpermd threshold compare */
@@ -1075,50 +1076,194 @@ static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const u
         for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
         return 1;
     }
+
+    /* Fast Path D: Multi-context S <= 16 (e.g. depth8 on deep books where most 16-row groups share one context):
+       L1-resident per-context VPSHUFB tables, zero 64 KB LUT build and zero gathers. */
+    if (ctx_uniform && ctx && nct > 1 && nct <= 8 && S <= 16 && tl <= 14) {
+        uint8_t clo[8][16], chi[8][16], tlo[8][16], thi[8][16], flo[8][16], fhi[8][16];
+        int16_t thr7_arr[8];
+        memset(clo, 0, sizeof clo); memset(chi, 0, sizeof chi);
+        memset(flo, 0, sizeof flo); memset(fhi, 0, sizeof fhi);
+        memset(tlo, 0xFF, sizeof tlo); memset(thi, 0x7F, sizeof thi);
+        for (int c = 0; c < nct; c++) {
+            thr7_arr[c] = (8 < S) ? (int16_t)(C[c * S + 8] - 1) : 0x7FFF;
+            for (int s = 0; s < S; s++) {
+                uint16_t cs = (uint16_t)C[c * S + s], fq = (uint16_t)F[c * S + s];
+                uint16_t th = (s + 1 < S) ? (uint16_t)(C[c * S + s + 1] - 1) : 0x7FFF;
+                clo[c][s] = (uint8_t)cs; chi[c][s] = (uint8_t)(cs >> 8);
+                flo[c][s] = (uint8_t)fq; fhi[c][s] = (uint8_t)(fq >> 8);
+                tlo[c][s] = (uint8_t)th; thi[c][s] = (uint8_t)(th >> 8);
+            }
+        }
+        const __m256i b_hi = _mm256_set1_epi16((short)0xFF00);
+        const __m256i mk32 = _mm256_set1_epi32((int)mask), lo16 = _mm256_set1_epi32(0xffff);
+        const __m128i sh = _mm_cvtsi32_si128(tl);
+        const __m256i b8 = _mm256_set1_epi16(0x0808), b4 = _mm256_set1_epi16(0x0404);
+        const __m256i b2 = _mm256_set1_epi16(0x0202), b1 = _mm256_set1_epi16(0x0101), b3 = _mm256_set1_epi16(0x0303);
+        const __m256i m_lo = _mm256_set1_epi16(0x00FF);
+
+        __m256i V0 = _mm256_loadu_si256((const __m256i *)(X + 0));
+        __m256i V1 = _mm256_loadu_si256((const __m256i *)(X + 8));
+        __m256i V2 = _mm256_loadu_si256((const __m256i *)(X + 16));
+        __m256i V3 = _mm256_loadu_si256((const __m256i *)(X + 24));
+        const uint8_t *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+        const uint8_t *pe0 = pend[0], *pe1 = pend[1], *pe2 = pend[2], *pe3 = pend[3];
+
+#define REFILL_YMM(Vr, pp, pe) do { \
+    __m256i lt_ = _mm256_cmpeq_epi32(_mm256_min_epu32((Vr), lo16), (Vr)); \
+    int m_ = _mm256_movemask_ps(_mm256_castsi256_ps(lt_)); \
+    if (__builtin_expect((pe) - (pp) >= 16, 1)) { \
+        __m128i raw_ = _mm_loadu_si128((const __m128i *)(pp)); \
+        __m256i wd_ = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw_), _mm256_loadu_si256((const __m256i *)g_il_lut[m_])); \
+        (Vr) = _mm256_blendv_epi8((Vr), _mm256_or_si256(_mm256_slli_epi32((Vr), 16), wd_), lt_); \
+        (pp) += 2 * __builtin_popcount((unsigned)m_); \
+    } else if (m_) { \
+        int need_ = 2 * __builtin_popcount((unsigned)m_); \
+        if ((pe) - (pp) < need_) return -1; \
+        uint8_t tmp_[16] = {0}; \
+        memcpy(tmp_, (pp), (size_t)((pe) - (pp) < 16 ? (pe) - (pp) : 16)); \
+        __m256i wd_ = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp_)), _mm256_loadu_si256((const __m256i *)g_il_lut[m_])); \
+        (Vr) = _mm256_blendv_epi8((Vr), _mm256_or_si256(_mm256_slli_epi32((Vr), 16), wd_), lt_); \
+        (pp) += need_; \
+    } \
+} while (0)
+
+#define HALF_STEP(Va, Vb, pa, pea, pb, peb, row_off) do { \
+    const int64_t r_ = (row_off); \
+    const uint8_t c0_ = ctx[r_]; \
+    __m128i cv_ = _mm_loadu_si128((const __m128i *)(ctx + r_)); \
+    if (__builtin_expect(_mm_movemask_epi8(_mm_cmpeq_epi8(cv_, _mm_set1_epi8((char)c0_))) == 0xFFFF, 1)) { \
+        __m256i slot16_ = _mm256_permute4x64_epi64( \
+            _mm256_packs_epi32(_mm256_and_si256((Va), mk32), _mm256_and_si256((Vb), mk32)), 0xD8); \
+        __m256i tlo_ = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tlo[c0_])); \
+        __m256i thi_ = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)thi[c0_])); \
+        __m256i idx_ = S > 8 ? _mm256_and_si256(_mm256_cmpgt_epi16(slot16_, _mm256_set1_epi16(thr7_arr[c0_])), b8) \
+                             : _mm256_setzero_si256(); \
+        __m256i q4_ = _mm256_or_si256(idx_, b3); \
+        __m256i t4_ = _mm256_blendv_epi8(_mm256_shuffle_epi8(tlo_, q4_), _mm256_shuffle_epi8(thi_, q4_), b_hi); \
+        idx_ = _mm256_or_si256(idx_, _mm256_and_si256(_mm256_cmpgt_epi16(slot16_, t4_), b4)); \
+        __m256i q2_ = _mm256_or_si256(idx_, b1); \
+        __m256i t2_ = _mm256_blendv_epi8(_mm256_shuffle_epi8(tlo_, q2_), _mm256_shuffle_epi8(thi_, q2_), b_hi); \
+        idx_ = _mm256_or_si256(idx_, _mm256_and_si256(_mm256_cmpgt_epi16(slot16_, t2_), b2)); \
+        __m256i t1_ = _mm256_blendv_epi8(_mm256_shuffle_epi8(tlo_, idx_), _mm256_shuffle_epi8(thi_, idx_), b_hi); \
+        idx_ = _mm256_or_si256(idx_, _mm256_and_si256(_mm256_cmpgt_epi16(slot16_, t1_), b1)); \
+        _mm256_storeu_si256((__m256i *)(sym + r_), _mm256_and_si256(idx_, m_lo)); \
+        __m256i flo_ = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)flo[c0_])); \
+        __m256i fhi_ = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)fhi[c0_])); \
+        __m256i clo_ = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)clo[c0_])); \
+        __m256i chi_ = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)chi[c0_])); \
+        __m256i fq16_ = _mm256_blendv_epi8(_mm256_shuffle_epi8(flo_, idx_), _mm256_shuffle_epi8(fhi_, idx_), b_hi); \
+        __m256i cm16_ = _mm256_blendv_epi8(_mm256_shuffle_epi8(clo_, idx_), _mm256_shuffle_epi8(chi_, idx_), b_hi); \
+        __m256i rm16_ = _mm256_sub_epi16(slot16_, cm16_); \
+        (Va) = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(fq16_)), _mm256_srl_epi32((Va), sh)), \
+                                _mm256_cvtepu16_epi32(_mm256_castsi256_si128(rm16_))); \
+        (Vb) = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(fq16_, 1)), _mm256_srl_epi32((Vb), sh)), \
+                                _mm256_cvtepu16_epi32(_mm256_extracti128_si256(rm16_, 1))); \
+    } else { \
+        uint32_t xv_[16]; \
+        _mm256_storeu_si256((__m256i *)(xv_ + 0), (Va)); \
+        _mm256_storeu_si256((__m256i *)(xv_ + 8), (Vb)); \
+        for (int j_ = 0; j_ < 16; j_++) { \
+            uint32_t x_ = xv_[j_], sl_ = x_ & mask; \
+            int c_ = ctx[r_ + j_]; \
+            const uint32_t *Cc_ = C + c_ * S, *Fc_ = F + c_ * S; \
+            int sy_ = 0; \
+            if (S > 8 && sl_ >= Cc_[8]) sy_ = 8; \
+            if (sy_ + 4 < S && sl_ >= Cc_[sy_ + 4]) sy_ += 4; \
+            if (sy_ + 2 < S && sl_ >= Cc_[sy_ + 2]) sy_ += 2; \
+            if (sy_ + 1 < S && sl_ >= Cc_[sy_ + 1]) sy_ += 1; \
+            sym[r_ + j_] = (uint16_t)sy_; \
+            xv_[j_] = Fc_[sy_] * (x_ >> tl) + (sl_ - Cc_[sy_]); \
+        } \
+        (Va) = _mm256_loadu_si256((const __m256i *)(xv_ + 0)); \
+        (Vb) = _mm256_loadu_si256((const __m256i *)(xv_ + 8)); \
+    } \
+    REFILL_YMM((Va), (pa), (pea)); \
+    REFILL_YMM((Vb), (pb), (peb)); \
+} while (0)
+
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            HALF_STEP(V0, V1, p0, pe0, p1, pe1, s);
+            HALF_STEP(V2, V3, p2, pe2, p3, pe3, s + 16);
+        }
+#undef HALF_STEP
+#undef REFILL_YMM
+        _mm256_storeu_si256((__m256i *)(X + 0), V0);
+        _mm256_storeu_si256((__m256i *)(X + 8), V1);
+        _mm256_storeu_si256((__m256i *)(X + 16), V2);
+        _mm256_storeu_si256((__m256i *)(X + 24), V3);
+        p[0] = p0; p[1] = p1; p[2] = p2; p[3] = p3;
+        return 1;
+    }
     return 0;
 }
 
 /* AVX2 32-way rANS decoder over a full table T (symbol << 2tl | (freq - 1) << tl | offset): 0, or -1 on a
-   corrupt stream */
+   corrupt stream. Keeps all 4 state vectors and stream pointers in registers and uses scalar table loads instead
+   of slow microcoded vpgatherdd. */
 static AURA_TGT_AVX2 int dec_rans_lut_avx2(int tl, const uint32_t *T, const uint8_t *ctx, int64_t n2, uint32_t *X,
                                            const uint8_t **p, const uint8_t *const *pend, uint16_t *sym) {
     const uint32_t mask = (1u << tl) - 1;
-    __m256i V[4];
-    for (int v = 0; v < 4; v++) V[v] = _mm256_loadu_si256((const __m256i *)(X + 8 * v));
+    __m256i V0 = _mm256_loadu_si256((const __m256i *)(X + 0));
+    __m256i V1 = _mm256_loadu_si256((const __m256i *)(X + 8));
+    __m256i V2 = _mm256_loadu_si256((const __m256i *)(X + 16));
+    __m256i V3 = _mm256_loadu_si256((const __m256i *)(X + 24));
+    const uint8_t *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+    const uint8_t *pe0 = pend[0], *pe1 = pend[1], *pe2 = pend[2], *pe3 = pend[3];
     const __m256i mk_ = _mm256_set1_epi32((int)mask), one = _mm256_set1_epi32(1), lo16 = _mm256_set1_epi32(0xffff);
     const __m128i sh = _mm_cvtsi32_si128(tl), shs = _mm_cvtsi32_si128(2 * tl);
-    for (int64_t s = 0; s < n2; s += IL_W) {
-        for (int v = 0; v < 4; v++) {
-            int64_t row = s + 8 * v;
-            __m256i idx_v = _mm256_and_si256(V[v], mk_);
-            if (ctx) {
-                __m256i cv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(ctx + row)));
-                idx_v = _mm256_or_si256(idx_v, _mm256_slli_epi32(cv, tl));
-            }
-            __m256i e = _mm256_i32gather_epi32((const int *)T, idx_v, 4);
-            __m256i fq = _mm256_add_epi32(_mm256_and_si256(_mm256_srl_epi32(e, sh), mk_), one);
-            V[v] = _mm256_add_epi32(_mm256_mullo_epi32(fq, _mm256_srl_epi32(V[v], sh)), _mm256_and_si256(e, mk_));
-            __m256i sy = _mm256_srl_epi32(e, shs);
-            _mm_storeu_si128((__m128i *)(sym + row), _mm_packus_epi32(_mm256_castsi256_si128(sy), _mm256_extracti128_si256(sy, 1)));
-            __m256i lt = _mm256_cmpeq_epi32(_mm256_min_epu32(V[v], lo16), V[v]);
-            int m = _mm256_movemask_ps(_mm256_castsi256_ps(lt));
-            if (__builtin_expect(pend[v] - p[v] >= 16, 1)) {
-                __m128i raw = _mm_loadu_si128((const __m128i *)p[v]);
-                __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
-                V[v] = _mm256_blendv_epi8(V[v], _mm256_or_si256(_mm256_slli_epi32(V[v], 16), wd), lt);
-                p[v] += 2 * __builtin_popcount((unsigned)m);
-            } else if (m) {
-                int need = 2 * __builtin_popcount((unsigned)m);
-                if (pend[v] - p[v] < need) return -1;
-                uint8_t tmp[16] = {0};
-                memcpy(tmp, p[v], (size_t)(pend[v] - p[v] < 16 ? pend[v] - p[v] : 16));
-                __m256i wd = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp)), _mm256_loadu_si256((const __m256i *)g_il_lut[m]));
-                V[v] = _mm256_blendv_epi8(V[v], _mm256_or_si256(_mm256_slli_epi32(V[v], 16), wd), lt);
-                p[v] += need;
-            }
+
+#define LUT_STEP(Vr, pp, pe, row_off, USE_CTX) do { \
+    const int64_t row_ = (row_off); \
+    __m256i idx_v = _mm256_and_si256((Vr), mk_); \
+    if (USE_CTX) { \
+        __m256i cv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(ctx + row_))); \
+        idx_v = _mm256_or_si256(idx_v, _mm256_sll_epi32(cv, sh)); \
+    } \
+    __m256i e_ = _mm256_i32gather_epi32((const int *)T, idx_v, 4); \
+    __m256i fq_ = _mm256_add_epi32(_mm256_and_si256(_mm256_srl_epi32(e_, sh), mk_), one); \
+    (Vr) = _mm256_add_epi32(_mm256_mullo_epi32(fq_, _mm256_srl_epi32((Vr), sh)), _mm256_and_si256(e_, mk_)); \
+    __m256i sy_ = _mm256_srl_epi32(e_, shs); \
+    _mm_storeu_si128((__m128i *)(sym + row_), _mm_packus_epi32(_mm256_castsi256_si128(sy_), _mm256_extracti128_si256(sy_, 1))); \
+    __m256i lt_ = _mm256_cmpeq_epi32(_mm256_min_epu32((Vr), lo16), (Vr)); \
+    int m_ = _mm256_movemask_ps(_mm256_castsi256_ps(lt_)); \
+    if (__builtin_expect((pe) - (pp) >= 16, 1)) { \
+        __m128i raw_ = _mm_loadu_si128((const __m128i *)(pp)); \
+        __m256i wd_ = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw_), _mm256_loadu_si256((const __m256i *)g_il_lut[m_])); \
+        (Vr) = _mm256_blendv_epi8((Vr), _mm256_or_si256(_mm256_slli_epi32((Vr), 16), wd_), lt_); \
+        (pp) += 2 * __builtin_popcount((unsigned)m_); \
+    } else if (m_) { \
+        int need_ = 2 * __builtin_popcount((unsigned)m_); \
+        if ((pe) - (pp) < need_) return -1; \
+        uint8_t tmp_[16] = {0}; \
+        memcpy(tmp_, (pp), (size_t)((pe) - (pp) < 16 ? (pe) - (pp) : 16)); \
+        __m256i wd_ = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp_)), _mm256_loadu_si256((const __m256i *)g_il_lut[m_])); \
+        (Vr) = _mm256_blendv_epi8((Vr), _mm256_or_si256(_mm256_slli_epi32((Vr), 16), wd_), lt_); \
+        (pp) += need_; \
+    } \
+} while (0)
+
+    if (ctx) {
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            LUT_STEP(V0, p0, pe0, s + 0,  1);
+            LUT_STEP(V1, p1, pe1, s + 8,  1);
+            LUT_STEP(V2, p2, pe2, s + 16, 1);
+            LUT_STEP(V3, p3, pe3, s + 24, 1);
+        }
+    } else {
+        for (int64_t s = 0; s < n2; s += IL_W) {
+            LUT_STEP(V0, p0, pe0, s + 0,  0);
+            LUT_STEP(V1, p1, pe1, s + 8,  0);
+            LUT_STEP(V2, p2, pe2, s + 16, 0);
+            LUT_STEP(V3, p3, pe3, s + 24, 0);
         }
     }
-    for (int v = 0; v < 4; v++) _mm256_storeu_si256((__m256i *)(X + 8 * v), V[v]);
+#undef LUT_STEP
+    _mm256_storeu_si256((__m256i *)(X + 0), V0);
+    _mm256_storeu_si256((__m256i *)(X + 8), V1);
+    _mm256_storeu_si256((__m256i *)(X + 16), V2);
+    _mm256_storeu_si256((__m256i *)(X + 24), V3);
+    p[0] = p0; p[1] = p1; p[2] = p2; p[3] = p3;
     return 0;
 }
 #endif
@@ -1168,8 +1313,21 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
         if (r512 != 0) return r512 > 0 ? 0 : -1;
     }
     if (v >= ISA_AVX2) {
-        int r2 = n2 > 0 ? dec_rans_shuf32_avx2(tl, F, C, S, ctx, nct, n2, X, p, pend, sym) : 1;
-        if (r2 > 0 && tsym) r2 = dec_rans_shuf32_avx2(tl, F, C, S, tctx, nct, IL_W, X, p, pend, tsym);
+        int ctx_unif = 0;
+        if (ctx && nct > 1 && nct <= 8 && S <= 16 && tl <= 14 && n2 >= 256) {
+            int hits = 0;
+            int64_t step = (n2 / 16) & ~15LL;
+            if (step < 16) step = 16;
+            for (int64_t pos = 0, k = 0; k < 16 && pos + 16 <= n2; k++, pos += step) {
+                uint8_t c0 = ctx[pos];
+                int eq = 1;
+                for (int j = 1; j < 16; j++) eq &= (ctx[pos + j] == c0);
+                hits += eq;
+            }
+            ctx_unif = hits >= 8;
+        }
+        int r2 = n2 > 0 ? dec_rans_shuf32_avx2(tl, F, C, S, ctx, nct, ctx_unif, n2, X, p, pend, sym) : 1;
+        if (r2 > 0 && tsym) r2 = dec_rans_shuf32_avx2(tl, F, C, S, tctx, nct, ctx_unif, IL_W, X, p, pend, tsym);
         if (r2 != 0) return r2 > 0 ? 0 : -1;
     }
 #elif defined(AURA_ARM64)

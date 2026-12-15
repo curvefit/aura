@@ -536,6 +536,8 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_scan_open.restype = c_int
     lib.aura_scan_next.argtypes = [c_void_p, POINTER(c_void_p), POINTER(c_int64)]
     lib.aura_scan_next.restype = c_int
+    lib.aura_scan_take.argtypes = [c_void_p, POINTER(c_void_p), POINTER(c_int64)]
+    lib.aura_scan_take.restype = c_int
     lib.aura_scan_close.argtypes = [c_void_p]
     lib.aura_scan_close.restype = None
     lib.aura_file_info.argtypes = [c_void_p, POINTER(AuraFileInfoC)]
