@@ -142,7 +142,8 @@ static inline __attribute__((always_inline)) void cde_one(const CdeRun *R, const
     int s = sym[i + j];
     if (fl & CG_HOT) {
         int h = (s == R->hot);
-        s += h ? (int)R->csym[*ci] : 0;
+        int cold = (int)R->csym[*ci];
+        s += (-h) & cold;
         *ci += h;
     }
     if (fl & CG_COPY) {
@@ -181,7 +182,8 @@ static inline __attribute__((always_inline)) void cde_group(const CdeRun *R, Cde
             int s = sym[i + j];
             if (fl & CG_HOT) {
                 int h = (s == R->hot);
-                s += h ? (int)R->csym[ci] : 0;
+                int cold = (int)R->csym[ci];
+                s += (-h) & cold;
                 ci += h;
             }
             if (fl & CG_COPY) {
@@ -230,7 +232,7 @@ static inline void cde_group_rt(const CdeRun *R, CdeCur *c, const uint16_t *rest
    16/16 escapes, with special codes or with copies (whole reads, instructions per item, Ryzen 5800X, gcc -O3):
    0 and 2 lose up to 50% on lanes with few escapes, 12 and 16 lose up to 30% on lanes with many, 6 to 8 are
    within 1% of the best on every lane. */
-#define CDE_PATCH_MAX 8
+#define CDE_PATCH_MAX 4
 /* cde_group in a lane without copies or special codes (the plain SIMD kernels): two copies, not the four of
    cde_group_rt, so the compiler keeps every copy unrolled inside the kernel */
 static inline __attribute__((always_inline)) void cde_group_plain(const CdeRun *R, CdeCur *c,
@@ -260,11 +262,12 @@ static inline __attribute__((always_inline)) void cde_patch(const CdeRun *R, Cde
     const int fast = bp <= R->grp_lim;
     while (m) {
         int j = __builtin_ctz(m) >> 1;
-        m &= ~(3u << (2 * j));
+        m &= m - 1;
         int s = sym[i + j];
         if (fl & CG_HOT) {
             int h = (s == R->hot);
-            s += h ? (int)R->csym[ci] : 0;
+            int cold = (int)R->csym[ci];
+            s += (-h) & cold;
             ci += h;
         }
         const CdeSym *e = &R->t[s];
@@ -544,31 +547,35 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2_prefix(const CdeRun *R, CdeCur *cu
             cpm = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(_mm256_min_epu16(cp, vcpmax), cp)) & out;
             out &= ~cpm;
         }
-        if (__builtin_popcount(out) > 2 * CDE_PATCH_MAX) {
+        uint32_t out1 = out & 0x55555555u;
+        int nout = out1 ? __builtin_popcount(out1) : 0;
+        if (nout > CDE_PATCH_MAX) {
             /* many other items than register hits and copies: the whole group as a batch, copies below */
             if (hot >= 0) cde_group(R, &c, sym, vals, NULL, i, 16, CG_HOT);
             else cde_group(R, &c, sym, vals, NULL, i, 16, 0);
-        } else if (width == 16) {
-            __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
-            __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, b16), _mm256_shuffle_epi8(lut_hi, ihi));
-            __m128i lo8 = _mm256_castsi256_si128(d16);
-            __m128i hi8 = _mm256_extracti128_si256(d16, 1);
-            _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
-            _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
-            _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
-            _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
         } else {
-            __m256i lo = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(sv)));
-            __m256i hi = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(sv, 1)));
-            _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(lo)));
-            _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi32_epi64(_mm256_extracti128_si256(lo, 1)));
-            _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(hi)));
-            _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(hi, 1)));
-        }
-        if (out && __builtin_popcount(out) <= 2 * CDE_PATCH_MAX) {
-            /* a few other items: register lookups for the group, then those items one by one */
-            if (hot >= 0) cde_patch(R, &c, sym, vals, i, out, CG_HOT);
-            else cde_patch(R, &c, sym, vals, i, out, 0);
+            if (width == 16) {
+                __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
+                __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, b16), _mm256_shuffle_epi8(lut_hi, ihi));
+                __m128i lo8 = _mm256_castsi256_si128(d16);
+                __m128i hi8 = _mm256_extracti128_si256(d16, 1);
+                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi16_epi64(lo8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
+                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+            } else {
+                __m256i lo = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(_mm256_castsi256_si128(sv)));
+                __m256i hi = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(_mm256_extracti128_si256(sv, 1)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 0),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(lo)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi32_epi64(_mm256_extracti128_si256(lo, 1)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi32_epi64(_mm256_castsi256_si128(hi)));
+                _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(hi, 1)));
+            }
+            if (out1) {
+                /* a few other items: register lookups for the group, then those items one by one */
+                if (hot >= 0) cde_patch(R, &c, sym, vals, i, out1, CG_HOT);
+                else cde_patch(R, &c, sym, vals, i, out1, 0);
+            }
         }
         if (vspec) {
             __m256i sp = _mm256_and_si256(_mm256_shuffle_epi8(spv, b16), inw);  /* spec code in the low byte */
@@ -842,6 +849,7 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
             if (out_is_const) *out_is_const = 1;
         } else {
             memset(vals, 0, sizeof(int64_t) * (size_t)n);
+            if (out_is_const) *out_is_const = 2;
         }
         return 0;
     }

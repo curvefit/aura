@@ -91,3 +91,211 @@ def test_text_offsets_are_64_bits_for_large_text_and_past_two_gigabytes():
         assert off64.tolist() == list(range(11)) and bytes(data) == b"0123456789"
     finally:
         f.close()
+
+
+def _deep_book_table(n_msgs: int, depth_side: int, side_kind: str = "int8", snap_every: int = 8, seed: int = 7):
+    rng = np.random.default_rng(seed)
+    per = 2 * depth_side
+    total = n_msgs * per
+    m = np.repeat(np.arange(n_msgs, dtype=np.int64), per)
+    ts = (1_700_000_000_000_000_000 + m * 1_000_000)
+    snap = (m % snap_every) == 0
+    lvl = np.tile(np.arange(per, dtype=np.int64), n_msgs)
+    is_ask = lvl >= depth_side
+    rank = np.where(is_ask, lvl - depth_side, lvl)
+    mid = 50_000 + np.cumsum(rng.choice([-1, 0, 0, 1], size=n_msgs))[m]
+    px = np.where(is_ask, mid + 1 + rank, mid - 1 - rank).astype(np.float64) / 100.0
+    qty_i = rng.integers(100, 120_000, size=per, dtype=np.int64)[lvl]
+    mut = rng.random(total) < 0.35
+    qty_i = qty_i.copy()
+    qty_i[mut] = rng.integers(0, 120_000, size=int(mut.sum()), dtype=np.int64)
+    qty_i[snap & (qty_i == 0)] = 500
+    qty = qty_i.astype(np.float64) / 1000.0
+
+    feeds = np.array(["primary", "backup", "replay"], dtype=object)
+    feed_arr = pa.array([None if (i % 11 == 0) else feeds[i % 3] for i in m], type=pa.string())
+    kind_arr = pa.array(["snapshot" if s else "delta" for s in snap], type=pa.large_string())
+    tag_vals = [b"AA01", b"BB02"]
+    tag_arr = pa.array([None if (i % 13 == 0) else tag_vals[i & 1] for i in m], type=pa.binary(4))
+
+    if side_kind == "int8":
+        side, sv = pa.array(is_ask.astype(np.int8), pa.int8()), (0, 1)
+    elif side_kind == "int16":
+        side, sv = pa.array(np.where(is_ask, 200, -100), pa.int16()), (-100, 200)
+    elif side_kind == "bool":
+        side, sv = pa.array(is_ask, pa.bool_()), (False, True)
+    elif side_kind == "str_eq":
+        side, sv = pa.array(np.where(is_ask, "ask", "bid"), pa.string()), ("bid", "ask")
+    elif side_kind == "str_var":
+        side, sv = pa.array(np.where(is_ask, "SELL", "B"), pa.string()), ("B", "SELL")
+    else:
+        raise ValueError(side_kind)
+
+    all_null_i64 = pa.nulls(total, type=pa.int64())
+    all_null_f64 = pa.nulls(total, type=pa.float64())
+    part_null_f64 = pa.array((qty_i // 2).astype(np.float64) / 1000.0, mask=(lvl % 3 == 0), type=pa.float64())
+    tbl = pa.table({
+        "ts": pa.array(ts, pa.timestamp("ns")),
+        "seq": pa.array(m + 10, pa.int64()),
+        "feed": feed_arr,
+        "kind": kind_arr,
+        "tag": tag_arr,
+        "is_snapshot": pa.array(snap, pa.bool_()),
+        "side": side,
+        "price": pa.array(px, pa.float64()),
+        "qty": pa.array(qty, pa.float64()),
+        "order_count": all_null_i64,
+        "extra_null_f": all_null_f64,
+        "qty2": part_null_f64,
+    })
+    return tbl, sv
+
+
+@pytest.mark.parametrize("side_kind", ["int8", "int16", "bool", "str_eq", "str_var"])
+def test_deep_book_fast_paths_round_trip_exact(tmp_path, side_kind):
+    """Deep books exercise repeated multi-value text, all-null RAW, direct float64 price gather,
+    derived side variants, and zero-copy worker-side scan."""
+    t, sv = _deep_book_table(n_msgs=120, depth_side=40, side_kind=side_kind, snap_every=8, seed=19)
+    p = tmp_path / f"deep_{side_kind}.aura"
+    with aura.BookWriter(
+        p, ts="ts", side="side", side_values=sv, price="price", qty="qty", snapshot="is_snapshot",
+        message_columns=["seq", "feed", "kind", "tag"],
+        level_columns=["order_count", "extra_null_f", "qty2"],
+        block_size=30,
+    ) as w:
+        w.write(t)
+
+    for threads in (1, 3):
+        assert_tables_identical(aura.read(p, as_arrow=True, threads=threads), t)
+        # Keep every scanned batch alive across iterations to verify independent AuraResult ownership
+        batches_pa = list(aura.scan(p, as_arrow=True, threads=threads))
+        batches_np = list(aura.scan(p, as_arrow=False, threads=threads))
+        assert len(batches_pa) >= 3 and len(batches_np) == len(batches_pa)
+        assert sum(len(b["price"]) for b in batches_pa) == t.num_rows
+        assert pa.concat_arrays([b["price"] for b in batches_pa]).equals(t["price"].combine_chunks())
+        assert pa.concat_arrays([b["qty"] for b in batches_pa]).equals(t["qty"].combine_chunks())
+        assert pa.concat_arrays([b["order_count"] for b in batches_pa]).equals(t["order_count"].combine_chunks())
+        assert pa.concat_arrays([b["extra_null_f"] for b in batches_pa]).equals(t["extra_null_f"].combine_chunks())
+        assert pa.concat_arrays([b["qty2"] for b in batches_pa]).equals(t["qty2"].combine_chunks())
+        assert np.array_equal(
+            np.concatenate([b["price"] for b in batches_np]).view(np.uint64),
+            t["price"].combine_chunks().to_numpy(zero_copy_only=False).view(np.uint64),
+        )
+
+    # Time window + repeated nullable text + unaligned slice
+    ts_np = t["ts"].to_numpy()
+    lo, hi = int(ts_np[17 * 80]), int(ts_np[73 * 80])
+    win = pa.compute.and_(
+        pa.compute.greater_equal(t["ts"], pa.scalar(lo, t["ts"].type)),
+        pa.compute.less_equal(t["ts"], pa.scalar(hi, t["ts"].type)),
+    )
+    assert_tables_identical(aura.read(p, start=lo, end=hi, as_arrow=True, threads=3), t.filter(win))
+
+
+def test_deep_book_mode3_partial_runs_and_all_rest_clears(tmp_path):
+    """Mode-3 partial zero-residual runs and clearing snapshots after runs exceeding T levels round-trip exactly."""
+    t, sv = _deep_book_table(n_msgs=160, depth_side=60, side_kind="int8", snap_every=1, seed=23)
+    p = tmp_path / "mode3_snap.aura"
+    with aura.BookWriter(
+        p, ts="ts", side="side", side_values=sv, price="price", qty="qty", snapshot="is_snapshot",
+        message_columns=["seq", "feed", "kind", "tag"],
+        level_columns=["order_count", "extra_null_f", "qty2"],
+        block_size=3000,
+    ) as w:
+        w.write(t)
+    assert_tables_identical(aura.read(p, as_arrow=True, threads=3), t)
+    d1 = aura.read(p, depth=10, threads=1)
+    d3 = aura.read(p, depth=10, threads=3)
+    _same(d1, d3)
+
+    # Long update run between snapshots (run > T) triggers book_sizes_t's all_rest scan path
+    t2, sv2 = _deep_book_table(n_msgs=140, depth_side=50, side_kind="int8", snap_every=60, seed=29)
+    p2 = tmp_path / "all_rest.aura"
+    with aura.BookWriter(
+        p2, ts="ts", side="side", side_values=sv2, price="price", qty="qty", snapshot="is_snapshot",
+        message_columns=["seq", "feed", "kind", "tag"],
+        level_columns=["order_count", "extra_null_f", "qty2"],
+        block_size=8000,
+    ) as w:
+        w.write(t2)
+    assert_tables_identical(aura.read(p2, as_arrow=True, threads=3), t2)
+    _same(aura.read(p2, depth=5, threads=1), aura.read(p2, depth=5, threads=3))
+
+
+@pytest.mark.parametrize("span", [500, 120_000, 600_000])
+def test_key_predictors_direct_and_hash_spans(span):
+    """KEY_STEP and KEY_STATE must be bit-exact across small direct, widened direct (<=262K), and hash-table spans."""
+    rng = np.random.default_rng(100 + span)
+    n = 12_000
+    # Construct keys spanning `span` with repeats so planner picks KEY_STEP / KEY_STATE
+    pool = np.unique(rng.integers(0, span, size=min(span, 2000), dtype=np.int64))
+    pool = np.append(pool, [0, span - 1])
+    keys = rng.choice(pool, size=n)
+    # Build two series keyed by `keys`: smooth random walk (KEY_STEP) and wiping/undoing state (KEY_STATE)
+    state_walk: dict[int, int] = {}
+    state_st: dict[int, list[int]] = {}
+    v_step = np.empty(n, dtype=np.int64)
+    v_state = np.empty(n, dtype=np.int64)
+    prev_step = 0
+    for i in range(n):
+        k = int(keys[i])
+        cur = state_walk.get(k, prev_step)
+        nv = cur + int(rng.integers(-5, 6))
+        state_walk[k] = nv
+        v_step[i] = nv
+        prev_step = nv
+
+        c, p_val = state_st.get(k, [0, 0])
+        r = rng.random()
+        if r < 0.45 and c != 0:
+            ns = c  # same
+        elif r < 0.65:
+            ns = 0  # wipe
+        elif r < 0.80 and p_val != 0:
+            ns = p_val  # undo
+        else:
+            ns = int(rng.integers(1, 5000))
+        if ns != c:
+            p_val, c = c, ns
+        state_st[k] = [c, p_val]
+        v_state[i] = ns
+
+    t = pa.table({
+        "ts": pa.array(np.arange(n, dtype=np.int64), pa.timestamp("ns")),
+        "k": pa.array(keys, pa.int64()),
+        "v_step": pa.array(v_step, pa.int64()),
+        "v_state": pa.array(v_state, pa.int64()),
+    })
+    raw = aura.write_bytes(t, block_size=6000)
+    assert_tables_identical(aura.read(raw, as_arrow=True, threads=1), t)
+    assert_tables_identical(aura.read(raw, as_arrow=True, threads=3), t)
+
+
+def test_scan_worker_filter_skip_and_ownership(tmp_path):
+    """Multi-threaded scan() evaluates text filters safely on workers, skips non-matching blocks,
+    and yields owned batches that remain valid after the iterator advances or stops early."""
+    n_blocks = 12
+    per_blk = 400
+    n = n_blocks * per_blk
+    syms = np.array([f"SYM_{i // per_blk:02d}" for i in range(n)], dtype=object)
+    t = pa.table({
+        "ts": pa.array(np.arange(n, dtype=np.int64), pa.timestamp("ns")),
+        "sym": pa.array(syms, pa.string()),
+        "val": pa.array(np.arange(n, dtype=np.int64) * 3, pa.int64()),
+        "opt": pa.array([None if i % 5 == 0 else i for i in range(n)], pa.int64()),
+    })
+    p = tmp_path / "scan_flt.aura"
+    aura.write(p, t, block_size=per_blk)
+
+    want = aura.read(p, where={"sym": ["SYM_02", "SYM_09"]}, as_arrow=True, threads=3)
+    kept = list(aura.scan(p, where={"sym": ["SYM_02", "SYM_09"]}, as_arrow=True, threads=3))
+    assert len(kept) == 2
+    got = pa.Table.from_batches(kept)
+    assert_tables_identical(got, want)
+
+    # Also verify early break on multi-threaded scan leaves no leak or hang
+    it = aura.scan(p, as_arrow=True, threads=3)
+    first = next(it)
+    it.close()
+    assert first.num_rows == per_blk
+    assert first["val"].to_pylist()[:5] == [0, 3, 6, 9, 12]

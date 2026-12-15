@@ -424,7 +424,41 @@ static int pred_compile(const AuraFile *f, const AuraReadOptions *o, const AuraP
     if (P->col < DERIVED_REF && o->view == AURA_VIEW_LEVELS && s->columns[P->col].axis == 1)
         return terr(AURA_ERR_ARGS, "where cannot filter level column '%s' when a book is read as messages and levels "
                                    "(nested=True, or a scan)", s->columns[P->col].name);
-    return pred_values(f, q, P);
+    rc = pred_values(f, q, P);
+    if (rc != AURA_OK) return rc;
+    /* Pre-build the dictionary lookup table once at open so filter_rows is read-only and safe on concurrent
+       AuraScan worker threads. */
+    if (P->cmp == FV_BYTES) {
+        if (P->col < DERIVED_REF) {
+            const AuraColumn *c = &s->columns[P->col];
+            if (!c->text_form && c->phys_kind == AURA_KIND_STR) {
+                int64_t nd = 0;
+                const int64_t *doffs = NULL;
+                const uint8_t *dbytes = NULL;
+                rc = aura_file_str_dict(f, P->col, &nd, &doffs, &dbytes);
+                if (rc != AURA_OK) return rc;
+                P->lut = (uint8_t *)malloc((size_t)(nd ? nd : 1));
+                if (!P->lut) return AURA_ERR_NOMEM;
+                P->nlut = nd;
+                for (int64_t k = 0; k < nd; k++)
+                    P->lut[k] = P->n && has_bytes(P, dbytes + doffs[k], doffs[k + 1] - doffs[k]);
+            }
+        } else {
+            const AuraDerived *e = &f->derived[P->col - DERIVED_REF];
+            if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
+                P->lut = (uint8_t *)malloc(2);
+                if (!P->lut) return AURA_ERR_NOMEM;
+                P->nlut = 2;
+                P->lut[0] = P->n && has_bytes(P, e->value[0], e->value_len[0]);
+                P->lut[1] = P->n && has_bytes(P, e->value[1], e->value_len[1]);
+            }
+        }
+    }
+    return AURA_OK;
+}
+
+static void filter_set_nthreads(RowFilter *F, int32_t nthreads) {
+    if (F) F->o.nthreads = nthreads;
 }
 
 static int filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out) {

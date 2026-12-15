@@ -14,6 +14,7 @@ static void ws_free(WorkerScratch *ws) {
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(ws->gc_buf[g]);
     for (int i = 0; i < AURA_MAX_COLUMNS; i++) { free(ws->col_buf[i]); free(ws->null_buf[i]); free(ws->exc_buf[i]); }
     free(ws->lvl_tab);
+    free(ws->lvl_tab_f64);
     free(ws->lvl64);
     free(ws->lvl_idx);
     free(ws->lvl_grp);
@@ -68,7 +69,7 @@ static int64_t *ws_get_col(WorkerScratch *ws, uint32_t column, int64_t n) {
     return ws->col_buf[column];
 }
 
-static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t column, int64_t n) {
+static uint8_t *ws_get_null_raw(WorkerScratch *ws, uint32_t column, int64_t n) {
     int64_t need = n < 65536 ? 65536 : n;
     if (ws->null_cap[column] < need) {
         uint8_t *p = (uint8_t *)realloc(ws->null_buf[column], (size_t)need);
@@ -76,8 +77,13 @@ static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t column, int64_t n) {
         ws->null_buf[column] = p;
         ws->null_cap[column] = need;
     }
-    memset(ws->null_buf[column], 0, (size_t)(n ? n : 1));
     return ws->null_buf[column];
+}
+
+static uint8_t *ws_get_null(WorkerScratch *ws, uint32_t column, int64_t n) {
+    uint8_t *p = ws_get_null_raw(ws, column, n);
+    if (p) memset(p, 0, (size_t)(n ? n : 1));
+    return p;
 }
 
 #define DEC_LANE(r_ptr, vals, spc, nsp, ctxp, nct, len, pconst) \
@@ -450,7 +456,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             col_i64[i] = (int64_t *)out_cols[i].data + off;
             col_direct[i] = 1;
         }
-        if (sl->column_flags & AURA_COL_NULLABLE) {
+        const int raw_plain = (int)i != ladder_column && state_ord[i] < 0 &&
+                              !(sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->pred_op == AURA_OP_RAW;
+        if ((sl->column_flags & AURA_COL_NULLABLE) && !raw_plain) {
             col_null[i] = ws_get_null(ws, i, n);
             if (!col_null[i]) { rc = AURA_ERR_NOMEM; goto fail; }
         }
@@ -513,7 +521,25 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_grp,
                                    need_replay ? ws->lvl_idx : NULL) < 0)
                     goto fail;
-                if (px_needed) book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
+                if (px_needed) {
+                    /* Convert the small level table (T prices) to double once and gather directly into caller
+                       float64 output when no later column needs integer price ticks. */
+                    if (want_this && want_f64 && !column_needed_later[i] && !(sl->column_flags & AURA_COL_EXCEPTIONS) &&
+                        sl->scale != 255 && !col_null[i] && lay.T > 0) {
+                        if (ws->tab_f64_cap < lay.T) {
+                            double *tp = (double *)realloc(ws->lvl_tab_f64, sizeof(double) * (size_t)lay.T);
+                            if (!tp) { rc = AURA_ERR_NOMEM; goto fail; }
+                            ws->lvl_tab_f64 = tp;
+                            ws->tab_f64_cap = lay.T;
+                        }
+                        emit_f64_strip(ws->lvl_tab, lay.T, sl->scale, ws->lvl_tab_f64, 0, 0);
+                        book_prices_f64(ws->lvl_tab_f64, ws->lvl64, n, (double *)out_cols[i].data + off);
+                        emit_nulls_col(NULL, n, &out_cols[i], off);
+                        col_emitted[i] = 1;
+                    } else {
+                        book_prices(ws->lvl_tab, ws->lvl64, n, col_i64[i]);
+                    }
+                }
             }
         } else if (state_ord[i] >= 0) {
             int sc = state_ord[i];
@@ -582,12 +608,37 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
             }
 
             if (op == AURA_OP_RAW) {
-                if (DEC_LANE(&r, xv, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
-                if (col_null[i] && !memchr(spc_buf, 1, (size_t)n)) {
-                    col_null[i] = NULL; /* no null in this block (the one special code of the lane is 1) */
-                } else if (col_null[i]) {
-                    memcpy(col_null[i], spc_buf, (size_t)n);
-                    null_fill(xv, col_null[i], n, 1);
+                const int raw_null = (sl->column_flags & AURA_COL_NULLABLE) != 0;
+                if (DEC_LANE(&r, xv, spc_buf, 1, nctx > 1 ? ctx_buf : NULL, nctx, n, &is_const) < 0) goto fail;
+                if (raw_null) {
+                    if (is_const == 2) { /* all-null L_CONST: xv is already 0 */
+                        if (want_this && !column_needed_later[i] && !(sl->column_flags & AURA_COL_EXCEPTIONS) &&
+                            !sl->text_form && (col_direct[i] || want_f64)) {
+                            if (want_f64) {
+                                double *dst = (double *)out_cols[i].data + off;
+                                for (int64_t k = 0; k < n; k++) dst[k] = NAN;
+                            }
+                            emit_all_nulls_col(n, &out_cols[i], off);
+                            col_emitted[i] = 1;
+                        } else {
+                            col_null[i] = ws_get_null_raw(ws, i, n);
+                            if (!col_null[i]) { rc = AURA_ERR_NOMEM; goto fail; }
+                            if (n) memset(col_null[i], 1, (size_t)n);
+                        }
+                    } else if (!memchr(spc_buf, 1, (size_t)n)) {
+                        col_null[i] = NULL; /* no null in this block (the one special code of the lane is 1) */
+                    } else {
+                        if (column_needed_later[i]) null_fill(xv, spc_buf, n, 1);
+                        if (want_this && col_direct[i] && !column_needed_later[i] &&
+                            !(sl->column_flags & AURA_COL_EXCEPTIONS) && !sl->text_form) {
+                            emit_nulls_col(spc_buf, n, &out_cols[i], off);
+                            col_emitted[i] = 1;
+                        } else {
+                            col_null[i] = ws_get_null_raw(ws, i, n);
+                            if (!col_null[i]) { rc = AURA_ERR_NOMEM; goto fail; }
+                            memcpy(col_null[i], spc_buf, (size_t)n);
+                        }
+                    }
                 }
             } else if (op == AURA_OP_STEP) {
                 if (n > 1 && DEC_LANE(&r, xv + 1, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n - 1, &is_const) < 0) goto fail;
@@ -666,7 +717,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 if (col_null[i] && !memchr(spc_buf, 1, (size_t)n)) col_null[i] = NULL; /* no null in this block */
                 const int64_t *restrict va = col_i64[sl->ref_a];
                 if (ref_shift[i] == 0) {
-                    if (is_const && res_buf[0] == 0 && !col_null[i])
+                    if (is_const == 1 && res_buf[0] == 0 && !col_null[i])
                         memcpy(xv, va, sizeof(int64_t) * (size_t)n);
                     else
                         for (int64_t k = 0; k < n; k++) xv[k] = wadd(va[k], res_buf[k]);

@@ -230,9 +230,7 @@ typedef struct {
 
 /* Both text builders work in chunks of TEXT_CHUNK rows on the decoder pool: the bytes of every chunk
    (validating dictionary ids), then where each chunk starts, then the offsets and bytes of every chunk */
-/* The decoder's block buffer and prefetching ring scanner under aura_scan_* (reader.c) */
-typedef struct AuraScanner AuraScanner;
-/* Reusable L2-resident block buffer for zero-allocation aura_scan_block() */
+/* Reusable block buffer for pick_worker (read_row_list) */
 typedef struct AuraBlockBuf {
     int64_t  parent_rows;
     int64_t  child_rows;
@@ -362,6 +360,8 @@ typedef struct {
     /* the book of the block being decoded (book_replay.c) */
     int64_t  *lvl_tab;    /* the level table: T prices */
     int64_t   tab_cap;
+    double   *lvl_tab_f64; /* level table converted to double once per block for direct float64 price gather */
+    int64_t   tab_f64_cap;
     int64_t  *lvl64;      /* level numbers of the rows, rebuilt from the level lane */
     int64_t   lvl64_cap;
     void     *lvl_idx;    /* the same, narrowed to 16 or 32 bits after validation */
@@ -481,6 +481,7 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
 /* The row filter of a read (row_filter.c, after read_surface.c, which runs it) */
 typedef struct RowFilter RowFilter;
 static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
+static void filter_set_nthreads(RowFilter *F, int32_t nthreads);
 static int  cmp_i64(const void *a, const void *b);
 static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int64_t *n, int64_t *kept);
 static void filter_free(RowFilter *F);

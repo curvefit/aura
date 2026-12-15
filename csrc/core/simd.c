@@ -196,6 +196,21 @@ static AURA_TGT_AVX2 int64_t pack_bitmap_avx2(const uint8_t *restrict src, int64
     }
     return i;
 }
+
+/* 32 null bytes at a time into Arrow validity bitmap (bit = byte == 0), accumulating non-zero (null) count */
+static AURA_TGT_AVX2 int64_t pack_bitmap_count_avx2(const uint8_t *restrict src, int64_t n,
+                                                    uint8_t *restrict dst_bits, int64_t *out_nulls) {
+    int64_t i = 0, cnt = 0;
+    const __m256i zero = _mm256_setzero_si256();
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        uint32_t eq0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero));
+        memcpy(dst_bits + (i >> 3), &eq0, 4);
+        cnt += __builtin_popcount(~eq0);
+    }
+    *out_nulls = cnt;
+    return i;
+}
 #endif
 
 /* Direct VPCLMULQDQ prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
@@ -261,6 +276,37 @@ static void pack_u8_to_bitmap(const uint8_t *restrict src, int64_t n, uint8_t *r
     }
 }
 
+#ifndef AURA_VARIANT
+/* Pack uint8_t[n] null flags into LSB-first Arrow validity bitmap (bit = src[k] == 0, trailing unused bits 0)
+   and return the number of null (non-zero) rows in one pass. */
+static int64_t pack_u8_to_bitmap_count(const uint8_t *restrict src, int64_t n, uint8_t *restrict dst_bits) {
+    if (n <= 0) return 0;
+    int64_t i = 0, cnt = 0;
+#if defined(AURA_X86)
+    if (isa() >= ISA_AVX2) i = pack_bitmap_count_avx2(src, n, dst_bits, &cnt);
+#endif
+    for (; i + 8 <= n; i += 8) {
+        uint8_t b = 0;
+        for (int j = 0; j < 8; j++) {
+            uint8_t nz = src[i + j] != 0;
+            cnt += nz;
+            b |= (uint8_t)((nz ^ 1u) << j);
+        }
+        dst_bits[i >> 3] = b;
+    }
+    if (i < n) {
+        uint8_t b = 0;
+        for (int j = 0; i + j < n; j++) {
+            uint8_t nz = src[i + j] != 0;
+            cnt += nz;
+            b |= (uint8_t)((nz ^ 1u) << j);
+        }
+        dst_bits[i >> 3] = b;
+    }
+    return cnt;
+}
+#endif
+
 static inline void emit_nulls_col(const uint8_t *col_null, int64_t n, const AuraColOut *o, int64_t off) {
     if (!o || !o->nulls || n <= 0) return;
     if ((o->out_is_f64 & AURA_OUT_BITMAP_NULLS) && ((off & 7) == 0)) {
@@ -269,6 +315,19 @@ static inline void emit_nulls_col(const uint8_t *col_null, int64_t n, const Aura
         memcpy(o->nulls + off, col_null, (size_t)n);
     } else {
         memset(o->nulls + off, 0, (size_t)n);
+    }
+}
+
+/* Fast path for all-null blocks (L_CONST special): validity bitmap 0 (trailing unused bits 1), else all 1 bytes. */
+static inline void emit_all_nulls_col(int64_t n, const AuraColOut *o, int64_t off) {
+    if (!o || !o->nulls || n <= 0) return;
+    if ((o->out_is_f64 & AURA_OUT_BITMAP_NULLS) && ((off & 7) == 0)) {
+        int64_t nb = (n + 7) >> 3;
+        uint8_t *dst = o->nulls + (off >> 3);
+        memset(dst, 0, (size_t)nb);
+        if (n & 7) dst[nb - 1] = (uint8_t)(0xFFu << (n & 7));
+    } else {
+        memset(o->nulls + off, 1, (size_t)n);
     }
 }
 

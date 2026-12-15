@@ -227,16 +227,23 @@ static int book_res_prev(const AuraSchema *s, const LevelLayout *L, const int64_
    snapshot) is R itself: with R strictly ordered, p[0] == R[0] and every residual 0, each walk lands on the next
    level of R. Otherwise a cursor walks R, moving back by binary search when a number moves back. Arithmetic wraps:
    a damaged file gives numbers that the block's validation pass refuses. */
-static inline __attribute__((always_inline)) int prev_run(const int64_t *R, int64_t nR, int strict, const int64_t *r,
-                                                         int64_t *p, int64_t cnt, const int down) {
+static inline __attribute__((always_inline)) void prev_run(const int64_t *R, int64_t nR, int strict, const int64_t *r,
+                                                           int64_t *p, int64_t cnt, const int down,
+                                                           uint8_t *out_sorted, uint8_t *out_strict) {
     if (strict && cnt <= nR && p[0] == R[0]) {
         int64_t acc = 0;
         for (int64_t k = 1; k < cnt; k++) acc |= r[k];
-        if (!acc) { memcpy(p + 1, R + 1, sizeof(int64_t) * (size_t)(cnt - 1)); return 1; }
+        if (!acc) {
+            memcpy(p + 1, R + 1, sizeof(int64_t) * (size_t)(cnt - 1));
+            *out_sorted = 1;
+            *out_strict = 1;
+            return;
+        }
     }
     int64_t j = 0;
     int64_t lastq = p[0];
     int started = 0;
+    int os = 1, ost = 1;
     for (int64_t k = 1; k < cnt; k++) {
         int64_t q = p[k - 1];
         if (!started || (down ? q > lastq : q < lastq)) {
@@ -249,12 +256,28 @@ static inline __attribute__((always_inline)) int prev_run(const int64_t *R, int6
             started = 1;
         }
         while (j < nR && (down ? R[j] >= q : R[j] <= q)) j++;
+        if (strict && j < nR && r[k] == 0) {
+            /* With R strictly ordered and zero residuals, each step lands on the next entry of R: copy the run. */
+            int64_t rem = cnt - k < nR - j ? cnt - k : nR - j;
+            int64_t run = 1;
+            while (run + 4 <= rem && (r[k + run] | r[k + run + 1] | r[k + run + 2] | r[k + run + 3]) == 0) run += 4;
+            while (run < rem && r[k + run] == 0) run++;
+            memcpy(p + k, R + j, sizeof(int64_t) * (size_t)run);
+            j += run;
+            k += run - 1;
+            lastq = p[k];
+            continue;
+        }
         lastq = q;
         int64_t G = j < nR ? (int64_t)(down ? (uint64_t)q - (uint64_t)R[j] : (uint64_t)R[j] - (uint64_t)q) : 1;
         int64_t step = wadd(r[k], G);
-        p[k] = down ? wdiff(q, step) : wadd(q, step);
+        int64_t pk = down ? wdiff(q, step) : wadd(q, step);
+        p[k] = pk;
+        os &= down ? pk <= q : pk >= q;
+        ost &= pk != q;
     }
-    return 0;
+    *out_sorted = (uint8_t)os;
+    *out_strict = (uint8_t)(os && ost);
 }
 
 /* The level numbers of one run of group g (cnt rows at lvl + pos) from its residuals, mode 3 */
@@ -263,7 +286,7 @@ static inline int prev_rebuild_run(PrevState *st, int g, int dir, const int64_t 
     const int64_t *r = res + pos;
     int64_t *p = lvl + pos;
     p[0] = dir < 0 ? wdiff(st->lead[g], r[0]) : wadd(st->lead[g], r[0]);
-    int copied = 0;
+    uint8_t os = 1, ost = 1;
     if (cnt > 1) {
         const int64_t *R = lvl + st->prev_pos[g];
         int64_t nR = st->prev_cnt[g];
@@ -283,9 +306,12 @@ static inline int prev_rebuild_run(PrevState *st, int g, int dir, const int64_t 
             R = st->w.r;
             strict = 0;
         }
-        copied = dir < 0 ? prev_run(R, nR, strict, r, p, cnt, 1) : prev_run(R, nR, strict, r, p, cnt, 0);
+        if (dir < 0) prev_run(R, nR, strict, r, p, cnt, 1, &os, &ost);
+        else prev_run(R, nR, strict, r, p, cnt, 0, &os, &ost);
     }
-    st->known[g] = (uint8_t)copied; /* a copy of a strictly ordered run is one too */
+    st->known[g] = 1;
+    st->rsorted[g] = os;
+    st->rstrict[g] = ost;
     st->lead[g] = p[0];
     st->prev_pos[g] = pos;
     st->prev_cnt[g] = cnt;
