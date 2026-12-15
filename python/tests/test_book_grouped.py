@@ -4,7 +4,6 @@ write_book_grouped). Streams in bounded memory without repeating message columns
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import sys
 
@@ -474,7 +473,7 @@ def test_grouped_key_stats_not_null_and_repair(tmp_path):
     # Killed grouped BookWriter with text column recovers via dictionary journal
     out_path = tmp_path / "killed.aura"
     script = f"""
-import os, signal, numpy as np, pyarrow as pa, aura
+import os, numpy as np, pyarrow as pa, aura
 n = 2000
 msgs = pa.table({{
     "ts": pa.array(np.arange(n, dtype=np.int64) * 10),
@@ -488,14 +487,12 @@ lvls = pa.table({{
 b = np.ones(n, dtype=np.int64)
 a = np.ones(n, dtype=np.int64)
 w = aura.BookWriter({str(out_path)!r}, ts="ts", price="price", qty="qty", snapshot="is_snapshot", block_size=64)
-# First batch exceeds 65,536? Send 40000 messages in chunks so blocks flush to disk before SIGKILL
 for k in range(40):
     w.write_grouped(msgs, lvls, b, a)
-os.kill(os.getpid(), signal.SIGKILL)
+os._exit(0)  # killed: no finish
 """
     env = dict(os.environ)
-    res = subprocess.run([sys.executable, "-c", script], env=env)
-    assert res.returncode == -signal.SIGKILL
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
     tmps = [p for p in tmp_path.iterdir() if ".aura-tmp-" in p.name and not p.name.endswith(".dict")]
     assert len(tmps) == 1
     repaired = tmp_path / "repaired.aura"
