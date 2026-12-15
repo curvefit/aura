@@ -514,24 +514,39 @@ impl Schema {
     /// `asks` (ascending) with child columns `price`, `qty`. Read it back with
     /// [`ReadBuilder::depth`](crate::ReadBuilder::depth).
     pub fn book(price_decimals: u8, qty_decimals: u8) -> Result<Self> {
-        Self::book_with_values(price_decimals, qty_decimals, &[])
+        Self::book_with_levels(price_decimals, qty_decimals, Vec::new(), Vec::new())
     }
 
-    /// The same layout with further integer value columns per level after `qty` (an order count, a second
-    /// quantity, ...; at most 7), each stored per level like the quantity. The replay arrays
-    /// ([`File::replay`](crate::File::replay)) carry every column stored this way as a value of the level.
+    /// The same layout with further integer state columns per level after `qty` (an order count, a second
+    /// quantity, ...; at most 7), each stored as book state (`AURA_OP_STATE`) like the quantity. The replay
+    /// arrays ([`File::replay`](crate::File::replay)) carry every column stored this way as a value of the
+    /// level. For nullable level columns or automatic per-level planning that matches the flat-book writer's
+    /// size, use [`Schema::book_with_levels`].
     pub fn book_with_values(price_decimals: u8, qty_decimals: u8, values: &[&str]) -> Result<Self> {
-        Self::book_with_columns(price_decimals, qty_decimals, Vec::new(), values)
+        if values.len() > 7 {
+            return Err(Error::schema("a book level has at most 8 values"));
+        }
+        let levels = values
+            .iter()
+            .map(|v| Col {
+                pred_op: ffi::AURA_OP_STATE,
+                ctx_mode: ffi::AURA_CTX_DEPTH8,
+                ..Col::int(v).child()
+            })
+            .collect();
+        Self::book_with_levels(price_decimals, qty_decimals, Vec::new(), levels)
     }
 
     /// The book layout with further per-message columns after `is_snapshot` (a sequence number, an exchange
     /// time, an update id: one value per message, given in the batch's parent columns) and further integer
-    /// value columns per level after `qty` (as in [`Schema::book_with_values`]).
+    /// level columns after `qty`.
     ///
     /// Each message column must be a parent column; its predictor and context are the writer's choice unless
     /// set on the [`Col`] (its references, if any, count the columns of the finished layout: `ts` 0,
-    /// `is_snapshot` 1, then the message columns in order). Names must differ from `ts`, `is_snapshot`,
-    /// `price`, `qty` and the value columns.
+    /// `is_snapshot` 1, then the message columns in order). Each extra level column in `values` is planned
+    /// automatically (`AURA_OP_AUTO` / `AURA_CTX_AUTO`), letting the core pick the smallest coding
+    /// (`omit_when_zero`, `diff`, `state`, or generic) just like the flat-book path. For nullable or
+    /// non-integer level columns, use [`Schema::book_with_levels`].
     ///
     /// ```
     /// use aura::{Col, Schema};
@@ -545,13 +560,40 @@ impl Schema {
         message: Vec<Col>,
         values: &[&str],
     ) -> Result<Self> {
+        let levels = values.iter().map(|v| Col::int(v).child()).collect();
+        Self::book_with_levels(price_decimals, qty_decimals, message, levels)
+    }
+
+    /// The book layout with further per-message columns after `is_snapshot` and arbitrary per-level columns
+    /// after `qty` (including nullable, decimal, string, or flag level columns).
+    ///
+    /// Each message column must be on the parent axis; each level column is placed on the child axis (whether
+    /// or not [`Col::child`] was called on it). Unless a predictor is explicitly set on a [`Col`], the core
+    /// planner chooses the smallest coding for each message and level column (for level columns, comparing
+    /// `omit_when_zero`, `diff`, `state`, and generic predictors, matching the flat-book writer). Setting
+    /// `pred_op = ffi::AURA_OP_STATE` on a non-null level column stores it as book state keyed by `price` so
+    /// [`File::replay`](crate::File::replay) carries it.
+    ///
+    /// ```
+    /// use aura::{Col, Schema};
+    /// let s = Schema::book_with_levels(
+    ///     2,
+    ///     4,
+    ///     vec![Col::seq("update_id"), Col::string("feed")],
+    ///     vec![Col::int("orders").nullable(), Col::qty("qty_b", 4).nullable()],
+    /// ).unwrap();
+    /// let names: Vec<_> = s.columns().into_iter().map(|c| c.name).collect();
+    /// assert_eq!(names, ["ts", "is_snapshot", "update_id", "feed", "price", "qty", "orders", "qty_b"]);
+    /// ```
+    pub fn book_with_levels(
+        price_decimals: u8,
+        qty_decimals: u8,
+        message: Vec<Col>,
+        levels: Vec<Col>,
+    ) -> Result<Self> {
         let mut cols = vec![
             Col::timestamp("ts"),
-            Col {
-                pred_op: ffi::AURA_OP_FLIP,
-                ctx_mode: ffi::AURA_CTX_NONE,
-                ..Col::flag("is_snapshot").snapshot_flag()
-            },
+            Col::flag("is_snapshot").snapshot_flag(),
         ];
         for c in message {
             if c.axis != Axis::Parent {
@@ -581,16 +623,29 @@ impl Schema {
             ctx_mode: ffi::AURA_CTX_DEPTH8,
             ..Col::qty("qty", qty_decimals).child()
         });
-        if values.len() > 7 {
-            return Err(Error::schema("a book level has at most 8 values"));
-        }
-        for v in values {
-            cols.push(Col {
-                pred_op: ffi::AURA_OP_STATE,
-                ref_a: Some(px),
-                ctx_mode: ffi::AURA_CTX_DEPTH8,
-                ..Col::int(v).child()
-            });
+        for mut c in levels {
+            if c.flags & ffi::AURA_COL_SNAP_CLEAR != 0 {
+                return Err(Error::schema(format!(
+                    "level column '{}': the book's snapshot flag is 'is_snapshot'",
+                    c.name
+                )));
+            }
+            if c.pred_op == ffi::AURA_OP_LADDER {
+                return Err(Error::schema(format!(
+                    "level column '{}': the book's price ladder is 'price'",
+                    c.name
+                )));
+            }
+            c.axis = Axis::Child;
+            if c.pred_op == ffi::AURA_OP_STATE {
+                if c.ref_a.is_none() {
+                    c.ref_a = Some(px);
+                }
+                if c.ctx_mode == ffi::AURA_CTX_AUTO {
+                    c.ctx_mode = ffi::AURA_CTX_DEPTH8;
+                }
+            }
+            cols.push(c);
         }
         let mut s = Self::new(cols)?.with_groups(&[("bids", -1), ("asks", 1)])?;
         s.raw.key_mode = ffi::AURA_KEY_GROUP_PRICE;

@@ -733,3 +733,372 @@ fn streaming_book_with_saved_plan_flushes_incrementally_and_round_trips() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn book_preset_allows_nullable_level_columns_and_round_trips() {
+    use aura::{ffi, Col, Schema, Writer};
+
+    let schema = Schema::book_with_levels(
+        2,
+        4,
+        vec![Col::seq("update_id"), Col::string("feed")],
+        vec![
+            Col::int("order_count").nullable(),
+            Col::qty("qty_b", 4).nullable(),
+            Col::string("note").child().nullable(),
+        ],
+    )
+    .unwrap()
+    .with_block_size(64);
+    assert!(schema.is_order_book());
+    assert_eq!(
+        schema.column_names(),
+        [
+            "ts",
+            "is_snapshot",
+            "update_id",
+            "feed",
+            "price",
+            "qty",
+            "order_count",
+            "qty_b",
+            "note",
+        ]
+    );
+
+    // Invalid level columns are refused cleanly
+    assert!(
+        Schema::book_with_levels(2, 4, vec![], vec![Col::flag("bad_snap").snapshot_flag()],)
+            .is_err()
+    );
+    assert!(Schema::book_with_levels(
+        2,
+        4,
+        vec![],
+        vec![Col {
+            pred_op: ffi::AURA_OP_LADDER,
+            ..Col::int("bad_px")
+        }],
+    )
+    .is_err());
+
+    let n_msgs = 200usize;
+    let mut ts = Vec::with_capacity(n_msgs);
+    let mut snap = Vec::with_capacity(n_msgs);
+    let mut uid = Vec::with_capacity(n_msgs);
+    let mut feed = Vec::with_capacity(n_msgs);
+    let mut nb = Vec::with_capacity(n_msgs);
+    let mut na = Vec::with_capacity(n_msgs);
+    let mut px = Vec::new();
+    let mut qty = Vec::new();
+    let mut oc = Vec::new();
+    let mut oc_null = Vec::new();
+    let mut qty_b = Vec::new();
+    let mut qty_b_null = Vec::new();
+    let mut note = Vec::new();
+    let mut note_null = Vec::new();
+
+    for m in 0..n_msgs {
+        ts.push(1_700_000_000_000i64 + (m as i64) * 10);
+        snap.push(m % 50 == 0);
+        uid.push(10_000 + m as i64);
+        feed.push(if m % 3 == 0 { "feed_a" } else { "feed_b" });
+        let (b, a) = if m % 40 == 5 { (0, 0) } else { (2, 2) };
+        nb.push(b as i64);
+        na.push(a as i64);
+        for k in 0..b + a {
+            let ask = k >= b;
+            let p = if ask {
+                10_100 + (k - b) as i64 * 10
+            } else {
+                10_000 - k as i64 * 10
+            };
+            let q = if m % 50 != 0 && (m + k) % 3 == 0 {
+                0
+            } else {
+                1_000 + ((m + k) as i64 % 7) * 100
+            };
+            px.push(p);
+            qty.push(q);
+            // order_count: all null
+            oc.push(0i64);
+            oc_null.push(1u8);
+            // qty_b: partly null
+            let qb_is_null = (m + k) % 2 == 0;
+            qty_b.push(if qb_is_null { 0 } else { q / 2 });
+            qty_b_null.push(u8::from(qb_is_null));
+            // note: partly null string
+            let note_is_null = (m + k) % 3 != 0;
+            note.push(if note_is_null { "" } else { "extra" });
+            note_null.push(u8::from(note_is_null));
+        }
+    }
+
+    let make_slice = |m0: usize, m1: usize| -> Batch {
+        let c0: usize = nb[..m0].iter().chain(&na[..m0]).map(|&x| x as usize).sum();
+        let c1: usize = nb[..m1].iter().chain(&na[..m1]).map(|&x| x as usize).sum();
+        Batch::new_grouped(
+            vec![
+                ("ts", Column::Int64(ts[m0..m1].to_vec())),
+                ("is_snapshot", Column::Bool(snap[m0..m1].to_vec())),
+                ("update_id", Column::Int64(uid[m0..m1].to_vec())),
+                ("feed", Column::strings(feed[m0..m1].iter().copied())),
+            ],
+            vec![
+                ("bids", -1, nb[m0..m1].to_vec()),
+                ("asks", 1, na[m0..m1].to_vec()),
+            ],
+            vec![
+                (
+                    "price",
+                    Column::Fixed64 {
+                        values: px[c0..c1].to_vec(),
+                        scale: 2,
+                    },
+                ),
+                (
+                    "qty",
+                    Column::Fixed64 {
+                        values: qty[c0..c1].to_vec(),
+                        scale: 4,
+                    },
+                ),
+                ("order_count", Column::Int64(oc[c0..c1].to_vec())),
+                (
+                    "qty_b",
+                    Column::Fixed64 {
+                        values: qty_b[c0..c1].to_vec(),
+                        scale: 4,
+                    },
+                ),
+                ("note", Column::strings(note[c0..c1].iter().copied())),
+            ],
+        )
+        .unwrap()
+        .with_nulls("order_count", oc_null[c0..c1].to_vec())
+        .unwrap()
+        .with_nulls("qty_b", qty_b_null[c0..c1].to_vec())
+        .unwrap()
+        .with_nulls("note", note_null[c0..c1].to_vec())
+        .unwrap()
+    };
+
+    let mut w = Writer::create_memory(&schema).unwrap();
+    w.write_batch(&make_slice(0, 77)).unwrap();
+    w.write_batch(&make_slice(77, n_msgs)).unwrap();
+    let bytes = w.finish_into_vec().unwrap();
+
+    let f = File::from_bytes(bytes).unwrap();
+    let got = f.query().finish().unwrap();
+    assert_eq!(got.parent_rows(), n_msgs);
+    assert_eq!(got.child_rows(), px.len());
+    assert_eq!(got.nulls("order_count"), Some(oc_null.as_slice()));
+    assert_eq!(got.nulls("qty_b"), Some(qty_b_null.as_slice()));
+    assert_eq!(got.nulls("note"), Some(note_null.as_slice()));
+    let got_qb = got.column("qty_b").unwrap().as_i64().unwrap();
+    let got_note = got.column("note").unwrap();
+    for r in 0..px.len() {
+        if qty_b_null[r] == 0 {
+            assert_eq!(got_qb[r], qty_b[r], "qty_b[{r}]");
+        }
+        if note_null[r] == 0 {
+            assert_eq!(got_note.str_at(r).unwrap(), note[r], "note[{r}]");
+        }
+    }
+    let d = f.query().depth(2).unwrap();
+    assert_eq!(d.rows, n_msgs);
+    assert_eq!(d.bid_px[0], 100.0);
+    assert_eq!(d.ask_px[0], 101.0);
+}
+
+#[test]
+fn book_preset_matches_flat_book_size_on_deep_books() {
+    use aura::{Col, Schema, Writer};
+
+    // Synthetic deep book (~160-400 levels/message) with a non-null order_count column that is
+    // 0 on cancels (qty == 0) and >= 1 on live levels.
+    let mut seed: u64 = 0x5EED_1234_ABCD_9876;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    let n_msgs = 1_200usize;
+    let mut ts = Vec::with_capacity(n_msgs);
+    let mut snap = Vec::with_capacity(n_msgs);
+    let mut seq = Vec::with_capacity(n_msgs);
+    let mut nb = Vec::with_capacity(n_msgs);
+    let mut na = Vec::with_capacity(n_msgs);
+    let mut px = Vec::new();
+    let mut qty = Vec::new();
+    let mut oc = Vec::new();
+
+    // Flat arrays for WriteOptions::book (the same C core path as Python's BookWriter)
+    let mut f_ts = Vec::new();
+    let mut f_snap = Vec::new();
+    let mut f_seq = Vec::new();
+    let mut f_side = Vec::new();
+
+    for m in 0..n_msgs {
+        let is_snap = m % 400 == 0;
+        let t = 1_700_000_000_000i64 + (m as i64) * 50;
+        let sq = 100_000 + m as i64;
+        ts.push(t);
+        snap.push(is_snap);
+        seq.push(sq);
+        let n_side = if is_snap { 200 } else { 80 };
+        nb.push(n_side as i64);
+        na.push(n_side as i64);
+        for side in 0..2i64 {
+            for k in 0..n_side {
+                let p = if side == 0 {
+                    100_000 - (k as i64) * 10
+                } else {
+                    100_010 + (k as i64) * 10
+                };
+                let cancel = !is_snap && (next_u64() % 100) < 45;
+                let q = if cancel {
+                    0
+                } else {
+                    1 + (next_u64() % 50) as i64
+                };
+                let o = if cancel {
+                    0
+                } else if (next_u64() % 100) < 80 {
+                    1
+                } else {
+                    2 + (next_u64() % 5) as i64
+                };
+                px.push(p);
+                qty.push(q);
+                oc.push(o);
+                f_ts.push(t);
+                f_snap.push(is_snap);
+                f_seq.push(sq);
+                f_side.push(side);
+            }
+        }
+    }
+
+    let flat_batch = Batch::new(vec![
+        ("ts", Column::Int64(f_ts)),
+        ("is_snapshot", Column::Bool(f_snap)),
+        ("seq", Column::Int64(f_seq)),
+        ("side", Column::Int64(f_side)),
+        (
+            "price",
+            Column::Fixed64 {
+                values: px.clone(),
+                scale: 2,
+            },
+        ),
+        (
+            "qty",
+            Column::Fixed64 {
+                values: qty.clone(),
+                scale: 4,
+            },
+        ),
+        ("order_count", Column::Int64(oc.clone())),
+    ])
+    .unwrap();
+    let flat_opts = WriteOptions::new().time_column("ts").book(
+        Book::new()
+            .side("side")
+            .side_values(SideValue::Int(0), SideValue::Int(1))
+            .price("price")
+            .qty("qty")
+            .snapshot("is_snapshot")
+            .message_column("seq")
+            .level_column("order_count"),
+    );
+    let flat_bytes = aura::write_to_vec_with(&flat_batch, &flat_opts).unwrap();
+
+    let grouped_batch = Batch::new_grouped(
+        vec![
+            ("ts", Column::Int64(ts)),
+            ("is_snapshot", Column::Bool(snap)),
+            ("seq", Column::Int64(seq)),
+        ],
+        vec![("bids", -1, nb), ("asks", 1, na)],
+        vec![
+            (
+                "price",
+                Column::Fixed64 {
+                    values: px,
+                    scale: 2,
+                },
+            ),
+            (
+                "qty",
+                Column::Fixed64 {
+                    values: qty,
+                    scale: 4,
+                },
+            ),
+            ("order_count", Column::Int64(oc)),
+        ],
+    )
+    .unwrap();
+
+    // Auto-planned preset (book_with_columns / book_with_levels)
+    let preset_schema =
+        Schema::book_with_columns(2, 4, vec![Col::seq("seq")], &["order_count"]).unwrap();
+    let mut w_preset = Writer::create_memory(&preset_schema).unwrap();
+    w_preset.write_batch(&grouped_batch).unwrap();
+    let preset_bytes = w_preset.finish_into_vec().unwrap();
+
+    // Forced-STATE baseline for comparison (what book_with_columns previously emitted)
+    let state_schema = Schema::book_with_levels(
+        2,
+        4,
+        vec![Col::seq("seq")],
+        vec![Col {
+            pred_op: aura::ffi::AURA_OP_STATE,
+            ctx_mode: aura::ffi::AURA_CTX_DEPTH8,
+            ..Col::int("order_count").child()
+        }],
+    )
+    .unwrap();
+    let mut w_state = Writer::create_memory(&state_schema).unwrap();
+    w_state.write_batch(&grouped_batch).unwrap();
+    let state_bytes = w_state.finish_into_vec().unwrap();
+
+    let preset_plan = File::from_bytes(preset_bytes.clone())
+        .unwrap()
+        .plan()
+        .unwrap();
+    assert!(
+        preset_plan.contains("omit_when_zero"),
+        "expected preset to discover omit_when_zero on order_count:\n{preset_plan}"
+    );
+    assert!(
+        preset_bytes.len() < state_bytes.len(),
+        "expected auto preset ({}) < forced STATE ({})",
+        preset_bytes.len(),
+        state_bytes.len()
+    );
+    assert!(
+        preset_bytes.len() as f64 <= flat_bytes.len() as f64 * 1.02,
+        "expected preset ({}) to match flat-book size ({})",
+        preset_bytes.len(),
+        flat_bytes.len()
+    );
+    // Verify bit-exact round-trip of the preset file against the flat-book file
+    let f_preset = File::from_bytes(preset_bytes).unwrap();
+    let f_flat = File::from_bytes(flat_bytes).unwrap();
+    let d_preset = f_preset.query().depth(5).unwrap();
+    let d_flat = f_flat.query().depth(5).unwrap();
+    assert_eq!(d_preset.bid_px, d_flat.bid_px);
+    assert_eq!(d_preset.bid_qty, d_flat.bid_qty);
+    assert_eq!(d_preset.ask_px, d_flat.ask_px);
+    assert_eq!(d_preset.ask_qty, d_flat.ask_qty);
+    let r_preset = f_preset.query().columns(&["order_count"]).finish().unwrap();
+    let r_flat = f_flat.query().columns(&["order_count"]).finish().unwrap();
+    assert_eq!(
+        r_preset.column("order_count").unwrap().as_i64().unwrap(),
+        r_flat.column("order_count").unwrap().as_i64().unwrap()
+    );
+}
