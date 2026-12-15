@@ -531,7 +531,8 @@ enum {
     AURA_W_NO_DISCOVER = 0x10, /* no discovery: only what is stated. Every column without a stated relation is stored
                                as AURA_REL_PLAIN stores it, in the caller's order; the time column is still the stated
                                one or the first timestamp column */
-    AURA_W_DISCOVER = 0x20     /* discovery, whatever the default is (not together with AURA_W_NO_DISCOVER) */
+    AURA_W_DISCOVER = 0x20,    /* discovery, whatever the default is (not together with AURA_W_NO_DISCOVER) */
+    AURA_W_ONE_BATCH = 0x40    /* caller passes a single batch before finish (enables zero-copy planning without staging) */
 };
 /* What a writer does when its caller gives neither AURA_W_DISCOVER nor AURA_W_NO_DISCOVER (and with opt == NULL):
    0 = discover, AURA_W_NO_DISCOVER = do not. The default of the core and of every binding is this one line: the

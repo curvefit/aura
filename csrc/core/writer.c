@@ -66,7 +66,8 @@ static int wdict_grow_table(WDict *d) {
 
 static int wdict_reserve(WDict *d, int64_t add_bytes) {
     if (d->count + 2 > d->cap_offs) {
-        int64_t nc = d->cap_offs ? d->cap_offs * 2 : 1024;
+        int64_t nc = d->cap_offs ? (d->cap_offs >= (1 << 20) ? d->cap_offs + d->cap_offs / 4 : d->cap_offs * 2) : 1024;
+        if (nc < d->count + 2) nc = d->count + 2;
         int64_t *no = (int64_t *)realloc(d->offs, sizeof(int64_t) * (size_t)nc);
         if (!no) return AURA_ERR_NOMEM;
         if (!d->offs) no[0] = 0;
@@ -75,8 +76,13 @@ static int wdict_reserve(WDict *d, int64_t add_bytes) {
     }
     if (add_bytes > INT64_MAX / 4 - d->nbytes) return AURA_ERR_OVERFLOW;
     if (!d->bytes || d->nbytes + add_bytes > d->cap_bytes) {
+        int64_t need = d->nbytes + add_bytes;
         int64_t nc = d->cap_bytes ? d->cap_bytes : 4096;
-        while (nc < d->nbytes + add_bytes) nc *= 2;
+        while (nc < need) {
+            int64_t step = nc >= (INT64_C(16) << 20) ? (nc / 4) : nc;
+            if (nc > INT64_MAX / 4 - step) { nc = need; break; }
+            nc += step;
+        }
         uint8_t *nb = (uint8_t *)realloc(d->bytes, (size_t)nc);
         if (!nb) return AURA_ERR_NOMEM;
         d->bytes = nb;
@@ -106,32 +112,62 @@ static const int64_t LZ_MIN_NEW[2] = {8, 16}; /* the two shortest matches from a
 
 typedef struct {
     int64_t *head;    /* per hash of 4 bytes: the last position + 1 (0: none) */
-    int32_t *chain;   /* per position (mod window): how far back the previous position of its hash is (0: none) */
-    int64_t  window;  /* positions the chain holds */
+    int32_t *chain;   /* per position (& wmask): how far back the previous position of its hash is (0: none) */
+    int64_t  window;  /* power of two: positions the chain holds */
+    uint64_t wmask;   /* window - 1 */
     int64_t  next;    /* positions [0, next) are in the chain */
     int      depth;
+    /* reusable per-chunk sequence scratch */
+    int64_t *ll, *ml, *of, *lit;
+    int64_t  cap_seq, cap_lit;
 } LZState;
 
-static uint32_t lz_hash(const uint8_t *p) {
+static inline uint32_t lz_hash(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, 4);
     return (v * 2654435761u) >> (32 - LZ_HASH_BITS);
 }
 
+static inline int64_t lz_match_len(const uint8_t *a, const uint8_t *b, int64_t max) {
+    int64_t n = 0;
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (n + 8 <= max) {
+        uint64_t va, vb;
+        memcpy(&va, a + n, 8);
+        memcpy(&vb, b + n, 8);
+        uint64_t diff = va ^ vb;
+        if (diff) return n + (__builtin_ctzll(diff) >> 3);
+        n += 8;
+    }
+#endif
+    while (n < max && a[n] == b[n]) n++;
+    return n;
+}
+
+static inline void lz_insert_pos(LZState *z, const uint8_t *b, int64_t p) {
+    const uint32_t h = lz_hash(b + p);
+    const int64_t prev = z->head[h] - 1;
+    z->chain[(uint64_t)p & z->wmask] = prev >= 0 && p - prev < z->window ? (int32_t)(p - prev) : 0;
+    z->head[h] = p + 1;
+}
+
 /* Positions [z->next, upto) of b (total bytes in all) into the chain */
 static void lz_insert(LZState *z, const uint8_t *b, int64_t upto, int64_t total) {
-    for (int64_t p = z->next; p < upto && p + 4 <= total; p++) {
-        const uint32_t h = lz_hash(b + p);
-        const int64_t prev = z->head[h] - 1;
-        z->chain[p % z->window] = prev >= 0 && p - prev < z->window ? (int32_t)(p - prev) : 0;
-        z->head[h] = p + 1;
+    const int64_t lim = upto < total - 3 ? upto : total - 3;
+    int64_t p = z->next;
+    if (lim - p >= 16) {
+        for (; p + 8 < lim; p++) {
+            __builtin_prefetch(&z->head[lz_hash(b + p + 8)], 1, 1);
+            lz_insert_pos(z, b, p);
+        }
     }
+    for (; p < lim; p++) lz_insert_pos(z, b, p);
     if (upto > z->next) z->next = upto;
 }
 
 /* What a candidate is worth, in quarters of a byte saved (as zstd's lazy parser counts): 4 a byte copied, less what
    its offset code costs, about its bit length (a repeat, code 0 .. 2, about one) */
-static int64_t lz_gain(int64_t len, int64_t code) {
+static inline int64_t lz_gain(int64_t len, int64_t code) {
     return 4 * len - (code < 3 ? 1 : 64 - __builtin_clzll((uint64_t)code));
 }
 
@@ -143,35 +179,68 @@ static int64_t lz_best(const LZState *z, const uint8_t *b, int64_t p, int64_t li
     int64_t gain = 0, best_len = 0;
     *len = 0;
     *code = -1;
-    if (lim - p < DICT_LZ_MIN) return 0;
+    const int64_t max = lim - p;
+    if (max < DICT_LZ_MIN) return 0;
+    uint32_t p4;
+    memcpy(&p4, b + p, 4);
     for (int r = 0; r < 3; r++) {
         const int64_t o = rep[r];
         if (o < 1 || o > p) continue;
-        int64_t n = 0;
-        while (p + n < lim && b[p + n - o] == b[p + n]) n++;
-        if (n >= DICT_LZ_MIN && lz_gain(n, r) > gain) { gain = lz_gain(n, r); *len = best_len = n; *code = r; }
+        uint32_t o4;
+        memcpy(&o4, b + p - o, 4);
+        if (o4 != p4) continue;
+        const int64_t n = 4 + lz_match_len(b + p - o + 4, b + p + 4, max - 4);
+        if (lz_gain(n, r) > gain) { gain = lz_gain(n, r); *len = best_len = n; *code = r; }
     }
-    if (p + 4 > total) return gain;
+    if (best_len == max || p + 4 > total) return gain;
     int64_t cand = z->head[lz_hash(b + p)] - 1;
     while (cand >= p) { /* the head may be p itself or later (inserted ahead of the parse): walk back before p */
-        const int32_t d = z->chain[cand % z->window];
+        const int32_t d = z->chain[(uint64_t)cand & z->wmask];
         if (!d) return gain;
         cand -= d;
     }
     for (int k = 0; k < z->depth && cand >= 0 && p - cand < z->window; k++) {
-        if (best_len < lim - p && b[cand + best_len] == b[p + best_len]) {
-            int64_t n = 0;
-            const int64_t max = lim - p;
-            while (n < max && b[cand + n] == b[p + n]) n++;
-            const int64_t c = p - cand + 2;
-            if (n >= min_new && lz_gain(n, c) > gain) { gain = lz_gain(n, c); *len = n; *code = c; best_len = n; }
-            if (n == max) break;
+        if (best_len < max && b[cand + best_len] == b[p + best_len]) {
+            uint32_t c4;
+            memcpy(&c4, b + cand, 4);
+            if (c4 == p4) {
+                const int64_t n = 4 + lz_match_len(b + cand + 4, b + p + 4, max - 4);
+                const int64_t c = p - cand + 2;
+                if (n >= min_new && lz_gain(n, c) > gain) { gain = lz_gain(n, c); *len = n; *code = c; best_len = n; }
+                if (n == max) break;
+            }
         }
-        const int32_t d = z->chain[cand % z->window];
+        const int32_t d = z->chain[(uint64_t)cand & z->wmask];
         if (!d) break;
         cand -= d;
     }
     return gain;
+}
+
+static int lz_grow_seq(LZState *z, int64_t need) {
+    if (need <= z->cap_seq) return AURA_OK;
+    int64_t nc = z->cap_seq ? z->cap_seq : 8192;
+    while (nc < need) nc *= 2;
+    int64_t *nll = (int64_t *)realloc(z->ll, sizeof(int64_t) * (size_t)(nc + 1));
+    if (nll) z->ll = nll;
+    int64_t *nml = (int64_t *)realloc(z->ml, sizeof(int64_t) * (size_t)nc);
+    if (nml) z->ml = nml;
+    int64_t *nof = (int64_t *)realloc(z->of, sizeof(int64_t) * (size_t)nc);
+    if (nof) z->of = nof;
+    if (!nll || !nml || !nof) return AURA_ERR_NOMEM;
+    z->cap_seq = nc;
+    return AURA_OK;
+}
+
+static int lz_grow_lit(LZState *z, int64_t need) {
+    if (need <= z->cap_lit) return AURA_OK;
+    int64_t nc = z->cap_lit ? z->cap_lit : 16384;
+    while (nc < need) nc *= 2;
+    int64_t *nlit = (int64_t *)realloc(z->lit, sizeof(int64_t) * (size_t)nc);
+    if (!nlit) return AURA_ERR_NOMEM;
+    z->lit = nlit;
+    z->cap_lit = nc;
+    return AURA_OK;
 }
 
 /* Bytes b[c0, c1) of a record (total bytes in all) as byte mode 2's sequences into out: uv nseq, the lanes ll, ml,
@@ -180,21 +249,25 @@ static int64_t lz_best(const LZState *z, const uint8_t *b, int64_t p, int64_t li
    (two steps on); a match from a new offset is at least min_new bytes long (a repeat offset at least DICT_LZ_MIN). */
 static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1, int64_t total, int profile,
                            int64_t min_new, BufW *out) {
-    const int64_t n = c1 - c0, cap = n / DICT_LZ_MIN + 1;
-    int64_t *ll = (int64_t *)malloc(sizeof(int64_t) * (size_t)(cap + 1)), *ml = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
-    int64_t *of = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap), *lit = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n ? n : 1));
-    if (!ll || !ml || !of || !lit) { free(ll); free(ml); free(of); free(lit); return AURA_ERR_NOMEM; }
+    if (lz_grow_seq(z, 1) != AURA_OK || lz_grow_lit(z, 1) != AURA_OK) return AURA_ERR_NOMEM;
     int64_t ns = 0, nl = 0, run = 0, rep[3] = {1, 4, 8}, p = c0;
     while (p < c1) {
-        lz_insert(z, b, p + 1, total); /* every position before p + 1 is a candidate source */
+        if (z->next < p + 1) lz_insert(z, b, p + 1, total); /* every position before p + 1 is a candidate source */
         int64_t len, code, gain = lz_best(z, b, p, c1, total, rep, min_new, &len, &code);
-        if (!len) { lit[nl++] = b[p]; run++; p++; continue; }
+        if (!len) {
+            if (nl >= z->cap_lit && lz_grow_lit(z, nl + 1) != AURA_OK) return AURA_ERR_NOMEM;
+            z->lit[nl++] = b[p];
+            run++;
+            p++;
+            continue;
+        }
         for (int step = 0; step < 2 && p + 1 < c1; step++) { /* lazy: the next position's best, against this one's */
             lz_insert(z, b, p + 2, total);
             int64_t len2, code2;
             const int64_t gain2 = lz_best(z, b, p + 1, c1, total, rep, min_new, &len2, &code2);
             if (!len2 || gain2 <= gain + 4) break;
-            lit[nl++] = b[p]; /* this byte a literal; the match from the next */
+            if (nl >= z->cap_lit && lz_grow_lit(z, nl + 1) != AURA_OK) return AURA_ERR_NOMEM;
+            z->lit[nl++] = b[p]; /* this byte a literal; the match from the next */
             run++;
             p++;
             len = len2;
@@ -209,21 +282,23 @@ static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1,
             rep[1] = rep[0];
         }
         rep[0] = o;
-        ll[ns] = run;
-        ml[ns] = len - DICT_LZ_MIN;
-        of[ns] = code;
+        if (ns >= z->cap_seq && lz_grow_seq(z, ns + 1) != AURA_OK) return AURA_ERR_NOMEM;
+        z->ll[ns] = run;
+        z->ml[ns] = len - DICT_LZ_MIN;
+        z->of[ns] = code;
         ns++;
         run = 0;
         p += len;
     }
     lz_insert(z, b, c1, total);
-    ll[ns] = run;
+    z->ll[ns] = run;
     bw_uv(out, (uint64_t)ns);
     int rc = AURA_OK;
-    if (enc_lane_int(out, ll, NULL, 0, NULL, 1, ns + 1, 0, profile) < 0 || enc_lane_int(out, ml, NULL, 0, NULL, 1, ns, 0, profile) < 0 ||
-        enc_lane_int(out, of, NULL, 0, NULL, 1, ns, 0, profile) < 0 || enc_lane_int(out, lit, NULL, 0, NULL, 1, nl, 0, profile) < 0)
+    if (enc_lane_int(out, z->ll, NULL, 0, NULL, 1, ns + 1, 0, profile) < 0 ||
+        enc_lane_int(out, z->ml, NULL, 0, NULL, 1, ns, 0, profile) < 0 ||
+        enc_lane_int(out, z->of, NULL, 0, NULL, 1, ns, 0, profile) < 0 ||
+        enc_lane_int(out, z->lit, NULL, 0, NULL, 1, nl, 0, profile) < 0)
         rc = out->err ? out->err : AURA_ERR_NOMEM;
-    free(ll); free(ml); free(of); free(lit);
     return rc;
 }
 
@@ -232,10 +307,17 @@ static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
     int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL, *zeros = NULL;
     int64_t bv_cap = 0;
     int rc = AURA_OK;
-    LZState z = {NULL, NULL, 0, 0, LZ_DEPTH[profile <= 2 ? profile : 1]};
+    LZState z;
+    memset(&z, 0, sizeof z);
+    z.depth = LZ_DEPTH[profile <= 2 ? profile : 1];
     int64_t *head0 = NULL; /* the chain's heads at a chunk's start (two parses of it) */
+    int64_t chosen_min_new = 0; /* default profile: chosen on first LZ chunk and reused on later chunks */
     if (z.depth && d->nbytes >= 1024) { /* byte mode 2 is worth a try */
-        z.window = d->nbytes < LZ_WINDOW ? d->nbytes : LZ_WINDOW;
+        int64_t win = 1024;
+        while (win < d->nbytes && win < LZ_WINDOW) win <<= 1;
+        if (win > LZ_WINDOW) win = LZ_WINDOW;
+        z.window = win;
+        z.wmask = (uint64_t)(win - 1);
         z.head = (int64_t *)calloc((size_t)1 << LZ_HASH_BITS, sizeof(int64_t));
         z.chain = (int32_t *)malloc(sizeof(int32_t) * (size_t)z.window);
         head0 = (int64_t *)malloc(sizeof(int64_t) << LZ_HASH_BITS);
@@ -262,7 +344,7 @@ static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
             if (n > 0) {
                 const uint8_t *pv = d->bytes + d->offs[id - 1];
                 int64_t m = len < prev_len ? len : prev_len;
-                while (p < m && pv[p] == e[p]) p++;
+                p = lz_match_len(pv, e, m);
             }
             pre[n]  = p;
             dlen[n] = len - prev_len;
@@ -270,78 +352,128 @@ static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
             prev_len = len;
             n++;
         }
-        if (sb > bv_cap) {
-            int64_t *n0 = (int64_t *)realloc(bv0, sizeof(int64_t) * (size_t)sb);
-            if (n0) bv0 = n0;
-            int64_t *n1 = (int64_t *)realloc(bv1, sizeof(int64_t) * (size_t)sb);
-            if (n1) bv1 = n1;
-            if (!n0 || !n1) { rc = AURA_ERR_NOMEM; goto out; }
-            bv_cap = sb;
-        }
-        uint32_t cnt0[256] = {0}, cnt1[512] = {0};
-        int64_t k = 0;
-        for (int64_t j = 0; j < n; j++) {
-            const uint8_t *e  = d->bytes + d->offs[i + j];
-            const uint8_t *pv = j ? d->bytes + d->offs[i + j - 1] : NULL;
-            int64_t len = d->offs[i + j + 1] - d->offs[i + j];
-            int64_t pl  = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
-            for (int64_t q = pre[j]; q < len; q++, k++) {
-                uint8_t b0 = e[q];
-                int64_t d1 = (int64_t)b0 - (q < pl ? (int64_t)pv[q] : 0);
-                bv0[k] = b0;
-                bv1[k] = d1;
-                cnt0[b0]++;
-                cnt1[d1 + 255]++;
-            }
-        }
-        lw0.len = lw1.len = 0;
-        int try0 = 1, try1 = 1;
-        if (sb >= 4096 && profile != AURA_PROFILE_SMALL) {
-            double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
-            for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
-            for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
-            double h0 = tot - s0, h1 = tot - s1;
-            if (h0 < h1 * 0.97) try1 = 0;
-            else if (h1 < h0 * 0.97) try0 = 0;
-        }
-        if ((try0 && enc_lane_int(&lw0, bv0, NULL, 0, NULL, 1, sb, 0, profile) < 0) ||
-            (try1 && enc_lane_int(&lw1, bv1, NULL, 0, NULL, 1, sb, 0, profile) < 0)) {
-            rc = lw0.err ? lw0.err : lw1.err ? lw1.err : AURA_ERR_NOMEM;
-            goto out;
-        }
-        int mode = !try0 ? 1 : (!try1 ? 0 : (lw1.len < lw0.len));
-        /* byte mode 2 when its sequences (and a prefix lane of zeros) take fewer bytes than the suffix lane and the
-           front coding's prefix lane */
+        /* Try byte mode 2 (LZ) first when eligible: when it clearly beats any possible order-0 / RLE byte lane,
+           skip allocating bv0/bv1 and running enc_lane_int on millions of raw bytes. */
         const int64_t c0 = d->offs[i], c1 = d->offs[i + n];
+        int has_lz = 0, lz_auto_win = 0;
+        lz.len = lz2.len = pz.len = pl.len = lw0.len = lw1.len = 0;
         if (z.depth && c1 - c0 >= 256) {
-            /* two shortest matches from a new offset, the smaller chunk kept: a short match from far away costs about
-               what its bytes cost as literals, and it moves the repeat offsets away from where the next matches are
-               (text that repeats whole earlier entries field by field gains from the longer minimum, other text
-               from the shorter: which one is a property of the data) */
-            lz.len = lz2.len = pz.len = pl.len = 0;
-            /* the second parse starts from the chain as the first found it (the heads restored; the chunk's positions
-               go in again as the parse moves, so no lookup walks over positions ahead of it) */
-            const int64_t next0 = z.next;
-            memcpy(head0, z.head, sizeof(int64_t) << LZ_HASH_BITS);
-            const int lz1rc = lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[0], &lz);
-            memcpy(z.head, head0, sizeof(int64_t) << LZ_HASH_BITS);
-            z.next = next0;
-            if (lz1rc != AURA_OK ||
-                lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[1], &lz2) != AURA_OK ||
-                enc_lane_int(&pz, zeros, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
-                enc_lane_int(&pl, pre, NULL, 0, NULL, 1, n, 0, profile) < 0) {
-                rc = lz.err ? lz.err : lz2.err ? lz2.err : AURA_ERR_NOMEM;
+            has_lz = 1;
+            const int try_both = (profile == AURA_PROFILE_SMALL) || (chosen_min_new == 0);
+            if (try_both) {
+                const int64_t next0 = z.next;
+                memcpy(head0, z.head, sizeof(int64_t) << LZ_HASH_BITS);
+                const int lz1rc = lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[0], &lz);
+                memcpy(z.head, head0, sizeof(int64_t) << LZ_HASH_BITS);
+                z.next = next0;
+                if (lz1rc != AURA_OK ||
+                    lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[1], &lz2) != AURA_OK) {
+                    rc = lz.err ? lz.err : lz2.err ? lz2.err : AURA_ERR_NOMEM;
+                    goto out;
+                }
+                if (lz2.len < lz.len) {
+                    BufW t = lz; lz = lz2; lz2 = t;
+                    chosen_min_new = LZ_MIN_NEW[1];
+                } else {
+                    chosen_min_new = LZ_MIN_NEW[0];
+                }
+                if (profile != AURA_PROFILE_SMALL) { free(head0); head0 = NULL; }
+            } else {
+                if (lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, chosen_min_new, &lz) != AURA_OK) {
+                    rc = lz.err ? lz.err : AURA_ERR_NOMEM;
+                    goto out;
+                }
+            }
+            if (enc_lane_int(&pz, zeros, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+                rc = pz.err ? pz.err : AURA_ERR_NOMEM;
                 goto out;
             }
-            if (lz2.len < lz.len) { BufW t = lz; lz = lz2; lz2 = t; }
-            if (pz.len + lz.len < pl.len + (mode ? lw1.len : lw0.len)) mode = 2;
         } else if (z.depth) {
             lz_insert(&z, d->bytes, c1, d->nbytes); /* the next chunks' matches may reach back into these bytes */
         }
+
+        /* Lightweight histogram + run-count pass (no bv0/bv1 allocation yet) */
+        uint32_t cnt0[256] = {0}, cnt1[512] = {0};
+        int64_t runs0 = 0, runs1 = 0;
+        int32_t prev0 = -1, prev1 = -1000;
+        if (has_lz && sb >= 4096 && profile != AURA_PROFILE_SMALL) {
+            for (int64_t j = 0; j < n; j++) {
+                const uint8_t *e  = d->bytes + d->offs[i + j];
+                const uint8_t *pv = j ? d->bytes + d->offs[i + j - 1] : NULL;
+                int64_t len = d->offs[i + j + 1] - d->offs[i + j];
+                int64_t p_l = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
+                for (int64_t q = pre[j]; q < len; q++) {
+                    int32_t b0 = (int32_t)e[q];
+                    int32_t d1 = b0 - (q < p_l ? (int32_t)pv[q] : 0);
+                    cnt0[b0]++;
+                    cnt1[d1 + 255]++;
+                    if (b0 != prev0) { runs0++; prev0 = b0; }
+                    if (d1 != prev1) { runs1++; prev1 = d1; }
+                }
+            }
+            double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
+            for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
+            for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
+            double h0_bytes = (tot - s0) / 8.0, h1_bytes = (tot - s1) / 8.0;
+            double lb0 = h0_bytes < (double)runs0 ? h0_bytes : (double)runs0;
+            double lb1 = h1_bytes < (double)runs1 ? h1_bytes : (double)runs1;
+            double lb = lb0 < lb1 ? lb0 : lb1;
+            if ((double)(pz.len + lz.len) < lb * 0.75) lz_auto_win = 1;
+        }
+
+        int mode = 2;
+        if (!lz_auto_win) {
+            if (sb > bv_cap) {
+                int64_t *n0 = (int64_t *)realloc(bv0, sizeof(int64_t) * (size_t)sb);
+                if (n0) bv0 = n0;
+                int64_t *n1 = (int64_t *)realloc(bv1, sizeof(int64_t) * (size_t)sb);
+                if (n1) bv1 = n1;
+                if (!n0 || !n1) { rc = AURA_ERR_NOMEM; goto out; }
+                bv_cap = sb;
+            }
+            memset(cnt0, 0, sizeof cnt0);
+            memset(cnt1, 0, sizeof cnt1);
+            int64_t k = 0;
+            for (int64_t j = 0; j < n; j++) {
+                const uint8_t *e  = d->bytes + d->offs[i + j];
+                const uint8_t *pv = j ? d->bytes + d->offs[i + j - 1] : NULL;
+                int64_t len = d->offs[i + j + 1] - d->offs[i + j];
+                int64_t p_l = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
+                for (int64_t q = pre[j]; q < len; q++, k++) {
+                    uint8_t b0 = e[q];
+                    int64_t d1 = (int64_t)b0 - (q < p_l ? (int64_t)pv[q] : 0);
+                    bv0[k] = b0;
+                    bv1[k] = d1;
+                    cnt0[b0]++;
+                    cnt1[d1 + 255]++;
+                }
+            }
+            int try0 = 1, try1 = 1;
+            if (sb >= 4096 && profile != AURA_PROFILE_SMALL) {
+                double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
+                for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
+                for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
+                double h0 = tot - s0, h1 = tot - s1;
+                if (h0 < h1 * 0.97) try1 = 0;
+                else if (h1 < h0 * 0.97) try0 = 0;
+            }
+            if ((try0 && enc_lane_int(&lw0, bv0, NULL, 0, NULL, 1, sb, 0, profile) < 0) ||
+                (try1 && enc_lane_int(&lw1, bv1, NULL, 0, NULL, 1, sb, 0, profile) < 0)) {
+                rc = lw0.err ? lw0.err : lw1.err ? lw1.err : AURA_ERR_NOMEM;
+                goto out;
+            }
+            mode = !try0 ? 1 : (!try1 ? 0 : (lw1.len < lw0.len));
+            if (enc_lane_int(&pl, pre, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+                rc = pl.err ? pl.err : AURA_ERR_NOMEM;
+                goto out;
+            }
+            if (has_lz && pz.len + lz.len < pl.len + (mode ? lw1.len : lw0.len)) mode = 2;
+        }
         bw_uv(&body, (uint64_t)n);
         bw_u8(&body, (uint8_t)mode);
-        if (enc_lane_int(&body, mode == 2 ? zeros : pre, NULL, 0, NULL, 1, n, 0, profile) < 0 ||
-            enc_lane_int(&body, dlen, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+        if (mode == 2) bw_bytes(&body, pz.data, pz.len);
+        else bw_bytes(&body, pl.data, pl.len);
+        if (enc_lane_int(&body, dlen, NULL, 0, NULL, 1, n, 0, profile) < 0) {
             rc = body.err ? body.err : AURA_ERR_NOMEM;
             goto out;
         }
@@ -372,7 +504,7 @@ static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
 out:
     free(body.data); free(lw0.data); free(lw1.data); free(lz.data); free(lz2.data); free(pz.data); free(pl.data);
     free(pre); free(dlen); free(bv0); free(bv1); free(zeros);
-    free(z.head); free(z.chain); free(head0);
+    free(z.head); free(z.chain); free(z.ll); free(z.ml); free(z.of); free(z.lit); free(head0);
     return rc;
 }
 
@@ -597,46 +729,52 @@ static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
 }
 
 /* Append any newly interned dictionary entries to the sibling journal (<tmp>.dict) and flush it so every
-   block flushed afterwards can be recovered by aura_repair if the writer is killed before finish. */
+   block flushed afterwards can be recovered by aura_repair if the writer is killed before finish. Records are
+   chunked at ~4 MiB so a single huge batch never buffers the entire dictionary in RAM. */
 static int writer_log_dicts(AuraWriter *w) {
     if (!w->dict_fp) return AURA_OK;
+    enum { DICT_LOG_CHUNK = 4 << 20 };
     int wrote = 0;
     BufW pay = {0};
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
         if (!col_has_dict(&w->schema.columns[i])) continue;
         const WDict *d = &w->dicts[i];
-        const int64_t first = w->dict_logged[i];
-        if (d->count <= first) continue;
-        const int64_t cnt = d->count - first;
-        pay.len = 0;
-        pay.err = 0;
-        for (int64_t id = first; id < d->count; id++) {
-            const int64_t elen = d->offs[id + 1] - d->offs[id];
-            bw_uv(&pay, (uint64_t)elen);
-            if (elen) bw_bytes(&pay, d->bytes + d->offs[id], elen);
+        int64_t first = w->dict_logged[i];
+        while (first < d->count) {
+            pay.len = 0;
+            pay.err = 0;
+            int64_t id = first;
+            while (id < d->count && (id == first || pay.len < DICT_LOG_CHUNK)) {
+                const int64_t elen = d->offs[id + 1] - d->offs[id];
+                bw_uv(&pay, (uint64_t)elen);
+                if (elen) bw_bytes(&pay, d->bytes + d->offs[id], elen);
+                id++;
+            }
+            if (pay.err) { free(pay.data); return pay.err; }
+            const int64_t cnt = id - first;
+            uint8_t hdr[22];
+            memcpy(hdr, "DR01", 4);
+            hdr[4] = (uint8_t)i; hdr[5] = (uint8_t)(i >> 8);
+            const uint32_t ufirst = (uint32_t)first, ucnt = (uint32_t)cnt;
+            hdr[6]  = (uint8_t)ufirst;        hdr[7]  = (uint8_t)(ufirst >> 8);
+            hdr[8]  = (uint8_t)(ufirst >> 16); hdr[9]  = (uint8_t)(ufirst >> 24);
+            hdr[10] = (uint8_t)ucnt;          hdr[11] = (uint8_t)(ucnt >> 8);
+            hdr[12] = (uint8_t)(ucnt >> 16);  hdr[13] = (uint8_t)(ucnt >> 24);
+            const uint64_t plen = (uint64_t)pay.len;
+            for (int b = 0; b < 8; b++) hdr[14 + b] = (uint8_t)(plen >> (8 * b));
+            uint32_t crc = aura_crc32(hdr, 22, 0);
+            if (pay.len) crc = aura_crc32(pay.data, pay.len, crc);
+            uint8_t cbuf[4] = {(uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
+            if (fwrite(hdr, 1, 22, w->dict_fp) != 22 ||
+                (pay.len && fwrite(pay.data, 1, (size_t)pay.len, w->dict_fp) != (size_t)pay.len) ||
+                fwrite(cbuf, 1, 4, w->dict_fp) != 4) {
+                free(pay.data);
+                return AURA_ERR_IO;
+            }
+            first = id;
+            w->dict_logged[i] = first;
+            wrote = 1;
         }
-        if (pay.err) { free(pay.data); return pay.err; }
-        uint8_t hdr[22];
-        memcpy(hdr, "DR01", 4);
-        hdr[4] = (uint8_t)i; hdr[5] = (uint8_t)(i >> 8);
-        const uint32_t ufirst = (uint32_t)first, ucnt = (uint32_t)cnt;
-        hdr[6]  = (uint8_t)ufirst;        hdr[7]  = (uint8_t)(ufirst >> 8);
-        hdr[8]  = (uint8_t)(ufirst >> 16); hdr[9]  = (uint8_t)(ufirst >> 24);
-        hdr[10] = (uint8_t)ucnt;          hdr[11] = (uint8_t)(ucnt >> 8);
-        hdr[12] = (uint8_t)(ucnt >> 16);  hdr[13] = (uint8_t)(ucnt >> 24);
-        const uint64_t plen = (uint64_t)pay.len;
-        for (int b = 0; b < 8; b++) hdr[14 + b] = (uint8_t)(plen >> (8 * b));
-        uint32_t crc = aura_crc32(hdr, 22, 0);
-        if (pay.len) crc = aura_crc32(pay.data, pay.len, crc);
-        uint8_t cbuf[4] = {(uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
-        if (fwrite(hdr, 1, 22, w->dict_fp) != 22 ||
-            (pay.len && fwrite(pay.data, 1, (size_t)pay.len, w->dict_fp) != (size_t)pay.len) ||
-            fwrite(cbuf, 1, 4, w->dict_fp) != 4) {
-            free(pay.data);
-            return AURA_ERR_IO;
-        }
-        w->dict_logged[i] = d->count;
-        wrote = 1;
     }
     free(pay.data);
     if (wrote && fflush(w->dict_fp) != 0) return AURA_ERR_IO;
@@ -1694,12 +1832,19 @@ int aura_writer_finish(AuraWriter *w) {
         if (rc != AURA_OK) return rc;
     }
 
-    /* Dictionary section: one record per STR column and per text-form column, in column order */
+    /* Dictionary section: one record per STR column and per text-form column, in column order.
+       Interning is done, so drop all hash tables first and free each dictionary as soon as it is coded. */
+    for (uint32_t i = 0; i < w->schema.num_columns; i++) {
+        free(w->dicts[i].table);
+        w->dicts[i].table = NULL;
+        w->dicts[i].tmask = 0;
+    }
     uint64_t dict_offset = w->file_pos;
     BufW dw = {0};
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
         if (!col_has_dict(&w->schema.columns[i])) continue;
         int rc = wdict_encode(&w->dicts[i], &dw, w->schema.profile, &w->dict_lz);
+        wdict_free(&w->dicts[i]);
         if (rc != AURA_OK) { free(dw.data); return rc; }
     }
     if (dw.err) { free(dw.data); return dw.err; }

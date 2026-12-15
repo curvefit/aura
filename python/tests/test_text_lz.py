@@ -73,3 +73,65 @@ def test_a_version_11_file_does_not_take_byte_mode_2():
     b[4] = 11  # the header's checksum no longer holds: read without checks, the dictionary is refused
     with pytest.raises(Exception):
         aura.read_table(bytes(b), verify_crc=False)
+
+
+def test_multi_chunk_default_lz_and_one_batch_equivalence(tmp_path):
+    # > 8 MiB of structured JSON (spans multiple 4 MiB LZ chunks in default profile), plus nullable
+    # large_string, dictionary-encoded text, and wide fixed_size_binary (all exercised by tstage_borrow).
+    n = 12000
+    payloads = [
+        json.dumps({
+            "ch": "snapshot",
+            "seq": i,
+            "sym": f"SYM{i % 17}",
+            "items": [{"k": k, "p": f"{100 + k * 0.25:.2f}", "q": (i + k) % 97} for k in range(18)],
+        }, separators=(",", ":"))
+        for i in range(n)
+    ]
+    note = [None if i % 5 == 0 else f"note_{i % 31}" for i in range(n)]
+    dict_col = pa.array([None if i % 7 == 0 else f"grp_{i % 9}" for i in range(n)], type=pa.string()).dictionary_encode()
+    fixed32 = pa.array([None if i % 11 == 0 else bytes([i % 251]) * 32 for i in range(n)], type=pa.binary(32))
+    t = pa.table({
+        "ts": pa.array(np.arange(n, dtype=np.int64) * 100),
+        "payload": pa.array(payloads, type=pa.large_string()),
+        "note": pa.array(note, type=pa.string()),
+        "grp": dict_col,
+        "blob32": fixed32,
+    })
+
+    # One-shot single RecordBatch (uses AURA_W_ONE_BATCH + tstage_borrow)
+    rb = t.combine_chunks().to_batches()[0]
+    one_bytes = aura.write_bytes(rb)
+    assert one_bytes[4] == 12
+    assert_tables_identical(aura.read_table(one_bytes), t)
+
+    # Multi-chunk Table (4 chunks) matches one-shot byte-for-byte
+    chunked = pa.concat_tables([t.slice(i, 3000) for i in range(0, n, 3000)])
+    chunked_bytes = aura.write_bytes(chunked)
+    assert chunked_bytes == one_bytes
+
+    # Streaming Writer across batches also matches byte-for-byte
+    with aura.Writer(None) as w:
+        w.write(t.slice(0, 4500))
+        w.write(t.slice(4500, n - 4500))
+        stream_bytes = w.finish()
+    assert stream_bytes == one_bytes
+
+    # Empty table with one-shot path round-trips cleanly
+    empty_t = t.slice(0, 0)
+    empty_b = aura.write_bytes(empty_t)
+    assert_tables_identical(aura.read_table(empty_b), empty_t)
+
+    # Second write on an AURA_W_ONE_BATCH writer is refused cleanly
+    w_one = aura.Writer(None, _one_batch=True)
+    try:
+        w_one.write(t.slice(0, 10))
+        with pytest.raises(ValueError, match="AURA_W_ONE_BATCH"):
+            w_one.write(t.slice(10, 10))
+    finally:
+        w_one.close()
+
+    # Large unique dictionary (> 8 MiB) written to a file exercises chunked 4 MiB DR01 journal records
+    out_file = str(tmp_path / "big_json.aura")
+    aura.write(out_file, rb)
+    assert_tables_identical(aura.read_table(out_file), t)

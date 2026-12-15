@@ -1044,3 +1044,71 @@ fn handcrafted_hostile_records() {
     );
     assert!(f.query().columns(&["ts"]).finish().is_ok());
 }
+
+#[test]
+fn one_batch_zero_copy_matches_streaming_and_multi_chunk_lz() {
+    // > 8 MiB of structured JSON spanning multiple 4 MiB LZ chunks
+    let n = 10_000usize;
+    let ts: Vec<i64> = (0..n as i64).map(|i| 1_700_000_000_000 + i * 100).collect();
+    let payloads: Vec<String> = (0..n)
+        .map(|i| {
+            let mut s = format!("{{\"seq\":{i},\"sym\":\"SYM{}\",\"items\":[", i % 13);
+            for k in 0..20 {
+                if k > 0 {
+                    s.push(',');
+                }
+                s.push_str(&format!(
+                    "{{\"k\":{k},\"p\":\"{:.2}\",\"q\":{}}}",
+                    100.0 + k as f64 * 0.25,
+                    (i + k) % 97
+                ));
+            }
+            s.push_str("]}");
+            s
+        })
+        .collect();
+    let batch = Batch::new(vec![
+        ("ts", Column::Int64(ts.clone())),
+        (
+            "payload",
+            Column::strings(payloads.iter().map(String::as_str)),
+        ),
+    ])
+    .unwrap();
+
+    // One-shot write_to_vec (uses AURA_W_ONE_BATCH + tstage_borrow)
+    let one = aura::write_to_vec(&batch).unwrap();
+    assert_eq!(one[4], 12, "multi-chunk JSON should use byte mode 2 (v12)");
+
+    // Streaming Writer across two batches must match byte-for-byte
+    let b1 = Batch::new(vec![
+        ("ts", Column::Int64(ts[..4_000].to_vec())),
+        (
+            "payload",
+            Column::strings(payloads[..4_000].iter().map(String::as_str)),
+        ),
+    ])
+    .unwrap();
+    let b2 = Batch::new(vec![
+        ("ts", Column::Int64(ts[4_000..].to_vec())),
+        (
+            "payload",
+            Column::strings(payloads[4_000..].iter().map(String::as_str)),
+        ),
+    ])
+    .unwrap();
+    let mut w = Writer::open_memory(&aura::WriteOptions::new()).unwrap();
+    w.write_batch(&b1).unwrap();
+    w.write_batch(&b2).unwrap();
+    let streamed = w.finish_into_vec().unwrap();
+    assert_eq!(one, streamed);
+
+    // Bit-exact round-trip check
+    let f = File::from_bytes(one).unwrap();
+    let got = f.query().finish().unwrap();
+    assert_eq!(got.parent_rows(), n);
+    let col = got.column("payload").unwrap();
+    for (i, want) in payloads.iter().enumerate() {
+        assert_eq!(col.str_at(i).unwrap(), want.as_str(), "row {i}");
+    }
+}

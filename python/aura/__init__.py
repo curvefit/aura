@@ -87,6 +87,7 @@ from ._core import (
     AURA_W_DISCOVER,
     AURA_W_NO_DISCOVER,
     AURA_W_NO_TIME,
+    AURA_W_ONE_BATCH,
     BOOK_NO_SNAPSHOT,
     BOOK_NO_TIME,
     EVIDENCE_NAME,
@@ -416,6 +417,7 @@ class Writer:
         relations: Mapping[str, Any] | None = None,
         discover: bool | None = None,
         _roles: Sequence[tuple[int, str | None, Any]] | None = None,
+        _one_batch: bool = False,
     ) -> None:
         self._lib = load_lib()
         self.report: dict[str, Any] | None = None
@@ -464,6 +466,8 @@ class Writer:
         if _roles is not None:  # write_book: a book, with the roles the caller stated
             opt.flags |= AURA_W_BOOK
             rels += [(AURA_REL_ROLE, code, col, vals, None, None) for code, col, vals in _roles]
+        elif _one_batch and not fold:
+            opt.flags |= AURA_W_ONE_BATCH
         if relations:
             rels += _relations(self._lib, relations)
         rel = (AuraRelationC * max(len(rels), 1))()
@@ -818,7 +822,9 @@ def _write_impl(path: Any, data: Any, report: bool = False, **options: Any) -> A
     lib = load_lib()
     work0 = (ctypes.c_uint64 * 4)()  # aura_plan_work fills four counters
     lib.aura_plan_work(work0)
-    w = Writer(path, **options)
+    arrow = T.arrow_batch_info(data)
+    one_batch = (arrow is None or arrow[4] is None) and not options.get("fold") and options.get("_roles") is None
+    w = Writer(path, _one_batch=one_batch, **options)
     try:
         w.write(data)
         out = w.finish()
