@@ -2003,7 +2003,12 @@ def _scan_blocks(source: Any, cols: list[str] | None, start: Any, end: Any, wher
                     else:
                         out[f"_{gn}_count"] = r.counts(g)
             if as_arrow and not levels:
-                yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
+                nn = {o.name.decode("utf-8", errors="replace") for o in r.cols if o.type.not_null and not o.list_size}
+                if nn:
+                    schema = pa.schema([pa.field(k, v.type, nullable=k not in nn) for k, v in out.items()])
+                    yield pa.RecordBatch.from_arrays(list(out.values()), schema=schema)
+                else:
+                    yield pa.RecordBatch.from_arrays(list(out.values()), names=list(out.keys()))
             else:
                 yield out
     finally:
