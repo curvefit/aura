@@ -3618,9 +3618,9 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
 }
 
 /* A read of the blocks [lo, hi) of the window (the rows a filter keeps: keep, one byte per row of the same read
-   without it, NULL = all) */
+   without it, NULL = all; blk_allow, when non-NULL, has one byte per file block: 0 skips the block via key stats) */
 static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_t *keep, int64_t nkeep, int64_t lo,
-                     int64_t hi, AuraResult **out) {
+                     int64_t hi, const uint8_t *blk_allow, AuraResult **out) {
     *out = NULL;
     ReadPlan P;
     int64_t b0, b1;
@@ -3629,9 +3629,13 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     if (b0 < lo) b0 = lo;
     if (b1 > hi) b1 = hi;
     if (b1 < b0) b1 = b0;
+    if (blk_allow) {
+        while (b0 < b1 && !blk_allow[b0]) b0++;
+        while (b1 > b0 && !blk_allow[b1 - 1]) b1--;
+    }
     if (P.o.view == AURA_VIEW_DEPTH) { rc = read_depth(&P, b0, b1, out); plan_free(&P); return rc; }
     const AuraSchema *s = &f->schema;
-    if (P.o.view == AURA_VIEW_TABLE && book_layout(f) == 2 && !P.W.active && !keep && b1 > b0 &&
+    if (P.o.view == AURA_VIEW_TABLE && book_layout(f) == 2 && !P.W.active && !keep && !blk_allow && b1 > b0 &&
         s->num_groups == 2 && s->num_derived > 0) {
         int has_level = 0, can_fuse = 1;
         for (uint32_t k = 0; k < P.ncols && can_fuse; k++) {
@@ -3677,7 +3681,8 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
         const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && book_layout(f) != 2;
         rc = dec_init(&t, s->num_columns, s->num_groups);
         if (rc == AURA_OK && (P.W.active || flat))
-            rc = dec_read(f, b0, b1, NULL, &tm, P.o.out_flags, 0, P.o.nthreads, P.o.verify_crc, NULL, 0, &t);
+            rc = dec_read(f, b0, b1, blk_allow ? blk_allow + b0 : NULL, &tm, P.o.out_flags, 0, P.o.nthreads,
+                          P.o.verify_crc, NULL, 0, &t);
         run = (uint8_t *)calloc((size_t)(b1 - b0), 1);
         keep2 = (uint8_t *)malloc((size_t)(nkeep ? nkeep : 1));
         if (rc == AURA_OK && (!run || !keep2)) rc = AURA_ERR_NOMEM;
@@ -3695,6 +3700,7 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
                 }
             }
             for (int64_t b = b0; b < b1 && rc == AURA_OK; b++) {
+                if (blk_allow && !blk_allow[b]) continue;
                 int64_t pr = f->blocks[b].parent_rows, take = 0;
                 for (int64_t m = 0; m < pr; m++, row++) {
                     if (pk && !pk[row]) continue;
@@ -3722,11 +3728,20 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
        empty-row injection, axis-1 (level) columns still emit directly without repeating so they can use bitmaps. */
     const int empty_rows = P.o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
     int bitmaps = 0;
-    if (!P.W.active && !keep && !(P.o.out_flags & AURA_OUT_NULL_BYTES)) {
+    if (!P.W.active && !keep && !blk_allow && !(P.o.out_flags & AURA_OUT_NULL_BYTES)) {
         if (!(P.o.view == AURA_VIEW_TABLE && s->num_groups)) bitmaps = blocks_aligned(f, b0, b1);
         else if (book_layout(f) != 2 && !empty_rows) bitmaps = blocks_aligned(f, b0, b1) & 2;
     }
     if (rc == AURA_OK && !run && b1 > b0) rc = window_runs(f, &P.W, b0, b1, &run);
+    if (rc == AURA_OK && blk_allow && b1 > b0) {
+        if (!run) {
+            run = (uint8_t *)malloc((size_t)(b1 - b0));
+            if (!run) rc = AURA_ERR_NOMEM;
+            else memcpy(run, blk_allow + b0, (size_t)(b1 - b0));
+        } else {
+            for (int64_t b = b0; b < b1; b++) run[b - b0] &= blk_allow[b];
+        }
+    }
     /* Full read without window or filter: claim one contiguous backing slab for the entire result first, before
        decoding allocates any smaller scratch buffers (keeps mimalloc from purging previously hot large arenas
        and reduces allocator calls and VMA splits from O(ncols) to 1). */
@@ -3950,7 +3965,7 @@ static int read_row_list_empty(const AuraFile *f, const AuraReadOptions *opt, Au
     AuraReadOptions o2 = *opt;
     o2.rows = NULL;
     o2.nrows = 0;
-    rc = read_rows(f, &o2, keep, total, 0, INT64_MAX, out);
+    rc = read_rows(f, &o2, keep, total, 0, INT64_MAX, NULL, out);
     free(keep);
     return rc;
 }
@@ -4153,14 +4168,28 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     *out = NULL;
     g_last_error[0] = 0;
     if (opt && opt->rows) return read_row_list(f, opt, out);
-    if (!opt || !opt->nwhere) return read_rows(f, opt, NULL, 0, 0, INT64_MAX, out);
-    /* the filter columns first; then the wanted columns of the blocks that keep a row */
+    if (!opt || !opt->nwhere) return read_rows(f, opt, NULL, 0, 0, INT64_MAX, NULL, out);
+    /* the filter columns first (pruned by block-directory key stats when present); then the wanted columns of the
+       blocks that keep a row */
     RowFilter *F = NULL;
-    uint8_t *mask = NULL;
+    uint8_t *mask = NULL, *blk_allow = NULL;
     int64_t n = 0, kept = 0;
     int rc = filter_open(f, opt, &F);
-    if (rc == AURA_OK) rc = filter_rows(F, 0, INT64_MAX, &mask, &n, &kept);
-    if (rc == AURA_OK) rc = read_rows(f, opt, kept == n ? NULL : mask, n, 0, INT64_MAX, out);
+    if (rc == AURA_OK && f->nkey_cols > 0 && f->nblocks > 0) {
+        blk_allow = (uint8_t *)malloc((size_t)f->nblocks);
+        if (!blk_allow) rc = AURA_ERR_NOMEM;
+        else {
+            int any_skip = 0;
+            for (int64_t b = 0; b < f->nblocks; b++) {
+                blk_allow[b] = (uint8_t)filter_block_may_match(F, b);
+                if (!blk_allow[b]) any_skip = 1;
+            }
+            if (!any_skip) { free(blk_allow); blk_allow = NULL; }
+        }
+    }
+    if (rc == AURA_OK) rc = filter_rows(F, 0, INT64_MAX, blk_allow, &mask, &n, &kept);
+    if (rc == AURA_OK) rc = read_rows(f, opt, kept == n ? NULL : mask, n, 0, INT64_MAX, blk_allow, out);
+    free(blk_allow);
     free(mask);
     filter_free(F);
     return rc;
@@ -4200,7 +4229,8 @@ static int scan_build_block(const AuraScan *s, int64_t b, AuraResult **out) {
     uint8_t *mask = NULL;
     int64_t n = 0, kept = 0;
     if (s->P.flt) {
-        int rc = filter_rows(s->P.flt, b, b + 1, &mask, &n, &kept);
+        if (!filter_block_may_match(s->P.flt, b)) return AURA_OK;
+        int rc = filter_rows(s->P.flt, b, b + 1, NULL, &mask, &n, &kept);
         if (rc != AURA_OK) return rc;
         if (kept == 0) { free(mask); return AURA_OK; }
     }

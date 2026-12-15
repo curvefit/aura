@@ -1,16 +1,17 @@
-# Aura File Format Specification (Format 1.1, wire versions 11 and 12)
+# Aura File Format Specification (Format 1.2, wire versions 11, 12 and 13)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 11`, `AURA_VERSION_MAX 12`, `AURA_FORMAT_STR "1.0"`, `AURA_FORMAT_MAX_STR "1.1"` in
-`csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 11`, `AURA_VERSION_11 12`, `AURA_VERSION_MAX 13`, `AURA_FORMAT_STR "1.0"`,
+`AURA_FORMAT_MAX_STR "1.2"` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
 **Compatibility guarantee:** Format 1.0 (wire version 11) is the first stable format. Every future Aura release
-will remain able to read valid Format 1.0 files. Pre-1.0 files (wire versions 1 to 10) are refused. Format 1.1
-(wire version 12) adds features a file uses only when its data needs them (section 10 lists them); a writer gives
-every other file the version byte 11, so a Format 1.0 reader reads it, and refuses (`AURA_ERR_VERSION`) a file of
-version 12 instead of misreading it.
+will remain able to read valid Format 1.0, 1.1 and 1.2 files. Pre-1.0 files (wire versions 1 to 10) are refused.
+Format 1.1 (wire version 12) and Format 1.2 (wire version 13) add features a file uses only when its data or
+caller asks for them (section 10 lists them); a writer gives every file the lowest version byte that covers its
+features (`11` for plain files, `12` for Format 1.1 features, `13` for Format 1.2 features), so older readers read
+every file that does not use newer features and refuse (`AURA_ERR_VERSION`) files that do instead of misreading them.
 
 Sections 1 to 8 and 10 define the core format. Section 9 is empty: no binding stores metadata of its own (an
 order book's roles are part of the column descriptions, 7.9).
@@ -285,7 +286,7 @@ contain `.aura-tmp-` are such leftovers and are not Aura files.
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0), or `12` (`AURA_VERSION_MAX`, Format 1.1) when the file uses a feature of Format 1.1 (10) |
+| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0), `12` (`AURA_VERSION_11`, Format 1.1) when the file uses a Format 1.1 feature, or `13` (`AURA_VERSION_MAX`, Format 1.2) when the file uses a Format 1.2 feature (10) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the plan text and the header together (they start at offset 528, after the notes area) |
@@ -314,7 +315,8 @@ book: <what the rows say about a book>     (only for a book that is not one of l
 plan: <columns per predictor, as "2 raw, 2 step, 1 diff"> (its text follows this block)
 ```
 
-A file of version 12 has `file: Aura columnar market data, format 1.1 (v12)` as its first line.
+A file of version 12 has `file: Aura columnar market data, format 1.1 (v12)` as its first line, and a file of
+version 13 has `file: Aura columnar market data, format 1.2 (v13)`.
 
 The notes area is information only:
 
@@ -453,6 +455,11 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     book with a role-`10` column has exactly one, exactly one role-`11` column and a `SNAP_CLEAR` column (7.10).
     `book_flags` has no bit but `0x01`, `0x02` and (Format 1.1) `0x04`, and is `0` without derived columns.
 21. Derived columns (7.9): as given there.
+22. Key statistics (Format 1.2, 3.7, 5.3): at most 8 (`AURA_MAX_KEY_COLS`) columns carry `AURA_COL_KEY_STATS` (`0x80`).
+    Each such column is on the parent axis (`axis == 0`), has none of `OMIT_WHEN_ZERO`, `F32` or `EXCEPTIONS`, has
+    `text_form == 0`, and is either an `INT64` column at `scale == 0` whose logical type is an integer (`INT8` ..
+    `UINT64`), `TIMESTAMP`, `DATE32`, `DATE64`, `TIME32`, `TIME64` or `DURATION`, or a `STR` column (dictionary text,
+    binary or non-16-byte fixed binary).
 
 `aura_schema_add_column` (the explicit-schema writer) gives a column the plain type of its kind: `INT64`
 (`DECIMAL` of width 8, precision 18 at a scale above 0), `FLOAT64`, `BOOL`, `FIXED_BINARY(16)`, `STRING`.
@@ -490,6 +497,7 @@ against the previous entry; both start from 0.
 | `min_ts_delta` | `sv` | `min_ts(b) - min_ts(b-1)` (wrapping), with `min_ts(-1) = 0` |
 | `ts_span` | `uv` | `max_ts(b) - min_ts(b)` (wrapping) |
 | `block_crc32` | `u32` | CRC-32 of the block bytes |
+| `key_stats` | per key column | Format 1.2: one record per column with `AURA_COL_KEY_STATS` (`0x80`), in stored column order (below) |
 
 With a time column, `min_ts` and `max_ts` are the smallest and largest stored values of that column in the
 block, compared as `int64` whatever the column's order (1.3), over the rows whose time is not null. A block
@@ -498,6 +506,33 @@ in which every time is null has `min_ts = INT64_MAX` and `max_ts = INT64_MIN`: a
 row with its stored fill value, 4.4; their ranges can only be wider than the block's times, so a reader
 still selects every block it should.) Without a time column both are 0, and a time window
 refuses a time bound (`AURA_ERR_ARGS`). A row whose time is null is in no time range.
+
+**Per-block key statistics (Format 1.2, version 13).** When one or more columns carry `AURA_COL_KEY_STATS`
+(at most 8, 3.4 item 22), each directory entry is immediately followed by one record per such column in stored
+column order. A column's domain is ordered as unsigned `uint64` when its logical type is `UINT64` or its physical
+kind is `STR` (dictionary ids in `[0, count)`), and as signed `int64` otherwise (`INT8` .. `INT64`, `UINT8` ..
+`UINT32`, `TIMESTAMP`, `DATE32`, `DATE64`, `TIME32`, `TIME64`, `DURATION`). Each record starts with a `u8` tag:
+
+- bit 0 (`0x01`): `has_null` — the block holds at least one null in this column (valid only when `AURA_COL_NULLABLE`
+  is set).
+- bit 1 (`0x02`): `is_range` — `0` for an exact sorted set of distinct non-null values, `1` for an inclusive
+  `[min, max]` range.
+- bits 2..7 (`tag >> 2`): `count` — number of distinct non-null values in the set (`0 ..= 32`, `AURA_KEY_SET_MAX`)
+  when `is_range == 0`; must be `0` when `is_range == 1`.
+
+Payload after `tag` (values written as `uv` in unsigned order, `sv` in signed order):
+
+- `is_range == 0` and `count == 0`: no payload bytes (an empty block, or a block where every row is null, in which
+  case `has_null` must be `1` when `parent_rows > 0`).
+- `is_range == 0` and `1 <= count <= 32`: `v[0]` (`uv` or `sv`), followed by `count - 1` strictly-increasing gaps
+  `gap` (`uv`), where `v[j] = v[j - 1] + gap + 1` in the column's order without overflow (and `< count` of the
+  column's dictionary for `STR`).
+- `is_range == 1`: `min` (`uv` or `sv`), followed by `span` (`uv`), where `max = min + span` in the column's order
+  without overflow (and `< count` of the column's dictionary for `STR`).
+
+For an empty block (`parent_rows == 0`), `tag` must be `0`. The reference writer emits the exact set whenever a
+block holds at most 32 distinct non-null values and switches to `[min, max]` above 32. Readers validate every rule
+above at open (`AURA_ERR_CORRUPT`) and use these records to skip non-matching blocks under `where` predicates (11.7).
 
 Parent and child row offsets of a block are the sums of `parent_rows` and `child_rows` of the blocks
 before it.
@@ -989,6 +1024,7 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 | `0x10` | `AURA_COL_SNAP_CLEAR` | Marks the snapshot column: a non-zero value starts a book snapshot (7.7) and feeds `DEPTH8`. |
 | `0x20` | `AURA_COL_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` column keeps values off its grid bit for bit; an `INT64` column keeps 128-bit values beyond `int64`. |
 | `0x40` | `AURA_COL_F32` | An `INT64` column of float32 bit patterns (unsigned 32-bit values; the writer refuses others). `FLOAT_EXPR` reads them as float32. |
+| `0x80` | `AURA_COL_KEY_STATS` | Format 1.2: record per-block key statistics (exact set of up to 32 distinct values, or `[min, max]` range, plus `has_null`) in the block directory (3.7) so `where` filters skip non-matching blocks (11.7). |
 
 ### 5.4 AUTO planning
 
@@ -1123,7 +1159,8 @@ mid: float64 kind=float64 scale=raw pred=float_expr(bid,ask) form=6 flags=nullab
   (`pred=diff(bid)`, `pred=clamp_hi(a,b)`, `-` for an absent first reference), `pos=<place in the caller's table>`.
   Optional: `scale=<0..18>` or `scale=raw`; `form=` (the `pred_param` of 3.3: a number for `float_expr`, `steps`,
   `changes`, `gaps` or `flags` for `follow`); `ctx=<mode>` with its source column in parentheses; `flags=` (a
-  comma list of `unsigned`, `nullable`, `omit_when_zero`, `shift_m1`, `snap_clear`, `exceptions`, `f32`);
+  comma list of `unsigned`, `nullable`, `omit_when_zero`, `shift_m1`, `snap_clear`, `exceptions`, `f32`,
+  `key_stats`);
   `cond=<column>`; `text=int`, `text=uuid(lower|upper|hex_lower|hex_upper)` or
   `text=template("<layout>",<digit positions>)`; `axis=1`; `role=<role>[,hidden][,found]`;
   `hold=large|view|dict(<index type>[,ordered])`. The predictor and context names are those of 5.1 and 5.2 in
@@ -1179,11 +1216,12 @@ exception section (4.6); a text form that does not fit a string sends it there t
 column does not follow its reference falls back per block (4.3). `python/tests/test_plans.py` writes every
 kind of wrong plan and wrong relation and reads each file back bit for bit.
 
-**Stated relations** (`AuraWriteOptions.relations`, Python `relations=`, Rust `WriteOptions::predict`,
-`plain`, `scale`). Per column the caller may state: `AURA_REL_TIME` (it is the time column), `AURA_REL_SCALE`
-(a float column's decimal scale), `AURA_REL_PLAIN` (store it as it is: raw float bits, dictionary text, `RAW`,
-no context) or `AURA_REL_PREDICT` (a predictor of 5.1 other than `LADDER` and `STATE`, with its reference
-columns by name). A stated predictor is taken as given: the planner only chooses its form (`FLOAT_EXPR`'s
+**Stated relations** (`AuraWriteOptions.relations`, Python `relations=` / `key=`, Rust `WriteOptions::predict`,
+`plain`, `scale`, `key`, CLI `--key`). Per column the caller may state: `AURA_REL_TIME` (it is the time column),
+`AURA_REL_SCALE` (a float column's decimal scale), `AURA_REL_PLAIN` (store it as it is: raw float bits, dictionary
+text, `RAW`, no context), `AURA_REL_KEY` (Format 1.2: record per-block key statistics in the block directory; for a
+text column this keeps dictionary storage instead of a text form) or `AURA_REL_PREDICT` (a predictor of 5.1 other
+than `LADDER` and `STATE`, with its reference columns by name). A stated predictor is taken as given: the planner only chooses its form (`FLOAT_EXPR`'s
 expression, `FOLLOW`'s form) and its context, the column is stored after its references, and the planner's
 own reordering of columns (5.4) is skipped. References in a circle, a predictor that the column's type or its
 references' kinds cannot carry (3.4), and a second predictor for a column fail at open or at the first batch
@@ -1865,7 +1903,7 @@ entry `j` is stored as its value. With `byte_mode = 1`, it is stored as
 shorter. All three lanes are integer lanes (section 6) without contexts or special codes; the writer does
 not use copy symbols in them.
 
-**Byte mode 2 (Format 1.1, version 12 only).** The chunk is not front coded (every `P[j]` is 0) and its bytes, the
+**Byte mode 2 (Format 1.1, version >= 12).** The chunk is not front coded (every `P[j]` is 0) and its bytes, the
 entries one after the other (`sum(len(j))` bytes), are stored as LZ sequences instead of the suffix lane:
 
 | Field | Type | Meaning |
@@ -1907,7 +1945,7 @@ At open the reader requires, for each record (`parse_aura_container`):
 - the records consume the section exactly.
 
 When it decodes a record that is not empty (lazily, on first use), the reader requires that `rec_crc32` matches; that every
-chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1` (`<= 2` in a file of version 12, with the checks of
+chunk has `1 <= n <= count - (entries so far)` and `byte_mode <= 1` (`<= 2` in a file of version >= 12, with the checks of
 byte mode 2 in 8.3); that every length is `>= 0`, every
 `P[j] <= min(len(j-1), len(j))`, the lengths never exceed what is left of `total_bytes` and add up to it
 exactly; that every decoded byte is in `0..255`; and that the chunks consume `body` exactly.
@@ -1928,16 +1966,21 @@ stay reserved: the writer refuses them.
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 11 (Format 1.0) or 12 (Format 1.1). A reader refuses any other value with `AURA_ERR_VERSION`:
-files of versions 1 to 10 are not readable by this implementation and must be written again from their source
-(re-encoded). Version 12 is the version 11 layout with these features, each used only when the data needs it, so
-the writer gives the version byte 12 only to a file that holds one of them (`schema_version`), and a reader refuses
-a file of version 11 that holds one (`AURA_ERR_CORRUPT`):
+The version byte is 11 (Format 1.0), 12 (Format 1.1) or 13 (Format 1.2). A reader refuses any other value with
+`AURA_ERR_VERSION`: files of versions 1 to 10 are not readable by this implementation and must be written again from
+their source (re-encoded). Version 12 and version 13 extend version 11 with features used only when the data or caller
+asks for them, so the writer gives each file the lowest version byte that covers its features (`schema_version`,
+`writer_version`), and a reader refuses a file whose version byte is below what its features require (`AURA_ERR_CORRUPT`):
 
+Format 1.1 (version >= 12):
 - `book_flags` bit `0x04`, `AURA_BOOK_EMPTY_ROWS`: messages without levels are rows of the table (3.2, 7.9).
 - the column roles `10` (gap flag) and `11` (unknown flag) of a book with gaps (3.3, 7.10).
 - bit `0x80` of a column's or a derived column's `hold` byte: declared not null (3.3).
 - byte mode 2 of a dictionary chunk: LZ sequences (8.3).
+
+Format 1.2 (version >= 13):
+- column flag `0x80` (`AURA_COL_KEY_STATS`): per-block key statistics (exact set or `[min, max]` range plus null
+  flag) appended to each block directory entry (3.4, 3.7, 5.3, 11.7).
 
 A saved plan (5.5) carries the version its coding needs, which a fact of the rows such as `AURA_BOOK_EMPTY_ROWS`
 does not raise. Version 11 freezes Format 1.0 and adds the optional named attachments (3.8, the trailer's
@@ -1967,7 +2010,7 @@ reference reader checks all of them.
 
 Container:
 
-- magic `"AURA"`; version 11 or 12 (`AURA_ERR_VERSION`), and no feature of version 12 in a file of version 11; file length at least 560; no prefix flag beyond the two of
+- magic `"AURA"`; version 11, 12 or 13 (`AURA_ERR_VERSION`), and no feature beyond the file's version byte; file length at least 560; no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `528 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, `528 + header_len <= dict_offset <= index_offset <= file_len - 32`,
@@ -1981,13 +2024,14 @@ Container:
 - header limits of 3.2 and 3.3, header consumed exactly, schema rules of 3.4 (the logical types, the roles and
   the derived columns of 7.9 included);
 - dictionary records as in 8.4;
-- directory: `num_blocks <= directory_bytes / 9` (`/ 10` with groups); for each entry
+- directory: `num_blocks <= directory_bytes / (9 + (groups ? 1 : 0) + num_key_cols)`; for each entry
   `parent_rows <= block_target`; `child_rows <= max(4 * block_target, 262144)` when `parent_rows > 1`,
   `child_rows <= 2^26` (`AURA_MAX_MSG_LEVELS`) when `parent_rows == 1`, and `child_rows == 0` when
   `parent_rows == 0` (these are the blocks the reference writer can produce: it closes a block before a
   message that would take it over the level budget, and refuses a message with more than 2^26 levels);
   no overflow of the running row totals,
-  `offset >= 528 + header_len`, `offset + byte_len <= dict_offset`; the directory consumed exactly.
+  `offset >= 528 + header_len`, `offset + byte_len <= dict_offset`; every per-block key-statistics record (3.7)
+  well formed and within range (and within `[0, count)` for `STR` columns); the directory consumed exactly.
 
 Block (when decoded):
 
@@ -2112,6 +2156,9 @@ bytes a read returns (a text form, 1.6, by its formatted text, so `"007"` does n
 error (`AURA_ERR_TYPE`, text `where['<column>']: expected ...`). In a book's table view a predicate may name its
 derived columns (7.9): the side, by the side's values, and a wide table's level columns, by their unfolded values
 (a level a message does not have is null, or NaN where the table marked it so); a predicate on a level column
-needs the table view. The filter
-columns are read first; the other columns are decoded only for the blocks that keep a row, and a scan skips such
-blocks. The file stores nothing for the filter (no per-block value statistics besides the time ranges).
+needs the table view. The filter columns are read first; the other columns are decoded only for the blocks that keep a row, and a scan
+skips such blocks. When a filtered column carries `AURA_COL_KEY_STATS` (Format 1.2, 3.7), both `aura_read` and
+`aura_scan` test every block's key statistics before reading or verifying that block: a block whose set or
+`[min, max]` range and `has_null` flag cannot satisfy every predicate is skipped completely without reading,
+verifying or decoding any of its bytes. Files without `AURA_COL_KEY_STATS` store no per-block filter statistics
+besides the time ranges and filter as before.

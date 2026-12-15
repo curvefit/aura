@@ -427,8 +427,25 @@ typedef struct {
     int            state;     /* 0 = not decoded, 1 = ready, < 0 = sticky error code (atomic) */
     int64_t       *offs;
     uint8_t       *bytes;
-    uint8_t        lz_ok;     /* the file is of version 12: its chunks may use byte_mode 2 (LZ, Format 1.1) */
+    uint8_t        lz_ok;     /* the file is of version >= 12: its chunks may use byte_mode 2 (LZ, Format 1.1) */
 } RDict;
+
+/* Format 1.2 per-block key statistics (docs/SPEC.md 3.7): exact sorted set of <= AURA_KEY_SET_MAX distinct non-null
+   values, or inclusive [lo, hi] range (stored as raw uint64_t bits of int64/uint64/dict-id), plus has_null. */
+typedef struct {
+    uint8_t  has_null;
+    uint8_t  is_range;    /* 0 = sorted set in key_set_vals[set_off .. set_off + count), 1 = [lo, hi] range */
+    uint8_t  count;       /* 0 .. AURA_KEY_SET_MAX when !is_range */
+    uint64_t lo, hi;      /* inclusive bounds when is_range (also set to vals[0], vals[count-1] when count > 0) */
+    uint64_t set_off;     /* starting index in key_set_vals when !is_range && count > 0 */
+} KeyBlkStat;
+
+typedef struct {
+    uint8_t  has_null;
+    uint8_t  is_range;
+    uint8_t  count;
+    uint64_t vals[AURA_KEY_SET_MAX]; /* !is_range: sorted vals[0..count); is_range: vals[0]=min, vals[1]=max */
+} KeyStatTmp;
 
 struct AuraFile {
     const uint8_t *data;
@@ -451,6 +468,13 @@ struct AuraFile {
     int64_t        plan_text_len;
     AuraAttachmentInfo *attachments; /* optional named attachments (docs/SPEC.md 3.8); NULL when none */
     uint32_t            nattachments;
+    /* Format 1.2 per-block key statistics (nblocks * nkey_cols entries when nkey_cols > 0) */
+    uint32_t            nkey_cols;
+    uint32_t            key_cols[AURA_MAX_KEY_COLS];
+    int8_t              key_slot[AURA_MAX_COLUMNS];
+    KeyBlkStat         *key_stats;
+    uint64_t           *key_set_vals;
+    uint64_t            key_set_len;
 };
 
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
@@ -482,8 +506,10 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
 typedef struct RowFilter RowFilter;
 static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
 static void filter_set_nthreads(RowFilter *F, int32_t nthreads);
+static int  filter_block_may_match(const RowFilter *F, int64_t b);
 static int  cmp_i64(const void *a, const void *b);
-static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int64_t *n, int64_t *kept);
+static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, const uint8_t *blk_allow, uint8_t **mask, int64_t *n,
+                        int64_t *kept);
 static void filter_free(RowFilter *F);
 
 #endif /* AURA_CORE_INTERNAL_H */

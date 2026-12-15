@@ -67,6 +67,7 @@ name the table's columns with their types; a plan made for other data costs size
 order book carries its roles, so the output is that book again),
 --relation 'COL=PRED(REF,REF)' (a predictor you know, by the names `aura info` prints, like 'ask=diff(bid)' or
 'mid=float_expr(bid,ask)'; may repeat), --plain COL, --scale COL=N (a float column's decimals),
+--key COL (record per-block min/max or value set for COL so where= queries skip blocks; Format 1.2; may repeat),
 --no-discover (only stated relations; every other column is stored plain; --discover asks for discovery, which
 is the default), --description TEXT (one line for
 the notes area), --profile fast|default|small (encoder effort: small codes harder, usually but not always
@@ -512,7 +513,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
                 names.get_or_insert_with(Vec::new);
             }
             "--ts" | "--side" | "--price" | "--qty" | "--snapshot" | "--message"
-            | "--block-size" | "--plan" | "--relation" | "--plain" | "--scale"
+            | "--block-size" | "--plan" | "--relation" | "--plain" | "--scale" | "--key"
             | "--description" | "--profile" | "--names" => {
                 let v = value(i)?;
                 i += 1;
@@ -526,6 +527,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
                     "--plan" => opts = opts.plan(&plan_of(Path::new(&rest[i]))?),
                     "--relation" => opts = relation(opts, &v)?,
                     "--plain" => opts = opts.plain(&v),
+                    "--key" => opts = opts.key(&v),
                     "--description" => opts = opts.description(&v),
                     "--names" => names = Some(v.split(',').map(str::to_string).collect()),
                     "--scale" => {

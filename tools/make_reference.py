@@ -822,11 +822,56 @@ def no_discovery() -> Case:
                                      "dictionary text), the time column still chosen")
 
 
+@case
+def key_stats() -> Case:
+    # 4 blocks of 40/40/40/20 rows covering Format 1.2 key statistics:
+    #   block 0: small exact set (3 distinct strings/ints/uint64 near UINT64_MAX)
+    #   block 1: >32 distinct values -> inclusive [min, max] range mode
+    #   block 2: exact set with nulls
+    #   block 3: all-null block for sym/sid, single uint64 value for uid
+    n = 140
+    ts = walk_ints(301, n, 1_767_225_600_000_000_000, 1_000_000, 5_000_000)
+    sym_vals: list[str | None] = []
+    sid_vals: list[int | None] = []
+    uid_vals: list[int] = []
+    u_hi = (1 << 64) - 100
+    for i in range(n):
+        if i < 40:
+            k = i % 3
+            sym_vals.append(("AAA", "BBB", "CCC")[k])
+            sid_vals.append((-1000, 0, 42)[k])
+            uid_vals.append(u_hi + k * 10)
+        elif i < 80:
+            k = i - 40  # 40 distinct (>32) -> range mode
+            sym_vals.append(f"S{k:02d}")
+            sid_vals.append(-20 + k)
+            uid_vals.append(k * 7)
+        elif i < 120:
+            is_null = (i % 4 == 0)
+            sym_vals.append(None if is_null else ("BBB", "DDD")[i % 2])
+            sid_vals.append(None if is_null else 999)
+            uid_vals.append(u_hi + 50)
+        else:
+            sym_vals.append(None)
+            sid_vals.append(None)
+            uid_vals.append(0)
+    val = (walk_ints(302, n, 10_000, -5, 6) / 100.0)
+    return Case("key_stats", ["3.7", "5.3", "10", "11.7"], [
+        ("ts", T("timestamp", unit="ns"), arr(ts, T("timestamp", unit="ns"))),
+        ("sym", T("string"), arr(sym_vals, T("string"))),
+        ("sid", T("int64"), arr(sid_vals, T("int64"))),
+        ("uid", T("uint64"), arr(np.array(uid_vals, dtype=np.uint64), T("uint64"))),
+        ("val", T("float64"), arr(val, T("float64"))),
+    ], opts={"block_size": 40, "key": ["sym", "sid", "uid"]},
+       why="Format 1.2 (v13) per-block key statistics on dictionary string, signed int64 and uint64 columns "
+           "(exact set, >32 range, nulls, all-null block)")
+
+
 REFUSED_FROM = "profile_fast"
 
 
 # ------------------------------------------------------------------------------------------------ the core form of a call
-REL = {"time": 1, "scale": 2, "role": 3, "predict": 4, "plain": 5}
+REL = {"time": 1, "scale": 2, "role": 3, "predict": 4, "plain": 5, "key": 6}
 ROLE = {"side": 1, "price": 2, "qty": 3, "snapshot": 4, "message": 5, "gap": 10}
 W_FLAG = {"no_time": 0x01, "book": 0x04, "fold": 0x08, "no_discover": 0x10, "discover": 0x20}
 PROFILES = {"fast": 0, "default": 1, "small": 2}
@@ -852,6 +897,10 @@ def core_call(c: Case) -> dict[str, Any]:
         flags |= W_FLAG["no_time"]
     elif isinstance(ts, str):
         rels.append({"kind": REL["time"], "code": 0, "column": ts})
+    key = o.get("key")
+    if key is not None:
+        for kcol in ([key] if isinstance(key, str) else list(key)):
+            rels.append({"kind": REL["key"], "code": 0, "column": kcol})
     if o.get("fold"):
         flags |= W_FLAG["fold"]
     if o.get("discover") is not None:
@@ -873,7 +922,7 @@ def core_call(c: Case) -> dict[str, Any]:
     for col, how in (o.get("relations") or {}).items():
         for one in (how if isinstance(how, list) else [how]):
             parts = (one,) if isinstance(one, str) else tuple(one)
-            if parts[0] in ("plain", "time"):
+            if parts[0] in ("plain", "time", "key"):
                 rels.append({"kind": REL[parts[0]], "code": 0, "column": col})
             elif parts[0] == "scale":
                 rels.append({"kind": REL["scale"], "code": parts[1], "column": col})

@@ -748,6 +748,7 @@ enum Stated {
     Plain(String),
     Scale(String, u8),
     Predict(String, String, Vec<String>),
+    Key(String),
 }
 
 /// The core's code of a predictor name (`aura_code_name`: "diff", "follow", "float_expr", ...).
@@ -893,6 +894,14 @@ impl WriteOptions {
         self
     }
 
+    /// Record per-block min/max (or a small distinct-value set) for `name` in the block directory so
+    /// `where` filters skip non-matching blocks (Format 1.2, version byte 13). Allowed on parent-axis
+    /// integer, date/time or text/binary columns (at most 8 per file).
+    pub fn key(mut self, name: &str) -> Self {
+        self.relations.push(Stated::Key(name.to_string()));
+        self
+    }
+
     /// State the decimal scale of float column `name` (values off it are kept exactly).
     pub fn scale(mut self, name: &str, decimals: u8) -> Self {
         self.relations
@@ -949,6 +958,17 @@ impl WriteOptions {
         }
         if let Some(p) = self.profile {
             s = s.with_profile(p);
+        }
+        for r in &self.relations {
+            if let Stated::Key(col) = r {
+                if let Some(idx) = s.column_index(col) {
+                    s.raw.columns[idx].column_flags |= ffi::AURA_COL_KEY_STATS;
+                } else {
+                    return Err(Error::schema(format!(
+                        "no such column '{col}' (stated as a key column)"
+                    )));
+                }
+            }
         }
         Ok(s)
     }
@@ -1348,6 +1368,7 @@ impl Writer {
         for r in &t.opts.relations {
             stated.push(match r {
                 Stated::Plain(c) => (ffi::AURA_REL_PLAIN, 0, cstr(c)?, None, None),
+                Stated::Key(c) => (ffi::AURA_REL_KEY, 0, cstr(c)?, None, None),
                 Stated::Scale(c, d) => (ffi::AURA_REL_SCALE, *d, cstr(c)?, None, None),
                 Stated::Predict(c, pred, refs) => {
                     if refs.len() > 2 {

@@ -25,7 +25,7 @@ TYPES = ["null", "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "
          "float32", "float64", "decimal", "timestamp", "date32", "date64", "time32", "time64", "duration", "string",
          "binary", "fixed_binary", "uuid"]
 FLAGS = [(0x01, "unsigned"), (0x02, "nullable"), (0x04, "omit_when_zero"), (0x08, "shift_m1"), (0x10, "snap_clear"),
-         (0x20, "exceptions"), (0x40, "f32")]
+         (0x20, "exceptions"), (0x40, "f32"), (0x80, "key_stats")]
 LANE_MODES = ["L_EMPTY", "L_CONST", "L_SPARSE", "L_BYTES16", "L_RAW64", "L_CDE", "L_RLE", "L_SPLIT"]
 CODERS = ["CODER_SHUF32", "CODER_IL32", "CODER_STATIC", "single symbol"]
 CF = [(0x01, "CF_UNSIGNED"), (0x02, "CF_SENTINEL"), (0x04, "CF_DECIMAL"), (0x08, "CF_SUB2"), (0x10, "CF_COPY")]
@@ -297,10 +297,10 @@ def walk(data: bytes) -> dict[str, Any]:
     if top.take(4) != b"AURA":
         raise WalkError("magic")
     ver = top.u8()
-    if ver not in (11, 12):  # Format 1.0, and Format 1.1 (docs/SPEC.md 10)
+    if ver not in (11, 12, 13):  # Format 1.0, 1.1, and 1.2 (docs/SPEC.md 10)
         raise WalkError(f"version {ver}")
-    if ver == 12:
-        w.add("version 12")
+    if ver >= 12:
+        w.add(f"version {ver}")
     flags, ncol, hlen, hcrc = top.u8(), top.u16(), top.u32(), top.u32()
     if flags & ~0x03:
         raise WalkError(f"prefix flags {flags:#x}")
@@ -351,7 +351,11 @@ def walk(data: bytes) -> dict[str, Any]:
         c["position"] = h.uv()
         c["type"] = t = h.u8()
         _type_params(h, t, c)
-        c["hold"] = h.u8()
+        raw_hold = h.u8()
+        c["hold"] = raw_hold & 0x7F
+        c["not_null"] = bool(raw_hold & 0x80)
+        if c["not_null"] and ver < 12:
+            raise WalkError(f"column {c['name']}: not_null requires version >= 12")
         if c["hold"] == 3:
             c["dict_index"], c["ordered"] = h.u8(), h.u8()
         c["text_form"] = tf = h.u8()
@@ -364,6 +368,8 @@ def walk(data: bytes) -> dict[str, Any]:
         elif tf == 3:
             c["uuid_spelling"] = h.u8()
         c["kind"], c["axis"], c["scale"], c["flags"], c["pred"] = h.u8(), h.u8(), h.u8(), h.u8(), h.u8()
+        if (c["flags"] & 0x80) and ver < 13:
+            raise WalkError(f"column {c['name']}: key_stats requires version >= 13")
         c["param"] = h.u8() if c["pred"] in (15, 16) else None
         c["ref_a"], c["ref_b"], c["ctx"], c["ctx_column"], c["cond"], c["role"] = \
             h.u16(), h.u16(), h.u8(), h.u16(), h.u16(), h.u8()
@@ -374,7 +380,11 @@ def walk(data: bytes) -> dict[str, Any]:
         d: dict[str, Any] = {"name": h.take(h.uv()).decode("utf-8", "replace"), "position": h.uv()}
         d["type"] = t = h.u8()
         _type_params(h, t, d)
-        d["hold"] = h.u8()
+        raw_dhold = h.u8()
+        d["hold"] = raw_dhold & 0x7F
+        d["not_null"] = bool(raw_dhold & 0x80)
+        if d["not_null"] and ver < 12:
+            raise WalkError(f"derived {d['name']}: not_null requires version >= 12")
         if d["hold"] == 3:
             h.u8()
             h.u8()
@@ -453,9 +463,13 @@ def walk(data: bytes) -> dict[str, Any]:
         raise WalkError("footer_crc32")
     attach_dir_off = foot_end - adir_len
     d = R(data, idx_off, attach_dir_off, "directory")
+    key_cols = [c for c in cols if c["flags"] & 0x80]
+    if len(key_cols) > 8:
+        raise WalkError(f"too many key_stats columns ({len(key_cols)} > 8)")
+    str_key_max: dict[int, int] = {}
     blocks, off, mts = [], 0, 0
     blocks_end = 528 + hlen
-    for _ in range(nblocks):
+    for bi_idx in range(nblocks):
         off += d.uv()
         ln, pr = d.uv(), d.uv()
         cr = d.uv() if G else 0
@@ -464,6 +478,50 @@ def walk(data: bytes) -> dict[str, Any]:
         crc = d.u32()
         if zlib.crc32(data[off:off + ln]) != crc:
             raise WalkError(f"block_crc32 of block {len(blocks)}")
+        for kc in key_cols:
+            tag = d.u8()
+            has_null = bool(tag & 1)
+            is_range = bool(tag & 2)
+            cnt = tag >> 2
+            if has_null and not (kc["flags"] & 0x02):
+                raise WalkError(f"block {bi_idx} key_stats {kc['name']}: has_null on non-nullable column")
+            if is_range and cnt != 0:
+                raise WalkError(f"block {bi_idx} key_stats {kc['name']}: range with count {cnt}")
+            if not is_range and cnt > 32:
+                raise WalkError(f"block {bi_idx} key_stats {kc['name']}: set count {cnt} > 32")
+            if pr == 0 and tag != 0:
+                raise WalkError(f"block {bi_idx} key_stats {kc['name']}: non-zero tag on empty block")
+            if pr > 0 and tag == 0:
+                raise WalkError(f"block {bi_idx} key_stats {kc['name']}: empty stats on non-empty block")
+            is_str = kc["kind"] == 4
+            is_u = is_str or kc["type"] == 9
+            bias = 0 if is_u else (1 << 63)
+            max_u = (1 << 64) - 1
+            if has_null:
+                w.add("key stats (nulls)")
+            if is_range:
+                w.add("key stats (range)")
+                lo_raw = d.uv() if is_u else (d.sv() & max_u)
+                kspan = d.uv()
+                lo_u = lo_raw ^ bias
+                if kspan > max_u - lo_u:
+                    raise WalkError(f"block {bi_idx} key_stats {kc['name']}: range overflow")
+                hi_u = lo_u + kspan
+                if is_str:
+                    str_key_max[kc["i"]] = max(str_key_max.get(kc["i"], -1), hi_u)
+            elif cnt > 0:
+                w.add("key stats (set)")
+                first_raw = d.uv() if is_u else (d.sv() & max_u)
+                prev_u = first_raw ^ bias
+                for _ in range(cnt - 1):
+                    gap = d.uv()
+                    if gap == max_u or gap + 1 > max_u - prev_u:
+                        raise WalkError(f"block {bi_idx} key_stats {kc['name']}: set overflow")
+                    prev_u += gap + 1
+                if is_str:
+                    str_key_max[kc["i"]] = max(str_key_max.get(kc["i"], -1), prev_u)
+            elif has_null:
+                w.add("key stats (all null)")
         blocks_end = max(blocks_end, off + ln)
         blocks.append((off, ln, pr, cr))
     d.done()
@@ -519,6 +577,8 @@ def walk(data: bytes) -> dict[str, Any]:
             continue
         rec0 = dr.p
         cnt = dr.uv()
+        if c["i"] in str_key_max and str_key_max[c["i"]] >= cnt:
+            raise WalkError(f"key_stats of {c['name']}: id {str_key_max[c['i']]} >= dict count {cnt}")
         if cnt == 0:
             w.add("dictionary empty record")
             continue
@@ -531,7 +591,7 @@ def walk(data: bytes) -> dict[str, Any]:
         while body.p < body.end:
             n = body.uv()
             bm = body.u8()
-            if not 1 <= n <= 65536 or bm > (2 if ver == 12 else 1):
+            if not 1 <= n <= 65536 or bm > (2 if ver >= 12 else 1):
                 raise WalkError(f"dictionary chunk n {n} byte_mode {bm}")
             w.add(f"dictionary byte_mode {bm}")
             if bm == 2:  # Format 1.1: LZ sequences (8.3)

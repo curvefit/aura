@@ -45,6 +45,7 @@ static int plan_bytes_read(const uint8_t *plan, int64_t len, AuraSchema **s, Aur
     sc->num_columns = nc;
     BufR r = {plan + 7, plan + len, 0};
     int rc = br_header(&r, sc, derived, NULL, NULL);
+    if (rc == AURA_OK && plan_version(sc, *derived) > plan[4]) rc = AURA_ERR_PLAN;
     if (rc != AURA_OK) {
         free(sc);
         free(*derived);
@@ -68,8 +69,8 @@ int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len) {
 }
 
 /* ---- Plan text ---------------------------------------------------------------------------------------------- */
-static const char *const PLAN_FLAGS[7] = {"unsigned", "nullable", "omit_when_zero", "shift_m1", "snap_clear",
-                                          "exceptions", "f32"};
+static const char *const PLAN_FLAGS[8] = {"unsigned", "nullable", "omit_when_zero", "shift_m1", "snap_clear",
+                                          "exceptions", "f32", "key_stats"};
 static const char *const PLAN_ROLES[AURA_ROLE_ALL] = {"none", "side", "price", "quantity", "snapshot", "message",
                                                       "level", "clear", "level_value", "time", "gap", "unknown"};
 static const char *const PLAN_PROFILES[3] = {"fast", "default", "small"};
@@ -216,7 +217,7 @@ static void plan_text_write(const AuraSchema *s, const AuraDerived *derived, Buf
         if (c->column_flags) {
             pt_puts(o, " flags=");
             int any = 0;
-            for (int b = 0; b < 7; b++)
+            for (int b = 0; b < 8; b++)
                 if (c->column_flags & (1u << b)) { pt_printf(o, "%s%s", any ? "," : "", PLAN_FLAGS[b]); any = 1; }
         }
         if (c->cond_column != AURA_NO_COLUMN && c->cond_column < s->num_columns) {
@@ -544,9 +545,9 @@ static int pt_column_line(PT *t, AuraSchema *s, const char *name) {
             }
         } else if (!strcmp(k, "flags")) {
             do {
-                int q = pt_get(t, w, sizeof w, NULL, NULL) ? pt_index((const char *)w, PLAN_FLAGS, 7) : -1;
+                int q = pt_get(t, w, sizeof w, NULL, NULL) ? pt_index((const char *)w, PLAN_FLAGS, 8) : -1;
                 if (q < 0) return pt_fail(t, "column '%s': unknown flag (unsigned, nullable, omit_when_zero, shift_m1, "
-                                          "snap_clear, exceptions, f32)", name);
+                                          "snap_clear, exceptions, f32, key_stats)", name);
                 c->column_flags |= (uint8_t)(1u << q);
             } while (pt_eat(t, ','));
         } else if (!strcmp(k, "cond")) {
@@ -927,8 +928,8 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
     memset(out, ' ', AURA_NOTES_BYTES);
     {
         const int v = version;
-        snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)",
-                 v > AURA_VERSION ? AURA_FORMAT_MAX_STR : AURA_FORMAT_STR, v);
+        const char *fver = v <= AURA_VERSION ? AURA_FORMAT_STR : v == AURA_VERSION_11 ? "1.1" : AURA_FORMAT_MAX_STR;
+        snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)", fver, v);
     }
     notes_line(out, &at, lim, line, 0);
     notes_line(out, &at, lim, "about: https://github.com/curvefit/aura", 0);

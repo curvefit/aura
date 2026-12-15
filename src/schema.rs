@@ -262,6 +262,14 @@ impl Col {
         self.flags |= ffi::AURA_COL_SNAP_CLEAR;
         self
     }
+
+    /// Record per-block min/max (or a small distinct-value set) in the block directory so `where`
+    /// filters on this column skip non-matching blocks (Format 1.2, version byte 13). Allowed on
+    /// parent-axis integer, date/time or dictionary text/binary columns (at most 8 per file).
+    pub fn key_stats(mut self) -> Self {
+        self.flags |= ffi::AURA_COL_KEY_STATS;
+        self
+    }
 }
 
 /// Name validity shared by columns and groups.
@@ -713,6 +721,14 @@ impl Schema {
     pub fn columns(&self) -> Vec<ColumnInfo> {
         (0..self.num_columns())
             .filter_map(|i| self.column(i))
+            .collect()
+    }
+
+    /// Names of columns carrying per-block key statistics (Format 1.2), in file order.
+    pub fn key_columns(&self) -> Vec<&str> {
+        (0..self.num_columns())
+            .filter(|&i| self.raw.columns[i].column_flags & ffi::AURA_COL_KEY_STATS != 0)
+            .map(|i| self.column_name(i))
             .collect()
     }
 

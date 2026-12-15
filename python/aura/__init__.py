@@ -50,6 +50,7 @@ from ._core import (
     AURA_KEY_GROUP_PRICE,
     AURA_MISSING_NULL,
     AURA_NOTES_BYTES,
+    AURA_REL_KEY,
     AURA_REL_PLAIN,
     AURA_REL_PREDICT,
     AURA_REL_ROLE,
@@ -59,6 +60,7 @@ from ._core import (
     AURA_PROFILE_DEFAULT,
     AURA_PROFILE_FAST,
     AURA_PROFILE_SMALL,
+    AURA_COL_KEY_STATS,
     AURA_COL_NULLABLE,
     AURA_COL_EXCEPTIONS,
     AURA_OUT_BOOL_BYTES,
@@ -169,7 +171,7 @@ class AuraError(RuntimeError):
 
 
 AURA_VERSION = 11  # Format 1.0 (wire version 11; AURA_VERSION in csrc/aura.h)
-AURA_VERSION_MAX = 12  # Format 1.1: a file that uses one of its features (AURA_VERSION_MAX in csrc/aura.h)
+AURA_VERSION_MAX = 13  # Format 1.2: a file that uses Format 1.1/1.2 features (AURA_VERSION_MAX in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -347,6 +349,8 @@ def _relations(lib: Any, relations: Mapping[str, Any]) -> list[tuple[int, int, s
         head = parts[0] if parts else None
         if head == "plain" and len(parts) == 1:
             out.append((AURA_REL_PLAIN, 0, col, None, None, None))
+        elif head == "key" and len(parts) == 1:
+            out.append((AURA_REL_KEY, 0, col, None, None, None))
         elif head == "time" and len(parts) == 1:
             out.append((AURA_REL_TIME, 0, col, None, None, None))
         elif head == "scale" and len(parts) == 2 and isinstance(parts[1], int) and 0 <= parts[1] <= 18:
@@ -357,9 +361,23 @@ def _relations(lib: Any, relations: Mapping[str, Any]) -> list[tuple[int, int, s
         else:
             names = ", ".join(sorted(k for k in preds if k not in ("?", "auto")))
             raise ValueError(
-                f"relations[{col!r}] = {how!r}: expected \"plain\", \"time\", (\"scale\", decimals) or a predictor "
+                f"relations[{col!r}] = {how!r}: expected \"plain\", \"key\", \"time\", (\"scale\", decimals) or a predictor "
                 f"with the columns it reads, like (\"diff\", \"other_column\"); the predictors are {names}")
     return out
+
+
+def _key_columns(key: str | Sequence[str] | None) -> list[str]:
+    if key is None:
+        return []
+    if isinstance(key, str):
+        return [key]
+    if isinstance(key, (bytes, bytearray)):
+        raise TypeError(f"key must be a column name or sequence of column names, got {type(key).__name__}")
+    cols = list(key)
+    for c in cols:
+        if not isinstance(c, str):
+            raise TypeError(f"key column names must be strings, got {type(c).__name__}")
+    return cols
 
 
 class Writer:
@@ -389,6 +407,7 @@ class Writer:
         metadata: Mapping[str, bytes | str] | None = None,
         attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
         ts: str | None | bool = None,
+        key: str | Sequence[str] | None = None,
         block_size: int = AURA_DEFAULT_BLOCK,
         profile: str = "default",
         fold: bool = False,
@@ -429,6 +448,8 @@ class Writer:
             opt.flags |= AURA_W_NO_TIME
         elif isinstance(ts, str):
             rels.append((AURA_REL_TIME, 0, ts, None, None, None))
+        for kcol in _key_columns(key):
+            rels.append((AURA_REL_KEY, 0, kcol, None, None, None))
         if fold:
             opt.flags |= AURA_W_FOLD_SNAPSHOTS
         if discover is not None:  # None: the core's default (AURA_W_DEFAULT_FLAGS in aura.h, discovery on)
@@ -598,6 +619,7 @@ def write_book(
     message_columns: Sequence[str] = (),
     level_columns: Sequence[str] = (),
     gap: str | None = None,
+    key: str | Sequence[str] | None = None,
     metadata: Mapping[str, bytes | str] | None = None,
     attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
@@ -661,7 +683,7 @@ def write_book(
     Returns None, or the file bytes when ``path`` is None.
     """
     roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
-    w = Writer(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size, profile=profile,
+    w = Writer(path, metadata=metadata, attachments=attachments, ts=ts, key=key, block_size=block_size, profile=profile,
                _roles=roles, description=description, relations=relations, plan=plan)
     try:
         w.write(data)
@@ -702,6 +724,7 @@ class BookWriter(Writer):
         message_columns: Sequence[str] = (),
         level_columns: Sequence[str] = (),
         gap: str | None = None,
+        key: str | Sequence[str] | None = None,
         metadata: Mapping[str, bytes | str] | None = None,
         attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
         block_size: int = AURA_DEFAULT_BLOCK,
@@ -711,7 +734,7 @@ class BookWriter(Writer):
         plan: str | bytes | None = None,
     ) -> None:
         roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
-        super().__init__(path, metadata=metadata, attachments=attachments, ts=ts, block_size=block_size,
+        super().__init__(path, metadata=metadata, attachments=attachments, ts=ts, key=key, block_size=block_size,
                          profile=profile, _roles=roles, description=description, relations=relations, plan=plan)
 
 
@@ -919,6 +942,7 @@ def write(
     data: Any,
     *,
     ts: str | None | bool = None,
+    key: str | Sequence[str] | None = None,
     metadata: Mapping[str, bytes | str] | None = None,
     attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
@@ -989,7 +1013,7 @@ def write(
     For order-book updates see :func:`write_book`. To append batches see :class:`Writer`.
     The file is written to a temporary name and renamed into place, replacing any existing file.
     """
-    out = _write_impl(path, data, report=report, ts=ts, metadata=metadata, attachments=attachments,
+    out = _write_impl(path, data, report=report, ts=ts, key=key, metadata=metadata, attachments=attachments,
                       block_size=block_size, profile=profile, fold=fold, description=description, plan=plan,
                       relations=relations, discover=discover)
     return out[1] if report else None
@@ -999,6 +1023,7 @@ def write_bytes(
     data: Any,
     *,
     ts: str | None | bool = None,
+    key: str | Sequence[str] | None = None,
     metadata: Mapping[str, bytes | str] | None = None,
     attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
     block_size: int = AURA_DEFAULT_BLOCK,
@@ -1010,7 +1035,7 @@ def write_bytes(
     discover: bool | None = None,
 ) -> bytes:
     """Like :func:`write` but returns the encoded file as ``bytes`` (readable with ``aura.read(bytes)``)."""
-    out = _write_impl(None, data, ts=ts, metadata=metadata, attachments=attachments, block_size=block_size,
+    out = _write_impl(None, data, ts=ts, key=key, metadata=metadata, attachments=attachments, block_size=block_size,
                       profile=profile, fold=fold, description=description, plan=plan, relations=relations,
                       discover=discover)
     assert out is not None
@@ -2124,6 +2149,9 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         att = _attachments_list(f)
         if att:
             out["attachments"] = att
+        kcols = [f.names[i] for i in f.order() if f.sc.columns[i].column_flags & AURA_COL_KEY_STATS]
+        if kcols:
+            out["key_columns"] = kcols
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out

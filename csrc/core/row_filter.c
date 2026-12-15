@@ -27,9 +27,10 @@ typedef struct {
     i128       *i128v;
     FBytes     *bytes;
     uint8_t    *store;    /* the bytes of `bytes` */
-    uint8_t    *lut;      /* dictionary text: does entry k match (built at the first block, the dictionary is the
-                             file's) */
+    uint8_t    *lut;      /* dictionary text: does entry k match (built at open so workers are read-only) */
     int64_t     nlut;
+    int64_t    *match_ids; /* sorted dictionary ids where lut[id] != 0 (for O(log k) range stats checks) */
+    int64_t     nmatch;
 } FPred;
 
 struct RowFilter {
@@ -48,6 +49,7 @@ static void filter_free(RowFilter *F) {
     for (uint32_t k = 0; k < F->np; k++) {
         FPred *P = &F->p[k];
         free(P->i64); free(P->u64); free(P->f64); free(P->i128v); free(P->bytes); free(P->store); free(P->lut);
+        free(P->match_ids);
     }
     free(F->p);
     free(F->names);
@@ -440,8 +442,19 @@ static int pred_compile(const AuraFile *f, const AuraReadOptions *o, const AuraP
                 P->lut = (uint8_t *)malloc((size_t)(nd ? nd : 1));
                 if (!P->lut) return AURA_ERR_NOMEM;
                 P->nlut = nd;
-                for (int64_t k = 0; k < nd; k++)
-                    P->lut[k] = P->n && has_bytes(P, dbytes + doffs[k], doffs[k + 1] - doffs[k]);
+                int64_t hits = 0;
+                for (int64_t k = 0; k < nd; k++) {
+                    uint8_t h = (uint8_t)(P->n && has_bytes(P, dbytes + doffs[k], doffs[k + 1] - doffs[k]));
+                    P->lut[k] = h;
+                    hits += h;
+                }
+                if (hits > 0) {
+                    P->match_ids = (int64_t *)malloc(sizeof(int64_t) * (size_t)hits);
+                    if (!P->match_ids) return AURA_ERR_NOMEM;
+                    int64_t at = 0;
+                    for (int64_t k = 0; k < nd; k++) if (P->lut[k]) P->match_ids[at++] = k;
+                    P->nmatch = hits;
+                }
             }
         } else {
             const AuraDerived *e = &f->derived[P->col - DERIVED_REF];
@@ -676,13 +689,90 @@ static int match_value(FPred *P, const AuraArrayOut *o, uint8_t *m, int64_t n) {
 #undef FILTER_LOOP
 }
 
-/* The rows of a read of blocks [lo, hi) (the caller's window and view) that every predicate holds on: *mask (one
-   byte per row, caller frees), *n rows, *kept of them kept */
-static int filter_rows(RowFilter *F, int64_t lo, int64_t hi, uint8_t **mask, int64_t *n, int64_t *kept) {
+/* Format 1.2 block pruning: can block b satisfy predicate P given its block-directory key statistics?
+   Returns 1 if block b may hold a matching row (or has no key stats for P->col), 0 if it can be skipped safely. */
+static int pred_block_may_match(const FPred *P, const AuraFile *f, int64_t b) {
+    if (P->col >= f->schema.num_columns) return 1;
+    const int8_t slot = f->key_slot[P->col];
+    if (slot < 0) return 1;
+    const KeyBlkStat *ks = &f->key_stats[b * (int64_t)f->nkey_cols + slot];
+    if (P->want_null && ks->has_null) return 1;
+    if (!ks->is_range && ks->count == 0) return 0;
+    if (P->cmp == FV_BYTES && P->lut) {
+        if (P->nmatch == 0) return 0;
+        if (!ks->is_range) {
+            const uint64_t *vs = f->key_set_vals + ks->set_off;
+            for (uint8_t j = 0; j < ks->count; j++)
+                if (vs[j] < (uint64_t)P->nlut && P->lut[vs[j]]) return 1;
+            return 0;
+        }
+        if (P->nmatch == 1) {
+            const uint64_t id = (uint64_t)P->match_ids[0];
+            return id >= ks->lo && id <= ks->hi;
+        }
+        int64_t a = 0, e = P->nmatch;
+        while (a < e) {
+            int64_t m = (a + e) >> 1;
+            if ((uint64_t)P->match_ids[m] < ks->lo) a = m + 1;
+            else e = m;
+        }
+        return a < P->nmatch && (uint64_t)P->match_ids[a] <= ks->hi;
+    }
+    if (P->cmp == FV_I64) {
+        if (P->n == 0) return 0;
+        if (!ks->is_range) {
+            const uint64_t *vs = f->key_set_vals + ks->set_off;
+            for (uint8_t j = 0; j < ks->count; j++)
+                if (has_i64(P, (int64_t)vs[j])) return 1;
+            return 0;
+        }
+        const int64_t lo = (int64_t)ks->lo, hi = (int64_t)ks->hi;
+        if (P->i64[P->n - 1] < lo || P->i64[0] > hi) return 0;
+        int64_t a = 0, e = P->n;
+        while (a < e) {
+            int64_t m = (a + e) >> 1;
+            if (P->i64[m] < lo) a = m + 1;
+            else e = m;
+        }
+        return a < P->n && P->i64[a] <= hi;
+    }
+    if (P->cmp == FV_U64) {
+        if (P->n == 0) return 0;
+        if (!ks->is_range) {
+            const uint64_t *vs = f->key_set_vals + ks->set_off;
+            for (uint8_t j = 0; j < ks->count; j++)
+                if (has_u64(P, vs[j])) return 1;
+            return 0;
+        }
+        const uint64_t lo = ks->lo, hi = ks->hi;
+        if (P->u64[P->n - 1] < lo || P->u64[0] > hi) return 0;
+        int64_t a = 0, e = P->n;
+        while (a < e) {
+            int64_t m = (a + e) >> 1;
+            if (P->u64[m] < lo) a = m + 1;
+            else e = m;
+        }
+        return a < P->n && P->u64[a] <= hi;
+    }
+    return 1;
+}
+
+static int filter_block_may_match(const RowFilter *F, int64_t b) {
+    if (!F || F->f->nkey_cols == 0) return 1;
+    for (uint32_t k = 0; k < F->np; k++)
+        if (!pred_block_may_match(&F->p[k], F->f, b)) return 0;
+    return 1;
+}
+
+/* The rows of a read of blocks [lo, hi) (the caller's window and view, restricted to blk_allow[b] != 0 when
+   blk_allow is non-NULL) that every predicate holds on: *mask (one byte per row, caller frees), *n rows, *kept of
+   them kept */
+static int filter_rows(RowFilter *F, int64_t lo, int64_t hi, const uint8_t *blk_allow, uint8_t **mask, int64_t *n,
+                       int64_t *kept) {
     *mask = NULL;
     *n = *kept = 0;
     AuraResult *r = NULL;
-    int rc = read_rows(F->f, &F->o, NULL, 0, lo, hi, &r);
+    int rc = read_rows(F->f, &F->o, NULL, 0, lo, hi, blk_allow, &r);
     if (rc != AURA_OK) return rc;
     const int64_t rows = r->rows;
     uint8_t *m = (uint8_t *)malloc((size_t)(rows ? rows : 1));

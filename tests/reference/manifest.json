@@ -7954,6 +7954,202 @@
     "il32 table log 9": 1,
     "dictionary record": 1
    }
+  },
+  {
+   "name": "key_stats",
+   "covers": [
+    "3.7",
+    "5.3",
+    "10",
+    "11.7"
+   ],
+   "why": "Format 1.2 (v13) per-block key statistics on dictionary string, signed int64 and uint64 columns (exact set, >32 range, nulls, all-null block)",
+   "call": "write",
+   "python_options": {
+    "block_size": 40,
+    "key": [
+     "sym",
+     "sid",
+     "uid"
+    ]
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 40,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [
+     {
+      "kind": 6,
+      "code": 0,
+      "column": "sym"
+     },
+     {
+      "kind": 6,
+      "code": 0,
+      "column": "sid"
+     },
+     {
+      "kind": 6,
+      "code": 0,
+      "column": "uid"
+     }
+    ],
+    "plan": null
+   },
+   "rows": 140,
+   "columns": 5,
+   "file_rows": 140,
+   "blocks": 4,
+   "input": {
+    "rows": 140,
+    "blob": "key_stats/input.bin",
+    "columns": [
+     {
+      "name": "ts",
+      "type": {
+       "type": "timestamp",
+       "unit": "ns"
+      },
+      "null_count": 0,
+      "values": [
+       0,
+       1120
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "sym",
+      "type": {
+       "type": "string"
+      },
+      "null_count": 30,
+      "values": [
+       1120,
+       330
+      ],
+      "validity": [
+       1456,
+       18
+      ],
+      "offsets": [
+       1480,
+       564
+      ],
+      "offset_width": 4
+     },
+     {
+      "name": "sid",
+      "type": {
+       "type": "int64"
+      },
+      "null_count": 30,
+      "values": [
+       2048,
+       1120
+      ],
+      "validity": [
+       3168,
+       18
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "uid",
+      "type": {
+       "type": "uint64"
+      },
+      "null_count": 0,
+      "values": [
+       3192,
+       1120
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "val",
+      "type": {
+       "type": "float64"
+      },
+      "null_count": 0,
+      "values": [
+       4312,
+       1120
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "key_stats/file.aura": {
+     "bytes": 2673,
+     "sha256": "562de54748a6f1edefcb65af4c1aa2643f5c2c354d15ced78f09bc77611ac310"
+    },
+    "key_stats/input.bin": {
+     "bytes": 5432,
+     "sha256": "30bf5ab5e24c6b57a64edc9741abca1c42c273505a247d901f616adfbff91a9d"
+    }
+   },
+   "features": {
+    "version 13": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line time": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type timestamp": 1,
+    "kind int64": 3,
+    "pred step": 4,
+    "ctx none": 5,
+    "flag nullable": 5,
+    "timestamp unit 3": 1,
+    "type string": 1,
+    "kind str": 1,
+    "flag key_stats": 3,
+    "type int64": 1,
+    "pred raw": 1,
+    "type uint64": 1,
+    "type float64": 1,
+    "kind float64": 1,
+    "flag exceptions": 1,
+    "float64 decimal scale": 1,
+    "time column": 1,
+    "time order INT64": 1,
+    "key stats (set)": 7,
+    "key stats (range)": 3,
+    "key stats (nulls)": 4,
+    "key stats (all null)": 2,
+    "blocks several": 1,
+    "dictionary byte_mode 1": 1,
+    "lane L_CDE": 18,
+    "CF_UNSIGNED": 8,
+    "CF_SUB2": 18,
+    "CODER_STATIC": 18,
+    "CDE common divisor > 1": 4,
+    "dictionary record": 1,
+    "lane L_CONST": 21,
+    "null lane": 16,
+    "nulls in-band (special code)": 4,
+    "CF_DECIMAL": 3,
+    "exception section": 4,
+    "CDE escape with decimal exponent": 3,
+    "CF_SENTINEL": 1
+   }
   }
  ],
  "refused": [

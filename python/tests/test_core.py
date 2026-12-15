@@ -294,8 +294,12 @@ def _schema_cases():
                    + [dict(name=f"q{k}", kind=0, axis=1, op=STATE, ra=1) for k in range(9)], num_groups=2, key_mode=1),
             (n, 2 * n, [np.ones(n, np.int64)] * 2, [i64(np.arange(n)), i64(np.tile([100, 101], n))]
              + [i64(np.ones(2 * n))] * 9)),
-        "unknown column flag": (
-            schema([dict(name="v", kind=0, flags=0x80)]), (n, 0, None, [i64(np.arange(n))])),
+        "key_stats on a float column": (
+            schema([dict(name="v", kind=1, scale=255, flags=C.AURA_COL_KEY_STATS)]),
+            (n, 0, None, [(np.arange(n, dtype=np.float64), None, True)])),
+        "nine key_stats columns": (
+            schema([dict(name=f"k{k}", kind=0, flags=C.AURA_COL_KEY_STATS) for k in range(9)]),
+            (n, 0, None, [i64(np.arange(n))] * 9)),
         "unknown context mode": (
             schema([dict(name="v", kind=0, op=RAW, cm=77)]), (n, 0, None, [i64(np.arange(n))])),
     }

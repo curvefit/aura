@@ -22,10 +22,12 @@ extern "C" {
 #define AURA_FORMAT_MINOR     0
 #define AURA_FORMAT_STR       "1.0"
 #define AURA_MIN_COMPAT_VERSION 11
-/* Format 1.1: the version byte of a file that uses one of its features (docs/SPEC.md 10); this build reads both
-   versions and writes the lower one whenever a file allows it, so a Format 1.0 reader reads it */
-#define AURA_VERSION_MAX      12
-#define AURA_FORMAT_MAX_STR   "1.1"
+/* Format 1.1 (wire version 12) and Format 1.2 (wire version 13): features used only when the file needs them
+   (docs/SPEC.md 10); this build reads versions 11 to 13 and writes the lowest version the file allows, so older
+   readers keep reading files that do not use newer features */
+#define AURA_VERSION_11       12
+#define AURA_VERSION_MAX      13
+#define AURA_FORMAT_MAX_STR   "1.2"
 /* The notes area: a fixed block of plain text at byte 16 of every file (docs/SPEC.md 3.1.1) */
 #define AURA_NOTES_OFFSET     16
 #define AURA_NOTES_BYTES      512
@@ -44,6 +46,8 @@ extern "C" {
 #define AURA_MAX_NAME        64
 #define AURA_MAX_META        32
 #define AURA_MAX_ATTACHMENTS 64
+#define AURA_MAX_KEY_COLS     8  /* Format 1.2: most columns with per-block key statistics per file */
+#define AURA_KEY_SET_MAX     32  /* Format 1.2: distinct non-null values stored as an exact sorted set per block */
 #define AURA_MAX_TZ          63  /* bytes of a time zone name */
 #define AURA_DEFAULT_BLOCK 65536
 
@@ -90,8 +94,11 @@ enum {
                                       FLOAT64 at a decimal scale: values off the grid (binary rounding
                                       noise, extra decimals, -0.0, +-inf, NaN), read only as doubles.
                                       INT64: 128-bit values beyond int64 (see AuraColIn.hi / AuraColOut.hi) */
-    AURA_COL_F32            = 0x40  /* INT64 column holding float32 bit patterns (unsigned 32-bit values); predictors
+    AURA_COL_F32            = 0x40, /* INT64 column holding float32 bit patterns (unsigned 32-bit values); predictors
                                       that read values as numbers (FLOAT_EXPR) treat them as float32 */
+    AURA_COL_KEY_STATS      = 0x80  /* Format 1.2: block directory stores per-block key statistics (exact sorted set
+                                      when <= AURA_KEY_SET_MAX distinct values, else [min, max] range, plus has_null)
+                                      for where= block pruning (docs/SPEC.md 3.7, 11.7) */
 };
 
 /* Causal predictor opcodes */
@@ -488,8 +495,10 @@ enum {
     AURA_REL_PREDICT = 4, /* `column` is predicted with predictor `code` (AURA_OP_*; not LADDER, STATE or AUTO) from
                             `ref_a` (and `ref_b`), named columns of the table: the core stores them before it and
                             takes the predictor as given (it still chooses the context) */
-    AURA_REL_PLAIN = 5   /* `column` is stored as it is: no decimal scale search (a float keeps its IEEE bits), no
+    AURA_REL_PLAIN = 5,  /* `column` is stored as it is: no decimal scale search (a float keeps its IEEE bits), no
                             text form (text keeps its dictionary), predictor RAW, no context */
+    AURA_REL_KEY   = 6   /* Format 1.2: `column` (integer, date/time, or dictionary text/binary on axis 0) stores
+                            per-block key statistics in the block directory so where= can skip non-matching blocks */
 };
 typedef struct AuraValue AuraValue;
 typedef struct {
