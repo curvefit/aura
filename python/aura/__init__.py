@@ -155,6 +155,7 @@ __all__ = [
     "scan_polars",
     "write",
     "write_book",
+    "write_book_grouped",
     "suggest",
     "suggest_book",
     "write_bytes",
@@ -697,8 +698,107 @@ def write_book(
         raise
 
 
+def _count_array(vals: Any, name: str) -> np.ndarray:
+    """1-D non-null int64 array of per-message level counts (bids or asks)."""
+    if pa is not None and isinstance(vals, (pa.Array, pa.ChunkedArray)):
+        if vals.null_count:
+            raise ValueError(f"{name} counts must not contain nulls")
+        if not pa.types.is_integer(vals.type):
+            raise TypeError(f"{name} counts must be whole numbers, got {vals.type}")
+        a = vals.combine_chunks().to_numpy(zero_copy_only=False) if isinstance(vals, pa.ChunkedArray) else vals.to_numpy(zero_copy_only=False)
+    elif hasattr(vals, "to_arrow"):  # Polars Series
+        return _count_array(vals.to_arrow(), name)
+    elif hasattr(vals, "isna") and hasattr(vals, "to_numpy"):  # pandas Series
+        if vals.isna().any():
+            raise ValueError(f"{name} counts must not contain nulls")
+        a = vals.to_numpy()
+    else:
+        a = np.asarray(vals)
+    if a.ndim != 1:
+        raise ValueError(f"{name} counts must be 1-dimensional, got shape {a.shape}")
+    if a.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    if a.dtype.kind not in "iu":
+        raise TypeError(f"{name} counts must be whole numbers, got dtype {a.dtype}")
+    if a.dtype == np.uint64 and int(a.max()) >= (1 << 63):
+        raise ValueError(f"{name} count {int(a.max())} exceeds int64")
+    return np.ascontiguousarray(a, dtype=np.int64)
+
+
+def _pack_table_arrays(data: Any, keep: list[Any], *, allow_empty: bool = False) -> tuple[Any, Any, int, int | None]:
+    """Normalize a table-like input into (specs, arrays, ncolumns, nrows | None if 0 columns)."""
+    if data is None and allow_empty:
+        return None, None, 0, None
+    cols = [T.normalize(n, c) for n, c in T.table_columns(data).items()]
+    not_null = T.not_null_names(data)
+    if not cols:
+        return None, None, 0, None
+    rows = len(cols[0])
+    for c in cols:
+        if len(c) != rows:
+            raise AuraTypeError(
+                f"columns have different lengths: {cols[0].name!r} has {rows} rows, {c.name!r} has {len(c)}")
+    n = len(cols)
+    specs, arr = (AuraColumnSpecC * n)(), (AuraArrayInC * n)()
+    for i, c in enumerate(cols):
+        name = c.name.encode("utf-8")
+        keep.append(name)
+        specs[i].name, specs[i].type = name, T.spec(c.logical, c.outer)
+        specs[i].type.not_null = c.name in not_null
+        arr[i] = _array_in(c, specs[i].type, keep)
+    keep += [specs, arr]
+    return specs, arr, n, rows
+
+
+def write_book_grouped(
+    path: str | os.PathLike[str] | None,
+    messages: Any,
+    levels: Any,
+    bids: Any,
+    asks: Any,
+    *,
+    ts: str | None | bool = None,
+    price: str | None = None,
+    qty: str | None = None,
+    snapshot: str | None | bool = None,
+    side: str | None = None,
+    side_values: tuple[Any, Any] | None = None,
+    message_columns: Sequence[str] = (),
+    level_columns: Sequence[str] = (),
+    gap: str | None = None,
+    key: str | Sequence[str] | None = None,
+    metadata: Mapping[str, bytes | str] | None = None,
+    attachments: Mapping[str, bytes | bytearray | memoryview | str | tuple[bytes | bytearray | memoryview | str, str]] | None = None,
+    block_size: int = AURA_DEFAULT_BLOCK,
+    profile: str = "default",
+    description: str | None = None,
+    relations: Mapping[str, Any] | None = None,
+    plan: str | bytes | None = None,
+) -> bytes | None:
+    """Store an order book from separate ``messages``, ``levels`` and per-message ``bids`` / ``asks`` counts.
+
+    No message column needs to be repeated per level row: ``messages`` holds one row per message, ``bids`` and
+    ``asks`` hold one non-negative level count per message, and ``levels`` holds ``sum(bids) + sum(asks)`` rows
+    (for each message, its bid rows followed by its ask rows). Without ``side=`` (the default) the file is a
+    grouped book read back as message columns, level columns and ``_bids_count`` / ``_asks_count``; with
+    ``side=`` (or a flat-book ``plan=``) the side column is derived on read so :func:`read_table` returns the
+    flat update table. See :meth:`BookWriter.write_grouped` for streaming batches.
+    """
+    w = BookWriter(path, ts=ts, side=side, price=price, qty=qty, snapshot=snapshot, side_values=side_values,
+                   message_columns=message_columns, level_columns=level_columns, gap=gap, key=key,
+                   metadata=metadata, attachments=attachments, block_size=block_size, profile=profile,
+                   description=description, relations=relations, plan=plan)
+    try:
+        w.write_grouped(messages, levels, bids, asks)
+        return w.finish()
+    except BaseException:
+        w.close()
+        raise
+
+
 class BookWriter(Writer):
-    """Streaming order-book writer: the rows of :func:`write_book`, batch by batch.
+    """Streaming order-book writer: flat rows via :meth:`write` or grouped messages plus level counts via
+    :meth:`write_grouped`, batch by batch.
 
     ::
 
@@ -708,11 +808,14 @@ class BookWriter(Writer):
             for batch in source:        # any table-like object, one row per level update
                 w.write(batch)
 
+        with aura.BookWriter("book.aura", ts="ts", price="price", qty="qty",
+                             snapshot="is_snapshot") as w:
+            for msgs, lvls, bids, asks in source:
+                w.write_grouped(msgs, lvls, bids, asks)
+
     The arguments are :func:`write_book`'s. When every column has a role (as above), or when ``plan`` is
-    a saved plan of a flat book, the file is written as
-    the rows arrive: the writer holds its first rows (to plan how each column is stored) and then one
-    message, whatever the size of the batches, and the bytes do not depend on how the rows were split. A
-    message may go on from one batch into the next. Otherwise every row is held until :meth:`finish`.
+    a saved plan of a flat book, or when using :meth:`write_grouped`, the file is written as
+    the rows arrive in bounded memory, and the bytes do not depend on how the batches were split.
     """
 
     def __init__(
@@ -740,6 +843,33 @@ class BookWriter(Writer):
         roles = _stated_roles(side, price, qty, snapshot, side_values, message_columns, level_columns, gap)
         super().__init__(path, metadata=metadata, attachments=attachments, ts=ts, key=key, block_size=block_size,
                          profile=profile, _roles=roles, description=description, relations=relations, plan=plan)
+        self.messages = 0
+
+    def write_grouped(self, messages: Any, levels: Any, bids: Any, asks: Any) -> None:
+        """Append one grouped order-book batch: ``messages`` (one row per message), ``levels`` (one row per
+        level update, bids then asks per message), and per-message level counts ``bids`` and ``asks``."""
+        if self._closed or self._finished:
+            raise AuraError("this Writer is already finished or closed")
+        b = _count_array(bids, "bids")
+        a = _count_array(asks, "asks")
+        if len(b) != len(a):
+            raise ValueError(f"bids has {len(b)} counts, asks has {len(a)}")
+        keep: list[Any] = [b, a]
+        mspecs, marr, n_msg, m_rows = _pack_table_arrays(messages, keep, allow_empty=True)
+        if m_rows is not None and m_rows != len(b):
+            raise ValueError(f"messages has {m_rows} rows, but bids/asks have {len(b)} counts")
+        n_msgs = len(b)
+        lspecs, larr, n_lvl, l_rows = _pack_table_arrays(levels, keep, allow_empty=False)
+        n_lvls = l_rows if l_rows is not None else 0
+        bp = b.ctypes.data_as(POINTER(c_int64)) if n_msgs else None
+        ap = a.ctypes.data_as(POINTER(c_int64)) if n_msgs else None
+        rc = self._lib.aura_writer_write_book_grouped(
+            self._ptr, mspecs, marr, n_msg, n_msgs, bp, ap, lspecs, larr, n_lvl, n_lvls)
+        if rc != 0:
+            raise _core_error(rc)
+        self._started = True
+        self.messages += n_msgs
+        self.rows += n_lvls
 
 
 def _stated_roles(side: Any, price: Any, qty: Any, snapshot: Any, side_values: Any,

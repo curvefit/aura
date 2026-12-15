@@ -586,6 +586,16 @@ AURA_API int  aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *colum
    call of a writer opened without columns, learns the columns and checks the hold bound; returns AURA_OK if the
    batch can proceed, or the same error aura_writer_write_named would return. */
 AURA_API int  aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *columns, uint32_t ncolumns, int64_t rows);
+/* Append a grouped order-book batch to a writer opened with aura_writer_open without columns (with AURA_W_BOOK, or
+   a saved plan of an order book): `n_msgs` messages (msg_cols / msg_arr, axis 0), `bids[m]` and `asks[m]` level
+   counts per message (non-negative, summing to `n_lvls`), and `n_lvls` level rows (lvl_cols / lvl_arr, axis 1;
+   for message m, its bids[m] bid rows followed by its asks[m] ask rows). Streams in bounded memory without repeating
+   message columns per level row. If AURA_ROLE_SIDE (or a flat-book saved plan) was given, stores that derived side
+   column; otherwise writes a grouped book (num_derived == 0). Cannot be mixed with flat writes on the same writer. */
+AURA_API int  aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols, const AuraArrayIn *msg_arr,
+                                             uint32_t n_msg, int64_t n_msgs, const int64_t *bids, const int64_t *asks,
+                                             const AuraColumnSpec *lvl_cols, const AuraArrayIn *lvl_arr, uint32_t n_lvl,
+                                             int64_t n_lvls);
 /* The roles the book input would use (docs/SPEC.md 7.9), without writing: on a writer opened with AURA_W_BOOK after its
    batches and before aura_writer_finish (which may still follow). Per role the caller's column, how it was decided
    and, for a role that could not be decided, the columns it could be. AURA_OK when every role is decided; otherwise
