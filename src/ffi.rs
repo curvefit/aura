@@ -141,6 +141,7 @@ pub const AURA_W_BOOK: u32 = 0x04;
 pub const AURA_W_FOLD_SNAPSHOTS: u32 = 0x08;
 pub const AURA_W_NO_DISCOVER: u32 = 0x10;
 pub const AURA_W_DISCOVER: u32 = 0x20;
+pub const AURA_W_ONE_BATCH: u32 = 0x40;
 pub const AURA_NOTES_BYTES: usize = 512;
 
 /// Book roles (`AURA_ROLE_*` of aura.h, docs/SPEC.md 7.9).

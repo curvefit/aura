@@ -197,6 +197,7 @@ typedef struct {
     int64_t  dn;       /* entries of the dictionary */
     uint32_t *ht;      /* its hash table: entry + 1, 0 empty */
     int64_t  hcap;
+    uint8_t  borrowed; /* 1 when data points directly into caller buffers (do not free) */
 } TStage;
 
 /* How one column is stored (the representation step) */
@@ -273,11 +274,14 @@ struct TypedIn {
     uint8_t       *rel_plain;
     uint8_t       *rel_key;       /* 1 when AURA_REL_KEY stated for caller column c (Format 1.2) */
     int            no_discover;   /* AURA_W_NO_DISCOVER: only what is stated */
+    int            one_batch;     /* AURA_W_ONE_BATCH: single batch before finish (zero-copy planning) */
+    int            one_batch_used;
     int            wrote;         /* at least one batch was written (or columns were given at aura_writer_open) */
 };
 
 static void tstage_free(TStage *s) {
-    free(s->data); free(s->offs); free(s->nulls); free(s->ids); free(s->ht);
+    if (!s->borrowed) free(s->data);
+    free(s->offs); free(s->nulls); free(s->ids); free(s->ht);
     memset(s, 0, sizeof(*s));
 }
 
@@ -398,7 +402,16 @@ static void typed_free(TypedIn *t) {
 static int grow(void **p, int64_t *cap, int64_t need, size_t esz) {
     if (need <= *cap) return AURA_OK;
     int64_t nc = *cap ? *cap : 256;
-    while (nc < need) nc *= 2;
+    while (nc < need) {
+        if ((size_t)nc * esz >= (16u << 20)) {
+            int64_t step = nc / 4;
+            if (step < 1) step = 1;
+            if (nc > INT64_MAX / 4 - step) { nc = need; break; }
+            nc += step;
+        } else {
+            nc *= 2;
+        }
+    }
     void *np = realloc(*p, (size_t)nc * esz);
     if (!np) return AURA_ERR_NOMEM;
     *p = np;
@@ -852,7 +865,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
         return terr(AURA_ERR_ARGS, "block_rows must be 16 .. 2^24, got %u", o.block_rows);
     if (o.profile > AURA_PROFILE_SMALL) return terr(AURA_ERR_ARGS, "unknown profile %u", o.profile);
     if (o.flags & ~(uint32_t)(AURA_W_NO_TIME | AURA_W_NO_FSYNC | AURA_W_BOOK | AURA_W_FOLD_SNAPSHOTS | AURA_W_NO_DISCOVER |
-                               AURA_W_DISCOVER))
+                               AURA_W_DISCOVER | AURA_W_ONE_BATCH))
         return terr(AURA_ERR_ARGS, "unknown writer flags 0x%x", o.flags);
     if ((o.flags & AURA_W_DISCOVER) && (o.flags & AURA_W_NO_DISCOVER))
         return terr(AURA_ERR_ARGS, "AURA_W_DISCOVER and AURA_W_NO_DISCOVER are both given");
@@ -883,6 +896,7 @@ int aura_writer_open(AuraWriter **out, const char *path, const AuraColumnSpec *c
     t->flags = o.flags;
     /* the caller's choice, else the default (aura.h: one line) */
     t->no_discover = (o.flags & AURA_W_DISCOVER) ? 0 : ((o.flags | AURA_W_DEFAULT_FLAGS) & AURA_W_NO_DISCOVER) != 0;
+    t->one_batch = (o.flags & AURA_W_ONE_BATCH) != 0;
     t->time_stated = -1;
     t->meta = (AuraMeta *)calloc(o.nmeta ? o.nmeta : 1, sizeof(AuraMeta));
     t->rel = (AuraRelation *)calloc(o.nrelations ? o.nrelations : 1, sizeof(AuraRelation));
@@ -1077,11 +1091,28 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
         if (lt_offsets(ty->type)) {
             if (grow((void **)&s->offs, &s->ocap, have + n + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
             if (have == 0) s->offs[0] = 0;
+            int64_t add_bytes = 0;
             for (int64_t r = 0; r < n; r++) {
                 const uint8_t *p = NULL;
                 int64_t len = 0;
                 if (!in_null(a, j0 + r)) in_text(a, ty, j0 + r, &p, &len);
-                if (grow((void **)&s->data, &s->cap, s->nbytes + len, 1) != AURA_OK) return AURA_ERR_NOMEM;
+                add_bytes += len;
+            }
+            if (s->nbytes + add_bytes > s->cap) {
+                if (have == 0) {
+                    int64_t nc = add_bytes > 0 ? add_bytes : 1;
+                    uint8_t *np = (uint8_t *)realloc(s->data, (size_t)nc);
+                    if (!np) return AURA_ERR_NOMEM;
+                    s->data = np;
+                    s->cap = nc;
+                } else if (grow((void **)&s->data, &s->cap, s->nbytes + add_bytes, 1) != AURA_OK) {
+                    return AURA_ERR_NOMEM;
+                }
+            }
+            for (int64_t r = 0; r < n; r++) {
+                const uint8_t *p = NULL;
+                int64_t len = 0;
+                if (!in_null(a, j0 + r)) in_text(a, ty, j0 + r, &p, &len);
                 if (len) memcpy(s->data + s->nbytes, p, (size_t)len);
                 s->nbytes += len;
                 s->offs[have + r + 1] = s->nbytes;
@@ -1099,6 +1130,75 @@ static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_
         }
     }
     t->st_rows += n;
+    return AURA_OK;
+}
+
+/* Populate t->st with the first n rows of cols for immediate planning, borrowing large text/binary payloads
+   directly from caller buffers (zero copy) so a huge batch never duplicates its strings in TStage. */
+static int tstage_borrow(TypedIn *t, const AuraArrayIn *cols, int64_t n) {
+    static const uint8_t empty_b = 0;
+    if (n <= 0) return AURA_OK;
+    for (uint32_t i = 0; i < t->n; i++) {
+        const AuraArrayIn *a = &cols[i];
+        const AuraLogical *ty = &t->types[i];
+        TStage *s = &t->st[i];
+        int64_t j0 = a->offset;
+        int has_null = ty->type == AURA_T_NULL;
+        for (int64_t r = 0; a->validity && r < n && !has_null; r++) has_null = in_null(a, j0 + r);
+        if (has_null) {
+            s->nulls = (uint8_t *)malloc((size_t)n);
+            if (!s->nulls) return AURA_ERR_NOMEM;
+            s->ncap = n;
+            for (int64_t r = 0; r < n; r++) s->nulls[r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r));
+        }
+        if (ty->type == AURA_T_NULL) continue;
+        if (lt_offsets(ty->type)) {
+            int wide = (a->flags & AURA_IN_OFFSETS64) != 0;
+            if (a->flags & AURA_IN_DICT) {
+                s->data = a->dict_bytes ? (uint8_t *)a->dict_bytes : (uint8_t *)&empty_b;
+                s->borrowed = 1;
+                s->dn = a->dict_len;
+                s->offs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(a->dict_len + 1));
+                s->ids = (int32_t *)malloc(sizeof(int32_t) * (size_t)n);
+                if (!s->offs || !s->ids) return AURA_ERR_NOMEM;
+                s->ocap = a->dict_len + 1;
+                s->idcap = n;
+                for (int64_t k = 0; k <= a->dict_len; k++) s->offs[k] = in_off(a->dict_offsets, wide, k);
+                for (int64_t r = 0; r < n; r++) {
+                    if (s->nulls && s->nulls[r]) { s->ids[r] = 0; continue; }
+                    int32_t k = 0;
+                    memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)(j0 + r), 4);
+                    s->ids[r] = k;
+                }
+            } else {
+                s->data = a->values ? (uint8_t *)a->values : (uint8_t *)&empty_b;
+                s->borrowed = 1;
+                s->offs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(n + 1));
+                if (!s->offs) return AURA_ERR_NOMEM;
+                s->ocap = n + 1;
+                for (int64_t r = 0; r <= n; r++) s->offs[r] = in_off(a->offsets, wide, j0 + r);
+                s->nbytes = s->offs[n] - s->offs[0];
+            }
+            continue;
+        }
+        uint32_t w = lt_width(ty);
+        if (ty->type == AURA_T_FIXED_BINARY && w > 16) {
+            s->data = a->values ? (uint8_t *)a->values + (size_t)j0 * w : (uint8_t *)&empty_b;
+            s->borrowed = 1;
+            continue;
+        }
+        s->data = (uint8_t *)malloc((size_t)n * w);
+        if (!s->data) return AURA_ERR_NOMEM;
+        s->cap = n * (int64_t)w;
+        if (ty->type == AURA_T_BOOL) {
+            for (int64_t r = 0; r < n; r++) s->data[r] = (uint8_t)(!in_null(a, j0 + r) && in_bool(a, j0 + r));
+        } else {
+            memcpy(s->data, (const uint8_t *)a->values + (size_t)j0 * w, (size_t)n * w);
+            for (int64_t r = 0; has_null && r < n; r++)
+                if (in_null(a, j0 + r)) memset(s->data + (size_t)r * w, 0, w);
+        }
+    }
+    t->st_rows = n;
     return AURA_OK;
 }
 
@@ -2227,8 +2327,9 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
     return AURA_OK;
 }
 
-/* Rows [r0, r0 + n) of the caller's arrays to the container writer, n <= block_rows */
-static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n) {
+/* Rows [r0, r0 + n) of the caller's arrays to the container writer, n <= block_rows (or plan_span).
+   When drop_stage is set, each caller column's staged buffer is freed as soon as it is converted. */
+static int typed_feed_chunk_ex(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n, int drop_stage) {
     TypedIn *t = w->typed;
     if (cv_reserve(t, w->schema.num_columns, n) != AURA_OK) return AURA_ERR_NOMEM;
     AuraColIn *cin = (AuraColIn *)calloc(t->n, sizeof(AuraColIn));
@@ -2237,6 +2338,7 @@ static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, 
     for (uint32_t j = 0; j < t->n && rc == AURA_OK; j++) {
         uint32_t c = t->perm[j];
         rc = convert_column(w, j, &cols[c], &t->types[c], t->names[c], cols[c].offset + r0, n, r0, cin);
+        if (drop_stage) tstage_free(&t->st[c]);
     }
     if (rc == AURA_OK) {
         rc = aura_writer_write_batch(w, n, 0, NULL, cin);
@@ -2244,6 +2346,10 @@ static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, 
     }
     free(cin);
     return rc;
+}
+
+static int typed_feed_chunk(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n) {
+    return typed_feed_chunk_ex(w, cols, r0, n, 0);
 }
 
 static int typed_feed(AuraWriter *w, const AuraArrayIn *cols, int64_t r0, int64_t n) {
@@ -2313,7 +2419,12 @@ static int typed_plan_and_flush(AuraWriter *w, int more) {
     tstage_arrays(t, sa);
     /* more than a block held: the rows go in as one batch, so the planner's second stage sees all of them */
     w->plan_span = t->st_rows > (int64_t)t->block_rows ? t->st_rows : 0;
-    rc = w->plan_span ? typed_feed_chunk(w, sa, 0, t->st_rows) : typed_feed(w, sa, 0, t->st_rows);
+    if (t->st_rows == 0)
+        rc = AURA_OK;
+    else if (t->st_rows <= (int64_t)t->block_rows)
+        rc = typed_feed_chunk_ex(w, sa, 0, t->st_rows, 1);
+    else
+        rc = w->plan_span ? typed_feed_chunk_ex(w, sa, 0, t->st_rows, 1) : typed_feed(w, sa, 0, t->st_rows);
     w->plan_span = 0;
     free(sa);
     for (uint32_t i = 0; i < t->n; i++) tstage_free(&t->st[i]);
@@ -2350,10 +2461,13 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     if (!cols || rows < 0) return terr(AURA_ERR_ARGS, "aura_writer_write: no columns or a negative row count");
     TypedIn *t = w->typed;
     if (!t->n) return terr(AURA_ERR_ARGS, "a writer opened without columns takes named batches (aura_writer_write_named)");
+    if (t->one_batch && t->one_batch_used)
+        return (w->failed = terr(AURA_ERR_ARGS, "a writer opened with AURA_W_ONE_BATCH accepts only one batch"));
     if (t->hold_all && rows > book_hold_rows(t) - t->st_rows) return (w->failed = book_hold_error(t, rows));
     int rc = typed_check_batch(t, cols, rows);
     if (rc != AURA_OK) return rc;
     t->wrote = 1;
+    if (t->one_batch) t->one_batch_used = 1;
     int64_t r = 0;
     if (t->stream) { /* a book with every role stated: its messages are coded as they complete */
         rc = book_stream_write(w, cols, rows);
@@ -2366,15 +2480,39 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
         return AURA_OK;
     }
     if (!t->planned) {
-        /* hold the first typed_hold_rows rows; the plan waits until a row beyond them arrives, or finish */
-        int64_t take = typed_hold_rows(t) - t->st_rows;
-        if (take > rows) take = rows;
-        rc = tstage_append(t, cols, 0, take);
-        if (rc != AURA_OK) return (w->failed = terr(rc, "out of memory"));
-        r = take;
-        if (r == rows) return AURA_OK;
-        rc = typed_plan_and_flush(w, 1);
-        if (rc != AURA_OK) return (w->failed = rc);
+        int64_t hold = typed_hold_rows(t);
+        /* Zero-copy planning when no rows are staged yet and this batch triggers planning immediately
+           (either a one-shot write or a single batch exceeding the staging hold window). */
+        if (t->st_rows == 0 && (t->one_batch || rows > hold)) {
+            int64_t plan_n = rows < (int64_t)t->block_rows ? rows : (int64_t)t->block_rows;
+            int more = t->one_batch ? (rows > plan_n) : 1;
+            rc = tstage_borrow(t, cols, plan_n);
+            if (rc == AURA_OK) rc = typed_plan(w, plan_n, more);
+            for (uint32_t i = 0; i < t->n; i++) tstage_free(&t->st[i]);
+            t->st_rows = 0;
+            if (rc != AURA_OK) return (w->failed = rc);
+            int64_t span = rows < hold ? rows : hold;
+            if (span > (int64_t)t->block_rows) {
+                w->plan_span = span;
+                rc = typed_feed_chunk(w, cols, 0, span);
+                w->plan_span = 0;
+            } else {
+                rc = typed_feed(w, cols, 0, span);
+            }
+            if (rc != AURA_OK) return (w->failed = rc);
+            r = span;
+            if (r == rows) return AURA_OK;
+        } else {
+            /* hold the first typed_hold_rows rows; the plan waits until a row beyond them arrives, or finish */
+            int64_t take = hold - t->st_rows;
+            if (take > rows) take = rows;
+            rc = tstage_append(t, cols, 0, take);
+            if (rc != AURA_OK) return (w->failed = terr(rc, "out of memory"));
+            r = take;
+            if (r == rows) return AURA_OK;
+            rc = typed_plan_and_flush(w, 1);
+            if (rc != AURA_OK) return (w->failed = rc);
+        }
     }
     rc = typed_feed(w, cols, r, rows - r);
     if (rc != AURA_OK) w->failed = rc;

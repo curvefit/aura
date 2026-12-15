@@ -67,6 +67,7 @@ struct Typed {
     opts: WriteOptions,
     meta: Vec<(CString, Vec<u8>)>,
     attachments: Vec<(CString, u8, Vec<u8>)>,
+    one_batch: bool,
 }
 
 unsafe impl Send for Writer {}
@@ -988,7 +989,13 @@ pub fn write_to_vec(batch: &Batch) -> Result<Vec<u8>> {
 /// [`write()`] with options.
 pub fn write_with(path: impl AsRef<Path>, batch: &Batch, opts: &WriteOptions) -> Result<()> {
     let mut w = if batch.groups().is_empty() {
-        Writer::open(path, opts)?
+        let mut w = Writer::open(path, opts)?;
+        if opts.book.is_none() && !opts.fold_snapshots {
+            if let Some(t) = w.typed.as_mut() {
+                t.one_batch = true;
+            }
+        }
+        w
     } else {
         Writer::create(path, &opts.schema_for(batch)?)?
     };
@@ -1040,7 +1047,13 @@ fn report_of(w: &Writer, work0: [u64; 4]) -> Result<Report> {
 /// [`write_to_vec`] with options.
 pub fn write_to_vec_with(batch: &Batch, opts: &WriteOptions) -> Result<Vec<u8>> {
     let mut w = if batch.groups().is_empty() {
-        Writer::open_memory(opts)?
+        let mut w = Writer::open_memory(opts)?;
+        if opts.book.is_none() && !opts.fold_snapshots {
+            if let Some(t) = w.typed.as_mut() {
+                t.one_batch = true;
+            }
+        }
+        w
     } else {
         let mut w = Writer::create_memory(&opts.schema_for(batch)?)?;
         for (name, codec, data) in &opts.attachments {
@@ -1058,6 +1071,7 @@ impl Typed {
             opts: opts.clone(),
             meta: Vec::new(),
             attachments: Vec::new(),
+            one_batch: false,
         }
     }
 }
@@ -1402,6 +1416,9 @@ impl Writer {
             Some(true) => flags |= ffi::AURA_W_DISCOVER,
             Some(false) => flags |= ffi::AURA_W_NO_DISCOVER,
             None => {} // the core's default
+        }
+        if t.one_batch && t.opts.book.is_none() && !t.opts.fold_snapshots {
+            flags |= ffi::AURA_W_ONE_BATCH;
         }
         let description = t.opts.description.as_deref().map(cstr).transpose()?;
         let plan = t.opts.plan.as_deref().map(plan_bytes).transpose()?;
