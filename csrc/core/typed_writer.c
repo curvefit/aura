@@ -249,6 +249,8 @@ struct TypedIn {
     int            hold_all;      /* AURA_W_BOOK, or a wide snapshot table to fold (AURA_W_FOLD_SNAPSHOTS) */
     int            stream;        /* AURA_W_BOOK with every role stated: written as its messages complete */
     struct BookStream *bs;        /* its state once planned (book_input.c) */
+    int            grouped;       /* aura_writer_write_book_grouped: messages + level counts streaming */
+    struct BookGrouped *bg;       /* its state (book_input.c) */
     uint8_t       *role;          /* per caller column: the role stated for it (AURA_ROLE_*), 0 none */
     uint8_t        none_snapshot; /* AURA_REL_ROLE SNAPSHOT with no column: the book has no snapshot flag */
     AuraBookSuggestion *suggest;  /* aura_writer_book_suggest: decide the roles, write nothing */
@@ -364,6 +366,7 @@ static int tstage_text_ids(TStage *s, const AuraArrayIn *a, const AuraLogical *t
 /* The book input (book_input.c, after this module) */
 struct BookWide;
 struct BookStream;
+struct BookGrouped;
 static void book_wide_free(struct BookWide *b);
 static int  book_wide_detect(TypedIn *t);
 static int  book_finish(AuraWriter *w);
@@ -371,6 +374,8 @@ static void book_stream_free(struct BookStream *bs);
 static int  book_stream_eligible(const TypedIn *t);
 static int  book_stream_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows);
 static int  book_stream_finish(AuraWriter *w);
+static void book_grouped_free(struct BookGrouped *bg);
+static int  book_grouped_finish(AuraWriter *w);
 
 static void typed_free(TypedIn *t) {
     if (!t) return;
@@ -396,6 +401,7 @@ static void typed_free(TypedIn *t) {
     free(t->bscale);
     book_wide_free(t->wide);
     book_stream_free(t->bs);
+    book_grouped_free(t->bg);
     free(t);
 }
 
@@ -978,156 +984,166 @@ fail:
 }
 
 /* ---- Batch checks (before any row is taken) ------------------------------------------------------------ */
-static int typed_check_batch(const TypedIn *t, const AuraArrayIn *cols, int64_t rows) {
-    for (uint32_t i = 0; i < t->n; i++) {
-        const AuraArrayIn *a = &cols[i];
-        const AuraLogical *ty = &t->types[i];
-        const char *nm = t->names[i];
-        uint32_t allowed = AURA_IN_NULL_BYTES | (ty->type == AURA_T_BOOL ? AURA_IN_BOOL_BYTES : 0) |
-                           (lt_offsets(ty->type) ? AURA_IN_OFFSETS64 | AURA_IN_DICT : 0);
-        if (a->flags & ~allowed) return terr(AURA_ERR_TYPE, "column '%s': input flags 0x%x do not fit a %s column",
-                                             nm, a->flags, LT_NAMES[ty->type]);
-        if (a->offset < 0 || a->offset > INT64_MAX / 64 - rows)
-            return terr(AURA_ERR_ARGS, "column '%s': negative or too large array offset", nm);
-        if (ty->not_null && a->validity)
-            for (int64_t r = 0; r < rows; r++)
-                if (in_null(a, a->offset + r))
-                    return terr(AURA_ERR_TYPE, "column '%s' is declared not null (nullable=False) but row %lld of this "
-                                "batch is null", nm, (long long)r);
-        if (rows == 0 || ty->type == AURA_T_NULL) continue;
-        int64_t j0 = a->offset, j1 = a->offset + rows;
-        if (lt_offsets(ty->type)) {
-            int wide = (a->flags & AURA_IN_OFFSETS64) != 0;
-            if (a->flags & AURA_IN_DICT) {
-                if (!a->values || a->dict_len < 0 || !a->dict_offsets || (a->dict_len > 0 && !a->dict_bytes &&
-                    in_off(a->dict_offsets, wide, a->dict_len) != in_off(a->dict_offsets, wide, 0)))
-                    return terr(AURA_ERR_ARGS, "column '%s': dictionary input without indices or dictionary", nm);
-                if (a->dict_len > INT32_MAX) return terr(AURA_ERR_ARGS, "column '%s': dictionary too large", nm);
-                int64_t prev = in_off(a->dict_offsets, wide, 0);
-                if (prev < 0) return terr(AURA_ERR_ARGS, "column '%s': negative dictionary offset", nm);
-                for (int64_t k = 1; k <= a->dict_len; k++) {
-                    int64_t o = in_off(a->dict_offsets, wide, k);
-                    if (o < prev) return terr(AURA_ERR_ARGS, "column '%s': dictionary offsets decrease at entry %lld",
-                                              nm, (long long)k - 1);
-                    if (ty->type == AURA_T_STRING) {
-                        int64_t bad = utf8_bad(a->dict_bytes + prev, o - prev);
-                        if (bad >= 0)
-                            return terr(AURA_ERR_TYPE, "column '%s': dictionary entry %lld is not valid UTF-8 (byte %lld); "
-                                        "store bytes as a binary column", nm, (long long)k - 1, (long long)bad);
-                    }
-                    prev = o;
+static int typed_check_col(const TypedIn *t, uint32_t i, const AuraArrayIn *a, int64_t rows) {
+    const AuraLogical *ty = &t->types[i];
+    const char *nm = t->names[i];
+    uint32_t allowed = AURA_IN_NULL_BYTES | (ty->type == AURA_T_BOOL ? AURA_IN_BOOL_BYTES : 0) |
+                       (lt_offsets(ty->type) ? AURA_IN_OFFSETS64 | AURA_IN_DICT : 0);
+    if (a->flags & ~allowed) return terr(AURA_ERR_TYPE, "column '%s': input flags 0x%x do not fit a %s column",
+                                         nm, a->flags, LT_NAMES[ty->type]);
+    if (a->offset < 0 || a->offset > INT64_MAX / 64 - rows)
+        return terr(AURA_ERR_ARGS, "column '%s': negative or too large array offset", nm);
+    if (ty->not_null && a->validity)
+        for (int64_t r = 0; r < rows; r++)
+            if (in_null(a, a->offset + r))
+                return terr(AURA_ERR_TYPE, "column '%s' is declared not null (nullable=False) but row %lld of this "
+                            "batch is null", nm, (long long)r);
+    if (rows == 0 || ty->type == AURA_T_NULL) return AURA_OK;
+    int64_t j0 = a->offset, j1 = a->offset + rows;
+    if (lt_offsets(ty->type)) {
+        int wide = (a->flags & AURA_IN_OFFSETS64) != 0;
+        if (a->flags & AURA_IN_DICT) {
+            if (!a->values || a->dict_len < 0 || !a->dict_offsets || (a->dict_len > 0 && !a->dict_bytes &&
+                in_off(a->dict_offsets, wide, a->dict_len) != in_off(a->dict_offsets, wide, 0)))
+                return terr(AURA_ERR_ARGS, "column '%s': dictionary input without indices or dictionary", nm);
+            if (a->dict_len > INT32_MAX) return terr(AURA_ERR_ARGS, "column '%s': dictionary too large", nm);
+            int64_t prev = in_off(a->dict_offsets, wide, 0);
+            if (prev < 0) return terr(AURA_ERR_ARGS, "column '%s': negative dictionary offset", nm);
+            for (int64_t k = 1; k <= a->dict_len; k++) {
+                int64_t o = in_off(a->dict_offsets, wide, k);
+                if (o < prev) return terr(AURA_ERR_ARGS, "column '%s': dictionary offsets decrease at entry %lld",
+                                          nm, (long long)k - 1);
+                if (ty->type == AURA_T_STRING) {
+                    int64_t bad = utf8_bad(a->dict_bytes + prev, o - prev);
+                    if (bad >= 0)
+                        return terr(AURA_ERR_TYPE, "column '%s': dictionary entry %lld is not valid UTF-8 (byte %lld); "
+                                    "store bytes as a binary column", nm, (long long)k - 1, (long long)bad);
                 }
-                for (int64_t j = j0; j < j1; j++) {
-                    if (in_null(a, j)) continue;
-                    int32_t k;
-                    memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)j, 4);
-                    if (k < 0 || k >= a->dict_len)
-                        return terr(AURA_ERR_ARGS, "column '%s': dictionary index %d at row %lld is outside the "
-                                    "dictionary of %lld entries", nm, k, (long long)(j - j0), (long long)a->dict_len);
-                }
-            } else {
-                if (!a->offsets) return terr(AURA_ERR_ARGS, "column '%s': text input without offsets", nm);
-                int64_t first = in_off(a->offsets, wide, j0), prev = first;
-                if (first < 0) return terr(AURA_ERR_ARGS, "column '%s': negative text offset", nm);
+                prev = o;
+            }
+            for (int64_t j = j0; j < j1; j++) {
+                if (in_null(a, j)) continue;
+                int32_t k;
+                memcpy(&k, (const uint8_t *)a->values + 4 * (size_t)j, 4);
+                if (k < 0 || k >= a->dict_len)
+                    return terr(AURA_ERR_ARGS, "column '%s': dictionary index %d at row %lld is outside the "
+                                "dictionary of %lld entries", nm, k, (long long)(j - j0), (long long)a->dict_len);
+            }
+        } else {
+            if (!a->offsets) return terr(AURA_ERR_ARGS, "column '%s': text input without offsets", nm);
+            int64_t first = in_off(a->offsets, wide, j0), prev = first;
+            if (first < 0) return terr(AURA_ERR_ARGS, "column '%s': negative text offset", nm);
+            for (int64_t j = j0; j < j1; j++) {
+                int64_t o = in_off(a->offsets, wide, j + 1);
+                if (o < prev) return terr(AURA_ERR_ARGS, "column '%s': offsets decrease at row %lld", nm,
+                                          (long long)(j - j0));
+                prev = o;
+            }
+            if (prev > first && !a->values) return terr(AURA_ERR_ARGS, "column '%s': text offsets without bytes", nm);
+            /* UTF-8: bytes that are all ASCII are valid in every row, wherever the rows are cut (one pass of
+               8 bytes at a time instead of a walk per row); else row by row */
+            if (ty->type == AURA_T_STRING && prev > first && !ascii_only((const uint8_t *)a->values + first, prev - first)) {
+                prev = first;
                 for (int64_t j = j0; j < j1; j++) {
                     int64_t o = in_off(a->offsets, wide, j + 1);
-                    if (o < prev) return terr(AURA_ERR_ARGS, "column '%s': offsets decrease at row %lld", nm,
-                                              (long long)(j - j0));
+                    if (o > prev && !in_null(a, j)) {
+                        int64_t bad = utf8_bad((const uint8_t *)a->values + prev, o - prev);
+                        if (bad >= 0)
+                            return terr(AURA_ERR_TYPE, "column '%s': row %lld is not valid UTF-8 (byte %lld); store bytes "
+                                        "as a binary column", nm, (long long)(j - j0), (long long)bad);
+                    }
                     prev = o;
                 }
-                if (prev > first && !a->values) return terr(AURA_ERR_ARGS, "column '%s': text offsets without bytes", nm);
-                /* UTF-8: bytes that are all ASCII are valid in every row, wherever the rows are cut (one pass of
-                   8 bytes at a time instead of a walk per row); else row by row */
-                if (ty->type == AURA_T_STRING && prev > first && !ascii_only((const uint8_t *)a->values + first, prev - first)) {
-                    prev = first;
-                    for (int64_t j = j0; j < j1; j++) {
-                        int64_t o = in_off(a->offsets, wide, j + 1);
-                        if (o > prev && !in_null(a, j)) {
-                            int64_t bad = utf8_bad((const uint8_t *)a->values + prev, o - prev);
-                            if (bad >= 0)
-                                return terr(AURA_ERR_TYPE, "column '%s': row %lld is not valid UTF-8 (byte %lld); store bytes "
-                                            "as a binary column", nm, (long long)(j - j0), (long long)bad);
-                        }
-                        prev = o;
-                    }
-                }
             }
-            continue;
         }
-        if (!a->values) return terr(AURA_ERR_ARGS, "column '%s': no values buffer", nm);
-        if (ty->type == AURA_T_DECIMAL && ty->dec_width == 32) {
-            for (int64_t j = j0; j < j1; j++) {
-                int64_t lo, hi;
-                if (!in_null(a, j) && !in_dec(a->values, j, 32, &lo, &hi))
-                    return terr(AURA_ERR_OVERFLOW, "column '%s': decimal value at row %lld does not fit in 128 bits; "
-                                "cast the column to a narrower decimal or to text", nm, (long long)(j - j0));
-            }
+        return AURA_OK;
+    }
+    if (!a->values) return terr(AURA_ERR_ARGS, "column '%s': no values buffer", nm);
+    if (ty->type == AURA_T_DECIMAL && ty->dec_width == 32) {
+        for (int64_t j = j0; j < j1; j++) {
+            int64_t lo, hi;
+            if (!in_null(a, j) && !in_dec(a->values, j, 32, &lo, &hi))
+                return terr(AURA_ERR_OVERFLOW, "column '%s': decimal value at row %lld does not fit in 128 bits; "
+                            "cast the column to a narrower decimal or to text", nm, (long long)(j - j0));
         }
     }
     return AURA_OK;
 }
 
+static int typed_check_batch(const TypedIn *t, const AuraArrayIn *cols, int64_t rows) {
+    for (uint32_t i = 0; i < t->n; i++) {
+        int rc = typed_check_col(t, i, &cols[i], rows);
+        if (rc != AURA_OK) return rc;
+    }
+    return AURA_OK;
+}
+
 /* ---- Staging the rows the plan is made from ------------------------------------------------------------ */
+static int tstage_append_col(TypedIn *t, uint32_t i, const AuraArrayIn *a, int64_t have, int64_t r0, int64_t n) {
+    if (n <= 0) return AURA_OK;
+    const AuraLogical *ty = &t->types[i];
+    TStage *s = &t->st[i];
+    int64_t j0 = a->offset + r0;
+    int has_null = ty->type == AURA_T_NULL;
+    for (int64_t r = 0; a->validity && r < n && !has_null; r++) has_null = in_null(a, j0 + r);
+    if (has_null || s->nulls) {
+        int fresh = s->nulls == NULL;
+        if (grow((void **)&s->nulls, &s->ncap, have + n, 1) != AURA_OK) return AURA_ERR_NOMEM;
+        if (fresh) memset(s->nulls, 0, (size_t)have);
+        for (int64_t r = 0; r < n; r++) s->nulls[have + r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r));
+    }
+    if (ty->type == AURA_T_NULL) return AURA_OK;
+    if (lt_offsets(ty->type) && t->hold_all) { /* a book: text as ids of its distinct values */
+        return tstage_text_ids(s, a, ty, j0, n, have);
+    }
+    if (lt_offsets(ty->type)) {
+        if (grow((void **)&s->offs, &s->ocap, have + n + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
+        if (have == 0) s->offs[0] = 0;
+        int64_t add_bytes = 0;
+        for (int64_t r = 0; r < n; r++) {
+            const uint8_t *p = NULL;
+            int64_t len = 0;
+            if (!in_null(a, j0 + r)) in_text(a, ty, j0 + r, &p, &len);
+            add_bytes += len;
+        }
+        if (s->nbytes + add_bytes > s->cap) {
+            if (have == 0) {
+                int64_t nc = add_bytes > 0 ? add_bytes : 1;
+                uint8_t *np = (uint8_t *)realloc(s->data, (size_t)nc);
+                if (!np) return AURA_ERR_NOMEM;
+                s->data = np;
+                s->cap = nc;
+            } else if (grow((void **)&s->data, &s->cap, s->nbytes + add_bytes, 1) != AURA_OK) {
+                return AURA_ERR_NOMEM;
+            }
+        }
+        for (int64_t r = 0; r < n; r++) {
+            const uint8_t *p = NULL;
+            int64_t len = 0;
+            if (!in_null(a, j0 + r)) in_text(a, ty, j0 + r, &p, &len);
+            if (len) memcpy(s->data + s->nbytes, p, (size_t)len);
+            s->nbytes += len;
+            s->offs[have + r + 1] = s->nbytes;
+        }
+        return AURA_OK;
+    }
+    uint32_t w = lt_width(ty);
+    if (grow((void **)&s->data, &s->cap, (have + n) * (int64_t)w, 1) != AURA_OK) return AURA_ERR_NOMEM;
+    if (ty->type == AURA_T_BOOL) {
+        for (int64_t r = 0; r < n; r++) s->data[have + r] = (uint8_t)(!in_null(a, j0 + r) && in_bool(a, j0 + r));
+    } else {
+        memcpy(s->data + (size_t)have * w, (const uint8_t *)a->values + (size_t)j0 * w, (size_t)n * w);
+        for (int64_t r = 0; has_null && r < n; r++)  /* the value under a null is not the caller's: zero it */
+            if (in_null(a, j0 + r)) memset(s->data + (size_t)(have + r) * w, 0, w);
+    }
+    return AURA_OK;
+}
+
 static int tstage_append(TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_t n) {
     if (n <= 0) return AURA_OK; /* an empty batch: nothing to hold (and no buffer to copy from) */
     for (uint32_t i = 0; i < t->n; i++) {
-        const AuraArrayIn *a = &cols[i];
-        const AuraLogical *ty = &t->types[i];
-        TStage *s = &t->st[i];
-        int64_t have = t->st_rows, j0 = a->offset + r0;
-        int has_null = ty->type == AURA_T_NULL;
-        for (int64_t r = 0; a->validity && r < n && !has_null; r++) has_null = in_null(a, j0 + r);
-        if (has_null || s->nulls) {
-            int fresh = s->nulls == NULL;
-            if (grow((void **)&s->nulls, &s->ncap, have + n, 1) != AURA_OK) return AURA_ERR_NOMEM;
-            if (fresh) memset(s->nulls, 0, (size_t)have);
-            for (int64_t r = 0; r < n; r++) s->nulls[have + r] = (uint8_t)(ty->type == AURA_T_NULL || in_null(a, j0 + r));
-        }
-        if (ty->type == AURA_T_NULL) continue;
-        if (lt_offsets(ty->type) && t->hold_all) { /* a book: text as ids of its distinct values */
-            if (tstage_text_ids(s, a, ty, j0, n, have) != AURA_OK) return AURA_ERR_NOMEM;
-            continue;
-        }
-        if (lt_offsets(ty->type)) {
-            if (grow((void **)&s->offs, &s->ocap, have + n + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
-            if (have == 0) s->offs[0] = 0;
-            int64_t add_bytes = 0;
-            for (int64_t r = 0; r < n; r++) {
-                const uint8_t *p = NULL;
-                int64_t len = 0;
-                if (!in_null(a, j0 + r)) in_text(a, ty, j0 + r, &p, &len);
-                add_bytes += len;
-            }
-            if (s->nbytes + add_bytes > s->cap) {
-                if (have == 0) {
-                    int64_t nc = add_bytes > 0 ? add_bytes : 1;
-                    uint8_t *np = (uint8_t *)realloc(s->data, (size_t)nc);
-                    if (!np) return AURA_ERR_NOMEM;
-                    s->data = np;
-                    s->cap = nc;
-                } else if (grow((void **)&s->data, &s->cap, s->nbytes + add_bytes, 1) != AURA_OK) {
-                    return AURA_ERR_NOMEM;
-                }
-            }
-            for (int64_t r = 0; r < n; r++) {
-                const uint8_t *p = NULL;
-                int64_t len = 0;
-                if (!in_null(a, j0 + r)) in_text(a, ty, j0 + r, &p, &len);
-                if (len) memcpy(s->data + s->nbytes, p, (size_t)len);
-                s->nbytes += len;
-                s->offs[have + r + 1] = s->nbytes;
-            }
-            continue;
-        }
-        uint32_t w = lt_width(ty);
-        if (grow((void **)&s->data, &s->cap, (have + n) * (int64_t)w, 1) != AURA_OK) return AURA_ERR_NOMEM;
-        if (ty->type == AURA_T_BOOL) {
-            for (int64_t r = 0; r < n; r++) s->data[have + r] = (uint8_t)(!in_null(a, j0 + r) && in_bool(a, j0 + r));
-        } else {
-            memcpy(s->data + (size_t)have * w, (const uint8_t *)a->values + (size_t)j0 * w, (size_t)n * w);
-            for (int64_t r = 0; has_null && r < n; r++)  /* the value under a null is not the caller's: zero it */
-                if (in_null(a, j0 + r)) memset(s->data + (size_t)(have + r) * w, 0, w);
-        }
+        int rc = tstage_append_col(t, i, &cols[i], t->st_rows, r0, n);
+        if (rc != AURA_OK) return rc;
     }
     t->st_rows += n;
     return AURA_OK;
@@ -2156,13 +2172,32 @@ static int typed_intern(AuraWriter *w, uint32_t ic, const AuraArrayIn *a, const 
         int64_t e = r;
         while (e < n && !in_null(a, j0 + e)) e++;
         if (grow((void **)&t->tx_offs, &t->tx_cap, e - r + 1, sizeof(int64_t)) != AURA_OK) return AURA_ERR_NOMEM;
-        const uint8_t *base, *p;
-        int64_t len;
-        in_text(a, ty, j0 + r, &base, &len);
+        const uint8_t *base = NULL;
         t->tx_offs[0] = 0;
-        for (int64_t q = r; q < e; q++) {
-            in_text(a, ty, j0 + q, &p, &len);
-            t->tx_offs[q - r + 1] = (int64_t)(p - base) + len;
+        if (ty->type == AURA_T_FIXED_BINARY) {
+            const int64_t fw = ty->fixed_width;
+            base = a->values ? (const uint8_t *)a->values + (size_t)(j0 + r) * (size_t)fw : NULL;
+            for (int64_t q = 0; q < e - r; q++) t->tx_offs[q + 1] = (q + 1) * fw;
+        } else if (a->flags & AURA_IN_OFFSETS64) {
+            const uint8_t *ob = (const uint8_t *)a->offsets + 8 * (size_t)(j0 + r);
+            int64_t o0;
+            memcpy(&o0, ob, 8);
+            base = a->values ? (const uint8_t *)a->values + o0 : NULL;
+            for (int64_t q = 0; q < e - r; q++) {
+                int64_t oq;
+                memcpy(&oq, ob + 8 * (size_t)(q + 1), 8);
+                t->tx_offs[q + 1] = oq - o0;
+            }
+        } else {
+            const uint8_t *ob = (const uint8_t *)a->offsets + 4 * (size_t)(j0 + r);
+            int32_t o0;
+            memcpy(&o0, ob, 4);
+            base = a->values ? (const uint8_t *)a->values + o0 : NULL;
+            for (int64_t q = 0; q < e - r; q++) {
+                int32_t oq;
+                memcpy(&oq, ob + 4 * (size_t)(q + 1), 4);
+                t->tx_offs[q + 1] = (int64_t)oq - (int64_t)o0;
+            }
         }
         int rc = aura_writer_intern(w, ic, base ? base : (const uint8_t *)"", t->tx_offs, e - r, ids + r);
         if (rc != AURA_OK) return rc;
@@ -2460,6 +2495,7 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
     if (w->failed) return terr(w->failed, "an earlier write failed; the writer is unusable");
     if (!cols || rows < 0) return terr(AURA_ERR_ARGS, "aura_writer_write: no columns or a negative row count");
     TypedIn *t = w->typed;
+    if (t->grouped) return terr(AURA_ERR_ARGS, "cannot mix grouped and flat writes on the same writer");
     if (!t->n) return terr(AURA_ERR_ARGS, "a writer opened without columns takes named batches (aura_writer_write_named)");
     if (t->one_batch && t->one_batch_used)
         return (w->failed = terr(AURA_ERR_ARGS, "a writer opened with AURA_W_ONE_BATCH accepts only one batch"));
@@ -2543,6 +2579,7 @@ int aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const 
     if ((ncolumns && (!columns || !arrays)) || rows < 0)
         return terr(AURA_ERR_ARGS, "aura_writer_write_named: no columns or a negative row count");
     TypedIn *t = w->typed;
+    if (t->grouped) return terr(AURA_ERR_ARGS, "cannot mix grouped and flat writes on the same writer");
     if (!t->n) { /* the first batch names the file's columns */
         int rc = typed_set_columns(t, columns, ncolumns);
         if (rc != AURA_OK) return (w->failed = rc);
@@ -2616,6 +2653,7 @@ int aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *columns, uint32
     if ((ncolumns && !columns) || rows < 0)
         return terr(AURA_ERR_ARGS, "aura_writer_check_batch: no columns or a negative row count");
     TypedIn *t = w->typed;
+    if (t->grouped) return terr(AURA_ERR_ARGS, "cannot mix grouped and flat writes on the same writer");
     if (!t->n) {
         int rc = typed_set_columns(t, columns, ncolumns);
         if (rc != AURA_OK) return (w->failed = rc);
@@ -2662,6 +2700,7 @@ static int typed_finish(AuraWriter *w) {
     TypedIn *t = w->typed;
     if (!t->n || !t->wrote)
         return terr(AURA_ERR_ARGS, "nothing was written: call write() with at least one batch (an empty one is fine)");
+    if (t->grouped) return book_grouped_finish(w);
     if (t->stream) return book_stream_finish(w);
     if (t->planned) return AURA_OK;
     if (t->hold_all) return book_finish(w);
