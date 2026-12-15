@@ -142,4 +142,67 @@ fn typed_writer_writes_a_hidden_temporary_file_and_the_core_cleans_it_up() {
         .unwrap();
     assert!(e.to_string().contains("does not exist"), "{e}");
     assert_eq!(e.kind(), aura::ErrorKind::Io);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn unfinished_writer_with_text_columns_recovers_via_dict_journal() {
+    let d = tmp_dir("text-journal");
+    let path = d.join("events.aura");
+    let opts = aura::WriteOptions::new().block_size(1024).no_discover();
+
+    let make_chunk = |k: i64| -> Batch {
+        let n = 3_000i64;
+        let ts: Vec<i64> = (0..n).map(|i| k * n + i).collect();
+        let sym: Vec<String> = (0..n).map(|i| format!("SYM_{}_{}", k, i % 5)).collect();
+        Batch::new(vec![
+            ("ts", Column::Int64(ts)),
+            ("sym", Column::strings(sym.iter().map(String::as_str))),
+        ])
+        .unwrap()
+    };
+
+    // Snapshot the flushed temporary file and its sibling .dict journal mid-stream, then drop the writer
+    let snap_tmp = d.join("saved.tmp");
+    let snap_dict = d.join("saved.tmp.dict");
+    {
+        let mut w = Writer::open(&path, &opts).unwrap();
+        for k in 0..4 {
+            w.write_batch(&make_chunk(k)).unwrap();
+        }
+        let names = dir_entries(&d);
+        assert_eq!(names.len(), 2, "expected <tmp> and <tmp>.dict: {names:?}");
+        assert_eq!(names[1], format!("{}.dict", names[0]));
+        std::fs::copy(d.join(&names[0]), &snap_tmp).unwrap();
+        std::fs::copy(d.join(&names[1]), &snap_dict).unwrap();
+    }
+    // Dropping the unfinished writer cleaned up both <tmp> and <tmp>.dict
+    assert_eq!(dir_entries(&d), ["saved.tmp", "saved.tmp.dict"]);
+
+    // Repair recovers the flushed blocks and their text values bit-exactly
+    let repaired = d.join("repaired.aura");
+    let rep = aura::repair(&snap_tmp, &repaired).unwrap();
+    assert!(rep.scanned != 0 && rep.blocks_kept > 0 && rep.rows_kept > 0);
+    let got = File::open(&repaired).unwrap().query().finish().unwrap();
+    assert_eq!(got.parent_rows(), rep.rows_kept as usize);
+    let ts_col = got.column("ts").unwrap().as_i64().unwrap();
+    let sym_col = got.column("sym").unwrap();
+    for (r, &ts_v) in ts_col.iter().enumerate() {
+        let idx = r as i64;
+        assert_eq!(ts_v, idx);
+        let want = format!("SYM_{}_{}", idx / 3_000, (idx % 3_000) % 5);
+        assert_eq!(sym_col.str_at(r).unwrap(), want);
+    }
+
+    // A normal finish removes both temporary files and leaves only the target
+    let clean = d.join("clean.aura");
+    let mut w = Writer::open(&clean, &opts).unwrap();
+    w.write_batch(&make_chunk(0)).unwrap();
+    w.finish().unwrap();
+    let leftovers: Vec<_> = dir_entries(&d)
+        .into_iter()
+        .filter(|n| n.contains(".aura-tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&d);
 }

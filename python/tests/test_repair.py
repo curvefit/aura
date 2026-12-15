@@ -129,3 +129,183 @@ def test_the_file_a_killed_writer_leaves(tmp_path):
     # what was recovered is the start of the table, row for row
     assert got.num_rows == rep["level_rows_kept"] and 0 < got.num_rows < t.num_rows
     assert_tables_identical(got, t.slice(0, got.num_rows))
+
+
+def test_killed_writer_with_text_columns_is_repaired(tmp_path):
+    # A killed streaming writer with text columns (low-card, growing high-card, nullable, all-null,
+    # text-form with exceptions, and key_stats) recovers via the sibling <tmp>.dict journal.
+    n = 60000
+    syms = ["AAPL", "MSFT", "GOOG", "NVDA"]
+    t = pa.table({
+        "ts": pa.array(np.arange(n, dtype=np.int64)),
+        "sym": pa.array([syms[(i // 3000) % len(syms)] for i in range(n)]),
+        "tag": pa.array([f"batch_{i // 1000}_v{i % 7}" for i in range(n)]),
+        "note": pa.array([None if i % 3 == 0 else f"n{i % 19}" for i in range(n)], type=pa.string()),
+        "empty_txt": pa.array([None] * n, type=pa.string()),
+        "oid": pa.array([f"ORD-{i:08d}" if i % 50 != 0 else f"EX-{i}" for i in range(n)]),
+        "px": pa.array(np.arange(n, dtype=np.int64) * 5),
+    })
+    src = str(tmp_path / "src.parquet")
+    import pyarrow.parquet as pq
+    pq.write_table(t, src)
+
+    # Normal finish leaves zero temporary or .dict files behind
+    clean = str(tmp_path / "clean.aura")
+    with aura.Writer(clean, block_size=2048, key=["sym"]) as w:
+        for b in pq.ParquetFile(src).iter_batches(batch_size=3000):
+            w.write(b)
+    assert [f for f in os.listdir(tmp_path) if ".aura-tmp-" in f] == []
+    assert_tables_identical(aura.read_table(clean), t)
+
+    # Killed writer leaves <tmp> and <tmp>.dict; aura.repair recovers the exact flushed prefix
+    target = str(tmp_path / "killed.aura")
+    code = textwrap.dedent(f"""
+        import os, pyarrow.parquet as pq, aura
+        w = aura.Writer({target!r}, block_size=2048, discover=False, key=["sym"])
+        for idx, b in enumerate(pq.ParquetFile({src!r}).iter_batches(batch_size=4000)):
+            w.write(b)
+            if idx == 9:
+                os._exit(0)
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, env=os.environ.copy())
+    assert not os.path.exists(target)
+    tmps = sorted(f for f in os.listdir(tmp_path) if ".aura-tmp-" in f)
+    assert len(tmps) == 2 and tmps[1] == tmps[0] + ".dict", tmps
+
+    rep = aura.repair(str(tmp_path / tmps[0]), target)
+    assert rep["scanned"] and rep["blocks_kept"] > 0 and 0 < rep["rows_kept"] < n
+    got = aura.read_table(target)
+    assert got.num_rows == rep["rows_kept"]
+    assert_tables_identical(got, t.slice(0, got.num_rows))
+    # Key-stats pruning also works on the repaired file
+    sub = aura.read_table(target, where={"sym": "MSFT"})
+    want_sub = t.slice(0, got.num_rows).filter(pa.compute.equal(t.slice(0, got.num_rows)["sym"], "MSFT"))
+    assert_tables_identical(sub, want_sub)
+
+
+def test_killed_book_writer_with_text_columns_is_repaired(tmp_path):
+    # A killed BookWriter with text message columns and nullable level columns recovers bit-exact
+    base = flat_book(12000, 7)
+    n = base.num_rows
+    # Message-constant text columns (grouped by ts) + nullable level column
+    ts = base["ts"].cast(pa.int64()).to_numpy()
+    ts0 = int(ts[0])
+    feeds = []
+    kinds = []
+    oc = []
+    f_names = ["feed_a", "feed_b", "feed_c"]
+    for i in range(n):
+        m = (int(ts[i]) - ts0) // 1000
+        feeds.append(f_names[(m // 2) % len(f_names)])
+        kinds.append("snap" if bool(base["is_snapshot"][i].as_py()) else "delta")
+        oc.append(None if i % 4 == 0 else (i % 11) + 1)
+    t = (
+        base.append_column("feed", pa.array(feeds))
+            .append_column("kind", pa.array(kinds))
+            .append_column("order_count", pa.array(oc, type=pa.int64()))
+    )
+    src = str(tmp_path / "book_src.parquet")
+    import pyarrow.parquet as pq
+    pq.write_table(t, src)
+    target = str(tmp_path / "book_text.aura")
+    book_roles = {
+        **ROLES,
+        "message_columns": list(ROLES["message_columns"]) + ["feed", "kind"],
+        "level_columns": list(ROLES["level_columns"]) + ["order_count"],
+    }
+    code = textwrap.dedent(f"""
+        import os, pyarrow.parquet as pq, aura
+        roles = {book_roles!r}
+        w = aura.BookWriter(
+            {target!r},
+            block_size=256,
+            **roles,
+        )
+        for b in pq.ParquetFile({src!r}).iter_batches(batch_size=5000):
+            w.write(b)
+        os._exit(0)
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, env=os.environ.copy())
+    assert not os.path.exists(target)
+    tmps = sorted(f for f in os.listdir(tmp_path) if ".aura-tmp-" in f)
+    assert len(tmps) == 2 and tmps[1] == tmps[0] + ".dict", tmps
+
+    rep = aura.repair(str(tmp_path / tmps[0]), target)
+    assert rep["scanned"] and rep["blocks_kept"] > 0 and 0 < rep["level_rows_kept"] < n
+    got = aura.read_table(target)
+    assert got.num_rows == rep["level_rows_kept"]
+    assert_tables_identical(got, t.slice(0, got.num_rows))
+    # Depth query also works cleanly on the repaired book
+    d = aura.read(target, depth=2)
+    assert len(d["ts"]) == rep["rows_kept"]
+
+
+def test_repair_dict_journal_damage_and_untrusted_inputs(tmp_path):
+    # Produce a real killed writer temporary file + .dict journal with multiple delta records
+    n = 40000
+    t = pa.table({
+        "ts": pa.array(np.arange(n, dtype=np.int64)),
+        "sym": pa.array([f"S_{i // 500}" for i in range(n)]),
+    })
+    src = str(tmp_path / "src.parquet")
+    import pyarrow.parquet as pq
+    pq.write_table(t, src)
+    target = str(tmp_path / "out.aura")
+    code = textwrap.dedent(f"""
+        import os, pyarrow.parquet as pq, aura
+        w = aura.Writer({target!r}, block_size=1024, discover=False)
+        for idx, b in enumerate(pq.ParquetFile({src!r}).iter_batches(batch_size=4000)):
+            w.write(b)
+            if idx == 6:
+                os._exit(0)
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, env=os.environ.copy())
+    tmps = sorted(f for f in os.listdir(tmp_path) if ".aura-tmp-" in f)
+    assert len(tmps) == 2
+    raw_tmp = open(tmp_path / tmps[0], "rb").read()
+    raw_dict = open(tmp_path / tmps[1], "rb").read()
+
+    # Full repair baseline
+    rep_full = aura.repair(str(tmp_path / tmps[0]), None)
+    assert rep_full["rows_kept"] > 4096
+
+    # (a) Truncated / corrupted tail of .dict: recovers earlier blocks whose IDs were logged before the cut,
+    # stops cleanly before any block referencing missing IDs, and never invents strings.
+    trunc_tmp = str(tmp_path / "trunc.tmp")
+    open(trunc_tmp, "wb").write(raw_tmp)
+    cut_len = max(16, len(raw_dict) // 2)
+    open(trunc_tmp + ".dict", "wb").write(raw_dict[:cut_len])
+    rep_trunc = aura.repair(trunc_tmp, None)
+    assert rep_trunc["scanned"] and 0 < rep_trunc["rows_kept"] < rep_full["rows_kept"]
+    got_trunc = aura.read_table(rep_trunc["data"])
+    assert_tables_identical(got_trunc, t.slice(0, rep_trunc["rows_kept"]))
+
+    # Corrupt one byte near the end of the journal (invalid record CRC-32)
+    flip_tmp = str(tmp_path / "flip.tmp")
+    open(flip_tmp, "wb").write(raw_tmp)
+    bad_tail = bytearray(raw_dict)
+    bad_tail[-1] ^= 0xFF
+    open(flip_tmp + ".dict", "wb").write(bytes(bad_tail))
+    rep_flip = aura.repair(flip_tmp, None)
+    assert rep_flip["scanned"] and 0 < rep_flip["rows_kept"] < rep_full["rows_kept"]
+    assert_tables_identical(aura.read_table(rep_flip["data"]), t.slice(0, rep_flip["rows_kept"]))
+
+    # (b) Mismatched header CRC in .dict: journal is ignored and repair refuses with missing-dict error
+    bad_hdr_tmp = str(tmp_path / "bad_hdr.tmp")
+    open(bad_hdr_tmp, "wb").write(raw_tmp)
+    bad_hdr = bytearray(raw_dict)
+    bad_hdr[8] ^= 0x01
+    open(bad_hdr_tmp + ".dict", "wb").write(bytes(bad_hdr))
+    with pytest.raises(aura.AuraError, match="'sym'"):
+        aura.repair(bad_hdr_tmp, None)
+
+    # (c) Crafted .dict with valid CRC-32 containing duplicate entries: refused cleanly (never writes invalid IDs)
+    import struct, zlib
+    dup_tmp = str(tmp_path / "dup.tmp")
+    open(dup_tmp, "wb").write(raw_tmp)
+    payload = b"\x03S_0\x03S_0"  # two identical strings with IDs 0 and 1
+    rec_hdr = b"DR01" + struct.pack("<HIIQ", 1, 0, 2, len(payload))
+    rec_crc = struct.pack("<I", zlib.crc32(rec_hdr + payload) & 0xFFFFFFFF)
+    open(dup_tmp + ".dict", "wb").write(raw_dict[:16] + rec_hdr + payload + rec_crc)
+    with pytest.raises(aura.AuraError, match="damaged"):
+        aura.repair(dup_tmp, None)
