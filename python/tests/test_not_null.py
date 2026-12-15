@@ -55,3 +55,37 @@ def test_a_book_keeps_its_not_null_fields():
         got = aura.read_table(b)
         assert got.schema == t.schema
         assert_tables_identical(got, t)
+
+
+def test_scan_keeps_not_null_flags_like_read():
+    t = declared(
+        ts=(pa.array(range(100), pa.int64()), False),
+        px=(pa.array([float(i) * 0.5 for i in range(100)]), False),
+        note=(pa.array([None if i % 5 == 0 else f"n{i}" for i in range(100)]), True),
+        sym=(pa.array(["X" if i < 50 else "Y" for i in range(100)]), False),
+    )
+    b = aura.write_bytes(t, block_size=25)
+    want_schema = aura.read_table(b).schema
+    assert want_schema == t.schema
+
+    batches = list(aura.scan(b, as_arrow=True))
+    assert len(batches) == 4
+    for batch in batches:
+        assert batch.schema == want_schema
+    assert pa.Table.from_batches(batches).equals(t)
+
+    # Projection and where= filter preserve not_null on selected columns
+    proj_batches = list(aura.scan(b, columns=["sym", "note"], where={"sym": "Y"}, as_arrow=True))
+    assert len(proj_batches) == 2
+    want_proj = aura.read_table(b, columns=["sym", "note"], where={"sym": "Y"})
+    for batch in proj_batches:
+        assert batch.schema == want_proj.schema
+        assert not batch.schema.field("sym").nullable
+        assert batch.schema.field("note").nullable
+
+    # Format 1.0 file without not_null declarations keeps fields nullable
+    plain = pa.table({"ts": list(range(40)), "v": list(range(40))})
+    bp = aura.write_bytes(plain, block_size=20)
+    for batch in aura.scan(bp, as_arrow=True):
+        assert batch.schema.field("ts").nullable
+        assert batch.schema.field("v").nullable
