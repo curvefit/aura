@@ -65,7 +65,9 @@ static int writer_add_block(AuraWriter *w, const uint8_t *p, uint64_t len, const
         if (!kstats) return terr(AURA_ERR_CORRUPT, "internal error: missing block key statistics");
         if ((rc = writer_store_key_stats(w, bidx, kstats)) != AURA_OK) return rc;
     }
+    if ((rc = writer_log_dicts(w)) != AURA_OK) return rc;
     if ((rc = writer_emit_bytes(w, p, (int64_t)len)) != AURA_OK) return rc;
+    if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
     w->tot_parent += src->parent_rows;
     w->tot_child  += src->child_rows;
     return AURA_OK;
@@ -892,6 +894,27 @@ static int repair_block(const AuraFile *f, WorkerScratch *ws, const uint8_t *p, 
             if (!outs[col].nulls) rc = AURA_ERR_NOMEM;
         }
     }
+    /* Emit every dictionary-backed column (STR and text-form) so decode_block validates every string id
+       and text-form exception id against f->str_count[i] (essential when dictionaries came from a journal). */
+    for (uint32_t i = 0; rc == AURA_OK && i < s->num_columns; i++) {
+        const AuraColumn *sl = &s->columns[i];
+        if (!col_has_dict(sl)) continue;
+        const uint64_t rn = sl->axis == 0 ? np : nc;
+        const size_t nalloc = (size_t)(rn ? rn : 1);
+        mask_set(&want, i);
+        if (!outs[i].data) {
+            outs[i].data = malloc(dec_elem_size(sl) * nalloc);
+            if (!outs[i].data) rc = AURA_ERR_NOMEM;
+        }
+        if (rc == AURA_OK && (sl->column_flags & AURA_COL_NULLABLE) && !outs[i].nulls) {
+            outs[i].nulls = (uint8_t *)malloc(nalloc);
+            if (!outs[i].nulls) rc = AURA_ERR_NOMEM;
+        }
+        if (rc == AURA_OK && sl->text_form && !outs[i].hi) {
+            outs[i].hi = (int64_t *)malloc(sizeof(int64_t) * nalloc);
+            if (!outs[i].hi) rc = AURA_ERR_NOMEM;
+        }
+    }
     ws->scan = scan;
     ws->scan_len = 0;
     if (rc == AURA_OK)
@@ -932,10 +955,128 @@ static int repair_block(const AuraFile *f, WorkerScratch *ws, const uint8_t *p, 
             }
         }
     }
-    for (uint32_t i = 0; outs && i < s->num_columns; i++) { free(outs[i].data); free(outs[i].nulls); }
+    for (uint32_t i = 0; outs && i < s->num_columns; i++) {
+        free(outs[i].data);
+        free(outs[i].nulls);
+        free(outs[i].hi);
+    }
     free(outs);
     for (int g = 0; g < AURA_MAX_GROUPS; g++) free(gc[g]);
     return rc;
+}
+
+/* Recover text dictionaries from the sibling journal (<in_path>.dict) written alongside an unfinished
+   temporary file while blocks were emitted. Every record is CRC-32 checked; a partial or damaged tail record
+   ends the journal cleanly without inventing entries. Returns 1 if a matching journal was loaded, 0 otherwise. */
+static int repair_dict_journal(AuraFile *f, const char *in_path, uint32_t header_crc) {
+    const size_t plen0 = strlen(in_path);
+    char *jpath = (char *)malloc(plen0 + 6);
+    if (!jpath) return 0;
+    memcpy(jpath, in_path, plen0);
+    memcpy(jpath + plen0, ".dict", 6);
+    const uint8_t *jmap = NULL;
+    int64_t jlen = 0;
+    const int mrc = aura_os_mmap_ro(jpath, &jmap, &jlen);
+    free(jpath);
+    if (mrc != AURA_OK) return 0;
+    const uint32_t nc = f->schema.num_columns;
+    if (jlen < 16 || memcmp(jmap, "ADCT", 4) != 0 || jmap[4] != 1 || jmap[5] || jmap[6] || jmap[7] ||
+        rd32le(jmap + 8) != header_crc || rd16le(jmap + 12) != nc || rd16le(jmap + 14) != 0) {
+        aura_os_munmap_ro(jmap, jlen);
+        return 0;
+    }
+    WDict *wd = (WDict *)calloc(nc, sizeof(WDict));
+    if (!wd) { aura_os_munmap_ro(jmap, jlen); return 0; }
+    int64_t pos = 16;
+    while (pos + 26 <= jlen) {
+        if (memcmp(jmap + pos, "DR01", 4) != 0) break;
+        const uint16_t col = rd16le(jmap + pos + 4);
+        const uint32_t first_id = rd32le(jmap + pos + 6);
+        const uint32_t cnt = rd32le(jmap + pos + 10);
+        const uint64_t plen = rd64le(jmap + pos + 14);
+        if (col >= nc || !col_has_dict(&f->schema.columns[col]) || cnt == 0 ||
+            plen > (uint64_t)(jlen - pos - 26) || first_id != (uint32_t)wd[col].count ||
+            (uint64_t)first_id + (uint64_t)cnt > (uint64_t)INT32_MAX)
+            break;
+        const uint32_t want_crc = rd32le(jmap + pos + 22 + plen);
+        if (aura_crc32(jmap + pos, (int64_t)(22 + plen), 0) != want_crc) break;
+        /* Pass 1: validate every entry in the record before mutating wd[col] */
+        BufR pr = {jmap + pos + 22, jmap + pos + 22 + plen, 0};
+        uint64_t add_bytes = 0;
+        int ok = 1;
+        for (uint32_t e = 0; e < cnt; e++) {
+            const uint64_t elen = br_uv(&pr);
+            if (pr.err || elen > (uint64_t)(pr.end - pr.p) || add_bytes > (uint64_t)jlen - elen) { ok = 0; break; }
+            pr.p += elen;
+            add_bytes += elen;
+        }
+        if (!ok || pr.p != pr.end) break;
+        /* Pass 2: append validated entries into wd[col] */
+        WDict *d = &wd[col];
+        if (d->count + (int64_t)cnt + 1 > d->cap_offs) {
+            int64_t ncap = d->cap_offs ? d->cap_offs : 64;
+            while (ncap < d->count + (int64_t)cnt + 1) ncap *= 2;
+            int64_t *no = (int64_t *)realloc(d->offs, sizeof(int64_t) * (size_t)ncap);
+            if (!no) break;
+            if (!d->offs) no[0] = 0;
+            d->offs = no;
+            d->cap_offs = ncap;
+        }
+        if ((uint64_t)d->nbytes + add_bytes > (uint64_t)d->cap_bytes) {
+            int64_t ncap = d->cap_bytes ? d->cap_bytes : 256;
+            while ((uint64_t)ncap < (uint64_t)d->nbytes + add_bytes) ncap *= 2;
+            uint8_t *nb = (uint8_t *)realloc(d->bytes, (size_t)ncap);
+            if (!nb) break;
+            d->bytes = nb;
+            d->cap_bytes = ncap;
+        }
+        pr.p = jmap + pos + 22;
+        pr.err = 0;
+        for (uint32_t e = 0; e < cnt; e++) {
+            const uint64_t elen = br_uv(&pr);
+            if (elen) memcpy(d->bytes + d->nbytes, pr.p, (size_t)elen);
+            pr.p += elen;
+            d->nbytes += (int64_t)elen;
+            d->offs[d->count + 1] = d->nbytes;
+            d->count++;
+        }
+        pos += 26 + (int64_t)plen;
+    }
+    aura_os_munmap_ro(jmap, jlen);
+    int nomem = 0;
+    for (uint32_t i = 0; i < nc && !nomem; i++) {
+        if (!col_has_dict(&f->schema.columns[i])) continue;
+        WDict *d = &wd[i];
+        if (!d->offs) {
+            d->offs = (int64_t *)calloc(1, sizeof(int64_t));
+            if (!d->offs) { nomem = 1; break; }
+        }
+        if (!d->bytes) {
+            d->bytes = (uint8_t *)malloc(1);
+            if (!d->bytes) { nomem = 1; break; }
+        }
+        f->dicts[i].offs = d->offs;
+        f->dicts[i].bytes = d->bytes;
+        f->dicts[i].count = d->count;
+        f->dicts[i].total = d->nbytes;
+        f->dicts[i].state = 1;
+        f->str_count[i] = d->count;
+        d->offs = NULL;
+        d->bytes = NULL;
+    }
+    for (uint32_t i = 0; i < nc; i++) wdict_free(&wd[i]);
+    free(wd);
+    if (nomem) {
+        for (uint32_t i = 0; i < nc; i++) {
+            free(f->dicts[i].offs); f->dicts[i].offs = NULL;
+            free(f->dicts[i].bytes); f->dicts[i].bytes = NULL;
+            f->dicts[i].count = f->dicts[i].total = 0;
+            f->dicts[i].state = 0;
+            f->str_count[i] = 0;
+        }
+        return 0;
+    }
+    return 1;
 }
 
 int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *report, uint8_t **out_buf,
@@ -982,7 +1123,9 @@ int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *rep
             if (d >= data0 && d <= io && io <= (uint64_t)len - AURA_TRAILER_LEN) dict_off = d;
             if (dict_off && dicts && dict_section_parse(f, map + dict_off, map + io) != AURA_OK) dict_off = 0;
         }
-        if (dicts && !dict_off) {
+        int dicts_ok = !dicts || dict_off != 0;
+        if (dicts && !dict_off) dicts_ok = repair_dict_journal(f, in_path, rd32le(map + 12));
+        if (!dicts_ok) {
             char names[300] = "";
             size_t at = 0;
             for (uint32_t i = 0; i < f->schema.num_columns && at < sizeof names; i++)
@@ -1015,6 +1158,17 @@ int aura_repair(const char *out_path, const char *in_path, AuraRepairReport *rep
         int32_t *ids = (int32_t *)malloc(sizeof(int32_t) * (size_t)(cnt ? cnt : 1));
         if (!ids) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
         rc = aura_writer_intern(w, i, bytes, offs, cnt, ids); /* the same ids: the blocks keep their bytes */
+        if (rc == AURA_OK) {
+            for (int64_t k = 0; k < cnt; k++) {
+                if (ids[k] != (int32_t)k) {
+                    rc = terr(AURA_ERR_CORRUPT,
+                              "cannot repair '%s': the dictionary of the text column '%s' is damaged, so its text "
+                              "cannot be recovered",
+                              in_path, f->schema.columns[i].name);
+                    break;
+                }
+            }
+        }
         free(ids);
     }
     if (rc != AURA_OK) goto done;

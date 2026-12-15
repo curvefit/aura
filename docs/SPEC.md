@@ -671,7 +671,10 @@ new file, by the same means as 3.12, and reports what it kept and dropped. It ne
   `528 + header_len`: a block carries no length of its own, so each is decoded whole (`decode_block` then gives where
   it ends) and the first that does not decode ends the search; each block found gets its checksum and its time range
   computed again. Text columns need their dictionaries, which are written last: when the trailer still names a
-  dictionary section whose records hold, it is used; else a file with text columns is refused, naming them;
+  dictionary section whose records hold, it is used; otherwise, for an unfinished temporary file whose writer wrote a
+  sibling hidden dictionary journal (`<tmp>.dict`, flushed with CRC-checked delta records before each block and
+  deleted on finish or close), `aura_repair` recovers the dictionaries from the journal's valid records; else a file
+  with text columns is refused, naming them;
 - a book whose kept blocks hold a message without levels gets `AURA_BOOK_EMPTY_ROWS` (a killed writer may not have
   set it yet).
 

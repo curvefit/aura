@@ -428,6 +428,9 @@ struct AuraWriter {
     TypedIn       *typed;      /* aura_writer_open: the typed columns in front of this writer (typed_writer.c) */
     char          *target;     /* a writer on a path: the file finish replaces, and the temporary file written */
     char          *tmp;        /*   until then (NULL once renamed) */
+    FILE          *dict_fp;    /* sibling dictionary journal (<tmp>.dict) while a file with text columns is written */
+    char          *dict_tmp;   /*   so aura_repair can recover a killed write; removed at finish/close */
+    int64_t        dict_logged[AURA_MAX_COLUMNS]; /* entries of dicts[i] already flushed to dict_fp */
     int            no_fsync;   /* AURA_W_NO_FSYNC */
     AuraDerived   *derived;    /* schema.num_derived columns a book rebuilds (docs/SPEC.md 7.9), set by the book input */
     int            batch_ends_block; /* the book input's batch ends where a block ends (block_extent of all its rows) */
@@ -593,6 +596,90 @@ static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
     return AURA_OK;
 }
 
+/* Append any newly interned dictionary entries to the sibling journal (<tmp>.dict) and flush it so every
+   block flushed afterwards can be recovered by aura_repair if the writer is killed before finish. */
+static int writer_log_dicts(AuraWriter *w) {
+    if (!w->dict_fp) return AURA_OK;
+    int wrote = 0;
+    BufW pay = {0};
+    for (uint32_t i = 0; i < w->schema.num_columns; i++) {
+        if (!col_has_dict(&w->schema.columns[i])) continue;
+        const WDict *d = &w->dicts[i];
+        const int64_t first = w->dict_logged[i];
+        if (d->count <= first) continue;
+        const int64_t cnt = d->count - first;
+        pay.len = 0;
+        pay.err = 0;
+        for (int64_t id = first; id < d->count; id++) {
+            const int64_t elen = d->offs[id + 1] - d->offs[id];
+            bw_uv(&pay, (uint64_t)elen);
+            if (elen) bw_bytes(&pay, d->bytes + d->offs[id], elen);
+        }
+        if (pay.err) { free(pay.data); return pay.err; }
+        uint8_t hdr[22];
+        memcpy(hdr, "DR01", 4);
+        hdr[4] = (uint8_t)i; hdr[5] = (uint8_t)(i >> 8);
+        const uint32_t ufirst = (uint32_t)first, ucnt = (uint32_t)cnt;
+        hdr[6]  = (uint8_t)ufirst;        hdr[7]  = (uint8_t)(ufirst >> 8);
+        hdr[8]  = (uint8_t)(ufirst >> 16); hdr[9]  = (uint8_t)(ufirst >> 24);
+        hdr[10] = (uint8_t)ucnt;          hdr[11] = (uint8_t)(ucnt >> 8);
+        hdr[12] = (uint8_t)(ucnt >> 16);  hdr[13] = (uint8_t)(ucnt >> 24);
+        const uint64_t plen = (uint64_t)pay.len;
+        for (int b = 0; b < 8; b++) hdr[14 + b] = (uint8_t)(plen >> (8 * b));
+        uint32_t crc = aura_crc32(hdr, 22, 0);
+        if (pay.len) crc = aura_crc32(pay.data, pay.len, crc);
+        uint8_t cbuf[4] = {(uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
+        if (fwrite(hdr, 1, 22, w->dict_fp) != 22 ||
+            (pay.len && fwrite(pay.data, 1, (size_t)pay.len, w->dict_fp) != (size_t)pay.len) ||
+            fwrite(cbuf, 1, 4, w->dict_fp) != 4) {
+            free(pay.data);
+            return AURA_ERR_IO;
+        }
+        w->dict_logged[i] = d->count;
+        wrote = 1;
+    }
+    free(pay.data);
+    if (wrote && fflush(w->dict_fp) != 0) return AURA_ERR_IO;
+    return AURA_OK;
+}
+
+/* Open the sibling dictionary journal (<tmp>.dict) once the header is written, when the schema has text dicts */
+static int writer_open_dict_journal(AuraWriter *w, uint32_t header_crc) {
+    if (!w->fp || !w->tmp || w->dict_fp) return AURA_OK;
+    int has_dict = 0;
+    for (uint32_t i = 0; i < w->schema.num_columns; i++) has_dict |= col_has_dict(&w->schema.columns[i]);
+    if (!has_dict) return AURA_OK;
+    const size_t tlen = strlen(w->tmp);
+    char *dp = (char *)malloc(tlen + 6);
+    if (!dp) return terr(AURA_ERR_NOMEM, "out of memory");
+    memcpy(dp, w->tmp, tlen);
+    memcpy(dp + tlen, ".dict", 6);
+    int err = 0;
+    FILE *dfp = aura_os_create_tmp(dp, &err);
+    if (!dfp) {
+        free(dp);
+        return terr(AURA_ERR_IO, "cannot create dictionary journal for '%s': %s", w->target, strerror(err));
+    }
+    /* 16-byte journal header: "ADCT" | version=1 | 0,0,0 | header_crc32(u32) | num_columns(u16) | 0,0 */
+    const uint16_t nc = (uint16_t)w->schema.num_columns;
+    uint8_t jh[16] = {
+        'A', 'D', 'C', 'T', 1, 0, 0, 0,
+        (uint8_t)header_crc, (uint8_t)(header_crc >> 8), (uint8_t)(header_crc >> 16), (uint8_t)(header_crc >> 24),
+        (uint8_t)nc, (uint8_t)(nc >> 8), 0, 0
+    };
+    if (fwrite(jh, 1, 16, dfp) != 16 || fflush(dfp) != 0) {
+        int e = errno;
+        fclose(dfp);
+        aura_os_remove(dp);
+        free(dp);
+        return terr(AURA_ERR_IO, "cannot write dictionary journal for '%s': %s", w->target, strerror(e));
+    }
+    w->dict_fp = dfp;
+    w->dict_tmp = dp;
+    memset(w->dict_logged, 0, sizeof w->dict_logged);
+    return writer_log_dicts(w);
+}
+
 static int writer_write_header(AuraWriter *w) {
     uint8_t prefix[16];
     BufW hw = {0};
@@ -607,11 +694,13 @@ static int writer_write_header(AuraWriter *w) {
     if (rc == AURA_OK) rc = writer_emit_bytes(w, blank, sizeof blank);
     if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
     free(hw.data);
+    if (rc == AURA_OK && w->fp && fflush(w->fp) != 0) rc = AURA_ERR_IO;
     if (rc == AURA_OK) {
         w->header_written = 1;
         w->nkey_cols = 0;
         for (uint32_t i = 0; i < w->schema.num_columns && w->nkey_cols < AURA_MAX_KEY_COLS; i++)
             if (w->schema.columns[i].column_flags & AURA_COL_KEY_STATS) w->key_cols[w->nkey_cols++] = i;
+        rc = writer_open_dict_journal(w, rd32le(prefix + 12));
     }
     return rc;
 }
@@ -688,6 +777,10 @@ static int writer_create_file(AuraWriter *w, const char *path, int no_fsync) {
 
 /* finish: the complete temporary file onto the disk and over the target */
 static int writer_land_file(AuraWriter *w) {
+    if (w->dict_fp) {
+        fclose(w->dict_fp);
+        w->dict_fp = NULL;
+    }
     FILE *fp = w->fp;
     w->fp = NULL;
     int bad = fflush(fp) != 0;
@@ -699,6 +792,11 @@ static int writer_land_file(AuraWriter *w) {
         return terr(AURA_ERR_IO, "cannot replace '%s' with '%s': %s", w->target, w->tmp, strerror(errno));
     free(w->tmp);
     w->tmp = NULL;
+    if (w->dict_tmp) {
+        aura_os_remove(w->dict_tmp);
+        free(w->dict_tmp);
+        w->dict_tmp = NULL;
+    }
     if (!w->no_fsync && aura_os_sync_dir(w->target) != 0)
         return terr(AURA_ERR_IO, "'%s' is complete, but its folder could not be synced: %s", w->target,
                     strerror(errno));
@@ -1213,6 +1311,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 };
                 run_pool_job(write_worker, &W, wave, 0);
                 if (W.rc != AURA_OK) { free(ktmp); return W.rc; }
+                if ((rc = writer_log_dicts(w)) != AURA_OK) { free(ktmp); return rc; }
                 for (int64_t k = 0; k < wave; k++) {
                     int64_t bidx = w->nblocks++;
                     AuraBlockInfo *bi = &w->blocks[bidx];
@@ -1234,6 +1333,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                     w->tot_parent += W.bps[k];
                     p0 += W.bps[k];
                 }
+                if (w->fp && fflush(w->fp) != 0) { free(ktmp); return AURA_ERR_IO; }
                 free(ktmp);
                 continue;
             }
@@ -1305,8 +1405,11 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
             if (rc != AURA_OK) return rc;
         }
 
+        rc = writer_log_dicts(w);
+        if (rc != AURA_OK) return rc;
         rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
         if (rc != AURA_OK) return rc;
+        if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
 
         w->tot_parent += bp;
         w->tot_child  += bc;
@@ -1756,8 +1859,11 @@ void aura_writer_close(AuraWriter *w) {
     if (!w) return;
     typed_free(w->typed);
     if (w->fp) fclose(w->fp);
+    if (w->dict_fp) fclose(w->dict_fp);
     if (w->tmp) aura_os_remove(w->tmp); /* never finished: the core's own temporary file goes, the target stays */
+    if (w->dict_tmp) aura_os_remove(w->dict_tmp);
     free(w->tmp);
+    free(w->dict_tmp);
     free(w->target);
     free(w->mem_out.data);
     free(w->blk_buf.data);
