@@ -628,7 +628,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     } else if (!memchr(spc_buf, 1, (size_t)n)) {
                         col_null[i] = NULL; /* no null in this block (the one special code of the lane is 1) */
                     } else {
-                        if (column_needed_later[i]) null_fill(xv, spc_buf, n, 1);
+                        null_fill(xv, spc_buf, n, 1); /* the stored value under a null (SPEC 4.4) */
                         if (want_this && col_direct[i] && !column_needed_later[i] &&
                             !(sl->column_flags & AURA_COL_EXCEPTIONS) && !sl->text_form) {
                             emit_nulls_col(spc_buf, n, &out_cols[i], off);

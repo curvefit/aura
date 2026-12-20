@@ -299,3 +299,31 @@ def test_scan_worker_filter_skip_and_ownership(tmp_path):
     it.close()
     assert first.num_rows == per_blk
     assert first["val"].to_pylist()[:5] == [0, 3, 6, 9, 12]
+
+
+def test_raw_nullable_column_keeps_the_forward_filled_value_under_a_null():
+    """docs/SPEC.md 4.4: under a null the stored value is the last non-null value earlier in the block (0 when
+    there is none). The RAW decode left the lane's 0 there when no later column read the column."""
+    rng = np.random.default_rng(3)
+    n, block = 3000, 1024
+    vals = rng.integers(1, 1000, n)
+    mask = rng.random(n) < 0.4
+    t = pa.table({"x": pa.array(vals, mask=mask, type=pa.int64())})
+    plan = (f"aura-plan version=11 block_rows={block} profile=default time=-\n"
+            "x: int64 kind=int64 pred=raw flags=nullable pos=0\n")
+    raw = aura.write_bytes(t, plan=plan)
+    assert "x: int64 kind=int64 pred=raw flags=nullable" in aura.plan(raw)
+    want = np.zeros(n, np.int64)
+    for s in range(0, n, block):
+        last = 0
+        for k in range(s, min(n, s + block)):
+            if mask[k]:
+                want[k] = last
+            else:
+                last = want[k] = vals[k]
+    for threads in (1, 3):
+        got = aura.read(raw, threads=threads)["x"]
+        assert np.ma.getmaskarray(got).tolist() == mask.tolist()
+        assert np.ma.getdata(got).tolist() == want.tolist()
+    got = np.ma.concatenate([b["x"] for b in aura.scan(raw, threads=2)])
+    assert np.ma.getdata(got).tolist() == want.tolist()
