@@ -178,6 +178,28 @@ def seeds() -> dict[str, tuple[bytes, str]]:
         "source.revert": (b'{"kind":"csv","sep":","}\n' * 80, "rans"),
     }), "optional named attachments (empty, raw, rANS)")
 
+    # Format 1.2 key statistics (version 13): exact sets, ranges past 32 values, nulls, all-null and integer extremes
+    rng = np.random.default_rng(35)
+    nk = 3000
+    syms = [f"S{k:03d}" for k in range(300)]
+    kt = pa.table({
+        "ts": np.arange(nk, dtype=np.int64) * 10,
+        "sym": pa.array([syms[k] if k % 17 else None for k in rng.integers(0, 300, nk).tolist()], pa.string()),
+        "few": pa.array([["a", "b", "c"][k] for k in (np.arange(nk) // 400 % 3).tolist()]),
+        "i8": pa.array(rng.integers(-128, 128, nk).astype(np.int8)),
+        "u64": pa.array(np.where(rng.random(nk) < 0.5, np.uint64(2**64 - 1), rng.integers(0, 40, nk).astype(np.uint64))),
+        "d": pa.array((19_000 + np.arange(nk) // 100).astype(np.int32), pa.date32()),
+        "allnull": pa.array([None] * nk, pa.int64()),
+        "bin": pa.array([bytes([k % 50]) for k in range(nk)], pa.binary()),
+        "x": rng.standard_normal(nk),
+    })
+    add("key_stats", aura.write_bytes(kt, block_size=128, key=["sym", "few", "i8", "u64", "d", "allnull", "bin"]),
+        "key statistics on 7 columns: text, binary, int8, uint64 extremes, date32, all null; 24 blocks")
+    kb = dict(K._book(2000, 36))
+    kb["venue"] = [f"V{k // 300}" for k in range(len(kb["ts"]))]
+    add("key_stats_book", aura.write_book(None, kb, ts="ts", side="side", price="price", qty="qty", snapshot=False,
+        message_columns=["venue"], key="venue", block_size=64), "an update book with key statistics on a message column")
+
     # order books
     add("book_updates", aura.write_book(None, K._book(6000, 20), ts="ts", side="side", price="price", qty="qty",
                                         snapshot=False), "an update book, roles stated, text sides, decimal prices")
