@@ -1211,7 +1211,11 @@ scale of the plan only when every value is exact at it (a book stores them exact
 kind is an error), and their predictor and context are the book's own (`step`; `ladder` with `depth8`;
 `state` with `depth8`): a plan that says otherwise is an error, never ignored. A reference the book does not
 store before its column is an error. The found marks of the roles (3.3) and the book flags are the plan's, so
-the plan's own table gives the plan's file, byte for byte. Block size and profile are the plan's.
+the plan's own table gives the plan's file, byte for byte, with one exception: a flat book written with a saved
+plan is coded as its rows arrive (7.9), so when it has more rows than the sample of 7.9 it takes `NULLABLE` and
+`EXCEPTIONS` as a streamed book does; the plan of a book that was held whole (roles found from all its rows) and
+that has more rows than that sample then gives the same rows read back the same, in a file that is not byte for
+byte the plan's. Block size and profile are the plan's.
 
 **A wrong plan costs size, never data.** Every predictor is verified by the encoder per block or codes a
 residual that is exact whatever the reference holds (5.1); a scale that does not fit a value sends it to the
