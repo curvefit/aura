@@ -794,6 +794,10 @@ static int writer_open_dict_journal(AuraWriter *w, uint32_t header_crc) {
     memcpy(dp + tlen, ".dict", 6);
     int err = 0;
     FILE *dfp = aura_os_create_tmp(dp, &err);
+    if (!dfp && err == ENAMETOOLONG) { /* the temporary file's name fits, the journal's 5 bytes longer one does not: */
+        free(dp);                      /* the file is written without a journal (repair cannot recover its text) */
+        return AURA_OK;
+    }
     if (!dfp) {
         free(dp);
         return terr(AURA_ERR_IO, "cannot create dictionary journal for '%s': %s", w->target, strerror(err));
