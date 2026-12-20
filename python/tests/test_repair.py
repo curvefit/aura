@@ -311,6 +311,7 @@ def test_repair_dict_journal_damage_and_untrusted_inputs(tmp_path):
         aura.repair(dup_tmp, None)
 
 
+@pytest.mark.skipif(not hasattr(os, "pathconf"), reason="needs the file system's name limit (POSIX pathconf)")
 def test_text_file_with_a_name_too_long_for_its_journal_is_written(tmp_path):
     # The temporary name is the target's plus 27 bytes, the journal's 5 more: a name whose temporary file fits but
     # whose journal does not is still written (without a journal), as it was before journals.
