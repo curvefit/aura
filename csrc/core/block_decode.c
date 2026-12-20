@@ -440,8 +440,9 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                     int erc = dec_exceptions(&sub, ws, i, n, NULL, 0, 0);
                     if (erc == -2) { rc = AURA_ERR_NOMEM; goto fail; }
                     if (erc < 0) goto fail;
-                    rc = apply_text_exceptions(ws, i, (uint64_t)str_counts[i], &out_cols[i], off, n);
-                    if (rc != AURA_OK) goto fail;
+                    /* not into rc: every `goto fail` after this column must still report a damaged block */
+                    erc = apply_text_exceptions(ws, i, (uint64_t)str_counts[i], &out_cols[i], off, n);
+                    if (erc != AURA_OK) { rc = erc; goto fail; }
                 }
                 if (sub.p != sub.end) goto fail;
             }
