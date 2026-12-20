@@ -2414,7 +2414,7 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
         return rc;
     }
     if (t == AURA_T_BOOL) {
-        o->value_bytes = 1;
+        o->value_bytes = (flags & AURA_OUT_BOOL_BYTES) ? 1 : 0; /* a bitmap has none (AuraArrayOut) */
         const uint8_t b0 = e->value[0][0] != 0, b1 = e->value[1][0] != 0;
         if (flags & AURA_OUT_BOOL_BYTES) {
             uint8_t *v = (uint8_t *)res_alloc(r, (size_t)(n ? n : 1));
