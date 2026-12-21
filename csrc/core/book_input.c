@@ -3051,8 +3051,8 @@ static int book_array_direct(const AuraArrayIn *a, const AuraColumn *col, const 
 }
 
 /* Validate one incoming price or quantity AuraArrayIn against the planned scale and book rules (post-plan batches) */
-static int book_grouped_check_num_arr(const TypedIn *t, uint32_t c, const AuraArrayIn *a, int64_t n, int qty,
-                                      int *any_zero, char *why, size_t wcap) {
+static int book_grouped_check_num_arr(const TypedIn *t, uint32_t c, const AuraArrayIn *a, int64_t n, int64_t row0,
+                                      int qty, int *any_zero, char *why, size_t wcap) {
     const AuraLogical *lg = &t->types[c];
     const uint8_t ty = lg->type;
     const char *nm = t->names[c];
@@ -3091,7 +3091,7 @@ static int book_grouped_check_num_arr(const TypedIn *t, uint32_t c, const AuraAr
             if (x == 0 && signbit(x)) {
                 snprintf(why, wcap, "'%s' holds -0.0 at row %lld; an order-book column stores exact decimals, which "
                          "have no negative zero. Replace it with 0.0, or store the table with aura.write() to keep it.",
-                         nm, (long long)r);
+                         nm, (long long)(row0 + r));
                 return 0;
             }
         }
@@ -3116,7 +3116,7 @@ static int book_grouped_check_num_arr(const TypedIn *t, uint32_t c, const AuraAr
             int64_t lo, hi;
             if (!in_dec(base, off + r, lg->dec_width, &lo, &hi) || hi != (lo >> 63)) {
                 snprintf(why, wcap, "'%s' holds a decimal beyond int64 at row %lld; order-book prices and quantities "
-                         "must fit int64. Store this table with aura.write() instead.", nm, (long long)r);
+                         "must fit int64. Store this table with aura.write() instead.", nm, (long long)(row0 + r));
                 return 0;
             }
         }
@@ -3151,17 +3151,20 @@ static int book_grouped_check_num_arr(const TypedIn *t, uint32_t c, const AuraAr
     return 1;
 }
 
+/* sa: the rest of a batch, from its level row l0 on (a row in an error counts from the batch's first level row) */
 static int book_grouped_check_arrays(const TypedIn *t, struct BookGrouped *bg, const AuraArrayIn *sa,
-                                     int64_t n_msgs, int64_t n_lvls) {
+                                     int64_t n_msgs, int64_t n_lvls, int64_t l0) {
     char why[512] = "";
     if (bg->ts >= 0 && n_msgs > 0 && sa[bg->ts].validity) {
         for (int64_t m = 0; m < n_msgs; m++)
             if (in_null(&sa[bg->ts], sa[bg->ts].offset + m))
                 return terr(AURA_ERR_TYPE, "time column '%s' must be a non-null number or timestamp", t->names[bg->ts]);
     }
-    if (!book_grouped_check_num_arr(t, (uint32_t)bg->px, &sa[bg->px], n_lvls, 0, &bg->any_zero, why, sizeof why))
+    if (!book_grouped_check_num_arr(t, (uint32_t)bg->px, &sa[bg->px], n_lvls, l0, 0, &bg->any_zero, why,
+                                    sizeof why))
         return terr(AURA_ERR_TYPE, "%s", why);
-    if (!book_grouped_check_num_arr(t, (uint32_t)bg->qt, &sa[bg->qt], n_lvls, 1, &bg->any_zero, why, sizeof why))
+    if (!book_grouped_check_num_arr(t, (uint32_t)bg->qt, &sa[bg->qt], n_lvls, l0, 1, &bg->any_zero, why,
+                                    sizeof why))
         return terr(AURA_ERR_TYPE, "%s", why);
     return AURA_OK;
 }
@@ -3656,7 +3659,7 @@ int aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols
             slice[i] = in[i];
             slice[i].offset += i < bg->n_msg ? m : l;
         }
-        rc = book_grouped_check_arrays(t, bg, slice, rem_m, rem_l);
+        rc = book_grouped_check_arrays(t, bg, slice, rem_m, rem_l, l);
         if (rc == AURA_OK) rc = book_grouped_feed_arrays(w, slice, rem_m, bids + m, asks + m, 1);
         m = n_msgs;
         l = n_lvls;

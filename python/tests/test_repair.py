@@ -309,3 +309,16 @@ def test_repair_dict_journal_damage_and_untrusted_inputs(tmp_path):
     open(dup_tmp + ".dict", "wb").write(raw_dict[:16] + rec_hdr + payload + rec_crc)
     with pytest.raises(aura.AuraError, match="damaged"):
         aura.repair(dup_tmp, None)
+
+
+@pytest.mark.skipif(not hasattr(os, "pathconf"), reason="needs the file system's name limit (POSIX pathconf)")
+def test_text_file_with_a_name_too_long_for_its_journal_is_written(tmp_path):
+    # The temporary name is the target's plus 27 bytes, the journal's 5 more: a name whose temporary file fits but
+    # whose journal does not is still written (without a journal), as it was before journals.
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    base = "k" * (name_max - 27 - 6) + ".aura"  # temporary name: name_max - 1 bytes; journal: name_max + 4
+    path = tmp_path / base
+    t = pa.table({"ts": np.arange(100, dtype=np.int64), "sym": [f"S{i % 7}" for i in range(100)]})
+    aura.write(path, t)
+    assert_tables_identical(aura.read_table(path), t)
+    assert sorted(os.listdir(tmp_path)) == [base]

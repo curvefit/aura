@@ -615,3 +615,15 @@ def test_grouped_scale_and_validation_errors():
     with pytest.raises(aura.AuraTypeError, match="same level columns"):
         w3.write_grouped(sm_m, {"price": [99.0, 101.0], "size": [5, 6]}, [1, 0], [1, 0])
     w3.close()
+
+
+def test_grouped_error_row_counts_from_the_batch_start():
+    # A bad value after the planning sample is reported at its level row in the batch, not in the rest after the sample
+    n = 70_000  # 2 levels per message: the sample ends at level row 65,536
+    msgs = {"ts": np.arange(n, dtype=np.int64)}
+    px = np.tile([99.5, 100.5], n)
+    px[2 * n - 3] = -0.0
+    lvls = {"price": px, "qty": np.ones(2 * n, np.int64)}
+    one = np.ones(n, np.int64)
+    with pytest.raises(aura.AuraTypeError, match=f"-0.0 at row {2 * n - 3};"):
+        aura.write_book_grouped(None, msgs, lvls, one, one, ts="ts", price="price", qty="qty", snapshot=False)

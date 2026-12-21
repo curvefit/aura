@@ -232,6 +232,20 @@ def test_book_writer_saved_plan_with_secondary_state_and_later_nulls():
     assert_tables_identical(aura.read_table(out), tab2)
 
 
+def test_saved_book_plan_gives_its_own_file_unless_held_whole_and_longer_than_the_sample():
+    """docs/SPEC.md 5.5: a book's plan gives its own table's file byte for byte, except a book held whole (roles found)
+    with more rows than the sample of 7.9: written with its plan it streams, takes NULLABLE as a streamed book does,
+    and reads back the same in a file that is not byte for byte the plan's."""
+    small, big = flat_book(2000, 31), flat_book(15000, 32)
+    assert small.num_rows < 65536 < big.num_rows
+    found = {k: v for k, v in ROLES.items() if k not in ("message_columns", "level_columns")}
+    for tab, roles, same in ((small, ROLES, True), (small, found, True), (big, ROLES, True), (big, found, False)):
+        f = aura.write_book(None, tab, **roles)
+        again = aura.write_book(None, tab, plan=aura.plan(f))
+        assert (again == f) is same
+        assert_tables_identical(aura.read_table(again), tab)
+
+
 def test_chunked_arrow_table_over_hold_cap_refused_before_copy():
     """A huge chunked Arrow table exceeding 2^30 values is refused before combine_chunks() copies it."""
     import time

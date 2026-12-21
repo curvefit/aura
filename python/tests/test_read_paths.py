@@ -299,3 +299,58 @@ def test_scan_worker_filter_skip_and_ownership(tmp_path):
     it.close()
     assert first.num_rows == per_blk
     assert first["val"].to_pylist()[:5] == [0, 3, 6, 9, 12]
+
+
+def test_raw_nullable_column_keeps_the_forward_filled_value_under_a_null():
+    """docs/SPEC.md 4.4: under a null the stored value is the last non-null value earlier in the block (0 when
+    there is none). The RAW decode left the lane's 0 there when no later column read the column."""
+    rng = np.random.default_rng(3)
+    n, block = 3000, 1024
+    vals = rng.integers(1, 1000, n)
+    mask = rng.random(n) < 0.4
+    t = pa.table({"x": pa.array(vals, mask=mask, type=pa.int64())})
+    plan = (f"aura-plan version=11 block_rows={block} profile=default time=-\n"
+            "x: int64 kind=int64 pred=raw flags=nullable pos=0\n")
+    raw = aura.write_bytes(t, plan=plan)
+    assert "x: int64 kind=int64 pred=raw flags=nullable" in aura.plan(raw)
+    want = np.zeros(n, np.int64)
+    for s in range(0, n, block):
+        last = 0
+        for k in range(s, min(n, s + block)):
+            if mask[k]:
+                want[k] = last
+            else:
+                last = want[k] = vals[k]
+    for threads in (1, 3):
+        got = aura.read(raw, threads=threads)["x"]
+        assert np.ma.getmaskarray(got).tolist() == mask.tolist()
+        assert np.ma.getdata(got).tolist() == want.tolist()
+    got = np.ma.concatenate([b["x"] for b in aura.scan(raw, threads=2)])
+    assert np.ma.getdata(got).tolist() == want.tolist()
+
+
+def test_bool_side_read_as_a_bitmap_says_so(tmp_path):
+    """A bool side read as an Arrow bitmap has value_bytes 0, like every other bitmap (aura.h, AuraArrayOut);
+    it said 1, one byte per row, of a buffer of (rows + 7) / 8 + 1 bytes."""
+    n = 2000
+    m = np.arange(n) // 20
+    k = np.arange(n) % 20
+    ask = k >= 10
+    t = pa.table({
+        "ts": pa.array(1_700_000_000_000_000_000 + m * 1000, pa.timestamp("ns")),
+        "is_snapshot": pa.array(m % 10 == 0),
+        "side": pa.array(ask),
+        "price": pa.array(np.where(ask, 10_000 + (k - 10), 9_999 - k).astype(np.float64) / 100),
+        "qty": pa.array((k + 1).astype(np.float64)),
+    })
+    p = tmp_path / "boolside.aura"
+    with aura.BookWriter(p, ts="ts", side="side", side_values=(False, True), price="price", qty="qty",
+                         snapshot="is_snapshot") as w:
+        w.write(t)
+    with aura._File(str(p), True) as f:
+        for as_arrow, width in ((True, 0), (False, 1)):
+            r = aura._core_read(f, None, None, None, flags=aura._flags(as_arrow, True))
+            o = next(o for o in r.cols if o.name == b"side")
+            assert o.values_type == o.type.type  # BOOL
+            assert o.value_bytes == width
+    assert aura.read(p, as_arrow=True)["side"].equals(t["side"])
