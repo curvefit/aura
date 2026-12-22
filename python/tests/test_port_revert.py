@@ -172,6 +172,45 @@ def test_python_tier3_parquet_lossless_schema_and_metadata(tmp_path: Path) -> No
     assert got.equals(tbl)
 
 
+def test_python_export_without_a_recorded_hash_is_not_verified(tmp_path: Path) -> None:
+    plain = tmp_path / "plain.aura"
+    aura.write(plain, pa.table({"ts": [1, 2], "x": [2.5, None]}))
+    out = tmp_path / "out.parquet"
+    assert aura.revert(plain, out, to="parquet")["verified"] is False
+    assert pq.read_table(out).num_rows == 2
+
+
+def test_cross_language_parquet_dictionaries_and_metadata(tmp_path: Path) -> None:
+    aura_bin = Path(__file__).resolve().parents[2] / "target" / "release" / "aura"
+    if not aura_bin.is_file():
+        pytest.skip("Rust release CLI not built yet")
+    n = 3000
+    side = pa.array([None if i % 11 == 0 else ("bid", "ask")[i % 2] for i in range(n)])
+    level = pa.DictionaryArray.from_arrays(pa.array([i % 3 for i in range(n)], pa.int32()), ["a", "b", "c"], ordered=True)
+    tbl = pa.table(
+        {"ts": pa.array(range(n), pa.timestamp("us", tz="UTC")), "side": side.dictionary_encode(), "level": level,
+         "raw": side.cast(pa.binary()).dictionary_encode(), "x": [i * 0.5 for i in range(n)]},
+        metadata={b"origin": b"synthetic", b"note": b'{"v": 1}'},
+    )
+    src = tmp_path / "src.parquet"
+    pq.write_table(tbl, src, row_group_size=700)
+    want = pq.read_table(src)
+    rust_aura, py_aura = tmp_path / "rust.aura", tmp_path / "py.aura"
+    r = subprocess.run([str(aura_bin), "port", str(src), str(rust_aura)], capture_output=True, text=True)
+    if "--features parquet" in r.stderr:
+        pytest.skip("Rust release CLI built without the parquet feature")
+    assert r.returncode == 0, r.stderr
+    rep = aura.port(src, py_aura)
+    assert rep["payload_sha256"] in r.stdout  # one hash in both languages
+    rust_back, py_back = tmp_path / "rust.parquet", tmp_path / "py.parquet"
+    subprocess.run([str(aura_bin), "revert", str(py_aura), str(rust_back), "--to", "parquet"], check=True)
+    assert aura.revert(rust_aura, py_back, to="parquet")["verified"]
+    for back in (rust_back, py_back):
+        got = pq.read_table(back)
+        assert got.schema.equals(want.schema, check_metadata=True)
+        assert got.equals(want)
+
+
 def test_cross_language_rust_python_interop(tmp_path: Path) -> None:
     import sys
     repo = Path(__file__).resolve().parents[2]

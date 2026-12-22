@@ -1034,7 +1034,7 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
         "sha256": got_acan.hex(),
         "bytes_written": len(out_bytes),
         "outer_sha256": None,
-        "verified": saved_acan is None or got_acan == saved_acan,
+        "verified": got_acan == saved_acan,  # False without a saved hash: nothing was checked
     }
 
 
