@@ -330,6 +330,9 @@ their encoded columns reach 256 MB), pages, encodings and codec.
 - A key-value that only the footer or only the embedded schema has is in both places afterwards; one without a value
   has an empty one.
 - INT96 timestamps come back as 64-bit nanoseconds.
+- A dictionary comes back with its entries in the order the rows first use them, in both languages, and without unused
+  ones. The rows' values are the same, and the hash is of those; the ranking that the entry order of an *ordered*
+  dictionary states is lost.
 
 The port refuses, naming the column, what it could not give back: an INT96 timestamp outside 1677 to 2262, a footer
 with one key twice and different values, and in Rust the types `decimal32`, `decimal64`, `decimal256`, `string_view`,
