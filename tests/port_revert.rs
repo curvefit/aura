@@ -784,6 +784,64 @@ mod parquet_files {
         }
     }
 
+    /// The key-values of the footer, and those of the Arrow schema embedded in it, which is all Arrow C++ looks at
+    fn keys_of(parquet: &[u8]) -> [Vec<(String, String)>; 2] {
+        let meta = metadata_of(parquet);
+        let kv = meta.metadata().file_metadata().key_value_metadata();
+        let (mut footer, mut embedded) = (vec![], vec![]);
+        for kv in kv.unwrap() {
+            let value = kv.value.clone().unwrap_or_default();
+            if kv.key == "ARROW:schema" {
+                use base64::prelude::{Engine, BASE64_STANDARD};
+                let ipc = BASE64_STANDARD.decode(value).unwrap();
+                let r = arrow_ipc::reader::StreamReader::try_new(&ipc[..], None).unwrap();
+                embedded.extend(r.schema().metadata().clone());
+            } else {
+                footer.push((kv.key.clone(), value));
+            }
+        }
+        footer.sort();
+        embedded.sort();
+        [footer, embedded]
+    }
+
+    /// Keys that only the footer or only the embedded schema had came back in both
+    #[test]
+    fn metadata_keys_come_back_where_they_were() {
+        let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+            p.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let footer = [
+            ("both", "1"),
+            ("empty", ""),
+            ("only footer", "2"),
+            ("value", "f"),
+        ];
+        let embedded = [("both", "1"), ("only schema", "é"), ("value", "s")];
+        let batch = table(10);
+        let schema =
+            Schema::clone(&batch.schema()).with_metadata(pairs(&embedded).into_iter().collect());
+        let batch = RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap();
+        let kv = pairs(&footer).into_iter().map(|(k, v)| KeyValue::new(k, v));
+        let props = WriterProperties::builder().set_key_value_metadata(Some(kv.collect()));
+        let src = parquet_of(&batch, Some(props.build()));
+        assert_eq!(keys_of(&src), [pairs(&footer), pairs(&embedded)]);
+        let (aura, _) = port_bytes(&src, Some("t.parquet"), &PortOptions::default()).unwrap();
+        let (back, rep) = revert_bytes(&aura, &to_parquet()).unwrap();
+        assert!(rep.verified);
+        assert_eq!(keys_of(&back), keys_of(&src));
+        assert_eq!(rows_of(&back), rows_of(&src));
+
+        // ported by commit 392c72c, which did not record it: from ("both", "1") and, in the footer only, ("footer", "2")
+        let old = include_bytes!("data/ported-parquet-392c72c-keys.aura");
+        let (back, rep) = revert_bytes(old, &to_parquet()).unwrap();
+        assert!(rep.verified);
+        let both = pairs(&[("both", "1"), ("footer", "2")]);
+        assert_eq!(keys_of(&back), [both.clone(), both]);
+    }
+
     /// A file that was not ported from Parquet has nothing to check the export against: it said verified=true
     #[test]
     fn an_export_without_a_recorded_hash_is_not_verified() {

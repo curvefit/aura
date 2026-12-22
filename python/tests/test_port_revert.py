@@ -283,6 +283,24 @@ def test_cli_list_items_have_the_types_of_columns(tmp_path: Path, name: str, opt
         assert got.to_pylist() == want.to_pylist()
 
 
+@pytest.mark.parametrize("lists", [False, True])
+def test_cli_puts_footer_keys_back_in_the_footer(tmp_path: Path, lists: bool) -> None:
+    cli = _parquet_cli()
+    src, out, back = tmp_path / "src.parquet", tmp_path / "out.aura", tmp_path / "back.parquet"
+    tbl = pa.table({"a": [1, 2], **({"l": [[1], []]} if lists else {})}, metadata={"both": "1"})
+    with pq.ParquetWriter(src, tbl.schema) as w:
+        w.write_table(tbl)
+        w.add_key_value_metadata({"footer": "2"})
+    subprocess.run([cli, "port", str(src), str(out)], check=True)
+    subprocess.run([cli, "revert", str(out), str(back), "--to", "parquet"], check=True)
+    assert pq.read_schema(src).metadata == {b"both": b"1"}  # all that Arrow says of the source
+    assert pq.read_table(back).schema.equals(pq.read_table(src).schema, check_metadata=True)
+    assert pq.ParquetFile(back).metadata.metadata[b"footer"] == b"2"
+    if not lists:  # the Python revert takes the file too, and has the keys in both places
+        assert aura.revert(out, back, to="parquet")["verified"]
+        assert pq.read_schema(back).metadata == {b"both": b"1", b"footer": b"2"}
+
+
 @pytest.mark.parametrize("name", ["decimal32", "decimal64", "string_view", "list of lists"])
 def test_cli_refuses_parquet_types_it_does_not_know(tmp_path: Path, name: str) -> None:
     cli = _parquet_cli()

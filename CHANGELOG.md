@@ -44,6 +44,9 @@ section 10). This release reads both.
   items are child rows; `--level NAME=BIDS,ASKS` with `--price` and `--qty` makes a file whose lists are the two sides of
   a book an order book (`PortOptions::levels`, a new field; docs/port-revert.md, "Parquet: list columns"). C API:
   `aura_writer_write_book_grouped` without `AURA_W_BOOK` writes parent rows with child rows that are no book.
+- A metadata key that only the footer, or only the embedded Arrow schema, of the source had comes back there and not in
+  both, so pyarrow sees the source's schema metadata. `source.revert` records it when there is such a key; older files
+  revert as before.
 - `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
   C API: `aura_set_threads`.
 - **Breaking for Rust callers that list every field:** `PortOptions` gained the public field `threads`, `RevertOptions`

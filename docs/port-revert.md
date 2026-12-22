@@ -255,8 +255,9 @@ orig_format_len: uv + orig_format_bytes   ("parquet", "tparquet", or "vortex")
 orig_sha256: [u8; 32]                     (SHA-256 of the original columnar file)
 orig_bytes: u64                           (byte length of the original columnar file)
 arrow_schema_ipc_len: uv + arrow_schema_ipc_bytes (Arrow IPC Schema message preserving exact types & KV metadata)
-only when the schema has list columns:
-num_lists: uv                             (its list columns)
+nothing more, or:
+num_lists: uv                             (the schema's list columns)
+only when num_lists > 0:
 groups: u8                                (groups of child rows: 1, or 2 for the sides of a book)
 for each list column, in the schema's order:
   group: u8                               (0 or 1: the group its items are in)
@@ -264,7 +265,16 @@ for each list column, in the schema's order:
   valid_name: uv + bytes                  (the child column that is false where a struct item is null; empty: none)
   num_items: uv                           (1, or the number of fields of a struct item)
   for each: item_name: uv + bytes         (the child column that holds them)
+only when some metadata key is not in both the footer and the embedded Arrow schema with one value:
+num_keys: uv                              (those keys, at least 1)
+for each:
+  key: uv + bytes
+  place: u8                               (1 = only the footer, 2 = only the embedded schema, 3 = both, with two values)
+  only when place == 3: value: uv + bytes (the embedded schema's; the saved schema has the footer's)
 ```
+
+The saved schema holds the keys of both places. Without the last part a revert writes every key to both, which is also
+right for a source without an embedded schema: Arrow takes the footer's keys for the schema's there.
 
 The other columns of the source are the parent columns of the file ("Parquet: list columns" below).
 
@@ -372,8 +382,9 @@ their encoded columns reach 256 MB), pages, encodings and codec.
   dictionary of text or binary (stored as its values, in Aura and in the hash), a UUID or JSON extension type.
 - A dictionary of any other type comes back as the plain column that Arrow C++ reads it as.
 - Arrow C++ reads seconds as the milliseconds, and a `date64` as the `date32`, that Parquet stores: so does the port.
-- A key-value that only the footer or only the embedded schema has is in both places afterwards; one without a value
-  has an empty one.
+- A key-value that only the footer or only the embedded schema has is there again, so that Arrow C++, which reads only
+  the embedded schema's when there is one, sees the same metadata. A file ported before the attachment recorded this, and
+  the Python revert, give it back in both. A key without a value has an empty one.
 - INT96 timestamps come back as 64-bit nanoseconds.
 - A dictionary comes back with its entries in the order the rows first use them, in both languages, and without unused
   ones. The rows' values are the same, and the hash is of those; the ranking that the entry order of an *ordered*

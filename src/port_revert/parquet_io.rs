@@ -9,7 +9,7 @@
 //! Inside, every column has its *wide* type ([`wide_type`]): text with 64-bit offsets, and a dictionary column as
 //! its values. The caller's types live in the schema only. List columns are stored as [`super::lists`] says.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
@@ -54,8 +54,9 @@ use crate::writer::{AttachmentCodec, Writer};
 
 use super::lists::{facts, item_of, Layout};
 use super::{
-    apply_source_meta, hex_sha256, read_bytes, read_u64_le, write_bytes, LevelColumn, OuterKind,
-    RevertEnvelope, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
+    apply_source_meta, hex_sha256, read_bytes, read_u64_le, read_u8, read_uv, write_bytes,
+    write_uv, LevelColumn, OuterKind, RevertEnvelope, RevertOptions, RevertReport, SourceKind,
+    REVERT_ATTACHMENT_NAME,
 };
 
 /// About how many bytes of column values a batch holds (a memory bound; at least one row).
@@ -450,6 +451,103 @@ fn own_schema(
         }
     }
     Ok(Arc::new(Schema::new_with_metadata(fields, meta)))
+}
+
+/// Where a key of the schema's metadata is, when it is not in the footer and the embedded schema with one value.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    /// Only the footer has it: Arrow C++ passes over it, as the file has an embedded schema.
+    Footer,
+    /// Only the embedded schema has it.
+    Schema,
+    /// Both have it; the metadata holds the footer's value and this is the embedded schema's.
+    Differs(String),
+}
+
+type Places = BTreeMap<String, Place>;
+
+/// The keys that the metadata of [`own_schema`] puts together from two places.
+fn places(file: &ParquetMetaData, embedded: Option<&Schema>) -> Places {
+    let Some(embedded) = embedded.map(|s| s.metadata()) else {
+        return Places::new(); // Arrow takes the footer's for the schema's
+    };
+    let footer = file.file_metadata().key_value_metadata();
+    let footer = footer.into_iter().flatten();
+    let mut footer: HashMap<&str, &str> = footer
+        .map(|kv| (kv.key.as_str(), kv.value.as_deref().unwrap_or("")))
+        .collect();
+    footer.remove(ARROW_SCHEMA_META_KEY);
+    let mut out = Places::new();
+    for (k, v) in embedded.iter().filter(|(k, _)| *k != ARROW_SCHEMA_META_KEY) {
+        match footer.remove(k.as_str()) {
+            None => out.insert(k.clone(), Place::Schema),
+            Some(f) if f != v => out.insert(k.clone(), Place::Differs(v.clone())),
+            Some(_) => None,
+        };
+    }
+    out.extend(footer.keys().map(|k| (k.to_string(), Place::Footer)));
+    out
+}
+
+/// What the recipe of `source.revert` has after the schema (docs/port-revert.md, kind 6): nothing, for a table without
+/// list columns whose metadata is in both places.
+fn write_extras(out: &mut Vec<u8>, lists: Option<&Layout>, places: &Places) {
+    match lists {
+        Some(l) => l.encode(out),
+        None if places.is_empty() => {}
+        None => write_uv(out, 0),
+    }
+    if places.is_empty() {
+        return;
+    }
+    write_uv(out, places.len() as u64);
+    for (key, place) in places {
+        write_bytes(out, key.as_bytes());
+        match place {
+            Place::Footer => out.push(1),
+            Place::Schema => out.push(2),
+            Place::Differs(v) => {
+                out.push(3);
+                write_bytes(out, v.as_bytes());
+            }
+        }
+    }
+}
+
+fn read_extras(
+    schema: &Schema,
+    recipe: &[u8],
+    pos: &mut usize,
+) -> Result<(Option<Layout>, Places)> {
+    let bad = || Error::custom("the metadata keys of 'source.revert' are damaged");
+    let lists = Layout::decode(schema, recipe, pos)?;
+    let mut places = Places::new();
+    if *pos == recipe.len() {
+        return Ok((lists, places));
+    }
+    for _ in 0..read_uv(recipe, pos)? {
+        let mut text = || {
+            let b = read_bytes(recipe, pos)?.to_vec();
+            String::from_utf8(b).map_err(|_| bad())
+        };
+        let key = text()?;
+        let place = match read_u8(recipe, pos)? {
+            1 => Place::Footer,
+            2 => Place::Schema,
+            3 => {
+                let b = read_bytes(recipe, pos)?.to_vec();
+                Place::Differs(String::from_utf8(b).map_err(|_| bad())?)
+            }
+            _ => return Err(bad()),
+        };
+        if !schema.metadata().contains_key(&key) || places.insert(key, place).is_some() {
+            return Err(bad());
+        }
+    }
+    if places.is_empty() || *pos != recipe.len() {
+        return Err(bad());
+    }
+    Ok((lists, places))
 }
 
 fn aura_logical_to_dt(l: &ffi::AuraLogical) -> Result<DataType> {
@@ -990,6 +1088,8 @@ struct Source<'a, I: ?Sized> {
     input: &'a I,
     /// The file's own Arrow schema: its embedded one, with the footer's key-values as metadata.
     schema: SchemaRef,
+    /// Where the keys of its metadata are.
+    places: Places,
     meta: ArrowReaderMetadata,
     /// Per column what [`Columns::arrays`] met in its lists ([`facts`]).
     lists: Vec<AtomicU8>,
@@ -1015,6 +1115,7 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
         let read = ArrowReaderMetadata::try_new(file.clone(), ArrowReaderOptions::new())
             .map_err(pq("read Parquet file"))?;
         let schema = own_schema(&file, read.schema(), embedded.as_deref())?;
+        let places = places(&file, embedded.as_deref());
         for f in schema.fields() {
             check_type(f.data_type())
                 .map_err(|e| Error::custom(format!("column '{}': {e}", f.name())))?;
@@ -1024,6 +1125,7 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
         Ok(Self {
             input,
             lists: schema.fields().iter().map(|_| AtomicU8::new(0)).collect(),
+            places,
             schema,
             meta,
         })
@@ -1167,15 +1269,17 @@ impl<I: Input + ?Sized> Columns for Source<'_, I> {
 }
 
 /// A Parquet writer that takes batches in wide types and writes a file of the caller's types: `schema` is embedded
-/// as Arrow writers do, and its metadata, where the source's footer key-values are, goes to the footer.
+/// as Arrow writers do, and its metadata goes to the footer too, but for the keys whose place `places` says.
 fn parquet_writer<W: Write + Send>(
     w: W,
     schema: &Schema,
+    places: &Places,
     compression: Compression,
 ) -> Result<ArrowWriter<W>> {
     let mut kv: Vec<KeyValue> = schema
         .metadata()
         .iter()
+        .filter(|(k, _)| places.get(*k) != Some(&Place::Schema))
         .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
         .collect();
     kv.sort_by(|a, b| a.key.cmp(&b.key));
@@ -1183,7 +1287,16 @@ fn parquet_writer<W: Write + Send>(
         .set_compression(compression)
         .set_key_value_metadata(Some(kv))
         .build();
-    add_encoded_arrow_schema_to_metadata(schema, &mut props);
+    let mut embedded = schema.metadata().clone();
+    for (k, place) in places {
+        match place {
+            Place::Footer => drop(embedded.remove(k)),
+            Place::Schema => {}
+            Place::Differs(v) => drop(embedded.insert(k.clone(), v.clone())),
+        }
+    }
+    let embedded = schema.clone().with_metadata(embedded);
+    add_encoded_arrow_schema_to_metadata(&embedded, &mut props);
     let opts = ArrowWriterOptions::new()
         .with_properties(props)
         .with_skip_arrow_metadata(true); // it is the caller's, set above
@@ -1505,19 +1618,20 @@ struct Reverted<'a> {
     nulls: Vec<bool>,
 }
 
-/// `schema`'s Parquet file with `batches`, read back.
+/// `schema`'s Parquet file with `batches`, read back: its schema with the places of the metadata, and the batches.
 fn parquet_trip(
     schema: &Schema,
+    places: &Places,
     batches: Vec<RecordBatch>,
-) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let mut w = parquet_writer(Vec::new(), schema, Compression::UNCOMPRESSED)?;
+) -> Result<((SchemaRef, Places), Vec<RecordBatch>)> {
+    let mut w = parquet_writer(Vec::new(), schema, places, Compression::UNCOMPRESSED)?;
     for b in batches {
         write_batch(&mut w, b)?;
     }
     let bytes = Bytes::from(w.into_inner().map_err(pq("finalize Parquet file"))?);
     let back = Source::open(&bytes)?;
     let batches = back.batches(None).collect::<Result<_>>()?;
-    Ok((back.schema.clone(), batches))
+    Ok(((back.schema.clone(), back.places.clone()), batches))
 }
 
 impl Columns for Reverted<'_> {
@@ -1547,7 +1661,7 @@ impl Columns for Reverted<'_> {
     }
     fn arrays(&self, c: usize, part: Self::Part) -> Result<Vec<ArrayRef>> {
         let schema = Schema::new(vec![self.schema.field(c).clone()]);
-        let (_, back) = parquet_trip(&schema, part)?;
+        let (_, back) = parquet_trip(&schema, &Places::new(), part)?;
         Ok(back.iter().map(|b| b.column(0).clone()).collect())
     }
     fn workers(&self) -> usize {
@@ -1565,6 +1679,7 @@ impl Columns for Reverted<'_> {
 /// What a Parquet source turned into: its `ACAN1` hash and which columns hold nulls.
 pub(crate) struct Ported {
     pub acan: [u8; 32],
+    places: Places,
     rows: u64,
     nulls: Vec<bool>,
 }
@@ -1619,9 +1734,7 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
     recipe.extend_from_slice(&orig_sha);
     recipe.extend_from_slice(&orig_bytes.to_le_bytes());
     write_bytes(&mut recipe, &serialize_arrow_schema_ipc(&schema)?);
-    if let Some(lists) = &lists {
-        lists.encode(&mut recipe);
-    }
+    write_extras(&mut recipe, lists.as_ref(), &src.places);
     let env = RevertEnvelope {
         source_kind: SourceKind::Columnar,
         outer_kind: OuterKind::None,
@@ -1681,6 +1794,7 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
     Ok(Ported {
         acan,
         rows: src.rows(),
+        places: src.places,
         nulls,
     })
 }
@@ -1688,27 +1802,33 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
 /// Check that the finished `.aura` file reverts to the table it was ported from: with the schema and the hash its
 /// attachment holds, which are all a revert has.
 pub(crate) fn verify_port(file: &File, p: Ported, threads: usize) -> Result<()> {
-    let (saved, lists, saved_acan) = saved_source(file)?.ok_or_else(|| {
+    let saved = saved_source(file)?.ok_or_else(|| {
         Error::custom(format!(
             "the written file has no '{REVERT_ATTACHMENT_NAME}' attachment"
         ))
     })?;
-    let (schema, _) = parquet_trip(&saved, vec![])?;
+    let ((schema, places), _) = parquet_trip(&saved.schema, &saved.places, vec![])?;
+    let placed = saved.places == p.places && places == p.places;
     let table = Reverted {
         // one thread: a second one already decodes ahead of the hash
-        blocks: Blocks::new(file, saved.clone(), lists, 1),
-        schema: saved,
+        blocks: Blocks::new(file, saved.schema.clone(), saved.lists, 1),
+        schema: saved.schema,
         rows: p.rows,
         nulls: p.nulls,
     };
     let got = canonical_hash(&schema, &table, Rules::Acan1, threads)?;
-    if got != p.acan || saved_acan != p.acan {
+    if got != p.acan || saved.acan != p.acan {
         return Err(Error::custom(format!(
             "Parquet port write-side canonical hash mismatch: expected {}, got {}, saved {}",
             hex_sha256(&p.acan),
             hex_sha256(&got),
-            hex_sha256(&saved_acan)
+            hex_sha256(&saved.acan)
         )));
+    }
+    if !placed {
+        return Err(Error::custom(
+            "Parquet port write-side check: the metadata keys are not where the source has them",
+        ));
     }
     Ok(())
 }
@@ -1790,10 +1910,23 @@ pub(crate) fn sha256_file(path: &Path) -> Result<([u8; 32], u64)> {
 
 // ---- Revert ---------------------------------------------------------------------------------------
 
-/// The Arrow schema, the layout of its list columns and the `ACAN1` hash a port saved, or `None` in a file that was not
-/// ported from a columnar format.
-#[allow(clippy::type_complexity)]
-fn saved_source(file: &File) -> Result<Option<(SchemaRef, Option<Layout>, [u8; 32])>> {
+/// What a port saved of its source in the attachment.
+struct Saved {
+    schema: SchemaRef,
+    lists: Option<Layout>,
+    places: Places,
+    acan: [u8; 32],
+}
+
+/// What a restored Parquet file is held to: the source's `ACAN1` hash, and where its metadata keys were.
+#[derive(Debug)]
+pub(crate) struct Expected {
+    acan: [u8; 32],
+    places: Places,
+}
+
+/// What the port saved, or `None` in a file that was not ported from a columnar format.
+fn saved_source(file: &File) -> Result<Option<Saved>> {
     if file.attachment_info(REVERT_ATTACHMENT_NAME)?.is_none() {
         return Ok(None);
     }
@@ -1806,41 +1939,48 @@ fn saved_source(file: &File) -> Result<Option<(SchemaRef, Option<Layout>, [u8; 3
     pos += 32; // orig_sha256
     read_u64_le(&env.recipe, &mut pos)?; // orig_bytes
     let schema = deserialize_arrow_schema_ipc(read_bytes(&env.recipe, &mut pos)?)?;
-    let lists = Layout::decode(&schema, &env.recipe, &mut pos)?;
-    Ok(Some((schema, lists, env.payload_sha256)))
+    let (lists, places) = read_extras(&schema, &env.recipe, &mut pos)?;
+    Ok(Some(Saved {
+        schema,
+        lists,
+        places,
+        acan: env.payload_sha256,
+    }))
 }
 
-/// Write the file's table as Parquet to `w`; the hash to hold it to, when the file has one.
+/// Write the file's table as Parquet to `w`; what to hold it to, when the file has a hash.
 pub(crate) fn write_parquet<W: Write + Send>(
     file: &File,
     w: W,
     opts: &RevertOptions,
     threads: usize,
-) -> Result<Option<[u8; 32]>> {
+) -> Result<Option<Expected>> {
     let codec = compression(opts.compression.as_deref())?;
-    let (schema, lists, acan) = match saved_source(file)? {
-        Some((s, lists, acan)) => (s, lists, Some(acan)),
-        None => (table_schema(file)?, None, None),
+    let (schema, lists, places, acan) = match saved_source(file)? {
+        Some(s) => (s.schema, s.lists, s.places, Some(s.acan)),
+        None => (table_schema(file)?, None, Places::new(), None),
     };
     let ahead = threads.saturating_sub(1).max(1); // this thread writes
     let blocks = Blocks::new(file, schema.clone(), lists, ahead);
-    let mut pw = parquet_writer(w, &schema, codec)?;
+    let mut pw = parquet_writer(w, &schema, &places, codec)?;
     each(threads, 1, blocks.batches(None)?, Ok, |b| {
         write_batch(&mut pw, b)
     })?;
     pw.close().map_err(pq("finalize Parquet file"))?;
-    Ok(acan)
+    Ok(acan.map(|acan| Expected { acan, places }))
 }
 
-/// Read the written Parquet file back and hold it to the hash of the source.
+/// Read the written Parquet file back and hold it to what was saved of the source.
 pub(crate) fn verify_parquet<I: Input + ?Sized>(
     written: &I,
     bytes_written: u64,
-    expected: Option<[u8; 32]>,
+    expected: Option<Expected>,
     opts: &RevertOptions,
     threads: usize,
 ) -> Result<RevertReport> {
     let back = Source::open(written)?;
+    let placed = expected.as_ref().is_some_and(|e| e.places == back.places);
+    let expected = expected.map(|e| e.acan);
     let hash = |rules| canonical_hash(&back.schema, &back, rules, threads);
     let mut got = hash(Rules::Acan1)?;
     if expected.is_some_and(|e| e != got) && Rules::differ(&back.schema) {
@@ -1848,8 +1988,13 @@ pub(crate) fn verify_parquet<I: Input + ?Sized>(
             .filter(|h| expected == Some(*h))
             .unwrap_or(got);
     }
-    let verified = expected == Some(got);
+    let verified = expected == Some(got) && placed;
     if let Some(expected) = expected.filter(|_| opts.verify && !verified) {
+        if expected == got {
+            return Err(Error::custom(
+                "Parquet revert: the metadata keys are not where the source had them",
+            ));
+        }
         return Err(Error::custom(format!(
             "Parquet revert canonical hash mismatch: expected {}, got {}",
             hex_sha256(&expected),
@@ -2061,11 +2206,16 @@ mod tests {
             let (now, earlier) = (hash(Rules::Acan1), hash(Rules::Earlier));
             assert_ne!(now, earlier);
             let opts = RevertOptions::default();
+            let places = &src.places;
+            let held_to = |acan| {
+                let places = places.clone();
+                Some(Expected { acan, places })
+            };
             for h in [now, earlier] {
-                let rep = verify_parquet(&file, 0, Some(h), &opts, 1).unwrap();
+                let rep = verify_parquet(&file, 0, held_to(h), &opts, 1).unwrap();
                 assert!(rep.verified && rep.sha256 == h);
             }
-            assert!(verify_parquet(&file, 0, Some([7; 32]), &opts, 1).is_err());
+            assert!(verify_parquet(&file, 0, held_to([7; 32]), &opts, 1).is_err());
         }
     }
 
@@ -2125,6 +2275,42 @@ mod tests {
         for threads in [1, 3] {
             let got = canonical_hash(&src.schema, &src, Rules::Acan1, threads).unwrap();
             assert_eq!(hex_sha256(&got), hex_sha256(&want));
+        }
+    }
+
+    /// What follows the schema in the recipe is read from a file nobody vouches for
+    #[test]
+    fn damaged_places_are_an_error() {
+        let meta = ["a", "b", "c"].map(|k| (k.to_string(), "1".to_string()));
+        let schema = Schema::new(vec![Field::new("x", DataType::Int64, true)]);
+        let schema = schema.with_metadata(meta.into());
+        let places = Places::from([
+            ("a".into(), Place::Footer),
+            ("b".into(), Place::Schema),
+            ("c".into(), Place::Differs("2".into())),
+        ]);
+        let write = |places: &Places| {
+            let mut recipe = Vec::new();
+            write_extras(&mut recipe, None, places);
+            recipe
+        };
+        let read = |recipe: &[u8]| read_extras(&schema, recipe, &mut 0).map(|r| r.1);
+        assert!(write(&Places::new()).is_empty());
+        assert_eq!(read(&[]).unwrap(), Places::new());
+        let recipe = write(&places);
+        assert_eq!(read(&recipe).unwrap(), places);
+        for cut in 1..recipe.len() {
+            // one zero alone says that there are no list columns
+            assert!(cut == 1 || read(&recipe[..cut]).is_err(), "cut at {cut}");
+        }
+        assert!(read(&[&recipe[..], b"x"].concat()).is_err());
+        assert!(read(&write(&[("d".to_string(), Place::Footer)].into())).is_err());
+        for at in 0..recipe.len() {
+            for bit in 0..8 {
+                let mut damaged = recipe.clone();
+                damaged[at] ^= 1 << bit;
+                let _ = read(&damaged); // another place at most, never a panic
+            }
         }
     }
 

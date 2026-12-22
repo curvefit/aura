@@ -996,7 +996,7 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
             _, pos = _read_bytes(mv, 0)
             pos += 32 + 8
             schema_ipc, pos = _read_bytes(mv, pos)
-            if pos < len(mv):
+            if pos < len(mv) and _read_uv(mv, pos)[0]:  # the number of list columns
                 raise NotImplementedError("this file was ported from a table with list columns; restore it with the "
                                           "`aura revert` command")
             saved_schema = pa.ipc.open_stream(io.BytesIO(schema_ipc)).schema
