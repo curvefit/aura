@@ -657,7 +657,8 @@ mod parquet_files {
         assert_eq!(dir.names(), ["a.aura", "a.parquet", "b.parquet"]);
     }
 
-    /// A dictionary column hashes as its values and comes back as the dictionary type it was
+    /// A dictionary column hashes as its values; one of text or binary comes back as the dictionary type it was, one of
+    /// numbers as the numbers, which is how Arrow C++ reads it from the source
     #[test]
     fn dictionary_columns() {
         let text = [Some("bid"), None, Some("ask"), Some("bid"), Some("")];
@@ -719,8 +720,13 @@ mod parquet_files {
         assert_eq!(rep.payload_sha256, as_plain.payload_sha256);
         let (back, rrep) = revert_bytes(&aura, &to_parquet()).unwrap();
         assert!(rrep.verified);
-        assert_eq!(metadata_of(&back).schema(), &dict.schema());
-        assert_eq!(rows_of(&back), rows_of(&src));
+        let (back, src) = (rows_of(&back), rows_of(&src));
+        for c in 0..3 {
+            assert_eq!(back.schema().field(c), src.schema().field(c));
+            assert_eq!(back.column(c), src.column(c));
+        }
+        assert_eq!(back.schema().field(3), plain.schema().field(3));
+        assert_eq!(back.column(3), plain.column(3));
     }
 
     #[test]
@@ -851,6 +857,8 @@ mod parquet_files {
             let before = dir.names();
             let (ok, said) = aura(&["port", input, &out, "--ts", "nope"]);
             assert!(!ok && said.contains("nope"), "{said}");
+            assert!(said.contains("t.aura'") || input != &src, "{said}");
+            assert!(!said.contains(".tmp"), "{said}");
             assert_eq!(dir.names(), before, "a failed port left a file");
         }
         // the file is the same however many threads made it
@@ -1007,7 +1015,12 @@ mod parquet_files {
         use parquet::file::writer::SerializedFileWriter;
         let schema = "message m { optional int64 i; optional int96 at; }";
         let schema = Arc::new(parquet::schema::parser::parse_message_type(schema).unwrap());
-        let file = |days: [u32; 2]| {
+        let at = |days: u32| {
+            let mut v = Int96::new();
+            v.set_data(5, 0, 2_440_588 + days);
+            v
+        };
+        let file = |values: [Int96; 2]| {
             let mut w =
                 SerializedFileWriter::new(Vec::new(), schema.clone(), Default::default()).unwrap();
             let mut g = w.next_row_group().unwrap();
@@ -1017,11 +1030,6 @@ mod parquet_files {
                 .unwrap();
             c.close().unwrap();
             let mut c = g.next_column().unwrap().unwrap();
-            let values = days.map(|d| {
-                let mut v = Int96::new();
-                v.set_data(5, 0, 2_440_588 + d);
-                v
-            });
             c.typed::<Int96Type>()
                 .write_batch(&values, Some(&[1, 0, 1]), None)
                 .unwrap();
@@ -1029,9 +1037,24 @@ mod parquet_files {
             g.close().unwrap();
             w.into_inner().unwrap()
         };
-        let (aura, _) = port_bytes(&file([0, 106_751]), None, &PortOptions::default()).unwrap();
+        let (aura, _) =
+            port_bytes(&file([0, 106_751].map(at)), None, &PortOptions::default()).unwrap();
         assert!(revert_bytes(&aura, &to_parquet()).unwrap().1.verified);
-        let e = port_bytes(&file([0, 376_200]), None, &PortOptions::default()).unwrap_err();
+        // the first nanoseconds that fit are not a whole second's: 1677-09-21, 00:12:43.145224192
+        let (day, ns) = (2_440_588 - 106_752, 763_145_224_192u64);
+        let int96 = |ns: u64| {
+            let mut v = Int96::new();
+            v.set_data(ns as u32, (ns >> 32) as u32, day);
+            v
+        };
+        for (ns, fits) in [(ns, true), (ns - 1, false)] {
+            assert_eq!(int96(ns).to_nanos(), if fits { i64::MIN } else { i64::MAX });
+            assert_eq!(
+                port_bytes(&file([int96(ns); 2]), None, &PortOptions::default()).is_ok(),
+                fits
+            );
+        }
+        let e = port_bytes(&file([0, 376_200].map(at)), None, &PortOptions::default()).unwrap_err();
         assert!(
             e.to_string().contains("'at'") && e.to_string().contains("INT96"),
             "{e}"

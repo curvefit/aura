@@ -222,6 +222,10 @@ _COLUMNS = {
     "dictionary of large text": lambda: _TEXT.cast(pa.large_string()).dictionary_encode(),
     "dictionary of large binary": lambda: _TEXT.cast(pa.large_binary()).dictionary_encode(),
     "dictionary of numbers": lambda: _values(40, pa.int64()).dictionary_encode(),
+    "dictionary of date64": lambda: pa.array(range(40), pa.date32()).cast(pa.date64()).dictionary_encode(),
+    "dictionary of nanoseconds": lambda: _values(40, pa.timestamp("ns", "UTC")).dictionary_encode(),
+    "dictionary of times in a zone": lambda: _values(40, pa.timestamp("ms", "Europe/Berlin")).dictionary_encode(),
+    "dictionary of durations": lambda: _values(40, pa.duration("ms")).dictionary_encode(),
 }
 
 

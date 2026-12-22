@@ -298,7 +298,8 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
   the payload, computes its SHA-256 (or `ACAN1` hash for `--to parquet|vortex`), and refuses to
   land the output file if the hash differs.
 - **Landing**: the output is written under a temporary name in its folder, synced to the disk, renamed into place, and
-  the folder synced. A failed port or revert leaves nothing behind and the old file, if any, as it was.
+  the folder synced. A failed port or revert leaves nothing behind and the old file, if any, as it was, except when
+  only that last sync fails: the new file is then in place, and the error says that the folder could not be synced.
 - **`verified`** in the report (and in the line the CLI prints) is true only when the restored file was held to a
   recorded hash and matched. An export to Parquet or Vortex of a file without a `source.revert` attachment, or of one
   ported from another format, has no hash to be held to: it is written and says `verified=false`. An attachment that
@@ -325,7 +326,8 @@ source, and the source's footer key-values, sorted by key. It has its own row gr
 their encoded columns reach 256 MB), pages, encodings and codec.
 
 - What only the embedded Arrow schema (`ARROW:schema`) says comes back with it: a duration, the zone of a timestamp, a
-  dictionary (stored as its values, in Aura and in the hash), a UUID or JSON extension type.
+  dictionary of text or binary (stored as its values, in Aura and in the hash), a UUID or JSON extension type.
+- A dictionary of any other type comes back as the plain column that Arrow C++ reads it as.
 - Arrow C++ reads seconds as the milliseconds, and a `date64` as the `date32`, that Parquet stores: so does the port.
 - A key-value that only the footer or only the embedded schema has is in both places afterwards; one without a value
   has an empty one.

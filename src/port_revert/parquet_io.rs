@@ -29,8 +29,8 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{
-    add_encoded_arrow_schema_to_metadata, ArrowWriter, ProjectionMask, ARROW_SCHEMA_META_KEY,
-    PARQUET_FIELD_ID_META_KEY,
+    add_encoded_arrow_schema_to_metadata, parquet_to_arrow_schema, ArrowWriter, ProjectionMask,
+    ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY,
 };
 use parquet::basic::{
     BrotliLevel, Compression, GzipLevel, LogicalType, Type as PhysicalType, ZstdLevel,
@@ -273,6 +273,11 @@ fn deserialize_arrow_schema_ipc(bytes: &[u8]) -> Result<SchemaRef> {
         .map_err(|_| bad(&"a field's type is damaged"))
 }
 
+fn is_text(dt: &DataType) -> bool {
+    use DataType::{Binary, LargeBinary, LargeUtf8, Utf8};
+    matches!(dt, Utf8 | LargeUtf8 | Binary | LargeBinary)
+}
+
 /// The type names of Arrow's canonical extension types that pyarrow gives a column of its own type for.
 const EXTENSIONS: [&str; 3] = ["arrow.uuid", "arrow.json", "arrow.bool8"];
 const EXTENSION_NAME: &str = "ARROW:extension:name";
@@ -290,13 +295,22 @@ fn own_schema(
         .schema_descr()
         .root_schema()
         .get_fields();
+    let bare = parquet_to_arrow_schema(file.file_metadata().schema_descr(), None)
+        .map_err(pq("read the Parquet file's schema"))?;
     let field = |(i, f): (usize, &Arc<Field>)| {
         let info = columns[i].get_basic_info();
         let physical = columns[i]
             .is_primitive()
             .then(|| columns[i].get_physical_type());
         let origin = embedded.and_then(|s| s.fields().get(i));
-        let dt = match (f.data_type(), origin.map(|o| o.data_type())) {
+        // Arrow C++ reads a dictionary from Parquet for text and binary only: the embedded type of any other says
+        // nothing to it, not of the values either, and the column is what Parquet alone makes it
+        let other = |dt: &DataType| matches!(dt, DataType::Dictionary(_, v) if !is_text(v));
+        let (read, origin) = match origin {
+            Some(o) if other(o.data_type()) => (bare.field(i).data_type(), None),
+            _ => (f.data_type(), origin),
+        };
+        let dt = match (read, origin.map(|o| o.data_type())) {
             // the zone is not in Parquet for INT96; elsewhere Parquet says only that there is one
             (DataType::Timestamp(u, _), _) if physical == Some(PhysicalType::INT96) => {
                 DataType::Timestamp(*u, None)
@@ -319,7 +333,7 @@ fn own_schema(
             Some(LogicalType::Json) => Some("arrow.json"),
             _ => None,
         };
-        if let (Some(name), None) = (extension, embedded) {
+        if let (Some(name), None) = (extension, origin) {
             meta.insert(EXTENSION_NAME.into(), name.into());
             meta.insert(EXTENSION_METADATA.into(), String::new());
         }
@@ -887,8 +901,7 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
                     }
                     let fits = |v: &Int96| {
                         let (s, ns) = v.to_seconds_and_nanos();
-                        let whole = s.checked_mul(1_000_000_000);
-                        whole.and_then(|t| t.checked_add(ns)).is_some()
+                        i64::try_from(i128::from(s) * 1_000_000_000 + i128::from(ns)).is_ok()
                     };
                     if let Some(v) = values.iter().find(|v| !fits(v)) {
                         return Err(Error::custom(format!(

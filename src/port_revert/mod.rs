@@ -233,6 +233,17 @@ impl<'a> TempFile<'a> {
         }
     }
 
+    /// An error about the temporary file as one about the target: the caller never named the other.
+    #[cfg(feature = "parquet")]
+    fn name_target(&self, mut e: Error) -> Error {
+        let (tmp, target) = (self.tmp.display(), self.target.display());
+        e.message = e.message.replace(&tmp.to_string(), &target.to_string());
+        if e.path() == Some(&self.tmp) {
+            e = e.with_path(self.target);
+        }
+        e
+    }
+
     /// Put the finished file in the target's place: on the disk first, the file and then its new name.
     fn land(self) -> Result<()> {
         let write_err = |e| Error::io("cannot write", self.target, e);
@@ -1045,7 +1056,7 @@ pub fn port_file(
     let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
     if opts.kind_hint.map_or(true, |k| k == SourceKind::Columnar) && is_parquet(input)? {
-        let report = port_parquet_file(input, &temp.tmp, opts)?;
+        let report = port_parquet_file(input, &temp.tmp, opts).map_err(|e| temp.name_target(e))?;
         temp.land()?;
         return Ok(report);
     }
@@ -1225,7 +1236,8 @@ pub fn revert_file(
         let mut out = fs::File::create(&temp.tmp).map_err(write_err)?;
         let expected = parquet_io::write_parquet(&file, &mut out, opts, threads)?;
         let len = out.metadata().map_err(write_err)?.len();
-        let report = parquet_io::verify_parquet(temp.tmp.as_path(), len, expected, opts, threads)?;
+        let report = parquet_io::verify_parquet(temp.tmp.as_path(), len, expected, opts, threads)
+            .map_err(|e| temp.name_target(e))?;
         temp.land()?;
         return Ok(report);
     }
