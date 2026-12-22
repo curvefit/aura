@@ -365,7 +365,14 @@ static inline HistEnt *hht_find(HistHT *h, uint64_t k) {
     }
 }
 
-/* CPUs this process is allowed to run on (respects Linux affinity masks / container limits / Win32 groups) */
+/* The threads an automatic count stands for on this thread: aura_set_threads' number, else the CPUs this process is
+   allowed to run on (respects Linux affinity masks / container limits / Win32 groups) */
+static _Thread_local int32_t g_auto_threads;
+int32_t aura_set_threads(int32_t n) {
+    const int32_t was = g_auto_threads;
+    g_auto_threads = n > 0 ? n : 0;
+    return was;
+}
 static int32_t aura_cpu_count(void) {
-    return aura_os_cpu_count();
+    return g_auto_threads ? g_auto_threads : aura_os_cpu_count();
 }

@@ -1433,6 +1433,10 @@ AURA_API int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len)
    per row from the planner's decode-work table). The text is a valid plan text. */
 AURA_API int aura_writer_suggest(const AuraWriter *w, char **text);
 AURA_API void aura_free(void *p);
+/* The most threads a call made on the calling thread uses where it chooses the number itself (nthreads 0, and the
+   writer, which takes no number): n, or every CPU the process may run on with n <= 0 (the default). Other threads of
+   the process keep theirs. Returns the number it replaces, for a caller that puts it back. Files do not depend on it. */
+AURA_API int32_t aura_set_threads(int32_t n);
 
 /* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
 AURA_API uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);

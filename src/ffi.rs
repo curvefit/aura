@@ -607,6 +607,7 @@ extern "C" {
         rows: i64,
     ) -> c_int;
     pub fn aura_last_error() -> *const c_char;
+    pub fn aura_set_threads(n: i32) -> i32;
 
     pub fn aura_writer_open_file(
         out: *mut *mut AuraWriter,
