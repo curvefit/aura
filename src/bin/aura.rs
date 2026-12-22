@@ -18,8 +18,10 @@ Commands:
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
   write <in> <out> [options]   Write the table of <in> (an .aura file or a CSV file) as <out> (see below)
   port <in> <out> [options]    Losslessly port CSV/TSV/JSON/NDJSON/DBN/Arrow/Parquet (or .gz/.zst/.zip) with SHA-256 revert recipe
-  revert <in.aura> <out> [--to parquet|vortex]
+                               ('aura port --help' for the options)
+  revert <in.aura> <out> [options]
                                Restore original payload from source.revert attachment and verify SHA-256
+                               ('aura revert --help' for the options)
   suggest <in> [options]       What write would choose for <in>, without writing: the plan and its relations
   plan export <file>           Print the plan of a file as text (write --plan takes it)
   notes show <file>            Print the notes area: the 512 bytes of text at the start of the file
@@ -73,6 +75,30 @@ is the default), --description TEXT (one line for
 the notes area), --profile fast|default|small (encoder effort: small codes harder, usually but not always
 smaller), --report (print what was chosen, as suggest does).";
 
+const PORT_HELP: &str = "\
+Usage: aura port <in> <out> [options]
+
+--ts C (the time column; without it: the first timestamp column, else the first integer or date column named like a
+time), --key C (record per-block min/max or value set for C so where= queries skip blocks; Format 1.2; may repeat),
+--block-size N (rows per block), --profile fast|default|small, --description TEXT (one line for the notes area),
+--entry NAME (the entry of a .zip with several files), --threads N (work on about N CPUs, 1 to 64; default:
+every CPU the process may run on; the file does not depend on it).
+
+The written file is read back and checked against the source before it lands at <out>. A Parquet file is ported in
+memory bounded by its row groups and the block size; the other formats are held in memory.";
+
+const REVERT_HELP: &str = "\
+Usage: aura revert <in.aura> <out> [options]
+
+--to parquet|vortex (the format of a file ported from one of them; vortex needs the Python package),
+--compression CODEC (of a Parquet file: zstd, gzip or brotli, each with an optional :LEVEL as in zstd:9, or snappy,
+lz4, none; default zstd), --no-verify (write the file even when it does not match the recorded hash),
+--threads N (work on about N CPUs, 1 to 64; default: every CPU the process may run on).
+
+The restored file is checked against the hash recorded in the source.revert attachment. A file without one (it was not
+ported from Parquet) is exported all the same, and the line printed says verified=false: there is nothing to check it
+against.";
+
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
 struct CliError {
@@ -124,10 +150,16 @@ fn is_help(a: &OsStr) -> bool {
     a == "-h" || a == "--help"
 }
 
-/// `aura <command> --help`: the write options for write and suggest, else the command's line of the usage
+/// `aura <command> --help`: the options of write and suggest, port and revert, else the command's line of the usage
 fn command_help(cmd: &str) -> String {
     if cmd == "write" || cmd == "suggest" {
         return WRITE_HELP.to_string();
+    }
+    if cmd == "port" {
+        return PORT_HELP.to_string();
+    }
+    if cmd == "revert" {
+        return REVERT_HELP.to_string();
     }
     let at = format!("  {cmd} ");
     let lines: Vec<&str> = USAGE.lines().collect();
@@ -1065,6 +1097,11 @@ fn head(path: &Path, n: usize) -> CliResult {
     Ok(())
 }
 
+fn thread_option(v: Option<&OsString>) -> Result<usize, CliError> {
+    let v = v.ok_or_else(|| usage_error("--threads needs a number"))?;
+    parse_count(&v.to_string_lossy(), "--threads", 1, 64)
+}
+
 fn port_cmd(args: &[OsString]) -> CliResult {
     let mut pos: Vec<PathBuf> = Vec::new();
     let mut opts = aura::PortOptions::default();
@@ -1106,6 +1143,21 @@ fn port_cmd(args: &[OsString]) -> CliResult {
                     .get(i)
                     .ok_or_else(|| usage_error("--description needs text"))?;
                 opts.write = opts.write.description(&v.to_string_lossy());
+            }
+            "--ts" | "--key" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error(format!("{a} needs a column name")))?
+                    .to_string_lossy();
+                opts.write = match a.as_ref() {
+                    "--ts" => opts.write.time_column(&v),
+                    _ => opts.write.key(&v),
+                };
+            }
+            "--threads" => {
+                i += 1;
+                opts.threads = thread_option(args.get(i))?;
             }
             s if s.starts_with('-') => {
                 return Err(usage_error(format!("unknown option '{s}' for 'port'")));
@@ -1157,6 +1209,17 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
             "--no-verify" => {
                 opts.verify = false;
             }
+            "--compression" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--compression needs a codec"))?;
+                opts.compression = Some(v.to_string_lossy().into_owned());
+            }
+            "--threads" => {
+                i += 1;
+                opts.threads = thread_option(args.get(i))?;
+            }
             s if s.starts_with('-') => {
                 return Err(usage_error(format!("unknown option '{s}' for 'revert'")));
             }
@@ -1166,7 +1229,7 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
     }
     if pos.len() != 2 {
         return Err(usage_error(
-            "usage: aura revert <input.aura> <output> [--to parquet|vortex]",
+            "usage: aura revert <input.aura> <output> [options]",
         ));
     }
     let rep = aura::revert_file(&pos[0], &pos[1], &opts)?;

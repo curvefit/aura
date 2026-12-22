@@ -4,8 +4,10 @@
 use std::io::Write;
 use std::process::Command;
 
+#[cfg(any(feature = "compression", feature = "parquet"))]
+use aura::hex_sha256;
 #[cfg(feature = "compression")]
-use aura::{hex_sha256, OuterKind};
+use aura::OuterKind;
 use aura::{
     port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, File, PortOptions,
     RevertOptions, SourceKind, REVERT_ATTACHMENT_NAME,
@@ -505,15 +507,362 @@ fn tier3_parquet_lossless_and_acan1_hash() {
     assert_eq!(prep.source_kind, SourceKind::Columnar);
     assert!(prep.verified);
 
-    let (rev_pq, rrep) = revert_bytes(
-        &aura_b,
-        &RevertOptions {
-            target_format: Some("parquet".into()),
-            verify: true,
-        },
-    )
-    .unwrap();
+    let (rev_pq, rrep) = revert_bytes(&aura_b, &to_parquet()).unwrap();
     assert!(rrep.verified);
     assert_eq!(rrep.sha256, prep.payload_sha256);
     assert!(rev_pq.starts_with(b"PAR1"));
+}
+
+#[cfg(feature = "parquet")]
+fn to_parquet() -> RevertOptions {
+    RevertOptions {
+        target_format: Some("parquet".into()),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "parquet")]
+mod parquet_files {
+    use super::*;
+    use arrow_array::types::{Int32Type, Int8Type};
+    use arrow_array::{
+        ArrayRef, BinaryArray, DictionaryArray, Int64Array, RecordBatch, StringArray,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::metadata::KeyValue;
+    use parquet::file::properties::WriterProperties;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn parquet_of(batch: &RecordBatch, props: Option<WriterProperties>) -> Vec<u8> {
+        let mut w = ArrowWriter::try_new(Vec::new(), batch.schema(), props).unwrap();
+        w.write(batch).unwrap();
+        w.into_inner().unwrap()
+    }
+
+    fn metadata_of(parquet: &[u8]) -> ArrowReaderMetadata {
+        let bytes = bytes::Bytes::copy_from_slice(parquet);
+        ArrowReaderMetadata::load(&bytes, ArrowReaderOptions::new()).unwrap()
+    }
+
+    fn rows_of(parquet: &[u8]) -> RecordBatch {
+        let bytes = bytes::Bytes::copy_from_slice(parquet);
+        let r = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
+            .unwrap()
+            .with_batch_size(1 << 20)
+            .build()
+            .unwrap();
+        r.map(Result::unwrap).next().unwrap()
+    }
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("aura_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_string()
+        }
+        fn names(&self) -> Vec<String> {
+            let mut n: Vec<_> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn aura(args: &[&str]) -> (bool, String) {
+        let o = Command::new(env!("CARGO_BIN_EXE_aura"))
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    /// `ts` rises, `offset_ts` is a small number whose name says time too and which comes first
+    fn table(rows: i64) -> RecordBatch {
+        let col =
+            |f: fn(i64) -> i64| Arc::new((0..rows).map(f).collect::<Int64Array>()) as ArrayRef;
+        RecordBatch::try_from_iter([
+            ("offset_ts", col(|i| i % 7)),
+            ("ts", col(|i| 1_700_000_000_000 + i)),
+            ("id", col(|i| i / 100)),
+            (
+                "s",
+                Arc::new(
+                    (0..rows)
+                        .map(|i| (i % 5 != 0).then(|| format!("s{}", i % 40)))
+                        .collect::<StringArray>(),
+                ) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+
+    /// Both directions held the whole table several times over: here 512 MB of values in a 1 MB file, with room for
+    /// 400 MB of private memory in the process
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_and_revert_run_in_bounded_memory() {
+        let dir = Dir::new("bounded");
+        let (src, out, back) = (
+            dir.path("a.parquet"),
+            dir.path("a.aura"),
+            dir.path("b.parquet"),
+        );
+        let names: Vec<String> = (0..16).map(|k| format!("c{k}")).collect();
+        let field = |n: &String| Field::new(n, DataType::Int64, true);
+        let schema = Arc::new(Schema::new(names.iter().map(field).collect::<Vec<_>>()));
+        let file = std::fs::File::create(&src).unwrap();
+        let mut w = ArrowWriter::try_new(file, schema.clone(), None).unwrap();
+        for at in 0..4i64 {
+            let col = Arc::new((0..1 << 20).map(|i| at + (i >> 12)).collect::<Int64Array>());
+            let cols = names.iter().map(|_| col.clone() as ArrayRef).collect();
+            w.write(&RecordBatch::try_new(schema.clone(), cols).unwrap())
+                .unwrap();
+        }
+        w.close().unwrap();
+        let limited = |args: &str| {
+            let o = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "ulimit -d 400000 && exec '{}' {args} --threads 2",
+                    env!("CARGO_BIN_EXE_aura")
+                ))
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        limited(&format!("port '{src}' '{out}'"));
+        limited(&format!("revert '{out}' '{back}' --to parquet"));
+        assert_eq!(dir.names(), ["a.aura", "a.parquet", "b.parquet"]);
+    }
+
+    /// A dictionary column hashes as its values and comes back as the dictionary type it was
+    #[test]
+    fn dictionary_columns() {
+        let text = [Some("bid"), None, Some("ask"), Some("bid"), Some("")];
+        let ids = [0i64, 1, 2, 3, 4];
+        let small: DictionaryArray<Int8Type> = text.into_iter().collect();
+        let keys = arrow_array::Int32Array::from(vec![Some(1), Some(0), None, Some(1), Some(1)]);
+        let raw = BinaryArray::from(vec![&b"\x00\xff"[..], b"z"]);
+        let bin = DictionaryArray::<Int32Type>::new(keys.clone(), Arc::new(raw));
+        let num = DictionaryArray::<Int32Type>::new(keys, Arc::new(Int64Array::from(vec![-9, 9])));
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("id", Arc::new(Int64Array::from(ids.to_vec()))),
+            ("side", Arc::new(small)),
+            ("raw", Arc::new(bin)),
+            ("num", Arc::new(num)),
+        ];
+        let dict = RecordBatch::try_from_iter_with_nullable(
+            columns.into_iter().map(|(n, a)| (n, a, true)),
+        )
+        .unwrap();
+        let plain = RecordBatch::try_from_iter_with_nullable([
+            ("id", dict.column(0).clone(), true),
+            (
+                "side",
+                Arc::new(StringArray::from(text.to_vec())) as ArrayRef,
+                true,
+            ),
+            (
+                "raw",
+                Arc::new(BinaryArray::from(vec![
+                    Some(&b"z"[..]),
+                    Some(b"\x00\xff"),
+                    None,
+                    Some(b"z"),
+                    Some(b"z"),
+                ])) as ArrayRef,
+                true,
+            ),
+            (
+                "num",
+                Arc::new(Int64Array::from(vec![
+                    Some(9),
+                    Some(-9),
+                    None,
+                    Some(9),
+                    Some(9),
+                ])) as ArrayRef,
+                true,
+            ),
+        ])
+        .unwrap();
+        let src = parquet_of(&dict, None);
+        let (aura, rep) = port_bytes(&src, Some("d.parquet"), &PortOptions::default()).unwrap();
+        let (_, as_plain) = port_bytes(
+            &parquet_of(&plain, None),
+            Some("p.parquet"),
+            &PortOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(rep.payload_sha256, as_plain.payload_sha256);
+        let (back, rrep) = revert_bytes(&aura, &to_parquet()).unwrap();
+        assert!(rrep.verified);
+        assert_eq!(metadata_of(&back).schema(), &dict.schema());
+        assert_eq!(rows_of(&back), rows_of(&src));
+    }
+
+    #[test]
+    fn footer_key_values_and_compression_come_back() {
+        let kv = |k: &str, v: &str| KeyValue::new(k.to_string(), v.to_string());
+        let footer = vec![kv("zeta", "{\"v\": 1}"), kv("origin", "é")];
+        let props = WriterProperties::builder().set_key_value_metadata(Some(footer.clone()));
+        let src = parquet_of(&table(1000), Some(props.build()));
+        let (aura, _) = port_bytes(&src, Some("t.parquet"), &PortOptions::default()).unwrap();
+        for (spec, codec) in [
+            (None, "ZSTD(ZstdLevel(1))"),
+            (Some("zstd:7"), "ZSTD(ZstdLevel(7))"),
+            (Some("snappy"), "SNAPPY"),
+            (Some("GZIP"), "GZIP(GzipLevel(6))"),
+            (Some("lz4"), "LZ4_RAW"),
+            (Some("none"), "UNCOMPRESSED"),
+        ] {
+            let mut opts = to_parquet();
+            opts.compression = spec.map(str::to_string);
+            let (back, _) = revert_bytes(&aura, &opts).unwrap();
+            let meta = metadata_of(&back);
+            let got = meta
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap();
+            for want in &footer {
+                assert!(got.contains(want), "{want:?} is not in {got:?}");
+            }
+            // the level is not in the file
+            let name = format!("{:?}", meta.metadata().row_group(0).column(0).compression());
+            assert_eq!(name.split('(').next(), codec.split('(').next(), "{spec:?}");
+        }
+        for bad in ["zip", "snappy:3", "zstd:x", "zstd:99"] {
+            let mut opts = to_parquet();
+            opts.compression = Some(bad.into());
+            let e = revert_bytes(&aura, &opts).unwrap_err().to_string();
+            assert!(e.contains("compression"), "{bad}: {e}");
+        }
+    }
+
+    /// A file that was not ported from Parquet has nothing to check the export against: it said verified=true
+    #[test]
+    fn an_export_without_a_recorded_hash_is_not_verified() {
+        let dir = Dir::new("unverified");
+        let (csv, plain, ported, out) = (
+            dir.path("a.csv"),
+            dir.path("a.aura"),
+            dir.path("b.aura"),
+            dir.path("o.parquet"),
+        );
+        std::fs::write(&csv, "ts,x\n1,2.5\n2,\n").unwrap();
+        assert!(aura(&["write", &csv, &plain]).0);
+        assert!(aura(&["port", &csv, &ported]).0);
+        for file in [&plain, &ported] {
+            let (ok, said) = aura(&["revert", file, &out, "--to", "parquet"]);
+            assert!(ok && said.contains("verified=false"), "{said}");
+            assert_eq!(rows_of(&std::fs::read(&out).unwrap()).num_rows(), 2);
+        }
+        // a damaged attachment is damage, not a file without one
+        let src = parquet_of(&table(100), None);
+        let (mut bytes, _) = port_bytes(&src, Some("t.parquet"), &PortOptions::default()).unwrap();
+        let at = File::from_bytes(bytes.clone()).unwrap();
+        let at = at
+            .attachment_info(REVERT_ATTACHMENT_NAME)
+            .unwrap()
+            .unwrap()
+            .offset;
+        bytes[at as usize] ^= 1;
+        assert!(revert_bytes(&bytes, &to_parquet()).is_err());
+    }
+
+    #[test]
+    fn stated_time_and_key_columns_and_threads() {
+        let dir = Dir::new("stated");
+        let src = dir.path("t.parquet");
+        std::fs::write(&src, parquet_of(&table(300_000), None)).unwrap();
+        let csv = dir.path("t.csv");
+        std::fs::write(&csv, "offset_ts,ts,id\n3,100,1\n4,200,1\n").unwrap();
+        let ipc = dir.path("t.arrow");
+        let batch = table(100);
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(
+            std::fs::File::create(&ipc).unwrap(),
+            &batch.schema(),
+        )
+        .unwrap();
+        w.write(&batch).unwrap();
+        w.finish().unwrap();
+        let out = dir.path("t.aura");
+        for input in [&src, &csv, &ipc] {
+            let (ok, said) = aura(&["port", input, &out]);
+            assert!(ok, "{said}");
+            let info = aura(&["info", &out]).1;
+            assert!(info.contains("Time column:  offset_ts,"), "{info}");
+            let (ok, said) = aura(&[
+                "port",
+                input,
+                &out,
+                "--ts",
+                "ts",
+                "--key",
+                "id",
+                "--description",
+                "two words",
+            ]);
+            assert!(ok, "{said}");
+            let info = aura(&["info", &out]).1;
+            assert!(info.contains("Time column:  ts,"), "{info}");
+            assert!(info.contains("Description:  two words"), "{info}");
+            let plan = aura(&["plan", "export", &out]).1;
+            assert_eq!(plan.matches("key").count(), 1, "{plan}");
+            let (ok, said) = aura(&["port", input, &out, "--ts", "nope"]);
+            assert!(!ok && said.contains("nope"), "{said}");
+        }
+        // the file is the same however many threads made it
+        let make = |threads| {
+            let opts = PortOptions {
+                threads,
+                ..Default::default()
+            };
+            port_file(&src, &out, &opts).unwrap();
+            let bytes = std::fs::read(&out).unwrap();
+            let revert = RevertOptions {
+                threads,
+                ..to_parquet()
+            };
+            (revert_bytes(&bytes, &revert).unwrap().0, bytes)
+        };
+        assert!(make(1) == make(4));
+        assert!(!aura(&["port", &src, &out, "--threads", "0"]).0);
+    }
+
+    /// A file ported before the port streamed (its writer: commit b5d1695), and its hash
+    #[test]
+    fn older_ports_still_revert() {
+        let old = include_bytes!("data/ported-parquet-b5d1695.aura");
+        let (back, rep) = revert_bytes(old, &to_parquet()).unwrap();
+        assert!(rep.verified);
+        assert_eq!(hex_sha256(&rep.sha256), OLD_HASH);
+        let (_, again) = port_bytes(&back, Some("t.parquet"), &PortOptions::default()).unwrap();
+        assert_eq!(hex_sha256(&again.payload_sha256), OLD_HASH);
+    }
+
+    const OLD_HASH: &str = "fa9580e64dc9136354a16fe70e4291827b312a09b22129c06a68b2916efa505c";
 }

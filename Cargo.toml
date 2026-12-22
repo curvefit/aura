@@ -23,7 +23,7 @@ path = "src/bin/aura.rs"
 default = ["compression"]
 compression = ["dep:flate2", "dep:zstd"]
 arrow = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:half"]
-parquet = ["arrow", "dep:arrow-ipc", "dep:bytes", "dep:parquet"]
+parquet = ["arrow", "dep:arrow-ipc", "dep:bytes", "dep:parquet", "dep:sha2"]
 
 [dependencies]
 flate2 = { version = "1.1", optional = true }
@@ -35,6 +35,7 @@ arrow-schema = { version = "54", optional = true }
 bytes = { version = "1", optional = true }
 half = { version = "2", optional = true }
 parquet = { version = "54", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]
 cc = "1.2"

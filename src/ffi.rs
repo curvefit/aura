@@ -124,6 +124,7 @@ pub const AURA_T_UUID: u8 = 23;
 
 pub const AURA_HOLD_PLAIN: u8 = 0;
 pub const AURA_HOLD_LARGE: u8 = 1;
+pub const AURA_HOLD_DICT: u8 = 3;
 
 pub const AURA_IN_BOOL_BYTES: u32 = 0x01;
 pub const AURA_IN_NULL_BYTES: u32 = 0x02;

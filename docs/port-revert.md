@@ -285,6 +285,44 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
 - **On `aura port`**: After writing `.aura`, the writer reconstructs the target payload from the
   written `.aura` file + `source.revert` attachment (or computes `ACAN1` for Tier 3b) and asserts
   the hash equals `payload_sha256`. Any mismatch aborts and removes the output file.
+  A Parquet file is ported by the CLI and `port_file` this way: hash the source, write the `.aura` file under a
+  temporary name, then read it back and hash its columns after sending them through Parquet files in memory, written
+  and read as the revert writes and reads them.
 - **On `aura revert`**: The reverter verifies the `source.revert` attachment CRC-32, reconstructs
   the payload, computes its SHA-256 (or `ACAN1` hash for `--to parquet|vortex`), and refuses to
   land the output file if the hash differs.
+- **`verified`** in the report (and in the line the CLI prints) is true only when the restored file was held to a
+  recorded hash and matched. An export to Parquet or Vortex of a file without a `source.revert` attachment, or of one
+  ported from another format, has no hash to be held to: it is written and says `verified=false`. An attachment that
+  is there and damaged is an error.
+
+## Options of the CLI
+
+`aura port --help` and `aura revert --help` list them; the same fields are in `PortOptions` and `RevertOptions`.
+
+- `aura port --ts C`: the time column (otherwise the first timestamp column, else the first integer or date column
+  named like a time). `--key C` (may repeat): per-block key statistics for `C`, which make the file Format 1.2.
+- `--threads N` for both: work on about `N` CPUs (default: every CPU the process may run on). With 1 everything runs
+  on the calling thread. The `.aura` file does not depend on it.
+- `aura revert --compression CODEC` for a Parquet target: `zstd`, `gzip` or `brotli` (each with an optional
+  `:LEVEL`), `snappy`, `lz4` or `none`. The default is `zstd`: the attachment does not record the codec of the source,
+  and with zstd the restored file does not come out much larger than a compressed source.
+
+## Parquet: what comes back, and memory
+
+The restored file has the source's Arrow schema with its field metadata, its footer key-values (without entries that
+have no value, and sorted by key), and its rows in order. It has its own row groups (up to 1,048,576 rows, fewer when
+their encoded columns reach 256 MB), pages, encodings and codec. One type is lost in the Rust port: a duration column,
+which Parquet stores as `int64`, is read, hashed and restored as `int64` (the Python port keeps it).
+
+A dictionary column is stored as its values, in Aura and in the hash, and comes back as the dictionary type it had.
+
+The Rust port and revert of a Parquet file on disk hold a few batches of a row group and a few blocks at a time, not
+the file. The hash wants a column's whole validity bitmap before its values, so the table is hashed column by column,
+each column in one pass, or two when it has nulls. A block is read whole, so for texts of many kilobytes a smaller
+`--block-size` takes less memory. Two things still grow with the data:
+
+- the distinct values of a text column are held in memory, at about twice their size (the format stores them once per
+  file, `docs/SPEC.md` section 8);
+- a Parquet file inside a `.gz`, `.zst` or `.zip`, `port_bytes`, `revert_bytes`, the export of an order book, and the
+  Python functions hold everything.
