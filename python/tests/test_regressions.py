@@ -285,3 +285,19 @@ def test_bool_bytes_without_null_bytes_gives_a_byte_per_row():
         assert o.value_bytes == 0
         np.testing.assert_array_equal(np.unpackbits(r.view(o.values, (n + 7) // 8, np.uint8), bitorder="little")[:n],
                                       flag.astype(np.uint8))
+
+
+@pytest.mark.parametrize("columns", [1, 6, 40])
+def test_float_columns_with_nan_on_some_sampled_rows(columns):
+    """The search for a float as an expression of two others keeps the other columns' values at five sampled rows,
+    leaving out those that are NaN there. It took the number of values at the last row for all five, so with NaN on the
+    earlier rows it read entries nobody had written and crashed on their column numbers."""
+    rng = np.random.default_rng(1)
+    a = -(1 + rng.random(1000)).astype("f4")
+    t = {"a": a, "b": np.nextafter(a, np.float32(0))}
+    for c in range(columns):
+        t[f"c{c}"] = (10 + rng.normal(size=1000)).astype("f4")
+        t[f"c{c}"][:499] = np.nan
+    back = aura.read(aura.write_bytes(t))
+    for name, x in t.items():
+        np.testing.assert_array_equal(back[name].view("u4"), x.view("u4"))
