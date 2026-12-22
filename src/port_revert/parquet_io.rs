@@ -936,7 +936,7 @@ fn hash_values(
                 null_met = true;
                 return Err(Error::custom("a null")); // ends the pass, no more
             }
-            Values::of(a)?.hash(h, 0, a.len());
+            Values::of(a)?.hash(h, &[(0, a.len())]);
         }
         Ok(())
     });
@@ -1003,49 +1003,64 @@ impl Values {
         })
     }
 
-    /// Hash the values of the rows `s..e` that are not null.
-    fn hash(&self, h: &mut Feed, s: usize, e: usize) {
-        match &self.nulls {
-            None => self.hash_run(h, s, e),
-            Some(n) => {
-                for (a, b) in n.slice(s, e - s).valid_slices() {
-                    self.hash_run(h, s + a, s + b);
-                }
-            }
+    /// Hash the values of the rows of `runs` that are not null.
+    fn hash(&self, h: &mut Feed, runs: &[(usize, usize)]) {
+        let Some(nulls) = &self.nulls else {
+            return self.hash_valid(h, runs);
+        };
+        let mut valid = Vec::new();
+        for &(s, e) in runs {
+            let of_run = nulls.slice(s, e - s);
+            valid.extend(of_run.valid_slices().map(|(a, b)| (s + a, s + b)));
         }
+        self.hash_valid(h, &valid);
     }
 
-    fn hash_run(&self, h: &mut Feed, s: usize, e: usize) {
+    fn hash_valid(&self, h: &mut Feed, runs: &[(usize, usize)]) {
+        let rows = || runs.iter().flat_map(|&(s, e)| s..e);
         match &self.of {
             ValuesOf::Null => {}
-            ValuesOf::Bool(v) => (s..e).for_each(|i| h.push(&[u8::from(v.value(i))])),
+            ValuesOf::Bool(v) => rows().for_each(|i| h.push(&[u8::from(v.value(i))])),
             ValuesOf::Text(offsets, bytes) => {
-                for i in s..e {
+                for i in rows() {
                     let b = &bytes[offsets[i] as usize..offsets[i + 1] as usize];
                     h.push(&(b.len() as u64).to_le_bytes());
                     h.push(b);
                 }
             }
-            ValuesOf::Fixed(bytes, w) => h.push(&bytes.as_slice()[s * w..e * w]),
-            ValuesOf::List(offsets, items) => {
-                for i in s..e {
-                    let (s, e) = (offsets[i] as usize, offsets[i + 1] as usize);
-                    h.push(&((e - s) as u64).to_le_bytes());
-                    items.hash_rows(h, s, e);
+            ValuesOf::Fixed(bytes, w) => {
+                for (s, e) in runs {
+                    h.push(&bytes.as_slice()[s * w..e * w]);
                 }
             }
-            ValuesOf::Struct(fields) => fields.iter().for_each(|f| f.hash_rows(h, s, e)),
+            ValuesOf::List(offsets, items) => {
+                for i in rows() {
+                    let (s, e) = (offsets[i] as usize, offsets[i + 1] as usize);
+                    h.push(&((e - s) as u64).to_le_bytes());
+                    items.hash_rows(h, &[(s, e)]);
+                }
+            }
+            // a field is a column of the structs that are not null, all of them
+            ValuesOf::Struct(fields) => fields.iter().for_each(|f| f.hash_rows(h, runs)),
         }
     }
 
-    /// Hash the rows `s..e` as a column of their own: the validity bitmap, then the values.
-    fn hash_rows(&self, h: &mut Feed, s: usize, e: usize) {
-        for at in (s..e).step_by(8) {
-            let bits = (at..e.min(at + 8)).enumerate();
-            let valid = |i| self.nulls.as_ref().map_or(true, |n| n.is_valid(i));
-            h.push(&[bits.fold(0u8, |b, (k, i)| b | u8::from(valid(i)) << k)]);
+    /// Hash the rows of `runs` as a column of their own: the validity bitmap, then the values.
+    fn hash_rows(&self, h: &mut Feed, runs: &[(usize, usize)]) {
+        let (mut byte, mut bits) = (0u8, 0);
+        for i in runs.iter().flat_map(|&(s, e)| s..e) {
+            let valid = self.nulls.as_ref().map_or(true, |n| n.is_valid(i));
+            byte |= u8::from(valid) << bits;
+            bits += 1;
+            if bits == 8 {
+                h.push(&[byte]);
+                (byte, bits) = (0, 0);
+            }
         }
-        self.hash(h, s, e);
+        if bits > 0 {
+            h.push(&[byte]);
+        }
+        self.hash(h, runs);
     }
 }
 
@@ -2276,6 +2291,71 @@ mod tests {
             let got = canonical_hash(&src.schema, &src, Rules::Acan1, threads).unwrap();
             assert_eq!(hex_sha256(&got), hex_sha256(&want));
         }
+    }
+
+    /// A field of a struct item is hashed as a column of the list's valid structs: one bitmap and the values, however
+    /// the null structs between them lie
+    #[test]
+    fn null_structs_between_valid_ones_hash_as_the_book_says() {
+        use arrow_array::{LargeListArray, StructArray};
+        // list 0: (1, "a"), null, (null, "bc"), (3, null), null; list 1: null; list 2: nine of (row, "") but row 4 null
+        let valid = [true, false, true, true, false, false];
+        let valid = valid.into_iter().chain((0..9).map(|i| i != 4));
+        let x = [Some(1i64), None, None, Some(3), None, None].into_iter();
+        let x: Int64Array = x.chain((0..9).map(|i| (i != 4).then_some(i))).collect();
+        let y = [Some("a"), None, Some("bc"), None, None, None].into_iter();
+        let y: StringArray = y.chain((0..9).map(|i| (i != 4).then_some(""))).collect();
+        let fields = arrow_schema::Fields::from(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("y", DataType::Utf8, true),
+        ]);
+        let columns: Vec<ArrayRef> = vec![Arc::new(x), Arc::new(y)];
+        let structs = StructArray::new(fields, columns, Some(valid.collect()));
+        let item = Field::new("item", structs.data_type().clone(), true);
+        let offsets = OffsetBuffer::from_lengths([5, 1, 9]);
+        let list = LargeListArray::new(Arc::new(item), offsets, Arc::new(structs), None);
+        let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+
+        let mut out = b"ACAN1".to_vec();
+        out.extend(1u32.to_le_bytes());
+        out.extend(3u64.to_le_bytes());
+        out.extend(0u32.to_le_bytes()); // the schema's metadata
+        for s in ["l", "large_list<item: struct<x: int64, y: utf8>>"] {
+            out.extend((s.len() as u32).to_le_bytes());
+            out.extend(s.as_bytes());
+        }
+        out.push(0); // not nullable
+        out.extend([0; 4 * 4]); // no metadata: the column, the item, x and y
+        out.push(0b111);
+        let text = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        };
+        out.extend(5u64.to_le_bytes());
+        out.push(0b01101); // the structs
+        out.push(0b101); // x of the three valid ones
+        out.extend([1i64, 3].iter().flat_map(|v| v.to_le_bytes()));
+        out.push(0b011); // y of them
+        text(&mut out, "a");
+        text(&mut out, "bc");
+        out.extend(1u64.to_le_bytes());
+        out.push(0); // one null struct: the fields have no rows
+        out.extend(9u64.to_le_bytes());
+        out.extend([0b1110_1111, 1]);
+        out.push(0xff); // x of the eight valid ones
+        out.extend(
+            [0i64, 1, 2, 3, 5, 6, 7, 8]
+                .iter()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        out.push(0xff);
+        (0..8).for_each(|_| text(&mut out, ""));
+
+        let file = parquet_of(&[batch], None);
+        let src = Source::open(&file).unwrap();
+        let got = canonical_hash(&src.schema, &src, Rules::Acan1, 1).unwrap();
+        let want = super::super::sha256_bytes(&out);
+        assert_eq!(hex_sha256(&got), hex_sha256(&want));
     }
 
     /// What follows the schema in the recipe is read from a file nobody vouches for

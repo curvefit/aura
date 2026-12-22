@@ -307,7 +307,7 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
      - Columns of type `null`: every row is null, so the bitmap is zero.
      - Lists: `u64(number of items)`, then the items as if they were a column of their own: their validity bitmap
        (padded to whole bytes for every list), then the valid ones. A struct item is its fields one after the other,
-       each as such a column.
+       each as such a column of the list's valid structs: a null struct has no bit and no value in it.
 
 A nested type spells its fields as `name: type`, with ` not null` when they are not nullable: `"list<item: int64>"`,
 `"large_list<item: struct<px: double not null, n: int32> not null>"`. The key-value metadata of the fields inside a type is
