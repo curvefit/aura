@@ -36,6 +36,26 @@ jobs:
       - run: cargo test --release
       - run: cargo run --release --example quickstart
 
+  parquet:
+    # the crate's `parquet` feature, and the tests in which the Rust CLI and the Python package read each other's ports
+    # (AURA_EXPECT_CLI: they fail instead of skipping when the CLI is not there)
+    name: Parquet port and revert (Rust feature, Rust with Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install numpy pyarrow pytest
+      - run: cargo clippy --all-targets --features parquet -- -D warnings
+      - run: cargo test --release --features parquet
+      - run: cargo build --release --features parquet
+      - run: AURA_EXPECT_CLI=1 PYTHONPATH=python python -m pytest -q python/tests/test_port_revert.py
+
   python:
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest

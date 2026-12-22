@@ -81,6 +81,11 @@ python -m pytest python/tests
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release
+
+# the Parquet port and revert, and the Rust CLI against the Python package
+cargo clippy --all-targets --features parquet -- -D warnings
+cargo test --release --features parquet && cargo build --release --features parquet
+AURA_EXPECT_CLI=1 python -m pytest python/tests/test_port_revert.py
 ```
 
 Run from a checkout, the Python package compiles the core on first import and again whenever
