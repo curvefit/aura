@@ -12,6 +12,7 @@ import pyarrow as pa
 import pytest
 
 import aura
+import capi
 from conftest import assert_arrays_identical, assert_tables_identical
 
 
@@ -629,39 +630,42 @@ def test_grouped_error_row_counts_from_the_batch_start():
         aura.write_book_grouped(None, msgs, lvls, one, one, ts="ts", price="price", qty="qty", snapshot=False)
 
 
+def write_plain(msgs: pa.Table, lvls: pa.Table, counts: list[np.ndarray], cuts: list[int], **options) -> bytes:
+    """The grouped write without AURA_W_BOOK, which the Python package does not offer: parent rows `msgs` that own
+    counts[g] child rows of `lvls` in one or two groups, in batches that end at the parent rows `cuts`"""
+    from ctypes import POINTER, c_int64
+
+    ends = np.cumsum(sum(counts))
+    w = aura.Writer(None, **options)
+    at = 0
+    for c in cuts:
+        keep: list = []
+        l0, l1 = (int(ends[at - 1]) if at else 0), (int(ends[c - 1]) if c else 0)
+        ms, ma, nm, _ = aura._pack_table_arrays(msgs.slice(at, c - at), keep)
+        ls, la, nl, _ = aura._pack_table_arrays(lvls.slice(l0, l1 - l0), keep)
+        gc = [np.ascontiguousarray(k[at:c], np.int64) for k in counts]
+        ptr = [k.ctypes.data_as(POINTER(c_int64)) for k in gc] + [None]
+        rc = w._lib.aura_writer_write_book_grouped(w._ptr, ms, ma, nm, c - at, ptr[0], ptr[1], ls, la, nl, l1 - l0)
+        assert rc == 0, w._lib.aura_last_error()
+        at = c
+    w._started = True
+    return w.finish()
+
+
 @pytest.mark.parametrize("groups", [1, 2])
 def test_grouped_rows_that_are_no_book(groups: int) -> None:
     """Without AURA_W_BOOK the grouped write is a plain table of parent and child rows: names and values that would
     make (or break) a book mean nothing, and the bytes do not depend on the batches."""
-    from ctypes import POINTER, c_int64
-
     n = 70_000
     counts = [np.arange(n, dtype=np.int64) % 3, np.arange(n, dtype=np.int64) % 2][:groups]
-    ends = np.cumsum(sum(counts))
-    nl = int(ends[-1])
+    nl = int(sum(counts).sum())
     msgs = pa.table({"seq": pa.array([None if i % 5 == 0 else i for i in range(n)], pa.int64()),
                      "event_time": np.arange(n) * 10})
     lvls = pa.table({"time": np.arange(nl) % 7, "price": np.arange(nl) % 11, "qty": np.arange(nl) % 5 - 1,
                      "word": pa.array([None if i % 4 == 0 else f"w{i % 9}" for i in range(nl)])})
 
-    def write(cuts: list[int]) -> bytes:
-        w = aura.Writer(None)
-        at = 0
-        for c in cuts:
-            keep: list = []
-            l0, l1 = (int(ends[at - 1]) if at else 0), (int(ends[c - 1]) if c else 0)
-            ms, ma, nm, _ = aura._pack_table_arrays(msgs.slice(at, c - at), keep)
-            ls, la, nlc, _ = aura._pack_table_arrays(lvls.slice(l0, l1 - l0), keep)
-            gc = [np.ascontiguousarray(k[at:c]) for k in counts]
-            ptr = [k.ctypes.data_as(POINTER(c_int64)) for k in gc] + [None]
-            rc = w._lib.aura_writer_write_book_grouped(w._ptr, ms, ma, nm, c - at, ptr[0], ptr[1], ls, la, nlc, l1 - l0)
-            assert rc == 0, w._lib.aura_last_error()
-            at = c
-        w._started = True
-        return w.finish()
-
-    one = write([n])
-    assert one == write([0, 1, 40_000, 40_001, n])
+    one = write_plain(msgs, lvls, counts, [n])
+    assert one == write_plain(msgs, lvls, counts, [0, 1, 40_000, 40_001, n])
     got = aura.read(one, nested=True)
     for k, name in enumerate(["items"] if groups == 1 else ["bids", "asks"]):
         assert np.array_equal(got[f"_{name}_count"], counts[k])
@@ -673,3 +677,94 @@ def test_grouped_rows_that_are_no_book(groups: int) -> None:
     assert aura.info(one)["time_column"] == "event_time"
     with pytest.raises(aura.AuraError, match="order-book"):
         aura.read(one, depth=1)
+
+
+def _block_counts(n: int) -> dict[str, np.ndarray]:
+    """Child rows per parent row, for blocks of 16 parents: blocks without any after, before and between others"""
+    some = np.arange(n) % 4
+    k = np.arange(n) // 16
+    return {"last": np.where(k < k[-1], some, 0), "first": np.where(k > 0, some, 0), "middle": np.where(k % 2, some, 0),
+            "none": np.zeros(n, np.int64)}
+
+
+@pytest.mark.parametrize("where", ["last", "first", "middle", "none"])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_every_predictor_in_a_block_without_child_rows(where: str, nullable: bool) -> None:
+    """A FOLLOW column crashed the writer in a block where its axis has no rows, and the reader then used a form it
+    had never read. Every predictor on the child axis, read whole, column by column and on several threads."""
+    from aura import _core as C
+
+    n = 128
+    counts = _block_counts(n)[where].astype(np.int64)
+    c = int(counts.sum())
+    rng = np.random.default_rng(7)
+    walk = 1000 + np.cumsum(rng.integers(-1, 2, c))
+    move = np.diff(walk, prepend=1000)
+    side = np.zeros(c, np.int64)
+    for i in range(1, c):
+        side[i] = 1 if move[i] > 0 else 0 if move[i] < 0 else side[i - 1]
+    F = C.AURA_OP_FOLLOW
+    kinds: list[tuple[str, np.ndarray, int, list[int], int]] = [
+        ("walk", walk, C.AURA_OP_RAW, [], C.AURA_CTX_NONE),
+        ("other", walk * 3 + rng.integers(0, 3, c), C.AURA_OP_STEP, [], C.AURA_CTX_NONE),
+        ("grid", np.arange(c) * 5, C.AURA_OP_GRID, [], C.AURA_CTX_NONE),
+        ("signed", walk + 1, C.AURA_OP_SIGNED_STEP, [0], C.AURA_CTX_NONE),
+        ("diff", walk + 2, C.AURA_OP_DIFF, [0], C.AURA_CTX_NONE),
+        ("diff_prev", walk + 3, C.AURA_OP_DIFF_PREV, [0], C.AURA_CTX_NONE),
+        ("hi", walk * 4, C.AURA_OP_CLAMP_HI, [0, 1], C.AURA_CTX_NONE),
+        ("lo", walk - 4, C.AURA_OP_CLAMP_LO, [0, 1], C.AURA_CTX_NONE),
+        ("product", walk * walk, C.AURA_OP_PRODUCT, [0, 1], C.AURA_CTX_NONE),
+        ("key_step", walk % 7, C.AURA_OP_KEY_STEP, [0], C.AURA_CTX_NONE),
+        ("key_state", walk % 5, C.AURA_OP_KEY_STATE, [0], C.AURA_CTX_NONE),
+        ("delta", walk + 9, C.AURA_OP_DELTA_DIFF, [0], C.AURA_CTX_NONE),
+        ("changes", side, F, [], C.AURA_CTX_NONE),
+        ("follows", side, F, [0], C.AURA_CTX_NONE),
+        ("in_context", side, F, [0], C.AURA_CTX_ZERO2),
+    ]
+    columns = [{"name": "seq", "kind": C.AURA_KIND_INT64, "op": C.AURA_OP_STEP}]
+    data = [(np.arange(n, dtype=np.int64), None, False)]
+    for name, v, op, refs, cm in kinds:
+        columns.append({"name": name, "kind": C.AURA_KIND_INT64, "axis": 1, "op": op, "cm": cm,
+                        "flags": C.AURA_COL_NULLABLE if nullable else 0,
+                        **dict(zip(("ra", "rb"), (r + 1 for r in refs)))})
+        data.append((v.astype(np.int64), np.arange(c) % 9 == 4 if nullable else None, False))
+    rc, blob, plan = capi.write(capi.schema(columns, num_groups=1, block_target=16), [(n, c, [counts], data)])
+    assert rc == 0
+    assert [p[0] for p in plan[1:]] == [k[2] for k in kinds]
+    assert blob == capi.write(capi.schema(columns, num_groups=1, block_target=16), [(n, c, [counts], data)])[1]
+
+    def check(cols: dict, names: list[str]) -> None:
+        for name in names:
+            i = [k[0] for k in kinds].index(name)
+            got = cols[name]
+            want = [None if nullable and r % 9 == 4 else int(x) for r, x in enumerate(kinds[i][1])]
+            assert pa.array(got).to_pylist() == want if not isinstance(got, pa.Array) else got.to_pylist() == want, name
+
+    names = [k[0] for k in kinds]
+    for threads in (1, 3):
+        t = aura.read(blob, nested=True, columns=names, as_arrow=True, threads=threads)
+        check({k: t[k].combine_chunks() for k in names}, names)
+        for name in names:
+            t = aura.read(blob, nested=True, columns=[name], as_arrow=True, threads=threads)
+            check({name: t[name].combine_chunks()}, [name])
+
+
+def test_a_book_with_messages_without_levels_for_a_whole_block() -> None:
+    """The same through write_book_grouped: a taker side beside the price, and a block of messages without levels"""
+    n = 200
+    counts = np.where(np.arange(n) < 100, 2, 0)
+    c = int(counts.sum())
+    price = 10_000 + np.cumsum(np.random.default_rng(1).choice([-1, 0, 0, 1], c))
+    taker, last = [], "sell"
+    for m in np.diff(price, prepend=10_000):
+        last = "buy" if m > 0 else "sell" if m < 0 else last
+        taker.append(last)
+    lvls = {"price": price, "qty": np.arange(c) % 9, "taker": taker}
+    blob = aura.write_book_grouped(None, {"ts": np.arange(n)}, lvls, counts, np.zeros(n, np.int64), ts="ts", price="price",
+                                   qty="qty", snapshot=False, block_size=64)
+    assert "follow" in aura.plan(blob)
+    for threads in (1, 3):
+        for cols in (["price", "qty", "taker"], ["taker"], ["price"]):
+            got = aura.read(blob, nested=True, columns=cols, threads=threads)
+            for name in cols:
+                assert list(got[name]) == list(lvls[name])

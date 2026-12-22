@@ -24,6 +24,7 @@ import aura  # noqa: E402
 import book_gen  # noqa: E402
 import book_values  # noqa: E402
 import isa_cases as K  # noqa: E402
+from test_book_grouped import write_plain  # noqa: E402
 from test_typed import relations_table  # noqa: E402
 
 MAX_BYTES = 200_000
@@ -104,6 +105,24 @@ def _snapshot_book(n: int, seed: int) -> bytes:
     t_ = pa.table({"ts": ts, "side": side, "price": px, "qty": qty, "seq": seq, "orders": orders, "is_snapshot": snap})
     return aura.write_book(None, t_, ts="ts", side="side", price="price", qty="qty", snapshot="is_snapshot",
                            message_columns=["seq"], block_size=64)
+
+
+def _child_rows(n: int, seed: int, groups: int) -> bytes:
+    """Parent rows with child rows that are no order book: a price, a side that follows its moves (FOLLOW), nulls,
+    text, a flag and floats, with whole blocks of 64 parent rows that have no child rows"""
+    rng = np.random.default_rng(seed)
+    busy = np.arange(n) // 64 % 3 != 1
+    counts = [np.where(busy, rng.integers(0, 6, n), 0) for _ in range(groups)]
+    c = int(sum(counts).sum())
+    price = 10_000 + np.cumsum(rng.choice([-1, 0, 0, 1], c))
+    side, last = [], "sell"
+    for m in np.diff(price, prepend=10_000).tolist():
+        last = "buy" if m > 0 else "sell" if m < 0 else last
+        side.append(last)
+    msgs = pa.table({"ts": np.cumsum(rng.integers(0, 9, n)), "seq": np.arange(n)})
+    rows = pa.table({"price": price, "side": side, "size": pa.array(rng.integers(-3, 90, c), mask=rng.random(c) < 0.1),
+                     "maker": rng.random(c) < 0.4, "fee": np.round(rng.random(c), 3)})
+    return write_plain(msgs, rows, counts, [n], block_size=64)
 
 
 def _book_case(seed: int) -> tuple[bytes, str]:
@@ -199,6 +218,10 @@ def seeds() -> dict[str, tuple[bytes, str]]:
     kb["venue"] = [f"V{k // 300}" for k in range(len(kb["ts"]))]
     add("key_stats_book", aura.write_book(None, kb, ts="ts", side="side", price="price", qty="qty", snapshot=False,
         message_columns=["venue"], key="venue", block_size=64), "an update book with key statistics on a message column")
+
+    # parent rows with child rows that are no book
+    for g in (1, 2):
+        add(f"child_rows_{g}", _child_rows(900, 40 + g, g), f"child rows in {g} group(s), no book, blocks without any")
 
     # order books
     add("book_updates", aura.write_book(None, K._book(6000, 20), ts="ts", side="side", price="price", qty="qty",

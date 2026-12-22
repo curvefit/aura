@@ -66,6 +66,8 @@ section 10). This release reads both.
 - Text of more than 2^31 - 1 bytes in one Arrow array with 32-bit offsets came out wrong without an error (Rust
   `arrow_bridge`, `aura revert --to parquet`); it is refused, and the revert no longer makes such arrays. A decimal
   column of 4 or 8 bytes a value was read as 16 bytes a value.
+- A level column that takes two values (a side beside a price) could crash the writer in a block whose messages have no
+  levels, and reading such a block, alone or with others, could fail as damaged. Files written with such blocks read now.
 - Writing float columns with NaN on some rows could crash, or plan from memory nobody had written: the search for a
   float as an expression of two others took one row's number of candidates for every sampled row.
 - **Windows:** a written file kept the hidden attribute of the temporary file it was written as, so it did not show
