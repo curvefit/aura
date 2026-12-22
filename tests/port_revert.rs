@@ -853,6 +853,48 @@ mod parquet_files {
         assert!(!aura(&["port", &src, &out, "--threads", "0"]).0);
     }
 
+    /// An integer column named like a time is taken for the time column, also when it is an offset that starts again
+    /// every hour; `--no-ts` writes the file without one
+    #[test]
+    fn no_time_column() {
+        let dir = Dir::new("no_ts");
+        let offset: Int64Array = (0..5000).map(|i| i * 7919 % 3_600_000).collect();
+        let batch =
+            RecordBatch::try_from_iter([("offset_ts", Arc::new(offset) as ArrayRef)]).unwrap();
+        let src = dir.path("t.parquet");
+        std::fs::write(&src, parquet_of(&batch, None)).unwrap();
+        let csv = dir.path("t.csv");
+        std::fs::write(&csv, "offset_ts\n5\n3\n").unwrap();
+        let (out, back) = (dir.path("t.aura"), dir.path("back.parquet"));
+        for (cmd, input) in [("port", &src), ("port", &csv), ("write", &csv)] {
+            assert!(aura(&[cmd, input, &out]).0);
+            assert_eq!(
+                File::open(&out).unwrap().schema().time_column(),
+                Some("offset_ts")
+            );
+            let (ok, said) = aura(&[cmd, input, &out, "--no-ts"]);
+            assert!(ok, "{said}");
+            let info = aura(&["info", &out]).1;
+            assert!(info.contains("Time column:  none"), "{info}");
+            let file = File::open(&out).unwrap();
+            assert_eq!(file.schema().time_column(), None);
+            assert_eq!(file.time_range(), None);
+            for order in [
+                ["--ts", "offset_ts", "--no-ts"],
+                ["--no-ts", "--ts", "offset_ts"],
+            ] {
+                let (ok, said) = aura(&[&[cmd, input, &out][..], &order].concat());
+                assert!(!ok && said.contains("not both"), "{said}");
+            }
+        }
+        assert!(aura(&["port", &src, &out, "--no-ts"]).0);
+        let (ok, said) = aura(&["revert", &out, &back, "--to", "parquet"]);
+        assert!(ok && said.contains("verified=true"), "{said}");
+        let back = std::fs::read(&back).unwrap();
+        assert_eq!(metadata_of(&back).schema(), &batch.schema());
+        assert_eq!(rows_of(&back), batch);
+    }
+
     /// A file ported before the port streamed (its writer: commit b5d1695), and its hash
     #[test]
     fn older_ports_still_revert() {

@@ -40,7 +40,7 @@ section 10). This release reads both.
   row group and block by block, checks included; the `ACAN1` hash and the file are as before.
 - Dictionary columns port and revert in Rust as they do in Python. Reverted Parquet files carry the source's footer
   key-values and are compressed (`--compression`, default zstd).
-- `aura port --ts`, `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
+- `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
   `PortOptions` has a new field `threads`, `RevertOptions` `threads` and `compression`. C API: `aura_set_threads`.
 
 ### Fixed

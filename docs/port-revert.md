@@ -301,7 +301,8 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
 `aura port --help` and `aura revert --help` list them; the same fields are in `PortOptions` and `RevertOptions`.
 
 - `aura port --ts C`: the time column (otherwise the first timestamp column, else the first integer or date column
-  named like a time). `--key C` (may repeat): per-block key statistics for `C`, which make the file Format 1.2.
+  named like a time). `--no-ts`: no time column, for a table where that choice would be wrong and no column is a time.
+  `--key C` (may repeat): per-block key statistics for `C`, which make the file Format 1.2.
 - `--threads N` for both: work on about `N` CPUs (default: every CPU the process may run on). With 1 everything runs
   on the calling thread. The `.aura` file does not depend on it.
 - `aura revert --compression CODEC` for a Parquet target: `zstd`, `gzip` or `brotli` (each with an optional

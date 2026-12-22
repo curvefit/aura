@@ -48,9 +48,9 @@ Usage: aura write <in> <out> [options]
        aura suggest <in> [options]
 
 write options: --book (the table is an order book of level updates, one row per level: the core finds the
-roles not given), --ts C, --side C, --price C, --qty C, --snapshot C, --no-snapshot, --message C (a column
-whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one price and one
-quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
+roles not given), --ts C, --no-ts (no time column), --side C, --price C, --qty C, --snapshot C, --no-snapshot,
+--message C (a column whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one
+price and one quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
 every read replays the book; by default its level columns are stored as they are and read directly),
 --block-size N (rows per block; messages for a book). A book whose roles the values and names do not decide is an error naming what to state;
 `aura info` lists each role as stated or found.
@@ -79,10 +79,10 @@ const PORT_HELP: &str = "\
 Usage: aura port <in> <out> [options]
 
 --ts C (the time column; without it: the first timestamp column, else the first integer or date column named like a
-time), --key C (record per-block min/max or value set for C so where= queries skip blocks; Format 1.2; may repeat),
---block-size N (rows per block), --profile fast|default|small, --description TEXT (one line for the notes area),
---entry NAME (the entry of a .zip with several files), --threads N (work on about N CPUs, 1 to 64; default:
-every CPU the process may run on; the file does not depend on it).
+time), --no-ts (no time column), --key C (record per-block min/max or value set for C so where= queries skip blocks;
+Format 1.2; may repeat), --block-size N (rows per block), --profile fast|default|small, --description TEXT (one line
+for the notes area), --entry NAME (the entry of a .zip with several files), --threads N (work on about N CPUs, 1 to
+64; default: every CPU the process may run on; the file does not depend on it).
 
 The written file is read back and checked against the source before it lands at <out>. A Parquet file is ported in
 memory bounded by its row groups and the block size; the other formats are held in memory.";
@@ -525,6 +525,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
     let mut book: Option<aura::Book> = None;
     let mut report = suggest;
     let mut names: Option<Vec<String>> = None;
+    let (mut ts, mut no_ts) = (false, false);
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].to_string_lossy().into_owned();
@@ -538,6 +539,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
             "--book" => book = Some(b()),
             "--fold" => opts = opts.fold_snapshots(),
             "--no-snapshot" => book = Some(b().no_snapshot()),
+            "--no-ts" => no_ts = true,
             "--no-discover" => opts = opts.no_discover(),
             "--discover" => opts = opts.discover(),
             "--report" => report = true,
@@ -550,7 +552,10 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
                 let v = value(i)?;
                 i += 1;
                 match a.as_str() {
-                    "--ts" => opts = opts.time_column(&v),
+                    "--ts" => {
+                        ts = true;
+                        opts = opts.time_column(&v);
+                    }
                     "--side" => book = Some(b().side(&v)),
                     "--price" => book = Some(b().price(&v)),
                     "--qty" => book = Some(b().qty(&v)),
@@ -595,6 +600,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
             "'write' needs an input file and an output file"
         }));
     }
+    opts = no_ts_option(opts, ts, no_ts)?;
     let batch = read_table(&files[0], names.as_deref())?;
     if let Some(b) = book {
         opts = opts.book(b);
@@ -1102,8 +1108,22 @@ fn thread_option(v: Option<&OsString>) -> Result<usize, CliError> {
     parse_count(&v.to_string_lossy(), "--threads", 1, 64)
 }
 
+/// `--no-ts`: a file without a time column, which `--ts` cannot name as well
+fn no_ts_option(
+    opts: aura::WriteOptions,
+    ts: bool,
+    no_ts: bool,
+) -> Result<aura::WriteOptions, CliError> {
+    match (ts, no_ts) {
+        (true, true) => Err(usage_error("give --ts or --no-ts, not both")),
+        (_, true) => Ok(opts.no_time_column()),
+        _ => Ok(opts),
+    }
+}
+
 fn port_cmd(args: &[OsString]) -> CliResult {
     let mut pos: Vec<PathBuf> = Vec::new();
+    let (mut ts, mut no_ts) = (false, false);
     let mut opts = aura::PortOptions::default();
     let mut i = 0usize;
     while i < args.len() {
@@ -1150,11 +1170,14 @@ fn port_cmd(args: &[OsString]) -> CliResult {
                     .get(i)
                     .ok_or_else(|| usage_error(format!("{a} needs a column name")))?
                     .to_string_lossy();
-                opts.write = match a.as_ref() {
-                    "--ts" => opts.write.time_column(&v),
-                    _ => opts.write.key(&v),
-                };
+                if a == "--ts" {
+                    ts = true;
+                    opts.write = opts.write.time_column(&v);
+                } else {
+                    opts.write = opts.write.key(&v);
+                }
             }
+            "--no-ts" => no_ts = true,
             "--threads" => {
                 i += 1;
                 opts.threads = thread_option(args.get(i))?;
@@ -1171,6 +1194,7 @@ fn port_cmd(args: &[OsString]) -> CliResult {
             "usage: aura port <input> <output.aura> [options]",
         ));
     }
+    opts.write = no_ts_option(opts.write, ts, no_ts)?;
     let rep = aura::port_file(&pos[0], &pos[1], &opts)?;
     let mut msg = format!(
         "ported {} -> {} (kind={}, sha256={}, aura={} B, exceptions={}, verified={})",
