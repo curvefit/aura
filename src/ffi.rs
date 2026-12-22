@@ -621,6 +621,19 @@ extern "C" {
         ncolumns: u32,
         rows: i64,
     ) -> c_int;
+    pub fn aura_writer_write_book_grouped(
+        w: *mut AuraWriter,
+        msg_cols: *const AuraColumnSpec,
+        msg_arr: *const AuraArrayIn,
+        n_msg: u32,
+        n_msgs: i64,
+        bids: *const i64,
+        asks: *const i64,
+        lvl_cols: *const AuraColumnSpec,
+        lvl_arr: *const AuraArrayIn,
+        n_lvl: u32,
+        n_lvls: i64,
+    ) -> c_int;
     pub fn aura_last_error() -> *const c_char;
     pub fn aura_set_threads(n: i32) -> i32;
 

@@ -339,8 +339,10 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
     int8_t  ref_shift[AURA_MAX_COLUMNS] = {0};
     uint8_t fexpr_k[AURA_MAX_COLUMNS] = {0};
     int64_t seed0[AURA_MAX_COLUMNS] = {0}, seed1[AURA_MAX_COLUMNS] = {0};
-    int64_t fol_down[AURA_MAX_COLUMNS], fol_m[AURA_MAX_COLUMNS]; /* FOLLOW: seed0 x[0], seed1 up (or the other value) */
-    uint8_t fol_form[AURA_MAX_COLUMNS];
+    /* FOLLOW: seed0 x[0], seed1 up (or the other value); zero for a column without rows in the block, which has no seeds
+       (then no items: an empty lane) */
+    int64_t fol_down[AURA_MAX_COLUMNS] = {0}, fol_m[AURA_MAX_COLUMNS] = {0};
+    uint8_t fol_form[AURA_MAX_COLUMNS] = {0};
     for (uint32_t i = 0; i < s->num_columns; i++) {
         const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;

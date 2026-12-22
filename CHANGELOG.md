@@ -40,6 +40,13 @@ section 10). This release reads both.
   row group and block by block, checks included; the `ACAN1` hash and the file are as before.
 - Dictionary columns port and revert in Rust as they do in Python. Reverted Parquet files carry the source's footer
   key-values and are compressed (`--compression`, default zstd).
+- **List columns:** the Rust port and revert take Parquet columns that are lists of values or of structs of values. The
+  items are child rows; `--level NAME=BIDS,ASKS` with `--price` and `--qty` makes a file whose lists are the two sides of
+  a book an order book (`PortOptions::levels`, a new field; docs/port-revert.md, "Parquet: list columns"). C API:
+  `aura_writer_write_book_grouped` without `AURA_W_BOOK` writes parent rows with child rows that are no book.
+- A metadata key that only the footer, or only the embedded Arrow schema, of the source had comes back there and not in
+  both, so pyarrow sees the source's schema metadata. `source.revert` records it when there is such a key; older files
+  revert as before.
 - `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
   C API: `aura_set_threads`.
 - **Breaking for Rust callers that list every field:** `PortOptions` gained the public field `threads`, `RevertOptions`
@@ -59,6 +66,8 @@ section 10). This release reads both.
 - Text of more than 2^31 - 1 bytes in one Arrow array with 32-bit offsets came out wrong without an error (Rust
   `arrow_bridge`, `aura revert --to parquet`); it is refused, and the revert no longer makes such arrays. A decimal
   column of 4 or 8 bytes a value was read as 16 bytes a value.
+- A level column that takes two values (a side beside a price) could crash the writer in a block whose messages have no
+  levels, and reading such a block, alone or with others, could fail as damaged. Files written with such blocks read now.
 - Writing float columns with NaN on some rows could crash, or plan from memory nobody had written: the search for a
   float as an expression of two others took one row's number of candidates for every sampled row.
 - **Windows:** a written file kept the hidden attribute of the temporary file it was written as, so it did not show

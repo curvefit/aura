@@ -8,6 +8,8 @@ mod csv;
 mod dbn;
 mod json;
 #[cfg(feature = "parquet")]
+mod lists;
+#[cfg(feature = "parquet")]
 mod parquet_io;
 
 use std::fs;
@@ -126,6 +128,23 @@ pub struct PortOptions {
     /// About how many CPUs to work on (0, the default: every CPU the process may run on); with 1 no thread is
     /// started. The file does not depend on it.
     pub threads: usize,
+    /// For a Parquet source whose list columns are the two sides of an order book: the level columns they make, every
+    /// list in one of them. Empty (the default): the lists' items are child rows of one group, a column each. With
+    /// [`WriteOptions::book`] in `write` (its price and quantity name level columns) the file is an order book of one
+    /// instrument's one feed that can be replayed; without it the levels are plain columns.
+    pub levels: Vec<LevelColumn>,
+}
+
+/// A level column made of one list column of each side ([`PortOptions::levels`]). A list of structs is one list per
+/// field, named `list.field`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelColumn {
+    /// The level column's name in the `.aura` file.
+    pub name: String,
+    /// The source's list with the bids' values.
+    pub bids: String,
+    /// The source's list with the asks' values, of the same type.
+    pub asks: String,
 }
 
 /// Summary returned by [`port_file`] and [`port_bytes`].
@@ -1093,7 +1112,8 @@ fn port_parquet_file(input: &Path, output: &Path, opts: &PortOptions) -> Result<
     let threads = thread_count(opts.threads);
     let source = parquet_io::sha256_file(input)?;
     let mut w = Writer::open(output, &opts.write)?;
-    let ported = parquet_io::port_parquet(input, source, input.to_str(), &mut w, threads)?;
+    let levels = (&opts.levels[..], opts.write.is_book());
+    let ported = parquet_io::port_parquet(input, source, input.to_str(), &mut w, levels, threads)?;
     w.finish()?;
     let acan = ported.acan;
     parquet_io::verify_port(&File::open(output)?, ported, threads)?;
@@ -1127,6 +1147,12 @@ pub fn port_bytes(
     let kind = opts
         .kind_hint
         .unwrap_or_else(|| detect_source_kind(&unwrapped.payload, unwrapped.inner_name.as_deref()));
+    if !opts.levels.is_empty() && kind != SourceKind::Columnar {
+        return Err(Error::custom(format!(
+            "level columns are made of the list columns of a Parquet file; the source is {}",
+            kind.label()
+        )));
+    }
     let payload_sha = sha256_bytes(&unwrapped.payload);
     let payload_len = unwrapped.payload.len() as u64;
 
@@ -1164,6 +1190,7 @@ pub fn port_bytes(
                     (payload_sha, payload_len),
                     unwrapped.inner_name.as_deref(),
                     &mut w,
+                    (&opts.levels, opts.write.is_book()),
                     threads,
                 )?;
                 let acan = ported.acan;

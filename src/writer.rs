@@ -947,6 +947,11 @@ impl WriteOptions {
         self
     }
 
+    #[cfg(feature = "parquet")]
+    pub(crate) fn is_book(&self) -> bool {
+        self.book.is_some()
+    }
+
     fn schema_for(&self, batch: &Batch) -> Result<Schema> {
         let mut s = batch.infer_schema()?;
         s = match &self.time_column {
@@ -1535,6 +1540,42 @@ impl Writer {
                 arrays.as_ptr(),
                 specs.len() as u32,
                 rows as i64,
+            )
+        };
+        if rows > 0 {
+            self.started = true;
+        }
+        self.check_core(rc, "cannot write")
+    }
+
+    /// One batch of parent rows and the child rows they own: `counts` has one or two groups' child rows per parent. With
+    /// [`WriteOptions::book`] an order book (two groups, bids and asks), without it a plain table with child rows.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn write_grouped(
+        &mut self,
+        (parent_specs, parents): (&[ffi::AuraColumnSpec], &[ffi::AuraArrayIn]),
+        counts: &[Vec<i64>],
+        (child_specs, children): (&[ffi::AuraColumnSpec], &[ffi::AuraArrayIn]),
+    ) -> Result<()> {
+        assert_eq!(parent_specs.len(), parents.len());
+        assert_eq!(child_specs.len(), children.len());
+        if self.ptr.is_null() {
+            self.open_typed(&[])?;
+        }
+        let rows = counts[0].len();
+        let rc = unsafe {
+            ffi::aura_writer_write_book_grouped(
+                self.ptr,
+                parent_specs.as_ptr(),
+                parents.as_ptr(),
+                parents.len() as u32,
+                rows as i64,
+                counts[0].as_ptr(),
+                counts.get(1).map_or(ptr::null(), |c| c.as_ptr()),
+                child_specs.as_ptr(),
+                children.as_ptr(),
+                children.len() as u32,
+                counts.iter().flatten().sum(),
             )
         };
         if rows > 0 {

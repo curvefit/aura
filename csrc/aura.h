@@ -228,7 +228,8 @@ typedef struct {
     uint16_t ref_b;        /* AURA_NO_COLUMN if none */
     uint16_t ctx_column;   /* AURA_NO_COLUMN if none */
     uint16_t cond_column;  /* AURA_NO_COLUMN if none (for AURA_COL_OMIT_WHEN_ZERO) */
-    uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count) */
+    uint8_t unit_domain;   /* Optional domain tag for AUTO (0=generic, 1=time, 2=price, 3=qty, 4=seq, 5=count, 6=none:
+                              the name says nothing) */
     uint8_t pred_param;    /* FLOAT_EXPR: the expression (0..11) the writer codes with; files store it per block.
                               Not stored. */
     /* Text stored as numbers (docs/SPEC.md 1.6): AURA_TEXT_*; 0 = a dictionary (STR). Set by the typed writer
@@ -591,7 +592,10 @@ AURA_API int  aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *colum
    counts per message (non-negative, summing to `n_lvls`), and `n_lvls` level rows (lvl_cols / lvl_arr, axis 1;
    for message m, its bids[m] bid rows followed by its asks[m] ask rows). Streams in bounded memory without repeating
    message columns per level row. If AURA_ROLE_SIDE (or a flat-book saved plan) was given, stores that derived side
-   column; otherwise writes a grouped book (num_derived == 0). Cannot be mixed with flat writes on the same writer. */
+   column; otherwise writes a grouped book (num_derived == 0). Cannot be mixed with flat writes on the same writer.
+   Without AURA_W_BOOK the same call writes a plain table of parent rows that own child rows (docs/SPEC.md 1.2), for
+   level rows that are no order book: no column has a role or a rule to keep, the time column is found as in a flat
+   table, and `asks` may be NULL (from the first batch on): one group, named "items", with bids[m] rows per parent. */
 AURA_API int  aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols, const AuraArrayIn *msg_arr,
                                              uint32_t n_msg, int64_t n_msgs, const int64_t *bids, const int64_t *asks,
                                              const AuraColumnSpec *lvl_cols, const AuraArrayIn *lvl_arr, uint32_t n_lvl,

@@ -523,6 +523,8 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
             const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
             for (int64_t k = 0; k < n; k++)
                 res_buf[k] = wdiff(fexpr_ord(sl, xv[k]), fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k));
+        } else if (op == AURA_OP_FOLLOW && n == 0) {
+            lane_n = 0; /* child rows a block does not have: no seeds were written, so there is no form */
         } else if (op == AURA_OP_FOLLOW) {
             const int64_t *va = sl->ref_a != AURA_NO_COLUMN ? col_i64[sl->ref_a] : NULL;
             lane_n = follow_items(xv, va, n, &fol[i], res_buf);
