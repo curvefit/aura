@@ -627,3 +627,49 @@ def test_grouped_error_row_counts_from_the_batch_start():
     one = np.ones(n, np.int64)
     with pytest.raises(aura.AuraTypeError, match=f"-0.0 at row {2 * n - 3};"):
         aura.write_book_grouped(None, msgs, lvls, one, one, ts="ts", price="price", qty="qty", snapshot=False)
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+def test_grouped_rows_that_are_no_book(groups: int) -> None:
+    """Without AURA_W_BOOK the grouped write is a plain table of parent and child rows: names and values that would
+    make (or break) a book mean nothing, and the bytes do not depend on the batches."""
+    from ctypes import POINTER, c_int64
+
+    n = 70_000
+    counts = [np.arange(n, dtype=np.int64) % 3, np.arange(n, dtype=np.int64) % 2][:groups]
+    ends = np.cumsum(sum(counts))
+    nl = int(ends[-1])
+    msgs = pa.table({"seq": pa.array([None if i % 5 == 0 else i for i in range(n)], pa.int64()),
+                     "event_time": np.arange(n) * 10})
+    lvls = pa.table({"time": np.arange(nl) % 7, "price": np.arange(nl) % 11, "qty": np.arange(nl) % 5 - 1,
+                     "word": pa.array([None if i % 4 == 0 else f"w{i % 9}" for i in range(nl)])})
+
+    def write(cuts: list[int]) -> bytes:
+        w = aura.Writer(None)
+        at = 0
+        for c in cuts:
+            keep: list = []
+            l0, l1 = (int(ends[at - 1]) if at else 0), (int(ends[c - 1]) if c else 0)
+            ms, ma, nm, _ = aura._pack_table_arrays(msgs.slice(at, c - at), keep)
+            ls, la, nlc, _ = aura._pack_table_arrays(lvls.slice(l0, l1 - l0), keep)
+            gc = [np.ascontiguousarray(k[at:c]) for k in counts]
+            ptr = [k.ctypes.data_as(POINTER(c_int64)) for k in gc] + [None]
+            rc = w._lib.aura_writer_write_book_grouped(w._ptr, ms, ma, nm, c - at, ptr[0], ptr[1], ls, la, nlc, l1 - l0)
+            assert rc == 0, w._lib.aura_last_error()
+            at = c
+        w._started = True
+        return w.finish()
+
+    one = write([n])
+    assert one == write([0, 1, 40_000, 40_001, n])
+    got = aura.read(one, nested=True)
+    for k, name in enumerate(["items"] if groups == 1 else ["bids", "asks"]):
+        assert np.array_equal(got[f"_{name}_count"], counts[k])
+    cols = {name: aura.read(one, columns=[name], nested=True, as_arrow=True).column(name).combine_chunks()
+            for name in msgs.column_names + lvls.column_names}
+    for t in (msgs, lvls):
+        for name in t.column_names:
+            assert cols[name].cast(t[name].type).equals(t[name].combine_chunks()), name
+    assert aura.info(one)["time_column"] == "event_time"
+    with pytest.raises(aura.AuraError, match="order-book"):
+        aura.read(one, depth=1)

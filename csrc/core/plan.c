@@ -936,7 +936,9 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
     notes_line(out, &at, lim, "read: Python aura.read(path) (pip install aura-format), Rust crate aura, or shell: aura head FILE", 0);
     snprintf(line, sizeof line, "description: %s", description ? description : "");
     notes_line(out, &at, lim, line, 1);
-    if (s->num_groups) snprintf(line, sizeof line, "rows: %lld messages, %lld level rows (an order book)", (long long)rows, (long long)level_rows);
+    if (s->num_groups)
+        snprintf(line, sizeof line, s->key_mode == AURA_KEY_NONE ? "rows: %lld, with %lld child rows"
+                 : "rows: %lld messages, %lld level rows (an order book)", (long long)rows, (long long)level_rows);
     else snprintf(line, sizeof line, "rows: %lld", (long long)rows);
     notes_line(out, &at, lim, line, 0);
     snprintf(line, sizeof line, "columns: %u", s->num_columns + s->num_derived);

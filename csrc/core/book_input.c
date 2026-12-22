@@ -2560,8 +2560,11 @@ int aura_writer_book_suggest(AuraWriter *w, AuraBookSuggestion *out) {
     return rc;
 }
 
-/* ---- Grouped order-book input: messages + level counts + levels (bounded-memory streaming) ----------------- */
+/* ---- Grouped input: messages + level counts + levels (bounded-memory streaming) ----------------------------
+   An order book, or without AURA_W_BOOK a plain table of parent rows that own child rows: no column has a role then. */
 struct BookGrouped {
+    int          plain;             /* no order book */
+    uint8_t      ngroups;           /* 2, or 1 for a plain table given without asks */
     uint32_t     n_msg, n_lvl;      /* message cols: 0 .. n_msg - 1; level cols: n_msg .. t->n - 1 */
     int32_t      ts, px, qt, snap, gap;
     uint8_t      found[4];          /* AURA_ROLE_FOUND bits for ts, snap, px, qt */
@@ -2773,8 +2776,10 @@ static int saved_fit_book_grouped(TypedIn *t, struct BookGrouped *bg) {
 /* Learn columns, roles and optional derived side on the first grouped batch */
 static int book_grouped_set_columns(TypedIn *t, const AuraColumnSpec *msg_cols, uint32_t n_msg,
                                     const AuraColumnSpec *lvl_cols, uint32_t n_lvl) {
-    if (n_lvl < 2)
-        return terr(AURA_ERR_TYPE, "an order book needs at least price and quantity level columns");
+    const int plain = !(t->flags & AURA_W_BOOK) && !t->saved;
+    if (n_lvl < (plain ? 1u : 2u))
+        return terr(AURA_ERR_TYPE, plain ? "a grouped write needs at least one level column"
+                                         : "an order book needs at least price and quantity level columns");
     if ((uint64_t)n_msg + (uint64_t)n_lvl > AURA_MAX_COLUMNS)
         return terr(AURA_ERR_TYPE, "too many columns: %llu; this build stores at most %d columns per file",
                     (unsigned long long)n_msg + (unsigned long long)n_lvl, AURA_MAX_COLUMNS);
@@ -2795,6 +2800,7 @@ static int book_grouped_set_columns(TypedIn *t, const AuraColumnSpec *msg_cols, 
     t->rel_key = (uint8_t *)calloc(n, 1);
     struct BookGrouped *bg = (struct BookGrouped *)calloc(1, sizeof(*bg));
     if (bg) {
+        bg->plain = plain;
         bg->n_msg = n_msg;
         bg->n_lvl = n_lvl;
         bg->ts = bg->px = bg->qt = bg->snap = bg->gap = -1;
@@ -2933,11 +2939,18 @@ static int book_grouped_set_columns(TypedIn *t, const AuraColumnSpec *msg_cols, 
                 if (t->stated_scale[c] >= 0) return terr(AURA_ERR_SCHEMA, "two scales stated for '%s'", t->names[c]);
                 t->stated_scale[c] = rel->code;
             } else if (rel->kind == AURA_REL_PREDICT || rel->kind == AURA_REL_PLAIN) {
-                return terr(AURA_ERR_PLAN, "relation %u: a predictor or a plain column cannot be stated for a book "
+                return terr(AURA_ERR_PLAN, plain ? "relation %u: a predictor or a plain column cannot be stated for grouped rows"
+                            : "relation %u: a predictor or a plain column cannot be stated for a book "
                             "(its columns are coded against the book); state the book's roles", r);
             } else {
                 return terr(AURA_ERR_SCHEMA, "relation %u: unknown kind %u", r, rel->kind);
             }
+        }
+        if (plain) {
+            t->n = n_msg; /* a level column is never the time */
+            bg->ts = plan_time_column(t);
+            t->n = n;
+            goto roles_done;
         }
         if (t->time_stated >= 0 && t->role[t->time_stated] && t->role[t->time_stated] != AURA_ROLE_MESSAGE)
             return terr(AURA_ERR_SCHEMA, "column '%s' is stated with two roles", t->names[t->time_stated]);
@@ -3023,6 +3036,7 @@ static int book_grouped_set_columns(TypedIn *t, const AuraColumnSpec *msg_cols, 
             for (uint32_t c = n_msg; c < n; c++) bg->pos[c] = c + 1;
         }
     }
+roles_done:
     if (bg->ts >= 0 && (t->types[bg->ts].type == AURA_T_DECIMAL || t->types[bg->ts].type == AURA_T_DURATION ||
                         t->types[bg->ts].type == AURA_T_TIME32 || t->types[bg->ts].type == AURA_T_TIME64))
         return terr(AURA_ERR_TYPE, "time column '%s' must be a non-null number or timestamp, is %s",
@@ -3036,7 +3050,7 @@ static int book_grouped_set_columns(TypedIn *t, const AuraColumnSpec *msg_cols, 
     t->grouped = 1;
     t->hold_all = 0;
     t->stream = 0;
-    t->flags |= AURA_W_BOOK;
+    if (!plain) t->flags |= AURA_W_BOOK;
     return AURA_OK;
 }
 
@@ -3155,6 +3169,7 @@ static int book_grouped_check_num_arr(const TypedIn *t, uint32_t c, const AuraAr
 static int book_grouped_check_arrays(const TypedIn *t, struct BookGrouped *bg, const AuraArrayIn *sa,
                                      int64_t n_msgs, int64_t n_lvls, int64_t l0) {
     char why[512] = "";
+    if (bg->plain) return AURA_OK;
     if (bg->ts >= 0 && n_msgs > 0 && sa[bg->ts].validity) {
         for (int64_t m = 0; m < n_msgs; m++)
             if (in_null(&sa[bg->ts], sa[bg->ts].offset + m))
@@ -3175,11 +3190,14 @@ static int book_grouped_plan(AuraWriter *w, int more) {
     struct BookGrouped *bg = t->bg;
     const int64_t nm = bg->st_msgs, nl = bg->st_lvls;
     char why[512] = "";
-    if (bg->ts >= 0 && st_has_null(t, (uint32_t)bg->ts, nm))
-        return terr(AURA_ERR_TYPE, "time column '%s' must be a non-null number or timestamp", t->names[bg->ts]);
-    if (!st_book_number_(t, (uint32_t)bg->px, nl, 0, why, sizeof why)) return terr(AURA_ERR_TYPE, "%s", why);
-    if (!st_book_number_(t, (uint32_t)bg->qt, nl, 1, why, sizeof why)) return terr(AURA_ERR_TYPE, "%s", why);
-    if (!bg->any_zero) bg->any_zero = st_any_zero(t, (uint32_t)bg->qt, nl);
+    const int plain = bg->plain;
+    if (!plain) {
+        if (bg->ts >= 0 && st_has_null(t, (uint32_t)bg->ts, nm))
+            return terr(AURA_ERR_TYPE, "time column '%s' must be a non-null number or timestamp", t->names[bg->ts]);
+        if (!st_book_number_(t, (uint32_t)bg->px, nl, 0, why, sizeof why)) return terr(AURA_ERR_TYPE, "%s", why);
+        if (!st_book_number_(t, (uint32_t)bg->qt, nl, 1, why, sizeof why)) return terr(AURA_ERR_TYPE, "%s", why);
+        if (!bg->any_zero) bg->any_zero = st_any_zero(t, (uint32_t)bg->qt, nl);
+    }
     int rc = AURA_OK;
     for (uint32_t c = 0; c < t->n && rc == AURA_OK; c++) {
         if ((int32_t)c == bg->px || (int32_t)c == bg->qt) {
@@ -3197,6 +3215,7 @@ static int book_grouped_plan(AuraWriter *w, int more) {
         } else {
             rc = plan_column(t, c, nl, more, 0);
             plan_level(t, c);
+            if (plain) t->plan[c].domain = AURA_DOMAIN_NONE;
             if (rc == AURA_OK && t->book_plan) {
                 rc = book_plan_scale(t, c, nl, 0, more);
                 if (rc == AURA_OK) plan_level(t, c);
@@ -3204,20 +3223,35 @@ static int book_grouped_plan(AuraWriter *w, int more) {
         }
     }
     if (rc != AURA_OK) return rc;
-    if ((rc = plan_book_number(t, (uint32_t)bg->px, nl)) != AURA_OK ||
-        (rc = plan_book_number(t, (uint32_t)bg->qt, nl)) != AURA_OK)
+    if (!plain && ((rc = plan_book_number(t, (uint32_t)bg->px, nl)) != AURA_OK ||
+                   (rc = plan_book_number(t, (uint32_t)bg->qt, nl)) != AURA_OK))
         return rc;
     if (t->book_plan) {
         if ((rc = book_plan_scale(t, (uint32_t)bg->px, nl, 1, more)) != AURA_OK ||
             (rc = book_plan_scale(t, (uint32_t)bg->qt, nl, 1, more)) != AURA_OK)
             return rc;
     }
-    if (bg->ts >= 0) t->plan[bg->ts].flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE);
+    if (!plain && bg->ts >= 0) t->plan[bg->ts].flags &= (uint8_t)~(AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE);
 
     book_schema_init(w);
     AuraSchema *sc = &w->schema;
     uint32_t nb = 0;
     int idx;
+    if (plain) { /* parent and child rows without a book: every column as the caller has it */
+        sc->key_mode = AURA_KEY_NONE;
+        sc->num_groups = bg->ngroups;
+        if (bg->ngroups == 1) {
+            memcpy(sc->group_names[0], "items", 6);
+            memset(sc->group_names[1], 0, sizeof sc->group_names[1]);
+            sc->group_dirs[0] = sc->group_dirs[1] = 0;
+        }
+        for (uint32_t c = 0; c < t->n; c++) {
+            if ((idx = book_add(w, c, c >= bg->n_msg, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN, 0)) < 0) return idx;
+            if ((int32_t)c == bg->ts) sc->ts_column = idx;
+            bg->bc[nb++].caller = (int32_t)c;
+        }
+        goto columns_done;
+    }
     if (bg->ts >= 0) {
         if ((idx = book_add(w, (uint32_t)bg->ts, 0, AURA_OP_STEP, AURA_CTX_NONE, AURA_NO_COLUMN,
                             AURA_ROLE_TIME | bg->found[0])) < 0) return idx;
@@ -3322,6 +3356,7 @@ static int book_grouped_plan(AuraWriter *w, int more) {
             bg->bc[nb++].caller = (int32_t)c;
         }
     }
+columns_done:
     if (bg->derived_side) {
         w->derived = (AuraDerived *)malloc(sizeof(AuraDerived));
         if (!w->derived) return terr(AURA_ERR_NOMEM, "out of memory");
@@ -3482,7 +3517,7 @@ static int book_grouped_finish(AuraWriter *w) {
         if ((rc = book_grouped_plan(w, 0)) != AURA_OK) return rc;
         if ((rc = book_grouped_flush_staged(w, 0)) != AURA_OK) return rc;
     }
-    if (bg->snap < 0 && !bg->any_zero && bg->fed)
+    if (!bg->plain && bg->snap < 0 && !bg->any_zero && bg->fed)
         snprintf(w->book_note, sizeof w->book_note, "no row removes a level (no quantity is 0)");
     return AURA_OK;
 }
@@ -3556,21 +3591,24 @@ int aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols
         return terr(AURA_ERR_ARGS, "aura_writer_write_book_grouped: negative message or level row count");
     if ((n_msg && (!msg_cols || !msg_arr)) || (n_lvl && (!lvl_cols || !lvl_arr)))
         return terr(AURA_ERR_ARGS, "aura_writer_write_book_grouped: missing column specs or arrays");
-    if (n_msgs > 0 && (!bids || !asks))
-        return terr(AURA_ERR_ARGS, "aura_writer_write_book_grouped: bids and asks count arrays are required");
     TypedIn *t = w->typed;
+    const int plain = t->grouped ? t->bg->plain : !(t->flags & AURA_W_BOOK) && !t->saved;
+    if (n_msgs > 0 && (!bids || (!asks && !plain)))
+        return terr(AURA_ERR_ARGS, "aura_writer_write_book_grouped: bids and asks count arrays are required");
+    if (t->grouped && plain && n_msgs > 0 && (asks != NULL) != (t->bg->ngroups == 2))
+        return terr(AURA_ERR_ARGS, "every batch of a grouped write must have the same groups as the first");
     if (!t->grouped && t->n > 0)
         return terr(AURA_ERR_ARGS, "cannot mix flat and grouped writes on the same writer");
-    if (!t->grouped && !(t->flags & AURA_W_BOOK) &&
-        !(t->saved && t->saved->key_mode == AURA_KEY_GROUP_PRICE && t->saved->num_groups == 2))
-        return terr(AURA_ERR_ARGS, "grouped book writes require a book writer (AURA_W_BOOK) or a saved order-book plan");
+    if (!t->grouped && !plain && !(t->flags & AURA_W_BOOK) &&
+        !(t->saved->key_mode == AURA_KEY_GROUP_PRICE && t->saved->num_groups == 2))
+        return terr(AURA_ERR_ARGS, "a grouped write takes a saved plan of an order book only");
     if (!t->grouped && (t->flags & AURA_W_FOLD_SNAPSHOTS) && !t->saved)
         return terr(AURA_ERR_ARGS, "grouped book writes cannot be combined with AURA_W_FOLD_SNAPSHOTS");
 
     /* Validate bids and asks counts before modifying writer state */
     int64_t sum = 0;
     for (int64_t m = 0; m < n_msgs; m++) {
-        const int64_t nb = bids[m], na = asks[m];
+        const int64_t nb = bids[m], na = asks ? asks[m] : 0;
         if (nb < 0 || na < 0)
             return terr(AURA_ERR_ARGS, "message %lld has a negative level count (bids=%lld, asks=%lld)",
                         (long long)m, (long long)nb, (long long)na);
@@ -3590,13 +3628,20 @@ int aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols
     if (first) {
         rc = book_grouped_set_columns(t, msg_cols, n_msg, lvl_cols, n_lvl);
         if (rc != AURA_OK) return (w->failed = rc);
+        t->bg->ngroups = asks ? 2 : 1;
     }
     struct BookGrouped *bg = t->bg;
+    int64_t *zeros = NULL; /* the asks of a plain table with one group */
+    if (!asks) {
+        zeros = (int64_t *)calloc((size_t)(n_msgs ? n_msgs : 1), sizeof(int64_t));
+        if (!zeros) return terr(AURA_ERR_NOMEM, "out of memory");
+        asks = zeros;
+    }
     AuraArrayIn *in = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
     AuraArrayIn *slice = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
     void **fill = (void **)calloc(2 * (size_t)t->n, sizeof(void *));
     if (!in || !slice || !fill) {
-        free(in); free(slice); free(fill);
+        free(in); free(slice); free(fill); free(zeros);
         return terr(AURA_ERR_NOMEM, "out of memory");
     }
     if (first) {
@@ -3670,5 +3715,6 @@ cleanup:
     free(fill);
     free(slice);
     free(in);
+    free(zeros);
     return rc;
 }

@@ -335,6 +335,9 @@ static int name_has_word(const char *name, const char *const *list) {
     return 0;
 }
 
+/* AuraColumn.unit_domain of a column whose name must not decide how it is coded */
+#define AURA_DOMAIN_NONE 6
+
 static uint8_t infer_domain(const AuraColumn *sl) {
     static const char *const W_PRICE[] = {"px", "price", "open", "high", "low", "close", "bid", "ask", "vwap", "mid", NULL};
     static const char *const W_QTY[]   = {"sz", "qty", "vol", "volume", "size", "amount", "quantity", "notional",
