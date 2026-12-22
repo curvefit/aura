@@ -1149,6 +1149,7 @@ fn port_cmd(args: &[OsString]) -> CliResult {
     let (mut ts, mut no_ts) = (false, false);
     let mut opts = aura::PortOptions::default();
     let mut book: Option<aura::Book> = None;
+    let (mut snapshot, mut no_snapshot) = (false, false);
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -1216,10 +1217,16 @@ fn port_cmd(args: &[OsString]) -> CliResult {
                     }
                     "--price" => Some(of_book.unwrap_or_default().price(&v)),
                     "--qty" => Some(of_book.unwrap_or_default().qty(&v)),
-                    _ => Some(of_book.unwrap_or_default().snapshot(&v)),
+                    _ => {
+                        snapshot = true;
+                        Some(of_book.unwrap_or_default().snapshot(&v))
+                    }
                 };
             }
-            "--no-snapshot" => book = Some(book.take().unwrap_or_default().no_snapshot()),
+            "--no-snapshot" => {
+                no_snapshot = true;
+                book = Some(book.take().unwrap_or_default().no_snapshot());
+            }
             "--threads" => {
                 i += 1;
                 opts.threads = thread_option(args.get(i))?;
@@ -1237,6 +1244,9 @@ fn port_cmd(args: &[OsString]) -> CliResult {
         ));
     }
     opts.write = no_ts_option(opts.write, ts, no_ts)?;
+    if snapshot && no_snapshot {
+        return Err(usage_error("state --snapshot or --no-snapshot, not both"));
+    }
     if let Some(book) = book {
         if opts.levels.is_empty() {
             return Err(usage_error(

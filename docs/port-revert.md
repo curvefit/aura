@@ -332,6 +332,9 @@ hashed after the column's own, depth first.
   recorded hash and matched. An export to Parquet or Vortex of a file without a `source.revert` attachment, or of one
   ported from another format, has no hash to be held to: it is written and says `verified=false`. An attachment that
   is there and damaged is an error.
+- `ACAN1` covers the metadata's keys and values, not where they are. That the footer and the embedded Arrow schema each
+  have their own keys again is checked against what the attachment says of it (its CRC-32 finds accidental damage),
+  and with it the embedded schema's value of a key that has two.
 
 ## Options of the CLI
 
@@ -408,7 +411,12 @@ Files travel between the Rust and the Python functions, with these exceptions, e
 The Rust port and revert of a Parquet file on disk hold a few batches of a row group and a few blocks at a time, not
 the file. The hash wants a column's whole validity bitmap before its values, so the table is hashed column by column,
 each column in one pass, or two when it has nulls. A block is read whole, so for texts of many kilobytes a smaller
-`--block-size` takes less memory. Two things still grow with the data:
+`--block-size` takes less memory. A row takes as many child rows as its longest list has items, in the
+columns of every list. Many list columns that are filled on different rows cost little in the file, where the padding is
+nulls, but the port holds the padded rows of a batch: 60 columns with 5 million integers in all, each filled on rows of
+its own (a Parquet file of 3.7 MB), took 2.3 GB.
+
+Two things still grow with the data:
 
 - the distinct values of a text column are held in memory, at about twice their size (the format stores them once per
   file, `docs/SPEC.md` section 8);

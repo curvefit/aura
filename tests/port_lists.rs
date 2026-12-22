@@ -333,6 +333,7 @@ fn two_sides_are_an_order_book() {
     let file = trip(&batch, 30_000, &opts);
     assert!(!file.schema().is_order_book());
     assert_eq!(file.schema().group_names(), ["bids", "asks"]);
+    assert_eq!(file.schema().group_direction(0), Some(0)); // nothing checked their order
     assert_eq!(file.schema().time_column(), Some("ts"));
     let (text, ok) = file.notes();
     assert!(
@@ -392,6 +393,60 @@ fn lists_of_structs_as_sides() {
     let file = trip(&batch, 1 << 20, &opts);
     let top = file.query().depth(1).unwrap();
     assert_eq!((top.bid_px[99], top.ask_px[99]), (999.0, 1001.0));
+}
+
+/// Trades of a message in a list of structs: the side follows the price's moves. After the first half no message has
+/// any, for more than a block: the writer crashed on the side there, and the reader could not read what it wrote
+#[test]
+fn blocks_without_items() {
+    let (rows, busy) = (110_000, 40_000);
+    let mut random = 1u64;
+    let mut next = || {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        random >> 62
+    };
+    let (mut at, mut side) = (10_000i64, "sell");
+    let (mut price, mut sides) = (Vec::new(), Vec::new());
+    for _ in 0..2 * busy {
+        match next() {
+            0 => (at, side) = (at - 1, "sell"),
+            1 => (at, side) = (at + 1, "buy"),
+            _ => {}
+        }
+        price.push(at);
+        sides.push(side);
+    }
+    let fields = Fields::from(vec![
+        Field::new("price", DataType::Int64, true),
+        Field::new("side", DataType::Utf8, true),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(price)),
+        Arc::new(arrow_array::StringArray::from(sides)),
+    ];
+    let trades = StructArray::new(fields, columns, None);
+    let item = Arc::new(Field::new("item", trades.data_type().clone(), true));
+    let lens = OffsetBuffer::from_lengths((0..rows).map(|r| if r < busy { 2 } else { 0 }));
+    let trades = ListArray::new(item, lens, Arc::new(trades), None);
+    let batch = RecordBatch::try_from_iter([("trades", Arc::new(trades) as ArrayRef)]).unwrap();
+    for block in [1000, 65_536] {
+        let opts = PortOptions {
+            write: WriteOptions::new().block_size(block),
+            ..Default::default()
+        };
+        let file = trip(&batch, 1 << 20, &opts);
+        assert!(file.plan().unwrap().contains("pred=follow"));
+        let last = file.block_info(file.num_blocks() - 1).unwrap();
+        assert_eq!(last.child_rows, 0);
+        for threads in [1, 3] {
+            for name in ["trades.price", "trades.side"] {
+                let alone = file.query().columns(&[name]).threads(threads).finish();
+                assert_eq!(alone.unwrap().child_rows(), 2 * busy, "{name}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -548,8 +603,10 @@ fn the_command_line_takes_the_sides() {
     let (ok, said) = aura(&["revert", &out, &back, "--to", "parquet"]);
     assert!(ok && said.contains("verified=true"), "{said}");
     assert_eq!(rows_of(&std::fs::read(&back).unwrap()), batch);
+    let both = [&sides[3..], &book, &["--no-snapshot"]].concat();
     for (args, says) in [
-        (&["--price", "price"][..], "--level NAME=BIDS,ASKS"),
+        (&both[..], "not both"),
+        (&["--price", "price"], "--level NAME=BIDS,ASKS"),
         (&["--level", "price=bid_px"], "--level takes NAME=BIDS,ASKS"),
         (
             &["--level", "=bid_px,ask_px"],
@@ -559,6 +616,44 @@ fn the_command_line_takes_the_sides() {
         let (ok, said) = aura(&[&["port", &src, &out][..], args].concat());
         assert!(!ok && said.contains(says), "{said}");
     }
+
+    // a price that the scale of the first rows does not hold comes when blocks are on the disk: nothing stays behind
+    let mut px = ListBuilder::new(Float64Builder::new());
+    for r in 0..200_000 {
+        let odd = r == 199_999;
+        px.values()
+            .append_value(if odd { 0.123 } else { 1.0 + (r % 7) as f64 });
+        px.append(true);
+    }
+    let px = Arc::new(px.finish()) as ArrayRef;
+    let ts = Arc::new((0..200_000).collect::<Int64Array>()) as ArrayRef;
+    let columns =
+        ["ts", "b", "a", "bq", "aq"].map(|n| (n, if n == "ts" { ts.clone() } else { px.clone() }));
+    let late = RecordBatch::try_from_iter(columns).unwrap();
+    std::fs::write(&src, parquet_of(&late, 1 << 20)).unwrap();
+    let names = || {
+        let names = std::fs::read_dir(&dir.0).unwrap();
+        let mut names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let (ok, said) = aura(&[
+        "port",
+        &src,
+        &out,
+        "--level",
+        "p=b,a",
+        "--level",
+        "q=bq,aq",
+        "--price",
+        "p",
+        "--qty",
+        "q",
+        "--no-snapshot",
+    ]);
+    assert!(!ok && said.contains("0.123"), "{said}");
+    assert_eq!(names(), before, "a failed port left a file");
 }
 
 /// 640 MB of list items in a small file, with room for 400 MB of private memory in the process

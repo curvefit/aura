@@ -3240,10 +3240,10 @@ static int book_grouped_plan(AuraWriter *w, int more) {
     if (plain) { /* parent and child rows without a book: every column as the caller has it */
         sc->key_mode = AURA_KEY_NONE;
         sc->num_groups = bg->ngroups;
+        sc->group_dirs[0] = sc->group_dirs[1] = 0; /* nothing says that the rows are in an order */
         if (bg->ngroups == 1) {
             memcpy(sc->group_names[0], "items", 6);
             memset(sc->group_names[1], 0, sizeof sc->group_names[1]);
-            sc->group_dirs[0] = sc->group_dirs[1] = 0;
         }
         for (uint32_t c = 0; c < t->n; c++) {
             if ((idx = book_add(w, c, c >= bg->n_msg, AURA_OP_AUTO, AURA_CTX_AUTO, AURA_NO_COLUMN, 0)) < 0) return idx;

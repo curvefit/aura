@@ -174,11 +174,12 @@ The representation step, per column, on the plan sample:
 Each later batch is converted to these lanes: a value under a null is replaced by zero (or id 0), text is
 interned in row order (8.1), and a value the plan cannot hold is kept by the column's fallback.
 
-**Parent rows with child rows.** `aura_writer_write_book_grouped` without `AURA_W_BOOK` writes a table with a child axis
-that is no order book (`key_mode` `AURA_KEY_NONE`, no roles): one group named `items`, or the two groups `bids` and `asks`
-(1.2). Parent columns are represented as above on the first rows, child columns on theirs (no text form); the time column
-is found among the parent columns; columns keep the caller's order, and a child column's name never makes it a price or
-a quantity. The plan is made on the first `max(block_rows, 65536)` rows of either axis.
+**Parent rows with child rows.** `aura_writer_write_book_grouped` without `AURA_W_BOOK` writes a table with a child
+axis that is no order book (`key_mode` `AURA_KEY_NONE`, no roles): one group named `items`, or the two groups `bids`
+and `asks` (1.2), of direction 0: nothing says that their rows are in an order. Parent columns are represented as
+above on the first rows, child columns on theirs (no text form); the time column is found among the parent columns;
+columns keep the caller's order, and a child column's name never makes it a price or a quantity. The plan is made on
+the first `max(block_rows, 65536)` rows of either axis.
 
 ### 1.6 Text stored as numbers (text forms)
 
