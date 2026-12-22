@@ -14,6 +14,7 @@ use std::fs;
 #[cfg(feature = "compression")]
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::read::File;
@@ -221,13 +222,37 @@ struct TempFile<'a> {
 }
 
 impl<'a> TempFile<'a> {
-    fn beside(target: &'a Path, what: &str) -> Self {
-        let tmp = target.with_extension(format!("{what}-tmp-{}", std::process::id()));
-        Self { tmp, target }
+    /// A name of its own for every call, in the target's folder.
+    fn beside(target: &'a Path) -> Self {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".aura-port-{}-{call}.tmp", std::process::id());
+        Self {
+            tmp: target.with_file_name(name),
+            target,
+        }
     }
 
+    /// Put the finished file in the target's place: on the disk first, the file and then its new name.
     fn land(self) -> Result<()> {
-        fs::rename(&self.tmp, self.target).map_err(|e| Error::io("cannot replace", self.target, e))
+        let write_err = |e| Error::io("cannot write", self.target, e);
+        let file = fs::OpenOptions::new().write(true).open(&self.tmp);
+        file.and_then(|f| f.sync_all()).map_err(write_err)?;
+        fs::rename(&self.tmp, self.target)
+            .map_err(|e| Error::io("cannot replace", self.target, e))?;
+        #[cfg(unix)]
+        {
+            let folder = match self.target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            // as the core's writer does: a file system that cannot sync a folder is no error, a failing disk is
+            let synced = fs::File::open(folder).and_then(|f| f.sync_all());
+            if let Some(e) = synced.err().filter(|e| e.raw_os_error() == Some(5)) {
+                return Err(Error::io("cannot sync the folder of", self.target, e));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1017,7 +1042,7 @@ pub fn port_file(
     let input = input.as_ref();
     let output = output.as_ref();
     // The output lands only when it is complete and checked.
-    let temp = TempFile::beside(output, "aura.port");
+    let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
     if opts.kind_hint.map_or(true, |k| k == SourceKind::Columnar) && is_parquet(input)? {
         let report = port_parquet_file(input, &temp.tmp, opts)?;
@@ -1191,7 +1216,7 @@ pub fn revert_file(
     let input = input.as_ref();
     let output = output.as_ref();
     let file = File::open(input)?;
-    let temp = TempFile::beside(output, "revert");
+    let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
     if opts.target_format.as_deref().is_some_and(is_parquet_target) {
         let _limit = ThreadLimit::new(opts.threads);
@@ -1318,4 +1343,18 @@ pub(crate) fn write_aura_with_revert(
     let att_bytes = env.encode();
     w.add_attachment(REVERT_ATTACHMENT_NAME, AttachmentCodec::Auto, &att_bytes)?;
     w.finish_into_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two calls in one process shared a name when their targets differed in the extension only
+    #[test]
+    fn temporary_files_have_names_of_their_own() {
+        let targets = ["out/x.parquet", "out/x.csv", "out/x.csv"].map(Path::new);
+        let names = targets.map(|t| TempFile::beside(t).tmp.clone());
+        assert!(names[0] != names[1] && names[1] != names[2]);
+        assert!(names.iter().all(|n| n.parent() == Some(Path::new("out"))));
+    }
 }
