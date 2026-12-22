@@ -185,6 +185,32 @@ pub fn file_time_column(file: &File) -> Option<String> {
     )
 }
 
+fn col_name(col: &ffi::AuraArrayOut) -> std::borrow::Cow<'_, str> {
+    if col.name.is_null() {
+        return "?".into();
+    }
+    unsafe { CStr::from_ptr(col.name) }.to_string_lossy()
+}
+
+/// The offsets of a text column of `n` rows for an Arrow type with 32-bit offsets, refused when its bytes do not fit.
+fn offsets32(col: &ffi::AuraArrayOut, n: usize) -> Result<Vec<i32>> {
+    if col.offsets_width == 4 {
+        return Ok(
+            unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }.to_vec(),
+        );
+    }
+    let offs = unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) };
+    if let Some(&end) = offs.last().filter(|&&e| e > i64::from(i32::MAX)) {
+        return Err(Error::custom(format!(
+            "column '{}': {end} bytes in one read do not fit a string or binary array with 32-bit offsets \
+             (at most {}); read fewer rows at once, or use the large type",
+            col_name(col),
+            i32::MAX
+        )));
+    }
+    Ok(offs.iter().map(|&v| v as i32).collect())
+}
+
 /// Convert one Aura C output column (`AuraArrayOut`) into an Arrow [`ArrayRef`].
 pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<ArrayRef> {
     let n = col.length as usize;
@@ -296,13 +322,29 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
             TimeUnit::Nanosecond => prim_arr!(DurationNanosecondArray, i64),
         },
         DataType::Decimal128(p, s) => {
-            let slice = if n > 0 {
-                unsafe { std::slice::from_raw_parts(col.values as *const i128, n) }
-            } else {
-                &[]
+            macro_rules! widen {
+                ($prim:ty) => {
+                    unsafe { std::slice::from_raw_parts(col.values as *const $prim, n) }
+                        .iter()
+                        .map(|&v| i128::from(v))
+                        .collect()
+                };
+            }
+            // a decimal comes in the width it was written with
+            let vals: Vec<i128> = match col.value_bytes {
+                _ if n == 0 => Vec::new(),
+                4 => widen!(i32),
+                8 => widen!(i64),
+                16 => widen!(i128),
+                w => {
+                    return Err(Error::custom(format!(
+                        "column '{}': a decimal of {w} bytes does not fit Decimal128",
+                        col_name(col)
+                    )))
+                }
             };
             Arc::new(
-                Decimal128Array::new(ScalarBuffer::from(slice.to_vec()), nulls)
+                Decimal128Array::new(ScalarBuffer::from(vals), nulls)
                     .with_precision_and_scale(*p, *s)
                     .map_err(|e| Error::custom(format!("decimal128 build failed: {e}")))?,
             )
@@ -319,14 +361,7 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
             )
         }
         DataType::Utf8 => {
-            let offs: Vec<i32> = if col.offsets_width == 4 {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }.to_vec()
-            } else {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }
-                    .iter()
-                    .map(|&v| v as i32)
-                    .collect()
-            };
+            let offs = offsets32(col, n)?;
             let blen = *offs.last().unwrap_or(&0) as usize;
             let bytes = if blen > 0 {
                 unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
@@ -367,14 +402,7 @@ pub fn aura_col_to_arrow(col: &ffi::AuraArrayOut, dt: &DataType) -> Result<Array
             )
         }
         DataType::Binary => {
-            let offs: Vec<i32> = if col.offsets_width == 4 {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i32, n + 1) }.to_vec()
-            } else {
-                unsafe { std::slice::from_raw_parts(col.offsets as *const i64, n + 1) }
-                    .iter()
-                    .map(|&v| v as i32)
-                    .collect()
-            };
+            let offs = offsets32(col, n)?;
             let blen = *offs.last().unwrap_or(&0) as usize;
             let bytes = if blen > 0 {
                 unsafe { std::slice::from_raw_parts(col.values as *const u8, blen) }
@@ -813,5 +841,71 @@ impl Iterator for AuraArrowScanner {
                 Err(e) => return Some(Err(e)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_col(offsets: &[i64], bytes: &[u8]) -> ffi::AuraArrayOut {
+        ffi::AuraArrayOut {
+            name: c"note".as_ptr(),
+            column: 0,
+            type_: ffi::AuraLogical::of(ffi::AURA_T_STRING),
+            values_type: ffi::AURA_T_STRING,
+            offsets_width: 8,
+            dict_offsets_width: 0,
+            list_size: 0,
+            value_bytes: 0,
+            length: offsets.len() as i64 - 1,
+            null_count: 0,
+            values: bytes.as_ptr() as *const _,
+            offsets: offsets.as_ptr() as *const _,
+            validity: ptr::null(),
+            dict_offsets: ptr::null(),
+            dict_bytes: ptr::null(),
+            dict_len: 0,
+        }
+    }
+
+    /// 64-bit offsets past 2^31 - 1 were cut to 32 bits: here 2^32 + 3 read as 3, a wrong value without an error
+    #[test]
+    fn text_beyond_32_bit_offsets_is_refused() {
+        let col = text_col(&[0, (1 << 32) + 3], b"abc");
+        for dt in [DataType::Utf8, DataType::Binary] {
+            let e = aura_col_to_arrow(&col, &dt).unwrap_err().to_string();
+            assert!(e.contains("'note'") && e.contains("4294967299"), "{e}");
+        }
+        let col = text_col(&[0, 1, 3], b"abc");
+        let a = aura_col_to_arrow(&col, &DataType::Utf8).unwrap();
+        let want: ArrayRef = Arc::new(StringArray::from(vec!["a", "bc"]));
+        assert_eq!(&a, &want);
+    }
+
+    /// A decimal column of 8 bytes a value was read as 16 bytes a value, past the end of its buffer
+    #[test]
+    fn narrow_decimals_are_widened() {
+        let ticks = vec![1234i64, -5, 0];
+        let batch = crate::Batch::new(vec![(
+            "px".to_string(),
+            crate::Column::Fixed64 {
+                values: ticks.clone(),
+                scale: 2,
+            },
+        )])
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("aura_dec_{}", std::process::id()));
+        crate::write(&dir, &batch).unwrap();
+        let schema = file_arrow_schema(&File::open(&dir).unwrap(), None).unwrap();
+        let got: Vec<RecordBatch> =
+            AuraArrowScanner::try_new(vec![dir.clone()], schema, ArrowScanOptions::new())
+                .unwrap()
+                .collect::<Result<_>>()
+                .unwrap();
+        std::fs::remove_file(&dir).unwrap();
+        let a = got[0].column(0).as_any().downcast_ref::<Decimal128Array>();
+        let want: Vec<i128> = ticks.iter().map(|&v| i128::from(v)).collect();
+        assert_eq!(a.unwrap().values().to_vec(), want);
     }
 }
