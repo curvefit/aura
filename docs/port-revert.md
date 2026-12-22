@@ -255,7 +255,18 @@ orig_format_len: uv + orig_format_bytes   ("parquet", "tparquet", or "vortex")
 orig_sha256: [u8; 32]                     (SHA-256 of the original columnar file)
 orig_bytes: u64                           (byte length of the original columnar file)
 arrow_schema_ipc_len: uv + arrow_schema_ipc_bytes (Arrow IPC Schema message preserving exact types & KV metadata)
+only when the schema has list columns:
+num_lists: uv                             (its list columns)
+groups: u8                                (groups of child rows: 1, or 2 for the sides of a book)
+for each list column, in the schema's order:
+  group: u8                               (0 or 1: the group its items are in)
+  length_name: uv + bytes                 (the parent column with the number of items, null for a null list; empty: none)
+  valid_name: uv + bytes                  (the child column that is false where a struct item is null; empty: none)
+  num_items: uv                           (1, or the number of fields of a struct item)
+  for each: item_name: uv + bytes         (the child column that holds them)
 ```
+
+The other columns of the source are the parent columns of the file ("Parquet: list columns" below).
 
 **Exceptions:** empty (`0` bytes).
 
@@ -284,6 +295,13 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
        `"extension<arrow.uuid>"` and so on, the `ARROW:extension:` entries are not part of the field metadata, and the
        values are those of the storage type.
      - Columns of type `null`: every row is null, so the bitmap is zero.
+     - Lists: `u64(number of items)`, then the items as if they were a column of their own: their validity bitmap
+       (padded to whole bytes for every list), then the valid ones. A struct item is its fields one after the other,
+       each as such a column.
+
+A nested type spells its fields as `name: type`, with ` not null` when they are not nullable: `"list<item: int64>"`,
+`"large_list<item: struct<px: double not null, n: int32> not null>"`. The key-value metadata of the fields inside a type is
+hashed after the column's own, depth first.
 
 ## Verification Contract
 
@@ -318,6 +336,31 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
 - `aura revert --compression CODEC` for a Parquet target: `zstd`, `gzip` or `brotli` (each with an optional
   `:LEVEL`), `snappy`, `lz4` or `none`. The default is `zstd`: the attachment does not record the codec of the source,
   and with zstd the restored file does not come out much larger than a compressed source.
+- `aura port --level NAME=BIDS,ASKS` (may repeat), `--price NAME`, `--qty NAME`, `--snapshot C`, `--no-snapshot`: the two
+  sides of an order book in list columns, next section. The same in `PortOptions`: `levels`, and `write` with a `Book`.
+
+## Parquet: list columns
+
+The Rust port takes `List` and `LargeList` columns of values, or of structs of values, with null lists, empty lists and
+null items. A list of lists, a map, a fixed-size list, a list view and a struct outside a list are refused with the
+column's name. The Python port takes no nested column, and the Python revert sends a file with list columns to this one.
+
+A row of the source is a parent row of the file (`docs/SPEC.md` section 1.2) and the items of its lists are its child rows:
+
+- Without options the lists of a row lie side by side in one group, `items`. A list of values is a child column with the
+  list's name, a list of structs one child column per field, `list.field`. A row owns as many child rows as its longest
+  list has items; where a shorter list has none its columns are null.
+- A list column with nulls somewhere (a null list or a null item) gets a parent column `list.length`: its number of
+  items, null for a null list. One with null structs gets a child column `list.valid`. Without nulls neither is there.
+- `--level NAME=BIDS,ASKS` pairs the list with the bids' values and the list with the asks' values (of one type) as the
+  level column `NAME`: bids are the group `bids`, asks the group `asks`. Every list needs a pair then.
+- With `--price` and `--qty` (level columns), and `--snapshot C` or `--no-snapshot`, the file is an order book as of
+  section 7.9: `depth` reads and the replay work on it. The rows of the source are its messages, so the source must be
+  one instrument's one feed; the price must be the price itself (an offset from another column is not one), and price
+  and quantity must be there for every level (no nulls, both lists of one length), with quantities of 0 or more. The
+  time column (`--ts`) must have no nulls. Without these options nothing is assumed: the levels are plain columns.
+
+Memory stays bounded as below: a block holds at most `max(4 * block size, 262144)` child rows, or one row's.
 
 ## Parquet: what comes back, and memory
 
@@ -338,7 +381,7 @@ their encoded columns reach 256 MB), pages, encodings and codec.
 
 The port refuses, naming the column, what it could not give back: an INT96 timestamp outside 1677 to 2262, a footer
 with one key twice and different values, and in Rust the types `decimal32`, `decimal64`, `decimal256`, `string_view`,
-`binary_view` and every nested type.
+`binary_view` and nested types other than the lists above.
 
 Files travel between the Rust and the Python functions, with these exceptions, each an error and not a silent change:
 
@@ -358,5 +401,5 @@ each column in one pass, or two when it has nulls. A block is read whole, so for
 
 - the distinct values of a text column are held in memory, at about twice their size (the format stores them once per
   file, `docs/SPEC.md` section 8);
-- a Parquet file inside a `.gz`, `.zst` or `.zip`, `port_bytes`, `revert_bytes`, the export of an order book, and the
-  Python functions hold everything.
+- a Parquet file inside a `.gz`, `.zst` or `.zip`, `port_bytes`, `revert_bytes`, the export of an order book that was
+  not ported from list columns, and the Python functions hold everything.

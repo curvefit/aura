@@ -924,6 +924,10 @@ def _port_columnar_py(
         orig_fmt = "tparquet" if low.endswith(".tparquet") else "parquet"
         tbl = pq.read_table(io.BytesIO(payload))
 
+    for f in tbl.schema:
+        if pa.types.is_nested(f.type):
+            raise NotImplementedError(f"column {f.name!r} is {f.type}: aura.port() takes no nested columns; the `aura port` "
+                                      "command takes lists of values and of structs of values")
     acan = canonical_content_hash(tbl)
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, tbl.schema):
@@ -983,8 +987,7 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    tbl = aura_mod.read(aura_src, as_arrow=True)
-    saved_acan = None
+    saved_schema = saved_acan = None
     try:
         raw_att = aura_mod.read_attachment(aura_src, REVERT_ATTACHMENT)
         env = _decode_envelope(raw_att)
@@ -992,12 +995,17 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
             mv = memoryview(env["recipe"])
             _, pos = _read_bytes(mv, 0)
             pos += 32 + 8
-            schema_ipc, _ = _read_bytes(mv, pos)
+            schema_ipc, pos = _read_bytes(mv, pos)
+            if pos < len(mv):
+                raise NotImplementedError("this file was ported from a table with list columns; restore it with the "
+                                          "`aura revert` command")
             saved_schema = pa.ipc.open_stream(io.BytesIO(schema_ipc)).schema
-            tbl = _restore_arrow_schema(tbl, saved_schema)
             saved_acan = env["payload_sha256"]
     except KeyError:
         pass
+    tbl = aura_mod.read(aura_src, as_arrow=True)
+    if saved_schema is not None:
+        tbl = _restore_arrow_schema(tbl, saved_schema)
 
     tgt = target.lower()
     if tgt in ("parquet", "tparquet"):

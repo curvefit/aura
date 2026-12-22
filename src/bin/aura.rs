@@ -84,6 +84,13 @@ Format 1.2; may repeat), --block-size N (rows per block), --profile fast|default
 for the notes area), --entry NAME (the entry of a .zip with several files), --threads N (work on about N CPUs, 1 to
 64; default: every CPU the process may run on; the file does not depend on it).
 
+List columns of a Parquet file (of values, or of structs of values) are stored as child rows of their rows. When they
+are the two sides of an order book, say so: --level NAME=BIDS,ASKS (may repeat, one for every pair of lists) makes one
+level column of the bids' and the asks' list; a list of structs is named by its fields, 'list.field'. With --price NAME
+and --qty NAME (two of these level columns), --snapshot C (a boolean column: the row lists the whole book) or
+--no-snapshot, the file is an order book that can be replayed. That needs a file that is one instrument's one feed,
+prices that are prices (not offsets) and quantities that are not negative; without them the levels are plain columns.
+
 The written file is read back and checked against the source before it lands at <out>. A Parquet file is ported in
 memory bounded by its row groups and the block size; the other formats are held in memory.";
 
@@ -1121,10 +1128,27 @@ fn no_ts_option(
     }
 }
 
+/// `--level NAME=BIDS,ASKS`
+fn level_option(v: &str) -> Result<aura::LevelColumn, CliError> {
+    let parts = v.split_once('=');
+    let parts = parts.and_then(|(name, lists)| Some((name, lists.split_once(',')?)));
+    match parts {
+        Some((name, (bids, asks))) if ![name, bids, asks].contains(&"") => Ok(aura::LevelColumn {
+            name: name.to_string(),
+            bids: bids.to_string(),
+            asks: asks.to_string(),
+        }),
+        _ => Err(usage_error(format!(
+            "--level takes NAME=BIDS,ASKS, got '{v}'"
+        ))),
+    }
+}
+
 fn port_cmd(args: &[OsString]) -> CliResult {
     let mut pos: Vec<PathBuf> = Vec::new();
     let (mut ts, mut no_ts) = (false, false);
     let mut opts = aura::PortOptions::default();
+    let mut book: Option<aura::Book> = None;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -1178,6 +1202,24 @@ fn port_cmd(args: &[OsString]) -> CliResult {
                 }
             }
             "--no-ts" => no_ts = true,
+            "--level" | "--price" | "--qty" | "--snapshot" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error(format!("{a} needs a value")))?
+                    .to_string_lossy();
+                let of_book = book.take();
+                book = match a.as_ref() {
+                    "--level" => {
+                        opts.levels.push(level_option(&v)?);
+                        of_book
+                    }
+                    "--price" => Some(of_book.unwrap_or_default().price(&v)),
+                    "--qty" => Some(of_book.unwrap_or_default().qty(&v)),
+                    _ => Some(of_book.unwrap_or_default().snapshot(&v)),
+                };
+            }
+            "--no-snapshot" => book = Some(book.take().unwrap_or_default().no_snapshot()),
             "--threads" => {
                 i += 1;
                 opts.threads = thread_option(args.get(i))?;
@@ -1195,6 +1237,14 @@ fn port_cmd(args: &[OsString]) -> CliResult {
         ));
     }
     opts.write = no_ts_option(opts.write, ts, no_ts)?;
+    if let Some(book) = book {
+        if opts.levels.is_empty() {
+            return Err(usage_error(
+                "--price, --qty and --snapshot need the level columns of the book: --level NAME=BIDS,ASKS",
+            ));
+        }
+        opts.write = opts.write.book(book);
+    }
     let rep = aura::port_file(&pos[0], &pos[1], &opts)?;
     let mut msg = format!(
         "ported {} -> {} (kind={}, sha256={}, aura={} B, exceptions={}, verified={})",

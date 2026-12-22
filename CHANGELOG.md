@@ -40,6 +40,10 @@ section 10). This release reads both.
   row group and block by block, checks included; the `ACAN1` hash and the file are as before.
 - Dictionary columns port and revert in Rust as they do in Python. Reverted Parquet files carry the source's footer
   key-values and are compressed (`--compression`, default zstd).
+- **List columns:** the Rust port and revert take Parquet columns that are lists of values or of structs of values. The
+  items are child rows; `--level NAME=BIDS,ASKS` with `--price` and `--qty` makes a file whose lists are the two sides of
+  a book an order book (`PortOptions::levels`, a new field; docs/port-revert.md, "Parquet: list columns"). C API:
+  `aura_writer_write_book_grouped` without `AURA_W_BOOK` writes parent rows with child rows that are no book.
 - `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
   C API: `aura_set_threads`.
 - **Breaking for Rust callers that list every field:** `PortOptions` gained the public field `threads`, `RevertOptions`

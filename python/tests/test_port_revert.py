@@ -258,7 +258,32 @@ def test_cross_language_parquet(tmp_path: Path, name: str, options: dict) -> Non
             assert got.equals(want)
 
 
-@pytest.mark.parametrize("name", ["decimal32", "decimal64", "string_view", "list"])
+@pytest.mark.parametrize("name", _COLUMNS)
+@pytest.mark.parametrize("options", [{}, {"store_schema": False}, {"use_deprecated_int96_timestamps": True}],
+                         ids=["schema", "no schema", "int96"])
+def test_cli_list_items_have_the_types_of_columns(tmp_path: Path, name: str, options: dict) -> None:
+    """What pyarrow makes of a type in a column it makes of it in a list, and in a struct in a list: so does the port."""
+    cli = _parquet_cli()
+    if name == "uuid" and not hasattr(pa, "uuid"):
+        pytest.skip("a pyarrow without uuid")
+    col = _COLUMNS[name]()
+    ends = [min(k * (k + 1) // 2, 40) for k in range(10)]  # an empty list too
+    structs = pa.StructArray.from_arrays([col, pa.array(range(40))], names=["v", "n"])
+    src, out, back = tmp_path / "src.parquet", tmp_path / "out.aura", tmp_path / "back.parquet"
+    pq.write_table(pa.table({"v": pa.ListArray.from_arrays([0, *ends], col),
+                             "s": pa.ListArray.from_arrays([0, *ends], structs)}), src, row_group_size=7, **options)
+    r = subprocess.run([cli, "port", str(src), str(out)], capture_output=True, text=True)
+    assert "verified=true" in r.stdout, r.stderr
+    r = subprocess.run([cli, "revert", str(out), str(back), "--to", "parquet"], capture_output=True, text=True)
+    assert "verified=true" in r.stdout, r.stderr
+    got, want = pq.read_table(back), pq.read_table(src)
+    assert got.schema.equals(want.schema, check_metadata=True)
+    if not got.equals(want):
+        assert "dictionary" in name  # pyarrow compares the entries of dictionaries in a list, not the rows
+        assert got.to_pylist() == want.to_pylist()
+
+
+@pytest.mark.parametrize("name", ["decimal32", "decimal64", "string_view", "list of lists"])
 def test_cli_refuses_parquet_types_it_does_not_know(tmp_path: Path, name: str) -> None:
     cli = _parquet_cli()
     if name.startswith("decimal"):
@@ -266,7 +291,7 @@ def test_cli_refuses_parquet_types_it_does_not_know(tmp_path: Path, name: str) -
             pytest.skip(f"a pyarrow without {name}")
         col = pa.array([Decimal(1), None], getattr(pa, name)(7, 0))
     else:
-        col = pa.array(["a", "b"], pa.string_view()) if name == "string_view" else pa.array([[1], [2]])
+        col = pa.array(["a", "b"], pa.string_view()) if name == "string_view" else pa.array([[[1]], [[2]]])
     src = tmp_path / "src.parquet"
     pq.write_table(pa.table({"c": col}), src)
     r = subprocess.run([cli, "port", str(src), str(tmp_path / "out.aura")], capture_output=True, text=True)
@@ -311,3 +336,17 @@ def test_cross_language_rust_python_interop(tmp_path: Path) -> None:
     py_ipc_rev = aura.revert(rust_ipc_aura)
     assert py_ipc_rev["verified"]
     assert py_ipc_rev["bytes"] == ipc_bytes
+
+
+def test_list_columns_are_left_to_the_command_line(tmp_path: Path) -> None:
+    src = tmp_path / "lists.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "items": [[1, None], []]}), src)
+    with pytest.raises(NotImplementedError, match="'items' is list.*aura port"):
+        aura.port(src, tmp_path / "no.aura")
+    aura_bin = _parquet_cli()
+    out, back = tmp_path / "lists.aura", tmp_path / "rust.parquet"
+    subprocess.run([aura_bin, "port", str(src), str(out)], check=True)
+    with pytest.raises(NotImplementedError, match="aura revert"):
+        aura.revert(out, tmp_path / "back.parquet", to="parquet")
+    subprocess.run([aura_bin, "revert", str(out), str(back), "--to", "parquet"], check=True)
+    assert pq.read_table(back).equals(pq.read_table(src))
