@@ -12,9 +12,10 @@ use std::ptr;
 use crate::error::{check_last, Error, Result};
 use crate::ffi;
 use crate::read::File;
+use crate::writer::{AttachmentCodec, Writer};
 
 use super::{
-    hex_sha256, read_bytes, read_u8, read_uv, write_bytes, write_uv, OuterKind, PortOptions,
+    apply_source_meta, read_bytes, read_u8, read_uv, write_bytes, write_uv, PortOptions,
     RevertEnvelope, SourceKind, Unwrapped, REVERT_ATTACHMENT_NAME,
 };
 
@@ -763,62 +764,13 @@ pub(crate) fn port_arrow_ipc(
     // First pass: write columns into a temporary Aura file in memory (no attachment yet) so we can
     // read back exact Aura buffers and compute minimal byte patches against each original batch body!
     let build_aura = |att: Option<&[u8]>, env_opt: Option<&RevertEnvelope>| -> Result<Vec<u8>> {
-        let wopt = ffi::AuraWriteOptions {
-            flags: 0,
-            block_rows: opts.write.block_size.unwrap_or(0),
-            profile: opts
-                .write
-                .profile
-                .map(|p| p as u8)
-                .unwrap_or(ffi::AURA_PROFILE_DEFAULT),
-            meta: ptr::null(),
-            nmeta: 0,
-            relations: ptr::null(),
-            nrelations: 0,
-            description: ptr::null(),
-            plan: ptr::null(),
-            plan_len: 0,
-        };
-        let mut wptr = ptr::null_mut();
-        check_last(unsafe {
-            ffi::aura_writer_open(
-                &mut wptr,
-                ptr::null(),
-                specs.as_ptr(),
-                specs.len() as u32,
-                &wopt,
-            )
-        })?;
-        struct Guard(*mut ffi::AuraWriter);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                unsafe { ffi::aura_writer_close(self.0) };
-            }
-        }
-        let _g = Guard(wptr);
-
+        let mut w = Writer::open_memory(&opts.write)?;
         if let Some(env) = env_opt {
-            let set_m = |k: &str, v: &[u8]| -> Result<()> {
-                let ck = CString::new(k).unwrap();
-                check_last(unsafe {
-                    ffi::aura_writer_set_meta(wptr, ck.as_ptr(), v.as_ptr(), v.len() as u32)
-                })
-            };
-            set_m("source.kind", b"arrow-ipc")?;
-            set_m("source.sha256", hex_sha256(&env.payload_sha256).as_bytes())?;
-            if let Some(ol) = env.outer_kind.label() {
-                set_m("source.outer", ol.as_bytes())?;
-            }
-            if let Some(os) = env.outer_sha256 {
-                set_m("source.outer_sha256", hex_sha256(&os).as_bytes())?;
-            }
-            if let Some(ref nm) = env.inner_name {
-                if env.outer_kind != OuterKind::None {
-                    set_m("source.inner_name", nm.as_bytes())?;
-                }
-            }
+            apply_source_meta(&mut w, "arrow-ipc", env)?;
         }
-
+        // the columns, for a source without rows
+        let no_rows: Vec<_> = specs.iter().map(|_| ffi::AuraArrayIn::EMPTY).collect();
+        w.write_arrays(&specs, &no_rows, 0)?;
         for &(batch_rows, orig_body, ref descs) in &batches_raw {
             if batch_rows == 0 {
                 continue;
@@ -829,16 +781,7 @@ pub(crate) fn port_arrow_ipc(
             let mut temp_data: Vec<Vec<u8>> = Vec::new();
 
             for (ci, f) in fields.iter().enumerate() {
-                let mut arr = ffi::AuraArrayIn {
-                    values: ptr::null(),
-                    offsets: ptr::null(),
-                    validity: ptr::null(),
-                    offset: 0,
-                    flags: 0,
-                    dict_offsets: ptr::null(),
-                    dict_bytes: ptr::null(),
-                    dict_len: 0,
-                };
+                let mut arr = ffi::AuraArrayIn::EMPTY;
                 for d in descs.iter().filter(|d| d.col_idx == ci as u16) {
                     let slice = &orig_body[d.offset..d.offset + d.length];
                     match d.role {
@@ -925,36 +868,16 @@ pub(crate) fn port_arrow_ipc(
                 }
                 arrays.push(arr);
             }
-            check_last(unsafe {
-                ffi::aura_writer_write(wptr, arrays.as_ptr(), batch_rows as i64)
-            })?;
+            w.write_arrays(&specs, &arrays, batch_rows)?;
             drop(temp_offs32);
             drop(temp_offs64);
             drop(temp_data);
         }
 
         if let Some(att_bytes) = att {
-            let cname = CString::new(REVERT_ATTACHMENT_NAME).unwrap();
-            check_last(unsafe {
-                ffi::aura_writer_add_attachment(
-                    wptr,
-                    cname.as_ptr(),
-                    ffi::AURA_ATTACH_AUTO,
-                    att_bytes.as_ptr(),
-                    att_bytes.len() as i64,
-                )
-            })?;
+            w.add_attachment(REVERT_ATTACHMENT_NAME, AttachmentCodec::Auto, att_bytes)?;
         }
-
-        check_last(unsafe { ffi::aura_writer_finish(wptr) })?;
-        let mut out_len: i64 = 0;
-        let ptr = unsafe { ffi::aura_writer_buf_data(wptr, &mut out_len) };
-        if ptr.is_null() || out_len < 0 {
-            return Err(Error::custom(
-                "failed to retrieve Aura buffer for Arrow IPC",
-            ));
-        }
-        Ok(unsafe { std::slice::from_raw_parts(ptr, out_len as usize) }.to_vec())
+        w.finish_into_vec()
     };
 
     // Move buffer descriptors into segments while retaining original bodies for diffing.

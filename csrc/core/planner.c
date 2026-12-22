@@ -2172,7 +2172,7 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
     uint8_t *factor = (uint8_t *)calloc(nc, 1); /* a factor of another column's product: it stays where it is */
     PrdLog *lg = (PrdLog *)calloc(nc ? nc : 1, sizeof(PrdLog));
     PlanIdx *ix[5] = {0};
-    int nix = 0;
+    int nix[5] = {0}; /* entries of each: a row leaves out the columns that are NaN there */
     int ok = tops && ntops && factor && lg;
     for (int j = 0; j < 5 && ok; j++) ok = (ix[j] = (PlanIdx *)malloc(sizeof(PlanIdx) * (nc ? nc : 1))) != NULL;
     if (!ok) {
@@ -2197,7 +2197,7 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
             ix[j][m].v = v; ix[j][m].col = c; m++;
         }
         qsort(ix[j], (size_t)m, sizeof(PlanIdx), plan_idx_cmp);
-        nix = m;
+        nix[j] = m;
     }
     for (int pass = 0; pass < 2; pass++)
     for (uint32_t x = 0; x < nc; x++) {
@@ -2296,9 +2296,9 @@ static int plan_product_order(const AuraSchema *s, int64_t *const *sample, const
                             if (!isfinite(bx)) continue;
                             w = fabs(bx) * (1.0 / (1 << 24));
                         }
-                        int lo = 0, hi = nix;
+                        int lo = 0, hi = nix[j];
                         while (lo < hi) { int mid = (lo + hi) / 2; if (ix[j][mid].v < bx - w) lo = mid + 1; else hi = mid; }
-                        for (int t = lo, got = 0; t < nix && t < lo + 8 * PLAN_FEXPR_NEAR && ix[j][t].v <= bx + w &&
+                        for (int t = lo, got = 0; t < nix[j] && t < lo + 8 * PLAN_FEXPR_NEAR && ix[j][t].v <= bx + w &&
                                                   got < PLAN_FEXPR_NEAR; t++) {
                             uint32_t b = ix[j][t].col;
                             if (b == a || b == x) continue;

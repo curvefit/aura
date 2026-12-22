@@ -18,8 +18,10 @@ Commands:
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
   write <in> <out> [options]   Write the table of <in> (an .aura file or a CSV file) as <out> (see below)
   port <in> <out> [options]    Losslessly port CSV/TSV/JSON/NDJSON/DBN/Arrow/Parquet (or .gz/.zst/.zip) with SHA-256 revert recipe
-  revert <in.aura> <out> [--to parquet|vortex]
+                               ('aura port --help' for the options)
+  revert <in.aura> <out> [options]
                                Restore original payload from source.revert attachment and verify SHA-256
+                               ('aura revert --help' for the options)
   suggest <in> [options]       What write would choose for <in>, without writing: the plan and its relations
   plan export <file>           Print the plan of a file as text (write --plan takes it)
   notes show <file>            Print the notes area: the 512 bytes of text at the start of the file
@@ -46,9 +48,9 @@ Usage: aura write <in> <out> [options]
        aura suggest <in> [options]
 
 write options: --book (the table is an order book of level updates, one row per level: the core finds the
-roles not given), --ts C, --side C, --price C, --qty C, --snapshot C, --no-snapshot, --message C (a column
-whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one price and one
-quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
+roles not given), --ts C, --no-ts (no time column), --side C, --price C, --qty C, --snapshot C, --no-snapshot,
+--message C (a column whose change starts a message; may repeat), --fold (opt-in: a wide snapshot table, one
+price and one quantity column per level, stored as a book against the previous snapshot: smaller files, slower reads, as
 every read replays the book; by default its level columns are stored as they are and read directly),
 --block-size N (rows per block; messages for a book). A book whose roles the values and names do not decide is an error naming what to state;
 `aura info` lists each role as stated or found.
@@ -72,6 +74,30 @@ order book carries its roles, so the output is that book again),
 is the default), --description TEXT (one line for
 the notes area), --profile fast|default|small (encoder effort: small codes harder, usually but not always
 smaller), --report (print what was chosen, as suggest does).";
+
+const PORT_HELP: &str = "\
+Usage: aura port <in> <out> [options]
+
+--ts C (the time column; without it: the first timestamp column, else the first integer or date column named like a
+time), --no-ts (no time column), --key C (record per-block min/max or value set for C so where= queries skip blocks;
+Format 1.2; may repeat), --block-size N (rows per block), --profile fast|default|small, --description TEXT (one line
+for the notes area), --entry NAME (the entry of a .zip with several files), --threads N (work on about N CPUs, 1 to
+64; default: every CPU the process may run on; the file does not depend on it).
+
+The written file is read back and checked against the source before it lands at <out>. A Parquet file is ported in
+memory bounded by its row groups and the block size; the other formats are held in memory.";
+
+const REVERT_HELP: &str = "\
+Usage: aura revert <in.aura> <out> [options]
+
+--to parquet|vortex (the format of a file ported from one of them; vortex needs the Python package),
+--compression CODEC (of a Parquet file: zstd, gzip or brotli, each with an optional :LEVEL as in zstd:9, or snappy,
+lz4, none; default zstd), --no-verify (write the file even when it does not match the recorded hash),
+--threads N (work on about N CPUs, 1 to 64; default: every CPU the process may run on).
+
+The restored file is checked against the hash recorded in the source.revert attachment. A file without one (it was not
+ported from Parquet) is exported all the same, and the line printed says verified=false: there is nothing to check it
+against.";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
@@ -124,10 +150,16 @@ fn is_help(a: &OsStr) -> bool {
     a == "-h" || a == "--help"
 }
 
-/// `aura <command> --help`: the write options for write and suggest, else the command's line of the usage
+/// `aura <command> --help`: the options of write and suggest, port and revert, else the command's line of the usage
 fn command_help(cmd: &str) -> String {
     if cmd == "write" || cmd == "suggest" {
         return WRITE_HELP.to_string();
+    }
+    if cmd == "port" {
+        return PORT_HELP.to_string();
+    }
+    if cmd == "revert" {
+        return REVERT_HELP.to_string();
     }
     let at = format!("  {cmd} ");
     let lines: Vec<&str> = USAGE.lines().collect();
@@ -493,6 +525,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
     let mut book: Option<aura::Book> = None;
     let mut report = suggest;
     let mut names: Option<Vec<String>> = None;
+    let (mut ts, mut no_ts) = (false, false);
     let mut i = 0;
     while i < rest.len() {
         let a = rest[i].to_string_lossy().into_owned();
@@ -506,6 +539,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
             "--book" => book = Some(b()),
             "--fold" => opts = opts.fold_snapshots(),
             "--no-snapshot" => book = Some(b().no_snapshot()),
+            "--no-ts" => no_ts = true,
             "--no-discover" => opts = opts.no_discover(),
             "--discover" => opts = opts.discover(),
             "--report" => report = true,
@@ -518,7 +552,10 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
                 let v = value(i)?;
                 i += 1;
                 match a.as_str() {
-                    "--ts" => opts = opts.time_column(&v),
+                    "--ts" => {
+                        ts = true;
+                        opts = opts.time_column(&v);
+                    }
                     "--side" => book = Some(b().side(&v)),
                     "--price" => book = Some(b().price(&v)),
                     "--qty" => book = Some(b().qty(&v)),
@@ -563,6 +600,7 @@ fn write_cmd(rest: &[OsString], suggest: bool) -> CliResult {
             "'write' needs an input file and an output file"
         }));
     }
+    opts = no_ts_option(opts, ts, no_ts)?;
     let batch = read_table(&files[0], names.as_deref())?;
     if let Some(b) = book {
         opts = opts.book(b);
@@ -1065,8 +1103,27 @@ fn head(path: &Path, n: usize) -> CliResult {
     Ok(())
 }
 
+fn thread_option(v: Option<&OsString>) -> Result<usize, CliError> {
+    let v = v.ok_or_else(|| usage_error("--threads needs a number"))?;
+    parse_count(&v.to_string_lossy(), "--threads", 1, 64)
+}
+
+/// `--no-ts`: a file without a time column, which `--ts` cannot name as well
+fn no_ts_option(
+    opts: aura::WriteOptions,
+    ts: bool,
+    no_ts: bool,
+) -> Result<aura::WriteOptions, CliError> {
+    match (ts, no_ts) {
+        (true, true) => Err(usage_error("give --ts or --no-ts, not both")),
+        (_, true) => Ok(opts.no_time_column()),
+        _ => Ok(opts),
+    }
+}
+
 fn port_cmd(args: &[OsString]) -> CliResult {
     let mut pos: Vec<PathBuf> = Vec::new();
+    let (mut ts, mut no_ts) = (false, false);
     let mut opts = aura::PortOptions::default();
     let mut i = 0usize;
     while i < args.len() {
@@ -1107,6 +1164,24 @@ fn port_cmd(args: &[OsString]) -> CliResult {
                     .ok_or_else(|| usage_error("--description needs text"))?;
                 opts.write = opts.write.description(&v.to_string_lossy());
             }
+            "--ts" | "--key" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error(format!("{a} needs a column name")))?
+                    .to_string_lossy();
+                if a == "--ts" {
+                    ts = true;
+                    opts.write = opts.write.time_column(&v);
+                } else {
+                    opts.write = opts.write.key(&v);
+                }
+            }
+            "--no-ts" => no_ts = true,
+            "--threads" => {
+                i += 1;
+                opts.threads = thread_option(args.get(i))?;
+            }
             s if s.starts_with('-') => {
                 return Err(usage_error(format!("unknown option '{s}' for 'port'")));
             }
@@ -1119,6 +1194,7 @@ fn port_cmd(args: &[OsString]) -> CliResult {
             "usage: aura port <input> <output.aura> [options]",
         ));
     }
+    opts.write = no_ts_option(opts.write, ts, no_ts)?;
     let rep = aura::port_file(&pos[0], &pos[1], &opts)?;
     let mut msg = format!(
         "ported {} -> {} (kind={}, sha256={}, aura={} B, exceptions={}, verified={})",
@@ -1157,6 +1233,17 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
             "--no-verify" => {
                 opts.verify = false;
             }
+            "--compression" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--compression needs a codec"))?;
+                opts.compression = Some(v.to_string_lossy().into_owned());
+            }
+            "--threads" => {
+                i += 1;
+                opts.threads = thread_option(args.get(i))?;
+            }
             s if s.starts_with('-') => {
                 return Err(usage_error(format!("unknown option '{s}' for 'revert'")));
             }
@@ -1166,7 +1253,7 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
     }
     if pos.len() != 2 {
         return Err(usage_error(
-            "usage: aura revert <input.aura> <output> [--to parquet|vortex]",
+            "usage: aura revert <input.aura> <output> [options]",
         ));
     }
     let rep = aura::revert_file(&pos[0], &pos[1], &opts)?;

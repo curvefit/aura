@@ -124,6 +124,7 @@ pub const AURA_T_UUID: u8 = 23;
 
 pub const AURA_HOLD_PLAIN: u8 = 0;
 pub const AURA_HOLD_LARGE: u8 = 1;
+pub const AURA_HOLD_DICT: u8 = 3;
 
 pub const AURA_IN_BOOL_BYTES: u32 = 0x01;
 pub const AURA_IN_NULL_BYTES: u32 = 0x02;
@@ -242,6 +243,20 @@ pub struct AuraArrayIn {
     pub dict_offsets: *const c_void,
     pub dict_bytes: *const u8,
     pub dict_len: i64,
+}
+
+impl AuraArrayIn {
+    /// No buffers at all.
+    pub const EMPTY: Self = Self {
+        values: std::ptr::null(),
+        offsets: std::ptr::null(),
+        validity: std::ptr::null(),
+        offset: 0,
+        flags: 0,
+        dict_offsets: std::ptr::null(),
+        dict_bytes: std::ptr::null(),
+        dict_len: 0,
+    };
 }
 
 #[repr(C)]
@@ -607,6 +622,7 @@ extern "C" {
         rows: i64,
     ) -> c_int;
     pub fn aura_last_error() -> *const c_char;
+    pub fn aura_set_threads(n: i32) -> i32;
 
     pub fn aura_writer_open_file(
         out: *mut *mut AuraWriter,

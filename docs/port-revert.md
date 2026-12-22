@@ -278,13 +278,85 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
    - For each valid (non-null) row `0..num_rows`:
      - Fixed-width primitives (`int*`, `uint*`, `float*`, `date*`, `time*`, `timestamp`, `duration`, `decimal*`, `fixed_size_binary`): exact little-endian bytes (`bool` as `0x00`/`0x01`).
      - Variable-width (`string`/`large_string`/`string_view`, `binary`/`large_binary`/`binary_view`): `u64(byte_len) || bytes`.
-     - Dictionary-encoded columns: hashed over their decoded logical values in their value type.
+     - Dictionary-encoded columns: hashed over their decoded logical values in their value type, `"utf8"` for
+       dictionaries of `large_string` and `"binary"` for `large_binary` (Arrow C++ reads them from Parquet so).
+     - Columns of the extension types `arrow.uuid`, `arrow.json` and `arrow.bool8`: the type string is
+       `"extension<arrow.uuid>"` and so on, the `ARROW:extension:` entries are not part of the field metadata, and the
+       values are those of the storage type.
+     - Columns of type `null`: every row is null, so the bitmap is zero.
 
 ## Verification Contract
 
 - **On `aura port`**: After writing `.aura`, the writer reconstructs the target payload from the
   written `.aura` file + `source.revert` attachment (or computes `ACAN1` for Tier 3b) and asserts
   the hash equals `payload_sha256`. Any mismatch aborts and removes the output file.
+  A Parquet file is ported by the CLI and `port_file` this way: hash the source, write the `.aura` file under a
+  temporary name, then read it back, its `source.revert` attachment too, and hash its columns after sending them
+  through Parquet files in memory, written and read as the revert writes and reads them. That hash and the one in the
+  attachment must both be the source's.
 - **On `aura revert`**: The reverter verifies the `source.revert` attachment CRC-32, reconstructs
   the payload, computes its SHA-256 (or `ACAN1` hash for `--to parquet|vortex`), and refuses to
   land the output file if the hash differs.
+- **Landing**: the output is written under a temporary name in its folder, synced to the disk, renamed into place, and
+  the folder synced. A failed port or revert leaves nothing behind and the old file, if any, as it was, except when
+  only that last sync fails: the new file is then in place, and the error says that the folder could not be synced.
+- **`verified`** in the report (and in the line the CLI prints) is true only when the restored file was held to a
+  recorded hash and matched. An export to Parquet or Vortex of a file without a `source.revert` attachment, or of one
+  ported from another format, has no hash to be held to: it is written and says `verified=false`. An attachment that
+  is there and damaged is an error.
+
+## Options of the CLI
+
+`aura port --help` and `aura revert --help` list them; the same fields are in `PortOptions` and `RevertOptions`.
+
+- `aura port --ts C`: the time column (otherwise the first timestamp column, else the first integer or date column
+  named like a time). `--no-ts`: no time column, for a table where that choice would be wrong and no column is a time.
+  `--key C` (may repeat): per-block key statistics for `C`, which make the file Format 1.2.
+- `--threads N` for both: work on about `N` CPUs (default: every CPU the process may run on). With 1 everything runs
+  on the calling thread. The file does not depend on it. (Two ports of a source with several metadata entries can
+  differ in the saved schema's bytes, whatever the threads: it lists the entries in no fixed order.)
+- `aura revert --compression CODEC` for a Parquet target: `zstd`, `gzip` or `brotli` (each with an optional
+  `:LEVEL`), `snappy`, `lz4` or `none`. The default is `zstd`: the attachment does not record the codec of the source,
+  and with zstd the restored file does not come out much larger than a compressed source.
+
+## Parquet: what comes back, and memory
+
+The restored file has the columns, types, field metadata and rows, in order, that Arrow C++ (pyarrow) reads from the
+source, and the source's footer key-values, sorted by key. It has its own row groups (up to 1,048,576 rows, fewer when
+their encoded columns reach 256 MB), pages, encodings and codec.
+
+- What only the embedded Arrow schema (`ARROW:schema`) says comes back with it: a duration, the zone of a timestamp, a
+  dictionary of text or binary (stored as its values, in Aura and in the hash), a UUID or JSON extension type.
+- A dictionary of any other type comes back as the plain column that Arrow C++ reads it as.
+- Arrow C++ reads seconds as the milliseconds, and a `date64` as the `date32`, that Parquet stores: so does the port.
+- A key-value that only the footer or only the embedded schema has is in both places afterwards; one without a value
+  has an empty one.
+- INT96 timestamps come back as 64-bit nanoseconds.
+- A dictionary comes back with its entries in the order the rows first use them, in both languages, and without unused
+  ones. The rows' values are the same, and the hash is of those; the ranking that the entry order of an *ordered*
+  dictionary states is lost.
+
+The port refuses, naming the column, what it could not give back: an INT96 timestamp outside 1677 to 2262, a footer
+with one key twice and different values, and in Rust the types `decimal32`, `decimal64`, `decimal256`, `string_view`,
+`binary_view` and every nested type.
+
+Files travel between the Rust and the Python functions, with these exceptions, each an error and not a silent change:
+
+- Python cannot port the extension types `arrow.json` and `arrow.bool8` (it does revert a Rust port of the first);
+  Rust cannot revert a Python port with a type of the list above.
+- `aura` 1.0.0 in Rust hashed a `null` column as if its rows were valid, and a UUID as its bytes, and it saved a duration
+  as `int64`, a `date64` that Parquet stores as days as `date64`, and lost the zone of a timestamp in seconds. The Rust
+  revert takes those files by their hash, with the types they were saved with; Python refuses the ones with `null`, UUID
+  or `date64` columns. The Rust `aura` 1.0.0 in turn refuses newer files with `null`, UUID or duration columns.
+- A `date64` that Parquet stores as 64-bit milliseconds (the Rust Parquet library writes it so) ports and reverts in
+  Rust; Python refuses to revert it.
+
+The Rust port and revert of a Parquet file on disk hold a few batches of a row group and a few blocks at a time, not
+the file. The hash wants a column's whole validity bitmap before its values, so the table is hashed column by column,
+each column in one pass, or two when it has nulls. A block is read whole, so for texts of many kilobytes a smaller
+`--block-size` takes less memory. Two things still grow with the data:
+
+- the distinct values of a text column are held in memory, at about twice their size (the format stores them once per
+  file, `docs/SPEC.md` section 8);
+- a Parquet file inside a `.gz`, `.zst` or `.zip`, `port_bytes`, `revert_bytes`, the export of an order book, and the
+  Python functions hold everything.

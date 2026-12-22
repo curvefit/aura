@@ -14,6 +14,7 @@ use std::fs;
 #[cfg(feature = "compression")]
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::read::File;
@@ -122,6 +123,9 @@ pub struct PortOptions {
     pub entry: Option<String>,
     /// Optional explicit format override (otherwise inferred from magic bytes and filename).
     pub kind_hint: Option<SourceKind>,
+    /// About how many CPUs to work on (0, the default: every CPU the process may run on); with 1 no thread is
+    /// started. The file does not depend on it.
+    pub threads: usize,
 }
 
 /// Summary returned by [`port_file`] and [`port_bytes`].
@@ -156,6 +160,12 @@ pub struct RevertOptions {
     pub target_format: Option<String>,
     /// Verify reconstructed bytes against the recorded SHA-256 (default `true`).
     pub verify: bool,
+    /// Codec of a Parquet target: `"zstd"` (the default), `"gzip"` or `"brotli"`, each with an optional
+    /// `":LEVEL"`, or `"snappy"`, `"lz4"`, `"none"`.
+    pub compression: Option<String>,
+    /// About how many CPUs to work on (0, the default: every CPU the process may run on); with 1 no thread is
+    /// started.
+    pub threads: usize,
 }
 
 impl Default for RevertOptions {
@@ -163,6 +173,8 @@ impl Default for RevertOptions {
         Self {
             target_format: None,
             verify: true,
+            compression: None,
+            threads: 0,
         }
     }
 }
@@ -182,8 +194,83 @@ pub struct RevertReport {
     pub outer_sha256: Option<[u8; 32]>,
     /// Inner payload name recorded in metadata, if any.
     pub inner_name: Option<String>,
-    /// Whether SHA-256 verification succeeded.
+    /// Whether the restored file was checked against the hash recorded when it was ported. `false` when it was
+    /// not, as for a Parquet export of a file that was never Parquet and so records no hash.
     pub verified: bool,
+}
+
+/// Holds this thread's calls into the core to `threads` threads until it is dropped.
+struct ThreadLimit(i32);
+
+impl ThreadLimit {
+    fn new(threads: usize) -> Self {
+        let n = i32::try_from(threads).unwrap_or(i32::MAX);
+        Self(unsafe { crate::ffi::aura_set_threads(n) })
+    }
+}
+
+impl Drop for ThreadLimit {
+    fn drop(&mut self) {
+        unsafe { crate::ffi::aura_set_threads(self.0) };
+    }
+}
+
+/// A file being made beside its target: removed when dropped, unless it was landed.
+struct TempFile<'a> {
+    tmp: std::path::PathBuf,
+    target: &'a Path,
+}
+
+impl<'a> TempFile<'a> {
+    /// A name of its own for every call, in the target's folder.
+    fn beside(target: &'a Path) -> Self {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".aura-port-{}-{call}.tmp", std::process::id());
+        Self {
+            tmp: target.with_file_name(name),
+            target,
+        }
+    }
+
+    /// An error about the temporary file as one about the target: the caller never named the other.
+    #[cfg(feature = "parquet")]
+    fn name_target(&self, mut e: Error) -> Error {
+        let (tmp, target) = (self.tmp.display(), self.target.display());
+        e.message = e.message.replace(&tmp.to_string(), &target.to_string());
+        if e.path() == Some(&self.tmp) {
+            e = e.with_path(self.target);
+        }
+        e
+    }
+
+    /// Put the finished file in the target's place: on the disk first, the file and then its new name.
+    fn land(self) -> Result<()> {
+        let write_err = |e| Error::io("cannot write", self.target, e);
+        let file = fs::OpenOptions::new().write(true).open(&self.tmp);
+        file.and_then(|f| f.sync_all()).map_err(write_err)?;
+        fs::rename(&self.tmp, self.target)
+            .map_err(|e| Error::io("cannot replace", self.target, e))?;
+        #[cfg(unix)]
+        {
+            let folder = match self.target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            // as the core's writer does: a file system that cannot sync a folder is no error, a failing disk is
+            let synced = fs::File::open(folder).and_then(|f| f.sync_all());
+            if let Some(e) = synced.err().filter(|e| e.raw_os_error() == Some(5)) {
+                return Err(Error::io("cannot sync the folder of", self.target, e));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TempFile<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp); // gone once landed
+    }
 }
 
 // ================================================================================================
@@ -965,20 +1052,67 @@ pub fn port_file(
 ) -> Result<PortReport> {
     let input = input.as_ref();
     let output = output.as_ref();
+    // The output lands only when it is complete and checked.
+    let temp = TempFile::beside(output);
+    #[cfg(feature = "parquet")]
+    if opts.kind_hint.map_or(true, |k| k == SourceKind::Columnar) && is_parquet(input)? {
+        let report = port_parquet_file(input, &temp.tmp, opts).map_err(|e| temp.name_target(e))?;
+        temp.land()?;
+        return Ok(report);
+    }
     let raw = fs::read(input).map_err(|e| Error::io("cannot read", input, e))?;
-    let name_hint = input.to_str();
-    let (aura_bytes, report) = port_bytes(&raw, name_hint, opts)?;
-    // Write atomically via a temporary file beside output.
-    let tmp = output.with_extension(format!("aura.port-tmp-{}", std::process::id()));
-    if let Err(e) = fs::write(&tmp, &aura_bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io("cannot write", output, e));
-    }
-    if let Err(e) = fs::rename(&tmp, output) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io("cannot replace", output, e));
-    }
+    let (aura_bytes, report) = port_bytes(&raw, input.to_str(), opts)?;
+    fs::write(&temp.tmp, &aura_bytes).map_err(|e| Error::io("cannot write", output, e))?;
+    temp.land()?;
     Ok(report)
+}
+
+/// Whether the file starts as a Parquet file does.
+#[cfg(feature = "parquet")]
+fn is_parquet(path: &Path) -> Result<bool> {
+    let mut magic = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 4), &mut magic))
+        .map_err(|e| Error::io("cannot read", path, e))?;
+    Ok(magic == b"PAR1")
+}
+
+/// The threads `threads` stands for: 0 is one per CPU the process may run on.
+#[cfg(feature = "parquet")]
+fn thread_count(threads: usize) -> usize {
+    match threads {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    }
+}
+
+/// Port a Parquet file in memory bounded by its row groups and the blocks, not by its size.
+#[cfg(feature = "parquet")]
+fn port_parquet_file(input: &Path, output: &Path, opts: &PortOptions) -> Result<PortReport> {
+    let _limit = ThreadLimit::new(opts.threads);
+    let threads = thread_count(opts.threads);
+    let source = parquet_io::sha256_file(input)?;
+    let mut w = Writer::open(output, &opts.write)?;
+    let ported = parquet_io::port_parquet(input, source, input.to_str(), &mut w, threads)?;
+    w.finish()?;
+    let acan = ported.acan;
+    parquet_io::verify_port(&File::open(output)?, ported, threads)?;
+    let len = fs::metadata(output).map_err(|e| Error::io("cannot read", output, e))?;
+    Ok(PortReport {
+        source_kind: SourceKind::Columnar,
+        outer_kind: OuterKind::None,
+        payload_sha256: acan,
+        payload_bytes: 0,
+        outer_sha256: None,
+        outer_bytes: None,
+        inner_name: input
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned),
+        aura_bytes: len.len(),
+        exceptions: 0,
+        verified: true,
+    })
 }
 
 /// Port in-memory source bytes into an `.aura` buffer containing a verified `source.revert`
@@ -988,6 +1122,7 @@ pub fn port_bytes(
     name_hint: Option<&str>,
     opts: &PortOptions,
 ) -> Result<(Vec<u8>, PortReport)> {
+    let _limit = ThreadLimit::new(opts.threads);
     let unwrapped = unwrap_outer(raw, name_hint, opts.entry.as_deref())?;
     let kind = opts
         .kind_hint
@@ -1022,12 +1157,19 @@ pub fn port_bytes(
         SourceKind::Columnar => {
             #[cfg(feature = "parquet")]
             {
-                let (bytes, can_sha) = parquet_io::port_parquet(
-                    &unwrapped.payload,
+                let threads = thread_count(opts.threads);
+                let mut w = Writer::open_memory(&opts.write)?;
+                let ported = parquet_io::port_parquet(
+                    &bytes::Bytes::copy_from_slice(&unwrapped.payload),
+                    (payload_sha, payload_len),
                     unwrapped.inner_name.as_deref(),
-                    opts,
+                    &mut w,
+                    threads,
                 )?;
-                (bytes, can_sha, 0, true)
+                let acan = ported.acan;
+                let file = File::from_bytes(w.finish_into_vec()?)?;
+                parquet_io::verify_port(&file, ported, threads)?;
+                (file.into_bytes(), acan, 0, true)
             }
             #[cfg(not(feature = "parquet"))]
             {
@@ -1041,7 +1183,11 @@ pub fn port_bytes(
 
     // Mandatory write-side verification: open the freshly built `.aura` bytes, reconstruct, and assert SHA-256!
     if !canonical_only {
-        let (rebuilt, rev_rep) = revert_bytes(&aura_bytes, &RevertOptions::default())?;
+        let revert = RevertOptions {
+            threads: opts.threads,
+            ..Default::default()
+        };
+        let (rebuilt, rev_rep) = revert_bytes(&aura_bytes, &revert)?;
         let got_sha = sha256_bytes(&rebuilt);
         if got_sha != expected_sha || rebuilt.len() != unwrapped.payload.len() {
             return Err(Error::custom(format!(
@@ -1081,17 +1227,28 @@ pub fn revert_file(
     let input = input.as_ref();
     let output = output.as_ref();
     let file = File::open(input)?;
+    let temp = TempFile::beside(output);
+    #[cfg(feature = "parquet")]
+    if opts.target_format.as_deref().is_some_and(is_parquet_target) {
+        let _limit = ThreadLimit::new(opts.threads);
+        let threads = thread_count(opts.threads);
+        let write_err = |e| Error::io("cannot write", output, e);
+        let mut out = fs::File::create(&temp.tmp).map_err(write_err)?;
+        let expected = parquet_io::write_parquet(&file, &mut out, opts, threads)?;
+        let len = out.metadata().map_err(write_err)?.len();
+        let report = parquet_io::verify_parquet(temp.tmp.as_path(), len, expected, opts, threads)
+            .map_err(|e| temp.name_target(e))?;
+        temp.land()?;
+        return Ok(report);
+    }
     let (bytes, report) = revert_from_file(&file, opts)?;
-    let tmp = output.with_extension(format!("revert-tmp-{}", std::process::id()));
-    if let Err(e) = fs::write(&tmp, &bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io("cannot write", output, e));
-    }
-    if let Err(e) = fs::rename(&tmp, output) {
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::io("cannot replace", output, e));
-    }
+    fs::write(&temp.tmp, &bytes).map_err(|e| Error::io("cannot write", output, e))?;
+    temp.land()?;
     Ok(report)
+}
+
+fn is_parquet_target(target: &str) -> bool {
+    target.eq_ignore_ascii_case("parquet") || target.eq_ignore_ascii_case("tparquet")
 }
 
 /// Revert an in-memory `.aura` byte slice and verify its SHA-256.
@@ -1104,12 +1261,19 @@ pub(crate) fn revert_from_file(
     file: &File,
     opts: &RevertOptions,
 ) -> Result<(Vec<u8>, RevertReport)> {
+    let _limit = ThreadLimit::new(opts.threads);
     if let Some(ref target) = opts.target_format {
         let t = target.to_ascii_lowercase();
-        if t == "parquet" || t == "tparquet" {
+        if is_parquet_target(target) {
             #[cfg(feature = "parquet")]
             {
-                return parquet_io::revert_to_parquet(file, opts.verify);
+                let threads = thread_count(opts.threads);
+                let mut out = Vec::new();
+                let expected = parquet_io::write_parquet(file, &mut out, opts, threads)?;
+                let out = bytes::Bytes::from(out);
+                let len = out.len() as u64;
+                let report = parquet_io::verify_parquet(&out, len, expected, opts, threads)?;
+                return Ok((Vec::from(out), report));
             }
             #[cfg(not(feature = "parquet"))]
             {
@@ -1191,4 +1355,18 @@ pub(crate) fn write_aura_with_revert(
     let att_bytes = env.encode();
     w.add_attachment(REVERT_ATTACHMENT_NAME, AttachmentCodec::Auto, &att_bytes)?;
     w.finish_into_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two calls in one process shared a name when their targets differed in the extension only
+    #[test]
+    fn temporary_files_have_names_of_their_own() {
+        let targets = ["out/x.parquet", "out/x.csv", "out/x.csv"].map(Path::new);
+        let names = targets.map(|t| TempFile::beside(t).tmp.clone());
+        assert!(names[0] != names[1] && names[1] != names[2]);
+        assert!(names.iter().all(|n| n.parent() == Some(Path::new("out"))));
+    }
 }

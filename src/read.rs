@@ -226,6 +226,12 @@ impl File {
         })
     }
 
+    /// The bytes of a file opened from memory.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        self._owned_bytes.take().unwrap_or_default()
+    }
+
     pub(crate) fn raw_ptr(&self) -> *const ffi::AuraFile {
         self.ptr
     }
