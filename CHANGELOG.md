@@ -41,10 +41,18 @@ section 10). This release reads both.
 - Dictionary columns port and revert in Rust as they do in Python. Reverted Parquet files carry the source's footer
   key-values and are compressed (`--compression`, default zstd).
 - `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
-  `PortOptions` has a new field `threads`, `RevertOptions` `threads` and `compression`. C API: `aura_set_threads`.
+  C API: `aura_set_threads`.
+- **Breaking for Rust callers that list every field:** `PortOptions` gained the public field `threads`, `RevertOptions`
+  `threads` and `compression`. `..Default::default()` keeps such code compiling.
 
 ### Fixed
 
+- The Rust port changed some Parquet columns and printed `verified=true`: durations and `date64` came back as `int64`, a
+  timestamp in seconds lost its zone, an INT96 timestamp beyond 64-bit nanoseconds became another date. They come back
+  as pyarrow reads them from the source; such an INT96 value is refused. `null` and UUID columns and dictionaries of
+  large text hash as in Python, so either language reverts the other's files (docs/port-revert.md lists what is left).
+- A port and a revert sync the output and its folder to the disk before they report success, and two calls in one
+  process no longer share a temporary name.
 - `aura revert --to parquet` of a file without a recorded hash said `verified=true`; it says `verified=false`. A damaged
   `source.revert` attachment is an error there, no longer taken for a missing one, and so is a saved schema that does
   not match the file's columns (it was read past the columns' buffers).

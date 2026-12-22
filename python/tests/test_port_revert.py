@@ -5,8 +5,10 @@ from __future__ import annotations
 import gzip
 import hashlib
 import io
+import os
 import subprocess
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 
 import pyarrow as pa
@@ -180,35 +182,92 @@ def test_python_export_without_a_recorded_hash_is_not_verified(tmp_path: Path) -
     assert pq.read_table(out).num_rows == 2
 
 
-def test_cross_language_parquet_dictionaries_and_metadata(tmp_path: Path) -> None:
+def _parquet_cli() -> str:
+    """The Rust CLI with the parquet feature. A run that must have it sets AURA_EXPECT_CLI: no skipping there."""
     aura_bin = Path(__file__).resolve().parents[2] / "target" / "release" / "aura"
-    if not aura_bin.is_file():
-        pytest.skip("Rust release CLI not built yet")
-    n = 3000
-    side = pa.array([None if i % 11 == 0 else ("bid", "ask")[i % 2] for i in range(n)])
-    level = pa.DictionaryArray.from_arrays(pa.array([i % 3 for i in range(n)], pa.int32()), ["a", "b", "c"], ordered=True)
-    tbl = pa.table(
-        {"ts": pa.array(range(n), pa.timestamp("us", tz="UTC")), "side": side.dictionary_encode(), "level": level,
-         "raw": side.cast(pa.binary()).dictionary_encode(), "x": [i * 0.5 for i in range(n)]},
-        metadata={b"origin": b"synthetic", b"note": b'{"v": 1}'},
-    )
+    why = "Rust release CLI not built yet"
+    if aura_bin.is_file():
+        why = "Rust release CLI built without the parquet feature"
+        probe = Path(aura_bin).with_name("probe.parquet")
+        pq.write_table(pa.table({"a": [1]}), probe)
+        r = subprocess.run([str(aura_bin), "port", str(probe), str(probe) + ".aura"], capture_output=True, text=True)
+        probe.unlink()
+        if r.returncode == 0:
+            Path(str(probe) + ".aura").unlink()
+            return str(aura_bin)
+    assert not os.environ.get("AURA_EXPECT_CLI"), why
+    pytest.skip(why)
+
+
+def _values(n: int, typ: pa.DataType) -> pa.Array:
+    return pa.array([None if i % 5 == 2 else i for i in range(n)], pa.int64()).cast(typ)
+
+
+def _uuids(n: int) -> pa.Array:
+    return pa.array([None if i % 5 == 2 else i.to_bytes(16, "big") for i in range(n)], pa.uuid())
+
+
+_TEXT = pa.array([None if i % 5 == 2 else str(i % 4) for i in range(40)])
+_COLUMNS = {
+    "seconds with a zone": lambda: _values(40, pa.timestamp("s", "Europe/Berlin")),
+    "nanoseconds with a zone": lambda: _values(40, pa.timestamp("ns", "UTC")),
+    "duration": lambda: _values(40, pa.duration("us")),
+    "date64": lambda: pa.array(range(40), pa.date32()).cast(pa.date64()),
+    "null": lambda: pa.nulls(40),
+    "uuid": lambda: _uuids(40),
+    "dictionary": lambda: _TEXT.dictionary_encode(),
+    "ordered dictionary": lambda: pa.DictionaryArray.from_arrays(
+        pa.array([i % 3 for i in range(40)], pa.int32()), ["a", "b", "c"], ordered=True),
+    "dictionary of binary": lambda: _TEXT.cast(pa.binary()).dictionary_encode(),
+    "dictionary of large text": lambda: _TEXT.cast(pa.large_string()).dictionary_encode(),
+    "dictionary of large binary": lambda: _TEXT.cast(pa.large_binary()).dictionary_encode(),
+    "dictionary of numbers": lambda: _values(40, pa.int64()).dictionary_encode(),
+}
+
+
+@pytest.mark.parametrize("name", _COLUMNS)
+@pytest.mark.parametrize("options", [{}, {"store_schema": False}, {"use_deprecated_int96_timestamps": True}],
+                         ids=["schema", "no schema", "int96"])
+def test_cross_language_parquet(tmp_path: Path, name: str, options: dict) -> None:
+    """Both languages port to one hash, revert each other's files, and give back what pyarrow reads of the source."""
+    cli = _parquet_cli()
+    if name == "uuid" and not hasattr(pa, "uuid"):
+        pytest.skip("a pyarrow without uuid")
+    col = _COLUMNS[name]()
+    tbl = pa.table({"ts": pa.array(range(40), pa.timestamp("us", tz="UTC")), "c": col, "x": [i * 0.5 for i in range(40)]},
+                   metadata={b"origin": b"synthetic", b"note": b'{"v": 1}'})
     src = tmp_path / "src.parquet"
-    pq.write_table(tbl, src, row_group_size=700)
+    pq.write_table(tbl, src, row_group_size=15, **options)
     want = pq.read_table(src)
     rust_aura, py_aura = tmp_path / "rust.aura", tmp_path / "py.aura"
-    r = subprocess.run([str(aura_bin), "port", str(src), str(rust_aura)], capture_output=True, text=True)
-    if "--features parquet" in r.stderr:
-        pytest.skip("Rust release CLI built without the parquet feature")
+    r = subprocess.run([cli, "port", str(src), str(rust_aura)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    rep = aura.port(src, py_aura)
-    assert rep["payload_sha256"] in r.stdout  # one hash in both languages
-    rust_back, py_back = tmp_path / "rust.parquet", tmp_path / "py.parquet"
-    subprocess.run([str(aura_bin), "revert", str(py_aura), str(rust_back), "--to", "parquet"], check=True)
-    assert aura.revert(rust_aura, py_back, to="parquet")["verified"]
-    for back in (rust_back, py_back):
-        got = pq.read_table(back)
-        assert got.schema.equals(want.schema, check_metadata=True)
-        assert got.equals(want)
+    assert aura.port(src, py_aura)["payload_sha256"] in r.stdout
+    for ported in (rust_aura, py_aura):
+        rust_back, py_back = tmp_path / "rust.parquet", tmp_path / "py.parquet"
+        r = subprocess.run([cli, "revert", str(ported), str(rust_back), "--to", "parquet"], capture_output=True, text=True)
+        assert "verified=true" in r.stdout, r.stderr
+        assert aura.revert(ported, py_back, to="parquet")["verified"]
+        for back in (rust_back, py_back):
+            got = pq.read_table(back)
+            assert got.schema.equals(want.schema, check_metadata=True)
+            assert got.equals(want)
+
+
+@pytest.mark.parametrize("name", ["decimal32", "decimal64", "string_view", "list"])
+def test_cli_refuses_parquet_types_it_does_not_know(tmp_path: Path, name: str) -> None:
+    cli = _parquet_cli()
+    if name.startswith("decimal"):
+        if not hasattr(pa, name):
+            pytest.skip(f"a pyarrow without {name}")
+        col = pa.array([Decimal(1), None], getattr(pa, name)(7, 0))
+    else:
+        col = pa.array(["a", "b"], pa.string_view()) if name == "string_view" else pa.array([[1], [2]])
+    src = tmp_path / "src.parquet"
+    pq.write_table(pa.table({"c": col}), src)
+    r = subprocess.run([cli, "port", str(src), str(tmp_path / "out.aura")], capture_output=True, text=True)
+    assert r.returncode == 1 and r.stderr.startswith("error: column 'c'"), r.stderr
+    assert [p.name for p in tmp_path.iterdir()] == ["src.parquet"]
 
 
 def test_cross_language_rust_python_interop(tmp_path: Path) -> None:

@@ -730,6 +730,22 @@ mod parquet_files {
         let props = WriterProperties::builder().set_key_value_metadata(Some(footer.clone()));
         let src = parquet_of(&table(1000), Some(props.build()));
         let (aura, _) = port_bytes(&src, Some("t.parquet"), &PortOptions::default()).unwrap();
+        // a key without a value reads as an empty one; one key with two values has no place in the restored file
+        let odd = |entries| {
+            let props = WriterProperties::builder().set_key_value_metadata(Some(entries));
+            let src = parquet_of(&table(3), Some(props.build()));
+            port_bytes(&src, None, &PortOptions::default())
+        };
+        let bare = KeyValue::new("bare".to_string(), None);
+        let (bytes, _) = odd(vec![bare, kv("twice", "1"), kv("twice", "1")]).unwrap();
+        let (back, _) = revert_bytes(&bytes, &to_parquet()).unwrap();
+        let schema = metadata_of(&back).schema().clone();
+        assert_eq!(schema.metadata()["bare"], "");
+        assert_eq!(schema.metadata()["twice"], "1");
+        let e = odd(vec![kv("twice", "1"), kv("twice", "2")])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("'twice'"), "{e}");
         for (spec, codec) in [
             (None, "ZSTD(ZstdLevel(1))"),
             (Some("zstd:7"), "ZSTD(ZstdLevel(7))"),
@@ -832,8 +848,10 @@ mod parquet_files {
             assert!(info.contains("Description:  two words"), "{info}");
             let plan = aura(&["plan", "export", &out]).1;
             assert_eq!(plan.matches("key").count(), 1, "{plan}");
+            let before = dir.names();
             let (ok, said) = aura(&["port", input, &out, "--ts", "nope"]);
             assert!(!ok && said.contains("nope"), "{said}");
+            assert_eq!(dir.names(), before, "a failed port left a file");
         }
         // the file is the same however many threads made it
         let make = |threads| {
@@ -904,6 +922,120 @@ mod parquet_files {
         assert_eq!(hex_sha256(&rep.sha256), OLD_HASH);
         let (_, again) = port_bytes(&back, Some("t.parquet"), &PortOptions::default()).unwrap();
         assert_eq!(hex_sha256(&again.payload_sha256), OLD_HASH);
+    }
+
+    /// Main's port took nulls of a `null` column for values and a UUID for its bytes; its files keep their hash
+    #[test]
+    fn older_ports_of_other_types_still_revert() {
+        let old = include_bytes!("data/ported-parquet-b5d1695-types.aura");
+        let (back, rep) = revert_bytes(old, &to_parquet()).unwrap();
+        assert!(rep.verified);
+        let old = File::from_bytes(old.to_vec()).unwrap().metadata();
+        assert_eq!(
+            old["source.canonical_sha256"],
+            hex_sha256(&rep.sha256).as_bytes()
+        );
+        let (_, again) = port_bytes(&back, Some("t.parquet"), &PortOptions::default()).unwrap();
+        assert_ne!(again.payload_sha256, rep.sha256);
+    }
+
+    fn embedded_schema(parquet: &[u8]) -> String {
+        let meta = metadata_of(parquet);
+        let kv = meta
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .unwrap();
+        let schema = kv.iter().find(|kv| kv.key == "ARROW:schema").unwrap();
+        schema.value.clone().unwrap()
+    }
+
+    /// Parquet has no durations and no time zones, writers store seconds as milliseconds and date64 as days, and the
+    /// embedded schema says what the column was. The Rust library passes over that; the port printed verified=true
+    /// for files that came back with other types.
+    #[test]
+    fn types_that_only_the_embedded_schema_has_come_back() {
+        use arrow_array::{Date32Array, TimestampMillisecondArray};
+        use arrow_schema::TimeUnit::{Millisecond, Second};
+        use parquet::arrow::arrow_writer::ArrowWriterOptions;
+        use parquet::arrow::{add_encoded_arrow_schema_to_metadata, encode_arrow_schema};
+        let int = Arc::new(Int64Array::from(vec![Some(-5), None, Some(7)])) as ArrayRef;
+        let days = Arc::new(Date32Array::from(vec![Some(1), None, Some(-9)])) as ArrayRef;
+        let at = TimestampMillisecondArray::from(vec![Some(1000), None, Some(-2000)]);
+        let at = Arc::new(at.with_timezone("UTC")) as ArrayRef;
+        let zone = Some("Europe/Berlin".into());
+        let duration = DataType::Duration(Millisecond);
+        // the column as Parquet has it, the type the writer embeds, the type Arrow C++ reads
+        for (column, says, want) in [
+            (int, duration.clone(), duration),
+            (days, DataType::Date64, DataType::Date32),
+            (
+                at,
+                DataType::Timestamp(Second, zone.clone()),
+                DataType::Timestamp(Millisecond, zone),
+            ),
+        ] {
+            let schema = |dt: &DataType| Schema::new(vec![Field::new("c", dt.clone(), true)]);
+            let mut props = WriterProperties::builder().build();
+            add_encoded_arrow_schema_to_metadata(&schema(&says), &mut props);
+            let opts = ArrowWriterOptions::new()
+                .with_properties(props)
+                .with_skip_arrow_metadata(true);
+            let stored = Arc::new(schema(column.data_type()));
+            let mut w =
+                ArrowWriter::try_new_with_options(Vec::new(), stored.clone(), opts).unwrap();
+            w.write(&RecordBatch::try_new(stored, vec![column]).unwrap())
+                .unwrap();
+            let src = w.into_inner().unwrap();
+            let (aura, rep) = port_bytes(&src, None, &PortOptions::default()).unwrap();
+            let (back, rrep) = revert_bytes(&aura, &to_parquet()).unwrap();
+            assert!(rrep.verified && rrep.sha256 == rep.payload_sha256);
+            assert_eq!(embedded_schema(&back), encode_arrow_schema(&schema(&want)));
+            let physical = |f: &[u8]| {
+                let m = metadata_of(f);
+                let c = m.metadata().file_metadata().schema_descr().column(0);
+                (c.physical_type(), c.logical_type())
+            };
+            assert_eq!(physical(&back), physical(&src));
+        }
+    }
+
+    /// INT96 timestamps are read as 64-bit nanoseconds: one of the year 3000 came back as one of 1830
+    #[test]
+    fn int96_timestamps_beyond_nanoseconds_are_refused() {
+        use parquet::data_type::{Int96, Int96Type};
+        use parquet::file::writer::SerializedFileWriter;
+        let schema = "message m { optional int64 i; optional int96 at; }";
+        let schema = Arc::new(parquet::schema::parser::parse_message_type(schema).unwrap());
+        let file = |days: [u32; 2]| {
+            let mut w =
+                SerializedFileWriter::new(Vec::new(), schema.clone(), Default::default()).unwrap();
+            let mut g = w.next_row_group().unwrap();
+            let mut c = g.next_column().unwrap().unwrap();
+            c.typed::<parquet::data_type::Int64Type>()
+                .write_batch(&[1, 2, 3], Some(&[1, 1, 1]), None)
+                .unwrap();
+            c.close().unwrap();
+            let mut c = g.next_column().unwrap().unwrap();
+            let values = days.map(|d| {
+                let mut v = Int96::new();
+                v.set_data(5, 0, 2_440_588 + d);
+                v
+            });
+            c.typed::<Int96Type>()
+                .write_batch(&values, Some(&[1, 0, 1]), None)
+                .unwrap();
+            c.close().unwrap();
+            g.close().unwrap();
+            w.into_inner().unwrap()
+        };
+        let (aura, _) = port_bytes(&file([0, 106_751]), None, &PortOptions::default()).unwrap();
+        assert!(revert_bytes(&aura, &to_parquet()).unwrap().1.verified);
+        let e = port_bytes(&file([0, 376_200]), None, &PortOptions::default()).unwrap_err();
+        assert!(
+            e.to_string().contains("'at'") && e.to_string().contains("INT96"),
+            "{e}"
+        );
     }
 
     const OLD_HASH: &str = "fa9580e64dc9136354a16fe70e4291827b312a09b22129c06a68b2916efa505c";

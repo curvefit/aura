@@ -385,6 +385,8 @@ def canonical_content_hash(table: Any) -> bytes:
         arr = table.column(ci).combine_chunks()
         if pa.types.is_dictionary(arr.type):
             arr = arr.dictionary_decode()
+        if isinstance(arr.type, pa.BaseExtensionType):
+            arr = arr.storage
         t = arr.type
 
         # Validity bitmap (LSB-first, 1 = valid, trailing bits 0).

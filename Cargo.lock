@@ -155,6 +155,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
+ "base64",
  "bytes",
  "cc",
  "flate2",
