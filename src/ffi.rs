@@ -244,6 +244,20 @@ pub struct AuraArrayIn {
     pub dict_len: i64,
 }
 
+impl AuraArrayIn {
+    /// No buffers at all.
+    pub const EMPTY: Self = Self {
+        values: std::ptr::null(),
+        offsets: std::ptr::null(),
+        validity: std::ptr::null(),
+        offset: 0,
+        flags: 0,
+        dict_offsets: std::ptr::null(),
+        dict_bytes: std::ptr::null(),
+        dict_len: 0,
+    };
+}
+
 #[repr(C)]
 pub struct AuraColumnSpec {
     pub name: *const c_char,

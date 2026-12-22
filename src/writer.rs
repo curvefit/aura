@@ -1121,16 +1121,7 @@ struct Keep {
 
 /// One batch column as the core's Arrow-layout input.
 fn array_in(c: &BatchColumn, keep: &mut Keep) -> ffi::AuraArrayIn {
-    let mut a = ffi::AuraArrayIn {
-        values: ptr::null(),
-        offsets: ptr::null(),
-        validity: ptr::null(),
-        offset: 0,
-        flags: 0,
-        dict_offsets: ptr::null(),
-        dict_bytes: ptr::null(),
-        dict_len: 0,
-    };
+    let mut a = ffi::AuraArrayIn::EMPTY;
     if let Some(n) = c.nulls() {
         a.validity = n.as_ptr();
         a.flags |= ffi::AURA_IN_NULL_BYTES;
@@ -1219,16 +1210,10 @@ impl Writer {
         Ok(())
     }
 
-    /// The core writer of a typed writer, at its first batch (its float scales are stated relations); the
-    /// columns themselves come with every batch ([`Writer::write_typed`]).
-    fn open_typed(&mut self, batch: &Batch) -> Result<()> {
+    /// The core writer of a typed writer, at its first batch (`scales`: its float columns' decimal scales, as stated
+    /// relations); the columns themselves come with every batch ([`Writer::write_arrays`]).
+    fn open_typed(&mut self, scales: &[(&CString, u8)]) -> Result<()> {
         let t = self.typed.as_mut().expect("typed writer");
-        let mut cnames = Vec::new();
-        for bc in batch.columns() {
-            cnames.push(CString::new(bc.name()).map_err(|_| {
-                Error::custom(format!("column name {:?} contains a NUL byte", bc.name()))
-            })?);
-        }
         let ts_name;
         let mut rels = Vec::new();
         let mut flags = 0u32;
@@ -1249,20 +1234,16 @@ impl Writer {
                 });
             }
         }
-        for (i, bc) in batch.columns().iter().enumerate() {
-            if let Column::Float64 { scale, .. } = bc.data() {
-                if *scale != crate::RAW_FLOAT_SCALE {
-                    rels.push(ffi::AuraRelation {
-                        kind: ffi::AURA_REL_SCALE,
-                        code: *scale,
-                        column: cnames[i].as_ptr(),
-                        values: ptr::null(),
-                        nvalues: 0,
-                        ref_a: ptr::null(),
-                        ref_b: ptr::null(),
-                    });
-                }
-            }
+        for (name, scale) in scales {
+            rels.push(ffi::AuraRelation {
+                kind: ffi::AURA_REL_SCALE,
+                code: *scale,
+                column: name.as_ptr(),
+                values: ptr::null(),
+                nvalues: 0,
+                ref_a: ptr::null(),
+                ref_b: ptr::null(),
+            });
         }
         if t.opts.fold_snapshots {
             flags |= ffi::AURA_W_FOLD_SNAPSHOTS;
@@ -1509,7 +1490,15 @@ impl Writer {
             specs.push(lg);
         }
         if self.ptr.is_null() {
-            self.open_typed(batch)?;
+            let mut scales = Vec::new();
+            for (cn, bc) in cnames.iter().zip(batch.columns()) {
+                if let Column::Float64 { scale, .. } = bc.data() {
+                    if *scale != crate::RAW_FLOAT_SCALE {
+                        scales.push((cn, *scale));
+                    }
+                }
+            }
+            self.open_typed(&scales)?;
         }
         let specs: Vec<ffi::AuraColumnSpec> = cnames
             .iter()
@@ -1525,16 +1514,30 @@ impl Writer {
             .iter()
             .map(|bc| array_in(bc, &mut keep))
             .collect();
+        self.write_arrays(&specs, &arrays, batch.parent_rows())
+    }
+
+    /// One batch in the core's own terms: `rows` rows of Arrow-layout arrays, one per column of `specs`.
+    pub(crate) fn write_arrays(
+        &mut self,
+        specs: &[ffi::AuraColumnSpec],
+        arrays: &[ffi::AuraArrayIn],
+        rows: usize,
+    ) -> Result<()> {
+        assert_eq!(specs.len(), arrays.len());
+        if self.ptr.is_null() {
+            self.open_typed(&[])?;
+        }
         let rc = unsafe {
             ffi::aura_writer_write_named(
                 self.ptr,
                 specs.as_ptr(),
                 arrays.as_ptr(),
                 specs.len() as u32,
-                batch.parent_rows() as i64,
+                rows as i64,
             )
         };
-        if batch.parent_rows() > 0 {
+        if rows > 0 {
             self.started = true;
         }
         self.check_core(rc, "cannot write")
