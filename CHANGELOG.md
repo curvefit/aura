@@ -104,6 +104,11 @@ versions 11 to 14.
   before the rename.
 - An error message that quotes the one before it (a book's saved plan, join, repair) was formatted into the buffer
   it read from: on aarch64 its prefix came out repeated and the reason was cut off.
+- **DuckDB extension:** a value beyond 64 bits in a decimal column of more than 38 digits came out as another number
+  without an error (12.5 in a `decimal(76, 18)` as -5.95). Such a column is a `DOUBLE`, as before, and every value is now
+  the nearest double. A decimal column with more places than digits was left out and the columns after it held each
+  other's values; it is a `DECIMAL` wide enough for the places. A value with more digits than its decimal type, and a
+  zoned timestamp in seconds or milliseconds beyond DuckDB's range, were cut to other values; they are an error.
 
 ## 1.0.0
 

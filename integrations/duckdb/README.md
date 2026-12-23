@@ -10,6 +10,8 @@ Scans one or more `.aura` files matching a path or glob pattern (`'data/*.aura'`
 - **Projection pushdown**: Only columns referenced by the SQL query are decoded; Aura skips every other column's entropy stream.
 - **Time-range pushdown**: `start` and `end` (ISO-8601 strings or integer ticks) prune blocks via Aura's block directory without decoding out-of-range blocks.
 - **Equality pushdown**: `where='symbol=BTCUSDT|ETHUSDT,side=true'` pushes equality filters into Aura's block-skipping row filter.
+- **Decimals**: a decimal of up to 38 digits and 38 places is a DuckDB `DECIMAL`, exact. DuckDB has none wider: such a column is a `DOUBLE` holding the nearest double of each value.
+- **Values that do not fit**: a value too large for its column's DuckDB type stops the query with an error naming the column.
 
 ```sql
 SELECT ts, symbol, price, qty
