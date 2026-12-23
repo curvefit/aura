@@ -175,6 +175,7 @@ def test_a_dictionary_kept_in_the_journal_is_coded_as_one_in_memory(tmp_path, te
     assert [p.name for p in tmp_path.iterdir()] == ["a.aura"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="nobody else can write to the open journal there")
 def test_a_journal_damaged_during_the_write_fails_it(tmp_path, text_memory):
     # one byte of a value that is in the journal only: the file was written with it, and read back without an error
     t = long_text(600, 8192).select(["text"])
