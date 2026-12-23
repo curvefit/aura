@@ -123,7 +123,7 @@ static int logical_params_ok(const AuraLogical *lg) {
     if (memchr(lg->tz, 0, sizeof(lg->tz)) == NULL || (t != AURA_T_TIMESTAMP && lg->tz[0])) return 0;
     if (t == AURA_T_DECIMAL) {
         if ((lg->dec_width != 4 && lg->dec_width != 8 && lg->dec_width != 16 && lg->dec_width != 32) ||
-            lg->dec_precision < 1 || lg->dec_precision > 76 || lg->dec_scale > 18)
+            lg->dec_precision < 1 || lg->dec_precision > 76 || lg->dec_scale > 76)
             return 0;
     } else if (lg->dec_width || lg->dec_precision || lg->dec_scale) {
         return 0;
@@ -152,7 +152,9 @@ static int validate_logical(const AuraSchema *s) {
         uint8_t t = lg->type, k = sl->phys_kind, sc = sl->scale, fl = sl->column_flags;
         if (sl->position >= npos || ((seen[sl->position >> 6] >> (sl->position & 63)) & 1)) return !vs_fail(s, (int)(i), "its pos= is out of range or used twice");
         seen[sl->position >> 6] |= 1ULL << (sl->position & 63);
-        if (!logical_params_ok(lg) || (t == AURA_T_DECIMAL && lg->dec_scale != sc)) return !vs_fail(s, (int)(i), "its type's parameters are not valid (a decimal's scale must be its type's scale)");
+        if (!logical_params_ok(lg) || (t == AURA_T_DECIMAL && lg->dec_scale < sc)) return !vs_fail(s, (int)(i), "its type's parameters are not valid (a decimal's scale is at most its type's scale)");
+        if (col_has_places(sl) && !(fl & AURA_COL_EXCEPTIONS))
+            return !vs_fail(s, (int)(i), "a decimal at another scale than its type's needs the flag exceptions (a place for the values with more places)");
         if (lg->not_null && (fl & AURA_COL_NULLABLE)) return !vs_fail(s, (int)(i), "a column declared not null is not nullable");
         /* the stored kind the type allows */
         int ok;
@@ -481,18 +483,22 @@ static inline int col_key_is_unsigned(const AuraColumn *c) {
 static uint8_t plan_version(const AuraSchema *s, const AuraDerived *derived) {
     uint8_t v = AURA_VERSION;
     for (uint32_t i = 0; i < s->num_columns; i++) {
-        if (s->columns[i].column_flags & AURA_COL_KEY_STATS) return AURA_VERSION_MAX; /* Format 1.2 (3.7) */
+        uint8_t c = AURA_VERSION;
         const uint8_t r = s->columns[i].role & AURA_ROLE_MASK;
-        if (r == AURA_ROLE_GAP || r == AURA_ROLE_UNKNOWN) v = AURA_VERSION_11; /* gaps (7.10) */
-        if (s->columns[i].logical.not_null) v = AURA_VERSION_11;               /* declared not null (3.3) */
+        if (r == AURA_ROLE_GAP || r == AURA_ROLE_UNKNOWN) c = AURA_VERSION_11; /* gaps (7.10) */
+        if (s->columns[i].logical.not_null) c = AURA_VERSION_11;               /* declared not null (3.3) */
+        if (s->columns[i].column_flags & AURA_COL_KEY_STATS) c = AURA_VERSION_12; /* Format 1.2 (3.7) */
+        if (col_has_places(&s->columns[i])) c = AURA_VERSION_MAX;               /* Format 1.3 (4.7) */
+        if (c > v) v = c;
     }
     for (uint32_t k = 0; derived && k < s->num_derived; k++)
         if (derived[k].logical.not_null && v < AURA_VERSION_11) v = AURA_VERSION_11;
     return v;
 }
 
-/* The version byte a file of schema s needs (docs/SPEC.md 10): AURA_VERSION_MAX (13) when it uses Format 1.2
-   features, AURA_VERSION_11 (12) for Format 1.1 features, else AURA_VERSION (11), which a Format 1.0 reader reads */
+/* The version byte a file of schema s needs (docs/SPEC.md 10): AURA_VERSION_MAX (14) when it uses Format 1.3
+   features, AURA_VERSION_12 (13) for Format 1.2, AURA_VERSION_11 (12) for Format 1.1 features, else AURA_VERSION (11),
+   which a Format 1.0 reader reads */
 static uint8_t schema_version(const AuraSchema *s, const AuraDerived *derived) {
     uint8_t v = plan_version(s, derived);
     if (s->num_derived && (s->book_flags & AURA_BOOK_EMPTY_ROWS) && v < AURA_VERSION_11) v = AURA_VERSION_11;

@@ -1,0 +1,5 @@
+aura-plan version=11 block_rows=32 profile=default time=-
+price: decimal(38,18,16) kind=int64 pred=step scale=5 flags=nullable,exceptions pos=0
+qty: decimal(38,18,16) kind=int64 pred=raw scale=1 flags=exceptions pos=1
+quote: decimal(38,18,16) kind=int64 pred=product(qty,price) scale=6 flags=exceptions pos=2
+wide: decimal(76,30,32) kind=int64 pred=raw scale=4 flags=exceptions pos=3

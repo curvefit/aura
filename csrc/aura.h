@@ -22,12 +22,13 @@ extern "C" {
 #define AURA_FORMAT_MINOR     0
 #define AURA_FORMAT_STR       "1.0"
 #define AURA_MIN_COMPAT_VERSION 11
-/* Format 1.1 (wire version 12) and Format 1.2 (wire version 13): features used only when the file needs them
-   (docs/SPEC.md 10); this build reads versions 11 to 13 and writes the lowest version the file allows, so older
+/* Format 1.1 (wire version 12), 1.2 (13) and 1.3 (14): features used only when the file needs them
+   (docs/SPEC.md 10); this build reads versions 11 to 14 and writes the lowest version the file allows, so older
    readers keep reading files that do not use newer features */
 #define AURA_VERSION_11       12
-#define AURA_VERSION_MAX      13
-#define AURA_FORMAT_MAX_STR   "1.2"
+#define AURA_VERSION_12       13
+#define AURA_VERSION_MAX      14
+#define AURA_FORMAT_MAX_STR   "1.3"
 /* The notes area: a fixed block of plain text at byte 16 of every file (docs/SPEC.md 3.1.1) */
 #define AURA_NOTES_OFFSET     16
 #define AURA_NOTES_BYTES      512
@@ -206,7 +207,7 @@ typedef struct {
     uint8_t  dict_ordered;  /* HOLD_DICT: 0 or 1 */
     uint8_t  dec_width;     /* DECIMAL: 4, 8, 16 or 32 bytes */
     uint8_t  dec_precision; /* DECIMAL: 1 .. 76 */
-    uint8_t  dec_scale;     /* DECIMAL: 0 .. 18 */
+    uint8_t  dec_scale;     /* DECIMAL: 0 .. 76 (above 18: a places column only, AuraColumn.scale) */
     uint32_t fixed_width;   /* FIXED_BINARY: 1 .. 2^24 */
     char     tz[AURA_MAX_TZ + 1]; /* TIMESTAMP zone, NUL-terminated */
     uint8_t  not_null;      /* Format 1.1: 1 when the caller declared that the column holds no null (an Arrow field
@@ -220,7 +221,9 @@ typedef struct {
     uint32_t position;     /* the column's place in the caller's table (a permutation of 0 .. num_columns-1) */
     uint8_t phys_kind;
     uint8_t axis;          /* 0 = Parent, 1 = Child */
-    uint8_t scale;         /* 0..18 decimal places, or 255 = raw IEEE-754 bits */
+    uint8_t scale;         /* 0..18 decimal places, or 255 = raw IEEE-754 bits. Below the type's dec_scale (Format 1.3):
+                              a places column, whose every block states the places of its ticks (docs/SPEC.md 4.7);
+                              it carries AURA_COL_EXCEPTIONS, and scale is the places the planner sees */
     uint8_t column_flags;
     uint8_t pred_op;       /* AURA_OP_* or AURA_OP_AUTO */
     uint8_t ctx_mode;      /* AURA_CTX_* or AURA_CTX_AUTO */

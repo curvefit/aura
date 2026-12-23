@@ -37,6 +37,66 @@ static int enc_int_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64
     return rc;
 }
 
+/* The exceptions of a places column (docs/SPEC.md 4.7): the rows whose value is not their tick at the block's places.
+   The rest, value - tick * 10^z, is almost always within half a tick: lane of row gaps, lane of the rests' low words,
+   lane of their high words less the sign of the low one (0 for a rest that fits int64). */
+static int enc_places_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64_t n, const int64_t *ticks, int z,
+                                 const uint8_t *nulls, int profile) {
+    if (n == 0) { bw_uv(out, 0); return 0; }
+    const int64_t *lo = (const int64_t *)in->data + off, *hi = in->hi ? in->hi + off : NULL;
+    const u128 mul = p10_128(z);
+    int64_t m = 0, cap = 0, prev = -1, *buf = NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        int64_t j = 0;
+        for (int64_t k = 0; k < n; k++) {
+            if (nulls && nulls[k]) continue;
+            const u128 r = (u128)join128(lo[k], hi ? hi[k] : lo[k] >> 63) - (u128)ticks[k] * mul;
+            if (!r) continue;
+            if (pass) {
+                buf[j] = k - prev - 1;
+                buf[cap + j] = (int64_t)r;
+                buf[2 * cap + j] = wdiff((int64_t)(uint64_t)(r >> 64), (int64_t)r >> 63);
+                prev = k;
+            }
+            j++;
+        }
+        if (pass) break;
+        m = cap = j;
+        bw_uv(out, (uint64_t)m);
+        if (m == 0) return out->err ? -1 : 0;
+        if (!(buf = (int64_t *)malloc(sizeof(int64_t) * 3 * (size_t)m))) return -1;
+    }
+    int rc = 0;
+    for (int l = 0; l < 3 && rc == 0; l++) rc = enc_lane_int(out, buf + l * cap, NULL, 0, NULL, 1, m, 0, profile);
+    free(buf);
+    return rc == 0 ? 0 : -1;
+}
+
+/* The places of the block's places columns, into the block's schema bs as their scales (4.7). The two references of a
+   clamp are compared by their ticks: the one with fewer places takes the other's when its values fit. */
+static int block_places(AuraSchema *bs, const AuraColIn *cols, int64_t n_parent, int64_t n_child, int64_t p_off,
+                        int64_t c_off) {
+    uint8_t fit[AURA_MAX_COLUMNS] = {0}; /* 0: not a places column (a fit of 0 places cannot be raised either) */
+    for (uint32_t i = 0; i < bs->num_columns; i++) {
+        AuraColumn *sl = &bs->columns[i];
+        const int64_t n = sl->axis == 0 ? n_parent : n_child;
+        if (!col_has_places(sl) || n == 0) continue;
+        BlockPlaces bp;
+        if (plan_block_places(sl, &cols[i], sl->axis == 0 ? p_off : c_off, n, &bp) < 0) return -1;
+        sl->scale = bp.p;
+        fit[i] = bp.fit;
+    }
+    for (uint32_t i = 0; i < bs->num_columns; i++) {
+        const AuraColumn *sl = &bs->columns[i];
+        if (sl->pred_op != AURA_OP_CLAMP_HI && sl->pred_op != AURA_OP_CLAMP_LO) continue;
+        AuraColumn *a = &bs->columns[sl->ref_a], *b = &bs->columns[sl->ref_b];
+        if (a->logical.dec_scale != b->logical.dec_scale) continue;
+        if (a->scale < b->scale && b->scale <= fit[sl->ref_a]) a->scale = b->scale;
+        else if (b->scale < a->scale && a->scale <= fit[sl->ref_b]) b->scale = a->scale;
+    }
+    return 0;
+}
+
 /* A column with a text form (1.6): the rows whose text is not of the form (in->hi[k] = id + 1, the id into the
    column's dictionary): uv m; if m > 0: lane of m row gaps, lane of m ids */
 static int enc_text_exceptions(BufW *out, const AuraColIn *in, int64_t off, int64_t n, const uint8_t *nulls,
@@ -106,6 +166,8 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
                         const int64_t *const *group_counts,
                         const AuraColIn *cols, int64_t p_off, int64_t c_off,
                         BufW *out_block, int64_t *out_min_ts, int64_t *out_max_ts) {
+    const AuraSchema *fs = s; /* the file's schema; s is the block's, whose places columns have the block's scale (4.7) */
+    AuraSchema *bs = NULL;
     out_block->len = 0;
     out_block->err = 0;
     bw_uv(out_block, (uint64_t)n_parent);
@@ -144,6 +206,14 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
     FollowBlock *fol = NULL; /* the block's FOLLOW form of each column, allocated when there is one */
     int rc = AURA_ERR_NOMEM;
     if (!res_buf || !spc_buf || !ctx_buf) goto fail;
+    for (uint32_t i = 0; i < s->num_columns && !bs; i++) {
+        if (!col_has_places(&s->columns[i])) continue;
+        const size_t sz = offsetof(AuraSchema, columns) + sizeof(AuraColumn) * (size_t)s->num_columns;
+        if (!(bs = (AuraSchema *)malloc(sizeof(AuraSchema)))) goto fail;
+        memcpy(bs, s, sz);
+        if (block_places(bs, cols, n_parent, n_child, p_off, c_off) < 0) goto fail;
+        s = bs;
+    }
 
     /* Extract integer representations of all non-BYTES16 columns for this block */
     for (uint32_t i = 0; i < s->num_columns; i++) {
@@ -276,6 +346,7 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
         if (sl->phys_kind == AURA_KIND_BYTES16 || n == 0) continue;
+        if (col_has_places(&fs->columns[i])) bw_u8(out_block, sl->scale);
 
         if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i && col_i64[sl->cond_column]) {
             const int64_t *cv = col_i64[sl->cond_column];
@@ -542,7 +613,10 @@ static int encode_block(const AuraSchema *s, WBook *wb, AuraBookCounts *bcounts,
         if (op == AURA_OP_KEY_STATE) { lane_spc = spc_buf; lane_nsp = 3; } /* wipe, undo, same (as STATE) */
         if (enc_lane_hinted(out_block, res_buf, lane_spc, lane_nsp,
                             nctx > 1 ? ctx_buf : NULL, nctx, lane_n, allow_cp, s->profile, ih, oh) < 0) goto fail;
-        if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
+        if (col_has_places(&fs->columns[i])) {
+            if (enc_places_exceptions(out_block, &cols[i], off, n, xv, sl->logical.dec_scale - sl->scale, in_nulls,
+                                      s->profile) < 0) goto fail;
+        } else if ((sl->column_flags & AURA_COL_EXCEPTIONS) &&
             enc_exceptions(out_block, sl, &cols[i], off, n, xv, in_nulls, s->profile) < 0) goto fail;
     }
 
@@ -554,6 +628,6 @@ fail:
     free(lvl); free(tab); free(res2); free(res3); free(bk_cur); free(bk_prv); free(stamp);
     free(lane2.data); free(lane3.data);
     for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(state_res[sc]); free(state_spc[sc]); }
-    free(res_buf); free(spc_buf); free(ctx_buf); free(fol);
+    free(res_buf); free(spc_buf); free(ctx_buf); free(fol); free(bs);
     return rc;
 }

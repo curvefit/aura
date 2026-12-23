@@ -22,11 +22,24 @@ section 10). This release reads both.
   (byte mode 2, 8.3). Funding and liquidation files with raw JSON payloads went from 1.2–9.5x the size of their
   Parquet to 0.28–0.61x.
 
+### Format 1.3 (wire version 14)
+
+- **Decimals of many places:** a decimal column whose values need fewer places than its type has, and do not all fit
+  `int64` at the scale of the type, is stored at the places each block needs, with the rest of a value that needs more
+  as an exception (4.7). Values of 3 places in a `decimal(38, 18)` take the bytes of a `decimal(18, 3)`, give or take
+  a few.
+- **Scales above 18:** decimals of up to 76 places are written and read (values up to 128 bits, as before). A book's
+  price and quantity still need a scale of at most 18.
+
+A file gets the version byte 14 only when a column is stored so; every other file is as before, and this release reads
+versions 11 to 14.
+
 ### Writing and maintenance
 
 - **Values with many different numbers of places:** a lane that would need more than 192 escape classes with every
   decimal exponent used to be coded without any; the writer now keeps the exponents that save most (6.3). No change
   of format: every release that reads version 11 reads these lanes.
+
 - **Books in bounded memory:** with every role and column stated, `write_book` / `aura.BookWriter` / Rust `Book`
   write the book as its messages complete, holding the first rows (for the plan) and one message; a book whose
   roles are found holds at most 2^30 values and refuses more with what to state. `level_columns=` in Python;

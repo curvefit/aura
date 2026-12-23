@@ -173,7 +173,7 @@ class AuraError(RuntimeError):
 
 
 AURA_VERSION = 11  # Format 1.0 (wire version 11; AURA_VERSION in csrc/aura.h)
-AURA_VERSION_MAX = 13  # Format 1.2: a file that uses Format 1.1/1.2 features (AURA_VERSION_MAX in csrc/aura.h)
+AURA_VERSION_MAX = 14  # Format 1.3: a file that uses Format 1.1 to 1.3 features (AURA_VERSION_MAX in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -2246,7 +2246,7 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
                 "type": f.logical(i)[0],
                 "storage": name(1, int(sl.phys_kind)).decode(),
                 "decimals": None if sl.scale == 255 or sl.phys_kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64)
-                or (sl.phys_kind == AURA_KIND_INT64 and sl.scale == 0) else int(sl.scale),
+                or (sl.phys_kind == AURA_KIND_INT64 and sl.scale == sl.logical.dec_scale == 0) else int(sl.scale),
                 "nullable": bool(sl.column_flags & AURA_COL_NULLABLE),
                 "exceptions": bool(sl.column_flags & AURA_COL_EXCEPTIONS),
                 "level": "message" if sl.axis == 0 else "level",

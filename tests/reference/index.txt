@@ -38,6 +38,16 @@ col 64323536 decimal - plain - 0 32 76 3 0 - 0 688 768 - - - - 0
 aura types_decimals/file.aura
 expected input
 end
+case decimal_places write
+options 0 65536 1 decimal_places/plan.txt -
+input decimal_places/input.bin 128 4
+col 7072696365 decimal - plain - 0 16 38 18 0 - 10 0 2048 2048 16 - - 0
+col 717479 decimal - plain - 0 16 38 18 0 - 0 2064 2048 - - - - 0
+col 71756f7465 decimal - plain - 0 16 38 18 0 - 0 4112 2048 - - - - 0
+col 77696465 decimal - plain - 0 32 76 30 0 - 0 6160 4096 - - - - 0
+aura decimal_places/file.aura
+expected input
+end
 case types_times write
 options 0 65536 1 - -
 input types_times/input.bin 20 14

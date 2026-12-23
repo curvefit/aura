@@ -24,6 +24,11 @@ static inline int col_has_words(const AuraColumn *sl) {
     return sl->text_form != 0 || ((sl->column_flags & AURA_COL_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64);
 }
 
+/* A DECIMAL column stored at each block's own number of places (docs/SPEC.md 4.7): its scale is not its type's */
+static inline int col_has_places(const AuraColumn *sl) {
+    return sl->logical.type == AURA_T_DECIMAL && sl->scale != sl->logical.dec_scale;
+}
+
 static inline int64_t wadd(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t wdiff(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline uint64_t zz(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
@@ -104,6 +109,14 @@ static inline uint64_t u64_div_p10(uint64_t v, int s) {
     uint64_t d = P10U[s];
     uint64_t q = (uint64_t)(((unsigned __int128)v * rcp[s]) >> 64);
     return q + (v - q * d >= d);
+}
+
+/* 10^e for e in 0 .. 38 */
+typedef __int128 i128;
+typedef unsigned __int128 u128;
+static inline u128 p10_128(int e) { return e <= 19 ? (u128)P10U[e] : (u128)P10U[19] * P10U[e - 19]; }
+static inline i128 join128(int64_t lo, int64_t hi) {
+    return (i128)(((u128)(uint64_t)hi << 64) | (uint64_t)lo);
 }
 
 static uint64_t gcd64(uint64_t a, uint64_t b) {

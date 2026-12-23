@@ -529,6 +529,165 @@
    }
   },
   {
+   "name": "decimal_places",
+   "covers": [
+    "4.7",
+    "1.5",
+    "3.3"
+   ],
+   "why": "Format 1.3 (version 14): decimals of 18 and 30 places stored at the places each block needs (2, 5, 0 and 3), rests (a value off its grid, the largest and smallest value of 38 digits), nulls, and a PRODUCT of two such columns",
+   "call": "write",
+   "python_options": {
+    "plan": "plan.txt"
+   },
+   "core_options": {
+    "flags": 0,
+    "block_rows": 65536,
+    "profile": 1,
+    "description": null,
+    "meta": [],
+    "relations": [],
+    "plan": "plan.txt"
+   },
+   "rows": 128,
+   "columns": 4,
+   "file_rows": 128,
+   "blocks": 4,
+   "input": {
+    "rows": 128,
+    "blob": "decimal_places/input.bin",
+    "columns": [
+     {
+      "name": "price",
+      "type": {
+       "type": "decimal",
+       "width": 16,
+       "precision": 38,
+       "scale": 18
+      },
+      "null_count": 10,
+      "values": [
+       0,
+       2048
+      ],
+      "validity": [
+       2048,
+       16
+      ],
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "qty",
+      "type": {
+       "type": "decimal",
+       "width": 16,
+       "precision": 38,
+       "scale": 18
+      },
+      "null_count": 0,
+      "values": [
+       2064,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "quote",
+      "type": {
+       "type": "decimal",
+       "width": 16,
+       "precision": 38,
+       "scale": 18
+      },
+      "null_count": 0,
+      "values": [
+       4112,
+       2048
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     },
+     {
+      "name": "wide",
+      "type": {
+       "type": "decimal",
+       "width": 32,
+       "precision": 76,
+       "scale": 30
+      },
+      "null_count": 0,
+      "values": [
+       6160,
+       4096
+      ],
+      "validity": null,
+      "offsets": null,
+      "offset_width": null
+     }
+    ]
+   },
+   "expected": "input",
+   "files": {
+    "decimal_places/file.aura": {
+     "bytes": 3397,
+     "sha256": "d1a23f97a930add4720d7840c0a6329afe6d181eb7853c12cfe0e24d3a2ba492"
+    },
+    "decimal_places/input.bin": {
+     "bytes": 10256,
+     "sha256": "633fe03d46137bf180a33a1d27cbea76db64b479c5bdb03fb982d23b4591795b"
+    },
+    "decimal_places/plan.txt": {
+     "bytes": 384,
+     "sha256": "d1ac0b52f25887a72245e07471520f388924d13fb22a75965cffed3776af7aab"
+    }
+   },
+   "features": {
+    "version 14": 1,
+    "notes area": 1,
+    "notes line file": 1,
+    "notes line about": 1,
+    "notes line read": 1,
+    "notes line description": 1,
+    "notes line rows": 1,
+    "notes line columns": 1,
+    "notes line plan": 1,
+    "plan text": 1,
+    "profile default": 1,
+    "type decimal": 4,
+    "kind int64": 4,
+    "pred step": 1,
+    "ctx none": 4,
+    "flag nullable": 4,
+    "flag exceptions": 4,
+    "decimal width 16": 3,
+    "int64 decimal scale": 4,
+    "pred raw": 2,
+    "pred product": 1,
+    "decimal width 32": 1,
+    "blocks several": 1,
+    "places of a decimal column": 16,
+    "reference shift 0": 4,
+    "product with reference shift 0": 4,
+    "lane L_CDE": 20,
+    "CF_UNSIGNED": 8,
+    "CF_SUB2": 20,
+    "CODER_STATIC": 20,
+    "null lane": 8,
+    "exception section": 16,
+    "nulls in-band (special code)": 8,
+    "lane L_CONST": 7,
+    "CF_DECIMAL": 4,
+    "places that differ between blocks": 2,
+    "exceptions places": 2,
+    "CDE common divisor > 1": 2,
+    "lane L_RAW64": 3
+   }
+  },
+  {
    "name": "types_times",
    "covers": [
     "1.3",

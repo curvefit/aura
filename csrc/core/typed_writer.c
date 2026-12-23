@@ -72,7 +72,7 @@ static const char *lt_check(const AuraLogical *t) {
         if (t->dec_width != 4 && t->dec_width != 8 && t->dec_width != 16 && t->dec_width != 32)
             return "decimal width must be 4, 8, 16 or 32 bytes";
         if (t->dec_precision < 1 || t->dec_precision > 76) return "decimal precision must be 1 .. 76";
-        if (t->dec_scale > 18) return "decimal scale must be 0 .. 18 (Aura stores decimals as int64 ticks)";
+        if (t->dec_scale > 76) return "decimal scale must be 0 .. 76";
     } else if (t->dec_width || t->dec_precision || t->dec_scale) {
         return "decimal parameters on a type other than decimal";
     }
@@ -206,6 +206,7 @@ typedef struct {
     int16_t exact_scale;  /* FLOAT64: smallest exact scale of the sample (255 none); -1 not a candidate */
     int16_t stated_scale; /* AURA_REL_SCALE, or -1 */
     uint8_t has_null, has_nan, has_wide;
+    uint8_t places_fit;   /* a places column (4.7): the most places at which the sampled values fit int64 */
     /* text stored as numbers (1.6): AuraColumn's text_* fields */
     uint8_t text_form, text_arg, text_ndig, text_pos[18], text_lit[64];
 } TPlan;
@@ -1691,7 +1692,8 @@ static int stage_number(const TypedIn *t, uint32_t i, int64_t r, double *out) {
     if (ty->type == AURA_T_DECIMAL) {
         int64_t lo, hi;
         in_dec(s->data, r, ty->dec_width, &lo, &hi);
-        *out = (double)lo;
+        /* a places column (4.7): ticks of the planned places */
+        *out = t->plan[i].scale == ty->dec_scale ? (double)lo : (double)join128(lo, hi) / P10D[ty->dec_scale - t->plan[i].scale];
         return 1;
     }
     if (t->plan[i].text_form == AURA_TEXT_INT || t->plan[i].text_form == AURA_TEXT_TEMPLATE) {
@@ -1803,7 +1805,7 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
         if (p->kind == AURA_KIND_BOOL || p->kind == AURA_KIND_STR || p->kind == AURA_KIND_BYTES16) { tier[i] = 1; continue; }
         int bits = ty == AURA_T_FLOAT16 || (p->flags & AURA_COL_F32) || p->scale == 255;
         tier[i] = bits ? 3 : 2;
-        if (bits || p->has_wide || n == 0) continue;
+        if (bits || (p->has_wide && p->scale == t->types[i].dec_scale) || n == 0) continue;
         int64_t m = 0;
         double *v = sv + (size_t)i * ORDER_SAMPLE;
         uint8_t *o = ok + (size_t)i * ORDER_SAMPLE;
@@ -1861,6 +1863,42 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
     return AURA_OK;
 }
 
+/* A decimal column whose values leave int64 at its type's scale, or may in a later row, or whose type has more than
+   18 places: stored at each block's own places (4.7) when its values need fewer places than the type has. The scale
+   is the places of the sample, which the planner's candidates see. */
+static int plan_decimal_places(TypedIn *t, uint32_t i, int64_t n) {
+    const AuraLogical *ty = &t->types[i];
+    const TStage *s = &t->st[i];
+    TPlan *p = &t->plan[i];
+    int64_t lo[PLACES_SAMPLE], hi[PLACES_SAMPLE], m = 0;
+    for (int64_t q = 0; q < n && q < PLACES_SAMPLE; q++) {
+        const int64_t r = places_row(q, n);
+        if (s->nulls && s->nulls[r]) continue;
+        in_dec(s->data, r, ty->dec_width, &lo[m], &hi[m]);
+        m++;
+    }
+    BlockPlaces bp;
+    if (plan_places(lo, hi, m, n, ty->dec_scale, AURA_OP_AUTO, &bp) < 0) return AURA_ERR_NOMEM;
+    const int places = bp.p < 18 ? bp.p : 18;
+    if (places == ty->dec_scale) return AURA_OK;
+    p->scale = (uint8_t)places;
+    p->places_fit = bp.fit < 18 ? bp.fit : 18;
+    p->flags |= AURA_COL_EXCEPTIONS;
+    return AURA_OK;
+}
+
+/* Places columns of one type scale get one scale, the largest of theirs, where their values fit: the planner compares
+   the ticks of two columns (a high from an open and a close), as plan_harmonize does for doubles. */
+static void harmonize_places(TypedIn *t) {
+#define IS_PLACES(c) (t->types[c].type == AURA_T_DECIMAL && t->plan[c].scale != t->types[c].dec_scale)
+    uint8_t most[77] = {0}; /* by type scale */
+    for (uint32_t i = 0; i < t->n; i++)
+        if (IS_PLACES(i) && t->plan[i].scale > most[t->types[i].dec_scale]) most[t->types[i].dec_scale] = t->plan[i].scale;
+    for (uint32_t i = 0; i < t->n; i++)
+        if (IS_PLACES(i) && most[t->types[i].dec_scale] <= t->plan[i].places_fit) t->plan[i].scale = most[t->types[i].dec_scale];
+#undef IS_PLACES
+}
+
 /* The representation step of caller column i on its first n staged rows (1.5); is_time: it is the time column */
 static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time) {
     const AuraLogical *ty = &t->types[i];
@@ -1897,6 +1935,8 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
         }
         /* values beyond int64 (in the sample, or possible later: precision above 18 digits) are exceptions */
         if (p->has_wide || (more && ty->dec_precision > 18)) p->flags |= AURA_COL_EXCEPTIONS;
+        if (ty->dec_scale > 0 && ((p->flags & AURA_COL_EXCEPTIONS) || ty->dec_scale > 18) && !is_time &&
+            plan_decimal_places(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
         break;
     case AURA_T_TIMESTAMP: case AURA_T_DATE32: case AURA_T_DATE64:
         p->kind = AURA_KIND_INT64;
@@ -2034,6 +2074,7 @@ static int typed_plan(AuraWriter *w, int64_t n, int more) {
             for (uint32_t i = 0; i < t->n; i++) t->perm[i] = i; /* the caller's order */
         } else {
             plan_harmonize(t, n, more, ts);
+            harmonize_places(t);
             rc = plan_order(t, n, ts);
             if (rc != AURA_OK) return terr(rc, "out of memory");
         }

@@ -217,6 +217,32 @@ def _scales(n: int, seed: int) -> bytes:
     return data
 
 
+def _places(n: int, seed: int) -> pa.Table:
+    """Decimals of 18, 20 and 30 places stored at the places each block needs (docs/SPEC.md 4.7): places that change
+    along the rows and from value to value, values off the grid, beyond int64 at every scale, and nulls."""
+    rng = np.random.default_rng(seed)
+
+    def col(ticks, places, scale: int, bits: int, nulls=None) -> pa.Array:
+        v = [int(t) * 10 ** (scale - int(p)) for t, p in zip(ticks, places)]
+        for k in rng.choice(n, n // 200 + 1, replace=False):
+            v[k] = [v[k] + 1, 10**37 + int(k), -(10**36) - 1, 0][k % 4]
+        raw = b"".join((x & ((1 << bits) - 1)).to_bytes(bits // 8, "little") for x in v)
+        valid = None if nulls is None else pa.py_buffer(np.packbits(~nulls, bitorder="little").tobytes())
+        t = pa.decimal128(38, scale) if bits == 128 else pa.decimal256(76, scale)
+        return pa.Array.from_buffers(t, n, [valid, pa.py_buffer(raw)])
+
+    price = 1_000_000 + np.cumsum(rng.integers(-60, 61, n))
+    by_row = np.array([2, 5, 0, 8])[np.arange(n) * 4 // n]
+    mixed = np.array([0, 1, 2, 2, 2, 3, 5, 8])[rng.integers(0, 8, n)]
+    return pa.table({
+        "price": col(price, by_row, 18, 128),
+        "near": col(price + rng.integers(0, 3, n), by_row, 18, 256),
+        "size": col(rng.integers(1, 10**7, n), mixed, 18, 128, rng.random(n) < 0.1),
+        "signed": col(rng.integers(-(10**7), 10**7, n), mixed, 20, 128),
+        "fine": col(rng.integers(-(10**5), 10**5, n), np.full(n, 4), 30, 256),
+    })
+
+
 def _lane_mix(rng: np.random.Generator, n: int, dict_vals: list, p_dict: float, p_copy: float, wide: bool) -> np.ndarray:
     """Items drawn from a skewed dictionary, short-distance repeats, and escapes (some beyond 56 bits)"""
     hi = np.where(wide & (rng.random(n) < 0.3), 1 << 62, 1 << 40)
@@ -360,6 +386,7 @@ def cases() -> dict[str, bytes]:
     out["trades"] = aura.write_bytes(_trades(n, 13))
     out["quotes"] = aura.write_bytes(_quotes(n, 14))
     out["scales"] = _scales(70_001, 15)
+    out["decimal_places"] = aura.write_bytes(_places(20_000, 16), block_size=4096)
     out["texts"] = aura.write_bytes(_texts(70_003, 16), block_size=16_384)
     for name in LANES:
         out[f"lane_{name}"] = lane_case(name)[0]

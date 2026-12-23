@@ -176,7 +176,7 @@ def test_open_refuses_bad_columns_and_options_with_a_message():
         ([_spec("x" * 64, 5)], {}, -10, "too long"),
         ([_spec("a", 24)], {}, -10, "unknown logical type"),
         ([_spec("a", 13, dec_width=3, dec_precision=5)], {}, -10, "decimal width"),
-        ([_spec("a", 13, dec_width=8, dec_precision=18, dec_scale=19)], {}, -10, "scale must be 0 .. 18"),
+        ([_spec("a", 13, dec_width=8, dec_precision=18, dec_scale=77)], {}, -10, "scale must be 0 .. 76"),
         ([_spec("a", 14, unit=4)], {}, -10, "unknown unit"),
         ([_spec("a", 5, tz=b"UTC")], {}, -10, "time zone on a type other than timestamp"),
         ([_spec("a", 5, hold=1)], {}, -10, "large and view"),

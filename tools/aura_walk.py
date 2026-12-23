@@ -297,7 +297,7 @@ def walk(data: bytes) -> dict[str, Any]:
     if top.take(4) != b"AURA":
         raise WalkError("magic")
     ver = top.u8()
-    if ver not in (11, 12, 13):  # Format 1.0, 1.1, and 1.2 (docs/SPEC.md 10)
+    if ver not in (11, 12, 13, 14):  # Format 1.0, 1.1, 1.2 and 1.3 (docs/SPEC.md 10)
         raise WalkError(f"version {ver}")
     if ver >= 12:
         w.add(f"version {ver}")
@@ -370,6 +370,12 @@ def walk(data: bytes) -> dict[str, Any]:
         c["kind"], c["axis"], c["scale"], c["flags"], c["pred"] = h.u8(), h.u8(), h.u8(), h.u8(), h.u8()
         if (c["flags"] & 0x80) and ver < 13:
             raise WalkError(f"column {c['name']}: key_stats requires version >= 13")
+        if "dec_scale" in c:
+            if ver < 14:
+                raise WalkError(f"column {c['name']}: a places column requires version >= 14")
+            if not c["scale"] < c["dec_scale"] <= 76 or not c["flags"] & 0x20:
+                raise WalkError(f"column {c['name']}: a places column of scale {c['scale']}, type scale "
+                                f"{c['dec_scale']}, flags {c['flags']:#x}")
         c["param"] = h.u8() if c["pred"] in (15, 16) else None
         c["ref_a"], c["ref_b"], c["ctx"], c["ctx_column"], c["cond"], c["role"] = \
             h.u16(), h.u16(), h.u8(), h.u16(), h.u16(), h.u8()
@@ -380,6 +386,8 @@ def walk(data: bytes) -> dict[str, Any]:
         d: dict[str, Any] = {"name": h.take(h.uv()).decode("utf-8", "replace"), "position": h.uv()}
         d["type"] = t = h.u8()
         _type_params(h, t, d)
+        if "dec_scale" in d:
+            raise WalkError(f"derived {d['name']}: a places column")
         raw_dhold = h.u8()
         d["hold"] = raw_dhold & 0x7F
         d["not_null"] = bool(raw_dhold & 0x80)
@@ -631,6 +639,9 @@ def _type_params(h: R, t: int, c: dict[str, Any]) -> None:
         c["unit"] = h.u8()
     elif t == 13:
         c["dec_width"], c["dec_precision"] = h.u8(), h.u8()
+        if c["dec_width"] & 0x80:  # a places column (4.7)
+            c["dec_width"] &= 0x7F
+            c["dec_scale"] = h.u8()
     elif t == 22:
         c["fixed_width"] = h.uv()
 
@@ -688,11 +699,20 @@ def _block(w: Walk, r: R, sc: dict[str, Any], ladder: int | None, states: list[i
         if len(states) > 1:
             w.add("book several STATE columns")
     follow_form: dict[int, int] = {}
+    places: dict[int, set[int]] = sc.setdefault("places", {})
     n_of = [C if c["axis"] else P for c in cols]
     for c in cols:
         i, n, op = c["i"], n_of[c["i"]], c["pred"]
         if c["kind"] == 3 or n == 0:
             continue
+        if "dec_scale" in c:
+            p = r.u8()
+            if p > c["dec_scale"] or c["dec_scale"] - p > 38:
+                raise WalkError(f"{r.what}: {p} places of {c['name']}")
+            places.setdefault(i, set()).add(p)
+            w.add("places of a decimal column")
+            if len(places[i]) == 2:
+                w.add("places that differ between blocks")
         if c["flags"] & 0x04:
             of = r.u8()
             if of > 2 or (of & 1 and not c["flags"] & 0x08):
@@ -779,7 +799,8 @@ def _block(w: Walk, r: R, sc: dict[str, Any], ladder: int | None, states: list[i
         w.lane(r, nct, what)
         if fl & 0x20:
             _exceptions(w, r, 2 if (c["kind"] == 1 or c["text_form"]) else 3, what,
-                        "float64" if c["kind"] == 1 else ("text" if c["text_form"] else "int64"))
+                        "float64" if c["kind"] == 1 else ("text" if c["text_form"] else
+                                                          "places" if "dec_scale" in c else "int64"))
     r.done()
 
 

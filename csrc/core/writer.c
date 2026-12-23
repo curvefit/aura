@@ -708,13 +708,18 @@ static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
 }
 
 /* The caller's position and logical type of a column (docs/SPEC.md 3.3): position, type, the type's
-   parameters, the holding hint. A decimal's scale is the column's scale field. */
-static void bw_logical_type(BufW *hw, const AuraLogical *lg) {
+   parameters, the holding hint. A decimal's scale is the column's scale field; a places column (4.7) sets bit 0x80 of
+   the width and states its type's scale. */
+static void bw_logical_type(BufW *hw, const AuraLogical *lg, int places) {
     bw_u8(hw, lg->type);
     switch (lg->type) {
     case AURA_T_TIMESTAMP: bw_u8(hw, lg->unit); bw_str(hw, lg->tz); break;
     case AURA_T_TIME32: case AURA_T_TIME64: case AURA_T_DURATION: bw_u8(hw, lg->unit); break;
-    case AURA_T_DECIMAL: bw_u8(hw, lg->dec_width); bw_u8(hw, lg->dec_precision); break;
+    case AURA_T_DECIMAL:
+        bw_u8(hw, (uint8_t)(lg->dec_width | (places ? AURA_DEC_PLACES : 0)));
+        bw_u8(hw, lg->dec_precision);
+        if (places) bw_u8(hw, lg->dec_scale);
+        break;
     case AURA_T_FIXED_BINARY: bw_uv(hw, lg->fixed_width); break;
     default: break;
     }
@@ -724,7 +729,7 @@ static void bw_logical_type(BufW *hw, const AuraLogical *lg) {
 
 static void bw_logical(BufW *hw, const AuraColumn *sl) {
     bw_uv(hw, sl->position);
-    bw_logical_type(hw, &sl->logical);
+    bw_logical_type(hw, &sl->logical, col_has_places(sl));
     /* text stored as numbers (1.6): the form and its parameters */
     bw_u8(hw, sl->text_form);
     if (sl->text_form == AURA_TEXT_TEMPLATE) {
@@ -781,7 +786,7 @@ static void bw_header(BufW *hw, const AuraSchema *s, const AuraDerived *derived,
         const AuraDerived *e = &derived[k];
         bw_str(hw, e->name);
         bw_uv(hw, e->position);
-        bw_logical_type(hw, &e->logical);
+        bw_logical_type(hw, &e->logical, 0);
         bw_u8(hw, e->role);
         if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
             for (int v = 0; v < 2; v++) { bw_uv(hw, e->value_len[v]); bw_bytes(hw, e->value[v], e->value_len[v]); }

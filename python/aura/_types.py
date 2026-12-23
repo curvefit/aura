@@ -300,8 +300,8 @@ def _from_arrow(name: str, col: Any) -> Column:
         v = v.fill_null(0) if nulls is not None else v
         return Column(name, logical, np.ascontiguousarray(v.to_numpy(zero_copy_only=False)).astype(np.int64), nulls)
     if types.is_decimal(t):
-        if t.scale < 0 or t.scale > 18:
-            raise AuraTypeError(f"column {name!r}: {t} has a scale outside 0..18, which Aura cannot store")
+        if t.scale < 0:
+            raise AuraTypeError(f"column {name!r}: {t} has a negative scale, which Aura cannot store")
         if t.byte_width < 16:  # decimal32 / decimal64: widen, the logical type keeps the original width
             col = col.cast(pa.decimal128(t.precision, t.scale))
         width = col.type.byte_width // 8
@@ -530,8 +530,8 @@ def _arrow_type_spec(name: str, t: Any) -> AuraLogicalC:
         vt = t.value_type
         if not (pa.types.is_string(vt) or pa.types.is_large_string(vt) or pa.types.is_binary(vt) or pa.types.is_large_binary(vt)):
             outer, t = _arrow_type_string(t), vt
-    if pa.types.is_decimal(t) and (t.scale < 0 or t.scale > 18):
-        raise AuraTypeError(f"column {name!r}: {t} has a scale outside 0..18, which Aura cannot store")
+    if pa.types.is_decimal(t) and t.scale < 0:
+        raise AuraTypeError(f"column {name!r}: {t} has a negative scale, which Aura cannot store")
     if isinstance(t, pa.BaseExtensionType) or pa.types.is_nested(t):
         hint = "flatten it first (pyarrow: table.flatten())" if pa.types.is_struct(t) else \
             "store it as separate columns or serialise it to a string/binary column"
