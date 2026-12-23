@@ -685,7 +685,8 @@ new file, by the same means as 3.12, and reports what it kept and dropped. It ne
   computed again. Text columns need their dictionaries, which are written last: when the trailer still names a
   dictionary section whose records hold, it is used; otherwise, for an unfinished temporary file whose writer wrote a
   sibling hidden dictionary journal (`<tmp>.dict`, flushed with CRC-checked delta records before each block and
-  deleted on finish or close; a writer whose dictionary outgrows its text memory reads the older entries back from it),
+  deleted on finish or close; a writer whose dictionary outgrows its text memory reads the older entries back from it and
+  fails when one is not what it wrote),
   `aura_repair` recovers the dictionaries from the journal's valid records; else a file
   with text columns is refused, naming them;
 - a book whose kept blocks hold a message without levels gets `AURA_BOOK_EMPTY_ROWS` (a killed writer may not have

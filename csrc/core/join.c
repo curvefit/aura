@@ -67,7 +67,7 @@ static int writer_add_block(AuraWriter *w, const uint8_t *p, uint64_t len, const
     }
     if ((rc = writer_log_dicts(w)) != AURA_OK) return rc;
     if ((rc = writer_emit_bytes(w, p, (int64_t)len)) != AURA_OK) return rc;
-    if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
+    if (w->fp && fflush(w->fp) != 0) return write_err(w);
     w->tot_parent += src->parent_rows;
     w->tot_child  += src->child_rows;
     return AURA_OK;
@@ -534,7 +534,8 @@ static int join_text_form_to_str(AuraWriter *w, uint32_t ti, const AuraFile *f, 
         const int64_t base = offs[r];
         for (int64_t q = r; q <= e; q++) roffs[q - r] = offs[q] - base;
         rc = aura_writer_intern(w, ti, buf + base, roffs, e - r, ids + r);
-        if (rc != AURA_OK) rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", w->schema.columns[ti].name);
+        if (rc != AURA_OK && rc != AURA_ERR_IO)
+            rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", w->schema.columns[ti].name);
         r = e;
     }
     free(offs); free(roffs); free(buf);
@@ -644,7 +645,8 @@ static int join_recode_block(AuraWriter *w, const AuraFile *f, int64_t b, const 
         rc = aura_writer_write_batch(w, np, nc, ts->num_groups ? (const int64_t *const *)gc : NULL, cin);
         w->batch_ends_block = 0;
         if (rc == AURA_OK && w->st_p) rc = writer_flush_stage(w, 1);
-        if (rc != AURA_OK) rc = terr(rc, "cannot code block %lld again: %s", (long long)b, aura_strerror(rc));
+        if (rc != AURA_OK && rc != AURA_ERR_IO) /* which has said why */
+            rc = terr(rc, "cannot code block %lld again: %s", (long long)b, aura_strerror(rc));
     }
 done:
     for (uint32_t i = 0; outs && i < fs->num_columns; i++) { free(outs[i].data); free(outs[i].nulls); free(outs[i].hi); }
@@ -742,7 +744,7 @@ int aura_join(const char *out_path, const char *const *in_paths, uint32_t n_in, 
             if (!ids) { rc = terr(AURA_ERR_NOMEM, "out of memory"); break; }
             if ((rc = aura_writer_intern(w, i, bytes, offs, cnt, ids)) != AURA_OK) {
                 free(ids);
-                rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", tc->name);
+                if (rc != AURA_ERR_IO) rc = terr(rc, "cannot join: the merged dictionary of column '%s' is too large", tc->name);
                 break;
             }
             int identity = 1;

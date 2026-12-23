@@ -2296,7 +2296,7 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
     if (ty->type == AURA_T_NULL) { memset(t->cv_buf[j], 0, (size_t)n); return AURA_OK; }
     if (sl->text_form) {
         rc = typed_text_form(w, j, a, ty, j0, n);
-        if (rc != AURA_OK) return terr(rc, "column '%s': cannot add its strings", nm);
+        if (rc != AURA_OK) return rc == AURA_ERR_IO ? rc : terr(rc, "column '%s': cannot add its strings", nm);
         cin[j].hi = t->cv_hi[j];
         return AURA_OK;
     }
@@ -2309,7 +2309,7 @@ static int convert_column(AuraWriter *w, uint32_t j, const AuraArrayIn *a, const
         for (int64_t r = 0; r < n; r++) if (nl[r]) memset(o + 16 * r, 0, 16);
     } else if (sl->phys_kind == AURA_KIND_STR) {
         rc = typed_intern(w, j, a, ty, j0, n, (int32_t *)t->cv_buf[j]);
-        if (rc != AURA_OK) return terr(rc, "column '%s': cannot add its strings", nm);
+        if (rc != AURA_OK) return rc == AURA_ERR_IO ? rc : terr(rc, "column '%s': cannot add its strings", nm);
     } else if (sl->phys_kind == AURA_KIND_FLOAT64 && sl->scale != 255) {
         double *o = (double *)t->cv_buf[j], p10 = P10D[sl->scale];
         int f32 = ty->type == AURA_T_FLOAT32;
@@ -2389,6 +2389,12 @@ static int64_t staged_text(const TypedIn *t, uint32_t lo, uint32_t hi, int64_t r
     return sum;
 }
 
+/* An error of the container writer: an I/O error has said what failed and why, the others are told by their code */
+static int coding_err(int rc, const char *what) {
+    if (rc == AURA_ERR_IO && g_last_error[0]) return rc;
+    return terr(rc, "%s: %s", what, aura_strerror(rc));
+}
+
 /* How many of rows [r0, r0 + n) come up to and with the one that brings the text, `have` bytes before them, to `most`:
    n when none does (*full 0) */
 static int64_t text_rows(const TypedIn *t, const AuraArrayIn *cols, int64_t r0, int64_t n, int64_t have, int64_t most,
@@ -2433,7 +2439,7 @@ static int typed_feed_chunk_ex(AuraWriter *w, const AuraArrayIn *cols, int64_t r
     }
     if (rc == AURA_OK) {
         rc = aura_writer_write_batch(w, n, 0, NULL, cin);
-        if (rc != AURA_OK) terr(rc, "cannot code the rows: %s", aura_strerror(rc));
+        if (rc != AURA_OK) coding_err(rc, "cannot code the rows");
     }
     free(cin);
     return rc;

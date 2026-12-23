@@ -58,6 +58,7 @@ section 10). This release reads both.
 
 ### Fixed
 
+- A write that ran out of disk said "I/O error" at some places; it says which file and what the system said.
 - The Rust port changed some Parquet columns and printed `verified=true`: durations and `date64` came back as `int64`, a
   timestamp in seconds lost its zone, an INT96 timestamp beyond 64-bit nanoseconds became another date. They come back
   as pyarrow reads them from the source; such an INT96 value is refused. `null` and UUID columns and dictionaries of

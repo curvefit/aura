@@ -175,6 +175,44 @@ def test_a_dictionary_kept_in_the_journal_is_coded_as_one_in_memory(tmp_path, te
     assert [p.name for p in tmp_path.iterdir()] == ["a.aura"]
 
 
+def test_a_journal_damaged_during_the_write_fails_it(tmp_path, text_memory):
+    # one byte of a value that is in the journal only: the file was written with it, and read back without an error
+    t = long_text(600, 8192).select(["text"])
+    text_memory(1 << 20)
+    w = aura.Writer(str(tmp_path / "a.aura"))
+    try:
+        w.write(t.slice(0, 400))
+        journal = next(p for p in tmp_path.iterdir() if p.name.endswith(".dict"))
+        value = t["text"][3].as_py().encode()
+        with open(journal, "r+b") as f:
+            at = f.read().index(value) + 5000
+            f.seek(at)
+            old = f.read(1)
+            f.seek(at)
+            f.write(b"~")
+        assert old != b"~"
+        with pytest.raises((OSError, aura.AuraError), match="journal was damaged"):
+            w.write(t.slice(400))
+            w.finish()
+    finally:
+        w.close()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no limit on the size of a file")
+def test_a_full_disk_is_named(tmp_path):
+    import resource
+
+    was = resource.getrlimit(resource.RLIMIT_FSIZE)  # Python ignores the signal, so a write past it is an error
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, was[1]))
+    try:
+        with pytest.raises(OSError, match="cannot write.*File too large"):
+            aura.write(str(tmp_path / "a.aura"), long_text(600, 8192))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, was)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_a_block_ends_with_its_text(text_memory):
     # a quarter of the text memory or a row more, whatever the batches were; without long texts nothing changes
     t = long_text(600, 4096)

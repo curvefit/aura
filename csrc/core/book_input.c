@@ -1215,7 +1215,7 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
         w->batch_ends_block = !stream && m1 < m;
         rc = aura_writer_write_batch(w, nm, nc, g, cin);
         w->batch_ends_block = 0;
-        if (rc != AURA_OK) { rc = terr(rc, "cannot code the book: %s", aura_strerror(rc)); break; }
+        if (rc != AURA_OK) { rc = coding_err(rc, "cannot code the book"); break; }
         m0 = m1;
         c0 = c1;
     }
@@ -3472,7 +3472,7 @@ static int book_grouped_feed_arrays(AuraWriter *w, const AuraArrayIn *sa, int64_
         w->batch_ends_block = !stream && m1 < m;
         rc = aura_writer_write_batch(w, nm, nc, g, cin);
         w->batch_ends_block = 0;
-        if (rc != AURA_OK) { rc = terr(rc, "cannot code the book: %s", aura_strerror(rc)); break; }
+        if (rc != AURA_OK) { rc = coding_err(rc, "cannot code the book"); break; }
         m0 = m1;
         c0 = c1;
     }

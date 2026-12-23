@@ -379,7 +379,7 @@ Memory stays bounded as below: a block holds at most `max(4 * block size, 262144
 
 The restored file has the columns, types, field metadata and rows, in order, that Arrow C++ (pyarrow) reads from the
 source, and the source's footer key-values, sorted by key. It has its own row groups (up to 1,048,576 rows, fewer when
-their encoded columns reach 256 MB), pages, encodings and codec.
+their encoded columns reach 256 MB or their values 1 GiB), pages, encodings and codec.
 
 - What only the embedded Arrow schema (`ARROW:schema`) says comes back with it: a duration, the zone of a timestamp, a
   dictionary of text or binary (stored as its values, in Aura and in the hash), a UUID or JSON extension type.
@@ -413,7 +413,9 @@ the file. The hash wants a column's whole validity bitmap before its values, so 
 each column in one pass, or two when it has nulls. Long texts are bounded in bytes: a batch is about 32 MiB, a block
 ends when its rows hold 64 MiB of text, and a dictionary of more than 256 MiB is kept in files beside the output while
 the command runs (when it writes `.aura`, its journal, and when it reads `.aura`, a scratch file without a name, each as
-large as the column's distinct values; on Windows the reading side keeps it in memory). A row takes as many child rows as its longest list has items, in the
+large as the column's distinct values; on Windows the reading side keeps it in memory). At its peak a port needs room
+beside the output for the output itself, the distinct values of its text columns, and a second coded copy of such a
+large dictionary: 328 MB of random text that became a file of 260 MB took 847 MB. A row takes as many child rows as its longest list has items, in the
 columns of every list. Many list columns that are filled on different rows cost little in the file, where the padding is
 nulls, but the port holds the padded rows of a batch: 60 columns with 5 million integers in all, each filled on rows of
 its own (a Parquet file of 3.7 MB), took 2.3 GB.
