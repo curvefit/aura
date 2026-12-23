@@ -13,10 +13,10 @@ static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, int64_t *
     if (r->err || nseq > (uint64_t)clen / DICT_LZ_MIN) return AURA_ERR_CORRUPT;
     const int64_t ns = (int64_t)nseq, need = 3 * ns + 1;
     if (need > *cap) {
-        int64_t *nb = (int64_t *)realloc(*buf, sizeof(int64_t) * (size_t)(need > clen ? need : clen));
+        int64_t *nb = (int64_t *)realloc(*buf, sizeof(int64_t) * (size_t)need);
         if (!nb) return AURA_ERR_NOMEM;
         *buf = nb;
-        *cap = need > clen ? need : clen;
+        *cap = need;
     }
     int64_t *ll = *buf, *ml = ll + ns + 1, *of = ml + ns;
     if (dec_lane_int(r, ll, NULL, 0, NULL, 1, ns + 1, NULL) < 0 || dec_lane_int(r, ml, NULL, 0, NULL, 1, ns, NULL) < 0 ||
@@ -72,10 +72,21 @@ static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, int64_t *
     return rc;
 }
 
-static int rdict_decode(RDict *d) {
-    int64_t count = d->count, total = d->total;
+/* Decoded bytes of a scratch file written between two drops of its mapping from the process's memory */
+#define SCRATCH_STEP (INT64_C(64) << 20)
+
+/* beside: the file whose folder takes the bytes of the dictionary in a scratch file, NULL to keep them in memory */
+static int rdict_decode(RDict *d, const char *beside) {
+    int64_t count = d->count, total = d->total, dropped = 0;
     int64_t *offs = (int64_t *)malloc(sizeof(int64_t) * (size_t)(count + 1));
-    uint8_t *arena = (uint8_t *)malloc((size_t)(total ? total : 1));
+    uint8_t *arena = NULL;
+    int scratch = 0;
+    if (beside && aura_os_scratch_map(beside, total, &arena) == AURA_OK) scratch = 1;
+    else if (beside && errno != ENOTSUP) {
+        free(offs);
+        return terr(AURA_ERR_IO, "cannot keep the %lld bytes of a text column in a scratch file beside '%s': %s",
+                    (long long)total, beside, strerror(errno));
+    } else arena = (uint8_t *)malloc((size_t)(total ? total : 1));
     int64_t *pre = NULL, *len = NULL, *bv = NULL;
     int64_t bv_cap = 0;
     int rc = AURA_ERR_NOMEM;
@@ -91,6 +102,7 @@ static int rdict_decode(RDict *d) {
     BufR r = {d->body, d->body + d->body_len, 0};
     int64_t done = 0, used = 0;
     while (done < count) {
+        if (scratch && used - dropped >= SCRATCH_STEP) { aura_os_scratch_drop(arena, total); dropped = used; }
         uint64_t n = br_uv(&r);
         uint8_t mode = br_u8(&r);
         if (r.err || n == 0 || n > DICT_CHUNK_MAX || n > (uint64_t)(count - done) || mode > (d->lz_ok ? 2 : 1)) goto fail;
@@ -149,12 +161,20 @@ static int rdict_decode(RDict *d) {
     free(pre); free(len); free(bv);
     d->offs  = offs;
     d->bytes = arena;
+    d->scratch = (uint8_t)scratch;
+    if (scratch) aura_os_scratch_drop(arena, total);
     return AURA_OK;
 
 fail:
-    free(offs); free(arena);
+    free(offs);
+    if (scratch) aura_os_scratch_unmap(arena, total); else free(arena);
     free(pre); free(len); free(bv);
     return rc;
+}
+
+static void rdict_free(RDict *d) {
+    free(d->offs);
+    if (d->scratch) aura_os_scratch_unmap(d->bytes, d->total); else free(d->bytes);
 }
 
 /* The fields bw_logical writes (writer.c); ranges are checked by validate_schema */
@@ -728,7 +748,8 @@ void aura_file_close(AuraFile *f) {
     if (f->is_mmap && f->data) aura_os_munmap_ro(f->data, f->len);
     free(f->blocks);
     for (uint32_t m = 0; m < f->nmeta; m++) { free(f->meta[m].key); free(f->meta[m].val); }
-    for (uint32_t i = 0; f->dicts && i < f->schema.num_columns; i++) { free(f->dicts[i].offs); free(f->dicts[i].bytes); }
+    for (uint32_t i = 0; f->dicts && i < f->schema.num_columns; i++) { rdict_free(&f->dicts[i]); }
+    free(f->spill_beside);
     free(f->dicts);
     free(f->str_count);
     free(f->deps_mask);
@@ -763,6 +784,18 @@ uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx) {
     return (f && column_idx < f->schema.num_columns) ? (uint32_t)f->dicts[column_idx].count : 0;
 }
 
+int aura_file_spill(AuraFile *f, const char *beside) {
+    if (!f || !beside) return AURA_ERR_ARGS;
+    const size_t n = strlen(beside) + 1;
+    char *p = (char *)malloc(n);
+    if (!p) return AURA_ERR_NOMEM;
+    memcpy(p, beside, n);
+    free(f->spill_beside);
+    f->spill_beside = p;
+    f->spill_over = text_memory();
+    return AURA_OK;
+}
+
 /* Decode a dictionary once; double-checked under the file's mutex so concurrent readers share one decode.
    The AuraFile is logically const: only this lazily filled cache is written. */
 static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
@@ -773,7 +806,8 @@ static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
         aura_mutex_lock(&f->dict_mu);
         st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
         if (st == 0) {
-            int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d);
+            int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC
+                     : rdict_decode(d, f->spill_beside && d->total > f->spill_over ? f->spill_beside : NULL);
             st = (rc == AURA_OK) ? 1 : rc;
             __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
         }

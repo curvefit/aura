@@ -1116,7 +1116,8 @@ fn port_parquet_file(input: &Path, output: &Path, opts: &PortOptions) -> Result<
     let ported = parquet_io::port_parquet(input, source, input.to_str(), &mut w, levels, threads)?;
     w.finish()?;
     let acan = ported.acan;
-    parquet_io::verify_port(&File::open(output)?, ported, threads)?;
+    let written = File::open(output)?.spill_beside(output)?;
+    parquet_io::verify_port(&written, ported, threads)?;
     let len = fs::metadata(output).map_err(|e| Error::io("cannot read", output, e))?;
     Ok(PortReport {
         source_kind: SourceKind::Columnar,
@@ -1257,6 +1258,7 @@ pub fn revert_file(
     let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
     if opts.target_format.as_deref().is_some_and(is_parquet_target) {
+        let file = file.spill_beside(output)?;
         let _limit = ThreadLimit::new(opts.threads);
         let threads = thread_count(opts.threads);
         let write_err = |e| Error::io("cannot write", output, e);

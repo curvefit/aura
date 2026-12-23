@@ -1,15 +1,15 @@
 //! Tier 3b Parquet / tparquet lossless port + schema/metadata-preserving revert with `ACAN1`
 //! canonical content hash verification (enabled via `--features parquet`).
 //!
-//! Memory is bounded by the row group and block sizes, never by the file: rows move in batches of about
-//! [`BATCH_BYTES`], and the hash, which wants a column's whole validity bitmap before its values, reads the table
-//! column by column, twice for a column with nulls. (The dictionaries of text columns are the exception: the
-//! format keeps one per column and file, and the core holds it in memory.)
+//! Memory is bounded in bytes, whatever the row groups, the blocks and the values are: rows move in batches of about
+//! [`BATCH_BYTES`], the core ends a block with its text (`aura_set_text_memory`) and keeps a large dictionary in a file
+//! beside the output, and the hash, which wants a column's whole validity bitmap before its values, reads the table
+//! column by column, twice for a column with nulls.
 //!
 //! Inside, every column has its *wide* type ([`wide_type`]): text with 64-bit offsets, and a dictionary column as
 //! its values. The caller's types live in the schema only. List columns are stored as [`super::lists`] says.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
@@ -37,14 +37,18 @@ use parquet::arrow::{
 use parquet::basic::{
     BrotliLevel, Compression, GzipLevel, LogicalType, Repetition, Type as PhysicalType, ZstdLevel,
 };
+use parquet::column::page::{Page, PageReader};
 use parquet::column::reader::ColumnReader;
 use parquet::data_type::Int96;
 use parquet::file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{ChunkReader, FileReader};
-use parquet::file::serialized_reader::SerializedFileReader;
+use parquet::file::serialized_reader::{SerializedFileReader, SerializedPageReader};
+use parquet::format::PageHeader;
 use parquet::schema::types::Type as ParquetType;
+use parquet::thrift::TSerializable;
 use sha2::{Digest, Sha256};
+use thrift::protocol::TCompactInputProtocol;
 
 use crate::arrow_bridge::aura_col_to_arrow;
 use crate::error::{check_last, Error, Result};
@@ -67,6 +71,8 @@ const BATCH_ROWS: usize = ffi::AURA_DEFAULT_BLOCK as usize;
 const TRIP_ROWS: usize = 1 << 20;
 /// A row group being written is closed when its encoded columns hold this much (a memory bound).
 const ROW_GROUP_BYTES: usize = 256 << 20;
+/// ... or when its values took this much: the library keeps a compressed page in a buffer as large as the page was.
+const ROW_GROUP_VALUES: usize = 1 << 30;
 
 fn pq<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> Error {
     move |e| Error::custom(format!("failed to {what}: {e}"))
@@ -1212,7 +1218,7 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
             Some(c) => ProjectionMask::roots(b.parquet_schema(), [c]),
             None => ProjectionMask::all(),
         };
-        let rows = group_batch_rows(self.meta.metadata().row_group(g), &mask);
+        let rows = self.group_batch_rows(g, &mask)?;
         let reader = b
             .with_batch_size(rows)
             .with_row_groups(vec![g])
@@ -1223,30 +1229,121 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
             reader.map(|b| b.map_err(pq("read Parquet batch"))),
         ))
     }
+
+    /// Rows of a batch of row group `g`: as many as take [`BATCH_BYTES`] decoded, by its metadata on average and by
+    /// the pages of its long texts where they are longest.
+    fn group_batch_rows(&self, g: usize, columns: &ProjectionMask) -> Result<usize> {
+        let group = self.meta.metadata().row_group(g);
+        let rows = group.num_rows() as usize;
+        let (mut bytes, mut texts) = (0, Vec::new());
+        for (i, c) in group.columns().iter().enumerate() {
+            if !columns.leaf_included(i) {
+                continue;
+            }
+            let coded = c.uncompressed_size().max(0) as usize;
+            let values = c.unencoded_byte_array_data_bytes().unwrap_or(0).max(0) as usize;
+            bytes += 8 * rows.max(c.num_values() as usize) + coded + values;
+            // of a dictionary any row may be the longest entry
+            let times = c.dictionary_page_offset().map_or(1, |_| rows);
+            if c.column_type() == PhysicalType::BYTE_ARRAY
+                && coded.saturating_mul(times) > BATCH_BYTES
+            {
+                texts.push(i);
+            }
+        }
+        let mut most = batch_rows(rows, bytes);
+        for &i in &texts {
+            most = most.min(self.text_batch_rows(g, i, BATCH_BYTES / texts.len())?);
+        }
+        Ok(most.max(1))
+    }
+
+    /// The most rows of row group `g` whose texts in leaf column `c` take about `budget` bytes wherever they lie: the
+    /// sizes in the page headers say so, and the lengths in the dictionary.
+    fn text_batch_rows(&self, g: usize, c: usize, budget: usize) -> Result<usize> {
+        let (group, input) = (self.meta.metadata().row_group(g), self.input.open()?);
+        let chunk = group.column(c);
+        let mut most = BATCH_ROWS;
+        if chunk.dictionary_page_offset().is_some() {
+            let pages = SerializedPageReader::new(
+                Arc::new(self.input.open()?),
+                chunk,
+                group.num_rows() as usize,
+                None,
+            );
+            let first = pages
+                .and_then(|mut p| p.get_next_page())
+                .map_err(pq("read Parquet page"))?;
+            if let Some(Page::DictionaryPage { buf, .. }) = first {
+                most = most.min(budget / longest_plain(&buf).max(1));
+            }
+        }
+        let (start, len) = chunk.byte_range();
+        let (mut at, end) = (start, start + len);
+        // the pages that fit in the budget one after the other, with their items and bytes
+        let mut run = VecDeque::new();
+        let (mut items, mut bytes) = (0, 0);
+        let per_row = chunk.num_values().max(1) as f64 / group.num_rows().max(1) as f64;
+        let mut fits = |items: usize| most = most.min((items as f64 / per_row) as usize);
+        while at < end {
+            let mut r = Counted(input.get_read(at).map_err(pq("read Parquet page"))?, 0);
+            let mut protocol = TCompactInputProtocol::new(&mut r);
+            let h = PageHeader::read_from_in_protocol(&mut protocol)
+                .map_err(pq("read Parquet page"))?;
+            let sizes = (
+                usize::try_from(h.uncompressed_page_size),
+                u64::try_from(h.compressed_page_size),
+            );
+            let (Ok(size), Ok(stored)) = sizes else {
+                return Err(Error::custom(
+                    "failed to read Parquet page: a negative size",
+                ));
+            };
+            drop(protocol);
+            at += r.1 + stored;
+            let v1 = h.data_page_header.map(|h| h.num_values);
+            let Some(n) = v1.or(h.data_page_header_v2.map(|h| h.num_values)) else {
+                continue; // not a page of rows
+            };
+            let n = n.max(0) as usize;
+            run.push_back((n, size));
+            while bytes + size > budget {
+                // from the run's first page on: all of the pages before this one, and as much of it as there is room
+                let part = n as u128 * (budget - bytes) as u128 / size as u128;
+                fits(items + part as usize);
+                let Some((n, size)) = run.pop_front().filter(|_| !run.is_empty()) else {
+                    break;
+                };
+                (items, bytes) = (items - n, bytes - size);
+            }
+            if !run.is_empty() {
+                (items, bytes) = (items + n, bytes + size);
+            }
+        }
+        Ok(most.max(1))
+    }
 }
 
-/// Rows of a batch of a row group, from what its metadata says its values take decoded.
-fn group_batch_rows(g: &RowGroupMetaData, columns: &ProjectionMask) -> usize {
-    let rows = g.num_rows() as usize;
-    let mut bytes = 0;
-    let mut most = BATCH_ROWS;
-    for (i, c) in g.columns().iter().enumerate() {
-        if !columns.leaf_included(i) {
-            continue;
-        }
-        bytes += 8 * rows.max(c.num_values() as usize) + c.uncompressed_size().max(0) as usize;
-        match c.unencoded_byte_array_data_bytes() {
-            Some(b) => bytes += b.max(0) as usize,
-            // dictionary-coded, and the writer did not say what the values take: any row may be a whole entry
-            None if c.dictionary_page_offset().is_some()
-                && c.column_type() == PhysicalType::BYTE_ARRAY =>
-            {
-                most = 1024
-            }
-            None => {}
-        }
+/// The longest of the texts of a dictionary page, each behind its length.
+fn longest_plain(mut buf: &[u8]) -> usize {
+    let mut longest = 0;
+    while let Some((len, rest)) = buf.split_first_chunk() {
+        let len = u32::from_le_bytes(*len) as usize;
+        longest = longest.max(len);
+        buf = rest.get(len..).unwrap_or_default();
     }
-    batch_rows(rows, bytes).min(most)
+    longest
+}
+
+/// Counts the bytes read.
+struct Counted<R>(R, u64);
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
 }
 
 impl<I: Input + ?Sized> Columns for Source<'_, I> {
@@ -1319,10 +1416,20 @@ fn parquet_writer<W: Write + Send>(
         .map_err(pq("create Parquet writer"))
 }
 
-fn write_batch<W: Write + Send>(w: &mut ArrowWriter<W>, batch: RecordBatch) -> Result<()> {
+/// `values`: bytes of the values in the row group being written, kept from call to call.
+fn write_batch<W: Write + Send>(
+    w: &mut ArrowWriter<W>,
+    batch: RecordBatch,
+    values: &mut usize,
+) -> Result<()> {
     for piece in pieces(batch) {
         w.write(&piece).map_err(pq("write Parquet batch"))?;
-        if w.memory_size() > ROW_GROUP_BYTES {
+        if w.in_progress_rows() <= piece.num_rows() {
+            *values = 0; // a new row group
+        }
+        let of = |a: &ArrayRef| 8 * a.len() + text_bytes(a);
+        *values += piece.columns().iter().map(of).sum::<usize>();
+        if w.memory_size() > ROW_GROUP_BYTES || *values > ROW_GROUP_VALUES {
             w.flush().map_err(pq("write Parquet row group"))?;
         }
     }
@@ -1603,17 +1710,33 @@ impl<'a> Blocks<'a> {
         })))
     }
 
+    /// Bytes of the dictionaries of these columns, or of all without names.
+    fn dictionary_bytes(&self, names: &[*const c_char]) -> Result<usize> {
+        let raw = unsafe { &*ffi::aura_file_schema(self.file.raw_ptr()) };
+        let mut sum = 0;
+        for (i, c) in raw.columns[..raw.num_columns as usize].iter().enumerate() {
+            let name = |p: *const c_char| unsafe { std::ffi::CStr::from_ptr(p) };
+            let wanted = |n: &*const c_char| name(*n) == name(c.name.as_ptr());
+            if c.phys_kind == ffi::AURA_KIND_STR && (names.is_empty() || names.iter().any(wanted)) {
+                sum += self.file.str_dict(i)?.bytes().len();
+            }
+        }
+        Ok(sum)
+    }
+
     /// The results of a scan of these columns, block by block.
     fn scan_all(
         &self,
         names: &[*const c_char],
     ) -> Result<impl Iterator<Item = Result<Res>> + Send + 'static> {
         // The core decodes blocks ahead, two more than its threads: of large blocks (long texts, many columns) that
-        // is held down to a few batches' worth, by what the first one takes.
+        // is held down to a few batches' worth, by what the first one takes, or one of the average text if that is more.
         let mut threads = self.threads;
         if threads > 1 {
             if let Some(first) = self.scan(names, 1)?.next()? {
-                let blocks = 8 * BATCH_BYTES / first.bytes().max(1);
+                let blocks = self.file.num_blocks().max(1);
+                let text = self.dictionary_bytes(names)? / blocks;
+                let blocks = 8 * BATCH_BYTES / first.bytes().max(text).max(1);
                 threads = threads.min(blocks.saturating_sub(2)).max(1);
             }
         }
@@ -1640,8 +1763,9 @@ fn parquet_trip(
     batches: Vec<RecordBatch>,
 ) -> Result<((SchemaRef, Places), Vec<RecordBatch>)> {
     let mut w = parquet_writer(Vec::new(), schema, places, Compression::UNCOMPRESSED)?;
+    let mut values = 0;
     for b in batches {
-        write_batch(&mut w, b)?;
+        write_batch(&mut w, b, &mut values)?;
     }
     let bytes = Bytes::from(w.into_inner().map_err(pq("finalize Parquet file"))?);
     let back = Source::open(&bytes)?;
@@ -1657,7 +1781,11 @@ impl Columns for Reverted<'_> {
         self.rows
     }
     fn parts(&self, c: usize) -> Result<Stream<'_, Self::Part>> {
-        let mut blocks = self.blocks.batches(Some(c))?;
+        let blocks = self.blocks.batches(Some(c))?;
+        let mut blocks = blocks.flat_map(|b| match b {
+            Ok(b) => Box::new(pieces(b).map(Ok)) as Stream<RecordBatch>,
+            Err(e) => Box::new(std::iter::once(Err(e))),
+        });
         Ok(Box::new(std::iter::from_fn(move || {
             let (mut group, mut rows, mut bytes) = (Vec::new(), 0, 0);
             while rows < TRIP_ROWS && bytes < BATCH_BYTES {
@@ -1978,8 +2106,9 @@ pub(crate) fn write_parquet<W: Write + Send>(
     let ahead = threads.saturating_sub(1).max(1); // this thread writes
     let blocks = Blocks::new(file, schema.clone(), lists, ahead);
     let mut pw = parquet_writer(w, &schema, &places, codec)?;
+    let mut values = 0;
     each(threads, 1, blocks.batches(None)?, Ok, |b| {
-        write_batch(&mut pw, b)
+        write_batch(&mut pw, b, &mut values)
     })?;
     pw.close().map_err(pq("finalize Parquet file"))?;
     Ok(acan.map(|acan| Expected { acan, places }))
@@ -2190,6 +2319,55 @@ mod tests {
         let src = parquet_of(std::slice::from_ref(batch), None);
         let p = port_parquet(&src, ([0; 32], 0), None, &mut w, (&[], false), 1).unwrap();
         (File::from_bytes(w.finish_into_vec().unwrap()).unwrap(), p)
+    }
+
+    /// The rows of a batch came from the average of the row group: here 32,000 rows, and so all of the long texts at
+    /// once, and of a dictionary the average did not say more
+    #[test]
+    fn a_batch_is_as_small_as_the_longest_texts_ask() {
+        let schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+        let batch = |texts: Vec<String>| {
+            let s: ArrayRef = Arc::new(StringArray::from(texts));
+            RecordBatch::try_new(Arc::new(schema.clone()), vec![s]).unwrap()
+        };
+        let text = |i: usize| format!("{i:06}").repeat(5_000);
+        // long texts behind short ones, all different; few of them, again and again
+        let long = (0..100_000).map(|i| if i < 97_000 { String::new() } else { text(i) });
+        let same = (0..20_000).map(|i| {
+            if i < 15_000 {
+                String::new()
+            } else {
+                text(i % 5)
+            }
+        });
+        for (texts, dictionary) in [(long.collect::<Vec<_>>(), false), (same.collect(), true)] {
+            let props = WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .set_compression(Compression::SNAPPY)
+                .set_write_batch_size(64)
+                .build();
+            let file = parquet_of(&[batch(texts.clone())], Some(props));
+            let src = Source::open(&file).unwrap();
+            let mut read = Vec::new();
+            for b in src.batches(None) {
+                let b = b.unwrap();
+                let text = text_bytes(b.column(0));
+                assert!(
+                    text <= BATCH_BYTES + (2 << 20),
+                    "{} rows, {text} bytes",
+                    b.num_rows()
+                );
+                read.extend(
+                    b.column(0)
+                        .as_string::<i64>()
+                        .iter()
+                        .map(|s| s.unwrap().len()),
+                );
+            }
+            assert!(
+                read.iter().zip(&texts).all(|(n, t)| *n == t.len()) && read.len() == texts.len()
+            );
+        }
     }
 
     /// The check held the file's columns to the schema and the hash in memory and never looked at its attachment

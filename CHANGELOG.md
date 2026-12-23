@@ -38,6 +38,10 @@ section 10). This release reads both.
 
 - **Parquet in bounded memory:** the Rust `aura port` / `aura revert --to parquet` of a file on disk stream row group by
   row group and block by block, checks included; the `ACAN1` hash and the file are as before.
+- **Long texts in bounded memory:** the values of a row group no longer have to fit in memory. A batch, the rows held for
+  the plan and a block are bounded in bytes of text too (a block ends with 64 MiB of it, so a file whose texts take more
+  than 1 KB a row on average has more blocks), and the distinct values of a column beyond 256 MiB stay in a file beside
+  the output while the command runs. C API: `aura_set_text_memory`, `aura_file_spill`. The format is unchanged.
 - Dictionary columns port and revert in Rust as they do in Python. Reverted Parquet files carry the source's footer
   key-values and are compressed (`--compression`, default zstd).
 - **List columns:** the Rust port and revert take Parquet columns that are lists of values or of structs of values. The

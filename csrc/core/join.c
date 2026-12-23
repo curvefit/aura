@@ -10,7 +10,7 @@
 static int join_writer_open(AuraWriter **out, const char *path, const AuraSchema *schema, const AuraDerived *derived) {
     *out = NULL;
     if (isa_check() != AURA_OK) return AURA_ERR_ISA;
-    AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
+    AuraWriter *w = writer_alloc();
     if (!w) return terr(AURA_ERR_NOMEM, "out of memory");
     w->schema = *schema;
     w->schema.book_flags &= (uint8_t)~AURA_BOOK_EMPTY_ROWS; /* a fact of the rows: set from the files below */

@@ -427,6 +427,7 @@ typedef struct {
     int            state;     /* 0 = not decoded, 1 = ready, < 0 = sticky error code (atomic) */
     int64_t       *offs;
     uint8_t       *bytes;
+    uint8_t        scratch;   /* bytes is a scratch file's mapping of total bytes (aura_file_spill), not memory */
     uint8_t        lz_ok;     /* the file is of version >= 12: its chunks may use byte_mode 2 (LZ, Format 1.1) */
 } RDict;
 
@@ -463,6 +464,8 @@ struct AuraFile {
     int64_t       *str_count;
     RDict         *dicts;
     aura_mutex_t   dict_mu;
+    char          *spill_beside; /* aura_file_spill: a dictionary of more than spill_over bytes goes to a scratch file */
+    int64_t        spill_over;
     AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
     const uint8_t *plan_text;  /* the plan text stored after the notes area (5.5); may be empty */
     int64_t        plan_text_len;

@@ -373,6 +373,16 @@ int32_t aura_set_threads(int32_t n) {
     g_auto_threads = n > 0 ? n : 0;
     return was;
 }
+/* The text a writer or a spilled reader made on this thread holds in memory (aura_set_text_memory) */
+#define TEXT_MEMORY (INT64_C(256) << 20)
+static _Thread_local int64_t g_text_memory;
+int64_t aura_set_text_memory(int64_t bytes) {
+    const int64_t was = g_text_memory;
+    g_text_memory = bytes <= 0 ? 0 : bytes < 4096 ? 4096 : bytes;
+    return was;
+}
+static int64_t text_memory(void) { return g_text_memory ? g_text_memory : TEXT_MEMORY; }
+
 static int32_t aura_cpu_count(void) {
     return g_auto_threads ? g_auto_threads : aura_os_cpu_count();
 }

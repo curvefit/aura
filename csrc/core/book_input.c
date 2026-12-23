@@ -3664,8 +3664,12 @@ int aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols
     while (m < n_msgs && rc == AURA_OK) {
         if (!t->planned) {
             int64_t take_m = 0, take_l = 0;
-            while (m + take_m < n_msgs && bg->st_msgs + take_m < S && bg->st_lvls + take_l < S) {
-                take_l += bids[m + take_m] + asks[m + take_m];
+            int64_t text = staged_text(t, 0, bg->n_msg, bg->st_msgs) + staged_text(t, bg->n_msg, t->n, bg->st_lvls);
+            while (m + take_m < n_msgs && bg->st_msgs + take_m < S && bg->st_lvls + take_l < S && text < w->text_mem) {
+                const int64_t nl = bids[m + take_m] + asks[m + take_m];
+                text += text_bytes(t, 0, bg->n_msg, in, m + take_m, 1);
+                text += text_bytes(t, bg->n_msg, t->n, in, l + take_l, nl);
+                take_l += nl;
                 take_m++;
             }
             if (take_m > 0) {

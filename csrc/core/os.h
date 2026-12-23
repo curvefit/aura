@@ -299,7 +299,7 @@ static FILE *aura_os_create_tmp(const char *tmp, int *out_err) {
         *out_err = aura_win_errno(we);
         return NULL;
     }
-    int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_BINARY);
+    int fd = _open_osfhandle((intptr_t)h, _O_RDWR | _O_BINARY);
     if (fd < 0) {
         *out_err = errno ? errno : EIO;
         CloseHandle(h);
@@ -307,7 +307,7 @@ static FILE *aura_os_create_tmp(const char *tmp, int *out_err) {
         if (wd) { DeleteFileW(wd); free(wd); }
         return NULL;
     }
-    FILE *fp = _fdopen(fd, "wb");
+    FILE *fp = _fdopen(fd, "w+b");
     if (!fp) {
         *out_err = errno ? errno : EIO;
         _close(fd);
@@ -432,6 +432,15 @@ static int aura_os_write_at(const char *path, int64_t offset, const uint8_t *buf
     return 0;
 }
 
+/* Scratch files are not mapped on Windows: the caller keeps its bytes in memory */
+static int aura_os_scratch_map(const char *beside, int64_t len, uint8_t **out) {
+    (void)beside; (void)len; (void)out;
+    errno = ENOTSUP;
+    return AURA_ERR_IO;
+}
+static void aura_os_scratch_drop(uint8_t *p, int64_t len) { (void)p; (void)len; }
+static void aura_os_scratch_unmap(uint8_t *p, int64_t len) { (void)p; (void)len; }
+
 static int32_t aura_os_cpu_count(void) {
     DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     return n > 0 ? (int32_t)n : 4;
@@ -462,9 +471,9 @@ static FILE *aura_os_fopen_rb(const char *path) {
 }
 
 static FILE *aura_os_create_tmp(const char *tmp, int *out_err) {
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
     if (fd < 0) { *out_err = errno; return NULL; }
-    FILE *fp = fdopen(fd, "wb");
+    FILE *fp = fdopen(fd, "w+b");
     if (!fp) {
         *out_err = errno;
         close(fd);
@@ -539,6 +548,55 @@ static int aura_os_write_at(const char *path, int64_t offset, const uint8_t *buf
     close(fd);
     if (n != (ssize_t)len) { errno = e; return -1; }
     return 0;
+}
+
+/* len writable bytes kept in a file of their own in the folder of `beside`, which has no name (it is gone when the
+   mapping is, however the process ends). Its blocks are reserved here: a full disk is an error now, not a SIGBUS at
+   a later store. ENOTSUP in errno: this system keeps such bytes in memory. */
+static int aura_os_scratch_map(const char *beside, int64_t len, uint8_t **out) {
+    static const char name[] = ".aura-text-XXXXXX";
+    const char *slash = strrchr(beside, '/');
+    const size_t dlen = slash ? (size_t)(slash - beside) + 1 : 0;
+    char *tmp = (char *)malloc(dlen + sizeof name);
+    if (!tmp) { errno = ENOMEM; return AURA_ERR_NOMEM; }
+    memcpy(tmp, beside, dlen);
+    memcpy(tmp + dlen, name, sizeof name);
+    int fd = mkstemp(tmp), e = errno;
+    if (fd >= 0) remove(tmp);
+    free(tmp);
+    if (fd < 0) { errno = e; return AURA_ERR_IO; }
+#if defined(__linux__)
+    e = posix_fallocate(fd, 0, (off_t)len);
+#else
+    e = EOPNOTSUPP;
+#endif
+    static const uint8_t zero[1 << 16];
+    const int by_hand = e == EOPNOTSUPP; /* the system or the file system cannot reserve: written, they are there */
+    if (by_hand) e = 0;
+    for (int64_t at = 0; by_hand && at < len && !e;) {
+        const ssize_t n = pwrite(fd, zero, (size_t)(len - at < (int64_t)sizeof zero ? len - at : (int64_t)sizeof zero), (off_t)at);
+        if (n > 0) at += n;
+        else if (n == 0 || errno != EINTR) e = n == 0 ? ENOSPC : errno;
+    }
+    void *map = e ? MAP_FAILED : mmap(NULL, (size_t)len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (!e && map == MAP_FAILED) e = errno;
+    close(fd);
+    if (map == MAP_FAILED) { errno = e; return AURA_ERR_IO; }
+    *out = (uint8_t *)map;
+    return AURA_OK;
+}
+
+/* Take the bytes out of the process's memory: they stay in the file (and in the system's cache while it has room) */
+static void aura_os_scratch_drop(uint8_t *p, int64_t len) {
+#if defined(__linux__)
+    madvise(p, (size_t)len, MADV_DONTNEED);
+#else
+    (void)p; (void)len;
+#endif
+}
+
+static void aura_os_scratch_unmap(uint8_t *p, int64_t len) {
+    munmap(p, (size_t)len);
 }
 
 static int32_t aura_os_cpu_count(void) {

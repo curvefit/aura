@@ -3,6 +3,7 @@ write_book_grouped). Streams in bounded memory without repeating message columns
 
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
@@ -768,3 +769,21 @@ def test_a_book_with_messages_without_levels_for_a_whole_block() -> None:
             got = aura.read(blob, nested=True, columns=cols, threads=threads)
             for name in cols:
                 assert list(got[name]) == list(lvls[name])
+
+
+def test_blocks_of_long_message_text_do_not_depend_on_the_batches():
+    msgs, lvls, bids, asks = make_grouped_book(3000, 5, max_per_side=4)
+    text = [None if i % 10 == 0 else f"{i}:" * (100 + i % 300) for i in range(len(msgs))]
+    msgs = msgs.append_column("raw", pa.array(text))
+    whole = aura.write_book_grouped(None, msgs, lvls, bids, asks)
+    capi.L.aura_set_text_memory.argtypes = [ctypes.c_int64]
+    capi.L.aura_set_text_memory(1 << 18)
+    try:
+        one = aura.write_book_grouped(None, msgs, lvls, bids, asks)
+        for cuts in ([1, 2, 50, 51, 700, 2999], list(range(10, 3000, 10))):
+            assert stream_grouped(msgs, lvls, bids, asks, cuts) == one
+    finally:
+        capi.L.aura_set_text_memory(0)
+    assert aura.info(whole)["blocks"] == 1
+    assert aura.info(one)["blocks"] > sum(len(t or "") for t in text) // (80 << 10)
+    assert_grouped_reads_exact(one, msgs, lvls, bids, asks)

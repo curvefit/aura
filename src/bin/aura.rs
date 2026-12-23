@@ -92,7 +92,8 @@ and --qty NAME (two of these level columns), --snapshot C (a boolean column: the
 prices that are prices (not offsets) and quantities that are not negative; without them the levels are plain columns.
 
 The written file is read back and checked against the source before it lands at <out>. A Parquet file is ported in
-memory bounded by its row groups and the block size; the other formats are held in memory.";
+bounded memory, with room beside <out> for the distinct values of its long text columns while the command runs; the
+other formats are held in memory.";
 
 const REVERT_HELP: &str = "\
 Usage: aura revert <in.aura> <out> [options]
