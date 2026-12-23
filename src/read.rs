@@ -232,6 +232,14 @@ impl File {
         self._owned_bytes.take().unwrap_or_default()
     }
 
+    /// Decode the file's large dictionaries into scratch files beside `path` instead of into memory.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn spill_beside(self, path: &Path) -> Result<Self> {
+        let beside = path_cstring(path)?;
+        crate::error::check(unsafe { ffi::aura_file_spill(self.ptr, beside.as_ptr()) })?;
+        Ok(self)
+    }
+
     pub(crate) fn raw_ptr(&self) -> *const ffi::AuraFile {
         self.ptr
     }

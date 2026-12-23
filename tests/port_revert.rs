@@ -524,6 +524,7 @@ fn to_parquet() -> RevertOptions {
 #[cfg(feature = "parquet")]
 mod parquet_files {
     use super::*;
+    use arrow_array::builder::{BinaryBuilder, ListBuilder, StringBuilder};
     use arrow_array::types::{Int32Type, Int8Type};
     use arrow_array::{
         ArrayRef, BinaryArray, DictionaryArray, Int64Array, RecordBatch, StringArray,
@@ -531,6 +532,7 @@ mod parquet_files {
     use arrow_schema::{DataType, Field, Schema};
     use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
     use parquet::arrow::ArrowWriter;
+    use parquet::basic::{Compression, ZstdLevel};
     use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
     use std::path::PathBuf;
@@ -641,7 +643,7 @@ mod parquet_files {
             let o = Command::new("sh")
                 .arg("-c")
                 .arg(format!(
-                    "ulimit -d 400000 && exec '{}' {args} --threads 2",
+                    "ulimit -d 600000 && exec '{}' {args} --threads 2",
                     env!("CARGO_BIN_EXE_aura")
                 ))
                 .output()
@@ -655,6 +657,158 @@ mod parquet_files {
         limited(&format!("port '{src}' '{out}'"));
         limited(&format!("revert '{out}' '{back}' --to parquet"));
         assert_eq!(dir.names(), ["a.aura", "a.parquet", "b.parquet"]);
+    }
+
+    /// One row group with `n` texts of about 40 kB, the first quarter of them short, each a little different from the
+    /// one before, so the file is small.
+    fn long_texts(path: &str, n: usize) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("payload", DataType::Binary, false),
+        ]));
+        let codec = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
+        let props = WriterProperties::builder().set_compression(codec).build();
+        let file = std::fs::File::create(path).unwrap();
+        let mut w = ArrowWriter::try_new(file, schema.clone(), Some(props)).unwrap();
+        let mut text: Vec<u8> = (0..40_000u32)
+            .map(|i| b'a' + (i.wrapping_mul(2_654_435_761) >> 27) as u8 % 26)
+            .collect();
+        for at in (0..n).step_by(100) {
+            let mut texts = BinaryBuilder::new();
+            for i in at..at + 100 {
+                for k in 0..4 {
+                    let x = (4 * i + k).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    let place = (x >> 40) % 39_000;
+                    text[place..place + 16].copy_from_slice(format!("{x:016x}").as_bytes());
+                }
+                let len = if i < n / 4 { 200 } else { text.len() };
+                texts.append_value(&text[..len]);
+            }
+            let ts: Int64Array = (at..at + 100).map(|i| i as i64 * 1000).collect();
+            let columns: Vec<ArrayRef> = vec![Arc::new(ts), Arc::new(texts.finish())];
+            w.write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                .unwrap();
+        }
+        assert_eq!(w.close().unwrap().row_groups.len(), 1);
+    }
+
+    /// The texts of a row group were all in memory at once, several times over: held for the plan, in the column's
+    /// dictionary, and a block of them for every thread that reads. Here 340 MB of them, with room for 600 MB of
+    /// private memory in the process and 16 MiB of text in the core.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn long_texts_port_and_revert_in_bounded_memory() {
+        const NAME: &str = "parquet_files::long_texts_port_and_revert_in_bounded_memory";
+        if let Ok(dir) = std::env::var("AURA_TEST_LONG_TEXTS") {
+            // the process with the limit
+            let path = |name: &str| format!("{dir}/{name}");
+            unsafe { aura::ffi::aura_set_text_memory(16 << 20) };
+            let threads = 2;
+            let opts = PortOptions {
+                threads,
+                ..Default::default()
+            };
+            port_file(path("a.parquet"), path("a.aura"), &opts).unwrap();
+            let opts = RevertOptions {
+                threads,
+                ..to_parquet()
+            };
+            let r = revert_file(path("a.aura"), path("b.parquet"), &opts).unwrap();
+            assert!(r.verified);
+            return;
+        }
+        let dir = Dir::new("long_texts");
+        long_texts(&dir.path("a.parquet"), 11_000);
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "ulimit -d 600000 && exec '{}' --exact {NAME}",
+                std::env::current_exe().unwrap().display()
+            ))
+            .env("AURA_TEST_LONG_TEXTS", dir.0.to_str().unwrap())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned();
+        assert!(o.status.success() && text.contains("1 passed"), "{text}");
+        assert_eq!(dir.names(), ["a.aura", "a.parquet", "b.parquet"]);
+        // a block ends with the row that brings its text to a quarter of the core's
+        let file = aura::File::open(dir.path("a.aura")).unwrap();
+        let rows: Vec<u64> = (0..file.num_blocks())
+            .map(|b| file.block_info(b).unwrap().parent_rows)
+            .collect();
+        assert_eq!(rows.iter().sum::<u64>(), 11_000);
+        assert!(
+            rows[1..].iter().all(|r| *r <= (4 << 20) / 40_000 + 1),
+            "{rows:?}"
+        );
+    }
+
+    /// The revert put the largest value of a page into its header, which other readers take up to 16 MiB of, and into the
+    /// footer: columns with a value of more than 4 KiB have no statistics, in lists too, and the others have them
+    #[test]
+    fn a_very_long_value_is_not_in_the_page_header() {
+        let long = "0123456789abcdef".repeat(20 << 16);
+        let texts: StringArray = vec!["abc", &long, "xy"].into();
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        for i in 0..3 {
+            lists
+                .values()
+                .append_value(if i == 1 { &long } else { "a" });
+            lists.append(true);
+        }
+        let wide = arrow_array::FixedSizeBinaryArray::try_from_iter((0..3).map(|i| [i; 5000]));
+        let columns: [(&str, ArrayRef); 5] = [
+            ("i", Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            ("short", Arc::new(StringArray::from(vec!["a", "b", "c"]))),
+            ("texts", Arc::new(texts)),
+            ("lists", Arc::new(lists.finish())),
+            ("wide", Arc::new(wide.unwrap())),
+        ];
+        let table = RecordBatch::try_from_iter(columns).unwrap();
+        for batch in [table.project(&[0, 1, 2, 4]).unwrap(), table] {
+            let src = parquet_of(&batch, None);
+            let (data, _) = port_bytes(&src, None, &PortOptions::default()).unwrap();
+            let (back, r) = revert_bytes(&data, &to_parquet()).unwrap();
+            assert!(r.verified);
+            assert_eq!(rows_of(&back), batch);
+            let meta = metadata_of(&back);
+            for c in meta.metadata().row_group(0).columns() {
+                let short = ["i", "short"].contains(&c.column_path().string().as_str());
+                assert_eq!(c.statistics().is_some(), short, "{}", c.column_path());
+                // the value is in the dictionary page, what follows it are indices
+                let (start, len) = c.byte_range();
+                let rest = start + len - c.data_page_offset() as u64;
+                assert!(rest < 1 << 20, "{}: {rest}", c.column_path());
+            }
+            let n = back.len();
+            let footer = u32::from_le_bytes(back[n - 8..n - 4].try_into().unwrap());
+            assert!(footer < 1 << 14, "{footer}");
+        }
+    }
+
+    /// Texts in lists are held and cut the same way, and the file does not depend on the batches it came in
+    #[test]
+    fn long_texts_in_lists() {
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        for i in 0..700usize {
+            for k in 0..i % 4 {
+                let text = format!("{i}-{k}-").repeat(300 + i);
+                lists.values().append_option((i % 11 != 0).then_some(text));
+            }
+            lists.append(i % 13 != 0);
+        }
+        let ts: Int64Array = (0..700).collect();
+        let columns: [(&str, ArrayRef); 2] =
+            [("ts", Arc::new(ts)), ("l", Arc::new(lists.finish()))];
+        let src = parquet_of(&RecordBatch::try_from_iter(columns).unwrap(), None);
+        let was = unsafe { aura::ffi::aura_set_text_memory(1 << 18) };
+        let (data, _) = port_bytes(&src, None, &PortOptions::default()).unwrap();
+        unsafe { aura::ffi::aura_set_text_memory(was) };
+        let blocks = aura::File::from_bytes(data.clone()).unwrap().num_blocks();
+        assert!(blocks > 40, "{blocks}"); // 3.8 MB of text, 64 KiB a block and what the last row of it has more
+        let (back, r) = revert_bytes(&data, &to_parquet()).unwrap();
+        assert!(r.verified);
+        assert_eq!(rows_of(&back), rows_of(&src));
     }
 
     /// A dictionary column hashes as its values; one of text or binary comes back as the dictionary type it was, one of

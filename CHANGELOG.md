@@ -38,6 +38,10 @@ section 10). This release reads both.
 
 - **Parquet in bounded memory:** the Rust `aura port` / `aura revert --to parquet` of a file on disk stream row group by
   row group and block by block, checks included; the `ACAN1` hash and the file are as before.
+- **Long texts in bounded memory:** the values of a row group no longer have to fit in memory. A batch, the rows held for
+  the plan and a block are bounded in bytes of text too (a block ends with 64 MiB of it, so a file whose texts take more
+  than 1 KB a row on average has more blocks), and the distinct values of a column beyond 256 MiB stay in a file beside
+  the output while the command runs. C API: `aura_set_text_memory`, `aura_file_spill`. The format is unchanged.
 - Dictionary columns port and revert in Rust as they do in Python. Reverted Parquet files carry the source's footer
   key-values and are compressed (`--compression`, default zstd).
 - **List columns:** the Rust port and revert take Parquet columns that are lists of values or of structs of values. The
@@ -54,6 +58,10 @@ section 10). This release reads both.
 
 ### Fixed
 
+- `aura revert --to parquet` of a column with a value of more than about 16 MB printed `verified=true` for a file that
+  pyarrow could not open: the largest value of a page was in the page's header too, and in the footer. Columns with a
+  value of more than 4 KiB have no statistics now, as in Arrow C++; the statistics of other columns are as before.
+- A write that ran out of disk said "I/O error" at some places; it says which file and what the system said.
 - The Rust port changed some Parquet columns and printed `verified=true`: durations and `date64` came back as `int64`, a
   timestamp in seconds lost its zone, an INT96 timestamp beyond 64-bit nanoseconds became another date. They come back
   as pyarrow reads them from the source; such an INT96 value is refused. `null` and UUID columns and dictionaries of

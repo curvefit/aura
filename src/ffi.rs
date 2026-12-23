@@ -636,6 +636,7 @@ extern "C" {
     ) -> c_int;
     pub fn aura_last_error() -> *const c_char;
     pub fn aura_set_threads(n: i32) -> i32;
+    pub fn aura_set_text_memory(bytes: i64) -> i64;
 
     pub fn aura_writer_open_file(
         out: *mut *mut AuraWriter,
@@ -683,6 +684,7 @@ extern "C" {
         verify_crc: c_int,
     ) -> c_int;
     pub fn aura_file_close(f: *mut AuraFile);
+    pub fn aura_file_spill(f: *mut AuraFile, beside: *const c_char) -> c_int;
 
     pub fn aura_file_schema(f: *const AuraFile) -> *const AuraSchema;
     pub fn aura_file_derived(f: *const AuraFile, k: u32) -> *const AuraDerived;

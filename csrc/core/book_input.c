@@ -1215,7 +1215,7 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
         w->batch_ends_block = !stream && m1 < m;
         rc = aura_writer_write_batch(w, nm, nc, g, cin);
         w->batch_ends_block = 0;
-        if (rc != AURA_OK) { rc = terr(rc, "cannot code the book: %s", aura_strerror(rc)); break; }
+        if (rc != AURA_OK) { rc = coding_err(rc, "cannot code the book"); break; }
         m0 = m1;
         c0 = c1;
     }
@@ -3472,7 +3472,7 @@ static int book_grouped_feed_arrays(AuraWriter *w, const AuraArrayIn *sa, int64_
         w->batch_ends_block = !stream && m1 < m;
         rc = aura_writer_write_batch(w, nm, nc, g, cin);
         w->batch_ends_block = 0;
-        if (rc != AURA_OK) { rc = terr(rc, "cannot code the book: %s", aura_strerror(rc)); break; }
+        if (rc != AURA_OK) { rc = coding_err(rc, "cannot code the book"); break; }
         m0 = m1;
         c0 = c1;
     }
@@ -3664,8 +3664,12 @@ int aura_writer_write_book_grouped(AuraWriter *w, const AuraColumnSpec *msg_cols
     while (m < n_msgs && rc == AURA_OK) {
         if (!t->planned) {
             int64_t take_m = 0, take_l = 0;
-            while (m + take_m < n_msgs && bg->st_msgs + take_m < S && bg->st_lvls + take_l < S) {
-                take_l += bids[m + take_m] + asks[m + take_m];
+            int64_t text = staged_text(t, 0, bg->n_msg, bg->st_msgs) + staged_text(t, bg->n_msg, t->n, bg->st_lvls);
+            while (m + take_m < n_msgs && bg->st_msgs + take_m < S && bg->st_lvls + take_l < S && text < w->text_mem) {
+                const int64_t nl = bids[m + take_m] + asks[m + take_m];
+                text += text_bytes(t, 0, bg->n_msg, in, m + take_m, 1);
+                text += text_bytes(t, bg->n_msg, t->n, in, l + take_l, nl);
+                take_l += nl;
                 take_m++;
             }
             if (take_m > 0) {

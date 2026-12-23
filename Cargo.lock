@@ -163,6 +163,7 @@ dependencies = [
  "half",
  "parquet",
  "sha2",
+ "thrift",
  "zstd",
 ]
 

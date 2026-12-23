@@ -706,6 +706,11 @@ AURA_API uint32_t aura_file_str_count(const AuraFile *f, uint32_t column_idx);
    order-book seeds). Header, directory and trailer are not included. */
 AURA_API int aura_file_column_bytes(const AuraFile *f, int64_t *out);
 
+/* From here on a dictionary of more bytes than the text memory (aura_set_text_memory) is decoded into a scratch file in
+   the folder of the path `beside`, mapped, instead of into memory. The file has no name and is gone with the AuraFile.
+   Before the first read. A system without such files (Windows) keeps the dictionaries in memory. */
+AURA_API int aura_file_spill(AuraFile *f, const char *beside);
+
 /* Whole dictionary of STR column `column_idx`; pointers stay valid until aura_file_close.
    *out_offsets -> int64_t[count + 1] (out_offsets[0] == 0), *out_bytes -> concatenated entry bytes.
    Entry i is (*out_bytes)[(*out_offsets)[i] .. (*out_offsets)[i+1]) and is not NUL-terminated.
@@ -1441,6 +1446,11 @@ AURA_API void aura_free(void *p);
    writer, which takes no number): n, or every CPU the process may run on with n <= 0 (the default). Other threads of
    the process keep theirs. Returns the number it replaces, for a caller that puts it back. Files do not depend on it. */
 AURA_API int32_t aura_set_threads(int32_t n);
+/* About how many bytes of text the writers and spilled readers (aura_file_spill) made on the calling thread hold in
+   memory, 256 MiB with bytes <= 0 (the default): the values held for the plan, and those of a column's dictionary that
+   a writer on a path keeps beside the journal it has of them. A block ends when its rows hold a quarter of it, so a
+   file of long texts depends on the number. Returns the number it replaces, 0 for the default. */
+AURA_API int64_t aura_set_text_memory(int64_t bytes);
 
 /* Utility: CRC32 (zlib-compatible; PCLMUL, PMULL or CRC32 instructions where the variant has them) & error string */
 AURA_API uint32_t    aura_crc32(const uint8_t *p, int64_t n, uint32_t seed);

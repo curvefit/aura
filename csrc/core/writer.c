@@ -6,10 +6,20 @@
 #define DICT_CHUNK_BYTES (INT64_C(4) << 20) /* a chunk also ends once its suffix bytes reach 4 MiB (fewer lane tables;
                                               a memory bound of writer and reader: lanes of that many items) */
 
-/* Writer side: entries in one byte arena + int64 offsets (Arrow layout), open-addressing hash table. */
+#define DICT_CHUNK_SPAN (INT64_C(64) << 20) /* ... or once its entries take this much, shared prefixes included (the
+                                              same memory bound, for long entries that begin alike) */
+
+/* Writer side: entries in one byte arena + int64 offsets (Arrow layout), open-addressing hash table. The arena is in
+   memory whole, or from byte `base` on when the entries before it are in the journal only (writer_trim_dict). */
 typedef struct {
-    uint8_t  *bytes;
+    uint8_t  *bytes;      /* bytes [base, nbytes) of the arena */
+    int64_t   base;
     int64_t   nbytes, cap_bytes;
+    int64_t   max_len;    /* the longest entry */
+    int64_t  *jpos;       /* where the journal has each entry it holds */
+    int64_t   cap_jpos;
+    uint32_t *jcrc;       /* ... and the CRC-32 of its bytes, which a read of them from there is held to */
+    int64_t   cap_jcrc;
     int64_t  *offs;       /* count + 1 entries, offs[0] = 0 */
     int64_t   count, cap_offs;
     uint64_t *table;      /* (hash32 << 32) | (id + 1); 0 = empty slot */
@@ -40,6 +50,8 @@ static uint64_t dict_hash(const uint8_t *p, int64_t n) {
 static void wdict_free(WDict *d) {
     free(d->bytes);
     free(d->offs);
+    free(d->jpos);
+    free(d->jcrc);
     free(d->table);
     memset(d, 0, sizeof(*d));
 }
@@ -75,8 +87,8 @@ static int wdict_reserve(WDict *d, int64_t add_bytes) {
         d->cap_offs = nc;
     }
     if (add_bytes > INT64_MAX / 4 - d->nbytes) return AURA_ERR_OVERFLOW;
-    if (!d->bytes || d->nbytes + add_bytes > d->cap_bytes) {
-        int64_t need = d->nbytes + add_bytes;
+    if (!d->bytes || d->nbytes - d->base + add_bytes > d->cap_bytes) {
+        int64_t need = d->nbytes - d->base + add_bytes;
         int64_t nc = d->cap_bytes ? d->cap_bytes : 4096;
         while (nc < need) {
             int64_t step = nc >= (INT64_C(16) << 20) ? (nc / 4) : nc;
@@ -302,212 +314,6 @@ static int lz_encode_chunk(LZState *z, const uint8_t *b, int64_t c0, int64_t c1,
     return rc;
 }
 
-static int wdict_encode(const WDict *d, BufW *out, int profile, int *used_lz) {
-    BufW body = {0}, lw0 = {0}, lw1 = {0}, lz = {0}, lz2 = {0}, pz = {0}, pl = {0};
-    int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL, *zeros = NULL;
-    int64_t bv_cap = 0;
-    int rc = AURA_OK;
-    LZState z;
-    memset(&z, 0, sizeof z);
-    z.depth = LZ_DEPTH[profile <= 2 ? profile : 1];
-    int64_t *head0 = NULL; /* the chain's heads at a chunk's start (two parses of it) */
-    int64_t chosen_min_new = 0; /* default profile: chosen on first LZ chunk and reused on later chunks */
-    if (z.depth && d->nbytes >= 1024) { /* byte mode 2 is worth a try */
-        int64_t win = 1024;
-        while (win < d->nbytes && win < LZ_WINDOW) win <<= 1;
-        if (win > LZ_WINDOW) win = LZ_WINDOW;
-        z.window = win;
-        z.wmask = (uint64_t)(win - 1);
-        z.head = (int64_t *)calloc((size_t)1 << LZ_HASH_BITS, sizeof(int64_t));
-        z.chain = (int32_t *)malloc(sizeof(int32_t) * (size_t)z.window);
-        head0 = (int64_t *)malloc(sizeof(int64_t) << LZ_HASH_BITS);
-        if (!z.head || !z.chain || !head0) {
-            free(z.head); free(z.chain); free(head0);
-            z.head = NULL; z.chain = NULL; head0 = NULL; z.depth = 0;
-        }
-    } else {
-        z.depth = 0;
-    }
-    if (d->count > 0) {
-        int64_t cmax = d->count < DICT_CHUNK_MAX ? d->count : DICT_CHUNK_MAX;
-        pre  = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
-        dlen = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
-        zeros = (int64_t *)calloc((size_t)cmax, sizeof(int64_t));
-        if (!pre || !dlen || !zeros) { rc = AURA_ERR_NOMEM; goto out; }
-    }
-    for (int64_t i = 0; i < d->count;) {
-        int64_t n = 0, sb = 0, prev_len = 0;
-        while (i + n < d->count && n < DICT_CHUNK_MAX && sb < DICT_CHUNK_BYTES) {
-            int64_t id = i + n;
-            const uint8_t *e = d->bytes + d->offs[id];
-            int64_t len = d->offs[id + 1] - d->offs[id], p = 0;
-            if (n > 0) {
-                const uint8_t *pv = d->bytes + d->offs[id - 1];
-                int64_t m = len < prev_len ? len : prev_len;
-                p = lz_match_len(pv, e, m);
-            }
-            pre[n]  = p;
-            dlen[n] = len - prev_len;
-            sb += len - p;
-            prev_len = len;
-            n++;
-        }
-        /* Try byte mode 2 (LZ) first when eligible: when it clearly beats any possible order-0 / RLE byte lane,
-           skip allocating bv0/bv1 and running enc_lane_int on millions of raw bytes. */
-        const int64_t c0 = d->offs[i], c1 = d->offs[i + n];
-        int has_lz = 0, lz_auto_win = 0;
-        lz.len = lz2.len = pz.len = pl.len = lw0.len = lw1.len = 0;
-        if (z.depth && c1 - c0 >= 256) {
-            has_lz = 1;
-            const int try_both = (profile == AURA_PROFILE_SMALL) || (chosen_min_new == 0);
-            if (try_both) {
-                const int64_t next0 = z.next;
-                memcpy(head0, z.head, sizeof(int64_t) << LZ_HASH_BITS);
-                const int lz1rc = lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[0], &lz);
-                memcpy(z.head, head0, sizeof(int64_t) << LZ_HASH_BITS);
-                z.next = next0;
-                if (lz1rc != AURA_OK ||
-                    lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, LZ_MIN_NEW[1], &lz2) != AURA_OK) {
-                    rc = lz.err ? lz.err : lz2.err ? lz2.err : AURA_ERR_NOMEM;
-                    goto out;
-                }
-                if (lz2.len < lz.len) {
-                    BufW t = lz; lz = lz2; lz2 = t;
-                    chosen_min_new = LZ_MIN_NEW[1];
-                } else {
-                    chosen_min_new = LZ_MIN_NEW[0];
-                }
-                if (profile != AURA_PROFILE_SMALL) { free(head0); head0 = NULL; }
-            } else {
-                if (lz_encode_chunk(&z, d->bytes, c0, c1, d->nbytes, profile, chosen_min_new, &lz) != AURA_OK) {
-                    rc = lz.err ? lz.err : AURA_ERR_NOMEM;
-                    goto out;
-                }
-            }
-            if (enc_lane_int(&pz, zeros, NULL, 0, NULL, 1, n, 0, profile) < 0) {
-                rc = pz.err ? pz.err : AURA_ERR_NOMEM;
-                goto out;
-            }
-        } else if (z.depth) {
-            lz_insert(&z, d->bytes, c1, d->nbytes); /* the next chunks' matches may reach back into these bytes */
-        }
-
-        /* Lightweight histogram + run-count pass (no bv0/bv1 allocation yet) */
-        uint32_t cnt0[256] = {0}, cnt1[512] = {0};
-        int64_t runs0 = 0, runs1 = 0;
-        int32_t prev0 = -1, prev1 = -1000;
-        if (has_lz && sb >= 4096 && profile != AURA_PROFILE_SMALL) {
-            for (int64_t j = 0; j < n; j++) {
-                const uint8_t *e  = d->bytes + d->offs[i + j];
-                const uint8_t *pv = j ? d->bytes + d->offs[i + j - 1] : NULL;
-                int64_t len = d->offs[i + j + 1] - d->offs[i + j];
-                int64_t p_l = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
-                for (int64_t q = pre[j]; q < len; q++) {
-                    int32_t b0 = (int32_t)e[q];
-                    int32_t d1 = b0 - (q < p_l ? (int32_t)pv[q] : 0);
-                    cnt0[b0]++;
-                    cnt1[d1 + 255]++;
-                    if (b0 != prev0) { runs0++; prev0 = b0; }
-                    if (d1 != prev1) { runs1++; prev1 = d1; }
-                }
-            }
-            double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
-            for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
-            for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
-            double h0_bytes = (tot - s0) / 8.0, h1_bytes = (tot - s1) / 8.0;
-            double lb0 = h0_bytes < (double)runs0 ? h0_bytes : (double)runs0;
-            double lb1 = h1_bytes < (double)runs1 ? h1_bytes : (double)runs1;
-            double lb = lb0 < lb1 ? lb0 : lb1;
-            if ((double)(pz.len + lz.len) < lb * 0.75) lz_auto_win = 1;
-        }
-
-        int mode = 2;
-        if (!lz_auto_win) {
-            if (sb > bv_cap) {
-                int64_t *n0 = (int64_t *)realloc(bv0, sizeof(int64_t) * (size_t)sb);
-                if (n0) bv0 = n0;
-                int64_t *n1 = (int64_t *)realloc(bv1, sizeof(int64_t) * (size_t)sb);
-                if (n1) bv1 = n1;
-                if (!n0 || !n1) { rc = AURA_ERR_NOMEM; goto out; }
-                bv_cap = sb;
-            }
-            memset(cnt0, 0, sizeof cnt0);
-            memset(cnt1, 0, sizeof cnt1);
-            int64_t k = 0;
-            for (int64_t j = 0; j < n; j++) {
-                const uint8_t *e  = d->bytes + d->offs[i + j];
-                const uint8_t *pv = j ? d->bytes + d->offs[i + j - 1] : NULL;
-                int64_t len = d->offs[i + j + 1] - d->offs[i + j];
-                int64_t p_l = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
-                for (int64_t q = pre[j]; q < len; q++, k++) {
-                    uint8_t b0 = e[q];
-                    int64_t d1 = (int64_t)b0 - (q < p_l ? (int64_t)pv[q] : 0);
-                    bv0[k] = b0;
-                    bv1[k] = d1;
-                    cnt0[b0]++;
-                    cnt1[d1 + 255]++;
-                }
-            }
-            int try0 = 1, try1 = 1;
-            if (sb >= 4096 && profile != AURA_PROFILE_SMALL) {
-                double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
-                for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
-                for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
-                double h0 = tot - s0, h1 = tot - s1;
-                if (h0 < h1 * 0.97) try1 = 0;
-                else if (h1 < h0 * 0.97) try0 = 0;
-            }
-            if ((try0 && enc_lane_int(&lw0, bv0, NULL, 0, NULL, 1, sb, 0, profile) < 0) ||
-                (try1 && enc_lane_int(&lw1, bv1, NULL, 0, NULL, 1, sb, 0, profile) < 0)) {
-                rc = lw0.err ? lw0.err : lw1.err ? lw1.err : AURA_ERR_NOMEM;
-                goto out;
-            }
-            mode = !try0 ? 1 : (!try1 ? 0 : (lw1.len < lw0.len));
-            if (enc_lane_int(&pl, pre, NULL, 0, NULL, 1, n, 0, profile) < 0) {
-                rc = pl.err ? pl.err : AURA_ERR_NOMEM;
-                goto out;
-            }
-            if (has_lz && pz.len + lz.len < pl.len + (mode ? lw1.len : lw0.len)) mode = 2;
-        }
-        bw_uv(&body, (uint64_t)n);
-        bw_u8(&body, (uint8_t)mode);
-        if (mode == 2) bw_bytes(&body, pz.data, pz.len);
-        else bw_bytes(&body, pl.data, pl.len);
-        if (enc_lane_int(&body, dlen, NULL, 0, NULL, 1, n, 0, profile) < 0) {
-            rc = body.err ? body.err : AURA_ERR_NOMEM;
-            goto out;
-        }
-        if (mode == 2) { bw_bytes(&body, lz.data, lz.len); *used_lz = 1; }
-        else bw_bytes(&body, mode ? lw1.data : lw0.data, mode ? lw1.len : lw0.len);
-        i += n;
-    }
-    if (body.err) { rc = body.err; goto out; }
-
-    /* The writer refuses what the reader would refuse (memory bound, docs/SPEC.md 2.2) */
-    {
-        uint64_t blen = (uint64_t)body.len;
-        uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
-        uint64_t need = (uint64_t)d->nbytes + 8ULL * (uint64_t)d->count;
-        if (need > budget) { rc = AURA_ERR_OVERFLOW; goto out; }
-    }
-
-    int64_t rec0 = out->len;
-    bw_uv(out, (uint64_t)d->count);
-    if (d->count == 0) { rc = out->err; goto out; } /* an empty dictionary is its count alone (8.2) */
-    bw_uv(out, (uint64_t)d->nbytes);
-    bw_uv(out, (uint64_t)body.len);
-    bw_bytes(out, body.data, body.len);
-    if (out->err) { rc = out->err; goto out; }
-    bw_u32le(out, aura_crc32(out->data + rec0, out->len - rec0, 0));
-    if (out->err) rc = out->err;
-
-out:
-    free(body.data); free(lw0.data); free(lw1.data); free(lz.data); free(lz2.data); free(pz.data); free(pl.data);
-    free(pre); free(dlen); free(bv0); free(bv1); free(zeros);
-    free(z.head); free(z.chain); free(z.ll); free(z.ml); free(z.of); free(z.lit); free(head0);
-    return rc;
-}
-
 typedef struct {
     uint8_t *data;   /* values in the caller's layout: 8, 1, 16 or 4 bytes per row by kind */
     uint8_t *nulls;  /* allocated once a batch brings a null mask for the column */
@@ -563,6 +369,9 @@ struct AuraWriter {
     FILE          *dict_fp;    /* sibling dictionary journal (<tmp>.dict) while a file with text columns is written */
     char          *dict_tmp;   /*   so aura_repair can recover a killed write; removed at finish/close */
     int64_t        dict_logged[AURA_MAX_COLUMNS]; /* entries of dicts[i] already flushed to dict_fp */
+    int64_t        dict_len;   /* the journal's length: where its next record goes */
+    int64_t        text_mem;   /* text held in memory: of a dictionary, and before the plan (aura_set_text_memory) */
+    int64_t        st_text, st_text_p, st_text_c; /* text of the first staged messages and level rows (stage_text_full) */
     int            no_fsync;   /* AURA_W_NO_FSYNC */
     AuraDerived   *derived;    /* schema.num_derived columns a book rebuilds (docs/SPEC.md 7.9), set by the book input */
     int            batch_ends_block; /* the book input's batch ends where a block ends (block_extent of all its rows) */
@@ -588,10 +397,308 @@ struct AuraWriter {
     uint64_t       key_set_len, key_set_cap;
 };
 
+static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n);
+static int grow(void **p, int64_t *cap, int64_t need, size_t esz);
+static void writer_trim_dict(AuraWriter *w, WDict *d);
+
+/* A write that failed, with what the system says about it */
+static int write_err(const AuraWriter *w) {
+    return terr(AURA_ERR_IO, "cannot write '%s': %s", w->target ? w->target : "the file", strerror(errno));
+}
+
+/* A read of the journal that failed, and bytes in it that are not the ones written there */
+static int journal_err(const AuraWriter *w) {
+    if (ferror(w->dict_fp)) return terr(AURA_ERR_IO, "cannot read back the text of '%s': %s", w->target, strerror(errno));
+    return terr(AURA_ERR_IO, "cannot read back the text of '%s': its dictionary journal was cut short", w->target);
+}
+static int journal_damaged(const AuraWriter *w) {
+    return terr(AURA_ERR_IO, "cannot write '%s': its dictionary journal was damaged while the file was written (the text "
+                "read back from it is not the text that was put there)", w->target);
+}
+
+/* Entries [0, id) of dictionary d into its window (bytes from d->base on), from the journal; *loaded are there, *at_j
+   is where the journal is read next (-1: elsewhere) */
+static int wdict_load(AuraWriter *w, WDict *d, int64_t id, int64_t *loaded, int64_t *at_j) {
+    while (*loaded < id) {
+        const int64_t k = *loaded, at = d->offs[k] - d->base, len = d->offs[k + 1] - d->offs[k];
+        if (grow((void **)&d->bytes, &d->cap_bytes, at + len, 1) != AURA_OK) return AURA_ERR_NOMEM;
+        /* one entry follows the other after a few bytes of length or record header: read over them, a seek would
+           throw the stream's buffer away */
+        int64_t skip = d->jpos[k] - *at_j;
+        if (*at_j < 0 || skip < 0 || skip > 64) {
+            if (aura_os_fseek64(w->dict_fp, d->jpos[k], SEEK_SET) != 0) return journal_err(w);
+        } else {
+            while (skip-- > 0) if (getc(w->dict_fp) == EOF) return journal_err(w);
+        }
+        if (len && fread(d->bytes + at, 1, (size_t)len, w->dict_fp) != (size_t)len) return journal_err(w);
+        if (aura_crc32(d->bytes + at, len, 0) != d->jcrc[k]) return journal_damaged(w);
+        *loaded = k + 1;
+        *at_j = d->jpos[k] + len;
+    }
+    return AURA_OK;
+}
+
+/* Bytes of the footer: into the file, the record's checksum and the footer's */
+static int footer_emit(AuraWriter *w, const uint8_t *p, int64_t n, uint32_t *crc, uint32_t *fcrc) {
+    *crc = aura_crc32(p, n, *crc);
+    *fcrc = aura_crc32(p, n, *fcrc);
+    return writer_emit_bytes(w, p, n);
+}
+
+/* The dictionary's record at the end of the file. One that is in the journal only is read back through a window: the
+   chunk being coded and the LZ_WINDOW before it; its coded chunks wait behind the journal's records, as the record
+   starts with their length. The bytes are those of a dictionary coded in memory. */
+static int wdict_encode(AuraWriter *w, WDict *d, uint32_t *fcrc) {
+    const int profile = w->schema.profile;
+    const int in_journal = d->base > 0;
+    int64_t loaded = in_journal ? 0 : d->count, at_j = -1, spilled = 0;
+    uint32_t scrc = 0; /* of the spilled chunks */
+    if (in_journal) d->base = 0;
+    BufW body = {0}, lw0 = {0}, lw1 = {0}, lz = {0}, lz2 = {0}, pz = {0}, pl = {0};
+    int64_t *pre = NULL, *dlen = NULL, *bv0 = NULL, *bv1 = NULL, *zeros = NULL;
+    int64_t bv_cap = 0;
+    int rc = AURA_OK;
+    LZState z;
+    memset(&z, 0, sizeof z);
+    z.depth = LZ_DEPTH[profile <= 2 ? profile : 1];
+    int64_t *head0 = NULL; /* the chain's heads at a chunk's start (two parses of it) */
+    int64_t chosen_min_new = 0; /* default profile: chosen on first LZ chunk and reused on later chunks */
+    if (z.depth && d->nbytes >= 1024) { /* byte mode 2 is worth a try */
+        int64_t win = 1024;
+        while (win < d->nbytes && win < LZ_WINDOW) win <<= 1;
+        if (win > LZ_WINDOW) win = LZ_WINDOW;
+        z.window = win;
+        z.wmask = (uint64_t)(win - 1);
+        z.head = (int64_t *)calloc((size_t)1 << LZ_HASH_BITS, sizeof(int64_t));
+        z.chain = (int32_t *)malloc(sizeof(int32_t) * (size_t)z.window);
+        head0 = (int64_t *)malloc(sizeof(int64_t) << LZ_HASH_BITS);
+        if (!z.head || !z.chain || !head0) {
+            free(z.head); free(z.chain); free(head0);
+            z.head = NULL; z.chain = NULL; head0 = NULL; z.depth = 0;
+        }
+    } else {
+        z.depth = 0;
+    }
+    if (d->count > 0) {
+        int64_t cmax = d->count < DICT_CHUNK_MAX ? d->count : DICT_CHUNK_MAX;
+        pre  = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+        dlen = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
+        zeros = (int64_t *)calloc((size_t)cmax, sizeof(int64_t));
+        if (!pre || !dlen || !zeros) { rc = AURA_ERR_NOMEM; goto out; }
+    }
+    for (int64_t i = 0; i < d->count;) {
+        int64_t n = 0, sb = 0, prev_len = 0;
+        if (in_journal) { /* the window moves by whole LZ_WINDOWs, so the chain's places stay */
+            const int64_t gone = (d->offs[i] - LZ_WINDOW - d->base) / LZ_WINDOW * LZ_WINDOW;
+            if (gone > 0) {
+                memmove(d->bytes, d->bytes + gone, (size_t)(d->offs[loaded] - d->base - gone));
+                d->base += gone;
+                z.next = z.next > gone ? z.next - gone : 0;
+                for (int64_t h = 0; z.head && h < INT64_C(1) << LZ_HASH_BITS; h++) z.head[h] = z.head[h] > gone ? z.head[h] - gone : 0;
+            }
+        }
+        while (i + n < d->count && n < DICT_CHUNK_MAX && sb < DICT_CHUNK_BYTES &&
+               d->offs[i + n] - d->offs[i] < DICT_CHUNK_SPAN) {
+            int64_t id = i + n;
+            if ((rc = wdict_load(w, d, id + 1, &loaded, &at_j)) != AURA_OK) goto out;
+            const uint8_t *e = d->bytes + (d->offs[id] - d->base);
+            int64_t len = d->offs[id + 1] - d->offs[id], p = 0;
+            if (n > 0) {
+                const uint8_t *pv = d->bytes + (d->offs[id - 1] - d->base);
+                int64_t m = len < prev_len ? len : prev_len;
+                p = lz_match_len(pv, e, m);
+            }
+            pre[n]  = p;
+            dlen[n] = len - prev_len;
+            sb += len - p;
+            prev_len = len;
+            n++;
+        }
+        /* Try byte mode 2 (LZ) first when eligible: when it clearly beats any possible order-0 / RLE byte lane,
+           skip allocating bv0/bv1 and running enc_lane_int on millions of raw bytes. */
+        const int64_t c0 = d->offs[i] - d->base, c1 = d->offs[i + n] - d->base, total = d->nbytes - d->base;
+        /* the chain hashes the 4 bytes from every place on: the first ones after the chunk too */
+        while (loaded < d->count && d->offs[loaded] - d->base < c1 + 8)
+            if ((rc = wdict_load(w, d, loaded + 1, &loaded, &at_j)) != AURA_OK) goto out;
+        int has_lz = 0, lz_auto_win = 0;
+        lz.len = lz2.len = pz.len = pl.len = lw0.len = lw1.len = 0;
+        if (z.depth && c1 - c0 >= 256) {
+            has_lz = 1;
+            const int try_both = (profile == AURA_PROFILE_SMALL) || (chosen_min_new == 0);
+            if (try_both) {
+                const int64_t next0 = z.next;
+                memcpy(head0, z.head, sizeof(int64_t) << LZ_HASH_BITS);
+                const int lz1rc = lz_encode_chunk(&z, d->bytes, c0, c1, total, profile, LZ_MIN_NEW[0], &lz);
+                memcpy(z.head, head0, sizeof(int64_t) << LZ_HASH_BITS);
+                z.next = next0;
+                if (lz1rc != AURA_OK ||
+                    lz_encode_chunk(&z, d->bytes, c0, c1, total, profile, LZ_MIN_NEW[1], &lz2) != AURA_OK) {
+                    rc = lz.err ? lz.err : lz2.err ? lz2.err : AURA_ERR_NOMEM;
+                    goto out;
+                }
+                if (lz2.len < lz.len) {
+                    BufW t = lz; lz = lz2; lz2 = t;
+                    chosen_min_new = LZ_MIN_NEW[1];
+                } else {
+                    chosen_min_new = LZ_MIN_NEW[0];
+                }
+                if (profile != AURA_PROFILE_SMALL) { free(head0); head0 = NULL; }
+            } else {
+                if (lz_encode_chunk(&z, d->bytes, c0, c1, total, profile, chosen_min_new, &lz) != AURA_OK) {
+                    rc = lz.err ? lz.err : AURA_ERR_NOMEM;
+                    goto out;
+                }
+            }
+            if (enc_lane_int(&pz, zeros, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+                rc = pz.err ? pz.err : AURA_ERR_NOMEM;
+                goto out;
+            }
+        } else if (z.depth) {
+            lz_insert(&z, d->bytes, c1, total); /* the next chunks' matches may reach back into these bytes */
+        }
+
+        /* Lightweight histogram + run-count pass (no bv0/bv1 allocation yet) */
+        uint32_t cnt0[256] = {0}, cnt1[512] = {0};
+        int64_t runs0 = 0, runs1 = 0;
+        int32_t prev0 = -1, prev1 = -1000;
+        if (has_lz && sb >= 4096 && profile != AURA_PROFILE_SMALL) {
+            for (int64_t j = 0; j < n; j++) {
+                const uint8_t *e  = d->bytes + (d->offs[i + j] - d->base);
+                const uint8_t *pv = j ? d->bytes + (d->offs[i + j - 1] - d->base) : NULL;
+                int64_t len = d->offs[i + j + 1] - d->offs[i + j];
+                int64_t p_l = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
+                for (int64_t q = pre[j]; q < len; q++) {
+                    int32_t b0 = (int32_t)e[q];
+                    int32_t d1 = b0 - (q < p_l ? (int32_t)pv[q] : 0);
+                    cnt0[b0]++;
+                    cnt1[d1 + 255]++;
+                    if (b0 != prev0) { runs0++; prev0 = b0; }
+                    if (d1 != prev1) { runs1++; prev1 = d1; }
+                }
+            }
+            double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
+            for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
+            for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
+            double h0_bytes = (tot - s0) / 8.0, h1_bytes = (tot - s1) / 8.0;
+            double lb0 = h0_bytes < (double)runs0 ? h0_bytes : (double)runs0;
+            double lb1 = h1_bytes < (double)runs1 ? h1_bytes : (double)runs1;
+            double lb = lb0 < lb1 ? lb0 : lb1;
+            if ((double)(pz.len + lz.len) < lb * 0.75) lz_auto_win = 1;
+        }
+
+        int mode = 2;
+        if (!lz_auto_win) {
+            if (sb > bv_cap) {
+                int64_t *n0 = (int64_t *)realloc(bv0, sizeof(int64_t) * (size_t)sb);
+                if (n0) bv0 = n0;
+                int64_t *n1 = (int64_t *)realloc(bv1, sizeof(int64_t) * (size_t)sb);
+                if (n1) bv1 = n1;
+                if (!n0 || !n1) { rc = AURA_ERR_NOMEM; goto out; }
+                bv_cap = sb;
+            }
+            memset(cnt0, 0, sizeof cnt0);
+            memset(cnt1, 0, sizeof cnt1);
+            int64_t k = 0;
+            for (int64_t j = 0; j < n; j++) {
+                const uint8_t *e  = d->bytes + (d->offs[i + j] - d->base);
+                const uint8_t *pv = j ? d->bytes + (d->offs[i + j - 1] - d->base) : NULL;
+                int64_t len = d->offs[i + j + 1] - d->offs[i + j];
+                int64_t p_l = j ? d->offs[i + j] - d->offs[i + j - 1] : 0;
+                for (int64_t q = pre[j]; q < len; q++, k++) {
+                    uint8_t b0 = e[q];
+                    int64_t d1 = (int64_t)b0 - (q < p_l ? (int64_t)pv[q] : 0);
+                    bv0[k] = b0;
+                    bv1[k] = d1;
+                    cnt0[b0]++;
+                    cnt1[d1 + 255]++;
+                }
+            }
+            int try0 = 1, try1 = 1;
+            if (sb >= 4096 && profile != AURA_PROFILE_SMALL) {
+                double s0 = 0.0, s1 = 0.0, tot = (double)sb * log2((double)sb);
+                for (int b = 0; b < 256; b++) if (cnt0[b]) s0 += (double)cnt0[b] * log2((double)cnt0[b]);
+                for (int b = 0; b < 511; b++) if (cnt1[b]) s1 += (double)cnt1[b] * log2((double)cnt1[b]);
+                double h0 = tot - s0, h1 = tot - s1;
+                if (h0 < h1 * 0.97) try1 = 0;
+                else if (h1 < h0 * 0.97) try0 = 0;
+            }
+            if ((try0 && enc_lane_int(&lw0, bv0, NULL, 0, NULL, 1, sb, 0, profile) < 0) ||
+                (try1 && enc_lane_int(&lw1, bv1, NULL, 0, NULL, 1, sb, 0, profile) < 0)) {
+                rc = lw0.err ? lw0.err : lw1.err ? lw1.err : AURA_ERR_NOMEM;
+                goto out;
+            }
+            mode = !try0 ? 1 : (!try1 ? 0 : (lw1.len < lw0.len));
+            if (enc_lane_int(&pl, pre, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+                rc = pl.err ? pl.err : AURA_ERR_NOMEM;
+                goto out;
+            }
+            if (has_lz && pz.len + lz.len < pl.len + (mode ? lw1.len : lw0.len)) mode = 2;
+        }
+        bw_uv(&body, (uint64_t)n);
+        bw_u8(&body, (uint8_t)mode);
+        if (mode == 2) bw_bytes(&body, pz.data, pz.len);
+        else bw_bytes(&body, pl.data, pl.len);
+        if (enc_lane_int(&body, dlen, NULL, 0, NULL, 1, n, 0, profile) < 0) {
+            rc = body.err ? body.err : AURA_ERR_NOMEM;
+            goto out;
+        }
+        if (mode == 2) { bw_bytes(&body, lz.data, lz.len); w->dict_lz = 1; }
+        else bw_bytes(&body, mode ? lw1.data : lw0.data, mode ? lw1.len : lw0.len);
+        i += n;
+        if (in_journal && !body.err && body.len >= DICT_CHUNK_BYTES) {
+            if (aura_os_fseek64(w->dict_fp, w->dict_len + spilled, SEEK_SET) != 0 ||
+                fwrite(body.data, 1, (size_t)body.len, w->dict_fp) != (size_t)body.len) { rc = write_err(w); goto out; }
+            scrc = aura_crc32(body.data, body.len, scrc);
+            at_j = -1;
+            spilled += body.len;
+            body.len = 0;
+        }
+    }
+    if (body.err) { rc = body.err; goto out; }
+
+    /* The writer refuses what the reader would refuse (memory bound, docs/SPEC.md 2.2) */
+    {
+        uint64_t blen = (uint64_t)(spilled + body.len);
+        uint64_t budget = blen > (UINT64_MAX - DICT_SLACK) / DICT_RATIO ? UINT64_MAX : DICT_SLACK + DICT_RATIO * blen;
+        uint64_t need = (uint64_t)d->nbytes + 8ULL * (uint64_t)d->count;
+        if (need > budget) { rc = AURA_ERR_OVERFLOW; goto out; }
+    }
+
+    /* the record: count, total bytes, body length, body, checksum; an empty dictionary is its count alone (8.2) */
+    pz.len = 0;
+    bw_uv(&pz, (uint64_t)d->count);
+    if (d->count > 0) {
+        bw_uv(&pz, (uint64_t)d->nbytes);
+        bw_uv(&pz, (uint64_t)(spilled + body.len));
+    }
+    if (pz.err) { rc = pz.err; goto out; }
+    uint32_t crc = 0, none = 0;
+    if ((rc = footer_emit(w, pz.data, pz.len, &crc, fcrc)) != AURA_OK || d->count == 0) goto out;
+    if (spilled && aura_os_fseek64(w->dict_fp, w->dict_len, SEEK_SET) != 0) { rc = write_err(w); goto out; }
+    uint32_t back = 0;
+    for (int64_t at = 0; at < spilled;) {
+        const int64_t n = spilled - at < d->cap_bytes ? spilled - at : d->cap_bytes;
+        if (fread(d->bytes, 1, (size_t)n, w->dict_fp) != (size_t)n) { rc = journal_err(w); goto out; }
+        back = aura_crc32(d->bytes, n, back);
+        if ((rc = footer_emit(w, d->bytes, n, &crc, fcrc)) != AURA_OK) goto out;
+        at += n;
+    }
+    if (back != scrc) { rc = journal_damaged(w); goto out; }
+    if ((rc = footer_emit(w, body.data, body.len, &crc, fcrc)) != AURA_OK) goto out;
+    const uint8_t cb[4] = {(uint8_t)crc, (uint8_t)(crc >> 8), (uint8_t)(crc >> 16), (uint8_t)(crc >> 24)};
+    rc = footer_emit(w, cb, 4, &none, fcrc);
+
+out:
+    free(body.data); free(lw0.data); free(lw1.data); free(lz.data); free(lz2.data); free(pz.data); free(pl.data);
+    free(pre); free(dlen); free(bv0); free(bv1); free(zeros);
+    free(z.head); free(z.chain); free(z.ll); free(z.ml); free(z.of); free(z.lit); free(head0);
+    return rc;
+}
+
 static int writer_emit_bytes(AuraWriter *w, const void *p, int64_t n) {
     if (n <= 0) return AURA_OK;
     if (w->fp) {
-        if (fwrite(p, 1, (size_t)n, w->fp) != (size_t)n) return AURA_ERR_IO;
+        if (fwrite(p, 1, (size_t)n, w->fp) != (size_t)n) return write_err(w);
     } else {
         bw_bytes(&w->mem_out, p, n);
         if (w->mem_out.err) return w->mem_out.err;
@@ -734,12 +841,18 @@ static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
 static int writer_log_dicts(AuraWriter *w) {
     if (!w->dict_fp) return AURA_OK;
     enum { DICT_LOG_CHUNK = 4 << 20 };
+    if (aura_os_fseek64(w->dict_fp, w->dict_len, SEEK_SET) != 0) return write_err(w); /* it may have been read */
     int wrote = 0;
     BufW pay = {0};
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
         if (!col_has_dict(&w->schema.columns[i])) continue;
-        const WDict *d = &w->dicts[i];
+        WDict *d = &w->dicts[i];
         int64_t first = w->dict_logged[i];
+        if (first < d->count && (grow((void **)&d->jpos, &d->cap_jpos, d->count, sizeof(int64_t)) != AURA_OK ||
+                                 grow((void **)&d->jcrc, &d->cap_jcrc, d->count, sizeof(uint32_t)) != AURA_OK)) {
+            free(pay.data);
+            return AURA_ERR_NOMEM;
+        }
         while (first < d->count) {
             pay.len = 0;
             pay.err = 0;
@@ -747,7 +860,9 @@ static int writer_log_dicts(AuraWriter *w) {
             while (id < d->count && (id == first || pay.len < DICT_LOG_CHUNK)) {
                 const int64_t elen = d->offs[id + 1] - d->offs[id];
                 bw_uv(&pay, (uint64_t)elen);
-                if (elen) bw_bytes(&pay, d->bytes + d->offs[id], elen);
+                d->jpos[id] = w->dict_len + 22 + pay.len;
+                d->jcrc[id] = aura_crc32(d->bytes + (d->offs[id] - d->base), elen, 0);
+                if (elen) bw_bytes(&pay, d->bytes + (d->offs[id] - d->base), elen);
                 id++;
             }
             if (pay.err) { free(pay.data); return pay.err; }
@@ -769,16 +884,46 @@ static int writer_log_dicts(AuraWriter *w) {
                 (pay.len && fwrite(pay.data, 1, (size_t)pay.len, w->dict_fp) != (size_t)pay.len) ||
                 fwrite(cbuf, 1, 4, w->dict_fp) != 4) {
                 free(pay.data);
-                return AURA_ERR_IO;
+                return write_err(w);
             }
             first = id;
             w->dict_logged[i] = first;
+            w->dict_len += 26 + pay.len;
             wrote = 1;
         }
     }
     free(pay.data);
-    if (wrote && fflush(w->dict_fp) != 0) return AURA_ERR_IO;
+    if (wrote && fflush(w->dict_fp) != 0) return write_err(w);
+    for (uint32_t i = 0; i < w->schema.num_columns; i++) writer_trim_dict(w, &w->dicts[i]);
     return AURA_OK;
+}
+
+/* A dictionary that takes more than its share of memory keeps the later half of it: every entry is in the journal,
+   where the rare text that repeats a dropped one is compared (journal_same) and finish reads them back (wdict_load). */
+static void writer_trim_dict(AuraWriter *w, WDict *d) {
+    if (d->nbytes - d->base <= w->text_mem) return;
+    int64_t lo = 0, hi = d->count; /* the first entry of the bytes that stay */
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        if (d->offs[mid] < d->nbytes - w->text_mem / 2) lo = mid + 1; else hi = mid;
+    }
+    const int64_t base = d->offs[lo];
+    memmove(d->bytes, d->bytes + (base - d->base), (size_t)(d->nbytes - base));
+    d->base = base;
+}
+
+/* Is entry id, which is in the journal only, the text p[0 .. len)? 1, 0, or an error. Damage to the journal is found by
+   finish, which reads all of it (wdict_load): until then it can at most make a repeated text a second entry. */
+static int journal_same(AuraWriter *w, const WDict *d, int64_t id, const uint8_t *p, int64_t len) {
+    uint8_t buf[4096];
+    if (aura_os_fseek64(w->dict_fp, d->jpos[id], SEEK_SET) != 0) return journal_err(w);
+    for (int64_t at = 0; at < len;) {
+        const size_t n = len - at < (int64_t)sizeof buf ? (size_t)(len - at) : sizeof buf;
+        if (fread(buf, 1, n, w->dict_fp) != n) return journal_err(w);
+        if (memcmp(buf, p + at, n)) return 0;
+        at += (int64_t)n;
+    }
+    return 1;
 }
 
 /* Open the sibling dictionary journal (<tmp>.dict) once the header is written, when the schema has text dicts */
@@ -819,6 +964,7 @@ static int writer_open_dict_journal(AuraWriter *w, uint32_t header_crc) {
     w->dict_fp = dfp;
     w->dict_tmp = dp;
     memset(w->dict_logged, 0, sizeof w->dict_logged);
+    w->dict_len = 16;
     return writer_log_dicts(w);
 }
 
@@ -836,7 +982,7 @@ static int writer_write_header(AuraWriter *w) {
     if (rc == AURA_OK) rc = writer_emit_bytes(w, blank, sizeof blank);
     if (rc == AURA_OK) rc = writer_emit_bytes(w, hw.data, hw.len);
     free(hw.data);
-    if (rc == AURA_OK && w->fp && fflush(w->fp) != 0) rc = AURA_ERR_IO;
+    if (rc == AURA_OK && w->fp && fflush(w->fp) != 0) rc = write_err(w);
     if (rc == AURA_OK) {
         w->header_written = 1;
         w->nkey_cols = 0;
@@ -945,10 +1091,16 @@ static int writer_land_file(AuraWriter *w) {
     return AURA_OK;
 }
 
+static AuraWriter *writer_alloc(void) {
+    AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
+    if (w) w->text_mem = text_memory();
+    return w;
+}
+
 static int writer_init_common(AuraWriter **out, const AuraSchema *schema) {
     if (!out || !schema || schema->num_columns == 0 || schema->num_columns > AURA_MAX_COLUMNS)
         return AURA_ERR_ARGS;
-    AuraWriter *w = (AuraWriter *)calloc(1, sizeof(AuraWriter));
+    AuraWriter *w = writer_alloc();
     if (!w) return AURA_ERR_NOMEM;
     w->schema = *schema;
     if (w->schema.block_target == 0) w->schema.block_target = AURA_DEFAULT_BLOCK;
@@ -1144,7 +1296,8 @@ int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes,
                 if (d->count >= INT32_MAX) return AURA_ERR_OVERFLOW;
                 int rc = wdict_reserve(d, len);
                 if (rc != AURA_OK) return rc;
-                if (len) memcpy(d->bytes + d->nbytes, str, (size_t)len);
+                if (len) memcpy(d->bytes + (d->nbytes - d->base), str, (size_t)len);
+                if (len > d->max_len) d->max_len = len;
                 d->nbytes += len;
                 d->offs[d->count + 1] = d->nbytes;
                 d->table[j] = (h32 << 32) | (uint64_t)(d->count + 1);
@@ -1154,8 +1307,12 @@ int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes,
             }
             if ((e >> 32) == h32) {
                 int64_t id = (int64_t)(uint32_t)e - 1;
-                int64_t elen = d->offs[id + 1] - d->offs[id];
-                if (elen == len && (len == 0 || memcmp(d->bytes + d->offs[id], str, (size_t)len) == 0)) {
+                const int64_t at = d->offs[id] - d->base;
+                const int same_text = d->offs[id + 1] - d->offs[id] != len ? 0 : len == 0 ? 1
+                                      : at >= 0 ? memcmp(d->bytes + at, str, (size_t)len) == 0
+                                      : journal_same(w, d, id, str, len);
+                if (same_text < 0) return same_text;
+                if (same_text) {
                     out_ids[i] = (int32_t)id;
                     break;
                 }
@@ -1312,9 +1469,7 @@ typedef struct {
     const AuraSchema *schema;
     const ColumnHint   *hints;
     const AuraColIn  *cols;
-    int64_t           base_p0;
-    int64_t           parent_rows;
-    int64_t           target_p;
+    const int64_t    *starts;     /* nb + 1: the first row of every block, and the one behind the last */
     int64_t           nb;
     BufW             *bufs;
     int64_t           bps[WRITE_WAVE_MAX];
@@ -1334,9 +1489,7 @@ static void *write_worker(void *arg) {
         if (__atomic_load_n(&W->rc, __ATOMIC_RELAXED) != 0) break;
         int64_t k = __atomic_fetch_add(&W->next_idx, 1, __ATOMIC_RELAXED);
         if (k >= W->nb) break;
-        int64_t blk_p0 = W->base_p0 + k * W->target_p;
-        int64_t bp = W->parent_rows - blk_p0;
-        if (bp > W->target_p) bp = W->target_p;
+        const int64_t blk_p0 = W->starts[k], bp = W->starts[k + 1] - blk_p0;
         W->bps[k] = bp;
         int rc = encode_block(W->schema, NULL, NULL, W->hints, NULL, bp, 0, NULL, W->cols,
                               blk_p0, 0, &W->bufs[k], &W->min_ts[k], &W->max_ts[k]);
@@ -1399,13 +1552,17 @@ static int writer_apply_order(AuraWriter *w, const uint32_t *perm, AuraColIn *co
    holds block_target messages or the next message would overflow the level budget. With final == 0 the last,
    incomplete block is left alone; *p_end / *c_end report where coding stopped. The first block triggers the
    AUTO plan (on these arrays, which start at row 0 in that case) and the header. */
+/* The level budget of a block */
+static int64_t block_levels(const AuraSchema *s) {
+    return (int64_t)s->block_target * 4 > 262144 ? (int64_t)s->block_target * 4 : 262144;
+}
+
 /* The block that starts at message p0: block_target messages, or fewer when the next message would take it over
    the level budget (max(4 * block_target, 262144) level rows; a single message may exceed it); *bp messages, *bc
    level rows. The book input cuts its batches with it (book_input.c), so that they end where blocks end. */
 static void block_extent(const AuraSchema *s, int64_t parent_rows, const int64_t *const *group_counts, int64_t p0,
                          int64_t *bp_out, int64_t *bc_out) {
-    const int64_t target_p = (int64_t)s->block_target;
-    const int64_t target_c = target_p * 4 > 262144 ? target_p * 4 : 262144;
+    const int64_t target_p = (int64_t)s->block_target, target_c = block_levels(s);
     int64_t bp = 0, bc = 0;
     while (p0 + bp < parent_rows && bp < target_p) {
         int64_t msg_c = 0;
@@ -1418,6 +1575,55 @@ static void block_extent(const AuraSchema *s, int64_t parent_rows, const int64_t
     *bc_out = bc;
 }
 
+/* Does the text of a block of np messages and nc level rows possibly reach its bound (block_text)? */
+static int block_text_near(const AuraWriter *w, int64_t np, int64_t nc) {
+    double most = 0;
+    for (uint32_t i = 0; i < w->schema.num_columns; i++)
+        most += (double)w->dicts[i].max_len * (double)(w->schema.columns[i].axis ? nc : np);
+    return most >= (double)(w->text_mem / 4);
+}
+
+/* Bytes of text in rows [r0, r0 + n) of the columns of one axis (dictionary text; the formatted values of a text form
+   are short) */
+static int64_t rows_text(const AuraWriter *w, const AuraColIn *cols, int axis, int64_t r0, int64_t n) {
+    int64_t sum = 0;
+    for (uint32_t i = 0; i < w->schema.num_columns; i++) {
+        const AuraColumn *sl = &w->schema.columns[i];
+        const WDict *d = &w->dicts[i];
+        if (sl->axis != axis || d->max_len == 0) continue;
+        const uint8_t *nl = cols[i].nulls;
+        const int32_t *ids = sl->text_form ? NULL : (const int32_t *)cols[i].data;
+        for (int64_t r = r0; r < r0 + n; r++) {
+            if (nl && nl[r]) continue;
+            const int64_t id = ids ? ids[r] : sl->text_form && cols[i].hi ? cols[i].hi[r] - 1 : -1;
+            if (id >= 0 && id < d->count) sum += d->offs[id + 1] - d->offs[id]; /* the id of an omitted row is anything */
+        }
+    }
+    return sum;
+}
+
+/* A block also ends with the message that brings its text (every row's, as a reader hands it out) to a quarter of the
+   text memory, 64 MiB unless stated: what it takes to read a block is bounded whatever its values are. Cuts the
+   block of *bp messages and *bc level rows from (p0, c0) on there; 1 when it did, or when it ends just there. */
+static int block_text_cut(const AuraWriter *w, const int64_t *const *group_counts, const AuraColIn *cols, int64_t p0,
+                          int64_t c0, int64_t *bp, int64_t *bc) {
+    if (!block_text_near(w, *bp, *bc)) return 0;
+    int64_t text = 0, c = 0;
+    for (int64_t m = 0; m < *bp; m++) {
+        int64_t nc = 0;
+        for (int g = 0; g < w->schema.num_groups; g++) nc += group_counts[g][p0 + m];
+        text += rows_text(w, cols, 0, p0 + m, 1);
+        if (nc) text += rows_text(w, cols, 1, c0 + c, nc);
+        c += nc;
+        if (text >= w->text_mem / 4) {
+            *bp = m + 1;
+            *bc = c;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                        const int64_t *const *group_counts, const AuraColIn *cols,
                        int64_t p0, int64_t c0, int final, int64_t *p_end, int64_t *c_end) {
@@ -1425,10 +1631,14 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
 
     while (p0 < parent_rows) {
         if (w->schema.num_groups == 0 && w->header_written && w->hints_ready) {
-            int64_t rem = parent_rows - p0;
-            int64_t avail = final ? ((rem + target_p - 1) / target_p) : (rem / target_p);
-            if (avail >= 2) {
-                int64_t wave = avail < WRITE_WAVE_MAX ? avail : WRITE_WAVE_MAX;
+            int64_t starts[WRITE_WAVE_MAX + 1] = {p0}, wave = 0;
+            while (wave < WRITE_WAVE_MAX && starts[wave] < parent_rows) {
+                int64_t bp = parent_rows - starts[wave] < target_p ? parent_rows - starts[wave] : target_p, bc = 0;
+                if (!block_text_cut(w, NULL, cols, starts[wave], 0, &bp, &bc) && bp < target_p && !final) break;
+                starts[wave + 1] = starts[wave] + bp;
+                wave++;
+            }
+            if (wave >= 2) {
                 int rc = writer_reserve_blocks(w, wave);
                 if (rc != AURA_OK) return rc;
                 KeyStatTmp *ktmp = NULL;
@@ -1440,9 +1650,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                     .schema      = &w->schema,
                     .hints       = w->hints,
                     .cols        = cols,
-                    .base_p0     = p0,
-                    .parent_rows = parent_rows,
-                    .target_p    = target_p,
+                    .starts      = starts,
                     .nb          = wave,
                     .bufs        = w->wave_bufs,
                     .nkey_cols   = w->nkey_cols,
@@ -1475,7 +1683,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                     w->tot_parent += W.bps[k];
                     p0 += W.bps[k];
                 }
-                if (w->fp && fflush(w->fp) != 0) { free(ktmp); return AURA_ERR_IO; }
+                if (w->fp && fflush(w->fp) != 0) { free(ktmp); return write_err(w); }
                 free(ktmp);
                 continue;
             }
@@ -1487,8 +1695,9 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         } else {
             block_extent(&w->schema, parent_rows, group_counts, p0, &bp, &bc);
         }
+        const int text_full = block_text_cut(w, group_counts, cols, p0, c0, &bp, &bc);
         /* a block that ends with the rows may grow with the next batch, unless the caller knows it ends there */
-        if (!final && bp < target_p && p0 + bp == parent_rows && !w->batch_ends_block) break;
+        if (!final && !text_full && bp < target_p && p0 + bp == parent_rows && !w->batch_ends_block) break;
 
         if (!w->header_written) {
             int need_auto = 0;
@@ -1506,9 +1715,12 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
                 w->gain = (PlanGain *)malloc(sizeof(PlanGain) * w->schema.num_columns);
                 if (!w->gain) { free(perm); return AURA_ERR_NOMEM; }
                 /* not final: rows follow these, the table's size is not known and the plan gets the full sample */
-                int rc = plan_auto_impl(&w->schema, parent_rows, child_rows, group_counts, cols, perm, &reordered, w->gain,
+                /* a first block cut for its text: planned from its rows alone, whatever came with them */
+                const int alone = text_full && w->plan_span == 0;
+                const int64_t np = alone ? bp : parent_rows, nc = alone ? bc : child_rows;
+                int rc = plan_auto_impl(&w->schema, np, nc, group_counts, cols, perm, &reordered, w->gain,
                                         w->stated, final ? 0 : INT64_MAX,
-                                        w->plan_span > 0 ? w->plan_span : (parent_rows < target_p ? parent_rows : target_p));
+                                        w->plan_span > 0 ? w->plan_span : (np < target_p ? np : target_p));
                 if (rc == AURA_OK && reordered) rc = writer_apply_order(w, perm, (AuraColIn *)cols);
                 free(perm);
                 if (rc != AURA_OK) return rc;
@@ -1551,7 +1763,7 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         if (rc != AURA_OK) return rc;
         rc = writer_emit_bytes(w, w->blk_buf.data, w->blk_buf.len);
         if (rc != AURA_OK) return rc;
-        if (w->fp && fflush(w->fp) != 0) return AURA_ERR_IO;
+        if (w->fp && fflush(w->fp) != 0) return write_err(w);
 
         w->tot_parent += bp;
         w->tot_child  += bc;
@@ -1651,10 +1863,27 @@ static int stage_append(AuraWriter *w, int64_t p0, int64_t np, int64_t c0, int64
     return AURA_OK;
 }
 
+/* Do the staged rows hold a block's text? Counts the rows added since the last call. */
+static int stage_text_full(AuraWriter *w) {
+    if (!block_text_near(w, w->st_p, w->st_c)) return 0;
+    AuraColIn cin[AURA_MAX_COLUMNS];
+    for (uint32_t i = 0; i < w->schema.num_columns; i++)
+        cin[i] = (AuraColIn){.data = w->st_col[i].data, .nulls = w->st_col[i].nulls, .hi = w->st_col[i].hi};
+    w->st_text += rows_text(w, cin, 0, w->st_text_p, w->st_p - w->st_text_p);
+    w->st_text += rows_text(w, cin, 1, w->st_text_c, w->st_c - w->st_text_c);
+    w->st_text_p = w->st_p;
+    w->st_text_c = w->st_c;
+    return w->st_text >= w->text_mem / 4;
+}
+
 /* Code the complete blocks among the staged rows (all of them when final) and move the rest to the front */
 static int writer_flush_stage(AuraWriter *w, int final) {
     if (w->st_p == 0) return AURA_OK;
     const AuraSchema *s = &w->schema;
+    /* rows that do not fill a block in any way stay: said by counts, not by a walk over them for every batch */
+    if (!final && !w->batch_ends_block && w->st_p < (int64_t)s->block_target && w->st_c <= block_levels(s) &&
+        !stage_text_full(w))
+        return AURA_OK;
     AuraColIn *cin = (AuraColIn *)calloc(s->num_columns, sizeof(AuraColIn));
     if (!cin) return AURA_ERR_NOMEM;
     const int64_t *gc[AURA_MAX_GROUPS] = {0};
@@ -1686,6 +1915,7 @@ static int writer_flush_stage(AuraWriter *w, int final) {
             if (rp > 0) memmove(w->st_gc[g], w->st_gc[g] + pe, sizeof(int64_t) * (size_t)rp);
         w->st_p = rp;
         w->st_c = rcn;
+        w->st_text = w->st_text_p = w->st_text_c = 0;
     }
     return AURA_OK;
 }
@@ -1844,19 +2074,16 @@ int aura_writer_finish(AuraWriter *w) {
         w->dicts[i].tmask = 0;
     }
     uint64_t dict_offset = w->file_pos;
-    BufW dw = {0};
+    uint32_t fcrc = 0;
+    {   /* text that no block came after (a joined file without rows) into the journal too */
+        int rc = writer_log_dicts(w);
+        if (rc != AURA_OK) return rc;
+    }
     for (uint32_t i = 0; i < w->schema.num_columns; i++) {
         if (!col_has_dict(&w->schema.columns[i])) continue;
-        int rc = wdict_encode(&w->dicts[i], &dw, w->schema.profile, &w->dict_lz);
+        int rc = wdict_encode(w, &w->dicts[i], &fcrc);
         wdict_free(&w->dicts[i]);
-        if (rc != AURA_OK) { free(dw.data); return rc; }
-    }
-    if (dw.err) { free(dw.data); return dw.err; }
-    uint32_t fcrc = aura_crc32(dw.data, dw.len, 0);
-    {
-        int rc = writer_emit_bytes(w, dw.data, dw.len);
-        free(dw.data);
-        if (rc != AURA_OK) return rc;
+        if (rc != AURA_OK) return (w->failed = rc); /* part of the record may be in the file */
     }
 
     uint64_t index_offset = w->file_pos;

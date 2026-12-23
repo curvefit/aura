@@ -99,7 +99,10 @@ values stored in the block itself (an order book from the block's level table an
 The reference writer gathers rows into blocks so that block boundaries do not depend on how the input
 was split into batches (`writer_emit`, `stage_append`, `writer_flush_stage`). A block is closed when it
 holds `block_target` parent rows, or, in a schema with groups, when adding the next message would bring
-the block's child rows above `max(4 * block_target, 262144)` (a block always takes at least one message).
+the block's child rows above `max(4 * block_target, 262144)` (a block always takes at least one message), or
+with the parent row that brings the text of its rows (the bytes of every row's strings, child rows too, as a reader
+hands them out) to 64 MiB, so that reading a block is bounded whatever its values are (`block_text_cut`; a quarter of
+`aura_set_text_memory`).
 The last block holds what is left. A batch whose input representation differs from the staged rows
 (`int64` input versus `double` input for any column) also closes the open block early. So every block has
 `1 ..= block_target` parent rows, and blocks other than the last can be shorter than `block_target`.
@@ -114,7 +117,8 @@ to `aura_writer_open` / `aura_writer_write`. The core decides how every column i
 `block_rows` rows the writer receives, however the caller sliced them (the *plan sample*). When it discovers
 the plan (no saved plan, discovery on, not a book) it holds more rows than that before it plans, 2^23 values
 over its columns (64 MiB as int64, a memory bound) or one block if that is more, so the planner's second stage
-(5.4) can price on a block past the first; the representation below still comes from the first `block_rows`
+(5.4) can price on a block past the first, but no more than up to the row that brings their strings to 256 MiB
+(`aura_set_text_memory`); the representation below still comes from the first `block_rows`
 of them. The plan is made once a row beyond the held rows arrives, otherwise at `aura_writer_finish`. So a
 one-shot write and any streamed write of the same rows give the same bytes. `more` below is true when the
 plan was made because rows beyond the sample arrived.
@@ -681,7 +685,9 @@ new file, by the same means as 3.12, and reports what it kept and dropped. It ne
   computed again. Text columns need their dictionaries, which are written last: when the trailer still names a
   dictionary section whose records hold, it is used; otherwise, for an unfinished temporary file whose writer wrote a
   sibling hidden dictionary journal (`<tmp>.dict`, flushed with CRC-checked delta records before each block and
-  deleted on finish or close), `aura_repair` recovers the dictionaries from the journal's valid records; else a file
+  deleted on finish or close; a writer whose dictionary outgrows its text memory reads the older entries back from it and
+  fails when one is not what it wrote),
+  `aura_repair` recovers the dictionaries from the journal's valid records; else a file
   with text columns is refused, naming them;
 - a book whose kept blocks hold a message without levels gets `AURA_BOOK_EMPTY_ROWS` (a killed writer may not have
   set it yet).
@@ -1900,7 +1906,8 @@ One record per `STR` or text-form column, in column order, in the dictionary sec
 
 The entries, in id order, are split into chunks (`wdict_encode`, `rdict_decode`). The writer starts a new
 chunk after 65,536 entries (`DICT_CHUNK_MAX`) or once the chunk's suffix bytes reach 4 MiB
-(`DICT_CHUNK_BYTES`; 1 MiB in Aura 1.0: the size of a chunk is the writer's choice, a reader of either reads both).
+(`DICT_CHUNK_BYTES`; 1 MiB in Aura 1.0: the size of a chunk is the writer's choice, a reader of either reads both),
+or its entries, shared prefixes included, 64 MiB (`DICT_CHUNK_SPAN`).
 A chunk:
 
 | Field | Type | Meaning |

@@ -5,12 +5,15 @@ and the file is version 12 only when a chunk took it."""
 from __future__ import annotations
 
 import json
+import sys
+from ctypes import POINTER, addressof, byref, c_char_p, c_int64, c_uint8, c_void_p, string_at
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
 import aura
+from capi import File, L
 from conftest import assert_tables_identical
 
 
@@ -135,3 +138,123 @@ def test_multi_chunk_default_lz_and_one_batch_equivalence(tmp_path):
     out_file = str(tmp_path / "big_json.aura")
     aura.write(out_file, rb)
     assert_tables_identical(aura.read_table(out_file), t)
+
+
+@pytest.fixture
+def text_memory():
+    """Sets how much text the core holds in memory (aura_set_text_memory), for this test's thread"""
+    L.aura_set_text_memory.argtypes, L.aura_set_text_memory.restype = [c_int64], c_int64
+    yield L.aura_set_text_memory
+    L.aura_set_text_memory(0)
+
+
+def long_text(n: int, size: int) -> pa.Table:
+    """Values of about `size` bytes that differ in a few places, every ninth row null, the last ones those of the start"""
+    rng = np.random.default_rng(3)
+    base = "".join(f'{{"s":"SYM{k}","p":"{v:.8f}"}},' for k, v in enumerate(rng.random(size // 28)))
+    vals = []
+    for i in range(n):
+        at = int(rng.integers(0, len(base) - 20))
+        base = base[:at] + f"{i:012d}" + base[at + 12:]
+        vals.append(None if i % 9 == 8 else base)
+    vals += vals[: n // 20]
+    return pa.table({"ts": np.arange(len(vals), dtype=np.int64) * 7, "text": vals, "k": [f"key{i % 5}" for i in range(len(vals))]})
+
+
+@pytest.mark.parametrize("profile", ["default", "fast"])
+def test_a_dictionary_kept_in_the_journal_is_coded_as_one_in_memory(tmp_path, text_memory, profile):
+    # 42 MiB of text: the coder's window over it moves (16 MiB at a time), and the values that come again at the end
+    # are compared with ones that left memory long ago. A writer without a path has no journal and holds everything.
+    t = long_text(1400, 32768)
+    text_memory(1 << 20)
+    path = str(tmp_path / "a.aura")
+    aura.write(path, t, profile=profile)
+    data = open(path, "rb").read()
+    assert data == aura.write_bytes(t, profile=profile)
+    assert_tables_identical(aura.read_table(path), t)
+    assert [p.name for p in tmp_path.iterdir()] == ["a.aura"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="nobody else can write to the open journal there")
+def test_a_journal_damaged_during_the_write_fails_it(tmp_path, text_memory):
+    # one byte of a value that is in the journal only: the file was written with it, and read back without an error
+    t = long_text(600, 8192).select(["text"])
+    text_memory(1 << 20)
+    w = aura.Writer(str(tmp_path / "a.aura"))
+    try:
+        w.write(t.slice(0, 400))
+        journal = next(p for p in tmp_path.iterdir() if p.name.endswith(".dict"))
+        value = t["text"][3].as_py().encode()
+        with open(journal, "r+b") as f:
+            at = f.read().index(value) + 5000
+            f.seek(at)
+            old = f.read(1)
+            f.seek(at)
+            f.write(b"~")
+        assert old != b"~"
+        with pytest.raises((OSError, aura.AuraError), match="journal was damaged"):
+            w.write(t.slice(400))
+            w.finish()
+    finally:
+        w.close()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no limit on the size of a file")
+def test_a_full_disk_is_named(tmp_path):
+    import resource
+
+    was = resource.getrlimit(resource.RLIMIT_FSIZE)  # Python ignores the signal, so a write past it is an error
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, was[1]))
+    try:
+        with pytest.raises(OSError, match="cannot write.*File too large"):
+            aura.write(str(tmp_path / "a.aura"), long_text(600, 8192))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, was)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_block_ends_with_its_text(text_memory):
+    # a quarter of the text memory or a row more, whatever the batches were; without long texts nothing changes
+    t = long_text(600, 4096)
+    whole = aura.write_bytes(t)
+    assert aura.info(whole)["blocks"] == 1
+    text_memory(1 << 18)
+    data = aura.write_bytes(t)
+    rows, sizes = 0, [len(v.as_py() or "") + 4 for v in t["text"]]
+    for b in aura.scan(data, columns=["ts"]):
+        n = len(b["ts"])
+        text = sum(sizes[rows: rows + n])
+        assert text - sizes[rows + n - 1] < 1 << 16 and (text >= 1 << 16 or rows + n == t.num_rows)
+        rows += n
+    assert rows == t.num_rows
+    assert_tables_identical(aura.read_table(data), t)
+    for step in (1, 7, 100):
+        with aura.Writer(None) as w:
+            for at in range(0, t.num_rows, step):
+                w.write(t.slice(at, step))
+            assert w.finish() == data, step
+    text_memory(0)
+    assert aura.write_bytes(t) == whole
+
+
+def test_a_dictionary_decoded_into_a_scratch_file(tmp_path, text_memory):
+    t = long_text(700, 8192)
+    f = File(aura.write_bytes(t))
+    text_memory(1 << 20)
+    L.aura_file_spill.argtypes = [c_void_p, c_char_p]
+    assert L.aura_file_spill(f.f, str(tmp_path / "out").encode()) == 0
+    col = next(i for i in range(3) if L.aura_file_schema(f.f).contents.columns[i].name == b"text")
+    n, offs, data = c_int64(), POINTER(c_int64)(), POINTER(c_uint8)()
+    assert L.aura_file_str_dict(f.f, col, byref(n), byref(offs), byref(data)) == 0
+    want = list(dict.fromkeys(v for v in t["text"].to_pylist() if v is not None))
+    assert offs[n.value] > 1 << 20
+    assert [string_at(addressof(data.contents) + offs[i], offs[i + 1] - offs[i]).decode() for i in range(n.value)] == want
+    assert list(tmp_path.iterdir()) == []
+    f.close()
+    # a folder that is not there is an error, not a file that takes the memory after all
+    if sys.platform != "win32":
+        f = File(aura.write_bytes(t))
+        assert L.aura_file_spill(f.f, str(tmp_path / "no" / "out").encode()) == 0
+        assert L.aura_file_str_dict(f.f, col, byref(n), byref(offs), byref(data)) != 0
+        f.close()
