@@ -379,7 +379,8 @@ Memory stays bounded as below: a block holds at most `max(4 * block size, 262144
 
 The restored file has the columns, types, field metadata and rows, in order, that Arrow C++ (pyarrow) reads from the
 source, and the source's footer key-values, sorted by key. It has its own row groups (up to 1,048,576 rows, fewer when
-their encoded columns reach 256 MB or their values 1 GiB), pages, encodings and codec.
+their encoded columns reach 256 MB or their values 1 GiB), pages, encodings and codec. A column with a text or
+fixed-width value of more than 4 KiB has no statistics in the Rust revert's file.
 
 - What only the embedded Arrow schema (`ARROW:schema`) says comes back with it: a duration, the zone of a timestamp, a
   dictionary of text or binary (stored as its values, in Aura and in the hash), a UUID or JSON extension type.

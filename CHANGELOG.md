@@ -58,6 +58,9 @@ section 10). This release reads both.
 
 ### Fixed
 
+- `aura revert --to parquet` of a column with a value of more than about 16 MB printed `verified=true` for a file that
+  pyarrow could not open: the largest value of a page was in the page's header too, and in the footer. Columns with a
+  value of more than 4 KiB have no statistics now, as in Arrow C++; the statistics of other columns are as before.
 - A write that ran out of disk said "I/O error" at some places; it says which file and what the system said.
 - The Rust port changed some Parquet columns and printed `verified=true`: durations and `date64` came back as `int64`, a
   timestamp in seconds lost its zone, an INT96 timestamp beyond 64-bit nanoseconds became another date. They come back

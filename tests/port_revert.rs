@@ -743,6 +743,49 @@ mod parquet_files {
         );
     }
 
+    /// The revert put the largest value of a page into its header, which other readers take up to 16 MiB of, and into the
+    /// footer: columns with a value of more than 4 KiB have no statistics, in lists too, and the others have them
+    #[test]
+    fn a_very_long_value_is_not_in_the_page_header() {
+        let long = "0123456789abcdef".repeat(20 << 16);
+        let texts: StringArray = vec!["abc", &long, "xy"].into();
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        for i in 0..3 {
+            lists
+                .values()
+                .append_value(if i == 1 { &long } else { "a" });
+            lists.append(true);
+        }
+        let wide = arrow_array::FixedSizeBinaryArray::try_from_iter((0..3).map(|i| [i; 5000]));
+        let columns: [(&str, ArrayRef); 5] = [
+            ("i", Arc::new(Int64Array::from(vec![1, 2, 3]))),
+            ("short", Arc::new(StringArray::from(vec!["a", "b", "c"]))),
+            ("texts", Arc::new(texts)),
+            ("lists", Arc::new(lists.finish())),
+            ("wide", Arc::new(wide.unwrap())),
+        ];
+        let table = RecordBatch::try_from_iter(columns).unwrap();
+        for batch in [table.project(&[0, 1, 2, 4]).unwrap(), table] {
+            let src = parquet_of(&batch, None);
+            let (data, _) = port_bytes(&src, None, &PortOptions::default()).unwrap();
+            let (back, r) = revert_bytes(&data, &to_parquet()).unwrap();
+            assert!(r.verified);
+            assert_eq!(rows_of(&back), batch);
+            let meta = metadata_of(&back);
+            for c in meta.metadata().row_group(0).columns() {
+                let short = ["i", "short"].contains(&c.column_path().string().as_str());
+                assert_eq!(c.statistics().is_some(), short, "{}", c.column_path());
+                // the value is in the dictionary page, what follows it are indices
+                let (start, len) = c.byte_range();
+                let rest = start + len - c.data_page_offset() as u64;
+                assert!(rest < 1 << 20, "{}: {rest}", c.column_path());
+            }
+            let n = back.len();
+            let footer = u32::from_le_bytes(back[n - 8..n - 4].try_into().unwrap());
+            assert!(footer < 1 << 14, "{footer}");
+        }
+    }
+
     /// Texts in lists are held and cut the same way, and the file does not depend on the batches it came in
     #[test]
     fn long_texts_in_lists() {

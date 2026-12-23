@@ -31,8 +31,8 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{
-    add_encoded_arrow_schema_to_metadata, parquet_to_arrow_schema, ArrowWriter, ProjectionMask,
-    ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY,
+    add_encoded_arrow_schema_to_metadata, parquet_to_arrow_schema, ArrowSchemaConverter,
+    ArrowWriter, ProjectionMask, ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY,
 };
 use parquet::basic::{
     BrotliLevel, Compression, GzipLevel, LogicalType, Repetition, Type as PhysicalType, ZstdLevel,
@@ -41,7 +41,7 @@ use parquet::column::page::{Page, PageReader};
 use parquet::column::reader::ColumnReader;
 use parquet::data_type::Int96;
 use parquet::file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::reader::{ChunkReader, FileReader};
 use parquet::file::serialized_reader::{SerializedFileReader, SerializedPageReader};
 use parquet::format::PageHeader;
@@ -1380,13 +1380,19 @@ impl<I: Input + ?Sized> Columns for Source<'_, I> {
     }
 }
 
+/// Longest value whose column gets statistics: as in Arrow C++. The library puts the smallest and the largest value
+/// whole into every page header and into the footer, and readers refuse a page header of more than 16 MiB.
+const STATISTICS_BYTES: usize = 4096;
+
 /// A Parquet writer that takes batches in wide types and writes a file of the caller's types: `schema` is embedded
-/// as Arrow writers do, and its metadata goes to the footer too, but for the keys whose place `places` says.
+/// as Arrow writers do, and its metadata goes to the footer too, but for the keys whose place `places` says. The
+/// columns that `longest` gives a value of more than [`STATISTICS_BYTES`] have no statistics.
 fn parquet_writer<W: Write + Send>(
     w: W,
     schema: &Schema,
     places: &Places,
     compression: Compression,
+    longest: &[usize],
 ) -> Result<ArrowWriter<W>> {
     let mut kv: Vec<KeyValue> = schema
         .metadata()
@@ -1395,10 +1401,20 @@ fn parquet_writer<W: Write + Send>(
         .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
         .collect();
     kv.sort_by(|a, b| a.key.cmp(&b.key));
+    let wide = wide_schema(schema);
+    let parquet = ArrowSchemaConverter::new()
+        .convert(&wide)
+        .map_err(pq("create Parquet writer"))?;
     let mut props = WriterProperties::builder()
         .set_compression(compression)
-        .set_key_value_metadata(Some(kv))
-        .build();
+        .set_key_value_metadata(Some(kv));
+    for leaf in 0..parquet.num_columns() {
+        if longest[parquet.get_column_root_idx(leaf)] > STATISTICS_BYTES {
+            let path = parquet.column(leaf).path().clone();
+            props = props.set_column_statistics_enabled(path, EnabledStatistics::None);
+        }
+    }
+    let mut props = props.build();
     let mut embedded = schema.metadata().clone();
     for (k, place) in places {
         match place {
@@ -1412,8 +1428,7 @@ fn parquet_writer<W: Write + Send>(
     let opts = ArrowWriterOptions::new()
         .with_properties(props)
         .with_skip_arrow_metadata(true); // it is the caller's, set above
-    ArrowWriter::try_new_with_options(w, wide_schema(schema), opts)
-        .map_err(pq("create Parquet writer"))
+    ArrowWriter::try_new_with_options(w, wide, opts).map_err(pq("create Parquet writer"))
 }
 
 /// `values`: bytes of the values in the row group being written, kept from call to call.
@@ -1710,6 +1725,48 @@ impl<'a> Blocks<'a> {
         })))
     }
 
+    /// The longest text or fixed-width value of every column of the caller's.
+    fn longest(&self) -> Result<Vec<usize>> {
+        fn fixed(dt: &DataType) -> usize {
+            match dt {
+                DataType::FixedSizeBinary(w) => *w as usize,
+                DataType::Struct(fields) => {
+                    let widths = fields.iter().map(|f| fixed(f.data_type()));
+                    widths.max().unwrap_or(0)
+                }
+                dt => item_of(dt).map_or(0, |f| fixed(f.data_type())),
+            }
+        }
+        let fields = self.schema.fields().iter();
+        let mut longest: Vec<usize> = fields.map(|f| fixed(f.data_type())).collect();
+        let raw = unsafe { &*ffi::aura_file_schema(self.file.raw_ptr()) };
+        for (i, c) in raw.columns[..raw.num_columns as usize].iter().enumerate() {
+            if unsafe { ffi::aura_file_str_count(self.file.raw_ptr(), i as u32) } == 0 {
+                continue;
+            }
+            let dictionary = self.file.str_dict(i)?;
+            let lengths = dictionary.offsets().windows(2).map(|w| w[1] - w[0]);
+            let most = lengths.max().unwrap_or(0) as usize;
+            let name = unsafe { std::ffi::CStr::from_ptr(c.name.as_ptr()) }.to_string_lossy();
+            for (at, longest) in longest.iter_mut().enumerate() {
+                let of_this = match &self.lists {
+                    None => c.position as usize == at,
+                    Some(l) => {
+                        let (parents, children) = (
+                            l.parents(&self.schema, &[at]),
+                            l.children(&self.schema, &[at]),
+                        );
+                        parents.iter().chain(&children).any(|(n, _)| *n == name)
+                    }
+                };
+                if of_this {
+                    *longest = most.max(*longest);
+                }
+            }
+        }
+        Ok(longest)
+    }
+
     /// Bytes of the dictionaries of these columns, or of all without names.
     fn dictionary_bytes(&self, names: &[*const c_char]) -> Result<usize> {
         let raw = unsafe { &*ffi::aura_file_schema(self.file.raw_ptr()) };
@@ -1762,7 +1819,9 @@ fn parquet_trip(
     places: &Places,
     batches: Vec<RecordBatch>,
 ) -> Result<((SchemaRef, Places), Vec<RecordBatch>)> {
-    let mut w = parquet_writer(Vec::new(), schema, places, Compression::UNCOMPRESSED)?;
+    // nobody asks this file for statistics
+    let none = vec![usize::MAX; schema.fields().len()];
+    let mut w = parquet_writer(Vec::new(), schema, places, Compression::UNCOMPRESSED, &none)?;
     let mut values = 0;
     for b in batches {
         write_batch(&mut w, b, &mut values)?;
@@ -2105,7 +2164,7 @@ pub(crate) fn write_parquet<W: Write + Send>(
     };
     let ahead = threads.saturating_sub(1).max(1); // this thread writes
     let blocks = Blocks::new(file, schema.clone(), lists, ahead);
-    let mut pw = parquet_writer(w, &schema, &places, codec)?;
+    let mut pw = parquet_writer(w, &schema, &places, codec, &blocks.longest()?)?;
     let mut values = 0;
     each(threads, 1, blocks.batches(None)?, Ok, |b| {
         write_batch(&mut pw, b, &mut values)
@@ -2289,7 +2348,6 @@ mod tests {
 
     #[test]
     fn passes_over_a_column_give_the_hash_of_the_whole_table() {
-        use parquet::file::properties::EnabledStatistics;
         let schema = schema();
         let nulls: [fn(usize) -> bool; 4] = [|_| false, |r| r % 3 == 1, |r| r == 80_010, |_| true];
         for sizes in [&[0][..], &[1], &[8], &[13, 70_001, 5, 10_000]] {

@@ -301,6 +301,25 @@ def test_cli_puts_footer_keys_back_in_the_footer(tmp_path: Path, lists: bool) ->
         assert pq.read_schema(back).metadata == {b"both": b"1", b"footer": b"2"}
 
 
+def test_cli_reverts_a_very_long_value_for_pyarrow(tmp_path: Path) -> None:
+    """The largest value of a page was in its header too, and pyarrow reads page headers of up to 16 MiB: it could not
+    open what `verified=true` was printed for. Columns of short values keep their statistics."""
+    cli = _parquet_cli()
+    long = b"0123456789abcdef" * (20 << 16)
+    table = pa.table({"i": [1, 2, 3], "s": ["a", None, "c"], "b": pa.array([b"abc", long, b"xy"], pa.binary()),
+                      "l": pa.array([["a"], [long.decode(), None], []], pa.list_(pa.string()))})
+    src, out, back = (str(tmp_path / n) for n in ("a.parquet", "a.aura", "b.parquet"))
+    for cols in (["i", "s", "b"], ["i", "s", "b", "l"]):
+        t = table.select(cols)
+        pq.write_table(t, src, use_dictionary=False)
+        subprocess.run([cli, "port", src, out, "--no-ts"], check=True, capture_output=True)
+        r = subprocess.run([cli, "revert", out, back, "--to", "parquet"], check=True, capture_output=True, text=True)
+        assert "verified=true" in r.stdout
+        assert pq.read_table(back).equals(pq.read_table(src), check_metadata=True)
+        group = pq.ParquetFile(back).metadata.row_group(0)
+        assert [group.column(c).is_stats_set for c in range(len(cols))] == [True, True, False, False][: len(cols)]
+
+
 @pytest.mark.parametrize("name", ["decimal32", "decimal64", "string_view", "list of lists"])
 def test_cli_refuses_parquet_types_it_does_not_know(tmp_path: Path, name: str) -> None:
     cli = _parquet_cli()
