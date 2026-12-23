@@ -192,7 +192,7 @@ typedef struct {
     uint8_t lane_ready;
     uint8_t lane_mode;
     uint8_t use_copy;
-    uint8_t use_dec;
+    uint8_t use_dec; /* 2: too many escape classes with all decimal exponents: choose them per block */
     uint8_t shift_ready;
     int8_t  ref_shift;
 } ColumnHint;

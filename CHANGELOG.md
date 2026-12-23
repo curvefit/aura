@@ -24,6 +24,9 @@ section 10). This release reads both.
 
 ### Writing and maintenance
 
+- **Values with many different numbers of places:** a lane that would need more than 192 escape classes with every
+  decimal exponent used to be coded without any; the writer now keeps the exponents that save most (6.3). No change
+  of format: every release that reads version 11 reads these lanes.
 - **Books in bounded memory:** with every role and column stated, `write_book` / `aura.BookWriter` / Rust `Book`
   write the book as its messages complete, holding the first rows (for the plan) and one message; a book whose
   roles are found holds at most 2^30 values and refuses more with what to state. `level_columns=` in Python;

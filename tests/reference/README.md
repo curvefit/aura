@@ -59,7 +59,7 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | `contexts` | 256 | 1 | 24509 | every context mode of 5.2 on a lane long enough to be coded with its classes (DEPTH8 on a parent column: one class), from a saved plan |
 | `omit_when_zero` | 48 | 3 | 3235 | OMIT_WHEN_ZERO with SHIFT_M1 (omit flag 1), a block with a present 0 (flag 0) and a block that breaks the rule (flag 2, dense); DIFF under omit |
 | `lanes` | 512 | 1 | 84105 | one RAW column per lane mode and coder of section 6, written from a saved plan so that the predictor does not hide the shape |
-| `lanes_wide_alphabet` | 2048 | 1 | 56765 | a lane of more than 256 symbols (escape classes of every bit length, sign and mantissa: the 32-way coder at table log 11 or less, or the static coder) and one whose escape classes pass the limit, with nulls: L_RAW64 with special codes *Large:* more than 512 escape classes need more than 512 rows. |
+| `lanes_wide_alphabet` | 2048 | 1 | 52824 | a lane of more than 256 symbols (escape classes of every bit length, sign and mantissa: the 32-way coder at table log 11 or less, or the static coder) and one that would need more escape classes than there are with every decimal exponent, with nulls *Large:* more than 512 escape classes need more than 512 rows. |
 | `lanes_small_blocks` | 34 | 3 | 2388 | blocks of 16, 16 and 2 rows: a GRID lane with no items (L_EMPTY), seeds of a two-row block, and a last block of one null and one 64-bit value (L_RAW64 with special codes) |
 | `dictionary_chunks` | 65537 | 2 | 594431 | 65,537 distinct entries: a dictionary of two chunks (8.3 starts a chunk after 65,536 entries) *Large:* a second dictionary chunk needs more than 65,536 distinct entries. |
 | `book_flat` | 128 | 4 | 14805 | a flat book of level updates: text side stated, time, price, quantity and snapshot flag found, a message column, a further level column (a second STATE value), snapshot messages, several blocks with starting books |
@@ -254,11 +254,11 @@ Order books (`book`): `best_after_each_message` holds `bid_px`, `bid_qty`, `ask_
 | 6.10 | L_RAW64 with special codes | `lanes_small_blocks` |
 | 6.3 | CDE flag CF_UNSIGNED | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 28 more |
 | 6.3 | CDE flag CF_SENTINEL | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 13 more |
-| 6.3 | CDE flag CF_DECIMAL | `types_integers`, `types_floats`, `types_times`, `types_text` and 15 more |
+| 6.3 | CDE flag CF_DECIMAL | `types_integers`, `types_floats`, `types_times`, `types_text` and 16 more |
 | 6.3 | CDE flag CF_SUB2 | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 30 more |
 | 6.3 | CDE flag CF_COPY | `lanes` |
 | 6.3 | CDE common divisor g > 1 | `types_text`, `book_flat`, `book_empty_messages`, `book_from_plan` and 7 more |
-| 6.3 | CDE escape with a decimal exponent | `types_floats`, `types_times`, `types_text`, `text_forms` and 11 more |
+| 6.3 | CDE escape with a decimal exponent | `types_floats`, `types_times`, `types_text`, `text_forms` and 12 more |
 | 6.4 | coder CODER_SHUF32 | `predictors_stated`, `lanes`, `dictionary_lz`, `saved_plan` and 1 more |
 | 6.4 | coder CODER_IL32 | `types_floats`, `predictors_stated`, `contexts`, `lanes` and 10 more |
 | 6.4 | coder CODER_STATIC | `types_integers`, `types_floats`, `types_decimals`, `types_times` and 25 more |

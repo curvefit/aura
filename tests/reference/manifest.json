@@ -3095,7 +3095,7 @@
     "6.6",
     "6.10"
    ],
-   "why": "a lane of more than 256 symbols (escape classes of every bit length, sign and mantissa: the 32-way coder at table log 11 or less, or the static coder) and one whose escape classes pass the limit, with nulls: L_RAW64 with special codes",
+   "why": "a lane of more than 256 symbols (escape classes of every bit length, sign and mantissa: the 32-way coder at table log 11 or less, or the static coder) and one that would need more escape classes than there are with every decimal exponent, with nulls",
    "call": "write",
    "python_options": {
     "plan": "plan.txt"
@@ -3154,8 +3154,8 @@
    "expected": "input",
    "files": {
     "lanes_wide_alphabet/file.aura": {
-     "bytes": 23580,
-     "sha256": "b29c9f54a2bdcdbb7f43c86004170a2d5204d371f0ee6b8072d0a7a2358fe5b9"
+     "bytes": 19639,
+     "sha256": "a19df7f2e7664f057e97744e5837eccfcdcccfa1e352d91fcab3bddb350afcfc"
     },
     "lanes_wide_alphabet/input.bin": {
      "bytes": 33024,
@@ -3190,6 +3190,8 @@
     "il32 more than 256 symbols": 2,
     "nulls in-band (special code)": 1,
     "CF_SENTINEL": 1,
+    "CF_DECIMAL": 1,
+    "CDE escape with decimal exponent": 449,
     "il32 table log 10": 1
    }
   },

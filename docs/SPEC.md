@@ -1365,7 +1365,10 @@ uses it. After all items, `ceil(bits_read / 8)` must equal `raw_len`.
 Writer side (for reference): `g` is the GCD of the absolute normal values (1 if any is `INT64_MIN` or
 there are none); dictionary values and escapes code `x / g`. Dictionary entries are ordered by descending
 frequency. With `CF_DECIMAL` the writer divides an escape's `u` by 10 while it is a multiple of 10 (at
-most 18 times) and records the count in `e`. `CF_COPY` is considered for lanes of at least 128 items and
+most 18 times) and records the count in `e`. Values with many different numbers of zeros
+can need more than 192 classes this way; the writer then keeps fewer exponents, dropping first those that save the
+fewest bits (a value with 7 zeros takes the largest exponent kept that is at most 7), or none when that is estimated
+to be smaller. `CF_COPY` is considered for lanes of at least 128 items and
 profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent earlier equal value,
 if within 8, and the writer only copies from items that are not special codes (a copy of a special
 item would read its value 0).

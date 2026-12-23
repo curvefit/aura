@@ -165,7 +165,7 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
         }
         uint64_t rb;
         int nb;
-        uint16_t cls = cde_class(unzz(e->key), 0, 0, &rb, &nb) & 1023;
+        uint16_t cls = cde_class(unzz(e->key), 0, NULL, &rb, &nb) & 1023;
         if (!cls_cnt[cls]) used[nused++] = cls;
         cls_cnt[cls] += e->cnt;
         raw_bits += (int64_t)nb * e->cnt;

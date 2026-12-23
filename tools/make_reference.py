@@ -477,8 +477,8 @@ def lanes_wide_alphabet() -> Case:
         ("classes_nulls", T("int64"), arr(dec, T("int64"), nul)),
     ], plan=plan_text(65536, "-", lines), why="a lane of more than 256 symbols (escape classes of every bit length, sign "
                                               "and mantissa: the 32-way coder at table log 11 or less, or the static "
-                                              "coder) and one whose escape classes pass the limit, with nulls: "
-                                              "L_RAW64 with special codes",
+                                              "coder) and one that would need more escape classes than there are "
+                                              "with every decimal exponent, with nulls",
         large="more than 512 escape classes need more than 512 rows")
 
 

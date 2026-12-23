@@ -103,6 +103,23 @@ def test_the_writer_uses_the_32_way_coder_for_a_wide_lane():
     assert rc == 0 and np.array_equal(got, x)
 
 
+@pytest.mark.parametrize("places", [[0, 1, 2, 2, 2, 3, 5, 8], [2, 5, 8], list(range(12))])
+@pytest.mark.parametrize("low", [1, -(10**7)])
+def test_a_lane_of_many_decimal_exponents_keeps_those_that_save_most(places, low):
+    """Seven digits before 0 to 11 zeros: with the bit lengths, signs and exponents that is more classes than the writer
+    allows with every exponent, and without any the zeros cost up to 5 bytes a value (6.3, writer side)."""
+    n, rng = 6000, np.random.default_rng(4)
+    x = rng.integers(low, 10**7, n) * 10 ** (max(places) - np.asarray(places, np.int64)[rng.integers(0, len(places), n)])
+    S = capi.schema([dict(name="x", kind=capi.C.AURA_KIND_INT64, op=capi.C.AURA_OP_RAW)], block_target=2048)
+    rc, data, _ = capi.write(S, [(n, 0, None, [(x, None, False)])])
+    assert rc == 0 and data[4] == 11
+    f = capi.File(data)
+    rc, res = f.read({0: (np.int64, n, False)})
+    f.close()
+    assert rc == 0 and np.array_equal(res[0][0], x)
+    assert len(data) < 4.6 * n
+
+
 def test_a_wide_alphabet_at_table_log_12_is_refused():
     """32 - 2 * 12 = 8 bits hold at most 256 symbols: a stream of S_tot > 256 at table log 12 is corrupt"""
     data, x, p, _ = _il32_case()
