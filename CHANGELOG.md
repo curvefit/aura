@@ -27,7 +27,9 @@ section 10). This release reads both.
 - **Decimals of many places:** a decimal column whose values need fewer places than its type has, and do not all fit
   `int64` at the scale of the type, is stored at the places each block needs, with the rest of a value that needs more
   as an exception (4.7). Values of 3 places in a `decimal(38, 18)` take the bytes of a `decimal(18, 3)`, give or take
-  a few.
+  a few. The writer decides on the rows it holds before it plans (2^23 values over the columns, or a block): a first
+  value beyond `int64` after them is an exception, as before. The doubles a decimal column reads as do not depend on
+  how it is stored (4.6).
 - **Scales above 18:** decimals of up to 76 places are written and read (values up to 128 bits, as before). A book's
   price and quantity still need a scale of at most 18.
 
@@ -74,6 +76,9 @@ versions 11 to 14.
 
 ### Fixed
 
+- **Decimals beyond `int64` read as doubles:** the unscaled integer was rounded twice before the division by
+  `10^scale`, so up to one value in seven came out as a neighbouring double. It is rounded once now, like a smaller
+  one (4.6).
 - `aura revert --to parquet` of a column with a value of more than about 16 MB printed `verified=true` for a file that
   pyarrow could not open: the largest value of a page was in the page's header too, and in the footer. Columns with a
   value of more than 4 KiB have no statistics now, as in Arrow C++; the statistics of other columns are as before.

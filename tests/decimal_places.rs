@@ -46,6 +46,29 @@ fn a_decimal_batch_round_trips_at_every_scale() {
     }
 }
 
+/// Whatever places the blocks are stored at, `decimals` is the scale of the integers a read gives, and a double is
+/// that integer over a power of ten, each rounded to a double first (docs/SPEC.md 4.6)
+#[test]
+fn decimals_and_doubles_are_those_of_the_type() {
+    for (scale, power) in [(18u8, 1e18), (30, 1e30)] {
+        let vals = values(9000, u32::from(scale));
+        let col = Column::Fixed128 {
+            values: vals.clone(),
+            scale,
+        };
+        let raw = write_to_vec(&Batch::new(vec![("d", col)]).unwrap()).unwrap();
+        assert_eq!(raw[4], 14);
+        let f = File::from_bytes(raw).unwrap();
+        assert_eq!(f.schema().columns()[0].decimals, Some(scale));
+        let got = f.query().floats(true).finish().unwrap();
+        let Column::Float64 { values: got, .. } = got.column("d").unwrap() else {
+            panic!("not doubles")
+        };
+        let want: Vec<u64> = vals.iter().map(|&v| (v as f64 / power).to_bits()).collect();
+        assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want);
+    }
+}
+
 #[test]
 fn head_prints_the_exact_decimal() {
     let dir = std::env::temp_dir().join(format!("aura-places-{}", std::process::id()));
@@ -74,6 +97,16 @@ fn head_prints_the_exact_decimal() {
     ] {
         assert!(text.contains(want), "{want} is not in\n{text}");
     }
+    let info = Command::new(env!("CARGO_BIN_EXE_aura"))
+        .arg("info")
+        .arg(&path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(info.stdout).unwrap();
+    assert!(
+        text.contains(" 20+exc "),
+        "the decimals of the type are not in\n{text}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

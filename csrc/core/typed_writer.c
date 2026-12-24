@@ -1863,9 +1863,9 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
     return AURA_OK;
 }
 
-/* A decimal column whose values leave int64 at its type's scale, or may in a later row, or whose type has more than
-   18 places: stored at each block's own places (4.7) when its values need fewer places than the type has. The scale
-   is the places of the sample, which the planner's candidates see. */
+/* A decimal column with a value that leaves int64 at its type's scale, or whose type has more than 18 places: stored
+   at each block's own places (4.7) when its values need fewer places than the type has. The scale is the places of
+   the sample, which the planner's candidates see. */
 static int plan_decimal_places(TypedIn *t, uint32_t i, int64_t n) {
     const AuraLogical *ty = &t->types[i];
     const TStage *s = &t->st[i];
@@ -1935,7 +1935,7 @@ static int plan_column(TypedIn *t, uint32_t i, int64_t n, int more, int is_time)
         }
         /* values beyond int64 (in the sample, or possible later: precision above 18 digits) are exceptions */
         if (p->has_wide || (more && ty->dec_precision > 18)) p->flags |= AURA_COL_EXCEPTIONS;
-        if (ty->dec_scale > 0 && ((p->flags & AURA_COL_EXCEPTIONS) || ty->dec_scale > 18) && !is_time &&
+        if (ty->dec_scale > 0 && (p->has_wide || ty->dec_scale > 18) && !is_time &&
             plan_decimal_places(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
         break;
     case AURA_T_TIMESTAMP: case AURA_T_DATE32: case AURA_T_DATE64:
@@ -2047,8 +2047,21 @@ static int stated_order(TypedIn *t) {
     return AURA_OK;
 }
 
-/* Make the plan from the first n staged rows (the plan sample); `more`: rows beyond them may follow (D3) */
-static int typed_plan(AuraWriter *w, int64_t n, int more) {
+/* Whether a decimal in rows [n, rows) leaves int64: the rows held beyond the plan sample. The column is then a places
+   column (4.7), as when such a value is in the sample */
+static int wide_later(const AuraArrayIn *a, const AuraLogical *ty, int64_t n, int64_t rows) {
+    if (ty->type != AURA_T_DECIMAL || !ty->dec_scale || ty->dec_scale > 18 || ty->dec_width <= 8 || ty->dec_precision <= 18) return 0;
+    for (int64_t j = a->offset + n; j < a->offset + rows; j++) {
+        int64_t lo, hi;
+        in_dec(a->values, j, ty->dec_width, &lo, &hi);
+        if (hi != (lo >> 63) && !in_null(a, j)) return 1;
+    }
+    return 0;
+}
+
+/* Make the plan from the first n staged rows (the plan sample); `more`: rows beyond them may follow (D3). cols: the
+   `rows` rows held (typed_hold_rows), the sample first */
+static int typed_plan(AuraWriter *w, int64_t n, int more, const AuraArrayIn *cols, int64_t rows) {
     TypedIn *t = w->typed;
     const AuraSchema *sv = t->saved;
     int32_t ts = -1;
@@ -2062,6 +2075,8 @@ static int typed_plan(AuraWriter *w, int64_t n, int more) {
         for (uint32_t i = 0; i < t->n; i++) {
             rc = plan_column(t, i, n, more, (int32_t)i == ts);
             if (rc != AURA_OK) return rc;
+            if (!t->plan[i].has_wide && (int32_t)i != ts && wide_later(&cols[i], &t->types[i], n, rows) &&
+                plan_decimal_places(t, i, n) != AURA_OK) return terr(AURA_ERR_NOMEM, "out of memory");
         }
         if (ts >= 0) {
             uint8_t ty = t->types[ts].type;
@@ -2553,11 +2568,11 @@ static int64_t typed_hold_rows(const TypedIn *t) {
 static int typed_plan_and_flush(AuraWriter *w, int more) {
     TypedIn *t = w->typed;
     int64_t n = t->st_rows < (int64_t)t->block_rows ? t->st_rows : (int64_t)t->block_rows;
-    int rc = typed_plan(w, n, more || t->st_rows > n);
-    if (rc != AURA_OK) return rc;
     AuraArrayIn *sa = (AuraArrayIn *)calloc(t->n, sizeof(AuraArrayIn));
     if (!sa) return terr(AURA_ERR_NOMEM, "out of memory");
     tstage_arrays(t, sa);
+    int rc = typed_plan(w, n, more || t->st_rows > n, sa, t->st_rows);
+    if (rc != AURA_OK) { free(sa); return rc; }
     /* more than a block held: the rows go in as one batch, so the planner's second stage sees all of them */
     w->plan_span = t->st_rows > (int64_t)t->block_rows ? t->st_rows : 0;
     if (t->st_rows == 0)
@@ -2634,7 +2649,7 @@ int aura_writer_write(AuraWriter *w, const AuraArrayIn *cols, int64_t rows) {
             int64_t plan_n = span < (int64_t)t->block_rows ? span : (int64_t)t->block_rows;
             int more = t->one_batch ? (rows > plan_n) : 1;
             rc = tstage_borrow(t, cols, plan_n);
-            if (rc == AURA_OK) rc = typed_plan(w, plan_n, more);
+            if (rc == AURA_OK) rc = typed_plan(w, plan_n, more, cols, span);
             for (uint32_t i = 0; i < t->n; i++) tstage_free(&t->st[i]);
             t->st_rows = 0;
             if (rc != AURA_OK) return (w->failed = rc);

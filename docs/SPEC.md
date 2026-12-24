@@ -155,10 +155,11 @@ The representation step, per column, on the plan sample:
   payload bits.
 - `DECIMAL`: `EXCEPTIONS` when a sample value is beyond int64, or `more` and the precision is above 18.
   A 32-byte value whose upper 16 bytes are not the sign of the lower ones is refused (`AURA_ERR_OVERFLOW`).
-  A column with `EXCEPTIONS` or a type scale above 18 is a places column (4.7) when the places chosen on at most
-  4,096 rows of the sample (all, or four even runs), at most 18, are fewer than its type's; those places are its
-  `scale`. Places columns of one type scale then take the largest `scale` among them where their sampled values fit
-  int64 at it, so the planner can compare their ticks.
+  A column with a value beyond int64 among the held rows, or with a type scale above 18, is a places column (4.7) when
+  the places chosen on at most 4,096 rows of the sample (all, or four even runs), at most 18, are fewer than its
+  type's; those places are its `scale`, and it has `EXCEPTIONS`. In any other column a value beyond int64 that comes
+  after the held rows is an exception of 4.6. Places columns of one type scale then take the largest `scale` among
+  them where their sampled values fit int64 at it, so the planner can compare their ticks.
 - Then scales are harmonised: `FLOAT64` columns whose smallest exact scale on the sample is the same, but
   whose planned scales differ, all move to the smallest planned scale when at most 1 value in 16 of each
   misses that grid (those values are exceptions), else all go back to their exact scale.
@@ -847,7 +848,12 @@ section has a third lane:
 The writer gives such a row the previous row's tick. A reader that wants `int64` values receives the low
 words and, through `AuraColOut.hi`, the high word of every row (the sign of the low word where the value
 fits); without that buffer the reference reader refuses a block holding a value beyond `int64`
-(`AURA_ERR_OVERFLOW`). Read as doubles, the 128-bit value is converted.
+(`AURA_ERR_OVERFLOW`).
+
+**Decimals as doubles.** Read as a double, any decimal is `(double)value / (double)10^D`, with `value` its 128-bit
+integer and `D` its type's scale: both are rounded to the nearest double (ties to even), then divided once. Equal
+decimals of one type are therefore equal doubles, however they are stored. Up to 2^53 (and `D <= 22`) that is the double
+nearest to the decimal; beyond, it can be the double next to it.
 
 **Text forms (1.6).** A column with a text form (`INT64` or `BYTES16`) keeps the rows whose text does not
 have the form. Its section has two lanes:
@@ -896,9 +902,9 @@ u8 places                p, with p <= D and D - p <= 38, before the column's oth
 ```
 
 The value of row `k` in units of the type's last place is `x[k] * 10^(D - p)`, plus the rest of an exception. Everywhere
-in the block that a column's scale is used, that of a places column is `p`: the implied shift of `PRODUCT` and the
-number that `FLOAT_EXPR` reads (5.1). The lanes, seeds, predictors and contexts see the ticks `x[k]` as they see any
-`INT64` column's. A reference shift (4.3) bridges two columns whose places differ.
+in the block that a column's scale is used, that of a places column is `p` and not the header's `scale`: the implied
+shift of `PRODUCT` and the number that `FLOAT_EXPR` reads (5.1). The lanes, seeds, predictors and contexts see the
+ticks `x[k]` as they see any `INT64` column's. A reference shift (4.3) bridges two columns whose places differ.
 
 The exception section follows the value lane in every block, as in 4.6, with other contents:
 
@@ -910,8 +916,9 @@ if m > 0:
     lane hi[0 .. m-1]    its high word minus the sign of lo (-1 when lo < 0, else 0), wrapping: 0 when it fits int64
 ```
 
-All of this arithmetic wraps modulo 2^128. A reader hands out the 128-bit value as for `INT64` in 4.6. Read as doubles,
-a row is `x[k] / 10^p`, and an exception row its value divided by `10^D` (both operands rounded to doubles first).
+All of this arithmetic wraps modulo 2^128. A reader hands out the 128-bit value, or its double, as in 4.6: the double
+does not depend on `p`. The reference reader takes `(double)x[k] * 10^(D - p)` for `(double)value` when `x[k]` is at most
+2^53 and `D - p` at most 22: both factors are then exact doubles, so their product is rounded once, like the value.
 
 Writer side (for reference): a tick is the nearest one, half away from zero, so a value that a computation left one
 unit of the last place off its grid has a rest of 1; a value whose tick does not fit `int64` has the previous row's
@@ -919,8 +926,8 @@ tick. `plan_places` chooses `p` on at most 4,096 rows of the block: among the mo
 which all values fit `int64`, and every number of places that more than 1 value in 8 needs, the fewest whose estimated
 size of ticks and exceptions, with the fixed cost of the exceptions' lanes, is within 0.1% of the smallest. The two
 references of `CLAMP_HI` and `CLAMP_LO` are compared by their ticks, so the writer gives them the same places where their
-values fit. A column that is not better off so (1.5: all its values fit `int64`, or its sample needs every place of its
-type) is stored as before 1.3.
+values fit. A column that gains nothing (1.5: a type of at most 18 places whose held rows all fit `int64`, or a sample
+that needs every place of the type) is stored as before 1.3.
 
 ---
 
@@ -976,7 +983,8 @@ shift below.
 **Float expressions.** `FLOAT_EXPR` predicts a computed float (a ratio of two volumes, a share, a
 percentage change) from the columns it was computed from, and stores the distance in ULPs. The column is a
 raw double (`FLOAT64`, `scale == 255`) or float32 bit patterns (`INT64` with `F32`: unsigned 32-bit values).
-Each reference value is read as a double: raw double bits, float32 bits widened, or `ticks / 10^scale`.
+Each reference value is read as a double: raw double bits, float32 bits widened, or `(double)ticks / 10^scale`, with
+the double nearest to `10^scale` (of a places column the block's ticks and places, 4.7, so up to `10^76`).
 With `a`, `b` the values of `ref_a`, `ref_b` on row `k` and `ap` the value of `ref_a` on row `k-1` (NaN on
 row 0), the block's expression `e` gives, evaluated in IEEE double in exactly this order:
 
@@ -1028,8 +1036,8 @@ rows in 4: a unit change keeps a relation tight, while any column scaled far eno
 magnitude); `k = 0` is the plain predictor.
 
 `prod(a, b)` is `eval_product_pred(a, b, shift)` with
-`shift = scale(ref_a) + scale(ref_b) - scale(column) - k`, using the stored `scale` bytes and the block's
-reference shift `k`:
+`shift = scale(ref_a) + scale(ref_b) - scale(column) - k`, using the stored `scale` bytes (of a places column the
+places `p` of the block, 4.7) and the block's reference shift `k`:
 
 1. Compute `p = a * b` exactly (128-bit).
 2. If `shift > 0`: if `shift > 19` the prediction is 0. Otherwise divide by `10^shift`, rounding half away
@@ -2189,7 +2197,7 @@ the result owns (`AuraResult`, `AuraArrayOut`), so a binding wraps them without 
 | `FLOAT16`, `FLOAT32` stored as bits | the bit pattern in the type's width |
 | `FLOAT32` at a decimal scale | the float, bit exact (a NaN keeps its payload: the narrowing is done on the bits) |
 | `FLOAT64` | doubles; `AURA_OUT_TICKS`: the `int64` ticks of a column at a decimal scale without exceptions |
-| `DECIMAL(w)` | `w` bytes two's complement (low word, high word, sign words); `AURA_OUT_DEC_F64`: `ticks / 10^scale` (a places column: 4.7) |
+| `DECIMAL(w)` | `w` bytes two's complement (low word, high word, sign words); `AURA_OUT_DEC_F64`: doubles (4.6) |
 | `BOOL` | an LSB-first bitmap, or bytes with `AURA_OUT_BOOL_BYTES` |
 | `STRING`, `BINARY` | Arrow offsets (`int32` when the bytes fit `2^31 - 1` and the column was not held with large offsets, else `int64`) and bytes; with `AURA_OUT_TEXT_DICT` `int32` ids and the dictionary |
 | `FIXED_BINARY(w)`, `UUID` | `w` (16) bytes per row |

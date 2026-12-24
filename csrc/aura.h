@@ -386,7 +386,8 @@ enum {
             when AURA_OUT_BITMAP_NULLS is set
    - hi: INT64 column with AURA_COL_EXCEPTIONS read as int64: optional int64_t[N] that receives the high word of
      every row (the sign of data[r] where the value fits 64 bits). Without it, reading a block that holds
-     a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted.
+     a value beyond int64 fails with AURA_ERR_OVERFLOW. Read as doubles, such values are converted
+     as AURA_OUT_DEC_F64 says.
      A column with a text form (INT64 or BYTES16): hi receives 0 for a row of the form and id + 1 for a row
      whose text is dictionary entry id (aura_read turns both into text); without hi a block holding such
      a row fails with AURA_ERR_ARGS. */
@@ -1212,7 +1213,9 @@ enum {
     AURA_OUT_TICKS          = 0x400,  /* a double stored at a decimal scale (and without exceptions) as its int64
                                          ticks (values_type INT64, the scale in the column description); a DECIMAL
                                          stays its unscaled integer; the depth view's prices and quantities as ticks */
-    AURA_OUT_DEC_F64        = 0x800,  /* DECIMAL as the double nearest ticks / 10^scale (values_type FLOAT64) */
+    AURA_OUT_DEC_F64        = 0x800,  /* DECIMAL as a double (values_type FLOAT64): its unscaled integer over 10^scale,
+                                         each rounded to the nearest double first (docs/SPEC.md 4.6). An integer
+                                         beyond 2^53 can give the double next to the one nearest to the decimal */
     AURA_OUT_TEXT_DICT      = 0x1000, /* dictionary text (STRING, BINARY, FIXED_BINARY) as int32 ids + the file's
                                          dictionary (a column with a text form: offsets + bytes all the same) */
     AURA_OUT_TEXT_DICT_HELD = 0x2000, /* the same, only for the columns the caller held as a dictionary */

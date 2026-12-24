@@ -18,6 +18,7 @@ import pytest
 
 import aura
 import capi
+from aura import _types as T
 
 MAX128 = (1 << 127) - 1
 AURA_ERR_OVERFLOW = -8
@@ -27,8 +28,22 @@ def dec(values, precision: int, scale: int, bits: int = 128, nulls=None) -> pa.A
     """A decimal array of the integers `values` in units of the last place (Python integers of any size)"""
     raw = b"".join((int(v) & ((1 << bits) - 1)).to_bytes(bits // 8, "little") for v in values)
     valid = None if nulls is None else pa.py_buffer(np.packbits(~np.asarray(nulls, bool), bitorder="little").tobytes())
-    t = pa.decimal128(precision, scale) if bits == 128 else pa.decimal256(precision, scale)
+    t = getattr(pa, f"decimal{bits}")(precision, scale)
     return pa.Array.from_buffers(t, len(values), [valid, pa.py_buffer(raw)])
+
+
+def doubles(values, scale: int, nulls=None) -> np.ndarray:
+    """What the integers `values` read as (docs/SPEC.md 4.6): Python rounds an int to the nearest double, once"""
+    d = np.array([float(v) for v in values]) / float(10**scale)
+    d[np.zeros(len(d), bool) if nulls is None else np.asarray(nulls, bool)] = np.nan
+    return d
+
+
+def same_doubles(got, want: np.ndarray) -> None:
+    got = np.ma.filled(got, np.nan)
+    assert got.dtype == np.float64 and len(got) == len(want)
+    bad = np.flatnonzero((got.view(np.int64) != want.view(np.int64)) & ~(np.isnan(got) & np.isnan(want)))
+    assert not len(bad), (len(bad), bad[0], got[bad[0]], want[bad[0]])
 
 
 def walk(n: int, seed: int = 7, start: int = 1_000_000) -> list[int]:
@@ -269,6 +284,70 @@ def test_a_double_computed_from_a_places_column():
     trip(t, relations={"ratio": "plain"})
 
 
+@pytest.mark.parametrize("scale", [1, 8, 18, 19, 22, 23, 30, 38, 40, 45, 57, 76])
+def test_doubles_do_not_depend_on_the_places(scale):
+    """Every row reads as (double)value / (double)10^scale, bit for bit, in blocks of different places, with ticks on
+    both sides of 2^53, exceptions and nulls; whole, by column, by rows, block by block and streamed"""
+    r, lim, v = random.Random(scale), 10**38 - 1, []
+    for part in range(8):
+        z = 10 ** r.randrange(min(max(0, scale - 18), 30), min(scale, 37) + 1)
+        for k in range(500):
+            x = r.randrange(-(10 ** r.randrange(1, 19)), 10 ** r.randrange(1, 19)) * z
+            if part % 2 and k % 9 == 0:
+                x = r.choice([x + 1, r.randrange(-lim, lim), r.randrange(2**64, 2**65), (2**53 + k) * z, (k - 2**53) * z])
+            v.append(x if abs(x) <= lim else x % lim)
+    nulls = [r.random() < 0.1 for _ in v]
+    want = {"x": doubles(v, scale), "y": doubles(v[::-1], scale, nulls)}
+    t = pa.table({"x": dec(v, 76, scale, 256), "y": dec(v[::-1], 76, scale, 256, nulls)})
+    raw = trip(t, 14 if scale > 1 else 11, block_size=500)
+    with aura.Writer(None, block_size=500) as w:
+        for at in range(0, len(v), 700):
+            w.write(t.slice(at, 700))
+        streamed = w.finish()
+    for b in (raw, streamed):
+        got, parts = aura.read(b), list(aura.scan(b))
+        for c, d in want.items():
+            same_doubles(got[c], d)
+            same_doubles(aura.read(b, columns=[c])[c], d)
+            same_doubles(np.concatenate([np.ma.filled(p[c], np.nan) for p in parts]), d)
+            same_doubles(aura.read(b, rows=range(3, 4000, 7))[c], d[3::7])
+
+
+def test_equal_decimals_are_equal_doubles():
+    """In a block of few places, in one of every place, and in a file from before version 14"""
+    x = 748454207485 * 10**15  # 748454207485 / 10^3 is one double, x / 10^18 with both rounded first the next one
+    assert float(x) / 1e18 != 748454207.485
+    r = random.Random(1)
+    full = [r.randrange(2**64, 2**65) for _ in range(1000)]
+    v = [k * 10**15 for k in range(10**8, 10**8 + 999)] + [x] + full[1:] + [x]
+    raw = trip(pa.table({"x": dec(v, 38, 18)}), block_size=1000)
+    places = [b["bytes"][2] for b in capi.parse(raw, 0)["blocks"]]
+    assert places[0] == 3 < places[1]
+    late = [*range(1000), x, *full]  # the planned rows fit int64: stored at the 18 places of the type, as version 11
+    old = trip(pa.table({"x": dec(late, 38, 18)}), 11, block_size=1000, discover=False)
+    same_doubles(aura.read(raw)["x"], doubles(v, 18))
+    same_doubles(aura.read(old)["x"], doubles(late, 18))
+    assert aura.read(raw)["x"][999] == aura.read(raw)["x"][1999] == aura.read(old)["x"][1000] == float(x) / 1e18
+
+
+@pytest.mark.parametrize("bits,precision,scale", [(32, 9, 19), (64, 18, 19), (64, 18, 30)])
+def test_a_null_behind_the_largest_value_of_a_narrow_decimal(bits, precision, scale):
+    """The tick of a null follows the row before it: times its power of ten it may not fit the type's width"""
+    v = np.arange(1000, 20_001_000, 1000)
+    nulls = np.zeros(len(v), bool)
+    v[9000], nulls[9001] = (1 << (bits - 1)) - 1, True  # not in the sample that chooses the places
+    with aura.Writer(None) as w:  # the writer of the core takes any integer of the width, pyarrow those of the precision
+        w._write_normalized([T.Column("x", f"decimal{bits}({precision}, {scale})", v, nulls)], set())
+        raw = w.finish()
+    assert raw[4] == 14
+    got = aura.read(raw, as_float=False)["x"]
+    assert got.dtype == f"i{bits // 8}" and got.tolist() == [None if z else x for x, z in zip(v.tolist(), nulls)]
+    same_doubles(aura.read(raw)["x"], doubles(v.tolist(), scale, nulls))
+    if hasattr(pa, f"decimal{bits}"):
+        got = aura.read(raw, as_arrow=True)["x"].combine_chunks()
+        assert got.equals(dec(v.tolist(), precision, scale, bits, nulls))
+
+
 def test_as_doubles_and_where():
     n = 3000
     ticks = [x if k % 500 else x * 10**6 + 1 for k, x in enumerate(walk(n))]
@@ -281,12 +360,13 @@ def test_as_doubles_and_where():
         got = aura.read(raw, where={"x": [want[k]]}, as_arrow=True)
         assert got["k"].to_pylist() == [i for i, x in enumerate(want) if x == want[k]], k
     assert aura.read(raw, rows=[17, 0, 500], as_arrow=True)["x"].to_pylist() == [want[17], want[0], want[500]]
-    # the core's doubles: the tick over 10^places, and an exception row the value over 10^scale
+    # the core's doubles: the value over 10^scale, for the ticks as for an exception row
     f = capi.File(raw)
     at = aura._File(raw, True).names.index("x")
     rc, res = f.read({at: (np.float64, n, True)})
     f.close()
-    assert rc == 0 and res[at][0].tolist() == pytest.approx([float(w) for w in want], rel=1e-15, abs=0)
+    assert rc == 0
+    same_doubles(res[at][0], doubles(v, 18))
 
 
 def test_a_reader_without_high_words_is_told():
@@ -307,12 +387,52 @@ def test_a_reader_without_high_words_is_told():
 
 
 def test_tight_columns_keep_the_version_and_the_bytes():
-    """A file goes to version 14 only for a column that gains from it"""
+    """A file goes to version 14 only for a column that gains from it: one with a value beyond int64, however many
+    blocks it has and however its rows come"""
     n = 4000
     for t in (pa.table({"x": dec(walk(n), 18, 4)}), pa.table({"x": dec([v * 100 for v in walk(n)], 38, 6)}),
               pa.table({"x": pa.array([Decimal(v) for v in walk(n)], pa.decimal128(38, 0))})):
         raw = trip(t, version=11)
         assert not columns(raw)["x"]["exceptions"]
+    for n, block_size in ((17, 16), (4000, 1000), (65_537, 65_536)):
+        t = pa.table({"x": dec([v * 100 for v in walk(n)], 38, 6), "nulls": dec([0] * n, 38, 6, nulls=np.ones(n, bool)),
+                      "y": dec([v * 10**10 for v in range(n)], 38, 18)})
+        for kw in ({}, {"discover": False}):
+            trip(t, 11, block_size=block_size, **kw)
+        with aura.Writer(None, block_size=block_size) as w:
+            for at in range(0, n, 900):
+                w.write(t.slice(at, 900))
+            assert w.finish()[4] == 11
+
+
+def test_a_wide_value_after_the_first_block():
+    """The rows held before the plan decide (docs/SPEC.md 1.5): a value beyond int64 among them makes a places column,
+    the first one after them is an exception as before. The same bytes, however the rows come"""
+    n = 6000
+    v = [x * 10**10 for x in walk(n // 2)] + [x * 10**16 for x in walk(n // 2)]
+    t = pa.table({"x": dec(v, 38, 18), "k": pa.array(range(n))})
+    size = {}
+    for version, kw in ((14, {}), (11, {"discover": False})):  # without discovery a block is held
+        raw = trip(t, version, block_size=1000, **kw)
+        assert columns(raw)["x"]["exceptions"]
+        size[version] = columns(raw)["x"]["compressed_bytes"]
+        for step in (700, 5999):
+            with aura.Writer(None, block_size=1000, **kw) as w:
+                for at in range(0, n, step):
+                    w.write(t.slice(at, step))
+                assert w.finish() == raw, (version, step)
+    assert size[14] < 0.6 * size[11]
+
+
+def test_the_decimals_of_a_column_are_those_of_its_type():
+    """info's decimals are the scale of the integers a read gives, not the places the column is stored at"""
+    v = [x * 10**16 for x in walk(3000)]
+    raw = aura.write_bytes(pa.table({"x": dec(v, 38, 18), "y": dec([x * 10**5 for x in v], 76, 30, 256),
+                                     "tight": dec(walk(3000), 18, 2), "whole": dec(walk(3000), 38, 0)}))
+    assert raw[4] == 14
+    assert {c: d["decimals"] for c, d in columns(raw).items()} == {"x": 18, "y": 30, "tight": 2, "whole": None}
+    assert aura.read(raw, as_float=False)["x"].tolist() == v
+    assert "scale=2" in aura.plan(raw)  # the plan states the places
 
 
 def test_plan_text_and_a_saved_plan():
@@ -333,7 +453,7 @@ def test_plan_text_and_a_saved_plan():
 
 def test_join(tmp_path):
     """Files whose blocks have other places, and one that is not stored so, join without a change of a value"""
-    v = [[x * 10**16 for x in walk(3000)], [x * 10**10 for x in walk(3000, 2)], walk(3000, 3)]
+    v = [[x * 10**16 for x in walk(3000)], [x * 10**14 for x in walk(3000, 2)], walk(3000, 3)]
     ts = [pa.table({"k": pa.array(range(k * 3000, k * 3000 + 3000)), "x": dec(p, 38, 18)}) for k, p in enumerate(v)]
     paths = []
     for k, t in enumerate(ts):

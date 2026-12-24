@@ -467,8 +467,8 @@ def test_narrow_decimals_views_and_numeric_dictionaries_keep_their_type():
     assert got.schema.equals(t.schema), (got.schema, t.schema)
     for nm in t.column_names:
         assert got[nm].to_pylist() == t[nm].to_pylist(), nm
-    # NumPy has no decimal type: the nearest doubles by default (no object per value), the unscaled integers
-    # with as_float=False; exact Decimal objects through Arrow
+    # NumPy has no decimal type: doubles by default (no object per value), the unscaled integers with
+    # as_float=False; exact Decimal objects through Arrow
     assert aura.read(raw)["d128"].tolist() == [1.25, None, -7.0]
     assert aura.read(raw)["d128"].dtype == np.float64
     ticks = aura.read(raw, as_float=False)["d128"]

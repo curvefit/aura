@@ -133,10 +133,8 @@ static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64
     const int64_t *rows = ws->exc_buf[i], *dlt = rows + m, *hw = dlt + m;
     if (o->out_is_f64 & OUT_F64_BITS) {
         double *dst = (double *)o->data + off, p10 = P10D[scale <= 18 ? scale : 0];
-        for (int64_t j = 0; j < m; j++) {
-            uint64_t lo = (uint64_t)ticks[rows[j]] + (uint64_t)dlt[j];
-            dst[rows[j]] = (ldexp((double)hw[j], 64) + (double)lo) / p10;
-        }
+        for (int64_t j = 0; j < m; j++)
+            dst[rows[j]] = (double)join128(wadd(ticks[rows[j]], dlt[j]), hw[j]) / p10;
         return AURA_OK;
     }
     int64_t *dst = (int64_t *)o->data + off;
@@ -151,10 +149,10 @@ static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64
     return AURA_OK;
 }
 
-/* A places column (4.7): row k is ticks[k] * 10^z, and an exception row adds its rest. As doubles a row is
-   tick / 10^p, an exception the 128-bit value / 10^D; as int64 the low words go to o->data (which may be ticks) and
-   the high words to o->hi, and without o->hi a value beyond int64 is an error. A damaged file can hold a product
-   beyond 128 bits: it wraps. */
+/* A places column (4.7): row k is ticks[k] * 10^z, and an exception row adds its rest. As doubles a row is its
+   128-bit value / 10^D like any decimal (4.6), whatever the block's places; as int64 the low words go to o->data
+   (which may be ticks) and the high words to o->hi, and without o->hi a value beyond int64 is an error. A damaged
+   file can hold a product beyond 128 bits: it wraps. */
 static int emit_places(const WorkerScratch *ws, uint32_t i, const int64_t *ticks, int p, int D, const uint8_t *nulls,
                        const AuraColOut *o, int64_t off, int64_t n) {
     const int64_t m = ws->exc_n[i];
@@ -162,14 +160,20 @@ static int emit_places(const WorkerScratch *ws, uint32_t i, const int64_t *ticks
     const u128 mul = p10_128(D - p);
 #define PLACES_VALUE(j) ((u128)ticks[rows[j]] * mul + (((u128)(uint64_t)(hw[j] + (uint64_t)(lw[j] >> 63)) << 64) | (uint64_t)lw[j]))
     if (o->out_is_f64 & OUT_F64_BITS) {
+        /* (double)value without its 128 bits: a tick of at most 2^53 and 10^22 are exact doubles, so their product is
+           rounded once. The powers above 22 go to the tick first, which stays exact up to `most`. */
         double *dst = (double *)o->data + off;
-        const double pp = P10D[p], pd = P10D[D];
+        const int over = D - p > 22 ? D - p - 22 : 0;
+        const double m0 = P10D[over], m1 = P10D[D - p - over], pd = P10D[D];
+        const int64_t most = (INT64_C(1) << 53) / (int64_t)P10U[over];
+        uint64_t beyond = 0;
+        emit_f64_strip(ticks, n, 0, dst, 0, 0);
+        for (int64_t k = 0; k < n; k++) beyond |= (uint64_t)((ticks[k] > most) | (ticks[k] < -most));
+        for (int64_t k = 0; k < n; k++) dst[k] = dst[k] * m0 * m1 / pd;
+        for (int64_t k = 0; beyond && k < n; k++)
+            if (ticks[k] > most || ticks[k] < -most) dst[k] = (double)(i128)((u128)ticks[k] * mul) / pd;
         for (int64_t j = 0; j < m; j++) dst[rows[j]] = (double)(i128)PLACES_VALUE(j) / pd;
-        for (int64_t j = 0, k = 0; j <= m; j++) { /* the rows between two exceptions */
-            const int64_t end = j < m ? rows[j] : n;
-            for (; k < end; k++) dst[k] = nulls && nulls[k] ? NAN : (double)ticks[k] / pp;
-            k = end + 1;
-        }
+        for (int64_t k = 0; nulls && k < n; k++) if (nulls[k]) dst[k] = NAN;
         return AURA_OK;
     }
     int64_t *dst = (int64_t *)o->data + off, *hi = o->hi ? o->hi + off : NULL;
@@ -192,6 +196,8 @@ static int emit_places(const WorkerScratch *ws, uint32_t i, const int64_t *ticks
         else bad |= (uint64_t)(h != (l >> 63));
         k = end + 1;
     }
+    /* the tick under a null follows the row before it, whose value it may round up beyond a narrow type: 0 fits all */
+    for (int64_t k = 0; nulls && k < n; k++) if (nulls[k]) { dst[k] = 0; if (hi) hi[k] = 0; }
 #undef PLACES_VALUE
     return bad ? AURA_ERR_OVERFLOW : AURA_OK;
 }

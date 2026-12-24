@@ -308,7 +308,7 @@ Every OS, compiler, and instruction set writes and reads identical bytes; `AURA_
 ## Limits
 
 - Up to **1,024 columns** in memory (65,535 on wire), column names up to 63 bytes. Nested struct/list types are not supported (use flat columns or order-book groups).
-- Integers up to 64 bits; decimals up to 128 bits and 76 places. A decimal whose values need fewer places than its type has (say 3 of 18) is stored at the places they need, block by block.
+- Integers up to 64 bits; decimals up to 128 bits and 76 places. A decimal column with values beyond 64 bits at its type's scale, or of more than 18 places, is stored block by block at the places its values need (say 3 of 18).
 - Write-once container with one indexed time column per file; optional named attachments (`(name, codec, crc32, bytes)`) up to 64 per file.
 - **Format 1.0 (wire version 11)** is frozen with a backwards-compatibility guarantee: every v1.0+ file stays readable by future readers; pre-1.0 development files (versions 1–10) are refused cleanly.
 

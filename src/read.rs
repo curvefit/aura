@@ -1253,8 +1253,9 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
-    /// Return columns stored at a decimal scale as `Column::Float64` (`ticks / 10^scale`) instead of
-    /// `Column::Fixed64` ticks (default `false`; float columns are always floats).
+    /// Return columns stored at a decimal scale as `Column::Float64` (`ticks as f64 / 10^scale`) instead of
+    /// `Column::Fixed64` ticks (default `false`; float columns are always floats). Ticks beyond 2^53 are
+    /// rounded to a double before the division, so such a value can be the double next to the nearest one.
     pub fn floats(mut self, yes: bool) -> Self {
         self.as_float = yes;
         self
