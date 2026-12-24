@@ -12,6 +12,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -161,6 +162,13 @@ static int expand_glob_paths(const char *pattern, PathList *out, char *err_buf, 
 
 /* ---- AuraLogical -> DuckDB logical type mapping --------------------------------------- */
 
+/* Width of the DuckDB DECIMAL for a decimal column: its precision, or its scale when that is larger (DuckDB has no
+   scale above the width). 0: above 38, which DuckDB does not have; the column is a DOUBLE. */
+static uint8_t decimal_width(const AuraLogical *lg) {
+    uint8_t w = lg->dec_precision > lg->dec_scale ? lg->dec_precision : lg->dec_scale;
+    return w <= 38 ? w : 0;
+}
+
 static duckdb_logical_type aura_logical_to_duckdb(const AuraLogical *lg) {
     switch (lg->type) {
         case AURA_T_BOOL:      return duckdb_create_logical_type(DUCKDB_TYPE_BOOLEAN);
@@ -190,8 +198,8 @@ static duckdb_logical_type aura_logical_to_duckdb(const AuraLogical *lg) {
                 default:           return duckdb_create_logical_type(DUCKDB_TYPE_TIMESTAMP);
             }
         case AURA_T_DECIMAL:
-            if (lg->dec_precision > 0 && lg->dec_precision <= 38)
-                return duckdb_create_decimal_type(lg->dec_precision, lg->dec_scale);
+            if (decimal_width(lg))
+                return duckdb_create_decimal_type(decimal_width(lg), lg->dec_scale);
             return duckdb_create_logical_type(DUCKDB_TYPE_DOUBLE);
         case AURA_T_STRING:       return duckdb_create_logical_type(DUCKDB_TYPE_VARCHAR);
         case AURA_T_BINARY:
@@ -386,7 +394,42 @@ static int bitmap_is_valid(const uint8_t *bm, int64_t idx) {
     return (bm[idx >> 3] >> (idx & 7)) & 1;
 }
 
-static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t count, duckdb_vector vec) {
+/* Value i of a decimal buffer, w bytes per value (4, 8, 16 or 32, two's complement). 128 bits hold every value Aura
+   stores: the upper half of a 32-byte value is its sign. */
+static __int128 decimal_at(const uint8_t *src, idx_t i, uint32_t w) {
+    src += (size_t)i * w;
+    if (w == 4) { int32_t v; memcpy(&v, src, 4); return v; }
+    if (w == 8) { int64_t v; memcpy(&v, src, 8); return v; }
+    __int128 v;
+    memcpy(&v, src, 16);
+    return v;
+}
+
+/* The double nearest v / 10^scale. Rounded once: a rounded v divided by 10^scale is often the double next to it. */
+static double decimal_to_double(__int128 v, uint8_t scale) {
+    unsigned __int128 u = v < 0 ? -(unsigned __int128)v : (unsigned __int128)v;
+    if (u == 0) return 0.0;
+    double d;
+    if (scale <= 19) {
+        /* 10^scale < 2^64, so u shifted to the top of its 128 bits gives a quotient of 64 bits or more. A double keeps
+           53 of them; a remainder counts as a set last bit. */
+        uint64_t hi = (uint64_t)(u >> 64), p10 = 1;
+        int up = hi ? __builtin_clzll(hi) : 64 + __builtin_clzll((uint64_t)u);
+        for (uint8_t k = 0; k < scale; k++) p10 *= 10;
+        u <<= up;
+        d = ldexp((double)(u / p10 | (u % p10 != 0)), -up);
+    } else {
+        /* strtod takes all digits; the text has no decimal point, so the locale does not matter */
+        const uint64_t e19 = 10000000000000000000ull;
+        char text[64];
+        snprintf(text, sizeof(text), "%llu%019llue-%u", (unsigned long long)(u / e19), (unsigned long long)(u % e19), scale);
+        d = strtod(text, NULL);
+    }
+    return v < 0 ? -d : d;
+}
+
+/* 0, or -1 when a value does not fit the column's DuckDB type */
+static int copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t count, duckdb_vector vec) {
     const uint8_t *val_bm = col->validity;
     uint64_t *dst_valid = NULL;
     if (val_bm && col->null_count > 0) {
@@ -404,7 +447,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
         duckdb_vector_ensure_validity_writable(vec);
         dst_valid = duckdb_vector_get_validity(vec);
         for (idx_t i = 0; i < count; i++) duckdb_validity_set_row_invalid(dst_valid, i);
-        return;
+        return 0;
     }
 
     if (t == AURA_T_BOOL) {
@@ -413,7 +456,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
         for (idx_t i = 0; i < count; i++) {
             dst[i] = bitmap_is_valid(src, row0 + (int64_t)i) != 0;
         }
-        return;
+        return 0;
     }
 
     if (t == AURA_T_STRING || t == AURA_T_BINARY) {
@@ -431,7 +474,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
             }
             duckdb_vector_assign_string_element_len(vec, i, (const char *)(bytes + o0), (idx_t)(o1 - o0));
         }
-        return;
+        return 0;
     }
 
     if (t == AURA_T_FIXED_BINARY || t == AURA_T_UUID) {
@@ -442,7 +485,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
             if (val_bm && col->null_count > 0 && !bitmap_is_valid(val_bm, r)) continue;
             duckdb_vector_assign_string_element_len(vec, i, (const char *)(bytes + (size_t)r * w), (idx_t)w);
         }
-        return;
+        return 0;
     }
 
     if (t == AURA_T_TIME32) {
@@ -451,7 +494,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
         const int32_t *src = (const int32_t *)col->values + row0;
         int64_t mul = (col->type.unit == AURA_UNIT_S) ? 1000000LL : 1000LL;
         for (idx_t i = 0; i < count; i++) dst[i] = (int64_t)src[i] * mul;
-        return;
+        return 0;
     }
 
     if (t == AURA_T_TIME64) {
@@ -462,7 +505,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
         } else {
             memcpy(dst, src, (size_t)count * sizeof(int64_t));
         }
-        return;
+        return 0;
     }
 
     if (t == AURA_T_TIMESTAMP && col->type.tz[0] != '\0') {
@@ -470,12 +513,19 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
         int64_t *dst = (int64_t *)duckdb_vector_get_data(vec);
         const int64_t *src = (const int64_t *)col->values + row0;
         switch (col->type.unit) {
-            case AURA_UNIT_S:  for (idx_t i = 0; i < count; i++) dst[i] = src[i] * 1000000LL; break;
-            case AURA_UNIT_MS: for (idx_t i = 0; i < count; i++) dst[i] = src[i] * 1000LL; break;
+            case AURA_UNIT_S:
+            case AURA_UNIT_MS: {
+                int64_t mul = (col->type.unit == AURA_UNIT_S) ? 1000000LL : 1000LL;
+                for (idx_t i = 0; i < count; i++) {
+                    if (val_bm && !bitmap_is_valid(val_bm, row0 + (int64_t)i)) continue;
+                    if (__builtin_mul_overflow(src[i], mul, &dst[i])) return -1;
+                }
+                break;
+            }
             case AURA_UNIT_NS: for (idx_t i = 0; i < count; i++) dst[i] = src[i] / 1000LL; break;
             default:           memcpy(dst, src, (size_t)count * sizeof(int64_t)); break;
         }
-        return;
+        return 0;
     }
 
     if (t == AURA_T_FLOAT16) {
@@ -493,42 +543,33 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
             }
             dst[i] = v;
         }
-        return;
+        return 0;
     }
 
     if (t == AURA_T_DECIMAL) {
-        /* DuckDB DECIMAL physical storage width: <=4 -> i16, <=9 -> i32, <=18 -> i64, <=38 -> i128. */
-        uint8_t p = col->type.dec_precision;
         uint32_t sw = col->value_bytes;
-        uint8_t *dst = (uint8_t *)duckdb_vector_get_data(vec);
+        void *dst = duckdb_vector_get_data(vec);
         const uint8_t *src = (const uint8_t *)col->values + (size_t)row0 * sw;
-        if (p > 38) {
-            double *fdst = (double *)dst;
-            double div = 1.0;
-            for (uint8_t k = 0; k < col->type.dec_scale; k++) div *= 10.0;
-            for (idx_t i = 0; i < count; i++) {
-                int64_t lo = 0;
-                if (sw >= 8) memcpy(&lo, src + (size_t)i * sw, 8);
-                fdst[i] = (double)lo / div;
-            }
-            return;
+        /* An INT64 column with a value beyond 64 bits comes as 16-byte decimals; DuckDB has it as BIGINT. */
+        uint8_t p = (col->type.type == AURA_T_DECIMAL) ? decimal_width(&col->type) : 18;
+        if (p == 0) {
+            for (idx_t i = 0; i < count; i++)
+                ((double *)dst)[i] = decimal_to_double(decimal_at(src, i, sw), col->type.dec_scale);
+            return 0;
         }
+        /* DuckDB DECIMAL physical storage width: <=4 -> i16, <=9 -> i32, <=18 -> i64, <=38 -> i128. */
         size_t dw = (p <= 4) ? 2 : (p <= 9) ? 4 : (p <= 18) ? 8 : 16;
         if (sw == dw) {
             memcpy(dst, src, (size_t)count * dw);
-        } else {
-            for (idx_t i = 0; i < count; i++) {
-                int64_t lo = 0, hi = 0;
-                if (sw == 4) { int32_t v; memcpy(&v, src + (size_t)i * 4, 4); lo = v; hi = v < 0 ? -1 : 0; }
-                else if (sw == 8) { memcpy(&lo, src + (size_t)i * 8, 8); hi = lo < 0 ? -1 : 0; }
-                else if (sw >= 16) { memcpy(&lo, src + (size_t)i * sw, 8); memcpy(&hi, src + (size_t)i * sw + 8, 8); }
-                if (dw == 2) { int16_t v = (int16_t)lo; memcpy(dst + (size_t)i * 2, &v, 2); }
-                else if (dw == 4) { int32_t v = (int32_t)lo; memcpy(dst + (size_t)i * 4, &v, 4); }
-                else if (dw == 8) { memcpy(dst + (size_t)i * 8, &lo, 8); }
-                else { memcpy(dst + (size_t)i * 16, &lo, 8); memcpy(dst + (size_t)i * 16 + 8, &hi, 8); }
-            }
+            return 0;
         }
-        return;
+        for (idx_t i = 0; i < count; i++) {
+            if (val_bm && !bitmap_is_valid(val_bm, row0 + (int64_t)i)) continue;
+            __int128 v = decimal_at(src, i, sw);
+            if ((v >> (8 * dw - 1)) != (v >> 127)) return -1;
+            memcpy((uint8_t *)dst + (size_t)i * dw, &v, dw);
+        }
+        return 0;
     }
 
     /* Fixed-width primitive memcpy (INT8/16/32/64, UINT8/16/32/64, FLOAT32/64, DATE32, DATE64, TIMESTAMP, DURATION). */
@@ -536,6 +577,7 @@ static void copy_aura_col_to_duckdb(const AuraArrayOut *col, int64_t row0, idx_t
     const uint8_t *src = (const uint8_t *)col->values + (size_t)row0 * eb;
     void *dst = duckdb_vector_get_data(vec);
     memcpy(dst, src, (size_t)count * eb);
+    return 0;
 }
 
 /* ========================================================================================
@@ -806,7 +848,11 @@ static void read_aura_func(duckdb_function_info info, duckdb_data_chunk output) 
     for (uint32_t c = 0; c < st->nproj && c < rcols; c++) {
         const AuraArrayOut *col = aura_result_column(st->cur_res, c);
         duckdb_vector vec = duckdb_data_chunk_get_vector(output, (idx_t)c);
-        copy_aura_col_to_duckdb(col, st->row_off, take, vec);
+        if (copy_aura_col_to_duckdb(col, st->row_off, take, vec) != 0) {
+            snprintf(err, sizeof(err), "read_aura: column '%s': a value does not fit the column's DuckDB type", col->name);
+            duckdb_function_set_error(info, err);
+            return;
+        }
     }
 
     st->row_off += (int64_t)take;
@@ -1018,7 +1064,10 @@ static void read_aura_book_func(duckdb_function_info info, duckdb_data_chunk out
         const AuraArrayOut *col = aura_result_column(st->cur_res, (uint32_t)orig_col);
         duckdb_vector vec = duckdb_data_chunk_get_vector(output, c);
         if (orig_col == 0) {
-            copy_aura_col_to_duckdb(col, st->row_off, take, vec);
+            if (copy_aura_col_to_duckdb(col, st->row_off, take, vec) != 0) {
+                duckdb_function_set_error(info, "read_aura_book: a time does not fit the column's DuckDB type");
+                return;
+            }
         } else {
             /* Fixed-size ARRAY(DOUBLE|BIGINT, depth): copy take * depth elements into child vector. */
             duckdb_vector child = duckdb_array_vector_get_child(vec);

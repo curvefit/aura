@@ -75,7 +75,7 @@ pub enum Column {
     Fixed128 {
         /// Values in ticks of `10^-scale`.
         values: Vec<i128>,
-        /// Number of decimal places (`0..=18`).
+        /// Number of decimal places (`0..=76`).
         scale: u8,
     },
 }

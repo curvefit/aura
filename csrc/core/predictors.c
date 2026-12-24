@@ -557,7 +557,7 @@ static inline double fexpr_value(const AuraColumn *sl, int64_t v) {
         uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, 4); return (double)f;
     }
     double d = (double)v;
-    return (sl->scale >= 1 && sl->scale <= 18) ? d / P10D[sl->scale] : d;
+    return (sl->scale >= 1 && sl->scale <= 76) ? d / P10D[sl->scale] : d; /* above 18: a places column's block (4.7) */
 }
 
 /* Expression e of a (this row), ap (a on the previous row) and b. No multiply-add pattern, so no compiler
@@ -617,7 +617,7 @@ static inline void fexpr_values(const AuraColumn *sl, const int64_t *restrict v,
             memcpy(&f, &u, 4);
             out[k] = (double)f;
         }
-    } else if (sl->scale >= 1 && sl->scale <= 18) {
+    } else if (sl->scale >= 1 && sl->scale <= 76) {
         const double d = P10D[sl->scale];
         for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
     } else {

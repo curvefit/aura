@@ -438,7 +438,7 @@ def header_columns(header, ncolumns):
         elif t in (17, 18, 19):
             p += 1
         elif t == 13:
-            p += 2
+            p += 3 if h[p] & 0x80 else 2  # a places column (4.7) also has its type's scale
         elif t == 22:
             _, p = uv(h, p)
         c["hold"] = p; hold = h[p]; p += 1

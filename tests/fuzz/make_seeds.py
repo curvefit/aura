@@ -170,6 +170,7 @@ def seeds() -> dict[str, tuple[bytes, str]]:
     add("many_columns", aura.write_bytes(K._many_columns(1200, 17)), "48 columns: walks, sums, products, ratios, flags")
     add("contexts", K._contexts(3000, 18), "explicit context modes, alphabets under 2 to 8 contexts")
     add("scales", K._scales(600, 19), "decimal columns at every scale 0..18")
+    add("decimal_places", aura.write_bytes(K._places(3000, 38), block_size=512), "decimals at the places of each block")
     for name in K.LANES:
         add(f"lane_{name}", K.lane_case(name, 4000)[0], "one RAW column: dictionary items, escapes, copies")
     add("runs_plain", K.run_case(False, 20_000)[0], "run-length lanes")

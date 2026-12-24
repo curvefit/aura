@@ -117,6 +117,7 @@
 #define ws_get_null AURA_VNAME(ws_get_null, AURA_VARIANT)
 #define dec_exceptions AURA_VNAME(dec_exceptions, AURA_VARIANT)
 #define apply_int_exceptions AURA_VNAME(apply_int_exceptions, AURA_VARIANT)
+#define emit_places AURA_VNAME(emit_places, AURA_VARIANT)
 #define apply_exceptions AURA_VNAME(apply_exceptions, AURA_VARIANT)
 #define apply_text_exceptions AURA_VNAME(apply_text_exceptions, AURA_VARIANT)
 #define decode_block AURA_VNAME(decode_block, AURA_VARIANT)

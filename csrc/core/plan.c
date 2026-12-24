@@ -791,8 +791,9 @@ int aura_plan_parse(const char *text, uint8_t **plan, int64_t *len) {
     s->num_derived = (uint16_t)nd;
     for (uint32_t i = 0; i < s->num_columns; i++) { /* the names of the rules most often broken by hand */
         const AuraColumn *c = &s->columns[i];
-        if (c->logical.type == AURA_T_DECIMAL && c->logical.dec_scale != c->scale) {
-            terr(AURA_ERR_PLAN, "plan text: column '%s': a decimal's scale= is the scale of its type (%u)", c->name, c->logical.dec_scale);
+        if (col_has_places(c) && (c->scale > c->logical.dec_scale || !(c->column_flags & AURA_COL_EXCEPTIONS))) {
+            terr(AURA_ERR_PLAN, "plan text: column '%s': a decimal's scale= is the scale of its type (%u), or less with "
+                 "the flag exceptions", c->name, c->logical.dec_scale);
             goto done;
         }
         if (c->pred_op == AURA_OP_FLIP && c->phys_kind != AURA_KIND_BOOL) {
@@ -928,7 +929,8 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
     memset(out, ' ', AURA_NOTES_BYTES);
     {
         const int v = version;
-        const char *fver = v <= AURA_VERSION ? AURA_FORMAT_STR : v == AURA_VERSION_11 ? "1.1" : AURA_FORMAT_MAX_STR;
+        const char *fver = v <= AURA_VERSION ? AURA_FORMAT_STR : v == AURA_VERSION_11 ? "1.1"
+                         : v == AURA_VERSION_12 ? "1.2" : AURA_FORMAT_MAX_STR;
         snprintf(line, sizeof line, "file: Aura columnar market data, format %s (v%d)", fver, v);
     }
     notes_line(out, &at, lim, line, 0);

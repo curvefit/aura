@@ -50,7 +50,10 @@ REQUIRED += [("4.5", f"omit flags byte {v}", f"omit_flags {v}") for v in (0, 1, 
 REQUIRED += [("4.6", "exception section (m = 0)", "exception section"),
              ("4.6", "exceptions of a FLOAT64 column", "exceptions float64"),
              ("4.6", "exceptions of an INT64 column (high words)", "exceptions int64"),
-             ("4.6", "exceptions of a text form (dictionary ids)", "exceptions text")]
+             ("4.6", "exceptions of a text form (dictionary ids)", "exceptions text"),
+             ("4.7", "places of a decimal column", "places of a decimal column"),
+             ("4.7", "places that differ between blocks", "places that differ between blocks"),
+             ("4.7", "exceptions of a places column", "exceptions places")]
 REQUIRED += [("4.3, 5.1", f"FOLLOW block form {f}", f"follow block form {f}") for f in range(4)]
 REQUIRED += [("4.3, 5.1", "reference shift 0", "reference shift 0"),
              ("4.3, 5.1", "reference shift not 0", "reference shift not 0")]

@@ -1,16 +1,16 @@
-# Aura File Format Specification (Format 1.2, wire versions 11, 12 and 13)
+# Aura File Format Specification (Format 1.3, wire versions 11 to 14)
 
 This document describes the bytes of an `.aura` file as written and read by the reference implementation
-in `csrc/` (`AURA_VERSION 11`, `AURA_VERSION_11 12`, `AURA_VERSION_MAX 13`, `AURA_FORMAT_STR "1.0"`,
-`AURA_FORMAT_MAX_STR "1.2"` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
+in `csrc/` (`AURA_VERSION 11`, `AURA_VERSION_11 12`, `AURA_VERSION_12 13`, `AURA_VERSION_MAX 14`, `AURA_FORMAT_STR "1.0"`,
+`AURA_FORMAT_MAX_STR "1.3"` in `csrc/aura.h`; the code is in the modules under `csrc/core/`). It is meant to
 be precise enough to write an independent reader. Names in `code` are the constant and function names used in
 the C core, so each statement can be checked against the source.
 
 **Compatibility guarantee:** Format 1.0 (wire version 11) is the first stable format. Every future Aura release
-will remain able to read valid Format 1.0, 1.1 and 1.2 files. Pre-1.0 files (wire versions 1 to 10) are refused.
-Format 1.1 (wire version 12) and Format 1.2 (wire version 13) add features a file uses only when its data or
+will remain able to read valid Format 1.0 to 1.3 files. Pre-1.0 files (wire versions 1 to 10) are refused.
+Format 1.1 (wire version 12), Format 1.2 (13) and Format 1.3 (14) add features a file uses only when its data or
 caller asks for them (section 10 lists them); a writer gives every file the lowest version byte that covers its
-features (`11` for plain files, `12` for Format 1.1 features, `13` for Format 1.2 features), so older readers read
+features (`11` for plain files, `12` for Format 1.1 features, `13` for 1.2, `14` for 1.3), so older readers read
 every file that does not use newer features and refuse (`AURA_ERR_VERSION`) files that do instead of misreading them.
 
 Sections 1 to 8 and 10 define the core format. Section 9 is empty: no binding stores metadata of its own (an
@@ -133,7 +133,7 @@ plan was made because rows beyond the sample arrived.
 | `FLOAT16` (10) | 2 bytes | `INT64` of the 16-bit pattern, `UNSIGNED` |
 | `FLOAT32` (11) | 4 bytes | `FLOAT64` at a decimal scale (values on the float32 grid as the exact double `ticks / 10^s`), or `INT64` of the 32-bit pattern with `UNSIGNED` and `F32` |
 | `FLOAT64` (12) | 8 bytes | `FLOAT64` at a decimal scale, or raw bits (`scale 255`) |
-| `DECIMAL` (13) | `dec_width` bytes, two's complement little-endian (4, 8, 16, 32) | `INT64` at the decimal's scale; `EXCEPTIONS` for values beyond int64 |
+| `DECIMAL` (13) | `dec_width` bytes, two's complement little-endian (4, 8, 16, 32) | `INT64` at the decimal's scale, with `EXCEPTIONS` for values beyond int64; or `INT64` at each block's own places (Format 1.3, 4.7) |
 | `TIMESTAMP` (14), `DATE32` (15), `DATE64` (16), `TIME32` (17), `TIME64` (18), `DURATION` (19) | int32 (`DATE32`, `TIME32`) or int64 | `INT64` |
 | `STRING` (20), `BINARY` (21) | offsets (int32, or int64 with `AURA_IN_OFFSETS64`) and bytes, or int32 indices into a dictionary (`AURA_IN_DICT`) | `STR`, or a text form (1.6) |
 | `FIXED_BINARY` (22) | `fixed_width` bytes | `BYTES16` when 16 bytes, else `STR` or a text form (1.6) |
@@ -155,6 +155,11 @@ The representation step, per column, on the plan sample:
   payload bits.
 - `DECIMAL`: `EXCEPTIONS` when a sample value is beyond int64, or `more` and the precision is above 18.
   A 32-byte value whose upper 16 bytes are not the sign of the lower ones is refused (`AURA_ERR_OVERFLOW`).
+  A column with a value beyond int64 among the held rows, or with a type scale above 18, is a places column (4.7) when
+  the places chosen on at most 4,096 rows of the sample (all, or four even runs), at most 18, are fewer than its
+  type's; those places are its `scale`, and it has `EXCEPTIONS`. In any other column a value beyond int64 that comes
+  after the held rows is an exception of 4.6. Places columns of one type scale then take the largest `scale` among
+  them where their sampled values fit int64 at it, so the planner can compare their ticks.
 - Then scales are harmonised: `FLOAT64` columns whose smallest exact scale on the sample is the same, but
   whose planned scales differ, all move to the smallest planned scale when at most 1 value in 16 of each
   misses that grid (those values are exceptions), else all go back to their exact scale.
@@ -297,7 +302,7 @@ contain `.aura-tmp-` are such leftovers and are not Aura files.
 | Offset | Field | Type | Meaning |
 |---:|---|---|---|
 | 0 | magic | 4 bytes | `"AURA"` |
-| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0), `12` (`AURA_VERSION_11`, Format 1.1) when the file uses a Format 1.1 feature, or `13` (`AURA_VERSION_MAX`, Format 1.2) when the file uses a Format 1.2 feature (10) |
+| 4 | version | `u8` | `11` (`AURA_VERSION`, Format 1.0), `12` (`AURA_VERSION_11`, Format 1.1) when the file uses a Format 1.1 feature, `13` (`AURA_VERSION_12`, Format 1.2) when it uses a Format 1.2 feature, or `14` (`AURA_VERSION_MAX`, Format 1.3) when it uses a Format 1.3 feature (10) |
 | 5 | flags | `u8` | `0x01` (`AURA_F_CHILD_AXIS`): `num_groups > 0`. `0x02` (`AURA_F_HAS_META`): at least one metadata entry. Other bits are 0; a reader refuses a file with any other bit set (`AURA_ERR_VERSION`), so a later feature can be marked here, and a reader older than a feature refuses files that use it instead of misreading them. |
 | 6 | `num_columns` | `u16` | `1 ..= 65535` (the reference reader: `..= AURA_MAX_COLUMNS`) |
 | 8 | `header_len` | `u32` | Length of the plan text and the header together (they start at offset 528, after the notes area) |
@@ -328,7 +333,7 @@ plan: <columns per predictor, as "2 raw, 2 step, 1 diff"> (its text follows this
 ```
 
 A file of version 12 has `file: Aura columnar market data, format 1.1 (v12)` as its first line, and a file of
-version 13 has `file: Aura columnar market data, format 1.2 (v13)`.
+version 13 has `file: Aura columnar market data, format 1.2 (v13)`; version 14 has `format 1.3 (v14)`.
 
 The notes area is information only:
 
@@ -382,12 +387,12 @@ not required to be unique. The header holds no string-dictionary data.
 | `name` | `uv` length `1 ..= 63`, then the bytes | Column name; no zero byte (a reader refuses the file) |
 | `position` | `uv` | The column's place in the caller's table, `0 .. num_columns - 1`; the positions are a permutation |
 | `type` | `u8` | Logical type, `0 ..= 23` (1.5) |
-| type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. `FIXED_BINARY`: width `uv`. Other types: none |
+| type parameters | | `TIMESTAMP`: unit `u8` (`0` s, `1` ms, `2` us, `3` ns), zone (`uv` length `0 ..= 63`, then UTF-8 bytes, no NUL). `TIME32`, `TIME64`, `DURATION`: unit `u8`. `DECIMAL`: width `u8` (bytes), precision `u8`; the decimal's scale is the `scale` field. Format 1.3: with bit `0x80` of the width byte (`AURA_DEC_PLACES`) the column is a places column (4.7) and the decimal's scale follows as a `u8`, greater than the `scale` field; `FIXED_BINARY`: width `uv`. Other types: none |
 | `hold` | `u8` | How the caller's Arrow array held the column: `0` plain, `1` large (64-bit offsets), `2` view, `3` dictionary, then the index type `u8` (`INT8` .. `UINT64`) and `ordered` `u8`. Only for a reader that rebuilds the same Arrow container; the values do not depend on it. Format 1.1: bit `0x80` (`AURA_HOLD_NOT_NULL`, `AuraLogical.not_null`) the caller declared that the column holds no null (an Arrow field with `nullable=False`): the writer refuses a null in it and never makes it `NULLABLE`, and a reader gives the field back non-nullable; the holding is the other seven bits |
 | `text_form` | `u8` | Text stored as numbers (1.6): `0` none; `1` integer; `2` template, then its width `u8` (`1 ..= 64`), the template's `width` bytes (`0x30` at every digit position), the number of digit positions `u8` (`1 ..= 18`) and the positions, one `u8` each, strictly increasing, each `< width`; `3` UUID, then the spelling `u8` (`0 ..= 3`) |
 | `phys_kind` | `u8` | 1.1 |
 | `axis` | `u8` | `0` parent, `1` child |
-| `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits |
+| `scale` | `u8` | `0 ..= 18`, or `255` for raw IEEE-754 bits. Of a places column (4.7): the places the writer planned with; every block states its own, so a reader of blocks does not use this field |
 | `column_flags` | `u8` | 5.3 |
 | `pred_op` | `u8` | Predictor, `0 ..= 16` (5.1) |
 | `pred_param` | `u8` | Only for `FLOAT_EXPR` and `FOLLOW`: the form the writer planned, `0 ..= 11` for `FLOAT_EXPR` (the expression, 4.3) and `0 ..= 3` for `FOLLOW` (`0` steps, `1` changes, `2` gaps, `3` flags). Every block states the form it uses (4.3), so a reader of blocks does not use this field; a saved plan carries it (5.5) |
@@ -449,7 +454,8 @@ not `0xFFFF`, column `r` is on the same axis as column `i`, and column `r` is no
     `hold <= 3`, index type and `ordered` set only with `hold 3` (index type an integer type, `ordered <= 1`),
     `hold` 1 or 2 only on `STRING` and `BINARY`; a unit only on `TIMESTAMP` (`0..3`), `TIME32` (`0..1`), `TIME64`
     (`2..3`) and `DURATION` (`0..3`); a zone only on `TIMESTAMP`; decimal width 4, 8, 16 or 32, precision
-    `1..76`, scale `<= 18`, only on `DECIMAL`; fixed width `1..2^24`, only on `FIXED_BINARY`. The kind fits the
+    `1..76`, scale the column's `scale`, or for a places column (Format 1.3, 4.7), which has `EXCEPTIONS`, above it
+    and `<= 76`, only on `DECIMAL`; fixed width `1..2^24`, only on `FIXED_BINARY`. The kind fits the
     type: `NULL` is `BOOL` and `NULLABLE`; `BOOL` is `BOOL`; `FLOAT32` is `FLOAT64` at `scale <= 18`, or `INT64`
     at scale 0 with `F32`; `FLOAT64` is `FLOAT64`; `DECIMAL` is `INT64`; `STRING` and `BINARY` are `STR`;
     `FIXED_BINARY` is `BYTES16` at width 16, else `STR`; `UUID` is `BYTES16`; every other type is `INT64` at
@@ -721,6 +727,8 @@ block :=
   if L exists (a book, 7.1):
       book                                     (level table and starting book, 7.4)
   for each column i in index order, skipping BYTES16 columns and columns with n(i) == 0:
+      if column i is a places column:
+          u8 places                            (Format 1.3, 4.7)
       if column i has OMIT_WHEN_ZERO:
           u8 omit_flags                        (4.5)
       seed values of column i                    (4.3)
@@ -840,7 +848,12 @@ section has a third lane:
 The writer gives such a row the previous row's tick. A reader that wants `int64` values receives the low
 words and, through `AuraColOut.hi`, the high word of every row (the sign of the low word where the value
 fits); without that buffer the reference reader refuses a block holding a value beyond `int64`
-(`AURA_ERR_OVERFLOW`). Read as doubles, the 128-bit value is converted.
+(`AURA_ERR_OVERFLOW`).
+
+**Decimals as doubles.** Read as a double, any decimal is `(double)value / (double)10^D`, with `value` its 128-bit
+integer and `D` its type's scale: both are rounded to the nearest double (ties to even), then divided once. Equal
+decimals of one type are therefore equal doubles, however they are stored. Up to 2^53 (and `D <= 22`) that is the double
+nearest to the decimal; beyond, it can be the double next to it.
 
 **Text forms (1.6).** A column with a text form (`INT64` or `BYTES16`) keeps the rows whose text does not
 have the form. Its section has two lanes:
@@ -864,6 +877,8 @@ contexts and references see, exactly as without the flag; the exceptions only ch
 reader hands out. A `FLOAT64` column with `EXCEPTIONS` can therefore only be read as doubles: the reference
 reader returns `AURA_ERR_ARGS` when a caller asks for its raw ticks.
 
+A places column (Format 1.3) has the section of 4.7 instead.
+
 Writer side (for reference): with `EXCEPTIONS`, a value whose `grid(llround(v * 10^scale))` is not `v`
 bit for bit becomes an exception; its tick is the nearest one, or the previous row's tick when `v` has
 no tick (NaN, an infinity, or beyond 2^53 ticks), so the tick column stays smooth for the predictor. A
@@ -873,6 +888,46 @@ estimated size when at most 1 value in 16 misses the grid and the saving is at l
 the smallest scale that fits every value. The Python binding keeps one scale for double columns that fit
 the same scale exactly, so predictors across columns (ask from bid) keep working, and turns the flag on
 for every decimal double column of a streamed file, so later batches may hold values off the grid.
+
+### 4.7 Decimals at the block's own places (Format 1.3)
+
+A decimal type of 18 or 38 places usually holds values of a few. As ticks of the type's scale they are full of zeros:
+the lanes strip those (6.3), but only from values that fit `int64`, and at 18 places nothing beyond 9.22 does. Such a
+column is stored as a *places column*: a `DECIMAL` column whose `scale` is below its type's scale `D` (3.3), with
+`EXCEPTIONS`. Each block states the number of places `p` of its ticks, so the symbols or the days of one column can
+each have their own:
+
+```text
+u8 places                p, with p <= D and D - p <= 38, before the column's other seeds (4.2)
+```
+
+The value of row `k` in units of the type's last place is `x[k] * 10^(D - p)`, plus the rest of an exception. Everywhere
+in the block that a column's scale is used, that of a places column is `p` and not the header's `scale`: the implied
+shift of `PRODUCT` and the number that `FLOAT_EXPR` reads (5.1). The lanes, seeds, predictors and contexts see the
+ticks `x[k]` as they see any `INT64` column's. A reference shift (4.3) bridges two columns whose places differ.
+
+The exception section follows the value lane in every block, as in 4.6, with other contents:
+
+```text
+uv m                     rows whose value is not x[row] * 10^(D - p), <= n
+if m > 0:
+    lane gap[0 .. m-1]   as in 4.6
+    lane lo[0 .. m-1]    the low word of the rest, value - x[row] * 10^(D - p), a 128-bit integer
+    lane hi[0 .. m-1]    its high word minus the sign of lo (-1 when lo < 0, else 0), wrapping: 0 when it fits int64
+```
+
+All of this arithmetic wraps modulo 2^128. A reader hands out the 128-bit value, or its double, as in 4.6: the double
+does not depend on `p`. The reference reader takes `(double)x[k] * 10^(D - p)` for `(double)value` when `x[k]` is at most
+2^53 and `D - p` at most 22: both factors are then exact doubles, so their product is rounded once, like the value.
+
+Writer side (for reference): a tick is the nearest one, half away from zero, so a value that a computation left one
+unit of the last place off its grid has a rest of 1; a value whose tick does not fit `int64` has the previous row's
+tick. `plan_places` chooses `p` on at most 4,096 rows of the block: among the most places a value needs, the most at
+which all values fit `int64`, and every number of places that more than 1 value in 8 needs, the fewest whose estimated
+size of ticks and exceptions, with the fixed cost of the exceptions' lanes, is within 0.1% of the smallest. The two
+references of `CLAMP_HI` and `CLAMP_LO` are compared by their ticks, so the writer gives them the same places where their
+values fit. A column that gains nothing (1.5: a type of at most 18 places whose held rows all fit `int64`, or a sample
+that needs every place of the type) is stored as before 1.3.
 
 ---
 
@@ -928,7 +983,8 @@ shift below.
 **Float expressions.** `FLOAT_EXPR` predicts a computed float (a ratio of two volumes, a share, a
 percentage change) from the columns it was computed from, and stores the distance in ULPs. The column is a
 raw double (`FLOAT64`, `scale == 255`) or float32 bit patterns (`INT64` with `F32`: unsigned 32-bit values).
-Each reference value is read as a double: raw double bits, float32 bits widened, or `ticks / 10^scale`.
+Each reference value is read as a double: raw double bits, float32 bits widened, or `(double)ticks / 10^scale`, with
+the double nearest to `10^scale` (of a places column the block's ticks and places, 4.7, so up to `10^76`).
 With `a`, `b` the values of `ref_a`, `ref_b` on row `k` and `ap` the value of `ref_a` on row `k-1` (NaN on
 row 0), the block's expression `e` gives, evaluated in IEEE double in exactly this order:
 
@@ -980,8 +1036,8 @@ rows in 4: a unit change keeps a relation tight, while any column scaled far eno
 magnitude); `k = 0` is the plain predictor.
 
 `prod(a, b)` is `eval_product_pred(a, b, shift)` with
-`shift = scale(ref_a) + scale(ref_b) - scale(column) - k`, using the stored `scale` bytes and the block's
-reference shift `k`:
+`shift = scale(ref_a) + scale(ref_b) - scale(column) - k`, using the stored `scale` bytes (of a places column the
+places `p` of the block, 4.7) and the block's reference shift `k`:
 
 1. Compute `p = a * b` exactly (128-bit).
 2. If `shift > 0`: if `shift > 19` the prediction is 0. Otherwise divide by `10^shift`, rounding half away
@@ -1039,7 +1095,7 @@ book seeds, `BYTES16` lanes and dictionary lanes never use contexts.
 | `0x04` | `AURA_COL_OMIT_WHEN_ZERO` | Store only rows whose condition column is non-zero and not null (4.5). |
 | `0x08` | `AURA_COL_SHIFT_M1` | With `OMIT_WHEN_ZERO`: allows the per-block "stored minus one" flag (4.5). No effect otherwise. |
 | `0x10` | `AURA_COL_SNAP_CLEAR` | Marks the snapshot column: a non-zero value starts a book snapshot (7.7) and feeds `DEPTH8`. |
-| `0x20` | `AURA_COL_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` column keeps values off its grid bit for bit; an `INT64` column keeps 128-bit values beyond `int64`. |
+| `0x20` | `AURA_COL_EXCEPTIONS` | Per-block exceptions (4.6): a decimal `FLOAT64` column keeps values off its grid bit for bit; an `INT64` column keeps 128-bit values beyond `int64`; a places column (4.7) keeps the values with more places than the block's. |
 | `0x40` | `AURA_COL_F32` | An `INT64` column of float32 bit patterns (unsigned 32-bit values; the writer refuses others). `FLOAT_EXPR` reads them as float32. |
 | `0x80` | `AURA_COL_KEY_STATS` | Format 1.2: record per-block key statistics (exact set of up to 32 distinct values, or `[min, max]` range, plus `has_null`) in the block directory (3.7) so `where` filters skip non-matching blocks (11.7). |
 
@@ -1174,7 +1230,8 @@ mid: float64 kind=float64 scale=raw pred=float_expr(bid,ask) form=6 flags=nullab
 - Column line: `<name>: <type>` then fields `key=value` separated by spaces. Needed: `kind=` (`int64`, `float64`,
   `bool`, `bytes16`, `str`), `pred=<predictor>` with its references by column name in parentheses
   (`pred=diff(bid)`, `pred=clamp_hi(a,b)`, `-` for an absent first reference), `pos=<place in the caller's table>`.
-  Optional: `scale=<0..18>` or `scale=raw`; `form=` (the `pred_param` of 3.3: a number for `float_expr`, `steps`,
+  Optional: `scale=<0..18>` or `scale=raw` (of a decimal its type's scale, or a smaller one with the flag
+  `exceptions`: a places column, 4.7); `form=` (the `pred_param` of 3.3: a number for `float_expr`, `steps`,
   `changes`, `gaps` or `flags` for `follow`); `ctx=<mode>` with its source column in parentheses; `flags=` (a
   comma list of `unsigned`, `nullable`, `omit_when_zero`, `shift_m1`, `snap_clear`, `exceptions`, `f32`,
   `key_stats`);
@@ -1365,7 +1422,10 @@ uses it. After all items, `ceil(bits_read / 8)` must equal `raw_len`.
 Writer side (for reference): `g` is the GCD of the absolute normal values (1 if any is `INT64_MIN` or
 there are none); dictionary values and escapes code `x / g`. Dictionary entries are ordered by descending
 frequency. With `CF_DECIMAL` the writer divides an escape's `u` by 10 while it is a multiple of 10 (at
-most 18 times) and records the count in `e`. `CF_COPY` is considered for lanes of at least 128 items and
+most 18 times) and records the count in `e`. Values with many different numbers of zeros
+can need more than 192 classes this way; the writer then keeps fewer exponents, dropping first those that save the
+fewest bits (a value with 7 zeros takes the largest exponent kept that is at most 7), or none when that is estimated
+to be smaller. `CF_COPY` is considered for lanes of at least 128 items and
 profiles other than `AURA_PROFILE_FAST`; a copy is the distance to the most recent earlier equal value,
 if within 8, and the writer only copies from items that are not special codes (a copy of a special
 item would read its value 0).
@@ -1988,9 +2048,9 @@ stay reserved: the writer refuses them.
 
 ## 10. Versioning, compatibility and reader validation
 
-The version byte is 11 (Format 1.0), 12 (Format 1.1) or 13 (Format 1.2). A reader refuses any other value with
+The version byte is 11 (Format 1.0), 12 (Format 1.1), 13 (Format 1.2) or 14 (Format 1.3). A reader refuses any other value with
 `AURA_ERR_VERSION`: files of versions 1 to 10 are not readable by this implementation and must be written again from
-their source (re-encoded). Version 12 and version 13 extend version 11 with features used only when the data or caller
+their source (re-encoded). Versions 12 to 14 extend version 11 with features used only when the data or caller
 asks for them, so the writer gives each file the lowest version byte that covers its features (`schema_version`,
 `writer_version`), and a reader refuses a file whose version byte is below what its features require (`AURA_ERR_CORRUPT`):
 
@@ -2003,6 +2063,10 @@ Format 1.1 (version >= 12):
 Format 1.2 (version >= 13):
 - column flag `0x80` (`AURA_COL_KEY_STATS`): per-block key statistics (exact set or `[min, max]` range plus null
   flag) appended to each block directory entry (3.4, 3.7, 5.3, 11.7).
+
+Format 1.3 (version >= 14):
+- places columns: bit `0x80` of a `DECIMAL` type's width byte with the type's scale after the precision (3.3), the
+  `places` byte of every block and the exception section of 4.7. A decimal type of more than 18 places is always one.
 
 A saved plan (5.5) carries the version its coding needs, which a fact of the rows such as `AURA_BOOK_EMPTY_ROWS`
 does not raise. Version 11 freezes Format 1.0 and adds the optional named attachments (3.8, the trailer's
@@ -2032,7 +2096,7 @@ reference reader checks all of them.
 
 Container:
 
-- magic `"AURA"`; version 11, 12 or 13 (`AURA_ERR_VERSION`), and no feature beyond the file's version byte; file length at least 560; no prefix flag beyond the two of
+- magic `"AURA"`; version 11 to 14 (`AURA_ERR_VERSION`), and no feature beyond the file's version byte; file length at least 560; no prefix flag beyond the two of
   3.1 (`AURA_ERR_VERSION`); `1 <= num_columns <= AURA_MAX_COLUMNS`;
   `528 + header_len + 32 <= file_len`;
 - trailer magic `"AIX1"`, `528 + header_len <= dict_offset <= index_offset <= file_len - 32`,
@@ -2068,7 +2132,7 @@ Block (when decoded):
   `INT64_MAX`; every row's level number inside its group's range (7.5);
 - exception sections as in 4.6: `m <= n`, gaps non-negative, rows inside the block and not null, a
   third lane exactly for `INT64` columns without a text form; a text-form exception's id inside the column's
-  dictionary;
+  dictionary; the `places` of a places column within `D - 38 ..= D` (4.7);
 - the block consumed exactly;
 - `STR` ids in range (8.1);
 - the values of an `INT64` column whose logical type is narrower fit that type: `INT8`, `INT16`, `INT32`,
@@ -2133,7 +2197,7 @@ the result owns (`AuraResult`, `AuraArrayOut`), so a binding wraps them without 
 | `FLOAT16`, `FLOAT32` stored as bits | the bit pattern in the type's width |
 | `FLOAT32` at a decimal scale | the float, bit exact (a NaN keeps its payload: the narrowing is done on the bits) |
 | `FLOAT64` | doubles; `AURA_OUT_TICKS`: the `int64` ticks of a column at a decimal scale without exceptions |
-| `DECIMAL(w)` | `w` bytes two's complement (low word, high word, sign words); `AURA_OUT_DEC_F64`: `ticks / 10^scale` |
+| `DECIMAL(w)` | `w` bytes two's complement (low word, high word, sign words); `AURA_OUT_DEC_F64`: doubles (4.6) |
 | `BOOL` | an LSB-first bitmap, or bytes with `AURA_OUT_BOOL_BYTES` |
 | `STRING`, `BINARY` | Arrow offsets (`int32` when the bytes fit `2^31 - 1` and the column was not held with large offsets, else `int64`) and bytes; with `AURA_OUT_TEXT_DICT` `int32` ids and the dictionary |
 | `FIXED_BINARY(w)`, `UUID` | `w` (16) bytes per row |

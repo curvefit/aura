@@ -79,6 +79,27 @@ int64_t aura_f64_count_inexact(const double *x, const uint8_t *nulls, int64_t n,
     return miss;
 }
 
+/* Ticks of 128-bit decimals hi:lo (hi NULL: the sign of lo) at z places fewer than their type (4.7): the nearest
+   one, half away from zero. A value whose tick does not fit int64 repeats the previous tick, as in 4.6. */
+static void dec_ticks(const int64_t *lo, const int64_t *hi, int64_t n, int z, int64_t *out) {
+    int64_t prev = 0;
+    if (z > 38) { memset(out, 0, sizeof(int64_t) * (size_t)n); return; } /* a 128-bit value is below half a tick */
+    const u128 p10 = p10_128(z), p5 = p10 >> z, mask = ((u128)1 << z) - 1;
+    u128 inv = (3 * p5) ^ 2; /* 1 / 5^z mod 2^128 by Newton's steps: most values are exact multiples */
+    for (int k = 0; k < 5; k++) inv *= 2 - p5 * inv;
+    for (int64_t k = 0; k < n; k++) {
+        const i128 v = join128(lo[k], hi ? hi[k] : lo[k] >> 63);
+        if (!((u128)v & mask) && z <= 27) {
+            /* the quotient modulo 2^128: in int64 its product with 5^27 or less stays below 2^126, so it is exact */
+            const i128 q = (i128)((u128)(v >> z) * inv);
+            if (q == (int64_t)q) { out[k] = prev = (int64_t)q; continue; }
+        }
+        const u128 u = ((v < 0 ? 0 - (u128)v : (u128)v) + (p10 >> 1)) / p10;
+        if (u <= (u128)INT64_MAX) prev = v < 0 ? -(int64_t)u : (int64_t)u;
+        out[k] = prev;
+    }
+}
+
 /* Convert input column slice to int64 ticks for sample/block processing.
    Returns 0, or -1 when a non-null double cannot be expressed as fixed-point ticks at the column's scale
    (NaN, infinity, or beyond +-2^53 ticks). Rounding to the declared scale is the caller's choice; storing
@@ -113,6 +134,10 @@ static int extract_col_i64(const AuraColumn *sl, const AuraColIn *in, int64_t of
         }
     } else {
         const int64_t *src = (const int64_t *)in->data + offset;
+        if (col_has_places(sl)) {
+            dec_ticks(src, in->hi ? in->hi + offset : NULL, n, sl->logical.dec_scale - sl->scale, out);
+            return 0;
+        }
         memcpy(out, src, sizeof(int64_t) * (size_t)n);
         if ((sl->column_flags & AURA_COL_EXCEPTIONS) && sl->phys_kind == AURA_KIND_INT64 && in->hi && !sl->text_form) {
             /* a 128-bit value beyond int64 is an exception; its tick repeats the previous one */
@@ -142,7 +167,7 @@ void aura_plan_work(uint64_t out[4]) {
 /* Order-0 estimate of an L_CDE lane in bits: values seen more than twice are symbols of their own, rarer
    ones are coded like the lane coder's escapes, as their class (6.3: bit length, sign, two bits below the
    top one) plus the raw bits below it */
-static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
+static double score_lane(HistHT *ht, const int64_t *r, int64_t n, int use_dec, uint32_t *cls_cnt, uint16_t *used) {
     if (n <= 0) return 0.0;
     g_plan_work.rows += (uint64_t)n;
     hht_clear(ht);
@@ -152,8 +177,6 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
         HistEnt *e = hht_insert(ht, u);
         e->cnt++;
     }
-    static _Thread_local uint32_t cls_cnt[1024];
-    uint16_t used[1024];
     int nused = 0;
     double hsum = 0.0;
     for (int64_t k = 0; k < ht->nslots; k++) {
@@ -165,7 +188,7 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
         }
         uint64_t rb;
         int nb;
-        uint16_t cls = cde_class(unzz(e->key), 0, 0, &rb, &nb) & 1023;
+        uint16_t cls = cde_class(unzz(e->key), 0, use_dec ? DEC_EXP_ALL : NULL, &rb, &nb);
         if (!cls_cnt[cls]) used[nused++] = cls;
         cls_cnt[cls] += e->cnt;
         raw_bits += (int64_t)nb * e->cnt;
@@ -178,6 +201,11 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
     int64_t nsym = ht->nslots < 64 ? ht->nslots : 64;
     return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)nsym;
 }
+static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
+    static _Thread_local uint32_t cls_cnt[1024];
+    uint16_t used[1024];
+    return score_lane(ht, r, n, 0, cls_cnt, used);
+}
 
 /* ---- Decimal scale with exceptions (aura_f64_plan_scale) ---------------------------------------------
    A column whose values almost all sit on a decimal grid used to fall back to raw bits (or a needlessly
@@ -187,10 +215,12 @@ static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
 #define PLAN_SCALE_SAMPLE 65536
 
 /* Estimated bits of an integer lane: the cheaper of the values and their steps, after dividing out the
-   common factor that L_CDE divides out (6.3). */
-static double plan_lane_bits(HistHT *ht, const int64_t *x, int64_t n, int64_t *tmp) {
+   common factor that L_CDE divides out (6.3). With cls (MAX_ECLS counts and as many used entries) the escape
+   classes keep a value's trailing zeros apart, as CF_DECIMAL does. */
+static double plan_lane_bits_dec(HistHT *ht, const int64_t *x, int64_t n, int64_t *tmp, uint32_t *cls, uint16_t *used,
+                                 int values, int steps) {
     double best = 0.0;
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = !values; pass < 1 + steps; pass++) {
         int64_t m = pass ? n - 1 : n;
         if (m <= 0) continue;
         uint64_t g = 0;
@@ -200,10 +230,122 @@ static double plan_lane_bits(HistHT *ht, const int64_t *x, int64_t n, int64_t *t
         }
         if (g > 1 && g <= (uint64_t)INT64_MAX)
             for (int64_t k = 0; k < m; k++) tmp[k] /= (int64_t)g;
-        double c = score_residuals(ht, tmp, m);
-        if (pass == 0 || c < best) best = c;
+        double c = cls ? score_lane(ht, tmp, m, 1, cls, used) : score_residuals(ht, tmp, m);
+        if (pass == !values || c < best) best = c;
     }
     return best;
+}
+static double plan_lane_bits(HistHT *ht, const int64_t *x, int64_t n, int64_t *tmp) {
+    return plan_lane_bits_dec(ht, x, n, tmp, NULL, NULL, 1, 1);
+}
+
+/* ---- The places of a block of decimals (docs/SPEC.md 4.7) ----------------------------------------------
+   A decimal column of 18 or 38 places usually holds values of a few: as ticks of its type they are full of zeros and
+   leave int64, where every value is an exception that no predictor sees. A block of a places column states how many
+   places its ticks have, and the rare value with more keeps the rest as an exception. */
+#define PLACES_SAMPLE 4096
+typedef struct {
+    uint8_t p;   /* the places chosen */
+    uint8_t fit; /* the most places at which every sampled value fits int64, with a bit to spare for differences */
+} BlockPlaces;
+
+/* Trailing decimal zeros of u > 0, at most cap */
+static int dec_zeros(u128 u, int cap) {
+    int e = 0;
+    for (int s = 16; s > 0; s >>= 1) {
+        while (e + s <= cap) {
+            const uint64_t d = P10U[s];
+            if ((uint64_t)u & ((1ULL << s) - 1)) break;
+            const u128 q = u / d;
+            if (q * d != u) break;
+            u = q;
+            e += s;
+        }
+    }
+    return e;
+}
+
+/* The places for m sampled values lo:hi of a type with D places, for a column of predictor op. Candidates (at most
+   10): the places that hold every sampled value, fit when that is less, and every number of places that more than 1
+   value in 8 needs. The estimate that chose a double's scale above decides: the lane of ticks (RAW) or of their steps
+   (another predictor; the cheaper when it is not chosen yet) plus the exceptions, whose lanes of gaps and rests cost up
+   to 64 bytes each whatever they hold (the 32 states of 6.6), here the sample's share of the n rows. The fewest places
+   within 0.1% of the smallest: a prediction rounded to them leaves nothing behind their digits, and columns related to
+   each other come to the same places. */
+static int plan_places(const int64_t *lo, const int64_t *hi, int64_t m, int64_t n, int D, uint8_t op, BlockPlaces *out) {
+    const int zcap = D < 38 ? D : 38;
+    int32_t need[77] = {0};
+    u128 top = 0;
+    int64_t valued = 0;
+    for (int64_t k = 0; k < m; k++) {
+        const i128 v = join128(lo[k], hi[k]);
+        const u128 u = v < 0 ? 0 - (u128)v : (u128)v;
+        if (!u) continue; /* 0 has every number of places */
+        if (u > top) top = u;
+        need[D - dec_zeros(u, zcap)]++;
+        valued++;
+    }
+    int fit = D;
+    while (fit > D - zcap && top / p10_128(D - fit) > (u128)(INT64_MAX / 2)) fit--;
+    int most = D; /* the most places a sampled value needs */
+    while (most > D - zcap && !need[most]) most--;
+    int cand[10] = {0}, nc = 0;
+    for (int p = most; p >= D - zcap; p--)
+        if (p == most || p == fit || need[p] * 8 > valued) cand[nc++] = p;
+    out->p = (uint8_t)cand[0];
+    out->fit = (uint8_t)fit;
+    if (nc == 1) return 0;
+    int64_t *t = (int64_t *)malloc(sizeof(int64_t) * 3 * (size_t)m);
+    uint32_t *cls = (uint32_t *)calloc(MAX_ECLS, sizeof(uint32_t));
+    uint16_t *used = (uint16_t *)malloc(MAX_ECLS * sizeof(uint16_t));
+    HistHT ht = {0};
+    int rc = -1;
+    if (t && cls && used && hht_reserve(&ht, m) == 0) {
+        int64_t *rest = t + m, *tmp = t + 2 * m;
+        double bits[10], best = 0.0;
+        for (int c = 0; c < nc; c++) {
+            const int z = D - cand[c];
+            int64_t ex = 0;
+            double far = 0.0; /* the high words of rests beyond int64 */
+            dec_ticks(lo, hi, m, z, t);
+            for (int64_t k = 0; k < m; k++) {
+                const i128 r = (i128)((u128)join128(lo[k], hi[k]) - (u128)t[k] * p10_128(z)); /* may wrap, as in 4.7 */
+                if (r) rest[ex++] = (int64_t)r;
+                if (r != (int64_t)r) far += 2.0 + bitlen64(zz((int64_t)(r >> 64)));
+            }
+            bits[c] = plan_lane_bits_dec(&ht, t, m, tmp, cls, used, op == AURA_OP_RAW, op != AURA_OP_RAW) +
+                       score_lane(&ht, rest, ex, 1, cls, used) + far +
+                       (double)ex * (2.0 + (ex ? log2((double)m / (double)ex) : 0.0)) +
+                       32.0 * (double)(ex < 32 ? ex : 32) * (double)m / (double)n;
+            if (c == 0 || bits[c] < best) best = bits[c];
+        }
+        while (bits[nc - 1] > 1.001 * best) nc--;
+        out->p = (uint8_t)cand[nc - 1];
+        rc = 0;
+    }
+    free(t); free(cls); free(used);
+    hht_free(&ht);
+    return rc;
+}
+
+/* Row q of the at most PLACES_SAMPLE rows of n that the places are chosen on: every row, or four even runs */
+static inline int64_t places_row(int64_t q, int64_t n) {
+    const int64_t run = PLACES_SAMPLE / 4;
+    return n <= PLACES_SAMPLE ? q : q / run * (n - run) / 3 + q % run;
+}
+
+/* The places of rows [off, off + n) of a places column (4.7) */
+static int plan_block_places(const AuraColumn *sl, const AuraColIn *in, int64_t off, int64_t n, BlockPlaces *out) {
+    int64_t lo[PLACES_SAMPLE], hi[PLACES_SAMPLE], m = 0;
+    const uint8_t *nl = (in->nulls && (sl->column_flags & AURA_COL_NULLABLE)) ? in->nulls + off : NULL;
+    for (int64_t q = 0; in->data && q < n && q < PLACES_SAMPLE; q++) {
+        const int64_t k = places_row(q, n);
+        if (nl && nl[k]) continue;
+        lo[m] = ((const int64_t *)in->data)[off + k];
+        hi[m] = in->hi ? in->hi[off + k] : lo[m] >> 63;
+        m++;
+    }
+    return plan_places(lo, hi, m, n, sl->logical.dec_scale, sl->pred_op, out);
 }
 
 uint8_t aura_f64_plan_scale(const double *x, const uint8_t *nulls, int64_t n, int64_t *out_exceptions) {

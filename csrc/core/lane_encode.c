@@ -12,12 +12,18 @@
    Total possible classes = 19 * 1024 = 19456 < 20480! */
 #define MAX_ECLS 20480
 
-static inline uint16_t cde_class(int64_t x, int is_unsigned, int use_dec, uint64_t *out_raw, int *out_nbits) {
+/* dec[z] is the exponent of a value with z trailing decimal zeros, at most z; NULL: always 0 */
+static const uint8_t DEC_EXP_ALL[19] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+
+static inline uint16_t cde_class(int64_t x, int is_unsigned, const uint8_t *dec, uint64_t *out_raw, int *out_nbits) {
     uint64_t u = is_unsigned ? (uint64_t)x : uabs64(x);
     int sgn = is_unsigned ? 0 : (x < 0 ? 1 : 0);
     int e = 0;
-    if (use_dec && u > 0) {
-        while (e < 18 && (u % 10ULL) == 0) { u /= 10ULL; e++; }
+    if (dec && u > 0) {
+        int z = 0;
+        while (z < 18 && (u % 10ULL) == 0) { u /= 10ULL; z++; }
+        e = dec[z];
+        if (e != z) u *= P10U[z - e];
     }
     int bl = bitlen64(u);
     int mant = 0, nb = 0;
@@ -40,6 +46,85 @@ typedef struct {
     uint16_t cls;
     uint8_t  nbits;
 } DictCand;
+
+/* Classify the m values of c with the exponents dec -> the estimated bits of their classes, the class and frequency
+   tables (of nc contexts) and raw bits. cnt: MAX_ECLS zeros, and again on return. *E: the number of classes */
+static double cde_classify(DictCand *c, int64_t m, int is_unsigned, const uint8_t *dec, int nc, uint32_t *cnt, int *E) {
+    int64_t raw = 0, rows = 0;
+    double h = 0.0;
+    int ne = 0;
+    for (int64_t j = 0; j < m; j++) {
+        uint64_t rb; int nb;
+        c[j].cls = cde_class(c[j].x, is_unsigned, dec, &rb, &nb);
+        c[j].nbits = (uint8_t)nb;
+        cnt[c[j].cls] += c[j].cnt;
+        raw += (int64_t)nb * c[j].cnt;
+        rows += c[j].cnt;
+    }
+    for (int64_t j = 0; j < m; j++) {
+        const uint32_t k = cnt[c[j].cls];
+        if (!k) continue;
+        h += (double)k * log2((double)k);
+        cnt[c[j].cls] = 0;
+        ne++;
+    }
+    *E = ne;
+    return (double)raw + (rows ? (double)rows * log2((double)rows) - h : 0.0) + (16.0 + 10.0 * nc) * ne;
+}
+
+/* The decimal exponents of a lane's distinct values c (m of them): all, fewer or none (dec all 0 on return). Values of
+   many different numbers of trailing zeros, and of many sizes, make more classes than fit. A value can take any
+   exponent up to its zeros, so the exponents that save the least go first: the values of e take the next lower one
+   kept, at log2(10) raw bits a zero and row, until the classes fit. By estimate the smallest is taken of no exponents,
+   those that fit CDE_DEC_MAX classes and, when it saves 3%, those that fit CDE_DEC_WIDE. c is classified by dec on
+   return. -1: out of memory */
+#define CDE_DEC_CLS  192 /* a lane of more classes than this with all exponents has them chosen */
+#define CDE_DEC_MAX  240 /* the classes then: with the special codes and copies one table of 256 symbols */
+#define CDE_DEC_WIDE 496 /* or a table of more symbols, which is slower to read */
+static int cde_choose_exps(DictCand *c, int64_t m, int is_unsigned, int nc, uint8_t *dec) {
+    uint32_t *cnt = (uint32_t *)calloc(MAX_ECLS, sizeof(uint32_t));
+    uint8_t *seen = (uint8_t *)malloc(MAX_ECLS);
+    if (!cnt || !seen) { free(cnt); free(seen); return -1; }
+    int kept = 19, E;
+    uint8_t cur[19], wide[19];
+    memcpy(cur, DEC_EXP_ALL, 19);
+    double bits = cde_classify(c, m, is_unsigned, cur, nc, cnt, &E), wide_bits = 0.0;
+    for (;;) {
+        if (E <= CDE_DEC_WIDE && wide_bits == 0.0) { wide_bits = bits; memcpy(wide, cur, 19); }
+        if (E <= CDE_DEC_MAX || kept == 1) break;
+        const int fit = wide_bits == 0.0 ? CDE_DEC_WIDE : CDE_DEC_MAX;
+        int64_t rows[19] = {0};
+        int ncls[19] = {0};
+        memset(seen, 0, MAX_ECLS);
+        for (int64_t j = 0; j < m; j++) {
+            const int e = c[j].cls >> 10;
+            rows[e] += c[j].cnt;
+            if (!seen[c[j].cls]) { seen[c[j].cls] = 1; ncls[e]++; }
+        }
+        do {
+            int64_t least = INT64_MAX;
+            int at = 0, to = 0;
+            for (int e = 1, p = 0; e < 19; e++) {
+                if (cur[e] != e) continue;
+                const int64_t cost = rows[e] * (e - p);
+                if (cost < least) { least = cost; at = e; to = p; }
+                p = e;
+            }
+            for (int z = at; z < 19 && cur[z] == at; z++) cur[z] = (uint8_t)to;
+            rows[to] += rows[at];
+            E -= ncls[at];
+            kept--;
+        } while (E > fit && kept > 1);
+        bits = cde_classify(c, m, is_unsigned, cur, nc, cnt, &E);
+    }
+    memset(dec, 0, 19);
+    double best = cde_classify(c, m, is_unsigned, NULL, nc, cnt, &E);
+    if (kept > 1 && bits < best) { best = bits; memcpy(dec, cur, 19); }
+    if (wide_bits != 0.0 && wide_bits < 0.97 * best) memcpy(dec, wide, 19);
+    if (dec[18] != 0) cde_classify(c, m, is_unsigned, dec, nc, cnt, &E);
+    free(cnt); free(seen);
+    return 0;
+}
 
 /* Dictionary order: the count down, then the value up */
 static inline int cand_before(const DictCand *p, const DictCand *q) {
@@ -457,6 +542,8 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
         }
         use_dec = (dsamp > 0 && dec_hits * 8 >= dsamp) ? 1 : 0;
     }
+    uint8_t dec_exp[19]; /* the exponents in use, see cde_class */
+    const uint8_t *dec = use_dec ? memcpy(dec_exp, DEC_EXP_ALL, 19) : NULL;
 
     int flat_ok = (n_norm > 0 && min_x <= max_x && (uint64_t)max_x - (uint64_t)min_x <= 1024);
     if (!flat_ok && hht_reserve(&ht, n) < 0) { out_w->err = AURA_ERR_NOMEM; goto out; }
@@ -530,7 +617,7 @@ replan:
             cand[k].x = (int64_t)((uint64_t)min_x + (uint64_t)s);
             cand[k].cnt = flat_cnt[s];
             uint64_t rb; int nb;
-            cand[k].cls = cde_class(cand[k].x, is_unsigned, use_dec, &rb, &nb);
+            cand[k].cls = cde_class(cand[k].x, is_unsigned, dec, &rb, &nb);
             cand[k].nbits = (uint8_t)nb;
             k++;
         }
@@ -550,9 +637,14 @@ replan:
             cand[k].x = is_unsigned ? (int64_t)e->key : unzz(e->key);
             cand[k].cnt = e->cnt;
             uint64_t rb; int nb;
-            cand[k].cls = cde_class(cand[k].x, is_unsigned, use_dec, &rb, &nb);
+            cand[k].cls = cde_class(cand[k].x, is_unsigned, dec, &rb, &nb);
             cand[k].nbits = (uint8_t)nb;
         }
+    }
+    if (use_dec > 1) { /* an earlier block had too many classes */
+choose_exps:
+        if (cde_choose_exps(cand, U, is_unsigned, ext && nctx > 1 ? nctx : 1, dec_exp) < 0) { out_w->err = AURA_ERR_NOMEM; goto out; }
+        if (dec_exp[18] == 0) dec = NULL;
     }
     /* Choose dictionary size K by fast analytic order-0 bit cost. Only the maxK most frequent values can be in
        the dictionary: they are put first in dictionary order, the other values stay behind them unsorted (their
@@ -648,7 +740,7 @@ replan:
         }
     }
 
-    /* Collect escape classes actually used by rows j >= K (if decimal exponents fragment >192 classes, disable use_dec!) */
+    /* Collect the escape classes used by rows j >= K; when decimal exponents make too many, use fewer of them */
     int16_t *cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
     if (!cls_map) { out_w->err = AURA_ERR_NOMEM; goto out; }
     memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
@@ -659,31 +751,22 @@ replan:
            behind the dictionary were sorted): per class the first of its values, then those sorted */
         DictCand first[513];
         int e_max = CDE_SMAX - S_pre - K < 512 ? CDE_SMAX - S_pre - K : 512;
-        for (int pass = 0; pass < 2; pass++) {
-            int over = 0;
-            E = 0;
-            for (int64_t j = K; j < U && !over; j++) {
-                uint16_t c = cand[j].cls;
-                int16_t e = cls_map[c];
-                if (e < 0) {
-                    if (E >= e_max || (use_dec && E >= 192)) { over = 1; break; }
-                    cls_map[c] = (int16_t)E;
-                    first[E++] = cand[j];
-                } else if (cand_before(&cand[j], &first[e])) {
-                    first[e] = cand[j];
+        for (int64_t j = K; j < U; j++) {
+            uint16_t c = cand[j].cls;
+            int16_t e = cls_map[c];
+            if (e < 0) {
+                if (E >= e_max || (use_dec == 1 && E >= CDE_DEC_CLS)) {
+                    /* more classes than fit: fewer decimal exponents, or none (at most 507 classes) */
+                    free(cls_map);
+                    if (use_dec != 1) goto fallback_raw64;
+                    use_dec = 2;
+                    goto choose_exps;
                 }
+                cls_map[c] = (int16_t)E;
+                first[E++] = cand[j];
+            } else if (cand_before(&cand[j], &first[e])) {
+                first[e] = cand[j];
             }
-            if (!over) break;
-            /* more classes than fit. With decimal exponents and room for 192: re-classify without them
-               (at most 507 classes); otherwise the lane is stored raw */
-            if (!use_dec || e_max < 192 || pass) { free(cls_map); goto fallback_raw64; }
-            use_dec = 0;
-            for (int64_t m = K; m < U; m++) {
-                uint64_t rb; int nb;
-                cand[m].cls = cde_class(cand[m].x, is_unsigned, 0, &rb, &nb);
-                cand[m].nbits = (uint8_t)nb;
-            }
-            memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
         }
         cand_select(first, E, E);
         for (int e = 0; e < E; e++) {
@@ -708,7 +791,7 @@ replan:
             int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
             if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
             uint64_t rb; int nb;
-            uint16_t c = cde_class(x[i], is_unsigned, use_dec, &rb, &nb);
+            uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
             sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
             if (nb > 0) bitw_put(&rbw, rb, nb);
         }
@@ -725,7 +808,7 @@ replan:
                 if (e && e->cnt) { sym[i] = (uint16_t)e->sym; continue; }
             }
             uint64_t rb; int nb;
-            uint16_t c = cde_class(x[i], is_unsigned, use_dec, &rb, &nb);
+            uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
             sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
             if (nb > 0) bitw_put(&rbw, rb, nb);
         }
@@ -737,7 +820,7 @@ replan:
     uint8_t cflags = CF_SUB2 |
                      (is_unsigned ? CF_UNSIGNED : 0) |
                      (spec ? CF_SENTINEL : 0) |
-                     (use_dec ? CF_DECIMAL : 0) |
+                     (dec ? CF_DECIMAL : 0) |
                      (use_copy ? CF_COPY : 0);
 
     bw_u8(&lw, L_CDE);

@@ -121,6 +121,8 @@ enum {
     CODER_STATIC = 2
 };
 
+#define AURA_DEC_PLACES 0x80 /* in the width byte of a stored DECIMAL type: a places column, its type's scale follows (4.7) */
+
 static const uint64_t P10U[20] = {
     1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL,
     10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL,
@@ -129,9 +131,15 @@ static const uint64_t P10U[20] = {
     100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
 };
 
-static const double P10D[23] = {
+static const double P10D[77] = {
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10,
-    1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+    1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+    1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31,
+    1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39, 1e40,
+    1e41, 1e42, 1e43, 1e44, 1e45, 1e46, 1e47, 1e48, 1e49,
+    1e50, 1e51, 1e52, 1e53, 1e54, 1e55, 1e56, 1e57, 1e58,
+    1e59, 1e60, 1e61, 1e62, 1e63, 1e64, 1e65, 1e66, 1e67,
+    1e68, 1e69, 1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76
 };
 
 #if defined(AURA_X86)
@@ -192,7 +200,7 @@ typedef struct {
     uint8_t lane_ready;
     uint8_t lane_mode;
     uint8_t use_copy;
-    uint8_t use_dec;
+    uint8_t use_dec; /* 2: too many escape classes with all decimal exponents: choose them per block */
     uint8_t shift_ready;
     int8_t  ref_shift;
 } ColumnHint;
@@ -356,6 +364,7 @@ typedef struct {
     int64_t  *exc_buf[AURA_MAX_COLUMNS]; /* exceptions of the block being decoded: rows, then deltas */
     int64_t   exc_cap[AURA_MAX_COLUMNS];
     int64_t   exc_n[AURA_MAX_COLUMNS];
+    AuraSchema *bschema;  /* the block's schema of a file with places columns: their scale is the block's (4.7) */
     int64_t  *column_bytes; /* when set: add the stored size of every skipped column ([num_columns] = block overhead) */
     /* the book of the block being decoded (book_replay.c) */
     int64_t  *lvl_tab;    /* the level table: T prices */

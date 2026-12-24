@@ -959,15 +959,11 @@ fn fixed(ticks: i128, scale: u8) -> String {
     if scale == 0 {
         return ticks.to_string();
     }
-    let p = 10u128.pow(u32::from(scale));
-    let mag = ticks.unsigned_abs();
+    // as text: 10^scale may be beyond 128 bits
+    let digits = format!("{:0>1$}", ticks.unsigned_abs(), usize::from(scale) + 1);
+    let (whole, places) = digits.split_at(digits.len() - usize::from(scale));
     let sign = if ticks < 0 { "-" } else { "" };
-    format!(
-        "{sign}{}.{:0width$}",
-        mag / p,
-        mag % p,
-        width = scale as usize
-    )
+    format!("{sign}{whole}.{places}")
 }
 
 fn escape(bytes: &[u8]) -> String {

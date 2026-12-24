@@ -192,7 +192,14 @@ static int br_logical_type(BufR *hr, AuraLogical *lg) {
         break;
     }
     case AURA_T_TIME32: case AURA_T_TIME64: case AURA_T_DURATION: lg->unit = br_u8(hr); break;
-    case AURA_T_DECIMAL: lg->dec_width = br_u8(hr); lg->dec_precision = br_u8(hr); break;
+    case AURA_T_DECIMAL:
+        lg->dec_width = br_u8(hr);
+        lg->dec_precision = br_u8(hr);
+        if (lg->dec_width & AURA_DEC_PLACES) { /* Format 1.3: a places column (4.7) */
+            lg->dec_width &= (uint8_t)~AURA_DEC_PLACES;
+            if ((lg->dec_scale = br_u8(hr)) == 0) return AURA_ERR_CORRUPT;
+        }
+        break;
     case AURA_T_FIXED_BINARY: {
         uint64_t fw = br_uv(hr);
         if (fw > (1u << 24)) return AURA_ERR_CORRUPT;
@@ -303,7 +310,10 @@ static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *met
         sl->cond_column  = br_u16le(hr);
         sl->role         = br_u8(hr);
         if (hr->err) return AURA_ERR_CORRUPT;
-        if (sl->logical.type == AURA_T_DECIMAL) sl->logical.dec_scale = sl->scale; /* checked by validate_schema */
+        if (sl->logical.type == AURA_T_DECIMAL) {
+            if (sl->logical.dec_scale == 0) sl->logical.dec_scale = sl->scale; /* checked by validate_schema */
+            else if (sl->logical.dec_scale <= sl->scale) return AURA_ERR_CORRUPT;
+        }
     }
     /* the derived columns of a book (7.9) */
     { uint64_t nd = br_uv(hr);
@@ -320,7 +330,7 @@ static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *met
         uint64_t pos = br_uv(hr);
         if (hr->err || pos >= 2 * AURA_MAX_COLUMNS) return AURA_ERR_CORRUPT;
         e->position = (uint32_t)pos;
-        if (br_logical_type(hr, &e->logical) != AURA_OK) return AURA_ERR_CORRUPT;
+        if (br_logical_type(hr, &e->logical) != AURA_OK || e->logical.dec_scale) return AURA_ERR_CORRUPT; /* no places (4.7) */
         e->role = br_u8(hr);
         if ((e->role & AURA_ROLE_MASK) == AURA_ROLE_SIDE) {
             for (int v = 0; v < 2; v++) {

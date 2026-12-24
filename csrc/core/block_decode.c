@@ -25,6 +25,7 @@ static void ws_free(WorkerScratch *ws) {
     free(ws->bk_view);
     free(ws->msg_rows);
     free(ws->sz32);
+    free(ws->bschema);
 }
 #endif
 
@@ -132,10 +133,8 @@ static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64
     const int64_t *rows = ws->exc_buf[i], *dlt = rows + m, *hw = dlt + m;
     if (o->out_is_f64 & OUT_F64_BITS) {
         double *dst = (double *)o->data + off, p10 = P10D[scale <= 18 ? scale : 0];
-        for (int64_t j = 0; j < m; j++) {
-            uint64_t lo = (uint64_t)ticks[rows[j]] + (uint64_t)dlt[j];
-            dst[rows[j]] = (ldexp((double)hw[j], 64) + (double)lo) / p10;
-        }
+        for (int64_t j = 0; j < m; j++)
+            dst[rows[j]] = (double)join128(wadd(ticks[rows[j]], dlt[j]), hw[j]) / p10;
         return AURA_OK;
     }
     int64_t *dst = (int64_t *)o->data + off;
@@ -148,6 +147,59 @@ static int apply_int_exceptions(const WorkerScratch *ws, uint32_t i, const int64
         if (o->hi) o->hi[off + rows[j]] = hw[j];
     }
     return AURA_OK;
+}
+
+/* A places column (4.7): row k is ticks[k] * 10^z, and an exception row adds its rest. As doubles a row is its
+   128-bit value / 10^D like any decimal (4.6), whatever the block's places; as int64 the low words go to o->data
+   (which may be ticks) and the high words to o->hi, and without o->hi a value beyond int64 is an error. A damaged
+   file can hold a product beyond 128 bits: it wraps. */
+static int emit_places(const WorkerScratch *ws, uint32_t i, const int64_t *ticks, int p, int D, const uint8_t *nulls,
+                       const AuraColOut *o, int64_t off, int64_t n) {
+    const int64_t m = ws->exc_n[i];
+    const int64_t *rows = ws->exc_buf[i], *lw = rows + m, *hw = lw + m;
+    const u128 mul = p10_128(D - p);
+#define PLACES_VALUE(j) ((u128)ticks[rows[j]] * mul + (((u128)(uint64_t)(hw[j] + (uint64_t)(lw[j] >> 63)) << 64) | (uint64_t)lw[j]))
+    if (o->out_is_f64 & OUT_F64_BITS) {
+        /* (double)value without its 128 bits: a tick of at most 2^53 and 10^22 are exact doubles, so their product is
+           rounded once. The powers above 22 go to the tick first, which stays exact up to `most`. */
+        double *dst = (double *)o->data + off;
+        const int over = D - p > 22 ? D - p - 22 : 0;
+        const double m0 = P10D[over], m1 = P10D[D - p - over], pd = P10D[D];
+        const int64_t most = (INT64_C(1) << 53) / (int64_t)P10U[over];
+        uint64_t beyond = 0;
+        emit_f64_strip(ticks, n, 0, dst, 0, 0);
+        for (int64_t k = 0; k < n; k++) beyond |= (uint64_t)((ticks[k] > most) | (ticks[k] < -most));
+        for (int64_t k = 0; k < n; k++) dst[k] = dst[k] * m0 * m1 / pd;
+        for (int64_t k = 0; beyond && k < n; k++)
+            if (ticks[k] > most || ticks[k] < -most) dst[k] = (double)(i128)((u128)ticks[k] * mul) / pd;
+        for (int64_t j = 0; j < m; j++) dst[rows[j]] = (double)(i128)PLACES_VALUE(j) / pd;
+        for (int64_t k = 0; nulls && k < n; k++) if (nulls[k]) dst[k] = NAN;
+        return AURA_OK;
+    }
+    int64_t *dst = (int64_t *)o->data + off, *hi = o->hi ? o->hi + off : NULL;
+    uint64_t bad = 0;
+    for (int64_t j = 0, k = 0; j <= m; j++) {
+        /* the exception first: dst may be ticks, and the rows before it do not read its tick */
+        const int64_t end = j < m ? rows[j] : n;
+        const u128 x = j < m ? PLACES_VALUE(j) : 0;
+        for (; k < end; k++) {
+            const u128 v = (u128)ticks[k] * mul;
+            const int64_t l = (int64_t)v, h = (int64_t)(uint64_t)(v >> 64);
+            dst[k] = l;
+            if (hi) hi[k] = h;
+            else bad |= (uint64_t)(h != (l >> 63) && !(nulls && nulls[k])); /* any value may stand under a null */
+        }
+        if (j == m) break;
+        const int64_t l = (int64_t)x, h = (int64_t)(uint64_t)(x >> 64);
+        dst[end] = l;
+        if (hi) hi[end] = h;
+        else bad |= (uint64_t)(h != (l >> 63));
+        k = end + 1;
+    }
+    /* the tick under a null follows the row before it, whose value it may round up beyond a narrow type: 0 fits all */
+    for (int64_t k = 0; nulls && k < n; k++) if (nulls[k]) { dst[k] = 0; if (hi) hi[k] = 0; }
+#undef PLACES_VALUE
+    return bad ? AURA_ERR_OVERFLOW : AURA_OK;
 }
 
 /* Overwrite the exception rows of an emitted double column: grid value of the tick plus the stored delta */
@@ -188,6 +240,7 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                         const AuraMask *exec_mask, const AuraMask *want_mask,
                         AuraColOut *out_cols, int64_t **out_group_counts,
                         const DepthSink *dsink, int use_nt) {
+    const AuraSchema *fs = s; /* the file's schema; s is the block's, whose places columns have the block's scale (4.7) */
     BufR r = {buf, buf + len, 0};
     /* a depth view needs the book after every message */
     const int depth_view = dsink != NULL && dsink->depth_k > 0;
@@ -347,6 +400,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         const AuraColumn *sl = &s->columns[i];
         int64_t n = (sl->axis == 0) ? n_parent : n_child;
         if (sl->phys_kind == AURA_KIND_BYTES16 || n == 0) continue;
+        if (col_has_places(&fs->columns[i])) {
+            const uint8_t p = br_u8(&r);
+            if (r.err || p > sl->logical.dec_scale || sl->logical.dec_scale - p > 38) goto fail;
+            if (s == fs) {
+                if (!ws->bschema && !(ws->bschema = (AuraSchema *)malloc(sizeof(AuraSchema)))) { rc = AURA_ERR_NOMEM; goto fail; }
+                memcpy(ws->bschema, fs, offsetof(AuraSchema, columns) + sizeof(AuraColumn) * (size_t)fs->num_columns);
+                s = ws->bschema;
+                sl = &s->columns[i];
+            }
+            ws->bschema->columns[i].scale = p;
+        }
 
         if ((sl->column_flags & AURA_COL_OMIT_WHEN_ZERO) && sl->cond_column < i) {
             uint8_t fb = br_u8(&r);
@@ -455,7 +519,8 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
         int want_f64  = want_this ? ((out_cols[i].out_is_f64 & OUT_F64_BITS) != 0) : 0;
 
         /* Zero-copy direct decode into caller's int64 buffer when eligible! */
-        if (want_this && !want_f64 && sl->phys_kind == AURA_KIND_INT64 && n > 0) {
+        if (want_this && !want_f64 && sl->phys_kind == AURA_KIND_INT64 && n > 0 &&
+            !(column_needed_later[i] && col_has_places(&fs->columns[i]))) { /* the values are written over the ticks */
             col_i64[i] = (int64_t *)out_cols[i].data + off;
             col_direct[i] = 1;
         }
@@ -989,6 +1054,11 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 else
                     emit_nulls_col(col_null[i], n, &out_cols[i], off);
                 rc = apply_text_exceptions(ws, i, (uint64_t)str_counts[i], &out_cols[i], off, n);
+                if (rc != AURA_OK) goto fail;
+            } else if (col_has_places(&fs->columns[i])) {
+                emit_nulls_col(col_null[i], n, &out_cols[i], off);
+                if (n == 0) continue;
+                rc = emit_places(ws, i, col_i64[i], sl->scale, sl->logical.dec_scale, col_null[i], &out_cols[i], off, n);
                 if (rc != AURA_OK) goto fail;
             } else if (col_direct[i]) {
                 emit_nulls_col(col_null[i], n, &out_cols[i], off);

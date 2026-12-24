@@ -91,7 +91,9 @@ pass it back as `plan=`.
   gives back your column order.
 - `kind=` must be one the type allows: `float64` columns are `kind=float64` with `scale=0..18` (exact decimals; a
   value off the grid becomes an exception when `flags=exceptions` is set) or `scale=raw` (IEEE bits); integers,
-  dates and times `kind=int64`; text `kind=str`; booleans `kind=bool`.
+  dates and times `kind=int64`; text `kind=str`; booleans `kind=bool`. A `decimal(precision,scale,width)` column has
+  `scale=` the scale of its type, or less with `flags=exceptions`: then each block stores the places its values need
+  (`docs/SPEC.md` 4.7), and `scale=` is what the sample needed.
 - The time column takes no exceptions, and nor do a book's price and quantity.
 - A plan that breaks a rule is refused with the column and the rule, for example
   `column 't': exceptions are for an int64 column or a float64 at a decimal scale, never for a book, omit or time

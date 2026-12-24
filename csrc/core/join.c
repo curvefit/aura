@@ -169,7 +169,10 @@ static int join_blocks_match(const AuraSchema *fs, const AuraSchema *ts, const u
     for (uint32_t i = 0; i < ts->num_columns; i++) {
         if (src_col[i] != i) return 0;
         const AuraColumn *a = &fs->columns[i], *b = &ts->columns[i];
-        if (a->phys_kind != b->phys_kind || a->axis != b->axis || a->scale != b->scale ||
+        /* the blocks of a places column state their own places (4.7) */
+        const int scales = col_has_places(a) && col_has_places(b) ? a->logical.dec_scale == b->logical.dec_scale
+                                                                  : a->scale == b->scale;
+        if (a->phys_kind != b->phys_kind || a->axis != b->axis || !scales ||
             a->column_flags != b->column_flags || a->pred_op != b->pred_op ||
             a->ref_a != b->ref_a || a->ref_b != b->ref_b || a->ctx_mode != b->ctx_mode ||
             a->ctx_column != b->ctx_column || a->cond_column != b->cond_column ||
@@ -366,7 +369,10 @@ static int join_unify_file(const AuraFile *f0, const char *p0, const AuraFile *f
                 continue;
             }
         }
-        if (ct->phys_kind != ck->phys_kind || ct->scale != ck->scale ||
+        /* a decimal that one of the files stores at each block's own places (4.7) is stored so in the joined file */
+        const int places = col_has_places(ct) || col_has_places(ck);
+        if (col_has_places(ck) && !col_has_places(ct) && !is_book_key) ct->scale = ck->scale;
+        if (ct->phys_kind != ck->phys_kind || (ct->scale != ck->scale && (is_book_key || !places)) ||
             ((ct->column_flags ^ ck->column_flags) & AURA_COL_UNSIGNED))
             return terr(AURA_ERR_PLAN, "cannot join '%s' to '%s': the files are coded differently (column '%s' has "
                         "incompatible physical storage: kind=%s scale=%u vs kind=%s scale=%u)", pk, p0, ct->name,

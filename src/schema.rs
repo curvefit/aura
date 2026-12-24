@@ -310,8 +310,8 @@ pub struct ColumnInfo {
     pub kind: Kind,
     /// Parent or child axis.
     pub axis: Axis,
-    /// Decimal scale: `Some(0..=18)` for integers and decimal floats, `None` for raw floats and for
-    /// kinds without a scale.
+    /// Decimal scale of the integers a read gives: `Some(0..=18)` for integers and decimal floats, the
+    /// type's scale (up to 76) for a decimal, `None` for raw floats and for kinds without a scale.
     pub decimals: Option<u8>,
     /// Whether the column accepts nulls.
     pub nullable: bool,
@@ -752,6 +752,7 @@ impl Schema {
         let sl = &self.raw.columns[idx];
         let kind = Kind::from_raw(sl.phys_kind)?;
         let decimals = match kind {
+            Kind::Int64 if sl.logical.type_ == ffi::AURA_T_DECIMAL => Some(sl.logical.dec_scale),
             Kind::Int64 => Some(sl.scale),
             Kind::Float64 if sl.scale != RAW_FLOAT_SCALE => Some(sl.scale),
             _ => None,

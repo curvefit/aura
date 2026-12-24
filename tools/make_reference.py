@@ -179,6 +179,36 @@ def types_decimals() -> Case:
 
 
 @case
+def decimal_places() -> Case:
+    # four blocks of 32 rows; the values of `price` need 2, 5, 0 and 3 places of the 18 of its type
+    import decimal as D
+    n = 128
+    with D.localcontext() as c:
+        c.prec = 80
+        nul = mask(36, n, 9)
+        t38 = T("decimal", width=16, precision=38, scale=18)
+        t76 = T("decimal", width=32, precision=76, scale=30)
+        ticks, places = walk_ints(37, n, 6_000_000, -40, 41), np.repeat([2, 5, 0, 3], 32)
+        price = [D.Decimal(int(v)).scaleb(-int(p)) for v, p in zip(ticks, places)]
+        qty = [D.Decimal(int(v)).scaleb(-1) for v in ints(38, n, 1, 5000)]
+        quote = [p * q for p, q in zip(price, qty)]
+        price[40] += D.Decimal(1).scaleb(-18)                                  # off the grid of its block
+        price[90] = D.Decimal(10**38 - 1).scaleb(-18)                          # the largest decimal of 38 digits
+        price[91] = -price[90]
+        wide = [D.Decimal(int(v)).scaleb(-4) for v in ints(39, n, -10**9, 10**9)]
+    lines = ["price: decimal(38,18,16) kind=int64 pred=step scale=5 flags=nullable,exceptions pos=0",
+             "qty: decimal(38,18,16) kind=int64 pred=raw scale=1 flags=exceptions pos=1",
+             "quote: decimal(38,18,16) kind=int64 pred=product(qty,price) scale=6 flags=exceptions pos=2",
+             "wide: decimal(76,30,32) kind=int64 pred=raw scale=4 flags=exceptions pos=3"]
+    return Case("decimal_places", ["4.7", "1.5", "3.3"], [
+        ("price", t38, arr(price, t38, nul)), ("qty", t38, arr(qty, t38)), ("quote", t38, arr(quote, t38)),
+        ("wide", t76, arr(wide, t76)),
+    ], plan=plan_text(32, "-", lines), why="Format 1.3 (version 14): decimals of 18 and 30 places stored at the places "
+                                           "each block needs (2, 5, 0 and 3), rests (a value off its grid, the largest "
+                                           "and smallest value of 38 digits), nulls, and a PRODUCT of two such columns")
+
+
+@case
 def types_times() -> Case:
     n = 20
     nul = mask(41, n, 5)
@@ -477,8 +507,8 @@ def lanes_wide_alphabet() -> Case:
         ("classes_nulls", T("int64"), arr(dec, T("int64"), nul)),
     ], plan=plan_text(65536, "-", lines), why="a lane of more than 256 symbols (escape classes of every bit length, sign "
                                               "and mantissa: the 32-way coder at table log 11 or less, or the static "
-                                              "coder) and one whose escape classes pass the limit, with nulls: "
-                                              "L_RAW64 with special codes",
+                                              "coder) and one that would need more escape classes than there are "
+                                              "with every decimal exponent, with nulls",
         large="more than 512 escape classes need more than 512 rows")
 
 

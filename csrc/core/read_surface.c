@@ -250,7 +250,6 @@ int aura_file_info(const AuraFile *f, AuraFileInfo *out) {
    up, an end down). Integer-valued columns (ints, dates, timestamps) compare exact integers; float columns (raw
    doubles, float32 / float16 bit lanes, ticks of a scaled double) compare doubles. A date as the end means the
    whole day. Null and NaN times are in no window. */
-typedef __int128 i128;
 typedef struct {
     int    set;
     i128   i;   /* integer columns */
@@ -266,8 +265,6 @@ typedef struct {
 
 static i128 floordiv128(i128 a, i128 b) { i128 q = a / b; return (a % b != 0 && ((a < 0) != (b < 0))) ? q - 1 : q; }
 static i128 ceildiv128(i128 a, i128 b) { return -floordiv128(-a, b); }
-
-typedef unsigned __int128 u128;
 
 static int bits128(u128 x) {
     uint64_t hi = (uint64_t)(x >> 64), lo = (uint64_t)x;

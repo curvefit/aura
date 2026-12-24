@@ -173,7 +173,7 @@ class AuraError(RuntimeError):
 
 
 AURA_VERSION = 11  # Format 1.0 (wire version 11; AURA_VERSION in csrc/aura.h)
-AURA_VERSION_MAX = 13  # Format 1.2: a file that uses Format 1.1/1.2 features (AURA_VERSION_MAX in csrc/aura.h)
+AURA_VERSION_MAX = 14  # Format 1.3: a file that uses Format 1.1 to 1.3 features (AURA_VERSION_MAX in csrc/aura.h)
 
 _ERR_HINTS = {
     -1: "invalid argument",
@@ -1869,8 +1869,9 @@ def read(
     as_arrow:  return a ``pyarrow.Table`` (requires pyarrow).
     as_float:  ``False`` returns columns stored at a decimal scale as their integer ticks and decimal
                columns as their unscaled integers (see ``aura.info`` for scales). By default those come
-               back as floats; a decimal column comes back to NumPy as the nearest double (NumPy has no
-               decimal type) and exactly as a pyarrow decimal with ``as_arrow=True``.
+               back as floats. NumPy has no decimal type: a decimal column comes back as doubles, the
+               unscaled integer over ``10**scale``, each rounded to a double first. Beyond 2**53 that
+               can be the double next to the nearest one; ``as_arrow=True`` gives the exact decimals.
     nested:    for order-book files, return message columns, level columns and ``_bids_count`` /
                ``_asks_count`` separately instead of the original flat table.
     replay:    for order-book files, return the replay arrays (docs/replay.md) of the blocks the time range
@@ -2217,12 +2218,12 @@ def _value_of(v: Any) -> Any:
 def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dict[str, Any]:
     """Describe a file without decoding it.
 
-    Returns ``rows``, ``columns`` (name, original ``type``, physical ``storage``, ``decimals``,
-    ``nullable``, chosen ``predictor``, what it ``refers_to`` and its ``compressed_bytes``), ``blocks``,
-    ``block_size``, the time column (the column ``start``/``end`` filter on: unless the writer was told,
-    the first timestamp column) and its ``time_range``, user ``metadata`` and, for order books,
-    ``levels``. ``file_bytes`` is the whole file; ``overhead_bytes`` is the part that belongs to no
-    column (header, block directory, row counts, order-book seeds).
+    Returns ``rows``, ``columns`` (name, original ``type``, physical ``storage``, ``decimals`` (the scale of
+    the integers ``read(as_float=False)`` gives), ``nullable``, chosen ``predictor``, what it ``refers_to``
+    and its ``compressed_bytes``), ``blocks``, ``block_size``, the time column (the column ``start``/``end``
+    filter on: unless the writer was told, the first timestamp column) and its ``time_range``, user
+    ``metadata`` and, for order books, ``levels``. ``file_bytes`` is the whole file; ``overhead_bytes`` is
+    the part that belongs to no column (header, block directory, row counts, order-book seeds).
 
     For a file written with ``write_book`` or a wide snapshot table stored as a book, ``columns`` lists
     the table that ``read`` returns; columns rebuilt from the book (the side, the per-level columns) name
@@ -2240,13 +2241,14 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         cols = []
         for i in f.order():
             sl = f.sc.columns[i]
+            scale = int(sl.logical.dec_scale if sl.logical.type == T.T_DECIMAL else sl.scale)
             refs = [f.names[r] for r in (sl.ref_a, sl.ref_b) if r < f.ncolumns]
             cols.append({
                 "name": f.names[i],
                 "type": f.logical(i)[0],
                 "storage": name(1, int(sl.phys_kind)).decode(),
-                "decimals": None if sl.scale == 255 or sl.phys_kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64)
-                or (sl.phys_kind == AURA_KIND_INT64 and sl.scale == 0) else int(sl.scale),
+                "decimals": None if scale == 255 or sl.phys_kind not in (AURA_KIND_INT64, AURA_KIND_FLOAT64)
+                or (sl.phys_kind == AURA_KIND_INT64 and scale == 0) else scale,
                 "nullable": bool(sl.column_flags & AURA_COL_NULLABLE),
                 "exceptions": bool(sl.column_flags & AURA_COL_EXCEPTIONS),
                 "level": "message" if sl.axis == 0 else "level",

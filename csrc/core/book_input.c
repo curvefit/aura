@@ -333,6 +333,10 @@ static int st_book_number_(TypedIn *t, uint32_t c, int64_t n, int qty, char *why
             }
             return 0;
         }
+    } else if (ty == AURA_T_DECIMAL && lg->dec_scale > 18) {
+        snprintf(why, wcap, "'%s' is a decimal of scale %u; order-book prices and quantities have at most 18 places. "
+                 "Store this table with aura.write() instead.", nm, lg->dec_scale);
+        return 0;
     } else if (ty == AURA_T_DECIMAL && lg->dec_width > 8) {
         for (int64_t r = 0; r < n; r++) {
             int64_t lo, hi;

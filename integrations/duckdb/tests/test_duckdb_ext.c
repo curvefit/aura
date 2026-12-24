@@ -326,6 +326,82 @@ static void write_book_file(const char *path) {
     aura_writer_close(w);
 }
 
+/* A one-block table written with the typed writer; null_row < 0: no nulls. 0: the writer does not take the types */
+static int write_table(const char *path, const AuraColumnSpec *specs, uint32_t ncols, const void *const *values,
+                        int64_t n, int64_t null_row) {
+    AuraWriter *w = NULL;
+    if (aura_writer_open(&w, path, specs, ncols, NULL) != AURA_OK) return 0;
+    uint8_t *nulls = (uint8_t *)calloc((size_t)n, 1);
+    AuraArrayIn arr[8];
+    memset(arr, 0, sizeof(arr));
+    if (null_row >= 0) nulls[null_row] = 1;
+    for (uint32_t i = 0; i < ncols; i++) {
+        arr[i].values = values[i];
+        if (null_row >= 0) { arr[i].validity = nulls; arr[i].flags = AURA_IN_NULL_BYTES; }
+    }
+    assert(aura_writer_write(w, arr, n) == AURA_OK);
+    assert(aura_writer_finish(w) == AURA_OK);
+    aura_writer_close(w);
+    free(nulls);
+    return 1;
+}
+
+/* An int64 column of an explicit schema with values beyond 64 bits (high words); scale 0: INT64, else DECIMAL(18, scale) */
+static void write_wide_lane(const char *path, uint8_t scale) {
+    AuraSchema s;
+    aura_schema_init(&s);
+    assert(aura_schema_add_column(&s, "x", AURA_KIND_INT64, 0, scale, AURA_COL_EXCEPTIONS, AURA_OP_AUTO, AURA_NO_COLUMN,
+                                  AURA_NO_COLUMN, AURA_CTX_NONE, AURA_NO_COLUMN) == 0);
+    int64_t lo[3] = {1, 5, 3}, hi[3] = {0, 1, 0}; /* row 1: 2^64 + 5 */
+    AuraColIn ci = {lo, NULL, 0, hi};
+    AuraWriter *w = NULL;
+    assert(aura_writer_open_file(&w, path, &s) == AURA_OK);
+    assert(aura_writer_write_batch(w, 3, 0, NULL, &ci) == AURA_OK);
+    assert(aura_writer_finish(w) == AURA_OK);
+    aura_writer_close(w);
+}
+
+/* read_aura of every column of a file: its types and its first chunk, or the error */
+typedef struct {
+    struct _duckdb_bind_info bi;
+    struct _duckdb_init_info ii;
+    struct _duckdb_function_info fi;
+    struct _duckdb_data_chunk ch;
+} Scan;
+
+static void scan_open(struct _duckdb_connection *con, char *path, char *where, Scan *s) {
+    memset(s, 0, sizeof(*s));
+    s->bi.params[0].kind = 1; s->bi.params[0].str = path;
+    if (where) { s->bi.named[0].name = "where"; s->bi.named[0].val.kind = 1; s->bi.named[0].val.str = where; s->bi.nnamed = 1; }
+    con->funcs[0].bind_fn(&s->bi);
+    assert(s->bi.error[0] == '\0');
+    s->ii.bind_data = s->bi.bind_data;
+    s->ii.nproj = s->bi.ncols;
+    for (idx_t k = 0; k < s->ii.nproj; k++) s->ii.proj[k] = k;
+    con->funcs[0].init_fn(&s->ii);
+    assert(s->ii.error[0] == '\0');
+    s->fi.bind_data = s->bi.bind_data;
+    s->fi.init_data = s->ii.init_data;
+    chunk_init(&s->ch, &s->bi, s->ii.proj, s->ii.nproj);
+    con->funcs[0].exec_fn(&s->fi, &s->ch);
+}
+
+static void scan_close(Scan *s) {
+    chunk_free(&s->ch);
+    s->ii.destroy(s->ii.init_data);
+    bind_info_cleanup(&s->bi);
+}
+
+static AuraColumnSpec decimal_spec(const char *name, uint8_t width, uint8_t precision, uint8_t scale) {
+    AuraColumnSpec c;
+    memset(&c, 0, sizeof(c));
+    c.name = name;
+    c.type.type = AURA_T_DECIMAL; c.type.dec_width = width; c.type.dec_precision = precision; c.type.dec_scale = scale;
+    return c;
+}
+
+#define I128(hi, lo) ((__int128)(((unsigned __int128)(uint64_t)(hi) << 64) | (uint64_t)(lo)))
+
 int main(void) {
     char dir[256];
     snprintf(dir, sizeof(dir), "/tmp/aura_duckdb_test_%d", (int)getpid());
@@ -492,8 +568,130 @@ int main(void) {
         bind_info_cleanup(&bi);
     }
 
+    /* Test 4: decimals wider than DuckDB's 38 digits are the nearest doubles of the whole value */
+    {
+        /* unscaled values and value / 10^18; the compiler rounds the literals once */
+        static const struct { __int128 v; double at18; } want[] = {
+            {I128(0, 12500000000000000000ull), 12.5},
+            {-I128(0, 12500000000000000000ull), -12.5},
+            {0, 0.0}, /* the null row */
+            {0, 0.0},
+            {1, 1e-18},
+            {-1, -1e-18},
+            {I128(0, 9007199254740995ull), 0.009007199254740995}, /* 2^53 + 3: rounded once, not twice */
+            {I128(0, 9223372036854775807ull), 9.223372036854775807},
+            {I128(0, 9223372036854775808ull), 9.223372036854775808},
+            {-I128(0, 9223372036854775809ull), -9.223372036854775809},
+            {I128(1, 0), 18.446744073709551616},
+            {-I128(1, 1), -18.446744073709551617},
+            {I128(INT64_MAX, UINT64_MAX), 170141183460469231731.687303715884105727},
+            {I128(INT64_MIN, 0), -170141183460469231731.687303715884105728},
+            {I128(0, 5574912896965761977ull), 5.574912896965761977}, /* halfway but for the last digits */
+        };
+        enum { N = sizeof(want) / sizeof(want[0]) };
+        __int128 d256[N][2]; /* 32 bytes per value: the value and its sign */
+        int32_t d32[N];
+        for (int i = 0; i < N; i++) {
+            d256[i][0] = want[i].v;
+            d256[i][1] = want[i].v < 0 ? -1 : 0;
+            d32[i] = (i % 2) ? -125 * i : 125 * i;
+        }
+        AuraColumnSpec specs[3] = {decimal_spec("scale18", 32, 76, 18), decimal_spec("scale0", 32, 39, 0),
+                                   decimal_spec("narrow", 4, 39, 2)};
+        const void *values[3] = {d256, d256, d32};
+        assert(write_table(p1, specs, 3, values, N, 2));
+        Scan s;
+        scan_open(&con, p1, NULL, &s);
+        assert(s.fi.error[0] == '\0');
+        assert(s.ch.size == N);
+        for (idx_t c = 0; c < 3; c++) {
+            assert(s.bi.col_types[c].type == DUCKDB_TYPE_DOUBLE);
+            assert(s.ch.vecs[c].validity && s.ch.vecs[c].validity[0] == ~(uint64_t)4); /* row 2 is null */
+        }
+        const double *a = (const double *)s.ch.vecs[0].data, *b = (const double *)s.ch.vecs[1].data;
+        const double *c = (const double *)s.ch.vecs[2].data;
+        for (int i = 0; i < N; i++) {
+            if (i == 2) continue;
+            assert(a[i] == want[i].at18);
+            assert(b[i] == (double)want[i].v);
+            assert(c[i] == d32[i] / 100.0);
+        }
+        scan_close(&s);
+
+        /* more places than 10^19, when the core stores them; the precision fits a DECIMAL but the scale does not */
+        AuraColumnSpec places = decimal_spec("scale40", 32, 38, 40);
+        const void *one[1] = {d256};
+        if (write_table(p1, &places, 1, one, N, -1)) {
+            scan_open(&con, p1, NULL, &s);
+            assert(s.fi.error[0] == '\0' && s.bi.col_types[0].type == DUCKDB_TYPE_DOUBLE);
+            a = (const double *)s.ch.vecs[0].data;
+            assert(a[0] == 12.5e-22 && a[1] == -12.5e-22 && a[3] == 0.0 && a[4] == 1e-40);
+            assert(a[12] == 170141183460469231731687303715884105727e-40);
+            assert(a[13] == -170141183460469231731687303715884105728e-40);
+            scan_close(&s);
+        }
+    }
+
+    /* Test 5: a scale above the precision: DuckDB has no DECIMAL(5, 10), so the column is a DECIMAL(10, 10) */
+    {
+        int64_t small[3][2] = {{12345, 0}, {-12345, -1}, {0, 0}}; /* 16 bytes per value */
+        AuraColumnSpec spec = decimal_spec("x", 16, 5, 10);
+        const void *values[1] = {small};
+        assert(write_table(p1, &spec, 1, values, 3, -1));
+        Scan s;
+        scan_open(&con, p1, NULL, &s);
+        assert(s.fi.error[0] == '\0');
+        assert(s.bi.col_types[0].type == DUCKDB_TYPE_DECIMAL);
+        assert(s.bi.col_types[0].width == 10 && s.bi.col_types[0].scale == 10);
+        const int64_t *x = (const int64_t *)s.ch.vecs[0].data;
+        assert(x[0] == 12345 && x[1] == -12345 && x[2] == 0);
+        scan_close(&s);
+    }
+
+    /* Test 6: a value that does not fit the column's DuckDB type is an error, not another value; a null is a null */
+    {
+        AuraColumnSpec specs[2];
+        memset(specs, 0, sizeof(specs));
+        specs[0] = decimal_spec("dec", 16, 4, 2);
+        specs[1].name = "ts"; specs[1].type.type = AURA_T_TIMESTAMP; specs[1].type.unit = AURA_UNIT_S;
+        strcpy(specs[1].type.tz, "UTC");
+        int64_t fits[3][2] = {{-9999, -1}, {9999, 0}, {0, 0}}, wide[3][2] = {{1, 0}, {100000, 0}, {0, 0}};
+        int64_t ts_fits[3] = {-1, 1700000000, 0}, ts_wide[3] = {0, 10000000000000, 0}; /* seconds; DuckDB: microseconds */
+        const void *good[2] = {fits, ts_fits}, *bad_dec[2] = {wide, ts_fits}, *bad_ts[2] = {fits, ts_wide};
+        Scan s;
+        assert(write_table(p1, specs, 2, good, 3, -1));
+        scan_open(&con, p1, NULL, &s);
+        assert(s.fi.error[0] == '\0');
+        assert(((const int16_t *)s.ch.vecs[0].data)[0] == -9999 && ((const int16_t *)s.ch.vecs[0].data)[1] == 9999);
+        assert(((const int64_t *)s.ch.vecs[1].data)[0] == -1000000 &&
+               ((const int64_t *)s.ch.vecs[1].data)[1] == 1700000000000000);
+        scan_close(&s);
+        assert(write_table(p1, specs, 2, bad_dec, 3, -1));
+        scan_open(&con, p1, NULL, &s);
+        assert(strstr(s.fi.error, "column 'dec': a value does not fit"));
+        scan_close(&s);
+        assert(write_table(p1, specs, 2, bad_ts, 3, -1));
+        scan_open(&con, p1, NULL, &s);
+        assert(strstr(s.fi.error, "column 'ts': a value does not fit"));
+        scan_close(&s);
+        for (uint8_t scale = 0; scale <= 2; scale += 2) {
+            write_wide_lane(p1, scale);
+            scan_open(&con, p1, NULL, &s);
+            assert(s.bi.col_types[0].type == (scale ? DUCKDB_TYPE_DECIMAL : DUCKDB_TYPE_BIGINT));
+            assert(strstr(s.fi.error, "column 'x': a value does not fit"));
+            scan_close(&s);
+        }
+        /* only the null row 2 is read; under a null the file has the value before it, here one that does not fit */
+        const void *bad[2] = {wide, ts_wide};
+        assert(write_table(p1, specs, 2, bad, 3, 2));
+        scan_open(&con, p1, "ts=NULL", &s);
+        assert(s.fi.error[0] == '\0' && s.ch.size == 1);
+        assert(s.ch.vecs[0].validity[0] == ~(uint64_t)1 && s.ch.vecs[1].validity[0] == ~(uint64_t)1);
+        scan_close(&s);
+    }
+
     for (int i = 0; i < con.nfuncs; i++) free(con.funcs[i].name);
     remove(p1); remove(p2); remove(pbook); rmdir(dir);
-    printf("duckdb extension tests passed (glob + projection + start/end + where + read_aura_book)!\n");
+    printf("duckdb extension tests passed (glob + projection + start/end + where + read_aura_book + decimals)!\n");
     return 0;
 }
