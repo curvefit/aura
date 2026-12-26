@@ -1055,7 +1055,7 @@ impl Values {
     fn hash_rows(&self, h: &mut Feed, runs: &[(usize, usize)]) {
         let (mut byte, mut bits) = (0u8, 0);
         for i in runs.iter().flat_map(|&(s, e)| s..e) {
-            let valid = self.nulls.as_ref().map_or(true, |n| n.is_valid(i));
+            let valid = self.nulls.as_ref().is_none_or(|n| n.is_valid(i));
             byte |= u8::from(valid) << bits;
             bits += 1;
             if bits == 8 {

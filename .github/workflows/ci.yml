@@ -24,7 +24,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -33,6 +33,7 @@ jobs:
           key: ${{ matrix.cc }}
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test --release
       - run: cargo run --release --example quickstart
 
@@ -42,19 +43,34 @@ jobs:
     name: Parquet port and revert (Rust feature, Rust with Python)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: pip install numpy pyarrow pytest
       - run: cargo clippy --all-targets --features parquet -- -D warnings
       - run: cargo test --release --features parquet
       - run: cargo build --release --features parquet
       - run: AURA_EXPECT_CLI=1 PYTHONPATH=python python -m pytest -q python/tests/test_port_revert.py
+
+  datafusion:
+    name: DataFusion integration (arrow feature + TableProvider)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: integrations/datafusion
+      - run: cargo clippy --manifest-path integrations/datafusion/Cargo.toml --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path integrations/datafusion/Cargo.toml
+      - run: cargo test --manifest-path integrations/datafusion/Cargo.toml
 
   python:
     name: Python ${{ matrix.python }}
@@ -62,13 +78,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.13"]
+        python: ["3.10", "3.13", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install ".[dev]"
+      - run: pip install ".[dev,polars]"
       # Run from outside the checkout so the installed package (with its compiled core) is what gets tested
       - run: |
           cp -r python/tests "$RUNNER_TEMP/tests"
@@ -80,7 +96,7 @@ jobs:
     name: Python line cap (warn only)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 tools/python_line_cap.py
 
   sanitizers:
@@ -92,10 +108,10 @@ jobs:
       matrix:
         isa: [avx2]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: pip install numpy pyarrow pytest pytest-xdist
       - name: Build the core with sanitizers
         run: |
@@ -121,15 +137,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: pip install numpy pyarrow pytest
       - run: tests/fuzz/run.sh 30 avx2 4
       - name: Upload the inputs it found
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-findings-smoke
           path: |
@@ -142,10 +158,10 @@ jobs:
     name: Single-file core (tools/amalgamate.py, gcc and clang)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: pip install numpy pyarrow pytest
       - run: python tools/amalgamate.py
       - name: Build dist/aura.c on its own with gcc and clang, no warnings
@@ -153,6 +169,16 @@ jobs:
           for cc in gcc clang; do
             $cc -O3 -std=c11 -Wall -Wextra -Werror -fPIC -shared dist/aura.c \
                 -o "$RUNNER_TEMP/libaura_$cc.so" -lpthread -lm
+          done
+      - name: DuckDB C extension against dist/aura.c (gcc and clang, no warnings)
+        run: |
+          for cc in gcc clang; do
+            $cc -O2 -std=c11 -Wall -Wextra -Werror -DAURA_DUCKDB_MOCK \
+                -Idist -Iintegrations/duckdb/include \
+                integrations/duckdb/src/aura_duckdb.c integrations/duckdb/tests/test_duckdb_ext.c \
+                "$RUNNER_TEMP/libaura_$cc.so" -Wl,-rpath,"$RUNNER_TEMP" \
+                -o "$RUNNER_TEMP/test_duckdb_$cc" -lpthread -lm
+            "$RUNNER_TEMP/test_duckdb_$cc"
           done
       - name: Python tests against the gcc build (test_isa.py compares every variant)
         run: AURA_LIB="$RUNNER_TEMP/libaura_gcc.so" PYTHONPATH=python python -m pytest -q python/tests
@@ -179,7 +205,7 @@ jobs:
     env:
       CC: ${{ matrix.cc }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -198,14 +224,14 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            python: "3.13"
+            python: "3.14"
           - os: ubuntu-24.04-arm
             python: "3.10"
           - os: ubuntu-24.04-arm
-            python: "3.13"
+            python: "3.14"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: pip install ".[dev]"
@@ -223,7 +249,7 @@ jobs:
     env:
       CC: clang-cl
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -235,15 +261,15 @@ jobs:
       - run: cargo run --release --example quickstart
 
   python-windows:
-    name: Python 3.13 (windows-latest)
+    name: Python 3.14 (windows-latest)
     runs-on: windows-latest
     env:
       CC: clang
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.14"
       - run: pip install ".[dev]"
       - shell: bash
         run: |

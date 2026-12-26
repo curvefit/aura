@@ -10,7 +10,7 @@
 //!   row filter (`where`).
 //! * **Limit pushdown**: `LIMIT N` stops decoding remaining blocks and files as soon as `N` rows
 //!   are emitted.
-//! * **Order-book snapshots**: [`AuraTableProvider::with_depth`] exposes top-K resting L2 book
+//! * **Order-book snapshots**: [`AuraTableProvider::open_book`] exposes top-K resting L2 book
 //!   levels as Arrow `FixedSizeList<Float64>` columns (`bid_px`, `bid_qty`, `ask_px`, `ask_qty`).
 
 #![warn(missing_docs)]
@@ -323,7 +323,7 @@ impl TableProvider for AuraTableProvider {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&[usize]>,
+        projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -361,7 +361,7 @@ impl TableProvider for AuraTableProvider {
     }
 }
 
-/// Physical [`ExecutionPlan`] streaming Aura blocks as Arrow [`RecordBatch`]es.
+/// Physical [`ExecutionPlan`] streaming Aura blocks as Arrow [`RecordBatch`](arrow_array::RecordBatch)es.
 #[derive(Debug, Clone)]
 pub struct AuraExec {
     paths: Vec<PathBuf>,
