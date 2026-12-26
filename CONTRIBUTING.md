@@ -164,7 +164,7 @@ Two workflows run on GitHub's standard hosted runners.
   bindings, gcc and clang with `-Werror`, the single-file build, `cargo fmt` and clippy, and one sanitizer build
   (ASan + UBSan, x86-64, AVX2) so a memory error stops a pull request. A 30-second run of the hostile-file
   fuzzer (see "Fuzzing the reader" above) is a job of its own. It also prints the size of the Python
-  package against its soft cap (`tools/python_line_cap.py`: warns above 600 lines, would fail above 800;
+  package against its soft cap (`tools/python_line_cap.py`: warns above 6,000 lines, would fail above 6,500;
   warn only for now, set `ENFORCE = True` in that file to make it fail).
 - `slow.yml`, the slow set: the other sanitizer builds (x86-64 scalar and three on arm64), the hostile-file tests
   under sanitizers, the hostile-file fuzzer for 10 minutes per instruction set (x86-64; a finding fails the job

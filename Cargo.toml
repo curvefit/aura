@@ -2,7 +2,7 @@
 name = "aura"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "Causal-DAG and seeded-state columnar event format for sequential and market data"
 repository = "https://github.com/curvefit/aura"

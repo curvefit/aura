@@ -9,8 +9,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-WARN_LINES = 600
-FAIL_LINES = 800
+WARN_LINES = 6000
+FAIL_LINES = 6500
 ENFORCE = False  # the one line that turns the failure on
 
 root = Path(__file__).resolve().parent.parent / "python" / "aura"

@@ -22,6 +22,14 @@ section 10). This release reads both.
   (byte mode 2, 8.3). Funding and liquidation files with raw JSON payloads went from 1.2–9.5x the size of their
   Parquet to 0.28–0.61x.
 
+### Format 1.2 (wire version 13)
+
+- **Per-block key statistics:** up to 8 stated parent-axis integer, date/time or dictionary text/binary columns
+  (Python `key=`, Rust `WriteOptions::key`, CLI `--key`) record an exact sorted value set (up to 32 distinct values) or
+  an inclusive `[min, max]` range plus a null flag in each block directory entry (`AURA_COL_KEY_STATS`, 3.7, 5.3,
+  11.7). `read` and `scan` check `where=` predicates against those directory entries and skip non-matching blocks
+  before reading, verifying or decoding their bytes. A file gets the version byte 13 only when it has a key column.
+
 ### Format 1.3 (wire version 14)
 
 - **Decimals of many places:** a decimal column whose values need fewer places than its type has, and do not all fit
