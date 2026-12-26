@@ -1074,7 +1074,7 @@ pub fn port_file(
     // The output lands only when it is complete and checked.
     let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
-    if opts.kind_hint.map_or(true, |k| k == SourceKind::Columnar) && is_parquet(input)? {
+    if opts.kind_hint.is_none_or(|k| k == SourceKind::Columnar) && is_parquet(input)? {
         let report = port_parquet_file(input, &temp.tmp, opts).map_err(|e| temp.name_target(e))?;
         temp.land()?;
         return Ok(report);
