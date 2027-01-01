@@ -615,14 +615,28 @@ int main(void) {
     return 0;
 }
 ''')
-    inc = str(Path(__file__).resolve().parents[2] / "csrc")
-    for lang, cc, std in (("c", "cc", "-std=c11"), ("c++", "c++", "-std=c++17")):
+    here = Path(__file__).resolve().parent
+    inc_path = None if os.name == "nt" else next(
+        (c for c in (here.parent.parent / "csrc", C._find_csrc()) if c and (c / "aura.h").is_file()), None
+    )
+    if inc_path is None:
+        pytest.skip("csrc/aura.h unavailable (out-of-tree or Windows test run)")
+    inc = str(inc_path)
+    built = 0
+    for lang, cc, std in (("c", os.environ.get("CC", "cc"), "-std=c11"),
+                          ("c++", os.environ.get("CXX", "c++"), "-std=c++17")):
         exe = tmp_path / f"step_cliff_{lang.replace('+', 'p')}"
-        subprocess.check_call([cc, "-O3", std, "-Wall", "-Wextra", "-Werror", f"-I{inc}", "-x", lang, str(src), "-o", str(exe)])
+        try:
+            subprocess.check_call([cc, "-O3", std, "-Wall", "-Wextra", "-Werror", f"-I{inc}", "-x", lang, str(src), "-o", str(exe)])
+        except FileNotFoundError:
+            assert lang != "c", f"C compiler {cc!r} not found"
+            continue
+        built += 1
         t0 = time.monotonic()
         subprocess.check_call([str(exe)])
         elapsed = time.monotonic() - t0
         assert elapsed < 2.0, f"{lang} empty/below-best wipe cliff regressed: {elapsed:.2f}s"
+    assert built >= 1
 
 
 def test_cross_isa_scalar_vs_active_bit_exact(tmp_path):
@@ -736,7 +750,7 @@ for tag, path in (("a", p_a), ("b", p_b)):
 
 print(json.dumps(out))
 '''
-    py_root = str(Path(__file__).resolve().parents[1])
+    py_root = str(Path(aura.__file__).resolve().parent.parent)
     digests = {}
     for isa_name in isas:
         env = dict(os.environ, AURA_ISA=isa_name)
