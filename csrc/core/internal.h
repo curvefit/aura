@@ -220,6 +220,11 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
 #define OUT_F64_BITS 0x1Fu
 #define OUT_NARROW   0x20u
 #define OUT_BITMAPS  (AURA_OUT_BITMAP_VALS | AURA_OUT_BITMAP_NULLS)
+/* Internal-only AuraReadOptions.out_flags bit(s), stripped at public API boundaries:
+   AURA_OUT_TEXT_IDS_ONLY emits int32 dict ids for dictionary STR/SIDE columns without copying the dictionary
+   (used by RowFilter, which already pre-built P->lut from aura_file_str_dict). */
+#define AURA_OUT_TEXT_IDS_ONLY 0x10000000u
+#define AURA_OUT_INTERNAL_MASK AURA_OUT_TEXT_IDS_ONLY
 #define MAX_STATE_COLS 8
 
 /* Per-thread reusable write-path scratch arena (eliminates per-block/per-lane malloc/free and 4 MiB mmap churn) */

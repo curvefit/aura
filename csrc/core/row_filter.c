@@ -51,6 +51,10 @@ struct RowFilter {
     uint8_t          empty;  /* 1: at least one predicate is provably unsatisfiable */
     AuraValue        bound[2]; /* the window's bounds, copied (a scan reads the filter long after its open) */
     char            *bound_text[2];
+    ReadPlan         plan;     /* pre-built read-only plan (avoids O(B^2) window_open per block in filter_rows) */
+    int64_t          plan_b0;
+    int64_t          plan_b1;
+    int              has_plan;
 };
 
 static void pred_free(FPred *P) {
@@ -60,6 +64,7 @@ static void pred_free(FPred *P) {
 
 static void filter_free(RowFilter *F) {
     if (!F) return;
+    if (F->has_plan) plan_free(&F->plan);
     for (uint32_t k = 0; k < F->np; k++) pred_free(&F->p[k]);
     free(F->p);
     free(F->names);
@@ -581,7 +586,10 @@ static int pred_compile(const AuraFile *f, const AuraReadOptions *o, const AuraP
 }
 
 static void filter_set_nthreads(RowFilter *F, int32_t nthreads) {
-    if (F) F->o.nthreads = nthreads;
+    if (F) {
+        F->o.nthreads = nthreads;
+        if (F->has_plan) F->plan.o.nthreads = nthreads;
+    }
 }
 
 static int filter_is_empty(const RowFilter *F) { return F && F->empty; }
@@ -643,7 +651,12 @@ static int filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **
     F->o.where = NULL;
     F->o.nwhere = 0;
     F->o.allocator = NULL; /* the filter's own reads never reach the caller */
-    F->o.out_flags = AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_DICT;
+    F->o.out_flags = AURA_OUT_BOOL_BYTES | AURA_OUT_NULL_BYTES | AURA_OUT_TEXT_IDS_ONLY;
+    if (!F->empty && F->np > 0) {
+        rc = plan_open(f, &F->o, &F->plan, &F->plan_b0, &F->plan_b1);
+        if (rc != AURA_OK) { plan_free(&F->plan); filter_free(F); return rc; }
+        F->has_plan = 1;
+    }
     *out = F;
     return AURA_OK;
 }
@@ -800,7 +813,7 @@ static int match_value(const FPred *P, const AuraArrayOut *o, uint8_t *m, int64_
         return AURA_OK;
     }
     case FV_BYTES:
-        if (o->dict_offsets) { /* ids into the file's dictionary (pre-built P->lut is read-only) */
+        if (P->lut || o->dict_offsets) { /* ids into the file's dictionary (pre-built P->lut is read-only) */
             const int32_t *restrict id = (const int32_t *)o->values;
             if (P->lut) {
                 if (P->nmatch == 0) {
@@ -981,8 +994,13 @@ static int filter_rows(RowFilter *F, int64_t lo, int64_t hi, const uint8_t *blk_
         *kept = rows;
         return AURA_OK;
     }
+    if (F->has_plan) {
+        if (hi <= F->plan_b0 || lo >= F->plan_b1) return AURA_OK;
+        if (F->plan.win_run && hi == lo + 1 && !F->plan.win_run[lo - F->plan.win_b0]) return AURA_OK;
+    }
     AuraResult *r = NULL;
-    int rc = read_rows(F->f, &F->o, NULL, 0, lo, hi, blk_allow, &r);
+    int rc = F->has_plan ? read_rows_with_plan(&F->plan, F->plan_b0, F->plan_b1, NULL, 0, lo, hi, blk_allow, &r)
+                         : read_rows(F->f, &F->o, NULL, 0, lo, hi, blk_allow, &r);
     if (rc != AURA_OK) return rc;
     const int64_t rows = r->rows;
     uint8_t *m = (uint8_t *)malloc((size_t)(rows ? rows : 1));

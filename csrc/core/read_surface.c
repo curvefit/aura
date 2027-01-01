@@ -762,7 +762,8 @@ static int col_steals_data(const AuraColumn *c, uint8_t form, uint32_t flags, in
     if (form & OUT_NARROW) return 1;
     if (c->text_form || c->phys_kind == AURA_KIND_STR)
         return !c->text_form && c->phys_kind == AURA_KIND_STR &&
-               ((flags & AURA_OUT_TEXT_DICT) || ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
+               ((flags & (AURA_OUT_TEXT_DICT | AURA_OUT_TEXT_IDS_ONLY)) ||
+                ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
     if (c->phys_kind == AURA_KIND_INT64 && has_hi && !(form & AURA_OUT_F64) &&
         (lg->type == AURA_T_INT64 || (lg->type == AURA_T_DECIMAL && lg->dec_width <= 8)))
         return 0;
@@ -945,23 +946,141 @@ static int dec_empty_rows(const AuraFile *f, Dec *d) {
     return AURA_OK;
 }
 
+/* ---- Refcounted shared string dictionary (used by AuraScan when allocator == NULL) --------------------- */
+typedef struct {
+    int32_t  refs;
+    int64_t  dict_len;
+    uint8_t  offsets_width;
+    void    *dict_offsets;
+    uint8_t *dict_bytes;
+} SharedDict;
+
+typedef struct {
+    aura_mutex_t mu;
+    uint32_t     ncols;
+    SharedDict **items; /* [ncols], published with atomic RELEASE after construction */
+} SharedDictCache;
+
+static inline void shared_dict_retain(SharedDict *sd) {
+    __atomic_fetch_add(&sd->refs, 1, __ATOMIC_RELAXED);
+}
+
+static void shared_dict_release(SharedDict *sd) {
+    if (sd && __atomic_fetch_sub(&sd->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+        ra_free(NULL, sd->dict_offsets);
+        ra_free(NULL, sd->dict_bytes);
+        free(sd);
+    }
+}
+
+static SharedDictCache *shared_dict_cache_new(uint32_t ncols) {
+    SharedDictCache *dc = (SharedDictCache *)calloc(1, sizeof(SharedDictCache));
+    if (!dc) return NULL;
+    dc->items = (SharedDict **)calloc(ncols ? ncols : 1, sizeof(SharedDict *));
+    if (!dc->items) { free(dc); return NULL; }
+    dc->ncols = ncols;
+    aura_mutex_init(&dc->mu);
+    return dc;
+}
+
+static void shared_dict_cache_free(SharedDictCache *dc) {
+    if (!dc) return;
+    for (uint32_t i = 0; i < dc->ncols; i++) shared_dict_release(dc->items[i]);
+    free(dc->items);
+    aura_mutex_destroy(&dc->mu);
+    free(dc);
+}
+
+static int shared_dict_get(SharedDictCache *dc, const AuraFile *f, uint32_t i, SharedDict **out) {
+    *out = NULL;
+    if (i >= dc->ncols) return AURA_ERR_ARGS;
+    SharedDict *sd = __atomic_load_n(&dc->items[i], __ATOMIC_ACQUIRE);
+    if (sd) {
+        shared_dict_retain(sd);
+        *out = sd;
+        return AURA_OK;
+    }
+    aura_mutex_lock(&dc->mu);
+    sd = __atomic_load_n(&dc->items[i], __ATOMIC_RELAXED);
+    int rc = AURA_OK;
+    if (!sd) {
+        const AuraColumn *c = &f->schema.columns[i];
+        const AuraLogical *lg = &c->logical;
+        const int fixed = lg->type == AURA_T_FIXED_BINARY;
+        int64_t cnt = 0;
+        const int64_t *offs = NULL;
+        const uint8_t *bytes = NULL;
+        rc = aura_file_str_dict(f, i, &cnt, &offs, &bytes);
+        for (int64_t k = 0; rc == AURA_OK && fixed && k < cnt; k++) {
+            if (offs[k + 1] - offs[k] != (int64_t)lg->fixed_width)
+                rc = terr(AURA_ERR_CORRUPT, "column '%s': a value is not %u bytes long (the file is damaged)", c->name,
+                          lg->fixed_width);
+        }
+        if (rc == AURA_OK) {
+            int64_t total = offs[cnt];
+            int w = (total <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
+            sd = (SharedDict *)calloc(1, sizeof(SharedDict));
+            void *dof = sd ? ra_alloc(NULL, (size_t)w * (size_t)(cnt + 1)) : NULL;
+            uint8_t *db = sd ? (uint8_t *)ra_alloc(NULL, (size_t)total) : NULL;
+            if (!sd || !dof || !db) {
+                ra_free(NULL, dof);
+                ra_free(NULL, db);
+                free(sd);
+                sd = NULL;
+                rc = AURA_ERR_NOMEM;
+            } else {
+                if (w == 4) for (int64_t k = 0; k <= cnt; k++) ((int32_t *)dof)[k] = (int32_t)offs[k];
+                else memcpy(dof, offs, 8 * (size_t)(cnt + 1));
+                if (total) memcpy(db, bytes, (size_t)total);
+                sd->refs = 1; /* cache's own reference */
+                sd->dict_len = cnt;
+                sd->offsets_width = (uint8_t)w;
+                sd->dict_offsets = dof;
+                sd->dict_bytes = db;
+                __atomic_store_n(&dc->items[i], sd, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (rc == AURA_OK && sd) {
+        shared_dict_retain(sd);
+        *out = sd;
+    }
+    aura_mutex_unlock(&dc->mu);
+    return rc;
+}
+
 /* ---- Results ------------------------------------------------------------------------------------------- */
 struct AuraResult {
-    uint32_t      ncols;
-    AuraArrayOut *cols;
-    char        **names;
-    void        **mem;        /* every buffer the result owns */
-    uint32_t      nmem, capmem;
-    int64_t       rows;
-    int           ngroups;
-    int64_t      *counts[AURA_MAX_GROUPS];
-    uint8_t      *groups;
-    int64_t       b0, b1;
-    AuraAllocator al;         /* a copy of the caller's allocator (has_al), which every buffer of mem came from */
-    int           has_al;
-    uint8_t      *slab;       /* optional single contiguous backing slab (owned via mem[0]) */
-    size_t        slab_cap, slab_off;
+    uint32_t         ncols;
+    AuraArrayOut    *cols;
+    char           **names;
+    void           **mem;        /* every buffer the result owns */
+    uint32_t         nmem, capmem;
+    SharedDict     **sdicts;     /* refcounted shared dictionaries owned by this result (AuraScan) */
+    uint32_t         nsdicts, capsdicts;
+    SharedDictCache *dict_cache; /* non-owning, set only during build_result() and cleared before return */
+    int64_t          rows;
+    int              ngroups;
+    int64_t         *counts[AURA_MAX_GROUPS];
+    uint8_t         *groups;
+    int64_t          b0, b1;
+    AuraAllocator    al;         /* a copy of the caller's allocator (has_al), which every buffer of mem came from */
+    int              has_al;
+    uint8_t         *slab;       /* optional single contiguous backing slab (owned via mem[0]) */
+    size_t           slab_cap, slab_off;
 };
+
+static int res_own_sdict(AuraResult *r, SharedDict *sd) {
+    if (r->nsdicts == r->capsdicts) {
+        uint32_t cap = r->capsdicts ? 2 * r->capsdicts : 4;
+        SharedDict **m = (SharedDict **)realloc(r->sdicts, sizeof(SharedDict *) * cap);
+        if (!m) { shared_dict_release(sd); return AURA_ERR_NOMEM; }
+        r->sdicts = m;
+        r->capsdicts = cap;
+    }
+    r->sdicts[r->nsdicts++] = sd;
+    return AURA_OK;
+}
 static inline const AuraAllocator *res_al(const AuraResult *r) { return r->has_al ? &r->al : NULL; }
 
 static inline int res_in_slab(const AuraResult *r, const void *p) {
@@ -1014,6 +1133,8 @@ void aura_result_free(AuraResult *r) {
     if (!r) return;
     for (uint32_t k = 0; k < r->nmem; k++) ra_free(res_al(r), r->mem[k]);
     free(r->mem);
+    for (uint32_t k = 0; k < r->nsdicts; k++) shared_dict_release(r->sdicts[k]);
+    free(r->sdicts);
     if (r->names) for (uint32_t k = 0; k < r->ncols; k++) free(r->names[k]);
     free(r->names);
     free(r->cols);
@@ -1631,9 +1752,32 @@ static int out_text_at(const AuraFile *f, AuraResult *r, Dec *d, uint32_t i, con
     const AuraColumn *c = &f->schema.columns[i];
     const AuraLogical *lg = &c->logical;
     const int fixed = lg->type == AURA_T_FIXED_BINARY;
+    if (!c->text_form && c->phys_kind == AURA_KIND_STR && (flags & AURA_OUT_TEXT_IDS_ONLY)) {
+        int32_t *q = (int32_t *)rows_of_at(r, &d->data[i], off, sliced, idx, n, 4, nthreads);
+        if (!q) return AURA_ERR_NOMEM;
+        o->values_type = AURA_T_INT32;
+        o->values = q;
+        return AURA_OK;
+    }
     const int want_dict = !c->text_form &&
                           ((flags & AURA_OUT_TEXT_DICT) || ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
     if (want_dict) {
+        if (r->dict_cache) {
+            SharedDict *sd = NULL;
+            int rc = shared_dict_get(r->dict_cache, f, i, &sd);
+            if (rc != AURA_OK) return rc;
+            rc = res_own_sdict(r, sd);
+            if (rc != AURA_OK) return rc;
+            int32_t *q = (int32_t *)rows_of_at(r, &d->data[i], off, sliced, idx, n, 4, nthreads);
+            if (!q) return AURA_ERR_NOMEM;
+            o->values_type = AURA_T_INT32;
+            o->values = q;
+            o->dict_offsets = sd->dict_offsets;
+            o->dict_bytes = sd->dict_bytes;
+            o->dict_len = sd->dict_len;
+            o->dict_offsets_width = sd->offsets_width;
+            return AURA_OK;
+        }
         int64_t cnt;
         const int64_t *offs;
         const uint8_t *bytes;
@@ -1879,21 +2023,23 @@ static int keep_index(const uint8_t *keep, int64_t len, int64_t **idx, int64_t *
 }
 
 typedef struct {
-    const AuraFile *f;
-    AuraReadOptions o;
-    uint32_t *cols;    /* stored columns in output order */
-    uint32_t  ncols;
-    AuraMask  want;    /* decode set: outputs plus the time column of a window */
-    Window    W;
-    uint8_t  *win_run; /* cached meets[] over [win_b0, win_b1) when window has interior gaps; else NULL */
-    int64_t   win_b0, win_b1;
-    RowFilter *flt;    /* a scan's row filter (aura_scan_open) */
+    const AuraFile  *f;
+    AuraReadOptions  o;
+    uint32_t        *cols;       /* stored columns in output order */
+    uint32_t         ncols;
+    AuraMask         want;       /* decode set: outputs plus the time column of a window */
+    Window           W;
+    uint8_t         *win_run;    /* cached meets[] over [win_b0, win_b1) when window has interior gaps; else NULL */
+    int64_t          win_b0, win_b1;
+    RowFilter       *flt;        /* a scan's row filter (aura_scan_open) */
+    SharedDictCache *dict_cache; /* refcounted shared string dicts for AuraScan (allocator == NULL) */
 } ReadPlan;
 
 static void plan_free(ReadPlan *P) {
     free(P->cols); P->cols = NULL;
     free(P->win_run); P->win_run = NULL;
     filter_free(P->flt); P->flt = NULL;
+    shared_dict_cache_free(P->dict_cache); P->dict_cache = NULL;
 }
 
 static int plan_open(const AuraFile *f, const AuraReadOptions *opt, ReadPlan *P, int64_t *b0, int64_t *b1) {
@@ -2694,6 +2840,14 @@ static int out_side(const AuraFile *f, AuraResult *r, const AuraDerived *e, cons
         return AURA_OK;
     }
     /* text: ids into the two values, or offsets and bytes */
+    if (flags & AURA_OUT_TEXT_IDS_ONLY) {
+        int32_t *ids = (int32_t *)res_alloc(r, 4 * (size_t)(n ? n : 1));
+        if (!ids) return AURA_ERR_NOMEM;
+        for (int64_t k = 0; k < n; k++) ids[k] = grp[k] != 0;
+        o->values_type = AURA_T_INT32;
+        o->values = ids;
+        return AURA_OK;
+    }
     const int want_dict = (flags & AURA_OUT_TEXT_DICT) || ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT);
     const int w = lg->hold == AURA_HOLD_LARGE ? 8 : 4;
     if (want_dict) {
@@ -3040,6 +3194,7 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
     int64_t wleast[2] = {INT64_MAX, INT64_MAX}; /* the fewest levels a kept message has on each side */
     AuraResult *r = pre ? pre : result_new(P, P->ncols);
     if (!r) return AURA_ERR_NOMEM;
+    r->dict_cache = P->dict_cache;
     const int wide = P->o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
     const int flat = P->o.view == AURA_VIEW_TABLE && s->num_groups > 0 && !wide;
     if (wide) {
@@ -3377,6 +3532,7 @@ static int build_result(const ReadPlan *P, Dec *d, const uint8_t *keep, int64_t 
             rc = out_level_nulls(r, lcols[j].e, &lcols[j], np, flags, nthreads, &r->cols[lcols[j].out]);
     }
 done:
+    r->dict_cache = NULL;
     free(mchunk_m);
     free(mchunk_off);
     free(lcols);
@@ -3756,6 +3912,10 @@ static size_t plan_result_bytes(const ReadPlan *P, int64_t np, int64_t nc, int b
                 if (t == AURA_T_BOOL) {
                     if (!slab_add(&est, (flags & AURA_OUT_BOOL_BYTES) ? (size_t)nc : (size_t)(nc + 7) / 8)) return 0;
                 } else if (t == AURA_T_STRING || t == AURA_T_BINARY) {
+                    if (flags & AURA_OUT_TEXT_IDS_ONLY) {
+                        if (!slab_add(&est, 4 * (size_t)nc)) return 0;
+                        continue;
+                    }
                     const int want_dict = (flags & AURA_OUT_TEXT_DICT) ||
                                           ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT);
                     const int w = lg->hold == AURA_HOLD_LARGE ? 8 : 4;
@@ -3797,18 +3957,28 @@ static size_t plan_result_bytes(const ReadPlan *P, int64_t np, int64_t nc, int b
             continue;
         }
         if (c->text_form || c->phys_kind == AURA_KIND_STR) {
+            if (!c->text_form && c->phys_kind == AURA_KIND_STR && (flags & AURA_OUT_TEXT_IDS_ONLY)) {
+                if (!slab_add(&est, 4 * (size_t)n)) return 0;
+                if (c->column_flags & AURA_COL_NULLABLE) {
+                    size_t vb = (flags & AURA_OUT_NULL_BYTES) ? (size_t)n : (size_t)(n + 7) / 8;
+                    if (!slab_add(&est, vb)) return 0;
+                }
+                continue;
+            }
             const int want_dict = !c->text_form && c->phys_kind == AURA_KIND_STR &&
                                   ((flags & AURA_OUT_TEXT_DICT) ||
                                    ((flags & AURA_OUT_TEXT_DICT_HELD) && lg->hold == AURA_HOLD_DICT));
             if (want_dict) {
                 if (!slab_add(&est, 4 * (size_t)n)) return 0;
-                int64_t cnt = 0;
-                const int64_t *doffs = NULL;
-                const uint8_t *dbytes = NULL;
-                if (aura_file_str_dict(f, ref, &cnt, &doffs, &dbytes) == AURA_OK && cnt >= 0) {
-                    int64_t tot = doffs[cnt];
-                    int w = (tot <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
-                    if (!slab_add(&est, (size_t)w * (size_t)(cnt + 1)) || !slab_add(&est, (size_t)tot)) return 0;
+                if (!P->dict_cache) {
+                    int64_t cnt = 0;
+                    const int64_t *doffs = NULL;
+                    const uint8_t *dbytes = NULL;
+                    if (aura_file_str_dict(f, ref, &cnt, &doffs, &dbytes) == AURA_OK && cnt >= 0) {
+                        int64_t tot = doffs[cnt];
+                        int w = (tot <= INT32_MAX && lg->hold != AURA_HOLD_LARGE) ? 4 : 8;
+                        if (!slab_add(&est, (size_t)w * (size_t)(cnt + 1)) || !slab_add(&est, (size_t)tot)) return 0;
+                    }
                 }
             } else if (!c->text_form && c->phys_kind == AURA_KIND_STR && f->str_count[ref] == 1) {
                 int64_t cnt = 0;
@@ -4034,15 +4204,12 @@ static int read_wide_fused(const ReadPlan *P, int64_t b0, int64_t b1, AuraResult
     return AURA_OK;
 }
 
-/* A read of the blocks [lo, hi) of the window (the rows a filter keeps: keep, one byte per row of the same read
-   without it, NULL = all; blk_allow, when non-NULL, has one byte per file block: 0 skips the block via key stats) */
-static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_t *keep, int64_t nkeep, int64_t lo,
-                     int64_t hi, const uint8_t *blk_allow, AuraResult **out) {
+/* A read of blocks [lo, hi) using a pre-built read-only ReadPlan (reused across blocks by RowFilter). */
+static int read_rows_with_plan(const ReadPlan *P, int64_t b0, int64_t b1, const uint8_t *keep, int64_t nkeep,
+                               int64_t lo, int64_t hi, const uint8_t *blk_allow, AuraResult **out) {
     *out = NULL;
-    ReadPlan P;
-    int64_t b0, b1;
-    int rc = plan_open(f, opt, &P, &b0, &b1);
-    if (rc != AURA_OK) { plan_free(&P); return rc; }
+    const AuraFile *f = P->f;
+    int rc = AURA_OK;
     if (b0 < lo) b0 = lo;
     if (b1 > hi) b1 = hi;
     if (b1 < b0) b1 = b0;
@@ -4050,21 +4217,21 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
         while (b0 < b1 && !blk_allow[b0]) b0++;
         while (b1 > b0 && !blk_allow[b1 - 1]) b1--;
     }
-    if (P.o.view == AURA_VIEW_DEPTH) { rc = read_depth(&P, b0, b1, out); plan_free(&P); return rc; }
+    if (P->o.view == AURA_VIEW_DEPTH) return read_depth(P, b0, b1, out);
     const AuraSchema *s = &f->schema;
-    if (P.o.view == AURA_VIEW_TABLE && book_layout(f) == 2 && !P.W.active && !keep && !blk_allow && b1 > b0 &&
+    if (P->o.view == AURA_VIEW_TABLE && book_layout(f) == 2 && !P->W.active && !keep && !blk_allow && b1 > b0 &&
         s->num_groups == 2 && s->num_derived > 0) {
         int has_level = 0, can_fuse = 1;
-        for (uint32_t k = 0; k < P.ncols && can_fuse; k++) {
-            if (P.cols[k] >= DERIVED_REF) {
-                const AuraDerived *e = &f->derived[P.cols[k] - DERIVED_REF];
+        for (uint32_t k = 0; k < P->ncols && can_fuse; k++) {
+            if (P->cols[k] >= DERIVED_REF) {
+                const AuraDerived *e = &f->derived[P->cols[k] - DERIVED_REF];
                 if ((e->role & AURA_ROLE_MASK) != AURA_ROLE_LEVEL_VALUE || e->group >= 2 ||
                     e->column >= s->num_columns || s->columns[e->column].axis != 1 ||
                     dec_elem_size(&s->columns[e->column]) != 8)
                     can_fuse = 0;
                 else
                     has_level = 1;
-            } else if (s->columns[P.cols[k]].axis) {
+            } else if (s->columns[P->cols[k]].axis) {
                 can_fuse = 0;
             }
         }
@@ -4074,35 +4241,33 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
             tot_c += f->blocks[b].child_rows;
             if (f->blocks[b].child_rows > max_c) max_c = f->blocks[b].child_rows;
         }
-        int32_t nt = P.o.nthreads > 0 ? P.o.nthreads : aura_cpu_count();
+        int32_t nt = P->o.nthreads > 0 ? P->o.nthreads : aura_cpu_count();
         if (nt < 1) nt = 1;
         if (nt > 64) nt = 64;
         if ((int64_t)nt > b1 - b0) nt = (int32_t)(b1 - b0);
         if (can_fuse && has_level && tot_p > 0 && (max_c == 0 || (uint64_t)nt * (uint64_t)max_c <= (uint64_t)tot_c)) {
-            rc = read_wide_fused(&P, b0, b1, out);
-            plan_free(&P);
-            return rc;
+            return read_wide_fused(P, b0, b1, out);
         }
     }
     Dec d;
     uint8_t *run = NULL;
-    if ((rc = dec_init(&d, s->num_columns, s->num_groups)) != AURA_OK) { plan_free(&P); return rc; }
-    d.al = P.o.allocator;
+    if ((rc = dec_init(&d, s->num_columns, s->num_groups)) != AURA_OK) return rc;
+    d.al = P->o.allocator;
     uint8_t *keep2 = NULL;
     if (keep && b1 > b0) {
         /* the caller's selection: decode only the blocks that keep a row. Without an active window or
            empty-row injection, every block's row count is already in the footer (no 2nd decode/CRC pass). */
-        const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && book_layout(f) != 2;
-        const int need_scan = P.W.active || (flat && book_empty_table(f));
+        const int flat = P->o.view == AURA_VIEW_TABLE && s->num_groups > 0 && book_layout(f) != 2;
+        const int need_scan = P->W.active || (flat && book_empty_table(f));
         Dec t;
         memset(&t, 0, sizeof t);
         if (need_scan) {
             AuraMask tm = {{0}};
-            if (P.W.active) mask_set(&tm, (uint32_t)P.W.t.ts);
+            if (P->W.active) mask_set(&tm, (uint32_t)P->W.t.ts);
             rc = dec_init(&t, s->num_columns, s->num_groups);
             if (rc == AURA_OK)
-                rc = dec_read(f, b0, b1, blk_allow ? blk_allow + b0 : NULL, &tm, P.o.out_flags, 0, P.o.nthreads,
-                              P.o.verify_crc, NULL, 0, &t);
+                rc = dec_read(f, b0, b1, blk_allow ? blk_allow + b0 : NULL, &tm, P->o.out_flags, 0, P->o.nthreads,
+                              P->o.verify_crc, NULL, 0, &t);
         }
         run = (uint8_t *)calloc((size_t)(b1 - b0), 1);
         keep2 = (uint8_t *)malloc((size_t)(nkeep ? nkeep : 1));
@@ -4111,13 +4276,13 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
             /* walk the blocks: the window's rows of each, and the selection entries they take */
             int64_t pos = 0, row = 0, kk = 0;
             uint8_t *pk = NULL;
-            if (P.W.active && t.np) {
+            if (P->W.active && t.np) {
                 pk = (uint8_t *)malloc((size_t)t.np);
                 if (!pk) rc = AURA_ERR_NOMEM;
                 else {
                     memset(pk, 1, (size_t)t.np);
-                    uint32_t ts = (uint32_t)P.W.t.ts;
-                    window_rows(&P.W, t.data[ts], (t.form[ts] & AURA_OUT_F64) != 0, t.nulls[ts], t.np, pk);
+                    uint32_t ts = (uint32_t)P->W.t.ts;
+                    window_rows(&P->W, t.data[ts], (t.form[ts] & AURA_OUT_F64) != 0, t.nulls[ts], t.np, pk);
                 }
             }
             for (int64_t b = b0; b < b1 && rc == AURA_OK; b++) {
@@ -4153,20 +4318,20 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     }
     /* bitmaps from the decoder: an Arrow read of whole rows (no window, no selection). For a flat book without
        empty-row injection, axis-1 (level) columns still emit directly without repeating so they can use bitmaps. */
-    const int empty_rows = P.o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
+    const int empty_rows = P->o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
     int bitmaps = 0;
-    if (!P.W.active && !keep && !blk_allow && !(P.o.out_flags & AURA_OUT_NULL_BYTES)) {
-        if (!(P.o.view == AURA_VIEW_TABLE && s->num_groups)) bitmaps = blocks_aligned(f, b0, b1);
+    if (!P->W.active && !keep && !blk_allow && !(P->o.out_flags & AURA_OUT_NULL_BYTES)) {
+        if (!(P->o.view == AURA_VIEW_TABLE && s->num_groups)) bitmaps = blocks_aligned(f, b0, b1);
         else if (book_layout(f) != 2 && !empty_rows) bitmaps = blocks_aligned(f, b0, b1) & 2;
     }
-    if (rc == AURA_OK && !run && b1 > b0 && P.win_run) {
+    if (rc == AURA_OK && !run && b1 > b0 && P->win_run) {
         const size_t span = (size_t)(b1 - b0);
         int all = 1;
-        for (int64_t b = b0; b < b1; b++) if (!P.win_run[b - P.win_b0]) { all = 0; break; }
+        for (int64_t b = b0; b < b1; b++) if (!P->win_run[b - P->win_b0]) { all = 0; break; }
         if (!all) {
             run = (uint8_t *)malloc(span);
             if (!run) rc = AURA_ERR_NOMEM;
-            else memcpy(run, P.win_run + (b0 - P.win_b0), span);
+            else memcpy(run, P->win_run + (b0 - P->win_b0), span);
         }
     }
     if (rc == AURA_OK && blk_allow && b1 > b0) {
@@ -4183,28 +4348,28 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
        and reduces allocator calls and VMA splits from O(ncols) to 1). */
     AuraResult *pre = NULL;
     int slab_axes = 0;
-    if (rc == AURA_OK && !P.W.active && !keep && !run && b1 > b0 && !empty_rows) {
+    if (rc == AURA_OK && !P->W.active && !keep && !run && b1 > b0 && !empty_rows) {
         int64_t tot_p = 0, tot_c = 0;
         for (int64_t b = b0; b < b1; b++) { tot_p += f->blocks[b].parent_rows; tot_c += f->blocks[b].child_rows; }
-        size_t est = plan_result_bytes(&P, tot_p, tot_c, bitmaps);
+        size_t est = plan_result_bytes(P, tot_p, tot_c, bitmaps);
         if (est) {
-            pre = result_new(&P, P.ncols);
+            pre = result_new(P, P->ncols);
             if (!pre) rc = AURA_ERR_NOMEM;
             else rc = res_slab_init(pre, est);
             if (rc == AURA_OK) {
                 d.slab_lo = pre->slab;
                 d.slab_cap = pre->slab_cap;
-                const int wide = P.o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
-                const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && !wide;
+                const int wide = P->o.view == AURA_VIEW_TABLE && book_layout(f) == 2;
+                const int flat = P->o.view == AURA_VIEW_TABLE && s->num_groups > 0 && !wide;
                 slab_axes = flat ? 2 : (wide ? 1 : 3);
             }
         }
     }
-    if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P.want, P.o.out_flags, bitmaps, P.o.nthreads, P.o.verify_crc,
+    if (rc == AURA_OK) rc = dec_read(f, b0, b1, run, &P->want, P->o.out_flags, bitmaps, P->o.nthreads, P->o.verify_crc,
                                      pre, slab_axes, &d);
     if (rc == AURA_OK && empty_rows) rc = dec_empty_rows(f, &d); /* messages without levels: rows of the table */
     if (rc == AURA_OK) {
-        rc = build_result(&P, &d, keep, nkeep, NULL, 0, P.o.nthreads, pre, out);
+        rc = build_result(P, &d, keep, nkeep, NULL, 0, P->o.nthreads, pre, out);
         pre = NULL; /* build_result took ownership (freed on error or returned in *out) */
     }
     if (rc == AURA_OK) { (*out)->b0 = b0; (*out)->b1 = b1; }
@@ -4212,6 +4377,18 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     if (pre) aura_result_free(pre);
     free(run);
     free(keep2);
+    return rc;
+}
+
+/* A read of the blocks [lo, hi) of the window (the rows a filter keeps: keep, one byte per row of the same read
+   without it, NULL = all; blk_allow, when non-NULL, has one byte per file block: 0 skips the block via key stats) */
+static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_t *keep, int64_t nkeep, int64_t lo,
+                     int64_t hi, const uint8_t *blk_allow, AuraResult **out) {
+    *out = NULL;
+    ReadPlan P;
+    int64_t b0, b1;
+    int rc = plan_open(f, opt, &P, &b0, &b1);
+    if (rc == AURA_OK) rc = read_rows_with_plan(&P, b0, b1, keep, nkeep, lo, hi, blk_allow, out);
     plan_free(&P);
     return rc;
 }
@@ -4670,6 +4847,12 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     if (!f || !out) return AURA_ERR_ARGS;
     *out = NULL;
     g_last_error[0] = 0;
+    AuraReadOptions clean;
+    if (opt && (opt->out_flags & AURA_OUT_INTERNAL_MASK)) {
+        clean = *opt;
+        clean.out_flags &= ~AURA_OUT_INTERNAL_MASK;
+        opt = &clean;
+    }
     if (opt && opt->rows) return read_row_list(f, opt, out);
     if (!opt || !opt->nwhere) return read_rows(f, opt, NULL, 0, 0, INT64_MAX, NULL, out);
     return filter_read_streaming(f, opt, out);
@@ -4795,6 +4978,12 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     if (!out || !f) return AURA_ERR_ARGS;
     *out = NULL;
     g_last_error[0] = 0;
+    AuraReadOptions clean;
+    if (opt && (opt->out_flags & AURA_OUT_INTERNAL_MASK)) {
+        clean = *opt;
+        clean.out_flags &= ~AURA_OUT_INTERNAL_MASK;
+        opt = &clean;
+    }
     AuraScan *s = (AuraScan *)calloc(1, sizeof(AuraScan));
     if (!s) return AURA_ERR_NOMEM;
     int rc = plan_open(f, opt, &s->P, &s->b0, &s->b1);
@@ -4811,6 +5000,25 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
         o2.view = AURA_VIEW_LEVELS;
         rc = plan_open(f, &o2, &s->P, &s->b0, &s->b1);
         s->P.o.allocator = NULL;
+    }
+    if (rc == AURA_OK && (s->P.o.out_flags & (AURA_OUT_TEXT_DICT | AURA_OUT_TEXT_DICT_HELD))) {
+        int has_dict_col = 0;
+        for (uint32_t k = 0; k < s->P.ncols; k++) {
+            uint32_t ci = s->P.cols[k];
+            if (ci < f->schema.num_columns) {
+                const AuraColumn *c = &f->schema.columns[ci];
+                if (!c->text_form && c->phys_kind == AURA_KIND_STR &&
+                    ((s->P.o.out_flags & AURA_OUT_TEXT_DICT) ||
+                     ((s->P.o.out_flags & AURA_OUT_TEXT_DICT_HELD) && c->logical.hold == AURA_HOLD_DICT))) {
+                    has_dict_col = 1;
+                    break;
+                }
+            }
+        }
+        if (has_dict_col) {
+            s->P.dict_cache = shared_dict_cache_new(f->schema.num_columns);
+            if (!s->P.dict_cache) rc = AURA_ERR_NOMEM;
+        }
     }
     if (rc == AURA_OK && s->P.o.nwhere) {
         rc = filter_open(f, &s->P.o, &s->P.flt);
