@@ -319,24 +319,50 @@ static inline uint64_t hmix64(uint64_t x) {
     return x;
 }
 
-static int hht_reserve(HistHT *h, int64_t n) {
-    uint64_t cap = 32;
-    while (cap < (uint64_t)n * 2 + 4) cap <<= 1;
-    if (h->cap < cap) {
-        free(h->t);
-        h->t = (HistEnt *)calloc((size_t)cap, sizeof(HistEnt));
-        if (!h->t) { h->cap = 0; return -1; }
-        h->cap = cap;
-    }
-    if (h->slotcap < n + 2) {
-        free(h->slots);
-        h->slots = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(n + 2));
-        if (!h->slots) { h->slotcap = 0; return -1; }
-        h->slotcap = n + 2;
-    }
-    h->mask = h->cap - 1;
-    h->nslots = 0;
-    return 0;
+/* Exact log2((double)i) cached once for i = 0..4096 (bit-identical to libm log2) */
+static double g_log2_tab[4097];
+static aura_once_t g_log2_once = AURA_ONCE_INIT;
+static void log2_tab_init(void) {
+    g_log2_tab[0] = 0.0;
+    for (int i = 1; i <= 4096; i++) g_log2_tab[i] = log2((double)i);
+}
+static inline void aura_log2_ensure(void) { aura_once(&g_log2_once, log2_tab_init); }
+static inline double aura_log2_u32(uint32_t k) {
+    if (k <= 4096u) return g_log2_tab[k];
+    return log2((double)k);
+}
+
+/* Exact signed 64-bit division by a known positive divisor g (> 1) when v is guaranteed an exact multiple of g:
+   factor g = odd << s, compute odd^-1 mod 2^64 via Newton-Raphson, then (v >> s) * inv is exact for all |v| <= INT64_MAX. */
+typedef struct { uint64_t inv; int sh; } ExactDiv64;
+static inline ExactDiv64 exact_div64_init(uint64_t g) {
+    int s = __builtin_ctzll(g);
+    uint64_t odd = g >> s;
+    uint64_t inv = (3ULL * odd) ^ 2ULL;
+    inv *= 2ULL - odd * inv;
+    inv *= 2ULL - odd * inv;
+    inv *= 2ULL - odd * inv;
+    inv *= 2ULL - odd * inv;
+    return (ExactDiv64){inv, s};
+}
+static inline int64_t exact_div64(int64_t v, ExactDiv64 d) {
+    uint64_t uv = (uint64_t)v;
+    uint64_t shifted = d.sh ? ((uv >> d.sh) | (v < 0 ? (~0ULL << (64 - d.sh)) : 0ULL)) : uv;
+    return (int64_t)(shifted * d.inv);
+}
+
+/* Per-process random base seed for HistHT (defeats HashDoS without affecting output order: slots[] keeps exact
+   first-seen insertion order across resizes). */
+static uint64_t g_hht_base_seed = 0;
+static aura_once_t g_hht_seed_once = AURA_ONCE_INIT;
+static _Thread_local uint64_t g_hht_tseq;
+static void hht_seed_init(void) {
+    g_hht_base_seed = hmix64(aura_os_seed() ^ (uint64_t)(uintptr_t)&g_hht_base_seed);
+    if (!g_hht_base_seed) g_hht_base_seed = 0x9e3779b97f4a7c15ULL;
+}
+static inline uint64_t hht_next_seed(const HistHT *h) {
+    aura_once(&g_hht_seed_once, hht_seed_init);
+    return hmix64(g_hht_base_seed ^ (++g_hht_tseq * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uintptr_t)h);
 }
 
 static inline void hht_clear(HistHT *h) {
@@ -355,8 +381,66 @@ static void hht_free(HistHT *h) {
     memset(h, 0, sizeof(*h));
 }
 
+static int hht_reserve(HistHT *h, int64_t n) {
+    if (n < 0) n = 0;
+    if (h->nslots > 0) hht_clear(h);
+    /* Start small (<= 2048 slots = 32 KiB, L1/L2 hot) and grow dynamically if distinct count exceeds cap/2 */
+    uint64_t target = 32;
+    uint64_t want = (uint64_t)n * 2 + 4;
+    if (want > 2048) want = 2048;
+    while (target < want) target <<= 1;
+    if (h->t && h->cap > 262144) {
+        free(h->t); free(h->slots);
+        h->t = NULL; h->slots = NULL; h->cap = 0; h->slotcap = 0;
+    }
+    if (!h->t || h->cap < target) {
+        HistEnt *nt = (HistEnt *)calloc((size_t)target, sizeof(HistEnt));
+        if (!nt) return -1;
+        int64_t nscap = (int64_t)(target / 2) + 2;
+        uint32_t *ns = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)nscap);
+        if (!ns) { free(nt); return -1; }
+        free(h->t);
+        free(h->slots);
+        h->t = nt;
+        h->slots = ns;
+        h->cap = target;
+        h->slotcap = nscap;
+    }
+    if (!h->seed) h->seed = hht_next_seed(h);
+    h->mask = h->cap - 1;
+    h->nslots = 0;
+    return 0;
+}
+
+static int hht_grow(HistHT *h) {
+    uint64_t ncap = h->cap ? h->cap * 2 : 64;
+    HistEnt *nt = (HistEnt *)calloc((size_t)ncap, sizeof(HistEnt));
+    if (!nt) return -1;
+    int64_t nscap = (int64_t)(ncap / 2) + 2;
+    uint32_t *ns = (uint32_t *)realloc(h->slots, sizeof(uint32_t) * (size_t)nscap);
+    if (!ns) { free(nt); return -1; }
+    h->slots = ns;
+    uint64_t nmask = ncap - 1, seed = h->seed;
+    for (int64_t k = 0; k < h->nslots; k++) {
+        HistEnt ent = h->t[ns[k]];
+        uint64_t i = hmix64(ent.key ^ seed) & nmask;
+        while (nt[i].cnt != 0) i = (i + 1) & nmask;
+        nt[i] = ent;
+        ns[k] = (uint32_t)i; /* preserves exact first-seen insertion order */
+    }
+    free(h->t);
+    h->t = nt;
+    h->cap = ncap;
+    h->mask = nmask;
+    h->slotcap = nscap;
+    return 0;
+}
+
 static inline HistEnt *hht_insert(HistHT *h, uint64_t k) {
-    uint64_t i = hmix64(k) & h->mask;
+    if (__builtin_expect((uint64_t)(h->nslots + 1) * 2 > h->cap, 0)) {
+        if (hht_grow(h) < 0) return NULL;
+    }
+    uint64_t i = hmix64(k ^ h->seed) & h->mask;
     for (;;) {
         HistEnt *e = &h->t[i];
         if (e->cnt == 0) {
@@ -369,13 +453,93 @@ static inline HistEnt *hht_insert(HistHT *h, uint64_t k) {
     }
 }
 
-static inline HistEnt *hht_find(HistHT *h, uint64_t k) {
-    uint64_t i = hmix64(k) & h->mask;
-    for (;;) {
-        HistEnt *e = &h->t[i];
-        if (e->cnt == 0 || e->key == k) return e;
-        i = (i + 1) & h->mask;
+/* Per-thread EncodeScratch pool (thread-local, automatically freed on thread exit) */
+static void es_free(EncodeScratch *es) {
+    if (!es) return;
+    free(es->res_buf); free(es->spc_buf); free(es->ctx_buf);
+    free(es->col_slab);
+    free(es->lvl); free(es->res2); free(es->res3);
+    free(es->tab); free(es->bk_cur); free(es->bk_prv); free(es->stamp);
+    for (int sc = 0; sc < MAX_STATE_COLS; sc++) { free(es->state_res[sc]); free(es->state_spc[sc]); }
+    free(es->lane2.data); free(es->lane3.data); free(es->b16w.data);
+    free(es->book_gap); free(es->book_pairs_a); free(es->book_pairs_b); free(es->book_rank);
+    free(es->lane_lw.data); free(es->lane_raw.data);
+    free(es->lane_x); free(es->lane_dist); free(es->lane_sym);
+    free(es->lane_hsym); free(es->lane_csym); free(es->lane_cls_map);
+    hht_free(&es->ht);
+    for (int k = 0; k < 4; k++) free(es->rans_wb[k]);
+    free(es->rans_sbuf);
+    memset(es, 0, sizeof(*es));
+}
+
+static void es_trim(EncodeScratch *es) {
+    if (!es) return;
+    if (!es->block_busy) {
+        if (es->col_slab_cap > (8LL << 20)) { free(es->col_slab); es->col_slab = NULL; es->col_slab_cap = 0; }
+        if (es->row_cap > (1LL << 20)) {
+            free(es->res_buf); free(es->spc_buf); free(es->ctx_buf);
+            es->res_buf = NULL; es->spc_buf = NULL; es->ctx_buf = NULL; es->row_cap = 0;
+        }
+        if (es->book_row_cap > (1LL << 20)) {
+            free(es->lvl); free(es->res2); free(es->res3);
+            es->lvl = NULL; es->res2 = NULL; es->res3 = NULL; es->book_row_cap = 0;
+        }
+        if (es->tab_cap > (1LL << 20)) { free(es->tab); es->tab = NULL; es->tab_cap = 0; }
+        if (es->bk_cells_cap > (2LL << 20)) {
+            free(es->bk_cur); free(es->bk_prv);
+            es->bk_cur = NULL; es->bk_prv = NULL; es->bk_cells_cap = 0;
+        }
+        if (es->stamp_cap > (1LL << 20)) { free(es->stamp); es->stamp = NULL; es->stamp_cap = 0; }
+        for (int sc = 0; sc < MAX_STATE_COLS; sc++) {
+            if (es->state_cap[sc] > (1LL << 20)) {
+                free(es->state_res[sc]); free(es->state_spc[sc]);
+                es->state_res[sc] = NULL; es->state_spc[sc] = NULL; es->state_cap[sc] = 0;
+            }
+        }
+        if (es->lane2.cap > (8LL << 20)) { free(es->lane2.data); memset(&es->lane2, 0, sizeof(BufW)); }
+        if (es->lane3.cap > (8LL << 20)) { free(es->lane3.data); memset(&es->lane3, 0, sizeof(BufW)); }
+        if (es->b16w.cap > (8LL << 20))  { free(es->b16w.data);  memset(&es->b16w, 0, sizeof(BufW)); }
+        if (es->book_gap_cap > (1LL << 20)) { free(es->book_gap); es->book_gap = NULL; es->book_gap_cap = 0; }
+        if (es->book_u_cap > (1LL << 20)) {
+            free(es->book_pairs_a); free(es->book_pairs_b); free(es->book_rank);
+            es->book_pairs_a = NULL; es->book_pairs_b = NULL; es->book_rank = NULL; es->book_u_cap = 0;
+        }
     }
+    if (!es->lane_busy) {
+        if (es->lane_cap > (1LL << 20)) {
+            free(es->lane_x); free(es->lane_dist); free(es->lane_sym);
+            free(es->lane_hsym); free(es->lane_csym);
+            es->lane_x = NULL; es->lane_dist = NULL; es->lane_sym = NULL;
+            es->lane_hsym = NULL; es->lane_csym = NULL; es->lane_cap = 0;
+        }
+        if (es->lane_lw.cap > (8LL << 20))  { free(es->lane_lw.data);  memset(&es->lane_lw, 0, sizeof(BufW)); }
+        if (es->lane_raw.cap > (8LL << 20)) { free(es->lane_raw.data); memset(&es->lane_raw, 0, sizeof(BufW)); }
+        if (es->ht.cap > 262144) hht_free(&es->ht);
+    }
+    if (!es->rans_busy) {
+        if (es->rans_wb_cap > (1LL << 20)) {
+            for (int k = 0; k < 4; k++) { free(es->rans_wb[k]); es->rans_wb[k] = NULL; }
+            es->rans_wb_cap = 0;
+        }
+        if (es->rans_sbuf_cap > (4LL << 20)) {
+            free(es->rans_sbuf); es->rans_sbuf = NULL; es->rans_sbuf_cap = 0;
+        }
+    }
+}
+
+static aura_tls_t g_es_key;
+static aura_once_t g_es_once = AURA_ONCE_INIT;
+static void AURA_TLS_CC tls_es_free(void *p) { if (p) { es_free((EncodeScratch *)p); free(p); } }
+static void tls_es_init(void) { aura_tls_create(&g_es_key, tls_es_free); }
+
+static EncodeScratch *tls_es_get(void) {
+    aura_once(&g_es_once, tls_es_init);
+    EncodeScratch *es = (EncodeScratch *)aura_tls_get(g_es_key);
+    if (es) return es;
+    es = (EncodeScratch *)calloc(1, sizeof(EncodeScratch));
+    if (!es) return NULL;
+    if (aura_tls_set(g_es_key, es) != 0) { free(es); return NULL; }
+    return es;
 }
 
 /* The threads an automatic count stands for on this thread: aura_set_threads' number, else the CPUs this process is

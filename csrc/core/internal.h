@@ -190,6 +190,7 @@ typedef struct {
     HistEnt  *t;
     uint64_t  cap;
     uint64_t  mask;
+    uint64_t  seed;
     uint32_t *slots;
     int64_t   nslots;
     int64_t   slotcap;
@@ -220,6 +221,57 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
 #define OUT_NARROW   0x20u
 #define OUT_BITMAPS  (AURA_OUT_BITMAP_VALS | AURA_OUT_BITMAP_NULLS)
 #define MAX_STATE_COLS 8
+
+/* Per-thread reusable write-path scratch arena (eliminates per-block/per-lane malloc/free and 4 MiB mmap churn) */
+typedef struct {
+    /* block_encode buffers (guarded by block_busy) */
+    int       block_busy;
+    int64_t  *res_buf;
+    uint8_t  *spc_buf;
+    uint8_t  *ctx_buf;
+    int64_t   row_cap;
+    int64_t  *col_slab;
+    int64_t   col_slab_cap;
+    int64_t  *lvl;
+    int64_t  *res2;
+    int64_t  *res3;
+    int64_t   book_row_cap;
+    int64_t  *tab;
+    int64_t   tab_cap;
+    int64_t  *bk_cur;
+    int64_t  *bk_prv;
+    int64_t   bk_cells_cap;
+    uint32_t *stamp;
+    int64_t   stamp_cap;
+    int64_t  *state_res[MAX_STATE_COLS];
+    uint8_t  *state_spc[MAX_STATE_COLS];
+    int64_t   state_cap[MAX_STATE_COLS];
+    BufW      lane2, lane3, b16w;
+    int64_t  *book_gap;
+    int64_t   book_gap_cap;
+    void     *book_pairs_a;
+    void     *book_pairs_b;
+    uint32_t *book_rank;
+    int64_t   book_u_cap;
+    /* lane_encode buffers (guarded by lane_busy for recursive L_RLE/L_SPLIT sub-lanes) */
+    int       lane_busy;
+    BufW      lane_lw;
+    BufW      lane_raw;
+    int64_t  *lane_x;
+    int16_t  *lane_dist;
+    uint16_t *lane_sym;
+    uint16_t *lane_hsym;
+    uint16_t *lane_csym;
+    int64_t   lane_cap;
+    int16_t  *lane_cls_map;
+    HistHT    ht;
+    /* rANS encoder buffers (guarded by rans_busy) */
+    int       rans_busy;
+    uint16_t *rans_wb[4];
+    int64_t   rans_wb_cap;
+    uint8_t  *rans_sbuf;
+    int64_t   rans_sbuf_cap;
+} EncodeScratch;
 
 /* Order books (docs/SPEC.md 7): the price level numbers of a block. Group g's levels are the numbers
    off[g] .. off[g] + cnt[g] - 1, in ascending price order, and the groups follow one another, so the two sides of

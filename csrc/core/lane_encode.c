@@ -21,7 +21,15 @@ static inline uint16_t cde_class(int64_t x, int is_unsigned, const uint8_t *dec,
     int e = 0;
     if (dec && u > 0) {
         int z = 0;
-        while (z < 18 && (u % 10ULL) == 0) { u /= 10ULL; z++; }
+        if ((u & 1ULL) == 0) {
+            /* Granlund-Montgomery exact divisibility by 10: rotr64(u, 1) * 5^-1 mod 2^64 <= floor((2^64-1)/10) */
+            while (z < 18) {
+                uint64_t q = ((u >> 1) | (u << 63)) * 0xcccccccccccccccdULL;
+                if (q > 0x1999999999999999ULL) break;
+                u = q;
+                z++;
+            }
+        }
         e = dec[z];
         if (e != z) u *= P10U[z - e];
     }
@@ -50,6 +58,7 @@ typedef struct {
 /* Classify the m values of c with the exponents dec -> the estimated bits of their classes, the class and frequency
    tables (of nc contexts) and raw bits. cnt: MAX_ECLS zeros, and again on return. *E: the number of classes */
 static double cde_classify(DictCand *c, int64_t m, int is_unsigned, const uint8_t *dec, int nc, uint32_t *cnt, int *E) {
+    aura_log2_ensure();
     int64_t raw = 0, rows = 0;
     double h = 0.0;
     int ne = 0;
@@ -64,7 +73,7 @@ static double cde_classify(DictCand *c, int64_t m, int is_unsigned, const uint8_
     for (int64_t j = 0; j < m; j++) {
         const uint32_t k = cnt[c[j].cls];
         if (!k) continue;
-        h += (double)k * log2((double)k);
+        h += (double)k * aura_log2_u32(k);
         cnt[c[j].cls] = 0;
         ne++;
     }
@@ -216,9 +225,35 @@ enum { LANE_TOP = 0, LANE_SUB = 1, LANE_CDE = 2 };
 static int enc_syms_wide(BufW *lw, const uint16_t *sym, int64_t n, int S, const uint8_t *ext, int nct, int profile) {
     BufW a = {0}, b = {0};
     int ra = enc_rans_il32(&a, sym, n, S, ext, nct, 0);
+    double work_bytes = work_rate(profile) * CODER_STATIC_EXTRA_INS * (double)n / 8.0;
+    if (ra == 0 && S <= CDE_SMAX && n > 0) {
+        /* Sound lower bound on enc_rans_static output length:
+           header >= (nz*2+1 < S ? 2+2*nz : 1+S), blen >= (H_exact - n*log2(257/256))/8 + 3, plus >= 1 byte uv(blen).
+           If a.len <= b_lb + work_bytes, CODER_IL32 is guaranteed to win without running enc_rans_static. */
+        aura_log2_ensure();
+        uint32_t cnt[CDE_SMAX] = {0};
+        for (int64_t i = 0; i < n; i++) cnt[sym[i]]++;
+        int nz = 0;
+        double hsum = 0.0;
+        for (int s = 0; s < S; s++) {
+            uint32_t k = cnt[s];
+            if (k) {
+                nz++;
+                hsum += (double)k * aura_log2_u32(k);
+            }
+        }
+        int64_t hdr_min = (nz * 2 + 1 < S) ? (2 + 2 * (int64_t)nz) : (1 + (int64_t)S);
+        double h_exact = (double)n * log2((double)n) - hsum;
+        double b_lb = (double)hdr_min + 3.0 + (h_exact - 0.006 * (double)n) / 8.0;
+        if ((double)a.len <= b_lb + work_bytes) {
+            bw_u8(lw, CODER_IL32);
+            bw_bytes(lw, a.data, a.len);
+            free(a.data);
+            return 0;
+        }
+    }
     int rb = enc_rans_static(&b, sym, n, S);
     int rc = 0;
-    double work_bytes = work_rate(profile) * CODER_STATIC_EXTRA_INS * (double)n / 8.0;
     if (ra == 0 && (rb < 0 || (double)a.len <= (double)b.len + work_bytes)) { bw_u8(lw, CODER_IL32); bw_bytes(lw, a.data, a.len); }
     else if (rb == 0) { bw_u8(lw, CODER_STATIC); bw_bytes(lw, b.data, b.len); }
     else {
@@ -357,14 +392,6 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
                          const uint8_t *ext, int nctx, int64_t n, int allow_copy, int profile, int level,
                          const ColumnHint *in_hint, ColumnHint *out_hint) {
     const ColumnHint *ih = (profile == AURA_PROFILE_SMALL) ? NULL : in_hint;
-    BufW lw = {0};
-    int64_t  *x_own = NULL;
-    int16_t  *dist = NULL;
-    uint16_t *sym = NULL;
-    HistHT    ht = {0};
-    DictCand *cand = NULL, *cand_copy = NULL;
-    int rc = -1;
-
     if (n == 0) {
         bw_uv(out_w, 1);
         bw_u8(out_w, L_EMPTY);
@@ -381,12 +408,17 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
             if (spi != sp0 || (!spi && vals[i] != v0)) { all_same = 0; break; }
         }
         if (all_same) {
-            bw_u8(&lw, L_CONST);
-            bw_u8(&lw, sp0);
-            if (!sp0) bw_sv(&lw, v0);
-            bw_uv(out_w, (uint64_t)lw.len);
-            bw_bytes(out_w, lw.data, lw.len);
-            free(lw.data);
+            uint8_t cbuf[16];
+            int clen = 0;
+            cbuf[clen++] = L_CONST;
+            cbuf[clen++] = sp0;
+            if (!sp0) {
+                uint64_t u = zz(v0);
+                while (u >= 0x80) { cbuf[clen++] = (uint8_t)(u | 0x80); u >>= 7; }
+                cbuf[clen++] = (uint8_t)u;
+            }
+            bw_uv(out_w, (uint64_t)clen);
+            bw_bytes(out_w, cbuf, clen);
             return out_w->err ? -1 : 0;
         }
     }
@@ -417,22 +449,23 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
             }
         }
         if (nexc <= max_exc) {
-            bw_u8(&lw, L_SPARSE);
-            bw_u8(&lw, (uint8_t)nc);
-            for (int c = 0; c < nc; c++) bw_sv(&lw, def[c]);
-            bw_uv(&lw, (uint64_t)nexc);
+            BufW slw = {0};
+            bw_u8(&slw, L_SPARSE);
+            bw_u8(&slw, (uint8_t)nc);
+            for (int c = 0; c < nc; c++) bw_sv(&slw, def[c]);
+            bw_uv(&slw, (uint64_t)nexc);
             int64_t prev = -1;
             for (int64_t i = 0; i < n; i++) {
                 int c = nc > 1 ? ext[i] : 0;
                 if (vals[i] != def[c]) {
-                    bw_uv(&lw, (uint64_t)(i - prev - 1));
-                    bw_sv(&lw, vals[i]);
+                    bw_uv(&slw, (uint64_t)(i - prev - 1));
+                    bw_sv(&slw, vals[i]);
                     prev = i;
                 }
             }
-            bw_uv(out_w, (uint64_t)lw.len);
-            bw_bytes(out_w, lw.data, lw.len);
-            free(lw.data);
+            bw_uv(out_w, (uint64_t)slw.len);
+            bw_bytes(out_w, slw.data, slw.len);
+            free(slw.data);
             return out_w->err ? -1 : 0;
         }
     }
@@ -474,7 +507,9 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
                 uint8_t picked_mode = L_CDE;
                 if (R <= rmax && enc_lane_rle(&rw, vals, spec, n_spec, n, R, allow_copy, profile) == 0 && !rw.err &&
                     rw.len < pick->len) { pick = &rw; picked_mode = L_RLE; }
-                if (B && enc_lane_split(&sw, vals, ext, nctx, n, B, allow_copy, profile) == 0 && !sw.err &&
+                /* Exact lower bound on L_SPLIT: outer uv (>=1) + L_SPLIT (1) + B (1) + hi lane (>=2) + raw bits */
+                if (B && 5 + (n * B + 7) / 8 < pick->len &&
+                    enc_lane_split(&sw, vals, ext, nctx, n, B, allow_copy, profile) == 0 && !sw.err &&
                     sw.len < pick->len) { pick = &sw; picked_mode = L_SPLIT; }
                 if (out_hint) {
                     out_hint->lane_mode = picked_mode;
@@ -487,20 +522,50 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
         }
     }
 
+    EncodeScratch *es = tls_es_get();
+    int use_pool = es && !es->lane_busy;
+    if (use_pool) es->lane_busy = 1;
+    BufW lw_local = {0}, raw_local = {0};
+    BufW *lw = use_pool ? &es->lane_lw : &lw_local;
+    BufW *raw_w = use_pool ? &es->lane_raw : &raw_local;
+    lw->len = 0; lw->err = 0;
+    raw_w->len = 0; raw_w->err = 0;
+    int64_t  *x_own = NULL;
+    int16_t  *dist = NULL;
+    uint16_t *sym = NULL;
+    uint16_t *hsym_local = NULL, *csym_local = NULL;
+    int16_t  *cls_map = NULL;
+    HistHT    ht_local = {0};
+    HistHT   *ht = use_pool ? &es->ht : &ht_local;
+    DictCand *cand = NULL, *cand_copy = NULL;
+    int rc = -1;
+
     /* Prepare L_CDE:
        1. Determine CF_UNSIGNED, GCD g & range across normal rows (special == 0) */
     int is_unsigned = 1;
     uint64_t g = 0;
     int64_t n_norm = 0, min_v = INT64_MAX, max_v = INT64_MIN;
-    for (int64_t i = 0; i < n; i++) {
-        if (spec && spec[i]) continue;
-        int64_t v = vals[i];
-        n_norm++;
-        if (v < min_v) min_v = v;
-        if (v > max_v) max_v = v;
-        if (v < 0) is_unsigned = 0;
-        if (v == INT64_MIN) { is_unsigned = 0; g = 1; }
-        else if (g != 1) g = gcd64(g, uabs64(v));
+    if (!spec) {
+        n_norm = n;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t v = vals[i];
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+            if (v < 0) is_unsigned = 0;
+            if (v == INT64_MIN) { is_unsigned = 0; g = 1; }
+            else if (g != 1) g = gcd64(g, uabs64(v));
+        }
+    } else {
+        for (int64_t i = 0; i < n; i++) {
+            if (spec[i]) continue;
+            int64_t v = vals[i];
+            n_norm++;
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+            if (v < 0) is_unsigned = 0;
+            if (v == INT64_MIN) { is_unsigned = 0; g = 1; }
+            else if (g != 1) g = gcd64(g, uabs64(v));
+        }
     }
     if (g == 0 || g > (uint64_t)INT64_MAX) g = 1;
 
@@ -508,20 +573,84 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
     /* Copies refer only to normal items, so a lane with special codes (nulls, book transitions) gets them too */
     int try_copy = allow_copy && n >= 128 && profile != AURA_PROFILE_FAST &&
                    (!hint_has_cde || ih->use_copy);
-    x_own = (g == 1 && !spec) ? NULL : (int64_t *)malloc(sizeof(int64_t) * (size_t)n);
+    int need_x_own = !(g == 1 && !spec);
+    if (use_pool) {
+        if (es->lane_cap < n) {
+            int64_t ncap = n < 1024 ? 1024 : n;
+            uint16_t *nsym = (uint16_t *)realloc(es->lane_sym, sizeof(uint16_t) * (size_t)ncap);
+            if (!nsym) { out_w->err = AURA_ERR_NOMEM; goto out; }
+            es->lane_sym = nsym;
+            if (es->lane_x) {
+                int64_t *nx = (int64_t *)realloc(es->lane_x, sizeof(int64_t) * (size_t)ncap);
+                if (!nx) { out_w->err = AURA_ERR_NOMEM; goto out; }
+                es->lane_x = nx;
+            }
+            if (es->lane_dist) {
+                int16_t *nd = (int16_t *)realloc(es->lane_dist, sizeof(int16_t) * (size_t)ncap);
+                if (!nd) { out_w->err = AURA_ERR_NOMEM; goto out; }
+                es->lane_dist = nd;
+            }
+            if (es->lane_hsym) {
+                uint16_t *nh = (uint16_t *)realloc(es->lane_hsym, sizeof(uint16_t) * (size_t)ncap);
+                if (!nh) { out_w->err = AURA_ERR_NOMEM; goto out; }
+                es->lane_hsym = nh;
+            }
+            if (es->lane_csym) {
+                uint16_t *nc = (uint16_t *)realloc(es->lane_csym, sizeof(uint16_t) * (size_t)ncap);
+                if (!nc) { out_w->err = AURA_ERR_NOMEM; goto out; }
+                es->lane_csym = nc;
+            }
+            es->lane_cap = ncap;
+        }
+        sym = es->lane_sym;
+        if (need_x_own) {
+            if (!es->lane_x && !(es->lane_x = (int64_t *)malloc(sizeof(int64_t) * (size_t)es->lane_cap))) {
+                out_w->err = AURA_ERR_NOMEM; goto out;
+            }
+            x_own = es->lane_x;
+        }
+        if (try_copy) {
+            if (!es->lane_dist && !(es->lane_dist = (int16_t *)malloc(sizeof(int16_t) * (size_t)es->lane_cap))) {
+                out_w->err = AURA_ERR_NOMEM; goto out;
+            }
+            dist = es->lane_dist;
+        }
+    } else {
+        x_own = need_x_own ? (int64_t *)malloc(sizeof(int64_t) * (size_t)n) : NULL;
+        dist = try_copy ? (int16_t *)malloc(sizeof(int16_t) * (size_t)n) : NULL;
+        sym  = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+        if ((need_x_own && !x_own) || (try_copy && !dist) || !sym) { out_w->err = AURA_ERR_NOMEM; goto out; }
+    }
     const int64_t *x = x_own ? (const int64_t *)x_own : vals;
-    dist = try_copy ? (int16_t *)calloc((size_t)n, sizeof(int16_t)) : NULL;
-    sym  = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
-    if ((!x_own && !(g == 1 && !spec)) || (try_copy && !dist) || !sym) { out_w->err = AURA_ERR_NOMEM; goto out; }
 
     int64_t min_x = INT64_MAX, max_x = INT64_MIN;
     if (x_own) {
-        for (int64_t i = 0; i < n; i++) {
-            if (spec && spec[i]) { x_own[i] = 0; continue; }
-            int64_t xv = (g == 1) ? vals[i] : (vals[i] / (int64_t)g);
-            x_own[i] = xv;
-            if (xv < min_x) min_x = xv;
-            if (xv > max_x) max_x = xv;
+        if (g == 1) {
+            for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) { x_own[i] = 0; continue; }
+                int64_t xv = vals[i];
+                x_own[i] = xv;
+                if (xv < min_x) min_x = xv;
+                if (xv > max_x) max_x = xv;
+            }
+        } else {
+            ExactDiv64 ed = exact_div64_init(g);
+            if (!spec) {
+                for (int64_t i = 0; i < n; i++) {
+                    int64_t xv = exact_div64(vals[i], ed);
+                    x_own[i] = xv;
+                    if (xv < min_x) min_x = xv;
+                    if (xv > max_x) max_x = xv;
+                }
+            } else {
+                for (int64_t i = 0; i < n; i++) {
+                    if (spec[i]) { x_own[i] = 0; continue; }
+                    int64_t xv = exact_div64(vals[i], ed);
+                    x_own[i] = xv;
+                    if (xv < min_x) min_x = xv;
+                    if (xv > max_x) max_x = xv;
+                }
+            }
         }
     } else {
         min_x = min_v;
@@ -546,40 +675,66 @@ static int enc_lane_base(BufW *out_w, const int64_t *vals, const uint8_t *spec, 
     const uint8_t *dec = use_dec ? memcpy(dec_exp, DEC_EXP_ALL, 19) : NULL;
 
     int flat_ok = (n_norm > 0 && min_x <= max_x && (uint64_t)max_x - (uint64_t)min_x <= 1024);
-    if (!flat_ok && hht_reserve(&ht, n) < 0) { out_w->err = AURA_ERR_NOMEM; goto out; }
 
     int use_copy = 0;
     int64_t copy_hits = 0;
     if (try_copy) {
-        if (flat_ok) {
-            int32_t last_pos[1025];
-            memset(last_pos, -1, sizeof(last_pos));
-            for (int64_t i = 0; i < n; i++) {
-                if (spec && spec[i]) continue;
-                uint32_t idx = (uint32_t)((uint64_t)x[i] - (uint64_t)min_x);
-                if (last_pos[idx] >= 0 && (i - (int64_t)last_pos[idx]) <= CDE_COPY) {
-                    dist[i] = (int16_t)(i - (int64_t)last_pos[idx]);
-                    copy_hits++;
+        /* Exact 8-element sliding copy window (CDE_COPY == 8): L1-hot, zero hash probes or random writes */
+        int64_t lim0 = n < CDE_COPY ? n : CDE_COPY;
+        if (!spec) {
+            for (int64_t i = 0; i < lim0; i++) {
+                int64_t xv = x[i];
+                int16_t found = 0;
+                for (int64_t d = 1; d <= i; d++) {
+                    if (x[i - d] == xv) { found = (int16_t)d; break; }
                 }
-                last_pos[idx] = (int32_t)i;
+                dist[i] = found;
+                copy_hits += (found != 0);
+            }
+            for (int64_t i = lim0; i < n; i++) {
+                int64_t xv = x[i];
+                uint32_t m = ((uint32_t)(x[i - 1] == xv) << 0) |
+                             ((uint32_t)(x[i - 2] == xv) << 1) |
+                             ((uint32_t)(x[i - 3] == xv) << 2) |
+                             ((uint32_t)(x[i - 4] == xv) << 3) |
+                             ((uint32_t)(x[i - 5] == xv) << 4) |
+                             ((uint32_t)(x[i - 6] == xv) << 5) |
+                             ((uint32_t)(x[i - 7] == xv) << 6) |
+                             ((uint32_t)(x[i - 8] == xv) << 7);
+                int16_t found = m ? (int16_t)(1 + __builtin_ctz(m)) : 0;
+                dist[i] = found;
+                copy_hits += (m != 0);
             }
         } else {
-            hht_clear(&ht);
-            for (int64_t i = 0; i < n; i++) {
-                if (spec && spec[i]) continue;
-                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
-                HistEnt *e = hht_insert(&ht, key);
-                if (e->cnt && (i - (int64_t)e->sym) <= CDE_COPY) {
-                    dist[i] = (int16_t)(i - (int64_t)e->sym);
-                    copy_hits++;
+            for (int64_t i = 0; i < lim0; i++) {
+                if (spec[i]) { dist[i] = 0; continue; }
+                int64_t xv = x[i];
+                int16_t found = 0;
+                for (int64_t d = 1; d <= i; d++) {
+                    if (!spec[i - d] && x[i - d] == xv) { found = (int16_t)d; break; }
                 }
-                e->cnt = 1;
-                e->sym = (uint32_t)i;
+                dist[i] = found;
+                copy_hits += (found != 0);
+            }
+            for (int64_t i = lim0; i < n; i++) {
+                if (spec[i]) { dist[i] = 0; continue; }
+                int64_t xv = x[i];
+                uint32_t m = ((uint32_t)((spec[i - 1] == 0) & (x[i - 1] == xv)) << 0) |
+                             ((uint32_t)((spec[i - 2] == 0) & (x[i - 2] == xv)) << 1) |
+                             ((uint32_t)((spec[i - 3] == 0) & (x[i - 3] == xv)) << 2) |
+                             ((uint32_t)((spec[i - 4] == 0) & (x[i - 4] == xv)) << 3) |
+                             ((uint32_t)((spec[i - 5] == 0) & (x[i - 5] == xv)) << 4) |
+                             ((uint32_t)((spec[i - 6] == 0) & (x[i - 6] == xv)) << 5) |
+                             ((uint32_t)((spec[i - 7] == 0) & (x[i - 7] == xv)) << 6) |
+                             ((uint32_t)((spec[i - 8] == 0) & (x[i - 8] == xv)) << 7);
+                int16_t found = m ? (int16_t)(1 + __builtin_ctz(m)) : 0;
+                dist[i] = found;
+                copy_hits += (m != 0);
             }
         }
         if (copy_hits * 20 >= n) use_copy = 1; /* >= 5% copy rate: worth costing */
-        else memset(dist, 0, sizeof(int16_t) * (size_t)n);
     }
+    if (!flat_ok && hht_reserve(ht, n) < 0) { out_w->err = AURA_ERR_NOMEM; goto out; }
 
     /* When discovering on Block 0 (or PROFILE_SMALL), cost both with-copy (pass 0) and without-copy (pass 1),
        keeping `cand_copy` from pass 0 so we never run a 3rd histogram pass, and require >= 3% savings outside
@@ -602,10 +757,15 @@ replan:
     if (flat_ok) {
         int span = (int)((uint64_t)max_x - (uint64_t)min_x) + 1;
         memset(flat_cnt, 0, sizeof(uint32_t) * (size_t)span);
-        for (int64_t i = 0; i < n; i++) {
-            if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
-            if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
-            flat_cnt[(uint64_t)x[i] - (uint64_t)min_x]++;
+        if (!spec && !use_copy) {
+            for (int64_t i = 0; i < n; i++)
+                flat_cnt[(uint64_t)x[i] - (uint64_t)min_x]++;
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
+                if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
+                flat_cnt[(uint64_t)x[i] - (uint64_t)min_x]++;
+            }
         }
         U = 0;
         for (int s = 0; s < span; s++) if (flat_cnt[s]) U++;
@@ -622,18 +782,29 @@ replan:
             k++;
         }
     } else {
-        hht_clear(&ht);
-        for (int64_t i = 0; i < n; i++) {
-            if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
-            if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
-            uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
-            hht_insert(&ht, key)->cnt++;
+        hht_clear(ht);
+        if (!spec && !use_copy) {
+            for (int64_t i = 0; i < n; i++) {
+                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+                HistEnt *e = hht_insert(ht, key);
+                if (!e) { out_w->err = AURA_ERR_NOMEM; goto out; }
+                e->cnt++;
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                if (spec && spec[i]) { spec_cnt[spec[i] - 1]++; continue; }
+                if (use_copy && dist[i]) { copy_cnt[dist[i]]++; continue; }
+                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+                HistEnt *e = hht_insert(ht, key);
+                if (!e) { out_w->err = AURA_ERR_NOMEM; goto out; }
+                e->cnt++;
+            }
         }
-        U = ht.nslots;
+        U = ht->nslots;
         cand = (DictCand *)malloc(sizeof(DictCand) * (size_t)(U ? U : 1));
         if (!cand) { out_w->err = AURA_ERR_NOMEM; goto out; }
         for (int64_t k = 0; k < U; k++) {
-            HistEnt *e = &ht.t[ht.slots[k]];
+            HistEnt *e = &ht->t[ht->slots[k]];
             cand[k].x = is_unsigned ? (int64_t)e->key : unzz(e->key);
             cand[k].cnt = e->cnt;
             uint64_t rb; int nb;
@@ -660,6 +831,7 @@ choose_exps:
     best_bits = 1e300;
     {
         static const int k_grid[] = {0, 1, 2, 4, 7, 8, 12, 14, 15, 24, 32, 48, 64, 96, 128};
+        aura_log2_ensure();
         int nc_eff = (ext && nctx > 1) ? nctx : 1;
         int64_t all_rows = 0, all_raw = 0, top_rows = 0, top_raw = 0;
         for (int64_t j = 0; j < U; j++) {
@@ -670,22 +842,23 @@ choose_exps:
            order: the grid rises, so each size continues the sum of the one before */
         double top_sum = 0.0;
         for (int sp = 0; sp < (spec ? n_spec : 0); sp++)
-            if (spec_cnt[sp]) top_sum += (double)spec_cnt[sp] * log2((double)spec_cnt[sp]);
+            if (spec_cnt[sp]) top_sum += (double)spec_cnt[sp] * ((uint64_t)spec_cnt[sp] <= 4096ULL ? g_log2_tab[spec_cnt[sp]] : log2((double)spec_cnt[sp]));
         for (int d = 1; d <= C_nsym; d++)
-            if (copy_cnt[d]) top_sum += (double)copy_cnt[d] * log2((double)copy_cnt[d]);
+            if (copy_cnt[d]) top_sum += (double)copy_cnt[d] * ((uint64_t)copy_cnt[d] <= 4096ULL ? g_log2_tab[copy_cnt[d]] : log2((double)copy_cnt[d]));
+        double n_log2_n = (double)n * ((uint64_t)n <= 4096ULL ? g_log2_tab[n] : log2((double)n));
         int top_k = 0; /* cand[0..top_k) are summed in top_sum / top_rows / top_raw */
         for (size_t gi = 0; gi < sizeof(k_grid) / sizeof(k_grid[0]); gi++) {
             int K = k_grid[gi] > maxK ? maxK : k_grid[gi];
             for (; top_k < K; top_k++) {
-                top_sum += (double)cand[top_k].cnt * log2((double)cand[top_k].cnt);
+                top_sum += (double)cand[top_k].cnt * aura_log2_u32(cand[top_k].cnt);
                 top_rows += cand[top_k].cnt;
                 top_raw += (int64_t)cand[top_k].nbits * cand[top_k].cnt;
             }
             double sym_sum = top_sum;
             int64_t raw_bits = all_raw - top_raw, esc_rows = all_rows - top_rows;
             /* Approximate escape class entropy (~3.5 bits per escaped row beyond class frequency) */
-            if (esc_rows > 0) sym_sum += (double)esc_rows * (log2((double)esc_rows) - 3.2);
-            double bits = (double)n * log2((double)n) - sym_sum + (double)raw_bits;
+            if (esc_rows > 0) sym_sum += (double)esc_rows * (((uint64_t)esc_rows <= 4096ULL ? g_log2_tab[esc_rows] : log2((double)esc_rows)) - 3.2);
+            double bits = n_log2_n - sym_sum + (double)raw_bits;
             bits += 14.0 * K + 10.0 * (S_pre + K + (esc_rows ? 12 : 0)) * nc_eff;
             /* Slight preference for K fitting inside 15+1 VPSHUFB hot tier when within 0.8% */
             if (S_pre + K + (esc_rows ? 1 : 0) <= 16) bits *= 0.992;
@@ -717,33 +890,51 @@ choose_exps:
         } else {
             free(cand_copy);
             cand_copy = NULL;
-            memset(dist, 0, sizeof(int16_t) * (size_t)n);
             use_copy = 0;
         }
         plan_pass = 3;
     }
 
-    /* Build dictionary in FREQUENCY order (so symbols 0..14 are automatically the hottest for VPSHUFB!) */
+    /* Build dictionary in FREQUENCY order (so symbols 0..14 are automatically the hottest for VPSHUFB!).
+       For !flat_ok, K <= 128 fits in a tiny L1-resident stack hash table (<= 512 slots, load <= 0.25). */
     int K = bestK;
+    uint64_t dkey[512];
+    int16_t  dsym[512];
+    uint32_t dmask = 0;
+    uint64_t dseed = (!flat_ok && ht->seed) ? ht->seed : 0x9e3779b97f4a7c15ULL;
     if (flat_ok) {
         int span = (int)((uint64_t)max_x - (uint64_t)min_x) + 1;
         memset(flat_sym, -1, sizeof(int16_t) * (size_t)span);
         for (int j = 0; j < K; j++)
             flat_sym[(uint64_t)cand[j].x - (uint64_t)min_x] = (int16_t)(S_pre + j);
-    } else {
-        hht_clear(&ht);
+    } else if (K > 0) {
+        uint32_t dcap = 32;
+        while (dcap < (uint32_t)K * 4u) dcap <<= 1;
+        if (dcap > 512) dcap = 512;
+        dmask = dcap - 1;
+        memset(dsym, -1, sizeof(int16_t) * dcap);
         for (int j = 0; j < K; j++) {
             uint64_t key = is_unsigned ? (uint64_t)cand[j].x : zz(cand[j].x);
-            HistEnt *e = hht_insert(&ht, key);
-            e->cnt = 1;
-            e->sym = (uint32_t)(S_pre + j);
+            uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
+            while (dsym[p] >= 0) p = (p + 1) & dmask;
+            dkey[p] = key;
+            dsym[p] = (int16_t)(S_pre + j);
         }
     }
 
     /* Collect the escape classes used by rows j >= K; when decimal exponents make too many, use fewer of them */
-    int16_t *cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
-    if (!cls_map) { out_w->err = AURA_ERR_NOMEM; goto out; }
-    memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+    if (use_pool) {
+        if (!es->lane_cls_map) {
+            es->lane_cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
+            if (!es->lane_cls_map) { out_w->err = AURA_ERR_NOMEM; goto out; }
+            memset(es->lane_cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+        }
+        cls_map = es->lane_cls_map;
+    } else {
+        cls_map = (int16_t *)malloc(sizeof(int16_t) * MAX_ECLS);
+        if (!cls_map) { out_w->err = AURA_ERR_NOMEM; goto out; }
+        memset(cls_map, -1, sizeof(int16_t) * MAX_ECLS);
+    }
     uint16_t clist[520];
     int E = 0;
     {
@@ -757,7 +948,8 @@ choose_exps:
             if (e < 0) {
                 if (E >= e_max || (use_dec == 1 && E >= CDE_DEC_CLS)) {
                     /* more classes than fit: fewer decimal exponents, or none (at most 507 classes) */
-                    free(cls_map);
+                    for (int ri = 0; ri < E; ri++) cls_map[first[ri].cls] = -1;
+                    if (!use_pool) { free(cls_map); cls_map = NULL; }
                     if (use_dec != 1) goto fallback_raw64;
                     use_dec = 2;
                     goto choose_exps;
@@ -783,8 +975,8 @@ choose_exps:
     }
 
     int S_tot = S_pre + K + E;
-    BufW raw_w = {0};
-    BitW rbw = {&raw_w, 0, 0};
+    raw_w->len = 0; raw_w->err = 0;
+    BitW rbw = {raw_w, 0, 0};
 
     if (flat_ok && !spec && !use_copy) {
         for (int64_t i = 0; i < n; i++) {
@@ -795,6 +987,32 @@ choose_exps:
             sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
             if (nb > 0) bitw_put(&rbw, rb, nb);
         }
+    } else if (!flat_ok && !spec && !use_copy) {
+        if (K == 0) {
+            for (int64_t i = 0; i < n; i++) {
+                uint64_t rb; int nb;
+                uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
+                sym[i] = (uint16_t)(S_pre + cls_map[c]);
+                if (nb > 0) bitw_put(&rbw, rb, nb);
+            }
+        } else {
+            for (int64_t i = 0; i < n; i++) {
+                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+                uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
+                int16_t hit = -1;
+                for (;;) {
+                    int16_t ds = dsym[p];
+                    if (ds < 0) break;
+                    if (dkey[p] == key) { hit = ds; break; }
+                    p = (p + 1) & dmask;
+                }
+                if (hit >= 0) { sym[i] = (uint16_t)hit; continue; }
+                uint64_t rb; int nb;
+                uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
+                sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
+                if (nb > 0) bitw_put(&rbw, rb, nb);
+            }
+        }
     } else {
         for (int64_t i = 0; i < n; i++) {
             if (spec && spec[i]) { sym[i] = (uint16_t)(spec[i] - 1); continue; }
@@ -802,10 +1020,17 @@ choose_exps:
             if (flat_ok) {
                 int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
                 if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
-            } else {
+            } else if (K > 0) {
                 uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
-                HistEnt *e = hht_find(&ht, key);
-                if (e && e->cnt) { sym[i] = (uint16_t)e->sym; continue; }
+                uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
+                int16_t hit = -1;
+                for (;;) {
+                    int16_t ds = dsym[p];
+                    if (ds < 0) break;
+                    if (dkey[p] == key) { hit = ds; break; }
+                    p = (p + 1) & dmask;
+                }
+                if (hit >= 0) { sym[i] = (uint16_t)hit; continue; }
             }
             uint64_t rb; int nb;
             uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
@@ -814,8 +1039,9 @@ choose_exps:
         }
     }
     bitw_flush(&rbw);
-    free(cls_map);
-    if (raw_w.err) { free(raw_w.data); out_w->err = raw_w.err; goto out; }
+    for (int e = 0; e < E; e++) cls_map[clist[e]] = -1;
+    if (!use_pool) { free(cls_map); cls_map = NULL; }
+    if (raw_w->err) { out_w->err = raw_w->err; goto out; }
 
     uint8_t cflags = CF_SUB2 |
                      (is_unsigned ? CF_UNSIGNED : 0) |
@@ -823,17 +1049,17 @@ choose_exps:
                      (dec ? CF_DECIMAL : 0) |
                      (use_copy ? CF_COPY : 0);
 
-    bw_u8(&lw, L_CDE);
-    bw_u8(&lw, cflags);
-    if (spec) bw_u8(&lw, (uint8_t)n_spec);
-    bw_uv(&lw, g);
-    bw_uv(&lw, (uint64_t)K);
+    bw_u8(lw, L_CDE);
+    bw_u8(lw, cflags);
+    if (spec) bw_u8(lw, (uint8_t)n_spec);
+    bw_uv(lw, g);
+    bw_uv(lw, (uint64_t)K);
     for (int j = 0; j < K; j++) {
-        if (is_unsigned) bw_uv(&lw, (uint64_t)cand[j].x);
-        else bw_sv(&lw, cand[j].x);
+        if (is_unsigned) bw_uv(lw, (uint64_t)cand[j].x);
+        else bw_sv(lw, cand[j].x);
     }
-    bw_uv(&lw, (uint64_t)E);
-    for (int e = 0; e < E; e++) bw_u16le(&lw, clist[e]);
+    bw_uv(lw, (uint64_t)E);
+    for (int e = 0; e < E; e++) bw_u16le(lw, clist[e]);
 
     int nc_eff = (ext && nctx > 1) ? nctx : 1;
     int use_hot_cold = 0;
@@ -846,11 +1072,25 @@ choose_exps:
     }
 
     if (use_hot_cold) {
-        bw_u8(&lw, CODER_SHUF32);
-        bw_u8(&lw, (uint8_t)H_hot);
-        uint16_t *hsym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
-        uint16_t *csym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
-        if (!hsym || !csym) { free(hsym); free(csym); free(raw_w.data); out_w->err = AURA_ERR_NOMEM; goto out; }
+        bw_u8(lw, CODER_SHUF32);
+        bw_u8(lw, (uint8_t)H_hot);
+        uint16_t *hsym, *csym;
+        if (use_pool) {
+            if (!es->lane_hsym && !(es->lane_hsym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)es->lane_cap))) {
+                out_w->err = AURA_ERR_NOMEM; goto out;
+            }
+            if (!es->lane_csym && !(es->lane_csym = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)es->lane_cap))) {
+                out_w->err = AURA_ERR_NOMEM; goto out;
+            }
+            hsym = es->lane_hsym;
+            csym = es->lane_csym;
+        } else {
+            hsym_local = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+            csym_local = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)n);
+            if (!hsym_local || !csym_local) { out_w->err = AURA_ERR_NOMEM; goto out; }
+            hsym = hsym_local;
+            csym = csym_local;
+        }
         int64_t ncold = 0;
         for (int64_t i = 0; i < n; i++) {
             if (sym[i] < H_hot) hsym[i] = sym[i];
@@ -859,73 +1099,64 @@ choose_exps:
                 csym[ncold++] = (uint16_t)(sym[i] - H_hot);
             }
         }
-        if (enc_rans_il32(&lw, hsym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff, SHUF_TL) < 0) {
-            free(hsym); free(csym); free(raw_w.data);
-            if (lw.err) { out_w->err = lw.err; goto out; }
+        if (enc_rans_il32(lw, hsym, n, H_hot + 1, nc_eff > 1 ? ext : NULL, nc_eff, SHUF_TL) < 0) {
+            if (lw->err) { out_w->err = lw->err; goto out; }
             goto fallback_raw64;
         }
-        bw_uv(&lw, (uint64_t)ncold);
+        bw_uv(lw, (uint64_t)ncold);
         if (ncold > 0) {
             int S_cold = S_tot - H_hot;
             if (S_cold == 1) {
-                bw_u8(&lw, 3); /* single cold symbol = 0 */
+                bw_u8(lw, 3); /* single cold symbol = 0 */
             } else if (ncold >= 64 && S_cold > 256) {
-                if (enc_syms_wide(&lw, csym, ncold, S_cold, NULL, 1, profile) < 0) {
-                    free(hsym); free(csym); free(raw_w.data);
-                    if (lw.err) { out_w->err = lw.err; goto out; }
+                if (enc_syms_wide(lw, csym, ncold, S_cold, NULL, 1, profile) < 0) {
+                    if (lw->err) { out_w->err = lw->err; goto out; }
                     goto fallback_raw64;
                 }
             } else if (ncold >= 64) {
-                bw_u8(&lw, CODER_IL32);
-                if (enc_rans_il32(&lw, csym, ncold, S_cold, NULL, 1, 0) < 0) {
-                    free(hsym); free(csym); free(raw_w.data);
-                    if (lw.err) { out_w->err = lw.err; goto out; }
+                bw_u8(lw, CODER_IL32);
+                if (enc_rans_il32(lw, csym, ncold, S_cold, NULL, 1, 0) < 0) {
+                    if (lw->err) { out_w->err = lw->err; goto out; }
                     goto fallback_raw64;
                 }
             } else {
-                bw_u8(&lw, CODER_STATIC);
-                if (enc_rans_static(&lw, csym, ncold, S_cold) < 0) {
-                    free(hsym); free(csym); free(raw_w.data);
-                    if (lw.err) { out_w->err = lw.err; goto out; }
+                bw_u8(lw, CODER_STATIC);
+                if (enc_rans_static(lw, csym, ncold, S_cold) < 0) {
+                    if (lw->err) { out_w->err = lw->err; goto out; }
                     goto fallback_raw64;
                 }
             }
         }
-        free(hsym); free(csym);
     } else if (S_tot == 1) {
-        bw_u8(&lw, 3); /* single symbol = 0 */
+        bw_u8(lw, 3); /* single symbol = 0 */
     } else if (n >= 64 && S_tot > 256 && nc_eff <= 64) {
-        if (enc_syms_wide(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, profile) < 0) {
-            free(raw_w.data);
-            if (lw.err) { out_w->err = lw.err; goto out; }
+        if (enc_syms_wide(lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, profile) < 0) {
+            if (lw->err) { out_w->err = lw->err; goto out; }
             goto fallback_raw64;
         }
     } else if (n >= 64 && nc_eff <= 64) {
-        bw_u8(&lw, CODER_IL32);
-        if (enc_rans_il32(&lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, 0) < 0) {
-            free(raw_w.data);
-            if (lw.err) { out_w->err = lw.err; goto out; }
+        bw_u8(lw, CODER_IL32);
+        if (enc_rans_il32(lw, sym, n, S_tot, nc_eff > 1 ? ext : NULL, nc_eff, 0) < 0) {
+            if (lw->err) { out_w->err = lw->err; goto out; }
             goto fallback_raw64;
         }
     } else {
-        bw_u8(&lw, CODER_STATIC); /* context-free fallback for tiny blocks or wide S_tot */
-        if (enc_rans_static(&lw, sym, n, S_tot) < 0) {
-            free(raw_w.data);
-            if (lw.err) { out_w->err = lw.err; goto out; }
+        bw_u8(lw, CODER_STATIC); /* context-free fallback for tiny blocks or wide S_tot */
+        if (enc_rans_static(lw, sym, n, S_tot) < 0) {
+            if (lw->err) { out_w->err = lw->err; goto out; }
             goto fallback_raw64;
         }
     }
 
-    bw_uv(&lw, (uint64_t)raw_w.len);
-    bw_bytes(&lw, raw_w.data, raw_w.len);
-    free(raw_w.data);
-    if (lw.err) { out_w->err = lw.err; goto out; }
+    bw_uv(lw, (uint64_t)raw_w->len);
+    bw_bytes(lw, raw_w->data, raw_w->len);
+    if (lw->err) { out_w->err = lw->err; goto out; }
 
     /* Cap incompressible expansion: if L_CDE exceeds verbatim L_RAW64, emit L_RAW64 instead! */
-    if (lw.len > 2 + 8 * n + (spec ? n : 0)) goto fallback_raw64;
+    if (lw->len > 2 + 8 * n + (spec ? n : 0)) goto fallback_raw64;
 
-    bw_uv(out_w, (uint64_t)lw.len);
-    bw_bytes(out_w, lw.data, lw.len);
+    bw_uv(out_w, (uint64_t)lw->len);
+    bw_bytes(out_w, lw->data, lw->len);
     rc = out_w->err ? -1 : 0;
     goto out;
 
@@ -933,8 +1164,20 @@ fallback_raw64:
     rc = enc_lane_raw64(out_w, vals, spec, n_spec, n);
 
 out:
-    free(lw.data);
-    free(x_own); free(dist); free(sym); free(cand); free(cand_copy);
-    hht_free(&ht);
+    free(cand);
+    free(cand_copy);
+    if (use_pool) {
+        es->lane_busy = 0;
+    } else {
+        free(lw_local.data);
+        free(raw_local.data);
+        free(x_own);
+        free(dist);
+        free(sym);
+        free(hsym_local);
+        free(csym_local);
+        free(cls_map);
+        hht_free(&ht_local);
+    }
     return rc;
 }

@@ -391,6 +391,7 @@ struct AuraWriter {
     int            header_stale;      /* a metadata value was replaced after the header was written (aura_writer_update_meta) */
     int64_t        header_len;        /* the written header's length */
     int            dict_lz;           /* a dictionary chunk took byte mode 2 (Format 1.1): the file is version 12 */
+    int            dict_dirty;        /* any dictionary gained entries since the last writer_log_dicts flush */
     /* Format 1.2 per-block key statistics (nblocks * nkey_cols entries when nkey_cols > 0) */
     uint32_t       nkey_cols;
     uint32_t       key_cols[AURA_MAX_KEY_COLS];
@@ -846,7 +847,7 @@ static int writer_header_bytes(AuraWriter *w, uint8_t prefix[16], BufW *out) {
    block flushed afterwards can be recovered by aura_repair if the writer is killed before finish. Records are
    chunked at ~4 MiB so a single huge batch never buffers the entire dictionary in RAM. */
 static int writer_log_dicts(AuraWriter *w) {
-    if (!w->dict_fp) return AURA_OK;
+    if (!w->dict_fp || !w->dict_dirty) return AURA_OK;
     enum { DICT_LOG_CHUNK = 4 << 20 };
     if (aura_os_fseek64(w->dict_fp, w->dict_len, SEEK_SET) != 0) return write_err(w); /* it may have been read */
     int wrote = 0;
@@ -901,6 +902,7 @@ static int writer_log_dicts(AuraWriter *w) {
     }
     free(pay.data);
     if (wrote && fflush(w->dict_fp) != 0) return write_err(w);
+    w->dict_dirty = 0;
     for (uint32_t i = 0; i < w->schema.num_columns; i++) writer_trim_dict(w, &w->dicts[i]);
     return AURA_OK;
 }
@@ -922,6 +924,7 @@ static void writer_trim_dict(AuraWriter *w, WDict *d) {
 /* Is entry id, which is in the journal only, the text p[0 .. len)? 1, 0, or an error. Damage to the journal is found by
    finish, which reads all of it (wdict_load): until then it can at most make a repeated text a second entry. */
 static int journal_same(AuraWriter *w, const WDict *d, int64_t id, const uint8_t *p, int64_t len) {
+    if (d->jcrc && aura_crc32(p, len, 0) != d->jcrc[id]) return 0;
     uint8_t buf[4096];
     if (aura_os_fseek64(w->dict_fp, d->jpos[id], SEEK_SET) != 0) return journal_err(w);
     for (int64_t at = 0; at < len;) {
@@ -972,6 +975,8 @@ static int writer_open_dict_journal(AuraWriter *w, uint32_t header_crc) {
     w->dict_tmp = dp;
     memset(w->dict_logged, 0, sizeof w->dict_logged);
     w->dict_len = 16;
+    for (uint32_t i = 0; i < w->schema.num_columns; i++)
+        if (col_has_dict(&w->schema.columns[i]) && w->dicts[i].count > 0) w->dict_dirty = 1;
     return writer_log_dicts(w);
 }
 
@@ -1327,6 +1332,7 @@ int aura_writer_intern(AuraWriter *w, uint32_t column_idx, const uint8_t *bytes,
                 d->table[j] = (h32 << 32) | (uint64_t)(d->count + 1);
                 out_ids[i] = (int32_t)d->count;
                 d->count++;
+                w->dict_dirty = 1;
                 break;
             }
             if ((e >> 32) == h32) {
@@ -1489,22 +1495,307 @@ static int writer_store_key_stats(AuraWriter *w, int64_t blk_idx, const KeyStatT
     return AURA_OK;
 }
 
+/* Lightweight sequential WBook pre-pass for parallel order-book write waves (WRITE_WAVE_MAX blocks).
+   Computes the exact starting WBook wave_wb[k] for each block k = 1..wave without touching mode 2/3,
+   rANS, or non-book columns. Any block containing a snapshot clears all earlier state, so only messages
+   from the last snapshot in the block onward are replayed. Returns 0 on success, 1 to fall back to
+   sequential encoding (e.g. overflow/unsupported column flag), or < 0 on OOM. */
 typedef struct {
-    const AuraSchema *schema;
-    const ColumnHint   *hints;
-    const AuraColIn  *cols;
-    const int64_t    *starts;     /* nb + 1: the first row of every block, and the one behind the last */
-    int64_t           nb;
-    BufW             *bufs;
-    int64_t           bps[WRITE_WAVE_MAX];
-    int64_t           min_ts[WRITE_WAVE_MAX];
-    int64_t           max_ts[WRITE_WAVE_MAX];
-    uint32_t          crcs[WRITE_WAVE_MAX];
-    uint32_t          nkey_cols;
-    const uint32_t   *key_cols;
-    KeyStatTmp       *key_tmp; /* nb * nkey_cols entries when nkey_cols > 0 */
-    int64_t           next_idx;
-    int               rc;
+    int64_t  px;
+    int64_t  val[MAX_STATE_COLS];
+    uint32_t slot;
+} PreEnt;
+
+typedef struct {
+    PreEnt   *ent;
+    int64_t   n, cap;
+    uint32_t *tab;   /* 1-based index into ent[], 0 = empty */
+    uint64_t  tcap, tmask, seed;
+} PreMap;
+
+static void premap_free(PreMap *m) {
+    free(m->ent);
+    free(m->tab);
+    memset(m, 0, sizeof(*m));
+}
+
+static void premap_clear(PreMap *m) {
+    if (!m->tab) { m->n = 0; return; }
+    for (int64_t i = 0; i < m->n; i++) m->tab[m->ent[i].slot] = 0;
+    m->n = 0;
+}
+
+static int premap_init(PreMap *m, uint64_t seed) {
+    memset(m, 0, sizeof(*m));
+    m->tcap = 1024;
+    m->tmask = m->tcap - 1;
+    m->seed = seed ? seed : 0x9e3779b97f4a7c15ULL;
+    m->cap = 512;
+    m->tab = (uint32_t *)calloc((size_t)m->tcap, sizeof(uint32_t));
+    m->ent = (PreEnt *)malloc(sizeof(PreEnt) * (size_t)m->cap);
+    if (!m->tab || !m->ent) { premap_free(m); return -1; }
+    return 0;
+}
+
+static int premap_grow_tab(PreMap *m) {
+    uint64_t ncap = m->tcap * 2;
+    uint32_t *nt = (uint32_t *)calloc((size_t)ncap, sizeof(uint32_t));
+    if (!nt) return -1;
+    uint64_t nmask = ncap - 1, seed = m->seed;
+    for (int64_t i = 0; i < m->n; i++) {
+        uint64_t p = hmix64((uint64_t)m->ent[i].px ^ seed) & nmask;
+        while (nt[p]) p = (p + 1) & nmask;
+        nt[p] = (uint32_t)(i + 1);
+        m->ent[i].slot = (uint32_t)p;
+    }
+    free(m->tab);
+    m->tab = nt;
+    m->tcap = ncap;
+    m->tmask = nmask;
+    return 0;
+}
+
+static int premap_set(PreMap *m, int64_t px, const int64_t *v, int S) {
+    uint64_t p = hmix64((uint64_t)px ^ m->seed) & m->tmask;
+    for (;;) {
+        uint32_t id = m->tab[p];
+        if (!id) break;
+        PreEnt *e = &m->ent[id - 1];
+        if (e->px == px) {
+            for (int sc = 0; sc < S; sc++) e->val[sc] = v[sc];
+            return 0;
+        }
+        p = (p + 1) & m->tmask;
+    }
+    if (v[0] <= 0) return 0; /* not resting before and not resting now */
+    if ((uint64_t)(m->n + 1) * 2 > m->tcap) {
+        if (premap_grow_tab(m) < 0) return -1;
+        p = hmix64((uint64_t)px ^ m->seed) & m->tmask;
+        while (m->tab[p]) p = (p + 1) & m->tmask;
+    }
+    if (m->n >= m->cap) {
+        int64_t ncap = m->cap * 2;
+        PreEnt *ne = (PreEnt *)realloc(m->ent, sizeof(PreEnt) * (size_t)ncap);
+        if (!ne) return -1;
+        m->ent = ne;
+        m->cap = ncap;
+    }
+    PreEnt *e = &m->ent[m->n];
+    e->px = px;
+    for (int sc = 0; sc < S; sc++) e->val[sc] = v[sc];
+    e->slot = (uint32_t)p;
+    m->tab[p] = (uint32_t)(m->n + 1);
+    m->n++;
+    return 0;
+}
+
+static int cmp_book_pair(const void *a, const void *b) {
+    uint64_t ka = ((const BookPair *)a)->key, kb = ((const BookPair *)b)->key;
+    return ka < kb ? -1 : (ka > kb ? 1 : 0);
+}
+
+static int premap_snapshot(PreMap *m, int S, WBook *dst, int g) {
+    int64_t live = 0;
+    for (int64_t i = 0; i < m->n; i++) live += (m->ent[i].val[0] > 0);
+    dst->n[g] = dst->cap[g] = live;
+    if (live == 0) {
+        if (m->n > 256) premap_clear(m);
+        return 0;
+    }
+    dst->px[g] = (int64_t *)malloc(sizeof(int64_t) * (size_t)live);
+    dst->val[g] = (int64_t *)malloc(sizeof(int64_t) * (size_t)live * (size_t)S);
+    BookPair *bp = (BookPair *)malloc(sizeof(BookPair) * (size_t)live);
+    if (!dst->px[g] || !dst->val[g] || !bp) { free(bp); return -1; }
+    int64_t k = 0;
+    for (int64_t i = 0; i < m->n; i++) {
+        if (m->ent[i].val[0] <= 0) continue;
+        bp[k].key = (uint64_t)m->ent[i].px ^ (1ULL << 63);
+        bp[k].orig = (uint32_t)i;
+        bp[k].pad = 0;
+        k++;
+    }
+    qsort(bp, (size_t)live, sizeof(BookPair), cmp_book_pair);
+    for (int64_t j = 0; j < live; j++) {
+        const PreEnt *e = &m->ent[bp[j].orig];
+        dst->px[g][j] = e->px;
+        for (int sc = 0; sc < S; sc++) dst->val[g][j * S + sc] = e->val[sc];
+    }
+    free(bp);
+    /* Compact dead wiped levels so the active map stays small across blocks */
+    if (m->n > live * 2 + 256) {
+        premap_clear(m);
+        for (int64_t j = 0; j < live; j++) {
+            if (premap_set(m, dst->px[g][j], dst->val[g] + j * S, S) < 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int wbook_val_at(const AuraColumn *sl, const AuraColIn *in, int64_t idx, int64_t *out) {
+    if (!in || !in->data) { *out = 0; return 0; }
+    if (sl->phys_kind == AURA_KIND_BOOL) { *out = ((const uint8_t *)in->data)[idx] ? 1 : 0; return 0; }
+    if (sl->phys_kind == AURA_KIND_STR) { *out = ((const int32_t *)in->data)[idx]; return 0; }
+    if (in->input_is_f64) {
+        if (sl->scale == 255) { memcpy(out, (const double *)in->data + idx, 8); return 0; }
+        return f64_to_ticks(((const double *)in->data)[idx], P10D[sl->scale], out) ? 0 : -1;
+    }
+    memcpy(out, (const uint8_t *)in->data + 8 * (size_t)idx, 8);
+    return 0;
+}
+
+static int wbook_wave_prepass(const AuraSchema *s, const WBook *start_wb,
+                              const int64_t *const *gc, const AuraColIn *cols,
+                              const int64_t *p_starts, const int64_t *c_starts, int64_t wave,
+                              int ladder_col, int snap_col, int S, const int *state_cols,
+                              WBook *wave_wb) {
+    const int ng = s->num_groups;
+    const AuraColumn *lsl = &s->columns[ladder_col];
+    if (lsl->phys_kind == AURA_KIND_BYTES16 || col_has_places(lsl) ||
+        (lsl->column_flags & (AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE))) return 1;
+    for (int sc = 0; sc < S; sc++) {
+        const AuraColumn *ssl = &s->columns[state_cols[sc]];
+        if (ssl->phys_kind == AURA_KIND_BYTES16 || col_has_places(ssl) ||
+            (ssl->column_flags & (AURA_COL_EXCEPTIONS | AURA_COL_NULLABLE))) return 1;
+    }
+    if (snap_col >= 0) {
+        const AuraColumn *nsl = &s->columns[snap_col];
+        if (nsl->phys_kind == AURA_KIND_BYTES16 || col_has_places(nsl) ||
+            (nsl->column_flags & AURA_COL_EXCEPTIONS)) return 1;
+    }
+
+    PreMap pm[AURA_MAX_GROUPS];
+    memset(pm, 0, sizeof(pm));
+    int64_t *snap_tmp = NULL, snap_cap = 0;
+    int ret = -1;
+
+    uint64_t seed = hmix64(aura_os_seed() ^ (uint64_t)(uintptr_t)wave_wb);
+    for (int g = 0; g < ng; g++) {
+        if (premap_init(&pm[g], hmix64(seed + (uint64_t)g)) < 0) goto done;
+        for (int64_t j = 0; j < start_wb->n[g]; j++) {
+            if (premap_set(&pm[g], start_wb->px[g][j], start_wb->val[g] + j * S, S) < 0) goto done;
+        }
+    }
+
+    wave_wb[0] = *start_wb; /* shallow read-only alias; never freed via wave_wb[0] */
+    for (int64_t k = 0; k < wave; k++) {
+        int64_t start_levels = 0;
+        for (int g = 0; g < ng; g++) start_levels += wave_wb[k].n[g];
+        if (start_levels > (1LL << 24)) { ret = 1; goto done; }
+
+        const int64_t p0 = p_starts[k], bp = p_starts[k + 1] - p0;
+        const int64_t c0 = c_starts[k];
+        int64_t m_last = -1;
+        if (snap_col >= 0 && bp > 0) {
+            const AuraColumn *nsl = &s->columns[snap_col];
+            const int has_nulls = (nsl->column_flags & AURA_COL_NULLABLE) && cols[snap_col].nulls;
+            if (!has_nulls && nsl->phys_kind == AURA_KIND_BOOL && cols[snap_col].data) {
+                const uint8_t *sb = (const uint8_t *)cols[snap_col].data + p0;
+                for (int64_t m = bp - 1; m >= 0; m--) { if (sb[m]) { m_last = m; break; } }
+            } else {
+                if (snap_cap < bp) {
+                    int64_t *ns = (int64_t *)realloc(snap_tmp, sizeof(int64_t) * (size_t)bp);
+                    if (!ns) goto done;
+                    snap_tmp = ns; snap_cap = bp;
+                }
+                if (extract_col_i64(nsl, &cols[snap_col], p0, bp, snap_tmp) < 0) { ret = 1; goto done; }
+                if (has_nulls) null_fill(snap_tmp, cols[snap_col].nulls + p0, bp,
+                                         !(nsl->column_flags & AURA_COL_OMIT_WHEN_ZERO));
+                for (int64_t m = bp - 1; m >= 0; m--) { if (snap_tmp[m] != 0) { m_last = m; break; } }
+            }
+        }
+
+        int64_t m0 = 0, pos = c0;
+        if (m_last >= 0) {
+            for (int g = 0; g < ng; g++) premap_clear(&pm[g]);
+            for (int g = 0; g < ng; g++) {
+                const int64_t *gg = gc[g] + p0;
+                for (int64_t m = 0; m < m_last; m++) pos += gg[m];
+            }
+            m0 = m_last;
+        }
+
+        const int fast_i64 = (lsl->phys_kind != AURA_KIND_BOOL && lsl->phys_kind != AURA_KIND_STR &&
+                              cols[ladder_col].data != NULL && !cols[ladder_col].input_is_f64);
+        int all_state_i64 = fast_i64;
+        for (int sc = 0; sc < S && all_state_i64; sc++) {
+            const AuraColumn *ssl = &s->columns[state_cols[sc]];
+            all_state_i64 = (ssl->phys_kind != AURA_KIND_BOOL && ssl->phys_kind != AURA_KIND_STR &&
+                             cols[state_cols[sc]].data != NULL && !cols[state_cols[sc]].input_is_f64);
+        }
+
+        if (all_state_i64) {
+            const int64_t *lpx = (const int64_t *)cols[ladder_col].data;
+            const int64_t *sv[MAX_STATE_COLS];
+            for (int sc = 0; sc < S; sc++) sv[sc] = (const int64_t *)cols[state_cols[sc]].data;
+            for (int64_t m = m0; m < bp; m++) {
+                for (int g = 0; g < ng; g++) {
+                    int64_t cnt = gc[g][p0 + m];
+                    PreMap *mg = &pm[g];
+                    for (int64_t i = pos; i < pos + cnt; i++) {
+                        int64_t v[MAX_STATE_COLS];
+                        for (int sc = 0; sc < S; sc++) v[sc] = sv[sc][i];
+                        if (premap_set(mg, lpx[i], v, S) < 0) goto done;
+                    }
+                    pos += cnt;
+                }
+            }
+        } else {
+            for (int64_t m = m0; m < bp; m++) {
+                for (int g = 0; g < ng; g++) {
+                    int64_t cnt = gc[g][p0 + m];
+                    PreMap *mg = &pm[g];
+                    for (int64_t i = pos; i < pos + cnt; i++) {
+                        int64_t px = 0, v[MAX_STATE_COLS];
+                        if (wbook_val_at(lsl, &cols[ladder_col], i, &px) < 0) { ret = 1; goto done; }
+                        for (int sc = 0; sc < S; sc++) {
+                            if (wbook_val_at(&s->columns[state_cols[sc]], &cols[state_cols[sc]], i, &v[sc]) < 0) {
+                                ret = 1; goto done;
+                            }
+                        }
+                        if (premap_set(mg, px, v, S) < 0) goto done;
+                    }
+                    pos += cnt;
+                }
+            }
+        }
+
+        for (int g = 0; g < ng; g++) {
+            if (premap_snapshot(&pm[g], S, &wave_wb[k + 1], g) < 0) goto done;
+        }
+    }
+    ret = 0;
+
+done:
+    free(snap_tmp);
+    for (int g = 0; g < ng; g++) premap_free(&pm[g]);
+    if (ret != 0) {
+        for (int64_t k = 1; k <= wave; k++) wbook_free(&wave_wb[k]);
+    }
+    return ret;
+}
+
+typedef struct {
+    const AuraSchema      *schema;
+    const ColumnHint      *hints;
+    const AuraColIn       *cols;
+    const int64_t *const  *group_counts;
+    const int64_t         *starts;     /* nb + 1: the first parent row of every block, and the one behind the last */
+    const int64_t         *c_starts;   /* nb + 1: child row offsets when num_groups > 0, else NULL */
+    WBook                 *wave_wb;    /* nb starting WBooks when book has state cols, else NULL */
+    WBook                 *const_wb;   /* read-only empty WBook when num_groups > 0 && !wave_wb */
+    int64_t                nb;
+    BufW                  *bufs;
+    int64_t                bps[WRITE_WAVE_MAX];
+    int64_t                bcs[WRITE_WAVE_MAX];
+    int64_t                min_ts[WRITE_WAVE_MAX];
+    int64_t                max_ts[WRITE_WAVE_MAX];
+    uint32_t               crcs[WRITE_WAVE_MAX];
+    AuraBookCounts         bcounts[WRITE_WAVE_MAX];
+    uint32_t               nkey_cols;
+    const uint32_t        *key_cols;
+    KeyStatTmp            *key_tmp; /* nb * nkey_cols entries when nkey_cols > 0 */
+    int64_t                next_idx;
+    int                    rc;
 } WriteJob;
 
 static void *write_worker(void *arg) {
@@ -1514,9 +1805,15 @@ static void *write_worker(void *arg) {
         int64_t k = __atomic_fetch_add(&W->next_idx, 1, __ATOMIC_RELAXED);
         if (k >= W->nb) break;
         const int64_t blk_p0 = W->starts[k], bp = W->starts[k + 1] - blk_p0;
+        const int64_t blk_c0 = W->c_starts ? W->c_starts[k] : 0;
+        const int64_t bc     = W->c_starts ? (W->c_starts[k + 1] - blk_c0) : 0;
         W->bps[k] = bp;
-        int rc = encode_block(W->schema, NULL, NULL, W->hints, NULL, bp, 0, NULL, W->cols,
-                              blk_p0, 0, &W->bufs[k], &W->min_ts[k], &W->max_ts[k]);
+        W->bcs[k] = bc;
+        WBook *wb_k = W->wave_wb ? &W->wave_wb[k] : W->const_wb;
+        AuraBookCounts *bc_k = W->schema->num_groups > 0 ? &W->bcounts[k] : NULL;
+        int rc = encode_block_ex(W->schema, wb_k, 0, bc_k, W->hints, NULL, bp, bc,
+                                 W->group_counts, W->cols, blk_p0, blk_c0,
+                                 &W->bufs[k], &W->min_ts[k], &W->max_ts[k]);
         if (rc != AURA_OK) {
             int z = 0;
             __atomic_compare_exchange_n(&W->rc, &z, rc, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
@@ -1654,62 +1951,128 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
     int64_t target_p = (int64_t)w->schema.block_target;
 
     while (p0 < parent_rows) {
-        if (w->schema.num_groups == 0 && w->header_written && w->hints_ready) {
-            int64_t starts[WRITE_WAVE_MAX + 1] = {p0}, wave = 0;
+        if (w->header_written && w->hints_ready) {
+            const int has_groups = w->schema.num_groups > 0;
+            int64_t starts[WRITE_WAVE_MAX + 1] = {p0};
+            int64_t c_starts[WRITE_WAVE_MAX + 1] = {c0};
+            int64_t wave = 0;
             while (wave < WRITE_WAVE_MAX && starts[wave] < parent_rows) {
-                int64_t bp = parent_rows - starts[wave] < target_p ? parent_rows - starts[wave] : target_p, bc = 0;
-                if (!block_text_cut(w, NULL, cols, starts[wave], 0, &bp, &bc) && bp < target_p && !final) break;
+                int64_t bp = 0, bc = 0;
+                if (!has_groups) {
+                    bp = parent_rows - starts[wave] < target_p ? parent_rows - starts[wave] : target_p;
+                } else {
+                    block_extent(&w->schema, parent_rows, group_counts, starts[wave], &bp, &bc);
+                }
+                const int text_full = block_text_cut(w, group_counts, cols, starts[wave], c_starts[wave], &bp, &bc);
+                if (!final && !text_full && bp < target_p && starts[wave] + bp == parent_rows && !w->batch_ends_block)
+                    break;
                 starts[wave + 1] = starts[wave] + bp;
+                c_starts[wave + 1] = c_starts[wave] + bc;
                 wave++;
             }
             if (wave >= 2) {
-                int rc = writer_reserve_blocks(w, wave);
-                if (rc != AURA_OK) return rc;
-                KeyStatTmp *ktmp = NULL;
-                if (w->nkey_cols > 0) {
-                    ktmp = (KeyStatTmp *)malloc(sizeof(KeyStatTmp) * (size_t)wave * w->nkey_cols);
-                    if (!ktmp) return AURA_ERR_NOMEM;
+                WBook wave_wb[WRITE_WAVE_MAX + 1];
+                memset(wave_wb, 0, sizeof(wave_wb));
+                int has_book_state = 0;
+                if (has_groups) {
+                    int ladder_col = -1, snap_col = -1, S = 0, state_cols[MAX_STATE_COLS];
+                    for (uint32_t i = 0; i < w->schema.num_columns; i++) {
+                        const AuraColumn *sl = &w->schema.columns[i];
+                        if (sl->pred_op == AURA_OP_LADDER && ladder_col < 0) ladder_col = (int)i;
+                        if (sl->column_flags & AURA_COL_SNAP_CLEAR) snap_col = (int)i;
+                        if (sl->pred_op == AURA_OP_STATE && S < MAX_STATE_COLS) state_cols[S++] = (int)i;
+                    }
+                    if (ladder_col >= 0 && S > 0) {
+                        int pr = wbook_wave_prepass(&w->schema, &w->book, group_counts, cols, starts, c_starts, wave,
+                                                    ladder_col, snap_col, S, state_cols, wave_wb);
+                        if (pr < 0) return AURA_ERR_NOMEM;
+                        if (pr > 0) wave = 0; /* fall back cleanly to sequential block path */
+                        else has_book_state = 1;
+                    }
                 }
-                WriteJob W = {
-                    .schema      = &w->schema,
-                    .hints       = w->hints,
-                    .cols        = cols,
-                    .starts      = starts,
-                    .nb          = wave,
-                    .bufs        = w->wave_bufs,
-                    .nkey_cols   = w->nkey_cols,
-                    .key_cols    = w->key_cols,
-                    .key_tmp     = ktmp,
-                    .next_idx    = 0,
-                    .rc          = AURA_OK
-                };
-                run_pool_job(write_worker, &W, wave, 0);
-                if (W.rc != AURA_OK) { free(ktmp); return W.rc; }
-                if ((rc = writer_log_dicts(w)) != AURA_OK) { free(ktmp); return rc; }
-                for (int64_t k = 0; k < wave; k++) {
-                    int64_t bidx = w->nblocks++;
-                    AuraBlockInfo *bi = &w->blocks[bidx];
-                    bi->offset      = w->file_pos;
-                    bi->len         = (uint64_t)w->wave_bufs[k].len;
-                    bi->parent_rows = W.bps[k];
-                    bi->child_rows  = 0;
-                    bi->parent_row0 = w->tot_parent;
-                    bi->child_row0  = 0;
-                    bi->min_ts      = W.min_ts[k];
-                    bi->max_ts      = W.max_ts[k];
-                    bi->crc32       = W.crcs[k];
-                    if (ktmp && (rc = writer_store_key_stats(w, bidx, ktmp + k * (int64_t)w->nkey_cols)) != AURA_OK) {
-                        free(ktmp);
+                if (wave >= 2) {
+                    int rc = writer_reserve_blocks(w, wave);
+                    if (rc != AURA_OK) {
+                        if (has_book_state) for (int64_t k = 1; k <= wave; k++) wbook_free(&wave_wb[k]);
                         return rc;
                     }
-                    rc = writer_emit_bytes(w, w->wave_bufs[k].data, w->wave_bufs[k].len);
-                    if (rc != AURA_OK) { free(ktmp); return rc; }
-                    w->tot_parent += W.bps[k];
-                    p0 += W.bps[k];
+                    KeyStatTmp *ktmp = NULL;
+                    if (w->nkey_cols > 0) {
+                        ktmp = (KeyStatTmp *)malloc(sizeof(KeyStatTmp) * (size_t)wave * w->nkey_cols);
+                        if (!ktmp) {
+                            if (has_book_state) for (int64_t k = 1; k <= wave; k++) wbook_free(&wave_wb[k]);
+                            return AURA_ERR_NOMEM;
+                        }
+                    }
+                    WriteJob W = {
+                        .schema       = &w->schema,
+                        .hints        = w->hints,
+                        .cols         = cols,
+                        .group_counts = has_groups ? group_counts : NULL,
+                        .starts       = starts,
+                        .c_starts     = has_groups ? c_starts : NULL,
+                        .wave_wb      = has_book_state ? wave_wb : NULL,
+                        .const_wb     = has_groups && !has_book_state ? &w->book : NULL,
+                        .nb           = wave,
+                        .bufs         = w->wave_bufs,
+                        .nkey_cols    = w->nkey_cols,
+                        .key_cols     = w->key_cols,
+                        .key_tmp      = ktmp,
+                        .next_idx     = 0,
+                        .rc           = AURA_OK
+                    };
+                    run_pool_job(write_worker, &W, wave, 0);
+                    if (W.rc != AURA_OK) {
+                        if (has_book_state) for (int64_t k = 1; k <= wave; k++) wbook_free(&wave_wb[k]);
+                        free(ktmp);
+                        return W.rc;
+                    }
+                    if (has_book_state) {
+                        wbook_free(&w->book);
+                        w->book = wave_wb[wave];
+                        for (int64_t k = 1; k < wave; k++) wbook_free(&wave_wb[k]);
+                    }
+                    if (has_groups) {
+                        for (int64_t k = 0; k < wave; k++) {
+                            w->book_counts.blocks          += W.bcounts[k].blocks;
+                            w->book_counts.blocks_mode2    += W.bcounts[k].blocks_mode2;
+                            w->book_counts.blocks_mode3    += W.bcounts[k].blocks_mode3;
+                            w->book_counts.blocks_wide     += W.bcounts[k].blocks_wide;
+                            if (W.bcounts[k].max_levels > w->book_counts.max_levels)
+                                w->book_counts.max_levels   = W.bcounts[k].max_levels;
+                            w->book_counts.messages        += W.bcounts[k].messages;
+                            w->book_counts.messages_repeat += W.bcounts[k].messages_repeat;
+                            w->book_counts.runs_unsorted   += W.bcounts[k].runs_unsorted;
+                        }
+                    }
+                    if ((rc = writer_log_dicts(w)) != AURA_OK) { free(ktmp); return rc; }
+                    for (int64_t k = 0; k < wave; k++) {
+                        int64_t bidx = w->nblocks++;
+                        AuraBlockInfo *bi = &w->blocks[bidx];
+                        bi->offset      = w->file_pos;
+                        bi->len         = (uint64_t)w->wave_bufs[k].len;
+                        bi->parent_rows = W.bps[k];
+                        bi->child_rows  = W.bcs[k];
+                        bi->parent_row0 = w->tot_parent;
+                        bi->child_row0  = w->tot_child;
+                        bi->min_ts      = W.min_ts[k];
+                        bi->max_ts      = W.max_ts[k];
+                        bi->crc32       = W.crcs[k];
+                        if (ktmp && (rc = writer_store_key_stats(w, bidx, ktmp + k * (int64_t)w->nkey_cols)) != AURA_OK) {
+                            free(ktmp);
+                            return rc;
+                        }
+                        rc = writer_emit_bytes(w, w->wave_bufs[k].data, w->wave_bufs[k].len);
+                        if (rc != AURA_OK) { free(ktmp); return rc; }
+                        w->tot_parent += W.bps[k];
+                        w->tot_child  += W.bcs[k];
+                        p0 += W.bps[k];
+                        c0 += W.bcs[k];
+                    }
+                    if (w->fp && fflush(w->fp) != 0) { free(ktmp); return write_err(w); }
+                    free(ktmp);
+                    continue;
                 }
-                if (w->fp && fflush(w->fp) != 0) { free(ktmp); return write_err(w); }
-                free(ktmp);
-                continue;
             }
         }
 
@@ -1754,7 +2117,8 @@ static int writer_emit(AuraWriter *w, int64_t parent_rows, int64_t child_rows,
         }
 
         int64_t min_ts = 0, max_ts = 0;
-        int rc = encode_block(&w->schema, &w->book, &w->book_counts, w->hints_ready ? w->hints : NULL, w->hints,
+        int rc = encode_block(&w->schema, &w->book, &w->book_counts, w->hints_ready ? w->hints : NULL,
+                              w->hints_ready ? NULL : w->hints,
                               bp, bc, group_counts, cols, p0, c0, &w->blk_buf, &min_ts, &max_ts);
         if (rc != AURA_OK) return rc;
         w->hints_ready = 1;
