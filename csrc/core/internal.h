@@ -317,7 +317,10 @@ enum {
     AURA_ORDER_F16    = 5  /* float16 bit patterns, 0 .. 2^16 - 1 */
 };
 
+#define POOL_MIN_WORK_BYTES (256LL << 10) /* waking sleeping worker threads costs ~30-80 us; keep small jobs inline */
 static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
+static void run_pool_job_work(void *(*worker)(void *), void *arg, int64_t nitems, int64_t work_bytes,
+                              int64_t min_per_thread, int32_t nthreads);
 
 /* ---- Reference shift (docs/SPEC.md 5.1) ------------------------------------------------------------------
    Columns are related up to a power of ten more often than not: a notional is price * size at whatever tick
@@ -508,7 +511,7 @@ typedef struct {
     int64_t        count;
     int64_t        total;
     uint32_t       rec_crc;
-    int            state;     /* 0 = not decoded, 1 = ready, < 0 = sticky error code (atomic) */
+    int            state;     /* 0 = not decoded, 1 = ready, 2 = decoding, < 0 = sticky error code (atomic) */
     int64_t       *offs;
     uint8_t       *bytes;
     uint8_t        scratch;   /* bytes is a scratch file's mapping of total bytes (aura_file_spill), not memory */
@@ -548,6 +551,7 @@ struct AuraFile {
     int64_t       *str_count;
     RDict         *dicts;
     aura_mutex_t   dict_mu;
+    aura_cond_t    dict_cv;
     char          *spill_beside; /* aura_file_spill: a dictionary of more than spill_over bytes goes to a scratch file */
     int64_t        spill_over;
     AuraDerived   *derived;    /* schema.num_derived columns rebuilt from the book (docs/SPEC.md 7.9) */
@@ -563,8 +567,6 @@ struct AuraFile {
     uint64_t           *key_set_vals;
     uint64_t            key_set_len;
 };
-
-static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int32_t nthreads);
 
 /* The typed writer (typed_writer.c) in front of an AuraWriter: aura_writer_finish plans and codes the rows it
    still holds, aura_writer_close frees it */
@@ -594,10 +596,14 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
 typedef struct RowFilter RowFilter;
 static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
 static void filter_set_nthreads(RowFilter *F, int32_t nthreads);
+static int  filter_is_empty(const RowFilter *F);
+static int  filter_is_all(const RowFilter *F);
 static int  filter_block_may_match(const RowFilter *F, int64_t b);
 static int  cmp_i64(const void *a, const void *b);
 static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, const uint8_t *blk_allow, uint8_t **mask, int64_t *n,
                         int64_t *kept);
+static int  filter_read_streaming(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
+static int  filter_scan_block(const AuraScan *s, int64_t b, AuraResult **out);
 static void filter_free(RowFilter *F);
 
 #endif /* AURA_CORE_INTERNAL_H */

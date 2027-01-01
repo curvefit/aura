@@ -486,6 +486,10 @@ def load_lib() -> ctypes.CDLL:
         lib.aura_file_column_bytes.restype = c_int
     lib.aura_file_num_blocks.argtypes = [c_void_p]
     lib.aura_file_num_blocks.restype = c_int64
+    lib.aura_file_parent_rows.argtypes = [c_void_p]
+    lib.aura_file_parent_rows.restype = c_int64
+    lib.aura_file_child_rows.argtypes = [c_void_p]
+    lib.aura_file_child_rows.restype = c_int64
 
 
     lib.aura_file_meta_count.argtypes = [c_void_p]

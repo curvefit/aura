@@ -3,43 +3,102 @@
    May call: util, isa, checksum, lane_decode, schema, and the public read API (aura.h).
    docs/SPEC.md: 3, 8, 10. Included by the unity file csrc/aura.c. */
 
+/* Reusable per-decode scratch across dictionary chunks (eliminates per-chunk malloc/free of sym/csym/lit/lv). */
+typedef struct {
+    int64_t  *bv;
+    int64_t   bv_cap;
+    uint8_t  *lit;
+    int64_t   lit_cap;
+    int64_t  *lv;
+    int64_t   lv_cap;
+    uint16_t *sym;
+    uint16_t *csym;
+    int64_t   sym_cap;
+} RDictScratch;
+
+static int rdict_scratch_sym(RDictScratch *sc, int64_t n) {
+    if (n <= 0) return AURA_OK;
+    int64_t need = n + IL_W;
+    if (need <= sc->sym_cap) return AURA_OK;
+    uint16_t *ns = (uint16_t *)realloc(sc->sym, sizeof(uint16_t) * (size_t)need);
+    uint16_t *nc = (uint16_t *)realloc(sc->csym, sizeof(uint16_t) * (size_t)need);
+    if (!ns || !nc) {
+        if (ns) sc->sym = ns;
+        if (nc) sc->csym = nc;
+        return AURA_ERR_NOMEM;
+    }
+    sc->sym = ns;
+    sc->csym = nc;
+    sc->sym_cap = need;
+    return AURA_OK;
+}
+
+static void rdict_scratch_free(RDictScratch *sc) {
+    free(sc->bv);
+    free(sc->lit);
+    free(sc->lv);
+    free(sc->sym);
+    free(sc->csym);
+}
+
 /* Decode a located record into flat buffers. count / total / body_len were bounds-checked at open. */
 /* A chunk of byte_mode 2 (8.3): its clen bytes written at arena[at ..) from LZ sequences, whose matches reach back
    into the bytes of the record decoded before them (arena[0 .. at + bytes written so far)). Every length, offset and
    literal is checked against what is there before it is used. */
-static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, int64_t **buf, int64_t *cap) {
+static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, RDictScratch *sc) {
     const uint64_t nseq = br_uv(r);
     /* a sequence writes at least DICT_LZ_MIN bytes: no more sequences than that allows */
     if (r->err || nseq > (uint64_t)clen / DICT_LZ_MIN) return AURA_ERR_CORRUPT;
     const int64_t ns = (int64_t)nseq, need = 3 * ns + 1;
-    if (need > *cap) {
-        int64_t *nb = (int64_t *)realloc(*buf, sizeof(int64_t) * (size_t)need);
+    if (need > sc->bv_cap) {
+        int64_t *nb = (int64_t *)realloc(sc->bv, sizeof(int64_t) * (size_t)need);
         if (!nb) return AURA_ERR_NOMEM;
-        *buf = nb;
-        *cap = need;
+        sc->bv = nb;
+        sc->bv_cap = need;
     }
-    int64_t *ll = *buf, *ml = ll + ns + 1, *of = ml + ns;
-    if (dec_lane_int(r, ll, NULL, 0, NULL, 1, ns + 1, NULL) < 0 || dec_lane_int(r, ml, NULL, 0, NULL, 1, ns, NULL) < 0 ||
-        dec_lane_int(r, of, NULL, 0, NULL, 1, ns, NULL) < 0)
+    if (rdict_scratch_sym(sc, ns + 1) != AURA_OK) return AURA_ERR_NOMEM;
+    int64_t *ll = sc->bv, *ml = ll + ns + 1, *of = ml + ns;
+    if (dec_lane_int_ex(r, ll, NULL, 0, NULL, 1, ns + 1, NULL, sc->sym, sc->sym_cap, sc->csym, sc->sym_cap, NULL, NULL) < 0 ||
+        dec_lane_int_ex(r, ml, NULL, 0, NULL, 1, ns, NULL, sc->sym, sc->sym_cap, sc->csym, sc->sym_cap, NULL, NULL) < 0 ||
+        dec_lane_int_ex(r, of, NULL, 0, NULL, 1, ns, NULL, sc->sym, sc->sym_cap, sc->csym, sc->sym_cap, NULL, NULL) < 0)
         return AURA_ERR_CORRUPT;
     int64_t nlit = 0;
     for (int64_t k = 0; k <= ns; k++) {
         if (ll[k] < 0 || ll[k] > clen - nlit) return AURA_ERR_CORRUPT;
         nlit += ll[k];
     }
-    uint8_t *lit = (uint8_t *)malloc((size_t)(nlit ? nlit : 1));
-    int64_t *lv = (int64_t *)malloc(sizeof(int64_t) * (size_t)(nlit ? nlit : 1));
-    int rc = lit && lv ? AURA_OK : AURA_ERR_NOMEM;
-    if (rc == AURA_OK && dec_lane_int(r, lv, NULL, 0, NULL, 1, nlit, NULL) < 0) rc = AURA_ERR_CORRUPT;
-    for (int64_t k = 0; rc == AURA_OK && k < nlit; k++) {
-        if ((uint64_t)lv[k] > 255) rc = AURA_ERR_CORRUPT;
-        else lit[k] = (uint8_t)lv[k];
+    if (nlit > sc->lit_cap) {
+        uint8_t *nl = (uint8_t *)realloc(sc->lit, (size_t)nlit);
+        if (!nl) return AURA_ERR_NOMEM;
+        sc->lit = nl;
+        sc->lit_cap = nlit;
     }
+    if (nlit > sc->lv_cap) {
+        int64_t *nlv = (int64_t *)realloc(sc->lv, sizeof(int64_t) * (size_t)nlit);
+        if (!nlv) return AURA_ERR_NOMEM;
+        sc->lv = nlv;
+        sc->lv_cap = nlit;
+    }
+    if (rdict_scratch_sym(sc, nlit) != AURA_OK) return AURA_ERR_NOMEM;
+    uint8_t *lit = sc->lit;
+    int64_t *lv = sc->lv;
+    if (dec_lane_int_ex(r, lv, NULL, 0, NULL, 1, nlit, NULL, sc->sym, sc->sym_cap, sc->csym, sc->sym_cap, NULL, NULL) < 0)
+        return AURA_ERR_CORRUPT;
+    {
+        uint64_t acc = 0;
+        for (int64_t k = 0; k < nlit; k++) {
+            uint64_t v = (uint64_t)lv[k];
+            acc |= v;
+            lit[k] = (uint8_t)v;
+        }
+        if (acc > 255) return AURA_ERR_CORRUPT;
+    }
+    int rc = AURA_OK;
     int64_t pos = at, li = 0, rep[3] = {1, 4, 8};
     const int64_t end = at + clen;
     for (int64_t k = 0; rc == AURA_OK && k <= ns; k++) {
         if (ll[k] > end - pos) { rc = AURA_ERR_CORRUPT; break; }
-        memcpy(arena + pos, lit + li, (size_t)ll[k]);
+        if (ll[k] > 0) memcpy(arena + pos, lit + li, (size_t)ll[k]);
         pos += ll[k];
         li += ll[k];
         if (k == ns) break;
@@ -67,8 +126,6 @@ static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, int64_t *
         pos += mlen;
     }
     if (rc == AURA_OK && (pos != end || li != nlit)) rc = AURA_ERR_CORRUPT;
-    free(lit);
-    free(lv);
     return rc;
 }
 
@@ -87,15 +144,16 @@ static int rdict_decode(RDict *d, const char *beside) {
         return terr(AURA_ERR_IO, "cannot keep the %lld bytes of a text column in a scratch file beside '%s': %s",
                     (long long)total, beside, strerror(errno));
     } else arena = (uint8_t *)malloc((size_t)(total ? total : 1));
-    int64_t *pre = NULL, *len = NULL, *bv = NULL;
-    int64_t bv_cap = 0;
+    int64_t *pre = NULL, *len = NULL;
+    RDictScratch sc;
+    memset(&sc, 0, sizeof sc);
     int rc = AURA_ERR_NOMEM;
     if (!offs || !arena) goto fail;
     if (count > 0) {
         int64_t cmax = count < DICT_CHUNK_MAX ? count : DICT_CHUNK_MAX;
         pre = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
         len = (int64_t *)malloc(sizeof(int64_t) * (size_t)cmax);
-        if (!pre || !len) goto fail;
+        if (!pre || !len || rdict_scratch_sym(&sc, cmax) != AURA_OK) goto fail;
     }
     rc = AURA_ERR_CORRUPT;
     offs[0] = 0;
@@ -106,8 +164,8 @@ static int rdict_decode(RDict *d, const char *beside) {
         uint64_t n = br_uv(&r);
         uint8_t mode = br_u8(&r);
         if (r.err || n == 0 || n > DICT_CHUNK_MAX || n > (uint64_t)(count - done) || mode > (d->lz_ok ? 2 : 1)) goto fail;
-        if (dec_lane_int(&r, pre, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto fail;
-        if (dec_lane_int(&r, len, NULL, 0, NULL, 1, (int64_t)n, NULL) < 0) goto fail;
+        if (dec_lane_int_ex(&r, pre, NULL, 0, NULL, 1, (int64_t)n, NULL, sc.sym, sc.sym_cap, sc.csym, sc.sym_cap, NULL, NULL) < 0) goto fail;
+        if (dec_lane_int_ex(&r, len, NULL, 0, NULL, 1, (int64_t)n, NULL, sc.sym, sc.sym_cap, sc.csym, sc.sym_cap, NULL, NULL) < 0) goto fail;
         /* Resolve lengths and check them all before touching the arena:
            0 <= len, prefix <= min(previous len, len), the chunk fits in what is left of total_bytes */
         int64_t room = total - used, clen = 0, sb = 0, prev_len = 0;
@@ -123,42 +181,60 @@ static int rdict_decode(RDict *d, const char *beside) {
         }
         if (mode == 2) { /* LZ sequences over the record's bytes (8.3): no front coding */
             for (uint64_t j = 0; j < n; j++) if (pre[j]) goto fail;
-            if (rdict_lz(&r, arena, used, clen, &bv, &bv_cap) != AURA_OK) goto fail;
+            int lrc = rdict_lz(&r, arena, used, clen, &sc);
+            if (lrc != AURA_OK) { rc = lrc; goto fail; }
             int64_t pos = used;
             for (uint64_t j = 0; j < n; j++) { pos += len[j]; offs[done + (int64_t)j + 1] = pos; }
             used = pos;
             done += (int64_t)n;
             continue;
         }
-        if (sb > bv_cap) {
-            int64_t *nb = (int64_t *)realloc(bv, sizeof(int64_t) * (size_t)sb);
+        if (sb > sc.bv_cap) {
+            int64_t *nb = (int64_t *)realloc(sc.bv, sizeof(int64_t) * (size_t)sb);
             if (!nb) { rc = AURA_ERR_NOMEM; goto fail; }
-            bv = nb;
-            bv_cap = sb;
+            sc.bv = nb;
+            sc.bv_cap = sb;
         }
-        if (dec_lane_int(&r, bv, NULL, 0, NULL, 1, sb, NULL) < 0) goto fail;
+        if (rdict_scratch_sym(&sc, sb) != AURA_OK) { rc = AURA_ERR_NOMEM; goto fail; }
+        if (dec_lane_int_ex(&r, sc.bv, NULL, 0, NULL, 1, sb, NULL, sc.sym, sc.sym_cap, sc.csym, sc.sym_cap, NULL, NULL) < 0) goto fail;
+        const int64_t *bv = sc.bv;
         int64_t pos = used, k = 0, pl = 0;
         const uint8_t *pv = NULL;
-        for (uint64_t j = 0; j < n; j++) {
-            int64_t p = pre[j], el = len[j];
-            uint8_t *dst = arena + pos;
-            if (p > 0) memcpy(dst, pv, (size_t)p);
-            for (int64_t q = p; q < el; q++) {
-                int64_t v = bv[k++];
-                if (mode && q < pl) v += pv[q];
-                if ((uint64_t)v > 255) goto fail;
-                dst[q] = (uint8_t)v;
+        if (mode == 0) {
+            uint64_t acc = 0;
+            for (int64_t q = 0; q < sb; q++) acc |= (uint64_t)bv[q];
+            if (acc > 255) goto fail;
+            for (uint64_t j = 0; j < n; j++) {
+                int64_t p = pre[j], el = len[j];
+                uint8_t *dst = arena + pos;
+                if (p > 0) memcpy(dst, pv, (size_t)p);
+                for (int64_t q = p; q < el; q++) dst[q] = (uint8_t)bv[k++];
+                pv = dst;
+                pos += el;
+                offs[done + (int64_t)j + 1] = pos;
             }
-            pv = dst;
-            pl = el;
-            pos += el;
-            offs[done + (int64_t)j + 1] = pos;
+        } else {
+            for (uint64_t j = 0; j < n; j++) {
+                int64_t p = pre[j], el = len[j];
+                uint8_t *dst = arena + pos;
+                if (p > 0) memcpy(dst, pv, (size_t)p);
+                for (int64_t q = p; q < el; q++) {
+                    int64_t v = bv[k++];
+                    if (q < pl) v += pv[q];
+                    if ((uint64_t)v > 255) goto fail;
+                    dst[q] = (uint8_t)v;
+                }
+                pv = dst;
+                pl = el;
+                pos += el;
+                offs[done + (int64_t)j + 1] = pos;
+            }
         }
         used = pos;
         done += (int64_t)n;
     }
     if (r.err || r.p != r.end || used != total) goto fail;
-    free(pre); free(len); free(bv);
+    free(pre); free(len); rdict_scratch_free(&sc);
     d->offs  = offs;
     d->bytes = arena;
     d->scratch = (uint8_t)scratch;
@@ -168,7 +244,7 @@ static int rdict_decode(RDict *d, const char *beside) {
 fail:
     free(offs);
     if (scratch) aura_os_scratch_unmap(arena, total); else free(arena);
-    free(pre); free(len); free(bv);
+    free(pre); free(len); rdict_scratch_free(&sc);
     return rc;
 }
 
@@ -245,6 +321,7 @@ static int br_logical(BufR *hr, AuraColumn *sl) {
    belongs to the caller, also when this fails. */
 static int br_header(BufR *hr, AuraSchema *s, AuraDerived **derived, MetaKV *meta, uint32_t *nmeta) {
     const uint32_t ncolumns = s->num_columns;
+    memset(s->columns, 0, sizeof(AuraColumn) * (size_t)ncolumns);
     s->ts_column = -1;
     { uint64_t bt = br_uv(hr);
       if (hr->err || bt == 0 || bt > (1u << 24)) return AURA_ERR_CORRUPT;
@@ -635,11 +712,15 @@ static int parse_aura_container(AuraFile *f, int verify_crc) {
 }
 
 static AuraFile *file_alloc(void) {
-    AuraFile *f = (AuraFile *)calloc(1, sizeof(AuraFile));
-    if (f) {
-        if (aura_mutex_init(&f->dict_mu) != 0) { free(f); return NULL; }
-        memset(f->key_slot, -1, sizeof f->key_slot);
-    }
+    AuraFile *f = (AuraFile *)malloc(sizeof(AuraFile));
+    if (!f) return NULL;
+    /* Partial zeroing: skip the 1,024-slot schema.columns array (~230 KiB); br_header zeros [0..ncolumns). */
+    memset(f, 0, offsetof(AuraFile, schema) + offsetof(AuraSchema, columns));
+    const size_t after = offsetof(AuraFile, schema) + sizeof(AuraSchema);
+    memset((uint8_t *)f + after, 0, sizeof(AuraFile) - after);
+    if (aura_mutex_init(&f->dict_mu) != 0) { free(f); return NULL; }
+    if (aura_cond_init(&f->dict_cv) != 0) { aura_mutex_destroy(&f->dict_mu); free(f); return NULL; }
+    memset(f->key_slot, -1, sizeof f->key_slot);
     return f;
 }
 
@@ -767,6 +848,7 @@ void aura_file_close(AuraFile *f) {
     free(f->attachments);
     free(f->key_stats);
     free(f->key_set_vals);
+    aura_cond_destroy(&f->dict_cv);
     aura_mutex_destroy(&f->dict_mu);
     free(f);
 }
@@ -806,23 +888,38 @@ int aura_file_spill(AuraFile *f, const char *beside) {
     return AURA_OK;
 }
 
-/* Decode a dictionary once; double-checked under the file's mutex so concurrent readers share one decode.
+/* Decode a dictionary once; concurrent readers of different columns decode in parallel outside dict_mu, while
+   concurrent readers of the same column wait on dict_cv until the first finishes.
    The AuraFile is logically const: only this lazily filled cache is written. */
 static int file_dict_load(const AuraFile *cf, uint32_t column_idx) {
     AuraFile *f = (AuraFile *)cf;
     RDict *d = &f->dicts[column_idx];
     int st = __atomic_load_n(&d->state, __ATOMIC_ACQUIRE);
-    if (st == 0) {
-        aura_mutex_lock(&f->dict_mu);
+    if (st == 1 || st < 0) return st > 0 ? AURA_OK : st;
+    aura_mutex_lock(&f->dict_mu);
+    for (;;) {
         st = __atomic_load_n(&d->state, __ATOMIC_RELAXED);
-        if (st == 0) {
-            int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC
-                     : rdict_decode(d, f->spill_beside && d->total > f->spill_over ? f->spill_beside : NULL);
-            st = (rc == AURA_OK) ? 1 : rc;
-            __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
+        if (st == 1 || st < 0) {
+            aura_mutex_unlock(&f->dict_mu);
+            return st > 0 ? AURA_OK : st;
         }
-        aura_mutex_unlock(&f->dict_mu);
+        if (st == 0) {
+            __atomic_store_n(&d->state, 2, __ATOMIC_RELAXED);
+            break;
+        }
+        aura_cond_wait(&f->dict_cv, &f->dict_mu);
     }
+    const char *beside = (f->spill_beside && d->total > f->spill_over) ? f->spill_beside : NULL;
+    aura_mutex_unlock(&f->dict_mu);
+
+    /* Per SPEC 2.4 & 8.4, rec_crc32 is always checked when a non-empty dictionary record is decoded. */
+    int rc = (d->rec && aura_crc32(d->rec, d->rec_len, 0) != d->rec_crc) ? AURA_ERR_CRC : rdict_decode(d, beside);
+    st = (rc == AURA_OK) ? 1 : rc;
+
+    aura_mutex_lock(&f->dict_mu);
+    __atomic_store_n(&d->state, st, __ATOMIC_RELEASE);
+    aura_cond_broadcast(&f->dict_cv);
+    aura_mutex_unlock(&f->dict_mu);
     return st > 0 ? AURA_OK : st;
 }
 
