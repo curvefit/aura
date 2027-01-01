@@ -241,9 +241,24 @@ static void book_prices_f64_idx(const double *restrict tab, const void *restrict
    2. book_apply_view (a depth view only): the arrays applied to a book of sizes by level number, the best bid and
       ask kept as level numbers, the clears of the list applied at the end of their message, the view written. */
 #ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
+/* Lane masks for 0..8 live lanes: FUSED_MASK8 + 8 - rem has `rem` all-ones followed by zeros */
+static const uint32_t FUSED_MASK8[16] = {
+    ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
+    0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u
+};
+#if defined(AURA_ARM64)
+/* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18 (Markstein exact FMA sequence on NEON) */
+static const double BOOK_INV_P10D[19] = {
+    1.0 / 1e0,  1.0 / 1e1,  1.0 / 1e2,  1.0 / 1e3,  1.0 / 1e4,
+    1.0 / 1e5,  1.0 / 1e6,  1.0 / 1e7,  1.0 / 1e8,  1.0 / 1e9,
+    1.0 / 1e10, 1.0 / 1e11, 1.0 / 1e12, 1.0 / 1e13, 1.0 / 1e14,
+    1.0 / 1e15, 1.0 / 1e16, 1.0 / 1e17, 1.0 / 1e18
+};
+#endif
 typedef struct {
     const LevelLayout *L;
     const int64_t     *tab;
+    const double      *tab_f64; /* when view && view->as_float: T pre-converted prices (unmirrored) */
     const void        *idx;     /* the rows' level numbers in the replay's numbering (book_lvl_check), 16 or 32 bits */
     int64_t            n_parent, n_child;
     const int64_t     *mrows;   /* rows of every message (all groups) */
@@ -265,14 +280,64 @@ typedef struct {
     int64_t            blk, c_row0;
     const DepthSink   *view;    /* the depth view, or NULL */
     int64_t            p_row0;
+    uint8_t            qty_scale; /* when view && view->as_float: scale (0..22) of state column 0 */
 } BookJob;
 #endif
 
+/* Exact int64 -> double / 10^scale conversion (scale in 0..22) for depth views: uses emit_f64_strip (AVX-512/AVX2
+   Markstein FMA) on x86-64, bit-exact NEON Markstein FMA on ARM64 when ISA_NEON, and exact division on scalar.
+   src and dst must not alias. */
+static void book_f64_from_i64(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
+    if (n <= 0) return;
+#if defined(AURA_X86)
+    emit_f64_strip(src, n, scale, dst, 0, 0);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) {
+        if (scale == 0) {
+            int64_t i = 0;
+            for (; i + 2 <= n; i += 2) vst1q_f64(dst + i, vcvtq_f64_s64(vld1q_s64(src + i)));
+            for (; i < n; i++) dst[i] = (double)src[i];
+            return;
+        }
+        if (scale <= 18) {
+            const double p10 = P10D[scale], inv = BOOK_INV_P10D[scale];
+            const float64x2_t vp10 = vdupq_n_f64(p10), vinv = vdupq_n_f64(inv);
+            const int64x2_t vlim = vdupq_n_s64(1LL << 51), vnlim = vdupq_n_s64(-(1LL << 51));
+            int64_t i = 0;
+            for (; i + 2 <= n; i += 2) {
+                const int64x2_t vx = vld1q_s64(src + i);
+                const uint64x2_t bad = vorrq_u64(vcgtq_s64(vx, vlim), vcgtq_s64(vnlim, vx));
+                if (__builtin_expect((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) == 0, 1)) {
+                    const float64x2_t vd = vcvtq_f64_s64(vx);
+                    const float64x2_t q0 = vmulq_f64(vd, vinv);
+                    const float64x2_t rem = vfmsq_f64(vd, q0, vp10);
+                    vst1q_f64(dst + i, vfmaq_f64(q0, rem, vinv));
+                } else {
+                    dst[i] = (double)src[i] / p10;
+                    dst[i + 1] = (double)src[i + 1] / p10;
+                }
+            }
+            for (; i < n; i++) dst[i] = (double)src[i] / p10;
+            return;
+        }
+    }
+    if (scale == 0) {
+        for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+    } else {
+        const double p10 = P10D[scale <= 22 ? scale : 0];
+        for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i] / p10;
+    }
+#else
+    emit_f64_strip(src, n, scale, dst, 0, 0);
+#endif
+}
+
 /* The walk of the array from a level number to the next one that rests (value above 0), toward worse levels: in
    the replay's numbering that is upward on every side (end if none, also when k is end already). In the AVX2 pass
-   four levels at a time, and sixteen across a long run of empty levels. */
-static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end) {
+   four levels at a time (16 across empty runs); on ARM64 NEON two at a time (8 across empty runs). */
+static inline int64_t book_rest_above_isa(const int64_t *cur, int64_t k, int64_t end, int use_neon) {
 #if defined(AURA_X86) && defined(AURA_VARIANT)
+    (void)use_neon;
     if (k + 1 < end && cur[k + 1] > 0) return k + 1;
     k++;
     const __m256i z = _mm256_setzero_si256();
@@ -296,10 +361,65 @@ static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end
     }
     while (++k < end && cur[k] <= 0) {}
     return k < end ? k : end;
+#elif defined(AURA_ARM64)
+    if (use_neon) {
+        if (k + 1 < end && cur[k + 1] > 0) return k + 1;
+        k++;
+        const int64x2_t z = vdupq_n_s64(0);
+        while (k + 1 + 2 <= end) {
+            const uint64x2_t gt = vcgtq_s64(vld1q_s64(cur + k + 1), z);
+            if (vgetq_lane_u64(gt, 0) | vgetq_lane_u64(gt, 1))
+                return k + 1 + (vgetq_lane_u64(gt, 0) ? 0 : 1);
+            k += 2;
+            while (k + 1 + 8 <= end) {
+                const int64_t *q = cur + k + 1;
+                const uint64x2_t a = vcgtq_s64(vld1q_s64(q), z);
+                const uint64x2_t b = vcgtq_s64(vld1q_s64(q + 2), z);
+                const uint64x2_t c = vcgtq_s64(vld1q_s64(q + 4), z);
+                const uint64x2_t d = vcgtq_s64(vld1q_s64(q + 6), z);
+                const uint64x2_t any = vorrq_u64(vorrq_u64(a, b), vorrq_u64(c, d));
+                if (vmaxvq_u32(vreinterpretq_u32_u64(any))) break;
+                k += 8;
+            }
+        }
+        while (++k < end && cur[k] <= 0) {}
+        return k < end ? k : end;
+    }
+    do k++; while (k < end && cur[k] <= 0);
+    return k < end ? k : end;
 #else
+    (void)use_neon;
     do k++; while (k < end && cur[k] <= 0);
     return k < end ? k : end;
 #endif
+}
+
+static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end) {
+#if defined(AURA_ARM64)
+    return book_rest_above_isa(cur, k, end, isa() == ISA_NEON);
+#else
+    return book_rest_above_isa(cur, k, end, 0);
+#endif
+}
+
+/* First resting index >= k and < end from an L1-resident occupancy bitset (64 levels per load), or end if none */
+static inline int64_t book_occ_next(const uint64_t *occ, int64_t k, int64_t end) {
+    if (k >= end) return end;
+    int64_t w = k >> 6;
+    const int64_t wend = (end + 63) >> 6;
+    uint64_t bits = occ[w] & (~0ULL << (k & 63));
+    if (bits) {
+        const int64_t idx = (w << 6) + __builtin_ctzll(bits);
+        return idx < end ? idx : end;
+    }
+    for (w++; w < wend; w++) {
+        bits = occ[w];
+        if (bits) {
+            const int64_t idx = (w << 6) + __builtin_ctzll(bits);
+            return idx < end ? idx : end;
+        }
+    }
+    return end;
 }
 
 #define BOOK_IDX(idx, wide, k) ((wide) ? (int64_t)((const uint32_t *)(idx))[k] : (int64_t)((const uint16_t *)(idx))[k])
@@ -423,118 +543,270 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
     J->n_clr = nclr;
 }
 
-/* The depth view of one message (7.8), as whole numbers: the k best levels of each side, walked from its best level
-   number over the array (cost: the depth and the empty levels crossed in the block's own table). Group 0's
-   numbers are mirrored, so its price is tab[end0 - 1 - k]. */
-static inline void book_view(const BookJob *J, const int64_t *cur, int64_t best0, int64_t best1, int64_t end0,
-                             int64_t end1, int64_t m) {
-    const DepthSink *v = J->view;
-    const int32_t dk = v->depth_k, dcap = dk <= 64 ? dk : 64;
-    const int64_t base = (J->p_row0 + m) * dk;
-    int64_t *bp = (int64_t *)v->bid_px + base, *bq = (int64_t *)v->bid_qty + base;
-    int64_t *ap = (int64_t *)v->ask_px + base, *aq = (int64_t *)v->ask_qty + base;
-    const int64_t *tab0 = J->tab + end0 - 1; /* tab0[-k]: the price of mirrored level k of group 0 */
-    int64_t k = best0;
+/* Emit the top dcap resting levels of one side [start, end) into px_dst/qty_dst (int64 ticks or directly as double
+   when as_float, avoiding a second pass over the output). Uses the L1 occupancy bitset when present (64 empty levels
+   per load via ctzll). Returns the cutoff index `last`: index of the dcap-th resting level, or end - 1 if fewer than
+   dcap levels rest (so any update at n <= last on that side marks the side dirty). */
+static inline __attribute__((always_inline)) int64_t
+book_emit_side(const int64_t *tab, const double *tab_f64, const int64_t *cur, const uint64_t *occ, int64_t start,
+               int64_t end, int64_t end0, int32_t dcap, const int is_bid, const int as_float, uint8_t qty_scale,
+               const int use_neon, void *px_dst, void *qty_dst) {
+    int64_t lv[64], qt[64];
     int32_t d = 0;
-    for (; d < dcap && k < end0; d++) {
-        bp[d] = tab0[-k];
-        bq[d] = cur[k];
-        if (d + 1 < dcap) k = book_rest_above(cur, k, end0);
+    if (occ) {
+        if (start < end) {
+            int64_t w = start >> 6;
+            const int64_t wend = (end + 63) >> 6;
+            uint64_t bits = occ[w] & (~0ULL << (start & 63));
+            for (;;) {
+                while (bits) {
+                    const int64_t idx = (w << 6) + __builtin_ctzll(bits);
+                    if (idx >= end) goto collected;
+                    bits &= bits - 1;
+                    lv[d] = idx;
+                    qt[d] = cur[idx];
+                    if (++d == dcap) goto collected;
+                }
+                if (++w >= wend) break;
+                bits = occ[w];
+            }
+        }
+    collected:;
+    } else {
+        for (int64_t k = start; d < dcap && k < end;) {
+            lv[d] = k;
+            qt[d] = cur[k];
+            d++;
+            if (d < dcap) k = book_rest_above_isa(cur, k, end, use_neon);
+        }
     }
-    for (; d < dcap; d++) { bp[d] = INT64_MIN; bq[d] = 0; }
-    k = best1;
-    for (d = 0; d < dcap && k < end1; d++) {
-        ap[d] = J->tab[k];
-        aq[d] = cur[k];
-        if (d + 1 < dcap) k = book_rest_above(cur, k, end1);
+    if (!as_float) {
+        int64_t *px = (int64_t *)px_dst, *qy = (int64_t *)qty_dst;
+        if (d > 0) {
+            if (is_bid) {
+                const int64_t *t0 = tab + end0 - 1;
+                for (int32_t j = 0; j < d; j++) { px[j] = t0[-lv[j]]; qy[j] = qt[j]; }
+            } else {
+                for (int32_t j = 0; j < d; j++) { px[j] = tab[lv[j]]; qy[j] = qt[j]; }
+            }
+        }
+        for (int32_t j = d; j < dcap; j++) { px[j] = INT64_MIN; qy[j] = 0; }
+    } else {
+        double *px = (double *)px_dst, *qy = (double *)qty_dst;
+        if (d > 0) {
+            if (is_bid) {
+                const double *t0 = tab_f64 + end0 - 1;
+                for (int32_t j = 0; j < d; j++) px[j] = t0[-lv[j]];
+            } else {
+                for (int32_t j = 0; j < d; j++) px[j] = tab_f64[lv[j]];
+            }
+            book_f64_from_i64(qt, d, qty_scale, qy);
+        }
+        for (int32_t j = d; j < dcap; j++) { px[j] = NAN; qy[j] = 0.0; }
     }
-    for (; d < dcap; d++) { ap[d] = INT64_MIN; aq[d] = 0; }
+    return (d == dcap) ? lv[dcap - 1] : (end - 1);
 }
 
-/* One row of pass 2: the store, the best of each side by a select, the one rare branch when the row empties a best
-   level (the walk upward). b0 is the lowest resting number of [0, end0), b1 of [off1, end1). */
-#define BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1)                                                               \
-    do {                                                                                                            \
-        (bk)[n] = (v);                                                                                              \
-        const int r_ = (v) > 0;                                                                                     \
-        b0 = (r_ & ((n) < b0)) ? (n) : b0; /* b0 <= end0 <= any number of group 1 */                               \
-        b1 = (r_ & ((n) >= (off1)) & ((n) < b1)) ? (n) : b1;                                                        \
-        if (__builtin_expect((!r_) & (((n) == b0) | ((n) == b1)), 0)) {                                             \
-            if ((n) == b0 && (n) < (end0)) b0 = book_rest_above(bk, b0, end0);                                     \
-            if ((n) == b1 && (n) < (end1)) b1 = book_rest_above(bk, b1, end1);                                     \
-        }                                                                                                           \
+#define BOOK_OCC_SET(occ, n, r_)                                                                                       \
+    do {                                                                                                               \
+        if (occ) {                                                                                                     \
+            const uint64_t bit_ = 1ULL << ((n) & 63);                                                                  \
+            uint64_t *ow_ = &(occ)[(n) >> 6];                                                                          \
+            *ow_ = (*ow_ & ~bit_) | ((r_) ? bit_ : 0ULL);                                                              \
+        }                                                                                                              \
     } while (0)
 
-/* Pass 2: the arrays applied message by message, each message one batch (fixed length 8 in the AVX2 pass: the rows
-   past the message's end write to the spare level T, so the loop has no data-dependent exit). The batch check (K):
-   when no row of the batch puts size below its side's best or empties a best level, the best levels cannot change
-   inside the batch, and the rows are plain stores; otherwise the rows go one by one with the best kept per row. */
+/* One row of pass 2: the store, occupancy bit, dirty cutoff flags, best of each side by select, and rare best walk. */
+#define BOOK_STEP_V(bk, occ, n, v, b0, b1, end0, off1, end1, last0, last1, bd, ad, use_neon)                           \
+    do {                                                                                                               \
+        (bk)[n] = (v);                                                                                                 \
+        const int r_ = (v) > 0;                                                                                        \
+        BOOK_OCC_SET(occ, n, r_);                                                                                      \
+        (bd) |= ((n) <= (last0));                                                                                      \
+        (ad) |= ((n) >= (off1)) & ((n) <= (last1));                                                                    \
+        b0 = (r_ & ((n) < b0)) ? (n) : b0; /* b0 <= end0 <= any number of group 1 */                                   \
+        b1 = (r_ & ((n) >= (off1)) & ((n) < b1)) ? (n) : b1;                                                           \
+        if (__builtin_expect((!r_) & (((n) == b0) | ((n) == b1)), 0)) {                                                \
+            if ((n) == b0 && (n) < (end0))                                                                             \
+                b0 = (occ) ? book_occ_next((occ), b0 + 1, end0) : book_rest_above_isa((bk), b0, end0, (use_neon));     \
+            if ((n) == b1 && (n) < (end1))                                                                             \
+                b1 = (occ) ? book_occ_next((occ), b1 + 1, end1) : book_rest_above_isa((bk), b1, end1, (use_neon));     \
+        }                                                                                                              \
+    } while (0)
+
+/* Pass 2: the arrays applied message by message with dirty-side cutoff tracking (untouched sides memcpy from m - 1),
+   L1 occupancy bitset for sparse/deep walks, direct float64 emission when as_float, and AVX2/NEON batch checks
+   (skipping batch setup and dummy stores for short messages cm < 4). */
 static inline __attribute__((always_inline)) void book_apply_view_t(BookJob *J, const int wide) {
     const LevelLayout *L = J->L;
+    const DepthSink *v = J->view;
+    const int32_t dk = v->depth_k, dcap = dk <= 64 ? dk : 64;
+    const int as_float = v->as_float != 0;
+    const uint8_t qty_scale = J->qty_scale;
     const int64_t T = L->T, end0 = L->cnt[0];
     const int64_t off1 = L->off[1], end1 = L->off[1] + L->cnt[1];
     const int64_t *sz = J->sout[0] ? J->sout[0] : J->sres[0];
     int64_t *bk = J->bk;
     bk[T] = 0;
-    int64_t b0 = end0 > 0 && bk[0] > 0 ? 0 : book_rest_above(bk, 0, end0);
-    int64_t b1 = off1 < end1 && bk[off1] > 0 ? off1 : book_rest_above(bk, off1, end1);
-    if (end0 == 0) b0 = 0;
+    const int use_neon = isa() == ISA_NEON;
+    (void)use_neon;
+    uint64_t occ_stack[1025];
+    uint64_t *occ_heap = NULL, *occ = NULL;
+    if (T > 0 && (dcap >= 8 || T > 2 * (int64_t)dcap)) {
+        const int64_t nwords = (T + 63) >> 6;
+        if (nwords <= 1024) {
+            occ = occ_stack;
+            memset(occ, 0, (size_t)nwords * sizeof(uint64_t));
+        } else {
+            occ_heap = (uint64_t *)calloc((size_t)nwords, sizeof(uint64_t));
+            occ = occ_heap;
+        }
+        if (occ) {
+            for (int64_t n = 0; n < T; n++)
+                if (bk[n] > 0) occ[n >> 6] |= 1ULL << (n & 63);
+        }
+    }
+    int64_t b0 = occ ? book_occ_next(occ, 0, end0)
+                     : (end0 > 0 && bk[0] > 0 ? 0 : (end0 > 0 ? book_rest_above_isa(bk, 0, end0, use_neon) : 0));
+    int64_t b1 = occ ? book_occ_next(occ, off1, end1)
+                     : (off1 < end1 && bk[off1] > 0 ? off1 : book_rest_above_isa(bk, off1, end1, use_neon));
+    int64_t last0 = end0 - 1, last1 = end1 - 1;
+    int bid_dirty = 1, ask_dirty = 1; /* message 0 always writes both sides */
     int64_t pos = 0, ci = 0;
 #if defined(AURA_X86) && defined(AURA_VARIANT)
     const __m256i iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), z = _mm256_setzero_si256();
     const __m256i vend0 = _mm256_set1_epi32((int)(end0 - 1));
+#elif defined(AURA_ARM64)
+    const int64x2_t z64 = vdupq_n_s64(0);
+    const uint32x4_t vend0_u32 = vdupq_n_u32((uint32_t)end0);
 #endif
     for (int64_t m = 0; m < J->n_parent; m++) {
         const int64_t cm = J->mrows[m];
 #if defined(AURA_X86) && defined(AURA_VARIANT)
-        for (int64_t c0 = pos; c0 < pos + cm; c0 += 8) {
-            const int64_t cn = pos + cm - c0 < 8 ? pos + cm - c0 : 8; /* rows of this batch */
-            if (__builtin_expect(c0 + 8 > J->n_child, 0)) { /* the block's last rows: 8 are not readable */
-                for (int64_t i = c0; i < c0 + cn; i++) {
-                    const int64_t n = BOOK_IDX(J->idx, wide, i), v = sz[i];
-                    BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1);
-                }
-                continue;
+        if (cm < 4) {
+            for (int64_t i = pos; i < pos + cm; i++) {
+                const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+                BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
             }
-            /* the batch check against the best levels at the batch's start (lanes past cn masked) */
-            __m256i x = wide ? _mm256_loadu_si256((const __m256i *)((const uint32_t *)J->idx + c0))
-                             : _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)((const uint16_t *)J->idx + c0)));
-            __m256i ra = _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)(sz + c0)), z);
-            __m256i rb = _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)(sz + c0 + 4)), z);
-            __m256i rs = _mm256_permute4x64_epi64(_mm256_packs_epi32(ra, rb), 0xD8); /* 8 x 32 in row order */
-            __m256i live = _mm256_cmpgt_epi32(_mm256_set1_epi32((int)cn), iota);
-            __m256i cur = _mm256_blendv_epi8(_mm256_set1_epi32((int)b0), _mm256_set1_epi32((int)b1),
-                                             _mm256_cmpgt_epi32(x, vend0));
-            __m256i hit = _mm256_or_si256(_mm256_and_si256(rs, _mm256_cmpgt_epi32(cur, x)),
-                                          _mm256_andnot_si256(rs, _mm256_cmpeq_epi32(cur, x)));
-            if (__builtin_expect(_mm256_testz_si256(hit, live), 1)) {
-                for (int j = 0; j < 8; j++) {
-                    const int64_t n = j < cn ? BOOK_IDX(J->idx, wide, c0 + j) : T;
-                    bk[n] = sz[c0 + j];
+        } else {
+            for (int64_t c0 = pos; c0 < pos + cm; c0 += 8) {
+                const int64_t cn = pos + cm - c0 < 8 ? pos + cm - c0 : 8;
+                if (__builtin_expect(c0 + 8 > J->n_child, 0)) {
+                    for (int64_t i = c0; i < c0 + cn; i++) {
+                        const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+                        BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
+                    }
+                    continue;
                 }
-            } else {
-                for (int64_t i = c0; i < c0 + cn; i++) {
-                    const int64_t n = BOOK_IDX(J->idx, wide, i), v = sz[i];
-                    BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1);
+                __m256i x = wide ? _mm256_loadu_si256((const __m256i *)((const uint32_t *)J->idx + c0))
+                                 : _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)((const uint16_t *)J->idx + c0)));
+                __m256i ra = _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)(sz + c0)), z);
+                __m256i rb = _mm256_cmpgt_epi64(_mm256_loadu_si256((const __m256i *)(sz + c0 + 4)), z);
+                __m256i rs = _mm256_permute4x64_epi64(_mm256_packs_epi32(ra, rb), 0xD8);
+                __m256i live = _mm256_cmpgt_epi32(_mm256_set1_epi32((int)cn), iota);
+                __m256i cur = _mm256_blendv_epi8(_mm256_set1_epi32((int)b0), _mm256_set1_epi32((int)b1),
+                                                 _mm256_cmpgt_epi32(x, vend0));
+                __m256i hit = _mm256_or_si256(_mm256_and_si256(rs, _mm256_cmpgt_epi32(cur, x)),
+                                              _mm256_andnot_si256(rs, _mm256_cmpeq_epi32(cur, x)));
+                if (__builtin_expect(_mm256_testz_si256(hit, live), 1)) {
+                    for (int64_t j = 0; j < cn; j++) {
+                        const int64_t n = BOOK_IDX(J->idx, wide, c0 + j), vv = sz[c0 + j];
+                        bk[n] = vv;
+                        BOOK_OCC_SET(occ, n, vv > 0);
+                        bid_dirty |= (n <= last0);
+                        ask_dirty |= (n >= off1) & (n <= last1);
+                    }
+                } else {
+                    for (int64_t i = c0; i < c0 + cn; i++) {
+                        const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+                        BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
+                    }
+                }
+            }
+        }
+#elif defined(AURA_ARM64)
+        if (!use_neon || cm < 4) {
+            for (int64_t i = pos; i < pos + cm; i++) {
+                const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+                BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
+            }
+        } else {
+            for (int64_t c0 = pos; c0 < pos + cm; c0 += 4) {
+                const int64_t cn = pos + cm - c0 < 4 ? pos + cm - c0 : 4;
+                if (__builtin_expect(c0 + 4 > J->n_child, 0)) {
+                    for (int64_t i = c0; i < c0 + cn; i++) {
+                        const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+                        BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
+                    }
+                    continue;
+                }
+                const uint32x4_t x = wide ? vld1q_u32((const uint32_t *)J->idx + c0)
+                                          : vmovl_u16(vld1_u16((const uint16_t *)J->idx + c0));
+                const uint64x2_t ra = vcgtq_s64(vld1q_s64(sz + c0), z64);
+                const uint64x2_t rb = vcgtq_s64(vld1q_s64(sz + c0 + 2), z64);
+                const uint32x4_t rs = vmovn_high_u64(vmovn_u64(ra), rb);
+                const uint32x4_t live = vld1q_u32(FUSED_MASK8 + 8 - (int)cn);
+                const uint32x4_t cur = vbslq_u32(vcgeq_u32(x, vend0_u32), vdupq_n_u32((uint32_t)b1), vdupq_n_u32((uint32_t)b0));
+                const uint32x4_t hit = vorrq_u32(vandq_u32(rs, vcltq_u32(x, cur)), vbicq_u32(vceqq_u32(x, cur), rs));
+                if (__builtin_expect(vmaxvq_u32(vandq_u32(hit, live)) == 0, 1)) {
+                    for (int64_t j = 0; j < cn; j++) {
+                        const int64_t n = BOOK_IDX(J->idx, wide, c0 + j), vv = sz[c0 + j];
+                        bk[n] = vv;
+                        BOOK_OCC_SET(occ, n, vv > 0);
+                        bid_dirty |= (n <= last0);
+                        ask_dirty |= (n >= off1) & (n <= last1);
+                    }
+                } else {
+                    for (int64_t i = c0; i < c0 + cn; i++) {
+                        const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+                        BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
+                    }
                 }
             }
         }
 #else
         for (int64_t i = pos; i < pos + cm; i++) {
-            const int64_t n = BOOK_IDX(J->idx, wide, i), v = sz[i];
-            BOOK_STEP(bk, n, v, b0, b1, end0, off1, end1);
+            const int64_t n = BOOK_IDX(J->idx, wide, i), vv = sz[i];
+            BOOK_STEP_V(bk, occ, n, vv, b0, b1, end0, off1, end1, last0, last1, bid_dirty, ask_dirty, use_neon);
         }
 #endif
         if (__builtin_expect(ci < J->n_clr && J->clr[2 * ci] == (uint32_t)m, 0)) {
             /* the levels this snapshot message cleared (pass 1's list) */
-            for (; ci < J->n_clr && J->clr[2 * ci] == (uint32_t)m; ci++) bk[J->clr[2 * ci + 1]] = 0;
-            if (b0 < end0 && bk[b0] <= 0) b0 = book_rest_above(bk, b0, end0);
-            if (b1 < end1 && bk[b1] <= 0) b1 = book_rest_above(bk, b1, end1);
+            for (; ci < J->n_clr && J->clr[2 * ci] == (uint32_t)m; ci++) {
+                const int64_t c = (int64_t)J->clr[2 * ci + 1];
+                bk[c] = 0;
+                if (occ) occ[c >> 6] &= ~(1ULL << (c & 63));
+                bid_dirty |= (c <= last0);
+                ask_dirty |= (c >= off1) & (c <= last1);
+            }
+            if (b0 < end0 && bk[b0] <= 0)
+                b0 = occ ? book_occ_next(occ, b0 + 1, end0) : book_rest_above_isa(bk, b0, end0, use_neon);
+            if (b1 < end1 && bk[b1] <= 0)
+                b1 = occ ? book_occ_next(occ, b1 + 1, end1) : book_rest_above_isa(bk, b1, end1, use_neon);
         }
-        book_view(J, bk, b0, b1, end0, end1, m);
+        const int64_t base = (J->p_row0 + m) * dk;
+        uint8_t *bp = (uint8_t *)v->bid_px + 8 * base, *bq = (uint8_t *)v->bid_qty + 8 * base;
+        uint8_t *ap = (uint8_t *)v->ask_px + 8 * base, *aq = (uint8_t *)v->ask_qty + 8 * base;
+        if (bid_dirty) {
+            last0 = book_emit_side(J->tab, J->tab_f64, bk, occ, b0, end0, end0, dcap, 1, as_float, qty_scale, use_neon, bp, bq);
+        } else {
+            memcpy(bp, bp - 8 * dk, (size_t)dcap * 8);
+            memcpy(bq, bq - 8 * dk, (size_t)dcap * 8);
+        }
+        if (ask_dirty) {
+            last1 = book_emit_side(J->tab, J->tab_f64, bk, occ, b1, end1, end0, dcap, 0, as_float, qty_scale, use_neon, ap, aq);
+        } else {
+            memcpy(ap, ap - 8 * dk, (size_t)dcap * 8);
+            memcpy(aq, aq - 8 * dk, (size_t)dcap * 8);
+        }
+        bid_dirty = 0;
+        ask_dirty = 0;
         pos += cm;
     }
+    free(occ_heap);
 }
+#undef BOOK_OCC_SET
+#undef BOOK_STEP_V
 
 /* ---- Replay arrays: the apply with the best bid and ask after every row (docs/replay.md) ---------------------
    A block's arrays: per row an index (the price level number in the replay's numbering, 16 or 32 bits) and a size
@@ -577,11 +849,44 @@ static inline __attribute__((always_inline)) int64_t rarr_above(const RArr *A, c
         }
     }
     return book_rest_above((const int64_t *)A->bk, k, end);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) {
+        if (vw == 32) {
+            const uint32_t *bk = (const uint32_t *)A->bk;
+            const uint32x4_t zero = vdupq_n_u32(0);
+            const uint32x4_t w4 = {1u, 2u, 4u, 8u};
+            for (;;) {
+                const int64_t lim = end - k - 1;
+                if (lim <= 0) return end;
+                const uint32x4_t nz = vcgtq_u32(vld1q_u32(bk + k + 1), zero);
+                unsigned msk = (unsigned)vaddvq_u32(vandq_u32(nz, w4));
+                msk &= lim >= 4 ? 0xFu : ((1u << lim) - 1u);
+                if (__builtin_expect(msk != 0, 1)) return k + 1 + __builtin_ctz(msk);
+                k += 4;
+                while (k + 1 + 16 <= end) {
+                    const uint32_t *q = bk + k + 1;
+                    const uint32x4_t any = vorrq_u32(vorrq_u32(vld1q_u32(q), vld1q_u32(q + 4)),
+                                                     vorrq_u32(vld1q_u32(q + 8), vld1q_u32(q + 12)));
+                    if (vmaxvq_u32(any)) break;
+                    k += 16;
+                }
+            }
+        }
+        return book_rest_above_isa((const int64_t *)A->bk, k, end, 1);
+    }
+    if (vw == 64) return book_rest_above_isa((const int64_t *)A->bk, k, end, 0);
+    do k++; while (k < end && RA_BK(A, vw, k) <= 0);
+    return k < end ? k : end;
 #else
     if (vw == 64) return book_rest_above((const int64_t *)A->bk, k, end);
     do k++; while (k < end && RA_BK(A, vw, k) <= 0);
     return k < end ? k : end;
 #endif
+}
+
+/* Non-inline entry for reader.c's aura_replay_book_top to walk with the active SIMD variant */
+static int64_t rarr_above_call(const RArr *A, int vw, int64_t k, int64_t end) {
+    return vw == 32 ? rarr_above(A, 32, k, end) : rarr_above(A, 64, k, end);
 }
 
 /* After clears (which only empty levels): a best that emptied walks upward from where it was */
@@ -1537,27 +1842,55 @@ static int rarr_narrow(const int64_t *v, int64_t n, uint32_t *o) {
 
 /* The depth-1 view on the replay arrays: the rows applied a strip at a time with the best after every row, and each
    message's view taken from its last row (or from the book itself for a message with no rows, and after the
-   clears of a snapshot message). A strip ends early at a message with clears. */
+   clears of a snapshot message). A strip ends early at a message with clears (cm/cend cached across strips: O(n_parent)).
+   When v->as_float, emits double prices directly from J->tab_f64 and converts quantities per strip in L1 via
+   book_f64_from_i64, eliminating the second full-output pass. */
 #define RA_STRIP 2048 /* the strip length of the reader (rows): the per-row outputs of a strip stay in L1 */
 static void book_view1_arrays(BookJob *J, RArr *A) {
     const DepthSink *v = J->view;
-    int64_t *bp = (int64_t *)v->bid_px + J->p_row0, *bq = (int64_t *)v->bid_qty + J->p_row0;
-    int64_t *ap = (int64_t *)v->ask_px + J->p_row0, *aq = (int64_t *)v->ask_qty + J->p_row0;
+    const int as_float = v->as_float != 0;
     const int64_t nb = A->nb, nt = A->nt;
-    const int64_t *tab0 = J->tab + nb - 1;
+    const int64_t *tab0 = nb > 0 ? J->tab + nb - 1 : NULL;
+    const double *tab_f64 = J->tab_f64;
+    const double *tab0_f64 = (tab_f64 && nb > 0) ? tab_f64 + nb - 1 : NULL;
+    int64_t *bp64 = (int64_t *)v->bid_px + J->p_row0, *bq64 = (int64_t *)v->bid_qty + J->p_row0;
+    int64_t *ap64 = (int64_t *)v->ask_px + J->p_row0, *aq64 = (int64_t *)v->ask_qty + J->p_row0;
+    double *bp_f = (double *)v->bid_px + J->p_row0, *bq_f = (double *)v->bid_qty + J->p_row0;
+    double *ap_f = (double *)v->ask_px + J->p_row0, *aq_f = (double *)v->ask_qty + J->p_row0;
     uint32_t ob[RA_STRIP], oa[RA_STRIP];
     int64_t oq0[RA_STRIP], oq1[RA_STRIP]; /* room for either width */
+    int64_t tbq[RA_STRIP], taq[RA_STRIP]; /* L1-resident batch for as_float quantity conversion */
+    int64_t batch_m0 = 0, batch_n = 0;
     int64_t s = 0, m = 0, ci = 0, mend = 0;
+    int64_t cm = -1, cend = 0, ck = 0;
+    if (ci < J->n_clr) {
+        cm = J->clr[2 * ci];
+        while (ck <= cm) cend += J->mrows[ck++];
+    }
+#define BV1_EMIT(M, B0, B1, Q0, Q1)                                                                                    \
+    do {                                                                                                               \
+        if (!as_float) {                                                                                               \
+            bp64[M] = (B0) < nb ? tab0[-(B0)] : INT64_MIN;                                                             \
+            bq64[M] = (B0) < nb ? (Q0) : 0;                                                                            \
+            ap64[M] = (B1) < nt ? J->tab[B1] : INT64_MIN;                                                              \
+            aq64[M] = (B1) < nt ? (Q1) : 0;                                                                            \
+        } else {                                                                                                       \
+            bp_f[M] = (B0) < nb ? tab0_f64[-(B0)] : NAN;                                                               \
+            ap_f[M] = (B1) < nt ? tab_f64[B1] : NAN;                                                                   \
+            tbq[batch_n] = (B0) < nb ? (Q0) : 0;                                                                       \
+            taq[batch_n] = (B1) < nt ? (Q1) : 0;                                                                       \
+            if (++batch_n == RA_STRIP) {                                                                               \
+                book_f64_from_i64(tbq, batch_n, J->qty_scale, bq_f + batch_m0);                                        \
+                book_f64_from_i64(taq, batch_n, J->qty_scale, aq_f + batch_m0);                                        \
+                batch_m0 += batch_n;                                                                                   \
+                batch_n = 0;                                                                                           \
+            }                                                                                                          \
+        }                                                                                                              \
+    } while (0)
     while (m < J->n_parent) {
         /* the strip [s, e): to the end of the next message with clears, at most RA_STRIP rows */
         int64_t e = s + RA_STRIP < J->n_child ? s + RA_STRIP : J->n_child;
-        int64_t cm = -1, cend = 0;
-        if (ci < J->n_clr) {
-            cm = J->clr[2 * ci];
-            cend = mend;
-            for (int64_t k = m; k <= cm; k++) cend += J->mrows[k];
-            if (cend < e) e = cend;
-        }
+        if (cm >= 0 && cend < e) e = cend;
         const int64_t sb0 = A->b0, sb1 = A->b1, sq0 = A->q0, sq1 = A->q1; /* the book at s */
         if (e > s) rarr_rows(A, s, e, ob, oa, oq0, oq1);
         /* the messages that end in (s, e], or at s with no rows */
@@ -1571,8 +1904,7 @@ static void book_view1_arrays(BookJob *J, RArr *A) {
                 q0 = A->vw == 32 ? (int64_t)((uint32_t *)oq0)[k] : oq0[k];
                 q1 = A->vw == 32 ? (int64_t)((uint32_t *)oq1)[k] : oq1[k];
             } else { b0 = sb0; b1 = sb1; q0 = sq0; q1 = sq1; }
-            bp[m] = b0 < nb ? tab0[-b0] : INT64_MIN; bq[m] = b0 < nb ? q0 : 0;
-            ap[m] = b1 < nt ? J->tab[b1] : INT64_MIN; aq[m] = b1 < nt ? q1 : 0;
+            BV1_EMIT(m, b0, b1, q0, q1);
             m++;
         }
         if (m == cm && mend + J->mrows[m] == e) {
@@ -1586,12 +1918,22 @@ static void book_view1_arrays(BookJob *J, RArr *A) {
             if (A->vw == 32) rarr_refix(A, 32);
             else rarr_refix(A, 64);
             mend += J->mrows[m];
-            bp[m] = A->b0 < nb ? tab0[-A->b0] : INT64_MIN; bq[m] = A->b0 < nb ? A->q0 : 0;
-            ap[m] = A->b1 < nt ? J->tab[A->b1] : INT64_MIN; aq[m] = A->b1 < nt ? A->q1 : 0;
+            BV1_EMIT(m, A->b0, A->b1, A->q0, A->q1);
             m++;
+            if (ci < J->n_clr) {
+                cm = J->clr[2 * ci];
+                while (ck <= cm) cend += J->mrows[ck++];
+            } else {
+                cm = -1;
+            }
         }
         s = e;
     }
+    if (as_float && batch_n > 0) {
+        book_f64_from_i64(tbq, batch_n, J->qty_scale, bq_f + batch_m0);
+        book_f64_from_i64(taq, batch_n, J->qty_scale, aq_f + batch_m0);
+    }
+#undef BV1_EMIT
 }
 
 /* The block's replay arrays into the read's result (aura_file_read_replay): one allocation per block, the sizes and
@@ -1781,25 +2123,6 @@ static int book_replay(BookJob *J) {
     return 0;
 }
 
-/* The depth view's doubles (7.8), a column at a time after the replay: prices over 10^scale of the LADDER column
-   (NaN for a missing level), quantities over 10^scale of the first STATE column; the division gives the exact
-   double, in place of the whole numbers the replay wrote */
-static void book_view_f64(const DepthSink *v, int64_t m0, int64_t nm, double p10_px, double p10_qt) {
-    const int64_t a = m0 * v->depth_k, b = (m0 + nm) * v->depth_k;
-    void *cols[4] = {v->bid_px, v->bid_qty, v->ask_px, v->ask_qty};
-    for (int c = 0; c < 4; c++) {
-        uint8_t *x = (uint8_t *)cols[c];
-        const int is_px = (c & 1) == 0;
-        const double d = is_px ? p10_px : p10_qt;
-        for (int64_t k = a; k < b; k++) {
-            int64_t t;
-            memcpy(&t, x + 8 * k, 8);
-            double y = (is_px && t == INT64_MIN) ? NAN : (double)t / d;
-            memcpy(x + 8 * k, &y, 8);
-        }
-    }
-}
-
 /* One group run of mode 2 (lead_run8): level number p0 on row 0, then each row one plus its residual past the one
    before, negated by nm (all ones) for a falling side. Writes 8 rows whatever cnt is (the caller has
    room) and loops past 8; r has 8 readable items. */
@@ -1954,13 +2277,6 @@ book_lvl_lead_t(const AuraSchema *s, const LevelLayout *L, const int64_t *res, i
    [0, T), T < 2^31, the next one's true value is within 2^31 of it, and the 32-bit value in range is the true value.
    res has 8 readable items past n_child (0); e room for n_child + 9 uint32s; idx room for n_child + 16 entries.
    -1: damaged. */
-#ifndef AURA_VARIANT
-/* Lane masks for 0..8 live lanes: FUSED_MASK8 + 8 - rem has `rem` all-ones followed by zeros */
-static const uint32_t FUSED_MASK8[16] = {
-    ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
-    0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u
-};
-#endif
 
 static inline __attribute__((always_inline)) uint32_t book_fused_sel(uint32_t lead, int64_t c, uint32_t f) {
     /* a select, not a branch (groups empty at random); the compilers turn the plain form into a branch here */

@@ -1023,12 +1023,22 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 J.sout[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
             }
             if (!J.sres[0]) goto fail;
-            if (book_replay(&J) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
             if (depth_view && dsink->as_float) {
                 int px_scale = s->columns[ladder_column].scale, qty_scale = s->columns[state_columns[0]].scale;
-                book_view_f64(dsink, p_row0, n_parent, P10D[px_scale <= 22 ? px_scale : 0],
-                              P10D[qty_scale <= 22 ? qty_scale : 0]);
+                uint8_t eff_px = (uint8_t)(px_scale <= 22 ? px_scale : 0);
+                J.qty_scale = (uint8_t)(qty_scale <= 22 ? qty_scale : 0);
+                if (lay.T > 0) {
+                    if (ws->tab_f64_cap < lay.T) {
+                        double *tp = (double *)realloc(ws->lvl_tab_f64, sizeof(double) * (size_t)lay.T);
+                        if (!tp) { rc = AURA_ERR_NOMEM; goto fail; }
+                        ws->lvl_tab_f64 = tp;
+                        ws->tab_f64_cap = lay.T;
+                    }
+                    book_f64_from_i64(ws->lvl_tab, lay.T, eff_px, ws->lvl_tab_f64);
+                    J.tab_f64 = ws->lvl_tab_f64;
+                }
             }
+            if (book_replay(&J) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
         }
     }
 

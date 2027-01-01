@@ -681,7 +681,15 @@ void aura_replay_values_at(const AuraReplayBlock *o, int32_t value, const int32_
 #if defined(AURA_X86)
 AURA_TGT_AVX2_PASS static void rarr_rows_avx2_pass(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
                                                    void *oq0, void *oq1);
+AURA_TGT_AVX2_PASS static int64_t rarr_above_call_avx2_pass(const RArr *A, int vw, int64_t k, int64_t end);
 #endif
+static inline int64_t rarr_above_isa(const RArr *A, int avx2, int vw, int64_t k, int64_t end) {
+#if defined(AURA_X86)
+    if (avx2) return rarr_above_call_avx2_pass(A, vw, k, end);
+#endif
+    (void)avx2;
+    return rarr_above_call(A, vw, k, end);
+}
 static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
                           void *oq1) {
 #if defined(AURA_X86)
@@ -1021,7 +1029,10 @@ int aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_pr
         for (; d < depth && k < end; d++) {
             px[d] = o->price[k];
             qt[d] = RB_SIZE(k);
-            do k++; while (k < end && RB_SIZE(k) <= 0);
+            if (d + 1 < depth) {
+                if (!vals) k = rarr_above_isa(A, b->avx2, A->vw, k, end);
+                else k = rsrc_above(S, S->vw, k, end);
+            }
         }
         for (; d < depth; d++) { px[d] = INT64_MIN; qt[d] = 0; }
     }
