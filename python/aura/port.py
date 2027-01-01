@@ -21,10 +21,10 @@ import numpy as np
 
 REVERT_ATTACHMENT = "source.revert"
 _SRVT_MAGIC = b"SRVT"
-_SRVT_V1 = 1
-_SRVT_ACAN2 = 2  # of a columnar source: held to its ACAN2 hash, not ACAN1
+_SRVT_VERSION = 1
 _FLAG_HAS_OUTER = 0x01
 _FLAG_CANONICAL_ONLY = 0x02
+_NOTICE = "ported by a later release of aura: revert this file with that one"
 
 KIND_CSV = 1
 KIND_JSON_FLAT = 2
@@ -117,7 +117,7 @@ def _encode_envelope(
 ) -> bytes:
     out = bytearray()
     out.extend(_SRVT_MAGIC)
-    out.append(_SRVT_ACAN2 if canonical_only else _SRVT_V1)
+    out.append(_SRVT_VERSION)
     out.append(source_kind)
     out.append(outer_kind)
     flags = (
@@ -140,10 +140,9 @@ def _decode_envelope(data: bytes) -> dict[str, Any]:
     mv = memoryview(data)
     if len(mv) < 48 or bytes(mv[:4]) != _SRVT_MAGIC:
         raise ValueError("invalid source.revert magic")
+    if mv[4] != _SRVT_VERSION:
+        raise ValueError(f"unsupported source.revert version {mv[4]}")
     source_kind, outer_kind, flags = mv[5], mv[6], mv[7]
-    canonical = source_kind == KIND_COLUMNAR and flags & _FLAG_CANONICAL_ONLY
-    if mv[4] != _SRVT_V1 and not (mv[4] == _SRVT_ACAN2 and canonical):
-        raise ValueError(f"unsupported source.revert version {mv[4]} of kind {source_kind}")
     payload_sha256 = bytes(mv[8:40])
     payload_bytes = struct.unpack_from("<Q", mv, 40)[0]
     pos = 48
@@ -162,7 +161,6 @@ def _decode_envelope(data: bytes) -> dict[str, Any]:
     if pos != len(mv):
         raise ValueError("trailing bytes in source.revert")
     return {
-        "version": mv[4],
         "source_kind": source_kind,
         "outer_kind": outer_kind,
         "canonical_only": bool(flags & _FLAG_CANONICAL_ONLY),
@@ -363,7 +361,7 @@ def _hash_kv_meta(h: Any, meta: dict[bytes, bytes] | None) -> None:
 
 
 def canonical_content_hash(table: Any) -> bytes:
-    """Compute the `ACAN1` SHA-256 canonical content hash of a PyArrow Table: what files of `source.revert` version 1
+    """Compute the `ACAN1` SHA-256 canonical content hash of a PyArrow Table: what files with a recipe of version 1
     record. `aura.content_hash` is the one of version 2."""
     import pyarrow as pa
 
@@ -935,16 +933,19 @@ def _port_columnar_py(
     from .content_hash import content_hash
 
     acan = content_hash(tbl)
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, tbl.schema):
-        pass
-    schema_ipc = sink.getvalue().to_pybytes()
-
-    rec = bytearray()
-    _write_bytes(rec, orig_fmt.encode("utf-8"))
-    rec.extend(orig_sha)
-    rec.extend(struct.pack("<Q", len(payload)))
-    _write_bytes(rec, schema_ipc)
+    # the releases before this one decode the recipe of version 1, and refuse the type in its schema by name
+    notice = pa.schema([("notice", pa.struct([(_NOTICE, pa.null())]))])
+    recipes = []
+    for schema in (notice, tbl.schema):
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, schema):
+            pass
+        rec = bytearray()
+        _write_bytes(rec, orig_fmt.encode("utf-8"))
+        rec.extend(orig_sha)
+        rec.extend(struct.pack("<Q", len(payload)))
+        _write_bytes(rec, sink.getvalue().to_pybytes())
+        recipes.append(bytes(rec))
 
     att = _encode_envelope(
         source_kind=KIND_COLUMNAR,
@@ -955,8 +956,8 @@ def _port_columnar_py(
         outer_sha256=None,
         outer_bytes=None,
         inner_name=None,
-        recipe=bytes(rec),
-        exceptions=b"",
+        recipe=recipes[0],
+        exceptions=recipes[1],
     )
     meta = {
         "source.kind": orig_fmt.encode("utf-8"),
@@ -1001,7 +1002,8 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
         raw_att = aura_mod.read_attachment(aura_src, REVERT_ATTACHMENT)
         env = _decode_envelope(raw_att)
         if env["source_kind"] == KIND_COLUMNAR:
-            mv = memoryview(env["recipe"])
+            # version 2 has its recipe behind that of version 1, which holds only the notice, and another hash
+            mv = memoryview(env["exceptions"] or env["recipe"])
             _, pos = _read_bytes(mv, 0)
             pos += 32 + 8
             schema_ipc, pos = _read_bytes(mv, pos)
@@ -1010,7 +1012,7 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
                                           "`aura revert` command")
             saved_schema = pa.ipc.open_stream(io.BytesIO(schema_ipc)).schema
             saved_acan = env["payload_sha256"]
-            of = canonical_content_hash if env["version"] == _SRVT_V1 else content_hash
+            of = content_hash if env["exceptions"] else canonical_content_hash
     except KeyError:
         pass
     tbl = aura_mod.read(aura_src, as_arrow=True)
@@ -1394,6 +1396,13 @@ def _revert_arrow_ipc_py(tbl: Any, env: dict[str, Any]) -> bytes:
 # ================================================================================================
 
 
+def _refuse_itself(src: Any, dst: Any) -> None:
+    if dst is None or isinstance(src, (bytes, bytearray, memoryview)) or not os.path.exists(dst):
+        return
+    if os.path.samefile(src, dst):
+        raise ValueError(f"the output {os.fspath(dst)!r} is the input itself")
+
+
 def port(
     src: str | os.PathLike[str] | bytes,
     dst: str | os.PathLike[str] | None = None,
@@ -1416,6 +1425,7 @@ def port(
         hint = name_hint
     else:
         p = Path(src)
+        _refuse_itself(p, dst)
         raw = p.read_bytes()
         hint = name_hint or str(p)
 
@@ -1484,6 +1494,7 @@ def revert(
     """
     import aura as aura_mod
 
+    _refuse_itself(src, dst)
     if to is not None:
         out_bytes, rep = _revert_columnar_py(src, to, verify, aura_mod)
     else:

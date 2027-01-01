@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import importlib
 import io
 import os
 import subprocess
@@ -185,13 +186,37 @@ def test_python_reverts_files_of_version_1(tmp_path: Path) -> None:
     assert rep["verified"] and rep["sha256"].encode() == aura.info(old)["metadata"]["source.canonical_sha256"]
     table = pq.read_table(tmp_path / "back.parquet")
     assert rep["sha256"] == aura.canonical_content_hash(table).hex() != aura.content_hash(table).hex()
-    recipe = aura.read_attachment(old, "source.revert")
-    for version, kind in ((3, recipe[5]), (2, 1)):
-        newer = tmp_path / "newer.aura"
-        said = recipe[:4] + bytes([version, kind]) + recipe[6:]
-        aura.write(newer, table, attachments={"source.revert": said})
-        with pytest.raises(ValueError, match=f"unsupported source.revert version {version}"):
-            aura.revert(newer, to="parquet")
+    said = aura.read_attachment(old, "source.revert")
+    newer = tmp_path / "newer.aura"
+    aura.write(newer, table, attachments={"source.revert": said[:4] + b"\x02" + said[5:]})
+    with pytest.raises(ValueError, match="unsupported source.revert version 2"):
+        aura.revert(newer, to="parquet")
+
+
+def test_older_releases_meet_a_notice_in_the_recipe_they_know(tmp_path: Path) -> None:
+    """They take the attachment for version 1, and the one type in its schema has the notice as a name."""
+    src, out = tmp_path / "t.parquet", tmp_path / "t.aura"
+    pq.write_table(pa.table({"ts": [1, 2], "x": [2.5, None]}), src)
+    aura.port(src, out)
+    port_mod = importlib.import_module("aura.port")  # aura.port is the function
+    env = port_mod._decode_envelope(aura.read_attachment(out, "source.revert"))
+    _, pos = port_mod._read_bytes(memoryview(env["recipe"]), 0)
+    ipc, end = port_mod._read_bytes(memoryview(env["recipe"]), pos + 40)
+    assert end == len(env["recipe"])
+    schema = pa.ipc.open_stream(ipc).schema
+    assert len(schema) == 1 and "revert this file with that one" in str(schema.field(0).type)
+
+
+def test_a_file_is_not_replaced_by_its_own_port(tmp_path: Path) -> None:
+    src = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"ts": [1, 2]}), src)
+    before = src.read_bytes()
+    with pytest.raises(ValueError, match="is the input itself"):
+        aura.port(src, src)
+    aura.port(src, tmp_path / "t.aura")
+    with pytest.raises(ValueError, match="is the input itself"):
+        aura.revert(tmp_path / "t.aura", str(tmp_path / "t.aura"), to="parquet")
+    assert src.read_bytes() == before
 
 
 def test_python_export_without_a_recorded_hash_is_not_verified(tmp_path: Path) -> None:
