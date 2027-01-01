@@ -43,7 +43,6 @@ import aura  # noqa: E402
 import bookfeed  # noqa: E402
 import fmtset  # noqa: E402
 import common  # noqa: E402
-import machine  # noqa: E402
 import perf  # noqa: E402  (same_table, load_nyse, window helpers)
 
 DATA_ROOT = pathlib.Path(os.environ.get("AURA_BENCH_DATA", "./data"))  # the datasets folder, read-only

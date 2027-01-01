@@ -14,7 +14,6 @@ rows) and a filtered scan (one equality filter), for Parquet, Vortex, Lance and 
 
 from __future__ import annotations
 
-import pathlib
 
 import numpy as np
 import pyarrow as pa
