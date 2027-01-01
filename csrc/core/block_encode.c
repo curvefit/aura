@@ -160,6 +160,60 @@ static int enc_exceptions(BufW *out, const AuraColumn *sl, const AuraColIn *in, 
     return rc;
 }
 
+/* Chunked L1-resident encoder counterpart of fexpr_block (predictors.c): converts references once per chunk
+   and executes the exact same IEEE-754 ops in the exact same order (FP_CONTRACT OFF), skipping ap for e >= 4. */
+static void fexpr_residuals(const AuraColumn *sl, int e, const AuraColumn *sa, const int64_t *va,
+                            const AuraColumn *sb, const int64_t *vb, const int64_t *xv, int64_t n, int64_t *res) {
+    double ad[FEXPR_CHUNK + 1], bd[FEXPR_CHUNK], pd[FEXPR_CHUNK];
+    const int f32 = sl->phys_kind == AURA_KIND_INT64;
+    const int need_prev = (e >= 1 && e <= 3);
+    for (int64_t k0 = 0; k0 < n; k0 += FEXPR_CHUNK) {
+        int64_t m = n - k0 < FEXPR_CHUNK ? n - k0 : FEXPR_CHUNK;
+        if (need_prev) {
+            if (k0) fexpr_values(sa, va + k0 - 1, 1, ad);
+            else ad[0] = NAN;
+        }
+        fexpr_values(sa, va + k0, m, ad + 1);
+        if (e >= 4) {
+            if (vb) fexpr_values(sb, vb + k0, m, bd);
+            else memset(bd, 0, sizeof(double) * (size_t)m);
+        }
+        const double *a = ad + 1, *ap = ad, *b = bd;
+        switch (e) {
+        case 0:  for (int64_t k = 0; k < m; k++) pd[k] = a[k]; break;
+        case 1:  for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - ap[k]) / ap[k]; break;
+        case 2:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 100.0; break;
+        case 3:  for (int64_t k = 0; k < m; k++) pd[k] = ((a[k] - ap[k]) / ap[k]) * 10000.0; break;
+        case 4:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] + b[k]; break;
+        case 5:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] - b[k]; break;
+        case 6:  for (int64_t k = 0; k < m; k++) pd[k] = 0.5 * (a[k] + b[k]); break;
+        case 7:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] * b[k]; break;
+        case 8:  for (int64_t k = 0; k < m; k++) pd[k] = a[k] / b[k]; break;
+        case 9:  for (int64_t k = 0; k < m; k++) pd[k] = b[k] / a[k]; break;
+        case 10: for (int64_t k = 0; k < m; k++) pd[k] = a[k] / (a[k] + b[k]); break;
+        default: for (int64_t k = 0; k < m; k++) pd[k] = (a[k] - b[k]) / (a[k] + b[k]); break;
+        }
+        const int64_t *x = xv + k0;
+        int64_t *r = res + k0;
+        if (f32) {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                float f = (float)p;
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                r[k] = wdiff((int64_t)ord32((uint32_t)x[k]), (int64_t)ord32(u));
+            }
+        } else {
+            for (int64_t k = 0; k < m; k++) {
+                double p = pd[k] != pd[k] ? 0.0 : pd[k];
+                uint64_t u;
+                memcpy(&u, &p, 8);
+                r[k] = wdiff((int64_t)ord64((uint64_t)x[k]), (int64_t)ord64(u));
+            }
+        }
+    }
+}
+
 static int encode_block_ex(const AuraSchema *s, WBook *wb, int advance_wb, AuraBookCounts *bcounts,
                            const ColumnHint *in_hints, ColumnHint *out_hints,
                            int64_t n_parent, int64_t n_child,
@@ -726,8 +780,7 @@ static int encode_block_ex(const AuraSchema *s, WBook *wb, int advance_wb, AuraB
         } else if (op == AURA_OP_FLOAT_EXPR) {
             const AuraColumn *sa = &s->columns[sl->ref_a], *sb = sl->ref_b != AURA_NO_COLUMN ? &s->columns[sl->ref_b] : NULL;
             const int64_t *va = col_i64[sl->ref_a], *vb = sb ? col_i64[sl->ref_b] : NULL;
-            for (int64_t k = 0; k < n; k++)
-                res_buf[k] = wdiff(fexpr_ord(sl, xv[k]), fexpr_row(sl, fexpr_k[i], sa, va, sb, vb, k));
+            fexpr_residuals(sl, fexpr_k[i], sa, va, sb, vb, xv, n, res_buf);
         } else if (op == AURA_OP_FOLLOW && n == 0) {
             lane_n = 0; /* child rows a block does not have: no seeds were written, so there is no form */
         } else if (op == AURA_OP_FOLLOW) {

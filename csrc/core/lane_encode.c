@@ -902,23 +902,25 @@ choose_exps:
     int16_t  dsym[512];
     uint32_t dmask = 0;
     uint64_t dseed = (!flat_ok && ht->seed) ? ht->seed : 0x9e3779b97f4a7c15ULL;
-    if (flat_ok) {
-        int span = (int)((uint64_t)max_x - (uint64_t)min_x) + 1;
-        memset(flat_sym, -1, sizeof(int16_t) * (size_t)span);
-        for (int j = 0; j < K; j++)
-            flat_sym[(uint64_t)cand[j].x - (uint64_t)min_x] = (int16_t)(S_pre + j);
-    } else if (K > 0) {
-        uint32_t dcap = 32;
-        while (dcap < (uint32_t)K * 4u) dcap <<= 1;
-        if (dcap > 512) dcap = 512;
-        dmask = dcap - 1;
-        memset(dsym, -1, sizeof(int16_t) * dcap);
-        for (int j = 0; j < K; j++) {
-            uint64_t key = is_unsigned ? (uint64_t)cand[j].x : zz(cand[j].x);
-            uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
-            while (dsym[p] >= 0) p = (p + 1) & dmask;
-            dkey[p] = key;
-            dsym[p] = (int16_t)(S_pre + j);
+    if (K > 0) {
+        if (flat_ok) {
+            int span = (int)((uint64_t)max_x - (uint64_t)min_x) + 1;
+            memset(flat_sym, -1, sizeof(int16_t) * (size_t)span);
+            for (int j = 0; j < K; j++)
+                flat_sym[(uint64_t)cand[j].x - (uint64_t)min_x] = (int16_t)(S_pre + j);
+        } else {
+            uint32_t dcap = 32;
+            while (dcap < (uint32_t)K * 4u) dcap <<= 1;
+            if (dcap > 512) dcap = 512;
+            dmask = dcap - 1;
+            memset(dsym, -1, sizeof(int16_t) * dcap);
+            for (int j = 0; j < K; j++) {
+                uint64_t key = is_unsigned ? (uint64_t)cand[j].x : zz(cand[j].x);
+                uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
+                while (dsym[p] >= 0) p = (p + 1) & dmask;
+                dkey[p] = key;
+                dsym[p] = (int16_t)(S_pre + j);
+            }
         }
     }
 
@@ -978,7 +980,14 @@ choose_exps:
     raw_w->len = 0; raw_w->err = 0;
     BitW rbw = {raw_w, 0, 0};
 
-    if (flat_ok && !spec && !use_copy) {
+    if (K == 0 && !spec && !use_copy) {
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t rb; int nb;
+            uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
+            sym[i] = (uint16_t)(S_pre + cls_map[c]);
+            if (nb > 0) bitw_put(&rbw, rb, nb);
+        }
+    } else if (flat_ok && !spec && !use_copy) {
         for (int64_t i = 0; i < n; i++) {
             int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
             if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
@@ -988,49 +997,42 @@ choose_exps:
             if (nb > 0) bitw_put(&rbw, rb, nb);
         }
     } else if (!flat_ok && !spec && !use_copy) {
-        if (K == 0) {
-            for (int64_t i = 0; i < n; i++) {
-                uint64_t rb; int nb;
-                uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
-                sym[i] = (uint16_t)(S_pre + cls_map[c]);
-                if (nb > 0) bitw_put(&rbw, rb, nb);
+        for (int64_t i = 0; i < n; i++) {
+            uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+            uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
+            int16_t hit = -1;
+            for (;;) {
+                int16_t ds = dsym[p];
+                if (ds < 0) break;
+                if (dkey[p] == key) { hit = ds; break; }
+                p = (p + 1) & dmask;
             }
-        } else {
-            for (int64_t i = 0; i < n; i++) {
-                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
-                uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
-                int16_t hit = -1;
-                for (;;) {
-                    int16_t ds = dsym[p];
-                    if (ds < 0) break;
-                    if (dkey[p] == key) { hit = ds; break; }
-                    p = (p + 1) & dmask;
-                }
-                if (hit >= 0) { sym[i] = (uint16_t)hit; continue; }
-                uint64_t rb; int nb;
-                uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
-                sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
-                if (nb > 0) bitw_put(&rbw, rb, nb);
-            }
+            if (hit >= 0) { sym[i] = (uint16_t)hit; continue; }
+            uint64_t rb; int nb;
+            uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);
+            sym[i] = (uint16_t)(S_pre + K + cls_map[c]);
+            if (nb > 0) bitw_put(&rbw, rb, nb);
         }
     } else {
         for (int64_t i = 0; i < n; i++) {
             if (spec && spec[i]) { sym[i] = (uint16_t)(spec[i] - 1); continue; }
             if (use_copy && dist[i]) { sym[i] = (uint16_t)((spec ? n_spec : 0) + dist[i] - 1); continue; }
-            if (flat_ok) {
-                int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
-                if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
-            } else if (K > 0) {
-                uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
-                uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
-                int16_t hit = -1;
-                for (;;) {
-                    int16_t ds = dsym[p];
-                    if (ds < 0) break;
-                    if (dkey[p] == key) { hit = ds; break; }
-                    p = (p + 1) & dmask;
+            if (K > 0) {
+                if (flat_ok) {
+                    int16_t ds = flat_sym[(uint64_t)x[i] - (uint64_t)min_x];
+                    if (ds >= 0) { sym[i] = (uint16_t)ds; continue; }
+                } else {
+                    uint64_t key = is_unsigned ? (uint64_t)x[i] : zz(x[i]);
+                    uint32_t p = (uint32_t)(hmix64(key ^ dseed) & dmask);
+                    int16_t hit = -1;
+                    for (;;) {
+                        int16_t ds = dsym[p];
+                        if (ds < 0) break;
+                        if (dkey[p] == key) { hit = ds; break; }
+                        p = (p + 1) & dmask;
+                    }
+                    if (hit >= 0) { sym[i] = (uint16_t)hit; continue; }
                 }
-                if (hit >= 0) { sym[i] = (uint16_t)hit; continue; }
             }
             uint64_t rb; int nb;
             uint16_t c = cde_class(x[i], is_unsigned, dec, &rb, &nb);

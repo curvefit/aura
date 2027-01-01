@@ -195,8 +195,9 @@ typedef struct {
     int32_t *ids;      /* text staged as ids (book): one per row */
     int64_t  idcap;
     int64_t  dn;       /* entries of the dictionary */
-    uint32_t *ht;      /* its hash table: entry + 1, 0 empty */
+    uint64_t *ht;      /* its hash table: (hash32 << 32) | (entry + 1), 0 empty */
     int64_t  hcap;
+    uint64_t hseed[2]; /* per-stage secret hash seeds (s0 nonzero once initialized) */
     uint8_t  borrowed; /* 1 when data points directly into caller buffers (do not free) */
 } TStage;
 
@@ -295,26 +296,34 @@ static int grow(void **p, int64_t *cap, int64_t need, size_t esz);
 
 /* The id of text p[0 .. len) in staged column s's dictionary, added when new; -1 when out of memory */
 static int64_t tstage_text_id(TStage *s, const uint8_t *p, int64_t len) {
-    if (2 * (s->dn + 1) > s->hcap) { /* grow and rehash */
+    if (!s->hseed[0]) dict_seed_pair(s, &s->hseed[0], &s->hseed[1]);
+    if (2 * (s->dn + 1) > s->hcap) { /* grow and rehash using cached h32 tags (no string re-reads) */
         int64_t nc = s->hcap ? 2 * s->hcap : 1024;
-        uint32_t *nh = (uint32_t *)calloc((size_t)nc, sizeof(uint32_t));
+        uint64_t *nh = (uint64_t *)calloc((size_t)nc, sizeof(uint64_t));
         if (!nh) return -1;
-        for (int64_t k = 0; k < s->dn; k++) {
-            uint64_t j = dict_hash(s->data + s->offs[k], s->offs[k + 1] - s->offs[k]) & (uint64_t)(nc - 1);
-            while (nh[j]) j = (j + 1) & (uint64_t)(nc - 1);
-            nh[j] = (uint32_t)(k + 1);
+        uint64_t nm = (uint64_t)(nc - 1);
+        for (int64_t j = 0; j < s->hcap; j++) {
+            uint64_t e = s->ht[j];
+            if (!e) continue;
+            uint64_t q = (e >> 32) & nm;
+            while (nh[q]) q = (q + 1) & nm;
+            nh[q] = e;
         }
         free(s->ht);
         s->ht = nh;
         s->hcap = nc;
     }
-    uint64_t j = dict_hash(len ? p : NULL, len) & (uint64_t)(s->hcap - 1);
+    uint64_t h32 = dict_hash(len ? p : NULL, len, s->hseed[0], s->hseed[1]) >> 32;
+    uint64_t mask = (uint64_t)(s->hcap - 1);
+    uint64_t j = h32 & mask;
     for (;;) {
-        uint32_t e = s->ht[j];
+        uint64_t e = s->ht[j];
         if (!e) break;
-        int64_t k = (int64_t)e - 1, l = s->offs[k + 1] - s->offs[k];
-        if (l == len && (len == 0 || !memcmp(s->data + s->offs[k], p, (size_t)len))) return k;
-        j = (j + 1) & (uint64_t)(s->hcap - 1);
+        if ((e >> 32) == h32) {
+            int64_t k = (int64_t)(uint32_t)e - 1, l = s->offs[k + 1] - s->offs[k];
+            if (l == len && (len == 0 || !memcmp(s->data + s->offs[k], p, (size_t)len))) return k;
+        }
+        j = (j + 1) & mask;
     }
     if (s->dn >= INT32_MAX - 1) return -1;
     if (grow((void **)&s->offs, &s->ocap, s->dn + 2, sizeof(int64_t)) != AURA_OK ||
@@ -324,7 +333,7 @@ static int64_t tstage_text_id(TStage *s, const uint8_t *p, int64_t len) {
     if (len) memcpy(s->data + s->nbytes, p, (size_t)len);
     s->nbytes += len;
     s->offs[s->dn + 1] = s->nbytes;
-    s->ht[j] = (uint32_t)(s->dn + 1);
+    s->ht[j] = (h32 << 32) | (uint64_t)(s->dn + 1);
     return s->dn++;
 }
 
@@ -1511,13 +1520,15 @@ static int64_t text_distinct(const TStage *s, uint32_t fw, int64_t n, int64_t *o
     int64_t *tab = (int64_t *)malloc(sizeof(int64_t) * (size_t)cap);
     if (!tab) return AURA_ERR_NOMEM;
     memset(tab, 0xFF, sizeof(int64_t) * (size_t)cap);
+    uint64_t s0, s1;
+    dict_seed_pair(tab, &s0, &s1);
     int64_t nd = 0;
     for (int64_t r = 0; r < n; r++) {
         if (s->nulls && s->nulls[r]) continue;
         const uint8_t *p, *q;
         int64_t len, el;
         stage_text(s, fw, r, &p, &len);
-        uint64_t j = dict_hash(len ? p : NULL, len) & (uint64_t)(cap - 1);
+        uint64_t j = dict_hash(len ? p : NULL, len, s0, s1) & (uint64_t)(cap - 1);
         for (;;) {
             int64_t e = tab[j];
             if (e < 0) { tab[j] = r; nd++; break; }
@@ -1866,10 +1877,12 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
         }
         sampled[i] = 1;
     }
+    /* Dominance relation is symmetric on finite sampled values (stage_number rejects NaN/Inf):
+       evaluate each unordered pair (i < j) once and early-exit once columns cross or miss too often. */
     for (uint32_t i = 0; i < nc; i++) {
         if (!sampled[i]) continue;
-        for (uint32_t j = 0; j < nc; j++) {
-            if (i == j || !sampled[j] || t->plan[i].scale != t->plan[j].scale) continue;
+        for (uint32_t j = i + 1; j < nc; j++) {
+            if (!sampled[j] || t->plan[i].scale != t->plan[j].scale) continue;
             const double *a = sv + (size_t)i * ORDER_SAMPLE, *b = sv + (size_t)j * ORDER_SAMPLE;
             const uint8_t *oa = ok + (size_t)i * ORDER_SAMPLE, *ob = ok + (size_t)j * ORDER_SAMPLE;
             int64_t m = 0, near = 0;
@@ -1881,8 +1894,9 @@ static int plan_order(TypedIn *t, int64_t n, int32_t ts) {
                 if (fabs(a[q] - b[q]) * 16 <= mx) near++;
                 if (!(a[q] >= b[q])) ge = 0;
                 if (!(a[q] <= b[q])) le = 0;
+                if ((!ge && !le) || (m - near) * 4 > nr) break;
             }
-            if (m >= 8 && near * 4 >= m * 3 && (ge || le)) dom[i]++;
+            if (m >= 8 && near * 4 >= m * 3 && (ge || le)) { dom[i]++; dom[j]++; }
         }
     }
     for (uint32_t i = 0; i < nc; i++) if ((int32_t)i != ts) key[i] = order_key(t, i, n, tier[i]);
@@ -2655,8 +2669,27 @@ static int64_t text_rows(const TypedIn *t, const AuraArrayIn *cols, int64_t r0, 
         bound += (double)longest * (double)n;
     }
     if (bound < (double)most) return n;
+    uint32_t tcols[AURA_MAX_COLUMNS];
+    uint32_t nt = 0;
+    for (uint32_t i = 0; i < t->n; i++) {
+        const uint8_t ty = t->types[i].type;
+        if (ty == AURA_T_FIXED_BINARY || lt_offsets(ty)) tcols[nt++] = i;
+    }
     int64_t r = 0;
-    while (r < n && have < most) have += text_bytes(t, 0, t->n, cols, r0 + r++, 1);
+    while (r < n && have < most) {
+        const int64_t row = r0 + r++;
+        for (uint32_t k = 0; k < nt; k++) {
+            const uint32_t i = tcols[k];
+            const AuraArrayIn *a = &cols[i];
+            const AuraLogical *ty = &t->types[i];
+            if (ty->type == AURA_T_FIXED_BINARY) { have += (int64_t)ty->fixed_width; continue; }
+            const uint8_t *p;
+            int64_t len = 0;
+            const int64_t j = a->offset + row;
+            if (!in_null(a, j)) in_text(a, ty, j, &p, &len);
+            have += len;
+        }
+    }
     *full = have >= most;
     return r;
 }
@@ -2946,8 +2979,13 @@ int aura_writer_write_named(AuraWriter *w, const AuraColumnSpec *columns, const 
     size_t ne = 0, nm = 0;
     for (uint32_t k = 0; rc == AURA_OK && k < ncolumns; k++) {
         const char *name = columns[k].name ? columns[k].name : "";
-        uint32_t i = 0;
-        while (i < t->n && strcmp(t->names[i], name)) i++;
+        uint32_t i;
+        if (k < t->n && !seen[k] && strcmp(t->names[k], name) == 0) {
+            i = k;
+        } else {
+            i = 0;
+            while (i < t->n && strcmp(t->names[i], name)) i++;
+        }
         if (i == t->n || seen[i]) {
             if (i < t->n) { rc = terr(AURA_ERR_TYPE, "the batch has column '%s' twice", name); break; }
             if (ne < sizeof extra) ne += (size_t)snprintf(extra + ne, sizeof extra - ne, "%s'%s'", ne ? ", " : "", name);
@@ -3016,8 +3054,13 @@ int aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *columns, uint32
         int rc = AURA_OK;
         for (uint32_t k = 0; rc == AURA_OK && k < ncolumns; k++) {
             const char *name = columns[k].name ? columns[k].name : "";
-            uint32_t i = 0;
-            while (i < t->n && strcmp(t->names[i], name)) i++;
+            uint32_t i;
+            if (k < t->n && !seen[k] && strcmp(t->names[k], name) == 0) {
+                i = k;
+            } else {
+                i = 0;
+                while (i < t->n && strcmp(t->names[i], name)) i++;
+            }
             if (i == t->n || seen[i]) {
                 if (i < t->n) { rc = terr(AURA_ERR_TYPE, "the batch has column '%s' twice", name); break; }
                 if (ne < sizeof extra) ne += (size_t)snprintf(extra + ne, sizeof extra - ne, "%s'%s'", ne ? ", " : "", name);

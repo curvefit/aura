@@ -1125,6 +1125,7 @@ static int st_gather(TypedIn *t, uint32_t c, const int64_t *idx, int64_t m) {
         for (int64_t k = 0; k < m; k++) o.ids[k] = s->ids[idx[k]];
         o.data = s->data; o.cap = s->cap; o.nbytes = s->nbytes; o.offs = s->offs; o.ocap = s->ocap;
         o.dn = s->dn; o.ht = s->ht; o.hcap = s->hcap;
+        o.hseed[0] = s->hseed[0]; o.hseed[1] = s->hseed[1];
         s->data = NULL; s->offs = NULL; s->ht = NULL;
     } else if (lg->type != AURA_T_NULL) {
         if (s->offs) {
@@ -2157,6 +2158,45 @@ done:
     return rc;
 }
 
+/* Fast streaming validation for a float price/qty column whose planned scale is already fixed: checks nulls and -0.0,
+   then verifies exactness at the planned scale directly without scanning scales 0..18 via aura_f64/f32_decimal_scale.
+   Preserves exact multi-error precedence with st_book_number_ -> book_stream_exact on every failure combination. */
+static int book_stream_check_num(TypedIn *t, uint32_t c, int64_t nl, int qty, int *inexact, char *why, size_t wcap) {
+    const uint8_t ty = t->types[c].type;
+    *inexact = 0;
+    if (ty != AURA_T_FLOAT64 && ty != AURA_T_FLOAT32) return st_book_number_(t, c, nl, qty, why, wcap);
+    if (st_has_null(t, c, nl)) return st_book_number_(t, c, nl, qty, why, wcap);
+    const uint8_t *d = t->st[c].data;
+    if (ty == AURA_T_FLOAT64) {
+        uint64_t neg0 = 0;
+        for (int64_t r = 0; r < nl; r++) {
+            uint64_t u;
+            memcpy(&u, d + 8 * (size_t)r, 8);
+            neg0 |= (uint64_t)(u == 0x8000000000000000ULL);
+        }
+        if (neg0) return st_book_number_(t, c, nl, qty, why, wcap);
+    } else {
+        uint32_t neg0 = 0;
+        for (int64_t r = 0; r < nl; r++) {
+            uint32_t u;
+            memcpy(&u, d + 4 * (size_t)r, 4);
+            neg0 |= (uint32_t)(u == 0x80000000U);
+        }
+        if (neg0) return st_book_number_(t, c, nl, qty, why, wcap);
+    }
+    if (nl > 0) {
+        const uint8_t sc = t->plan[c].scale;
+        const int64_t bad = ty == AURA_T_FLOAT64 ? aura_f64_first_inexact((const double *)(const void *)d, NULL, nl, sc)
+                                                 : aura_f32_first_inexact((const float *)(const void *)d, NULL, nl, sc);
+        if (bad >= 0) {
+            *inexact = 1;
+            if (!st_book_number_(t, c, nl, 0, why, wcap)) return 0;
+        }
+    }
+    if (qty && !st_nonneg(t, c, nl, why, wcap)) return 0;
+    return 1;
+}
+
 /* Code the complete messages among the staged rows (all of them when final) and drop their rows */
 static int book_stream_flush(AuraWriter *w, int final) {
     TypedIn *t = w->typed;
@@ -2181,9 +2221,11 @@ static int book_stream_flush(AuraWriter *w, int final) {
     if ((rc = book_rows_levels(t, child, lvl, nl, kept, swapped)) != AURA_OK) goto done;
     if (mo && !(is_ask_l = (uint8_t *)malloc((size_t)(nl ? nl : 1)))) { rc = terr(AURA_ERR_NOMEM, "out of memory"); goto done; }
     if (!side_rows(t, (uint32_t)side, nl, w->derived, is_ask_l, why, sizeof why)) BS_FAIL("%s", why);
-    if (!st_book_number_(t, (uint32_t)px, nl, 0, why, sizeof why)) BS_FAIL("%s", why);
-    if (!st_book_number_(t, (uint32_t)qt, nl, 1, why, sizeof why)) BS_FAIL("%s", why);
-    if (!book_stream_exact(t, (uint32_t)px, nl, why, sizeof why) || !book_stream_exact(t, (uint32_t)qt, nl, why, sizeof why))
+    int px_inexact = 0, qt_inexact = 0;
+    if (!book_stream_check_num(t, (uint32_t)px, nl, 0, &px_inexact, why, sizeof why)) BS_FAIL("%s", why);
+    if (!book_stream_check_num(t, (uint32_t)qt, nl, 1, &qt_inexact, why, sizeof why)) BS_FAIL("%s", why);
+    if ((px_inexact && !book_stream_exact(t, (uint32_t)px, nl, why, sizeof why)) ||
+        (qt_inexact && !book_stream_exact(t, (uint32_t)qt, nl, why, sizeof why)))
         BS_FAIL("%s", why);
     if (!bs->any_zero) bs->any_zero = st_any_zero(t, (uint32_t)qt, nl);
     book_rows_back(t, kept, swapped);

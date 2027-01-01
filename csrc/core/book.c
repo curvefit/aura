@@ -539,17 +539,27 @@ static void book_state_items(int64_t n_parent, int ng, int64_t *const *gc, const
                              int S, const int64_t *const *vals, int64_t T, int64_t *cur, int64_t *prv,
                              uint32_t *stamp, int64_t *const *res, uint8_t *const *spc, int64_t *repeats) {
     memset(stamp, 0, sizeof(uint32_t) * (size_t)(T ? T : 1));
-    int64_t rlo = T, rhi = -1; /* every resting level number lies in [rlo, rhi] */
-    for (int64_t n = 0; n < T; n++)
-        if (cur[n] > 0) { if (n < rlo) rlo = n; rhi = n; }
+    /* Track resting levels in an amortized O(T + n_child) candidate list rest[0..nrest) instead of scanning
+       [rlo, rhi] (~T) on every clearing snapshot. On OOM or >= T non-snapshot 0 -> + transitions between snapshots,
+       all_rest falls back to a full [0, T) scan (paid for by >= T updates). */
+    uint32_t *rest = (snap && T > 0) ? (uint32_t *)malloc(sizeof(uint32_t) * (size_t)T) : NULL;
+    int64_t nrest = 0;
+    int all_rest = (rest == NULL);
+    if (snap && !all_rest) {
+        for (int64_t n = 0; n < T; n++)
+            if (cur[n] > 0) rest[nrest++] = (uint32_t)n;
+    }
     int64_t pos = 0;
     for (int64_t m = 0; m < n_parent; m++) {
         uint32_t tag = (uint32_t)(m + 1); /* a block has at most 2^24 messages */
         int rep = 0;
+        const int is_snap = snap && snap[m] != 0;
         int64_t cm = 0;
         for (int g = 0; g < ng; g++) cm += gc[g][m];
-        for (int64_t i = pos; i < pos + cm; i++) {
+        const int64_t msg_pos = pos;
+        for (int64_t i = msg_pos; i < msg_pos + cm; i++) {
             int64_t n = lvl[i];
+            int64_t prev_c0 = cur[n];
             rep |= stamp[n] == tag;
             stamp[n] = tag;
             for (int sc = 0; sc < S; sc++) {
@@ -563,28 +573,48 @@ static void book_state_items(int64_t n_parent, int ng, int64_t *const *gc, const
                 if (code != 3) { p[n] = cv; c[n] = v; }
                 if (res && res[sc]) { res[sc][i] = r; spc[sc][i] = code; }
             }
-            if (cur[n] > 0) { if (n < rlo) rlo = n; if (n > rhi) rhi = n; }
+            if (snap && !is_snap && !all_rest && prev_c0 <= 0 && cur[n] > 0) {
+                if (nrest < T) rest[nrest++] = (uint32_t)n;
+                else all_rest = 1;
+            }
         }
         *repeats += rep;
-        pos += cm;
-        if (snap && snap[m] != 0) {
-            int64_t lo = T, hi = -1;
-            for (int64_t n = rlo; n <= rhi; n++) {
-                if (cur[n] <= 0) continue;
-                if (stamp[n] != tag) {
+        pos = msg_pos + cm;
+        if (is_snap) {
+            if (all_rest) {
+                for (int64_t n = 0; n < T; n++) {
+                    if (cur[n] <= 0 || stamp[n] == tag) continue;
                     for (int sc = 0; sc < S; sc++) {
                         int64_t *c = cur + (size_t)sc * (size_t)T, *p = prv + (size_t)sc * (size_t)T;
                         p[n] = c[n];
                         c[n] = 0;
                     }
-                } else {
-                    if (n < lo) lo = n;
-                    hi = n;
+                }
+            } else {
+                for (int64_t k = 0; k < nrest; k++) {
+                    int64_t n = rest[k];
+                    if (cur[n] <= 0 || stamp[n] == tag) continue;
+                    for (int sc = 0; sc < S; sc++) {
+                        int64_t *c = cur + (size_t)sc * (size_t)T, *p = prv + (size_t)sc * (size_t)T;
+                        p[n] = c[n];
+                        c[n] = 0;
+                    }
                 }
             }
-            rlo = lo; rhi = hi;
+            nrest = 0;
+            all_rest = (rest == NULL);
+            if (!all_rest) {
+                for (int64_t i = msg_pos; i < msg_pos + cm; i++) {
+                    int64_t n = lvl[i];
+                    if (stamp[n] == tag) {
+                        stamp[n] = 0;
+                        if (cur[n] > 0) rest[nrest++] = (uint32_t)n;
+                    }
+                }
+            }
         }
     }
+    free(rest);
 }
 
 /* The starting book of a block in its arrays: cur[sc * T + level] from the writer's book (prv is 0) */
