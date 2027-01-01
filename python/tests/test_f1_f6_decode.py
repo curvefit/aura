@@ -420,3 +420,50 @@ def test_f1_f6_cross_isa_bit_exact_parity(tmp_path: Path) -> None:
     for v in variants[1:]:
         got = _run_isa_reader(v, paths, modes)
         assert got == ref, f"ISA mismatch: scalar vs {v}"
+
+
+def test_scan_flat_book_narrow_parent_columns(tmp_path: Path) -> None:
+    """Integration regression: scan_build_block on a flat order book (long_runs: nc >= 3*np)
+    with narrow parent columns (int8/int16/int32/float32) must not set OUT_NARROW on axis-0
+    parent buffers expanded via out_repeated."""
+    nmsg = 64
+    per = 5  # nc = 5 * np >= 3 * np triggers long_runs -> out_repeated
+    ts = np.repeat(np.arange(1, nmsg + 1, dtype=np.int64) * 1000, per)
+    side = np.tile(["bid", "bid", "bid", "ask", "ask"], nmsg)
+    px = np.tile([100, 99, 98, 101, 102], nmsg).astype(np.int64)
+    qty = np.tile([10, 20, 30, 15, 25], nmsg).astype(np.int64)
+    p_i8 = np.repeat((np.arange(nmsg) % 100 - 50).astype(np.int8), per)
+    p_i16 = np.repeat((np.arange(nmsg) * 300 - 9000).astype(np.int16), per)
+    p_i32 = np.repeat((np.arange(nmsg) * 100_000 - 3_000_000).astype(np.int32), per)
+    p_f32 = np.repeat(np.round(1.25 + np.arange(nmsg) * 0.1, 2).astype(np.float32), per)
+    tab = pa.table({
+        "ts": pa.array(ts, pa.timestamp("us")),
+        "side": pa.array(side, pa.string()),
+        "price": pa.array(px, pa.int64()),
+        "qty": pa.array(qty, pa.int64()),
+        "p_i8": pa.array(p_i8, pa.int8()),
+        "p_i16": pa.array(p_i16, pa.int16()),
+        "p_i32": pa.array(p_i32, pa.int32()),
+        "p_f32": pa.array(p_f32, pa.float32()),
+    })
+    path = tmp_path / "flat_narrow_parent.aura"
+    aura.write_book(
+        path, tab, ts="ts", side="side", price="price", qty="qty", snapshot=False,
+        message_columns=["p_i8", "p_i16", "p_i32", "p_f32"], block_size=16,
+    )
+    full = aura.read_table(path)
+    assert full.equals(tab)
+    # Also verify scan (levels view) decodes narrow axis-0 parent columns cleanly across blocks
+    p_got = {c: [] for c in ("p_i8", "p_i16", "p_i32", "p_f32")}
+    c_got = {c: [] for c in ("price", "qty")}
+    for blk in aura.scan(path, as_arrow=True):
+        for c in p_got:
+            p_got[c].append(blk[c])
+        for c in c_got:
+            c_got[c].append(blk[c])
+    assert pa.concat_arrays(p_got["p_i8"]).to_numpy().tolist() == p_i8[::per].tolist()
+    assert pa.concat_arrays(p_got["p_i16"]).to_numpy().tolist() == p_i16[::per].tolist()
+    assert pa.concat_arrays(p_got["p_i32"]).to_numpy().tolist() == p_i32[::per].tolist()
+    np.testing.assert_array_equal(pa.concat_arrays(p_got["p_f32"]).to_numpy(), p_f32[::per])
+    assert pa.concat_arrays(c_got["price"]).to_numpy().tolist() == px.tolist()
+    assert pa.concat_arrays(c_got["qty"]).to_numpy().tolist() == qty.tolist()
