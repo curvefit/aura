@@ -88,53 +88,108 @@ static int book_seed(BufR *r, WorkerScratch *ws, const LevelLayout *L, int S, in
     return 0;
 }
 
-/* Validation of a block's level numbers, once (R6): every row's number lies in its group's range. Then they are
-   narrowed to the block's index width (16 bits when the table has at most 65,536 levels, else 32) for the replay,
-   in the replay's own numbering: group 0 (the bids, whose best is their highest price) is mirrored, j ->
-   cnt[0] - 1 - j, so that on both sides of a book the best level is the lowest number of the side's range and
-   "better" points the same way; the other groups keep their numbers. Every loop after this one indexes the arrays
-   without a bounds test. */
+/* Validation of a block's level numbers, once (R6), fused with mirroring & narrowing to 16 or 32 bits in a single
+   pass directly over each group's runs (no lvl_grp scratch buffer): every row's number lies in its group's range.
+   Group 0 (the bids, whose best is their highest price) is mirrored, j -> cnt[0] - 1 - j, so that on both sides of
+   a book the best level is the lowest number of the side's range and "better" points the same way; the other groups
+   keep their numbers. Every loop after this one indexes the arrays without a bounds test. */
 static int book_lvl_check(int ng, const LevelLayout *L, const int64_t *lvl, int64_t *const *gc, int64_t n_parent,
-                          uint8_t *grp, void *idx) {
-    /* the group of every row, 8 bytes per run whatever its length (the next run overwrites the spill), so the check
-       below is one loop over the rows with no branch per run */
+                          void *idx) {
+    uint64_t bad = 0;
+    const uint64_t top0 = (uint64_t)(L->cnt[0] - 1);
     int64_t pos = 0;
-    for (int64_t m = 0; m < n_parent; m++)
+    if (ng == 2) {
+        const int64_t *g0 = gc[0], *g1 = gc[1];
+        const uint64_t l0 = (uint64_t)L->cnt[0], l1 = (uint64_t)L->cnt[1];
+        const uint64_t o1 = (uint64_t)L->off[1];
+        if (!idx) {
+            for (int64_t m = 0; m < n_parent; m++) {
+                const int64_t c0 = g0[m], c1 = g1[m];
+                for (int64_t k = 0; k < c0; k++) bad |= (uint64_t)((uint64_t)lvl[pos + k] >= l0);
+                pos += c0;
+                for (int64_t k = 0; k < c1; k++) bad |= (uint64_t)(((uint64_t)lvl[pos + k] - o1) >= l1);
+                pos += c1;
+            }
+        } else if (!L->wide) {
+            uint16_t *restrict o = (uint16_t *)idx;
+            for (int64_t m = 0; m < n_parent; m++) {
+                const int64_t c0 = g0[m], c1 = g1[m];
+                for (int64_t k = 0; k < c0; k++) {
+                    const uint64_t lv = (uint64_t)lvl[pos + k];
+                    bad |= (uint64_t)(lv >= l0);
+                    o[pos + k] = (uint16_t)(top0 - lv);
+                }
+                pos += c0;
+                for (int64_t k = 0; k < c1; k++) {
+                    const uint64_t lv = (uint64_t)lvl[pos + k];
+                    bad |= (uint64_t)((lv - o1) >= l1);
+                    o[pos + k] = (uint16_t)lv;
+                }
+                pos += c1;
+            }
+        } else {
+            uint32_t *restrict o = (uint32_t *)idx;
+            for (int64_t m = 0; m < n_parent; m++) {
+                const int64_t c0 = g0[m], c1 = g1[m];
+                for (int64_t k = 0; k < c0; k++) {
+                    const uint64_t lv = (uint64_t)lvl[pos + k];
+                    bad |= (uint64_t)(lv >= l0);
+                    o[pos + k] = (uint32_t)(top0 - lv);
+                }
+                pos += c0;
+                for (int64_t k = 0; k < c1; k++) {
+                    const uint64_t lv = (uint64_t)lvl[pos + k];
+                    bad |= (uint64_t)((lv - o1) >= l1);
+                    o[pos + k] = (uint32_t)lv;
+                }
+                pos += c1;
+            }
+        }
+        return bad ? -1 : 0;
+    }
+    uint64_t off[AURA_MAX_GROUPS] = {0}, lim[AURA_MAX_GROUPS] = {0};
+    for (int g = 0; g < ng; g++) { off[g] = (uint64_t)L->off[g]; lim[g] = (uint64_t)L->cnt[g]; }
+    for (int64_t m = 0; m < n_parent; m++) {
         for (int g = 0; g < ng; g++) {
             const int64_t cnt = gc[g][m];
-            uint64_t v = 0x0101010101010101ULL * (uint64_t)g;
-            memcpy(grp + pos, &v, 8);
-            if (__builtin_expect(cnt > 8, 0)) memset(grp + pos + 8, g, (size_t)(cnt - 8));
+            const uint64_t og = off[g], lg = lim[g];
+            if (!idx) {
+                for (int64_t k = 0; k < cnt; k++) bad |= (uint64_t)(((uint64_t)lvl[pos + k] - og) >= lg);
+            } else if (!L->wide) {
+                uint16_t *restrict o = (uint16_t *)idx + pos;
+                if (g == 0) {
+                    for (int64_t k = 0; k < cnt; k++) {
+                        const uint64_t lv = (uint64_t)lvl[pos + k];
+                        bad |= (uint64_t)((lv - og) >= lg);
+                        o[k] = (uint16_t)(top0 - lv);
+                    }
+                } else {
+                    for (int64_t k = 0; k < cnt; k++) {
+                        const uint64_t lv = (uint64_t)lvl[pos + k];
+                        bad |= (uint64_t)((lv - og) >= lg);
+                        o[k] = (uint16_t)lv;
+                    }
+                }
+            } else {
+                uint32_t *restrict o = (uint32_t *)idx + pos;
+                if (g == 0) {
+                    for (int64_t k = 0; k < cnt; k++) {
+                        const uint64_t lv = (uint64_t)lvl[pos + k];
+                        bad |= (uint64_t)((lv - og) >= lg);
+                        o[k] = (uint32_t)(top0 - lv);
+                    }
+                } else {
+                    for (int64_t k = 0; k < cnt; k++) {
+                        const uint64_t lv = (uint64_t)lvl[pos + k];
+                        bad |= (uint64_t)((lv - og) >= lg);
+                        o[k] = (uint32_t)lv;
+                    }
+                }
+            }
             pos += cnt;
         }
-    int64_t off[AURA_MAX_GROUPS] = {0};
-    uint64_t lim[AURA_MAX_GROUPS] = {0};
-    for (int g = 0; g < ng; g++) { off[g] = L->off[g]; lim[g] = (uint64_t)L->cnt[g]; }
-    uint64_t bad = 0;
-    if (ng == 2) { /* a book's two sides: selects, which vectorize */
-        const int64_t o1 = off[1];
-        const uint64_t l0 = lim[0], l1 = lim[1];
-        for (int64_t k = 0; k < pos; k++) {
-            const int g1 = grp[k] != 0;
-            bad |= (uint64_t)((uint64_t)(lvl[k] - (g1 ? o1 : 0)) >= (g1 ? l1 : l0));
-        }
-    } else {
-        for (int64_t k = 0; k < pos; k++) {
-            const int g = grp[k];
-            bad |= (uint64_t)((uint64_t)(lvl[k] - off[g]) >= lim[g]);
-        }
     }
-    if (bad) return -1;
-    if (!idx) return 0; /* no replay: the numbers serve the prices only */
-    const int64_t end0 = L->cnt[0], top0 = end0 - 1;
-    if (L->wide) {
-        uint32_t *o = (uint32_t *)idx;
-        for (int64_t k = 0; k < pos; k++) o[k] = (uint32_t)(lvl[k] < end0 ? top0 - lvl[k] : lvl[k]);
-    } else {
-        uint16_t *o = (uint16_t *)idx;
-        for (int64_t k = 0; k < pos; k++) o[k] = (uint16_t)(lvl[k] < end0 ? top0 - lvl[k] : lvl[k]);
-    }
-    return 0;
+    return bad ? -1 : 0;
 }
 
 /* The starting book in the replay's numbering: group 0 of every state column's current values mirrored in place */
@@ -146,13 +201,35 @@ static void book_seed_mirror(int64_t *val, int S, const LevelLayout *L) {
     }
 }
 
-/* A price read: one table lookup per row, on validated level numbers */
+/* A price read: one table lookup per row, on validated level numbers (int64 or narrow mirrored replay indices) */
 static void book_prices(const int64_t *tab, const int64_t *lvl, int64_t n, int64_t *px) {
     for (int64_t k = 0; k < n; k++) px[k] = tab[lvl[k]];
 }
 
 static void book_prices_f64(const double *tab, const int64_t *lvl, int64_t n, double *px) {
     for (int64_t k = 0; k < n; k++) px[k] = tab[lvl[k]];
+}
+
+static void book_prices_idx(const int64_t *restrict tab, const void *restrict idx, int wide, int64_t n,
+                            int64_t *restrict px) {
+    if (wide) {
+        const uint32_t *restrict ix = (const uint32_t *)idx;
+        for (int64_t k = 0; k < n; k++) px[k] = tab[ix[k]];
+    } else {
+        const uint16_t *restrict ix = (const uint16_t *)idx;
+        for (int64_t k = 0; k < n; k++) px[k] = tab[ix[k]];
+    }
+}
+
+static void book_prices_f64_idx(const double *restrict tab, const void *restrict idx, int wide, int64_t n,
+                                double *restrict px) {
+    if (wide) {
+        const uint32_t *restrict ix = (const uint32_t *)idx;
+        for (int64_t k = 0; k < n; k++) px[k] = tab[ix[k]];
+    } else {
+        const uint16_t *restrict ix = (const uint16_t *)idx;
+        for (int64_t k = 0; k < n; k++) px[k] = tab[ix[k]];
+    }
 }
 
 /* ---- Replay (7.6) ----------------------------------------------------------------------------------------
@@ -1743,9 +1820,57 @@ static AURA_TGT_AVX2 inline void lead_run8_avx2(const int64_t *restrict r, uint6
     _mm256_storeu_si256((__m256i *)o, _mm256_add_epi64(vp, _mm256_sub_epi64(_mm256_xor_si256(a, vm), vm)));
     _mm256_storeu_si256((__m256i *)(o + 4), _mm256_add_epi64(vp, _mm256_sub_epi64(_mm256_xor_si256(b, vm), vm)));
     if (__builtin_expect(cnt > 8, 0)) {
-        uint64_t c = 0;
-        for (int k = 1; k < 8; k++) c += (uint64_t)r[k] + 1;
-        for (int64_t k = 8; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+        __m256i acc = _mm256_permute4x64_epi64(b, 0xFF); /* lane 3 of b already holds sum_{k=1..7}(r[k] + 1) */
+        int64_t k = 8;
+        for (; k + 4 <= cnt; k += 4) {
+            __m256i x = _mm256_add_epi64(_mm256_loadu_si256((const __m256i *)(r + k)), one);
+            x = _mm256_add_epi64(pfx_add4_i64(x), acc);
+            _mm256_storeu_si256((__m256i *)(o + k), _mm256_add_epi64(vp, _mm256_sub_epi64(_mm256_xor_si256(x, vm), vm)));
+            acc = _mm256_permute4x64_epi64(x, 0xFF);
+        }
+        uint64_t c = (uint64_t)_mm256_extract_epi64(acc, 0);
+        for (; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
+    }
+}
+#elif defined(AURA_ARM64)
+static inline void lead_run8_neon(const int64_t *restrict r, uint64_t *restrict o, int64_t cnt, uint64_t p0,
+                                  uint64_t nm) {
+    const uint64x2_t one = vdupq_n_u64(1), z = vdupq_n_u64(0);
+    const uint64x2_t vm = vdupq_n_u64(nm), vp = vdupq_n_u64(p0);
+    uint64x2_t a0 = vaddq_u64(vld1q_u64((const uint64_t *)r), one);
+    uint64x2_t a1 = vaddq_u64(vld1q_u64((const uint64_t *)(r + 2)), one);
+    uint64x2_t b0 = vaddq_u64(vld1q_u64((const uint64_t *)(r + 4)), one);
+    uint64x2_t b1 = vaddq_u64(vld1q_u64((const uint64_t *)(r + 6)), one);
+    a0 = vsetq_lane_u64(0, a0, 0); /* row 0 adds nothing */
+    a1 = vaddq_u64(a1, vextq_u64(z, a1, 1));
+    a1 = vaddq_u64(a1, vdupq_laneq_u64(a0, 1));
+    b0 = vaddq_u64(b0, vextq_u64(z, b0, 1));
+    b1 = vaddq_u64(b1, vextq_u64(z, b1, 1));
+    b1 = vaddq_u64(b1, vdupq_laneq_u64(b0, 1));
+    const uint64x2_t s3 = vdupq_laneq_u64(a1, 1);
+    b0 = vaddq_u64(b0, s3);
+    b1 = vaddq_u64(b1, s3);
+    vst1q_u64(o + 0, vaddq_u64(vp, vsubq_u64(veorq_u64(a0, vm), vm)));
+    vst1q_u64(o + 2, vaddq_u64(vp, vsubq_u64(veorq_u64(a1, vm), vm)));
+    vst1q_u64(o + 4, vaddq_u64(vp, vsubq_u64(veorq_u64(b0, vm), vm)));
+    vst1q_u64(o + 6, vaddq_u64(vp, vsubq_u64(veorq_u64(b1, vm), vm)));
+    if (__builtin_expect(cnt > 8, 0)) {
+        uint64x2_t acc = vdupq_laneq_u64(b1, 1);
+        int64_t k = 8;
+        for (; k + 4 <= cnt; k += 4) {
+            uint64x2_t x0 = vaddq_u64(vld1q_u64((const uint64_t *)(r + k)), one);
+            uint64x2_t x1 = vaddq_u64(vld1q_u64((const uint64_t *)(r + k + 2)), one);
+            x0 = vaddq_u64(x0, vextq_u64(z, x0, 1));
+            x1 = vaddq_u64(x1, vextq_u64(z, x1, 1));
+            x1 = vaddq_u64(x1, vdupq_laneq_u64(x0, 1));
+            x0 = vaddq_u64(x0, acc);
+            x1 = vaddq_u64(x1, acc);
+            vst1q_u64(o + k,     vaddq_u64(vp, vsubq_u64(veorq_u64(x0, vm), vm)));
+            vst1q_u64(o + k + 2, vaddq_u64(vp, vsubq_u64(veorq_u64(x1, vm), vm)));
+            acc = vdupq_laneq_u64(x1, 1);
+        }
+        uint64_t c = vgetq_lane_u64(acc, 0);
+        for (; k < cnt; k++) { c += (uint64_t)r[k] + 1; o[k] = p0 + ((c ^ nm) - nm); }
     }
 }
 #endif
@@ -1815,40 +1940,29 @@ book_lvl_lead_t(const AuraSchema *s, const LevelLayout *L, const int64_t *res, i
     }
 }
 
-/* Mode 2 (7.5) straight to the replay's index, checked, in three passes over the block, in 32-bit arithmetic (no
-   int64 level numbers): for a book of two groups whose group 0 falls and group 1 rises. In the replay's numbering
-   (group 0 mirrored) a run's first index is the group's previous first index plus the run's first residual (a
-   chain over runs, not rows), and each later row adds its residual + 1 (wrapping: a run need not be sorted).
+/* Mode 2 (7.5) straight to the replay's index, checked and narrowed to 16 or 32 bits in two passes over the block,
+   in 32-bit arithmetic (no int64 level numbers, no lvl_grp buffer, no pass 3): for a book of two groups whose group
+   0 falls and group 1 rises. In the replay's numbering (group 0 mirrored) a run's first index is the group's previous
+   first index plus the run's first residual (a chain over runs, not rows), and each later row adds its residual + 1
+   (wrapping: a run need not be sorted).
    1. per row: E[k] = the running sum of residual + 1 over the rows before k (E[0] = 0), the low 32 bits, into e;
-      and the residual's range;
+      and the residual's range (every residual must lie in [-2^31, 2^31));
    2. per run: d = lead - 1 - E[first row]; every row's index is d + E[row + 1] (the first row's is the new lead),
-      8 rows (32 bits) written whatever the run's length, with the row's group (the next run overwrites the rest);
-   3. per row: every index inside its group's range (bids [0, cnt0), asks [cnt0, cnt0 + cnt1)), one OR tested
-      once per block, then narrowed to 16 bits where the block has at most 65,536 levels.
-   Exact as the 64-bit numbers would be: every residual must lie in [-2^31, 2^31) (pass 1, one OR per row), so
-   from an index in range [0, T), T < 2^31, the next one's true value is within 2^31 of it, and the 32-bit value
-   in range is the true value (a multiple of 2^32 apart and closer than 2^32).
-   res has 8 readable items past n_child (0); e room for n_child + 9 values, idx (32 bits) and grp for n_child + 8.
+      range-checked against the run's group bounds (masked to live lanes 0..c-1) and narrowed directly to uint16
+      (or stored as uint32 when L->wide) in one pass!
+   Exact as the 64-bit numbers would be: every residual lies in [-2^31, 2^31) (pass 1), so from an index in range
+   [0, T), T < 2^31, the next one's true value is within 2^31 of it, and the 32-bit value in range is the true value.
+   res has 8 readable items past n_child (0); e room for n_child + 9 uint32s; idx room for n_child + 16 entries.
    -1: damaged. */
-/* Pass 2 of book_lvl_fused: 8 rows of one run (32-bit index d + e[row + 1], the group byte g8) */
-static inline __attribute__((always_inline)) void book_fused_8(uint32_t d, const uint32_t *e, uint32_t *idx,
-                                                                uint8_t *grp, uint64_t g8, int64_t p) {
-    memcpy(grp + p, &g8, 8);
-#if defined(AURA_X86) && defined(AURA_VARIANT)
-    _mm256_storeu_si256((__m256i *)(idx + p),
-                        _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(e + p + 1)), _mm256_set1_epi32((int)d)));
-#else
-    for (int q = 0; q < 8; q++) idx[p + q] = d + e[p + q + 1];
+#ifndef AURA_VARIANT
+/* Lane masks for 0..8 live lanes: FUSED_MASK8 + 8 - rem has `rem` all-ones followed by zeros */
+static const uint32_t FUSED_MASK8[16] = {
+    ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
+    0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u
+};
 #endif
-}
 
-/* One run: 8 rows whatever its length (a loop only past 8). The lead moves only on a nonempty run. */
-static inline __attribute__((always_inline)) uint32_t book_fused_run(uint32_t lead, int64_t c, int64_t pos, uint64_t g8,
-                                                                      const uint32_t *e, uint32_t *idx, uint8_t *grp) {
-    const uint32_t d = lead - 1 - e[pos], f = d + e[pos + 1]; /* f: the run's first index (loaded unconditionally) */
-    book_fused_8(d, e, idx, grp, g8, pos);
-    if (__builtin_expect(c > 8, 0))
-        for (int64_t j = 8; j < c; j += 8) book_fused_8(d, e, idx, grp, g8, pos + j);
+static inline __attribute__((always_inline)) uint32_t book_fused_sel(uint32_t lead, int64_t c, uint32_t f) {
     /* a select, not a branch (groups empty at random); the compilers turn the plain form into a branch here */
 #if defined(AURA_X86)
     __asm__("testq %[c], %[c]\n\tcmovg %[f], %[l]" : [l] "+r"(lead) : [c] "r"(c), [f] "r"(f) : "cc");
@@ -1860,25 +1974,198 @@ static inline __attribute__((always_inline)) uint32_t book_fused_run(uint32_t le
 #endif
 }
 
-static __attribute__((noinline)) void book_fused_runs(int64_t *const *gc, int64_t n_parent, uint32_t cnt0,
-                                                      const uint32_t *e, uint32_t *idx, uint8_t *grp) {
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+static inline __attribute__((always_inline)) int
+book_fused_runs_avx2_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint32_t cnt1,
+                       const uint32_t *restrict e, void *restrict idx, const int wide) {
     const int64_t *g0 = gc[0], *g1 = gc[1];
-    uint32_t l0 = 0, l1 = cnt0; /* the leads (book_lead0) mirrored: group 0's highest number is 0, group 1's lowest cnt0 */
+    uint16_t *restrict o16 = (uint16_t *)idx;
+    uint32_t *restrict o32 = (uint32_t *)idx;
+    const __m256i sign = _mm256_set1_epi32((int)0x80000000u);
+    const __m256i all1 = _mm256_set1_epi32(-1);
+    const __m256i vcnt0 = _mm256_set1_epi32((int)cnt0);
+    const __m256i vlim0 = _mm256_set1_epi32((int)(cnt0 ^ 0x80000000u));
+    const __m256i vlim1 = _mm256_set1_epi32((int)(cnt1 ^ 0x80000000u));
+    __m256i vbad = _mm256_setzero_si256();
+    uint32_t l0 = 0, l1 = cnt0;
+    int64_t pos = 0;
+#define BF_PUT8(P, V)                                                                                                  \
+    do {                                                                                                               \
+        if (!wide) {                                                                                                   \
+            const __m256i pk_ = _mm256_permute4x64_epi64(_mm256_packus_epi32((V), (V)), 0xD8);                         \
+            _mm_storeu_si128((__m128i *)(o16 + (P)), _mm256_castsi256_si128(pk_));                                     \
+        } else {                                                                                                       \
+            _mm256_storeu_si256((__m256i *)(o32 + (P)), (V));                                                          \
+        }                                                                                                              \
+    } while (0)
+#define BF_RUN_AVX2(LEAD, C, IS_ASK)                                                                                   \
+    do {                                                                                                               \
+        const int64_t c_ = (C);                                                                                        \
+        const uint32_t d_ = (LEAD) - 1u - e[pos], f_ = d_ + e[pos + 1];                                                \
+        const __m256i vd_ = _mm256_set1_epi32((int)d_);                                                                \
+        const __m256i vlim_ = (IS_ASK) ? vlim1 : vlim0;                                                                \
+        {                                                                                                              \
+            const __m256i v_ = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(e + pos + 1)), vd_);              \
+            const __m256i u_ = (IS_ASK) ? _mm256_sub_epi32(v_, vcnt0) : v_;                                            \
+            const __m256i ok_ = _mm256_cmpgt_epi32(vlim_, _mm256_xor_si256(u_, sign));                                 \
+            const int rem_ = c_ < 8 ? (int)c_ : 8;                                                                     \
+            const __m256i live_ = _mm256_loadu_si256((const __m256i *)(FUSED_MASK8 + 8 - rem_));                       \
+            vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(ok_, live_));                                             \
+            BF_PUT8(pos, v_);                                                                                          \
+        }                                                                                                              \
+        if (__builtin_expect(c_ > 8, 0)) {                                                                             \
+            int64_t j_ = 8;                                                                                            \
+            for (; j_ + 8 <= c_; j_ += 8) {                                                                            \
+                const __m256i v_ = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(e + pos + j_ + 1)), vd_);     \
+                const __m256i u_ = (IS_ASK) ? _mm256_sub_epi32(v_, vcnt0) : v_;                                        \
+                const __m256i ok_ = _mm256_cmpgt_epi32(vlim_, _mm256_xor_si256(u_, sign));                             \
+                vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(ok_, all1));                                          \
+                BF_PUT8(pos + j_, v_);                                                                                 \
+            }                                                                                                          \
+            if (j_ < c_) {                                                                                             \
+                const __m256i v_ = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(e + pos + j_ + 1)), vd_);     \
+                const __m256i u_ = (IS_ASK) ? _mm256_sub_epi32(v_, vcnt0) : v_;                                        \
+                const __m256i ok_ = _mm256_cmpgt_epi32(vlim_, _mm256_xor_si256(u_, sign));                             \
+                const __m256i live_ = _mm256_loadu_si256((const __m256i *)(FUSED_MASK8 + 8 - (int)(c_ - j_)));         \
+                vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(ok_, live_));                                         \
+                BF_PUT8(pos + j_, v_);                                                                                 \
+            }                                                                                                          \
+        }                                                                                                              \
+        (LEAD) = book_fused_sel((LEAD), c_, f_);                                                                       \
+        pos += c_;                                                                                                     \
+    } while (0)
+    for (int64_t m = 0; m < n_parent; m++) {
+        BF_RUN_AVX2(l0, g0[m], 0);
+        BF_RUN_AVX2(l1, g1[m], 1);
+    }
+#undef BF_RUN_AVX2
+#undef BF_PUT8
+    return !_mm256_testz_si256(vbad, vbad) ? -1 : 0;
+}
+#endif
+
+#if defined(AURA_ARM64)
+static inline __attribute__((always_inline)) int
+book_fused_runs_neon_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint32_t cnt1,
+                       const uint32_t *restrict e, void *restrict idx, const int wide) {
+    const int64_t *g0 = gc[0], *g1 = gc[1];
+    uint16_t *restrict o16 = (uint16_t *)idx;
+    uint32_t *restrict o32 = (uint32_t *)idx;
+    const uint32x4_t vcnt0 = vdupq_n_u32(cnt0);
+    const uint32x4_t vlim0 = vdupq_n_u32(cnt0);
+    const uint32x4_t vlim1 = vdupq_n_u32(cnt1);
+    uint32x4_t vbad = vdupq_n_u32(0);
+    uint32_t l0 = 0, l1 = cnt0;
+    int64_t pos = 0;
+#define BF_PUT4(P, V)                                                                                                  \
+    do {                                                                                                               \
+        if (!wide) vst1_u16(o16 + (P), vmovn_u32(V));                                                                  \
+        else vst1q_u32(o32 + (P), (V));                                                                                \
+    } while (0)
+#define BF_RUN_NEON(LEAD, C, IS_ASK)                                                                                   \
+    do {                                                                                                               \
+        const int64_t c_ = (C);                                                                                        \
+        const uint32_t d_ = (LEAD) - 1u - e[pos], f_ = d_ + e[pos + 1];                                                \
+        const uint32x4_t vd_ = vdupq_n_u32(d_);                                                                        \
+        const uint32x4_t vlim_ = (IS_ASK) ? vlim1 : vlim0;                                                             \
+        {                                                                                                              \
+            const uint32x4_t v_ = vaddq_u32(vld1q_u32(e + pos + 1), vd_);                                              \
+            const uint32x4_t u_ = (IS_ASK) ? vsubq_u32(v_, vcnt0) : v_;                                                \
+            const uint32x4_t bad_ = vcgeq_u32(u_, vlim_);                                                              \
+            const int rem_ = c_ < 4 ? (int)c_ : 4;                                                                     \
+            const uint32x4_t live_ = vld1q_u32(FUSED_MASK8 + 8 - rem_);                                                \
+            vbad = vorrq_u32(vbad, vandq_u32(bad_, live_));                                                            \
+            BF_PUT4(pos, v_);                                                                                          \
+        }                                                                                                              \
+        if (__builtin_expect(c_ > 4, 0)) {                                                                             \
+            int64_t j_ = 4;                                                                                            \
+            for (; j_ + 4 <= c_; j_ += 4) {                                                                            \
+                const uint32x4_t v_ = vaddq_u32(vld1q_u32(e + pos + j_ + 1), vd_);                                     \
+                const uint32x4_t u_ = (IS_ASK) ? vsubq_u32(v_, vcnt0) : v_;                                            \
+                vbad = vorrq_u32(vbad, vcgeq_u32(u_, vlim_));                                                          \
+                BF_PUT4(pos + j_, v_);                                                                                 \
+            }                                                                                                          \
+            if (j_ < c_) {                                                                                             \
+                const uint32x4_t v_ = vaddq_u32(vld1q_u32(e + pos + j_ + 1), vd_);                                     \
+                const uint32x4_t u_ = (IS_ASK) ? vsubq_u32(v_, vcnt0) : v_;                                            \
+                const uint32x4_t live_ = vld1q_u32(FUSED_MASK8 + 8 - (int)(c_ - j_));                                  \
+                vbad = vorrq_u32(vbad, vandq_u32(vcgeq_u32(u_, vlim_), live_));                                        \
+                BF_PUT4(pos + j_, v_);                                                                                 \
+            }                                                                                                          \
+        }                                                                                                              \
+        (LEAD) = book_fused_sel((LEAD), c_, f_);                                                                       \
+        pos += c_;                                                                                                     \
+    } while (0)
+    for (int64_t m = 0; m < n_parent; m++) {
+        BF_RUN_NEON(l0, g0[m], 0);
+        BF_RUN_NEON(l1, g1[m], 1);
+    }
+#undef BF_RUN_NEON
+#undef BF_PUT4
+    return vmaxvq_u32(vbad) ? -1 : 0;
+}
+#endif
+
+static inline __attribute__((always_inline)) int
+book_fused_runs_scalar_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint32_t cnt1,
+                         const uint32_t *restrict e, void *restrict idx, const int wide) {
+    const int64_t *g0 = gc[0], *g1 = gc[1];
+    uint16_t *restrict o16 = (uint16_t *)idx;
+    uint32_t *restrict o32 = (uint32_t *)idx;
+    uint32_t l0 = 0, l1 = cnt0, bad = 0;
     int64_t pos = 0;
     for (int64_t m = 0; m < n_parent; m++) {
         const int64_t c0 = g0[m], c1 = g1[m];
-        l0 = book_fused_run(l0, c0, pos, 0, e, idx, grp);
-        pos += c0;
-        l1 = book_fused_run(l1, c1, pos, 0x0101010101010101ULL, e, idx, grp);
-        pos += c1;
+        {
+            const uint32_t d = l0 - 1u - e[pos], f = d + e[pos + 1];
+            for (int64_t j = 0; j < c0; j++) {
+                const uint32_t v = d + e[pos + j + 1];
+                bad |= (uint32_t)(v >= cnt0);
+                if (!wide) o16[pos + j] = (uint16_t)v;
+                else o32[pos + j] = v;
+            }
+            l0 = book_fused_sel(l0, c0, f);
+            pos += c0;
+        }
+        {
+            const uint32_t d = l1 - 1u - e[pos], f = d + e[pos + 1];
+            for (int64_t j = 0; j < c1; j++) {
+                const uint32_t v = d + e[pos + j + 1];
+                bad |= (uint32_t)(v - cnt0 >= cnt1);
+                if (!wide) o16[pos + j] = (uint16_t)v;
+                else o32[pos + j] = v;
+            }
+            l1 = book_fused_sel(l1, c1, f);
+            pos += c1;
+        }
     }
+    return bad ? -1 : 0;
+}
+
+static __attribute__((noinline)) int book_fused_runs(int64_t *const *gc, int64_t n_parent, uint32_t cnt0,
+                                                     uint32_t cnt1, const uint32_t *e, void *idx, int wide,
+                                                     int use_neon) {
+#if defined(AURA_X86) && defined(AURA_VARIANT)
+    (void)use_neon;
+    if (!wide) return book_fused_runs_avx2_t(gc, n_parent, cnt0, cnt1, e, idx, 0);
+    return book_fused_runs_avx2_t(gc, n_parent, cnt0, cnt1, e, idx, 1);
+#elif defined(AURA_ARM64)
+    if (use_neon) {
+        if (!wide) return book_fused_runs_neon_t(gc, n_parent, cnt0, cnt1, e, idx, 0);
+        return book_fused_runs_neon_t(gc, n_parent, cnt0, cnt1, e, idx, 1);
+    }
+#else
+    (void)use_neon;
+#endif
+    if (!wide) return book_fused_runs_scalar_t(gc, n_parent, cnt0, cnt1, e, idx, 0);
+    return book_fused_runs_scalar_t(gc, n_parent, cnt0, cnt1, e, idx, 1);
 }
 
 static __attribute__((noinline)) int book_lvl_fused(const LevelLayout *L, const int64_t *res, int64_t *const *gc,
-                                                    int64_t n_parent,
-                          int64_t n_child, uint32_t *e, void *idx, uint8_t *grp) {
+                                                    int64_t n_parent, int64_t n_child, uint32_t *e, void *idx) {
     const uint32_t cnt0 = (uint32_t)L->cnt[0], cnt1 = (uint32_t)L->cnt[1];
     const int64_t nn = n_child + 8;
+    const int use_neon = isa() == ISA_NEON;
     /* 1. the running sums (exclusive): e[k + 1] = e[k] + residual k + 1 */
     e[0] = 0;
     int64_t k = 0;
@@ -1908,6 +2195,34 @@ static __attribute__((noinline)) int book_lvl_fused(const LevelLayout *L, const 
         _mm256_store_si256((__m256i *)b4, big);
         far = b4[0] | b4[1] | b4[2] | b4[3];
     }
+#elif defined(AURA_ARM64)
+    if (use_neon) {
+        const uint64x2_t one64 = vdupq_n_u64(1), bias64 = vdupq_n_u64(1ULL << 31);
+        const uint32x4_t zero32 = vdupq_n_u32(0);
+        uint32x4_t acc = zero32;
+        uint64x2_t big0 = vdupq_n_u64(0), big1 = vdupq_n_u64(0);
+        for (; k + 8 <= nn; k += 8) {
+            const uint64x2_t ra0 = vld1q_u64((const uint64_t *)(res + k));
+            const uint64x2_t rb0 = vld1q_u64((const uint64_t *)(res + k + 2));
+            const uint64x2_t ra1 = vld1q_u64((const uint64_t *)(res + k + 4));
+            const uint64x2_t rb1 = vld1q_u64((const uint64_t *)(res + k + 6));
+            big0 = vorrq_u64(big0, vorrq_u64(vaddq_u64(ra0, bias64), vaddq_u64(rb0, bias64)));
+            big1 = vorrq_u64(big1, vorrq_u64(vaddq_u64(ra1, bias64), vaddq_u64(rb1, bias64)));
+            uint32x4_t x0 = vmovn_high_u64(vmovn_u64(vaddq_u64(ra0, one64)), vaddq_u64(rb0, one64));
+            uint32x4_t x1 = vmovn_high_u64(vmovn_u64(vaddq_u64(ra1, one64)), vaddq_u64(rb1, one64));
+            x0 = vaddq_u32(x0, vextq_u32(zero32, x0, 3));
+            x0 = vaddq_u32(x0, vextq_u32(zero32, x0, 2));
+            x1 = vaddq_u32(x1, vextq_u32(zero32, x1, 3));
+            x1 = vaddq_u32(x1, vextq_u32(zero32, x1, 2));
+            x1 = vaddq_u32(x1, vdupq_laneq_u32(x0, 3));
+            vst1q_u32(e + k + 1, vaddq_u32(x0, acc));
+            vst1q_u32(e + k + 5, vaddq_u32(x1, acc));
+            acc = vaddq_u32(acc, vdupq_laneq_u32(x1, 3));
+        }
+        run = e[k];
+        const uint64x2_t big = vorrq_u64(big0, big1);
+        far = vgetq_lane_u64(big, 0) | vgetq_lane_u64(big, 1);
+    }
 #endif
     for (; k < nn; k++) {
         far |= (uint64_t)res[k] + (1ULL << 31);
@@ -1915,27 +2230,8 @@ static __attribute__((noinline)) int book_lvl_fused(const LevelLayout *L, const 
         e[k + 1] = run;
     }
     if (far >> 32) return -1;
-    /* 2. the indexes and groups, a run at a time; no branch on a run's length up to 8 */
-    uint32_t *o32 = (uint32_t *)idx;
-    book_fused_runs(gc, n_parent, cnt0, e, o32, grp);
-    /* 3. every index inside its row's group, one OR tested once per block; narrowed to 16 bits in place (forward)
-       in a block of at most 65,536 levels */
-    uint32_t bad = 0;
-    if (L->wide) {
-        for (k = 0; k < n_child; k++) {
-            const int h = grp[k] != 0;
-            bad |= (uint32_t)(o32[k] - (h ? cnt0 : 0) >= (h ? cnt1 : cnt0));
-        }
-    } else {
-        uint16_t *o16 = (uint16_t *)idx;
-        for (k = 0; k < n_child; k++) {
-            const uint32_t v = o32[k];
-            const int h = grp[k] != 0;
-            bad |= (uint32_t)(v - (h ? cnt0 : 0) >= (h ? cnt1 : cnt0));
-            o16[k] = (uint16_t)v;
-        }
-    }
-    return bad ? -1 : 0;
+    /* 2. indexes range-checked and narrowed directly to 16 or 32 bits, a run at a time */
+    return book_fused_runs(gc, n_parent, cnt0, cnt1, e, idx, L->wide, use_neon);
 }
 
 /* book_lvl_lead_t compiled for each variant (lead_run8 is a constant there, so it inlines) */
@@ -1944,11 +2240,18 @@ static AURA_TGT_AVX2 void book_lvl_lead_avx2(const AuraSchema *s, const LevelLay
                                              int64_t *lvl, int64_t *const *gc, int64_t n_parent, int64_t n_child) {
     book_lvl_lead_t(s, L, res, lvl, gc, n_parent, n_child, lead_run8_avx2);
 }
+#elif defined(AURA_ARM64)
+static void book_lvl_lead_neon(const AuraSchema *s, const LevelLayout *L, const int64_t *res,
+                               int64_t *lvl, int64_t *const *gc, int64_t n_parent, int64_t n_child) {
+    book_lvl_lead_t(s, L, res, lvl, gc, n_parent, n_child, lead_run8_neon);
+}
 #endif
 static void book_lvl_lead(const AuraSchema *s, const LevelLayout *L, const int64_t *res, int64_t *lvl,
                           int64_t *const *gc, int64_t n_parent, int64_t n_child) {
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) { book_lvl_lead_avx2(s, L, res, lvl, gc, n_parent, n_child); return; }
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) { book_lvl_lead_neon(s, L, res, lvl, gc, n_parent, n_child); return; }
 #endif
     book_lvl_lead_t(s, L, res, lvl, gc, n_parent, n_child, lead_run8_scalar);
 }
