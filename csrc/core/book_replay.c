@@ -241,20 +241,6 @@ static void book_prices_f64_idx(const double *restrict tab, const void *restrict
    2. book_apply_view (a depth view only): the arrays applied to a book of sizes by level number, the best bid and
       ask kept as level numbers, the clears of the list applied at the end of their message, the view written. */
 #ifndef AURA_VARIANT /* types and data: once, in the baseline pass (see csrc/aura.c) */
-/* Lane masks for 0..8 live lanes: FUSED_MASK8 + 8 - rem has `rem` all-ones followed by zeros */
-static const uint32_t FUSED_MASK8[16] = {
-    ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u,
-    0u,  0u,  0u,  0u,  0u,  0u,  0u,  0u
-};
-#if defined(AURA_ARM64)
-/* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18 (Markstein exact FMA sequence on NEON) */
-static const double BOOK_INV_P10D[19] = {
-    1.0 / 1e0,  1.0 / 1e1,  1.0 / 1e2,  1.0 / 1e3,  1.0 / 1e4,
-    1.0 / 1e5,  1.0 / 1e6,  1.0 / 1e7,  1.0 / 1e8,  1.0 / 1e9,
-    1.0 / 1e10, 1.0 / 1e11, 1.0 / 1e12, 1.0 / 1e13, 1.0 / 1e14,
-    1.0 / 1e15, 1.0 / 1e16, 1.0 / 1e17, 1.0 / 1e18
-};
-#endif
 typedef struct {
     const LevelLayout *L;
     const int64_t     *tab;
@@ -268,6 +254,7 @@ typedef struct {
     uint8_t           *sspc[MAX_STATE_COLS]; /* the kinds (pass 1 writes its first selector over them) */
     uint8_t           *sspc1[MAX_STATE_COLS]; /* room for pass 1's second selector */
     int64_t           *sout[MAX_STATE_COLS]; /* sizes per row, or NULL (they are then written over sres) */
+    uint64_t           row_hi[MAX_STATE_COLS]; /* bitwise OR of every emitted size per column (pass 1 width check) */
     int64_t           *val;     /* ws->bk_val: BOOK_SLOTS values per level and state column (mirrored group 0) */
     uint32_t          *stamp;   /* T stamps, when snap */
     uint32_t          *rest;    /* when snap: T + rows, a list holding every resting level (and maybe others) */
@@ -285,41 +272,41 @@ typedef struct {
 #endif
 
 /* Exact int64 -> double / 10^scale conversion (scale in 0..22) for depth views: uses emit_f64_strip (AVX-512/AVX2
-   Markstein FMA) on x86-64, bit-exact NEON Markstein FMA on ARM64 when ISA_NEON, and exact division on scalar.
+   Markstein FMA) on x86-64, 4x-unrolled branch-free hardware vdivq_f64 on ARM64 NEON (bit-exact for every int64_t
+   and 1 <= scale <= 22, >2x faster than Markstein FMA on Apple Silicon), and exact division on scalar.
    src and dst must not alias. */
-static void book_f64_from_i64(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
+static inline void book_f64_from_i64_isa(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst,
+                                         int use_neon) {
     if (n <= 0) return;
 #if defined(AURA_X86)
+    (void)use_neon;
     emit_f64_strip(src, n, scale, dst, 0, 0);
 #elif defined(AURA_ARM64)
-    if (isa() == ISA_NEON) {
+    if (use_neon) {
         if (scale == 0) {
             int64_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                vst1q_f64(dst + i,     vcvtq_f64_s64(vld1q_s64(src + i)));
+                vst1q_f64(dst + i + 2, vcvtq_f64_s64(vld1q_s64(src + i + 2)));
+                vst1q_f64(dst + i + 4, vcvtq_f64_s64(vld1q_s64(src + i + 4)));
+                vst1q_f64(dst + i + 6, vcvtq_f64_s64(vld1q_s64(src + i + 6)));
+            }
             for (; i + 2 <= n; i += 2) vst1q_f64(dst + i, vcvtq_f64_s64(vld1q_s64(src + i)));
             for (; i < n; i++) dst[i] = (double)src[i];
             return;
         }
-        if (scale <= 18) {
-            const double p10 = P10D[scale], inv = BOOK_INV_P10D[scale];
-            const float64x2_t vp10 = vdupq_n_f64(p10), vinv = vdupq_n_f64(inv);
-            const int64x2_t vlim = vdupq_n_s64(1LL << 51), vnlim = vdupq_n_s64(-(1LL << 51));
-            int64_t i = 0;
-            for (; i + 2 <= n; i += 2) {
-                const int64x2_t vx = vld1q_s64(src + i);
-                const uint64x2_t bad = vorrq_u64(vcgtq_s64(vx, vlim), vcgtq_s64(vnlim, vx));
-                if (__builtin_expect((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) == 0, 1)) {
-                    const float64x2_t vd = vcvtq_f64_s64(vx);
-                    const float64x2_t q0 = vmulq_f64(vd, vinv);
-                    const float64x2_t rem = vfmsq_f64(vd, q0, vp10);
-                    vst1q_f64(dst + i, vfmaq_f64(q0, rem, vinv));
-                } else {
-                    dst[i] = (double)src[i] / p10;
-                    dst[i + 1] = (double)src[i + 1] / p10;
-                }
-            }
-            for (; i < n; i++) dst[i] = (double)src[i] / p10;
-            return;
+        const double p10 = P10D[scale <= 22 ? scale : 0];
+        const float64x2_t vp10 = vdupq_n_f64(p10);
+        int64_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            vst1q_f64(dst + i,     vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i)),     vp10));
+            vst1q_f64(dst + i + 2, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 2)), vp10));
+            vst1q_f64(dst + i + 4, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 4)), vp10));
+            vst1q_f64(dst + i + 6, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 6)), vp10));
         }
+        for (; i + 2 <= n; i += 2) vst1q_f64(dst + i, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i)), vp10));
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
+        return;
     }
     if (scale == 0) {
         for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
@@ -328,7 +315,16 @@ static void book_f64_from_i64(const int64_t *restrict src, int64_t n, uint8_t sc
         for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i] / p10;
     }
 #else
+    (void)use_neon;
     emit_f64_strip(src, n, scale, dst, 0, 0);
+#endif
+}
+
+static void book_f64_from_i64(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
+#if defined(AURA_ARM64)
+    book_f64_from_i64_isa(src, n, scale, dst, isa() == ISA_NEON);
+#else
+    book_f64_from_i64_isa(src, n, scale, dst, 0);
 #endif
 }
 
@@ -437,11 +433,14 @@ static void book_kind_slots(uint8_t *k, uint8_t *s1, int64_t n) {
 }
 
 /* Pass 1 for rows [i0, i1) of one state column: per row two loads at slots the row selects, the item added, two stores
-   into the level's slots and one into the output. No branch and no select on the kind (mixed row by row); a level
-   listed twice is still right, since the core commits stores in order. */
-static inline __attribute__((always_inline)) void book_sizes_rows(const void *idx, const int wide, int64_t i0,
-                                                                   int64_t i1, const int64_t *rr, const uint8_t *s0,
-                                                                   const uint8_t *s1, int64_t *cp, int64_t *out) {
+   into the level's slots and one into the output, fusing the 32-bit-fit OR into *hi_io. rr and out may alias when
+   sout == NULL, so only idx, s0, s1, cp, and hi_io are restrict. */
+static inline __attribute__((always_inline)) void book_sizes_rows(const void *restrict idx, const int wide, int64_t i0,
+                                                                   int64_t i1, const int64_t *rr,
+                                                                   const uint8_t *restrict s0,
+                                                                   const uint8_t *restrict s1, int64_t *restrict cp,
+                                                                   int64_t *out, uint64_t *restrict hi_io) {
+    uint64_t hi = *hi_io;
     for (int64_t i = i0; i < i1; i++) {
         const int64_t n4 = BOOK_SLOTS * BOOK_IDX(idx, wide, i);
         const int64_t nv = (int64_t)((uint64_t)cp[n4 + s0[i]] + (uint64_t)rr[i]);
@@ -449,7 +448,9 @@ static inline __attribute__((always_inline)) void book_sizes_rows(const void *id
         cp[n4 + 1] = pv;
         cp[n4] = nv;
         out[i] = nv;
+        hi |= (uint64_t)nv;
     }
+    *hi_io = hi;
 }
 
 /* Pass 1 of a block: sizes of every wanted state column; with snapshot messages, message by message, and after a
@@ -465,11 +466,13 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         out[sc] = J->sout[sc] ? J->sout[sc] : J->sres[sc];
         s0[sc] = J->sspc[sc];
         s1[sc] = J->sspc1[sc];
+        J->row_hi[sc] = 0;
         if (J->sres[sc]) book_kind_slots(s0[sc], s1[sc], J->n_child);
     }
     if (!J->snap) {
         for (int sc = 0; sc < J->S; sc++)
-            if (J->sres[sc]) book_sizes_rows(J->idx, wide, 0, J->n_child, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
+            if (J->sres[sc])
+                book_sizes_rows(J->idx, wide, 0, J->n_child, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc], &J->row_hi[sc]);
         return;
     }
     int64_t nrest = 0;
@@ -485,7 +488,8 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         for (; mc < J->n_parent && J->snap[mc] == 0; mc++) run += J->mrows[mc];
         if (run > 0) {
             for (int sc = 0; sc < J->S; sc++)
-                if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + run, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
+                if (J->sres[sc])
+                    book_sizes_rows(J->idx, wide, pos, pos + run, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc], &J->row_hi[sc]);
             if (!all_rest) {
                 if (!J->rep && nrest + run >= T) all_rest = 1;
                 else for (int64_t i = pos; i < pos + run; i++) J->rest[nrest++] = (uint32_t)BOOK_IDX(J->idx, wide, i);
@@ -497,7 +501,8 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
         m = mc;
         const int64_t cm = J->mrows[m];
         for (int sc = 0; sc < J->S; sc++)
-            if (J->sres[sc]) book_sizes_rows(J->idx, wide, pos, pos + cm, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc]);
+            if (J->sres[sc])
+                book_sizes_rows(J->idx, wide, pos, pos + cm, J->sres[sc], s0[sc], s1[sc], cp[sc], out[sc], &J->row_hi[sc]);
         if (cm == last_c &&
                    !memcmp((const uint8_t *)J->idx + (wide ? 4 : 2) * pos, (const uint8_t *)J->idx + (wide ? 4 : 2) * last_s,
                            (size_t)cm * (wide ? 4 : 2))) {
@@ -543,68 +548,86 @@ static inline __attribute__((always_inline)) void book_sizes_t(BookJob *J, const
     J->n_clr = nclr;
 }
 
-/* Emit the top dcap resting levels of one side [start, end) into px_dst/qty_dst (int64 ticks or directly as double
-   when as_float, avoiding a second pass over the output). Uses the L1 occupancy bitset when present (64 empty levels
-   per load via ctzll). Returns the cutoff index `last`: index of the dcap-th resting level, or end - 1 if fewer than
-   dcap levels rest (so any update at n <= last on that side marks the side dirty). */
+/* Emit the top dcap resting levels of one side [start, end) directly into px_dst/qty_dst (int64 ticks or directly as
+   double when as_float, avoiding a second pass over the output). Uses the L1 occupancy bitset when present (64 empty
+   levels per load via ctzll). Returns the cutoff index `last`: index of the dcap-th resting level, or end - 1 if fewer
+   than dcap levels rest (so any update at n <= last on that side marks the side dirty). */
 static inline __attribute__((always_inline)) int64_t
 book_emit_side(const int64_t *tab, const double *tab_f64, const int64_t *cur, const uint64_t *occ, int64_t start,
                int64_t end, int64_t end0, int32_t dcap, const int is_bid, const int as_float, uint8_t qty_scale,
                const int use_neon, void *px_dst, void *qty_dst) {
-    int64_t lv[64], qt[64];
+    int64_t last_idx = end - 1;
     int32_t d = 0;
-    if (occ) {
-        if (start < end) {
-            int64_t w = start >> 6;
-            const int64_t wend = (end + 63) >> 6;
-            uint64_t bits = occ[w] & (~0ULL << (start & 63));
-            for (;;) {
-                while (bits) {
-                    const int64_t idx = (w << 6) + __builtin_ctzll(bits);
-                    if (idx >= end) goto collected;
-                    bits &= bits - 1;
-                    lv[d] = idx;
-                    qt[d] = cur[idx];
-                    if (++d == dcap) goto collected;
-                }
-                if (++w >= wend) break;
-                bits = occ[w];
-            }
-        }
-    collected:;
-    } else {
-        for (int64_t k = start; d < dcap && k < end;) {
-            lv[d] = k;
-            qt[d] = cur[k];
-            d++;
-            if (d < dcap) k = book_rest_above_isa(cur, k, end, use_neon);
-        }
-    }
     if (!as_float) {
-        int64_t *px = (int64_t *)px_dst, *qy = (int64_t *)qty_dst;
-        if (d > 0) {
-            if (is_bid) {
-                const int64_t *t0 = tab + end0 - 1;
-                for (int32_t j = 0; j < d; j++) { px[j] = t0[-lv[j]]; qy[j] = qt[j]; }
-            } else {
-                for (int32_t j = 0; j < d; j++) { px[j] = tab[lv[j]]; qy[j] = qt[j]; }
+        int64_t *restrict px = (int64_t *)px_dst, *restrict qy = (int64_t *)qty_dst;
+        const int64_t *t0 = tab + end0 - 1;
+        if (occ) {
+            if (start < end) {
+                int64_t w = start >> 6;
+                const int64_t wend = (end + 63) >> 6;
+                uint64_t bits = occ[w] & (~0ULL << (start & 63));
+                for (;;) {
+                    while (bits) {
+                        const int64_t idx = (w << 6) + __builtin_ctzll(bits);
+                        if (idx >= end) goto done_i64;
+                        bits &= bits - 1;
+                        px[d] = is_bid ? t0[-idx] : tab[idx];
+                        qy[d] = cur[idx];
+                        last_idx = idx;
+                        if (++d == dcap) goto done_i64;
+                    }
+                    if (++w >= wend) break;
+                    bits = occ[w];
+                }
+            }
+        done_i64:;
+        } else {
+            for (int64_t k = start; d < dcap && k < end;) {
+                px[d] = is_bid ? t0[-k] : tab[k];
+                qy[d] = cur[k];
+                last_idx = k;
+                d++;
+                if (d < dcap) k = book_rest_above_isa(cur, k, end, use_neon);
             }
         }
         for (int32_t j = d; j < dcap; j++) { px[j] = INT64_MIN; qy[j] = 0; }
     } else {
-        double *px = (double *)px_dst, *qy = (double *)qty_dst;
-        if (d > 0) {
-            if (is_bid) {
-                const double *t0 = tab_f64 + end0 - 1;
-                for (int32_t j = 0; j < d; j++) px[j] = t0[-lv[j]];
-            } else {
-                for (int32_t j = 0; j < d; j++) px[j] = tab_f64[lv[j]];
+        double *restrict px = (double *)px_dst, *restrict qy = (double *)qty_dst;
+        const double *t0 = tab_f64 + end0 - 1;
+        int64_t qt[64];
+        if (occ) {
+            if (start < end) {
+                int64_t w = start >> 6;
+                const int64_t wend = (end + 63) >> 6;
+                uint64_t bits = occ[w] & (~0ULL << (start & 63));
+                for (;;) {
+                    while (bits) {
+                        const int64_t idx = (w << 6) + __builtin_ctzll(bits);
+                        if (idx >= end) goto done_f64;
+                        bits &= bits - 1;
+                        px[d] = is_bid ? t0[-idx] : tab_f64[idx];
+                        qt[d] = cur[idx];
+                        last_idx = idx;
+                        if (++d == dcap) goto done_f64;
+                    }
+                    if (++w >= wend) break;
+                    bits = occ[w];
+                }
             }
-            book_f64_from_i64(qt, d, qty_scale, qy);
+        done_f64:;
+        } else {
+            for (int64_t k = start; d < dcap && k < end;) {
+                px[d] = is_bid ? t0[-k] : tab_f64[k];
+                qt[d] = cur[k];
+                last_idx = k;
+                d++;
+                if (d < dcap) k = book_rest_above_isa(cur, k, end, use_neon);
+            }
         }
+        if (d > 0) book_f64_from_i64_isa(qt, d, qty_scale, qy, use_neon);
         for (int32_t j = d; j < dcap; j++) { px[j] = NAN; qy[j] = 0.0; }
     }
-    return (d == dcap) ? lv[dcap - 1] : (end - 1);
+    return (d == dcap) ? last_idx : (end - 1);
 }
 
 #define BOOK_OCC_SET(occ, n, r_)                                                                                       \
@@ -679,6 +702,7 @@ static inline __attribute__((always_inline)) void book_apply_view_t(BookJob *J, 
 #elif defined(AURA_ARM64)
     const int64x2_t z64 = vdupq_n_s64(0);
     const uint32x4_t vend0_u32 = vdupq_n_u32((uint32_t)end0);
+    const uint32x4_t iota4 = {0u, 1u, 2u, 3u};
 #endif
     for (int64_t m = 0; m < J->n_parent; m++) {
         const int64_t cm = J->mrows[m];
@@ -745,7 +769,7 @@ static inline __attribute__((always_inline)) void book_apply_view_t(BookJob *J, 
                 const uint64x2_t ra = vcgtq_s64(vld1q_s64(sz + c0), z64);
                 const uint64x2_t rb = vcgtq_s64(vld1q_s64(sz + c0 + 2), z64);
                 const uint32x4_t rs = vmovn_high_u64(vmovn_u64(ra), rb);
-                const uint32x4_t live = vld1q_u32(FUSED_MASK8 + 8 - (int)cn);
+                const uint32x4_t live = vcgtq_u32(vdupq_n_u32((uint32_t)cn), iota4);
                 const uint32x4_t cur = vbslq_u32(vcgeq_u32(x, vend0_u32), vdupq_n_u32((uint32_t)b1), vdupq_n_u32((uint32_t)b0));
                 const uint32x4_t hit = vorrq_u32(vandq_u32(rs, vcltq_u32(x, cur)), vbicq_u32(vceqq_u32(x, cur), rs));
                 if (__builtin_expect(vmaxvq_u32(vandq_u32(hit, live)) == 0, 1)) {
@@ -834,10 +858,14 @@ typedef struct {
     } while (0)
 
 /* the next resting level above k and below end (end if none) */
-static inline __attribute__((always_inline)) int64_t rarr_above(const RArr *A, const int vw, int64_t k, int64_t end) {
+static inline __attribute__((always_inline)) int64_t rarr_above_isa(const RArr *A, const int vw, int64_t k,
+                                                                     int64_t end, const int use_neon) {
 #if defined(AURA_X86) && defined(AURA_VARIANT)
+    (void)use_neon;
     if (vw == 32) { /* 8 levels per load; the loop goes round only across 8 empty levels */
         const uint32_t *bk = (const uint32_t *)A->bk;
+        if (k + 1 < end && bk[k + 1] != 0) return k + 1;
+        k++;
         for (;;) {
             const int64_t lim = end - k - 1;
             if (lim <= 0) return end;
@@ -848,11 +876,13 @@ static inline __attribute__((always_inline)) int64_t rarr_above(const RArr *A, c
             k += 8;
         }
     }
-    return book_rest_above((const int64_t *)A->bk, k, end);
+    return book_rest_above_isa((const int64_t *)A->bk, k, end, 0);
 #elif defined(AURA_ARM64)
-    if (isa() == ISA_NEON) {
+    if (use_neon) {
         if (vw == 32) {
             const uint32_t *bk = (const uint32_t *)A->bk;
+            if (k + 1 < end && bk[k + 1] != 0) return k + 1;
+            k++;
             const uint32x4_t zero = vdupq_n_u32(0);
             const uint32x4_t w4 = {1u, 2u, 4u, 8u};
             for (;;) {
@@ -878,15 +908,24 @@ static inline __attribute__((always_inline)) int64_t rarr_above(const RArr *A, c
     do k++; while (k < end && RA_BK(A, vw, k) <= 0);
     return k < end ? k : end;
 #else
-    if (vw == 64) return book_rest_above((const int64_t *)A->bk, k, end);
+    (void)use_neon;
+    if (vw == 64) return book_rest_above_isa((const int64_t *)A->bk, k, end, 0);
     do k++; while (k < end && RA_BK(A, vw, k) <= 0);
     return k < end ? k : end;
 #endif
 }
 
+static inline __attribute__((always_inline)) int64_t rarr_above(const RArr *A, const int vw, int64_t k, int64_t end) {
+#if defined(AURA_ARM64)
+    return rarr_above_isa(A, vw, k, end, isa() == ISA_NEON);
+#else
+    return rarr_above_isa(A, vw, k, end, 0);
+#endif
+}
+
 /* Non-inline entry for reader.c's aura_replay_book_top to walk with the active SIMD variant */
-static int64_t rarr_above_call(const RArr *A, int vw, int64_t k, int64_t end) {
-    return vw == 32 ? rarr_above(A, 32, k, end) : rarr_above(A, 64, k, end);
+static int64_t rarr_above_call(const RArr *A, int vw, int64_t k, int64_t end, int use_neon) {
+    return vw == 32 ? rarr_above_isa(A, 32, k, end, use_neon) : rarr_above_isa(A, 64, k, end, use_neon);
 }
 
 /* After clears (which only empty levels): a best that emptied walks upward from where it was */
@@ -947,138 +986,491 @@ static inline __attribute__((always_inline)) void rarr_rows_scalar(RArr *A, cons
 }
 
 #if defined(AURA_X86) && defined(AURA_VARIANT)
-/* Rows [i0, i1) of a block with 16-bit indexes, 32-bit sizes and fewer than 65,536 levels, 8 rows per step. Both
-   sides sit in one register of 16 x 16 bits (bids in the low 128 bits, asks in the high 128; the step's 8 indexes
-   in both halves). A row with size on its side below the running best lowers it: a running minimum over the lanes,
-   no branch. The size at the best after row j is the size of the last row k <= j that wrote the best of its own
-   moment (that is also the last row that wrote the best after row j: a row that lowers the best writes that level
-   itself), else the size before the step. The one branch is a row that empties the running best (a few percent of
-   steps): its path is out of line (rarr_rare_avx2), so the loop keeps its values in registers. */
-/* The rare step: row f is the first of the step at i whose size is 0 at its side's running best (em: the emptying
-   mask, 2 bits per row and half; bv: the bests after each row as if no row emptied one). Rows 0 .. f are stored
-   (the later ones write the spare level nt, which is reset: no loop on f), the side's best walks upward from the
-   emptied level on the book after row f, and row f's outputs are written. The rows after f that each empty their
-   side's new best (a message that takes several best levels away, one after the other) are applied here too, one
-   by one. The bests and their sizes after the last row applied go to A; returns the rows applied (the step
-   restarts after them). */
-__attribute__((noinline, cold)) static int64_t rarr_rare_avx2(RArr *A, int64_t i, unsigned em, __m256i bv, uint32_t *ob,
-                                                             uint32_t *oa, uint32_t *oq0, uint32_t *oq1) {
+/* Rows [i0, i1) of a block with 16-bit indexes, 32- or 64-bit sizes and fewer than 65,536 levels, 8 rows per step.
+   Carries complemented vb_inv = ~vb so running min is plain max_epu16 without XOR on the bv/em critical path.
+   In noout mode (out == 0) skips pos/vq computation completely and reads A->q0/q1 once from bk at loop exit. */
+static inline __attribute__((always_inline)) int64_t
+rarr_rare_avx2_t(RArr *A, int64_t i, unsigned em, __m256i bv_inv, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
+                 const int vw) {
     const uint16_t *ix = (const uint16_t *)A->idx + i;
-    const uint32_t *sz = (const uint32_t *)A->size + i;
-    uint32_t *bk = (uint32_t *)A->bk;
     const int64_t nb = A->nb, nt = A->nt;
     const int f = __builtin_ctz((em | (em >> 16)) & 0xFFFFu) >> 1;
-    for (int j = 0; j < 8; j++) bk[j <= f ? ix[j] : nt] = sz[j];
-    bk[nt] = 0;
     _Alignas(32) uint16_t tb[16];
-    _mm256_store_si256((__m256i *)tb, bv);
+    _mm256_store_si256((__m256i *)tb, _mm256_xor_si256(bv_inv, _mm256_set1_epi16(-1)));
     int64_t n0 = tb[f] == 0xFFFF ? nb : tb[f], n1 = tb[8 + f];
-    if ((em >> 16 >> (2 * f)) & 1) n1 = rarr_above(A, 32, n1, nt);
-    else n0 = rarr_above(A, 32, n0, nb);
-    uint32_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
-    if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; oq0[f] = m0; oq1[f] = m1; }
-    int k = f + 1;
-    for (; k < 8; k++) {
-        const int64_t x = ix[k];
-        if (sz[k] != 0 || (x != n0 && x != n1)) break;
-        bk[x] = 0;
-        if (x == n1) { n1 = rarr_above(A, 32, x, nt); m1 = bk[n1]; }
-        else { n0 = rarr_above(A, 32, x, nb); m0 = bk[n0 < nb ? n0 : nt]; }
-        if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; oq0[k] = m0; oq1[k] = m1; }
+    if (vw == 32) {
+        const uint32_t *sz = (const uint32_t *)A->size + i;
+        uint32_t *bk = (uint32_t *)A->bk;
+        for (int j = 0; j < 8; j++) bk[j <= f ? ix[j] : nt] = sz[j];
+        bk[nt] = 0;
+        if ((em >> 16 >> (2 * f)) & 1) n1 = rarr_above_isa(A, 32, n1, nt, 0);
+        else n0 = rarr_above_isa(A, 32, n0, nb, 0);
+        uint32_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
+        uint32_t *p0 = (uint32_t *)oq0, *p1 = (uint32_t *)oq1;
+        if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; p0[f] = m0; p1[f] = m1; }
+        int k = f + 1;
+        for (; k < 8; k++) {
+            const int64_t x = ix[k];
+            if (sz[k] != 0 || (x != n0 && x != n1)) break;
+            bk[x] = 0;
+            if (x == n1) { n1 = rarr_above_isa(A, 32, x, nt, 0); m1 = bk[n1]; }
+            else { n0 = rarr_above_isa(A, 32, x, nb, 0); m0 = bk[n0 < nb ? n0 : nt]; }
+            if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; p0[k] = m0; p1[k] = m1; }
+        }
+        A->b0 = n0; A->b1 = n1; A->q0 = m0; A->q1 = m1;
+        return k;
+    } else {
+        const int64_t *sz = (const int64_t *)A->size + i;
+        int64_t *bk = (int64_t *)A->bk;
+        for (int j = 0; j < 8; j++) bk[j <= f ? ix[j] : nt] = sz[j];
+        bk[nt] = 0;
+        if ((em >> 16 >> (2 * f)) & 1) n1 = rarr_above_isa(A, 64, n1, nt, 0);
+        else n0 = rarr_above_isa(A, 64, n0, nb, 0);
+        int64_t m0 = bk[n0 < nb ? n0 : nt], m1 = bk[n1];
+        int64_t *p0 = (int64_t *)oq0, *p1 = (int64_t *)oq1;
+        if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; p0[f] = m0; p1[f] = m1; }
+        int k = f + 1;
+        for (; k < 8; k++) {
+            const int64_t x = ix[k];
+            if (sz[k] > 0 || (x != n0 && x != n1)) break;
+            bk[x] = sz[k];
+            if (x == n1) { n1 = rarr_above_isa(A, 64, x, nt, 0); m1 = bk[n1]; }
+            else { n0 = rarr_above_isa(A, 64, x, nb, 0); m0 = bk[n0 < nb ? n0 : nt]; }
+            if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; p0[k] = m0; p1[k] = m1; }
+        }
+        A->b0 = n0; A->b1 = n1; A->q0 = m0; A->q1 = m1;
+        return k;
     }
-    A->b0 = n0; A->b1 = n1; A->q0 = m0; A->q1 = m1;
-    return k;
+}
+__attribute__((noinline, cold)) static int64_t rarr_rare_avx2_32(RArr *A, int64_t i, unsigned em, __m256i bv_inv,
+                                                                 uint32_t *ob, uint32_t *oa, void *oq0, void *oq1) {
+    return rarr_rare_avx2_t(A, i, em, bv_inv, ob, oa, oq0, oq1, 32);
+}
+__attribute__((noinline, cold)) static int64_t rarr_rare_avx2_64(RArr *A, int64_t i, unsigned em, __m256i bv_inv,
+                                                                 uint32_t *ob, uint32_t *oa, void *oq0, void *oq1) {
+    return rarr_rare_avx2_t(A, i, em, bv_inv, ob, oa, oq0, oq1, 64);
 }
 
-static inline __attribute__((always_inline)) void rarr_rows_avx2(RArr *A, int64_t i0, int64_t i1, uint32_t *ob,
-                                                                  uint32_t *oa, uint32_t *oq0, uint32_t *oq1,
-                                                                  const int out) {
-    const uint16_t *ix = (const uint16_t *)A->idx + i0; /* row i0 + o at offset o, as the outputs */
-    const uint32_t *sz = (const uint32_t *)A->size + i0;
-    uint32_t *bk = (uint32_t *)A->bk;
-    const int64_t nb = A->nb, n = i1 - i0;
+static inline __attribute__((always_inline)) void rarr_rows_avx2_t(RArr *A, int64_t i0, int64_t i1, uint32_t *ob,
+                                                                    uint32_t *oa, void *oq0, void *oq1, const int vw,
+                                                                    const int out) {
+    const uint16_t *ix = (const uint16_t *)A->idx + i0;
+    const uint32_t *sz32 = (const uint32_t *)A->size + i0;
+    const int64_t *sz64 = (const int64_t *)A->size + i0;
+    uint32_t *bk32 = (uint32_t *)A->bk;
+    int64_t *bk64 = (int64_t *)A->bk;
+    uint32_t *p0_32 = (uint32_t *)oq0, *p1_32 = (uint32_t *)oq1;
+    int64_t *p0_64 = (int64_t *)oq0, *p1_64 = (int64_t *)oq1;
+    const int64_t nb = A->nb, nt = A->nt, n = i1 - i0;
     const __m256i ones = _mm256_set1_epi16(-1), zero = _mm256_setzero_si256();
-    const __m256i lo_ones = _mm256_setr_epi64x(-1, -1, 0, 0); /* the bid half */
+    const __m256i lo_ones = _mm256_setr_epi64x(-1, -1, 0, 0);
     const __m256i vnb16 = _mm256_set1_epi16((short)nb);
-    /* row j's position mark 0x8000 | j: sign-extended to 32 bits it is the vpermd index (low 3 bits) and the blend
-       mask (bit 31) at once */
     const __m256i posm = _mm256_setr_epi16(-32768, -32767, -32766, -32765, -32764, -32763, -32762, -32761, -32768,
                                            -32767, -32766, -32765, -32764, -32763, -32762, -32761);
     const __m256i last16 = _mm256_setr_epi8(14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
                                             14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
     const __m256i seven = _mm256_set1_epi32(7);
-    const __m256i vnb32 = _mm256_set1_epi32((int)nb); /* no bid (0xFFFF in the lanes) is written as nb */
-    /* the best of each side as 16-bit lanes; an empty bid side is 0xFFFF (above every index: nt < 65536) */
-#define RA_VBEST() _mm256_blend_epi32(_mm256_set1_epi16((short)A->b1), _mm256_set1_epi16((short)(A->b0 < nb ? A->b0 : 0xFFFF)), 0x0F)
-    __m256i vb = RA_VBEST();
-    __m256i vq0 = _mm256_set1_epi32((int)A->q0), vq1 = _mm256_set1_epi32((int)A->q1);
+    const __m256i vnb32 = _mm256_set1_epi32((int)nb);
+#define RA_VBEST_INV()                                                                                                 \
+    _mm256_blend_epi32(_mm256_set1_epi16((short)(~(uint16_t)A->b1)),                                                   \
+                       _mm256_set1_epi16((short)(~(uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF))), 0x0F)
+    __m256i vb_inv = RA_VBEST_INV();
+    __m256i vq0_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)A->q0);
+    __m256i vq1_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)A->q1);
+    __m256i vq0_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)A->q0 >> 32));
+    __m256i vq1_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)A->q1 >> 32));
     int64_t o = 0;
     while (o + 8 <= n) {
         const __m256i xi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(ix + o)));
-        const __m256i sv = _mm256_loadu_si256((const __m256i *)(sz + o));
-        const __m256i z32 = _mm256_cmpeq_epi32(sv, zero);
-        const __m256i z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z32, z32), 0x88); /* size 0, both halves */
-        const __m256i isask = _mm256_cmpeq_epi16(_mm256_subs_epu16(vnb16, xi), zero);  /* index >= nb (any nb) */
-        const __m256i side = _mm256_xor_si256(isask, lo_ones); /* low half: bid rows; high half: ask rows */
-        /* candidates: rows that rest on the half's side; the running minimum as a running maximum of ~index */
+        const __m256i xi_inv = _mm256_xor_si256(xi, ones);
+        __m256i z16, sv_lo = zero, sv_hi = zero;
+        if (vw == 32) {
+            sv_lo = _mm256_loadu_si256((const __m256i *)(sz32 + o));
+            const __m256i z32 = _mm256_cmpeq_epi32(sv_lo, zero);
+            z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z32, z32), 0x88);
+        } else {
+            const __m256i sa = _mm256_loadu_si256((const __m256i *)(sz64 + o));
+            const __m256i sb = _mm256_loadu_si256((const __m256i *)(sz64 + o + 4));
+            const __m256i ga = _mm256_cmpgt_epi64(sa, zero), gb = _mm256_cmpgt_epi64(sb, zero);
+            const __m256i gt32 = _mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(ga), _mm256_castsi256_ps(gb), 0x88)), 0xD8);
+            z16 = _mm256_xor_si256(_mm256_permute4x64_epi64(_mm256_packs_epi32(gt32, gt32), 0x88), ones);
+            if (out) {
+                sv_lo = _mm256_permute4x64_epi64(
+                    _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(sa), _mm256_castsi256_ps(sb), 0x88)), 0xD8);
+                sv_hi = _mm256_permute4x64_epi64(
+                    _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(sa), _mm256_castsi256_ps(sb), 0xDD)), 0xD8);
+            }
+        }
+        const __m256i isask = _mm256_cmpeq_epi16(_mm256_subs_epu16(vnb16, xi), zero);
+        const __m256i side = _mm256_xor_si256(isask, lo_ones);
         __m256i y = _mm256_andnot_si256(_mm256_or_si256(xi, z16), side);
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 2));
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 4));
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 8));
-        const __m256i bv = _mm256_min_epu16(_mm256_xor_si256(y, ones), vb); /* best after each row */
-        /* a row of size 0 is no candidate, so the best after it is the best before it: the row empties the best
-           when its index equals the best after it. The same compare marks the rows that wrote the best. */
-        const __m256i eqv = _mm256_cmpeq_epi16(xi, bv);
+        const __m256i bv_inv = _mm256_max_epu16(y, vb_inv);
+        const __m256i eqv = _mm256_cmpeq_epi16(xi_inv, bv_inv);
         const unsigned em = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(z16, eqv));
-        __m256i pos = _mm256_and_si256(eqv, posm);
-        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 2));
-        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 4));
-        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 8));
-        const __m256i p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(pos)); /* 0xFFFF8000 | k, or 0: none */
-        const __m256i p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(pos, 1));
-        vq0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0),
-                                                   _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p0)),
-                                                   _mm256_castsi256_ps(p0)));
-        vq1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1),
-                                                   _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p1)),
-                                                   _mm256_castsi256_ps(p1)));
         if (out) {
-            _mm256_storeu_si256((__m256i *)(oq0 + o), vq0);
-            _mm256_storeu_si256((__m256i *)(oq1 + o), vq1);
+            __m256i pos = _mm256_and_si256(eqv, posm);
+            pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 2));
+            pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 4));
+            pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 8));
+            const __m256i p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(pos));
+            const __m256i p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(pos, 1));
+            const __m256i bv = _mm256_xor_si256(bv_inv, ones);
+            vq0_lo = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0_lo),
+                                                          _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_lo, p0)),
+                                                          _mm256_castsi256_ps(p0)));
+            vq1_lo = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1_lo),
+                                                          _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_lo, p1)),
+                                                          _mm256_castsi256_ps(p1)));
+            if (vw == 32) {
+                _mm256_storeu_si256((__m256i *)(p0_32 + o), vq0_lo);
+                _mm256_storeu_si256((__m256i *)(p1_32 + o), vq1_lo);
+            } else {
+                vq0_hi = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0_hi),
+                                                              _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_hi, p0)),
+                                                              _mm256_castsi256_ps(p0)));
+                vq1_hi = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1_hi),
+                                                              _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_hi, p1)),
+                                                              _mm256_castsi256_ps(p1)));
+                const __m256i l0p = _mm256_permute4x64_epi64(vq0_lo, 0xD8), h0p = _mm256_permute4x64_epi64(vq0_hi, 0xD8);
+                _mm256_storeu_si256((__m256i *)(p0_64 + o), _mm256_unpacklo_epi32(l0p, h0p));
+                _mm256_storeu_si256((__m256i *)(p0_64 + o + 4), _mm256_unpackhi_epi32(l0p, h0p));
+                const __m256i l1p = _mm256_permute4x64_epi64(vq1_lo, 0xD8), h1p = _mm256_permute4x64_epi64(vq1_hi, 0xD8);
+                _mm256_storeu_si256((__m256i *)(p1_64 + o), _mm256_unpacklo_epi32(l1p, h1p));
+                _mm256_storeu_si256((__m256i *)(p1_64 + o + 4), _mm256_unpackhi_epi32(l1p, h1p));
+            }
             _mm256_storeu_si256((__m256i *)(ob + o), _mm256_min_epu32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)), vnb32));
             _mm256_storeu_si256((__m256i *)(oa + o), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(bv, 1)));
         }
         if (__builtin_expect(em == 0, 1)) {
-            for (int j = 0; j < 8; j++) bk[ix[o + j]] = sz[o + j];
-            vb = _mm256_shuffle_epi8(bv, last16);
-            vq0 = _mm256_permutevar8x32_epi32(vq0, seven);
-            vq1 = _mm256_permutevar8x32_epi32(vq1, seven);
+            if (vw == 32) { for (int j = 0; j < 8; j++) bk32[ix[o + j]] = sz32[o + j]; }
+            else { for (int j = 0; j < 8; j++) bk64[ix[o + j]] = sz64[o + j]; }
+            vb_inv = _mm256_shuffle_epi8(bv_inv, last16);
+            if (out) {
+                vq0_lo = _mm256_permutevar8x32_epi32(vq0_lo, seven);
+                vq1_lo = _mm256_permutevar8x32_epi32(vq1_lo, seven);
+                if (vw == 64) {
+                    vq0_hi = _mm256_permutevar8x32_epi32(vq0_hi, seven);
+                    vq1_hi = _mm256_permutevar8x32_epi32(vq1_hi, seven);
+                }
+            }
             o += 8;
         } else {
-            o += rarr_rare_avx2(A, i0 + o, em, bv, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
-                                out ? oq1 + o : NULL);
-            vb = RA_VBEST();
-            vq0 = _mm256_set1_epi32((int)A->q0);
-            vq1 = _mm256_set1_epi32((int)A->q1);
+            o += (vw == 32)
+                     ? rarr_rare_avx2_32(A, i0 + o, em, bv_inv, out ? ob + o : NULL, out ? oa + o : NULL,
+                                         out ? p0_32 + o : NULL, out ? p1_32 + o : NULL)
+                     : rarr_rare_avx2_64(A, i0 + o, em, bv_inv, out ? ob + o : NULL, out ? oa + o : NULL,
+                                         out ? p0_64 + o : NULL, out ? p1_64 + o : NULL);
+            vb_inv = RA_VBEST_INV();
+            if (out) {
+                vq0_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)A->q0);
+                vq1_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)A->q1);
+                if (vw == 64) {
+                    vq0_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)A->q0 >> 32));
+                    vq1_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)A->q1 >> 32));
+                }
+            }
         }
     }
-#undef RA_VBEST
-    const uint16_t l0 = (uint16_t)_mm256_extract_epi16(vb, 0), l1 = (uint16_t)_mm256_extract_epi16(vb, 8);
+#undef RA_VBEST_INV
+    const uint16_t l0 = (uint16_t)(~(uint16_t)_mm256_extract_epi16(vb_inv, 0));
+    const uint16_t l1 = (uint16_t)(~(uint16_t)_mm256_extract_epi16(vb_inv, 8));
     A->b0 = l0 == 0xFFFF ? nb : l0;
     A->b1 = l1;
-    A->q0 = (uint32_t)_mm256_cvtsi256_si32(vq0);
-    A->q1 = (uint32_t)_mm256_cvtsi256_si32(vq1);
-    if (o < n) rarr_rows_scalar(A, 16, 32, i0 + o, i1, ob ? ob + o : NULL, oa ? oa + o : NULL, oq0 ? oq0 + o : NULL,
-                                oq1 ? oq1 + o : NULL, out);
+    A->q0 = A->b0 < nb ? RA_BK(A, vw, A->b0) : 0;
+    A->q1 = A->b1 < nt ? RA_BK(A, vw, A->b1) : 0;
+    if (o < n)
+        rarr_rows_scalar(A, 16, vw, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p0_32 + o) : (uint8_t *)(p0_64 + o)) : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p1_32 + o) : (uint8_t *)(p1_64 + o)) : NULL, out);
 }
-/* With and without the per-row outputs, each a function of its own: inlined into rarr_rows (with the scalar loops
-   of every width) gcc ran out of registers and kept the output pointers and the emptying mask on the stack */
-__attribute__((noinline)) static void rarr_rows_avx2_out(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
-                                                          uint32_t *oq0, uint32_t *oq1) {
-    rarr_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, 1);
+__attribute__((noinline)) static void rarr_rows_avx2_out32(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1) {
+    rarr_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, 32, 1);
 }
-__attribute__((noinline)) static void rarr_rows_avx2_noout(RArr *A, int64_t i0, int64_t i1) {
-    rarr_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, 0);
+__attribute__((noinline)) static void rarr_rows_avx2_noout32(RArr *A, int64_t i0, int64_t i1) {
+    rarr_rows_avx2_t(A, i0, i1, NULL, NULL, NULL, NULL, 32, 0);
+}
+__attribute__((noinline)) static void rarr_rows_avx2_out64(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1) {
+    rarr_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, 64, 1);
+}
+__attribute__((noinline)) static void rarr_rows_avx2_noout64(RArr *A, int64_t i0, int64_t i1) {
+    rarr_rows_avx2_t(A, i0, i1, NULL, NULL, NULL, NULL, 64, 0);
+}
+#elif defined(AURA_ARM64)
+/* ARM64 NEON 8-row-per-step apply for iw == 16, nt < 65536 (both vw == 32 and vw == 64).
+   Bids and asks each occupy one full uint16x8_t register (8 rows/step, matching AVX2), halving carry latency
+   and loop/em-check overhead relative to 4-row-per-step. */
+static inline __attribute__((always_inline)) int64_t
+rarr_rare_neon_t(RArr *A, int64_t i, uint16x8_t em0, uint16x8_t em1, uint16x8_t bv0_inv, uint16x8_t bv1_inv,
+                 uint32_t *ob, uint32_t *oa, void *oq0, void *oq1, const int vw) {
+    const uint16_t *ix = (const uint16_t *)A->idx + i;
+    const int64_t nb = A->nb, nt = A->nt;
+    const uint64_t m0 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(em0, 8)), 0);
+    const uint64_t m1 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(em1, 8)), 0);
+    const int f = __builtin_ctzll(m0 | m1) >> 3;
+    const int is_ask = (int)((m1 >> (8 * f)) & 1ULL);
+    uint16_t tb0[8], tb1[8];
+    vst1q_u16(tb0, vmvnq_u16(bv0_inv));
+    vst1q_u16(tb1, vmvnq_u16(bv1_inv));
+    int64_t n0 = tb0[f] == 0xFFFF ? nb : tb0[f], n1 = tb1[f];
+    if (vw == 32) {
+        const uint32_t *sz = (const uint32_t *)A->size + i;
+        uint32_t *bk = (uint32_t *)A->bk;
+        for (int j = 0; j < 8; j++) bk[j <= f ? ix[j] : nt] = sz[j];
+        bk[nt] = 0;
+        if (is_ask) n1 = rarr_above_isa(A, 32, n1, nt, 1);
+        else n0 = rarr_above_isa(A, 32, n0, nb, 1);
+        uint32_t q0 = bk[n0 < nb ? n0 : nt], q1 = bk[n1];
+        uint32_t *p0 = (uint32_t *)oq0, *p1 = (uint32_t *)oq1;
+        if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; p0[f] = q0; p1[f] = q1; }
+        int k = f + 1;
+        for (; k < 8; k++) {
+            const int64_t x = ix[k];
+            if (sz[k] != 0 || (x != n0 && x != n1)) break;
+            bk[x] = 0;
+            if (x == n1) { n1 = rarr_above_isa(A, 32, x, nt, 1); q1 = bk[n1]; }
+            else { n0 = rarr_above_isa(A, 32, x, nb, 1); q0 = bk[n0 < nb ? n0 : nt]; }
+            if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; p0[k] = q0; p1[k] = q1; }
+        }
+        A->b0 = n0; A->b1 = n1; A->q0 = q0; A->q1 = q1;
+        return k;
+    } else {
+        const int64_t *sz = (const int64_t *)A->size + i;
+        int64_t *bk = (int64_t *)A->bk;
+        for (int j = 0; j < 8; j++) bk[j <= f ? ix[j] : nt] = sz[j];
+        bk[nt] = 0;
+        if (is_ask) n1 = rarr_above_isa(A, 64, n1, nt, 1);
+        else n0 = rarr_above_isa(A, 64, n0, nb, 1);
+        int64_t q0 = bk[n0 < nb ? n0 : nt], q1 = bk[n1];
+        int64_t *p0 = (int64_t *)oq0, *p1 = (int64_t *)oq1;
+        if (ob) { ob[f] = (uint32_t)n0; oa[f] = (uint32_t)n1; p0[f] = q0; p1[f] = q1; }
+        int k = f + 1;
+        for (; k < 8; k++) {
+            const int64_t x = ix[k];
+            if (sz[k] > 0 || (x != n0 && x != n1)) break;
+            bk[x] = sz[k];
+            if (x == n1) { n1 = rarr_above_isa(A, 64, x, nt, 1); q1 = bk[n1]; }
+            else { n0 = rarr_above_isa(A, 64, x, nb, 1); q0 = bk[n0 < nb ? n0 : nt]; }
+            if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; p0[k] = q0; p1[k] = q1; }
+        }
+        A->b0 = n0; A->b1 = n1; A->q0 = q0; A->q1 = q1;
+        return k;
+    }
+}
+__attribute__((noinline, cold)) static int64_t rarr_rare_neon_32(RArr *A, int64_t i, uint16x8_t em0, uint16x8_t em1,
+                                                                 uint16x8_t bv0_inv, uint16x8_t bv1_inv, uint32_t *ob,
+                                                                 uint32_t *oa, void *oq0, void *oq1) {
+    return rarr_rare_neon_t(A, i, em0, em1, bv0_inv, bv1_inv, ob, oa, oq0, oq1, 32);
+}
+__attribute__((noinline, cold)) static int64_t rarr_rare_neon_64(RArr *A, int64_t i, uint16x8_t em0, uint16x8_t em1,
+                                                                 uint16x8_t bv0_inv, uint16x8_t bv1_inv, uint32_t *ob,
+                                                                 uint32_t *oa, void *oq0, void *oq1) {
+    return rarr_rare_neon_t(A, i, em0, em1, bv0_inv, bv1_inv, ob, oa, oq0, oq1, 64);
+}
+
+static inline __attribute__((always_inline)) void rarr_rows_neon_t(RArr *A, int64_t i0, int64_t i1, uint32_t *ob,
+                                                                    uint32_t *oa, void *oq0, void *oq1, const int vw,
+                                                                    const int out) {
+    const uint16_t *ix = (const uint16_t *)A->idx + i0;
+    const uint32_t *sz32 = (const uint32_t *)A->size + i0;
+    const int64_t *sz64 = (const int64_t *)A->size + i0;
+    uint32_t *bk32 = (uint32_t *)A->bk;
+    int64_t *bk64 = (int64_t *)A->bk;
+    uint32_t *p0_32 = (uint32_t *)oq0, *p1_32 = (uint32_t *)oq1;
+    int64_t *p0_64 = (int64_t *)oq0, *p1_64 = (int64_t *)oq1;
+    const int64_t nb = A->nb, nt = A->nt, n = i1 - i0;
+    const uint16x8_t zero16 = vdupq_n_u16(0);
+    const uint32x4_t zero32 = vdupq_n_u32(0);
+    const int64x2_t zero64 = vdupq_n_s64(0);
+    const uint16x8_t vnb16 = vdupq_n_u16((uint16_t)nb);
+    const uint32x4_t vnb32 = vdupq_n_u32((uint32_t)nb);
+    const uint16x8_t posm8 = {0x8000u, 0x8004u, 0x8008u, 0x800Cu, 0x8010u, 0x8014u, 0x8018u, 0x801Cu};
+    const uint8x16_t dup_lo = {0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6};
+    const uint8x16_t dup_hi = {8, 8, 8, 8, 10, 10, 10, 10, 12, 12, 12, 12, 14, 14, 14, 14};
+    const uint8x16_t b32_off = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+    uint16x8_t vb0 = vdupq_n_u16((uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF));
+    uint16x8_t vb1 = vdupq_n_u16((uint16_t)A->b1);
+    uint16x8_t vb0_inv = vmvnq_u16(vb0), vb1_inv = vmvnq_u16(vb1);
+    uint32x4_t vob = vdupq_n_u32((uint32_t)A->b0), voa = vdupq_n_u32((uint32_t)A->b1);
+    uint32x4_t vq0_lo = vdupq_n_u32((uint32_t)(uint64_t)A->q0), vq1_lo = vdupq_n_u32((uint32_t)(uint64_t)A->q1);
+    uint32x4_t vq0_hi = vdupq_n_u32((uint32_t)((uint64_t)A->q0 >> 32));
+    uint32x4_t vq1_hi = vdupq_n_u32((uint32_t)((uint64_t)A->q1 >> 32));
+    int64x2_t vq0_64 = vdupq_n_s64(A->q0), vq1_64 = vdupq_n_s64(A->q1);
+    int64_t o = 0;
+    while (o + 8 <= n) {
+        const uint16x8_t xi = vld1q_u16(ix + o);
+        const uint16x8_t isask = vcgeq_u16(xi, vnb16);
+        const uint16x8_t cur = vbslq_u16(isask, vb1, vb0);
+        if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u16(vcleq_u16(xi, cur))) == 0, 1)) {
+            /* Fast path (~96% of 8-row steps on typical L2 books): no row touches or beats either best.
+               Zero size compares, zero prefix max, zero permute, zero loop-carried dependency! */
+            if (vw == 32) { for (int j = 0; j < 8; j++) bk32[ix[o + j]] = sz32[o + j]; }
+            else { for (int j = 0; j < 8; j++) bk64[ix[o + j]] = sz64[o + j]; }
+            if (out) {
+                vst1q_u32(ob + o, vob); vst1q_u32(ob + o + 4, vob);
+                vst1q_u32(oa + o, voa); vst1q_u32(oa + o + 4, voa);
+                if (vw == 32) {
+                    vst1q_u32(p0_32 + o, vq0_lo); vst1q_u32(p0_32 + o + 4, vq0_lo);
+                    vst1q_u32(p1_32 + o, vq1_lo); vst1q_u32(p1_32 + o + 4, vq1_lo);
+                } else {
+                    vst1q_s64(p0_64 + o,     vq0_64); vst1q_s64(p0_64 + o + 2, vq0_64);
+                    vst1q_s64(p0_64 + o + 4, vq0_64); vst1q_s64(p0_64 + o + 6, vq0_64);
+                    vst1q_s64(p1_64 + o,     vq1_64); vst1q_s64(p1_64 + o + 2, vq1_64);
+                    vst1q_s64(p1_64 + o + 4, vq1_64); vst1q_s64(p1_64 + o + 6, vq1_64);
+                }
+            }
+            o += 8;
+            continue;
+        }
+        const uint16x8_t xi_inv = vmvnq_u16(xi);
+        uint16x8_t z16;
+        uint32x4_t sv_lo_a = zero32, sv_lo_b = zero32, sv_hi_a = zero32, sv_hi_b = zero32;
+        if (vw == 32) {
+            sv_lo_a = vld1q_u32(sz32 + o);
+            sv_lo_b = vld1q_u32(sz32 + o + 4);
+            z16 = vcombine_u16(vmovn_u32(vceqq_u32(sv_lo_a, zero32)), vmovn_u32(vceqq_u32(sv_lo_b, zero32)));
+        } else {
+            const int64x2_t s0 = vld1q_s64(sz64 + o), s1 = vld1q_s64(sz64 + o + 2);
+            const int64x2_t s2 = vld1q_s64(sz64 + o + 4), s3 = vld1q_s64(sz64 + o + 6);
+            const uint32x4_t la = vmovn_high_u64(vmovn_u64(vcleq_s64(s0, zero64)), vcleq_s64(s1, zero64));
+            const uint32x4_t lb = vmovn_high_u64(vmovn_u64(vcleq_s64(s2, zero64)), vcleq_s64(s3, zero64));
+            z16 = vcombine_u16(vmovn_u32(la), vmovn_u32(lb));
+            if (out) {
+                sv_lo_a = vuzp1q_u32(vreinterpretq_u32_s64(s0), vreinterpretq_u32_s64(s1));
+                sv_hi_a = vuzp2q_u32(vreinterpretq_u32_s64(s0), vreinterpretq_u32_s64(s1));
+                sv_lo_b = vuzp1q_u32(vreinterpretq_u32_s64(s2), vreinterpretq_u32_s64(s3));
+                sv_hi_b = vuzp2q_u32(vreinterpretq_u32_s64(s2), vreinterpretq_u32_s64(s3));
+            }
+        }
+        const uint16x8_t nz_inv = vbicq_u16(xi_inv, z16);
+        uint16x8_t y0 = vbicq_u16(nz_inv, isask);
+        uint16x8_t y1 = vandq_u16(nz_inv, isask);
+        y0 = vmaxq_u16(y0, vextq_u16(zero16, y0, 7)); y1 = vmaxq_u16(y1, vextq_u16(zero16, y1, 7));
+        y0 = vmaxq_u16(y0, vextq_u16(zero16, y0, 6)); y1 = vmaxq_u16(y1, vextq_u16(zero16, y1, 6));
+        y0 = vmaxq_u16(y0, vextq_u16(zero16, y0, 4)); y1 = vmaxq_u16(y1, vextq_u16(zero16, y1, 4));
+        const uint16x8_t bv0_inv = vmaxq_u16(y0, vb0_inv);
+        const uint16x8_t bv1_inv = vmaxq_u16(y1, vb1_inv);
+        const uint16x8_t eq0 = vceqq_u16(xi_inv, bv0_inv);
+        const uint16x8_t eq1 = vceqq_u16(xi_inv, bv1_inv);
+        const uint16x8_t em0 = vandq_u16(z16, eq0);
+        const uint16x8_t em1 = vandq_u16(z16, eq1);
+        const uint32_t em_any = vmaxvq_u32(vreinterpretq_u32_u16(vorrq_u16(em0, em1)));
+        if (out) {
+            uint16x8_t pos0 = vandq_u16(eq0, posm8), pos1 = vandq_u16(eq1, posm8);
+            pos0 = vmaxq_u16(pos0, vextq_u16(zero16, pos0, 7)); pos1 = vmaxq_u16(pos1, vextq_u16(zero16, pos1, 7));
+            pos0 = vmaxq_u16(pos0, vextq_u16(zero16, pos0, 6)); pos1 = vmaxq_u16(pos1, vextq_u16(zero16, pos1, 6));
+            pos0 = vmaxq_u16(pos0, vextq_u16(zero16, pos0, 4)); pos1 = vmaxq_u16(pos1, vextq_u16(zero16, pos1, 4));
+            const uint32x4_t m0a = vcltzq_s32(vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(pos0))));
+            const uint32x4_t m0b = vcltzq_s32(vmovl_s16(vget_high_s16(vreinterpretq_s16_u16(pos0))));
+            const uint32x4_t m1a = vcltzq_s32(vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(pos1))));
+            const uint32x4_t m1b = vcltzq_s32(vmovl_s16(vget_high_s16(vreinterpretq_s16_u16(pos1))));
+            const uint8x16_t p0b_u8 = vreinterpretq_u8_u16(pos0), p1b_u8 = vreinterpretq_u8_u16(pos1);
+            const uint8x16_t t0a = vaddq_u8(vqtbl1q_u8(p0b_u8, dup_lo), b32_off);
+            const uint8x16_t t0b = vaddq_u8(vqtbl1q_u8(p0b_u8, dup_hi), b32_off);
+            const uint8x16_t t1a = vaddq_u8(vqtbl1q_u8(p1b_u8, dup_lo), b32_off);
+            const uint8x16_t t1b = vaddq_u8(vqtbl1q_u8(p1b_u8, dup_hi), b32_off);
+            const uint8x16x2_t svt_lo = {{vreinterpretq_u8_u32(sv_lo_a), vreinterpretq_u8_u32(sv_lo_b)}};
+            const uint32x4_t q0a_lo = vbslq_u32(m0a, vreinterpretq_u32_u8(vqtbl2q_u8(svt_lo, t0a)), vq0_lo);
+            const uint32x4_t q0b_lo = vbslq_u32(m0b, vreinterpretq_u32_u8(vqtbl2q_u8(svt_lo, t0b)), vq0_lo);
+            const uint32x4_t q1a_lo = vbslq_u32(m1a, vreinterpretq_u32_u8(vqtbl2q_u8(svt_lo, t1a)), vq1_lo);
+            const uint32x4_t q1b_lo = vbslq_u32(m1b, vreinterpretq_u32_u8(vqtbl2q_u8(svt_lo, t1b)), vq1_lo);
+            if (vw == 32) {
+                vst1q_u32(p0_32 + o, q0a_lo); vst1q_u32(p0_32 + o + 4, q0b_lo);
+                vst1q_u32(p1_32 + o, q1a_lo); vst1q_u32(p1_32 + o + 4, q1b_lo);
+            } else {
+                const uint8x16x2_t svt_hi = {{vreinterpretq_u8_u32(sv_hi_a), vreinterpretq_u8_u32(sv_hi_b)}};
+                const uint32x4_t q0a_hi = vbslq_u32(m0a, vreinterpretq_u32_u8(vqtbl2q_u8(svt_hi, t0a)), vq0_hi);
+                const uint32x4_t q0b_hi = vbslq_u32(m0b, vreinterpretq_u32_u8(vqtbl2q_u8(svt_hi, t0b)), vq0_hi);
+                const uint32x4_t q1a_hi = vbslq_u32(m1a, vreinterpretq_u32_u8(vqtbl2q_u8(svt_hi, t1a)), vq1_hi);
+                const uint32x4_t q1b_hi = vbslq_u32(m1b, vreinterpretq_u32_u8(vqtbl2q_u8(svt_hi, t1b)), vq1_hi);
+                vst1q_u32((uint32_t *)(p0_64 + o),     vzip1q_u32(q0a_lo, q0a_hi));
+                vst1q_u32((uint32_t *)(p0_64 + o + 2), vzip2q_u32(q0a_lo, q0a_hi));
+                vst1q_u32((uint32_t *)(p0_64 + o + 4), vzip1q_u32(q0b_lo, q0b_hi));
+                vst1q_u32((uint32_t *)(p0_64 + o + 6), vzip2q_u32(q0b_lo, q0b_hi));
+                vst1q_u32((uint32_t *)(p1_64 + o),     vzip1q_u32(q1a_lo, q1a_hi));
+                vst1q_u32((uint32_t *)(p1_64 + o + 2), vzip2q_u32(q1a_lo, q1a_hi));
+                vst1q_u32((uint32_t *)(p1_64 + o + 4), vzip1q_u32(q1b_lo, q1b_hi));
+                vst1q_u32((uint32_t *)(p1_64 + o + 6), vzip2q_u32(q1b_lo, q1b_hi));
+                vq0_hi = vdupq_laneq_u32(q0b_hi, 3);
+                vq1_hi = vdupq_laneq_u32(q1b_hi, 3);
+            }
+            vq0_lo = vdupq_laneq_u32(q0b_lo, 3);
+            vq1_lo = vdupq_laneq_u32(q1b_lo, 3);
+            if (vw == 64) {
+                vq0_64 = vreinterpretq_s64_u32(vzip1q_u32(vq0_lo, vq0_hi));
+                vq1_64 = vreinterpretq_s64_u32(vzip1q_u32(vq1_lo, vq1_hi));
+            }
+            const uint16x8_t bv0 = vmvnq_u16(bv0_inv), bv1 = vmvnq_u16(bv1_inv);
+            vst1q_u32(ob + o,     vminq_u32(vmovl_u16(vget_low_u16(bv0)), vnb32));
+            vst1q_u32(ob + o + 4, vminq_u32(vmovl_u16(vget_high_u16(bv0)), vnb32));
+            vst1q_u32(oa + o,     vmovl_u16(vget_low_u16(bv1)));
+            vst1q_u32(oa + o + 4, vmovl_u16(vget_high_u16(bv1)));
+        }
+        if (__builtin_expect(em_any == 0, 1)) {
+            if (vw == 32) { for (int j = 0; j < 8; j++) bk32[ix[o + j]] = sz32[o + j]; }
+            else { for (int j = 0; j < 8; j++) bk64[ix[o + j]] = sz64[o + j]; }
+            vb0_inv = vdupq_laneq_u16(bv0_inv, 7);
+            vb1_inv = vdupq_laneq_u16(bv1_inv, 7);
+            vb0 = vmvnq_u16(vb0_inv);
+            vb1 = vmvnq_u16(vb1_inv);
+            if (out) {
+                vob = vminq_u32(vmovl_u16(vget_low_u16(vb0)), vnb32);
+                voa = vmovl_u16(vget_low_u16(vb1));
+            }
+            o += 8;
+        } else {
+            o += (vw == 32)
+                     ? rarr_rare_neon_32(A, i0 + o, em0, em1, bv0_inv, bv1_inv, out ? ob + o : NULL,
+                                         out ? oa + o : NULL, out ? p0_32 + o : NULL, out ? p1_32 + o : NULL)
+                     : rarr_rare_neon_64(A, i0 + o, em0, em1, bv0_inv, bv1_inv, out ? ob + o : NULL,
+                                         out ? oa + o : NULL, out ? p0_64 + o : NULL, out ? p1_64 + o : NULL);
+            vb0 = vdupq_n_u16((uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF));
+            vb1 = vdupq_n_u16((uint16_t)A->b1);
+            vb0_inv = vmvnq_u16(vb0);
+            vb1_inv = vmvnq_u16(vb1);
+            if (out) {
+                vob = vdupq_n_u32((uint32_t)A->b0);
+                voa = vdupq_n_u32((uint32_t)A->b1);
+                vq0_lo = vdupq_n_u32((uint32_t)(uint64_t)A->q0);
+                vq1_lo = vdupq_n_u32((uint32_t)(uint64_t)A->q1);
+                if (vw == 64) {
+                    vq0_hi = vdupq_n_u32((uint32_t)((uint64_t)A->q0 >> 32));
+                    vq1_hi = vdupq_n_u32((uint32_t)((uint64_t)A->q1 >> 32));
+                    vq0_64 = vdupq_n_s64(A->q0);
+                    vq1_64 = vdupq_n_s64(A->q1);
+                }
+            }
+        }
+    }
+    const uint16_t l0 = (uint16_t)(~vgetq_lane_u16(vb0_inv, 0));
+    const uint16_t l1 = (uint16_t)(~vgetq_lane_u16(vb1_inv, 0));
+    A->b0 = l0 == 0xFFFF ? nb : l0;
+    A->b1 = l1;
+    A->q0 = A->b0 < nb ? RA_BK(A, vw, A->b0) : 0;
+    A->q1 = A->b1 < nt ? RA_BK(A, vw, A->b1) : 0;
+    if (o < n)
+        rarr_rows_scalar(A, 16, vw, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p0_32 + o) : (uint8_t *)(p0_64 + o)) : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p1_32 + o) : (uint8_t *)(p1_64 + o)) : NULL, out);
+}
+__attribute__((noinline)) static void rarr_rows_neon_out32(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1) {
+    rarr_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, 32, 1);
+}
+__attribute__((noinline)) static void rarr_rows_neon_noout32(RArr *A, int64_t i0, int64_t i1) {
+    rarr_rows_neon_t(A, i0, i1, NULL, NULL, NULL, NULL, 32, 0);
+}
+__attribute__((noinline)) static void rarr_rows_neon_out64(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1) {
+    rarr_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, 64, 1);
+}
+__attribute__((noinline)) static void rarr_rows_neon_noout64(RArr *A, int64_t i0, int64_t i1) {
+    rarr_rows_neon_t(A, i0, i1, NULL, NULL, NULL, NULL, 64, 0);
 }
 #endif
 
@@ -1087,9 +1479,25 @@ __attribute__((noinline)) static void rarr_rows_avx2_noout(RArr *A, int64_t i0, 
    or nt (no ask) on an empty side; the matching size is 0. */
 static void rarr_rows(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1) {
 #if defined(AURA_X86) && defined(AURA_VARIANT)
-    if (A->iw == 16 && A->vw == 32 && A->nt < 65536 && i1 - i0 >= 8) {
-        if (ob) rarr_rows_avx2_out(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1);
-        else rarr_rows_avx2_noout(A, i0, i1);
+    if (A->iw == 16 && A->nt < 65536 && i1 - i0 >= 8) {
+        if (A->vw == 32) {
+            if (ob) rarr_rows_avx2_out32(A, i0, i1, ob, oa, oq0, oq1);
+            else rarr_rows_avx2_noout32(A, i0, i1);
+        } else {
+            if (ob) rarr_rows_avx2_out64(A, i0, i1, ob, oa, oq0, oq1);
+            else rarr_rows_avx2_noout64(A, i0, i1);
+        }
+        return;
+    }
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON && A->iw == 16 && A->nt < 65536 && i1 - i0 >= 8) {
+        if (A->vw == 32) {
+            if (ob) rarr_rows_neon_out32(A, i0, i1, ob, oa, oq0, oq1);
+            else rarr_rows_neon_noout32(A, i0, i1);
+        } else {
+            if (ob) rarr_rows_neon_out64(A, i0, i1, ob, oa, oq0, oq1);
+            else rarr_rows_neon_noout64(A, i0, i1);
+        }
         return;
     }
 #endif
@@ -1186,59 +1594,71 @@ static inline __attribute__((always_inline)) void rsrc_rows_scalar(RSrc *A, cons
 }
 
 #if defined(AURA_X86) && defined(AURA_VARIANT)
-/* The 8-row step of rarr_rows_avx2 (16-bit indexes, 32-bit value 0, fewer than 65,536 levels) on the book of
-   sources: the levels, the emptying test and the sizes at the bests exactly as there; the source at each best after
-   every row comes from the same position vector (the step's first row number plus the position: an add and a
-   blend per side), and the 8 stores write row numbers. The rare step (rsrc_rare_avx2) is rarr_rare_avx2 with the
-   walk on value 0 at each level's source. */
-__attribute__((noinline, cold)) static int64_t rsrc_rare_avx2(RSrc *A, int64_t i, unsigned em, __m256i bv, uint32_t *ob,
-                                                             uint32_t *oa, uint32_t *oq0, uint32_t *oq1, int32_t *os0,
-                                                             int32_t *os1) {
+/* The 8-row step on the book of sources (16-bit indexes, 32- or 64-bit value 0, nt < 65536).
+   Uses complemented vb_inv = ~vb; skips pos/vq/vs/vrow when out == 0 and vs/vrow when out == 1. */
+static inline __attribute__((always_inline)) int64_t
+rsrc_rare_avx2_t(RSrc *A, int64_t i, unsigned em, __m256i bv_inv, uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
+                 int32_t *os0, int32_t *os1, const int vw) {
     const uint16_t *ix = (const uint16_t *)A->idx + i;
-    const uint32_t *v0 = (const uint32_t *)A->v0;
+    const uint32_t *v0_32 = (const uint32_t *)A->v0;
+    const int64_t *v0_64 = (const int64_t *)A->v0;
     int32_t *src = A->src;
     const int64_t nb = A->nb, nt = A->nt;
     const int f = __builtin_ctz((em | (em >> 16)) & 0xFFFFu) >> 1;
     for (int j = 0; j < 8; j++) src[j <= f ? ix[j] : nt] = (int32_t)(i + j);
     src[nt] = -1;
     _Alignas(32) uint16_t tb[16];
-    _mm256_store_si256((__m256i *)tb, bv);
+    _mm256_store_si256((__m256i *)tb, _mm256_xor_si256(bv_inv, _mm256_set1_epi16(-1)));
     int64_t n0 = tb[f] == 0xFFFF ? nb : tb[f], n1 = tb[8 + f];
-    if ((em >> 16 >> (2 * f)) & 1) n1 = rsrc_above(A, 32, n1, nt);
-    else n0 = rsrc_above(A, 32, n0, nb);
+    if ((em >> 16 >> (2 * f)) & 1) n1 = rsrc_above(A, vw, n1, nt);
+    else n0 = rsrc_above(A, vw, n0, nb);
     int32_t m0 = src[n0 < nb ? n0 : nt], m1 = src[n1];
     int k = f;
     for (;;) {
-        if (ob) { ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1; oq0[k] = v0[m0]; oq1[k] = v0[m1]; }
+        if (ob) {
+            ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1;
+            if (vw == 32) { ((uint32_t *)oq0)[k] = v0_32[m0]; ((uint32_t *)oq1)[k] = v0_32[m1]; }
+            else { ((int64_t *)oq0)[k] = v0_64[m0]; ((int64_t *)oq1)[k] = v0_64[m1]; }
+        }
         if (os0) { os0[k] = m0; os1[k] = m1; }
         if (++k == 8) break;
         const int64_t x = ix[k];
-        if (v0[i + k] != 0 || (x != n0 && x != n1)) break;
+        if ((vw == 32 ? v0_32[i + k] != 0 : v0_64[i + k] > 0) || (x != n0 && x != n1)) break;
         src[x] = (int32_t)(i + k);
-        if (x == n1) { n1 = rsrc_above(A, 32, x, nt); m1 = src[n1]; }
-        else { n0 = rsrc_above(A, 32, x, nb); m0 = src[n0 < nb ? n0 : nt]; }
+        if (x == n1) { n1 = rsrc_above(A, vw, x, nt); m1 = src[n1]; }
+        else { n0 = rsrc_above(A, vw, x, nb); m0 = src[n0 < nb ? n0 : nt]; }
     }
     A->b0 = n0; A->b1 = n1; A->s0 = m0; A->s1 = m1;
     return k;
 }
+__attribute__((noinline, cold)) static int64_t rsrc_rare_avx2_32(RSrc *A, int64_t i, unsigned em, __m256i bv_inv,
+                                                                 uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
+                                                                 int32_t *os0, int32_t *os1) {
+    return rsrc_rare_avx2_t(A, i, em, bv_inv, ob, oa, oq0, oq1, os0, os1, 32);
+}
+__attribute__((noinline, cold)) static int64_t rsrc_rare_avx2_64(RSrc *A, int64_t i, unsigned em, __m256i bv_inv,
+                                                                 uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
+                                                                 int32_t *os0, int32_t *os1) {
+    return rsrc_rare_avx2_t(A, i, em, bv_inv, ob, oa, oq0, oq1, os0, os1, 64);
+}
 
-static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob,
-                                                                  uint32_t *oa, uint32_t *oq0, uint32_t *oq1,
-                                                                  int32_t *os0, int32_t *os1, const RSrcX *X,
-                                                                  const int nx, const int out) {
-    /* out: 0 nothing, 1 levels and sizes, 2 and sources, 3 and nx further values (X) at both bests. A further
-       value costs no state: after a row its value at a best is the row's own (the best was set in this step: the
-       step's 8 values permuted by position) or the one at the source the step started with (one load). */
+static inline __attribute__((always_inline)) void rsrc_rows_avx2_t(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob,
+                                                                    uint32_t *oa, void *oq0, void *oq1, int32_t *os0,
+                                                                    int32_t *os1, const RSrcX *X, const int nx,
+                                                                    const int vw, const int out) {
     const uint32_t *xv[MAX_STATE_COLS];
     uint32_t *x0[MAX_STATE_COLS], *x1[MAX_STATE_COLS];
     for (int j = 0; j < nx; j++) { xv[j] = X->v[j]; x0[j] = X->o0[j]; x1[j] = X->o1[j]; }
-    int64_t c0 = A->s0, c1 = A->s1; /* the sources at the step's start */
-    const uint16_t *ix = (const uint16_t *)A->idx + i0; /* row i0 + o at offset o, as the outputs */
-    const uint32_t *v0 = (const uint32_t *)A->v0, *sz = v0 + i0;
+    int64_t c0 = A->s0, c1 = A->s1;
+    const uint16_t *ix = (const uint16_t *)A->idx + i0;
+    const uint32_t *v0_32 = (const uint32_t *)A->v0, *sz32 = v0_32 + i0;
+    const int64_t *v0_64 = (const int64_t *)A->v0, *sz64 = v0_64 + i0;
+    uint32_t *p0_32 = (uint32_t *)oq0, *p1_32 = (uint32_t *)oq1;
+    int64_t *p0_64 = (int64_t *)oq0, *p1_64 = (int64_t *)oq1;
     int32_t *src = A->src;
-    const int64_t nb = A->nb, n = i1 - i0;
+    const int64_t nb = A->nb, nt = A->nt, n = i1 - i0;
     const __m256i ones = _mm256_set1_epi16(-1), zero = _mm256_setzero_si256();
-    const __m256i lo_ones = _mm256_setr_epi64x(-1, -1, 0, 0); /* the bid half */
+    const __m256i lo_ones = _mm256_setr_epi64x(-1, -1, 0, 0);
     const __m256i vnb16 = _mm256_set1_epi16((short)nb);
     const __m256i posm = _mm256_setr_epi16(-32768, -32767, -32766, -32765, -32764, -32763, -32762, -32761, -32768,
                                            -32767, -32766, -32765, -32764, -32763, -32762, -32761);
@@ -1246,125 +1666,498 @@ static inline __attribute__((always_inline)) void rsrc_rows_avx2(RSrc *A, int64_
                                             14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15);
     const __m256i seven = _mm256_set1_epi32(7), eight = _mm256_set1_epi32(8);
     const __m256i vnb32 = _mm256_set1_epi32((int)nb);
-#define RS_VBEST() _mm256_blend_epi32(_mm256_set1_epi16((short)A->b1), _mm256_set1_epi16((short)(A->b0 < nb ? A->b0 : 0xFFFF)), 0x0F)
-    __m256i vb = RS_VBEST();
-    __m256i vq0 = _mm256_set1_epi32((int)v0[A->s0]), vq1 = _mm256_set1_epi32((int)v0[A->s1]);
+#define RS_VBEST_INV()                                                                                                 \
+    _mm256_blend_epi32(_mm256_set1_epi16((short)(~(uint16_t)A->b1)),                                                   \
+                       _mm256_set1_epi16((short)(~(uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF))), 0x0F)
+    __m256i vb_inv = RS_VBEST_INV();
+    const int64_t iq0 = vw == 32 ? (int64_t)v0_32[A->s0] : v0_64[A->s0];
+    const int64_t iq1 = vw == 32 ? (int64_t)v0_32[A->s1] : v0_64[A->s1];
+    __m256i vq0_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)iq0);
+    __m256i vq1_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)iq1);
+    __m256i vq0_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)iq0 >> 32));
+    __m256i vq1_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)iq1 >> 32));
     __m256i vs0 = _mm256_set1_epi32((int)A->s0), vs1 = _mm256_set1_epi32((int)A->s1);
-    __m256i vrow = _mm256_set1_epi32((int)i0); /* the row number of the step's first row */
+    __m256i vrow = _mm256_set1_epi32((int)i0);
     int64_t o = 0;
     while (o + 8 <= n) {
         const __m256i xi = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(ix + o)));
-        const __m256i sv = _mm256_loadu_si256((const __m256i *)(sz + o));
-        const __m256i z32 = _mm256_cmpeq_epi32(sv, zero);
-        const __m256i z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z32, z32), 0x88);
+        const __m256i xi_inv = _mm256_xor_si256(xi, ones);
+        __m256i z16, sv_lo = zero, sv_hi = zero;
+        if (vw == 32) {
+            sv_lo = _mm256_loadu_si256((const __m256i *)(sz32 + o));
+            const __m256i z32 = _mm256_cmpeq_epi32(sv_lo, zero);
+            z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z32, z32), 0x88);
+        } else {
+            const __m256i sa = _mm256_loadu_si256((const __m256i *)(sz64 + o));
+            const __m256i sb = _mm256_loadu_si256((const __m256i *)(sz64 + o + 4));
+            const __m256i ga = _mm256_cmpgt_epi64(sa, zero), gb = _mm256_cmpgt_epi64(sb, zero);
+            const __m256i gt32 = _mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(ga), _mm256_castsi256_ps(gb), 0x88)), 0xD8);
+            z16 = _mm256_xor_si256(_mm256_permute4x64_epi64(_mm256_packs_epi32(gt32, gt32), 0x88), ones);
+            if (out) {
+                sv_lo = _mm256_permute4x64_epi64(
+                    _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(sa), _mm256_castsi256_ps(sb), 0x88)), 0xD8);
+                sv_hi = _mm256_permute4x64_epi64(
+                    _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(sa), _mm256_castsi256_ps(sb), 0xDD)), 0xD8);
+            }
+        }
         const __m256i isask = _mm256_cmpeq_epi16(_mm256_subs_epu16(vnb16, xi), zero);
         const __m256i side = _mm256_xor_si256(isask, lo_ones);
         __m256i y = _mm256_andnot_si256(_mm256_or_si256(xi, z16), side);
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 2));
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 4));
         y = _mm256_max_epu16(y, _mm256_slli_si256(y, 8));
-        const __m256i bv = _mm256_min_epu16(_mm256_xor_si256(y, ones), vb);
-        const __m256i eqv = _mm256_cmpeq_epi16(xi, bv);
+        const __m256i bv_inv = _mm256_max_epu16(y, vb_inv);
+        const __m256i eqv = _mm256_cmpeq_epi16(xi_inv, bv_inv);
         const unsigned em = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(z16, eqv));
-        __m256i pos = _mm256_and_si256(eqv, posm);
-        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 2));
-        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 4));
-        pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 8));
-        const __m256i p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(pos)); /* 0xFFFF8000 | k, or 0: none */
-        const __m256i p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(pos, 1));
-        vs0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vs0),
-                                                   _mm256_castsi256_ps(_mm256_add_epi32(vrow, _mm256_and_si256(p0, seven))),
-                                                   _mm256_castsi256_ps(p0)));
-        vs1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vs1),
-                                                   _mm256_castsi256_ps(_mm256_add_epi32(vrow, _mm256_and_si256(p1, seven))),
-                                                   _mm256_castsi256_ps(p1)));
         if (out) {
-            vq0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0),
-                                                       _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p0)),
-                                                       _mm256_castsi256_ps(p0)));
-            vq1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1),
-                                                       _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv, p1)),
-                                                       _mm256_castsi256_ps(p1)));
-            _mm256_storeu_si256((__m256i *)(oq0 + o), vq0);
-            _mm256_storeu_si256((__m256i *)(oq1 + o), vq1);
+            __m256i pos = _mm256_and_si256(eqv, posm);
+            pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 2));
+            pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 4));
+            pos = _mm256_max_epu16(pos, _mm256_slli_si256(pos, 8));
+            const __m256i p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(pos));
+            const __m256i p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(pos, 1));
+            const __m256i bv = _mm256_xor_si256(bv_inv, ones);
+            vq0_lo = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0_lo),
+                                                          _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_lo, p0)),
+                                                          _mm256_castsi256_ps(p0)));
+            vq1_lo = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1_lo),
+                                                          _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_lo, p1)),
+                                                          _mm256_castsi256_ps(p1)));
+            if (vw == 32) {
+                _mm256_storeu_si256((__m256i *)(p0_32 + o), vq0_lo);
+                _mm256_storeu_si256((__m256i *)(p1_32 + o), vq1_lo);
+            } else {
+                vq0_hi = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq0_hi),
+                                                              _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_hi, p0)),
+                                                              _mm256_castsi256_ps(p0)));
+                vq1_hi = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vq1_hi),
+                                                              _mm256_castsi256_ps(_mm256_permutevar8x32_epi32(sv_hi, p1)),
+                                                              _mm256_castsi256_ps(p1)));
+                const __m256i l0p = _mm256_permute4x64_epi64(vq0_lo, 0xD8), h0p = _mm256_permute4x64_epi64(vq0_hi, 0xD8);
+                _mm256_storeu_si256((__m256i *)(p0_64 + o), _mm256_unpacklo_epi32(l0p, h0p));
+                _mm256_storeu_si256((__m256i *)(p0_64 + o + 4), _mm256_unpackhi_epi32(l0p, h0p));
+                const __m256i l1p = _mm256_permute4x64_epi64(vq1_lo, 0xD8), h1p = _mm256_permute4x64_epi64(vq1_hi, 0xD8);
+                _mm256_storeu_si256((__m256i *)(p1_64 + o), _mm256_unpacklo_epi32(l1p, h1p));
+                _mm256_storeu_si256((__m256i *)(p1_64 + o + 4), _mm256_unpackhi_epi32(l1p, h1p));
+            }
             _mm256_storeu_si256((__m256i *)(ob + o), _mm256_min_epu32(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(bv)), vnb32));
             _mm256_storeu_si256((__m256i *)(oa + o), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(bv, 1)));
-        }
-        if (out >= 2) {
-            _mm256_storeu_si256((__m256i *)(os0 + o), vs0);
-            _mm256_storeu_si256((__m256i *)(os1 + o), vs1);
-        }
-        for (int j = 0; j < nx; j++) {
-            const __m256 xr = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(xv[j] + i0 + o)));
-            const __m256 q0 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c0])),
-                                               _mm256_permutevar8x32_ps(xr, p0), _mm256_castsi256_ps(p0));
-            const __m256 q1 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c1])),
-                                               _mm256_permutevar8x32_ps(xr, p1), _mm256_castsi256_ps(p1));
-            _mm256_storeu_ps((float *)(x0[j] + o), q0);
-            _mm256_storeu_ps((float *)(x1[j] + o), q1);
+            if (out >= 2) {
+                vs0 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vs0),
+                                                           _mm256_castsi256_ps(_mm256_add_epi32(vrow, _mm256_and_si256(p0, seven))),
+                                                           _mm256_castsi256_ps(p0)));
+                vs1 = _mm256_castps_si256(_mm256_blendv_ps(_mm256_castsi256_ps(vs1),
+                                                           _mm256_castsi256_ps(_mm256_add_epi32(vrow, _mm256_and_si256(p1, seven))),
+                                                           _mm256_castsi256_ps(p1)));
+                _mm256_storeu_si256((__m256i *)(os0 + o), vs0);
+                _mm256_storeu_si256((__m256i *)(os1 + o), vs1);
+            }
+            for (int j = 0; j < nx; j++) {
+                const __m256 xr = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(xv[j] + i0 + o)));
+                const __m256 q0 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c0])),
+                                                   _mm256_permutevar8x32_ps(xr, p0), _mm256_castsi256_ps(p0));
+                const __m256 q1 = _mm256_blendv_ps(_mm256_castsi256_ps(_mm256_set1_epi32((int)xv[j][c1])),
+                                                   _mm256_permutevar8x32_ps(xr, p1), _mm256_castsi256_ps(p1));
+                _mm256_storeu_ps((float *)(x0[j] + o), q0);
+                _mm256_storeu_ps((float *)(x1[j] + o), q1);
+            }
         }
         if (__builtin_expect(em == 0, 1)) {
             const int32_t rs = (int32_t)(i0 + o);
             for (int j = 0; j < 8; j++) src[ix[o + j]] = rs + j;
-            vb = _mm256_shuffle_epi8(bv, last16);
-            vs0 = _mm256_permutevar8x32_epi32(vs0, seven);
-            vs1 = _mm256_permutevar8x32_epi32(vs1, seven);
-            if (nx) {
-                c0 = _mm256_cvtsi256_si32(vs0);
-                c1 = _mm256_cvtsi256_si32(vs1);
+            vb_inv = _mm256_shuffle_epi8(bv_inv, last16);
+            if (out >= 2) {
+                vs0 = _mm256_permutevar8x32_epi32(vs0, seven);
+                vs1 = _mm256_permutevar8x32_epi32(vs1, seven);
+                if (nx) { c0 = _mm256_cvtsi256_si32(vs0); c1 = _mm256_cvtsi256_si32(vs1); }
+                vrow = _mm256_add_epi32(vrow, eight);
             }
             if (out) {
-                vq0 = _mm256_permutevar8x32_epi32(vq0, seven);
-                vq1 = _mm256_permutevar8x32_epi32(vq1, seven);
+                vq0_lo = _mm256_permutevar8x32_epi32(vq0_lo, seven);
+                vq1_lo = _mm256_permutevar8x32_epi32(vq1_lo, seven);
+                if (vw == 64) {
+                    vq0_hi = _mm256_permutevar8x32_epi32(vq0_hi, seven);
+                    vq1_hi = _mm256_permutevar8x32_epi32(vq1_hi, seven);
+                }
             }
-            vrow = _mm256_add_epi32(vrow, eight);
             o += 8;
         } else {
-            const int64_t k = rsrc_rare_avx2(A, i0 + o, em, bv, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
-                                             out ? oq1 + o : NULL, out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL);
-            for (int j = 0; j < nx; j++) /* the rows it applied: the values at their sources */
+            const int64_t k = (vw == 32)
+                                  ? rsrc_rare_avx2_32(A, i0 + o, em, bv_inv, out ? ob + o : NULL, out ? oa + o : NULL,
+                                                      out ? p0_32 + o : NULL, out ? p1_32 + o : NULL,
+                                                      out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL)
+                                  : rsrc_rare_avx2_64(A, i0 + o, em, bv_inv, out ? ob + o : NULL, out ? oa + o : NULL,
+                                                      out ? p0_64 + o : NULL, out ? p1_64 + o : NULL,
+                                                      out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL);
+            for (int j = 0; j < nx; j++)
                 for (int64_t r = o; r < o + k; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
             o += k;
-            c0 = A->s0;
-            c1 = A->s1;
-            vb = RS_VBEST();
-            vs0 = _mm256_set1_epi32((int)A->s0);
-            vs1 = _mm256_set1_epi32((int)A->s1);
-            vq0 = _mm256_set1_epi32((int)v0[A->s0]);
-            vq1 = _mm256_set1_epi32((int)v0[A->s1]);
-            vrow = _mm256_set1_epi32((int)(i0 + o));
+            vb_inv = RS_VBEST_INV();
+            if (out >= 2) {
+                c0 = A->s0; c1 = A->s1;
+                vs0 = _mm256_set1_epi32((int)A->s0);
+                vs1 = _mm256_set1_epi32((int)A->s1);
+                vrow = _mm256_set1_epi32((int)(i0 + o));
+            }
+            if (out) {
+                const int64_t rq0 = vw == 32 ? (int64_t)v0_32[A->s0] : v0_64[A->s0];
+                const int64_t rq1 = vw == 32 ? (int64_t)v0_32[A->s1] : v0_64[A->s1];
+                vq0_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)rq0);
+                vq1_lo = _mm256_set1_epi32((int)(uint32_t)(uint64_t)rq1);
+                if (vw == 64) {
+                    vq0_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)rq0 >> 32));
+                    vq1_hi = _mm256_set1_epi32((int)(uint32_t)((uint64_t)rq1 >> 32));
+                }
+            }
         }
     }
-#undef RS_VBEST
-    const uint16_t l0 = (uint16_t)_mm256_extract_epi16(vb, 0), l1 = (uint16_t)_mm256_extract_epi16(vb, 8);
+#undef RS_VBEST_INV
+    const uint16_t l0 = (uint16_t)(~(uint16_t)_mm256_extract_epi16(vb_inv, 0));
+    const uint16_t l1 = (uint16_t)(~(uint16_t)_mm256_extract_epi16(vb_inv, 8));
     A->b0 = l0 == 0xFFFF ? nb : l0;
     A->b1 = l1;
-    A->s0 = _mm256_cvtsi256_si32(vs0);
-    A->s1 = _mm256_cvtsi256_si32(vs1);
-    if (o < n) rsrc_rows_scalar(A, 16, 32, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL, out ? oq0 + o : NULL,
-                                out ? oq1 + o : NULL, out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL, out > 2 ? 2 : out);
+    A->s0 = A->b0 < nb ? src[A->b0] : -1;
+    A->s1 = A->b1 < nt ? src[A->b1] : -1;
+    if (o < n)
+        rsrc_rows_scalar(A, 16, vw, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p0_32 + o) : (uint8_t *)(p0_64 + o)) : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p1_32 + o) : (uint8_t *)(p1_64 + o)) : NULL,
+                         out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL, out > 2 ? 2 : out);
     for (int j = 0; j < nx; j++)
         for (int64_t r = o; r < n; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
 }
-/* One function per output form, as rarr_rows_avx2_out / _noout */
-__attribute__((noinline)) static void rsrc_rows_avx2_src(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
-                                                          uint32_t *oq0, uint32_t *oq1, int32_t *os0, int32_t *os1) {
-    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 2);
+__attribute__((noinline)) static void rsrc_rows_avx2_src32(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1, int32_t *os0, int32_t *os1) {
+    rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 32, 2);
 }
-/* ... and with further values: one and two of them as constants (the loops over them unroll), any number */
-__attribute__((noinline)) static void rsrc_rows_avx2_vals(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
-                                                           uint32_t *oq0, uint32_t *oq1, int32_t *os0, int32_t *os1,
-                                                           const RSrcX *X) {
-    if (X->n == 1) rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 3);
-    else if (X->n == 2) rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 2, 3);
-    else rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 3);
+__attribute__((noinline)) static void rsrc_rows_avx2_vals32(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1, int32_t *os0, int32_t *os1,
+                                                            const RSrcX *X) {
+    if (X->n == 1) rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 32, 3);
+    else if (X->n == 2) rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 2, 32, 3);
+    else rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 32, 3);
 }
-__attribute__((noinline)) static void rsrc_rows_avx2_out(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
-                                                          uint32_t *oq0, uint32_t *oq1) {
-    rsrc_rows_avx2(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 1);
+__attribute__((noinline)) static void rsrc_rows_avx2_out32(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1) {
+    rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 32, 1);
 }
-__attribute__((noinline)) static void rsrc_rows_avx2_noout(RSrc *A, int64_t i0, int64_t i1) {
-    rsrc_rows_avx2(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0);
+__attribute__((noinline)) static void rsrc_rows_avx2_noout32(RSrc *A, int64_t i0, int64_t i1) {
+    rsrc_rows_avx2_t(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 32, 0);
+}
+__attribute__((noinline)) static void rsrc_rows_avx2_src64(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1, int32_t *os0, int32_t *os1) {
+    rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 64, 2);
+}
+__attribute__((noinline)) static void rsrc_rows_avx2_vals64(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1, int32_t *os0, int32_t *os1,
+                                                            const RSrcX *X) {
+    if (X->n == 1) rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 64, 3);
+    else rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 64, 3);
+}
+__attribute__((noinline)) static void rsrc_rows_avx2_out64(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1) {
+    rsrc_rows_avx2_t(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 64, 1);
+}
+__attribute__((noinline)) static void rsrc_rows_avx2_noout64(RSrc *A, int64_t i0, int64_t i1) {
+    rsrc_rows_avx2_t(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 64, 0);
+}
+#elif defined(AURA_ARM64)
+/* ARM64 NEON 4-row-per-step apply on the book of sources (iw == 16, nt < 65536, vw == 32 or 64) */
+static inline __attribute__((always_inline)) int64_t
+rsrc_rare_neon_t(RSrc *A, int64_t i, uint64_t em_lo, uint64_t em_hi, uint16x8_t bv_inv, uint32_t *ob, uint32_t *oa,
+                 void *oq0, void *oq1, int32_t *os0, int32_t *os1, const int vw) {
+    const uint16_t *ix = (const uint16_t *)A->idx + i;
+    const uint32_t *v0_32 = (const uint32_t *)A->v0;
+    const int64_t *v0_64 = (const int64_t *)A->v0;
+    int32_t *src = A->src;
+    const int64_t nb = A->nb, nt = A->nt;
+    const int f = __builtin_ctzll(em_lo | em_hi) >> 4;
+    const int is_ask = (int)((em_hi >> (16 * f)) & 1ULL);
+    for (int j = 0; j < 4; j++) src[j <= f ? ix[j] : nt] = (int32_t)(i + j);
+    src[nt] = -1;
+    uint16_t tb[8];
+    vst1q_u16(tb, vmvnq_u16(bv_inv));
+    int64_t n0 = tb[f] == 0xFFFF ? nb : tb[f], n1 = tb[4 + f];
+    if (is_ask) n1 = rsrc_above(A, vw, n1, nt);
+    else n0 = rsrc_above(A, vw, n0, nb);
+    int32_t m0 = src[n0 < nb ? n0 : nt], m1 = src[n1];
+    int k = f;
+    for (;;) {
+        if (ob) {
+            ob[k] = (uint32_t)n0; oa[k] = (uint32_t)n1;
+            if (vw == 32) { ((uint32_t *)oq0)[k] = v0_32[m0]; ((uint32_t *)oq1)[k] = v0_32[m1]; }
+            else { ((int64_t *)oq0)[k] = v0_64[m0]; ((int64_t *)oq1)[k] = v0_64[m1]; }
+        }
+        if (os0) { os0[k] = m0; os1[k] = m1; }
+        if (++k == 4) break;
+        const int64_t x = ix[k];
+        if ((vw == 32 ? v0_32[i + k] != 0 : v0_64[i + k] > 0) || (x != n0 && x != n1)) break;
+        src[x] = (int32_t)(i + k);
+        if (x == n1) { n1 = rsrc_above(A, vw, x, nt); m1 = src[n1]; }
+        else { n0 = rsrc_above(A, vw, x, nb); m0 = src[n0 < nb ? n0 : nt]; }
+    }
+    A->b0 = n0; A->b1 = n1; A->s0 = m0; A->s1 = m1;
+    return k;
+}
+__attribute__((noinline, cold)) static int64_t rsrc_rare_neon_32(RSrc *A, int64_t i, uint64_t em_lo, uint64_t em_hi,
+                                                                 uint16x8_t bv_inv, uint32_t *ob, uint32_t *oa,
+                                                                 void *oq0, void *oq1, int32_t *os0, int32_t *os1) {
+    return rsrc_rare_neon_t(A, i, em_lo, em_hi, bv_inv, ob, oa, oq0, oq1, os0, os1, 32);
+}
+__attribute__((noinline, cold)) static int64_t rsrc_rare_neon_64(RSrc *A, int64_t i, uint64_t em_lo, uint64_t em_hi,
+                                                                 uint16x8_t bv_inv, uint32_t *ob, uint32_t *oa,
+                                                                 void *oq0, void *oq1, int32_t *os0, int32_t *os1) {
+    return rsrc_rare_neon_t(A, i, em_lo, em_hi, bv_inv, ob, oa, oq0, oq1, os0, os1, 64);
+}
+
+static inline __attribute__((always_inline)) void rsrc_rows_neon_t(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob,
+                                                                    uint32_t *oa, void *oq0, void *oq1, int32_t *os0,
+                                                                    int32_t *os1, const RSrcX *X, const int nx,
+                                                                    const int vw, const int out) {
+    const uint32_t *xv[MAX_STATE_COLS];
+    uint32_t *x0[MAX_STATE_COLS], *x1[MAX_STATE_COLS];
+    for (int j = 0; j < nx; j++) { xv[j] = X->v[j]; x0[j] = X->o0[j]; x1[j] = X->o1[j]; }
+    int64_t c0 = A->s0, c1 = A->s1;
+    const uint16_t *ix = (const uint16_t *)A->idx + i0;
+    const uint32_t *v0_32 = (const uint32_t *)A->v0, *sz32 = v0_32 + i0;
+    const int64_t *v0_64 = (const int64_t *)A->v0, *sz64 = v0_64 + i0;
+    uint32_t *p0_32 = (uint32_t *)oq0, *p1_32 = (uint32_t *)oq1;
+    int64_t *p0_64 = (int64_t *)oq0, *p1_64 = (int64_t *)oq1;
+    int32_t *src = A->src;
+    const int64_t nb = A->nb, nt = A->nt, n = i1 - i0;
+    const uint32x4_t zero32 = vdupq_n_u32(0);
+    const int64x2_t zero64 = vdupq_n_s64(0);
+    const uint16x8_t lo_ones = {0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu, 0u, 0u, 0u, 0u};
+    const uint16x8_t vnb16 = vdupq_n_u16((uint16_t)nb);
+    const uint16x8_t posm4 = {0x8000u, 0x8004u, 0x8008u, 0x800Cu, 0x8000u, 0x8004u, 0x8008u, 0x800Cu};
+    const uint8x16_t last4 = {6, 7, 6, 7, 6, 7, 6, 7, 14, 15, 14, 15, 14, 15, 14, 15};
+    const uint32x4_t vnb32 = vdupq_n_u32((uint32_t)nb);
+    const uint8x16_t dup_lo = {0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6};
+    const uint8x16_t dup_hi = {8, 8, 8, 8, 10, 10, 10, 10, 12, 12, 12, 12, 14, 14, 14, 14};
+    const uint8x16_t b32_off = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+    const uint32x4_t mask12_32 = vdupq_n_u32(12u);
+    const int32x4_t four = vdupq_n_s32(4);
+#define RS_NEON_VBEST_INV()                                                                                            \
+    vcombine_u16(vdup_n_u16((uint16_t)(~(uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF))),                                     \
+                 vdup_n_u16((uint16_t)(~(uint16_t)A->b1)))
+    uint16x8_t vb_inv = RS_NEON_VBEST_INV();
+    uint16x4_t vb0_4 = vdup_n_u16((uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF)), vb1_4 = vdup_n_u16((uint16_t)A->b1);
+    uint32x4_t vob = vdupq_n_u32((uint32_t)A->b0), voa = vdupq_n_u32((uint32_t)A->b1);
+    const int64_t iq0 = vw == 32 ? (int64_t)v0_32[A->s0] : v0_64[A->s0];
+    const int64_t iq1 = vw == 32 ? (int64_t)v0_32[A->s1] : v0_64[A->s1];
+    uint32x4_t vq0_lo = vdupq_n_u32((uint32_t)(uint64_t)iq0), vq1_lo = vdupq_n_u32((uint32_t)(uint64_t)iq1);
+    uint32x4_t vq0_hi = vdupq_n_u32((uint32_t)((uint64_t)iq0 >> 32));
+    uint32x4_t vq1_hi = vdupq_n_u32((uint32_t)((uint64_t)iq1 >> 32));
+    int64x2_t vq0_64 = vdupq_n_s64(iq0), vq1_64 = vdupq_n_s64(iq1);
+    int32x4_t vs0 = vdupq_n_s32((int32_t)A->s0), vs1 = vdupq_n_s32((int32_t)A->s1);
+    int32x4_t vrow = vdupq_n_s32((int32_t)i0);
+    int64_t o = 0;
+    while (o + 4 <= n) {
+        const uint16x4_t x4 = vld1_u16(ix + o);
+        const uint16x4_t ask4 = vcge_u16(x4, vget_low_u16(vnb16));
+        if (__builtin_expect(vget_lane_u64(vreinterpret_u64_u16(vcle_u16(x4, vbsl_u16(ask4, vb1_4, vb0_4))), 0) == 0, 1)) {
+            const int32_t rs = (int32_t)(i0 + o);
+            for (int j = 0; j < 4; j++) src[ix[o + j]] = rs + j;
+            if (out) {
+                vst1q_u32(ob + o, vob); vst1q_u32(oa + o, voa);
+                if (vw == 32) { vst1q_u32(p0_32 + o, vq0_lo); vst1q_u32(p1_32 + o, vq1_lo); }
+                else {
+                    vst1q_s64(p0_64 + o, vq0_64); vst1q_s64(p0_64 + o + 2, vq0_64);
+                    vst1q_s64(p1_64 + o, vq1_64); vst1q_s64(p1_64 + o + 2, vq1_64);
+                }
+                if (out >= 2) {
+                    vst1q_s32(os0 + o, vs0); vst1q_s32(os1 + o, vs1);
+                    vrow = vaddq_s32(vrow, four);
+                }
+                for (int j = 0; j < nx; j++) {
+                    vst1q_u32(x0[j] + o, vdupq_n_u32(xv[j][c0]));
+                    vst1q_u32(x1[j] + o, vdupq_n_u32(xv[j][c1]));
+                }
+            }
+            o += 4;
+            continue;
+        }
+        const uint16x8_t xi = vcombine_u16(x4, x4);
+        const uint16x8_t xi_inv = vmvnq_u16(xi);
+        uint16x8_t z16;
+        uint32x4_t sv_lo = zero32, sv_hi = zero32;
+        if (vw == 32) {
+            sv_lo = vld1q_u32(sz32 + o);
+            const uint16x4_t z4 = vmovn_u32(vceqq_u32(sv_lo, zero32));
+            z16 = vcombine_u16(z4, z4);
+        } else {
+            const int64x2_t sv64_a = vld1q_s64(sz64 + o), sv64_b = vld1q_s64(sz64 + o + 2);
+            const uint32x4_t le32 = vmovn_high_u64(vmovn_u64(vcleq_s64(sv64_a, zero64)), vcleq_s64(sv64_b, zero64));
+            const uint16x4_t z4 = vmovn_u32(le32);
+            z16 = vcombine_u16(z4, z4);
+            if (out) {
+                sv_lo = vuzp1q_u32(vreinterpretq_u32_s64(sv64_a), vreinterpretq_u32_s64(sv64_b));
+                sv_hi = vuzp2q_u32(vreinterpretq_u32_s64(sv64_a), vreinterpretq_u32_s64(sv64_b));
+            }
+        }
+        const uint16x8_t side = veorq_u16(vcombine_u16(ask4, ask4), lo_ones);
+        uint16x8_t y = vbicq_u16(side, vorrq_u16(xi, z16));
+        y = vmaxq_u16(y, vreinterpretq_u16_u64(vshlq_n_u64(vreinterpretq_u64_u16(y), 16)));
+        y = vmaxq_u16(y, vreinterpretq_u16_u64(vshlq_n_u64(vreinterpretq_u64_u16(y), 32)));
+        const uint16x8_t bv_inv = vmaxq_u16(y, vb_inv);
+        const uint16x8_t eqv = vceqq_u16(xi_inv, bv_inv);
+        const uint64x2_t em64 = vreinterpretq_u64_u16(vandq_u16(z16, eqv));
+        const uint64_t em_lo = vgetq_lane_u64(em64, 0), em_hi = vgetq_lane_u64(em64, 1);
+        if (out) {
+            uint16x8_t pos = vandq_u16(eqv, posm4);
+            pos = vmaxq_u16(pos, vreinterpretq_u16_u64(vshlq_n_u64(vreinterpretq_u64_u16(pos), 16)));
+            pos = vmaxq_u16(pos, vreinterpretq_u16_u64(vshlq_n_u64(vreinterpretq_u64_u16(pos), 32)));
+            const int32x4_t p0s = vmovl_s16(vget_low_s16(vreinterpretq_s16_u16(pos)));
+            const int32x4_t p1s = vmovl_s16(vget_high_s16(vreinterpretq_s16_u16(pos)));
+            const uint32x4_t m0 = vcltzq_s32(p0s), m1 = vcltzq_s32(p1s);
+            const uint8x16_t pb = vreinterpretq_u8_u16(pos);
+            const uint8x16_t t0 = vaddq_u8(vqtbl1q_u8(pb, dup_lo), b32_off);
+            const uint8x16_t t1 = vaddq_u8(vqtbl1q_u8(pb, dup_hi), b32_off);
+            const uint16x8_t bv = vmvnq_u16(bv_inv);
+            vq0_lo = vbslq_u32(m0, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(sv_lo), t0)), vq0_lo);
+            vq1_lo = vbslq_u32(m1, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(sv_lo), t1)), vq1_lo);
+            if (vw == 32) {
+                vst1q_u32(p0_32 + o, vq0_lo);
+                vst1q_u32(p1_32 + o, vq1_lo);
+            } else {
+                vq0_hi = vbslq_u32(m0, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(sv_hi), t0)), vq0_hi);
+                vq1_hi = vbslq_u32(m1, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(sv_hi), t1)), vq1_hi);
+                vst1q_u32((uint32_t *)(p0_64 + o),     vzip1q_u32(vq0_lo, vq0_hi));
+                vst1q_u32((uint32_t *)(p0_64 + o + 2), vzip2q_u32(vq0_lo, vq0_hi));
+                vst1q_u32((uint32_t *)(p1_64 + o),     vzip1q_u32(vq1_lo, vq1_hi));
+                vst1q_u32((uint32_t *)(p1_64 + o + 2), vzip2q_u32(vq1_lo, vq1_hi));
+            }
+            vst1q_u32(ob + o, vminq_u32(vmovl_u16(vget_low_u16(bv)), vnb32));
+            vst1q_u32(oa + o, vmovl_u16(vget_high_u16(bv)));
+            if (out >= 2) {
+                const uint32x4_t k0 = vshrq_n_u32(vandq_u32(vreinterpretq_u32_s32(p0s), mask12_32), 2);
+                const uint32x4_t k1 = vshrq_n_u32(vandq_u32(vreinterpretq_u32_s32(p1s), mask12_32), 2);
+                vs0 = vbslq_s32(m0, vaddq_s32(vrow, vreinterpretq_s32_u32(k0)), vs0);
+                vs1 = vbslq_s32(m1, vaddq_s32(vrow, vreinterpretq_s32_u32(k1)), vs1);
+                vst1q_s32(os0 + o, vs0);
+                vst1q_s32(os1 + o, vs1);
+            }
+            for (int j = 0; j < nx; j++) {
+                const uint8x16_t xr = vreinterpretq_u8_u32(vld1q_u32(xv[j] + i0 + o));
+                const uint32x4_t r0 = vbslq_u32(m0, vreinterpretq_u32_u8(vqtbl1q_u8(xr, t0)), vdupq_n_u32(xv[j][c0]));
+                const uint32x4_t r1 = vbslq_u32(m1, vreinterpretq_u32_u8(vqtbl1q_u8(xr, t1)), vdupq_n_u32(xv[j][c1]));
+                vst1q_u32(x0[j] + o, r0);
+                vst1q_u32(x1[j] + o, r1);
+            }
+        }
+        if (__builtin_expect((em_lo | em_hi) == 0, 1)) {
+            const int32_t rs = (int32_t)(i0 + o);
+            for (int j = 0; j < 4; j++) src[ix[o + j]] = rs + j;
+            vb_inv = vreinterpretq_u16_u8(vqtbl1q_u8(vreinterpretq_u8_u16(bv_inv), last4));
+            const uint16x8_t vbn = vmvnq_u16(vb_inv);
+            vb0_4 = vget_low_u16(vbn); vb1_4 = vget_high_u16(vbn);
+            if (out >= 2) {
+                vs0 = vdupq_laneq_s32(vs0, 3);
+                vs1 = vdupq_laneq_s32(vs1, 3);
+                if (nx) { c0 = vgetq_lane_s32(vs0, 0); c1 = vgetq_lane_s32(vs1, 0); }
+                vrow = vaddq_s32(vrow, four);
+            }
+            if (out) {
+                vob = vminq_u32(vmovl_u16(vb0_4), vnb32);
+                voa = vmovl_u16(vb1_4);
+                vq0_lo = vdupq_laneq_u32(vq0_lo, 3);
+                vq1_lo = vdupq_laneq_u32(vq1_lo, 3);
+                if (vw == 64) {
+                    vq0_hi = vdupq_laneq_u32(vq0_hi, 3);
+                    vq1_hi = vdupq_laneq_u32(vq1_hi, 3);
+                    vq0_64 = vreinterpretq_s64_u32(vzip1q_u32(vq0_lo, vq0_hi));
+                    vq1_64 = vreinterpretq_s64_u32(vzip1q_u32(vq1_lo, vq1_hi));
+                }
+            }
+            o += 4;
+        } else {
+            const int64_t k = (vw == 32)
+                                  ? rsrc_rare_neon_32(A, i0 + o, em_lo, em_hi, bv_inv, out ? ob + o : NULL,
+                                                      out ? oa + o : NULL, out ? p0_32 + o : NULL,
+                                                      out ? p1_32 + o : NULL, out >= 2 ? os0 + o : NULL,
+                                                      out >= 2 ? os1 + o : NULL)
+                                  : rsrc_rare_neon_64(A, i0 + o, em_lo, em_hi, bv_inv, out ? ob + o : NULL,
+                                                      out ? oa + o : NULL, out ? p0_64 + o : NULL,
+                                                      out ? p1_64 + o : NULL, out >= 2 ? os0 + o : NULL,
+                                                      out >= 2 ? os1 + o : NULL);
+            for (int j = 0; j < nx; j++)
+                for (int64_t r = o; r < o + k; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
+            o += k;
+            vb_inv = RS_NEON_VBEST_INV();
+            vb0_4 = vdup_n_u16((uint16_t)(A->b0 < nb ? A->b0 : 0xFFFF));
+            vb1_4 = vdup_n_u16((uint16_t)A->b1);
+            if (out >= 2) {
+                c0 = A->s0; c1 = A->s1;
+                vs0 = vdupq_n_s32((int32_t)A->s0);
+                vs1 = vdupq_n_s32((int32_t)A->s1);
+                vrow = vdupq_n_s32((int32_t)(i0 + o));
+            }
+            if (out) {
+                vob = vdupq_n_u32((uint32_t)A->b0);
+                voa = vdupq_n_u32((uint32_t)A->b1);
+                const int64_t rq0 = vw == 32 ? (int64_t)v0_32[A->s0] : v0_64[A->s0];
+                const int64_t rq1 = vw == 32 ? (int64_t)v0_32[A->s1] : v0_64[A->s1];
+                vq0_lo = vdupq_n_u32((uint32_t)(uint64_t)rq0);
+                vq1_lo = vdupq_n_u32((uint32_t)(uint64_t)rq1);
+                if (vw == 64) {
+                    vq0_hi = vdupq_n_u32((uint32_t)((uint64_t)rq0 >> 32));
+                    vq1_hi = vdupq_n_u32((uint32_t)((uint64_t)rq1 >> 32));
+                    vq0_64 = vdupq_n_s64(rq0);
+                    vq1_64 = vdupq_n_s64(rq1);
+                }
+            }
+        }
+    }
+#undef RS_NEON_VBEST_INV
+    const uint16_t l0 = (uint16_t)(~vgetq_lane_u16(vb_inv, 0));
+    const uint16_t l1 = (uint16_t)(~vgetq_lane_u16(vb_inv, 4));
+    A->b0 = l0 == 0xFFFF ? nb : l0;
+    A->b1 = l1;
+    A->s0 = A->b0 < nb ? src[A->b0] : -1;
+    A->s1 = A->b1 < nt ? src[A->b1] : -1;
+    if (o < n)
+        rsrc_rows_scalar(A, 16, vw, i0 + o, i1, out ? ob + o : NULL, out ? oa + o : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p0_32 + o) : (uint8_t *)(p0_64 + o)) : NULL,
+                         out ? (void *)(vw == 32 ? (uint8_t *)(p1_32 + o) : (uint8_t *)(p1_64 + o)) : NULL,
+                         out >= 2 ? os0 + o : NULL, out >= 2 ? os1 + o : NULL, out > 2 ? 2 : out);
+    for (int j = 0; j < nx; j++)
+        for (int64_t r = o; r < n; r++) { x0[j][r] = xv[j][os0[r]]; x1[j][r] = xv[j][os1[r]]; }
+}
+__attribute__((noinline)) static void rsrc_rows_neon_src32(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1, int32_t *os0, int32_t *os1) {
+    rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 32, 2);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_vals32(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1, int32_t *os0, int32_t *os1,
+                                                            const RSrcX *X) {
+    if (X->n == 1) rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 32, 3);
+    else if (X->n == 2) rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 2, 32, 3);
+    else rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 32, 3);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_out32(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1) {
+    rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 32, 1);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_noout32(RSrc *A, int64_t i0, int64_t i1) {
+    rsrc_rows_neon_t(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 32, 0);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_src64(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1, int32_t *os0, int32_t *os1) {
+    rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, NULL, 0, 64, 2);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_vals64(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                            void *oq0, void *oq1, int32_t *os0, int32_t *os1,
+                                                            const RSrcX *X) {
+    if (X->n == 1) rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, 1, 64, 3);
+    else rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X, X->n, 64, 3);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_out64(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
+                                                           void *oq0, void *oq1) {
+    rsrc_rows_neon_t(A, i0, i1, ob, oa, oq0, oq1, NULL, NULL, NULL, 0, 64, 1);
+}
+__attribute__((noinline)) static void rsrc_rows_neon_noout64(RSrc *A, int64_t i0, int64_t i1) {
+    rsrc_rows_neon_t(A, i0, i1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 64, 0);
 }
 #endif
 
@@ -1375,11 +2168,33 @@ static void rsrc_rows(RSrc *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *o
                       int32_t *os1, const RSrcX *X) {
     const int out = os0 ? 2 : ob ? 1 : 0;
 #if defined(AURA_X86) && defined(AURA_VARIANT)
-    if (A->iw == 16 && A->vw == 32 && A->nt < 65536 && i1 - i0 >= 8) {
-        if (out == 2 && X && X->n) rsrc_rows_avx2_vals(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1, X);
-        else if (out == 2) rsrc_rows_avx2_src(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1, os0, os1);
-        else if (out == 1) rsrc_rows_avx2_out(A, i0, i1, ob, oa, (uint32_t *)oq0, (uint32_t *)oq1);
-        else rsrc_rows_avx2_noout(A, i0, i1);
+    if (A->iw == 16 && A->nt < 65536 && i1 - i0 >= 8) {
+        if (A->vw == 32) {
+            if (out == 2 && X && X->n) rsrc_rows_avx2_vals32(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X);
+            else if (out == 2) rsrc_rows_avx2_src32(A, i0, i1, ob, oa, oq0, oq1, os0, os1);
+            else if (out == 1) rsrc_rows_avx2_out32(A, i0, i1, ob, oa, oq0, oq1);
+            else rsrc_rows_avx2_noout32(A, i0, i1);
+        } else {
+            if (out == 2 && X && X->n) rsrc_rows_avx2_vals64(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X);
+            else if (out == 2) rsrc_rows_avx2_src64(A, i0, i1, ob, oa, oq0, oq1, os0, os1);
+            else if (out == 1) rsrc_rows_avx2_out64(A, i0, i1, ob, oa, oq0, oq1);
+            else rsrc_rows_avx2_noout64(A, i0, i1);
+        }
+        return;
+    }
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON && A->iw == 16 && A->nt < 65536 && i1 - i0 >= 4) {
+        if (A->vw == 32) {
+            if (out == 2 && X && X->n) rsrc_rows_neon_vals32(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X);
+            else if (out == 2) rsrc_rows_neon_src32(A, i0, i1, ob, oa, oq0, oq1, os0, os1);
+            else if (out == 1) rsrc_rows_neon_out32(A, i0, i1, ob, oa, oq0, oq1);
+            else rsrc_rows_neon_noout32(A, i0, i1);
+        } else {
+            if (out == 2 && X && X->n) rsrc_rows_neon_vals64(A, i0, i1, ob, oa, oq0, oq1, os0, os1, X);
+            else if (out == 2) rsrc_rows_neon_src64(A, i0, i1, ob, oa, oq0, oq1, os0, os1);
+            else if (out == 1) rsrc_rows_neon_out64(A, i0, i1, ob, oa, oq0, oq1);
+            else rsrc_rows_neon_noout64(A, i0, i1);
+        }
         return;
     }
 #endif
@@ -1578,50 +2393,64 @@ static const uint64_t RTOP_PCNT[256] = {
 };
 #endif
 #if defined(AURA_VARIANT)
-/* The rows that changed the top (aura_replay_book_changes), 8 rows per step, from the book's scratch at sm (the layout
-   is RB_OFF_*, reader.c): of rows 0 .. n - 1 the ones where a compared array differs from the row before (entry -1
-   is the row before row 0) are packed to the front: row0 + the row into orow, the top (ob, oa, oq0, oq1), with ns the
-   sources (os0, os1), with ng the message of the row (og): *gm (the message of row 0) plus the marks at or before
-   the row (the scratch's byte marks, 1 at a message's first row; per step 8 marks to a mask, the count up to each
-   row from RTOP_PCNT; *gm moves by the step's marks). Compared: the indexes, and with
-   nc == 4 the sizes (srccmp 0) or the sources (srccmp 1). Each array is loaded once a step and compared with the
-   row before by a load at an offset; one mask, a permutation from the table, one store per output; the row numbers
-   are the permutation plus the step's first row (no permute). The count moves by a population count, so no branch
-   depends on a row. Every array address is the scratch's base plus a constant and every output pointer is an
-   argument, so the loop keeps them in registers (an earlier form took arrays of pointers and loaded 12 to 15 of
-   them again every step, since its stores could alias them). Every output has room for n entries (a step writes 8
-   at the count, which is at most the rows before the step). Returns the rows packed; the caller takes the rows
-   after the last full step (the return in *done). */
+/* The rows that changed the top (aura_replay_book_changes), 8 rows per step on AVX2 (supports both w64 == 0 and w64 == 1). */
 #define RT_LD(OFF, i) _mm256_loadu_si256((const __m256i *)(sm + (OFF) + 4 * (i)))
+#define RT_LD64(OFF, i) _mm256_loadu_si256((const __m256i *)(sm + (OFF) + 8 * (i)))
 static inline __attribute__((always_inline)) int64_t
-rtop_pack32_t(const uint8_t *sm, const int nc, const int srccmp, const int ns, const int ng, uint32_t *restrict ob,
-              uint32_t *restrict oa, uint32_t *restrict oq0, uint32_t *restrict oq1, uint32_t *restrict os0,
-              uint32_t *restrict os1, uint32_t *restrict og, uint32_t *restrict orow, uint32_t row0, int64_t n,
-              int64_t *done, uint32_t *gm) {
+rtop_pack_avx2_t(const uint8_t *sm, const int nc, const int srccmp, const int ns, const int ng, const int w64,
+                 uint32_t *restrict ob, uint32_t *restrict oa, void *restrict oq0, void *restrict oq1,
+                 uint32_t *restrict os0, uint32_t *restrict os1, uint32_t *restrict og, uint32_t *restrict orow,
+                 uint32_t row0, int64_t n, int64_t *done, uint32_t *gm) {
     int64_t k = 0, i = 0;
     uint32_t gc = *gm;
+    uint32_t *restrict q0_32 = (uint32_t *)oq0, *restrict q1_32 = (uint32_t *)oq1;
+    int64_t *restrict q0_64 = (int64_t *)oq0, *restrict q1_64 = (int64_t *)oq1;
     __m256i base = _mm256_set1_epi32((int)row0);
     const __m256i eight = _mm256_set1_epi32(8);
     for (; i + 8 <= n; i += 8) {
         const __m256i vb = RT_LD(RB_OFF_B, i), va = RT_LD(RB_OFF_A, i);
-        const __m256i v0 = RT_LD(RB_OFF_Q0, i), v1 = RT_LD(RB_OFF_Q1, i);
         __m256i eq = _mm256_and_si256(_mm256_cmpeq_epi32(vb, RT_LD(RB_OFF_B, i - 1)),
                                       _mm256_cmpeq_epi32(va, RT_LD(RB_OFF_A, i - 1)));
+        __m256i v0a = eight, v0b = eight, v1a = eight, v1b = eight;
+        if (!w64) { v0a = RT_LD(RB_OFF_Q0, i); v1a = RT_LD(RB_OFF_Q1, i); }
+        else { v0a = RT_LD64(RB_OFF_Q0, i); v0b = RT_LD64(RB_OFF_Q0, i + 4); v1a = RT_LD64(RB_OFF_Q1, i); v1b = RT_LD64(RB_OFF_Q1, i + 4); }
         __m256i s0 = eight, s1 = eight;
         if (srccmp || ns) { s0 = RT_LD(RB_OFF_S0, i); s1 = RT_LD(RB_OFF_S1, i); }
-        if (nc == 4 && srccmp)
+        if (nc == 4 && srccmp) {
             eq = _mm256_and_si256(eq, _mm256_and_si256(_mm256_cmpeq_epi32(s0, RT_LD(RB_OFF_S0, i - 1)),
                                                        _mm256_cmpeq_epi32(s1, RT_LD(RB_OFF_S1, i - 1))));
-        else if (nc == 4)
-            eq = _mm256_and_si256(eq, _mm256_and_si256(_mm256_cmpeq_epi32(v0, RT_LD(RB_OFF_Q0, i - 1)),
-                                                       _mm256_cmpeq_epi32(v1, RT_LD(RB_OFF_Q1, i - 1))));
+        } else if (nc == 4 && !w64) {
+            eq = _mm256_and_si256(eq, _mm256_and_si256(_mm256_cmpeq_epi32(v0a, RT_LD(RB_OFF_Q0, i - 1)),
+                                                       _mm256_cmpeq_epi32(v1a, RT_LD(RB_OFF_Q1, i - 1))));
+        } else if (nc == 4) {
+            const __m256i ea = _mm256_and_si256(_mm256_cmpeq_epi64(v0a, RT_LD64(RB_OFF_Q0, i - 1)),
+                                                _mm256_cmpeq_epi64(v1a, RT_LD64(RB_OFF_Q1, i - 1)));
+            const __m256i eb = _mm256_and_si256(_mm256_cmpeq_epi64(v0b, RT_LD64(RB_OFF_Q0, i + 3)),
+                                                _mm256_cmpeq_epi64(v1b, RT_LD64(RB_OFF_Q1, i + 3)));
+            const __m256i eq64 = _mm256_permute4x64_epi64(
+                _mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(ea), _mm256_castsi256_ps(eb), 0x88)), 0xD8);
+            eq = _mm256_and_si256(eq, eq64);
+        }
         const unsigned m = ~(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(eq)) & 0xFFu;
         const __m256i perm = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)&RTOP_PERM[m]));
         _mm256_storeu_si256((__m256i *)(orow + k), _mm256_add_epi32(perm, base));
         _mm256_storeu_si256((__m256i *)(ob + k), _mm256_permutevar8x32_epi32(vb, perm));
         _mm256_storeu_si256((__m256i *)(oa + k), _mm256_permutevar8x32_epi32(va, perm));
-        _mm256_storeu_si256((__m256i *)(oq0 + k), _mm256_permutevar8x32_epi32(v0, perm));
-        _mm256_storeu_si256((__m256i *)(oq1 + k), _mm256_permutevar8x32_epi32(v1, perm));
+        if (!w64) {
+            _mm256_storeu_si256((__m256i *)(q0_32 + k), _mm256_permutevar8x32_epi32(v0a, perm));
+            _mm256_storeu_si256((__m256i *)(q1_32 + k), _mm256_permutevar8x32_epi32(v1a, perm));
+        } else {
+            const __m256i lo0 = _mm256_permutevar8x32_epi32(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0a), _mm256_castsi256_ps(v0b), 0x88)), 0xD8), perm);
+            const __m256i hi0 = _mm256_permutevar8x32_epi32(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v0a), _mm256_castsi256_ps(v0b), 0xDD)), 0xD8), perm);
+            const __m256i l0p = _mm256_permute4x64_epi64(lo0, 0xD8), h0p = _mm256_permute4x64_epi64(hi0, 0xD8);
+            _mm256_storeu_si256((__m256i *)(q0_64 + k), _mm256_unpacklo_epi32(l0p, h0p));
+            _mm256_storeu_si256((__m256i *)(q0_64 + k + 4), _mm256_unpackhi_epi32(l0p, h0p));
+            const __m256i lo1 = _mm256_permutevar8x32_epi32(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v1a), _mm256_castsi256_ps(v1b), 0x88)), 0xD8), perm);
+            const __m256i hi1 = _mm256_permutevar8x32_epi32(_mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(_mm256_castsi256_ps(v1a), _mm256_castsi256_ps(v1b), 0xDD)), 0xD8), perm);
+            const __m256i l1p = _mm256_permute4x64_epi64(lo1, 0xD8), h1p = _mm256_permute4x64_epi64(hi1, 0xD8);
+            _mm256_storeu_si256((__m256i *)(q1_64 + k), _mm256_unpacklo_epi32(l1p, h1p));
+            _mm256_storeu_si256((__m256i *)(q1_64 + k + 4), _mm256_unpackhi_epi32(l1p, h1p));
+        }
         if (ns) {
             _mm256_storeu_si256((__m256i *)(os0 + k), _mm256_permutevar8x32_epi32(s0, perm));
             _mm256_storeu_si256((__m256i *)(os1 + k), _mm256_permutevar8x32_epi32(s1, perm));
@@ -1643,23 +2472,7 @@ rtop_pack32_t(const uint8_t *sm, const int nc, const int srccmp, const int ns, c
     return k;
 }
 #undef RT_LD
-/* The asks of a run of messages placed in 4 lanes (aura_replay_book_at, when the asks are about as many as the
-   messages): the plain merge (rbook_merge, reader.c) walks the messages and the asks together, one chain whose every
-   step waits for the last (load the next ask, compare, add: about 10 cycles a message). Here the run's mm messages
-   are cut into 4 lanes, lane k starts at the first ask not below the time of the message before it (a search), and
-   the 4 lanes take a message each per step, so 4 chains run side by side. A step compares the next 4 asks with the
-   message's time in one register and adds their count. ta: the asks from the first one of the call on (ta[0 ..
-   cap + 3] readable); se: the run's message ends (rbook_run); so[x + 4 * k] = se[j] for ask x of lane k, j being the
-   first message after the ask: the end of the scratch rows before the ask's top (the lanes' entries 4 apart, so the
-   4 entries a step writes past its lane's end never reach the next lane's; lx relative to ta). No count of asks per
-   message (sc of the plain merge): the per-message fills that need it are for runs with more asks. The lanes are
-   exact only when every lane starts where the one before ends, which holds when the message times rise (an earlier
-   time later in the run would make the search start a lane at a different ask): that is checked, and 0 is returned
-   (the caller takes the plain merge) when it fails, or when the asks are more than twice the messages (the plain
-   merge's 8-ask steps and the per-message fills are better there). When the asks end inside the run, the lanes take
-   the run's messages up to the time of the last ask they may read only (the rest is the next run's). Returns the
-   messages placed against (every ask before the last one's time placed, lx[k] lane k's first ask, lx[4] the asks
-   placed), or 0. */
+#undef RT_LD64
 #define RT_RANK(A, N, T, LE, OUT)                                                                                     \
     do { /* OUT = the entries of A[0 .. N) below T (LE: at or below), N > 0; a search with a fixed number of steps */ \
         int64_t lo_ = 0;                                                                                               \
@@ -1671,22 +2484,19 @@ rtop_pack32_t(const uint8_t *sm, const int nc, const int srccmp, const int ns, c
         (OUT) = lo_ + ((LE) ? (A)[lo_] <= (T) : (A)[lo_] < (T));                                                       \
     } while (0)
 static int64_t rtop_merge4(const int64_t *tm, int64_t mm, const int64_t *ta, int64_t cap, const uint32_t *se,
-                           uint32_t *so, int64_t *lx) {
+                           uint32_t se_base, uint32_t *so, int64_t *lx) {
     if (mm < 32) return 0;
-    /* a step of fewer than 4 asks adds at most 3 to its lane's position, so lanes that start below lim stay at or
-       below cap without a check per step; the steps of 4 or more (rare here) check lim themselves */
     const int64_t lim = cap - 3 * (mm - 3 * (mm >> 2));
     if (lim < 8) return 0;
     int64_t x[5];
     RT_RANK(ta, lim, tm[mm - 1], 0, x[4]);
-    if (x[4] >= lim) { /* the asks end inside the run: only its messages up to the time of the ask at lim usable */
+    if (x[4] >= lim) {
         RT_RANK(tm, mm, ta[lim - 1], 1, mm);
         if (mm < 32) return 0;
         RT_RANK(ta, lim, tm[mm - 1], 0, x[4]);
     }
     const int64_t q = mm >> 2, m3 = 3 * q;
-    for (int k = 1; k < 4; k++) RT_RANK(ta, lim, tm[k * q - 1], 0, x[k]); /* lane k: the first ask not below the time
-                                                                              of the message before it */
+    for (int k = 1; k < 4; k++) RT_RANK(ta, lim, tm[k * q - 1], 0, x[k]);
     x[0] = 0;
     if (x[4] >= lim || x[1] >= lim || x[2] >= lim || x[3] >= lim || x[4] > 2 * mm) return 0;
     for (int k = 0; k <= 4; k++) lx[k] = x[k];
@@ -1695,11 +2505,11 @@ static int64_t rtop_merge4(const int64_t *tm, int64_t mm, const int64_t *ta, int
 #define RT_LANE(X, K, J)                                                                                               \
     do {                                                                                                               \
         const __m256i t_ = _mm256_set1_epi64x(tm[J]);                                                                  \
-        const __m128i e_ = _mm_set1_epi32((int)se[J]);                                                                 \
+        const __m128i e_ = _mm_set1_epi32((int)(se[J] - se_base));                                                     \
         _mm_storeu_si128((__m128i *)(so + (X) + 4 * (K)), e_);                                                         \
         int c_ = __builtin_popcount((unsigned)_mm256_movemask_pd(                                                      \
             _mm256_castsi256_pd(_mm256_cmpgt_epi64(t_, _mm256_loadu_si256((const __m256i *)(ta + (X)))))));           \
-        while (__builtin_expect(c_ == 4, 0)) { /* 4 or more asks before the message */                                 \
+        while (__builtin_expect(c_ == 4, 0)) {                                                                         \
             if ((X) + 4 > lim) { bad = 1; break; }                                                                     \
             (X) += 4;                                                                                                  \
             _mm_storeu_si128((__m128i *)(so + (X) + 4 * (K)), e_);                                                     \
@@ -1719,43 +2529,41 @@ static int64_t rtop_merge4(const int64_t *tm, int64_t mm, const int64_t *ta, int
     return !bad && x0 == x[1] && x1 == x[2] && x2 == x[3] && x3 == x[4] ? mm : 0;
 }
 #undef RT_RANK
-/* The message ends of a run (rbook_run, reader.c), 8 messages a step: se[k + 1 + i] = e + gr[k + 1] + .. + gr[k + i]
-   (the end of message k + i, from the run's first row) for i = 0 .. 7, while every one of them is at most RB_CHUNK
-   and k + 8 <= lim; the first end above RB_CHUNK stops it (a mask, not a branch per message). The counts are below
-   2^30 (a block has fewer rows), so they are exact in 32 bits, and each is capped at RB_CHUNK + 1 before the sums
-   (8 of them cannot overflow). *k and *e: the messages done and the end of message *k, as the scalar loop keeps
-   them; returns 1 when the run stopped at RB_CHUNK (the scalar loop takes the rest otherwise). */
+/* Message ends of a run (rbook_run), 8 messages/step: emits se[1] = e before loop so ve stays 100% in YMM
+   (vpermd(v, seven)) with zero YMM<->GPR ping-pong. */
 static int rtop_run(const int64_t *gr, int64_t lim, uint32_t *se, int64_t *kp, int64_t *ep) {
     int64_t k = *kp, e = *ep;
+    if (lim < 1 || e > RB_CHUNK) return 0;
+    se[1] = (uint32_t)e;
+    k = 1;
     const __m256i cap1 = _mm256_set1_epi32(RB_CHUNK + 1), chunk = _mm256_set1_epi32(RB_CHUNK);
+    const __m256i seven = _mm256_set1_epi32(7);
+    __m256i ve = _mm256_set1_epi32((int)e);
     while (k + 8 <= lim) {
         const __m256 lo = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(gr + k)));
         const __m256 hi = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)(gr + k + 4)));
-        /* the low 32 bits of the 8 counts in order, message k's own (already in e) as 0 */
         __m256i v = _mm256_permute4x64_epi64(_mm256_castps_si256(_mm256_shuffle_ps(lo, hi, 0x88)), 0xD8);
-        v = _mm256_blend_epi32(_mm256_min_epu32(v, cap1), _mm256_setzero_si256(), 0x01);
+        v = _mm256_min_epu32(v, cap1);
         v = _mm256_add_epi32(v, _mm256_slli_si256(v, 4));
         v = _mm256_add_epi32(v, _mm256_slli_si256(v, 8));
         v = _mm256_add_epi32(v, _mm256_shuffle_epi32(_mm256_permute2x128_si256(v, v, 0x08), 0xFF));
-        v = _mm256_add_epi32(v, _mm256_set1_epi32((int)e));
+        v = _mm256_add_epi32(v, ve);
         _mm256_storeu_si256((__m256i *)(se + k + 1), v);
         const unsigned over = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, chunk)));
         if (over) { *kp = k + __builtin_ctz(over); return 1; }
+        ve = _mm256_permutevar8x32_epi32(v, seven);
         k += 8;
-        e = (int64_t)(uint32_t)_mm256_extract_epi32(v, 7) + (k < lim ? gr[k] : 0);
     }
     *kp = k;
-    *ep = e;
+    *ep = (int64_t)se[k] + (k < lim ? gr[k] : 0);
     return 0;
 }
-/* The forms the call has, each with its flags as constants: one value (indexes, or indexes and sizes compared), or
-   several (indexes, or indexes and sources compared; the sources packed or not); the message of the row or not */
 __attribute__((noinline)) static int64_t rtop_pack32(const uint8_t *sm, int nc, int vals, int ns, int ng, uint32_t *ob,
-                                                     uint32_t *oa, uint32_t *oq0, uint32_t *oq1, uint32_t *os0,
+                                                     uint32_t *oa, void *oq0, void *oq1, uint32_t *os0,
                                                      uint32_t *os1, uint32_t *og, uint32_t *orow, uint32_t row0,
                                                      int64_t n, int64_t *done, uint32_t *gm) {
 #define RT_FORM(NC, SC, NS, NG)                                                                                        \
-    return rtop_pack32_t(sm, NC, SC, NS, NG, ob, oa, oq0, oq1, os0, os1, og, orow, row0, n, done, gm)
+    return rtop_pack_avx2_t(sm, NC, SC, NS, NG, 0, ob, oa, oq0, oq1, os0, os1, og, orow, row0, n, done, gm)
     if (vals < 2) {
         if (nc == 4) { if (ng) RT_FORM(4, 0, 0, 1); RT_FORM(4, 0, 0, 0); }
         if (ng) RT_FORM(2, 0, 0, 1);
@@ -1771,18 +2579,263 @@ __attribute__((noinline)) static int64_t rtop_pack32(const uint8_t *sm, int nc, 
     RT_FORM(2, 0, 0, 0);
 #undef RT_FORM
 }
+__attribute__((noinline)) static int64_t rtop_pack64(const uint8_t *sm, int nc, int vals, int ns, int ng, uint32_t *ob,
+                                                     uint32_t *oa, void *oq0, void *oq1, uint32_t *os0,
+                                                     uint32_t *os1, uint32_t *og, uint32_t *orow, uint32_t row0,
+                                                     int64_t n, int64_t *done, uint32_t *gm) {
+#define RT_FORM64(NC, SC, NS, NG)                                                                                      \
+    return rtop_pack_avx2_t(sm, NC, SC, NS, NG, 1, ob, oa, oq0, oq1, os0, os1, og, orow, row0, n, done, gm)
+    if (vals < 2) {
+        if (nc == 4) { if (ng) RT_FORM64(4, 0, 0, 1); RT_FORM64(4, 0, 0, 0); }
+        if (ng) RT_FORM64(2, 0, 0, 1);
+        RT_FORM64(2, 0, 0, 0);
+    }
+    if (nc == 4) {
+        if (ns) { if (ng) RT_FORM64(4, 1, 1, 1); RT_FORM64(4, 1, 1, 0); }
+        if (ng) RT_FORM64(4, 1, 0, 1);
+        RT_FORM64(4, 1, 0, 0);
+    }
+    if (ns) { if (ng) RT_FORM64(2, 0, 1, 1); RT_FORM64(2, 0, 1, 0); }
+    if (ng) RT_FORM64(2, 0, 0, 1);
+    RT_FORM64(2, 0, 0, 0);
+#undef RT_FORM64
+}
 #endif
+#elif defined(AURA_ARM64)
+/* ARM64 NEON backtest kernels: rtop_pack_neon (both 32-bit and 64-bit sizes), rtop_merge4_neon, rtop_run_neon */
+#define RT4_B32(p) (uint8_t)(4 * (p)), (uint8_t)(4 * (p) + 1), (uint8_t)(4 * (p) + 2), (uint8_t)(4 * (p) + 3)
+#define RT4_U32(a, b, c, d) {RT4_B32(a), RT4_B32(b), RT4_B32(c), RT4_B32(d)}
+#define RT4_B64(p) (uint8_t)(8 * (p)), (uint8_t)(8 * (p) + 1), (uint8_t)(8 * (p) + 2), (uint8_t)(8 * (p) + 3),         \
+                   (uint8_t)(8 * (p) + 4), (uint8_t)(8 * (p) + 5), (uint8_t)(8 * (p) + 6), (uint8_t)(8 * (p) + 7)
+#define RT4_U64(a, b) {RT4_B64(a), RT4_B64(b)}
+static const uint8_t RTOP_PERM4_U32[16][16] = {
+    RT4_U32(0, 1, 2, 3), RT4_U32(0, 0, 0, 0), RT4_U32(1, 0, 0, 0), RT4_U32(0, 1, 0, 0),
+    RT4_U32(2, 0, 0, 0), RT4_U32(0, 2, 0, 0), RT4_U32(1, 2, 0, 0), RT4_U32(0, 1, 2, 0),
+    RT4_U32(3, 0, 0, 0), RT4_U32(0, 3, 0, 0), RT4_U32(1, 3, 0, 0), RT4_U32(0, 1, 3, 0),
+    RT4_U32(2, 3, 0, 0), RT4_U32(0, 2, 3, 0), RT4_U32(1, 2, 3, 0), RT4_U32(0, 1, 2, 3),
+};
+static const uint8_t RTOP_PERM4_U64_LO[16][16] = {
+    RT4_U64(0, 1), RT4_U64(0, 0), RT4_U64(1, 0), RT4_U64(0, 1),
+    RT4_U64(2, 0), RT4_U64(0, 2), RT4_U64(1, 2), RT4_U64(0, 1),
+    RT4_U64(3, 0), RT4_U64(0, 3), RT4_U64(1, 3), RT4_U64(0, 1),
+    RT4_U64(2, 3), RT4_U64(0, 2), RT4_U64(1, 2), RT4_U64(0, 1),
+};
+static const uint8_t RTOP_PERM4_U64_HI[16][16] = {
+    RT4_U64(2, 3), RT4_U64(0, 0), RT4_U64(0, 0), RT4_U64(0, 0),
+    RT4_U64(0, 0), RT4_U64(0, 0), RT4_U64(0, 0), RT4_U64(2, 0),
+    RT4_U64(0, 0), RT4_U64(0, 0), RT4_U64(0, 0), RT4_U64(3, 0),
+    RT4_U64(0, 0), RT4_U64(3, 0), RT4_U64(3, 0), RT4_U64(2, 3),
+};
+static const uint32_t RTOP_ROW4[16][4] = {
+    {0, 1, 2, 3}, {0, 0, 0, 0}, {1, 0, 0, 0}, {0, 1, 0, 0},
+    {2, 0, 0, 0}, {0, 2, 0, 0}, {1, 2, 0, 0}, {0, 1, 2, 0},
+    {3, 0, 0, 0}, {0, 3, 0, 0}, {1, 3, 0, 0}, {0, 1, 3, 0},
+    {2, 3, 0, 0}, {0, 2, 3, 0}, {1, 2, 3, 0}, {0, 1, 2, 3},
+};
+#undef RT4_B32
+#undef RT4_U32
+#undef RT4_B64
+#undef RT4_U64
+
+#define RT_NLD(OFF, i) vld1q_u32((const uint32_t *)(sm + (OFF) + 4 * (i)))
+#define RT_NLD64(OFF, i) vld1q_u64((const uint64_t *)(sm + (OFF) + 8 * (i)))
+static inline __attribute__((always_inline)) int64_t
+rtop_pack_neon_t(const uint8_t *sm, const int nc, const int srccmp, const int ns, const int ng, const int w64,
+                 uint32_t *restrict ob, uint32_t *restrict oa, void *restrict oq0, void *restrict oq1,
+                 uint32_t *restrict os0, uint32_t *restrict os1, uint32_t *restrict og, uint32_t *restrict orow,
+                 uint32_t row0, int64_t n, int64_t *done, uint32_t *gm) {
+    int64_t k = 0, i = 0;
+    uint32_t gc = *gm;
+    uint32_t *restrict q0_32 = (uint32_t *)oq0, *restrict q1_32 = (uint32_t *)oq1;
+    uint64_t *restrict q0_64 = (uint64_t *)oq0, *restrict q1_64 = (uint64_t *)oq1;
+    uint32x4_t base = vdupq_n_u32(row0);
+    const uint32x4_t four = vdupq_n_u32(4), zero32 = vdupq_n_u32(0);
+    const uint32x4_t w4 = {1u, 2u, 4u, 8u};
+    for (; i + 4 <= n; i += 4) {
+        const uint32x4_t vb = RT_NLD(RB_OFF_B, i), va = RT_NLD(RB_OFF_A, i);
+        uint32x4_t eq = vandq_u32(vceqq_u32(vb, RT_NLD(RB_OFF_B, i - 1)), vceqq_u32(va, RT_NLD(RB_OFF_A, i - 1)));
+        uint32x4_t v0_32 = zero32, v1_32 = zero32;
+        uint64x2_t v0a = vdupq_n_u64(0), v0b = vdupq_n_u64(0), v1a = vdupq_n_u64(0), v1b = vdupq_n_u64(0);
+        if (!w64) { v0_32 = RT_NLD(RB_OFF_Q0, i); v1_32 = RT_NLD(RB_OFF_Q1, i); }
+        else { v0a = RT_NLD64(RB_OFF_Q0, i); v0b = RT_NLD64(RB_OFF_Q0, i + 2); v1a = RT_NLD64(RB_OFF_Q1, i); v1b = RT_NLD64(RB_OFF_Q1, i + 2); }
+        uint32x4_t s0 = zero32, s1 = zero32;
+        if (srccmp || ns) { s0 = RT_NLD(RB_OFF_S0, i); s1 = RT_NLD(RB_OFF_S1, i); }
+        if (nc == 4 && srccmp) {
+            eq = vandq_u32(eq, vandq_u32(vceqq_u32(s0, RT_NLD(RB_OFF_S0, i - 1)), vceqq_u32(s1, RT_NLD(RB_OFF_S1, i - 1))));
+        } else if (nc == 4 && !w64) {
+            eq = vandq_u32(eq, vandq_u32(vceqq_u32(v0_32, RT_NLD(RB_OFF_Q0, i - 1)), vceqq_u32(v1_32, RT_NLD(RB_OFF_Q1, i - 1))));
+        } else if (nc == 4) {
+            const uint64x2_t ea = vandq_u64(vceqq_u64(v0a, RT_NLD64(RB_OFF_Q0, i - 1)), vceqq_u64(v1a, RT_NLD64(RB_OFF_Q1, i - 1)));
+            const uint64x2_t eb = vandq_u64(vceqq_u64(v0b, RT_NLD64(RB_OFF_Q0, i + 1)), vceqq_u64(v1b, RT_NLD64(RB_OFF_Q1, i + 1)));
+            eq = vandq_u32(eq, vmovn_high_u64(vmovn_u64(ea), eb));
+        }
+        const unsigned m = (unsigned)vaddvq_u32(vandq_u32(vmvnq_u32(eq), w4));
+        const uint8x16_t p32 = vld1q_u8(RTOP_PERM4_U32[m]);
+        vst1q_u32(orow + k, vaddq_u32(base, vld1q_u32(RTOP_ROW4[m])));
+        vst1q_u32(ob + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(vb), p32)));
+        vst1q_u32(oa + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(va), p32)));
+        if (!w64) {
+            vst1q_u32(q0_32 + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v0_32), p32)));
+            vst1q_u32(q1_32 + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(v1_32), p32)));
+        } else {
+            const uint8x16_t p64l = vld1q_u8(RTOP_PERM4_U64_LO[m]), p64h = vld1q_u8(RTOP_PERM4_U64_HI[m]);
+            const uint8x16x2_t t0 = {{vreinterpretq_u8_u64(v0a), vreinterpretq_u8_u64(v0b)}};
+            const uint8x16x2_t t1 = {{vreinterpretq_u8_u64(v1a), vreinterpretq_u8_u64(v1b)}};
+            vst1q_u64(q0_64 + k, vreinterpretq_u64_u8(vqtbl2q_u8(t0, p64l)));
+            vst1q_u64(q0_64 + k + 2, vreinterpretq_u64_u8(vqtbl2q_u8(t0, p64h)));
+            vst1q_u64(q1_64 + k, vreinterpretq_u64_u8(vqtbl2q_u8(t1, p64l)));
+            vst1q_u64(q1_64 + k + 2, vreinterpretq_u64_u8(vqtbl2q_u8(t1, p64h)));
+        }
+        if (ns) {
+            vst1q_u32(os0 + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(s0), p32)));
+            vst1q_u32(os1 + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(s1), p32)));
+        }
+        if (ng) {
+            uint32_t mw;
+            memcpy(&mw, sm + RB_OFF_M + i, 4);
+            uint32x4_t mkv = vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(mw)))));
+            mkv = vaddq_u32(mkv, vextq_u32(zero32, mkv, 3));
+            mkv = vaddq_u32(mkv, vextq_u32(zero32, mkv, 2));
+            const uint32x4_t gv = vaddq_u32(mkv, vdupq_n_u32(gc));
+            vst1q_u32(og + k, vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(gv), p32)));
+            gc = vgetq_lane_u32(gv, 3);
+        }
+        k += __builtin_popcount(m);
+        base = vaddq_u32(base, four);
+    }
+    *done = i;
+    *gm = gc;
+    return k;
+}
+#undef RT_NLD
+#undef RT_NLD64
+__attribute__((noinline)) static int64_t rtop_pack_neon(const uint8_t *sm, int nc, int vals, int ns, int ng, int w64,
+                                                        uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
+                                                        uint32_t *os0, uint32_t *os1, uint32_t *og, uint32_t *orow,
+                                                        uint32_t row0, int64_t n, int64_t *done, uint32_t *gm) {
+#define RT_NFORM(NC, SC, NS, NG, W)                                                                                    \
+    return rtop_pack_neon_t(sm, NC, SC, NS, NG, W, ob, oa, oq0, oq1, os0, os1, og, orow, row0, n, done, gm)
+    if (!w64) {
+        if (vals < 2) {
+            if (nc == 4) { if (ng) RT_NFORM(4, 0, 0, 1, 0); RT_NFORM(4, 0, 0, 0, 0); }
+            if (ng) RT_NFORM(2, 0, 0, 1, 0);
+            RT_NFORM(2, 0, 0, 0, 0);
+        }
+        if (nc == 4) {
+            if (ns) { if (ng) RT_NFORM(4, 1, 1, 1, 0); RT_NFORM(4, 1, 1, 0, 0); }
+            if (ng) RT_NFORM(4, 1, 0, 1, 0);
+            RT_NFORM(4, 1, 0, 0, 0);
+        }
+        if (ns) { if (ng) RT_NFORM(2, 0, 1, 1, 0); RT_NFORM(2, 0, 1, 0, 0); }
+        if (ng) RT_NFORM(2, 0, 0, 1, 0);
+        RT_NFORM(2, 0, 0, 0, 0);
+    } else {
+        if (vals < 2) {
+            if (nc == 4) { if (ng) RT_NFORM(4, 0, 0, 1, 1); RT_NFORM(4, 0, 0, 0, 1); }
+            if (ng) RT_NFORM(2, 0, 0, 1, 1);
+            RT_NFORM(2, 0, 0, 0, 1);
+        }
+        if (nc == 4) {
+            if (ns) { if (ng) RT_NFORM(4, 1, 1, 1, 1); RT_NFORM(4, 1, 1, 0, 1); }
+            if (ng) RT_NFORM(4, 1, 0, 1, 1);
+            RT_NFORM(4, 1, 0, 0, 1);
+        }
+        if (ns) { if (ng) RT_NFORM(2, 0, 1, 1, 1); RT_NFORM(2, 0, 1, 0, 1); }
+        if (ng) RT_NFORM(2, 0, 0, 1, 1);
+        RT_NFORM(2, 0, 0, 0, 1);
+    }
+#undef RT_NFORM
+}
+#define RT_NRANK(A, N, T, LE, OUT)                                                                                     \
+    do {                                                                                                               \
+        int64_t lo_ = 0;                                                                                               \
+        for (int64_t len_ = (N); len_ > 1;) {                                                                          \
+            const int64_t half_ = len_ >> 1;                                                                           \
+            lo_ += ((LE) ? (A)[lo_ + half_ - 1] <= (T) : (A)[lo_ + half_ - 1] < (T)) ? half_ : 0;                      \
+            len_ -= half_;                                                                                             \
+        }                                                                                                              \
+        (OUT) = lo_ + ((LE) ? (A)[lo_] <= (T) : (A)[lo_] < (T));                                                       \
+    } while (0)
+static int64_t rtop_merge4_neon(const int64_t *tm, int64_t mm, const int64_t *ta, int64_t cap, const uint32_t *se,
+                                uint32_t se_base, uint32_t *so, int64_t *lx) {
+    if (mm < 32) return 0;
+    const int64_t lim = cap - 3 * (mm - 3 * (mm >> 2));
+    if (lim < 8) return 0;
+    int64_t x[5];
+    RT_NRANK(ta, lim, tm[mm - 1], 0, x[4]);
+    if (x[4] >= lim) {
+        RT_NRANK(tm, mm, ta[lim - 1], 1, mm);
+        if (mm < 32) return 0;
+        RT_NRANK(ta, lim, tm[mm - 1], 0, x[4]);
+    }
+    const int64_t q = mm >> 2, m3 = 3 * q;
+    for (int k = 1; k < 4; k++) RT_NRANK(ta, lim, tm[k * q - 1], 0, x[k]);
+    x[0] = 0;
+    if (x[4] >= lim || x[1] >= lim || x[2] >= lim || x[3] >= lim || x[4] > 2 * mm) return 0;
+    for (int k = 0; k <= 4; k++) lx[k] = x[k];
+    int64_t x0 = 0, x1 = x[1], x2 = x[2], x3 = x[3];
+    int bad = 0;
+#define RT_NLANE(X, K, J)                                                                                              \
+    do {                                                                                                               \
+        const int64x2_t t_ = vdupq_n_s64(tm[J]);                                                                       \
+        const uint32x4_t e_ = vdupq_n_u32(se[J] - se_base);                                                            \
+        vst1q_u32(so + (X) + 4 * (K), e_);                                                                             \
+        int64_t c_ = -vaddvq_s64(vaddq_s64(vreinterpretq_s64_u64(vcgtq_s64(t_, vld1q_s64(ta + (X)))),                  \
+                                           vreinterpretq_s64_u64(vcgtq_s64(t_, vld1q_s64(ta + (X) + 2)))));            \
+        while (__builtin_expect(c_ == 4, 0)) {                                                                         \
+            if ((X) + 4 > lim) { bad = 1; break; }                                                                     \
+            (X) += 4;                                                                                                  \
+            vst1q_u32(so + (X) + 4 * (K), e_);                                                                         \
+            c_ = -vaddvq_s64(vaddq_s64(vreinterpretq_s64_u64(vcgtq_s64(t_, vld1q_s64(ta + (X)))),                      \
+                                       vreinterpretq_s64_u64(vcgtq_s64(t_, vld1q_s64(ta + (X) + 2)))));                \
+        }                                                                                                              \
+        (X) += c_ & 3;                                                                                                 \
+    } while (0)
+    for (int64_t j = 0; j < q; j++) {
+        RT_NLANE(x0, 0, j);
+        RT_NLANE(x1, 1, q + j);
+        RT_NLANE(x2, 2, 2 * q + j);
+        RT_NLANE(x3, 3, m3 + j);
+    }
+    for (int64_t j = m3 + q; j < mm; j++) RT_NLANE(x3, 3, j);
+#undef RT_NLANE
+    return !bad && x0 == x[1] && x1 == x[2] && x2 == x[3] && x3 == x[4] ? mm : 0;
+}
+#undef RT_NRANK
+/* ARM64 NEON message-ends prefix sum (4 messages/step, ve stays 100% in V-reg) */
+static int rtop_run_neon(const int64_t *gr, int64_t lim, uint32_t *se, int64_t *kp, int64_t *ep) {
+    int64_t k = *kp, e = *ep;
+    if (lim < 1 || e > RB_CHUNK) return 0;
+    se[1] = (uint32_t)e;
+    k = 1;
+    const uint32x4_t cap1 = vdupq_n_u32(RB_CHUNK + 1), chunk = vdupq_n_u32(RB_CHUNK), zero = vdupq_n_u32(0);
+    const uint32x4_t w4 = {1u, 2u, 4u, 8u};
+    uint32x4_t ve = vdupq_n_u32((uint32_t)e);
+    while (k + 4 <= lim) {
+        const uint32x4_t raw = vmovn_high_u64(vmovn_u64(vld1q_u64((const uint64_t *)(gr + k))),
+                                              vld1q_u64((const uint64_t *)(gr + k + 2)));
+        uint32x4_t v = vminq_u32(raw, cap1);
+        v = vaddq_u32(v, vextq_u32(zero, v, 3));
+        v = vaddq_u32(v, vextq_u32(zero, v, 2));
+        v = vaddq_u32(v, ve);
+        vst1q_u32(se + k + 1, v);
+        const uint32x4_t over = vcgtq_u32(v, chunk);
+        if (__builtin_expect(vmaxvq_u32(over) != 0, 0)) {
+            const unsigned m = (unsigned)vaddvq_u32(vandq_u32(over, w4));
+            *kp = k + __builtin_ctz(m);
+            return 1;
+        }
+        ve = vdupq_laneq_u32(v, 3);
+        k += 4;
+    }
+    *kp = k;
+    *ep = (int64_t)se[k] + (k < lim ? gr[k] : 0);
+    return 0;
+}
 #endif
 
 /* The message of every row of rows [r0, e) of a block into sg[0 .. e - r0) (aura_replay_book_changes with the message
-   of each row, on the paths without the AVX2 marks: AURA_ISA=scalar, 64-bit sizes, a step with messages without
-   rows): per message, the 16 entries from its first row and the 16 up to its end (or from its first row again: a
-   select, not a branch) get its number; the next message's fill overwrites what lies past a message's end. Only a
-   message of more than 32 rows takes a branch (fills the rest 8 entries a store); update books have few (0.8% of
-   the messages of t12 and 3.2% of t03 in docs/replay.md). The step's last message fills to the step's end. *grp and
-   *gend: the message of row r0 or one before it, and its end row; on return the message of row e - 1 and its end.
-   last: the block's last message. sg has room for e - r0 + 16 entries. Compiled in both passes: the AVX2 one stores
-   8 entries a store. */
+   of each row). Compiled in both passes on x86-64 (AVX2 stores 8 entries); ARM64 uses NEON vst1q_u32 when ISA_NEON. */
 #if defined(AURA_X86) && defined(AURA_VARIANT)
 #define RT_G8_T __m256i
 #define RT_G8_SET(g) _mm256_set1_epi32((int)(g))
@@ -1797,8 +2850,43 @@ __attribute__((noinline)) static int64_t rtop_pack32(const uint8_t *sm, int nc, 
         for (int j_ = 0; j_ < 8; j_++) (p)[j_] = (v);                                                                  \
     } while (0)
 #endif
+#if defined(AURA_ARM64)
+static void rtop_groups_neon(uint32_t *sg, const int64_t *gr, int64_t r0, int64_t e, int64_t last, int64_t *grp,
+                             int64_t *gend) {
+    const int64_t n = e - r0;
+    int64_t g = *grp, ge = *gend;
+    while (ge <= r0 && g < last) ge += gr[++g];
+    int64_t end = ge - r0;
+    uint32_t *pa = sg;
+    uint32x4_t v = vdupq_n_u32((uint32_t)g);
+    const uint32x4_t one = vdupq_n_u32(1);
+    for (;;) {
+        vst1q_u32(pa, v); vst1q_u32(pa + 4, v);
+        vst1q_u32(pa + 8, v); vst1q_u32(pa + 12, v);
+        if (end >= n || g >= last) {
+            for (uint32_t *p = pa + 16; p < sg + n; p += 8) { vst1q_u32(p, v); vst1q_u32(p + 4, v); }
+            break;
+        }
+        uint32_t *pe = sg + end, *p2 = pe - 16;
+        __asm__("" : "+r"(p2));
+        p2 = p2 > pa ? p2 : pa;
+        vst1q_u32(p2, v); vst1q_u32(p2 + 4, v);
+        vst1q_u32(p2 + 8, v); vst1q_u32(p2 + 12, v);
+        if (__builtin_expect(pe - pa > 32, 0))
+            for (uint32_t *p = pa + 16; p < pe - 16; p += 8) { vst1q_u32(p, v); vst1q_u32(p + 4, v); }
+        pa = pe;
+        end += gr[++g];
+        v = vaddq_u32(v, one);
+    }
+    *grp = g;
+    *gend = end + r0;
+}
+#endif
 static void rtop_groups(uint32_t *sg, const int64_t *gr, int64_t r0, int64_t e, int64_t last, int64_t *grp,
                         int64_t *gend) {
+#if defined(AURA_ARM64)
+    if (isa() == ISA_NEON) { rtop_groups_neon(sg, gr, r0, e, last, grp, gend); return; }
+#endif
     const int64_t n = e - r0;
     int64_t g = *grp, ge = *gend;
     while (ge <= r0 && g < last) ge += gr[++g]; /* messages that end at or before row r0 */
@@ -1831,15 +2919,6 @@ static void rtop_groups(uint32_t *sg, const int64_t *gr, int64_t r0, int64_t e, 
 #undef RT_G8_INC
 #undef RT_G8_PUT
 
-/* Narrow a block's sizes to 32 bits when every one fits: 1, else 0 (nothing written) */
-static int rarr_narrow(const int64_t *v, int64_t n, uint32_t *o) {
-    uint64_t hi = 0;
-    for (int64_t k = 0; k < n; k++) hi |= (uint64_t)v[k];
-    if (hi >> 32) return 0;
-    for (int64_t k = 0; k < n; k++) o[k] = (uint32_t)v[k];
-    return 1;
-}
-
 /* The depth-1 view on the replay arrays: the rows applied a strip at a time with the best after every row, and each
    message's view taken from its last row (or from the book itself for a message with no rows, and after the
    clears of a snapshot message). A strip ends early at a message with clears (cm/cend cached across strips: O(n_parent)).
@@ -1849,6 +2928,7 @@ static int rarr_narrow(const int64_t *v, int64_t n, uint32_t *o) {
 static void book_view1_arrays(BookJob *J, RArr *A) {
     const DepthSink *v = J->view;
     const int as_float = v->as_float != 0;
+    const int use_neon = isa() == ISA_NEON;
     const int64_t nb = A->nb, nt = A->nt;
     const int64_t *tab0 = nb > 0 ? J->tab + nb - 1 : NULL;
     const double *tab_f64 = J->tab_f64;
@@ -1880,8 +2960,8 @@ static void book_view1_arrays(BookJob *J, RArr *A) {
             tbq[batch_n] = (B0) < nb ? (Q0) : 0;                                                                       \
             taq[batch_n] = (B1) < nt ? (Q1) : 0;                                                                       \
             if (++batch_n == RA_STRIP) {                                                                               \
-                book_f64_from_i64(tbq, batch_n, J->qty_scale, bq_f + batch_m0);                                        \
-                book_f64_from_i64(taq, batch_n, J->qty_scale, aq_f + batch_m0);                                        \
+                book_f64_from_i64_isa(tbq, batch_n, J->qty_scale, bq_f + batch_m0, use_neon);                          \
+                book_f64_from_i64_isa(taq, batch_n, J->qty_scale, aq_f + batch_m0, use_neon);                          \
                 batch_m0 += batch_n;                                                                                   \
                 batch_n = 0;                                                                                           \
             }                                                                                                          \
@@ -1930,20 +3010,19 @@ static void book_view1_arrays(BookJob *J, RArr *A) {
         s = e;
     }
     if (as_float && batch_n > 0) {
-        book_f64_from_i64(tbq, batch_n, J->qty_scale, bq_f + batch_m0);
-        book_f64_from_i64(taq, batch_n, J->qty_scale, aq_f + batch_m0);
+        book_f64_from_i64_isa(tbq, batch_n, J->qty_scale, bq_f + batch_m0, use_neon);
+        book_f64_from_i64_isa(taq, batch_n, J->qty_scale, aq_f + batch_m0, use_neon);
     }
 #undef BV1_EMIT
 }
 
 /* The block's replay arrays into the read's result (aura_file_read_replay): one allocation per block, the sizes and
-   the starting book (J->bk) in 32 bits when every one of them fits */
+   the starting book (J->bk) in 32 bits when every one of them fits (row width already computed in pass 1: J->row_hi) */
 static int book_replay_out(BookJob *J) {
     const LevelLayout *L = J->L;
     const int64_t T = L->T, R = J->n_child, nb = L->cnt[0];
     const int64_t *sz = J->sout[0] ? J->sout[0] : J->sres[0];
-    uint64_t hi = 0;
-    for (int64_t k = 0; k < R; k++) hi |= (uint64_t)sz[k];
+    uint64_t hi = J->row_hi[0];
     for (int64_t n = 0; n < T; n++) hi |= (uint64_t)J->bk[n];
     const int vw = (hi >> 32) ? 64 : 32, iw = L->wide ? 32 : 16;
     const size_t a_idx = ((size_t)R * (size_t)(iw / 8) + 63) & ~(size_t)63;
@@ -1988,16 +3067,6 @@ static int book_replay_out(BookJob *J) {
     return 0;
 }
 
-/* A read with several values: the starting book of each value, before pass 1 moves the slots */
-__attribute__((noinline)) static void book_values_start(BookJob *J) {
-    const int64_t T = J->L->T;
-    for (int j = 0; j < J->rep->nv; j++) {
-        const int64_t *v = J->val + BOOK_SLOTS * (int64_t)J->rep->vsc[j] * T;
-        int64_t *st = J->vstart + (int64_t)j * T;
-        for (int64_t n = 0; n < T; n++) st[n] = v[BOOK_SLOTS * n];
-    }
-}
-
 /* The same for a read with several values (docs/replay.md): per value the starting book (J->vstart), a zero and the
    rows in one piece, each in 32 bits when every one of its values fits; the rows of every value start 64-byte
    aligned */
@@ -2012,8 +3081,7 @@ __attribute__((noinline)) static int book_replay_values_out(BookJob *J) {
         const int sc = J->rep->vsc[j];
         rows[j] = J->sout[sc] ? J->sout[sc] : J->sres[sc];
         const int64_t *st = J->vstart + (int64_t)j * T;
-        uint64_t hi = 0;
-        for (int64_t k = 0; k < R; k++) hi |= (uint64_t)rows[j][k];
+        uint64_t hi = J->row_hi[sc];
         for (int64_t n = 0; n < T; n++) hi |= (uint64_t)st[n];
         vw[j] = (hi >> 32) ? 64 : 32;
         a_front[j] = ((size_t)(T + 1) * (size_t)(vw[j] / 8) + 63) & ~(size_t)63;
@@ -2077,6 +3145,15 @@ static int book_replay(BookJob *J) {
     const LevelLayout *L = J->L;
     const int64_t T = L->T;
     book_seed_mirror(J->val, J->S, L);
+    /* Copy the contiguous starting books BEFORE spreading J->val to BOOK_SLOTS stride-4 */
+    if (T > 0) {
+        if (J->view || J->rep) memcpy(J->bk, J->val, sizeof(int64_t) * (size_t)T);
+        if (J->rep && J->rep->nv > 1) {
+            for (int j = 0; j < J->rep->nv; j++)
+                memcpy(J->vstart + (int64_t)j * T, J->val + BOOK_SLOTS * (int64_t)J->rep->vsc[j] * T,
+                       sizeof(int64_t) * (size_t)T);
+        }
+    }
     /* each level's slots of each state column side by side (pass 1 reads two of them for every row) */
     for (int sc = 0; sc < J->S; sc++) {
         int64_t *v = J->val + BOOK_SLOTS * sc * T;
@@ -2085,9 +3162,6 @@ static int book_replay(BookJob *J) {
             v[BOOK_SLOTS * n] = c; v[BOOK_SLOTS * n + 1] = 0; v[BOOK_SLOTS * n + 2] = 0; v[BOOK_SLOTS * n + 3] = 0;
         }
     }
-    if (J->view || J->rep) /* the starting book of column 0 (the arrays' start; the view's book) */
-        for (int64_t n = 0; n < T; n++) J->bk[n] = J->val[BOOK_SLOTS * n];
-    if (J->rep && J->rep->nv > 1) book_values_start(J); /* ... and of every value of the arrays */
     if (L->wide) book_sizes_t(J, 1);
     else book_sizes_t(J, 0);
     if (J->rep) return J->rep->nv > 1 ? book_replay_values_out(J) : book_replay_out(J);
@@ -2102,11 +3176,13 @@ static int book_replay(BookJob *J) {
         A.bk = J->bk;
         const int64_t *sz = J->sout[0] ? J->sout[0] : J->sres[0];
         uint32_t *s32 = (uint32_t *)J->sz32;
-        int fits = rarr_narrow(sz, J->n_child, s32);
-        for (int64_t n = 0; fits && n < T; n++) fits = (uint64_t)J->bk[n] >> 32 == 0; /* the starting book */
+        uint64_t hi = J->row_hi[0];
+        for (int64_t n = 0; n < T; n++) hi |= (uint64_t)J->bk[n];
+        const int fits = (hi >> 32) == 0;
         A.vw = fits ? 32 : 64;
         A.size = fits ? (const void *)s32 : (const void *)sz;
         if (fits) {
+            for (int64_t k = 0; k < J->n_child; k++) s32[k] = (uint32_t)sz[k];
             uint32_t *b = (uint32_t *)J->bk;
             for (int64_t n = 0; n < T; n++) b[n] = (uint32_t)J->bk[n];
             memset(b + T, 0, 9 * sizeof(uint32_t));
@@ -2297,6 +3373,7 @@ book_fused_runs_avx2_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint
     const int64_t *g0 = gc[0], *g1 = gc[1];
     uint16_t *restrict o16 = (uint16_t *)idx;
     uint32_t *restrict o32 = (uint32_t *)idx;
+    const __m256i iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i sign = _mm256_set1_epi32((int)0x80000000u);
     const __m256i all1 = _mm256_set1_epi32(-1);
     const __m256i vcnt0 = _mm256_set1_epi32((int)cnt0);
@@ -2325,7 +3402,7 @@ book_fused_runs_avx2_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint
             const __m256i u_ = (IS_ASK) ? _mm256_sub_epi32(v_, vcnt0) : v_;                                            \
             const __m256i ok_ = _mm256_cmpgt_epi32(vlim_, _mm256_xor_si256(u_, sign));                                 \
             const int rem_ = c_ < 8 ? (int)c_ : 8;                                                                     \
-            const __m256i live_ = _mm256_loadu_si256((const __m256i *)(FUSED_MASK8 + 8 - rem_));                       \
+            const __m256i live_ = _mm256_cmpgt_epi32(_mm256_set1_epi32(rem_), iota);                                   \
             vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(ok_, live_));                                             \
             BF_PUT8(pos, v_);                                                                                          \
         }                                                                                                              \
@@ -2342,7 +3419,7 @@ book_fused_runs_avx2_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint
                 const __m256i v_ = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(e + pos + j_ + 1)), vd_);     \
                 const __m256i u_ = (IS_ASK) ? _mm256_sub_epi32(v_, vcnt0) : v_;                                        \
                 const __m256i ok_ = _mm256_cmpgt_epi32(vlim_, _mm256_xor_si256(u_, sign));                             \
-                const __m256i live_ = _mm256_loadu_si256((const __m256i *)(FUSED_MASK8 + 8 - (int)(c_ - j_)));         \
+                const __m256i live_ = _mm256_cmpgt_epi32(_mm256_set1_epi32((int)(c_ - j_)), iota);                     \
                 vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(ok_, live_));                                         \
                 BF_PUT8(pos + j_, v_);                                                                                 \
             }                                                                                                          \
@@ -2367,16 +3444,17 @@ book_fused_runs_neon_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint
     const int64_t *g0 = gc[0], *g1 = gc[1];
     uint16_t *restrict o16 = (uint16_t *)idx;
     uint32_t *restrict o32 = (uint32_t *)idx;
+    const uint32x4_t iota0 = {0u, 1u, 2u, 3u}, iota1 = {4u, 5u, 6u, 7u};
     const uint32x4_t vcnt0 = vdupq_n_u32(cnt0);
     const uint32x4_t vlim0 = vdupq_n_u32(cnt0);
     const uint32x4_t vlim1 = vdupq_n_u32(cnt1);
     uint32x4_t vbad = vdupq_n_u32(0);
     uint32_t l0 = 0, l1 = cnt0;
     int64_t pos = 0;
-#define BF_PUT4(P, V)                                                                                                  \
+#define BF_PUT8_NEON(P, V0, V1)                                                                                        \
     do {                                                                                                               \
-        if (!wide) vst1_u16(o16 + (P), vmovn_u32(V));                                                                  \
-        else vst1q_u32(o32 + (P), (V));                                                                                \
+        if (!wide) vst1q_u16(o16 + (P), vcombine_u16(vmovn_u32(V0), vmovn_u32(V1)));                                   \
+        else { vst1q_u32(o32 + (P), (V0)); vst1q_u32(o32 + (P) + 4, (V1)); }                                           \
     } while (0)
 #define BF_RUN_NEON(LEAD, C, IS_ASK)                                                                                   \
     do {                                                                                                               \
@@ -2385,28 +3463,34 @@ book_fused_runs_neon_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint
         const uint32x4_t vd_ = vdupq_n_u32(d_);                                                                        \
         const uint32x4_t vlim_ = (IS_ASK) ? vlim1 : vlim0;                                                             \
         {                                                                                                              \
-            const uint32x4_t v_ = vaddq_u32(vld1q_u32(e + pos + 1), vd_);                                              \
-            const uint32x4_t u_ = (IS_ASK) ? vsubq_u32(v_, vcnt0) : v_;                                                \
-            const uint32x4_t bad_ = vcgeq_u32(u_, vlim_);                                                              \
-            const int rem_ = c_ < 4 ? (int)c_ : 4;                                                                     \
-            const uint32x4_t live_ = vld1q_u32(FUSED_MASK8 + 8 - rem_);                                                \
-            vbad = vorrq_u32(vbad, vandq_u32(bad_, live_));                                                            \
-            BF_PUT4(pos, v_);                                                                                          \
+            const uint32x4_t v0_ = vaddq_u32(vld1q_u32(e + pos + 1), vd_);                                             \
+            const uint32x4_t v1_ = vaddq_u32(vld1q_u32(e + pos + 5), vd_);                                             \
+            const uint32x4_t u0_ = (IS_ASK) ? vsubq_u32(v0_, vcnt0) : v0_;                                             \
+            const uint32x4_t u1_ = (IS_ASK) ? vsubq_u32(v1_, vcnt0) : v1_;                                             \
+            const uint32x4_t vc_ = vdupq_n_u32((uint32_t)(c_ < 8 ? c_ : 8));                                           \
+            vbad = vorrq_u32(vbad, vandq_u32(vcgeq_u32(u0_, vlim_), vcgtq_u32(vc_, iota0)));                           \
+            vbad = vorrq_u32(vbad, vandq_u32(vcgeq_u32(u1_, vlim_), vcgtq_u32(vc_, iota1)));                           \
+            BF_PUT8_NEON(pos, v0_, v1_);                                                                               \
         }                                                                                                              \
-        if (__builtin_expect(c_ > 4, 0)) {                                                                             \
-            int64_t j_ = 4;                                                                                            \
-            for (; j_ + 4 <= c_; j_ += 4) {                                                                            \
-                const uint32x4_t v_ = vaddq_u32(vld1q_u32(e + pos + j_ + 1), vd_);                                     \
-                const uint32x4_t u_ = (IS_ASK) ? vsubq_u32(v_, vcnt0) : v_;                                            \
-                vbad = vorrq_u32(vbad, vcgeq_u32(u_, vlim_));                                                          \
-                BF_PUT4(pos + j_, v_);                                                                                 \
+        if (__builtin_expect(c_ > 8, 0)) {                                                                             \
+            int64_t j_ = 8;                                                                                            \
+            for (; j_ + 8 <= c_; j_ += 8) {                                                                            \
+                const uint32x4_t v0_ = vaddq_u32(vld1q_u32(e + pos + j_ + 1), vd_);                                    \
+                const uint32x4_t v1_ = vaddq_u32(vld1q_u32(e + pos + j_ + 5), vd_);                                    \
+                const uint32x4_t u0_ = (IS_ASK) ? vsubq_u32(v0_, vcnt0) : v0_;                                         \
+                const uint32x4_t u1_ = (IS_ASK) ? vsubq_u32(v1_, vcnt0) : v1_;                                         \
+                vbad = vorrq_u32(vbad, vorrq_u32(vcgeq_u32(u0_, vlim_), vcgeq_u32(u1_, vlim_)));                       \
+                BF_PUT8_NEON(pos + j_, v0_, v1_);                                                                      \
             }                                                                                                          \
             if (j_ < c_) {                                                                                             \
-                const uint32x4_t v_ = vaddq_u32(vld1q_u32(e + pos + j_ + 1), vd_);                                     \
-                const uint32x4_t u_ = (IS_ASK) ? vsubq_u32(v_, vcnt0) : v_;                                            \
-                const uint32x4_t live_ = vld1q_u32(FUSED_MASK8 + 8 - (int)(c_ - j_));                                  \
-                vbad = vorrq_u32(vbad, vandq_u32(vcgeq_u32(u_, vlim_), live_));                                        \
-                BF_PUT4(pos + j_, v_);                                                                                 \
+                const uint32x4_t v0_ = vaddq_u32(vld1q_u32(e + pos + j_ + 1), vd_);                                    \
+                const uint32x4_t v1_ = vaddq_u32(vld1q_u32(e + pos + j_ + 5), vd_);                                    \
+                const uint32x4_t u0_ = (IS_ASK) ? vsubq_u32(v0_, vcnt0) : v0_;                                         \
+                const uint32x4_t u1_ = (IS_ASK) ? vsubq_u32(v1_, vcnt0) : v1_;                                         \
+                const uint32x4_t vc_ = vdupq_n_u32((uint32_t)(c_ - j_));                                               \
+                vbad = vorrq_u32(vbad, vandq_u32(vcgeq_u32(u0_, vlim_), vcgtq_u32(vc_, iota0)));                       \
+                vbad = vorrq_u32(vbad, vandq_u32(vcgeq_u32(u1_, vlim_), vcgtq_u32(vc_, iota1)));                       \
+                BF_PUT8_NEON(pos + j_, v0_, v1_);                                                                      \
             }                                                                                                          \
         }                                                                                                              \
         (LEAD) = book_fused_sel((LEAD), c_, f_);                                                                       \
@@ -2417,7 +3501,7 @@ book_fused_runs_neon_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, uint
         BF_RUN_NEON(l1, g1[m], 1);
     }
 #undef BF_RUN_NEON
-#undef BF_PUT4
+#undef BF_PUT8_NEON
     return vmaxvq_u32(vbad) ? -1 : 0;
 }
 #endif
@@ -2434,22 +3518,39 @@ book_fused_runs_scalar_t(int64_t *const *gc, int64_t n_parent, uint32_t cnt0, ui
         const int64_t c0 = g0[m], c1 = g1[m];
         {
             const uint32_t d = l0 - 1u - e[pos], f = d + e[pos + 1];
-            for (int64_t j = 0; j < c0; j++) {
+            /* Unconditional 8-row fast path (zero branch on c0 in 0..8; next run overwrites spill) */
+            for (int j = 0; j < 8; j++) {
                 const uint32_t v = d + e[pos + j + 1];
-                bad |= (uint32_t)(v >= cnt0);
+                bad |= (uint32_t)((j < c0) & (v >= cnt0));
                 if (!wide) o16[pos + j] = (uint16_t)v;
                 else o32[pos + j] = v;
+            }
+            if (__builtin_expect(c0 > 8, 0)) {
+                for (int64_t j = 8; j < c0; j++) {
+                    const uint32_t v = d + e[pos + j + 1];
+                    bad |= (uint32_t)(v >= cnt0);
+                    if (!wide) o16[pos + j] = (uint16_t)v;
+                    else o32[pos + j] = v;
+                }
             }
             l0 = book_fused_sel(l0, c0, f);
             pos += c0;
         }
         {
             const uint32_t d = l1 - 1u - e[pos], f = d + e[pos + 1];
-            for (int64_t j = 0; j < c1; j++) {
+            for (int j = 0; j < 8; j++) {
                 const uint32_t v = d + e[pos + j + 1];
-                bad |= (uint32_t)(v - cnt0 >= cnt1);
+                bad |= (uint32_t)((j < c1) & (v - cnt0 >= cnt1));
                 if (!wide) o16[pos + j] = (uint16_t)v;
                 else o32[pos + j] = v;
+            }
+            if (__builtin_expect(c1 > 8, 0)) {
+                for (int64_t j = 8; j < c1; j++) {
+                    const uint32_t v = d + e[pos + j + 1];
+                    bad |= (uint32_t)(v - cnt0 >= cnt1);
+                    if (!wide) o16[pos + j] = (uint16_t)v;
+                    else o32[pos + j] = v;
+                }
             }
             l1 = book_fused_sel(l1, c1, f);
             pos += c1;

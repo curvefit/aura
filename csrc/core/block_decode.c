@@ -963,9 +963,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 ws->msg_rows = nb;
                 ws->mrows_cap = n_parent + 1;
             }
-            for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] = 0;
-            for (int g = 0; g < s->num_groups; g++)
-                for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] += gc_local[g][m];
+            if (s->num_groups == 2) {
+                int64_t *restrict mr = ws->msg_rows;
+                const int64_t *restrict g0 = gc_local[0], *restrict g1 = gc_local[1];
+                for (int64_t m = 0; m < n_parent; m++) mr[m] = g0[m] + g1[m];
+            } else if (s->num_groups == 1) {
+                memcpy(ws->msg_rows, gc_local[0], sizeof(int64_t) * (size_t)n_parent);
+            } else {
+                memset(ws->msg_rows, 0, sizeof(int64_t) * (size_t)n_parent);
+                for (int g = 0; g < s->num_groups; g++)
+                    for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] += gc_local[g][m];
+            }
             J.mrows = ws->msg_rows;
             const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
             for (int64_t m = 0; snapv && m < n_parent && !J.snap; m++)

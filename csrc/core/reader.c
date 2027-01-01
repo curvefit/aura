@@ -542,8 +542,18 @@ void aura_replay_free(AuraReplay *r) {
 }
 
 static void *replay_alloc(size_t n) {
-    void *p = aura_aligned_alloc(64, (n + 63) / 64 * 64 + 64);
-    if (p) memset(p, 0, (n + 63) / 64 * 64 + 64);
+    const size_t sz = (n + 63) / 64 * 64 + 64;
+    void *p = aura_aligned_alloc(64, sz);
+    if (p) memset(p, 0, sz);
+    return p;
+}
+
+/* Unzeroed allocation for replay buffers that worker threads overwrite completely; only the trailing alignment
+   padding past n is zeroed so the main thread avoids page-faulting multi-MiB arrays before parallel decode. */
+static void *replay_alloc_raw(size_t n) {
+    const size_t sz = (n + 63) / 64 * 64 + 64;
+    uint8_t *p = (uint8_t *)aura_aligned_alloc(64, sz);
+    if (p) memset(p + n, 0, sz - n);
     return p;
 }
 
@@ -591,7 +601,7 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     r->ncols = s->num_columns;
     r->blk = (AuraReplayBlock *)calloc((size_t)(r->nblocks ? r->nblocks : 1), sizeof(AuraReplayBlock));
     r->mem = (void **)calloc((size_t)(r->nblocks ? r->nblocks : 1), sizeof(void *));
-    r->group_rows = (int64_t *)replay_alloc(8 * (size_t)r->ngroups);
+    r->group_rows = (int64_t *)replay_alloc_raw(8 * (size_t)r->ngroups);
     if (!r->blk || !r->mem || !r->group_rows) { aura_replay_free(r); return AURA_ERR_NOMEM; }
     /* the message columns when asked for, as aura_file_read_blocks writes them with out_is_f64 = 0 */
     AuraMask want = {{0}}, exec = {{0}};
@@ -600,10 +610,10 @@ int aura_file_read_replay(const AuraFile *f, int64_t b0, int64_t b1, int32_t nth
     for (uint32_t i = 0; i < s->num_columns && (flags & AURA_REPLAY_GROUP_COLUMNS); i++) {
         const AuraColumn *sl = &s->columns[i];
         if (sl->axis != 0 || sl->phys_kind == AURA_KIND_BYTES16) continue;
-        r->gcol[i] = replay_alloc(out_elem_size(sl) * (size_t)r->ngroups);
+        r->gcol[i] = replay_alloc_raw(out_elem_size(sl) * (size_t)r->ngroups);
         if (!r->gcol[i]) { aura_replay_free(r); return AURA_ERR_NOMEM; }
         if (sl->column_flags & AURA_COL_NULLABLE) {
-            r->gnull[i] = (uint8_t *)replay_alloc((size_t)r->ngroups);
+            r->gnull[i] = (uint8_t *)replay_alloc_raw((size_t)r->ngroups);
             if (!r->gnull[i]) { aura_replay_free(r); return AURA_ERR_NOMEM; }
         }
         cols[i].data = r->gcol[i];
@@ -681,14 +691,14 @@ void aura_replay_values_at(const AuraReplayBlock *o, int32_t value, const int32_
 #if defined(AURA_X86)
 AURA_TGT_AVX2_PASS static void rarr_rows_avx2_pass(RArr *A, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa,
                                                    void *oq0, void *oq1);
-AURA_TGT_AVX2_PASS static int64_t rarr_above_call_avx2_pass(const RArr *A, int vw, int64_t k, int64_t end);
+AURA_TGT_AVX2_PASS static int64_t rarr_above_call_avx2_pass(const RArr *A, int vw, int64_t k, int64_t end, int use_neon);
 #endif
-static inline int64_t rarr_above_isa(const RArr *A, int avx2, int vw, int64_t k, int64_t end) {
+static inline int64_t rbook_above_isa(const RArr *A, int avx2, int neon, int vw, int64_t k, int64_t end) {
 #if defined(AURA_X86)
-    if (avx2) return rarr_above_call_avx2_pass(A, vw, k, end);
+    if (avx2) return rarr_above_call_avx2_pass(A, vw, k, end, 0);
 #endif
     (void)avx2;
-    return rarr_above_call(A, vw, k, end);
+    return rarr_above_call(A, vw, k, end, neon);
 }
 static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *ob, uint32_t *oa, void *oq0,
                           void *oq1) {
@@ -702,7 +712,11 @@ static void rarr_rows_isa(RArr *A, int avx2, int64_t i0, int64_t i1, uint32_t *o
 AURA_TGT_AVX2_PASS static int rtop_run_avx2_pass(const int64_t *gr, int64_t lim, uint32_t *se, int64_t *kp,
                                                 int64_t *ep);
 AURA_TGT_AVX2_PASS static int64_t rtop_pack32_avx2_pass(const uint8_t *sm, int nc, int vals, int ns, int ng,
-                                                        uint32_t *ob, uint32_t *oa, uint32_t *oq0, uint32_t *oq1,
+                                                        uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
+                                                        uint32_t *os0, uint32_t *os1, uint32_t *og, uint32_t *orow,
+                                                        uint32_t row0, int64_t n, int64_t *done, uint32_t *gm);
+AURA_TGT_AVX2_PASS static int64_t rtop_pack64_avx2_pass(const uint8_t *sm, int nc, int vals, int ns, int ng,
+                                                        uint32_t *ob, uint32_t *oa, void *oq0, void *oq1,
                                                         uint32_t *os0, uint32_t *os1, uint32_t *og, uint32_t *orow,
                                                         uint32_t row0, int64_t n, int64_t *done, uint32_t *gm);
 #endif
@@ -730,22 +744,40 @@ struct AuraReplayBook {
     int64_t           row, grp, gend, ci; /* next row, next group, end row of that group, next clear entry */
     int64_t           cend;    /* the end row of the group of clear entry ci (the block's rows when none is left) */
     int               avx2;    /* the instruction-set variant, read once */
+    int               neon;    /* ARM64 NEON active, read once */
     int               stale;   /* 1: a rows-type call moved the position: the messages that end at or before `row`
                                   count as passed (rbook_pass_groups brings grp and gend up to date). 0: grp is the
                                   position's message exactly, gend its end, and a message that ends at `row` is
                                   not passed yet (the calls that step by message) */
-    /* The scratch of the calls for backtest logic: the per-row tops of one step, RB_CHUNK entries each and one in
-       front (entry -1: the top before the step's first row) */
+    /* The scratch of the calls for backtest logic: lazily allocated on first call to messages/changes/at */
     void             *smem;
     uint32_t         *sb, *sa; /* best bid and ask index */
     void             *sq0, *sq1; /* their sizes (room for 8 bytes per entry) */
     int32_t          *ss0, *ss1; /* their sources (several values) */
     uint32_t         *se;      /* se[j]: the rows of the first j messages of a run of messages (rbook_run) */
     uint32_t         *sg;      /* the message of every row of a step (the changed rows with their messages) */
-    uint32_t         *sc, *so; /* at a list of times: the asks before message j of a run; the run's messages at or
-                                  before each ask */
+    uint32_t         *sc, *so; /* at a list of times: the asks before message j of a run; direct scratch offsets */
     int64_t          *sp;      /* at a list of times: the running maximum of a run's message times */
 };
+
+static int rbook_ensure_smem(AuraReplayBook *b) {
+    if (__builtin_expect(b->smem != NULL, 1)) return AURA_OK;
+    b->smem = replay_alloc(RB_SMEM);
+    if (!b->smem) return AURA_ERR_NOMEM;
+    uint8_t *sm = (uint8_t *)b->smem;
+    b->sq0 = sm + RB_OFF_Q0;
+    b->sq1 = sm + RB_OFF_Q1;
+    b->sb = (uint32_t *)(sm + RB_OFF_B);
+    b->sa = (uint32_t *)(sm + RB_OFF_A);
+    b->ss0 = (int32_t *)(sm + RB_OFF_S0);
+    b->ss1 = (int32_t *)(sm + RB_OFF_S1);
+    b->se = (uint32_t *)(sm + RB_OFF_E);
+    b->sg = (uint32_t *)(sm + RB_OFF_G);
+    b->sc = (uint32_t *)(sm + RB_OFF_C);
+    b->so = (uint32_t *)(sm + RB_OFF_O);
+    b->sp = (int64_t *)(sm + RB_OFF_P);
+    return AURA_OK;
+}
 
 /* Rows of that scratch: RB_CHUNK, and its layout RB_OFF_* (book_replay.c) */
 
@@ -821,24 +853,11 @@ int aura_replay_book_open(const AuraReplay *r, AuraReplayBook **out) {
     int64_t maxl = 0;
     for (int64_t k = 0; k < r->nblocks; k++) if (r->blk[k].levels > maxl) maxl = r->blk[k].levels;
     b->bk = replay_alloc(8 * (size_t)(maxl + 16));
-    /* the scratch: the arrays of tops (16 entries in front of entry 0) and of a run of messages, RB_OFF_* */
-    b->smem = replay_alloc(RB_SMEM);
-    if (!b->bk || !b->smem) { aura_aligned_free(b->bk); aura_aligned_free(b->smem); free(b); return AURA_ERR_NOMEM; }
-    uint8_t *sm = (uint8_t *)b->smem;
-    b->sq0 = sm + RB_OFF_Q0;
-    b->sq1 = sm + RB_OFF_Q1;
-    b->sb = (uint32_t *)(sm + RB_OFF_B);
-    b->sa = (uint32_t *)(sm + RB_OFF_A);
-    b->ss0 = (int32_t *)(sm + RB_OFF_S0);
-    b->ss1 = (int32_t *)(sm + RB_OFF_S1);
-    b->se = (uint32_t *)(sm + RB_OFF_E);
-    b->sg = (uint32_t *)(sm + RB_OFF_G);
-    b->sc = (uint32_t *)(sm + RB_OFF_C);
-    b->so = (uint32_t *)(sm + RB_OFF_O);
-    b->sp = (int64_t *)(sm + RB_OFF_P);
+    if (!b->bk) { free(b); return AURA_ERR_NOMEM; }
     b->r = r;
     b->vals = r->nv;
     b->avx2 = isa() >= ISA_AVX2;
+    b->neon = isa() == ISA_NEON;
     rbook_load(b, 0);
     *out = b;
     return AURA_OK;
@@ -1026,12 +1045,31 @@ int aura_replay_book_top(const AuraReplayBook *b, int32_t depth, int64_t *bid_pr
         const int64_t end = ok ? (side ? o->levels : o->bid_levels) : 0;
         int64_t k = ok ? (vals ? (side ? S->b1 : S->b0) : (side ? A->b1 : A->b0)) : 0;
         int32_t d = 0;
-        for (; d < depth && k < end; d++) {
-            px[d] = o->price[k];
-            qt[d] = RB_SIZE(k);
-            if (d + 1 < depth) {
-                if (!vals) k = rarr_above_isa(A, b->avx2, A->vw, k, end);
-                else k = rsrc_above(S, S->vw, k, end);
+        if (!vals && A->vw == 32) {
+            const uint32_t *bk32 = (const uint32_t *)A->bk;
+            for (; d < depth && k < end; d++) {
+                px[d] = o->price[k];
+                qt[d] = (int64_t)bk32[k];
+                if (d + 1 < depth) {
+                    if (k + 1 < end && bk32[k + 1] != 0) k++;
+                    else k = rbook_above_isa(A, b->avx2, b->neon, 32, k, end);
+                }
+            }
+        } else if (!vals) {
+            const int64_t *bk64 = (const int64_t *)A->bk;
+            for (; d < depth && k < end; d++) {
+                px[d] = o->price[k];
+                qt[d] = bk64[k];
+                if (d + 1 < depth) {
+                    if (k + 1 < end && bk64[k + 1] > 0) k++;
+                    else k = rbook_above_isa(A, b->avx2, b->neon, 64, k, end);
+                }
+            }
+        } else {
+            for (; d < depth && k < end; d++) {
+                px[d] = o->price[k];
+                qt[d] = RB_SIZE(k);
+                if (d + 1 < depth) k = rsrc_above(S, S->vw, k, end);
             }
         }
         for (; d < depth; d++) { px[d] = INT64_MIN; qt[d] = 0; }
@@ -1118,6 +1156,8 @@ static int64_t rbook_run(AuraReplayBook *b, int64_t mmax) {
     se[0] = 0;
 #if defined(AURA_X86)
     if (b->avx2 && e <= RB_CHUNK && rtop_run_avx2_pass(gr, lim, se, &k, &e)) return k; /* 8 messages a step */
+#elif defined(AURA_ARM64)
+    if (b->neon && e <= RB_CHUNK && rtop_run_neon(gr, lim, se, &k, &e)) return k; /* 4 messages a step */
 #endif
     while (k < lim && e <= RB_CHUNK) {
         se[++k] = (uint32_t)e;
@@ -1126,14 +1166,18 @@ static int64_t rbook_run(AuraReplayBook *b, int64_t mmax) {
     return k;
 }
 
-/* The first k messages of that run: their rows, the tops after every row in the scratch (when out) */
-static void rbook_run_apply(AuraReplayBook *b, int64_t k, int out) {
+/* The first k messages of a run slice (se_cur[0] == se_base): their rows, and tops into scratch when out */
+static void rbook_run_apply_off(AuraReplayBook *b, const uint32_t *se_cur, uint32_t se_base, int64_t k, int out) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
-    const int64_t e = b->row + b->se[k];
+    const int64_t e = b->row + (int64_t)(se_cur[k] - se_base);
     rbook_apply(b, e, out);
     if (k == 0) return; /* nothing applied: the position may be inside a message, whose end stays */
     b->grp += k;
     b->gend = b->grp < o->groups ? e + b->r->group_rows[o->group0 + b->grp] : o->rows;
+}
+
+static void rbook_run_apply(AuraReplayBook *b, int64_t k, int out) {
+    rbook_run_apply_off(b, b->se, 0, k, out);
 }
 
 /* The next message alone: its rows, then its clears; its top is the book's state */
@@ -1184,6 +1228,7 @@ static void rbook_gather(const AuraReplayBook *b, int64_t k, const AuraTops *t, 
 int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *out, int64_t *row_end) {
     if (!b || n < 0 || (out && !rtops_ok(b, out))) return AURA_ERR_ARGS;
     if (n == 0 || !rbook_exact(b)) return 0;
+    if (rbook_ensure_smem(b) != AURA_OK) return AURA_ERR_NOMEM;
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int w64 = o->size_width == 64;
     if (n > o->groups - b->grp) n = o->groups - b->grp;
@@ -1208,7 +1253,7 @@ int64_t aura_replay_book_messages(AuraReplayBook *b, int64_t n, const AuraTops *
    does not walk the messages); they end as the message of row e - 1 and its end. */
 #if defined(AURA_X86)
 AURA_TGT_AVX2_PASS static int64_t rtop_merge4_avx2_pass(const int64_t *tm, int64_t mm, const int64_t *ta, int64_t cap,
-                                                       const uint32_t *se, uint32_t *so, int64_t *lx);
+                                                       const uint32_t *se, uint32_t se_base, uint32_t *so, int64_t *lx);
 AURA_TGT_AVX2_PASS static void rtop_groups_avx2_pass(uint32_t *sg, const int64_t *gr, int64_t r0, int64_t e,
                                                      int64_t last, int64_t *grp, int64_t *gend);
 #endif
@@ -1224,10 +1269,9 @@ static void rbook_row_groups(AuraReplayBook *b, int64_t r0, int64_t e) {
     rbook_row_groups_at(b, r0, e, &b->grp, &b->gend);
 }
 
-/* The same as marks (the AVX2 pack counts them): a byte per row of [r0, e), 1 at the first row of every message that
-   starts after row r0, else 0. Returns the message of row r0; grp and gend end as in rbook_row_groups. Messages
-   without rows share a mark, so the count falls short of the message number after them: the caller checks the
-   count at the step's end against grp. */
+/* The same as marks (the SIMD pack counts them): a byte per row of [r0, e), 1 at the first row of every message that
+   starts after row r0, else 0. Returns the message of row r0; returns -1 immediately (leaving b->grp/gend untouched)
+   if an empty message falls inside (r0, e), so the caller falls back to rbook_row_groups once with zero double-work. */
 static int64_t rbook_row_marks(AuraReplayBook *b, int64_t r0, int64_t e) {
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     const int64_t *gr = b->r->group_rows + o->group0, last = o->groups - 1;
@@ -1239,16 +1283,17 @@ static int64_t rbook_row_marks(AuraReplayBook *b, int64_t r0, int64_t e) {
     int64_t at = ge - r0; /* message g's end, from r0 */
     while (at < n && g < last) {
         mk[at] = 1;
-        at += gr[++g];
+        const int64_t step = gr[++g];
+        if (__builtin_expect(step == 0, 0)) return -1;
+        at += step;
     }
     b->grp = g;
     b->gend = at + r0;
     return g0;
 }
 
-/* Rows 0 .. n - 1 of the scratch packed (rtop_pack32 for the forms it does not take: the scalar pass, 64-bit sizes,
-   the rows after the last step of 8): a byte per row that says whether its top differs from the row before, then
-   every output by a loop of one store and one add */
+/* Rows 0 .. n - 1 of the scratch packed (for scalar pass or tail rows after the last SIMD step): a byte per row that
+   says whether its top differs from the row before, then every output by a loop of one store and one add */
 static int64_t rbook_pack(const AuraReplayBook *b, int64_t i0, int64_t n, int cmp_sizes, int w64, uint32_t row0,
                           const AuraTops *t, int64_t at, uint32_t *orow, uint32_t *ogrp) {
     uint8_t m[RB_CHUNK];
@@ -1291,7 +1336,10 @@ int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, 
     if (n == 0 || !rbook_next_block(b)) return 0;
     const AuraReplayBlock *o = &b->r->blk[b->blk];
     if (o->rows > (int64_t)UINT32_MAX) return AURA_ERR_ARGS; /* a row number is 32 bits */
+    if (rbook_ensure_smem(b) != AURA_OK) return AURA_ERR_NOMEM;
     const int w64 = o->size_width == 64;
+    const size_t qes = w64 ? 8 : 4;
+    const int use_simd = b->avx2 || b->neon;
     const int64_t start = b->row, end = b->row + n < o->rows ? b->row + n : o->rows;
     int64_t k = 0;
     b->stale = 1;
@@ -1303,37 +1351,61 @@ int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, 
         if (e <= b->row) break; /* only when the group counts do not cover the rows */
         const int64_t r0 = b->row, len = e - r0;
         rbook_apply(b, e, 1);
-        /* the message of each row: marks the AVX2 pack counts, else the message number of every row in sg */
-        const int marks = group && b->avx2 && !w64;
-        const int64_t g0 = b->grp, ge0 = b->gend, k0 = k;
+        /* the message of each row: marks when SIMD packing with no empty messages, else rbook_row_groups once */
+        int marks = group && use_simd;
         uint32_t gm = 0;
-        if (marks) gm = (uint32_t)rbook_row_marks(b, r0, e);
-        else if (group) rbook_row_groups(b, r0, e);
-        const int64_t glast = b->grp; /* the message of row e - 1 */
+        if (marks) {
+            const int64_t g0_m = rbook_row_marks(b, r0, e);
+            if (__builtin_expect(g0_m < 0, 0)) { marks = 0; rbook_row_groups(b, r0, e); }
+            else gm = (uint32_t)g0_m;
+        } else if (group) {
+            rbook_row_groups(b, r0, e);
+        }
         if (b->row >= b->cend) { /* this row ends a message with clears: its top is the top after them */
             rbook_pass_groups(b);
             rbook_state(b, b->sb, b->sa, b->sq0, b->sq1, b->ss0, b->ss1, len - 1, w64);
         }
+        const int64_t k0 = k;
         int64_t i0 = 0;
 #if defined(AURA_X86)
-        if (b->avx2 && !w64)
-            k += rtop_pack32_avx2_pass((const uint8_t *)b->smem, levels_only ? 2 : 4, b->vals, out->bid_src != NULL,
-                                       group != NULL, out->bid_index + k, out->ask_index + k,
-                                       (uint32_t *)out->bid_size + k, (uint32_t *)out->ask_size + k,
-                                       out->bid_src ? (uint32_t *)out->bid_src + k : NULL,
-                                       out->ask_src ? (uint32_t *)out->ask_src + k : NULL, group ? group + k : NULL,
-                                       row + k, (uint32_t)r0, len, &i0, &gm);
+        if (b->avx2) {
+            if (!w64)
+                k += rtop_pack32_avx2_pass((const uint8_t *)b->smem, levels_only ? 2 : 4, b->vals, out->bid_src != NULL,
+                                           marks, out->bid_index + k, out->ask_index + k,
+                                           (uint8_t *)out->bid_size + qes * (size_t)k,
+                                           (uint8_t *)out->ask_size + qes * (size_t)k,
+                                           out->bid_src ? (uint32_t *)out->bid_src + k : NULL,
+                                           out->ask_src ? (uint32_t *)out->ask_src + k : NULL,
+                                           marks ? group + k : NULL, row + k, (uint32_t)r0, len, &i0, &gm);
+            else
+                k += rtop_pack64_avx2_pass((const uint8_t *)b->smem, levels_only ? 2 : 4, b->vals, out->bid_src != NULL,
+                                           marks, out->bid_index + k, out->ask_index + k,
+                                           (uint8_t *)out->bid_size + qes * (size_t)k,
+                                           (uint8_t *)out->ask_size + qes * (size_t)k,
+                                           out->bid_src ? (uint32_t *)out->bid_src + k : NULL,
+                                           out->ask_src ? (uint32_t *)out->ask_src + k : NULL,
+                                           marks ? group + k : NULL, row + k, (uint32_t)r0, len, &i0, &gm);
+        }
+#elif defined(AURA_ARM64)
+        if (b->neon)
+            k += rtop_pack_neon((const uint8_t *)b->smem, levels_only ? 2 : 4, b->vals, out->bid_src != NULL,
+                                marks, w64, out->bid_index + k, out->ask_index + k,
+                                (uint8_t *)out->bid_size + qes * (size_t)k,
+                                (uint8_t *)out->ask_size + qes * (size_t)k,
+                                out->bid_src ? (uint32_t *)out->bid_src + k : NULL,
+                                out->ask_src ? (uint32_t *)out->ask_src + k : NULL,
+                                marks ? group + k : NULL, row + k, (uint32_t)r0, len, &i0, &gm);
+#else
+        (void)qes;
 #endif
-        if (marks) { /* the rows after the last step of 8: their messages in sg from the marks */
+        if (group && !marks && k > k0) { /* empty-message fallback: gather group once for changed rows only */
+            for (int64_t i = k0; i < k; i++) group[i] = b->sg[row[i] - (uint32_t)r0];
+        }
+        if (marks && i0 < len) { /* tail rows after the last SIMD step: messages in sg from the marks */
             const uint8_t *mk = (const uint8_t *)b->smem + RB_OFF_M;
             for (int64_t i = i0; i < len; i++) { gm += mk[i]; b->sg[i] = gm; }
         }
         if (i0 < len) k += rbook_pack(b, i0, len, !levels_only, w64, (uint32_t)r0, out, k, row, group);
-        if (marks && gm != (uint32_t)glast) { /* messages without rows: the message of each listed row from sg */
-            int64_t gg = g0, gge = ge0;
-            rbook_row_groups_at(b, r0, e, &gg, &gge);
-            for (int64_t i = k0; i < k; i++) group[i] = b->sg[row[i] - (uint32_t)r0];
-        }
     }
     *changes = k;
     return b->row - start;
@@ -1342,6 +1414,7 @@ int64_t aura_replay_book_changes(AuraReplayBook *b, int64_t n, int levels_only, 
 /* Entries i0 .. i1 - 1 of the outputs of aura_replay_book_at (sizes as int64_t in every block) filled with entry p
    of the scratch */
 static void rtops_fill(const AuraReplayBook *b, const AuraTops *t, int64_t i0, int64_t i1, int64_t p, int w64) {
+    if (i0 >= i1) return;
     const uint32_t vb = b->sb[p], va = b->sa[p];
     const int64_t v0 = w64 ? ((const int64_t *)b->sq0)[p] : (int64_t)((const uint32_t *)b->sq0)[p];
     const int64_t v1 = w64 ? ((const int64_t *)b->sq1)[p] : (int64_t)((const uint32_t *)b->sq1)[p];
@@ -1350,39 +1423,67 @@ static void rtops_fill(const AuraReplayBook *b, const AuraTops *t, int64_t i0, i
     for (int64_t i = i0; i < i1; i++) ((int64_t *)t->bid_size)[i] = v0;
     for (int64_t i = i0; i < i1; i++) ((int64_t *)t->ask_size)[i] = v1;
     if (t->bid_src) {
-        const int32_t v0 = b->ss0[p], v1 = b->ss1[p];
-        for (int64_t i = i0; i < i1; i++) t->bid_src[i] = v0;
-        for (int64_t i = i0; i < i1; i++) t->ask_src[i] = v1;
+        const int32_t s0 = b->ss0[p], s1 = b->ss1[p];
+        for (int64_t i = i0; i < i1; i++) t->bid_src[i] = s0;
+        for (int64_t i = i0; i < i1; i++) t->ask_src[i] = s1;
     }
 }
 
-/* The asks from `a` on against the times tm[0 .. mm) of a run of messages: so[i] becomes the number of those
-   messages at or before ask a + i, sc[j] the asks before message j. An ask is before a message when its time is
-   lower. Stops when the messages or the asks (at most RB_CHUNK and 3 of them per call) are used up; *msgs gets the
-   messages with an ask at or after them, the return is the asks placed. Per message one step without a branch
-   that depends on the times: the next 4 asks are compared and counted (the asks are sorted, so the count is the
-   number of leading ones). A message with 4 or more asks before it takes the asks 8 at a time first. */
-static int64_t rbook_merge(AuraReplayBook *b, const int64_t *tm, int64_t mm, const int64_t *times, int64_t a, int64_t n,
-                           int64_t *msgs) {
+/* Count of sorted entries in times[0 .. n) strictly below t, via gallop + binary search: O(log(c + 1)). */
+static inline int64_t rbook_count_before(const int64_t *times, int64_t n, int64_t t) {
+    if (n <= 0 || times[0] >= t) return 0;
+    int64_t lo = 0, step = 1;
+    while (step < n && times[step] < t) { lo = step; step <<= 1; }
+    int64_t hi = step < n ? step : n;
+    while (lo + 1 < hi) {
+        const int64_t mid = lo + ((hi - lo) >> 1);
+        if (times[mid] < t) lo = mid;
+        else hi = mid;
+    }
+    return hi;
+}
+
+/* Dense-ask merge: computes ONLY sc[0 .. J - 1] (the ask offset before message j) via gallop without writing dead
+   so[] entries and without capping asks at RB_CHUNK, handling any number of asks across the cached run in one pass. */
+static int64_t rbook_merge_sc(AuraReplayBook *b, const int64_t *tm, int64_t mm, const int64_t *times, int64_t a,
+                              int64_t n, int64_t *msgs) {
+    uint32_t *sc = b->sc;
+    const int64_t alim = n - a > (1LL << 28) ? a + (1LL << 28) : n;
+    int64_t j = 0, x = a;
+    while (j < mm && x < alim) {
+        const int64_t tj = tm[j];
+        if (times[x] < tj) x += rbook_count_before(times + x, alim - x, tj);
+        if (x >= alim) break;
+        sc[j++] = (uint32_t)(x - a);
+    }
+    *msgs = j;
+    return x - a;
+}
+
+/* The asks from `a` on against the times tm[0 .. mm) of a run slice: so[i] receives direct scratch offset
+   se_cur[j] - se_base (eliminating double indirection in rbook_at_gather), sc[j] the asks before message j. */
+static int64_t rbook_merge(AuraReplayBook *b, const int64_t *tm, int64_t mm, const uint32_t *se_cur, uint32_t se_base,
+                           const int64_t *times, int64_t a, int64_t n, int64_t *msgs) {
     uint32_t *so = b->so, *sc = b->sc;
     const int64_t aend = n - a < RB_CHUNK ? n : a + RB_CHUNK;
     int64_t j = 0, x = a;
     while (j < mm && x < aend) {
         const int64_t tj = tm[j];
+        const uint32_t sv = se_cur[j] - se_base;
         int64_t c;
         if (x + 4 <= n) {
             c = (int64_t)(times[x] < tj) + (times[x + 1] < tj) + (times[x + 2] < tj) + (times[x + 3] < tj);
-            for (int t = 0; t < 4; t++) so[x - a + t] = (uint32_t)j;
+            for (int t = 0; t < 4; t++) so[x - a + t] = sv;
             if (__builtin_expect(c == 4, 0)) {
                 const int64_t x0 = x + 4;
                 x = x0;
                 while (x + 8 <= aend && times[x + 7] < tj) x += 8;
-                for (int64_t i = x0; i < x; i++) so[i - a] = (uint32_t)j;
+                for (int64_t i = x0; i < x; i++) so[i - a] = sv;
                 continue;
             }
         } else { /* the last asks of the call */
             c = 0;
-            while (x + c < n && times[x + c] < tj) { so[x + c - a] = (uint32_t)j; c++; }
+            while (x + c < n && times[x + c] < tj) { so[x + c - a] = sv; c++; }
             if (x + c == n) { x = n; break; } /* no ask at or after this message */
         }
         x += c;
@@ -1392,12 +1493,9 @@ static int64_t rbook_merge(AuraReplayBook *b, const int64_t *tm, int64_t mm, con
     return x - a;
 }
 
-/* The same for asks that are few against the messages: so[i] by a search with a fixed number of steps for each ask
-   (one ask's search does not wait for another's), over the running maximum of the run's times: the walk stops at
-   the first message above the ask, so a time below an earlier one counts as the earlier one. An ask at or after
-   the run's last message is the next run's. *msgs: the messages at or before the last ask placed, or all. */
-static int64_t rbook_rank(AuraReplayBook *b, const int64_t *tm, int64_t mm, const int64_t *times, int64_t a, int64_t n,
-                          int64_t *msgs) {
+/* The same for asks that are few against the messages: writes direct scratch offset se_cur[lo] - se_base into so[]. */
+static int64_t rbook_rank(AuraReplayBook *b, const int64_t *tm, int64_t mm, const uint32_t *se_cur, uint32_t se_base,
+                          const int64_t *times, int64_t a, int64_t n, int64_t *msgs) {
     int64_t *pm = b->sp, top = INT64_MIN;
     for (int64_t j = 0; j < mm; j++) {
         top = tm[j] > top ? tm[j] : top;
@@ -1416,39 +1514,35 @@ static int64_t rbook_rank(AuraReplayBook *b, const int64_t *tm, int64_t mm, cons
         }
         lo += pm[lo] <= t;
         if (lo == mm) break;
-        so[x - a] = (uint32_t)lo;
+        so[x - a] = se_cur[lo] - se_base;
         most = lo > most ? lo : most; /* the last ask's when the asks are sorted */
     }
     *msgs = x < aend ? mm : most;
     return x - a;
 }
 
-/* Asks i0 .. i1 - 1 of a run (entries a + i of the outputs) from the scratch: so[i] is the messages of the run at or
-   before ask i (se given) or already se of that (se NULL: the lanes), the end of the scratch rows before the ask's
-   top, which is the entry before it */
+/* Asks i0 .. i1 - 1 of a run (entries a + i of the outputs) from the scratch: so[i] already holds the direct
+   scratch end offset (se_cur[j] - se_base) on every path, eliminating se[so[i]] double indirection. */
 static void rbook_at_gather(const AuraReplayBook *b, const AuraTops *out, int64_t a, int64_t i0, int64_t i1,
-                            const uint32_t *so, const uint32_t *se, int w64) {
+                            const uint32_t *so, int w64) {
     const uint32_t *sb = b->sb, *sa = b->sa;
     uint32_t *ob = out->bid_index + a, *oa = out->ask_index + a;
     int64_t *q0 = (int64_t *)out->bid_size + a, *q1 = (int64_t *)out->ask_size + a;
-    /* the empty asm keeps i opaque: gcc then addresses every array by i instead of stepping 6 pointers */
-#define RB_GATHER(T, P)                                                                                                \
+#define RB_GATHER(T)                                                                                                   \
     do {                                                                                                               \
         const T *s0 = (const T *)b->sq0, *s1 = (const T *)b->sq1;                                                      \
         for (int64_t i = i0; i < i1; i++) {                                                                            \
             __asm__("" : "+r"(i));                                                                                     \
-            const int64_t p = (int64_t)(P) - 1;                                                                        \
+            const int64_t p = (int64_t)so[i] - 1;                                                                      \
             ob[i] = sb[p]; oa[i] = sa[p]; q0[i] = (int64_t)s0[p]; q1[i] = (int64_t)s1[p];                              \
         }                                                                                                              \
     } while (0)
-    if (se && w64) RB_GATHER(int64_t, se[so[i]]);
-    else if (se) RB_GATHER(uint32_t, se[so[i]]);
-    else if (w64) RB_GATHER(int64_t, so[i]);
-    else RB_GATHER(uint32_t, so[i]);
+    if (w64) RB_GATHER(int64_t);
+    else RB_GATHER(uint32_t);
 #undef RB_GATHER
     if (out->bid_src)
         for (int64_t i = i0; i < i1; i++) {
-            const int64_t p = (int64_t)(se ? se[so[i]] : so[i]) - 1;
+            const int64_t p = (int64_t)so[i] - 1;
             out->bid_src[a + i] = b->ss0[p]; out->ask_src[a + i] = b->ss1[p];
         }
 }
@@ -1463,63 +1557,83 @@ int64_t aura_replay_book_at(AuraReplayBook *b, const int64_t *message_time, cons
     const AuraReplayBlock *o = &r->blk[blk];
     const int w64 = o->size_width == 64;
     if (block) *block = blk;
+    if (n == 0) return 0;
+    if (rbook_ensure_smem(b) != AURA_OK) return AURA_ERR_NOMEM;
     int64_t a = 0;
+    int64_t run_off = 0, run_end = 0; /* cached rbook_run slice b->se[run_off .. run_end] across chunks */
     while (more && a < n && b->grp < o->groups) {
-        int64_t mm = rbook_run(b, RB_CHUNK), J;
-        const int single = mm == 0;
         const int64_t *tm = message_time + o->group0 + b->grp;
-        /* fewer asks than half the run's messages (the ask that far ahead is past the run): the search per ask,
-           else the step per message */
-        const int few = !single && (a + (mm >> 1) >= n || times[a + (mm >> 1)] >= tm[mm - 1]);
-        /* about as many asks as messages (AVX2): the merge in 4 lanes; lx[k]: lane k's first ask */
-        int64_t lx[5] = {0, 0, 0, 0, 0}, A;
-        int64_t lanes = 0;
-#if defined(AURA_X86)
-        if (b->avx2 && !few && !single && n - a - 4 > 0) {
-            const int64_t cap = n - a - 4 < RB_CHUNK ? n - a - 4 : RB_CHUNK;
-            lanes = rtop_merge4_avx2_pass(tm, mm, times + a, cap, b->se, b->so, lx);
-        }
-#endif
-        if (lanes) { A = lx[4]; J = lanes; }
-        else {
-            A = few ? rbook_rank(b, tm, mm, times, a, n, &J) : rbook_merge(b, tm, single ? 1 : mm, times, a, n, &J);
-            lx[1] = lx[2] = lx[3] = lx[4] = A; /* one lane */
-        }
-        if (single) { /* a message applied alone: the asks before it, the message, the asks after it */
-            const int64_t c0 = J ? (int64_t)b->sc[0] : A;
+        /* Quiet-gap fast path: answer all asks strictly before the next message in O(log c) + 1 fill */
+        if (times[a] < tm[0]) {
+            const int64_t c = rbook_count_before(times + a, n - a, tm[0]);
             rbook_state(b, b->sb, b->sa, b->sq0, b->sq1, b->ss0, b->ss1, -1, w64);
-            rtops_fill(b, out, a, a + c0, -1, w64);
-            if (J) {
-                rbook_single(b);
-                rbook_state(b, b->sb, b->sa, b->sq0, b->sq1, b->ss0, b->ss1, -1, w64);
-                rtops_fill(b, out, a + c0, a + A, -1, w64);
-            }
+            rtops_fill(b, out, a, a + c, -1, w64);
+            a += c;
+            continue;
+        }
+        const int64_t lim_grp = b->ci < o->clears ? (int64_t)o->clear_group[b->ci] : o->groups;
+        if (run_off >= run_end || (run_off > 0 && run_end - run_off < 32 && b->grp + (run_end - run_off) < lim_grp)) {
+            run_end = rbook_run(b, RB_CHUNK);
+            run_off = 0;
+        }
+        const int64_t mm = run_end - run_off;
+        if (mm == 0) {
+            /* Single message (clears or > RB_CHUNK rows): times[a] >= tm[0] already guaranteed above */
+            rbook_single(b);
+            run_off = run_end = 0;
+            continue;
+        }
+        const uint32_t *se_cur = b->se + run_off;
+        const uint32_t se_base = se_cur[0];
+        const int few = (a + (mm >> 1) >= n || times[a + (mm >> 1)] >= tm[mm - 1]);
+        const int64_t avail = n - a;
+        const int64_t dense_m = (avail >> 3) < mm ? (avail >> 3) : mm;
+        const int dense = !few && dense_m >= 1 && times[a + (dense_m << 3) - 1] < tm[dense_m - 1];
+        int64_t lx[5] = {0, 0, 0, 0, 0}, A, J;
+        int64_t lanes = 0;
+        if (dense) {
+            A = rbook_merge_sc(b, tm, mm, times, a, n, &J);
         } else {
-            rbook_run_apply(b, J, 1); /* the scratch: the tops after every row of the first J messages */
-            const uint32_t *se = b->se;
-            if (!lanes && !few && A >= 8 * J) { /* many asks per message: each message's asks are one fill (8 entries a store) */
+#if defined(AURA_X86)
+            if (b->avx2 && !few && n - a - 4 > 0) {
+                const int64_t cap = n - a - 4 < RB_CHUNK ? n - a - 4 : RB_CHUNK;
+                lanes = rtop_merge4_avx2_pass(tm, mm, times + a, cap, se_cur, se_base, b->so, lx);
+            }
+#elif defined(AURA_ARM64)
+            if (b->neon && !few && n - a - 4 > 0) {
+                const int64_t cap = n - a - 4 < RB_CHUNK ? n - a - 4 : RB_CHUNK;
+                lanes = rtop_merge4_neon(tm, mm, times + a, cap, se_cur, se_base, b->so, lx);
+            }
+#endif
+            if (lanes) { A = lx[4]; J = lanes; }
+            else {
+                A = few ? rbook_rank(b, tm, mm, se_cur, se_base, times, a, n, &J)
+                        : rbook_merge(b, tm, mm, se_cur, se_base, times, a, n, &J);
+                lx[1] = lx[2] = lx[3] = lx[4] = A;
+            }
+        }
+        rbook_run_apply_off(b, se_cur, se_base, J, A > 0);
+        if (A > 0) {
+            if (dense || (!lanes && !few && A >= 8 * J)) {
                 int64_t prev = 0;
                 for (int64_t j = 0; j <= J; j++) {
                     const int64_t c = j < J ? (int64_t)b->sc[j] : A;
-                    rtops_fill(b, out, a + prev, a + c, (int64_t)se[j] - 1, w64);
+                    rtops_fill(b, out, a + prev, a + c, (int64_t)(se_cur[j] - se_base) - 1, w64);
                     prev = c;
                 }
-            } else { /* else each ask loads its top: no branch that depends on where the asks fall */
-                for (int k = 0; k < 4; k++) /* lane k's asks lx[k] .. lx[k + 1], at so + 4 * k */
+            } else {
+                for (int k = 0; k < 4; k++)
                     if (lx[k + 1] > lx[k])
-                        rbook_at_gather(b, out, a, lx[k], lx[k + 1], b->so + 4 * k, lanes ? NULL : b->se, w64);
+                        rbook_at_gather(b, out, a, lx[k], lx[k + 1], b->so + 4 * k, w64);
             }
         }
+        run_off += J;
         a += A;
     }
     if (a < n) { /* every message of the block is applied: the asks before the read's next message, or all */
         const int64_t gi = o->group0 + o->groups;
         int64_t c = n - a;
-        if (more && gi < r->ngroups) {
-            const int64_t tn = message_time[gi];
-            c = 0;
-            while (a + c < n && times[a + c] < tn) c++;
-        }
+        if (more && gi < r->ngroups) c = rbook_count_before(times + a, n - a, message_time[gi]);
         rbook_state(b, b->sb, b->sa, b->sq0, b->sq1, b->ss0, b->ss1, -1, w64);
         rtops_fill(b, out, a, a + c, -1, w64);
         a += c;
