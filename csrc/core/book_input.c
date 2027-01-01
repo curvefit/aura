@@ -1129,9 +1129,9 @@ static int st_gather(TypedIn *t, uint32_t c, const int64_t *idx, int64_t m) {
     return AURA_OK;
 }
 
-/* Blocks per batch of book_feed: fewer calls against a larger conversion buffer (16 bytes per row and column).
-   Not a value of the data: it changes no byte of the file. */
-#define BOOK_CHUNK 8
+/* Blocks per batch of book_feed: match WRITE_WAVE_MAX so order-book waves saturate all worker threads
+   (memory-capped by child rows per chunk). Not a value of the data: it changes no byte of the file. */
+#define BOOK_CHUNK WRITE_WAVE_MAX
 
 /* ---- Coding the book --------------------------------------------------------------------------------------- */
 /* One stored column of the book: the caller column it comes from (or -1 for one the book adds: its values in
@@ -1173,9 +1173,11 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
     int64_t m0 = 0, c0 = 0;
     while (m0 < m && rc == AURA_OK) {
         int64_t m1 = m0, c1 = c0;
-        for (int b = 0; b < BOOK_CHUNK && m1 < m; b++) {
+        const int max_b = (!w->hints_ready) ? (BOOK_CHUNK + 1) : BOOK_CHUNK;
+        for (int b = 0; b < max_b && m1 < m; b++) {
             int64_t bp, bcn;
             block_extent(sc, m, (const int64_t *const *)gc, m1, &bp, &bcn);
+            if (b > 0 && c1 - c0 + bcn > (INT64_C(4) << 20)) break;
             m1 += bp;
             c1 += bcn;
         }
@@ -1185,6 +1187,7 @@ static int book_feed(AuraWriter *w, const BookCol *bc, int64_t m, int64_t *const
         for (uint32_t j = 0; j < sc->num_columns && rc == AURA_OK; j++) {
             const AuraColumn *col = &sc->columns[j];
             if (bc[j].caller < 0) { /* a flag the book adds */
+                if ((rc = cv_ensure_buf(t, j, (size_t)(nm ? nm : 1))) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
                 uint8_t *o = (uint8_t *)t->cv_buf[j];
                 memcpy(o, bc[j].extra + m0, (size_t)nm);
                 cin[j].data = o;
@@ -2264,7 +2267,13 @@ static int book_stream_write(AuraWriter *w, const AuraArrayIn *cols, int64_t row
             if (r == rows) return AURA_OK; /* the plan waits for a row beyond the held ones, or finish */
             if ((rc = book_stream_plan(w, 1)) != AURA_OK) return rc;
         }
-        const int64_t take = rows - r < S ? rows - r : S;
+        int64_t wave_cap = t->n ? ((INT64_C(32) << 20) / (int64_t)t->n) : (INT64_C(2) << 20);
+        if (wave_cap < S) wave_cap = S;
+        if (wave_cap > (INT64_C(4) << 20)) wave_cap = INT64_C(4) << 20;
+        int64_t want = rows - r < wave_cap ? rows - r : wave_cap;
+        int tfull = 0;
+        int64_t take = text_rows(t, cols, r, want, staged_text(t, 0, t->n, t->st_rows), w->text_mem, &tfull);
+        if (take == 0) take = rows - r < S ? rows - r : S;
         if ((rc = tstage_append(t, cols, r, take)) != AURA_OK) return terr(rc, "out of memory");
         r += take;
         if ((rc = book_stream_flush(w, 0)) != AURA_OK) return rc;
@@ -3444,9 +3453,11 @@ static int book_grouped_feed_arrays(AuraWriter *w, const AuraArrayIn *sa, int64_
     int64_t m0 = 0, c0 = 0;
     while (m0 < m && rc == AURA_OK) {
         int64_t m1 = m0, c1 = c0;
-        for (int b = 0; b < BOOK_CHUNK && m1 < m; b++) {
+        const int max_b = (!w->hints_ready) ? (BOOK_CHUNK + 1) : BOOK_CHUNK;
+        for (int b = 0; b < max_b && m1 < m; b++) {
             int64_t bp, bcn;
             block_extent(sc, m, gc, m1, &bp, &bcn);
+            if (b > 0 && c1 - c0 + bcn > (INT64_C(4) << 20)) break;
             m1 += bp;
             c1 += bcn;
         }
@@ -3456,6 +3467,7 @@ static int book_grouped_feed_arrays(AuraWriter *w, const AuraArrayIn *sa, int64_
         for (uint32_t j = 0; j < sc->num_columns && rc == AURA_OK; j++) {
             const AuraColumn *col = &sc->columns[j];
             if (bg->bc[j].caller < 0) {
+                if ((rc = cv_ensure_buf(t, j, (size_t)(nm ? nm : 1))) != AURA_OK) { rc = terr(rc, "out of memory"); break; }
                 uint8_t *o = (uint8_t *)t->cv_buf[j];
                 memcpy(o, bg->bc[j].extra + m0, (size_t)nm);
                 cin[j].data = o;
