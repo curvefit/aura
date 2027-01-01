@@ -480,16 +480,16 @@ static void emit_i64_strip(const int64_t *restrict src, int64_t n, int64_t *rest
 #if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
 static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
                                                double *restrict dst, int use_nt, int do_fence) {
-    double p10 = P10D[scale <= 18 ? scale : 0];
+    double p10 = P10D[scale <= 22 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
     int64_t i = 0;
-    if (use_nt && n >= 16 && (((uintptr_t)dst & 7u) == 0)) {
+    if (use_nt && scale <= 18 && n >= 16 && (((uintptr_t)dst & 7u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 63u) != 0)) {
             dst[i] = (scale == 0) ? (double)src[i] : ((double)src[i] / p10);
             i++;
         }
     }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 63u) == 0);
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 63u) == 0);
     if (scale == 0) {
         for (; i + 8 <= n; i += 8) {
             __m512d vd = _mm512_cvtepi64_pd(_mm512_loadu_si512((const void *)(src + i)));
@@ -518,7 +518,7 @@ static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t
         }
         for (; i < n; i++) dst[i] = (double)src[i] / p10;
     } else {
-        for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
     }
     if (aligned_nt && do_fence) nt_fence();
 }
@@ -528,20 +528,20 @@ static AURA_TGT_AVX512 void emit_f64_avx512(const int64_t *restrict src, int64_t
    below (see INV_P10D) gives exactly the quotient of the division for |t| <= 2^51; larger ticks divide. */
 static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
                                          double *restrict dst, int use_nt, int do_fence) {
-    double p10 = P10D[scale <= 18 ? scale : 0];
+    double p10 = P10D[scale <= 22 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
     const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
     const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
     const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
     const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
     int64_t i = 0;
-    if (use_nt && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
+    if (use_nt && scale <= 18 && n >= 8 && (((uintptr_t)dst & 7u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
             dst[i] = (scale == 0) ? (double)src[i] : ((double)src[i] / p10);
             i++;
         }
     }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 31u) == 0);
     if (scale == 0) {
         for (; i + 4 <= n; i += 4) {
             __m256i vx = _mm256_loadu_si256((const __m256i *)(src + i));
@@ -574,7 +574,7 @@ static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, u
         }
         for (; i < n; i++) dst[i] = (double)src[i] / p10;
     } else {
-        for (; i < n; i++) dst[i] = (double)src[i] / P10D[scale <= 22 ? scale : 0];
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
     }
     if (aligned_nt && do_fence) nt_fence();
 }
@@ -668,17 +668,17 @@ static inline uint32_t simd_f64_to_f32_bits(double d) {
 #if defined(AURA_X86) && !defined(AURA_VARIANT)
 static AURA_TGT_AVX512 void emit_f32_avx512(const int64_t *restrict src, int64_t n, uint8_t scale,
                                             uint32_t *restrict dst, int use_nt, int do_fence) {
-    double p10 = P10D[scale <= 18 ? scale : 0];
+    double p10 = P10D[scale <= 22 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
     int64_t i = 0;
-    if (use_nt && n >= 16 && (((uintptr_t)dst & 3u) == 0)) {
+    if (use_nt && scale <= 18 && n >= 16 && (((uintptr_t)dst & 3u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
             float f = (float)((scale == 0) ? (double)src[i] : ((double)src[i] / p10));
             memcpy(dst + i, &f, 4);
             i++;
         }
     }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 31u) == 0);
     if (scale == 0) {
         for (; i + 8 <= n; i += 8) {
             __m512d vd = _mm512_cvtepi64_pd(_mm512_loadu_si512((const void *)(src + i)));
@@ -712,29 +712,28 @@ static AURA_TGT_AVX512 void emit_f32_avx512(const int64_t *restrict src, int64_t
         }
         for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
     } else {
-        double d = P10D[scale <= 22 ? scale : 0];
-        for (; i < n; i++) { float f = (float)((double)src[i] / d); memcpy(dst + i, &f, 4); }
+        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
     }
     if (aligned_nt && do_fence) nt_fence();
 }
 
 static AURA_TGT_AVX2 void emit_f32_fma(const int64_t *restrict src, int64_t n, uint8_t scale,
                                        uint32_t *restrict dst, int use_nt, int do_fence) {
-    double p10 = P10D[scale <= 18 ? scale : 0];
+    double p10 = P10D[scale <= 22 ? scale : 0];
     double inv = INV_P10D[scale <= 18 ? scale : 0];
     const __m256i magic_i = _mm256_set1_epi64x(0x4338000000000000LL);
     const __m256d magic_d = _mm256_set1_pd(6755399441055744.0);
     const __m256i lim     = _mm256_set1_epi64x(1LL << 51);
     const __m256i nlim    = _mm256_set1_epi64x(-(1LL << 51));
     int64_t i = 0;
-    if (use_nt && n >= 16 && (((uintptr_t)dst & 3u) == 0)) {
+    if (use_nt && scale <= 18 && n >= 16 && (((uintptr_t)dst & 3u) == 0)) {
         while (i < n && (((uintptr_t)(dst + i) & 31u) != 0)) {
             float f = (float)((scale == 0) ? (double)src[i] : ((double)src[i] / p10));
             memcpy(dst + i, &f, 4);
             i++;
         }
     }
-    int aligned_nt = use_nt && (((uintptr_t)(dst + i) & 31u) == 0);
+    int aligned_nt = use_nt && scale <= 18 && (((uintptr_t)(dst + i) & 31u) == 0);
     if (scale == 0) {
         for (; i + 8 <= n; i += 8) {
             __m256i vx0 = _mm256_loadu_si256((const __m256i *)(src + i + 0));
@@ -782,8 +781,7 @@ static AURA_TGT_AVX2 void emit_f32_fma(const int64_t *restrict src, int64_t n, u
         }
         for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
     } else {
-        double d = P10D[scale <= 22 ? scale : 0];
-        for (; i < n; i++) { float f = (float)((double)src[i] / d); memcpy(dst + i, &f, 4); }
+        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
     }
     if (aligned_nt && do_fence) nt_fence();
 }
