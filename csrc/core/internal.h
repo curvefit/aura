@@ -521,10 +521,14 @@ static void notes_build(uint8_t *out, int version, const AuraSchema *s, const Au
 typedef struct RowFilter RowFilter;
 static int  filter_open(const AuraFile *f, const AuraReadOptions *o, RowFilter **out);
 static void filter_set_nthreads(RowFilter *F, int32_t nthreads);
+static int  filter_is_empty(const RowFilter *F);
+static int  filter_is_all(const RowFilter *F);
 static int  filter_block_may_match(const RowFilter *F, int64_t b);
 static int  cmp_i64(const void *a, const void *b);
 static int  filter_rows(RowFilter *F, int64_t lo, int64_t hi, const uint8_t *blk_allow, uint8_t **mask, int64_t *n,
                         int64_t *kept);
+static int  filter_read_streaming(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out);
+static int  filter_scan_block(const AuraScan *s, int64_t b, AuraResult **out);
 static void filter_free(RowFilter *F);
 
 #endif /* AURA_CORE_INTERNAL_H */

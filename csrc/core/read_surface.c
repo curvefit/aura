@@ -4061,16 +4061,20 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
     d.al = P.o.allocator;
     uint8_t *keep2 = NULL;
     if (keep && b1 > b0) {
-        /* the caller's selection: decode only the blocks that keep a row. The rows of the read come from the
-           window, which needs the time column (and the level counts of a flat book) first. */
-        Dec t;
-        AuraMask tm = {{0}};
-        if (P.W.active) mask_set(&tm, (uint32_t)P.W.t.ts);
+        /* the caller's selection: decode only the blocks that keep a row. Without an active window or
+           empty-row injection, every block's row count is already in the footer (no 2nd decode/CRC pass). */
         const int flat = P.o.view == AURA_VIEW_TABLE && s->num_groups > 0 && book_layout(f) != 2;
-        rc = dec_init(&t, s->num_columns, s->num_groups);
-        if (rc == AURA_OK && (P.W.active || flat))
-            rc = dec_read(f, b0, b1, blk_allow ? blk_allow + b0 : NULL, &tm, P.o.out_flags, 0, P.o.nthreads,
-                          P.o.verify_crc, NULL, 0, &t);
+        const int need_scan = P.W.active || (flat && book_empty_table(f));
+        Dec t;
+        memset(&t, 0, sizeof t);
+        if (need_scan) {
+            AuraMask tm = {{0}};
+            if (P.W.active) mask_set(&tm, (uint32_t)P.W.t.ts);
+            rc = dec_init(&t, s->num_columns, s->num_groups);
+            if (rc == AURA_OK)
+                rc = dec_read(f, b0, b1, blk_allow ? blk_allow + b0 : NULL, &tm, P.o.out_flags, 0, P.o.nthreads,
+                              P.o.verify_crc, NULL, 0, &t);
+        }
         run = (uint8_t *)calloc((size_t)(b1 - b0), 1);
         keep2 = (uint8_t *)malloc((size_t)(nkeep ? nkeep : 1));
         if (rc == AURA_OK && (!run || !keep2)) rc = AURA_ERR_NOMEM;
@@ -4089,20 +4093,26 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
             }
             for (int64_t b = b0; b < b1 && rc == AURA_OK; b++) {
                 if (blk_allow && !blk_allow[b]) continue;
-                int64_t pr = f->blocks[b].parent_rows, take = 0;
-                for (int64_t m = 0; m < pr; m++, row++) {
-                    if (pk && !pk[row]) continue;
-                    if (flat) {
-                        int64_t lv = 0;
-                        for (int g = 0; g < s->num_groups; g++) lv += t.gc[g][row];
-                        take += lv ? lv : book_empty_table(f); /* a message without levels: its null row */
+                int64_t take = 0;
+                if (!need_scan) {
+                    take = flat ? f->blocks[b].child_rows : f->blocks[b].parent_rows;
+                } else {
+                    int64_t pr = f->blocks[b].parent_rows;
+                    for (int64_t m = 0; m < pr; m++, row++) {
+                        if (pk && !pk[row]) continue;
+                        if (flat) {
+                            int64_t lv = 0;
+                            for (int g = 0; g < s->num_groups; g++) lv += t.gc[g][row];
+                            take += lv ? lv : book_empty_table(f); /* a message without levels: its null row */
+                        } else take++;
                     }
-                    else take++;
                 }
                 if (pos + take > nkeep) { rc = terr(AURA_ERR_ARGS, "the row selection is shorter than the rows of the read"); break; }
-                int any = 0;
-                for (int64_t j = 0; j < take; j++) any |= keep[pos + j] != 0;
-                if (any) { run[b - b0] = 1; memcpy(keep2 + kk, keep + pos, (size_t)take); kk += take; }
+                if (first_nonzero_chunk64(keep + pos, take) < take) {
+                    run[b - b0] = 1;
+                    memcpy(keep2 + kk, keep + pos, (size_t)take);
+                    kk += take;
+                }
                 pos += take;
             }
             if (rc == AURA_OK && pos != nkeep) rc = terr(AURA_ERR_ARGS, "the row selection is longer than the rows of the read");
@@ -4110,7 +4120,7 @@ static int read_rows(const AuraFile *f, const AuraReadOptions *opt, const uint8_
             keep = keep2;
             nkeep = kk;
         }
-        dec_free(&t);
+        if (need_scan) dec_free(&t);
     }
     /* bitmaps from the decoder: an Arrow read of whole rows (no window, no selection). For a flat book without
        empty-row injection, axis-1 (level) columns still emit directly without repeating so they can use bitmaps. */
@@ -4633,30 +4643,7 @@ int aura_read(const AuraFile *f, const AuraReadOptions *opt, AuraResult **out) {
     g_last_error[0] = 0;
     if (opt && opt->rows) return read_row_list(f, opt, out);
     if (!opt || !opt->nwhere) return read_rows(f, opt, NULL, 0, 0, INT64_MAX, NULL, out);
-    /* the filter columns first (pruned by block-directory key stats when present); then the wanted columns of the
-       blocks that keep a row */
-    RowFilter *F = NULL;
-    uint8_t *mask = NULL, *blk_allow = NULL;
-    int64_t n = 0, kept = 0;
-    int rc = filter_open(f, opt, &F);
-    if (rc == AURA_OK && f->nkey_cols > 0 && f->nblocks > 0) {
-        blk_allow = (uint8_t *)malloc((size_t)f->nblocks);
-        if (!blk_allow) rc = AURA_ERR_NOMEM;
-        else {
-            int any_skip = 0;
-            for (int64_t b = 0; b < f->nblocks; b++) {
-                blk_allow[b] = (uint8_t)filter_block_may_match(F, b);
-                if (!blk_allow[b]) any_skip = 1;
-            }
-            if (!any_skip) { free(blk_allow); blk_allow = NULL; }
-        }
-    }
-    if (rc == AURA_OK) rc = filter_rows(F, 0, INT64_MAX, blk_allow, &mask, &n, &kept);
-    if (rc == AURA_OK) rc = read_rows(f, opt, kept == n ? NULL : mask, n, 0, INT64_MAX, blk_allow, out);
-    free(blk_allow);
-    free(mask);
-    filter_free(F);
-    return rc;
+    return filter_read_streaming(f, opt, out);
 }
 
 /* ---- aura_scan: one result per block, built directly on worker threads ----------------------------------- */
@@ -4690,25 +4677,19 @@ static int scan_build_block(const AuraScan *s, int64_t b, AuraResult **out) {
     g_last_error[0] = 0;
     const AuraFile *f = s->P.f;
     const AuraSchema *sc = &f->schema;
-    uint8_t *mask = NULL;
-    int64_t n = 0, kept = 0;
-    if (s->P.flt) {
-        if (!filter_block_may_match(s->P.flt, b)) return AURA_OK;
-        int rc = filter_rows(s->P.flt, b, b + 1, NULL, &mask, &n, &kept);
-        if (rc != AURA_OK) return rc;
-        if (kept == 0) { free(mask); return AURA_OK; }
-    }
+    if (s->P.win_run && !s->P.win_run[b - s->P.win_b0]) return AURA_OK;
+    if (s->P.flt) return filter_scan_block(s, b, out);
     const int empty_rows = s->P.o.view == AURA_VIEW_TABLE && book_layout(f) == 1 && book_empty_table(f);
     int bitmaps = 0;
-    if (!s->P.W.active && !s->P.flt && !(s->P.o.out_flags & AURA_OUT_NULL_BYTES) &&
+    if (!s->P.W.active && !(s->P.o.out_flags & AURA_OUT_NULL_BYTES) &&
         !(s->P.o.view == AURA_VIEW_TABLE && sc->num_groups))
         bitmaps = 3; /* single block starts at offset 0 on both axes */
     Dec d;
     int rc = dec_init(&d, sc->num_columns, sc->num_groups);
-    if (rc != AURA_OK) { free(mask); return rc; }
+    if (rc != AURA_OK) return rc;
     AuraResult *pre = NULL;
     int slab_axes = 0;
-    if (!s->P.W.active && !s->P.flt && !empty_rows) {
+    if (!s->P.W.active && !empty_rows) {
         size_t est = plan_result_bytes(&s->P, f->blocks[b].parent_rows, f->blocks[b].child_rows, bitmaps);
         if (est) {
             pre = result_new(&s->P, s->P.ncols);
@@ -4728,16 +4709,15 @@ static int scan_build_block(const AuraScan *s, int64_t b, AuraResult **out) {
     if (rc == AURA_OK && empty_rows) rc = dec_empty_rows(f, &d);
     AuraResult *r = NULL;
     if (rc == AURA_OK) {
-        rc = build_result(&s->P, &d, (s->P.flt && kept < n) ? mask : NULL, n, NULL, 0, 1, pre, &r);
+        rc = build_result(&s->P, &d, NULL, 0, NULL, 0, 1, pre, &r);
         pre = NULL; /* build_result took ownership */
     }
-    free(mask);
     dec_free(&d);
     if (pre) aura_result_free(pre);
     if (rc != AURA_OK) return rc;
     r->b0 = b;
     r->b1 = b + 1;
-    if ((s->P.W.active || s->P.flt) && r->rows == 0) { aura_result_free(r); return AURA_OK; }
+    if (s->P.W.active && r->rows == 0) { aura_result_free(r); return AURA_OK; }
     *out = r;
     return AURA_OK;
 }
@@ -4804,7 +4784,16 @@ int aura_scan_open(AuraScan **out, const AuraFile *f, const AuraReadOptions *opt
     }
     if (rc == AURA_OK && s->P.o.nwhere) {
         rc = filter_open(f, &s->P.o, &s->P.flt);
-        if (rc == AURA_OK) filter_set_nthreads(s->P.flt, 1);
+        if (rc == AURA_OK) {
+            if (filter_is_empty(s->P.flt)) {
+                s->b1 = s->b0;
+            } else if (filter_is_all(s->P.flt)) {
+                filter_free(s->P.flt);
+                s->P.flt = NULL;
+            } else {
+                filter_set_nthreads(s->P.flt, 1);
+            }
+        }
     }
     if (rc != AURA_OK) { plan_free(&s->P); free(s); return rc; }
 
