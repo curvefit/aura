@@ -25,6 +25,9 @@ const GROUP_BYTES: u64 = 512 << 20;
 /// Bytes read at a time where no row group is.
 const PIECE_BYTES: u64 = 16 << 20;
 
+/// The SHA-256 and the length of a file.
+pub(super) type FileHash = ([u8; 32], u64);
+
 /// The rows of a table and, after the last ones, what is known then.
 pub(super) enum Step<E> {
     Rows(RecordBatch),
@@ -194,7 +197,7 @@ impl<'a, I: Input + ?Sized> Front<'a, I> {
     }
 
     /// The table's batches, and at the end the SHA-256 and the length of the file.
-    pub(super) fn steps(&self) -> Stream<'_, Step<([u8; 32], u64)>> {
+    pub(super) fn steps(&self) -> Stream<'_, Step<FileHash>> {
         let mut read = Reading {
             front: self,
             in_order: self.in_order(),
@@ -224,7 +227,7 @@ struct Reading<'f, 'a, I: Input + ?Sized> {
 }
 
 impl<I: Input + ?Sized> Reading<'_, '_, I> {
-    fn next(&mut self) -> Result<Option<Step<([u8; 32], u64)>>> {
+    fn next(&mut self) -> Result<Option<Step<FileHash>>> {
         let source = &self.front.source;
         if self.ended {
             return Ok(None);
@@ -266,7 +269,7 @@ impl<I: Input + ?Sized> Reading<'_, '_, I> {
         Ok(())
     }
 
-    fn end(&mut self) -> Result<([u8; 32], u64)> {
+    fn end(&mut self) -> Result<FileHash> {
         let front = self.front;
         // out of order nothing was hashed yet: now all of it
         self.pass_over(front.len - front.footer.len() as u64)?;

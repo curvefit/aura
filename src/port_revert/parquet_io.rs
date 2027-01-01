@@ -63,7 +63,7 @@ use crate::writer::{AttachmentCodec, Writer};
 
 use super::content_hash::ContentHash;
 use super::lists::{facts, item_of, Layout, NULL_ITEMS, NULL_LISTS, NULL_STRUCTS};
-use super::one_pass::{hashed, same_schema, Compared, Front, Spare, Step};
+use super::one_pass::{hashed, same_schema, Compared, FileHash, Front, Spare, Step};
 use super::{
     hex_sha256, read_bytes, read_u64_le, read_u8, read_uv, write_bytes, write_uv, LevelColumn,
     OuterKind, RevertEnvelope, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
@@ -2052,14 +2052,13 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
 
 /// Write the rows of `front` and give what is known at its end; `None` when a list holds nulls of a kind that `seen`,
 /// which its layout was made for, does not say.
-#[allow(clippy::type_complexity)]
 fn port_rows<I: Input + ?Sized>(
     front: &Front<'_, I>,
     lists: Option<&Layout>,
     seen: &[u8],
     w: &mut Writer,
     threads: usize,
-) -> Result<Option<(([u8; 32], u64), ContentHash)>> {
+) -> Result<Option<(FileHash, ContentHash)>> {
     let schema = &front.source.schema;
     // the columns of a table, or the parent and the child columns of one with lists
     let all: Vec<usize> = (0..schema.fields().len()).collect();
@@ -2312,7 +2311,7 @@ struct Saved {
     /// `ACAN1` in version 1, `ACAN2` in version 2.
     hash: [u8; 32],
     /// SHA-256 and length of the source itself.
-    source: ([u8; 32], u64),
+    source: FileHash,
 }
 
 /// What a restored Parquet file is held to: the hash of the source's table, and where its metadata keys were.

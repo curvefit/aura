@@ -454,12 +454,13 @@ mod tests {
             };
             let some = |c: usize| move |r: usize| (n(r, c) % 5 != 0).then(|| n(r, c));
             let ints = |r: usize| {
-                let items = (0..n(r, 7) % 4).map(|i| (n(r * 4 + i, 8) % 6 != 0).then(|| i as i32));
+                let items =
+                    (0..n(r, 7) % 4).map(|i| (n(r * 4 + i, 8) % 6 != 0).then_some(i as i32));
                 (n(r, 9) % 9 != 0).then(|| items.collect::<Vec<_>>())
             };
             let pair = |r: usize| {
                 let y = (n(r, 11) % 3 != 0).then(|| "y".repeat(n(r, 11) % 7));
-                (n(r, 12) % 5 != 0).then(|| (r as i64, y))
+                (n(r, 12) % 5 != 0).then_some((r as i64, y))
             };
             let pairs = |r: usize| {
                 let items = (0..n(r, 13) % 3).map(|i| pair(r * 3 + i));
