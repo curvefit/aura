@@ -382,9 +382,9 @@ typedef struct {
     int64_t   col_cap[AURA_MAX_COLUMNS];
     uint8_t  *null_buf[AURA_MAX_COLUMNS];
     int64_t   null_cap[AURA_MAX_COLUMNS];
-    int64_t  *exc_buf[AURA_MAX_COLUMNS]; /* exceptions of the block being decoded: rows, then deltas */
-    int64_t   exc_cap[AURA_MAX_COLUMNS];
-    int64_t   exc_n[AURA_MAX_COLUMNS];
+    int64_t  *exc_buf; /* exceptions of the column being decoded: rows, then deltas [, high words] */
+    int64_t   exc_cap;
+    int64_t   exc_n;
     AuraSchema *bschema;  /* the block's schema of a file with places columns: their scale is the block's (4.7) */
     int64_t  *column_bytes; /* when set: add the stored size of every skipped column ([num_columns] = block overhead) */
     /* the book of the block being decoded (book_replay.c) */

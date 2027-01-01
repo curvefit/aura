@@ -647,22 +647,22 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
     }
 }
 
-/* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA & optional NT stream) */
+/* Write int64 or scaled float64 column to caller output buffer (with AVX-512/FMA/NEON & optional NT stream) */
 static void emit_numeric_col(const int64_t *restrict src, const uint8_t *restrict nulls, int64_t n,
                              uint8_t scale, uint8_t out_flags, void *dst_base, uint8_t *dst_nulls_base,
-                             int64_t dst_offset, int use_nt) {
+                             int64_t dst_offset, int use_nt, int do_fence) {
     AuraColOut tmp_o = {dst_base, dst_nulls_base, out_flags, NULL};
     emit_nulls_col(nulls, n, &tmp_o, dst_offset);
     if (!dst_base || n <= 0) return;
 
     int want_f64 = (out_flags & OUT_F64_BITS) != 0;
     if (!want_f64) {
-        emit_i64_strip(src, n, (int64_t *)dst_base + dst_offset, use_nt, 1);
+        emit_i64_strip(src, n, (int64_t *)dst_base + dst_offset, use_nt, do_fence);
         return;
     }
 
     double *dst = (double *)dst_base + dst_offset;
-    emit_f64_strip(src, n, scale, dst, use_nt && !nulls, 1);
+    emit_f64_strip(src, n, scale, dst, use_nt && !nulls, do_fence);
     if (nulls) {
         for (int64_t k = 0; k < n; k++) if (nulls[k]) dst[k] = NAN;
     }
