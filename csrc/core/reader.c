@@ -167,6 +167,38 @@ static void text_chunk_write(const TextJob *J, int64_t r0, int64_t r1, int64_t p
     uint8_t *out = J->out;
     const int64_t *doff = J->dict_offs;
     if (J->form != AURA_TEXT_DICT) {
+        if (!J->exc && !J->nulls) {
+            if (J->form == AURA_TEXT_UUID) {
+                const uint8_t sp = J->col->text_arg;
+                const int64_t w = sp >= AURA_UUID_HEX_LOWER ? 32 : 36;
+                const uint8_t *b16 = J->b16;
+                for (int64_t i = r0; i < r1; i++, pos += w) {
+                    if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+                    put_uuid(out + pos, b16 + 16 * i, sp);
+                }
+                return;
+            }
+            if (J->form == AURA_TEXT_TEMPLATE) {
+                const AuraColumn *col = J->col;
+                const int64_t w = col->text_arg;
+                const int64_t *v = J->v;
+                for (int64_t i = r0; i < r1; i++, pos += w) {
+                    if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+                    put_template(out + pos, col, v[i]);
+                }
+                return;
+            }
+            if (J->form == AURA_TEXT_INT) {
+                const int64_t *v = J->v;
+                for (int64_t i = r0; i < r1; i++) {
+                    if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+                    int len = dec_len_i64(v[i]);
+                    put_dec_i64(out + pos, v[i], len);
+                    pos += len;
+                }
+                return;
+            }
+        }
         for (int64_t i = r0; i < r1; i++) {
             if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
             if (J->nulls && J->nulls[i]) continue;
@@ -189,11 +221,34 @@ static void text_chunk_write(const TextJob *J, int64_t r0, int64_t r1, int64_t p
         }
         return;
     }
+    if (!J->nulls) {
+        const int32_t *ids = J->ids;
+        if (J->tab) {
+            const uint8_t *tab = J->tab;
+            for (int64_t i = r0; i < r1; i++) {
+                int64_t k = ids[i];
+                if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+                int64_t a = doff[k], len = doff[k + 1] - a;
+                if (end - pos >= TEXT_TAB_W) memcpy(out + pos, tab + TEXT_TAB_W * k, TEXT_TAB_W);
+                else memcpy(out + pos, J->dict_bytes + a, (size_t)len);
+                pos += len;
+            }
+        } else {
+            for (int64_t i = r0; i < r1; i++) {
+                int64_t k = ids[i];
+                if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
+                int64_t a = doff[k], len = doff[k + 1] - a;
+                memcpy(out + pos, J->dict_bytes + a, (size_t)len);
+                pos += len;
+            }
+        }
+        return;
+    }
     for (int64_t i = r0; i < r1; i++) {
         /* load the row's id before storing its offset: page-aligned buffers put ids[i] and offs32[i] at the
            same 4 KiB offset, and a load behind a store that seems to alias it waits for the store */
         int64_t k = J->ids[i];
-        int null = J->nulls && J->nulls[i];
+        int null = J->nulls[i];
         if (o32) o32[i] = (int32_t)pos; else o64[i] = pos;
         if (null) continue;
         int64_t a = doff[k], len = doff[k + 1] - a;
@@ -223,29 +278,88 @@ static void *text_worker(void *arg) {
     return NULL;
 }
 
-/* Count, then write (with out); the total bytes, AURA_ERR_ARGS, AURA_ERR_CORRUPT (an id outside the dictionary)
-   or AURA_ERR_NOMEM */
-static int64_t text_build(TextJob *J, int32_t nthreads) {
-    if (J->offs32 && J->offs64) return AURA_ERR_ARGS;
-    if (J->out && !J->offs32 && !J->offs64) return AURA_ERR_ARGS;
-    int64_t one = 0, total = 0;
+static int any_nonzero_i64(const int64_t *a, int64_t n) {
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t o = (uint64_t)a[i] | (uint64_t)a[i + 1] | (uint64_t)a[i + 2] | (uint64_t)a[i + 3] |
+                     (uint64_t)a[i + 4] | (uint64_t)a[i + 5] | (uint64_t)a[i + 6] | (uint64_t)a[i + 7];
+        if (o) return 1;
+    }
+    for (; i < n; i++) if (a[i]) return 1;
+    return 0;
+}
+
+static int text_job_init(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
+                         const uint8_t *nulls, int64_t n, TextJob *J) {
+    if (!f || column_idx >= f->schema.num_columns || n < 0 || (n && !values)) return AURA_ERR_ARGS;
+    const AuraColumn *sl = &f->schema.columns[column_idx];
+    if (!col_has_dict(sl)) return AURA_ERR_ARGS;
+    memset(J, 0, sizeof *J);
+    J->form = sl->text_form;
+    J->col = sl;
+    J->nulls = nulls;
+    J->n = n;
+    if (sl->text_form == AURA_TEXT_UUID) aura_once(&hex2_once, hex2_init);
+    if (sl->text_form == AURA_TEXT_UUID) J->b16 = (const uint8_t *)values;
+    else if (sl->text_form) J->v = (const int64_t *)values;
+    else J->ids = (const int32_t *)values;
+    static const int64_t zero_off = 0;
+    J->dict_offs = &zero_off;
+    int need_dict = !sl->text_form;
+    if (sl->text_form && exc && any_nonzero_i64(exc, n)) {
+        J->exc = exc;
+        need_dict = f->str_count[column_idx] > 0;
+    }
+    if (need_dict) {
+        int rc = aura_file_str_dict(f, column_idx, &J->ndict, &J->dict_offs, &J->dict_bytes);
+        if (rc != AURA_OK) return rc;
+    }
+    return AURA_OK;
+}
+
+/* Measure byte total and build chunk[0 .. nchunks] prefix offsets (caller frees *out_chunk).
+   For fixed-width UUID/TEMPLATE without exceptions or nulls, computes offsets in O(nchunks) with zero row pass. */
+static int64_t text_measure(TextJob *J, int32_t nthreads, int64_t **out_chunk) {
+    *out_chunk = NULL;
     J->nchunks = (J->n + TEXT_CHUNK - 1) / TEXT_CHUNK;
-    J->chunk = J->nchunks > 1 ? (int64_t *)malloc(sizeof(int64_t) * (size_t)(J->nchunks + 1)) : &one;
-    if (!J->chunk) return AURA_ERR_NOMEM;
-    uint8_t *tab = NULL;
+    if (J->n == 0) return 0;
+    int64_t *chunk = (int64_t *)malloc(sizeof(int64_t) * (size_t)(J->nchunks + 1));
+    if (!chunk) return AURA_ERR_NOMEM;
+    if ((J->form == AURA_TEXT_UUID || J->form == AURA_TEXT_TEMPLATE) && !J->exc && !J->nulls) {
+        const int64_t w = text_form_len(J, 0);
+        if (w > 0 && J->n > INT64_MAX / w) { free(chunk); return AURA_ERR_CORRUPT; }
+        const int64_t total = J->n * w;
+        for (int64_t c = 0; c < J->nchunks; c++) chunk[c] = c * TEXT_CHUNK * w;
+        chunk[J->nchunks] = total;
+        *out_chunk = chunk;
+        return total;
+    }
+    J->chunk = chunk;
     J->next = 0;
     J->err = 0;
     J->write = 0;
-    if (J->nchunks > 1) run_pool_job(text_worker, J, J->nchunks, nthreads);
-    else if (J->nchunks == 1) text_worker(J);
-    if (J->err) { total = AURA_ERR_CORRUPT; goto done; }
-    for (int64_t c = 0; c < J->nchunks; c++) { int64_t b = J->chunk[c]; J->chunk[c] = total; total += b; }
-    if (J->nchunks > 1) J->chunk[J->nchunks] = total;
-    if (!J->out || J->n == 0) {
-        if (J->out) { if (J->offs32) J->offs32[0] = 0; else J->offs64[0] = 0; }
-        goto done;
+    if (J->nchunks > 1)
+        run_pool_job_work(text_worker, J, J->nchunks, J->n * 8, POOL_MIN_WORK_BYTES, nthreads);
+    else
+        text_worker(J);
+    if (J->err) { free(chunk); return AURA_ERR_CORRUPT; }
+    int64_t total = 0;
+    for (int64_t c = 0; c < J->nchunks; c++) { int64_t b = chunk[c]; chunk[c] = total; total += b; }
+    chunk[J->nchunks] = total;
+    *out_chunk = chunk;
+    return total;
+}
+
+/* Fill offsets + bytes reusing chunk[0 .. nchunks] computed by text_measure (eliminates redundant count pass). */
+static int64_t text_fill(TextJob *J, int64_t *chunk, int64_t total, int32_t nthreads) {
+    if (J->offs32 && J->offs64) return AURA_ERR_ARGS;
+    if (!J->out || (!J->offs32 && !J->offs64)) return AURA_ERR_ARGS;
+    if (J->n == 0) {
+        if (J->offs32) J->offs32[0] = 0; else J->offs64[0] = 0;
+        return 0;
     }
-    if (J->offs32 && total > INT32_MAX) { total = AURA_ERR_ARGS; goto done; }
+    if (J->offs32 && total > INT32_MAX) return AURA_ERR_ARGS;
+    uint8_t *tab = NULL;
     if (J->form == AURA_TEXT_DICT && J->ndict > 0 && J->ndict <= TEXT_TAB_MAX && J->n >= 4 * J->ndict) {
         int64_t maxlen = 0;
         for (int64_t k = 0; k < J->ndict; k++) {
@@ -258,45 +372,35 @@ static int64_t text_build(TextJob *J, int32_t nthreads) {
                        (size_t)(J->dict_offs[k + 1] - J->dict_offs[k]));
     }
     J->tab = tab;
+    J->chunk = chunk;
     J->next = 0;
     J->write = 1;
-    if (J->nchunks > 1) {
-        run_pool_job(text_worker, J, J->nchunks, nthreads);
-    } else {
-        int64_t ends[2] = {0, total};
-        J->chunk = ends;
+    if (J->nchunks > 1)
+        run_pool_job_work(text_worker, J, J->nchunks, J->n * 8 + total, POOL_MIN_WORK_BYTES, nthreads);
+    else
         text_worker(J);
-        J->chunk = &one;
-    }
     if (J->offs32) J->offs32[J->n] = (int32_t)total; else J->offs64[J->n] = total;
-done:
     free(tab);
-    if (J->chunk != &one) free(J->chunk);
     return total;
 }
 
 int64_t aura_file_text(const AuraFile *f, uint32_t column_idx, const void *values, const int64_t *exc,
                        const uint8_t *nulls, int64_t n, int32_t *offs32, int64_t *offs64, uint8_t *out,
                        int32_t nthreads) {
-    if (!f || column_idx >= f->schema.num_columns || n < 0 || (n && !values)) return AURA_ERR_ARGS;
-    const AuraColumn *sl = &f->schema.columns[column_idx];
-    if (!col_has_dict(sl)) return AURA_ERR_ARGS;
-    TextJob J = {.form = sl->text_form, .col = sl, .exc = sl->text_form ? exc : NULL, .nulls = nulls, .n = n,
-                 .offs32 = offs32, .offs64 = offs64, .out = out};
-    if (sl->text_form == AURA_TEXT_UUID) aura_once(&hex2_once, hex2_init);
-    if (sl->text_form == AURA_TEXT_UUID) J.b16 = (const uint8_t *)values;
-    else if (sl->text_form) J.v = (const int64_t *)values;
-    else J.ids = (const int32_t *)values;
-    /* the dictionary only when a row needs it (a text form without exceptions needs none) */
-    int need_dict = !sl->text_form;
-    for (int64_t i = 0; J.exc && !need_dict && i < n; i++) need_dict = J.exc[i] != 0;
-    static const int64_t zero_off = 0;
-    J.dict_offs = &zero_off;
-    if (need_dict) {
-        int rc = aura_file_str_dict(f, column_idx, &J.ndict, &J.dict_offs, &J.dict_bytes);
-        if (rc != AURA_OK) return rc;
-    }
-    return text_build(&J, nthreads);
+    if (offs32 && offs64) return AURA_ERR_ARGS;
+    if (out && !offs32 && !offs64) return AURA_ERR_ARGS;
+    TextJob J;
+    int rc = text_job_init(f, column_idx, values, exc, nulls, n, &J);
+    if (rc != AURA_OK) return rc;
+    J.offs32 = offs32;
+    J.offs64 = offs64;
+    J.out = out;
+    int64_t *chunk = NULL;
+    int64_t total = text_measure(&J, nthreads, &chunk);
+    if (total < 0) return total;
+    if (out) total = text_fill(&J, chunk, total, nthreads);
+    free(chunk);
+    return total;
 }
 
 /* Blocks decoded by the reads of this process (aura_blocks_decoded) */
@@ -369,8 +473,40 @@ static void *read_worker(void *arg) {
     return NULL;
 }
 
+static int64_t read_job_work_bytes(const ReadJob *J) {
+    const AuraFile *f = J->file;
+    const AuraSchema *s = &f->schema;
+    int64_t tot_p = 0, tot_c = 0, comp = 0;
+    for (int64_t k = J->b0; k < J->b1; k++) {
+        const AuraBlockInfo *bi = &f->blocks[J->list ? J->list[k] : k];
+        tot_p += bi->parent_rows;
+        tot_c += bi->child_rows;
+        comp += (int64_t)bi->len;
+    }
+    int64_t bytes = J->verify_crc ? (comp >> 2) : 0;
+    if (J->dsink) {
+        bytes += (tot_p + tot_c) * 16;
+        return bytes;
+    }
+    int64_t p_w = 0, c_w = 0;
+    for (uint32_t i = 0; i < s->num_columns; i++) {
+        if (!mask_has(&J->exec_mask, i)) continue;
+        int64_t esz = (int64_t)out_elem_size(&s->columns[i]);
+        if (s->columns[i].axis) c_w += esz;
+        else p_w += esz;
+    }
+    if (J->out_gc && s->num_groups > 0) p_w += 8LL * s->num_groups;
+    bytes += tot_p * p_w + tot_c * c_w;
+    return bytes;
+}
+
 static int run_read_job(ReadJob *J, int32_t nthreads) {
-    run_pool_job(read_worker, J, J->b1 - J->b0, nthreads);
+    int64_t nblk = J->b1 - J->b0;
+    if (nblk <= 1 || nthreads == 1) {
+        read_worker(J);
+        return J->rc;
+    }
+    run_pool_job_work(read_worker, J, nblk, read_job_work_bytes(J), POOL_MIN_WORK_BYTES, nthreads);
     return J->rc;
 }
 
