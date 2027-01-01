@@ -1,6 +1,6 @@
 """One-shot `aura.port()` and byte-exact `aura.revert()` with SHA-256 verification.
 
-Implements the exact binary `source.revert` v1 attachment format documented in
+Implements the exact binary `source.revert` attachment format documented in
 `docs/port-revert.md` (wire-compatible with the Rust `aura port` / `aura revert` CLI).
 """
 
@@ -21,7 +21,8 @@ import numpy as np
 
 REVERT_ATTACHMENT = "source.revert"
 _SRVT_MAGIC = b"SRVT"
-_SRVT_VERSION = 1
+_SRVT_V1 = 1
+_SRVT_ACAN2 = 2  # of a columnar source: held to its ACAN2 hash, not ACAN1
 _FLAG_HAS_OUTER = 0x01
 _FLAG_CANONICAL_ONLY = 0x02
 
@@ -116,7 +117,7 @@ def _encode_envelope(
 ) -> bytes:
     out = bytearray()
     out.extend(_SRVT_MAGIC)
-    out.append(_SRVT_VERSION)
+    out.append(_SRVT_ACAN2 if canonical_only else _SRVT_V1)
     out.append(source_kind)
     out.append(outer_kind)
     flags = (
@@ -139,9 +140,10 @@ def _decode_envelope(data: bytes) -> dict[str, Any]:
     mv = memoryview(data)
     if len(mv) < 48 or bytes(mv[:4]) != _SRVT_MAGIC:
         raise ValueError("invalid source.revert magic")
-    if mv[4] != _SRVT_VERSION:
-        raise ValueError(f"unsupported source.revert version {mv[4]}")
     source_kind, outer_kind, flags = mv[5], mv[6], mv[7]
+    canonical = source_kind == KIND_COLUMNAR and flags & _FLAG_CANONICAL_ONLY
+    if mv[4] != _SRVT_V1 and not (mv[4] == _SRVT_ACAN2 and canonical):
+        raise ValueError(f"unsupported source.revert version {mv[4]} of kind {source_kind}")
     payload_sha256 = bytes(mv[8:40])
     payload_bytes = struct.unpack_from("<Q", mv, 40)[0]
     pos = 48
@@ -160,6 +162,7 @@ def _decode_envelope(data: bytes) -> dict[str, Any]:
     if pos != len(mv):
         raise ValueError("trailing bytes in source.revert")
     return {
+        "version": mv[4],
         "source_kind": source_kind,
         "outer_kind": outer_kind,
         "canonical_only": bool(flags & _FLAG_CANONICAL_ONLY),
@@ -360,7 +363,8 @@ def _hash_kv_meta(h: Any, meta: dict[bytes, bytes] | None) -> None:
 
 
 def canonical_content_hash(table: Any) -> bytes:
-    """Compute the `ACAN1` SHA-256 canonical content hash of a PyArrow Table."""
+    """Compute the `ACAN1` SHA-256 canonical content hash of a PyArrow Table: what files of `source.revert` version 1
+    record. `aura.content_hash` is the one of version 2."""
     import pyarrow as pa
 
     schema = table.schema
@@ -800,7 +804,7 @@ def _port_csv_py(payload: bytes, payload_sha: bytes, unwrap: dict[str, Any], aur
         recipe=bytes(rec),
         exceptions=bytes(exc),
     )
-    meta = _source_meta("tsv" if delim == ord("\t") else "csv", payload_sha, False, unwrap)
+    meta = _source_meta("tsv" if delim == ord("\t") else "csv", payload_sha, unwrap)
     tbl = pa.table(dict(zip(names, pa_cols)))
     aura_bytes = aura_mod.write_bytes(
         tbl,
@@ -928,7 +932,9 @@ def _port_columnar_py(
         if pa.types.is_nested(f.type):
             raise NotImplementedError(f"column {f.name!r} is {f.type}: aura.port() takes no nested columns; the `aura port` "
                                       "command takes lists of values and of structs of values")
-    acan = canonical_content_hash(tbl)
+    from .content_hash import content_hash
+
+    acan = content_hash(tbl)
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, tbl.schema):
         pass
@@ -954,7 +960,7 @@ def _port_columnar_py(
     )
     meta = {
         "source.kind": orig_fmt.encode("utf-8"),
-        "source.canonical_sha256": acan.hex().encode("ascii"),
+        "source.acan2_sha256": acan.hex().encode("ascii"),
         "source.orig_sha256": orig_sha.hex().encode("ascii"),
     }
     aura_bytes = aura_mod.write_bytes(
@@ -966,8 +972,8 @@ def _port_columnar_py(
     # Verify write-side canonical hash via read-back!
     back = aura_mod.read(aura_bytes, as_arrow=True)
     back = _restore_arrow_schema(back, tbl.schema)
-    if canonical_content_hash(back) != acan:
-        raise RuntimeError("columnar port write-side canonical hash mismatch")
+    if content_hash(back) != acan:
+        raise RuntimeError("columnar port write-side content hash mismatch")
     return aura_bytes, acan
 
 
@@ -987,7 +993,10 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from .content_hash import content_hash
+
     saved_schema = saved_acan = None
+    of = content_hash
     try:
         raw_att = aura_mod.read_attachment(aura_src, REVERT_ATTACHMENT)
         env = _decode_envelope(raw_att)
@@ -1001,6 +1010,7 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
                                           "`aura revert` command")
             saved_schema = pa.ipc.open_stream(io.BytesIO(schema_ipc)).schema
             saved_acan = env["payload_sha256"]
+            of = canonical_content_hash if env["version"] == _SRVT_V1 else content_hash
     except KeyError:
         pass
     tbl = aura_mod.read(aura_src, as_arrow=True)
@@ -1032,10 +1042,10 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
     else:
         raise ValueError(f"unsupported target format {target!r} (expected 'parquet' or 'vortex')")
 
-    got_acan = canonical_content_hash(check_tbl)
+    got_acan = of(check_tbl)
     if verify and saved_acan is not None and got_acan != saved_acan:
         raise RuntimeError(
-            f"canonical content hash mismatch on revert to {tgt}: "
+            f"content hash mismatch on revert to {tgt}: "
             f"expected {saved_acan.hex()}, got {got_acan.hex()}"
         )
     return out_bytes, {
@@ -1048,9 +1058,9 @@ def _revert_columnar_py(aura_src: Any, target: str, verify: bool, aura_mod: Any)
     }
 
 
-def _source_meta(kind_label: str, payload_sha: bytes, canonical_only: bool, unwrap: dict[str, Any]) -> dict[str, bytes]:
+def _source_meta(kind_label: str, payload_sha: bytes, unwrap: dict[str, Any]) -> dict[str, bytes]:
     m: dict[str, bytes] = {"source.kind": kind_label.encode("utf-8")}
-    m["source.canonical_sha256" if canonical_only else "source.sha256"] = payload_sha.hex().encode("ascii")
+    m["source.sha256"] = payload_sha.hex().encode("ascii")
     if unwrap["outer_kind"] != OUTER_NONE:
         m["source.outer"] = _OUTER_LABELS[unwrap["outer_kind"]].encode("ascii")
         if unwrap["outer_sha256"] is not None:
@@ -1121,7 +1131,7 @@ def _port_arrow_ipc_py(payload: bytes, payload_sha: bytes, unwrap: dict[str, Any
         recipe=bytes(rec),
         exceptions=bytes(exc),
     )
-    meta = _source_meta("arrow-ipc", payload_sha, False, unwrap)
+    meta = _source_meta("arrow-ipc", payload_sha, unwrap)
     aura_bytes = aura_mod.write_bytes(
         tbl,
         metadata={**(write_kw.get("metadata") or {}), **meta},
@@ -1396,8 +1406,8 @@ def port(
 
     Supports Tier 1 (CSV/TSV), Tier 2 (uncompressed Arrow IPC), Tier 3a (`.gz`/`.zst`/`.zip`
     wrappers with inner payload SHA-256 + outer archive SHA-256), and Tier 3b (Parquet / tparquet
-    / Vortex with `ACAN1` canonical content hash). For JSON/NDJSON and raw DBN, uses the same
-    `source.revert` v1 binary specification shared with the Rust `aura port` CLI.
+    / Vortex with the `ACAN2` hash of the table's content). For JSON/NDJSON and raw DBN, uses the same
+    `source.revert` binary specification shared with the Rust `aura port` CLI.
     """
     import aura as aura_mod
 
@@ -1470,7 +1480,7 @@ def revert(
     """Restore an `.aura` file's original payload from its `source.revert` attachment and verify SHA-256.
 
     Pass `to='parquet'` or `to='vortex'` for Tier 3b lossless schema/metadata-preserving export
-    verified via `ACAN1` canonical content hash.
+    verified via the recorded hash of the table's content.
     """
     import aura as aura_mod
 

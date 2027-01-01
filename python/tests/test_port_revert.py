@@ -157,9 +157,9 @@ def test_python_tier3_parquet_lossless_schema_and_metadata(tmp_path: Path) -> No
     aura_path = tmp_path / "quotes.aura"
     rep = aura.port(pq_path, aura_path)
     assert rep["verified"]
-    expected_can = aura.canonical_content_hash(tbl).hex()
+    expected_can = aura.content_hash(tbl).hex()
     assert rep["payload_sha256"] == expected_can
-    assert aura.info(aura_path)["metadata"]["source.canonical_sha256"] == expected_can.encode()
+    assert aura.info(aura_path)["metadata"]["source.acan2_sha256"] == expected_can.encode()
 
     # Revert without --to on columnar source fails cleanly with guidance
     with pytest.raises(ValueError, match="to='parquet'"):
@@ -172,6 +172,22 @@ def test_python_tier3_parquet_lossless_schema_and_metadata(tmp_path: Path) -> No
     got = pq.read_table(out_pq)
     assert got.schema.equals(schema, check_metadata=True)
     assert got.equals(tbl)
+
+
+def test_python_reverts_files_of_version_1(tmp_path: Path) -> None:
+    """A file whose `source.revert` holds the older hash, ACAN1; a version this package does not know is refused."""
+    old = Path(__file__).resolve().parents[2] / "tests" / "data" / "ported-parquet-b5d1695.aura"
+    rep = aura.revert(old, tmp_path / "back.parquet", to="parquet")
+    assert rep["verified"] and rep["sha256"].encode() == aura.info(old)["metadata"]["source.canonical_sha256"]
+    table = pq.read_table(tmp_path / "back.parquet")
+    assert rep["sha256"] == aura.canonical_content_hash(table).hex() != aura.content_hash(table).hex()
+    recipe = aura.read_attachment(old, "source.revert")
+    for version, kind in ((3, recipe[5]), (2, 1)):
+        newer = tmp_path / "newer.aura"
+        said = recipe[:4] + bytes([version, kind]) + recipe[6:]
+        aura.write(newer, table, attachments={"source.revert": said})
+        with pytest.raises(ValueError, match=f"unsupported source.revert version {version}"):
+            aura.revert(newer, to="parquet")
 
 
 def test_python_export_without_a_recorded_hash_is_not_verified(tmp_path: Path) -> None:
@@ -246,7 +262,8 @@ def test_cross_language_parquet(tmp_path: Path, name: str, options: dict) -> Non
     rust_aura, py_aura = tmp_path / "rust.aura", tmp_path / "py.aura"
     r = subprocess.run([cli, "port", str(src), str(rust_aura)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    assert aura.port(src, py_aura)["payload_sha256"] in r.stdout
+    assert aura.port(src, py_aura)["payload_sha256"] == aura.content_hash(src).hex()
+    assert aura.content_hash(src).hex() in r.stdout
     for ported in (rust_aura, py_aura):
         rust_back, py_back = tmp_path / "rust.parquet", tmp_path / "py.parquet"
         r = subprocess.run([cli, "revert", str(ported), str(rust_back), "--to", "parquet"], capture_output=True, text=True)
@@ -274,6 +291,7 @@ def test_cli_list_items_have_the_types_of_columns(tmp_path: Path, name: str, opt
                              "s": pa.ListArray.from_arrays([0, *ends], structs)}), src, row_group_size=7, **options)
     r = subprocess.run([cli, "port", str(src), str(out)], capture_output=True, text=True)
     assert "verified=true" in r.stdout, r.stderr
+    assert aura.content_hash(src).hex() in r.stdout  # both languages, two Parquet readers
     r = subprocess.run([cli, "revert", str(out), str(back), "--to", "parquet"], capture_output=True, text=True)
     assert "verified=true" in r.stdout, r.stderr
     got, want = pq.read_table(back), pq.read_table(src)
@@ -296,6 +314,8 @@ def test_cli_puts_footer_keys_back_in_the_footer(tmp_path: Path, lists: bool) ->
     assert pq.read_schema(src).metadata == {b"both": b"1"}  # all that Arrow says of the source
     assert pq.read_table(back).schema.equals(pq.read_table(src).schema, check_metadata=True)
     assert pq.ParquetFile(back).metadata.metadata[b"footer"] == b"2"
+    assert aura.content_hash(back) == aura.content_hash(src) != aura.content_hash(pq.read_table(src))
+    assert aura.content_hash(src).hex().encode() == aura.info(out)["metadata"]["source.acan2_sha256"]
     if not lists:  # the Python revert takes the file too, and has the keys in both places
         assert aura.revert(out, back, to="parquet")["verified"]
         assert pq.read_schema(back).metadata == {b"both": b"1", b"footer": b"2"}
