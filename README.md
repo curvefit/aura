@@ -11,7 +11,7 @@
 - **Writes at 286 MB/s** of Arrow data — 21.0x faster than Parquet zstd 19 (14 MB/s), 46.1x faster than tparquet (6 MB/s), 1.41x faster than Vortex compact (203 MB/s).
 - **Full reads 1.41x faster than Parquet zstd 19, 1.22x faster than tparquet** on one thread (1,052 vs 747 MB/s); **7.05x faster than Parquet zstd 19** on 1% time-window reads (11,158 vs 1,583 MB/s).
 - **Order-book decode 3.34x to 6.85x faster than DBN zstd 3** (34.2 to 54.7 vs 182.5 to 244.3 cycles/update) at 3.27x to 3.91x smaller file size (like-for-like compressed).
-- **In-memory order-book replay in 4.4 to 4.5 cycles/update** from Aura's 6–8 B/update replay arrays, against 23.1 to 37.0 cycles/update from 56 B/update raw DBN records, on 3 update books.
+- **Order-book replay in 4.4 to 4.5 cycles/update** batched (4.9 to 5.8 inline per-update) on already-decoded 6–8 B/update replay arrays (pure apply, no strategy; vs 23.1 to 37.0 on 56 B/update raw DBN); **38.9 to 48.9 cycles/update** one-pass end-to-end (compressed decode + replay, vs 184.4 to 242.3 for DBN zstd 3), on 3 update books.
 <!-- HEADLINE:END -->
 - **Delete your candle tables — synthesize any OHLCV timeframe on the fly:** store raw trades once at ~3–4 B/trade (102 MB Binance CSV → **4.73 MB** `.aura`, **21.6× smaller**) and build `100ms`, `1s`, `3s`, `7m`, `1h`, or `1d` bars straight from compressed bytes at up to **250–290M trades/s** — **5–8 ms** for a full day, **<1 ms** for a zoomed chart viewport, **8.3 ms** even from cold NVMe ([docs/ohlcv.md](docs/ohlcv.md)).
 - **Cold storage wins even against raw uncompressed DBN:** 3.0x to 3.9x faster end-to-end read + decode + replay from NVMe (54–97 ms vs 194–298 ms), and 8.8x to 14.3x faster from HDD (127–197 ms vs 1,122–2,625 ms).
@@ -24,7 +24,7 @@
 
 Aura is a columnar file format purpose-built for sequential market data: trades, quotes, L2 order books, bars, and metrics. Market data is dense with cross-column structure—prices sit on a tick grid, timestamps move forward, asks track just above bids, and order books update a few levels at a time. Formats that encode each column independently leave most of that compression and speed on the table. Aura's writer discovers these relationships automatically from the data and stores only the residuals in independent, CRC-32 checksummed, time-indexed blocks.
 
-An order book is stored as a book: each update is coded as a price-level number and size change, and each block starts with a full resting book seed so queries can jump straight into any timestamp without replaying from midnight. Reading returns **replay arrays** (6–8 bytes per update) that maintain best bid and ask after every update in 4.4–4.5 CPU cycles ([docs/replay.md](docs/replay.md)).
+An order book is stored as a book: each update is coded as a price-level number and size change, and each block starts with a full resting book seed so queries can jump straight into any timestamp without replaying from midnight. Reading returns **replay arrays** (6–8 bytes per update) whose book-update kernel runs in **4.4–4.5 cycles/update** batched (**4.9–5.8** inline per-update; **~7–15** with single-symbol strategy logic in RAM, or **38.9–48.9 cycles/update** one-pass end-to-end including compressed decode — still 4–5x faster than DBN zstd 3; [docs/replay.md](docs/replay.md)).
 
 The codec is a single dependency-free C11 file (`dist/aura.c`) with runtime-dispatched AVX2, AVX-512, NEON, and scalar kernels across Linux, macOS, and Windows. Python, Rust, C, DuckDB, Polars, and DataFusion integrations sit directly on top and produce identical bytes.
 
@@ -294,13 +294,13 @@ Measured with `bench/run.py` at commit `a04062d9` on AMD Ryzen 7 5800X 8-Core Pr
 | t12_lake_book_updates | 2.76 | 9.02 | 7.30 | 3.72 | 7.36 | 34.2 | 199.8 | 146.6 | 140.2 | 34.5 |
 | t19_bybit_book_updates | 1.95 | 7.03 | 5.11 | 2.70 | 5.51 | 54.7 | 182.5 | 396.8 | 167.3 | 69.6 |
 
-**Order books, in memory**: Aura's replay arrays against raw DBN records (DBN's in-memory form): bytes per update, and cycles per update to apply every update and have the best bid and ask after each.
+**Order books, in memory** *(already decoded, pure book-update kernel without file decode or strategy logic)*: Aura's replay arrays against raw DBN records (DBN's in-memory form): bytes per update, and cycles per update to apply every update into a hot buffer and have the best bid and ask after each.
 
-| Book | Aura bytes | DBN bytes | Aura replay | DBN replay, plain loop | DBN replay, optimised loop |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| t03_pub_l2 | 7.09 | 56.00 | 4.41 | 24.32 | 21.87 |
-| t12_lake_book_updates | 7.48 | 56.00 | 4.50 | 23.13 | 22.21 |
-| t19_bybit_book_updates | 8.49 | 56.00 | 4.49 | 37.01 | 30.58 |
+| Book | Aura bytes | DBN bytes | Aura batched | Aura inline | DBN plain loop | DBN optimised loop |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| t03_pub_l2 | 7.09 | 56.00 | 4.41 | 4.90 | 24.32 | 21.87 |
+| t12_lake_book_updates | 7.48 | 56.00 | 4.50 | 5.09 | 23.13 | 22.21 |
+| t19_bybit_book_updates | 8.49 | 56.00 | 4.49 | 5.78 | 37.01 | 30.58 |
 <!-- TABLES:END -->
 
 **Order books, end-to-end (compressed decode + replay, and cold storage):** wall milliseconds from real disk with page cache dropped (`bench/cold_read.py`, median of 5 cold runs), and one-pass compressed RAM cycles/update (`docs/performance.md` Section 8.1):
@@ -311,6 +311,7 @@ Measured with `bench/run.py` at commit `a04062d9` on AMD Ryzen 7 5800X 8-Core Pr
 | t12_lake_book_updates | **38.9–48.9** vs 184.4–198.1 | **54 ms** | 316 ms | 194 ms | 132 ms | **127 ms** | 555 ms | 1,122 ms |
 | t19_bybit_book_updates | **47.1–48.1** vs 188.3–198.6 | **97 ms** | 468 ms | 289 ms | 397 ms | **197 ms** | 728 ms | 2,321 ms |
 
+- **Practical replay costs in C/Rust:** the `4.4–4.5 cycles/update` figure above is the batched AVX2 book-update kernel alone (`aura_replay_book_rows` into a hot 4,096-row ring buffer on already-decoded RAM arrays). In practice: inline `aura_step` is **4.9–5.8 cycles/update**; single-symbol backtests with strategy logic (`aura_replay_book_messages` / `changes` / `at`) run **7.1–14.8 cycles/update** in RAM; 256 interleaved symbols run **25–33 cycles/update** (vs 40–48 for DBN); and a one-pass end-to-end compressed read + replay runs **38.9–48.9 cycles/update** from RAM or **58–73 cycles/update** from cold NVMe ([docs/replay.md](docs/replay.md), [docs/performance.md](docs/performance.md)).
 - **Like with like.** Compressed files are compared with compressed files (size, write speed, decode, and decode + replay); Aura's in-memory replay arrays are compared with raw DBN records (DBN's in-memory form); cold-disk runs compare real end-to-end I/O + decode + replay across both compressed and raw files.
 - **Unseen hold-out set (15 files, 93.9M rows).** Aura stays **2.13x smaller than Parquet zstd 19** (0.469x), **1.25x smaller than Vortex compact**, writes **15.9x faster than Parquet zstd 19** (286 vs 18 MB/s) and **31.8x faster than tparquet** (9 MB/s), and reads **1.67x faster than Parquet zstd 19** on one thread ([docs/benchmark-holdout.md](docs/benchmark-holdout.md)).
 - **The data & settings.** Public set in [bench/sets/public.json](bench/sets/public.json) (Binance, Bybit, Tardis.dev, Crypto Lake, NYSE TAQ, and others; [bench/datasets.md](bench/datasets.md)). Every file is read back and verified bit-for-bit against its source before timing ([bench/README.md](bench/README.md)).

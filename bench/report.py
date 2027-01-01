@@ -696,12 +696,22 @@ def readme_sections(files: dict, runs: dict) -> dict:
                         f"{min(d for _, d, _, _ in dec):.1f} to {max(d for _, d, _, _ in dec):.1f} cycles/update) at "
                         f"{_x(min(sz))} to {_x(max(sz))} smaller file size (like-for-like compressed).")
         rep = [(files[k]["book_columns"]["formats"]["aura"].get("replay_batched", {}).get("cycles"),
+                files[k]["book_columns"]["formats"]["aura"].get("replay_one_by_one", {}).get("cycles"),
                 files[k]["book_columns"]["formats"].get("dbn", {}).get("replay_batched", {}).get("cycles")) for k in books]
-        rep = [(a, d) for a, d in rep if a and d]
+        rep = [(a, o, d) for a, o, d in rep if a and d]
+        s4_a = [r["cycles"] for k in books for r in (files[k].get("scenarios") or {}).get("results", [])
+                if r.get("scenario") == "s4_one_pass" and r.get("format") in ("aura_whole", "aura_blocks") and r.get("cycles")]
+        s4_d = [r["cycles"] for k in books for r in (files[k].get("scenarios") or {}).get("results", [])
+                if r.get("scenario") == "s4_one_pass" and r.get("format") in ("dbn_zst_plain", "dbn_zst_optimised") and r.get("cycles")]
         if rep:
-            head.append(f"- **In-memory order-book replay in {min(a for a, _ in rep):.1f} to {max(a for a, _ in rep):.1f} cycles/update** "
-                        f"from Aura's 6–8 B/update replay arrays, against {min(d for _, d in rep):.1f} to "
-                        f"{max(d for _, d in rep):.1f} cycles/update from 56 B/update raw DBN records, on {len(rep)} update books.")
+            inline_vals = [o for _, o, _ in rep if o]
+            inline_txt = f" ({min(inline_vals):.1f} to {max(inline_vals):.1f} inline per-update)" if inline_vals else ""
+            e2e_txt = (f"; **{min(s4_a):.1f} to {max(s4_a):.1f} cycles/update** one-pass end-to-end (compressed decode + replay, "
+                       f"vs {min(s4_d):.1f} to {max(s4_d):.1f} for DBN zstd 3)") if s4_a and s4_d else ""
+            head.append(f"- **Order-book replay in {min(a for a, _, _ in rep):.1f} to {max(a for a, _, _ in rep):.1f} cycles/update** "
+                        f"batched{inline_txt} on already-decoded 6–8 B/update replay arrays (pure apply, no strategy; vs "
+                        f"{min(d for _, _, d in rep):.1f} to {max(d for _, _, d in rep):.1f} on 56 B/update raw DBN){e2e_txt}, "
+                        f"on {len(rep)} update books.")
     out = []
     env = [e for e, _, _ in runs.values()]
     if env:
@@ -744,15 +754,17 @@ def readme_sections(files: dict, runs: dict) -> dict:
             fm = files[k]["book_columns"]["formats"]
             out.append(f"| {lab[k]} | " + " | ".join(num(fm[f].get("size_bytes_per_update")) for f, _ in bf) + " | " +
                        " | ".join(num(fm[f].get("decode", {}).get("cycles"), 1) for f, _ in bf) + " |")
-        out += ["", "**Order books, in memory**: Aura's replay arrays against raw DBN records (DBN's in-memory form): bytes per "
-                "update, and cycles per update to apply every update and have the best bid and ask after each.", "",
-                "| Book | Aura bytes | DBN bytes | Aura replay | DBN replay, plain loop | DBN replay, optimised loop |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: |"]
+        out += ["", "**Order books, in memory** *(already decoded, pure book-update kernel without file decode or strategy logic)*: "
+                "Aura's replay arrays against raw DBN records (DBN's in-memory form): bytes per update, and cycles per update "
+                "to apply every update into a hot buffer and have the best bid and ask after each.", "",
+                "| Book | Aura bytes | DBN bytes | Aura batched | Aura inline | DBN plain loop | DBN optimised loop |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for k in books:
             fm = files[k]["book_columns"]["formats"]
             a, d = fm.get("aura", {}), fm.get("dbn", {})
             out.append(f"| {lab[k]} | {num(a.get('memory_bytes_per_update'))} | {num(d.get('memory_bytes_per_update'))} | "
-                       f"{num(a.get('replay_batched', {}).get('cycles'))} | {num(d.get('replay_batched', {}).get('cycles'))} | "
+                       f"{num(a.get('replay_batched', {}).get('cycles'))} | {num(a.get('replay_one_by_one', {}).get('cycles'))} | "
+                       f"{num(d.get('replay_batched', {}).get('cycles'))} | "
                        f"{num(d.get('replay_batched_optimised', {}).get('cycles'))} |")
         out.append("")
     return {"HEADLINE": "\n".join(head), "TABLES": "\n".join(out).rstrip("\n")}
