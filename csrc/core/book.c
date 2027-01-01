@@ -332,6 +332,24 @@ static int prev_walk_set(PrevWalk *w, const int64_t *r, int64_t n, int dir) {
     return 1;
 }
 
+/* Smallest j in [0, n] with j == n or (down ? R[j] < q : R[j] > q), galloping from index 0: in mode 3, runs
+   usually start at or right next to R[0], so galloping avoids O(log n) cold binary-search probes. */
+static inline int64_t prev_find_beyond(const int64_t *R, int64_t n, int64_t q, const int down) {
+    if (n <= 0 || (down ? R[0] < q : R[0] > q)) return 0;
+    int64_t lo = 0, step = 1;
+    while (lo + step < n && !(down ? R[lo + step] < q : R[lo + step] > q)) {
+        lo += step;
+        step <<= 1;
+    }
+    int64_t hi = lo + step < n ? lo + step : n;
+    lo++;
+    while (lo < hi) {
+        int64_t mid = lo + ((hi - lo) >> 1);
+        if (down ? R[mid] < q : R[mid] > q) hi = mid; else lo = mid + 1;
+    }
+    return lo;
+}
+
 /* G of mode 3 for the row after q: q's distance to the nearest previous level number strictly beyond it, else 1 */
 static inline int64_t prev_walk_gap(PrevWalk *w, int64_t q) {
     const int64_t *r = w->r;
@@ -340,15 +358,13 @@ static inline int64_t prev_walk_gap(PrevWalk *w, int64_t q) {
     int64_t j;
     if (w->started && (down ? q <= w->lastq : q >= w->lastq)) {
         j = w->j; /* q moved away from the best: the first number beyond it is not before the last one */
-    } else {
-        int64_t lo = 0, hi = n; /* the numbers beyond q are a suffix of r */
-        while (lo < hi) {
-            int64_t mid = lo + (hi - lo) / 2;
-            if (down ? r[mid] < q : r[mid] > q) hi = mid; else lo = mid + 1;
+        if (j < n && !(down ? r[j] < q : r[j] > q)) {
+            j++;
+            if (j < n && !(down ? r[j] < q : r[j] > q)) j += prev_find_beyond(r + j, n - j, q, down);
         }
-        j = lo;
+    } else {
+        j = prev_find_beyond(r, n, q, down);
     }
-    while (j < n && !(down ? r[j] < q : r[j] > q)) j++;
     w->j = j;
     w->lastq = q;
     w->started = 1;
@@ -416,15 +432,12 @@ static inline __attribute__((always_inline)) void prev_run(const int64_t *R, int
     for (int64_t k = 1; k < cnt; k++) {
         int64_t q = p[k - 1];
         if (!started || (down ? q > lastq : q < lastq)) {
-            int64_t lo = 0, hi = nR;
-            while (lo < hi) {
-                int64_t mid = lo + (hi - lo) / 2;
-                if (down ? R[mid] < q : R[mid] > q) hi = mid; else lo = mid + 1;
-            }
-            j = lo;
+            j = prev_find_beyond(R, nR, q, down);
             started = 1;
+        } else if (j < nR && (down ? R[j] >= q : R[j] <= q)) {
+            j++;
+            if (j < nR && (down ? R[j] >= q : R[j] <= q)) j += prev_find_beyond(R + j, nR - j, q, down);
         }
-        while (j < nR && (down ? R[j] >= q : R[j] <= q)) j++;
         if (strict && j < nR && r[k] == 0) {
             /* With R strictly ordered and zero residuals, each step lands on the next entry of R: copy the run. */
             int64_t rem = cnt - k < nR - j ? cnt - k : nR - j;
@@ -487,11 +500,18 @@ static inline int prev_rebuild_run(PrevState *st, int g, int dir, const int64_t 
     return 0;
 }
 
-/* Reader: the level numbers of a mode 3 block from its residuals (the inverse of book_res_prev); -2 without memory */
+/* Reader: the level numbers of a mode 3 block from its residuals (the inverse of book_res_prev); -2 without memory.
+   Uses caller-provided scratch when large enough for any run in the block (>= n_child) to avoid per-block malloc. */
 static int book_lvl_prev(const AuraSchema *s, const LevelLayout *L, const int64_t *res, int64_t *lvl,
-                         int64_t *const *gc, int64_t n_parent) {
+                         int64_t *const *gc, int64_t n_parent, int64_t n_child,
+                         int64_t *scratch, int64_t scratch_cap) {
     PrevState st;
     memset(&st, 0, sizeof(st));
+    const int use_scratch = scratch != NULL && scratch_cap >= n_child;
+    if (use_scratch) {
+        st.w.tmp = scratch;
+        st.w.tcap = scratch_cap;
+    }
     int dirs[AURA_MAX_GROUPS];
     for (int g = 0; g < s->num_groups; g++) { dirs[g] = book_dir(s, g); st.lead[g] = book_lead0(L, g, dirs[g]); }
     int64_t pos = 0;
@@ -499,10 +519,13 @@ static int book_lvl_prev(const AuraSchema *s, const LevelLayout *L, const int64_
         for (int g = 0; g < s->num_groups; g++) {
             int64_t cnt = gc[g][m];
             if (cnt <= 0) continue;
-            if (prev_rebuild_run(&st, g, dirs[g], res, lvl, pos, cnt) < 0) { free(st.w.tmp); return -2; }
+            if (prev_rebuild_run(&st, g, dirs[g], res, lvl, pos, cnt) < 0) {
+                if (!use_scratch) free(st.w.tmp);
+                return -2;
+            }
             pos += cnt;
         }
-    free(st.w.tmp);
+    if (!use_scratch) free(st.w.tmp);
     return 0;
 }
 

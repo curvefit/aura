@@ -1046,14 +1046,19 @@ AURA_STEP_FN_ void aura_step(AuraStep *s, uint32_t index, uint32_t size) {
     s->book[n] = size;
     s->bid_size = n == s->bid ? (int64_t)size : s->bid_size;
     s->ask_size = n == s->ask ? (int64_t)size : s->ask_size;
-    /* a row that rests below its side's best, or that empties it. The one compare also takes a row that empties a
-       level below the best (one that was not resting): its walk finds the same best. Sending those back with a
-       second test costs one more instruction on every row (measured), more than the walks it saves. */
+    /* a row that rests below its side's best, or that empties it. Checking `size` / `n == cur` inside the rare
+       branch adds zero instructions on the hot path and prevents empty-side (cur == levels) and below-best wipes
+       from scanning the whole side. */
     if (AURA_STEP_RARE_(n < cur + (size == 0))) {
-        const int64_t b = size ? n : aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
-        const int64_t q = (int64_t)s->book[b];
-        if (ask) { s->ask = b; s->ask_size = q; }
-        else { s->bid = b; s->bid_size = q; }
+        if (size) {
+            if (ask) { s->ask = n; s->ask_size = (int64_t)size; }
+            else { s->bid = n; s->bid_size = (int64_t)size; }
+        } else if (n == cur) {
+            const int64_t b = aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+            const int64_t q = (int64_t)s->book[b];
+            if (ask) { s->ask = b; s->ask_size = q; }
+            else { s->bid = b; s->bid_size = q; }
+        }
     }
 }
 /* The same without the sizes: bid_size and ask_size are not kept; the sizes at the bests are book[bid], book[ask] */
@@ -1063,9 +1068,14 @@ AURA_STEP_FN_ void aura_step_levels(AuraStep *s, uint32_t index, uint32_t size) 
     const int64_t cur = ask ? s->ask : s->bid;
     s->book[n] = size;
     if (AURA_STEP_RARE_(n < cur + (size == 0))) {
-        const int64_t b = size ? n : aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
-        if (ask) s->ask = b;
-        else s->bid = b;
+        if (size) {
+            if (ask) s->ask = n;
+            else s->bid = n;
+        } else if (n == cur) {
+            const int64_t b = aura_step_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+            if (ask) s->ask = b;
+            else s->bid = b;
+        }
     }
 }
 /* aura_step for a size_width 64 block (a size above 0 rests) */
@@ -1077,10 +1087,15 @@ AURA_STEP_FN_ void aura_step64(AuraStep64 *s, uint32_t index, int64_t size) {
     s->bid_size = n == s->bid ? size : s->bid_size;
     s->ask_size = n == s->ask ? size : s->ask_size;
     if (AURA_STEP_RARE_(n < cur + (size <= 0))) {
-        const int64_t b = size > 0 ? n : aura_step64_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
-        const int64_t q = s->book[b];
-        if (ask) { s->ask = b; s->ask_size = q; }
-        else { s->bid = b; s->bid_size = q; }
+        if (size > 0) {
+            if (ask) { s->ask = n; s->ask_size = size; }
+            else { s->bid = n; s->bid_size = size; }
+        } else if (n == cur) {
+            const int64_t b = aura_step64_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+            const int64_t q = s->book[b];
+            if (ask) { s->ask = b; s->ask_size = q; }
+            else { s->bid = b; s->bid_size = q; }
+        }
     }
 }
 AURA_STEP_FN_ void aura_step64_levels(AuraStep64 *s, uint32_t index, int64_t size) {
@@ -1089,9 +1104,14 @@ AURA_STEP_FN_ void aura_step64_levels(AuraStep64 *s, uint32_t index, int64_t siz
     const int64_t cur = ask ? s->ask : s->bid;
     s->book[n] = size;
     if (AURA_STEP_RARE_(n < cur + (size <= 0))) {
-        const int64_t b = size > 0 ? n : aura_step64_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
-        if (ask) s->ask = b;
-        else s->bid = b;
+        if (size > 0) {
+            if (ask) s->ask = n;
+            else s->bid = n;
+        } else if (n == cur) {
+            const int64_t b = aura_step64_walk_(s->book, n, ask ? s->levels : s->bid_levels, s->levels);
+            if (ask) s->ask = b;
+            else s->bid = b;
+        }
     }
 }
 
@@ -1152,10 +1172,15 @@ AURA_STEP_FN_ void aura_stepv(AuraStepV *s, uint32_t index, int rests, int64_t r
     s->bid_src = n == s->bid ? row : s->bid_src;
     s->ask_src = n == s->ask ? row : s->ask_src;
     if (AURA_STEP_RARE_(n < cur + !rests)) {
-        const int64_t b = rests ? n : aura_stepv_walk_(s->src, s->size, s->wide, n, ask ? s->levels : s->bid_levels, s->levels);
-        const int64_t q = (int64_t)s->src[b];
-        if (ask) { s->ask = b; s->ask_src = q; }
-        else { s->bid = b; s->bid_src = q; }
+        if (rests) {
+            if (ask) { s->ask = n; s->ask_src = row; }
+            else { s->bid = n; s->bid_src = row; }
+        } else if (n == cur) {
+            const int64_t b = aura_stepv_walk_(s->src, s->size, s->wide, n, ask ? s->levels : s->bid_levels, s->levels);
+            const int64_t q = (int64_t)s->src[b];
+            if (ask) { s->ask = b; s->ask_src = q; }
+            else { s->bid = b; s->bid_src = q; }
+        }
     }
 }
 /* Value j of block o at a source, widened (for code that does not know the block's widths; a loop that does reads

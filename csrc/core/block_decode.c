@@ -810,36 +810,63 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 ws->ladder_res = lp;
                 ws->ladder_cap = lneed;
             }
-            if (ws->lvl64_cap < lneed) {
-                int64_t *lp = (int64_t *)realloc(ws->lvl64, sizeof(int64_t) * (size_t)lneed);
+            const int use_fused = lay.mode == 2 && s->num_groups == 2 && book_dir(s, 0) < 0 &&
+                                  book_dir(s, 1) > 0 && lay.T < (1LL << 31);
+            const int64_t l64_need = use_fused ? ((lneed + 1) >> 1) : lneed;
+            if (ws->lvl64_cap < l64_need) {
+                int64_t *lp = (int64_t *)realloc(ws->lvl64, sizeof(int64_t) * (size_t)l64_need);
                 if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
                 ws->lvl64 = lp;
-                ws->lvl64_cap = lneed;
+                ws->lvl64_cap = l64_need;
             }
-            if (ws->idx_cap < lneed * 4) {
+            if ((use_fused || need_replay) && ws->idx_cap < lneed * 4) {
                 void *lp = realloc(ws->lvl_idx, (size_t)lneed * 4);
                 if (!lp) { rc = AURA_ERR_NOMEM; goto fail; }
                 ws->lvl_idx = lp;
-                uint8_t *gp = (uint8_t *)realloc(ws->lvl_grp, (size_t)lneed);
-                if (!gp) { rc = AURA_ERR_NOMEM; goto fail; }
-                ws->lvl_grp = gp;
                 ws->idx_cap = lneed * 4;
             }
             ladder_res = ws->ladder_res;
             if (DEC_LANE(&r, ladder_res, NULL, 0, nctx > 1 ? ctx_buf : NULL, nctx, n, NULL) < 0) goto fail;
             memset(ladder_res + n, 0, 8 * sizeof(int64_t));
-            if (lay.mode == 2 && need_replay && !px_needed && s->num_groups == 2 && book_dir(s, 0) < 0 &&
-                book_dir(s, 1) > 0 && lay.T < (1LL << 31)) {
-                /* a replay that reads no prices: the replay's index straight from the residuals, checked (lvl64 holds
-                   the running sums) */
-                if (book_lvl_fused(&lay, ladder_res, gc_local, n_parent, n, (uint32_t *)ws->lvl64, ws->lvl_idx, ws->lvl_grp) < 0) goto fail;
+            if (use_fused) {
+                /* mode-2 two-sided book: replay indices straight from residuals, validated & narrowed in 2 passes
+                   (lvl64 holds the 32-bit running sums); also unlocked for px_needed via mirrored level table */
+                if (book_lvl_fused(&lay, ladder_res, gc_local, n_parent, n, (uint32_t *)ws->lvl64, ws->lvl_idx) < 0) goto fail;
+                if (px_needed) {
+                    if (want_this && want_f64 && !needed_later && !(sl->column_flags & AURA_COL_EXCEPTIONS) &&
+                        sl->scale != 255 && !col_null[i] && lay.T > 0) {
+                        if (ws->tab_f64_cap < lay.T) {
+                            double *tp = (double *)realloc(ws->lvl_tab_f64, sizeof(double) * (size_t)lay.T);
+                            if (!tp) { rc = AURA_ERR_NOMEM; goto fail; }
+                            ws->lvl_tab_f64 = tp;
+                            ws->tab_f64_cap = lay.T;
+                        }
+                        emit_f64_strip(ws->lvl_tab, lay.T, sl->scale, ws->lvl_tab_f64, 0, 0);
+                        for (int64_t a = 0, b = lay.cnt[0] - 1; a < b; a++, b--) {
+                            double t = ws->lvl_tab_f64[a]; ws->lvl_tab_f64[a] = ws->lvl_tab_f64[b]; ws->lvl_tab_f64[b] = t;
+                        }
+                        book_prices_f64_idx(ws->lvl_tab_f64, ws->lvl_idx, lay.wide, n, (double *)out_cols[i].data + off);
+                        emit_nulls_col(NULL, n, &out_cols[i], off);
+                        col_emitted[i] = 1;
+                    } else {
+                        for (int64_t a = 0, b = lay.cnt[0] - 1; a < b; a++, b--) {
+                            int64_t t = ws->lvl_tab[a]; ws->lvl_tab[a] = ws->lvl_tab[b]; ws->lvl_tab[b] = t;
+                        }
+                        book_prices_idx(ws->lvl_tab, ws->lvl_idx, lay.wide, n, col_i64[i]);
+                        if (need_replay) {
+                            for (int64_t a = 0, b = lay.cnt[0] - 1; a < b; a++, b--) {
+                                int64_t t = ws->lvl_tab[a]; ws->lvl_tab[a] = ws->lvl_tab[b]; ws->lvl_tab[b] = t;
+                            }
+                        }
+                    }
+                }
             } else {
                 if (lay.mode == 2) {
                     book_lvl_lead(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent, n);
-                } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent) < 0) {
+                } else if (book_lvl_prev(s, &lay, ladder_res, ws->lvl64, gc_local, n_parent, n, ws->res_buf, ws->row_cap) < 0) {
                     rc = AURA_ERR_NOMEM; goto fail;
                 }
-                if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent, ws->lvl_grp,
+                if (book_lvl_check(s->num_groups, &lay, ws->lvl64, gc_local, n_parent,
                                    need_replay ? ws->lvl_idx : NULL) < 0)
                     goto fail;
                 if (px_needed) {
@@ -1239,9 +1266,17 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 ws->msg_rows = nb;
                 ws->mrows_cap = n_parent + 1;
             }
-            for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] = 0;
-            for (int g = 0; g < s->num_groups; g++)
-                for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] += gc_local[g][m];
+            if (s->num_groups == 2) {
+                int64_t *restrict mr = ws->msg_rows;
+                const int64_t *restrict g0 = gc_local[0], *restrict g1 = gc_local[1];
+                for (int64_t m = 0; m < n_parent; m++) mr[m] = g0[m] + g1[m];
+            } else if (s->num_groups == 1) {
+                memcpy(ws->msg_rows, gc_local[0], sizeof(int64_t) * (size_t)n_parent);
+            } else {
+                memset(ws->msg_rows, 0, sizeof(int64_t) * (size_t)n_parent);
+                for (int g = 0; g < s->num_groups; g++)
+                    for (int64_t m = 0; m < n_parent; m++) ws->msg_rows[m] += gc_local[g][m];
+            }
             J.mrows = ws->msg_rows;
             const int64_t *snapv = (snap_column >= 0 && col_i64[snap_column]) ? col_i64[snap_column] : NULL;
             for (int64_t m = 0; snapv && m < n_parent && !J.snap; m++)
@@ -1299,12 +1334,22 @@ static int decode_block(const AuraSchema *s, const int64_t *str_counts, WorkerSc
                 J.sout[sc] = keep_state_col[sc] ? col_i64[state_columns[sc]] : NULL;
             }
             if (!J.sres[0]) goto fail;
-            if (book_replay(&J) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
             if (depth_view && dsink->as_float) {
                 int px_scale = s->columns[ladder_column].scale, qty_scale = s->columns[state_columns[0]].scale;
-                book_view_f64(dsink, p_row0, n_parent, P10D[px_scale <= 22 ? px_scale : 0],
-                              P10D[qty_scale <= 22 ? qty_scale : 0]);
+                uint8_t eff_px = (uint8_t)(px_scale <= 22 ? px_scale : 0);
+                J.qty_scale = (uint8_t)(qty_scale <= 22 ? qty_scale : 0);
+                if (lay.T > 0) {
+                    if (ws->tab_f64_cap < lay.T) {
+                        double *tp = (double *)realloc(ws->lvl_tab_f64, sizeof(double) * (size_t)lay.T);
+                        if (!tp) { rc = AURA_ERR_NOMEM; goto fail; }
+                        ws->lvl_tab_f64 = tp;
+                        ws->tab_f64_cap = lay.T;
+                    }
+                    book_f64_from_i64(ws->lvl_tab, lay.T, eff_px, ws->lvl_tab_f64);
+                    J.tab_f64 = ws->lvl_tab_f64;
+                }
             }
+            if (book_replay(&J) < 0) { rc = AURA_ERR_NOMEM; goto fail; }
             if (out_cols) {
                 for (int sc = 0; sc < n_state_cols; sc++) {
                     uint32_t sidx = (uint32_t)state_columns[sc];
