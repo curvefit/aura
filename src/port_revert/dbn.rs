@@ -10,7 +10,7 @@ use crate::read::File;
 
 use super::{
     read_bytes, read_u8, read_uv, write_aura_with_revert, write_bytes, write_uv, PortOptions,
-    RevertEnvelope, SourceKind, Unwrapped, SRVT_V1,
+    RevertEnvelope, SourceKind, Unwrapped,
 };
 
 const DBN_LAYOUT_TRADES: u8 = 1; // rtype 0x00, 48 bytes (+8 if ts_out)
@@ -535,7 +535,6 @@ pub(crate) fn port_dbn(
 
     let batch = Batch::new(batch_cols)?;
     let env = RevertEnvelope {
-        version: SRVT_V1,
         source_kind: SourceKind::Dbn,
         outer_kind: unwrapped.outer_kind,
         canonical_only: false,

@@ -14,7 +14,7 @@ Usage: aura <command> [options]
 Commands:
   info <file>                  Columns, rows, blocks, time range, size and metadata
   verify <file>                Check every CRC and decode every block
-  verify <file> --against <source> [--threads N]
+  verify <file> --against <source> [--require-same-file] [--threads N]
                                Also restore the source and compare it with <source>; nothing is written
                                ('aura verify --help' says what that proves)
   head <file> [-n N]           Print the first N rows (default 10) as tab-separated text
@@ -120,7 +120,7 @@ row groups, statistics and the writer's name. 'aura verify <in.aura> --against <
 
 const VERIFY_HELP: &str = "\
 Usage: aura verify <file>
-       aura verify <file> --against <source> [--threads N]
+       aura verify <file> --against <source> [--require-same-file] [--threads N]
 
 Check every CRC and decode every block. With --against, also restore the source in memory and compare it with the file
 <source>, which is read once, front to back; nothing is written. 'error:' and exit status 1 when anything differs.
@@ -133,7 +133,9 @@ What 'verified=true' proves then:
   and schema metadata and where its keys are; and the table has the hash that the port recorded, so a later
   'aura revert' accepts it. It does not prove the bytes of the Parquet file, which are not kept: its codec,
   encodings, pages, row groups, statistics and the writer's name.
-'same_file=true' says that <source> is, by its SHA-256, the very file that was ported.
+'same_file=true' says that <source> is, by its SHA-256, the very file that was ported. 'same_file=false', with a warning,
+says that it is another file with the same content. With --require-same-file that is an error, exit status 1: for a
+caller that deletes <source>, or that means this file and no other.
 
 Both files are read by this program: an independent reader (for Parquet, aura.content_hash of the Python package, which
 reads with pyarrow) gives the hash that this prints without a word of it.";
@@ -894,15 +896,18 @@ fn time_text(v: aura::TimeValue) -> String {
     }
 }
 
-/// `aura verify <file> [--against <source> [--threads N]]`
+/// `aura verify <file> [--against <source> [--require-same-file] [--threads N]]`
 fn verify_cmd(args: &[OsString]) -> CliResult {
     let (mut files, mut source, mut threads) = (Vec::new(), None, None);
+    let mut same_file = false;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--against" {
             i += 1;
             let v = args.get(i);
             source = Some(v.ok_or_else(|| usage_error("--against needs the source file"))?);
+        } else if args[i] == "--require-same-file" {
+            same_file = true;
         } else if args[i] == "--threads" {
             i += 1;
             threads = Some(thread_option(args.get(i))?);
@@ -913,8 +918,10 @@ fn verify_cmd(args: &[OsString]) -> CliResult {
     }
     let path = one_file(&files, "verify")?;
     match source {
-        Some(source) => verify_against(&path, Path::new(source), threads.unwrap_or(0)),
-        None if threads.is_some() => Err(usage_error("--threads goes with --against")),
+        Some(source) => verify_against(&path, Path::new(source), same_file, threads.unwrap_or(0)),
+        None if threads.is_some() || same_file => Err(usage_error(
+            "--threads and --require-same-file go with --against",
+        )),
         None => verify(&path),
     }
 }
@@ -975,7 +982,7 @@ fn proved(rep: &aura::CheckReport) -> &'static str {
     }
 }
 
-fn verify_against(path: &Path, source: &Path, threads: usize) -> CliResult {
+fn verify_against(path: &Path, source: &Path, same_file: bool, threads: usize) -> CliResult {
     verify_attachments(&File::open(path)?, path)?;
     let rep = aura::check_file(path, Some(source), threads).map_err(|e| {
         cli_err(format!(
@@ -984,6 +991,17 @@ fn verify_against(path: &Path, source: &Path, threads: usize) -> CliResult {
             source.display()
         ))
     })?;
+    if rep.same_file != Some(true) {
+        let other = format!(
+            "'{}' is not the file that was ported: it has another SHA-256 than the one recorded in '{}'",
+            source.display(),
+            path.display()
+        );
+        if same_file {
+            return Err(cli_err(format!("{other} (--require-same-file)")));
+        }
+        eprintln!("warning: {other}; it is another file with the same content");
+    }
     print_out(&format!(
         "checked {} against {} (kind={}, rows={}, sha256={}, same_file={}, verified=true)\n{}",
         path.display(),

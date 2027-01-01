@@ -1248,6 +1248,16 @@ mod parquet_files {
             assert!(!ok && said.contains(says), "{what}: {said}");
             assert!(!said.contains("verified=true"), "{what}: {said}");
         }
+        // another file with the same table: said aloud, and an error for who asks for the file itself
+        let strict = |name: &str| aura(&["verify", &out, "--against", name, "--require-same-file"]);
+        ok_line(&strict(&src));
+        let (ok, said) = strict(&other);
+        assert!(
+            !ok && said.contains("is not the file that was ported"),
+            "{said}"
+        );
+        assert!(!said.contains("verified=true"), "{said}");
+        assert!(same(&other).contains("warning: ") && !same(&src).contains("warning"));
         // files cut short: the source, then the ported one
         let cut = path("cut.parquet", &source[..source.len() / 2]);
         assert!(!aura(&["verify", &out, "--against", &cut]).0);
@@ -1267,10 +1277,84 @@ mod parquet_files {
             &["revert", &out, "--check", "--no-verify"],
             &["verify", &out, "--threads", "2"],
             &["verify", &out, "--against"],
+            &["verify", &out, "--require-same-file"],
+            // onto itself
+            &["port", &src, &src],
+            &["revert", &out, &out, "--to", "parquet"],
         ] {
             assert!(!aura(args).0, "{args:?}");
         }
+        assert_eq!(std::fs::read(&out).unwrap(), ported);
         assert_eq!(std::fs::read(&src).unwrap(), source);
+    }
+
+    /// A source whose texts hold the same bytes and end elsewhere, as a column and inside lists, with a recorded hash of
+    /// either kind
+    #[test]
+    fn texts_that_end_elsewhere_are_another_source() {
+        let dir = Dir::new("ends");
+        let flat = |texts: &[&str]| Arc::new(StringArray::from(texts.to_vec())) as ArrayRef;
+        let lists = |texts: &[&str]| {
+            let mut b = ListBuilder::new(StringBuilder::new());
+            for two in texts.chunks(2) {
+                two.iter().for_each(|t| b.values().append_value(t));
+                b.append(true);
+            }
+            Arc::new(b.finish()) as ArrayRef
+        };
+        let file = |name: &str, a: ArrayRef| {
+            let batch = RecordBatch::try_from_iter([("sym", a)]).unwrap();
+            std::fs::write(dir.path(name), parquet_of(&batch, None)).unwrap();
+            dir.path(name)
+        };
+        let (one, two) = (["AB", "C", "DE", ""], ["A", "BCD", "", "E"]);
+        for (a, b) in [(flat(&one), flat(&two)), (lists(&one), lists(&two))] {
+            let (src, other) = (file("a.parquet", a), file("b.parquet", b));
+            let out = dir.path("a.aura");
+            ok_line(&aura(&["port", &src, &out, "--no-ts"]));
+            ok_line(&aura(&[
+                "verify",
+                &out,
+                "--against",
+                &src,
+                "--require-same-file",
+            ]));
+            let (ok, said) = aura(&["verify", &out, "--against", &other]);
+            assert!(!ok && !said.contains("verified=true"), "{said}");
+        }
+        // a file of an older release, which holds the other hash
+        let old = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/ported-parquet-b5d1695.aura"
+        );
+        let back = dir.path("old.parquet");
+        ok_line(&aura(&["revert", old, &back, "--to", "parquet"]));
+        ok_line(&aura(&["verify", old, "--against", &back]));
+    }
+
+    /// An older release decodes the attachment as version 1 and meets a type it refuses, whose name says why: one that
+    /// it could not decode `aura` 1.0.0 would pass over
+    #[test]
+    fn an_older_release_is_told_that_it_cannot_revert() {
+        let dir = Dir::new("notice");
+        let src = dir.path("t.parquet");
+        std::fs::write(&src, parquet_of(&table(10), None)).unwrap();
+        ok_line(&aura(&["port", &src, &dir.path("t.aura")]));
+        let file = aura::File::open(dir.path("t.aura")).unwrap();
+        let raw = file.read_attachment("source.revert").unwrap();
+        assert_eq!(&raw[..8], b"SRVT\x01\x06\x00\x02");
+        // the recipe: its length, the format's name, the source's hash and length, a schema
+        let at = raw.windows(7).position(|w| w == b"parquet").unwrap() + 7 + 40;
+        let (mut len, mut shift, mut p) = (0usize, 0, at);
+        while shift == 0 || raw[p - 1] >= 0x80 {
+            len |= usize::from(raw[p] & 0x7f) << shift;
+            (p, shift) = (p + 1, shift + 7);
+        }
+        let ipc = std::io::Cursor::new(&raw[p..p + len]);
+        let schema = arrow_ipc::reader::StreamReader::try_new(ipc, None).unwrap();
+        let field = schema.schema().field(0).data_type().clone();
+        assert!(matches!(field, DataType::Struct(_)), "{field:?}");
+        assert!(format!("{field:?}").contains("revert this file with that one"));
     }
 
     fn ok_line((ok, said): &(bool, String)) -> String {

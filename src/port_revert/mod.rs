@@ -30,11 +30,7 @@ use crate::writer::{AttachmentCodec, WriteOptions, Writer};
 pub const REVERT_ATTACHMENT_NAME: &str = "source.revert";
 
 const SRVT_MAGIC: &[u8; 4] = b"SRVT";
-/// The attachment's first version, which every kind but [`SourceKind::Columnar`] is written with: a columnar source is
-/// held to its `ACAN1` hash.
-const SRVT_V1: u8 = 1;
-/// A columnar source that is held to its `ACAN2` hash; all else is as in version 1.
-const SRVT_ACAN2: u8 = 2;
+const SRVT_VERSION: u8 = 1;
 const FLAG_HAS_OUTER: u8 = 0x01;
 const FLAG_CANONICAL_ONLY: u8 = 0x02;
 
@@ -218,7 +214,7 @@ pub struct RevertReport {
     /// Outer wrapper recorded when the file was ported.
     pub outer_kind: OuterKind,
     /// SHA-256 of the restored payload, or for Tier 3b the hash of the table's content that the file records: `ACAN2`,
-    /// `ACAN1` in a file of `source.revert` version 1.
+    /// `ACAN1` in a file whose recipe is of version 1.
     pub sha256: [u8; 32],
     /// Byte length of the restored file.
     pub bytes_written: u64,
@@ -244,6 +240,17 @@ impl ThreadLimit {
 impl Drop for ThreadLimit {
     fn drop(&mut self) {
         unsafe { crate::ffi::aura_set_threads(self.0) };
+    }
+}
+
+/// A port or a revert onto its own input would put a file that cannot be had back in the place of it.
+fn refuse_itself(input: &Path, output: &Path) -> Result<()> {
+    match (fs::canonicalize(input), fs::canonicalize(output)) {
+        (Ok(a), Ok(b)) if a == b => Err(Error::custom(format!(
+            "the output '{}' is the input itself",
+            output.display()
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -531,7 +538,6 @@ pub(crate) fn read_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]
 /// Parsed `source.revert` attachment envelope.
 #[derive(Debug, Clone)]
 pub(crate) struct RevertEnvelope {
-    pub version: u8,
     pub source_kind: SourceKind,
     pub outer_kind: OuterKind,
     pub canonical_only: bool,
@@ -548,7 +554,7 @@ impl RevertEnvelope {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.recipe.len() + self.exceptions.len());
         out.extend_from_slice(SRVT_MAGIC);
-        out.push(self.version);
+        out.push(SRVT_VERSION);
         out.push(self.source_kind as u8);
         out.push(self.outer_kind as u8);
         let mut flags = 0u8;
@@ -581,9 +587,9 @@ impl RevertEnvelope {
             ));
         }
         let ver = data[4];
-        if ver != SRVT_V1 && ver != SRVT_ACAN2 {
+        if ver != SRVT_VERSION {
             return Err(Error::custom(format!(
-                "unsupported source.revert schema version {ver} (expected {SRVT_V1} or {SRVT_ACAN2})"
+                "unsupported source.revert schema version {ver} (expected {SRVT_VERSION})"
             )));
         }
         let source_kind = SourceKind::from_u8(data[5])?;
@@ -626,17 +632,10 @@ impl RevertEnvelope {
         if pos != data.len() {
             return Err(Error::custom("trailing bytes in source.revert attachment"));
         }
-        let canonical_only = (flags & FLAG_CANONICAL_ONLY) != 0;
-        if ver == SRVT_ACAN2 && !(canonical_only && source_kind == SourceKind::Columnar) {
-            return Err(Error::custom(
-                "source.revert version 2 is for a columnar source and its hash",
-            ));
-        }
         Ok(Self {
-            version: ver,
             source_kind,
             outer_kind,
-            canonical_only,
+            canonical_only: (flags & FLAG_CANONICAL_ONLY) != 0,
             payload_sha256,
             payload_bytes,
             outer_sha256,
@@ -1085,6 +1084,7 @@ pub fn port_file(
 ) -> Result<PortReport> {
     let input = input.as_ref();
     let output = output.as_ref();
+    refuse_itself(input, output)?;
     // The output lands only when it is complete and checked.
     let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
@@ -1267,6 +1267,7 @@ pub fn revert_file(
 ) -> Result<RevertReport> {
     let input = input.as_ref();
     let output = output.as_ref();
+    refuse_itself(input, output)?;
     let file = File::open(input)?;
     let temp = TempFile::beside(output);
     #[cfg(feature = "parquet")]
@@ -1317,7 +1318,7 @@ pub struct CheckReport {
 ///   row in its order is the same there, floats bit for bit. The bytes of the Parquet file (its codec, encodings, pages,
 ///   row groups, statistics and writer's name) are not kept by a port and not compared.
 ///
-/// A Parquet source and the `.aura` file are each read once, front to back (a file of `source.revert` version 1 a
+/// A Parquet source and the `.aura` file are each read once, front to back (a file with a recipe of version 1 a
 /// second time, column by column), in memory bounded by the source's row groups and the file's blocks. The other kinds
 /// are held in memory.
 pub fn check_file(

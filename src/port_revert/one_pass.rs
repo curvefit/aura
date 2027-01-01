@@ -8,7 +8,9 @@ use std::cell::Cell;
 use std::sync::{mpsc, Arc};
 use std::thread::Scope;
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{ByteArrayType, LargeBinaryType, LargeUtf8Type};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::{Buf, Bytes};
 use parquet::errors::ParquetError;
@@ -376,15 +378,15 @@ impl Compared {
             return Err(Error::custom("the tables have different columns"));
         }
         for (c, name) in self.names.iter().enumerate() {
-            let (a, b) = (a.column(c).to_data(), b.column(c).to_data());
-            if a == b {
+            let (a, b) = (a.column(c), b.column(c));
+            if same_values(a, b) {
                 continue;
             }
             // the first row that differs: the rows before `same` do not, one of the `n` after it does
             let (mut same, mut n) = (0, a.len());
             while n > 1 {
                 let half = n / 2;
-                if a.slice(same, half) == b.slice(same, half) {
+                if same_values(&a.slice(same, half), &b.slice(same, half)) {
                     same += half;
                     n -= half;
                 } else {
@@ -398,6 +400,22 @@ impl Compared {
         }
         Ok(())
     }
+}
+
+/// Arrow's `==` of two arrays, and for texts where each of them ends: of texts without nulls it compares only all their
+/// bytes in one piece. Texts inside lists and structs are left to the hash of the whole table.
+fn same_values(a: &ArrayRef, b: &ArrayRef) -> bool {
+    fn same_lengths<T: ByteArrayType<Offset = i64>>(a: &ArrayRef, b: &ArrayRef) -> bool {
+        let (a, b) = (a.as_bytes::<T>().offsets(), b.as_bytes::<T>().offsets());
+        a.lengths().eq(b.lengths())
+    }
+    a == b
+        && (a.null_count() > 0
+            || match a.data_type() {
+                DataType::LargeUtf8 => same_lengths::<LargeUtf8Type>(a, b),
+                DataType::LargeBinary => same_lengths::<LargeBinaryType>(a, b),
+                _ => true,
+            })
 }
 
 /// Make sure there are rows in `held`, unless the stream is at its end.
@@ -735,6 +753,28 @@ mod tests {
         let compared = Compared::new(&one.schema()).run(cut(&one, sizes.0), cut(&other, sizes.1));
         let e = compared.unwrap_err().to_string();
         assert!(e.contains("column 'l' differs in row 77"), "{e}");
+    }
+
+    /// The same bytes cut into other texts are another column, which Arrow's comparison of texts without nulls passes
+    #[test]
+    fn a_text_that_ends_elsewhere_differs() {
+        let of = |texts: &[&str], binary: bool| {
+            let bytes = texts.iter().map(|t| t.as_bytes());
+            let a: ArrayRef = match binary {
+                true => Arc::new(arrow_array::LargeBinaryArray::from_iter_values(bytes)),
+                false => Arc::new(arrow_array::LargeStringArray::from(texts.to_vec())),
+            };
+            RecordBatch::try_from_iter([("s", a)]).unwrap()
+        };
+        for binary in [false, true] {
+            let a = of(&["x", "AB", "C", "DE"], binary);
+            let b = of(&["x", "A", "BCD", "E"], binary);
+            assert!(a == b, "Arrow tells them apart now: same_values has no use");
+            let run = |b| Compared::new(&a.schema()).run(cut(&a, &[4]), cut(b, &[4]));
+            assert_eq!(run(&a).unwrap().0, 4);
+            let e = run(&b).unwrap_err().to_string();
+            assert!(e.contains("column 's' differs in row 1"), "{e}");
+        }
     }
 
     /// A dictionary's order flag is not part of Arrow's comparison of fields

@@ -14,30 +14,41 @@ Normal readers skip the attachment section entirely with zero open-time overhead
 | **Tier 3a** | Compressed wrappers: `.csv.gz`, `.tsv.gz`, `.json.gz`, `.ndjson.gz`, `.csv.zst`, `.tsv.zst`, `.json.zst`, `.ndjson.zst`, `.dbn.zst`, `.zip` | Byte-exact reconstruction of the inner payload; outer archive SHA-256 recorded in metadata and attachment | SHA-256 of inner payload (asserted on write & revert); outer archive SHA-256 stored in `source.outer_sha256` |
 | **Tier 3b** | Columnar formats: Parquet, `tparquet`, Vortex | Lossless schema- and metadata-preserving export via `aura revert --to parquet\|vortex` | Content hash (`ACAN2`, in files of version 1 `ACAN1`; both SHA-256) over logical schema, metadata, validity bitmaps, lengths and values |
 
-## `source.revert` Attachment Schema (versions 1 and 2)
+## `source.revert` Attachment Schema
 
 The attachment is stored under the exact name `source.revert` with codec `AURA_ATTACH_AUTO`
 (typically compressed with Aura's native chunked rANS coder). All multi-byte integers are
 little-endian; `uv` denotes an unsigned LEB128 varint.
 
-Version 2 differs from version 1 in one thing: `payload_sha256` of a columnar source (kind 6) is its `ACAN2` hash and not
-its `ACAN1` hash, so that a port and a check read their files once, front to back. Every other kind is still written as
-version 1, and a version 2 of another kind, or without `canonical_hash_only`, is refused. Which release reverts what:
+The envelope has one version, 1. The recipe of a columnar source (kind 6) has two, and a file has the second when
+`exceptions_bytes` is not empty:
 
-| File | `aura` 1.0.0 | later releases |
+| | version 1 | version 2 |
 | --- | --- | --- |
-| Ported from CSV, JSON, DBN, Arrow IPC (version 1) | reverts | reverts |
-| Ported from Parquet / Vortex, version 1 (`ACAN1`) | reverts | reverts, and holds the table to its `ACAN1` hash |
-| Ported from Parquet / Vortex, version 2 (`ACAN2`) | reads the table; the revert is refused with `unsupported source.revert schema version 2` | reverts |
+| `payload_sha256` | the table's `ACAN1` hash | its `ACAN2` hash, so that a port and a check read their files once, front to back |
+| `recipe_bytes` | the recipe (Kind 6 below) | a notice for the releases that know only version 1 |
+| `exceptions_bytes` | empty | the recipe, with the same layout |
 
-The table of a `.aura` file is the same in both: the attachment is no part of it, and the version byte of the file does
-not depend on it.
+The notice has the layout of a recipe up to the schema. Its schema has one field, of a struct type with one field of type
+`null` and the name `ported by a later release of aura: revert this file with that one`. A reader of version 2 passes
+over it. It is there because `aura` 1.0.0 takes an attachment that it cannot decode for none, exports the table without
+a check and says `verified=true`; this one it decodes, and then refuses the type, with its name in the error. The hash
+would not match either.
+
+| File | reverted by `aura` 1.0.0 | by later releases |
+| --- | --- | --- |
+| Ported from CSV, JSON, DBN, Arrow IPC | yes | yes |
+| Ported from Parquet / Vortex, recipe version 1 | yes | yes, held to its `ACAN1` hash |
+| Ported from Parquet / Vortex, recipe version 2 | no: the error has the notice in it, and no file is written | yes |
+
+The table of a `.aura` file reads in both: the attachment is no part of it, and the version byte of the file does not
+depend on it.
 
 ### Envelope
 
 ```
 0..4      magic            "SRVT" (0x53 0x52 0x56 0x54)
-4         schema_ver       u8 = 1, or 2 for source_kind == 6 with an ACAN2 hash
+4         schema_ver       u8 = 1
 5         source_kind      u8:
                              1 = CSV / TSV
                              2 = JSON / NDJSON (flat records)
@@ -54,7 +65,7 @@ not depend on it.
                              bit 0 (0x01): has_outer_meta (set iff outer_kind != 0)
                              bit 1 (0x02): canonical_hash_only (set for source_kind == 6)
                              bits 2..7: reserved (must be 0)
-8..40     payload_sha256   [u8; 32] (exact inner payload SHA-256 for kinds 1..5; for kind 6 the ACAN1 hash in version 1, the ACAN2 hash in version 2)
+8..40     payload_sha256   [u8; 32] (exact inner payload SHA-256 for kinds 1..5; for kind 6 the ACAN1 hash, or the ACAN2 hash with a recipe of version 2)
 40..48    payload_bytes    u64 (inner payload byte length for kinds 1..5; 0 for kind 6)
 ```
 
@@ -292,7 +303,7 @@ right for a source without an embedded schema: Arrow takes the footer's keys for
 
 The other columns of the source are the parent columns of the file ("Parquet: list columns" below).
 
-**Exceptions:** empty (`0` bytes).
+**Exceptions:** empty (`0` bytes) in version 1; the recipe in version 2, where the recipe's place has the notice (see above).
 
 ### Content Hashes of a Table (`ACAN1` and `ACAN2`)
 
@@ -434,8 +445,11 @@ row that differ.
 | Parquet | the table with the recorded hash comes back out of Parquet files in memory, with the saved Arrow schema and its metadata keys in the saved places | the same, and that every value, null, list and row, in order, the Arrow schema and the places of the metadata keys are those of `SOURCE` |
 
 - Every CRC the restored rows depend on is checked; `verify` checks those of the other attachments too.
-- `same_file=true` says that the SHA-256 and the length of `SOURCE` are those of the file that was ported. With `false`,
-  `SOURCE` has the same table in another file (or, for a payload, in another archive).
+- `same_file=true` says that the SHA-256 and the length of `SOURCE` are those of the file that was ported. With `false`, and
+  a warning, `SOURCE` is another file with the same table (or, for a payload, in another archive). With
+  `--require-same-file` that is an error, exit status 1: a program that deletes `SOURCE` next should pass it.
+- The rows are compared one by one, which finds the row and the column to name, and the `ACAN2` hash of `SOURCE`, made in the
+  same pass, must be that of the restored table.
 - For a Parquet source neither proves, nor does any revert, that the Parquet file comes back byte for byte: its codec,
   encodings, pages, row groups, statistics, writer's name and the entry order of its dictionaries are not kept.
 - Source and restored table are read by one Parquet reader, Rust's. What it would misread it misreads on both sides, in the
@@ -540,6 +554,8 @@ its own (a Parquet file of 3.7 MB), took 2.3 GB.
 What still grows with the data:
 
 - some tens of bytes for every distinct value of a text column;
+- in `revert --check` and `verify --against`, which write no scratch file, the distinct values of the text columns
+  themselves: 330 MB of distinct text took 600 MB;
 - a single value, several times its size;
 - a block of a file written before blocks ended with their text;
 - a Parquet file inside a `.gz`, `.zst` or `.zip`, `port_bytes`, `revert_bytes`, the export of an order book that was

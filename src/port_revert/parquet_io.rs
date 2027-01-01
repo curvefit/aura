@@ -6,7 +6,7 @@
 //! and the values are: rows move in batches of about [`BATCH_BYTES`], the core ends a block with its text
 //! (`aura_set_text_memory`) and keeps a large dictionary in a file beside the output.
 //!
-//! Files of version 1 of `source.revert` are still held to `ACAN1`. That hash wants a column's whole validity bitmap
+//! Files with a recipe of version 1 are still held to `ACAN1`. That hash wants a column's whole validity bitmap
 //! before its values, so the table is read column by column, twice for a column with nulls.
 //!
 //! Inside, every column has its *wide* type ([`wide_type`]): text with 64-bit offsets, and a dictionary column as
@@ -67,7 +67,6 @@ use super::one_pass::{hashed, same_schema, Compared, FileHash, Front, Spare, Ste
 use super::{
     hex_sha256, read_bytes, read_u64_le, read_u8, read_uv, write_bytes, write_uv, LevelColumn,
     OuterKind, RevertEnvelope, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
-    SRVT_ACAN2, SRVT_V1,
 };
 
 /// About how many bytes of column values a batch holds (a memory bound; at least one row).
@@ -1980,6 +1979,24 @@ fn specs<'t>(
     names.iter().zip(types).map(spec).collect()
 }
 
+/// The recipe of a columnar source: in version 1 in the envelope's `recipe`, with the `ACAN1` hash; in version 2 in its
+/// `exceptions`, which version 1 leaves empty, with the `ACAN2` hash.
+const V1: u8 = 1;
+const V2: u8 = 2;
+
+/// The schema in the `recipe` of version 2, for the releases that know only version 1. `aura` 1.0.0 passes over an
+/// attachment it cannot decode and then says `verified=true`, so it gets one it can decode, with a type that it
+/// refuses by name.
+fn notice_schema() -> Schema {
+    let says = "ported by a later release of aura: revert this file with that one";
+    let says = vec![Field::new(says, DataType::Null, true)];
+    Schema::new(vec![Field::new(
+        "notice",
+        DataType::Struct(says.into()),
+        true,
+    )])
+}
+
 /// The metadata entries of a port that are known when the source is read: SHA-256, in hexadecimal.
 const HASH_KEY: &str = "source.acan2_sha256";
 const FILE_KEY: &str = "source.orig_sha256";
@@ -2028,10 +2045,11 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
     write_bytes(&mut recipe, orig_fmt.as_bytes());
     recipe.extend_from_slice(&sha);
     recipe.extend_from_slice(&bytes.to_le_bytes());
+    let mut notice = recipe.clone();
+    write_bytes(&mut notice, &serialize_arrow_schema_ipc(&notice_schema())?);
     write_bytes(&mut recipe, &serialize_arrow_schema_ipc(schema)?);
     write_extras(&mut recipe, lists.as_ref(), &src.places);
     let env = RevertEnvelope {
-        version: SRVT_ACAN2,
         source_kind: SourceKind::Columnar,
         outer_kind: OuterKind::None,
         canonical_only: true,
@@ -2040,8 +2058,8 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
         outer_sha256: None,
         outer_bytes: None,
         inner_name: None,
-        recipe,
-        exceptions: Vec::new(),
+        recipe: notice,
+        exceptions: recipe,
     };
     w.update_metadata(HASH_KEY, hex_sha256(&hash).as_bytes())?;
     w.update_metadata(FILE_KEY, hex_sha256(&sha).as_bytes())?;
@@ -2148,7 +2166,7 @@ pub(crate) fn check(file: &File, source: Option<&Path>, threads: usize) -> Resul
             ));
         }
     }
-    if saved.version == SRVT_V1 {
+    if saved.version == V1 {
         check_acan1(file, &saved, threads)?;
     }
     let (back, _) = parquet_trip(&saved.schema, &saved.places, vec![])?;
@@ -2157,7 +2175,8 @@ pub(crate) fn check(file: &File, source: Option<&Path>, threads: usize) -> Resul
     let fields = Schema::new(saved.schema.fields().clone());
     let (rows, hash, of_source) = std::thread::scope(|s| {
         let spare = Spare::of(threads);
-        let source = front.as_ref().map(|f| spare.ahead(s, f.steps()));
+        let source = front.as_ref().map(|f| hashed(f.steps(), &blocks.wide));
+        let source = source.transpose()?.map(|steps| spare.ahead(s, steps));
         let trip = |group| Ok(parquet_trip(&fields, &Places::new(), group)?.1);
         let back = spare.spread(s, TRIPS, trips(blocks.batches(None)?), trip);
         let back = back.flat_map(|group| match group {
@@ -2167,10 +2186,17 @@ pub(crate) fn check(file: &File, source: Option<&Path>, threads: usize) -> Resul
         let back = Box::new(back.chain(std::iter::once(Ok(Step::End(())))));
         let back = hashed(back, &blocks.wide)?;
         let Some(source) = source else {
-            return last(back).map(|(rows, (_, hash))| (rows, hash, None));
+            return last(back).map(|(rows, (_, hash))| (rows, hash.finish(&saved.schema), None));
         };
         let compared = Compared::new(&saved.schema).run(back, source)?;
-        let (rows, (_, hash), of_source) = compared;
+        let (rows, (_, hash), (of_source, theirs)) = compared;
+        let hash = hash.finish(&saved.schema);
+        if hash != theirs.finish(&saved.schema) {
+            // the comparison names a row, and takes Arrow's word for what is equal; this does not
+            return Err(Error::custom(
+                "the source has other values than the restored table: their hashes differ",
+            ));
+        }
         Ok((rows, hash, Some(of_source)))
     })?;
     if !same_schema(&back.0, &saved.schema) || back.1 != saved.places {
@@ -2178,8 +2204,8 @@ pub(crate) fn check(file: &File, source: Option<&Path>, threads: usize) -> Resul
             "the restored Parquet file has another schema, or metadata keys elsewhere, than the source",
         ));
     }
-    if saved.version != SRVT_V1 {
-        held_to(&saved.hash, &hash.finish(&back.0))?;
+    if saved.version == V2 {
+        held_to(&saved.hash, &hash)?;
     }
     Ok(Checked {
         hash: saved.hash,
@@ -2331,16 +2357,20 @@ fn saved_source(file: &File) -> Result<Option<Saved>> {
     if env.source_kind != SourceKind::Columnar {
         return Ok(None);
     }
+    let (version, recipe) = match env.exceptions.is_empty() {
+        true => (V1, &env.recipe),
+        false => (V2, &env.exceptions),
+    };
     let mut pos = 0usize;
-    read_bytes(&env.recipe, &mut pos)?; // the format's name
-    let sha = env.recipe.get(pos..).and_then(|r| r.first_chunk());
+    read_bytes(recipe, &mut pos)?; // the format's name
+    let sha = recipe.get(pos..).and_then(|r| r.first_chunk());
     let sha = *sha.ok_or_else(|| Error::custom("truncated source.revert attachment"))?;
     pos += 32;
-    let bytes = read_u64_le(&env.recipe, &mut pos)?;
-    let schema = deserialize_arrow_schema_ipc(read_bytes(&env.recipe, &mut pos)?)?;
-    let (lists, places) = read_extras(&schema, &env.recipe, &mut pos)?;
+    let bytes = read_u64_le(recipe, &mut pos)?;
+    let schema = deserialize_arrow_schema_ipc(read_bytes(recipe, &mut pos)?)?;
+    let (lists, places) = read_extras(&schema, recipe, &mut pos)?;
     Ok(Some(Saved {
-        version: env.version,
+        version,
         schema,
         lists,
         places,
@@ -2387,9 +2417,9 @@ pub(crate) fn verify_parquet<I: Input + ?Sized>(
     let back = Front::open(written)?;
     let source = &back.source;
     let placed = expected.as_ref().is_some_and(|e| e.places == source.places);
-    let version = expected.as_ref().map_or(SRVT_ACAN2, |e| e.version);
+    let version = expected.as_ref().map_or(V2, |e| e.version);
     let expected = expected.map(|e| e.hash);
-    let got = if version == SRVT_V1 {
+    let got = if version == V1 {
         let hash = |rules| canonical_hash(&source.schema, source, rules, threads);
         let got = hash(Rules::Acan1)?;
         let earlier = expected.is_some_and(|e| e != got) && Rules::differ(&source.schema);
@@ -2679,7 +2709,7 @@ mod tests {
             let opts = RevertOptions::default();
             let places = &src.places;
             let held_to = |hash| {
-                let (version, places) = (SRVT_V1, places.clone());
+                let (version, places) = (V1, places.clone());
                 Some(Expected {
                     version,
                     hash,
@@ -2873,7 +2903,6 @@ mod tests {
                 &serialize_arrow_schema_ipc(&Schema::new(claim)).unwrap(),
             );
             let env = RevertEnvelope {
-                version: SRVT_ACAN2,
                 source_kind: SourceKind::Columnar,
                 outer_kind: OuterKind::None,
                 canonical_only: true,
@@ -2882,8 +2911,8 @@ mod tests {
                 outer_sha256: None,
                 outer_bytes: None,
                 inner_name: None,
-                recipe,
-                exceptions: Vec::new(),
+                recipe: Vec::new(),
+                exceptions: recipe,
             };
             let col = crate::Column::Bool(vec![true; 1000]);
             let batch = crate::Batch::new(vec![(stored.field(0).name().clone(), col)]).unwrap();
