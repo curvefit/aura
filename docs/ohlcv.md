@@ -1,25 +1,36 @@
 # On-the-fly OHLCV bar synthesis
 
-Aura can synthesize OHLCV bars (`ts`, `open`, `high`, `low`, `close`, `volume`, `count`) directly from raw trade `.aura` files at **any arbitrary timeframe** (`100ms`, `1s`, `3s`, `5s`, `1m`, `7m`, `13m`, `4h`, `1d`, `1w`, or any integer tick width) in parallel inside the C core—without pre-materializing candle tables and without changing the file format.
+**Store raw trades once. Synthesize any candle timeframe in milliseconds—no pre-aggregated tables, no candle ETL, no database server.**
 
-## Why synthesize bars from raw trades?
+Aura synthesizes OHLCV bars (`ts`, `open`, `high`, `low`, `close`, `volume`, `count`) directly from compressed raw trade `.aura` files at **any arbitrary timeframe** (`100ms`, `1s`, `3s`, `5s`, `1m`, `7m`, `13m`, `4h`, `1d`, `1w`, or any integer tick width) in parallel inside the C core—with zero file format changes and full per-block CRC-32 verification.
 
-Charting backends, research servers, and trading UIs typically maintain separate pre-computed tables for every supported timeframe (`1s`, `5s`, `15s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, …). That multiplies storage and ingest complexity while still locking users out of custom intervals (`100ms`, `3s`, `7m`, `90m`).
+## Why this replaces pre-computed candle tables
 
-With Aura, storing the raw trade stream once replaces most or all of those pre-aggregated tables:
+Traditional charting backends, trading UIs, and backtesting servers pay twice: they store raw trades *and* build/maintain separate pre-materialized OHLCV tables for every fixed timeframe (`1s`, `5s`, `15s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, …). That multiplies disk bills and ingest complexity—and the moment a user asks for `100ms`, `3s`, `7m`, or `90m`, the pre-built tables can't answer it anyway.
 
-- **Tiny storage footprint (~2–4 B/trade).** Timestamp deltas, tick-grid prices, and trade sizes compress heavily in Aura—especially when you drop high-entropy exchange trade IDs that charting does not need. For example, a full day of Binance `CELOUSDT` aggTrades (1,291,773 rows: 102 MB CSV / 20 MB ZIP) shrinks to **4.73 MB (`3.66 B/trade`)** in `.aura`—10 days (12.92M trades) fit in **47.3 MB**.
-- **Any timeframe on demand.** `100ms`, `1s`, `7m`, `1h`, or `1d` are all synthesized on the fly directly from the compressed trade blocks at **100–290M trades/s** across cores, with full per-block CRC-32 verification.
-- **Sub-millisecond zoomed viewports.** Every 65,536-row block is time-indexed in the footer directory, so a chart viewport request (`1h -> 1s` or `5m -> 100ms`) skips almost the entire file and returns in **~0.9–1.5 ms**—even inside a 10-day, 12.9M-trade file.
-- **Zero format overhead.** `aura_ohlcv` is a pure read-side aggregation over existing Format 1.0–1.3 `.aura` files; no extra index or wire change is required.
+Aura's compression + parallel C core breaks that assumption:
 
-### Trade-off: multi-year coarse charts
+| | Pre-aggregated DB / candle tables | Single raw trades `.aura` + `aura.ohlcv` |
+| :--- | :--- | :--- |
+| **Storage (1.29M Binance trades / 1 day)** | 102 MB CSV + duplicated `1s`/`1m`/`5m`/… tables & B-tree indexes | **4.73 MB total** (`3.66 B/trade`, **21.6× smaller than CSV**, **4.2× smaller than ZIP**) |
+| **Storage (12.92M trades / 10 days)** | Multi-GB indexed tables + write amplification | **47.27 MB total** (~1.7 GB/year at 1.3M trades/day) |
+| **Supported timeframes** | Fixed list decided at ingest time | **Literally any timeframe** (`100ms`, `1s`, `3s`, `7m`, `13m`, `4h`, `1d`, …) |
+| **Zoomed chart viewport (`1h → 1s`, `5m → 100ms`)** | Network hop + DB query + index scan | **0.88–1.48 ms** on 1 thread (block directory skips untouched blocks) |
+| **Full-day synthesis (`1.29M trades → 1s / 1m`)** | Pre-built only | **5.4–7.1 ms** warm (**8.3 ms** cold from NVMe) |
+| **Ingest / ETL maintenance** | Continuous bar-rollup jobs, backfill bugs, late-trade fixes | **Append raw trades once**; every timeframe is always consistent with the ticks |
 
-Aura's block directory stores `[min_ts, max_ts]` (and Format 1.2 `key_stats`), **not** per-block OHLCV summaries. Asking for a `1d` bar over a 10-day file still decodes `(ts, price, qty)` for every block in those 10 days (~45 ms for 12.9M trades).
+- **Tiny storage footprint (~3–4 B/trade).** Timestamp deltas, tick-grid prices, and quantities compress heavily in Aura—especially when you omit high-entropy exchange trade IDs that charting doesn't need. A full day of Binance `CELOUSDT` aggTrades (1,291,773 rows: 102 MB CSV / 20 MB ZIP) fits in **4.73 MB (`3.66 B/trade`)**; 10 days (12.92M trades) fit in **47.27 MB**.
+- **250–290M trades/s straight from compressed bytes.** Every timeframe—`100ms`, `1s`, `7m`, `1h`, `1d`—is synthesized on demand directly from the compressed `.aura` blocks across cores with per-block CRC-32 verification enabled.
+- **Sub-millisecond zoomed viewports.** Every 65,536-row block is time-indexed in the footer directory, so a chart viewport request (`1h → 1s` or `5m → 100ms`) skips almost the entire file and returns in **0.88–1.48 ms**—even inside a 10-day, 12.9M-trade file.
+- **Works on every existing file.** `aura_ohlcv` is a pure read-side aggregation over Format 1.0–1.3 `.aura` files; no extra index or wire change is needed.
 
-For a low-cost backend serving both sub-second zooming and multi-year history across hundreds of millions of trades, the clean hybrid pattern is:
+### Production scaling tip: multi-year coarse charts
 
-1. Store **raw trades** in `.aura` (~2–4 B/trade) and serve every sub-minute, custom-interval (`100ms`, `1s`, `3s`, `7m`), or zoomed viewport request directly with `aura.ohlcv` / `aura::ohlcv`.
+Aura's block directory indexes `[min_ts, max_ts]` (and Format 1.2 `key_stats`), **not** per-block OHLCV summaries. Asking for a `1d` bar over a 10-day file still decodes `(ts, price, qty)` for every block in those 10 days (~45 ms for 12.9M trades).
+
+For a low-cost backend serving both sub-second zooming and multi-year daily/weekly history across hundreds of millions of trades, the clean hybrid architecture is:
+
+1. Store **raw trades** in `.aura` (~3–4 B/trade) and serve every sub-minute, custom-interval (`100ms`, `1s`, `3s`, `7m`), or zoomed viewport request directly with `aura.ohlcv` / `aura::ohlcv`.
 2. Store one tiny companion **`1m` OHLCV** `.aura` file (~4–5 MB per symbol-year) for multi-month or multi-year coarse rollups (`1h`, `4h`, `1d`, `1w`), aggregated with standard `first / max / min / last / sum` over the `1m` rows.
 
 ## API

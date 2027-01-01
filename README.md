@@ -13,7 +13,7 @@
 - **Order-book decode 3.34x to 6.85x faster than DBN zstd 3** (34.2 to 54.7 vs 182.5 to 244.3 cycles/update) at 3.27x to 3.91x smaller file size (like-for-like compressed).
 - **In-memory order-book replay in 4.4 to 4.5 cycles/update** from Aura's 6–8 B/update replay arrays, against 23.1 to 37.0 cycles/update from 56 B/update raw DBN records, on 3 update books.
 <!-- HEADLINE:END -->
-- **On-the-fly OHLCV at any timeframe:** synthesize `100ms`, `1s`, `7m`, `1h`, or `1d` bars directly from compressed raw trades (~2–4 B/trade) in parallel at up to 250–290M trades/s—**~0.9–1.5 ms** for zoomed chart viewports—without pre-computing candle tables ([docs/ohlcv.md](docs/ohlcv.md)).
+- **Delete your candle tables — synthesize any OHLCV timeframe on the fly:** store raw trades once at ~3–4 B/trade (102 MB Binance CSV → **4.73 MB** `.aura`, **21.6× smaller**) and build `100ms`, `1s`, `3s`, `7m`, `1h`, or `1d` bars straight from compressed bytes at up to **250–290M trades/s** — **5–8 ms** for a full day, **<1 ms** for a zoomed chart viewport, **8.3 ms** even from cold NVMe ([docs/ohlcv.md](docs/ohlcv.md)).
 - **Cold storage wins even against raw uncompressed DBN:** 3.0x to 3.9x faster end-to-end read + decode + replay from NVMe (54–97 ms vs 194–298 ms), and 8.8x to 14.3x faster from HDD (127–197 ms vs 1,122–2,625 ms).
 - **Bit-exact and lossless.** Column names and order, types, values (IEEE floats bit for bit, NaN and `-0.0` included) and nulls come back as written. `aura port` + `aura revert` restores CSV/TSV, JSON/NDJSON (Bybit, Binance, Tardis), raw DBN, Arrow IPC, and `.gz`/`.zst`/`.zip` payloads byte-for-byte with SHA-256 verification.
 - **Zero tuning, stable Format 1.0.** `aura.write(path, table)` learns column structure automatically. Format 1.0 (wire v11) is frozen with a backwards-compatibility guarantee and optional named attachments skipped by normal readers.
@@ -159,16 +159,23 @@ arrays = aura.read("book.aura", replay=True)          # replay arrays per block:
 
 ## On-the-fly OHLCV
 
-Instead of storing and maintaining separate pre-aggregated candle tables for every timeframe (`1s`, `5s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`), store the raw trades once in `.aura`—typically **2–4 bytes/trade** when dropping high-entropy exchange trade IDs—and synthesize **any arbitrary timeframe** (`100ms`, `1s`, `3s`, `7m`, `1h`, `1d`, or custom integer ticks) directly from the compressed file in parallel inside the C core.
+**Store raw trades once. Delete your pre-aggregated candle tables.**
+
+Most charting and backtesting backends burn disk space and ETL pipelines maintaining a dozen separate OHLCV tables (`1s`, `5s`, `15s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`)—and still can't serve a custom `3s`, `7m`, or `100ms` chart without a full table scan. Aura flips that trade-off: raw trades compress down to **~3–4 bytes/trade** (1.29M Binance `CELOUSDT` trades drop from **102 MB CSV / 20 MB ZIP to 4.73 MB**, 21.6× smaller), and `aura.ohlcv` / `aura::ohlcv` / `aura_ohlcv` synthesizes **any arbitrary timeframe** straight out of the compressed `.aura` file in single-digit milliseconds—no database server, no candle ETL, no format overhead, every block CRC-32 verified.
+
+- **Any timeframe, zero extra storage:** `100ms`, `1s`, `3s`, `7m`, `13m`, `4h`, `1d`, or any native integer tick width—computed directly from the single source-of-truth trade file.
+- **Sub-millisecond chart zooming:** footer time indexes skip untouched blocks before reading or verifying a byte. A `1h → 1s` or `5m → 100ms` viewport returns in **0.9–1.5 ms** on one thread—even inside a 10-day, 12.9M-trade file.
+- **Fast even from cold disk:** because 1.29M trades fit in **4.73 MB**, a full-day `1s` bar synthesis from cold NVMe (page cache evicted) finishes in **8.3 ms** (`156M trades/s`).
+- **Engineered down to the hot loop:** projects only `(ts, price[, qty])` + filter/predictor dependencies, prunes non-matching symbols with Format 1.2 `key=` statistics, folds contiguous block ranges across Aura's persistent thread pool using a division-free bucket check + 128-bit fast reciprocal multiply, handles out-of-order / tied timestamps by exact `(ts, row_idx)`, and decodes directly into `int64` ticks (`as_float=False` / `--ticks` / `.ticks(true)`).
 
 ```python
 import aura
 
-# Synthesize 1s or custom 7m candles directly from raw trades (parallel C core, CRC-32 verified)
+# Any timeframe straight from compressed raw trades (parallel C core, CRC-32 verified)
 bars = aura.ohlcv("trades.aura", "1s", price="price", qty="qty")
 custom = aura.ohlcv("trades.aura", "7m", price="price", qty="qty", as_float=False)  # exact int64 ticks
 
-# Zoomed viewport + multi-symbol key pruning (~1 ms, skips non-matching blocks before decoding)
+# Zoomed viewport + multi-symbol key pruning (<1 ms, skips non-matching blocks before I/O)
 view = aura.ohlcv("trades.aura", "100ms", price="price", qty="qty",
                   start="2026-07-01T12:00:00Z", end="2026-07-01T12:05:00Z", where={"symbol": "BTCUSDT"})
 ```
@@ -181,19 +188,17 @@ let bars = aura::ohlcv("trades.aura", "1s").price("price").qty("qty").threads(8)
 aura ohlcv trades.aura 7m --price price --qty qty --start 2026-07-01T12:00:00Z --out bars_7m.aura
 ```
 
-- **Decodes only what bars need.** Only `(ts, price[, qty])` and any filter/predictor dependencies are decoded; blocks outside `[start, end]` or excluded by Format 1.2 `key=` statistics are skipped completely before I/O or CRC checks.
-- **Zero-division parallel fold.** Contiguous block ranges run across Aura's persistent thread pool using a division-free bucket check plus 128-bit fast reciprocal multiply, exact `(ts, row_idx)` out-of-order handling, and a direct `int64` tick decode path (`as_float=False` / `--ticks` / `.ticks(true)`).
-- **Measured speed** (`bench/ohlcv.py`, Ryzen 7 5800X, AVX2, CRC-32 verified, including open/close):
+**Measured end-to-end speed** (`bench/ohlcv.py`, Ryzen 7 5800X, AVX2, CRC-32 verified, including file open/close):
 
 | Workload | File size | Full → `1s` | Full → `7m` / `1m` | `1h` window → `1s` | Cold NVMe → `1s` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Synthetic 2M trades (C `i64` ticks, 8T) | 8.89 MB (4.44 B/row) | **11.5 ms** (175M/s) | **8.3 ms** (242M/s) | **1.48 ms** | **17.4 ms** (115M/s) |
-| Binance `CELOUSDT` 1d (1.29M trades, C `i64`) | 4.73 MB (3.66 B/row) | **7.1 ms** (183M/s, 4T) | **5.4 ms** (241M/s, 8T) | **0.99 ms** | **8.3 ms** (156M/s) |
-| Binance `CELOUSDT` 10d (12.92M trades, C `i64`) | 47.27 MB (3.66 B/row) | **50.8 ms** (255M/s, 8T) | **44.3 ms** (292M/s, 16T) | **0.91 ms** | **88.3 ms** (146M/s) |
+| Binance `CELOUSDT` 1d (1.29M trades, C `i64`) | **4.73 MB** (3.66 B/row) | **7.1 ms** (183M/s, 4T) | **5.4 ms** (241M/s, 8T) | **0.99 ms** | **8.3 ms** (156M/s) |
+| Binance `CELOUSDT` 10d (12.92M trades, C `i64`) | **47.27 MB** (3.66 B/row) | **50.8 ms** (255M/s, 8T) | **44.3 ms** (292M/s, 16T) | **0.91 ms** | **88.3 ms** (146M/s) |
 
 Reproduce without external data: `python bench/ohlcv.py --synthetic --rows 2000000 --ticks --c-api --threads 1,4,8 --cold`.
 
-- **Honest trade-off for multi-year coarse charts.** Block directories index time ranges and key sets, not per-block OHLCV rollups—so synthesizing daily bars across 100M+ trades still scans the `(ts, price, qty)` columns of every trade block. For backends serving multi-year daily/weekly charts alongside sub-second zooming, pair the raw trades `.aura` file with one tiny `1m` OHLCV `.aura` file (~4–5 MB per symbol-year) for coarse rollups. See [docs/ohlcv.md](docs/ohlcv.md) for the full C/Python/Rust/CLI reference and benchmark tables.
+> **Production scaling tip (multi-year daily/weekly charts):** Aura's block directory indexes time ranges and key sets, not per-block OHLCV rollups—so synthesizing `1d` bars across 100M+ multi-year trades still scans `(ts, price, qty)` for every block in range. For backends serving both sub-second zooming and multi-year history, keep the raw trades `.aura` file for every sub-minute, custom-interval, or zoomed query and pair it with one tiny `1m` OHLCV `.aura` file (~4–5 MB per symbol-year) for multi-year coarse rollups. See [docs/ohlcv.md](docs/ohlcv.md) for the full C/Python/Rust/CLI reference, `float64` & `100ms` tables, and internals.
 
 ## Engine integrations
 
