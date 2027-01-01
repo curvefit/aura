@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aura-format"
-version = "1.0.0"
+version = "1.1.0"
 description = "Compact columnar file format for time series, market data and order books"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -2,7 +2,23 @@
 
 Notable changes to the file format, the C core and the Python and Rust bindings.
 
-## Unreleased
+## 1.1.0
+
+### Parallel OHLCV bar synthesis
+
+- **On-the-fly OHLCV at any arbitrary timeframe (`docs/ohlcv.md`):** synthesize `ts`, `open`, `high`, `low`, `close`,
+  `volume`, and `count` bars directly from raw trade `.aura` files at any duration (`"100ms"`, `"1s"`, `"5s"`, `"1m"`,
+  `"7m"`, `"4h"`, `"1d"`, `"1w"`, or native integer ticks) without pre-materializing candle tables and with no format
+  change.
+  - C API: `aura_ohlcv` / `aura_ohlcv_free` (`AuraOhlcvOptions`, `AuraOhlcv`).
+  - Python: `aura.ohlcv(source, interval, *, price, qty=None, ts=None, start=None, end=None, where=None, as_arrow=False, as_float=True, threads=0, verify_crc=True)`.
+  - Rust: `aura::ohlcv` / `File::ohlcv` (`OhlcvBuilder`, `OhlcvBars`, `OhlcvInterval`, `OhlcvValues`).
+  - CLI: `aura ohlcv <file> <interval> --price COL [--qty COL] [--ts COL] [--start T] [--end T] [--where COL=V1|V2] [--ticks] [--threads N] [--no-verify] [--out FILE.aura]`.
+  - Projects only `(ts, price[, qty])` plus filter/predictor dependencies, skips blocks outside `[start, end]` or
+    excluded by Format 1.2 `key_stats`, folds contiguous per-worker block ranges across Aura's thread pool using a
+    division-free bucket check and 128-bit fast reciprocal multiply, handles out-of-order and tied timestamps by exact
+    `(ts, row_idx)`, and provides a direct `int64` tick fast path (`AURA_OUT_TICKS` / `as_float=False` / `--ticks`).
+  - Reproducible benchmark script in `bench/ohlcv.py`.
 
 ### Format 1.1 (wire version 12)
 
