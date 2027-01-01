@@ -1,14 +1,18 @@
-//! Tier 3b Parquet / tparquet lossless port + schema/metadata-preserving revert with `ACAN1`
-//! canonical content hash verification (enabled via `--features parquet`).
+//! Tier 3b Parquet / tparquet lossless port + schema/metadata-preserving revert, held to a hash of the table's content
+//! (enabled via `--features parquet`).
 //!
-//! Memory is bounded in bytes, whatever the row groups, the blocks and the values are: rows move in batches of about
-//! [`BATCH_BYTES`], the core ends a block with its text (`aura_set_text_memory`) and keeps a large dictionary in a file
-//! beside the output, and the hash, which wants a column's whole validity bitmap before its values, reads the table
-//! column by column, twice for a column with nulls.
+//! A port reads its source once, front to back, and writes its output once; the check of it reads the output once, a
+//! revert and its check likewise ([`super::one_pass`]). Memory is bounded in bytes, whatever the row groups, the blocks
+//! and the values are: rows move in batches of about [`BATCH_BYTES`], the core ends a block with its text
+//! (`aura_set_text_memory`) and keeps a large dictionary in a file beside the output.
+//!
+//! Files with a recipe of version 1 are still held to `ACAN1`. That hash wants a column's whole validity bitmap
+//! before its values, so the table is read column by column, twice for a column with nulls.
 //!
 //! Inside, every column has its *wide* type ([`wide_type`]): text with 64-bit offsets, and a dictionary column as
 //! its values. The caller's types live in the schema only. List columns are stored as [`super::lists`] says.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
@@ -16,8 +20,7 @@ use std::io::{Read, Write};
 use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch};
@@ -40,10 +43,12 @@ use parquet::basic::{
 use parquet::column::page::{Page, PageReader};
 use parquet::column::reader::ColumnReader;
 use parquet::data_type::Int96;
-use parquet::file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
-use parquet::file::properties::{EnabledStatistics, WriterProperties};
-use parquet::file::reader::{ChunkReader, FileReader};
-use parquet::file::serialized_reader::{SerializedFileReader, SerializedPageReader};
+use parquet::file::metadata::{
+    FileMetaData, KeyValue, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+};
+use parquet::file::properties::{EnabledStatistics, ReaderProperties, WriterProperties};
+use parquet::file::reader::{ChunkReader, RowGroupReader};
+use parquet::file::serialized_reader::{SerializedPageReader, SerializedRowGroupReader};
 use parquet::format::PageHeader;
 use parquet::schema::types::Type as ParquetType;
 use parquet::thrift::TSerializable;
@@ -56,11 +61,12 @@ use crate::ffi;
 use crate::read::File;
 use crate::writer::{AttachmentCodec, Writer};
 
-use super::lists::{facts, item_of, Layout};
+use super::content_hash::ContentHash;
+use super::lists::{facts, item_of, Layout, NULL_ITEMS, NULL_LISTS, NULL_STRUCTS};
+use super::one_pass::{hashed, same_schema, Compared, FileHash, Front, Spare, Step};
 use super::{
-    apply_source_meta, hex_sha256, read_bytes, read_u64_le, read_u8, read_uv, write_bytes,
-    write_uv, LevelColumn, OuterKind, RevertEnvelope, RevertOptions, RevertReport, SourceKind,
-    REVERT_ATTACHMENT_NAME,
+    hex_sha256, read_bytes, read_u64_le, read_u8, read_uv, write_bytes, write_uv, LevelColumn,
+    OuterKind, RevertEnvelope, RevertOptions, RevertReport, SourceKind, REVERT_ATTACHMENT_NAME,
 };
 
 /// About how many bytes of column values a batch holds (a memory bound; at least one row).
@@ -74,7 +80,7 @@ const ROW_GROUP_BYTES: usize = 256 << 20;
 /// ... or when its values took this much: the library keeps a compressed page in a buffer as large as the page was.
 const ROW_GROUP_VALUES: usize = 1 << 30;
 
-fn pq<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> Error {
+pub(super) fn pq<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> Error {
     move |e| Error::custom(format!("failed to {what}: {e}"))
 }
 
@@ -87,7 +93,7 @@ fn unit_str(u: &TimeUnit) -> &'static str {
     }
 }
 
-fn canonical_type_str(dt: &DataType) -> String {
+pub(super) fn canonical_type_str(dt: &DataType) -> String {
     let child = |f: &Field| {
         let not_null = if f.is_nullable() { "" } else { " not null" };
         format!(
@@ -140,7 +146,7 @@ fn canonical_type_str(dt: &DataType) -> String {
     }
 }
 
-fn hash_kv_meta(h: &mut Feed, meta: &HashMap<String, String>) {
+pub(super) fn hash_kv_meta(h: &mut Feed, meta: &HashMap<String, String>) {
     let mut pairs: Vec<(&[u8], &[u8])> = meta
         .iter()
         .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
@@ -461,7 +467,7 @@ fn own_schema(
 
 /// Where a key of the schema's metadata is, when it is not in the footer and the embedded schema with one value.
 #[derive(Debug, Clone, PartialEq)]
-enum Place {
+pub(super) enum Place {
     /// Only the footer has it: Arrow C++ passes over it, as the file has an embedded schema.
     Footer,
     /// Only the embedded schema has it.
@@ -470,7 +476,7 @@ enum Place {
     Differs(String),
 }
 
-type Places = BTreeMap<String, Place>;
+pub(super) type Places = BTreeMap<String, Place>;
 
 /// The keys that the metadata of [`own_schema`] puts together from two places.
 fn places(file: &ParquetMetaData, embedded: Option<&Schema>) -> Places {
@@ -636,56 +642,25 @@ fn wide_field(f: &Field) -> Field {
         .with_metadata(f.metadata().clone())
 }
 
-fn wide_schema(schema: &Schema) -> SchemaRef {
+pub(super) fn wide_schema(schema: &Schema) -> SchemaRef {
     let wide = schema.fields().iter().map(|f| wide_field(f));
     Arc::new(Schema::new(wide.collect::<Vec<_>>()))
 }
 
-type Stream<'a, T> = Box<dyn Iterator<Item = Result<T>> + Send + 'a>;
+pub(super) type Stream<'a, T> = Box<dyn Iterator<Item = Result<T>> + Send + 'a>;
 
-/// Run `f` on `work` of every item, in order. With threads to spare the items are made on a second thread and
-/// `workers` more, as far as they go, do the work ahead of `f`.
+/// Run `f` on `work` of every item, in order. The items are made and the work is done ahead of `f`, as far as the
+/// threads go, by `workers` at most.
 fn each<T: Send, U: Send>(
     threads: usize,
     workers: usize,
     items: Stream<'_, T>,
-    work: impl Fn(T) -> Result<U> + Sync,
+    work: impl Fn(T) -> Result<U> + Send + Sync,
     mut f: impl FnMut(U) -> Result<()>,
 ) -> Result<()> {
-    if threads < 2 {
-        return items.into_iter().try_for_each(|x| f(work(x?)?));
-    }
     std::thread::scope(|s| {
-        // item i goes to worker i mod n and its result comes back from there, which keeps the order
-        let work = &work;
-        let (mut todo, mut done) = (Vec::new(), Vec::new());
-        for _ in 0..workers.clamp(1, threads - 1) {
-            let (tx, items) = mpsc::sync_channel::<Result<T>>(1);
-            let (results, rx) = mpsc::sync_channel(1);
-            s.spawn(move || {
-                for x in items {
-                    if results.send(x.and_then(work)).is_err() {
-                        break; // `f` failed and says why
-                    }
-                }
-            });
-            todo.push(tx);
-            done.push(rx);
-        }
-        s.spawn(move || {
-            for (x, tx) in items.zip(todo.iter().cycle()) {
-                if tx.send(x).is_err() {
-                    break;
-                }
-            }
-        });
-        for rx in done.iter().cycle() {
-            match rx.recv() {
-                Ok(x) => f(x?)?,
-                Err(_) => break, // the last item is behind us
-            }
-        }
-        Ok(())
+        let mut done = Spare::of(threads).spread(s, workers, items, work);
+        done.try_for_each(|x| f(x?))
     })
 }
 
@@ -718,6 +693,12 @@ fn text_bytes(a: &dyn Array) -> usize {
     (offsets[a.len()] - offsets[0]) as usize
 }
 
+/// About how many bytes the values of a batch take.
+fn value_bytes(batch: &RecordBatch) -> usize {
+    let columns = batch.columns().iter();
+    columns.map(|a| 8 * a.len() + text_bytes(a)).sum()
+}
+
 /// `batch` cut into pieces of at most about [`BATCH_BYTES`] of text.
 fn pieces(batch: RecordBatch) -> impl Iterator<Item = RecordBatch> {
     let n = batch.num_rows();
@@ -732,25 +713,25 @@ fn pieces(batch: RecordBatch) -> impl Iterator<Item = RecordBatch> {
 
 /// SHA-256 behind a buffer: the hash is fed values of a few bytes.
 #[derive(Clone)]
-struct Feed {
+pub(super) struct Feed {
     sha: Sha256,
     buf: Vec<u8>,
 }
 
 impl Feed {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             sha: Sha256::new(),
             buf: Vec::with_capacity(1 << 16),
         }
     }
 
-    fn finish(mut self) -> [u8; 32] {
+    pub(super) fn finish(mut self) -> [u8; 32] {
         self.sha.update(&self.buf);
         self.sha.finalize().into()
     }
 
-    fn push(&mut self, b: &[u8]) {
+    pub(super) fn push(&mut self, b: &[u8]) {
         if self.buf.len() + b.len() > 1 << 16 {
             self.sha.update(&self.buf);
             self.buf.clear();
@@ -784,7 +765,7 @@ trait Columns: Sync {
 /// rows of a column of type `null` counted as valid, an extension type hashed as its storage, and a dictionary of
 /// `large_string` or `large_binary` with that name.
 #[derive(Clone, Copy, PartialEq)]
-enum Rules {
+pub(super) enum Rules {
     Acan1,
     Earlier,
 }
@@ -798,7 +779,7 @@ impl Rules {
     }
 
     /// The type name and metadata a field is hashed with.
-    fn names(self, f: &Field) -> (String, HashMap<String, String>) {
+    pub(super) fn names(self, f: &Field) -> (String, HashMap<String, String>) {
         let mut meta = f.metadata().clone();
         match (self, meta.get(EXTENSION_NAME), f.data_type()) {
             (Rules::Acan1, Some(name), _) if EXTENSIONS.contains(&name.as_str()) => {
@@ -822,6 +803,19 @@ impl Rules {
     }
 }
 
+/// Hash what a column's field says: its name, type and metadata.
+fn hash_field(h: &mut Feed, field: &Field, rules: Rules) {
+    let name = field.name().as_bytes();
+    h.push(&(name.len() as u32).to_le_bytes());
+    h.push(name);
+    let (ts, meta) = rules.names(field);
+    h.push(&(ts.len() as u32).to_le_bytes());
+    h.push(ts.as_bytes());
+    h.push(&[u8::from(field.is_nullable())]);
+    hash_kv_meta(h, &meta);
+    hash_child_meta(h, field.data_type());
+}
+
 /// Compute the `ACAN1` canonical content SHA-256 hash (docs/port-revert.md) of a table with this schema.
 fn canonical_hash(
     schema: &Schema,
@@ -837,15 +831,7 @@ fn canonical_hash(
     hash_kv_meta(&mut h, schema.metadata());
 
     for (c, field) in schema.fields().iter().enumerate() {
-        let nb = field.name().as_bytes();
-        h.push(&(nb.len() as u32).to_le_bytes());
-        h.push(nb);
-        let (ts, meta) = rules.names(field);
-        h.push(&(ts.len() as u32).to_le_bytes());
-        h.push(ts.as_bytes());
-        h.push(&[u8::from(field.is_nullable())]);
-        hash_kv_meta(&mut h, &meta);
-        hash_child_meta(&mut h, field.data_type());
+        hash_field(&mut h, field, rules);
 
         // The bitmap comes before the values. Without nulls it is known, so one pass over the column does; the
         // first null met ends that pass and the hash goes back to here.
@@ -858,7 +844,7 @@ fn canonical_hash(
             // hashed on its own too: the values must come with the same bitmap
             let (mut bits, mut own_bits) = (Validity::default(), Validity::default());
             let mut own = Feed::new();
-            each(threads, 1, table.validity(c)?, Ok, |a| {
+            each(threads, 0, table.validity(c)?, Ok, |a| {
                 let nulls = rules.nulls(&a);
                 bits.append(&mut h, a.len(), nulls.as_ref());
                 own_bits.append(&mut own, a.len(), nulls.as_ref());
@@ -873,7 +859,7 @@ fn canonical_hash(
 }
 
 /// Packs a validity bitmap (LSB-first, 1 = valid) into the hash as it comes.
-struct Validity(BooleanBufferBuilder);
+pub(super) struct Validity(BooleanBufferBuilder);
 
 impl Default for Validity {
     fn default() -> Self {
@@ -892,11 +878,13 @@ impl Validity {
         }
     }
 
-    fn append(&mut self, h: &mut Feed, rows: usize, nulls: Option<&NullBuffer>) {
+    pub(super) fn append(&mut self, h: &mut Feed, rows: usize, nulls: Option<&NullBuffer>) {
         match nulls {
             Some(n) => {
                 self.0.append_buffer(n.inner());
-                self.drain(h);
+                if self.0.len() >= 1 << 16 {
+                    self.drain(h);
+                }
             }
             None => self.append_n(h, rows as u64),
         }
@@ -911,11 +899,9 @@ impl Validity {
             .append_buffer(&full.slice(bytes * 8, full.len() - bytes * 8));
     }
 
-    fn finish(mut self, h: &mut Feed) {
+    pub(super) fn finish(mut self, h: &mut Feed) {
         let rest = self.0.finish();
-        if !rest.is_empty() {
-            h.push(&rest.values()[..1]);
-        }
+        h.push(&rest.values()[..rest.len().div_ceil(8)]);
     }
 }
 
@@ -961,12 +947,12 @@ fn hash_values(
 }
 
 /// The buffers of a wide array, to hash any run of its rows.
-struct Values {
-    nulls: Option<NullBuffer>,
-    of: ValuesOf,
+pub(super) struct Values {
+    pub(super) nulls: Option<NullBuffer>,
+    pub(super) of: ValuesOf,
 }
 
-enum ValuesOf {
+pub(super) enum ValuesOf {
     Null,
     Bool(BooleanBuffer),
     Text(OffsetBuffer<i64>, Buffer),
@@ -977,7 +963,7 @@ enum ValuesOf {
 }
 
 impl Values {
-    fn of(a: &ArrayRef) -> Result<Self> {
+    pub(super) fn of(a: &ArrayRef) -> Result<Self> {
         let of = match a.data_type() {
             DataType::Null => ValuesOf::Null,
             DataType::Boolean => ValuesOf::Bool(a.as_boolean().values().clone()),
@@ -998,8 +984,7 @@ impl Values {
                 ValuesOf::Struct(fields.map(Self::of).collect::<Result<_>>()?)
             }
             dt => {
-                let bytes = fixed_values(a, dt)?;
-                let w = bytes.len() / a.len().max(1);
+                let (bytes, w) = fixed_values(a, dt)?;
                 ValuesOf::Fixed(bytes, w)
             }
         };
@@ -1009,17 +994,22 @@ impl Values {
         })
     }
 
-    /// Hash the values of the rows of `runs` that are not null.
-    fn hash(&self, h: &mut Feed, runs: &[(usize, usize)]) {
+    /// The rows of `runs` that are not null, as runs.
+    pub(super) fn valid_runs<'r>(&self, runs: &'r [(usize, usize)]) -> Cow<'r, [(usize, usize)]> {
         let Some(nulls) = &self.nulls else {
-            return self.hash_valid(h, runs);
+            return Cow::Borrowed(runs);
         };
         let mut valid = Vec::new();
         for &(s, e) in runs {
             let of_run = nulls.slice(s, e - s);
             valid.extend(of_run.valid_slices().map(|(a, b)| (s + a, s + b)));
         }
-        self.hash_valid(h, &valid);
+        Cow::Owned(valid)
+    }
+
+    /// Hash the values of the rows of `runs` that are not null.
+    fn hash(&self, h: &mut Feed, runs: &[(usize, usize)]) {
+        self.hash_valid(h, &self.valid_runs(runs));
     }
 
     fn hash_valid(&self, h: &mut Feed, runs: &[(usize, usize)]) {
@@ -1070,8 +1060,9 @@ impl Values {
     }
 }
 
-/// The values of a fixed-width array as they are in memory (little-endian on every platform the crate builds for).
-fn fixed_values(a: &ArrayRef, dt: &DataType) -> Result<Buffer> {
+/// The values of a fixed-width array as they are in memory (little-endian on every platform the crate builds for), and
+/// the bytes of each.
+fn fixed_values(a: &ArrayRef, dt: &DataType) -> Result<(Buffer, usize)> {
     let w = match dt {
         DataType::FixedSizeBinary(w) => *w as usize,
         _ => dt
@@ -1079,12 +1070,13 @@ fn fixed_values(a: &ArrayRef, dt: &DataType) -> Result<Buffer> {
             .ok_or_else(|| Error::custom(format!("unsupported Arrow type {dt:?}")))?,
     };
     let d = a.to_data();
-    Ok(d.buffers()[0].slice_with_length(d.offset() * w, a.len() * w))
+    let values = d.buffers()[0].slice_with_length(d.offset() * w, a.len() * w);
+    Ok((values, w))
 }
 
 // ---- Parquet in and out ---------------------------------------------------------------------------
 
-/// Parquet bytes that can be opened again for every pass (and thread).
+/// Parquet bytes, which a reader opens.
 pub(crate) trait Input: Sync {
     type Reader: ChunkReader + 'static;
     fn open(&self) -> Result<Self::Reader>;
@@ -1105,22 +1097,39 @@ impl Input for Path {
 }
 
 /// A Parquet file read in wide types, row group by row group.
-struct Source<'a, I: ?Sized> {
+pub(super) struct Source<'a, I: ?Sized> {
     input: &'a I,
     /// The file's own Arrow schema: its embedded one, with the footer's key-values as metadata.
-    schema: SchemaRef,
+    pub(super) schema: SchemaRef,
     /// Where the keys of its metadata are.
-    places: Places,
+    pub(super) places: Places,
     meta: ArrowReaderMetadata,
-    /// Per column what [`Columns::arrays`] met in its lists ([`facts`]).
-    lists: Vec<AtomicU8>,
+}
+
+/// How the library is to read a file with this schema.
+fn wide_options(schema: &Schema) -> ArrowReaderOptions {
+    ArrowReaderOptions::new().with_schema(wide_schema(schema))
 }
 
 impl<'a, I: Input + ?Sized> Source<'a, I> {
     fn open(input: &'a I) -> Result<Self> {
+        Self::of(input, &input.open()?)
+    }
+
+    /// The file of `input`, whose footer `reader` has.
+    pub(super) fn of(input: &'a I, reader: &impl ChunkReader) -> Result<Self> {
         let file = ParquetMetaDataReader::new()
-            .parse_and_finish(&input.open()?)
+            .parse_and_finish(reader)
             .map_err(pq("read Parquet file"))?;
+        let chunks = file.row_groups().iter().flat_map(|g| g.columns());
+        for c in chunks {
+            let start = c.dictionary_page_offset().unwrap_or(c.data_page_offset());
+            if start < 0 || c.compressed_size() < 0 || c.num_values() < 0 {
+                return Err(Error::custom(
+                    "failed to read Parquet file: a negative place or size in the footer", // the library would panic
+                ));
+            }
+        }
         let file = Arc::new(file);
         let kv = file.file_metadata().key_value_metadata();
         let embedded = kv
@@ -1141,75 +1150,135 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
             check_type(f.data_type())
                 .map_err(|e| Error::custom(format!("column '{}': {e}", f.name())))?;
         }
-        let wide = ArrowReaderOptions::new().with_schema(wide_schema(&schema));
-        let meta = ArrowReaderMetadata::try_new(file, wide).map_err(pq("read Parquet file"))?;
+        let meta = ArrowReaderMetadata::try_new(file, wide_options(&schema));
         Ok(Self {
             input,
-            lists: schema.fields().iter().map(|_| AtomicU8::new(0)).collect(),
             places,
             schema,
-            meta,
+            meta: meta.map_err(pq("read Parquet file"))?,
         })
     }
 
-    /// INT96 timestamps are read as 64-bit nanoseconds, which wrap around without a word outside the years 1677 to
-    /// 2262: refuse a file that has such a value.
-    fn check_int96(&self) -> Result<()> {
+    /// A file of the one row group `group`, in `input` where it says, of a table with this schema.
+    pub(super) fn of_group(
+        input: &'a I,
+        schema: SchemaRef,
+        group: RowGroupMetaData,
+    ) -> Result<Self> {
+        let columns = group.schema_descr_ptr();
+        let file = FileMetaData::new(1, group.num_rows(), None, None, columns, None);
+        let file = Arc::new(ParquetMetaData::new(file, vec![group]));
+        let meta = ArrowReaderMetadata::try_new(file, wide_options(&schema));
+        Ok(Self {
+            input,
+            places: Places::new(),
+            schema,
+            meta: meta.map_err(pq("read Parquet file"))?,
+        })
+    }
+
+    pub(super) fn groups(&self) -> &[RowGroupMetaData] {
+        self.meta.metadata().row_groups()
+    }
+
+    fn rows(&self) -> u64 {
+        self.groups().iter().map(|g| g.num_rows() as u64).sum()
+    }
+
+    /// The batches of row group `g`. INT96 timestamps are read as 64-bit nanoseconds, which wrap around without a word
+    /// outside the years 1677 to 2262: a row group that has such a value is refused.
+    pub(super) fn checked_group(&self, g: usize) -> Result<Stream<'static, RecordBatch>> {
         let file = self.meta.metadata();
         let leaves = file.file_metadata().schema_descr();
         let int96 = |c: &usize| leaves.column(*c).physical_type() == PhysicalType::INT96;
         let columns: Vec<_> = (0..leaves.num_columns()).filter(int96).collect();
         if columns.is_empty() {
-            return Ok(());
+            return self.row_group(g, None);
         }
-        let reader =
-            SerializedFileReader::new(self.input.open()?).map_err(pq("read Parquet file"))?;
-        for g in 0..file.num_row_groups() {
-            let group = reader.get_row_group(g).map_err(pq("read Parquet file"))?;
-            for &c in &columns {
-                let ColumnReader::Int96ColumnReader(mut r) = group
-                    .get_column_reader(c)
-                    .map_err(pq("read Parquet file"))?
-                else {
-                    continue;
+        let input = Arc::new(self.input.open()?);
+        let props = Arc::new(ReaderProperties::builder().build());
+        let group = SerializedRowGroupReader::new(input, &self.groups()[g], None, props)
+            .map_err(pq("read Parquet file"))?;
+        for &c in &columns {
+            let ColumnReader::Int96ColumnReader(mut r) = group
+                .get_column_reader(c)
+                .map_err(pq("read Parquet file"))?
+            else {
+                continue;
+            };
+            loop {
+                let (mut nulls, mut lists, mut values) = (Vec::new(), Vec::new(), Vec::new());
+                let levels = (Some(&mut nulls), Some(&mut lists));
+                let (rows, _, _) = r
+                    .read_records(BATCH_ROWS, levels.0, levels.1, &mut values)
+                    .map_err(pq("read Parquet file"))?;
+                if rows == 0 {
+                    break;
+                }
+                let fits = |v: &Int96| {
+                    let (s, ns) = v.to_seconds_and_nanos();
+                    i64::try_from(i128::from(s) * 1_000_000_000 + i128::from(ns)).is_ok()
                 };
-                loop {
-                    let (mut nulls, mut lists, mut values) = (Vec::new(), Vec::new(), Vec::new());
-                    let levels = (Some(&mut nulls), Some(&mut lists));
-                    let (rows, _, _) = r
-                        .read_records(BATCH_ROWS, levels.0, levels.1, &mut values)
-                        .map_err(pq("read Parquet file"))?;
-                    if rows == 0 {
-                        break;
-                    }
-                    let fits = |v: &Int96| {
-                        let (s, ns) = v.to_seconds_and_nanos();
-                        i64::try_from(i128::from(s) * 1_000_000_000 + i128::from(ns)).is_ok()
-                    };
-                    if let Some(v) = values.iter().find(|v| !fits(v)) {
-                        return Err(Error::custom(format!(
-                            "column '{}': an INT96 timestamp {} days from 1970-01-01 is outside what 64-bit \
-                             nanoseconds hold (the years 1677 to 2262)",
-                            self.schema.field(leaves.get_column_root_idx(c)).name(),
-                            v.to_seconds_and_nanos().0 / 86_400
-                        )));
-                    }
+                if let Some(v) = values.iter().find(|v| !fits(v)) {
+                    return Err(Error::custom(format!(
+                        "column '{}': an INT96 timestamp {} days from 1970-01-01 is outside what 64-bit nanoseconds hold \
+                         (the years 1677 to 2262)",
+                        self.schema.field(leaves.get_column_root_idx(c)).name(),
+                        v.to_seconds_and_nanos().0 / 86_400
+                    )));
                 }
             }
         }
-        Ok(())
+        self.row_group(g, None)
+    }
+
+    /// What the lists of every column hold ([`facts`]), by the counts of definition levels that the footer may have:
+    /// nothing where it has none. A hint, held against the rows when they are there.
+    fn list_hints(&self) -> Vec<u8> {
+        let parquet = self.meta.parquet_schema();
+        let mut seen = vec![0; self.schema.fields().len()];
+        for leaf in 0..parquet.num_columns() {
+            let column = parquet.get_column_root_idx(leaf);
+            let field = self.schema.field(column);
+            let Some(item) = item_of(field.data_type()) else {
+                continue;
+            };
+            let lists = usize::from(field.is_nullable());
+            let structs = item.is_nullable() && matches!(item.data_type(), DataType::Struct(_));
+            let whole = usize::try_from(parquet.column(leaf).max_def_level()).unwrap_or(0);
+            for g in self.groups() {
+                let levels = g.column(leaf).definition_level_histogram();
+                for (level, n) in levels
+                    .into_iter()
+                    .flat_map(|h| h.values().iter().enumerate())
+                {
+                    seen[column] |= match level {
+                        _ if *n == 0 || level >= whole => 0,
+                        _ if level < lists => NULL_LISTS,
+                        _ if level == lists => 0, // a list without items
+                        _ if level == lists + 1 && structs => NULL_STRUCTS | NULL_ITEMS,
+                        _ => NULL_ITEMS,
+                    };
+                }
+            }
+        }
+        seen
     }
 
     /// The table's batches, of one column or of all.
     fn batches(&self, column: Option<usize>) -> Stream<'_, RecordBatch> {
-        let groups = 0..self.meta.metadata().num_row_groups();
+        let groups = 0..self.groups().len();
         Box::new(groups.flat_map(move |g| match self.row_group(g, column) {
             Ok(batches) => batches,
             Err(e) => Box::new(std::iter::once(Err(e))),
         }))
     }
 
-    fn row_group(&self, g: usize, column: Option<usize>) -> Result<Stream<'_, RecordBatch>> {
+    pub(super) fn row_group(
+        &self,
+        g: usize,
+        column: Option<usize>,
+    ) -> Result<Stream<'static, RecordBatch>> {
         let b = ParquetRecordBatchReaderBuilder::new_with_metadata(
             self.input.open()?,
             self.meta.clone(),
@@ -1233,7 +1302,7 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
     /// Rows of a batch of row group `g`: as many as take [`BATCH_BYTES`] decoded, by its metadata on average and by
     /// the pages of its long texts where they are longest.
     fn group_batch_rows(&self, g: usize, columns: &ProjectionMask) -> Result<usize> {
-        let group = self.meta.metadata().row_group(g);
+        let group = &self.groups()[g];
         let rows = group.num_rows() as usize;
         let (mut bytes, mut texts) = (0, Vec::new());
         for (i, c) in group.columns().iter().enumerate() {
@@ -1261,7 +1330,7 @@ impl<'a, I: Input + ?Sized> Source<'a, I> {
     /// The most rows of row group `g` whose texts in leaf column `c` take about `budget` bytes wherever they lie: the
     /// sizes in the page headers say so, and the lengths in the dictionary.
     fn text_batch_rows(&self, g: usize, c: usize, budget: usize) -> Result<usize> {
-        let (group, input) = (self.meta.metadata().row_group(g), self.input.open()?);
+        let (group, input) = (&self.groups()[g], self.input.open()?);
         let chunk = group.column(c);
         let mut most = BATCH_ROWS;
         if chunk.dictionary_page_offset().is_some() {
@@ -1349,16 +1418,14 @@ impl<R: Read> Read for Counted<R> {
 impl<I: Input + ?Sized> Columns for Source<'_, I> {
     type Part = ArrayRef;
     fn rows(&self) -> u64 {
-        let g = self.meta.metadata().row_groups();
-        g.iter().map(|g| g.num_rows() as u64).sum()
+        Source::rows(self)
     }
     fn parts(&self, c: usize) -> Result<Stream<'_, ArrayRef>> {
         Ok(Box::new(
             self.batches(Some(c)).map(|b| Ok(b?.column(0).clone())),
         ))
     }
-    fn arrays(&self, c: usize, part: ArrayRef) -> Result<Vec<ArrayRef>> {
-        self.lists[c].fetch_or(facts(&part), Ordering::Relaxed);
+    fn arrays(&self, _: usize, part: ArrayRef) -> Result<Vec<ArrayRef>> {
         Ok(vec![part])
     }
     fn workers(&self) -> usize {
@@ -1375,8 +1442,9 @@ impl<I: Input + ?Sized> Columns for Source<'_, I> {
         let parquet = self.meta.parquet_schema();
         let leaf = (0..parquet.num_columns()).find(|l| parquet.get_column_root_idx(*l) == c);
         let nulls = |g: &RowGroupMetaData| g.column(leaf?).statistics()?.null_count_opt();
-        let g = self.meta.metadata().row_groups();
-        g.iter().any(|g| nulls(g).is_some_and(|n| n > 0))
+        self.groups()
+            .iter()
+            .any(|g| nulls(g).is_some_and(|n| n > 0))
     }
 }
 
@@ -1442,8 +1510,7 @@ fn write_batch<W: Write + Send>(
         if w.in_progress_rows() <= piece.num_rows() {
             *values = 0; // a new row group
         }
-        let of = |a: &ArrayRef| 8 * a.len() + text_bytes(a);
-        *values += piece.columns().iter().map(of).sum::<usize>();
+        *values += value_bytes(&piece);
         if w.memory_size() > ROW_GROUP_BYTES || *values > ROW_GROUP_VALUES {
             w.flush().map_err(pq("write Parquet row group"))?;
         }
@@ -1810,7 +1877,6 @@ struct Reverted<'a> {
     blocks: Blocks<'a>,
     schema: SchemaRef,
     rows: u64,
-    nulls: Vec<bool>,
 }
 
 /// `schema`'s Parquet file with `batches`, read back: its schema with the places of the metadata, and the batches.
@@ -1832,6 +1898,32 @@ fn parquet_trip(
     Ok(((back.schema.clone(), back.places.clone()), batches))
 }
 
+/// The rows of `batches` in groups for a [`parquet_trip`] each: of [`TRIP_ROWS`] rows, or about [`BATCH_BYTES`].
+fn trips(batches: Stream<'_, RecordBatch>) -> Stream<'_, Vec<RecordBatch>> {
+    let mut batches = batches.flat_map(|b| match b {
+        Ok(b) => Box::new(pieces(b).map(Ok)) as Stream<RecordBatch>,
+        Err(e) => Box::new(std::iter::once(Err(e))),
+    });
+    Box::new(std::iter::from_fn(move || {
+        let (mut group, mut rows, mut bytes) = (Vec::new(), 0, 0);
+        while rows < TRIP_ROWS && bytes < BATCH_BYTES {
+            match batches.next() {
+                Some(Ok(b)) => {
+                    rows += b.num_rows();
+                    bytes += value_bytes(&b);
+                    group.push(b);
+                }
+                Some(Err(e)) => return Some(Err(e)),
+                None => break,
+            }
+        }
+        (!group.is_empty()).then_some(Ok(group))
+    }))
+}
+
+/// Threads that do [`parquet_trip`]s, at most: a memory bound, each holds a few batches' worth.
+const TRIPS: usize = 8;
+
 impl Columns for Reverted<'_> {
     /// As many blocks as make a usual row group.
     type Part = Vec<RecordBatch>;
@@ -1840,26 +1932,7 @@ impl Columns for Reverted<'_> {
         self.rows
     }
     fn parts(&self, c: usize) -> Result<Stream<'_, Self::Part>> {
-        let blocks = self.blocks.batches(Some(c))?;
-        let mut blocks = blocks.flat_map(|b| match b {
-            Ok(b) => Box::new(pieces(b).map(Ok)) as Stream<RecordBatch>,
-            Err(e) => Box::new(std::iter::once(Err(e))),
-        });
-        Ok(Box::new(std::iter::from_fn(move || {
-            let (mut group, mut rows, mut bytes) = (Vec::new(), 0, 0);
-            while rows < TRIP_ROWS && bytes < BATCH_BYTES {
-                match blocks.next() {
-                    Some(Ok(b)) => {
-                        rows += b.num_rows();
-                        bytes += text_bytes(b.column(0));
-                        group.push(b);
-                    }
-                    Some(Err(e)) => return Some(Err(e)),
-                    None => break,
-                }
-            }
-            (!group.is_empty()).then_some(Ok(group))
-        })))
+        Ok(trips(self.blocks.batches(Some(c))?))
     }
     fn arrays(&self, c: usize, part: Self::Part) -> Result<Vec<ArrayRef>> {
         let schema = Schema::new(vec![self.schema.field(c).clone()]);
@@ -1867,23 +1940,22 @@ impl Columns for Reverted<'_> {
         Ok(back.iter().map(|b| b.column(0).clone()).collect())
     }
     fn workers(&self) -> usize {
-        8 // a memory bound: each holds a few batches' worth
+        TRIPS
     }
     fn validity(&self, c: usize) -> Result<Stream<'_, ArrayRef>> {
         let blocks = self.blocks.batches(Some(c))?;
         Ok(Box::new(blocks.map(|b| Ok(b?.column(0).clone()))))
     }
-    fn has_nulls(&self, c: usize) -> bool {
-        self.nulls[c]
+    fn has_nulls(&self, _: usize) -> bool {
+        false // not known
     }
 }
 
-/// What a Parquet source turned into: its `ACAN1` hash and which columns hold nulls.
+/// What a port found its source to be.
 pub(crate) struct Ported {
-    pub acan: [u8; 32],
+    /// The source's `ACAN2` hash.
+    pub hash: [u8; 32],
     places: Places,
-    rows: u64,
-    nulls: Vec<bool>,
 }
 
 fn c_names<'n>(names: impl Iterator<Item = &'n String>) -> Result<Vec<CString>> {
@@ -1907,56 +1979,109 @@ fn specs<'t>(
     names.iter().zip(types).map(spec).collect()
 }
 
-/// Write the table of `input` through `w`, with its attachment, up to the finish.
+/// The recipe of a columnar source: in version 1 in the envelope's `recipe`, with the `ACAN1` hash; in version 2 in its
+/// `exceptions`, which version 1 leaves empty, with the `ACAN2` hash.
+const V1: u8 = 1;
+const V2: u8 = 2;
+
+/// The schema in the `recipe` of version 2, for the releases that know only version 1. `aura` 1.0.0 passes over an
+/// attachment it cannot decode and then says `verified=true`, so it gets one it can decode, with a type that it
+/// refuses by name.
+fn notice_schema() -> Schema {
+    let says = "ported by a later release of aura: revert this file with that one";
+    let says = vec![Field::new(says, DataType::Null, true)];
+    Schema::new(vec![Field::new(
+        "notice",
+        DataType::Struct(says.into()),
+        true,
+    )])
+}
+
+/// The metadata entries of a port that are known when the source is read: SHA-256, in hexadecimal.
+const HASH_KEY: &str = "source.acan2_sha256";
+const FILE_KEY: &str = "source.orig_sha256";
+
+/// Write the table of `input` through a writer of `open`, with its attachment, up to the finish. The source is read
+/// once, front to back; how its lists are stored follows from the nulls in them, so a source whose footer does not
+/// say which there are, or says it wrong, may be read three times.
 pub(crate) fn port_parquet<I: Input + ?Sized>(
     input: &I,
-    (orig_sha, orig_bytes): ([u8; 32], u64),
     name_hint: Option<&str>,
-    w: &mut Writer,
+    open: &dyn Fn() -> Result<Writer>,
     (levels, book): (&[LevelColumn], bool),
     threads: usize,
-) -> Result<Ported> {
+) -> Result<(Writer, Ported)> {
     let tparquet = name_hint.is_some_and(|n| n.to_ascii_lowercase().ends_with(".tparquet"));
     let orig_fmt = if tparquet { "tparquet" } else { "parquet" };
-    let src = Source::open(input)?;
-    src.check_int96()?;
-    let schema = src.schema.clone();
-    // what the caller stated is checked before the source is read, how lists are stored follows from their nulls
-    Layout::new(&schema, levels, book, &[])?;
-    let acan = canonical_hash(&schema, &src, Rules::Acan1, threads)?;
-    let nulls: Vec<u8> = src
-        .lists
-        .iter()
-        .map(|l| l.load(Ordering::Relaxed))
-        .collect();
-    let lists = Layout::new(&schema, levels, book, &nulls)?;
+    let front = Front::open(input)?;
+    let src = &front.source;
+    let schema = &src.schema;
+    // what the caller stated is checked before the source is read
+    Layout::new(schema, levels, book, &[])?;
+    let mut seen = src.list_hints();
+    let (mut w, lists, sha, bytes, hash) = loop {
+        let lists = Layout::new(schema, levels, book, &seen)?;
+        let mut w = open()?;
+        w.set_metadata("source.kind", orig_fmt.as_bytes())?;
+        w.set_metadata(HASH_KEY, &[b'0'; 64])?;
+        w.set_metadata(FILE_KEY, &[b'0'; 64])?;
+        if let Some(((sha, bytes), hash)) =
+            port_rows(&front, lists.as_ref(), &seen, &mut w, threads)?
+        {
+            break (w, lists, sha, bytes, hash);
+        }
+        drop(w);
+        seen.fill(0);
+        for batch in src.batches(None) {
+            let batch = batch?;
+            for (seen, a) in seen.iter_mut().zip(batch.columns()) {
+                *seen |= facts(a);
+            }
+        }
+    };
+    let hash = hash.finish(schema);
 
     let mut recipe = Vec::new();
     write_bytes(&mut recipe, orig_fmt.as_bytes());
-    recipe.extend_from_slice(&orig_sha);
-    recipe.extend_from_slice(&orig_bytes.to_le_bytes());
-    write_bytes(&mut recipe, &serialize_arrow_schema_ipc(&schema)?);
+    recipe.extend_from_slice(&sha);
+    recipe.extend_from_slice(&bytes.to_le_bytes());
+    let mut notice = recipe.clone();
+    write_bytes(&mut notice, &serialize_arrow_schema_ipc(&notice_schema())?);
+    write_bytes(&mut recipe, &serialize_arrow_schema_ipc(schema)?);
     write_extras(&mut recipe, lists.as_ref(), &src.places);
     let env = RevertEnvelope {
         source_kind: SourceKind::Columnar,
         outer_kind: OuterKind::None,
         canonical_only: true,
-        payload_sha256: acan,
+        payload_sha256: hash,
         payload_bytes: 0,
         outer_sha256: None,
         outer_bytes: None,
         inner_name: None,
-        recipe,
-        exceptions: Vec::new(),
+        recipe: notice,
+        exceptions: recipe,
     };
-    apply_source_meta(w, orig_fmt, &env)?;
-    w.set_metadata("source.orig_sha256", hex_sha256(&orig_sha).as_bytes())?;
+    w.update_metadata(HASH_KEY, hex_sha256(&hash).as_bytes())?;
+    w.update_metadata(FILE_KEY, hex_sha256(&sha).as_bytes())?;
     w.add_attachment(REVERT_ATTACHMENT_NAME, AttachmentCodec::Auto, &env.encode())?;
+    let places = front.source.places;
+    Ok((w, Ported { hash, places }))
+}
 
+/// Write the rows of `front` and give what is known at its end; `None` when a list holds nulls of a kind that `seen`,
+/// which its layout was made for, does not say.
+fn port_rows<I: Input + ?Sized>(
+    front: &Front<'_, I>,
+    lists: Option<&Layout>,
+    seen: &[u8],
+    w: &mut Writer,
+    threads: usize,
+) -> Result<Option<(FileHash, ContentHash)>> {
+    let schema = &front.source.schema;
     // the columns of a table, or the parent and the child columns of one with lists
     let all: Vec<usize> = (0..schema.fields().len()).collect();
-    let (parents, children) = match &lists {
-        Some(l) => (l.parents(&schema, &all), l.children(&schema, &all)),
+    let (parents, children) = match lists {
+        Some(l) => (l.parents(schema, &all), l.children(schema, &all)),
         None => {
             let fields = schema.fields().iter();
             let columns = fields.map(|f| (short_name(f.name()), f.data_type().clone()));
@@ -1974,14 +2099,8 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
     for (spec, f) in parent_specs.iter_mut().zip(plain) {
         spec.type_.dict_ordered = u8::from(f.dict_is_ordered() == Some(true));
     }
-    let mut nulls = vec![false; schema.fields().len()];
-    let empty = RecordBatch::new_empty(wide_schema(&schema)); // a table without rows has its columns all the same
-    let batches = std::iter::once(Ok(empty)).chain(src.batches(None));
-    each(threads, 1, Box::new(batches), Ok, |batch| {
-        for (has, col) in nulls.iter_mut().zip(batch.columns()) {
-            *has |= col.logical_null_count() > 0;
-        }
-        let Some(lists) = &lists else {
+    let mut write = |batch: &RecordBatch| {
+        let Some(lists) = lists else {
             let keep = Buffers::of(batch.columns())?;
             return w.write_arrays(&parent_specs, &arrays_in(&keep), batch.num_rows());
         };
@@ -1992,42 +2111,155 @@ pub(crate) fn port_parquet<I: Input + ?Sized>(
             &counts,
             (&child_specs, &arrays_in(&children)),
         )
-    })?;
-    Ok(Ported {
-        acan,
-        rows: src.rows(),
-        places: src.places,
-        nulls,
+    };
+    let wide = wide_schema(schema);
+    write(&RecordBatch::new_empty(wide.clone()))?; // a table without rows has its columns all the same
+    std::thread::scope(|s| {
+        let spare = Spare::of(threads);
+        let steps = spare.ahead(s, front.steps());
+        for step in spare.ahead(s, hashed(steps, &wide)?) {
+            let batch = match step? {
+                Step::Rows(batch) => batch,
+                Step::End(end) => return Ok(Some(end)),
+            };
+            for (a, seen) in batch.columns().iter().zip(seen) {
+                // the layout asks for no more than this (`Layout::new`)
+                let new = facts(a) & !seen;
+                if new & NULL_STRUCTS != 0 || (new != 0 && *seen == 0) {
+                    return Ok(None);
+                }
+            }
+            write(&batch)?;
+        }
+        Err(Error::custom("the source ended early")) // its thread has panicked
     })
+}
+
+/// What [`check`] found.
+pub(crate) struct Checked {
+    /// The recorded hash, which the restored table has.
+    pub hash: [u8; 32],
+    pub rows: u64,
+    /// Whether the source held against is byte for byte the file that was ported.
+    pub same_file: bool,
+}
+
+/// Restore the table of a ported file as a revert to Parquet does, keeping nothing of it, and hold it to what the port
+/// saved of its source: the hash, the schema and the places of the metadata keys. With `source` the restored rows are
+/// compared with those of that file as well, one by one.
+pub(crate) fn check(file: &File, source: Option<&Path>, threads: usize) -> Result<Checked> {
+    let saved = saved_source(file)?.ok_or_else(|| {
+        Error::custom(format!(
+            "the file has no '{REVERT_ATTACHMENT_NAME}' attachment of a Parquet source"
+        ))
+    })?;
+    let front = source.map(Front::open).transpose()?;
+    if let Some(f) = &front {
+        if !same_schema(&f.source.schema, &saved.schema) {
+            return Err(Error::custom(
+                "the source has another schema than the file that was ported",
+            ));
+        }
+        if f.source.places != saved.places {
+            return Err(Error::custom(
+                "the source does not have its metadata keys where the file that was ported had them",
+            ));
+        }
+    }
+    if saved.version == V1 {
+        check_acan1(file, &saved, threads)?;
+    }
+    let (back, _) = parquet_trip(&saved.schema, &saved.places, vec![])?;
+    // one thread: a second one already decodes ahead of the Parquet files
+    let blocks = Blocks::new(file, saved.schema.clone(), saved.lists, 1);
+    let fields = Schema::new(saved.schema.fields().clone());
+    let (rows, hash, of_source) = std::thread::scope(|s| {
+        let spare = Spare::of(threads);
+        let source = front.as_ref().map(|f| hashed(f.steps(), &blocks.wide));
+        let source = source.transpose()?.map(|steps| spare.ahead(s, steps));
+        let trip = |group| Ok(parquet_trip(&fields, &Places::new(), group)?.1);
+        let back = spare.spread(s, TRIPS, trips(blocks.batches(None)?), trip);
+        let back = back.flat_map(|group| match group {
+            Ok(g) => Box::new(g.into_iter().map(|b| Ok(Step::Rows(b)))) as Stream<_>,
+            Err(e) => Box::new(std::iter::once(Err(e))),
+        });
+        let back = Box::new(back.chain(std::iter::once(Ok(Step::End(())))));
+        let back = hashed(back, &blocks.wide)?;
+        let Some(source) = source else {
+            return last(back).map(|(rows, (_, hash))| (rows, hash.finish(&saved.schema), None));
+        };
+        let compared = Compared::new(&saved.schema).run(back, source)?;
+        let (rows, (_, hash), (of_source, theirs)) = compared;
+        let hash = hash.finish(&saved.schema);
+        if hash != theirs.finish(&saved.schema) {
+            // the comparison names a row, and takes Arrow's word for what is equal; this does not
+            return Err(Error::custom(
+                "the source has other values than the restored table: their hashes differ",
+            ));
+        }
+        Ok((rows, hash, Some(of_source)))
+    })?;
+    if !same_schema(&back.0, &saved.schema) || back.1 != saved.places {
+        return Err(Error::custom(
+            "the restored Parquet file has another schema, or metadata keys elsewhere, than the source",
+        ));
+    }
+    if saved.version == V2 {
+        held_to(&saved.hash, &hash)?;
+    }
+    Ok(Checked {
+        hash: saved.hash,
+        rows,
+        same_file: of_source == Some(saved.source),
+    })
+}
+
+/// The rows of `steps` and what comes after them.
+pub(super) fn last<E>(steps: Stream<'_, Step<E>>) -> Result<(u64, E)> {
+    let mut rows = 0;
+    for step in steps {
+        match step? {
+            Step::Rows(b) => rows += b.num_rows() as u64,
+            Step::End(e) => return Ok((rows, e)),
+        }
+    }
+    Err(Error::custom("the table ended early")) // its thread has panicked
+}
+
+fn held_to(saved: &[u8; 32], got: &[u8; 32]) -> Result<()> {
+    if saved == got {
+        return Ok(());
+    }
+    Err(Error::custom(format!(
+        "the restored table does not have the recorded hash: expected {}, got {}",
+        hex_sha256(saved),
+        hex_sha256(got)
+    )))
+}
+
+/// Hold the table of a file of version 1 to its `ACAN1` hash, column by column.
+fn check_acan1(file: &File, saved: &Saved, threads: usize) -> Result<()> {
+    let table = Reverted {
+        // one thread: a second one already decodes ahead of the hash
+        blocks: Blocks::new(file, saved.schema.clone(), saved.lists.clone(), 1),
+        schema: saved.schema.clone(),
+        rows: file.parent_rows() as u64,
+    };
+    let hash = |rules| canonical_hash(&saved.schema, &table, rules, threads);
+    let got = hash(Rules::Acan1)?;
+    if got != saved.hash && Rules::differ(&saved.schema) && hash(Rules::Earlier)? == saved.hash {
+        return Ok(());
+    }
+    held_to(&saved.hash, &got)
 }
 
 /// Check that the finished `.aura` file reverts to the table it was ported from: with the schema and the hash its
 /// attachment holds, which are all a revert has.
-pub(crate) fn verify_port(file: &File, p: Ported, threads: usize) -> Result<()> {
-    let saved = saved_source(file)?.ok_or_else(|| {
-        Error::custom(format!(
-            "the written file has no '{REVERT_ATTACHMENT_NAME}' attachment"
-        ))
-    })?;
-    let ((schema, places), _) = parquet_trip(&saved.schema, &saved.places, vec![])?;
-    let placed = saved.places == p.places && places == p.places;
-    let table = Reverted {
-        // one thread: a second one already decodes ahead of the hash
-        blocks: Blocks::new(file, saved.schema.clone(), saved.lists, 1),
-        schema: saved.schema,
-        rows: p.rows,
-        nulls: p.nulls,
-    };
-    let got = canonical_hash(&schema, &table, Rules::Acan1, threads)?;
-    if got != p.acan || saved.acan != p.acan {
-        return Err(Error::custom(format!(
-            "Parquet port write-side canonical hash mismatch: expected {}, got {}, saved {}",
-            hex_sha256(&p.acan),
-            hex_sha256(&got),
-            hex_sha256(&saved.acan)
-        )));
-    }
-    if !placed {
+pub(crate) fn verify_port(file: &File, p: &Ported, threads: usize) -> Result<()> {
+    let places = saved_source(file)?.map(|s| s.places);
+    let hash = check(file, None, threads)?.hash;
+    held_to(&p.hash, &hash)?;
+    if places.as_ref() != Some(&p.places) {
         return Err(Error::custom(
             "Parquet port write-side check: the metadata keys are not where the source has them",
         ));
@@ -2060,7 +2292,7 @@ fn buffers(a: &ArrayRef) -> Result<Buffers> {
                 Some(v.offsets().inner().inner().clone()),
             )
         }
-        dt => (Some(fixed_values(a, dt)?), None),
+        dt => (Some(fixed_values(a, dt)?.0), None),
     };
     Ok(Buffers {
         values,
@@ -2094,36 +2326,25 @@ impl Buffers {
     }
 }
 
-/// SHA-256 and length of a file, read in pieces.
-pub(crate) fn sha256_file(path: &Path) -> Result<([u8; 32], u64)> {
-    let mut f = Input::open(path)?;
-    let (mut h, mut len, mut buf) = (Sha256::new(), 0, vec![0u8; 1 << 20]);
-    loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| Error::io("cannot read", path, e))?;
-        if n == 0 {
-            return Ok((h.finalize().into(), len));
-        }
-        h.update(&buf[..n]);
-        len += n as u64;
-    }
-}
-
 // ---- Revert ---------------------------------------------------------------------------------------
 
 /// What a port saved of its source in the attachment.
 struct Saved {
+    version: u8,
     schema: SchemaRef,
     lists: Option<Layout>,
     places: Places,
-    acan: [u8; 32],
+    /// `ACAN1` in version 1, `ACAN2` in version 2.
+    hash: [u8; 32],
+    /// SHA-256 and length of the source itself.
+    source: FileHash,
 }
 
-/// What a restored Parquet file is held to: the source's `ACAN1` hash, and where its metadata keys were.
+/// What a restored Parquet file is held to: the hash of the source's table, and where its metadata keys were.
 #[derive(Debug)]
 pub(crate) struct Expected {
-    acan: [u8; 32],
+    version: u8,
+    hash: [u8; 32],
     places: Places,
 }
 
@@ -2136,17 +2357,25 @@ fn saved_source(file: &File) -> Result<Option<Saved>> {
     if env.source_kind != SourceKind::Columnar {
         return Ok(None);
     }
+    let (version, recipe) = match env.exceptions.is_empty() {
+        true => (V1, &env.recipe),
+        false => (V2, &env.exceptions),
+    };
     let mut pos = 0usize;
-    read_bytes(&env.recipe, &mut pos)?; // the format's name
-    pos += 32; // orig_sha256
-    read_u64_le(&env.recipe, &mut pos)?; // orig_bytes
-    let schema = deserialize_arrow_schema_ipc(read_bytes(&env.recipe, &mut pos)?)?;
-    let (lists, places) = read_extras(&schema, &env.recipe, &mut pos)?;
+    read_bytes(recipe, &mut pos)?; // the format's name
+    let sha = recipe.get(pos..).and_then(|r| r.first_chunk());
+    let sha = *sha.ok_or_else(|| Error::custom("truncated source.revert attachment"))?;
+    pos += 32;
+    let bytes = read_u64_le(recipe, &mut pos)?;
+    let schema = deserialize_arrow_schema_ipc(read_bytes(recipe, &mut pos)?)?;
+    let (lists, places) = read_extras(&schema, recipe, &mut pos)?;
     Ok(Some(Saved {
+        version,
         schema,
         lists,
         places,
-        acan: env.payload_sha256,
+        hash: env.payload_sha256,
+        source: (sha, bytes),
     }))
 }
 
@@ -2158,19 +2387,23 @@ pub(crate) fn write_parquet<W: Write + Send>(
     threads: usize,
 ) -> Result<Option<Expected>> {
     let codec = compression(opts.compression.as_deref())?;
-    let (schema, lists, places, acan) = match saved_source(file)? {
-        Some(s) => (s.schema, s.lists, s.places, Some(s.acan)),
+    let (schema, lists, places, saved) = match saved_source(file)? {
+        Some(s) => (s.schema, s.lists, s.places, Some((s.version, s.hash))),
         None => (table_schema(file)?, None, Places::new(), None),
     };
     let ahead = threads.saturating_sub(1).max(1); // this thread writes
     let blocks = Blocks::new(file, schema.clone(), lists, ahead);
     let mut pw = parquet_writer(w, &schema, &places, codec, &blocks.longest()?)?;
     let mut values = 0;
-    each(threads, 1, blocks.batches(None)?, Ok, |b| {
+    each(threads, 0, blocks.batches(None)?, Ok, |b| {
         write_batch(&mut pw, b, &mut values)
     })?;
     pw.close().map_err(pq("finalize Parquet file"))?;
-    Ok(acan.map(|acan| Expected { acan, places }))
+    Ok(saved.map(|(version, hash)| Expected {
+        version,
+        hash,
+        places,
+    }))
 }
 
 /// Read the written Parquet file back and hold it to what was saved of the source.
@@ -2181,16 +2414,26 @@ pub(crate) fn verify_parquet<I: Input + ?Sized>(
     opts: &RevertOptions,
     threads: usize,
 ) -> Result<RevertReport> {
-    let back = Source::open(written)?;
-    let placed = expected.as_ref().is_some_and(|e| e.places == back.places);
-    let expected = expected.map(|e| e.acan);
-    let hash = |rules| canonical_hash(&back.schema, &back, rules, threads);
-    let mut got = hash(Rules::Acan1)?;
-    if expected.is_some_and(|e| e != got) && Rules::differ(&back.schema) {
-        got = Some(hash(Rules::Earlier)?)
-            .filter(|h| expected == Some(*h))
-            .unwrap_or(got);
-    }
+    let back = Front::open(written)?;
+    let source = &back.source;
+    let placed = expected.as_ref().is_some_and(|e| e.places == source.places);
+    let version = expected.as_ref().map_or(V2, |e| e.version);
+    let expected = expected.map(|e| e.hash);
+    let got = if version == V1 {
+        let hash = |rules| canonical_hash(&source.schema, source, rules, threads);
+        let got = hash(Rules::Acan1)?;
+        let earlier = expected.is_some_and(|e| e != got) && Rules::differ(&source.schema);
+        let earlier = earlier.then(|| hash(Rules::Earlier)).transpose()?;
+        earlier.filter(|h| expected == Some(*h)).unwrap_or(got)
+    } else {
+        let wide = wide_schema(&source.schema);
+        let end = std::thread::scope(|s| {
+            let steps = Spare::of(threads).ahead(s, back.steps());
+            last(hashed(steps, &wide)?)
+        });
+        let (_, (_, hash)) = end?;
+        hash.finish(&source.schema)
+    };
     let verified = expected == Some(got) && placed;
     if let Some(expected) = expected.filter(|_| opts.verify && !verified) {
         if expected == got {
@@ -2229,6 +2472,13 @@ fn table_schema(file: &File) -> Result<SchemaRef> {
     };
     let fields = r.columns().map(field).collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(Schema::new(fields)))
+}
+
+/// The `ACAN1` hash of a Parquet file's table.
+#[cfg(test)]
+pub(super) fn acan1_of(file: &Bytes) -> [u8; 32] {
+    let src = Source::open(file).unwrap();
+    canonical_hash(&src.schema, &src, Rules::Acan1, 1).unwrap()
 }
 
 #[cfg(test)]
@@ -2373,9 +2623,9 @@ mod tests {
     }
 
     fn ported(batch: &RecordBatch) -> (File, Ported) {
-        let mut w = Writer::open_memory(&crate::WriteOptions::new()).unwrap();
+        let open = || Writer::open_memory(&crate::WriteOptions::new());
         let src = parquet_of(std::slice::from_ref(batch), None);
-        let p = port_parquet(&src, ([0; 32], 0), None, &mut w, (&[], false), 1).unwrap();
+        let (w, p) = port_parquet(&src, None, &open, (&[], false), 1).unwrap();
         (File::from_bytes(w.finish_into_vec().unwrap()).unwrap(), p)
     }
 
@@ -2435,11 +2685,11 @@ mod tests {
         let other = Schema::clone(&schema()).with_metadata([("a".into(), "b".into())].into());
         let other = RecordBatch::try_new(Arc::new(other), batch.columns().to_vec()).unwrap();
         let ((file, p), (file2, p2)) = (ported(&batch), ported(&other));
-        verify_port(&file, p, 1).unwrap();
+        verify_port(&file, &p, 1).unwrap();
         // the same rows, another saved schema and hash
-        let e = verify_port(&file, p2, 1).unwrap_err().to_string();
-        assert!(e.contains("mismatch"), "{e}");
-        verify_port(&file2, ported(&other).1, 1).unwrap();
+        let e = verify_port(&file, &p2, 1).unwrap_err().to_string();
+        assert!(e.contains("does not have the recorded hash"), "{e}");
+        verify_port(&file2, &p2, 1).unwrap();
     }
 
     /// A file whose hash follows the earlier reading reverts, one with any other hash does not
@@ -2458,9 +2708,13 @@ mod tests {
             assert_ne!(now, earlier);
             let opts = RevertOptions::default();
             let places = &src.places;
-            let held_to = |acan| {
-                let places = places.clone();
-                Some(Expected { acan, places })
+            let held_to = |hash| {
+                let (version, places) = (V1, places.clone());
+                Some(Expected {
+                    version,
+                    hash,
+                    places,
+                })
             };
             for h in [now, earlier] {
                 let rep = verify_parquet(&file, 0, held_to(h), &opts, 1).unwrap();
@@ -2657,8 +2911,8 @@ mod tests {
                 outer_sha256: None,
                 outer_bytes: None,
                 inner_name: None,
-                recipe,
-                exceptions: Vec::new(),
+                recipe: Vec::new(),
+                exceptions: recipe,
             };
             let col = crate::Column::Bool(vec![true; 1000]);
             let batch = crate::Batch::new(vec![(stored.field(0).name().clone(), col)]).unwrap();

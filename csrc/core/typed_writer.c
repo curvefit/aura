@@ -2820,6 +2820,19 @@ int aura_writer_check_batch(AuraWriter *w, const AuraColumnSpec *columns, uint32
     return AURA_OK;
 }
 
+/* Replace the value of the options' metadata entry `key` by one of its length: 1, 0 without such an entry, < 0 when it has
+   another length */
+static int typed_update_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len) {
+    TypedIn *t = w->typed;
+    for (uint32_t m = 0; t && m < t->nmeta; m++) {
+        if (strcmp(t->meta[m].key, key) != 0) continue;
+        if (t->meta[m].value_len != len) return -1;
+        if (len) memcpy((void *)t->meta[m].value, val, len);
+        return 1;
+    }
+    return 0;
+}
+
 static int typed_finish(AuraWriter *w) {
     g_last_error[0] = 0;
     TypedIn *t = w->typed;

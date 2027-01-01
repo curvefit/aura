@@ -56,14 +56,31 @@ versions 11 to 14.
   `Schema::book_with_columns` adds message columns to the Rust book preset.
 - **Join and append:** `aura.join` / `aura.append`, Rust `join` / `append`, `aura join` / `aura append` combine files
   coded alike block by block, without re-encoding (3.12).
+- **Metadata known at the end:** `aura_writer_update_meta`, Rust `Writer::update_metadata` replace a metadata value by
+  one of the same length until the file is finished, for a hash of the rows that are being written (3.4).
 - **Repair:** `aura.repair`, Rust `repair`, `aura repair` write what can be read of a damaged file, or of the file a
   killed writer left, as a new file (3.13).
 - `docs/SPEC.md` section 10 no longer says the version byte is 10.
 
 ### Port and revert
 
+- **Ported Parquet files need this release to be reverted:** a Parquet (or Vortex) source is now ported with a recipe of
+  version 2 in the `source.revert` attachment and the new content hash `ACAN2`. `aura` 1.0.0 reads the table of such a file
+  as before, and refuses to revert it with an error that says "ported by a later release of aura: revert this file with
+  that one". This release reverts files of both versions, and holds the older ones to their `ACAN1` hash. Ports of CSV, JSON, DBN and Arrow IPC files stay version 1 and
+  revert in either release. The metadata entry `source.canonical_sha256` is `source.acan2_sha256` in the new files.
+- **Parquet read once and written once:** `aura port` of a Parquet file reads the source once, front to back, and writes
+  the output once; the check reads the output back once. `ACAN1` took a pass over the file for every column, and the
+  SHA-256 of the file another.
+- **Checks that write nothing:** `aura verify FILE --against SOURCE` restores the source in memory and compares every row
+  with `SOURCE`, warns when `SOURCE` is another file than the one ported, and refuses it with `--require-same-file`;
+  `aura revert FILE --check` holds what a revert would write to the recorded hash. Rust `check_file`,
+  `CheckReport`. Help and output say what each proves (docs/port-revert.md). `aura port --no-verify`
+  (`PortOptions::no_verify`) leaves the port's own check out for a caller that runs one of them next.
+- `aura.content_hash` (Python) is the `ACAN2` hash of a Parquet file or a table, read with pyarrow a batch at a time: a
+  check of a port by another reader.
 - **Parquet in bounded memory:** the Rust `aura port` / `aura revert --to parquet` of a file on disk stream row group by
-  row group and block by block, checks included; the `ACAN1` hash and the file are as before.
+  row group and block by block, checks included.
 - **Long texts in bounded memory:** the values of a row group no longer have to fit in memory. A batch, the rows held for
   the plan and a block are bounded in bytes of text too (a block ends with 64 MiB of it, so a file whose texts take more
   than 1 KB a row on average has more blocks), and the distinct values of a column beyond 256 MiB stay in a file beside
@@ -79,11 +96,13 @@ versions 11 to 14.
   revert as before.
 - `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
   C API: `aura_set_threads`.
-- **Breaking for Rust callers that list every field:** `PortOptions` gained the public field `threads`, `RevertOptions`
-  `threads` and `compression`. `..Default::default()` keeps such code compiling.
+- **Breaking for Rust callers that list every field:** `PortOptions` gained the public fields `threads` and `no_verify`,
+  `RevertOptions` `threads` and `compression`. `..Default::default()` keeps such code compiling.
 
 ### Fixed
 
+- `aura port X X` and `aura revert X X`, and the same in Rust and Python, replaced their input by their output. They are
+  refused.
 - **Decimals beyond `int64` read as doubles:** the unscaled integer was rounded twice before the division by
   `10^scale`, so up to one value in seven came out as a neighbouring double. It is rounded once now, like a smaller
   one (4.6).

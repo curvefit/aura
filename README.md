@@ -121,13 +121,14 @@ Archive existing raw feeds into Aura in one step without giving up original-file
 | **Tier 1** | CSV / TSV, flat JSON / NDJSON, nested order-book NDJSON (Bybit `ob500`, Binance `depthUpdate`, Tardis `book_change`) | **Byte-exact SHA-256** (`reconstructed == source`) |
 | **Tier 2** | Raw DBN (v1/v2/v3: Trades, MBO, MBP-1, MBP-10, OHLCV, Generic + `ts_out`) and uncompressed Arrow IPC (File & Stream) | **Byte-exact SHA-256** |
 | **Tier 3a** | `.csv.gz`, `.csv.zst`, `.dbn.zst`, `.zip` | **Byte-exact inner payload SHA-256** + outer archive SHA-256 recorded in metadata |
-| **Tier 3b** | Parquet / `tparquet` / Vortex (`aura revert --to parquet\|vortex`) | Lossless Arrow schema & metadata preservation, verified via **`ACAN1` canonical content hash** |
+| **Tier 3b** | Parquet / `tparquet` / Vortex (`aura revert --to parquet\|vortex`) | Lossless Arrow schema & metadata preservation, verified via a **content hash of the table (`ACAN2`)** |
 
 ```bash
 aura port bybit_ob500.ndjson.gz bybit.aura      # queryable .aura + verified source.revert attachment
 aura revert bybit.aura bybit_ob500.ndjson       # byte-exact inner payload + SHA-256 check
 aura port trades.parquet trades.aura            # lossless columnar port
 aura revert trades.aura out.parquet --to parquet
+aura verify trades.aura --against trades.parquet   # the same checks and a comparison, without writing a file
 ```
 
 ```python
@@ -137,7 +138,7 @@ report = aura.port("trades.csv.gz", "trades.aura")      # asserts byte-exact SHA
 restored = aura.revert("trades.aura", "trades.csv")     # verifies SHA-256 on restore
 ```
 
-See [docs/port-revert.md](docs/port-revert.md) for the binary `source.revert` v1 specification and `ACAN1` hash definition.
+See [docs/port-revert.md](docs/port-revert.md) for the binary `source.revert` specification, the hash definitions and what each check proves.
 
 ## Order books
 
@@ -317,7 +318,7 @@ Every OS, compiler, and instruction set writes and reads identical bytes; `AURA_
 | Document | What it covers |
 | :--- | :--- |
 | [docs/SPEC.md](docs/SPEC.md) | Format 1.0 byte-for-byte wire specification & attachment section |
-| [docs/port-revert.md](docs/port-revert.md) | One-shot `aura port` / `aura revert` (`source.revert` v1 & `ACAN1` hash) |
+| [docs/port-revert.md](docs/port-revert.md) | One-shot `aura port` / `aura revert` (`source.revert`, content hashes, checks) |
 | [docs/integrations.md](docs/integrations.md) | DuckDB C extension, Polars IO plugin, and DataFusion `TableProvider` |
 | [docs/replay.md](docs/replay.md) | Order-book replay arrays and C / Python / Rust replay APIs |
 | [docs/planner-hints.md](docs/planner-hints.md) | Explicit relations, column hints, and reusable plans |

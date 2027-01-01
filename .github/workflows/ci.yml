@@ -90,6 +90,7 @@ jobs:
           cp -r python/tests "$RUNNER_TEMP/tests"
           cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
           cp -r tests/reference "$RUNNER_TEMP/tests/reference"  # the reference files (test_reference.py)
+          cp -r tests/data "$RUNNER_TEMP/tests/data"  # files of older releases (test_port_revert.py)
           cd "$RUNNER_TEMP" && AURA_EXPECT_ISA=avx2 python -m pytest -q tests
 
   lint:
@@ -240,6 +241,7 @@ jobs:
           cp -r python/tests "$RUNNER_TEMP/tests"
           cp tests/type_matrix.json "$RUNNER_TEMP/tests/"  # the cross-binding hashes (the tests skip without it)
           cp -r tests/reference "$RUNNER_TEMP/tests/reference"  # the reference files (test_reference.py)
+          cp -r tests/data "$RUNNER_TEMP/tests/data"  # files of older releases (test_port_revert.py)
           cd "$RUNNER_TEMP" && python -m pytest -q tests
 
   # ---------------------------------------------------------------- Windows (x86-64, clang-cl / clang)
@@ -276,4 +278,5 @@ jobs:
           cp -r python/tests "$RUNNER_TEMP/tests"
           cp tests/type_matrix.json "$RUNNER_TEMP/tests/"
           cp -r tests/reference "$RUNNER_TEMP/tests/reference"
+          cp -r tests/data "$RUNNER_TEMP/tests/data"
           cd "$RUNNER_TEMP" && python -m pytest -q tests

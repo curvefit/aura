@@ -388,6 +388,8 @@ struct AuraWriter {
     uint8_t        header_book_flags; /* schema.book_flags as the written header holds them (a fact of the rows found
                                          after it, AURA_BOOK_EMPTY_ROWS, is written into it at finish) */
     uint8_t        header_version;    /* the version byte the written prefix holds */
+    int            header_stale;      /* a metadata value was replaced after the header was written (aura_writer_update_meta) */
+    int64_t        header_len;        /* the written header's length */
     int            dict_lz;           /* a dictionary chunk took byte mode 2 (Format 1.1): the file is version 12 */
     /* Format 1.2 per-block key statistics (nblocks * nkey_cols entries when nkey_cols > 0) */
     uint32_t       nkey_cols;
@@ -980,6 +982,7 @@ static int writer_write_header(AuraWriter *w) {
     if (rc != AURA_OK) return rc;
     w->header_book_flags = w->schema.book_flags;
     w->header_version = prefix[4];
+    w->header_len = hw.len;
     /* the notes area is written at finish, when the rows and the time range are known: spaces until then */
     uint8_t blank[AURA_NOTES_BYTES];
     memset(blank, ' ', sizeof blank);
@@ -1147,6 +1150,22 @@ int aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uin
     w->meta[idx].len = len;
     w->nmeta++;
     return AURA_OK;
+}
+
+int aura_writer_update_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len) {
+    if (!w || !key || w->finished || (len && !val)) return AURA_ERR_ARGS;
+    if (w->failed) return w->failed;
+    int found = typed_update_meta(w, key, val, len); /* the options' entries, which the writer gets with its schema */
+    if (found < 0) return AURA_ERR_ARGS;
+    for (uint32_t m = w->nmeta; m-- > 0;) {
+        if (strcmp(w->meta[m].key, key) != 0) continue;
+        if (w->meta[m].len != len) return AURA_ERR_ARGS;
+        if (len) memcpy(w->meta[m].val, val, len);
+        w->header_stale |= w->header_written;
+        found = 1;
+        break; /* of two entries with one key readers take the later */
+    }
+    return found ? AURA_OK : AURA_ERR_ARGS;
 }
 
 static int attach_encode_rans(const uint8_t *data, int64_t len, BufW *out, int profile) {
@@ -2181,13 +2200,16 @@ int aura_writer_finish(AuraWriter *w) {
                      k ? "; " : "");
         }
     }
-    if (w->schema.book_flags != w->header_book_flags || writer_version(w) != w->header_version) {
-        /* a fact of the rows found after the header was written (a message without levels, AURA_BOOK_EMPTY_ROWS):
-           the header again, with the version it needs. It differs in that byte alone (the plan text leaves the fact
-           out), so it has the same length; the prefix gets the version and the header's checksum. */
+    if (w->header_stale || w->schema.book_flags != w->header_book_flags || writer_version(w) != w->header_version) {
+        /* a fact of the rows found after the header was written (a message without levels, AURA_BOOK_EMPTY_ROWS), or
+           metadata values replaced by others of their length (aura_writer_update_meta): the header again, with the
+           version it needs. It differs in those bytes alone (the plan text leaves the fact out), so it has the same
+           length; the prefix gets the version and the header's checksum. */
         uint8_t prefix[16];
         BufW hw = {0};
         rc = writer_header_bytes(w, prefix, &hw);
+        if (rc == AURA_OK && hw.len != w->header_len)
+            rc = terr(AURA_ERR_SCHEMA, "internal error: the header does not fit where it was written");
         if (rc != AURA_OK) { free(hw.data); return (w->failed = rc); }
         if (w->fp) {
             if (aura_os_fseek64(w->fp, 0, SEEK_SET) != 0 || fwrite(prefix, 1, 16, w->fp) != 16 ||
@@ -2203,6 +2225,7 @@ int aura_writer_finish(AuraWriter *w) {
         free(hw.data);
         w->header_book_flags = w->schema.book_flags;
         w->header_version = prefix[4];
+        w->header_stale = 0;
     }
     {   /* the notes area (3.1.1), now that the rows and the time range are known */
         uint8_t notes[AURA_NOTES_BYTES];

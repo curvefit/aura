@@ -487,6 +487,8 @@ A written file never contains the AUTO value `255` (5.4). The reader refuses a h
 
 `aura_writer_set_meta` applies the reader's metadata limits of 3.2 (key at most 4096 bytes, value at most
 2^26 bytes, at most 32 entries) and returns `AURA_ERR_ARGS` beyond them.
+`aura_writer_update_meta` replaces a value by one of the same length until the file is finished; the header, when it
+is written already, is then written once more in its place, so the file is the one that had the value from the start.
 
 ### 3.5 Block framing
 
@@ -560,7 +562,8 @@ before it.
 A file may carry up to `AURA_MAX_ATTACHMENTS` (64) named optional payloads (for example `source.revert` recipes,
 provenance, or secondary indexes) without changing how table data is read. Normal readers skip attachment
 payloads completely, and unknown attachment codecs are accepted at open so future attachment formats never break
-Format 1.0 readers.
+Format 1.0 readers. What a payload means is not part of this format: `docs/port-revert.md` has the layout of
+`source.revert`, the two versions of its recipe for Parquet sources, and the content hashes `ACAN1` and `ACAN2`.
 
 When `attach_dir_len == 0` in the trailer, the file has no attachments and zero bytes are added. When
 `attach_dir_len > 0`, the attachment directory occupies `[file_len - 32 - attach_dir_len, file_len - 32)` (covered

@@ -75,3 +75,63 @@ fn write_options_attachment_and_crc_check() {
         ErrorKind::Checksum
     );
 }
+
+/// A value replaced after the rows are written: the file is the one that had it from the start, whether the header was
+/// written already (many blocks) or not (few rows), in memory and on disk
+#[test]
+fn metadata_replaced_at_the_end_gives_the_same_file() {
+    let batch = |from: i64, n: i64| {
+        Batch::new(vec![
+            ("ts", Column::Int64((from..from + n).collect())),
+            (
+                "s",
+                Column::strings((from..from + n).map(|i| format!("t{}", i % 9))),
+            ),
+        ])
+        .unwrap()
+    };
+    let write = |w: &mut Writer, rows: i64, first: &[u8]| {
+        w.set_metadata("before", b"1").unwrap();
+        w.set_metadata("hash", first).unwrap();
+        w.set_metadata("after", b"").unwrap();
+        w.write_batch(&batch(0, rows)).unwrap();
+        w.write_batch(&batch(rows, 5)).unwrap();
+    };
+    let opts = WriteOptions::default().block_size(1000);
+    let dir = std::env::temp_dir().join(format!("aura-update-meta-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for rows in [10, 5000] {
+        let mut want = Writer::open_memory(&opts).unwrap();
+        write(&mut want, rows, b"the hash");
+        let want = want.finish_into_vec().unwrap();
+
+        let mut w = Writer::open_memory(&opts).unwrap();
+        write(&mut w, rows, b"00000000");
+        w.update_metadata("hash", b"first tr").unwrap();
+        w.update_metadata("hash", b"the hash").unwrap();
+        w.update_metadata("after", b"").unwrap();
+        for (key, value) in [("hash", &b"short"[..]), ("none", b"the hash"), ("", b"")] {
+            let e = w.update_metadata(key, value).unwrap_err().to_string();
+            assert!(e.contains("no metadata entry"), "{e}");
+        }
+        assert!(
+            w.finish_into_vec().unwrap() == want,
+            "{rows} rows in memory"
+        );
+
+        let path = dir.join("f.aura");
+        let mut w = Writer::open(&path, &opts).unwrap();
+        write(&mut w, rows, b"00000000");
+        w.update_metadata("hash", b"the hash").unwrap();
+        w.finish().unwrap();
+        assert!(std::fs::read(&path).unwrap() == want, "{rows} rows on disk");
+        assert_eq!(File::open(&path).unwrap().metadata()["hash"], b"the hash");
+    }
+    let mut w = Writer::open_memory(&opts).unwrap();
+    w.set_metadata("hash", b"00").unwrap();
+    w.update_metadata("hash", b"ab").unwrap(); // before the first batch
+    w.write_batch(&batch(0, 1)).unwrap();
+    let file = File::from_bytes(w.finish_into_vec().unwrap()).unwrap();
+    assert_eq!(file.metadata()["hash"], b"ab");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -138,6 +138,7 @@ __all__ = [
     "Writer",
     "attachments",
     "canonical_content_hash",
+    "content_hash",
     "append",
     "edit_notes",
     "info",
@@ -2302,3 +2303,4 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
 
 from .polars import read_polars, scan_polars  # noqa: E402, F401
 from .port import canonical_content_hash, port, revert  # noqa: E402, F401
+from .content_hash import content_hash  # noqa: E402, F401

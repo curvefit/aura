@@ -2,6 +2,8 @@
 
 #[cfg(feature = "compression")]
 use std::io::Write;
+#[cfg(feature = "parquet")]
+use std::path::Path;
 use std::process::Command;
 
 #[cfg(any(feature = "compression", feature = "parquet"))]
@@ -9,7 +11,7 @@ use aura::hex_sha256;
 #[cfg(feature = "compression")]
 use aura::OuterKind;
 use aura::{
-    port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, File, PortOptions,
+    check_file, port_bytes, port_file, revert_bytes, revert_file, sha256_bytes, File, PortOptions,
     RevertOptions, SourceKind, REVERT_ATTACHMENT_NAME,
 };
 
@@ -655,6 +657,9 @@ mod parquet_files {
             );
         };
         limited(&format!("port '{src}' '{out}'"));
+        limited(&format!("revert '{out}' --check"));
+        limited(&format!("verify '{out}' --against '{src}'"));
+        assert_eq!(dir.names(), ["a.aura", "a.parquet"]);
         limited(&format!("revert '{out}' '{back}' --to parquet"));
         assert_eq!(dir.names(), ["a.aura", "a.parquet", "b.parquet"]);
     }
@@ -1140,8 +1145,31 @@ mod parquet_files {
         let (back, rep) = revert_bytes(old, &to_parquet()).unwrap();
         assert!(rep.verified);
         assert_eq!(hex_sha256(&rep.sha256), OLD_HASH);
-        let (_, again) = port_bytes(&back, Some("t.parquet"), &PortOptions::default()).unwrap();
-        assert_eq!(hex_sha256(&again.payload_sha256), OLD_HASH);
+        check_old(old, &back, OLD_HASH);
+    }
+
+    /// Check a file of `source.revert` version 1 with and without a source, which is ported once more: as version 2,
+    /// which has another hash of the same table.
+    fn check_old(old: &[u8], source: &[u8], hash: &str) {
+        let dir = Dir::new(&format!("old_{}", &hash[..8]));
+        let (aura, parquet) = (dir.path("old.aura"), dir.path("t.parquet"));
+        std::fs::write(&aura, old).unwrap();
+        std::fs::write(&parquet, source).unwrap();
+        for threads in [1, 3] {
+            for source in [None, Some(Path::new(&parquet))] {
+                let rep = check_file(&aura, source, threads).unwrap();
+                assert_eq!(hex_sha256(&rep.sha256), hash);
+                // the file that was ported is gone, this one has its table
+                assert_eq!(rep.same_file, source.map(|_| false));
+            }
+        }
+        let (new, again) = port_bytes(source, Some("t.parquet"), &PortOptions::default()).unwrap();
+        let hash = hex_sha256(&again.payload_sha256);
+        let old = File::from_bytes(old.to_vec()).unwrap().metadata();
+        let new = File::from_bytes(new).unwrap().metadata();
+        assert_eq!(new["source.acan2_sha256"], hash.as_bytes());
+        assert!(old["source.canonical_sha256"] != hash.as_bytes());
+        assert!(!new.contains_key("source.canonical_sha256"));
     }
 
     /// Main's port took nulls of a `null` column for values and a UUID for its bytes; its files keep their hash
@@ -1150,13 +1178,194 @@ mod parquet_files {
         let old = include_bytes!("data/ported-parquet-b5d1695-types.aura");
         let (back, rep) = revert_bytes(old, &to_parquet()).unwrap();
         assert!(rep.verified);
-        let old = File::from_bytes(old.to_vec()).unwrap().metadata();
-        assert_eq!(
-            old["source.canonical_sha256"],
-            hex_sha256(&rep.sha256).as_bytes()
+        let hash = hex_sha256(&rep.sha256);
+        let meta = File::from_bytes(old.to_vec()).unwrap().metadata();
+        assert_eq!(meta["source.canonical_sha256"], hash.as_bytes());
+        check_old(old, &back, &hash);
+    }
+
+    /// One value of a file changed, its rows cut short, its types, names or metadata others: `verify --against` says
+    /// where; the same table in another Parquet file passes.
+    #[test]
+    fn a_file_is_held_against_its_source() {
+        let dir = Dir::new("against");
+        let batch = table(70_000);
+        let batch = with_metadata(&batch, "unit", "1");
+        let source = parquet_of(&batch, None);
+        let path = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.path(name), bytes).unwrap();
+            dir.path(name)
+        };
+        let src = path("t.parquet", &source);
+        let out = dir.path("t.aura");
+        let (ok, said) = aura(&["port", &src, &out, "--no-verify"]);
+        assert!(ok && said.contains("verified=false"), "{said}");
+        let same = |name: &str| ok_line(&aura(&["verify", &out, "--against", name]));
+        assert!(same(&src).contains("rows=70000") && same(&src).contains("same_file=true"));
+        // other row groups and another codec
+        let props = WriterProperties::builder()
+            .set_max_row_group_size(999)
+            .set_compression(Compression::SNAPPY);
+        let other = path("other.parquet", &parquet_of(&batch, Some(props.build())));
+        assert!(same(&other).contains("same_file=false"));
+        let checked = ok_line(&aura(&["revert", &out, "--check"]));
+        assert!(checked.contains("rows=70000"), "{checked}");
+
+        let column = |c: usize, a: ArrayRef| {
+            let mut columns = batch.columns().to_vec();
+            columns[c] = a;
+            RecordBatch::try_new(batch.schema(), columns).unwrap()
+        };
+        let ids =
+            |f: fn(i64) -> i64| Arc::new((0..70_000).map(f).collect::<Int64Array>()) as ArrayRef;
+        let renamed = |from: &str| {
+            let fields = batch.schema();
+            let fields = fields.fields().iter().map(|f| match f.name() == from {
+                true => f.as_ref().clone().with_name("other"),
+                false => f.as_ref().clone(),
+            });
+            let schema = Schema::new(fields.collect::<Vec<_>>());
+            let schema = schema.with_metadata(batch.schema().metadata().clone());
+            RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap()
+        };
+        let one = column(2, ids(|i| i / 100 + i64::from(i == 66_001)));
+        for (what, changed, says) in [
+            ("one value", one, "column 'id' differs in row 66001"),
+            (
+                "a row less",
+                batch.slice(0, 69_999),
+                "the source has only 69999 rows",
+            ),
+            ("a name", renamed("id"), "another schema"),
+            (
+                "a metadata value",
+                with_metadata(&batch, "unit", "2"),
+                "another schema",
+            ),
+        ] {
+            let other = path("changed.parquet", &parquet_of(&changed, None));
+            let (ok, said) = aura(&["verify", &out, "--against", &other]);
+            assert!(!ok && said.contains(says), "{what}: {said}");
+            assert!(!said.contains("verified=true"), "{what}: {said}");
+        }
+        // another file with the same table: said aloud, and an error for who asks for the file itself
+        let strict = |name: &str| aura(&["verify", &out, "--against", name, "--require-same-file"]);
+        ok_line(&strict(&src));
+        let (ok, said) = strict(&other);
+        assert!(
+            !ok && said.contains("is not the file that was ported"),
+            "{said}"
         );
-        let (_, again) = port_bytes(&back, Some("t.parquet"), &PortOptions::default()).unwrap();
-        assert_ne!(again.payload_sha256, rep.sha256);
+        assert!(!said.contains("verified=true"), "{said}");
+        assert!(same(&other).contains("warning: ") && !same(&src).contains("warning"));
+        // files cut short: the source, then the ported one
+        let cut = path("cut.parquet", &source[..source.len() / 2]);
+        assert!(!aura(&["verify", &out, "--against", &cut]).0);
+        let ported = std::fs::read(&out).unwrap();
+        let cut = path("cut.aura", &ported[..ported.len() / 2]);
+        assert!(!aura(&["verify", &cut, "--against", &src]).0);
+        // one bit of the ported file, wherever it is
+        for at in [ported.len() / 3, ported.len() / 2, ported.len() * 9 / 10] {
+            let mut bad = ported.clone();
+            bad[at] ^= 1;
+            let bad = path("bad.aura", &bad);
+            assert!(!aura(&["verify", &bad, "--against", &src]).0, "byte {at}");
+            assert!(!aura(&["revert", &bad, "--check"]).0, "byte {at}");
+        }
+        for args in [
+            &["revert", &out, &src, "--check"][..],
+            &["revert", &out, "--check", "--no-verify"],
+            &["verify", &out, "--threads", "2"],
+            &["verify", &out, "--against"],
+            &["verify", &out, "--require-same-file"],
+            // onto itself
+            &["port", &src, &src],
+            &["revert", &out, &out, "--to", "parquet"],
+        ] {
+            assert!(!aura(args).0, "{args:?}");
+        }
+        assert_eq!(std::fs::read(&out).unwrap(), ported);
+        assert_eq!(std::fs::read(&src).unwrap(), source);
+    }
+
+    /// A source whose texts hold the same bytes and end elsewhere, as a column and inside lists, with a recorded hash of
+    /// either kind
+    #[test]
+    fn texts_that_end_elsewhere_are_another_source() {
+        let dir = Dir::new("ends");
+        let flat = |texts: &[&str]| Arc::new(StringArray::from(texts.to_vec())) as ArrayRef;
+        let lists = |texts: &[&str]| {
+            let mut b = ListBuilder::new(StringBuilder::new());
+            for two in texts.chunks(2) {
+                two.iter().for_each(|t| b.values().append_value(t));
+                b.append(true);
+            }
+            Arc::new(b.finish()) as ArrayRef
+        };
+        let file = |name: &str, a: ArrayRef| {
+            let batch = RecordBatch::try_from_iter([("sym", a)]).unwrap();
+            std::fs::write(dir.path(name), parquet_of(&batch, None)).unwrap();
+            dir.path(name)
+        };
+        let (one, two) = (["AB", "C", "DE", ""], ["A", "BCD", "", "E"]);
+        for (a, b) in [(flat(&one), flat(&two)), (lists(&one), lists(&two))] {
+            let (src, other) = (file("a.parquet", a), file("b.parquet", b));
+            let out = dir.path("a.aura");
+            ok_line(&aura(&["port", &src, &out, "--no-ts"]));
+            ok_line(&aura(&[
+                "verify",
+                &out,
+                "--against",
+                &src,
+                "--require-same-file",
+            ]));
+            let (ok, said) = aura(&["verify", &out, "--against", &other]);
+            assert!(!ok && !said.contains("verified=true"), "{said}");
+        }
+        // a file of an older release, which holds the other hash
+        let old = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/ported-parquet-b5d1695.aura"
+        );
+        let back = dir.path("old.parquet");
+        ok_line(&aura(&["revert", old, &back, "--to", "parquet"]));
+        ok_line(&aura(&["verify", old, "--against", &back]));
+    }
+
+    /// An older release decodes the attachment as version 1 and meets a type it refuses, whose name says why: one that
+    /// it could not decode `aura` 1.0.0 would pass over
+    #[test]
+    fn an_older_release_is_told_that_it_cannot_revert() {
+        let dir = Dir::new("notice");
+        let src = dir.path("t.parquet");
+        std::fs::write(&src, parquet_of(&table(10), None)).unwrap();
+        ok_line(&aura(&["port", &src, &dir.path("t.aura")]));
+        let file = aura::File::open(dir.path("t.aura")).unwrap();
+        let raw = file.read_attachment("source.revert").unwrap();
+        assert_eq!(&raw[..8], b"SRVT\x01\x06\x00\x02");
+        // the recipe: its length, the format's name, the source's hash and length, a schema
+        let at = raw.windows(7).position(|w| w == b"parquet").unwrap() + 7 + 40;
+        let (mut len, mut shift, mut p) = (0usize, 0, at);
+        while shift == 0 || raw[p - 1] >= 0x80 {
+            len |= usize::from(raw[p] & 0x7f) << shift;
+            (p, shift) = (p + 1, shift + 7);
+        }
+        let ipc = std::io::Cursor::new(&raw[p..p + len]);
+        let schema = arrow_ipc::reader::StreamReader::try_new(ipc, None).unwrap();
+        let field = schema.schema().field(0).data_type().clone();
+        assert!(matches!(field, DataType::Struct(_)), "{field:?}");
+        assert!(format!("{field:?}").contains("revert this file with that one"));
+    }
+
+    fn ok_line((ok, said): &(bool, String)) -> String {
+        assert!(*ok && said.contains("verified=true"), "{said}");
+        said.clone()
+    }
+
+    fn with_metadata(batch: &RecordBatch, key: &str, value: &str) -> RecordBatch {
+        let meta = [(key.to_string(), value.to_string())].into();
+        let schema = Schema::clone(&batch.schema()).with_metadata(meta);
+        RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap()
     }
 
     fn embedded_schema(parquet: &[u8]) -> String {
@@ -1274,4 +1483,45 @@ mod parquet_files {
     }
 
     const OLD_HASH: &str = "fa9580e64dc9136354a16fe70e4291827b312a09b22129c06a68b2916efa505c";
+}
+
+/// The sources that come back byte for byte are checked the same way, in an archive too, and nothing is written
+#[test]
+fn a_text_file_is_held_against_its_source() {
+    let dir = std::env::temp_dir().join(format!("aura_check_text_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (src, out) = (dir.join("t.csv"), dir.join("t.aura"));
+    let text = "id,v\n1,2.50\n2,x\n";
+    std::fs::write(&src, text).unwrap();
+    port_file(&src, &out, &PortOptions::default()).unwrap();
+    for (source, same) in [(None, None), (Some(src.as_path()), Some(true))] {
+        let rep = check_file(&out, source, 1).unwrap();
+        assert!(rep.byte_exact && rep.rows == 2 && rep.same_file == same);
+        assert_eq!(rep.sha256, sha256_bytes(text.as_bytes()));
+    }
+    let other = dir.join("other.csv");
+    std::fs::write(&other, text.replace("2.50", "2.5")).unwrap();
+    let e = check_file(&out, Some(&other), 1).unwrap_err().to_string();
+    assert!(e.contains("byte 10 differs"), "{e}");
+    #[cfg(feature = "compression")]
+    {
+        let gz = |level| {
+            let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
+            w.write_all(text.repeat(50).as_bytes()).unwrap();
+            w.finish().unwrap()
+        };
+        let src = dir.join("t.csv.gz");
+        std::fs::write(&src, gz(1)).unwrap();
+        port_file(&src, &out, &PortOptions::default()).unwrap();
+        let same = || check_file(&out, Some(&src), 1).unwrap().same_file;
+        assert_eq!(same(), Some(true));
+        std::fs::write(&src, gz(9)).unwrap();
+        assert_eq!(same(), Some(false), "the same text in another archive");
+    }
+    let none = dir.join("none.aura");
+    let batch = aura::Batch::new(vec![("x", aura::Column::Int64(vec![1]))]).unwrap();
+    aura::write(&none, &batch).unwrap();
+    let e = check_file(&none, None, 1).unwrap_err().to_string();
+    assert!(e.contains("source.revert"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
