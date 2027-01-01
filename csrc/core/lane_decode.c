@@ -7,7 +7,8 @@
 static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
                          const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
                          uint16_t *sym_scratch, int64_t sym_cap,
-                         uint16_t *csym_scratch, int64_t csym_cap, int sub);
+                         uint16_t *csym_scratch, int64_t csym_cap,
+                         int64_t **rle_scratch, int64_t *rle_cap, int sub);
 
 static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
     uint8_t ltag = br_u8(r);
@@ -752,16 +753,35 @@ static int64_t cde_resolve_vec(const CdeRun *R, CdeCur *cur, const uint16_t *res
    least one item), the place of its own value, which is read before the run is written. Short runs are
    written four items at a time while those stores stay below the next run value. */
 static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec, int64_t n,
-                        uint16_t *sym_scratch, int64_t sym_cap, uint16_t *csym_scratch, int64_t csym_cap) {
+                        uint16_t *sym_scratch, int64_t sym_cap, uint16_t *csym_scratch, int64_t csym_cap,
+                        int64_t **rle_scratch, int64_t *rle_cap) {
     uint64_t R = br_uv(r);
     if (r->err || R < 1 || R > (uint64_t)n) return -1;
     int64_t tail = n - (int64_t)R;
-    int64_t *rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+    int64_t rl_stk[512];
+    int64_t *rl = NULL;
+    int own_rl = 0;
     int rc = -1;
-    if (!rl) goto out;
+    if (R <= 512) {
+        rl = rl_stk;
+    } else if (rle_scratch && rle_cap) {
+        if (*rle_cap < (int64_t)R) {
+            int64_t need = (int64_t)R < 65536 ? 65536 : (int64_t)R;
+            int64_t *p = (int64_t *)realloc(*rle_scratch, sizeof(int64_t) * (size_t)need);
+            if (!p) goto out;
+            *rle_scratch = p;
+            *rle_cap = need;
+        }
+        rl = *rle_scratch;
+    } else {
+        rl = (int64_t *)malloc(sizeof(int64_t) * (size_t)R);
+        if (!rl) goto out;
+        own_rl = 1;
+    }
     if (dec_lane_base(r, vals + tail, spec ? spec + tail : NULL, n_spec, NULL, 1, (int64_t)R, NULL,
-                      sym_scratch, sym_cap, csym_scratch, csym_cap, 1) < 0 ||
-        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL, sym_scratch, sym_cap, csym_scratch, csym_cap, 1) < 0)
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, 1) < 0 ||
+        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, 1) < 0)
         goto out;
     int64_t pos = 0;
     for (int64_t j = 0; j < (int64_t)R; j++) {
@@ -781,16 +801,18 @@ static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec,
     }
     rc = (pos == n && r->p == r->end) ? 0 : -1;
 out:
-    free(rl);
+    if (own_rl) free(rl);
     return rc;
 }
 
 /* L_SPLIT body (6.9) after the mode byte: the top-bits lane, then exactly ceil(n * B / 8) bytes of low bits */
 static int dec_lane_split(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, const uint8_t *ext, int nctx,
-                          int64_t n) {
+                          int64_t n, uint16_t *sym_scratch, int64_t sym_cap,
+                          uint16_t *csym_scratch, int64_t csym_cap) {
     int B = br_u8(r);
     if (r->err || (B != 23 && B != 52)) return -1;
-    if (dec_lane_base(r, vals, NULL, 0, ext, nctx, n, NULL, NULL, 0, NULL, 0, 1) < 0) return -1;
+    if (dec_lane_base(r, vals, NULL, 0, ext, nctx, n, NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, 1) < 0) return -1;
     uint64_t len = (uint64_t)(r->end - r->p);
     if (len != ((uint64_t)n * (uint64_t)B + 7) / 8) return -1;
     const uint8_t *rb = r->p;
@@ -816,15 +838,17 @@ static int dec_lane_split(BufR *r, int64_t *restrict vals, uint8_t *restrict spe
 static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
                            const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
                            uint16_t *sym_scratch, int64_t sym_cap,
-                           uint16_t *csym_scratch, int64_t csym_cap) {
+                           uint16_t *csym_scratch, int64_t csym_cap,
+                           int64_t **rle_scratch, int64_t *rle_cap) {
     return dec_lane_base(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, sym_scratch, sym_cap,
-                         csym_scratch, csym_cap, 0);
+                         csym_scratch, csym_cap, rle_scratch, rle_cap, 0);
 }
 
 static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
                          const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
                          uint16_t *sym_scratch, int64_t sym_cap,
-                         uint16_t *csym_scratch, int64_t csym_cap, int sub) {
+                         uint16_t *csym_scratch, int64_t csym_cap,
+                         int64_t **rle_scratch, int64_t *rle_cap, int sub) {
     if (out_is_const) *out_is_const = 0;
     uint64_t lane_len = br_uv(outer_r);
     if (outer_r->err || lane_len > (uint64_t)(outer_r->end - outer_r->p)) return -1;
@@ -884,8 +908,9 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     }
 
     if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n, sym_scratch, sym_cap, csym_scratch,
-                                                     csym_cap);
-    if (mode == L_SPLIT) return sub ? -1 : dec_lane_split(&r, vals, spec, ext, nctx, n);
+                                                     csym_cap, rle_scratch, rle_cap);
+    if (mode == L_SPLIT) return sub ? -1 : dec_lane_split(&r, vals, spec, ext, nctx, n, sym_scratch, sym_cap,
+                                                         csym_scratch, csym_cap);
 
     if (mode == L_RAW64) {
         uint8_t hs = br_u8(&r);
@@ -1070,5 +1095,5 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
 
 static int dec_lane_int(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const) {
-    return dec_lane_int_ex(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, NULL, 0, NULL, 0);
+    return dec_lane_int_ex(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, NULL, 0, NULL, 0, NULL, NULL);
 }

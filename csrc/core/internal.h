@@ -142,7 +142,7 @@ static const double P10D[77] = {
     1e68, 1e69, 1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76
 };
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) || defined(AURA_ARM64)
 /* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18.
    Used with Markstein's exact 3-instruction FMA sequence (q0 = x * inv; rem = x - q0 * 10^s; q = q0 + rem * inv),
    which is bit-for-bit identical to x / 10^s for all integers |x| <= 2^53 and 0 <= s <= 18. */
@@ -341,6 +341,12 @@ typedef struct {
     ReplayOutT *replay;          /* aura_file_read_replay, else NULL */
 } DepthSink;
 
+/* Combined epoch-tagged direct & hash slots for KEY_STEP / KEY_STATE decode (predictors.c) */
+typedef struct { uint32_t epoch; uint32_t pad; int64_t curr; } KeyDirStep;
+typedef struct { uint32_t epoch; uint32_t pad; int64_t curr, prev; } KeyDirState;
+typedef struct { int64_t key, curr; uint32_t epoch; uint32_t pad; } KeyStepHTSlot;
+typedef struct { int64_t key, curr, prev; uint32_t epoch; uint32_t pad; } KeyStateHTSlot;
+
 /* Persistent per-worker L2-resident scratch arena (eliminates malloc/free/mmap/munmap per block!) */
 typedef struct {
     uint16_t *sym_buf;
@@ -350,6 +356,21 @@ typedef struct {
     uint8_t  *spc_buf;
     uint8_t  *ctx_buf;
     int64_t   row_cap;
+    int64_t  *rle_buf;
+    int64_t   rle_cap;
+    KeyDirStep     *key_dir_step;
+    uint64_t        key_dir_step_cap;
+    uint32_t        key_dir_step_epoch;
+    KeyDirState    *key_dir_state;
+    uint64_t        key_dir_state_cap;
+    uint32_t        key_dir_state_epoch;
+    KeyStepHTSlot  *key_ht_step;
+    uint64_t        key_ht_step_cap;
+    uint32_t        key_ht_step_epoch;
+    KeyStateHTSlot *key_ht_state;
+    uint64_t        key_ht_state_cap;
+    uint32_t        key_ht_state_epoch;
+    uint64_t        key_hash_seed;
     int64_t  *ladder_res;
     int64_t   ladder_cap;
     int64_t  *state_res[MAX_STATE_COLS];

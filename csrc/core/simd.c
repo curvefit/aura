@@ -104,11 +104,15 @@ static AURA_TGT_AVX2 void prefix_xor_avx2(const int64_t *restrict flips, uint8_t
     __m128i carry = _mm_set1_epi8((char)(seed & 1));
     int64_t i = 1;
     for (; i + 16 <= n; i += 16) {
-        /* Pack 16 int64 0/1 flips -> 16 bytes -> 16-bit mask */
-        uint8_t tmp[16];
-        for (int j = 0; j < 16; j++) tmp[j] = (uint8_t)(flips[i + j] & 1);
-        __m128i pk = _mm_loadu_si128((const __m128i *)tmp);
-        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_slli_epi16(pk, 7));
+        /* Extract bit 0 of 16 int64 flips directly in AVX2 registers -> 16-bit mask (zero stack bounce) */
+        __m256i v0 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 0)), 63);
+        __m256i v1 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 4)), 63);
+        __m256i v2 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 8)), 63);
+        __m256i v3 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 12)), 63);
+        uint32_t m = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v0))
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v1)) << 4)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v2)) << 8)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v3)) << 12);
         uint32_t px = (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(_mm_cvtsi32_si128((int)m), ones, 0));
         __m128i bvec = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)px), shuf_b);
         __m128i res  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(bvec, bit_lut), bit_lut), _mm_set1_epi8(1));
@@ -170,10 +174,14 @@ static AURA_TGT_AVX2 int64_t prefix_xor_bitmap_avx2(const int64_t *restrict flip
     int64_t i = 0;
     const __m128i ones = _mm_set1_epi8(-1);
     for (; i + 16 <= n; i += 16) {
-        uint8_t tmp[16];
-        for (int j = 0; j < 16; j++) tmp[j] = (uint8_t)(flips[i + j] & 1);
-        __m128i pk = _mm_loadu_si128((const __m128i *)tmp);
-        uint32_t m = (uint32_t)_mm_movemask_epi8(_mm_slli_epi16(pk, 7));
+        __m256i v0 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 0)), 63);
+        __m256i v1 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 4)), 63);
+        __m256i v2 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 8)), 63);
+        __m256i v3 = _mm256_slli_epi64(_mm256_loadu_si256((const __m256i *)(flips + i + 12)), 63);
+        uint32_t m = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v0))
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v1)) << 4)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v2)) << 8)
+                   | ((uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(v3)) << 12);
         uint32_t px = (uint32_t)_mm_cvtsi128_si32(_mm_clmulepi64_si128(_mm_cvtsi32_si128((int)m), ones, 0));
         uint16_t out16 = (uint16_t)((px ^ (0u - carry_bit)) & 0xFFFFu);
         memcpy(dst_bits + (i >> 3), &out16, 2);
@@ -213,13 +221,118 @@ static AURA_TGT_AVX2 int64_t pack_bitmap_count_avx2(const uint8_t *restrict src,
 }
 #endif
 
-/* Direct VPCLMULQDQ prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
+#if defined(AURA_ARM64) && !defined(AURA_VARIANT)
+/* 16 flips at a time into 2 bitmap bytes on ARM64 NEON */
+static int64_t prefix_xor_bitmap_neon(const int64_t *restrict flips, uint8_t *restrict dst_bits,
+                                      int64_t n, uint32_t *carry_io) {
+    static const int8_t sh_arr[16] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+    const uint8x16_t z = vdupq_n_u8(0), one = vdupq_n_u8(1);
+    const int8x16_t sh = vld1q_s8(sh_arr);
+    uint8x16_t carry = vdupq_n_u8((uint8_t)(*carry_io & 1u));
+    int64_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const uint64_t *f = (const uint64_t *)(flips + i);
+        uint32x4_t w0 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 0)), vld1q_u64(f + 2));
+        uint32x4_t w1 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 4)), vld1q_u64(f + 6));
+        uint32x4_t w2 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 8)), vld1q_u64(f + 10));
+        uint32x4_t w3 = vmovn_high_u64(vmovn_u64(vld1q_u64(f + 12)), vld1q_u64(f + 14));
+        uint16x8_t h0 = vmovn_high_u32(vmovn_u32(w0), w1), h1 = vmovn_high_u32(vmovn_u32(w2), w3);
+        uint8x16_t v = vandq_u8(vmovn_high_u16(vmovn_u16(h0), h1), one);
+        v = veorq_u8(v, vextq_u8(z, v, 15));
+        v = veorq_u8(v, vextq_u8(z, v, 14));
+        v = veorq_u8(v, vextq_u8(z, v, 12));
+        v = veorq_u8(v, vextq_u8(z, v, 8));
+        v = veorq_u8(v, carry);
+        carry = vdupq_laneq_u8(v, 15);
+        uint8x16_t b = vshlq_u8(v, sh);
+        dst_bits[(i >> 3) + 0] = vaddv_u8(vget_low_u8(b));
+        dst_bits[(i >> 3) + 1] = vaddv_u8(vget_high_u8(b));
+    }
+    *carry_io = vgetq_lane_u8(carry, 0);
+    return i;
+}
+
+/* 64 flags at a time into 8 bitmap bytes on ARM64 NEON via vpaddq tree (invert: bit = flag == 0) */
+static int64_t pack_bitmap_neon(const uint8_t *restrict src, int64_t n, uint8_t *restrict dst_bits, int invert) {
+    static const uint8_t w_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(w_arr);
+    int64_t i = 0;
+    if (invert) {
+        for (; i + 64 <= n; i += 64) {
+            uint8x16_t b0 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 0)), w);
+            uint8x16_t b1 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 16)), w);
+            uint8x16_t b2 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 32)), w);
+            uint8x16_t b3 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 48)), w);
+            uint8x16_t q0 = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+            uint64_t bits = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q0, q0)), 0);
+            memcpy(dst_bits + (i >> 3), &bits, 8);
+        }
+        for (; i + 16 <= n; i += 16) {
+            uint8x16_t b = vandq_u8(vceqzq_u8(vld1q_u8(src + i)), w);
+            dst_bits[(i >> 3) + 0] = vaddv_u8(vget_low_u8(b));
+            dst_bits[(i >> 3) + 1] = vaddv_u8(vget_high_u8(b));
+        }
+    } else {
+        for (; i + 64 <= n; i += 64) {
+            uint8x16_t v0 = vld1q_u8(src + i + 0),  v1 = vld1q_u8(src + i + 16);
+            uint8x16_t v2 = vld1q_u8(src + i + 32), v3 = vld1q_u8(src + i + 48);
+            uint8x16_t b0 = vandq_u8(vtstq_u8(v0, v0), w);
+            uint8x16_t b1 = vandq_u8(vtstq_u8(v1, v1), w);
+            uint8x16_t b2 = vandq_u8(vtstq_u8(v2, v2), w);
+            uint8x16_t b3 = vandq_u8(vtstq_u8(v3, v3), w);
+            uint8x16_t q0 = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+            uint64_t bits = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q0, q0)), 0);
+            memcpy(dst_bits + (i >> 3), &bits, 8);
+        }
+        for (; i + 16 <= n; i += 16) {
+            uint8x16_t v0 = vld1q_u8(src + i);
+            uint8x16_t b = vandq_u8(vtstq_u8(v0, v0), w);
+            dst_bits[(i >> 3) + 0] = vaddv_u8(vget_low_u8(b));
+            dst_bits[(i >> 3) + 1] = vaddv_u8(vget_high_u8(b));
+        }
+    }
+    return i;
+}
+
+/* 64 null bytes at a time into Arrow validity bitmap (bit = byte == 0), accumulating non-zero (null) count */
+static int64_t pack_bitmap_count_neon(const uint8_t *restrict src, int64_t n,
+                                      uint8_t *restrict dst_bits, int64_t *out_nulls) {
+    static const uint8_t w_arr[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const uint8x16_t w = vld1q_u8(w_arr);
+    int64_t i = 0, cnt = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint8x16_t b0 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 0)), w);
+        uint8x16_t b1 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 16)), w);
+        uint8x16_t b2 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 32)), w);
+        uint8x16_t b3 = vandq_u8(vceqzq_u8(vld1q_u8(src + i + 48)), w);
+        uint8x16_t q0 = vpaddq_u8(vpaddq_u8(b0, b1), vpaddq_u8(b2, b3));
+        uint64_t bits = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(q0, q0)), 0);
+        memcpy(dst_bits + (i >> 3), &bits, 8);
+        cnt += __builtin_popcountll(~bits);
+    }
+    for (; i + 16 <= n; i += 16) {
+        uint8x16_t b = vandq_u8(vceqzq_u8(vld1q_u8(src + i)), w);
+        uint8_t b0 = vaddv_u8(vget_low_u8(b));
+        uint8_t b1 = vaddv_u8(vget_high_u8(b));
+        dst_bits[(i >> 3) + 0] = b0;
+        dst_bits[(i >> 3) + 1] = b1;
+        uint32_t bits16 = (uint32_t)b0 | ((uint32_t)b1 << 8);
+        cnt += __builtin_popcount((~bits16) & 0xFFFFu);
+    }
+    *out_nulls = cnt;
+    return i;
+}
+#endif
+
+/* Direct VPCLMULQDQ / NEON prefix-XOR into LSB-first 1-bit Arrow boolean bitmap (flips[0] holds seed & 1) */
 static void simd_prefix_xor_bitmap(const int64_t *restrict flips, uint8_t *restrict dst_bits, int64_t n) {
     if (n <= 0) return;
     uint32_t carry_bit = 0;
     int64_t i = 0;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) i = prefix_xor_bitmap_avx2(flips, dst_bits, n, &carry_bit);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) i = prefix_xor_bitmap_neon(flips, dst_bits, n, &carry_bit);
 #endif
     uint8_t cur = (uint8_t)carry_bit;
     for (; i + 8 <= n; i += 8) {
@@ -257,6 +370,8 @@ static void pack_u8_to_bitmap(const uint8_t *restrict src, int64_t n, uint8_t *r
     int64_t i = 0;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) i = pack_bitmap_avx2(src, n, dst_bits, invert);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) i = pack_bitmap_neon(src, n, dst_bits, invert);
 #endif
     for (; i + 8 <= n; i += 8) {
         uint8_t b = 0;
@@ -284,6 +399,8 @@ static int64_t pack_u8_to_bitmap_count(const uint8_t *restrict src, int64_t n, u
     int64_t i = 0, cnt = 0;
 #if defined(AURA_X86)
     if (isa() >= ISA_AVX2) i = pack_bitmap_count_avx2(src, n, dst_bits, &cnt);
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) i = pack_bitmap_count_neon(src, n, dst_bits, &cnt);
 #endif
     for (; i + 8 <= n; i += 8) {
         uint8_t b = 0;
@@ -463,6 +580,50 @@ static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, u
 }
 #endif
 
+#if defined(AURA_ARM64) && !defined(AURA_VARIANT)
+/* Bit-exact ARM64 NEON Markstein FMA ticks / 10^scale -> double: identical to (double)t / P10D[scale]
+   for all |t| <= 2^51 and 1 <= scale <= 18; larger ticks fall back to scalar division. */
+static void emit_f64_neon(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
+    int64_t i = 0;
+    if (scale == 0) {
+        for (; i + 4 <= n; i += 4) {
+            vst1q_f64(dst + i + 0, vcvtq_f64_s64(vld1q_s64(src + i + 0)));
+            vst1q_f64(dst + i + 2, vcvtq_f64_s64(vld1q_s64(src + i + 2)));
+        }
+        for (; i < n; i++) dst[i] = (double)src[i];
+        return;
+    }
+    if (scale <= 18) {
+        const double p10 = P10D[scale];
+        const double inv = INV_P10D[scale];
+        const float64x2_t vp10 = vdupq_n_f64(p10);
+        const float64x2_t vinv = vdupq_n_f64(inv);
+        const int64x2_t lim    = vdupq_n_s64(1LL << 51);
+        const int64x2_t nlim   = vdupq_n_s64(-(1LL << 51));
+        for (; i + 4 <= n; i += 4) {
+            int64x2_t vx0 = vld1q_s64(src + i + 0);
+            int64x2_t vx1 = vld1q_s64(src + i + 2);
+            uint64x2_t b0 = vorrq_u64(vcgtq_s64(vx0, lim), vcltq_s64(vx0, nlim));
+            uint64x2_t b1 = vorrq_u64(vcgtq_s64(vx1, lim), vcltq_s64(vx1, nlim));
+            uint64x2_t bad = vorrq_u64(b0, b1);
+            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(bad)) == 0, 1)) {
+                float64x2_t vd0 = vcvtq_f64_s64(vx0), vd1 = vcvtq_f64_s64(vx1);
+                float64x2_t q00 = vmulq_f64(vd0, vinv), q01 = vmulq_f64(vd1, vinv);
+                float64x2_t r0  = vfmsq_f64(vd0, q00, vp10), r1 = vfmsq_f64(vd1, q01, vp10);
+                vst1q_f64(dst + i + 0, vfmaq_f64(q00, r0, vinv));
+                vst1q_f64(dst + i + 2, vfmaq_f64(q01, r1, vinv));
+            } else {
+                for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j] / p10;
+            }
+        }
+        for (; i < n; i++) dst[i] = (double)src[i] / p10;
+        return;
+    }
+    const double p10 = P10D[scale <= 22 ? scale : 0];
+    for (; i < n; i++) dst[i] = (double)src[i] / p10;
+}
+#endif
+
 static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale,
                            double *restrict dst, int use_nt, int do_fence) {
     if (n <= 0) return;
@@ -474,6 +635,8 @@ static void emit_f64_strip(const int64_t *restrict src, int64_t n, uint8_t scale
     int v = isa();
     if (v == ISA_AVX512) { emit_f64_avx512(src, n, scale, dst, use_nt, do_fence); return; }
     if (v == ISA_AVX2) { emit_f64_fma(src, n, scale, dst, use_nt, do_fence); return; }
+#elif defined(AURA_ARM64)
+    if (isa() == ISA_NEON) { emit_f64_neon(src, n, scale, dst); return; }
 #endif
     (void)use_nt; (void)do_fence;
     if (scale == 0) {
