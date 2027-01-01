@@ -650,6 +650,13 @@ extern "C" {
         val: *const u8,
         len: u32,
     ) -> c_int;
+    /// Replace the value of a metadata entry by one of the same length, any time before `aura_writer_finish`.
+    pub fn aura_writer_update_meta(
+        w: *mut AuraWriter,
+        key: *const c_char,
+        val: *const u8,
+        len: u32,
+    ) -> c_int;
     /// Intern `count` byte strings (string `i` is `bytes[offsets[i]..offsets[i+1]]`) into the dictionary of
     /// STR column `column_idx`; `out_ids[i]` receives each string's dense, first-seen-order id.
     pub fn aura_writer_intern(

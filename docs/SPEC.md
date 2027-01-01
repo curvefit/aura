@@ -487,6 +487,8 @@ A written file never contains the AUTO value `255` (5.4). The reader refuses a h
 
 `aura_writer_set_meta` applies the reader's metadata limits of 3.2 (key at most 4096 bytes, value at most
 2^26 bytes, at most 32 entries) and returns `AURA_ERR_ARGS` beyond them.
+`aura_writer_update_meta` replaces a value by one of the same length until the file is finished; the header, when it
+is written already, is then written once more in its place, so the file is the one that had the value from the start.
 
 ### 3.5 Block framing
 

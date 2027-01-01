@@ -56,6 +56,8 @@ versions 11 to 14.
   `Schema::book_with_columns` adds message columns to the Rust book preset.
 - **Join and append:** `aura.join` / `aura.append`, Rust `join` / `append`, `aura join` / `aura append` combine files
   coded alike block by block, without re-encoding (3.12).
+- **Metadata known at the end:** `aura_writer_update_meta`, Rust `Writer::update_metadata` replace a metadata value by
+  one of the same length until the file is finished, for a hash of the rows that are being written (3.4).
 - **Repair:** `aura.repair`, Rust `repair`, `aura repair` write what can be read of a damaged file, or of the file a
   killed writer left, as a new file (3.13).
 - `docs/SPEC.md` section 10 no longer says the version byte is 10.

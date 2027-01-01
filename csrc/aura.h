@@ -636,6 +636,11 @@ AURA_API const char *aura_last_error(void);
 AURA_API int  aura_writer_open_file(AuraWriter **out, const char *path, const AuraSchema *schema);
 AURA_API int  aura_writer_open_buf(AuraWriter **out, const AuraSchema *schema);
 AURA_API int  aura_writer_set_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
+/* Replace the value of a metadata entry the writer was given (aura_writer_set_meta, AuraWriterOptions.meta) by one of the
+   same length, any time before aura_writer_finish: for a value that is known only when the rows are written, such as a
+   hash of them. Finish then writes the header once more; a file whose writer was killed has the value given first.
+   AURA_ERR_ARGS: no entry with that key, another length, or a finished writer. */
+AURA_API int  aura_writer_update_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
 /* Attach a named optional payload (docs/SPEC.md 3.8). Skipped by normal readers. May be called before or after
    writing batches, any time before aura_writer_finish (at most AURA_MAX_ATTACHMENTS entries, unique names of
    1..63 UTF-8 bytes without NUL). codec: AURA_ATTACH_RAW, AURA_ATTACH_RANS, or AURA_ATTACH_AUTO. */

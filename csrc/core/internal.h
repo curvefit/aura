@@ -495,6 +495,7 @@ static void run_pool_job(void *(*worker)(void *), void *arg, int64_t nitems, int
    still holds, aura_writer_close frees it */
 typedef struct TypedIn TypedIn;
 static int  typed_finish(AuraWriter *w);
+static int  typed_update_meta(AuraWriter *w, const char *key, const uint8_t *val, uint32_t len);
 static int  typed_is_book(const TypedIn *t);
 static void typed_free(TypedIn *t);
 /* The text of the last failure on this thread (aura_last_error, typed_writer.c): sets it, returns rc */

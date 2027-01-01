@@ -207,6 +207,34 @@ impl Writer {
         Ok(())
     }
 
+    /// Replace the value of a metadata entry by one of the same length, any time before [`Writer::finish`]:
+    /// for a value that is known only when the rows are written, such as a hash of them. The file is the one
+    /// that [`Writer::set_metadata`] with the new value gives; what a killed writer leaves has the old one.
+    pub fn update_metadata(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        let bad = || {
+            Error::custom(format!(
+                "no metadata entry '{key}' with a value of {} bytes to replace",
+                value.len()
+            ))
+        };
+        let ckey = CString::new(key).map_err(|_| bad())?;
+        if let Some(t) = self.typed.as_mut().filter(|_| self.ptr.is_null()) {
+            let entry = t.meta.iter_mut().rev().find(|(k, _)| *k == ckey);
+            let (_, old) = entry
+                .filter(|(_, v)| v.len() == value.len())
+                .ok_or_else(bad)?;
+            old.copy_from_slice(value);
+            return Ok(());
+        }
+        let len = u32::try_from(value.len()).map_err(|_| bad())?;
+        let rc =
+            unsafe { ffi::aura_writer_update_meta(self.ptr, ckey.as_ptr(), value.as_ptr(), len) };
+        match rc {
+            ffi::AURA_ERR_ARGS => Err(bad()),
+            rc => self.check_io(rc),
+        }
+    }
+
     /// Attach a named optional payload (skipped by normal readers) before [`Writer::finish`].
     ///
     /// May be called before or after writing batches. Names must be unique UTF-8 strings of 1 to 63
