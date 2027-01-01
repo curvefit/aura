@@ -552,7 +552,7 @@ book_emit_side(const int64_t *tab, const double *tab_f64, const int64_t *cur, co
     int32_t d = 0;
     if (!as_float) {
         int64_t *restrict px = (int64_t *)px_dst, *restrict qy = (int64_t *)qty_dst;
-        const int64_t *t0 = tab + end0 - 1;
+        const int64_t *t0 = (tab && end0 > 0) ? tab + end0 - 1 : NULL;
         if (occ) {
             if (start < end) {
                 int64_t w = start >> 6;
@@ -585,7 +585,7 @@ book_emit_side(const int64_t *tab, const double *tab_f64, const int64_t *cur, co
         for (int32_t j = d; j < dcap; j++) { px[j] = INT64_MIN; qy[j] = 0; }
     } else {
         double *restrict px = (double *)px_dst, *restrict qy = (double *)qty_dst;
-        const double *t0 = tab_f64 + end0 - 1;
+        const double *t0 = (tab_f64 && end0 > 0) ? tab_f64 + end0 - 1 : NULL;
         int64_t qt[64];
         if (occ) {
             if (start < end) {

@@ -242,6 +242,40 @@ def test_depth_dirty_side_cutoff_and_late_snapshot_view1(tmp_path):
                         )
 
 
+def test_depth_empty_level_block_as_float(tmp_path):
+    """A wide book with a block of all-empty messages (T == 0, end0 == 0, tab_f64 == NULL)
+    read at depth=1, 2, 8 with as_float=False and as_float=True (zero NULL pointer-offset UB)."""
+    n = 32
+    bp0, bq0 = np.full(n, np.nan), np.full(n, np.nan)
+    bp1, bq1 = np.full(n, np.nan), np.full(n, np.nan)
+    ap0, aq0 = np.full(n, np.nan), np.full(n, np.nan)
+    ap1, aq1 = np.full(n, np.nan), np.full(n, np.nan)
+    # Block 0 (0..15): active book, cleared on message 15 (size 0); Block 1 (16..31): all empty (T == 0!)
+    bp0[:15], bq0[:15] = 100.0, 5.0
+    bp1[:15], bq1[:15] = 99.0, 4.0
+    ap0[:15], aq0[:15] = 101.0, 6.0
+    ap1[:15], aq1[:15] = 102.0, 3.0
+    tab = {
+        "ts": np.arange(n, dtype=np.int64),
+        "bid_0_price": bp0, "bid_0_size": bq0,
+        "bid_1_price": bp1, "bid_1_size": bq1,
+        "ask_0_price": ap0, "ask_0_size": aq0,
+        "ask_1_price": ap1, "ask_1_size": aq1,
+    }
+    path = tmp_path / "empty_t0.aura"
+    aura.write(path, tab, fold=True, block_size=16)
+    sec1 = capi.book_section(capi.parse(path.read_bytes(), 2)["blocks"][1]["bytes"], 2, 1)
+    assert sec1["groups"][0]["cnt"] == 0 and sec1["groups"][1]["cnt"] == 0
+    for k in (1, 2, 8):
+        d_i = aura.read(path, depth=k, as_float=False)
+        d_f = aura.read(path, depth=k, as_float=True)
+        for side in ("bid", "ask"):
+            assert np.all(d_i[f"{side}_px"][16:] == np.iinfo(np.int64).min)
+            assert np.all(d_i[f"{side}_qty"][16:] == 0)
+            assert np.all(np.isnan(d_f[f"{side}_px"][16:]))
+            assert np.all(d_f[f"{side}_qty"][16:] == 0.0)
+
+
 @pytest.mark.parametrize("scale", [0, 1, 2, 8, 12, 18])
 def test_depth_as_float_bit_exact_extreme_ticks_and_scales(scale):
     """Bit-exact float64 parity for ticks / 10**scale across scales 0..18 including |t| > 2^51
