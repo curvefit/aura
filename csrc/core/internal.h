@@ -142,7 +142,7 @@ static const double P10D[77] = {
     1e68, 1e69, 1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76
 };
 
-#if defined(AURA_X86)
+#if defined(AURA_X86) || defined(AURA_ARM64)
 /* Rounded-to-nearest IEEE-754 reciprocals 1 / 10^s for 0 <= s <= 18.
    Used with Markstein's exact 3-instruction FMA sequence (q0 = x * inv; rem = x - q0 * 10^s; q = q0 + rem * inv),
    which is bit-for-bit identical to x / 10^s for all integers |x| <= 2^53 and 0 <= s <= 18. */

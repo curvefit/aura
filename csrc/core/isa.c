@@ -146,8 +146,8 @@ const char *aura_isa_list(void) {
 /* L_BYTES16: Fixed 16-byte shared-bitmask packer */
 /* Bit scatter / gather of the 16-byte lanes: BMI2 PDEP / PEXT in the x86 SIMD variants, else one bit at a time */
 #if defined(AURA_X86)
-static AURA_TGT_AVX2 uint64_t pdep_bmi2(uint64_t a, uint64_t m) { return _pdep_u64(a, m); }
-static AURA_TGT_AVX2 uint64_t pext_bmi2(uint64_t a, uint64_t m) { return _pext_u64(a, m); }
+static AURA_TGT_AVX2_PASS uint64_t pdep_bmi2(uint64_t a, uint64_t m) { return _pdep_u64(a, m); }
+static AURA_TGT_AVX2_PASS uint64_t pext_bmi2(uint64_t a, uint64_t m) { return _pext_u64(a, m); }
 #endif
 static inline int have_bmi2(void) { int v = isa(); return v == ISA_AVX2 || v == ISA_AVX512; }
 static inline uint64_t pdep64(uint64_t bits, uint64_t m, int bmi2) {

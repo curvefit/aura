@@ -552,26 +552,26 @@ static AURA_TGT_AVX512 int dec_rans_shuf32_avx512(int tl, const uint32_t *F, con
     __m256i wd0 = _mm256_setzero_si256(), wd1 = _mm256_setzero_si256(); \
     if (__builtin_expect(pend[s0] - p[s0] >= 16, 1)) { \
         __m128i raw0 = _mm_loadu_si128((const __m128i *)p[s0]); \
-        wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw0), _mm256_loadu_si256((const __m256i *)g_il_lut[m0])); \
+        wd0 = _mm256_maskz_expand_epi32((__mmask8)m0, _mm256_cvtepu16_epi32(raw0)); \
         p[s0] += 2 * __builtin_popcount(m0); \
     } else if (m0) { \
         int need0 = 2 * __builtin_popcount(m0); \
         if (pend[s0] - p[s0] < need0) return -1; \
         uint8_t tmp0[16] = {0}; \
         memcpy(tmp0, p[s0], (size_t)(pend[s0] - p[s0] < 16 ? pend[s0] - p[s0] : 16)); \
-        wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp0)), _mm256_loadu_si256((const __m256i *)g_il_lut[m0])); \
+        wd0 = _mm256_maskz_expand_epi32((__mmask8)m0, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp0))); \
         p[s0] += need0; \
     } \
     if (__builtin_expect(pend[s1] - p[s1] >= 16, 1)) { \
         __m128i raw1 = _mm_loadu_si128((const __m128i *)p[s1]); \
-        wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(raw1), _mm256_loadu_si256((const __m256i *)g_il_lut[m1])); \
+        wd1 = _mm256_maskz_expand_epi32((__mmask8)m1, _mm256_cvtepu16_epi32(raw1)); \
         p[s1] += 2 * __builtin_popcount(m1); \
     } else if (m1) { \
         int need1 = 2 * __builtin_popcount(m1); \
         if (pend[s1] - p[s1] < need1) return -1; \
         uint8_t tmp1[16] = {0}; \
         memcpy(tmp1, p[s1], (size_t)(pend[s1] - p[s1] < 16 ? pend[s1] - p[s1] : 16)); \
-        wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp1)), _mm256_loadu_si256((const __m256i *)g_il_lut[m1])); \
+        wd1 = _mm256_maskz_expand_epi32((__mmask8)m1, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp1))); \
         p[s1] += need1; \
     } \
     __m512i wd01 = _mm512_inserti64x4(_mm512_castsi256_si512(wd0), wd1, 1); \
@@ -933,29 +933,25 @@ static AURA_TGT_AVX512 int dec_rans_lut_avx512(int tl, const uint32_t *T, const 
             int s0 = 2 * z, s1 = 2 * z + 1;
             __m256i wd0 = _mm256_setzero_si256(), wd1 = _mm256_setzero_si256();
             if (__builtin_expect(pend[s0] - p[s0] >= 16, 1)) {
-                wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p[s0])),
-                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m0]));
+                wd0 = _mm256_maskz_expand_epi32((__mmask8)m0, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p[s0])));
                 p[s0] += 2 * __builtin_popcount(m0);
             } else if (m0) {
                 int need0 = 2 * __builtin_popcount(m0);
                 if (pend[s0] - p[s0] < need0) return -1;
                 uint8_t tmp0[16] = {0};
                 memcpy(tmp0, p[s0], (size_t)(pend[s0] - p[s0] < 16 ? pend[s0] - p[s0] : 16));
-                wd0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp0)),
-                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m0]));
+                wd0 = _mm256_maskz_expand_epi32((__mmask8)m0, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp0)));
                 p[s0] += need0;
             }
             if (__builtin_expect(pend[s1] - p[s1] >= 16, 1)) {
-                wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p[s1])),
-                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m1]));
+                wd1 = _mm256_maskz_expand_epi32((__mmask8)m1, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)p[s1])));
                 p[s1] += 2 * __builtin_popcount(m1);
             } else if (m1) {
                 int need1 = 2 * __builtin_popcount(m1);
                 if (pend[s1] - p[s1] < need1) return -1;
                 uint8_t tmp1[16] = {0};
                 memcpy(tmp1, p[s1], (size_t)(pend[s1] - p[s1] < 16 ? pend[s1] - p[s1] : 16));
-                wd1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp1)),
-                                                  _mm256_loadu_si256((const __m256i *)g_il_lut[m1]));
+                wd1 = _mm256_maskz_expand_epi32((__mmask8)m1, _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)tmp1)));
                 p[s1] += need1;
             }
             __m512i wd01 = _mm512_inserti64x4(_mm512_castsi256_si512(wd0), wd1, 1);
@@ -1213,10 +1209,12 @@ static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const u
        L1-resident per-context VPSHUFB tables, zero 64 KB LUT build and zero gathers. */
     if (ctx_uniform && ctx && nct > 1 && nct <= 8 && S <= 16 && tl <= 14) {
         uint8_t clo[8][16], chi[8][16], tlo[8][16], thi[8][16], flo[8][16], fhi[8][16];
+        uint16_t c16[8][16], f16[8][16];
         int16_t thr7_arr[8];
         memset(clo, 0, sizeof clo); memset(chi, 0, sizeof chi);
         memset(flo, 0, sizeof flo); memset(fhi, 0, sizeof fhi);
         memset(tlo, 0xFF, sizeof tlo); memset(thi, 0x7F, sizeof thi);
+        memset(c16, 0xFF, sizeof c16); memset(f16, 0, sizeof f16);
         for (int c = 0; c < nct; c++) {
             thr7_arr[c] = (8 < S) ? (int16_t)(C[c * S + 8] - 1) : 0x7FFF;
             for (int s = 0; s < S; s++) {
@@ -1225,6 +1223,7 @@ static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const u
                 clo[c][s] = (uint8_t)cs; chi[c][s] = (uint8_t)(cs >> 8);
                 flo[c][s] = (uint8_t)fq; fhi[c][s] = (uint8_t)(fq >> 8);
                 tlo[c][s] = (uint8_t)th; thi[c][s] = (uint8_t)(th >> 8);
+                c16[c][s] = cs; f16[c][s] = fq;
             }
         }
         const __m256i b_hi = _mm256_set1_epi16((short)0xFF00);
@@ -1298,14 +1297,13 @@ static AURA_TGT_AVX2 int dec_rans_shuf32_avx2(int tl, const uint32_t *F, const u
         for (int j_ = 0; j_ < 16; j_++) { \
             uint32_t x_ = xv_[j_], sl_ = x_ & mask; \
             int c_ = ctx[r_ + j_]; \
-            const uint32_t *Cc_ = C + c_ * S, *Fc_ = F + c_ * S; \
-            int sy_ = 0; \
-            if (S > 8 && sl_ >= Cc_[8]) sy_ = 8; \
-            if (sy_ + 4 < S && sl_ >= Cc_[sy_ + 4]) sy_ += 4; \
-            if (sy_ + 2 < S && sl_ >= Cc_[sy_ + 2]) sy_ += 2; \
-            if (sy_ + 1 < S && sl_ >= Cc_[sy_ + 1]) sy_ += 1; \
+            const uint16_t *Cc_ = c16[c_], *Fc_ = f16[c_]; \
+            int sy_ = (sl_ >= Cc_[8]) ? 8 : 0; \
+            sy_ += (sl_ >= Cc_[sy_ + 4]) ? 4 : 0; \
+            sy_ += (sl_ >= Cc_[sy_ + 2]) ? 2 : 0; \
+            sy_ += (sl_ >= Cc_[sy_ + 1]) ? 1 : 0; \
             sym[r_ + j_] = (uint16_t)sy_; \
-            xv_[j_] = Fc_[sy_] * (x_ >> tl) + (sl_ - Cc_[sy_]); \
+            xv_[j_] = (uint32_t)Fc_[sy_] * (x_ >> tl) + (sl_ - (uint32_t)Cc_[sy_]); \
         } \
         (Va) = _mm256_loadu_si256((const __m256i *)(xv_ + 0)); \
         (Vb) = _mm256_loadu_si256((const __m256i *)(xv_ + 8)); \
@@ -1456,7 +1454,7 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
                 for (int j = 1; j < 16; j++) eq &= (ctx[pos + j] == c0);
                 hits += eq;
             }
-            ctx_unif = hits >= 8;
+            ctx_unif = hits >= 13;
         }
         int r2 = n2 > 0 ? dec_rans_shuf32_avx2(tl, F, C, S, ctx, nct, ctx_unif, n2, X, p, pend, sym) : 1;
         if (r2 > 0 && tsym) r2 = dec_rans_shuf32_avx2(tl, F, C, S, tctx, nct, ctx_unif, IL_W, X, p, pend, tsym);
@@ -1477,16 +1475,13 @@ static int dec_rans_shuf32_body(int tl, const uint32_t *F, const uint32_t *C, in
     if (!T) return -1;
     for (int c = 0; c < nct; c++) {
         uint32_t *Tc = T + ((size_t)c << tl);
-        int any_sym = 0;
         for (int s = 0; s < S; s++) {
             uint32_t fs = F[c * S + s];
             if (!fs) continue;
-            any_sym = 1;
             uint32_t cs = C[c * S + s];
             uint32_t base = ((uint32_t)s << (2 * tl)) | ((fs - 1) << tl);
             for (uint32_t k = 0; k < fs; k++) Tc[cs + k] = base | k;
         }
-        if (!any_sym) memset(Tc, 0, sizeof(uint32_t) << tl);
     }
 
     int rc = 0;
@@ -1533,12 +1528,8 @@ static int dec_rans_il32(BufR *r, uint16_t *sym, int64_t n, int S, const uint8_t
     int nct = (ext && nctx_in > 1) ? nctx_in : 1;
     if (nct > 64) return -1;
     uint32_t F_stk[2048], C_stk[2048];
-    uint32_t *F = ((size_t)nct * (size_t)S <= 2048) ? F_stk : (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
-    uint32_t *C = ((size_t)nct * (size_t)S <= 2048) ? C_stk : (uint32_t *)calloc((size_t)nct * (size_t)S, sizeof(uint32_t));
-    if (F == F_stk) {
-        memset(F, 0, (size_t)nct * (size_t)S * sizeof(uint32_t));
-        memset(C, 0, (size_t)nct * (size_t)S * sizeof(uint32_t));
-    }
+    uint32_t *F = ((size_t)nct * (size_t)S <= 2048) ? F_stk : (uint32_t *)malloc((size_t)nct * (size_t)S * sizeof(uint32_t));
+    uint32_t *C = ((size_t)nct * (size_t)S <= 2048) ? C_stk : (uint32_t *)malloc((size_t)nct * (size_t)S * sizeof(uint32_t));
     uint8_t usedc[64] = {0};
     if (!F || !C) { if (F != F_stk) free(F); if (C != C_stk) free(C); return -1; }
 
@@ -1671,36 +1662,88 @@ static int enc_rans_static(BufW *w, const uint16_t *sym, int64_t n, int S) {
 
 static int dec_rans_static(BufR *r, uint16_t *sym, int64_t n, int S) {
     if (S < 1 || S > CDE_SMAX) return -1;
-    uint32_t F[CDE_SMAX + 1] = {0};
-    uint32_t C[CDE_SMAX + 2] = {0};
+    uint32_t F[CDE_SMAX], C[CDE_SMAX];
     if (read_freq_table(r, F, C, S, STATIC_TOT) <= 0) return -1;
-    C[S] = STATIC_TOT;
     uint64_t blen = br_uv(r);
     if (r->err || blen < 4 || blen > (uint64_t)(r->end - r->p)) return -1;
 
-    /* Build 1024-entry bucket lookup for fast decode */
-    uint16_t bkt[1024];
-    int cur = 0;
-    for (uint32_t b = 0; b < 1024; b++) {
-        uint32_t sl = b << 5;
-        while (cur + 1 < S && C[cur + 1] <= sl) cur++;
-        bkt[b] = (uint16_t)cur;
+    /* Compact active symbols (F[s] > 0) so zero-frequency gaps never cause an O(N * S) scan cliff */
+    uint16_t act_sym[CDE_SMAX];
+    uint32_t act_f[CDE_SMAX], act_c[CDE_SMAX + 1];
+    int m = 0;
+    for (int s = 0; s < S; s++) {
+        if (!F[s]) continue;
+        act_sym[m] = (uint16_t)s;
+        act_f[m]   = F[s];
+        act_c[m]   = C[s];
+        m++;
     }
+    act_c[m] = STATIC_TOT;
 
     const uint8_t *p = r->p, *end = r->p + blen;
     r->p = end;
     uint32_t x = rd32le(p);
     p += 4;
+
+    if (n < 64) {
+        for (int64_t i = 0; i < n; i++) {
+            uint32_t slot = x & (STATIC_TOT - 1);
+            int lo = 0, hi = m;
+            while (lo + 1 < hi) {
+                int mid = (lo + hi) >> 1;
+                if (act_c[mid] <= slot) lo = mid;
+                else hi = mid;
+            }
+            x = act_f[lo] * (x >> STATIC_L) + slot - act_c[lo];
+            while (x < (1u << 23)) {
+                if (p >= end) return -1;
+                x = (x << 8) | *p++;
+            }
+            sym[i] = act_sym[lo];
+        }
+        return (p == end && x == (1u << 23)) ? 0 : -1;
+    }
+
+    if (n >= 4096) {
+        uint16_t *lut = (uint16_t *)get_tls_rans_lut();
+        if (lut) {
+            for (int k = 0; k < m; k++) {
+                uint16_t sk = act_sym[k];
+                uint32_t c0 = act_c[k], c1 = act_c[k + 1];
+                for (uint32_t t = c0; t < c1; t++) lut[t] = sk;
+            }
+            for (int64_t i = 0; i < n; i++) {
+                uint32_t slot = x & (STATIC_TOT - 1);
+                int s = lut[slot];
+                x = F[s] * (x >> STATIC_L) + slot - C[s];
+                while (x < (1u << 23)) {
+                    if (p >= end) return -1;
+                    x = (x << 8) | *p++;
+                }
+                sym[i] = (uint16_t)s;
+            }
+            return (p == end && x == (1u << 23)) ? 0 : -1;
+        }
+    }
+
+    /* Medium streams (64 <= n < 4096, or TLS fallback): 1024-entry bucket lookup over active symbols only */
+    uint16_t bkt[1024];
+    int cur = 0;
+    for (uint32_t b = 0; b < 1024; b++) {
+        uint32_t sl = b << 5;
+        while (cur + 1 < m && act_c[cur + 1] <= sl) cur++;
+        bkt[b] = (uint16_t)cur;
+    }
     for (int64_t i = 0; i < n; i++) {
         uint32_t slot = x & (STATIC_TOT - 1);
-        int s = bkt[slot >> 5];
-        while (C[s + 1] <= slot) s++;
-        x = F[s] * (x >> STATIC_L) + slot - C[s];
+        int k = bkt[slot >> 5];
+        while (act_c[k + 1] <= slot) k++;
+        x = act_f[k] * (x >> STATIC_L) + slot - act_c[k];
         while (x < (1u << 23)) {
             if (p >= end) return -1;
             x = (x << 8) | *p++;
         }
-        sym[i] = (uint16_t)s;
+        sym[i] = act_sym[k];
     }
     return (p == end && x == (1u << 23)) ? 0 : -1;
 }

@@ -251,11 +251,6 @@ static uint64_t key_direct_span(const int64_t *key, int64_t n, int64_t *base) {
 }
 
 #ifndef AURA_VARIANT /* encoder only: not in the AVX2 pass */
-static KeyEnt *key_direct(const int64_t *key, int64_t n, int64_t *base) {
-    uint64_t span = key_direct_span(key, n, base);
-    return span ? (KeyEnt *)calloc((size_t)span, sizeof(KeyEnt)) : NULL;
-}
-
 static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *x, int64_t t, int64_t *r,
                                uint8_t *spc) {
     if (fresh) e->curr = t ? x[t - 1] : 0;
@@ -274,16 +269,77 @@ static inline void key_res_row(uint8_t op, KeyEnt *e, int fresh, const int64_t *
 /* Writer side of KEY_STEP / KEY_STATE over rows [0, n): residuals in r, special codes in spc (KEY_STATE).
    A key met for the first time in the block starts from the previous row's value (0 on row 0). */
 static int key_residuals(uint8_t op, const int64_t *x, const int64_t *key, int64_t n, int64_t *r, uint8_t *spc) {
+    if (n <= 0) return 0;
     int64_t base = 0;
-    KeyEnt *dir = key_direct(key, n, &base);
-    if (dir) {
-        for (int64_t t = 0; t < n; t++) {
-            KeyEnt *e = &dir[(uint64_t)key[t] - (uint64_t)base];
-            int fresh = !e->used;
-            e->used = 1;
-            key_res_row(op, e, fresh, x, t, r, spc);
+    uint64_t span = key_direct_span(key, n, &base);
+    if (span) {
+        const int do_pf = span > 2048;
+        const int64_t n_pf = (do_pf && n > 16) ? n - 16 : 0;
+        if (op == AURA_OP_KEY_STEP) {
+            int64_t *curr = (int64_t *)malloc((size_t)span * sizeof(int64_t));
+            uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
+            if (!curr || !used) { free(curr); free(used); return -1; }
+            int64_t prev_x = 0, t = 0;
+            for (; t < n_pf; t++) {
+                uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
+                __builtin_prefetch(used + pidx, 1, 3);
+                __builtin_prefetch(curr + pidx, 1, 3);
+                uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                int64_t cur = prev_x;
+                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
+                else used[idx] = 1;
+                int64_t v = x[t];
+                r[t] = wdiff(v, cur);
+                curr[idx] = v;
+                prev_x = v;
+            }
+            for (; t < n; t++) {
+                uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+                int64_t cur = prev_x;
+                if (__builtin_expect(used[idx], 1)) cur = curr[idx];
+                else used[idx] = 1;
+                int64_t v = x[t];
+                r[t] = wdiff(v, cur);
+                curr[idx] = v;
+                prev_x = v;
+            }
+            free(curr);
+            free(used);
+            return 0;
         }
-        free(dir);
+        int64_t *cp = (int64_t *)malloc((size_t)(2 * span) * sizeof(int64_t));
+        uint8_t *used = (uint8_t *)calloc((size_t)span, 1);
+        if (!cp || !used) { free(cp); free(used); return -1; }
+        int64_t prev_x = 0, t = 0;
+        for (; t < n_pf; t++) {
+            uint64_t pidx = (uint64_t)key[t + 16] - (uint64_t)base;
+            __builtin_prefetch(used + pidx, 1, 3);
+            __builtin_prefetch(cp + 2 * pidx, 1, 3);
+            uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            int64_t cur = prev_x, prv = 0;
+            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
+            else used[idx] = 1;
+            int64_t v = x[t];
+            if (v == 0) { spc[t] = 1; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = 0; }
+            else if (v == cur) { spc[t] = 3; r[t] = 0; cp[2 * idx + 1] = prv; cp[2 * idx] = cur; }
+            else if (prv != 0 && v == prv) { spc[t] = 2; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            else { spc[t] = 0; r[t] = wdiff(v, cur); cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            prev_x = v;
+        }
+        for (; t < n; t++) {
+            uint64_t idx = (uint64_t)key[t] - (uint64_t)base;
+            int64_t cur = prev_x, prv = 0;
+            if (__builtin_expect(used[idx], 1)) { cur = cp[2 * idx]; prv = cp[2 * idx + 1]; }
+            else used[idx] = 1;
+            int64_t v = x[t];
+            if (v == 0) { spc[t] = 1; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = 0; }
+            else if (v == cur) { spc[t] = 3; r[t] = 0; cp[2 * idx + 1] = prv; cp[2 * idx] = cur; }
+            else if (prv != 0 && v == prv) { spc[t] = 2; r[t] = 0; cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            else { spc[t] = 0; r[t] = wdiff(v, cur); cp[2 * idx + 1] = cur; cp[2 * idx] = v; }
+            prev_x = v;
+        }
+        free(cp);
+        free(used);
         return 0;
     }
     KeyHT h = {0};
@@ -731,7 +787,38 @@ static inline void fexpr_values(const AuraColumn *sl, const int64_t *restrict v,
             memcpy(&f, &u, 4);
             out[k] = (double)f;
         }
-    } else if (sl->scale >= 1 && sl->scale <= 76) {
+    } else if (sl->scale >= 1 && sl->scale <= 18) {
+#if defined(AURA_X86)
+        emit_f64_strip(v, m, sl->scale, out, 0, 0);
+#elif defined(AURA_ARM64)
+        const double p10 = P10D[sl->scale];
+        if (isa() == ISA_NEON) {
+            const double inv = INV_P10D[sl->scale];
+            const float64x2_t vp10 = vdupq_n_f64(p10), vinv = vdupq_n_f64(inv);
+            const int64x2_t lim = vdupq_n_s64(1LL << 51), nlim = vdupq_n_s64(-(1LL << 51));
+            int64_t k = 0;
+            for (; k + 2 <= m; k += 2) {
+                int64x2_t vx = vld1q_s64(v + k);
+                uint64x2_t bad = vorrq_u64(vcgtq_s64(vx, lim), vcltq_s64(vx, nlim));
+                if (__builtin_expect((vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) == 0, 1)) {
+                    float64x2_t vd  = vcvtq_f64_s64(vx);
+                    float64x2_t q0  = vmulq_f64(vd, vinv);
+                    float64x2_t rem = vfmsq_f64(vd, q0, vp10);
+                    vst1q_f64(out + k, vfmaq_f64(q0, rem, vinv));
+                } else {
+                    out[k]     = (double)v[k] / p10;
+                    out[k + 1] = (double)v[k + 1] / p10;
+                }
+            }
+            for (; k < m; k++) out[k] = (double)v[k] / p10;
+        } else {
+            for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / p10;
+        }
+#else
+        const double d = P10D[sl->scale];
+        for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
+#endif
+    } else if (sl->scale >= 19 && sl->scale <= 76) {
         const double d = P10D[sl->scale];
         for (int64_t k = 0; k < m; k++) out[k] = (double)v[k] / d;
     } else {
@@ -747,12 +834,17 @@ static void fexpr_block(const AuraColumn *sl, int e, const AuraColumn *sa, const
                         const int64_t *vb, int64_t n, const int64_t *res, int64_t *x) {
     double ad[FEXPR_CHUNK + 1], bd[FEXPR_CHUNK], pd[FEXPR_CHUNK];
     int f32 = sl->phys_kind == AURA_KIND_INT64;
+    const int need_ap = (e >= 1 && e <= 3);
+    const int need_b  = (e >= 4);
+    if (need_b && !vb) memset(bd, 0, sizeof(bd));
+    double prev_a = NAN;
     for (int64_t k0 = 0; k0 < n; k0 += FEXPR_CHUNK) {
         int64_t m = n - k0 < FEXPR_CHUNK ? n - k0 : FEXPR_CHUNK;
         /* ad[0] is the row before the chunk (NaN before row 0), ad[1..m] the chunk */
-        if (k0) fexpr_values(sa, va + k0 - 1, 1, ad); else ad[0] = NAN;
+        if (need_ap) ad[0] = prev_a;
         fexpr_values(sa, va + k0, m, ad + 1);
-        if (vb) fexpr_values(sb, vb + k0, m, bd); else memset(bd, 0, sizeof(double) * (size_t)m);
+        if (need_ap) prev_a = ad[m];
+        if (need_b && vb) fexpr_values(sb, vb + k0, m, bd);
         const double *a = ad + 1, *ap = ad, *b = bd;
         switch (e) {
         case 0:  for (int64_t k = 0; k < m; k++) pd[k] = a[k]; break;
@@ -800,6 +892,55 @@ static int ctx_count_for_mode(uint8_t ctx_mode) {
         default:                   return 1;
     }
 }
+#if defined(AURA_X86) && !defined(AURA_VARIANT)
+/* 16-wide Hillis-Steele prefix propagation for AURA_CTX_PRICE_PATH5: resolves all 16 directions in 4 palignr+blend steps */
+static AURA_TGT_AVX2 int64_t price_path5_avx2(const int64_t *restrict cv, int64_t i, int64_t n, int seeded,
+                                              uint8_t *restrict out_ctx, uint32_t *io_last) {
+    uint32_t last = *io_last;
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i v2  = _mm_set1_epi8(2);
+    const __m128i v4  = _mm_set1_epi8(4);
+    const __m128i v1  = _mm_set1_epi8(1);
+    for (; i + 16 <= n; i += 16) {
+        uint32_t up_m = 0, dn_m = 0;
+        for (int g = 0; g < 4; g++) {
+            __m256i p = _mm256_loadu_si256((const __m256i *)(cv + i + 4 * g - 1));
+            __m256i c = _mm256_loadu_si256((const __m256i *)(cv + i + 4 * g));
+            up_m |= (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(c, p))) << (4 * g);
+            dn_m |= (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(p, c))) << (4 * g);
+        }
+        uint32_t mv_m = up_m | dn_m;
+        if (__builtin_expect(mv_m == 0, 0)) {
+            uint8_t code = (uint8_t)(last + (last < 4));
+            _mm_storeu_si128((__m128i *)(out_ctx + (i - seeded)), _mm_set1_epi8((char)code));
+            continue;
+        }
+        /* Expand 16-bit masks to 16 bytes (0xFF or 0x00) */
+        const __m128i shuf = _mm_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1);
+        const __m128i bit  = _mm_setr_epi8(1,2,4,8,16,32,64,(char)128, 1,2,4,8,16,32,64,(char)128);
+        __m128i dn = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(_mm_cvtsi32_si128((int)dn_m), shuf), bit), bit);
+        __m128i mv = _mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(_mm_cvtsi32_si128((int)mv_m), shuf), bit), bit);
+        __m128i orig_mv = mv;
+        __m128i d = _mm_and_si128(dn, v2);
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero, 15), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero, 15));
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero, 14), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero, 14));
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero, 12), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero, 12));
+        d  = _mm_blendv_epi8(_mm_alignr_epi8(d,  vzero,  8), d,  mv);
+        mv = _mm_or_si128(mv, _mm_alignr_epi8(mv, vzero,  8));
+        d  = _mm_blendv_epi8(_mm_set1_epi8((char)last), d, mv);
+        __m128i lt4  = _mm_cmpgt_epi8(v4, d);
+        __m128i add1 = _mm_and_si128(_mm_andnot_si128(orig_mv, lt4), v1);
+        _mm_storeu_si128((__m128i *)(out_ctx + (i - seeded)), _mm_add_epi8(d, add1));
+        last = (uint32_t)(uint8_t)_mm_extract_epi8(d, 15);
+    }
+    *io_last = last;
+    return i;
+}
+#endif
+
 static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n_parent, int64_t n_child,
                            int64_t *const *col_i64, int64_t *const *group_counts,
                            int snap_column, uint8_t *out_ctx, int *out_nctx) {
@@ -884,15 +1025,22 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
         for (; i < mlen; i++) out_ctx[i] = (uint8_t)(cv[i + seeded] != cv[i + seeded - 1]);
     } else if (cm == AURA_CTX_DT6) {
         int64_t i = 0;
-        if (seeded == 0 && mlen > 0) { out_ctx[0] = dt_class(0); i = 1; }
-        for (; i < mlen; i++) out_ctx[i] = dt_class(wdiff(cv[i + seeded], cv[i + seeded - 1]));
+        if (seeded == 0 && mlen > 0) { out_ctx[0] = 0; i = 1; }
+        const int64_t *restrict p = cv + seeded;
+        for (; i < mlen; i++) {
+            uint64_t u = (uint64_t)p[i] - (uint64_t)p[i - 1];
+            out_ctx[i] = (uint8_t)((u >= 1) + (u >= 2) + (u >= 4) + (u >= 16) + (u >= 128));
+        }
     } else if (cm == AURA_CTX_DT_FLIP4 && sl->ref_a < s->num_columns && col_i64[sl->ref_a]) {
-        const int64_t *sd = col_i64[sl->ref_a];
-        for (int64_t i = 0; i < mlen; i++) {
-            int64_t idx = i + seeded;
-            int dt0  = (idx > 0 && cv[idx] == cv[idx - 1]) ? 1 : 0;
-            int flip = (idx > 0) ? ((sd[idx] != 0) ^ (sd[idx - 1] != 0)) : 0;
-            out_ctx[i] = (uint8_t)(dt0 * 2 + flip);
+        const int64_t *restrict sd = col_i64[sl->ref_a];
+        int64_t i = 0;
+        if (seeded == 0 && mlen > 0) { out_ctx[0] = 0; i = 1; }
+        const int64_t *restrict p = cv + seeded;
+        const int64_t *restrict sdp = sd + seeded;
+        for (; i < mlen; i++) {
+            uint8_t dt0  = (uint8_t)(p[i] == p[i - 1]);
+            uint8_t flip = (uint8_t)((sdp[i] != 0) ^ (sdp[i - 1] != 0));
+            out_ctx[i] = (uint8_t)((dt0 << 1) | flip);
         }
     } else if (cm == AURA_CTX_SIGN3) {
         for (int64_t i = 0; i < mlen; i++) {
@@ -901,10 +1049,63 @@ static void build_column_ctx(const AuraSchema *s, uint32_t column_idx, int64_t n
         }
     } else if (cm == AURA_CTX_PRICE_PATH5) {
         uint32_t last = 4;
-        for (int64_t i = 0; i < n; i++) {
-            uint8_t code = (i == 0) ? 4 : (uint8_t)td_step(cv[i - 1], cv[i], &last);
-            if (i >= seeded) out_ctx[i - seeded] = code;
+        if (seeded == 0 && n > 0) out_ctx[0] = 4;
+        int64_t i = 1;
+        for (; i < seeded && i < n; i++) (void)td_step(cv[i - 1], cv[i], &last);
+#if defined(AURA_X86)
+        if (isa() >= ISA_AVX2 && i + 16 <= n)
+            i = price_path5_avx2(cv, i, n, seeded, out_ctx, &last);
+#elif defined(AURA_ARM64)
+        if (isa() == ISA_NEON && i + 16 <= n) {
+            const uint8x16_t vzero = vdupq_n_u8(0), v2 = vdupq_n_u8(2), v4 = vdupq_n_u8(4), v1 = vdupq_n_u8(1);
+            for (; i + 16 <= n; i += 16) {
+                uint16x8_t u0, u1, d0, d1;
+                {
+                    int64x2_t p0 = vld1q_s64(cv + i - 1),  c0 = vld1q_s64(cv + i + 0);
+                    int64x2_t p1 = vld1q_s64(cv + i + 1),  c1 = vld1q_s64(cv + i + 2);
+                    int64x2_t p2 = vld1q_s64(cv + i + 3),  c2 = vld1q_s64(cv + i + 4);
+                    int64x2_t p3 = vld1q_s64(cv + i + 5),  c3 = vld1q_s64(cv + i + 6);
+                    uint32x4_t ua = vmovn_high_u64(vmovn_u64(vcgtq_s64(c0, p0)), vcgtq_s64(c1, p1));
+                    uint32x4_t ub = vmovn_high_u64(vmovn_u64(vcgtq_s64(c2, p2)), vcgtq_s64(c3, p3));
+                    uint32x4_t da = vmovn_high_u64(vmovn_u64(vcltq_s64(c0, p0)), vcltq_s64(c1, p1));
+                    uint32x4_t db = vmovn_high_u64(vmovn_u64(vcltq_s64(c2, p2)), vcltq_s64(c3, p3));
+                    u0 = vmovn_high_u32(vmovn_u32(ua), ub);
+                    d0 = vmovn_high_u32(vmovn_u32(da), db);
+                }
+                {
+                    int64x2_t p4 = vld1q_s64(cv + i + 7),  c4 = vld1q_s64(cv + i + 8);
+                    int64x2_t p5 = vld1q_s64(cv + i + 9),  c5 = vld1q_s64(cv + i + 10);
+                    int64x2_t p6 = vld1q_s64(cv + i + 11), c6 = vld1q_s64(cv + i + 12);
+                    int64x2_t p7 = vld1q_s64(cv + i + 13), c7 = vld1q_s64(cv + i + 14);
+                    uint32x4_t ua = vmovn_high_u64(vmovn_u64(vcgtq_s64(c4, p4)), vcgtq_s64(c5, p5));
+                    uint32x4_t ub = vmovn_high_u64(vmovn_u64(vcgtq_s64(c6, p6)), vcgtq_s64(c7, p7));
+                    uint32x4_t da = vmovn_high_u64(vmovn_u64(vcltq_s64(c4, p4)), vcltq_s64(c5, p5));
+                    uint32x4_t db = vmovn_high_u64(vmovn_u64(vcltq_s64(c6, p6)), vcltq_s64(c7, p7));
+                    u1 = vmovn_high_u32(vmovn_u32(ua), ub);
+                    d1 = vmovn_high_u32(vmovn_u32(da), db);
+                }
+                uint8x16_t up = vmovn_high_u16(vmovn_u16(u0), u1);
+                uint8x16_t dn = vmovn_high_u16(vmovn_u16(d0), d1);
+                uint8x16_t mv = vorrq_u8(up, dn);
+                uint8x16_t orig_mv = mv;
+                uint8x16_t d = vandq_u8(dn, v2);
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 15));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 15));
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 14));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 14));
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 12));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 12));
+                d  = vbslq_u8(mv, d, vextq_u8(vzero, d, 8));
+                mv = vorrq_u8(mv, vextq_u8(vzero, mv, 8));
+                d  = vbslq_u8(mv, d, vdupq_n_u8((uint8_t)last));
+                uint8x16_t lt4  = vcltq_u8(d, v4);
+                uint8x16_t add1 = vandq_u8(vbicq_u8(lt4, orig_mv), v1);
+                vst1q_u8(out_ctx + (i - seeded), vaddq_u8(d, add1));
+                last = vgetq_lane_u8(d, 15);
+            }
         }
+#endif
+        for (; i < n; i++) out_ctx[i - seeded] = (uint8_t)td_step(cv[i - 1], cv[i], &last);
     } else {
         *out_nctx = 1;
     }

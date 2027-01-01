@@ -4,11 +4,16 @@
    docs/SPEC.md: 6.1-6.3, 6.5, 6.8-6.10.
    Included by the unity file csrc/aura.c twice on x86-64: the baseline pass and the AVX2 pass. */
 
+#ifndef AURA_VARIANT
+#define DEC_F_SUB           1 /* internal nested lane (disallows nested L_RLE / L_SPLIT) */
+#define DEC_F_NO_CONST_FILL 2 /* L_CONST (!sp0): write only vals[0] = v0, skip filling vals[1..n) */
+#endif
+
 static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
-                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const, int *out_has_spec,
                          uint16_t *sym_scratch, int64_t sym_cap,
                          uint16_t *csym_scratch, int64_t csym_cap,
-                         int64_t **rle_scratch, int64_t *rle_cap, int sub);
+                         int64_t **rle_scratch, int64_t *rle_cap, int flags);
 
 static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
     uint8_t ltag = br_u8(r);
@@ -33,19 +38,13 @@ static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
     int64_t need_bytes = (n * free_b + 7) / 8;
     if (r->end - r->p < need_bytes) return -1;
 
-    uint8_t *pad = NULL;
     const uint8_t *rb = r->p;
-    if (r->end - r->p < need_bytes + 16) {
-        pad = (uint8_t *)calloc((size_t)(need_bytes + 24), 1);
-        if (!pad) return -1;
-        memcpy(pad, r->p, (size_t)need_bytes);
-        rb = pad;
-    }
     r->p += need_bytes;
 
     int bmi2 = have_bmi2();
-    int64_t bpos = 0;
-    for (int64_t i = 0; i < n; i++) {
+    int64_t bpos = 0, i = 0;
+    /* Main loop: read directly from stream while 24 bytes remain (rb_bits reads at most +12 bytes per half) */
+    for (; i < n && (bpos >> 3) + 24 <= need_bytes; i++) {
         uint64_t vlo = tmpl_lo, vhi = tmpl_hi;
         if (nb_lo) {
             uint64_t bits = rb_bits(rb, bpos, nb_lo);
@@ -60,7 +59,27 @@ static int dec_lane_bytes16(BufR *r, uint8_t *out16, int64_t n) {
         memcpy(out16 + 16 * i, &vlo, 8);
         memcpy(out16 + 16 * i + 8, &vhi, 8);
     }
-    free(pad);
+    if (i < n) {
+        uint8_t tail[64] = {0};
+        int64_t tail_off = need_bytes > 40 ? need_bytes - 40 : 0;
+        memcpy(tail, rb + tail_off, (size_t)(need_bytes - tail_off));
+        int64_t tbpos = bpos - (tail_off << 3);
+        for (; i < n; i++) {
+            uint64_t vlo = tmpl_lo, vhi = tmpl_hi;
+            if (nb_lo) {
+                uint64_t bits = rb_bits(tail, tbpos, nb_lo);
+                tbpos += nb_lo;
+                vlo |= pdep64(bits, diff_lo, bmi2);
+            }
+            if (nb_hi) {
+                uint64_t bits = rb_bits(tail, tbpos, nb_hi);
+                tbpos += nb_hi;
+                vhi |= pdep64(bits, diff_hi, bmi2);
+            }
+            memcpy(out16 + 16 * i, &vlo, 8);
+            memcpy(out16 + 16 * i + 8, &vhi, 8);
+        }
+    }
     return 0;
 }
 
@@ -287,6 +306,38 @@ static inline __attribute__((always_inline)) void cde_patch(const CdeRun *R, Cde
     c->ci = ci;
     c->bpos = bp;
 }
+
+/* Same as cde_patch, with 1 bit per item in m (as AVX-512 compare masks give them). */
+static inline __attribute__((always_inline)) void cde_patch1(const CdeRun *R, CdeCur *c, const uint16_t *restrict sym,
+                                                             int64_t *restrict vals, int64_t i, uint32_t m,
+                                                             const int fl) {
+    int64_t ci = c->ci, bp = c->bpos;
+    const int fast = bp <= R->grp_lim;
+    while (m) {
+        int j = __builtin_ctz(m);
+        m &= m - 1;
+        int s = sym[i + j];
+        if (fl & CG_HOT) {
+            int h = (s == R->hot);
+            int cold = (int)R->csym[ci];
+            s += (-h) & cold;
+            ci += h;
+        }
+        const CdeSym *e = &R->t[s];
+        uint64_t bits;
+        if (fast) {
+            uint64_t w;
+            memcpy(&w, R->rb + (bp >> 3), 8);
+            bits = (w >> (bp & 7)) & e->mask;
+        } else {
+            bits = e->nb ? rb_bits_safe(R->rb, R->raw_len, R->tail_rb, bp, e->nb) : 0;
+        }
+        vals[i + j] = (int64_t)((e->base | bits) * e->mul);
+        bp += e->nb;
+    }
+    c->ci = ci;
+    c->bpos = bp;
+}
 #endif
 #endif
 
@@ -305,31 +356,41 @@ static void cde_resolve_scalar(const CdeRun *R, CdeCur *cur, const uint16_t *res
 }
 
 #if defined(AURA_X86) && !defined(AURA_VARIANT) /* hand-written kernels: once, in the baseline pass */
-/* AVX-512BW/F 32-wide int16 & 16-wide int32 dictionary reconstruction for lanes without special/copy symbols */
+/* AVX-512BW/F 32-wide int16 & 16-wide int32 constant-symbol reconstruction for lanes without special/copy symbols:
+   covers both dictionary entries and nb==0 constant escape classes, patches groups with few escapes via cde_patch1,
+   and returns 0 to let cde_resolve_vec fall back to cde_resolve_avx2 when no contiguous prefix qualifies. */
 static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, const uint16_t *restrict sym,
                                                      int64_t *restrict vals, uint8_t *restrict spec, int64_t n,
                                                      const int64_t *dict) {
-    int lim32 = R->K < 32 ? R->K : 32;
-    if (R->hot >= 0 && R->hot < lim32) lim32 = R->hot;
-    if (lim32 <= 0) return 0;
-    int lim16 = lim32 < 16 ? lim32 : 16;
-    int fits16 = 1, fits32 = 1;
-    for (int j = 0; j < lim32; j++) {
-        if (dict[j] < -32768 || dict[j] > 32767) fits16 = 0;
-        if (j < lim16 && (dict[j] < INT32_MIN || dict[j] > INT32_MAX)) fits32 = 0;
+    (void)spec; (void)dict;
+    int64_t v[32] = {0};
+    int npre16 = 0, npre32 = 0, ok16 = 1, ok32 = 1;
+    int lim = R->nsym < 32 ? R->nsym : 32;
+    for (int s = 0; s < lim && (ok16 || ok32); s++) {
+        const CdeSym *e = &R->t[s];
+        if (s == R->hot || e->nb) { ok16 = ok32 = 0; break; }
+        int64_t val = (int64_t)(e->base * e->mul);
+        v[s] = val;
+        if (ok16 && val >= -32768 && val <= 32767) npre16 = s + 1;
+        else ok16 = 0;
+        if (ok32 && s < 16 && val >= INT32_MIN && val <= INT32_MAX) npre32 = s + 1;
+        else ok32 = 0;
     }
+    if (npre16 <= 0 && npre32 <= 0) return 0;
+    /* Prefer 32-wide int16 unless a wider int32 prefix among 0..15 covers strictly more symbols */
+    int use16 = npre16 > 0 && !(npre16 < 16 && npre32 > npre16);
     int64_t i = 0;
     CdeCur c = *cur;
-    (void)spec; /* no special codes in a plain lane */
-    if (fits16) {
+    if (use16) {
         int16_t d16_arr[32] = {0};
-        for (int j = 0; j < lim32; j++) d16_arr[j] = (int16_t)dict[j];
+        for (int j = 0; j < npre16; j++) d16_arr[j] = (int16_t)v[j];
         const __m512i lut16 = _mm512_loadu_si512((const void *)d16_arr);
-        const __m512i max_d = _mm512_set1_epi16((short)(lim32 - 1));
+        const __m512i max_d = _mm512_set1_epi16((short)(npre16 - 1));
         for (; i + 32 <= n; i += 32) {
             if (c.ci > R->ncold) { *cur = c; return -1; }
             __m512i sv = _mm512_loadu_si512((const void *)(sym + i));
-            if (__builtin_expect(_mm512_cmpgt_epi16_mask(sv, max_d) == 0, 1)) {
+            uint32_t miss = (uint32_t)_mm512_cmpgt_epi16_mask(sv, max_d);
+            if (__builtin_expect(miss == 0 || __builtin_popcount(miss) <= 2 * CDE_PATCH_MAX, 1)) {
                 __m512i d16  = _mm512_permutexvar_epi16(sv, lut16);
                 __m256i lo16 = _mm512_castsi512_si256(d16);
                 __m256i hi16 = _mm512_extracti64x4_epi64(d16, 1);
@@ -337,24 +398,41 @@ static AURA_TGT_AVX512 int64_t cde_resolve_avx512(const CdeRun *R, CdeCur *cur, 
                 _mm512_storeu_si512((void *)(vals + i + 8),  _mm512_cvtepi16_epi64(_mm256_extracti128_si256(lo16, 1)));
                 _mm512_storeu_si512((void *)(vals + i + 16), _mm512_cvtepi16_epi64(_mm256_castsi256_si128(hi16)));
                 _mm512_storeu_si512((void *)(vals + i + 24), _mm512_cvtepi16_epi64(_mm256_extracti128_si256(hi16, 1)));
+                if (miss) {
+                    uint32_t mlo = miss & 0xFFFFu, mhi = miss >> 16;
+                    if (mlo) {
+                        if (R->hot >= 0) cde_patch1(R, &c, sym, vals, i, mlo, CG_HOT);
+                        else cde_patch1(R, &c, sym, vals, i, mlo, 0);
+                    }
+                    if (mhi) {
+                        if (c.ci > R->ncold) { *cur = c; return -1; }
+                        if (R->hot >= 0) cde_patch1(R, &c, sym, vals, i + 16, mhi, CG_HOT);
+                        else cde_patch1(R, &c, sym, vals, i + 16, mhi, 0);
+                    }
+                }
             } else {
                 cde_group_plain(R, &c, sym, vals, i, 16);
                 if (c.ci > R->ncold) { *cur = c; return -1; }
                 cde_group_plain(R, &c, sym, vals, i + 16, 16);
             }
         }
-    } else if (fits32) {
+    } else {
         int32_t d32_arr[16] = {0};
-        for (int j = 0; j < lim16; j++) d32_arr[j] = (int32_t)dict[j];
+        for (int j = 0; j < npre32; j++) d32_arr[j] = (int32_t)v[j];
         const __m512i lut32 = _mm512_loadu_si512((const void *)d32_arr);
-        const __m256i max_d = _mm256_set1_epi16((short)(lim16 - 1));
+        const __m256i max_d = _mm256_set1_epi16((short)(npre32 - 1));
         for (; i + 16 <= n; i += 16) {
             if (c.ci > R->ncold) { *cur = c; return -1; }
             __m256i sv = _mm256_loadu_si256((const __m256i *)(sym + i));
-            if (__builtin_expect(_mm256_cmpgt_epi16_mask(sv, max_d) == 0, 1)) {
+            uint32_t miss = (uint32_t)_mm256_cmpgt_epi16_mask(sv, max_d);
+            if (__builtin_expect(miss == 0 || __builtin_popcount(miss) <= CDE_PATCH_MAX, 1)) {
                 __m512i d32 = _mm512_permutexvar_epi32(_mm512_cvtepu16_epi32(sv), lut32);
                 _mm512_storeu_si512((void *)(vals + i + 0), _mm512_cvtepi32_epi64(_mm512_castsi512_si256(d32)));
                 _mm512_storeu_si512((void *)(vals + i + 8), _mm512_cvtepi32_epi64(_mm512_extracti64x4_epi64(d32, 1)));
+                if (miss) {
+                    if (R->hot >= 0) cde_patch1(R, &c, sym, vals, i, miss, CG_HOT);
+                    else cde_patch1(R, &c, sym, vals, i, miss, 0);
+                }
             } else {
                 cde_group_plain(R, &c, sym, vals, i, 16);
             }
@@ -405,16 +483,17 @@ static AURA_TGT_AVX2 inline __attribute__((always_inline)) int64_t cde_avx2_loop
             if (c.ci > R->ncold) { *cc = c; return -1; }
             __m256i sv  = _mm256_loadu_si256((const __m256i *)(sym + i));
             __m256i ilo = _mm256_or_si256(sv, m_odd);         /* low byte: symbol, high byte: zero result */
-            int all;
+            uint32_t out;
             if (pre) {
-                all = _mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, vlast)) == 0;
+                out = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi16(sv, vlast));
             } else {
                 __m256i inw = _mm256_cmpeq_epi16(_mm256_min_epu16(sv, v15), sv);
                 __m256i okb = _mm256_shuffle_epi8(okv, ilo);
                 __m256i ok  = _mm256_and_si256(inw, _mm256_or_si256(okb, _mm256_slli_epi16(okb, 8)));
-                all = _mm256_movemask_epi8(ok) == -1;
+                out = ~(uint32_t)_mm256_movemask_epi8(ok);
             }
-            if (__builtin_expect(all, 1)) {
+            uint32_t out1 = out & 0x55555555u;
+            if (__builtin_expect(out1 == 0 || __builtin_popcount(out1) <= CDE_PATCH_MAX, 1)) {
                 __m256i ihi = _mm256_or_si256(_mm256_slli_epi16(sv, 8), m_even);
                 __m256i d16 = _mm256_or_si256(_mm256_shuffle_epi8(lut_lo, ilo), _mm256_shuffle_epi8(lut_hi, ihi));
                 __m128i lo8 = _mm256_castsi256_si128(d16);
@@ -423,6 +502,10 @@ static AURA_TGT_AVX2 inline __attribute__((always_inline)) int64_t cde_avx2_loop
                 _mm256_storeu_si256((__m256i *)(vals + i + 4),  _mm256_cvtepi16_epi64(_mm_srli_si128(lo8, 8)));
                 _mm256_storeu_si256((__m256i *)(vals + i + 8),  _mm256_cvtepi16_epi64(hi8));
                 _mm256_storeu_si256((__m256i *)(vals + i + 12), _mm256_cvtepi16_epi64(_mm_srli_si128(hi8, 8)));
+                if (out1) {
+                    if (R->hot >= 0) cde_patch(R, &c, sym, vals, i, out1, CG_HOT);
+                    else cde_patch(R, &c, sym, vals, i, out1, 0);
+                }
             } else {
                 cde_group_plain(R, &c, sym, vals, i, 16);
             }
@@ -476,10 +559,15 @@ static AURA_TGT_AVX2 int64_t cde_resolve_avx2(const CdeRun *R, CdeCur *cur, cons
             __m128i inw = _mm_cmpeq_epi16(_mm_min_epu16(sv8, v7), sv8);
             __m128i okb = _mm_shuffle_epi8(okv8, _mm_or_si128(sv8, m_odd8));
             __m128i ok  = _mm_and_si128(inw, _mm_or_si128(okb, _mm_slli_epi16(okb, 8)));
-            if (__builtin_expect(_mm_movemask_epi8(ok) == 0xFFFF, 1)) {
+            uint32_t out1 = (~(uint32_t)_mm_movemask_epi8(ok)) & 0x5555u;
+            if (__builtin_expect(out1 == 0 || __builtin_popcount(out1) <= 2, 1)) {
                 __m256i d32v = _mm256_permutevar8x32_epi32(lut32, _mm256_cvtepu16_epi32(sv8));
                 _mm256_storeu_si256((__m256i *)(vals + i + 0), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(d32v)));
                 _mm256_storeu_si256((__m256i *)(vals + i + 4), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(d32v, 1)));
+                if (out1) {
+                    if (R->hot >= 0) cde_patch(R, &c, sym, vals, i, out1, CG_HOT);
+                    else cde_patch(R, &c, sym, vals, i, out1, 0);
+                }
             } else {
                 cde_group_plain(R, &c, sym, vals, i, 8);
             }
@@ -737,7 +825,10 @@ static int64_t cde_resolve_vec(const CdeRun *R, CdeCur *cur, const uint16_t *res
 #if defined(AURA_X86)
     if (v >= ISA_AVX2) {
         if (prefix) return cde_resolve_avx2_prefix(R, cur, sym, vals, spec, n);
-        if (v == ISA_AVX512 && n >= 32) return cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
+        if (v == ISA_AVX512 && n >= 32) {
+            int64_t done = cde_resolve_avx512(R, cur, sym, vals, spec, n, dict);
+            if (done != 0) return done;
+        }
         return cde_resolve_avx2(R, cur, sym, vals, n);
     }
 #elif defined(AURA_ARM64)
@@ -755,7 +846,8 @@ static int64_t cde_resolve_vec(const CdeRun *R, CdeCur *cur, const uint16_t *res
    least one item), the place of its own value, which is read before the run is written. Short runs are
    written four items at a time while those stores stay below the next run value. */
 static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec, int64_t n,
-                        uint16_t *sym_scratch, int64_t sym_cap, uint16_t *csym_scratch, int64_t csym_cap,
+                        int *out_has_spec, uint16_t *sym_scratch, int64_t sym_cap,
+                        uint16_t *csym_scratch, int64_t csym_cap,
                         int64_t **rle_scratch, int64_t *rle_cap) {
     uint64_t R = br_uv(r);
     if (r->err || R < 1 || R > (uint64_t)n) return -1;
@@ -780,11 +872,17 @@ static int dec_lane_rle(BufR *r, int64_t *restrict vals, uint8_t *restrict spec,
         if (!rl) goto out;
         own_rl = 1;
     }
+    int rle_hs = 0;
     if (dec_lane_base(r, vals + tail, spec ? spec + tail : NULL, n_spec, NULL, 1, (int64_t)R, NULL,
-                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, 1) < 0 ||
-        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL,
-                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, 1) < 0)
+                      (spec && out_has_spec) ? &rle_hs : NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, DEC_F_SUB) < 0 ||
+        dec_lane_base(r, rl, NULL, 0, NULL, 1, (int64_t)R, NULL, NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, DEC_F_SUB) < 0)
         goto out;
+    if (spec && out_has_spec) {
+        if (rle_hs) *out_has_spec = 1;
+        else spec = NULL; /* zero specials in any run: skip expanding spec[] */
+    }
     int64_t pos = 0;
     for (int64_t j = 0; j < (int64_t)R; j++) {
         int64_t l = rl[j];
@@ -813,8 +911,8 @@ static int dec_lane_split(BufR *r, int64_t *restrict vals, uint8_t *restrict spe
                           uint16_t *csym_scratch, int64_t csym_cap) {
     int B = br_u8(r);
     if (r->err || (B != 23 && B != 52)) return -1;
-    if (dec_lane_base(r, vals, NULL, 0, ext, nctx, n, NULL,
-                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, 1) < 0) return -1;
+    if (dec_lane_base(r, vals, NULL, 0, ext, nctx, n, NULL, NULL,
+                      sym_scratch, sym_cap, csym_scratch, csym_cap, NULL, NULL, DEC_F_SUB) < 0) return -1;
     uint64_t len = (uint64_t)(r->end - r->p);
     if (len != ((uint64_t)n * (uint64_t)B + 7) / 8) return -1;
     const uint8_t *rb = r->p;
@@ -842,16 +940,17 @@ static int dec_lane_int_ex(BufR *outer_r, int64_t *restrict vals, uint8_t *restr
                            uint16_t *sym_scratch, int64_t sym_cap,
                            uint16_t *csym_scratch, int64_t csym_cap,
                            int64_t **rle_scratch, int64_t *rle_cap) {
-    return dec_lane_base(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, sym_scratch, sym_cap,
+    return dec_lane_base(outer_r, vals, spec, n_spec, ext, nctx, n, out_is_const, NULL, sym_scratch, sym_cap,
                          csym_scratch, csym_cap, rle_scratch, rle_cap, 0);
 }
 
 static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restrict spec, int n_spec,
-                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const,
+                         const uint8_t *ext, int nctx, int64_t n, int *out_is_const, int *out_has_spec,
                          uint16_t *sym_scratch, int64_t sym_cap,
                          uint16_t *csym_scratch, int64_t csym_cap,
-                         int64_t **rle_scratch, int64_t *rle_cap, int sub) {
+                         int64_t **rle_scratch, int64_t *rle_cap, int flags) {
     if (out_is_const) *out_is_const = 0;
+    if (out_has_spec) *out_has_spec = 0;
     uint64_t lane_len = br_uv(outer_r);
     if (outer_r->err || lane_len > (uint64_t)(outer_r->end - outer_r->p)) return -1;
     BufR r = {outer_r->p, outer_r->p + lane_len, 0};
@@ -869,11 +968,14 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
         uint8_t sp0 = br_u8(&r);
         int64_t v0  = sp0 ? 0 : br_sv(&r);
         if (r.err || r.p != r.end || (sp0 && (!spec || sp0 > n_spec))) return -1;
-        if (spec) memset(spec, sp0, (size_t)n);
         if (!sp0) {
-            for (int64_t i = 0; i < n; i++) vals[i] = v0;
+            if (spec && !out_has_spec) memset(spec, 0, (size_t)n);
+            if (flags & DEC_F_NO_CONST_FILL) vals[0] = v0;
+            else for (int64_t i = 0; i < n; i++) vals[i] = v0;
             if (out_is_const) *out_is_const = 1;
         } else {
+            if (out_has_spec) *out_has_spec = 1;
+            if (spec) memset(spec, sp0, (size_t)n);
             memset(vals, 0, sizeof(int64_t) * (size_t)n);
             if (out_is_const) *out_is_const = 2;
         }
@@ -881,7 +983,7 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     }
 
     if (mode == L_SPARSE) {
-        if (spec) memset(spec, 0, (size_t)n);
+        if (spec && !out_has_spec) memset(spec, 0, (size_t)n);
         int nc = br_u8(&r);
         if (r.err || nc < 1 || nc > 8) return -1;
         int64_t def[8];
@@ -909,10 +1011,12 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
         return (r.p == r.end) ? 0 : -1;
     }
 
-    if (mode == L_RLE) return sub ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n, sym_scratch, sym_cap, csym_scratch,
-                                                     csym_cap, rle_scratch, rle_cap);
-    if (mode == L_SPLIT) return sub ? -1 : dec_lane_split(&r, vals, spec, ext, nctx, n, sym_scratch, sym_cap,
-                                                         csym_scratch, csym_cap);
+    if (mode == L_RLE) return (flags & DEC_F_SUB) ? -1 : dec_lane_rle(&r, vals, spec, n_spec, n, out_has_spec,
+                                                                      sym_scratch, sym_cap, csym_scratch, csym_cap,
+                                                                      rle_scratch, rle_cap);
+    if (mode == L_SPLIT) return (flags & DEC_F_SUB) ? -1 : dec_lane_split(&r, vals, out_has_spec ? NULL : spec,
+                                                                          ext, nctx, n, sym_scratch, sym_cap,
+                                                                          csym_scratch, csym_cap);
 
     if (mode == L_RAW64) {
         uint8_t hs = br_u8(&r);
@@ -927,13 +1031,16 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
 #endif
         if (hs) {
             const uint8_t *sp_p = r.p + 8 * (size_t)n;
+            uint8_t any_sc = 0;
             for (int64_t k = 0; k < n; k++) {
                 uint8_t sc = sp_p[k];
                 if (sc > (uint8_t)n_spec) return -1;
                 spec[k] = sc;
+                any_sc |= sc;
                 if (sc) vals[k] = 0;
             }
-        } else if (spec) {
+            if (out_has_spec) *out_has_spec = (any_sc != 0);
+        } else if (spec && !out_has_spec) {
             memset(spec, 0, (size_t)n);
         }
         r.p = r.end;
@@ -950,7 +1057,8 @@ static int dec_lane_base(BufR *outer_r, int64_t *restrict vals, uint8_t *restric
     if (has_spec) {
         nsp = br_u8(&r);
         if (!spec || nsp < 1 || nsp > n_spec) return -1;
-    } else if (spec) {
+        if (out_has_spec) *out_has_spec = 1;
+    } else if (spec && !out_has_spec) {
         memset(spec, 0, (size_t)n);
     }
 
