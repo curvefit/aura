@@ -16,7 +16,7 @@ use crate::writer::{AttachmentCodec, Writer};
 
 use super::{
     apply_source_meta, read_bytes, read_u8, read_uv, write_bytes, write_uv, PortOptions,
-    RevertEnvelope, SourceKind, Unwrapped, REVERT_ATTACHMENT_NAME,
+    RevertEnvelope, SourceKind, Unwrapped, REVERT_ATTACHMENT_NAME, SRVT_V1,
 };
 
 const ARROW_FILE_MAGIC: &[u8; 6] = b"ARROW1";
@@ -959,6 +959,7 @@ pub(crate) fn port_arrow_ipc(
     }
 
     let env = RevertEnvelope {
+        version: SRVT_V1,
         source_kind: SourceKind::ArrowIpc,
         outer_kind: unwrapped.outer_kind,
         canonical_only: false,

@@ -14,6 +14,9 @@ Usage: aura <command> [options]
 Commands:
   info <file>                  Columns, rows, blocks, time range, size and metadata
   verify <file>                Check every CRC and decode every block
+  verify <file> --against <source> [--threads N]
+                               Also restore the source and compare it with <source>; nothing is written
+                               ('aura verify --help' says what that proves)
   head <file> [-n N]           Print the first N rows (default 10) as tab-separated text
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
   write <in> <out> [options]   Write the table of <in> (an .aura file or a CSV file) as <out> (see below)
@@ -21,7 +24,7 @@ Commands:
                                ('aura port --help' for the options)
   revert <in.aura> <out> [options]
                                Restore original payload from source.revert attachment and verify SHA-256
-                               ('aura revert --help' for the options)
+                               ('aura revert --help' for the options; --check writes nothing)
   suggest <in> [options]       What write would choose for <in>, without writing: the plan and its relations
   plan export <file>           Print the plan of a file as text (write --plan takes it)
   notes show <file>            Print the notes area: the 512 bytes of text at the start of the file
@@ -91,12 +94,14 @@ and --qty NAME (two of these level columns), --snapshot C (a boolean column: the
 --no-snapshot, the file is an order book that can be replayed. That needs a file that is one instrument's one feed,
 prices that are prices (not offsets) and quantities that are not negative; without them the levels are plain columns.
 
-The written file is read back and checked against the source before it lands at <out>. A Parquet file is ported in
-bounded memory, with room beside <out> for the distinct values of its long text columns while the command runs; the
-other formats are held in memory.";
+The written file is read back and checked against the source before it lands at <out>; --no-verify leaves that out (the
+line printed says verified=false), for a caller that runs `aura verify <out> --against <in>` before it relies on <out>.
+A Parquet file is read once, front to back, and ported in bounded memory, with room beside <out> for the distinct
+values of its long text columns while the command runs; the other formats are held in memory.";
 
 const REVERT_HELP: &str = "\
 Usage: aura revert <in.aura> <out> [options]
+       aura revert <in.aura> --check [--threads N]
 
 --to parquet|vortex (the format of a file ported from one of them; vortex needs the Python package),
 --compression CODEC (of a Parquet file: zstd, gzip or brotli, each with an optional :LEVEL as in zstd:9, or snappy,
@@ -105,7 +110,33 @@ lz4, none; default zstd), --no-verify (write the file even when it does not matc
 
 The restored file is checked against the hash recorded in the source.revert attachment. A file without one (it was not
 ported from Parquet) is exported all the same, and the line printed says verified=false: there is nothing to check it
-against.";
+against.
+
+--check restores the source without writing it, and checks it the same way. For a CSV, JSON, DBN or Arrow IPC source that
+proves that the payload comes back byte for byte (SHA-256). For a Parquet source it proves that a table with the recorded
+hash comes back: every value (floats bit for bit), null, list and row in its order, the Arrow schema, the metadata and
+where its keys are. It does not prove the bytes of the Parquet file, which are not kept: its codec, encodings, pages,
+row groups, statistics and the writer's name. 'aura verify <in.aura> --against <source>' compares with the source itself.";
+
+const VERIFY_HELP: &str = "\
+Usage: aura verify <file>
+       aura verify <file> --against <source> [--threads N]
+
+Check every CRC and decode every block. With --against, also restore the source in memory and compare it with the file
+<source>, which is read once, front to back; nothing is written. 'error:' and exit status 1 when anything differs.
+
+What 'verified=true' proves then:
+- a CSV, JSON, DBN or Arrow IPC source: <file> gives back the payload of <source> byte for byte (of a .gz, .zst or .zip:
+  what is inside, not the archive).
+- a Parquet source: <file> gives back the same table. Every value of every column is compared with <source>, floats bit
+  for bit, with the nulls, the lists and the order of the rows; so are the column names, the Arrow types, the field
+  and schema metadata and where its keys are; and the table has the hash that the port recorded, so a later
+  'aura revert' accepts it. It does not prove the bytes of the Parquet file, which are not kept: its codec,
+  encodings, pages, row groups, statistics and the writer's name.
+'same_file=true' says that <source> is, by its SHA-256, the very file that was ported.
+
+Both files are read by this program: an independent reader (for Parquet, aura.content_hash of the Python package, which
+reads with pyarrow) gives the hash that this prints without a word of it.";
 
 /// A user-facing error: printed as `error: <message>`, exit status 1. A closed output pipe (for example
 /// `aura head f.aura | head -3`) ends the program quietly with status 0.
@@ -169,6 +200,9 @@ fn command_help(cmd: &str) -> String {
     if cmd == "revert" {
         return REVERT_HELP.to_string();
     }
+    if cmd == "verify" {
+        return VERIFY_HELP.to_string();
+    }
     let at = format!("  {cmd} ");
     let lines: Vec<&str> = USAGE.lines().collect();
     match lines.iter().position(|l| l.starts_with(&at)) {
@@ -202,7 +236,7 @@ fn run(args: &[OsString]) -> CliResult {
     }
     match cmd.to_str() {
         Some("info") => info(&one_file(rest, "info")?),
-        Some("verify") => verify(&one_file(rest, "verify")?),
+        Some("verify") => verify_cmd(rest),
         Some("head") => {
             let (file, opts) = file_and_options(rest, "head", &["-n"])?;
             let n = match opts.first() {
@@ -860,14 +894,33 @@ fn time_text(v: aura::TimeValue) -> String {
     }
 }
 
-fn verify(path: &Path) -> CliResult {
-    let t0 = Instant::now();
-    let f = File::open(path)?;
-    let b = f
-        .query()
-        .verify_crc(true)
-        .finish()
-        .map_err(|e| cli_err(format!("'{}' failed verification: {e}", path.display())))?;
+/// `aura verify <file> [--against <source> [--threads N]]`
+fn verify_cmd(args: &[OsString]) -> CliResult {
+    let (mut files, mut source, mut threads) = (Vec::new(), None, None);
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--against" {
+            i += 1;
+            let v = args.get(i);
+            source = Some(v.ok_or_else(|| usage_error("--against needs the source file"))?);
+        } else if args[i] == "--threads" {
+            i += 1;
+            threads = Some(thread_option(args.get(i))?);
+        } else {
+            files.push(args[i].clone());
+        }
+        i += 1;
+    }
+    let path = one_file(&files, "verify")?;
+    match source {
+        Some(source) => verify_against(&path, Path::new(source), threads.unwrap_or(0)),
+        None if threads.is_some() => Err(usage_error("--threads goes with --against")),
+        None => verify(&path),
+    }
+}
+
+/// Check the CRCs of the attachments and decode those that the core can, and say how many there are.
+fn verify_attachments(f: &File, path: &Path) -> Result<String, CliError> {
     let atts = f.attachments();
     for a in &atts {
         f.attachment_stored(&a.name, true).map_err(|e| {
@@ -887,17 +940,59 @@ fn verify(path: &Path) -> CliResult {
             })?;
         }
     }
-    let att_note = if atts.is_empty() {
+    Ok(if atts.is_empty() {
         String::new()
     } else {
         format!(", {} attachment(s)", atts.len())
-    };
+    })
+}
+
+fn verify(path: &Path) -> CliResult {
+    let t0 = Instant::now();
+    let f = File::open(path)?;
+    let b = f
+        .query()
+        .verify_crc(true)
+        .finish()
+        .map_err(|e| cli_err(format!("'{}' failed verification: {e}", path.display())))?;
+    let att_note = verify_attachments(&f, path)?;
     print_out(&format!(
         "OK: {} parent rows, {} child rows, {} blocks{att_note} verified in {:.2} ms",
         b.parent_rows(),
         b.child_rows(),
         f.num_blocks(),
         t0.elapsed().as_secs_f64() * 1e3
+    ))
+}
+
+/// What a check that passed has proved, for the lines of `revert --check` and `verify --against`.
+fn proved(rep: &aura::CheckReport) -> &'static str {
+    if rep.byte_exact {
+        "proved: the source's payload comes back byte for byte"
+    } else {
+        "proved: the same table comes back (values, nulls, row order, Arrow schema, metadata); the Parquet file's own \
+         bytes are not kept"
+    }
+}
+
+fn verify_against(path: &Path, source: &Path, threads: usize) -> CliResult {
+    verify_attachments(&File::open(path)?, path)?;
+    let rep = aura::check_file(path, Some(source), threads).map_err(|e| {
+        cli_err(format!(
+            "'{}' does not restore '{}': {e}",
+            path.display(),
+            source.display()
+        ))
+    })?;
+    print_out(&format!(
+        "checked {} against {} (kind={}, rows={}, sha256={}, same_file={}, verified=true)\n{}",
+        path.display(),
+        source.display(),
+        rep.source_kind.label(),
+        rep.rows,
+        aura::hex_sha256(&rep.sha256),
+        rep.same_file == Some(true),
+        proved(&rep)
     ))
 }
 
@@ -1228,6 +1323,7 @@ fn port_cmd(args: &[OsString]) -> CliResult {
                 i += 1;
                 opts.threads = thread_option(args.get(i))?;
             }
+            "--no-verify" => opts.no_verify = true,
             s if s.starts_with('-') => {
                 return Err(usage_error(format!("unknown option '{s}' for 'port'")));
             }
@@ -1276,6 +1372,7 @@ fn port_cmd(args: &[OsString]) -> CliResult {
 fn revert_cmd(args: &[OsString]) -> CliResult {
     let mut pos: Vec<PathBuf> = Vec::new();
     let mut opts = aura::RevertOptions::default();
+    let mut check = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].to_string_lossy();
@@ -1290,6 +1387,7 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
             "--no-verify" => {
                 opts.verify = false;
             }
+            "--check" => check = true,
             "--compression" => {
                 i += 1;
                 let v = args
@@ -1307,6 +1405,22 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
             _ => pos.push(PathBuf::from(&args[i])),
         }
         i += 1;
+    }
+    if check {
+        if pos.len() != 1 || !opts.verify {
+            return Err(usage_error(
+                "usage: aura revert <input.aura> --check (it writes no file, and always checks)",
+            ));
+        }
+        let rep = aura::check_file(&pos[0], None, opts.threads)?;
+        return print_out(&format!(
+            "checked {} (kind={}, rows={}, sha256={}, verified=true)\n{}",
+            pos[0].display(),
+            rep.source_kind.label(),
+            rep.rows,
+            aura::hex_sha256(&rep.sha256),
+            proved(&rep)
+        ));
     }
     if pos.len() != 2 {
         return Err(usage_error(

@@ -64,8 +64,22 @@ versions 11 to 14.
 
 ### Port and revert
 
+- **Ported Parquet files need this release to be reverted:** a Parquet (or Vortex) source is now ported with version 2 of
+  the `source.revert` attachment, which holds the new content hash `ACAN2`. `aura` 1.0.0 reads the table of such a file as
+  before, and refuses to revert it: "unsupported source.revert schema version 2". This release reverts files of both
+  versions, and holds the older ones to their `ACAN1` hash. Ports of CSV, JSON, DBN and Arrow IPC files stay version 1 and
+  revert in either release. The metadata entry `source.canonical_sha256` is `source.acan2_sha256` in the new files.
+- **Parquet read once and written once:** `aura port` of a Parquet file reads the source once, front to back, and writes
+  the output once; the check reads the output back once. `ACAN1` took a pass over the file for every column, and the
+  SHA-256 of the file another.
+- **Checks that write nothing:** `aura verify FILE --against SOURCE` restores the source in memory and compares every row
+  with `SOURCE`; `aura revert FILE --check` holds what a revert would write to the recorded hash. Rust `check_file`,
+  `CheckReport`. Help and output say what each proves (docs/port-revert.md). `aura port --no-verify`
+  (`PortOptions::no_verify`) leaves the port's own check out for a caller that runs one of them next.
+- `aura.content_hash` (Python) is the `ACAN2` hash of a Parquet file or a table, read with pyarrow a batch at a time: a
+  check of a port by another reader.
 - **Parquet in bounded memory:** the Rust `aura port` / `aura revert --to parquet` of a file on disk stream row group by
-  row group and block by block, checks included; the `ACAN1` hash and the file are as before.
+  row group and block by block, checks included.
 - **Long texts in bounded memory:** the values of a row group no longer have to fit in memory. A batch, the rows held for
   the plan and a block are bounded in bytes of text too (a block ends with 64 MiB of it, so a file whose texts take more
   than 1 KB a row on average has more blocks), and the distinct values of a column beyond 256 MiB stay in a file beside
@@ -81,8 +95,8 @@ versions 11 to 14.
   revert as before.
 - `aura port --ts`, `--no-ts` (no time column; `aura write` has it too), `--key`, and `--threads` for both; `--description` works for Parquet and Arrow IPC sources too.
   C API: `aura_set_threads`.
-- **Breaking for Rust callers that list every field:** `PortOptions` gained the public field `threads`, `RevertOptions`
-  `threads` and `compression`. `..Default::default()` keeps such code compiling.
+- **Breaking for Rust callers that list every field:** `PortOptions` gained the public fields `threads` and `no_verify`,
+  `RevertOptions` `threads` and `compression`. `..Default::default()` keeps such code compiling.
 
 ### Fixed
 

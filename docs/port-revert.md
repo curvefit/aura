@@ -12,19 +12,32 @@ Normal readers skip the attachment section entirely with zero open-time overhead
 | **Tier 1** | CSV / TSV; JSON / NDJSON (flat records and nested order-book feeds: Bybit `ob500`, Binance depth, Tardis book) | Byte-exact reconstruction of the original source file | SHA-256 of source bytes (`reconstructed == source` asserted on write and on revert) |
 | **Tier 2** | Raw DBN (Databento Binary Encoding v1/v2/v3); Uncompressed Arrow IPC (File & Stream) | Byte-exact reconstruction of the original source file | SHA-256 of source bytes (`reconstructed == source` asserted on write and on revert) |
 | **Tier 3a** | Compressed wrappers: `.csv.gz`, `.tsv.gz`, `.json.gz`, `.ndjson.gz`, `.csv.zst`, `.tsv.zst`, `.json.zst`, `.ndjson.zst`, `.dbn.zst`, `.zip` | Byte-exact reconstruction of the inner payload; outer archive SHA-256 recorded in metadata and attachment | SHA-256 of inner payload (asserted on write & revert); outer archive SHA-256 stored in `source.outer_sha256` |
-| **Tier 3b** | Columnar formats: Parquet, `tparquet`, Vortex | Lossless schema- and metadata-preserving export via `aura revert --to parquet\|vortex` | Canonical content hash (`ACAN1` SHA-256) over logical schema, metadata, validity bitmaps, and column values |
+| **Tier 3b** | Columnar formats: Parquet, `tparquet`, Vortex | Lossless schema- and metadata-preserving export via `aura revert --to parquet\|vortex` | Content hash (`ACAN2`, in files of version 1 `ACAN1`; both SHA-256) over logical schema, metadata, validity bitmaps, lengths and values |
 
-## `source.revert` Attachment Schema (v1)
+## `source.revert` Attachment Schema (versions 1 and 2)
 
 The attachment is stored under the exact name `source.revert` with codec `AURA_ATTACH_AUTO`
 (typically compressed with Aura's native chunked rANS coder). All multi-byte integers are
 little-endian; `uv` denotes an unsigned LEB128 varint.
 
+Version 2 differs from version 1 in one thing: `payload_sha256` of a columnar source (kind 6) is its `ACAN2` hash and not
+its `ACAN1` hash, so that a port and a check read their files once, front to back. Every other kind is still written as
+version 1, and a version 2 of another kind, or without `canonical_hash_only`, is refused. Which release reverts what:
+
+| File | `aura` 1.0.0 | later releases |
+| --- | --- | --- |
+| Ported from CSV, JSON, DBN, Arrow IPC (version 1) | reverts | reverts |
+| Ported from Parquet / Vortex, version 1 (`ACAN1`) | reverts | reverts, and holds the table to its `ACAN1` hash |
+| Ported from Parquet / Vortex, version 2 (`ACAN2`) | reads the table; the revert is refused with `unsupported source.revert schema version 2` | reverts |
+
+The table of a `.aura` file is the same in both: the attachment is no part of it, and the version byte of the file does
+not depend on it.
+
 ### Envelope
 
 ```
 0..4      magic            "SRVT" (0x53 0x52 0x56 0x54)
-4         schema_ver       u8 = 1
+4         schema_ver       u8 = 1, or 2 for source_kind == 6 with an ACAN2 hash
 5         source_kind      u8:
                              1 = CSV / TSV
                              2 = JSON / NDJSON (flat records)
@@ -41,7 +54,7 @@ little-endian; `uv` denotes an unsigned LEB128 varint.
                              bit 0 (0x01): has_outer_meta (set iff outer_kind != 0)
                              bit 1 (0x02): canonical_hash_only (set for source_kind == 6)
                              bits 2..7: reserved (must be 0)
-8..40     payload_sha256   [u8; 32] (exact inner payload SHA-256 for kinds 1..5; ACAN1 hash for kind 6)
+8..40     payload_sha256   [u8; 32] (exact inner payload SHA-256 for kinds 1..5; for kind 6 the ACAN1 hash in version 1, the ACAN2 hash in version 2)
 40..48    payload_bytes    u64 (inner payload byte length for kinds 1..5; 0 for kind 6)
 ```
 
@@ -70,7 +83,8 @@ in the `.aura` file's user metadata (visible in `aura info` without reading the 
 
 - `source.kind`: `"csv"`, `"tsv"`, `"ndjson"`, `"json"`, `"book-ndjson"`, `"dbn"`, `"arrow-ipc"`, `"parquet"`, `"tparquet"`, `"vortex"`
 - `source.sha256`: 64-character lowercase hex `payload_sha256` (kinds 1..5)
-- `source.canonical_sha256`: 64-character lowercase hex `ACAN1` hash (kind 6)
+- `source.acan2_sha256`: 64-character lowercase hex `ACAN2` hash (kind 6, version 2)
+- `source.canonical_sha256`: 64-character lowercase hex `ACAN1` hash (kind 6, version 1)
 - `source.orig_sha256`: 64-character lowercase hex original file SHA-256 (kind 6)
 - `source.outer`: `"gzip"`, `"zstd"`, or `"zip"` (when `outer_kind != 0`)
 - `source.outer_sha256`: 64-character lowercase hex `outer_sha256` (when `outer_kind != 0`)
@@ -280,11 +294,16 @@ The other columns of the source are the parent columns of the file ("Parquet: li
 
 **Exceptions:** empty (`0` bytes).
 
-### Canonical Content Hash (`ACAN1`)
+### Content Hashes of a Table (`ACAN1` and `ACAN2`)
 
 For Tier 3b columnar formats (Parquet, `tparquet`, Vortex), physical file bytes depend on encoder
 version, page splits, and compression settings. Instead of hashing container bytes, `aura port`
-and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SHA-256):
+and `aura revert --to parquet|vortex` verify the logical table. Both hashes cover the same things and take the same
+spelling of them. `ACAN1` is one SHA-256 over the columns one after the other, each with its whole validity bitmap before
+its values, so a table in row groups has to be read once per column, or twice. `ACAN2` hashes what it takes from every
+column apart, so the rows can go by once, in any batches.
+
+#### `ACAN1` (version 1)
 
 1. Feed ASCII `"ACAN1"` (`5` bytes).
 2. Feed `num_columns: u32` (LE) and `num_rows: u64` (LE).
@@ -311,19 +330,85 @@ and `aura revert --to parquet|vortex` verify the logical table using `ACAN1` (SH
 
 A nested type spells its fields as `name: type`, with ` not null` when they are not nullable: `"list<item: int64>"`,
 `"large_list<item: struct<px: double not null, n: int32> not null>"`. The key-value metadata of the fields inside a type is
-hashed after the column's own, depth first.
+hashed after the column's own, depth first. A field inside a type that has an extension type is spelled as its storage type,
+and its `ARROW:extension:` entries are part of its metadata.
+
+#### `ACAN2` (version 2)
+
+The SHA-256 of these bytes, in this order; all integers are little-endian:
+
+1. ASCII `"ACAN2"` (5 bytes), `num_columns: u32`, `num_rows: u64`.
+2. The schema's key-value metadata as in step 3 of `ACAN1`.
+3. For each column: its field, and then its node.
+
+A **field** is a column's, the item's of a list type, or one of a struct type:
+
+```
+name_len: u32, name     UTF-8
+type_len: u32, type     the type string of ACAN1; for the nested types only "list", "large_list" or "struct"
+nullable: u8            0 or 1
+metadata                the field's key-values, as in step 3 of ACAN1
+num_fields: u32         the fields directly inside the type: 1 of a list, 0 of a type that is not nested
+fields: field each      in the type's order
+```
+
+An extension type of the list above goes by its name here at every depth, without its `ARROW:extension:` entries.
+
+A **node** stands for a run of rows: those of a column, the items of its lists, or a field of its structs.
+
+```
+tag: u8                 0 = null, 1 = fixed width, 2 = text or binary, 3 = list, 4 = struct
+rows: u64               the rows of the node
+valid: u64              how many of them are not null
+validity: [u8; 32]      SHA-256 of ceil(rows / 8) bytes: bit i mod 8 of byte i / 8 is 1 when row i is not null, the
+                        bits after the last row are 0
+tag 1:
+  width: u32            bytes of one value; 1 for bool
+  values: [u8; 32]      SHA-256 of the values that are not null, one after the other, as ACAN1 writes them
+tag 2:
+  lengths: [u8; 32]     SHA-256 of the byte lengths of the values that are not null, a u64 each
+  total: u64            the sum of these lengths
+  values: [u8; 32]      SHA-256 of the values that are not null, one after the other
+tag 3:
+  lengths: [u8; 32]     SHA-256 of the numbers of items of the lists that are not null, a u64 each
+  items: node           whose rows are the items of the lists that are not null, one list after the other
+tag 4:
+  num_fields: u32
+  nodes: node each      the fields', whose rows are the structs that are not null
+```
+
+What is under a null (a value, a list's items, a struct's fields) is in no hash, as in `ACAN1`. Dictionaries, extension
+types and the several types of text and binary are hashed as `ACAN1` hashes them: as their values, as their storage and by
+their type string. Which rows were in one batch or row group, the offset a bitmap starts at and the number of
+threads have no part in the hash. Every name, type and key has its length before it, and every list of things its number,
+so the input can be read back in one way only: two tables that differ in anything named here have different inputs.
+
+Three tables to test an implementation with (`python/tests/test_content_hash.py` has a second implementation of the
+layout, over plain Python values, that these come from):
+
+| Table | `ACAN2` |
+| --- | --- |
+| no rows, one column `x` of `int64` | `1b9062626dcc58054699d8ef8fd6fc18ac5f07f425fcac6c8c94eef20bbe4bcc` |
+| 3 rows, schema metadata `a` = `1`, `b` = `é`; `id` `int64` not null: 1, -2, 3; `s` `utf8` with field metadata `unit` = `px`: `ab`, null, the empty text; `f` `double`: -0.0, the NaN with the bits `0x7ff8000000000001`, null; `b` `bool`: true, null, false; `n` `null` | `d0a7c74beb3588d0867951a9e5209663d964dabbe02eac4ea21eb3fb591ecf34` |
+| 3 rows; `l` `list<item: int32>` whose item has the metadata `m` = `2`: [7, null], null, []; `s` `large_list<item: struct<x: int64 not null, y: utf8>>` not null: [(1, `a`), null], [], [(2, null)] | `503e7a702e1a0973946768e0ef6199061fec90e680dd10970c487577936b1407` |
+
+`aura.content_hash(source)` of the Python package gives the `ACAN2` hash of a Parquet file, a `pyarrow.Table` or a
+`pyarrow.RecordBatchReader`, a batch at a time. It reads Parquet with pyarrow and shares no code with the Rust port: equal
+to `source.acan2_sha256` of the ported file, it says that two readers saw the same table in the source.
 
 ## Verification Contract
 
 - **On `aura port`**: After writing `.aura`, the writer reconstructs the target payload from the
-  written `.aura` file + `source.revert` attachment (or computes `ACAN1` for Tier 3b) and asserts
+  written `.aura` file + `source.revert` attachment (or computes the content hash for Tier 3b) and asserts
   the hash equals `payload_sha256`. Any mismatch aborts and removes the output file.
-  A Parquet file is ported by the CLI and `port_file` this way: hash the source, write the `.aura` file under a
-  temporary name, then read it back, its `source.revert` attachment too, and hash its columns after sending them
-  through Parquet files in memory, written and read as the revert writes and reads them. That hash and the one in the
-  attachment must both be the source's.
+  The CLI and `port_file` port a Parquet file this way: read the source once, front to back, and hash its bytes and its
+  rows while they are written to the `.aura` file under a temporary name; then read that file back, its `source.revert`
+  attachment too, send its rows through Parquet files in memory, written and read as the revert writes and reads them, and
+  hash them. That hash and the one in the attachment must both be the source's.
+- `aura port --no-verify` (`PortOptions::no_verify`) leaves the second step out, and the report says `verified=false`. It is
+  for a caller that holds the file against its source next, as below, which checks everything this step does and more.
 - **On `aura revert`**: The reverter verifies the `source.revert` attachment CRC-32, reconstructs
-  the payload, computes its SHA-256 (or `ACAN1` hash for `--to parquet|vortex`), and refuses to
+  the payload, computes its SHA-256 (or the content hash for `--to parquet|vortex`), and refuses to
   land the output file if the hash differs.
 - **Landing**: the output is written under a temporary name in its folder, synced to the disk, renamed into place, and
   the folder synced. A failed port or revert leaves nothing behind and the old file, if any, as it was, except when
@@ -332,9 +417,30 @@ hashed after the column's own, depth first.
   recorded hash and matched. An export to Parquet or Vortex of a file without a `source.revert` attachment, or of one
   ported from another format, has no hash to be held to: it is written and says `verified=false`. An attachment that
   is there and damaged is an error.
-- `ACAN1` covers the metadata's keys and values, not where they are. That the footer and the embedded Arrow schema each
-  have their own keys again is checked against what the attachment says of it (its CRC-32 finds accidental damage),
-  and with it the embedded schema's value of a key that has two.
+- The content hashes cover the metadata's keys and values, not where they are. That the footer and the embedded Arrow
+  schema each have their own keys again is checked against what the attachment says of it (its CRC-32 finds accidental
+  damage), and with it the embedded schema's value of a key that has two.
+
+### A check that writes nothing
+
+`aura revert IN.aura --check` restores the source in memory, piece by piece, and holds it to what the attachment says of it.
+`aura verify IN.aura --against SOURCE` does that and reads `SOURCE` once, front to back, to compare the two. Both are
+`check_file` in Rust. They print `verified=true` and what that proves, or end with an error that names the first column and
+row that differ.
+
+| Source | `revert --check` proves | `verify --against SOURCE` proves |
+| --- | --- | --- |
+| CSV, JSON, DBN, Arrow IPC | the payload with the recorded SHA-256 comes back | the payload of `SOURCE` comes back byte for byte (of a `.gz`, `.zst` or `.zip`: what is inside it) |
+| Parquet | the table with the recorded hash comes back out of Parquet files in memory, with the saved Arrow schema and its metadata keys in the saved places | the same, and that every value, null, list and row, in order, the Arrow schema and the places of the metadata keys are those of `SOURCE` |
+
+- Every CRC the restored rows depend on is checked; `verify` checks those of the other attachments too.
+- `same_file=true` says that the SHA-256 and the length of `SOURCE` are those of the file that was ported. With `false`,
+  `SOURCE` has the same table in another file (or, for a payload, in another archive).
+- For a Parquet source neither proves, nor does any revert, that the Parquet file comes back byte for byte: its codec,
+  encodings, pages, row groups, statistics, writer's name and the entry order of its dictionaries are not kept.
+- Source and restored table are read by one Parquet reader, Rust's. What it would misread it misreads on both sides, in the
+  port as well; `aura.content_hash(SOURCE)` is the check by another one.
+- The bytes are those the system gives when the file is read. That they are on the disk is what the sync of the port says.
 
 ## Options of the CLI
 
@@ -410,8 +516,18 @@ Files travel between the Rust and the Python functions, with these exceptions, e
   Rust; Python refuses to revert it.
 
 The Rust port and revert of a Parquet file on disk hold a few batches of a row group and a few blocks at a time, not
-the file. The hash wants a column's whole validity bitmap before its values, so the table is hashed column by column,
-each column in one pass, or two when it has nulls. Long texts are bounded in bytes: a batch is about 32 MiB, a block
+the file. A port reads the source once, front to back, a row group at a time, and writes the output once; its check reads the
+output back. A check against a source reads both once. A file is read in another way only when
+
+- its row groups do not lie one behind the other before the footer, or one takes more than 512 MiB of the file: the rows
+  are then read piece by piece where the footer says they are, and the file once more, front to back, for its SHA-256;
+- it has list columns with null lists, null items or null structs, and its footer does not say so (writers that leave the
+  histograms of the levels out, as many older ones do): how lists are stored depends on that, so the first such null
+  ends the pass, a second one looks for all of them, and a third one ports. Without such nulls one pass does;
+- it was ported before `ACAN2`: a revert and a check hold it to its `ACAN1` hash, which wants a column's whole validity
+  bitmap before its values, so the table is read column by column, a column with nulls twice.
+
+Long texts are bounded in bytes: a batch is about 32 MiB, a block
 ends when its rows hold 64 MiB of text, and a dictionary of more than 256 MiB is kept in files beside the output while
 the command runs (when it writes `.aura`, its journal, and when it reads `.aura`, a scratch file without a name, each as
 large as the column's distinct values; on Windows the reading side keeps it in memory). At its peak a port needs room

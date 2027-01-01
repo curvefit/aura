@@ -562,7 +562,8 @@ before it.
 A file may carry up to `AURA_MAX_ATTACHMENTS` (64) named optional payloads (for example `source.revert` recipes,
 provenance, or secondary indexes) without changing how table data is read. Normal readers skip attachment
 payloads completely, and unknown attachment codecs are accepted at open so future attachment formats never break
-Format 1.0 readers.
+Format 1.0 readers. What a payload means is not part of this format: `docs/port-revert.md` has the layout of
+`source.revert`, its versions (1 and 2), and the content hashes `ACAN1` and `ACAN2` they hold.
 
 When `attach_dir_len == 0` in the trailer, the file has no attachments and zero bytes are added. When
 `attach_dir_len > 0`, the attachment directory occupies `[file_len - 32 - attach_dir_len, file_len - 32)` (covered

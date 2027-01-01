@@ -9,7 +9,7 @@ use crate::read::File;
 use super::{
     format_float_fixed, format_float_trimmed, infer_float_fmt, read_bytes, read_u8, read_uv,
     write_aura_with_revert, write_bytes, write_uv, PortOptions, RevertEnvelope, SourceKind,
-    Unwrapped,
+    Unwrapped, SRVT_V1,
 };
 
 struct ParsedRow<'a> {
@@ -629,6 +629,7 @@ pub(crate) fn port_csv(
     }
 
     let env = RevertEnvelope {
+        version: SRVT_V1,
         source_kind: SourceKind::Csv,
         outer_kind: unwrapped.outer_kind,
         canonical_only: false,

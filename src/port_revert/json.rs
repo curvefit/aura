@@ -15,7 +15,7 @@ use crate::read::File;
 use super::{
     format_float_fixed, format_float_trimmed, infer_float_fmt, read_bytes, read_u8, read_uv,
     skip_bom_ws, write_aura_with_revert, write_bytes, write_uv, PortOptions, RevertEnvelope,
-    SourceKind, Unwrapped,
+    SourceKind, Unwrapped, SRVT_V1,
 };
 
 // ================================================================================================
@@ -1122,6 +1122,7 @@ pub(crate) fn port_json_flat(
     }
 
     let env = RevertEnvelope {
+        version: SRVT_V1,
         source_kind: SourceKind::JsonFlat,
         outer_kind: unwrapped.outer_kind,
         canonical_only: false,
@@ -1970,6 +1971,7 @@ pub(crate) fn port_json_book(
     }
 
     let env = RevertEnvelope {
+        version: SRVT_V1,
         source_kind: SourceKind::JsonBook,
         outer_kind: unwrapped.outer_kind,
         canonical_only: false,

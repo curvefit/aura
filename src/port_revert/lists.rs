@@ -71,7 +71,7 @@ pub(super) fn facts(a: &ArrayRef) -> u8 {
 }
 
 /// How one list column of the source is stored.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct List {
     /// The column in the source's schema.
     column: usize,
@@ -85,7 +85,7 @@ pub(super) struct List {
 }
 
 /// How the columns of a source with lists are stored.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct Layout {
     groups: usize,
     lists: Vec<List>,

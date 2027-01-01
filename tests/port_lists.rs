@@ -91,6 +91,16 @@ fn trip(batch: &RecordBatch, group_rows: usize, opts: &PortOptions) -> File {
         assert_eq!(back.schema(), batch.schema());
         assert_eq!(&back, batch);
         assert!(first.get_or_insert_with(|| aura.clone()) == &aura);
+        let dir = std::env::temp_dir();
+        let (process, thread) = (std::process::id(), std::thread::current().id());
+        let path = |kind| dir.join(format!("aura_lists_{process}_{thread:?}.{kind}"));
+        let (file, source) = (path("aura"), path("parquet"));
+        std::fs::write(&file, &aura).unwrap();
+        std::fs::write(&source, &src).unwrap();
+        let found = aura::check_file(&file, Some(&source), threads).unwrap();
+        assert!(found.same_file == Some(true) && found.rows == batch.num_rows() as u64);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_file(&source).unwrap();
     }
     File::from_bytes(first.unwrap()).unwrap()
 }

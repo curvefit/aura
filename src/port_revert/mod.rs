@@ -4,11 +4,15 @@
 //! metadata keys, and Tier 1 / Tier 2 / Tier 3 verification guarantees.
 
 mod arrow_ipc;
+#[cfg(feature = "parquet")]
+mod content_hash;
 mod csv;
 mod dbn;
 mod json;
 #[cfg(feature = "parquet")]
 mod lists;
+#[cfg(feature = "parquet")]
+mod one_pass;
 #[cfg(feature = "parquet")]
 mod parquet_io;
 
@@ -26,7 +30,11 @@ use crate::writer::{AttachmentCodec, WriteOptions, Writer};
 pub const REVERT_ATTACHMENT_NAME: &str = "source.revert";
 
 const SRVT_MAGIC: &[u8; 4] = b"SRVT";
-const SRVT_VERSION: u8 = 1;
+/// The attachment's first version, which every kind but [`SourceKind::Columnar`] is written with: a columnar source is
+/// held to its `ACAN1` hash.
+const SRVT_V1: u8 = 1;
+/// A columnar source that is held to its `ACAN2` hash; all else is as in version 1.
+const SRVT_ACAN2: u8 = 2;
 const FLAG_HAS_OUTER: u8 = 0x01;
 const FLAG_CANONICAL_ONLY: u8 = 0x02;
 
@@ -44,7 +52,7 @@ pub enum SourceKind {
     Dbn = 4,
     /// Uncompressed Arrow IPC File or Stream (Tier 2, byte-exact SHA-256).
     ArrowIpc = 5,
-    /// Lossless columnar format: Parquet, `tparquet`, or Vortex (Tier 3b, canonical `ACAN1` content hash).
+    /// Lossless columnar format: Parquet, `tparquet`, or Vortex (Tier 3b, hash of the table's content).
     Columnar = 6,
 }
 
@@ -133,6 +141,9 @@ pub struct PortOptions {
     /// [`WriteOptions::book`] in `write` (its price and quantity name level columns) the file is an order book of one
     /// instrument's one feed that can be replayed; without it the levels are plain columns.
     pub levels: Vec<LevelColumn>,
+    /// Leave out the check that reads the written file back: for a caller that holds it to the source with
+    /// [`check_file`] before it relies on it. [`PortReport::verified`] is `false` then.
+    pub no_verify: bool,
 }
 
 /// A level column made of one list column of each side ([`PortOptions::levels`]). A list of structs is one list per
@@ -154,7 +165,7 @@ pub struct PortReport {
     pub source_kind: SourceKind,
     /// Outer compression wrapper, if any.
     pub outer_kind: OuterKind,
-    /// SHA-256 of the inner payload (Tier 1/2/3a) or canonical `ACAN1` hash (Tier 3b).
+    /// SHA-256 of the inner payload (Tier 1/2/3a) or `ACAN2` hash of the table's content (Tier 3b).
     pub payload_sha256: [u8; 32],
     /// Byte length of the inner payload (0 for Tier 3b canonical hash mode).
     pub payload_bytes: u64,
@@ -168,7 +179,8 @@ pub struct PortReport {
     pub aura_bytes: u64,
     /// Number of sparse exception entries stored in `source.revert`.
     pub exceptions: usize,
-    /// Whether read-back SHA-256 verification succeeded (always `true` on `Ok`).
+    /// Whether the written file was read back and restores its source: `true` on `Ok`, unless
+    /// [`PortOptions::no_verify`] left that out.
     pub verified: bool,
 }
 
@@ -205,7 +217,8 @@ pub struct RevertReport {
     pub source_kind: SourceKind,
     /// Outer wrapper recorded when the file was ported.
     pub outer_kind: OuterKind,
-    /// Verified SHA-256 of the restored payload (or canonical `ACAN1` hash for Tier 3b).
+    /// SHA-256 of the restored payload, or for Tier 3b the hash of the table's content that the file records: `ACAN2`,
+    /// `ACAN1` in a file of `source.revert` version 1.
     pub sha256: [u8; 32],
     /// Byte length of the restored file.
     pub bytes_written: u64,
@@ -440,7 +453,7 @@ pub fn hex_sha256(digest: &[u8; 32]) -> String {
 }
 
 // ================================================================================================
-// Binary `source.revert` v1 envelope + LEB128 helpers
+// Binary `source.revert` envelope + LEB128 helpers
 // ================================================================================================
 
 pub(crate) fn write_uv(out: &mut Vec<u8>, mut v: u64) {
@@ -518,6 +531,7 @@ pub(crate) fn read_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8]
 /// Parsed `source.revert` attachment envelope.
 #[derive(Debug, Clone)]
 pub(crate) struct RevertEnvelope {
+    pub version: u8,
     pub source_kind: SourceKind,
     pub outer_kind: OuterKind,
     pub canonical_only: bool,
@@ -534,7 +548,7 @@ impl RevertEnvelope {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 + self.recipe.len() + self.exceptions.len());
         out.extend_from_slice(SRVT_MAGIC);
-        out.push(SRVT_VERSION);
+        out.push(self.version);
         out.push(self.source_kind as u8);
         out.push(self.outer_kind as u8);
         let mut flags = 0u8;
@@ -567,9 +581,9 @@ impl RevertEnvelope {
             ));
         }
         let ver = data[4];
-        if ver != SRVT_VERSION {
+        if ver != SRVT_V1 && ver != SRVT_ACAN2 {
             return Err(Error::custom(format!(
-                "unsupported source.revert schema version {ver} (expected {SRVT_VERSION})"
+                "unsupported source.revert schema version {ver} (expected {SRVT_V1} or {SRVT_ACAN2})"
             )));
         }
         let source_kind = SourceKind::from_u8(data[5])?;
@@ -612,10 +626,17 @@ impl RevertEnvelope {
         if pos != data.len() {
             return Err(Error::custom("trailing bytes in source.revert attachment"));
         }
+        let canonical_only = (flags & FLAG_CANONICAL_ONLY) != 0;
+        if ver == SRVT_ACAN2 && !(canonical_only && source_kind == SourceKind::Columnar) {
+            return Err(Error::custom(
+                "source.revert version 2 is for a columnar source and its hash",
+            ));
+        }
         Ok(Self {
+            version: ver,
             source_kind,
             outer_kind,
-            canonical_only: (flags & FLAG_CANONICAL_ONLY) != 0,
+            canonical_only,
             payload_sha256,
             payload_bytes,
             outer_sha256,
@@ -1039,14 +1060,7 @@ pub(crate) fn apply_source_meta(
     env: &RevertEnvelope,
 ) -> Result<()> {
     w.set_metadata("source.kind", kind_label.as_bytes())?;
-    if env.canonical_only {
-        w.set_metadata(
-            "source.canonical_sha256",
-            hex_sha256(&env.payload_sha256).as_bytes(),
-        )?;
-    } else {
-        w.set_metadata("source.sha256", hex_sha256(&env.payload_sha256).as_bytes())?;
-    }
+    w.set_metadata("source.sha256", hex_sha256(&env.payload_sha256).as_bytes())?;
     if let Some(olabel) = env.outer_kind.label() {
         w.set_metadata("source.outer", olabel.as_bytes())?;
     }
@@ -1110,19 +1124,19 @@ fn thread_count(threads: usize) -> usize {
 fn port_parquet_file(input: &Path, output: &Path, opts: &PortOptions) -> Result<PortReport> {
     let _limit = ThreadLimit::new(opts.threads);
     let threads = thread_count(opts.threads);
-    let source = parquet_io::sha256_file(input)?;
-    let mut w = Writer::open(output, &opts.write)?;
     let levels = (&opts.levels[..], opts.write.is_book());
-    let ported = parquet_io::port_parquet(input, source, input.to_str(), &mut w, levels, threads)?;
+    let open = || Writer::open(output, &opts.write);
+    let (w, ported) = parquet_io::port_parquet(input, input.to_str(), &open, levels, threads)?;
     w.finish()?;
-    let acan = ported.acan;
-    let written = File::open(output)?.spill_beside(output)?;
-    parquet_io::verify_port(&written, ported, threads)?;
+    if !opts.no_verify {
+        let written = File::open(output)?.spill_beside(output)?;
+        parquet_io::verify_port(&written, &ported, threads)?;
+    }
     let len = fs::metadata(output).map_err(|e| Error::io("cannot read", output, e))?;
     Ok(PortReport {
         source_kind: SourceKind::Columnar,
         outer_kind: OuterKind::None,
-        payload_sha256: acan,
+        payload_sha256: ported.hash,
         payload_bytes: 0,
         outer_sha256: None,
         outer_bytes: None,
@@ -1132,7 +1146,7 @@ fn port_parquet_file(input: &Path, output: &Path, opts: &PortOptions) -> Result<
             .map(str::to_owned),
         aura_bytes: len.len(),
         exceptions: 0,
-        verified: true,
+        verified: !opts.no_verify,
     })
 }
 
@@ -1185,19 +1199,18 @@ pub fn port_bytes(
             #[cfg(feature = "parquet")]
             {
                 let threads = thread_count(opts.threads);
-                let mut w = Writer::open_memory(&opts.write)?;
-                let ported = parquet_io::port_parquet(
+                let (w, ported) = parquet_io::port_parquet(
                     &bytes::Bytes::copy_from_slice(&unwrapped.payload),
-                    (payload_sha, payload_len),
                     unwrapped.inner_name.as_deref(),
-                    &mut w,
+                    &|| Writer::open_memory(&opts.write),
                     (&opts.levels, opts.write.is_book()),
                     threads,
                 )?;
-                let acan = ported.acan;
                 let file = File::from_bytes(w.finish_into_vec()?)?;
-                parquet_io::verify_port(&file, ported, threads)?;
-                (file.into_bytes(), acan, 0, true)
+                if !opts.no_verify {
+                    parquet_io::verify_port(&file, &ported, threads)?;
+                }
+                (file.into_bytes(), ported.hash, 0, true)
             }
             #[cfg(not(feature = "parquet"))]
             {
@@ -1210,7 +1223,7 @@ pub fn port_bytes(
     };
 
     // Mandatory write-side verification: open the freshly built `.aura` bytes, reconstruct, and assert SHA-256!
-    if !canonical_only {
+    if !canonical_only && !opts.no_verify {
         let revert = RevertOptions {
             threads: opts.threads,
             ..Default::default()
@@ -1240,7 +1253,7 @@ pub fn port_bytes(
         inner_name: unwrapped.inner_name,
         aura_bytes: aura_bytes.len() as u64,
         exceptions,
-        verified: true,
+        verified: !opts.no_verify,
     };
     Ok((aura_bytes, report))
 }
@@ -1274,6 +1287,102 @@ pub fn revert_file(
     fs::write(&temp.tmp, &bytes).map_err(|e| Error::io("cannot write", output, e))?;
     temp.land()?;
     Ok(report)
+}
+
+/// What [`check_file`] found out about a file that passed.
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    /// Source format the file restores.
+    pub source_kind: SourceKind,
+    /// The hash recorded when the file was ported, which what was restored has: the SHA-256 of the source's payload,
+    /// or for [`SourceKind::Columnar`] the hash of the table's content.
+    pub sha256: [u8; 32],
+    /// Rows of the table (parent rows, where there are child rows).
+    pub rows: u64,
+    /// Whether what a revert gives back is the source's payload byte for byte. `false` for [`SourceKind::Columnar`]: a
+    /// Parquet file with the same table.
+    pub byte_exact: bool,
+    /// Whether the source that the file was held against is byte for byte the one that was ported (`None` without
+    /// one). A Parquet file with other bytes passes when it has the same table.
+    pub same_file: Option<bool>,
+}
+
+/// Restore the source of a ported file without writing it anywhere, and hold what was restored to the hash recorded in
+/// the file and, when `source` is given, to that file. An `Ok` says that nothing differs:
+///
+/// - CSV, JSON, DBN and Arrow IPC sources: the restored payload has the recorded SHA-256, and is byte for byte the
+///   payload of `source` (of a `.gz`, `.zst` or `.zip` source: what is inside).
+/// - Parquet sources: the table was decoded, written as Parquet and read back in memory, and has the recorded hash, the
+///   source's Arrow schema, and its metadata keys where the source has them; with `source` every value, null, list and
+///   row in its order is the same there, floats bit for bit. The bytes of the Parquet file (its codec, encodings, pages,
+///   row groups, statistics and writer's name) are not kept by a port and not compared.
+///
+/// A Parquet source and the `.aura` file are each read once, front to back (a file of `source.revert` version 1 a
+/// second time, column by column), in memory bounded by the source's row groups and the file's blocks. The other kinds
+/// are held in memory.
+pub fn check_file(
+    input: impl AsRef<Path>,
+    source: Option<&Path>,
+    threads: usize,
+) -> Result<CheckReport> {
+    let input = input.as_ref();
+    let file = File::open(input)?;
+    let att = file.read_attachment(REVERT_ATTACHMENT_NAME).map_err(|e| {
+        Error::custom(format!(
+            "cannot read '{REVERT_ATTACHMENT_NAME}' attachment: {e}"
+        ))
+    })?;
+    let env = RevertEnvelope::decode(&att)?;
+    if env.source_kind == SourceKind::Columnar {
+        #[cfg(feature = "parquet")]
+        {
+            let _limit = ThreadLimit::new(threads);
+            let found = parquet_io::check(&file, source, thread_count(threads))?;
+            return Ok(CheckReport {
+                source_kind: env.source_kind,
+                sha256: found.hash,
+                rows: found.rows,
+                byte_exact: false,
+                same_file: source.map(|_| found.same_file),
+            });
+        }
+        #[cfg(not(feature = "parquet"))]
+        return Err(Error::custom(
+            "checking a file ported from Parquet in the Rust binary requires building with `--features parquet`",
+        ));
+    }
+    let opts = RevertOptions {
+        threads,
+        ..Default::default()
+    };
+    let (payload, report) = revert_from_file(&file, &opts)?;
+    let same_file = match source {
+        None => None,
+        Some(path) => {
+            let raw = fs::read(path).map_err(|e| Error::io("cannot read", path, e))?;
+            let entry = env.inner_name.as_deref();
+            let entry = entry.filter(|_| env.outer_kind == OuterKind::Zip);
+            let of_source = unwrap_outer(&raw, path.to_str(), entry)?;
+            if of_source.payload != payload {
+                let same = of_source.payload.iter().zip(&payload);
+                let same = same.take_while(|(a, b)| a == b).count();
+                return Err(Error::custom(format!(
+                    "the restored payload ({} bytes) is not that of the source ({} bytes): byte {same} differs \
+                     (counted from 0)",
+                    payload.len(),
+                    of_source.payload.len()
+                )));
+            }
+            Some(of_source.outer_sha256 == env.outer_sha256)
+        }
+    };
+    Ok(CheckReport {
+        source_kind: env.source_kind,
+        sha256: report.sha256,
+        rows: file.parent_rows() as u64,
+        byte_exact: true,
+        same_file,
+    })
 }
 
 fn is_parquet_target(target: &str) -> bool {
