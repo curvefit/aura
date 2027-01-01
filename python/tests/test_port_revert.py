@@ -176,7 +176,11 @@ def test_python_tier3_parquet_lossless_schema_and_metadata(tmp_path: Path) -> No
 
 def test_python_reverts_files_of_version_1(tmp_path: Path) -> None:
     """A file whose `source.revert` holds the older hash, ACAN1; a version this package does not know is refused."""
-    old = Path(__file__).resolve().parents[2] / "tests" / "data" / "ported-parquet-b5d1695.aura"
+    here = Path(__file__).resolve().parent
+    places = [d / "ported-parquet-b5d1695.aura" for d in (here / "data", here.parents[1] / "tests" / "data")]
+    old = next((p for p in places if p.is_file()), None)
+    if old is None:
+        pytest.skip("tests/data/ not found (CI copies it beside the tests)")
     rep = aura.revert(old, tmp_path / "back.parquet", to="parquet")
     assert rep["verified"] and rep["sha256"].encode() == aura.info(old)["metadata"]["source.canonical_sha256"]
     table = pq.read_table(tmp_path / "back.parquet")
