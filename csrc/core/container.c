@@ -84,9 +84,14 @@ static int rdict_lz(BufR *r, uint8_t *arena, int64_t at, int64_t clen, RDictScra
     int64_t *lv = sc->lv;
     if (dec_lane_int_ex(r, lv, NULL, 0, NULL, 1, nlit, NULL, sc->sym, sc->sym_cap, sc->csym, sc->sym_cap) < 0)
         return AURA_ERR_CORRUPT;
-    for (int64_t k = 0; k < nlit; k++) {
-        if ((uint64_t)lv[k] > 255) return AURA_ERR_CORRUPT;
-        lit[k] = (uint8_t)lv[k];
+    {
+        uint64_t acc = 0;
+        for (int64_t k = 0; k < nlit; k++) {
+            uint64_t v = (uint64_t)lv[k];
+            acc |= v;
+            lit[k] = (uint8_t)v;
+        }
+        if (acc > 255) return AURA_ERR_CORRUPT;
     }
     int rc = AURA_OK;
     int64_t pos = at, li = 0, rep[3] = {1, 4, 8};
@@ -196,15 +201,14 @@ static int rdict_decode(RDict *d, const char *beside) {
         int64_t pos = used, k = 0, pl = 0;
         const uint8_t *pv = NULL;
         if (mode == 0) {
+            uint64_t acc = 0;
+            for (int64_t q = 0; q < sb; q++) acc |= (uint64_t)bv[q];
+            if (acc > 255) goto fail;
             for (uint64_t j = 0; j < n; j++) {
                 int64_t p = pre[j], el = len[j];
                 uint8_t *dst = arena + pos;
                 if (p > 0) memcpy(dst, pv, (size_t)p);
-                for (int64_t q = p; q < el; q++) {
-                    int64_t v = bv[k++];
-                    if ((uint64_t)v > 255) goto fail;
-                    dst[q] = (uint8_t)v;
-                }
+                for (int64_t q = p; q < el; q++) dst[q] = (uint8_t)bv[k++];
                 pv = dst;
                 pos += el;
                 offs[done + (int64_t)j + 1] = pos;
