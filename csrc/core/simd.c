@@ -581,45 +581,28 @@ static AURA_TGT_AVX2 void emit_f64_fma(const int64_t *restrict src, int64_t n, u
 #endif
 
 #if defined(AURA_ARM64) && !defined(AURA_VARIANT)
-/* Bit-exact ARM64 NEON Markstein FMA ticks / 10^scale -> double: identical to (double)t / P10D[scale]
-   for all |t| <= 2^51 and 1 <= scale <= 18; larger ticks fall back to scalar division. */
+/* Bit-exact ARM64 NEON ticks / 10^scale -> double via hardware vector scvtf + fdiv.2d:
+   exact IEEE-754 rounding for ALL int64_t values and 1 <= scale <= 22, zero branches, 4x unrolled. */
 static void emit_f64_neon(const int64_t *restrict src, int64_t n, uint8_t scale, double *restrict dst) {
     int64_t i = 0;
     if (scale == 0) {
-        for (; i + 4 <= n; i += 4) {
+        for (; i + 8 <= n; i += 8) {
             vst1q_f64(dst + i + 0, vcvtq_f64_s64(vld1q_s64(src + i + 0)));
             vst1q_f64(dst + i + 2, vcvtq_f64_s64(vld1q_s64(src + i + 2)));
+            vst1q_f64(dst + i + 4, vcvtq_f64_s64(vld1q_s64(src + i + 4)));
+            vst1q_f64(dst + i + 6, vcvtq_f64_s64(vld1q_s64(src + i + 6)));
         }
         for (; i < n; i++) dst[i] = (double)src[i];
         return;
     }
-    if (scale <= 18) {
-        const double p10 = P10D[scale];
-        const double inv = INV_P10D[scale];
-        const float64x2_t vp10 = vdupq_n_f64(p10);
-        const float64x2_t vinv = vdupq_n_f64(inv);
-        const int64x2_t lim    = vdupq_n_s64(1LL << 51);
-        const int64x2_t nlim   = vdupq_n_s64(-(1LL << 51));
-        for (; i + 4 <= n; i += 4) {
-            int64x2_t vx0 = vld1q_s64(src + i + 0);
-            int64x2_t vx1 = vld1q_s64(src + i + 2);
-            uint64x2_t b0 = vorrq_u64(vcgtq_s64(vx0, lim), vcltq_s64(vx0, nlim));
-            uint64x2_t b1 = vorrq_u64(vcgtq_s64(vx1, lim), vcltq_s64(vx1, nlim));
-            uint64x2_t bad = vorrq_u64(b0, b1);
-            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(bad)) == 0, 1)) {
-                float64x2_t vd0 = vcvtq_f64_s64(vx0), vd1 = vcvtq_f64_s64(vx1);
-                float64x2_t q00 = vmulq_f64(vd0, vinv), q01 = vmulq_f64(vd1, vinv);
-                float64x2_t r0  = vfmsq_f64(vd0, q00, vp10), r1 = vfmsq_f64(vd1, q01, vp10);
-                vst1q_f64(dst + i + 0, vfmaq_f64(q00, r0, vinv));
-                vst1q_f64(dst + i + 2, vfmaq_f64(q01, r1, vinv));
-            } else {
-                for (int j = 0; j < 4; j++) dst[i + j] = (double)src[i + j] / p10;
-            }
-        }
-        for (; i < n; i++) dst[i] = (double)src[i] / p10;
-        return;
-    }
     const double p10 = P10D[scale <= 22 ? scale : 0];
+    const float64x2_t vp10 = vdupq_n_f64(p10);
+    for (; i + 8 <= n; i += 8) {
+        vst1q_f64(dst + i + 0, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 0)), vp10));
+        vst1q_f64(dst + i + 2, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 2)), vp10));
+        vst1q_f64(dst + i + 4, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 4)), vp10));
+        vst1q_f64(dst + i + 6, vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 6)), vp10));
+    }
     for (; i < n; i++) dst[i] = (double)src[i] / p10;
 }
 #endif
@@ -957,50 +940,32 @@ static AURA_TGT_AVX2 int emit_narrow_int_avx2(const int64_t *restrict src, int64
 #endif
 
 #if defined(AURA_ARM64) && !defined(AURA_VARIANT)
-/* Bit-exact ARM64 NEON Markstein FMA ticks / 10^scale -> double -> float32 (exact (float)((double)t / 10^s)). */
+/* Bit-exact ARM64 NEON ticks / 10^scale -> double -> float32 via hardware vector fdiv.2d + fcvtn/fcvtn2:
+   exact (float)((double)t / P10D[scale]) for ALL int64_t values and 1 <= scale <= 22, zero branches. */
 static void emit_f32_neon(const int64_t *restrict src, int64_t n, uint8_t scale, uint32_t *restrict dst) {
     int64_t i = 0;
     if (scale == 0) {
-        for (; i + 4 <= n; i += 4) {
-            float64x2_t vd0 = vcvtq_f64_s64(vld1q_s64(src + i + 0));
-            float64x2_t vd1 = vcvtq_f64_s64(vld1q_s64(src + i + 2));
-            float32x4_t f4  = vcvt_high_f32_f64(vcvt_f32_f64(vd0), vd1);
-            vst1q_u32(dst + i, vreinterpretq_u32_f32(f4));
+        for (; i + 8 <= n; i += 8) {
+            float64x2_t d0 = vcvtq_f64_s64(vld1q_s64(src + i + 0));
+            float64x2_t d1 = vcvtq_f64_s64(vld1q_s64(src + i + 2));
+            float64x2_t d2 = vcvtq_f64_s64(vld1q_s64(src + i + 4));
+            float64x2_t d3 = vcvtq_f64_s64(vld1q_s64(src + i + 6));
+            vst1q_u32(dst + i + 0, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d0), d1)));
+            vst1q_u32(dst + i + 4, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d2), d3)));
         }
         for (; i < n; i++) { float f = (float)(double)src[i]; memcpy(dst + i, &f, 4); }
         return;
     }
-    if (scale <= 18) {
-        const double p10 = P10D[scale];
-        const double inv = INV_P10D[scale];
-        const float64x2_t vp10 = vdupq_n_f64(p10);
-        const float64x2_t vinv = vdupq_n_f64(inv);
-        const int64x2_t lim    = vdupq_n_s64(1LL << 51);
-        const int64x2_t nlim   = vdupq_n_s64(-(1LL << 51));
-        for (; i + 4 <= n; i += 4) {
-            int64x2_t vx0 = vld1q_s64(src + i + 0);
-            int64x2_t vx1 = vld1q_s64(src + i + 2);
-            uint64x2_t b0 = vorrq_u64(vcgtq_s64(vx0, lim), vcltq_s64(vx0, nlim));
-            uint64x2_t b1 = vorrq_u64(vcgtq_s64(vx1, lim), vcltq_s64(vx1, nlim));
-            uint64x2_t bad = vorrq_u64(b0, b1);
-            if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u64(bad)) == 0, 1)) {
-                float64x2_t vd0 = vcvtq_f64_s64(vx0), vd1 = vcvtq_f64_s64(vx1);
-                float64x2_t q00 = vmulq_f64(vd0, vinv), q01 = vmulq_f64(vd1, vinv);
-                float64x2_t r0  = vfmsq_f64(vd0, q00, vp10), r1 = vfmsq_f64(vd1, q01, vp10);
-                float64x2_t q0  = vfmaq_f64(q00, r0, vinv), q1 = vfmaq_f64(q01, r1, vinv);
-                float32x4_t f4  = vcvt_high_f32_f64(vcvt_f32_f64(q0), q1);
-                vst1q_u32(dst + i, vreinterpretq_u32_f32(f4));
-            } else {
-                for (int j = 0; j < 4; j++) {
-                    float f = (float)((double)src[i + j] / p10);
-                    memcpy(dst + i + j, &f, 4);
-                }
-            }
-        }
-        for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
-        return;
-    }
     const double p10 = P10D[scale <= 22 ? scale : 0];
+    const float64x2_t vp10 = vdupq_n_f64(p10);
+    for (; i + 8 <= n; i += 8) {
+        float64x2_t d0 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 0)), vp10);
+        float64x2_t d1 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 2)), vp10);
+        float64x2_t d2 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 4)), vp10);
+        float64x2_t d3 = vdivq_f64(vcvtq_f64_s64(vld1q_s64(src + i + 6)), vp10);
+        vst1q_u32(dst + i + 0, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d0), d1)));
+        vst1q_u32(dst + i + 4, vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(d2), d3)));
+    }
     for (; i < n; i++) { float f = (float)((double)src[i] / p10); memcpy(dst + i, &f, 4); }
 }
 

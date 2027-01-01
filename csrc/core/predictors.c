@@ -379,8 +379,8 @@ static int key_ht_state_grow(WorkerScratch *ws, uint64_t min_cap, uint32_t ep, u
 }
 
 /* Reader side: rebuild x[0, n) from residuals r and special codes spc using reusable WorkerScratch tables */
-static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *x, const int64_t *key, int64_t n,
-                       const int64_t *r, const uint8_t *spc) {
+static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *restrict x, const int64_t *restrict key, int64_t n,
+                       const int64_t *restrict r, const uint8_t *restrict spc) {
     if (n <= 0) return 0;
     int64_t base = 0;
     uint64_t span = key_direct_span(key, n, &base);
@@ -389,7 +389,7 @@ static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *x, const int64_t 
         const int64_t n_pf = (do_pf && n > 16) ? n - 16 : 0;
         if (op == AURA_OP_KEY_STEP) {
             uint32_t ep = 0;
-            KeyDirStep *dir = key_dir_step_prep(ws, span, &ep);
+            KeyDirStep *restrict dir = key_dir_step_prep(ws, span, &ep);
             if (!dir) return -2;
             int64_t prev_x = 0, t = 0;
             for (; t < n_pf; t++) {
@@ -419,7 +419,7 @@ static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *x, const int64_t 
             return 0;
         }
         uint32_t ep = 0;
-        KeyDirState *dir = key_dir_state_prep(ws, span, &ep);
+        KeyDirState *restrict dir = key_dir_state_prep(ws, span, &ep);
         if (!dir) return -2;
         int64_t prev_x = 0, t = 0;
         for (; t < n_pf; t++) {
@@ -467,24 +467,35 @@ static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *x, const int64_t 
             ep = ws->key_ht_step_epoch = 1;
         }
         KeyStepHTSlot *tab = ws->key_ht_step;
-        uint64_t cap = ws->key_ht_step_cap, mask = cap - 1, cnt = 0;
+        uint64_t cap = ws->key_ht_step_cap, mask = cap - 1, lim = cap >> 1, cnt = 0;
         int64_t prev_x = 0;
         for (int64_t t = 0; t < n; t++) {
-            if (__builtin_expect((cnt + 1) * 2 > cap, 0)) {
-                if (key_ht_step_grow(ws, 0, ep, seed) < 0) return -2;
-                tab = ws->key_ht_step;
-                cap = ws->key_ht_step_cap;
-                mask = cap - 1;
-            }
-            if (t + 16 < n) {
+            if (cap > 4096 && t + 16 < n) {
                 uint64_t pq = hmix64((uint64_t)key[t + 16] ^ seed) & mask;
                 __builtin_prefetch(&tab[pq], 1, 3);
             }
             int64_t k = key[t];
             uint64_t q = hmix64((uint64_t)k ^ seed) & mask;
+            KeyStepHTSlot *slot = &tab[q];
+            if (__builtin_expect(slot->epoch == ep && slot->key == k, 1)) {
+                int64_t v = wadd(slot->curr, r[t]);
+                slot->curr = v;
+                x[t] = v;
+                prev_x = v;
+                continue;
+            }
             while (tab[q].epoch == ep && tab[q].key != k) q = (q + 1) & mask;
             int64_t cur;
             if (tab[q].epoch != ep) {
+                if (__builtin_expect(cnt + 1 > lim, 0)) {
+                    if (key_ht_step_grow(ws, 0, ep, seed) < 0) return -2;
+                    tab = ws->key_ht_step;
+                    cap = ws->key_ht_step_cap;
+                    mask = cap - 1;
+                    lim = cap >> 1;
+                    q = hmix64((uint64_t)k ^ seed) & mask;
+                    while (tab[q].epoch == ep) q = (q + 1) & mask;
+                }
                 tab[q].epoch = ep;
                 tab[q].key = k;
                 cnt++;
@@ -509,24 +520,39 @@ static int key_rebuild(WorkerScratch *ws, uint8_t op, int64_t *x, const int64_t 
         ep = ws->key_ht_state_epoch = 1;
     }
     KeyStateHTSlot *tab = ws->key_ht_state;
-    uint64_t cap = ws->key_ht_state_cap, mask = cap - 1, cnt = 0;
+    uint64_t cap = ws->key_ht_state_cap, mask = cap - 1, lim = cap >> 1, cnt = 0;
     int64_t prev_x = 0;
     for (int64_t t = 0; t < n; t++) {
-        if (__builtin_expect((cnt + 1) * 2 > cap, 0)) {
-            if (key_ht_state_grow(ws, 0, ep, seed) < 0) return -2;
-            tab = ws->key_ht_state;
-            cap = ws->key_ht_state_cap;
-            mask = cap - 1;
-        }
-        if (t + 16 < n) {
+        if (cap > 4096 && t + 16 < n) {
             uint64_t pq = hmix64((uint64_t)key[t + 16] ^ seed) & mask;
             __builtin_prefetch(&tab[pq], 1, 3);
         }
         int64_t k = key[t];
         uint64_t q = hmix64((uint64_t)k ^ seed) & mask;
+        KeyStateHTSlot *slot = &tab[q];
+        if (__builtin_expect(slot->epoch == ep && slot->key == k, 1)) {
+            int64_t cur = slot->curr, prv = slot->prev;
+            uint8_t c = spc[t];
+            int64_t v0 = wadd(cur, r[t]);
+            int64_t v = (c & 2) ? ((c & 1) ? cur : prv) : ((c & 1) ? 0 : v0);
+            x[t] = v;
+            slot->prev = (c == 3) ? prv : cur;
+            slot->curr = v;
+            prev_x = v;
+            continue;
+        }
         while (tab[q].epoch == ep && tab[q].key != k) q = (q + 1) & mask;
         int64_t cur = prev_x, prv = 0;
         if (tab[q].epoch != ep) {
+            if (__builtin_expect(cnt + 1 > lim, 0)) {
+                if (key_ht_state_grow(ws, 0, ep, seed) < 0) return -2;
+                tab = ws->key_ht_state;
+                cap = ws->key_ht_state_cap;
+                mask = cap - 1;
+                lim = cap >> 1;
+                q = hmix64((uint64_t)k ^ seed) & mask;
+                while (tab[q].epoch == ep) q = (q + 1) & mask;
+            }
             tab[q].epoch = ep;
             tab[q].key = k;
             cnt++;
