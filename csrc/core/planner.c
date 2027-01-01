@@ -169,12 +169,14 @@ void aura_plan_work(uint64_t out[4]) {
    top one) plus the raw bits below it */
 static double score_lane(HistHT *ht, const int64_t *r, int64_t n, int use_dec, uint32_t *cls_cnt, uint16_t *used) {
     if (n <= 0) return 0.0;
+    aura_log2_ensure();
     g_plan_work.rows += (uint64_t)n;
     hht_clear(ht);
     int64_t raw_bits = 0;
     for (int64_t i = 0; i < n; i++) {
         uint64_t u = zz(r[i]);
         HistEnt *e = hht_insert(ht, u);
+        if (!e) return 1e300;
         e->cnt++;
     }
     int nused = 0;
@@ -182,8 +184,7 @@ static double score_lane(HistHT *ht, const int64_t *r, int64_t n, int use_dec, u
     for (int64_t k = 0; k < ht->nslots; k++) {
         HistEnt *e = &ht->t[ht->slots[k]];
         if (e->cnt > 2) {
-            double c = (double)e->cnt;
-            hsum += c * log2(c);
+            hsum += (double)e->cnt * aura_log2_u32(e->cnt);
             continue;
         }
         uint64_t rb;
@@ -194,12 +195,13 @@ static double score_lane(HistHT *ht, const int64_t *r, int64_t n, int use_dec, u
         raw_bits += (int64_t)nb * e->cnt;
     }
     for (int k = 0; k < nused; k++) {
-        double c = (double)cls_cnt[used[k]];
-        hsum += c * log2(c);
+        uint32_t cc = cls_cnt[used[k]];
+        hsum += (double)cc * aura_log2_u32(cc);
         cls_cnt[used[k]] = 0;
     }
     int64_t nsym = ht->nslots < 64 ? ht->nslots : 64;
-    return (double)n * log2((double)n) - hsum + (double)raw_bits + 12.0 * (double)nsym;
+    double n_log2 = (uint64_t)n <= 4096ULL ? g_log2_tab[n] : log2((double)n);
+    return (double)n * n_log2 - hsum + (double)raw_bits + 12.0 * (double)nsym;
 }
 static double score_residuals(HistHT *ht, const int64_t *r, int64_t n) {
     static _Thread_local uint32_t cls_cnt[1024];
@@ -228,8 +230,10 @@ static double plan_lane_bits_dec(HistHT *ht, const int64_t *x, int64_t n, int64_
             tmp[k] = pass ? wdiff(x[k + 1], x[k]) : x[k];
             if (g != 1) g = gcd64(g, uabs64(tmp[k]));
         }
-        if (g > 1 && g <= (uint64_t)INT64_MAX)
-            for (int64_t k = 0; k < m; k++) tmp[k] /= (int64_t)g;
+        if (g > 1 && g <= (uint64_t)INT64_MAX) {
+            ExactDiv64 ed = exact_div64_init(g);
+            for (int64_t k = 0; k < m; k++) tmp[k] = exact_div64(tmp[k], ed);
+        }
         double c = cls ? score_lane(ht, tmp, m, 1, cls, used) : score_residuals(ht, tmp, m);
         if (pass == !values || c < best) best = c;
     }
@@ -1086,6 +1090,7 @@ static int plan_screen_axis(PlanScreen *ps, int ax) {
             hht_clear(&ht);
             for (int64_t t = 0, q = 0; t < n && q < nq; t++) {
                 HistEnt *e = hht_insert(&ht, (uint64_t)x[t]);
+                if (!e) { hht_free(&ht); return -1; }
                 if (t == ps->row[ax][q]) {
                     k->pk[q] = e->cnt ? (int32_t)e->cnt - 1 : -1;
                     k->pk2[q] = e->cnt && e->sym ? (int32_t)e->sym - 1 : -1;
@@ -2687,7 +2692,7 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
     for (uint32_t i = 0; i < s->num_columns; i++) if (s->columns[i].column_flags & AURA_COL_SNAP_CLEAR) snap_column = (int)i;
     if (!cand_r || !ctx_s || hht_reserve(&ht, max_n) < 0) { free(cand_r); free(ctx_s); hht_free(&ht); return AURA_ERR_NOMEM; }
 
-    for (uint32_t i = 0; i < s->num_columns; i++) {
+    for (uint32_t i = 0; i < s->num_columns && prc == AURA_OK; i++) {
         AuraColumn *sl = &s->columns[i];
         dom[i] = infer_domain(sl);
         if (s->ts_column == AURA_TS_AUTO && sl->axis == 0 && dom[i] == 1 && !(sl->column_flags & AURA_COL_EXCEPTIONS) &&
@@ -2718,6 +2723,7 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
             int64_t distinct = 0;
             for (int64_t k = 0; k < n && distinct * 2 <= n; k++) {
                 HistEnt *e = hht_insert(&ht, (uint64_t)sample[i][k]);
+                if (!e) { prc = AURA_ERR_NOMEM; break; }
                 if (e->cnt++ == 0) distinct++;
             }
             hht_clear(&ht);
@@ -2781,6 +2787,7 @@ static int plan_auto_impl(AuraSchema *s, int64_t parent_rows, int64_t child_rows
             int64_t distinct = 0;
             for (int64_t k = 0; k < mp && distinct * 2 <= mp; k++) {
                 HistEnt *e = hht_insert(&ht, (uint64_t)v[k]);
+                if (!e) { prc = AURA_ERR_NOMEM; break; }
                 if (e->cnt++ == 0) distinct++;
             }
             hht_clear(&ht);

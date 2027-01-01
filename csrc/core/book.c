@@ -56,11 +56,19 @@ static inline int64_t rank_of(const int64_t *t, int64_t n, int64_t v, int64_t hi
 
 /* The level table of one block (7.4) and the level number of every child row. px: the rows' prices, per message
    the groups in order (gc); start: the book before the block (NULL: empty). tab gets T prices (group 0 ascending,
-   then group 1, ...), lvl one level number per row. Per group, a hash set of the prices finds the distinct ones
-   (blocks list a few thousand prices hundreds of thousands of times), only those are sorted, and each row's
-   rank comes back from the set. -1 without memory. */
-static int book_levels(const AuraSchema *s, int64_t n_parent, int64_t n_child, int64_t *const *gc, const int64_t *px,
-                       const WBook *start, LevelLayout *L, int64_t **tab_out, int64_t *lvl) {
+   then group 1, ...), lvl one level number per row. Per group, one hash pass assigns dense ids 0..u-1 into lvl[],
+   byte-skipping LSD radix sort orders the unique (price, orig_id) pairs without qsort callbacks, and an L1-hot
+   rank[orig_id] remap fills final level numbers with zero second-pass hash probes.
+   When es != NULL, tab_out receives es->tab (owned by es); when es == NULL, tab_out receives a malloc'd array. */
+typedef struct {
+    uint64_t key;
+    uint32_t orig;
+    uint32_t pad;
+} BookPair;
+
+static int book_levels_ex(const AuraSchema *s, int64_t n_parent, int64_t n_child, int64_t *const *gc,
+                          const int64_t *px, const WBook *start, EncodeScratch *es,
+                          LevelLayout *L, int64_t **tab_out, int64_t *lvl) {
     const int ng = s->num_groups;
     int64_t rows[AURA_MAX_GROUPS] = {0}, most = 1, tot = 0;
     for (int g = 0; g < ng; g++) {
@@ -70,46 +78,207 @@ static int book_levels(const AuraSchema *s, int64_t n_parent, int64_t n_child, i
         tot += rows[g];
     }
     (void)n_child;
-    int64_t *tab = (int64_t *)malloc(sizeof(int64_t) * (size_t)(tot ? tot : 1));
-    HistHT ht = {0};
-    if (!tab || hht_reserve(&ht, most) < 0) { free(tab); hht_free(&ht); return -1; }
+
+    int use_es = (es != NULL);
+    HistHT ht_local = {0};
+    HistHT *ht = use_es ? &es->ht : &ht_local;
+    BookPair *pa = NULL, *pb = NULL;
+    uint32_t *rank = NULL;
+    int64_t u_cap = 0;
+    int64_t *tab = NULL;
+
+    if (use_es) {
+        if (hht_reserve(ht, most) < 0) return -1;
+        if (es->book_u_cap < 4096) {
+            int64_t ncap = 4096;
+            BookPair *na = (BookPair *)realloc(es->book_pairs_a, sizeof(BookPair) * (size_t)ncap);
+            if (!na) return -1;
+            es->book_pairs_a = na;
+            BookPair *nb = (BookPair *)realloc(es->book_pairs_b, sizeof(BookPair) * (size_t)ncap);
+            if (!nb) return -1;
+            es->book_pairs_b = nb;
+            uint32_t *nr = (uint32_t *)realloc(es->book_rank, sizeof(uint32_t) * (size_t)ncap);
+            if (!nr) return -1;
+            es->book_rank = nr;
+            es->book_u_cap = ncap;
+        }
+        pa = (BookPair *)es->book_pairs_a;
+        pb = (BookPair *)es->book_pairs_b;
+        rank = es->book_rank;
+        u_cap = es->book_u_cap;
+    } else {
+        tab = (int64_t *)malloc(sizeof(int64_t) * (size_t)(tot ? tot : 1));
+        u_cap = most < 4096 ? (most > 64 ? most : 64) : 4096;
+        pa = (BookPair *)malloc(sizeof(BookPair) * (size_t)u_cap);
+        pb = (BookPair *)malloc(sizeof(BookPair) * (size_t)u_cap);
+        rank = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)u_cap);
+        if (!tab || !pa || !pb || !rank || hht_reserve(ht, most) < 0) {
+            free(tab); free(pa); free(pb); free(rank); hht_free(&ht_local);
+            return -1;
+        }
+    }
+
     int64_t T = 0;
     for (int g = 0; g < ng; g++) {
-        int64_t *seg = tab + T, u = 0, pos = 0;
-        hht_clear(&ht);
-        for (int64_t m = 0; m < n_parent; m++)
+        int64_t u = 0, pos = 0;
+        hht_clear(ht);
+        for (int64_t m = 0; m < n_parent; m++) {
             for (int h = 0; h < ng; h++) {
                 int64_t c = gc[h][m];
-                if (h == g)
+                if (h == g) {
                     for (int64_t k = pos; k < pos + c; k++) {
-                        HistEnt *e = hht_insert(&ht, (uint64_t)px[k]);
-                        if (e->cnt++ == 0) seg[u++] = px[k];
+                        int64_t p = px[k];
+                        HistEnt *e = hht_insert(ht, (uint64_t)p);
+                        if (!e) goto fail;
+                        if (e->cnt == 0) {
+                            if (__builtin_expect(u >= u_cap, 0)) {
+                                int64_t ncap = u_cap * 2;
+                                BookPair *na = (BookPair *)realloc(pa, sizeof(BookPair) * (size_t)ncap);
+                                if (!na) goto fail;
+                                pa = na; if (use_es) es->book_pairs_a = na;
+                                BookPair *nb = (BookPair *)realloc(pb, sizeof(BookPair) * (size_t)ncap);
+                                if (!nb) goto fail;
+                                pb = nb; if (use_es) es->book_pairs_b = nb;
+                                uint32_t *nr = (uint32_t *)realloc(rank, sizeof(uint32_t) * (size_t)ncap);
+                                if (!nr) goto fail;
+                                rank = nr; if (use_es) es->book_rank = nr;
+                                u_cap = ncap; if (use_es) es->book_u_cap = ncap;
+                            }
+                            e->cnt = 1;
+                            e->sym = (uint32_t)u;
+                            pa[u].key = (uint64_t)p ^ (1ULL << 63);
+                            pa[u].orig = (uint32_t)u;
+                            pa[u].pad = 0;
+                            u++;
+                        }
+                        lvl[k] = (int64_t)e->sym;
                     }
+                }
                 pos += c;
             }
-        for (int64_t j = 0; start && j < start->n[g]; j++) {
-            HistEnt *e = hht_insert(&ht, (uint64_t)start->px[g][j]);
-            if (e->cnt++ == 0) seg[u++] = start->px[g][j];
         }
-        qsort(seg, (size_t)u, sizeof(int64_t), cmp_i64_asc);
-        for (int64_t j = 0; j < u; j++) hht_find(&ht, (uint64_t)seg[j])->sym = (uint32_t)j;
+        for (int64_t j = 0; start && j < start->n[g]; j++) {
+            int64_t p = start->px[g][j];
+            HistEnt *e = hht_insert(ht, (uint64_t)p);
+            if (!e) goto fail;
+            if (e->cnt == 0) {
+                if (__builtin_expect(u >= u_cap, 0)) {
+                    int64_t ncap = u_cap * 2;
+                    BookPair *na = (BookPair *)realloc(pa, sizeof(BookPair) * (size_t)ncap);
+                    if (!na) goto fail;
+                    pa = na; if (use_es) es->book_pairs_a = na;
+                    BookPair *nb = (BookPair *)realloc(pb, sizeof(BookPair) * (size_t)ncap);
+                    if (!nb) goto fail;
+                    pb = nb; if (use_es) es->book_pairs_b = nb;
+                    uint32_t *nr = (uint32_t *)realloc(rank, sizeof(uint32_t) * (size_t)ncap);
+                    if (!nr) goto fail;
+                    rank = nr; if (use_es) es->book_rank = nr;
+                    u_cap = ncap; if (use_es) es->book_u_cap = ncap;
+                }
+                e->cnt = 1;
+                e->sym = (uint32_t)u;
+                pa[u].key = (uint64_t)p ^ (1ULL << 63);
+                pa[u].orig = (uint32_t)u;
+                pa[u].pad = 0;
+                u++;
+            }
+        }
+
+        BookPair *sorted = pa;
+        if (u > 1) {
+            if (u <= 32) {
+                for (int64_t i = 1; i < u; i++) {
+                    BookPair v = pa[i];
+                    int64_t j = i - 1;
+                    while (j >= 0 && pa[j].key > v.key) { pa[j + 1] = pa[j]; j--; }
+                    pa[j + 1] = v;
+                }
+            } else {
+                uint32_t cnt[8][256];
+                memset(cnt, 0, sizeof(cnt));
+                uint64_t first_k = pa[0].key, diff = 0;
+                for (int64_t i = 0; i < u; i++) {
+                    uint64_t k = pa[i].key;
+                    diff |= k ^ first_k;
+                    cnt[0][(k >>  0) & 0xFFu]++;
+                    cnt[1][(k >>  8) & 0xFFu]++;
+                    cnt[2][(k >> 16) & 0xFFu]++;
+                    cnt[3][(k >> 24) & 0xFFu]++;
+                    cnt[4][(k >> 32) & 0xFFu]++;
+                    cnt[5][(k >> 40) & 0xFFu]++;
+                    cnt[6][(k >> 48) & 0xFFu]++;
+                    cnt[7][(k >> 56) & 0xFFu]++;
+                }
+                BookPair *src = pa, *dst = pb;
+                for (int b = 0; b < 8; b++) {
+                    if (((diff >> (b * 8)) & 0xFFu) == 0) continue;
+                    uint32_t off[256], acc = 0;
+                    for (int d = 0; d < 256; d++) { off[d] = acc; acc += cnt[b][d]; }
+                    int sh = b * 8;
+                    for (int64_t i = 0; i < u; i++) {
+                        uint32_t byte = (uint32_t)((src[i].key >> sh) & 0xFFu);
+                        dst[off[byte]++] = src[i];
+                    }
+                    BookPair *tmp = src; src = dst; dst = tmp;
+                }
+                sorted = src;
+            }
+        }
+
+        if (use_es) {
+            int64_t need = T + u;
+            if (need < 1) need = 1;
+            if (es->tab_cap < need) {
+                int64_t ncap = es->tab_cap ? es->tab_cap : 4096;
+                while (ncap < need) ncap *= 2;
+                int64_t *nt = (int64_t *)realloc(es->tab, sizeof(int64_t) * (size_t)ncap);
+                if (!nt) goto fail;
+                es->tab = nt;
+                es->tab_cap = ncap;
+            }
+            tab = es->tab;
+        }
+        int64_t *seg = tab + T;
+        for (int64_t j = 0; j < u; j++) {
+            seg[j] = (int64_t)(sorted[j].key ^ (1ULL << 63));
+            rank[sorted[j].orig] = (uint32_t)j;
+        }
         L->off[g] = T;
         L->cnt[g] = u;
         pos = 0;
-        for (int64_t m = 0; m < n_parent; m++)
+        for (int64_t m = 0; m < n_parent; m++) {
             for (int h = 0; h < ng; h++) {
                 int64_t c = gc[h][m];
-                if (h == g)
-                    for (int64_t k = pos; k < pos + c; k++) lvl[k] = T + hht_find(&ht, (uint64_t)px[k])->sym;
+                if (h == g) {
+                    for (int64_t k = pos; k < pos + c; k++) lvl[k] = T + (int64_t)rank[lvl[k]];
+                }
                 pos += c;
             }
+        }
         T += u;
     }
-    hht_free(&ht);
+    if (use_es && !tab) {
+        if (es->tab_cap < 1) {
+            int64_t *nt = (int64_t *)realloc(es->tab, sizeof(int64_t));
+            if (!nt) goto fail;
+            es->tab = nt; es->tab_cap = 1;
+        }
+        tab = es->tab;
+    }
+    if (!use_es) { free(pa); free(pb); free(rank); hht_free(&ht_local); }
     L->T = T;
     L->wide = T > 65536;
     *tab_out = tab;
     return 0;
+
+fail:
+    if (!use_es) { free(tab); free(pa); free(pb); free(rank); hht_free(&ht_local); }
+    return -1;
+}
+
+static int book_levels(const AuraSchema *s, int64_t n_parent, int64_t n_child, int64_t *const *gc, const int64_t *px,
+                       const WBook *start, LevelLayout *L, int64_t **tab_out, int64_t *lvl) {
+    return book_levels_ex(s, n_parent, n_child, gc, px, start, NULL, L, tab_out, lvl);
 }
 
 /* Mode 2 (7.5): a run's first level number against the group's lead (the run before's first, book_lead0 at the
@@ -444,8 +613,23 @@ static int wbook_from_levels(WBook *b, int ng, int S, const LevelLayout *L, cons
 static int book_write_table(BufW *w, int ng, const LevelLayout *L, const int64_t *tab, int profile) {
     int64_t mx = 1;
     for (int g = 0; g < ng; g++) mx = L->cnt[g] > mx ? L->cnt[g] : mx;
-    int64_t *gap = (int64_t *)malloc(sizeof(int64_t) * (size_t)mx);
-    if (!gap) return -1;
+    EncodeScratch *es = tls_es_get();
+    int64_t *gap = NULL;
+    int own_gap = 0;
+    if (es) {
+        if (es->book_gap_cap < mx) {
+            int64_t ncap = mx < 4096 ? 4096 : mx;
+            int64_t *ngap = (int64_t *)realloc(es->book_gap, sizeof(int64_t) * (size_t)ncap);
+            if (!ngap) return -1;
+            es->book_gap = ngap;
+            es->book_gap_cap = ncap;
+        }
+        gap = es->book_gap;
+    } else {
+        gap = (int64_t *)malloc(sizeof(int64_t) * (size_t)mx);
+        if (!gap) return -1;
+        own_gap = 1;
+    }
     for (int g = 0; g < ng; g++) {
         int64_t c = L->cnt[g];
         const int64_t *t = tab + L->off[g];
@@ -453,8 +637,11 @@ static int book_write_table(BufW *w, int ng, const LevelLayout *L, const int64_t
         if (c == 0) continue;
         bw_sv(w, t[0]);
         for (int64_t j = 1; j < c; j++) gap[j - 1] = (int64_t)((uint64_t)t[j] - (uint64_t)t[j - 1] - 1);
-        if (enc_lane_int(w, gap, NULL, 0, NULL, 1, c - 1, 0, profile) < 0) { free(gap); return -1; }
+        if (enc_lane_int(w, gap, NULL, 0, NULL, 1, c - 1, 0, profile) < 0) {
+            if (own_gap) free(gap);
+            return -1;
+        }
     }
-    free(gap);
+    if (own_gap) free(gap);
     return w->err ? -1 : 0;
 }

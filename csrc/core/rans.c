@@ -17,29 +17,60 @@ static void il_lut_init(void) {
    tl <= 11 (docs/SPEC.md 6.6) */
 static inline int il32_smax(int tl) { return 32 - 2 * tl >= 10 ? CDE_SMAX : 1 << (32 - 2 * tl); }
 
+static inline void qf_heap_sift(uint64_t *h, int m, int j, uint64_t v) {
+    for (;;) {
+        int l = 2 * j + 1;
+        if (l >= m) break;
+        if (l + 1 < m && h[l + 1] > h[l]) l++;
+        if (v >= h[l]) break;
+        h[j] = h[l];
+        j = l;
+    }
+    h[j] = v;
+}
+
 static void quantize_freqs(const uint32_t *cnt, int S, uint32_t *f, uint32_t total) {
     uint64_t N = 0;
     for (int s = 0; s < S; s++) N += cnt[s];
     if (!N) { memset(f, 0, sizeof(uint32_t) * (size_t)S); return; }
     int64_t tot = 0;
+    int big = 0;
+    uint32_t max_f = 0;
     for (int s = 0; s < S; s++) {
         if (!cnt[s]) { f[s] = 0; continue; }
         uint64_t q = (uint64_t)cnt[s] * total / N;
-        f[s] = q ? (uint32_t)q : 1;
-        tot += f[s];
+        uint32_t fv = q ? (uint32_t)q : 1u;
+        f[s] = fv;
+        tot += fv;
+        if (fv > max_f) { max_f = fv; big = s; }
     }
     int64_t diff = (int64_t)total - tot;
-    while (diff != 0) {
-        int big = 0;
-        for (int s = 1; s < S; s++) if (f[s] > f[big]) big = s;
-        if (diff > 0) { f[big] += (uint32_t)diff; diff = 0; }
-        else {
-            int64_t take = (int64_t)f[big] - 1;
-            if (take > -diff) take = -diff;
-            if (take <= 0) break;
-            f[big] -= (uint32_t)take;
-            diff += take;
-        }
+    if (diff == 0) return;
+    if (diff > 0) {
+        f[big] += (uint32_t)diff;
+        return;
+    }
+    /* diff < 0: fast path when the single largest symbol absorbs -diff without dropping below 1 */
+    if ((int64_t)f[big] - 1 >= -diff) {
+        f[big] -= (uint32_t)(-diff);
+        return;
+    }
+    /* General case: each symbol with f[s] > 1 is reduced at most once, in descending (f[s], -s) order. */
+    uint64_t heap[CDE_SMAX];
+    int m = 0;
+    for (int s = 0; s < S; s++) {
+        if (f[s] > 1) heap[m++] = ((uint64_t)f[s] << 16) | (uint64_t)(uint16_t)(S - 1 - s);
+    }
+    for (int i = m / 2 - 1; i >= 0; i--) qf_heap_sift(heap, m, i, heap[i]);
+    while (diff < 0 && m > 0) {
+        uint64_t top = heap[0];
+        m--;
+        if (m > 0) qf_heap_sift(heap, m, 0, heap[m]);
+        int s = (S - 1) - (int)(top & 0xFFFFu);
+        int64_t take = (int64_t)f[s] - 1;
+        if (take > -diff) take = -diff;
+        f[s] -= (uint32_t)take;
+        diff += take;
     }
 }
 
@@ -103,7 +134,7 @@ static int read_freq_table(BufR *r, uint32_t *f, uint32_t *cum, int S, uint32_t 
 
 typedef struct {
     uint64_t rcp;
-    uint32_t f, st;
+    uint32_t f, st, xmax;
 } RansEncSym;
 
 /* 32-way Interleaved rANS Encoder (used by both CODER_SHUF32 and CODER_IL32) */
@@ -118,6 +149,9 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
     uint32_t *cnt = (ns <= 2048) ? cnt_stk : (uint32_t *)calloc(ns, sizeof(uint32_t));
     RansEncSym *et = (ns <= 2048) ? et_stk : (RansEncSym *)malloc(ns * sizeof(RansEncSym));
     if (ns <= 2048) memset(cnt_stk, 0, ns * sizeof(uint32_t));
+    EncodeScratch *es_pool = tls_es_get();
+    int use_pool = es_pool && !es_pool->rans_busy;
+    if (use_pool) es_pool->rans_busy = 1;
     uint16_t *wb[4] = {0}, *wp[4];
     int rc = -1;
     if (!cnt || !et) goto out;
@@ -144,84 +178,178 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
     }
     int tl = fixed_tl ? fixed_tl : tl_cap;
     if (!fixed_tl) {
+        aura_log2_ensure();
+        int max_used = 0;
+        for (int c = 0; c < nct; c++) {
+            int used = 0;
+            const uint32_t *cc = cnt + c * S;
+            for (int s = 0; s < S; s++) used += (cc[s] != 0);
+            if (used > max_used) max_used = used;
+        }
         uint32_t qt[CDE_SMAX];
         double best = -1.0;
         for (int L2 = tl_cap; L2 >= IL_LMIN; L2--) {
+            if (max_used > (1 << L2)) break;
             double bt = 0.0;
-            int fits = 1;
             for (int c = 0; c < nct; c++) {
-                int used = 0;
-                for (int s = 0; s < S; s++) used += (cnt[c * S + s] != 0);
-                if (used > (1 << L2)) { fits = 0; break; }
-                quantize_freqs(cnt + c * S, S, qt, 1u << L2);
+                const uint32_t *cc = cnt + c * S;
+                quantize_freqs(cc, S, qt, 1u << L2);
                 for (int s = 0; s < S; s++)
-                    if (cnt[c * S + s]) bt += (double)cnt[c * S + s] * ((double)L2 - log2((double)qt[s]));
+                    if (cc[s]) bt += (double)cc[s] * ((double)L2 - g_log2_tab[qt[s]]);
             }
-            if (!fits) break;
             if (best < 0.0) best = bt;
             if (bt <= best * 1.005 + 64.0) tl = L2;
             else break;
         }
     }
 
+    const int renorm_sh = 32 - tl;
+    const uint32_t tot_tl = 1u << tl;
     bw_u8(w, (uint8_t)tl);
     for (int c = 0; c < nct; c++) {
-        quantize_freqs(cnt + c * S, S, F_row, 1u << tl);
+        const uint32_t *cc = cnt + c * S;
+        quantize_freqs(cc, S, F_row, tot_tl);
         uint32_t acc = 0;
         RansEncSym *ec = et + c * S;
         for (int s = 0; s < S; s++) {
             uint32_t f = F_row[s];
-            ec[s].f   = f;
-            ec[s].st  = acc;
-            ec[s].rcp = f ? (UINT64_MAX / (uint64_t)f) : 0ULL;
+            if (cc[s] && !f) goto out;
+            ec[s].f    = f;
+            ec[s].st   = acc;
+            ec[s].rcp  = f ? (UINT64_MAX / (uint64_t)f) : 0ULL;
+            ec[s].xmax = (f == tot_tl) ? UINT32_MAX : (f ? ((f << renorm_sh) - 1u) : 0u);
             acc += f;
         }
         write_freq_table(w, F_row, S);
     }
+    if (n2 > n && !et[pad].f) goto out;
 
-    for (int k = 0; k < 4; k++) {
-        int64_t wcap = n2 / 4 + 16;
-        wb[k] = (uint16_t *)malloc(2 * (size_t)wcap);
-        if (!wb[k]) goto out;
-        wp[k] = wb[k] + wcap;
+    int64_t wcap = n2 / 4 + 16;
+    if (use_pool) {
+        if (es_pool->rans_wb_cap < wcap) {
+            int64_t ncap = wcap < 2048 ? 2048 : wcap;
+            for (int k = 0; k < 4; k++) {
+                uint16_t *nb = (uint16_t *)realloc(es_pool->rans_wb[k], 2 * (size_t)ncap);
+                if (!nb) goto out;
+                es_pool->rans_wb[k] = nb;
+            }
+            es_pool->rans_wb_cap = ncap;
+        }
+        for (int k = 0; k < 4; k++) {
+            wb[k] = es_pool->rans_wb[k];
+            wp[k] = wb[k] + wcap;
+        }
+    } else {
+        for (int k = 0; k < 4; k++) {
+            wb[k] = (uint16_t *)malloc(2 * (size_t)wcap);
+            if (!wb[k]) goto out;
+            wp[k] = wb[k] + wcap;
+        }
     }
 
     uint32_t X[IL_W];
     for (int k = 0; k < IL_W; k++) X[k] = 1u << 16;
-    const int renorm_sh = 32 - tl;
     for (int64_t i = n2 - 1; i >= n; i--) {
         int k = (int)(i & 31);
         const RansEncSym *es = &et[pad];
-        if (!es->f) goto out;
         uint32_t x = X[k];
-        if ((uint64_t)x >= ((uint64_t)es->f << renorm_sh)) { *--wp[k >> 3] = (uint16_t)x; x >>= 16; }
+        if (x > es->xmax) { *--wp[k >> 3] = (uint16_t)x; x >>= 16; }
         uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
         X[k] = (q << tl) + (x - q * es->f) + es->st;
     }
+    int64_t n_full = n & ~INT64_C(31);
     if (nct == 1) {
-        for (int64_t i = n - 1; i >= 0; i--) {
+        for (int64_t i = n - 1; i >= n_full; i--) {
             int k = (int)(i & 31);
             const RansEncSym *es = &et[sym[i]];
-            if (!es->f) goto out;
             uint32_t x = X[k];
-            if ((uint64_t)x >= ((uint64_t)es->f << renorm_sh)) { *--wp[k >> 3] = (uint16_t)x; x >>= 16; }
+            if (x > es->xmax) { *--wp[k >> 3] = (uint16_t)x; x >>= 16; }
             uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
             X[k] = (q << tl) + (x - q * es->f) + es->st;
         }
+        uint16_t *p0 = wp[0], *p1 = wp[1], *p2 = wp[2], *p3 = wp[3];
+        for (int64_t base = n_full - 32; base >= 0; base -= 32) {
+            const uint16_t *sp = sym + base;
+            for (int j = 7; j >= 0; j--) {
+                {
+                    const RansEncSym *es = &et[sp[24 + j]];
+                    uint32_t x = X[24 + j];
+                    if (x > es->xmax) { *--p3 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[24 + j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+                {
+                    const RansEncSym *es = &et[sp[16 + j]];
+                    uint32_t x = X[16 + j];
+                    if (x > es->xmax) { *--p2 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[16 + j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+                {
+                    const RansEncSym *es = &et[sp[8 + j]];
+                    uint32_t x = X[8 + j];
+                    if (x > es->xmax) { *--p1 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[8 + j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+                {
+                    const RansEncSym *es = &et[sp[j]];
+                    uint32_t x = X[j];
+                    if (x > es->xmax) { *--p0 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+            }
+        }
+        wp[0] = p0; wp[1] = p1; wp[2] = p2; wp[3] = p3;
     } else {
-        for (int64_t i = n - 1; i >= 0; i--) {
+        for (int64_t i = n - 1; i >= n_full; i--) {
             int k = (int)(i & 31);
             const RansEncSym *es = &et[ext[i] * S + sym[i]];
-            if (!es->f) goto out;
             uint32_t x = X[k];
-            if ((uint64_t)x >= ((uint64_t)es->f << renorm_sh)) { *--wp[k >> 3] = (uint16_t)x; x >>= 16; }
+            if (x > es->xmax) { *--wp[k >> 3] = (uint16_t)x; x >>= 16; }
             uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
             X[k] = (q << tl) + (x - q * es->f) + es->st;
         }
+        uint16_t *p0 = wp[0], *p1 = wp[1], *p2 = wp[2], *p3 = wp[3];
+        for (int64_t base = n_full - 32; base >= 0; base -= 32) {
+            const uint16_t *sp = sym + base;
+            const uint8_t  *ep = ext + base;
+            for (int j = 7; j >= 0; j--) {
+                {
+                    const RansEncSym *es = &et[ep[24 + j] * S + sp[24 + j]];
+                    uint32_t x = X[24 + j];
+                    if (x > es->xmax) { *--p3 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[24 + j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+                {
+                    const RansEncSym *es = &et[ep[16 + j] * S + sp[16 + j]];
+                    uint32_t x = X[16 + j];
+                    if (x > es->xmax) { *--p2 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[16 + j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+                {
+                    const RansEncSym *es = &et[ep[8 + j] * S + sp[8 + j]];
+                    uint32_t x = X[8 + j];
+                    if (x > es->xmax) { *--p1 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[8 + j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+                {
+                    const RansEncSym *es = &et[ep[j] * S + sp[j]];
+                    uint32_t x = X[j];
+                    if (x > es->xmax) { *--p0 = (uint16_t)x; x >>= 16; }
+                    uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
+                    X[j] = (q << tl) + (x - q * es->f) + es->st;
+                }
+            }
+        }
+        wp[0] = p0; wp[1] = p1; wp[2] = p2; wp[3] = p3;
     }
 
     for (int k = 0; k < IL_W; k++) bw_u32le(w, X[k]);
-    int64_t wcap = n2 / 4 + 16;
     for (int k = 0; k < 4; k++) bw_uv(w, (uint64_t)((wb[k] + wcap) - wp[k]));
     for (int k = 0; k < 4; k++) {
         int64_t nw = (wb[k] + wcap) - wp[k];
@@ -231,7 +359,11 @@ static int enc_rans_il32(BufW *w, const uint16_t *sym, int64_t n, int S,
 out:
     if (cnt != cnt_stk) free(cnt);
     if (et != et_stk) free(et);
-    for (int k = 0; k < 4; k++) free(wb[k]);
+    if (use_pool) {
+        es_pool->rans_busy = 0;
+    } else {
+        for (int k = 0; k < 4; k++) free(wb[k]);
+    }
     return rc;
 }
 
@@ -1488,16 +1620,32 @@ static int enc_rans_static(BufW *w, const uint16_t *sym, int64_t n, int S) {
     uint32_t cnt[CDE_SMAX] = {0}, F[CDE_SMAX] = {0};
     RansEncSym et[CDE_SMAX];
     int64_t cap = n * 4 + 64;
-    uint8_t *buf = (uint8_t *)malloc((size_t)cap);
-    if (!buf) return -1;
+    EncodeScratch *es_pool = tls_es_get();
+    int use_pool = es_pool && !es_pool->rans_busy;
+    uint8_t *buf = NULL;
+    if (use_pool) {
+        es_pool->rans_busy = 1;
+        if (es_pool->rans_sbuf_cap < cap) {
+            int64_t ncap = cap < 4096 ? 4096 : cap;
+            uint8_t *nb = (uint8_t *)realloc(es_pool->rans_sbuf, (size_t)ncap);
+            if (!nb) { es_pool->rans_busy = 0; return -1; }
+            es_pool->rans_sbuf = nb;
+            es_pool->rans_sbuf_cap = ncap;
+        }
+        buf = es_pool->rans_sbuf;
+    } else {
+        buf = (uint8_t *)malloc((size_t)cap);
+        if (!buf) return -1;
+    }
     for (int64_t i = 0; i < n; i++) cnt[sym[i]]++;
     quantize_freqs(cnt, S, F, STATIC_TOT);
     uint32_t acc = 0;
     for (int s = 0; s < S; s++) {
         uint32_t f = F[s];
-        et[s].f   = f;
-        et[s].st  = acc;
-        et[s].rcp = f ? (UINT64_MAX / (uint64_t)f) : 0ULL;
+        et[s].f    = f;
+        et[s].st   = acc;
+        et[s].rcp  = f ? (UINT64_MAX / (uint64_t)f) : 0ULL;
+        et[s].xmax = ((1u << (23 - STATIC_L)) << 8) * f;
         acc += f;
     }
     write_freq_table(w, F, S);
@@ -1506,7 +1654,7 @@ static int enc_rans_static(BufW *w, const uint16_t *sym, int64_t n, int S) {
     uint8_t *p = buf + cap;
     for (int64_t i = n - 1; i >= 0; i--) {
         const RansEncSym *es = &et[sym[i]];
-        uint32_t xmax = ((1u << (23 - STATIC_L)) << 8) * es->f;
+        uint32_t xmax = es->xmax;
         while (x >= xmax) { *--p = (uint8_t)x; x >>= 8; }
         uint32_t q = (uint32_t)(((unsigned __int128)((uint64_t)x + 1ULL) * es->rcp) >> 64);
         x = (q << STATIC_L) + (x - q * es->f) + es->st;
@@ -1516,7 +1664,8 @@ static int enc_rans_static(BufW *w, const uint16_t *sym, int64_t n, int S) {
     int64_t blen = (buf + cap) - p;
     bw_uv(w, (uint64_t)blen);
     bw_bytes(w, p, blen);
-    free(buf);
+    if (use_pool) es_pool->rans_busy = 0;
+    else free(buf);
     return w->err ? -1 : 0;
 }
 
