@@ -1453,6 +1453,46 @@ AURA_API int aura_writer_plan(const AuraWriter *w, uint8_t **plan, int64_t *len)
    per row from the planner's decode-work table). The text is a valid plan text. */
 AURA_API int aura_writer_suggest(const AuraWriter *w, char **text);
 AURA_API void aura_free(void *p);
+
+/* ---- Parallel OHLCV bar synthesis (docs/ohlcv.md) --------------------------------------------------------
+   Synthesizes OHLCV bars (ts, open, high, low, close, volume, count) directly from any trade/event file at
+   any arbitrary timeframe, decoding and folding contiguous block ranges in parallel across Aura's worker
+   pool with block-level time-window and `where` key-stats pruning. Does not modify the file format. */
+typedef struct {
+    const char          *ts_column;     /* time column name; NULL = the file's indexed time column */
+    const char          *price_column;  /* price column name (required, non-NULL) */
+    const char          *qty_column;    /* quantity/volume column name (NULL or "" = volume is all 0) */
+    int64_t              interval;      /* bar width in the time column's unit (> 0); ignored if interval_text is set */
+    const char          *interval_text; /* human duration e.g. "100ms", "1s", "5s", "1m", "7m", "4h", "1d", "1w" */
+    const AuraValue     *start;         /* inclusive window start on the time column (NULL or AURA_V_NONE = open) */
+    const AuraValue     *end;           /* inclusive window end on the time column (NULL or AURA_V_NONE = open) */
+    const AuraPredicate *where;         /* optional row equality/membership filters (same rules as aura_read) */
+    uint32_t             nwhere;
+    uint32_t             out_flags;     /* 0 = double OHLCV; AURA_OUT_TICKS = int64 ticks when price (& qty) allow */
+    int32_t              nthreads;      /* worker threads; 0 = automatic */
+    uint8_t              verify_crc;    /* 1 = verify every decoded block's CRC-32 */
+} AuraOhlcvOptions;
+
+typedef struct {
+    int64_t      bars;         /* number of output bars (ascending by ts) */
+    int64_t      rows_scanned; /* matching valid trade rows folded into the bars */
+    int64_t      interval;     /* resolved bar width in the time column's native unit */
+    uint8_t      time_unit;    /* AURA_UNIT_* (0=s, 1=ms, 2=us, 3=ns, 4=days) */
+    AuraLogical  ts_type;      /* logical type of the time column */
+    uint8_t      is_ticks;     /* 1 = open..volume are int64_t ticks; 0 = double */
+    uint8_t      price_scale;  /* decimal places of open/high/low/close when is_ticks == 1 (else 0) */
+    uint8_t      qty_scale;    /* decimal places of volume when is_ticks == 1 (else 0) */
+    int64_t     *ts;           /* bars: aligned bucket start timestamps (time column's native unit) */
+    void        *open;         /* bars: double[bars] (is_ticks == 0) or int64_t[bars] (is_ticks == 1) */
+    void        *high;
+    void        *low;
+    void        *close;
+    void        *volume;
+    int64_t     *count;        /* bars: number of trades folded into each bar */
+} AuraOhlcv;
+
+AURA_API int  aura_ohlcv(const AuraFile *f, const AuraOhlcvOptions *opt, AuraOhlcv **out);
+AURA_API void aura_ohlcv_free(AuraOhlcv *r);
 /* The most threads a call made on the calling thread uses where it chooses the number itself (nthreads 0, and the
    writer, which takes no number): n, or every CPU the process may run on with n <= 0 (the default). Other threads of
    the process keep theirs. Returns the number it replaces, for a caller that puts it back. Files do not depend on it. */

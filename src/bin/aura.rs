@@ -18,6 +18,8 @@ Commands:
                                Also restore the source and compare it with <source>; nothing is written
                                ('aura verify --help' says what that proves)
   head <file> [-n N]           Print the first N rows (default 10) as tab-separated text
+  ohlcv <file> <interval> --price C [options]
+                               Synthesize OHLCV bars at any interval ('aura ohlcv --help' for options)
   bench <file> [--threads N]   Time a full read (N decoder threads, 1 to 64, default 1) and a block scan
   write <in> <out> [options]   Write the table of <in> (an .aura file or a CSV file) as <out> (see below)
   port <in> <out> [options]    Losslessly port CSV/TSV/JSON/NDJSON/DBN/Arrow/Parquet (or .gz/.zst/.zip) with SHA-256 revert recipe
@@ -118,6 +120,28 @@ hash comes back: every value (floats bit for bit), null, list and row in its ord
 where its keys are. It does not prove the bytes of the Parquet file, which are not kept: its codec, encodings, pages,
 row groups, statistics and the writer's name. 'aura verify <in.aura> --against <source>' compares with the source itself.";
 
+const OHLCV_HELP: &str = "\
+Usage: aura ohlcv <file> <interval> --price COL [options]
+
+Synthesize OHLCV bars (ts, open, high, low, close, volume, count) directly from a trade file at any
+arbitrary interval. Only the time, price and optional quantity columns are decoded; blocks outside
+[--start, --end] or excluded by Format 1.2 key statistics are skipped.
+
+<interval> is a duration string ('100ms', '1s', '5s', '1m', '7m', '4h', '1d', '1w') or a positive
+integer in the time column's native unit.
+
+Options:
+  --price COL          Price column name (required)
+  --qty COL            Quantity / volume column name (optional; omitted => volume is 0)
+  --ts COL             Override time column name (default: the file's indexed time column)
+  --start T            Inclusive start bound (integer ticks or ISO-8601 timestamp)
+  --end T              Inclusive end bound (integer ticks or ISO-8601 timestamp)
+  --where COL=V1|V2    Row equality / membership filter (may repeat)
+  --ticks              Keep exact unscaled int64 ticks when stored columns support them
+  --threads N          Worker threads (1 to 64; default: automatic)
+  --no-verify          Skip per-block CRC-32 verification
+  --out FILE.aura      Write synthesized bars as an .aura file instead of printing TSV";
+
 const VERIFY_HELP: &str = "\
 Usage: aura verify <file>
        aura verify <file> --against <source> [--require-same-file] [--threads N]
@@ -205,6 +229,9 @@ fn command_help(cmd: &str) -> String {
     if cmd == "verify" {
         return VERIFY_HELP.to_string();
     }
+    if cmd == "ohlcv" {
+        return OHLCV_HELP.to_string();
+    }
     let at = format!("  {cmd} ");
     let lines: Vec<&str> = USAGE.lines().collect();
     match lines.iter().position(|l| l.starts_with(&at)) {
@@ -247,6 +274,7 @@ fn run(args: &[OsString]) -> CliResult {
             };
             head(&file, n)
         }
+        Some("ohlcv") => ohlcv_cmd(rest),
         Some("bench") => {
             let (file, opts) = file_and_options(rest, "bench", &["--threads"])?;
             let threads = match opts.first() {
@@ -1459,4 +1487,223 @@ fn revert_cmd(args: &[OsString]) -> CliResult {
         msg.push_str(&format!(", outer_sha256={}", aura::hex_sha256(&osha)));
     }
     print_out(&msg)
+}
+
+fn parse_time_bound_arg(s: &str) -> aura::TimeBound {
+    if let Ok(v) = s.parse::<i64>() {
+        aura::TimeBound::Int(v)
+    } else if let Ok(v) = s.parse::<u64>() {
+        aura::TimeBound::UInt(v)
+    } else {
+        aura::TimeBound::Text(s.to_string())
+    }
+}
+
+fn ohlcv_cmd(args: &[OsString]) -> CliResult {
+    let mut pos: Vec<OsString> = Vec::new();
+    let mut price: Option<String> = None;
+    let mut qty: Option<String> = None;
+    let mut ts_col: Option<String> = None;
+    let mut start: Option<aura::TimeBound> = None;
+    let mut end: Option<aura::TimeBound> = None;
+    let mut filters: Vec<(String, Vec<aura::FilterValue>)> = Vec::new();
+    let mut ticks = false;
+    let mut threads: usize = 0;
+    let mut verify_crc = true;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].to_string_lossy();
+        match a.as_ref() {
+            "--price" => {
+                i += 1;
+                price = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage_error("--price needs a column name"))?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--qty" => {
+                i += 1;
+                qty = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage_error("--qty needs a column name"))?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--ts" => {
+                i += 1;
+                ts_col = Some(
+                    args.get(i)
+                        .ok_or_else(|| usage_error("--ts needs a column name"))?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            "--start" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--start needs a time bound"))?
+                    .to_string_lossy();
+                start = Some(parse_time_bound_arg(&v));
+            }
+            "--end" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--end needs a time bound"))?
+                    .to_string_lossy();
+                end = Some(parse_time_bound_arg(&v));
+            }
+            "--where" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--where needs COL=VAL"))?
+                    .to_string_lossy();
+                let (col, rhs) = v
+                    .split_once('=')
+                    .ok_or_else(|| usage_error(format!("--where takes COL=VAL, got '{v}'")))?;
+                if col.is_empty() {
+                    return Err(usage_error(format!("--where missing column name in '{v}'")));
+                }
+                let vals: Vec<aura::FilterValue> = rhs
+                    .split('|')
+                    .map(|part| {
+                        if let Ok(iv) = part.parse::<i64>() {
+                            aura::FilterValue::Int(iv)
+                        } else if let Ok(fv) = part.parse::<f64>() {
+                            aura::FilterValue::Float(fv)
+                        } else {
+                            aura::FilterValue::Text(part.to_string())
+                        }
+                    })
+                    .collect();
+                filters.push((col.to_string(), vals));
+            }
+            "--ticks" => ticks = true,
+            "--no-verify" => verify_crc = false,
+            "--threads" => {
+                i += 1;
+                threads = thread_option(args.get(i))?;
+            }
+            "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| usage_error("--out needs an output path"))?;
+                out_path = Some(PathBuf::from(v));
+            }
+            s if s.starts_with('-') => {
+                return Err(usage_error(format!("unknown option '{s}' for 'ohlcv'")));
+            }
+            _ => pos.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if pos.len() != 2 {
+        return Err(usage_error(
+            "usage: aura ohlcv <file> <interval> --price COL [options]",
+        ));
+    }
+    let price = price.ok_or_else(|| usage_error("--price COL is required for 'ohlcv'"))?;
+    let path = PathBuf::from(&pos[0]);
+    let iv_str = pos[1].to_string_lossy();
+    let iv = if let Ok(v) = iv_str.parse::<i64>() {
+        aura::OhlcvInterval::Ticks(v)
+    } else {
+        aura::OhlcvInterval::Text(iv_str.into_owned())
+    };
+
+    let mut b = aura::ohlcv(&path, iv)
+        .price(price)
+        .ticks(ticks)
+        .threads(threads)
+        .verify_crc(verify_crc);
+    if let Some(q) = qty {
+        b = b.qty(q);
+    }
+    if let Some(t) = ts_col {
+        b = b.ts(t);
+    }
+    match (start, end) {
+        (Some(s), Some(e)) => b = b.range(s..=e),
+        (Some(s), None) => b = b.range(s..),
+        (None, Some(e)) => b = b.range(..=e),
+        (None, None) => {}
+    }
+    for (col, vals) in filters {
+        b = b.filter_in(col, vals);
+    }
+
+    let bars = b.finish()?;
+    if let Some(out) = out_path {
+        let to_col = |vals: aura::OhlcvValues, scale: u8| -> aura::Column {
+            match vals {
+                aura::OhlcvValues::Float(v) => aura::Column::raw_f64(v),
+                aura::OhlcvValues::Ticks(v) => {
+                    if scale == 0 {
+                        aura::Column::Int64(v)
+                    } else {
+                        aura::Column::Fixed64 { values: v, scale }
+                    }
+                }
+            }
+        };
+        let batch = aura::Batch::new(vec![
+            ("ts", aura::Column::Int64(bars.ts)),
+            ("open", to_col(bars.open, bars.price_scale)),
+            ("high", to_col(bars.high, bars.price_scale)),
+            ("low", to_col(bars.low, bars.price_scale)),
+            ("close", to_col(bars.close, bars.price_scale)),
+            ("volume", to_col(bars.volume, bars.qty_scale)),
+            ("count", aura::Column::Int64(bars.count)),
+        ])?;
+        aura::write_with(&out, &batch, &aura::WriteOptions::new().time_column("ts"))?;
+        return print_out(&format!(
+            "wrote {} ({} bars from {} trades, interval={})",
+            out.display(),
+            bars.bars,
+            bars.rows_scanned,
+            bars.interval
+        ));
+    }
+
+    let stdout = io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    writeln!(w, "ts\topen\thigh\tlow\tclose\tvolume\tcount")?;
+    if bars.is_ticks {
+        let o = bars.open.as_ticks().unwrap();
+        let h = bars.high.as_ticks().unwrap();
+        let l = bars.low.as_ticks().unwrap();
+        let c = bars.close.as_ticks().unwrap();
+        let v = bars.volume.as_ticks().unwrap();
+        for k in 0..bars.bars {
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                bars.ts[k], o[k], h[k], l[k], c[k], v[k], bars.count[k]
+            )?;
+        }
+    } else {
+        let o = bars.open.as_f64().unwrap();
+        let h = bars.high.as_f64().unwrap();
+        let l = bars.low.as_f64().unwrap();
+        let c = bars.close.as_f64().unwrap();
+        let v = bars.volume.as_f64().unwrap();
+        for k in 0..bars.bars {
+            writeln!(
+                w,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                bars.ts[k], o[k], h[k], l[k], c[k], v[k], bars.count[k]
+            )?;
+        }
+    }
+    w.flush()?;
+    Ok(())
 }

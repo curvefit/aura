@@ -116,6 +116,8 @@ from ._core import (
     ALLOC_FN,
     FREE_FN,
     AuraAllocatorC,
+    AuraOhlcvC,
+    AuraOhlcvOptionsC,
     AuraReadOptionsC,
     AuraValueC,
     AuraPredicateC,
@@ -143,6 +145,7 @@ __all__ = [
     "edit_notes",
     "info",
     "join",
+    "ohlcv",
     "plan",
     "port",
     "read",
@@ -2299,6 +2302,153 @@ def info(source: str | os.PathLike[str] | bytes | bytearray | memoryview) -> dic
         # Names kept for older callers
         out["parent_rows"], out["child_rows"], out["num_blocks"] = int(fi.rows), int(fi.level_rows), int(fi.blocks)
         return out
+
+
+def ohlcv(
+    source: str | os.PathLike[str] | bytes | bytearray | memoryview,
+    interval: int | str,
+    *,
+    price: str,
+    qty: str | None = None,
+    ts: str | None = None,
+    start: Any = None,
+    end: Any = None,
+    where: Mapping[str, Any] | None = None,
+    as_arrow: bool = False,
+    as_float: bool = True,
+    threads: int = 0,
+    verify_crc: bool = True,
+) -> Any:
+    """Synthesize OHLCV bars directly from an Aura trade file at any arbitrary ``interval``.
+
+    Only ``(ts, price[, qty])`` and any predictor/filter dependencies are decoded; blocks outside
+    ``[start, end]`` or excluded by Format 1.2 key statistics are skipped, and surviving blocks are
+    decoded and folded in parallel inside the C core.
+
+    Parameters
+    ----------
+    interval:   bar width as a duration string (``"100ms"``, ``"1s"``, ``"5s"``, ``"1m"``, ``"7m"``,
+                ``"4h"``, ``"1d"``, ``"1w"``) or a positive integer in the time column's native unit.
+    price:      price column name (required).
+    qty:        quantity/volume column name (optional; omitted => ``volume`` is all 0).
+    ts:         override time column name (default: the file's indexed time column).
+    start,end:  inclusive time window on the file's indexed time column (same types as :func:`read`).
+    where:      row equality/membership filter dict (same syntax as :func:`read`).
+    as_arrow:   return a ``pyarrow.Table`` instead of a dict of NumPy arrays.
+    as_float:   ``True`` (default) returns ``float64`` OHLCV; ``False`` returns exact unscaled ``int64``
+                ticks when the stored price (and quantity) columns support them (else ``float64``).
+    threads:    worker threads (``0`` = automatic).
+    verify_crc: verify every decoded block's CRC-32 checksum.
+    """
+    nthreads = _check_threads(threads)
+    if not isinstance(price, str) or not price:
+        raise ValueError("price must be a non-empty column name")
+    if qty is not None and (not isinstance(qty, str) or not qty):
+        raise ValueError("qty must be None or a non-empty column name")
+    if ts is not None and (not isinstance(ts, str) or not ts):
+        raise ValueError("ts must be None or a non-empty column name")
+    if where is not None and not isinstance(where, Mapping):
+        raise TypeError("where must be a mapping {column_name: value_or_values}")
+
+    keep: list[Any] = []
+    o = AuraOhlcvOptionsC()
+    b_price = price.encode("utf-8")
+    keep.append(b_price)
+    o.price_column = b_price
+    if qty is not None:
+        b_qty = qty.encode("utf-8")
+        keep.append(b_qty)
+        o.qty_column = b_qty
+    if ts is not None:
+        b_ts = ts.encode("utf-8")
+        keep.append(b_ts)
+        o.ts_column = b_ts
+    if isinstance(interval, bool):
+        raise TypeError("interval must be an int or duration string, not bool")
+    if isinstance(interval, (int, np.integer)):
+        o.interval = int(interval)
+    elif isinstance(interval, str):
+        b_iv = interval.encode("utf-8")
+        keep.append(b_iv)
+        o.interval_text = b_iv
+    else:
+        raise TypeError(f"interval must be an int or duration string, got {type(interval).__name__}")
+    for field, val in (("start", start), ("end", end)):
+        v = _time_value(val, f"{field}=", keep)
+        if v is not None:
+            keep.append(v)
+            setattr(o, field, ctypes.pointer(v))
+    if where:
+        preds = _predicates(where, keep)
+        o.where, o.nwhere = preds, len(where)
+    o.out_flags = 0 if as_float else AURA_OUT_TICKS
+    o.nthreads = nthreads
+    o.verify_crc = int(verify_crc)
+
+    if as_arrow and pa is None:
+        raise ImportError("pyarrow is required when as_arrow=True")
+
+    with _File(source, False) as f:
+        ptr = POINTER(AuraOhlcvC)()
+        rc = f.lib.aura_ohlcv(f.ptr, byref(o), byref(ptr))
+        if rc != 0:
+            raise _read_error(rc)
+        try:
+            r = ptr.contents
+            n = int(r.bars)
+            ts_logical, _ = T.logical_of(r.ts_type)
+            ts_raw = np.array(np.ctypeslib.as_array(r.ts, shape=(n,)), copy=True) if n else np.empty(0, dtype=np.int64)
+            cnt_arr = np.array(np.ctypeslib.as_array(r.count, shape=(n,)), copy=True) if n else np.empty(0, dtype=np.int64)
+            is_ticks = bool(r.is_ticks)
+            c_vt = c_int64 if is_ticks else ctypes.c_double
+            np_vt = np.int64 if is_ticks else np.float64
+
+            def take(vp: int | None) -> np.ndarray:
+                if n == 0 or not vp:
+                    return np.empty(0, dtype=np_vt)
+                return np.array(np.ctypeslib.as_array(ctypes.cast(vp, POINTER(c_vt)), shape=(n,)), copy=True)
+
+            cols = {
+                "open": take(r.open),
+                "high": take(r.high),
+                "low": take(r.low),
+                "close": take(r.close),
+                "volume": take(r.volume),
+                "count": cnt_arr,
+            }
+        finally:
+            f.lib.aura_ohlcv_free(ptr)
+
+    if as_arrow:
+        pa_ts_t = T.arrow_type(ts_logical)
+        if pa.types.is_int32(pa_ts_t) or pa.types.is_date32(pa_ts_t) or pa.types.is_time32(pa_ts_t):
+            ts_pa = pa.array(ts_raw.astype(np.int32), type=pa.int32()).cast(pa_ts_t)
+        elif pa.types.is_int8(pa_ts_t) or pa.types.is_int16(pa_ts_t) or pa.types.is_unsigned_integer(pa_ts_t):
+            ts_pa = pa.array(ts_raw.astype(T.numpy_dtype(ts_logical)), type=pa_ts_t)
+        elif pa_ts_t == pa.int64():
+            ts_pa = pa.array(ts_raw, type=pa.int64())
+        else:
+            ts_pa = pa.Array.from_buffers(pa_ts_t, len(ts_raw), [None, pa.py_buffer(ts_raw)])
+        pa_vt = pa.int64() if is_ticks else pa.float64()
+        return pa.table({
+            "ts": ts_pa,
+            "open": pa.array(cols["open"], type=pa_vt),
+            "high": pa.array(cols["high"], type=pa_vt),
+            "low": pa.array(cols["low"], type=pa_vt),
+            "close": pa.array(cols["close"], type=pa_vt),
+            "volume": pa.array(cols["volume"], type=pa_vt),
+            "count": pa.array(cols["count"], type=pa.int64()),
+        })
+
+    np_ts_dt = T.numpy_dtype(ts_logical)
+    if np_ts_dt is not None:
+        if np_ts_dt.kind in ("M", "m"):
+            ts_np = ts_raw.view(np_ts_dt)
+        else:
+            ts_np = ts_raw.astype(np_ts_dt, copy=False)
+    else:
+        ts_np = ts_raw
+    return {"ts": ts_np, **cols}
 
 
 from .polars import read_polars, scan_polars  # noqa: E402, F401

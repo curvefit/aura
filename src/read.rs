@@ -584,6 +584,13 @@ impl File {
             rows: None,
         }
     }
+
+    /// Synthesize OHLCV bars from this open file at any arbitrary `interval` (duration text such as
+    /// `"100ms"`, `"1s"`, `"5s"`, `"1m"`, `"7m"`, `"1h"`, `"1d"`, or a positive tick count in the
+    /// time column's native unit).
+    pub fn ohlcv(&self, interval: impl Into<crate::OhlcvInterval>) -> crate::OhlcvBuilder<'_> {
+        crate::OhlcvBuilder::from_file(self, interval.into())
+    }
 }
 
 /// Rewrite the notes area of the file at `path` in place with a new description (one line of at most 160
@@ -809,7 +816,7 @@ fn next_f64(x: f64, up: bool) -> f64 {
 
 impl TimeBound {
     /// The inclusive bound an excluded one is (`start`: the first value after it)
-    fn included(self, start: bool) -> Result<TimeBound> {
+    pub(crate) fn included(self, start: bool) -> Result<TimeBound> {
         Ok(match self {
             TimeBound::Int(x) => {
                 let y = i128::from(x) + if start { 1 } else { -1 };

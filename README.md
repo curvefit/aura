@@ -13,11 +13,12 @@
 - **Order-book decode 3.34x to 6.85x faster than DBN zstd 3** (34.2 to 54.7 vs 182.5 to 244.3 cycles/update) at 3.27x to 3.91x smaller file size (like-for-like compressed).
 - **In-memory order-book replay in 4.4 to 4.5 cycles/update** from Aura's 6–8 B/update replay arrays, against 23.1 to 37.0 cycles/update from 56 B/update raw DBN records, on 3 update books.
 <!-- HEADLINE:END -->
+- **On-the-fly OHLCV at any timeframe:** synthesize `100ms`, `1s`, `7m`, `1h`, or `1d` bars directly from compressed raw trades (~2–4 B/trade) in parallel at up to 250–290M trades/s—**~0.9–1.5 ms** for zoomed chart viewports—without pre-computing candle tables ([docs/ohlcv.md](docs/ohlcv.md)).
 - **Cold storage wins even against raw uncompressed DBN:** 3.0x to 3.9x faster end-to-end read + decode + replay from NVMe (54–97 ms vs 194–298 ms), and 8.8x to 14.3x faster from HDD (127–197 ms vs 1,122–2,625 ms).
 - **Bit-exact and lossless.** Column names and order, types, values (IEEE floats bit for bit, NaN and `-0.0` included) and nulls come back as written. `aura port` + `aura revert` restores CSV/TSV, JSON/NDJSON (Bybit, Binance, Tardis), raw DBN, Arrow IPC, and `.gz`/`.zst`/`.zip` payloads byte-for-byte with SHA-256 verification.
 - **Zero tuning, stable Format 1.0.** `aura.write(path, table)` learns column structure automatically. Format 1.0 (wire v11) is frozen with a backwards-compatibility guarantee and optional named attachments skipped by normal readers.
 
-[Install](#install) · [Use](#use) · [Port & revert](#port-and-revert) · [Order books](#order-books) · [Engines](#engine-integrations) · [How it compares](#how-it-compares) · [Trade-offs](#trade-offs) · [How it works](#how-it-works) · [Docs](#documentation)
+[Install](#install) · [Use](#use) · [Port & revert](#port-and-revert) · [Order books](#order-books) · [On-the-fly OHLCV](#on-the-fly-ohlcv) · [Engines](#engine-integrations) · [How it compares](#how-it-compares) · [Trade-offs](#trade-offs) · [How it works](#how-it-works) · [Docs](#documentation)
 
 ## What it is
 
@@ -54,6 +55,7 @@ part = aura.read("ticks.aura", columns=["ts", "price"], where={"symbol": "ES"},
                  start="2023-11-14T22:14:00Z", end="2023-11-14T22:15:00Z")   # inclusive on time column
 some = aura.read("ticks.aura", rows=[90, 5, 17], columns=["price"])         # random rows by index
 total = sum(int(b["qty"].sum()) for b in aura.scan("ticks.aura", columns=["qty"]))  # bounded-memory scan
+bars = aura.ohlcv("ticks.aura", "1s", price="price", qty="qty")              # any-timeframe OHLCV on the fly
 arrow = aura.read("ticks.aura", as_arrow=True)                               # pyarrow.Table, original schema
 print(aura.info("ticks.aura")["columns"][2])  # logical type, predictor, compressed bytes
 ```
@@ -68,6 +70,7 @@ $ aura info ticks.aura               # rows, blocks, time range, attachments; ty
 $ aura verify ticks.aura             # check every checksum and decode every block
 $ aura head ticks.aura -n 3          # first rows as tab-separated text
 $ aura bench ticks.aura --threads 3  # time a full read and block scan; prints active SIMD kernels
+$ aura ohlcv ticks.aura 1s --price price --qty qty   # parallel OHLCV at any timeframe (--out bars.aura)
 $ aura write ticks.csv ticks.aura    # from CSV or another .aura file
 $ aura write --names t,open,high,low,close kline.csv kline.aura   # headerless CSV
 $ aura suggest ticks.csv             # show discovered predictors and byte savings without writing
@@ -153,6 +156,44 @@ arrays = aura.read("book.aura", replay=True)          # replay arrays per block:
 - **6–8 B/update replay arrays.** Each update is a 16-bit level index and 32-bit size (widened only in blocks that need it); bids are numbered mirrored so best bid and best ask share the exact same branchless running-minimum loop (`aura_replay_book_rows` or inline `aura_step` in C, `File::replay` and `Step` in Rust; [docs/replay.md](docs/replay.md)).
 - **Automatic role detection.** Pass `ts=`, `side=`, `price=`, `qty=`, `snapshot=` or let Aura infer them from values (`aura.suggest_book` previews decisions).
 - **Wide snapshots.** One price/qty column per level stays columnar by default for fast reads; pass `fold=True` to store as a delta-coded book when minimum size matters most.
+
+## On-the-fly OHLCV
+
+Instead of storing and maintaining separate pre-aggregated candle tables for every timeframe (`1s`, `5s`, `1m`, `5m`, `15m`, `1h`, `4h`, `1d`), store the raw trades once in `.aura`—typically **2–4 bytes/trade** when dropping high-entropy exchange trade IDs—and synthesize **any arbitrary timeframe** (`100ms`, `1s`, `3s`, `7m`, `1h`, `1d`, or custom integer ticks) directly from the compressed file in parallel inside the C core.
+
+```python
+import aura
+
+# Synthesize 1s or custom 7m candles directly from raw trades (parallel C core, CRC-32 verified)
+bars = aura.ohlcv("trades.aura", "1s", price="price", qty="qty")
+custom = aura.ohlcv("trades.aura", "7m", price="price", qty="qty", as_float=False)  # exact int64 ticks
+
+# Zoomed viewport + multi-symbol key pruning (~1 ms, skips non-matching blocks before decoding)
+view = aura.ohlcv("trades.aura", "100ms", price="price", qty="qty",
+                  start="2026-07-01T12:00:00Z", end="2026-07-01T12:05:00Z", where={"symbol": "BTCUSDT"})
+```
+
+```rust
+let bars = aura::ohlcv("trades.aura", "1s").price("price").qty("qty").threads(8).finish()?;
+```
+
+```bash
+aura ohlcv trades.aura 7m --price price --qty qty --start 2026-07-01T12:00:00Z --out bars_7m.aura
+```
+
+- **Decodes only what bars need.** Only `(ts, price[, qty])` and any filter/predictor dependencies are decoded; blocks outside `[start, end]` or excluded by Format 1.2 `key=` statistics are skipped completely before I/O or CRC checks.
+- **Zero-division parallel fold.** Contiguous block ranges run across Aura's persistent thread pool using a division-free bucket check plus 128-bit fast reciprocal multiply, exact `(ts, row_idx)` out-of-order handling, and a direct `int64` tick decode path (`as_float=False` / `--ticks` / `.ticks(true)`).
+- **Measured speed** (`bench/ohlcv.py`, Ryzen 7 5800X, AVX2, CRC-32 verified, including open/close):
+
+| Workload | File size | Full → `1s` | Full → `7m` / `1m` | `1h` window → `1s` | Cold NVMe → `1s` |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Synthetic 2M trades (C `i64` ticks, 8T) | 8.89 MB (4.44 B/row) | **11.5 ms** (175M/s) | **8.3 ms** (242M/s) | **1.48 ms** | **17.4 ms** (115M/s) |
+| Binance `CELOUSDT` 1d (1.29M trades, C `i64`) | 4.73 MB (3.66 B/row) | **7.1 ms** (183M/s, 4T) | **5.4 ms** (241M/s, 8T) | **0.99 ms** | **8.3 ms** (156M/s) |
+| Binance `CELOUSDT` 10d (12.92M trades, C `i64`) | 47.27 MB (3.66 B/row) | **50.8 ms** (255M/s, 8T) | **44.3 ms** (292M/s, 16T) | **0.91 ms** | **88.3 ms** (146M/s) |
+
+Reproduce without external data: `python bench/ohlcv.py --synthetic --rows 2000000 --ticks --c-api --threads 1,4,8 --cold`.
+
+- **Honest trade-off for multi-year coarse charts.** Block directories index time ranges and key sets, not per-block OHLCV rollups—so synthesizing daily bars across 100M+ trades still scans the `(ts, price, qty)` columns of every trade block. For backends serving multi-year daily/weekly charts alongside sub-second zooming, pair the raw trades `.aura` file with one tiny `1m` OHLCV `.aura` file (~4–5 MB per symbol-year) for coarse rollups. See [docs/ohlcv.md](docs/ohlcv.md) for the full C/Python/Rust/CLI reference and benchmark tables.
 
 ## Engine integrations
 
@@ -321,6 +362,7 @@ Every OS, compiler, and instruction set writes and reads identical bytes; `AURA_
 | [docs/port-revert.md](docs/port-revert.md) | One-shot `aura port` / `aura revert` (`source.revert`, content hashes, checks) |
 | [docs/integrations.md](docs/integrations.md) | DuckDB C extension, Polars IO plugin, and DataFusion `TableProvider` |
 | [docs/replay.md](docs/replay.md) | Order-book replay arrays and C / Python / Rust replay APIs |
+| [docs/ohlcv.md](docs/ohlcv.md) | On-the-fly parallel OHLCV bar synthesis, backend architecture, and benchmarks |
 | [docs/planner-hints.md](docs/planner-hints.md) | Explicit relations, column hints, and reusable plans |
 | [docs/performance.md](docs/performance.md) | Cycle-level architecture, benchmarks, and complete trade-off tables |
 | [bench/README.md](bench/README.md) | Benchmark scripts, competitor settings, and methodology |
@@ -329,7 +371,7 @@ Every OS, compiler, and instruction set writes and reads identical bytes; `AURA_
 
 ## Status
 
-Format 1.0 is frozen and backwards-compatible going forward. Packaging to PyPI, crates.io, and the DuckDB Community Extensions directory is staged for the v1.0 release tag.
+Format 1.0–1.3 is stable and backwards-compatible going forward (every v1.0+ file stays readable by future releases). See [CHANGELOG.md](CHANGELOG.md) for the v1.1.0 release notes.
 
 ## Contributing
 

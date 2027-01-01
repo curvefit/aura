@@ -36,6 +36,7 @@
 #include "core/row_filter.c"
 #include "core/plan.c"
 #include "core/join.c"
+#include "core/ohlcv.c"
 
 /* The decode path once more, compiled for AVX2: the decode side of the predictors, the output strips, the lanes,
    the book replay and the blocks. Ordinary loops in them then use AVX2 instead of baseline x86-64 (SSE2), as a

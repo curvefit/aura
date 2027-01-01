@@ -583,6 +583,43 @@ pub const AURA_REPLAY_FIRST_VALUE: u32 = 0xFE00;
 /// `aura_replay_column_state`: a level column the file stores per update row; the arrays cannot carry it.
 pub const AURA_REPLAY_COL_PER_ROW: c_int = 3;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraOhlcvOptions {
+    pub ts_column: *const c_char,
+    pub price_column: *const c_char,
+    pub qty_column: *const c_char,
+    pub interval: i64,
+    pub interval_text: *const c_char,
+    pub start: *const AuraValue,
+    pub end: *const AuraValue,
+    pub where_: *const AuraPredicate,
+    pub nwhere: u32,
+    pub out_flags: u32,
+    pub nthreads: i32,
+    pub verify_crc: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuraOhlcv {
+    pub bars: i64,
+    pub rows_scanned: i64,
+    pub interval: i64,
+    pub time_unit: u8,
+    pub ts_type: AuraLogical,
+    pub is_ticks: u8,
+    pub price_scale: u8,
+    pub qty_scale: u8,
+    pub ts: *mut i64,
+    pub open: *mut c_void,
+    pub high: *mut c_void,
+    pub low: *mut c_void,
+    pub close: *mut c_void,
+    pub volume: *mut c_void,
+    pub count: *mut i64,
+}
+
 extern "C" {
     pub fn aura_schema_init(s: *mut AuraSchema);
     pub fn aura_schema_add_column(
@@ -878,6 +915,12 @@ extern "C" {
     pub fn aura_writer_suggest(w: *const AuraWriter, text: *mut *mut c_char) -> c_int;
     pub fn aura_plan_work(out: *mut u64);
     pub fn aura_free(p: *mut std::ffi::c_void);
+    pub fn aura_ohlcv(
+        f: *const AuraFile,
+        opt: *const AuraOhlcvOptions,
+        out: *mut *mut AuraOhlcv,
+    ) -> c_int;
+    pub fn aura_ohlcv_free(r: *mut AuraOhlcv);
     pub fn aura_simd() -> *const c_char;
     pub fn aura_isa_list() -> *const c_char;
 }

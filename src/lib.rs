@@ -93,6 +93,7 @@ pub mod arrow_bridge;
 
 mod batch;
 mod error;
+mod ohlcv;
 mod port_revert;
 mod read;
 mod replay;
@@ -103,6 +104,7 @@ mod writer;
 
 pub use batch::{Batch, BatchColumn, Column, Group};
 pub use error::{Error, ErrorKind, Result};
+pub use ohlcv::{ohlcv, OhlcvBars, OhlcvBuilder, OhlcvInterval, OhlcvValues};
 pub use port_revert::{
     check_file, hex_sha256, port_bytes, port_file, revert_bytes, revert_file, sha256_bytes,
     CheckReport, LevelColumn, OuterKind, PortOptions, PortReport, RevertOptions, RevertReport,

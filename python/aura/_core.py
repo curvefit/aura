@@ -271,6 +271,21 @@ class AuraReadOptionsC(Structure):
                 ("allocator", POINTER(AuraAllocatorC)), ("rows", POINTER(ctypes.c_uint64)), ("nrows", ctypes.c_uint64)]
 
 
+class AuraOhlcvOptionsC(Structure):
+    _fields_ = [("ts_column", c_char_p), ("price_column", c_char_p), ("qty_column", c_char_p),
+                ("interval", c_int64), ("interval_text", c_char_p), ("start", POINTER(AuraValueC)),
+                ("end", POINTER(AuraValueC)), ("where", POINTER(AuraPredicateC)), ("nwhere", c_uint32),
+                ("out_flags", c_uint32), ("nthreads", c_int32), ("verify_crc", c_uint8)]
+
+
+class AuraOhlcvC(Structure):
+    _fields_ = [("bars", c_int64), ("rows_scanned", c_int64), ("interval", c_int64),
+                ("time_unit", c_uint8), ("ts_type", AuraLogicalC), ("is_ticks", c_uint8),
+                ("price_scale", c_uint8), ("qty_scale", c_uint8), ("ts", POINTER(c_int64)),
+                ("open", c_void_p), ("high", c_void_p), ("low", c_void_p), ("close", c_void_p),
+                ("volume", c_void_p), ("count", POINTER(c_int64))]
+
+
 class AuraArrayOutC(Structure):
     _fields_ = [("name", c_char_p), ("column", c_uint32), ("type", AuraLogicalC), ("values_type", c_uint8),
                 ("offsets_width", c_uint8), ("dict_offsets_width", c_uint8), ("list_size", c_uint32), ("value_bytes", c_uint32),
@@ -581,6 +596,10 @@ def load_lib() -> ctypes.CDLL:
     lib.aura_join.restype = c_int
     lib.aura_repair.argtypes = [c_char_p, c_char_p, POINTER(AuraRepairReportC), POINTER(c_void_p), POINTER(c_int64)]
     lib.aura_repair.restype = c_int
+    lib.aura_ohlcv.argtypes = [c_void_p, POINTER(AuraOhlcvOptionsC), POINTER(POINTER(AuraOhlcvC))]
+    lib.aura_ohlcv.restype = c_int
+    lib.aura_ohlcv_free.argtypes = [POINTER(AuraOhlcvC)]
+    lib.aura_ohlcv_free.restype = None
     lib.aura_free.restype = None
 
     lib.aura_strerror.argtypes = [c_int]
