@@ -322,3 +322,81 @@ def test_text_file_with_a_name_too_long_for_its_journal_is_written(tmp_path):
     aura.write(path, t)
     assert_tables_identical(aura.read_table(path), t)
     assert sorted(os.listdir(tmp_path)) == [base]
+
+
+def test_repair_order_book_corrupt_block0_recovers_without_cascading_drop(tmp_path):
+    """Regression test for SPEC 7.4 cascading block-drop bug: when block 0 of an order book is damaged, later
+    intact blocks carry resting levels (T > C) that exceed lim = C + min(0, 2^24). Repair must recode the
+    initial post-drop block(s) cleanly so SPEC 7.4 holds, recover ALL intact blocks, and pass strict read/depth/replay."""
+    rng = np.random.default_rng(2026)
+    ts, side, px, qty, snap, seq = [], [], [], [], [], []
+    # Message 0 (in block 0): deep snapshot resting 300 bid + 300 ask levels (600 resting levels total)
+    for j in range(300):
+        ts.append(0); side.append(0); px.append(round(500.0 - j * 0.1, 1)); qty.append(10 + (j % 7)); snap.append(True); seq.append(0)
+    for j in range(300):
+        ts.append(0); side.append(1); px.append(round(501.0 + j * 0.1, 1)); qty.append(10 + (j % 7)); snap.append(True); seq.append(0)
+    # 600 subsequent delta messages (2 child rows each = 1200 rows across ~10 blocks of 64 messages = 128 child rows/block!)
+    # Every block 1..N has T >= 600 > C = 128 (and even 4 consecutive blocks have w->tot_child < 600 - 128!)
+    for m in range(1, 601):
+        bp = round(500.0 - int(rng.integers(0, 20)) * 0.1, 1)
+        ap = round(501.0 + int(rng.integers(0, 20)) * 0.1, 1)
+        ts.append(m * 10); side.append(0); px.append(bp); qty.append(int(rng.integers(1, 50))); snap.append(False); seq.append(m)
+        ts.append(m * 10); side.append(1); px.append(ap); qty.append(int(rng.integers(1, 50))); snap.append(False); seq.append(m)
+
+    tab = pa.table({
+        "ts": pa.array(ts, pa.int64()),
+        "side": pa.array(side, pa.int8()),
+        "price": pa.array(px, pa.float64()),
+        "qty": pa.array(qty, pa.int64()),
+        "is_snapshot": pa.array(snap, pa.bool_()),
+        "seq": pa.array(seq, pa.int64()),
+    })
+    roles = dict(ts="ts", side="side", price="price", qty="qty", snapshot="is_snapshot",
+                 side_values=(0, 1), message_columns=["seq"])
+    src = str(tmp_path / "book.aura")
+    aura.write_book(src, tab, block_size=64, **roles)
+    blks = blocks_of(src)
+    assert len(blks) >= 8
+
+    # Count how many child rows were in block 0
+    f0 = capi.File(open(src, "rb").read())
+    assert f0.rc == 0
+    blk0_child = capi.L.aura_file_block_info(f0.f, 0).contents.child_rows
+    blk0_parent = capi.L.aura_file_block_info(f0.f, 0).contents.parent_rows
+    f0.close()
+
+    # Corrupt block 0 payload
+    raw = bytearray(open(src, "rb").read())
+    raw[blks[0]["offset"] + blks[0]["bytes"] // 2] ^= 0xFF
+    bad = str(tmp_path / "book_corrupt0.aura")
+    open(bad, "wb").write(bytes(raw))
+
+    fixed = str(tmp_path / "book_fixed.aura")
+    rep = aura.repair(bad, fixed)
+    assert not rep["scanned"]
+    assert rep["blocks_dropped"] == 1
+    assert rep["blocks_kept"] == len(blks) - 1
+    assert rep["rows_dropped"] == blk0_parent
+    assert rep["level_rows_dropped"] == blk0_child
+    assert rep["level_rows_kept"] == tab.num_rows - blk0_child
+
+    # Strict read_table (verify_crc=True) matches exact surviving rows bit-for-bit!
+    got = aura.read_table(fixed, verify_crc=True)
+    assert_tables_identical(got, tab.slice(blk0_child))
+
+    # In-memory repair (out_path=None) produces identical strict-readable result
+    rep_mem = aura.repair(bad, None)
+    assert rep_mem["blocks_kept"] == len(blks) - 1
+    assert_tables_identical(aura.read_table(rep_mem["data"], verify_crc=True), tab.slice(blk0_child))
+
+    # Depth view and replay succeed cleanly under strict CRC verification
+    d_fixed = aura.read(fixed, depth=5, verify_crc=True)
+    assert len(d_fixed["ts"]) == rep["rows_kept"]
+    d_orig = aura.read(src, depth=5, verify_crc=True)
+    # Once w->tot_child catches up (the final blocks are copied verbatim with full resting book), depth matches exact original!
+    for k in ("bid_px", "bid_qty", "ask_px", "ask_qty"):
+        assert np.array_equal(np.asarray(d_fixed[k])[-64:], np.asarray(d_orig[k])[-64:], equal_nan=True), k
+    rep_arr = aura.read(fixed, replay=True, verify_crc=True)
+    assert len(rep_arr["blocks"]) == rep["blocks_kept"]
+    assert len(rep_arr["group_rows"]) == rep["rows_kept"]
+    assert sum(len(b["index"]) for b in rep_arr["blocks"]) == rep["level_rows_kept"]

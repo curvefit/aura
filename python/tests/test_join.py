@@ -356,3 +356,117 @@ def test_a_long_path_keeps_the_reason(tmp_path):
     with pytest.raises(aura.AuraError) as e:
         aura.join(None, [p1, bad])
     assert str(e.value).count("cannot join") == 1 and str(e.value).endswith("damaged"), str(e.value)
+
+
+def test_join_key_stats_only_mismatch_copies_blocks_verbatim(tmp_path):
+    """Files differing ONLY in AURA_COL_KEY_STATS decode only the missing key column(s) and copy block bytes verbatim."""
+    rng = np.random.default_rng(42)
+    n = 40_000
+    syms = ["BTC", "ETH", "SOL", "DOGE"]
+    t0 = pa.table({
+        "ts": np.arange(n, dtype=np.int64),
+        "sym": pa.array([syms[i % 4] for i in range(n)]),
+        "px": np.round(100.0 + rng.random(n), 2),
+        "qty": rng.integers(1, 500, size=n, dtype=np.int64),
+    })
+    t1 = pa.table({
+        "ts": np.arange(n, 2 * n, dtype=np.int64),
+        "sym": pa.array([syms[i % 4] for i in range(n)]),
+        "px": np.round(100.0 + rng.random(n), 2),
+        "qty": rng.integers(1, 500, size=n, dtype=np.int64),
+    })
+    import capi
+    p_ks2 = str(tmp_path / "with_ks2.aura")
+    p_plain = str(tmp_path / "plain.aura")
+    aura.write(p_ks2, t0, block_size=8192, key=["sym"])
+    plain_plan = aura.plan(p_ks2).replace("version=13", "version=11").replace(",key_stats", "").replace("flags=key_stats ", "")
+    aura.write(p_plain, t1, plan=plain_plan)
+    assert aura.info(p_ks2).get("key_columns") == ["sym"]
+    assert aura.info(p_plain).get("key_columns", []) == []
+
+    for order, tabs in (([p_ks2, p_plain], [t0, t1]), ([p_plain, p_ks2], [t1, t0])):
+        out_p = str(tmp_path / f"joined_{len(order)}_{os.path.basename(order[0])}")
+        aura.join(out_p, order)
+        want = pa.concat_tables(tabs)
+        assert_tables_identical(aura.read_table(out_p), want)
+        assert_tables_identical(aura.read_table(aura.join(None, order)), want)
+        # Format 1.2 key_stats pruning works across all blocks of the joined file
+        sub = aura.read_table(out_p, where={"sym": "SOL"})
+        want_sub = want.filter(pa.compute.equal(want["sym"], "SOL"))
+        assert_tables_identical(sub, want_sub)
+
+    # Raw block bytes from the non-key_stats file are copied verbatim into the joined output
+    raw_plain = open(p_plain, "rb").read()
+    fp = capi.File(raw_plain)
+    assert fp.rc == 0
+    bi0 = capi.L.aura_file_block_info(fp.f, 0).contents
+    blk0_bytes = raw_plain[bi0.offset:bi0.offset + bi0.len]
+    fp.close()
+    j_bytes = aura.join(None, [p_ks2, p_plain])
+    assert blk0_bytes in j_bytes
+
+
+def test_join_many_files_over_mmap_cap_and_parallel_recode(tmp_path):
+    """Joining >32 files exercises lazy Pass-2 reopen (bounded mmaps & O(D) dict RAM) and parallel recode waves."""
+    rng = np.random.default_rng(77)
+    n_files = 38  # > JOIN_MMAP_CAP (32)
+    n_rows = 2048
+    vocab = [f"v{i}" for i in range(16)]
+    paths = []
+    tabs = []
+    base_plan = None
+    for k in range(n_files):
+        # Alternate dictionary order on odd files to exercise parallel multi-block recode too
+        order = vocab if k % 2 == 0 else list(reversed(vocab))
+        sym = order + [order[int(x)] for x in rng.integers(0, len(order), size=n_rows - len(order))]
+        tbl = pa.table({
+            "ts": np.arange(n_rows, dtype=np.int64) + k * 100_000,
+            "sym": pa.array(sym, type=pa.string()),
+            "px": np.round(50.0 + rng.random(n_rows), 2),
+        })
+        p = str(tmp_path / f"f{k:02d}.aura")
+        if k == 0:
+            aura.write(p, tbl, block_size=512, key=["sym"])
+            base_plan = aura.plan(p)
+        else:
+            aura.write(p, tbl, block_size=512, plan=base_plan)
+        paths.append(p)
+        tabs.append(tbl)
+
+    out_p = str(tmp_path / "joined38.aura")
+    aura.join(out_p, paths)
+    want = pa.concat_tables(tabs)
+    assert_tables_identical(aura.read_table(out_p), want)
+    assert_tables_identical(aura.read_table(aura.join(None, paths)), want)
+    sub = aura.read_table(out_p, where={"sym": "v7"})
+    assert_tables_identical(sub, want.filter(pa.compute.equal(want["sym"], "v7")))
+
+
+def test_join_identical_dict_fast_path_rejects_corrupt_dict(tmp_path):
+    """Identical raw dict fast path matches exact bytes and still rejects a corrupted dict record."""
+    import struct, zlib
+    n = 1024
+    vocab = [f"acct-venue{i % 7}-strat{i % 5}-{i:x}-{(i * 2654435761) & 0xFFFF:x}" for i in range(n)]
+    t0 = pa.table({"ts": np.arange(n, dtype=np.int64), "s": pa.array(vocab, type=pa.string())})
+    t1 = pa.table({"ts": np.arange(n, 2 * n, dtype=np.int64), "s": pa.array(vocab, type=pa.string())})
+    p0, p1 = str(tmp_path / "d0.aura"), str(tmp_path / "d1.aura")
+    aura.write(p0, t0, block_size=512)
+    aura.write(p1, t1, block_size=512, plan=aura.plan(p0))
+    assert aura.info(p0)["columns"][1]["storage"] == "str"
+
+    # Happy path: identical raw dictionaries join cleanly
+    assert_tables_identical(aura.read_table(aura.join(None, [p0, p1])), pa.concat_tables([t0, t1]))
+
+    # Corrupt 1 byte inside p1's dictionary section and recompute the footer CRC so open() passes
+    # and the dictionary record validation inside aura_join must catch the corruption.
+    raw = bytearray(open(p1, "rb").read())
+    idx_off, dict_off, _nblk, _fcrc, _alen, magic = struct.unpack_from("<QQIII4s", raw, len(raw) - 32)
+    assert magic == b"AIX1" and dict_off + 16 < idx_off
+    raw[dict_off + 12] ^= 0x01
+    foot_end = len(raw) - 32
+    new_fcrc = zlib.crc32(raw[dict_off:foot_end]) & 0xFFFFFFFF
+    struct.pack_into("<I", raw, len(raw) - 12, new_fcrc)
+    bad = str(tmp_path / "d1_bad_dict.aura")
+    open(bad, "wb").write(bytes(raw))
+    with pytest.raises(aura.AuraError, match="dictionary.*damaged"):
+        aura.join(None, [p0, bad])
