@@ -24,7 +24,8 @@ from conftest import assert_tables_identical
 
 
 def _load_c_helpers():
-    L = aura._core.load_lib()
+    # Use a private CDLL wrapper so setting argtypes does not mutate aura._core.load_lib() for capi.py
+    L = ctypes.CDLL(aura._core.load_lib()._name)
     L.aura_f64_decimal_scale.argtypes = [
         ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_uint8),
