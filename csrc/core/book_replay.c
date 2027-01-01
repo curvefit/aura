@@ -390,14 +390,6 @@ static inline int64_t book_rest_above_isa(const int64_t *cur, int64_t k, int64_t
 #endif
 }
 
-static inline int64_t book_rest_above(const int64_t *cur, int64_t k, int64_t end) {
-#if defined(AURA_ARM64)
-    return book_rest_above_isa(cur, k, end, isa() == ISA_NEON);
-#else
-    return book_rest_above_isa(cur, k, end, 0);
-#endif
-}
-
 /* First resting index >= k and < end from an L1-resident occupancy bitset (64 levels per load), or end if none */
 static inline int64_t book_occ_next(const uint64_t *occ, int64_t k, int64_t end) {
     if (k >= end) return end;

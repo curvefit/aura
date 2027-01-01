@@ -76,7 +76,6 @@
 #define book_f64_from_i64_isa AURA_VNAME(book_f64_from_i64_isa, AURA_VARIANT)
 #define book_f64_from_i64 AURA_VNAME(book_f64_from_i64, AURA_VARIANT)
 #define book_rest_above_isa AURA_VNAME(book_rest_above_isa, AURA_VARIANT)
-#define book_rest_above AURA_VNAME(book_rest_above, AURA_VARIANT)
 #define book_occ_next AURA_VNAME(book_occ_next, AURA_VARIANT)
 #define book_kind_slots AURA_VNAME(book_kind_slots, AURA_VARIANT)
 #define book_sizes_rows AURA_VNAME(book_sizes_rows, AURA_VARIANT)
